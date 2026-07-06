@@ -307,7 +307,7 @@ def _make_report(dsr, exit_model="native_bracket"):
         anchored=False,
     )
     return WfoReport(
-        schema_version="familia_b_wfo/3",
+        schema_version="familia_b_wfo/4",
         generated_at="2026-07-03T00:00:00+00:00",
         run=identity,
         decay_metric="total_pnl_pct",
@@ -347,3 +347,42 @@ def test_print_summary_discloses_exit_model_and_execution_mode(capsys):
     captured = capsys.readouterr()
     assert "native_bracket" in captured.out
     assert "nautilus_trade_fill" in captured.out
+
+
+def test_print_summary_discloses_validation_status(capsys):
+    """GROUP A (judgment-day round 3): SegmentMetrics.validation_status is
+    read back from metrics.json but was never surfaced in the WFO CLI
+    summary — a human reading the summary alone cannot tell whether the
+    underlying replay was VALIDATED or WARNING/BLOCKED."""
+    cli = _load_cli_module()
+    cli._print_summary(_make_report(0.71, exit_model="native_bracket"))
+    captured = capsys.readouterr()
+    assert "validation_status" in captured.out
+    assert "VALIDATED" in captured.out
+
+
+def test_generic_exception_maps_to_abort_exit_code_not_1(monkeypatch, capsys):
+    """GROUP D (judgment-day round 3): only WfoError mapped to
+    _EXIT_CODE_ABORT=5; any OTHER exception (FileExistsError, OSError,
+    PermissionError, ...) used to escape main() as an unhandled traceback
+    with exit 1 — indistinguishable from a legitimate FAIL verdict. A
+    generic infra failure must never be read as a strategy FAIL."""
+    cli = _load_cli_module()
+
+    def fake_generate_folds(*args, **kwargs):
+        raise OSError("simulated infra failure (e.g. disk full)")
+
+    monkeypatch.setattr(cli, "generate_folds", fake_generate_folds)
+
+    rc = cli.main(
+        [
+            "--strategy", "momentum_long",
+            "--from", "2026-02-13",
+            "--to", "2026-05-31",
+            "--k-folds", "3",
+            "--dry-run",
+        ]
+    )
+    assert rc == cli._EXIT_CODE_ABORT
+    captured = capsys.readouterr()
+    assert "ERROR" in captured.err

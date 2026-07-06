@@ -212,6 +212,35 @@ def test_negative_slippage_multiplier_rejected(monkeypatch):
     )
 
 
+def test_generic_exception_maps_to_abort_exit_code_not_1(monkeypatch, tmp_path):
+    """GROUP D (judgment-day round 3): only ScenarioError mapped to
+    _EXIT_CODE_ABORT=5; any OTHER exception (FileExistsError, OSError,
+    PermissionError, ...) used to escape main() as an unhandled traceback
+    with exit 1 — indistinguishable from a legitimate REJECT
+    promotion_gate. A generic infra failure must never be read as a
+    strategy REJECT."""
+    cli = _load_cli_module()
+    monkeypatch.setattr(cli, "PROJECT_ROOT", str(tmp_path))
+    monkeypatch.setattr(cli, "_nautilus_trader_importable", lambda: True)
+
+    def fake_run_all_scenarios(identity, specs, output_root, **kwargs):
+        raise OSError("simulated infra failure (e.g. disk full)")
+
+    monkeypatch.setattr(cli, "run_all_scenarios", fake_run_all_scenarios)
+
+    rc = cli.main(
+        [
+            "--strategy", "momentum_long",
+            "--from", "2026-03-01",
+            "--to", "2026-03-05",
+            "--output", str(tmp_path / "scenarios.json"),
+            "--yes",
+        ]
+    )
+    assert rc == 5
+    assert rc != 1
+
+
 def test_malformed_date_rejected(monkeypatch):
     _assert_arg_error_no_subprocess(
         monkeypatch,

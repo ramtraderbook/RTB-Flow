@@ -135,3 +135,69 @@ def test_zero_k_folds_raises():
     kwargs["k_folds"] = 0
     with pytest.raises(WfoError, match="k_folds"):
         generate_folds(**kwargs)
+
+
+# ── GROUP G (judgment-day round 3) — independent post-construction guard ────
+#
+# The inline "Guardrail #3" check during construction algebraically reduces
+# to `purge_days >= -1` given how is_to_purged/oos_from share the same
+# fold_origin/is_days derivation (tautological, always true given the
+# purge_days>=0 guard already enforced earlier) — it gives false confidence.
+# `_validate_fold_geometry` is an INDEPENDENT check: it re-parses a
+# `FoldSpec`'s OWN emitted is_to/oos_from/embargo_days fields, with no
+# knowledge of (or dependency on) how those strings were derived. A
+# hand-constructed, deliberately-overlapping FoldSpec (NOT reachable via
+# generate_folds's own formula) must still be caught.
+
+
+def test_validate_fold_geometry_catches_hand_constructed_overlap():
+    from backend_nautilus.analysis.wfo.contracts import FoldSpec
+    from backend_nautilus.analysis.wfo.purged_folds import _validate_fold_geometry
+
+    overlapping_spec = FoldSpec(
+        fold_id=0,
+        is_from="2026-02-13",
+        is_to="2026-02-25",  # deliberately overlaps oos_from below
+        oos_from="2026-02-20",
+        oos_to="2026-02-27",
+        purge_days=1,
+        embargo_days=1,
+        gap_days=0,
+    )
+    with pytest.raises(WfoError, match="purge/embargo overlap"):
+        _validate_fold_geometry(overlapping_spec)
+
+
+def test_validate_fold_geometry_accepts_valid_non_overlapping_spec():
+    from backend_nautilus.analysis.wfo.contracts import FoldSpec
+    from backend_nautilus.analysis.wfo.purged_folds import _validate_fold_geometry
+
+    valid_spec = FoldSpec(
+        fold_id=0,
+        is_from="2026-02-13",
+        is_to="2026-02-20",
+        oos_from="2026-02-23",
+        oos_to="2026-02-27",
+        purge_days=1,
+        embargo_days=1,
+        gap_days=3,
+    )
+    _validate_fold_geometry(valid_spec)  # must not raise
+
+
+def test_generate_folds_still_calls_the_independent_guard(monkeypatch):
+    """Sanity: generate_folds's own emitted folds must also pass through
+    `_validate_fold_geometry` (not just the tautological inline check)."""
+    import backend_nautilus.analysis.wfo.purged_folds as purged_folds_mod
+
+    calls = []
+    original = purged_folds_mod._validate_fold_geometry
+
+    def spy(spec):
+        calls.append(spec)
+        return original(spec)
+
+    monkeypatch.setattr(purged_folds_mod, "_validate_fold_geometry", spy)
+
+    folds = generate_folds(**_known_case_kwargs())
+    assert len(calls) == len(folds) == 3

@@ -11,6 +11,43 @@ from datetime import date, timedelta
 from backend_nautilus.analysis.wfo.contracts import FoldSpec, WfoError
 
 
+def _validate_fold_geometry(spec: FoldSpec) -> None:
+    """Independent, post-construction purge/embargo invariant check.
+
+    GROUP G (judgment-day round 3, dedup'd in the round-3 re-judge FIX 6):
+    `generate_folds`'s loop used to ALSO run an inline "Guardrail #3" check
+    that compared `is_to_purged + embargo_days` against `oos_from`, but both
+    of those are derived from the SAME `fold_origin`/`is_days` base —
+    algebraically that comparison reduces to `purge_days >= -1`, which is
+    ALWAYS true given the `purge_days >= 0` guard already enforced earlier
+    in this module. It was tautological/dead and gave false confidence
+    against a future refactor that decouples `is_to`/`oos_from`'s
+    derivation, so it was removed — this function is the sole guard now.
+
+    This function is deliberately INDEPENDENT of that derivation: it only
+    trusts the FINAL `FoldSpec` fields (`is_to`, `oos_from`, `embargo_days`
+    — re-parsed from their emitted ISO strings), never the intermediate
+    python variables used to build them. A hand-constructed FoldSpec with
+    overlapping windows (unreachable via `generate_folds`'s own formula)
+    still raises here — see test_wfo_folds.py's
+    `test_validate_fold_geometry_catches_hand_constructed_overlap`.
+
+    The geometric invariant itself (purge/embargo never overlaps IS/OOS
+    when purge_days/embargo_days/is_days/oos_days are all validated at
+    input) remains structurally guaranteed by `generate_folds`'s own
+    formula — this is a defense-in-depth check on the emitted artifact,
+    not a replacement for the input-validation guards above.
+    """
+    is_to = date.fromisoformat(spec.is_to)
+    oos_from = date.fromisoformat(spec.oos_from)
+    if not (is_to + timedelta(days=spec.embargo_days) < oos_from):
+        raise WfoError(
+            f"fold {spec.fold_id}: purge/embargo overlap (independent post-construction "
+            f"check) — is_to={spec.is_to} + embargo_days={spec.embargo_days} not strictly "
+            f"before oos_from={spec.oos_from}"
+        )
+
+
 def generate_folds(
     date_from: str,
     date_to: str,
@@ -84,28 +121,30 @@ def generate_folds(
         oos_from = fold_origin + timedelta(days=is_days + embargo_days)
         oos_to = oos_from + timedelta(days=oos_days - 1)
 
-        # Guardrail de fidelidad #3 (explicit raise, NUNCA bare assert): el
-        # off-by-one purge/embargo es un statistical fidelity break — OOS no
-        # puede "ver" IS a traves de indicadores de lookback-window.
-        if not (is_to_purged + timedelta(days=embargo_days) < oos_from):
-            raise WfoError(
-                f"fold {k}: purge/embargo overlap — is_to_purged={is_to_purged.isoformat()} "
-                f"+ embargo_days={embargo_days} not strictly before oos_from={oos_from.isoformat()}"
-            )
-
+        # GROUP G (judgment-day round 3, dedup'd in the round-3 re-judge
+        # FIX 6): the former inline "Guardrail #3" here was
+        # tautological/dead — `is_to_purged`/`oos_from` are both derived
+        # from the same `fold_origin`/`is_days` base, so the comparison
+        # algebraically reduced to `purge_days >= -1`, always true given the
+        # `purge_days >= 0` guard above. The real purge/embargo geometry
+        # check runs post-construction, independently, on the emitted
+        # `FoldSpec` — see `_validate_fold_geometry` below.
         gap_days = (oos_from - is_to_purged).days
 
-        folds.append(
-            FoldSpec(
-                fold_id=k,
-                is_from=is_from.isoformat(),
-                is_to=is_to_purged.isoformat(),
-                oos_from=oos_from.isoformat(),
-                oos_to=oos_to.isoformat(),
-                purge_days=int(purge_days),
-                embargo_days=int(embargo_days),
-                gap_days=int(gap_days),
-            )
+        fold_spec = FoldSpec(
+            fold_id=k,
+            is_from=is_from.isoformat(),
+            is_to=is_to_purged.isoformat(),
+            oos_from=oos_from.isoformat(),
+            oos_to=oos_to.isoformat(),
+            purge_days=int(purge_days),
+            embargo_days=int(embargo_days),
+            gap_days=int(gap_days),
         )
+        # GROUP G (judgment-day round 3): geometry is validated
+        # post-construction by the INDEPENDENT `_validate_fold_geometry`
+        # check, on the emitted FoldSpec itself (see its docstring).
+        _validate_fold_geometry(fold_spec)
+        folds.append(fold_spec)
 
     return folds

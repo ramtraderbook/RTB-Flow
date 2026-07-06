@@ -133,6 +133,14 @@ class _RobustnessJob:
 
 _JOBS: dict[str, _RobustnessJob] = {}
 
+# GROUP I2 (judgment-day round 3): `asyncio.create_task(...)` returns a Task
+# whose ONLY strong reference used to be the local variable of the
+# fire-and-forget call site — the event loop only holds a weak reference,
+# so the task can be garbage-collected mid-flight (a documented asyncio
+# pitfall). Keep every in-flight watcher task referenced here until it
+# completes (discarded via its own done-callback).
+_BACKGROUND_TASKS: set[asyncio.Task] = set()
+
 
 def _prune_jobs() -> None:
     if len(_JOBS) <= _JOBS_MAX_KEEP:
@@ -142,6 +150,17 @@ def _prune_jobs() -> None:
     excess = len(_JOBS) - _JOBS_MAX_KEEP
     for j in terminal[:excess]:
         _JOBS.pop(j.job_id, None)
+        # GROUP H1 (judgment-day round 3): evicting a job from the in-memory
+        # dict used to leave its `robustness_<job_id>.json`/`.log` files on
+        # disk forever (orphaned, never cleaned up). Delete them too —
+        # best-effort, a missing/locked file must not crash pruning.
+        for path in (j.output_path, j.log_path):
+            if path is None:
+                continue
+            try:
+                Path(path).unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 # ── Endpoints ────────────────────────────────────────────────────────────────
@@ -153,8 +172,11 @@ class RunBody(BaseModel):
     # (see stats/dsr.py's n_trials<2 guard) — reject at the boundary.
     n_trials: int = Field(ge=2)
     seed: int = 42
-    n_resamples: int = 10_000
-    n_permutations: int = 10_000
+    # GROUP E2 (judgment-day round 3): n_resamples/n_permutations = 0 used
+    # to reach `np.percentile` on an empty distribution downstream
+    # (IndexError) instead of being rejected here.
+    n_resamples: int = Field(default=10_000, ge=1)
+    n_permutations: int = Field(default=10_000, ge=1)
     capital: Optional[float] = None
 
 
@@ -301,7 +323,11 @@ async def run_robustness(body: RunBody) -> dict:
             except Exception:
                 pass
 
-    asyncio.create_task(_watch(), name=f"robustness-watch-{job_id}")
+    # GROUP I2 (judgment-day round 3): hold a strong reference until done —
+    # see `_BACKGROUND_TASKS` module-level comment.
+    watch_task = asyncio.create_task(_watch(), name=f"robustness-watch-{job_id}")
+    _BACKGROUND_TASKS.add(watch_task)
+    watch_task.add_done_callback(_BACKGROUND_TASKS.discard)
 
     logger.info(
         "Robustness job %s started: source_dir=%s n_trials=%s pid=%s",

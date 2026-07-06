@@ -41,7 +41,11 @@ from backend_nautilus.analysis.stats.whatif import run_whatif
 # paths (previously inf/nan-poisoned, now clamped drawdown=100% semantics) —
 # a value-semantics change under the same unchanged schema string, which is
 # less honest than bumping.
-SCHEMA_VERSION = "familia_a/3"
+# Bumped to /4 (judgment-day round 3 re-judge, FIX 1): Group C changed the
+# published `MonteCarloBlock.p_value`/`percentile_rank` VALUES (p_value
+# direction + smoothing + degenerate-constants handling) under the same
+# unchanged schema string — same precedent as the /3 bump above.
+SCHEMA_VERSION = "familia_a/4"
 
 
 def run(

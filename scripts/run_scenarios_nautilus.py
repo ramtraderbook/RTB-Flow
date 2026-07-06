@@ -35,6 +35,7 @@ import json
 import logging
 import os
 import sys
+import traceback
 from datetime import date
 
 # -- Path setup ---------------------------------------------------------------
@@ -242,6 +243,10 @@ def _print_summary(report) -> None:
         exit_model_str = report.baseline_metrics.exit_model or "N/A (pre-exit_model artifact)"
         print(f"  exit_model:    {exit_model_str}")
         print(f"  execution_mode: {report.baseline_metrics.execution_mode}")
+        # GROUP A (judgment-day round 3): validation_status was already
+        # read back from metrics.json into SegmentMetrics but never
+        # surfaced here.
+        print(f"  validation_status: {report.baseline_metrics.validation_status}")
     if report.inconclusive:
         print("  promotion_gate: INCONCLUSIVE (no positive baseline edge to stress)")
     else:
@@ -260,8 +265,14 @@ def _print_summary(report) -> None:
 
 def _write_summary_md(report, path: str) -> None:
     exit_model_str = "N/A (pre-exit_model artifact)"
+    validation_status_str = "N/A"
     if report.baseline_metrics is not None:
         exit_model_str = report.baseline_metrics.exit_model or exit_model_str
+        # judgment-day round 3 re-judge (FIX 9): a pre-read-back artifact can
+        # leave `validation_status` as `None` — without the fallback this
+        # rendered the literal string "None" in the markdown summary instead
+        # of the "N/A" used elsewhere for missing metadata.
+        validation_status_str = report.baseline_metrics.validation_status or "N/A"
     lines = [
         f"# Stress Scenarios — {report.run.strategy}",
         "",
@@ -270,6 +281,8 @@ def _write_summary_md(report, path: str) -> None:
         # A1 (judgment-day round 2): disclose the exit model that produced
         # the baseline (never surfaced before this fix).
         f"- Exit model: {exit_model_str}",
+        # GROUP A (judgment-day round 3): disclose validation_status too.
+        f"- validation_status: {validation_status_str}",
         "",
         "## Scenarios",
         "",
@@ -307,6 +320,26 @@ def main(argv: list[str] | None = None) -> int:
         format="%(asctime)s [%(levelname)s] %(message)s",
     )
 
+    try:
+        return _run(args)
+    except ScenarioError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return _EXIT_CODE_ABORT
+    except Exception as exc:  # noqa: BLE001 — GROUP D (judgment-day round 3):
+        # any non-domain exception (FileExistsError, OSError,
+        # PermissionError, ...) must still map to the abort exit code, not
+        # an unhandled traceback with exit 1 (== REJECT conflation).
+        # ScenarioError is caught above first so its message/exit code are
+        # unchanged.
+        # judgment-day round 3 re-judge (FIX 7): print the full traceback
+        # too — an operator needs the stack, not just `str(exc)`, to debug
+        # a non-domain crash.
+        traceback.print_exc(file=sys.stderr)
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return _EXIT_CODE_ABORT
+
+
+def _run(args: argparse.Namespace) -> int:
     specs = _build_specs(args.fee_multiplier, args.slippage_multiplier)
 
     est_wall_s = _print_plan(

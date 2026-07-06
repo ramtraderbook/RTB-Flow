@@ -9,6 +9,7 @@ puro I/O + parseo tolerante.
 from __future__ import annotations
 
 import json
+import math
 import os
 
 from backend_nautilus.analysis.contracts import (
@@ -68,6 +69,42 @@ def _read_json(path: str, filename: str) -> object:
 
 def _parse_trade(raw: dict) -> Trade:
     kwargs = {field: raw.get(field) for field in _TRADE_FIELDS}
+    # GROUP E1 (judgment-day round 3): the tolerant `.get(...)` above used
+    # to admit a trade whose `pnl_net` is None/non-numeric or whose
+    # `entry_time` is missing/None — that reaches `returns.trade_returns`
+    # or the canonical `(entry_time, id)` sort downstream as a raw
+    # `TypeError`, not a clear, actionable error. Fail loud, here, at the
+    # loader boundary instead.
+    trade_id = kwargs.get("id")
+    pnl_net = kwargs.get("pnl_net")
+    # judgment-day round 3 re-judge (FIX 2): `float('nan')` IS a `float`
+    # instance, so the isinstance-only check above let a NaN pnl_net slip
+    # through and silently NaN-poison the bootstrap/permutation CIs
+    # downstream. Reject non-finite values (NaN/Infinity) too.
+    pnl_invalid = (
+        pnl_net is None
+        or isinstance(pnl_net, bool)
+        or not isinstance(pnl_net, (int, float))
+    )
+    if not pnl_invalid:
+        # A JSON integer literal too large for a double (e.g. a 400-digit int —
+        # json.loads yields a Python int) raises OverflowError in float() before
+        # math.isfinite runs; classify it as malformed input, not an unclassified crash.
+        try:
+            pnl_invalid = not math.isfinite(float(pnl_net))
+        except OverflowError:
+            pnl_invalid = True
+    if pnl_invalid:
+        raise RobustnessInputError(
+            f"'{_TRADES_FILE}' malformado: trade id={trade_id!r} tiene pnl_net={pnl_net!r} "
+            "(esperado: numero finito) — no se puede computar returns/permutaciones con un pnl_net invalido."
+        )
+    entry_time = kwargs.get("entry_time")
+    if entry_time is None:
+        raise RobustnessInputError(
+            f"'{_TRADES_FILE}' malformado: trade id={trade_id!r} no trae 'entry_time' "
+            "— requerido para el orden canonico (entry_time, id)."
+        )
     return Trade(**kwargs)
 
 

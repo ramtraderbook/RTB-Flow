@@ -16,7 +16,7 @@ from backend_nautilus.analysis.wfo.contracts import (
 
 
 def test_schema_version_bumped_for_a2_replay_param_echo():
-    assert SCHEMA_VERSION == "familia_b_wfo/3"
+    assert SCHEMA_VERSION == "familia_b_wfo/4"
 
 
 def _seg(**overrides) -> SegmentMetrics:

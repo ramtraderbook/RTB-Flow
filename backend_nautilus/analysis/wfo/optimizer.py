@@ -52,15 +52,27 @@ def _fitness_value(seg: SegmentMetrics, fitness_metric: str) -> float:
 def _scoped_rmtree(path: str, allowed_root: str, *, context: str) -> None:
     """rmtree with the same realpath+startswith scope guard used for trial
     out_dirs above — explicit `raise WfoError`, NEVER a bare assert."""
-    if not os.path.isdir(path):
-        return
     resolved_root = os.path.realpath(allowed_root)
     resolved_path = os.path.realpath(path)
-    if not resolved_path.startswith(resolved_root + os.sep) and resolved_path != resolved_root:
+    # judgment-day round 3 re-judge (FIX 4): the previous `and resolved_path
+    # != resolved_root` allowance let `_scoped_rmtree(root, root)` delete the
+    # ENTIRE allowed root without raising. Require STRICT containment — the
+    # path must be a proper descendant of `allowed_root`, never the root
+    # itself.
+    #
+    # judgment-day round 3 re-judge (FIX 5): this scope check now runs
+    # UNCONDITIONALLY, before the `os.path.isdir` existence check below —
+    # callers (e.g. `optimizer.py::optimize_fold`'s trial out_dir, FIX 5)
+    # rely SOLELY on this guard, including for a not-yet-created path, so
+    # skipping the check on a nonexistent path would silently let an escaped
+    # path through undetected.
+    if not resolved_path.startswith(resolved_root + os.sep):
         raise WfoError(
             f"{context}: path '{resolved_path}' escapes allowed root "
             f"'{resolved_root}' — refusing rmtree outside the run's own tmp tree"
         )
+    if not os.path.isdir(path):
+        return
     shutil.rmtree(path, ignore_errors=True)
     # E3 (judgment-day round 2) — mirror of fold_runner.py's residue guard.
     if os.path.isdir(path) and os.listdir(path):
@@ -116,17 +128,18 @@ def optimize_fold(
         # Paso 3
         out_dir = os.path.join(out_root, f"fold_{spec.fold_id}_trial_{trial.number}_is")
 
-        # Paso 4 — rmtree scope-check (explicit raise, NUNCA bare assert;
-        # asserts se strippean bajo `python -O`).
-        resolved_run_root = os.path.realpath(out_root)
-        resolved_out_dir = os.path.realpath(out_dir)
-        if not resolved_out_dir.startswith(resolved_run_root + os.sep):
-            raise WfoError(
-                f"optimize_fold: trial out_dir '{resolved_out_dir}' escapes run root "
-                f"'{resolved_run_root}' — refusing rmtree outside the run's own results tree"
-            )
-        shutil.rmtree(out_dir, ignore_errors=True)
-        os.makedirs(out_dir)
+        # Paso 4 — GROUP B (judgment-day round 3), dedup'd in the round-3
+        # re-judge (FIX 5): route through `_scoped_rmtree` alone (its own
+        # realpath+startswith scope-check, now STRICT containment per FIX 4,
+        # plus the E3 residue guard) instead of duplicating an inline
+        # scope-check ahead of it — one guard, one error message. A
+        # locked-file residue on Windows used to make the subsequent
+        # `os.makedirs(out_dir)` raise a bare `FileExistsError` (not a
+        # `WfoError`), escaping `optimize_fold` as an unclassified crash.
+        _scoped_rmtree(
+            out_dir, os.path.realpath(out_root), context="optimize_fold: trial out_dir cleanup"
+        )
+        os.makedirs(out_dir, exist_ok=True)
 
         # Paso 5 — OOS-leakage runtime guard (explicit raise, no confiar
         # solo en que el codigo "por estructura" nunca pasa spec.oos_*).
@@ -175,10 +188,13 @@ def optimize_fold(
         trial.set_user_attr("source_dir", seg.source_dir)
         return fitness
 
-    # Sin `catch=`: cualquier excepcion que no sea TrialPruned aborta
-    # `study.optimize` completo (comportamiento requerido — un WfoError de
-    # fidelidad DEBE abortar el run entero, nunca demotarse a trial podado).
-    study.optimize(objective, n_trials=n_trials)
+    # GROUP I1 (judgment-day round 3): `catch=()` explicito (en vez de
+    # confiar en el default actual de Optuna) — cualquier excepcion que no
+    # sea TrialPruned aborta `study.optimize` completo (comportamiento
+    # requerido — un WfoError de fidelidad DEBE abortar el run entero,
+    # nunca demotarse a trial podado). Un futuro cambio del default de
+    # Optuna no puede silenciosamente tragarse ese invariante.
+    study.optimize(objective, n_trials=n_trials, catch=())
 
     n_completed = sum(1 for t in study.trials if t.state == optuna.trial.TrialState.COMPLETE)
 

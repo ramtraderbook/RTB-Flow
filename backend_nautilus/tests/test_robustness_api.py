@@ -83,6 +83,29 @@ def test_run_n_trials_zero_returns_422(client):
     assert resp.status_code == 422
 
 
+# ── GROUP E2 (judgment-day round 3) — n_resamples/n_permutations >= 1 ────────
+
+
+def test_run_n_resamples_zero_returns_422(client):
+    """n_resamples=0 used to reach `np.percentile` on an empty distribution
+    downstream (IndexError), instead of being rejected at the API boundary."""
+    body = {"source_dir": FIXTURE_DIR, "n_trials": 10, "n_resamples": 0}
+    resp = client.post(f"{_BASE}/run", json=body)
+    assert resp.status_code == 422
+
+
+def test_run_n_permutations_zero_returns_422(client):
+    body = {"source_dir": FIXTURE_DIR, "n_trials": 10, "n_permutations": 0}
+    resp = client.post(f"{_BASE}/run", json=body)
+    assert resp.status_code == 422
+
+
+def test_run_n_resamples_negative_returns_422(client):
+    body = {"source_dir": FIXTURE_DIR, "n_trials": 10, "n_resamples": -5}
+    resp = client.post(f"{_BASE}/run", json=body)
+    assert resp.status_code == 422
+
+
 # ── Launch with mocked subprocess ────────────────────────────────────────────
 
 def test_run_launches_subprocess_and_returns_job_id(client, tmp_path):
@@ -402,3 +425,58 @@ def test_robustness_job_outputs_write_to_scratch_dir_not_source_dir(client, tmp_
 
     # The audited source_dir itself must not have received any per-job file.
     assert list(source_dir.iterdir()) == []
+
+
+# ── GROUP H1 (judgment-day round 3): _prune_jobs must delete orphaned files ──
+
+
+def test_prune_jobs_deletes_orphaned_output_and_log_files(tmp_path):
+    """`_prune_jobs` used to only pop the evicted job from the `_JOBS` dict —
+    the `robustness_<job_id>.json` and `.log` files on disk were left behind
+    as orphans forever. Evicting a job must also delete its files."""
+    import backend_nautilus.api.robustness_routes as routes_mod
+
+    routes_mod._JOBS.clear()
+    scratch_dir = tmp_path / "_robustness_jobs"
+    scratch_dir.mkdir(parents=True)
+    logs_dir = tmp_path / "logs"
+    logs_dir.mkdir()
+
+    jobs = []
+    for i in range(routes_mod._JOBS_MAX_KEEP + 5):
+        job = routes_mod._RobustnessJob(
+            job_id=f"rob_test_{i}",
+            source_dir=str(tmp_path),
+            n_trials=10,
+            seed=42,
+            n_resamples=100,
+            n_permutations=100,
+            capital=None,
+        )
+        job.status = "done"
+        job.started_at = float(i)
+        job.output_path = scratch_dir / f"robustness_{job.job_id}.json"
+        job.log_path = logs_dir / f"robustness_{job.job_id}.log"
+        job.output_path.write_text("{}", encoding="utf-8")
+        job.log_path.write_text("log", encoding="utf-8")
+        routes_mod._JOBS[job.job_id] = job
+        jobs.append(job)
+
+    try:
+        routes_mod._prune_jobs()
+
+        remaining_ids = set(routes_mod._JOBS.keys())
+        assert len(remaining_ids) == routes_mod._JOBS_MAX_KEEP
+
+        evicted = [j for j in jobs if j.job_id not in remaining_ids]
+        assert len(evicted) == 5
+        for job in evicted:
+            assert not job.output_path.exists()
+            assert not job.log_path.exists()
+
+        kept = [j for j in jobs if j.job_id in remaining_ids]
+        for job in kept:
+            assert job.output_path.exists()
+            assert job.log_path.exists()
+    finally:
+        routes_mod._JOBS.clear()

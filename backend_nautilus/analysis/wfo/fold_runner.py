@@ -91,15 +91,20 @@ def _scoped_rmtree(path: str, allowed_root: str, *, context: str) -> None:
     round 1: harden `run_segment` itself, the shared seam both scenarios
     and WFO folds funnel through, instead of relying on each caller to
     pre-clean)."""
-    if not os.path.isdir(path):
-        return
     resolved_root = os.path.realpath(allowed_root)
     resolved_path = os.path.realpath(path)
-    if not resolved_path.startswith(resolved_root + os.sep) and resolved_path != resolved_root:
+    # judgment-day round 3 re-judge (FIX 4): require STRICT containment —
+    # the previous `and resolved_path != resolved_root` allowance let
+    # `_scoped_rmtree(root, root)` delete the ENTIRE allowed root without
+    # raising. Runs UNCONDITIONALLY, before the existence check below (FIX
+    # 5 dedup precedent — a not-yet-created escaped path must be caught too).
+    if not resolved_path.startswith(resolved_root + os.sep):
         raise WfoError(
             f"{context}: path '{resolved_path}' escapes allowed root "
             f"'{resolved_root}' — refusing rmtree outside the expected output tree"
         )
+    if not os.path.isdir(path):
+        return
     shutil.rmtree(path, ignore_errors=True)
     # E3 (judgment-day round 2): `ignore_errors=True` silently swallows a
     # locked-file error (common on Windows) — the dir can survive rmtree

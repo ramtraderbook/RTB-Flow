@@ -38,15 +38,20 @@ def _scoped_rmtree(path: str, allowed_root: str, *, context: str) -> None:
     in `run_all_scenarios` (each multiplier gets its own dir), this
     pre-run cleanup guarantees every replay writes into an empty dir.
     """
-    if not os.path.isdir(path):
-        return
     resolved_root = os.path.realpath(allowed_root)
     resolved_path = os.path.realpath(path)
-    if not resolved_path.startswith(resolved_root + os.sep) and resolved_path != resolved_root:
+    # judgment-day round 3 re-judge (FIX 4): require STRICT containment —
+    # the previous `and resolved_path != resolved_root` allowance let
+    # `_scoped_rmtree(root, root)` delete the ENTIRE allowed root without
+    # raising. Runs UNCONDITIONALLY, before the existence check below (FIX
+    # 5 dedup precedent — a not-yet-created escaped path must be caught too).
+    if not resolved_path.startswith(resolved_root + os.sep):
         raise ScenarioError(
             f"{context}: path '{resolved_path}' escapes allowed root "
             f"'{resolved_root}' — refusing rmtree outside the run's own results tree"
         )
+    if not os.path.isdir(path):
+        return
     shutil.rmtree(path, ignore_errors=True)
     # E3 (judgment-day round 2) — mirror of fold_runner.py's residue guard.
     if os.path.isdir(path) and os.listdir(path):
@@ -69,10 +74,22 @@ def _scenario_dir_name(spec: ScenarioSpec) -> str:
     (`fee_x3_x3`). Skip the append when `spec.name` already ends with the
     exact suffix we're about to add.
     """
-    if spec.fees_multiplier != 1.0:
+    fees_stressed = spec.fees_multiplier != 1.0
+    slippage_stressed = spec.slippage_multiplier != 1.0
+
+    if fees_stressed and slippage_stressed:
+        # GROUP H2 (judgment-day round 3): the old code only ever checked
+        # `fees_multiplier` first and returned immediately, so a dual-axis
+        # spec (BOTH multipliers != 1.0) silently dropped its slippage
+        # multiplier from the dir name — two dual-axis specs differing
+        # only in slippage_multiplier collided on the same output dir and
+        # overwrote each other's results. Encode BOTH multipliers.
+        suffix = f"_feex{spec.fees_multiplier:g}_slipx{spec.slippage_multiplier:g}"
+        return spec.name if spec.name.endswith(suffix) else f"{spec.name}{suffix}"
+    if fees_stressed:
         suffix = f"_x{spec.fees_multiplier:g}"
         return spec.name if spec.name.endswith(suffix) else f"{spec.name}{suffix}"
-    if spec.slippage_multiplier != 1.0:
+    if slippage_stressed:
         suffix = f"_x{spec.slippage_multiplier:g}"
         return spec.name if spec.name.endswith(suffix) else f"{spec.name}{suffix}"
     # Both multipliers 1.0 (no-stress). Apply the same endswith guard so a

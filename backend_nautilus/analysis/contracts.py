@@ -138,8 +138,13 @@ class MonteCarloBlock:
     null_sharpe_mean: float
     null_sharpe_std: float
     observed_sharpe: float
-    percentile_rank: float  # observado vs null, 0..100
-    p_value: float  # fraccion de nulls >= observado (drawdown-based)
+    percentile_rank: float  # observado vs null, 0..100 (direccion <=, sin smoothing)
+    # GROUP C (judgment-day round 3): fraccion de nulls >= observado
+    # (drawdown-based), add-one smoothed para que jamas sea exactamente 0:
+    #   p_value = (1 + count(null >= observado)) / (1 + n_permutations)
+    # Distinto de percentile_rank (direccion <=, sin smoothing) — no son
+    # el mismo numero escalado por 100.
+    p_value: float
     maxdd_p95: float
     maxdd_p99: float
 
@@ -173,7 +178,7 @@ class WhatIfBlock:
 
 @dataclass(frozen=True)
 class RobustnessReport:
-    schema_version: str  # "familia_a/3"
+    schema_version: str  # "familia_a/4"
     seed: int  # ECHOED
     generated_at: str  # ISO8601 — solo metadata, NUNCA usado en un calculo
     run: RunIdentity

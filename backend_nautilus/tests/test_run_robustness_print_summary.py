@@ -63,7 +63,7 @@ def _make_report(exit_model="native_bracket"):
         missed_signal_pnl=9.0, missed_fraction=0.1,
     )
     return RobustnessReport(
-        schema_version="familia_a/3", seed=42, generated_at="2026-07-05T00:00:00+00:00",
+        schema_version="familia_a/4", seed=42, generated_at="2026-07-05T00:00:00+00:00",
         run=run, bootstrap=bootstrap, montecarlo=montecarlo, overfit_stats=overfit, whatif=whatif,
     )
 

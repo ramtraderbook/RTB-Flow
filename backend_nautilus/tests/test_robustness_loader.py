@@ -268,3 +268,111 @@ def test_load_run_require_fidelity_false_bypasses_guard(tmp_path):
     # that perform their own, more specific fidelity guard right after.
     inputs = load_run(str(tmp_path), require_fidelity=False)
     assert inputs.metrics["execution_mode"] == "compat_fixed_slippage"
+
+
+# ── GROUP E1 (judgment-day round 3) — input validation, fail-loud ───────────
+
+
+def _write_run_with_trade(tmp_path, trade_overrides: dict):
+    trades_path = tmp_path / "trades.json"
+    metrics_path = tmp_path / "metrics.json"
+    equity_path = tmp_path / "equity.json"
+
+    base_trade = {
+        "id": 1,
+        "strategy_name": "fidelity_probe",
+        "direction": "LONG",
+        "entry_time": 1700000000000,
+        "exit_time": 1700000300000,
+        "entry_price": 50000.0,
+        "exit_price": 50010.0,
+        "exit_reason": "tp",
+        "pnl_gross": 10.0,
+        "pnl_net": 10.0,
+        "pnl_pct": 0.01,
+        "duration_seconds": 300.0,
+        "max_favorable": 10.0,
+        "max_adverse": 0.0,
+        "convergence_score": 1,
+        "market_mode": "RANGE",
+        "position_size_usdt": 1000.0,
+        "leverage": 5,
+        "entry_fee": 0.5,
+        "exit_fee": 0.5,
+        "is_partial": False,
+    }
+    base_trade.update(trade_overrides)
+    trades_path.write_text(json.dumps([base_trade]), encoding="utf-8")
+    metrics_path.write_text(
+        json.dumps(
+            {
+                "capital": 500.0,
+                "strategy": "fidelity_probe",
+                "date_from": "2026-01-01",
+                "date_to": "2026-01-02",
+                "execution_mode": "nautilus_trade_fill",
+                "validation_status": "VALIDATED",
+            }
+        ),
+        encoding="utf-8",
+    )
+    equity_path.write_text("[]", encoding="utf-8")
+
+
+def test_null_pnl_net_raises_robustness_input_error_not_type_error(tmp_path):
+    """A trade with `pnl_net=None` used to reach `returns.trade_returns` /
+    trade sort as a raw `TypeError`, not a clear `RobustnessInputError`."""
+    _write_run_with_trade(tmp_path, {"pnl_net": None})
+
+    with pytest.raises(RobustnessInputError, match="pnl_net"):
+        load_run(str(tmp_path))
+
+
+def test_non_numeric_pnl_net_raises_robustness_input_error(tmp_path):
+    _write_run_with_trade(tmp_path, {"pnl_net": "not-a-number"})
+
+    with pytest.raises(RobustnessInputError, match="pnl_net"):
+        load_run(str(tmp_path))
+
+
+def test_nan_pnl_net_raises_robustness_input_error(tmp_path):
+    """judgment-day round 3 re-judge (FIX 2): `float('nan')` IS a `float`
+    instance, so the isinstance-only check let a NaN pnl_net slip through
+    and silently NaN-poison the bootstrap/permutation CIs downstream."""
+    _write_run_with_trade(tmp_path, {"pnl_net": float("nan")})
+
+    with pytest.raises(RobustnessInputError, match="pnl_net"):
+        load_run(str(tmp_path))
+
+
+def test_infinite_pnl_net_raises_robustness_input_error(tmp_path):
+    _write_run_with_trade(tmp_path, {"pnl_net": float("inf")})
+
+    with pytest.raises(RobustnessInputError, match="pnl_net"):
+        load_run(str(tmp_path))
+
+
+def test_huge_int_pnl_net_raises_robustness_input_error(tmp_path):
+    """A JSON integer literal too large for a double (json.loads yields a
+    Python int) makes float(pnl_net) raise OverflowError; it must be
+    classified as malformed input, not escape as an unclassified crash."""
+    _write_run_with_trade(tmp_path, {"pnl_net": 10**400})
+
+    with pytest.raises(RobustnessInputError, match="pnl_net"):
+        load_run(str(tmp_path))
+
+
+def test_zero_pnl_net_is_accepted(tmp_path):
+    """A finite pnl_net of exactly 0 must still pass the guard."""
+    _write_run_with_trade(tmp_path, {"pnl_net": 0.0})
+
+    inputs = load_run(str(tmp_path))
+
+    assert inputs.trades[0].pnl_net == 0.0
+
+
+def test_missing_entry_time_raises_robustness_input_error(tmp_path):
+    _write_run_with_trade(tmp_path, {"entry_time": None})
+
+    with pytest.raises(RobustnessInputError, match="entry_time"):
+        load_run(str(tmp_path))

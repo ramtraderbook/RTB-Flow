@@ -385,7 +385,11 @@ def test_rmtree_scope_check_raises_before_any_rmtree_call(tmp_path, monkeypatch)
     monkeypatch.setattr("backend_nautilus.analysis.wfo.optimizer.os.path.realpath", fake_realpath)
 
     spec = _fold_spec()
-    with pytest.raises(WfoError, match="escapes run root"):
+    # judgment-day round 3 re-judge (FIX 5): the inline scope-check ahead of
+    # `_scoped_rmtree` was dedup'd away — `_scoped_rmtree` alone now raises,
+    # with its own "escapes allowed root" wording (context-prefixed) instead
+    # of the removed inline check's "escapes run root" text.
+    with pytest.raises(WfoError, match="escapes allowed root"):
         optimize_fold(
             spec,
             base_dict=_base_dict(),
@@ -619,3 +623,118 @@ def test_fold_trials_tmp_dir_removed_after_optimize_fold_output_dirs_kept(tmp_pa
     for trial_num in range(3):
         assert os.path.isdir(os.path.join(out_root, f"fold_0_trial_{trial_num}_is"))
     assert os.path.isdir(os.path.join(out_root, "fold_0_oos"))
+
+
+def test_trial_out_dir_residue_raises_wfo_error_not_file_exists_error(tmp_path, monkeypatch):
+    """GROUP B (judgment-day round 3): the per-trial `out_dir` cleanup used
+    to call bare `shutil.rmtree(out_dir, ignore_errors=True)` followed by
+    `os.makedirs(out_dir)` WITHOUT `exist_ok=True` and without the E3
+    residue guard `_scoped_rmtree` already has. On Windows a locked-file
+    residue left rmtree's ignore_errors silently swallowed made
+    `os.makedirs` raise a bare `FileExistsError` that escapes `optimize_fold`
+    entirely (not a `WfoError`) — conflating an infra failure with a
+    generic crash. This must now route through `_scoped_rmtree`, which
+    raises `WfoError` on residue."""
+
+    def fake_run(*args, **kwargs):
+        raise AssertionError("subprocess.run must never be called when trial out_dir residue guard fires")
+
+    monkeypatch.setattr("backend_nautilus.analysis.wfo.fold_runner.subprocess.run", fake_run)
+    # Simulate a locked file that ignore_errors=True rmtree cannot remove.
+    monkeypatch.setattr("backend_nautilus.analysis.wfo.optimizer.shutil.rmtree", lambda *a, **k: None)
+
+    out_root = str(tmp_path / "out")
+    out_dir = os.path.join(out_root, "fold_0_trial_0_is")
+    os.makedirs(out_dir)
+    with open(os.path.join(out_dir, "locked_file.txt"), "w", encoding="utf-8") as fh:
+        fh.write("residue")
+
+    spec = _fold_spec()
+    with pytest.raises(WfoError, match="residue"):
+        optimize_fold(
+            spec,
+            base_dict=_base_dict(),
+            strategy=_STRATEGY,
+            space=_space(),
+            n_trials=1,
+            fitness_metric="sharpe_ratio",
+            min_trades=1,
+            seed=42,
+            out_root=out_root,
+            tmp_root=str(tmp_path / "tmp"),
+            **_replay_kwargs(),
+        )
+
+
+def test_trial_out_dir_fresh_create_still_works_with_exist_ok(tmp_path, monkeypatch):
+    """Sanity: routing the trial out_dir cleanup through `_scoped_rmtree` +
+    `os.makedirs(..., exist_ok=True)` must not regress the normal
+    (non-residue) path — a fresh out_dir is still created and used."""
+
+    def fake_run(argv, capture_output, text, timeout, encoding=None, errors=None):
+        _write_synthetic_for_argv(argv)
+        return subprocess.CompletedProcess(argv, returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr("backend_nautilus.analysis.wfo.fold_runner.subprocess.run", fake_run)
+
+    out_root = str(tmp_path / "out")
+    spec = _fold_spec()
+    result = optimize_fold(
+        spec,
+        base_dict=_base_dict(),
+        strategy=_STRATEGY,
+        space=_space(),
+        n_trials=1,
+        fitness_metric="sharpe_ratio",
+        min_trades=1,
+        seed=42,
+        out_root=out_root,
+        tmp_root=str(tmp_path / "tmp"),
+        **_replay_kwargs(),
+    )
+
+    assert result.n_completed_trials == 1
+    assert os.path.isdir(os.path.join(out_root, "fold_0_trial_0_is"))
+
+
+def test_study_optimize_called_with_explicit_catch_empty_tuple(tmp_path, monkeypatch):
+    """GROUP I1 (judgment-day round 3): `study.optimize(...)` relies on
+    Optuna's CURRENT default of `catch=()` (no exception type is demoted to
+    a pruned trial) — this invariant is load-bearing (see this module's
+    docstring: a fidelity WfoError must abort the whole run, never become a
+    pruned trial) but was never pinned explicitly. A future Optuna version
+    changing its default could silently swallow a WfoError. Pass
+    `catch=()` explicitly so the invariant can never silently drift."""
+
+    def fake_run(argv, capture_output, text, timeout, encoding=None, errors=None):
+        _write_synthetic_for_argv(argv)
+        return subprocess.CompletedProcess(argv, returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr("backend_nautilus.analysis.wfo.fold_runner.subprocess.run", fake_run)
+
+    captured_kwargs = {}
+    real_optimize = optuna.study.Study.optimize
+
+    def spy_optimize(self, func, n_trials=None, **kwargs):
+        captured_kwargs.update(kwargs)
+        return real_optimize(self, func, n_trials=n_trials, **kwargs)
+
+    monkeypatch.setattr(optuna.study.Study, "optimize", spy_optimize)
+
+    spec = _fold_spec()
+    optimize_fold(
+        spec,
+        base_dict=_base_dict(),
+        strategy=_STRATEGY,
+        space=_space(),
+        n_trials=1,
+        fitness_metric="sharpe_ratio",
+        min_trades=1,
+        seed=42,
+        out_root=str(tmp_path / "out"),
+        tmp_root=str(tmp_path / "tmp"),
+        **_replay_kwargs(),
+    )
+
+    assert "catch" in captured_kwargs
+    assert captured_kwargs["catch"] == ()

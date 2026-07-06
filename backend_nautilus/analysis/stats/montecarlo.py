@@ -65,13 +65,19 @@ def run_montecarlo(
     observed_maxdd = _max_drawdown_pct(pnl_net, initial_capital) if n > 0 else 0.0
 
     if n < 2:
+        # GROUP C (judgment-day round 3): with no real permutation
+        # distribution, both fields must be mutually consistent under the
+        # add-one-smoothed >= formula below (a "distribution" of zero
+        # samples degenerates to p_value=1.0 and — since there is nothing
+        # to rank the observed value against — percentile_rank=100.0, NOT
+        # the old 50.0/1.0 mismatched pair).
         return MonteCarloBlock(
             n_permutations=int(n_permutations),
             method="trade_order_permutation",
             null_sharpe_mean=observed_sharpe,
             null_sharpe_std=0.0,
             observed_sharpe=observed_sharpe,
-            percentile_rank=50.0,
+            percentile_rank=100.0,
             p_value=1.0,
             maxdd_p95=observed_maxdd,
             maxdd_p99=observed_maxdd,
@@ -91,9 +97,26 @@ def run_montecarlo(
     null_sharpe_mean = float(np.mean(sharpe_dist))
     null_sharpe_std = float(np.std(sharpe_dist, ddof=1))
 
-    # Headline basado en drawdown (ver docstring del modulo): fraccion de
-    # orderings permutados que fueron a lo sumo tan benignos como lo real.
-    p_value = float(np.mean(maxdd_dist <= observed_maxdd))
+    # GROUP C (judgment-day round 3): p_value and percentile_rank are
+    # DELIBERATELY distinct metrics now — see MonteCarloBlock.p_value
+    # contract comment in contracts.py for the exact wording this must
+    # match.
+    #
+    # p_value = probability that a random trade-ordering produces a
+    # max-drawdown AT LEAST AS BAD as observed (>= direction), with
+    # add-one smoothing so it can never be exactly 0.0 even when no
+    # permutation reaches the observed drawdown:
+    #   p_value = (1 + count(maxdd_dist >= observed_maxdd)) / (1 + n_permutations)
+    # LOW p_value -> observed sits at the worst (rare, notable) extreme of
+    # the null. HIGH p_value -> observed is unremarkable vs random order.
+    #
+    # percentile_rank = where the observed value sits in the null,
+    # 0..100, using the (non-smoothed) <= direction: fraction of
+    # permutations no worse than observed, scaled to a percentage. This is
+    # NOT a trivial ×100 of p_value — different direction, different
+    # smoothing.
+    count_ge_observed = int(np.sum(maxdd_dist >= observed_maxdd))
+    p_value = float((1 + count_ge_observed) / (1 + n_permutations))
     percentile_rank = float(np.mean(maxdd_dist <= observed_maxdd) * 100.0)
     maxdd_p95, maxdd_p99 = np.percentile(maxdd_dist, [95, 99])
 
