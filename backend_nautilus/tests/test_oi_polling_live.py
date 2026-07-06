@@ -89,9 +89,9 @@ class TestInjectOiLive:
             actor.inject_oi_live(10000.0 + i * 0.1, ts)
 
         trend = actor._registry.get("oi_trend_4h")
-        # Should be "up", "down", or "flat" — not None
+        # _calc_trend returns "rising"/"falling"/"flat" (never "up"/"down") — not None
         assert trend is not None
-        assert trend in ("up", "down", "flat")
+        assert trend in ("rising", "falling", "flat")
 
     def test_inject_does_not_require_oi_lookup(self):
         """inject_oi_live works even when OILookup has no parquet data (empty data_dir)."""
