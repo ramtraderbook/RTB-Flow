@@ -279,6 +279,18 @@ class YAMLSignalStrategy(Strategy):
         # warning, so a kernel-less harness / genuinely cache-less run does not
         # spam one warning per slice.
         self._native_partial_close_no_cache_warned_positions: set = set()
+        # Finding A (nautilus/native-bracket-exits/latency-sl-overfill-fix): client
+        # order ids of DEFENSIVE flatten orders submitted by
+        # `_guard_bracket_overfill_flip` to unwind a naked reverse position left by
+        # a stale-reduce_only SL overfill under a venue LatencyModel. Their fills are
+        # LEDGER-NEUTRAL (fees recorded, but never fabricated into an entry row nor
+        # attached as a normal exit) so the compensating unwind cannot corrupt the
+        # native trade ledger. Empty (and this guard never fires) in the DEFAULT
+        # zero-latency path — the resize applies synchronously before the SL fires.
+        self._native_compensating_close_ids: set = set()
+        # Guard against re-entrant flatten submissions while one is already in-flight
+        # for the same overfill (defense against a multi-slice reverse).
+        self._native_overfill_flatten_in_flight: bool = False
 
     # ── Lifecycle ─────────────────────────────────────────────────────────────
 
@@ -1596,6 +1608,18 @@ class YAMLSignalStrategy(Strategy):
         if fill.get("commission") is not None:
             self._native_ledger.record_commission(fill)
 
+        # Finding A: a DEFENSIVE flatten fill (see `_guard_bracket_overfill_flip`)
+        # unwinds a naked reverse the stale reduce_only clamp opened under latency.
+        # Its commission is already recorded above; it must be LEDGER-NEUTRAL — never
+        # fabricate an entry row from it, never attach it as a normal exit. The
+        # in-flight flag is cleared once the flatten confirms. No-op set in the
+        # DEFAULT path (never populated), so this branch never runs there.
+        if cid is not None and str(cid) in getattr(
+            self, "_native_compensating_close_ids", set()
+        ):
+            self._native_overfill_flatten_in_flight = False
+            return
+
         if self._native_open_trade is None:
             # CONDITION-EXIT PHANTOM-ROW FIX (engram nautilus/native-ledger/
             # condition-exit-phantom-row, mem #2483). After a synchronous inline
@@ -1850,6 +1874,122 @@ class YAMLSignalStrategy(Strategy):
                     "exit_intended_time": (self._pending_native_exit or {}).get("intended_time"),
                 }
             )
+            # Finding A: after every bracket exit fill, enforce the invariant that the
+            # net position is FLAT or the correct same-side remainder — NEVER a naked
+            # reverse. Under a venue LatencyModel the SL-resize modify can be in-flight
+            # when the SL fires, so the SL fills at its stale full qty and the
+            # stale-reduce_only clamp overfills into a reverse. This guard flattens it.
+            self._guard_bracket_overfill_flip(fill)
+
+    def _guard_bracket_overfill_flip(self, fill: dict) -> None:
+        """Defensive flatten of a naked REVERSE position left by a stale-reduce_only
+        SL overfill under a venue ``LatencyModel`` (Finding A — engram
+        nautilus/native-bracket-exits/latency-sl-overfill-fix).
+
+        Root cause: after a TP1 partial, ``_resize_bracket_sl_to_remaining`` shrinks
+        the resting full-qty SL via ``modify_order``. With a ``LatencyModel``
+        (``--latency-ms``, a SHIPPED robustness tool) that modify is IN-FLIGHT when
+        price crosses the SL, so the SL triggers at its STALE full qty. Across a
+        multi-slice thin-quote fill the SimulatedExchange ``reduce_only`` clamp reads
+        a stale position between slices and OVERFILLS, closing the remainder AND
+        opening a naked reverse (measured LONG entry 0.010, TP1 0.005, SL fills
+        0.003+0.007 → net −0.005). Real Binance strictly caps reduce-only (no flip),
+        so uncorrected the reverse rides to end-of-data and books a fabricated PnL
+        (Fable: booked −28.74 vs true ≈ −0.32), violating the inviolable
+        backtest↔real fidelity rule.
+
+        Fix: on each bracket exit fill, if the net position has crossed PAST flat to
+        the side OPPOSITE the position we were closing, submit an immediate
+        reduce_only MARKET flatten for exactly the reverse quantity. It is a NEW
+        order in a fresh match cycle, so its reduce_only clamp reads the correct
+        (non-stale) net and converges the position to flat without itself
+        overfilling. The flatten fill is ledger-neutral (see the compensating-id
+        short-circuit in ``on_order_filled``).
+
+        Determinism: purely event-driven off sim-time fills and the
+        exchange-confirmed ``portfolio.net_position`` — no wall-clock/random.
+
+        DEFAULT (zero-latency) invariance: with no latency the resize applies
+        synchronously before the SL can fire, the SL never overfills, net never
+        flips sign, and this guard never submits — behavior is byte-unchanged.
+        """
+        if not getattr(self, "_native_bracket_exits", False):
+            return
+        instrument_id = getattr(self, "_instrument_id", None)
+        if instrument_id is None:
+            return
+        if getattr(self, "_native_overfill_flatten_in_flight", False):
+            # A flatten is already queued for this reverse; do not stack another.
+            return
+        portfolio = getattr(self, "portfolio", None)
+        if portfolio is None:
+            return
+        try:
+            net = float(portfolio.net_position(instrument_id))
+        except Exception:
+            return
+
+        # The just-filled leg is a bracket EXIT; its side is the opposite of the
+        # position it was closing. A SELL exit closes a LONG → a reverse is net < 0;
+        # a BUY exit closes a SHORT → a reverse is net > 0. `order_side` is unwrapped
+        # by `_event_value` to the enum's `.value` (int) — compare robustly against
+        # both the int and any string form so the guard is representation-proof.
+        from nautilus_trader.model.enums import OrderSide
+
+        raw_side = fill.get("order_side")
+        side_txt = str(raw_side).upper()
+        is_sell_exit = raw_side == OrderSide.SELL.value or side_txt.endswith("SELL")
+        is_buy_exit = raw_side == OrderSide.BUY.value or side_txt.endswith("BUY")
+
+        _TOL = 1e-9
+        close_side = None
+        over_qty = 0.0
+        if is_sell_exit and net < -_TOL:
+            close_side = OrderSide.BUY
+            over_qty = -net
+        elif is_buy_exit and net > _TOL:
+            close_side = OrderSide.SELL
+            over_qty = net
+        if close_side is None:
+            return
+
+        qty = self._safe_native_quantity(over_qty)
+        if qty is None:
+            return
+        try:
+            order = self.order_factory.market(
+                instrument_id=instrument_id,
+                order_side=close_side,
+                quantity=qty,
+                reduce_only=True,
+            )
+        except Exception as exc:  # pragma: no cover - defensive
+            logger.critical(
+                "[native][bracket] overfill-flatten order build failed: %s: %s; "
+                "naked reverse position (net=%s) LEFT OPEN",
+                type(exc).__name__, exc, net,
+            )
+            return
+        self._native_compensating_close_ids.add(str(order.client_order_id))
+        self._record_submitted_client_order_id(order)
+        self._native_overfill_flatten_in_flight = True
+        try:
+            self.submit_order(order)
+        except Exception as exc:  # pragma: no cover - defensive
+            self._native_overfill_flatten_in_flight = False
+            logger.critical(
+                "[native][bracket] overfill-flatten submit failed: %s: %s; naked "
+                "reverse position (net=%s) LEFT OPEN",
+                type(exc).__name__, exc, net,
+            )
+            return
+        logger.critical(
+            "[native][bracket] OVERFILL detected under latency: SL fired at stale "
+            "qty and flipped the position to net=%s (naked reverse). Submitted a "
+            "reduce_only flatten of %s to restore fidelity (real venue caps "
+            "reduce-only; no flip).",
+            net, qty,
+        )
 
     def on_position_opened(self, event: Any) -> None:
         """Record Nautilus PositionOpened events for native execution."""
