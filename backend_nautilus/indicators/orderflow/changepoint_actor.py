@@ -71,7 +71,8 @@ class ChangepointActor(BaseAccumulatorActor):
 
     def _seed_all(self, replay_start_ms: int | None = None) -> None:
         # No history seeding needed — the NIG posterior is well-defined
-        # from the very first observation (spec "Warmup — Safe Defaults").
+        # from the very first observation (spec "Warmup — Fail-Closed Defaults
+        # Before Sufficient Observations").
         for tf in self._tfs:
             self._is_warmed_up[tf] = True
 

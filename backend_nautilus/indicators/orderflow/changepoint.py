@@ -248,10 +248,23 @@ class ChangepointDetector:
             return {}
 
         if state.n_obs < self._warmup_bars:
-            # Bars-since-start, 0-indexed: first observation -> run_length 0.
+            # Round-2 Judgment-Day fix: publish None (NOT 0.0/False) for the
+            # probability/detected pair during warmup — fail CLOSED, not
+            # fail-open. `TriggerEvaluator._evaluate_condition` (backend_nautilus/
+            # signals/trigger_evaluator.py) treats a None registry value as
+            # "condition NOT met" for EVERY operator (<, >, ==, ...) — see
+            # `value = self.registry.get(...); if value is None: return False`
+            # BEFORE the operator is ever applied. Publishing 0.0/False used to
+            # make a calm-regime filter like `changepoint_prob_5m < 0.3`
+            # evaluate vacuously TRUE for the first `warmup_bars` observations
+            # of each timeframe — a signal firing on ABSENCE of evidence.
+            # `changepoint_run_length_{tf}` is left as a real bars-since-start
+            # count (0-indexed) — it is a meaningful, non-vacuous quantity
+            # during warmup, not a probability/verdict, so there is no
+            # fail-open footgun to close here.
             return {
-                f"changepoint_prob_{tf}": 0.0,
-                f"changepoint_detected_{tf}": False,
+                f"changepoint_prob_{tf}": None,
+                f"changepoint_detected_{tf}": None,
                 f"changepoint_run_length_{tf}": state.n_obs - 1,
             }
 

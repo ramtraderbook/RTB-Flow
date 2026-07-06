@@ -236,6 +236,15 @@ Nautilus fresco sobre una ventana diferente. Tolerable bajo el régimen
 SCREENING-only (son señales, no PnL) — relevante solo cuando se rebuildea el cache
 de Cribado.
 
+**Warmup fail-closed (Round-2 Judgment-Day fix):** antes de `CHANGEPOINT_WARMUP_BARS`
+(default `20`) observaciones por timeframe, `changepoint_prob_{tf}` y
+`changepoint_detected_{tf}` se publican como `None` — NO `0.0`/`False`. `TriggerEvaluator`
+trata cualquier valor `None` del registry como "condición NO cumplida" para cualquier
+operador (`<`, `>`, `==`, ...), así que una condición de régimen calmo tipo
+`changepoint_prob_5m < 0.3` nunca se cumple vacuamente durante el warmup de cada TF.
+`changepoint_run_length_{tf}` sigue siendo un conteo real de barras desde el arranque
+(no `None`) — no es una probabilidad/veredicto, así que no hay riesgo fail-open ahí.
+
 ---
 
 ## Tier 3 — DEUDA TÉCNICA (no usar) (~112 indicadores)

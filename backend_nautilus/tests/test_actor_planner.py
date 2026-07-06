@@ -140,7 +140,7 @@ def test_compat_mode_appends_depth_actor_for_dom_strategy():
     )
     assert "DepthSnapshotActor" in plan.actors
     assert plan.unsupported == []
-    # The 22 canonical actors stay intact, DepthSnapshotActor appended after them.
+    # The 26 canonical actors stay intact, DepthSnapshotActor appended after them.
     assert plan.actors[: len(FULL_ACTOR_ORDER)] == list(FULL_ACTOR_ORDER)
     assert plan.actors[-1] == "DepthSnapshotActor"
 
@@ -193,7 +193,7 @@ def test_dependency_plan_is_subset_of_full_plan(strategy_name):
 
     DepthSnapshotActor, WallActor, StackingActor and ExhaustionActor are the
     intentional exceptions: all four are additive/gated (design D2/D6, slice
-    2 §7), NOT part of FULL_ACTOR_ORDER's canonical 22, and appended only
+    2 §7), NOT part of FULL_ACTOR_ORDER's canonical 26, and appended only
     when a strategy references a key they publish (dom_* / wall / stacking /
     exhaustion keys respectively).
     """
@@ -246,7 +246,7 @@ def test_ordering_respects_full_actor_order(strategy_name):
     """Actors in the dependency plan appear in the same order as FULL_ACTOR_ORDER.
 
     DepthSnapshotActor, WallActor, StackingActor and ExhaustionActor are
-    order-independent (design "Append the depth actor after the 22 canonical
+    order-independent (design "Append the depth actor after the 26 canonical
     actors" / slice 2 §7) — none is in FULL_ACTOR_ORDER, so all four are
     excluded from this check and instead asserted to trail the canonical
     actors, in append order (Depth, then Wall, then Stacking, then
@@ -968,7 +968,7 @@ def test_strategy_with_exhaustion_signal_pulls_in_exhaustion_actor_and_is_valida
 
 def test_canonical_full_actor_plan_unchanged_by_exhaustion_port():
     """ExhaustionActor is additive/gated — NOT part of FULL_ACTOR_ORDER, so the
-    canonical 22-actor plan must stay intact."""
+    canonical 26-actor plan must stay intact."""
     plan = full_actor_plan()
     assert "ExhaustionActor" not in plan.actors
     assert len(plan.actors) == len(FULL_ACTOR_ORDER)

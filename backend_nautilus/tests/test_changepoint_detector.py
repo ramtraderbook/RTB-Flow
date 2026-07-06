@@ -128,6 +128,8 @@ def test_hard_break_collapses_map_run_length_and_spikes_prob():
 
 
 def test_changepoint_prob_strictly_in_unit_interval():
+    """During warmup prob is None (fail-closed, Round-2 fix) — only assert the
+    [0, 1] range once the detector trusts the raw posterior (post-warmup)."""
     det = ChangepointDetector()
     rng = random.Random(2024)
     ts = 0
@@ -137,6 +139,10 @@ def test_changepoint_prob_strictly_in_unit_interval():
         det.update("5m", x, now_ts_ms=ts)
         ind = det.get_all_indicators("5m")
         prob = ind["changepoint_prob_5m"]
+        if i < CHANGEPOINT_WARMUP_BARS - 1:
+            # n_obs == i + 1 after this update; warmup holds while n_obs < WARMUP_BARS.
+            assert prob is None, f"step {i}: expected None during warmup, got {prob}"
+            continue
         assert 0.0 <= prob <= 1.0, f"step {i}: prob out of [0,1] range: {prob}"
 
 
@@ -192,15 +198,20 @@ def test_truncation_caps_vector_and_renormalizes():
 
 
 # ---------------------------------------------------------------------------
-# Slice 2 — Warmup safe defaults
+# Slice 2 — Warmup fail-closed defaults (None, never 0.0/False)
 # ---------------------------------------------------------------------------
 
 def test_first_observation_safe_defaults_no_crash():
+    """Warmup fails CLOSED: prob/detected are None (never 0.0/False), so a
+    `changepoint_prob_5m < threshold` calm-regime filter cannot fire
+    vacuously true on absence of evidence (Round-2 Judgment-Day fix).
+    `changepoint_run_length_5m` stays a real, non-vacuous bars-since-start
+    count."""
     det = ChangepointDetector()
     det.update("5m", 12.5, now_ts_ms=1000)
     ind = det.get_all_indicators("5m")
-    assert ind["changepoint_prob_5m"] == 0.0
-    assert ind["changepoint_detected_5m"] is False
+    assert ind["changepoint_prob_5m"] is None
+    assert ind["changepoint_detected_5m"] is None
     assert ind["changepoint_run_length_5m"] == 0
 
 

@@ -167,10 +167,15 @@ class ChangepointDetector:
     # keys: changepoint_prob_{tf}, changepoint_detected_{tf}, changepoint_run_length_{tf}
 ```
 
-Warmup (spec "Safe Defaults"): before `WARMUP_BARS` obs → `prob=0.0`, `detected=False`,
-`run_length=count`. NOT `None` — a BOCPD posterior is well-defined from obs 1; `0.0` is the
-honest "no break yet". `now_ts_ms=None` at the seam raises `MissingSimTimeError`
-(`indicators/errors.py`) — no wall-clock fallback.
+Warmup (spec "Fail-Closed Defaults", Round-2 Judgment-Day fix — supersedes the original
+"Safe Defaults" `0.0`/`False` contract): before `WARMUP_BARS` obs → `prob=None`, `detected=None`,
+`run_length=count`. The original `0.0`/`False` choice was fail-OPEN: `TriggerEvaluator`
+short-circuits any `None` registry value to "condition not met" for every operator, so a
+`changepoint_prob_5m < 0.3` calm-regime filter fired vacuously TRUE on `0.0` during warmup. `None`
+makes the same filter correctly NOT-MET during warmup. `run_length` stays a real, non-vacuous
+bars-since-start count (not `None`) — there is no probability/verdict fail-open risk there.
+`now_ts_ms=None` at the seam raises `MissingSimTimeError` (`indicators/errors.py`) — no
+wall-clock fallback.
 
 **Planner edits** (`actor_planner.py`):
 
@@ -190,7 +195,7 @@ STRICT mode then admits referencing YAMLs as `VALIDATED` (spec "Planner Integrat
 | Unit (pure) | Injected break fires within N bars; calm → no false break | Synthetic series: 200 calm N(0,1) + step to N(8,1); assert `prob` spikes, `run_length`→0 |
 | Unit (pure) | Determinism | Two runs over identical 5k series → bit-exact `prob/detected/run_length` |
 | Unit (pure) | Numerical stability | 10k calm obs: no NaN/inf, `sum(exp(logp))==1±1e-9` each step, vector length ≤ R_max+1 |
-| Unit (pure) | Warmup | obs 1 → `0.0/False/0`, no raise; `run_length` grows monotonically |
+| Unit (pure) | Warmup | obs 1 → `None/None/0` (fail-closed), no raise; `run_length` grows monotonically |
 | Actor | Planner instantiates for referencing YAML; ordered after DeltaActor | `test_actor_planner.py` |
 | Actor | Throttle never alters posterior | Same series throttled vs not → identical internal `logp` |
 | Fidelity | No wall-clock | `test_no_wall_clock_backtest_paths.py` scans new files |

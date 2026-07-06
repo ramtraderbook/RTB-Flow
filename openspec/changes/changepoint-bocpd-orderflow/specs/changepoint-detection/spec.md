@@ -191,22 +191,29 @@ recursive math.
 - **THEN** the internal run-length posterior vectors are bit-identical in both runs; only the
   number of registry `set()` calls differs
 
-### Requirement: Warmup — Safe Defaults Before Sufficient Observations
+### Requirement: Warmup — Fail-Closed Defaults Before Sufficient Observations
 
 Before the calculator has processed at least `CHANGEPOINT_WARMUP_BARS` (default `20`)
-observations for a given timeframe, the actor SHALL publish safe, non-crashing default values
-rather than `None`: `changepoint_prob_{tf} = 0.0`, `changepoint_detected_{tf} = False`,
-`changepoint_run_length_{tf}` equal to the count of observations processed so far (growing from
-`0`). This differs from the `None`-warmup convention used by percentile/window-based
-indicators because a BOCPD posterior is mathematically well-defined from the very first
-observation (a single-point Normal-Gamma prior); publishing `0.0`/`False`/growing run length is
-the honest reflection of "no break has been observed yet," not a fabricated placeholder.
+observations for a given timeframe, the actor SHALL publish `changepoint_prob_{tf} = None` and
+`changepoint_detected_{tf} = None` — never `0.0`/`False`. `changepoint_run_length_{tf}` remains a
+non-crashing default equal to the count of observations processed so far (growing from `0`),
+since it is a meaningful, non-vacuous bars-since-start count, not a probability/verdict.
 
-#### Scenario: First observation publishes safe defaults, not a crash
+**Round-2 Judgment-Day fix (this requirement supersedes an earlier `0.0`/`False` warmup
+contract):** publishing `0.0`/`False` during warmup was a fail-OPEN footgun.
+`TriggerEvaluator._evaluate_condition` (`backend_nautilus/signals/trigger_evaluator.py`) treats a
+`None` registry value as "condition NOT met" for every comparison operator (`<`, `>`, `==`, ...) —
+it short-circuits to `False` BEFORE the operator is ever applied. A calm-regime filter such as
+`changepoint_prob_5m < 0.3` therefore evaluated vacuously TRUE for the first `warmup_bars`
+observations of every timeframe when the published value was `0.0` — a signal firing on ABSENCE
+of evidence rather than on a genuine calm-regime reading. Publishing `None` instead makes the
+same condition correctly evaluate to NOT-MET during warmup, for any operator.
+
+#### Scenario: First observation publishes fail-closed defaults, not a crash
 
 - **GIVEN** the actor has just started; the very first `5m` bar closes
 - **WHEN** the changepoint keys are queried immediately after that bar close
-- **THEN** `changepoint_prob_5m == 0.0`, `changepoint_detected_5m == False`,
+- **THEN** `changepoint_prob_5m is None`, `changepoint_detected_5m is None`,
   `changepoint_run_length_5m == 0`; no exception is raised
 
 #### Scenario: Run length grows monotonically during warmup absent a break
@@ -216,6 +223,15 @@ the honest reflection of "no break has been observed yet," not a fabricated plac
 - **WHEN** `changepoint_run_length_5m` is queried after the 10th bar
 - **THEN** the value is `9` or `10` (consistent with the number of bars since start), never
   `None` and never negative
+
+#### Scenario: A calm-regime condition never fires vacuously true during warmup
+
+- **GIVEN** a YAML strategy condition `changepoint_prob_5m < 0.3` and a `5m` timeframe with
+  fewer than `CHANGEPOINT_WARMUP_BARS` observations processed
+- **WHEN** `TriggerEvaluator._evaluate_condition` resolves that condition
+- **THEN** the condition evaluates to NOT-MET (`False`), because the registry value is `None`
+  and `TriggerEvaluator` short-circuits any `None` value to `False` before applying the
+  operator — never vacuously TRUE on absence of evidence
 
 #### Scenario: Warmup never raises on missing history
 

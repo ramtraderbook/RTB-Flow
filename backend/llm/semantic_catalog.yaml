@@ -6636,6 +6636,13 @@ orderflow:
       MAP run length (argmax_r P(r_t=r|x_1:t)) — barras desde la última ruptura
       de régimen más probable del delta_5m. Colapsa hacia 0 tras una ruptura
       dura; crece monotónicamente durante calma. SCREENING-tier only.
+      Aviso warmup: durante las primeras ~CHANGEPOINT_WARMUP_BARS barras tras el
+      arranque del actor (o un restart en live) este valor es bajo simplemente
+      porque la serie recién empieza, no porque se haya detectado una ruptura —
+      changepoint_detected_5m/changepoint_prob_5m son `None` (fail-closed) en ese
+      período. No usar `changepoint_run_length_{tf} < K` como disparador de
+      "ruptura reciente" sin combinarlo con changepoint_detected_{tf}/
+      changepoint_prob_{tf}.
   - name: "changepoint_prob_15m"
     horizon: scalping
     family: orderflow_event

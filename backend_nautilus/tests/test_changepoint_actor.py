@@ -116,8 +116,10 @@ class TestChangepointPublish:
         bar = _make_bar(1_000_000_000, "5m")
         actor.on_bar(bar)
 
-        assert registry.get("changepoint_prob_5m") is not None
-        assert registry.get("changepoint_detected_5m") is not None
+        # Round-2 Judgment-Day fix: prob/detected are None during warmup
+        # (fail-closed), only run_length is a real value at this stage.
+        assert registry.get("changepoint_prob_5m") is None
+        assert registry.get("changepoint_detected_5m") is None
         assert registry.get("changepoint_run_length_5m") is not None
         assert registry.get("changepoint_run_length_5m") == 0
 
@@ -126,7 +128,10 @@ class TestChangepointPublish:
         _start_actor(actor)
         bar = _make_bar(1_000_000_000, "5m")
         actor.on_bar(bar)  # no delta_5m set
-        assert registry.get("changepoint_prob_5m") == 0.0
+        # Warmup still fails closed (None), even though the underlying delta
+        # observation itself was defaulted to 0.0 (Round-2 Judgment-Day fix).
+        assert registry.get("changepoint_prob_5m") is None
+        assert registry.get("changepoint_detected_5m") is None
 
     def test_nan_delta_does_not_poison_posterior(self):
         # A non-finite upstream delta (NaN/inf from a degraded bar) must be
@@ -140,14 +145,19 @@ class TestChangepointPublish:
             actor.on_bar(_make_bar(1_000_000_000 * (i + 1), "5m"))
 
         # Follow the degraded bars with a clean observation; the posterior
-        # must remain finite and well-formed (not NaN).
+        # must remain finite and well-formed (not NaN). Still inside warmup
+        # (4 obs < CHANGEPOINT_WARMUP_BARS=20), so the PUBLISHED prob is None
+        # (fail-closed) — assert non-poisoning via the internal detector state
+        # instead of the (intentionally None) published indicator.
         registry.set("delta_5m", 5.0)
         actor.on_bar(_make_bar(1_000_000_000 * 10, "5m"))
 
-        prob = registry.get("changepoint_prob_5m")
-        assert prob is not None
-        assert math.isfinite(prob)
-        assert 0.0 <= prob <= 1.0
+        assert registry.get("changepoint_prob_5m") is None
+        state = actor._calc._states["5m"]
+        assert all(math.isfinite(v) for v in state.logp)
+        total = sum(math.exp(v) for v in state.logp)
+        assert 0.0 <= total <= 1.0 + 1e-9
+        assert abs(total - 1.0) < 1e-9
 
 
 # ---------------------------------------------------------------------------
@@ -207,8 +217,11 @@ class TestChangepointPerTfIndependence:
         registry.set("delta_1h", 5.0)
         bar_1h = _make_bar(1_000_000_000, "1h")
         actor.on_bar(bar_1h)
+        # Still warmup (1 obs < CHANGEPOINT_WARMUP_BARS=20) — prob is None
+        # (fail-closed, Round-2 Judgment-Day fix), but run_length is real.
         prior_1h_prob = registry.get("changepoint_prob_1h")
-        assert prior_1h_prob is not None
+        assert prior_1h_prob is None
+        assert registry.get("changepoint_run_length_1h") is not None
 
         registry.set("delta_5m", 2.0)
         bar_5m = _make_bar(1_300_000_000, "5m")

@@ -300,6 +300,7 @@ class ActorPlan:
             "planner_mode": self.planner_mode.value,
             "coverage_pct": self.coverage_pct,
             "actor_trust_tiers": self.actor_trust_tiers,
+            "depth_actor_trust_tiers": self.depth_actor_trust_tiers,
         }
 
     def actor_dependencies(self) -> dict:

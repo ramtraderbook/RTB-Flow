@@ -65,13 +65,16 @@ Verification:
 C:/Users/ramir/Desktop/RTB-Flow-v1.0/.venv-nautilus/Scripts/python.exe -m pytest backend_nautilus/tests/test_changepoint_detector.py -q
 ```
 
-## Slice 2 — Warmup Safe Defaults
+## Slice 2 — Warmup — Fail-Closed Defaults Before Sufficient Observations
 
-Goal: no-crash, non-`None` warmup values distinct from the percentile-indicator convention.
-Ties to spec requirement: "Warmup — Safe Defaults Before Sufficient Observations".
+Goal: no-crash, fail-closed warmup values (`None`) that a `< threshold` YAML condition cannot
+fire vacuously against, distinct from the percentile-indicator convention.
+Ties to spec requirement: "Warmup — Fail-Closed Defaults Before Sufficient Observations".
+
+> (superseded Round-2 Judgment-Day: was 0.0/False, now None fail-closed)
 
 - [x] 2.1 RED: add tests asserting the first observation publishes
-      `changepoint_prob_5m == 0.0`, `changepoint_detected_5m == False`,
+      `changepoint_prob_5m is None`, `changepoint_detected_5m is None`,
       `changepoint_run_length_5m == 0` — no exception raised.
 - [x] 2.2 GREEN: implement the warmup branch in `get_all_indicators(tf)` — before
       `CHANGEPOINT_WARMUP_BARS` observations for that TF, return the safe defaults instead of
