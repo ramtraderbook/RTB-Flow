@@ -108,8 +108,9 @@ def test_reclassified_indicators_have_expected_role(catalog: dict) -> None:
 
     errors: list[str] = []
 
-    # Grupo 1 + 2 + 3: esperamos 'either'
-    for name in PRICE_TAP_INDICATORS + CVD_DIVERGENCE_INDICATORS + ["net_divergence"]:
+    # Grupo 1 + 2: esperamos 'either'. (net_divergence — Grupo 3 — fue removido del
+    # catálogo en el audit del Módulo 3.0: su actor publica None en todos lados.)
+    for name in PRICE_TAP_INDICATORS + CVD_DIVERGENCE_INDICATORS:
         entry = entries.get(name)
         if entry is None:
             errors.append(f"{name}: NOT FOUND in catalog")
@@ -164,7 +165,6 @@ def test_divergence_indicators_allow_required(catalog: dict) -> None:
     for indicator, module, tf in [
         ("cvd_divergence_5m", "orderflow", "5m"),
         ("cvd_divergence_1h", "orderflow", "1h"),
-        ("net_divergence", "general", None),
     ]:
         strategy = _minimal_strategy(
             required=[
