@@ -28,7 +28,7 @@ import pandas as pd
 import pytest
 
 _PROJECT_ROOT = str(Path(__file__).resolve().parents[2])
-_NAUTILUS_ROOT = "C:/Users/ramir/Desktop/RTB-Flow-v1.0"
+_NAUTILUS_ROOT = str(Path(__file__).resolve().parents[2])
 # NOTE: pytest's own package-rootdir insertion (backend_nautilus/tests both
 # have __init__.py) may already have _PROJECT_ROOT somewhere in sys.path but
 # NOT at index 0 — a plain "if not in sys.path" guard would then let
@@ -133,7 +133,10 @@ def test_g2_no_duplication_no_loss_across_boundaries(tmp_path):
         ticks = catalog.trade_ticks(instrument_ids=[instrument_id], start=start_ns, end=end_ns)
         bars = catalog.bars(instrument_ids=[instrument_id], start=start_ns, end=end_ns)
 
-        ticks = _filter_catalog_day_boundary(ticks, end_ns, is_last_day)
+        # FIX E: type-aware exemption — ticks never keep the final-day
+        # boundary item (it belongs to the day AFTER --to), bars do (true
+        # closing bar).
+        ticks = _filter_catalog_day_boundary(ticks, end_ns, is_last_day, keep_final_day_boundary=False)
         bars = _filter_catalog_day_boundary(bars, end_ns, is_last_day)
 
         delivered_tick_events.extend(int(t.ts_event) for t in ticks)
@@ -181,7 +184,7 @@ def test_g2_final_day_closing_bar_not_dropped(tmp_path):
     ticks = catalog.trade_ticks(instrument_ids=[instrument_id], start=start_ns, end=end_ns)
     bars = catalog.bars(instrument_ids=[instrument_id], start=start_ns, end=end_ns)
 
-    filtered_ticks = _filter_catalog_day_boundary(ticks, end_ns, is_last_day)
+    filtered_ticks = _filter_catalog_day_boundary(ticks, end_ns, is_last_day, keep_final_day_boundary=False)
     filtered_bars = _filter_catalog_day_boundary(bars, end_ns, is_last_day)
 
     # Day3's 1D bar closes exactly at end_ns (day3_start + 1 day).
@@ -199,7 +202,8 @@ def test_g2_final_day_closing_bar_not_dropped(tmp_path):
 
 def test_g2_non_last_day_excludes_boundary_item():
     """Non-last days must exclude ts_event == end_ns so the NEXT day's
-    (inclusive) query is the sole deliverer of that instant."""
+    (inclusive) query is the sole deliverer of that instant — regardless of
+    `keep_final_day_boundary` (only relevant when `is_last_day` is True)."""
 
     class _Fake:
         def __init__(self, ts_event):
@@ -211,5 +215,35 @@ def test_g2_non_last_day_excludes_boundary_item():
     filtered = _filter_catalog_day_boundary(items, end_ns, is_last_day=False)
     assert [i.ts_event for i in filtered] == [end_ns - 1]
 
-    filtered_last = _filter_catalog_day_boundary(items, end_ns, is_last_day=True)
-    assert [i.ts_event for i in filtered_last] == [end_ns - 1, end_ns]
+    # Final day, keep_final_day_boundary=True (default — the `bars` call
+    # site): the true closing item at end_ns is kept.
+    filtered_last_bar = _filter_catalog_day_boundary(items, end_ns, is_last_day=True)
+    assert [i.ts_event for i in filtered_last_bar] == [end_ns - 1, end_ns]
+
+
+def test_g2_final_day_boundary_is_type_aware():
+    """FIX E — the final-day exemption must be TYPE-AWARE: a `TradeTick` at
+    end_ns on the final day is out-of-range (day AFTER --to) and must be
+    DROPPED even though it is the final day; a `Bar` at end_ns on the final
+    day is the true closing bar and must be KEPT."""
+
+    class _Fake:
+        def __init__(self, ts_event):
+            self.ts_event = ts_event
+
+    end_ns = 1_767_312_000_000_000_000
+    items = [_Fake(end_ns - 1), _Fake(end_ns)]
+
+    # ticks call site: keep_final_day_boundary=False -> boundary item DROPPED.
+    filtered_ticks = _filter_catalog_day_boundary(
+        items, end_ns, is_last_day=True, keep_final_day_boundary=False
+    )
+    assert [i.ts_event for i in filtered_ticks] == [end_ns - 1], (
+        "final-day tick at end_ns must be dropped (belongs to the day AFTER --to)"
+    )
+
+    # bars call site: keep_final_day_boundary=True (default) -> boundary item KEPT.
+    filtered_bars = _filter_catalog_day_boundary(items, end_ns, is_last_day=True)
+    assert [i.ts_event for i in filtered_bars] == [end_ns - 1, end_ns], (
+        "final-day bar at end_ns is the true closing bar and must be kept"
+    )

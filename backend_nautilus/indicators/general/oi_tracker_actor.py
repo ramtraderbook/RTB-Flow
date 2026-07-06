@@ -42,26 +42,38 @@ _5M_MS = 300_000
 def _resample_to_interval(
     sorted_entries: list[tuple[int, float]], interval_ms: int,
 ) -> list[tuple[int, float]]:
-    """Resample ascending (ts, oi) 5m-cadence entries to `interval_ms` cadence.
+    """Simulate the RUNTIME sampling rule for `_history_week`/`_history_long`.
 
-    FIX B/G3: at runtime, `_history_week`/`_history_long` are only fed once
-    every LONG_SAMPLE_INTERVAL (30min) via `_feed_history_week()` /
-    on-30min-boundary appends in `on_trade_tick()` — NOT once per 5m OILookup
-    entry. Seeding those deques with every raw 5m entry (as the old code did)
-    fills the maxlen window ~6x faster than runtime does, so e.g. 336 slots
-    covered only ~28h of real data instead of the intended 7 days. Resampling
-    to the same 30-min cadence as runtime (keeping the LAST value seen in each
-    30-min bucket) makes the seed window match the intended real-world window.
+    FIX D (G3 follow-up): the previous implementation kept the LAST 5m entry
+    per epoch-aligned `interval_ms` bucket (`ts // interval_ms`) — a
+    systematically DIFFERENT sample set than what `on_trade_tick()` actually
+    produces at runtime. Runtime uses a ROLLING rule seeded at
+    `last_appended_ts = 0`: walk entries ascending, and append the first
+    sample where `ts - last_appended_ts >= interval_ms` (see
+    `OITrackerActor.on_trade_tick`, `ts_ms - self._oi_tracker._last_long_sample_ts_ms
+    >= LONG_SAMPLE_INTERVAL * 1000`). Epoch-aligned bucketing and a rolling
+    "at least interval_ms since last append" rule pick DIFFERENT timestamps
+    whenever entries don't land exactly on `interval_ms` boundaries — so the
+    seeded deque could diverge from what a continuous runtime would have
+    stored, corrupting `oi_percentile_week`/`oi_change_*` on the WITH-data
+    seed range.
+
+    This walk is exactly the runtime rule, replayed offline over historical
+    entries instead of live ticks — so a freshly-seeded actor's deque state
+    matches what an actor that had been running continuously since before the
+    seed window would have accumulated.
 
     `sorted_entries` must already be sorted ascending by timestamp.
     """
     if not sorted_entries:
         return []
-    buckets: dict[int, tuple[int, float]] = {}
+    result: list[tuple[int, float]] = []
+    last_appended_ts = 0
     for ts, oi in sorted_entries:
-        bucket = ts // interval_ms
-        buckets[bucket] = (ts, oi)  # last entry seen per bucket wins (ascending input)
-    return [buckets[b] for b in sorted(buckets.keys())]
+        if ts - last_appended_ts >= interval_ms:
+            result.append((ts, oi))
+            last_appended_ts = ts
+    return result
 
 
 class OITrackerActor(Actor):
@@ -101,7 +113,11 @@ class OITrackerActor(Actor):
         self._current_period_ms: int = 0
 
         # Rate-limit the "missing OI data" warning: emit once per contiguous
-        # gap, not once per tick (FIX A/G1 — graceful degradation).
+        # gap, not once per tick (FIX A/G1 - graceful degradation). FIX H:
+        # unlike OISignalsActor, this actor has NO per-timeframe dimension —
+        # it tracks a single 5m-cadence OI period per instance — so a plain
+        # bool flag is exact here (per-actor == per-gap, no cross-TF
+        # ambiguity to worry about).
         self._warned_missing_oi: bool = False
 
     # ------------------------------------------------------------------
@@ -218,7 +234,7 @@ class OITrackerActor(Actor):
             # Do NOT push to any deque, do NOT recompute/publish indicators.
             if not self._warned_missing_oi:
                 logger.warning(
-                    "OITrackerActor: no OI data for period_ms=%d — skipping OI "
+                    "OITrackerActor: no OI data for period_ms=%d - skipping OI "
                     "update for this period (NOT fabricating 0.0). Further gaps "
                     "in this contiguous window are silenced until data resumes.",
                     period_ms,

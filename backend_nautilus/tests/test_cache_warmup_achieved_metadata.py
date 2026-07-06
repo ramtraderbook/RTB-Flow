@@ -13,7 +13,9 @@ resulting `DayCache.metadata` honestly records:
   - warmup_days_achieved == 0 (the warmup day's parquet never existed)
   - warmup_days_requested == 1 (one warmup day was injected into the chunk)
   - warmup_degraded is True
-  - warmup_days (legacy key, now aliased to achieved) == 0
+  - warmup_days (STABLE source-contract key consumed by cache_verify.py's
+    spot-check window math — must stay the per-chunk REQUESTED warmup count,
+    unchanged since before the G6 metadata additions) == 1
 """
 from __future__ import annotations
 
@@ -25,7 +27,7 @@ import pandas as pd
 import pytest
 
 _PROJECT_ROOT = str(Path(__file__).resolve().parents[2])
-_NAUTILUS_ROOT = "C:/Users/ramir/Desktop/RTB-Flow-v1.0"
+_NAUTILUS_ROOT = str(Path(__file__).resolve().parents[2])
 # NOTE: "scripts" is a namespace package (no __init__.py). Other test modules
 # collected earlier in the same pytest session may have left sys.path with
 # _NAUTILUS_ROOT (master checkout) ahead of _PROJECT_ROOT (this worktree) —
@@ -134,5 +136,5 @@ def test_missing_warmup_day_records_achieved_zero_and_degraded_flag(tmp_path):
     meta = day_cache.metadata
     assert meta["warmup_days_requested"] == 1, meta
     assert meta["warmup_days_achieved"] == 0, meta
-    assert meta["warmup_days"] == 0, "warmup_days must alias the ACHIEVED count, not the intended one"
+    assert meta["warmup_days"] == 1, "warmup_days must remain the REQUESTED per-chunk count (source contract)"
     assert meta["warmup_degraded"] is True, meta

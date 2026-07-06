@@ -132,7 +132,7 @@ class BarStatsActor(BaseAccumulatorActor):
                 # closed during this gap, exactly as if OI was never injected.
                 if not self._warned_missing_oi:
                     logger.warning(
-                        "BarStatsActor: no OI data for period_start_ms=%d — "
+                        "BarStatsActor: no OI data for period_start_ms=%d - "
                         "skipping OI injection (NOT fabricating 0.0). Further "
                         "gaps in this contiguous window are silenced until "
                         "data resumes.",

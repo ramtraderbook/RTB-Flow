@@ -161,6 +161,7 @@ def _cache_stats(
     actor_plan_hash: str,
     execution_mode: str,
     cache_warmup_days: list[int] | None = None,
+    warmup_degraded_dates: list[str] | None = None,
 ) -> dict[str, Any]:
     return {
         "cache_mode": CACHE_SOURCE_NAUTILUS_NATIVE,
@@ -177,6 +178,9 @@ def _cache_stats(
         # days this result was screened on. [14] is the standard build; a mixed
         # set like [5, 14] exposes an under-warmed day blended into the range.
         "warmup_days": cache_warmup_days if cache_warmup_days is not None else [],
+        # FIX G: dates whose cache metadata records warmup_degraded=True —
+        # previously write-only (pickle), never surfaced to any consumer.
+        "warmup_degraded_dates": warmup_degraded_dates if warmup_degraded_dates is not None else [],
         "schema_version": CACHE_SCHEMA_VERSION,
         "validation_status": "valid",
         "result_usage": SCREENING_USAGE_MARKER,
@@ -196,6 +200,24 @@ def _warmup_days_seen(day_caches: list[Any]) -> list[int]:
         if raw is not None:
             seen.add(int(raw))
     return sorted(seen)
+
+
+def _warmup_degraded_dates(day_caches: list[Any]) -> list[str]:
+    """FIX G: dates whose cache metadata records ``warmup_degraded: True``.
+
+    Before this fix, ``warmup_degraded`` was written to the pickle by the
+    cache builders but never READ by any downstream report/evaluator/CLI —
+    the "distinguishable downstream" claim in the builder's own comments
+    overstated reality. This is the first consumer: it surfaces which
+    requested days were seeded cold (a warmup-day parquet was missing at
+    build time) so a screening result caused by under-seeding is visible,
+    not silent.
+    """
+    return sorted(
+        day.key.date
+        for day in day_caches
+        if bool(day.metadata.get("warmup_degraded"))
+    )
 
 
 def _snapshot_values(snap: RegistrySnapshot | dict) -> dict[str, Any]:
@@ -432,6 +454,7 @@ def _finalize_strategy(
     validated_dates: list[str],
     cache_context: Any,
     cache_warmup_days: list[int] | None = None,
+    warmup_degraded_dates: list[str] | None = None,
 ) -> tuple[list[dict], dict, Any]:
     """Collect trades and compute metrics for a finished strategy context."""
     from backend_nautilus.backtest.metrics import BacktestMetrics
@@ -443,6 +466,21 @@ def _finalize_strategy(
             getattr(ctx.strategy, "_strategy_name", "<unknown>"),
             ctx.dropped_values,
             ctx.eval_errors,
+        )
+
+    # FIX G: surface warmup_degraded downstream — previously only written to
+    # the cache pickle, never read. A screening result over a day that was
+    # seeded cold (missing warmup-day parquet at build time) can diverge from
+    # a fully-warmed continuous run; make that visible instead of silent.
+    if warmup_degraded_dates:
+        _log.warning(
+            "Cache screening for %s: %d requested day(s) were seeded with "
+            "DEGRADED warmup (a warmup-day parquet was missing at build "
+            "time) — results for these day(s) may diverge from a fully-"
+            "warmed continuous run: %s",
+            getattr(ctx.strategy, "_strategy_name", "<unknown>"),
+            len(warmup_degraded_dates),
+            warmup_degraded_dates,
         )
 
     try:
@@ -479,6 +517,7 @@ def _finalize_strategy(
         actor_plan_hash=cache_context.actor_plan_hash,
         execution_mode=cache_context.execution_mode,
         cache_warmup_days=cache_warmup_days,
+        warmup_degraded_dates=warmup_degraded_dates,
     )
 
     return all_trades, metrics, ctx.strategy
@@ -601,6 +640,7 @@ def evaluate_from_nautilus_cache(
         validated_dates=validated_dates,
         cache_context=cache_ctx,
         cache_warmup_days=_warmup_days_seen(day_caches),
+        warmup_degraded_dates=_warmup_degraded_dates(day_caches),
     )
 
 
@@ -726,6 +766,7 @@ def batch_evaluate_from_nautilus_cache(
             validated_dates=validated_dates,
             cache_context=cache_ctx,
             cache_warmup_days=_warmup_days_seen(day_caches),
+            warmup_degraded_dates=_warmup_degraded_dates(day_caches),
         )
         results[name] = (trades, metrics, strategy)
 

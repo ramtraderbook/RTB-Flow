@@ -36,10 +36,7 @@ from backend_nautilus.indicators.general.open_interest import (
     WEEK_HISTORY_SIZE,
     LONG_SAMPLE_INTERVAL,
 )
-from backend_nautilus.indicators.general.oi_tracker_actor import (
-    OITrackerActor,
-    _resample_to_interval,
-)
+from backend_nautilus.indicators.general.oi_tracker_actor import OITrackerActor
 from backend_nautilus.registry.adapter import RegistryAdapter
 
 MASTER_DATA = Path("C:/Users/ramir/Desktop/RTB-Flow-v1.0/data")
@@ -47,6 +44,37 @@ AGG_TRADES_DIR = MASTER_DATA / "btcusdt" / "aggTrades"
 INSTRUMENT_ID = InstrumentId.from_str("BTCUSDT-PERP.BINANCE")
 
 _5M_MS = 300_000
+
+
+# ---------------------------------------------------------------------------
+# FIX D: INDEPENDENT reference implementation of the runtime sampling rule.
+#
+# This is deliberately NOT imported from oi_tracker_actor — reusing the
+# actor's own `_resample_to_interval` as the parity oracle is same-code-path
+# blindness (a bug in that function would pass parity against itself). This
+# function re-derives the runtime rule from `OITrackerActor.on_trade_tick`'s
+# actual append condition (`ts_ms - last_appended_ts_ms >= LONG_SAMPLE_INTERVAL
+# * 1000`) using a different (while-loop, explicit index) coding style so it
+# can actually catch a resampler regression.
+# ---------------------------------------------------------------------------
+
+def _independent_reference_resample(
+    sorted_entries: list[tuple[int, float]], interval_ms: int,
+) -> list[tuple[int, float]]:
+    """Re-derivation of the runtime rolling-sample rule, independent of
+    oi_tracker_actor._resample_to_interval (see module comment above)."""
+    out: list[tuple[int, float]] = []
+    last_ts = 0
+    idx = 0
+    n = len(sorted_entries)
+    while idx < n:
+        ts, oi = sorted_entries[idx]
+        elapsed = ts - last_ts
+        if elapsed >= interval_ms:
+            out.append((ts, oi))
+            last_ts = ts
+        idx += 1
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -121,7 +149,7 @@ def _build_reference_oi_tracker(
 
         # FIX B/G3: resample to 30-min cadence (LONG_SAMPLE_INTERVAL) to match
         # the runtime feed cadence — see oi_tracker_actor._resample_to_interval.
-        resampled_30m = _resample_to_interval(sorted_entries, LONG_SAMPLE_INTERVAL * 1000)
+        resampled_30m = _independent_reference_resample(sorted_entries, LONG_SAMPLE_INTERVAL * 1000)
 
         for ts, oi in resampled_30m:
             ref._history_week.append(oi)
@@ -296,7 +324,7 @@ class TestOIDequeStateAfterSeed:
 
         # FIX B/G3: _history_week/_history_long are seeded at 30-min cadence
         # (resampled), not raw 5m cadence — matches runtime feed cadence.
-        resampled_30m = _resample_to_interval(sorted_entries, LONG_SAMPLE_INTERVAL * 1000)
+        resampled_30m = _independent_reference_resample(sorted_entries, LONG_SAMPLE_INTERVAL * 1000)
 
         # _history_week should have min(len(resampled_30m), WEEK_HISTORY_SIZE) entries
         expected_week = min(len(resampled_30m), WEEK_HISTORY_SIZE)
@@ -332,7 +360,7 @@ class TestOIDequeStateAfterSeed:
              if seed_start_ms <= ts < seed_end_ms],
             key=lambda x: x[0],
         )
-        resampled_30m = _resample_to_interval(sorted_entries, LONG_SAMPLE_INTERVAL * 1000)
+        resampled_30m = _independent_reference_resample(sorted_entries, LONG_SAMPLE_INTERVAL * 1000)
         if len(resampled_30m) < WEEK_HISTORY_SIZE:
             pytest.skip("Not enough OI history on disk to fill a full 7d window")
 

@@ -531,8 +531,14 @@ def _date_range_ms(date_from: str, date_to: str) -> list[tuple[str, int]]:
     return result
 
 
-def _filter_catalog_day_boundary(items: list, end_ns: int, is_last_day: bool) -> list:
+def _filter_catalog_day_boundary(
+    items: list, end_ns: int, is_last_day: bool, *, keep_final_day_boundary: bool = True
+) -> list:
     """G2 fix: make a day-boundary tick/bar belong to exactly ONE day.
+
+    ASSUMES the caller's `days` sequence is chronologically sorted ascending
+    (so `is_last_day` correctly identifies the final calendar day of the
+    requested range, not merely the last item processed).
 
     `ParquetDataCatalog.trade_ticks()`/`.bars()` are inclusive on BOTH ends,
     and bars are timestamped at their CLOSE (period_start + duration_ms), so
@@ -543,10 +549,20 @@ def _filter_catalog_day_boundary(items: list, end_ns: int, is_last_day: bool) ->
     Excluding `ts_event == end_ns` here means it is picked up by the NEXT
     day's query instead (whose `start` is inclusive of that same instant) —
     so nothing is duplicated AND nothing is lost, except on the final day of
-    the requested range, which has no following query: its true closing
-    bar/tick must stay in this list or it would be permanently dropped.
+    the requested range, which has no following query: its true closing item
+    must stay in this list or it would be permanently dropped.
+
+    FIX E — the final-day exemption is TYPE-AWARE, not type-blind: a `Bar` at
+    `end_ns` is a true closing bar (period_start + duration_ms lands exactly
+    at midnight-after) and belongs to this day, so it must be KEPT
+    (`keep_final_day_boundary=True`, the default — used for the `bars` call
+    site). A `TradeTick` at exactly `end_ns` on the final day is midnight of
+    the day AFTER `--to` — out of the requested range entirely, and the
+    default pandas replay path would never feed it — so it must be DROPPED
+    even on the final day (`keep_final_day_boundary=False`, used for the
+    `ticks` call site).
     """
-    if is_last_day:
+    if is_last_day and keep_final_day_boundary:
         return items
     return [item for item in items if int(item.ts_event) < end_ns]
 
@@ -1790,7 +1806,13 @@ def main() -> None:
                 sys.exit(1)
 
             # G2 fix — see _filter_catalog_day_boundary() docstring.
-            ticks = _filter_catalog_day_boundary(ticks, end_ns, is_last_day)
+            # FIX E: ticks at end_ns on the final day are midnight of the day
+            # AFTER --to (out of range) — drop them even on the last day. Bars
+            # at end_ns on the final day are the true closing bar — keep them
+            # (default keep_final_day_boundary=True).
+            ticks = _filter_catalog_day_boundary(
+                ticks, end_ns, is_last_day, keep_final_day_boundary=False
+            )
             bars = _filter_catalog_day_boundary(bars, end_ns, is_last_day)
 
             if not ticks and not bars:
@@ -1858,7 +1880,7 @@ def main() -> None:
                 print(f"[Nautilus] Day {day_idx+1}/{len(days)}: {day_str}", flush=True)
 
             df = pd.read_parquet(str(agg_path))
-            df = df.sort_values("timestamp").reset_index(drop=True)
+            df = df.sort_values("timestamp", kind="mergesort").reset_index(drop=True)
             if args.max_ticks and args.max_ticks > 0:
                 df = df.head(args.max_ticks).copy()
 

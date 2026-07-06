@@ -437,12 +437,14 @@ def _build_chunk(
                         "builder": "scripts/build_cache_nautilus.py",
                         "mode": "precise",
                         "snapshot_boundary": "5m_bar_close",
-                        # G6 fix: warmup_days now records the ACHIEVED warmup
-                        # (days actually replayed), not the intended/requested
-                        # count. A chunk seeded cold by a missing warmup-day
-                        # parquet is distinguishable downstream via
-                        # warmup_degraded + warmup_days_requested.
-                        "warmup_days": warmup_days_achieved,
+                        # warmup_days is a STABLE source-contract key consumed
+                        # by cache_verify.py's spot-check window math: it MUST
+                        # stay the per-chunk REQUESTED warmup count
+                        # (chunk_warmup_count), same as before the G6 change.
+                        # warmup_days_achieved/_requested/_degraded are
+                        # ADDITIVE keys that distinguish a chunk seeded cold by
+                        # a missing warmup-day parquet.
+                        "warmup_days": chunk_warmup_count,
                         "warmup_days_achieved": warmup_days_achieved,
                         "warmup_days_requested": chunk_warmup_count,
                         "warmup_degraded": warmup_days_achieved < chunk_warmup_count,

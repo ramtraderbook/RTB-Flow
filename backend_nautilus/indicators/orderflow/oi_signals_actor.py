@@ -69,8 +69,12 @@ class OISignalsActor(BaseAccumulatorActor):
         self._oi_lookup = OILookup(data_dir=self._data_dir, symbol=symbol)
 
         # Rate-limit the "missing OI data" warning: emit once per contiguous
-        # gap, not once per bar (FIX A/G1 — graceful degradation).
-        self._warned_missing_oi: bool = False
+        # gap PER TIMEFRAME, not once per bar (FIX A/G1 - graceful
+        # degradation). FIX H: this actor handles ALL 5 timeframes through a
+        # single instance (self._tfs), so a plain bool flag would silence a
+        # genuine gap on TF B just because TF A already warned - keyed by tf
+        # so each timeframe's "warn once per gap" contract is independent.
+        self._warned_missing_oi: dict[str, bool] = {tf: False for tf in self._tfs}
 
     # ------------------------------------------------------------------
     # Lifecycle
@@ -114,21 +118,21 @@ class OISignalsActor(BaseAccumulatorActor):
 
         if oi_val is None:
             # FIX A/G1: no OI data for this period (gap, or pre-2026-02-13).
-            # Graceful degradation — SKIP the OI signal computation for this
+            # Graceful degradation - SKIP the OI signal computation for this
             # bar entirely (publish nothing / leave keys absent) instead of
             # fabricating an impossible oi=0.0.
-            if not self._warned_missing_oi:
+            if not self._warned_missing_oi.get(tf, False):
                 logger.warning(
-                    "OISignalsActor: no OI data for period_start_ms=%d (tf=%s) — "
+                    "OISignalsActor: no OI data for period_start_ms=%d (tf=%s) - "
                     "skipping OI signal computation for this bar (NOT fabricating "
                     "0.0). Further gaps in this contiguous window are silenced "
                     "until data resumes.",
                     period_start_ms, tf,
                 )
-                self._warned_missing_oi = True
+                self._warned_missing_oi[tf] = True
             return
 
-        self._warned_missing_oi = False
+        self._warned_missing_oi[tf] = False
 
         # Delta for this TF from registry (published by DeltaActor)
         delta_key = f"delta_{tf}"

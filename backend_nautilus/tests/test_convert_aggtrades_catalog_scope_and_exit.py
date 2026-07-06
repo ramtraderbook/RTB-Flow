@@ -1,0 +1,182 @@
+"""Regression test for FIX C — convert_aggTrades_to_catalog.py delete scoping + exit code.
+
+Before the fix, `catalog.delete_data_range(TradeTick/Bar, ...)` was called
+with `identifier=None`, which deletes the day's range across ALL
+instruments/bar-types in the catalog (verified against nautilus_trader
+source), not just the instrument being converted. `main()` also always
+returned `None` (implicit exit code 0), so a per-day conversion failure was
+invisible to any caller checking the process exit code (CI, orchestration).
+
+This test asserts, against a synthetic `ParquetDataCatalog` in a tempdir
+(no real `data/` needed):
+  1. delete is SCOPED to the target instrument — a second instrument's
+     same-day data survives a `--force` re-conversion of the first
+     instrument's day.
+  2. `--force` re-conversion is idempotent (running it twice does not
+     duplicate ticks/bars for the converted instrument).
+  3. a failure path (unreadable/corrupt source parquet) yields a non-zero
+     `main()` return value.
+"""
+from __future__ import annotations
+
+import importlib.util
+import sys
+from datetime import datetime, timezone
+from decimal import Decimal
+from pathlib import Path
+
+import pandas as pd
+import pytest
+
+_PROJECT_ROOT = str(Path(__file__).resolve().parents[2])
+for _p in [_PROJECT_ROOT]:
+    if _p in sys.path:
+        sys.path.remove(_p)
+    sys.path.insert(0, _p)
+
+nautilus_trader = pytest.importorskip("nautilus_trader")
+
+from nautilus_trader.persistence.catalog import ParquetDataCatalog  # noqa: E402
+from nautilus_trader.model.identifiers import InstrumentId, Symbol, Venue  # noqa: E402
+from nautilus_trader.model.instruments import CryptoPerpetual  # noqa: E402
+from nautilus_trader.model.objects import Money, Price, Quantity  # noqa: E402
+from nautilus_trader.model.currencies import BTC, USDT  # noqa: E402
+
+from backend_nautilus.data.catalog_helpers import (  # noqa: E402
+    make_instrument,
+    trade_ticks_from_df,
+    bars_from_df,
+)
+
+
+def _load_module():
+    module_path = Path(__file__).resolve().parents[2] / "scripts" / "convert_aggTrades_to_catalog.py"
+    spec = importlib.util.spec_from_file_location("convert_aggTrades_to_catalog", module_path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _make_other_instrument():
+    """A SECOND instrument, distinct from the script's hardcoded BTCUSDT-PERP,
+    used to prove the delete is scoped and does not clobber other instruments
+    sharing the same catalog directory."""
+    return CryptoPerpetual(
+        instrument_id=InstrumentId(symbol=Symbol("ETHUSDT-PERP"), venue=Venue("BINANCE")),
+        raw_symbol=Symbol("ETHUSDT"),
+        base_currency=BTC,
+        quote_currency=USDT,
+        settlement_currency=USDT,
+        is_inverse=False,
+        price_precision=2,
+        price_increment=Price.from_str("0.01"),
+        size_precision=3,
+        size_increment=Quantity.from_str("0.001"),
+        max_quantity=Quantity.from_str("1000.000"),
+        min_quantity=Quantity.from_str("0.001"),
+        max_notional=None,
+        min_notional=Money(10.00, USDT),
+        max_price=Price.from_str("100000.0"),
+        min_price=Price.from_str("1.0"),
+        margin_init=Decimal("0.0500"),
+        margin_maint=Decimal("0.0250"),
+        maker_fee=Decimal("0.0002"),
+        taker_fee=Decimal("0.00018"),
+        ts_event=1646199312128000000,
+        ts_init=1646199342953849862,
+    )
+
+
+def _write_synthetic_aggtrades(path: Path, base_ms: int) -> None:
+    rows = [
+        {"timestamp": base_ms + 15, "price": 90000.0, "quantity": 0.01, "is_buyer_maker": False},
+        {"timestamp": base_ms + 3_600_000, "price": 90010.0, "quantity": 0.02, "is_buyer_maker": True},
+        {"timestamp": base_ms + 43_200_000, "price": 90020.0, "quantity": 0.03, "is_buyer_maker": False},
+    ]
+    df = pd.DataFrame(rows)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    df.to_parquet(path)
+
+
+def _day_start_ms(day_str: str) -> int:
+    dt = datetime.strptime(day_str, "%Y-%m-%d").replace(tzinfo=timezone.utc)
+    return int(dt.timestamp() * 1000)
+
+
+def test_delete_scoped_to_instrument_and_force_idempotent(tmp_path, monkeypatch):
+    day = "2026-03-11"
+    day_ms = _day_start_ms(day)
+
+    data_dir = tmp_path / "data"
+    _write_synthetic_aggtrades(data_dir / "btcusdt" / "aggTrades" / f"{day}.parquet", day_ms)
+
+    catalog_dir = tmp_path / "catalog"
+    catalog_dir.mkdir(parents=True, exist_ok=True)
+
+    # Pre-seed the catalog with a SECOND instrument's data for the SAME day —
+    # this must survive the BTCUSDT day's delete+re-convert cycle.
+    other_instrument = _make_other_instrument()
+    other_df = pd.DataFrame(
+        [
+            {"timestamp": day_ms + 100, "price": 3000.0, "quantity": 1.0, "is_buyer_maker": False},
+            {"timestamp": day_ms + 3_600_100, "price": 3005.0, "quantity": 2.0, "is_buyer_maker": True},
+        ]
+    )
+    other_ticks = trade_ticks_from_df(other_df, other_instrument)
+    other_bars = bars_from_df(other_df, other_instrument)
+    catalog = ParquetDataCatalog(str(catalog_dir))
+    catalog.write_data(other_ticks)
+    catalog.write_data(other_bars)
+
+    mod = _load_module()
+    argv = [
+        "convert_aggTrades_to_catalog.py",
+        "--from", day, "--to", day,
+        "--data-dir", str(data_dir),
+        "--catalog-dir", str(catalog_dir),
+    ]
+
+    monkeypatch.setattr(sys, "argv", argv)
+    rc1 = mod.main()
+    assert rc1 == 0
+
+    monkeypatch.setattr(sys, "argv", argv + ["--force"])
+    rc2 = mod.main()
+    assert rc2 == 0
+
+    # (1) Scoping: the other instrument's data must be untouched.
+    reload_catalog = ParquetDataCatalog(str(catalog_dir))
+    other_id = other_instrument.id.value
+    survived_ticks = reload_catalog.trade_ticks(instrument_ids=[other_id])
+    survived_bars = reload_catalog.bars(instrument_ids=[other_id])
+    assert len(survived_ticks) == len(other_ticks), "other instrument's ticks were deleted by a non-scoped delete"
+    assert len(survived_bars) == len(other_bars), "other instrument's bars were deleted by a non-scoped delete"
+
+    # (2) Idempotency: re-running --force must not duplicate BTCUSDT ticks.
+    btc_instrument = make_instrument()
+    btc_id = btc_instrument.id.value
+    btc_ticks = reload_catalog.trade_ticks(instrument_ids=[btc_id])
+    assert len(btc_ticks) == 3, f"expected exactly 3 BTCUSDT ticks after idempotent re-conversion, got {len(btc_ticks)}"
+
+
+def test_main_returns_nonzero_on_conversion_failure(tmp_path, monkeypatch):
+    day = "2026-03-12"
+    data_dir = tmp_path / "data"
+    bad_path = data_dir / "btcusdt" / "aggTrades" / f"{day}.parquet"
+    bad_path.parent.mkdir(parents=True, exist_ok=True)
+    # Corrupt/unreadable "parquet" — triggers the read-error failure path.
+    bad_path.write_bytes(b"not a real parquet file")
+
+    catalog_dir = tmp_path / "catalog"
+
+    mod = _load_module()
+    argv = [
+        "convert_aggTrades_to_catalog.py",
+        "--from", day, "--to", day,
+        "--data-dir", str(data_dir),
+        "--catalog-dir", str(catalog_dir),
+    ]
+    monkeypatch.setattr(sys, "argv", argv)
+    rc = mod.main()
+    assert rc == 1, "main() must return non-zero when a requested day fails to convert"

@@ -48,9 +48,14 @@ class OILookup:
     (with filename + exception) instead of swallowed — a single bad file must
     never abort the whole build.
 
-    Lookup (replay.py:1391-1392):
+    Lookup (replay.py:1391-1392, LEGACY reference only — this is what the
+    retired legacy code used to do, NOT current behavior):
         snap_ms = (period_start_ms // 300_000) * 300_000
-        oi_current = oi_lookup.get(snap_ms, 0.0)   # legacy default — NOT replicated here
+        oi_current = oi_lookup.get(snap_ms, 0.0)
+
+    That `, 0.0)` default is the fabricated-zero bug FIX A/G1 removed — see
+    `get()` below for the current (graceful-degradation, returns None on
+    miss) behavior.
     """
 
     def __init__(self, data_dir: str | Path, symbol: str = "btcusdt") -> None:
