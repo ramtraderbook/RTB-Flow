@@ -312,6 +312,11 @@ def _print_summary(report) -> None:
         exit_model_str = first_is.exit_model or "N/A (pre-exit_model artifact)"
         print(f"  exit_model:          {exit_model_str}")
         print(f"  execution_mode:      {first_is.execution_mode}")
+        # GROUP A (judgment-day round 3): validation_status was already
+        # read back from metrics.json into SegmentMetrics but never
+        # surfaced here — a human reading only this summary could not
+        # tell WARNING/BLOCKED replays apart from VALIDATED ones.
+        print(f"  validation_status:   {first_is.validation_status}")
     print(f"  decay_metric:        {report.decay_metric}")
     for fold in report.folds:
         print(

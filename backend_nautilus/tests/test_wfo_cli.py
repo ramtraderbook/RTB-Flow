@@ -347,3 +347,15 @@ def test_print_summary_discloses_exit_model_and_execution_mode(capsys):
     captured = capsys.readouterr()
     assert "native_bracket" in captured.out
     assert "nautilus_trade_fill" in captured.out
+
+
+def test_print_summary_discloses_validation_status(capsys):
+    """GROUP A (judgment-day round 3): SegmentMetrics.validation_status is
+    read back from metrics.json but was never surfaced in the WFO CLI
+    summary — a human reading the summary alone cannot tell whether the
+    underlying replay was VALIDATED or WARNING/BLOCKED."""
+    cli = _load_cli_module()
+    cli._print_summary(_make_report(0.71, exit_model="native_bracket"))
+    captured = capsys.readouterr()
+    assert "validation_status" in captured.out
+    assert "VALIDATED" in captured.out

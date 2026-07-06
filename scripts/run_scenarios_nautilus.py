@@ -242,6 +242,10 @@ def _print_summary(report) -> None:
         exit_model_str = report.baseline_metrics.exit_model or "N/A (pre-exit_model artifact)"
         print(f"  exit_model:    {exit_model_str}")
         print(f"  execution_mode: {report.baseline_metrics.execution_mode}")
+        # GROUP A (judgment-day round 3): validation_status was already
+        # read back from metrics.json into SegmentMetrics but never
+        # surfaced here.
+        print(f"  validation_status: {report.baseline_metrics.validation_status}")
     if report.inconclusive:
         print("  promotion_gate: INCONCLUSIVE (no positive baseline edge to stress)")
     else:
@@ -260,8 +264,10 @@ def _print_summary(report) -> None:
 
 def _write_summary_md(report, path: str) -> None:
     exit_model_str = "N/A (pre-exit_model artifact)"
+    validation_status_str = "N/A"
     if report.baseline_metrics is not None:
         exit_model_str = report.baseline_metrics.exit_model or exit_model_str
+        validation_status_str = report.baseline_metrics.validation_status
     lines = [
         f"# Stress Scenarios — {report.run.strategy}",
         "",
@@ -270,6 +276,8 @@ def _write_summary_md(report, path: str) -> None:
         # A1 (judgment-day round 2): disclose the exit model that produced
         # the baseline (never surfaced before this fix).
         f"- Exit model: {exit_model_str}",
+        # GROUP A (judgment-day round 3): disclose validation_status too.
+        f"- validation_status: {validation_status_str}",
         "",
         "## Scenarios",
         "",

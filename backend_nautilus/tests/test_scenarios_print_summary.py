@@ -75,3 +75,24 @@ def test_write_summary_md_discloses_exit_model_and_execution_mode(tmp_path):
         content = fh.read()
     assert "native_bracket" in content
     assert "nautilus_trade_fill" in content
+
+
+def test_print_summary_discloses_validation_status(capsys):
+    """GROUP A (judgment-day round 3): baseline_metrics.validation_status is
+    read back from metrics.json but was never surfaced in the scenarios CLI
+    summary."""
+    cli = _load_cli_module()
+    cli._print_summary(_report())
+    captured = capsys.readouterr()
+    assert "validation_status" in captured.out
+    assert "VALIDATED" in captured.out
+
+
+def test_write_summary_md_discloses_validation_status(tmp_path):
+    cli = _load_cli_module()
+    md_path = str(tmp_path / "SUMMARY.md")
+    cli._write_summary_md(_report(), md_path)
+    with open(md_path, encoding="utf-8") as fh:
+        content = fh.read()
+    assert "validation_status" in content
+    assert "VALIDATED" in content
