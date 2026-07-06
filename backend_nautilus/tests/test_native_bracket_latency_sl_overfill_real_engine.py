@@ -364,6 +364,29 @@ def _assert_no_overfill_flip(strat: _RealBracketPartialThenSLStrategy) -> None:
         f"(TP1 +5 / SL -5 / fees); the overfill unwind was not fidelity-clean"
     )
 
+    # 5) PER-ROW QUANTITY CONSERVATION (Sonnet finding #3, r3): the terminal SL leg
+    #    fires at its STALE full qty (0.010) and OVERFILLS the 0.005 remainder; the
+    #    compensating flatten unwinds the 0.005 overfill (ledger-neutral). The SL
+    #    ledger row must therefore record only the qty that actually closed THAT
+    #    trade (its 0.005 remainder), NOT the inflated stale 0.010. Invariant:
+    #    entry qty (0.010) == sum(exit_fill_quantity across the trade's rows).
+    #    FAIL-before: 0.005 (TP1) + 0.010 (SL, stale) = 0.015. PASS-after: 0.010.
+    total_entry_qty = sum(
+        float(t.get("entry_quantity") or 0.0) for t in closed
+    )
+    total_exit_qty = sum(
+        float(t.get("exit_fill_quantity") or 0.0) for t in closed
+    )
+    assert abs(total_entry_qty - _QTY) < 1e-9, (
+        f"entry qty across rows {total_entry_qty} != {_QTY} (the split itself is off)"
+    )
+    assert abs(total_exit_qty - _QTY) < 1e-9, (
+        f"exit_fill_quantity conservation broken: sum(exit_fill_quantity)="
+        f"{total_exit_qty} but entry qty={_QTY}. The terminal SL row recorded the "
+        f"stale/overfilling qty instead of the true remainder that closed the trade "
+        f"(FAIL-before ~= 0.015)."
+    )
+
 
 def test_partial_tp1_then_sl_overfill_flip_real_engine_long() -> None:
     """LONG, real BacktestEngine + LatencyModel(update=10s, cancel=500ms): a partial

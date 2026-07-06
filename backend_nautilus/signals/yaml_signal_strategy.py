@@ -1988,6 +1988,28 @@ class YAMLSignalStrategy(Strategy):
                 type(exc).__name__, exc, net,
             )
             return
+        # PER-ROW QUANTITY CONSERVATION (Sonnet finding #3, r3): the SL fired at its
+        # STALE full qty and accumulated the FULL overfilling quantity into this
+        # terminal row's `exit_fill_quantity` (e.g. 0.010) even though only the true
+        # remainder (0.010 − over_qty) actually closed THIS trade — the extra
+        # `over_qty` is being unwound by the compensating flatten just submitted
+        # (ledger-neutral). Subtract that `over_qty` back off the recorded
+        # `exit_fill_quantity` so the row reports only the qty that closed THIS trade,
+        # restoring the invariant entry_qty == sum(exit_fill_quantity across the
+        # trade's rows). This is a RECORDED display/audit field ONLY: it does NOT feed
+        # realized_pnl (delta-baselined from Position.realized_pnl in
+        # on_position_closed), fees (exit_fee/commission accrue independently), or
+        # position sizing (entry_quantity is authoritative; exit_fill_quantity is a
+        # None-only fallback), so correcting it cannot perturb PnL or the flatten's
+        # own accounting. Deterministic: over_qty derives from the exchange-confirmed
+        # net_position, no wall-clock/random.
+        if self._native_open_trade is not None:
+            _prior_exit_qty = self._native_float(
+                self._native_open_trade.get("exit_fill_quantity")
+            )
+            self._native_open_trade["exit_fill_quantity"] = max(
+                _prior_exit_qty - over_qty, 0.0
+            )
         logger.critical(
             "[native][bracket] OVERFILL detected under latency: SL fired at stale "
             "qty and flipped the position to net=%s (naked reverse). Submitted a "
