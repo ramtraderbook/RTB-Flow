@@ -5,8 +5,18 @@ This is the FIRST cross-reading indicator — it consumes output from other Acto
 via the shared RegistryAdapter.
 
 Design (replica of _update_level_rejection_levels + _update_realtime_indicators):
-- On 1h/4h bar close: read footprint keys + naked_vpoc_nearest + vwap_session from
-  RegistryAdapter, call set_reference_levels() + set_vwap() on the calc.
+- On a 1h OR 4h bar close: read footprint keys + naked_vpoc_nearest + vwap_session from
+  RegistryAdapter FOR THE TF THAT JUST CLOSED ONLY, call set_reference_levels() +
+  set_vwap() on the calc. `set_reference_levels()` REPLACES the active level set
+  (see level_rejection.py:94-110) — this matches legacy's
+  `_update_level_rejection_levels(timeframe)` (module.py:592-625), which is invoked
+  by `on_period_close_sync` with the SINGLE timeframe that just closed, never both.
+  On a coincident 1h+4h close (every 4h boundary), legacy's aggregator dispatches
+  1h before 4h (TIMEFRAMES dict order "5m,15m,1h,4h,1D" — backend/config.py +
+  backend/engine/aggregator.py:109), so 4h is applied LAST and its levels win.
+  Nautilus subscribes bar types in the same TIMEFRAMES order (_setup_bar_types),
+  so coincident on_bar calls arrive 1h-then-4h here too, reproducing the same
+  last-wins order without extra bookkeeping.
 - Per trade tick (throttle ~5s sim-time): call add_trade() + update(price, ts_s, False).
 - Publish 6 keys from get_indicators() to RegistryAdapter.
 
@@ -67,11 +77,11 @@ class LevelRejectionActor(BaseAccumulatorActor):
     """Thin glue between NautilusTrader and LevelRejectionCalculator.
 
     Cross-read recipe (replica of module.py:_update_level_rejection_levels):
-    On 1h or 4h bar close:
-        for tf in ("1h", "4h"):
-            read footprint_vpoc_{tf}, footprint_vah_{tf}, footprint_val_{tf}
-            read naked_vpoc_nearest_above_{tf}, naked_vpoc_nearest_below_{tf}
-            -> set_reference_levels(levels)
+    On 1h OR 4h bar close (whichever tf actually closed — REPLACE semantics,
+    matches legacy's per-closed-tf call, see module docstring above):
+        read footprint_vpoc_{tf}, footprint_vah_{tf}, footprint_val_{tf}
+        read naked_vpoc_nearest_above_{tf}, naked_vpoc_nearest_below_{tf}
+        -> set_reference_levels(levels)   # replaces the WHOLE level set
         read vwap_session
         -> set_vwap(vwap)
 
@@ -144,13 +154,32 @@ class LevelRejectionActor(BaseAccumulatorActor):
         self._last_price = price
 
         # Throttled update + publish (~5s sim-time)
+        # KNOWN micro-divergence (tracked with the throttle-cadence follow-up,
+        # NOT fixed here): `sim_ts_s = tick.ts_event / 1e9` converts a large
+        # nanosecond epoch integer to float64, which loses sub-microsecond
+        # (sometimes sub-millisecond, at 2020s+ epoch magnitudes) precision.
+        # This can make this `>=` comparison land on the opposite side of a
+        # throttle boundary vs. legacy's pure-float second-arithmetic at exact
+        # boundary ts values — i.e. a trade that legacy's cadence would count
+        # in one throttle window can shift into the next window here (or vice
+        # versa). Do NOT change the throttle logic to address this now.
         if sim_ts_s - self._last_update_ts_s >= LR_UPDATE_THROTTLE_S:
             self._last_update_ts_s = sim_ts_s
 
-            # passive_absorbed always False (Fase 5 depth not yet ported)
+            # KNOWN depth-debt divergence (Fase 5): passive_absorbed is hardcoded
+            # False here because Depth 3.2 (passive_absorption_active) isn't
+            # ported to this cross-read path yet. Legacy feeds the real depth
+            # flag (module.py:578 `registry.get("depth", "passive_absorption_active")`).
+            # This is NOT a bug — the soft-confirmation branch in
+            # `_check_confirmation()` (passive_absorbed AND delta-coherent) is
+            # simply inert in Nautilus until depth actors are ported here.
             self._calc.update(price, sim_ts_s, passive_absorbed=False)
 
-            # Publish 6 keys
+            # Publish 6 keys. NOTE: the `_{tf}` suffixed aliases (e.g.
+            # level_rejection_long_4h) all carry the SAME scalar value as the
+            # unsuffixed key — there is no per-tf scoping for this indicator
+            # (it has one shared cross-tf window/result). Don't be misled into
+            # thinking level_rejection_long_1h and level_rejection_long_4h can differ.
             _publish_with_timeframe_aliases(self._registry, self._calc.get_indicators())
 
     # ------------------------------------------------------------------
@@ -158,7 +187,9 @@ class LevelRejectionActor(BaseAccumulatorActor):
     # ------------------------------------------------------------------
 
     def on_bar(self, bar: Bar) -> None:
-        """On 1h or 4h bar close: cross-read registry and update reference levels."""
+        """On 1h or 4h bar close: cross-read registry and REPLACE reference levels
+        with ONLY the levels of the tf that just closed (matches legacy's
+        per-closed-tf replace semantics — see class/module docstrings above)."""
         tf = self._tf_from_bar(bar)
         if tf is None:
             return
@@ -166,28 +197,45 @@ class LevelRejectionActor(BaseAccumulatorActor):
         if tf not in _LEVEL_TFS:
             return
 
-        # Replica of _update_level_rejection_levels(tf) from module.py:587-620
-        # Build levels from BOTH 1h and 4h (matches master — updates both on any TF close)
-        for level_tf in _LEVEL_TFS:
-            levels: list[dict] = []
+        # Replica of _update_level_rejection_levels(tf) from module.py:592-625.
+        # Legacy is invoked with the SINGLE tf that just closed and REPLACES the
+        # whole reference-level set (set_reference_levels has replace, not merge,
+        # semantics — see level_rejection.py:94-110). Looping both "1h" and "4h"
+        # here (as the old code did) is WRONG: it would always leave the calc
+        # watching 4h's levels regardless of which tf actually closed, silently
+        # discarding legitimate 1h-only closes. Apply ONLY the tf that closed —
+        # on a coincident 1h+4h close, this method fires twice (once per
+        # BarType, 1h first per _setup_bar_types/TIMEFRAMES order), so 4h still
+        # ends up applied last, matching legacy's coincident-boundary order.
+        #
+        # KNOWN GAP (LOW, tracked as a follow-up, not fixed here): the
+        # "1h-before-4h" delivery order on a coincident boundary is an
+        # ASSERTED property of Nautilus's `BacktestEngine` bar dispatch (bars
+        # subscribed in TIMEFRAMES order), verified here only indirectly via
+        # `test_coincident_1h_4h_close_4h_wins_last` calling `on_bar()`
+        # directly in that order — it is NOT verified end-to-end against a
+        # real `BacktestEngine` run where both bar types close at the exact
+        # same tick. A dedicated BacktestEngine-level dispatch-order
+        # regression test is a tracked follow-up, not built here.
+        levels: list[dict] = []
 
-            for level_type, key in (
-                ("VPOC", f"footprint_vpoc_{level_tf}"),
-                ("VAH",  f"footprint_vah_{level_tf}"),
-                ("VAL",  f"footprint_val_{level_tf}"),
-            ):
-                price = self._registry.get(key)
-                if price and float(price) > 0:
-                    levels.append({"price": float(price), "type": level_type})
+        for level_type, key in (
+            ("VPOC", f"footprint_vpoc_{tf}"),
+            ("VAH",  f"footprint_vah_{tf}"),
+            ("VAL",  f"footprint_val_{tf}"),
+        ):
+            price = self._registry.get(key)
+            if price and float(price) > 0:
+                levels.append({"price": float(price), "type": level_type})
 
-            # Naked VPOCs (published by FootprintActor on bar close)
-            for side in ("above", "below"):
-                price = self._registry.get(f"naked_vpoc_nearest_{side}_{level_tf}")
-                if price and float(price) > 0:
-                    levels.append({"price": float(price), "type": "NAKED_VPOC"})
+        # Naked VPOCs (published by FootprintActor on bar close)
+        for side in ("above", "below"):
+            price = self._registry.get(f"naked_vpoc_nearest_{side}_{tf}")
+            if price and float(price) > 0:
+                levels.append({"price": float(price), "type": "NAKED_VPOC"})
 
-            if levels:
-                self._calc.set_reference_levels(levels)
+        if levels:
+            self._calc.set_reference_levels(levels)
 
         # VWAP de sesión (published by VWAPActor — general module)
         vwap = self._registry.get("vwap_session")
@@ -195,6 +243,8 @@ class LevelRejectionActor(BaseAccumulatorActor):
             self._calc.set_vwap(float(vwap))
 
         # After updating levels, run an immediate update if we have a valid price
+        # (KNOWN depth-debt divergence: passive_absorbed hardcoded False — see
+        # on_trade_tick() comment above for why.)
         if self._last_price > 0:
             sim_ts_s = bar.ts_event / 1e9
             self._calc.update(self._last_price, sim_ts_s, passive_absorbed=False)

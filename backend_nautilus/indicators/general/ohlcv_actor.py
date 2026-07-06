@@ -104,7 +104,27 @@ class OHLCVActor(BaseAccumulatorActor):
         }
         result = self._ohlcv_calc.update(trade)
 
-        # Publish all 30 keys to registry (6 per TF)
+        # Publish all 30 keys to registry (6 per TF).
+        #
+        # KNOWN LANDMINE (forensic audit LOW-1, pinned in
+        # test_ohlcv_calculator_edge_cases.py::TestPerTickBoundaryKeySemantics):
+        # these per-tick `ohlcv_{tf}_open/high/low/close/volume` keys ALWAYS
+        # reflect the IN-PROGRESS bar as of this exact tick, never the
+        # just-CLOSED bar. When a tick's timestamp lands exactly on a period
+        # boundary, OHLCVCalculator.update() closes the old bar and opens a
+        # brand-new one FROM THAT SAME TICK inside this one call (ohlcv.py
+        # `update()`, `ps > bar.period_start_ms` branch) — so at that instant
+        # these keys collapse to the new bar's single-tick value (open==high
+        # ==low==close== that one tick's price), NOT the just-closed bar's
+        # true high/low/close.
+        #
+        # Any consumer that needs the just-CLOSED bar's OHLC MUST read the
+        # Nautilus `Bar` event in `on_bar` below (or `get_history()`/
+        # `on_period_close()`), NOT these per-tick keys. The strategy already
+        # does this correctly: it reads `bar.high/low/close` from the `Bar`
+        # event, and the fidelity-critical `ohlcv_close` registry key is
+        # published separately from `bar.close` in `on_bar` (see the fidelity
+        # comment there) — never from these per-tick keys.
         for tf, indicators in result.items():
             for key, value in indicators.items():
                 self._registry.set(key, value)
@@ -158,6 +178,20 @@ class OHLCVActor(BaseAccumulatorActor):
         # the same dict format. In the common case this snapshot data lags one bar
         # relative to the bar event, but ohlcv_close (the entry price) is already
         # correctly published above from bar.close before this point.
+        #
+        # KNOWN (forensic audit LOW-2, latent — not a bug, no fix needed): this
+        # snapshot is published from `on_period_close(tf)`, which reads
+        # `_history[-1]` — populated lazily on the FIRST TICK OF THE FOLLOWING
+        # PERIOD (ohlcv.py `update()`), not at this bar-close instant. In the
+        # common production case (next-period tick arrives after this bar
+        # event) `_history` has not been updated yet for THIS bar, so the
+        # snapshot published here is ONE BAR STALE relative to the `Bar` event
+        # that just triggered it. There is currently NO production consumer of
+        # `OHLCVSnapshot` (verified: no `subscribe_data(OHLCVSnapshot, ...)` in
+        # the codebase) — if one is added, it must NOT assume this snapshot
+        # matches the bar that triggered `on_bar`. The fidelity-critical
+        # `ohlcv_close` value is published SEPARATELY (from `bar.close`,
+        # zero-lag) above — do not read it from this snapshot.
         closed = self._ohlcv_calc.on_period_close(tf)
         if closed is None:
             return
