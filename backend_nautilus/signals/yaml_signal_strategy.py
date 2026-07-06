@@ -3026,9 +3026,17 @@ class YAMLSignalStrategy(Strategy):
         if exit_price is None or exit_price <= 0:
             exit_price = 0.0
 
-        exit_time = self._last_bar_close_ms
-        if exit_time <= 0:
-            exit_time = self._last_eval_ms
+        exit_time_ms = self._last_bar_close_ms
+        if exit_time_ms <= 0:
+            exit_time_ms = self._last_eval_ms
+        # UNIT NOTE (fix): _last_bar_close_ms / _last_eval_ms are set in
+        # on_bar as `bar.ts_event // 1_000_000` — MILLISECONDS. But every
+        # other trade's entry_time (and native_trades_for_metrics' duration
+        # math, which divides by 1_000_000_000) is a raw Nautilus ts_event in
+        # NANOSECONDS. Writing the ms value straight into exit_time produced
+        # a huge negative duration_seconds for the EOD synthetic row. Scale
+        # to ns so exit_time is consistent with entry_time.
+        exit_time = exit_time_ms * 1_000_000
 
         # ── Mutate existing OPEN row in-place (NED-1) ──────────────────────
         self._native_open_trade["exit_time"] = exit_time
