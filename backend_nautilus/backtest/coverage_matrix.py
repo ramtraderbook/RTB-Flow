@@ -36,8 +36,8 @@ COVERAGE_ENTRIES: list[CoverageEntry] = [
     CoverageEntry("oi_current, oi_trend_*, oi_change_*, oi_percentile_*, oi_divergence, oi_flush", "3.0", "OITrackerActor", "test_oi_tracker_parity.py", "ready"),
     CoverageEntry("vpoc_{tf}, vah_{tf}, val_{tf}, naked_vpoc*", "3.0", "VolumeProfileActor", "test_volume_profile_parity.py", "ready"),
     CoverageEntry("price_high_*, price_low_*, price_range_*, price_daily_*, price_weekly_*", "3.0", "PriceLevelsActor", "test_price_levels_parity.py", "ready"),
-    CoverageEntry("funding_*", "3.0", "FundingActor", "test_funding_parity.py", "ready", "Ported PR2. Absent-data: None when funding mark unavailable."),
-    CoverageEntry("net_ls_ratio, net_*", "3.0", "NetPositionsActor", "test_net_positions_parity.py", "ready", "Ported PR3. 8-key legacy parity. Absent-data: None when REST history unavailable."),
+    CoverageEntry("funding_*", "3.0", "FundingActor", "test_funding_parity.py", "ready", "Actor+calc ported/parity-tested (PR2) BUT the markPrice feed is NOT wired in Nautilus (seed_mark_events never called) -> publishes None always. NOT usable until feed wired w/ sim-time as-of lookup (Module 3.0 audit). Removed from catalog."),
+    CoverageEntry("net_ls_ratio, net_*", "3.0", "NetPositionsActor", "test_net_positions_parity.py", "ready", "Actor+calc ported/parity-tested (PR3) BUT the topLongShort feed is NOT wired in Nautilus (seed_events never called) -> publishes None always. NOT usable until feed wired w/ sim-time as-of lookup (Module 3.0 audit). Removed from catalog."),
 
     # ── Módulo 3.1 — Order Flow ──
     CoverageEntry("cvd_*", "3.1", "CVDActor", "test_cvd_parity.py", "ready"),

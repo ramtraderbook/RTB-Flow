@@ -6,7 +6,6 @@ tengan el role_hint correcto según la auditoría:
 
   Grupo 1 — price_*_tap (12):     trigger → either
   Grupo 2 — cvd_divergence_* (5): trigger → either
-  Grupo 3 — net_divergence (1):   trigger → either
   Grupo 4 — oi_*_entering_* (10): trigger → filter
 """
 
@@ -100,7 +99,6 @@ def test_reclassified_indicators_have_expected_role(catalog: dict) -> None:
     Verifica que los 28 indicadores auditados tengan el role_hint correcto:
       - price_*_tap:       either
       - cvd_divergence_*:  either
-      - net_divergence:    either
       - oi_*_entering_*:   filter
     """
     # catalog es un dict flat {name: entry_dict}
@@ -108,8 +106,9 @@ def test_reclassified_indicators_have_expected_role(catalog: dict) -> None:
 
     errors: list[str] = []
 
-    # Grupo 1 + 2 + 3: esperamos 'either'
-    for name in PRICE_TAP_INDICATORS + CVD_DIVERGENCE_INDICATORS + ["net_divergence"]:
+    # Grupo 1 + 2: esperamos 'either'. (net_divergence — Grupo 3 — fue removido del
+    # catálogo en el audit del Módulo 3.0: su actor publica None en todos lados.)
+    for name in PRICE_TAP_INDICATORS + CVD_DIVERGENCE_INDICATORS:
         entry = entries.get(name)
         if entry is None:
             errors.append(f"{name}: NOT FOUND in catalog")
@@ -154,17 +153,16 @@ def test_tap_indicators_allow_required(catalog: dict) -> None:
     )
 
 
-# ─── Test 3: cvd_divergence_* y net_divergence (either) en required_conditions ─
+# ─── Test 3: cvd_divergence_* (either) en required_conditions ────────────────
 
 def test_divergence_indicators_allow_required(catalog: dict) -> None:
     """
     R01 bloquea role_hint=trigger en required_conditions.
-    Con role_hint=either, cvd_divergence_5m y net_divergence deben pasar R01.
+    Con role_hint=either, cvd_divergence_5m/1h deben pasar R01.
     """
     for indicator, module, tf in [
         ("cvd_divergence_5m", "orderflow", "5m"),
         ("cvd_divergence_1h", "orderflow", "1h"),
-        ("net_divergence", "general", None),
     ]:
         strategy = _minimal_strategy(
             required=[
