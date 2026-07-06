@@ -23,6 +23,19 @@ Values SHALL be computed by reusing `FootprintCalculator._build_profile()` on th
 active bar so the intrabar value equals the value `close_period()` would produce
 for the same footprint state.
 
+All live scalar keys (`footprint_vpoc_live_{tf}`, `footprint_poc_delta_live_{tf}`,
+VAH/VAL, nodes) SHALL be derived from a **single** `_build_profile()` call per
+timeframe (`get_live_scalars`). This guarantees the invariant
+`val <= vpoc <= vah` on the published live keys and makes `footprint_vpoc_live_{tf}`
+byte-identical to the closed `footprint_vpoc_{tf}` (both from `_build_profile`),
+which a separate insertion-order VPOC computation could violate on volume ties.
+
+#### Scenario: live VPOC stays inside the value area on a volume tie
+
+- **GIVEN** two active price bins tied for maximum volume
+- **WHEN** `get_live_scalars(tf)` is read
+- **THEN** `footprint_val_live_{tf} <= footprint_vpoc_live_{tf} <= footprint_vah_live_{tf}`
+
 #### Scenario: live value area updates before bar close
 
 - **GIVEN** an active 5m footprint period with at least 5 price bins

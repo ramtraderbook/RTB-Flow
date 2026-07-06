@@ -570,18 +570,28 @@ class FootprintCalculator:
             f"footprint_poc_delta_live_{timeframe}": poc_delta,
         }
 
-    def get_current_value_area(self, timeframe: str) -> dict:
-        """Value area (VAH/VAL) y nodos de la barra en curso (footprint vivo).
+    def get_live_scalars(self, timeframe: str) -> dict:
+        """Scalars del footprint vivo, TODOS desde un solo `_build_profile`.
 
-        Reutiliza `_build_profile` — el MISMO cálculo que `close_period`, así el
-        valor intrabar es byte-idéntico a lo que publicaría el cierre en este
-        instante (fidelidad). Mismo guard de <5 bins que `get_current_vpoc()`:
-        con menos bins la value area no es representativa (barra demasiado joven).
+        Devuelve VPOC, POC-delta, VAH/VAL y nodos derivados del MISMO profile.
+        Esto garantiza dos cosas:
+
+        1. **Consistencia mutua**: la value area se expande desde el VPOC, así que
+           siempre vale `val <= vpoc <= vah` en las keys live. Computar el VPOC por
+           separado (p.ej. `max` en orden de inserción) podía elegir un nivel
+           distinto en empates de volumen y dejar el VPOC fuera de la banda.
+        2. **Fidelidad byte-idéntica al cierre**: `close_period` publica todos
+           estos valores desde el mismo `_build_profile`, por lo que el valor
+           intrabar coincide con el que publicaría el cierre en este instante.
+
+        Mismo guard de <5 bins que la barra joven (VPOC/VA no representativos).
         """
         bar = self._active.get(timeframe)
         fp = dict(bar.fp) if bar and bar.fp else {}
         if len(fp) < 5:
             return {
+                f"footprint_vpoc_live_{timeframe}": 0.0,
+                f"footprint_poc_delta_live_{timeframe}": 0.0,
                 f"footprint_vah_live_{timeframe}": 0.0,
                 f"footprint_val_live_{timeframe}": 0.0,
                 f"footprint_single_prints_live_{timeframe}": [],
@@ -591,6 +601,8 @@ class FootprintCalculator:
 
         prof = self._build_profile(fp)
         return {
+            f"footprint_vpoc_live_{timeframe}": prof["vpoc"],
+            f"footprint_poc_delta_live_{timeframe}": prof["poc_delta"],
             f"footprint_vah_live_{timeframe}": prof["vah"],
             f"footprint_val_live_{timeframe}": prof["val"],
             f"footprint_single_prints_live_{timeframe}": prof["single_prints"],

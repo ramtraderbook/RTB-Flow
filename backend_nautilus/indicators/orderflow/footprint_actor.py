@@ -262,12 +262,11 @@ class FootprintActor(Actor):
             return
         self._last_live_publish_ts_ms = sim_ts_ms
 
+        # All live scalars (VPOC, POC-delta, VAH/VAL, nodes) come from a single
+        # _build_profile per TF inside get_live_scalars, so they stay mutually
+        # consistent (val <= vpoc <= vah) and byte-identical to the close values.
         for tf in _ALL_TFS:
-            for key, val in self._calc.get_current_vpoc(tf).items():
-                self._registry.set(key, val)
-
-        for tf in _ALL_TFS:
-            for key, val in self._calc.get_current_value_area(tf).items():
+            for key, val in self._calc.get_live_scalars(tf).items():
                 self._registry.set(key, val)
 
         for tf in _LIVE_PROFILE_TFS:
