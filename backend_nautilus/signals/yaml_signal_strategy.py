@@ -1789,6 +1789,33 @@ class YAMLSignalStrategy(Strategy):
                         # truncated under a LatencyModel.
                         if _bracket_close_pct >= 100.0 and self._bracket_leg_order_is_closed(_cid):
                             self._cancel_bracket_orders(exclude_cid=_cid)
+                    elif (
+                        self._pending_native_exit.get("source") == "bracket_fill"
+                        and self._pending_native_exit.get("reason") != _bracket_reason
+                    ):
+                        # FIX (Fable JD-R2 finding #1, metrics-quality only): a
+                        # DIFFERENT terminal leg is now closing the position after
+                        # a stale pending was stamped by an EARLIER partial slice
+                        # of another leg (see BUG 1 above — a partial first slice
+                        # keeps the SL active on retreat, so the SL can fill later
+                        # while _pending_native_exit still holds the earlier leg's
+                        # intended price/reason). Refresh ONLY the intended-price
+                        # fields to the NEW (actually-closing) leg's level so
+                        # execution_quality measures exit-slippage against the
+                        # real closing leg instead of a phantom stale TP price.
+                        # exit_reason (set unconditionally above) and PnL/close_pct
+                        # are untouched by this branch.
+                        _pos_for_price = self._current_position
+                        _bracket_intended = None
+                        if _pos_for_price is not None:
+                            if _bracket_reason == "stop_loss":
+                                _bracket_intended = getattr(_pos_for_price, "current_sl", None)
+                            elif _bracket_reason == "take_profit_1":
+                                _bracket_intended = getattr(_pos_for_price, "tp1_price", None)
+                            elif _bracket_reason == "take_profit_2":
+                                _bracket_intended = getattr(_pos_for_price, "tp2_price", None)
+                        self._pending_native_exit["intended_price"] = _bracket_intended
+                        self._pending_native_exit["exit_price"] = _bracket_intended
             # Exit fill for the currently open native trade. PositionClosed sets
             # final status/PnL; keep fill details here for fee reconciliation.
             self._native_open_trade.update(
