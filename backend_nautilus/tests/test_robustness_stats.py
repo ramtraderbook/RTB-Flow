@@ -238,6 +238,136 @@ class TestMonteCarlo:
         assert math.isfinite(dd)
         assert 0.0 <= dd <= 100.0
 
+    # ── GROUP C (judgment-day round 3) — p_value semantics reconciliation ──
+
+    def test_p_value_matches_add_one_smoothed_ge_formula(self, monkeypatch):
+        """p_value must be `(1 + count(maxdd_dist >= observed)) / (1 + n)` —
+        add-one smoothed, drawdown >= observed direction. Controls
+        `_max_drawdown_pct` directly so both `observed_maxdd` and every
+        permuted value in `maxdd_dist` are known exactly."""
+        from backend_nautilus.analysis.stats import montecarlo as mc_mod
+
+        dist = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0]
+        calls = {"n": 0}
+
+        def fake_max_dd(pnl_path, initial_capital):
+            i = calls["n"]
+            calls["n"] += 1
+            if i == 0:
+                return 5.0  # observed_maxdd
+            return dist[i - 1]
+
+        monkeypatch.setattr(mc_mod, "_max_drawdown_pct", fake_max_dd)
+
+        trades = _synthetic_trades(5)
+        returns = trade_returns(trades, INITIAL_CAPITAL)
+        rng = np.random.default_rng(1)
+        block = mc_mod.run_montecarlo(returns, trades, INITIAL_CAPITAL, rng, n_permutations=10)
+
+        # values >= 5.0 in dist: 5,6,7,8,9,10 -> count=6
+        expected_p_value = (1 + 6) / (1 + 10)
+        assert block.p_value == pytest.approx(expected_p_value)
+
+    def test_p_value_never_exactly_zero(self, monkeypatch):
+        """Add-one smoothing guarantees p_value can never be exactly 0.0,
+        even when NO permutation reaches the observed drawdown."""
+        from backend_nautilus.analysis.stats import montecarlo as mc_mod
+
+        dist = [1.0] * 10  # all permutations far below observed
+        calls = {"n": 0}
+
+        def fake_max_dd(pnl_path, initial_capital):
+            i = calls["n"]
+            calls["n"] += 1
+            if i == 0:
+                return 99.0  # observed_maxdd, worse than every permutation
+            return dist[i - 1]
+
+        monkeypatch.setattr(mc_mod, "_max_drawdown_pct", fake_max_dd)
+
+        trades = _synthetic_trades(5)
+        returns = trade_returns(trades, INITIAL_CAPITAL)
+        rng = np.random.default_rng(2)
+        block = mc_mod.run_montecarlo(returns, trades, INITIAL_CAPITAL, rng, n_permutations=10)
+
+        assert block.p_value > 0.0
+        assert block.p_value == pytest.approx(1 / 11)
+
+    def test_p_value_direction_low_when_observed_at_worst_extreme(self, monkeypatch):
+        """Observed drawdown at the WORST (highest) extreme of the null
+        distribution -> almost no permutation is >= observed -> LOW
+        p_value (a rare/notable outcome)."""
+        from backend_nautilus.analysis.stats import montecarlo as mc_mod
+
+        dist = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0]
+        calls = {"n": 0}
+
+        def fake_max_dd(pnl_path, initial_capital):
+            i = calls["n"]
+            calls["n"] += 1
+            if i == 0:
+                return 100.0  # observed worse than every permutation
+            return dist[i - 1]
+
+        monkeypatch.setattr(mc_mod, "_max_drawdown_pct", fake_max_dd)
+
+        trades = _synthetic_trades(5)
+        returns = trade_returns(trades, INITIAL_CAPITAL)
+        rng = np.random.default_rng(3)
+        block = mc_mod.run_montecarlo(returns, trades, INITIAL_CAPITAL, rng, n_permutations=10)
+
+        assert block.p_value == pytest.approx(1 / 11)
+
+    def test_p_value_direction_high_when_observed_at_best_extreme(self, monkeypatch):
+        """Observed drawdown at the BEST (lowest) extreme of the null
+        distribution -> every permutation is >= observed -> HIGH p_value
+        (the observed outcome is unremarkable vs random ordering)."""
+        from backend_nautilus.analysis.stats import montecarlo as mc_mod
+
+        dist = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0]
+        calls = {"n": 0}
+
+        def fake_max_dd(pnl_path, initial_capital):
+            i = calls["n"]
+            calls["n"] += 1
+            if i == 0:
+                return 0.0  # observed better than every permutation
+            return dist[i - 1]
+
+        monkeypatch.setattr(mc_mod, "_max_drawdown_pct", fake_max_dd)
+
+        trades = _synthetic_trades(5)
+        returns = trade_returns(trades, INITIAL_CAPITAL)
+        rng = np.random.default_rng(4)
+        block = mc_mod.run_montecarlo(returns, trades, INITIAL_CAPITAL, rng, n_permutations=10)
+
+        assert block.p_value == pytest.approx(1.0)
+
+    def test_degenerate_n_lt_2_is_mutually_consistent(self):
+        """n<2 (0 or 1 trades): no real permutation distribution exists.
+        p_value=1.0 (maximally non-significant, honest given no data) AND
+        percentile_rank=100.0 must both hold — the old code left
+        percentile_rank=50.0 while p_value=1.0, an inconsistent pair."""
+        from backend_nautilus.analysis.stats.montecarlo import run_montecarlo
+
+        trades = _synthetic_trades(1)
+        returns = trade_returns(trades, INITIAL_CAPITAL)
+        rng = np.random.default_rng(5)
+        block = run_montecarlo(returns, trades, INITIAL_CAPITAL, rng, n_permutations=10)
+        assert block.p_value == pytest.approx(1.0)
+        assert block.percentile_rank == pytest.approx(100.0)
+
+    def test_contract_comment_matches_ge_direction_add_one_smoothed(self):
+        """The MonteCarloBlock.p_value contract comment must describe the
+        actual semantics: fraction of nulls >= observed, add-one smoothed."""
+        import inspect
+
+        from backend_nautilus.analysis import contracts
+
+        source = inspect.getsource(contracts)
+        assert ">= observado" in source
+        assert "add-one" in source or "smoothed" in source
+
 
 # ── A4 — dsr ──────────────────────────────────────────────────────────────────
 
