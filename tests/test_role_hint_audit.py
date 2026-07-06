@@ -153,12 +153,12 @@ def test_tap_indicators_allow_required(catalog: dict) -> None:
     )
 
 
-# ─── Test 3: cvd_divergence_* y net_divergence (either) en required_conditions ─
+# ─── Test 3: cvd_divergence_* (either) en required_conditions ────────────────
 
 def test_divergence_indicators_allow_required(catalog: dict) -> None:
     """
     R01 bloquea role_hint=trigger en required_conditions.
-    Con role_hint=either, cvd_divergence_5m y net_divergence deben pasar R01.
+    Con role_hint=either, cvd_divergence_5m/1h deben pasar R01.
     """
     for indicator, module, tf in [
         ("cvd_divergence_5m", "orderflow", "5m"),
