@@ -67,9 +67,18 @@ def _build_strategy() -> YAMLSignalStrategy:
     strat._sim = None
     strat._native_submitted_client_ids = {"TP1-CID", "SL-CID"}
     strat.native_orphan_fills = []
+    # record_trade added: with the terminal-TP1 ledger split (item 2) the SL fill
+    # now finalizes the deferred TP1 partial as its own leg, which records a
+    # remainder trade. _native_last_realized_pnl / _native_trade_counter /
+    # _native_exit_rejection_count are the split path's real dependencies (an
+    # __new__ harness must supply what __init__ normally sets).
     strat._native_ledger = SimpleNamespace(
-        record_order_event=Mock(), record_commission=Mock(),
+        record_order_event=Mock(), record_commission=Mock(), record_trade=Mock(),
     )
+    strat._native_last_realized_pnl = 0.0
+    strat._native_trade_counter = 1
+    strat._native_exit_rejection_count = 0
+    strat._native_partial_close_no_cache_warned_positions = set()
     strat._bracket_sl_id = "SL-CID"
     strat._bracket_tp1_id = "TP1-CID"
     strat._bracket_tp2_id = "TP2-CID"
@@ -132,6 +141,11 @@ def test_sl_fill_after_stale_tp1_partial_refreshes_intended_price() -> None:
     assert strat._pending_native_exit["reason"] == "take_profit_1"
     assert strat._pending_native_exit["intended_price"] == 51_000.0
 
+    # The still-open row is the deferred TP1 partial; keep a reference — the SL
+    # fill (item 2) finalizes it in place as the TP1 leg and moves _native_open_trade
+    # to the SL remainder leg.
+    tp1_leg = strat._native_open_trade
+
     # Slice 2: SL fully closes the remainder.
     strat._fake_cache._orders["SL-CID"].is_closed = True
     _run_on_order_filled(
@@ -141,6 +155,18 @@ def test_sl_fill_after_stale_tp1_partial_refreshes_intended_price() -> None:
     assert strat._pending_native_exit_reason == "stop_loss", (
         "exit_reason must reflect the ACTUAL closing leg (already correct pre-fix)"
     )
+    # Item 2 split: the terminal TP1 partial books its OWN take_profit_1 leg
+    # carrying the TP intended price, and the SL remainder leg carries the SL
+    # intended price. Intent preserved and strengthened (each leg its own price).
+    assert tp1_leg is not strat._native_open_trade, (
+        "terminal TP1 partial must be finalized into its own leg, separate from "
+        "the SL remainder leg"
+    )
+    assert tp1_leg["exit_reason"] == "take_profit_1"
+    assert tp1_leg["is_partial"] is True
+    assert tp1_leg["exit_price"] == 51_000.0, (
+        "TP1 leg must carry the TP price (51_000), not the SL level"
+    )
     assert strat._pending_native_exit["intended_price"] == 49_000.0, (
         "FIX: intended_price must be refreshed to the SL level (49_000), not "
         f"stay stamped from the stale TP1 pending: got "
@@ -149,7 +175,7 @@ def test_sl_fill_after_stale_tp1_partial_refreshes_intended_price() -> None:
     assert strat._pending_native_exit["exit_price"] == 49_000.0
     assert strat._native_open_trade["exit_intended_price"] == 49_000.0, (
         "the exported exit_intended_price (feeds execution_quality) must also "
-        "reflect the SL level"
+        "reflect the SL level (SL remainder leg)"
     )
 
 

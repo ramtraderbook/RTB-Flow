@@ -1729,7 +1729,15 @@ class YAMLSignalStrategy(Strategy):
                     # full-close fill claims the ledger row. No-op unless a genuine
                     # deferred partial exists (see the guards in the helper).
                     if _bracket_reason in ("stop_loss", "take_profit_2"):
-                        self._finalize_deferred_partial_leg_before_full_close(fill)
+                        # allow_terminal_tp1: on this SL/TP2 full-close path a
+                        # full-qty TP1 (tp1_close_pct=100) that only partially
+                        # filled must book its TP portion as its own
+                        # take_profit_1 leg (per-reason attribution), not merge
+                        # into the SL/TP2 row. Standard partial TP1 (<100%) splits
+                        # regardless of the flag.
+                        self._finalize_deferred_partial_leg_before_full_close(
+                            fill, allow_terminal_tp1=True
+                        )
                     self._pending_native_exit_reason = _bracket_reason
                     # NOTE: set the pending sentinel so the
                     # _check_exit_at_price guard (and the re-entry gate) fire
@@ -2039,7 +2047,9 @@ class YAMLSignalStrategy(Strategy):
         # Resetear el contador de reintentos: cierre parcial confirmado.
         self._native_exit_rejection_count = 0
 
-    def _finalize_deferred_partial_leg_before_full_close(self, fill: dict) -> None:
+    def _finalize_deferred_partial_leg_before_full_close(
+        self, fill: dict, allow_terminal_tp1: bool = False
+    ) -> None:
         """Finalize a still-open partial TP1 leg BEFORE a sibling full-close
         (SL/TP2) fill overwrites/cancels it.
 
@@ -2089,13 +2099,29 @@ class YAMLSignalStrategy(Strategy):
             return
         pending = getattr(self, "_pending_native_exit", None) or {}
         partial_reason = getattr(self, "_pending_native_exit_reason", None)
-        # Only a genuine DEFERRED partial: a pending partial exit (< 100%) not yet
-        # finalized. A full-close leg's own later slices have close_pct == 100.
-        # Missing/None close_pct defaults to terminal (100), matching the same
-        # missing-default convention as _pending_native_exit_blocks_conditions —
-        # a pending dict without close_pct must never be treated as a bogus
-        # partial leg (JD cleanup: latent-WARNING, close_pct default consistency).
-        if partial_reason is None or self._native_float(pending.get("close_pct") or 100.0) >= 100.0:
+        # Only a genuine DEFERRED partial: a pending partial exit not yet
+        # finalized. A deferred partial to finalize is ALWAYS a take_profit_1 leg
+        # (TP1 is the only leg with partial-close intent); a full-close leg's own
+        # later slices carry partial_reason == stop_loss/take_profit_2 and must
+        # never be split here. Missing/None close_pct defaults to terminal (100),
+        # matching _pending_native_exit_blocks_conditions.
+        #
+        # TERMINAL TP1 split (allow_terminal_tp1): a full-qty TP1
+        # (tp1_close_pct == 100 → close_pct == 100) that only PARTIALLY filled
+        # before a sibling SL/TP2 closed the remainder must ALSO book its TP
+        # portion as its own take_profit_1 leg (and the remainder as its own
+        # stop_loss/take_profit_2 leg) instead of merging into a single
+        # per-reason-mislabeled row. This split fires ONLY on the SL/TP2 full-close
+        # fill path (allow_terminal_tp1=True) — NEVER on the condition-exit path
+        # (_submit_native_exit), whose documented contract books a full-qty TP1 leg
+        # as the single condition-close row via the Fix A stash (mem #2483).
+        # Money is identical either way (per-leg deltas sum to Position.realized_pnl,
+        # invariant (d)); this only recovers the per-reason attribution.
+        _pending_close_pct = self._native_float(pending.get("close_pct") or 100.0)
+        if partial_reason is None:
+            return
+        _terminal_tp1_split = allow_terminal_tp1 and partial_reason == "take_profit_1"
+        if _pending_close_pct >= 100.0 and not _terminal_tp1_split:
             return
         # A row already finalized as a partial carries is_partial=True; a genuine
         # deferred partial's row still has is_partial unset.
