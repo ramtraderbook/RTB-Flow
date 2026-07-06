@@ -14,7 +14,7 @@ Subscriptions:
 - TradeTick: for add_trade
 - BarType 5m, 15m, 1h, 4h, 1D: for close_period + publish
 
-Published keys (65 flat, all _{tf} suffixed):
+Published keys on_bar (65 flat, all _{tf} suffixed):
 - absorption_buy_{tf}, absorption_sell_{tf}
 - absorption_percentile_{tf}, absorption_avg_delta_{tf}
 - absorption_buy_cluster_{tf}, absorption_sell_cluster_{tf}
@@ -22,6 +22,10 @@ Published keys (65 flat, all _{tf} suffixed):
 - absorption_buy_count_{tf}, absorption_sell_count_{tf}
 - absorption_buy_strength_{tf}, absorption_sell_strength_{tf}
 - absorption_active_{tf}
+
+Published keys intrabar on_trade_tick (sim-time throttled, additive):
+- absorption_buy_live_{tf}, absorption_sell_live_{tf}
+  (same symmetric band as close_period; matches Legacy OrderFlowModule).
 """
 from __future__ import annotations
 

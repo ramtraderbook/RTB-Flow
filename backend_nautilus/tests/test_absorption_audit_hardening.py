@@ -75,6 +75,46 @@ def test_absorption_live_absent_before_data() -> None:
     assert registry.get("absorption_sell_live_5m") is None
 
 
+def test_absorption_live_needs_at_least_five_history_bars() -> None:
+    # get_current_absorption guards on `len(hist) < 5`. With exactly 4 seeded bars
+    # the live keys stay absent even under heavy intrabar flow; with 5 they publish.
+    actor4, reg4 = _make_actor()
+    klines4 = [
+        {"volume": 10.0, "taker_buy_base_vol": v, "open": 68000.0, "close": 68010.0}
+        for v in (5.0, 5.2, 4.8, 5.1)
+    ]
+    actor4._calc.seed_from_klines("5m", klines4)
+    assert len(actor4._calc._history["5m"]) == 4
+    for i in range(20):
+        actor4.on_trade_tick(_tick(100 + i * 100, price=68005.0, size=2.0, sell_aggressive=True, tid=i))
+    assert reg4.get("absorption_buy_live_5m") is None  # 4 bars → still guarded
+
+    actor5, reg5 = _make_actor()
+    klines5 = klines4 + [{"volume": 10.0, "taker_buy_base_vol": 4.9, "open": 68000.0, "close": 68010.0}]
+    actor5._calc.seed_from_klines("5m", klines5)
+    assert len(actor5._calc._history["5m"]) == 5
+    for i in range(20):
+        actor5.on_trade_tick(_tick(100 + i * 100, price=68005.0, size=2.0, sell_aggressive=True, tid=i))
+    assert reg5.get("absorption_buy_live_5m") is not None  # 5 bars → publishes
+
+
+def test_absorption_live_keys_are_trade_only_gated() -> None:
+    # The new intrabar live keys must be flagged trade-only in vectorized/Cribado
+    # (blocked, fail-loud) and unlocked in trade-aware Replay — same as the cluster
+    # keys. Prevents a future strategy from silently reading None under Cribado.
+    from backend_nautilus.backtest.indicator_availability import (
+        check_indicators_available,
+        is_trade_only,
+    )
+
+    assert is_trade_only("orderflow", "absorption_buy_live_5m") is True
+    assert is_trade_only("orderflow", "absorption_sell_live_1h") is True
+
+    refs = {"orderflow": {"absorption_buy_live_5m"}}
+    assert check_indicators_available(refs, trade_aware=False)   # blocked (non-empty)
+    assert check_indicators_available(refs, trade_aware=True) == []  # unlocked
+
+
 def test_absorption_buy_live_published_intrabar() -> None:
     actor, registry = _make_actor()
     _seed_five_bars(actor)

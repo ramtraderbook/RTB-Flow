@@ -92,6 +92,10 @@ _ORDERFLOW_TRADE_ONLY_PREFIXES: frozenset[str] = frozenset({
     # Clusters de absorción (eventos tick-by-tick)
     "absorption_buy_cluster_",
     "absorption_sell_cluster_",
+    # Absorción intrabar live (AbsorptionActor la publica desde on_trade_tick;
+    # en vectorizado/Cribado no hay ticks → queda None). Trade-only.
+    "absorption_buy_live_",
+    "absorption_sell_live_",
     # Todas las familias de liquidaciones (sin stream forceOrder en backtest)
     # NOTA: solo son trade-only si NO hay datos grabados por LiquidationRecorder.
     # Cuando hay datos, el replay inyecta eventos via process_liquidation() y
@@ -107,6 +111,10 @@ _ORDERFLOW_TRADE_AWARE_UNLOCKED: frozenset[str] = frozenset({
     "aggressive_burst_detected",
     "absorption_buy_cluster_",
     "absorption_sell_cluster_",
+    # Intrabar live absorption: AbsorptionActor.on_trade_tick publishes these in
+    # trade-aware Replay, so they unlock there (only blocked in vectorized).
+    "absorption_buy_live_",
+    "absorption_sell_live_",
 })
 
 # En modo trade-aware, estos indicadores del módulo general se desbloquean

@@ -31,6 +31,24 @@ pytest test_absorption_audit_hardening.py test_absorption_parity.py \
 pytest tests/test_absorption_fade_gated_in_nautilus.py -q   -> 3 passed
 ```
 
+## Judgment Day (2 blind judges + reliability + risk)
+
+Both blind judges (Fable + Sonnet): **MERGE-READY**, no CRITICAL/MAJOR. Addressed:
+- **Risk — real gap this commit introduced**: the new `absorption_*_live_{tf}` keys are
+  tick-only (like the cluster keys) but weren't registered in the availability gate.
+  **Fixed**: added `absorption_buy_live_`/`absorption_sell_live_` to
+  `_ORDERFLOW_TRADE_ONLY_PREFIXES` + `_ORDERFLOW_TRADE_AWARE_UNLOCKED`
+  (`backend_nautilus/backtest/indicator_availability.py`) + test — now fail-loud in
+  Cribado, unlocked in trade-aware Replay.
+- **Reliability — missing boundary test**: added exactly-4-vs-5 history-bar guard test.
+- **Sonnet — stale docstring**: updated `absorption_actor.py` to document the intrabar live keys.
+- Confirmed by all reviewers: #6 is honest defensive hardening (unreachable today), #3 is
+  purely additive with the same symmetric band + sim-time throttle (no wall-clock, no look-ahead),
+  parity preserved. Documented-only residuals: CLI advisory-only path (both `absorption_fade`
+  YAMLs are `enabled: false`), stale-across-rollover (by-design, footprint precedent).
+
+Post-JD: 22 passed, 1 skipped.
+
 ## Documented-only
 
 - #2 passive-absorption wall-clock — Legacy-only, unported, blocked on L2 depth infra.
