@@ -587,6 +587,11 @@ class YAMLSignalStrategy(Strategy):
                     "status": trade.get("status"),
                     "is_partial": bool(trade.get("is_partial", False)),
                     "source": trade.get("source"),
+                    # exit_source must survive to the exported dict so the metrics
+                    # EOD-synthetic exclusion (calculate_from_event_ledger) can key
+                    # off the explicit "native_end_of_data_synthetic" marker on the
+                    # PRODUCTION path (the filter runs on this export, not raw rows).
+                    "exit_source": trade.get("exit_source"),
                     "position_id": trade.get("position_id"),
                     "client_order_id": trade.get("entry_client_order_id"),
                 }
