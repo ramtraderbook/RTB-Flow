@@ -268,7 +268,11 @@ def _write_summary_md(report, path: str) -> None:
     validation_status_str = "N/A"
     if report.baseline_metrics is not None:
         exit_model_str = report.baseline_metrics.exit_model or exit_model_str
-        validation_status_str = report.baseline_metrics.validation_status
+        # judgment-day round 3 re-judge (FIX 9): a pre-read-back artifact can
+        # leave `validation_status` as `None` — without the fallback this
+        # rendered the literal string "None" in the markdown summary instead
+        # of the "N/A" used elsewhere for missing metadata.
+        validation_status_str = report.baseline_metrics.validation_status or "N/A"
     lines = [
         f"# Stress Scenarios — {report.run.strategy}",
         "",
