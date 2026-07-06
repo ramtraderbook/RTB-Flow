@@ -46,7 +46,20 @@ class BacktestMetrics:
         equity_curve: List[dict],
     ) -> dict:
         """Calculate metrics from Nautilus-native event-ledger trade dicts."""
-        proxies = [BacktestMetrics.event_ledger_trade_proxy(t) for t in trades]
+        # BUG 3 (fidelity): exclude ledger rows that carry no realized PnL. The
+        # end-of-data synthetic close (exit_source="native_end_of_data_synthetic",
+        # exit_reason="END_OF_DATA") is written as status="CLOSED" but with
+        # pnl_net=None so it stays auditable in trades.json — it MUST NOT count in
+        # trade stats. _safe_float(None) -> 0.0 would otherwise book it as a $0
+        # LOSING trade (is_winner = 0.0 > 0 -> False), contaminating total_trades,
+        # win_rate, avg_loss, sharpe, sortino and total_fees. total_pnl is
+        # equity-based and is unaffected either way. Bounded to <=1 row/backtest
+        # (the last open position at end-of-data) but can flip a borderline finalist.
+        scored = [
+            t for t in trades
+            if t.get("pnl_net", t.get("realized_pnl")) is not None
+        ]
+        proxies = [BacktestMetrics.event_ledger_trade_proxy(t) for t in scored]
         metrics = BacktestMetrics.calculate(proxies, initial_capital, equity_curve)
         metrics["_source"] = "event_ledger"
         return metrics
