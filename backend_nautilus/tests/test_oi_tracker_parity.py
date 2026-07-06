@@ -36,7 +36,10 @@ from backend_nautilus.indicators.general.open_interest import (
     WEEK_HISTORY_SIZE,
     LONG_SAMPLE_INTERVAL,
 )
-from backend_nautilus.indicators.general.oi_tracker_actor import OITrackerActor
+from backend_nautilus.indicators.general.oi_tracker_actor import (
+    OITrackerActor,
+    _resample_to_interval,
+)
 from backend_nautilus.registry.adapter import RegistryAdapter
 
 MASTER_DATA = Path("C:/Users/ramir/Desktop/RTB-Flow-v1.0/data")
@@ -116,10 +119,14 @@ def _build_reference_oi_tracker(
             key=lambda x: x[0],
         )
 
-        for ts, oi in sorted_entries:
+        # FIX B/G3: resample to 30-min cadence (LONG_SAMPLE_INTERVAL) to match
+        # the runtime feed cadence — see oi_tracker_actor._resample_to_interval.
+        resampled_30m = _resample_to_interval(sorted_entries, LONG_SAMPLE_INTERVAL * 1000)
+
+        for ts, oi in resampled_30m:
             ref._history_week.append(oi)
 
-        long_entries = sorted_entries[-LONG_HISTORY_SIZE:]
+        long_entries = resampled_30m[-LONG_HISTORY_SIZE:]
         for ts, oi in long_entries:
             ref._history_long.append({"oi_current": round(oi, 4), "timestamp": float(ts)})
 
@@ -153,6 +160,11 @@ def _drive_reference_tracker(
     current_period_ms_holder[0] = period_ms
     oi_val = oi_lookup.get(period_ms)
     ref.update_price(price)
+
+    if oi_val is None:
+        # FIX A/G1: no OI data for this period — skip entirely (mirrors
+        # OITrackerActor.on_trade_tick graceful degradation).
+        return None
 
     # Push to history_short
     ref._history_short.append({"oi_current": round(oi_val, 4), "timestamp": float(ts_ms), "price": price})
@@ -256,6 +268,9 @@ class TestOIDequeStateAfterSeed:
         oi_tracker = actor._oi_tracker
         oi_lookup = actor._oi_lookup
 
+        if not oi_lookup.map:
+            pytest.skip("No OI parquet data on disk — blocked on data rebuild")
+
         # Verify _history_week has data
         assert len(oi_tracker._history_week) > 0, "_history_week should be non-empty after seed"
 
@@ -279,16 +294,58 @@ class TestOIDequeStateAfterSeed:
             key=lambda x: x[0],
         )
 
-        # _history_week should have min(len(sorted_entries), WEEK_HISTORY_SIZE) entries
-        expected_week = min(len(sorted_entries), WEEK_HISTORY_SIZE)
+        # FIX B/G3: _history_week/_history_long are seeded at 30-min cadence
+        # (resampled), not raw 5m cadence — matches runtime feed cadence.
+        resampled_30m = _resample_to_interval(sorted_entries, LONG_SAMPLE_INTERVAL * 1000)
+
+        # _history_week should have min(len(resampled_30m), WEEK_HISTORY_SIZE) entries
+        expected_week = min(len(resampled_30m), WEEK_HISTORY_SIZE)
         assert len(oi_tracker._history_week) == expected_week
 
-        # _history_long should contain last LONG_HISTORY_SIZE entries
-        long_entries = sorted_entries[-LONG_HISTORY_SIZE:]
+        # _history_long should contain last LONG_HISTORY_SIZE resampled entries
+        long_entries = resampled_30m[-LONG_HISTORY_SIZE:]
         assert len(oi_tracker._history_long) == len(long_entries)
         for i, (ts, oi) in enumerate(long_entries):
             assert oi_tracker._history_long[i]["oi_current"] == round(oi, 4)
             assert oi_tracker._history_long[i]["timestamp"] == float(ts)
+
+    def test_week_seed_spans_seven_days(self):
+        """FIX B/G3: seeded _history_week must span ~7 days, not ~28h.
+
+        Regression lock for the resample fix: raw 5m-cadence seeding of a
+        336-slot deque only covered 336 * 5min = 28h; resampling to the
+        30-min runtime cadence must cover ~336 * 30min = 7 days instead.
+        """
+        date_from_ms = int(pd.Timestamp("2026-02-20", tz="UTC").timestamp() * 1000)
+        actor, registry, clock = _make_actor(date_from_ms=date_from_ms, trader_id="OI-WEEK-SPAN-TEST")
+        _start_actor(actor)
+
+        oi_lookup = actor._oi_lookup
+        if not oi_lookup.map:
+            pytest.skip("No OI parquet data on disk — blocked on data rebuild")
+
+        oi_tracker = actor._oi_tracker
+        seed_end_ms = date_from_ms
+        seed_start_ms = seed_end_ms - 7 * 86_400_000
+        sorted_entries = sorted(
+            [(ts, oi) for ts, oi in oi_lookup.map.items()
+             if seed_start_ms <= ts < seed_end_ms],
+            key=lambda x: x[0],
+        )
+        resampled_30m = _resample_to_interval(sorted_entries, LONG_SAMPLE_INTERVAL * 1000)
+        if len(resampled_30m) < WEEK_HISTORY_SIZE:
+            pytest.skip("Not enough OI history on disk to fill a full 7d window")
+
+        # first-to-last sample span in the (maxlen-capped) deque must be close to 7 days
+        first_ts = resampled_30m[-WEEK_HISTORY_SIZE]
+        last_ts = resampled_30m[-1]
+        span_ms = last_ts[0] - first_ts[0]
+        seven_days_ms = 7 * 86_400_000
+        assert span_ms >= seven_days_ms * 0.9, (
+            f"_history_week seed span={span_ms/3_600_000:.1f}h, "
+            f"expected close to 7d={seven_days_ms/3_600_000:.1f}h "
+            f"(regression: raw 5m seeding only spans ~28h)"
+        )
 
     def test_short_history_supports_true_one_hour_horizon(self):
         actor, registry, clock = _make_actor(date_from_ms=0, trader_id="OI-HORIZON-TEST")
@@ -393,12 +450,17 @@ class TestOIRealDayParity:
 
 
 # ---------------------------------------------------------------------------
-# Test 4: Miss returns 0.0
+# Test 4: Miss -> actor SKIPS the period (no fabricated 0.0)
+#
+# CONTRACT CHANGE (data-layer audit, FIX A/G1): OILookup.get() now returns
+# None on miss instead of a fabricated 0.0. The actor treats None as "no OI
+# data this period" and skips entirely — it never publishes oi_current for
+# a period with no data. Renamed from test_miss_returns_zero.
 # ---------------------------------------------------------------------------
 
-class TestOIMissReturnsZero:
-    def test_miss_returns_zero(self):
-        """OI lookup miss returns 0.0, not KeyError, not None."""
+class TestOIMissSkipsPeriod:
+    def test_miss_skips_period_no_publish(self):
+        """OI lookup miss -> actor skips the period; oi_current stays unset."""
         with tempfile.TemporaryDirectory() as tmp:
             actor, registry, clock = _make_actor(
                 data_dir=Path(tmp),
@@ -407,12 +469,11 @@ class TestOIMissReturnsZero:
             )
             _start_actor(actor)
 
-            # Feed a tick — OILookup is empty, should get 0.0, no crash
+            # Feed a tick — OILookup is empty (miss=None), no crash, no publish
             actor.on_trade_tick(_make_tick(1_700_000_000_000_000_000, price=68000.0, trade_id=1))
 
             oi_current = registry.get("oi_current")
-            assert oi_current == 0.0, f"Expected 0.0, got {oi_current!r}"
-            assert isinstance(oi_current, float)
+            assert oi_current is None, f"Expected None (skipped period), got {oi_current!r}"
 
 
 # ---------------------------------------------------------------------------
@@ -452,9 +513,11 @@ class TestOI5mSnappingFloor:
             ts_ms2 = snap_ms + _5M_MS + 1
             actor._current_period_ms = snap_ms  # allow new period detection
             actor.on_trade_tick(_make_tick(ts_ms2 * 1_000_000, trade_id=2))
-            # New period, OI should be 0.0 (miss in that bucket)
-            assert registry.get("oi_current") == 0.0, \
-                "Snap floor: tick at snap_ms+5m+1 should resolve to snap_ms+5m (miss)"
+            # New period is a miss (None) -> actor SKIPS entirely (FIX A/G1):
+            # oi_current is NOT overwritten with a fabricated 0.0, it keeps
+            # the last published value from the previous (real-data) period.
+            assert registry.get("oi_current") == round(123.456, 4), \
+                "Snap floor: miss period should SKIP, leaving last real value in place"
 
 
 # ---------------------------------------------------------------------------
@@ -463,7 +526,7 @@ class TestOI5mSnappingFloor:
 
 class TestOIFirstTickBeforeOISample:
     def test_first_tick_before_oi_sample(self):
-        """First tick before any OI parquet data: oi_current==0.0, no crash."""
+        """First tick before any OI parquet data: no crash, oi_current stays unset."""
         with tempfile.TemporaryDirectory() as tmp:
             actor, registry, clock = _make_actor(
                 data_dir=Path(tmp),
@@ -475,8 +538,9 @@ class TestOIFirstTickBeforeOISample:
             # First tick — no OI data at all
             actor.on_trade_tick(_make_tick(1_700_000_000_000_000_000, price=68000.0, trade_id=1))
 
-            # No crash; oi_current should be 0.0 (OILookup miss default)
-            assert registry.get("oi_current") == 0.0
+            # No crash; graceful degradation (FIX A/G1) skips the period
+            # entirely instead of fabricating oi_current=0.0.
+            assert registry.get("oi_current") is None
 
 
 # ---------------------------------------------------------------------------
@@ -576,21 +640,52 @@ class TestOITimestampWindowContract:
 
 class TestOITrendFlatUnder10:
     def test_trend_flat_under_10(self):
-        """oi_trend_1h=='flat' if history_short has <10 entries."""
+        """oi_trend_1h=='flat' if history_short has <10 entries (with real OI data)."""
         with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            oi_dir = tmp_path / "btcusdt" / "oi_history"
+            oi_dir.mkdir(parents=True)
+
+            base_ms = 1_760_000_000_000
+            base_ms = (base_ms // _5M_MS) * _5M_MS
+            # Real OI data for the 3 periods we're about to feed (i=1..3)
+            rows = [
+                {"timestamp": base_ms + (i + 1) * _5M_MS, "sum_open_interest": 1000.0 + i}
+                for i in range(3)
+            ]
+            pd.DataFrame(rows).to_parquet(oi_dir / "test.parquet", index=False)
+
             actor, registry, clock = _make_actor(
-                data_dir=Path(tmp),
+                data_dir=tmp_path,
                 date_from_ms=0,
                 trader_id="OI-TREND-TEST",
             )
             _start_actor(actor)
 
             # Feed only 3 ticks in different 5m periods
-            base_ms = 1_760_000_000_000
-            base_ms = (base_ms // _5M_MS) * _5M_MS
             for i in range(3):
                 ts_ms = base_ms + (i + 1) * _5M_MS
                 actor.on_trade_tick(_make_tick(ts_ms * 1_000_000, trade_id=i + 1))
 
             assert registry.get("oi_trend_1h") == "flat", \
                 f"oi_trend_1h should be 'flat' with <10 short samples, got {registry.get('oi_trend_1h')!r}"
+
+    def test_no_oi_data_skips_indicators_entirely(self):
+        """With FIX A/G1: no OI data at all -> actor skips every period, no
+        indicator keys are ever published (not even a 'flat' default)."""
+        with tempfile.TemporaryDirectory() as tmp:
+            actor, registry, clock = _make_actor(
+                data_dir=Path(tmp),
+                date_from_ms=0,
+                trader_id="OI-TREND-SKIP-TEST",
+            )
+            _start_actor(actor)
+
+            base_ms = 1_760_000_000_000
+            base_ms = (base_ms // _5M_MS) * _5M_MS
+            for i in range(3):
+                ts_ms = base_ms + (i + 1) * _5M_MS
+                actor.on_trade_tick(_make_tick(ts_ms * 1_000_000, trade_id=i + 1))
+
+            assert registry.get("oi_trend_1h") is None, \
+                "No OI data -> actor should skip entirely, not publish a 'flat' default"

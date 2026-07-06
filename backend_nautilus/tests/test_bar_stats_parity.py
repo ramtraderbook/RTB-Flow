@@ -128,9 +128,13 @@ class TestBarStatsSyntheticParity:
     def test_synthetic_byte_exact(self):
         """All 45 BarStats keys byte-exact vs BarStatsCalculator for 5000 synthetic trades.
 
-        OI injection sequence is identical between actor and reference:
-        actor calls update_oi(OILookup.get(ps_ms)) before each bar boundary,
-        reference calls update_oi(0.0) at the same boundaries (no parquet data).
+        OI injection sequence is identical between actor and reference: both
+        call update_oi(OILookup.get(ps_ms)) before each bar boundary. Since
+        this run uses base_ms=2025-01-01 (before any real OI parquet data
+        exists on disk, 2026-02-13+), OILookup.get() misses every boundary
+        (returns None) — per FIX A/G1, BOTH sides now SKIP the update_oi()
+        call entirely on a miss (graceful degradation), instead of the old
+        behavior of injecting a fabricated oi=0.0.
         """
         rng = random.Random(1337)
         n_trades = 5000
@@ -139,6 +143,11 @@ class TestBarStatsSyntheticParity:
         master = BarStatsCalculator()
         actor, registry, clock = _make_actor()
         _start_actor(actor)
+
+        # Reference OILookup — same instance semantics as actor._oi_lookup
+        # (real MASTER_DATA dir; in this worktree/date range it will be empty
+        # or miss everywhere, which is exactly what we want to mirror).
+        ref_oi_lookup = OILookup(MASTER_DATA)
 
         # Track period_start_ms per TF for the master reference
         master_last_ps: dict[str, int] = {tf: 0 for tf in TIMEFRAMES}
@@ -160,11 +169,13 @@ class TestBarStatsSyntheticParity:
             }
 
             # Mirror actor OI injection logic on the master reference
+            # (FIX A/G1: skip update_oi() entirely on a miss/None)
             for tf, duration in sorted(TIMEFRAMES.items(), key=lambda x: x[1]):
                 ps = _period_start_ms(ts_ms, duration)
                 if ps > master_last_ps[tf]:
-                    # Inject OI=0.0 (no parquet, same as actor with empty OILookup)
-                    master.update_oi(0.0)
+                    oi_val = ref_oi_lookup.get(ps)
+                    if oi_val is not None:
+                        master.update_oi(oi_val)
                     break  # smallest TF crossing handled
 
             for tf, duration in TIMEFRAMES.items():
@@ -203,12 +214,12 @@ class TestBarStatsPreOIDate:
         date_str = agg_file.stem
         date_ms = int(pd.Timestamp(date_str, tz="UTC").timestamp() * 1000)
 
-        # Verify OI lookup returns 0.0 for this date (no parquet for pre-2026-02-13)
+        # Verify OI lookup returns None for this date (no parquet for pre-2026-02-13)
         lookup = OILookup(MASTER_DATA)
         sample_ms = date_ms + 300_000  # 5 minutes in
         oi_val = lookup.get(sample_ms)
 
-        if oi_val != 0.0:
+        if oi_val is not None:
             pytest.skip(f"OI data exists for {date_str} (oi={oi_val}), test not applicable")
 
         df = pd.read_parquet(agg_file).sort_values("timestamp").reset_index(drop=True)
@@ -281,13 +292,15 @@ class TestBarStatsRealDayParity:
             }
 
             # Mirror actor OI injection on master reference
+            # (FIX A/G1: skip update_oi() entirely on a miss/None)
             smallest_injected = False
             for tf, duration in sorted(TIMEFRAMES.items(), key=lambda x: x[1]):
                 ps = _period_start_ms(ts_ms, duration)
                 if ps > master_last_ps[tf]:
                     if not smallest_injected:
                         oi_val = oi_lookup.get(ps)
-                        master.update_oi(oi_val)
+                        if oi_val is not None:
+                            master.update_oi(oi_val)
                         smallest_injected = True
 
             for tf, duration in TIMEFRAMES.items():
@@ -319,45 +332,92 @@ class TestBarStatsOIOrdering:
     def test_oi_injection_ordering(self):
         """update_oi() called BEFORE bar close → oi_change reflects the new OI.
 
+        Uses REAL OI data (a temp parquet) so update_oi() is actually invoked
+        (FIX A/G1: a miss/None now SKIPS the injection entirely, which would
+        make this test vacuous — it must exercise the ordering with real data).
         Injects a specific OI value at the bar boundary, verifies oi_change
         in the closed bar equals (new_oi - old_oi).
         """
+        import tempfile
+
         tf = "5m"
         base_ms = 1_735_689_600_000  # 2025-01-01 00:00 UTC on a 5m boundary
 
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            oi_dir = tmp_path / "btcusdt" / "oi_history"
+            oi_dir.mkdir(parents=True)
+            # Real OI values for the two 5m periods this test crosses
+            rows = [
+                {"timestamp": base_ms, "sum_open_interest": 500.0},
+                {"timestamp": base_ms + TIMEFRAMES[tf] * 1000, "sum_open_interest": 520.0},
+            ]
+            pd.DataFrame(rows).to_parquet(oi_dir / "test.parquet", index=False)
+
+            master = BarStatsCalculator()
+            actor, registry, clock = _make_actor(data_dir=tmp_path)
+            _start_actor(actor)
+
+            # Tick 1: inside bar 1, real OI=500.0 injected at period start
+            ts1_ms = base_ms + 1000
+            master.update_oi(500.0)
+            master.update_trade({"timestamp": ts1_ms, "price": 68000.0, "quantity": 1.0, "is_buyer_maker": False})
+            actor.on_trade_tick(_make_tick(ts1_ms * 1_000_000, price=68000.0, size=1.0, trade_id=1))
+
+            # Tick 2: crosses 5m boundary — actor injects real OI=520.0 from lookup
+            ts2_ms = base_ms + TIMEFRAMES[tf] * 1000 + 1000
+            master.update_oi(520.0)  # boundary crossing triggers OI inject
+            master.update_trade({"timestamp": ts2_ms, "price": 68100.0, "quantity": 0.5, "is_buyer_maker": True})
+            actor.on_trade_tick(_make_tick(ts2_ms * 1_000_000, price=68100.0, size=0.5,
+                                           aggressor=AggressorSide.SELLER, trade_id=2))
+
+            # The closed bar (bar 1) had _oi_updated=True (update_oi(500.0) before tick1)
+            # oi_change = 520.0 - 500.0 = 20.0 (not None, because _oi_updated was set)
+            history = actor.get_history(tf)
+            assert len(history) >= 1, f"Should have 1 closed bar after 5m boundary"
+
+            # Master closed bar oi_change
+            master_history = master.get_history(tf)
+            if master_history:
+                master_oi_change = master_history[-1].get("oi_change")
+                actor_oi_change = actor.get_history(tf)[-1].get("oi_change") if actor.get_history(tf) else None
+                # Both should agree (parity)
+                assert master_oi_change == actor_oi_change, \
+                    f"oi_change mismatch: master={master_oi_change}, actor={actor_oi_change}"
+                assert master_oi_change == pytest.approx(20.0, abs=1e-9)
+
+    def test_oi_injection_skipped_on_miss(self):
+        """FIX A/G1: a miss (None) at the bar boundary SKIPS update_oi() entirely
+        (no fabricated 0.0) — oi_change stays None across the gap for both sides."""
+        tf = "5m"
+        base_ms = 1_735_689_600_000  # 2025-01-01 00:00 UTC — before any real OI data
+
         master = BarStatsCalculator()
-        actor, registry, clock = _make_actor()
+        actor, registry, clock = _make_actor()  # default data_dir=MASTER_DATA, no OI for 2025 dates
         _start_actor(actor)
 
-        # Tick 1: inside bar 1, OI = 0.0 (no parquet)
+        # Tick 1: inside bar 1 — miss, no update_oi() call on either side
         ts1_ms = base_ms + 1000
-        master.update_oi(0.0)
         master.update_trade({"timestamp": ts1_ms, "price": 68000.0, "quantity": 1.0, "is_buyer_maker": False})
         actor.on_trade_tick(_make_tick(ts1_ms * 1_000_000, price=68000.0, size=1.0, trade_id=1))
 
-        # Tick 2: crosses 5m boundary — actor injects OI from lookup (0.0, no parquet)
-        # Both master and actor should have oi_change=None (no _oi_updated at bar 1 close)
-        # because period_oi_start was 0.0 and no update_oi was received DURING the bar
+        # Tick 2: crosses 5m boundary — still a miss, still no update_oi() call
         ts2_ms = base_ms + TIMEFRAMES[tf] * 1000 + 1000
-        # For master: inject OI BEFORE update_trade (mirroring actor behavior)
-        master.update_oi(0.0)  # boundary crossing triggers OI inject
         master.update_trade({"timestamp": ts2_ms, "price": 68100.0, "quantity": 0.5, "is_buyer_maker": True})
         actor.on_trade_tick(_make_tick(ts2_ms * 1_000_000, price=68100.0, size=0.5,
                                        aggressor=AggressorSide.SELLER, trade_id=2))
 
-        # The closed bar (bar 1) had _oi_updated=True (we called update_oi(0.0) before tick1)
-        # oi_change = 0.0 - 0.0 = 0.0 (not None, because _oi_updated was set)
         history = actor.get_history(tf)
-        assert len(history) >= 1, f"Should have 1 closed bar after 5m boundary"
+        assert len(history) >= 1, "Should have 1 closed bar after 5m boundary"
 
-        # Master closed bar oi_change
         master_history = master.get_history(tf)
         if master_history:
             master_oi_change = master_history[-1].get("oi_change")
             actor_oi_change = actor.get_history(tf)[-1].get("oi_change") if actor.get_history(tf) else None
-            # Both should agree (parity)
-            assert master_oi_change == actor_oi_change, \
-                f"oi_change mismatch: master={master_oi_change}, actor={actor_oi_change}"
+            assert master_oi_change is None and actor_oi_change is None, (
+                f"oi_change should be None across an OI gap (never fabricate 0.0), "
+                f"got master={master_oi_change}, actor={actor_oi_change}"
+            )
 
 
 # ---------------------------------------------------------------------------
@@ -457,16 +517,12 @@ class TestBarStatsAvgOIChangeNone:
     def test_avg_oi_change_none_without_data(self):
         """avg_oi_change behavior without OI parquet data.
 
-        Design note: OITrackerActor always calls update_oi(OILookup.get(ps_ms))
-        at each bar boundary. When no parquet data exists, OILookup.get() returns 0.0.
-        This means _oi_updated=True and oi_change=0.0-0.0=0.0 (not None).
-
-        avg_oi_change==None ONLY occurs when BarStatsCalculator.update_oi() is
-        never called — which doesn't happen in the actor design (0.0 injection
-        on every boundary). This is correct and documented behavior.
-
-        This test verifies the actual behavior: avg_oi_change=0.0 (round(0.0,4)=0.0)
-        when OI parquet is absent (all bars get oi_change=0.0).
+        CONTRACT CHANGE (data-layer audit, FIX A/G1): OILookup.get() no longer
+        fabricates 0.0 on a miss — it returns None, and BarStatsActor SKIPS
+        the update_oi() call entirely on a miss (never calls it, leaving
+        _oi_updated=False). This means oi_change stays None for every bar
+        closed during the gap, and avg_oi_change (average of Nones) is None
+        too — the graceful-degradation behavior this fix was designed for.
         """
         import tempfile
         with tempfile.TemporaryDirectory() as tmp:
@@ -481,12 +537,12 @@ class TestBarStatsAvgOIChangeNone:
                 ts_ms = base_ms + i * TIMEFRAMES[tf] * 1000 + 1000
                 actor.on_trade_tick(_make_tick(ts_ms * 1_000_000, price=68000.0, trade_id=i + 1))
 
-            # With empty OILookup, update_oi(0.0) is called at each boundary.
-            # oi_change = 0.0 - 0.0 = 0.0 for all bars.
-            # avg_oi_change = round(0.0, 4) = 0.0 (not None)
+            # With empty OILookup, update_oi() is never called (miss/None skips
+            # it entirely) -> _oi_updated stays False -> oi_change=None for
+            # every bar -> avg_oi_change=None.
             avg_oi = registry.get(f"bar_stats_{tf}_avg_oi_change")
-            assert avg_oi == 0.0, \
-                f"avg_oi_change should be 0.0 when OI parquet absent (0.0 injected), got {avg_oi!r}"
+            assert avg_oi is None, \
+                f"avg_oi_change should be None when OI parquet absent (no fabricated 0.0), got {avg_oi!r}"
 
 
 # ---------------------------------------------------------------------------

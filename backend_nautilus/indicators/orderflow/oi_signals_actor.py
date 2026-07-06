@@ -68,6 +68,10 @@ class OISignalsActor(BaseAccumulatorActor):
         self._calc = OISignalDetector()
         self._oi_lookup = OILookup(data_dir=self._data_dir, symbol=symbol)
 
+        # Rate-limit the "missing OI data" warning: emit once per contiguous
+        # gap, not once per bar (FIX A/G1 — graceful degradation).
+        self._warned_missing_oi: bool = False
+
     # ------------------------------------------------------------------
     # Lifecycle
     # ------------------------------------------------------------------
@@ -107,6 +111,24 @@ class OISignalsActor(BaseAccumulatorActor):
 
         # OI from disk (OILookup snaps to 5m boundary internally)
         oi_val = self._oi_lookup.get(period_start_ms)
+
+        if oi_val is None:
+            # FIX A/G1: no OI data for this period (gap, or pre-2026-02-13).
+            # Graceful degradation — SKIP the OI signal computation for this
+            # bar entirely (publish nothing / leave keys absent) instead of
+            # fabricating an impossible oi=0.0.
+            if not self._warned_missing_oi:
+                logger.warning(
+                    "OISignalsActor: no OI data for period_start_ms=%d (tf=%s) — "
+                    "skipping OI signal computation for this bar (NOT fabricating "
+                    "0.0). Further gaps in this contiguous window are silenced "
+                    "until data resumes.",
+                    period_start_ms, tf,
+                )
+                self._warned_missing_oi = True
+            return
+
+        self._warned_missing_oi = False
 
         # Delta for this TF from registry (published by DeltaActor)
         delta_key = f"delta_{tf}"

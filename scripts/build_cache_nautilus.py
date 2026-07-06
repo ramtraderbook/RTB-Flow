@@ -323,6 +323,14 @@ def _build_chunk(
 
     result = BuildChunkResult()
 
+    # G6 fix: track ACHIEVED warmup (days whose parquet existed AND replayed
+    # successfully), not the INTENDED count (chunk_warmup_count). A chunk with
+    # a missing/failed warmup-day parquet was previously stamped with the full
+    # intended warmup_days in cache metadata even though it seeded cold for
+    # that day — downstream consumers had no way to tell. Incremented only
+    # AFTER a warmup day's replay_one_day() succeeds (below).
+    warmup_days_achieved = 0
+
     try:
         for day_str, _ in chunk_days:
             is_warmup_day = day_str not in save_dates
@@ -350,7 +358,9 @@ def _build_chunk(
                 continue
 
             df = pd.read_parquet(str(agg_path))
-            df = df.sort_values("timestamp").reset_index(drop=True)
+            # kind="mergesort" (stable) — uniform sort stability across the
+            # tick data path (see backend_nautilus/backtest/data_loader.py).
+            df = df.sort_values("timestamp", kind="mergesort").reset_index(drop=True)
 
             # PR3 (design D5/D6): shared replay_one_day() — clear_data() now runs
             # in `finally` on BOTH builders, fixing the CLI's old divergence
@@ -397,6 +407,12 @@ def _build_chunk(
                 )
                 break
 
+            if is_warmup_day:
+                # G6: only count as achieved warmup once the day's parquet
+                # existed AND replayed successfully (this line is unreachable
+                # above when outcome.ok is False, since that branch breaks).
+                warmup_days_achieved += 1
+
             # WU4 (F4): count ticks only AFTER the replay succeeded — a failed day
             # must not inflate total_ticks (reporting honesty; mirrors the facade).
             result.total_ticks += len(df)
@@ -421,7 +437,15 @@ def _build_chunk(
                         "builder": "scripts/build_cache_nautilus.py",
                         "mode": "precise",
                         "snapshot_boundary": "5m_bar_close",
-                        "warmup_days": chunk_warmup_count,
+                        # G6 fix: warmup_days now records the ACHIEVED warmup
+                        # (days actually replayed), not the intended/requested
+                        # count. A chunk seeded cold by a missing warmup-day
+                        # parquet is distinguishable downstream via
+                        # warmup_degraded + warmup_days_requested.
+                        "warmup_days": warmup_days_achieved,
+                        "warmup_days_achieved": warmup_days_achieved,
+                        "warmup_days_requested": chunk_warmup_count,
+                        "warmup_degraded": warmup_days_achieved < chunk_warmup_count,
                         "chunk_days": args.chunk_days,
                         # First day of the chunk (incl. injected warmup prefix).
                         # The build seeds + replays continuously from here, so the

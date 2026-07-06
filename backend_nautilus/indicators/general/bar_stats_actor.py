@@ -66,6 +66,10 @@ class BarStatsActor(BaseAccumulatorActor):
         # Track period_start_ms per TF to detect bar boundary before calling update_trade
         self._last_ps_ms: dict[str, int] = {tf: 0 for tf in TIMEFRAMES}
 
+        # Rate-limit the "missing OI data" warning: emit once per contiguous
+        # gap, not once per boundary crossing (FIX A/G1 — graceful degradation).
+        self._warned_missing_oi: bool = False
+
     # ------------------------------------------------------------------
     # Lifecycle
     # ------------------------------------------------------------------
@@ -117,7 +121,24 @@ class BarStatsActor(BaseAccumulatorActor):
         if smallest_crossing_ps_ms is not None:
             # Inject OI before bar close (mirrors module.py:606-607)
             oi_val = self._oi_lookup.get(smallest_crossing_ps_ms)
-            self._bar_stats_calc.update_oi(oi_val)
+            if oi_val is not None:
+                self._bar_stats_calc.update_oi(oi_val)
+                self._warned_missing_oi = False
+            else:
+                # FIX A/G1: no OI data for this period (gap, or pre-2026-02-13).
+                # Graceful degradation — do NOT call update_oi() at all (leaving
+                # _last_oi/_oi_updated untouched) instead of fabricating an
+                # impossible oi=0.0. Downstream: oi_change stays None for bars
+                # closed during this gap, exactly as if OI was never injected.
+                if not self._warned_missing_oi:
+                    logger.warning(
+                        "BarStatsActor: no OI data for period_start_ms=%d — "
+                        "skipping OI injection (NOT fabricating 0.0). Further "
+                        "gaps in this contiguous window are silenced until "
+                        "data resumes.",
+                        smallest_crossing_ps_ms,
+                    )
+                    self._warned_missing_oi = True
 
         # Update last_ps_ms tracking BEFORE update_trade (so we don't double-inject)
         for tf, duration in TIMEFRAMES.items():

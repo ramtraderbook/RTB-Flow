@@ -9,7 +9,7 @@ Usage:
         --from 2026-01-01 --to 2026-03-31
 
     python scripts/convert_aggTrades_to_catalog.py \
-        --from 2026-01-01 --to 2026-03-31 --force --workers 4
+        --from 2026-01-01 --to 2026-03-31 --force
 
 Incremental: skips days already converted (marker files in
 <catalog-dir>/_rtb_markers/). Use --force to re-convert.
@@ -161,6 +161,7 @@ def main() -> None:
     try:
         import pandas as pd
         from nautilus_trader.persistence.catalog import ParquetDataCatalog
+        from nautilus_trader.model.data import Bar, TradeTick
         from backend_nautilus.data.catalog_helpers import (
             make_instrument,
             trade_ticks_from_df,
@@ -233,11 +234,37 @@ def main() -> None:
             print(f"ERROR converting: {exc}")
             continue
 
+        # Prune any existing catalog intervals for this day before rewriting.
+        # Re-converting a day whose source parquet changed (--force, or a
+        # signature mismatch) would otherwise hit Nautilus's
+        # "non-disjoint intervals" ValueError on write_data and silently
+        # leave the OLD (stale) catalog data in place for that day. Deleting
+        # the day's [start, end) range first makes the write idempotent.
+        dt = datetime.strptime(day_str, "%Y-%m-%d").replace(tzinfo=timezone.utc)
+        dt_next = dt + timedelta(days=1)
+        day_start_ns = int(dt.timestamp()) * 1_000_000_000
+        day_end_ns = int(dt_next.timestamp()) * 1_000_000_000 - 1
+        try:
+            catalog.delete_data_range(TradeTick, start=day_start_ns, end=day_end_ns)
+            catalog.delete_data_range(Bar, start=day_start_ns, end=day_end_ns)
+        except Exception as exc:
+            print(
+                f"ERROR pruning existing catalog data for {day_str}: {exc}\n"
+                "  Remediation: manually inspect/clean the catalog directory "
+                f"for this day before re-running --force: {args.catalog_dir}"
+            )
+            continue
+
         try:
             catalog.write_data(ticks)
             catalog.write_data(bars)
         except Exception as exc:
-            print(f"ERROR writing catalog: {exc}")
+            print(
+                f"ERROR writing catalog for {day_str}: {exc}\n"
+                "  Catalog may now be PARTIALLY pruned for this day (stale data "
+                "removed but new data not written). Remediation: re-run with "
+                f"--force for {day_str}, or manually inspect: {args.catalog_dir}"
+            )
             continue
 
         marker_payload = _build_marker_payload(day=day_str, symbol=args.symbol, parquet_path=parquet_path)

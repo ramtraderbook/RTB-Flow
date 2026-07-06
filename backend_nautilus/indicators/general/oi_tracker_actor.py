@@ -39,6 +39,31 @@ INSTRUMENT_ID_STR = "BTCUSDT-PERP.BINANCE"
 _5M_MS = 300_000
 
 
+def _resample_to_interval(
+    sorted_entries: list[tuple[int, float]], interval_ms: int,
+) -> list[tuple[int, float]]:
+    """Resample ascending (ts, oi) 5m-cadence entries to `interval_ms` cadence.
+
+    FIX B/G3: at runtime, `_history_week`/`_history_long` are only fed once
+    every LONG_SAMPLE_INTERVAL (30min) via `_feed_history_week()` /
+    on-30min-boundary appends in `on_trade_tick()` — NOT once per 5m OILookup
+    entry. Seeding those deques with every raw 5m entry (as the old code did)
+    fills the maxlen window ~6x faster than runtime does, so e.g. 336 slots
+    covered only ~28h of real data instead of the intended 7 days. Resampling
+    to the same 30-min cadence as runtime (keeping the LAST value seen in each
+    30-min bucket) makes the seed window match the intended real-world window.
+
+    `sorted_entries` must already be sorted ascending by timestamp.
+    """
+    if not sorted_entries:
+        return []
+    buckets: dict[int, tuple[int, float]] = {}
+    for ts, oi in sorted_entries:
+        bucket = ts // interval_ms
+        buckets[bucket] = (ts, oi)  # last entry seen per bucket wins (ascending input)
+    return [buckets[b] for b in sorted(buckets.keys())]
+
+
 class OITrackerActor(Actor):
     """Standalone Actor that drives OITracker from parquet OI history.
 
@@ -74,6 +99,10 @@ class OITrackerActor(Actor):
 
         # Track current 5m period to detect new periods
         self._current_period_ms: int = 0
+
+        # Rate-limit the "missing OI data" warning: emit once per contiguous
+        # gap, not once per tick (FIX A/G1 — graceful degradation).
+        self._warned_missing_oi: bool = False
 
     # ------------------------------------------------------------------
     # Lifecycle
@@ -125,17 +154,26 @@ class OITrackerActor(Actor):
             )
             return
 
-        # Feed _history_week with all values (capped by maxlen=336)
-        for ts, oi in sorted_entries:
+        # FIX B/G3: resample to 30-min cadence (LONG_SAMPLE_INTERVAL) to match
+        # the runtime feed cadence of _history_week/_history_long — seeding
+        # with raw 5m entries fills the maxlen window ~6x faster than
+        # runtime, giving e.g. 336 slots ~28h of coverage instead of 7 days.
+        resampled_30m = _resample_to_interval(sorted_entries, LONG_SAMPLE_INTERVAL * 1000)
+
+        # Feed _history_week with resampled values (capped by maxlen=336 -> 7d)
+        for ts, oi in resampled_30m:
             self._oi_tracker._history_week.append(oi)
 
-        # Feed _history_long with last LONG_HISTORY_SIZE entries
+        # Feed _history_long with last LONG_HISTORY_SIZE resampled entries
+        # (30-min cadence -> 48 * 30min = 24h, matching runtime cadence)
         # Each entry: {"oi_current": round(oi, 4), "timestamp": ts_ms}
-        long_entries = sorted_entries[-LONG_HISTORY_SIZE:]
+        long_entries = resampled_30m[-LONG_HISTORY_SIZE:]
         for ts, oi in long_entries:
             self._oi_tracker._history_long.append({"oi_current": round(oi, 4), "timestamp": float(ts)})
 
-        # Feed _history_short with last SHORT_HISTORY_SIZE entries
+        # Feed _history_short with last SHORT_HISTORY_SIZE raw 5m entries.
+        # Runtime pushes to _history_short every 5m period boundary (same
+        # cadence as OILookup granularity), so raw entries are correct here.
         short_entries = sorted_entries[-SHORT_HISTORY_SIZE:]
         for ts, oi in short_entries:
             self._oi_tracker._history_short.append({"oi_current": round(oi, 4), "timestamp": float(ts)})
@@ -172,6 +210,23 @@ class OITrackerActor(Actor):
 
         # Lookup OI for this period
         oi_val = self._oi_lookup.get(period_ms)
+
+        if oi_val is None:
+            # FIX A/G1: no OI data for this period (gap, or pre-2026-02-13).
+            # Graceful degradation — SKIP this period entirely instead of
+            # fabricating an impossible oi=0.0 (real BTC perp OI is never 0).
+            # Do NOT push to any deque, do NOT recompute/publish indicators.
+            if not self._warned_missing_oi:
+                logger.warning(
+                    "OITrackerActor: no OI data for period_ms=%d — skipping OI "
+                    "update for this period (NOT fabricating 0.0). Further gaps "
+                    "in this contiguous window are silenced until data resumes.",
+                    period_ms,
+                )
+                self._warned_missing_oi = True
+            return
+
+        self._warned_missing_oi = False
 
         # Push to history_short (always)
         snapshot_short = {"oi_current": round(oi_val, 4), "timestamp": float(ts_ms), "price": self._oi_tracker._current_price if self._oi_tracker._current_price > 0 else None}

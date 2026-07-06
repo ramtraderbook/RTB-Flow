@@ -531,6 +531,26 @@ def _date_range_ms(date_from: str, date_to: str) -> list[tuple[str, int]]:
     return result
 
 
+def _filter_catalog_day_boundary(items: list, end_ns: int, is_last_day: bool) -> list:
+    """G2 fix: make a day-boundary tick/bar belong to exactly ONE day.
+
+    `ParquetDataCatalog.trade_ticks()`/`.bars()` are inclusive on BOTH ends,
+    and bars are timestamped at their CLOSE (period_start + duration_ms), so
+    the last bar (or a tick exactly at midnight) of day N sits on the same
+    instant as the `start` of day N+1's query — and would otherwise be
+    delivered TWICE, once per adjacent day's per-day loop iteration.
+
+    Excluding `ts_event == end_ns` here means it is picked up by the NEXT
+    day's query instead (whose `start` is inclusive of that same instant) —
+    so nothing is duplicated AND nothing is lost, except on the final day of
+    the requested range, which has no following query: its true closing
+    bar/tick must stay in this list or it would be permanently dropped.
+    """
+    if is_last_day:
+        return items
+    return [item for item in items if int(item.ts_event) < end_ns]
+
+
 def _check_data_available(data_dir: str, symbol: str, days: list[tuple]) -> list[str]:
     """Return list of days that are missing aggTrades parquet files."""
     missing = []
@@ -1752,6 +1772,7 @@ def main() -> None:
             dt_next = dt + timedelta(days=1)
             start_ns = int(dt.timestamp()) * 1_000_000_000
             end_ns = int(dt_next.timestamp()) * 1_000_000_000
+            is_last_day = day_idx == len(days) - 1
 
             try:
                 ticks = catalog.trade_ticks(
@@ -1767,6 +1788,10 @@ def main() -> None:
             except Exception as exc:
                 print(f"  [{day_str}] Error querying catalog: {exc}")
                 sys.exit(1)
+
+            # G2 fix — see _filter_catalog_day_boundary() docstring.
+            ticks = _filter_catalog_day_boundary(ticks, end_ns, is_last_day)
+            bars = _filter_catalog_day_boundary(bars, end_ns, is_last_day)
 
             if not ticks and not bars:
                 print(f"  [{day_str}] No data in catalog. Run:")
