@@ -83,6 +83,29 @@ def test_run_n_trials_zero_returns_422(client):
     assert resp.status_code == 422
 
 
+# ── GROUP E2 (judgment-day round 3) — n_resamples/n_permutations >= 1 ────────
+
+
+def test_run_n_resamples_zero_returns_422(client):
+    """n_resamples=0 used to reach `np.percentile` on an empty distribution
+    downstream (IndexError), instead of being rejected at the API boundary."""
+    body = {"source_dir": FIXTURE_DIR, "n_trials": 10, "n_resamples": 0}
+    resp = client.post(f"{_BASE}/run", json=body)
+    assert resp.status_code == 422
+
+
+def test_run_n_permutations_zero_returns_422(client):
+    body = {"source_dir": FIXTURE_DIR, "n_trials": 10, "n_permutations": 0}
+    resp = client.post(f"{_BASE}/run", json=body)
+    assert resp.status_code == 422
+
+
+def test_run_n_resamples_negative_returns_422(client):
+    body = {"source_dir": FIXTURE_DIR, "n_trials": 10, "n_resamples": -5}
+    resp = client.post(f"{_BASE}/run", json=body)
+    assert resp.status_code == 422
+
+
 # ── Launch with mocked subprocess ────────────────────────────────────────────
 
 def test_run_launches_subprocess_and_returns_job_id(client, tmp_path):

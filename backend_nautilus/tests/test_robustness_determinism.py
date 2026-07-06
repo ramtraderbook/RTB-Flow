@@ -68,6 +68,47 @@ def test_cli_rejects_n_trials_zero(tmp_path):
     assert not output_path.exists()
 
 
+def test_cli_rejects_n_resamples_zero(tmp_path):
+    """GROUP E2 (judgment-day round 3): n_resamples=0 used to reach
+    np.percentile on an empty distribution downstream (IndexError), not a
+    clear CLI rejection at the boundary."""
+    output_path = tmp_path / "run.json"
+    result = _run_cli(
+        "--input", FIXTURE_DIR,
+        "--n-trials", "10",
+        "--n-resamples", "0",
+        "--output", str(output_path),
+    )
+    assert result.returncode != 0
+    assert not output_path.exists()
+    assert "IndexError" not in result.stderr
+
+
+def test_cli_rejects_n_permutations_zero(tmp_path):
+    output_path = tmp_path / "run.json"
+    result = _run_cli(
+        "--input", FIXTURE_DIR,
+        "--n-trials", "10",
+        "--n-permutations", "0",
+        "--output", str(output_path),
+    )
+    assert result.returncode != 0
+    assert not output_path.exists()
+    assert "IndexError" not in result.stderr
+
+
+def test_cli_rejects_n_resamples_negative(tmp_path):
+    output_path = tmp_path / "run.json"
+    result = _run_cli(
+        "--input", FIXTURE_DIR,
+        "--n-trials", "10",
+        "--n-resamples", "-5",
+        "--output", str(output_path),
+    )
+    assert result.returncode != 0
+    assert not output_path.exists()
+
+
 def test_cli_run_twice_is_byte_identical(tmp_path):
     """Corre el CLI dos veces con inputs/seed/n-trials identicos; el JSON
     resultante (sin `generated_at`) debe ser byte-identico."""

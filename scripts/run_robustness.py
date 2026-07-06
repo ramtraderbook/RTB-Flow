@@ -151,6 +151,22 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 1
 
+    # GROUP E2 (judgment-day round 3) — n_resamples/n_permutations < 1 used
+    # to reach `np.percentile` on an empty distribution downstream
+    # (IndexError), not a clear CLI rejection at the boundary.
+    if args.n_resamples < 1:
+        print(
+            f"ERROR: --n-resamples must be >= 1 (got {args.n_resamples}).",
+            file=sys.stderr,
+        )
+        return 1
+    if args.n_permutations < 1:
+        print(
+            f"ERROR: --n-permutations must be >= 1 (got {args.n_permutations}).",
+            file=sys.stderr,
+        )
+        return 1
+
     try:
         inputs = load_run(args.input, capital_override=args.capital)
     except RobustnessInputError as exc:

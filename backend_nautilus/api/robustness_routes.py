@@ -153,8 +153,11 @@ class RunBody(BaseModel):
     # (see stats/dsr.py's n_trials<2 guard) — reject at the boundary.
     n_trials: int = Field(ge=2)
     seed: int = 42
-    n_resamples: int = 10_000
-    n_permutations: int = 10_000
+    # GROUP E2 (judgment-day round 3): n_resamples/n_permutations = 0 used
+    # to reach `np.percentile` on an empty distribution downstream
+    # (IndexError) instead of being rejected here.
+    n_resamples: int = Field(default=10_000, ge=1)
+    n_permutations: int = Field(default=10_000, ge=1)
     capital: Optional[float] = None
 
 
