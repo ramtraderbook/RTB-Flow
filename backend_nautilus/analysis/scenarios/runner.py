@@ -42,7 +42,11 @@ def _scoped_rmtree(path: str, allowed_root: str, *, context: str) -> None:
         return
     resolved_root = os.path.realpath(allowed_root)
     resolved_path = os.path.realpath(path)
-    if not resolved_path.startswith(resolved_root + os.sep) and resolved_path != resolved_root:
+    # judgment-day round 3 re-judge (FIX 4): require STRICT containment —
+    # the previous `and resolved_path != resolved_root` allowance let
+    # `_scoped_rmtree(root, root)` delete the ENTIRE allowed root without
+    # raising.
+    if not resolved_path.startswith(resolved_root + os.sep):
         raise ScenarioError(
             f"{context}: path '{resolved_path}' escapes allowed root "
             f"'{resolved_root}' — refusing rmtree outside the run's own results tree"
