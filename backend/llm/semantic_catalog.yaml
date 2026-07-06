@@ -698,6 +698,66 @@ orderflow:
     interpretation: >
       Creciente = distribución compradora. Decreciente = distribución vendedora.
     incompatible_with: [delta_accum_24bars_5m]
+  - name: "cvd_percentile_5m"
+    horizon: scalping
+    family: orderflow_momentum
+    role_hint: either
+    data_type: float
+    semantic_description: >
+      Percentil rank (0-100) del CVD de 5m vs las barras cerradas previas del historial. Normaliza el nivel crudo de CVD (que deriva con volatilidad/sesión) a un valor invariante por régimen. Rankea dentro del ciclo de reset actual; devuelve None por 5 barras tras cada reset de CVD (diario 5m/15m, semanal 1h, trimestral 4h/1D).
+    typical_thresholds:
+      bullish: "> 80"
+      bearish: "< 20"
+    interpretation: >
+      100 = CVD en máximo del historial reciente (acumulación compradora extrema). 0 = mínimo (extrema vendedora). Usar en lugar del cvd_ crudo para umbrales comparables entre sesiones.
+  - name: "cvd_percentile_15m"
+    horizon: scalping
+    family: orderflow_momentum
+    role_hint: either
+    data_type: float
+    semantic_description: >
+      Percentil rank (0-100) del CVD de 15m vs las barras cerradas previas. Normaliza el CVD crudo a un valor invariante por régimen. Rankea dentro del ciclo de reset actual; devuelve None por 5 barras tras cada reset de CVD (diario 5m/15m, semanal 1h, trimestral 4h/1D).
+    typical_thresholds:
+      bullish: "> 80"
+      bearish: "< 20"
+    interpretation: >
+      100 = CVD en máximo reciente (acumulación compradora extrema). 0 = mínimo (extrema vendedora).
+  - name: "cvd_percentile_1h"
+    horizon: intraday
+    family: orderflow_momentum
+    role_hint: either
+    data_type: float
+    semantic_description: >
+      Percentil rank (0-100) del CVD de 1h vs las barras cerradas previas. Normaliza el CVD crudo a un valor invariante por régimen. Rankea dentro del ciclo de reset actual; devuelve None por 5 barras tras cada reset de CVD (diario 5m/15m, semanal 1h, trimestral 4h/1D).
+    typical_thresholds:
+      bullish: "> 80"
+      bearish: "< 20"
+    interpretation: >
+      100 = CVD en máximo reciente (acumulación compradora extrema). 0 = mínimo (extrema vendedora).
+  - name: "cvd_percentile_4h"
+    horizon: intraday_long
+    family: orderflow_momentum
+    role_hint: either
+    data_type: float
+    semantic_description: >
+      Percentil rank (0-100) del CVD de 4h vs las barras cerradas previas. Normaliza el CVD crudo a un valor invariante por régimen. Rankea dentro del ciclo de reset actual; devuelve None por 5 barras tras cada reset de CVD (diario 5m/15m, semanal 1h, trimestral 4h/1D).
+    typical_thresholds:
+      bullish: "> 80"
+      bearish: "< 20"
+    interpretation: >
+      100 = CVD en máximo reciente (acumulación compradora extrema). 0 = mínimo (extrema vendedora).
+  - name: "cvd_percentile_1D"
+    horizon: macro_context
+    family: orderflow_momentum
+    role_hint: either
+    data_type: float
+    semantic_description: >
+      Percentil rank (0-100) del CVD de 1D vs las barras cerradas previas. Normaliza el CVD crudo a un valor invariante por régimen. Rankea dentro del ciclo de reset actual; devuelve None por 5 barras tras cada reset de CVD (diario 5m/15m, semanal 1h, trimestral 4h/1D).
+    typical_thresholds:
+      bullish: "> 80"
+      bearish: "< 20"
+    interpretation: >
+      100 = CVD en máximo reciente (acumulación compradora extrema). 0 = mínimo (extrema vendedora).
   - name: "cvd_change_5m"
     horizon: scalping
     family: orderflow_momentum
