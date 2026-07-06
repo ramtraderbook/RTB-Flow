@@ -55,9 +55,22 @@ class BacktestMetrics:
         # win_rate, avg_loss, sharpe, sortino and total_fees. total_pnl is
         # equity-based and is unaffected either way. Bounded to <=1 row/backtest
         # (the last open position at end-of-data) but can flip a borderline finalist.
+        #
+        # HARDENING: the ORIGINAL filter relied SOLELY on pnl_net being None,
+        # which today always coincides with the synthetic close but is an
+        # incidental, not intentional, signal — a future exit leg could
+        # legitimately write pnl_net=None for an unrelated reason and would
+        # then be silently (and correctly, per the fallback below) dropped
+        # with no explicit record of WHY. The explicit
+        # exit_source="native_end_of_data_synthetic" marker is now the
+        # PRIMARY signal (self-documenting intent); pnl_net is None remains a
+        # defensive fallback so any row with no real PnL — marked or not —
+        # never gets scored as a phantom $0 trade.
+        _EOD_SYNTHETIC_MARKER = "native_end_of_data_synthetic"
         scored = [
             t for t in trades
-            if t.get("pnl_net", t.get("realized_pnl")) is not None
+            if t.get("exit_source") != _EOD_SYNTHETIC_MARKER
+            and t.get("pnl_net", t.get("realized_pnl")) is not None
         ]
         proxies = [BacktestMetrics.event_ledger_trade_proxy(t) for t in scored]
         metrics = BacktestMetrics.calculate(proxies, initial_capital, equity_curve)
