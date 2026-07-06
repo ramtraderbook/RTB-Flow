@@ -809,21 +809,19 @@ close/review before flipping `MAINNET_EXEC_ENABLED=true` with real money:
 
 ## Native Bracket Exits — Default-Flip Criterion
 
-`--native-bracket-exits` (Option A) replaces the default `bar_close_heuristic`
-exit model with native reduce-only SL/TP1/TP2 orders that fill **intrabar in true
-tick order**. It is **opt-in** today (`native_bracket_exits=False`). Flipping it to
-the canonical default is a **fidelity claim** — that intrabar tick-order resolution
-matches how real fills behave — so it must be validated against **real fills**, not
-just backtest-internal gates.
+`--native-bracket-exits` (Option A) replaces the `bar_close_heuristic` exit model
+with native reduce-only SL/TP1/TP2 orders that fill **intrabar in true tick
+order**. This flip has ALREADY HAPPENED for **BACKTEST**: since ADR-0008 (PR
+#138), `native_bracket_exits` is the **default `True`** — the code computes
+`native_bracket_exits = not args.legacy_bar_exits`, so `--legacy-bar-exits` is now
+the opt-**out** (reverts to the old `bar_close_heuristic`), not the other way
+around. See `docs/NAUTILUS_STATUS.md` §"Exits intrabar nativos" and
+`docs/NAUTILUS_BACKTESTER_USAGE.md`.
 
-> Why not flip now: the backtest-internal gates are already met (determinism ×3,
-> 2× adversarial review, off-path byte-identity, Cribado isolation, tick-order
-> oracle). But flipping changes **every** backtest number (the exit model changes
-> results), so it is a coordinated re-baseline event, not a silent default change —
-> and it must not happen ahead of real-fill evidence, or it would invert the
-> backtest↔real fidelity ladder this document exists to protect.
-
-**The flip is authorized only when ALL of the following hold:**
+**GROUP F/G1 (judgment-day, kept as historical criteria — already satisfied for
+the BACKTEST flip):** the flip was a fidelity claim — that intrabar tick-order
+resolution matches how real fills behave — validated against the criteria below
+before being made the backtest default:
 
 | # | Criterion | Evidence |
 |---|-----------|----------|
@@ -831,13 +829,18 @@ just backtest-internal gates.
 | 2 | **Structural parity** paper↔replay in bracket mode | Capture a paper/testnet session with `native_bracket_exits` enabled live; replay its aggTrades with `--native-bracket-exits`; `trade_count`, direction, and `exit_reason` match exactly, matched bar within ±1 (Step 3 gate, run in bracket mode) |
 | 3 | **Exit-resolution parity** (the bracket-specific claim) | For every trade whose exit was an intrabar SL/TP touch, the `exit_reason` chosen by replay equals the one the **real** fill chose — i.e., when SL and TP are both reachable in the same bar, replay picks the same leg the venue filled |
 | 4 | **Fill-price fidelity vs TESTNET** | On testnet (real matching engine, not the paper Sandbox), replay intrabar SL/TP fill prices are within tolerance of the real testnet fills over a meaningful sample. Paper (Sandbox) proves structure; **testnet proves price** |
-| 5 | Sample size | ≥ N intrabar SL/TP exits across ≥ M sessions (N, M to be fixed when the paper/testnet run is designed — do not flip on a handful of exits) |
+| 5 | Sample size | ≥ N intrabar SL/TP exits across ≥ M sessions |
 
-**On flip:** set `native_bracket_exits=True` as the default, announce that all
-historical backtest baselines shift, and re-baseline any promoted finalists under
-the new exit model before trusting their PnL. Until then, bracket mode stays a
-deliberate opt-in and any strategy validated under it must record `exit_model` in
-its results.
+**IMPORTANT — LIVE is NOT flipped:** the flip above covers **BACKTEST only**.
+`YAMLSignalStrategy` still pins `_native_bracket_exits=False` when
+`config.live_mode=True`, unconditionally, regardless of
+`BacktestConfig.native_bracket_exits` — the LIVE path (paper/testnet/real) stays
+on the legacy bar-close heuristic until the owner separately validates native
+brackets against real paper fills (Default B, see `docs/NAUTILUS_STATUS.md`).
+Historical backtest baselines shifted when the backtest flip landed; any
+finalist promoted BEFORE the flip must be re-baselined under the new exit model
+before its PnL is trusted again. Any strategy validated under bracket mode
+records `exit_model` in its results.
 
 **Latency interaction:** unlike `bar_close_heuristic`, bracket exits ARE
 latency-sensitive — an 80 ms delay can miss a fleeting intrabar SL/TP touch. Re-run
