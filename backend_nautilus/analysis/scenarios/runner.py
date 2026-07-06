@@ -69,10 +69,22 @@ def _scenario_dir_name(spec: ScenarioSpec) -> str:
     (`fee_x3_x3`). Skip the append when `spec.name` already ends with the
     exact suffix we're about to add.
     """
-    if spec.fees_multiplier != 1.0:
+    fees_stressed = spec.fees_multiplier != 1.0
+    slippage_stressed = spec.slippage_multiplier != 1.0
+
+    if fees_stressed and slippage_stressed:
+        # GROUP H2 (judgment-day round 3): the old code only ever checked
+        # `fees_multiplier` first and returned immediately, so a dual-axis
+        # spec (BOTH multipliers != 1.0) silently dropped its slippage
+        # multiplier from the dir name — two dual-axis specs differing
+        # only in slippage_multiplier collided on the same output dir and
+        # overwrote each other's results. Encode BOTH multipliers.
+        suffix = f"_feex{spec.fees_multiplier:g}_slipx{spec.slippage_multiplier:g}"
+        return spec.name if spec.name.endswith(suffix) else f"{spec.name}{suffix}"
+    if fees_stressed:
         suffix = f"_x{spec.fees_multiplier:g}"
         return spec.name if spec.name.endswith(suffix) else f"{spec.name}{suffix}"
-    if spec.slippage_multiplier != 1.0:
+    if slippage_stressed:
         suffix = f"_x{spec.slippage_multiplier:g}"
         return spec.name if spec.name.endswith(suffix) else f"{spec.name}{suffix}"
     # Both multipliers 1.0 (no-stress). Apply the same endswith guard so a

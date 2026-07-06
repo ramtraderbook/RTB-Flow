@@ -155,3 +155,30 @@ def test_scenario_dir_name_does_not_double_the_multiplier_suffix():
         name="slippage_5x", fees_multiplier=1.0, slippage_multiplier=SLIPPAGE_MULTIPLIER
     )
     assert _scenario_dir_name(default_slip_spec) == f"slippage_5x_x{SLIPPAGE_MULTIPLIER:g}"
+
+
+# ── GROUP H2 (judgment-day round 3) — dual-axis specs must get a unique dir ──
+
+
+def test_dual_axis_spec_encodes_both_multipliers_in_dir_name():
+    """A spec with BOTH fees_multiplier and slippage_multiplier != 1.0 used
+    to only encode the fees suffix (`if spec.fees_multiplier != 1.0` short-
+    circuits before the slippage branch), so two dual-axis specs differing
+    ONLY in slippage_multiplier would collide on the exact same output dir
+    and silently overwrite each other's results."""
+    spec_a = ScenarioSpec(name="combo", fees_multiplier=2.0, slippage_multiplier=3.0)
+    spec_b = ScenarioSpec(name="combo", fees_multiplier=2.0, slippage_multiplier=9.0)
+
+    dir_a = _scenario_dir_name(spec_a)
+    dir_b = _scenario_dir_name(spec_b)
+
+    assert dir_a != dir_b
+    # Both multipliers must be reflected in the dir name.
+    assert "2" in dir_a and "3" in dir_a
+    assert "2" in dir_b and "9" in dir_b
+
+
+def test_dual_axis_spec_dir_name_is_idempotent_no_double_suffix():
+    spec = ScenarioSpec(name="combo_feex2_slipx3", fees_multiplier=2.0, slippage_multiplier=3.0)
+    dir_name = _scenario_dir_name(spec)
+    assert dir_name == "combo_feex2_slipx3"
