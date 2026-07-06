@@ -46,8 +46,32 @@ class BacktestMetrics:
         equity_curve: List[dict],
     ) -> dict:
         """Calculate metrics from Nautilus-native event-ledger trade dicts."""
-        proxies = [BacktestMetrics.event_ledger_trade_proxy(t) for t in trades]
+        # BUG 3 (fidelity): exclude ledger rows that carry no realized PnL. The
+        # end-of-data synthetic close (exit_source="native_end_of_data_synthetic",
+        # exit_reason="END_OF_DATA") is written as status="CLOSED" but with
+        # pnl_net=None so it stays auditable in trades.json — it MUST NOT count in
+        # trade stats. _safe_float(None) -> 0.0 would otherwise book it as a $0
+        # LOSING trade (is_winner = 0.0 > 0 -> False), contaminating total_trades,
+        # win_rate, avg_loss, sharpe, sortino and total_fees. total_pnl is
+        # equity-based and is unaffected either way. Bounded to <=1 row/backtest
+        # (the last open position at end-of-data) but can flip a borderline finalist.
+        scored = [
+            t for t in trades
+            if t.get("pnl_net", t.get("realized_pnl")) is not None
+        ]
+        proxies = [BacktestMetrics.event_ledger_trade_proxy(t) for t in scored]
         metrics = BacktestMetrics.calculate(proxies, initial_capital, equity_curve)
+        # JD-R2 item 1: separate concerns. WIN/LOSS/count/ratio stats score only
+        # rows with a real PnL (above). But real fees on None-PnL rows (the EOD
+        # synthetic close) WERE actually charged to the account/equity, so they
+        # belong in total_fees — otherwise total_fees under-reports by that <=1-row
+        # entry fee and is inconsistent with the equity-based total_pnl (which
+        # already reflects the fee). Sum fees across ALL rows, not just scored.
+        metrics["total_fees"] = sum(
+            BacktestMetrics._safe_float(t.get("entry_fee"))
+            + BacktestMetrics._safe_float(t.get("exit_fee"))
+            for t in trades
+        )
         metrics["_source"] = "event_ledger"
         return metrics
 

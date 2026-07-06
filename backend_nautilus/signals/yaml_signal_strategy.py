@@ -1338,19 +1338,55 @@ class YAMLSignalStrategy(Strategy):
                 new_qty, exc,
             )
 
-    def _cancel_bracket_orders(self) -> None:
+    def _bracket_leg_order_is_closed(self, client_order_id: Any) -> bool:
+        """True only when the given bracket leg's order is fully filled (``is_closed``).
+
+        BUG 1 gate: a terminal leg (SL/TP2, close_pct=100) that is only PARTIALLY
+        filled on its first slice must NOT trigger an immediate sibling-cancel — the
+        position is still open and cancelling the SL would strand the remainder with
+        no stop. Returns False when the order is still working, missing, or the cache
+        is unavailable (kernel-less unit harness) — the conservative choice that
+        keeps the SL active until ``on_position_closed`` confirms a flat position.
+        Wraps the id in ``ClientOrderId`` (Cython cache lookup rejects a bare str)."""
+        if client_order_id is None:
+            return False
+        cache = getattr(self, "cache", None)
+        if cache is None:
+            return False
+        try:
+            order = cache.order(ClientOrderId(str(client_order_id)))
+        except Exception:
+            return False
+        if order is None:
+            return False
+        try:
+            return bool(order.is_closed)
+        except Exception:
+            return False
+
+    def _cancel_bracket_orders(self, exclude_cid: Any = None) -> None:
         """Cancel any still-working native protective orders (SL/TP1/TP2). Called on
         full position close (`on_position_closed`) and before a condition exit's
         market close — the protective orders are reduce_only (cannot open a reverse)
         but must be cancelled so they don't reduce the NEXT position. Safe (entries
         are 5m-bar-gated, so the async cancel always lands first). Idempotent;
-        failures logged, never raised."""
+        failures logged, never raised.
+
+        BUG 2: ``exclude_cid`` (the client_order_id of the leg currently filling) is
+        NEVER cancelled. Cancelling a leg's own in-flight remainder mid multi-slice
+        fill can truncate the fill once a ``LatencyModel`` (``--cancel-latency-ms``)
+        lets the cancel win the race against the fill. The filling leg finalizes on
+        its own and closes the position; its id is cleared below regardless."""
+        _exclude = str(exclude_cid) if exclude_cid is not None else None
         for cid in (
             getattr(self, "_bracket_sl_id", None),
             getattr(self, "_bracket_tp1_id", None),
             getattr(self, "_bracket_tp2_id", None),
         ):
             if cid is None:
+                continue
+            if _exclude is not None and str(cid) == _exclude:
+                # BUG 2: never cancel the leg that is currently filling.
                 continue
             try:
                 order = self.cache.order(cid)
@@ -1693,7 +1729,15 @@ class YAMLSignalStrategy(Strategy):
                     # full-close fill claims the ledger row. No-op unless a genuine
                     # deferred partial exists (see the guards in the helper).
                     if _bracket_reason in ("stop_loss", "take_profit_2"):
-                        self._finalize_deferred_partial_leg_before_full_close(fill)
+                        # allow_terminal_tp1: on this SL/TP2 full-close path a
+                        # full-qty TP1 (tp1_close_pct=100) that only partially
+                        # filled must book its TP portion as its own
+                        # take_profit_1 leg (per-reason attribution), not merge
+                        # into the SL/TP2 row. Standard partial TP1 (<100%) splits
+                        # regardless of the flag.
+                        self._finalize_deferred_partial_leg_before_full_close(
+                            fill, allow_terminal_tp1=True
+                        )
                     self._pending_native_exit_reason = _bracket_reason
                     # NOTE: set the pending sentinel so the
                     # _check_exit_at_price guard (and the re-entry gate) fire
@@ -1731,11 +1775,55 @@ class YAMLSignalStrategy(Strategy):
                             "exit_price": _bracket_intended,
                             "intended_time": fill.get("ts_event"),
                         }
-                        # Full-close legs (SL/TP2): cancel siblings immediately so
-                        # leftover reduce_only orders cannot race async
+                        # Full-close legs (SL/TP2): cancel the OTHER protective
+                        # orders so a leftover reduce_only cannot race async
                         # on_position_closed (non-OCO path; reduce_only is backup).
-                        if _bracket_close_pct >= 100.0:
-                            self._cancel_bracket_orders()
+                        #
+                        # BUG 1 (CRITICAL fidelity fix): only cancel once THIS
+                        # terminal leg's order is fully filled (is_closed) — i.e. the
+                        # position is actually being flattened. On a PARTIAL first
+                        # slice (a thin production-sized quote grazes the level and
+                        # price then RETREATS) the position is still open; cancelling
+                        # the SL here would leave the surviving remainder with NO stop
+                        # and NO TP, riding to max_hold/context/EOD at an arbitrary
+                        # price the real system (SL intact) would never take. When the
+                        # first slice is partial we defer: the SL stays ACTIVE (and is
+                        # resized to the remainder by _record_native_partial_close on
+                        # each PositionChanged), and on_position_closed performs the
+                        # sibling-cancel once the position is confirmed flat.
+                        #
+                        # BUG 2: never cancel the leg currently filling — exclude its
+                        # own client_order_id so a multi-slice fill of THIS leg is not
+                        # truncated under a LatencyModel.
+                        if _bracket_close_pct >= 100.0 and self._bracket_leg_order_is_closed(_cid):
+                            self._cancel_bracket_orders(exclude_cid=_cid)
+                    elif (
+                        self._pending_native_exit.get("source") == "bracket_fill"
+                        and self._pending_native_exit.get("reason") != _bracket_reason
+                    ):
+                        # FIX (Fable JD-R2 finding #1, metrics-quality only): a
+                        # DIFFERENT terminal leg is now closing the position after
+                        # a stale pending was stamped by an EARLIER partial slice
+                        # of another leg (see BUG 1 above — a partial first slice
+                        # keeps the SL active on retreat, so the SL can fill later
+                        # while _pending_native_exit still holds the earlier leg's
+                        # intended price/reason). Refresh ONLY the intended-price
+                        # fields to the NEW (actually-closing) leg's level so
+                        # execution_quality measures exit-slippage against the
+                        # real closing leg instead of a phantom stale TP price.
+                        # exit_reason (set unconditionally above) and PnL/close_pct
+                        # are untouched by this branch.
+                        _pos_for_price = self._current_position
+                        _bracket_intended = None
+                        if _pos_for_price is not None:
+                            if _bracket_reason == "stop_loss":
+                                _bracket_intended = getattr(_pos_for_price, "current_sl", None)
+                            elif _bracket_reason == "take_profit_1":
+                                _bracket_intended = getattr(_pos_for_price, "tp1_price", None)
+                            elif _bracket_reason == "take_profit_2":
+                                _bracket_intended = getattr(_pos_for_price, "tp2_price", None)
+                        self._pending_native_exit["intended_price"] = _bracket_intended
+                        self._pending_native_exit["exit_price"] = _bracket_intended
             # Exit fill for the currently open native trade. PositionClosed sets
             # final status/PnL; keep fill details here for fee reconciliation.
             self._native_open_trade.update(
@@ -1959,7 +2047,9 @@ class YAMLSignalStrategy(Strategy):
         # Resetear el contador de reintentos: cierre parcial confirmado.
         self._native_exit_rejection_count = 0
 
-    def _finalize_deferred_partial_leg_before_full_close(self, fill: dict) -> None:
+    def _finalize_deferred_partial_leg_before_full_close(
+        self, fill: dict, allow_terminal_tp1: bool = False
+    ) -> None:
         """Finalize a still-open partial TP1 leg BEFORE a sibling full-close
         (SL/TP2) fill overwrites/cancels it.
 
@@ -2009,13 +2099,29 @@ class YAMLSignalStrategy(Strategy):
             return
         pending = getattr(self, "_pending_native_exit", None) or {}
         partial_reason = getattr(self, "_pending_native_exit_reason", None)
-        # Only a genuine DEFERRED partial: a pending partial exit (< 100%) not yet
-        # finalized. A full-close leg's own later slices have close_pct == 100.
-        # Missing/None close_pct defaults to terminal (100), matching the same
-        # missing-default convention as _pending_native_exit_blocks_conditions —
-        # a pending dict without close_pct must never be treated as a bogus
-        # partial leg (JD cleanup: latent-WARNING, close_pct default consistency).
-        if partial_reason is None or self._native_float(pending.get("close_pct") or 100.0) >= 100.0:
+        # Only a genuine DEFERRED partial: a pending partial exit not yet
+        # finalized. A deferred partial to finalize is ALWAYS a take_profit_1 leg
+        # (TP1 is the only leg with partial-close intent); a full-close leg's own
+        # later slices carry partial_reason == stop_loss/take_profit_2 and must
+        # never be split here. Missing/None close_pct defaults to terminal (100),
+        # matching _pending_native_exit_blocks_conditions.
+        #
+        # TERMINAL TP1 split (allow_terminal_tp1): a full-qty TP1
+        # (tp1_close_pct == 100 → close_pct == 100) that only PARTIALLY filled
+        # before a sibling SL/TP2 closed the remainder must ALSO book its TP
+        # portion as its own take_profit_1 leg (and the remainder as its own
+        # stop_loss/take_profit_2 leg) instead of merging into a single
+        # per-reason-mislabeled row. This split fires ONLY on the SL/TP2 full-close
+        # fill path (allow_terminal_tp1=True) — NEVER on the condition-exit path
+        # (_submit_native_exit), whose documented contract books a full-qty TP1 leg
+        # as the single condition-close row via the Fix A stash (mem #2483).
+        # Money is identical either way (per-leg deltas sum to Position.realized_pnl,
+        # invariant (d)); this only recovers the per-reason attribution.
+        _pending_close_pct = self._native_float(pending.get("close_pct") or 100.0)
+        if partial_reason is None:
+            return
+        _terminal_tp1_split = allow_terminal_tp1 and partial_reason == "take_profit_1"
+        if _pending_close_pct >= 100.0 and not _terminal_tp1_split:
             return
         # A row already finalized as a partial carries is_partial=True; a genuine
         # deferred partial's row still has is_partial unset.

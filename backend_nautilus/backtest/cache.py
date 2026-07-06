@@ -165,25 +165,76 @@ _CACHE_RELEVANT_CONFIG_FIELDS = frozenset(
     }
 )
 
+# Fields that are known, by inspection, to only affect Replay Nautilus
+# fills/PnL/bookkeeping and NEVER the cached INDICATOR stream that Cribado
+# snapshots (execution mode, exit mechanics, fees, slippage, sizing,
+# leverage, run bookkeeping/output plumbing). This is now a BLACKLIST, not a
+# whitelist: `_config_cache_relevant_source()` hashes every annotated
+# BacktestConfig field EXCEPT these. A brand-new BacktestConfig field that
+# nobody classifies here is therefore included in the hash BY DEFAULT
+# (fail-closed — an unclassified field causes extra/needless invalidation,
+# never a silently stale cache). This inverts the previous whitelist
+# design, which was fail-OPEN to new fields: a future cache-relevant field
+# added without a matching whitelist entry would never enter the hash and
+# the Cribado cache would silently stay stale for that field's changes.
+#
+# IMPORTANT: this set is exactly the complement of _CACHE_RELEVANT_CONFIG_FIELDS
+# among BacktestConfig's current fields, so today's hash is byte-identical
+# to the pre-inversion whitelist hash (no needless invalidation of existing
+# cache artifacts from this change alone).
+_CACHE_EXECUTION_ONLY_CONFIG_FIELDS = frozenset(
+    {
+        "strategy_file",
+        "strategy_name",
+        "force_enabled",
+        "date_from",
+        "date_to",
+        "execution_mode",
+        "native_bracket_exits",
+        "initial_capital",
+        "maker_fee",
+        "taker_fee",
+        "entry_fee_type",
+        "exit_fee_type",
+        "slippage_pct",
+        "max_position_size_pct",
+        "allow_shorts",
+        "sizing_mode_override",
+        "fixed_usd_amount_override",
+        "leverage",
+        "max_leverage",
+        "output_dir",
+        "save_trades",
+        "save_equity_curve",
+        "verbose",
+        "max_trades",
+    }
+)
+
 
 def _config_cache_relevant_source(config_path: Path) -> bytes:
-    """Extract only the cache-relevant BacktestConfig field definitions.
+    """Extract the cache-relevant BacktestConfig field definitions.
 
     ``config.py`` mixes fields that shape the cached INDICATOR stream (mode,
     symbol, timeframes, imbalance_warmup_*, ...) with pure execution/fill
     fields (execution_mode, native_bracket_exits, maker_fee, taker_fee,
     slippage_pct, leverage, sizing_mode_override, ...) that only affect Replay
     Nautilus fills/PnL and never touch what Cribado snapshots. Hashing the
-    whole file byte-for-byte (as done before this fix) needlessly invalidates
-    the Cribado cache whenever an execution-only default changes — e.g.
-    ADR-0008's native_bracket_exits flip forced a full rebuild for a change
-    that never touches cached indicator output.
+    whole file byte-for-byte needlessly invalidates the Cribado cache
+    whenever an execution-only default changes — e.g. ADR-0008's
+    native_bracket_exits flip forced a full rebuild for a change that never
+    touches cached indicator output.
 
-    This extracts only the annotated-assignment lines for
-    ``_CACHE_RELEVANT_CONFIG_FIELDS`` (via AST) so the hash stays sensitive to
-    indicator-relevant config changes while being blind to execution-only
-    ones. If parsing fails for any reason, fall back to hashing the whole
-    file — erring toward extra invalidation, never toward a stale cache.
+    Field selection is BLACKLIST-based (``_CACHE_EXECUTION_ONLY_CONFIG_FIELDS``):
+    every annotated BacktestConfig field is hashed EXCEPT the known
+    execution-only ones. This is deliberately fail-CLOSED — a brand-new
+    field that nobody classifies is hashed by default, so at worst it causes
+    a needless extra rebuild, never a silently stale cache. (The prior
+    whitelist design was fail-open: an unclassified new cache-relevant field
+    would never enter the hash.)
+
+    If parsing fails for any reason, fall back to hashing the whole file —
+    erring toward extra invalidation, never toward a stale cache.
     """
     if not config_path.exists():
         return b""
@@ -197,28 +248,21 @@ def _config_cache_relevant_source(config_path: Path) -> bytes:
         found_fields: set[str] = set()
         for node in ast.walk(tree):
             if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
-                if node.target.id in _CACHE_RELEVANT_CONFIG_FIELDS:
-                    start = node.lineno
-                    end = getattr(node, "end_lineno", node.lineno)
-                    snippets.append(f"{node.target.id}=" + "\n".join(lines[start - 1 : end]))
-                    found_fields.add(node.target.id)
-        if not snippets or found_fields != _CACHE_RELEVANT_CONFIG_FIELDS:
-            # Either nothing matched, or only a SUBSET of the whitelist
-            # matched (e.g. a field was renamed without updating
-            # _CACHE_RELEVANT_CONFIG_FIELDS). A partial match would silently
-            # drop the renamed/missing field from the hash, going blind to
-            # changes on a cache-relevant field. Fall back to whole-file
-            # hashing — erring toward extra invalidation, never toward a
-            # stale cache.
-            missing = _CACHE_RELEVANT_CONFIG_FIELDS - found_fields
-            if missing:
-                _log.warning(
-                    "cache: whitelisted config field(s) %s not found in %s — "
-                    "falling back to whole-file hashing (possible rename "
-                    "without updating _CACHE_RELEVANT_CONFIG_FIELDS)",
-                    sorted(missing),
-                    config_path,
-                )
+                found_fields.add(node.target.id)
+                if node.target.id in _CACHE_EXECUTION_ONLY_CONFIG_FIELDS:
+                    continue
+                start = node.lineno
+                end = getattr(node, "end_lineno", node.lineno)
+                snippets.append(f"{node.target.id}=" + "\n".join(lines[start - 1 : end]))
+        if not found_fields:
+            # AST walk found no annotated fields at all — something is
+            # structurally wrong with config.py. Fall back to whole-file
+            # hashing rather than silently producing an empty/blind hash.
+            _log.warning(
+                "cache: no annotated BacktestConfig fields found in %s — "
+                "falling back to whole-file hashing",
+                config_path,
+            )
             return config_path.read_bytes()
         return "\n".join(sorted(snippets)).encode("utf-8")
     except Exception:
