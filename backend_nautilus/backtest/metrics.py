@@ -61,6 +61,17 @@ class BacktestMetrics:
         ]
         proxies = [BacktestMetrics.event_ledger_trade_proxy(t) for t in scored]
         metrics = BacktestMetrics.calculate(proxies, initial_capital, equity_curve)
+        # JD-R2 item 1: separate concerns. WIN/LOSS/count/ratio stats score only
+        # rows with a real PnL (above). But real fees on None-PnL rows (the EOD
+        # synthetic close) WERE actually charged to the account/equity, so they
+        # belong in total_fees — otherwise total_fees under-reports by that <=1-row
+        # entry fee and is inconsistent with the equity-based total_pnl (which
+        # already reflects the fee). Sum fees across ALL rows, not just scored.
+        metrics["total_fees"] = sum(
+            BacktestMetrics._safe_float(t.get("entry_fee"))
+            + BacktestMetrics._safe_float(t.get("exit_fee"))
+            for t in trades
+        )
         metrics["_source"] = "event_ledger"
         return metrics
 

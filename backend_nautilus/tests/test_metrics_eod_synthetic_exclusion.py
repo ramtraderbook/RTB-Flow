@@ -107,6 +107,47 @@ def test_eod_synthetic_row_does_not_change_pnl() -> None:
     assert with_eod["total_trades"] == without["total_trades"] == 1
 
 
+def test_eod_synthetic_row_real_entry_fee_still_in_total_fees() -> None:
+    """JD-R2 item 1: the EOD synthetic close is dropped from WIN/LOSS/count stats,
+    but its REAL entry_fee WAS charged to the account/equity, so it must still be
+    summed in total_fees. Otherwise total_fees under-reports and is inconsistent
+    with the equity-based total_pnl (which already reflects that fee).
+
+    winner fees = 0.4 + 0.5 = 0.9 ; EOD row fees = 0.4 + 0.0 = 0.4 ; total = 1.3.
+    FAIL-before: total_fees == 0.9 (EOD entry fee silently dropped)."""
+    trades = [_winner_row(), _eod_synthetic_row()]
+    equity_curve = [
+        {"timestamp": 1, "equity": 1_020.0, "peak": 1_020.0, "drawdown_pct": 0.0},
+    ]
+
+    metrics = BacktestMetrics.calculate_from_event_ledger(
+        trades=trades, initial_capital=1_000.0, equity_curve=equity_curve,
+    )
+
+    # Stats still exclude the EOD row (unchanged from BUG3 fix).
+    assert metrics["total_trades"] == 1
+    assert metrics["win_rate"] == 100.0
+    # But its real fee is accounted for.
+    assert metrics["total_fees"] == 1.3, (
+        f"EOD synthetic entry fee dropped from total_fees: {metrics['total_fees']}"
+    )
+
+
+def test_total_fees_when_only_row_is_eod_synthetic() -> None:
+    """Edge: a backtest whose only ledger row is the EOD synthetic close still
+    reports its real entry fee. No scored trades → empty stats, but fees paid."""
+    equity_curve = [
+        {"timestamp": 1, "equity": 1_000.0, "peak": 1_000.0, "drawdown_pct": 0.0},
+    ]
+    metrics = BacktestMetrics.calculate_from_event_ledger(
+        trades=[_eod_synthetic_row()], initial_capital=1_000.0, equity_curve=equity_curve,
+    )
+    assert metrics["total_trades"] == 0
+    assert metrics["total_fees"] == 0.4, (
+        f"EOD-only ledger lost its real entry fee: {metrics['total_fees']}"
+    )
+
+
 def test_native_export_marks_eod_row_pnl_net_none() -> None:
     """The REAL native_trades_for_metrics export emits pnl_net=None for a synthetic
     EOD close (so the metrics filter can drop it) while keeping the row auditable."""
