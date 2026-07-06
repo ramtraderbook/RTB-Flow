@@ -20,7 +20,7 @@ os.environ.setdefault("BINANCE_API_SECRET", "test")
 from backend.indicators.general.volume_profile import VolumeProfileCalculator as LegacyVP  # noqa: E402
 from backend_nautilus.indicators.general.volume_profile import VolumeProfileCalculator as NautilusVP  # noqa: E402
 
-# 2026-03-10 12:00:00 UTC — a 4h boundary (12:00 = 3×4h from UTC midnight).
+# 2026-02-26 12:00:00 UTC — a 4h boundary (12:00 = 3×4h from UTC midnight).
 _BASE_MS = 1_772_107_200_000
 _MINUTE_MS = 60_000
 

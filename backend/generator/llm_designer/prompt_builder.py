@@ -1722,7 +1722,7 @@ class PromptBuilder:
                 "        - direccionales (orderflow_momentum, ELEGÍ UNO): "
                 "`delta_dominance_5m` O `cvd_direction_5m` O `delta_strength_5m`\n"
                 "        - posicionamiento (positioning, ELEGÍ UNO): "
-                "`oi_change_4h_pct` O `oi_change_1h_pct` O `net_ls_ratio`\n"
+                "`oi_change_4h_pct` O `oi_change_1h_pct`\n"
                 "        - estructura/régimen (UNO de cada uno): `price_above_vwap_session`, "
                 "`volume_5m_regime == HIGH`\n"
                 "        - momentum gradual (role=either, UNO): "

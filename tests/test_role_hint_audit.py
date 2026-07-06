@@ -6,7 +6,6 @@ tengan el role_hint correcto según la auditoría:
 
   Grupo 1 — price_*_tap (12):     trigger → either
   Grupo 2 — cvd_divergence_* (5): trigger → either
-  Grupo 3 — net_divergence (1):   trigger → either
   Grupo 4 — oi_*_entering_* (10): trigger → filter
 """
 
@@ -100,7 +99,6 @@ def test_reclassified_indicators_have_expected_role(catalog: dict) -> None:
     Verifica que los 28 indicadores auditados tengan el role_hint correcto:
       - price_*_tap:       either
       - cvd_divergence_*:  either
-      - net_divergence:    either
       - oi_*_entering_*:   filter
     """
     # catalog es un dict flat {name: entry_dict}

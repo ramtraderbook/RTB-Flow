@@ -14,7 +14,7 @@ from __future__ import annotations
 
 from backend.signals.semantic_validator import load_semantic_catalog
 
-_DEAD_PREFIXES = ("funding_", "net_")
+_DEAD_PREFIXES = ("funding_", "next_funding_", "net_")
 
 
 def test_funding_and_net_keys_absent_from_catalog() -> None:

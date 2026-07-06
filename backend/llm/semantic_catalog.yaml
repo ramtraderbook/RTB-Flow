@@ -9328,12 +9328,14 @@ general:
       detected=True = evitar entrar. Alta volatilidad sistémica.
 
   # NOTE: Net Positions (Top Trader L/S Ratio) and Funding entries were REMOVED from
-  # the catalog (Module 3.0 forensic audit). Their actors (NetPositionsActor,
-  # FundingActor) publish None everywhere: the seed_events()/seed_mark_events()
-  # injection seam is never called in backtest or live, so all net_*/funding_* keys
-  # are silently dead (condition -> None -> never fires). Re-add only once the data
-  # feed is wired (funding via markPrice WS, net via topLongShort REST) WITH a
-  # sim-time as-of lookup (like OITracker) to avoid look-ahead — a separate feature.
+  # the catalog (Module 3.0 forensic audit). In the CANONICAL NAUTILUS engine their
+  # actors (NetPositionsActor, FundingActor) publish None: the seed_events()/
+  # seed_mark_events() injection seam is never called in the Nautilus backtest or
+  # live build paths, so all net_*/funding_* keys are silently dead there (condition
+  # -> None -> never fires). (The Legacy engine does feed them, but the Generator
+  # screens on Nautilus Cribado, so a generated strategy using them is dead.) Re-add
+  # only once the Nautilus feed is wired (funding via markPrice WS, net via
+  # topLongShort REST) WITH a sim-time as-of lookup (like OITracker) to avoid look-ahead.
 
   # --- BarStats — por TF (deprecated, solo para MarketModeClassifier) ---
   - name: "bar_stats_5m_current"

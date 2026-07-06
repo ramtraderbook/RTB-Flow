@@ -66,8 +66,10 @@ _REQUIRED_CATALOG_SUMMARY: list[dict[str, Any]] = [
     {"name": "vpoc_4h_tap", "module": "general", "direction": "BOTH", "timeframes": ["4h"], "available_in": ["fast", "precise", "full"]},
     {"name": "naked_vpoc_daily_tap", "module": "general", "direction": "BOTH", "timeframes": [None], "available_in": ["fast", "precise", "full"]},
     {"name": "naked_vpoc_weekly_tap", "module": "general", "direction": "BOTH", "timeframes": [None], "available_in": ["fast", "precise", "full"]},
-    # ── general: Net Positions (dict type — dot notation) ──
-    {"name": "net_divergence.signal", "module": "general", "direction": "BOTH", "timeframes": [None], "available_in": ["fast", "precise", "full"]},
+    # NOTE: Net Positions (net_*) + Funding (funding_*) candidates removed
+    # (Module 3.0 audit): the Nautilus FundingActor/NetPositionsActor publish None
+    # (seed seam never called) and screening runs on Nautilus Cribado, so a
+    # generated condition on them is silently dead. Re-add once the feed is wired.
 ]
 
 
@@ -711,22 +713,8 @@ class StrategyCombinator:
              "oi_pct_w", "BOTH", "oi_percentil_semanal")
 
         # ══ Net Positions ═════════════════════════════════════════════════════
-        _add("net_divergence.signal", "string", "==",
-             {"LONG": ["WHALES_BUYING_DIP", "TREND_CONFIRM"],
-              "SHORT": ["WHALES_SELLING_PUMP"]},
-             "required", [None], "net_div", "BOTH", "divergencia_smart_money")
-        _add("net_trend_1h", "str", "==",
-             {"LONG": ["rising"], "SHORT": ["falling"]}, "optional", [None],
-             "net_trend", "BOTH", "smart_money_trend_1h")
-        _add("net_trend_4h", "str", "==",
-             {"LONG": ["rising"], "SHORT": ["falling"]}, "optional", [None],
-             "net_trend", "BOTH", "smart_money_trend_4h")
-        _add("net_ls_ratio", "float", ">",
-             {"LONG": [1.0, 1.2, 1.5], "SHORT": [1.0, 1.2, 1.5]},
-             "optional", [None], "net_ratio", "BOTH", "ratio_ls_top_traders")
-        _add("net_percentile_7d", "float", ">=",
-             {"LONG": [75, 90], "SHORT": [75, 90]}, "optional", [None],
-             "net_pct", "BOTH", "net_percentil_7d")
+        # REMOVED (Module 3.0 audit): net_* keys publish None in canonical Nautilus
+        # (NetPositionsActor feed seam never called) → silently dead in screening.
 
         # ══ Price Levels — Breakouts ══════════════════════════════════════════
         for period in periods:
@@ -785,9 +773,8 @@ class StrategyCombinator:
              "naked_vp", "BOTH", "naked_vpoc_mensual_tocado")
 
         # ══ Funding ═══════════════════════════════════════════════════════════
-        _add("funding_direction", "str", "==",
-             {"LONG": ["short_pays"], "SHORT": ["long_pays"]}, "optional", [None],
-             "funding", "BOTH", "funding_direccion")
+        # REMOVED (Module 3.0 audit): funding_* keys publish None in canonical
+        # Nautilus (FundingActor feed seam never called) → silently dead.
 
         return catalog
 

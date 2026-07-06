@@ -510,9 +510,7 @@ _ARCHETYPE_POSITIONING_SQUEEZE_CONTINUATION = StrategyArchetype(
         {"module": "depth", "indicator": "pulling_dominant",
          "operator": "==", "value": "ASK",
          "description": "Asks retirándose = señal de squeeze al alza"},
-        {"module": "general", "indicator": "net_percentile_7d",
-         "operator": "<", "value": 30,
-         "description": "Top traders posicionados en extremo bajista (contrapartida)"},
+        # net_percentile_7d removed (Module 3.0 audit): dead in canonical Nautilus.
     ],
 )
 

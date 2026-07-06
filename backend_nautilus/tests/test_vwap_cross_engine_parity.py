@@ -17,7 +17,7 @@ os.environ.setdefault("BINANCE_API_SECRET", "test")
 from backend.indicators.general.vwap import VWAPMultiPeriod as LegacyVWAP  # noqa: E402
 from backend_nautilus.indicators.general.vwap import VWAPMultiPeriod as NautilusVWAP  # noqa: E402
 
-# 2026-03-10 12:00:00 UTC, within a single UTC day (no session reset mid-run).
+# 2026-02-26 12:00:00 UTC, within a single UTC day (no session reset mid-run).
 _DAY_BASE_MS = 1_772_107_200_000
 
 
