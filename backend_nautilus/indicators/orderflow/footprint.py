@@ -570,6 +570,34 @@ class FootprintCalculator:
             f"footprint_poc_delta_live_{timeframe}": poc_delta,
         }
 
+    def get_current_value_area(self, timeframe: str) -> dict:
+        """Value area (VAH/VAL) y nodos de la barra en curso (footprint vivo).
+
+        Reutiliza `_build_profile` — el MISMO cálculo que `close_period`, así el
+        valor intrabar es byte-idéntico a lo que publicaría el cierre en este
+        instante (fidelidad). Mismo guard de <5 bins que `get_current_vpoc()`:
+        con menos bins la value area no es representativa (barra demasiado joven).
+        """
+        bar = self._active.get(timeframe)
+        fp = dict(bar.fp) if bar and bar.fp else {}
+        if len(fp) < 5:
+            return {
+                f"footprint_vah_live_{timeframe}": 0.0,
+                f"footprint_val_live_{timeframe}": 0.0,
+                f"footprint_single_prints_live_{timeframe}": [],
+                f"footprint_high_vol_nodes_live_{timeframe}": [],
+                f"footprint_low_vol_nodes_live_{timeframe}": [],
+            }
+
+        prof = self._build_profile(fp)
+        return {
+            f"footprint_vah_live_{timeframe}": prof["vah"],
+            f"footprint_val_live_{timeframe}": prof["val"],
+            f"footprint_single_prints_live_{timeframe}": prof["single_prints"],
+            f"footprint_high_vol_nodes_live_{timeframe}": prof["high_vol_nodes"],
+            f"footprint_low_vol_nodes_live_{timeframe}": prof["low_vol_nodes"],
+        }
+
     def get_live_indicators(self, timeframe: str) -> dict:
         """Indicadores del footprint vivo para visualización en tiempo real."""
         bar = self._active.get(timeframe)

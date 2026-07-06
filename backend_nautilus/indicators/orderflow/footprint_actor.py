@@ -266,6 +266,10 @@ class FootprintActor(Actor):
             for key, val in self._calc.get_current_vpoc(tf).items():
                 self._registry.set(key, val)
 
+        for tf in _ALL_TFS:
+            for key, val in self._calc.get_current_value_area(tf).items():
+                self._registry.set(key, val)
+
         for tf in _LIVE_PROFILE_TFS:
             for key, val in self._calc.get_live_indicators(tf).items():
                 self._registry.set(key, val)
