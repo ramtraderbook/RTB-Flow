@@ -249,6 +249,7 @@ class TestSyntheticParity:
                     # Collect comparison
                     nautilus_snap = {
                         f"cvd_{tf}": registry.get(f"cvd_{tf}"),
+                        f"cvd_percentile_{tf}": registry.get(f"cvd_percentile_{tf}"),
                         f"cvd_change_{tf}": registry.get(f"cvd_change_{tf}"),
                         f"cvd_direction_{tf}": registry.get(f"cvd_direction_{tf}"),
                         f"cvd_divergence_{tf}": registry.get(f"cvd_divergence_{tf}"),
@@ -284,6 +285,13 @@ class TestSyntheticParity:
             m_ago = master_snap.get(f"cvd_divergence_{tf}_bars_ago")
             if n_ago != m_ago:
                 failures.append(f"cvd_divergence_{tf}_bars_ago: nautilus={n_ago}, master={m_ago}")
+
+            # cvd_percentile: float|None. Both engines round to 1dp with identical
+            # math, so None==None and exact float equality both hold.
+            n_pct = nautilus_snap.get(f"cvd_percentile_{tf}")
+            m_pct = master_snap.get(f"cvd_percentile_{tf}")
+            if n_pct != m_pct:
+                failures.append(f"cvd_percentile_{tf}: nautilus={n_pct!r}, master={m_pct!r}")
 
             # cvd_history element-wise (FR-CF-3)
             n_hist = nautilus_snap.get(f"cvd_history_{tf}")

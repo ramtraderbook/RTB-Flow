@@ -177,6 +177,7 @@ class CVDSnapshot(NautilusData):
         ts_event: int,
         ts_init: int,
         cvd: float,
+        cvd_percentile: "float | None",
         cvd_change: float,
         cvd_direction: str,
         cvd_divergence: "str | None",
@@ -188,6 +189,7 @@ class CVDSnapshot(NautilusData):
         instance.instrument_id = instrument_id
         instance.timeframe = timeframe
         instance.cvd = cvd
+        instance.cvd_percentile = cvd_percentile
         instance.cvd_change = cvd_change
         instance.cvd_direction = cvd_direction
         instance.cvd_divergence = cvd_divergence
@@ -412,6 +414,7 @@ class CVDActor(BaseAccumulatorActor):
             ts_event=bar.ts_event,
             ts_init=bar.ts_init,
             cvd=self._cvd_calc._cvd[tf],
+            cvd_percentile=all_ind[f"cvd_percentile_{tf}"],
             cvd_change=all_ind[f"cvd_change_{tf}"],
             cvd_direction=all_ind[f"cvd_direction_{tf}"],
             cvd_divergence=all_ind[f"cvd_divergence_{tf}"],

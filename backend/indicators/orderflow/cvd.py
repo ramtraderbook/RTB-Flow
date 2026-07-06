@@ -7,6 +7,21 @@ from backend.config import TIMEFRAMES
 # Mismo horizonte para Delta y CVD: el contexto de un TF debe ser consistente
 CVD_HISTORY_BARS = {"5m": 96, "15m": 64, "1h": 24, "4h": 42, "1D": 30}
 
+# Barras previas mínimas para un percentil de CVD estable (mismo guard que absorción).
+CVD_PERCENTILE_MIN_PRIOR = 5
+
+
+def _percentile_rank(value: float, history: list[float]) -> float:
+    """Percentil rank (0-100) de `value` en `history`: % de valores por debajo.
+
+    Rank-based (no z-score): robusto a outliers, adaptativo a cualquier régimen,
+    no asume normalidad. Misma convención que AbsorptionDetector/ImbalanceCalculator.
+    """
+    if not history:
+        return 0.0
+    count_below = sum(1 for h in history if h < value)
+    return count_below / len(history) * 100.0
+
 
 class CVDCalculator:
     """CVD por timeframe + detección de divergencia CVD vs Precio."""
@@ -144,6 +159,21 @@ class CVDCalculator:
             except (ValueError, TypeError):
                 continue
 
+    def get_cvd_percentile(self, timeframe: str) -> float | None:
+        """Percentil rank del CVD de la última barra cerrada vs las barras cerradas
+        PREVIAS del historial (ventana = maxlen del deque por TF).
+
+        Normaliza el nivel crudo de CVD (que deriva con volatilidad/sesión) a un
+        valor invariante por régimen: 100 = CVD más alto del historial reciente
+        (acumulación compradora extrema), 0 = más bajo (extrema vendedora).
+        Solo barras previas → sin look-ahead. None hasta tener >=5 previas.
+        """
+        hist = list(self._history[timeframe])
+        prior = [b["cvd_value"] for b in hist[:-1]]
+        if len(prior) < CVD_PERCENTILE_MIN_PRIOR:
+            return None
+        return round(_percentile_rank(hist[-1]["cvd_value"], prior), 1)
+
     def get_all_indicators(self, timeframe: str) -> dict:
         hist = list(self._history[timeframe])
         div = self.check_divergence(timeframe)
@@ -152,6 +182,7 @@ class CVDCalculator:
             change = hist[-1]["cvd_value"] - hist[-2]["cvd_value"]
         return {
             f"cvd_{timeframe}": self._cvd[timeframe],
+            f"cvd_percentile_{timeframe}": self.get_cvd_percentile(timeframe),
             f"cvd_change_{timeframe}": change,
             f"cvd_direction_{timeframe}": self.get_direction(timeframe),
             f"cvd_divergence_{timeframe}": div["divergence"],
