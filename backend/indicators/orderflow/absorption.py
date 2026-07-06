@@ -173,13 +173,18 @@ class AbsorptionDetector:
         buy_bars_consecutive = [b for b in list(reversed(hist))[:buy_streak] if b.get("absorption_buy")]
         sell_bars_consecutive = [b for b in list(reversed(hist))[:sell_streak] if b.get("absorption_sell")]
 
+        # Strength = percentil promedio de las barras del cluster. Filtramos por
+        # `is not None` (no por truthiness): una barra con percentil 0.0 es un
+        # valor legítimo, no ausencia de dato. Defensivo — las barras de absorción
+        # siempre tienen percentil >= 75, pero esto evita que un cambio futuro del
+        # umbral deje caer silenciosamente una barra P0 del promedio.
         buy_strength = 0.0
         sell_strength = 0.0
         if buy_bars_consecutive:
-            pcts = [b.get("percentile", 0) for b in buy_bars_consecutive if b.get("percentile")]
+            pcts = [b.get("percentile") for b in buy_bars_consecutive if b.get("percentile") is not None]
             buy_strength = sum(pcts) / len(pcts) if pcts else 0.0
         if sell_bars_consecutive:
-            pcts = [b.get("percentile", 0) for b in sell_bars_consecutive if b.get("percentile")]
+            pcts = [b.get("percentile") for b in sell_bars_consecutive if b.get("percentile") is not None]
             sell_strength = sum(pcts) / len(pcts) if pcts else 0.0
 
         return {
