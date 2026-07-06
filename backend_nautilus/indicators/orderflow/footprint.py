@@ -546,30 +546,6 @@ class FootprintCalculator:
 
         return result
 
-    def get_current_vpoc(self, timeframe: str) -> dict:
-        """VPOC de la barra en curso (footprint vivo, sin cerrar).
-
-        Requiere al menos 5 bins activos — mismo guard que imbalance.get_current_indicators().
-        Con menos bins el VPOC no es representativo (barra demasiado joven).
-        """
-        bar = self._active.get(timeframe)
-        fp = dict(bar.fp) if bar and bar.fp else {}
-        if len(fp) < 5:
-            return {
-                f"footprint_vpoc_live_{timeframe}": 0.0,
-                f"footprint_poc_delta_live_{timeframe}": 0.0,
-            }
-
-        vpoc_entry = max(fp.items(), key=lambda x: x[1]["buy_vol"] + x[1]["sell_vol"])
-        vpoc_price = vpoc_entry[0]
-        vpoc_data = vpoc_entry[1]
-        poc_delta = vpoc_data["buy_vol"] - vpoc_data["sell_vol"]
-
-        return {
-            f"footprint_vpoc_live_{timeframe}": vpoc_price,
-            f"footprint_poc_delta_live_{timeframe}": poc_delta,
-        }
-
     def get_live_scalars(self, timeframe: str) -> dict:
         """Scalars del footprint vivo, TODOS desde un solo `_build_profile`.
 

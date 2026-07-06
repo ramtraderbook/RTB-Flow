@@ -17,8 +17,8 @@
       (fidelity: intrabar == close on same input).
 - [x] 1.4 RED: test intrabar path does not publish closed value-area keys (`footprint_vah_5m`).
 - [x] 1.5 RED: test sim-time throttle governs value-area publication (reuse throttle constant).
-- [x] 1.6 GREEN: add `FootprintCalculator.get_current_value_area(tf)` reusing `_build_profile`
-      with the same `<5 bins` guard as `get_current_vpoc()`.
+- [x] 1.6 GREEN: add `FootprintCalculator.get_live_scalars(tf)` reusing `_build_profile`
+      with the same `<5 bins` young-bar guard.
 - [x] 1.7 GREEN: publish value-area keys for all 5 TFs from `_publish_live_indicators()`.
 - [x] 1.8 Run targeted regression, footprint parity, and no-wall-clock tests.
 - [x] 1.9 Update apply progress and Engram.

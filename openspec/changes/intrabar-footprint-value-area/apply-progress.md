@@ -6,8 +6,8 @@ Status: complete.
 
 ### Files changed
 
-- `backend_nautilus/indicators/orderflow/footprint.py` (added `get_current_value_area`)
-- `backend_nautilus/indicators/orderflow/footprint_actor.py` (publish value-area keys)
+- `backend_nautilus/indicators/orderflow/footprint.py` (added `get_live_scalars`, removed superseded `get_current_vpoc`)
+- `backend_nautilus/indicators/orderflow/footprint_actor.py` (publish live scalar keys)
 - `backend_nautilus/tests/test_footprint_intrabar_value_area.py` (new)
 - `openspec/changes/intrabar-footprint-value-area/`
 
@@ -28,18 +28,20 @@ pytest test_footprint_intrabar_value_area.py test_footprint_intrabar_publication
 19 passed, 2 skipped
 ```
 
-### Implemented contracts
+### Implemented contracts (final state after JD)
 
-- `FootprintCalculator.get_current_value_area(tf)` reuses `_build_profile` — the
-  same computation as `close_period`, so intrabar VAH/VAL are byte-identical to
-  the close value for identical footprint state (proven by
-  `test_intrabar_value_area_equals_close_value`).
-- `FootprintActor._publish_live_indicators()` publishes
-  `footprint_{vah,val}_live_{tf}` and `footprint_{single_prints,high_vol_nodes,
-  low_vol_nodes}_live_{tf}` for all 5 TFs via the existing sim-time throttle.
-- `<5 bins` warmup guard returns `0.0` VAH/VAL and empty node lists (matches
-  `get_current_vpoc()` contract).
+- `FootprintCalculator.get_live_scalars(tf)` derives ALL live scalars — VPOC,
+  POC-delta, VAH/VAL, single_prints, high/low volume nodes — from a single
+  `_build_profile` call, the same computation as `close_period`. Intrabar values
+  are byte-identical to the close value for identical footprint state (proven by
+  `test_intrabar_scalars_equal_close_value`) and the invariant `val <= vpoc <= vah`
+  holds on the published keys (proven by `test_live_vpoc_within_value_area_on_volume_tie`).
+- `FootprintActor._publish_live_indicators()` publishes the `get_live_scalars`
+  keys for all 5 TFs via the existing sim-time throttle.
+- `<5 bins` young-bar guard returns `0.0` for VPOC/VAH/VAL and empty node lists.
 - Closed-bar keys remain bar-close-only; no wall-clock introduced.
+- `get_current_vpoc` was removed (dead code after the unification); nothing in
+  `backend_nautilus` called it once the live path moved to `get_live_scalars`.
 
 ## Judgment Day round 1 — findings addressed
 
@@ -79,9 +81,9 @@ pytest test_footprint_intrabar_value_area.py test_footprint_intrabar_publication
 
 ### Notes
 
-- `get_current_vpoc` / `get_current_value_area` are no longer called by the actor;
-  `get_current_vpoc` is retained as a public accessor (backward compat). The live
-  path uses only `get_live_scalars`.
+- The live path uses only `get_live_scalars`. The superseded `get_current_vpoc`
+  was removed (dead code in `backend_nautilus`); the legacy engine keeps its own
+  separate copy in `backend/indicators/orderflow/footprint.py`, untouched.
 - Remaining known-minor (all reviewers, non-blocking, throttled 1s): for
   `1h/4h/1D`, `_build_profile` runs once in `get_live_scalars` and once in
   `get_live_indicators`. Not shared to avoid churning the merged `get_live_indicators`

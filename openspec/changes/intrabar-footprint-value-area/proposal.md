@@ -46,8 +46,8 @@ Test-first, mirroring the merged intrabar-footprint slice:
 1. RED tests: value-area live keys absent before publication, present after
    ticks; `<5 bins` warmup guard; intrabar value equals close value on identical
    input; closed keys untouched by the intrabar path.
-2. Add `FootprintCalculator.get_current_value_area(tf)` reusing `_build_profile`,
-   with the same `<5 bins` guard as `get_current_vpoc()`.
+2. Add `FootprintCalculator.get_live_scalars(tf)` reusing `_build_profile`,
+   with the same `<5 bins` young-bar guard.
 3. Publish it for all 5 TFs from `_publish_live_indicators()`.
 4. Preserve closed-bar publication exactly as today.
 
@@ -58,7 +58,7 @@ Test-first, mirroring the merged intrabar-footprint slice:
 - No wall-clock calls introduced.
 - Closed-bar footprint parity tests still pass.
 - Warmup: `<5 bins` publishes `0.0` VAH/VAL and empty node lists, matching the
-  `get_current_vpoc()` contract.
+  young-bar contract.
 
 ## Risks
 

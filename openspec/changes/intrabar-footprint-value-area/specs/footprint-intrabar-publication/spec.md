@@ -46,16 +46,16 @@ which a separate insertion-order VPOC computation could violate on volume ties.
 #### Scenario: intrabar value equals close value
 
 - **GIVEN** a footprint state produced by a fixed sequence of trades
-- **WHEN** `get_current_value_area(tf)` is read intrabar
+- **WHEN** `get_live_scalars(tf)` is read intrabar
 - **AND** `close_period(tf)` then `get_all_indicators(tf)` is read for the same state
 - **THEN** `footprint_vah_live_{tf}` equals `footprint_vah_{tf}` and
   `footprint_val_live_{tf}` equals `footprint_val_{tf}`
 
 ### R7 — Value Area Warmup Guard
 
-When the active bar has fewer than 5 price bins, `get_current_value_area(tf)`
+When the active bar has fewer than 5 price bins, `get_live_scalars(tf)`
 SHALL return `0.0` for VAH/VAL and empty lists for node keys, matching the
-`get_current_vpoc()` warmup contract.
+young-bar warmup contract.
 
 #### Scenario: young bar publishes neutral value area
 
