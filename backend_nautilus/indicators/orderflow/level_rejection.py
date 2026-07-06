@@ -161,7 +161,7 @@ class LevelRejectionCalculator:
             now_ts: timestamp en segundos Unix desde el exchange.
             passive_absorbed: True si el Módulo 3.2 reporta passive_absorption_active.
         """
-        if not price or price <= 0 or not now_ts:
+        if not price or price <= 0 or now_ts is None or now_ts <= 0:
             return
 
         # ── Paso 1: expirar resultado anterior si superó TTL ───────────────────
