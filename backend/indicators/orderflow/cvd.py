@@ -164,8 +164,14 @@ class CVDCalculator:
                     "cvd_value": self._cvd[timeframe],
                     "price": float(k.get("close", 0.0)),
                 })
-                # El seed está acotado al horizonte de reset actual (FIX-3), así
-                # que todas las barras seedeadas pertenecen al ciclo en curso.
+                # En el motor Nautilus (canónico) el seed está acotado al horizonte
+                # de reset actual (FIX-3, cvd_actor._seed_tf_from_df), así que las
+                # barras seedeadas pertenecen al ciclo en curso. El seed REST del
+                # motor Legacy (module._seed_cvd_from_klines) NO está acotado: tras
+                # un restart live cerca de un boundary de reset puede incluir barras
+                # pre-reset en el conteo hasta el próximo reset — limitación conocida
+                # del motor en retiro (solo alimenta el AI engine read-only, NO el
+                # path canónico de señales/paper/real).
                 self._bars_since_reset[timeframe] += 1
             except (ValueError, TypeError):
                 continue

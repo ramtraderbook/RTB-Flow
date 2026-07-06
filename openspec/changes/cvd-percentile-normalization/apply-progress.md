@@ -53,6 +53,31 @@ edge tests, `set_snapshot` docstring key enumeration, `CVDSnapshot.__repr__`,
 catalog reset caveat. Byte-parity re-verified (only the pre-existing import header
 differs between engines).
 
+## Re-JD (blind judge on the reset-aware fix)
+
+Verdict: prior reset CRITICAL **RESOLVED** (fix correct, discriminating test,
+byte-parity holds). Found a **MAJOR** on the fix's own comment: it claimed
+"FIX-3 bounds the seed to the reset horizon" for BOTH engines, but that only holds
+for the canonical Nautilus actor seed (`cvd_actor._seed_tf_from_df`). The Legacy
+live REST seed (`module._seed_cvd_from_klines`) is unbounded, so a Legacy live
+restart near a reset boundary could include pre-reset bars in `_bars_since_reset`
+until the next reset — reintroducing the contamination for `cvd_percentile_5m/15m`
+in the Legacy live path.
+
+**Adjudicated:** bounding the Legacy REST seed is out of scope — it would alter
+ALL Legacy CVD outputs (which feed the read-only AI engine), a behavioral change
+to a retiring engine. The canonical Nautilus path (screening/paper/real) is correct
+and covered. Resolution (accepted by the judge): corrected the false comment to
+scope the invariant to Nautilus and document the Legacy-live limitation explicitly.
+This is a pre-existing Legacy seed-window gap, not introduced by this feature.
+
+## Known limitation
+
+`cvd_percentile_{tf}` is reset-cycle-correct on the canonical Nautilus path. On the
+**Legacy live engine only**, a process restart within ~8-16h before a UTC reset
+boundary can briefly contaminate the cycle count until the next reset (read-only
+AI-engine monitoring path; never signals/paper/real).
+
 ## Test evidence
 
 ```text
