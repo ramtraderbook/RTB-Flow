@@ -52,3 +52,26 @@ Default stays OFF. The backtest-internal gates are met, but the bracket path mak
 fidelity claim to be validated against REAL fills (paper/testnet) before becoming
 canonical. Re-evaluate the flip after paper validation; record the exact criterion in
 `docs/STRATEGY_PROMOTION_WORKFLOW.md`.
+
+## Addendum (post-report state)
+
+- **Backtest default flipped to ON** (ADR-0008, PR #138): `native_bracket_exits`
+  defaults to `True` in backtest; `--legacy-bar-exits` is the opt-out. The report
+  header ("default off") reflects the original opt-in state at 2026-06-30.
+- **Ledger attribution now covers TP1 AND TP2 terminal partials.** A full-qty
+  terminal leg that partial-fills across thin slices before a sibling SL closes the
+  remainder is SPLIT into two attributed rows (the leg's own `take_profit_1` /
+  `take_profit_2` `is_partial` portion + a `stop_loss` remainder) instead of one
+  merged mislabeled row. The TP1 case was fixed first (mem #2493); the TP2 case
+  (TP2 always closes 100% of the remainder) extends the same proven predicate,
+  guarded by `closing_reason` so a deferred TP2 is never split by its own later
+  slice. Money always conserves (per-leg deltas sum to `Position.realized_pnl`);
+  only per-reason attribution is recovered. Tests:
+  `test_native_ledger_terminal_tp1_split.py`, `test_native_ledger_terminal_tp2_split.py`.
+- **Fee-model divergence is by-design.** Native charges the true maker/taker fee per
+  fill; compat uses fixed slippage. `total_fees` therefore diverges between the two
+  lanes. The full-day compat-vs-native parity test asserts `trade_count` + `win_rate`
+  structurally and treats the `total_fees` divergence as an intended warning
+  (`test_native_parity.py::test_compat_vs_native_parity_full_day`).
+- **LIVE stays legacy-pinned** (`native_bracket_exits=False`) pending owner validation
+  of native brackets against real paper fills (Default B). Unchanged from the report.

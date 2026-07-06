@@ -4,15 +4,20 @@ The parity contract is ordered by severity of semantic divergence:
   1. Trade count (PRIMARY) -- semantic divergence = same signals, wrong trade count
   2. Entry timing per trade -- validates signal timing consistency (within 1 bar)
   3. Exit reasons per trade -- validates strategy semantics preserved
-  4. Structural parity status (LAST) -- trade_count + win_rate + fees
+  4. Structural parity (LAST) -- trade_count + win_rate (hard); total_fees is a
+     by-design divergence at the full-day level (characterized, not gated).
 
-PnL is INTENTIONALLY excluded from the pass/fail gate.
-Rationale: native uses real Nautilus aggTrade market fills; compat uses a fixed
-0.01% slippage on signal_price.  These are fundamentally different fill-price
-models -- they will produce different absolute PnL by design.  Native is the
-MORE faithful fill model.  Forcing PnL equality would require degrading native
-to compat's crude slippage model, which is architecturally wrong.
-PnL is computed and included in the parity_report payload as informational data.
+PnL AND total_fees are INTENTIONALLY excluded from the full-day pass/fail gate.
+Rationale: native uses real Nautilus aggTrade market fills and charges the TRUE
+maker/taker fee for the liquidity side each fill actually takes (ADR-0008); compat
+uses a fixed 0.01% slippage on signal_price with its own fee handling.  These are
+fundamentally different fill-price AND fee models -- they will produce different
+absolute PnL and total_fees by design.  Native is the MORE faithful model.
+Forcing PnL/fee equality would require degrading native to compat's crude model,
+which is architecturally wrong.  PnL and fees are reported as informational data;
+the full-day test asserts trade_count + win_rate structurally and characterizes
+the fee-model divergence as an intended WARNING.  (The _compare_parity helper's
+own fee check still guards its unit tests against a gross fee/sizing bug.)
 
 No MAX_TICKS truncation: full-day replay is required to exercise re-entry logic.
 A truncated replay hides tp1_close_pct bugs and exit-cooldown errors.
@@ -488,7 +493,10 @@ def test_load_backtest_outputs_filters_closed_trades(tmp_path):
     reason="aggTrades fixture data absent — full-day parity needs replay data (data-free runner)",
 )
 def test_compat_vs_native_parity_full_day():
-    """Full-day parity contract: trade_count PRIMARY, then timing, reasons, status.
+    """Full-day parity contract: trade_count PRIMARY, then timing, exit reasons,
+    then structural win_rate. total_fees diverges BY DESIGN (ADR-0008 maker/taker
+    vs compat fixed slippage) and is characterized as an intended warning, not a
+    hard failure; PnL is informational.
 
     Runs compat and native separately (no --parity-report flag to avoid triple-run)
     then compares directly with the same logic as _compare_parity_metrics.
@@ -577,15 +585,41 @@ def test_compat_vs_native_parity_full_day():
                 f"Different exit path implies strategy semantics are not equivalent."
             )
 
-        # -- ASSERTION 4 (LAST): structural parity status ----------------------
-        # Validates: trade_count exact + win_rate within k marginal trade flips
-        # (count-based, scales with sample size) + fees within tolerance. PnL is
-        # INFORMATIONAL ONLY (see _compare_parity docstring
-        # and module docstring).  status == "pass" is required, not "warning".
+        # -- ASSERTION 4 (LAST): structural parity + by-design fee divergence --
+        # The STRUCTURAL contract that MUST hold: exact trade_count + win_rate
+        # within the count-based marginal-flip tolerance (timing and exit_reason
+        # parity already asserted above).
+        #
+        # total_fees is NOT part of that hard contract at the full-day level. Per
+        # ADR-0008 the native tick path charges the TRUE maker/taker fee for each
+        # fill (the real liquidity side actually taken), whereas the compat lane
+        # applies a fixed-slippage model. The two fee models are INTENTIONALLY
+        # different, so total_fees legitimately diverges (here native maker fills
+        # are cheaper than compat's fixed-slippage taker-equivalent: ~1.23 vs
+        # ~1.83 on the single-trade fixture). That is a documented WARNING, not a
+        # structural failure. PnL is likewise informational.
+        #
+        # NOTE: _compare_parity still folds fees into its status (its unit tests
+        # guard against a gross fee/sizing bug), so status may be "warning" here.
+        # We therefore assert the structural sub-checks directly and require that
+        # any "warning" be driven ONLY by the by-design fee-model divergence — a
+        # trade_count or win_rate regression still fails this test hard.
         parity = _compare_parity(native_metrics, compat_metrics)
-        assert parity["status"] == "pass", (
-            f"Structural parity failed: status={parity['status']!r}. "
-            f"checks={parity['checks']}. "
-            f"PnL divergence is informational; gate fails only on trade_count, "
-            f"win_rate, or fees divergence."
+        checks = parity["checks"]
+        assert checks["trade_count"]["ok"], (
+            f"Structural trade_count parity failed: {checks['trade_count']}. "
+            f"Semantic divergence detected. Verify ExitConfig propagation in the "
+            f"native entry path (yaml_signal_strategy.py _evaluate native branch)."
         )
+        assert checks["win_rate"]["ok"], (
+            f"Structural win_rate parity failed: {checks['win_rate']}. "
+            f"Divergence exceeds the count-based marginal-flip tolerance."
+        )
+        assert parity["status"] in ("pass", "warning"), parity["status"]
+        if parity["status"] == "warning":
+            # A warning is acceptable ONLY when it is the intended fee-model
+            # divergence (trade_count/win_rate already asserted structurally clean).
+            assert not checks["total_fees"]["ok"], (
+                f"status=warning must be driven ONLY by the by-design fee-model "
+                f"divergence, but total_fees is within tolerance: {checks}"
+            )

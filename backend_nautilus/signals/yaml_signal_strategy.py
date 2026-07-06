@@ -1729,14 +1729,20 @@ class YAMLSignalStrategy(Strategy):
                     # full-close fill claims the ledger row. No-op unless a genuine
                     # deferred partial exists (see the guards in the helper).
                     if _bracket_reason in ("stop_loss", "take_profit_2"):
-                        # allow_terminal_tp1: on this SL/TP2 full-close path a
-                        # full-qty TP1 (tp1_close_pct=100) that only partially
-                        # filled must book its TP portion as its own
-                        # take_profit_1 leg (per-reason attribution), not merge
-                        # into the SL/TP2 row. Standard partial TP1 (<100%) splits
-                        # regardless of the flag.
+                        # allow_terminal_full_qty_leg: on this SL/TP2 full-close path
+                        # a full-qty TERMINAL leg that only partially filled must book
+                        # its own portion as its own attributed leg (per-reason
+                        # attribution), not merge into the closing SL/TP2 row. This
+                        # covers BOTH a full-qty TP1 (tp1_close_pct=100) AND a TP2
+                        # (always 100% of the remainder) partial closed by a sibling
+                        # SL. Standard partial TP1 (<100%) splits regardless of the
+                        # flag. closing_reason is passed so the finalize does NOT
+                        # split a deferred TP2 against its OWN later slice — only when
+                        # the closing leg is a genuine sibling (reason differs).
                         self._finalize_deferred_partial_leg_before_full_close(
-                            fill, allow_terminal_tp1=True
+                            fill,
+                            allow_terminal_full_qty_leg=True,
+                            closing_reason=_bracket_reason,
                         )
                     self._pending_native_exit_reason = _bracket_reason
                     # NOTE: set the pending sentinel so the
@@ -2048,7 +2054,10 @@ class YAMLSignalStrategy(Strategy):
         self._native_exit_rejection_count = 0
 
     def _finalize_deferred_partial_leg_before_full_close(
-        self, fill: dict, allow_terminal_tp1: bool = False
+        self,
+        fill: dict,
+        allow_terminal_full_qty_leg: bool = False,
+        closing_reason: Optional[str] = None,
     ) -> None:
         """Finalize a still-open partial TP1 leg BEFORE a sibling full-close
         (SL/TP2) fill overwrites/cancels it.
@@ -2100,28 +2109,48 @@ class YAMLSignalStrategy(Strategy):
         pending = getattr(self, "_pending_native_exit", None) or {}
         partial_reason = getattr(self, "_pending_native_exit_reason", None)
         # Only a genuine DEFERRED partial: a pending partial exit not yet
-        # finalized. A deferred partial to finalize is ALWAYS a take_profit_1 leg
-        # (TP1 is the only leg with partial-close intent); a full-close leg's own
-        # later slices carry partial_reason == stop_loss/take_profit_2 and must
-        # never be split here. Missing/None close_pct defaults to terminal (100),
+        # finalized. A deferred partial to finalize is a take_profit_1 leg (standard
+        # partial-close intent) OR a terminal take_profit_2 leg (TP2 always closes
+        # 100% of the remainder and can partial-fill across thin slices); a SL leg's
+        # own later slices carry partial_reason == stop_loss and must never be split
+        # here. The closing_reason guard below ensures a deferred TP2 is not split by
+        # its OWN slice. Missing/None close_pct defaults to terminal (100),
         # matching _pending_native_exit_blocks_conditions.
         #
-        # TERMINAL TP1 split (allow_terminal_tp1): a full-qty TP1
-        # (tp1_close_pct == 100 → close_pct == 100) that only PARTIALLY filled
-        # before a sibling SL/TP2 closed the remainder must ALSO book its TP
-        # portion as its own take_profit_1 leg (and the remainder as its own
-        # stop_loss/take_profit_2 leg) instead of merging into a single
+        # TERMINAL full-qty split (allow_terminal_full_qty_leg): a full-qty terminal
+        # leg — a TP1 with tp1_close_pct == 100, OR a TP2 (which ALWAYS closes 100%
+        # of the remainder; there is no tp2_close_pct field) — that only PARTIALLY
+        # filled before a DIFFERENT sibling full-close leg (a SL, or a sibling TP2
+        # closing a deferred TP1) closed the remainder must ALSO book its own portion
+        # as its own take_profit_1 / take_profit_2 leg (and the remainder as its own
+        # stop_loss / take_profit leg) instead of merging into a single
         # per-reason-mislabeled row. This split fires ONLY on the SL/TP2 full-close
-        # fill path (allow_terminal_tp1=True) — NEVER on the condition-exit path
-        # (_submit_native_exit), whose documented contract books a full-qty TP1 leg
-        # as the single condition-close row via the Fix A stash (mem #2483).
+        # fill path (allow_terminal_full_qty_leg=True) — NEVER on the condition-exit
+        # path (_submit_native_exit), whose documented contract books a full-qty TP1
+        # leg as the single condition-close row via the Fix A stash (mem #2483).
+        #
+        # closing_reason guard (CRITICAL once TP2 is covered): unlike TP1 slices
+        # (routed through the take_profit_1 branch, which does NOT call this
+        # finalize), a deferred TP2's OWN multi-slice fills re-enter this finalize on
+        # every slice (the take_profit_2 branch is part of the SL/TP2 full-close set).
+        # Splitting there would wrongly book a bogus take_profit_2 partial leg per
+        # slice — the exact multi-slice N-rows corruption the deferral machinery
+        # prevents. So only split when the leg NOW closing the position
+        # (closing_reason) DIFFERS from the deferred partial's reason
+        # (partial_reason) — i.e. a genuine SIBLING close, never a further slice of
+        # the same deferred leg. TP1-terminal is unaffected: its closing leg is
+        # always a sibling (SL/TP2), never take_profit_1.
         # Money is identical either way (per-leg deltas sum to Position.realized_pnl,
         # invariant (d)); this only recovers the per-reason attribution.
         _pending_close_pct = self._native_float(pending.get("close_pct") or 100.0)
         if partial_reason is None:
             return
-        _terminal_tp1_split = allow_terminal_tp1 and partial_reason == "take_profit_1"
-        if _pending_close_pct >= 100.0 and not _terminal_tp1_split:
+        _terminal_full_qty_split = (
+            allow_terminal_full_qty_leg
+            and partial_reason in ("take_profit_1", "take_profit_2")
+            and partial_reason != closing_reason
+        )
+        if _pending_close_pct >= 100.0 and not _terminal_full_qty_split:
             return
         # A row already finalized as a partial carries is_partial=True; a genuine
         # deferred partial's row still has is_partial unset.
