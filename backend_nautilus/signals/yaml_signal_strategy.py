@@ -2522,6 +2522,29 @@ class YAMLSignalStrategy(Strategy):
         ``_pending_native_exit`` aquí. Sólo ``on_position_closed`` y
         ``_record_native_partial_close`` son los sitios de limpieza legítimos.
         """
+        # Finding A (r3 gap): the compensating overfill-flatten
+        # (`_guard_bracket_overfill_flip`) sets `_native_overfill_flatten_in_flight`
+        # on submit and clears it ONLY on the flatten's FILL. If that flatten is
+        # REJECTED/DENIED (e.g. reduce_only on an already-flat net after a
+        # concurrent condition-exit unwound the reverse), the flag would latch True
+        # forever and silently no-op the overfill guard for the rest of the run —
+        # letting the CRITICAL naked-reverse bug recur unguarded. Re-arm the guard
+        # here and surface it. Execution-mode-agnostic (no backtest/live branch).
+        if client_order_id is not None:
+            _cid_str = str(client_order_id)
+            _comp_ids = getattr(self, "_native_compensating_close_ids", set())
+            if _cid_str in _comp_ids:
+                _comp_ids.discard(_cid_str)
+                self._native_overfill_flatten_in_flight = False
+                logger.critical(
+                    "[native][bracket] compensating overfill-flatten %s (reason=%s) "
+                    "— naked reverse may REMAIN OPEN; overfill guard RE-ARMED so a "
+                    "subsequent overfill is caught. Manual intervention may be required.",
+                    rejection_type,
+                    reason,
+                )
+                return
+
         if self._pending_native_exit is None:
             if self._pending_native_entry is not None:
                 logger.warning(
