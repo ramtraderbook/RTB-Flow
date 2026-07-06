@@ -125,8 +125,14 @@ def optimize_fold(
                 f"optimize_fold: trial out_dir '{resolved_out_dir}' escapes run root "
                 f"'{resolved_run_root}' — refusing rmtree outside the run's own results tree"
             )
-        shutil.rmtree(out_dir, ignore_errors=True)
-        os.makedirs(out_dir)
+        # GROUP B (judgment-day round 3): route through `_scoped_rmtree`
+        # (same realpath scope-check + E3 residue guard already used
+        # elsewhere) instead of a bare rmtree — a locked-file residue on
+        # Windows used to make the subsequent `os.makedirs(out_dir)` raise
+        # a bare `FileExistsError` (not a `WfoError`), escaping
+        # `optimize_fold` as an unclassified crash.
+        _scoped_rmtree(out_dir, resolved_run_root, context="optimize_fold: trial out_dir cleanup")
+        os.makedirs(out_dir, exist_ok=True)
 
         # Paso 5 — OOS-leakage runtime guard (explicit raise, no confiar
         # solo en que el codigo "por estructura" nunca pasa spec.oos_*).
