@@ -359,3 +359,30 @@ def test_print_summary_discloses_validation_status(capsys):
     captured = capsys.readouterr()
     assert "validation_status" in captured.out
     assert "VALIDATED" in captured.out
+
+
+def test_generic_exception_maps_to_abort_exit_code_not_1(monkeypatch, capsys):
+    """GROUP D (judgment-day round 3): only WfoError mapped to
+    _EXIT_CODE_ABORT=5; any OTHER exception (FileExistsError, OSError,
+    PermissionError, ...) used to escape main() as an unhandled traceback
+    with exit 1 — indistinguishable from a legitimate FAIL verdict. A
+    generic infra failure must never be read as a strategy FAIL."""
+    cli = _load_cli_module()
+
+    def fake_generate_folds(*args, **kwargs):
+        raise OSError("simulated infra failure (e.g. disk full)")
+
+    monkeypatch.setattr(cli, "generate_folds", fake_generate_folds)
+
+    rc = cli.main(
+        [
+            "--strategy", "momentum_long",
+            "--from", "2026-02-13",
+            "--to", "2026-05-31",
+            "--k-folds", "3",
+            "--dry-run",
+        ]
+    )
+    assert rc == cli._EXIT_CODE_ABORT
+    captured = capsys.readouterr()
+    assert "ERROR" in captured.err

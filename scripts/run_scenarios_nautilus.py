@@ -315,6 +315,22 @@ def main(argv: list[str] | None = None) -> int:
         format="%(asctime)s [%(levelname)s] %(message)s",
     )
 
+    try:
+        return _run(args)
+    except ScenarioError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return _EXIT_CODE_ABORT
+    except Exception as exc:  # noqa: BLE001 — GROUP D (judgment-day round 3):
+        # any non-domain exception (FileExistsError, OSError,
+        # PermissionError, ...) must still map to the abort exit code, not
+        # an unhandled traceback with exit 1 (== REJECT conflation).
+        # ScenarioError is caught above first so its message/exit code are
+        # unchanged.
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return _EXIT_CODE_ABORT
+
+
+def _run(args: argparse.Namespace) -> int:
     specs = _build_specs(args.fee_multiplier, args.slippage_multiplier)
 
     est_wall_s = _print_plan(

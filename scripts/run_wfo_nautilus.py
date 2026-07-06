@@ -374,6 +374,21 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     try:
+        return _run(args)
+    except WfoError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return _EXIT_CODE_ABORT
+    except Exception as exc:  # noqa: BLE001 — GROUP D (judgment-day round 3):
+        # any non-domain exception (FileExistsError, OSError,
+        # PermissionError, ...) must still map to the abort exit code, not
+        # an unhandled traceback with exit 1 (== FAIL conflation). WfoError
+        # is caught above first so its message/exit code are unchanged.
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return _EXIT_CODE_ABORT
+
+
+def _run(args: argparse.Namespace) -> int:
+    try:
         folds = generate_folds(
             args.date_from,
             args.date_to,
