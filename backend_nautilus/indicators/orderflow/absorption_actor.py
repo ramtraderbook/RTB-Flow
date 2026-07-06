@@ -44,6 +44,11 @@ INSTRUMENT_ID_STR = "BTCUSDT-PERP.BINANCE"
 
 _ALL_TFS = ("5m", "15m", "1h", "4h", "1D")
 
+# Intrabar live-publish throttle (sim-time ms). Mirrors FootprintActor: live
+# absorption keys are republished at most once per this interval, keyed off the
+# trade tick's sim-time (never wall-clock).
+ABSORPTION_LIVE_PUBLISH_THROTTLE_MS = 1000
+
 _BAR_SPEC: dict[str, tuple[int, BarAggregation]] = {
     "5m":  (5,  BarAggregation.MINUTE),
     "15m": (15, BarAggregation.MINUTE),
@@ -122,6 +127,9 @@ class AbsorptionActor(Actor):
         self._calc = AbsorptionDetector()
         self._instrument_id = InstrumentId.from_str(INSTRUMENT_ID_STR)
         self._bar_types: dict[str, BarType] = {}
+        # Sim-time of the last intrabar live publish (ms). Seeded so the first
+        # eligible tick publishes immediately.
+        self._last_live_publish_ts_ms = -ABSORPTION_LIVE_PUBLISH_THROTTLE_MS
 
     # ------------------------------------------------------------------
     # Seed (call before on_start/replay)
@@ -191,6 +199,27 @@ class AbsorptionActor(Actor):
             "is_buyer_maker": is_buyer_maker,
         }
         self._calc.add_trade(trade_dict)
+
+        # Publish intrabar live absorption keys (throttled by sim-time). Legacy
+        # publishes these from OrderFlowModule; the canonical Nautilus actor must
+        # publish them too, else absorption_*_live_{tf} stay None here and any
+        # strategy reading them fails closed (silently dead).
+        self._publish_live_indicators(tick.ts_event // 1_000_000)
+
+    def _publish_live_indicators(self, sim_ts_ms: int) -> None:
+        """Publish intrabar live absorption keys using sim-time throttling.
+
+        get_current_absorption() returns {} until a TF has >=5 history bars and a
+        non-empty active buffer, so early ticks publish nothing (young-bar
+        contract). Uses the SAME symmetric price band as close_period().
+        """
+        if sim_ts_ms - self._last_live_publish_ts_ms < ABSORPTION_LIVE_PUBLISH_THROTTLE_MS:
+            return
+        self._last_live_publish_ts_ms = sim_ts_ms
+
+        for tf in _ALL_TFS:
+            for key, val in self._calc.get_current_absorption(tf).items():
+                self._registry.set(key, val)
 
     # ------------------------------------------------------------------
     # Bar handler

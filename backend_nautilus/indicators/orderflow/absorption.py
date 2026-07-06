@@ -12,7 +12,11 @@ TIMEFRAMES: dict[str, int] = {
 }
 
 
-# Lookback unificado — mismo horizonte que Delta y CVD
+# Retención del buffer de historial por TF (deque maxlen).
+# OJO: NO es la ventana del percentil. El percentil rank y avg_abs_delta se
+# computan SIEMPRE sobre las últimas 20 barras (`hist[-20:]`), independiente del
+# TF. Cambiar estos valores solo altera cuántas barras retiene el historial (para
+# cluster/streak/count), no la sensibilidad del percentil de absorción.
 ABSORPTION_LOOKBACK = {"5m": 96, "15m": 64, "1h": 24, "4h": 42, "1D": 30}
 
 # Percentil mínimo del |delta| para considerar absorción significativa.
@@ -181,13 +185,19 @@ class AbsorptionDetector:
         buy_bars_consecutive = [b for b in list(reversed(hist))[:buy_streak] if b.get("absorption_buy")]
         sell_bars_consecutive = [b for b in list(reversed(hist))[:sell_streak] if b.get("absorption_sell")]
 
+        # Strength = percentil promedio de las barras del cluster. Filtramos por
+        # `is not None` (no por truthiness): una barra con percentil 0.0 es un
+        # valor legítimo, no ausencia de dato. En la práctica las barras de
+        # absorción siempre tienen percentil >= 75 (requisito de absorción), así
+        # que este guard es defensivo — evita que un cambio futuro del umbral
+        # deje caer silenciosamente una barra P0 del promedio.
         buy_strength = 0.0
         sell_strength = 0.0
         if buy_bars_consecutive:
-            pcts = [b.get("percentile", 0) for b in buy_bars_consecutive if b.get("percentile")]
+            pcts = [b.get("percentile") for b in buy_bars_consecutive if b.get("percentile") is not None]
             buy_strength = sum(pcts) / len(pcts) if pcts else 0.0
         if sell_bars_consecutive:
-            pcts = [b.get("percentile", 0) for b in sell_bars_consecutive if b.get("percentile")]
+            pcts = [b.get("percentile") for b in sell_bars_consecutive if b.get("percentile") is not None]
             sell_strength = sum(pcts) / len(pcts) if pcts else 0.0
 
         return {
