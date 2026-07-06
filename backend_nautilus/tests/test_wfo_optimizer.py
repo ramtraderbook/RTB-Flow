@@ -385,7 +385,11 @@ def test_rmtree_scope_check_raises_before_any_rmtree_call(tmp_path, monkeypatch)
     monkeypatch.setattr("backend_nautilus.analysis.wfo.optimizer.os.path.realpath", fake_realpath)
 
     spec = _fold_spec()
-    with pytest.raises(WfoError, match="escapes run root"):
+    # judgment-day round 3 re-judge (FIX 5): the inline scope-check ahead of
+    # `_scoped_rmtree` was dedup'd away — `_scoped_rmtree` alone now raises,
+    # with its own "escapes allowed root" wording (context-prefixed) instead
+    # of the removed inline check's "escapes run root" text.
+    with pytest.raises(WfoError, match="escapes allowed root"):
         optimize_fold(
             spec,
             base_dict=_base_dict(),

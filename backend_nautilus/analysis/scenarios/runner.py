@@ -38,19 +38,20 @@ def _scoped_rmtree(path: str, allowed_root: str, *, context: str) -> None:
     in `run_all_scenarios` (each multiplier gets its own dir), this
     pre-run cleanup guarantees every replay writes into an empty dir.
     """
-    if not os.path.isdir(path):
-        return
     resolved_root = os.path.realpath(allowed_root)
     resolved_path = os.path.realpath(path)
     # judgment-day round 3 re-judge (FIX 4): require STRICT containment —
     # the previous `and resolved_path != resolved_root` allowance let
     # `_scoped_rmtree(root, root)` delete the ENTIRE allowed root without
-    # raising.
+    # raising. Runs UNCONDITIONALLY, before the existence check below (FIX
+    # 5 dedup precedent — a not-yet-created escaped path must be caught too).
     if not resolved_path.startswith(resolved_root + os.sep):
         raise ScenarioError(
             f"{context}: path '{resolved_path}' escapes allowed root "
             f"'{resolved_root}' — refusing rmtree outside the run's own results tree"
         )
+    if not os.path.isdir(path):
+        return
     shutil.rmtree(path, ignore_errors=True)
     # E3 (judgment-day round 2) — mirror of fold_runner.py's residue guard.
     if os.path.isdir(path) and os.listdir(path):
