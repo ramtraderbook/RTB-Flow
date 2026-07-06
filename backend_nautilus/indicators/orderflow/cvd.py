@@ -35,6 +35,10 @@ class CVDCalculator:
         # CVD al cierre de cada barra: {tf: deque de {timestamp, cvd_value, price}}
         self._history: dict[str, deque] = {tf: deque(maxlen=CVD_HISTORY_BARS[tf]) for tf in TIMEFRAMES}
         self._current_price: float = 0.0
+        # Barras acumuladas en el CICLO de reset actual (0 tras cada reset). El
+        # percentil solo rankea dentro del ciclo: mezclar CVD pre-reset (niveles
+        # altos) con post-reset (cerca de 0) daría un percentil engañoso.
+        self._bars_since_reset: dict[str, int] = {tf: 0 for tf in TIMEFRAMES}
 
     def add_trade(self, trade: dict) -> None:
         qty = trade["quantity"]
@@ -49,6 +53,7 @@ class CVDCalculator:
             "cvd_value": self._cvd[timeframe],
             "price": self._current_price,
         })
+        self._bars_since_reset[timeframe] += 1
 
     def check_divergence(self, timeframe: str) -> dict:
         """Detecta divergencia CVD vs precio en las últimas 10 barras.
@@ -121,15 +126,18 @@ class CVDCalculator:
         """Resetea CVD de timeframes de ciclo diario (5m, 15m)."""
         for tf in ['5m', '15m']:
             self._cvd[tf] = 0.0
+            self._bars_since_reset[tf] = 0
 
     def reset_weekly(self) -> None:
         """Resetea CVD de timeframes de ciclo semanal (1h). Llamar los lunes 00:00 UTC."""
         self._cvd['1h'] = 0.0
+        self._bars_since_reset['1h'] = 0
 
     def reset_quarterly(self) -> None:
         """Resetea CVD de timeframes de ciclo largo (4h, 1D). Llamar cada trimestre."""
         for tf in ['4h', '1D']:
             self._cvd[tf] = 0.0
+            self._bars_since_reset[tf] = 0
 
     def seed_from_klines(self, timeframe: str, klines: list[dict]) -> None:
         """Pre-carga CVD e historial desde klines REST de Binance.
@@ -159,22 +167,31 @@ class CVDCalculator:
                     "cvd_value": self._cvd[timeframe],
                     "price": float(k.get("close", 0.0)),
                 })
+                # El seed está acotado al horizonte de reset actual (FIX-3), así
+                # que todas las barras seedeadas pertenecen al ciclo en curso.
+                self._bars_since_reset[timeframe] += 1
             except (ValueError, TypeError):
                 continue
 
     def get_cvd_percentile(self, timeframe: str) -> float | None:
         """Percentil rank del CVD de la última barra cerrada vs las barras cerradas
-        PREVIAS del historial (ventana = maxlen del deque por TF).
+        PREVIAS del CICLO DE RESET ACTUAL.
 
         Normaliza el nivel crudo de CVD (que deriva con volatilidad/sesión) a un
-        valor invariante por régimen: 100 = CVD más alto del historial reciente
-        (acumulación compradora extrema), 0 = más bajo (extrema vendedora).
-        Solo barras previas → sin look-ahead. None hasta tener >=5 previas.
+        valor invariante por régimen: 100 = CVD más alto del ciclo (acumulación
+        compradora extrema), 0 = más bajo (extrema vendedora).
+
+        Solo rankea DENTRO del ciclo de reset actual (las últimas
+        `bars_since_reset` barras): mezclar CVD pre-reset con post-reset daría un
+        percentil engañoso — igual criterio que `check_divergence` (que exige
+        warmup post-reset). Solo barras previas → sin look-ahead. None hasta tener
+        >=5 barras previas en el ciclo (warmup post-reset).
         """
         hist = list(self._history[timeframe])
-        prior = [b["cvd_value"] for b in hist[:-1]]
-        if len(prior) < CVD_PERCENTILE_MIN_PRIOR:
+        n_prior = min(self._bars_since_reset[timeframe] - 1, len(hist) - 1)
+        if n_prior < CVD_PERCENTILE_MIN_PRIOR:
             return None
+        prior = [b["cvd_value"] for b in hist[:-1]][-n_prior:]
         return round(_percentile_rank(hist[-1]["cvd_value"], prior), 1)
 
     def get_all_indicators(self, timeframe: str) -> dict:

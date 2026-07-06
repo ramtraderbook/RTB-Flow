@@ -65,6 +65,52 @@ def test_cvd_percentile_excludes_current_bar_no_lookahead() -> None:
     assert calc.get_all_indicators(TF)[f"cvd_percentile_{TF}"] == 80.0
 
 
+def test_cvd_percentile_none_at_exactly_four_prior() -> None:
+    calc = CVDCalculator()
+    _seed_closed_bars(calc, [10.0, 20.0, 30.0, 40.0, 50.0])  # 5 bars → 4 prior
+    assert calc.get_all_indicators(TF)[f"cvd_percentile_{TF}"] is None
+
+
+def test_cvd_percentile_all_equal_ranks_zero() -> None:
+    calc = CVDCalculator()
+    _seed_closed_bars(calc, [50.0] * 7)
+    # strict `<` → nothing below the equal current value → 0.0 (documented convention).
+    assert calc.get_all_indicators(TF)[f"cvd_percentile_{TF}"] == 0.0
+
+
+def test_cvd_percentile_negative_values_rank_correctly() -> None:
+    calc = CVDCalculator()
+    _seed_closed_bars(calc, [-10.0, -20.0, -30.0, -40.0, -50.0, -5.0])
+    # last=-5 (least negative) vs all-more-negative prior → P100.
+    assert calc.get_all_indicators(TF)[f"cvd_percentile_{TF}"] == 100.0
+
+
+def test_cvd_percentile_ranks_only_within_current_reset_cycle() -> None:
+    """After a CVD reset the percentile must rank ONLY within the new cycle — not
+    against retained pre-reset highs (which would spuriously read P0 post-reset).
+    """
+    calc = CVDCalculator()
+    _seed_closed_bars(calc, [100.0, 200.0, 300.0, 400.0, 500.0, 600.0])
+    assert calc.get_all_indicators(TF)[f"cvd_percentile_{TF}"] == 100.0
+
+    calc.reset_daily()  # 5m/15m: cvd→0, bars_since_reset→0; history retains highs
+
+    # First 5 post-reset bars → <5 prior IN CYCLE → None (post-reset warmup),
+    # even though the deque still holds the 100..600 pre-reset values.
+    for i, v in enumerate([1.0, 2.0, 3.0, 4.0, 5.0]):
+        calc._cvd[TF] = v
+        calc._current_price = 68_000.0
+        calc.close_period(TF, float(100 + i))
+        assert calc.get_all_indicators(TF)[f"cvd_percentile_{TF}"] is None
+
+    # 6th post-reset bar: 5 prior IN CYCLE [1,2,3,4,5]; cvd=6 tops the CURRENT
+    # cycle → P100, NOT dragged down by the pre-reset 100..600 (which would give
+    # 5/11 ≈ 45.5 without cycle-awareness).
+    calc._cvd[TF] = 6.0
+    calc.close_period(TF, 106.0)
+    assert calc.get_all_indicators(TF)[f"cvd_percentile_{TF}"] == 100.0
+
+
 def test_cvd_percentile_legacy_nautilus_byte_identical() -> None:
     os.environ.setdefault("BINANCE_API_KEY", "test")
     os.environ.setdefault("BINANCE_API_SECRET", "test")

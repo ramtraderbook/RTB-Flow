@@ -201,7 +201,7 @@ class CVDSnapshot(NautilusData):
     def __repr__(self) -> str:
         return (
             f"CVDSnapshot(tf={self.timeframe}, cvd={self.cvd:.4f}, "
-            f"ts_event={self.ts_event})"
+            f"cvd_percentile={self.cvd_percentile}, ts_event={self.ts_event})"
         )
 
 
