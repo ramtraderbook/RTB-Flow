@@ -748,6 +748,117 @@ class TestNoWallClockInHandlers:
         )
 
 
+class _CidRejectedEvent:
+    """Rejection/denial event carrying a client_order_id (bracket/compensating)."""
+
+    def __init__(self, client_order_id: str, reason: str = "REDUCE_ONLY_REJECT") -> None:
+        self.client_order_id = client_order_id
+        self.reason = reason
+
+
+class _FakePortfolio:
+    def __init__(self, net: float) -> None:
+        self._net = net
+
+    def net_position(self, instrument_id: object) -> float:
+        return self._net
+
+
+class TestCompensatingFlattenRejection:
+    """Finding A r3 gap: a REJECTED/DENIED compensating overfill-flatten must
+    clear the in-flight flag and re-arm the overfill guard, else the guard
+    silently no-ops the CRITICAL naked-reverse fix for the rest of the run."""
+
+    def test_compensating_flatten_denied_re_arms_guard(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        strategy = _build_strategy()
+        strategy._instrument_id = InstrumentId.from_str("BTCUSDT-PERP.BINANCE")
+        comp_cid = "COMPENSATING-FLATTEN-1"
+        strategy._native_compensating_close_ids = {comp_cid}
+        strategy._native_overfill_flatten_in_flight = True
+        # No in-flight normal exit — this is purely the compensating path.
+        strategy._pending_native_exit = None
+        fake_logger = _FakeLogger()
+        monkeypatch.setattr(strategy_mod, "logger", fake_logger)
+
+        strategy.on_order_denied(_CidRejectedEvent(comp_cid))
+
+        # Flag cleared + id removed → guard re-armed.
+        assert strategy._native_overfill_flatten_in_flight is False
+        assert comp_cid not in strategy._native_compensating_close_ids
+        assert any(
+            "compensating overfill-flatten" in m for m in fake_logger.critical_messages
+        ), fake_logger.critical_messages
+
+    def test_compensating_flatten_rejected_re_arms_guard(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        strategy = _build_strategy()
+        strategy._instrument_id = InstrumentId.from_str("BTCUSDT-PERP.BINANCE")
+        comp_cid = "COMPENSATING-FLATTEN-2"
+        strategy._native_compensating_close_ids = {comp_cid}
+        strategy._native_overfill_flatten_in_flight = True
+        strategy._pending_native_exit = None
+        monkeypatch.setattr(strategy_mod, "logger", _FakeLogger())
+
+        strategy.on_order_rejected(_CidRejectedEvent(comp_cid))
+
+        assert strategy._native_overfill_flatten_in_flight is False
+        assert comp_cid not in strategy._native_compensating_close_ids
+
+    def test_subsequent_overfill_flattens_after_rejection_re_arm(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """After the flag is re-armed, a LATER overfill must submit a fresh
+        compensating flatten (FAIL-before: latched flag → guard no-ops)."""
+        strategy = _build_strategy()
+        strategy._instrument_id = InstrumentId.from_str("BTCUSDT-PERP.BINANCE")
+        strategy._native_bracket_exits = True
+        first_cid = "COMPENSATING-FLATTEN-3"
+        strategy._native_compensating_close_ids = {first_cid}
+        strategy._native_overfill_flatten_in_flight = True
+        strategy._pending_native_exit = None
+        monkeypatch.setattr(strategy_mod, "logger", _FakeLogger())
+
+        # First flatten is denied → guard re-armed.
+        strategy.on_order_denied(_CidRejectedEvent(first_cid))
+        assert strategy._native_overfill_flatten_in_flight is False
+
+        # Now a SL overfill leaves a naked reverse (net < 0 after a SELL exit).
+        class _Order:
+            def __init__(self, cid: str) -> None:
+                self.client_order_id = cid
+
+        factory = _FakeOrderFactory()
+
+        def _market(**kwargs):
+            order = _Order("COMPENSATING-FLATTEN-4")
+            factory.orders.append(kwargs)
+            return order
+
+        factory.market = _market  # type: ignore[assignment]
+        monkeypatch.setattr(
+            YAMLSignalStrategy, "order_factory", property(lambda self: factory), raising=False
+        )
+        submitted: list = []
+        monkeypatch.setattr(
+            YAMLSignalStrategy, "submit_order", lambda self, order: submitted.append(order), raising=True
+        )
+        strategy.portfolio_obj = _FakePortfolio(-0.005)
+        monkeypatch.setattr(
+            YAMLSignalStrategy, "portfolio", property(lambda self: self.portfolio_obj), raising=False
+        )
+
+        from nautilus_trader.model.enums import OrderSide
+
+        strategy._guard_bracket_overfill_flip({"order_side": OrderSide.SELL.value})
+
+        # Guard was re-armed → it submitted a new flatten (would be 0 if latched).
+        assert len(submitted) == 1, "re-armed guard must submit a fresh flatten"
+        assert strategy._native_overfill_flatten_in_flight is True
+
+
 class TestNativeExitConfirmations:
     def test_confirmed_partial_position_changed_updates_logical_position_and_clears_pending(self) -> None:
         strategy = _build_strategy()

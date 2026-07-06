@@ -206,9 +206,14 @@ class ActorPlan:
         justify keeping it out of `is_promotable` until validated the same
         way as any other SCREENING-tier actor (fresh Replay Nautilus).
         """
+        # `DEPTH_ACTORS` is a frozenset; its iteration order for str elements
+        # depends on PYTHONHASHSEED (randomized per-process). Iterate a
+        # sorted() view so the resulting dict's key insertion order — and
+        # therefore its JSON serialization in `to_metadata()` (metrics.json)
+        # — is bit-identical across processes/runs (determinism rule).
         tiers: dict[str, str] = {
             actor: DEPTH_ACTOR_TRUST_TIER
-            for actor in DEPTH_ACTORS
+            for actor in sorted(DEPTH_ACTORS)
             if actor in self.actors
         }
         if "ChangepointActor" in self.actors:

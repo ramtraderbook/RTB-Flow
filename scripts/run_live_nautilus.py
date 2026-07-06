@@ -1832,22 +1832,27 @@ def main() -> None:
     _load_dotenv(PROJECT_ROOT)
     args = parse_args()
 
-    # ── Guard for paper non-testnet-exec path (jd-fix per spec 'MUST' + design "no hidden TradeSimulator for paper")
-    # Only the paper lane (not --testnet-exec) is guarded. testnet-exec lane untouched.
-    # If user passes --execution-mode compat_fixed_slippage for paper: hard error + sys.exit(1).
-    # This enforces that paper always uses nautilus_trade_fill (Sandbox path) identical to backtest validation.
-    if not getattr(args, "testnet_exec", False):
-        exec_mode = getattr(args, "execution_mode", "nautilus_trade_fill")
-        if exec_mode != "nautilus_trade_fill":
-            print(
-                "ERROR: --execution-mode compat_fixed_slippage is not permitted for the paper (non --testnet-exec) path.\n"
-                "Paper MUST use native nautilus_trade_fill (SandboxExecutionClient + SimulatedExchange events)\n"
-                "to preserve bit-for-bit fidelity with the backtest nautilus_trade_fill path.\n"
-                "TradeSimulator (compat_fixed_slippage) is the legacy compat bridge for backtest regression ONLY.\n"
-                "Omit --execution-mode or use --execution-mode nautilus_trade_fill (the default).",
-                file=sys.stderr,
-            )
-            sys.exit(1)
+    # ── Guard for ALL live execution lanes (paper, --testnet-exec, --real/--mainnet-exec)
+    # (jd-fix per spec 'MUST' + design "no hidden TradeSimulator for paper", broadened:
+    # compat_fixed_slippage previously bypassed this guard for --testnet-exec, letting a
+    # run that looks like "testnet execution" actually route to TradeSimulator instead
+    # of the native testnet path — contaminating promotion/validation).
+    # If user passes --execution-mode compat_fixed_slippage for ANY live lane: hard error + sys.exit(1).
+    # Every invocation of this script is a live lane (paper by default, --testnet-exec, or
+    # --real/--mainnet-exec) — the guard applies unconditionally, not just to the paper lane.
+    exec_mode = getattr(args, "execution_mode", "nautilus_trade_fill")
+    if exec_mode != "nautilus_trade_fill":
+        print(
+            "ERROR: --execution-mode compat_fixed_slippage is not permitted for any live lane\n"
+            "(paper, --testnet-exec, or --real/--mainnet-exec).\n"
+            "Every live lane MUST use native nautilus_trade_fill (SandboxExecutionClient/native "
+            "execution client + SimulatedExchange/live events)\n"
+            "to preserve bit-for-bit fidelity with the backtest nautilus_trade_fill path.\n"
+            "TradeSimulator (compat_fixed_slippage) is the legacy compat bridge for backtest regression ONLY.\n"
+            "Omit --execution-mode or use --execution-mode nautilus_trade_fill (the default).",
+            file=sys.stderr,
+        )
+        sys.exit(1)
 
     # --testnet-exec implies --testnet (ADR-3)
     if getattr(args, "testnet_exec", False):

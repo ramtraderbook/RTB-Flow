@@ -55,9 +55,22 @@ class BacktestMetrics:
         # win_rate, avg_loss, sharpe, sortino and total_fees. total_pnl is
         # equity-based and is unaffected either way. Bounded to <=1 row/backtest
         # (the last open position at end-of-data) but can flip a borderline finalist.
+        #
+        # HARDENING: the ORIGINAL filter relied SOLELY on pnl_net being None,
+        # which today always coincides with the synthetic close but is an
+        # incidental, not intentional, signal — a future exit leg could
+        # legitimately write pnl_net=None for an unrelated reason and would
+        # then be silently (and correctly, per the fallback below) dropped
+        # with no explicit record of WHY. The explicit
+        # exit_source="native_end_of_data_synthetic" marker is now the
+        # PRIMARY signal (self-documenting intent); pnl_net is None remains a
+        # defensive fallback so any row with no real PnL — marked or not —
+        # never gets scored as a phantom $0 trade.
+        _EOD_SYNTHETIC_MARKER = "native_end_of_data_synthetic"
         scored = [
             t for t in trades
-            if t.get("pnl_net", t.get("realized_pnl")) is not None
+            if t.get("exit_source") != _EOD_SYNTHETIC_MARKER
+            and t.get("pnl_net", t.get("realized_pnl")) is not None
         ]
         proxies = [BacktestMetrics.event_ledger_trade_proxy(t) for t in scored]
         metrics = BacktestMetrics.calculate(proxies, initial_capital, equity_curve)
@@ -179,13 +192,42 @@ class BacktestMetrics:
 
         # Estancamiento — máximo de días sin un nuevo máximo de equity
         # Se mide desde el primer trade que cae del pico hasta el trade que hace nuevo máximo
+        #
+        # UNIT NOTE (fix r3): calculate() is SHARED across lanes that feed
+        # DIFFERENT timestamp units:
+        #   - Native path (YAMLSignalStrategy._record_native_equity_snapshot)
+        #     writes Nautilus ts_event in NANOSECONDS (~1.7e18 today).
+        #   - Compat/Cribado path (TradeSimulator.equity_curve) writes
+        #     MILLISECONDS (~1.7e12 today; see simulator.py "timestamp ms").
+        # A fixed ns divisor zeroed the ms lanes (÷1e6 under-report → ~0.0),
+        # a fixed ms divisor blew up the ns lane by 1e6. Sniff the unit per
+        # timestamp instead. Threshold rationale:
+        #   - real ms epochs are ~1.7e12 today and stay < 1e13 until ~year 2287
+        #     (grow ~3.15e10/yr), so real ms curves classify as ms;
+        #   - real ns epochs are ~1.7e18 today and are always >> 1e17, so real
+        #     ns curves classify as ns;
+        #   - synthetic ns fixtures anchored near t=0 (e.g. the existing
+        #     stagnation unit test, min nonzero = 1 day = 8.64e13 ns) also stay
+        #     above 1e13, so they classify as ns.
+        # 1e13 therefore cleanly separates every ms and ns curve we feed. Deltas
+        # and starts use the same per-point divisor so mixed-unit curves never
+        # occur in practice.
+        _NS_PER_DAY = 86_400_000_000_000
+        _MS_PER_DAY = 86_400_000
+        _NS_THRESHOLD = 1e13
+
+        def _per_day(ts: float) -> float:
+            return _NS_PER_DAY if ts > _NS_THRESHOLD else _MS_PER_DAY
+
         max_stagnation_days = 0.0
         stagnation_start_ts = None
         for point in equity_curve:
             if point["drawdown_pct"] < 0:
                 if stagnation_start_ts is None:
                     stagnation_start_ts = point["timestamp"]
-                duration_days = (point["timestamp"] - stagnation_start_ts) / 86_400_000
+                duration_days = (
+                    point["timestamp"] - stagnation_start_ts
+                ) / _per_day(point["timestamp"])
                 if duration_days > max_stagnation_days:
                     max_stagnation_days = duration_days
             else:
