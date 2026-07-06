@@ -176,3 +176,13 @@ class WfoReport:
     # WARNING cuando esto es True (un fold incomputable no es un pass
     # limpio) — este flag lo hace auditable ademas de la degradacion.
     dsr_incomplete: bool = False
+    # GROUP F (judgment-day round 3): True when AT LEAST one fold's IS
+    # decay-metric value is <= 0 — a fold whose IS PnL/decay-metric is
+    # zero or negative cannot honestly contribute a decay ratio (the old
+    # code silently defaulted `decay_pct=0.0` for that fold, a
+    # neutral-to-favorable value that biased `median_decay_pct` toward
+    # PASS). Such folds are EXCLUDED from `median_decay_pct` — see
+    # report.py::build_report. `build_report` degrades a PASS to WARNING
+    # when this is True (mirrors `dsr_incomplete`'s pattern): a run with a
+    # degenerate-IS fold is not a clean PASS.
+    decay_incomplete: bool = False

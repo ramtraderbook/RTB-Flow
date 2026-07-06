@@ -56,16 +56,38 @@ def build_report(
         afectado por DSR.
     """
     recomputed: list[FoldResult] = []
+    # GROUP F (judgment-day round 3): a fold whose IS decay-metric is <= 0
+    # cannot honestly contribute a decay ratio — `(oos_v - is_v) / abs(is_v)`
+    # against a losing/zero IS baseline can produce a POSITIVE or
+    # neutral-looking decay (e.g. a losing IS that lost slightly less OOS
+    # yields a "good" decay), silently biasing `median_decay_pct` toward
+    # PASS. Such folds are tracked separately (never included in the
+    # median) and surfaced via `decay_incomplete`.
+    degenerate_is_fold_count = 0
     for fold in fold_results:
         is_v = float(getattr(fold.is_metrics, decay_metric))
         oos_v = float(getattr(fold.oos_metrics, decay_metric))
         decay_pct = (oos_v - is_v) / abs(is_v) if is_v != 0 else 0.0
         recomputed.append(replace(fold, decay_pct=float(decay_pct)))
+        if is_v <= 0:
+            degenerate_is_fold_count += 1
+
+    decay_incomplete = degenerate_is_fold_count > 0
 
     oos_profitable_count = sum(
         1 for f in recomputed if float(getattr(f.oos_metrics, decay_metric)) > 0
     )
-    median_decay_pct = float(statistics.median(f.decay_pct for f in recomputed))
+    scoreable_decays = [
+        f.decay_pct for f in recomputed if float(getattr(f.is_metrics, decay_metric)) > 0
+    ]
+    if scoreable_decays:
+        median_decay_pct = float(statistics.median(scoreable_decays))
+    else:
+        # No fold has a positive IS decay-metric — nothing scoreable at
+        # all. Honest fallback (matches the historical degenerate
+        # default); `decay_incomplete` is already True in this case so the
+        # PASS-downgrade below still applies if it would otherwise PASS.
+        median_decay_pct = 0.0
 
     if oos_profitable_count >= 2 and median_decay_pct > -0.40:
         verdict = "PASS"
@@ -107,6 +129,12 @@ def build_report(
     if dsr_incomplete and verdict == "PASS":
         verdict = "WARNING"
 
+    # GROUP F (judgment-day round 3): mirrors the dsr_incomplete pattern
+    # above — a degenerate-IS fold makes the decay picture incomplete, so a
+    # verdict that would otherwise be PASS is not a clean PASS.
+    if decay_incomplete and verdict == "PASS":
+        verdict = "WARNING"
+
     return WfoReport(
         schema_version=SCHEMA_VERSION,
         generated_at=datetime.datetime.now(datetime.timezone.utc).isoformat(),
@@ -119,4 +147,5 @@ def build_report(
         verdict=verdict,
         dsr=dsr,
         dsr_incomplete=dsr_incomplete,
+        decay_incomplete=decay_incomplete,
     )

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import statistics
 
 import pytest
 
@@ -295,13 +296,61 @@ def test_dsr_incomplete_false_when_all_folds_have_dsr():
 
 
 def test_verdict_boundary_median_decay_exactly_minus_060_is_not_warning():
-    # median_decay_pct == -0.60 exactly (not > -0.60) -> strict inequality,
-    # so with oos_profitable_count == 1 this must NOT be WARNING -> FAIL.
-    # fold0: is negative (a losing IS), oos also negative but decay > -0.6.
-    # fold1: not profitable, strongly negative decay (sandwiches from below).
-    # fold2: profitable (oos>0), decay == -0.6 exactly (the median itself).
+    # GROUP F (judgment-day round 3): fold0's IS is negative (a losing IS,
+    # is_v=-2.0 <= 0), so under the fix it is now EXCLUDED from
+    # median_decay_pct (non-scoreable, flagged via decay_incomplete) instead
+    # of contributing a decay=0.5 computed against a losing IS baseline —
+    # the exact dishonest-bias pattern GROUP F closes. The median is now
+    # computed only from fold1/fold2 (both is_v>0): median([-6.0, -0.6]) =
+    # -3.3 (mean of 2). oos_profitable_count is unaffected by IS sign.
     folds = [_fold(0, -2.0, -1.0), _fold(1, 1.0, -5.0), _fold(2, 10.0, 4.0)]
     report = build_report(folds, identity=_identity())
-    assert report.median_decay_pct == pytest.approx(-0.60)
+    assert report.median_decay_pct == pytest.approx(-3.3)
     assert report.oos_profitable_count == 1
+    assert report.decay_incomplete is True
     assert report.verdict == "FAIL"
+
+
+# ── GROUP F (judgment-day round 3) — decay_pct honesty for degenerate IS ────
+
+
+def test_degenerate_is_fold_excluded_from_median_and_flagged():
+    """A fold whose IS decay-metric is <= 0 must be EXCLUDED from
+    median_decay_pct (not silently contribute a decay computed against a
+    non-positive baseline) AND flagged via decay_incomplete."""
+    fold_healthy = _fold(0, is_pnl=2.0, oos_pnl=1.5)  # decay = -0.25
+    fold_degenerate = _fold(1, is_pnl=-5.0, oos_pnl=-1.0)  # is_v <= 0
+
+    report = build_report([fold_healthy, fold_degenerate], identity=_identity(k_folds=2))
+
+    assert report.decay_incomplete is True
+    # Only the healthy fold's decay contributes to the median.
+    assert report.median_decay_pct == pytest.approx(fold_healthy.decay_pct)
+    assert report.median_decay_pct != pytest.approx(
+        statistics.median([fold_healthy.decay_pct, fold_degenerate.decay_pct])
+    )
+
+
+def test_decay_incomplete_false_when_all_is_positive():
+    folds = [_fold(0, 2.0, 1.5), _fold(1, 2.0, 1.6)]
+    report = build_report(folds, identity=_identity(k_folds=2))
+    assert report.decay_incomplete is False
+
+
+def test_degenerate_is_fold_cannot_manufacture_silent_pass():
+    """Two healthy folds independently satisfy PASS conditions
+    (oos_profitable_count>=2, median_decay>-0.40 among the healthy folds),
+    but a THIRD fold has a degenerate (non-positive) IS. Per GROUP F, a
+    verdict that would otherwise be PASS must be downgraded to WARNING —
+    an incomplete decay picture (like an incomplete DSR picture, see
+    dsr_incomplete) is not a clean PASS."""
+    fold_a = _fold(0, is_pnl=2.0, oos_pnl=2.5)  # decay=0.25, profitable
+    fold_b = _fold(1, is_pnl=2.0, oos_pnl=1.8)  # decay=-0.10, profitable
+    fold_degenerate = _fold(2, is_pnl=-5.0, oos_pnl=-1.0)  # is_v <= 0, not profitable
+
+    report = build_report([fold_a, fold_b, fold_degenerate], identity=_identity(k_folds=3))
+
+    assert report.oos_profitable_count == 2
+    assert report.median_decay_pct > -0.40
+    assert report.decay_incomplete is True
+    assert report.verdict == "WARNING"
