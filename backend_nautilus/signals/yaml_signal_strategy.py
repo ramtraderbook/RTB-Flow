@@ -1338,19 +1338,55 @@ class YAMLSignalStrategy(Strategy):
                 new_qty, exc,
             )
 
-    def _cancel_bracket_orders(self) -> None:
+    def _bracket_leg_order_is_closed(self, client_order_id: Any) -> bool:
+        """True only when the given bracket leg's order is fully filled (``is_closed``).
+
+        BUG 1 gate: a terminal leg (SL/TP2, close_pct=100) that is only PARTIALLY
+        filled on its first slice must NOT trigger an immediate sibling-cancel — the
+        position is still open and cancelling the SL would strand the remainder with
+        no stop. Returns False when the order is still working, missing, or the cache
+        is unavailable (kernel-less unit harness) — the conservative choice that
+        keeps the SL active until ``on_position_closed`` confirms a flat position.
+        Wraps the id in ``ClientOrderId`` (Cython cache lookup rejects a bare str)."""
+        if client_order_id is None:
+            return False
+        cache = getattr(self, "cache", None)
+        if cache is None:
+            return False
+        try:
+            order = cache.order(ClientOrderId(str(client_order_id)))
+        except Exception:
+            return False
+        if order is None:
+            return False
+        try:
+            return bool(order.is_closed)
+        except Exception:
+            return False
+
+    def _cancel_bracket_orders(self, exclude_cid: Any = None) -> None:
         """Cancel any still-working native protective orders (SL/TP1/TP2). Called on
         full position close (`on_position_closed`) and before a condition exit's
         market close — the protective orders are reduce_only (cannot open a reverse)
         but must be cancelled so they don't reduce the NEXT position. Safe (entries
         are 5m-bar-gated, so the async cancel always lands first). Idempotent;
-        failures logged, never raised."""
+        failures logged, never raised.
+
+        BUG 2: ``exclude_cid`` (the client_order_id of the leg currently filling) is
+        NEVER cancelled. Cancelling a leg's own in-flight remainder mid multi-slice
+        fill can truncate the fill once a ``LatencyModel`` (``--cancel-latency-ms``)
+        lets the cancel win the race against the fill. The filling leg finalizes on
+        its own and closes the position; its id is cleared below regardless."""
+        _exclude = str(exclude_cid) if exclude_cid is not None else None
         for cid in (
             getattr(self, "_bracket_sl_id", None),
             getattr(self, "_bracket_tp1_id", None),
             getattr(self, "_bracket_tp2_id", None),
         ):
             if cid is None:
+                continue
+            if _exclude is not None and str(cid) == _exclude:
+                # BUG 2: never cancel the leg that is currently filling.
                 continue
             try:
                 order = self.cache.order(cid)
@@ -1731,11 +1767,28 @@ class YAMLSignalStrategy(Strategy):
                             "exit_price": _bracket_intended,
                             "intended_time": fill.get("ts_event"),
                         }
-                        # Full-close legs (SL/TP2): cancel siblings immediately so
-                        # leftover reduce_only orders cannot race async
+                        # Full-close legs (SL/TP2): cancel the OTHER protective
+                        # orders so a leftover reduce_only cannot race async
                         # on_position_closed (non-OCO path; reduce_only is backup).
-                        if _bracket_close_pct >= 100.0:
-                            self._cancel_bracket_orders()
+                        #
+                        # BUG 1 (CRITICAL fidelity fix): only cancel once THIS
+                        # terminal leg's order is fully filled (is_closed) — i.e. the
+                        # position is actually being flattened. On a PARTIAL first
+                        # slice (a thin production-sized quote grazes the level and
+                        # price then RETREATS) the position is still open; cancelling
+                        # the SL here would leave the surviving remainder with NO stop
+                        # and NO TP, riding to max_hold/context/EOD at an arbitrary
+                        # price the real system (SL intact) would never take. When the
+                        # first slice is partial we defer: the SL stays ACTIVE (and is
+                        # resized to the remainder by _record_native_partial_close on
+                        # each PositionChanged), and on_position_closed performs the
+                        # sibling-cancel once the position is confirmed flat.
+                        #
+                        # BUG 2: never cancel the leg currently filling — exclude its
+                        # own client_order_id so a multi-slice fill of THIS leg is not
+                        # truncated under a LatencyModel.
+                        if _bracket_close_pct >= 100.0 and self._bracket_leg_order_is_closed(_cid):
+                            self._cancel_bracket_orders(exclude_cid=_cid)
             # Exit fill for the currently open native trade. PositionClosed sets
             # final status/PnL; keep fill details here for fee reconciliation.
             self._native_open_trade.update(
