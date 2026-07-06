@@ -335,6 +335,32 @@ def test_non_numeric_pnl_net_raises_robustness_input_error(tmp_path):
         load_run(str(tmp_path))
 
 
+def test_nan_pnl_net_raises_robustness_input_error(tmp_path):
+    """judgment-day round 3 re-judge (FIX 2): `float('nan')` IS a `float`
+    instance, so the isinstance-only check let a NaN pnl_net slip through
+    and silently NaN-poison the bootstrap/permutation CIs downstream."""
+    _write_run_with_trade(tmp_path, {"pnl_net": float("nan")})
+
+    with pytest.raises(RobustnessInputError, match="pnl_net"):
+        load_run(str(tmp_path))
+
+
+def test_infinite_pnl_net_raises_robustness_input_error(tmp_path):
+    _write_run_with_trade(tmp_path, {"pnl_net": float("inf")})
+
+    with pytest.raises(RobustnessInputError, match="pnl_net"):
+        load_run(str(tmp_path))
+
+
+def test_zero_pnl_net_is_accepted(tmp_path):
+    """A finite pnl_net of exactly 0 must still pass the guard."""
+    _write_run_with_trade(tmp_path, {"pnl_net": 0.0})
+
+    inputs = load_run(str(tmp_path))
+
+    assert inputs.trades[0].pnl_net == 0.0
+
+
 def test_missing_entry_time_raises_robustness_input_error(tmp_path):
     _write_run_with_trade(tmp_path, {"entry_time": None})
 

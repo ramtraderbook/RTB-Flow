@@ -9,6 +9,7 @@ puro I/O + parseo tolerante.
 from __future__ import annotations
 
 import json
+import math
 import os
 
 from backend_nautilus.analysis.contracts import (
@@ -76,10 +77,19 @@ def _parse_trade(raw: dict) -> Trade:
     # loader boundary instead.
     trade_id = kwargs.get("id")
     pnl_net = kwargs.get("pnl_net")
-    if pnl_net is None or isinstance(pnl_net, bool) or not isinstance(pnl_net, (int, float)):
+    # judgment-day round 3 re-judge (FIX 2): `float('nan')` IS a `float`
+    # instance, so the isinstance-only check above let a NaN pnl_net slip
+    # through and silently NaN-poison the bootstrap/permutation CIs
+    # downstream. Reject non-finite values (NaN/Infinity) too.
+    if (
+        pnl_net is None
+        or isinstance(pnl_net, bool)
+        or not isinstance(pnl_net, (int, float))
+        or not math.isfinite(float(pnl_net))
+    ):
         raise RobustnessInputError(
             f"'{_TRADES_FILE}' malformado: trade id={trade_id!r} tiene pnl_net={pnl_net!r} "
-            "(esperado: numero) — no se puede computar returns/permutaciones con un pnl_net invalido."
+            "(esperado: numero finito) — no se puede computar returns/permutaciones con un pnl_net invalido."
         )
     entry_time = kwargs.get("entry_time")
     if entry_time is None:
