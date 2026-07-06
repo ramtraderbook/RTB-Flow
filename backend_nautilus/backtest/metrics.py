@@ -179,13 +179,23 @@ class BacktestMetrics:
 
         # Estancamiento — máximo de días sin un nuevo máximo de equity
         # Se mide desde el primer trade que cae del pico hasta el trade que hace nuevo máximo
+        #
+        # UNIT NOTE (fix): equity_curve["timestamp"] is a Nautilus-native
+        # ts_event, recorded in NANOSECONDS (see
+        # YAMLSignalStrategy._record_native_equity_snapshot, which stores
+        # position["ts_event"] verbatim — confirmed empirically against
+        # native_trades_for_metrics, which divides entry/exit ts deltas by
+        # 1_000_000_000 to get seconds). Dividing by 86_400_000 (ms-per-day)
+        # under-divided by 1e6, producing values like 1,607,787 "days" for a
+        # real 2-day stagnation. Must divide by ns-per-day.
+        _NS_PER_DAY = 86_400_000_000_000
         max_stagnation_days = 0.0
         stagnation_start_ts = None
         for point in equity_curve:
             if point["drawdown_pct"] < 0:
                 if stagnation_start_ts is None:
                     stagnation_start_ts = point["timestamp"]
-                duration_days = (point["timestamp"] - stagnation_start_ts) / 86_400_000
+                duration_days = (point["timestamp"] - stagnation_start_ts) / _NS_PER_DAY
                 if duration_days > max_stagnation_days:
                     max_stagnation_days = duration_days
             else:
