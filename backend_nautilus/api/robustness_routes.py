@@ -142,6 +142,17 @@ def _prune_jobs() -> None:
     excess = len(_JOBS) - _JOBS_MAX_KEEP
     for j in terminal[:excess]:
         _JOBS.pop(j.job_id, None)
+        # GROUP H1 (judgment-day round 3): evicting a job from the in-memory
+        # dict used to leave its `robustness_<job_id>.json`/`.log` files on
+        # disk forever (orphaned, never cleaned up). Delete them too —
+        # best-effort, a missing/locked file must not crash pruning.
+        for path in (j.output_path, j.log_path):
+            if path is None:
+                continue
+            try:
+                Path(path).unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 # ── Endpoints ────────────────────────────────────────────────────────────────
