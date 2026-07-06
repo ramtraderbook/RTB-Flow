@@ -181,10 +181,13 @@ def optimize_fold(
         trial.set_user_attr("source_dir", seg.source_dir)
         return fitness
 
-    # Sin `catch=`: cualquier excepcion que no sea TrialPruned aborta
-    # `study.optimize` completo (comportamiento requerido — un WfoError de
-    # fidelidad DEBE abortar el run entero, nunca demotarse a trial podado).
-    study.optimize(objective, n_trials=n_trials)
+    # GROUP I1 (judgment-day round 3): `catch=()` explicito (en vez de
+    # confiar en el default actual de Optuna) — cualquier excepcion que no
+    # sea TrialPruned aborta `study.optimize` completo (comportamiento
+    # requerido — un WfoError de fidelidad DEBE abortar el run entero,
+    # nunca demotarse a trial podado). Un futuro cambio del default de
+    # Optuna no puede silenciosamente tragarse ese invariante.
+    study.optimize(objective, n_trials=n_trials, catch=())
 
     n_completed = sum(1 for t in study.trials if t.state == optuna.trial.TrialState.COMPLETE)
 

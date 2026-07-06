@@ -691,3 +691,46 @@ def test_trial_out_dir_fresh_create_still_works_with_exist_ok(tmp_path, monkeypa
 
     assert result.n_completed_trials == 1
     assert os.path.isdir(os.path.join(out_root, "fold_0_trial_0_is"))
+
+
+def test_study_optimize_called_with_explicit_catch_empty_tuple(tmp_path, monkeypatch):
+    """GROUP I1 (judgment-day round 3): `study.optimize(...)` relies on
+    Optuna's CURRENT default of `catch=()` (no exception type is demoted to
+    a pruned trial) — this invariant is load-bearing (see this module's
+    docstring: a fidelity WfoError must abort the whole run, never become a
+    pruned trial) but was never pinned explicitly. A future Optuna version
+    changing its default could silently swallow a WfoError. Pass
+    `catch=()` explicitly so the invariant can never silently drift."""
+
+    def fake_run(argv, capture_output, text, timeout, encoding=None, errors=None):
+        _write_synthetic_for_argv(argv)
+        return subprocess.CompletedProcess(argv, returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr("backend_nautilus.analysis.wfo.fold_runner.subprocess.run", fake_run)
+
+    captured_kwargs = {}
+    real_optimize = optuna.study.Study.optimize
+
+    def spy_optimize(self, func, n_trials=None, **kwargs):
+        captured_kwargs.update(kwargs)
+        return real_optimize(self, func, n_trials=n_trials, **kwargs)
+
+    monkeypatch.setattr(optuna.study.Study, "optimize", spy_optimize)
+
+    spec = _fold_spec()
+    optimize_fold(
+        spec,
+        base_dict=_base_dict(),
+        strategy=_STRATEGY,
+        space=_space(),
+        n_trials=1,
+        fitness_metric="sharpe_ratio",
+        min_trades=1,
+        seed=42,
+        out_root=str(tmp_path / "out"),
+        tmp_root=str(tmp_path / "tmp"),
+        **_replay_kwargs(),
+    )
+
+    assert "catch" in captured_kwargs
+    assert captured_kwargs["catch"] == ()

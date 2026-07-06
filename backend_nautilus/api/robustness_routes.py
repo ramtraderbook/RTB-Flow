@@ -133,6 +133,14 @@ class _RobustnessJob:
 
 _JOBS: dict[str, _RobustnessJob] = {}
 
+# GROUP I2 (judgment-day round 3): `asyncio.create_task(...)` returns a Task
+# whose ONLY strong reference used to be the local variable of the
+# fire-and-forget call site — the event loop only holds a weak reference,
+# so the task can be garbage-collected mid-flight (a documented asyncio
+# pitfall). Keep every in-flight watcher task referenced here until it
+# completes (discarded via its own done-callback).
+_BACKGROUND_TASKS: set[asyncio.Task] = set()
+
 
 def _prune_jobs() -> None:
     if len(_JOBS) <= _JOBS_MAX_KEEP:
@@ -315,7 +323,11 @@ async def run_robustness(body: RunBody) -> dict:
             except Exception:
                 pass
 
-    asyncio.create_task(_watch(), name=f"robustness-watch-{job_id}")
+    # GROUP I2 (judgment-day round 3): hold a strong reference until done —
+    # see `_BACKGROUND_TASKS` module-level comment.
+    watch_task = asyncio.create_task(_watch(), name=f"robustness-watch-{job_id}")
+    _BACKGROUND_TASKS.add(watch_task)
+    watch_task.add_done_callback(_BACKGROUND_TASKS.discard)
 
     logger.info(
         "Robustness job %s started: source_dir=%s n_trials=%s pid=%s",
