@@ -583,14 +583,22 @@ class PeriodBoundaryTracker:
         list of TFs whose period just closed (boundary crossed by this
         trade's timestamp).
 
-        Matches `catalog_helpers.bars_from_df`'s offline aggregation exactly:
-        open=first, high=max, low=min, close=last, volume=sum — same period
-        bucketing `(ts_ms // dur_ms) * dur_ms`. On a boundary crossing, the
-        just-closed period's accumulator is snapshotted into
-        `self._closed_accum[tf]` for `emit_bars()`, then the accumulator is
-        RESET and re-seeded with the CURRENT (boundary) trade — i.e. the
-        boundary trade opens the new period, it is never folded into the
-        closed one.
+        Combined with the terminal flush (`flush_open_bars()`, called once
+        by `run_replay_loop` after the last trade of the replay), this
+        matches `catalog_helpers.bars_from_df`'s offline aggregation
+        exactly: open=first, high=max, low=min, close=last, volume=sum —
+        same period bucketing `(ts_ms // dur_ms) * dur_ms`. `feed()` ALONE
+        only closes a period when a SUBSEQUENT trade crosses the boundary —
+        it never materializes the final in-progress period at end-of-replay
+        on its own (there is no subsequent trade left to cross that
+        boundary). That terminal period is what `flush_open_bars()` covers;
+        without calling it, compat replay silently drops the last partial
+        bar that `bars_from_df`'s groupby DOES produce — one bar short at
+        EOD. On a (non-terminal) boundary crossing, the just-closed
+        period's accumulator is snapshotted into `self._closed_accum[tf]`
+        for `emit_bars()`, then the accumulator is RESET and re-seeded with
+        the CURRENT (boundary) trade — i.e. the boundary trade opens the
+        new period, it is never folded into the closed one.
 
         Multi-period gaps: only ONE boundary close fires per `feed()` call
         even if `new_period` jumps ahead by more than one TF duration (e.g. a
@@ -690,6 +698,81 @@ class PeriodBoundaryTracker:
                     actor.on_bar(bar)
                 except Exception as exc:
                     logger.debug("on_bar(%s, %s) error: %s", actor.__class__.__name__, tf, exc)
+
+    def flush_open_bars(self) -> None:
+        """Emit a terminal bar for every TF with a still-open (never
+        boundary-closed) period accumulator — call exactly ONCE, after the
+        last trade of the (whole) replay has been fed.
+
+        `feed()` only closes/emits a period when a SUBSEQUENT trade crosses
+        its boundary. At end-of-replay the final in-progress period has no
+        subsequent trade to trigger that close, so without this method
+        compat would silently drop it — one bar short of what
+        `bars_from_df`'s offline groupby produces for the same data (it
+        DOES materialize a trailing partial period as long as at least one
+        trade fell inside it).
+
+        Unlike `emit_bars()` (which is only ever invoked with
+        `self._period_start[tf]` ALREADY advanced past the just-closed
+        period by `feed()`), the still-open period here was NEVER closed by
+        a boundary crossing — `self._period_start[tf]` still holds the
+        OPEN period's OWN start. The correct ts_event for this terminal bar
+        is therefore `open_period_start + dur_ms` (matching
+        `bars_from_df`'s `period_start + dur_ms` convention), NOT
+        `self._period_start[tf]` taken as-is the way `emit_bars()` does.
+
+        Iterates TFs in the fixed `_ALL_TFS` order for determinism. Only
+        flushes TFs with an actual open accumulator (>= 1 trade landed in
+        the period) — a period with zero trades never gets an emitted bar
+        in either lane (sparse, matching `bars_from_df`'s groupby, which
+        also has no row for an empty period).
+        """
+        from nautilus_trader.model.data import Bar, BarSpecification, BarType
+        from nautilus_trader.model.enums import BarAggregation, PriceType
+        from nautilus_trader.model.objects import Price, Quantity
+
+        _spec_map = {
+            "5m":  (5,  BarAggregation.MINUTE),
+            "15m": (15, BarAggregation.MINUTE),
+            "1h":  (1,  BarAggregation.HOUR),
+            "4h":  (4,  BarAggregation.HOUR),
+            "1D":  (1,  BarAggregation.DAY),
+        }
+
+        for tf in _ALL_TFS:
+            acc = self._accum.get(tf)
+            if acc is None:
+                continue  # no trades in this TF's open period — nothing to flush
+
+            dur_ms = _TF_MS[tf]
+            open_period_start = self._period_start[tf]
+            bar_ts_ns = (open_period_start + dur_ms) * 1_000_000
+
+            step, agg = _spec_map[tf]
+            spec = BarSpecification(step, agg, PriceType.LAST)
+            bar_type = BarType(self._instrument_id, spec)
+
+            o, h, l, c, v = acc["open"], acc["high"], acc["low"], acc["close"], acc["volume"]
+            bar = Bar(
+                bar_type=bar_type,
+                open=Price.from_str(f"{o:.2f}"),
+                high=Price.from_str(f"{h:.2f}"),
+                low=Price.from_str(f"{l:.2f}"),
+                close=Price.from_str(f"{c:.2f}"),
+                volume=Quantity.from_str(f"{v:.8f}"),
+                ts_event=bar_ts_ns,
+                ts_init=bar_ts_ns,
+            )
+            for actor in self._actors:
+                try:
+                    actor.on_bar(bar)
+                except Exception as exc:
+                    logger.debug("on_bar(%s, %s) error: %s", actor.__class__.__name__, tf, exc)
+
+            # Consumed — guards against a defensive double-call re-emitting
+            # the same terminal bar (this method is meant to run once, at
+            # true end-of-replay).
+            self._accum[tf] = None
 
 
 # ── Kernel stub factory ────────────────────────────────────────────────────────
@@ -1624,6 +1707,14 @@ def run_replay_loop(
 
     # Force-close any open position only at the end of the full replay.
     if finalize:
+        # Terminal-bar flush: emit the final in-progress period's bar for
+        # every TF that has one, matching `bars_from_df`'s offline groupby
+        # (see `PeriodBoundaryTracker.flush_open_bars()` docstring). Must
+        # run BEFORE `on_stop()` so the strategy sees the same final bar
+        # close (and any entry it triggers) that the native lane sees via
+        # `bars_from_df` + `BacktestEngine`, before positions are
+        # force-closed.
+        replay_state.boundary.flush_open_bars()
         strategy.on_stop()
 
     # Clear shared klines cache after replay completes.

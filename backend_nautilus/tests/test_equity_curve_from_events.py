@@ -26,7 +26,9 @@ def test_native_equity_curve_from_position_closed_has_no_none_values() -> None:
     assert snapshot["timestamp"] is not None
     assert snapshot["equity"] == 995.0
     assert snapshot["peak"] == 1_000.0
-    assert snapshot["drawdown_pct"] == 0.5
+    # Drawdown is stored NEGATIVE by convention (see metrics.py consuming it as
+    # < 0, and TradeSimulator._update_equity storing negative drawdowns).
+    assert snapshot["drawdown_pct"] == -0.5
     assert all(value is not None for value in snapshot.values())
 
 
