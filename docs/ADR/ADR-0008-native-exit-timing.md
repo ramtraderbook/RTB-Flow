@@ -1,5 +1,13 @@
 # ADR-0008 — Native Exit Timing: Empirical Probe Result and Decision
 
+> **Disambiguation — do NOT confuse with ADR-0009.** This ADR is the narrow, still-**BLOCKED** probe
+> about *when* to clear the in-memory `_current_position` flag after a native full exit (async
+> `on_position_closed` dispatch). It is NOT the shipped native bracket-exit feature. The **shipped**
+> decision — submitting SL/TP/TP1/TP2 as native reduce-only orders filled intrabar (backtest default,
+> `--legacy-bar-exits` escape hatch, live pinned to legacy) — lives in
+> `ADR-0009-native-intrabar-bracket-exits.md`. If any doc cites "ADR-0008" for the shipped brackets,
+> it means ADR-0009. Nothing below changes.
+
 **Status:** BLOCKED — design assumption disproved; implementation deferred pending redesign  
 **Date:** 2026-06-17  
 **Change:** nautilus-validation-honesty-and-cache-resilience (PR-3, WS-C)  

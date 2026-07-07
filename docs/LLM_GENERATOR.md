@@ -5,8 +5,8 @@ modo del `GeneratorEngine`, junto a `auto` (combinatorio) y `manual` (YAML direc
 
 > **Estado:** Implementado y activo (v2 — pipeline semántico con arquetipos, subprocess,
 > validación anti fire-rate/anti-overfitting y controles avanzados de exits).
-> Docs históricos / ADR: [`ADR/LLM_GENERATOR_V2_SEMANTIC.md`](ADR/LLM_GENERATOR_V2_SEMANTIC.md),
-> [`ADR/LLM_GENERATOR_REPAIR_PLAN.md`](ADR/LLM_GENERATOR_REPAIR_PLAN.md)
+> Docs históricos / ADR (archivados): [`archive/LLM_GENERATOR_V2_SEMANTIC.md`](archive/LLM_GENERATOR_V2_SEMANTIC.md),
+> [`archive/LLM_GENERATOR_REPAIR_PLAN.md`](archive/LLM_GENERATOR_REPAIR_PLAN.md)
 
 ---
 
@@ -652,8 +652,8 @@ docs/LLM_GENERATOR.md
 Documentos complementarios históricos — útiles para auditoría, NO para operación diaria:
 
 ```txt
-docs/ADR/LLM_GENERATOR_V2_SEMANTIC.md
-docs/ADR/LLM_GENERATOR_REPAIR_PLAN.md
+docs/archive/LLM_GENERATOR_V2_SEMANTIC.md
+docs/archive/LLM_GENERATOR_REPAIR_PLAN.md
 ```
 
 El frontend expone el modo LLM en `GeneratorPage`, tab **LLM**. Antes de lanzar un run desde UI,

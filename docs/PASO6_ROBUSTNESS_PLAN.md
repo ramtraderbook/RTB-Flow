@@ -1,7 +1,10 @@
 # Paso 6 — Análisis de Sensibilidad, Robustez y Walk-Forward
 
-> **Estado:** PLANIFICADO (sin implementar). Documento de handoff para que cualquier agente/sesión
-> ejecute el Paso 6 sin perder contexto. Fuente de verdad del plan. NO es código todavía.
+> **Estado:** IMPLEMENTADO y MERGEADO a master. Familia A (post-procesadores puros), Familia B
+> (WFO + Optuna) y Fase C (escenarios de estrés) están completas en `backend_nautilus/analysis/`.
+> Este documento se conserva como el plan/handoff original y fuente de verdad del diseño; las
+> secciones que abajo hablan en futuro ("se construye", "pendiente", "NO está instalado") describen
+> el estado ANTES del merge — la implementación ya las resolvió.
 >
 > **Regla madre del proyecto:** FIDELITY backtest ↔ live/paper/real es INVIOLABLE
 > (ver `CLAUDE.md` § Fidelity). Todo lo de este documento la respeta o marca explícitamente
@@ -72,8 +75,8 @@ Leen `trades.json` / `equity.json` de un backtest ya corrido. **Riesgo de fideli
 ### Familia B — exige replays Nautilus frescos (ÚNICO riesgo real: costo)
 No se puede usar Cribado (PnL prohibido). Cada fold / trial / escenario = un Replay Nautilus
 tick-by-tick fiel. **El costo explota:** WFO 6 folds × 30 trials Optuna = 180 replays fieles por
-estrategia. **Optuna NO está instalado** en ningún venv (verificado) → hay que instalarlo en
-`.venv-nautilus`.
+estrategia. **[IMPLEMENTADO]** Optuna ya está instalado en `.venv-nautilus` y la Familia B (WFO +
+optimizer TPE) está mergeada a master.
 
 | Técnica | Fuente |
 |---|---|
@@ -87,7 +90,8 @@ estrategia. **Optuna NO está instalado** en ningún venv (verificado) → hay q
 probaron). Por lo tanto la estadística de overfitting está **ACOPLADA al optimizador**: no hay
 DSR honesto de una estrategia de param fijo sin declarar cuántas variantes se tantearon. →
 Familia A da valor sola con MC/bootstrap/what-if, pero **DSR/PBO completos cierran recién cuando
-existe la Familia B**.
+existe la Familia B** — que ya está implementada y mergeada, así que el N de trials del optimizador
+alimenta el DSR/PBO honesto.
 
 ---
 
@@ -229,7 +233,7 @@ generados con el motor actual sí lo llevan automáticamente.
 
 ## 9. Plan de implementación por fases (con criterios medibles)
 
-### Fase 6A — Spike Familia A (RECOMENDADO arrancar acá)
+### Fase 6A — Spike Familia A ✅ IMPLEMENTADO (mergeado a master)
 Riesgo fidelidad cero, deps ya instaladas, sobre artefactos que ya existen hoy.
 1. `contracts.py` (dataclasses del report).
 2. `stats/montecarlo.py` + `stats/bootstrap.py` + `stats/whatif.py` sobre `trades.json`/`equity.json`.
@@ -243,7 +247,7 @@ Riesgo fidelidad cero, deps ya instaladas, sobre artefactos que ya existen hoy.
 un `report.json` válido con bloques `montecarlo` + `overfit_stats` + `whatif`, y la UI lo renderiza
 con veredicto preliminar. Tests verdes. Cero replays nuevos.
 
-### Fase 6B — WFO + Optuna (SDD formal recomendado; costo alto)
+### Fase 6B — WFO + Optuna ✅ IMPLEMENTADO (mergeado a master; Optuna instalado en `.venv-nautilus`)
 1. `pip install optuna` en `.venv-nautilus`; documentar en requirements.
 2. `wfo/purged_folds.py` (purge + embargo), `wfo/optimizer.py` (Optuna TPE, search space desde
    YAML), `wfo/report.py` (WFVReport).

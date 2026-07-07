@@ -382,3 +382,78 @@ Es bidimensional (precio × added/subtracted) y no se reduce bien a una key del 
 - v2 — net change semántico (cada fila un solo lado, replica Bookmap).
 - v3 — gap trimming temporal (usa solo segmento continuo más reciente).
 - v4 — dual-recorder detection por timestamp collision + cache overlay de current_price.
+
+---
+
+## Liquidity Heatmap (tab)
+
+> Tercer tab del panel DOM: heatmap precio×tiempo de liquidez resting (estilo Bookmap/Elenchev).
+> Aditivo, frontend-first, sin impacto en signal engine ni fidelidad de backtest (consolidado desde
+> el antiguo `DOM_LIQUIDITY_HEATMAP_DESIGN.md`).
+
+### Fuente de datos (decisión)
+
+Ningún endpoint REST devuelve una matriz depth precio×tiempo, así que el heatmap arma un **ring buffer
+client-side** desde el feed WS `dom_update` que ya se consume vía `useStore.s.dom`
+(`{bids:[[p,q]], asks:[[p,q]]}`) + `s.price.last`. Cold-start: estado vacío ("Accumulating liquidity…")
+hasta que el buffer se llena. Sin editar el WS handler: el heatmap se suscribe a `s.dom` vía
+`useStore.subscribe`.
+
+### Componentes
+
+1. `frontend/src/hooks/useDepthHistory.ts` — se suscribe a `s.dom` + `s.price.last`; sampling throttled
+   (≤ 1 columna por `sampleIntervalMs`, default 1000ms); por sample bucketea bids/asks por `bucketSize`
+   ($100/$250) en `Map<priceBucket,{bid,ask}>`; ring buffer acotado de `maxCols` (más viejo se descarta),
+   guardado en un ref (re-render como mucho cada `sampleIntervalMs`). Devuelve
+   `{ columns, priceMin, priceMax, maxQty }`.
+2. `frontend/src/components/LiquidityHeatmap.tsx` — **primer componente canvas del repo.** Canvas 2D,
+   DPR-scaled, `ResizeObserver`. Filas = buckets de precio (auto-centrado en precio actual), columnas =
+   tiempo (más nuevo a la derecha). Intensidad = qty resting; bids `--color-dom-bid #3b82f6`, asks
+   `--color-dom-ask #f43f5e`. Toggle de escala log (default)/linear. Eje de precio a la izquierda (formato
+   europeo), línea de precio actual. Controles: window (→ maxCols), bucket size, escala. Prefs en
+   `localStorage` (`rtbflow_liquidity_heatmap_*`, patrón `OrderBookChangesTable`). Stale: dim cuando
+   `!connected`; estado vacío mientras se llena el buffer.
+3. `frontend/src/components/DomPanel.tsx` — agrega el tab `{key:'heatmap',label:'LIQUIDITY'}` + render.
+
+### Backfill histórico L2 (v2)
+
+El heatmap backfillea liquidez histórica reconstruyendo el book L2 desde la data raw grabada — aditivo,
+read-only, sin impacto en signal-engine/backtest:
+
+- **Reconstructor** `backend/recorder/depth_l2_reconstructor.py`: lee el parquet del `DepthL2RawRecorder`
+  (`data/{symbol}/depth_l2_raw/{diff,checkpoint}/*.parquet`), siembra desde el último checkpoint ≤ target,
+  aplica los diffs @depth de Binance subsiguientes (qty==0 → remove) con guard anti-double-count
+  `u > last_u`, y detecta gaps de secuencia (`pu != prev.u`, incluida la frontera checkpoint→primer-diff).
+  Puro y determinístico; validado por un fidelity oracle checkpoint-a-checkpoint (reconstruir desde CP_n +
+  diffs debe igualar un CP_{n+1} capturado independientemente).
+- **Endpoint** `GET /api/dom/depth-history?window=&bucket=&end=`: read-only, thread-offloaded, devuelve un
+  grid precio×tiempo; degrada a `{available:false, columns:[]}` (nunca 500) cuando aún no hay data L2.
+  Lecturas parquet acotadas (pyarrow predicate pushdown + `CHECKPOINT_LOOKBACK_MS`) limitan memoria y
+  descartan seeds stale de un día.
+- **Frontend:** `LiquidityHeatmap` fetchea el endpoint una vez por bucket size en mount y siembra el buffer
+  singleton (prepend cronológico), luego sigue con append live. Las columnas gap llevan un tick ámbar arriba.
+
+### Limitaciones conocidas
+
+- **Cola frozen ≤10-min.** El endpoint solo lee parquet *flusheado*; el recorder bufferea hasta su flush
+  interval en memoria. Las columnas entre el último flush en disco y `end=now` pueden renderizar el último
+  book conocido congelado (`gap:false`) hasta que las columnas WS live tomen el relevo. Fast-follow: clampear
+  la historia servida al último checkpoint ts en disco, o flaggear esas columnas.
+- **Sin data real todavía.** El raw L2 recorder recién se mergeó; hasta que acumule data el endpoint devuelve
+  `available:false` y el heatmap se comporta live-only.
+- **Window seed-once.** Abrir en 2m y luego cambiar a 20m backfillea solo lo fetcheado para la primera window;
+  el span extra se llena en vivo hacia adelante (deliberado).
+- **Columnas event-time, no wall-clock (v1).** Las columnas se agregan cuando se toma un sample de
+  `dom_update`, no en un eje temporal uniforme; durante un gap de reconexión WS no se agregan columnas, así
+  que el gap renderiza como columnas temporalmente adyacentes en vez de un hueco visible.
+- **Sampling 1s aliasea flicker sub-segundo.** Spoofing/pulling que aparece y desaparece dentro de un sample
+  es invisible al heatmap por diseño.
+- **Normalización global de `maxQty`.** La intensidad se normaliza contra el mayor qty resting visible; una
+  mega-wall puede aplastar el contraste del resto. La escala log (default) mitiga, no elimina.
+- **El buffer persiste toda la vida de la app** (ring buffer en singleton module-level): sobrevive a switches
+  de tab y cambios de control; solo se resetea en re-agregación genuina (cambio de bucket size) o reload — sin
+  affordance explícito de "clear history" en v1.
+
+### Non-goals
+
+Overlay de deltas de trades agresivos (futuro); cualquier cambio Nautilus/backtest.

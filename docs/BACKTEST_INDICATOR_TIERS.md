@@ -18,7 +18,7 @@ Funciona sobre tus aggTrades históricos (2025-01-01 → 2026-04-15, ~470 días)
 
 **Módulo 3.0 General — los 130 indicadores funcionan.**
 - VWAP (session, 5m/15m/1h/4h/1D)
-- Volume Profile trade-based (vpoc/vah/val 4h/1D/1W + `_position` + `_tap`)
+- Volume Profile trade-based (vpoc/vah/val 4h/1D/1W + `_position` + `_tap` + `value_area_state_{tf}` — 4h/1D/1W/1M/6M/1Y, categórico `ABOVE_VA`/`BELOW_VA`/`INSIDE_VA`, ausente durante warmup; intrabar por trade, no bar-stable — ver caveat en `manual/INDICATOR_MODULES_3X.md` §2.4)
 - Naked VPOCs (count, nearest_above/below)
 - OHLCV
 - Volume stats (avg, percentile, zscore, atr, sma_long/short, regime, unusual, increasing)
@@ -237,7 +237,7 @@ Los 3 keys `refreshing_*` **nunca** se fabrican con un valor fantasma — resuel
 
 **Granularidad bucket-floor, no precio exacto** — misma asimetría que WALLS/DOM. **Threshold DIFERENTE al legacy `StackingDetector`**: `StackingActor` deriva significancia con el mismo umbral z-score-MAD adaptativo que WALLS (`z >= Z_SIG=2.0` sobre la población de deltas positivos del snapshot actual, con piso absoluto `SIG_FLOOR_BTC=0.5` cuando la población no alcanza `MIN_POPULATION`), en vez de las constantes estáticas del legacy (`STACKING_SIGNIFICANT_BTC=0.5` fijo). Por diseño, la parity contra legacy es un chequeo suelto (mismo orden de magnitud sobre las keys derivadas de deltas), **no** igualdad exacta — ver `backend_nautilus/tests/test_stacking_parity.py`.
 
-**Desviación SCREENING aceptada (ADR-6, G10 JD Round 3):** el throttle de `WallActor.on_data()`/`StackingActor.on_data()` (`return` temprano dentro de la ventana de 0.5s) corta ANTES de tocar cualquier estado — un snapshot dentro de esa ventana se descarta completo, no se aplica parcial. Para STACKING esto significa que `BucketDeltaTracker.update()` nunca ve los snapshots saltados, así que los deltas ocurridos entre dos snapshots descartados se COLAPSAN en un único delta lump en la próxima publicación (en vez de resolverse snapshot a snapshot). El detector STACKING legacy en vivo corre por-tick (~100ms, sin gate de 0.5s) sobre el stream crudo de trades — cuando el feed de entrada llega más rápido que el throttle, la resolución de delta acá es más gruesa que en vivo. Es un tradeoff deliberado de nivel SCREENING (Cribado, no VALIDATED/paper/real), documentado en el docstring del actor y en `openspec/changes/nautilus-depth-walls-stacking-screening/design.md` (ADR-6) — no un gap silencioso.
+**Desviación SCREENING aceptada (ADR-0006):** el throttle de 0.5s de `WallActor.on_data()`/`StackingActor.on_data()` corta ANTES de tocar el tracker, así que `BucketDeltaTracker.update()` nunca ve los snapshots saltados → la resolución de delta en Cribado es más gruesa que la del detector legacy en vivo por-tick. Tradeoff deliberado de nivel SCREENING, no un gap silencioso. Rationale completo en [`ADR/ADR-0006-throttle-skips-tracker.md`](ADR/ADR-0006-throttle-skips-tracker.md).
 
 **Trust tier: SCREENING-only** — mismo régimen que `dom_*`/WALLS (Cribado sí, promoción a VALIDATED/paper/testnet/real no, hasta P1.3 fills book-aware).
 
@@ -349,6 +349,81 @@ Quitá esas condiciones de la estrategia o usá un modo compatible.
 ```
 
 Eso es la **prueba de que el sistema dejó de mentirte**. No vas a tener "0 trades silenciosos" nunca más. Si pasa el gate, va a operar real.
+
+---
+
+## Matriz de port-status Nautilus — Módulos 3.0 / 3.1 / 3.3
+
+> Consolidado desde el antiguo `ORDERFLOW_COVERAGE_MATRIX.md` (2026-06-30). Fuente de verdad de la
+> cobertura por-familia de los Módulos 3.0 General, 3.1 OrderFlow y 3.3 Technical en el motor Nautilus
+> canónico. La cobertura del Módulo 3.2 Depth (DOM/WALLS/STACKING/EXHAUSTION, SCREENING-only + resto
+> como deuda) está documentada en las secciones de arriba de este mismo archivo.
+
+### Módulo 3.0 — General
+
+| Key Pattern | Actor (Nautilus) | Status | Value Type | Absent Data | Notes |
+|---|---|---|---|---|---|
+| `vwap_session*`, `vwap_*_tap`, `price_vs_vwap_*` | VWAPActor | ✅ ported | float | None (warmup) | Session VWAP, tap levels, price vs VWAP |
+| `vwap_weekly*`, `vwap_monthly*`, `vwap_semiannual*`, `vwap_annual*` | VwapMultiperiodActor | ✅ ported | float | None (warmup) | Multi-period VWAP anchors |
+| `vwap_{tf}` | VWAPActor | ✅ ported | float | None (warmup) | TF-specific VWAP |
+| `ohlcv_close`, `ohlcv_{tf}_open/high/low/close` | OHLCVActor | ✅ ported | float | None (warmup) | OHLCV bars |
+| `bar_stats_{tf}_*`, `bar_stats_4h_history` | BarStatsActor | ✅ ported | float | None (warmup) | Bar statistics |
+| `volume_{tf}*`, `trades_{tf}*` | GeneralAccumulatorsActor | ✅ ported | float | None (warmup) | Volume and trade count accumulators |
+| `oi_current`, `oi_trend_*`, `oi_change_*`, `oi_percentile_*`, `oi_divergence`, `oi_flush` | OITrackerActor | ✅ ported | float / dict | None (absent history) | Open Interest tracking and signals |
+| `vpoc_{tf}`, `vah_{tf}`, `val_{tf}`, `naked_vpoc*` | VolumeProfileActor | ✅ ported | float | None (warmup) | Volume Profile levels |
+| `price_high_*`, `price_low_*`, `price_range_*`, `price_daily_*`, `price_weekly_*` | PriceLevelsActor | ✅ ported | float | None (warmup) | Price level extremes |
+| `funding_*` | FundingActor | ✅ ported (PR2) | float / str | None (no mark data) | Funding rate indicators |
+| `net_ls_ratio`, `net_*` | NetPositionsActor | ✅ ported (PR3) | float / dict | None (no REST history) | Net long/short ratios; 8-key parity with legacy |
+
+### Módulo 3.1 — Order Flow
+
+| Key Pattern | Actor (Nautilus) | Status | Value Type | Absent Data | Notes |
+|---|---|---|---|---|---|
+| `cvd_*` | CVDActor | ✅ ported | float / str | None (warmup) | Cumulative Volume Delta |
+| `delta_*` | DeltaActor | ✅ ported | float / str | None (warmup) | Delta per bar |
+| `aggressive_*` | AggressiveOrderTrackerActor | ✅ ported | float / dict | None (warmup) | Aggressive order detection |
+| `absorption_*` | AbsorptionActor | ✅ ported | float / dict | None (warmup) | Parity-proven, canonical. Future redesign: `canonical-orderflow-semantics-redesign` |
+| `imbalance_*` | ImbalanceActor | ✅ ported | float / dict | None (warmup) | Parity-proven, canonical. Future redesign: idem |
+| `trapped_*` | TrappedActor | ✅ ported | float / dict | None (warmup) | Parity-proven, canonical. Future redesign: idem |
+| `sweep_*` | SweepActor | ✅ ported | float / str / dict | None (warmup) | `sweep_direction`: BUY/SELL (legacy) → UP/DOWN (canonical), normalized in `TriggerEvaluator` |
+| `footprint_*` | FootprintActor | ✅ ported | dict | None (warmup) | DOM Footprint (bid/ask volume per level) |
+| `level_rejection_*` | LevelRejectionActor | ✅ ported | float / dict | None (warmup) | Level rejection signals |
+| `oi_squeeze_*`, `oi_alignment_*`, `oi_longs_*`, `oi_shorts_*` | OISignalsActor | ✅ ported | float / str | Absent (period skipped, no fabricated 0.0) | OI-derived signals. **Feed-window caveat**: `openInterestHist` sirve solo feb-13-2026+; polls faltantes se SALTAN (keys ausentes), no se fabrica 0.0 |
+| `liq_*` | LiquidationActor | ✅ ported (PR1) | float / str / dict | None (no forceOrder data) | 145-key parity. Actor+calc parity-tested pero el feed forceOrder NO está wired en Nautilus (`seed_events` nunca se llama) → publica `None` SIEMPRE. Re-gated OFF en el generator |
+| `vpin_*` | AggTradeOrderFlowExtrasActor | ✅ ported | float / bool / str | None (warmup) | VPIN toxicity desde aggTrades. `V=50 BTC`, `N=50`, toxicidad activa a percentil ≥ 90 |
+| `poi_*` | AggTradeOrderFlowExtrasActor | ✅ ported | int / list / float | None (warmup) | POI zones desde bins de $10. **Computed pero NO bridged al catálogo LLM** → unreachable por estrategias; downgraded a `partial` en `coverage_matrix.py` |
+| `unfinished_auction_*` | AggTradeOrderFlowExtrasActor | ✅ ported | bool / float | None (warmup/empty) | Two-sided high/low bin heuristic. **Computed pero NO bridged al catálogo LLM** → unreachable; downgraded a `partial` |
+
+### Módulo 3.3 — Technical
+
+| Key Pattern | Actor (Nautilus) | Status | Value Type | Absent Data | Notes |
+|---|---|---|---|---|---|
+| `atr_{tf}`, `rsi_{tf}`, `ema_{tf}_*`, `sma_{tf}_*`, `wma_{tf}_*`, `bb_{tf}_*`, `macd_{tf}`, `stoch_{tf}_*`, `donchian_{tf}_*`, `keltner_{tf}_*`, `dmi_*_{tf}`, `roc_{tf}` | TechnicalIndicatorsActor | ✅ ported | float / dict | None (warmup) | Net-new Nautilus: sin contraparte legacy |
+
+### Contrato: normalización de `sweep_direction`
+
+`canonical-orderflow-coverage` PR4 (2026-06-30):
+- **Valores canónicos**: `"UP"`, `"DOWN"`. **Aliases deprecados**: `"BUY"` → `"UP"`, `"SELL"` → `"DOWN"`.
+- **Punto de normalización**: `TriggerEvaluator._evaluate_condition()` resuelve legacy→canónico en evaluación.
+- **Warning de deprecación**: `logging.WARNING` una vez por valor legacy por indicator key.
+- **Absent data**: `None` cuando no hay sweep activo (ventana de decay 30s).
+- **Backward-compatible**: YAMLs con `"BUY"`/`"SELL"` siguen funcionando; el storage interno puede ser BUY/SELL, la normalización es a nivel contrato.
+
+### Deferral: rediseño de semántica
+
+Los indicadores `sweep_*`, `trapped_*`, `absorption_*`, `imbalance_*` están marcados **CANONICAL** con
+sus definiciones parity-proven actuales. Un cambio futuro (`canonical-orderflow-semantics-redesign`)
+revisará su semántica (naming, clasificación, interpretación de señal). Hasta entonces: las definiciones
+actuales son la única fuente de verdad, validadas por parity tests contra legacy.
+
+### Resumen de cobertura
+
+| Módulo | Familias | Ported | Notas |
+|---|---|---|---|
+| 3.0 General | 11 | 11 | 100% |
+| 3.1 OrderFlow | 14 | 14 | 100% (con caveats de feed en `liq_*` y bridge LLM en `poi_*`/`unfinished_auction_*`) |
+| 3.2 Depth | — | DOM/WALLS/STACKING/EXHAUSTION | SCREENING-only; resto sin portar (ver secciones de arriba) |
+| 3.3 Technical | 1 | 1 | 100% |
 
 ---
 
