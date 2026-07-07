@@ -19,6 +19,16 @@ from backend.recorder.depth_l2_reconstructor import (
     compute_mid,
 )
 
+# `backend.api.routes` instancia `backend.config.settings = Settings()` a nivel
+# de módulo (import time), que requiere BINANCE_API_KEY/BINANCE_API_SECRET.
+# Dummies inofensivos SOLO para poder importar `_reconstruct_depth_history_grid`
+# y testearlo directamente (FIX 2 judgment-day: testear el helper REAL de la
+# ruta, no una reimplementación inline del clamp).
+os.environ.setdefault("BINANCE_API_KEY", "dummy")
+os.environ.setdefault("BINANCE_API_SECRET", "dummy")
+
+from backend.api.routes import _reconstruct_depth_history_grid  # noqa: E402
+
 # Base UTC fija (2026-06-01 00:00:00Z) — todo el fixture cae en un solo día.
 _BASE_MS = int(datetime(2026, 6, 1, tzinfo=timezone.utc).timestamp() * 1000)
 
@@ -412,6 +422,185 @@ def test_stale_checkpoint_beyond_lookback_not_loaded(tmp_path):
     assert r.checkpoint_count == 0
     grid = r.iter_reconstructed_grid(window_start, window_start + 60_000, 30_000, 100.0)
     assert all(c["buckets"] == {} and c["mid"] is None for c in grid)
+
+
+def test_last_data_ts_property(tmp_path):
+    """`last_data_ts` == máximo timestamp entre todos los diffs y checkpoints
+    cargados; -1 cuando no hay nada cargado (directorio inexistente)."""
+    diff_dir, ckpt_dir = _raw_dirs(str(tmp_path))
+    cp_ts = _BASE_MS + 6_000
+    cp_bids = {100_00.0: 1.0}
+    cp_asks = {101_00.0: 1.0}
+
+    diffs = [
+        {"timestamp": cp_ts + 100, "U": 81, "u": 81, "pu": 80,
+         "bids": {100_00.0: 2.0}, "asks": {}},
+        {"timestamp": cp_ts + 700, "U": 82, "u": 82, "pu": 81,
+         "bids": {99_00.0: 3.0}, "asks": {}},
+    ]
+    _write_checkpoints(ckpt_dir, [{"timestamp": cp_ts, "last_u": 80, "bids": cp_bids, "asks": cp_asks}])
+    _write_diffs(diff_dir, diffs)
+
+    r = DepthL2Reconstructor(data_dir=str(tmp_path))
+    r.load(cp_ts, cp_ts + 5_000)
+
+    # Máximo entre el último diff (cp_ts+700) y el checkpoint (cp_ts).
+    expected_max = max(cp_ts, cp_ts + 100, cp_ts + 700)
+    assert r.last_data_ts == expected_max
+
+    # Nada cargado → -1.
+    r_empty = DepthL2Reconstructor(data_dir=str(tmp_path / "nope"))
+    r_empty.load(_BASE_MS, _BASE_MS + 10_000)
+    assert r_empty.last_data_ts == -1
+
+
+def test_last_data_ts_checkpoint_only(tmp_path):
+    """`last_data_ts` == ts del checkpoint cuando no hay diffs posteriores."""
+    diff_dir, ckpt_dir = _raw_dirs(str(tmp_path))
+    cp_ts = _BASE_MS + 6_000
+    _write_checkpoints(ckpt_dir, [
+        {"timestamp": cp_ts, "last_u": 80, "bids": {100_00.0: 1.0}, "asks": {101_00.0: 1.0}},
+    ])
+
+    r = DepthL2Reconstructor(data_dir=str(tmp_path))
+    r.load(cp_ts, cp_ts + 5_000)
+    assert r.last_data_ts == cp_ts
+
+
+def test_frozen_tail_clamp_at_reconstructor_level(tmp_path):
+    """Frozen-tail: al recortar la grilla a `last_data_ts`, ninguna columna
+    emitida cae más allá del último dato real; y un hueco genuinamente quieto
+    ANTES de `last_data_ts` sí se sigue emitiendo (quieto ≠ frozen-tail)."""
+    diff_dir, ckpt_dir = _raw_dirs(str(tmp_path))
+    cp_ts = _BASE_MS + 1_000
+    cp_bids = {100_00.0: 1.0, 99_00.0: 2.0}
+    cp_asks = {101_00.0: 1.0}
+
+    # Dos diffs cercanos al inicio, luego un largo silencio (book quieto real)
+    # hasta last_data_ts. Nada de datos después de last_data_ts.
+    diffs = [
+        {"timestamp": cp_ts + 500, "U": 91, "u": 91, "pu": 90,
+         "bids": {100_00.0: 5.0}, "asks": {}},
+        {"timestamp": cp_ts + 1_500, "U": 92, "u": 92, "pu": 91,
+         "bids": {99_00.0: 7.0}, "asks": {}},
+    ]
+    last_data_ts = cp_ts + 1_500
+    _write_checkpoints(ckpt_dir, [{"timestamp": cp_ts, "last_u": 90, "bids": cp_bids, "asks": cp_asks}])
+    _write_diffs(diff_dir, diffs)
+
+    interval = 1_000
+    # end_ms bien por delante del último dato (simula `end = NOW` con buffer en
+    # memoria sin flushear).
+    end_ms = last_data_ts + 10_000
+
+    r = DepthL2Reconstructor(data_dir=str(tmp_path))
+    r.load(cp_ts, end_ms)
+
+    assert r.last_data_ts == last_data_ts
+
+    # Grilla SIN recorte: llega hasta end_ms → columnas congeladas más allá del
+    # último dato (repiten el último book conocido con gap=False).
+    unclamped = r.iter_reconstructed_grid(cp_ts, end_ms, interval, 100.0)
+    assert any(c["ts"] > last_data_ts for c in unclamped)  # existe cola congelada
+
+    # Grilla RECORTADA a last_data_ts (lógica del helper `_reconstruct_*`):
+    effective_end = min(end_ms, r.last_data_ts)
+    clamped = r.iter_reconstructed_grid(cp_ts, effective_end, interval, 100.0)
+
+    # Ninguna columna más allá del último dato real.
+    assert clamped, "debe emitir columnas dentro del rango de datos"
+    assert all(c["ts"] <= last_data_ts for c in clamped)
+
+    # El hueco quieto ANTES de last_data_ts se sigue emitiendo: hay columnas
+    # entre el último diff y last_data_ts con book poblado (no vacío, no droppeado).
+    # (cp_ts+1_500 es el último diff y coincide con last_data_ts en este fixture;
+    # comprobamos que las columnas intermedias del silencio inicial existen y
+    # tienen buckets.)
+    assert all(c["buckets"] for c in clamped), "columnas quietas dentro del rango no se droppean"
+
+
+def test_route_helper_clamps_live_query_to_last_data_ts(tmp_path):
+    """FIX 2 (judgment-day): testear `_reconstruct_depth_history_grid` REAL
+    (el que usa la ruta), no una reimplementación inline. Query LIVE
+    (`clamp_to_last_data=True`) con `end_ms` bien por delante del último dato
+    real → la cola congelada se recorta: ninguna columna emitida cae más
+    allá de `last_data_ts`."""
+    diff_dir, ckpt_dir = _raw_dirs(str(tmp_path))
+    cp_ts = _BASE_MS + 1_000
+    cp_bids = {100_00.0: 1.0, 99_00.0: 2.0}
+    cp_asks = {101_00.0: 1.0}
+
+    diffs = [
+        {"timestamp": cp_ts + 500, "U": 91, "u": 91, "pu": 90,
+         "bids": {100_00.0: 5.0}, "asks": {}},
+        {"timestamp": cp_ts + 1_500, "U": 92, "u": 92, "pu": 91,
+         "bids": {99_00.0: 7.0}, "asks": {}},
+    ]
+    last_data_ts = cp_ts + 1_500
+    _write_checkpoints(ckpt_dir, [{"timestamp": cp_ts, "last_u": 90, "bids": cp_bids, "asks": cp_asks}])
+    _write_diffs(diff_dir, diffs)
+
+    interval = 1_000
+    end_ms = last_data_ts + 10_000  # simula `end = now()` con buffer sin flushear
+
+    r = DepthL2Reconstructor(data_dir=str(tmp_path))
+    columns = _reconstruct_depth_history_grid(r, cp_ts, end_ms, interval, 100.0, clamp_to_last_data=True)
+
+    assert columns, "debe emitir columnas dentro del rango de datos"
+    assert all(c["ts"] <= last_data_ts for c in columns), "frozen tail no recortada"
+
+
+def test_route_helper_does_not_clamp_explicit_past_end(tmp_path):
+    """FIX 1: query con `end` EXPLÍCITO (histórica) — `clamp_to_last_data=False`
+    — NO debe recortarse contra `last_data_ts` aunque haya datos flusheados
+    hasta ese `end_ms` exacto. La última columna debe llegar hasta `end_ms`
+    (o el último sample <= end_ms), no quedarse recortada por debajo."""
+    diff_dir, ckpt_dir = _raw_dirs(str(tmp_path))
+    cp_ts = _BASE_MS + 1_000
+    cp_bids = {100_00.0: 1.0}
+    cp_asks = {101_00.0: 1.0}
+
+    diffs = [
+        {"timestamp": cp_ts + 500, "U": 91, "u": 91, "pu": 90,
+         "bids": {100_00.0: 5.0}, "asks": {}},
+        {"timestamp": cp_ts + 3_000, "U": 92, "u": 92, "pu": 91,
+         "bids": {99_00.0: 7.0}, "asks": {}},
+    ]
+    # Hay dato grabado hasta cp_ts + 3_000 — más allá del end_ms pedido.
+    _write_checkpoints(ckpt_dir, [{"timestamp": cp_ts, "last_u": 90, "bids": cp_bids, "asks": cp_asks}])
+    _write_diffs(diff_dir, diffs)
+
+    interval = 1_000
+    end_ms = cp_ts + 2_000  # explícito, bien por detrás del último dato en disco
+
+    r = DepthL2Reconstructor(data_dir=str(tmp_path))
+    columns = _reconstruct_depth_history_grid(r, cp_ts, end_ms, interval, 100.0, clamp_to_last_data=False)
+
+    assert columns, "la ventana histórica explícita no debe vaciarse"
+    last_ts = columns[-1]["ts"]
+    # Sin clamp, la última columna debe llegar hasta `end_ms` (el sample grid
+    # cae exactamente en end_ms con interval=1000 alineado a cp_ts).
+    assert last_ts == end_ms, f"la query histórica explícita se recortó por debajo de end_ms ({last_ts} != {end_ms})"
+
+
+def test_route_helper_empty_when_only_stale_lookback_seed(tmp_path):
+    """`last_data_ts < start_ms` (solo hay un checkpoint-semilla dentro del
+    `CHECKPOINT_LOOKBACK_MS` pero ANTES de la ventana pedida, ningún dato
+    dentro/después de ella) — query LIVE (`clamp_to_last_data=True`) → el
+    helper retorna `[]` (nada fresco que servir)."""
+    diff_dir, ckpt_dir = _raw_dirs(str(tmp_path))
+    stale_ts = _BASE_MS  # bien antes de la ventana pedida (pero dentro del lookback)
+
+    _write_checkpoints(ckpt_dir, [
+        {"timestamp": stale_ts, "last_u": 10, "bids": {100_00.0: 1.0}, "asks": {101_00.0: 1.0}},
+    ])
+
+    start_ms = stale_ts + 100_000
+    end_ms = start_ms + 60_000
+
+    r = DepthL2Reconstructor(data_dir=str(tmp_path))
+    columns_live = _reconstruct_depth_history_grid(r, start_ms, end_ms, 30_000, 100.0, clamp_to_last_data=True)
+    assert columns_live == [], "clamp LIVE debe vaciar cuando el único dato es más viejo que la ventana"
 
 
 def test_missing_data_graceful(tmp_path):

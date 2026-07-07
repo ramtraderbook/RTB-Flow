@@ -2115,6 +2115,13 @@ async def get_depth_history(
         )
 
     duration_ms = _DEPTH_HISTORY_WINDOW_MS[window]
+    # El clamp de frozen-tail (ver `_reconstruct_depth_history_grid`) SOLO
+    # aplica a queries LIVE (end no explícito → default a "ahora"). Una query
+    # con `end` explícito (histórica) no debe recortarse contra `last_data_ts`
+    # — el caller pidió una ventana pasada concreta y puede haber datos
+    # reconstruibles hasta ese punto exacto. Capturar la intención ANTES de
+    # sobreescribir `end` con el default de "ahora".
+    clamp_to_last_data = end is None
     end_ms = int(end) if end is not None else int(time.time() * 1000)
     start_ms = end_ms - duration_ms
 
@@ -2146,6 +2153,7 @@ async def get_depth_history(
             end_ms,
             sample_interval_ms,
             float(bucket),
+            clamp_to_last_data,
         )
     except Exception as exc:  # nunca 500: degradar a vacío
         logger.warning("get_depth_history: fallo reconstruyendo L2 (%s) — devuelvo vacío", exc)
@@ -2154,12 +2162,19 @@ async def get_depth_history(
     if reconstructor.checkpoint_count == 0:
         return empty_payload
 
+    # `available` significa "hay columnas para renderizar" — no alcanza con
+    # haber cargado un checkpoint semilla si el clamp de frozen-tail (o un
+    # checkpoint stale) terminó vaciando la grilla. Contrato consistente con
+    # el frontend: available:false ⇒ columns:[] siempre, y viceversa nunca
+    # available:true con columns:[] (salvo el caso legado ya cubierto arriba).
+    available = reconstructor.checkpoint_count > 0 and len(columns) > 0
+
     return {
         "columns": columns,
         "bucket_size": bucket,
         "window": window,
         "sample_interval_ms": sample_interval_ms,
-        "available": True,
+        "available": available,
     }
 
 
@@ -2169,8 +2184,29 @@ def _reconstruct_depth_history_grid(
     end_ms: int,
     sample_interval_ms: int,
     bucket_size: float,
+    clamp_to_last_data: bool = True,
 ) -> list[dict]:
     reconstructor.load(start_ms, end_ms)
     if reconstructor.checkpoint_count == 0:
         return []
-    return reconstructor.iter_reconstructed_grid(start_ms, end_ms, sample_interval_ms, bucket_size)
+    # Frozen-tail clamp: nunca reconstruir columnas más allá del último dato
+    # real en disco. El recorder bufferea hasta ~5 min en memoria; sin este
+    # recorte, las columnas cuyo sample_ts cae después del último dato flusheado
+    # repetirían el último book conocido (congelado) y se servirían con
+    # gap:false — indistinguible de un book genuinamente quieto.
+    #
+    # Este clamp SOLO tiene sentido para queries LIVE (`end` default a "ahora"):
+    # ahí `end_ms` puede caer más allá de lo que el recorder ya flusheó a
+    # disco. Para una query con `end` EXPLÍCITO (histórica, pasado concreto),
+    # `end_ms` es la voluntad del caller, no una aproximación de "ahora" —
+    # recortarla igual dropearía columnas reconstruibles y válidas.
+    if not clamp_to_last_data:
+        effective_end = end_ms
+    else:
+        last_ts = reconstructor.last_data_ts
+        if last_ts < 0:
+            return []
+        effective_end = min(end_ms, last_ts)
+    if effective_end < start_ms:
+        return []  # todo el dato es más viejo que la ventana → nada fresco que servir
+    return reconstructor.iter_reconstructed_grid(start_ms, effective_end, sample_interval_ms, bucket_size)
