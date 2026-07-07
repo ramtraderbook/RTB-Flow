@@ -77,3 +77,24 @@ export function formatTimeMs(timestamp) {
   const ss = String(d.getUTCSeconds()).padStart(2, '0')
   return `${hh}:${mm}:${ss}`
 }
+
+/**
+ * Relative age from an epoch-ms timestamp to now (e.g. "3m ago", "5d ago").
+ * Used to distinguish a fresh diagnostic snapshot from a stale one — an
+ * operator must be able to tell a 5-minute-old refusal from a 5-day-old one
+ * at a glance, not just from an absolute clock time.
+ */
+export function formatRelativeAge(timestampMs) {
+  if (!timestampMs && timestampMs !== 0) return '—'
+  const diffMs = Date.now() - Number(timestampMs)
+  if (isNaN(diffMs)) return '—'
+  if (diffMs < 0) return 'just now'
+  const sec = Math.floor(diffMs / 1000)
+  if (sec < 60) return `${sec}s ago`
+  const min = Math.floor(sec / 60)
+  if (min < 60) return `${min}m ago`
+  const hr = Math.floor(min / 60)
+  if (hr < 24) return `${hr}h ago`
+  const days = Math.floor(hr / 24)
+  return `${days}d ago`
+}
