@@ -79,6 +79,47 @@ def test_vpoc_tiebreak_deterministic_by_lowest_price() -> None:
     )
 
 
+def test_value_area_state_above_inside_below() -> None:
+    """value_area_state_{tf} must classify price vs VAH/VAL as ABOVE_VA/INSIDE_VA/BELOW_VA."""
+    vp = VolumeProfileCalculator()
+
+    ts_ms = int(datetime(2026, 5, 11, 12, 0, tzinfo=timezone.utc).timestamp() * 1000)
+
+    # Build a simple 4h profile: single bucket, so vah == val == vpoc.
+    vp.update_trade(
+        {"timestamp": ts_ms, "price": 90_000.0, "quantity": 1.0, "is_buyer_maker": False}
+    )
+    indicators = vp.get_indicators()
+    vah = indicators["vah_4h"]
+    val = indicators["val_4h"]
+
+    # Price above VAH → ABOVE_VA
+    vp._current_price = vah + 1000.0
+    above = vp.get_indicators()
+    assert above["value_area_state_4h"] == "ABOVE_VA"
+
+    # Price below VAL → BELOW_VA
+    vp._current_price = val - 1000.0
+    below = vp.get_indicators()
+    assert below["value_area_state_4h"] == "BELOW_VA"
+
+    # Price inside [val, vah] → INSIDE_VA
+    vp._current_price = (vah + val) / 2
+    inside = vp.get_indicators()
+    assert inside["value_area_state_4h"] == "INSIDE_VA"
+
+
+def test_value_area_state_absent_on_warmup() -> None:
+    """value_area_state_{tf} MUST be absent (not 0.0/default) when VP has no data yet."""
+    vp = VolumeProfileCalculator()
+    indicators = vp.get_indicators()
+
+    for tf in ("4h", "1D", "1W", "1M", "6M", "1Y"):
+        assert f"value_area_state_{tf}" not in indicators, (
+            f"value_area_state_{tf} must be absent during warmup, not defaulted"
+        )
+
+
 def test_vpoc_three_way_tie_picks_lowest() -> None:
     """VPOC tie-break must pick the lowest price with THREE equal-volume levels.
 

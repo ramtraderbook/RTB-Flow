@@ -8744,6 +8744,15 @@ general:
       Precio tapeando el VAL del período 4h.
     interpretation: >
       True = precio en zona de VAL. Alta reactividad esperada.
+  - name: "value_area_state_4h"
+    horizon: macro_context
+    family: volume_profile
+    role_hint: filter
+    data_type: str
+    semantic_description: >
+      Estado del precio respecto a la Value Area del período 4h: ABOVE_VA | BELOW_VA | INSIDE_VA.
+    interpretation: >
+      ABOVE_VA = precio por encima del VAH (fuera del área de valor, hacia extensión alcista). BELOW_VA = precio por debajo del VAL (extensión bajista). INSIDE_VA = precio dentro del área de valor (equilibrio, 70% del volumen negociado). Estado intrabar por trade, no bar-stable — puede flickear al cruzar VAH/VAL, a diferencia de indicadores de cierre de barra.
   - name: "vpoc_1D"
     horizon: macro
     family: volume_profile
@@ -8819,6 +8828,15 @@ general:
       Precio tapeando el VAL del período 1D.
     interpretation: >
       True = precio en zona de VAL. Alta reactividad esperada.
+  - name: "value_area_state_1D"
+    horizon: macro
+    family: volume_profile
+    role_hint: filter
+    data_type: str
+    semantic_description: >
+      Estado del precio respecto a la Value Area del período 1D: ABOVE_VA | BELOW_VA | INSIDE_VA.
+    interpretation: >
+      ABOVE_VA = precio por encima del VAH (fuera del área de valor, hacia extensión alcista). BELOW_VA = precio por debajo del VAL (extensión bajista). INSIDE_VA = precio dentro del área de valor (equilibrio, 70% del volumen negociado). Estado intrabar por trade, no bar-stable — puede flickear al cruzar VAH/VAL, a diferencia de indicadores de cierre de barra.
   - name: "vpoc_1W"
     horizon: macro
     family: volume_profile
@@ -8894,6 +8912,15 @@ general:
       Precio tapeando el VAL del período 1W.
     interpretation: >
       True = precio en zona de VAL. Alta reactividad esperada.
+  - name: "value_area_state_1W"
+    horizon: macro
+    family: volume_profile
+    role_hint: filter
+    data_type: str
+    semantic_description: >
+      Estado del precio respecto a la Value Area del período 1W: ABOVE_VA | BELOW_VA | INSIDE_VA.
+    interpretation: >
+      ABOVE_VA = precio por encima del VAH (fuera del área de valor, hacia extensión alcista). BELOW_VA = precio por debajo del VAL (extensión bajista). INSIDE_VA = precio dentro del área de valor (equilibrio, 70% del volumen negociado). Estado intrabar por trade, no bar-stable — puede flickear al cruzar VAH/VAL, a diferencia de indicadores de cierre de barra.
   - name: "vpoc_1M"
     horizon: macro
     family: volume_profile
@@ -8969,6 +8996,15 @@ general:
       Precio tapeando el VAL del período 1M.
     interpretation: >
       True = precio en zona de VAL. Alta reactividad esperada.
+  - name: "value_area_state_1M"
+    horizon: macro
+    family: volume_profile
+    role_hint: filter
+    data_type: str
+    semantic_description: >
+      Estado del precio respecto a la Value Area del período 1M: ABOVE_VA | BELOW_VA | INSIDE_VA.
+    interpretation: >
+      ABOVE_VA = precio por encima del VAH (fuera del área de valor, hacia extensión alcista). BELOW_VA = precio por debajo del VAL (extensión bajista). INSIDE_VA = precio dentro del área de valor (equilibrio, 70% del volumen negociado). Estado intrabar por trade, no bar-stable — puede flickear al cruzar VAH/VAL, a diferencia de indicadores de cierre de barra.
   - name: "vpoc_6M"
     horizon: macro
     family: volume_profile
@@ -9044,6 +9080,15 @@ general:
       Precio tapeando el VAL del período 6M.
     interpretation: >
       True = precio en zona de VAL. Alta reactividad esperada.
+  - name: "value_area_state_6M"
+    horizon: macro
+    family: volume_profile
+    role_hint: filter
+    data_type: str
+    semantic_description: >
+      Estado del precio respecto a la Value Area del período 6M: ABOVE_VA | BELOW_VA | INSIDE_VA.
+    interpretation: >
+      ABOVE_VA = precio por encima del VAH (fuera del área de valor, hacia extensión alcista). BELOW_VA = precio por debajo del VAL (extensión bajista). INSIDE_VA = precio dentro del área de valor (equilibrio, 70% del volumen negociado). Estado intrabar por trade, no bar-stable — puede flickear al cruzar VAH/VAL, a diferencia de indicadores de cierre de barra.
   - name: "vpoc_1Y"
     horizon: macro
     family: volume_profile
@@ -9119,6 +9164,15 @@ general:
       Precio tapeando el VAL del período 1Y.
     interpretation: >
       True = precio en zona de VAL. Alta reactividad esperada.
+  - name: "value_area_state_1Y"
+    horizon: macro
+    family: volume_profile
+    role_hint: filter
+    data_type: str
+    semantic_description: >
+      Estado del precio respecto a la Value Area del período 1Y: ABOVE_VA | BELOW_VA | INSIDE_VA.
+    interpretation: >
+      ABOVE_VA = precio por encima del VAH (fuera del área de valor, hacia extensión alcista). BELOW_VA = precio por debajo del VAL (extensión bajista). INSIDE_VA = precio dentro del área de valor (equilibrio, 70% del volumen negociado). Estado intrabar por trade, no bar-stable — puede flickear al cruzar VAH/VAL, a diferencia de indicadores de cierre de barra.
   - name: "naked_vpocs_daily"
     horizon: scalping
     family: volume_profile

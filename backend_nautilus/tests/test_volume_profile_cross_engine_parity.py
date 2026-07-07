@@ -33,6 +33,9 @@ _CORE_KEYS = [
     f"{metric}_{tf}_position"
     for tf in ("4h", "1D")
     for metric in ("vpoc", "vah", "val")
+] + [
+    f"value_area_state_{tf}"
+    for tf in ("4h", "1D")
 ]
 
 

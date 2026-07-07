@@ -859,6 +859,9 @@ class VolumeProfileCalculator:
                 result[f"vah_{tf}_position"] = self._position(price, vp["vah"])
                 result[f"val_{tf}_position"] = self._position(price, vp["val"])
 
+                # Value area state
+                result[f"value_area_state_{tf}"] = self._value_area_state(price, vp["vah"], vp["val"])
+
                 # Tap indicators
                 result[f"vpoc_{tf}_tap"] = self._tap.is_active(f"vpoc_{tf}", now_s)
                 result[f"vah_{tf}_tap"] = self._tap.is_active(f"vah_{tf}", now_s)
@@ -885,6 +888,9 @@ class VolumeProfileCalculator:
                 result[f"vpoc_{tf}_position"] = self._position(price, vp["vpoc"])
                 result[f"vah_{tf}_position"] = self._position(price, vp["vah"])
                 result[f"val_{tf}_position"] = self._position(price, vp["val"])
+
+                # Value area state
+                result[f"value_area_state_{tf}"] = self._value_area_state(price, vp["vah"], vp["val"])
 
                 # Tap indicators
                 result[f"vpoc_{tf}_tap"] = self._tap.is_active(f"vpoc_{tf}", now_s)
@@ -933,6 +939,23 @@ class VolumeProfileCalculator:
             return "BELOW"
         return None
 
+    def _value_area_state(self, price: float, vah: float, val: float) -> str | None:
+        """Determina el estado del precio respecto a la Value Area (VAH/VAL).
+
+        Returns:
+            "ABOVE_VA" si price > vah,
+            "BELOW_VA" si price < val,
+            "INSIDE_VA" si val <= price <= vah,
+            None si price es 0.
+        """
+        if price == 0:
+            return None
+        if price > vah:
+            return "ABOVE_VA"
+        if price < val:
+            return "BELOW_VA"
+        return "INSIDE_VA"
+
     def _calc_age_days(self, date_formed: str) -> int:
         """Calcula la edad en días desde la fecha de formación.
 
@@ -953,36 +976,6 @@ class VolumeProfileCalculator:
             return (now_dt - formed).days
         except (ValueError, TypeError):
             return 0
-
-    # ─── Breakout detection helpers ─────────────────────────────────────────
-
-    def detect_breakout(self, price: float, tf: str) -> str | None:
-        """Detecta si el precio rompió por encima o debajo del VAH/VAL.
-
-        Args:
-            price: Precio actual.
-            tf: Timeframe a evaluar (4h, 1D, 1W, 1M, 6M, 1Y).
-
-        Returns:
-            "BULLISH" si price > vah,
-            "BEARISH" si price < val,
-            None si está dentro del value area.
-        """
-        if tf in self._trade_calcs:
-            vp = self._trade_calcs[tf].compute()
-        elif tf in self._kline_calcs:
-            vp = self._kline_calcs[tf].get_current()
-        else:
-            return None
-
-        if not vp:
-            return None
-
-        if price > vp["vah"]:
-            return "BULLISH"
-        if price < vp["val"]:
-            return "BEARISH"
-        return None
 
     def get_vp_levels(self, tf: str) -> dict:
         """Retorna los niveles VPOC/VAH/VAL para un TF dado.

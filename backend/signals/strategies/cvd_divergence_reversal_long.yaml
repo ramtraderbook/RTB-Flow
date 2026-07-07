@@ -1,0 +1,125 @@
+name: "cvd_divergence_reversal_long"
+version: "2.0"
+description: >
+  Divergencia CVD alcista en 1h (precio LL, CVD HL) confirmada por momentum
+  comprador de corto plazo (delta_ratio 5m) y dinero nuevo entrando en longs.
+  Disabled: referencia doc-only para probar el wiring de cvd_divergence_{tf}
+  y value_area_state_{tf}, no validada con backtest/Replay Nautilus todavía.
+direction: "LONG"
+enabled: false
+primary_timeframe: "1h"
+tags:
+  - divergence
+  - cvd
+  - reversal
+
+cooldown_seconds: 900
+max_daily_trades: 4
+
+allowed_market_modes:
+  - RANGE
+  - TRANSITION
+  - TRENDING_BULLISH
+
+required_conditions:
+  # Divergencia CVD alcista confirmada en 1h: precio hizo LL pero CVD hizo HL
+  - module: "orderflow"
+    indicator: "cvd_divergence"
+    timeframe: "1h"
+    operator: "=="
+    value: "BULLISH"
+    description: "cvd_divergencia_alcista_1h"
+
+  # Momentum comprador de corto plazo confirmando el timing de entrada (scalping)
+  - module: "orderflow"
+    indicator: "delta_ratio"
+    timeframe: "5m"
+    operator: ">"
+    value: 0.55
+    description: "delta_ratio_5m_comprador"
+
+  # Dinero nuevo entrando en longs en 1h — confirma apertura de posiciones alcistas
+  - module: "orderflow"
+    indicator: "oi_longs_entering"
+    timeframe: "1h"
+    operator: "=="
+    value: true
+    description: "oi_longs_entrando_1h"
+
+optional_conditions:
+  min_required: 1
+  conditions:
+    # Precio por debajo del Value Area diaria — showcasea value_area_state
+    - module: "general"
+      indicator: "value_area_state_1D"
+      operator: "=="
+      value: "BELOW_VA"
+      description: "precio_bajo_value_area_1d"
+
+    # Freshness de la divergencia: reciente (bars_ago <= 2) da más confianza
+    - module: "orderflow"
+      indicator: "cvd_divergence_1h_strength"
+      operator: "=="
+      value: "STRONG"
+      description: "cvd_divergencia_1h_reciente"
+
+    # CVD 1h acumulado positivo — refuerza el sesgo comprador de fondo
+    - module: "orderflow"
+      indicator: "cvd"
+      timeframe: "1h"
+      operator: ">"
+      value: 0
+      description: "cvd_1h_positivo"
+
+    # Precio sobre VWAP — contexto intradiario alcista
+    - module: "general"
+      indicator: "price_above_vwap_session"
+      operator: "=="
+      value: true
+      description: "precio_sobre_vwap_sesion"
+
+exit_conditions:
+  # Momentum de corto plazo se invierte — el giro alcista perdió fuerza
+  - module: "orderflow"
+    indicator: "delta_ratio"
+    timeframe: "5m"
+    operator: "<"
+    value: 0.45
+    description: "delta_ratio_5m_gira_vendedor"
+
+  # Invalidación estructural: cascada en dirección contraria
+  - module: "orderflow"
+    indicator: "liq_cascade_active"
+    operator: "=="
+    value: true
+    description: "cascada_liquidaciones_activa"
+
+stop_loss:
+  type: "fixed_pct"
+  value: 0.8
+
+take_profit:
+  type: "rr_ratio"
+  value: 2.0
+
+take_profit_2:
+  type: "rr_ratio"
+  value: 4.0
+
+position_size:
+  sizing_mode: convergence
+  base_pct: 5.0
+  per_extra_optional: 2.0
+  max_pct: 10.0
+
+exit_config:
+  trailing:
+    enabled: true
+    type: "structure"
+    activation_rr: 2.0
+    use_vpoc: true
+    offset_pct: 0.05
+  tp1_close_pct: 50
+  context_invalidation: true
+  max_hold_seconds: 10800
+  exit_on_exhaustion: false

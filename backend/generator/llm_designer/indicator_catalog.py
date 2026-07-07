@@ -499,7 +499,7 @@ def build_allowed_catalog_from_registry(
             if type_hint in ("dict", "list"):
                 continue
 
-            description = meta.get("desc") or meta.get("description") or f"Indicador {key} del módulo {mod_name}"
+            description = meta.get("desc") or meta.get("description") or ""
 
             entries.append({
                 "name": key,
@@ -568,7 +568,7 @@ def _build_general_from_metadata(
         type_ = meta.get("type", "str")
         if type_ in ("dict", "list"):
             continue
-        desc = meta.get("desc") or meta.get("description") or f"Indicador {key} del módulo {mod_name}"
+        desc = meta.get("desc") or meta.get("description") or ""
         entries.append({
             "name": key,
             "module": mod_name,
