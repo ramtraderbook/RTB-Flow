@@ -248,7 +248,7 @@ class YAMLSignalStrategy(Strategy):
         _bt_cfg = config.backtest_config
         # Fidelity-ladder guard (nautilus/native-bracket-exits/default-flip, mem
         # #2524 correction): native bracket exits are a BACKTEST-ONLY feature.
-        # BacktestConfig.native_bracket_exits now defaults to True (ADR-0008), but
+        # BacktestConfig.native_bracket_exits now defaults to True (ADR-0009), but
         # that default must NEVER leak into LIVE (paper/testnet/real) — enabling
         # native SL/TP bracket orders live is gated on a separate, explicit owner
         # paper-validation (Default B), not on the backtest default flip. Pin to

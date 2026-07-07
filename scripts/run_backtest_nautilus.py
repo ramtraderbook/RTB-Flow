@@ -206,7 +206,7 @@ NOTE: Must be run with .venv-nautilus Python:
         help="(Option A) Submit SL/TP as native reduce-only bracket orders "
              "(STOP_MARKET + LIMIT, OCO) to the SimulatedExchange so they fill "
              "intrabar in real tick order, instead of the 5m bar-close low->high->close "
-             "heuristic. This is now the DEFAULT (ADR-0008 flip) — this flag is kept "
+             "heuristic. This is now the DEFAULT (ADR-0009 flip) — this flag is kept "
              "for backward compatibility as an explicit affirm/no-op of the default. "
              "Only affects nautilus_trade_fill. Never touches the Cribado cache.",
     )
@@ -215,7 +215,7 @@ NOTE: Must be run with .venv-nautilus Python:
         action="store_true",
         help="Opt OUT of native intrabar bracket exits; use the legacy 5m bar-close "
              "SL/TP heuristic (low->high->close) instead. Escape hatch for the "
-             "ADR-0008 default flip (deprecated, one-release removal window). "
+             "ADR-0009 default flip (deprecated, one-release removal window). "
              "Only affects nautilus_trade_fill. Never touches the Cribado cache.",
     )
     parser.add_argument(
@@ -1539,7 +1539,7 @@ def main() -> None:
     INSTRUMENT_ID = InstrumentId.from_str("BTCUSDT-PERP.BINANCE")
     DATA_DIR = Path(args.data_dir)
 
-    # ── Resolve native_bracket_exits (ADR-0008 default flip) ────────────────────
+    # ── Resolve native_bracket_exits (ADR-0009 default flip) ────────────────────
     # Default (no flags) -> True (native intrabar bracket exits).
     # --legacy-bar-exits  -> False (escape hatch, wins if both flags are passed).
     # --native-bracket-exits -> True (explicit affirm of the default; kept for
