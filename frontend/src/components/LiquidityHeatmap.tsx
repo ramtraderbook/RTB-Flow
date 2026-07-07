@@ -1,6 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import useDepthHistory from '../hooks/useDepthHistory'
+import useDepthHistory, { columnFromApiRow, isDepthHistorySeeded, seedDepthHistory } from '../hooks/useDepthHistory'
+import type { Column } from '../hooks/useDepthHistory'
 import { formatPriceLevel } from '../utils/format'
+
+const DEPTH_HISTORY_API = '/api/dom/depth-history'
 
 // ── Visual constants ────────────────────────────────────────────────────
 const TEXT_DIM = '#94a3b8'
@@ -9,6 +12,7 @@ const BID_COLOR = '#3b82f6'  // --color-dom-bid
 const ASK_COLOR = '#f43f5e'  // --color-dom-ask
 const PRICE_COLOR = '#f59e0b' // --color-dom-price
 const BG_COLOR = '#0b1220'
+const GAP_MARKER_COLOR = '#f59e0b' // amber — reconstructed-book sequence gap
 
 // ── Persisted controls ───────────────────────────────────────────────────
 const WINDOWS: { key: string; label: string; cols: number }[] = [
@@ -67,6 +71,54 @@ export default function LiquidityHeatmap() {
 
   const canvasRef = useRef<HTMLCanvasElement>(null)
   const containerRef = useRef<HTMLDivElement>(null)
+
+  // ── Historical backfill seed ──────────────────────────────────────────
+  // On mount and on every bucket change, best-effort fetch the reconstructed
+  // historical depth grid and SEED the ring buffer so the heatmap shows
+  // history immediately instead of cold-starting empty. The module singleton
+  // de-dupes seeds per bucket size, so this fetch only needs to fire once per
+  // bucket; we read the current window through a ref to avoid re-fetching on
+  // window changes (which the seed guard would discard anyway).
+  const windowKeyRef = useRef(windowKey)
+  useEffect(() => {
+    windowKeyRef.current = windowKey
+  }, [windowKey])
+
+  useEffect(() => {
+    // Already seeded for this bucket size (even by an empty-columns
+    // response) — skip the redundant network fetch on remount.
+    if (isDepthHistorySeeded(bucketSize)) return
+
+    const ctrl = new AbortController()
+    let cancelled = false
+    const w = windowKeyRef.current
+
+    fetch(`${DEPTH_HISTORY_API}?window=${w}&bucket=${bucketSize}`, { signal: ctrl.signal })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((json) => {
+        if (cancelled || !json || json.available !== true) return
+        // Defensive: ignore a payload bucketed differently than requested.
+        if (typeof json.bucket_size === 'number' && json.bucket_size !== bucketSize) return
+        const rows: unknown[] = Array.isArray(json.columns) ? json.columns : []
+        const cols = rows
+          .map((r) => columnFromApiRow(r as never))
+          .filter((c): c is Column => c !== null)
+        // Always seed (even with an empty `cols` array) — `seedDepthHistory`
+        // marks the bucket as seeded regardless of column count so a remount
+        // does not re-fetch an available-but-empty response every time.
+        seedDepthHistory(bucketSize, cols)
+      })
+      .catch(() => {
+        // Silent — history is best-effort augmentation; live path continues.
+      })
+
+    return () => {
+      cancelled = true
+      ctrl.abort()
+    }
+    // Seed once per bucket size; window is read via ref (see above).
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [bucketSize])
 
   const handleWindow = (k: string) => {
     if (k === windowKey) return
@@ -174,6 +226,14 @@ export default function LiquidityHeatmap() {
           const by = hasAsk ? y + rowHeight / 2 : y
           ctx.fillRect(x, by, colWidth + 0.5, hasAsk ? rowHeight / 2 : rowHeight)
         }
+      }
+
+      // Unreliability marker: a subtle 2px amber tick at the top of any
+      // column whose reconstructed book had a sequence gap (see backend
+      // `gap` field). Purely additive — does not touch cell/price-line math.
+      if (col.gap) {
+        ctx.fillStyle = GAP_MARKER_COLOR
+        ctx.fillRect(x, 0, colWidth + 0.5, 2)
       }
     }
 

@@ -1,0 +1,478 @@
+"""DepthL2Reconstructor — Reconstruye el order book L2 a partir de los
+diffs + checkpoints crudos grabados por `DepthL2RawRecorder`.
+
+Consume los Parquet de:
+
+    data/{symbol}/depth_l2_raw/diff/YYYY-MM-DD.parquet
+    data/{symbol}/depth_l2_raw/checkpoint/YYYY-MM-DD.parquet
+
+Es PURO y DETERMINÍSTICO: mismas entradas → misma salida, bit a bit. No usa
+wall-clock en la lógica (solo el campo `timestamp` grabado). Sirve para que un
+heatmap de liquidez pueda backfillear el book histórico (Fase 1 del roadmap
+DOM profesional).
+
+Semántica Binance @depth (respetada al pie de la letra):
+
+- Cada (price, qty) de un diff es la cantidad ABSOLUTA nueva en ese precio.
+  qty == 0 → eliminar el nivel; qty > 0 → set/update.
+- Regla de secuencia: para diffs consecutivos `diff.pu == prev_diff.u`. Un
+  quiebre (pu != prev.u, con pu != -1) es un GAP: el estado del book es poco
+  confiable hasta que el próximo checkpoint lo re-siembra.
+- Un checkpoint es un snapshot COMPLETO del book, con `last_u` = final_update_id
+  (u) del último diff ya plegado en él. Los diffs con `u <= last_u` al mismo ms
+  ya están incluidos en el checkpoint y NO deben re-aplicarse (evita
+  doble-conteo).
+
+Reconstrucción del book en `target_ts_ms`:
+  1. Tomar el último checkpoint con `timestamp <= target_ts_ms` (semilla).
+  2. Aplicar los diffs posteriores al checkpoint (guarda `u > last_u`) hasta
+     `target_ts_ms`, en orden ascendente (timestamp, u).
+  3. Marcar gap si algún diff aplicado rompe la secuencia respecto del anterior.
+"""
+from __future__ import annotations
+
+import bisect
+import logging
+import math
+import os
+from datetime import datetime, timedelta, timezone
+from typing import Any
+
+import pandas as pd
+
+logger = logging.getLogger(__name__)
+
+_LIST_COLS = ("bid_prices", "bid_qtys", "ask_prices", "ask_qtys")
+
+# Cuánto hacia atrás de `start_ts_ms` se busca el checkpoint-semilla más
+# reciente. Un checkpoint más viejo que esto se considera STALE (el recorder
+# dejó de grabar) y NO se carga — evita servir un book día-viejo como si
+# fuera fresco (FIX W1). También acota el read de checkpoints (FIX W2).
+# 2× el PERIODIC_FLUSH_INTERVAL_S (300s) del recorder: con margen 1× un flush
+# demorado (retry-on-error) dejaría el checkpoint más nuevo justo en el borde
+# y devolvería `available:false` transitoriamente. 2× elimina esa flakiness
+# manteniendo la cota de staleness holgada (10 min ≪ un book día-viejo).
+CHECKPOINT_LOOKBACK_MS = 600_000  # 10 min (2× flush interval)
+
+
+def _floor_to_bucket(price: float, bucket_size: float) -> float:
+    """Agrupa un precio al piso del bucket (convención del frontend)."""
+    return math.floor(price / bucket_size) * bucket_size
+
+
+def compute_mid(bids: dict[float, float], asks: dict[float, float]) -> float | None:
+    """Mid = (best_bid + best_ask) / 2 sobre el book CRUDO (sin bucketizar).
+
+    best_bid = precio máximo del lado bid; best_ask = precio mínimo del lado
+    ask. Si falta algún lado, retorna None.
+    """
+    if not bids or not asks:
+        return None
+    best_bid = max(bids)
+    best_ask = min(asks)
+    return (best_bid + best_ask) / 2.0
+
+
+def bucket_book(
+    bids: dict[float, float],
+    asks: dict[float, float],
+    bucket_size: float,
+) -> dict[float, dict[str, float]]:
+    """Agrupa el book crudo en buckets `floor(price/bucket)*bucket`.
+
+    Suma la cantidad por lado dentro de cada bucket. Las claves salen ordenadas
+    ascendente para determinismo (no se depende del orden de inserción del dict).
+    """
+    acc: dict[float, dict[str, float]] = {}
+    for price, qty in bids.items():
+        b = _floor_to_bucket(price, bucket_size)
+        slot = acc.get(b)
+        if slot is None:
+            slot = {"bid": 0.0, "ask": 0.0}
+            acc[b] = slot
+        slot["bid"] += qty
+    for price, qty in asks.items():
+        b = _floor_to_bucket(price, bucket_size)
+        slot = acc.get(b)
+        if slot is None:
+            slot = {"bid": 0.0, "ask": 0.0}
+            acc[b] = slot
+        slot["ask"] += qty
+    return {k: acc[k] for k in sorted(acc)}
+
+
+def _empty_book_result(ts: int, checkpoint_ts: int = -1, gap: bool = False) -> dict:
+    return {"bids": {}, "asks": {}, "ts": int(ts), "gap": gap, "checkpoint_ts": checkpoint_ts}
+
+
+class DepthL2Reconstructor:
+    """Reconstructor determinístico del order book L2 desde diff + checkpoints.
+
+    Uso:
+        r = DepthL2Reconstructor(data_dir="data", symbol="btcusdt")
+        r.load(start_ts_ms, end_ts_ms)            # carga el rango a memoria
+        book = r.reconstruct_book_at(target_ts)    # snapshot puntual
+        grid = r.iter_reconstructed_grid(a, b, 1000, 100)
+
+    Si los directorios/archivos no existen, `load()` deja estructuras vacías y
+    todas las consultas degradan a book vacío (nunca lanza excepción).
+    """
+
+    def __init__(self, data_dir: str = "data", symbol: str = "btcusdt") -> None:
+        self._data_dir = data_dir
+        self._symbol = symbol.lower()
+        # diffs: list de dicts {ts, U, u, pu, bids:[(p,q)...], asks:[(p,q)...]}
+        # ordenados ascendente por (ts, u).
+        self._diffs: list[dict] = []
+        # checkpoints: list de dicts {ts, last_u, bids:{p:q}, asks:{p:q}}
+        # ordenados ascendente por ts.
+        self._checkpoints: list[dict] = []
+        # timestamps de checkpoints (para bisect) y de diffs (para bisect).
+        self._ckpt_ts: list[int] = []
+        self._diff_ts: list[int] = []
+
+    # ── Rutas ──────────────────────────────────────────────────────────────
+
+    @property
+    def checkpoint_count(self) -> int:
+        """Cantidad de checkpoints cargados (>0 ⇒ hay datos reconstruibles)."""
+        return len(self._checkpoints)
+
+    @property
+    def diff_count(self) -> int:
+        return len(self._diffs)
+
+    @property
+    def _base_dir(self) -> str:
+        return os.path.join(self._data_dir, self._symbol, "depth_l2_raw")
+
+    @property
+    def _diff_dir(self) -> str:
+        return os.path.join(self._base_dir, "diff")
+
+    @property
+    def _checkpoint_dir(self) -> str:
+        return os.path.join(self._base_dir, "checkpoint")
+
+    # ── Carga ──────────────────────────────────────────────────────────────
+
+    def load(self, start_ts_ms: int, end_ts_ms: int) -> None:
+        """Carga diffs + checkpoints que cubren [start_ts_ms, end_ts_ms].
+
+        Lee los Parquet diarios desde (fecha de start - 1 día) hasta la fecha
+        de end, para garantizar que el checkpoint-semilla anterior a `start`
+        (que puede caer en el día previo, cerca de medianoche) quede incluido.
+        Degrada a estructuras vacías si no hay archivos.
+        """
+        start_ts_ms = int(start_ts_ms)
+        end_ts_ms = int(end_ts_ms)
+        dates = self._dates_for_range(start_ts_ms, end_ts_ms)
+
+        # Bounds para predicate pushdown (FIX W2 — no leer el día entero a
+        # memoria). Los checkpoints usan un lookback extra hacia atrás para
+        # poder encontrar la semilla más reciente sin traer el día completo;
+        # ver CHECKPOINT_LOOKBACK_MS (también resuelve FIX W1: un checkpoint
+        # más viejo que el lookback queda afuera → se trata como STALE).
+        # Los diffs necesitan el mismo piso que los checkpoints: si la semilla
+        # cae hasta `CHECKPOINT_LOOKBACK_MS` antes de `start_ts_ms`, hacen
+        # falta los diffs entre esa semilla y `start_ts_ms` para reconstruir
+        # el book correctamente en el primer sample de la ventana.
+        ckpt_lo = start_ts_ms - CHECKPOINT_LOOKBACK_MS
+
+        diffs: list[dict] = []
+        checkpoints: list[dict] = []
+        for date_str in dates:
+            diffs.extend(
+                self._read_diff_file(
+                    os.path.join(self._diff_dir, f"{date_str}.parquet"), ckpt_lo, end_ts_ms
+                )
+            )
+            checkpoints.extend(
+                self._read_checkpoint_file(
+                    os.path.join(self._checkpoint_dir, f"{date_str}.parquet"), ckpt_lo, end_ts_ms
+                )
+            )
+
+        # Orden determinístico: diffs por (ts, u); checkpoints por (ts, last_u).
+        diffs.sort(key=lambda d: (d["ts"], d["u"]))
+        checkpoints.sort(key=lambda c: (c["ts"], c["last_u"]))
+
+        self._diffs = diffs
+        self._checkpoints = checkpoints
+        self._ckpt_ts = [c["ts"] for c in checkpoints]
+        self._diff_ts = [d["ts"] for d in diffs]
+
+    @staticmethod
+    def _dates_for_range(start_ts_ms: int, end_ts_ms: int) -> list[str]:
+        if end_ts_ms < start_ts_ms:
+            start_ts_ms, end_ts_ms = end_ts_ms, start_ts_ms
+        start_day = datetime.fromtimestamp(start_ts_ms / 1000, tz=timezone.utc).date() - timedelta(days=1)
+        end_day = datetime.fromtimestamp(end_ts_ms / 1000, tz=timezone.utc).date()
+        out: list[str] = []
+        d = start_day
+        while d <= end_day:
+            out.append(d.strftime("%Y-%m-%d"))
+            d += timedelta(days=1)
+        return out
+
+    def _read_diff_file(self, path: str, lo_ts_ms: int, hi_ts_ms: int) -> list[dict]:
+        filters = [[("timestamp", ">=", lo_ts_ms), ("timestamp", "<=", hi_ts_ms)]]
+        df = self._read_parquet_safe(path, filters=filters, lo_ts_ms=lo_ts_ms, hi_ts_ms=hi_ts_ms)
+        if df is None or df.empty:
+            return []
+        rows: list[dict] = []
+        for row in df.itertuples(index=False):
+            m = row._asdict()
+            bids = self._zip_levels(m.get("bid_prices"), m.get("bid_qtys"))
+            asks = self._zip_levels(m.get("ask_prices"), m.get("ask_qtys"))
+            pu = m.get("pu")
+            rows.append({
+                "ts": int(m.get("timestamp", 0) or 0),
+                "U": int(m.get("U", 0) or 0),
+                "u": int(m.get("u", 0) or 0),
+                "pu": int(pu) if pu is not None and not pd.isna(pu) else -1,
+                "bids": bids,
+                "asks": asks,
+            })
+        return rows
+
+    def _read_checkpoint_file(self, path: str, lo_ts_ms: int, hi_ts_ms: int) -> list[dict]:
+        filters = [[("timestamp", ">=", lo_ts_ms), ("timestamp", "<=", hi_ts_ms)]]
+        df = self._read_parquet_safe(path, filters=filters, lo_ts_ms=lo_ts_ms, hi_ts_ms=hi_ts_ms)
+        if df is None or df.empty:
+            return []
+        rows: list[dict] = []
+        for row in df.itertuples(index=False):
+            m = row._asdict()
+            bids = {p: q for p, q in self._zip_levels(m.get("bid_prices"), m.get("bid_qtys"))}
+            asks = {p: q for p, q in self._zip_levels(m.get("ask_prices"), m.get("ask_qtys"))}
+            last_u = m.get("last_u")
+            rows.append({
+                "ts": int(m.get("timestamp", 0) or 0),
+                "last_u": int(last_u) if last_u is not None and not pd.isna(last_u) else -1,
+                "bids": bids,
+                "asks": asks,
+            })
+        return rows
+
+    @staticmethod
+    def _zip_levels(prices: Any, qtys: Any) -> list[tuple[float, float]]:
+        if prices is None or qtys is None:
+            return []
+        return [(float(p), float(q)) for p, q in zip(list(prices), list(qtys))]
+
+    @staticmethod
+    def _read_parquet_safe(
+        path: str,
+        filters: list | None = None,
+        lo_ts_ms: int | None = None,
+        hi_ts_ms: int | None = None,
+    ) -> pd.DataFrame | None:
+        """Lee un Parquet diario con predicate pushdown acotado a [lo, hi].
+
+        FIX W2: lee SOLO las filas dentro del rango (pyarrow filters) en vez
+        del día entero (~864k diff rows / ~86k checkpoints) — evita
+        multi-GB RAM + bloquear el event loop en una ventana de ≤20 min.
+        Si el kwarg `filters` falla por cualquier motivo (versión de pyarrow,
+        engine distinto, etc.), degrada graciosamente al read completo +
+        filtro en memoria a los mismos bounds — nunca lanza excepción.
+        """
+        if not os.path.isfile(path):
+            return None
+        df: pd.DataFrame | None = None
+        if filters is not None:
+            try:
+                df = pd.read_parquet(path, filters=filters)
+            except Exception as exc:
+                logger.debug(
+                    "DepthL2Reconstructor: predicate pushdown falló en %s (%s) — fallback a read completo",
+                    path, exc,
+                )
+                df = None
+        if df is None:
+            try:
+                df = pd.read_parquet(path)
+            except Exception as exc:  # archivo corrupto / ilegible → se saltea
+                logger.warning("DepthL2Reconstructor: no se pudo leer %s (%s) — se ignora", path, exc)
+                return None
+            if lo_ts_ms is not None and hi_ts_ms is not None and "timestamp" in df.columns:
+                df = df[(df["timestamp"] >= lo_ts_ms) & (df["timestamp"] <= hi_ts_ms)]
+        for col in _LIST_COLS:
+            if col in df.columns:
+                df[col] = df[col].apply(lambda v: list(v) if v is not None else [])
+        return df
+
+    # ── Reconstrucción puntual ───────────────────────────────────────────────
+
+    def _seed_checkpoint_index(self, target_ts_ms: int) -> int:
+        """Índice del último checkpoint con ts <= target_ts_ms, o -1 si no hay."""
+        # bisect_right sobre ts ordenados: primer índice con ts > target.
+        idx = bisect.bisect_right(self._ckpt_ts, target_ts_ms) - 1
+        return idx
+
+    def reconstruct_book_at(self, target_ts_ms: int) -> dict:
+        """Reconstruye el book en `target_ts_ms`.
+
+        Returns dict {bids, asks, ts, gap, checkpoint_ts}. bids/asks son dicts
+        {price: qty} con claves ordenadas (determinismo). Si no hay checkpoint
+        semilla, retorna book vacío con checkpoint_ts=-1.
+        """
+        target_ts_ms = int(target_ts_ms)
+        ci = self._seed_checkpoint_index(target_ts_ms)
+        if ci < 0:
+            return _empty_book_result(target_ts_ms, checkpoint_ts=-1, gap=False)
+
+        cp = self._checkpoints[ci]
+        bids: dict[float, float] = dict(cp["bids"])
+        asks: dict[float, float] = dict(cp["asks"])
+
+        gap = False
+        # Sembrar prev_u con el last_u del checkpoint (si es válido) para que el
+        # PRIMER diff aplicado tras el checkpoint también sea gap-checkeado
+        # contra la secuencia — de lo contrario un salto de u justo después del
+        # checkpoint (ej. diffs perdidos) pasaría desapercibido (gap:false
+        # falso negativo). Ver FIX C1.
+        prev_u: int | None = cp["last_u"] if cp["last_u"] >= 0 else None
+        for d in self._iter_applicable_diffs(cp, target_ts_ms):
+            if prev_u is not None and d["pu"] != -1 and d["pu"] != prev_u:
+                gap = True
+            self._apply_diff(bids, asks, d)
+            prev_u = d["u"]
+
+        return {
+            "bids": {k: bids[k] for k in sorted(bids, reverse=True)},
+            "asks": {k: asks[k] for k in sorted(asks)},
+            "ts": target_ts_ms,
+            "gap": gap,
+            "checkpoint_ts": int(cp["ts"]),
+        }
+
+    def _iter_applicable_diffs(self, cp: dict, target_ts_ms: int):
+        """Diffs a aplicar sobre el checkpoint `cp` hasta target, en orden.
+
+        Guarda de secuencia: si el checkpoint trae `last_u >= 0`, se aplica todo
+        diff con `u > last_u` (así los diffs same-ms ya plegados en el
+        checkpoint se saltean por id, no por timestamp). Con `last_u == -1`
+        (legacy/sin info) se cae al filtro por timestamp estricto (> cp.ts).
+        En ambos casos el límite superior es `timestamp <= target_ts_ms`.
+        """
+        last_u = cp["last_u"]
+        cp_ts = cp["ts"]
+        # Ventana candidata por timestamp: [cp_ts, target]. Los diffs están
+        # ordenados por (ts, u); recortamos por ts para no escanear todo.
+        lo = bisect.bisect_left(self._diff_ts, cp_ts)
+        hi = bisect.bisect_right(self._diff_ts, target_ts_ms)
+        for i in range(lo, hi):
+            d = self._diffs[i]
+            if last_u >= 0:
+                if d["u"] <= last_u:
+                    continue
+            else:
+                if d["ts"] <= cp_ts:
+                    continue
+            yield d
+
+    @staticmethod
+    def _apply_diff(bids: dict[float, float], asks: dict[float, float], diff: dict) -> None:
+        for price, qty in diff["bids"]:
+            if qty == 0:
+                bids.pop(price, None)
+            else:
+                bids[price] = qty
+        for price, qty in diff["asks"]:
+            if qty == 0:
+                asks.pop(price, None)
+            else:
+                asks[price] = qty
+
+    # ── Grilla reconstruida (walk-forward incremental) ───────────────────────
+
+    def iter_reconstructed_grid(
+        self,
+        start_ts_ms: int,
+        end_ts_ms: int,
+        sample_interval_ms: int,
+        bucket_size: float,
+    ) -> list[dict]:
+        """Reconstruye el book en una grilla temporal y lo bucketiza por lado.
+
+        Cada columna = {"ts", "mid", "buckets": {bucket_price: {"bid","ask"}},
+        "gap"}. Camina hacia adelante: siembra una vez desde el checkpoint más
+        cercano y aplica diffs incrementalmente a medida que `ts` avanza,
+        re-sembrando SOLO cuando cruza un checkpoint posterior (para que cada
+        columna sea idéntica a un `reconstruct_book_at` independiente en ese ts).
+
+        `mid` se computa desde el book CRUDO (best_bid/best_ask), no del
+        bucketizado.
+        """
+        start_ts_ms = int(start_ts_ms)
+        end_ts_ms = int(end_ts_ms)
+        interval = int(sample_interval_ms)
+        if interval <= 0:
+            raise ValueError("sample_interval_ms debe ser > 0")
+        if end_ts_ms < start_ts_ms:
+            return []
+
+        samples = list(range(start_ts_ms, end_ts_ms + 1, interval))
+        columns: list[dict] = []
+
+        bids: dict[float, float] = {}
+        asks: dict[float, float] = {}
+        seed_ci = -2          # -2 = aún no sembrado; -1 = sin checkpoint semilla
+        diff_cursor = 0       # próximo índice de diff a considerar
+        prev_u: int | None = None
+        gap = False
+
+        for sample_ts in samples:
+            ci = self._seed_checkpoint_index(sample_ts)
+            if ci != seed_ci:
+                # Cruzamos a un checkpoint distinto → re-sembrar.
+                seed_ci = ci
+                gap = False
+                if ci < 0:
+                    prev_u = None
+                    bids, asks = {}, {}
+                    diff_cursor = bisect.bisect_left(self._diff_ts, start_ts_ms)
+                else:
+                    cp = self._checkpoints[ci]
+                    bids = dict(cp["bids"])
+                    asks = dict(cp["asks"])
+                    # Sembrar prev_u con el last_u del checkpoint (si es
+                    # válido) — mismo razonamiento que en `reconstruct_book_at`
+                    # (FIX C1): sin esto, el primer diff aplicado tras el
+                    # re-seed nunca se gap-checkea contra la secuencia del
+                    # checkpoint.
+                    prev_u = cp["last_u"] if cp["last_u"] >= 0 else None
+                    # Cursor: primer diff con ts >= cp.ts (recorte grueso; la
+                    # guarda fina por u/ts se aplica en el loop de abajo).
+                    diff_cursor = bisect.bisect_left(self._diff_ts, cp["ts"])
+
+            if ci >= 0:
+                cp = self._checkpoints[ci]
+                last_u = cp["last_u"]
+                cp_ts = cp["ts"]
+                n = len(self._diffs)
+                while diff_cursor < n and self._diffs[diff_cursor]["ts"] <= sample_ts:
+                    d = self._diffs[diff_cursor]
+                    diff_cursor += 1
+                    if last_u >= 0:
+                        if d["u"] <= last_u:
+                            continue
+                    else:
+                        if d["ts"] <= cp_ts:
+                            continue
+                    if prev_u is not None and d["pu"] != -1 and d["pu"] != prev_u:
+                        gap = True
+                    self._apply_diff(bids, asks, d)
+                    prev_u = d["u"]
+
+            mid = compute_mid(bids, asks)
+            buckets = bucket_book(bids, asks, bucket_size)
+            columns.append({
+                "ts": int(sample_ts),
+                "mid": mid,
+                "buckets": buckets,
+                "gap": bool(gap and ci >= 0),
+            })
+
+        return columns

@@ -1,0 +1,430 @@
+"""Oráculo de fidelidad del reconstructor L2 (DepthL2Reconstructor).
+
+Sintetiza fixtures Parquet con el schema EXACTO de DepthL2RawRecorder
+(DIFF_COLS / CHECKPOINT_COLS) y valida que la reconstrucción del book coincida
+con la verdad independiente (checkpoints capturados) y con cálculos a mano.
+"""
+from __future__ import annotations
+
+import os
+from datetime import datetime, timezone
+
+import pandas as pd
+import pytest
+
+from backend.recorder.depth_l2_raw_recorder import CHECKPOINT_COLS, DIFF_COLS
+from backend.recorder.depth_l2_reconstructor import (
+    DepthL2Reconstructor,
+    bucket_book,
+    compute_mid,
+)
+
+# Base UTC fija (2026-06-01 00:00:00Z) — todo el fixture cae en un solo día.
+_BASE_MS = int(datetime(2026, 6, 1, tzinfo=timezone.utc).timestamp() * 1000)
+
+
+# ── Helpers de fixture ────────────────────────────────────────────────────────
+
+def _raw_dirs(base_data_dir: str, symbol: str = "btcusdt") -> tuple[str, str]:
+    root = os.path.join(base_data_dir, symbol, "depth_l2_raw")
+    diff_dir = os.path.join(root, "diff")
+    ckpt_dir = os.path.join(root, "checkpoint")
+    os.makedirs(diff_dir, exist_ok=True)
+    os.makedirs(ckpt_dir, exist_ok=True)
+    return diff_dir, ckpt_dir
+
+
+def _date_str(ts_ms: int) -> str:
+    return datetime.fromtimestamp(ts_ms / 1000, tz=timezone.utc).strftime("%Y-%m-%d")
+
+
+def _write_diffs(diff_dir: str, diffs: list[dict]) -> None:
+    """diffs: list de dicts con keys timestamp,U,u,pu,bids,asks.
+
+    bids/asks son dicts {price: qty}. Se serializan como list-columns.
+    """
+    by_date: dict[str, list[dict]] = {}
+    for d in diffs:
+        row = {
+            "timestamp": int(d["timestamp"]),
+            "U": int(d["U"]),
+            "u": int(d["u"]),
+            "pu": int(d["pu"]),
+            "bid_prices": [float(p) for p in d["bids"].keys()],
+            "bid_qtys": [float(q) for q in d["bids"].values()],
+            "ask_prices": [float(p) for p in d["asks"].keys()],
+            "ask_qtys": [float(q) for q in d["asks"].values()],
+        }
+        by_date.setdefault(_date_str(row["timestamp"]), []).append(row)
+    for date_str, rows in by_date.items():
+        df = pd.DataFrame(rows, columns=DIFF_COLS)
+        df.to_parquet(os.path.join(diff_dir, f"{date_str}.parquet"), compression="snappy", index=False)
+
+
+def _write_checkpoints(ckpt_dir: str, checkpoints: list[dict]) -> None:
+    """checkpoints: list de dicts con keys timestamp,last_u,bids,asks."""
+    by_date: dict[str, list[dict]] = {}
+    for c in checkpoints:
+        bids = c["bids"]
+        asks = c["asks"]
+        # Convención del recorder: bids desc, asks asc.
+        bid_items = sorted(bids.items(), key=lambda x: x[0], reverse=True)
+        ask_items = sorted(asks.items(), key=lambda x: x[0])
+        row = {
+            "timestamp": int(c["timestamp"]),
+            "bid_prices": [float(p) for p, _ in bid_items],
+            "bid_qtys": [float(q) for _, q in bid_items],
+            "ask_prices": [float(p) for p, _ in ask_items],
+            "ask_qtys": [float(q) for _, q in ask_items],
+            "last_u": int(c["last_u"]),
+        }
+        by_date.setdefault(_date_str(row["timestamp"]), []).append(row)
+    for date_str, rows in by_date.items():
+        df = pd.DataFrame(rows, columns=CHECKPOINT_COLS)
+        df.to_parquet(os.path.join(ckpt_dir, f"{date_str}.parquet"), compression="snappy", index=False)
+
+
+def _apply_diffs_to_book(book_bids: dict, book_asks: dict, diffs: list[dict]) -> tuple[dict, dict]:
+    """Verdad independiente: aplica diffs a un book (semántica absoluta)."""
+    bids = dict(book_bids)
+    asks = dict(book_asks)
+    for d in diffs:
+        for p, q in d["bids"].items():
+            if q == 0:
+                bids.pop(p, None)
+            else:
+                bids[p] = q
+        for p, q in d["asks"].items():
+            if q == 0:
+                asks.pop(p, None)
+            else:
+                asks[p] = q
+    return bids, asks
+
+
+# ── Tests ─────────────────────────────────────────────────────────────────────
+
+def test_checkpoint_to_checkpoint_fidelity(tmp_path):
+    """CORE: reconstruir en CP_{n+1}.ts partiendo de CP_n + diffs == CP_{n+1}.
+
+    Solo CP_n se persiste como checkpoint-semilla; CP_{n+1} se retiene en
+    memoria como verdad independiente (no se escribe al parquet), de modo que
+    la reconstrucción DEBE recorrer los diffs para llegar a él.
+    """
+    diff_dir, ckpt_dir = _raw_dirs(str(tmp_path))
+
+    cp_n_bids = {100_00.0: 1.0, 99_50.0: 2.0, 99_00.0: 3.0}
+    cp_n_asks = {100_50.0: 1.5, 101_00.0: 2.5, 101_50.0: 3.5}
+    cp_n_ts = _BASE_MS + 10_000
+    cp_n_last_u = 1000
+
+    # Cadena de diffs con secuencia Binance encadenada (pu = prev.u).
+    diffs = [
+        {"timestamp": cp_n_ts + 100, "U": 1001, "u": 1001, "pu": 1000,
+         "bids": {99_50.0: 5.0}, "asks": {}},                      # update nivel
+        {"timestamp": cp_n_ts + 250, "U": 1002, "u": 1002, "pu": 1001,
+         "bids": {}, "asks": {100_50.0: 0.0}},                     # remove best ask
+        {"timestamp": cp_n_ts + 400, "U": 1003, "u": 1004, "pu": 1002,
+         "bids": {98_50.0: 4.0}, "asks": {102_00.0: 6.0}},         # nuevos niveles
+        {"timestamp": cp_n_ts + 900, "U": 1005, "u": 1005, "pu": 1004,
+         "bids": {99_00.0: 0.0}, "asks": {}},                      # remove bid
+    ]
+    cp_np1_ts = cp_n_ts + 1_000
+    exp_bids, exp_asks = _apply_diffs_to_book(cp_n_bids, cp_n_asks, diffs)
+
+    _write_checkpoints(ckpt_dir, [
+        {"timestamp": cp_n_ts, "last_u": cp_n_last_u, "bids": cp_n_bids, "asks": cp_n_asks},
+    ])
+    _write_diffs(diff_dir, diffs)
+
+    r = DepthL2Reconstructor(data_dir=str(tmp_path), symbol="btcusdt")
+    r.load(cp_n_ts, cp_np1_ts)
+    book = r.reconstruct_book_at(cp_np1_ts)
+
+    assert book["bids"] == exp_bids
+    assert book["asks"] == exp_asks
+    assert book["gap"] is False
+    assert book["checkpoint_ts"] == cp_n_ts
+
+
+def test_diff_application_semantics(tmp_path):
+    """qty==0 elimina; qty>0 set/update; precio nuevo agrega nivel."""
+    diff_dir, ckpt_dir = _raw_dirs(str(tmp_path))
+    cp_ts = _BASE_MS + 5_000
+    cp_bids = {100_00.0: 1.0, 99_00.0: 2.0}
+    cp_asks = {101_00.0: 1.0}
+
+    diffs = [
+        {"timestamp": cp_ts + 100, "U": 11, "u": 11, "pu": 10,
+         "bids": {100_00.0: 0.0,          # elimina
+                  99_00.0: 7.5,           # update
+                  98_00.0: 4.0},          # agrega nuevo
+         "asks": {102_00.0: 2.0}},        # agrega nuevo ask
+    ]
+    _write_checkpoints(ckpt_dir, [{"timestamp": cp_ts, "last_u": 10, "bids": cp_bids, "asks": cp_asks}])
+    _write_diffs(diff_dir, diffs)
+
+    r = DepthL2Reconstructor(data_dir=str(tmp_path))
+    r.load(cp_ts, cp_ts + 1_000)
+    book = r.reconstruct_book_at(cp_ts + 500)
+
+    assert 100_00.0 not in book["bids"]           # eliminado
+    assert book["bids"][99_00.0] == 7.5           # actualizado
+    assert book["bids"][98_00.0] == 4.0           # agregado
+    assert book["asks"][101_00.0] == 1.0          # intacto
+    assert book["asks"][102_00.0] == 2.0          # agregado
+
+
+def test_last_u_guard_no_double_count(tmp_path):
+    """Un diff con u <= checkpoint.last_u al mismo ms NO se re-aplica."""
+    diff_dir, ckpt_dir = _raw_dirs(str(tmp_path))
+    cp_ts = _BASE_MS + 3_000
+    cp_last_u = 500
+    # Book ya tiene el nivel plegado (qty 9.0 en 100_00).
+    cp_bids = {100_00.0: 9.0}
+    cp_asks = {101_00.0: 1.0}
+
+    diffs = [
+        # Ya plegado (u == last_u, mismo ms): si se re-aplicara, pisaría 9.0 -> 1.0.
+        {"timestamp": cp_ts, "U": 500, "u": 500, "pu": 499,
+         "bids": {100_00.0: 1.0}, "asks": {}},
+        # Posterior legítimo (u > last_u).
+        {"timestamp": cp_ts + 200, "U": 501, "u": 501, "pu": 500,
+         "bids": {99_00.0: 3.0}, "asks": {}},
+    ]
+    _write_checkpoints(ckpt_dir, [{"timestamp": cp_ts, "last_u": cp_last_u, "bids": cp_bids, "asks": cp_asks}])
+    _write_diffs(diff_dir, diffs)
+
+    r = DepthL2Reconstructor(data_dir=str(tmp_path))
+    r.load(cp_ts, cp_ts + 1_000)
+    book = r.reconstruct_book_at(cp_ts + 500)
+
+    assert book["bids"][100_00.0] == 9.0   # NO pisado por el diff plegado
+    assert book["bids"][99_00.0] == 3.0    # el posterior sí se aplicó
+    assert book["gap"] is False
+
+
+def test_gap_detection(tmp_path):
+    """pu != previous.u (y pu != -1) marca gap=True."""
+    diff_dir, ckpt_dir = _raw_dirs(str(tmp_path))
+    cp_ts = _BASE_MS + 2_000
+    cp_bids = {100_00.0: 1.0}
+    cp_asks = {101_00.0: 1.0}
+
+    diffs = [
+        {"timestamp": cp_ts + 100, "U": 21, "u": 21, "pu": 20,
+         "bids": {100_00.0: 2.0}, "asks": {}},
+        # QUIEBRE: pu (99) != prev.u (21).
+        {"timestamp": cp_ts + 200, "U": 30, "u": 30, "pu": 99,
+         "bids": {100_00.0: 3.0}, "asks": {}},
+    ]
+    _write_checkpoints(ckpt_dir, [{"timestamp": cp_ts, "last_u": 20, "bids": cp_bids, "asks": cp_asks}])
+    _write_diffs(diff_dir, diffs)
+
+    r = DepthL2Reconstructor(data_dir=str(tmp_path))
+    r.load(cp_ts, cp_ts + 1_000)
+    book = r.reconstruct_book_at(cp_ts + 500)
+
+    assert book["gap"] is True
+
+
+def test_reconstruct_partial_between_checkpoints(tmp_path):
+    """Target entre dos checkpoints → aplicación parcial, book a mano."""
+    diff_dir, ckpt_dir = _raw_dirs(str(tmp_path))
+    cp_ts = _BASE_MS + 7_000
+    cp_bids = {100_00.0: 1.0, 99_00.0: 2.0}
+    cp_asks = {101_00.0: 1.0}
+
+    diffs = [
+        {"timestamp": cp_ts + 100, "U": 61, "u": 61, "pu": 60,
+         "bids": {100_00.0: 5.0}, "asks": {}},
+        {"timestamp": cp_ts + 300, "U": 62, "u": 62, "pu": 61,
+         "bids": {99_00.0: 0.0}, "asks": {}},        # este NO debe aplicarse a target=+200
+        {"timestamp": cp_ts + 500, "U": 63, "u": 63, "pu": 62,
+         "bids": {}, "asks": {101_00.0: 9.0}},
+    ]
+    _write_checkpoints(ckpt_dir, [{"timestamp": cp_ts, "last_u": 60, "bids": cp_bids, "asks": cp_asks}])
+    _write_diffs(diff_dir, diffs)
+
+    r = DepthL2Reconstructor(data_dir=str(tmp_path))
+    r.load(cp_ts, cp_ts + 1_000)
+    book = r.reconstruct_book_at(cp_ts + 200)   # solo el primer diff
+
+    assert book["bids"] == {100_00.0: 5.0, 99_00.0: 2.0}
+    assert book["asks"] == {101_00.0: 1.0}
+
+
+def test_iter_grid_buckets_mid_and_walk_forward_fidelity(tmp_path):
+    """Grilla: buckets suman por lado, mid del book crudo, y el walk-forward
+    incremental produce EXACTAMENTE los mismos books que reconstruct_book_at."""
+    diff_dir, ckpt_dir = _raw_dirs(str(tmp_path))
+    cp_ts = _BASE_MS + 1_000
+    cp_bids = {100_20.0: 1.0, 100_10.0: 2.0, 99_90.0: 3.0}
+    cp_asks = {100_50.0: 1.0, 100_60.0: 2.0, 101_10.0: 4.0}
+
+    diffs = [
+        {"timestamp": cp_ts + 500, "U": 71, "u": 71, "pu": 70,
+         "bids": {100_20.0: 5.0}, "asks": {}},
+        {"timestamp": cp_ts + 1_500, "U": 72, "u": 72, "pu": 71,
+         "bids": {99_90.0: 0.0}, "asks": {100_50.0: 8.0}},
+        {"timestamp": cp_ts + 2_500, "U": 73, "u": 73, "pu": 72,
+         "bids": {98_00.0: 6.0}, "asks": {}},
+    ]
+    # Segundo checkpoint más adelante → fuerza re-seed en la grilla.
+    cp2_ts = cp_ts + 3_000
+    cp2_bids, cp2_asks = _apply_diffs_to_book(cp_bids, cp_asks, diffs)
+    _write_checkpoints(ckpt_dir, [
+        {"timestamp": cp_ts, "last_u": 70, "bids": cp_bids, "asks": cp_asks},
+        {"timestamp": cp2_ts, "last_u": 73, "bids": cp2_bids, "asks": cp2_asks},
+    ])
+    _write_diffs(diff_dir, diffs)
+
+    bucket_size = 100.0
+    start = cp_ts
+    end = cp_ts + 4_000
+    interval = 1_000
+
+    r = DepthL2Reconstructor(data_dir=str(tmp_path))
+    r.load(start, end)
+    grid = r.iter_reconstructed_grid(start, end, interval, bucket_size)
+
+    # Fidelidad optimización vs. path naive: cada columna == reconstruct_book_at.
+    for col in grid:
+        ref = r.reconstruct_book_at(col["ts"])
+        assert col["mid"] == compute_mid(ref["bids"], ref["asks"]), f"mid mismatch @ {col['ts']}"
+        assert col["buckets"] == bucket_book(ref["bids"], ref["asks"], bucket_size), (
+            f"buckets mismatch @ {col['ts']}"
+        )
+        assert col["gap"] == ref["gap"], f"gap mismatch @ {col['ts']}"
+
+    # Sanity manual sobre la primera columna (solo checkpoint, sin diffs).
+    first = grid[0]
+    # bid buckets: floor a 100 → 100_00 (100_20 y 100_10) suma 1+2=3; 99_00 (99_90)=3.
+    assert first["buckets"][100_00.0]["bid"] == pytest.approx(3.0)
+    assert first["buckets"][99_00.0]["bid"] == pytest.approx(3.0)
+    # ask buckets: 100_00 (100_50,100_60)=1+2=3; 101_00 (101_10)=4.
+    assert first["buckets"][100_00.0]["ask"] == pytest.approx(3.0)
+    assert first["buckets"][101_00.0]["ask"] == pytest.approx(4.0)
+    # mid crudo = (best_bid 100_20 + best_ask 100_50)/2.
+    assert first["mid"] == pytest.approx((100_20.0 + 100_50.0) / 2.0)
+
+
+def test_gap_on_first_diff_after_checkpoint(tmp_path):
+    """FIX C1: si el PRIMER diff tras el checkpoint rompe la secuencia contra
+    el `last_u` del checkpoint (no contra otro diff), debe marcar gap=True.
+
+    Antes del fix, `prev_u` arrancaba en None y el guard de gap se saltaba
+    para el primer diff aplicado — un checkpoint con last_u=500 seguido de un
+    único diff con u=1000/pu=999 (perdiendo 501-999) reportaba gap:false
+    silenciosamente. Este test FALLA contra el código pre-fix (gap queda
+    False) y PASA post-fix (prev_u sembrado desde cp['last_u']).
+    """
+    diff_dir, ckpt_dir = _raw_dirs(str(tmp_path))
+    cp_ts = _BASE_MS + 4_000
+    cp_last_u = 500
+    cp_bids = {100_00.0: 1.0}
+    cp_asks = {101_00.0: 1.0}
+
+    diffs = [
+        # Quiebre real: pu=999 != cp.last_u=500 — se perdieron los diffs 501-999.
+        {"timestamp": cp_ts + 100, "U": 1000, "u": 1000, "pu": 999,
+         "bids": {100_00.0: 2.0}, "asks": {}},
+    ]
+    _write_checkpoints(ckpt_dir, [{"timestamp": cp_ts, "last_u": cp_last_u, "bids": cp_bids, "asks": cp_asks}])
+    _write_diffs(diff_dir, diffs)
+
+    r = DepthL2Reconstructor(data_dir=str(tmp_path))
+    r.load(cp_ts, cp_ts + 1_000)
+    book = r.reconstruct_book_at(cp_ts + 500)
+
+    assert book["gap"] is True
+
+
+def test_gap_on_first_diff_after_checkpoint_via_grid(tmp_path):
+    """Mismo escenario que arriba pero a través de `iter_reconstructed_grid`
+    (walk-forward incremental) — la(s) columna(s) posteriores al re-seed
+    deben heredar gap=True."""
+    diff_dir, ckpt_dir = _raw_dirs(str(tmp_path))
+    cp_ts = _BASE_MS + 4_000
+    cp_last_u = 500
+    cp_bids = {100_00.0: 1.0}
+    cp_asks = {101_00.0: 1.0}
+
+    diffs = [
+        {"timestamp": cp_ts + 100, "U": 1000, "u": 1000, "pu": 999,
+         "bids": {100_00.0: 2.0}, "asks": {}},
+    ]
+    _write_checkpoints(ckpt_dir, [{"timestamp": cp_ts, "last_u": cp_last_u, "bids": cp_bids, "asks": cp_asks}])
+    _write_diffs(diff_dir, diffs)
+
+    r = DepthL2Reconstructor(data_dir=str(tmp_path))
+    r.load(cp_ts, cp_ts + 1_000)
+    grid = r.iter_reconstructed_grid(cp_ts, cp_ts + 1_000, 100, 100.0)
+
+    # Las columnas en/después de que el diff con el quiebre se aplicó (ts >=
+    # cp_ts + 100) deben reportar gap=True.
+    post_diff_cols = [c for c in grid if c["ts"] >= cp_ts + 100]
+    assert len(post_diff_cols) > 0
+    assert all(c["gap"] is True for c in post_diff_cols)
+
+
+def test_no_false_positive_gap_on_clean_first_diff(tmp_path):
+    """Caso limpio: el primer diff tras el checkpoint SÍ encadena con
+    last_u (pu == last_u) → gap debe seguir False (no falso positivo tras
+    el fix C1)."""
+    diff_dir, ckpt_dir = _raw_dirs(str(tmp_path))
+    cp_ts = _BASE_MS + 4_000
+    cp_last_u = 500
+    cp_bids = {100_00.0: 1.0}
+    cp_asks = {101_00.0: 1.0}
+
+    diffs = [
+        {"timestamp": cp_ts + 100, "U": 501, "u": 501, "pu": 500,
+         "bids": {100_00.0: 2.0}, "asks": {}},
+    ]
+    _write_checkpoints(ckpt_dir, [{"timestamp": cp_ts, "last_u": cp_last_u, "bids": cp_bids, "asks": cp_asks}])
+    _write_diffs(diff_dir, diffs)
+
+    r = DepthL2Reconstructor(data_dir=str(tmp_path))
+    r.load(cp_ts, cp_ts + 1_000)
+    book = r.reconstruct_book_at(cp_ts + 500)
+
+    assert book["gap"] is False
+
+
+def test_stale_checkpoint_beyond_lookback_not_loaded(tmp_path):
+    """FIX W1/W2: un checkpoint más viejo que CHECKPOINT_LOOKBACK_MS respecto
+    de `start_ts_ms` (recorder detenido) NO se carga como semilla — evita
+    servir un book día-viejo como `available:true, gap:false`."""
+    from backend.recorder.depth_l2_reconstructor import CHECKPOINT_LOOKBACK_MS
+
+    diff_dir, ckpt_dir = _raw_dirs(str(tmp_path))
+    window_start = _BASE_MS + 50_000_000  # bien entrado el mismo día sintético
+    stale_ts = window_start - CHECKPOINT_LOOKBACK_MS - 60_000  # 1 min más viejo que el lookback
+
+    _write_checkpoints(ckpt_dir, [
+        {"timestamp": stale_ts, "last_u": 10, "bids": {100_00.0: 1.0}, "asks": {101_00.0: 1.0}},
+    ])
+
+    r = DepthL2Reconstructor(data_dir=str(tmp_path))
+    r.load(window_start, window_start + 60_000)
+
+    assert r.checkpoint_count == 0
+    grid = r.iter_reconstructed_grid(window_start, window_start + 60_000, 30_000, 100.0)
+    assert all(c["buckets"] == {} and c["mid"] is None for c in grid)
+
+
+def test_missing_data_graceful(tmp_path):
+    """Directorio inexistente → book vacío, sin excepción."""
+    r = DepthL2Reconstructor(data_dir=str(tmp_path / "nope"), symbol="btcusdt")
+    r.load(_BASE_MS, _BASE_MS + 10_000)
+
+    book = r.reconstruct_book_at(_BASE_MS + 5_000)
+    assert book["bids"] == {}
+    assert book["asks"] == {}
+    assert book["checkpoint_ts"] == -1
+    assert book["gap"] is False
+
+    grid = r.iter_reconstructed_grid(_BASE_MS, _BASE_MS + 3_000, 1_000, 100.0)
+    assert len(grid) == 4
+    assert all(c["buckets"] == {} and c["mid"] is None for c in grid)

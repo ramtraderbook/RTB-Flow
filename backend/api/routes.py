@@ -2059,3 +2059,118 @@ async def get_backtest_trades(run_id: int) -> list:
     if not _app_state or not _app_state.db:
         raise HTTPException(status_code=503, detail="Base de datos no disponible")
     return await _app_state.db.get_backtest_trades(run_id)
+
+
+# ── Historial de profundidad L2 reconstruido (heatmap backfill) ───────────────
+
+_DEPTH_HISTORY_WINDOW_MS = {
+    "2m": 120_000,
+    "5m": 300_000,
+    "10m": 600_000,
+    "20m": 1_200_000,
+}
+_DEPTH_HISTORY_VALID_BUCKETS = (100, 500)
+_DEPTH_HISTORY_SAMPLE_MS = 1_000
+_DEPTH_HISTORY_MAX_COLUMNS = 1_200
+
+
+@router.get("/dom/depth-history")
+async def get_depth_history(
+    window: str = Query(default="2m", description="Ventana: 2m | 5m | 10m | 20m"),
+    bucket: int = Query(default=100, description="Tamaño de bucket en USD: 100 | 500"),
+    end: Optional[int] = Query(default=None, description="Fin de ventana en ms epoch (default: ahora)"),
+) -> dict:
+    """Liquidez L2 histórica reconstruida desde los diffs + checkpoints crudos.
+
+    Reconstruye el order book en una grilla temporal sobre `[end - ventana, end]`
+    y lo bucketiza por lado para que un heatmap pueda backfillear liquidez
+    histórica. Solo lectura, determinístico (usa el `timestamp` grabado).
+
+    Si todavía no hay datos L2 grabados (dirs/archivos ausentes o vacíos),
+    devuelve 200 con `available=false` y `columns=[]` — nunca 500 (es el estado
+    esperado hoy, con el recorder recién mergeado).
+
+    Args:
+        window: Duración de la ventana — `2m`, `5m`, `10m` o `20m`.
+        bucket: Tamaño de bucket en USD — `100` o `500` (convención floor).
+        end: Fin de ventana en ms epoch. Default: ahora (wall-clock).
+
+    Returns:
+        {columns, bucket_size, window, sample_interval_ms, available}
+    """
+    import math
+
+    from backend.config import settings
+    from backend.recorder.depth_l2_reconstructor import DepthL2Reconstructor
+
+    if window not in _DEPTH_HISTORY_WINDOW_MS:
+        raise HTTPException(
+            status_code=400,
+            detail=f"window inválido: {window!r}. Válidos: {list(_DEPTH_HISTORY_WINDOW_MS)}",
+        )
+    if bucket not in _DEPTH_HISTORY_VALID_BUCKETS:
+        raise HTTPException(
+            status_code=400,
+            detail=f"bucket inválido: {bucket!r}. Válidos: {list(_DEPTH_HISTORY_VALID_BUCKETS)}",
+        )
+
+    duration_ms = _DEPTH_HISTORY_WINDOW_MS[window]
+    end_ms = int(end) if end is not None else int(time.time() * 1000)
+    start_ms = end_ms - duration_ms
+
+    # Cap de columnas: sube el intervalo de muestreo si la ventana produciría
+    # más de _DEPTH_HISTORY_MAX_COLUMNS columnas (protege el event loop).
+    sample_interval_ms = _DEPTH_HISTORY_SAMPLE_MS
+    n_cols = duration_ms // sample_interval_ms + 1
+    if n_cols > _DEPTH_HISTORY_MAX_COLUMNS:
+        sample_interval_ms = math.ceil(duration_ms / (_DEPTH_HISTORY_MAX_COLUMNS - 1))
+
+    symbol = getattr(settings, "symbol", "BTCUSDT").lower()
+
+    empty_payload = {
+        "columns": [],
+        "bucket_size": bucket,
+        "window": window,
+        "sample_interval_ms": sample_interval_ms,
+        "available": False,
+    }
+
+    try:
+        reconstructor = DepthL2Reconstructor(data_dir="data", symbol=symbol)
+        # Reconstrucción CPU-bound (I/O parquet + apply de diffs): fuera del
+        # event loop, en el default executor.
+        columns = await asyncio.to_thread(
+            _reconstruct_depth_history_grid,
+            reconstructor,
+            start_ms,
+            end_ms,
+            sample_interval_ms,
+            float(bucket),
+        )
+    except Exception as exc:  # nunca 500: degradar a vacío
+        logger.warning("get_depth_history: fallo reconstruyendo L2 (%s) — devuelvo vacío", exc)
+        return empty_payload
+
+    if reconstructor.checkpoint_count == 0:
+        return empty_payload
+
+    return {
+        "columns": columns,
+        "bucket_size": bucket,
+        "window": window,
+        "sample_interval_ms": sample_interval_ms,
+        "available": True,
+    }
+
+
+def _reconstruct_depth_history_grid(
+    reconstructor: "DepthL2Reconstructor",
+    start_ms: int,
+    end_ms: int,
+    sample_interval_ms: int,
+    bucket_size: float,
+) -> list[dict]:
+    reconstructor.load(start_ms, end_ms)
+    if reconstructor.checkpoint_count == 0:
+        return []
+    return reconstructor.iter_reconstructed_grid(start_ms, end_ms, sample_interval_ms, bucket_size)

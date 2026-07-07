@@ -12,6 +12,20 @@ export interface Column {
   ts: number
   price: number
   buckets: Map<number, BucketDepth>
+  /** Whether this sample's reconstructed book had a sequence gap (only set
+   * for historical columns coming from the backend reconstructor — live
+   * columns built from the WS feed leave this undefined). */
+  gap?: boolean
+}
+
+/** Shape of a single row from `GET /api/dom/depth-history`. Bucket keys are
+ * bucket-floor prices serialized as STRINGS ("100000.0"); `mid` maps to
+ * `Column.price` and may be null when no book existed for that sample. */
+export interface DepthHistoryApiRow {
+  ts: number
+  mid: number | null
+  buckets: Record<string, { bid: number; ask: number }>
+  gap?: boolean
 }
 
 export interface DepthHistoryOptions {
@@ -60,6 +74,11 @@ interface ModuleState {
   /** Bumped on every mutation of `columns` (append or reset) — see
    * `DepthHistorySnapshot.revision` for why this exists. */
   revision: number
+  /** Set of bucket sizes whose historical backfill has already been seeded.
+   * Guards against duplicate prepends on component remount (the buffer is an
+   * app-lifetime singleton). Cleared for a bucket size when it is switched
+   * away from (buffer resets), so returning to it re-seeds. */
+  seededBuckets: Set<number>
 }
 
 const moduleState: ModuleState = {
@@ -69,6 +88,7 @@ const moduleState: ModuleState = {
   subscribed: false,
   listeners: new Set(),
   revision: 0,
+  seededBuckets: new Set(),
 }
 
 function buildColumn(bucketSize: number): Column | null {
@@ -128,12 +148,83 @@ function notifyListeners() {
   moduleState.listeners.forEach((cb) => cb())
 }
 
+/** Adapts one API row into a `Column`, or `null` if it should be skipped.
+ * Skips rows with a null/non-finite `mid` (no book at that sample) or with no
+ * usable buckets. Bucket keys arrive as strings and are parsed to numbers. */
+export function columnFromApiRow(row: DepthHistoryApiRow | null | undefined): Column | null {
+  if (!row) return null
+  const price = row.mid
+  if (price == null || !Number.isFinite(price)) return null
+
+  const buckets = new Map<number, BucketDepth>()
+  const src = row.buckets || {}
+  for (const key of Object.keys(src)) {
+    const p = parseFloat(key)
+    if (!Number.isFinite(p)) continue
+    const v = src[key]
+    const bid = Number(v?.bid)
+    const ask = Number(v?.ask)
+    buckets.set(p, {
+      bid: Number.isFinite(bid) ? bid : 0,
+      ask: Number.isFinite(ask) ? ask : 0,
+    })
+  }
+  if (buckets.size === 0) return null
+
+  const ts = Number(row.ts)
+  return { ts: Number.isFinite(ts) ? ts : Date.now(), price, buckets, gap: !!row.gap }
+}
+
+/**
+ * Seeds the ring buffer with historical (older) columns fetched from the
+ * backend, prepending them BEFORE the current live columns so the heatmap
+ * shows history immediately on cold start, then keeps live-appending.
+ *
+ * Best-effort augmentation with two guards:
+ *  - Stale response: ignored if `bucketSize` no longer matches the module's
+ *    current bucket size (the user switched buckets while the fetch was in
+ *    flight — those columns were bucketed differently and must not be mixed).
+ *  - Duplicate seed: ignored if this bucket size was already seeded (prevents
+ *    re-prepending the same history when the component remounts, since the
+ *    buffer survives for the app lifetime).
+ */
+/** Whether `bucketSize` has already been seeded from the backend history
+ * endpoint (successfully, even if the response had zero columns). Callers
+ * (e.g. `LiquidityHeatmap`) use this to skip a redundant network fetch on
+ * remount — the seed guard inside `seedDepthHistory` only prevents the
+ * buffer mutation, not the fetch itself. */
+export function isDepthHistorySeeded(bucketSize: number): boolean {
+  return moduleState.seededBuckets.has(bucketSize)
+}
+
+export function seedDepthHistory(bucketSize: number, columns: Column[]) {
+  if (bucketSize !== moduleState.bucketSize) return
+  if (moduleState.seededBuckets.has(bucketSize)) return
+
+  // Mark seeded even if there are no columns, so an available-but-empty
+  // response is not re-fetched-and-seeded on every remount.
+  moduleState.seededBuckets.add(bucketSize)
+  if (columns.length === 0) return
+
+  // History is older → goes in front of any live columns, preserving the
+  // API's chronological order.
+  moduleState.columns = columns.concat(moduleState.columns)
+  if (moduleState.columns.length > MAX_COLS) {
+    moduleState.columns.splice(0, moduleState.columns.length - MAX_COLS)
+  }
+  moduleState.revision += 1
+  notifyListeners()
+}
+
 /** Changing the bucket size is a genuine re-aggregation — old columns used a
  * different bucketing and would render incorrectly if kept, so the buffer
  * resets. Window (maxCols) changes do NOT go through this path — they only
  * affect how many of the buffered columns the component slices off. */
 function setBucketSize(bs: number) {
   if (bs === moduleState.bucketSize) return
+  // Clear the seeded flag for the size we're leaving so returning to it later
+  // (buffer now empty) can re-seed its historical backfill.
+  moduleState.seededBuckets.delete(moduleState.bucketSize)
   moduleState.bucketSize = bs
   moduleState.columns = []
   moduleState.lastSampleAt = 0
@@ -167,6 +258,7 @@ export function __resetDepthHistoryForTest() {
   moduleState.lastSampleAt = 0
   moduleState.listeners.clear()
   moduleState.revision = 0
+  moduleState.seededBuckets.clear()
 }
 
 export default function useDepthHistory(options: DepthHistoryOptions = {}): DepthHistorySnapshot {
