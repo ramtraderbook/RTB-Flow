@@ -15,7 +15,7 @@ Son **complementarias, no redundantes**: Passive Levels te dice *dónde están l
 
 ## Estructura UI compartida
 
-### Wrapper `frontend/src/components/DomPanel.jsx`
+### Wrapper `frontend/src/components/DomPanel.tsx`
 
 Renderiza el header con tab switcher **LEVELS / OB CHANGES** y monta condicionalmente uno u otro componente body. La tab activa se persiste en `localStorage` bajo `rtbflow_dom_panel_tab`.
 
@@ -310,7 +310,7 @@ Cada fila tiene un solo lado poblado (`added > 0 && subtracted == 0` o viceversa
 
 ### Frontend
 
-- Componente: [`OrderBookChangesTable.jsx`](../frontend/src/components/OrderBookChangesTable.jsx).
+- Componente: [`OrderBookChangesTable.tsx`](../frontend/src/components/OrderBookChangesTable.tsx).
 - **Window** persistido en `rtbflow_orderbook_changes_window`.
 - **Bucket** persistido en `rtbflow_orderbook_changes_bucket`.
 - Polling cada 30s (alineado con cache backend). Cambiar window o bucket dispara fetch inmediato.
@@ -456,4 +456,4 @@ read-only, sin impacto en signal-engine/backtest:
 
 ### Non-goals
 
-Overlay de deltas de trades agresivos (futuro); cualquier cambio Nautilus/backtest.
+Cualquier cambio Nautilus/backtest. (El overlay de deltas de trades agresivos ya no es un non-goal: `LiquidityHeatmap.tsx` tiene un toggle `showTrades` que lo implementa.)

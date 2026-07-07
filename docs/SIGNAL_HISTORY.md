@@ -2,9 +2,9 @@
 
 Panel de alertas discretas en tiempo real. Detecta **edges** (cambios de estado) en los indicadores y los muestra como un feed cronológico filtrable. Es **100% frontend** — no hace llamadas HTTP ni tiene suscripción WebSocket propia.
 
-**Frontend:** `frontend/src/components/signals/SignalsHistoryPanel.jsx`  
+**Frontend:** `frontend/src/components/signals/SignalsHistoryPanel.tsx`  
 **Título:** `HISTÓRICO DE SEÑALES`  
-**Montado en:** `frontend/src/pages/TradingPage.jsx` — columna 5 del grid responsive
+**Montado en:** `frontend/src/pages/TradingPage.tsx` — columna 5 del grid responsive
 
 ---
 
@@ -12,10 +12,10 @@ Panel de alertas discretas en tiempo real. Detecta **edges** (cambios de estado)
 
 | Componente | Estado | Descripción |
 |-----------|--------|-------------|
-| `frontend/src/components/signals/SignalsHistoryPanel.jsx` | **ACTIVO** | Panel en uso. Detecta edges en indicadores frontend. |
-| `frontend/src/components/SignalHistoryTable.jsx` | **CÓDIGO MUERTO** | Removido del dashboard. Lee `useStore.signals` (señales del Motor de Señales LONG/SHORT). No se renderiza en ningún lugar. |
+| `frontend/src/components/signals/SignalsHistoryPanel.tsx` | **ACTIVO** | Panel en uso. Detecta edges en indicadores frontend. |
+| `frontend/src/components/SignalHistoryTable.jsx` | **ELIMINADO** | Ya no existe en el repo. Leía `useStore.signals` (señales del Motor de Señales LONG/SHORT). Fue borrado del dashboard y del árbol de archivos. |
 
-El backend (`database.py` tabla `signal_history`, `GET /api/signals/history`) alimentaba el componente **removido**, no el activo.
+El backend (`database.py` tabla `signal_history`, `GET /api/signals/history`) alimentaba el componente **eliminado**, no el activo.
 
 ---
 
@@ -28,26 +28,26 @@ Binance WS
 ws_server.py → type:"indicator_update" (ciclo 2s)
     │
     ▼
-useStore.js
+useStore.ts
   state.indicators  { general, orderflow }
   state.oi          { flush, divergence, trend_*, percentile_* }
   state.price       { last }
   state.lastUpdate  ← trigger de re-render
     │
     ▼
-useSignalDetector.js  (montado una vez en App.jsx — side-effect puro)
+useSignalDetector.ts  (montado una vez en App.tsx — side-effect puro)
   buildSnapshot(state) → snap { indicators.general, indicators.orderflow, oi, price }
   for each detector in signalsCatalog:
     result = detector.extract(currSnap, prevSnap)
     if result && debounce(2s) OK → pushSignal(...)
     │
     ▼
-signalsStore.js (Zustand separado de useStore)
+signalsStore.ts (Zustand separado de useStore)
   signals[] — FIFO buffer, máximo 500 entradas
   filters   { CRITICAL, IMPORTANT, INFO }
     │
     ▼
-SignalsHistoryPanel.jsx
+SignalsHistoryPanel.tsx
   lee signals + filters → filtra + ordena DESC por ts → tabla
 ```
 
@@ -85,7 +85,7 @@ SignalsHistoryPanel.jsx
 
 ## signalsCatalog.js
 
-**Archivo:** `frontend/src/config/signalsCatalog.js` (~1187 líneas, ~170 detectores)
+**Archivo:** `frontend/src/config/signalsCatalog.js` (~1196 líneas, ~170 detectores)
 
 Cada detector tiene la estructura:
 
@@ -104,7 +104,7 @@ Cada detector tiene la estructura:
 Reglas del catálogo:
 - `extract` debe detectar un **edge** (transición), no un estado continuo. Si el valor es el mismo que en `prev`, no emitir.
 - Si `prev === null` (primer snapshot): no emitir nunca (evita flood al conectar).
-- El debounce de 2s se aplica **por `id`** en `useSignalDetector.js`, no dentro del detector.
+- El debounce de 2s se aplica **por `id`** en `useSignalDetector.ts`, no dentro del detector.
 
 **Módulos cubiertos:** 3.0 (general) y 3.1 (orderflow).
 
@@ -115,9 +115,9 @@ Reglas del catálogo:
 
 ---
 
-## signalsStore.js
+## signalsStore.ts
 
-**Archivo:** `frontend/src/stores/signalsStore.js`
+**Archivo:** `frontend/src/stores/signalsStore.ts`
 
 Zustand store independiente de `useStore`.
 
@@ -131,15 +131,15 @@ Zustand store independiente de `useStore`.
 
 ---
 
-## Componente removido — SignalHistoryTable.jsx
+## Componente eliminado — SignalHistoryTable.jsx
 
-`frontend/src/components/SignalHistoryTable.jsx` (108 líneas) — **código muerto**.
+`frontend/src/components/SignalHistoryTable.jsx` — **ya no existe**. Fue borrado del árbol de archivos (no queda ni el `.jsx` ni un `.tsx` equivalente).
 
-Mostraba señales del Motor de Señales (LONG/SHORT/CLOSE_LONG/CLOSE_SHORT) desde `useStore.signals` (buffer max 50). Fue explícitamente removido de `TradingPage.jsx` junto con `SignalPanel`, `StrategiesTable` y `P1AlertsPanel`.
+Mostraba señales del Motor de Señales (LONG/SHORT/CLOSE_LONG/CLOSE_SHORT) desde `useStore.signals` (buffer max 50). Fue explícitamente removido de `TradingPage.tsx` junto con `SignalPanel`, `StrategiesTable` y `P1AlertsPanel`, y luego eliminado del repo.
 
 El backend correspondiente sigue existente pero sin consumidor activo:
 - **Tabla SQLite:** `signal_history` en `backend/storage/database.py` (líneas 56–71)
-- **Endpoint REST:** `GET /api/signals/history?limit=50` en `backend/api/routes.py` (líneas 1529–1534)
-- **Escritura:** `backend/main.py` líneas 865–903 via `WriteQueue`
+- **Endpoint REST:** `GET /api/signals/history?limit=50` — `get_signal_history` en `backend/api/routes.py` (líneas 1717–1723)
+- **Escritura:** `_persist_signal_history` en `backend/main.py` (líneas 993–1030) via `WriteQueue`
 
 No eliminar ese código backend sin evaluar si se reutilizará en Paso 8 (Motor de Ejecución).

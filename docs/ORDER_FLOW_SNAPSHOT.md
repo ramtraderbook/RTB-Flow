@@ -2,7 +2,7 @@
 
 Panel compacto de lectura operativa. Combina métricas de Order Flow por timeframe con contexto global de mercado. Es **read-only** — consume indicadores, no genera señales.
 
-**Frontend:** `frontend/src/components/FootprintLiveTable.jsx`  
+**Frontend:** `frontend/src/components/FootprintLiveTable.tsx`  
 **Título:** `ORDER FLOW SNAPSHOT` / subtítulo: `Footprint + contexto`
 
 ---
@@ -19,10 +19,10 @@ IndicatorRegistry  (backend/indicators/)
 ws_server.py  →  type:"snapshot" (inicial)  +  type:"indicator_update" (ciclo 2s)
       │
       ▼
-useStore.js  →  state.indicators  +  state.oi
+useStore.ts  →  state.indicators  +  state.oi
       │
       ▼
-FootprintLiveTable.jsx
+FootprintLiveTable.tsx
 ```
 
 El componente suscribe exactamente a dos slices del store:
