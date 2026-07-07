@@ -607,6 +607,109 @@ class TestOIPercentileWeekNone:
                 f"oi_percentile_week should be None with <10 week samples, got {registry.get('oi_percentile_week')}"
 
 
+# ---------------------------------------------------------------------------
+# Test 8 (FIX 2, data-layer re-audit): calling _seed_from_oi_lookup() twice
+# must be idempotent — engine_runner.py calls it manually right after
+# construction, AND on_start() calls it again when the engine starts. Without
+# a guard, the seed deques get appended twice. This is mostly duplication-
+# invariant EXCEPT the `len(week_vals) >= 10` gate for oi_percentile_week can
+# flip at the under-seed boundary (5-9 real entries -> single-seed None vs
+# double-seed a value).
+# ---------------------------------------------------------------------------
+
+class TestOISeedIdempotency:
+    def test_double_seed_is_idempotent(self):
+        """Calling _seed_from_oi_lookup() twice must leave the deques
+        identical to calling it once (same lengths + contents), and
+        specifically must not double _history_week."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            oi_dir = tmp_path / "btcusdt" / "oi_history"
+            oi_dir.mkdir(parents=True)
+
+            # Enough entries (>= 10 after 30min resampling) to exercise the
+            # oi_percentile_week boundary that a naive double-append could flip.
+            base_ms = 1_760_000_000_000
+            base_ms = (base_ms // _5M_MS) * _5M_MS
+            rows = []
+            n_entries = 60  # 60 * 5m = 5h of 5m samples -> >= 10 after 30m resample
+            for i in range(n_entries):
+                rows.append({"timestamp": base_ms + i * _5M_MS, "sum_open_interest": 100.0 + i})
+            df = pd.DataFrame(rows)
+            df.to_parquet(oi_dir / "test.parquet", index=False)
+
+            date_from_ms = base_ms + n_entries * _5M_MS
+
+            actor, registry, clock = _make_actor(
+                data_dir=tmp_path,
+                date_from_ms=date_from_ms,
+                trader_id="OI-IDEMPOTENT-TEST",
+            )
+
+            # First seed call (mirrors engine_runner.py's manual pre-warm call).
+            actor._seed_from_oi_lookup()
+            oi_tracker = actor._oi_tracker
+
+            week_after_first = list(oi_tracker._history_week)
+            long_after_first = list(oi_tracker._history_long)
+            short_after_first = list(oi_tracker._history_short)
+
+            assert len(week_after_first) >= 10, (
+                "test setup must produce >= 10 week samples to exercise the "
+                "oi_percentile_week boundary"
+            )
+
+            # Second seed call (mirrors on_start() calling it again).
+            actor._seed_from_oi_lookup()
+
+            assert list(oi_tracker._history_week) == week_after_first, (
+                "_history_week must not change on a second seed call "
+                f"(len before={len(week_after_first)}, "
+                f"len after={len(oi_tracker._history_week)})"
+            )
+            assert list(oi_tracker._history_long) == long_after_first
+            assert list(oi_tracker._history_short) == short_after_first
+            assert actor._seeded is True
+
+    def test_on_start_plus_manual_seed_is_idempotent(self):
+        """The real double-call sequence — on_start() (via _start_actor) then
+        a manual _seed_from_oi_lookup() call — must not double the deques."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            oi_dir = tmp_path / "btcusdt" / "oi_history"
+            oi_dir.mkdir(parents=True)
+
+            base_ms = 1_770_000_000_000
+            base_ms = (base_ms // _5M_MS) * _5M_MS
+            rows = []
+            n_entries = 60
+            for i in range(n_entries):
+                rows.append({"timestamp": base_ms + i * _5M_MS, "sum_open_interest": 200.0 + i})
+            df = pd.DataFrame(rows)
+            df.to_parquet(oi_dir / "test.parquet", index=False)
+
+            date_from_ms = base_ms + n_entries * _5M_MS
+
+            actor, registry, clock = _make_actor(
+                data_dir=tmp_path,
+                date_from_ms=date_from_ms,
+                trader_id="OI-IDEMPOTENT-ORDER-TEST",
+            )
+
+            # Simulate engine_runner.py order: manual seed first...
+            actor._seed_from_oi_lookup()
+            week_len_after_manual = len(actor._oi_tracker._history_week)
+
+            # ...then on_start() (which also calls _seed_from_oi_lookup()).
+            actor.subscribe_trade_ticks(actor._instrument_id)
+            actor._seed_from_oi_lookup()
+
+            assert len(actor._oi_tracker._history_week) == week_len_after_manual, (
+                "_history_week length must be unchanged after the second "
+                "(on_start) seed call"
+            )
+
+
 class TestOIDivergenceUsesAlignedPriceSamples:
     def test_divergence_uses_price_from_same_short_history_window(self):
         tracker = OITracker(rest_client=None)

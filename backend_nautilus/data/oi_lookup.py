@@ -7,8 +7,16 @@ fabricated an impossible value (BTC perp OI is never 0.0) whenever OI data was
 missing (pre-2026-02-13, or any gap). That produced false "OI collapsed -100%"
 / pinned-percentile signals downstream. Per the data-layer-audit fix (FIX A/G1),
 `get()` now returns `None` on miss so consumers can explicitly SKIP the period
-instead of doing arithmetic on a fabricated 0.0. Map construction (dict of
-snap_ms -> oi) is UNCHANGED and stays byte-exact with the legacy construction.
+instead of doing arithmetic on a fabricated 0.0.
+
+FIX 1 (data-layer re-audit, robustness): the map KEY is now snapped to the
+5-minute boundary at build time (`(ts // 300_000) * 300_000`), matching the
+snap applied to the QUERY in `get()`. With real OI parquet data (always
+exactly 5m-aligned) this is a NO-OP — snapped key == raw key, byte-exact with
+the legacy construction. It only changes behavior if a future OI parquet ever
+contained a non-5m-aligned timestamp (API jitter, format change): without the
+snap, every lookup for that period would silently miss (return None) even
+though the sample was present, one bucket away from where `get()` looks.
 
 Usage:
     lookup = OILookup(data_dir)
@@ -26,18 +34,27 @@ logger = logging.getLogger(__name__)
 
 
 class OILookup:
-    """OI history lookup: byte-exact map construction, graceful-degradation get().
+    """OI history lookup: 5m-snapped map construction, graceful-degradation get().
 
-    Construction (replay.py:730-739, unchanged):
+    Construction (replay.py:730-739 base, with an intentional deviation):
         oi_dir = os.path.join(data_dir, symbol.lower(), "oi_history")
         for fname in sorted(os.listdir(oi_dir)):
             if fname.endswith(".parquet"):
                 try:
                     df_oi = pd.read_parquet(...)
                     for row in df_oi.itertuples(index=False):
-                        oi_lookup[int(row.timestamp)] = float(row.sum_open_interest)
+                        key_ms = (int(row.timestamp) // 300_000) * 300_000
+                        oi_lookup[key_ms] = float(row.sum_open_interest)
                 except Exception:
                     pass
+
+    FIX 1 (data-layer re-audit, robustness): unlike the retired legacy, the
+    map key is snapped to the 5m boundary (matching the snap `get()` already
+    applies to the query) instead of using the raw parquet timestamp
+    verbatim. On real OI data — always exactly 5m-aligned — snapped key ==
+    raw key, so this is byte-exact/no-op with the legacy construction. It
+    only matters as a robustness net against a hypothetical future
+    non-5m-aligned OI parquet, where it prevents a silent, avoidable miss.
 
     FIX C (G4): accepts both `sum_open_interest` (snake_case) and
     `sumOpenInterest` (camelCase) column names — `data_loader.py`'s
@@ -80,7 +97,11 @@ class OILookup:
                             )
                             continue
                         for row in df_oi.itertuples(index=False):
-                            self.map[int(row.timestamp)] = float(getattr(row, oi_col))
+                            # FIX 1: snap the key to the 5m boundary (no-op on
+                            # real 5m-aligned data; robustness net if a future
+                            # OI parquet is ever not exactly 5m-aligned).
+                            key_ms = (int(row.timestamp) // 300_000) * 300_000
+                            self.map[key_ms] = float(getattr(row, oi_col))
                     except Exception as exc:
                         logger.warning(
                             "OILookup: failed to read %s — skipping file. Error: %s",

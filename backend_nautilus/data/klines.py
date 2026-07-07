@@ -126,7 +126,7 @@ def load_klines_1m_df(
 
     all_df["open_time"] = all_df["open_time"].astype("int64")
     all_df = all_df[all_df["open_time"] < replay_start_ms]
-    all_df = all_df.sort_values("open_time").reset_index(drop=True)
+    all_df = all_df.sort_values("open_time", kind="mergesort").reset_index(drop=True)
 
     _klines_cache[cache_key] = all_df
     return all_df
@@ -178,7 +178,7 @@ def aggregate_klines(
 
     filtered = all_df.loc[mask].copy()
     filtered["bucket_key"] = filtered["open_time"] // interval_ms
-    filtered = filtered.sort_values("open_time")
+    filtered = filtered.sort_values("open_time", kind="mergesort")
 
     agg_dict: dict[str, tuple] = {
         "open": ("open", "first"),

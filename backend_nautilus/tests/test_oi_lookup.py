@@ -75,6 +75,32 @@ def test_5m_snapping_floor():
 
 
 # ---------------------------------------------------------------------------
+# A.2b — FIX 1: map key is snapped at build time (robustness net for
+# non-5m-aligned OI timestamps, e.g. API jitter / future format change).
+# ---------------------------------------------------------------------------
+
+def test_non_aligned_timestamp_key_is_snapped():
+    """A parquet with a NON-5m-aligned OI timestamp must still be findable
+    via get() on the snapped period — the map key is snapped at build time,
+    not just the query."""
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_path = Path(tmp)
+        oi_dir = tmp_path / "btcusdt" / "oi_history"
+        oi_dir.mkdir(parents=True)
+        base_snap_ms = 1_000_000 * 300_000
+        jittered_ts = base_snap_ms + 123  # 123ms off the 5m boundary
+        df = pd.DataFrame({"timestamp": [jittered_ts], "sum_open_interest": [99.9]})
+        df.to_parquet(oi_dir / "jittered.parquet", index=False)
+
+        lookup = OILookup(tmp_path)
+
+        # The map key itself is snapped, not the raw jittered timestamp.
+        assert lookup.map == {base_snap_ms: 99.9}
+        # get() on the snapped period finds the value.
+        assert lookup.get(base_snap_ms) == 99.9
+
+
+# ---------------------------------------------------------------------------
 # A.3 — Miss returns None (not KeyError, not fabricated 0.0)
 #
 # CONTRACT CHANGE (data-layer audit, FIX A/G1): real BTC perp OI is never

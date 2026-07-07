@@ -121,6 +121,20 @@ class OISignalsActor(BaseAccumulatorActor):
             # Graceful degradation - SKIP the OI signal computation for this
             # bar entirely (publish nothing / leave keys absent) instead of
             # fabricating an impossible oi=0.0.
+            #
+            # FIX 4 (data-layer re-audit, documentation only): returning here
+            # skips every `self._registry.set(...)` call below, so whatever
+            # OI-derived keys this actor previously published simply stay at
+            # their LAST real value (stale, non-None) for the duration of the
+            # gap — a downstream OI condition could still be satisfied by
+            # that stale value. This is INTENTIONAL and bt<->live fidelity-
+            # safe, NOT a bug: in LIVE, if OI REST polling stalls, the
+            # registry ALSO keeps the last polled value (nothing nulls it out
+            # either). Nulling only in backtest would be a backtest-only
+            # divergence from live behavior — exactly the fidelity break this
+            # project forbids. Proper stale-OI gating is deferred to the
+            # Nivel-2/P1.3 freshness wiring; until then, both backtest and
+            # live share the same (stale-persists) behavior.
             if not self._warned_missing_oi.get(tf, False):
                 logger.warning(
                     "OISignalsActor: no OI data for period_start_ms=%d (tf=%s) - "
