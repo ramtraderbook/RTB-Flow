@@ -64,6 +64,96 @@ class _VwapTapTracker:
         return (now_s - last) < cooldown and last > 0
 
 
+# ─── p1b-vwap-events: reclaim / stretch / slope (weekly) ──────────────────────
+# NOTA: duplicado deliberado del bloque equivalente en vwap.py (session) — sigue
+# la convención existente de _VwapTapTracker de este mismo archivo (duplicado,
+# no importado), para no acoplar los módulos session/weekly.
+
+_SLOPE_N = 3
+_SLOPE_INTERVAL_S = 3600
+_SLOPE_FLAT_DEADZONE_BPS = 2.0
+_RECLAIM_COOLDOWN_S = 300
+
+
+class _ReclaimTracker:
+    """Rastrea cruces de precio sobre/bajo VWAP (crossing-only, sin confirmación
+    de cierre de barra).
+
+    Modelada en `_BreakoutTracker` (price_levels.py) pero sin bar-close
+    confirmation: cada nueva observación price/vwap decide side de inmediato.
+    """
+
+    def __init__(self) -> None:
+        self.last_side: str | None = None  # "ABOVE" | "BELOW" | None
+        self.fire_side: str | None = None  # "LONG_RECLAIM" | "SHORT_RECLAIM" | None
+        self.fire_s: float = float("-inf")
+
+    def update(self, price: float, vwap: float, now_s: float, cooldown_s: float) -> None:
+        """Actualiza el estado con una nueva observación price/vwap en sim-time."""
+        side = "ABOVE" if price > vwap else "BELOW"
+        if self.last_side is None:
+            self.last_side = side
+            return
+        if side != self.last_side:
+            candidate = "LONG_RECLAIM" if side == "ABOVE" else "SHORT_RECLAIM"
+            if now_s - self.fire_s >= cooldown_s:
+                self.fire_side = candidate
+                self.fire_s = now_s
+            else:
+                # Re-cruce dentro del cooldown: no re-dispara pero invalida la
+                # señal previa (el precio ya se movió lejos del estado
+                # "recién reclaimed").
+                self.fire_side = None
+        self.last_side = side
+
+    def get(self, now_s: float, cooldown_s: float) -> str | None:
+        """Retorna fire_side mientras esté dentro de la ventana de cooldown."""
+        if self.fire_side is not None and (now_s - self.fire_s) < cooldown_s:
+            return self.fire_side
+        return None
+
+    def reset(self) -> None:
+        """Limpia last_side (discontinuidad de VWAP no debe disparar cruce fantasma)."""
+        self.last_side = None
+
+
+def _stretch(price: float, vwap: float | None, sd: float | None) -> str | None:
+    """Categoriza la posición del precio respecto a las bandas SD de VWAP."""
+    if not vwap or sd is None or sd <= 0:
+        return None
+    if price > vwap + 2 * sd:
+        return "STRETCHED_ABOVE_2SD"
+    if price > vwap + sd:
+        return "STRETCHED_ABOVE_1SD"
+    if price < vwap - 2 * sd:
+        return "STRETCHED_BELOW_2SD"
+    if price < vwap - sd:
+        return "STRETCHED_BELOW_1SD"
+    return "NORMAL"
+
+
+def _slope_trend(buf: deque, n: int, deadzone_bps: float) -> str | None:
+    """Clasifica la tendencia de VWAP comparando la muestra actual vs N atrás.
+
+    Args:
+        buf: deque de tuplas (bucket, vwap) sampleadas en boundaries sim-time.
+        n: cantidad de observaciones de lookback requeridas (buffer debe tener n+1).
+        deadzone_bps: umbral en basis points para clasificar como FLAT.
+    """
+    if len(buf) < n + 1:
+        return None
+    oldest_vwap = buf[0][1]
+    newest_vwap = buf[-1][1]
+    if not oldest_vwap:
+        return None
+    bps = (newest_vwap - oldest_vwap) / oldest_vwap * 1e4
+    if bps > deadzone_bps:
+        return "RISING"
+    if bps < -deadzone_bps:
+        return "FALLING"
+    return "FLAT"
+
+
 class MultiPeriodVWAPCalculator:
     """Calcula VWAPs de largo plazo desde klines históricos de Binance.
 
@@ -146,6 +236,11 @@ class MultiPeriodVWAPCalculator:
         self._tap.register_cooldown("vwap_annual_2sd_upper", 300)
         self._tap.register_cooldown("vwap_annual_2sd_lower", 300)
 
+        # p1b-vwap-events: reclaim / slope state (weekly only; sim-time only)
+        self._weekly_reclaim = _ReclaimTracker()
+        self._weekly_slope_buf: deque = deque(maxlen=_SLOPE_N + 1)
+        self._weekly_slope_last_bucket: int | None = None
+
     @staticmethod
     def _week_key(dt: datetime) -> tuple[int, int]:
         iso = dt.isocalendar()
@@ -176,6 +271,9 @@ class MultiPeriodVWAPCalculator:
         self._weekly_start = self._week_start(dt)
         self._weekly_period = self._week_key(dt)
         self._next_weekly_reset_ms = int((self._weekly_start + timedelta(days=7)).timestamp() * 1000)
+        self._weekly_reclaim.reset()
+        self._weekly_slope_buf.clear()
+        self._weekly_slope_last_bucket = None
 
     def _reset_monthly(self, dt: datetime) -> None:
         self._cum_pv_monthly = 0.0
@@ -442,6 +540,13 @@ class MultiPeriodVWAPCalculator:
                     diff_w_2 = abs(diff_w + (2 * sd_w))
                     if diff_w_2 <= _VWAP_TAP_TOLERANCE and (now_s - last_taps.get("vwap_weekly_2sd_lower", 0.0)) >= tap_cooldown:
                         last_taps["vwap_weekly_2sd_lower"] = now_s
+
+                # p1b-vwap-events: reclaim + slope sampling (sim-time only)
+                self._weekly_reclaim.update(trade_price, self.vwap_weekly, now_s, _RECLAIM_COOLDOWN_S)
+                bucket = int(now_s // _SLOPE_INTERVAL_S)
+                if bucket != self._weekly_slope_last_bucket:
+                    self._weekly_slope_buf.append((bucket, self.vwap_weekly))
+                    self._weekly_slope_last_bucket = bucket
 
         # Monthly
         if self._monthly_start is not None:
@@ -718,4 +823,9 @@ class MultiPeriodVWAPCalculator:
             "vwap_annual_1sd_lower_tap": self._tap.is_active("vwap_annual_1sd_lower", now_s),
             "vwap_annual_2sd_upper_tap": self._tap.is_active("vwap_annual_2sd_upper", now_s),
             "vwap_annual_2sd_lower_tap": self._tap.is_active("vwap_annual_2sd_lower", now_s),
+            # p1b-vwap-events: reclaim / stretch / slope, weekly only (None on
+            # warmup — never 0.0). Monthly/semiannual/annual deferred.
+            "vwap_weekly_reclaim": self._weekly_reclaim.get(now_s, _RECLAIM_COOLDOWN_S),
+            "vwap_weekly_stretch": _stretch(price, self.vwap_weekly, sd_weekly),
+            "vwap_weekly_slope": _slope_trend(self._weekly_slope_buf, _SLOPE_N, _SLOPE_FLAT_DEADZONE_BPS),
         }

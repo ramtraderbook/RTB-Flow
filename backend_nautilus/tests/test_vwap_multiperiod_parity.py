@@ -273,7 +273,9 @@ def test_synthetic_byte_exact() -> None:
             mismatches.append(f"{key}: master={mv!r}, actor={av!r}")
 
     assert not mismatches, f"Byte-exact parity failed:\n" + "\n".join(mismatches)
-    assert len(master_ind) == 48, f"Expected 48 keys, got {len(master_ind)}"
+    # 48 pre-existing keys + 3 new p1b-vwap-events keys (vwap_weekly_reclaim/
+    # stretch/slope — session/weekly scope only, monthly/semiannual/annual deferred).
+    assert len(master_ind) == 51, f"Expected 51 keys, got {len(master_ind)}"
 
 
 # ---------------------------------------------------------------------------

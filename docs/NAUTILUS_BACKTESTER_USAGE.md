@@ -620,6 +620,7 @@ Safe-use rules:
    - indicator actor code changes (`code_hash` drift),
    - actor composition/planner changes (`actor_plan_hash` drift),
    - execution mode changes.
+   - **p1b-vwap-events** (`vwap_{session,weekly}_reclaim/_stretch/_slope`): touched `backend_nautilus/indicators/general/vwap.py` and `vwap_multiperiod.py` — `code_hash` drifts for any strategy referencing VWAP indicators. Rebuild via `scripts/build_cache_nautilus.py` post-merge before re-screening.
 4. Incremental builds are idempotent: existing valid day-keys are skipped, missing keys are built.
 
 Parity scope note:

@@ -8167,6 +8167,44 @@ general:
       Precio tapeando la banda 2SD lower del VWAP weekly.
     interpretation: >
       True = precio en zona de sobreextensión 2σ. Posible reversión.
+  - name: "vwap_weekly_reclaim"
+    horizon: intraday
+    family: vwap_position
+    role_hint: trigger
+    data_type: str
+    semantic_description: >
+      Cruce direccional de precio sobre/bajo el VWAP weekly (crossing-only, sin
+      confirmación de cierre de barra): LONG_RECLAIM | SHORT_RECLAIM | null.
+      LONG_RECLAIM al cruzar de BELOW a ABOVE; SHORT_RECLAIM al cruzar de ABOVE
+      a BELOW. null durante warmup (sin observación previa) o si el cooldown
+      (300s sim-time) de un re-cruce reciente aún no elapsó.
+    interpretation: >
+      LONG_RECLAIM = reclaim alcista reciente del VWAP weekly. SHORT_RECLAIM =
+      pérdida bajista reciente del VWAP weekly.
+  - name: "vwap_weekly_stretch"
+    horizon: intraday
+    family: vwap_position
+    role_hint: filter
+    data_type: str
+    semantic_description: >
+      Categorización de la posición del precio vs las bandas SD del VWAP
+      weekly: NORMAL | STRETCHED_ABOVE_1SD | STRETCHED_ABOVE_2SD |
+      STRETCHED_BELOW_1SD | STRETCHED_BELOW_2SD | null. null si las bandas SD
+      aún no están calculadas (warmup, sd<=0).
+    interpretation: >
+      STRETCHED_*_2SD = sobreextensión fuerte, posible reversión a la media.
+  - name: "vwap_weekly_slope"
+    horizon: intraday
+    family: vwap_position
+    role_hint: filter
+    data_type: str
+    semantic_description: >
+      Tendencia del VWAP weekly comparando el valor actual vs N=3
+      observaciones atrás (sampleadas cada 3600s/1h en boundaries sim-time):
+      RISING | FALLING | FLAT | null. null si el buffer aún no tiene N+1
+      muestras (warmup). Deadzone de 2.0bps clasifica cambios chicos como FLAT.
+    interpretation: >
+      RISING/FALLING = VWAP weekly en tendencia direccional reciente, no plano.
   - name: "vwap_monthly"
     horizon: intraday_long
     family: vwap_position
@@ -8667,6 +8705,44 @@ general:
     data_type: bool
     semantic_description: >
       Precio tapeando banda 2SD lower del VWAP de sesión.
+  - name: "vwap_session_reclaim"
+    horizon: scalping
+    family: vwap_position
+    role_hint: trigger
+    data_type: str
+    semantic_description: >
+      Cruce direccional de precio sobre/bajo el VWAP de sesión (crossing-only,
+      sin confirmación de cierre de barra): LONG_RECLAIM | SHORT_RECLAIM | null.
+      LONG_RECLAIM al cruzar de BELOW a ABOVE; SHORT_RECLAIM al cruzar de ABOVE
+      a BELOW. null durante warmup (sin observación previa) o si el cooldown
+      (180s sim-time) de un re-cruce reciente aún no elapsó.
+    interpretation: >
+      LONG_RECLAIM = reclaim alcista reciente del VWAP. SHORT_RECLAIM = pérdida
+      bajista reciente del VWAP.
+  - name: "vwap_session_stretch"
+    horizon: scalping
+    family: vwap_position
+    role_hint: filter
+    data_type: str
+    semantic_description: >
+      Categorización de la posición del precio vs las bandas SD del VWAP de
+      sesión: NORMAL | STRETCHED_ABOVE_1SD | STRETCHED_ABOVE_2SD |
+      STRETCHED_BELOW_1SD | STRETCHED_BELOW_2SD | null. null si las bandas SD
+      aún no están calculadas (warmup, sd<=0).
+    interpretation: >
+      STRETCHED_*_2SD = sobreextensión fuerte, posible reversión a la media.
+  - name: "vwap_session_slope"
+    horizon: scalping
+    family: vwap_position
+    role_hint: filter
+    data_type: str
+    semantic_description: >
+      Tendencia del VWAP de sesión comparando el valor actual vs N=3
+      observaciones atrás (sampleadas cada 300s/5m en boundaries sim-time):
+      RISING | FALLING | FLAT | null. null si el buffer aún no tiene N+1
+      muestras (warmup). Deadzone de 2.0bps clasifica cambios chicos como FLAT.
+    interpretation: >
+      RISING/FALLING = VWAP en tendencia direccional reciente, no plano.
 
   # --- VolumeProfile — VPOC, VAH, VAL por período ---
   - name: "vpoc_4h"

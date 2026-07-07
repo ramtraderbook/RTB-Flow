@@ -50,6 +50,93 @@ class _VwapTapTracker:
         return (now_s - last) < cooldown and last > 0
 
 
+# ─── p1b-vwap-events: reclaim / stretch / slope ────────────────────────────────
+
+_SLOPE_N = 3
+_SLOPE_INTERVAL_S = 300
+_SLOPE_FLAT_DEADZONE_BPS = 2.0
+_RECLAIM_COOLDOWN_S = 180
+
+
+class _ReclaimTracker:
+    """Rastrea cruces de precio sobre/bajo VWAP (crossing-only, sin confirmación
+    de cierre de barra).
+
+    Modelada en `_BreakoutTracker` (price_levels.py) pero sin bar-close
+    confirmation: cada nueva observación price/vwap decide side de inmediato.
+    """
+
+    def __init__(self) -> None:
+        self.last_side: str | None = None  # "ABOVE" | "BELOW" | None
+        self.fire_side: str | None = None  # "LONG_RECLAIM" | "SHORT_RECLAIM" | None
+        self.fire_s: float = float("-inf")
+
+    def update(self, price: float, vwap: float, now_s: float, cooldown_s: float) -> None:
+        """Actualiza el estado con una nueva observación price/vwap en sim-time."""
+        side = "ABOVE" if price > vwap else "BELOW"
+        if self.last_side is None:
+            self.last_side = side
+            return
+        if side != self.last_side:
+            candidate = "LONG_RECLAIM" if side == "ABOVE" else "SHORT_RECLAIM"
+            if now_s - self.fire_s >= cooldown_s:
+                self.fire_side = candidate
+                self.fire_s = now_s
+            else:
+                # Re-cruce dentro del cooldown: no re-dispara pero invalida la
+                # señal previa (el precio ya se movió lejos del estado
+                # "recién reclaimed").
+                self.fire_side = None
+        self.last_side = side
+
+    def get(self, now_s: float, cooldown_s: float) -> str | None:
+        """Retorna fire_side mientras esté dentro de la ventana de cooldown."""
+        if self.fire_side is not None and (now_s - self.fire_s) < cooldown_s:
+            return self.fire_side
+        return None
+
+    def reset(self) -> None:
+        """Limpia last_side (discontinuidad de VWAP no debe disparar cruce fantasma)."""
+        self.last_side = None
+
+
+def _stretch(price: float, vwap: float | None, sd: float | None) -> str | None:
+    """Categoriza la posición del precio respecto a las bandas SD de VWAP."""
+    if not vwap or sd is None or sd <= 0:
+        return None
+    if price > vwap + 2 * sd:
+        return "STRETCHED_ABOVE_2SD"
+    if price > vwap + sd:
+        return "STRETCHED_ABOVE_1SD"
+    if price < vwap - 2 * sd:
+        return "STRETCHED_BELOW_2SD"
+    if price < vwap - sd:
+        return "STRETCHED_BELOW_1SD"
+    return "NORMAL"
+
+
+def _slope_trend(buf: deque, n: int, deadzone_bps: float) -> str | None:
+    """Clasifica la tendencia de VWAP comparando la muestra actual vs N atrás.
+
+    Args:
+        buf: deque de tuplas (bucket, vwap) sampleadas en boundaries sim-time.
+        n: cantidad de observaciones de lookback requeridas (buffer debe tener n+1).
+        deadzone_bps: umbral en basis points para clasificar como FLAT.
+    """
+    if len(buf) < n + 1:
+        return None
+    oldest_vwap = buf[0][1]
+    newest_vwap = buf[-1][1]
+    if not oldest_vwap:
+        return None
+    bps = (newest_vwap - oldest_vwap) / oldest_vwap * 1e4
+    if bps > deadzone_bps:
+        return "RISING"
+    if bps < -deadzone_bps:
+        return "FALLING"
+    return "FLAT"
+
+
 # ─── VWAPMultiPeriod ─────────────────────────────────────────────────────────
 
 class VWAPMultiPeriod:
@@ -86,6 +173,11 @@ class VWAPMultiPeriod:
         self._tap.register_cooldown("vwap_session_1sd_lower", 180)
         self._tap.register_cooldown("vwap_session_2sd_upper", 180)
         self._tap.register_cooldown("vwap_session_2sd_lower", 180)
+
+        # p1b-vwap-events: reclaim / slope state (sim-time only)
+        self._session_reclaim = _ReclaimTracker()
+        self._session_slope_buf: deque = deque(maxlen=_SLOPE_N + 1)
+        self._session_slope_last_bucket: int | None = None
 
     def initialize_from_klines(self, klines: list[dict]) -> None:
         """Carga klines históricos diarios.
@@ -148,6 +240,9 @@ class VWAPMultiPeriod:
             self._session_v = 0.0
             self._session_pv2 = 0.0
             self._session_start = now
+            self._session_reclaim.reset()
+            self._session_slope_buf.clear()
+            self._session_slope_last_bucket = None
 
         self._session_pv += price * qty
         self._session_v += qty
@@ -179,6 +274,14 @@ class VWAPMultiPeriod:
                     "vwap_session_2sd_lower", price,
                     vwap_session - 2 * sd, _VWAP_TAP_TOLERANCE, now_s,
                 )
+
+            # p1b-vwap-events: reclaim + slope sampling (sim-time only)
+            if now_s > 0:
+                self._session_reclaim.update(price, vwap_session, now_s, _RECLAIM_COOLDOWN_S)
+                bucket = int(now_s // _SLOPE_INTERVAL_S)
+                if bucket != self._session_slope_last_bucket:
+                    self._session_slope_buf.append((bucket, vwap_session))
+                    self._session_slope_last_bucket = bucket
 
     def on_daily_close(self, kline: dict) -> None:
         """Actualiza klines al cerrar la barra diaria."""
@@ -236,4 +339,8 @@ class VWAPMultiPeriod:
             "vwap_session_1sd_lower_tap": self._tap.is_active("vwap_session_1sd_lower", now_s),
             "vwap_session_2sd_upper_tap": self._tap.is_active("vwap_session_2sd_upper", now_s),
             "vwap_session_2sd_lower_tap": self._tap.is_active("vwap_session_2sd_lower", now_s),
+            # p1b-vwap-events: reclaim / stretch / slope (None on warmup — never 0.0)
+            "vwap_session_reclaim": self._session_reclaim.get(now_s, _RECLAIM_COOLDOWN_S),
+            "vwap_session_stretch": _stretch(price, vwap_session, sd),
+            "vwap_session_slope": _slope_trend(self._session_slope_buf, _SLOPE_N, _SLOPE_FLAT_DEADZONE_BPS),
         }

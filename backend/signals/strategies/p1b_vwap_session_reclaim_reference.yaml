@@ -1,0 +1,57 @@
+name: "p1b_vwap_session_reclaim_reference"
+version: "1.0"
+description: "REFERENCE (not active): demonstrates a condition on the new p1b-vwap-events indicator vwap_session_reclaim (LONG_RECLAIM). Documentation/catalog purposes only — not tuned, not backtested for edge."
+direction: "LONG"
+enabled: false
+primary_timeframe: "5m"
+cooldown_seconds: 600
+max_daily_trades: 20
+
+allowed_market_modes:
+  - RANGE
+  - TRENDING_BULLISH
+  - TRANSITION
+
+required_conditions:
+  - module: "general"
+    indicator: "vwap_session_reclaim"
+    operator: "=="
+    value: "LONG_RECLAIM"
+    description: "Precio acaba de reclaimar el VWAP de sesion (cruce BELOW->ABOVE reciente)"
+
+optional_conditions:
+  min_required: 0
+  conditions:
+    - module: "general"
+      indicator: "vwap_session_stretch"
+      operator: "=="
+      value: "NORMAL"
+      description: "Confirmacion opcional: precio dentro de 1SD (no sobreextendido) al momento del reclaim"
+
+exit_conditions: []
+
+stop_loss:
+  type: "fixed_pct"
+  value: 0.3
+
+take_profit:
+  type: "rr_ratio"
+  value: 1.5
+
+position_size:
+  sizing_mode: "fixed_usd"
+  fixed_usd_amount: 333.33
+
+exit_config:
+  trailing:
+    enabled: false
+  tp1_close_pct: 100
+  context_invalidation: true
+  max_hold_seconds: 1800
+  exit_on_exhaustion: false
+
+tags:
+  - reference
+  - vwap-events
+  - p1b
+  - not-active
