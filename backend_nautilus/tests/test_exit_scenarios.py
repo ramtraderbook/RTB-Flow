@@ -395,3 +395,37 @@ class TestForceCloseOnStop:
         result = sim.force_close_all(96_000.0, 1_000_000.0)
         assert result is None
         assert len(sim.trade_history) == 0
+
+
+class TestCapitalFloor:
+    """Compat capital must be floored at 0 on a loss exceeding capital, mirroring
+    the native lane (yaml_signal_strategy _record_native_equity_snapshot floors
+    _native_current_equity at 0). Flooring at 0 models a liquidated isolated-margin
+    account; without it the compat equity curve and rolling-equity sizing would
+    diverge from native after a blowup."""
+
+    def test_compat_capital_does_not_go_negative_on_blowup(self):
+        # Leveraged LONG whose adverse move loses more than the whole account.
+        cfg = _make_config()
+        cfg.leverage = 20
+        cfg.max_position_size_pct = 100.0
+        sim = TradeSimulator(cfg)
+
+        # Open full-capital LONG: notional = 1000 * 20 = 20_000 (zero slip/fees).
+        sig = _make_signal_stub("LONG", 100.0, 90.0, 110.0, None)
+        sig.sizing_mode = "convergence"
+        sig.position_size_pct = 100.0
+        sim.on_signal(sig, 100.0, 1_000.0)
+        assert sim.position_open
+        assert sim.current_trade.position_size_usdt == pytest.approx(20_000.0)
+
+        # Close 15% below entry: pnl = -0.15 * 20_000 = -3_000, far exceeding the
+        # 1_000 capital. Raw capital would be -2_000; the floor pins it to 0.0.
+        sim.force_close_all(85.0, 2_000.0)
+
+        assert sim.capital == 0.0, (
+            f"Compat capital must be floored at 0 after a blowup, got {sim.capital}"
+        )
+        assert sim.capital >= 0.0
+        # Equity curve point must also reflect the floored (non-negative) capital.
+        assert sim.equity_curve[-1]["equity"] == 0.0

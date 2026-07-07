@@ -78,6 +78,22 @@ def _feed_all(tracker: PeriodBoundaryTracker, trades: list[tuple[int, float, flo
             tracker.emit_bars(closed_tfs, ts_ms)
 
 
+def _spec_duration_ms(step: int, aggregation) -> int:
+    """Duration in ms for a BarSpecification's (step, aggregation) pair —
+    used only to independently re-derive the expected terminal-bar ts_event
+    formula in `test_flush_open_bars_terminal_ts_event_and_ohlcv_match_bars_from_df`
+    (H3), without importing engine_runner's private `_TF_MS`/TF-label maps."""
+    from nautilus_trader.model.enums import BarAggregation
+
+    if aggregation == BarAggregation.MINUTE:
+        return step * 60_000
+    if aggregation == BarAggregation.HOUR:
+        return step * 3_600_000
+    if aggregation == BarAggregation.DAY:
+        return step * 86_400_000
+    raise ValueError(f"unsupported aggregation for this helper: {aggregation}")
+
+
 def _bars_by_tf(bars: list, tf_step_agg) -> dict:
     """Group captured Bar objects by (step, aggregation) -> ordered list."""
     from collections import defaultdict
@@ -378,3 +394,117 @@ class TestPeriodBoundaryTrackerRealOHLCV:
                     f"offline={float(o.volume)}"
                 )
         assert compared_any, "no bar_type had any comparable pair — test setup issue"
+
+    def test_flush_open_bars_terminal_ts_event_and_ohlcv_match_bars_from_df(self) -> None:
+        """H3 (Ronda-3 hardening): pin the exact `ts_event` AND OHLCV of the
+        terminal bar emitted by `flush_open_bars()` against the offline
+        `bars_from_df` truth for the SAME trades/period.
+
+        Feeds a handful of trades that never cross any TF's period boundary
+        (so `feed()`/`emit_bars()` never close anything — the ONLY bars that
+        exist come from `flush_open_bars()`), then asserts:
+          - ts_event == (open_period_start + dur_ms) * 1_000_000
+          - OHLCV (open/high/low/close/volume) exactly matches
+            `bars_from_df`'s offline groupby for the same trades
+
+        This closes the gap the parity gates leave open: they compare two
+        outputs of the SAME streaming code path (or use a ±1-bar tolerance),
+        so a ts_event that was off by exactly one period would not be caught
+        there — only an independent, non-streaming anchor (`bars_from_df`)
+        can catch that.
+        """
+        instrument = make_instrument(taker_fee=0.00055, maker_fee=0.00055)
+        capture = _BarCapture()
+        last_price_ref = {"price": 95000.0}
+        tracker = PeriodBoundaryTracker([capture], instrument.id, last_price_ref)
+
+        base_ms = 1_735_689_600_000  # exact midnight UTC -> aligned for ALL TFs
+        # Trades pre-rounded to the instrument's actual precision (price 0.1,
+        # qty 0.001) — same reasoning as the fidelity-anchor test above: this
+        # isolates the OHLCV/ts_event logic under test from an unrelated
+        # formatting-precision difference between `bars_from_df`
+        # (`instrument.make_price`/`make_qty`) and the streaming tracker's
+        # fixed ":.2f"/":.8f" Bar construction.
+        trades = [
+            (base_ms + 0,      round(68_000.0, 1), round(1.0, 3)),
+            (base_ms + 30_000, round(68_050.5, 1), round(2.5, 3)),
+            (base_ms + 60_000, round(67_980.2, 1), round(0.75, 3)),
+            (base_ms + 90_000, round(68_010.3, 1), round(1.25, 3)),
+        ]
+        # None of these trades cross ANY TF boundary (all inside the first
+        # 5m/15m/1h/4h/1D period starting at base_ms) — feed()/emit_bars()
+        # never fire, so the only way any bar gets emitted is via
+        # flush_open_bars() below.
+        tracker.initialize(base_ms)
+        for ts_ms, price, qty in trades:
+            closed_tfs = tracker.feed(ts_ms, price, qty)
+            assert not closed_tfs, "trades must NOT cross a boundary in this test"
+
+        assert capture.bars == [], "no bar should have been emitted before the flush"
+
+        tracker.flush_open_bars()
+
+        assert len(capture.bars) == 5, (
+            f"expected exactly one terminal bar per TF (5m/15m/1h/4h/1D), "
+            f"got {len(capture.bars)}"
+        )
+
+        # Independent offline truth for the SAME trades — bars_from_df
+        # produces exactly one (partial) period per TF here too, since none
+        # of them ever closes within this trade window.
+        df = pd.DataFrame(trades, columns=["timestamp", "price", "quantity"])
+        offline_bars = bars_from_df(df, instrument)
+        offline_by_type = {b.bar_type: b for b in offline_bars}
+
+        assert len(offline_bars) == 5, (
+            f"bars_from_df sanity check: expected 5 offline partial bars "
+            f"(one per TF), got {len(offline_bars)}"
+        )
+
+        for bar in capture.bars:
+            offline = offline_by_type.get(bar.bar_type)
+            assert offline is not None, f"no offline bar for bar_type={bar.bar_type}"
+
+            assert bar.ts_event == offline.ts_event, (
+                f"{bar.bar_type} ts_event mismatch: "
+                f"flush={bar.ts_event} offline={offline.ts_event}"
+            )
+            # Pin the formula explicitly too (not just equality vs offline),
+            # per H3: ts_event == (open_period_start + dur_ms) * 1_000_000.
+            spec = bar.bar_type.spec
+            dur_ms = _spec_duration_ms(spec.step, spec.aggregation)
+            assert bar.ts_event == int(base_ms + dur_ms) * 1_000_000
+
+            assert float(bar.open) == pytest.approx(float(offline.open)), (
+                f"{bar.bar_type} open mismatch"
+            )
+            assert float(bar.high) == pytest.approx(float(offline.high)), (
+                f"{bar.bar_type} high mismatch"
+            )
+            assert float(bar.low) == pytest.approx(float(offline.low)), (
+                f"{bar.bar_type} low mismatch"
+            )
+            assert float(bar.close) == pytest.approx(float(offline.close)), (
+                f"{bar.bar_type} close mismatch"
+            )
+            assert float(bar.volume) == pytest.approx(float(offline.volume)), (
+                f"{bar.bar_type} volume mismatch"
+            )
+
+    def test_feed_after_flush_raises(self) -> None:
+        """H2 (Ronda-3 hardening): `flush_open_bars()` is a terminal operation.
+        Any `feed()` call after it must raise, guarding against a hypothetical
+        future misuse (e.g. a chunked-streaming caller that flushes per chunk
+        instead of only on the final one, then keeps feeding trades into an
+        already-nulled-out accumulator)."""
+        capture = _BarCapture()
+        last_price_ref = {"price": 95000.0}
+        tracker = PeriodBoundaryTracker([capture], INSTRUMENT_ID, last_price_ref)
+
+        base_ms = 1_735_689_600_000
+        tracker.initialize(base_ms)
+        tracker.feed(base_ms, 100.0, 1.0)
+        tracker.flush_open_bars()
+
+        with pytest.raises(RuntimeError, match="flush_open_bars"):
+            tracker.feed(base_ms + 1_000, 101.0, 1.0)

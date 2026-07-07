@@ -593,6 +593,12 @@ class TradeSimulator:
         self, trade_id: int, timestamp: float, pnl_net: float
     ) -> None:
         """Actualiza peak equity, drawdown, y agrega punto a la equity curve."""
+        # Floor capital at 0 to mirror the native lane (yaml_signal_strategy
+        # _record_native_equity_snapshot). Flooring at 0 models a liquidated
+        # isolated-margin account: once a loss wipes the account the equity curve
+        # must not go negative, or the rolling-equity sizing ledger corrupts.
+        # (A precise maintenance-margin liquidation model is deeper future work.)
+        self.capital = max(self.capital, 0.0)
         if self.capital > self.peak_equity:
             self.peak_equity = self.capital
         self.current_drawdown_pct = (
