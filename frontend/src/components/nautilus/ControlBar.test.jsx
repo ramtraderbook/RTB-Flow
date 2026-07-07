@@ -212,4 +212,53 @@ describe('ControlBar', () => {
 
     expect(await screen.findByText(/unauthorized/i)).toBeInTheDocument()
   })
+
+  // ── W1: exit_wedged must be treated as ALIVE (Stop enabled, Start disabled) ──
+
+  it('W1: Start disabled and Stop ENABLED when status is exit_wedged (backend keeps the node alive during a wedge)', async () => {
+    render(<ControlBar state={{ status: 'exit_wedged' }} />)
+    await screen.findByText('momentum_long.yaml')
+    expect(screen.getByRole('button', { name: 'Iniciar' })).toBeDisabled()
+    expect(screen.getByRole('button', { name: 'Detener' })).not.toBeDisabled()
+  })
+
+  // ── W2: Stop failures other than 401 must not wedge the button forever ──
+
+  it('W2: shows an error and resets "stopping" when Stop returns a non-401 error (e.g. 400 invalid session_id)', async () => {
+    const user = userEvent.setup()
+    global.fetch = mockFetch({
+      '/api/nautilus/live/strategies': STRATEGIES_RESPONSE,
+      '/api/nautilus/live/stop': () => ({
+        ok: false,
+        status: 400,
+        body: { detail: 'Invalid session_id' },
+      }),
+    })
+
+    render(<ControlBar state={{ status: 'running' }} sessionId="bogus" />)
+    await screen.findByText('momentum_long.yaml')
+    await user.click(screen.getByRole('button', { name: 'Detener' }))
+
+    expect(await screen.findByText('Invalid session_id')).toBeInTheDocument()
+    // The button must recover — not stay stuck on "Deteniendo..." forever.
+    expect(screen.getByRole('button', { name: 'Detener' })).not.toBeDisabled()
+    expect(screen.queryByText('Deteniendo...')).not.toBeInTheDocument()
+  })
+
+  it('W2: shows an error and resets "stopping" on a Stop network/fetch failure', async () => {
+    const user = userEvent.setup()
+    global.fetch = mockFetch({
+      '/api/nautilus/live/strategies': STRATEGIES_RESPONSE,
+      '/api/nautilus/live/stop': () => {
+        throw new Error('network down')
+      },
+    })
+
+    render(<ControlBar state={{ status: 'running' }} />)
+    await screen.findByText('momentum_long.yaml')
+    await user.click(screen.getByRole('button', { name: 'Detener' }))
+
+    expect(await screen.findByText(/error de conexión/i)).toBeInTheDocument()
+    expect(screen.queryByText('Deteniendo...')).not.toBeInTheDocument()
+  })
 })

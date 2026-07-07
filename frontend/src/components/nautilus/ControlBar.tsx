@@ -75,14 +75,18 @@ export default function ControlBar({ state, mode, sessionId = null, token = null
       .catch(() => {})
   }, [])
 
-  // Reset local "stopping" state when WS reports the session is offline
+  // exit_wedged is ALIVE-but-alarmed (the backend deliberately keeps the node
+  // running so the operator can act), NOT a stopped/offline state — Stop must
+  // stay enabled and Start must stay disabled during a wedge (W1, mirrors
+  // NautilusLivePanel's isRunning derivation).
+  const isRunning = state?.status === 'running' || state?.status === 'exit_wedged'
+
+  // Reset local "stopping" state when WS reports the session is no longer alive
   useEffect(() => {
-    if (stopping && (!state || state.status !== 'running')) {
+    if (stopping && !isRunning) {
       setStopping(false)
     }
-  }, [state, stopping])
-
-  const isRunning = state?.status === 'running'
+  }, [state, stopping, isRunning])
 
   // SAFETY BOUNDARY: mode === 'real' NEVER reaches this Start button either —
   // the backend hard-refuses mode=real over HTTP (paper-session-control), and
@@ -128,11 +132,21 @@ export default function ControlBar({ state, mode, sessionId = null, token = null
         method: 'POST',
         headers: buildLiveAuthHeaders(token),
       })
-      if (res && !res.ok && res.status === 401) {
-        setError(UNAUTHORIZED_MESSAGE)
+      // W2: ANY non-2xx response (401, 400 invalid session_id — newly
+      // reachable via the ?session_id= path, 500, etc.) must surface an
+      // error AND reset `stopping` — otherwise the button wedges on
+      // "Deteniendo..." forever while the session never actually stopped.
+      if (res && !res.ok) {
+        if (res.status === 401) {
+          setError(UNAUTHORIZED_MESSAGE)
+        } else {
+          const data = await res.json().catch(() => ({}))
+          setError(data.detail ?? `Error ${res.status}`)
+        }
         setStopping(false)
       }
     } catch {
+      setError('Error de conexión')
       setStopping(false)
     }
   }

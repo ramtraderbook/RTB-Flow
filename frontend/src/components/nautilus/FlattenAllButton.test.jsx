@@ -105,6 +105,36 @@ describe('FlattenAllButton', () => {
     expect(status.style.color).not.toBe('rgb(74, 222, 128)') // never green for a non-success ack
   })
 
+  // ── T3: positive allow-list — an empty/HTML/2xx-without-status body must NOT render green ──
+
+  it('T3: does NOT show success on a 2xx response with an empty body ({}) — allow-list, not deny-list', async () => {
+    const user = userEvent.setup()
+    global.fetch = mockFetch({
+      '/api/nautilus/live/flatten': {}, // 2xx, no `status` field at all
+    })
+
+    render(<FlattenAllButton isSessionRunning />)
+    await user.click(screen.getByRole('button', { name: 'Flatten All' }))
+
+    const status = await screen.findByRole('status')
+    expect(status).not.toHaveTextContent(/flatten signal sent/i)
+    expect(status.style.color).not.toBe('rgb(74, 222, 128)')
+  })
+
+  it('T3: shows success ONLY on the exact backend success value "flatten_requested"', async () => {
+    const user = userEvent.setup()
+    global.fetch = mockFetch({
+      '/api/nautilus/live/flatten': { status: 'flatten_requested' },
+    })
+
+    render(<FlattenAllButton isSessionRunning />)
+    await user.click(screen.getByRole('button', { name: 'Flatten All' }))
+
+    const status = await screen.findByRole('status')
+    expect(status).toHaveTextContent(/flatten signal sent/i)
+    expect(status.style.color).toBe('rgb(74, 222, 128)')
+  })
+
   it('threads sessionId into the flatten POST as ?session_id=', async () => {
     const user = userEvent.setup()
     const calls = []

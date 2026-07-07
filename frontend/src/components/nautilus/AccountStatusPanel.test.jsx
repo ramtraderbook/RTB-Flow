@@ -145,4 +145,37 @@ describe('AccountStatusPanel', () => {
     render(<AccountStatusPanel />)
     expect(screen.getByText('LAST DATA').parentElement).toHaveTextContent('—')
   })
+
+  // ── W3: hook-level poll-failure staleness must not show green CONNECTED ──
+
+  it('W3: does NOT render CONNECTED when isStale is true, even with a last-good connected=true snapshot', () => {
+    vi.mocked(useAccountStatus).mockReturnValue({
+      accountStatus: { balance: 1000, equity: 1050, connected: true },
+      isLoading: false,
+      isStale: true,
+    })
+
+    render(<AccountStatusPanel />)
+    expect(screen.queryByText('CONNECTED')).not.toBeInTheDocument()
+    // A degraded label must be shown instead in the CONNECTION cell
+    // (consistent with the STALE/UNAVAILABLE badge + reduced opacity
+    // already asserted above).
+    expect(screen.getByText('STALE / NO DATA')).toBeInTheDocument()
+  })
+
+  // ── T2: absent/unknown source must never render as a bare, unlabeled number ──
+
+  it('T2: shows an "UNKNOWN SOURCE" muted badge when source is absent', () => {
+    vi.mocked(useAccountStatus).mockReturnValue({
+      accountStatus: { balance: 1000, equity: 1050, connected: true },
+      isLoading: false,
+    })
+
+    render(<AccountStatusPanel />)
+    const badge = screen.getByText('UNKNOWN SOURCE')
+    expect(badge).toBeInTheDocument()
+    // Muted — distinct from both the VENUE (green) and INTERNAL LEDGER (amber) badges.
+    expect(badge.style.color).not.toBe('rgb(74, 222, 128)')
+    expect(badge.style.color).not.toBe('rgb(245, 158, 11)')
+  })
 })

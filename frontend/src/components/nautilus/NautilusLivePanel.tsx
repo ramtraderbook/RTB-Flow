@@ -89,13 +89,33 @@ function StatusBar({ state, isConnected }: { state: any; isConnected: boolean })
     )
   }
 
-  const mode = state.mode === 'paper' ? 'PAPER' : state.mode === 'testnet' ? 'TESTNET' : 'MAINNET'
+  // "reconciliation_refused" (and any other diagnostic status that is NOT an
+  // alive state) must NEVER render the confident green "LIVE" state — this is
+  // the mainnet arm-refusal diagnostic snapshot (top-level status/reason, no
+  // node ever ran). Alive states are ONLY "running" and "exit_wedged"
+  // (JD C1 — a real refusal must not render green "LIVE").
+  const ALIVE_STATUSES = ['running', 'exit_wedged']
+  if (!ALIVE_STATUSES.includes(state.status)) {
+    const isRefused = state.status === 'reconciliation_refused'
+    return (
+      <div style={{ ...CARD, display: 'flex', alignItems: 'center', gap: 10, marginBottom: 8, borderColor: '#7f1d1d' }}>
+        <div style={{ width: 10, height: 10, borderRadius: '50%', background: '#ef4444' }} />
+        <span style={{ color: '#ef4444', fontFamily: 'monospace', fontSize: 12, letterSpacing: '0.1em', fontWeight: 700 }}>
+          {isRefused ? 'ARM REFUSED — node exited' : `NOT LIVE (${state.status ?? 'unknown'})`}
+        </span>
+      </div>
+    )
+  }
+
+  const mode = state.mode === 'paper' ? 'PAPER' : state.mode === 'testnet' ? 'TESTNET' : state.mode === 'mainnet' ? 'MAINNET' : 'UNKNOWN'
   // MAINNET is real capital — always danger-red, never green (JD regression
   // fix, ui-operator-contract "Danger State Styling"). TESTNET stays amber.
   // PAPER has no real capital at risk — neutral/safe green, never red/amber
   // (paso8-real-execution-cockpit Finding 2: a running paper session must not
-  // show danger styling).
-  const modeColor = state.mode === 'paper' ? '#22c55e' : state.mode === 'testnet' ? '#f59e0b' : '#ef4444'
+  // show danger styling). UNKNOWN mode (T1) must render neutrally — NEVER
+  // fall back to the scary MAINNET label when the mode is simply not
+  // reported yet.
+  const modeColor = state.mode === 'paper' ? '#22c55e' : state.mode === 'testnet' ? '#f59e0b' : state.mode === 'mainnet' ? '#ef4444' : '#64748b'
 
   return (
     <div style={{ ...CARD, display: 'flex', alignItems: 'center', gap: 14, marginBottom: 8, flexWrap: 'wrap' }}>
@@ -366,15 +386,22 @@ function BottomTabs({ state }: { state: any }) {
 // ── Safety banners: reconciliation refusal + exit_wedged ────────────────────────
 
 /**
- * ReconciliationAlert — surfaces a mainnet-arm refusal / reconciliation
- * anomaly instead of letting it silently vanish (JD-style honesty guard).
- * Only renders when the snapshot's `reconciliation.status` indicates a
- * refusal/anomaly outcome (currently `reconciliation_refused`); any other
- * shape (including absent) renders nothing.
+ * ReconciliationAlert — surfaces a mainnet-arm refusal instead of letting it
+ * silently vanish (JD-style honesty guard).
+ *
+ * CRITICAL (JD C1): the backend NEVER writes a nested `reconciliation.status`
+ * for a refusal. The refusal diagnostic snapshot (scripts/run_live_nautilus.py
+ * `_handle_mainnet_reconciliation`) writes `status`/`reason` at the TOP LEVEL
+ * of the snapshot, replacing the whole file (there is no `node.run()`, so
+ * there is no nested `reconciliation` field at all on that snapshot). The
+ * normal-path `reconciliation` field (`{outcome, persisted_position,
+ * portfolio}`) is a DIFFERENT, non-refusal shape used only for an informational
+ * note on the happy path. Gating the critical alarm on the nested shape means
+ * a real refusal never fires it — fixed here to read the top-level snapshot.
  */
-function ReconciliationAlert({ reconciliation }: { reconciliation: any }) {
-  if (!reconciliation || reconciliation.status !== 'reconciliation_refused') return null
-  const reason = reconciliation.reason ?? reconciliation.detail ?? 'Reconciliation refused arming — see backend logs.'
+function ReconciliationAlert({ state }: { state: any }) {
+  if (!state || state.status !== 'reconciliation_refused') return null
+  const reason = state.reason ?? 'Reconciliation refused arming — see backend logs.'
   return (
     <div
       role="alert"
@@ -388,9 +415,18 @@ function ReconciliationAlert({ reconciliation }: { reconciliation: any }) {
       }}
     >
       <div style={{ color: '#f87171', fontSize: 12, fontWeight: 700, letterSpacing: '0.05em' }}>
-        RECONCILIATION REFUSED
+        RECONCILIATION REFUSED — ARM ABORTED
       </div>
       <div style={{ color: '#fca5a5', fontSize: 11, marginTop: 4 }}>{reason}</div>
+      {(state.persisted_position !== undefined || state.portfolio !== undefined) && (
+        <div style={{ color: '#fca5a5', fontSize: 11, marginTop: 4, opacity: 0.85 }}>
+          persisted_position: {state.persisted_position === null || state.persisted_position === undefined
+            ? 'none'
+            : JSON.stringify(state.persisted_position)}
+          {' · '}
+          portfolio: {state.portfolio ?? '—'}
+        </div>
+      )}
     </div>
   )
 }
@@ -496,7 +532,7 @@ export default function NautilusLivePanel({ sessionId = null }: { sessionId?: st
           LIVE MAINNET — REAL CAPITAL
         </div>
       )}
-      <ReconciliationAlert reconciliation={state?.reconciliation} />
+      <ReconciliationAlert state={state} />
       {isExitWedged && <ExitWedgedAlert />}
 
       {/* TOP ZONE: token + ModeSelector + ControlBar + FlattenAll + StatusBar + RollingMetricsBar */}

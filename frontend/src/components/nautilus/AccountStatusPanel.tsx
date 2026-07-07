@@ -63,18 +63,32 @@ export default function AccountStatusPanel({ sessionId = null }: AccountStatusPa
   // Real connection honesty: only CONNECTED when the backend reports BOTH
   // connected AND fresh data. A running node with stale data (e.g. mid-WS
   // reconnect) must show a degraded state, never a confident green CONNECTED.
+  //
+  // W3: `isStale` is the HOOK-level poll-failure/last-good signal — SEPARATE
+  // from the backend's own `data_stale` field. When the hook itself couldn't
+  // refresh (poll failure), the value in `accountStatus` may be an arbitrarily
+  // old last-good snapshot; rendering a confident green "CONNECTED" from it
+  // would be a false-confidence regression even though `data_stale` (a
+  // backend-reported field baked into that stale snapshot) says otherwise.
   const connectionLabel =
-    accountStatus?.connected === undefined
-      ? '—'
-      : backendConnected && !dataStale
-        ? 'CONNECTED'
-        : backendConnected && dataStale
-          ? 'STALE (DEGRADED)'
-          : 'DISCONNECTED'
+    isStale
+      ? 'STALE / NO DATA'
+      : accountStatus?.connected === undefined
+        ? '—'
+        : backendConnected && !dataStale
+          ? 'CONNECTED'
+          : backendConnected && dataStale
+            ? 'STALE (DEGRADED)'
+            : 'DISCONNECTED'
   const connectionColor =
-    backendConnected && !dataStale ? '#22c55e' : backendConnected && dataStale ? '#f59e0b' : '#f43f5e'
+    isStale
+      ? '#f59e0b'
+      : backendConnected && !dataStale ? '#22c55e' : backendConnected && dataStale ? '#f59e0b' : '#f43f5e'
 
-  const sourceLabel = source === 'venue' ? 'VENUE' : source === 'internal_ledger' ? 'INTERNAL LEDGER' : null
+  // T2: an absent/unknown `source` must never render as a bare, unlabeled
+  // number that could be mistaken for a confirmed venue balance — always
+  // surface a muted "UNKNOWN SOURCE" badge in that case.
+  const sourceLabel = source === 'venue' ? 'VENUE' : source === 'internal_ledger' ? 'INTERNAL LEDGER' : 'UNKNOWN SOURCE'
 
   return (
     <div style={{ ...CARD, marginBottom: 8, opacity: isStale ? 0.5 : 1 }}>
@@ -99,22 +113,20 @@ export default function AccountStatusPanel({ sessionId = null }: AccountStatusPa
         <div>
           <div style={{ ...LABEL, fontSize: 10, display: 'flex', alignItems: 'center', gap: 6 }}>
             <span>BALANCE</span>
-            {sourceLabel && (
-              <span
-                style={{
-                  padding: '1px 6px',
-                  borderRadius: 3,
-                  fontSize: 9,
-                  fontWeight: 700,
-                  letterSpacing: '0.05em',
-                  background: source === 'venue' ? '#052e1b' : '#422006',
-                  color: source === 'venue' ? '#4ade80' : '#f59e0b',
-                  border: `1px solid ${source === 'venue' ? '#14532d' : '#78350f'}`,
-                }}
-              >
-                {sourceLabel}
-              </span>
-            )}
+            <span
+              style={{
+                padding: '1px 6px',
+                borderRadius: 3,
+                fontSize: 9,
+                fontWeight: 700,
+                letterSpacing: '0.05em',
+                background: source === 'venue' ? '#052e1b' : source === 'internal_ledger' ? '#422006' : '#1e293b',
+                color: source === 'venue' ? '#4ade80' : source === 'internal_ledger' ? '#f59e0b' : '#64748b',
+                border: `1px solid ${source === 'venue' ? '#14532d' : source === 'internal_ledger' ? '#78350f' : '#334155'}`,
+              }}
+            >
+              {sourceLabel}
+            </span>
           </div>
           <div style={VALUE}>{balance === undefined || balance === null ? '—' : formatUSD(balance)}</div>
         </div>

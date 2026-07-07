@@ -325,6 +325,15 @@ describe('NautilusLivePanel — StatusBar mode color', () => {
     expect(paperLabel.style.color).not.toBe('rgb(239, 68, 68)') // #ef4444 (danger-red)
     expect(paperLabel.style.color).not.toBe('rgb(245, 158, 11)') // #f59e0b (amber)
   })
+
+  it('T1: renders UNKNOWN (not MAINNET) in neutral color when mode is undefined', () => {
+    const { mode, ...rest } = RUNNING_STATE
+    setHook({ ...rest }, true)
+    render(<NautilusLivePanel />)
+    expect(screen.queryByText('MAINNET')).not.toBeInTheDocument()
+    const unknownLabel = screen.getByText('UNKNOWN')
+    expect(unknownLabel.style.color).toBe('rgb(100, 116, 139)') // #64748b (neutral)
+  })
 })
 
 // ── Reconciliation refusal + exit_wedged surfacing (paso8-real-cockpit-ui #3) ──
@@ -335,12 +344,22 @@ describe('NautilusLivePanel — reconciliation + exit_wedged', () => {
     vi.mocked(useNautilusLive).mockReturnValue({ state: null, isConnected: false })
   })
 
-  it('renders a prominent RECONCILIATION REFUSED alert when reconciliation.status is reconciliation_refused', () => {
+  it('renders a prominent RECONCILIATION REFUSED alert when the TOP-LEVEL snapshot status is reconciliation_refused (real backend shape)', () => {
+    // Real shape written by scripts/run_live_nautilus.py
+    // _handle_mainnet_reconciliation on refusal: status/reason are TOP-LEVEL
+    // on the snapshot — there is NO nested `reconciliation` key at all (the
+    // node never called node.run()).
     setHook(
       {
-        ...RUNNING_STATE,
-        mode: 'paper',
-        reconciliation: { status: 'reconciliation_refused', reason: 'position mismatch' },
+        status: 'reconciliation_refused',
+        strategy: RUNNING_STATE.strategy,
+        symbol: 'BTCUSDT-PERP',
+        mode: 'mainnet',
+        reason: 'position mismatch',
+        persisted_position: { side: 'long' },
+        portfolio: 'OPEN',
+        heartbeat_ts: Date.now(),
+        session_id: 's1',
       },
       true,
     )
@@ -349,10 +368,25 @@ describe('NautilusLivePanel — reconciliation + exit_wedged', () => {
     expect(screen.getByText('position mismatch')).toBeInTheDocument()
   })
 
-  it('does not render the reconciliation alert when reconciliation is absent or ok', () => {
-    setHook({ ...RUNNING_STATE, reconciliation: { status: 'ok' } }, true)
+  it('does not render the reconciliation alert on the normal-path snapshot shape (nested reconciliation.outcome, no top-level status)', () => {
+    setHook({ ...RUNNING_STATE, reconciliation: { outcome: 'resume_open', persisted_position: null, portfolio: 'FLAT' } }, true)
     render(<NautilusLivePanel />)
     expect(screen.queryByText(/reconciliation refused/i)).not.toBeInTheDocument()
+  })
+
+  it('StatusBar does NOT render green LIVE when status is reconciliation_refused — shows ARM REFUSED danger state instead', () => {
+    setHook(
+      {
+        status: 'reconciliation_refused',
+        strategy: 'x',
+        mode: 'mainnet',
+        reason: 'position mismatch',
+      },
+      true,
+    )
+    render(<NautilusLivePanel />)
+    expect(screen.queryByText('LIVE')).not.toBeInTheDocument()
+    expect(screen.getByText(/ARM REFUSED/i)).toBeInTheDocument()
   })
 
   it('treats status="exit_wedged" as ALIVE — running content renders, not the waiting placeholder', () => {

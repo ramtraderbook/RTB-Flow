@@ -7,14 +7,18 @@
  * POST /api/nautilus/live/flatten via useFlattenAll and shows an inline
  * acknowledgement banner once the request resolves.
  *
- * Honesty guard (JD FE2): a 2xx response is NOT the same thing as "the
- * flatten actually happened". The backend can return 200 with a body like
- * `{"status":"not_running"}` when there is no live session to flatten — that
- * must NEVER render as a green success. Only a payload whose `status` is a
- * real acceptance/scheduling value (i.e. present and not one of the known
- * non-success sentinels) counts as success; everything else — network
- * rejection, non-2xx, or a non-success status sentinel — renders the danger
- * (warning/error) state.
+ * Honesty guard (JD FE2 / paso8 T3): a 2xx response is NOT the same thing as
+ * "the flatten actually happened". The backend can return 200 with a body
+ * like `{"status":"not_running"}` — or an empty/HTML/malformed body that
+ * fails JSON parsing and becomes `{}` — when there is no live session to
+ * flatten or the endpoint didn't behave as expected. Neither must ever
+ * render as a green success. This uses a POSITIVE ALLOW-LIST, not a
+ * deny-list: only a payload whose `status` is EXACTLY the backend's real
+ * success value counts as success (`"flatten_requested"` — the literal
+ * string returned by `POST /api/nautilus/live/flatten` on
+ * `backend_nautilus/api/live_routes.py`). A deny-list is unsafe here because
+ * an empty/HTML/malformed 2xx body (parsed to `{}`) contains no denied
+ * sentinel and would silently pass as success.
  *
  * Honesty guard (paso8-real-cockpit-ui #2): a 2xx POST response is also NOT
  * the same thing as "the flatten actually executed cleanly". The session
@@ -54,9 +58,14 @@ interface FlattenAllButtonProps {
   flattenStatus?: FlattenStatusFields | null
 }
 
-// Status sentinels the backend can return with a 2xx body that do NOT mean
-// "flatten accepted/scheduled" — never treat these as success.
-const NON_SUCCESS_STATUSES = new Set(['not_running', 'unavailable'])
+// POSITIVE ALLOW-LIST (T3): the ONLY `status` value that means the backend
+// actually accepted/scheduled the flatten. Exact match against the literal
+// string returned by POST /api/nautilus/live/flatten
+// (backend_nautilus/api/live_routes.py `flatten_all_session`:
+// `result = {"status": "flatten_requested"}`). Everything else — including an
+// empty/HTML/malformed 2xx body that fails JSON parsing (parsed to `{}` by
+// useFlattenAll) — must render as a non-success/danger state.
+const SUCCESS_STATUS = 'flatten_requested'
 
 // Snapshot-level result values that mean the flatten EXECUTION itself failed
 // (not just "no session to flatten") — always danger, never green.
@@ -64,10 +73,7 @@ const EXECUTION_FAILURE_VALUES = new Set(['error', 'failed', 'schedule_failed', 
 
 function isFlattenSuccess(result: any): boolean {
   if (!result) return false
-  if (typeof result.status === 'string' && NON_SUCCESS_STATUSES.has(result.status)) {
-    return false
-  }
-  return true
+  return typeof result.status === 'string' && result.status === SUCCESS_STATUS
 }
 
 function flattenWarningMessage(result: any): string {
