@@ -82,3 +82,61 @@ def test_empty_directory():
 def test_nonexistent_directory():
     strategies = load_strategies("/nonexistent/path/xyz")
     assert len(strategies) == 0
+
+
+def test_strategy_load_order_is_deterministic(temp_strategies_dir, monkeypatch):
+    """os.listdir() order is not guaranteed cross-platform. load_strategies must
+    always iterate sorted(os.listdir(...)) so the resulting dict (and thus its
+    iteration order, relied on for "first match wins" evaluation) is identical
+    regardless of the underlying filesystem's listdir order."""
+    import os
+
+    real_listdir = os.listdir
+    original_order = real_listdir(temp_strategies_dir)
+
+    strategies_first = load_strategies(temp_strategies_dir)
+    order_first = list(strategies_first.keys())
+
+    reversed_order = list(reversed(original_order))
+
+    def fake_listdir(path):
+        if path == temp_strategies_dir:
+            return reversed_order
+        return real_listdir(path)
+
+    monkeypatch.setattr(os, "listdir", fake_listdir)
+    strategies_second = load_strategies(temp_strategies_dir)
+    order_second = list(strategies_second.keys())
+
+    assert order_first == order_second == ["alpha", "beta", "gamma"]
+
+
+def test_duplicate_strategy_name_logs_warning(monkeypatch, caplog):
+    """Two YAML files declaring the same `name:` must not silently overwrite —
+    a warning must be logged before the second one replaces the first."""
+    import logging
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        (Path(tmpdir) / "a_first.yaml").write_text(
+            _MINIMAL_YAML.format(name="dup")
+        )
+        (Path(tmpdir) / "b_second.yaml").write_text(
+            _MINIMAL_YAML.format(name="dup")
+        )
+
+        # get_logger() sets propagate=False, so caplog's root-logger handler
+        # never sees these records unless we attach it directly.
+        target_logger = logging.getLogger("signals.strategy_loader")
+        target_logger.addHandler(caplog.handler)
+        try:
+            with caplog.at_level(logging.WARNING, logger="signals.strategy_loader"):
+                strategies = load_strategies(tmpdir)
+        finally:
+            target_logger.removeHandler(caplog.handler)
+
+        assert len(strategies) == 1
+        assert "dup" in strategies
+        assert any(
+            "dup" in record.getMessage() and "duplicad" in record.getMessage().lower()
+            for record in caplog.records
+        )

@@ -44,6 +44,14 @@ class FreshnessConfig:
     })
 
     # Sources whose staleness should degrade the engine to HOLD.
+    # NOTE: unlike the retired legacy engine (backend/signals/freshness.py),
+    # "depth" is intentionally NOT listed here. Depth (M3.2) in the Nautilus
+    # live lane is not yet wired for live freshness (nothing ever calls
+    # touch("depth")) — it is SCREENING-only in backtest/Cribado. If "depth"
+    # were re-added as critical today, is_fresh("depth", ...) would never
+    # observe a touch and every depth-dependent condition would be stuck in
+    # permanent HOLD in live. Re-add only once the depth-live plumbing lands
+    # (pending, tracked as P1.3 — fills book-aware / depth-live wiring).
     critical_sources: List[str] = field(default_factory=lambda: [
         "aggTrade",  # no ticks → completely blind to order flow
     ])

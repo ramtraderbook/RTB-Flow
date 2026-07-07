@@ -36,7 +36,10 @@ def load_strategies(
         logger.warning("Directorio de estrategias no encontrado: %s", strategies_dir)
         return strategies
 
-    for filename in os.listdir(strategies_dir):
+    # sorted(): os.listdir() no garantiza orden (varía cross-platform / filesystem).
+    # Si dos estrategias disparan en la misma barra, el orden de carga determina
+    # cuál "gana" (break aguas arriba) — debe ser determinístico bit-exact.
+    for filename in sorted(os.listdir(strategies_dir)):
         if not filename.endswith(".yaml") and not filename.endswith(".yml"):
             continue
         filepath = os.path.join(strategies_dir, filename)
@@ -49,6 +52,12 @@ def load_strategies(
         try:
             strategy = _load_from_file(filepath)
             if strategy:
+                if strategy.name in strategies:
+                    logger.warning(
+                        "Estrategia duplicada '%s' (archivo %s) sobrescribe la carga previa",
+                        strategy.name,
+                        filename,
+                    )
                 strategies[strategy.name] = strategy
                 logger.info("Estrategia cargada: %s", strategy.name)
         except Exception as exc:

@@ -255,6 +255,12 @@ class TriggerEvaluator:
             return False
 
         # freshness_tracker is None → skip per-condition staleness entirely.
+        # NOTA: el staleness Nivel-2 por condición para fuentes REST-polled no
+        # críticas (open_interest/top_traders/ob_depth) todavía no se aplica en
+        # el carril Nautilus — esas fuentes no están cableadas a `touch()` en
+        # live. No es un descuido: es deuda pendiente hasta que se implemente
+        # ese wiring; hacerlo cumplir hoy dejaría esas condiciones en HOLD
+        # permanente en live.
 
         # Separar dot-notation: "oi_divergence.signal" → base="oi_divergence", subfield="signal"
         base_name = condition.indicator
@@ -272,7 +278,12 @@ class TriggerEvaluator:
             return False
 
         # Extraer subfield si el valor es un dict
-        if subfield and isinstance(value, dict):
+        if subfield:
+            if not isinstance(value, dict):
+                # No se puede extraer un subfield de un escalar → la condición
+                # dot-notation no puede evaluarse como cumplida (evita falso
+                # positivo por fallthrough comparando el escalar crudo).
+                return False
             value = value.get(subfield)
             if value is None:
                 return False
