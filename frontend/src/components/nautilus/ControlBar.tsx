@@ -88,11 +88,19 @@ export default function ControlBar({ state, mode, sessionId = null, token = null
     }
   }, [state, stopping, isRunning])
 
+  // JD round-2 NEW-3: `reconciliation_refused` is a deliberate mainnet
+  // arm-refusal diagnostic snapshot — it is the ONLY record of WHY mainnet
+  // refused to arm. Launching a new (paper) session overwrites the legacy
+  // singleton snapshot file and destroys that diagnostic before the operator
+  // has a chance to read it. Disable Start while this diagnostic is showing;
+  // normal offline/stopped states are unaffected.
+  const isReconciliationRefused = state?.status === 'reconciliation_refused'
+
   // SAFETY BOUNDARY: mode === 'real' NEVER reaches this Start button either —
   // the backend hard-refuses mode=real over HTTP (paper-session-control), and
   // this UI never even attempts it. Real launch is CLI-only (ModeSelector
   // surfaces the CLI instructions instead).
-  const startDisabled = stopping || isRunning || !selectedStrategy || mode === 'real'
+  const startDisabled = stopping || isRunning || !selectedStrategy || mode === 'real' || isReconciliationRefused
   const stopDisabled  = stopping || !isRunning
 
   async function handleStart() {
@@ -183,6 +191,7 @@ export default function ControlBar({ state, mode, sessionId = null, token = null
       <button
         onClick={handleStart}
         disabled={startDisabled}
+        title={isReconciliationRefused ? 'Clear the refusal diagnostic first — starting a new session will erase the arm-refusal record' : undefined}
         style={{
           ...BTN_BASE,
           background: startDisabled ? '#1e293b' : '#14532d',

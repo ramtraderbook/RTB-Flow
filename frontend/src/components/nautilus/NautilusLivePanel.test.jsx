@@ -349,6 +349,17 @@ describe('NautilusLivePanel — reconciliation + exit_wedged', () => {
     // _handle_mainnet_reconciliation on refusal: status/reason are TOP-LEVEL
     // on the snapshot — there is NO nested `reconciliation` key at all (the
     // node never called node.run()).
+    //
+    // NOTE (JD round-2 NEW-1 C1 fix): this test hand-feeds `state` via the
+    // mocked useNautilusLive hook — it proves the PANEL renders correctly
+    // GIVEN that state, but does not by itself prove the WS transport can
+    // actually deliver a reconciliation_refused snapshot (the WS handler
+    // used to collapse it to `{"type":"offline"}`, which the real hook maps
+    // to `state: null` — see the now-fixed backend handler in
+    // backend_nautilus/api/live_routes.py `ws_live`). The end-to-end proof
+    // that the real hook delivers this exact shape as `state` (not null)
+    // lives in frontend/src/hooks/useNautilusLive.test.ts, which drives the
+    // hook's actual WS message handling with a fake WebSocket transport.
     setHook(
       {
         status: 'reconciliation_refused',
@@ -406,6 +417,25 @@ describe('NautilusLivePanel — reconciliation + exit_wedged', () => {
     setHook({ ...RUNNING_STATE, status: 'running' }, true)
     render(<NautilusLivePanel />)
     expect(screen.queryByText(/exit wedged/i)).not.toBeInTheDocument()
+  })
+
+  // JD round-2 NEW-2: StatusBar must not show the confident green "LIVE"
+  // pulse during exit_wedged — that would contradict the red ExitWedgedAlert
+  // banner rendered right above it (mixed signal).
+  it('StatusBar renders an amber "LIVE (WEDGED)" label, not plain green LIVE, when status="exit_wedged"', () => {
+    setHook({ ...RUNNING_STATE, status: 'exit_wedged' }, true)
+    render(<NautilusLivePanel />)
+    expect(screen.queryByText('LIVE')).not.toBeInTheDocument()
+    const wedgedLabel = screen.getByText(/LIVE \(WEDGED\)/i)
+    expect(wedgedLabel).toBeInTheDocument()
+    expect(wedgedLabel).toHaveStyle({ color: '#f59e0b' })
+  })
+
+  it('StatusBar renders plain green LIVE (not wedged label) when status="running"', () => {
+    setHook({ ...RUNNING_STATE, status: 'running' }, true)
+    render(<NautilusLivePanel />)
+    expect(screen.getByText('LIVE')).toBeInTheDocument()
+    expect(screen.queryByText(/LIVE \(WEDGED\)/i)).not.toBeInTheDocument()
   })
 })
 

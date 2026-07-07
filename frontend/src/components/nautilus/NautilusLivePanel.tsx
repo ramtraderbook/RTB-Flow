@@ -117,15 +117,25 @@ function StatusBar({ state, isConnected }: { state: any; isConnected: boolean })
   // reported yet.
   const modeColor = state.mode === 'paper' ? '#22c55e' : state.mode === 'testnet' ? '#f59e0b' : state.mode === 'mainnet' ? '#ef4444' : '#64748b'
 
+  // JD round-2 NEW-2: exit_wedged is ALIVE (node kept running deliberately —
+  // see ExitWedgedAlert) but is NOT "everything fine". Rendering the same
+  // confident green pulsing "LIVE" dot/label here would contradict the red
+  // ExitWedgedAlert banner right above it — a mixed signal an operator could
+  // misread as "the wedge banner is stale, the status bar says all clear".
+  // Use amber, not green, and label it distinctly while the panel stays alive.
+  const isWedged = state.status === 'exit_wedged'
+  const dotColor = isWedged ? '#f59e0b' : '#22c55e'
+  const liveLabel = isWedged ? 'LIVE (WEDGED)' : 'LIVE'
+
   return (
     <div style={{ ...CARD, display: 'flex', alignItems: 'center', gap: 14, marginBottom: 8, flexWrap: 'wrap' }}>
       <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
         <div style={{
-          width: 10, height: 10, borderRadius: '50%', background: '#22c55e',
-          boxShadow: '0 0 6px #22c55e',
+          width: 10, height: 10, borderRadius: '50%', background: dotColor,
+          boxShadow: `0 0 6px ${dotColor}`,
         }} />
-        <span style={{ color: '#22c55e', fontFamily: 'monospace', fontSize: 12, letterSpacing: '0.1em', fontWeight: 700 }}>
-          LIVE
+        <span style={{ color: dotColor, fontFamily: 'monospace', fontSize: 12, letterSpacing: '0.1em', fontWeight: 700 }}>
+          {liveLabel}
         </span>
       </div>
       <span className="text-fg-dim" style={{ fontFamily: 'monospace', fontSize: 11 }}>

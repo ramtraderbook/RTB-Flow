@@ -505,3 +505,61 @@ def test_start_passes_stop_cleanup_cutoff_to_child(tmp_path):
         f"cutoff_ts={cutoff_val!r} is too old (>{5}s ago); "
         "it must be captured immediately before Popen"
     )
+
+
+# ── JD round-2 NEW-1: WS must not mask reconciliation_refused as offline ───────
+
+def test_ws_live_sends_reconciliation_refused_as_snapshot_not_offline(client, tmp_path):
+    """REGRESSION (JD round-2 NEW-1): a mainnet arm-refusal diagnostic snapshot
+    (status='reconciliation_refused') must reach the client as
+    {"type": "snapshot", "data": {...}} — NOT {"type": "offline"}.
+
+    Before the fix, `_snapshot_is_fresh()` returned False for
+    'reconciliation_refused' (correctly — it is not in _ALIVE_STATUSES, and
+    broadening _ALIVE_STATUSES would wrongly mark it "alive" in every other
+    consumer). But the WS handler used that same freshness check to decide
+    "offline", collapsing the refusal diagnostic into a generic
+    "ENGINE OFFLINE" frame and erasing the refusal reason for the WS-connected
+    cockpit (the default view, sessionId=null). The REST /state endpoints
+    already passed the snapshot through untouched — this test locks in that
+    the WS path now does too, via an explicit pass-through BEFORE the
+    freshness->offline conversion (not by broadening _ALIVE_STATUSES).
+    """
+    import backend_nautilus.api.live_routes as mod
+
+    snapshot = {
+        "status": "reconciliation_refused",
+        "strategy": "momentum_long",
+        "mode": "mainnet",
+        "reason": "position mismatch",
+        "persisted_position": {"side": "long"},
+        "portfolio": "OPEN",
+        # No heartbeat_ts on purpose — this snapshot is written once at
+        # refusal time (node never calls node.run()), so the mtime fallback
+        # in _snapshot_is_fresh applies and would normally read as stale too.
+    }
+    snap_file = tmp_path / "live_state_snapshot.json"
+    snap_file.write_text(json.dumps(snapshot), encoding="utf-8")
+
+    with patch.object(mod, "_SNAPSHOT_FILE", snap_file):
+        with client.websocket_connect("/ws/nautilus/live") as ws:
+            msg = ws.receive_json()
+
+    assert msg["type"] == "snapshot", (
+        f"Expected a pass-through snapshot frame for reconciliation_refused, "
+        f"got {msg!r} — the refusal reason must not be masked as offline"
+    )
+    assert msg["data"]["status"] == "reconciliation_refused"
+    assert msg["data"]["reason"] == "position mismatch"
+
+
+def test_ws_live_still_sends_offline_for_absent_file(client, tmp_path):
+    """Sanity check: the reconciliation_refused pass-through must not swallow
+    the ordinary offline case (no snapshot file at all)."""
+    import backend_nautilus.api.live_routes as mod
+
+    with patch.object(mod, "_SNAPSHOT_FILE", tmp_path / "nonexistent.json"):
+        with client.websocket_connect("/ws/nautilus/live") as ws:
+            msg = ws.receive_json()
+
+    assert msg == {"type": "offline"}

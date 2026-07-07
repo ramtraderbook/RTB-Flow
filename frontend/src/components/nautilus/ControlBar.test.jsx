@@ -261,4 +261,20 @@ describe('ControlBar', () => {
     expect(await screen.findByText(/error de conexión/i)).toBeInTheDocument()
     expect(screen.queryByText('Deteniendo...')).not.toBeInTheDocument()
   })
+
+  // ── JD round-2 NEW-3: Start must be disabled while a reconciliation_refused
+  // diagnostic is showing — launching a paper session overwrites the legacy
+  // singleton snapshot and destroys the only record of WHY mainnet refused. ──
+
+  it('NEW-3: Start is DISABLED when status is reconciliation_refused (launching would erase the refusal diagnostic)', async () => {
+    render(<ControlBar state={{ status: 'reconciliation_refused', reason: 'position mismatch' }} />)
+    await screen.findByText('momentum_long.yaml')
+    expect(screen.getByRole('button', { name: 'Iniciar' })).toBeDisabled()
+  })
+
+  it('NEW-3: Start stays ENABLED in the normal offline/stopped case (status: null/undefined)', async () => {
+    render(<ControlBar state={null} />)
+    await screen.findByText('momentum_long.yaml')
+    expect(screen.getByRole('button', { name: 'Iniciar' })).not.toBeDisabled()
+  })
 })
