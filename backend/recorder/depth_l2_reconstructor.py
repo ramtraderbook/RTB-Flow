@@ -143,6 +143,17 @@ class DepthL2Reconstructor:
         return len(self._diffs)
 
     @property
+    def last_data_ts(self) -> int:
+        """Timestamp (ms) del último dato en disco cargado (diff o checkpoint);
+        -1 si no hay. Sirve para no servir columnas reconstruidas más allá del
+        último dato real (evita el 'frozen tail')."""
+        # _diff_ts y _ckpt_ts quedan ordenados ascendente en load() → el último
+        # elemento es el máximo (O(1)).
+        last_diff = self._diff_ts[-1] if self._diff_ts else -1
+        last_ckpt = self._ckpt_ts[-1] if self._ckpt_ts else -1
+        return max(last_diff, last_ckpt)
+
+    @property
     def _base_dir(self) -> str:
         return os.path.join(self._data_dir, self._symbol, "depth_l2_raw")
 
