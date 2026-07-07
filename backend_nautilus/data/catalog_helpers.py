@@ -141,6 +141,11 @@ def bar_types_for(instrument) -> list[BarType]:
     day whose source yielded zero rows — use this so the scope never
     collapses to the empty set. Kept in lockstep with ``bars_from_df`` via
     the shared ``BAR_SPECS`` table.
+
+    Note: if a timeframe is ever REMOVED from ``BAR_SPECS``, this scope shrinks
+    with it, so previously-converted catalogs will retain orphaned files for
+    the retired bar type — a one-time catalog migration/prune of that bar type
+    is required alongside such a change.
     """
     return [
         BarType(instrument.id, BarSpecification(step, agg, PriceType.LAST))
