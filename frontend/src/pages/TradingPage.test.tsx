@@ -213,7 +213,7 @@ describe('TradingPage — fixed mode byte-identity (R10)', () => {
   it('renders col5 panels in registry order, no drag/resize handles', () => {
     renderPage()
     const order = panelOrderInDom().filter((id) => id.startsWith('panel-'))
-    expect(order).toEqual(['panel-aggressive', 'panel-whales', 'panel-whale-pct', 'panel-dom', 'panel-obdepth', 'panel-footprint-live', 'panel-passive-levels', 'panel-signals', 'panel-volume', 'panel-trades', 'panel-levels', 'panel-vwap', 'panel-vp', 'panel-delta'])
+    expect(order).toEqual(['panel-aggressive', 'panel-whales', 'panel-whale-pct', 'panel-dom', 'panel-obdepth', 'panel-footprint-live', 'panel-passive-levels', 'panel-liquidity-heatmap', 'panel-signals', 'panel-volume', 'panel-trades', 'panel-levels', 'panel-vwap', 'panel-vp', 'panel-delta'])
     expect(document.querySelector('[data-drag-handle]')).toBeNull()
     expect(document.querySelector('[data-resize-handle]')).toBeNull()
   })
@@ -222,14 +222,14 @@ describe('TradingPage — fixed mode byte-identity (R10)', () => {
     localStorage.setItem('rtb.workspace.v2', '{not json')
     renderPage()
     const order = panelOrderInDom().filter((id) => id.startsWith('panel-'))
-    expect(order).toEqual(['panel-aggressive', 'panel-whales', 'panel-whale-pct', 'panel-dom', 'panel-obdepth', 'panel-footprint-live', 'panel-passive-levels', 'panel-signals', 'panel-volume', 'panel-trades', 'panel-levels', 'panel-vwap', 'panel-vp', 'panel-delta'])
+    expect(order).toEqual(['panel-aggressive', 'panel-whales', 'panel-whale-pct', 'panel-dom', 'panel-obdepth', 'panel-footprint-live', 'panel-passive-levels', 'panel-liquidity-heatmap', 'panel-signals', 'panel-volume', 'panel-trades', 'panel-levels', 'panel-vwap', 'panel-vp', 'panel-delta'])
   })
 
   it('is unaffected by a Stage 1 rtb.workspace.v1 value', () => {
     localStorage.setItem('rtb.workspace.v1', JSON.stringify({ version: 1, order: ['panel-vp', 'panel-levels'], sizes: {} }))
     renderPage()
     const order = panelOrderInDom().filter((id) => id.startsWith('panel-'))
-    expect(order).toEqual(['panel-aggressive', 'panel-whales', 'panel-whale-pct', 'panel-dom', 'panel-obdepth', 'panel-footprint-live', 'panel-passive-levels', 'panel-signals', 'panel-volume', 'panel-trades', 'panel-levels', 'panel-vwap', 'panel-vp', 'panel-delta'])
+    expect(order).toEqual(['panel-aggressive', 'panel-whales', 'panel-whale-pct', 'panel-dom', 'panel-obdepth', 'panel-footprint-live', 'panel-passive-levels', 'panel-liquidity-heatmap', 'panel-signals', 'panel-volume', 'panel-trades', 'panel-levels', 'panel-vwap', 'panel-vp', 'panel-delta'])
   })
 
   // C6: the previous parity assertion only checked panel ID ORDER — a bug
