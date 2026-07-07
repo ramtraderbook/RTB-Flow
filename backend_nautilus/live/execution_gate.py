@@ -21,6 +21,7 @@ from __future__ import annotations
 import hmac
 import json
 import logging
+import math
 import os
 import sys
 from dataclasses import dataclass, field
@@ -334,10 +335,16 @@ def validate_mainnet_evidence(
                 )
                 max_age_days = _MAINNET_EVIDENCE_MAX_AGE_DAYS_DEFAULT
 
-    if max_age_days <= 0:
+    # W1 (judgment-day WARNING-real): a non-finite max_age_days (nan/inf/-inf,
+    # or a string like "1e400" that float() silently parses to inf) must be
+    # treated as INVALID exactly like max_age_days<=0 — never let it reach
+    # `timedelta(days=...)` below, which raises OverflowError/ValueError on
+    # non-finite input. This function's contract is "never raises" (a future
+    # status-endpoint caller must get fail-closed False, not a 500).
+    if not math.isfinite(max_age_days) or max_age_days <= 0:
         _log.error(
-            "[gate] mainnet evidence: max_age_days=%s is invalid (must be > 0) — "
-            "failing closed rather than auto-passing.",
+            "[gate] mainnet evidence: max_age_days=%s is invalid (must be a "
+            "finite number > 0) — failing closed rather than auto-passing.",
             max_age_days,
         )
         return False

@@ -322,6 +322,34 @@ def test_validate_mainnet_evidence_max_age_days_zero_or_negative_fails(tmp_path)
     assert validate_mainnet_evidence(str(evidence), 20, max_age_days=-5, now=now) is False
 
 
+def test_validate_mainnet_evidence_non_finite_max_age_days_fails_closed_no_raise(tmp_path):
+    """W1 (judgment-day WARNING-real): a non-finite max_age_days (passed
+    directly, e.g. computed from an env var elsewhere) must fail closed
+    (return False) and NEVER raise — timedelta(days=nan/inf) would otherwise
+    raise ValueError/OverflowError, violating the "never raises" contract."""
+    now = datetime(2026, 7, 7, tzinfo=timezone.utc)
+    sessions = _positive_sessions(20, now=now)
+    evidence = _write_evidence(tmp_path, sessions)
+
+    assert validate_mainnet_evidence(str(evidence), 20, max_age_days=float("nan"), now=now) is False
+    assert validate_mainnet_evidence(str(evidence), 20, max_age_days=float("inf"), now=now) is False
+    assert validate_mainnet_evidence(str(evidence), 20, max_age_days=float("-inf"), now=now) is False
+
+
+def test_validate_mainnet_evidence_non_finite_max_age_days_env_fails_closed_no_raise(monkeypatch, tmp_path):
+    """Same as above but sourced from the MAINNET_EVIDENCE_MAX_AGE_DAYS env
+    var — float("nan")/float("inf")/float("1e400") all parse successfully
+    (no ValueError at the float() call site), so the non-finite check must
+    happen AFTER parsing, before the value ever reaches timedelta()."""
+    now = datetime(2026, 7, 7, tzinfo=timezone.utc)
+    sessions = _positive_sessions(20, now=now)
+    evidence = _write_evidence(tmp_path, sessions)
+
+    for raw in ("nan", "inf", "-inf", "1e400"):
+        monkeypatch.setenv("MAINNET_EVIDENCE_MAX_AGE_DAYS", raw)
+        assert validate_mainnet_evidence(str(evidence), 20, now=now) is False
+
+
 def test_validate_mainnet_evidence_reads_max_age_days_from_env(monkeypatch, tmp_path):
     """When max_age_days is not passed explicitly, the env var
     MAINNET_EVIDENCE_MAX_AGE_DAYS is honored (default 30 when unset)."""
@@ -342,6 +370,61 @@ def test_validate_mainnet_evidence_reads_max_age_days_from_env(monkeypatch, tmp_
     # Env window of 15 days accepts it.
     monkeypatch.setenv("MAINNET_EVIDENCE_MAX_AGE_DAYS", "15")
     assert validate_mainnet_evidence(str(evidence), 1, now=now) is True
+
+
+def test_validate_mainnet_evidence_naive_ended_at_assumed_utc_recent_counts(tmp_path):
+    """A naive (tz-less) `ended_at` is documented as assumed-UTC — a RECENT
+    naive timestamp must still count toward the evidence requirement."""
+    now = datetime(2026, 7, 7, tzinfo=timezone.utc)
+    naive_recent = (now - timedelta(hours=2)).replace(tzinfo=None)
+    sessions = [
+        {"net_pnl_usdt": 1.0, "ended_at": naive_recent.isoformat(), "mode": "testnet"},
+    ]
+    evidence = _write_evidence(tmp_path, sessions)
+    assert validate_mainnet_evidence(str(evidence), 1, max_age_days=30, now=now) is True
+
+
+def test_validate_mainnet_evidence_naive_ended_at_assumed_utc_stale_rejected(tmp_path):
+    """A naive `ended_at` older than max_age_days (assumed UTC) must NOT
+    count — the assume-UTC behavior does not bypass the recency window."""
+    now = datetime(2026, 7, 7, tzinfo=timezone.utc)
+    naive_stale = (now - timedelta(days=90)).replace(tzinfo=None)
+    sessions = [
+        {"net_pnl_usdt": 1.0, "ended_at": naive_stale.isoformat(), "mode": "testnet"},
+    ]
+    evidence = _write_evidence(tmp_path, sessions)
+    assert validate_mainnet_evidence(str(evidence), 1, max_age_days=30, now=now) is False
+
+
+def test_validate_mainnet_evidence_malformed_max_age_env_falls_back_to_default(monkeypatch, tmp_path):
+    """A malformed MAINNET_EVIDENCE_MAX_AGE_DAYS env value (not a number)
+    must fall back to the 30-day default instead of crashing."""
+    now = datetime(2026, 7, 7, tzinfo=timezone.utc)
+    monkeypatch.setenv("MAINNET_EVIDENCE_MAX_AGE_DAYS", "not-a-number")
+
+    # 10 days old: within the 30-day default → counts.
+    sessions_recent = [
+        {
+            "net_pnl_usdt": 1.0,
+            "ended_at": (now - timedelta(days=10)).isoformat(),
+            "mode": "testnet",
+        }
+    ]
+    evidence_recent = _write_evidence(tmp_path, sessions_recent)
+    assert validate_mainnet_evidence(str(evidence_recent), 1, now=now) is True
+
+    # 40 days old: outside the 30-day default → rejected. Never raises.
+    dir_stale = tmp_path / "stale"
+    dir_stale.mkdir()
+    sessions_stale = [
+        {
+            "net_pnl_usdt": 1.0,
+            "ended_at": (now - timedelta(days=40)).isoformat(),
+            "mode": "testnet",
+        }
+    ]
+    evidence_stale = _write_evidence(dir_stale, sessions_stale)
+    assert validate_mainnet_evidence(str(evidence_stale), 1, now=now) is False
 
 
 # ── check_mainnet_confirm_token (gate 4) ───────────────────────────────────

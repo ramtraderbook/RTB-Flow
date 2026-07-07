@@ -957,6 +957,12 @@ async def get_account_status(session_id: Optional[str] = None) -> dict:
     endpoint). Returns {"status": "unavailable"} when the session is offline,
     including a stale/orphan snapshot whose heartbeat has gone quiet (JD
     round-1 fix F7) — otherwise a crashed session could show CONNECTED forever.
+
+    Field `source` tells the consumer where balance/equity came from:
+    "venue" = read from the real exchange account (testnet/mainnet lanes,
+    post-connect), "internal_ledger" = the strategy's internal capital
+    (paper Sandbox, or a real-account read that was unavailable/failed).
+    A consumer must branch on `source` before trusting the figure as real.
     """
     snapshot = _resolve_snapshot_for_session(session_id)
     if snapshot.get("status") == "offline":

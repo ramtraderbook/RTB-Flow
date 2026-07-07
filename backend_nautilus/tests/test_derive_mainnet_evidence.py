@@ -6,9 +6,11 @@ fixtures — no Nautilus, no network, no real recorded sessions required.
 from __future__ import annotations
 
 import json
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import scripts.derive_mainnet_evidence as deriver
+from backend_nautilus.live.execution_gate import validate_mainnet_evidence
 
 
 def _write_snapshot(sessions_dir: Path, session_id: str, snapshot: dict) -> Path:
@@ -19,6 +21,23 @@ def _write_snapshot(sessions_dir: Path, session_id: str, snapshot: dict) -> Path
     return session_dir
 
 
+def _real_gate_status(**overrides) -> dict:
+    """A gate_status proving a REAL testnet-exec session (C2 fix): the
+    ExecutionGate was armed (`enabled=True`) and NOT in dry-run
+    (`dry_run=False`), i.e. it could actually submit orders."""
+    base = {
+        "enabled": True,
+        "dry_run": False,
+        "max_position_usdt": 100.0,
+        "max_daily_loss_usdt": 25.0,
+        "max_leverage": 3,
+        "allowed_symbols": ["BTCUSDT"],
+        "kill_switch_tripped": False,
+    }
+    base.update(overrides)
+    return base
+
+
 def _base_snapshot(**overrides) -> dict:
     base = {
         "status": "offline",
@@ -26,6 +45,10 @@ def _base_snapshot(**overrides) -> dict:
         "session_id": "sess-default",
         "pnl_total": 12.5,
         "heartbeat_ts": 1_780_000_000_000,  # arbitrary valid epoch ms
+        # Real testnet-exec gate by default — the C2 fix requires this to
+        # count as evidence. Tests that need to exercise the paper-fill or
+        # dry-run rejection paths override/remove this explicitly.
+        "gate_status": _real_gate_status(),
     }
     base.update(overrides)
     return base
@@ -186,6 +209,78 @@ def test_session_id_falls_back_to_directory_name(tmp_path):
     assert evidence["sessions"][0]["session_id"] == "dir-name-as-id"
 
 
+# ── C2 (judgment-day CONFIRMED CRITICAL): mode=="testnet" alone is spoofable ─
+# `mode=="testnet"` is set for ANY `--testnet` run, including PLAIN
+# `--testnet` (testnet market data, paper/Sandbox fills, `testnet_exec=False`,
+# ZERO real orders) and dry-run testnet-exec. Only a session whose
+# `gate_status` proves a REAL, non-dry-run ExecutionGate was armed counts as
+# mainnet evidence.
+
+def test_paper_fill_testnet_session_without_gate_status_excluded(tmp_path):
+    """A `--testnet` PLAIN session (paper/Sandbox fills, no ExecutionGate
+    injected at all — gate_status is None) must NOT count as evidence, even
+    though mode=='testnet', status=='offline', and pnl_total>0."""
+    sessions_dir = tmp_path / "sessions"
+    snap = _base_snapshot(session_id="sess-paperfill", pnl_total=50.0)
+    snap["gate_status"] = None
+    _write_snapshot(sessions_dir, "sess-paperfill", snap)
+
+    evidence, n_found, n_testnet_offline, n_written = deriver.build_evidence(sessions_dir)
+
+    assert n_found == 1
+    assert n_testnet_offline == 1  # mode/status structurally qualify
+    assert n_written == 0          # ...but no real ExecutionGate evidence
+    assert evidence["sessions"] == []
+
+
+def test_dry_run_testnet_exec_session_excluded(tmp_path):
+    """A testnet-exec session where the ExecutionGate was armed but still in
+    dry-run (`dry_run=True`) never actually submitted a real order — must NOT
+    count as evidence."""
+    sessions_dir = tmp_path / "sessions"
+    snap = _base_snapshot(
+        session_id="sess-dryrun", pnl_total=50.0,
+        gate_status=_real_gate_status(dry_run=True),
+    )
+    _write_snapshot(sessions_dir, "sess-dryrun", snap)
+
+    evidence, n_found, n_testnet_offline, n_written = deriver.build_evidence(sessions_dir)
+
+    assert n_found == 1
+    assert n_testnet_offline == 1
+    assert n_written == 0
+    assert evidence["sessions"] == []
+
+
+def test_disabled_gate_testnet_session_excluded(tmp_path):
+    """A session where gate_status is present but enabled=False (gate never
+    armed) must NOT count as evidence."""
+    sessions_dir = tmp_path / "sessions"
+    snap = _base_snapshot(
+        session_id="sess-disabled", pnl_total=50.0,
+        gate_status=_real_gate_status(enabled=False, dry_run=False),
+    )
+    _write_snapshot(sessions_dir, "sess-disabled", snap)
+
+    evidence, _, _, n_written = deriver.build_evidence(sessions_dir)
+    assert n_written == 0
+    assert evidence["sessions"] == []
+
+
+def test_real_testnet_exec_session_written(tmp_path):
+    """The genuine positive case (C2 fix, test c): gate_status.enabled is
+    True and dry_run is False → the session IS written as evidence."""
+    sessions_dir = tmp_path / "sessions"
+    _write_snapshot(
+        sessions_dir, "sess-real",
+        _base_snapshot(session_id="sess-real", pnl_total=50.0),
+    )
+
+    evidence, _, _, n_written = deriver.build_evidence(sessions_dir)
+    assert n_written == 1
+    assert evidence["sessions"][0]["session_id"] == "sess-real"
+
+
 # ── mixed fixture set — the exact scenario the CLI docstring describes ─────
 
 def test_mixed_fixture_set_only_genuine_testnet_positive_written(tmp_path):
@@ -234,3 +329,161 @@ def test_main_writes_evidence_json_file(tmp_path):
     written = json.loads(out_path.read_text(encoding="utf-8"))
     assert written["sessions"][0]["session_id"] == "s-cli"
     assert written["sessions"][0]["mode"] == "testnet"
+
+
+# ── CLI argument validation (FIX B) ─────────────────────────────────────────
+
+def test_main_rejects_nonexistent_sessions_dir(tmp_path):
+    missing = tmp_path / "does_not_exist"
+    out_path = tmp_path / "out" / "mainnet_evidence.json"
+
+    exit_code = deriver.main([
+        "--sessions-dir", str(missing),
+        "--out", str(out_path),
+    ])
+
+    assert exit_code == 1
+    assert not out_path.exists()
+
+
+def test_main_rejects_sessions_dir_that_is_a_file(tmp_path):
+    not_a_dir = tmp_path / "sessions_dir_is_a_file.txt"
+    not_a_dir.write_text("not a directory", encoding="utf-8")
+    out_path = tmp_path / "out" / "mainnet_evidence.json"
+
+    exit_code = deriver.main([
+        "--sessions-dir", str(not_a_dir),
+        "--out", str(out_path),
+    ])
+
+    assert exit_code == 1
+    assert not out_path.exists()
+
+
+def test_main_rejects_out_path_that_is_a_directory(tmp_path):
+    sessions_dir = tmp_path / "sessions"
+    _write_snapshot(sessions_dir, "s-x", _base_snapshot(session_id="s-x", pnl_total=1.0))
+    out_is_dir = tmp_path / "out_is_a_dir"
+    out_is_dir.mkdir()
+
+    exit_code = deriver.main([
+        "--sessions-dir", str(sessions_dir),
+        "--out", str(out_is_dir),
+    ])
+
+    assert exit_code == 1
+
+
+def test_main_creates_missing_out_parent_dir(tmp_path):
+    sessions_dir = tmp_path / "sessions"
+    _write_snapshot(sessions_dir, "s-y", _base_snapshot(session_id="s-y", pnl_total=1.0))
+    out_path = tmp_path / "nested" / "does" / "not" / "exist" / "evidence.json"
+
+    exit_code = deriver.main([
+        "--sessions-dir", str(sessions_dir),
+        "--out", str(out_path),
+    ])
+
+    assert exit_code == 0
+    assert out_path.exists()
+
+
+# ── atomic write (FIX A) ─────────────────────────────────────────────────────
+
+def test_main_writes_evidence_atomically_no_stray_tmp_file(tmp_path):
+    """After a successful run, only the final file exists in the output
+    directory — no leftover `.tmp` artifact from the atomic write."""
+    sessions_dir = tmp_path / "sessions"
+    _write_snapshot(sessions_dir, "s-atomic", _base_snapshot(session_id="s-atomic", pnl_total=1.0))
+    out_dir = tmp_path / "out"
+    out_path = out_dir / "mainnet_evidence.json"
+
+    exit_code = deriver.main([
+        "--sessions-dir", str(sessions_dir),
+        "--out", str(out_path),
+    ])
+
+    assert exit_code == 0
+    remaining = sorted(p.name for p in out_dir.iterdir())
+    assert remaining == ["mainnet_evidence.json"]
+
+
+def test_atomic_write_json_helper_writes_valid_json(tmp_path):
+    out_path = tmp_path / "sub" / "evidence.json"
+    deriver._atomic_write_json(out_path, {"sessions": [{"a": 1}]}, indent=2)
+
+    assert out_path.exists()
+    assert json.loads(out_path.read_text(encoding="utf-8")) == {"sessions": [{"a": 1}]}
+    # No leftover temp file in the same directory.
+    remaining = sorted(p.name for p in out_path.parent.iterdir())
+    assert remaining == ["evidence.json"]
+
+
+# ── FIX C: deriver → validate_mainnet_evidence round-trip ──────────────────
+# The KEY producer/consumer test: feed the deriver's OWN output into the
+# real gate validator. Without this, a schema drift between the two (field
+# rename, stale-by-construction ended_at) would go undetected — the two are
+# otherwise only ever tested in isolation.
+
+def _ms(dt: datetime) -> int:
+    return int(dt.timestamp() * 1000)
+
+
+def test_roundtrip_deriver_output_passes_validate_mainnet_evidence(tmp_path):
+    """Build synthetic snapshot.json fixtures with a NOW-relative fresh
+    heartbeat_ts, run the deriver's main() to produce the evidence file on
+    disk, then feed that exact file into validate_mainnet_evidence with the
+    SAME fixed `now` — it must return True."""
+    now = datetime(2026, 7, 7, 12, 0, 0, tzinfo=timezone.utc)
+    sessions_dir = tmp_path / "sessions"
+    for i in range(3):
+        _write_snapshot(
+            sessions_dir,
+            f"sess-fresh-{i}",
+            _base_snapshot(
+                session_id=f"sess-fresh-{i}",
+                pnl_total=10.0 + i,
+                heartbeat_ts=_ms(now - timedelta(hours=i)),
+            ),
+        )
+    out_path = tmp_path / "logs" / "mainnet_evidence.json"
+
+    exit_code = deriver.main([
+        "--sessions-dir", str(sessions_dir),
+        "--out", str(out_path),
+    ])
+    assert exit_code == 0
+
+    assert validate_mainnet_evidence(str(out_path), min_sessions=3, now=now) is True
+
+
+def test_roundtrip_deriver_output_all_stale_fails_validation(tmp_path):
+    """When every derived session is older than max_age_days, the deriver
+    still writes them (it has no recency opinion — that is the validator's
+    job) but validate_mainnet_evidence correctly rejects the artifact."""
+    now = datetime(2026, 7, 7, 12, 0, 0, tzinfo=timezone.utc)
+    sessions_dir = tmp_path / "sessions"
+    for i in range(3):
+        _write_snapshot(
+            sessions_dir,
+            f"sess-stale-{i}",
+            _base_snapshot(
+                session_id=f"sess-stale-{i}",
+                pnl_total=10.0 + i,
+                heartbeat_ts=_ms(now - timedelta(days=90 + i)),
+            ),
+        )
+    out_path = tmp_path / "logs" / "mainnet_evidence.json"
+
+    exit_code = deriver.main([
+        "--sessions-dir", str(sessions_dir),
+        "--out", str(out_path),
+    ])
+    assert exit_code == 0
+    # The deriver wrote all 3 sessions — it does not apply a recency filter.
+    written = json.loads(out_path.read_text(encoding="utf-8"))
+    assert len(written["sessions"]) == 3
+
+    assert validate_mainnet_evidence(
+        str(out_path), min_sessions=3, max_age_days=30, now=now,
+    ) is False

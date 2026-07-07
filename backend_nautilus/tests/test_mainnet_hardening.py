@@ -4,14 +4,23 @@ Covers three fidelity/safety items in `scripts/run_live_nautilus.py`, all
 FAIL-CLOSED + HONEST (never show confident/live values that aren't real):
 
   Item 2 — REAL venue account balance vs internal ledger. `account_status`
-           gains an explicit `source` field ("venue" | "internal_ledger") and
-           the ExecutionGate kill-switch baseline (`session_start_equity`) is
-           seeded from the real venue equity when available.
+           gains an explicit `source` field ("venue" | "internal_ledger").
+           NOTE (JD honesty fix): the original Item 2 design ALSO seeded the
+           ExecutionGate kill-switch baseline (`session_start_equity`) from
+           real venue equity — that part was a no-op (the pre-`node.run()`
+           call site never has a populated portfolio) and was corrected:
+           `_resolve_session_start_equity` now always returns
+           `initial_capital`. Real-equity-anchored kill-switch is a tracked
+           deferred follow-up, see that function's docstring and
+           `TestSessionStartEquityBaseline` below.
   Item 3 — `connected` reflects real data-feed freshness (FreshnessTracker),
            not just kernel liveness. New `data_stale`/`last_data_ts` fields.
   Item 5 — `_FlattenFileWatcherThread` surfaces `flatten_retry_count` /
-           `flatten_last_attempt_ts` so "failed once" is distinguishable from
-           "stuck retrying for minutes".
+           `flatten_last_attempt_ts` (scheduling failures) AND
+           `flatten_execution_failure_count` (execution/rejection failures)
+           so "failed once" is distinguishable from "stuck retrying for
+           minutes", and a stuck `os.remove()` never causes an unbounded
+           close_all_positions() resubmission loop.
 
 Run via .venv-nautilus ONLY:
     C:/Users/ramir/Desktop/RTB-Flow-v1.0/.venv-nautilus/Scripts/python.exe \\
@@ -20,6 +29,7 @@ Run via .venv-nautilus ONLY:
 from __future__ import annotations
 
 import argparse
+import os
 import time
 from types import SimpleNamespace
 from typing import Any
@@ -144,6 +154,67 @@ class TestReadRealAccountStatus:
 
         assert result == {"balance": 9_000.0, "equity": 9_000.0}
 
+    def test_returns_none_when_balance_total_returns_none(self) -> None:
+        """balance_total(...) returning None means "no balance in that
+        currency yet" — must fall back cleanly, never fabricate a value."""
+        account = SimpleNamespace(
+            base_currency="USDT",
+            balance_total=lambda currency: None,
+        )
+        portfolio = SimpleNamespace(account=lambda venue: account, equity=lambda venue: _make_money(0.0))
+        strategy = SimpleNamespace(portfolio=portfolio)
+        instrument_id = SimpleNamespace(venue="BINANCE")
+
+        assert _read_real_account_status(strategy, instrument_id) is None
+
+    def test_returns_none_when_balance_is_nan(self) -> None:
+        account = SimpleNamespace(
+            base_currency="USDT",
+            balance_total=lambda currency: _make_money(float("nan")),
+        )
+        portfolio = SimpleNamespace(account=lambda venue: account, equity=lambda venue: _make_money(100.0))
+        strategy = SimpleNamespace(portfolio=portfolio)
+        instrument_id = SimpleNamespace(venue="BINANCE")
+
+        assert _read_real_account_status(strategy, instrument_id) is None
+
+    def test_returns_none_when_equity_is_infinite(self) -> None:
+        account = SimpleNamespace(
+            base_currency="USDT",
+            balance_total=lambda currency: _make_money(100.0),
+        )
+        portfolio = SimpleNamespace(account=lambda venue: account, equity=lambda venue: _make_money(float("inf")))
+        strategy = SimpleNamespace(portfolio=portfolio)
+        instrument_id = SimpleNamespace(venue="BINANCE")
+
+        assert _read_real_account_status(strategy, instrument_id) is None
+
+    def test_returns_none_when_base_currency_is_none_multi_currency_account(self) -> None:
+        """A multi-currency/ambiguous account (base_currency=None) must not
+        fabricate a value — balance_total(None) returning None is the
+        expected "cannot resolve a single balance" outcome here."""
+        account = SimpleNamespace(
+            base_currency=None,
+            balance_total=lambda currency: None,
+        )
+        portfolio = SimpleNamespace(account=lambda venue: account, equity=lambda venue: _make_money(0.0))
+        strategy = SimpleNamespace(portfolio=portfolio)
+        instrument_id = SimpleNamespace(venue="BINANCE")
+
+        assert _read_real_account_status(strategy, instrument_id) is None
+
+    def test_zero_balance_is_a_real_venue_value_not_the_none_sentinel(self) -> None:
+        """A genuine zero-balance account must return balance=0.0/source=venue
+        — NOT be conflated with the "unavailable" None sentinel."""
+        portfolio = _make_portfolio(balance=0.0, equity=0.0)
+        strategy = SimpleNamespace(portfolio=portfolio)
+        instrument_id = SimpleNamespace(venue="BINANCE")
+
+        result = _read_real_account_status(strategy, instrument_id)
+
+        assert result == {"balance": 0.0, "equity": 0.0}
+        assert result is not None
+
 
 class TestAccountStatusSource:
     """account_status.source must never present the internal ledger as a
@@ -198,18 +269,45 @@ class TestAccountStatusSource:
 
         assert snapshot["account_status"]["source"] == "internal_ledger"
 
+    def test_source_venue_for_genuine_zero_balance_account(self) -> None:
+        """A genuine zero-balance venue read must still surface source="venue"
+        — never fall back to internal_ledger just because balance is 0.0."""
+        portfolio = _make_portfolio(balance=0.0, equity=0.0)
+        strategy = _make_mock_strategy(portfolio=portfolio)
+        args = _make_args(mainnet_exec=True)
+        instrument_id = SimpleNamespace(venue="BINANCE")
+        publisher = _make_publisher(strategy, args, node=SimpleNamespace(is_running=True), instrument_id=instrument_id)
 
-class TestResolveSessionStartEquity:
-    def test_uses_real_equity_when_available(self) -> None:
+        snapshot = publisher._build_snapshot()
+
+        assert snapshot["account_status"]["source"] == "venue"
+        assert snapshot["account_status"]["balance"] == 0.0
+
+
+class TestSessionStartEquityBaseline:
+    """DEFERRED (mainnet hardening JD honesty fix): `_resolve_session_start_equity`
+    used to attempt a REAL venue equity read before falling back to
+    `initial_capital`. That read is a GUARANTEED no-op at this call site (it
+    runs BEFORE `node.run()`, so the Nautilus portfolio/account is never
+    populated yet) — AND even a correct baseline would not anchor the
+    kill-switch to real equity anyway, since `YAMLSignalStrategy.allow_entry`
+    compares against `_native_current_equity` (the internal ledger), not a
+    venue read. The function now always returns `initial_capital` directly.
+    Real-equity-anchored kill-switch is a tracked follow-up (see the
+    function's docstring), not built here — these tests document the
+    corrected, honest behavior rather than a passing "real equity" feature.
+    """
+
+    def test_baseline_is_initial_capital_even_when_real_equity_is_available(self) -> None:
         portfolio = _make_portfolio(balance=5_000.0, equity=4_950.0)
         strategy = SimpleNamespace(portfolio=portfolio)
         instrument_id = SimpleNamespace(venue="BINANCE")
 
         result = _resolve_session_start_equity(strategy, instrument_id, 1_000.0, "MAINNET")
 
-        assert result == 4_950.0
+        assert result == 1_000.0
 
-    def test_falls_back_to_initial_capital_when_real_read_unavailable(self) -> None:
+    def test_baseline_is_initial_capital_when_real_read_unavailable(self) -> None:
         strategy = SimpleNamespace(portfolio=None)
         instrument_id = SimpleNamespace(venue="BINANCE")
 
@@ -431,6 +529,153 @@ class TestFlattenRetryCount:
         assert strategy._calls["close_all_positions"] == []
         assert flatten_file.exists()
         assert watcher.last_result == "schedule_failed"
+
+
+class TestFlattenExecutionFailureCount:
+    """Item 5 richer signal (mainnet hardening JD fix): distinguishes
+    consecutive close-EXECUTION failures/rejections from scheduling failures
+    — a venue that repeatedly rejects the close must not look like
+    flatten_retry_count == 0 ("no problem")."""
+
+    def _make_rejecting_strategy(self):
+        calls = {"close_all_positions": []}
+
+        def close_all_positions(instrument_id):
+            calls["close_all_positions"].append(instrument_id)
+            raise RuntimeError("venue rejected reduce-only close")
+
+        return SimpleNamespace(
+            _config=SimpleNamespace(live_mode=True),
+            _current_position=object(),
+            close_all_positions=close_all_positions,
+            _calls=calls,
+        )
+
+    def test_repeated_execution_rejection_increments_execution_failure_count(self, tmp_path) -> None:
+        strategy = self._make_rejecting_strategy()
+        node = _make_ok_node()  # scheduling succeeds; execution itself fails
+        flatten_file = tmp_path / "flatten.request"
+
+        watcher = runner._FlattenFileWatcherThread(
+            node, strategy, instrument_id="BTCUSDT-PERP.BINANCE", flatten_file=str(flatten_file),
+        )
+
+        assert watcher.flatten_execution_failure_count == 0
+
+        flatten_file.write_text("flatten")
+        watcher.check_once()
+        assert watcher.last_result == "error"
+        assert watcher.flatten_retry_count == 0  # scheduling succeeded
+        assert watcher.flatten_execution_failure_count == 1
+
+        flatten_file.write_text("flatten")
+        watcher.check_once()
+        assert watcher.flatten_execution_failure_count == 2
+
+    def test_execution_success_resets_execution_failure_count(self, tmp_path) -> None:
+        strategy = self._make_rejecting_strategy()
+        node = _make_ok_node()
+        flatten_file = tmp_path / "flatten.request"
+        watcher = runner._FlattenFileWatcherThread(
+            node, strategy, instrument_id="BTCUSDT-PERP.BINANCE", flatten_file=str(flatten_file),
+        )
+        flatten_file.write_text("flatten")
+        watcher.check_once()
+        assert watcher.flatten_execution_failure_count == 1
+
+        # Swap in a strategy whose close_all_positions() now succeeds.
+        watcher._strategy = _make_flatten_strategy(has_position=True)
+        flatten_file.write_text("flatten")
+        watcher.check_once()
+        assert watcher.flatten_execution_failure_count == 0
+
+
+class TestFlattenRemovalStuckBounded:
+    """os.remove() failure after a successful flatten must not resubmit
+    close_all_positions() forever — only the removal is retried."""
+
+    def test_removal_failure_does_not_resubmit_close(self, tmp_path, monkeypatch) -> None:
+        strategy = _make_flatten_strategy(has_position=True)
+        node = _make_ok_node()
+        flatten_file = tmp_path / "flatten.request"
+        flatten_file.write_text("flatten")
+
+        watcher = runner._FlattenFileWatcherThread(
+            node, strategy, instrument_id="BTCUSDT-PERP.BINANCE", flatten_file=str(flatten_file),
+        )
+
+        real_remove = os.remove
+
+        def _raise_remove(path):
+            raise OSError("file locked")
+
+        monkeypatch.setattr(runner.os, "remove", _raise_remove)
+        triggered = watcher.check_once()
+        assert triggered is True
+        assert strategy._calls["close_all_positions"] == ["BTCUSDT-PERP.BINANCE"]
+        assert watcher._removal_stuck is True
+
+        # Next poll tick: file is still present (removal never succeeded),
+        # but close_all_positions() must NOT be called again.
+        watcher.check_once()
+        watcher.check_once()
+        assert strategy._calls["close_all_positions"] == ["BTCUSDT-PERP.BINANCE"]
+        assert watcher.flatten_removal_failure_count >= 1
+
+        # Restore real os.remove and let the next tick succeed.
+        monkeypatch.setattr(runner.os, "remove", real_remove)
+        watcher.check_once()
+        assert watcher._removal_stuck is False
+        assert not flatten_file.exists()
+        assert strategy._calls["close_all_positions"] == ["BTCUSDT-PERP.BINANCE"]
+
+
+class TestFlattenExecutionFailureCountSurfacedInSnapshot:
+    def test_publisher_surfaces_execution_failure_count(self) -> None:
+        strategy = _make_mock_strategy()
+        args = _make_args()
+        flatten_watcher = SimpleNamespace(
+            last_result="error",
+            last_error="venue rejected",
+            flatten_retry_count=0,
+            flatten_last_attempt_ts=1_700_000_000.5,
+            flatten_execution_failure_count=4,
+        )
+        registry = MagicMock()
+        registry.get.return_value = None
+        publisher = _PublisherThread(
+            strategy=strategy,
+            registry=registry,
+            args=args,
+            start_ts=time.time(),
+            initial_capital=10_000.0,
+            snapshot_file="test_snapshot.json",
+            snapshot_file_tmp="test_snapshot.json.tmp",
+            flatten_watcher=flatten_watcher,
+        )
+
+        snapshot = publisher._build_snapshot()
+
+        assert snapshot["flatten_execution_failure_count"] == 4
+
+    def test_publisher_defaults_execution_failure_count_when_no_watcher(self) -> None:
+        strategy = _make_mock_strategy()
+        args = _make_args()
+        registry = MagicMock()
+        registry.get.return_value = None
+        publisher = _PublisherThread(
+            strategy=strategy,
+            registry=registry,
+            args=args,
+            start_ts=time.time(),
+            initial_capital=10_000.0,
+            snapshot_file="test_snapshot.json",
+            snapshot_file_tmp="test_snapshot.json.tmp",
+        )
+
+        snapshot = publisher._build_snapshot()
+
+        assert snapshot["flatten_execution_failure_count"] == 0
 
 
 class TestFlattenRetrySurfacedInSnapshot:

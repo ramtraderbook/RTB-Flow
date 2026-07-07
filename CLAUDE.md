@@ -277,7 +277,27 @@ MAINNET_CONFIRM_TOKEN=
 # BINANCE_API_KEY/BINANCE_API_SECRET above are reused for the mainnet client
 # (read ONLY in the --real/--mainnet-exec branch, never falling back to
 # BINANCE_FUTURES_TESTNET_*).
+
+# ── Mainnet evidence recency (gate 3 hardening) ──
+# Sessions in logs/mainnet_evidence.json only COUNT toward MAINNET_MIN_TESTNET_SESSIONS
+# if their ended_at is within this many days (else ignored — an old evidence file
+# can't satisfy the gate forever). Generate the file from real sessions with
+# scripts/derive_mainnet_evidence.py (never hand-curate).
+MAINNET_EVIDENCE_MAX_AGE_DAYS=30
+
+# ── Live API auth (opt-in, default OFF) ──
+# When set, the MUTATING live endpoints (/start /stop /flatten) require the caller
+# to send this token (header X-RTB-Live-Token or Authorization: Bearer). Unset =
+# no auth (backward-compat) — in that case the live API MUST stay bound to loopback.
+RTB_LIVE_API_TOKEN=
 ```
+
+> **Nota honesta (Paso 8 hardening):** el kill-switch de daily-loss usa como baseline
+> el `--capital` que le pasás (ledger interno), NO el equity REAL del venue. El
+> `account_status` del cockpit SÍ muestra el balance real del venue (`source: "venue"`)
+> post-connect, pero anclar el kill-switch al equity real requiere re-seed post-`node.run()`
+> + leer `current_equity` real — es follow-up validable sólo contra sesiones testnet reales
+> (misma categoría que la reconciliación real mid-trade).
 
 ## Constantes Clave (`backend/config.py`)
 
