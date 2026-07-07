@@ -551,6 +551,16 @@ def main() -> None:
                 flush=True,
             )
 
+    # Terminal-bar flush: emit the final in-progress period's bar for every
+    # TF that has one (matches `bars_from_df`'s offline groupby — see
+    # `PeriodBoundaryTracker.flush_open_bars()` docstring). This harness never
+    # calls `strat.on_stop()` (it captures signals only, not trade_history),
+    # so there is no force-close ordering constraint here — the flush simply
+    # needs to run once, after the last trade of the replay, so a signal that
+    # would only fire on the terminal partial bar's close is not silently
+    # dropped.
+    boundary.flush_open_bars()
+
     print(f"[NEW] Replay done. {len(strat.signals)} signals captured.", flush=True)
 
     # ── Diagnostic: key registry state ───────────────────────────────────────

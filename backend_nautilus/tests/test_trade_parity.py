@@ -349,6 +349,14 @@ def _run_nautilus_harness() -> list[dict]:
         for actor in actors_tick:
             actor.on_trade_tick(tick)
 
+    # Terminal-bar flush: emit the final in-progress period's bar for every
+    # TF that has one (matches `bars_from_df`'s offline groupby and mirrors
+    # `run_replay_loop`'s ordering — see `PeriodBoundaryTracker.flush_open_bars()`
+    # docstring). Must run BEFORE `on_stop()` so this parity-gate oracle sees
+    # the same final bar close (and any entry it triggers) as the lane it is
+    # meant to validate, before positions are force-closed.
+    boundary.flush_open_bars()
+
     # Force close at end
     strat.on_stop()
 

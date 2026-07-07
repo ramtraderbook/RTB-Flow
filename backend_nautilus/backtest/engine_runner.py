@@ -572,6 +572,15 @@ class PeriodBoundaryTracker:
         # by feed() on boundary crossing and consumed by emit_bars() — this
         # is what makes emit_bars real instead of a synthetic flat bar.
         self._closed_accum: Dict[str, Dict[str, float]] = {}
+        # Set True by flush_open_bars() once the terminal bar has been
+        # emitted. `flush_open_bars()` is meant to run exactly once, at
+        # true end-of-replay — a trade fed AFTER that point would be
+        # accumulating into an accumulator that has already been nulled
+        # out and reported as closed, which is a caller misuse (e.g. a
+        # hypothetical future chunked-streaming caller that calls
+        # `run_replay_loop(..., finalize=True)` per chunk instead of only
+        # on the final chunk). `feed()` raises if this is set.
+        self._flushed: bool = False
 
     def initialize(self, ts_ms: int) -> None:
         for tf, dur_ms in _TF_MS.items():
@@ -611,6 +620,16 @@ class PeriodBoundaryTracker:
         `acc is None` fallback in `emit_bars()` is defensive-only and not
         reachable through this normal feed()->emit_bars() flow.
         """
+        if self._flushed:
+            raise RuntimeError(
+                "PeriodBoundaryTracker.feed() called after flush_open_bars() — "
+                "the terminal bar for this replay has already been emitted and "
+                "the open-period accumulators nulled out. This is a caller "
+                "misuse (e.g. streaming more trades into a tracker that was "
+                "already finalized) — flush_open_bars() must only be called "
+                "once, after the very last trade of the whole replay."
+            )
+
         closed: List[str] = []
         for tf in _ALL_TFS:
             dur_ms = _TF_MS[tf]
@@ -773,6 +792,10 @@ class PeriodBoundaryTracker:
             # the same terminal bar (this method is meant to run once, at
             # true end-of-replay).
             self._accum[tf] = None
+
+        # Mark finalized — any subsequent feed() is a caller misuse (see
+        # feed()'s guard and this class's `_flushed` docstring).
+        self._flushed = True
 
 
 # ── Kernel stub factory ────────────────────────────────────────────────────────
@@ -1619,6 +1642,16 @@ def feed_depth_for_day_if_active(
 
 
 # ── Replay loop ────────────────────────────────────────────────────────────────
+#
+# NOTE (scope of `run_replay_loop` / `PeriodBoundaryTracker`): this loop and
+# the tracker it drives are a TEST-ONLY parity-gate oracle (compat replay,
+# used by `test_trade_parity.py`, `test_paper_parity.py`, `_ab_capture_new.py`).
+# PRODUCTION backtests (`scripts/run_backtest_nautilus.py`) build bars via
+# `catalog_helpers.bars_from_df` + the Nautilus `BacktestEngine`, which
+# already materializes the trailing partial bar as part of its own bar
+# aggregation — production never goes through this loop or needed the
+# `flush_open_bars()` fix at all. The F1 fix (terminal-bar flush) is a
+# parity-ORACLE correctness fix, not a production-fidelity change.
 
 def run_replay_loop(
     df_trades: Any,

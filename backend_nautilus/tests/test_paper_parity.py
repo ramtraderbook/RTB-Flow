@@ -58,6 +58,12 @@ BAR_WINDOW_TOLERANCE = 1
 FIXTURE_ROOT = _THIS_FILE.parent / "fixtures"
 LIVE_CAPTURE_DIR = FIXTURE_ROOT / "live_capture"
 STRATEGIES_DIR = FIXTURE_ROOT / "strategies"
+# NOTE: `expected_trades.json`'s per-trade PRICES reflect commit 17880b0f
+# (#156, "emit real per-period OHLCV from PeriodBoundaryTracker") — the
+# fixture had been stale on prices since that change landed; a later
+# regeneration refreshed them. Only trade_count / direction / exit_reason /
+# bar-window are asserted below, so the prices themselves are informational
+# only (not a source of truth for this gate).
 EXPECTED_PATH = FIXTURE_ROOT / "expected_trades.json"
 
 
