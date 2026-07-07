@@ -46,6 +46,7 @@ from backend_nautilus.data.catalog_helpers import (  # noqa: E402
     make_instrument,
     trade_ticks_from_df,
     bars_from_df,
+    bar_types_for,
 )
 
 
@@ -284,3 +285,61 @@ def test_force_reconvert_does_not_clobber_previous_day_closing_bar(tmp_path, mon
     d_after = [b for b in _btc_daily_bars(catalog_dir) if int(b.ts_event) == next_midnight_ns]
     assert len(d_after) == 1
     assert float(d_after[0].close) == 95555.0
+
+
+def test_force_reconvert_empty_source_prunes_stale_bars(tmp_path, monkeypatch):
+    """Round-3 residual: a re-downloaded source parquet with ZERO rows produces
+    no bars, so scoping the prune to the freshly built bars would skip the Bar
+    delete and leave STALE bars (ticks emptied, old bars kept). The static
+    BAR_SPECS-derived scope must prune the day's old bars regardless.
+    """
+    day = "2026-03-11"
+    day_ms = _day_start_ms(day)
+    data_dir = tmp_path / "data"
+    src = data_dir / "btcusdt" / "aggTrades" / f"{day}.parquet"
+    _write_synthetic_aggtrades(src, day_ms, last_price=90020.0)
+
+    catalog_dir = tmp_path / "catalog"
+    catalog_dir.mkdir(parents=True, exist_ok=True)
+
+    mod = _load_module()
+    base_argv = [
+        "convert_aggTrades_to_catalog.py",
+        "--from", day, "--to", day,
+        "--data-dir", str(data_dir),
+        "--catalog-dir", str(catalog_dir),
+    ]
+    monkeypatch.setattr(sys, "argv", base_argv)
+    assert mod.main() == 0
+    assert len(_btc_daily_bars(catalog_dir)) == 1
+
+    # Re-download yields an EMPTY source parquet, then --force re-convert.
+    empty = pd.DataFrame(columns=["timestamp", "price", "quantity", "is_buyer_maker"])
+    empty.to_parquet(src)
+    monkeypatch.setattr(sys, "argv", base_argv + ["--force"])
+    assert mod.main() == 0
+
+    # No stale bars may survive — the day is now consistently empty.
+    assert len(_btc_daily_bars(catalog_dir)) == 0, (
+        "stale bars survived --force re-conversion of a zero-row source"
+    )
+    btc_id = make_instrument().id.value
+    cat = ParquetDataCatalog(str(catalog_dir))
+    assert len(cat.trade_ticks(instrument_ids=[btc_id])) == 0
+
+
+def test_bar_types_for_matches_bars_from_df_output():
+    """bar_types_for() (the static prune scope) must equal the distinct bar
+    types bars_from_df() actually emits — otherwise the prune could miss a
+    timeframe. Guards the two from drifting apart."""
+    instrument = make_instrument()
+    day_ms = _day_start_ms("2026-03-11")
+    df = pd.DataFrame(
+        [
+            {"timestamp": day_ms + 15, "price": 90000.0, "quantity": 0.01, "is_buyer_maker": False},
+            {"timestamp": day_ms + 3_600_000, "price": 90010.0, "quantity": 0.02, "is_buyer_maker": True},
+        ]
+    )
+    produced = {str(b.bar_type) for b in bars_from_df(df, instrument)}
+    declared = {str(bt) for bt in bar_types_for(instrument)}
+    assert declared == produced and len(declared) == 5

@@ -166,6 +166,7 @@ def main() -> int:
             make_instrument,
             trade_ticks_from_df,
             bars_from_df,
+            bar_types_for,
         )
     except ImportError as exc:
         print(f"Error: cannot import required modules: {exc}")
@@ -177,6 +178,11 @@ def main() -> int:
         sys.exit(1)
 
     instrument = make_instrument()
+    # Static set of this instrument's bar types (5m/15m/1h/4h/1D), used to scope
+    # the catalog Bar prune. Derived from BAR_SPECS (not from a day's produced
+    # bars) so re-converting a day whose source yielded ZERO rows still prunes
+    # the day's OLD bars instead of leaving them stale.
+    all_bar_types = bar_types_for(instrument)
     catalog = ParquetDataCatalog(args.catalog_dir)
     data_dir = Path(args.data_dir)
     days = _date_range(args.date_from, args.date_to)
@@ -257,8 +263,9 @@ def main() -> int:
         #    id. Passing the bare instrument id matched no directory and
         #    silently deleted nothing — leaving STALE bars behind on --force
         #    re-conversion (the write then skips same-named files). So the Bar
-        #    delete must be scoped per bar_type; derive the exact set being
-        #    (re)written from the freshly built `bars`.
+        #    delete is scoped per bar_type over the static `all_bar_types`
+        #    (from BAR_SPECS), NOT the freshly built `bars` — otherwise a
+        #    zero-row re-download would skip the prune and keep stale bars.
         dt = datetime.strptime(day_str, "%Y-%m-%d").replace(tzinfo=timezone.utc)
         dt_next = dt + timedelta(days=1)
         day_start_ns = int(dt.timestamp()) * 1_000_000_000
@@ -274,7 +281,16 @@ def main() -> int:
         # bar (adjacent-day safety).
         bar_delete_start_ns = day_start_ns + 1
         bar_delete_end_ns = next_midnight_ns
-        bar_types = {bar.bar_type for bar in bars}
+        # A source parquet that re-downloads to zero rows would produce no bars,
+        # so scoping the prune to the freshly built bars would skip the delete
+        # entirely and leave the OLD bars stale. Warn and still prune the full
+        # static bar-type set so the day never ends up tick/bar-inconsistent.
+        if not ticks and not bars:
+            print(
+                f"WARNING: {day_str} source parquet yielded 0 rows — writing an "
+                "empty day; any previously-converted catalog data for this day "
+                "is pruned (verify the source download)."
+            )
         tick_delete_ok = False
         try:
             catalog.delete_data_range(
@@ -282,7 +298,7 @@ def main() -> int:
                 start=day_start_ns, end=tick_delete_end_ns,
             )
             tick_delete_ok = True
-            for bar_type in bar_types:
+            for bar_type in all_bar_types:
                 catalog.delete_data_range(
                     Bar, identifier=str(bar_type),
                     start=bar_delete_start_ns, end=bar_delete_end_ns,

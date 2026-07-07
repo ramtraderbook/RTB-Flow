@@ -132,6 +132,22 @@ def quotes_from_trade_ticks(ticks: list[TradeTick], instrument) -> list[QuoteTic
     return quotes
 
 
+def bar_types_for(instrument) -> list[BarType]:
+    """The exact set of BarTypes that ``bars_from_df`` produces for ``instrument``.
+
+    Single source of truth for the 5 (5m/15m/1h/4h/1D) LAST-price bar types.
+    Consumers that must enumerate the instrument's bar types WITHOUT a
+    (possibly empty) bar list — e.g. catalog pruning on re-conversion of a
+    day whose source yielded zero rows — use this so the scope never
+    collapses to the empty set. Kept in lockstep with ``bars_from_df`` via
+    the shared ``BAR_SPECS`` table.
+    """
+    return [
+        BarType(instrument.id, BarSpecification(step, agg, PriceType.LAST))
+        for (_dur_ms, step, agg) in BAR_SPECS.values()
+    ]
+
+
 def bars_from_df(df, instrument) -> list[Bar]:
     bars = []
     src = df[["timestamp", "price", "quantity"]].copy()
