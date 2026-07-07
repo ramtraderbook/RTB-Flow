@@ -71,20 +71,25 @@ def test_5m_snapping_floor():
         assert lookup.get(snap_ms + 299_999) == 42.5
 
         # Querying exactly on next boundary (different bucket, miss)
-        assert lookup.get(snap_ms + 300_000) == 0.0
+        assert lookup.get(snap_ms + 300_000) is None
 
 
 # ---------------------------------------------------------------------------
-# A.3 — Miss returns 0.0 (not KeyError, not None)
+# A.3 — Miss returns None (not KeyError, not fabricated 0.0)
+#
+# CONTRACT CHANGE (data-layer audit, FIX A/G1): real BTC perp OI is never
+# 0.0. The old `.get(snap_ms, 0.0)` default (byte-exact replica of the
+# retired legacy replay.py) fabricated an impossible value on every miss
+# (pre-2026-02-13, or any gap), producing false "OI collapsed -100%" /
+# pinned-percentile signals downstream. Renamed from test_miss_returns_zero.
 # ---------------------------------------------------------------------------
 
-def test_miss_returns_zero():
-    """get() for unknown timestamp must return 0.0."""
+def test_miss_returns_none():
+    """get() for unknown timestamp must return None (graceful degradation)."""
     with tempfile.TemporaryDirectory() as tmp:
         lookup = OILookup(Path(tmp))
         result = lookup.get(1_700_000_000_000)
-        assert result == 0.0
-        assert isinstance(result, float)
+        assert result is None
 
 
 # ---------------------------------------------------------------------------
@@ -96,7 +101,7 @@ def test_empty_dir_no_crash():
     with tempfile.TemporaryDirectory() as tmp:
         lookup = OILookup(Path(tmp))
         assert lookup.map == {}
-        assert lookup.get(1_700_000_000_000) == 0.0
+        assert lookup.get(1_700_000_000_000) is None
 
 
 # ---------------------------------------------------------------------------
@@ -115,4 +120,58 @@ def test_empty_parquet_no_crash():
 
         lookup = OILookup(tmp_path)
         assert lookup.map == {}
-        assert lookup.get(1_700_000_000_000) == 0.0
+        assert lookup.get(1_700_000_000_000) is None
+
+
+# ---------------------------------------------------------------------------
+# A.6 — camelCase column accepted (FIX C/G4)
+# ---------------------------------------------------------------------------
+
+def test_camelcase_column_accepted():
+    """A parquet using 'sumOpenInterest' (camelCase, declared valid by
+    data_loader.py's _AVAILABILITY_SCHEMA_COLUMNS) must be loaded, not
+    silently dropped."""
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_path = Path(tmp)
+        oi_dir = tmp_path / "btcusdt" / "oi_history"
+        oi_dir.mkdir(parents=True)
+        snap_ms = 1_000_000 * 300_000
+        df = pd.DataFrame({"timestamp": [snap_ms], "sumOpenInterest": [77.7]})
+        df.to_parquet(oi_dir / "camel.parquet", index=False)
+
+        lookup = OILookup(tmp_path)
+        assert lookup.map == {snap_ms: 77.7}
+        assert lookup.get(snap_ms) == 77.7
+
+
+# ---------------------------------------------------------------------------
+# A.7 — Per-file read failure logs a warning, does not crash the build
+# ---------------------------------------------------------------------------
+
+def test_bad_file_logs_warning_not_crash(caplog):
+    """A corrupt/unreadable parquet file must log a WARNING (filename +
+    exception) and be skipped — never abort the whole map construction."""
+    import logging
+
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_path = Path(tmp)
+        oi_dir = tmp_path / "btcusdt" / "oi_history"
+        oi_dir.mkdir(parents=True)
+
+        # Write a bad "parquet" file (not actually valid parquet content)
+        bad_file = oi_dir / "corrupt.parquet"
+        bad_file.write_bytes(b"not a parquet file")
+
+        # A good file alongside it must still be loaded
+        snap_ms = 2_000_000 * 300_000
+        df = pd.DataFrame({"timestamp": [snap_ms], "sum_open_interest": [10.0]})
+        df.to_parquet(oi_dir / "good.parquet", index=False)
+
+        with caplog.at_level(logging.WARNING):
+            lookup = OILookup(tmp_path)
+
+        assert lookup.map == {snap_ms: 10.0}
+        assert any("corrupt.parquet" in rec.message for rec in caplog.records), (
+            "Expected a WARNING log mentioning the bad filename, got: "
+            f"{[rec.message for rec in caplog.records]}"
+        )

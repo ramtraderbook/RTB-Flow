@@ -320,7 +320,7 @@ class LiveTradeRecorder(Actor):
                 try:
                     existing = pd.read_parquet(path)
                     combined = pd.concat([existing, new_df], ignore_index=True)
-                    combined.sort_values("timestamp", inplace=True)
+                    combined.sort_values("timestamp", kind="mergesort", inplace=True)
                     combined.reset_index(drop=True, inplace=True)
                 except Exception as exc:
                     # FIX 4: do NOT silently overwrite — that would discard all
@@ -337,12 +337,12 @@ class LiveTradeRecorder(Actor):
                         exc,
                         recovery_path,
                     )
-                    new_df.sort_values("timestamp").reset_index(drop=True).to_parquet(
+                    new_df.sort_values("timestamp", kind="mergesort").reset_index(drop=True).to_parquet(
                         recovery_path, compression="snappy", index=False
                     )
                     continue  # CRITICAL: skip overwriting the intact original
             else:
-                combined = new_df.sort_values("timestamp").reset_index(drop=True)
+                combined = new_df.sort_values("timestamp", kind="mergesort").reset_index(drop=True)
 
             combined.to_parquet(path, compression="snappy", index=False)
             logger.debug(

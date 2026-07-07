@@ -115,20 +115,29 @@ class DataLoader:
 
         dates = self._date_range(date_from, date_to)
         dir_path = self._get_dir(symbol, "aggTrades")
+        missing: list[str] = []
 
         for date_str in dates:
             path = os.path.join(dir_path, f"{date_str}.parquet")
             if not os.path.exists(path):
                 logger.debug("Archivo aggTrades no encontrado: %s", path)
+                missing.append(date_str)
                 continue
             try:
                 df = pd.read_parquet(path)
                 if "timestamp" in df.columns:
-                    df.sort_values("timestamp", inplace=True)
+                    # kind="mergesort" (stable) — matches load_agg_trades_before.
+                    # Uniform stable sort across the aggTrades path prevents a
+                    # fidelity divergence if a parquet ever arrives not fully
+                    # presorted: same-ms ties must resolve identically here
+                    # and in warmup, or replay/warmup ordering could diverge.
+                    df.sort_values("timestamp", inplace=True, kind="mergesort")
                     df.reset_index(drop=True, inplace=True)
                 yield date_str, df
             except Exception as exc:
                 logger.error("Error leyendo %s: %s", path, exc)
+
+        self._warn_missing_days("aggTrades", dates, missing)
 
     def load_oi_history(
         self, date_from: str, date_to: str, symbol: str = "btcusdt"
@@ -168,10 +177,12 @@ class DataLoader:
         instrument = make_instrument()
 
         found_any = False
+        missing: list[str] = []
         for date_str in dates:
             path = os.path.join(dir_path, f"{date_str}.parquet")
             if not os.path.exists(path):
                 logger.debug("Archivo depth_snapshots no encontrado: %s", path)
+                missing.append(date_str)
                 continue
             found_any = True
             try:
@@ -180,7 +191,9 @@ class DataLoader:
                 logger.error("Error leyendo depth_snapshots %s: %s", path, exc)
                 continue
             if "timestamp" in df.columns:
-                df = df.sort_values("timestamp").reset_index(drop=True)
+                # kind="mergesort" (stable) — uniform sort stability across
+                # the tick/depth data path (see iter_agg_trades_by_day).
+                df = df.sort_values("timestamp", kind="mergesort").reset_index(drop=True)
             for depth in bucketed_depth_from_df(df, instrument):
                 yield depth
 
@@ -190,6 +203,8 @@ class DataLoader:
                 "(carga de aggTrades no afectada).",
                 date_from, date_to, symbol,
             )
+        elif missing:
+            self._warn_missing_days("depth_snapshots", dates, missing)
 
     def load_depth(
         self, date_from: str, date_to: str, symbol: str = "btcusdt"
@@ -226,20 +241,25 @@ class DataLoader:
         """
         dates = self._date_range(date_from, date_to)
         dir_path = self._get_dir(symbol, "liquidations")
+        missing: list[str] = []
 
         for date_str in dates:
             path = os.path.join(dir_path, f"{date_str}.parquet")
             if not os.path.exists(path):
                 logger.debug("Archivo de liquidaciones no encontrado: %s", path)
+                missing.append(date_str)
                 continue
             try:
                 df = pd.read_parquet(path)
                 if "timestamp" in df.columns:
-                    df.sort_values("timestamp", inplace=True)
+                    # kind="mergesort" (stable) — see iter_agg_trades_by_day.
+                    df.sort_values("timestamp", inplace=True, kind="mergesort")
                     df.reset_index(drop=True, inplace=True)
                 yield date_str, df
             except Exception as exc:
                 logger.error("Error leyendo liquidaciones %s: %s", path, exc)
+
+        self._warn_missing_days("liquidations", dates, missing)
 
     def has_liquidations(
         self, date_from: str, date_to: str, symbol: str = "btcusdt"
@@ -454,10 +474,12 @@ class DataLoader:
         dir_path = self._get_dir(symbol, data_type)
 
         frames: list[pd.DataFrame] = []
+        missing: list[str] = []
         for date_str in dates:
             path = os.path.join(dir_path, f"{date_str}.parquet")
             if not os.path.exists(path):
                 logger.debug("Archivo no encontrado: %s", path)
+                missing.append(date_str)
                 continue
             try:
                 df = pd.read_parquet(path)
@@ -472,12 +494,39 @@ class DataLoader:
             )
             return pd.DataFrame()
 
+        self._warn_missing_days(data_type, dates, missing)
+
         combined = pd.concat(frames, ignore_index=True)
         if sort_col in combined.columns:
-            combined.sort_values(sort_col, inplace=True)
+            # kind="mergesort" (stable) — uniform sort stability across the
+            # tick/depth/liquidation data path (see iter_agg_trades_by_day).
+            combined.sort_values(sort_col, inplace=True, kind="mergesort")
             combined.reset_index(drop=True, inplace=True)
 
         return combined
+
+    @staticmethod
+    def _warn_missing_days(data_type: str, requested: list[str], missing: list[str]) -> None:
+        """Emite UN warning por llamada cuando faltan dias en el rango pedido.
+
+        Antes esto era solo logger.debug por archivo, invisible para el
+        caller — un gap parcial (ej: dia intermedio faltante) pasaba
+        desapercibido. Un solo warning por call, no uno por archivo.
+        """
+        if not missing:
+            return
+        if len(missing) == len(requested):
+            logger.warning(
+                "Ningun archivo de %s encontrado en el rango solicitado (%d dias, %s -> %s)",
+                data_type, len(missing), requested[0], requested[-1],
+            )
+        else:
+            logger.warning(
+                "%d/%d dias de %s faltantes en el rango %s -> %s (faltantes: %s%s)",
+                len(missing), len(requested), data_type, requested[0], requested[-1],
+                ", ".join(missing[:3]),
+                f", ... (+{len(missing) - 3} mas)" if len(missing) > 3 else "",
+            )
 
     def _date_range(self, date_from: str, date_to: str) -> list:
         """Retorna lista de strings YYYY-MM-DD entre from y to (inclusive)."""

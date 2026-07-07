@@ -39,6 +39,50 @@ INSTRUMENT_ID_STR = "BTCUSDT-PERP.BINANCE"
 _5M_MS = 300_000
 
 
+def _resample_to_interval(
+    sorted_entries: list[tuple[int, float]], interval_ms: int,
+) -> list[tuple[int, float]]:
+    """Simulate the RUNTIME sampling rule for `_history_week`/`_history_long`.
+
+    FIX D (G3 follow-up): the previous implementation kept the LAST 5m entry
+    per epoch-aligned `interval_ms` bucket (`ts // interval_ms`) — a
+    systematically DIFFERENT sample set than what `on_trade_tick()` actually
+    produces at runtime. Runtime uses a ROLLING rule seeded at
+    `last_appended_ts = 0`: walk entries ascending, and append the first
+    sample where `ts - last_appended_ts >= interval_ms` (see
+    `OITrackerActor.on_trade_tick`, `ts_ms - self._oi_tracker._last_long_sample_ts_ms
+    >= LONG_SAMPLE_INTERVAL * 1000`). Epoch-aligned bucketing and a rolling
+    "at least interval_ms since last append" rule pick DIFFERENT timestamps
+    whenever entries don't land exactly on `interval_ms` boundaries — so the
+    seeded deque could diverge from what a continuous runtime would have
+    stored, corrupting `oi_percentile_week`/`oi_change_*` on the WITH-data
+    seed range.
+
+    This walk applies the same rolling rule offline over historical entries
+    instead of live ticks, so the seeded deque closely approximates what a
+    continuously-running actor would have accumulated. Two bounded, one-time,
+    seed-only residuals remain (not corrected here): (a) the seed resets
+    `last_appended_ts = 0` at the window start, whereas an actor already
+    running before the window would enter it mid-cycle (up to one interval of
+    phase offset); (b) runtime samples at first-tick timestamps (>= period
+    start), while the seed uses the 5m-aligned OI-entry timestamps, so
+    tick-arrival jitter can pick an adjacent sample. Both are single-sample
+    boundary effects, not a systematic cadence divergence like the old
+    epoch-aligned bucketing.
+
+    `sorted_entries` must already be sorted ascending by timestamp.
+    """
+    if not sorted_entries:
+        return []
+    result: list[tuple[int, float]] = []
+    last_appended_ts = 0
+    for ts, oi in sorted_entries:
+        if ts - last_appended_ts >= interval_ms:
+            result.append((ts, oi))
+            last_appended_ts = ts
+    return result
+
+
 class OITrackerActor(Actor):
     """Standalone Actor that drives OITracker from parquet OI history.
 
@@ -74,6 +118,14 @@ class OITrackerActor(Actor):
 
         # Track current 5m period to detect new periods
         self._current_period_ms: int = 0
+
+        # Rate-limit the "missing OI data" warning: emit once per contiguous
+        # gap, not once per tick (FIX A/G1 - graceful degradation). FIX H:
+        # unlike OISignalsActor, this actor has NO per-timeframe dimension —
+        # it tracks a single 5m-cadence OI period per instance — so a plain
+        # bool flag is exact here (per-actor == per-gap, no cross-TF
+        # ambiguity to worry about).
+        self._warned_missing_oi: bool = False
 
     # ------------------------------------------------------------------
     # Lifecycle
@@ -125,17 +177,26 @@ class OITrackerActor(Actor):
             )
             return
 
-        # Feed _history_week with all values (capped by maxlen=336)
-        for ts, oi in sorted_entries:
+        # FIX B/G3: resample to 30-min cadence (LONG_SAMPLE_INTERVAL) to match
+        # the runtime feed cadence of _history_week/_history_long — seeding
+        # with raw 5m entries fills the maxlen window ~6x faster than
+        # runtime, giving e.g. 336 slots ~28h of coverage instead of 7 days.
+        resampled_30m = _resample_to_interval(sorted_entries, LONG_SAMPLE_INTERVAL * 1000)
+
+        # Feed _history_week with resampled values (capped by maxlen=336 -> 7d)
+        for ts, oi in resampled_30m:
             self._oi_tracker._history_week.append(oi)
 
-        # Feed _history_long with last LONG_HISTORY_SIZE entries
+        # Feed _history_long with last LONG_HISTORY_SIZE resampled entries
+        # (30-min cadence -> 48 * 30min = 24h, matching runtime cadence)
         # Each entry: {"oi_current": round(oi, 4), "timestamp": ts_ms}
-        long_entries = sorted_entries[-LONG_HISTORY_SIZE:]
+        long_entries = resampled_30m[-LONG_HISTORY_SIZE:]
         for ts, oi in long_entries:
             self._oi_tracker._history_long.append({"oi_current": round(oi, 4), "timestamp": float(ts)})
 
-        # Feed _history_short with last SHORT_HISTORY_SIZE entries
+        # Feed _history_short with last SHORT_HISTORY_SIZE raw 5m entries.
+        # Runtime pushes to _history_short every 5m period boundary (same
+        # cadence as OILookup granularity), so raw entries are correct here.
         short_entries = sorted_entries[-SHORT_HISTORY_SIZE:]
         for ts, oi in short_entries:
             self._oi_tracker._history_short.append({"oi_current": round(oi, 4), "timestamp": float(ts)})
@@ -172,6 +233,23 @@ class OITrackerActor(Actor):
 
         # Lookup OI for this period
         oi_val = self._oi_lookup.get(period_ms)
+
+        if oi_val is None:
+            # FIX A/G1: no OI data for this period (gap, or pre-2026-02-13).
+            # Graceful degradation — SKIP this period entirely instead of
+            # fabricating an impossible oi=0.0 (real BTC perp OI is never 0).
+            # Do NOT push to any deque, do NOT recompute/publish indicators.
+            if not self._warned_missing_oi:
+                logger.warning(
+                    "OITrackerActor: no OI data for period_ms=%d - skipping OI "
+                    "update for this period (NOT fabricating 0.0). Further gaps "
+                    "in this contiguous window are silenced until data resumes.",
+                    period_ms,
+                )
+                self._warned_missing_oi = True
+            return
+
+        self._warned_missing_oi = False
 
         # Push to history_short (always)
         snapshot_short = {"oi_current": round(oi_val, 4), "timestamp": float(ts_ms), "price": self._oi_tracker._current_price if self._oi_tracker._current_price > 0 else None}

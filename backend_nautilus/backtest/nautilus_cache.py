@@ -403,6 +403,15 @@ def build_nautilus_cache(
         engine.add_actor(snapper)
         engine.add_strategy(strat)
 
+        # G6 fix: track ACHIEVED warmup (days whose parquet existed AND
+        # replayed successfully) for THIS chunk, not the intended
+        # chunk_warmup_counts[chunk_idx]. A chunk with a missing/failed
+        # warmup-day parquet was previously stamped with the full intended
+        # warmup_days in cache metadata even though it seeded cold for that
+        # day. Reset per chunk (mirrors chunk_warmup_count scope in
+        # scripts/build_cache_nautilus.py).
+        warmup_days_achieved = 0
+
         # WU2 (F2): wrap the day loop so finalize_engine ALWAYS runs (even on an
         # early exception), and route engine.end() failures into report.errors
         # via the shared shutdown seam — no longer swallowed silently.
@@ -427,7 +436,11 @@ def build_nautilus_cache(
                         )
                     continue
 
-                df = pd.read_parquet(str(agg_path)).sort_values("timestamp").reset_index(drop=True)
+                # kind="mergesort" (stable) — uniform sort stability across the
+                # tick data path (see backend_nautilus/backtest/data_loader.py).
+                df = pd.read_parquet(str(agg_path)).sort_values(
+                    "timestamp", kind="mergesort"
+                ).reset_index(drop=True)
                 # PR3 (design D5/D6): shared replay_one_day() — clear_data() runs
                 # in `finally` on BOTH builders (the facade already did this
                 # correctly; the CLI's old try-based placement is now fixed too).
@@ -467,6 +480,10 @@ def build_nautilus_cache(
                 report.total_ticks += len(df)
 
                 if is_warmup_day:
+                    # G6: only count as achieved warmup once the day's parquet
+                    # existed AND replayed successfully (unreachable above
+                    # when outcome.ok is False, since that branch breaks).
+                    warmup_days_achieved += 1
                     continue
                 key = CacheKey.from_context(context, date=day_str)
                 # A corrupt-but-present artifact must NOT be mistaken for "already
@@ -495,7 +512,17 @@ def build_nautilus_cache(
                         "builder": "backend_nautilus.backtest.nautilus_cache.build_nautilus_cache",
                         "mode": "precise",
                         "snapshot_boundary": "5m_bar_close",
+                        # warmup_days is a STABLE source-contract key consumed
+                        # by cache_verify.py's spot-check window math: it MUST
+                        # stay the per-chunk REQUESTED warmup count (matches
+                        # chunk_warmup_counts[chunk_idx]), same as before the
+                        # G6 change. warmup_days_achieved/_requested/_degraded
+                        # are ADDITIVE keys that distinguish a chunk seeded
+                        # cold by a missing warmup-day parquet.
                         "warmup_days": chunk_warmup_counts[chunk_idx],
+                        "warmup_days_achieved": warmup_days_achieved,
+                        "warmup_days_requested": chunk_warmup_counts[chunk_idx],
+                        "warmup_degraded": warmup_days_achieved < chunk_warmup_counts[chunk_idx],
                         "chunk_days": chunk_days,
                         # First day of the chunk that produced this cached day
                         # (including any injected warmup prefix). The build seeds

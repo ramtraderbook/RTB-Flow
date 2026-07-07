@@ -128,13 +128,22 @@ class TestOISignalsSyntheticParity:
         """5000 bar closes, seed=42 — all keys byte-exact vs master OISignalDetector."""
         rng = random.Random(42)
 
-        # OI lookup will find no data (no disk files), so oi_val=0.0 for both.
-        # That's fine — we test alignment detection and position flow with delta from registry.
+        # CONTRACT CHANGE (data-layer audit, FIX A/G1): OILookup.get() no
+        # longer fabricates 0.0 on miss (returns None), and the actor SKIPS
+        # the bar entirely when OI is missing. A no-data dir would therefore
+        # make the actor publish nothing while master_calc (fed an explicit
+        # oi value) still computes real indicators — that's an intentional
+        # behavior divergence in the no-data case, not something to test
+        # byte-exact parity against. Instead we inject the SAME non-fabricated
+        # OI value directly into the actor's OILookup map for every period, so
+        # both sides compute against identical real data (parity is preserved
+        # on the OISignalDetector logic itself, which is what this test
+        # exercises).
 
         master_calc = OISignalDetector()
         actor, registry, clock = _make_actor(
             initial_time_ns=1_735_689_600_000_000_000,
-            data_dir="/nonexistent_dir",  # no OI data — both get 0.0
+            data_dir="/nonexistent_dir",
         )
         _start_actor(actor)
 
@@ -155,9 +164,16 @@ class TestOISignalsSyntheticParity:
             bar_close_ns = epoch_ns + (i + 1) * tf_duration_ns
             period_start_ms = (bar_close_ns // 1_000_000) - _TF_SECONDS[tf] * 1000
 
-            # Master: inject delta as registry would provide, OI=0.0
+            # Deterministic nonzero OI series — injected identically into
+            # both master's data dict and the actor's OILookup map (via the
+            # 5m-snapped key) so neither side hits the None/miss/skip path.
+            oi_val = 1000.0 + i * 0.5
+            snap_ms = (period_start_ms // 300_000) * 300_000
+            actor._oi_lookup.map[snap_ms] = oi_val
+
+            # Master: inject the same OI value as the actor's OILookup will resolve
             data = {
-                "oi": 0.0,
+                "oi": oi_val,
                 "delta": delta_val,
                 "open": price_open,
                 "close": price_close,

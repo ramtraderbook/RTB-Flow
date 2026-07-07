@@ -387,7 +387,7 @@ def spot_check_day_against_fresh(
             )
             continue
         w_df = pd.read_parquet(str(w_agg_path))
-        w_df = w_df.sort_values("timestamp").reset_index(drop=True)
+        w_df = w_df.sort_values("timestamp", kind="mergesort").reset_index(drop=True)
         replay_one_day(
             engine=engine,
             snapper=snapper,
@@ -402,7 +402,7 @@ def spot_check_day_against_fresh(
     # replay_one_day calls snapper.clear() before engine.run(), so warmup
     # snapshots are discarded here.  Only the target-day snapshots remain.
     df = pd.read_parquet(str(agg_path))
-    df = df.sort_values("timestamp").reset_index(drop=True)
+    df = df.sort_values("timestamp", kind="mergesort").reset_index(drop=True)
     outcome = replay_one_day(
         engine=engine,
         snapper=snapper,

@@ -9,7 +9,7 @@ Usage:
         --from 2026-01-01 --to 2026-03-31
 
     python scripts/convert_aggTrades_to_catalog.py \
-        --from 2026-01-01 --to 2026-03-31 --force --workers 4
+        --from 2026-01-01 --to 2026-03-31 --force
 
 Incremental: skips days already converted (marker files in
 <catalog-dir>/_rtb_markers/). Use --force to re-convert.
@@ -148,7 +148,7 @@ def _should_skip_day(*, catalog_dir: str, day_str: str, symbol: str, parquet_pat
     return _marker_matches(marker=marker, expected=expected)
 
 
-def main() -> None:
+def main() -> int:
     args = parse_args()
 
     log_level = logging.DEBUG if args.verbose else logging.INFO
@@ -161,10 +161,12 @@ def main() -> None:
     try:
         import pandas as pd
         from nautilus_trader.persistence.catalog import ParquetDataCatalog
+        from nautilus_trader.model.data import Bar, TradeTick
         from backend_nautilus.data.catalog_helpers import (
             make_instrument,
             trade_ticks_from_df,
             bars_from_df,
+            bar_types_for,
         )
     except ImportError as exc:
         print(f"Error: cannot import required modules: {exc}")
@@ -176,6 +178,11 @@ def main() -> None:
         sys.exit(1)
 
     instrument = make_instrument()
+    # Static set of this instrument's bar types (5m/15m/1h/4h/1D), used to scope
+    # the catalog Bar prune. Derived from BAR_SPECS (not from a day's produced
+    # bars) so re-converting a day whose source yielded ZERO rows still prunes
+    # the day's OLD bars instead of leaving them stale.
+    all_bar_types = bar_types_for(instrument)
     catalog = ParquetDataCatalog(args.catalog_dir)
     data_dir = Path(args.data_dir)
     days = _date_range(args.date_from, args.date_to)
@@ -201,7 +208,7 @@ def main() -> None:
 
     if not to_convert:
         print("Nothing to convert.")
-        return
+        return 0
 
     print(f"Converting {len(to_convert)} day(s): {to_convert[0]} -> {to_convert[-1]}")
     print(f"Catalog: {args.catalog_dir}")
@@ -209,21 +216,26 @@ def main() -> None:
 
     total_ticks = 0
     total_bars = 0
+    failed_days: list[str] = []
     t0 = time.monotonic()
+
+    instrument_identifier = str(instrument.id)
 
     for idx, day_str in enumerate(to_convert):
         parquet_path = data_dir / args.symbol / "aggTrades" / f"{day_str}.parquet"
         if not parquet_path.exists():
             print(f"[SKIP] {day_str} — parquet not found: {parquet_path}")
+            failed_days.append(day_str)
             continue
 
         print(f"[{idx+1}/{len(to_convert)}] {day_str} ...", end=" ", flush=True)
 
         try:
             df = pd.read_parquet(str(parquet_path))
-            df = df.sort_values("timestamp").reset_index(drop=True)
+            df = df.sort_values("timestamp", kind="mergesort").reset_index(drop=True)
         except Exception as exc:
             print(f"ERROR reading parquet: {exc}")
+            failed_days.append(day_str)
             continue
 
         try:
@@ -231,13 +243,101 @@ def main() -> None:
             bars = bars_from_df(df, instrument)
         except Exception as exc:
             print(f"ERROR converting: {exc}")
+            failed_days.append(day_str)
+            continue
+
+        # Prune any existing catalog intervals for this day before rewriting.
+        # Re-converting a day whose source parquet changed (--force, or a
+        # signature mismatch) would otherwise hit Nautilus's
+        # "non-disjoint intervals" ValueError on write_data and silently
+        # leave the OLD (stale) catalog data in place for that day. Deleting
+        # the day's range first makes the write idempotent.
+        #
+        # Scoping (verified against nautilus_trader source — catalog
+        # delete/query bounds are INCLUSIVE on both ends):
+        #  * TradeTick is partitioned by instrument id, so the tick delete is
+        #    scoped with `identifier=instrument_identifier`. Without it the
+        #    delete would span ALL instruments in the catalog.
+        #  * Bar is partitioned by BAR_TYPE string (e.g.
+        #    "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL"), NOT by instrument
+        #    id. Passing the bare instrument id matched no directory and
+        #    silently deleted nothing — leaving STALE bars behind on --force
+        #    re-conversion (the write then skips same-named files). So the Bar
+        #    delete is scoped per bar_type over the static `all_bar_types`
+        #    (from BAR_SPECS), NOT the freshly built `bars` — otherwise a
+        #    zero-row re-download would skip the prune and keep stale bars.
+        dt = datetime.strptime(day_str, "%Y-%m-%d").replace(tzinfo=timezone.utc)
+        dt_next = dt + timedelta(days=1)
+        day_start_ns = int(dt.timestamp()) * 1_000_000_000
+        next_midnight_ns = int(dt_next.timestamp()) * 1_000_000_000
+        # TradeTick range: [day_start, next_midnight) — a trade at exactly
+        # 00:00:00.000 belongs to THIS day (end inclusive => next_midnight - 1).
+        tick_delete_end_ns = next_midnight_ns - 1
+        # Bar range: (day_start, next_midnight]. Bars are stamped at their
+        # CLOSE, so this day's closing bars (5m/15m/1h/4h/1D) land EXACTLY on
+        # next_midnight, while a bar at day_start midnight is the PREVIOUS
+        # day's close. Excluding day_start and including next_midnight prunes
+        # this day's own bars WITHOUT clobbering the previous day's closing
+        # bar (adjacent-day safety).
+        bar_delete_start_ns = day_start_ns + 1
+        bar_delete_end_ns = next_midnight_ns
+        # A source parquet that re-downloads to zero rows would produce no bars,
+        # so scoping the prune to the freshly built bars would skip the delete
+        # entirely and leave the OLD bars stale. Warn and still prune the full
+        # static bar-type set so the day never ends up tick/bar-inconsistent.
+        if not ticks and not bars:
+            print(
+                f"WARNING: {day_str} source parquet yielded 0 rows — writing an "
+                "empty day; any previously-converted catalog data for this day "
+                "is pruned (verify the source download)."
+            )
+        tick_delete_ok = False
+        try:
+            catalog.delete_data_range(
+                TradeTick, identifier=instrument_identifier,
+                start=day_start_ns, end=tick_delete_end_ns,
+            )
+            tick_delete_ok = True
+            for bar_type in all_bar_types:
+                catalog.delete_data_range(
+                    Bar, identifier=str(bar_type),
+                    start=bar_delete_start_ns, end=bar_delete_end_ns,
+                )
+        except Exception as exc:
+            if tick_delete_ok:
+                # TradeTick delete succeeded but Bar delete failed — the
+                # catalog is now ASYMMETRICALLY partially pruned for this day
+                # (old ticks gone, old bars still present). This is a
+                # distinct, worse state than "delete failed before any
+                # pruning happened" and needs its own remediation message.
+                print(
+                    f"ERROR pruning existing Bar data for {day_str}: {exc}\n"
+                    "  ASYMMETRIC PARTIAL PRUNE: this day's TradeTick range was "
+                    "already deleted, but the Bar range delete failed — old bars "
+                    "for this day are still present while old ticks are gone. "
+                    f"Remediation: manually inspect/clean the catalog directory "
+                    f"for this day before re-running --force: {args.catalog_dir}"
+                )
+            else:
+                print(
+                    f"ERROR pruning existing catalog data for {day_str}: {exc}\n"
+                    "  Remediation: manually inspect/clean the catalog directory "
+                    f"for this day before re-running --force: {args.catalog_dir}"
+                )
+            failed_days.append(day_str)
             continue
 
         try:
             catalog.write_data(ticks)
             catalog.write_data(bars)
         except Exception as exc:
-            print(f"ERROR writing catalog: {exc}")
+            print(
+                f"ERROR writing catalog for {day_str}: {exc}\n"
+                "  Catalog may now be PARTIALLY pruned for this day (stale data "
+                "removed but new data not written). Remediation: re-run with "
+                f"--force for {day_str}, or manually inspect: {args.catalog_dir}"
+            )
+            failed_days.append(day_str)
             continue
 
         marker_payload = _build_marker_payload(day=day_str, symbol=args.symbol, parquet_path=parquet_path)
@@ -251,10 +351,14 @@ def main() -> None:
 
     elapsed = time.monotonic() - t0
     print()
-    print(f"Done. {len(to_convert)} day(s) in {elapsed:.1f}s")
+    print(f"Done. {len(to_convert) - len(failed_days)}/{len(to_convert)} day(s) converted in {elapsed:.1f}s")
     print(f"Total: {total_ticks:,} ticks, {total_bars:,} bars")
     print(f"Catalog: {args.catalog_dir}")
+    if failed_days:
+        print(f"FAILED: {len(failed_days)} day(s) did not convert: {failed_days}")
+        return 1
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
