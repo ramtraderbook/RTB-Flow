@@ -67,7 +67,9 @@ export default function useClearDiagnostic(sessionId?: string | null, token?: st
         setLastError(UNAUTHORIZED_MESSAGE)
       } else {
         const data = await resp.json().catch(() => ({}))
-        setLastError(data.detail ?? `Error ${resp.status}`)
+        // FastAPI 4xx returns {detail: string}; a 422 returns detail as an
+        // array of objects (React would refuse to render it) — guard the type.
+        setLastError(typeof data.detail === 'string' ? data.detail : `Error ${resp.status}`)
       }
     } catch {
       setLastError('Connection error')
