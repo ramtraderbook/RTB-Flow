@@ -7,6 +7,53 @@ const GROUP_PRESETS = [10, 25, 50, 100, 250, 500, 1000]
 const DEFAULT_GROUP = 10  // Debe coincidir con DOM_BASE_GROUP del backend ($10)
 const DOM_RENDER_THROTTLE_MS = 750
 
+// ── Persistencia (localStorage) ────────────────────────────────────
+const LS_GROUP_KEY = 'rtbflow_dom_group'
+const LS_FOLLOW_KEY = 'rtbflow_dom_follow'
+
+// Colores semánticos (hex) reutilizados para las barras acumuladas / imbalance
+const BID_HEX = '#3b82f6'  // blue
+const ASK_HEX = '#f43f5e'  // rose
+
+/**
+ * Lee y valida el group preset persistido. Válido = un preset conocido o un
+ * entero custom en 1..10000. Fallback a DEFAULT_GROUP.
+ */
+function loadPersistedGroup(): number {
+  try {
+    const stored = parseInt(localStorage.getItem(LS_GROUP_KEY) || '', 10)
+    if (Number.isInteger(stored) && stored >= 1 && stored <= 10000) return stored
+  } catch {
+    // localStorage no disponible (SSR / modo privado) → default
+  }
+  return DEFAULT_GROUP
+}
+
+function loadPersistedFollow(): boolean {
+  try {
+    return localStorage.getItem(LS_FOLLOW_KEY) === 'true'
+  } catch {
+    return false
+  }
+}
+
+/**
+ * PURA: dado un array de cantidades ordenado desde el top-of-book hacia afuera,
+ * devuelve las sumas acumuladas en ese mismo orden y el máximo (= última suma,
+ * ya que es monótona no-decreciente para cantidades no-negativas).
+ */
+export function computeCumulative(qtys: Array<number | null | undefined>): { cumulative: number[]; max: number } {
+  const cumulative: number[] = []
+  let running = 0
+  let max = 0
+  for (const q of qtys) {
+    running += q || 0
+    cumulative.push(running)
+    if (running > max) max = running
+  }
+  return { cumulative, max }
+}
+
 // ── Helpers ────────────────────────────────────────────────────────
 function formatQty(val: number | null | undefined) {
   if (!val || val === 0) return ''
@@ -139,6 +186,12 @@ function fpCellBg(val, maxVal, isBuy) {
 // ── Componente ────────────────────────────────────────────────────
 export default function DomTable() {
   const connected = useStore((s) => s.connected)
+  // FIX C1: real server-computed spread (indicators.depth.dom_spread), same
+  // selector shape OBDepthTable.tsx uses (`s.indicators?.depth`). The
+  // bucket-derived `bestAsk - bestBid` below was misleading: dom.bids/asks
+  // are ALREADY bucketed to $10 (backend/engine/dom.py DOM_BASE_GROUP), so
+  // that arithmetic rendered ~$0-10 for a true sub-dollar BTC spread.
+  const domSpread = useStore((s) => s.indicators?.depth?.dom_spread ?? null)
   const [domView, setDomView] = useState(() => {
     const state = useStore.getState()
     return {
@@ -153,10 +206,33 @@ export default function DomTable() {
   const domFlushTimerRef = useRef(null)
   const lastDomFlushAtRef = useRef(0)
 
-  const [groupSize, setGroupSize] = useState(DEFAULT_GROUP)
+  const [groupSize, setGroupSize] = useState(loadPersistedGroup)
   const [customInput, setCustomInput] = useState('')
   const [showCustom, setShowCustom] = useState(false)
+  const [follow, setFollow] = useState(loadPersistedFollow)
   const [now, setNow] = useState(() => Math.floor(Date.now() / 1000))
+
+  // Persiste el group preset (preset o custom) en localStorage.
+  const applyGroup = useCallback((val: number) => {
+    setGroupSize(val)
+    try {
+      localStorage.setItem(LS_GROUP_KEY, String(val))
+    } catch {
+      // ignore
+    }
+  }, [])
+
+  const toggleFollow = useCallback(() => {
+    setFollow((prev) => {
+      const next = !prev
+      try {
+        localStorage.setItem(LS_FOLLOW_KEY, String(next))
+      } catch {
+        // ignore
+      }
+      return next
+    })
+  }, [])
 
   const flushDomView = useCallback(() => {
     if (domFlushTimerRef.current) {
@@ -214,11 +290,35 @@ export default function DomTable() {
   const currentPrice = domView.currentPrice
   const hasData = (dom.bids?.length || 0) > 0 || (dom.asks?.length || 0) > 0
 
-  // Reagrupar en el frontend según el groupSize seleccionado
-  const { askLevels, bidLevels } = useMemo(
-    () => groupRawLevels(dom.bids || [], dom.asks || [], dom.footprint || {}, groupSize, currentPrice),
-    [dom, groupSize, currentPrice]
-  )
+  // Reagrupar en el frontend según el groupSize seleccionado + derivar
+  // cumulativos (staircase), top-of-book y spread — todo en un solo memo.
+  const {
+    askLevels,
+    bidLevels,
+    maxBidCum,
+    maxAskCum,
+  } = useMemo(() => {
+    const grouped = groupRawLevels(dom.bids || [], dom.asks || [], dom.footprint || {}, groupSize, currentPrice)
+    const { askLevels, bidLevels } = grouped
+
+    // Cumulative bids: display order (high→low precio) YA es top-of-book→afuera.
+    const bidCum = computeCumulative(bidLevels.map((l) => l.bid_qty))
+    bidLevels.forEach((l, i) => { (l as any).cum = bidCum.cumulative[i] || 0 })
+
+    // Cumulative asks: display order es high→low precio, así que el top-of-book
+    // (menor precio) está al final. Acumulamos desde el final hacia el inicio.
+    const askTopFirst = askLevels.map((l) => l.ask_qty).reverse()
+    const askCum = computeCumulative(askTopFirst)
+    const askCumDisplay = askCum.cumulative.slice().reverse()
+    askLevels.forEach((l, i) => { (l as any).cum = askCumDisplay[i] || 0 })
+
+    return {
+      askLevels,
+      bidLevels,
+      maxBidCum: bidCum.max,
+      maxAskCum: askCum.max,
+    }
+  }, [dom, groupSize, currentPrice])
 
   // Max quantities for bar scaling
   const maxAskQty = useMemo(
@@ -263,14 +363,29 @@ export default function DomTable() {
     }
   }, [askLevels.length, centerOnPrice])
 
+  // Follow-price: cuando está ON, re-centra si el precio se salió de la vista.
+  // Cuando está OFF, no toca el scroll (respeta el scroll manual del usuario).
+  useEffect(() => {
+    if (!follow) return
+    const container = scrollRef.current
+    const row = priceRowRef.current
+    if (!container || !row) return
+    const rowTop = row.offsetTop
+    const viewTop = container.scrollTop
+    const viewBottom = viewTop + container.clientHeight
+    if (rowTop < viewTop + 20 || rowTop + row.clientHeight > viewBottom - 20) {
+      centerOnPrice()
+    }
+  }, [currentPrice, follow, askLevels.length, centerOnPrice])
+
   const handleCustomSubmit = useCallback(() => {
     const val = parseInt(customInput, 10)
     if (val && val >= 1 && val <= 10000) {
-      setGroupSize(val)
+      applyGroup(val)
       setShowCustom(false)
       setCustomInput('')
     }
-  }, [customInput])
+  }, [customInput, applyGroup])
 
   // ── Grid template ─────────────────────────────────────────────────
   // BIDS | BUYS | PRICE | SELLS | ASKS | DELTA | VOL
@@ -315,16 +430,32 @@ export default function DomTable() {
               cursor: 'pointer',
               fontSize: '10px',
               fontFamily: 'monospace',
-              marginRight: '4px',
             }}
             title="Centrar en precio actual"
           >
             ⊕
           </button>
+          <button
+            onClick={toggleFollow}
+            aria-pressed={follow}
+            className="px-1 py-0.5 rounded transition-colors"
+            style={{
+              backgroundColor: follow ? '#1e3a5f' : 'transparent',
+              color: follow ? '#60a5fa' : '#475569',
+              border: `1px solid ${follow ? '#2563eb' : '#1e293b'}`,
+              cursor: 'pointer',
+              fontSize: '10px',
+              fontFamily: 'monospace',
+              marginRight: '4px',
+            }}
+            title={follow ? 'Seguir precio: ON' : 'Seguir precio: OFF'}
+          >
+            ⭙
+          </button>
           {GROUP_PRESETS.map((preset) => (
             <button
               key={preset}
-              onClick={() => { setGroupSize(preset); setShowCustom(false) }}
+              onClick={() => { applyGroup(preset); setShowCustom(false) }}
               className="px-1 py-0.5 rounded transition-colors"
               style={{
                 backgroundColor: groupSize === preset && !showCustom ? '#1e3a5f' : 'transparent',
@@ -406,18 +537,37 @@ export default function DomTable() {
       <div ref={scrollRef} className="overflow-y-auto flex-1">
 
         {/* ── ASKS (above price, high→low) ── */}
-        {askLevels.map((level) => {
+        {askLevels.map((level, idx) => {
           const pct = ((level.ask_qty || 0) / maxAskQty) * 100
+          const cum = (level as any).cum || 0
+          const cumPct = maxAskCum > 0 ? Math.min((cum / maxAskCum) * 100, 100) : 0
           const hasPassive = (level.ask_qty || 0) > 0
           const hasFP = level.buys > 0 || level.sells > 0
           const hasVol = level.volume > 0
+          // FIX W1: positional highlight — the INNERMOST ask row (lowest-priced
+          // ask shown, i.e. last in this high→low sorted list) is by
+          // construction the top-of-book bucket. No dependency on matching a
+          // raw price bucket (which could vanish when both sides shared the
+          // current-price bucket at coarse groupings).
+          const isBest = idx === askLevels.length - 1
+          const contribPct = dom.ask_total > 0 ? ((level.ask_qty || 0) / dom.ask_total) * 100 : 0
+          const rowTitle = hasPassive
+            ? `Ask ${formatPriceLevel(level.price)} · Contribución: ${formatNumber(contribPct, 1)}% · Profundidad acum.: ${formatQty(cum)} BTC`
+            : undefined
           return (
             <div
               key={`ask-${level.price}`}
               className="grid font-mono items-center"
+              title={rowTitle}
               style={{
                 gridTemplateColumns: gridCols,
                 borderBottom: '1px solid #0d1520',
+                // FIX W2: inset box-shadow instead of a layout-affecting
+                // border — a real border (even "transparent" at 2px) reserves
+                // box-model space and, combined with the bid rows' borderLeft,
+                // staggers ask/bid/price-row content by 2px. box-shadow paints
+                // without affecting layout.
+                boxShadow: isBest ? `inset -3px 0 0 ${ASK_HEX}` : 'none',
                 minHeight: '20px',
                 padding: '0 4px',
               }}
@@ -458,6 +608,14 @@ export default function DomTable() {
 
               {/* ASKS qty with bar */}
               <div className="relative flex items-center pl-1" style={{ minHeight: '18px' }}>
+                {/* Cumulative depth staircase (behind per-level bar) */}
+                <div
+                  style={{
+                    position: 'absolute', left: 0, top: 0, bottom: 0,
+                    width: `${cumPct}%`,
+                    backgroundColor: `rgba(244, 63, 94, 0.12)`,  // ASK_HEX @ 0.12
+                  }}
+                />
                 <div
                   style={{
                     position: 'absolute', left: 0, top: 0, bottom: 0,
@@ -526,36 +684,74 @@ export default function DomTable() {
             padding: '0 4px',
           }}
         >
-          <div className="text-right pr-1" style={{ color: '#64748b', fontSize: '9px' }}>BID</div>
+          {/* FIX C1: bestBid/bestAsk NUMERIC labels removed — dom.bids/asks
+              are already $10-bucketed by the backend (DOM_BASE_GROUP), so a
+              precise-looking price here was fake precision. Static "BID"/
+              "ASK" labels; the honest top-of-book cue is the row highlight
+              (FIX W1) below. */}
+          <div className="text-right pr-1" style={{ color: BID_HEX, fontSize: '9px' }}>
+            BID
+          </div>
           <div />
           <div className="text-center" style={{ color: '#f59e0b', fontSize: '12px' }}>
             {currentPrice ? formatNumber(currentPrice, 2) : '—'}
           </div>
           <div />
-          <div className="text-left pl-1" style={{ color: '#64748b', fontSize: '9px' }}>ASK</div>
-          <div />
-          <div />
+          <div className="text-left pl-1" style={{ color: ASK_HEX, fontSize: '9px' }}>
+            ASK
+          </div>
+          <div
+            className="text-center"
+            style={{ color: '#94a3b8', fontSize: '9px', gridColumn: 'span 2' }}
+            title="Spread real (indicators.depth.dom_spread)"
+          >
+            {domSpread != null && Number.isFinite(domSpread) && domSpread > 0
+              ? `Spread $${formatNumber(domSpread, 1)}`
+              : '—'}
+          </div>
         </div>
 
         {/* ── BIDS (below price, high→low) ── */}
-        {bidLevels.map((level) => {
+        {bidLevels.map((level, idx) => {
           const pct = ((level.bid_qty || 0) / maxBidQty) * 100
+          const cum = (level as any).cum || 0
+          const cumPct = maxBidCum > 0 ? Math.min((cum / maxBidCum) * 100, 100) : 0
           const hasPassive = (level.bid_qty || 0) > 0
           const hasFP = level.buys > 0 || level.sells > 0
           const hasVol = level.volume > 0
+          // FIX W1: positional highlight — bidLevels is sorted high→low
+          // price, so the INNERMOST bid (highest-priced bid shown, i.e. the
+          // first row) is by construction the top-of-book bucket.
+          const isBest = idx === 0
+          const contribPct = dom.bid_total > 0 ? ((level.bid_qty || 0) / dom.bid_total) * 100 : 0
+          const rowTitle = hasPassive
+            ? `Bid ${formatPriceLevel(level.price)} · Contribución: ${formatNumber(contribPct, 1)}% · Profundidad acum.: ${formatQty(cum)} BTC`
+            : undefined
           return (
             <div
               key={`bid-${level.price}`}
               className="grid font-mono items-center"
+              title={rowTitle}
               style={{
                 gridTemplateColumns: gridCols,
                 borderBottom: '1px solid #0d1520',
+                // FIX W2: inset box-shadow (see ask-row comment above) — no
+                // reserved layout space, so bid/ask/price rows stay aligned.
+                boxShadow: isBest ? `inset 3px 0 0 ${BID_HEX}` : 'none',
                 minHeight: '20px',
                 padding: '0 4px',
               }}
             >
               {/* BIDS qty with bar */}
               <div className="relative flex items-center justify-end pr-1" style={{ minHeight: '18px' }}>
+                {/* Cumulative depth staircase (behind per-level bar) */}
+                <div
+                  style={{
+                    position: 'absolute', right: 0, top: 0, bottom: 0,
+                    width: `${cumPct}%`,
+                    backgroundColor: `rgba(59, 130, 246, 0.12)`,  // BID_HEX @ 0.12
+                  }}
+                />
                 <div
                   style={{
                     position: 'absolute', right: 0, top: 0, bottom: 0,
@@ -647,17 +843,45 @@ export default function DomTable() {
       </div>
 
       {/* Footer totals */}
-      <div className="px-3 py-1.5 font-mono text-xs flex-shrink-0 flex justify-between items-center border-t border-border text-fg-dim">
-        <span className="text-dom-bid">Bid: {formatQty(dom.bid_total)}</span>
-        <span className="text-fg-muted">
-          Ratio: {dom.ratio != null ? formatNumber(dom.ratio, 2) : '—'}
-          {dom.footprint_start && (
-            <span style={{ marginLeft: 8, color: '#334155' }}>
-              · {formatElapsed(dom.footprint_start, now)}
-            </span>
-          )}
-        </span>
-        <span className="text-dom-ask">Ask: {formatQty(dom.ask_total)}</span>
+      <div className="flex-shrink-0 border-t border-border">
+        {/* Imbalance bar (bid azul vs ask rosa) */}
+        {(() => {
+          const bt = dom.bid_total || 0
+          const at = dom.ask_total || 0
+          const total = bt + at
+          let bidFrac: number
+          if (total > 0) {
+            bidFrac = bt / total
+          } else if (dom.ratio != null && dom.ratio + 1 !== 0) {
+            // Fallback a ratio (bid/ask): bidFrac = ratio / (ratio + 1)
+            bidFrac = dom.ratio / (dom.ratio + 1)
+          } else {
+            bidFrac = 0.5
+          }
+          const bidPct = Math.max(0, Math.min(100, bidFrac * 100))
+          return (
+            <div
+              className="flex w-full"
+              style={{ height: '4px' }}
+              title={`Imbalance — Bid ${formatNumber(bidPct, 0)}% / Ask ${formatNumber(100 - bidPct, 0)}%`}
+            >
+              <div style={{ width: `${bidPct}%`, backgroundColor: BID_HEX }} />
+              <div style={{ width: `${100 - bidPct}%`, backgroundColor: ASK_HEX }} />
+            </div>
+          )
+        })()}
+        <div className="px-3 py-1.5 font-mono text-xs flex justify-between items-center text-fg-dim">
+          <span className="text-dom-bid">Bid: {formatQty(dom.bid_total)}</span>
+          <span className="text-fg-muted">
+            Ratio: {dom.ratio != null ? formatNumber(dom.ratio, 2) : '—'}
+            {dom.footprint_start && (
+              <span style={{ marginLeft: 8, color: '#334155' }}>
+                · {formatElapsed(dom.footprint_start, now)}
+              </span>
+            )}
+          </span>
+          <span className="text-dom-ask">Ask: {formatQty(dom.ask_total)}</span>
+        </div>
       </div>
     </div>
   )
