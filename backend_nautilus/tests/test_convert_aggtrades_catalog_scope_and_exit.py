@@ -88,11 +88,11 @@ def _make_other_instrument():
     )
 
 
-def _write_synthetic_aggtrades(path: Path, base_ms: int) -> None:
+def _write_synthetic_aggtrades(path: Path, base_ms: int, last_price: float = 90020.0) -> None:
     rows = [
         {"timestamp": base_ms + 15, "price": 90000.0, "quantity": 0.01, "is_buyer_maker": False},
         {"timestamp": base_ms + 3_600_000, "price": 90010.0, "quantity": 0.02, "is_buyer_maker": True},
-        {"timestamp": base_ms + 43_200_000, "price": 90020.0, "quantity": 0.03, "is_buyer_maker": False},
+        {"timestamp": base_ms + 43_200_000, "price": last_price, "quantity": 0.03, "is_buyer_maker": False},
     ]
     df = pd.DataFrame(rows)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -180,3 +180,107 @@ def test_main_returns_nonzero_on_conversion_failure(tmp_path, monkeypatch):
     monkeypatch.setattr(sys, "argv", argv)
     rc = mod.main()
     assert rc == 1, "main() must return non-zero when a requested day fails to convert"
+
+
+def _btc_daily_bars(catalog_dir: Path):
+    """Return this instrument's 1-DAY bars from the catalog on disk."""
+    btc_id = make_instrument().id.value
+    cat = ParquetDataCatalog(str(catalog_dir))
+    return [b for b in cat.bars(instrument_ids=[btc_id]) if "1-DAY" in str(b.bar_type)]
+
+
+def test_force_reconvert_prunes_stale_bars_when_source_changes(tmp_path, monkeypatch):
+    """FIX C (round 2): Bars are partitioned by bar_type, not instrument id.
+
+    A --force re-conversion of a day whose source parquet CHANGED must prune
+    the old bars and write the new ones. Before the fix the Bar delete was
+    scoped by instrument id (a non-existent directory), so it silently deleted
+    nothing and write_data skipped the same-named files, leaving STALE bars.
+    """
+    day = "2026-03-11"
+    day_ms = _day_start_ms(day)
+    data_dir = tmp_path / "data"
+    src = data_dir / "btcusdt" / "aggTrades" / f"{day}.parquet"
+    _write_synthetic_aggtrades(src, day_ms, last_price=90020.0)
+
+    catalog_dir = tmp_path / "catalog"
+    catalog_dir.mkdir(parents=True, exist_ok=True)
+
+    mod = _load_module()
+    base_argv = [
+        "convert_aggTrades_to_catalog.py",
+        "--from", day, "--to", day,
+        "--data-dir", str(data_dir),
+        "--catalog-dir", str(catalog_dir),
+    ]
+    monkeypatch.setattr(sys, "argv", base_argv)
+    assert mod.main() == 0
+
+    daily = _btc_daily_bars(catalog_dir)
+    assert len(daily) == 1
+    assert float(daily[0].close) == 90020.0
+
+    # Change the source (last trade price defines the 1D close) and re-convert.
+    _write_synthetic_aggtrades(src, day_ms, last_price=95555.0)
+    monkeypatch.setattr(sys, "argv", base_argv + ["--force"])
+    assert mod.main() == 0
+
+    daily_after = _btc_daily_bars(catalog_dir)
+    assert len(daily_after) == 1, "duplicate/leftover 1D bar after --force re-conversion"
+    assert float(daily_after[0].close) == 95555.0, (
+        "stale 1D bar survived --force re-conversion (Bar delete was a silent no-op)"
+    )
+
+
+def test_force_reconvert_does_not_clobber_previous_day_closing_bar(tmp_path, monkeypatch):
+    """Adjacent-day safety: re-converting day D must NOT delete day D-1's
+    closing bar (stamped at D's start-midnight). The Bar delete range is
+    (day_start, next_midnight] — exclusive of day_start.
+    """
+    day_prev = "2026-03-10"
+    day = "2026-03-11"
+    prev_ms = _day_start_ms(day_prev)
+    day_ms = _day_start_ms(day)
+    next_ms = _day_start_ms("2026-03-12")
+    day_start_ns = day_ms * 1_000_000        # D-1's 1D close ts_event (== D start)
+    next_midnight_ns = next_ms * 1_000_000   # D's 1D close ts_event
+
+    data_dir = tmp_path / "data"
+    agg_dir = data_dir / "btcusdt" / "aggTrades"
+    _write_synthetic_aggtrades(agg_dir / f"{day_prev}.parquet", prev_ms, last_price=80000.0)
+    _write_synthetic_aggtrades(agg_dir / f"{day}.parquet", day_ms, last_price=90020.0)
+
+    catalog_dir = tmp_path / "catalog"
+    catalog_dir.mkdir(parents=True, exist_ok=True)
+
+    mod = _load_module()
+    monkeypatch.setattr(sys, "argv", [
+        "convert_aggTrades_to_catalog.py",
+        "--from", day_prev, "--to", day,
+        "--data-dir", str(data_dir),
+        "--catalog-dir", str(catalog_dir),
+    ])
+    assert mod.main() == 0
+
+    prev_before = [b for b in _btc_daily_bars(catalog_dir) if int(b.ts_event) == day_start_ns]
+    assert len(prev_before) == 1 and float(prev_before[0].close) == 80000.0
+
+    # Re-convert ONLY day D with a changed source.
+    _write_synthetic_aggtrades(agg_dir / f"{day}.parquet", day_ms, last_price=95555.0)
+    monkeypatch.setattr(sys, "argv", [
+        "convert_aggTrades_to_catalog.py",
+        "--from", day, "--to", day,
+        "--data-dir", str(data_dir),
+        "--catalog-dir", str(catalog_dir),
+        "--force",
+    ])
+    assert mod.main() == 0
+
+    # D-1's closing bar intact (adjacent-day safety) ...
+    prev_after = [b for b in _btc_daily_bars(catalog_dir) if int(b.ts_event) == day_start_ns]
+    assert len(prev_after) == 1, "previous day's 1D closing bar was clobbered by re-converting day D"
+    assert float(prev_after[0].close) == 80000.0
+    # ... and D's closing bar updated to the new source value.
+    d_after = [b for b in _btc_daily_bars(catalog_dir) if int(b.ts_event) == next_midnight_ns]
+    assert len(d_after) == 1
+    assert float(d_after[0].close) == 95555.0

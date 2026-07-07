@@ -58,10 +58,17 @@ def _resample_to_interval(
     stored, corrupting `oi_percentile_week`/`oi_change_*` on the WITH-data
     seed range.
 
-    This walk is exactly the runtime rule, replayed offline over historical
-    entries instead of live ticks — so a freshly-seeded actor's deque state
-    matches what an actor that had been running continuously since before the
-    seed window would have accumulated.
+    This walk applies the same rolling rule offline over historical entries
+    instead of live ticks, so the seeded deque closely approximates what a
+    continuously-running actor would have accumulated. Two bounded, one-time,
+    seed-only residuals remain (not corrected here): (a) the seed resets
+    `last_appended_ts = 0` at the window start, whereas an actor already
+    running before the window would enter it mid-cycle (up to one interval of
+    phase offset); (b) runtime samples at first-tick timestamps (>= period
+    start), while the seed uses the 5m-aligned OI-entry timestamps, so
+    tick-arrival jitter can pick an adjacent sample. Both are single-sample
+    boundary effects, not a systematic cadence divergence like the old
+    epoch-aligned bucketing.
 
     `sorted_entries` must already be sorted ascending by timestamp.
     """

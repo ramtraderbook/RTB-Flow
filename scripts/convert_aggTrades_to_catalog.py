@@ -245,27 +245,48 @@ def main() -> int:
         # signature mismatch) would otherwise hit Nautilus's
         # "non-disjoint intervals" ValueError on write_data and silently
         # leave the OLD (stale) catalog data in place for that day. Deleting
-        # the day's [start, end) range first makes the write idempotent.
+        # the day's range first makes the write idempotent.
         #
-        # FIX C: `identifier=instrument_identifier` scopes the delete to THIS
-        # instrument only. Without it, delete_data_range(TradeTick/Bar, ...)
-        # deletes the day's range across ALL instruments/bar-types in the
-        # catalog (verified against nautilus_trader source) — a silent
-        # catalog data-loss bug for any other instrument sharing this catalog
-        # directory.
+        # Scoping (verified against nautilus_trader source — catalog
+        # delete/query bounds are INCLUSIVE on both ends):
+        #  * TradeTick is partitioned by instrument id, so the tick delete is
+        #    scoped with `identifier=instrument_identifier`. Without it the
+        #    delete would span ALL instruments in the catalog.
+        #  * Bar is partitioned by BAR_TYPE string (e.g.
+        #    "BTCUSDT-PERP.BINANCE-5-MINUTE-LAST-EXTERNAL"), NOT by instrument
+        #    id. Passing the bare instrument id matched no directory and
+        #    silently deleted nothing — leaving STALE bars behind on --force
+        #    re-conversion (the write then skips same-named files). So the Bar
+        #    delete must be scoped per bar_type; derive the exact set being
+        #    (re)written from the freshly built `bars`.
         dt = datetime.strptime(day_str, "%Y-%m-%d").replace(tzinfo=timezone.utc)
         dt_next = dt + timedelta(days=1)
         day_start_ns = int(dt.timestamp()) * 1_000_000_000
-        day_end_ns = int(dt_next.timestamp()) * 1_000_000_000 - 1
+        next_midnight_ns = int(dt_next.timestamp()) * 1_000_000_000
+        # TradeTick range: [day_start, next_midnight) — a trade at exactly
+        # 00:00:00.000 belongs to THIS day (end inclusive => next_midnight - 1).
+        tick_delete_end_ns = next_midnight_ns - 1
+        # Bar range: (day_start, next_midnight]. Bars are stamped at their
+        # CLOSE, so this day's closing bars (5m/15m/1h/4h/1D) land EXACTLY on
+        # next_midnight, while a bar at day_start midnight is the PREVIOUS
+        # day's close. Excluding day_start and including next_midnight prunes
+        # this day's own bars WITHOUT clobbering the previous day's closing
+        # bar (adjacent-day safety).
+        bar_delete_start_ns = day_start_ns + 1
+        bar_delete_end_ns = next_midnight_ns
+        bar_types = {bar.bar_type for bar in bars}
         tick_delete_ok = False
         try:
             catalog.delete_data_range(
-                TradeTick, identifier=instrument_identifier, start=day_start_ns, end=day_end_ns
+                TradeTick, identifier=instrument_identifier,
+                start=day_start_ns, end=tick_delete_end_ns,
             )
             tick_delete_ok = True
-            catalog.delete_data_range(
-                Bar, identifier=instrument_identifier, start=day_start_ns, end=day_end_ns
-            )
+            for bar_type in bar_types:
+                catalog.delete_data_range(
+                    Bar, identifier=str(bar_type),
+                    start=bar_delete_start_ns, end=bar_delete_end_ns,
+                )
         except Exception as exc:
             if tick_delete_ok:
                 # TradeTick delete succeeded but Bar delete failed — the
