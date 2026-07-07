@@ -152,7 +152,7 @@ def validate_strategy(
 # ── Validación estática (sin registry runtime) ────────────────────────────────
 
 VALID_TIMEFRAMES = {"5m", "15m", "1h", "4h", "1D"}
-VALID_MODULES = {"general", "orderflow", "depth"}
+VALID_MODULES = {"general", "orderflow", "depth", "technical"}
 VALID_DIRECTIONS = {"LONG", "SHORT"}
 NAME_SAFE_RE = re.compile(r"^[A-Za-z0-9_\-]+$")
 

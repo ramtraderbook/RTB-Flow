@@ -538,7 +538,7 @@ def _has_any_prefix(key: str, prefixes: Sequence[str]) -> bool:
 
 _TECHNICAL_PREFIXES = (
     "atr_", "rsi_", "ema_", "sma_", "wma_", "bb_", "macd_",
-    "stoch_", "donchian_", "keltner_", "dmi_",
+    "stoch_", "donchian_", "keltner_", "dmi_", "roc_",
 )
 
 _DEPTH_PREFIXES = (

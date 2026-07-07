@@ -678,6 +678,7 @@ const LLM_MODULE_OPTIONS = [
   { value: 'orderflow', label: 'Order Flow' },
   { value: 'general', label: 'General' },
   { value: 'depth', label: 'Depth' },
+  { value: 'technical', label: 'Técnicos (RSI, MACD, ATR…)' },
 ]
 
 function LLMConfigSection() {

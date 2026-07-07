@@ -77,7 +77,7 @@ COVERAGE_ENTRIES: list[CoverageEntry] = [
     CoverageEntry("heatmap_*", "3.2", "unsupported", "none", "unsupported", "Requiere BookTracker Nautilus"),
 
     # ── Módulo 3.3 — Technical (net-new in Nautilus) ──
-    CoverageEntry("atr_{tf}, rsi_{tf}, ema_{tf}_*, sma_{tf}_*, wma_{tf}_*, bb_{tf}_*, macd_{tf}, stoch_{tf}_*, donchian_{tf}_*, keltner_{tf}_*, dmi_*_{tf}, roc_{tf}", "3.3", "TechnicalIndicatorsActor", "test_technical_indicators.py", "ready", "Net-new Nautilus: sin legacy counterpart"),
+    CoverageEntry("atr_{tf}, rsi_{tf}, ema_{tf}_*, sma_{tf}_*, wma_{tf}_*, bb_{tf}_*, macd_{tf}, stoch_{tf}_*, donchian_{tf}_*, keltner_{tf}_*, dmi_*_{tf}, roc_{tf}", "3.3", "TechnicalIndicatorsActor", "test_technical_indicators.py", "ready", "Net-new Nautilus: sin legacy counterpart. Wilder-aligned (TradingView): ATR/RSI + Keltner-ATR use Wilder RMA; dmi_plus/minus are canonical DI% in [0,100] (100*Wilder(±DM)/ATR), NOT raw DM. WMA is a real linear WMA. WARMUP CAVEAT: long-period MAs on high TFs do NOT initialize in a 1-3 month window and publish None there — ema_1D_200 needs ~200 daily bars (~200 days), ema_4h_200 ~33 days, sma_1D_50/ema_1D_50 ~50 days. Also, `initialized` != converged: EMA/Wilder/MACD seed from the FIRST value, so the first ~3-5x period published values are biased-early. Backtest windows for high-TF long-period MAs must include enough lead-in."),
 ]
 
 

@@ -82,6 +82,66 @@ Estos no son indicadores "simples" (como VWAP). Son **señales derivadas**: perc
 
 ---
 
+## Módulo 3.3 Technical (`atr_*`, `rsi_*`, `ema_*`, ...) — Nautilus, Tier 1
+
+Indicadores técnicos built-in de NautilusTrader (`TechnicalIndicatorsActor`,
+`backend_nautilus/indicators/technical/`). **Net-new en Nautilus, sin counterpart
+legacy** → la parity cross-engine es N/A. Se computan sobre bar closes de los 5 TFs
+(solo aggTrades/bars; **cero setup**, Tier 1). Publican 23 keys × 5 TFs = 115 registry
+entries. Advertidos en `backend/llm/semantic_catalog.yaml` bajo la sección top-level
+`technical:` con familias **type-specific** `technical_momentum` / `technical_volatility`
+/ `technical_trend` (NO la family orderflow `market_structure`), **excepto la única
+key que nunca inicializa en ventanas realistas** (`ema_1D_200`, ver más abajo), que
+está OMITIDA del catálogo → 114 keys advertidas de las 115.
+
+**Familias (reemplazar `{tf}` con 5m/15m/1h/4h/1D):**
+
+| Familia | Keys | Notas de convención |
+|---|---|---|
+| ATR | `atr_{tf}` | **Wilder RMA** (clásico/TradingView), no SMA-of-TR |
+| Bollinger | `bb_{tf}_upper/middle/lower/width` | media = SMA(20) del precio típico (H+L+C)/3, std poblacional; `width=(u-l)/m` |
+| Donchian | `donchian_{tf}_upper/middle/lower` | canal 20 barras |
+| Keltner | `keltner_{tf}_upper/middle/lower` | media = EMA(20); ATR interno **Wilder** |
+| RSI | `rsi_{tf}` | **Wilder**, escalado a [0,100] (= RSI clásico/TradingView) |
+| Stochastics | `stoch_{tf}_k/_d` | [0,100] |
+| ROC | `roc_{tf}` | FRACCIÓN (0.002 = +0.2%), no porcentaje |
+| MACD | `macd_{tf}` | solo la línea (EMA12−EMA26); sin signal/histograma |
+| EMA/SMA/WMA | `ema_{tf}_20/50/200`, `sma_{tf}_50`, `wma_{tf}_20` | `wma` es WMA lineal real (pesos 1..20), NO una SMA |
+| DMI | `dmi_plus_{tf}`, `dmi_minus_{tf}` | **DI% canónico [0,100]** = `100·Wilder(±DM)/ATR_wilder`, NO ±DM crudo. Sin ADX (follow-up) |
+
+**Convención Wilder (importante):** ATR, RSI, el ATR interno de Keltner y el
+suavizado del DMI usan `ma_type=WILDER` → coinciden con TradingView. Si calibrás
+umbrales contra TradingView, usá estos valores tal cual.
+
+**Realidad de warmup — NO es "14 días alcanza para todo".** El warmup depende de
+TF × período: `días ≈ período_barras × duración_TF`. Las MAs de período largo en
+TFs altos **no se inicializan** en una ventana de 1–3 meses y publican `None` ahí:
+
+| Key | Barras | Días-equivalente | Disposición |
+|---|---|---|---|
+| `ema_1D_200` | 200 | ~200 días → **nunca en ventana realista** | OMITIDA del catálogo |
+| `ema_4h_200` | 200 | ~33 días | ADVERTIDA con caveat de warmup largo |
+| `sma_1D_50` / `ema_1D_50` | 50 | ~50 días | ADVERTIDA con caveat de warmup largo |
+
+Solo `ema_1D_200` está **OMITIDA del catálogo semántico** (no la ofrece el LLM
+Generator; una condición manual que la use no valida) — advertir una key
+permanentemente muerta como usable sería deshonesto. `ema_4h_200`, `sma_1D_50` y
+`ema_1D_50` **SÍ** convergen en ventanas de 2–6 meses de Replay Nautilus (el repo
+tiene ~516 días contiguos), así que están advertidas con un caveat explícito de
+warmup largo (≥~33/50 días de ventana). El resto (5m/15m/1h + los períodos cortos)
+es Tier-1 usable sin caveat.
+
+**`initialized` ≠ convergido.** EMA/Wilder/MACD siembran desde el PRIMER valor →
+los primeros ~3–5× período valores publicados como válidos están sesgados-temprano.
+Descartá ese buffer de convergencia al inicio de la ventana (tratalo como warmup,
+no como señal). Detalle completo en [`docs/MODULO_3_3_TECHNICAL_INDICATORS.md`](MODULO_3_3_TECHNICAL_INDICATORS.md).
+
+**Trust tier:** los indicadores 3.3 son fidelity-clean (bar-close only, sim-time
+de `bar.ts_event`, deterministas) — no tienen el gate SCREENING-only de 3.2. Usables
+en Cribado y, sujeto a warmup honesto, en el ladder normal de promoción.
+
+---
+
 ## Módulo 3.2 Depth — matriz de estado (de un vistazo)
 
 > **Antes de escribir un YAML de depth, mirá esto.** Es la fuente única de qué indicadores del Módulo 3.2 podés usar HOY vs cuáles todavía no. Detalle por detector en las secciones de abajo. Estado espejado en Engram (`project/module-3.2-depth-nautilus-status`).

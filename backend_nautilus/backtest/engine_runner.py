@@ -1145,7 +1145,7 @@ def build_registry_and_actors(
     # ── 20. TechnicalIndicatorsActor (Módulo 3.3) ─────────────────────────────
     if verbose:
         print("[RUNNER] Wiring TechnicalIndicatorsActor (Módulo 3.3)...", flush=True)
-    technical_actor = reg(TechnicalIndicatorsActor(registry=registry, data_dir=data_dir))
+    technical_actor = reg(TechnicalIndicatorsActor(registry=registry))
     # Pre-build bar_type_map without calling on_start() (no msgbus available here)
     from backend_nautilus.indicators.technical.technical_actor import _TF_TO_BAR_SPEC
     for tf_key, (step, agg) in _TF_TO_BAR_SPEC.items():
@@ -1456,7 +1456,7 @@ def build_raw_actors_and_strategy(
         ("LevelRejectionActor", LevelRejectionActor(registry=registry, data_dir=data_dir, strict_warmup=False)),
         ("OISignalsActor", OISignalsActor(registry=registry, data_dir=data_dir, strict_warmup=False)),
         ("LiquidationActor", LiquidationActor(registry=registry, data_dir=data_dir)),
-        ("TechnicalIndicatorsActor", TechnicalIndicatorsActor(registry=registry, data_dir=data_dir)),
+        ("TechnicalIndicatorsActor", TechnicalIndicatorsActor(registry=registry)),
     ]
 
     # H2 guard: catch drift between this factory list, _RAW_ACTOR_FACTORY_NAMES,
