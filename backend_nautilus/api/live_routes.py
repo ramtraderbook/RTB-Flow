@@ -39,6 +39,13 @@ Routes:
       default). This is the explicit declaration/enforcement for paper native
       (nautilus-paper-native-same-path). The flag appears in argv, ps, and logs.
 
+- POST /api/nautilus/live/clear-diagnostic
+      Delete a terminal reconciliation_refused diagnostic snapshot from disk
+      (optional ?session_id=). Refuses (409) to clear anything that is not
+      exactly that diagnostic status; no-ops if the snapshot is absent. Paired
+      with the /start 409 guard below so a refusal can be explicitly
+      acknowledged instead of silently overwritten.
+
 - POST /api/nautilus/live/stop
       Write the stop-file to request graceful shutdown of a running session.
       Two modes:
@@ -308,7 +315,16 @@ def _discover_sessions() -> list:
             # A fresh running snapshot from a new spawn wins over an old halt marker.
             halted = gaveup_path.exists() and not fresh
 
-            if halted:
+            if snapshot.get("status") == "reconciliation_refused":
+                # NEW-4 (cockpit follow-up): a mainnet arm-refusal diagnostic is
+                # never "fresh" (it is not in _ALIVE_STATUSES by design — the
+                # node never calls node.run()), so without this branch it fell
+                # through to "offline", hiding the refusal from the session
+                # list. Surface it as its own status so the operator sees the
+                # refused session and can act on it (see
+                # POST /api/nautilus/live/clear-diagnostic).
+                status = "refused"
+            elif halted:
                 status = "halted"
             elif fresh:
                 # Preserve the publisher's declared status so "exit_wedged" is
@@ -333,9 +349,14 @@ def _discover_sessions() -> list:
     if _SNAPSHOT_FILE.exists():
         snapshot = _read_snapshot()
         fresh = _snapshot_is_fresh(snapshot)
-        # Preserve the publisher's declared status so "exit_wedged" is
-        # surfaced to the operator instead of being masked as "running".
-        if fresh:
+        # NEW-4 (cockpit follow-up): surface a mainnet arm-refusal diagnostic
+        # as its own status instead of letting it fall through to "offline"
+        # (see the matching branch in the per-session loop above for why).
+        if snapshot.get("status") == "reconciliation_refused":
+            status = "refused"
+        elif fresh:
+            # Preserve the publisher's declared status so "exit_wedged" is
+            # surfaced to the operator instead of being masked as "running".
             declared = snapshot.get("status")
             status = declared if declared in _ALIVE_STATUSES else "running"
         else:
@@ -663,6 +684,28 @@ async def _start_paper_session_locked(body: StartPaperBody) -> dict:
     # 1. Validate venv (HTTP 400 raised here if not configured — no Popen yet)
     venv_python = _get_paper_venv_python()
 
+    # 1b. Refuse to start over an un-acknowledged mainnet arm-refusal
+    #     diagnostic (NEW-7/NEW-8 cockpit follow-up). A `reconciliation_refused`
+    #     snapshot is a terminal diagnostic left on disk by
+    #     scripts/run_live_nautilus.py when a mainnet arm attempt is
+    #     fail-closed refused (persisted/ambiguous position found at restart).
+    #     The API /start path always targets the legacy singleton snapshot
+    #     (StartPaperBody carries no session_id — API-launched sessions never
+    #     set _paper_session_id), so the singleton is the only target to check
+    #     here. Without this guard, a direct API call (or a second browser
+    #     tab — the frontend already disables Start in this state) could
+    #     silently overwrite the refusal record with a fresh session's
+    #     snapshot before the operator ever saw it. Cleared explicitly via
+    #     POST /api/nautilus/live/clear-diagnostic.
+    if _read_snapshot().get("status") == "reconciliation_refused":
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                "reconciliation diagnostic present — clear it first via "
+                "POST /api/nautilus/live/clear-diagnostic"
+            ),
+        )
+
     # 2. Single-session guard (HTTP 409 if already live).
     #    MUST run BEFORE deleting the stop-file: deleting it earlier would race a
     #    just-issued /stop and silently keep the running session alive.
@@ -847,6 +890,31 @@ async def stop_paper_session(session_id: Optional[str] = None) -> dict:
     return result
 
 
+def _resolve_snapshot_path(session_id: Optional[str]) -> Optional[Path]:
+    """Resolve the raw snapshot file path for `session_id` (or the legacy singleton).
+
+    Mirrors the session_id validation/resolution used by
+    GET /sessions/{session_id}/state and POST /flatten|/stop — same regex
+    guard and same defense-in-depth containment check against `_SESSIONS_DIR`.
+    Unlike `_resolve_snapshot_for_session`, this returns the PATH (not the
+    freshness-gated snapshot dict) so callers that need to read-then-delete
+    the raw file (e.g. `clear_diagnostic`) never race against, or get masked
+    by, the freshness gate — a `reconciliation_refused` diagnostic is never
+    "fresh" by design, so gating on freshness here would always look absent.
+
+    Returns None when session_id fails the bare-name/containment validation —
+    callers should treat that as an invalid-session-id error.
+    """
+    if session_id is None or session_id == "_legacy":
+        return _SNAPSHOT_FILE
+    if not _STRATEGY_NAME_RE.match(session_id):
+        return None
+    snap_path = _SESSIONS_DIR / session_id / "snapshot.json"
+    if not snap_path.resolve().is_relative_to(_SESSIONS_DIR.resolve()):
+        return None
+    return snap_path
+
+
 def _resolve_snapshot_for_session(session_id: Optional[str]) -> dict:
     """Return the snapshot dict for `session_id` (or the legacy singleton).
 
@@ -927,6 +995,66 @@ async def flatten_all_session(session_id: Optional[str] = None) -> dict:
     if session_id is not None:
         result["session_id"] = session_id
     return result
+
+
+@router.post(
+    "/api/nautilus/live/clear-diagnostic",
+    dependencies=[Depends(require_live_api_token)],
+)
+async def clear_diagnostic(session_id: Optional[str] = None) -> dict:
+    """Delete a terminal `reconciliation_refused` diagnostic snapshot from disk.
+
+    NEW-7/NEW-8 (cockpit follow-up): paired with the /start 409 guard above.
+    Because a mainnet arm-refusal diagnostic blocks a fresh /start until it is
+    cleared, this endpoint gives the operator an explicit way to acknowledge
+    and clear it — otherwise the operator would be stranded unable to start a
+    new session after a refusal.
+
+    Safety: ONLY ever deletes a snapshot whose `status` is exactly
+    "reconciliation_refused" (a terminal diagnostic written once by
+    scripts/run_live_nautilus.py's mainnet arm-refusal path, which never calls
+    node.run() afterwards — so the file is guaranteed inert, never a live
+    session's snapshot). Resolves the target path via `_resolve_snapshot_path`,
+    the SAME session_id validation/containment guard used by /state, /stop,
+    and /flatten — never traverses outside the sessions directory.
+
+    Returns:
+        {"status": "cleared"}  — the diagnostic snapshot was deleted.
+        {"status": "noop"}     — no snapshot file exists at that path (nothing
+                                  to clear; also returned if the delete raced
+                                  and the file was already gone).
+        HTTPException(409)     — a snapshot exists but is NOT a
+                                  reconciliation_refused diagnostic (e.g. a
+                                  live/normal snapshot, or a file that failed
+                                  to parse as JSON) — refuses to delete it.
+        HTTPException(400)     — invalid session_id.
+    """
+    snap_path = _resolve_snapshot_path(session_id)
+    if snap_path is None:
+        raise HTTPException(status_code=400, detail="invalid session_id")
+
+    if not snap_path.exists():
+        return {"status": "noop"}
+
+    snapshot = _read_snapshot(snap_path)
+    if snapshot.get("status") != "reconciliation_refused":
+        raise HTTPException(
+            status_code=409,
+            detail="refusing to clear a non-diagnostic snapshot",
+        )
+
+    try:
+        snap_path.unlink()
+    except FileNotFoundError:
+        return {"status": "noop"}
+    except Exception as exc:
+        logger.error("Could not clear diagnostic snapshot %s: %s", snap_path, exc)
+        raise HTTPException(
+            status_code=500, detail=f"Could not clear diagnostic snapshot: {exc}"
+        )
+
+    logger.info("Cleared reconciliation_refused diagnostic snapshot: %s", snap_path)
+    return {"status": "cleared"}
 
 
 @router.get("/api/nautilus/live/gate-status")

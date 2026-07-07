@@ -563,3 +563,188 @@ def test_ws_live_still_sends_offline_for_absent_file(client, tmp_path):
             msg = ws.receive_json()
 
     assert msg == {"type": "offline"}
+
+
+# ── NEW-4: _discover_sessions surfaces "refused" ──────────────────────────────
+
+def test_discover_sessions_legacy_reports_refused(tmp_path):
+    """NEW-4: a legacy singleton snapshot with status=reconciliation_refused
+    must report status='refused' in /sessions, not fall through to 'offline'."""
+    import backend_nautilus.api.live_routes as mod
+
+    snapshot = {
+        "status": "reconciliation_refused",
+        "strategy": "momentum_long",
+        "mode": "mainnet",
+        "reason": "position mismatch",
+    }
+    snap_file = tmp_path / "live_state_snapshot.json"
+    snap_file.write_text(json.dumps(snapshot), encoding="utf-8")
+
+    sessions_dir = tmp_path / "sessions"
+    sessions_dir.mkdir(exist_ok=True)
+
+    with patch.object(mod, "_SNAPSHOT_FILE", snap_file), \
+         patch.object(mod, "_SESSIONS_DIR", sessions_dir):
+        sessions = mod._discover_sessions()
+
+    legacy = [s for s in sessions if s["session_id"] == "_legacy"]
+    assert len(legacy) == 1
+    assert legacy[0]["status"] == "refused"
+
+
+def test_discover_sessions_per_session_reports_refused(tmp_path):
+    """NEW-4: a per-session snapshot with status=reconciliation_refused must
+    report status='refused' in /sessions."""
+    import backend_nautilus.api.live_routes as mod
+
+    sessions_dir = tmp_path / "sessions"
+    session_dir = sessions_dir / "momentum_long_20260707_120000"
+    session_dir.mkdir(parents=True)
+    snapshot = {
+        "status": "reconciliation_refused",
+        "strategy": "momentum_long",
+        "mode": "mainnet",
+        "reason": "position mismatch",
+    }
+    (session_dir / "snapshot.json").write_text(json.dumps(snapshot), encoding="utf-8")
+
+    with patch.object(mod, "_SNAPSHOT_FILE", tmp_path / "nonexistent.json"), \
+         patch.object(mod, "_SESSIONS_DIR", sessions_dir):
+        sessions = mod._discover_sessions()
+
+    assert len(sessions) == 1
+    assert sessions[0]["status"] == "refused"
+
+
+# ── NEW-7/NEW-8: /start 409 guard + POST /clear-diagnostic ───────────────────
+
+def test_start_refuses_409_when_reconciliation_refused_present(client, tmp_path):
+    """NEW-7: /start must refuse with 409 (before any spawn) when the target
+    singleton snapshot carries a reconciliation_refused diagnostic."""
+    import backend_nautilus.api.live_routes as mod
+
+    snapshot = {"status": "reconciliation_refused", "reason": "position mismatch"}
+    snap_file = tmp_path / "live_state_snapshot.json"
+    snap_file.write_text(json.dumps(snapshot), encoding="utf-8")
+
+    with patch.object(mod, "_SNAPSHOT_FILE", snap_file), \
+         patch.object(mod, "_get_paper_venv_python", return_value="python"), \
+         patch("subprocess.Popen") as popen:
+        resp = client.post("/api/nautilus/live/start", json={"strategy": "momentum_long"})
+
+    assert resp.status_code == 409
+    popen.assert_not_called()
+
+
+def test_start_allowed_when_no_diagnostic_present(client, tmp_path):
+    """Sanity check: the 409 guard must not fire for an ordinary offline/absent
+    snapshot — /start must still succeed."""
+    import backend_nautilus.api.live_routes as mod
+    mock_proc = MagicMock()
+    mock_proc.pid = 6001
+
+    with patch.object(mod, "_SNAPSHOT_FILE", tmp_path / "nonexistent.json"), \
+         patch.object(mod, "_get_paper_venv_python", return_value="python"), \
+         patch.object(mod, "_session_is_live", return_value=False), \
+         patch.object(mod, "_SESSION_LOG", tmp_path / "session.log"), \
+         patch.object(mod, "_STOP_FILE", tmp_path / "stop.request"), \
+         patch("subprocess.Popen", return_value=mock_proc):
+        resp = client.post("/api/nautilus/live/start", json={"strategy": "momentum_long"})
+
+    assert resp.status_code == 200
+    assert resp.json()["status"] == "started"
+
+
+def test_clear_diagnostic_deletes_refused_snapshot(client, tmp_path):
+    """NEW-8: clear-diagnostic deletes a reconciliation_refused snapshot and
+    returns {"status": "cleared"}."""
+    import backend_nautilus.api.live_routes as mod
+
+    snapshot = {"status": "reconciliation_refused", "reason": "position mismatch"}
+    snap_file = tmp_path / "live_state_snapshot.json"
+    snap_file.write_text(json.dumps(snapshot), encoding="utf-8")
+
+    with patch.object(mod, "_SNAPSHOT_FILE", snap_file):
+        resp = client.post("/api/nautilus/live/clear-diagnostic")
+
+    assert resp.status_code == 200
+    assert resp.json() == {"status": "cleared"}
+    assert not snap_file.exists()
+
+
+def test_clear_diagnostic_noop_when_absent(client, tmp_path):
+    """NEW-8: clear-diagnostic is a no-op (200, {"status": "noop"}) when no
+    snapshot file exists at the target path."""
+    import backend_nautilus.api.live_routes as mod
+
+    with patch.object(mod, "_SNAPSHOT_FILE", tmp_path / "nonexistent.json"):
+        resp = client.post("/api/nautilus/live/clear-diagnostic")
+
+    assert resp.status_code == 200
+    assert resp.json() == {"status": "noop"}
+
+
+def test_clear_diagnostic_409_on_normal_running_snapshot(client, tmp_path):
+    """NEW-8: clear-diagnostic must NEVER delete a live/normal snapshot —
+    refuses with 409 when status != reconciliation_refused."""
+    import backend_nautilus.api.live_routes as mod
+
+    snapshot = {"status": "running", "strategy": "momentum_long", "capital": 500.0}
+    snap_file = tmp_path / "live_state_snapshot.json"
+    snap_file.write_text(json.dumps(snapshot), encoding="utf-8")
+
+    with patch.object(mod, "_SNAPSHOT_FILE", snap_file):
+        resp = client.post("/api/nautilus/live/clear-diagnostic")
+
+    assert resp.status_code == 409
+    assert snap_file.exists(), "a non-diagnostic snapshot must never be deleted"
+
+
+def test_clear_diagnostic_409_on_corrupted_snapshot(client, tmp_path):
+    """NEW-8: an existing-but-unparseable file must never be blindly deleted
+    (fail-closed) — refuses with 409 rather than treating it as absent."""
+    import backend_nautilus.api.live_routes as mod
+
+    snap_file = tmp_path / "live_state_snapshot.json"
+    snap_file.write_text("{broken json{{", encoding="utf-8")
+
+    with patch.object(mod, "_SNAPSHOT_FILE", snap_file):
+        resp = client.post("/api/nautilus/live/clear-diagnostic")
+
+    assert resp.status_code == 409
+    assert snap_file.exists()
+
+
+def test_clear_diagnostic_per_session_deletes_refused(client, tmp_path):
+    """NEW-8: clear-diagnostic also works for a per-session snapshot path."""
+    import backend_nautilus.api.live_routes as mod
+
+    sessions_dir = tmp_path / "sessions"
+    session_dir = sessions_dir / "momentum_long_20260707_120000"
+    session_dir.mkdir(parents=True)
+    snap_path = session_dir / "snapshot.json"
+    snap_path.write_text(
+        json.dumps({"status": "reconciliation_refused", "reason": "position mismatch"}),
+        encoding="utf-8",
+    )
+
+    with patch.object(mod, "_SESSIONS_DIR", sessions_dir):
+        resp = client.post(
+            "/api/nautilus/live/clear-diagnostic",
+            params={"session_id": "momentum_long_20260707_120000"},
+        )
+
+    assert resp.status_code == 200
+    assert resp.json() == {"status": "cleared"}
+    assert not snap_path.exists()
+
+
+def test_clear_diagnostic_invalid_session_id_400(client):
+    """NEW-8: an invalid session_id (path traversal / bad chars) is rejected
+    with 400, mirroring /stop and /flatten's validation."""
+    resp = client.post(
+        "/api/nautilus/live/clear-diagnostic",
+        params={"session_id": "../../etc/passwd"},
+    )
+    assert resp.status_code == 400

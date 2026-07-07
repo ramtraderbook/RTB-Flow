@@ -290,3 +290,44 @@ def test_start_mode_mainnet_401_before_400_when_token_missing(client, _token_env
         )
     assert resp.status_code == 401
     popen.assert_not_called()
+
+
+# ── clear-diagnostic is a mutating endpoint — same token guard applies ───────
+
+def test_clear_diagnostic_works_without_token_when_env_unset(client, tmp_path, _no_token_env):
+    import backend_nautilus.api.live_routes as mod
+    snap_file = tmp_path / "live_state_snapshot.json"
+    snap_file.write_text('{"status": "reconciliation_refused"}', encoding="utf-8")
+
+    with patch.object(mod, "_SNAPSHOT_FILE", snap_file):
+        resp = client.post("/api/nautilus/live/clear-diagnostic")
+
+    assert resp.status_code == 200
+    assert resp.json() == {"status": "cleared"}
+
+
+def test_clear_diagnostic_missing_token_401_no_delete(client, tmp_path, _token_env):
+    import backend_nautilus.api.live_routes as mod
+    snap_file = tmp_path / "live_state_snapshot.json"
+    snap_file.write_text('{"status": "reconciliation_refused"}', encoding="utf-8")
+
+    with patch.object(mod, "_SNAPSHOT_FILE", snap_file):
+        resp = client.post("/api/nautilus/live/clear-diagnostic")
+
+    assert resp.status_code == 401
+    assert snap_file.exists(), "must not delete the diagnostic before auth passes"
+
+
+def test_clear_diagnostic_allowed_with_correct_token(client, tmp_path, _token_env):
+    import backend_nautilus.api.live_routes as mod
+    snap_file = tmp_path / "live_state_snapshot.json"
+    snap_file.write_text('{"status": "reconciliation_refused"}', encoding="utf-8")
+
+    with patch.object(mod, "_SNAPSHOT_FILE", snap_file):
+        resp = client.post(
+            "/api/nautilus/live/clear-diagnostic",
+            headers={"X-RTB-Live-Token": _token_env},
+        )
+
+    assert resp.status_code == 200
+    assert resp.json() == {"status": "cleared"}

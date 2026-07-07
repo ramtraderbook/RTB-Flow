@@ -307,6 +307,49 @@ class TestFailClosedSchedulingAndObservability:
         assert watcher.last_result == "ok"
         assert watcher.last_error is None
 
+    def test_success_after_failure_clears_last_error_and_failure_count(self, tmp_path):
+        """NEW-5 (cockpit follow-up): a SUCCESSFUL flatten after a prior failure
+        must reset both flatten_last_error (to None) and
+        flatten_execution_failure_count (to 0) — otherwise a stale error would
+        latch the cockpit's danger state forever even after the operator's
+        next flatten actually succeeds."""
+        strategy = _make_strategy(live_mode=True, has_position=True)
+        node = _make_node()
+        flatten_file = tmp_path / "flatten.request"
+
+        watcher = runner._FlattenFileWatcherThread(
+            node, strategy, instrument_id="BTCUSDT-PERP.BINANCE", flatten_file=str(flatten_file),
+        )
+
+        # First flatten: close_all_positions raises → last_error set, failure
+        # count incremented.
+        def _raising_close(instrument_id):
+            raise RuntimeError("exchange rejected reduce-only order")
+
+        strategy.close_all_positions = _raising_close
+        flatten_file.write_text("flatten")
+        watcher.check_once()
+
+        assert watcher.last_result == "error"
+        assert watcher.last_error == "exchange rejected reduce-only order"
+        assert watcher.flatten_execution_failure_count == 1
+
+        # Second flatten: close_all_positions now succeeds → both fields reset.
+        def _succeeding_close(instrument_id):
+            strategy._calls["close_all_positions"].append(instrument_id)
+
+        strategy.close_all_positions = _succeeding_close
+        flatten_file.write_text("flatten")
+        watcher.check_once()
+
+        assert watcher.last_result == "ok"
+        assert watcher.last_error is None, (
+            "flatten_last_error must be cleared by a subsequent successful flatten"
+        )
+        assert watcher.flatten_execution_failure_count == 0, (
+            "flatten_execution_failure_count must reset to 0 on a successful flatten"
+        )
+
     def test_flatten_file_reappearing_fires_again(self, tmp_path):
         strategy = _make_strategy(live_mode=True, has_position=True)
         node = _make_node()
