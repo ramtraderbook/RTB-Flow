@@ -23,15 +23,37 @@ from typing import Any
 
 import pytest
 
-# Resolve project root so backend_nautilus is importable regardless of cwd.
+# Resolve project root DYNAMICALLY from this file's own location — this file
+# lives at <repo-root>/backend_nautilus/tests/test_paper_smoke.py, so
+# parents[2] is always the repo root of WHATEVER checkout/worktree this test
+# is running from (W2 fix, judgment-day WARNING). A hardcoded absolute path
+# to the main checkout would import the wrong scripts.run_live_nautilus when
+# this test runs inside a worktree on a different branch — and worse, once
+# the wrong 'scripts' package is cached in sys.modules, later imports of
+# 'scripts.run_live_nautilus' resolve against that stale package's __path__
+# regardless of sys.path order, causing confusing order-dependent failures.
 _PROJECT_ROOT = str(Path(__file__).resolve().parents[2])
-_NAUTILUS_ROOT = "C:/Users/ramir/Desktop/RTB-Flow-v1.0"
-for _p in [_NAUTILUS_ROOT, _PROJECT_ROOT]:
-    if _p not in sys.path:
-        sys.path.insert(0, _p)
+if _PROJECT_ROOT not in sys.path:
+    sys.path.insert(0, _PROJECT_ROOT)
+
+# Defense-in-depth: if an earlier-collected test module already imported a
+# 'scripts' package from a DIFFERENT root (e.g. another hardcoded-path test
+# file collected first), sys.modules caching would silently keep serving
+# that stale package here even with the correct sys.path above. Detect and
+# evict it so this test always binds to ITS OWN checkout's runner.
+_cached_scripts = sys.modules.get("scripts")
+if _cached_scripts is not None:
+    _cached_root = str(Path(getattr(_cached_scripts, "__file__", "") or _cached_scripts.__path__[0]).resolve())
+    if not _cached_root.startswith(str(Path(_PROJECT_ROOT).resolve())):
+        for _mod_name in [k for k in sys.modules if k == "scripts" or k.startswith("scripts.")]:
+            del sys.modules[_mod_name]
 
 # Import _PublisherThread from the live entry-point module.
 from scripts.run_live_nautilus import _PublisherThread  # noqa: E402
+
+assert str(Path(sys.modules["scripts.run_live_nautilus"].__file__).resolve()) == str(
+    (Path(_PROJECT_ROOT) / "scripts" / "run_live_nautilus.py").resolve()
+), "test_paper_smoke imported scripts.run_live_nautilus from the WRONG root"
 
 
 def _make_mock_strategy(

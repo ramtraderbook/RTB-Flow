@@ -54,10 +54,18 @@ Routes:
 
 Path resolution uses Path(__file__).parent to anchor to the project root
 regardless of cwd at uvicorn launch — same pattern as backtest_routes.py.
+
+Auth: no auth (local tool) by default. The MUTATING endpoints (/start, /stop,
+/flatten) accept an OPT-IN token guard (see `require_live_api_token`) enabled
+by setting env `RTB_LIVE_API_TOKEN`. When unset, behavior is unchanged from
+the historical tokenless default — this API is expected to run bound to
+loopback only regardless of the guard's state (binding is a uvicorn-level
+concern, out of scope for this module).
 """
 from __future__ import annotations
 
 import asyncio
+import hmac
 import json
 import logging
 import math
@@ -68,7 +76,7 @@ import time
 from pathlib import Path
 from typing import Optional
 
-from fastapi import APIRouter, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi import APIRouter, Depends, Header, HTTPException, WebSocket, WebSocketDisconnect
 from pydantic import BaseModel, field_validator
 
 from backend_nautilus.heartbeat_contract import HEARTBEAT_STALE_S
@@ -102,6 +110,21 @@ _HEARTBEAT_STALE_S = HEARTBEAT_STALE_S
 _start_lock = asyncio.Lock()
 
 _OFFLINE_RESPONSE = {"status": "offline"}
+
+# ── Opt-in token guard for MUTATING endpoints (/start, /stop, /flatten) ───────
+# No auth (local tool) is the historical default for this API — it is expected
+# to run bound to loopback only (see uvicorn launch in supervisor.py /
+# run scripts; this module never changes the bind host). This guard is
+# ADDITIVE and OFF by default: unset RTB_LIVE_API_TOKEN preserves the exact
+# tokenless behavior the existing frontend cockpit relies on. Setting the env
+# var requires callers to present it via header before any mutating side
+# effect (subprocess spawn, stop/flatten file write) runs.
+_LIVE_API_TOKEN_ENV = "RTB_LIVE_API_TOKEN"
+_LIVE_API_TOKEN_HEADER = "X-RTB-Live-Token"
+
+# One-time (not per-request) warning emitted the first time a mutating call is
+# made while the token is unset — avoids log spam on a busy polling frontend.
+_unauth_warning_emitted = False
 
 # ── Module-level session state (single-session guard) ─────────────────────────
 # These are set by /start and cleared by the watcher task when the process exits.
@@ -428,6 +451,50 @@ async def _watch_paper_process(proc: subprocess.Popen) -> None:
             )
 
 
+def require_live_api_token(
+    x_rtb_live_token: Optional[str] = Header(None, alias=_LIVE_API_TOKEN_HEADER),
+    authorization: Optional[str] = Header(None),
+) -> None:
+    """FastAPI dependency guarding the MUTATING live endpoints (/start, /stop, /flatten).
+
+    Opt-in via env `RTB_LIVE_API_TOKEN` — backward-compatible by default:
+
+    - Unset/empty (default): no-op, current tokenless behavior is preserved
+      exactly (the existing frontend cockpit keeps working unmodified). Emits
+      a ONE-TIME `logger.warning` on the first mutating call reminding the
+      operator that these endpoints are unauthenticated and the API must stay
+      bound to loopback only.
+    - Set: the caller MUST present the token via header `X-RTB-Live-Token:
+      <token>` or `Authorization: Bearer <token>`. Missing/mismatched token
+      raises HTTPException(401) BEFORE any side effect (no subprocess spawn,
+      no stop/flatten file write) — this dependency runs before the route body.
+
+    Uses `hmac.compare_digest` for constant-time comparison and never logs the
+    token value itself.
+    """
+    global _unauth_warning_emitted
+
+    expected = os.environ.get(_LIVE_API_TOKEN_ENV, "")
+    if not expected:
+        if not _unauth_warning_emitted:
+            _unauth_warning_emitted = True
+            logger.warning(
+                "Mutating live endpoints (/start, /stop, /flatten) are running "
+                "UNAUTHENTICATED (%s is unset). This API must stay bound to "
+                "loopback only. Set %s to require a token on these endpoints.",
+                _LIVE_API_TOKEN_ENV, _LIVE_API_TOKEN_ENV,
+            )
+        return
+
+    presented = x_rtb_live_token
+    if not presented and authorization:
+        if authorization.lower().startswith("bearer "):
+            presented = authorization[len("bearer "):].strip()
+
+    if not presented or not hmac.compare_digest(presented, expected):
+        raise HTTPException(status_code=401, detail="missing or invalid live API token")
+
+
 # ── REST endpoints ─────────────────────────────────────────────────────────────
 
 @router.get("/api/nautilus/live/state")
@@ -517,7 +584,7 @@ async def list_strategies() -> dict:
         return {"strategies": []}
 
 
-@router.post("/api/nautilus/live/start")
+@router.post("/api/nautilus/live/start", dependencies=[Depends(require_live_api_token)])
 async def start_paper_session(body: StartPaperBody) -> dict:
     """Spawn a paper or testnet .venv-nautilus subprocess for the given strategy.
 
@@ -699,7 +766,7 @@ async def _start_paper_session_locked(body: StartPaperBody) -> dict:
     return {"status": "started", "pid": proc.pid, "strategy": body.strategy, "mode": body.mode}
 
 
-@router.post("/api/nautilus/live/stop")
+@router.post("/api/nautilus/live/stop", dependencies=[Depends(require_live_api_token)])
 async def stop_paper_session(session_id: Optional[str] = None) -> dict:
     """Write the stop-file to request graceful shutdown of a running session.
 
@@ -808,7 +875,7 @@ def _resolve_snapshot_for_session(session_id: Optional[str]) -> dict:
     return snapshot
 
 
-@router.post("/api/nautilus/live/flatten")
+@router.post("/api/nautilus/live/flatten", dependencies=[Depends(require_live_api_token)])
 async def flatten_all_session(session_id: Optional[str] = None) -> dict:
     """Signal the running session (any mode) to flatten all open positions NOW.
 
@@ -890,6 +957,12 @@ async def get_account_status(session_id: Optional[str] = None) -> dict:
     endpoint). Returns {"status": "unavailable"} when the session is offline,
     including a stale/orphan snapshot whose heartbeat has gone quiet (JD
     round-1 fix F7) — otherwise a crashed session could show CONNECTED forever.
+
+    Field `source` tells the consumer where balance/equity came from:
+    "venue" = read from the real exchange account (testnet/mainnet lanes,
+    post-connect), "internal_ledger" = the strategy's internal capital
+    (paper Sandbox, or a real-account read that was unavailable/failed).
+    A consumer must branch on `source` before trusting the figure as real.
     """
     snapshot = _resolve_snapshot_for_session(session_id)
     if snapshot.get("status") == "offline":

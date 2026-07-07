@@ -21,9 +21,11 @@ from __future__ import annotations
 import hmac
 import json
 import logging
+import math
 import os
 import sys
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import FrozenSet, Optional
 
@@ -236,7 +238,39 @@ def assert_testnet_safe(environment: object) -> None:
     sys.exit(2)
 
 
-def validate_mainnet_evidence(evidence_path: "str | Path", min_sessions: int) -> bool:
+_MAINNET_EVIDENCE_MAX_AGE_DAYS_ENV = "MAINNET_EVIDENCE_MAX_AGE_DAYS"
+_MAINNET_EVIDENCE_MAX_AGE_DAYS_DEFAULT = 30.0
+
+
+def _parse_ended_at(raw: object) -> Optional[datetime]:
+    """Parse a session's ``ended_at`` field into a tz-aware ``datetime``.
+
+    Fail-closed: returns ``None`` for anything that is not a well-formed
+    ISO8601 string (missing, wrong type, malformed) — callers must never
+    count a session whose ``ended_at`` could not be parsed. A naive
+    (tz-less) timestamp is assumed UTC.
+    """
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    text = raw.strip()
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed
+
+
+def validate_mainnet_evidence(
+    evidence_path: "str | Path",
+    min_sessions: int,
+    *,
+    max_age_days: Optional[float] = None,
+    now: Optional[datetime] = None,
+) -> bool:
     """Validate a sustained-testnet-evidence JSON artifact before arming mainnet.
 
     Expected shape: ``{"sessions": [{"net_pnl_usdt": float, "ended_at": str,
@@ -251,6 +285,11 @@ def validate_mainnet_evidence(evidence_path: "str | Path", min_sessions: int) ->
         "mainnet"/"backtest"/missing mode is rejected — this evidence gate
         only accepts sustained TESTNET track record, never mainnet or
         backtest results).
+      - each counted session's ``ended_at`` parses as a well-formed ISO8601
+        timestamp, is not in the future, and is no older than
+        ``max_age_days`` relative to ``now`` — a stale evidence file (e.g.
+        from a testnet run months ago) can never satisfy the gate forever.
+        A missing/malformed/future ``ended_at`` NEVER counts (fail-closed).
       - the count of qualifying sessions with ``net_pnl_usdt > 0`` is
         ``>= max(min_sessions, 1)`` (an empty list can never pass).
 
@@ -259,6 +298,17 @@ def validate_mainnet_evidence(evidence_path: "str | Path", min_sessions: int) ->
     Args:
         evidence_path: Path to the evidence JSON file.
         min_sessions:  Minimum number of net-positive testnet sessions required.
+        max_age_days:  Recency window in days. A session with ``ended_at``
+                       older than this many days (relative to ``now``) is
+                       ignored. ``None`` (default) reads the
+                       ``MAINNET_EVIDENCE_MAX_AGE_DAYS`` env var (default
+                       30.0 when unset/malformed). ``<= 0`` is treated as an
+                       invalid/mis-configured window and NEVER auto-passes —
+                       mirrors the ``min_sessions <= 0`` fail-closed rule.
+        now:           Injectable "current time" for deterministic testing.
+                       ``None`` (default) reads the wall clock once at the
+                       call boundary — this function is otherwise pure and
+                       does not read the clock anywhere else.
     """
     # Gate: a zero/negative threshold is a mis-configuration, not "no
     # requirement" — it must never allow evidence to auto-pass.
@@ -269,6 +319,40 @@ def validate_mainnet_evidence(evidence_path: "str | Path", min_sessions: int) ->
             min_sessions,
         )
         return False
+
+    if max_age_days is None:
+        raw_age = os.getenv(_MAINNET_EVIDENCE_MAX_AGE_DAYS_ENV)
+        if raw_age is None or not raw_age.strip():
+            max_age_days = _MAINNET_EVIDENCE_MAX_AGE_DAYS_DEFAULT
+        else:
+            try:
+                max_age_days = float(raw_age)
+            except (TypeError, ValueError):
+                _log.warning(
+                    "[gate] mainnet evidence: %s=%r is not a valid number — "
+                    "falling back to default of %.1f days.",
+                    _MAINNET_EVIDENCE_MAX_AGE_DAYS_ENV, raw_age, _MAINNET_EVIDENCE_MAX_AGE_DAYS_DEFAULT,
+                )
+                max_age_days = _MAINNET_EVIDENCE_MAX_AGE_DAYS_DEFAULT
+
+    # W1 (judgment-day WARNING-real): a non-finite max_age_days (nan/inf/-inf,
+    # or a string like "1e400" that float() silently parses to inf) must be
+    # treated as INVALID exactly like max_age_days<=0 — never let it reach
+    # `timedelta(days=...)` below, which raises OverflowError/ValueError on
+    # non-finite input. This function's contract is "never raises" (a future
+    # status-endpoint caller must get fail-closed False, not a 500).
+    if not math.isfinite(max_age_days) or max_age_days <= 0:
+        _log.error(
+            "[gate] mainnet evidence: max_age_days=%s is invalid (must be a "
+            "finite number > 0) — failing closed rather than auto-passing.",
+            max_age_days,
+        )
+        return False
+
+    if now is None:
+        now = datetime.now(timezone.utc)
+    elif now.tzinfo is None:
+        now = now.replace(tzinfo=timezone.utc)
 
     try:
         path = Path(evidence_path)
@@ -289,6 +373,7 @@ def validate_mainnet_evidence(evidence_path: "str | Path", min_sessions: int) ->
         _log.error("[gate] mainnet evidence: missing/invalid 'sessions' key")
         return False
 
+    max_age = timedelta(days=max_age_days)
     net_positive = 0
     for s in sessions:
         if not isinstance(s, dict):
@@ -297,6 +382,16 @@ def validate_mainnet_evidence(evidence_path: "str | Path", min_sessions: int) ->
         if s.get("mode") != "testnet":
             # Only a sustained TESTNET track record counts — "mainnet",
             # "backtest", or a missing/other mode is rejected outright.
+            continue
+        ended_at = _parse_ended_at(s.get("ended_at"))
+        if ended_at is None:
+            # Missing/malformed ended_at — never count (fail-closed).
+            continue
+        if ended_at > now:
+            # A future timestamp is never trustworthy — never count.
+            continue
+        if now - ended_at > max_age:
+            # Stale session — outside the recency window, never count.
             continue
         try:
             if float(s.get("net_pnl_usdt", 0)) > 0:
@@ -307,13 +402,15 @@ def validate_mainnet_evidence(evidence_path: "str | Path", min_sessions: int) ->
     required = max(min_sessions, 1)
     if net_positive < required:
         _log.error(
-            "[gate] mainnet evidence: insufficient sessions — net_positive=%d required=%d",
-            net_positive, required,
+            "[gate] mainnet evidence: insufficient sessions — net_positive=%d required=%d "
+            "(max_age_days=%s)",
+            net_positive, required, max_age_days,
         )
         return False
 
     _log.debug(
-        "[gate] mainnet evidence: OK — net_positive=%d required=%d", net_positive, required,
+        "[gate] mainnet evidence: OK — net_positive=%d required=%d max_age_days=%s",
+        net_positive, required, max_age_days,
     )
     return True
 

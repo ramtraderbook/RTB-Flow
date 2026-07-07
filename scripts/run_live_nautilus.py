@@ -686,6 +686,145 @@ def _read_real_portfolio_position(node: Any, instrument_id: Any) -> Optional[dic
         return None
 
 
+def _read_real_account_status(strategy: Any, instrument_id: Any) -> Optional[dict]:
+    """Best-effort read of the REAL venue account balance/equity (mainnet hardening
+    Item 2 — real venue balance vs internal ledger).
+
+    Reads `strategy.portfolio.account(venue)` (the Nautilus `Strategy.portfolio`
+    property, only meaningful inside a running kernel) and, when available,
+    `portfolio.equity(venue)` for the mark-to-market figure. Returns
+    ``{"balance": float, "equity": float}`` on success.
+
+    Returns None — NEVER raises — when the portfolio/account is unavailable,
+    the venue is unknown, or any read produces a non-finite value. Callers
+    MUST treat None as "fall back to the internal ledger"; this function must
+    never be trusted to fabricate a venue balance.
+
+    IMPORTANT LIMITATION (same as `_read_real_portfolio_position` above): when
+    called BEFORE `node.run()`, Nautilus has not yet connected/reconciled the
+    venue account, so this will typically and correctly return None — that is
+    an honest "not yet known", not "zero balance".
+    """
+    log = logging.getLogger(__name__)
+    try:
+        portfolio = getattr(strategy, "portfolio", None)
+        if portfolio is None or instrument_id is None:
+            return None
+        venue = getattr(instrument_id, "venue", None)
+        if venue is None:
+            return None
+        account = portfolio.account(venue)
+        if account is None:
+            return None
+        currency = getattr(account, "base_currency", None)
+        balance_money = account.balance_total(currency)
+        if balance_money is None:
+            return None
+        balance = float(balance_money.as_double())
+        equity_money = None
+        try:
+            equity_money = portfolio.equity(venue)
+        except Exception:
+            equity_money = None
+        equity = float(equity_money.as_double()) if equity_money is not None else balance
+        if not (math.isfinite(balance) and math.isfinite(equity)):
+            return None
+        return {"balance": balance, "equity": equity}
+    except Exception as exc:
+        log.warning(
+            "Could not read REAL venue account status: %s — falling back to internal ledger",
+            exc,
+        )
+        return None
+
+
+def _derive_connection_status(
+    node: Any, freshness_tracker: Any, now_ms: float
+) -> tuple[bool, bool, Optional[float]]:
+    """Derive (connected, data_stale, last_data_ts) for account_status (mainnet
+    hardening Item 3 — connected must reflect real data-feed freshness, not
+    just kernel liveness).
+
+    `connected` = kernel running AND (fresh data OR no freshness signal
+    available yet). This means a WS reconnect (stale aggTrade feed) flips
+    `connected` to False even while the Nautilus kernel is technically still
+    running — the honest signal the cockpit needs.
+
+    Falls back to `node.is_running` alone when no `freshness_tracker` is
+    supplied (e.g. backtest-style strategy stand-ins, or before the tracker
+    has ever been touched) — documented degradation, never a fabricated
+    "fresh" signal. Fails closed (False/False/None) on any read error.
+    """
+    running = False
+    try:
+        if node is not None:
+            running = bool(node.is_running)
+    except Exception:
+        running = False
+
+    data_stale = False
+    last_data_ts: Optional[float] = None
+    try:
+        if freshness_tracker is not None:
+            age_s = freshness_tracker.get_age_seconds("aggTrade", now_ms)
+            if age_s is not None:
+                last_data_ts = now_ms - age_s * 1000.0
+                data_stale = not freshness_tracker.is_fresh("aggTrade", now_ms)
+            # else: tracker present but never touched yet — no freshness signal
+            # to report; do not fabricate data_stale=True at boot.
+    except Exception:
+        data_stale = False
+        last_data_ts = None
+
+    connected = running and not data_stale
+    return connected, data_stale, last_data_ts
+
+
+def _resolve_session_start_equity(
+    strategy: Any, instrument_id: Any, initial_capital: float, lane: str
+) -> float:
+    """Seed `ExecutionGate.session_start_equity` — the kill-switch baseline —
+    from the operator-supplied `initial_capital` (mainnet hardening JD fix,
+    supersedes the original Item 2 design).
+
+    HONESTY CORRECTION: this function used to attempt a REAL venue equity
+    read here (via `_read_real_account_status`) before falling back to
+    `initial_capital`. That was a GUARANTEED no-op at this call site: it runs
+    BEFORE `node.run()`, and Nautilus only populates the portfolio/account
+    from venue reconciliation AFTER the kernel connects — so the "real" read
+    always returned None and every session silently fell back anyway. Worse,
+    even a correct real-equity baseline here would NOT have made the
+    kill-switch measure real equity: `YAMLSignalStrategy.allow_entry` calls
+    `ExecutionGate.allow_entry(current_equity=self._native_current_equity,
+    ...)` — the internal ledger, not a venue read — so the comparison itself
+    never used real equity regardless of this baseline. The per-run
+    `log.warning` this used to emit was therefore misleading noise dressed
+    up as risk telemetry, not an actual signal of a problem.
+
+    `strategy`/`instrument_id` are accepted (unused) to keep the call sites
+    in `main()` unchanged and to preserve this function's role as the single
+    documented seam for the deferred follow-up below.
+
+    DEFERRED FOLLOW-UP (intentionally not built here): a real-equity-anchored
+    kill-switch needs (1) a post-`node.run()` re-seed of
+    `session_start_equity` once the venue AccountState has actually been
+    reconciled, AND (2) routing `allow_entry`'s `current_equity` through a
+    live real-venue read instead of `_native_current_equity`. Both pieces can
+    only be validated empirically against real testnet/mainnet fills — not by
+    unit tests alone — so this is tracked as a follow-up rather than built
+    speculatively now. `lane` is kept for the log message
+    ("TESTNET-EXEC" | "MAINNET").
+    """
+    log = logging.getLogger(__name__)
+    log.info(
+        "%s kill-switch baseline session_start_equity=%.4f seeded from the "
+        "operator-supplied initial_capital (real-venue-equity anchoring is a "
+        "documented deferred follow-up — see function docstring).",
+        lane, initial_capital,
+    )
+    return initial_capital
+
+
 def _reconcile_real_state(
     strategy: Any,
     persisted_state: dict,
@@ -922,6 +1061,7 @@ class _PublisherThread(threading.Thread):
         reconciliation: Optional[dict] = None,
         node: Optional[Any] = None,
         flatten_watcher: Optional[Any] = None,
+        instrument_id: Optional[Any] = None,
     ) -> None:
         super().__init__(daemon=True, name="LivePublisher")
         self._strategy = strategy
@@ -930,9 +1070,16 @@ class _PublisherThread(threading.Thread):
         self._start_ts = start_ts
         self._initial_capital = initial_capital
         # Optional TradingNode reference (Finding 1, paso8-real-execution-cockpit):
-        # used ONLY to read node.is_running as the account_status.connected signal.
-        # Never used to control node lifecycle from this thread.
+        # used ONLY to read node.is_running as one input to account_status.connected
+        # (mainnet hardening Item 3 also folds in data-feed freshness — see
+        # _derive_connection_status). Never used to control node lifecycle from
+        # this thread.
         self._node = node
+        # Instrument id for the REAL venue account read (mainnet hardening Item 2).
+        # Only meaningful on the testnet-exec/mainnet-exec lanes — the paper lane
+        # has no external venue account, so the real-account read is skipped and
+        # account_status always reports source="internal_ledger" there.
+        self._instrument_id = instrument_id
         # Optional _FlattenFileWatcherThread reference (JD round-1 fix F9): used
         # ONLY to read its last_result/last_error observability fields into the
         # snapshot — never to control the watcher's lifecycle from this thread.
@@ -1287,46 +1434,109 @@ class _PublisherThread(threading.Thread):
         except Exception:
             gate_status = None
 
-        # Connection/liveness signal (Finding 1, paso8-real-execution-cockpit): the
-        # publisher thread has no read access to the per-venue data/exec client
-        # connection state at this layer, so we use `node.is_running` (Nautilus
-        # TradingNode/kernel liveness) as the most truthful available proxy for
-        # ALL lanes (paper, testnet, mainnet). For the paper Sandbox lane this is
-        # exact — Sandbox has no external venue connection to drop, so
-        # "node running" == "connected". For testnet/mainnet it is an honest
-        # best-effort (node up + kernel not stopped), NOT a per-socket health
-        # check. Fails closed (False) if the node reference is unavailable —
-        # never fabricate "connected". After node.stop() (final/offline
-        # snapshot), node.is_running is False, so connected naturally flips to
-        # False together with status="offline".
-        connected = False
-        try:
-            if self._node is not None:
-                connected = bool(self._node.is_running)
-        except Exception:
-            connected = False
+        # Connection/liveness signal (Finding 1, paso8-real-execution-cockpit;
+        # hardened by mainnet Item 3): `node.is_running` alone only proves the
+        # Nautilus kernel is up — it does NOT prove market data is actually
+        # flowing (e.g. mid WS-reconnect the kernel stays "running" while the
+        # aggTrade feed is stale). _derive_connection_status() folds in the
+        # strategy's FreshnessTracker (when available) so `connected` reflects
+        # real data freshness AND kernel liveness. Falls back to `is_running`
+        # alone when no freshness signal is available (documented degradation —
+        # e.g. paper lane before live_mode wiring, or a test stand-in). Fails
+        # closed (False) if the node reference is unavailable — never fabricate
+        # "connected". After node.stop() (final/offline snapshot), node.is_running
+        # is False, so connected naturally flips to False together with
+        # status="offline".
+        connected, data_stale, last_data_ts = _derive_connection_status(
+            self._node, getattr(self._strategy, "_freshness_tracker", None), now_ms,
+        )
 
-        account_status = {
-            "balance": round(capital, 4),
-            "equity": round(capital, 4),
-            "initial_capital": round(self._initial_capital, 4),
-            "connected": connected,
-        }
+        # Real venue account read (mainnet hardening Item 2): only attempted on
+        # the testnet-exec/mainnet-exec lanes (the paper Sandbox lane has no
+        # external venue account to query — the internal ledger IS the paper
+        # account). Fails closed to the internal ledger on ANY read error or
+        # when the read is not yet available (e.g. before node.run() connects).
+        # `source` is ALWAYS surfaced so a consumer can never mistake the
+        # internal ledger for a confirmed venue balance.
+        # THREAD-SAFETY NOTE (mainnet hardening JD fix): this call runs on the
+        # `_PublisherThread` (a 500ms daemon thread), reading
+        # `strategy.portfolio.account()/.equity()` — objects owned/mutated by
+        # the Nautilus engine's own event-loop thread. This is a BEST-EFFORT
+        # DISPLAY-ONLY read: a torn read under a concurrent fill (e.g. balance
+        # updated mid-read) is acceptable here because `account_status` values
+        # NEVER feed ExecutionGate/kill-switch math (that comparison uses
+        # `_native_current_equity`, read on the strategy's own thread — see
+        # `_resolve_session_start_equity`'s docstring). `_read_real_account_status`
+        # is already try/except-isolated so a torn/failed read degrades only
+        # this display field. Do NOT wire this into safety-critical logic
+        # without first re-architecting it through `call_soon_threadsafe` (or
+        # equivalent) to read on the engine's own thread.
+        _is_real_lane = bool(
+            getattr(self._args, "mainnet_exec", False)
+            or getattr(self._args, "testnet_exec", False)
+        )
+        real_account: Optional[dict] = None
+        if _is_real_lane and self._instrument_id is not None:
+            real_account = _read_real_account_status(self._strategy, self._instrument_id)
+
+        if real_account is not None:
+            account_status = {
+                "balance": round(real_account["balance"], 4),
+                "equity": round(real_account["equity"], 4),
+                "initial_capital": round(self._initial_capital, 4),
+                "connected": connected,
+                "data_stale": data_stale,
+                "last_data_ts": last_data_ts,
+                "source": "venue",
+            }
+        else:
+            account_status = {
+                "balance": round(capital, 4),
+                "equity": round(capital, 4),
+                "initial_capital": round(self._initial_capital, 4),
+                "connected": connected,
+                "data_stale": data_stale,
+                "last_data_ts": last_data_ts,
+                "source": "internal_ledger",
+            }
 
         # Flatten-watcher observability (JD round-1 fix F9): surfaces the
         # outcome of the LAST scheduled panic-button close so a failure inside
         # close_all_positions() (or a scheduling failure) is visible to the
         # operator instead of silently swallowed. None/None when no flatten has
         # ever been triggered for this session.
+        # flatten_retry_count/flatten_last_attempt_ts (mainnet hardening Item 5):
+        # richer "flatten stuck" signal — distinguishes "failed once" from
+        # "stuck retrying for minutes" instead of collapsing every scheduling
+        # failure into the same last_result="schedule_failed" string.
         flatten_last_result: Optional[str] = None
         flatten_last_error: Optional[str] = None
+        flatten_retry_count = 0
+        flatten_last_attempt_ts: Optional[float] = None
+        # flatten_execution_failure_count (mainnet hardening JD fix): tracks
+        # consecutive close-EXECUTION failures/rejections, separate from
+        # flatten_retry_count above (which only tracks SCHEDULING failures) —
+        # see _FlattenFileWatcherThread.flatten_execution_failure_count docstring.
+        flatten_execution_failure_count = 0
         try:
             if self._flatten_watcher is not None:
                 flatten_last_result = getattr(self._flatten_watcher, "last_result", None)
                 flatten_last_error = getattr(self._flatten_watcher, "last_error", None)
+                flatten_retry_count = int(
+                    getattr(self._flatten_watcher, "flatten_retry_count", 0) or 0
+                )
+                flatten_last_attempt_ts = getattr(
+                    self._flatten_watcher, "flatten_last_attempt_ts", None
+                )
+                flatten_execution_failure_count = int(
+                    getattr(self._flatten_watcher, "flatten_execution_failure_count", 0) or 0
+                )
         except Exception:
             flatten_last_result = None
             flatten_last_error = None
+            flatten_retry_count = 0
+            flatten_last_attempt_ts = None
+            flatten_execution_failure_count = 0
 
         # Session lane (Finding 2, paso8-real-execution-cockpit): derive from the
         # SAME precedence used to build the exec client (mainnet_exec > testnet >
@@ -1367,6 +1577,9 @@ class _PublisherThread(threading.Thread):
             "account_status": account_status,
             "flatten_last_result": flatten_last_result,
             "flatten_last_error": flatten_last_error,
+            "flatten_retry_count": flatten_retry_count,
+            "flatten_last_attempt_ts": flatten_last_attempt_ts,
+            "flatten_execution_failure_count": flatten_execution_failure_count,
         }
         # Phase 6: sanitize non-finite values before JSON serialization.
         # _atomic_write_json uses allow_nan=False as final defense; this
@@ -1656,6 +1869,36 @@ class _FlattenFileWatcherThread(threading.Thread):
         # (JD round-1 fix F9). None until a flatten has actually been scheduled.
         self.last_result: Optional[str] = None
         self.last_error: Optional[str] = None
+        # Richer "flatten stuck" signal (mainnet hardening Item 5): distinguishes
+        # a single failed schedule attempt from a run of consecutive failures
+        # (e.g. the event loop stays closed for minutes). Increments on every
+        # consecutive scheduling FAILURE, resets to 0 on a successful schedule
+        # (whether or not the scheduled close_all_positions() itself later
+        # succeeds — that outcome is last_result/last_error, tracked separately).
+        self.flatten_retry_count: int = 0
+        # Updated on EVERY scheduling attempt (success or failure) so the
+        # cockpit can tell "still retrying" from "gave up N minutes ago".
+        self.flatten_last_attempt_ts: Optional[float] = None
+        # Consecutive close-EXECUTION failures (mainnet hardening JD fix):
+        # `flatten_retry_count` above only tracks SCHEDULING failures
+        # (`call_soon_threadsafe` itself raising) — a venue that repeatedly
+        # REJECTS the close (last_result="error" from
+        # `_run_flatten_and_capture`) leaves `flatten_retry_count` at 0,
+        # indistinguishable from "failed once". This counter increments on
+        # every execution failure/rejection and resets to 0 on a successful
+        # flatten, so the cockpit can tell "scheduling is stuck" apart from
+        # "the venue keeps rejecting the close" — both are "stuck", but for
+        # different reasons requiring different operator action.
+        self.flatten_execution_failure_count: int = 0
+        # Bounded/observable guard against an unbounded close_all_positions()
+        # resubmission loop (mainnet hardening JD fix): if `os.remove()` on
+        # the consumed flatten-file fails (e.g. the file is locked), the file
+        # would otherwise still be present on the NEXT poll tick and get
+        # re-scheduled as a brand-new flatten request forever. `_removal_stuck`
+        # marks that this exact file was already scheduled+executed once, so
+        # subsequent ticks only retry the removal (never resubmit the close).
+        self._removal_stuck: bool = False
+        self.flatten_removal_failure_count: int = 0
 
     def run(self) -> None:
         self._log.debug(
@@ -1679,6 +1922,9 @@ class _FlattenFileWatcherThread(threading.Thread):
             self._strategy.close_all_positions(instrument_id)
             self.last_result = "ok"
             self.last_error = None
+            # Successful execution — reset the consecutive-execution-failure
+            # counter (mirrors the scheduling-side flatten_retry_count reset).
+            self.flatten_execution_failure_count = 0
         except Exception as exc:
             self._log.error(
                 "close_all_positions() raised during flatten — position may "
@@ -1687,6 +1933,7 @@ class _FlattenFileWatcherThread(threading.Thread):
             )
             self.last_result = "error"
             self.last_error = str(exc)
+            self.flatten_execution_failure_count += 1
 
     def check_once(self) -> bool:
         """Check the flatten-file once; if present, trigger flatten-all and consume it.
@@ -1706,6 +1953,32 @@ class _FlattenFileWatcherThread(threading.Thread):
         outcome is captured separately in last_result/last_error.
         """
         if not os.path.exists(self._flatten_file):
+            self._removal_stuck = False
+            return False
+
+        if self._removal_stuck:
+            # This exact flatten-file was already scheduled+executed once —
+            # only its os.remove() failed. Do NOT resubmit close_all_positions()
+            # again (that would be an unbounded order-submission loop); only
+            # retry the removal. Log-once-then-periodically so a genuinely
+            # stuck removal is observable without spamming the log every tick.
+            try:
+                os.remove(self._flatten_file)
+                self._log.info(
+                    "Stuck flatten-file removed after %d failed removal attempts.",
+                    self.flatten_removal_failure_count,
+                )
+                self._removal_stuck = False
+                self.flatten_removal_failure_count = 0
+            except OSError as exc:
+                self.flatten_removal_failure_count += 1
+                if self.flatten_removal_failure_count == 1 or self.flatten_removal_failure_count % 30 == 0:
+                    self._log.warning(
+                        "Flatten-file still cannot be removed after %d attempts "
+                        "(%s) — the panic-button close was already executed; "
+                        "NOT resubmitting it. Investigate the file lock.",
+                        self.flatten_removal_failure_count, exc,
+                    )
             return False
 
         cfg = getattr(self._strategy, "_config", None)
@@ -1734,6 +2007,7 @@ class _FlattenFileWatcherThread(threading.Thread):
             # wrapped so its outcome (success/exception) is captured for the
             # snapshot rather than being invoked (and any failure swallowed)
             # directly from this thread.
+            self.flatten_last_attempt_ts = time.time()
             self._node.kernel.loop.call_soon_threadsafe(
                 self._run_flatten_and_capture, self._instrument_id
             )
@@ -1745,7 +2019,11 @@ class _FlattenFileWatcherThread(threading.Thread):
             )
             self.last_result = "schedule_failed"
             self.last_error = str(exc)
+            self.flatten_retry_count += 1
             return False
+
+        # Scheduling succeeded — reset the consecutive-failure counter.
+        self.flatten_retry_count = 0
 
         # Consume the request file ONLY after scheduling succeeded, so a single
         # POST fires exactly one flatten (fire-once semantics).
@@ -1753,8 +2031,13 @@ class _FlattenFileWatcherThread(threading.Thread):
             os.remove(self._flatten_file)
         except OSError as exc:
             self._log.warning(
-                "Could not remove flatten-file after consuming it: %s", exc
+                "Could not remove flatten-file after consuming it: %s — "
+                "marking removal as stuck so it is retried (without "
+                "resubmitting the close) on the next poll tick.",
+                exc,
             )
+            self._removal_stuck = True
+            self.flatten_removal_failure_count = 1
 
         self.fired_count += 1
         return True
@@ -1893,6 +2176,24 @@ def main() -> None:
             logging.getLogger(noisy).setLevel(logging.WARNING)
 
     log = logging.getLogger("live.main")
+
+    # ── testnet-exec WITHOUT --session-id: warn, don't block (JD round-2 W-N1) ─
+    # A --testnet-exec run without --session-id still works (backward-compat) but
+    # writes to the legacy singleton snapshot (logs/live_state_snapshot.json)
+    # instead of a per-session file under logs/sessions/<id>/snapshot.json.
+    # scripts/derive_mainnet_evidence.py only scans logs/sessions/*/snapshot.json,
+    # so a singleton-path testnet session is invisible to it and will NOT count
+    # toward MAINNET_MIN_TESTNET_SESSIONS — the operator could run 20 real
+    # testnet sessions this way and still have zero mainnet evidence.
+    if getattr(args, "testnet_exec", False) and not getattr(args, "session_id", None):
+        log.warning(
+            "--testnet-exec without --session-id: this session will write to the "
+            "legacy singleton snapshot (logs/live_state_snapshot.json), which "
+            "scripts/derive_mainnet_evidence.py does NOT scan (it only reads "
+            "logs/sessions/*/snapshot.json). This session will NOT count toward "
+            "mainnet evidence. Pass --session-id <unique-id> if this run is meant "
+            "to count toward MAINNET_MIN_TESTNET_SESSIONS."
+        )
 
     # ── Validate strategy ──────────────────────────────────────────────────────
     strategy_path = _find_strategy_file(args.strategies_dir, args.strategy)
@@ -2246,13 +2547,20 @@ def main() -> None:
         )
 
         # Build and inject ExecutionGate into the strategy config (ADR-1)
+        # session_start_equity: seeded from the operator-supplied
+        # initial_capital (mainnet hardening JD fix — see
+        # `_resolve_session_start_equity`'s docstring for why anchoring this
+        # baseline to real venue equity here was a no-op, and why that is a
+        # tracked deferred follow-up rather than built now).
         exec_gate = ExecutionGate(
             enabled=live_config.exec_enabled,
             dry_run=live_config.exec_dry_run,
             max_position_usdt=live_config.max_position_usdt,
             max_daily_loss_usdt=live_config.max_daily_loss_usdt,
             max_leverage=live_config.max_leverage,
-            session_start_equity=initial_capital,
+            session_start_equity=_resolve_session_start_equity(
+                strategy_inst, INSTRUMENT_ID, initial_capital, "TESTNET-EXEC"
+            ),
         )
 
         # Startup check: --leverage must not exceed the gate's configured ceiling.
@@ -2374,13 +2682,20 @@ def main() -> None:
 
         # Build and inject ExecutionGate — reused dataclass with mainnet caps
         # (design decision: no MainnetExecutionGate subclass).
+        # session_start_equity: seeded from the operator-supplied
+        # initial_capital (mainnet hardening JD fix — see
+        # `_resolve_session_start_equity`'s docstring for why anchoring this
+        # baseline to real venue equity here was a no-op, and why that is a
+        # tracked deferred follow-up rather than built now).
         exec_gate = ExecutionGate(
             enabled=live_config.mainnet_exec_enabled,
             dry_run=live_config.mainnet_exec_dry_run,
             max_position_usdt=live_config.mainnet_max_position_usdt,
             max_daily_loss_usdt=live_config.mainnet_max_daily_loss_usdt,
             max_leverage=live_config.mainnet_max_leverage,
-            session_start_equity=initial_capital,
+            session_start_equity=_resolve_session_start_equity(
+                strategy_inst, INSTRUMENT_ID, initial_capital, "MAINNET"
+            ),
         )
 
         if args.leverage > exec_gate.max_leverage:
@@ -2599,6 +2914,7 @@ def main() -> None:
         reconciliation=reconciliation_result,
         node=node,
         flatten_watcher=flatten_watcher,
+        instrument_id=INSTRUMENT_ID,
     )
     publisher.start()
 
