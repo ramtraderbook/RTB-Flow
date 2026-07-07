@@ -1,4 +1,5 @@
 import { formatNumber } from '../../utils/format'
+import { fmtRatio, pfColor } from '../../utils/metricFormat'
 
 // ── Estilos ────────────────────────────────────────────────────────────────────
 
@@ -72,7 +73,7 @@ const RANK_COLORS = ['#fbbf24', '#9ca3af', '#f97316']
 const fmt = (v, d = 2) => (v == null ? '—' : formatNumber(v, d))
 const fmtPct = (v) => (v == null ? '—' : `${formatNumber(v, 1)}%`)
 const fitnessColor = (v) => (v == null ? '#6b7280' : v >= 0.6 ? '#4ade80' : v >= 0.4 ? '#fbbf24' : '#f87171')
-const pfColor = (v) => (v == null ? '#6b7280' : v >= 1.5 ? '#4ade80' : v >= 1.0 ? '#fbbf24' : '#f87171')
+// pfColor imported from shared metricFormat (handles the ∞ sentinel).
 
 // ── Component ──────────────────────────────────────────────────────────────────
 
@@ -120,7 +121,7 @@ export default function LLMTopPanel({ topResults, onSelectIteration }: { topResu
             <div style={S.metricsRow}>
               <div style={S.metricItem}>
                 <div style={S.metricLabel}>PF</div>
-                <div style={S.metricVal(pfColor(m.profit_factor))}>{fmt(m.profit_factor)}</div>
+                <div style={S.metricVal(pfColor(m.profit_factor))}>{fmtRatio(m.profit_factor)}</div>
               </div>
               <div style={S.metricItem}>
                 <div style={S.metricLabel}>WR</div>

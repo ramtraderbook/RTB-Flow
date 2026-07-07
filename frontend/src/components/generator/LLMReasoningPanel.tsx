@@ -4,6 +4,7 @@ import {
   ResponsiveContainer, ReferenceLine,
 } from 'recharts'
 import { formatNumber } from '../../utils/format'
+import { fmtRatio, pfColor } from '../../utils/metricFormat'
 
 const S: Record<string, any> = {
   panel: {
@@ -111,7 +112,7 @@ const fmt = (v: any, d = 2) => (v == null ? '—' : formatNumber(v, d))
 const fmtPct = (v: any) => (v == null ? '—' : `${formatNumber(v, 1)}%`)
 const fmtUSD = (v: any) => (v == null ? '—' : `$${formatNumber(v, 2)}`)
 
-const pfColor = (v: any) => (v == null ? '#6b7280' : v >= 1.5 ? '#4ade80' : v >= 1.0 ? '#fbbf24' : '#f87171')
+// pfColor imported from shared metricFormat (handles the ∞ sentinel).
 const wrColor = (v: any) => (v == null ? '#6b7280' : v >= 55 ? '#4ade80' : v >= 45 ? '#fbbf24' : '#f87171')
 const ddColor = (v: any) => {
   if (v == null) return '#6b7280'
@@ -333,7 +334,7 @@ export default function LLMReasoningPanel({ iteration }: { iteration?: any }) {
             <SectionHeader title="Métricas" />
             <div style={S.metricGrid}>
               <MetricCard label="Net Profit" value={fmtUSD(m.net_profit)} color={pnlColor(m.net_profit)} />
-              <MetricCard label="Profit Factor" value={fmt(m.profit_factor)} color={pfColor(m.profit_factor)} />
+              <MetricCard label="Profit Factor" value={fmtRatio(m.profit_factor)} color={pfColor(m.profit_factor)} />
               <MetricCard label="Win Rate" value={fmtPct(m.win_rate)} color={wrColor(m.win_rate)} />
               <MetricCard label="Max Drawdown" value={m.max_drawdown_pct == null ? '—' : `${fmt(m.max_drawdown_pct, 1)}%`} color={ddColor(m.max_drawdown_pct)} />
               <MetricCard label="Trades" value={m.total_trades ?? '—'} color={(m.total_trades || 0) >= 30 ? '#e5e7eb' : '#fbbf24'} />

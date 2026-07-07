@@ -1,17 +1,20 @@
 import { useState, useEffect, useRef } from 'react'
 import { useGeneratorStore } from '../../hooks/useGenerator'
 import { formatNumber } from '../../utils/format'
+import { fmtRatio, pfColor, isLiquidated } from '../../utils/metricFormat'
 import DetailPanel from './DetailPanel'
 import StrategyTradesPanel from './StrategyTradesPanel'
 
 // ── Utilidades de formato ─────────────────────────────────────────────────────
+// Infinite-metric handling (fmtRatio / pfColor) and the LIQUIDATED reader
+// (isLiquidated) live in ../../utils/metricFormat so every generator panel shares
+// identical logic (FIX 1b/1c).
 
 const fmt = (v: any, d = 2) => (v == null ? '—' : formatNumber(v, d))
 const fmtPct = (v: any) => (v == null ? '—' : `${formatNumber(v, 1)}%`)
 
 // ── Colores condicionales ─────────────────────────────────────────────────────
 
-const pfColor = (v: any) => (v >= 1.5 ? '#4ade80' : v >= 1.0 ? '#fbbf24' : '#f87171')
 const wrColor = (v: any) => (v >= 55 ? '#4ade80' : v >= 45 ? '#fbbf24' : '#f87171')
 const fitnessColor = (v: any) => (v >= 0.6 ? '#4ade80' : v >= 0.4 ? '#fbbf24' : '#f87171')
 const dirColor = (d: any) => (d === 'LONG' ? '#4ade80' : d === 'SHORT' ? '#f87171' : '#93c5fd')
@@ -50,6 +53,19 @@ const partialCellStyle = { color: '#6b7280', textDecoration: 'line-through', opa
 const PARTIAL_TITLE =
   'Eval no limpia (eval_errors/dropped_values): métricas PARCIALES, no confiables. ' +
   'La fila ya está de-rankeada (fitness 0). Re-evaluar con un Replay Nautilus fresco.'
+
+// FIX B2: SCREENING (Cribado / cache) rows carry APPROXIMATE PnL/WR — exits are
+// decided at 5m bar close, not tick-by-tick. Their metric cells must NOT look as
+// trustworthy as a VALIDATED Replay Nautilus run. Mute (grey, no strikethrough —
+// the numbers are approximate, not dropped) their PF/WR/DD/net cells so the
+// semantic colors don't read as full-confidence. The SCREENING badge/tooltip stay.
+const screeningCellStyle = { color: '#9ca3af', opacity: 0.65 }
+const SCREENING_METRIC_TITLE =
+  'SCREENING (Cribado/cache): PnL/WR APROXIMADOS (exits a cierre de vela 5m, no tick). ' +
+  'Números de-enfatizados a propósito — confirmar con un Replay Nautilus fresco.'
+// A SCREENING result (or any cache-backed row) → approximate metrics.
+const isScreening = (s: any) =>
+  s?.result_class === 'SCREENING' || s?.used_cache === true || s?.used_cache === 1
 
 // ── Columnas ──────────────────────────────────────────────────────────────────
 
@@ -572,6 +588,21 @@ export default function ResultsTable() {
                 const isExpanded = expandedId === (s.id ?? idx)
                 const rowId = s.id ?? idx
                 const partialEval = isEvalNotClean(s)
+                const screeningMuted = !partialEval && isScreening(s)
+                // FIX B2: pick a metric cell's style — partial-eval (dropped, red/
+                // strikethrough) wins, then SCREENING (approximate, grey muted),
+                // else the full-saturation semantic color.
+                const metricCell = (semanticColor: string) =>
+                  partialEval
+                    ? { ...S.td, ...partialCellStyle }
+                    : screeningMuted
+                    ? { ...S.td, ...screeningCellStyle }
+                    : { ...S.td, color: semanticColor }
+                const metricTitle = partialEval
+                  ? PARTIAL_TITLE
+                  : screeningMuted
+                  ? SCREENING_METRIC_TITLE
+                  : undefined
                 return [
                   <tr
                     key={`row-${rowId}`}
@@ -636,6 +667,27 @@ export default function ResultsTable() {
                           PARTIAL
                         </span>
                       )}
+                      {isLiquidated(s) && (
+                        <span
+                          style={{
+                            display: 'inline-block',
+                            padding: '0px 4px',
+                            borderRadius: 2,
+                            background: '#450a0a',
+                            border: '1px solid #ef4444',
+                            color: '#fca5a5',
+                            fontSize: 9,
+                            fontWeight: 'bold',
+                            whiteSpace: 'nowrap',
+                            marginTop: 2,
+                            marginLeft: 4,
+                            letterSpacing: '0.04em',
+                          }}
+                          title="Cuenta LIQUIDADA durante el backtest (equity a cero / floored). Un wipeout NO es un simple mal drawdown — la estrategia reventó la cuenta."
+                        >
+                          💀 LIQUIDATED
+                        </span>
+                      )}
                     </td>
 
                     {/* Dirección */}
@@ -646,17 +698,17 @@ export default function ResultsTable() {
                     </td>
 
                     {/* PF */}
-                    <td style={partialEval ? { ...S.td, ...partialCellStyle } : { ...S.td, color: pfColor(s.profit_factor) }} title={partialEval ? PARTIAL_TITLE : undefined}>
-                      {fmt(s.profit_factor)}
+                    <td style={metricCell(pfColor(s.profit_factor))} title={metricTitle}>
+                      {fmtRatio(s.profit_factor)}
                     </td>
 
                     {/* WR% */}
-                    <td style={partialEval ? { ...S.td, ...partialCellStyle } : { ...S.td, color: wrColor(s.win_rate) }} title={partialEval ? PARTIAL_TITLE : undefined}>
+                    <td style={metricCell(wrColor(s.win_rate))} title={metricTitle}>
                       {fmtPct(s.win_rate)}
                     </td>
 
                     {/* MaxDD% */}
-                    <td style={partialEval ? { ...S.td, ...partialCellStyle } : { ...S.td, color: ddColor(s.max_drawdown_pct) }} title={partialEval ? PARTIAL_TITLE : undefined}>
+                    <td style={metricCell(ddColor(s.max_drawdown_pct))} title={metricTitle}>
                       {fmt(s.max_drawdown_pct, 1)}%
                     </td>
 
@@ -666,12 +718,12 @@ export default function ResultsTable() {
                     </td>
 
                     {/* Ret/DD */}
-                    <td style={partialEval ? { ...S.td, ...partialCellStyle } : { ...S.td, color: (s.ret_dd_ratio || 0) > 0 ? '#93c5fd' : '#6b7280' }} title={partialEval ? PARTIAL_TITLE : undefined}>
+                    <td style={metricCell((s.ret_dd_ratio || 0) > 0 ? '#93c5fd' : '#6b7280')} title={metricTitle}>
                       {fmt(s.ret_dd_ratio)}
                     </td>
 
                     {/* Stag% */}
-                    <td style={partialEval ? { ...S.td, ...partialCellStyle } : { ...S.td, color: (s.stagnation_pct || 0) < 30 ? '#e5e7eb' : '#fbbf24' }} title={partialEval ? PARTIAL_TITLE : undefined}>
+                    <td style={metricCell((s.stagnation_pct || 0) < 30 ? '#e5e7eb' : '#fbbf24')} title={metricTitle}>
                       {fmtPct(s.stagnation_pct)}
                     </td>
 

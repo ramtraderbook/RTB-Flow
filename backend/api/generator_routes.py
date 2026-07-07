@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import json
+import math
 import os
 import subprocess
 import sys
@@ -46,6 +47,99 @@ router = APIRouter(prefix="/api/generator", tags=["generator"])
 # still-active and could not be stopped/recognized, hence this is the single
 # source of truth for terminal recognition (imported by tests to prevent drift).
 TERMINAL_RUN_STATUSES = ("completed", "stopped", "error")
+
+# FIX B1: profit_factor / sortino_ratio are intentionally kept as float('inf') in
+# metrics.json / the DB for a zero-loss / zero-downside strategy — that is the BEST
+# case, not missing data. But this HTTP boundary serializes the strategy dict via
+# FastAPI/Pydantic, which converts inf -> null in the JSON. The frontend then reads
+# null and colors the cell RED (worst) and sorts it to the bottom — a best-PF
+# strategy renders as the worst. We replace non-finite profit_factor/sortino values
+# with a documented, large, FINITE sentinel so the JSON is valid, unambiguous and
+# sortable; the frontend maps the sentinel back to "∞" + top-tier green (ResultsTable).
+# This ONLY affects the API->UI path. The metrics.json FILE and the WFO/loader path
+# keep the real inf (they read it in Python via json.load, by design — see B4).
+_INF_METRIC_SENTINEL = 1e12
+_INF_METRIC_KEYS = ("profit_factor", "sortino_ratio", "sortino")
+# Nested blobs (a parsed dict OR a raw JSON string, depending on the endpoint) that
+# may carry the same non-finite metrics: the detail/list endpoints use `fitness_json`,
+# the LLM iterations endpoint uses `fitness_breakdown_json`, the LLM top endpoint uses
+# `metrics`. All are sanitized with the same helper + sentinel.
+_METRIC_BLOB_KEYS = ("fitness_json", "fitness_breakdown_json", "metrics")
+
+
+def _coerce_metric_scalar(value: Any) -> Any:
+    """Map a single value to a JSON-safe, UI-friendly form.
+
+    - bool: passthrough (a bool is an int subclass; must never be coerced).
+    - +inf -> +sentinel, -inf -> -sentinel: best/worst case, kept finite and sortable.
+    - NaN -> None (FIX 6a): a NaN profit_factor/sortino is an upstream COMPUTATION
+      ERROR, not a "-∞ worst" value. Coercing it to None renders as "—"/missing in
+      the UI instead of mislabeling it as the worst possible strategy.
+    - every other value (finite numbers included): unchanged → behavior identical.
+    """
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        try:
+            f = float(value)
+        except (OverflowError, ValueError):
+            return _INF_METRIC_SENTINEL
+        if math.isnan(f):
+            return None
+        if math.isinf(f):
+            return _INF_METRIC_SENTINEL if f > 0 else -_INF_METRIC_SENTINEL
+    return value
+
+
+def _coerce_deep(obj: Any) -> Any:
+    """Recursively coerce every non-finite float within a nested structure (FIX 6b).
+
+    A stray Infinity/NaN in ANY field of a fitness blob would otherwise make the
+    frontend `JSON.parse` throw and silently drop the whole object (including the
+    liquidated flag). Walk dicts/lists and coerce all non-finite floats. Never raises.
+    """
+    if isinstance(obj, dict):
+        return {k: _coerce_deep(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_coerce_deep(v) for v in obj]
+    return _coerce_metric_scalar(obj)
+
+
+def _sanitize_inf_metrics(strategy: dict) -> dict:
+    """Replace non-finite profit_factor/sortino with a finite sentinel for the UI.
+
+    Sanitizes BOTH the top-level metric keys and the same keys nested inside the
+    metric blobs (`fitness_json`, `fitness_breakdown_json`, `metrics`), each of which
+    may be a parsed dict or a raw JSON string depending on the endpoint. Inside a blob
+    the coercion is recursive (FIX 6b) so a stray non-finite anywhere can't break the
+    frontend JSON.parse. Finite values are passed through untouched. Returns a shallow
+    copy; the input dict is NOT mutated. See the module-level FIX B1 note for rationale.
+    """
+    if not isinstance(strategy, dict):
+        return strategy
+
+    out = dict(strategy)
+    for key in _INF_METRIC_KEYS:
+        if key in out:
+            out[key] = _coerce_metric_scalar(out[key])
+
+    for blob_key in _METRIC_BLOB_KEYS:
+        blob = out.get(blob_key)
+        if isinstance(blob, dict):
+            out[blob_key] = _coerce_deep(blob)
+        elif isinstance(blob, str) and blob:
+            try:
+                parsed = json.loads(blob)
+            except (json.JSONDecodeError, ValueError):
+                continue
+            sanitized = _coerce_deep(parsed)
+            if sanitized != parsed:
+                # Re-serialize so the string no longer carries invalid `Infinity`/
+                # `NaN` tokens (frontend JSON.parse would throw). allow_nan=False is
+                # safe now: _coerce_deep removed every non-finite float.
+                out[blob_key] = json.dumps(sanitized, allow_nan=False)
+    return out
+
 
 # ── Singleton references (inyectados desde main.py) ───────────────────────────
 
@@ -1241,6 +1335,11 @@ async def get_run(run_id: str) -> dict:
     run = await storage.get_run_detail(run_id)
     if run is None:
         raise HTTPException(status_code=404, detail=f"Run '{run_id}' no encontrado")
+    # JD-R5 follow-up: the detail payload embeds a strategies list carrying raw
+    # profit_factor / fitness_json (with real inf for a zero-loss strategy). Sanitize
+    # them like the other endpoints so no consumer of this route hits the inf->null bug.
+    if isinstance(run.get("strategies"), list):
+        run["strategies"] = [_sanitize_inf_metrics(s) for s in run["strategies"]]
     return run
 
 
@@ -1263,7 +1362,9 @@ async def get_run_strategies(
     if passed_only:
         strategies = [s for s in strategies if s.get("passes_filters") == 1]
 
-    return strategies
+    # FIX B1: sanitize non-finite profit_factor/sortino to a finite sentinel so the
+    # UI can render/sort them (Pydantic would otherwise null the inf).
+    return [_sanitize_inf_metrics(s) for s in strategies]
 
 
 @router.get("/strategies/{strategy_id}")
@@ -1275,7 +1376,9 @@ async def get_strategy(strategy_id: int) -> dict:
         raise HTTPException(
             status_code=404, detail=f"Estrategia {strategy_id} no encontrada"
         )
-    return strategy
+    # FIX B1: sanitize non-finite profit_factor/sortino to a finite sentinel (see
+    # get_run_strategies) so the detail panel renders "∞" instead of a nulled value.
+    return _sanitize_inf_metrics(strategy)
 
 
 @router.get("/strategies/{strategy_id}/yaml", response_class=PlainTextResponse)
@@ -2092,7 +2195,11 @@ async def llm_run_iterations(
     if detail is None:
         raise HTTPException(status_code=404, detail=f"Run '{run_id}' no encontrado")
 
-    return await storage.get_run_iterations(run_id, only_passed=only_passed)
+    # FIX 1a: sanitize non-finite profit_factor/sortino (top-level + fitness_json /
+    # fitness_breakdown_json blobs) to a finite sentinel so the UI renders "∞" green
+    # instead of null/red — same helper/sentinel as the strategies endpoints.
+    iterations = await storage.get_run_iterations(run_id, only_passed=only_passed)
+    return [_sanitize_inf_metrics(it) for it in iterations]
 
 
 @router.get("/llm/runs/{run_id}/top")
@@ -2107,7 +2214,10 @@ async def llm_run_top(
     if detail is None:
         raise HTTPException(status_code=404, detail=f"Run '{run_id}' no encontrado")
 
-    return await storage.get_top_strategies(run_id, limit=limit)
+    # FIX 1a: sanitize non-finite profit_factor/sortino (top-level + metrics blob) to a
+    # finite sentinel so the UI renders "∞" green — same helper/sentinel as elsewhere.
+    top = await storage.get_top_strategies(run_id, limit=limit)
+    return [_sanitize_inf_metrics(s) for s in top]
 
 
 @router.get("/llm/runs/active")

@@ -52,6 +52,12 @@ _TRADE_FIELDS = (
 
 _EQUITY_FIELDS = ("trade_id", "timestamp", "equity", "peak", "drawdown_pct", "pnl_net")
 
+# Marker on the end-of-data synthetic close row (last open position at end of
+# data). It carries no realized PnL (pnl_net=None) and is excluded from every
+# metric upstream. A defensively-parsed run must SKIP it, not raise — matches the
+# writer (run_backtest_nautilus.py::_save_outputs) and metrics.py.
+_EOD_SYNTHETIC_MARKER = "native_end_of_data_synthetic"
+
 
 def _read_json(path: str, filename: str) -> object:
     if not os.path.isfile(path):
@@ -67,8 +73,21 @@ def _read_json(path: str, filename: str) -> object:
         ) from exc
 
 
-def _parse_trade(raw: dict) -> Trade:
+def _parse_trade(raw: dict) -> Trade | None:
     kwargs = {field: raw.get(field) for field in _TRADE_FIELDS}
+    # FIX A1(b): an older trades.json may still carry the end-of-data synthetic
+    # close row UNFILTERED (writer now excludes it, but historic runs don't).
+    # SKIP it — return None so the caller drops it — instead of raising on its
+    # pnl_net=None. The skip predicate is BOTH conditions: the row carries the EOD
+    # marker AND its pnl_net is None — matching the writer
+    # (run_backtest_nautilus.py::_persistable_trades). metrics.py
+    # (calculate_from_event_ledger) excludes the row from scoring via a broader
+    # (marker OR pnl_net None) predicate; for the real EOD row — which always carries
+    # BOTH — all three agree. This skip does NOT weaken the real guard below: a
+    # genuinely malformed row (pnl_net None WITHOUT the marker) is NOT skipped and
+    # still raises RobustnessInputError.
+    if raw.get("exit_source") == _EOD_SYNTHETIC_MARKER and raw.get("pnl_net") is None:
+        return None
     # GROUP E1 (judgment-day round 3): the tolerant `.get(...)` above used
     # to admit a trade whose `pnl_net` is None/non-numeric or whose
     # `entry_time` is missing/None — that reaches `returns.trade_returns`
@@ -183,7 +202,8 @@ def load_run(
                 "Si este bypass es deliberado, llamar load_run(..., require_fidelity=False)."
             )
 
-    trades = [_parse_trade(raw) for raw in raw_trades]
+    # _parse_trade returns None for a skipped EOD-synthetic row (see FIX A1(b)).
+    trades = [t for t in (_parse_trade(raw) for raw in raw_trades) if t is not None]
     # Orden canonico: (entry_time, id) — requerido por la permutacion Monte
     # Carlo (A3) y los splits PBO (A6) para partir de un baseline determinista
     # sin importar el orden en que quedo escrito el JSON en disco.

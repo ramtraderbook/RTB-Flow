@@ -90,6 +90,11 @@ class FitnessResult:
     trades: list = field(default_factory=list)  # lista de SimulatedTrade.to_dict() para persistencia
     # ── Engine tag ────────────────────────────────────────────────────────────
     result_class: str = "LEGACY"  # "LEGACY" | "SCREENING"; SCREENING = Nautilus-native cache eval
+    # ── Wipeout honesty flag (B4) — FIX B3 threading ──────────────────────────
+    # True if the account was liquidated (equity floored) during the backtest.
+    # Sourced from the Nautilus metrics dict; surfaced in fitness_json so the UI
+    # can flag a wiped-out run distinctly from a merely-bad drawdown. Default False.
+    liquidated: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         """Serializa a dict con floats redondeados a 4 decimales."""
@@ -200,6 +205,9 @@ class FitnessEvaluator:
             filter_failures=[],
             backtest_mode=backtest_mode,
             period_days=period_days,
+            # FIX B3: thread the wipeout flag from the metrics dict (default False
+            # if the engine did not emit it) so it reaches fitness_json → the UI.
+            liquidated=bool(metrics.get("liquidated", False)),
         )
 
         passes, failures = self._check_filters(result)

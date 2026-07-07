@@ -56,6 +56,13 @@ RESULT_COMPAT = "COMPAT"
 # (conservative: unknown freshness never grants VALIDATED).
 _GATE_STALENESS_DAYS = 7
 
+# Marker written on the end-of-data synthetic close row (last open position at
+# end of data). Mirrors metrics.py::calculate_from_event_ledger — kept in sync so
+# the persisted trades.json and the metrics computation exclude the exact same row.
+_EOD_SYNTHETIC_MARKER = "native_end_of_data_synthetic"
+
+logger = logging.getLogger(__name__)
+
 # Insert PROJECT_ROOT first so backend_nautilus from RTB-Flow-v1.0 wins over any
 # backend_nautilus that might exist in the nautilus worktree (CWD = worktree adds
 # '' which resolves to the worktree dir). Insert both explicitly, PROJECT_ROOT first.
@@ -616,6 +623,41 @@ def _make_output_dir(output_arg: Optional[str], strategy_name: str) -> str:
     return out_dir
 
 
+def _persistable_trades(trades: list) -> list:
+    """Return the trades to persist in trades.json.
+
+    Excludes ONLY the end-of-data synthetic close row — i.e. the row that BOTH
+    carries the ``native_end_of_data_synthetic`` marker AND has ``pnl_net`` None.
+    That row has no realized PnL and exists only to represent the last open-at-EOD
+    position in the ledger; it is NOT written to trades.json (its entry fee is still
+    counted in metrics.total_fees, and the open position stays represented via
+    metrics.json::native_open_trades). metrics.py::calculate_from_event_ledger drops
+    it from every trade stat with the exact same predicate.
+
+    A NON-EOD null-pnl row is NOT dropped: it survives into trades.json so the
+    robustness loader's fail-loud guard (loader.py::_parse_trade raises
+    RobustnessInputError on a null/non-finite pnl_net) still fires on a genuinely
+    malformed ledger. Such a row is logged as a warning here so a future
+    malformed-ledger bug is visible at write time.
+    """
+    persisted: list = []
+    for t in trades:
+        pnl = t.get("pnl_net", t.get("realized_pnl"))
+        is_eod_marker = t.get("exit_source") == _EOD_SYNTHETIC_MARKER
+        if is_eod_marker and pnl is None:
+            continue  # the EOD synthetic close — excluded by design
+        if pnl is None:
+            logger.warning(
+                "Persisting a trade with pnl_net=None that is NOT the EOD-synthetic "
+                "close (id=%r, exit_source=%r) — possible malformed ledger; the "
+                "robustness loader will reject this run.",
+                t.get("id"),
+                t.get("exit_source"),
+            )
+        persisted.append(t)
+    return persisted
+
+
 def _save_outputs(
     out_dir: str,
     strategy_name: str,
@@ -632,9 +674,9 @@ def _save_outputs(
 ) -> None:
     """Persist trades.json, metrics.json, equity.json, report.txt."""
 
-    # trades.json
+    persisted_trades = _persistable_trades(trades)
     with open(os.path.join(out_dir, "trades.json"), "w", encoding="utf-8") as f:
-        json.dump(trades, f, indent=2, default=str)
+        json.dump(persisted_trades, f, indent=2, default=str)
 
     # metrics.json — include execution_mode + run metadata for auditability and for
     # downstream --skip-existing fingerprint checks (e.g. scripts/latency_stress_sweep.py)
@@ -647,10 +689,15 @@ def _save_outputs(
     metrics["date_from"] = date_from
     metrics["date_to"] = date_to
     with open(os.path.join(out_dir, "metrics.json"), "w", encoding="utf-8") as f:
-        # inf (profit_factor/sortino with no losses/downside) is intentional and
-        # handled by the Python consumers: json.load parses the `Infinity` token, and
-        # the WFO degenerate-fitness guard (optimizer.py) treats it explicitly. Do NOT
-        # sanitize inf->null — that crashes float() in fold_runner on best-case folds.
+        # B4 (intentional): metrics.json may contain the literal `Infinity` token
+        # (invalid strict JSON) for profit_factor/sortino_ratio when a strategy has
+        # zero losses/zero downside — that is the BEST case, not missing data. This
+        # file's only consumers are Python (WFO/loader via json.load, which accepts
+        # Infinity, and the optimizer.py degenerate-fitness guard, which handles it
+        # explicitly). Do NOT sanitize inf->null here — that re-introduces the WFO
+        # float(None) crash on best-case folds. The API->UI path is a SEPARATE concern
+        # (Pydantic would null inf and the UI would mis-color it) and is sanitized to a
+        # finite sentinel at the HTTP boundary (generator_routes.py, FIX B1), never here.
         json.dump(metrics, f, indent=2, default=str)
 
     # equity.json
