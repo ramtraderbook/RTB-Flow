@@ -332,7 +332,7 @@ En **modo `dockable`** (ver la nota agregada en "Reglas actuales de composición
 
 1. Editar `PANEL_REGISTRY` en `frontend/src/config/panelRegistry.ts`: agregar/quitar entradas respetando el orden canónico deseado (`defaultOrder`).
 2. Si cambian los defaults (`DEFAULT_VISIBLE`), **bumpear `STORAGE_KEY`** (v2 → v3, etc.) para que las preferencias guardadas con la versión anterior se descarten y los nuevos defaults tomen efecto en el próximo load.
-3. Si se agregan tooltips a tablas nuevas, seguir el patrón de `AbsorptionTable.jsx` (componente `InfoTooltip` + objeto de contenido constante exportado).
+3. Si se agregan tooltips a tablas nuevas, seguir el patrón de `AbsorptionTable.tsx` (componente `InfoTooltip` + objeto de contenido constante exportado).
 
 ---
 
@@ -421,7 +421,7 @@ Cuando un panel combine métricas por timeframe con métricas globales, separar 
 - Los pares comparables deben quedar en la misma fila o columna para reducir carga cognitiva: `OB 5%` junto a `OB 10%`, `Net Long` junto a `Net Short`.
 - En resúmenes compactos de orderbook, mostrar solo el ratio cuando el espacio es limitado; usar verde si domina BID (`ratio > 1`) y rojo si domina ASK (`ratio < 1`).
 
-Ejemplo actual: `ORDER FLOW SNAPSHOT` (`frontend/src/components/FootprintLiveTable.jsx`) resume footprint/order flow por TF y contexto global sin mezclar alcances.
+Ejemplo actual: `ORDER FLOW SNAPSHOT` (`frontend/src/components/FootprintLiveTable.tsx`) resume footprint/order flow por TF y contexto global sin mezclar alcances.
 
 ---
 

@@ -2,7 +2,7 @@
 
 **Estado:** Implementado (`backend_nautilus/indicators/technical/`)
 **Actor:** `TechnicalIndicatorsActor`
-**Integración:** `engine_runner.py` Actor #19
+**Integración:** `engine_runner.py` Actor #20
 
 ---
 
@@ -197,7 +197,7 @@ optional_conditions:
 ## Arquitectura
 
 ```
-TechnicalIndicatorsActor (Actor #19 en engine_runner.py)
+TechnicalIndicatorsActor (Actor #20 en engine_runner.py)
 ├── on_start() — subscribe to 5 BarTypes (5m/15m/1h/4h/1D)
 ├── on_bar(bar)
 │   ├── _update_indicators(ind, bar) — feed all 13 Nautilus indicators
@@ -249,5 +249,5 @@ falla/freeze (`test_raising_indicator_surfaces_warning`).
 | `backend_nautilus/indicators/technical/__init__.py` | Init del módulo |
 | `backend_nautilus/indicators/technical/technical_actor.py` | Actor principal (350 LOC) |
 | `backend_nautilus/tests/test_technical_indicators.py` | 13 tests |
-| `backend_nautilus/backtest/engine_runner.py` | Wiring del Actor #19 |
+| `backend_nautilus/backtest/engine_runner.py` | Wiring del Actor #20 |
 | `docs/MODULO_3_3_TECHNICAL_INDICATORS.md` | Este documento |

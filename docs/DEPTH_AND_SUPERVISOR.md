@@ -148,8 +148,8 @@ Script supervisor que mantiene el backend FastAPI, el frontend Vite y el DepthHF
   (kill, restart, flush, recorder), el supervisor verifica que el ocupante del
   puerto 8000 pertenezca a este proyecto mediante `BackendTrust` y el marcador
   `--app-dir <ROOT_DIR>`. Procesos no confiables reciben ERROR log + wait; NUNCA
-  se matan ni se gestionan. Ver `docs/SUPERVISOR_DATA_SAFETY_CONTRACT.md` para la
-  lista completa de invariantes.
+  se matan ni se gestionan. Ver la sección "Invariantes (test-backed)" más abajo en
+  este mismo archivo para la lista completa (I-1..I-11).
 - **Reinicio automático del backend:**
   1. `confirm_stop()`: flush del DepthHF recorder + confirmar detenido (protegido
      por trust gate — solo flushea recorders de backends confiables).
@@ -219,3 +219,110 @@ El supervisor solo mata el proceso LISTENING en puerto 8000, pero en ciertos esc
 2. **En cada `_restart_backend()`** — después del kill por puerto, caza orphans que sobrevivieron.
 
 **Síntoma visible cuando hay orphans no detectados**: la tabla de OB Changes en el frontend muestra patrones imposibles (todo rojo, valores enormes, o filas con qty negativas mayores al qty actual del DOM). Si lo notás, parar y arrancar el supervisor de nuevo limpia la situación.
+
+---
+
+## Invariantes (test-backed) — Supervisor Data Safety Contract
+
+> Fuente de verdad de los invariantes que gobiernan la frontera supervisor/data-pipeline.
+> Cada invariante está respaldado por un test de nivel escenario en
+> `backend/tests/test_supervisor_reliability.py` (consolidado desde el antiguo
+> `SUPERVISOR_DATA_SAFETY_CONTRACT.md`).
+
+### I-1: Propiedad del puerto 8000 (Trust Gate)
+
+El supervisor DEBE tratar el puerto 8000 como propiedad del proyecto. El ocupante se confía solo
+cuando pasa el chequeo boundary-safe del marker `--app-dir <ROOT_DIR>` vía `_get_backend_trust()`.
+Cuando el ocupante NO es confiable: se loguea un ERROR con identidad (PID, razón); el supervisor
+entra en wait state (sin no-op silencioso); todas las acciones de control-plane (restart, stop,
+flush, recorder) se saltan con razón `untrusted_occupant`.
+**Test:** `test_trust_gate_escalation` · **Helper:** `BackendTrust` frozen dataclass
+(`status: free | trusted | untrusted`, `pid`, `reason`).
+
+### I-2: Healthy-True Gate
+
+`_wait_for_backend()` DEBE exigir `healthy: true` en la respuesta de `/health/hot-path`. Un HTTP 200
+pelado o `healthy: false` se trata como no-listo. **Test:** `test_healthy_true_gate`.
+
+### I-3: Restart Debounce (reason-specific)
+
+El supervisor DEBE distinguir busy (carga transitoria ≤ 90s) de dead (irresponsivo más allá del
+ceiling) vía backoff exponencial acotado: `_compute_no_response_backoff()` (base 5s, ceiling 90s);
+por debajo del ceiling → BUSY, sin restart; en el ceiling → DEAD, restart con razón `dead`. Contadores
+separados por modo de falla:
+
+| Contador | Condición | Significado |
+|----------|-----------|-------------|
+| `backend_no_response_count` | Health endpoint retorna `None` | Backend inalcanzable |
+| `hot_path_degraded_count` | Respuesta `healthy: false` | Subsistemas no listos |
+| `recorder_status_timeout_count` | Timeout del endpoint del recorder | Backend ocupado (carga) |
+| `recorder_not_running_count` | Status `running: false` | Recorder crasheó/paró |
+
+**Tests:** `test_cooldown_persistence`, `test_no_response_backoff_constants_exist`,
+`test_compute_backoff_increases`, `test_compute_backoff_capped_at_ceiling`,
+`test_backoff_hits_ceiling_exactly`.
+
+### I-4: Sin interacción control-plane con backend no confiable
+
+El supervisor NO DEBE matar, adoptar, flush, restart ni consultar un ocupante no confiable del puerto
+8000. Cada path de control-plane gatea por `_is_port_8000_trusted()` o `_get_backend_trust()` antes de
+actuar. **Test:** `test_untrusted_action_block`.
+
+### I-5: DepthHF Flush-Before-Kill
+
+Antes de matar el backend, el supervisor DEBE flushear el recorder DepthHF y confirmar que paró
+(`confirm_stop()`). Previene pérdida del buffer en memoria. **Test:** `test_confirm_stop`.
+
+### I-6: DepthHF Orphan Sweep
+
+En el startup del supervisor, los markers stale de writer DepthHF (`.writer_lock`) cuyo PID holder
+está muerto DEBEN removerse, para que un recorder muerto no bloquee una sesión nueva indefinidamente.
+**Test:** `test_orphan_sweep`.
+
+### I-7: DepthHF Single-Writer Safety
+
+`DepthHFRecorder` DEBE forzar acceso single-writer vía marker atómico
+(`os.O_CREAT | os.O_EXCL` en `depth_snapshots/.writer_lock`); un segundo writer concurrente se
+rechaza. Guard TOCTOU: al remover y re-adquirir un marker stale, el código captura `FileExistsError`
+y retorna `False` en vez de crashear. **Tests:** `test_writer_marker_created_on_start`,
+`test_writer_marker_released_on_stop`, `test_start_fails_when_marker_held_by_live_process`.
+
+### I-8: DepthHF Sidecar Visibility
+
+Los Parquet sidecar (`*recovery_*.parquet`) de crash recovery DEBEN reportarse al operador para
+revisión; el sistema NO DEBE auto-mergearlos a los archivos diarios. Se loguean a WARNING en el start
+(path, size, row count) y se exponen en `get_status()` bajo `recovery_sidecars_count`/`recovery_sidecars`.
+**Tests:** `test_recovery_sidecars_in_status`, `test_sidecar_logging_in_start`.
+
+### I-9: Ventanas de día UTC para downloads
+
+Todos los cálculos de day-boundary de klines y OI en `data_downloader.py` DEBEN usar medianoche UTC
+(`_utc_day_bounds()`) sin importar el timezone local del host (produce `datetime` tz-aware con
+`tzinfo=utc` → ms vía `.timestamp()`). **Tests:** `test_utc_day_bounds_*` (5 casos).
+
+### I-10: Validación estructural de Parquet
+
+El data loader DEBE validar la integridad estructural del Parquet (footer/schema legibles) vía
+`_validate_parquet_structural()` antes de tratar un archivo como disponible. Archivos corruptos se
+marcan como faltantes en `check_data_availability()` → re-download. **Tests:** `test_valid_parquet_passes`,
+`test_corrupt_file_fails`, `test_empty_file_fails`, `test_missing_file_fails`.
+
+### I-11: Consistencia de la constante Heartbeat
+
+Tanto `backend_nautilus/api/live_routes.py` como `scripts/trading_supervisor.py` DEBEN importar
+`HEARTBEAT_STALE_S` de una única fuente compartida `backend_nautilus/heartbeat_contract.py`
+(valor `45.0` s). **Tests:** `test_heartbeat_constant_shared_source`,
+`test_trading_supervisor_uses_shared_constant`, `test_heartbeat_constant_is_positive`.
+
+### Fuera de alcance (otros cambios)
+
+Trust gate del puerto frontend 5173 (P2); auto-merge de sidecars al Parquet diario; reescritura amplia
+del supervisor / cambios de arquitectura de Nautilus live; ejecución real-money B5.
+
+### Verificación
+
+```bash
+python -m pytest backend/tests/test_supervisor_reliability.py -v   # todos los contract tests
+python -m pytest backend/tests/test_data_downloader.py -v          # regresión targeted
+python -m pytest backend/tests/test_depth_hf_recorder.py -v
+```

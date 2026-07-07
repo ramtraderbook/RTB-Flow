@@ -45,7 +45,7 @@ Cribado (filter candidates)  →  Replay Nautilus (validate finalist PnL)  →  
 - The **Cribado** PnL/WR is approximate by design (it evaluates at 5m-bar granularity, not tick-by-tick). Any cache-backed result is `SCREENING` — re-run finalists with a fresh **Replay Nautilus** (no cache flags) before claiming edge.
 - **Replay compat** exists only as a deterministic baseline for parity tests; it is not faithful to paper/real fills.
 
-> Nautilus does NOT run Módulo 3.2 (depth). It runs 22 actors: 3.0 General + 3.1 OrderFlow + 3.3 Technical, including Liquidation/Funding/NetPositions. Strategies depending on depth have no depth data here. See `docs/NAUTILUS_STATUS.md`.
+> Nautilus runs a **26-actor canonical plan** (Módulo 3.0 General + 3.1 OrderFlow + 3.3 Technical, including Liquidation/Funding/NetPositions/Changepoint). Módulo 3.2 (depth) IS partially ported: up to 4 SCREENING-only depth actors (DepthSnapshot/Wall/Stacking/Exhaustion) are added when a strategy references their keys. Pulling/Spoofing/Layering/Flipping remain unported (tech debt). See `docs/NAUTILUS_STATUS.md` §4 and `docs/BACKTEST_INDICATOR_TIERS.md`.
 
 ---
 
@@ -88,7 +88,7 @@ Check data availability:
 | `--parity-report` | Off | Adds native-vs-compat diagnostics where available; does not imply parity approval |
 | `--latency-ms N` | `0.0` | Base network latency (ms) on the replay venue (recv→send). `0` = optimistic zero-latency baseline (current behavior). Opt-in only; applies to the fresh replay venue, **never** to the Cribado cache. Try `30`–`80` to gauge how optimistic zero-latency entries are. Recorded in `metrics.json` as `latency_model_ms`. |
 | `--native-bracket-exits` | **On (default)** | **(Option A, now DEFAULT — ADR-0008)** Submit SL/TP1/TP2 as native reduce-only orders to the `SimulatedExchange` so they fill **intrabar in true tick order** (resolving the `same_bar_sl_tp` ambiguity) instead of the 5m bar-close `low→high→close` heuristic. Native OCO/cancel, partial TP1+TP2, condition exits (max_hold/context) and trailing (SL `modify`) all preserved. Kept as an explicit affirm/no-op of the new default. Recorded as `metrics["exit_model"]`. Only affects `nautilus_trade_fill`; **never** the Cribado cache. **Ledger attribution:** when a full-qty **terminal** leg partial-fills across thin slices and a sibling SL then closes the remainder, the ledger SPLITS into two attributed rows (the terminal leg's own `take_profit_1`/`take_profit_2` `is_partial` portion + a `stop_loss` remainder) instead of one merged mislabeled row. This now covers **both** TP1 and TP2 terminal partials (TP2 always closes 100% of the remainder). Money always conserved (per-leg deltas sum to `Position.realized_pnl`); the split only recovers per-reason attribution (win-rate / exit-reason). Condition exits (`max_hold`/`context`) keep their single-row contract. **BACKTEST ONLY** — the LIVE path (paper/testnet/real) is pinned to the legacy bar-close heuristic regardless of this flag or `BacktestConfig.native_bracket_exits`, until the owner explicitly validates native brackets against real paper fills (Default B). |
-| `--legacy-bar-exits` | Off | Escape hatch back to the pre-ADR-0008 default: 5m bar-close `low→high→close` SL/TP heuristic (`bar_close_heuristic`). Use this to reproduce the old baseline behavior. If both `--native-bracket-exits` and `--legacy-bar-exits` are passed, `--legacy-bar-exits` wins (with a warning printed to stderr). |
+| `--legacy-bar-exits` | Off | Escape hatch back to the pre-ADR-0009 default: 5m bar-close `low→high→close` SL/TP heuristic (`bar_close_heuristic`). Use this to reproduce the old baseline behavior. If both `--native-bracket-exits` and `--legacy-bar-exits` are passed, `--legacy-bar-exits` wins (with a warning printed to stderr). |
 | `--maker-fees-pct N` | `0.02` | Maker fee %. Only matters in bracket mode, where a resting TP LIMIT fills MAKER (cheaper) while SL/market fills stay taker — Nautilus charges the actual liquidity side per fill. Consequence: native `total_fees` diverges from the `compat_fixed_slippage` lane **by design** (compat has no maker/taker model), so the full-day compat-vs-native parity test asserts `trade_count` + `win_rate` structurally but treats the `total_fees` divergence as an intended warning, not a failure (`test_native_parity.py`). |
 | `--insert-latency-ms N` | `0.0` | Extra latency on order submissions, on top of `--latency-ms` |
 | `--cancel-latency-ms N` | `0.0` | Extra latency on order cancellations, on top of `--latency-ms` |
@@ -528,7 +528,7 @@ RANGE breakout with a tight 1 % SL) also passed on the same window (14 trades,
 100.2 % retention). Both are 15m-primary theses run with `--legacy-bar-exits` (`bar_close_heuristic`
 exit model, where SL/TP are decided at bar close so latency cannot miss an intrabar
 touch) — the gate does not punish robust strategies. (Historical note: this sweep
-predates ADR-0008; `bar_close_heuristic` was the default at the time, `native_bracket`
+predates ADR-0009; `bar_close_heuristic` was the default at the time, `native_bracket`
 was opt-in via `--native-bracket-exits`. Today it is the reverse — `native_bracket`
 is the backtest default, `bar_close_heuristic` is opt-in via `--legacy-bar-exits`.)
 
@@ -716,7 +716,7 @@ The CLI is backed by three modules:
 
 | Module | Role |
 |---|---|
-| `backend_nautilus/backtest/engine_runner.py` | Shared wireup: builds 18 Actors + YAMLSignalStrategy, runs replay loop |
+| `backend_nautilus/backtest/engine_runner.py` | Shared wireup: builds the 26-actor canonical plan + YAMLSignalStrategy, runs replay loop |
 | `backend_nautilus/backtest/config.py` | BacktestConfig dataclass (fees, leverage, slippage, etc.) |
 | `backend_nautilus/backtest/metrics.py` | BacktestMetrics.calculate() — same as legacy |
 | `backend_nautilus/backtest/simulator.py` | TradeSimulator — tracks positions, PnL, equity curve |

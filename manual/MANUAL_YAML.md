@@ -380,7 +380,8 @@ Si cualquier required falla, no hay señal.
 
 **Optional conditions:** Al menos `min_required` de las `M` condiciones deben cumplirse.
 Son indicadores de soporte que añaden confianza.
-El convergence_score = required_passed + optional_passed se usa para position sizing.
+El **position sizing** NO se basa en `convergence_score` (que es binario), sino en
+`extra_optionals = max(0, opcionales_cumplidas − min_required)` (ver §8).
 
 **Gate de toxicidad (ejemplo — VPIN):** un `required_condition` también sirve como gate
 binario (bloquear entrada). Un valor `None` (indicador aún en warmup) SIEMPRE evalúa a
@@ -808,8 +809,11 @@ El Market Mode se recalcula al cierre de cada vela 4H y se cachea hasta el sigui
 
 ### Convergence Score
 
-El `convergence_score` es el total de condiciones cumplidas (required + optional).
-Se usa para dimensionar la posición — no para filtrar la señal.
+El `convergence_score` es **binario**: vale `1` solo si se cumplen TODAS las required,
+las opcionales llegan a `min_required` y el market mode permite la dirección; si no, `0`
+(`trigger_evaluator.py`: `1 if all_required_met and optional_check_passed and mode_allows else 0`).
+Es un flag de logging, **no** el driver del sizing. Lo que dimensiona la posición es
+`extra_optionals = max(0, opcionales_cumplidas − min_required)` (ver abajo).
 
 ### Position Size basado en convergencia
 
@@ -890,13 +894,13 @@ stop_loss:
 - **Recomendación:** Usar `fixed_pct` en backtest, `below_indicator` solo en live
   donde el depth module está activo.
 
-#### percentage — Alias de fixed_pct
-```yaml
-stop_loss:
-  type: "percentage"
-  value: 0.5
-```
-Funciona igual que fixed_pct.
+> ⚠️ **`type: "percentage"` NO está soportado.** Ningún motor lo maneja
+> (`backend/signals/trigger_evaluator.py` y `backend_nautilus/signals/trigger_evaluator.py`
+> solo reconocen los tipos listados abajo). Si lo usás, `_calculate_stop_loss` cae al
+> `return None` final → **la posición corre SIN stop loss**. Usá `fixed_pct`.
+>
+> **Tipos de `stop_loss.type` válidos:** `fixed_pct` (alias: `pct_from_entry`, `pct`),
+> `below_indicator`, `atr_multiple`. Cualquier otro valor produce SL = `None`.
 
 ---
 
@@ -1060,7 +1064,7 @@ trailing:
   type: "structure"          # Tipo de trailing
   activation_rr: 1.0         # Activar al alcanzar 1.0 × riesgo en ganancia
   use_vpoc: true             # Usar VPOC como nivel de trailing (solo structure)
-  use_swing: true            # Usar swing como nivel de trailing (solo structure)
+  use_swing: true            # NO IMPLEMENTADO — se parsea pero nunca se consume (exit_manager: "swing detection no implementada"); es un no-op
   offset_pct: 0.05           # 0.05% de offset debajo del nivel de estructura
 ```
 
@@ -1202,7 +1206,7 @@ allowed_market_modes:
 # Después del sweep, si hay un burst de agresivos vendedores,
 # el mercado va a continuar bajando. El sweep fue una trampa.
 # ═══════════════════════════════════════════════════════════════
-entry_conditions:
+required_conditions:   # canónico (`entry_conditions` solo se acepta como fallback backward-compat, ver strategy_loader.py)
 
   # ── REQUIRED: Sweep alcista detectado ────────────────────────
   # sweep_direction == "BUY" = barrieron hacia arriba (trampa alcista)
@@ -1278,7 +1282,7 @@ exit_config:
     type: "structure"                   # Usa VPOC/VWAP como niveles
     activation_rr: 1.0                  # Se activa al alcanzar 1R de ganancia
     use_vpoc: true
-    use_swing: true
+    use_swing: true                     # NO IMPLEMENTADO (no-op) — swing detection sin implementar; solo VPOC/VWAP están activos
     offset_pct: 0.05                    # 0.05% de margen bajo el nivel
   tp1_close_pct: 50                     # Cerrar 50% en TP1
   context_invalidation: true            # Salir si Market Mode cambia a no permitido

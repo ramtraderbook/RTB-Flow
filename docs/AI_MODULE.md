@@ -56,8 +56,10 @@ AnalysisPromptBuilder v2    →  system_prompt (jerarquía 1D→4H→1H)
                                + price levels · volume stats · trade stats
          │
          ▼
-ClaudeAnalysisClient        →  claude-sonnet-4-6 · max_tokens=8000
-                               (stop_reason="max_tokens" loguea WARNING si se trunca)
+LLMAnalysisClient           →  vía OpenCode Zen (no Anthropic SDK directo)
+   (alias: ClaudeAnalysisClient)  modelo seleccionable (default claude-sonnet-4-6) + temperatura
+                               max_tokens=12000
+                               (finish_reason="max_tokens" loguea WARNING si se trunca)
          │
          ▼
 AnalysisResponseParser v2   →  secciones (step1..step5, summary)
@@ -71,8 +73,8 @@ AIAnalysisModule             →  _last_analysis (caché del más reciente)
                                  • get_analysis_history() → lista slim (sin snapshot/dom)
                                  • get_full_history_item(index) → análisis completo
          │
-         ├─→  POST /api/analysis/generate      →  AIAnalysisPanel.jsx
-         ├─→  GET  /api/analysis/last          →  AIAnalysisPanel.jsx (restaurar último)
+         ├─→  POST /api/analysis/generate      →  AIAnalysisPanel.tsx
+         ├─→  GET  /api/analysis/last          →  AIAnalysisPanel.tsx (restaurar último)
          ├─→  GET  /api/analysis/history       →  HistoryPanel (listado slim, máx 10)
          └─→  GET  /api/analysis/history/{i}   →  HistoryPanel (análisis completo por índice)
 ```
@@ -83,12 +85,31 @@ AIAnalysisModule             →  _last_analysis (caché del más reciente)
 
 | Método | Ruta | Descripción |
 |--------|------|-------------|
-| POST | `/api/analysis/generate` | Genera análisis completo (25-45s). Body: `{"user_context": ""}` |
-| GET | `/api/analysis/last` | Último análisis en caché (sin llamar a Claude) |
+| GET | `/api/analysis/models` | Catálogo de modelos disponibles + default (`{default, models[]}`) |
+| POST | `/api/analysis/generate` | Genera análisis completo (25-60s). Body opcional: `{"user_context", "model_id", "temperature"}` |
+| GET | `/api/analysis/last` | Último análisis en caché (sin llamar al LLM) |
 | GET | `/api/analysis/status` | `{in_progress, has_previous, generated_at}` |
 | GET | `/api/analysis/history` | Listado de los últimos 10 análisis (sin snapshot/dom) |
 | GET | `/api/analysis/history/{index}` | Análisis completo por índice (0 = más reciente, incluye snapshot) |
+| POST | `/api/analysis/reset` | Resetea el flag `in_progress` si un análisis quedó trabado |
 | GET | `/api/analysis/snapshot` | Snapshot de datos + DOM + confidence_metadata (debug) |
+
+---
+
+## Modelos disponibles (selector)
+
+El módulo expone un catálogo de **5 modelos de frontera** vía OpenCode Zen
+(`AI_ANALYSIS_MODELS` en `backend/ai_analysis/claude_client.py`). La UI permite elegir modelo y
+temperatura; si no se pasa temperatura, se usa la `temp_recommended` del modelo. El default sale de
+`settings.ai_analysis_default_model` (fallback `claude-sonnet-4-6`).
+
+| Modelo | Familia | temp_recomendada | Nota |
+|--------|---------|------------------|------|
+| `claude-sonnet-4-6` | claude | 0.5 | Default del módulo — balance calidad/costo |
+| `claude-haiku-4-5` | claude | 0.5 | Rápido y económico |
+| `gemini-3.1-pro` | gemini | 0.5 | Ventana de 1M tokens |
+| `gemini-3-flash` | gemini | 0.6 | Muy económico, calidad media |
+| `gpt-5.4-mini` | gpt | 0.6 | Económico y rápido |
 
 ---
 
@@ -341,10 +362,11 @@ Ramiro verifica directamente en el panel CVD
 
 ## Decisiones técnicas
 
-- `ANTHROPIC_API_KEY` en `.env` — el módulo falla silenciosamente si no está; el backend sigue funcionando
+- `AI_ANALYSIS_ZEN_API_KEY` en `.env` (dedicada al módulo AI, **separada** de la del LLM Generator) — si falta, `LLMAnalysisClient.__init__` **lanza `ValueError`** (no falla silenciosamente); el cliente enruta vía OpenCode Zen (`OpenCodeZenProvider`), no por el SDK de Anthropic directo
+- La clase es `LLMAnalysisClient`; se mantiene el alias `ClaudeAnalysisClient` para no romper imports existentes
 - Sin streaming — respuesta completa simplifica el parser
-- `MAX_TOKENS = 8000` — análisis completo consume ~5.000-7.000 tokens output; con 4096 Claude truncaba la respuesta antes de completar tweets y resumen ejecutivo
-- Si `stop_reason == "max_tokens"` → log WARNING para detectar truncamiento temprano
+- `MAX_TOKENS = 12000` — el bloque `<razonamiento>` previo consume output tokens antes de los PASOS 1-5 + RESUMEN; con 8000 el razonamiento truncaba tweets y resumen
+- Si `finish_reason == "max_tokens"` → log WARNING para detectar truncamiento temprano
 - `_analysis_in_progress: bool` → HTTP 409 si se llama mientras ya está procesando
 - `system_uptime_hours` calibra la confianza de Claude: `< 2h` → advertencia explícita en prompt
 - `data_gaps[]` lista indicadores con valor `None` — usa `g.get("data_gaps") or []` para manejar `None` explícito
@@ -383,6 +405,6 @@ Los indicadores de spoofing, layering, pulling, stacking, flipping, exhaustion, 
 
 ## Navegación frontend
 
-- Tab **AI** (color `#f59e0b` amber) en `Header.jsx`
-- Ruta `/analysis` → `AnalysisPage.jsx` → `AIAnalysisPanel.jsx`
+- Tab **AI** (color `#f59e0b` amber) en `Header.tsx`
+- Ruta `/analysis` → `AnalysisPage.tsx` → `AIAnalysisPanel.tsx`
 - Sección **Evidencia Trazable**: chips clicables agrupados por sección con badge de verificabilidad y navegación directa al panel del dashboard

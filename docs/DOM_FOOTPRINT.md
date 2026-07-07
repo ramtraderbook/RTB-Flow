@@ -37,7 +37,7 @@ class DOMProcessor:
 
 ### Frontend
 
-**Archivo:** `frontend/src/components/DomTable.jsx`
+**Archivo:** `frontend/src/components/DomTable.tsx`
 
 **Columnas (7 total):**
 
@@ -65,17 +65,19 @@ const intensity = Math.min(value / maxValue, 1) * 0.3
 
 ## Layout del Dashboard
 
-**Archivo:** `frontend/src/pages/TradingPage.jsx`
+**Archivo:** `frontend/src/pages/TradingPage.tsx`
 
-```css
-grid-template-columns: 300px minmax(380px, 440px) 1fr;
-```
+El dashboard usa un layout de **5 columnas** (ver `docs/FRONTEND_STYLE_GUIDE.md` §10.5). El DOM Footprint (`DomTable`) vive en la columna 2.
 
-| Columna | Componente | Ancho |
-|---------|------------|-------|
-| 1 | AggressiveOrders | 300px fijo |
-| 2 | DomTable | 380-440px (flexible) |
-| 3 | Indicadores | Resto del espacio |
+| Columna | Componente | Ancho aprox. |
+|---------|------------|--------------|
+| 1 | AggressiveOrders (Órdenes Agresivas) | 300px fijo |
+| 2 | DomTable + OB Depth | 380-440px |
+| 3 | Live Footprint | 320-420px |
+| 4 | Histórico de Señales + Volume Analysis + Trade Activity | 480-540px |
+| 5 | Indicadores | flex (resto del espacio) |
+
+En **modo dockable** (Fase 2.1) el usuario puede arrastrar, reordenar y redimensionar cualquier panel entre las 5 columnas; los anchos/orden de arriba son el DEFAULT (modo `fixed`), no una restricción fija.
 
 ## Agrupación de Precios
 
@@ -85,7 +87,7 @@ El frontend permite re-agrupar los niveles del DOM:
 - **Frontend:** Puede re-agrupar a $10, $25, $50, $100, $250, $500, $1K
 - **Default:** $10 (coincide con backend para máxima precisión)
 
-La función `groupRawLevels()` en `DomTable.jsx` maneja el re-agrupamiento:
+La función `groupRawLevels()` en `DomTable.tsx` maneja el re-agrupamiento:
 
 ```javascript
 function groupRawLevels(rawBids, rawAsks, footprint, groupSize, currentPrice) {
@@ -112,7 +114,7 @@ function groupRawLevels(rawBids, rawAsks, footprint, groupSize, currentPrice) {
 
 ## Threshold de Órdenes Agresivas
 
-**Archivo:** `frontend/src/components/AggressiveOrders.jsx`
+**Archivo:** `frontend/src/components/AggressiveOrders.tsx`
 
 Opciones de filtrado disponibles:
 - `≥0.001` BTC — Muestra prácticamente todo
@@ -172,7 +174,7 @@ logger.debug("DOM broadcast: footprint entries=%d, fp_buys=%.4f, fp_sells=%.4f")
 
 **Problema:** Columnas BUYS/SELLS/DELTA aparecen vacías
 **Causa:** El frontend agrupaba en $50 mientras el backend usa $10
-**Solución:** Cambiar `DEFAULT_GROUP = 10` en `DomTable.jsx`
+**Solución:** Cambiar `DEFAULT_GROUP = 10` en `DomTable.tsx`
 
 **Problema:** VOL cortado o no se leen los números
 **Causa:** Ancho de columna insuficiente
@@ -180,13 +182,13 @@ logger.debug("DOM broadcast: footprint entries=%d, fp_buys=%.4f, fp_sells=%.4f")
 
 **Problema:** Órdenes Agresivas no caben en pantalla
 **Causa:** Ancho de 260px insuficiente para la columna TIPO
-**Solución:** Aumentar a 300px en `TradingPage.jsx`
+**Solución:** Aumentar a 300px en `TradingPage.tsx`
 
 ## Archivos Relacionados
 
 - `backend/engine/dom.py` — Acumulación de footprint
 - `backend/main.py` — Integración con WebSocket server
-- `frontend/src/components/DomTable.jsx` — Componente DOM
-- `frontend/src/components/AggressiveOrders.jsx` — Tabla de órdenes
-- `frontend/src/pages/TradingPage.jsx` — Layout del dashboard
-- `frontend/src/hooks/useWebSocket.js` — Manejo de mensajes WS
+- `frontend/src/components/DomTable.tsx` — Componente DOM
+- `frontend/src/components/AggressiveOrders.tsx` — Tabla de órdenes
+- `frontend/src/pages/TradingPage.tsx` — Layout del dashboard
+- `frontend/src/hooks/useWebSocket.ts` — Manejo de mensajes WS

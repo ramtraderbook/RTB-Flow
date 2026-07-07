@@ -2383,7 +2383,7 @@ whale_buy_pct = _percentile_rank(
 
 | Indicador | Tipo | Descripción |
 |-----------|------|-------------|
-| `aggressive_whale_buy_count` | int | Total whale buys en los últimos 500 trades |
+| `aggressive_whale_buy_count` | int | Total whale buys sobre hasta 5000 órdenes por lado (deque `maxlen=5000`) |
 | `aggressive_whale_sell_count` | int | Total whale sells |
 | `aggressive_whale_buy_volume` | float | Volumen total whale buy (BTC) |
 | `aggressive_whale_sell_volume` | float | Volumen total whale sell (BTC) |
@@ -3843,6 +3843,8 @@ Esto indica actividad ejecutada de ambos lados en el extremo; no afirma nada sob
 
 El **DepthModule** analiza el orderbook pasivo, respondiendo: **¿Dónde está el dinero grande pasivo?** Es el módulo más directamente relacionado con la detección de paredes de liquidez, spoofing, y acumulación institucional.
 
+> **Estado de portado a Nautilus (canónico) — leer antes de asumir cobertura:** el Módulo 3.2 está **PARCIALMENTE portado**. Existen como actores SCREENING-tier en `backend_nautilus/indicators/depth/`: **DOM** (`depth_actor.py`), **Walls** (`wall_actor.py`), **Stacking** (`stacking_actor.py`) y **Exhaustion** (`exhaustion_actor.py`) — Exhaustion ya está portado (no "en desarrollo"). **NO están portados** (siguen legacy-only, deuda técnica): **Spoofing, Pulling, Layering, LTHT, PassiveAbsorption, PayMovement, WallPersistence, Flipping**. Las descripciones de esta sección son de la implementación legacy (`backend/indicators/depth/`); para lo que sí corre en backtest/live Nautilus ver `docs/BACKTEST_INDICATOR_TIERS.md`.
+
 ```
 DepthModule (3.2)
 ├── BookTracker (CORE - listener pattern para snapshots)
@@ -4251,13 +4253,13 @@ Trade executado @ $70,500 → Luego stacking en $70,490, $70,480...
 
 #### SAT ON BID/OFFER
 
-**Sat on Bid** es stacking concentrado muy cerca del precio actual (<$100):
+**Sat on Bid** es stacking concentrado muy cerca del precio actual (≤$50; `abs(price − current) <= 50` en `stacking.py`, `SAT_ON_RANGE = 50.0` en `stacking_actor.py`):
 
 ```
-Sat on Bid: Stacking bid con zona cerca del precio (<$100)
+Sat on Bid: Stacking bid con zona cerca del precio (≤$50)
 → Comprador institucional grande protegiendo su posición larga
 
-Sat on Offer: Stacking ask con zona cerca del precio (<$100)
+Sat on Offer: Stacking ask con zona cerca del precio (≤$50)
 → Vendedor institucional grande protegiendo su posición corta
 ```
 
@@ -4270,7 +4272,7 @@ Sat on Offer: Stacking ask con zona cerca del precio (<$100)
 | `stacking_dominant` | "BID"/"ASK"/"NEUTRAL" |
 | `stacking_near_price` | Booleano: stacking <$200 del precio |
 | `stacking_direction_signal` | "BULLISH" (bid stacking) / "BEARISH" (ask stacking) |
-| `refreshing_active` | Booleano: refreshing detectado |
+| `refreshing_active` | Booleano: refreshing detectado — **LEGACY-only**. El actor canónico (`stacking_actor.py`) NO emite las keys `refreshing_*` (quedan `None` en backtest: requieren correlación EXECUTION/REMOVED_LEVEL contra el stream crudo de trades, aún no portada) |
 | `sat_on_bid` | Booleano: sat on bid activo |
 | `sat_on_offer` | Booleano: sat on offer activo |
 
@@ -4611,15 +4613,17 @@ ABSORPTION_WINDOW = 30s  # Ventana de observación
 
 #### SAT ON BID/OFFER
 
-**Sat on Bid** es absorción pasiva concentrada muy cerca del precio (<$100). Es una de las señales más fuertes de acumulación institucional.
+**Sat on Bid** es absorción pasiva sostenida en el bid. Es una de las señales más fuertes de acumulación institucional.
+
+> **Nota (verificado en `absorption_passive.py`):** a diferencia del *sat on* del **StackingDetector** (que sí usa un umbral de distancia ≤$50 del precio), el *sat on* de **PassiveAbsorption** NO aplica un gate de distancia en $. Los flags `sat_on_bid`/`sat_on_offer` se activan cuando existe **al menos un nivel absorbiendo** (`is_absorbing()`) del lado correspondiente dentro de `ABSORPTION_WINDOW` (30s); no hay comparación `<$100`.
 
 #### Indicadores que Produce
 
 | Indicador | Descripción |
 |-----------|-------------|
 | `passive_absorption_active` | Booleano: absorción pasiva activa |
-| `sat_on_bid` | Booleano: sat on bid (<$100 del precio) |
-| `sat_on_offer` | Booleano: sat on offer (<$100 del precio) |
+| `sat_on_bid` | Booleano: existe ≥1 nivel bid absorbiendo (sin gate de distancia en $) |
+| `sat_on_offer` | Booleano: existe ≥1 nivel ask absorbiendo (sin gate de distancia en $) |
 | `sat_on_bid_price` | Precio del nivel sat on bid |
 | `sat_on_offer_price` | Precio del nivel sat on offer |
 | `passive_absorption_volume_bid` | Volumen absorbido en bids |
@@ -4824,9 +4828,11 @@ Wall detectado (3.2):
 
 El stream `depth@100ms` tiene ~100ms de latencia inherente. En markets muy rápidos, esto puede significar que los walls "desaparecieron" en el momento que el snapshot llega.
 
-**WARNING 2: Depth Module solo disponible en modo `full`**
+**WARNING 2: Depth Module en el motor Legacy solo disponible en modo `full`**
 
-Los indicadores de profundidad (walls, spoofing, stacking, sat_on_bid, etc.) **NO están disponibles** en backtest modo `fast` o `precise`. Solo están disponibles cuando hay datos de `depth_snapshots` (DepthHFRecorder).
+En el **motor Legacy** (`backend/`), los indicadores de profundidad (walls, spoofing, stacking, sat_on_bid, etc.) **NO están disponibles** en backtest modo `fast` o `precise`. Solo están disponibles cuando hay datos de `depth_snapshots` (DepthHFRecorder).
+
+En el **motor Nautilus** (canónico) la situación es distinta: DOM/Walls/Stacking/Exhaustion SÍ corren como actores SCREENING-tier (`backend_nautilus/indicators/depth/`); Spoofing/Pulling/Layering/LTHT/PassiveAbsorption/PayMovement/WallPersistence/Flipping siguen sin portar. Ver la nota de portado al inicio de §4 y `docs/BACKTEST_INDICATOR_TIERS.md`.
 
 **WARNING 3: OI Tracker tiene delay de 60s**
 
@@ -4957,12 +4963,13 @@ Los tres módulos de indicadores representan un sistema robusto y comprehensivo 
 |------------|--------|---------------|
 | GeneralModule 3.0 | ✅ Estável | Alta |
 | OrderFlowModule 3.1 | ✅ Estável | Alta |
-| DepthModule 3.2 | ✅ Estável | Media (solo en full) |
+| DepthModule 3.2 | ✅ Estável (Legacy: solo en `full`) | Media |
 | BookTracker | ✅ Estável | Alta |
 | Absorption, Sweep, Trapped | ✅ Estável | Alta |
 | Wall, Spoofing, Stacking | ✅ Estável | Media |
 | LTHT, Layering | ✅ Estável | Media |
-| Exhaustion, Flipping | ⚠️ En desarrollo | Baja (pocos users) |
+| Exhaustion | ✅ Estável (portado a Nautilus, SCREENING-tier) | Media |
+| Flipping | ⚠️ En desarrollo (legacy-only, sin portar) | Baja (pocos users) |
 
 ### 10.3 Recomendación Final
 

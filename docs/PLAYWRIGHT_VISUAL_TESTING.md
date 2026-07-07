@@ -7,7 +7,7 @@ Smoke test visual end-to-end del frontend (páginas `/`, `/nautilus`, `/nautilus
 > **Trust gate**: The `--app-dir <ROOT_DIR>` flag is REQUIRED for the supervisor
 > trust model (`scripts/supervisor.py`). Without it, the backend cannot be
 > identified as project-owned and the supervisor will refuse to manage it.
-> See `docs/SUPERVISOR_DATA_SAFETY_CONTRACT.md` for the full trust gate invariant.
+> See `docs/DEPTH_AND_SUPERVISOR.md` ("Invariantes (test-backed)" section) for the full trust gate invariant.
 
 ### Opción A — Playwright Python (uso directo desde scripts)
 Ya instalado en `.venv-nautilus`:

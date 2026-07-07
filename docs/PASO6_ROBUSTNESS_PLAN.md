@@ -1,7 +1,18 @@
 # Paso 6 — Análisis de Sensibilidad, Robustez y Walk-Forward
 
-> **Estado:** PLANIFICADO (sin implementar). Documento de handoff para que cualquier agente/sesión
-> ejecute el Paso 6 sin perder contexto. Fuente de verdad del plan. NO es código todavía.
+> **Estado (backend):** IMPLEMENTADO y MERGEADO a master. Familia A (post-procesadores puros),
+> Familia B (WFO + Optuna) y Fase C (escenarios de estrés) están completas en
+> `backend_nautilus/analysis/`.
+>
+> **Estado (frontend) — HONESTO:** solo **Familia A** tiene UI. Existen 4 componentes en
+> `frontend/src/components/robustness/`: `RobustnessPanel`, `VerdictBadge`, `MonteCarloFanChart`
+> y `OverfitStatsCard`. Los componentes `WfoFoldsTable`, `SensitivityHeatmap` y
+> `ScenarioStressTable` **NO existen** — la UI de WFO/escenarios está **pendiente**. También está
+> pendiente la integración 6C del `promotion_gate` en el ladder de promoción (Step 1 → paper).
+>
+> Este documento se conserva como el plan/handoff original y fuente de verdad del diseño; las
+> secciones que abajo hablan en futuro ("se construye", "pendiente", "NO está instalado") describen
+> el estado ANTES del merge — el backend ya las resolvió (la UI WFO/escenarios + gate 6C, no).
 >
 > **Regla madre del proyecto:** FIDELITY backtest ↔ live/paper/real es INVIOLABLE
 > (ver `CLAUDE.md` § Fidelity). Todo lo de este documento la respeta o marca explícitamente
@@ -72,8 +83,8 @@ Leen `trades.json` / `equity.json` de un backtest ya corrido. **Riesgo de fideli
 ### Familia B — exige replays Nautilus frescos (ÚNICO riesgo real: costo)
 No se puede usar Cribado (PnL prohibido). Cada fold / trial / escenario = un Replay Nautilus
 tick-by-tick fiel. **El costo explota:** WFO 6 folds × 30 trials Optuna = 180 replays fieles por
-estrategia. **Optuna NO está instalado** en ningún venv (verificado) → hay que instalarlo en
-`.venv-nautilus`.
+estrategia. **[IMPLEMENTADO]** Optuna ya está instalado en `.venv-nautilus` y la Familia B (WFO +
+optimizer TPE) está mergeada a master.
 
 | Técnica | Fuente |
 |---|---|
@@ -87,7 +98,8 @@ estrategia. **Optuna NO está instalado** en ningún venv (verificado) → hay q
 probaron). Por lo tanto la estadística de overfitting está **ACOPLADA al optimizador**: no hay
 DSR honesto de una estrategia de param fijo sin declarar cuántas variantes se tantearon. →
 Familia A da valor sola con MC/bootstrap/what-if, pero **DSR/PBO completos cierran recién cuando
-existe la Familia B**.
+existe la Familia B** — que ya está implementada y mergeada, así que el N de trials del optimizador
+alimenta el DSR/PBO honesto.
 
 ---
 
@@ -129,8 +141,11 @@ checkbox más — es una decisión explícita con tensión de fidelidad.
 ```
 backend_nautilus/analysis/            ← módulo NUEVO, NO toca el motor
 ├── __init__.py
-├── contracts.py       # dataclasses → JSON: RobustnessReport, FoldResult,
-│                      #   ScenarioResult, MonteCarloResult, StatResult, Verdict
+├── contracts.py       # dataclasses → JSON. Real (verificado): analysis/contracts.py
+│                      #   define RobustnessReport (Familia A) + MonteCarloBlock
+│                      #   (NO "MonteCarloResult") + BootstrapBlock + OverfitStats +
+│                      #   WhatIfBlock. FoldResult vive en wfo/contracts.py y
+│                      #   ScenarioResult en scenarios/contracts.py (módulos separados).
 ├── stats/             # FAMILIA A — post-procesadores puros (scipy/numpy)
 │   ├── __init__.py
 │   ├── dsr.py         # Deflated Sharpe Ratio
@@ -193,6 +208,13 @@ en `backend/main.py`): `POST /api/robustness/run` (lanza el análisis), `GET
 
 ## 8. Contrato del report JSON (artifact-first, estilo kiploks)
 
+> **Corrección (implementación real):** NO existe un único `report.json` unificado como el de
+> abajo. `RobustnessReport` (`analysis/contracts.py`, `schema_version: "familia_a/4"`) es
+> **solo Familia A** — contiene `bootstrap` + `montecarlo` + `overfit_stats` + `whatif`, sin
+> bloques `wfo` ni `scenarios`. El WFO y los escenarios de estrés emiten **reports separados**
+> (contratos en `wfo/contracts.py` y `scenarios/contracts.py`). El JSON de abajo es el diseño
+> aspiracional original, no el artefacto emitido hoy.
+
 ```json
 {
   "run_id": "...",
@@ -229,13 +251,14 @@ generados con el motor actual sí lo llevan automáticamente.
 
 ## 9. Plan de implementación por fases (con criterios medibles)
 
-### Fase 6A — Spike Familia A (RECOMENDADO arrancar acá)
+### Fase 6A — Spike Familia A ✅ IMPLEMENTADO (mergeado a master)
 Riesgo fidelidad cero, deps ya instaladas, sobre artefactos que ya existen hoy.
 1. `contracts.py` (dataclasses del report).
 2. `stats/montecarlo.py` + `stats/bootstrap.py` + `stats/whatif.py` sobre `trades.json`/`equity.json`.
 3. `stats/dsr.py` + `stats/pbo.py` (portar de DaruFinance; `n_trials` parametrizable).
 4. `runner.py` que consuma un `out_dir` existente y emita `report.json` (parcial: sin WFO).
 5. UI mínima: `RobustnessPanel` + `MonteCarloFanChart` + `OverfitStatsCard` + `VerdictBadge`.
+   **(Estos 4 componentes SÍ existen — es toda la UI de robustez que hay hoy.)**
 6. Tests: `test_analysis_stats.py` (determinismo MC con seed fijo, CIs bootstrap, DSR/PBO contra
    valores conocidos).
 
@@ -243,24 +266,25 @@ Riesgo fidelidad cero, deps ya instaladas, sobre artefactos que ya existen hoy.
 un `report.json` válido con bloques `montecarlo` + `overfit_stats` + `whatif`, y la UI lo renderiza
 con veredicto preliminar. Tests verdes. Cero replays nuevos.
 
-### Fase 6B — WFO + Optuna (SDD formal recomendado; costo alto)
+### Fase 6B — WFO + Optuna ✅ BACKEND IMPLEMENTADO (mergeado a master; Optuna instalado en `.venv-nautilus`) · ⛔ UI PENDIENTE
 1. `pip install optuna` en `.venv-nautilus`; documentar en requirements.
 2. `wfo/purged_folds.py` (purge + embargo), `wfo/optimizer.py` (Optuna TPE, search space desde
    YAML), `wfo/report.py` (WFVReport).
 3. `scripts/run_wfo_nautilus.py` que orqueste replays frescos por fold/trial.
 4. Resolver el asterisco del MCPT (§ 5) como decisión de design explícita.
-5. UI: `WfoFoldsTable` + `SensitivityHeatmap`.
+5. UI: `WfoFoldsTable` + `SensitivityHeatmap`. **⛔ NO IMPLEMENTADO — estos componentes no existen.**
 6. Tests de determinismo de folds (mismo split → mismos boundaries) + fidelidad (WFO usa
    `nautilus_trade_fill`, nunca Cribado para PnL).
 
-**Criterio de aceptación 6B:** `run_wfo_nautilus.py --strategy X` produce un `report.json` con
-bloque `wfo` completo (folds + veredicto + candidate_params) usando replays fieles, y la UI lo
-renderiza. Presupuesto de cómputo documentado (folds × trials × tiempo/replay).
+**Criterio de aceptación 6B:** `run_wfo_nautilus.py --strategy X` produce un report con
+bloque `wfo` completo (folds + veredicto + candidate_params) usando replays fieles. **Backend OK;
+el "y la UI lo renderiza" queda PENDIENTE** — no hay componente de folds/heatmap.
+Presupuesto de cómputo documentado (folds × trials × tiempo/replay).
 
-### Fase 6C — Scenarios / stress + integración ladder
-1. `scenarios/runner.py` (rerun con multipliers fee/slip/vol/entry-drift).
-2. Integrar `promotion_gate` en el ladder entre Step 1 y paper.
-3. UI: `ScenarioStressTable`.
+### Fase 6C — Scenarios / stress + integración ladder (⛔ UI + gate PENDIENTES)
+1. `scenarios/runner.py` (rerun con multipliers fee/slip/vol/entry-drift). ✅ backend.
+2. Integrar `promotion_gate` en el ladder entre Step 1 y paper. **⛔ PENDIENTE.**
+3. UI: `ScenarioStressTable`. **⛔ NO IMPLEMENTADO — el componente no existe.**
 
 ---
 

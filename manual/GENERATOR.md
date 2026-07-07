@@ -46,6 +46,16 @@ contra datos históricos.
 
 ## 2. Generator vs SignalEngine: ¿Cuál es la diferencia?
 
+> **⚠️ ESTADO ACTUAL (motor de backtest):** El backtester **in-process con SignalEngine** que
+> describe esta sección está **RETIRADO** para runs nuevos. Hoy los modos **AUTO** y **MANUAL**
+> despachan a un **subprocess worker de Nautilus** en modo **Cribado (SCREENING)** — el ruteo
+> vive en `backend/api/generator_routes.py` (capa de rutas), con `use_nautilus=True` por default.
+> El `SignalEngine` legacy solo corre como fallback explícito (`use_nautilus=False`). Además del
+> combinator, existe un **camino LLM Designer** completo con 4 arquetipos semánticos
+> (ver `docs/LLM_GENERATOR.md`). La descripción conceptual "Generator diseña, SignalEngine ejecuta"
+> sigue siendo válida como modelo mental, pero el evaluador interno concreto ya es Nautilus Cribado,
+> no el SignalEngine in-process.
+
 Es importante entender que existen **dos motores diferentes** con propósitos distintos:
 
 ### 2.1 SignalEngine — El ejecutor
@@ -146,9 +156,14 @@ Durante la **fase de generación**, el Generator **usa** el SignalEngine como un
 
 ## 3. Algoritmo del Generador (Modo AUTO)
 
-El generador **NO usa algoritmos genéticos ni machine learning**. Es un sistema
-**combinatorio puro** que explora exhaustivamente (o muestrea aleatoriamente) el
-espacio de combinaciones posibles.
+El **modo AUTO (combinator)** que describe esta sección **NO usa algoritmos genéticos ni
+machine learning**: es un sistema **combinatorio puro** que explora exhaustivamente (o muestrea
+aleatoriamente) el espacio de combinaciones posibles.
+
+> **Nota:** esto aplica al combinator AUTO. El **LLM Designer** (tercer modo del generador,
+> ver `docs/LLM_GENERATOR.md`) SÍ usa un LLM que diseña estrategias guiado por arquetipos
+> semánticos y feedback iterativo — no es combinatorio puro. Y en ambos casos el backtest
+> concreto lo corre el motor Nautilus (Cribado), no el SignalEngine in-process (ver §2).
 
 ### 3.1 Filosofía combinatoria
 
@@ -332,10 +347,13 @@ class CombinatorConfig:
     
     # ── Position Sizing ──────────────────────────────────────────────────────
     sizing_mode: str = "convergence"  # convergence | fixed_usd
-    base_pct: float = 1.0
-    per_extra_optional: float = 0.25
-    max_pct: float = 2.5
+    base_pct: float = 5.0
+    per_extra_optional: float = 2.0
+    max_pct: float = 10.0             # base 5 + 3 extras × 2, cappado a 10
     fixed_usd_amount: float = 100.0
+    # NOTA: estos son los defaults del dataclass (backend/generator/models.py).
+    # El body Pydantic de la API REST (/api/generator/run) usa OTROS defaults
+    # más conservadores: base_pct=1.0, per_extra_optional=0.25, max_pct=2.5.
     
     # ── Control ───────────────────────────────────────────────────────────────
     max_strategies: int = 50
@@ -363,7 +381,7 @@ class GeneratorConfig:
     # ── Filtros de fitness ──────────────────────────────────────────────────
     min_profit_factor: float = 1.0
     max_drawdown_pct: float = 15.0
-    min_trades: int = 30
+    min_trades: int = 10
     min_win_rate: float = 40.0
     max_consecutive_losses: int = 15
     min_avg_trade_pnl: float = 0.0
@@ -388,7 +406,7 @@ aplica filtros para decidir si la estrategia "pasa" o "falla".
 | **Profit Factor** | Gross Profit / Gross Loss | > 1.0 (mínimo), > 1.2 (bueno) |
 | **Max Drawdown** | Pérdida máxima desde peak | < 15% (conservador), < 25% (agresivo) |
 | **Win Rate** | % de trades ganadores | > 40% (mínimo), > 50% (bueno) |
-| **Total Trades** | Número de operaciones | > 30 (muestra estadísticamente válida) |
+| **Total Trades** | Número de operaciones | ≥ 10 (default del filtro; 30+ es más robusto) |
 | **Consecutive Losses** | Máxima racha de pérdidas | < 15 |
 | **Avg Trade PnL** | PnL promedio por trade | > $0 (breakeven mínimo) |
 | **Stagnation** | % del período sin nuevo high | < 30% |
@@ -396,37 +414,53 @@ aplica filtros para decidir si la estrategia "pasa" o "falla".
 ### 6.2 Cálculo de fitness score
 
 Aunque los filtros son binarios (pasa/no pasa), se calcula un **fitness score** numérico
-para ordenar estrategias:
+en `[0.0, 1.0]` para ordenar estrategias (`FitnessEvaluator._calc_fitness_score`,
+`backend/generator/fitness.py`):
 
 ```python
+rdr_score  = min(max(ret_dd_ratio, 0.0), 10.0) / 10.0   # Return/DD ratio, cap 10
+pf_score   = min(max(profit_factor, 0.0), 5.0) / 5.0     # Profit Factor, cap 5
+stag_score = 1.0 - stagnation_pct / 100.0                # anti-estancamiento
+dd_score   = 1.0 - min(abs(max_dd_pct), 50.0) / 50.0     # anti-drawdown
+
 fitness_score = (
-    profit_factor * 0.30 +
-    (1 - drawdown_pct / 100) * 0.25 +
-    (win_rate / 100) * 0.20 +
-    log(total_trades) / log(100) * 0.15 +
-    (1 - stagnation_pct / 100) * 0.10
+    rdr_score  * 0.30 +
+    pf_score   * 0.25 +
+    stag_score * 0.25 +
+    dd_score   * 0.20
 )
 ```
 
-**Interpretación:**
-- Score > 0.70 → Excelente estrategia
-- Score 0.55-0.70 → Buena estrategia
-- Score 0.40-0.55 → Aceptable, verificar en otros períodos
-- Score < 0.40 → Probablemente overfit o mala
+No intervienen `win_rate` ni `log(total_trades)`. Los cuatro componentes se ponderan
+30/25/25/20 y el resultado se clampea a `[0.0, 1.0]`.
 
-### 6.3 Jerarquía de filtros
+> **Piso duro por muestra insuficiente:** si `total_trades < min_trades`, el score se
+> fuerza a `0.0` directamente (sin calcular la fórmula). Sin volumen estadístico mínimo
+> no hay edge medible, aunque el único trade haya sido ganador.
+
+**Interpretación (práctica):**
+- Score > 0.8 → Excelente estrategia
+- Score > 0.6 → Buena estrategia
+- Score ≤ 0.6 → Aceptable/dudoso — verificar en otros períodos o probablemente overfit
+
+### 6.3 Filtros eliminatorios
+
+**Los 8 filtros son binarios (pass/fail).** No hay filtros "soft" que penalicen el score:
+cada filtro que no se cumple agrega una entrada a `filter_failures` y marca
+`passes_filters=False`. El `fitness_score` se calcula por separado (§6.2) y NO se ve
+afectado por los filtros — un score alto con `passes_filters=False` sigue siendo rechazado
+para promoción (`FitnessEvaluator._check_filters`, `backend/generator/fitness.py`):
 
 ```
-Primero: Filtros hard (eliminan inmediatamente)
-  ├─ Profit Factor < min_profit_factor → FAIL
-  ├─ Drawdown > max_drawdown_pct → FAIL
-  ├─ Total Trades < min_trades → FAIL
-  └─ Win Rate < min_win_rate → FAIL
-
-Después: Filtros soft (penalizan el score)
-  ├─ Consecutive Losses > max_consecutive_losses → -20%
-  ├─ Avg Trade PnL < min_avg_trade_pnl → -15%
-  └─ Stagnation > max_stagnation_pct → -10%
+Filtros eliminatorios (cualquiera que falle → passes_filters=False)
+  ├─ Profit Factor       < min_profit_factor        → FAIL
+  ├─ |Drawdown|          > max_drawdown_pct          → FAIL
+  ├─ Total Trades        < min_trades                → FAIL
+  ├─ Win Rate            < min_win_rate              → FAIL
+  ├─ Consecutive Losses  > max_consecutive_losses    → FAIL
+  ├─ Avg Trade PnL       < min_avg_trade_pnl         → FAIL
+  ├─ Stagnation          > max_stagnation_pct        → FAIL
+  └─ Payout Ratio        < min_payout_ratio  (si > 0)→ FAIL
 ```
 
 ---
@@ -513,6 +547,15 @@ curl -X POST http://localhost:8000/api/generator/strategies/42/save
 # Copia el YAML a backend/signals/strategies/
 ```
 
+> **⚠️ HARD GATE (SCREENING → producción):** `POST /strategies/{id}/save` **rechaza con HTTP 422**
+> cualquier estrategia con `result_class="SCREENING"` que no tenga un Replay Nautilus fresco
+> validado — es decir, salvo que `fitness_json.promoted_to_nautilus_run_id` esté registrado
+> (`backend/api/generator_routes.py`). El Cribado (SCREENING) da PnL/WR aproximados y NO se puede
+> confiar para producción. Acción requerida: correr "Validate fresh" (Replay Nautilus,
+> `cache_mode=none`) sobre esa estrategia; recién con la promoción registrada el save se permite.
+> El gate es **fail-closed**: si la fila no se puede leer, el save se rechaza (HTTP 500) en lugar
+> de saltarse la verificación.
+
 ### 7.3 Progreso vía WebSocket
 
 El generador emite eventos en tiempo real:
@@ -586,9 +629,13 @@ PASO 4: Si es buena → Guardar a producción
 
 ## 9. Limitaciones y Consideraciones
 
-### 9.1 No es un sistema genético
+### 9.1 No es un sistema genético (modo AUTO)
 
-El generador **NO usa**:
+> Aplica al **combinator AUTO**. El **LLM Designer** (ver `docs/LLM_GENERATOR.md`) opera distinto:
+> un LLM diseña las estrategias con arquetipos y feedback iterativo. Ninguno de los dos usa
+> algoritmos genéticos ni ML clásico.
+
+El combinator AUTO **NO usa**:
 - ❌ Algoritmos genéticos (crossover, mutación, selección natural)
 - ❌ Machine learning (redes neuronales, random forests)
 - ❌ Optimización bayesiana

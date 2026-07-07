@@ -102,9 +102,9 @@ run-length posterior over its own bar-close observation series).
 
 ### Requirement: Bit-Exact Deterministic Replay
 
-Given an identical input observation sequence (same bar closes, same delta values, same
-config), the calculator SHALL produce bit-identical `changepoint_prob_{tf}`,
-`changepoint_detected_{tf}`, and `changepoint_run_length_{tf}` series across independent runs.
+The calculator SHALL produce bit-identical `changepoint_prob_{tf}`,
+`changepoint_detected_{tf}`, and `changepoint_run_length_{tf}` series across independent runs
+given an identical input observation sequence (same bar closes, same delta values, same config).
 All temporal logic SHALL use `bar.ts_event` / `tick.ts_event` (sim-time) exclusively — no
 `time.time()`, `time.monotonic()`, or `datetime.now()` in any path that affects a published
 value. The actor SHALL use the identical code path in backtest and live (no `if backtest_mode`
@@ -168,10 +168,10 @@ bin rather than silently dropped, and the resulting vector renormalized to sum t
 
 ### Requirement: Publish Throttling Never Alters the Posterior Math
 
-Registry publication of `changepoint_*` keys MAY be throttled by sim-time (matching the
-existing throttled-publish idiom used by other actors), but the underlying BOCPD posterior
-update SHALL execute on **every** observation regardless of whether that update's result is
-published. Throttling SHALL only gate the registry `set()` call, never skip or batch the
+The underlying BOCPD posterior update SHALL execute on **every** observation regardless of
+whether that update's result is published, even though registry publication of `changepoint_*`
+keys MAY be throttled by sim-time (matching the existing throttled-publish idiom used by other
+actors). Throttling SHALL only gate the registry `set()` call, never skip or batch the
 recursive math.
 
 #### Scenario: Throttled publish still updates posterior every bar
@@ -193,9 +193,9 @@ recursive math.
 
 ### Requirement: Warmup — Fail-Closed Defaults Before Sufficient Observations
 
-Before the calculator has processed at least `CHANGEPOINT_WARMUP_BARS` (default `20`)
-observations for a given timeframe, the actor SHALL publish `changepoint_prob_{tf} = None` and
-`changepoint_detected_{tf} = None` — never `0.0`/`False`. `changepoint_run_length_{tf}` remains a
+The actor SHALL publish `changepoint_prob_{tf} = None` and `changepoint_detected_{tf} = None` —
+never `0.0`/`False` — before the calculator has processed at least `CHANGEPOINT_WARMUP_BARS`
+(default `20`) observations for a given timeframe. `changepoint_run_length_{tf}` remains a
 non-crashing default equal to the count of observations processed so far (growing from `0`),
 since it is a meaningful, non-vacuous bars-since-start count, not a probability/verdict.
 
@@ -275,9 +275,9 @@ to `VALIDATED` status in STRICT mode (never `BLOCKED`), since the actor is fully
 
 ### Requirement: LLM Generator Semantic Catalog Entry
 
-The `changepoint_prob`, `changepoint_detected`, and `changepoint_run_length` indicator families
-SHALL appear in the semantic catalog consumed by the LLM Generator (`backend/llm/` catalog
-generation path), with per-TF applicability, value type, and a plain-language description
+The catalog SHALL include the `changepoint_prob`, `changepoint_detected`, and
+`changepoint_run_length` indicator families in the semantic catalog consumed by the LLM
+Generator (`backend/llm/` catalog generation path), with per-TF applicability, value type, and a plain-language description
 ("adaptive order-flow regime-break trigger; SCREENING-tier only"), so an LLM-authored strategy
 can select these keys as YAML conditions.
 

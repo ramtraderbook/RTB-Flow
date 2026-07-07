@@ -109,7 +109,7 @@ INDICATOR REGISTRY (~750+ indicadores)
     ▼
 MOTOR DE SEÑALES — Modo Mercado + Convergencia de Indicadores (agnóstico al motor)
     │
-    ├──→ MOTOR NAUTILUS (CANÓNICO) — backend_nautilus/, 25 actores 3.0+3.1+3.3
+    ├──→ MOTOR NAUTILUS (CANÓNICO) — backend_nautilus/, 26 actores 3.0+3.1+3.3
     │      canónicos + hasta 4 actores 3.2 SCREENING-only (DOM/WALLS/STACKING/
     │      EXHAUSTION) cuando la estrategia los referencia
     │      ├─ Cribado (cache)      → filtrar candidatos (solo señales)
@@ -206,7 +206,7 @@ RTB-Flow-v1.0/
 
 **Ladder:** Cribado (filtrar candidatos) → Replay Nautilus (validar PnL de finalistas) → paper → real. Replay compat = solo debug/baseline.
 
-**Nuance "usa ticks":** el Replay Nautilus usa ticks SOLO para construir indicadores (los actores procesan cada aggTrade). Los **exits (SL/TP) por DEFAULT** ahora son **native intrabar bracket exits** (ADR-0008): SL/TP1/TP2 se submitean como órdenes nativas reduce-only al `SimulatedExchange`, que las llena **intrabar en el orden real de los ticks** (OCO/cancel, partial, condition exits y trailing nativo incluidos; determinístico). El escape hatch reversible es `--legacy-bar-exits`, que vuelve a la heurística legacy de cierre de vela 5m (`low→high→close`). **Esto aplica SOLO a BACKTEST.** El path **LIVE (paper/testnet/real) se mantiene fijo en el comportamiento legacy** (bar-close heuristic) independientemente de `BacktestConfig.native_bracket_exits` — `YAMLSignalStrategy` pinea `_native_bracket_exits=False` cuando `config.live_mode=True`, sin excepción, hasta que el owner valide explícitamente los native brackets contra fills reales de paper (Default B). Ver `openspec/changes/native-intrabar-bracket-exits/` y `docs/NAUTILUS_BACKTESTER_USAGE.md`.
+**Nuance "usa ticks":** el Replay Nautilus usa ticks SOLO para construir indicadores (los actores procesan cada aggTrade). Los **exits (SL/TP) por DEFAULT** ahora son **native intrabar bracket exits** (ADR-0009): SL/TP1/TP2 se submitean como órdenes nativas reduce-only al `SimulatedExchange`, que las llena **intrabar en el orden real de los ticks** (OCO/cancel, partial, condition exits y trailing nativo incluidos; determinístico). El escape hatch reversible es `--legacy-bar-exits`, que vuelve a la heurística legacy de cierre de vela 5m (`low→high→close`). **Esto aplica SOLO a BACKTEST.** El path **LIVE (paper/testnet/real) se mantiene fijo en el comportamiento legacy** (bar-close heuristic) independientemente de `BacktestConfig.native_bracket_exits` — `YAMLSignalStrategy` pinea `_native_bracket_exits=False` cuando `config.live_mode=True`, sin excepción, hasta que el owner valide explícitamente los native brackets contra fills reales de paper (Default B). Ver `docs/ADR/ADR-0009-native-intrabar-bracket-exits.md` (no confundir con ADR-0008, que es la sonda separada, aún BLOQUEADA, del clear-timing de `_current_position`), `openspec/changes/archive/2026-07-07-native-intrabar-bracket-exits/` y `docs/NAUTILUS_BACKTESTER_USAGE.md`.
 
 **DOS `simulator.py` (no confundir):** `backend/backtest/simulator.py` = simulador del **motor Legacy**. `backend_nautilus/backtest/simulator.py` = `TradeSimulator`, un **modelo de fills DENTRO de Nautilus** (portea lógica legacy, rol compat/baseline). **`TradeSimulator` NO es el motor Legacy.**
 
@@ -227,7 +227,7 @@ RTB-Flow-v1.0/
 | LLM Generator | Pipeline v2 — arquetipos semánticos, validación R01-R08+RA01, subprocess worker | ✅ |
 | **Nautilus backtester** | **backend_nautilus/ — BacktestEngine + actores 3.0/3.1/3.3; `nautilus_trade_fill` default; Cribado cache + Generator default (`use_nautilus=True`, `ed2ed5b`); gates CI. Ver `docs/NAUTILUS_STATUS.md`.** | **✅ (pendiente: B3 PR4 paralelo, benchmark targets, retiro legacy opt-out, Phase 5 L2/depth)** |
 | **Nautilus live** | **TradingNode + FreshnessTracker + OI REST polling; paper `nautilus_trade_fill` nativo (Phase 4 ✅); testnet automation B4 ✅; carril mainnet construido y gateado OFF (Paso 8). Ver `docs/NAUTILUS_STATUS.md` §4.3.** | **✅ paper + testnet · ✅ mainnet lane built (gated) · ⛔ B5 validación empírica capital real** |
-| Paso 6 | Sensibilidad y Robustez | ⏳ |
+| Paso 6 | Sensibilidad y Robustez — Familia A (bootstrap/MC/DSR/PBO/what-if) + Familia B (WFO purged folds + Optuna) + Fase C (stress scenarios) MERGEADAS a master; frontend `/robustness` (RobustnessPanel) mergeado. Ver `docs/PASO6_ROBUSTNESS_PLAN.md`. | **✅ (pendiente: visual QA manual de `/robustness`)** |
 | Paso 7 | Crear y probar estrategias | ⏳ |
 | Paso 8 | Motor de Ejecución (trading real) — carril `--real`/`--mainnet-exec` construido y **gateado OFF por defecto** (cadena de 5 gates fail-closed: 3 dentro de `assert_mainnet_safe` + 2 en el call site — confirm-token, dry_run; HTTP nunca arma mainnet). Reconciliación al reiniciar es **fail-closed**: cualquier posición persistida/ambigua al reiniciar mainnet ⇒ el carril **rehúsa armarse** (resume real mid-trade es follow-up de Paso 5). Requiere evidencia sostenida de testnet + arming manual del operador antes de operar con capital real. | **✅ construido, gateado** |
 | Paso 9 | Paper Trading | ⏳ |
@@ -554,7 +554,7 @@ Detalles de arquitectura, APIs Python (Capa 1/2/3), tests de fidelity y troubles
 
 ## Limitaciones Conocidas
 
-- **Nautilus (canónico) corre el Módulo 3.2 Depth PARCIALMENTE** — DOM/WALLS/STACKING/EXHAUSTION están portados (SCREENING-only, Cribado; nunca VALIDATED/paper/real hasta P1.3 fills book-aware), además de 3.0 General + 3.1 OrderFlow + 3.3 Technical (25 actores canónicos). Pulling/Spoofing/Layering/Flipping siguen SIN portar — las estrategias que dependan de esos detectores no tienen esos datos en backtest/live Nautilus (deuda de largo plazo, ver `docs/BACKTEST_INDICATOR_TIERS.md`).
+- **Nautilus (canónico) corre el Módulo 3.2 Depth PARCIALMENTE** — DOM/WALLS/STACKING/EXHAUSTION están portados (SCREENING-only, Cribado; nunca VALIDATED/paper/real hasta P1.3 fills book-aware), además de 3.0 General + 3.1 OrderFlow + 3.3 Technical (26 actores canónicos). Pulling/Spoofing/Layering/Flipping siguen SIN portar — las estrategias que dependan de esos detectores no tienen esos datos en backtest/live Nautilus (deuda de largo plazo, ver `docs/BACKTEST_INDICATOR_TIERS.md`).
 - **Cribado (cache Nautilus):** solo modo `precise`, solo BTCUSDT, y su PnL/WR no es confiable (usar solo para señales).
 - (Legacy) Modo `full` requiere data del DepthHFRecorder; modos `fast`/`precise` legacy no activan 3.2; `fast` aproxima Order Flow.
 - Binance puede desconectar WS cada 24h → reconexión automática.
@@ -599,8 +599,8 @@ Documentación más corta y específica, orientada a tareas puntuales.
 |---------|---------------|
 | [`docs/FRONTEND_STYLE_GUIDE.md`](docs/FRONTEND_STYLE_GUIDE.md) | Cualquier componente UI: paleta de colores, layout TradingPage (5 columnas), reglas responsive |
 | [`docs/DOM_FOOTPRINT.md`](docs/DOM_FOOTPRINT.md) | DOM Footprint: backend (DOMProcessor), frontend (DomTable), payload y agrupación |
-| [`docs/DOM_PANEL.md`](docs/DOM_PANEL.md) | Panel inferior de la columna 3: tabs Passive Levels (z-score MAD, presets, 8 keys del registry) + OB Changes (net change por bucket, gap trimming, dual-recorder detection). Algoritmos, endpoints REST, frontend, checklist visual |
-| [`docs/DEPTH_AND_SUPERVISOR.md`](docs/DEPTH_AND_SUPERVISOR.md) | DepthRecorders, Supervisor 24/7, CLI, endpoints, **detección de orphan uvicorn** |
+| [`docs/DOM_PANEL.md`](docs/DOM_PANEL.md) | Panel inferior de la columna 3: tabs Passive Levels (z-score MAD, presets, 8 keys del registry) + OB Changes (net change por bucket, gap trimming, dual-recorder detection) + **Liquidity Heatmap** (canvas precio×tiempo + backfill L2 histórico). Algoritmos, endpoints REST, frontend, checklist visual |
+| [`docs/DEPTH_AND_SUPERVISOR.md`](docs/DEPTH_AND_SUPERVISOR.md) | DepthRecorders, Supervisor 24/7, CLI, endpoints, **detección de orphan uvicorn**, **Invariantes (test-backed) del Data Safety Contract (I-1..I-11)** |
 | [`docs/SIGNAL_ENGINE.md`](docs/SIGNAL_ENGINE.md) | FreshnessTracker, ExitManager, flujo `evaluate()`, integración backtesting |
 | [`docs/BACKTEST_INDICATOR_TIERS.md`](docs/BACKTEST_INDICATOR_TIERS.md) | **Qué indicadores podés usar en YAMLs HOY**: `liq_*` está portado a Nautilus (145 keys) pero depende de forceOrder grabado; sin data publica `None`; `dom_*`/WALLS/STACKING/EXHAUSTION (Depth 3.2) portados pero SCREENING-only; resto de 3.2 (pulling/spoofing/layering) sigue como deuda técnica. Cómo regenerar la cobertura empírica |
 | [`docs/INDICATOR_CACHE.md`](docs/INDICATOR_CACHE.md) | **(LEGACY)** Indicator Stream Cache del motor `backend/` (Capa 1/2/3). El cache canónico para hunt de edge es el **Cribado Nautilus** → ver `docs/NAUTILUS_BACKTESTER_USAGE.md` |
@@ -611,7 +611,7 @@ Documentación más corta y específica, orientada a tareas puntuales.
 | [`docs/LLM_MAINTENANCE.md`](docs/LLM_MAINTENANCE.md) | Mantenimiento del LLM Generator |
 | [`docs/ORDER_FLOW_SNAPSHOT.md`](docs/ORDER_FLOW_SNAPSHOT.md) | Panel ORDER FLOW SNAPSHOT: fuentes por fila, registry keys, flujo de datos, badge de freshness |
 | [`docs/SIGNAL_HISTORY.md`](docs/SIGNAL_HISTORY.md) | Panel HISTÓRICO DE SEÑALES: flujo, signalsCatalog (~170 detectores), signalsStore, componente removido SignalHistoryTable |
-| [`docs/ADR/`](docs/ADR/) | Architecture Decision Records (decisiones de arquitectura: footprint lifecycle, pipeline LLM v2 semantic, etc.) |
+| [`docs/ADR/`](docs/ADR/) | Architecture Decision Records. Clave: **ADR-0006** (throttle WallActor/StackingActor corta antes del tracker — desviación SCREENING), **ADR-0008** (sonda BLOQUEADA del clear-timing de `_current_position`), **ADR-0009** (native intrabar bracket exits — SHIPPED, default backtest; el que citar para brackets), **ADR-0010** (arquitectura de dos motores Legacy vs Nautilus canónico), passive-levels, footprint lifecycle, pipeline LLM v2 semantic |
 
 ### Regla de oro
 
