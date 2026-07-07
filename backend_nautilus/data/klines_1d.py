@@ -66,7 +66,7 @@ def aggregate_klines_1d(
 
     filtered = all_df.loc[mask].copy()
     filtered["day_key"] = filtered["open_time"] // 86_400_000
-    filtered = filtered.sort_values("open_time")
+    filtered = filtered.sort_values("open_time", kind="mergesort")
 
     has_taker_buy = "taker_buy_volume" in filtered.columns
 

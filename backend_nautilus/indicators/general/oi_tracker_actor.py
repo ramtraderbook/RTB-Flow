@@ -127,6 +127,18 @@ class OITrackerActor(Actor):
         # ambiguity to worry about).
         self._warned_missing_oi: bool = False
 
+        # FIX 2 (data-layer re-audit, idempotency guard): engine_runner.py
+        # calls `_seed_from_oi_lookup()` manually right after construction
+        # (pre-warm before the engine starts), AND `on_start()` calls it
+        # again when the Nautilus engine actually starts the actor. Neither
+        # call clears the deques first, so without this guard the seed data
+        # gets appended TWICE. Percentile/trend calculations are mostly
+        # duplication-invariant, EXCEPT the `len(week_vals) >= 10` gate for
+        # `oi_percentile_week` can flip at the under-seed boundary (5-9 real
+        # entries -> single-seed None vs double-seed a value). Guard ensures
+        # the seed runs exactly once regardless of call order/count.
+        self._seeded: bool = False
+
     # ------------------------------------------------------------------
     # Lifecycle
     # ------------------------------------------------------------------
@@ -149,6 +161,15 @@ class OITrackerActor(Actor):
 
         If OILookup is empty (no parquet files), all deques remain empty.
         """
+        # FIX 2: idempotency guard — set unconditionally at the very top so
+        # a second call (on_start() after a manual pre-warm call, or vice
+        # versa) is always a no-op. Both callers use the same OILookup/data,
+        # so a cold/empty first call permanently guarding the deques is
+        # fine — a real seed was never available to begin with.
+        if self._seeded:
+            return
+        self._seeded = True
+
         if not self._oi_lookup.map:
             logger.warning("OITrackerActor: OILookup is empty, deques will start cold.")
             return
@@ -239,6 +260,20 @@ class OITrackerActor(Actor):
             # Graceful degradation — SKIP this period entirely instead of
             # fabricating an impossible oi=0.0 (real BTC perp OI is never 0).
             # Do NOT push to any deque, do NOT recompute/publish indicators.
+            #
+            # FIX 4 (data-layer re-audit, documentation only): skipping the
+            # deque push/indicator recompute leaves the LAST real OI value
+            # sitting in the registry (stale, non-None) for the duration of
+            # the gap — a downstream OI condition could still be satisfied by
+            # that stale value. This is INTENTIONAL and bt<->live fidelity-
+            # safe, NOT a bug: in LIVE, if OI REST polling stalls, the
+            # registry ALSO keeps the last polled value (nothing here nulls
+            # it out either). Nulling the registry only in backtest would be
+            # a backtest-only behavior divergence from live — exactly the
+            # kind of fidelity break this project forbids. Proper stale-OI
+            # gating (treating an aged registry value as "no data") is
+            # deferred to the Nivel-2/P1.3 freshness wiring; until then, both
+            # backtest and live share the same (stale-persists) behavior.
             if not self._warned_missing_oi:
                 logger.warning(
                     "OITrackerActor: no OI data for period_ms=%d - skipping OI "

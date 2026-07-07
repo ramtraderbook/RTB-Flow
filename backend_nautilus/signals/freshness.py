@@ -30,6 +30,11 @@ class FreshnessConfig:
         "markPrice": 10.0,
 
         # REST polling
+        # NOTE (P1.3 debt): this threshold is currently DEAD config — "open_interest"
+        # is NOT in critical_sources and nothing calls touch("open_interest") /
+        # is_fresh("open_interest") in production, so a stale OI value during a REST
+        # gap is not gated (see the stale-OI comments in oi_tracker_actor/oi_signals_actor).
+        # Wiring this up is deferred to the Nivel-2 freshness work (P1.3).
         "open_interest": 180.0,
         "top_traders":   900.0,
         "ob_depth":       90.0,
