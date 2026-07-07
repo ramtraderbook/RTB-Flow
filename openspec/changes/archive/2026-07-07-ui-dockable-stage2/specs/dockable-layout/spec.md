@@ -14,7 +14,7 @@ cross-column docking as its Non-Goal; that deferral is resolved here.
 
 ## MODIFIED Requirements
 
-### R2 — Panel Reorder (Any Column)
+### Requirement: Panel Reorder (Any Column)
 
 In `dockable` mode, the system SHALL let the user drag any panel to a new
 position among the siblings of its current column, for ALL columns 1-5 (not
@@ -28,7 +28,7 @@ just Column 5), and SHALL persist the resulting order.
 - **THEN** that column renders B before A
 - **AND** after reload, that column still renders B before A
 
-### R3 — Panel Resize (Any Panel)
+### Requirement: Panel Resize (Any Panel)
 
 In `dockable` mode, the system SHALL let the user resize any panel's height
 where its sizing kind supports resize, and SHALL persist the resulting size.
@@ -43,7 +43,7 @@ that must not grow/shrink) are not required to expose a resize affordance.
 - **THEN** panel A renders at the new height
 - **AND** after reload, panel A still renders at that height
 
-### R4 — Dedicated Placement Persistence Key (Versioned)
+### Requirement: Dedicated Placement Persistence Key (Versioned)
 
 Placement (column + order + size) SHALL persist under a `localStorage` key
 dedicated to workspace placement, versioned to accommodate the Stage 1 →
@@ -67,7 +67,7 @@ Stage 2 schema change (order-only → column+order+size), separate from
   column/order/size
 - **AND** no error is thrown to the user
 
-### R5 — Graceful Degradation on Corrupt/Partial State
+### Requirement: Graceful Degradation on Corrupt/Partial State
 
 The system SHALL NOT fail to render when persisted placement is missing,
 malformed, or partially valid, for ANY column/panel, not just Column 5. It
@@ -99,7 +99,7 @@ the existing `colVisible`/`column5.visibleTables` merge pattern.
 - **THEN** that panel falls back to its registry default column
 - **AND** the rest of the layout is unaffected
 
-### R6 — Reset Control (Full Layout)
+### Requirement: Reset Control (Full Layout)
 
 The system SHALL provide a "Reset layout" action that restores default
 column, order, and size for ALL registered panels across all 5 columns, and
@@ -114,7 +114,7 @@ clears the persisted placement key.
   defaults
 - **AND** the persisted placement key is cleared or reset to defaults
 
-### R7 — No Data Loss, Composability with Visibility (All Columns)
+### Requirement: No Data Loss, Composability with Visibility (All Columns)
 
 Dockable layout SHALL NOT remove or replace any indicator table across any
 column, and SHALL compose with existing per-column visibility behavior
@@ -130,7 +130,7 @@ where it exists.
 
 ## ADDED Requirements
 
-### R8 — Cross-Column Move
+### Requirement: Cross-Column Move
 
 In `dockable` mode, the system SHALL let the user drag any panel from its
 current column into a different column (any of columns 1-5), inserting it
@@ -153,7 +153,7 @@ panel's new column and position.
 - **THEN** panel X's content, data bindings, and `id="panel-*"` anchor are
   unchanged from before the move
 
-### R9 — All Panels Preserved and Reachable by Default
+### Requirement: All Panels Preserved and Reachable by Default
 
 The panel registry SHALL describe every panel currently rendered across
 columns 1-5 (Column 1: Aggressive Orders ×2, Whale Percentiles; Column 2:
@@ -171,11 +171,11 @@ render in its current default column and position.
 - **THEN** every panel from columns 1-5 renders in the same column and
   relative order as in `fixed` mode
 
-### R10 — Fixed Mode Remains Byte-Identical
+### Requirement: Fixed Mode Remains Byte-Identical
 
-Regardless of the placement schema changes introduced for cross-column
-docking, `workspaceMode: 'fixed'` SHALL continue to render the exact
-current layout (columns 1-5, hardcoded structure), with no drag/resize
+`workspaceMode: 'fixed'` SHALL continue to render the exact current layout
+(columns 1-5, hardcoded structure) regardless of the placement schema changes
+introduced for cross-column docking, with no drag/resize
 affordances, unaffected by any dockable-mode registry, placement, or
 migration logic.
 
@@ -187,7 +187,7 @@ migration logic.
 - **THEN** `TradingPage` renders identically to today's layout
 - **AND** no placement read/migration/write occurs for the fixed path
 
-### R11 — Empty Column Remains Valid and Droppable
+### Requirement: Empty Column Remains Valid and Droppable
 
 A column that has had all of its panels moved out SHALL remain a valid
 layout target: it SHALL render without error as an empty droppable column,
@@ -207,7 +207,7 @@ and SHALL accept panels dragged back into it.
 - **THEN** column 1 renders that panel
 - **AND** the change persists across reload
 
-### R12 — Preserved Behaviors Under Cross-Column Docking
+### Requirement: Preserved Behaviors Under Cross-Column Docking
 
 Cross-column docking SHALL NOT regress: deep-link hash-scroll navigation,
 focus mode and its hotkeys, column visibility presets, and per-panel error

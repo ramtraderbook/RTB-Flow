@@ -4,7 +4,7 @@
 
 Expose Nautilus backtester CLI-level flags through the existing UI and API with progressive disclosure, safety gates, and result metadata surfacing. Default behavior MUST remain unchanged — compat mode, warn planner, no cache, no tick limit.
 
-## Requirements
+## ADDED Requirements
 
 ### Requirement: RunBody Advanced Fields
 

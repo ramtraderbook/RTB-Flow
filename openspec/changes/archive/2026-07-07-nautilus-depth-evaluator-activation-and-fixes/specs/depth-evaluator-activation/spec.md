@@ -11,7 +11,7 @@ the defect is that `RegistryBridge` is always constructed with `mode="precise"`
 `BacktestInvalidStrategyError` for any depth condition. This spec makes depth activation a function
 of the `ActorPlan`, not a hardcoded mode.
 
-## Requirements
+## ADDED Requirements
 
 ### Requirement: Depth-Aware Bridge Activation By Plan
 
@@ -52,10 +52,11 @@ state.
 
 ### Requirement: Fail-Closed Cache Guard For Depth Plans
 
-Because `build_cache_nautilus.py` forces a non-depth `full_actor_plan()`, a Cribado cache contains
-no depth keys. The system MUST BLOCK, with a clear actionable error, any run that combines
-`--use-nautilus-cache` with a plan that contains SCREENING depth actors, until a depth-aware cache
-exists. This is a fail-closed guard ONLY — it MUST NOT build or attempt to build a depth cache.
+The system MUST BLOCK, with a clear actionable error, any run that combines
+`--use-nautilus-cache` with a plan that contains SCREENING depth actors, until a depth-aware
+cache exists — because `build_cache_nautilus.py` forces a non-depth `full_actor_plan()`, so a
+Cribado cache contains no depth keys. This is a fail-closed guard ONLY — it MUST NOT build or
+attempt to build a depth cache.
 
 #### Scenario: Cache run with a depth strategy is rejected
 
