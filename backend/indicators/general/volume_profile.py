@@ -119,6 +119,8 @@ def _find_nearest_nodes(
         o si el perfil tiene <3 bins, o si el volumen del VPOC es <= 0
         (perfil plano/vacío → sin extremo interior real).
     """
+    if not price:
+        return None, None
     sorted_levels = sorted(profile.items())
     n = len(sorted_levels)
     if n < 3:

@@ -45,6 +45,14 @@ def test_clear_trough_returns_lvn_price() -> None:
     assert hvn == 130.0
 
 
+def test_falsy_price_returns_none_none() -> None:
+    # Defense-in-depth: a call before the first trade (price == 0.0) must not
+    # emit a bogus node relative to phantom price 0 — mirrors _pct_diff's guard.
+    profile = _profile({100.0: 10.0, 110.0: 20.0, 120.0: 50.0, 130.0: 15.0})
+
+    assert _find_nearest_nodes(profile, price=0.0) == (None, None)
+
+
 def test_flat_profile_returns_none_none() -> None:
     profile = _profile({100.0: 10.0, 110.0: 10.0, 120.0: 10.0, 130.0: 10.0, 140.0: 10.0})
 
