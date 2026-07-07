@@ -73,7 +73,14 @@ vi.mock('./ModeSelector', () => ({
 }))
 
 vi.mock('./FlattenAllButton', () => ({
-  default: () => <div data-testid="flatten-all-stub" />,
+  default: ({ isSessionRunning, sessionId, flattenStatus }) => (
+    <div
+      data-testid="flatten-all-stub"
+      data-running={String(Boolean(isSessionRunning))}
+      data-session-id={sessionId ?? 'null'}
+      data-execution-failure-count={flattenStatus?.flatten_execution_failure_count ?? 'null'}
+    />
+  ),
 }))
 
 vi.mock('./ExecutionGatePanel', () => ({
@@ -86,6 +93,10 @@ vi.mock('./AccountStatusPanel', () => ({
 
 vi.mock('./RiskLimitConfig', () => ({
   default: () => <div data-testid="risk-limit-stub" />,
+}))
+
+vi.mock('./LiveApiTokenInput', () => ({
+  default: () => <div data-testid="token-input-stub" />,
 }))
 
 // ── Shared state fixtures ─────────────────────────────────────────────────────
@@ -313,5 +324,95 @@ describe('NautilusLivePanel — StatusBar mode color', () => {
     expect(paperLabel.style.color).toBe('rgb(34, 197, 94)') // #22c55e
     expect(paperLabel.style.color).not.toBe('rgb(239, 68, 68)') // #ef4444 (danger-red)
     expect(paperLabel.style.color).not.toBe('rgb(245, 158, 11)') // #f59e0b (amber)
+  })
+})
+
+// ── Reconciliation refusal + exit_wedged surfacing (paso8-real-cockpit-ui #3) ──
+
+describe('NautilusLivePanel — reconciliation + exit_wedged', () => {
+  afterEach(() => {
+    vi.restoreAllMocks()
+    vi.mocked(useNautilusLive).mockReturnValue({ state: null, isConnected: false })
+  })
+
+  it('renders a prominent RECONCILIATION REFUSED alert when reconciliation.status is reconciliation_refused', () => {
+    setHook(
+      {
+        ...RUNNING_STATE,
+        mode: 'paper',
+        reconciliation: { status: 'reconciliation_refused', reason: 'position mismatch' },
+      },
+      true,
+    )
+    render(<NautilusLivePanel />)
+    expect(screen.getByText(/reconciliation refused/i)).toBeInTheDocument()
+    expect(screen.getByText('position mismatch')).toBeInTheDocument()
+  })
+
+  it('does not render the reconciliation alert when reconciliation is absent or ok', () => {
+    setHook({ ...RUNNING_STATE, reconciliation: { status: 'ok' } }, true)
+    render(<NautilusLivePanel />)
+    expect(screen.queryByText(/reconciliation refused/i)).not.toBeInTheDocument()
+  })
+
+  it('treats status="exit_wedged" as ALIVE — running content renders, not the waiting placeholder', () => {
+    setHook({ ...RUNNING_STATE, status: 'exit_wedged' }, true)
+    render(<NautilusLivePanel />)
+    expect(screen.queryByText('Waiting for engine data...')).not.toBeInTheDocument()
+    expect(screen.getByTestId('rolling-metrics-stub')).toBeInTheDocument()
+  })
+
+  it('shows a prominent EXIT WEDGED alarm banner when status="exit_wedged"', () => {
+    setHook({ ...RUNNING_STATE, status: 'exit_wedged' }, true)
+    render(<NautilusLivePanel />)
+    expect(screen.getByText(/exit wedged/i)).toBeInTheDocument()
+  })
+
+  it('does not show the exit_wedged banner when running normally', () => {
+    setHook({ ...RUNNING_STATE, status: 'running' }, true)
+    render(<NautilusLivePanel />)
+    expect(screen.queryByText(/exit wedged/i)).not.toBeInTheDocument()
+  })
+})
+
+// ── Mainnet running danger chrome (paso8-real-cockpit-ui #6) ───────────────────
+
+describe('NautilusLivePanel — mainnet running danger chrome', () => {
+  afterEach(() => {
+    vi.restoreAllMocks()
+    vi.mocked(useNautilusLive).mockReturnValue({ state: null, isConnected: false })
+  })
+
+  it('shows a "LIVE MAINNET — REAL CAPITAL" banner when the RUNNING session mode is mainnet', () => {
+    setHook({ ...RUNNING_STATE, mode: 'mainnet' }, true)
+    render(<NautilusLivePanel />)
+    expect(screen.getByText(/live mainnet.*real capital/i)).toBeInTheDocument()
+  })
+
+  it('does not show the mainnet banner for a running testnet session', () => {
+    setHook({ ...RUNNING_STATE, mode: 'testnet' }, true)
+    render(<NautilusLivePanel />)
+    expect(screen.queryByText(/live mainnet.*real capital/i)).not.toBeInTheDocument()
+  })
+
+  it('does not show the mainnet banner for a running paper session', () => {
+    setHook({ ...RUNNING_STATE, mode: 'paper' }, true)
+    render(<NautilusLivePanel />)
+    expect(screen.queryByText(/live mainnet.*real capital/i)).not.toBeInTheDocument()
+  })
+})
+
+// ── Flatten status thread-through (paso8-real-cockpit-ui #2) ───────────────────
+
+describe('NautilusLivePanel — flattenStatus thread-through', () => {
+  afterEach(() => {
+    vi.restoreAllMocks()
+    vi.mocked(useNautilusLive).mockReturnValue({ state: null, isConnected: false })
+  })
+
+  it('passes the snapshot flatten_* fields into FlattenAllButton', () => {
+    setHook({ ...RUNNING_STATE, flatten_execution_failure_count: 3 }, true)
+    render(<NautilusLivePanel />)
+    expect(screen.getByTestId('flatten-all-stub')).toHaveAttribute('data-execution-failure-count', '3')
   })
 })

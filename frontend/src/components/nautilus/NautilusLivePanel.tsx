@@ -15,6 +15,7 @@
 import { useMemo, useState, useEffect, useRef } from 'react'
 import useNautilusLive from '../../hooks/useNautilusLive'
 import useNautilusSessionState from '../../hooks/useNautilusSessionState'
+import useLiveApiToken from '../../hooks/useLiveApiToken'
 import EquityCurveChart from '../generator/EquityCurveChart'
 import RollingMetricsBar from './RollingMetricsBar'
 import TradesDetailTable from './TradesDetailTable'
@@ -26,6 +27,7 @@ import FlattenAllButton from './FlattenAllButton'
 import ExecutionGatePanel from './ExecutionGatePanel'
 import AccountStatusPanel from './AccountStatusPanel'
 import RiskLimitConfig from './RiskLimitConfig'
+import LiveApiTokenInput from './LiveApiTokenInput'
 import { formatNumber, formatUSD } from '../../utils/format'
 
 // ── Shared styles ──────────────────────────────────────────────────────────────
@@ -361,6 +363,67 @@ function BottomTabs({ state }: { state: any }) {
   )
 }
 
+// ── Safety banners: reconciliation refusal + exit_wedged ────────────────────────
+
+/**
+ * ReconciliationAlert — surfaces a mainnet-arm refusal / reconciliation
+ * anomaly instead of letting it silently vanish (JD-style honesty guard).
+ * Only renders when the snapshot's `reconciliation.status` indicates a
+ * refusal/anomaly outcome (currently `reconciliation_refused`); any other
+ * shape (including absent) renders nothing.
+ */
+function ReconciliationAlert({ reconciliation }: { reconciliation: any }) {
+  if (!reconciliation || reconciliation.status !== 'reconciliation_refused') return null
+  const reason = reconciliation.reason ?? reconciliation.detail ?? 'Reconciliation refused arming — see backend logs.'
+  return (
+    <div
+      role="alert"
+      style={{
+        background: '#450a0a',
+        border: '2px solid #7f1d1d',
+        borderRadius: 6,
+        padding: '10px 14px',
+        marginBottom: 8,
+        fontFamily: 'monospace',
+      }}
+    >
+      <div style={{ color: '#f87171', fontSize: 12, fontWeight: 700, letterSpacing: '0.05em' }}>
+        RECONCILIATION REFUSED
+      </div>
+      <div style={{ color: '#fca5a5', fontSize: 11, marginTop: 4 }}>{reason}</div>
+    </div>
+  )
+}
+
+/**
+ * ExitWedgedAlert — `status === 'exit_wedged'` means the backend deliberately
+ * kept the node ALIVE (not offline) because an exit could not be confirmed —
+ * the operator must be alarmed and act (e.g. Flatten All), not shown a bland
+ * "waiting for data" placeholder.
+ */
+function ExitWedgedAlert() {
+  return (
+    <div
+      role="alert"
+      style={{
+        background: '#450a0a',
+        border: '2px solid #7f1d1d',
+        borderRadius: 6,
+        padding: '10px 14px',
+        marginBottom: 8,
+        fontFamily: 'monospace',
+      }}
+    >
+      <div style={{ color: '#f87171', fontSize: 12, fontWeight: 700, letterSpacing: '0.05em' }}>
+        EXIT WEDGED — position exit could not be confirmed
+      </div>
+      <div style={{ color: '#fca5a5', fontSize: 11, marginTop: 4 }}>
+        The node stayed alive so you can act. Check the position and consider Flatten All.
+      </div>
+    </div>
+  )
+}
+
 // ── NautilusLivePanel ──────────────────────────────────────────────────────────
 
 /**
@@ -379,18 +442,76 @@ export default function NautilusLivePanel({ sessionId = null }: { sessionId?: st
   const sessionHook = useNautilusSessionState(perSessionId)
 
   const { state, isConnected } = perSessionId ? sessionHook : liveHook
-  const isRunning = isConnected && state && state.status === 'running'
+  // exit_wedged is ALIVE-but-alarmed, not offline/waiting — the backend
+  // deliberately keeps a wedged node running so the operator can act.
+  const isRunning = Boolean(isConnected && state && (state.status === 'running' || state.status === 'exit_wedged'))
+  const isExitWedged = isConnected && state?.status === 'exit_wedged'
   const [cockpitMode, setCockpitMode] = useState<CockpitMode>('paper')
+  const { token, setToken } = useLiveApiToken()
+
+  // Mainnet/testnet danger chrome is driven by the RUNNING session's actual
+  // mode (state.mode), never the operator's local ModeSelector dropdown.
+  const runningMode = isRunning ? state?.mode : null
+  const isMainnetRunning = runningMode === 'mainnet'
+  const isTestnetRunning = runningMode === 'testnet'
+
+  const panelStyle: Record<string, any> = { padding: '12px 16px', maxWidth: 1400, margin: '0 auto' }
+  if (isMainnetRunning) {
+    panelStyle.border = '2px solid #ef4444'
+    panelStyle.borderRadius = 8
+  } else if (isTestnetRunning) {
+    panelStyle.border = '2px solid #f59e0b'
+    panelStyle.borderRadius = 8
+  }
+
+  const flattenStatus = state
+    ? {
+        flatten_last_result: state.flatten_last_result,
+        flatten_last_error: state.flatten_last_error,
+        flatten_execution_failure_count: state.flatten_execution_failure_count,
+        flatten_retry_count: state.flatten_retry_count,
+        flatten_last_attempt_ts: state.flatten_last_attempt_ts,
+      }
+    : null
 
   return (
-    <div style={{ padding: '12px 16px', maxWidth: 1400, margin: '0 auto' }}>
-      {/* TOP ZONE: ModeSelector + ControlBar + FlattenAll + StatusBar + RollingMetricsBar */}
+    <div style={panelStyle}>
+      {isMainnetRunning && (
+        <div
+          role="alert"
+          style={{
+            background: '#450a0a',
+            border: '2px solid #ef4444',
+            borderRadius: 6,
+            padding: '8px 14px',
+            marginBottom: 8,
+            color: '#f87171',
+            fontFamily: 'monospace',
+            fontSize: 12,
+            fontWeight: 700,
+            letterSpacing: '0.08em',
+            textAlign: 'center',
+          }}
+        >
+          LIVE MAINNET — REAL CAPITAL
+        </div>
+      )}
+      <ReconciliationAlert reconciliation={state?.reconciliation} />
+      {isExitWedged && <ExitWedgedAlert />}
+
+      {/* TOP ZONE: token + ModeSelector + ControlBar + FlattenAll + StatusBar + RollingMetricsBar */}
+      <LiveApiTokenInput token={token} onChange={setToken} />
       <ModeSelector onModeChange={setCockpitMode} disabled={isRunning} />
       <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
         <div style={{ flex: 1 }}>
-          <ControlBar state={state} mode={cockpitMode} />
+          <ControlBar state={state} mode={cockpitMode} sessionId={perSessionId} token={token} />
         </div>
-        <FlattenAllButton isSessionRunning={Boolean(isRunning)} sessionId={perSessionId} />
+        <FlattenAllButton
+          isSessionRunning={Boolean(isRunning)}
+          sessionId={perSessionId}
+          token={token}
+          flattenStatus={flattenStatus}
+        />
       </div>
       <StatusBar state={state} isConnected={isConnected} />
 

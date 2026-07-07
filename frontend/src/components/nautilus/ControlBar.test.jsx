@@ -141,4 +141,75 @@ describe('ControlBar', () => {
 
     expect(await screen.findByText('Already running')).toBeInTheDocument()
   })
+
+  it('threads sessionId into Stop as ?session_id= (per-session targeting)', async () => {
+    const user = userEvent.setup()
+    const stopCalls = []
+    global.fetch = mockFetch({
+      '/api/nautilus/live/strategies': STRATEGIES_RESPONSE,
+      '/api/nautilus/live/stop': (url) => {
+        stopCalls.push(url)
+        return { status: 'stop_requested' }
+      },
+    })
+
+    render(<ControlBar state={{ status: 'running' }} sessionId="momentum_long_001" />)
+    await screen.findByText('momentum_long.yaml')
+    await user.click(screen.getByRole('button', { name: 'Detener' }))
+
+    await waitFor(() => expect(stopCalls).toHaveLength(1))
+    expect(stopCalls[0]).toContain('session_id=momentum_long_001')
+  })
+
+  it('sends X-RTB-Live-Token header on Start when token is set', async () => {
+    const user = userEvent.setup()
+    const startHeaders = []
+    global.fetch = mockFetch({
+      '/api/nautilus/live/strategies': { strategies: ['momentum_long.yaml'] },
+      '/api/nautilus/live/start': (url, init) => {
+        startHeaders.push(init?.headers)
+        return { status: 'started' }
+      },
+    })
+
+    render(<ControlBar state={null} token="secret-token" />)
+    await screen.findByText('momentum_long.yaml')
+    await user.click(screen.getByRole('button', { name: 'Iniciar' }))
+
+    await waitFor(() => expect(startHeaders).toHaveLength(1))
+    expect(startHeaders[0]['X-RTB-Live-Token']).toBe('secret-token')
+  })
+
+  it('sends X-RTB-Live-Token header on Stop when token is set', async () => {
+    const user = userEvent.setup()
+    const stopHeaders = []
+    global.fetch = mockFetch({
+      '/api/nautilus/live/strategies': STRATEGIES_RESPONSE,
+      '/api/nautilus/live/stop': (url, init) => {
+        stopHeaders.push(init?.headers)
+        return { status: 'stop_requested' }
+      },
+    })
+
+    render(<ControlBar state={{ status: 'running' }} token="secret-token" />)
+    await screen.findByText('momentum_long.yaml')
+    await user.click(screen.getByRole('button', { name: 'Detener' }))
+
+    await waitFor(() => expect(stopHeaders).toHaveLength(1))
+    expect(stopHeaders[0]['X-RTB-Live-Token']).toBe('secret-token')
+  })
+
+  it('shows an "unauthorized" message when Start returns 401', async () => {
+    const user = userEvent.setup()
+    global.fetch = mockFetch({
+      '/api/nautilus/live/strategies': { strategies: ['momentum_long.yaml'] },
+      '/api/nautilus/live/start': () => ({ ok: false, status: 401, body: {} }),
+    })
+
+    render(<ControlBar state={null} />)
+    await screen.findByText('momentum_long.yaml')
+    await user.click(screen.getByRole('button', { name: 'Iniciar' }))
+
+    expect(await screen.findByText(/unauthorized/i)).toBeInTheDocument()
+  })
 })

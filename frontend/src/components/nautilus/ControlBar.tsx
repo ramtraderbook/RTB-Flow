@@ -10,13 +10,24 @@
  *   stopping → both disabled, Stop label shows "Deteniendo..."
  *
  * "stopping" is a local flag set on Stop click; reset when WS reports offline.
+ *
+ * Per-session STOP + auth token (paso8-real-cockpit-ui #4/#5): when `sessionId`
+ * is provided, Stop targets that session (`?session_id=`) instead of the
+ * legacy singleton. Start deliberately stays singleton-only (paper/testnet
+ * launches always create/replace the legacy session). Both Start and Stop
+ * send `token` as header `X-RTB-Live-Token` when non-empty (opt-in
+ * RTB_LIVE_API_TOKEN gate) — a 401 response surfaces a clear "unauthorized"
+ * inline message rather than a silent failure.
  */
 import { useState, useEffect } from 'react'
 import type { CockpitMode } from './ModeSelector'
+import { buildLiveAuthHeaders, UNAUTHORIZED_MESSAGE } from '../../hooks/useLiveApiToken'
 
 interface ControlBarProps {
   state: any
   mode?: CockpitMode
+  sessionId?: string | null
+  token?: string | null
 }
 
 const CARD = {
@@ -45,7 +56,7 @@ const BTN_BASE = {
   letterSpacing: '0.05em',
 }
 
-export default function ControlBar({ state, mode }: ControlBarProps) {
+export default function ControlBar({ state, mode, sessionId = null, token = null }: ControlBarProps) {
   const [strategyList, setStrategyList] = useState<string[]>([])
   const [selectedStrategy, setSelectedStrategy] = useState('')
   const [capital, setCapital] = useState('')
@@ -90,12 +101,16 @@ export default function ControlBar({ state, mode }: ControlBarProps) {
     try {
       const res = await fetch('/api/nautilus/live/start', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', ...buildLiveAuthHeaders(token) },
         body: JSON.stringify(body),
       })
       if (!res.ok) {
-        const data = await res.json().catch(() => ({}))
-        setError(data.detail ?? `Error ${res.status}`)
+        if (res.status === 401) {
+          setError(UNAUTHORIZED_MESSAGE)
+        } else {
+          const data = await res.json().catch(() => ({}))
+          setError(data.detail ?? `Error ${res.status}`)
+        }
       }
     } catch {
       setError('Error de conexión')
@@ -106,7 +121,17 @@ export default function ControlBar({ state, mode }: ControlBarProps) {
     setError(null)
     setStopping(true)
     try {
-      await fetch('/api/nautilus/live/stop', { method: 'POST' })
+      const url = sessionId
+        ? `/api/nautilus/live/stop?session_id=${encodeURIComponent(sessionId)}`
+        : '/api/nautilus/live/stop'
+      const res = await fetch(url, {
+        method: 'POST',
+        headers: buildLiveAuthHeaders(token),
+      })
+      if (res && !res.ok && res.status === 401) {
+        setError(UNAUTHORIZED_MESSAGE)
+        setStopping(false)
+      }
     } catch {
       setStopping(false)
     }

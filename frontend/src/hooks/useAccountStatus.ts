@@ -15,6 +15,12 @@
  * known-good `accountStatus` but flips `isStale` to true so callers never
  * render frozen live-looking values with full confidence.
  *
+ * The full backend payload is passed through as-is — this includes `source`
+ * ("venue" | "internal_ledger"), `data_stale`, `last_data_ts` and
+ * `initial_capital` in addition to `balance`/`equity`/`connected`. Callers
+ * (e.g. AccountStatusPanel) are responsible for rendering those honesty
+ * fields; this hook does not drop or narrow any field from the response.
+ *
  * Returns: { accountStatus, isLoading, isStale }
  */
 import { useState, useEffect, useRef, useCallback } from 'react'
@@ -23,8 +29,18 @@ import { API_BASE as BASE_URL } from '../config/endpoints'
 const POLL_MS = 1000
 const THROTTLE_MS = 250
 
+export interface AccountStatus {
+  balance?: number
+  equity?: number
+  initial_capital?: number
+  connected?: boolean
+  data_stale?: boolean
+  last_data_ts?: number | null
+  source?: 'venue' | 'internal_ledger'
+}
+
 export interface UseAccountStatusResult {
-  accountStatus: any | null
+  accountStatus: AccountStatus | null
   isLoading: boolean
   isStale: boolean
 }
