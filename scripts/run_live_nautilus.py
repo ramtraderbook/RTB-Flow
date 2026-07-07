@@ -2177,6 +2177,24 @@ def main() -> None:
 
     log = logging.getLogger("live.main")
 
+    # ── testnet-exec WITHOUT --session-id: warn, don't block (JD round-2 W-N1) ─
+    # A --testnet-exec run without --session-id still works (backward-compat) but
+    # writes to the legacy singleton snapshot (logs/live_state_snapshot.json)
+    # instead of a per-session file under logs/sessions/<id>/snapshot.json.
+    # scripts/derive_mainnet_evidence.py only scans logs/sessions/*/snapshot.json,
+    # so a singleton-path testnet session is invisible to it and will NOT count
+    # toward MAINNET_MIN_TESTNET_SESSIONS — the operator could run 20 real
+    # testnet sessions this way and still have zero mainnet evidence.
+    if getattr(args, "testnet_exec", False) and not getattr(args, "session_id", None):
+        log.warning(
+            "--testnet-exec without --session-id: this session will write to the "
+            "legacy singleton snapshot (logs/live_state_snapshot.json), which "
+            "scripts/derive_mainnet_evidence.py does NOT scan (it only reads "
+            "logs/sessions/*/snapshot.json). This session will NOT count toward "
+            "mainnet evidence. Pass --session-id <unique-id> if this run is meant "
+            "to count toward MAINNET_MIN_TESTNET_SESSIONS."
+        )
+
     # ── Validate strategy ──────────────────────────────────────────────────────
     strategy_path = _find_strategy_file(args.strategies_dir, args.strategy)
     log.info("Strategy: %s (%s)", args.strategy, strategy_path)

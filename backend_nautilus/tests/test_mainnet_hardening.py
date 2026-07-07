@@ -30,18 +30,49 @@ from __future__ import annotations
 
 import argparse
 import os
+import sys
 import time
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock
 
-import scripts.run_live_nautilus as runner
+# Resolve project root DYNAMICALLY from this file's own location — this file
+# lives at <repo-root>/backend_nautilus/tests/test_mainnet_hardening.py, so
+# parents[2] is always the repo root of WHATEVER checkout/worktree this test
+# is running from (W2 fix, judgment-day WARNING). A hardcoded absolute path
+# to the main checkout would import the wrong scripts.run_live_nautilus when
+# this test runs inside a worktree on a different branch — and worse, once
+# the wrong 'scripts' package is cached in sys.modules, later imports of
+# 'scripts.run_live_nautilus' resolve against that stale package's __path__
+# regardless of sys.path order, causing confusing order-dependent failures.
+_PROJECT_ROOT = str(Path(__file__).resolve().parents[2])
+if _PROJECT_ROOT not in sys.path:
+    sys.path.insert(0, _PROJECT_ROOT)
+
+# Defense-in-depth: if an earlier-collected test module already imported a
+# 'scripts' package from a DIFFERENT root (e.g. another hardcoded-path test
+# file collected first), sys.modules caching would silently keep serving
+# that stale package here even with the correct sys.path above. Detect and
+# evict it so this test always binds to ITS OWN checkout's runner.
+_cached_scripts = sys.modules.get("scripts")
+if _cached_scripts is not None:
+    _cached_root = str(Path(getattr(_cached_scripts, "__file__", "") or _cached_scripts.__path__[0]).resolve())
+    if not _cached_root.startswith(str(Path(_PROJECT_ROOT).resolve())):
+        for _mod_name in [k for k in sys.modules if k == "scripts" or k.startswith("scripts.")]:
+            del sys.modules[_mod_name]
+
+import scripts.run_live_nautilus as runner  # noqa: E402
 from scripts.run_live_nautilus import (  # noqa: E402
     _PublisherThread,
     _derive_connection_status,
     _read_real_account_status,
     _resolve_session_start_equity,
 )
+
+assert str(Path(sys.modules["scripts.run_live_nautilus"].__file__).resolve()) == str(
+    (Path(_PROJECT_ROOT) / "scripts" / "run_live_nautilus.py").resolve()
+), "test_mainnet_hardening imported scripts.run_live_nautilus from the WRONG root"
 
 
 def _make_args(testnet: bool = False, mainnet_exec: bool = False, testnet_exec: bool = False) -> argparse.Namespace:

@@ -6,11 +6,42 @@ fixtures — no Nautilus, no network, no real recorded sessions required.
 from __future__ import annotations
 
 import json
+import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-import scripts.derive_mainnet_evidence as deriver
-from backend_nautilus.live.execution_gate import validate_mainnet_evidence
+# Resolve project root DYNAMICALLY from this file's own location — this file
+# lives at <repo-root>/backend_nautilus/tests/test_derive_mainnet_evidence.py,
+# so parents[2] is always the repo root of WHATEVER checkout/worktree this
+# test is running from (W2 fix, judgment-day WARNING). A hardcoded absolute
+# path to the main checkout would import the wrong scripts.derive_mainnet_evidence
+# when this test runs inside a worktree on a different branch — and worse,
+# once the wrong 'scripts' package is cached in sys.modules, later imports of
+# 'scripts.derive_mainnet_evidence' resolve against that stale package's
+# __path__ regardless of sys.path order, causing confusing order-dependent
+# failures.
+_PROJECT_ROOT = str(Path(__file__).resolve().parents[2])
+if _PROJECT_ROOT not in sys.path:
+    sys.path.insert(0, _PROJECT_ROOT)
+
+# Defense-in-depth: if an earlier-collected test module already imported a
+# 'scripts' package from a DIFFERENT root (e.g. another hardcoded-path test
+# file collected first), sys.modules caching would silently keep serving
+# that stale package here even with the correct sys.path above. Detect and
+# evict it so this test always binds to ITS OWN checkout's runner.
+_cached_scripts = sys.modules.get("scripts")
+if _cached_scripts is not None:
+    _cached_root = str(Path(getattr(_cached_scripts, "__file__", "") or _cached_scripts.__path__[0]).resolve())
+    if not _cached_root.startswith(str(Path(_PROJECT_ROOT).resolve())):
+        for _mod_name in [k for k in sys.modules if k == "scripts" or k.startswith("scripts.")]:
+            del sys.modules[_mod_name]
+
+import scripts.derive_mainnet_evidence as deriver  # noqa: E402
+from backend_nautilus.live.execution_gate import validate_mainnet_evidence  # noqa: E402
+
+assert str(Path(sys.modules["scripts.derive_mainnet_evidence"].__file__).resolve()) == str(
+    (Path(_PROJECT_ROOT) / "scripts" / "derive_mainnet_evidence.py").resolve()
+), "test_derive_mainnet_evidence imported scripts.derive_mainnet_evidence from the WRONG root"
 
 
 def _write_snapshot(sessions_dir: Path, session_id: str, snapshot: dict) -> Path:
