@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
+import useStore from '../hooks/useStore'
 import useDepthHistory, { columnFromApiRow, isDepthHistorySeeded, seedDepthHistory } from '../hooks/useDepthHistory'
 import type { Column } from '../hooks/useDepthHistory'
 import { formatPriceLevel } from '../utils/format'
@@ -13,6 +14,10 @@ const ASK_COLOR = '#f43f5e'  // --color-dom-ask
 const PRICE_COLOR = '#f59e0b' // --color-dom-price
 const BG_COLOR = '#0b1220'
 const GAP_MARKER_COLOR = '#f59e0b' // amber — reconstructed-book sequence gap
+const TRADE_BUY_COLOR = '#22c55e'  // --color-dom-buy
+const TRADE_SELL_COLOR = '#ef4444' // --color-dom-sell
+const TRADE_BUY_STROKE = '#166534' // darker green — dot contrast
+const TRADE_SELL_STROKE = '#991b1b' // darker red — dot contrast
 
 // ── Persisted controls ───────────────────────────────────────────────────
 const WINDOWS: { key: string; label: string; cols: number }[] = [
@@ -28,9 +33,15 @@ const WINDOWS: { key: string; label: string; cols: number }[] = [
 const BUCKETS = [100, 500]
 const SCALES = ['log', 'linear'] as const
 
+// Shared sample interval — both the history hook's polling cadence AND the
+// trade-overlay time-matching tolerance derive from this single source, so
+// they never drift apart (was duplicated as two separate literal `1000`s).
+const SAMPLE_INTERVAL_MS = 1000
+
 const LS_WINDOW_KEY = 'rtbflow_liquidity_heatmap_window'
 const LS_BUCKET_KEY = 'rtbflow_liquidity_heatmap_bucket'
 const LS_SCALE_KEY = 'rtbflow_liquidity_heatmap_scale'
+const LS_TRADES_KEY = 'rtbflow_liquidity_heatmap_trades'
 
 // Number of price buckets visible above/below current price row (visible window).
 const VISIBLE_ROWS_HALF = 20
@@ -39,6 +50,78 @@ function clamp01(v: number) {
   if (v < 0) return 0
   if (v > 1) return 1
   return v
+}
+
+// ── Aggressive-trade overlay geometry (pure, unit-tested) ─────────────────
+// Maps a single aggressive trade to canvas coordinates, reusing the EXACT
+// column-index → x and price → y math the heatmap's draw() uses for cells and
+// the price line. Returns null when the trade falls outside the visible time
+// window (± one sample interval of tolerance) or the visible price window —
+// callers skip those trades. Kept pure so the alignment math is testable
+// outside the canvas closure.
+export interface TradeXYContext {
+  columns: { ts: number }[]
+  startColIdx: number
+  cols: number          // activeWindow.cols
+  gutterWidth: number
+  colWidth: number
+  topBucket: number
+  bucketSize: number
+  rowHeight: number
+  height: number
+  sampleIntervalMs: number
+}
+
+export function tradeToXY(
+  trade: { timestamp: number; price: number },
+  ctx: TradeXYContext,
+): { x: number; y: number } | null {
+  const {
+    columns, startColIdx, cols, gutterWidth, colWidth,
+    topBucket, bucketSize, rowHeight, height, sampleIntervalMs,
+  } = ctx
+  const lastIdx = columns.length - 1
+  if (lastIdx < startColIdx) return null
+
+  const firstTs = columns[startColIdx].ts
+  const lastTs = columns[lastIdx].ts
+  // Extend the accepted window by 2x the sample interval: trade timestamps
+  // are Binance SERVER time while live column ts are the client's
+  // `Date.now()`, so the tolerance must absorb clock skew on top of the
+  // ~1s sampling lag — not just the lag alone. Nearest-column pinning
+  // (below) already prevents phantom columns from a wider tolerance; 2x
+  // only avoids silently dropping a just-arrived right-edge trade.
+  const tol = 2 * sampleIntervalMs
+  if (trade.timestamp < firstTs - tol || trade.timestamp > lastTs + tol) return null
+
+  // Nearest visible column by ts. Columns are ascending in ts, so once we pass
+  // the trade timestamp the distance only grows — we can stop early.
+  let bestIdx = startColIdx
+  let bestDelta = Math.abs(columns[startColIdx].ts - trade.timestamp)
+  for (let i = startColIdx + 1; i <= lastIdx; i++) {
+    const d = Math.abs(columns[i].ts - trade.timestamp)
+    if (d < bestDelta) {
+      bestDelta = d
+      bestIdx = i
+    }
+    if (columns[i].ts > trade.timestamp) break
+  }
+
+  const xIdx = cols - (columns.length - bestIdx)
+  const x = gutterWidth + xIdx * colWidth + colWidth / 2
+
+  // Same interpolation as the price line: continuous within the bucket row.
+  const y = (topBucket + bucketSize / 2 - trade.price) / bucketSize * rowHeight
+  if (y < 0 || y > height) return null
+
+  return { x, y }
+}
+
+// Radius scaled by trade size: ~1 BTC → a small ~4px dot, whales clearly
+// larger, capped so dots never swamp the cells beneath them.
+export function tradeRadius(quantity: number): number {
+  const q = quantity > 0 ? quantity : 0
+  return Math.max(2, Math.min(9, 2 + Math.sqrt(q) * 2))
 }
 
 function normalize(qty: number, maxQty: number, scale: 'log' | 'linear') {
@@ -60,13 +143,19 @@ export default function LiquidityHeatmap() {
     const stored = localStorage.getItem(LS_SCALE_KEY)
     return (SCALES as readonly string[]).includes(stored || '') ? (stored as 'log' | 'linear') : 'log'
   })
+  const [showTrades, setShowTrades] = useState(() => {
+    const stored = localStorage.getItem(LS_TRADES_KEY)
+    if (stored === 'true') return true
+    if (stored === 'false') return false
+    return true // default ON
+  })
 
   const activeWindow = WINDOWS.find((w) => w.key === windowKey) || WINDOWS[0]
 
   const { columns, connected, revision } = useDepthHistory({
     maxCols: activeWindow.cols,
     bucketSize,
-    sampleIntervalMs: 1000,
+    sampleIntervalMs: SAMPLE_INTERVAL_MS,
   })
 
   const canvasRef = useRef<HTMLCanvasElement>(null)
@@ -134,6 +223,13 @@ export default function LiquidityHeatmap() {
     if (s === scale) return
     setScale(s)
     localStorage.setItem(LS_SCALE_KEY, s)
+  }
+  const handleTrades = () => {
+    setShowTrades((prev) => {
+      const next = !prev
+      localStorage.setItem(LS_TRADES_KEY, String(next))
+      return next
+    })
   }
 
   // ── Canvas drawing ────────────────────────────────────────────────────
@@ -260,12 +356,54 @@ export default function LiquidityHeatmap() {
       const y = r * rowHeight + rowHeight / 2
       ctx.fillText(formatPriceLevel(bucketPrice), gutterWidth - 6, y)
     }
+
+    // ── Aggressive-trade overlay ──────────────────────────────────────────
+    // Drawn LAST so dots sit on top of cells / price line / gap ticks / axis
+    // labels. Trades are read at draw time via getState() rather than a store
+    // subscription: subscribing to `aggressiveOrders` would trigger ~10
+    // redraws/sec (the 100ms flush). The overlay instead refreshes on the
+    // existing ~1s revision-driven redraw — acceptable latency for a
+    // monitoring view. So `aggressiveOrders` is intentionally NOT in the deps.
+    if (showTrades && columns.length > 0) {
+      const trades = useStore.getState().aggressiveOrders
+      const xyCtx: TradeXYContext = {
+        columns,
+        startColIdx,
+        cols: activeWindow.cols,
+        gutterWidth,
+        colWidth,
+        topBucket,
+        bucketSize,
+        rowHeight,
+        height,
+        sampleIntervalMs: SAMPLE_INTERVAL_MS,
+      }
+      ctx.lineWidth = 0.5
+      // `aggressiveOrders` is newest-first. Iterate NEWEST-last (reverse
+      // index, non-mutating — no `.reverse()` on the store's array) so that
+      // when two trades land on/near the same pixel, the NEWEST dot paints
+      // on top of older ones instead of being occluded by them.
+      for (let i = trades.length - 1; i >= 0; i--) {
+        const t = trades[i]
+        if (!t || typeof t.price !== 'number' || typeof t.timestamp !== 'number') continue
+        const xy = tradeToXY(t, xyCtx)
+        if (!xy) continue
+        const isBuy = t.side === 'BUY'
+        const r = tradeRadius(t.quantity)
+        ctx.fillStyle = hexToRgba(isBuy ? TRADE_BUY_COLOR : TRADE_SELL_COLOR, 0.75)
+        ctx.beginPath()
+        ctx.arc(xy.x, xy.y, r, 0, Math.PI * 2)
+        ctx.fill()
+        ctx.strokeStyle = hexToRgba(isBuy ? TRADE_BUY_STROKE : TRADE_SELL_STROKE, 0.9)
+        ctx.stroke()
+      }
+    }
     // `revision` is included so this callback identity — and therefore the
     // redraw effect below — changes on every sample, even though the
     // `columns` array reference from useDepthHistory can stay stable while
     // the buffer is below its window size (module singleton mutates in
     // place). Do not rely on `columns` identity alone to detect new data.
-  }, [columns, revision, bucketSize, scale, activeWindow.cols])
+  }, [columns, revision, bucketSize, scale, showTrades, activeWindow.cols])
 
   const drawRef = useRef(draw)
   useEffect(() => {
@@ -290,7 +428,7 @@ export default function LiquidityHeatmap() {
   // see the comment on `draw`'s deps above.
   useEffect(() => {
     draw()
-  }, [columns, revision, bucketSize, scale, connected, activeWindow.cols, draw])
+  }, [columns, revision, bucketSize, scale, showTrades, connected, activeWindow.cols, draw])
 
   const hasData = columns.length > 0
 
@@ -382,6 +520,29 @@ export default function LiquidityHeatmap() {
               {s}
             </button>
           ))}
+        </div>
+
+        {/* Trades overlay toggle */}
+        <div role="group" aria-label="trades" style={{ display: 'flex', gap: '2px' }}>
+          <button
+            onClick={handleTrades}
+            title="Toggle aggressive-trade overlay"
+            aria-pressed={showTrades}
+            style={{
+              background: showTrades ? '#1e3a5f' : 'transparent',
+              color: showTrades ? '#60a5fa' : TEXT_DIM,
+              border: `1px solid ${showTrades ? '#3b82f6' : BORDER}`,
+              borderRadius: '3px',
+              padding: '1px 5px',
+              fontSize: '9px',
+              fontWeight: showTrades ? 700 : 400,
+              cursor: 'pointer',
+              lineHeight: '1.5',
+              textTransform: 'uppercase',
+            }}
+          >
+            TRADES
+          </button>
         </div>
       </div>
 

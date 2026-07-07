@@ -4,7 +4,7 @@
  */
 import { describe, it, expect, beforeAll, beforeEach, afterEach, vi } from 'vitest'
 import { render, screen, fireEvent, act, waitFor } from '@testing-library/react'
-import LiquidityHeatmap from './LiquidityHeatmap'
+import LiquidityHeatmap, { tradeToXY, tradeRadius } from './LiquidityHeatmap'
 import DomPanel from './DomPanel'
 import useStore from '../hooks/useStore'
 import { __resetDepthHistoryForTest } from '../hooks/useDepthHistory'
@@ -239,6 +239,111 @@ describe('LiquidityHeatmap — historical seed on mount', () => {
     // Remount must NOT trigger a second fetch — the bucket is already
     // marked seeded even though the first response had zero columns.
     expect(global.fetch).toHaveBeenCalledTimes(1)
+  })
+})
+
+// ── Aggressive-trade overlay: TRADES toggle ────────────────────────────
+describe('LiquidityHeatmap — TRADES overlay toggle', () => {
+  const LS_TRADES_KEY = 'rtbflow_liquidity_heatmap_trades'
+
+  beforeEach(() => {
+    __resetDepthHistoryForTest()
+    localStorage.removeItem(LS_TRADES_KEY)
+    useStore.setState({
+      connected: true,
+      price: { last: 100000, mark: 100000, funding_rate: 0, next_funding: 0 },
+      dom: emptyDom,
+    })
+  })
+
+  afterEach(() => {
+    localStorage.removeItem(LS_TRADES_KEY)
+    __resetDepthHistoryForTest()
+  })
+
+  it('renders the TRADES toggle, ON by default when no stored pref', () => {
+    render(<LiquidityHeatmap />)
+    const btn = screen.getByRole('button', { name: 'TRADES' })
+    expect(btn).toBeInTheDocument()
+    expect(btn).toHaveAttribute('aria-pressed', 'true')
+  })
+
+  it('toggling persists the preference to localStorage', () => {
+    render(<LiquidityHeatmap />)
+    const btn = screen.getByRole('button', { name: 'TRADES' })
+
+    fireEvent.click(btn)
+    expect(localStorage.getItem(LS_TRADES_KEY)).toBe('false')
+    expect(btn).toHaveAttribute('aria-pressed', 'false')
+
+    fireEvent.click(btn)
+    expect(localStorage.getItem(LS_TRADES_KEY)).toBe('true')
+    expect(btn).toHaveAttribute('aria-pressed', 'true')
+  })
+
+  it('reads the stored OFF preference on mount', () => {
+    localStorage.setItem(LS_TRADES_KEY, 'false')
+    render(<LiquidityHeatmap />)
+    expect(screen.getByRole('button', { name: 'TRADES' })).toHaveAttribute('aria-pressed', 'false')
+  })
+})
+
+// ── Aggressive-trade overlay: pure geometry helpers ────────────────────
+describe('tradeToXY / tradeRadius', () => {
+  const baseCtx = {
+    columns: [{ ts: 1000 }, { ts: 2000 }, { ts: 3000 }],
+    startColIdx: 0,
+    cols: 3,
+    gutterWidth: 64,
+    colWidth: 100,
+    topBucket: 100200,
+    bucketSize: 100,
+    rowHeight: 10,
+    height: 410,
+    sampleIntervalMs: 1000,
+  }
+
+  it('maps an in-range trade to the nearest column center and interpolated y', () => {
+    const xy = tradeToXY({ timestamp: 2000, price: 100000 }, baseCtx)
+    // nearest col idx = 1 → xIdx = 3 - (3 - 1) = 1 → x = 64 + 100 + 50 = 214
+    expect(xy).not.toBeNull()
+    expect(xy.x).toBeCloseTo(214)
+    // y = (100200 + 50 - 100000)/100 * 10 = 25
+    expect(xy.y).toBeCloseTo(25)
+  })
+
+  it('pins the newest trade to the right-edge column', () => {
+    const xy = tradeToXY({ timestamp: 3000, price: 100200 }, baseCtx)
+    // nearest col idx = 2 → xIdx = 2 → x = 64 + 200 + 50 = 314
+    expect(xy.x).toBeCloseTo(314)
+  })
+
+  it('returns null when the trade time is beyond the visible window + tolerance', () => {
+    // Tolerance is 2x sampleIntervalMs (clock-skew + sampling-lag headroom).
+    // lastTs=3000, tol=2000 → cutoff 5000
+    expect(tradeToXY({ timestamp: 5001, price: 100000 }, baseCtx)).toBeNull()
+    // firstTs=1000, tol=2000 → cutoff -1000
+    expect(tradeToXY({ timestamp: -1001, price: 100000 }, baseCtx)).toBeNull()
+  })
+
+  it('accepts a very-recent trade just past the last column within tolerance', () => {
+    const xy = tradeToXY({ timestamp: 3500, price: 100000 }, baseCtx)
+    expect(xy).not.toBeNull()
+    expect(xy.x).toBeCloseTo(314) // still the right-edge column
+  })
+
+  it('returns null when the price is outside the visible price window', () => {
+    // Far above → y negative
+    expect(tradeToXY({ timestamp: 2000, price: 200000 }, baseCtx)).toBeNull()
+    // Far below → y beyond height
+    expect(tradeToXY({ timestamp: 2000, price: 50000 }, baseCtx)).toBeNull()
+  })
+
+  it('scales radius by size, clamped to [2, 9]', () => {
+    expect(tradeRadius(0)).toBe(2)
+    expect(tradeRadius(1)).toBeCloseTo(4)   // 2 + sqrt(1)*2
+    expect(tradeRadius(100)).toBe(9)         // clamped
+    expect(tradeRadius(-5)).toBe(2)          // negative guarded
   })
 })
 
