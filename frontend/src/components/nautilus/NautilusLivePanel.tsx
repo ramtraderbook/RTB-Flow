@@ -15,6 +15,7 @@
 import { useMemo, useState, useEffect, useRef } from 'react'
 import useNautilusLive from '../../hooks/useNautilusLive'
 import useNautilusSessionState from '../../hooks/useNautilusSessionState'
+import useLiveApiToken from '../../hooks/useLiveApiToken'
 import EquityCurveChart from '../generator/EquityCurveChart'
 import RollingMetricsBar from './RollingMetricsBar'
 import TradesDetailTable from './TradesDetailTable'
@@ -26,6 +27,7 @@ import FlattenAllButton from './FlattenAllButton'
 import ExecutionGatePanel from './ExecutionGatePanel'
 import AccountStatusPanel from './AccountStatusPanel'
 import RiskLimitConfig from './RiskLimitConfig'
+import LiveApiTokenInput from './LiveApiTokenInput'
 import { formatNumber, formatUSD } from '../../utils/format'
 
 // ── Shared styles ──────────────────────────────────────────────────────────────
@@ -87,23 +89,53 @@ function StatusBar({ state, isConnected }: { state: any; isConnected: boolean })
     )
   }
 
-  const mode = state.mode === 'paper' ? 'PAPER' : state.mode === 'testnet' ? 'TESTNET' : 'MAINNET'
+  // "reconciliation_refused" (and any other diagnostic status that is NOT an
+  // alive state) must NEVER render the confident green "LIVE" state — this is
+  // the mainnet arm-refusal diagnostic snapshot (top-level status/reason, no
+  // node ever ran). Alive states are ONLY "running" and "exit_wedged"
+  // (JD C1 — a real refusal must not render green "LIVE").
+  const ALIVE_STATUSES = ['running', 'exit_wedged']
+  if (!ALIVE_STATUSES.includes(state.status)) {
+    const isRefused = state.status === 'reconciliation_refused'
+    return (
+      <div style={{ ...CARD, display: 'flex', alignItems: 'center', gap: 10, marginBottom: 8, borderColor: '#7f1d1d' }}>
+        <div style={{ width: 10, height: 10, borderRadius: '50%', background: '#ef4444' }} />
+        <span style={{ color: '#ef4444', fontFamily: 'monospace', fontSize: 12, letterSpacing: '0.1em', fontWeight: 700 }}>
+          {isRefused ? 'ARM REFUSED — node exited' : `NOT LIVE (${state.status ?? 'unknown'})`}
+        </span>
+      </div>
+    )
+  }
+
+  const mode = state.mode === 'paper' ? 'PAPER' : state.mode === 'testnet' ? 'TESTNET' : state.mode === 'mainnet' ? 'MAINNET' : 'UNKNOWN'
   // MAINNET is real capital — always danger-red, never green (JD regression
   // fix, ui-operator-contract "Danger State Styling"). TESTNET stays amber.
   // PAPER has no real capital at risk — neutral/safe green, never red/amber
   // (paso8-real-execution-cockpit Finding 2: a running paper session must not
-  // show danger styling).
-  const modeColor = state.mode === 'paper' ? '#22c55e' : state.mode === 'testnet' ? '#f59e0b' : '#ef4444'
+  // show danger styling). UNKNOWN mode (T1) must render neutrally — NEVER
+  // fall back to the scary MAINNET label when the mode is simply not
+  // reported yet.
+  const modeColor = state.mode === 'paper' ? '#22c55e' : state.mode === 'testnet' ? '#f59e0b' : state.mode === 'mainnet' ? '#ef4444' : '#64748b'
+
+  // JD round-2 NEW-2: exit_wedged is ALIVE (node kept running deliberately —
+  // see ExitWedgedAlert) but is NOT "everything fine". Rendering the same
+  // confident green pulsing "LIVE" dot/label here would contradict the red
+  // ExitWedgedAlert banner right above it — a mixed signal an operator could
+  // misread as "the wedge banner is stale, the status bar says all clear".
+  // Use amber, not green, and label it distinctly while the panel stays alive.
+  const isWedged = state.status === 'exit_wedged'
+  const dotColor = isWedged ? '#f59e0b' : '#22c55e'
+  const liveLabel = isWedged ? 'LIVE (WEDGED)' : 'LIVE'
 
   return (
     <div style={{ ...CARD, display: 'flex', alignItems: 'center', gap: 14, marginBottom: 8, flexWrap: 'wrap' }}>
       <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
         <div style={{
-          width: 10, height: 10, borderRadius: '50%', background: '#22c55e',
-          boxShadow: '0 0 6px #22c55e',
+          width: 10, height: 10, borderRadius: '50%', background: dotColor,
+          boxShadow: `0 0 6px ${dotColor}`,
         }} />
-        <span style={{ color: '#22c55e', fontFamily: 'monospace', fontSize: 12, letterSpacing: '0.1em', fontWeight: 700 }}>
-          LIVE
+        <span style={{ color: dotColor, fontFamily: 'monospace', fontSize: 12, letterSpacing: '0.1em', fontWeight: 700 }}>
+          {liveLabel}
         </span>
       </div>
       <span className="text-fg-dim" style={{ fontFamily: 'monospace', fontSize: 11 }}>
@@ -361,6 +393,83 @@ function BottomTabs({ state }: { state: any }) {
   )
 }
 
+// ── Safety banners: reconciliation refusal + exit_wedged ────────────────────────
+
+/**
+ * ReconciliationAlert — surfaces a mainnet-arm refusal instead of letting it
+ * silently vanish (JD-style honesty guard).
+ *
+ * CRITICAL (JD C1): the backend NEVER writes a nested `reconciliation.status`
+ * for a refusal. The refusal diagnostic snapshot (scripts/run_live_nautilus.py
+ * `_handle_mainnet_reconciliation`) writes `status`/`reason` at the TOP LEVEL
+ * of the snapshot, replacing the whole file (there is no `node.run()`, so
+ * there is no nested `reconciliation` field at all on that snapshot). The
+ * normal-path `reconciliation` field (`{outcome, persisted_position,
+ * portfolio}`) is a DIFFERENT, non-refusal shape used only for an informational
+ * note on the happy path. Gating the critical alarm on the nested shape means
+ * a real refusal never fires it — fixed here to read the top-level snapshot.
+ */
+function ReconciliationAlert({ state }: { state: any }) {
+  if (!state || state.status !== 'reconciliation_refused') return null
+  const reason = state.reason ?? 'Reconciliation refused arming — see backend logs.'
+  return (
+    <div
+      role="alert"
+      style={{
+        background: '#450a0a',
+        border: '2px solid #7f1d1d',
+        borderRadius: 6,
+        padding: '10px 14px',
+        marginBottom: 8,
+        fontFamily: 'monospace',
+      }}
+    >
+      <div style={{ color: '#f87171', fontSize: 12, fontWeight: 700, letterSpacing: '0.05em' }}>
+        RECONCILIATION REFUSED — ARM ABORTED
+      </div>
+      <div style={{ color: '#fca5a5', fontSize: 11, marginTop: 4 }}>{reason}</div>
+      {(state.persisted_position !== undefined || state.portfolio !== undefined) && (
+        <div style={{ color: '#fca5a5', fontSize: 11, marginTop: 4, opacity: 0.85 }}>
+          persisted_position: {state.persisted_position === null || state.persisted_position === undefined
+            ? 'none'
+            : JSON.stringify(state.persisted_position)}
+          {' · '}
+          portfolio: {state.portfolio ?? '—'}
+        </div>
+      )}
+    </div>
+  )
+}
+
+/**
+ * ExitWedgedAlert — `status === 'exit_wedged'` means the backend deliberately
+ * kept the node ALIVE (not offline) because an exit could not be confirmed —
+ * the operator must be alarmed and act (e.g. Flatten All), not shown a bland
+ * "waiting for data" placeholder.
+ */
+function ExitWedgedAlert() {
+  return (
+    <div
+      role="alert"
+      style={{
+        background: '#450a0a',
+        border: '2px solid #7f1d1d',
+        borderRadius: 6,
+        padding: '10px 14px',
+        marginBottom: 8,
+        fontFamily: 'monospace',
+      }}
+    >
+      <div style={{ color: '#f87171', fontSize: 12, fontWeight: 700, letterSpacing: '0.05em' }}>
+        EXIT WEDGED — position exit could not be confirmed
+      </div>
+      <div style={{ color: '#fca5a5', fontSize: 11, marginTop: 4 }}>
+        The node stayed alive so you can act. Check the position and consider Flatten All.
+      </div>
+    </div>
+  )
+}
+
 // ── NautilusLivePanel ──────────────────────────────────────────────────────────
 
 /**
@@ -379,18 +488,76 @@ export default function NautilusLivePanel({ sessionId = null }: { sessionId?: st
   const sessionHook = useNautilusSessionState(perSessionId)
 
   const { state, isConnected } = perSessionId ? sessionHook : liveHook
-  const isRunning = isConnected && state && state.status === 'running'
+  // exit_wedged is ALIVE-but-alarmed, not offline/waiting — the backend
+  // deliberately keeps a wedged node running so the operator can act.
+  const isRunning = Boolean(isConnected && state && (state.status === 'running' || state.status === 'exit_wedged'))
+  const isExitWedged = isConnected && state?.status === 'exit_wedged'
   const [cockpitMode, setCockpitMode] = useState<CockpitMode>('paper')
+  const { token, setToken } = useLiveApiToken()
+
+  // Mainnet/testnet danger chrome is driven by the RUNNING session's actual
+  // mode (state.mode), never the operator's local ModeSelector dropdown.
+  const runningMode = isRunning ? state?.mode : null
+  const isMainnetRunning = runningMode === 'mainnet'
+  const isTestnetRunning = runningMode === 'testnet'
+
+  const panelStyle: Record<string, any> = { padding: '12px 16px', maxWidth: 1400, margin: '0 auto' }
+  if (isMainnetRunning) {
+    panelStyle.border = '2px solid #ef4444'
+    panelStyle.borderRadius = 8
+  } else if (isTestnetRunning) {
+    panelStyle.border = '2px solid #f59e0b'
+    panelStyle.borderRadius = 8
+  }
+
+  const flattenStatus = state
+    ? {
+        flatten_last_result: state.flatten_last_result,
+        flatten_last_error: state.flatten_last_error,
+        flatten_execution_failure_count: state.flatten_execution_failure_count,
+        flatten_retry_count: state.flatten_retry_count,
+        flatten_last_attempt_ts: state.flatten_last_attempt_ts,
+      }
+    : null
 
   return (
-    <div style={{ padding: '12px 16px', maxWidth: 1400, margin: '0 auto' }}>
-      {/* TOP ZONE: ModeSelector + ControlBar + FlattenAll + StatusBar + RollingMetricsBar */}
+    <div style={panelStyle}>
+      {isMainnetRunning && (
+        <div
+          role="alert"
+          style={{
+            background: '#450a0a',
+            border: '2px solid #ef4444',
+            borderRadius: 6,
+            padding: '8px 14px',
+            marginBottom: 8,
+            color: '#f87171',
+            fontFamily: 'monospace',
+            fontSize: 12,
+            fontWeight: 700,
+            letterSpacing: '0.08em',
+            textAlign: 'center',
+          }}
+        >
+          LIVE MAINNET — REAL CAPITAL
+        </div>
+      )}
+      <ReconciliationAlert state={state} />
+      {isExitWedged && <ExitWedgedAlert />}
+
+      {/* TOP ZONE: token + ModeSelector + ControlBar + FlattenAll + StatusBar + RollingMetricsBar */}
+      <LiveApiTokenInput token={token} onChange={setToken} />
       <ModeSelector onModeChange={setCockpitMode} disabled={isRunning} />
       <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
         <div style={{ flex: 1 }}>
-          <ControlBar state={state} mode={cockpitMode} />
+          <ControlBar state={state} mode={cockpitMode} sessionId={perSessionId} token={token} />
         </div>
-        <FlattenAllButton isSessionRunning={Boolean(isRunning)} sessionId={perSessionId} />
+        <FlattenAllButton
+          isSessionRunning={Boolean(isRunning)}
+          sessionId={perSessionId}
+          token={token}
+          flattenStatus={flattenStatus}
+        />
       </div>
       <StatusBar state={state} isConnected={isConnected} />
 

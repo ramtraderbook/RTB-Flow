@@ -983,8 +983,13 @@ async def ws_live(websocket: WebSocket) -> None:
     changes (avoids redundant JSON serialization on every tick).
 
     Message format:
-        {"type": "snapshot", "data": {...}}  — motor running
+        {"type": "snapshot", "data": {...}}  — motor running, exit_wedged, OR
+                                                a reconciliation_refused
+                                                diagnostic (JD round-2 NEW-1:
+                                                pass through so the refusal
+                                                reason is not masked as offline)
         {"type": "offline"}                  — motor not running / file absent
+                                                / stale-orphan snapshot
     """
     await websocket.accept()
     logger.info("WS /ws/nautilus/live: client connected")
@@ -1015,6 +1020,18 @@ async def ws_live(websocket: WebSocket) -> None:
             if file_changed:
                 last_mtime = mtime
                 snapshot = _read_snapshot()
+
+            if snapshot.get("status") == "reconciliation_refused":
+                # A deliberate mainnet arm-refusal diagnostic, not a stale/dead
+                # node — _snapshot_is_fresh() returns False for it (it is not in
+                # _ALIVE_STATUSES by design; broadening _ALIVE_STATUSES would
+                # wrongly mark it "alive" everywhere else). Pass the snapshot
+                # through unchanged so the operator sees the refusal reason
+                # instead of a misleading "ENGINE OFFLINE".
+                if file_changed or last_status != "reconciliation_refused":
+                    last_status = "reconciliation_refused"
+                    await websocket.send_json({"type": "snapshot", "data": snapshot})
+                continue
 
             if not _snapshot_is_fresh(snapshot):
                 # Offline status OR stale/orphan snapshot (frozen data on disk).

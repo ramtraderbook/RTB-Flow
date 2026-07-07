@@ -105,6 +105,36 @@ describe('FlattenAllButton', () => {
     expect(status.style.color).not.toBe('rgb(74, 222, 128)') // never green for a non-success ack
   })
 
+  // ── T3: positive allow-list — an empty/HTML/2xx-without-status body must NOT render green ──
+
+  it('T3: does NOT show success on a 2xx response with an empty body ({}) — allow-list, not deny-list', async () => {
+    const user = userEvent.setup()
+    global.fetch = mockFetch({
+      '/api/nautilus/live/flatten': {}, // 2xx, no `status` field at all
+    })
+
+    render(<FlattenAllButton isSessionRunning />)
+    await user.click(screen.getByRole('button', { name: 'Flatten All' }))
+
+    const status = await screen.findByRole('status')
+    expect(status).not.toHaveTextContent(/flatten signal sent/i)
+    expect(status.style.color).not.toBe('rgb(74, 222, 128)')
+  })
+
+  it('T3: shows success ONLY on the exact backend success value "flatten_requested"', async () => {
+    const user = userEvent.setup()
+    global.fetch = mockFetch({
+      '/api/nautilus/live/flatten': { status: 'flatten_requested' },
+    })
+
+    render(<FlattenAllButton isSessionRunning />)
+    await user.click(screen.getByRole('button', { name: 'Flatten All' }))
+
+    const status = await screen.findByRole('status')
+    expect(status).toHaveTextContent(/flatten signal sent/i)
+    expect(status.style.color).toBe('rgb(74, 222, 128)')
+  })
+
   it('threads sessionId into the flatten POST as ?session_id=', async () => {
     const user = userEvent.setup()
     const calls = []
@@ -122,5 +152,89 @@ describe('FlattenAllButton', () => {
       expect(calls).toHaveLength(1)
     })
     expect(calls[0]).toContain('session_id=momentum_long_001')
+  })
+
+  it('sends X-RTB-Live-Token header when token is set', async () => {
+    const user = userEvent.setup()
+    const calls = []
+    global.fetch = mockFetch({
+      '/api/nautilus/live/flatten': (url, init) => {
+        calls.push(init?.headers)
+        return { status: 'flatten_requested' }
+      },
+    })
+
+    render(<FlattenAllButton isSessionRunning token="secret-token" />)
+    await user.click(screen.getByRole('button', { name: 'Flatten All' }))
+
+    await waitFor(() => expect(calls).toHaveLength(1))
+    expect(calls[0]['X-RTB-Live-Token']).toBe('secret-token')
+  })
+
+  it('sends no auth header when token is empty', async () => {
+    const user = userEvent.setup()
+    const calls = []
+    global.fetch = mockFetch({
+      '/api/nautilus/live/flatten': (url, init) => {
+        calls.push(init?.headers)
+        return { status: 'flatten_requested' }
+      },
+    })
+
+    render(<FlattenAllButton isSessionRunning />)
+    await user.click(screen.getByRole('button', { name: 'Flatten All' }))
+
+    await waitFor(() => expect(calls).toHaveLength(1))
+    expect(calls[0]['X-RTB-Live-Token']).toBeUndefined()
+  })
+
+  it('shows an "unauthorized" message on a 401 response', async () => {
+    const user = userEvent.setup()
+    global.fetch = mockFetch({
+      '/api/nautilus/live/flatten': () => ({ ok: false, status: 401, body: {} }),
+    })
+
+    render(<FlattenAllButton isSessionRunning />)
+    await user.click(screen.getByRole('button', { name: 'Flatten All' }))
+
+    const status = await screen.findByRole('status')
+    expect(status).toHaveTextContent(/unauthorized/i)
+    expect(status.style.color).not.toBe('rgb(74, 222, 128)')
+  })
+
+  it('shows a persistent DANGER alert (never green) when the snapshot reports an execution failure, even without clicking', () => {
+    render(
+      <FlattenAllButton
+        isSessionRunning
+        flattenStatus={{ flatten_execution_failure_count: 2, flatten_last_result: 'error' }}
+      />,
+    )
+
+    const status = screen.getByRole('status')
+    expect(status).toHaveTextContent(/failed.*retrying/i)
+    expect(status.style.color).not.toBe('rgb(74, 222, 128)')
+  })
+
+  it('overrides a green POST-response ack when the snapshot indicates execution failure', async () => {
+    const user = userEvent.setup()
+    global.fetch = mockFetch({
+      '/api/nautilus/live/flatten': { status: 'flatten_requested' },
+    })
+
+    const { rerender } = render(
+      <FlattenAllButton isSessionRunning flattenStatus={null} />,
+    )
+    await user.click(screen.getByRole('button', { name: 'Flatten All' }))
+    expect(await screen.findByRole('status')).toHaveTextContent(/flatten signal sent/i)
+
+    rerender(
+      <FlattenAllButton
+        isSessionRunning
+        flattenStatus={{ flatten_execution_failure_count: 1 }}
+      />,
+    )
+    const status = screen.getByRole('status')
+    expect(status).toHaveTextContent(/failed.*retrying/i)
+    expect(status.style.color).not.toBe('rgb(74, 222, 128)')
   })
 })

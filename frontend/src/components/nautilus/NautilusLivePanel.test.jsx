@@ -73,7 +73,14 @@ vi.mock('./ModeSelector', () => ({
 }))
 
 vi.mock('./FlattenAllButton', () => ({
-  default: () => <div data-testid="flatten-all-stub" />,
+  default: ({ isSessionRunning, sessionId, flattenStatus }) => (
+    <div
+      data-testid="flatten-all-stub"
+      data-running={String(Boolean(isSessionRunning))}
+      data-session-id={sessionId ?? 'null'}
+      data-execution-failure-count={flattenStatus?.flatten_execution_failure_count ?? 'null'}
+    />
+  ),
 }))
 
 vi.mock('./ExecutionGatePanel', () => ({
@@ -86,6 +93,10 @@ vi.mock('./AccountStatusPanel', () => ({
 
 vi.mock('./RiskLimitConfig', () => ({
   default: () => <div data-testid="risk-limit-stub" />,
+}))
+
+vi.mock('./LiveApiTokenInput', () => ({
+  default: () => <div data-testid="token-input-stub" />,
 }))
 
 // ── Shared state fixtures ─────────────────────────────────────────────────────
@@ -313,5 +324,159 @@ describe('NautilusLivePanel — StatusBar mode color', () => {
     expect(paperLabel.style.color).toBe('rgb(34, 197, 94)') // #22c55e
     expect(paperLabel.style.color).not.toBe('rgb(239, 68, 68)') // #ef4444 (danger-red)
     expect(paperLabel.style.color).not.toBe('rgb(245, 158, 11)') // #f59e0b (amber)
+  })
+
+  it('T1: renders UNKNOWN (not MAINNET) in neutral color when mode is undefined', () => {
+    const { mode, ...rest } = RUNNING_STATE
+    setHook({ ...rest }, true)
+    render(<NautilusLivePanel />)
+    expect(screen.queryByText('MAINNET')).not.toBeInTheDocument()
+    const unknownLabel = screen.getByText('UNKNOWN')
+    expect(unknownLabel.style.color).toBe('rgb(100, 116, 139)') // #64748b (neutral)
+  })
+})
+
+// ── Reconciliation refusal + exit_wedged surfacing (paso8-real-cockpit-ui #3) ──
+
+describe('NautilusLivePanel — reconciliation + exit_wedged', () => {
+  afterEach(() => {
+    vi.restoreAllMocks()
+    vi.mocked(useNautilusLive).mockReturnValue({ state: null, isConnected: false })
+  })
+
+  it('renders a prominent RECONCILIATION REFUSED alert when the TOP-LEVEL snapshot status is reconciliation_refused (real backend shape)', () => {
+    // Real shape written by scripts/run_live_nautilus.py
+    // _handle_mainnet_reconciliation on refusal: status/reason are TOP-LEVEL
+    // on the snapshot — there is NO nested `reconciliation` key at all (the
+    // node never called node.run()).
+    //
+    // NOTE (JD round-2 NEW-1 C1 fix): this test hand-feeds `state` via the
+    // mocked useNautilusLive hook — it proves the PANEL renders correctly
+    // GIVEN that state, but does not by itself prove the WS transport can
+    // actually deliver a reconciliation_refused snapshot (the WS handler
+    // used to collapse it to `{"type":"offline"}`, which the real hook maps
+    // to `state: null` — see the now-fixed backend handler in
+    // backend_nautilus/api/live_routes.py `ws_live`). The end-to-end proof
+    // that the real hook delivers this exact shape as `state` (not null)
+    // lives in frontend/src/hooks/useNautilusLive.test.ts, which drives the
+    // hook's actual WS message handling with a fake WebSocket transport.
+    setHook(
+      {
+        status: 'reconciliation_refused',
+        strategy: RUNNING_STATE.strategy,
+        symbol: 'BTCUSDT-PERP',
+        mode: 'mainnet',
+        reason: 'position mismatch',
+        persisted_position: { side: 'long' },
+        portfolio: 'OPEN',
+        heartbeat_ts: Date.now(),
+        session_id: 's1',
+      },
+      true,
+    )
+    render(<NautilusLivePanel />)
+    expect(screen.getByText(/reconciliation refused/i)).toBeInTheDocument()
+    expect(screen.getByText('position mismatch')).toBeInTheDocument()
+  })
+
+  it('does not render the reconciliation alert on the normal-path snapshot shape (nested reconciliation.outcome, no top-level status)', () => {
+    setHook({ ...RUNNING_STATE, reconciliation: { outcome: 'resume_open', persisted_position: null, portfolio: 'FLAT' } }, true)
+    render(<NautilusLivePanel />)
+    expect(screen.queryByText(/reconciliation refused/i)).not.toBeInTheDocument()
+  })
+
+  it('StatusBar does NOT render green LIVE when status is reconciliation_refused — shows ARM REFUSED danger state instead', () => {
+    setHook(
+      {
+        status: 'reconciliation_refused',
+        strategy: 'x',
+        mode: 'mainnet',
+        reason: 'position mismatch',
+      },
+      true,
+    )
+    render(<NautilusLivePanel />)
+    expect(screen.queryByText('LIVE')).not.toBeInTheDocument()
+    expect(screen.getByText(/ARM REFUSED/i)).toBeInTheDocument()
+  })
+
+  it('treats status="exit_wedged" as ALIVE — running content renders, not the waiting placeholder', () => {
+    setHook({ ...RUNNING_STATE, status: 'exit_wedged' }, true)
+    render(<NautilusLivePanel />)
+    expect(screen.queryByText('Waiting for engine data...')).not.toBeInTheDocument()
+    expect(screen.getByTestId('rolling-metrics-stub')).toBeInTheDocument()
+  })
+
+  it('shows a prominent EXIT WEDGED alarm banner when status="exit_wedged"', () => {
+    setHook({ ...RUNNING_STATE, status: 'exit_wedged' }, true)
+    render(<NautilusLivePanel />)
+    expect(screen.getByText(/exit wedged/i)).toBeInTheDocument()
+  })
+
+  it('does not show the exit_wedged banner when running normally', () => {
+    setHook({ ...RUNNING_STATE, status: 'running' }, true)
+    render(<NautilusLivePanel />)
+    expect(screen.queryByText(/exit wedged/i)).not.toBeInTheDocument()
+  })
+
+  // JD round-2 NEW-2: StatusBar must not show the confident green "LIVE"
+  // pulse during exit_wedged — that would contradict the red ExitWedgedAlert
+  // banner rendered right above it (mixed signal).
+  it('StatusBar renders an amber "LIVE (WEDGED)" label, not plain green LIVE, when status="exit_wedged"', () => {
+    setHook({ ...RUNNING_STATE, status: 'exit_wedged' }, true)
+    render(<NautilusLivePanel />)
+    expect(screen.queryByText('LIVE')).not.toBeInTheDocument()
+    const wedgedLabel = screen.getByText(/LIVE \(WEDGED\)/i)
+    expect(wedgedLabel).toBeInTheDocument()
+    expect(wedgedLabel).toHaveStyle({ color: '#f59e0b' })
+  })
+
+  it('StatusBar renders plain green LIVE (not wedged label) when status="running"', () => {
+    setHook({ ...RUNNING_STATE, status: 'running' }, true)
+    render(<NautilusLivePanel />)
+    expect(screen.getByText('LIVE')).toBeInTheDocument()
+    expect(screen.queryByText(/LIVE \(WEDGED\)/i)).not.toBeInTheDocument()
+  })
+})
+
+// ── Mainnet running danger chrome (paso8-real-cockpit-ui #6) ───────────────────
+
+describe('NautilusLivePanel — mainnet running danger chrome', () => {
+  afterEach(() => {
+    vi.restoreAllMocks()
+    vi.mocked(useNautilusLive).mockReturnValue({ state: null, isConnected: false })
+  })
+
+  it('shows a "LIVE MAINNET — REAL CAPITAL" banner when the RUNNING session mode is mainnet', () => {
+    setHook({ ...RUNNING_STATE, mode: 'mainnet' }, true)
+    render(<NautilusLivePanel />)
+    expect(screen.getByText(/live mainnet.*real capital/i)).toBeInTheDocument()
+  })
+
+  it('does not show the mainnet banner for a running testnet session', () => {
+    setHook({ ...RUNNING_STATE, mode: 'testnet' }, true)
+    render(<NautilusLivePanel />)
+    expect(screen.queryByText(/live mainnet.*real capital/i)).not.toBeInTheDocument()
+  })
+
+  it('does not show the mainnet banner for a running paper session', () => {
+    setHook({ ...RUNNING_STATE, mode: 'paper' }, true)
+    render(<NautilusLivePanel />)
+    expect(screen.queryByText(/live mainnet.*real capital/i)).not.toBeInTheDocument()
+  })
+})
+
+// ── Flatten status thread-through (paso8-real-cockpit-ui #2) ───────────────────
+
+describe('NautilusLivePanel — flattenStatus thread-through', () => {
+  afterEach(() => {
+    vi.restoreAllMocks()
+    vi.mocked(useNautilusLive).mockReturnValue({ state: null, isConnected: false })
+  })
+
+  it('passes the snapshot flatten_* fields into FlattenAllButton', () => {
+    setHook({ ...RUNNING_STATE, flatten_execution_failure_count: 3 }, true)
+    render(<NautilusLivePanel />)
+    expect(screen.getByTestId('flatten-all-stub')).toHaveAttribute('data-execution-failure-count', '3')
   })
 })

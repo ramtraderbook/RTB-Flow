@@ -10,13 +10,24 @@
  *   stopping → both disabled, Stop label shows "Deteniendo..."
  *
  * "stopping" is a local flag set on Stop click; reset when WS reports offline.
+ *
+ * Per-session STOP + auth token (paso8-real-cockpit-ui #4/#5): when `sessionId`
+ * is provided, Stop targets that session (`?session_id=`) instead of the
+ * legacy singleton. Start deliberately stays singleton-only (paper/testnet
+ * launches always create/replace the legacy session). Both Start and Stop
+ * send `token` as header `X-RTB-Live-Token` when non-empty (opt-in
+ * RTB_LIVE_API_TOKEN gate) — a 401 response surfaces a clear "unauthorized"
+ * inline message rather than a silent failure.
  */
 import { useState, useEffect } from 'react'
 import type { CockpitMode } from './ModeSelector'
+import { buildLiveAuthHeaders, UNAUTHORIZED_MESSAGE } from '../../hooks/useLiveApiToken'
 
 interface ControlBarProps {
   state: any
   mode?: CockpitMode
+  sessionId?: string | null
+  token?: string | null
 }
 
 const CARD = {
@@ -45,7 +56,7 @@ const BTN_BASE = {
   letterSpacing: '0.05em',
 }
 
-export default function ControlBar({ state, mode }: ControlBarProps) {
+export default function ControlBar({ state, mode, sessionId = null, token = null }: ControlBarProps) {
   const [strategyList, setStrategyList] = useState<string[]>([])
   const [selectedStrategy, setSelectedStrategy] = useState('')
   const [capital, setCapital] = useState('')
@@ -64,20 +75,32 @@ export default function ControlBar({ state, mode }: ControlBarProps) {
       .catch(() => {})
   }, [])
 
-  // Reset local "stopping" state when WS reports the session is offline
+  // exit_wedged is ALIVE-but-alarmed (the backend deliberately keeps the node
+  // running so the operator can act), NOT a stopped/offline state — Stop must
+  // stay enabled and Start must stay disabled during a wedge (W1, mirrors
+  // NautilusLivePanel's isRunning derivation).
+  const isRunning = state?.status === 'running' || state?.status === 'exit_wedged'
+
+  // Reset local "stopping" state when WS reports the session is no longer alive
   useEffect(() => {
-    if (stopping && (!state || state.status !== 'running')) {
+    if (stopping && !isRunning) {
       setStopping(false)
     }
-  }, [state, stopping])
+  }, [state, stopping, isRunning])
 
-  const isRunning = state?.status === 'running'
+  // JD round-2 NEW-3: `reconciliation_refused` is a deliberate mainnet
+  // arm-refusal diagnostic snapshot — it is the ONLY record of WHY mainnet
+  // refused to arm. Launching a new (paper) session overwrites the legacy
+  // singleton snapshot file and destroys that diagnostic before the operator
+  // has a chance to read it. Disable Start while this diagnostic is showing;
+  // normal offline/stopped states are unaffected.
+  const isReconciliationRefused = state?.status === 'reconciliation_refused'
 
   // SAFETY BOUNDARY: mode === 'real' NEVER reaches this Start button either —
   // the backend hard-refuses mode=real over HTTP (paper-session-control), and
   // this UI never even attempts it. Real launch is CLI-only (ModeSelector
   // surfaces the CLI instructions instead).
-  const startDisabled = stopping || isRunning || !selectedStrategy || mode === 'real'
+  const startDisabled = stopping || isRunning || !selectedStrategy || mode === 'real' || isReconciliationRefused
   const stopDisabled  = stopping || !isRunning
 
   async function handleStart() {
@@ -90,12 +113,16 @@ export default function ControlBar({ state, mode }: ControlBarProps) {
     try {
       const res = await fetch('/api/nautilus/live/start', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', ...buildLiveAuthHeaders(token) },
         body: JSON.stringify(body),
       })
       if (!res.ok) {
-        const data = await res.json().catch(() => ({}))
-        setError(data.detail ?? `Error ${res.status}`)
+        if (res.status === 401) {
+          setError(UNAUTHORIZED_MESSAGE)
+        } else {
+          const data = await res.json().catch(() => ({}))
+          setError(data.detail ?? `Error ${res.status}`)
+        }
       }
     } catch {
       setError('Error de conexión')
@@ -106,8 +133,28 @@ export default function ControlBar({ state, mode }: ControlBarProps) {
     setError(null)
     setStopping(true)
     try {
-      await fetch('/api/nautilus/live/stop', { method: 'POST' })
+      const url = sessionId
+        ? `/api/nautilus/live/stop?session_id=${encodeURIComponent(sessionId)}`
+        : '/api/nautilus/live/stop'
+      const res = await fetch(url, {
+        method: 'POST',
+        headers: buildLiveAuthHeaders(token),
+      })
+      // W2: ANY non-2xx response (401, 400 invalid session_id — newly
+      // reachable via the ?session_id= path, 500, etc.) must surface an
+      // error AND reset `stopping` — otherwise the button wedges on
+      // "Deteniendo..." forever while the session never actually stopped.
+      if (res && !res.ok) {
+        if (res.status === 401) {
+          setError(UNAUTHORIZED_MESSAGE)
+        } else {
+          const data = await res.json().catch(() => ({}))
+          setError(data.detail ?? `Error ${res.status}`)
+        }
+        setStopping(false)
+      }
     } catch {
+      setError('Error de conexión')
       setStopping(false)
     }
   }
@@ -144,6 +191,7 @@ export default function ControlBar({ state, mode }: ControlBarProps) {
       <button
         onClick={handleStart}
         disabled={startDisabled}
+        title={isReconciliationRefused ? 'Clear the refusal diagnostic first — starting a new session will erase the arm-refusal record' : undefined}
         style={{
           ...BTN_BASE,
           background: startDisabled ? '#1e293b' : '#14532d',

@@ -18,41 +18,56 @@
  * caller's responsibility (see FlattenAllButton), because "2xx" and
  * "flatten actually happened" are not the same thing.
  *
- * Returns: { flattenAll, isPending, lastResult, lastError }
- *   flattenAll  — async () => void, POSTs immediately
- *   isPending   — true while the request is in flight
- *   lastResult  — parsed JSON body of the last successful (2xx) response, or null
- *   lastError   — error message string of the last failed response, or null
+ * Auth: when `token` is a non-empty string, the request carries header
+ * `X-RTB-Live-Token: <token>` (opt-in RTB_LIVE_API_TOKEN gate). Empty/absent
+ * token → no auth header at all (backward-compat). A 401 response is surfaced
+ * distinctly via `isUnauthorized` + a clear `lastError` message rather than a
+ * silent/generic failure — this is the panic button, it must never fail
+ * quietly.
+ *
+ * Returns: { flattenAll, isPending, lastResult, lastError, isUnauthorized }
+ *   flattenAll     — async () => void, POSTs immediately
+ *   isPending      — true while the request is in flight
+ *   lastResult     — parsed JSON body of the last successful (2xx) response, or null
+ *   lastError      — error message string of the last failed response, or null
+ *   isUnauthorized — true when the last request was rejected with 401
  */
 import { useState, useCallback } from 'react'
 import { API_BASE as BASE_URL } from '../config/endpoints'
+import { buildLiveAuthHeaders, UNAUTHORIZED_MESSAGE } from './useLiveApiToken'
 
 export interface UseFlattenAllResult {
   flattenAll: () => Promise<void>
   isPending: boolean
   lastResult: any | null
   lastError: string | null
+  isUnauthorized: boolean
 }
 
-export default function useFlattenAll(sessionId?: string | null): UseFlattenAllResult {
+export default function useFlattenAll(sessionId?: string | null, token?: string | null): UseFlattenAllResult {
   const [isPending, setIsPending] = useState(false)
   const [lastResult, setLastResult] = useState<any | null>(null)
   const [lastError, setLastError] = useState<string | null>(null)
+  const [isUnauthorized, setIsUnauthorized] = useState(false)
 
   const flattenAll = useCallback(async () => {
     setIsPending(true)
     setLastError(null)
+    setIsUnauthorized(false)
     try {
       const url = sessionId
         ? `${BASE_URL}/api/nautilus/live/flatten?session_id=${encodeURIComponent(sessionId)}`
         : `${BASE_URL}/api/nautilus/live/flatten`
       const resp = await fetch(url, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', ...buildLiveAuthHeaders(token) },
       })
       if (resp.ok) {
         const data = await resp.json().catch(() => ({}))
         setLastResult(data)
+      } else if (resp.status === 401) {
+        setIsUnauthorized(true)
+        setLastError(UNAUTHORIZED_MESSAGE)
       } else {
         const data = await resp.json().catch(() => ({}))
         setLastError(data.detail ?? `Error ${resp.status}`)
@@ -62,7 +77,7 @@ export default function useFlattenAll(sessionId?: string | null): UseFlattenAllR
     } finally {
       setIsPending(false)
     }
-  }, [sessionId])
+  }, [sessionId, token])
 
-  return { flattenAll, isPending, lastResult, lastError }
+  return { flattenAll, isPending, lastResult, lastError, isUnauthorized }
 }

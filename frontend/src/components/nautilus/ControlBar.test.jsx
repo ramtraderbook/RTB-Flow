@@ -141,4 +141,140 @@ describe('ControlBar', () => {
 
     expect(await screen.findByText('Already running')).toBeInTheDocument()
   })
+
+  it('threads sessionId into Stop as ?session_id= (per-session targeting)', async () => {
+    const user = userEvent.setup()
+    const stopCalls = []
+    global.fetch = mockFetch({
+      '/api/nautilus/live/strategies': STRATEGIES_RESPONSE,
+      '/api/nautilus/live/stop': (url) => {
+        stopCalls.push(url)
+        return { status: 'stop_requested' }
+      },
+    })
+
+    render(<ControlBar state={{ status: 'running' }} sessionId="momentum_long_001" />)
+    await screen.findByText('momentum_long.yaml')
+    await user.click(screen.getByRole('button', { name: 'Detener' }))
+
+    await waitFor(() => expect(stopCalls).toHaveLength(1))
+    expect(stopCalls[0]).toContain('session_id=momentum_long_001')
+  })
+
+  it('sends X-RTB-Live-Token header on Start when token is set', async () => {
+    const user = userEvent.setup()
+    const startHeaders = []
+    global.fetch = mockFetch({
+      '/api/nautilus/live/strategies': { strategies: ['momentum_long.yaml'] },
+      '/api/nautilus/live/start': (url, init) => {
+        startHeaders.push(init?.headers)
+        return { status: 'started' }
+      },
+    })
+
+    render(<ControlBar state={null} token="secret-token" />)
+    await screen.findByText('momentum_long.yaml')
+    await user.click(screen.getByRole('button', { name: 'Iniciar' }))
+
+    await waitFor(() => expect(startHeaders).toHaveLength(1))
+    expect(startHeaders[0]['X-RTB-Live-Token']).toBe('secret-token')
+  })
+
+  it('sends X-RTB-Live-Token header on Stop when token is set', async () => {
+    const user = userEvent.setup()
+    const stopHeaders = []
+    global.fetch = mockFetch({
+      '/api/nautilus/live/strategies': STRATEGIES_RESPONSE,
+      '/api/nautilus/live/stop': (url, init) => {
+        stopHeaders.push(init?.headers)
+        return { status: 'stop_requested' }
+      },
+    })
+
+    render(<ControlBar state={{ status: 'running' }} token="secret-token" />)
+    await screen.findByText('momentum_long.yaml')
+    await user.click(screen.getByRole('button', { name: 'Detener' }))
+
+    await waitFor(() => expect(stopHeaders).toHaveLength(1))
+    expect(stopHeaders[0]['X-RTB-Live-Token']).toBe('secret-token')
+  })
+
+  it('shows an "unauthorized" message when Start returns 401', async () => {
+    const user = userEvent.setup()
+    global.fetch = mockFetch({
+      '/api/nautilus/live/strategies': { strategies: ['momentum_long.yaml'] },
+      '/api/nautilus/live/start': () => ({ ok: false, status: 401, body: {} }),
+    })
+
+    render(<ControlBar state={null} />)
+    await screen.findByText('momentum_long.yaml')
+    await user.click(screen.getByRole('button', { name: 'Iniciar' }))
+
+    expect(await screen.findByText(/unauthorized/i)).toBeInTheDocument()
+  })
+
+  // ── W1: exit_wedged must be treated as ALIVE (Stop enabled, Start disabled) ──
+
+  it('W1: Start disabled and Stop ENABLED when status is exit_wedged (backend keeps the node alive during a wedge)', async () => {
+    render(<ControlBar state={{ status: 'exit_wedged' }} />)
+    await screen.findByText('momentum_long.yaml')
+    expect(screen.getByRole('button', { name: 'Iniciar' })).toBeDisabled()
+    expect(screen.getByRole('button', { name: 'Detener' })).not.toBeDisabled()
+  })
+
+  // ── W2: Stop failures other than 401 must not wedge the button forever ──
+
+  it('W2: shows an error and resets "stopping" when Stop returns a non-401 error (e.g. 400 invalid session_id)', async () => {
+    const user = userEvent.setup()
+    global.fetch = mockFetch({
+      '/api/nautilus/live/strategies': STRATEGIES_RESPONSE,
+      '/api/nautilus/live/stop': () => ({
+        ok: false,
+        status: 400,
+        body: { detail: 'Invalid session_id' },
+      }),
+    })
+
+    render(<ControlBar state={{ status: 'running' }} sessionId="bogus" />)
+    await screen.findByText('momentum_long.yaml')
+    await user.click(screen.getByRole('button', { name: 'Detener' }))
+
+    expect(await screen.findByText('Invalid session_id')).toBeInTheDocument()
+    // The button must recover — not stay stuck on "Deteniendo..." forever.
+    expect(screen.getByRole('button', { name: 'Detener' })).not.toBeDisabled()
+    expect(screen.queryByText('Deteniendo...')).not.toBeInTheDocument()
+  })
+
+  it('W2: shows an error and resets "stopping" on a Stop network/fetch failure', async () => {
+    const user = userEvent.setup()
+    global.fetch = mockFetch({
+      '/api/nautilus/live/strategies': STRATEGIES_RESPONSE,
+      '/api/nautilus/live/stop': () => {
+        throw new Error('network down')
+      },
+    })
+
+    render(<ControlBar state={{ status: 'running' }} />)
+    await screen.findByText('momentum_long.yaml')
+    await user.click(screen.getByRole('button', { name: 'Detener' }))
+
+    expect(await screen.findByText(/error de conexión/i)).toBeInTheDocument()
+    expect(screen.queryByText('Deteniendo...')).not.toBeInTheDocument()
+  })
+
+  // ── JD round-2 NEW-3: Start must be disabled while a reconciliation_refused
+  // diagnostic is showing — launching a paper session overwrites the legacy
+  // singleton snapshot and destroys the only record of WHY mainnet refused. ──
+
+  it('NEW-3: Start is DISABLED when status is reconciliation_refused (launching would erase the refusal diagnostic)', async () => {
+    render(<ControlBar state={{ status: 'reconciliation_refused', reason: 'position mismatch' }} />)
+    await screen.findByText('momentum_long.yaml')
+    expect(screen.getByRole('button', { name: 'Iniciar' })).toBeDisabled()
+  })
+
+  it('NEW-3: Start stays ENABLED in the normal offline/stopped case (status: null/undefined)', async () => {
+    render(<ControlBar state={null} />)
+    await screen.findByText('momentum_long.yaml')
+    expect(screen.getByRole('button', { name: 'Iniciar' })).not.toBeDisabled()
+  })
 })
