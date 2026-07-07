@@ -88,9 +88,10 @@ orderflow:
 | `macro_context` | 4h | Filtro de contexto semanal |
 | `macro` | 1D | Contexto mensual — solo para AI Analysis Engine |
 
-**Regla R04** del validador semántico: los indicadores de contexto (`role_hint: context`)
-deben tener un horizonte **mayor o igual** al del trigger. No tiene sentido usar un contexto
-de 5m para calificar un trigger de 4h.
+**Reglas de horizonte del validador semántico:** **R03** exige que al menos una
+`required_condition` tenga `horizon` scalping o intraday (RTB-Flow prioriza operativa rápida).
+**R07** emite una advertencia cuando todos los required conocidos son macro/macro_context/intraday_long
+— la estrategia sería demasiado lenta para el timing de entrada.
 
 ---
 
@@ -123,10 +124,12 @@ de 5m para calificar un trigger de 4h.
 | `context` | Información macro — no activa por sí solo | Solo como `optional_conditions` de soporte |
 | `either` | Puede usarse como trigger O filtro según el arquetipo | Flexible — el LLM elige según el diseño |
 
-**Regla R03** del validador semántico: los indicadores con `role_hint: trigger` NO deben
-usarse como `required_conditions` permanentes (ej: `absorption_buy_detected_5m == True`
-en `required_conditions` es incorrecto — es un evento puntual que debe ir en `optional_conditions`
-o usarse como trigger de oportunidad).
+**Regla R01** del validador semántico: los indicadores con `role_hint: trigger` NO deben
+mezclarse con otras `required_conditions` (ej: `absorption_buy_detected_5m == True` junto a
+otras required es incorrecto — es un evento puntual que debe ir en `optional_conditions`).
+**Excepción:** un único trigger como **sola** required_condition (modo mono-trigger), donde
+el trigger ES la tesis, sí está permitido. Además, ningún `role_hint: context` puede ir en
+`required_conditions` (**R06**).
 
 ---
 
@@ -161,7 +164,7 @@ iteración se rechaza con `fail_semantic` y el LLM recibe feedback para corregir
 | `momentum_continuation` | `orderflow_momentum` (scalping/intraday) + `volume_regime` | `orderflow_reversal`, `depth_manipulation` |
 | `mean_reversion_rejection` | `orderflow_reversal` (scalping/intraday) + `vwap_position` | `market_structure` |
 | `breakout_confirmation` | `price_level` (scalping) + `orderflow_event` | `orderflow_reversal`, `depth_manipulation` |
-| `positioning_squeeze_continuation` | `positioning` + `orderflow_reversal` | — |
+| `positioning_squeeze_continuation` | `positioning` + `orderflow_reversal` | `market_structure` |
 
 **Ejemplo:** Para `momentum_continuation`, el YAML debe tener al menos un indicador de
 `orderflow_momentum` (como `delta_accum_24bars_5m > 0`) Y al menos uno de `volume_regime`

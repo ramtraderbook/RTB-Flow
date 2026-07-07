@@ -109,7 +109,7 @@ INDICATOR REGISTRY (~750+ indicadores)
     ▼
 MOTOR DE SEÑALES — Modo Mercado + Convergencia de Indicadores (agnóstico al motor)
     │
-    ├──→ MOTOR NAUTILUS (CANÓNICO) — backend_nautilus/, 25 actores 3.0+3.1+3.3
+    ├──→ MOTOR NAUTILUS (CANÓNICO) — backend_nautilus/, 26 actores 3.0+3.1+3.3
     │      canónicos + hasta 4 actores 3.2 SCREENING-only (DOM/WALLS/STACKING/
     │      EXHAUSTION) cuando la estrategia los referencia
     │      ├─ Cribado (cache)      → filtrar candidatos (solo señales)
@@ -554,7 +554,7 @@ Detalles de arquitectura, APIs Python (Capa 1/2/3), tests de fidelity y troubles
 
 ## Limitaciones Conocidas
 
-- **Nautilus (canónico) corre el Módulo 3.2 Depth PARCIALMENTE** — DOM/WALLS/STACKING/EXHAUSTION están portados (SCREENING-only, Cribado; nunca VALIDATED/paper/real hasta P1.3 fills book-aware), además de 3.0 General + 3.1 OrderFlow + 3.3 Technical (25 actores canónicos). Pulling/Spoofing/Layering/Flipping siguen SIN portar — las estrategias que dependan de esos detectores no tienen esos datos en backtest/live Nautilus (deuda de largo plazo, ver `docs/BACKTEST_INDICATOR_TIERS.md`).
+- **Nautilus (canónico) corre el Módulo 3.2 Depth PARCIALMENTE** — DOM/WALLS/STACKING/EXHAUSTION están portados (SCREENING-only, Cribado; nunca VALIDATED/paper/real hasta P1.3 fills book-aware), además de 3.0 General + 3.1 OrderFlow + 3.3 Technical (26 actores canónicos). Pulling/Spoofing/Layering/Flipping siguen SIN portar — las estrategias que dependan de esos detectores no tienen esos datos en backtest/live Nautilus (deuda de largo plazo, ver `docs/BACKTEST_INDICATOR_TIERS.md`).
 - **Cribado (cache Nautilus):** solo modo `precise`, solo BTCUSDT, y su PnL/WR no es confiable (usar solo para señales).
 - (Legacy) Modo `full` requiere data del DepthHFRecorder; modos `fast`/`precise` legacy no activan 3.2; `fast` aproxima Order Flow.
 - Binance puede desconectar WS cada 24h → reconexión automática.

@@ -186,16 +186,16 @@ Si el guard rechaza, la iteración se persiste con `rejection_layer="fire_rate"`
 
 `backend/signals/semantic_validator.py` — standalone, sin dependencias de runtime:
 
-| Regla | Descripción |
-|-------|-------------|
-| R01 | Sin mezcla de horizontes entre required + optional del mismo rol |
-| R02 | Sin redundancia semántica (dos indicadores de la misma familia + TF en required) |
-| R03 | Triggers no usados como condiciones permanentes (required) |
-| R04 | Coherencia de timeframes: contexto ≥ trigger |
-| R05 | Mínimo de indicadores por rol (al menos 1 trigger real) |
-| R06 | Sin indicadores marcados como `deprecated` o `internal` |
-| R07 | Compatibilidad de dirección (indicadores LONG-only no en SHORT) |
-| R08 | Coherencia exit_config (SL/TP dentro de rangos razonables) |
+| Regla | Severidad | Descripción |
+|-------|-----------|-------------|
+| R01 | ERROR | Ningún `role_hint=trigger` en `required_conditions` al mezclarse con otras required. Excepción: un único trigger como **sola** required (modo mono-trigger, el trigger ES la tesis) |
+| R02 | ERROR | Sin 2+ `required_conditions` con la misma combinación `(family, horizon)` — redundancia semántica; mover los extras a `optional_conditions` |
+| R03 | ERROR | Al menos 1 `required_condition` con `horizon` en {scalping, intraday} — RTB-Flow prioriza operativa rápida |
+| R04 | ERROR | Conflictos `incompatible_with`: dos indicadores declarados incompatibles en el catálogo no pueden coexistir (ni en required ni en optional) |
+| R05 | WARNING | `requires_context`: si un indicador lo declara, al menos uno de sus indicadores de contexto debe estar presente en la estrategia |
+| R06 | ERROR | Ningún `role_hint=context` puede usarse como `required_condition` (es informativo, no decisorio) |
+| R07 | WARNING | Todos los required conocidos tienen horizons macro/macro_context/intraday_long (la estrategia sería demasiado lenta para el timing de entrada) |
+| R08 | WARNING | La misma `family` aparece >2 veces en `required_conditions` (posible redundancia semántica fuerte) |
 
 **RA01** (en `archetypes.py`): el YAML debe satisfacer las `required_families` del arquetipo seleccionado.
 RA01 vive en `archetypes.py` — no en `semantic_validator.py` — porque requiere conocer la spec del
@@ -575,23 +575,39 @@ class LLMProvider(ABC):
 
 | Provider | `provider_name` | Modelos disponibles |
 |----------|-----------------|---------------------|
-| `AnthropicProvider` | `"anthropic"` | claude-opus-4-5, claude-sonnet-4-5, claude-haiku-3-5, claude-sonnet-4 |
+| `AnthropicProvider` | `"anthropic"` | claude-sonnet-4-6 (default), claude-sonnet-4-5, claude-opus-4-5, claude-haiku-4-5 |
 | `OpenCodeZenProvider` | `"opencode_zen"` | Modelos del servicio OpenCode Zen |
 
 Factory: `from backend.llm.factory import get_provider; provider = get_provider("anthropic")`
 
 ### Precios — `catalog.yaml`
 
-Fuente de verdad para estimación de costos. Estructura:
+Fuente de verdad para estimación de costos. Estructura: top-level `providers:` → `<nombre>:`
+→ lista `models:`, con precio por modelo en `input_price_per_1m` / `output_price_per_1m`:
 
 ```yaml
-models:
-  claude-sonnet-4-5:
-    input_per_1m: 3.0     # USD por 1M tokens de entrada
-    output_per_1m: 15.0   # USD por 1M tokens de salida
-  claude-haiku-3-5:
-    input_per_1m: 0.8
-    output_per_1m: 4.0
+providers:
+  anthropic:
+    display_name: "Anthropic"
+    api_key_env: "ANTHROPIC_API_KEY"
+    default_model: "claude-sonnet-4-6"
+    models:
+      - id: "claude-sonnet-4-6"
+        family: "claude"
+        context_window: 200000
+        input_price_per_1m: 3.00    # USD por 1M tokens de entrada
+        output_price_per_1m: 15.00  # USD por 1M tokens de salida
+      - id: "claude-haiku-4-5"
+        family: "claude"
+        context_window: 200000
+        input_price_per_1m: 0.80
+        output_price_per_1m: 4.00
+  opencode_zen:
+    display_name: "OpenCode Zen"
+    api_key_env: "OPENCODE_ZEN_API_KEY"
+    default_model: "qwen3.6-plus"
+    models:
+      - id: "..."
 ```
 
 ---
@@ -892,7 +908,7 @@ El valor de `memory_mode` se transmite end-to-end:
 
 ### Presupuesto
 
-Con `claude-haiku-3-5`, el costo por iteración ronda `$0.005–$0.015` con catálogo filtrado.
+Con `claude-haiku-4-5`, el costo por iteración ronda `$0.005–$0.015` con catálogo filtrado.
 Un run de 25 iteraciones cuesta aproximadamente `$0.12–$0.38`.
 
 Con `claude-sonnet-4-5`, el costo sube ~10x: `$0.05–$0.15` por iteración. Reservar para

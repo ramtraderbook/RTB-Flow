@@ -811,7 +811,7 @@ close/review before flipping `MAINNET_EXEC_ENABLED=true` with real money:
 
 `--native-bracket-exits` (Option A) replaces the `bar_close_heuristic` exit model
 with native reduce-only SL/TP1/TP2 orders that fill **intrabar in true tick
-order**. This flip has ALREADY HAPPENED for **BACKTEST**: since ADR-0008 (PR
+order**. This flip has ALREADY HAPPENED for **BACKTEST**: since ADR-0009 (PR
 #138), `native_bracket_exits` is the **default `True`** — the code computes
 `native_bracket_exits = not args.legacy_bar_exits`, so `--legacy-bar-exits` is now
 the opt-**out** (reverts to the old `bar_close_heuristic`), not the other way
@@ -847,7 +847,7 @@ latency-sensitive — an 80 ms delay can miss a fleeting intrabar SL/TP touch. R
 the Step 2b latency sweep with `--native-bracket-exits` on any finalist promoted
 under bracket mode; that is the exit-path stress the bar-close model cannot exercise.
 
-**Reference:** `openspec/changes/native-intrabar-bracket-exits/` (tasks 6.1/6.3,
+**Reference:** `openspec/changes/archive/2026-07-07-native-intrabar-bracket-exits/` (tasks 6.1/6.3,
 verify-report), `docs/NAUTILUS_BACKTESTER_USAGE.md` — "Latency Stress Sweep" and the
 `--native-bracket-exits` row.
 

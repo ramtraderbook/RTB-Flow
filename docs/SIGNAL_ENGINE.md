@@ -62,10 +62,11 @@ Cierre vela 4H → on_period_close("4h") → fuerza _update_context()
 | Source | Tipo | max_age | Impacto si stale |
 |--------|------|---------|-----------------|
 | `aggTrade` | **crítico** | 10s | HOLD total — no abrir posiciones |
-| `depth` | **crítico** | 5s | HOLD total — no abrir posiciones |
+| `depth` | **crítico** | 15s | HOLD total — no abrir posiciones (`DEPTH_FRESHNESS_MAX_AGE = 15.0`, tolera cortes/reconnects breves) |
 | `markPrice` | no crítico | 10s | Condiciones afectadas se omiten |
 | `open_interest` | no crítico | 180s | Condiciones afectadas se omiten |
 | `top_traders` | no crítico | 900s | Condiciones afectadas se omiten |
+| `ob_depth` | no crítico | 90s | Condiciones afectadas se omiten (OB Depth REST, poll cada 30s) |
 | `bar_close_5m` | no crítico | 330s | Condiciones afectadas se omiten |
 | `bar_close_15m` | no crítico | 930s | Condiciones afectadas se omiten |
 | `bar_close_1h` | no crítico | 3630s | Condiciones afectadas se omiten |
@@ -176,9 +177,11 @@ fallback         → mantiene el modo anterior
 
 | Modo | Datos | Módulo 3.2 | `indicator_update_interval` |
 |------|-------|-----------|---------------------------|
-| `fast` | Klines 1m (~0,5 MB/día) | No | 60s |
+| `fast` | Klines 1m (~0,5 MB/día) | No | 300s |
 | `precise` | aggTrades vectorizado (~300 MB/día) | No | 5s |
 | `full` | aggTrades + depth snapshots 1s | Sí | 5s |
+
+> **Nota:** en `fast` el replay fuerza `indicator_update_interval = 300` (`replay.py`: el TF mínimo del sistema es 5m, evaluar cada 60s solo repetiría trabajo sin cambiar señales). El default de config (60s) queda sobreescrito por el replay.
 
 - Datos descargados via Binance Data Vision (bulk, sin rate limits).
 - Modo `full` requiere datos del DepthHFRecorder en `data/btcusdt/depth_snapshots/`. Si no hay datos → error claro con rango disponible.
