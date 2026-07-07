@@ -46,6 +46,13 @@ POI_PURE_SIDE_RATIO = 999.0
 VPIN_BUCKET_VOLUME = 50.0
 VPIN_ROLLING_WINDOW = 50
 VPIN_PERCENTILE_WARMUP_BUCKETS = VPIN_ROLLING_WINDOW * 2
+# Bounded trailing reference distribution for vpin_percentile. Backing the
+# history with a deque(maxlen=VPIN_PERCENTILE_WINDOW) keeps memory constant AND
+# makes a long backtest and a fresh live node CONVERGE: once both have seen this
+# many closed buckets, the SAME vpin_value ranks against the SAME 500-bucket
+# window -> identical percentile/toxicity (backtest<->live fidelity, finding #2).
+# Warmup (VPIN_PERCENTILE_WARMUP_BUCKETS) still gates the first published value.
+VPIN_PERCENTILE_WINDOW = 500
 
 
 @dataclass(slots=True)
@@ -82,7 +89,7 @@ class AggTradeOrderFlowExtrasCalculator:
     def __init__(self) -> None:
         self._current_bucket = _VpinBucket()
         self._completed_bucket_imbalances: deque[float] = deque(maxlen=VPIN_ROLLING_WINDOW)
-        self._vpin_history: list[float] = []
+        self._vpin_history: deque[float] = deque(maxlen=VPIN_PERCENTILE_WINDOW)
         self._bucket_count = 0
         self._last_bucket_imbalance: float | None = None
         self._vpin_value: float | None = None

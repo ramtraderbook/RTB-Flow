@@ -47,6 +47,10 @@ logger = logging.getLogger(__name__)
 
 INSTRUMENT_ID_STR = "BTCUSDT-PERP.BINANCE"
 
+# Matching master module.py TRADE_PUBLISH_THROTTLE_S = 0.25 (also mirrors
+# SweepActor.SWEEP_PUBLISH_THROTTLE_MS). See on_trade_tick for rationale.
+AGG_PUBLISH_THROTTLE_MS: int = 250
+
 # Only snapshot TFs (matching SNAPSHOT_HISTORY keys)
 _SNAPSHOT_TFS = ("5m", "15m", "1h")
 
@@ -125,6 +129,11 @@ class AggressiveOrderTrackerActor(Actor):
         # Track last sim-time for snapshot/burst calls
         self._last_sim_ts_s: float = 0.0
 
+        # Throttle state — last sim-time ms when we published to registry from
+        # a tick. Init to -throttle so the first tick publishes immediately
+        # (mirrors SweepActor).
+        self._last_publish_ts_ms: int = -AGG_PUBLISH_THROTTLE_MS
+
     # ------------------------------------------------------------------
     # Lifecycle
     # ------------------------------------------------------------------
@@ -161,6 +170,21 @@ class AggressiveOrderTrackerActor(Actor):
         }
         self._agg_tracker.add_trade(trade_dict)
 
+        # BEHAVIOR CHANGE (finding #7): publish aggressive keys on a 250ms
+        # sim-time throttle from the tick path, mirroring the proven
+        # SweepActor pattern and Legacy's module.py TRADE_PUBLISH_THROTTLE_S=0.25.
+        # WHY: previously ALL 17 aggressive keys published only at bar close
+        # (`on_bar`), so `aggressive_burst_detected` (60s window, advertised in
+        # the combinator) was never observed intra-bar. This restores burst
+        # resolution + Legacy cadence parity. The bar-close publish is retained;
+        # the throttle + bar-close both writing the same keys is harmless
+        # (idempotent registry set), exactly as in SweepActor.
+        if sim_ts_ms - self._last_publish_ts_ms >= AGG_PUBLISH_THROTTLE_MS:
+            self._last_publish_ts_ms = sim_ts_ms
+            all_ind = self._agg_tracker.get_all_indicators(now_ts_s=sim_ts_s)
+            for key, val in all_ind.items():
+                self._registry.set(key, val)
+
     # ------------------------------------------------------------------
     # Bar handler
     # ------------------------------------------------------------------
@@ -182,6 +206,10 @@ class AggressiveOrderTrackerActor(Actor):
         # Publish flat keys to registry
         for key, val in all_ind.items():
             self._registry.set(key, val)
+
+        # Keep throttle state aligned to bar close (mirror SweepActor) so a
+        # tick immediately after the bar does not double-publish redundantly.
+        self._last_publish_ts_ms = bar.ts_event // 1_000_000
 
         snapshot = AggressiveSnapshot(
             instrument_id=INSTRUMENT_ID_STR,

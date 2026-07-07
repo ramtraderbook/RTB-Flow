@@ -4,8 +4,10 @@ This is the single source of truth mapping every legacy indicator family
 to its Nautilus actor and parity test. Used by the Actor Planner to gate
 backtests and by the CLI to report coverage in metrics.json.
 
-DO NOT manually edit status fields — they are derived from actor_planner.py
-mappings and test file presence. Run `test_coverage_matrix.py` to validate.
+Status fields are hand-curated in this module (NOT derived from
+actor_planner.py or test file presence — nothing outside the tests
+imports this module to derive statuses). Edit them here when actor/feed
+coverage changes. Run `test_coverage_matrix.py` to validate.
 """
 from __future__ import annotations
 
@@ -50,11 +52,11 @@ COVERAGE_ENTRIES: list[CoverageEntry] = [
     CoverageEntry("sweep_*", "3.1", "SweepActor", "test_sweep_parity.py", "ready"),
     CoverageEntry("footprint_*", "3.1", "FootprintActor", "test_footprint_parity.py", "ready"),
     CoverageEntry("level_rejection_*", "3.1", "LevelRejectionActor", "test_level_rejection_parity.py", "ready"),
-    CoverageEntry("oi_squeeze_*, oi_alignment_*, oi_longs_*, oi_shorts_*", "3.1", "OISignalsActor", "test_oi_signals_parity.py", "ready"),
-    CoverageEntry("liq_*", "3.1", "LiquidationActor", "test_liquidation_parity.py", "ready", "Ported PR1. 145-key parity. Absent-data: None when forceOrder stream unavailable."),
+    CoverageEntry("oi_squeeze_*, oi_alignment_*, oi_longs_*, oi_shorts_*", "3.1", "OISignalsActor", "test_oi_signals_parity.py", "ready", "OI feed is context-window-dependent: Binance openInterestHist only serves feb-13-2026+ (older OI is irrecoverable). Missing 5m OI polls (gaps, or before feb-13-2026) are SKIPPED by OISignalsActor.on_bar (post-#189/G1: OILookup.get() returns None on miss, actor returns without publishing) -> oi_* keys are simply ABSENT for that bar, no fabricated 0.0. If genuine recorded OI rows have 0.0 (all-zero history window), oi_squeeze_* returns None (all-zero guard in _detect_squeeze) BUT oi_*_entering/exiting_{tf} (position_flow) have NO such guard and may still emit directional False. Treat oi_* as feed-window-dependent context (backtest windows should start >= feb-13-2026), not a hard trigger; mirrors the feed caveat on liq_/net_."),
+    CoverageEntry("liq_*", "3.1", "LiquidationActor", "test_liquidation_parity.py", "ready", "Actor+calc ported/parity-tested (PR1, 145-key) BUT the forceOrder feed is NOT wired in Nautilus (seed_events never called) -> publishes None ALWAYS. NOT usable until feed wired w/ sim-time as-of ordering (finding #3, validated follow-up). Re-gated OFF in the generator; mirrors net_positions."),
     CoverageEntry("vpin_*", "3.1", "AggTradeOrderFlowExtrasActor", "test_aggtrade_extras_vpin.py", "ready", "AggTrades-only VPIN + toxicity gate. Warmup: None until enough volume buckets."),
-    CoverageEntry("poi_*", "3.1", "AggTradeOrderFlowExtrasActor", "test_aggtrade_extras_footprint.py", "ready", "Trade-footprint POI zones from $10 price-level bins; no Depth dependency."),
-    CoverageEntry("unfinished_auction_*", "3.1", "AggTradeOrderFlowExtrasActor", "test_aggtrade_extras_footprint.py", "ready", "Trade-footprint two-sided high/low bin heuristic; not DOM resting-liquidity semantics."),
+    CoverageEntry("poi_*", "3.1", "AggTradeOrderFlowExtrasActor", "test_aggtrade_extras_footprint.py", "partial", "Trade-footprint POI zones from $10 price-level bins; no Depth dependency. Computed + published to the registry but NOT bridged to the LLM catalog (absent from indicator_catalog.py + semantic_catalog.yaml) -> unreachable by any strategy. Downgraded from 'ready' (finding #6)."),
+    CoverageEntry("unfinished_auction_*", "3.1", "AggTradeOrderFlowExtrasActor", "test_aggtrade_extras_footprint.py", "partial", "Trade-footprint two-sided high/low bin heuristic; not DOM resting-liquidity semantics. Computed + published to the registry but NOT bridged to the LLM catalog -> unreachable by any strategy. Downgraded from 'ready' (finding #6)."),
     CoverageEntry("trade_velocity_*", "3.1", "TradeVelocityActor", "test_trade_velocity_parity.py", "ready", "Intrabar sim-time-bucketed (10s) trade velocity z-score; single global stream, NOT a per-TF trades_{tf}_zscore duplicate. Warmup: None until 180 closed buckets; z=0.0 warm-but-flat."),
 
     # ── Módulo 3.2 — Depth ──

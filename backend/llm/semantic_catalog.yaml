@@ -3246,15 +3246,6 @@ orderflow:
       Precio de la zona más cercana al precio actual con longs atrapados en 4h.
     interpretation: >
       Indica el nivel de stop más probable.
-  - name: "trapped_longs_count_pct_4h"
-    horizon: macro_context
-    family: orderflow_reversal
-    role_hint: filter
-    data_type: float
-    semantic_description: >
-      Porcentaje de barras con longs atrapados vs total de barras en la ventana 4h.
-    typical_thresholds:
-      high: "> 30"
   - name: "trapped_shorts_active_4h"
     horizon: macro_context
     family: orderflow_reversal
@@ -3302,31 +3293,6 @@ orderflow:
       Precio de la zona más cercana al precio actual con shorts atrapados en 4h.
     interpretation: >
       Indica el nivel de stop más probable.
-  - name: "trapped_shorts_count_pct_4h"
-    horizon: macro_context
-    family: orderflow_reversal
-    role_hint: filter
-    data_type: float
-    semantic_description: >
-      Porcentaje de barras con shorts atrapados vs total de barras en la ventana 4h.
-    typical_thresholds:
-      high: "> 30"
-  - name: "trapped_volume_pct_4h"
-    horizon: macro_context
-    family: orderflow_reversal
-    role_hint: context
-    data_type: float
-    semantic_description: >
-      Porcentaje del volumen total que está atrapado (longs + shorts) en 4h.
-  - name: "trapped_severity_4h"
-    horizon: macro_context
-    family: orderflow_reversal
-    role_hint: filter
-    data_type: str
-    semantic_description: >
-      Severidad global de traders atrapados en 4h: HIGH | MEDIUM | LOW | NONE.
-    interpretation: >
-      HIGH = gran masa de stops latentes, movimiento explosivo probable.
   - name: "trapped_dominant_4h"
     horizon: macro_context
     family: orderflow_reversal
@@ -3392,15 +3358,6 @@ orderflow:
       Precio de la zona más cercana al precio actual con longs atrapados en 1D.
     interpretation: >
       Indica el nivel de stop más probable.
-  - name: "trapped_longs_count_pct_1D"
-    horizon: macro
-    family: orderflow_reversal
-    role_hint: filter
-    data_type: float
-    semantic_description: >
-      Porcentaje de barras con longs atrapados vs total de barras en la ventana 1D.
-    typical_thresholds:
-      high: "> 30"
   - name: "trapped_shorts_active_1D"
     horizon: macro
     family: orderflow_reversal
@@ -3448,31 +3405,6 @@ orderflow:
       Precio de la zona más cercana al precio actual con shorts atrapados en 1D.
     interpretation: >
       Indica el nivel de stop más probable.
-  - name: "trapped_shorts_count_pct_1D"
-    horizon: macro
-    family: orderflow_reversal
-    role_hint: filter
-    data_type: float
-    semantic_description: >
-      Porcentaje de barras con shorts atrapados vs total de barras en la ventana 1D.
-    typical_thresholds:
-      high: "> 30"
-  - name: "trapped_volume_pct_1D"
-    horizon: macro
-    family: orderflow_reversal
-    role_hint: context
-    data_type: float
-    semantic_description: >
-      Porcentaje del volumen total que está atrapado (longs + shorts) en 1D.
-  - name: "trapped_severity_1D"
-    horizon: macro
-    family: orderflow_reversal
-    role_hint: filter
-    data_type: str
-    semantic_description: >
-      Severidad global de traders atrapados en 1D: HIGH | MEDIUM | LOW | NONE.
-    interpretation: >
-      HIGH = gran masa de stops latentes, movimiento explosivo probable.
   - name: "trapped_dominant_1D"
     horizon: macro
     family: orderflow_reversal
@@ -3493,6 +3425,17 @@ orderflow:
       Alto = traders muy under water, mayor urgencia de salida.
 
   # --- OI Signals — por TF ---
+  # Familia oi_*: depende del feed de Open Interest (REST openInterestHist),
+  # disponible SOLO desde feb-13-2026 (el OI anterior es irrecuperable). Los polls
+  # de OI faltantes (gaps, o previos a feb-13-2026) son SALTEADOS por
+  # OISignalsActor.on_bar (post-#189/G1: OILookup.get() devuelve None en un miss,
+  # el actor retorna sin publicar) -> las keys oi_* quedan simplemente AUSENTES
+  # en esa barra, sin fabricar un 0.0. Si existen filas de OI grabadas
+  # genuinamente en 0.0 (ventana histórica all-zero), oi_squeeze_* devuelve None
+  # (guard de all-zero en _detect_squeeze) pero oi_*_entering/exiting_{tf}
+  # (position_flow) NO tienen ese guard y pueden publicar False direccional.
+  # Usar oi_* solo en ventanas >= feb-13-2026 y preferentemente como filtro de
+  # contexto, no como trigger aislado.
   - name: "oi_squeeze_5m"
     horizon: scalping
     family: orderflow_event
@@ -6495,8 +6438,10 @@ orderflow:
     role_hint: filter
     data_type: float
     semantic_description: >
-      Percentil (0-100) del VPIN actual contra su historia rolling. None hasta que
-      bucket_count >= 2x ventana rolling (warmup).
+      Percentil (0-100) del VPIN actual rankeado contra una ventana rolling acotada
+      de los últimos 500 buckets cerrados. None hasta que bucket_count >= 100
+      (2x ventana de suavizado VPIN = warmup). La ventana acotada garantiza que un
+      backtest largo y un nodo live fresco converjan al mismo percentil.
     typical_thresholds:
       high: ">= 90"
   - name: "vpin_value"
@@ -6505,8 +6450,9 @@ orderflow:
     role_hint: context
     data_type: float
     semantic_description: >
-      Valor crudo de VPIN (promedio del desequilibrio buy/sell en buckets de volumen
-      fijo, ventana rolling). None hasta completar la ventana rolling de buckets.
+      Valor crudo de VPIN (promedio del desequilibrio buy/sell sobre la ventana
+      rolling de suavizado de 50 buckets de volumen fijo). None hasta completar
+      esa ventana de 50 buckets.
 
   # --- Trade Velocity (motor Nautilus — TradeVelocityActor, buckets fijos de
   # 10s sim-time, stream global sin sufijo TF) ---

@@ -2,6 +2,18 @@
 
 from __future__ import annotations
 
+import os
+
+# Finding #9 (env-less legacy import): several cross-engine parity tests import
+# legacy `backend.config`, which instantiates a pydantic `Settings()` requiring
+# BINANCE_API_KEY / BINANCE_API_SECRET. In an env-less worktree/CI these tests
+# ERROR at collection, silently disabling the INVIOLABLE Legacy<->Nautilus
+# byte-parity guardrail. These are calc-parity tests only (no Binance network
+# calls), so injecting placeholder credentials is safe. `setdefault` NEVER
+# clobbers a real environment value.
+os.environ.setdefault("BINANCE_API_KEY", "test")
+os.environ.setdefault("BINANCE_API_SECRET", "test")
+
 import pytest
 
 

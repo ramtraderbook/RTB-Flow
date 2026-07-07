@@ -31,6 +31,9 @@ from backend_nautilus.indicators.orderflow.level_rejection_actor import (
     _LEVEL_TFS,
 )
 from backend_nautilus.registry.adapter import RegistryAdapter
+from backend.indicators.orderflow.level_rejection import (
+    LevelRejectionCalculator as LegacyLevelRejectionCalculator,
+)
 
 MASTER_DATA = Path("C:/Users/ramir/Desktop/RTB-Flow-v1.0/data")
 AGG_TRADES_DIR = MASTER_DATA / "btcusdt" / "aggTrades"
@@ -733,41 +736,32 @@ class TestLevelRejectionShortDirection:
 # ---------------------------------------------------------------------------
 
 class TestLevelRejectionThrottleDivergence:
-    """The prior parity harness (tests 1-2 above) forces the reference "master"
-    calculator to fire update() on the SAME cadence as the actor's
-    LR_UPDATE_THROTTLE_S (5.0s) — that is CIRCULAR and cannot detect the real
-    fidelity gap: legacy calls level_rejection.update() every
-    TRADE_PUBLISH_THROTTLE_S=0.25s (module.py:277-279/579-584), NOT 5.0s.
+    """Post-fix (finding #8): the actor's update() throttle was aligned from
+    5.0s down to LR_UPDATE_THROTTLE_S=0.25s to match Legacy's
+    TRADE_PUBLISH_THROTTLE_S (module.py:277-279/579-584).
 
     This test drives a "legacy-cadence" master at 0.25s and the ACTUAL actor
-    (registry-backed) at its real 5.0s throttle over an IDENTICAL trade
+    (registry-backed) at its now-0.25s throttle over an IDENTICAL trade
     stream containing a near-touch delta burst that fully resolves (enters
     proximity, reverses delta hard enough to confirm, then exits proximity)
-    in ~2.3s of sim-time — faster than the actor's 5.0s pulse.
+    in ~2.3s of sim-time.
 
     `add_trade()` only accumulates while `_watching` is True, and `_watching`
-    is only set inside `update()` when a proximity match is found. So if the
-    actor's update() is never called during the burst window, it MISSES the
-    open->confirm sequence entirely — not merely delayed. This test QUANTIFIES
-    that miss. Per FIX 4 scope, LR_UPDATE_THROTTLE_S is NOT changed here.
+    is only set inside `update()` when a proximity match is found. Before the
+    cadence alignment, the actor's 5.0s throttle meant update() never fired
+    inside the burst window, so the actor MISSED the open->confirm sequence
+    entirely. After the alignment, the actor's update() fires within the burst
+    window and CONFIRMS the fast rejection, matching the legacy-cadence master.
 
     Fixture sizing is deliberately generous (10 trades x 10 BTC = 100 BTC
-    gross vs. min_delta_shift=30) so the test is a TRUE throttle canary and
-    not an artifact of knife-edge sizing: at the real 5.0s throttle the actor
-    must STILL miss (its update() never fires inside the burst window at
-    all — see below), while at a hypothetical 0.25s throttle it MUST catch
-    it. A prior, tighter fixture (6 trades x 7 BTC, ~35 BTC net of the first
-    lost trade) was shown by mutation testing to leave this test GREEN even
-    at 0.25s throttle (both cadences "missed"), because ns->s float jitter at
-    throttle-boundary comparisons (see level_rejection_actor.py's
-    throttle-comparison comment) could shave the effective delta down to 28,
-    under the 30 threshold — a false non-canary. The larger margin here
-    survives that jitter.
+    gross vs. min_delta_shift=30) so the confirmation is robust against
+    ns->s float jitter at throttle-boundary comparisons (see
+    level_rejection_actor.py's throttle-comparison comment).
     """
 
     LEGACY_THROTTLE_S = 0.25  # backend/indicators/orderflow/module.py TRADE_PUBLISH_THROTTLE_S
 
-    def test_fast_burst_confirmed_by_legacy_cadence_missed_by_actor_cadence(self):
+    def test_fast_rejection_now_confirmed_after_cadence_alignment(self):
         master_calc = LevelRejectionCalculator()
         actor, registry, clock = _make_actor()
         _start_actor(actor)
@@ -833,40 +827,109 @@ class TestLevelRejectionThrottleDivergence:
         master_confirmed_during_burst = master_calc.get_indicators()["level_rejection_long"]
         actor_confirmed_during_burst = registry.get("level_rejection_long")
 
-        # Fast-forward the actor to its NEXT 5.0s pulse — price has already
-        # moved away by then, so the actor's update() will see no proximity
-        # match at all: it never even opens a window for this event.
-        catchup_ts_s = end_ts_s + LR_UPDATE_THROTTLE_S + 0.1
-        catchup_ns = epoch_ns + int(round(catchup_ts_s * 1e9))
-        catchup_tick = _make_tick(
-            ts_ns=catchup_ns, price=88500.0, size=0.1,
-            aggressor=AggressorSide.SELLER, trade_id=len(trades) + 1,
-        )
-        actor.on_trade_tick(catchup_tick)
-        actor_confirmed_after_next_pulse = registry.get("level_rejection_long")
-
-        divergence_report = (
-            f"[level_rejection throttle divergence] burst window=~{end_ts_s:.2f}s sim-time | "
+        alignment_report = (
+            f"[level_rejection cadence alignment] burst window=~{end_ts_s:.2f}s sim-time | "
             f"legacy-cadence master (0.25s) confirmed LONG during burst: "
             f"{master_confirmed_during_burst} | "
-            f"actor (5.0s throttle) confirmed LONG during same window: "
+            f"actor ({LR_UPDATE_THROTTLE_S}s throttle) confirmed LONG during same window: "
             f"{actor_confirmed_during_burst} | "
-            f"actor confirmed LONG at its next 5.0s pulse (t={catchup_ts_s:.2f}s, "
-            f"price already moved away): {actor_confirmed_after_next_pulse} | "
-            f"QUANTIFIED GAP: legacy detects this rejection immediately "
-            f"(within {self.LEGACY_THROTTLE_S}s); the actor's 5.0s throttle "
-            f"causes it to MISS this event entirely (never opens the "
-            f"observation window before price exits proximity again)."
+            f"POST-FIX: the actor's update() throttle is now aligned to "
+            f"{self.LEGACY_THROTTLE_S}s (== Legacy), so it fires inside the burst "
+            f"window and CONFIRMS the fast rejection instead of missing it."
         )
-        print(divergence_report)
+        print(alignment_report)
 
         assert master_confirmed_during_burst is True, (
             "Test setup invalid — legacy-cadence master should confirm the "
-            f"burst. {divergence_report}"
+            f"burst. {alignment_report}"
         )
-        assert actor_confirmed_during_burst is not True and actor_confirmed_after_next_pulse is not True, (
-            "Expected the actor to MISS this fast burst (documenting the "
-            "known LR_UPDATE_THROTTLE_S=5.0s vs legacy TRADE_PUBLISH_THROTTLE_S=0.25s "
-            f"divergence). If this now fails, the divergence may have "
-            f"narrowed/closed — re-verify before assuming a regression. {divergence_report}"
+        assert actor_confirmed_during_burst is True, (
+            "Expected the actor to CONFIRM this fast burst now that "
+            f"LR_UPDATE_THROTTLE_S is aligned to Legacy's {self.LEGACY_THROTTLE_S}s "
+            "cadence (finding #8 cadence alignment). If this fails, the actor's "
+            "update() throttle regressed back to a coarse cadence and is missing "
+            f"fast rejections again. {alignment_report}"
         )
+
+
+# ---------------------------------------------------------------------------
+# Test 9: TRUE cross-engine parity (finding #8 — INVIOLABLE guardrail)
+# ---------------------------------------------------------------------------
+
+class TestLevelRejectionCrossEngineParity:
+    """Legacy calc vs Nautilus calc, byte-identical for identical inputs.
+
+    The prior same-engine tests either compared the Nautilus actor against a
+    Nautilus reference calc, or (in the coincident/cross-read tests) injected
+    IDENTICAL 1h and 4h reference levels — which masks any divergence in how a
+    distinct 4h level set is handled. This CALC-level test feeds the legacy
+    (`backend.indicators.orderflow.level_rejection`) and Nautilus
+    (`backend_nautilus...level_rejection`) calculators the SAME method
+    sequence, including a mid-stream REPLACE of a distinct 1h level set with a
+    distinct 4h level set, and asserts byte-equality of the 6 base keys at
+    every update step, driving a full rejection so the pass is non-vacuous.
+    """
+
+    def test_calc_byte_identical_with_distinct_1h_4h_levels(self):
+        legacy = LegacyLevelRejectionCalculator(
+            proximity_pct=0.15,
+            observation_window_s=45.0,
+            min_delta_shift=30.0,
+            result_ttl_s=120.0,
+        )
+        nautilus = LevelRejectionCalculator(
+            proximity_pct=0.15,
+            observation_window_s=45.0,
+            min_delta_shift=30.0,
+            result_ttl_s=120.0,
+        )
+
+        # DISTINCT 1h vs 4h reference clusters — the 1h set is applied first,
+        # then REPLACED by the 4h set (set_reference_levels has replace, not
+        # merge, semantics). If either engine mishandled the replace, the
+        # proximity match at the 4h VPOC below would diverge.
+        levels_1h = [{"price": 90000.0, "type": "VPOC"},
+                     {"price": 90200.0, "type": "VAH"},
+                     {"price": 89800.0, "type": "VAL"}]
+        levels_4h = [{"price": 88000.0, "type": "VPOC"},
+                     {"price": 88200.0, "type": "VAH"},
+                     {"price": 87800.0, "type": "VAL"}]
+
+        for calc in (legacy, nautilus):
+            calc.set_reference_levels(levels_1h)
+            calc.set_vwap(90000.0)
+
+        # Scripted lifecycle: (price, ts_s, [optional replace-with-4h], trades)
+        # We approach the 4h VPOC=88000 from BELOW after the replace and drive
+        # an aggressive-SELLER delta reversal to confirm a SHORT rejection.
+        def _step(price, ts_s, replace_4h=False, sell_burst=False):
+            for calc in (legacy, nautilus):
+                if replace_4h:
+                    calc.set_reference_levels(levels_4h)
+                if sell_burst:
+                    for _ in range(5):
+                        calc.add_trade({"price": price, "quantity": 7.0, "is_buyer_maker": True})
+                calc.update(price, ts_s, passive_absorbed=False)
+            l_snap = legacy.get_indicators()
+            n_snap = nautilus.get_indicators()
+            failures = _compare_lr_snapshots(n_snap, l_snap)
+            assert not failures, (
+                f"Cross-engine CALC parity DIVERGED at ts={ts_s}s — INVIOLABLE "
+                f"Legacy<->Nautilus byte-parity broken:\n" + "\n".join(failures)
+            )
+            return legacy.get_indicators()
+
+        # t=0: far below the (still-1h) levels — no watch.
+        _step(89000.0, 0.0)
+        # t=5: REPLACE with distinct 4h set; price now near 4h VPOC from below.
+        snap = _step(87950.0, 5.0, replace_4h=True)
+        assert snap["level_rejection_watching"] is True, (
+            "non-vacuity: price near the distinct 4h VPOC must open a watch"
+        )
+        assert snap["level_rejection_watch_type"] == "VPOC"
+        # t=10: aggressive-seller reversal confirms SHORT at the 4h level.
+        snap = _step(87950.0, 10.0, sell_burst=True)
+        assert snap["level_rejection_short"] is True, (
+            "non-vacuity: expected a confirmed SHORT rejection at the 4h VPOC"
+        )
+        assert snap["level_rejection_type"] == "VPOC"
