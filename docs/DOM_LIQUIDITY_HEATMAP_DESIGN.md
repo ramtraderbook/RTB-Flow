@@ -41,8 +41,36 @@ touching backend (fidelity-sensitive, other agents own depth backend), the heatm
 
 ## Non-goals (this session)
 - Aggressive-trade delta overlay (future).
-- Backend historical backfill endpoint (future, fidelity-sensitive).
 - Any Nautilus/backtest change.
+
+## L2 historical backfill (v2 — Phase-1 of DOM professional roadmap)
+
+The heatmap now backfills historical liquidity by reconstructing the L2 order book from the
+recorded raw depth data — additive, read-only, no signal-engine/backtest impact.
+
+- **Reconstructor** `backend/recorder/depth_l2_reconstructor.py`: reads the `DepthL2RawRecorder`
+  parquet (`data/{symbol}/depth_l2_raw/{diff,checkpoint}/*.parquet`), seeds from the latest
+  checkpoint ≤ target, applies subsequent Binance @depth diffs (qty==0 → remove) with a
+  `u > last_u` anti-double-count guard, and detects sequence gaps (`pu != prev.u`, including the
+  checkpoint→first-diff boundary). Pure and deterministic; validated by a checkpoint-to-checkpoint
+  fidelity oracle (reconstruct from CP_n + diffs must equal an independently-captured CP_{n+1}).
+- **Endpoint** `GET /api/dom/depth-history?window=&bucket=&end=`: read-only, thread-offloaded,
+  returns a price×time grid; degrades to `{available:false, columns:[]}` (never 500) when no L2
+  data exists yet. Bounded parquet reads (pyarrow predicate pushdown + `CHECKPOINT_LOOKBACK_MS`
+  lookback) cap memory and drop day-old stale seeds.
+- **Frontend**: `LiquidityHeatmap` fetches the endpoint once per bucket size on mount and seeds the
+  module-singleton buffer (chronological prepend), then continues live-appending. Gap columns get a
+  small amber top tick.
+
+### Known limitations (L2 backfill)
+- **Frozen ≤10-min tail.** The endpoint reads only *flushed* parquet; the recorder buffers up to
+  its flush interval in memory. History columns between the last on-disk flush and `end=now` can
+  render the last known book frozen (with `gap:false`) until live WS columns take over. Fast-follow:
+  clamp served history at the last on-disk checkpoint ts, or flag those columns.
+- **No real data yet.** The raw L2 recorder was freshly merged; until it accumulates data the
+  endpoint returns `available:false` and the heatmap behaves as live-only (as before).
+- **Window seed-once.** Opening at 2m then switching to 20m backfills only what was fetched for the
+  first window; the extra span fills from live going forward (documented, deliberate).
 
 ## Known limitations (v1)
 - **Event-time columns, not wall-clock.** Columns are appended when a `dom_update` sample is

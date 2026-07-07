@@ -3,7 +3,7 @@
  * container/empty-state/controls presence rather than pixel output.
  */
 import { describe, it, expect, beforeAll, beforeEach, afterEach, vi } from 'vitest'
-import { render, screen, fireEvent, act } from '@testing-library/react'
+import { render, screen, fireEvent, act, waitFor } from '@testing-library/react'
 import LiquidityHeatmap from './LiquidityHeatmap'
 import DomPanel from './DomPanel'
 import useStore from '../hooks/useStore'
@@ -142,6 +142,103 @@ describe('LiquidityHeatmap — canvas redraw on new samples (C1 regression)', ()
     })
     const countAfterThird = ctxSpy.clearRect.mock.calls.length
     expect(countAfterThird).toBeGreaterThan(countAfterSecond)
+  })
+})
+
+// ── Historical backfill seeding on mount ───────────────────────────────
+describe('LiquidityHeatmap — historical seed on mount', () => {
+  let originalFetch
+
+  beforeEach(() => {
+    __resetDepthHistoryForTest()
+    originalFetch = global.fetch
+    useStore.setState({
+      connected: true,
+      price: { last: 100000, mark: 100000, funding_rate: 0, next_funding: 0 },
+      dom: emptyDom,
+    })
+  })
+
+  afterEach(() => {
+    global.fetch = originalFetch
+    __resetDepthHistoryForTest()
+  })
+
+  it('fetches depth-history and seeds the buffer (empty state clears, canvas shows)', async () => {
+    const payload = {
+      columns: [
+        { ts: 1717200000000, mid: 100000, buckets: { '100000.0': { bid: 3, ask: 3 } }, gap: false },
+        { ts: 1717200001000, mid: 100050, buckets: { '100000.0': { bid: 1, ask: 4 } }, gap: false },
+      ],
+      bucket_size: 100,
+      window: '2m',
+      sample_interval_ms: 1000,
+      available: true,
+    }
+    global.fetch = vi.fn().mockResolvedValue({ ok: true, json: async () => payload })
+
+    render(<LiquidityHeatmap />)
+
+    await waitFor(() => {
+      expect(screen.queryByText(/Accumulating liquidity/i)).not.toBeInTheDocument()
+    })
+    expect(global.fetch).toHaveBeenCalledTimes(1)
+    expect(global.fetch.mock.calls[0][0]).toContain('/api/dom/depth-history')
+    expect(global.fetch.mock.calls[0][0]).toContain('bucket=100')
+  })
+
+  it('does nothing on available:false (empty state persists, no throw)', async () => {
+    global.fetch = vi.fn().mockResolvedValue({
+      ok: true,
+      json: async () => ({ columns: [], bucket_size: 100, window: '2m', available: false }),
+    })
+
+    render(<LiquidityHeatmap />)
+
+    // Let the fetch promise settle.
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 0))
+    })
+    expect(screen.getByText(/Accumulating liquidity/i)).toBeInTheDocument()
+    expect(global.fetch).toHaveBeenCalledTimes(1)
+  })
+
+  it('stays silent on fetch error (empty state persists)', async () => {
+    global.fetch = vi.fn().mockRejectedValue(new Error('network down'))
+
+    render(<LiquidityHeatmap />)
+
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 0))
+    })
+    expect(screen.getByText(/Accumulating liquidity/i)).toBeInTheDocument()
+  })
+
+  // FIX F1 — an `available:true` response with an EMPTY `columns` array must
+  // still mark the bucket as seeded, so a remount does not re-fetch. Before
+  // the fix, `seedDepthHistory` was only called when `cols.length > 0`,
+  // defeating the guard `seedDepthHistory` itself implements for exactly
+  // this case.
+  it('marks the bucket seeded on an available:true empty-columns response (no re-fetch on remount)', async () => {
+    global.fetch = vi.fn().mockResolvedValue({
+      ok: true,
+      json: async () => ({ columns: [], bucket_size: 100, window: '2m', available: true }),
+    })
+
+    const { unmount } = render(<LiquidityHeatmap />)
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 0))
+    })
+    expect(global.fetch).toHaveBeenCalledTimes(1)
+
+    unmount()
+    render(<LiquidityHeatmap />)
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 0))
+    })
+    // Remount must NOT trigger a second fetch — the bucket is already
+    // marked seeded even though the first response had zero columns.
+    expect(global.fetch).toHaveBeenCalledTimes(1)
   })
 })
 
