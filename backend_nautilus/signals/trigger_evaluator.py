@@ -254,13 +254,14 @@ class TriggerEvaluator:
                 )
             return False
 
-        # freshness_tracker is None → skip per-condition staleness entirely.
-        # NOTA: el staleness Nivel-2 por condición para fuentes REST-polled no
-        # críticas (open_interest/top_traders/ob_depth) todavía no se aplica en
-        # el carril Nautilus — esas fuentes no están cableadas a `touch()` en
-        # live. No es un descuido: es deuda pendiente hasta que se implemente
-        # ese wiring; hacerlo cumplir hoy dejaría esas condiciones en HOLD
-        # permanente en live.
+        # NOTA (Nivel-2 staleness): a diferencia del motor legacy en retiro
+        # (backend/signals/trigger_evaluator.py:267-279), el carril Nautilus NO
+        # tiene chequeo de staleness por-condición para fuentes REST-polled no
+        # críticas (open_interest/top_traders/ob_depth). No es que se "saltee
+        # cuando freshness_tracker es None": simplemente NO existe en ningún modo
+        # (ni backtest ni live) — nunca se portó. Es deuda pendiente hasta que
+        # esas fuentes se cableen a `touch()` en live; portarlo hoy, sin ese
+        # wiring, dejaría esas condiciones en HOLD permanente en live.
 
         # Separar dot-notation: "oi_divergence.signal" → base="oi_divergence", subfield="signal"
         base_name = condition.indicator
