@@ -236,7 +236,7 @@ RTB-Flow-v1.0/
 
 **Datos descargados:** ~516 días aggTrades contiguos (**2025-01-01 – 2026-05-31**, verificado en disco) + OI histórico **feb 13 – jun 21 2026**.
 
-> **OI histórico — límite de Binance:** el endpoint `/futures/data/openInterestHist` solo sirve los **últimos ~30 días**. El OI antes de feb-13 es **irrecuperable** (pasó la ventana). Solo se acumula hacia adelante (recording diario). Consecuencia: en caches que cubran enero/principio de febrero, los indicadores de OI (oi_squeeze, OI percentil, market mode TRANSITION por OI) quedan **under-seeded** — backtestear estrategias dependientes de OI en ventanas **feb-13 en adelante**. El build NO falla, solo warnea.
+> **OI histórico — límite de Binance:** el endpoint `/futures/data/openInterestHist` solo sirve los **últimos ~30 días**. El OI antes de feb-13 es **irrecuperable** (pasó la ventana). Solo se acumula hacia adelante (recording diario). Consecuencia: en caches que cubran enero/principio de febrero, los indicadores de OI (oi_squeeze, OI percentil, market mode TRANSITION por OI) quedan **under-seeded** — backtestear estrategias dependientes de OI en ventanas **feb-13 en adelante**. El build NO falla: en los periodos sin dato el OI **degrada a `None`/skip** (ya no fabrica un `0.0` imposible — un OI real nunca es cero) y emite un warning rate-limited; la paridad bit-exact del rango CON data queda intacta.
 
 ---
 
