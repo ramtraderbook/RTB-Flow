@@ -582,6 +582,12 @@ class YAMLSignalStrategy(Strategy):
                     ),
                     "entry_fee": self._native_float(trade.get("entry_fee")),
                     "exit_fee": self._native_float(trade.get("exit_fee")),
+                    # Carry convergence_score/market_mode through so the metrics
+                    # by_convergence_score / by_market_mode breakdowns populate on
+                    # the native lane (the raw native_trade_history rows already
+                    # record them at entry — see _record_native_entry / open_trade).
+                    "convergence_score": trade.get("convergence_score", 0),
+                    "market_mode": trade.get("market_mode", ""),
                     "duration_seconds": duration,
                     "position_size_usdt": self._native_position_size_usdt(trade),
                     "status": trade.get("status"),

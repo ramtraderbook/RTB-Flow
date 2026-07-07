@@ -28,6 +28,22 @@ from backend_nautilus.backtest.cache import (
 _log = logging.getLogger(__name__)
 
 
+def _safe_float(value: Any) -> float:
+    """Coerce numeric-ish values (including None and Money strings) to float.
+
+    Mirrors ``BacktestMetrics._safe_float`` — None becomes 0.0 instead of raising
+    TypeError under a bare ``float()`` (A7 defensive parity)."""
+    if value is None:
+        return 0.0
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        try:
+            return float(str(value).split()[0])
+        except (TypeError, ValueError, IndexError):
+            return 0.0
+
+
 class NautilusCacheDepthUnsupportedError(RuntimeError):
     """Raised when a strategy's actor plan requires depth actor(s) that the
     Nautilus-native cache (Cribado) evaluator cannot feed.
@@ -128,10 +144,13 @@ class _TProxy:
     )
 
     def __init__(self, data: dict) -> None:
-        self.pnl_net = float(data.get("pnl_net", 0))
+        # A7: defensive None->0.0 coercion (parity with the sibling proxies in
+        # metrics.py / run_backtest_nautilus.py). A present-but-None pnl_net/fee
+        # value would raise TypeError under a bare float(); coerce it instead.
+        self.pnl_net = _safe_float(data.get("pnl_net"))
         self.is_winner = self.pnl_net > 0
-        self.entry_fee = float(data.get("entry_fee", 0))
-        self.exit_fee = float(data.get("exit_fee", 0))
+        self.entry_fee = _safe_float(data.get("entry_fee"))
+        self.exit_fee = _safe_float(data.get("exit_fee"))
         self.convergence_score = data.get("convergence_score", 0) or 0
         self.market_mode = data.get("market_mode") or ""
         self.exit_reason = data.get("exit_reason") or ""
@@ -497,7 +516,11 @@ def _finalize_strategy(
     metrics = BacktestMetrics.calculate(
         trades=proxies, initial_capital=initial_capital, equity_curve=all_equity
     )
-    metrics["final_capital"] = sim.capital if sim else initial_capital
+    # B4: preserve calculate()'s unfloored final_capital on a liquidated run;
+    # sim.capital is floored at 0 and would hide the true wipeout.
+    metrics["final_capital"] = BacktestMetrics.reconcile_final_capital(
+        metrics, sim.capital if sim else initial_capital
+    )
     metrics["result_class"] = "SCREENING"
     metrics["cache_source"] = CACHE_SOURCE_NAUTILUS_NATIVE
     # Eval integrity: surface dropped registry writes and evaluation errors into the

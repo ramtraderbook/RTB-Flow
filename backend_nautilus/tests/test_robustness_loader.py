@@ -162,7 +162,7 @@ def test_trade_returns_equals_pnl_net_over_initial_capital():
     np.testing.assert_array_equal(returns, known_expected)
 
 
-def test_sharpe_uses_ddof1_and_sqrt250_scaling():
+def test_sharpe_uses_ddof1_and_sqrt365_scaling():
     inputs = load_run(FIXTURE_DIR)
     returns = trade_returns(inputs.trades, inputs.initial_capital)
 
@@ -170,9 +170,10 @@ def test_sharpe_uses_ddof1_and_sqrt250_scaling():
 
     # Cross-check independiente via el modulo stdlib `statistics` (ddof=1 es
     # la definicion de `statistics.stdev`), sin reusar la formula de sharpe().
+    # Mirror of BacktestMetrics.calculate() → fixed sqrt(365) 24/7 crypto calendar.
     mean_r = statistics.mean(returns.tolist())
     std_r = statistics.stdev(returns.tolist())
-    expected = (mean_r / std_r) * math.sqrt(250)
+    expected = (mean_r / std_r) * math.sqrt(365)
 
     assert computed == pytest.approx(expected, rel=1e-9)
 
