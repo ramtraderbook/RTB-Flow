@@ -158,6 +158,10 @@ describe('useDepthHistory — ring buffer', () => {
 })
 
 describe('useDepthHistory — historical seeding', () => {
+  // windowMs used by seeds where the exact value is irrelevant (just needs to
+  // be a positive number the guard can compare).
+  const W = 10000
+
   it('prepends seeded columns before live ones and bumps revision', () => {
     const { result } = renderHook(() =>
       useDepthHistory({ sampleIntervalMs: 1000, maxCols: 10, bucketSize: 100 }),
@@ -172,22 +176,23 @@ describe('useDepthHistory — historical seeding', () => {
     const liveTs = result.current.columns[0].ts
     const revBefore = result.current.revision
 
-    // Seed older history — must land in FRONT of the live column.
+    // Seed older history (ts strictly older than the live column) — must land
+    // in FRONT of the live column.
     act(() => {
-      seedDepthHistory(100, [
-        seedCol(1000, 100000, { 100000: { bid: 3, ask: 3 } }),
-        seedCol(2000, 100050, { 100000: { bid: 1, ask: 4 } }),
+      seedDepthHistory(100, W, [
+        seedCol(liveTs - 2000, 100000, { 100000: { bid: 3, ask: 3 } }),
+        seedCol(liveTs - 1000, 100050, { 100000: { bid: 1, ask: 4 } }),
       ])
     })
 
     expect(result.current.columns.length).toBe(3)
-    expect(result.current.columns[0].ts).toBe(1000)
-    expect(result.current.columns[1].ts).toBe(2000)
+    expect(result.current.columns[0].ts).toBe(liveTs - 2000)
+    expect(result.current.columns[1].ts).toBe(liveTs - 1000)
     expect(result.current.columns[2].ts).toBe(liveTs)
     expect(result.current.revision).toBeGreaterThan(revBefore)
   })
 
-  it('ignores a duplicate seed for the same bucket size (no doubling)', () => {
+  it('ignores a duplicate seed (same window) for the same bucket size (no doubling)', () => {
     const { result } = renderHook(() =>
       useDepthHistory({ sampleIntervalMs: 1000, maxCols: 10, bucketSize: 100 }),
     )
@@ -197,10 +202,10 @@ describe('useDepthHistory — historical seeding', () => {
       seedCol(2000, 100050, { 100000: { bid: 1, ask: 4 } }),
     ]
 
-    act(() => seedDepthHistory(100, cols))
+    act(() => seedDepthHistory(100, W, cols))
     expect(result.current.columns.length).toBe(2)
 
-    act(() => seedDepthHistory(100, cols))
+    act(() => seedDepthHistory(100, W, cols))
     expect(result.current.columns.length).toBe(2)
   })
 
@@ -209,7 +214,7 @@ describe('useDepthHistory — historical seeding', () => {
       useDepthHistory({ sampleIntervalMs: 1000, maxCols: 10, bucketSize: 100 }),
     )
 
-    act(() => seedDepthHistory(500, [seedCol(1000, 100000, { 100000: { bid: 1, ask: 1 } })]))
+    act(() => seedDepthHistory(500, W, [seedCol(1000, 100000, { 100000: { bid: 1, ask: 1 } })]))
     expect(result.current.columns.length).toBe(0)
   })
 
@@ -219,18 +224,88 @@ describe('useDepthHistory — historical seeding', () => {
       { initialProps: { bucketSize: 100 } },
     )
 
-    act(() => seedDepthHistory(100, [seedCol(1000, 100000, { 100000: { bid: 1, ask: 1 } })]))
+    act(() => seedDepthHistory(100, W, [seedCol(1000, 100000, { 100000: { bid: 1, ask: 1 } })]))
     expect(result.current.columns.length).toBe(1)
 
-    // Leave 100 → buffer resets, seeded flag for 100 clears.
+    // Leave 100 → buffer resets, seeded window for 100 clears.
     rerender({ bucketSize: 500 })
     expect(result.current.columns.length).toBe(0)
 
     // Return to 100 → empty buffer, may re-seed.
     rerender({ bucketSize: 100 })
-    act(() => seedDepthHistory(100, [seedCol(3000, 100000, { 100000: { bid: 2, ask: 2 } })]))
+    act(() => seedDepthHistory(100, W, [seedCol(3000, 100000, { 100000: { bid: 2, ask: 2 } })]))
     expect(result.current.columns.length).toBe(1)
     expect(result.current.columns[0].ts).toBe(3000)
+  })
+
+  // ── Backfill on window enlarge ───────────────────────────────────────
+  it('enlarging the window prepends only the NEW older columns (dedupe overlap)', () => {
+    const { result } = renderHook(() =>
+      useDepthHistory({ sampleIntervalMs: 1000, maxCols: 2000, bucketSize: 100 }),
+    )
+
+    // Seed a small window with two columns.
+    act(() =>
+      seedDepthHistory(100, 2000, [
+        seedCol(5000, 100000, { 100000: { bid: 1, ask: 1 } }),
+        seedCol(6000, 100050, { 100000: { bid: 1, ask: 1 } }),
+      ]),
+    )
+    expect(result.current.columns.length).toBe(2)
+    expect(result.current.columns[0].ts).toBe(5000)
+
+    // Enlarge the window: fetched payload overlaps (5000,6000) and adds older
+    // (3000,4000). Only the two new older columns must be prepended.
+    act(() =>
+      seedDepthHistory(100, 4000, [
+        seedCol(3000, 99900, { 99900: { bid: 1, ask: 1 } }),
+        seedCol(4000, 99950, { 99900: { bid: 1, ask: 1 } }),
+        seedCol(5000, 100000, { 100000: { bid: 1, ask: 1 } }),
+        seedCol(6000, 100050, { 100000: { bid: 1, ask: 1 } }),
+      ]),
+    )
+    expect(result.current.columns.length).toBe(4)
+    expect(result.current.columns.map((c) => c.ts)).toEqual([3000, 4000, 5000, 6000])
+  })
+
+  it('a smaller-or-equal window after a larger one is a no-op', () => {
+    const { result } = renderHook(() =>
+      useDepthHistory({ sampleIntervalMs: 1000, maxCols: 2000, bucketSize: 100 }),
+    )
+
+    act(() =>
+      seedDepthHistory(100, 4000, [
+        seedCol(3000, 99900, { 99900: { bid: 1, ask: 1 } }),
+        seedCol(4000, 99950, { 99900: { bid: 1, ask: 1 } }),
+      ]),
+    )
+    expect(result.current.columns.length).toBe(2)
+
+    // Smaller window with even-older columns — must be ignored entirely.
+    act(() =>
+      seedDepthHistory(100, 2000, [
+        seedCol(1000, 99800, { 99800: { bid: 1, ask: 1 } }),
+        seedCol(2000, 99850, { 99800: { bid: 1, ask: 1 } }),
+      ]),
+    )
+    expect(result.current.columns.length).toBe(2)
+
+    // Equal window — also a no-op.
+    act(() => seedDepthHistory(100, 4000, [seedCol(1000, 99800, { 99800: { bid: 1, ask: 1 } })]))
+    expect(result.current.columns.length).toBe(2)
+  })
+
+  it('caps the buffer at MAX_COLS (1200) when a seed exceeds it', () => {
+    const { result } = renderHook(() =>
+      useDepthHistory({ sampleIntervalMs: 1000, maxCols: 2000, bucketSize: 100 }),
+    )
+
+    const many = []
+    for (let i = 0; i < 1300; i++) {
+      many.push(seedCol(i + 1, 100000, { 100000: { bid: 1, ask: 1 } }))
+    }
+    act(() => seedDepthHistory(100, 5000, many))
+    expect(result.current.columns.length).toBe(1200)
   })
 
   it('columnFromApiRow parses string bucket keys and skips null-mid / empty rows', () => {

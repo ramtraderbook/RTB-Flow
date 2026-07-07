@@ -53,18 +53,20 @@ function clamp01(v: number) {
 }
 
 // ── Aggressive-trade overlay geometry (pure, unit-tested) ─────────────────
-// Maps a single aggressive trade to canvas coordinates, reusing the EXACT
-// column-index → x and price → y math the heatmap's draw() uses for cells and
-// the price line. Returns null when the trade falls outside the visible time
-// window (± one sample interval of tolerance) or the visible price window —
-// callers skip those trades. Kept pure so the alignment math is testable
-// outside the canvas closure.
+// Maps a single aggressive trade to canvas coordinates using the SAME
+// wall-clock time → x and price → y math the heatmap's draw() uses for cells
+// and the price line. x is proportional to the trade timestamp within the
+// visible time window (so a trade sits under the cells sampled at the same
+// instant, and real time gaps leave real horizontal space). Returns null when
+// the trade falls outside the visible time window (± tolerance) or the visible
+// price window — callers skip those trades. Kept pure so the alignment math is
+// testable outside the canvas closure.
 export interface TradeXYContext {
-  columns: { ts: number }[]
-  startColIdx: number
-  cols: number          // activeWindow.cols
+  windowStart: number   // ts of the left edge of the visible window (ms)
+  windowMs: number      // visible window duration = cols * sampleIntervalMs
   gutterWidth: number
-  colWidth: number
+  plotWidth: number     // width - gutterWidth
+  nominalCellW: number  // plotWidth / cols — width of one 1-sample slot
   topBucket: number
   bucketSize: number
   rowHeight: number
@@ -72,43 +74,53 @@ export interface TradeXYContext {
   sampleIntervalMs: number
 }
 
+// Shared wall-clock time → x mapping, used IDENTICALLY by the cell-draw loop,
+// `tradeToXY`, and `cellFromXY` so trade dots, hover, and painted cells never
+// drift apart. Reserves half a cell of margin on BOTH ends of the axis (see
+// `mapTsToX` doc below for why) — `xOfTs(windowStart)` and `xOfTs(windowEnd)`
+// land at the fully-inside edges of the newest/oldest strip rather than at the
+// canvas edge (which would clip/bleed a half-cell).
+export function mapTsToX(
+  ts: number,
+  windowStart: number,
+  windowMs: number,
+  gutterWidth: number,
+  plotWidth: number,
+  nominalCellW: number,
+): number {
+  // Reserve nominalCellW/2 of margin on each side so the centered strip at
+  // windowStart/windowEnd renders fully inside the plot instead of half off
+  // one edge. Guard against a panel too small to fit even one cell.
+  const usableW = Math.max(0, plotWidth - nominalCellW)
+  // Defensive: a non-positive windowMs would divide to NaN/Infinity. All current
+  // callers guard windowMs > 0, but this is an exported helper — pin to the left
+  // (windowStart) edge rather than emit a garbage coordinate.
+  if (!(windowMs > 0)) return gutterWidth + nominalCellW / 2
+  return gutterWidth + nominalCellW / 2 + ((ts - windowStart) / windowMs) * usableW
+}
+
 export function tradeToXY(
   trade: { timestamp: number; price: number },
   ctx: TradeXYContext,
 ): { x: number; y: number } | null {
   const {
-    columns, startColIdx, cols, gutterWidth, colWidth,
+    windowStart, windowMs, gutterWidth, plotWidth, nominalCellW,
     topBucket, bucketSize, rowHeight, height, sampleIntervalMs,
   } = ctx
-  const lastIdx = columns.length - 1
-  if (lastIdx < startColIdx) return null
+  if (windowMs <= 0 || plotWidth <= 0) return null
 
-  const firstTs = columns[startColIdx].ts
-  const lastTs = columns[lastIdx].ts
+  const windowEnd = windowStart + windowMs
   // Extend the accepted window by 2x the sample interval: trade timestamps
   // are Binance SERVER time while live column ts are the client's
   // `Date.now()`, so the tolerance must absorb clock skew on top of the
-  // ~1s sampling lag — not just the lag alone. Nearest-column pinning
-  // (below) already prevents phantom columns from a wider tolerance; 2x
-  // only avoids silently dropping a just-arrived right-edge trade.
+  // ~1s sampling lag — not just the lag alone.
   const tol = 2 * sampleIntervalMs
-  if (trade.timestamp < firstTs - tol || trade.timestamp > lastTs + tol) return null
+  if (trade.timestamp < windowStart - tol || trade.timestamp > windowEnd + tol) return null
 
-  // Nearest visible column by ts. Columns are ascending in ts, so once we pass
-  // the trade timestamp the distance only grows — we can stop early.
-  let bestIdx = startColIdx
-  let bestDelta = Math.abs(columns[startColIdx].ts - trade.timestamp)
-  for (let i = startColIdx + 1; i <= lastIdx; i++) {
-    const d = Math.abs(columns[i].ts - trade.timestamp)
-    if (d < bestDelta) {
-      bestDelta = d
-      bestIdx = i
-    }
-    if (columns[i].ts > trade.timestamp) break
-  }
-
-  const xIdx = cols - (columns.length - bestIdx)
-  const x = gutterWidth + xIdx * colWidth + colWidth / 2
+  // Clamp into the window so a just-arrived trade within tolerance pins to the
+  // right edge instead of overshooting past the plot.
+  const ts = Math.max(windowStart, Math.min(windowEnd, trade.timestamp))
+  const x = mapTsToX(ts, windowStart, windowMs, gutterWidth, plotWidth, nominalCellW)
 
   // Same interpolation as the price line: continuous within the bucket row.
   const y = (topBucket + bucketSize / 2 - trade.price) / bucketSize * rowHeight
@@ -136,17 +148,17 @@ function normalize(qty: number, maxQty: number, scale: 'log' | 'linear') {
 // are HTML overlays, so hover never triggers a redraw.
 export interface HeatmapGeom {
   gutterWidth: number
-  colWidth: number
+  plotWidth: number
   rowHeight: number
   topBucket: number
   rowCount: number
-  startColIdx: number
-  cols: number        // activeWindow.cols
   bucketSize: number
   maxQty: number
   width: number
   height: number
-  columnsLen: number
+  windowStart: number   // ts of the left edge (ms)
+  windowMs: number      // visible window duration
+  nominalCellW: number  // plotWidth / cols — width of one 1-sample slot
 }
 
 export interface HeatmapCell {
@@ -157,12 +169,16 @@ export interface HeatmapCell {
   ask: number
 }
 
-// Inverse of the cell forward mapping used by draw():
-//   forward: xIdx = cols - (columnsLen - i)  → x = gutterWidth + xIdx*colWidth
+// Inverse of the wall-clock forward mapping used by draw():
+//   forward: x = mapTsToX(ts, windowStart, windowMs, gutterWidth, plotWidth, nominalCellW)  (cell center)
 //            rowIdx = round((topBucket - bucketPrice)/bucketSize) → y = rowIdx*rowHeight
-// Since bucketPrice and topBucket are both exact multiples of bucketSize, that
-// round is a no-op integer, so the inverse names the SAME bucket the fill drew.
-// Returns null in the gutter, out of plot bounds, or when geom is unset.
+// Inverts x → ts, then pins to the column whose center is nearest the cursor,
+// but only within half a nominal cell (so hovering inside a time gap — where no
+// column is within half a cell — returns null instead of snapping to a distant
+// column). Since bucketPrice and topBucket are both exact multiples of
+// bucketSize, the row round is a no-op integer, so the inverse names the SAME
+// bucket the fill drew. Returns null in the gutter, out of plot bounds, in a
+// gap, or when geom is unset.
 export function cellFromXY(
   mouseX: number,
   mouseY: number,
@@ -170,32 +186,42 @@ export function cellFromXY(
   columns: Column[],
 ): HeatmapCell | null {
   if (!geom) return null
-  const { gutterWidth, colWidth, rowHeight, topBucket, rowCount, startColIdx, cols, bucketSize, columnsLen } = geom
+  const { gutterWidth, plotWidth, rowHeight, topBucket, rowCount, bucketSize, windowStart, windowMs, nominalCellW } = geom
   if (mouseX < gutterWidth) return null
-  if (colWidth <= 0 || rowHeight <= 0) return null
-
-  const xIdx = Math.floor((mouseX - gutterWidth) / colWidth)
-  if (xIdx < 0 || xIdx >= cols) return null
-
-  const i = columnsLen - cols + xIdx
-  if (i < startColIdx || i > columnsLen - 1) return null
-  // FIX T1 — defensive guard against a stale-geom hover race: `i` is derived
-  // from the geom SNAPSHOT's `columnsLen` (recorded at the end of the last
-  // draw()), but indexes the LIVE `columns` array, which can have shifted
-  // between that paint and this mousemove. If the live array is shorter than
-  // what the snapshot assumed, bail out to "no tooltip" instead of reading a
-  // neighbor cell.
-  if (i < 0 || i >= columns.length) return null
+  if (plotWidth <= 0 || rowHeight <= 0 || windowMs <= 0) return null
+  if (mouseX > gutterWidth + plotWidth) return null
 
   const rowIdx = Math.floor(mouseY / rowHeight)
   if (rowIdx < 0 || rowIdx >= rowCount) return null
 
+  const windowEnd = windowStart + windowMs
+
+  // Nearest column center in x-space. Columns index the LIVE array directly, so
+  // there is no stale-snapshot index to guard (unlike the old index-based map).
+  let bestIdx = -1
+  let bestDx = Infinity
+  for (let i = 0; i < columns.length; i++) {
+    // Skip columns outside the visible window — draw() only paints columns
+    // with ts in [windowStart, windowEnd]; the count-based tail-slice can
+    // include a column just below windowStart (span slightly > windowMs), and
+    // without this guard it could be selected as "nearest" near the left edge,
+    // surfacing a tooltip for a column that was never painted.
+    if (columns[i].ts < windowStart || columns[i].ts > windowEnd) continue
+    const x = mapTsToX(columns[i].ts, windowStart, windowMs, gutterWidth, plotWidth, nominalCellW)
+    const dx = Math.abs(x - mouseX)
+    if (dx < bestDx) {
+      bestDx = dx
+      bestIdx = i
+    }
+  }
+  // No column within half a cell of the cursor → gap (or empty) → no tooltip.
+  if (bestIdx < 0 || bestDx > nominalCellW / 2) return null
+
   const bucketPrice = topBucket - rowIdx * bucketSize
-  const col = columns[i]
-  if (!col) return null
+  const col = columns[bestIdx]
   const depth = col.buckets.get(bucketPrice)
   return {
-    colIndex: i,
+    colIndex: bestIdx,
     ts: col.ts,
     bucketPrice,
     bid: depth ? depth.bid : 0,
@@ -245,29 +271,29 @@ export default function LiquidityHeatmap() {
   const [hoverInfo, setHoverInfo] = useState<{ x: number; y: number; cell: HeatmapCell } | null>(null)
 
   // ── Historical backfill seed ──────────────────────────────────────────
-  // On mount and on every bucket change, best-effort fetch the reconstructed
-  // historical depth grid and SEED the ring buffer so the heatmap shows
-  // history immediately instead of cold-starting empty. The module singleton
-  // de-dupes seeds per bucket size, so this fetch only needs to fire once per
-  // bucket; we read the current window through a ref to avoid re-fetching on
-  // window changes (which the seed guard would discard anyway).
-  const windowKeyRef = useRef(windowKey)
+  // On mount, on bucket change, AND on WINDOW ENLARGE, best-effort fetch the
+  // reconstructed historical depth grid and SEED the ring buffer so the
+  // heatmap shows history immediately instead of cold-starting empty. The
+  // module singleton tracks the largest window already seeded per bucket size,
+  // so `isDepthHistorySeeded(bucketSize, windowMs)` short-circuits the fetch
+  // unless this window is LARGER than what has already been backfilled — a
+  // 2m→20m switch fetches the extra older history; a 20m→2m switch does not.
   useEffect(() => {
-    windowKeyRef.current = windowKey
-  }, [windowKey])
-
-  useEffect(() => {
-    // Already seeded for this bucket size (even by an empty-columns
-    // response) — skip the redundant network fetch on remount.
-    if (isDepthHistorySeeded(bucketSize)) return
+    const windowMs = activeWindow.cols * SAMPLE_INTERVAL_MS
+    // Already seeded this bucket with an equal-or-larger window (even by an
+    // empty-columns response) — skip the redundant network fetch.
+    if (isDepthHistorySeeded(bucketSize, windowMs)) return
 
     const ctrl = new AbortController()
     let cancelled = false
-    const w = windowKeyRef.current
 
-    fetch(`${DEPTH_HISTORY_API}?window=${w}&bucket=${bucketSize}`, { signal: ctrl.signal })
+    fetch(`${DEPTH_HISTORY_API}?window=${windowKey}&bucket=${bucketSize}`, { signal: ctrl.signal })
       .then((res) => (res.ok ? res.json() : null))
       .then((json) => {
+        // available:false is intentionally NOT recorded as seeded (early
+        // return skips seedDepthHistory) so backfill retries on a later
+        // mount once the recorder has data — do not "fix" this into a
+        // seeded no-op.
         if (cancelled || !json || json.available !== true) return
         // Defensive: ignore a payload bucketed differently than requested.
         if (typeof json.bucket_size === 'number' && json.bucket_size !== bucketSize) return
@@ -276,9 +302,9 @@ export default function LiquidityHeatmap() {
           .map((r) => columnFromApiRow(r as never))
           .filter((c): c is Column => c !== null)
         // Always seed (even with an empty `cols` array) — `seedDepthHistory`
-        // marks the bucket as seeded regardless of column count so a remount
-        // does not re-fetch an available-but-empty response every time.
-        seedDepthHistory(bucketSize, cols)
+        // records the seeded window regardless of column count so a remount
+        // at the same-or-smaller window does not re-fetch.
+        seedDepthHistory(bucketSize, windowMs, cols)
       })
       .catch(() => {
         // Silent — history is best-effort augmentation; live path continues.
@@ -288,9 +314,10 @@ export default function LiquidityHeatmap() {
       cancelled = true
       ctrl.abort()
     }
-    // Seed once per bucket size; window is read via ref (see above).
+    // Re-fetch on bucket change or window key change; the seeded-window guard
+    // above makes it a no-op unless the window actually grew.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [bucketSize])
+  }, [bucketSize, windowKey])
 
   const handleWindow = (k: string) => {
     if (k === windowKey) return
@@ -373,25 +400,59 @@ export default function LiquidityHeatmap() {
       geomRef.current = null
       return
     }
-    const colWidth = plotWidth / activeWindow.cols
     const rowHeight = height / rowCount
 
-    // Draw cells — newest column on the right, so offset from the end.
-    const startColIdx = Math.max(0, columns.length - activeWindow.cols)
+    // ── Wall-clock time axis ─────────────────────────────────────────────
+    // x is proportional to a column's timestamp within a FIXED-duration window
+    // anchored to the newest column on the right. Dense ~1s columns tile
+    // continuously (they sit one nominal-cell apart), while a real time gap
+    // (e.g. a WS reconnect) leaves genuine empty horizontal space instead of a
+    // frozen pre-gap fill stretched across it.
+    const nominalCellW = plotWidth / activeWindow.cols
+    const windowMs = activeWindow.cols * SAMPLE_INTERVAL_MS
+    const windowEnd = columns[columns.length - 1].ts // newest column → right edge
+    const windowStart = windowEnd - windowMs
+    // Margined mapping (see `mapTsToX`): reserves nominalCellW/2 on both ends
+    // so the newest column's strip renders fully inside the right edge
+    // (instead of half-clipped) and the oldest column's strip is flush to the
+    // gutter (instead of bleeding into it).
+    const xOfTs = (ts: number) => mapTsToX(ts, windowStart, windowMs, gutterWidth, plotWidth, nominalCellW)
 
-    // maxQty for normalization (across visible columns only)
+    // Visible columns = those whose ts falls inside the window, plus maxQty for
+    // normalization across exactly those columns.
+    const visible: Column[] = []
     let maxQty = 0
-    for (let i = startColIdx; i < columns.length; i++) {
-      for (const depth of columns[i].buckets.values()) {
+    for (let i = 0; i < columns.length; i++) {
+      const col = columns[i]
+      if (col.ts < windowStart || col.ts > windowEnd) continue
+      visible.push(col)
+      for (const depth of col.buckets.values()) {
         if (depth.bid > maxQty) maxQty = depth.bid
         if (depth.ask > maxQty) maxQty = depth.ask
       }
     }
 
-    for (let i = startColIdx; i < columns.length; i++) {
-      const col = columns[i]
-      const xIdx = activeWindow.cols - (columns.length - i)
-      const x = gutterWidth + xIdx * colWidth
+    // Gap shading — a subtle dim band spanning any interval between two
+    // consecutive visible columns whose ts delta exceeds 2 samples, labeling it
+    // as a DATA GAP (no book recorded) rather than blank canvas. Drawn before
+    // the cells so real data always paints on top.
+    for (let k = 1; k < visible.length; k++) {
+      const prev = visible[k - 1]
+      const next = visible[k]
+      if (next.ts - prev.ts > 2 * SAMPLE_INTERVAL_MS) {
+        const bandL = xOfTs(prev.ts) + nominalCellW / 2
+        const bandR = xOfTs(next.ts) - nominalCellW / 2
+        if (bandR > bandL) {
+          ctx.fillStyle = 'rgba(148, 163, 184, 0.06)'
+          ctx.fillRect(bandL, 0, bandR - bandL, height)
+        }
+      }
+    }
+
+    // Draw cells — each a fixed-width vertical strip CENTERED on xOfTs(ts).
+    for (const col of visible) {
+      const cx = xOfTs(col.ts)
+      const x = cx - nominalCellW / 2
 
       for (const [bucketPrice, depth] of col.buckets) {
         const rowIdx = Math.round((topBucket - bucketPrice) / bucketSize)
@@ -406,13 +467,13 @@ export default function LiquidityHeatmap() {
         if (hasAsk) {
           const alpha = normalize(depth.ask, maxQty, scale)
           ctx.fillStyle = hexToRgba(ASK_COLOR, alpha)
-          ctx.fillRect(x, y, colWidth + 0.5, hasBid ? rowHeight / 2 : rowHeight)
+          ctx.fillRect(x, y, nominalCellW + 0.5, hasBid ? rowHeight / 2 : rowHeight)
         }
         if (hasBid) {
           const alpha = normalize(depth.bid, maxQty, scale)
           ctx.fillStyle = hexToRgba(BID_COLOR, alpha)
           const by = hasAsk ? y + rowHeight / 2 : y
-          ctx.fillRect(x, by, colWidth + 0.5, hasAsk ? rowHeight / 2 : rowHeight)
+          ctx.fillRect(x, by, nominalCellW + 0.5, hasAsk ? rowHeight / 2 : rowHeight)
         }
       }
 
@@ -421,7 +482,7 @@ export default function LiquidityHeatmap() {
       // `gap` field). Purely additive — does not touch cell/price-line math.
       if (col.gap) {
         ctx.fillStyle = GAP_MARKER_COLOR
-        ctx.fillRect(x, 0, colWidth + 0.5, 2)
+        ctx.fillRect(x, 0, nominalCellW + 0.5, 2)
       }
     }
 
@@ -449,6 +510,17 @@ export default function LiquidityHeatmap() {
       ctx.fillText(formatPriceLevel(bucketPrice), gutterWidth - 6, y)
     }
 
+    // Time axis — three unobtrusive HH:MM:SS marks (start / mid / end) along
+    // the bottom edge so the wall-clock span of the window is legible.
+    ctx.textBaseline = 'bottom'
+    const timeY = height - 1
+    ctx.textAlign = 'left'
+    ctx.fillText(formatTimeMs(windowStart), gutterWidth + 2, timeY)
+    ctx.textAlign = 'center'
+    ctx.fillText(formatTimeMs(windowStart + windowMs / 2), gutterWidth + plotWidth / 2, timeY)
+    ctx.textAlign = 'right'
+    ctx.fillText(formatTimeMs(windowEnd), width - 2, timeY)
+
     // ── Aggressive-trade overlay ──────────────────────────────────────────
     // Drawn LAST so dots sit on top of cells / price line / gap ticks / axis
     // labels. Trades are read at draw time via getState() rather than a store
@@ -459,11 +531,11 @@ export default function LiquidityHeatmap() {
     if (showTrades && columns.length > 0) {
       const trades = useStore.getState().aggressiveOrders
       const xyCtx: TradeXYContext = {
-        columns,
-        startColIdx,
-        cols: activeWindow.cols,
+        windowStart,
+        windowMs,
         gutterWidth,
-        colWidth,
+        plotWidth,
+        nominalCellW,
         topBucket,
         bucketSize,
         rowHeight,
@@ -495,17 +567,17 @@ export default function LiquidityHeatmap() {
     // so hover never repaints the canvas.
     geomRef.current = {
       gutterWidth,
-      colWidth,
+      plotWidth,
       rowHeight,
       topBucket,
       rowCount,
-      startColIdx,
-      cols: activeWindow.cols,
       bucketSize,
       maxQty,
       width,
       height,
-      columnsLen: columns.length,
+      windowStart,
+      windowMs,
+      nominalCellW,
     }
     // `revision` is included so this callback identity — and therefore the
     // redraw effect below — changes on every sample, even though the
