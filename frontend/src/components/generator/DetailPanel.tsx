@@ -361,6 +361,11 @@ export default function DetailPanel({ strategy, onClose, initialCapital = 500 }:
   const fit = strategy?.fitness_json || {}
   const equityCurve = strategy?.equity_curve_json || []
   const exitReasons = fit?.exit_reasons_summary || {}
+  // SCREENING guard: Net Profit / Win Rate / per-trade PnL below are APPROXIMATE
+  // for cache (Cribado) runs (5m bar-close exits, not tick-by-tick). Mirror the
+  // badge/warning shown in ResultsTable so this detail view can't be read as a
+  // promotable result. result_class may live on the row or inside fitness_json.
+  const isScreening = (strategy?.result_class || fit?.result_class) === 'SCREENING'
 
   return (
     <div style={{
@@ -390,6 +395,41 @@ export default function DetailPanel({ strategy, onClose, initialCapital = 500 }:
           ✕
         </button>
       </div>
+
+      {/* SCREENING warning — PnL/WR are approximate on the cache path */}
+      {isScreening && (
+        <div
+          style={{
+            marginBottom: 12,
+            padding: '6px 10px',
+            borderRadius: 4,
+            background: '#78350f44',
+            border: '1px solid #f59e0b88',
+            color: '#fbbf24',
+            fontSize: 11,
+            lineHeight: 1.4,
+          }}
+        >
+          <span
+            style={{
+              display: 'inline-block',
+              padding: '0px 4px',
+              borderRadius: 2,
+              background: '#78350f88',
+              border: '1px solid #f59e0b',
+              color: '#fbbf24',
+              fontSize: 9,
+              fontWeight: 'bold',
+              letterSpacing: '0.04em',
+              marginRight: 6,
+            }}
+          >
+            SCREENING
+          </span>
+          Net Profit, Win Rate and per-trade PnL are APPROXIMATE (5m bar-close, not
+          tick-by-tick). Re-run a fresh replay to confirm edge before promoting.
+        </div>
+      )}
 
       {/* 1. Métricas */}
       <div style={{ marginBottom: 14 }}>

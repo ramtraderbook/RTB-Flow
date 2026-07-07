@@ -647,6 +647,10 @@ def _save_outputs(
     metrics["date_from"] = date_from
     metrics["date_to"] = date_to
     with open(os.path.join(out_dir, "metrics.json"), "w", encoding="utf-8") as f:
+        # inf (profit_factor/sortino with no losses/downside) is intentional and
+        # handled by the Python consumers: json.load parses the `Infinity` token, and
+        # the WFO degenerate-fitness guard (optimizer.py) treats it explicitly. Do NOT
+        # sanitize inf->null — that crashes float() in fold_runner on best-case folds.
         json.dump(metrics, f, indent=2, default=str)
 
     # equity.json
@@ -718,6 +722,23 @@ def _build_report_text(
         if days_missing
         else None
     )
+    # A1: the Mode line must NOT hardcode PRECISE — a Cribado (cache) run is
+    # SCREENING (5m bar-close), and reporting it as tick-by-tick PRECISE lies.
+    # Derive from the result classification (cache runs carry result_class
+    # "SCREENING" and cache_source != "none").
+    is_screening = (m.get("result_class") == RESULT_SCREENING) or (
+        m.get("cache_source") not in (None, "none")
+    )
+    mode_line = (
+        "Mode:       SCREENING (5m bar-close — PnL/WR APPROXIMATE, signals only)"
+        if is_screening
+        else "Mode:       PRECISE (aggTrades tick-by-tick)"
+    )
+    # A2: prominent warning at the very top of the RESULT block on SCREENING runs.
+    screening_warning = (
+        "[WARNING] SCREENING result — PnL/WR are APPROXIMATE (5m bar-close). "
+        "Do NOT rank or promote on these numbers."
+    )
     lines = [
         "=" * 60,
         "RTB-Flow v1.0 -- Nautilus Backtester Report",
@@ -725,7 +746,7 @@ def _build_report_text(
         f"Strategy:   {strategy_name}",
         f"Period:     {date_from} -> {date_to}",
         *(["[WARNING] " + coverage_line] if coverage_line else []),
-        f"Mode:       PRECISE (aggTrades tick-by-tick)",
+        mode_line,
         f"Engine:     backend_nautilus (NautilusTrader)",
         f"Execution:  {execution_mode}",
         f"Capital:    ${capital:,.2f} USDT | Leverage: {leverage}x",
@@ -733,6 +754,10 @@ def _build_report_text(
         + (f" / Maker {m['maker_fees_pct']:.3f}%" if m.get("maker_fees_pct") is not None else "")
         + f" | Slippage: {slippage_label}",
         "-" * 30 + " RESULT " + "-" * 22,
+        *([screening_warning] if is_screening else []),
+        *(["[LIQUIDATED] Account wiped out -- Max Drawdown/DD$ are floor-capped "
+           "at -100%; see PnL Total for the true unfloored loss."]
+          if m.get("liquidated") else []),
         f"Final capital:  ${m.get('final_capital', capital):,.2f}",
         f"PnL Total:      ${m.get('total_pnl', 0):+,.2f}  ({fmt_pct(m.get('total_pnl_pct', 0), sign=True)})",
         f"Total trades:   {m.get('total_trades', 0)}",
@@ -746,10 +771,17 @@ def _build_report_text(
         f"Expectancy:     ${m.get('expectancy', 0):+,.2f} per trade",
         f"Avg R:R:        {m.get('avg_rr', 0):.2f}",
         "-" * 30 + " RISK " + "-" * 24,
-        f"Max Drawdown:   {fmt_pct(-m.get('max_drawdown_pct', 0))}",
-        f"Max DD ($):     ${m.get('max_drawdown_abs', 0):,.2f}",
-        f"Max wins consec.:  {m.get('max_consecutive_wins', 0)}",
-        f"Max loss consec.:  {m.get('max_consecutive_losses', 0)}",
+        # Value column aligned across the whole RISK block: the two "Max DD $"
+        # labels are the widest, so the shorter siblings pad up to that column
+        # (labels are 20 chars + 1 space; value starts at col 22) instead of the
+        # DD$ lines jutting past everything else. Purely cosmetic — no values change.
+        f"Max Drawdown:        {fmt_pct(-m.get('max_drawdown_pct', 0))}",
+        # B2: max_drawdown_abs is the $ gap AT the worst-% point; max_drawdown_abs_peak
+        # is the deepest $ dip anywhere on the curve (may be at a higher peak / smaller %).
+        f"Max DD $ (@worst %): ${m.get('max_drawdown_abs', 0):,.2f}",
+        f"Max DD $ (peak):     ${m.get('max_drawdown_abs_peak', 0):,.2f}",
+        f"Max wins consec.:    {m.get('max_consecutive_wins', 0)}",
+        f"Max loss consec.:    {m.get('max_consecutive_losses', 0)}",
         "-" * 30 + " RATIOS " + "-" * 22,
         f"Sharpe:  {fmt_ratio(m.get('sharpe_ratio', 0))}",
         f"Sortino: {fmt_ratio(m.get('sortino_ratio', 0))}",
@@ -1339,6 +1371,16 @@ def main() -> None:
             "Error: missing required argument(s): "
             + ", ".join(missing_required)
             + ". Use --info without strategy/date args to inspect available data."
+        )
+        sys.exit(2)
+
+    # A8: --capital must be strictly positive. A zero/negative capital would cause a
+    # ZeroDivisionError deep in metrics (total_pnl_pct, per-trade returns) and makes
+    # every pct-based metric meaningless. Fail loud and early with a clear message.
+    if args.capital is None or args.capital <= 0:
+        print(
+            f"Error: --capital must be > 0 (got {args.capital}). "
+            "Initial capital is the denominator for pct returns and sizing."
         )
         sys.exit(2)
 
@@ -2005,7 +2047,11 @@ def main() -> None:
             initial_capital=args.capital,
             equity_curve=all_equity,
         )
-    metrics["final_capital"] = final_capital
+    # B4: preserve calculate()'s unfloored final_capital on a liquidated run; the
+    # producer-side final_capital is floored at 0 and would hide the true wipeout.
+    metrics["final_capital"] = BacktestMetrics.reconcile_final_capital(
+        metrics, final_capital
+    )
     # Record the latency assumption so the result is auditable: a zero here means
     # the optimistic zero-latency baseline, not "latency was checked and is fine".
     metrics["latency_model_ms"] = {

@@ -29,6 +29,9 @@ class BacktestMetrics:
                 self.pnl_net = BacktestMetrics._safe_float(
                     source.get("pnl_net", source.get("realized_pnl"))
                 )
+                # B3: break-even (pnl_net == 0) is classified as a non-winner by
+                # convention; near-impossible with taker fees. Kept CONSISTENT across
+                # native/compat/Cribado lanes on purpose.
                 self.is_winner = self.pnl_net > 0
                 self.entry_fee = BacktestMetrics._safe_float(source.get("entry_fee"))
                 self.exit_fee = BacktestMetrics._safe_float(source.get("exit_fee"))
@@ -103,7 +106,26 @@ class BacktestMetrics:
 
         final_capital = equity_curve[-1]["equity"] if equity_curve else initial_capital
         total_pnl = final_capital - initial_capital
-        total_pnl_pct = total_pnl / initial_capital * 100
+
+        # B4: equity-floor round-trip understatement. Producer/execution lanes floor
+        # equity at max(equity, 0); on a wipeout (cumulative realized loss exceeds
+        # capital) the equity-derived total_pnl UNDERSTATES the true loss (equity is
+        # clamped to 0 while trades kept accruing). Detect a true wipeout from the sum
+        # of realized per-trade PnL and, only then, report the UNFLOORED figures so a
+        # catastrophic loss is not hidden. Normal (non-clamped) runs keep the
+        # equity-derived values EXACTLY as before → byte-identical (determinism).
+        # NOTE: halting execution AT liquidation is a deferred EXECUTION-layer
+        # follow-up (out of scope here); this is a metrics-layer honesty fix only.
+        _LIQUIDATION_EPS = 1e-9
+        total_realized_pnl = sum(t.pnl_net for t in trades)
+        liquidated = (initial_capital + total_realized_pnl) < -_LIQUIDATION_EPS
+        if liquidated:
+            total_pnl = total_realized_pnl
+            final_capital = initial_capital + total_realized_pnl
+
+        # A8: guard initial_capital <= 0 (avoid ZeroDivisionError; a pct return over a
+        # non-positive base is meaningless → 0.0).
+        total_pnl_pct = (total_pnl / initial_capital * 100) if initial_capital > 0 else 0.0
 
         winners = [t for t in trades if t.is_winner]
         losers = [t for t in trades if not t.is_winner]
@@ -116,6 +138,9 @@ class BacktestMetrics:
         # Profit metrics
         gross_profit = sum(t.pnl_net for t in winners) if winners else 0
         gross_loss = abs(sum(t.pnl_net for t in losers)) if losers else 0
+        # profit_factor == inf is intentional (no losses); Python json.load + the WFO
+        # degenerate-fitness guard handle it. Do NOT convert to null — that crashes
+        # float() in fold_runner.
         profit_factor = gross_profit / gross_loss if gross_loss > 0 else float('inf') if gross_profit > 0 else 0
 
         avg_win = gross_profit / win_count if win_count > 0 else 0
@@ -133,6 +158,11 @@ class BacktestMetrics:
         # Drawdown del equity curve
         max_drawdown_pct = 0.0
         max_drawdown_abs = 0.0
+        # B2: true worst DOLLAR dip = max(running_peak - equity) over the WHOLE curve.
+        # This may occur at a higher peak (thus a SMALLER %) than the worst-% point,
+        # so it is a distinct figure from max_drawdown_abs (the $ gap AT the worst-%
+        # point). Both are reported; neither replaces the other.
+        max_drawdown_abs_peak = 0.0
         if equity_curve:
             dd_points = [p for p in equity_curve if p["drawdown_pct"] < 0]
             if dd_points:
@@ -143,6 +173,13 @@ class BacktestMetrics:
                 max_dd_point = max(dd_points, key=lambda p: abs(p["drawdown_pct"]))
                 max_drawdown_pct = abs(max_dd_point["drawdown_pct"])
                 max_drawdown_abs = max_dd_point["peak"] - max_dd_point["equity"]
+            # Running peak is monotone non-decreasing, so peak - equity >= 0 always;
+            # the max over the whole curve is the deepest dollar dip.
+            max_drawdown_abs_peak = max(
+                (p["peak"] - p["equity"] for p in equity_curve), default=0.0
+            )
+            if max_drawdown_abs_peak < 0.0:
+                max_drawdown_abs_peak = 0.0
 
         # Duraciones
         durations = [t.duration_seconds for t in trades if t.duration_seconds is not None]
@@ -162,7 +199,12 @@ class BacktestMetrics:
         median_loser_duration = BacktestMetrics._median(loser_durations)
 
         # Ratios
-        returns = [t.pnl_net / initial_capital for t in trades]
+        # A8: guard initial_capital <= 0 — a per-trade return over a non-positive base
+        # is undefined; degrade to 0.0 returns instead of dividing by zero.
+        if initial_capital > 0:
+            returns = [t.pnl_net / initial_capital for t in trades]
+        else:
+            returns = [0.0 for _ in trades]
         avg_return = sum(returns) / len(returns) if returns else 0
 
         if len(returns) > 1:
@@ -171,16 +213,40 @@ class BacktestMetrics:
         else:
             std_return = 0
 
-        # Sharpe (anualizado, asumiendo 250 "trading days")
-        sharpe = (avg_return / std_return) * math.sqrt(250) if std_return > 0 else 0
+        # Timestamp-unit sniffer (used by the stagnation loop further down).
+        # ms epochs are ~1.7e12 today (< 1e13 until
+        # ~year 2287); ns epochs are ~1.7e18 (always >> 1e13); synthetic ns fixtures
+        # anchored near t=0 (min nonzero 1 day = 8.64e13 ns) also stay above 1e13.
+        # 1e13 therefore cleanly separates every ms and ns timestamp we feed.
+        _NS_PER_DAY = 86_400_000_000_000
+        _MS_PER_DAY = 86_400_000
+        _NS_THRESHOLD = 1e13
 
-        # Sortino (solo downside)
+        def _per_day(ts: float) -> float:
+            return _NS_PER_DAY if ts > _NS_THRESHOLD else _MS_PER_DAY
+
+        # Per-trade Sharpe/Sortino annualized by a fixed 365-day crypto calendar
+        # factor. Comparable across strategies (same factor); intentionally NOT
+        # frequency-adjusted — trade-frequency annualization was reverted (JD-R4)
+        # because it made ratios explode on clustered/short-window runs.
+        _annual_factor = math.sqrt(365)
+
+        # Sharpe (annualized by the fixed crypto calendar factor — see note above)
+        sharpe = (avg_return / std_return) * _annual_factor if std_return > 0 else 0
+
+        # Sortino (downside only). A9: downside deviation divides the sum of squared
+        # negative returns by the TOTAL return count (standard definition), NOT the
+        # downside-only count — dividing by len(negative_returns) overstated the
+        # downside deviation denominator and understated Sortino.
         negative_returns = [r for r in returns if r < 0]
         if negative_returns:
-            downside_variance = sum(r ** 2 for r in negative_returns) / len(negative_returns)
+            downside_variance = sum(r ** 2 for r in negative_returns) / len(returns)
             downside_std = math.sqrt(downside_variance)
-            sortino = (avg_return / downside_std) * math.sqrt(250) if downside_std > 0 else 0
+            sortino = (avg_return / downside_std) * _annual_factor if downside_std > 0 else 0
         else:
+            # sortino == inf is intentional (no downside); Python json.load + the WFO
+            # degenerate-fitness guard handle it. Do NOT convert to null — that crashes
+            # float() in fold_runner.
             sortino = float('inf') if avg_return > 0 else 0
 
         # SQN
@@ -211,14 +277,8 @@ class BacktestMetrics:
         #     above 1e13, so they classify as ns.
         # 1e13 therefore cleanly separates every ms and ns curve we feed. Deltas
         # and starts use the same per-point divisor so mixed-unit curves never
-        # occur in practice.
-        _NS_PER_DAY = 86_400_000_000_000
-        _MS_PER_DAY = 86_400_000
-        _NS_THRESHOLD = 1e13
-
-        def _per_day(ts: float) -> float:
-            return _NS_PER_DAY if ts > _NS_THRESHOLD else _MS_PER_DAY
-
+        # occur in practice. (``_per_day`` is defined once above, in the Ratios
+        # section, and reused here.)
         max_stagnation_days = 0.0
         stagnation_start_ts = None
         for point in equity_curve:
@@ -254,7 +314,10 @@ class BacktestMetrics:
         # (P3: "TP1 deja +0.55%, SL -0.40%, max_hold -0.05%" en lugar de
         # solo "PF 0.51 < 1.0").
         by_exit: dict = {}
-        for reason in set(t.exit_reason for t in trades if t.exit_reason):
+        # A4: iterate SORTED — a bare set() has nondeterministic iteration order,
+        # which leaks into metrics.json dict key order and breaks bit-exact
+        # determinism across runs.
+        for reason in sorted(set(t.exit_reason for t in trades if t.exit_reason)):
             reason_trades = [t for t in trades if t.exit_reason == reason]
             reason_winners = [t for t in reason_trades if t.is_winner]
             n = len(reason_trades)
@@ -271,7 +334,8 @@ class BacktestMetrics:
 
         # Desglose por Market Mode
         by_mode: dict = {}
-        for mode in set(t.market_mode for t in trades if t.market_mode):
+        # A4: sorted for deterministic dict key order (see by_exit above).
+        for mode in sorted(set(t.market_mode for t in trades if t.market_mode)):
             mode_trades = [t for t in trades if t.market_mode == mode]
             mode_winners = [t for t in mode_trades if t.is_winner]
             by_mode[mode] = {
@@ -302,6 +366,8 @@ class BacktestMetrics:
             "max_consecutive_losses": max_consecutive_losses,
             "max_drawdown_pct": max_drawdown_pct,
             "max_drawdown_abs": max_drawdown_abs,
+            "max_drawdown_abs_peak": max_drawdown_abs_peak,
+            "liquidated": liquidated,
             "avg_duration_seconds": avg_duration,
             "avg_winner_duration_seconds": avg_winner_duration,
             "avg_loser_duration_seconds": avg_loser_duration,
@@ -318,6 +384,20 @@ class BacktestMetrics:
             "by_exit_reason": by_exit,
             "by_market_mode": by_mode,
         }
+
+    @staticmethod
+    def reconcile_final_capital(metrics: dict, producer_final_capital: float) -> float:
+        """Return the final_capital to emit given a producer (execution-lane) value.
+
+        B4: on a LIQUIDATED run, calculate() already set the UNFLOORED final_capital
+        (initial + realized PnL, possibly negative). Producer/execution values are
+        floored at 0, so they MUST NOT overwrite it — that would hide the wipeout.
+        On normal runs the producer value wins (byte-identical to pre-B4 behavior).
+        Callers assign the result back to metrics["final_capital"].
+        """
+        if metrics.get("liquidated"):
+            return metrics.get("final_capital", producer_final_capital)
+        return producer_final_capital
 
     @staticmethod
     def _median(values: list) -> float:
@@ -449,6 +529,8 @@ class BacktestMetrics:
             "max_consecutive_losses": 0,
             "max_drawdown_pct": 0,
             "max_drawdown_abs": 0,
+            "max_drawdown_abs_peak": 0,
+            "liquidated": False,
             "avg_duration_seconds": 0,
             "avg_winner_duration_seconds": 0,
             "avg_loser_duration_seconds": 0,

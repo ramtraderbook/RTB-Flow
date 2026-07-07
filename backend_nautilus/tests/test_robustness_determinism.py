@@ -168,7 +168,7 @@ def test_golden_fixture_known_values(tmp_path):
     known_returns = [p / known_capital for p in known_pnls]
     known_mean = statistics.mean(known_returns)
     known_std = statistics.stdev(known_returns)
-    known_sharpe = (known_mean / known_std) * math.sqrt(250)
+    known_sharpe = (known_mean / known_std) * math.sqrt(365)
 
     assert data["schema_version"] == "familia_a/4"
     assert data["seed"] == 123

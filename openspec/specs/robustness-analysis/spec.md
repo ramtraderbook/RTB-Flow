@@ -45,9 +45,9 @@ Each loaded trade MUST expose: `id`, `strategy_name`, `direction`,
 
 Familia A MUST compute per-trade returns as `pnl_net / initial_capital`,
 use `ddof=1` for standard deviation, and annualize Sharpe as
-`sharpe * sqrt(250)` — matching `backend_nautilus/backtest/metrics.py`
-`BacktestMetrics.calculate()` (L128) exactly. No component MAY define an
-alternate returns series.
+`sharpe * sqrt(365)` (365-day 24/7 crypto calendar) — matching
+`backend_nautilus/backtest/metrics.py` `BacktestMetrics.calculate()`
+exactly. No component MAY define an alternate returns series.
 
 #### Scenario: Returns series matches engine convention
 
@@ -55,7 +55,17 @@ alternate returns series.
 - WHEN any Familia A component computes returns
 - THEN each value equals `trade.pnl_net / initial_capital`
 - AND aggregate std uses `ddof=1`
-- AND any Sharpe figure is annualized via `* sqrt(250)`
+- AND any Sharpe figure is annualized via `* sqrt(365)` (365-day 24/7 crypto calendar)
+
+> **Annualization semantics (JD-R4):** Sharpe and Sortino are annualized by a
+> FIXED `sqrt(365)` 24/7-crypto-calendar factor — the SAME multiplier for every
+> strategy, so the ratios stay directly comparable across strategies and windows.
+> They are intentionally NOT trade-frequency-adjusted: a frequency-based
+> annualization was tried and reverted because it made ratios explode on
+> clustered or short-window runs (e.g. 2 trades in 1 second → Sharpe ~624 vs the
+> same distribution over 365 days → ~0.11). Known trade-off of a fixed factor: it
+> can flatter a low-frequency strategy that happened to land a lucky high
+> per-trade Sharpe, since the multiplier does not penalize thin sampling.
 
 ### Requirement: Bootstrap Confidence Intervals (A2)
 
