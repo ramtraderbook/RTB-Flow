@@ -3,15 +3,13 @@
 CRITICAL: All OI assertions compare against OITracker fed with OILookup injection,
 NOT the master backtester (whose _history_short is always empty in backtest = 0.0).
 
-Tests:
-1. test_deque_state_after_seed         — deque contents correct after on_start()
-2. test_real_day_2026_02_13            — parity on first OI date
-3. test_real_day_2026_03_10            — parity on a later OI date
-4. test_miss_returns_zero              — OI miss returns 0.0 (not KeyError, not None)
-5. test_5m_snapping_floor              — period_ms uses floor snapping
-6. test_first_tick_before_oi_sample    — no crash, oi_current==0.0
-7. test_percentile_week_none           — oi_percentile_week==None if <10 samples
-8. test_trend_flat_under_10            — oi_trend_1h=="flat" if <10 entries
+Coverage (see each test's own docstring for the exact contract):
+- Deque state after seed / on_start(); real-day parity (2026-02-13, 2026-03-10).
+- OI miss → the actor SKIPS the period and publishes None (never fabricates a
+  0.0 — FIX A/G1); 5m floor-snapping; oi_percentile_week None under 10 samples;
+  oi_trend_1h "flat" under 10 entries.
+- Seed idempotency (TestOISeedIdempotency): the double seed (engine_runner
+  pre-warm + on_start) must not double-append the deques (the `_seeded` guard).
 """
 from __future__ import annotations
 
@@ -696,17 +694,25 @@ class TestOISeedIdempotency:
                 trader_id="OI-IDEMPOTENT-ORDER-TEST",
             )
 
-            # Simulate engine_runner.py order: manual seed first...
+            # Simulate engine_runner.py order: manual pre-warm seed first...
             actor._seed_from_oi_lookup()
-            week_len_after_manual = len(actor._oi_tracker._history_week)
+            week_after = list(actor._oi_tracker._history_week)
+            long_after = list(actor._oi_tracker._history_long)
+            short_after = list(actor._oi_tracker._history_short)
 
-            # ...then on_start() (which also calls _seed_from_oi_lookup()).
-            actor.subscribe_trade_ticks(actor._instrument_id)
-            actor._seed_from_oi_lookup()
+            # ...then the REAL on_start() (subscribes + calls _seed_from_oi_lookup
+            # again). The `_seeded` guard must make this a no-op.
+            actor.on_start()
 
-            assert len(actor._oi_tracker._history_week) == week_len_after_manual, (
-                "_history_week length must be unchanged after the second "
-                "(on_start) seed call"
+            # All three deques — contents, not just length — must be unchanged.
+            assert list(actor._oi_tracker._history_week) == week_after, (
+                "_history_week changed after the on_start() seed call"
+            )
+            assert list(actor._oi_tracker._history_long) == long_after, (
+                "_history_long changed after the on_start() seed call"
+            )
+            assert list(actor._oi_tracker._history_short) == short_after, (
+                "_history_short changed after the on_start() seed call"
             )
 
 

@@ -1,4 +1,10 @@
-"""Tests for OILookup — verifies byte-exact parity with replay.py oi_lookup construction.
+"""Tests for OILookup — parity with replay.py oi_lookup construction.
+
+Note: the map key is now 5m-snapped at build (matching get()'s query snap) —
+a no-op on real 5m-aligned OI data (byte-exact) but robust to a hypothetical
+non-aligned parquet (see test_non_aligned_timestamp_key_is_snapped). So parity
+with the retired legacy raw-key construction holds only for aligned data,
+by design.
 
 Phase A gate: ALL tests must pass before Phase B/C/D begin.
 """
