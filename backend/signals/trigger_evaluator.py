@@ -346,7 +346,9 @@ class TriggerEvaluator:
                 return price * (1 - pct / 100)
             return price * (1 + pct / 100)
 
-        if config.type in ("fixed_pct", "pct_from_entry", "pct"):
+        # "percentage" is a documented alias of "fixed_pct" (a percent stop from
+        # entry). Without it, YAMLs using type: "percentage" silently got SL=None.
+        if config.type in ("fixed_pct", "pct_from_entry", "pct", "percentage"):
             pct = config.value / 100
             if direction == "LONG":
                 return price * (1 - pct)
@@ -394,7 +396,7 @@ class TriggerEvaluator:
                 return price + risk * config.value
             return price - risk * config.value
 
-        if config.type == "fixed_pct":
+        if config.type in ("fixed_pct", "percentage"):
             pct = config.value / 100
             if direction == "LONG":
                 return price * (1 + pct)
