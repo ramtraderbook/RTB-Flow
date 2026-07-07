@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import logging
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
@@ -37,8 +38,21 @@ def _write_evidence(tmp_path, sessions):
     return path
 
 
-def _positive_sessions(n: int):
-    return [{"net_pnl_usdt": 1.0, "ended_at": f"2026-01-{i:02d}", "mode": "testnet"} for i in range(1, n + 1)]
+def _positive_sessions(n: int, *, now: "datetime | None" = None):
+    """Build ``n`` net-positive testnet sessions with RECENT ``ended_at``
+    timestamps (each session offset by one hour so they are individually
+    distinct) so this fixture keeps passing the default 30-day recency
+    window in `validate_mainnet_evidence` regardless of when the test suite
+    runs."""
+    base = now or datetime.now(timezone.utc)
+    return [
+        {
+            "net_pnl_usdt": 1.0,
+            "ended_at": (base - timedelta(hours=i)).isoformat(),
+            "mode": "testnet",
+        }
+        for i in range(1, n + 1)
+    ]
 
 
 # ── assert_mainnet_safe: gate 1 (environment) ──────────────────────────────
@@ -204,6 +218,130 @@ def test_validate_mainnet_evidence_skips_non_dict_entries(tmp_path):
     sessions = _positive_sessions(20) + ["not-a-dict", 42, None, ["nested"]]
     evidence = _write_evidence(tmp_path, sessions)
     assert validate_mainnet_evidence(str(evidence), 20) is True
+
+
+# ── validate_mainnet_evidence: recency window (item 4a) ────────────────────
+
+def test_validate_mainnet_evidence_recency_boundary_exact_counts(tmp_path):
+    """A session whose age is EXACTLY max_age_days still counts."""
+    now = datetime(2026, 7, 7, tzinfo=timezone.utc)
+    sessions = [
+        {
+            "net_pnl_usdt": 1.0,
+            "ended_at": (now - timedelta(days=30)).isoformat(),
+            "mode": "testnet",
+        }
+    ]
+    evidence = _write_evidence(tmp_path, sessions)
+    assert validate_mainnet_evidence(str(evidence), 1, max_age_days=30, now=now) is True
+
+
+def test_validate_mainnet_evidence_recency_one_day_older_fails(tmp_path):
+    """A session one day older than the boundary must NOT count."""
+    now = datetime(2026, 7, 7, tzinfo=timezone.utc)
+    sessions = [
+        {
+            "net_pnl_usdt": 1.0,
+            "ended_at": (now - timedelta(days=31)).isoformat(),
+            "mode": "testnet",
+        }
+    ]
+    evidence = _write_evidence(tmp_path, sessions)
+    assert validate_mainnet_evidence(str(evidence), 1, max_age_days=30, now=now) is False
+
+
+def test_validate_mainnet_evidence_malformed_ended_at_never_counts(tmp_path):
+    now = datetime(2026, 7, 7, tzinfo=timezone.utc)
+    sessions = [
+        {"net_pnl_usdt": 1.0, "ended_at": "not-a-date", "mode": "testnet"},
+        {"net_pnl_usdt": 1.0, "mode": "testnet"},  # missing ended_at
+        {"net_pnl_usdt": 1.0, "ended_at": None, "mode": "testnet"},
+        {"net_pnl_usdt": 1.0, "ended_at": 12345, "mode": "testnet"},  # wrong type
+    ]
+    evidence = _write_evidence(tmp_path, sessions)
+    assert validate_mainnet_evidence(str(evidence), 1, max_age_days=30, now=now) is False
+
+
+def test_validate_mainnet_evidence_future_ended_at_never_counts(tmp_path):
+    now = datetime(2026, 7, 7, tzinfo=timezone.utc)
+    sessions = [
+        {
+            "net_pnl_usdt": 1.0,
+            "ended_at": (now + timedelta(days=1)).isoformat(),
+            "mode": "testnet",
+        }
+    ]
+    evidence = _write_evidence(tmp_path, sessions)
+    assert validate_mainnet_evidence(str(evidence), 1, max_age_days=30, now=now) is False
+
+
+def test_validate_mainnet_evidence_all_stale_fails(tmp_path):
+    now = datetime(2026, 7, 7, tzinfo=timezone.utc)
+    sessions = [
+        {
+            "net_pnl_usdt": 1.0,
+            "ended_at": (now - timedelta(days=90 + i)).isoformat(),
+            "mode": "testnet",
+        }
+        for i in range(25)
+    ]
+    evidence = _write_evidence(tmp_path, sessions)
+    assert validate_mainnet_evidence(str(evidence), 20, max_age_days=30, now=now) is False
+
+
+def test_validate_mainnet_evidence_mix_fresh_and_stale_only_fresh_count(tmp_path):
+    """5 stale + 3 fresh net-positive sessions, min_sessions=3 → passes
+    (only the fresh ones count); min_sessions=4 → fails."""
+    now = datetime(2026, 7, 7, tzinfo=timezone.utc)
+    stale = [
+        {
+            "net_pnl_usdt": 1.0,
+            "ended_at": (now - timedelta(days=60 + i)).isoformat(),
+            "mode": "testnet",
+        }
+        for i in range(5)
+    ]
+    fresh = [
+        {
+            "net_pnl_usdt": 1.0,
+            "ended_at": (now - timedelta(hours=i)).isoformat(),
+            "mode": "testnet",
+        }
+        for i in range(3)
+    ]
+    evidence = _write_evidence(tmp_path, stale + fresh)
+    assert validate_mainnet_evidence(str(evidence), 3, max_age_days=30, now=now) is True
+    assert validate_mainnet_evidence(str(evidence), 4, max_age_days=30, now=now) is False
+
+
+def test_validate_mainnet_evidence_max_age_days_zero_or_negative_fails(tmp_path):
+    now = datetime(2026, 7, 7, tzinfo=timezone.utc)
+    sessions = _positive_sessions(20, now=now)
+    evidence = _write_evidence(tmp_path, sessions)
+    assert validate_mainnet_evidence(str(evidence), 20, max_age_days=0, now=now) is False
+    assert validate_mainnet_evidence(str(evidence), 20, max_age_days=-5, now=now) is False
+
+
+def test_validate_mainnet_evidence_reads_max_age_days_from_env(monkeypatch, tmp_path):
+    """When max_age_days is not passed explicitly, the env var
+    MAINNET_EVIDENCE_MAX_AGE_DAYS is honored (default 30 when unset)."""
+    now = datetime(2026, 7, 7, tzinfo=timezone.utc)
+    sessions = [
+        {
+            "net_pnl_usdt": 1.0,
+            "ended_at": (now - timedelta(days=10)).isoformat(),
+            "mode": "testnet",
+        }
+    ]
+    evidence = _write_evidence(tmp_path, sessions)
+
+    # Env window of 5 days is too short for a 10-day-old session.
+    monkeypatch.setenv("MAINNET_EVIDENCE_MAX_AGE_DAYS", "5")
+    assert validate_mainnet_evidence(str(evidence), 1, now=now) is False
+
+    # Env window of 15 days accepts it.
+    monkeypatch.setenv("MAINNET_EVIDENCE_MAX_AGE_DAYS", "15")
+    assert validate_mainnet_evidence(str(evidence), 1, now=now) is True
 
 
 # ── check_mainnet_confirm_token (gate 4) ───────────────────────────────────
