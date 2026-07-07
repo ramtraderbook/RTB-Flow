@@ -18,7 +18,7 @@ Funciona sobre tus aggTrades históricos (2025-01-01 → 2026-04-15, ~470 días)
 
 **Módulo 3.0 General — los 130 indicadores funcionan.**
 - VWAP (session, 5m/15m/1h/4h/1D)
-- Volume Profile trade-based (vpoc/vah/val 4h/1D/1W + `_position` + `_tap` + `value_area_state_{tf}` — 4h/1D/1W/1M/6M/1Y, categórico `ABOVE_VA`/`BELOW_VA`/`INSIDE_VA`, ausente durante warmup; intrabar por trade, no bar-stable — ver caveat en `manual/INDICATOR_MODULES_3X.md` §2.4)
+- Volume Profile trade-based (vpoc/vah/val 4h/1D/1W + `_position` + `_tap` + `value_area_state_{tf}` — 4h/1D/1W/1M/6M/1Y, categórico `ABOVE_VA`/`BELOW_VA`/`INSIDE_VA`, ausente durante warmup; intrabar por trade, no bar-stable — ver caveat en `manual/INDICATOR_MODULES_3X.md` §2.4). **P1a (2026-07-07):** +4 keys derivadas por TF (`price_vs_vpoc_{tf}_pct`, `price_vs_vah_{tf}_pct`, `hvn_nearest_{tf}`, `lvn_nearest_{tf}` — 6 TFs, `None` en warmup, nunca `0.0`) en ambos motores (`backend/indicators/general/volume_profile.py` y `backend_nautilus/indicators/general/volume_profile.py`). **Post-merge: rebuildear el cache de Cribado** (`build_cache_nautilus.py`) — el `code_hash` drift lo invalida.
 - Naked VPOCs (count, nearest_above/below)
 - OHLCV
 - Volume stats (avg, percentile, zscore, atr, sma_long/short, regime, unusual, increasing)

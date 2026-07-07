@@ -23,6 +23,14 @@ logger = logging.getLogger(__name__)
 TICK_SIZE = 10.0         # Bin de $10
 VALUE_AREA_PCT = 0.70    # 70% del volumen para VAH/VAL
 
+# HVN/LVN noise gates: fracción del volumen del VPOC (price/scale invariant).
+# HVN: un pico local debe tener >= 30% del volumen del nodo dominante para
+# calificar como estructura relevante (no ruido menor).
+# LVN: un valle local debe tener <= 20% del volumen del nodo dominante para
+# calificar como zona de baja liquidez genuina (no una simple fluctuación).
+HVN_MIN_VPOC_FRACTION = 0.30
+LVN_MAX_VPOC_FRACTION = 0.20
+
 # Timeframes: (period_seconds, source, tap_cooldown_seconds)
 # source: "trade" = trades en vivo, "kline_1h" = klines 1h, "kline_1d" = klines 1d
 TIMEFRAMES_VP: dict[str, tuple[int, Literal["trade", "kline_1h", "kline_1d"], int]] = {
@@ -75,6 +83,68 @@ def _is_new_month(ts_ms: int, current_month_start: int) -> bool:
 def _period_start_ms(ts_ms: int, duration_s: int) -> int:
     """Calcula el inicio del período para un timestamp dado (duración en segundos)."""
     return (ts_ms // 1000 // duration_s) * duration_s * 1000
+
+
+def _pct_diff(price: float, level: float) -> float | None:
+    """Distancia porcentual de `price` respecto a `level`: (price - level) / level * 100.
+
+    Retorna None si `level` o `price` son falsy (evita división por cero).
+    Defensivo, no un sentinel de warmup: dentro de `if vp:` vpoc/vah siempre
+    son buckets positivos reales.
+    """
+    if not level or not price:
+        return None
+    return (price - level) / level * 100
+
+
+def _find_nearest_nodes(
+    profile: dict, price: float
+) -> tuple[float | None, float | None]:
+    """Encuentra el High-Volume Node y Low-Volume Node más cercanos a `price`.
+
+    Escanea `sorted_levels = sorted(profile.items())` (bins ascendentes por
+    precio) buscando extremos locales estrictos con ventana=1 (sin
+    price-gap awareness). Los bins de borde (i=0, i=n-1) nunca califican.
+
+    HVN candidato: `vol[i] > vol[i-1] and vol[i] > vol[i+1]` y
+    `vol[i] >= HVN_MIN_VPOC_FRACTION * vpoc_vol`.
+    LVN candidato: `vol[i] < vol[i-1] and vol[i] < vol[i+1]` y
+    `vol[i] <= LVN_MAX_VPOC_FRACTION * vpoc_vol`.
+
+    Selección: el candidato más cercano a `price` vía
+    `min(candidates, key=lambda p: abs(price - p))`. Empates resuelven al
+    precio más bajo (orden ascendente + primer-match de `min()`).
+
+    Returns:
+        (hvn_price, lvn_price) — None por lado si no hay candidato calificado,
+        o si el perfil tiene <3 bins, o si el volumen del VPOC es <= 0
+        (perfil plano/vacío → sin extremo interior real).
+    """
+    sorted_levels = sorted(profile.items())
+    n = len(sorted_levels)
+    if n < 3:
+        return None, None
+
+    vols = [v["vol"] for _, v in sorted_levels]
+    vpoc_vol = max(vols)
+    if vpoc_vol <= 0:
+        return None, None
+
+    hvn_candidates: list[float] = []
+    lvn_candidates: list[float] = []
+    for i in range(1, n - 1):
+        vol_i = vols[i]
+        prev_vol = vols[i - 1]
+        next_vol = vols[i + 1]
+        price_i = sorted_levels[i][0]
+        if vol_i > prev_vol and vol_i > next_vol and vol_i >= HVN_MIN_VPOC_FRACTION * vpoc_vol:
+            hvn_candidates.append(price_i)
+        if vol_i < prev_vol and vol_i < next_vol and vol_i <= LVN_MAX_VPOC_FRACTION * vpoc_vol:
+            lvn_candidates.append(price_i)
+
+    hvn = min(hvn_candidates, key=lambda p: abs(price - p)) if hvn_candidates else None
+    lvn = min(lvn_candidates, key=lambda p: abs(price - p)) if lvn_candidates else None
+    return hvn, lvn
 
 
 # ─── _TapTracker ──────────────────────────────────────────────────────────────
@@ -863,6 +933,13 @@ class VolumeProfileCalculator:
                 result[f"vah_{tf}"] = round(vp["vah"], 2)
                 result[f"val_{tf}"] = round(vp["val"], 2)
 
+                # Distance-to-VPOC/VAH + nearest HVN/LVN (P1a enrichment)
+                result[f"price_vs_vpoc_{tf}_pct"] = _pct_diff(price, vp["vpoc"])
+                result[f"price_vs_vah_{tf}_pct"] = _pct_diff(price, vp["vah"])
+                hvn, lvn = _find_nearest_nodes(calc._profile, price)
+                result[f"hvn_nearest_{tf}"] = hvn
+                result[f"lvn_nearest_{tf}"] = lvn
+
                 # Position indicators
                 result[f"vpoc_{tf}_position"] = self._position(price, vp["vpoc"])
                 result[f"vah_{tf}_position"] = self._position(price, vp["vah"])
@@ -892,6 +969,13 @@ class VolumeProfileCalculator:
                 result[f"vpoc_{tf}"] = round(vp["vpoc"], 2)
                 result[f"vah_{tf}"] = round(vp["vah"], 2)
                 result[f"val_{tf}"] = round(vp["val"], 2)
+
+                # Distance-to-VPOC/VAH + nearest HVN/LVN (P1a enrichment)
+                result[f"price_vs_vpoc_{tf}_pct"] = _pct_diff(price, vp["vpoc"])
+                result[f"price_vs_vah_{tf}_pct"] = _pct_diff(price, vp["vah"])
+                hvn, lvn = _find_nearest_nodes(calc._profile, price)
+                result[f"hvn_nearest_{tf}"] = hvn
+                result[f"lvn_nearest_{tf}"] = lvn
 
                 # Position indicators
                 result[f"vpoc_{tf}_position"] = self._position(price, vp["vpoc"])
