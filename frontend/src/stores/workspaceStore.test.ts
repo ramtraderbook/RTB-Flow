@@ -493,11 +493,12 @@ describe('workspaceStore — resolveDragMove (H1/H2 pure target resolution)', ()
   it('dropping onto an EMPTY column resolves toIndex 0', async () => {
     const { resolveDragMove } = await import('./workspaceStore')
     const placement = registryDefaultPlacement()
-    // Empty out column 3 by reassigning both its panels elsewhere.
+    // Empty out column 3 by reassigning all of its panels elsewhere.
     const emptied = {
       ...placement,
       'panel-footprint-live': { column: 1, order: 10 },
       'panel-passive-levels': { column: 1, order: 11 },
+      'panel-liquidity-heatmap': { column: 1, order: 12 },
     }
     const res = resolveDragMove(emptied, undefined, 'panel-dom', 'col-3')
     expect(res).toEqual({ sourceColumn: 2, targetColumn: 3, sameColumn: false, fromIndex: -1, toIndex: 0 })
