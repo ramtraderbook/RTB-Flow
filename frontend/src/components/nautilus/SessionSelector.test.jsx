@@ -56,6 +56,17 @@ const OFFLINE_SESSION = {
   position: null,
 }
 
+const REFUSED_SESSION = {
+  session_id: 'momentum_long_refused',
+  strategy: 'momentum_long_mainnet',
+  status: 'refused',
+  heartbeat_ts: Date.now(),
+  fresh: false,
+  capital: 1000.0,
+  pnl_pct: 0.0,
+  position: null,
+}
+
 // ── SessionSelector tests ─────────────────────────────────────────────────────
 
 describe('SessionSelector', () => {
@@ -171,6 +182,40 @@ describe('SessionSelector', () => {
     expect(rows[0]).toHaveTextContent('momentum_long')
     expect(rows[1]).toHaveTextContent('absorption_fade')
     expect(rows[2]).toHaveTextContent('squeeze_breakout')
+  })
+
+  // ── NEW-4: REFUSED badge for a reconciliation-refused session ────────────
+
+  it('shows a distinct REFUSED badge for a session with status="refused"', () => {
+    render(
+      <SessionSelector
+        sessions={[REFUSED_SESSION]}
+        selectedId={null}
+        onSelect={() => {}}
+        isLoading={false}
+      />
+    )
+    const badge = screen.getByText('REFUSED')
+    expect(badge).toBeInTheDocument()
+    // Danger-red (#ef4444), matching the project's danger-state palette —
+    // distinct from HALTED (amber) and OFFLINE (grey).
+    expect(badge.style.color).toBe('rgb(239, 68, 68)')
+  })
+
+  it('sorts refused sessions near the top — after running, before halted and offline', () => {
+    render(
+      <SessionSelector
+        sessions={[OFFLINE_SESSION, HALTED_SESSION, REFUSED_SESSION, RUNNING_SESSION]}
+        selectedId={null}
+        onSelect={() => {}}
+        isLoading={false}
+      />
+    )
+    const rows = screen.getAllByRole('button')
+    expect(rows[0]).toHaveTextContent('momentum_long')
+    expect(rows[1]).toHaveTextContent('momentum_long_mainnet')
+    expect(rows[2]).toHaveTextContent('absorption_fade')
+    expect(rows[3]).toHaveTextContent('squeeze_breakout')
   })
 })
 

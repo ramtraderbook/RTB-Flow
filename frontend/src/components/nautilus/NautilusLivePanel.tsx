@@ -15,7 +15,8 @@
 import { useMemo, useState, useEffect, useRef } from 'react'
 import useNautilusLive from '../../hooks/useNautilusLive'
 import useNautilusSessionState from '../../hooks/useNautilusSessionState'
-import useLiveApiToken from '../../hooks/useLiveApiToken'
+import useLiveApiToken, { UNAUTHORIZED_MESSAGE } from '../../hooks/useLiveApiToken'
+import useClearDiagnostic from '../../hooks/useClearDiagnostic'
 import EquityCurveChart from '../generator/EquityCurveChart'
 import RollingMetricsBar from './RollingMetricsBar'
 import TradesDetailTable from './TradesDetailTable'
@@ -28,7 +29,7 @@ import ExecutionGatePanel from './ExecutionGatePanel'
 import AccountStatusPanel from './AccountStatusPanel'
 import RiskLimitConfig from './RiskLimitConfig'
 import LiveApiTokenInput from './LiveApiTokenInput'
-import { formatNumber, formatUSD } from '../../utils/format'
+import { formatNumber, formatUSD, formatRelativeAge } from '../../utils/format'
 
 // ── Shared styles ──────────────────────────────────────────────────────────────
 
@@ -409,9 +410,28 @@ function BottomTabs({ state }: { state: any }) {
  * note on the happy path. Gating the critical alarm on the nested shape means
  * a real refusal never fires it — fixed here to read the top-level snapshot.
  */
-function ReconciliationAlert({ state }: { state: any }) {
+function ReconciliationAlert({
+  state,
+  sessionId = null,
+  token = null,
+}: {
+  state: any
+  sessionId?: string | null
+  token?: string | null
+}) {
+  // Hooks must always run (React rules of hooks) — guard the render below,
+  // not this call.
+  const { clearDiagnostic, isPending, lastResult, lastError, isUnauthorized } = useClearDiagnostic(sessionId, token)
+
   if (!state || state.status !== 'reconciliation_refused') return null
   const reason = state.reason ?? 'Reconciliation refused arming — see backend logs.'
+  // NEW-6: surface how old this refusal diagnostic is — a 5-minute-old
+  // refusal and a 5-day-old one demand very different operator reactions.
+  const age = formatRelativeAge(state.heartbeat_ts)
+
+  const clearedStatus = typeof lastResult?.status === 'string' ? lastResult.status : null
+  const errorMessage = isUnauthorized ? UNAUTHORIZED_MESSAGE : lastError
+
   return (
     <div
       role="alert"
@@ -428,6 +448,9 @@ function ReconciliationAlert({ state }: { state: any }) {
         RECONCILIATION REFUSED — ARM ABORTED
       </div>
       <div style={{ color: '#fca5a5', fontSize: 11, marginTop: 4 }}>{reason}</div>
+      <div style={{ color: '#fca5a5', fontSize: 10, marginTop: 2, opacity: 0.75 }}>
+        refused {age}
+      </div>
       {(state.persisted_position !== undefined || state.portfolio !== undefined) && (
         <div style={{ color: '#fca5a5', fontSize: 11, marginTop: 4, opacity: 0.85 }}>
           persisted_position: {state.persisted_position === null || state.persisted_position === undefined
@@ -437,6 +460,37 @@ function ReconciliationAlert({ state }: { state: any }) {
           portfolio: {state.portfolio ?? '—'}
         </div>
       )}
+      <div style={{ marginTop: 8, display: 'flex', alignItems: 'center', gap: 10 }}>
+        <button
+          type="button"
+          onClick={() => { void clearDiagnostic() }}
+          disabled={isPending}
+          style={{
+            fontFamily: 'monospace',
+            fontSize: 11,
+            fontWeight: 700,
+            padding: '5px 12px',
+            borderRadius: 4,
+            border: '1px solid #7f1d1d',
+            letterSpacing: '0.05em',
+            background: isPending ? '#1e293b' : '#7f1d1d',
+            color: isPending ? '#475569' : '#fca5a5',
+            cursor: isPending ? 'not-allowed' : 'pointer',
+          }}
+        >
+          {isPending ? 'Clearing...' : 'Acknowledge & clear diagnostic'}
+        </button>
+        {errorMessage && (
+          <span role="status" style={{ color: '#f43f5e', fontSize: 11 }}>
+            {errorMessage}
+          </span>
+        )}
+        {!errorMessage && clearedStatus && (
+          <span role="status" style={{ color: '#4ade80', fontSize: 11 }}>
+            {clearedStatus === 'cleared' ? 'Diagnostic cleared' : 'No diagnostic to clear'}
+          </span>
+        )}
+      </div>
     </div>
   )
 }
@@ -542,7 +596,7 @@ export default function NautilusLivePanel({ sessionId = null }: { sessionId?: st
           LIVE MAINNET — REAL CAPITAL
         </div>
       )}
-      <ReconciliationAlert state={state} />
+      <ReconciliationAlert state={state} sessionId={perSessionId} token={token} />
       {isExitWedged && <ExitWedgedAlert />}
 
       {/* TOP ZONE: token + ModeSelector + ControlBar + FlattenAll + StatusBar + RollingMetricsBar */}

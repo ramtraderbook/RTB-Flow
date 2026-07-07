@@ -25,7 +25,7 @@
  *   import ControlBar from './ControlBar'
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
-import { render, screen } from '@testing-library/react'
+import { render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import NautilusLivePanel from './NautilusLivePanel'
 import useNautilusLive from '../../hooks/useNautilusLive'
@@ -436,6 +436,133 @@ describe('NautilusLivePanel — reconciliation + exit_wedged', () => {
     render(<NautilusLivePanel />)
     expect(screen.getByText('LIVE')).toBeInTheDocument()
     expect(screen.queryByText(/LIVE \(WEDGED\)/i)).not.toBeInTheDocument()
+  })
+})
+
+// ── Reconciliation refusal age + Acknowledge & clear (NEW-6 / NEW-8) ──────────
+
+function mockFetch(routes) {
+  return vi.fn(async (url, init) => {
+    const path = typeof url === 'string' ? url : url.toString()
+    for (const [pattern, handler] of Object.entries(routes)) {
+      if (path.includes(pattern)) {
+        const result = typeof handler === 'function' ? handler(path, init) : handler
+        return {
+          ok: result.ok ?? true,
+          status: result.status ?? 200,
+          json: async () => result.body ?? result,
+        }
+      }
+    }
+    throw new Error(`No mock registered for ${path}`)
+  })
+}
+
+describe('NautilusLivePanel — reconciliation refusal age + Acknowledge & clear', () => {
+  afterEach(() => {
+    vi.restoreAllMocks()
+    vi.mocked(useNautilusLive).mockReturnValue({ state: null, isConnected: false })
+  })
+
+  function refusedState(overrides = {}) {
+    return {
+      status: 'reconciliation_refused',
+      strategy: 'momentum_long.yaml',
+      mode: 'mainnet',
+      reason: 'position mismatch',
+      heartbeat_ts: Date.now() - 3 * 60 * 1000, // 3 minutes ago
+      persisted_position: { side: 'long' },
+      portfolio: 'OPEN',
+      ...overrides,
+    }
+  }
+
+  it('NEW-6: shows the diagnostic age derived from top-level heartbeat_ts', () => {
+    setHook(refusedState(), true)
+    render(<NautilusLivePanel />)
+    expect(screen.getByText(/refused 3m ago/i)).toBeInTheDocument()
+  })
+
+  it('NEW-6: a stale (days-old) refusal renders a distinctly older age than a fresh one', () => {
+    setHook(refusedState({ heartbeat_ts: Date.now() - 5 * 24 * 60 * 60 * 1000 }), true)
+    render(<NautilusLivePanel />)
+    expect(screen.getByText(/refused 5d ago/i)).toBeInTheDocument()
+  })
+
+  it('NEW-6: surfaces persisted_position and portfolio when present', () => {
+    setHook(refusedState(), true)
+    render(<NautilusLivePanel />)
+    expect(screen.getByText(/persisted_position/i)).toBeInTheDocument()
+    expect(screen.getByText(/portfolio: OPEN/i)).toBeInTheDocument()
+  })
+
+  it('NEW-8: renders an "Acknowledge & clear diagnostic" button on the refusal banner', () => {
+    setHook(refusedState(), true)
+    render(<NautilusLivePanel />)
+    expect(screen.getByRole('button', { name: /acknowledge & clear diagnostic/i })).toBeInTheDocument()
+  })
+
+  it('NEW-8: clicking Acknowledge & clear POSTs /api/nautilus/live/clear-diagnostic', async () => {
+    const user = userEvent.setup()
+    const calls = []
+    global.fetch = mockFetch({
+      '/api/nautilus/live/clear-diagnostic': (url, init) => {
+        calls.push({ url, method: init?.method, headers: init?.headers })
+        return { status: 'cleared' }
+      },
+    })
+    setHook(refusedState(), true)
+    render(<NautilusLivePanel />)
+
+    await user.click(screen.getByRole('button', { name: /acknowledge & clear diagnostic/i }))
+
+    await waitFor(() => expect(calls).toHaveLength(1))
+    expect(calls[0].method).toBe('POST')
+  })
+
+  it('NEW-8: threads sessionId into the clear-diagnostic POST as ?session_id=', async () => {
+    const user = userEvent.setup()
+    const calls = []
+    global.fetch = mockFetch({
+      '/api/nautilus/live/clear-diagnostic': (url) => {
+        calls.push(url)
+        return { status: 'cleared' }
+      },
+    })
+    setSessionHook(refusedState(), true)
+    render(<NautilusLivePanel sessionId="momentum_long_001" />)
+
+    await user.click(screen.getByRole('button', { name: /acknowledge & clear diagnostic/i }))
+
+    await waitFor(() => expect(calls).toHaveLength(1))
+    expect(calls[0]).toContain('session_id=momentum_long_001')
+  })
+
+  it('NEW-8: shows the unauthorized message on a 401 response', async () => {
+    const user = userEvent.setup()
+    global.fetch = mockFetch({
+      '/api/nautilus/live/clear-diagnostic': () => ({ ok: false, status: 401, body: {} }),
+    })
+    setHook(refusedState(), true)
+    render(<NautilusLivePanel />)
+
+    await user.click(screen.getByRole('button', { name: /acknowledge & clear diagnostic/i }))
+
+    expect(await screen.findByRole('status')).toHaveTextContent(/unauthorized/i)
+  })
+
+  it('NEW-8: shows a clear error message on a 409 response (not a diagnostic snapshot)', async () => {
+    const user = userEvent.setup()
+    global.fetch = mockFetch({
+      '/api/nautilus/live/clear-diagnostic': () => ({ ok: false, status: 409, body: { detail: 'Snapshot is not a diagnostic' } }),
+    })
+    setHook(refusedState(), true)
+    render(<NautilusLivePanel />)
+
+    await user.click(screen.getByRole('button', { name: /acknowledge & clear diagnostic/i }))
+
+    const status = await screen.findByRole('status')
+    expect(status).toHaveTextContent(/snapshot is not a diagnostic/i)
   })
 })
 

@@ -6,6 +6,7 @@
  *
  * Status colours follow the project semantic palette (FRONTEND_STYLE_GUIDE.md):
  *   running → #22c55e (green)
+ *   refused → #ef4444 (danger red — mainnet reconciliation_refused diagnostic)
  *   halted  → #f59e0b (amber warning)
  *   offline → #64748b (neutral grey)
  *
@@ -34,6 +35,10 @@ const LABEL = {
 
 const STATUS_CFG = {
   running: { color: '#22c55e', glow: '0 0 5px #22c55e', label: 'RUNNING' },
+  // NEW-4: a session whose reconciliation refused to arm must stand out
+  // distinctly (danger red) from a merely halted/offline session — an
+  // operator scanning the picker needs to spot it immediately.
+  refused: { color: '#ef4444', glow: '0 0 6px #ef4444', label: 'REFUSED' },
   halted: { color: '#f59e0b', glow: '0 0 5px #f59e0b', label: 'HALTED' },
   offline: { color: '#64748b', glow: 'none', label: 'OFFLINE' },
 }
@@ -174,12 +179,14 @@ function SessionRow({ session, selected, onSelect }) {
  * @param {boolean}  props.isLoading     — true while first fetch is pending
  */
 export default function SessionSelector({ sessions, selectedId, onSelect, isLoading }) {
-  // Put running sessions first, then halted, then offline
+  // Put running sessions first, then refused (a real arm-refusal diagnostic
+  // is an alarm state — grouped right below running/near the top so an
+  // operator scanning the picker sees it immediately), then halted, then offline.
   const sorted = useMemo(() => {
-    const order = { running: 0, halted: 1, offline: 2 }
+    const order = { running: 0, refused: 1, halted: 2, offline: 3 }
     return [...sessions].sort((a, b) => {
-      const oa = order[a.status] ?? 3
-      const ob = order[b.status] ?? 3
+      const oa = order[a.status] ?? 4
+      const ob = order[b.status] ?? 4
       if (oa !== ob) return oa - ob
       return (a.strategy ?? '').localeCompare(b.strategy ?? '')
     })
