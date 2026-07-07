@@ -17,7 +17,7 @@ Design (replica of _update_level_rejection_levels + _update_realtime_indicators)
   Nautilus subscribes bar types in the same TIMEFRAMES order (_setup_bar_types),
   so coincident on_bar calls arrive 1h-then-4h here too, reproducing the same
   last-wins order without extra bookkeeping.
-- Per trade tick (throttle ~5s sim-time): call add_trade() + update(price, ts_s, False).
+- Per trade tick (throttle 250ms sim-time): call add_trade() + update(price, ts_s, False).
 - Publish 6 keys from get_indicators() to RegistryAdapter.
 
 Cross-read ordering:
@@ -56,11 +56,16 @@ from backend_nautilus.registry.adapter import RegistryAdapter
 
 logger = logging.getLogger(__name__)
 
-# Throttle for update() calls: ~5s sim-time (matches master TRADE_PUBLISH_THROTTLE_S × 20)
-# Master calls _update_realtime_indicators ~every 5 trades at 0.25s = ~1.25s, but
-# level_rejection.update() is called every TRADE_PUBLISH_THROTTLE_S (0.25s) in master.
-# For simplicity in backtest single-thread, we throttle at 5s sim-time to match spec.
-LR_UPDATE_THROTTLE_S: float = 5.0
+# Throttle for update() calls: 250ms sim-time.
+# BEHAVIOR CHANGE (finding #8): aligned from 5.0s down to 0.25s to match
+# Legacy (module.py TRADE_PUBLISH_THROTTLE_S=0.25) and the SweepActor/
+# AggressiveActor cadence. WHY: `add_trade()` only accumulates delta while
+# `_watching` is True, and `_watching` is only set inside `update()`. At a
+# 5.0s throttle, a fast level rejection (proximity → delta reversal → exit)
+# that fully resolves in <5s was MISSED entirely — update() never fired inside
+# the observation window. 0.25s restores fast-rejection resolution and Legacy
+# parity. See test_fast_rejection_now_confirmed_after_cadence_alignment.
+LR_UPDATE_THROTTLE_S: float = 0.25
 
 # TFs for which we rebuild reference levels on bar close (matches module.py: "1h" and "4h")
 _LEVEL_TFS = ("1h", "4h")
@@ -153,7 +158,8 @@ class LevelRejectionActor(BaseAccumulatorActor):
 
         self._last_price = price
 
-        # Throttled update + publish (~5s sim-time)
+        # Throttled update + publish (250ms sim-time — aligned to Legacy, see
+        # LR_UPDATE_THROTTLE_S comment for the behavior-change rationale).
         # KNOWN micro-divergence (tracked with the throttle-cadence follow-up,
         # NOT fixed here): `sim_ts_s = tick.ts_event / 1e9` converts a large
         # nanosecond epoch integer to float64, which loses sub-microsecond

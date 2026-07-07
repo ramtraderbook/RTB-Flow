@@ -914,3 +914,198 @@ class TestAggressiveBufferCapPinned:
             f"(expected oldest-first/FIFO eviction to exclude first_qty={first_qty}): "
             f"{whale_buy_vol} != {expected_vol}"
         )
+
+
+# ---------------------------------------------------------------------------
+# Test 9: intra-bar burst resolution (finding #7 — behavior change)
+# ---------------------------------------------------------------------------
+
+class TestAggressiveIntrabarBurst:
+    def test_burst_detected_intrabar_via_throttled_publish(self):
+        """A whale burst delivered mid-bar becomes visible in the registry
+        WITHOUT waiting for a bar close.
+
+        Finding #7: previously `AggressiveOrderTrackerActor.on_trade_tick`
+        only called `add_trade`; ALL 17 aggressive keys published exclusively
+        at bar close (`on_bar`). `aggressive_burst_detected` (60s window) was
+        therefore never observed intra-bar — a Legacy-parity + degraded key
+        gap (Legacy publishes on a 250ms sim-time throttle).
+
+        After the fix (250ms sim-time throttled publish in `on_trade_tick`,
+        mirroring SweepActor), a 6-whale-BUY burst spaced 300ms apart — with
+        NO bar close in between — must leave `aggressive_burst_detected=True`
+        and `aggressive_burst_direction="BUY"` in the registry.
+
+        RED (pre-fix): on_trade_tick never publishes, so the key is None
+        until an unrelated bar close → assertion fails.
+        """
+        epoch_ns = 1_735_689_600_000_000_000  # 2025-01-01 00:00:00 UTC
+        actor, registry, clock = _make_actor(initial_time_ns=epoch_ns, trader_id="AGG-BURST-001")
+        _start_actor(actor)
+
+        # 6 whale BUYs spaced 300ms apart (>250ms throttle so each publishes),
+        # all inside the 60s burst window, all within the first 5m bar → NO
+        # bar close occurs. BURST_MIN_COUNT=5, so by the 5th whale the burst
+        # is active; the 6th publish confirms it.
+        spacing_ns = 300_000_000  # 300ms
+        for i in range(6):
+            ts_ns = epoch_ns + i * spacing_ns
+            clock_events = clock.advance_time(ts_ns)
+            for handler in clock_events:
+                handler.handle()
+            tick = _make_tick(
+                ts_ns=ts_ns,
+                price=68000.0,
+                size=WHALE_THRESHOLD + 0.05,  # whale-sized
+                aggressor=AggressorSide.BUYER,  # BUY (not buyer_maker)
+                trade_id=i + 1,
+            )
+            actor.on_trade_tick(tick)
+
+        assert registry.get("aggressive_burst_detected") is True, (
+            "intra-bar whale burst must be visible in the registry via the "
+            "250ms throttled tick publish (no bar close occurred) — "
+            f"got {registry.get('aggressive_burst_detected')!r}"
+        )
+        assert registry.get("aggressive_burst_direction") == "BUY", (
+            "burst direction should be BUY for a whale-BUY burst — got "
+            f"{registry.get('aggressive_burst_direction')!r}"
+        )
+
+
+# ---------------------------------------------------------------------------
+# Test 10: TRUE cross-engine scalar parity (finding #7 — INVIOLABLE guardrail)
+# ---------------------------------------------------------------------------
+
+class TestAggressiveScalarCrossEngineParity:
+    def test_scalar_keys_byte_identical_legacy_vs_nautilus(self):
+        """ALL scalar aggressive keys byte-identical: Legacy calc vs Nautilus calc.
+
+        The synthetic/real-day harnesses compare the Nautilus ACTOR against the
+        Nautilus CALC (same code path); Test 7 covers only the percentile dicts.
+        This closes the remaining gap: feed an IDENTICAL trade sequence to the
+        legacy `backend.indicators.orderflow.aggressive.AggressiveOrderTracker`
+        AND the Nautilus `backend_nautilus...AggressiveOrderTracker` with
+        EXPLICIT sim-time, and assert byte-equality (1e-9) of every scalar key
+        (whale counts/volumes, whale_ratio, whale_dominance, burst_*).
+        """
+        rng = random.Random(9182)
+
+        legacy = LegacyAggressiveOrderTracker()
+        nautilus = AggressiveOrderTracker()
+
+        epoch_s = 1_735_689_600.0  # 2025-01-01 00:00:00 UTC
+        tf_seconds = {"5m": 300, "15m": 900, "1h": 3600}
+
+        total_span_s = 8 * 3600
+        trade_interval_s = 5
+        n_trades = total_span_s // trade_interval_s
+
+        next_bar_close = {tf: epoch_s + secs for tf, secs in tf_seconds.items()}
+
+        # Emit occasional same-direction whale clusters so burst_detected
+        # actually flips True at some snapshots (non-vacuous burst coverage).
+        for i in range(n_trades):
+            ts_s = epoch_s + i * trade_interval_s
+            ts_ms = ts_s * 1000
+
+            if 100 <= i < 108:
+                qty = round(rng.uniform(WHALE_THRESHOLD, WHALE_THRESHOLD + 0.5), 4)
+                is_buyer_maker = False  # sustained whale BUYs → burst
+            elif i % 7 == 0:
+                qty = round(rng.uniform(WHALE_THRESHOLD, WHALE_THRESHOLD + 0.5), 4)
+                is_buyer_maker = rng.random() > 0.5
+            else:
+                qty = round(rng.uniform(0.001, 0.09), 4)
+                is_buyer_maker = rng.random() > 0.5
+            price = 68000.0 + rng.uniform(-50, 50)
+
+            trade = {
+                "price": price,
+                "quantity": qty,
+                "is_buyer_maker": is_buyer_maker,
+                "timestamp": ts_ms,
+            }
+            legacy.add_trade(dict(trade))
+            nautilus.add_trade(dict(trade))
+
+            for tf, secs in tf_seconds.items():
+                while ts_s >= next_bar_close[tf]:
+                    bar_close_s = next_bar_close[tf]
+                    legacy.snapshot_rolling_window(tf, now_ts_s=bar_close_s)
+                    nautilus.snapshot_rolling_window(tf, now_ts_s=bar_close_s)
+                    next_bar_close[tf] += secs
+
+            if i == 107:
+                # Mid-stream capture INSIDE the 60s BURST_WINDOW, right after the
+                # sustained whale-BUY cluster (i in [100, 108)) finishes feeding.
+                # The final snapshot below happens ~8h later, well past
+                # BURST_WINDOW=60s, so it can only ever compare False==False for
+                # burst_* (vacuous). This capture forces a real cross-engine
+                # comparison of burst_detected/burst_direction while the burst
+                # is actually live, so a `detect_burst` divergence between the
+                # two calc copies would fail this test.
+                midstream_legacy = legacy.get_all_indicators(now_ts_s=ts_s)
+                midstream_nautilus = nautilus.get_all_indicators(now_ts_s=ts_s)
+
+                assert midstream_legacy["aggressive_burst_detected"] is True, (
+                    "non-vacuity guard: burst must actually be detected mid-stream "
+                    f"right after the whale cluster, got {midstream_legacy['aggressive_burst_detected']!r}"
+                )
+                assert midstream_nautilus["aggressive_burst_detected"] is True, (
+                    "non-vacuity guard: burst must actually be detected mid-stream "
+                    f"(nautilus), got {midstream_nautilus['aggressive_burst_detected']!r}"
+                )
+                assert midstream_legacy["aggressive_burst_detected"] == midstream_nautilus["aggressive_burst_detected"], (
+                    "mid-stream aggressive_burst_detected DIVERGED between legacy and "
+                    f"nautilus: {midstream_legacy['aggressive_burst_detected']!r} != "
+                    f"{midstream_nautilus['aggressive_burst_detected']!r}"
+                )
+                assert midstream_legacy["aggressive_burst_direction"] == midstream_nautilus["aggressive_burst_direction"], (
+                    "mid-stream aggressive_burst_direction DIVERGED between legacy and "
+                    f"nautilus: {midstream_legacy['aggressive_burst_direction']!r} != "
+                    f"{midstream_nautilus['aggressive_burst_direction']!r}"
+                )
+
+        final_ts_s = epoch_s + (n_trades - 1) * trade_interval_s
+        legacy_snap = legacy.get_all_indicators(now_ts_s=final_ts_s)
+        nautilus_snap = nautilus.get_all_indicators(now_ts_s=final_ts_s)
+
+        scalar_keys = (
+            "aggressive_whale_buy_count",
+            "aggressive_whale_sell_count",
+            "aggressive_whale_buy_volume",
+            "aggressive_whale_sell_volume",
+            "aggressive_large_buy_count",
+            "aggressive_large_sell_count",
+            "aggressive_whale_ratio",
+            "aggressive_whale_dominance",
+            "aggressive_burst_detected",
+            "aggressive_burst_direction",
+        )
+
+        # Non-vacuity: at least one whale count must be > 0 (data flowed).
+        assert legacy_snap["aggressive_whale_buy_count"] > 0, (
+            "non-vacuity guard: expected whale-buy activity in the sequence"
+        )
+
+        failures = []
+        for key in scalar_keys:
+            l_val = legacy_snap.get(key)
+            n_val = nautilus_snap.get(key)
+            if isinstance(l_val, float):
+                if n_val is None or not isinstance(n_val, (int, float)):
+                    failures.append(f"{key}: type/None mismatch legacy={l_val!r} nautilus={n_val!r}")
+                elif abs(l_val - n_val) > 1e-9:
+                    failures.append(f"{key}: {l_val!r} != {n_val!r}")
+            else:
+                # int, bool, str, None
+                if l_val != n_val:
+                    failures.append(f"{key}: {l_val!r} != {n_val!r}")
+
+        if failures:
+            summary = "\n".join(failures)
+            pytest.fail(
+                f"Cross-engine SCALAR parity DIVERGED ({len(failures)} mismatches) "
+                f"— INVIOLABLE Legacy<->Nautilus byte-parity broken:\n{summary}"
+            )
