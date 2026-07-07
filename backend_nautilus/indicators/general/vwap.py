@@ -96,8 +96,12 @@ class _ReclaimTracker:
         return None
 
     def reset(self) -> None:
-        """Limpia last_side (discontinuidad de VWAP no debe disparar cruce fantasma)."""
+        """Limpia last_side y fire state (discontinuidad de VWAP no debe disparar
+        cruce fantasma, ni dejar viva una señal fired antes del reset — el nuevo
+        período arranca su VWAP desde cero, la señal previa ya no aplica)."""
         self.last_side = None
+        self.fire_side = None
+        self.fire_s = float("-inf")
 
 
 def _stretch(price: float, vwap: float | None, sd: float | None) -> str | None:
@@ -124,6 +128,12 @@ def _slope_trend(buf: deque, n: int, deadzone_bps: float) -> str | None:
         deadzone_bps: umbral en basis points para clasificar como FLAT.
     """
     if len(buf) < n + 1:
+        return None
+    oldest_bucket = buf[0][0]
+    newest_bucket = buf[-1][0]
+    if newest_bucket - oldest_bucket != n:
+        # Un gap de trades estiró la ventana (o algo la comprimió) — la
+        # muestra ya no cubre exactamente N buckets contiguos, no es fiable.
         return None
     oldest_vwap = buf[0][1]
     newest_vwap = buf[-1][1]

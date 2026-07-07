@@ -94,6 +94,28 @@ def test_reclaim_reset_clears_last_side_no_phantom_fire() -> None:
     assert tracker.last_side == "BELOW"
 
 
+def test_reclaim_reset_clears_fire_state_no_phantom_signal_within_cooldown() -> None:
+    """C1 regression: a reclaim that fired just before a session/weekly reset must
+    NOT keep being reported after reset(), even if still inside the cooldown window
+    of the original fire — the new period's VWAP restarted from scratch, so the
+    old fire is a phantom signal (judgment-day round 1, confirmed by both judges).
+    """
+    tracker = _ReclaimTracker()
+    tracker.update(price=90.0, vwap=100.0, now_s=0.0, cooldown_s=_COOLDOWN_S)  # BELOW, first obs
+    tracker.update(price=110.0, vwap=100.0, now_s=10.0, cooldown_s=_COOLDOWN_S)  # fires LONG_RECLAIM at t=10
+    assert tracker.get(10.0, _COOLDOWN_S) == "LONG_RECLAIM"
+
+    tracker.reset()  # simulates session/weekly boundary reset right after the fire
+
+    assert tracker.fire_side is None
+    assert tracker.fire_s == float("-inf")
+
+    # Still well within the original cooldown window (10 + 180 = 190) — without the
+    # fix, get() would still return "LONG_RECLAIM" here even though last_side/VWAP
+    # restarted for the new period.
+    assert tracker.get(15.0, _COOLDOWN_S) is None
+
+
 # ─── _stretch ───────────────────────────────────────────────────────────────
 
 def test_stretch_normal_within_1sd() -> None:
@@ -157,6 +179,30 @@ def test_slope_flat_within_deadzone() -> None:
     for i, v in enumerate([100_000.0, 100_003.0, 100_005.0, 100_010.0]):
         buf.append((i, v))
     assert _slope_trend(buf, _SLOPE_N, _SLOPE_FLAT_DEADZONE_BPS) == "FLAT"
+
+
+def test_slope_none_when_bucket_gap_stretches_window() -> None:
+    """W1 regression: if a whole INTERVAL bucket has no trades, the sampled buffer
+    still has n+1 entries but they no longer span exactly N contiguous buckets —
+    the effective lookback silently stretched (e.g. nominal 15m window becomes
+    32m). Must return None instead of lying about the window (judgment-day round
+    1, confirmed by both judges)."""
+    buf: deque = deque(maxlen=_SLOPE_N + 1)
+    # Buckets 0, 1, 2 sampled normally, then bucket 3,4,5 have no trades (gap),
+    # so the next sample lands on bucket 6 — buffer keeps last 4 entries
+    # (maxlen=N+1=4): buckets 0,1,2,6 — span is 6, not N=3.
+    for bucket, vwap in [(0, 100_000.0), (1, 100_050.0), (2, 100_100.0), (6, 100_150.0)]:
+        buf.append((bucket, vwap))
+    assert _slope_trend(buf, _SLOPE_N, _SLOPE_FLAT_DEADZONE_BPS) is None
+
+
+def test_slope_contiguous_buckets_still_classify_as_before() -> None:
+    """Sanity check that the contiguity fix does not break the normal (no-gap)
+    path: buckets 0..N contiguous must still classify RISING/FALLING/FLAT."""
+    buf: deque = deque(maxlen=_SLOPE_N + 1)
+    for i, v in enumerate([100_000.0, 100_005.0, 100_010.0, 100_050.0]):  # +50bps, contiguous 0..3
+        buf.append((i, v))
+    assert _slope_trend(buf, _SLOPE_N, _SLOPE_FLAT_DEADZONE_BPS) == "RISING"
 
 
 def test_slope_reset_clears_buffer_back_to_none() -> None:
