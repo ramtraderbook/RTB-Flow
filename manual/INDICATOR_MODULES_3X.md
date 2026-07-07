@@ -332,8 +332,25 @@ Un **Naked VPOC** es un VPOC que el precio **no ha tocado** desde su formación.
 | `vpoc_{tf}_tap` | True si precio tocó VPOC recientemente (cooldown) |
 | `vah_{tf}_tap` | True si precio tocó VAH recientemente |
 | `val_{tf}_tap` | True si precio tocó VAL recientemente |
+| `value_area_state_{tf}` | `"ABOVE_VA"` / `"BELOW_VA"` / `"INSIDE_VA"` — estado categórico del precio vs el Value Area completo (VAH/VAL). Ausente (no publicado) durante warmup, nunca `0.0`/default. |
 
 Where {tf} = 4h, 1D, 1W, 1M, 6M, 1Y
+
+**Caveat de `value_area_state_{tf}` — estado intrabar, NO bar-stable:** se recalcula en
+CADA trade (como `vpoc_{tf}_position`/`vah_{tf}_position`/`val_{tf}_position`), no solo
+al cierre de barra. Puede flickear varias veces mientras el precio oscila cerca de
+VAH/VAL dentro de la misma vela — a diferencia de indicadores de cierre de barra como
+`cvd_divergence_{tf}`, que solo cambian una vez por barra cerrada. Diseñar YAMLs
+teniendo en cuenta esta diferencia de granularidad (ej: combinarlo con un indicador
+de confirmación de cierre de barra si se necesita estabilidad).
+
+**Impacto en el cache Cribado (Nautilus):** publicar `value_area_state_{tf}` modifica
+`backend_nautilus/indicators/general/volume_profile.py`, lo cual bumpea el
+`code_hash` que usa el cache de Cribado (`_compute_hash_for_backend_nautilus()` en
+`backend_nautilus/backtest/cache.py`, hashea todos los `.py` de
+`backend_nautilus/indicators/general/`). Cualquier cache Cribado existente queda
+stale y se auto-rechaza (fail-closed) — correr `build_cache_nautilus.py` de nuevo
+después de mergear este cambio.
 
 **Cooldowns de taps:**
 

@@ -8744,6 +8744,15 @@ general:
       Precio tapeando el VAL del período 4h.
     interpretation: >
       True = precio en zona de VAL. Alta reactividad esperada.
+  - name: "value_area_state_4h"
+    horizon: macro_context
+    family: volume_profile
+    role_hint: filter
+    data_type: str
+    semantic_description: >
+      Estado del precio respecto a la Value Area del período 4h: ABOVE_VA | BELOW_VA | INSIDE_VA.
+    interpretation: >
+      ABOVE_VA = precio por encima del VAH (fuera del área de valor, hacia extensión alcista). BELOW_VA = precio por debajo del VAL (extensión bajista). INSIDE_VA = precio dentro del área de valor (equilibrio, 70% del volumen negociado). Estado intrabar por trade, no bar-stable — puede flickear al cruzar VAH/VAL, a diferencia de indicadores de cierre de barra.
   - name: "vpoc_1D"
     horizon: macro
     family: volume_profile
@@ -8819,6 +8828,15 @@ general:
       Precio tapeando el VAL del período 1D.
     interpretation: >
       True = precio en zona de VAL. Alta reactividad esperada.
+  - name: "value_area_state_1D"
+    horizon: macro
+    family: volume_profile
+    role_hint: filter
+    data_type: str
+    semantic_description: >
+      Estado del precio respecto a la Value Area del período 1D: ABOVE_VA | BELOW_VA | INSIDE_VA.
+    interpretation: >
+      ABOVE_VA = precio por encima del VAH (fuera del área de valor, hacia extensión alcista). BELOW_VA = precio por debajo del VAL (extensión bajista). INSIDE_VA = precio dentro del área de valor (equilibrio, 70% del volumen negociado). Estado intrabar por trade, no bar-stable — puede flickear al cruzar VAH/VAL, a diferencia de indicadores de cierre de barra.
   - name: "vpoc_1W"
     horizon: macro
     family: volume_profile
@@ -8894,6 +8912,15 @@ general:
       Precio tapeando el VAL del período 1W.
     interpretation: >
       True = precio en zona de VAL. Alta reactividad esperada.
+  - name: "value_area_state_1W"
+    horizon: macro
+    family: volume_profile
+    role_hint: filter
+    data_type: str
+    semantic_description: >
+      Estado del precio respecto a la Value Area del período 1W: ABOVE_VA | BELOW_VA | INSIDE_VA.
+    interpretation: >
+      ABOVE_VA = precio por encima del VAH (fuera del área de valor, hacia extensión alcista). BELOW_VA = precio por debajo del VAL (extensión bajista). INSIDE_VA = precio dentro del área de valor (equilibrio, 70% del volumen negociado). Estado intrabar por trade, no bar-stable — puede flickear al cruzar VAH/VAL, a diferencia de indicadores de cierre de barra.
   - name: "vpoc_1M"
     horizon: macro
     family: volume_profile
@@ -8969,6 +8996,15 @@ general:
       Precio tapeando el VAL del período 1M.
     interpretation: >
       True = precio en zona de VAL. Alta reactividad esperada.
+  - name: "value_area_state_1M"
+    horizon: macro
+    family: volume_profile
+    role_hint: filter
+    data_type: str
+    semantic_description: >
+      Estado del precio respecto a la Value Area del período 1M: ABOVE_VA | BELOW_VA | INSIDE_VA.
+    interpretation: >
+      ABOVE_VA = precio por encima del VAH (fuera del área de valor, hacia extensión alcista). BELOW_VA = precio por debajo del VAL (extensión bajista). INSIDE_VA = precio dentro del área de valor (equilibrio, 70% del volumen negociado). Estado intrabar por trade, no bar-stable — puede flickear al cruzar VAH/VAL, a diferencia de indicadores de cierre de barra.
   - name: "vpoc_6M"
     horizon: macro
     family: volume_profile
@@ -9044,6 +9080,15 @@ general:
       Precio tapeando el VAL del período 6M.
     interpretation: >
       True = precio en zona de VAL. Alta reactividad esperada.
+  - name: "value_area_state_6M"
+    horizon: macro
+    family: volume_profile
+    role_hint: filter
+    data_type: str
+    semantic_description: >
+      Estado del precio respecto a la Value Area del período 6M: ABOVE_VA | BELOW_VA | INSIDE_VA.
+    interpretation: >
+      ABOVE_VA = precio por encima del VAH (fuera del área de valor, hacia extensión alcista). BELOW_VA = precio por debajo del VAL (extensión bajista). INSIDE_VA = precio dentro del área de valor (equilibrio, 70% del volumen negociado). Estado intrabar por trade, no bar-stable — puede flickear al cruzar VAH/VAL, a diferencia de indicadores de cierre de barra.
   - name: "vpoc_1Y"
     horizon: macro
     family: volume_profile
@@ -9119,6 +9164,183 @@ general:
       Precio tapeando el VAL del período 1Y.
     interpretation: >
       True = precio en zona de VAL. Alta reactividad esperada.
+  - name: "value_area_state_1Y"
+    horizon: macro
+    family: volume_profile
+    role_hint: filter
+    data_type: str
+    semantic_description: >
+      Estado del precio respecto a la Value Area del período 1Y: ABOVE_VA | BELOW_VA | INSIDE_VA.
+    interpretation: >
+      ABOVE_VA = precio por encima del VAH (fuera del área de valor, hacia extensión alcista). BELOW_VA = precio por debajo del VAL (extensión bajista). INSIDE_VA = precio dentro del área de valor (equilibrio, 70% del volumen negociado). Estado intrabar por trade, no bar-stable — puede flickear al cruzar VAH/VAL, a diferencia de indicadores de cierre de barra.
+  - name: "price_vs_vpoc_4h_pct"
+    horizon: macro_context
+    family: volume_profile
+    role_hint: context
+    data_type: float
+    semantic_description: >
+      Distancia porcentual del precio actual al VPOC de 4h: (price - vpoc) / vpoc * 100. None en warmup.
+  - name: "price_vs_vah_4h_pct"
+    horizon: macro_context
+    family: volume_profile
+    role_hint: context
+    data_type: float
+    semantic_description: >
+      Distancia porcentual del precio actual al VAH de 4h: (price - vah) / vah * 100. None en warmup.
+  - name: "hvn_nearest_4h"
+    horizon: macro_context
+    family: volume_profile
+    role_hint: context
+    data_type: float
+    semantic_description: >
+      Precio del High-Volume Node más cercano en el histograma de 4h. None si no hay nodo calificado.
+  - name: "lvn_nearest_4h"
+    horizon: macro_context
+    family: volume_profile
+    role_hint: context
+    data_type: float
+    semantic_description: >
+      Precio del Low-Volume Node (gap) más cercano en el histograma de 4h. None si no hay nodo calificado.
+  - name: "price_vs_vpoc_1D_pct"
+    horizon: macro
+    family: volume_profile
+    role_hint: context
+    data_type: float
+    semantic_description: >
+      Distancia porcentual del precio actual al VPOC de 1D: (price - vpoc) / vpoc * 100. None en warmup.
+  - name: "price_vs_vah_1D_pct"
+    horizon: macro
+    family: volume_profile
+    role_hint: context
+    data_type: float
+    semantic_description: >
+      Distancia porcentual del precio actual al VAH de 1D: (price - vah) / vah * 100. None en warmup.
+  - name: "hvn_nearest_1D"
+    horizon: macro
+    family: volume_profile
+    role_hint: context
+    data_type: float
+    semantic_description: >
+      Precio del High-Volume Node más cercano en el histograma de 1D. None si no hay nodo calificado.
+  - name: "lvn_nearest_1D"
+    horizon: macro
+    family: volume_profile
+    role_hint: context
+    data_type: float
+    semantic_description: >
+      Precio del Low-Volume Node (gap) más cercano en el histograma de 1D. None si no hay nodo calificado.
+  - name: "price_vs_vpoc_1W_pct"
+    horizon: macro
+    family: volume_profile
+    role_hint: context
+    data_type: float
+    semantic_description: >
+      Distancia porcentual del precio actual al VPOC de 1W: (price - vpoc) / vpoc * 100. None en warmup.
+  - name: "price_vs_vah_1W_pct"
+    horizon: macro
+    family: volume_profile
+    role_hint: context
+    data_type: float
+    semantic_description: >
+      Distancia porcentual del precio actual al VAH de 1W: (price - vah) / vah * 100. None en warmup.
+  - name: "hvn_nearest_1W"
+    horizon: macro
+    family: volume_profile
+    role_hint: context
+    data_type: float
+    semantic_description: >
+      Precio del High-Volume Node más cercano en el histograma de 1W. None si no hay nodo calificado.
+  - name: "lvn_nearest_1W"
+    horizon: macro
+    family: volume_profile
+    role_hint: context
+    data_type: float
+    semantic_description: >
+      Precio del Low-Volume Node (gap) más cercano en el histograma de 1W. None si no hay nodo calificado.
+  - name: "price_vs_vpoc_1M_pct"
+    horizon: macro
+    family: volume_profile
+    role_hint: context
+    data_type: float
+    semantic_description: >
+      Distancia porcentual del precio actual al VPOC de 1M: (price - vpoc) / vpoc * 100. None en warmup.
+  - name: "price_vs_vah_1M_pct"
+    horizon: macro
+    family: volume_profile
+    role_hint: context
+    data_type: float
+    semantic_description: >
+      Distancia porcentual del precio actual al VAH de 1M: (price - vah) / vah * 100. None en warmup.
+  - name: "hvn_nearest_1M"
+    horizon: macro
+    family: volume_profile
+    role_hint: context
+    data_type: float
+    semantic_description: >
+      Precio del High-Volume Node más cercano en el histograma de 1M. None si no hay nodo calificado.
+  - name: "lvn_nearest_1M"
+    horizon: macro
+    family: volume_profile
+    role_hint: context
+    data_type: float
+    semantic_description: >
+      Precio del Low-Volume Node (gap) más cercano en el histograma de 1M. None si no hay nodo calificado.
+  - name: "price_vs_vpoc_6M_pct"
+    horizon: macro
+    family: volume_profile
+    role_hint: context
+    data_type: float
+    semantic_description: >
+      Distancia porcentual del precio actual al VPOC de 6M: (price - vpoc) / vpoc * 100. None en warmup.
+  - name: "price_vs_vah_6M_pct"
+    horizon: macro
+    family: volume_profile
+    role_hint: context
+    data_type: float
+    semantic_description: >
+      Distancia porcentual del precio actual al VAH de 6M: (price - vah) / vah * 100. None en warmup.
+  - name: "hvn_nearest_6M"
+    horizon: macro
+    family: volume_profile
+    role_hint: context
+    data_type: float
+    semantic_description: >
+      Precio del High-Volume Node más cercano en el histograma de 6M. None si no hay nodo calificado.
+  - name: "lvn_nearest_6M"
+    horizon: macro
+    family: volume_profile
+    role_hint: context
+    data_type: float
+    semantic_description: >
+      Precio del Low-Volume Node (gap) más cercano en el histograma de 6M. None si no hay nodo calificado.
+  - name: "price_vs_vpoc_1Y_pct"
+    horizon: macro
+    family: volume_profile
+    role_hint: context
+    data_type: float
+    semantic_description: >
+      Distancia porcentual del precio actual al VPOC de 1Y: (price - vpoc) / vpoc * 100. None en warmup.
+  - name: "price_vs_vah_1Y_pct"
+    horizon: macro
+    family: volume_profile
+    role_hint: context
+    data_type: float
+    semantic_description: >
+      Distancia porcentual del precio actual al VAH de 1Y: (price - vah) / vah * 100. None en warmup.
+  - name: "hvn_nearest_1Y"
+    horizon: macro
+    family: volume_profile
+    role_hint: context
+    data_type: float
+    semantic_description: >
+      Precio del High-Volume Node más cercano en el histograma de 1Y. None si no hay nodo calificado.
+  - name: "lvn_nearest_1Y"
+    horizon: macro
+    family: volume_profile
+    role_hint: context
+    data_type: float
+    semantic_description: >
+      Precio del Low-Volume Node (gap) más cercano en el histograma de 1Y. None si no hay nodo calificado.
   - name: "naked_vpocs_daily"
     horizon: scalping
     family: volume_profile

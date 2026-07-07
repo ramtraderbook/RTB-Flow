@@ -33,6 +33,21 @@ _CORE_KEYS = [
     f"{metric}_{tf}_position"
     for tf in ("4h", "1D")
     for metric in ("vpoc", "vah", "val")
+] + [
+    f"value_area_state_{tf}"
+    for tf in ("4h", "1D")
+] + [
+    f"price_vs_vpoc_{tf}_pct"
+    for tf in ("4h", "1D")
+] + [
+    f"price_vs_vah_{tf}_pct"
+    for tf in ("4h", "1D")
+] + [
+    f"hvn_nearest_{tf}"
+    for tf in ("4h", "1D")
+] + [
+    f"lvn_nearest_{tf}"
+    for tf in ("4h", "1D")
 ]
 
 
