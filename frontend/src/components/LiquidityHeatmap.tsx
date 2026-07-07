@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import useStore from '../hooks/useStore'
 import useDepthHistory, { columnFromApiRow, isDepthHistorySeeded, seedDepthHistory } from '../hooks/useDepthHistory'
 import type { Column } from '../hooks/useDepthHistory'
-import { formatPriceLevel } from '../utils/format'
+import { formatPriceLevel, formatQty, formatTimeMs } from '../utils/format'
 
 const DEPTH_HISTORY_API = '/api/dom/depth-history'
 
@@ -130,6 +130,79 @@ function normalize(qty: number, maxQty: number, scale: 'log' | 'linear') {
   return clamp01(Math.log1p(qty) / Math.log1p(maxQty))
 }
 
+// ── Hover hit-testing geometry (pure, unit-tested) ────────────────────────
+// Snapshot of the draw() geometry recorded at the END of each paint. Hover
+// hit-testing reads this WITHOUT touching the canvas — the tooltip/crosshair
+// are HTML overlays, so hover never triggers a redraw.
+export interface HeatmapGeom {
+  gutterWidth: number
+  colWidth: number
+  rowHeight: number
+  topBucket: number
+  rowCount: number
+  startColIdx: number
+  cols: number        // activeWindow.cols
+  bucketSize: number
+  maxQty: number
+  width: number
+  height: number
+  columnsLen: number
+}
+
+export interface HeatmapCell {
+  colIndex: number
+  ts: number
+  bucketPrice: number
+  bid: number
+  ask: number
+}
+
+// Inverse of the cell forward mapping used by draw():
+//   forward: xIdx = cols - (columnsLen - i)  → x = gutterWidth + xIdx*colWidth
+//            rowIdx = round((topBucket - bucketPrice)/bucketSize) → y = rowIdx*rowHeight
+// Since bucketPrice and topBucket are both exact multiples of bucketSize, that
+// round is a no-op integer, so the inverse names the SAME bucket the fill drew.
+// Returns null in the gutter, out of plot bounds, or when geom is unset.
+export function cellFromXY(
+  mouseX: number,
+  mouseY: number,
+  geom: HeatmapGeom | null,
+  columns: Column[],
+): HeatmapCell | null {
+  if (!geom) return null
+  const { gutterWidth, colWidth, rowHeight, topBucket, rowCount, startColIdx, cols, bucketSize, columnsLen } = geom
+  if (mouseX < gutterWidth) return null
+  if (colWidth <= 0 || rowHeight <= 0) return null
+
+  const xIdx = Math.floor((mouseX - gutterWidth) / colWidth)
+  if (xIdx < 0 || xIdx >= cols) return null
+
+  const i = columnsLen - cols + xIdx
+  if (i < startColIdx || i > columnsLen - 1) return null
+  // FIX T1 — defensive guard against a stale-geom hover race: `i` is derived
+  // from the geom SNAPSHOT's `columnsLen` (recorded at the end of the last
+  // draw()), but indexes the LIVE `columns` array, which can have shifted
+  // between that paint and this mousemove. If the live array is shorter than
+  // what the snapshot assumed, bail out to "no tooltip" instead of reading a
+  // neighbor cell.
+  if (i < 0 || i >= columns.length) return null
+
+  const rowIdx = Math.floor(mouseY / rowHeight)
+  if (rowIdx < 0 || rowIdx >= rowCount) return null
+
+  const bucketPrice = topBucket - rowIdx * bucketSize
+  const col = columns[i]
+  if (!col) return null
+  const depth = col.buckets.get(bucketPrice)
+  return {
+    colIndex: i,
+    ts: col.ts,
+    bucketPrice,
+    bid: depth ? depth.bid : 0,
+    ask: depth ? depth.ask : 0,
+  }
+}
+
 export default function LiquidityHeatmap() {
   const [windowKey, setWindowKey] = useState(() => {
     const stored = localStorage.getItem(LS_WINDOW_KEY)
@@ -160,6 +233,16 @@ export default function LiquidityHeatmap() {
 
   const canvasRef = useRef<HTMLCanvasElement>(null)
   const containerRef = useRef<HTMLDivElement>(null)
+
+  // Draw geometry snapshot for hover hit-testing (recorded at end of draw()).
+  // A ref — NOT state — so recording it never triggers a re-render/redraw.
+  const geomRef = useRef<HeatmapGeom | null>(null)
+
+  // Hover overlay state. CRITICAL: this is intentionally NOT in the `draw`
+  // useCallback deps NOR the redraw effect deps — the crosshair + tooltip are
+  // pure HTML overlays, so moving the mouse must never repaint the canvas
+  // (that would be a redraw storm and could reintroduce the freeze class).
+  const [hoverInfo, setHoverInfo] = useState<{ x: number; y: number; cell: HeatmapCell } | null>(null)
 
   // ── Historical backfill seed ──────────────────────────────────────────
   // On mount and on every bucket change, best-effort fetch the reconstructed
@@ -243,12 +326,18 @@ export default function LiquidityHeatmap() {
     const canvas = canvasRef.current
     const container = containerRef.current
     if (!canvas || !container) return
-    if (columns.length === 0) return
+    if (columns.length === 0) {
+      geomRef.current = null
+      return
+    }
 
     const dpr = window.devicePixelRatio || 1
     const width = container.clientWidth
     const height = container.clientHeight
-    if (width === 0 || height === 0) return
+    if (width === 0 || height === 0) {
+      geomRef.current = null
+      return
+    }
 
     // Compare against the canvas element's OWN backing-store size (not a
     // component-level ref) so a freshly remounted canvas — which always
@@ -280,7 +369,10 @@ export default function LiquidityHeatmap() {
     const topBucket = currentBucket + VISIBLE_ROWS_HALF * bucketSize
     const gutterWidth = 64
     const plotWidth = width - gutterWidth
-    if (plotWidth <= 0) return
+    if (plotWidth <= 0) {
+      geomRef.current = null
+      return
+    }
     const colWidth = plotWidth / activeWindow.cols
     const rowHeight = height / rowCount
 
@@ -398,6 +490,23 @@ export default function LiquidityHeatmap() {
         ctx.stroke()
       }
     }
+    // Record the final geometry snapshot for hover hit-testing. Pure data
+    // capture — no canvas mutation — read later by `cellFromXY` on mousemove
+    // so hover never repaints the canvas.
+    geomRef.current = {
+      gutterWidth,
+      colWidth,
+      rowHeight,
+      topBucket,
+      rowCount,
+      startColIdx,
+      cols: activeWindow.cols,
+      bucketSize,
+      maxQty,
+      width,
+      height,
+      columnsLen: columns.length,
+    }
     // `revision` is included so this callback identity — and therefore the
     // redraw effect below — changes on every sample, even though the
     // `columns` array reference from useDepthHistory can stay stable while
@@ -430,7 +539,25 @@ export default function LiquidityHeatmap() {
     draw()
   }, [columns, revision, bucketSize, scale, showTrades, connected, activeWindow.cols, draw])
 
+  // ── Hover hit-testing (HTML overlays only — no canvas repaint) ─────────
+  const handleMouseMove = useCallback(
+    (e: React.MouseEvent<HTMLCanvasElement>) => {
+      const canvas = canvasRef.current
+      if (!canvas) return
+      const rect = canvas.getBoundingClientRect()
+      const mx = e.clientX - rect.left
+      const my = e.clientY - rect.top
+      const cell = cellFromXY(mx, my, geomRef.current, columns)
+      // Only surface the overlay when the cursor is over a real plot cell;
+      // otherwise clear it (gutter, out of bounds, or before first draw).
+      setHoverInfo(cell ? { x: mx, y: my, cell } : null)
+    },
+    [columns],
+  )
+  const handleMouseLeave = useCallback(() => setHoverInfo(null), [])
+
   const hasData = columns.length > 0
+  const geom = geomRef.current
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', height: '100%', opacity: connected ? 1 : 0.5, transition: 'opacity 0.3s ease' }}>
@@ -562,7 +689,110 @@ export default function LiquidityHeatmap() {
           </div>
         )}
         {hasData && (
-          <canvas ref={canvasRef} style={{ display: 'block', width: '100%', height: '100%' }} />
+          <canvas
+            ref={canvasRef}
+            onMouseMove={handleMouseMove}
+            onMouseLeave={handleMouseLeave}
+            style={{ display: 'block', width: '100%', height: '100%' }}
+          />
+        )}
+
+        {/* Color-scale legend — static HTML overlay, top-left inside the plot.
+            Reads the last-drawn maxQty from geomRef (may be null before the
+            first paint → guarded). Pure HTML, never touches the canvas. */}
+        {hasData && geom && (
+          <div
+            aria-label="color scale legend"
+            style={{
+              position: 'absolute',
+              top: '6px',
+              left: `${geom.gutterWidth + 6}px`,
+              display: 'flex',
+              alignItems: 'center',
+              gap: '5px',
+              padding: '2px 5px',
+              background: 'rgba(11, 18, 32, 0.72)',
+              border: `1px solid ${BORDER}`,
+              borderRadius: '3px',
+              fontSize: '8px',
+              color: TEXT_DIM,
+              pointerEvents: 'none',
+              lineHeight: 1,
+              userSelect: 'none',
+            }}
+          >
+            <span style={{ textTransform: 'uppercase' }}>{scale}</span>
+            <span>0</span>
+            <span
+              style={{
+                display: 'inline-block',
+                width: '54px',
+                height: '7px',
+                borderRadius: '2px',
+                background: `linear-gradient(to right, ${hexToRgba(BID_COLOR, 0.08)}, ${hexToRgba(BID_COLOR, 0.9)})`,
+              }}
+            />
+            <span>{geom.maxQty > 0 ? formatQty(geom.maxQty) : '—'}</span>
+          </div>
+        )}
+
+        {/* Hover crosshair + tooltip — absolutely-positioned HTML overlays,
+            driven purely by `hoverInfo` state. NOT drawn on the canvas, so
+            hovering never repaints (see hoverInfo comment above). */}
+        {hasData && hoverInfo && geom && (
+          <>
+            {/* Vertical crosshair line */}
+            <div
+              className="bg-fg-dim/30"
+              style={{
+                position: 'absolute',
+                left: `${hoverInfo.x}px`,
+                top: 0,
+                width: '1px',
+                height: '100%',
+                pointerEvents: 'none',
+              }}
+            />
+            {/* Horizontal crosshair line */}
+            <div
+              className="bg-fg-dim/30"
+              style={{
+                position: 'absolute',
+                top: `${hoverInfo.y}px`,
+                left: `${geom.gutterWidth}px`,
+                right: 0,
+                height: '1px',
+                pointerEvents: 'none',
+              }}
+            />
+            {/* Tooltip — flips to stay inside the container near the edges. */}
+            <div
+              role="tooltip"
+              style={{
+                position: 'absolute',
+                left: hoverInfo.x > geom.width / 2 ? undefined : `${hoverInfo.x + 12}px`,
+                right: hoverInfo.x > geom.width / 2 ? `${geom.width - hoverInfo.x + 12}px` : undefined,
+                top: hoverInfo.y > geom.height / 2 ? undefined : `${hoverInfo.y + 12}px`,
+                bottom: hoverInfo.y > geom.height / 2 ? `${geom.height - hoverInfo.y + 12}px` : undefined,
+                background: 'rgba(11, 18, 32, 0.95)',
+                border: `1px solid ${BORDER}`,
+                borderRadius: '3px',
+                padding: '4px 6px',
+                fontSize: '9px',
+                fontFamily: 'monospace',
+                color: TEXT_DIM,
+                pointerEvents: 'none',
+                whiteSpace: 'nowrap',
+                zIndex: 5,
+                lineHeight: 1.5,
+              }}
+            >
+              <div style={{ color: PRICE_COLOR }}>{formatPriceLevel(hoverInfo.cell.bucketPrice)}</div>
+              <div>{formatTimeMs(hoverInfo.cell.ts)}</div>
+              <div style={{ color: BID_COLOR }}>bid {formatQty(hoverInfo.cell.bid)}</div>
+              <div style={{ color: ASK_COLOR }}>ask {formatQty(hoverInfo.cell.ask)}</div>
+            </div>
+          </>
         )}
       </div>
     </div>

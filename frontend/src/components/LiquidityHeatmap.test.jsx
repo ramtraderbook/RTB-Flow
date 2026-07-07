@@ -4,7 +4,7 @@
  */
 import { describe, it, expect, beforeAll, beforeEach, afterEach, vi } from 'vitest'
 import { render, screen, fireEvent, act, waitFor } from '@testing-library/react'
-import LiquidityHeatmap, { tradeToXY, tradeRadius } from './LiquidityHeatmap'
+import LiquidityHeatmap, { tradeToXY, tradeRadius, cellFromXY } from './LiquidityHeatmap'
 import DomPanel from './DomPanel'
 import useStore from '../hooks/useStore'
 import { __resetDepthHistoryForTest } from '../hooks/useDepthHistory'
@@ -142,6 +142,27 @@ describe('LiquidityHeatmap — canvas redraw on new samples (C1 regression)', ()
     })
     const countAfterThird = ctxSpy.clearRect.mock.calls.length
     expect(countAfterThird).toBeGreaterThan(countAfterSecond)
+  })
+
+  it('renders the color-scale legend once geometry is established', () => {
+    render(<LiquidityHeatmap />)
+
+    // No legend before any column exists (geomRef is null → empty state).
+    expect(screen.queryByLabelText('color scale legend')).not.toBeInTheDocument()
+
+    // First sample establishes geometry (non-zero canvas mocked above): draw()
+    // runs in the post-render effect and records geomRef. Because a ref write
+    // does not re-render, the legend appears on the NEXT render — the second
+    // sample's revision bump — which is the expected ~1s-late UX.
+    act(() => {
+      vi.advanceTimersByTime(1000)
+      useStore.setState({ dom: { bids: [['100010', '1.5']], asks: [['100020', '2']], bid_total: 0, ask_total: 0, ratio: 0 } })
+    })
+    act(() => {
+      vi.advanceTimersByTime(1000)
+      useStore.setState({ dom: { bids: [['100010', '1.6']], asks: [['100020', '2.1']], bid_total: 0, ask_total: 0, ratio: 0 } })
+    })
+    expect(screen.getByLabelText('color scale legend')).toBeInTheDocument()
   })
 })
 
@@ -344,6 +365,96 @@ describe('tradeToXY / tradeRadius', () => {
     expect(tradeRadius(1)).toBeCloseTo(4)   // 2 + sqrt(1)*2
     expect(tradeRadius(100)).toBe(9)         // clamped
     expect(tradeRadius(-5)).toBe(2)          // negative guarded
+  })
+})
+
+// ── Hover hit-testing: pure geometry helper ────────────────────────────
+describe('cellFromXY', () => {
+  const geom = {
+    gutterWidth: 64,
+    colWidth: 100,
+    rowHeight: 10,
+    topBucket: 100200,
+    rowCount: 41,
+    startColIdx: 0,
+    cols: 3,
+    bucketSize: 100,
+    maxQty: 5,
+    width: 364,
+    height: 410,
+    columnsLen: 3,
+  }
+  const columns = [
+    { ts: 1000, price: 100000, buckets: new Map([[100000, { bid: 3, ask: 1 }]]) },
+    { ts: 2000, price: 100050, buckets: new Map([[100100, { bid: 2, ask: 4 }]]) },
+    { ts: 3000, price: 100100, buckets: new Map() },
+  ]
+
+  it('maps an in-range (x,y) to the correct column ts + bucket + bid/ask', () => {
+    // xIdx = floor((200-64)/100) = 1 → i = 3-3+1 = 1 (ts 2000)
+    // rowIdx = floor(15/10) = 1 → bucketPrice = 100200 - 100 = 100100
+    const cell = cellFromXY(200, 15, geom, columns)
+    expect(cell).not.toBeNull()
+    expect(cell.colIndex).toBe(1)
+    expect(cell.ts).toBe(2000)
+    expect(cell.bucketPrice).toBe(100100)
+    expect(cell.bid).toBe(2)
+    expect(cell.ask).toBe(4)
+  })
+
+  it('reports bid/ask 0 when the bucket has no depth at that price', () => {
+    // i = 2 (empty buckets Map), same row → bucketPrice 100100 absent
+    const cell = cellFromXY(300, 15, geom, columns)
+    expect(cell).not.toBeNull()
+    expect(cell.colIndex).toBe(2)
+    expect(cell.ts).toBe(3000)
+    expect(cell.bucketPrice).toBe(100100)
+    expect(cell.bid).toBe(0)
+    expect(cell.ask).toBe(0)
+  })
+
+  it('returns null in the gutter', () => {
+    expect(cellFromXY(30, 15, geom, columns)).toBeNull()
+  })
+
+  it('returns null out of horizontal plot bounds', () => {
+    // xIdx = floor((400-64)/100) = 3 >= cols(3)
+    expect(cellFromXY(400, 15, geom, columns)).toBeNull()
+  })
+
+  it('returns null out of vertical plot bounds', () => {
+    // rowIdx = floor(500/10) = 50 >= rowCount(41)
+    expect(cellFromXY(200, 500, geom, columns)).toBeNull()
+  })
+
+  it('returns null when geom is unset (before first draw)', () => {
+    expect(cellFromXY(200, 15, null, columns)).toBeNull()
+  })
+
+  // FIX T1 — defensive guard against a stale-geom hover race: `i` is derived
+  // from the geom SNAPSHOT's `columnsLen`, then used to index the LIVE
+  // `columns` array. If the live array shrank (or the ref hasn't caught up)
+  // since the snapshot was recorded, `i` can point past the live array's end
+  // even though it passes the geom-based `[startColIdx, columnsLen-1]` check.
+  it('returns null when the live columns array is shorter than the geom snapshot (T1 guard)', () => {
+    // geom says columnsLen=3, so xIdx=2 → i=2, which passes the geom check
+    // (0 <= 2 <= 2). But the LIVE columns array here only has 2 entries
+    // (index 2 is out of range) — the T1 guard must catch this and null out.
+    const shrunkColumns = columns.slice(0, 2)
+    expect(cellFromXY(300, 15, geom, shrunkColumns)).toBeNull()
+  })
+
+  it('returns null when i would fall before startColIdx (buffer below window)', () => {
+    // columnsLen 1 < cols 3, so leftmost cells map to negative indices
+    const partial = { ...geom, columnsLen: 1, startColIdx: 0 }
+    const cols1 = [{ ts: 9000, price: 100000, buckets: new Map([[100100, { bid: 7, ask: 0 }]]) }]
+    // xIdx=0 → i = 1-3+0 = -2 → below startColIdx → null
+    expect(cellFromXY(100, 15, partial, cols1)).toBeNull()
+    // xIdx=2 → i = 1-3+2 = 0 → valid, ts 9000
+    const hit = cellFromXY(300, 15, partial, cols1)
+    expect(hit).not.toBeNull()
+    expect(hit.ts).toBe(9000)
+    expect(hit.bid).toBe(7)
   })
 })
 
