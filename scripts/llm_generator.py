@@ -77,7 +77,7 @@ DB_PATH = "rtbflow.db"
 RESULTS_DIR = "results/generator"
 
 ALLOWED_TIMEFRAMES = ["5m", "15m", "1h", "4h", "1D"]
-ALLOWED_MODULES = ["general", "orderflow", "depth"]
+ALLOWED_MODULES = ["general", "orderflow", "depth", "technical"]
 ALLOWED_SIZING_MODES = ["fixed_usd", "pct_capital", "convergence"]
 ALLOWED_POLICY_MODES = ["allow", "deny", "optional"]
 
@@ -231,7 +231,7 @@ def _resolve_modules(value: str | None) -> list[str]:
     invalid = [module for module in modules if module not in ALLOWED_MODULES]
     if invalid:
         raise argparse.ArgumentTypeError(
-            f"módulos inválidos: {', '.join(invalid)} — usa general, orderflow, depth o all"
+            f"módulos inválidos: {', '.join(invalid)} — usa general, orderflow, depth, technical o all"
         )
     return modules
 

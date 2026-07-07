@@ -24,16 +24,16 @@ La implementación es un único `TechnicalIndicatorsActor` que:
 
 | Indicador | Clase Nautilus | Params | Keys |
 |---|---|---|---|
-| ATR | `AverageTrueRange` | period=14 | `atr_{tf}` |
+| ATR | `AverageTrueRange` | period=14, `ma_type=WILDER` | `atr_{tf}` |
 | Bollinger Bands | `BollingerBands` | period=20, k=2.0 | `bb_{tf}_upper`, `bb_{tf}_middle`, `bb_{tf}_lower`, `bb_{tf}_width` |
 | Donchian Channel | `DonchianChannel` | period=20 | `donchian_{tf}_upper`, `donchian_{tf}_middle`, `donchian_{tf}_lower` |
-| Keltner Channel | `KeltnerChannel` | period=20, k=2.0 | `keltner_{tf}_upper`, `keltner_{tf}_middle`, `keltner_{tf}_lower` |
+| Keltner Channel | `KeltnerChannel` | period=20, k=2.0, `ma_type_atr=WILDER` | `keltner_{tf}_upper`, `keltner_{tf}_middle`, `keltner_{tf}_lower` |
 
 ### Momentum
 
 | Indicador | Clase Nautilus | Params | Keys |
 |---|---|---|---|
-| RSI | `RelativeStrengthIndex` | period=14 | `rsi_{tf}` |
+| RSI | `RelativeStrengthIndex` | period=14, `ma_type=WILDER` | `rsi_{tf}` |
 | Stochastics | `Stochastics` | k_period=14, d_period=3 | `stoch_{tf}_k`, `stoch_{tf}_d` |
 | Rate of Change | `RateOfChange` | period=14 | `roc_{tf}` |
 | MACD Line | `MovingAverageConvergenceDivergence` | fast=12, slow=26 | `macd_{tf}` |
@@ -47,7 +47,7 @@ La implementación es un único `TechnicalIndicatorsActor` que:
 | EMA | `ExponentialMovingAverage` | period=200 | `ema_{tf}_200` |
 | SMA | `SimpleMovingAverage` | period=50 | `sma_{tf}_50` |
 | WMA | `WeightedMovingAverage` | period=20 | `wma_{tf}_20` |
-| DMI | `DirectionalMovement` | period=14 | `dmi_plus_{tf}`, `dmi_minus_{tf}` |
+| DMI | `DirectionalMovement` | period=14, `ma_type=WILDER` | `dmi_plus_{tf}`, `dmi_minus_{tf}` (DI% 0–100) |
 
 ### Lista completa de keys por TF
 
@@ -83,8 +83,16 @@ dmi_minus_{tf}
 
 ## Limitaciones Conocidas
 
+### Convención Wilder (alineado con TradingView)
+ATR, RSI, el ATR interno de Keltner y el suavizado del DMI usan `ma_type=WILDER`
+(RMA de Wilder, α=1/período). Esta es la convención clásica/TradingView. Los
+defaults de Nautilus NO son Wilder (ATR default = SMA-of-TR; RSI default =
+EXPONENTIAL, que difiere ~7 puntos del RSI clásico), por eso se fuerzan
+explícitamente. Si comparás contra TradingView, estos valores deben coincidir
+(salvo el sesgo de warmup — ver abajo).
+
 ### RSI: escala [0, 100] (normalizado desde Nautilus [0, 1])
-Nautilus implementa RSI con `_rsi_max = 1`, produciendo valores en [0, 1]. El actor escala automáticamente ×100 para que `rsi_{tf}` esté en [0, 100] como el RSI tradicional. Ejemplo: `rsi_5m: 55.3` es equivalente al RSI clásico de 55.3.
+Nautilus implementa RSI con `_rsi_max = 1`, produciendo valores en [0, 1]. El actor escala automáticamente ×100 para que `rsi_{tf}` esté en [0, 100] como el RSI tradicional. Ejemplo: `rsi_5m: 55.3` es equivalente al RSI clásico (Wilder) de 55.3.
 
 ### ROC: fracción (no porcentaje)
 `roc_{tf}` es la tasa de cambio como fracción: `roc = (close - close_N) / close_N`. Un valor de `0.002` significa +0.2%. En YAMLs usar `value: 0.005` para "0.5% de movimiento".
@@ -94,22 +102,59 @@ Nautilus implementa RSI con `_rsi_max = 1`, produciendo valores en [0, 1]. El ac
 
 Si necesitás señal + histograma, implementarlo como indicador custom (pendiente Módulo 3.3.1).
 
-### DMI: sin ADX
-`DirectionalMovement` de Nautilus expone `pos` (DI+) y `neg` (DI−) pero no ADX. El atributo `.value` de esta clase es siempre 0.0 en esta versión. Las keys son `dmi_plus_{tf}` y `dmi_minus_{tf}`.
+### DMI: DI% canónico (0–100), sin ADX
+`DirectionalMovement` de Nautilus expone `pos` / `neg` como ±DM suavizado (Wilder)
+en UNIDADES DE PRECIO, no como DI%. El actor publica el **DI% canónico**:
+`dmi_plus_{tf} = 100 · Wilder(+DM) / ATR_wilder(14)` y análogo para `dmi_minus_{tf}`,
+usando el ATR Wilder del mismo período — quedan en [0, 100] como en TradingView.
+Se publican solo cuando el ATR Wilder está inicializado y es estrictamente positivo
+(guarda la división; si no, la key queda ausente/None). ADX NO está disponible
+como built-in (requiere DX + un segundo suavizado Wilder — follow-up, `adx_{tf}`).
 
 ### Warmup natural (sin kline seeding)
 Los indicadores se inicializan a medida que acumulan suficientes barras durante el replay:
 
 | Indicador | Barras necesarias |
 |---|---|
-| ATR, RSI, Stoch, Donchian, ROC | 14–20 barras |
+| ATR, RSI, Stoch, Donchian, ROC, DMI | 14–20 barras |
 | BB, EMA-20, WMA-20, Keltner | 20 barras |
-| SMA-50, EMA-50, DMI | 50 barras |
+| SMA-50, EMA-50 | 50 barras |
 | EMA-200 | 200 barras |
 | MACD (EMA12+EMA26) | 26 barras |
 
-Para backtest de 1 día en modo `precise` (5m bars): EMA-200 necesita 200×5m ≈ 16.6h de warmup anterior al período analizado.
-Recomendación: usar un warmup de al menos 14 días (suficiente para todos los indicadores en cualquier TF).
+El warmup NO es un número único: depende del TF y del período del indicador.
+La barra necesaria se traduce a días-equivalente distintos por TF. Regla:
+`días ≈ período_barras × duración_TF`.
+
+| Key | Barras | Días-equivalente (para inicializar) |
+|---|---|---|
+| ATR/RSI/Stoch/ROC/Donchian/DMI ({tf}) | 14–20 | 5m ≈ 1–2h · 1h ≈ 1d · 4h ≈ 3d · 1D ≈ 20d |
+| BB / EMA-20 / WMA-20 / Keltner ({tf}) | 20 | 5m ≈ 1.7h · 1h ≈ 20h · 4h ≈ 3.3d · 1D ≈ 20d |
+| MACD (EMA12+EMA26) ({tf}) | 26 | 5m ≈ 2.2h · 1h ≈ 26h · 4h ≈ 4.3d · 1D ≈ 26d |
+| SMA-50 / EMA-50 ({tf}) | 50 | 5m ≈ 4.2h · 1h ≈ 2d · 4h ≈ 8.3d · **1D ≈ 50 días** |
+| EMA-200 ({tf}) | 200 | 5m ≈ 16.6h · 1h ≈ 8.3d · **4h ≈ 33 días** · **1D ≈ 200 días** |
+
+**Key genuinamente inalcanzable — OMITIDA del catálogo** (publica `None` salvo en
+ventanas de ~200+ días, impráctica):
+
+- `ema_1D_200` — necesita ~200 días.
+
+**Keys de warmup largo pero ALCANZABLES en ventanas de varios meses** — advertidas
+en el catálogo con un caveat explícito (el repo tiene ~516 días contiguos, así que
+un Replay Nautilus de 2–6 meses las inicializa y converge):
+
+- `ema_4h_200` — necesita ~33 días de ventana.
+- `sma_1D_50`, `ema_1D_50` — necesitan ~50 días de ventana.
+
+**`initialized` ≠ convergido.** Los indicadores EMA/Wilder/MACD siembran su
+estado desde el PRIMER valor, así que los primeros ~3–5× período valores
+publicados como "válidos" están sesgados-temprano (arranque frío). Para una
+lectura fiel, descartá ese buffer de convergencia al principio de la ventana:
+tratá los primeros ~3–5× período barras como calentamiento, no como señal.
+
+Recomendación práctica: el warmup se dimensiona por el indicador MÁS LENTO que
+la estrategia realmente usa. Para MAs largas en TFs altos (1D EMA-200 ≈ 200
+días) simplemente no las backtestees en ventanas cortas — elegí otro TF/período.
 
 ---
 
@@ -181,8 +226,14 @@ El actor es **bar-only** — no está en `actors_tick`, solo en `actors_with_bar
 | `test_sanity_donchian_order` | Donchian upper ≥ middle ≥ lower |
 | `test_sanity_keltner_order` | Keltner upper ≥ middle ≥ lower |
 | `test_multiple_tfs_independent` | 5m y 1h se actualizan independientemente |
-| `test_no_wallclock_in_on_bar` | Procesamiento con timestamp futuro (2099) sin error |
+| `test_no_wallclock_in_on_bar` | Guarda estática: el source del actor no contiene `time.time`/`datetime.now`/`monotonic`/`perf_counter` |
 | `test_registry_keys_all_tfs` | Los 5 TFs publican keys después de 30 barras |
+
+Tests numéricos de referencia (Pass A) + hardening (Pass B): WMA linear real
+(`test_wma_is_linear_weighted_not_sma`), ATR/RSI Wilder, Keltner-ATR Wilder,
+DI% canónico (`test_dmi_is_canonical_di_percent`, `test_dmi_guards_zero_atr`),
+determinismo de dos corridas (`test_two_run_determinism`) y observabilidad de
+falla/freeze (`test_raising_indicator_surfaces_warning`).
 
 ```bash
 "C:/Users/ramir/Desktop/RTB-Flow-v1.0/.venv-nautilus/Scripts/python.exe" \

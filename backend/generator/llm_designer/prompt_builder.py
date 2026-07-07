@@ -1564,7 +1564,7 @@ class PromptBuilder:
             self._run.indicator_filters.get("modules", ["general", "orderflow"])
         )
         # Detectar si hay módulos excluidos que podrían tener ejemplos del arquetipo
-        _all_possible_modules = {"general", "orderflow", "depth"}
+        _all_possible_modules = {"general", "orderflow", "depth", "technical"}
         _excluded_modules = _all_possible_modules - set(allowed_modules_in_run)
 
         lines: list[str] = [

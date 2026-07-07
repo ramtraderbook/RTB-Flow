@@ -17,7 +17,7 @@ Indicators per timeframe:
   Volatility:
     atr_{tf}                  — AverageTrueRange(14)
     bb_{tf}_upper             — BollingerBands(20, 2.0) upper
-    bb_{tf}_middle            — BollingerBands(20, 2.0) middle (EMA)
+    bb_{tf}_middle            — BollingerBands(20, 2.0) middle (SMA of typical price)
     bb_{tf}_lower             — BollingerBands(20, 2.0) lower
     bb_{tf}_width             — (upper - lower) / middle (normalized width)
     donchian_{tf}_upper       — DonchianChannel(20) upper
@@ -49,18 +49,21 @@ Notes:
   - MACD exposes only the MACD line (fast EMA - slow EMA). NautilusTrader's
     MovingAverageConvergenceDivergence does not expose a separate signal line or
     histogram — only the difference. Naming reflects this: macd_{tf} (not macd_{tf}_line).
-  - DirectionalMovement exposes DI+/DI- oscillators (pos/neg). The .value attribute
-    of DirectionalMovement is always 0.0 in this Nautilus version (not ADX); ADX is
-    not available as a built-in. Keys are dmi_plus_{tf} and dmi_minus_{tf}.
+  - Bollinger Bands are computed on the typical price (high + low + close) / 3 with a
+    population standard deviation; the middle band is an SMA of the typical price (NOT an EMA).
+  - dmi_plus_{tf} / dmi_minus_{tf} are canonical DI% oscillators in [0, 100]:
+    100 * Wilder-smoothed(±DM) / ATR, using the same-period Wilder ATR(14). They are
+    published only when the Wilder ATR is initialized and strictly positive (guards the
+    division; skipped/None otherwise). ADX is not available as a built-in (follow-up).
   - bb_{tf}_width = (upper - lower) / middle when middle > 0, else 0.0.
   - All keys are published only when the indicator is initialized (initialized == True).
-    Before initialization, keys are either absent from the registry or hold 0.0.
+    Before initialization, keys are absent (RegistryAdapter.get returns None); they are
+    never published as 0.0.
 """
 from __future__ import annotations
 
 import logging
 from dataclasses import dataclass, field
-from pathlib import Path
 from typing import Any
 
 from nautilus_trader.common.actor import Actor
@@ -85,6 +88,7 @@ from nautilus_trader.indicators.trend import (
 )
 from nautilus_trader.indicators.averages import (
     ExponentialMovingAverage,
+    MovingAverageType,
     SimpleMovingAverage,
     WeightedMovingAverage,
 )
@@ -94,6 +98,9 @@ from backend_nautilus.registry.adapter import RegistryAdapter
 logger = logging.getLogger(__name__)
 
 INSTRUMENT_ID_STR = "BTCUSDT-PERP.BINANCE"
+
+# Max WARNING lines emitted per (indicator, tf) before failures are throttled.
+_MAX_WARNINGS_PER_INDICATOR = 3
 
 _TF_TO_BAR_SPEC: dict[str, tuple[int, BarAggregation]] = {
     "5m":  (5,  BarAggregation.MINUTE),
@@ -112,13 +119,22 @@ class _TFIndicators:
     tf: str
 
     # Volatility
-    atr: AverageTrueRange = field(default_factory=lambda: AverageTrueRange(14))
+    # Wilder RMA for ATR (classic/TradingView ATR); default SIMPLE would be an SMA-of-TR.
+    atr: AverageTrueRange = field(
+        default_factory=lambda: AverageTrueRange(14, ma_type=MovingAverageType.WILDER)
+    )
     bb: BollingerBands = field(default_factory=lambda: BollingerBands(20, 2.0))
     donchian: DonchianChannel = field(default_factory=lambda: DonchianChannel(20))
-    keltner: KeltnerChannel = field(default_factory=lambda: KeltnerChannel(20, 2.0))
+    # Middle band stays EMA (default); internal ATR uses Wilder (classic Keltner).
+    keltner: KeltnerChannel = field(
+        default_factory=lambda: KeltnerChannel(20, 2.0, ma_type_atr=MovingAverageType.WILDER)
+    )
 
     # Momentum
-    rsi: RelativeStrengthIndex = field(default_factory=lambda: RelativeStrengthIndex(14))
+    # Wilder smoothing for RSI (classic/TradingView RSI); default EXPONENTIAL differs ~7pt.
+    rsi: RelativeStrengthIndex = field(
+        default_factory=lambda: RelativeStrengthIndex(14, ma_type=MovingAverageType.WILDER)
+    )
     stoch: Stochastics = field(default_factory=lambda: Stochastics(14, 3))
     roc: RateOfChange = field(default_factory=lambda: RateOfChange(14))
     macd: MovingAverageConvergenceDivergence = field(
@@ -130,15 +146,24 @@ class _TFIndicators:
     ema_50: ExponentialMovingAverage = field(default_factory=lambda: ExponentialMovingAverage(50))
     ema_200: ExponentialMovingAverage = field(default_factory=lambda: ExponentialMovingAverage(200))
     sma_50: SimpleMovingAverage = field(default_factory=lambda: SimpleMovingAverage(50))
-    wma_20: WeightedMovingAverage = field(default_factory=lambda: WeightedMovingAverage(20))
-    dmi: DirectionalMovement = field(default_factory=lambda: DirectionalMovement(14))
+    # Explicit linearly-increasing weights (oldest..newest) so the newest bar carries the
+    # most weight -> a real WMA. weights=None would make Nautilus compute an unweighted mean (SMA).
+    wma_20: WeightedMovingAverage = field(
+        default_factory=lambda: WeightedMovingAverage(
+            20, weights=[float(i) for i in range(1, 21)]
+        )
+    )
+    # Wilder-smoothed +DM/-DM; published as canonical DI% via ATR normalization (see _publish).
+    dmi: DirectionalMovement = field(
+        default_factory=lambda: DirectionalMovement(14, ma_type=MovingAverageType.WILDER)
+    )
 
 
 class TechnicalIndicatorsActor(Actor):
     """NautilusTrader Actor for Módulo 3.3 — built-in technical indicators.
 
     Subscribes to Bar closes for all 5 timeframes. On each bar close,
-    updates the relevant indicators and publishes 22 keys per TF to
+    updates the relevant indicators and publishes 23 keys per TF to
     the shared RegistryAdapter.
 
     No klines seed: indicators warm up naturally during replay.
@@ -148,11 +173,9 @@ class TechnicalIndicatorsActor(Actor):
     def __init__(
         self,
         registry: RegistryAdapter,
-        data_dir: str | Path = "C:/Users/ramir/Desktop/RTB-Flow-v1.0/data",
     ) -> None:
         super().__init__()
         self._registry = registry
-        self._data_dir = Path(data_dir)
         self._instrument_id = InstrumentId.from_str(INSTRUMENT_ID_STR)
 
         # One set of indicators per TF
@@ -162,6 +185,13 @@ class TechnicalIndicatorsActor(Actor):
 
         # BarType → TF string (built in on_start)
         self._bar_type_map: dict[str, str] = {}  # bar_type str repr → tf
+
+        # Rate-limited failure visibility: count warnings emitted per
+        # (indicator_class, tf) so a genuinely-raising indicator surfaces at
+        # WARNING (not a silent DEBUG freeze) without spamming the log on every
+        # bar. First _MAX_WARNINGS_PER_INDICATOR are logged; after that a single
+        # suppression notice is emitted and further failures stay silent.
+        self._warn_counts: dict[tuple[str, str], int] = {}
 
     # ------------------------------------------------------------------
     # Lifecycle
@@ -192,6 +222,45 @@ class TechnicalIndicatorsActor(Actor):
     # Internal: update indicators for one TF
     # ------------------------------------------------------------------
 
+    def _warn_indicator_failure(self, indicator_name: str, tf: str, exc: Exception) -> None:
+        """Rate-limited WARNING for a raising indicator.
+
+        A raising indicator does NOT kill the update loop (the caller still
+        `continue`s so the other indicators for this TF update) — but the
+        failure MUST be visible, otherwise the indicator silently FREEZES at
+        its last published value and keeps re-publishing it (same class as the
+        3.0 VWAP freeze). We warn the first `_MAX_WARNINGS_PER_INDICATOR`
+        occurrences per (indicator, tf), then emit a single suppression notice
+        so a real failure surfaces without flooding the log on every bar.
+        """
+        counter_key = (indicator_name, tf)
+        count = self._warn_counts.get(counter_key, 0) + 1
+        self._warn_counts[counter_key] = count
+        if count <= _MAX_WARNINGS_PER_INDICATOR:
+            logger.warning(
+                "TechnicalIndicatorsActor: %s update failed for %s: %s "
+                "(value FROZEN at last publish until it recovers)",
+                indicator_name, tf, exc,
+            )
+            if count == _MAX_WARNINGS_PER_INDICATOR:
+                logger.warning(
+                    "TechnicalIndicatorsActor: %s for %s failed %d times; "
+                    "throttling further warnings for this indicator.",
+                    indicator_name, tf, count,
+                )
+
+    def _reset_indicator_failure(self, indicator_name: str, tf: str) -> None:
+        """Clear the per-(indicator, tf) warning budget after a successful update.
+
+        Without this, `_warn_counts` is monotonic: once an indicator exhausts
+        `_MAX_WARNINGS_PER_INDICATOR` its failures are silent FOREVER, even a
+        much-later new burst. Resetting on success keeps the rate-limit (a
+        healthy indicator never warns) while restoring visibility for a fresh
+        failure episode.
+        """
+        if self._warn_counts.get((indicator_name, tf)):
+            self._warn_counts.pop((indicator_name, tf), None)
+
     def _update_indicators(self, ind: _TFIndicators, bar: Bar) -> None:
         """Feed one closed bar to all indicators for this TF."""
         # All handle_bar-capable indicators
@@ -213,25 +282,29 @@ class TechnicalIndicatorsActor(Actor):
             try:
                 indicator.handle_bar(bar)
             except Exception as exc:
-                logger.debug(
-                    "TechnicalIndicatorsActor: %s.handle_bar error for %s: %s",
-                    type(indicator).__name__, ind.tf, exc,
-                )
+                # continue is preserved (one bad indicator must not kill the
+                # others), but the failure is now visible at WARNING.
+                self._warn_indicator_failure(type(indicator).__name__, ind.tf, exc)
+            else:
+                # A successful update clears the throttle budget so a LATER
+                # transient burst warns again instead of staying silent forever.
+                self._reset_indicator_failure(type(indicator).__name__, ind.tf)
 
         # MACD: uses update_raw(close) — handle_bar is buggy in this build
+        macd_name = type(ind.macd).__name__ + ".update_raw"
         try:
             ind.macd.update_raw(bar.close.as_double())
         except Exception as exc:
-            logger.debug(
-                "TechnicalIndicatorsActor: MACD.update_raw error for %s: %s", ind.tf, exc,
-            )
+            self._warn_indicator_failure(macd_name, ind.tf, exc)
+        else:
+            self._reset_indicator_failure(macd_name, ind.tf)
 
     # ------------------------------------------------------------------
     # Internal: publish keys to registry
     # ------------------------------------------------------------------
 
     def _publish(self, ind: _TFIndicators, tf: str) -> None:
-        """Write all 22 indicator keys for this TF to the registry."""
+        """Write all 23 indicator keys for this TF to the registry."""
         reg = self._registry
 
         # ATR
@@ -294,10 +367,12 @@ class TechnicalIndicatorsActor(Actor):
         if ind.wma_20.initialized:
             reg.set(f"wma_{tf}_20", float(ind.wma_20.value))
 
-        # DMI (DI+ and DI-)
-        if ind.dmi.initialized:
-            reg.set(f"dmi_plus_{tf}", float(ind.dmi.pos))
-            reg.set(f"dmi_minus_{tf}", float(ind.dmi.neg))
+        # DMI — canonical DI% = 100 * Wilder-smoothed(±DM) / ATR (same-period Wilder ATR).
+        # Guard division: only publish when ATR is initialized and strictly positive.
+        if ind.dmi.initialized and ind.atr.initialized and ind.atr.value > 0.0:
+            atr_value = float(ind.atr.value)
+            reg.set(f"dmi_plus_{tf}", 100.0 * float(ind.dmi.pos) / atr_value)
+            reg.set(f"dmi_minus_{tf}", 100.0 * float(ind.dmi.neg) / atr_value)
 
     # ------------------------------------------------------------------
     # Public API (for tests)
@@ -335,8 +410,13 @@ class TechnicalIndicatorsActor(Actor):
             result[f"keltner_{tf}_upper"] = float(ind.keltner.upper)
             result[f"keltner_{tf}_middle"] = float(ind.keltner.middle)
             result[f"keltner_{tf}_lower"] = float(ind.keltner.lower)
-        result[f"dmi_plus_{tf}"] = float(ind.dmi.pos) if ind.dmi.initialized else None
-        result[f"dmi_minus_{tf}"] = float(ind.dmi.neg) if ind.dmi.initialized else None
+        if ind.dmi.initialized and ind.atr.initialized and ind.atr.value > 0.0:
+            atr_value = float(ind.atr.value)
+            result[f"dmi_plus_{tf}"] = 100.0 * float(ind.dmi.pos) / atr_value
+            result[f"dmi_minus_{tf}"] = 100.0 * float(ind.dmi.neg) / atr_value
+        else:
+            result[f"dmi_plus_{tf}"] = None
+            result[f"dmi_minus_{tf}"] = None
         return result
 
     @staticmethod

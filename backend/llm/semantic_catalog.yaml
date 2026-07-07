@@ -10723,3 +10723,814 @@ depth:
 # Total entradas: 1238
 # Cobertura: EXHAUSTIVA 1:1 — cada entrada = un indicador runtime exacto
 # Versión: 2.0 | Generado: 2026-04-23
+
+# ══════════════════════════════════════════════════════════════════
+# Modulo 3.3 — Indicadores tecnicos (motor Nautilus, TechnicalIndicatorsActor).
+# Net-new en Nautilus (sin counterpart legacy). Convencion Wilder (TradingView):
+#   ATR/RSI + ATR interno de Keltner usan Wilder RMA; dmi_plus/minus son DI%
+#   canonicos en [0,100]; wma es una WMA lineal real. Solo ema_1D_200 (~200
+#   barras diarias) esta OMITIDA (no se inicializa en ventanas realistas). Las
+#   MA de periodo largo con warmup grande pero alcanzable (ema_4h_200 ~33d,
+#   sma_1D_50 / ema_1D_50 ~50d) SI se advierten, con caveat de warmup en su
+#   description (ver docs/MODULO_3_3_TECHNICAL_INDICATORS.md y BACKTEST_INDICATOR_TIERS.md).
+# ══════════════════════════════════════════════════════════════════
+technical:
+
+  - name: "atr_5m"
+    horizon: scalping
+    family: technical_volatility
+    role_hint: either
+    data_type: float
+    semantic_description: >
+      ATR de Wilder (period 14) en 5m, alineado a TradingView. Volatilidad absoluta en precio: mayor = rango de barra mas amplio.
+  - name: "atr_15m"
+    horizon: intraday
+    family: technical_volatility
+    role_hint: either
+    data_type: float
+    semantic_description: >
+      ATR de Wilder (period 14) en 15m, alineado a TradingView. Volatilidad absoluta en precio: mayor = rango de barra mas amplio.
+  - name: "atr_1h"
+    horizon: intraday
+    family: technical_volatility
+    role_hint: either
+    data_type: float
+    semantic_description: >
+      ATR de Wilder (period 14) en 1h, alineado a TradingView. Volatilidad absoluta en precio: mayor = rango de barra mas amplio.
+  - name: "atr_4h"
+    horizon: macro_context
+    family: technical_volatility
+    role_hint: either
+    data_type: float
+    semantic_description: >
+      ATR de Wilder (period 14) en 4h, alineado a TradingView. Volatilidad absoluta en precio: mayor = rango de barra mas amplio.
+  - name: "atr_1D"
+    horizon: macro
+    family: technical_volatility
+    role_hint: either
+    data_type: float
+    semantic_description: >
+      ATR de Wilder (period 14) en 1D, alineado a TradingView. Volatilidad absoluta en precio: mayor = rango de barra mas amplio.
+  - name: "bb_5m_upper"
+    horizon: scalping
+    family: technical_volatility
+    role_hint: either
+    data_type: float
+    semantic_description: >
+      Banda superior de Bollinger (SMA 20 de precio tipico +/- 2 desv. std poblacional) en 5m. Techo dinamico de volatilidad.
+  - name: "bb_15m_upper"
+    horizon: intraday
+    family: technical_volatility
+    role_hint: either
+    data_type: float
+    semantic_description: >
+      Banda superior de Bollinger (SMA 20 de precio tipico +/- 2 desv. std poblacional) en 15m. Techo dinamico de volatilidad.
+  - name: "bb_1h_upper"
+    horizon: intraday
+    family: technical_volatility
+    role_hint: either
+    data_type: float
+    semantic_description: >
+      Banda superior de Bollinger (SMA 20 de precio tipico +/- 2 desv. std poblacional) en 1h. Techo dinamico de volatilidad.
+  - name: "bb_4h_upper"
+    horizon: macro_context
+    family: technical_volatility
+    role_hint: either
+    data_type: float
+    semantic_description: >
+      Banda superior de Bollinger (SMA 20 de precio tipico +/- 2 desv. std poblacional) en 4h. Techo dinamico de volatilidad.
+  - name: "bb_1D_upper"
+    horizon: macro
+    family: technical_volatility
+    role_hint: either
+    data_type: float
+    semantic_description: >
+      Banda superior de Bollinger (SMA 20 de precio tipico +/- 2 desv. std poblacional) en 1D. Techo dinamico de volatilidad.
+  - name: "bb_5m_middle"
+    horizon: scalping
+    family: technical_volatility
+    role_hint: either
+    data_type: float
+    semantic_description: >
+      Banda media de Bollinger = SMA(20) del precio tipico (H+L+C)/3 en 5m.
+  - name: "bb_15m_middle"
+    horizon: intraday
+    family: technical_volatility
+    role_hint: either
+    data_type: float
+    semantic_description: >
+      Banda media de Bollinger = SMA(20) del precio tipico (H+L+C)/3 en 15m.
+  - name: "bb_1h_middle"
+    horizon: intraday
+    family: technical_volatility
+    role_hint: either
+    data_type: float
+    semantic_description: >
+      Banda media de Bollinger = SMA(20) del precio tipico (H+L+C)/3 en 1h.
+  - name: "bb_4h_middle"
+    horizon: macro_context
+    family: technical_volatility
+    role_hint: either
+    data_type: float
+    semantic_description: >
+      Banda media de Bollinger = SMA(20) del precio tipico (H+L+C)/3 en 4h.
+  - name: "bb_1D_middle"
+    horizon: macro
+    family: technical_volatility
+    role_hint: either
+    data_type: float
+    semantic_description: >
+      Banda media de Bollinger = SMA(20) del precio tipico (H+L+C)/3 en 1D.
+  - name: "bb_5m_lower"
+    horizon: scalping
+    family: technical_volatility
+    role_hint: either
+    data_type: float
+    semantic_description: >
+      Banda inferior de Bollinger en 5m. Piso dinamico de volatilidad.
+  - name: "bb_15m_lower"
+    horizon: intraday
+    family: technical_volatility
+    role_hint: either
+    data_type: float
+    semantic_description: >
+      Banda inferior de Bollinger en 15m. Piso dinamico de volatilidad.
+  - name: "bb_1h_lower"
+    horizon: intraday
+    family: technical_volatility
+    role_hint: either
+    data_type: float
+    semantic_description: >
+      Banda inferior de Bollinger en 1h. Piso dinamico de volatilidad.
+  - name: "bb_4h_lower"
+    horizon: macro_context
+    family: technical_volatility
+    role_hint: either
+    data_type: float
+    semantic_description: >
+      Banda inferior de Bollinger en 4h. Piso dinamico de volatilidad.
+  - name: "bb_1D_lower"
+    horizon: macro
+    family: technical_volatility
+    role_hint: either
+    data_type: float
+    semantic_description: >
+      Banda inferior de Bollinger en 1D. Piso dinamico de volatilidad.
+  - name: "bb_5m_width"
+    horizon: scalping
+    family: technical_volatility
+    role_hint: either
+    data_type: float
+    semantic_description: >
+      Ancho normalizado de Bollinger (upper-lower)/middle en 5m. Bajo = squeeze/compresion; alto = expansion de volatilidad.
+  - name: "bb_15m_width"
+    horizon: intraday
+    family: technical_volatility
+    role_hint: either
+    data_type: float
+    semantic_description: >
+      Ancho normalizado de Bollinger (upper-lower)/middle en 15m. Bajo = squeeze/compresion; alto = expansion de volatilidad.
+  - name: "bb_1h_width"
+    horizon: intraday
+    family: technical_volatility
+    role_hint: either
+    data_type: float
+    semantic_description: >
+      Ancho normalizado de Bollinger (upper-lower)/middle en 1h. Bajo = squeeze/compresion; alto = expansion de volatilidad.
+  - name: "bb_4h_width"
+    horizon: macro_context
+    family: technical_volatility
+    role_hint: either
+    data_type: float
+    semantic_description: >
+      Ancho normalizado de Bollinger (upper-lower)/middle en 4h. Bajo = squeeze/compresion; alto = expansion de volatilidad.
+  - name: "bb_1D_width"
+    horizon: macro
+    family: technical_volatility
+    role_hint: either
+    data_type: float
+    semantic_description: >
+      Ancho normalizado de Bollinger (upper-lower)/middle en 1D. Bajo = squeeze/compresion; alto = expansion de volatilidad.
+  - name: "donchian_5m_upper"
+    horizon: scalping
+    family: technical_volatility
+    role_hint: either
+    data_type: float
+    semantic_description: >
+      Maximo de las ultimas 20 barras (canal de Donchian) en 5m. Breakout al romperse por arriba.
+  - name: "donchian_15m_upper"
+    horizon: intraday
+    family: technical_volatility
+    role_hint: either
+    data_type: float
+    semantic_description: >
+      Maximo de las ultimas 20 barras (canal de Donchian) en 15m. Breakout al romperse por arriba.
+  - name: "donchian_1h_upper"
+    horizon: intraday
+    family: technical_volatility
+    role_hint: either
+    data_type: float
+    semantic_description: >
+      Maximo de las ultimas 20 barras (canal de Donchian) en 1h. Breakout al romperse por arriba.
+  - name: "donchian_4h_upper"
+    horizon: macro_context
+    family: technical_volatility
+    role_hint: either
+    data_type: float
+    semantic_description: >
+      Maximo de las ultimas 20 barras (canal de Donchian) en 4h. Breakout al romperse por arriba.
+  - name: "donchian_1D_upper"
+    horizon: macro
+    family: technical_volatility
+    role_hint: either
+    data_type: float
+    semantic_description: >
+      Maximo de las ultimas 20 barras (canal de Donchian) en 1D. Breakout al romperse por arriba.
+  - name: "donchian_5m_middle"
+    horizon: scalping
+    family: technical_volatility
+    role_hint: either
+    data_type: float
+    semantic_description: >
+      Punto medio del canal de Donchian(20) en 5m.
+  - name: "donchian_15m_middle"
+    horizon: intraday
+    family: technical_volatility
+    role_hint: either
+    data_type: float
+    semantic_description: >
+      Punto medio del canal de Donchian(20) en 15m.
+  - name: "donchian_1h_middle"
+    horizon: intraday
+    family: technical_volatility
+    role_hint: either
+    data_type: float
+    semantic_description: >
+      Punto medio del canal de Donchian(20) en 1h.
+  - name: "donchian_4h_middle"
+    horizon: macro_context
+    family: technical_volatility
+    role_hint: either
+    data_type: float
+    semantic_description: >
+      Punto medio del canal de Donchian(20) en 4h.
+  - name: "donchian_1D_middle"
+    horizon: macro
+    family: technical_volatility
+    role_hint: either
+    data_type: float
+    semantic_description: >
+      Punto medio del canal de Donchian(20) en 1D.
+  - name: "donchian_5m_lower"
+    horizon: scalping
+    family: technical_volatility
+    role_hint: either
+    data_type: float
+    semantic_description: >
+      Minimo de las ultimas 20 barras (canal de Donchian) en 5m. Breakdown al romperse por abajo.
+  - name: "donchian_15m_lower"
+    horizon: intraday
+    family: technical_volatility
+    role_hint: either
+    data_type: float
+    semantic_description: >
+      Minimo de las ultimas 20 barras (canal de Donchian) en 15m. Breakdown al romperse por abajo.
+  - name: "donchian_1h_lower"
+    horizon: intraday
+    family: technical_volatility
+    role_hint: either
+    data_type: float
+    semantic_description: >
+      Minimo de las ultimas 20 barras (canal de Donchian) en 1h. Breakdown al romperse por abajo.
+  - name: "donchian_4h_lower"
+    horizon: macro_context
+    family: technical_volatility
+    role_hint: either
+    data_type: float
+    semantic_description: >
+      Minimo de las ultimas 20 barras (canal de Donchian) en 4h. Breakdown al romperse por abajo.
+  - name: "donchian_1D_lower"
+    horizon: macro
+    family: technical_volatility
+    role_hint: either
+    data_type: float
+    semantic_description: >
+      Minimo de las ultimas 20 barras (canal de Donchian) en 1D. Breakdown al romperse por abajo.
+  - name: "keltner_5m_upper"
+    horizon: scalping
+    family: technical_volatility
+    role_hint: either
+    data_type: float
+    semantic_description: >
+      Banda superior de Keltner (EMA 20 +/- 2*ATR Wilder) en 5m.
+  - name: "keltner_15m_upper"
+    horizon: intraday
+    family: technical_volatility
+    role_hint: either
+    data_type: float
+    semantic_description: >
+      Banda superior de Keltner (EMA 20 +/- 2*ATR Wilder) en 15m.
+  - name: "keltner_1h_upper"
+    horizon: intraday
+    family: technical_volatility
+    role_hint: either
+    data_type: float
+    semantic_description: >
+      Banda superior de Keltner (EMA 20 +/- 2*ATR Wilder) en 1h.
+  - name: "keltner_4h_upper"
+    horizon: macro_context
+    family: technical_volatility
+    role_hint: either
+    data_type: float
+    semantic_description: >
+      Banda superior de Keltner (EMA 20 +/- 2*ATR Wilder) en 4h.
+  - name: "keltner_1D_upper"
+    horizon: macro
+    family: technical_volatility
+    role_hint: either
+    data_type: float
+    semantic_description: >
+      Banda superior de Keltner (EMA 20 +/- 2*ATR Wilder) en 1D.
+  - name: "keltner_5m_middle"
+    horizon: scalping
+    family: technical_volatility
+    role_hint: either
+    data_type: float
+    semantic_description: >
+      Banda media de Keltner = EMA(20) en 5m.
+  - name: "keltner_15m_middle"
+    horizon: intraday
+    family: technical_volatility
+    role_hint: either
+    data_type: float
+    semantic_description: >
+      Banda media de Keltner = EMA(20) en 15m.
+  - name: "keltner_1h_middle"
+    horizon: intraday
+    family: technical_volatility
+    role_hint: either
+    data_type: float
+    semantic_description: >
+      Banda media de Keltner = EMA(20) en 1h.
+  - name: "keltner_4h_middle"
+    horizon: macro_context
+    family: technical_volatility
+    role_hint: either
+    data_type: float
+    semantic_description: >
+      Banda media de Keltner = EMA(20) en 4h.
+  - name: "keltner_1D_middle"
+    horizon: macro
+    family: technical_volatility
+    role_hint: either
+    data_type: float
+    semantic_description: >
+      Banda media de Keltner = EMA(20) en 1D.
+  - name: "keltner_5m_lower"
+    horizon: scalping
+    family: technical_volatility
+    role_hint: either
+    data_type: float
+    semantic_description: >
+      Banda inferior de Keltner (EMA 20 - 2*ATR Wilder) en 5m.
+  - name: "keltner_15m_lower"
+    horizon: intraday
+    family: technical_volatility
+    role_hint: either
+    data_type: float
+    semantic_description: >
+      Banda inferior de Keltner (EMA 20 - 2*ATR Wilder) en 15m.
+  - name: "keltner_1h_lower"
+    horizon: intraday
+    family: technical_volatility
+    role_hint: either
+    data_type: float
+    semantic_description: >
+      Banda inferior de Keltner (EMA 20 - 2*ATR Wilder) en 1h.
+  - name: "keltner_4h_lower"
+    horizon: macro_context
+    family: technical_volatility
+    role_hint: either
+    data_type: float
+    semantic_description: >
+      Banda inferior de Keltner (EMA 20 - 2*ATR Wilder) en 4h.
+  - name: "keltner_1D_lower"
+    horizon: macro
+    family: technical_volatility
+    role_hint: either
+    data_type: float
+    semantic_description: >
+      Banda inferior de Keltner (EMA 20 - 2*ATR Wilder) en 1D.
+  - name: "rsi_5m"
+    horizon: scalping
+    family: technical_momentum
+    role_hint: either
+    data_type: float
+    semantic_description: >
+      RSI de Wilder (period 14) escalado a [0,100] en 5m, equivalente al RSI clasico/TradingView. <30 sobreventa, >70 sobrecompra.
+  - name: "rsi_15m"
+    horizon: intraday
+    family: technical_momentum
+    role_hint: either
+    data_type: float
+    semantic_description: >
+      RSI de Wilder (period 14) escalado a [0,100] en 15m, equivalente al RSI clasico/TradingView. <30 sobreventa, >70 sobrecompra.
+  - name: "rsi_1h"
+    horizon: intraday
+    family: technical_momentum
+    role_hint: either
+    data_type: float
+    semantic_description: >
+      RSI de Wilder (period 14) escalado a [0,100] en 1h, equivalente al RSI clasico/TradingView. <30 sobreventa, >70 sobrecompra.
+  - name: "rsi_4h"
+    horizon: macro_context
+    family: technical_momentum
+    role_hint: either
+    data_type: float
+    semantic_description: >
+      RSI de Wilder (period 14) escalado a [0,100] en 4h, equivalente al RSI clasico/TradingView. <30 sobreventa, >70 sobrecompra.
+  - name: "rsi_1D"
+    horizon: macro
+    family: technical_momentum
+    role_hint: either
+    data_type: float
+    semantic_description: >
+      RSI de Wilder (period 14) escalado a [0,100] en 1D, equivalente al RSI clasico/TradingView. <30 sobreventa, >70 sobrecompra.
+  - name: "stoch_5m_k"
+    horizon: scalping
+    family: technical_momentum
+    role_hint: either
+    data_type: float
+    semantic_description: >
+      Oscilador estocastico %K (14,3) en [0,100] en 5m.
+  - name: "stoch_15m_k"
+    horizon: intraday
+    family: technical_momentum
+    role_hint: either
+    data_type: float
+    semantic_description: >
+      Oscilador estocastico %K (14,3) en [0,100] en 15m.
+  - name: "stoch_1h_k"
+    horizon: intraday
+    family: technical_momentum
+    role_hint: either
+    data_type: float
+    semantic_description: >
+      Oscilador estocastico %K (14,3) en [0,100] en 1h.
+  - name: "stoch_4h_k"
+    horizon: macro_context
+    family: technical_momentum
+    role_hint: either
+    data_type: float
+    semantic_description: >
+      Oscilador estocastico %K (14,3) en [0,100] en 4h.
+  - name: "stoch_1D_k"
+    horizon: macro
+    family: technical_momentum
+    role_hint: either
+    data_type: float
+    semantic_description: >
+      Oscilador estocastico %K (14,3) en [0,100] en 1D.
+  - name: "stoch_5m_d"
+    horizon: scalping
+    family: technical_momentum
+    role_hint: either
+    data_type: float
+    semantic_description: >
+      Oscilador estocastico %D (media de %K) en [0,100] en 5m.
+  - name: "stoch_15m_d"
+    horizon: intraday
+    family: technical_momentum
+    role_hint: either
+    data_type: float
+    semantic_description: >
+      Oscilador estocastico %D (media de %K) en [0,100] en 15m.
+  - name: "stoch_1h_d"
+    horizon: intraday
+    family: technical_momentum
+    role_hint: either
+    data_type: float
+    semantic_description: >
+      Oscilador estocastico %D (media de %K) en [0,100] en 1h.
+  - name: "stoch_4h_d"
+    horizon: macro_context
+    family: technical_momentum
+    role_hint: either
+    data_type: float
+    semantic_description: >
+      Oscilador estocastico %D (media de %K) en [0,100] en 4h.
+  - name: "stoch_1D_d"
+    horizon: macro
+    family: technical_momentum
+    role_hint: either
+    data_type: float
+    semantic_description: >
+      Oscilador estocastico %D (media de %K) en [0,100] en 1D.
+  - name: "roc_5m"
+    horizon: scalping
+    family: technical_momentum
+    role_hint: either
+    data_type: float
+    semantic_description: >
+      Rate of Change (period 14) como FRACCION en 5m: 0.002 = +0.2%. Momentum de precio.
+  - name: "roc_15m"
+    horizon: intraday
+    family: technical_momentum
+    role_hint: either
+    data_type: float
+    semantic_description: >
+      Rate of Change (period 14) como FRACCION en 15m: 0.002 = +0.2%. Momentum de precio.
+  - name: "roc_1h"
+    horizon: intraday
+    family: technical_momentum
+    role_hint: either
+    data_type: float
+    semantic_description: >
+      Rate of Change (period 14) como FRACCION en 1h: 0.002 = +0.2%. Momentum de precio.
+  - name: "roc_4h"
+    horizon: macro_context
+    family: technical_momentum
+    role_hint: either
+    data_type: float
+    semantic_description: >
+      Rate of Change (period 14) como FRACCION en 4h: 0.002 = +0.2%. Momentum de precio.
+  - name: "roc_1D"
+    horizon: macro
+    family: technical_momentum
+    role_hint: either
+    data_type: float
+    semantic_description: >
+      Rate of Change (period 14) como FRACCION en 1D: 0.002 = +0.2%. Momentum de precio.
+  - name: "macd_5m"
+    horizon: scalping
+    family: technical_momentum
+    role_hint: either
+    data_type: float
+    semantic_description: >
+      Linea MACD (EMA12 - EMA26) en 5m. Solo la linea (sin signal/histograma). >0 momentum alcista, <0 bajista. Los indicadores EMA/Wilder/MACD siembran desde el primer valor: descartar el buffer de convergencia inicial (~3-5x periodo barras) al inicio de la ventana.
+  - name: "macd_15m"
+    horizon: intraday
+    family: technical_momentum
+    role_hint: either
+    data_type: float
+    semantic_description: >
+      Linea MACD (EMA12 - EMA26) en 15m. Solo la linea (sin signal/histograma). >0 momentum alcista, <0 bajista. Los indicadores EMA/Wilder/MACD siembran desde el primer valor: descartar el buffer de convergencia inicial (~3-5x periodo barras) al inicio de la ventana.
+  - name: "macd_1h"
+    horizon: intraday
+    family: technical_momentum
+    role_hint: either
+    data_type: float
+    semantic_description: >
+      Linea MACD (EMA12 - EMA26) en 1h. Solo la linea (sin signal/histograma). >0 momentum alcista, <0 bajista. Los indicadores EMA/Wilder/MACD siembran desde el primer valor: descartar el buffer de convergencia inicial (~3-5x periodo barras) al inicio de la ventana.
+  - name: "macd_4h"
+    horizon: macro_context
+    family: technical_momentum
+    role_hint: either
+    data_type: float
+    semantic_description: >
+      Linea MACD (EMA12 - EMA26) en 4h. Solo la linea (sin signal/histograma). >0 momentum alcista, <0 bajista. Los indicadores EMA/Wilder/MACD siembran desde el primer valor: descartar el buffer de convergencia inicial (~3-5x periodo barras) al inicio de la ventana.
+  - name: "macd_1D"
+    horizon: macro
+    family: technical_momentum
+    role_hint: either
+    data_type: float
+    semantic_description: >
+      Linea MACD (EMA12 - EMA26) en 1D. Solo la linea (sin signal/histograma). >0 momentum alcista, <0 bajista. Los indicadores EMA/Wilder/MACD siembran desde el primer valor: descartar el buffer de convergencia inicial (~3-5x periodo barras) al inicio de la ventana.
+  - name: "ema_5m_20"
+    horizon: scalping
+    family: technical_trend
+    role_hint: either
+    data_type: float
+    semantic_description: >
+      Media movil exponencial de 20 barras en 5m. Tendencia de corto plazo. Los indicadores EMA/Wilder/MACD siembran desde el primer valor: descartar el buffer de convergencia inicial (~3-5x periodo barras) al inicio de la ventana.
+  - name: "ema_15m_20"
+    horizon: intraday
+    family: technical_trend
+    role_hint: either
+    data_type: float
+    semantic_description: >
+      Media movil exponencial de 20 barras en 15m. Tendencia de corto plazo. Los indicadores EMA/Wilder/MACD siembran desde el primer valor: descartar el buffer de convergencia inicial (~3-5x periodo barras) al inicio de la ventana.
+  - name: "ema_1h_20"
+    horizon: intraday
+    family: technical_trend
+    role_hint: either
+    data_type: float
+    semantic_description: >
+      Media movil exponencial de 20 barras en 1h. Tendencia de corto plazo. Los indicadores EMA/Wilder/MACD siembran desde el primer valor: descartar el buffer de convergencia inicial (~3-5x periodo barras) al inicio de la ventana.
+  - name: "ema_4h_20"
+    horizon: macro_context
+    family: technical_trend
+    role_hint: either
+    data_type: float
+    semantic_description: >
+      Media movil exponencial de 20 barras en 4h. Tendencia de corto plazo. Los indicadores EMA/Wilder/MACD siembran desde el primer valor: descartar el buffer de convergencia inicial (~3-5x periodo barras) al inicio de la ventana.
+  - name: "ema_1D_20"
+    horizon: macro
+    family: technical_trend
+    role_hint: either
+    data_type: float
+    semantic_description: >
+      Media movil exponencial de 20 barras en 1D. Tendencia de corto plazo. Los indicadores EMA/Wilder/MACD siembran desde el primer valor: descartar el buffer de convergencia inicial (~3-5x periodo barras) al inicio de la ventana.
+  - name: "ema_5m_50"
+    horizon: scalping
+    family: technical_trend
+    role_hint: either
+    data_type: float
+    semantic_description: >
+      Media movil exponencial de 50 barras en 5m. Tendencia de medio plazo. Los indicadores EMA/Wilder/MACD siembran desde el primer valor: descartar el buffer de convergencia inicial (~3-5x periodo barras) al inicio de la ventana.
+  - name: "ema_15m_50"
+    horizon: intraday
+    family: technical_trend
+    role_hint: either
+    data_type: float
+    semantic_description: >
+      Media movil exponencial de 50 barras en 15m. Tendencia de medio plazo. Los indicadores EMA/Wilder/MACD siembran desde el primer valor: descartar el buffer de convergencia inicial (~3-5x periodo barras) al inicio de la ventana.
+  - name: "ema_1h_50"
+    horizon: intraday
+    family: technical_trend
+    role_hint: either
+    data_type: float
+    semantic_description: >
+      Media movil exponencial de 50 barras en 1h. Tendencia de medio plazo. Los indicadores EMA/Wilder/MACD siembran desde el primer valor: descartar el buffer de convergencia inicial (~3-5x periodo barras) al inicio de la ventana.
+  - name: "ema_4h_50"
+    horizon: macro_context
+    family: technical_trend
+    role_hint: either
+    data_type: float
+    semantic_description: >
+      Media movil exponencial de 50 barras en 4h. Tendencia de medio plazo. Los indicadores EMA/Wilder/MACD siembran desde el primer valor: descartar el buffer de convergencia inicial (~3-5x periodo barras) al inicio de la ventana.
+  - name: "ema_1D_50"
+    horizon: macro
+    family: technical_trend
+    role_hint: either
+    data_type: float
+    semantic_description: >
+      Media movil exponencial de 50 barras en 1D. Tendencia de largo plazo. WARMUP LARGO: requiere >=~50 dias de ventana para inicializar/converger (50 barras 1D); usar solo en Replay Nautilus sobre ventanas de varios meses. Los indicadores EMA/Wilder/MACD siembran desde el primer valor: descartar el buffer de convergencia inicial (~3-5x periodo barras).
+  - name: "ema_5m_200"
+    horizon: scalping
+    family: technical_trend
+    role_hint: either
+    data_type: float
+    semantic_description: >
+      Media movil exponencial de 200 barras en 5m. Tendencia de largo plazo. Los indicadores EMA/Wilder/MACD siembran desde el primer valor: descartar el buffer de convergencia inicial (~3-5x periodo barras) al inicio de la ventana.
+  - name: "ema_15m_200"
+    horizon: intraday
+    family: technical_trend
+    role_hint: either
+    data_type: float
+    semantic_description: >
+      Media movil exponencial de 200 barras en 15m. Tendencia de largo plazo. Los indicadores EMA/Wilder/MACD siembran desde el primer valor: descartar el buffer de convergencia inicial (~3-5x periodo barras) al inicio de la ventana.
+  - name: "ema_1h_200"
+    horizon: intraday
+    family: technical_trend
+    role_hint: either
+    data_type: float
+    semantic_description: >
+      Media movil exponencial de 200 barras en 1h. Tendencia de largo plazo. Los indicadores EMA/Wilder/MACD siembran desde el primer valor: descartar el buffer de convergencia inicial (~3-5x periodo barras) al inicio de la ventana.
+  - name: "ema_4h_200"
+    horizon: macro
+    family: technical_trend
+    role_hint: either
+    data_type: float
+    semantic_description: >
+      Media movil exponencial de 200 barras en 4h. Tendencia de largo plazo. WARMUP LARGO: requiere >=~33 dias de ventana para inicializar/converger (200 barras 4h); usar solo en Replay Nautilus sobre ventanas de varios meses. Los indicadores EMA/Wilder/MACD siembran desde el primer valor: descartar el buffer de convergencia inicial (~3-5x periodo barras).
+  - name: "sma_5m_50"
+    horizon: scalping
+    family: technical_trend
+    role_hint: either
+    data_type: float
+    semantic_description: >
+      Media movil simple de 50 barras en 5m. Tendencia de medio plazo. Los indicadores EMA/Wilder/MACD siembran desde el primer valor: descartar el buffer de convergencia inicial (~3-5x periodo barras) al inicio de la ventana.
+  - name: "sma_15m_50"
+    horizon: intraday
+    family: technical_trend
+    role_hint: either
+    data_type: float
+    semantic_description: >
+      Media movil simple de 50 barras en 15m. Tendencia de medio plazo. Los indicadores EMA/Wilder/MACD siembran desde el primer valor: descartar el buffer de convergencia inicial (~3-5x periodo barras) al inicio de la ventana.
+  - name: "sma_1h_50"
+    horizon: intraday
+    family: technical_trend
+    role_hint: either
+    data_type: float
+    semantic_description: >
+      Media movil simple de 50 barras en 1h. Tendencia de medio plazo. Los indicadores EMA/Wilder/MACD siembran desde el primer valor: descartar el buffer de convergencia inicial (~3-5x periodo barras) al inicio de la ventana.
+  - name: "sma_4h_50"
+    horizon: macro_context
+    family: technical_trend
+    role_hint: either
+    data_type: float
+    semantic_description: >
+      Media movil simple de 50 barras en 4h. Tendencia de medio plazo. Los indicadores EMA/Wilder/MACD siembran desde el primer valor: descartar el buffer de convergencia inicial (~3-5x periodo barras) al inicio de la ventana.
+  - name: "sma_1D_50"
+    horizon: macro
+    family: technical_trend
+    role_hint: either
+    data_type: float
+    semantic_description: >
+      Media movil simple de 50 barras en 1D. Tendencia de largo plazo. WARMUP LARGO: requiere >=~50 dias de ventana para inicializar (50 barras 1D); usar solo en Replay Nautilus sobre ventanas de varios meses.
+  - name: "wma_5m_20"
+    horizon: scalping
+    family: technical_trend
+    role_hint: either
+    data_type: float
+    semantic_description: >
+      Media movil ponderada lineal (pesos 1..20, la barra mas nueva pesa mas) de 20 barras en 5m. Reacciona mas rapido que la SMA.
+  - name: "wma_15m_20"
+    horizon: intraday
+    family: technical_trend
+    role_hint: either
+    data_type: float
+    semantic_description: >
+      Media movil ponderada lineal (pesos 1..20, la barra mas nueva pesa mas) de 20 barras en 15m. Reacciona mas rapido que la SMA.
+  - name: "wma_1h_20"
+    horizon: intraday
+    family: technical_trend
+    role_hint: either
+    data_type: float
+    semantic_description: >
+      Media movil ponderada lineal (pesos 1..20, la barra mas nueva pesa mas) de 20 barras en 1h. Reacciona mas rapido que la SMA.
+  - name: "wma_4h_20"
+    horizon: macro_context
+    family: technical_trend
+    role_hint: either
+    data_type: float
+    semantic_description: >
+      Media movil ponderada lineal (pesos 1..20, la barra mas nueva pesa mas) de 20 barras en 4h. Reacciona mas rapido que la SMA.
+  - name: "wma_1D_20"
+    horizon: macro
+    family: technical_trend
+    role_hint: either
+    data_type: float
+    semantic_description: >
+      Media movil ponderada lineal (pesos 1..20, la barra mas nueva pesa mas) de 20 barras en 1D. Reacciona mas rapido que la SMA.
+  - name: "dmi_plus_5m"
+    horizon: scalping
+    family: technical_trend
+    role_hint: either
+    data_type: float
+    semantic_description: >
+      DI+ canonico en [0,100] (100*Wilder(+DM)/ATR) en 5m. Fuerza direccional alcista; DI+ > DI- = presion compradora.
+  - name: "dmi_plus_15m"
+    horizon: intraday
+    family: technical_trend
+    role_hint: either
+    data_type: float
+    semantic_description: >
+      DI+ canonico en [0,100] (100*Wilder(+DM)/ATR) en 15m. Fuerza direccional alcista; DI+ > DI- = presion compradora.
+  - name: "dmi_plus_1h"
+    horizon: intraday
+    family: technical_trend
+    role_hint: either
+    data_type: float
+    semantic_description: >
+      DI+ canonico en [0,100] (100*Wilder(+DM)/ATR) en 1h. Fuerza direccional alcista; DI+ > DI- = presion compradora.
+  - name: "dmi_plus_4h"
+    horizon: macro_context
+    family: technical_trend
+    role_hint: either
+    data_type: float
+    semantic_description: >
+      DI+ canonico en [0,100] (100*Wilder(+DM)/ATR) en 4h. Fuerza direccional alcista; DI+ > DI- = presion compradora.
+  - name: "dmi_plus_1D"
+    horizon: macro
+    family: technical_trend
+    role_hint: either
+    data_type: float
+    semantic_description: >
+      DI+ canonico en [0,100] (100*Wilder(+DM)/ATR) en 1D. Fuerza direccional alcista; DI+ > DI- = presion compradora.
+  - name: "dmi_minus_5m"
+    horizon: scalping
+    family: technical_trend
+    role_hint: either
+    data_type: float
+    semantic_description: >
+      DI- canonico en [0,100] (100*Wilder(-DM)/ATR) en 5m. Fuerza direccional bajista; DI- > DI+ = presion vendedora.
+  - name: "dmi_minus_15m"
+    horizon: intraday
+    family: technical_trend
+    role_hint: either
+    data_type: float
+    semantic_description: >
+      DI- canonico en [0,100] (100*Wilder(-DM)/ATR) en 15m. Fuerza direccional bajista; DI- > DI+ = presion vendedora.
+  - name: "dmi_minus_1h"
+    horizon: intraday
+    family: technical_trend
+    role_hint: either
+    data_type: float
+    semantic_description: >
+      DI- canonico en [0,100] (100*Wilder(-DM)/ATR) en 1h. Fuerza direccional bajista; DI- > DI+ = presion vendedora.
+  - name: "dmi_minus_4h"
+    horizon: macro_context
+    family: technical_trend
+    role_hint: either
+    data_type: float
+    semantic_description: >
+      DI- canonico en [0,100] (100*Wilder(-DM)/ATR) en 4h. Fuerza direccional bajista; DI- > DI+ = presion vendedora.
+  - name: "dmi_minus_1D"
+    horizon: macro
+    family: technical_trend
+    role_hint: either
+    data_type: float
+    semantic_description: >
+      DI- canonico en [0,100] (100*Wilder(-DM)/ATR) en 1D. Fuerza direccional bajista; DI- > DI+ = presion vendedora.

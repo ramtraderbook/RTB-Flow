@@ -901,6 +901,33 @@ def test_strategy_with_liq_and_dom_only_validated():
     assert plan.actor_trust_tiers == {"DepthSnapshotActor": "SCREENING"}
 
 
+def test_roc_ref_routes_to_technical_actor():
+    """B.1 — a roc_* ref NOT labeled module='technical' must still route to
+    TechnicalIndicatorsActor via the prefix (roc_ was missing from
+    _TECHNICAL_PREFIXES → returned an empty actor set → blocked/unscheduled)."""
+    actors = _actors_for_ref(IndicatorRef("orderflow", "roc", "5m"))
+    assert actors == {"TechnicalIndicatorsActor"}, (
+        f"roc_5m must route to TechnicalIndicatorsActor by prefix, got {actors}"
+    )
+
+
+def test_every_technical_family_prefix_is_covered_by_technical_prefixes():
+    """B.1 guard — every family prefix published by TechnicalIndicatorsActor
+    must be recognized by _TECHNICAL_PREFIXES, so a non-'technical'-module ref
+    can never silently fail to route (regression guard for the roc_ desync)."""
+    from backend_nautilus.backtest.actor_planner import _TECHNICAL_PREFIXES
+    from backend_nautilus.indicators.technical.technical_actor import (
+        TechnicalIndicatorsActor,
+    )
+
+    for key in TechnicalIndicatorsActor.expected_keys("5m"):
+        assert any(key.startswith(p) for p in _TECHNICAL_PREFIXES), (
+            f"published technical key '{key}' matches no prefix in "
+            f"_TECHNICAL_PREFIXES {_TECHNICAL_PREFIXES} — it would fail to route "
+            f"unless a strategy explicitly labels module='technical'."
+        )
+
+
 def test_liq_short_volume_1h_maps_to_liquidation_actor():
     """liq_short_volume with 1h timeframe correctly maps to LiquidationActor."""
     actors = _actors_for_ref(IndicatorRef("orderflow", "liq_short_volume", "1h"))

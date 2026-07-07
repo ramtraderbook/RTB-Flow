@@ -61,6 +61,12 @@ VALID_FAMILIES: frozenset[str] = frozenset(
         "depth_liquidity",
         "depth_manipulation",
         "market_structure",
+        # Módulo 3.3 technical indicators (TechnicalIndicatorsActor). Split by
+        # indicator type so the combinator treats them as diverse convergence
+        # families instead of colliding with orderflow's market_structure.
+        "technical_momentum",
+        "technical_volatility",
+        "technical_trend",
     }
 )
 

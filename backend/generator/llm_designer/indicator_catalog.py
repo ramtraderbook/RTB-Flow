@@ -75,6 +75,11 @@ _MODULE_MODES: dict[str, list[str]] = {
     "general": ["fast", "precise", "full"],
     "orderflow": ["fast", "precise", "full"],
     "depth": ["full"],
+    # Módulo 3.3 (TechnicalIndicatorsActor) es Nautilus-only (bridge). Sus
+    # claves se ofrecen con la misma amplitud de modos que general/orderflow —
+    # la disponibilidad real la gatea use_nautilus (el motor Legacy nunca las
+    # computa; ver _merge_nautilus_only_bridge_entries), no el backtest_mode.
+    "technical": ["fast", "precise", "full"],
 }
 
 # ─── Bridge: indicadores Nautilus-only (change: nautilus-vpin-indicator, PR3) ─
@@ -105,6 +110,125 @@ _NAUTILUS_ONLY_BRIDGE_NAMES: dict[str, str] = {
     "trade_velocity_rate": "orderflow",
     "trade_velocity_z": "orderflow",
     "trade_velocity_bucket_count": "orderflow",
+    # change: module-33-technical-audit-hardening (finding #10) — Módulo 3.3
+    # TechnicalIndicatorsActor. 114 claves Nautilus-only (23 keys x 5 TFs, menos
+    # ema_1D_200 que nunca inicializa en ventanas realistas — finding #7).
+    # DEBEN mantenerse en sync con la sección `technical:` de semantic_catalog.yaml
+    # (misma fuente de verdad). Generadas programáticamente para evitar typos.
+    "atr_5m": "technical",
+    "atr_15m": "technical",
+    "atr_1h": "technical",
+    "atr_4h": "technical",
+    "atr_1D": "technical",
+    "bb_5m_upper": "technical",
+    "bb_15m_upper": "technical",
+    "bb_1h_upper": "technical",
+    "bb_4h_upper": "technical",
+    "bb_1D_upper": "technical",
+    "bb_5m_middle": "technical",
+    "bb_15m_middle": "technical",
+    "bb_1h_middle": "technical",
+    "bb_4h_middle": "technical",
+    "bb_1D_middle": "technical",
+    "bb_5m_lower": "technical",
+    "bb_15m_lower": "technical",
+    "bb_1h_lower": "technical",
+    "bb_4h_lower": "technical",
+    "bb_1D_lower": "technical",
+    "bb_5m_width": "technical",
+    "bb_15m_width": "technical",
+    "bb_1h_width": "technical",
+    "bb_4h_width": "technical",
+    "bb_1D_width": "technical",
+    "donchian_5m_upper": "technical",
+    "donchian_15m_upper": "technical",
+    "donchian_1h_upper": "technical",
+    "donchian_4h_upper": "technical",
+    "donchian_1D_upper": "technical",
+    "donchian_5m_middle": "technical",
+    "donchian_15m_middle": "technical",
+    "donchian_1h_middle": "technical",
+    "donchian_4h_middle": "technical",
+    "donchian_1D_middle": "technical",
+    "donchian_5m_lower": "technical",
+    "donchian_15m_lower": "technical",
+    "donchian_1h_lower": "technical",
+    "donchian_4h_lower": "technical",
+    "donchian_1D_lower": "technical",
+    "keltner_5m_upper": "technical",
+    "keltner_15m_upper": "technical",
+    "keltner_1h_upper": "technical",
+    "keltner_4h_upper": "technical",
+    "keltner_1D_upper": "technical",
+    "keltner_5m_middle": "technical",
+    "keltner_15m_middle": "technical",
+    "keltner_1h_middle": "technical",
+    "keltner_4h_middle": "technical",
+    "keltner_1D_middle": "technical",
+    "keltner_5m_lower": "technical",
+    "keltner_15m_lower": "technical",
+    "keltner_1h_lower": "technical",
+    "keltner_4h_lower": "technical",
+    "keltner_1D_lower": "technical",
+    "rsi_5m": "technical",
+    "rsi_15m": "technical",
+    "rsi_1h": "technical",
+    "rsi_4h": "technical",
+    "rsi_1D": "technical",
+    "stoch_5m_k": "technical",
+    "stoch_15m_k": "technical",
+    "stoch_1h_k": "technical",
+    "stoch_4h_k": "technical",
+    "stoch_1D_k": "technical",
+    "stoch_5m_d": "technical",
+    "stoch_15m_d": "technical",
+    "stoch_1h_d": "technical",
+    "stoch_4h_d": "technical",
+    "stoch_1D_d": "technical",
+    "roc_5m": "technical",
+    "roc_15m": "technical",
+    "roc_1h": "technical",
+    "roc_4h": "technical",
+    "roc_1D": "technical",
+    "macd_5m": "technical",
+    "macd_15m": "technical",
+    "macd_1h": "technical",
+    "macd_4h": "technical",
+    "macd_1D": "technical",
+    "ema_5m_20": "technical",
+    "ema_15m_20": "technical",
+    "ema_1h_20": "technical",
+    "ema_4h_20": "technical",
+    "ema_1D_20": "technical",
+    "ema_5m_50": "technical",
+    "ema_15m_50": "technical",
+    "ema_1h_50": "technical",
+    "ema_4h_50": "technical",
+    "ema_1D_50": "technical",
+    "ema_5m_200": "technical",
+    "ema_15m_200": "technical",
+    "ema_1h_200": "technical",
+    "ema_4h_200": "technical",
+    "sma_5m_50": "technical",
+    "sma_15m_50": "technical",
+    "sma_1h_50": "technical",
+    "sma_4h_50": "technical",
+    "sma_1D_50": "technical",
+    "wma_5m_20": "technical",
+    "wma_15m_20": "technical",
+    "wma_1h_20": "technical",
+    "wma_4h_20": "technical",
+    "wma_1D_20": "technical",
+    "dmi_plus_5m": "technical",
+    "dmi_plus_15m": "technical",
+    "dmi_plus_1h": "technical",
+    "dmi_plus_4h": "technical",
+    "dmi_plus_1D": "technical",
+    "dmi_minus_5m": "technical",
+    "dmi_minus_15m": "technical",
+    "dmi_minus_1h": "technical",
+    "dmi_minus_4h": "technical",
+    "dmi_minus_1D": "technical",
 }
 
 
@@ -304,12 +428,23 @@ def build_allowed_catalog_from_registry(
 
         module = registry.get_module(mod_name)
         if module is None:
-            logger.error(
-                "build_allowed_catalog_from_registry: módulo '%s' NO está registrado en el "
-                "IndicatorRegistry. Las estrategias que usen indicadores de este módulo "
-                "serán rechazadas en validación. Registra el módulo antes de construir el catálogo.",
-                mod_name,
-            )
+            # A Nautilus-only module (e.g. "technical", Módulo 3.3) has no legacy
+            # IndicatorRegistry module by design — its keys are recovered from the
+            # bridge (_NAUTILUS_ONLY_BRIDGE_NAMES) after this loop, so this is
+            # expected, not an error. Only warn for a genuinely-unregistered module.
+            if mod_name in {m for m in _NAUTILUS_ONLY_BRIDGE_NAMES.values()}:
+                logger.debug(
+                    "build_allowed_catalog_from_registry: módulo Nautilus-only '%s' no está en "
+                    "el IndicatorRegistry legacy; sus keys se recuperan del bridge.",
+                    mod_name,
+                )
+            else:
+                logger.error(
+                    "build_allowed_catalog_from_registry: módulo '%s' NO está registrado en el "
+                    "IndicatorRegistry. Las estrategias que usen indicadores de este módulo "
+                    "serán rechazadas en validación. Registra el módulo antes de construir el catálogo.",
+                    mod_name,
+                )
             continue
 
         # Warm-up: simular cierre de período para orderflow (publica indicadores ricos)
