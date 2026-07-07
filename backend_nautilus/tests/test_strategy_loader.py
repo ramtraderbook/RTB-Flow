@@ -111,11 +111,10 @@ def test_strategy_load_order_is_deterministic(temp_strategies_dir, monkeypatch):
     assert order_first == order_second == ["alpha", "beta", "gamma"]
 
 
-def test_duplicate_strategy_name_logs_warning(monkeypatch, caplog):
-    """Two YAML files declaring the same `name:` must not silently overwrite —
-    a warning must be logged before the second one replaces the first."""
-    import logging
-
+def test_duplicate_strategy_name_raises():
+    """Two YAML files declaring the same `name:` are an ambiguous config — the
+    loader must FAIL CLOSED (raise) rather than silently pick one. A trading
+    system must not start when it can't tell which strategy is which."""
     with tempfile.TemporaryDirectory() as tmpdir:
         (Path(tmpdir) / "a_first.yaml").write_text(
             _MINIMAL_YAML.format(name="dup")
@@ -124,19 +123,10 @@ def test_duplicate_strategy_name_logs_warning(monkeypatch, caplog):
             _MINIMAL_YAML.format(name="dup")
         )
 
-        # get_logger() sets propagate=False, so caplog's root-logger handler
-        # never sees these records unless we attach it directly.
-        target_logger = logging.getLogger("signals.strategy_loader")
-        target_logger.addHandler(caplog.handler)
-        try:
-            with caplog.at_level(logging.WARNING, logger="signals.strategy_loader"):
-                strategies = load_strategies(tmpdir)
-        finally:
-            target_logger.removeHandler(caplog.handler)
+        with pytest.raises(ValueError) as excinfo:
+            load_strategies(tmpdir)
 
-        assert len(strategies) == 1
-        assert "dup" in strategies
-        assert any(
-            "dup" in record.getMessage() and "duplicad" in record.getMessage().lower()
-            for record in caplog.records
-        )
+        msg = str(excinfo.value)
+        # Names both conflicting files and the duplicated strategy name.
+        assert "dup" in msg
+        assert "a_first.yaml" in msg and "b_second.yaml" in msg
