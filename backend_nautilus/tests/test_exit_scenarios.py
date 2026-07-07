@@ -116,6 +116,86 @@ def _make_context(market_mode: str = "RANGE") -> ContextState:
 # Tests
 # ---------------------------------------------------------------------------
 
+def _make_exit_manager_depth_fresh(registry: RegistryAdapter, now_ms: float) -> ExitManager:
+    """ExitManager with a FreshnessTracker where 'depth' is provably fresh —
+    models the (future) depth-live-wired path where a depth-based exit is
+    allowed to fire."""
+    from backend_nautilus.signals.freshness import FreshnessTracker
+
+    ft = FreshnessTracker()
+    ft.touch("aggTrade", now_ms)
+    ft.touch("depth", now_ms)
+    bridge = RegistryBridge(registry, mode="precise")
+    return ExitManager(registry=bridge, freshness_tracker=ft)
+
+
+class TestExitOnExhaustion:
+    """Judgment Day Ronda 2 — LOCKS the INTENTIONAL PR3-3.2 gate on the
+    depth-based tape-exhaustion exit (`exit_manager.py` step 7).
+
+    A depth exit only fires when depth is *provably fresh* (`_ft is not None
+    and is_fresh('depth')`). In backtest `_ft is None` → depth UNAVAILABLE →
+    exhaustion is SKIPPED (do not book profits from a depth exit that would not
+    reproduce in live). The audit's initial "un-invert the gate" idea was a
+    misread: it broke test_paper_unattended_ac.TestExitManagerStaleDepth, which
+    encodes this behavior as intended. Kept as-is; documented in the source."""
+
+    def test_exit_on_exhaustion_skipped_in_backtest_no_freshness(self):
+        """freshness_tracker=None (backtest) → depth unavailable → no exhaustion
+        exit even with a live exhaustion_signal published."""
+        registry = RegistryAdapter()
+        registry.set("exhaustion_signal", "ABOVE")
+
+        em = _make_exit_manager(registry)  # freshness_tracker=None (backtest)
+        ctx = _make_context()
+        pos = _make_open_position("LONG", 96_000.0, 95_000.0, 99_000.0)
+        pos.exit_config.exit_on_exhaustion = True
+
+        current_price = 97_000.0
+        pos.update_extremes(current_price)
+        exit_sig = em.check_exit(pos, current_price, ctx, now_ms=2_000_000.0)
+
+        assert exit_sig is None, (
+            "exit_on_exhaustion must NOT fire in backtest (depth unavailable, PR3-3.2)"
+        )
+
+    def test_exit_on_exhaustion_fires_when_depth_fresh(self):
+        """When depth is provably fresh (tracker present + touch('depth')), the
+        exit fires — proves the gate opens once depth-live freshness is wired."""
+        now_ms = 2_000_000.0
+        registry = RegistryAdapter()
+        registry.set("exhaustion_signal", "ABOVE")
+
+        em = _make_exit_manager_depth_fresh(registry, now_ms)
+        ctx = _make_context()
+        pos = _make_open_position("LONG", 96_000.0, 95_000.0, 99_000.0)
+        pos.exit_config.exit_on_exhaustion = True
+
+        current_price = 97_000.0
+        pos.update_extremes(current_price)
+        exit_sig = em.check_exit(pos, current_price, ctx, now_ms=now_ms)
+
+        assert exit_sig is not None and exit_sig.reason == "tape_exhaustion"
+
+    def test_exit_on_exhaustion_skips_when_no_signal(self):
+        """Depth fresh but no exhaustion signal → no exit (isolates the
+        no-signal reason from the depth gate)."""
+        now_ms = 2_000_000.0
+        registry = RegistryAdapter()
+        registry.set("exhaustion_signal", "NONE")
+
+        em = _make_exit_manager_depth_fresh(registry, now_ms)
+        ctx = _make_context()
+        pos = _make_open_position("LONG", 96_000.0, 95_000.0, 99_000.0)
+        pos.exit_config.exit_on_exhaustion = True
+
+        current_price = 97_000.0
+        pos.update_extremes(current_price)
+        exit_sig = em.check_exit(pos, current_price, ctx, now_ms=now_ms)
+
+        assert exit_sig is None
+
+
 class TestSLHit:
     """test_sl_hit: LONG position, SL at 95000, seg_low = 94900 → full close."""
 

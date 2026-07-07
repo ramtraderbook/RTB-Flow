@@ -82,3 +82,51 @@ def test_empty_directory():
 def test_nonexistent_directory():
     strategies = load_strategies("/nonexistent/path/xyz")
     assert len(strategies) == 0
+
+
+def test_strategy_load_order_is_deterministic(temp_strategies_dir, monkeypatch):
+    """os.listdir() order is not guaranteed cross-platform. load_strategies must
+    always iterate sorted(os.listdir(...)) so the resulting dict (and thus its
+    iteration order, relied on for "first match wins" evaluation) is identical
+    regardless of the underlying filesystem's listdir order."""
+    import os
+
+    real_listdir = os.listdir
+    original_order = real_listdir(temp_strategies_dir)
+
+    strategies_first = load_strategies(temp_strategies_dir)
+    order_first = list(strategies_first.keys())
+
+    reversed_order = list(reversed(original_order))
+
+    def fake_listdir(path):
+        if path == temp_strategies_dir:
+            return reversed_order
+        return real_listdir(path)
+
+    monkeypatch.setattr(os, "listdir", fake_listdir)
+    strategies_second = load_strategies(temp_strategies_dir)
+    order_second = list(strategies_second.keys())
+
+    assert order_first == order_second == ["alpha", "beta", "gamma"]
+
+
+def test_duplicate_strategy_name_raises():
+    """Two YAML files declaring the same `name:` are an ambiguous config — the
+    loader must FAIL CLOSED (raise) rather than silently pick one. A trading
+    system must not start when it can't tell which strategy is which."""
+    with tempfile.TemporaryDirectory() as tmpdir:
+        (Path(tmpdir) / "a_first.yaml").write_text(
+            _MINIMAL_YAML.format(name="dup")
+        )
+        (Path(tmpdir) / "b_second.yaml").write_text(
+            _MINIMAL_YAML.format(name="dup")
+        )
+
+        with pytest.raises(ValueError) as excinfo:
+            load_strategies(tmpdir)
+
+        msg = str(excinfo.value)
+        # Names both conflicting files and the duplicated strategy name.
+        assert "dup" in msg
+        assert "a_first.yaml" in msg and "b_second.yaml" in msg

@@ -397,11 +397,20 @@ class ExitManager:
                 )
 
         # ── 7. TAPE EXHAUSTION — solo si estamos en profit y depth es fresco ───
-        # FIDELITY: depth module (3.2) is not ported to Nautilus. Both backtest
-        # (freshness_tracker=None) and live (tracker present but depth never
-        # touched) must skip tape exhaustion identically. When _ft is None,
-        # depth is treated as absent/stale — matching the live path where depth
-        # was never touched (is_fresh returns False for never-touched sources).
+        # FIDELITY (PR3-3.2, INTENTIONAL — do NOT "un-invert" this gate): the
+        # tape-exhaustion exit depends on M3.2 depth, which is SCREENING-only
+        # and NOT fidelity-validated for paper/real. So a depth-based exit only
+        # fires when depth is *provably fresh*: `_ft is not None AND is_fresh`.
+        #   • backtest → `_ft is None` → depth treated as UNAVAILABLE → skip
+        #     (asserted by test_paper_unattended_ac.TestExitManagerStaleDepth::
+        #     test_freshness_tracker_none_treated_as_depth_unavailable). Not
+        #     firing a depth exit in backtest is the conservative, fidelity-safe
+        #     choice — a backtest must not book profits from a depth exit that
+        #     would not reliably reproduce in live.
+        #   • live → tracker present but "depth" is never touch()ed yet (pending
+        #     P1.3 depth-live plumbing) → is_fresh() False → also skipped.
+        # Consequence: `exit_on_exhaustion: true` is a no-op until depth-live
+        # freshness is wired (P1.3). This is by design, not a bug.
         if config.exit_on_exhaustion:
             _depth_fresh_ex = _ft is not None and _ft.is_fresh("depth", now_ms)
             if not _depth_fresh_ex:

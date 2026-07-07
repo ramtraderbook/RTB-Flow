@@ -31,12 +31,19 @@ def load_strategies(
     (sin extensión) coincida exactamente con strategy_name.
     """
     strategies: Dict[str, Strategy] = {}
+    # name → filename de la primera estrategia cargada con ese nombre, para
+    # detectar colisiones de `name` entre archivos distintos.
+    name_to_file: Dict[str, str] = {}
+    duplicates: list[tuple[str, str, str]] = []  # (name, primer_archivo, archivo_dup)
 
     if not os.path.isdir(strategies_dir):
         logger.warning("Directorio de estrategias no encontrado: %s", strategies_dir)
         return strategies
 
-    for filename in os.listdir(strategies_dir):
+    # sorted(): os.listdir() no garantiza orden (varía cross-platform / filesystem).
+    # Si dos estrategias disparan en la misma barra, el orden de carga determina
+    # cuál "gana" (break aguas arriba) — debe ser determinístico bit-exact.
+    for filename in sorted(os.listdir(strategies_dir)):
         if not filename.endswith(".yaml") and not filename.endswith(".yml"):
             continue
         filepath = os.path.join(strategies_dir, filename)
@@ -49,10 +56,30 @@ def load_strategies(
         try:
             strategy = _load_from_file(filepath)
             if strategy:
+                if strategy.name in name_to_file:
+                    # Colisión de nombre entre dos archivos: config ambigua.
+                    # Se registra y NO se sobrescribe; la carga aborta fail-closed
+                    # tras el loop (ver abajo). En un sistema con capital real no
+                    # se arranca con una elección silenciosa entre dos estrategias.
+                    duplicates.append(
+                        (strategy.name, name_to_file[strategy.name], filename)
+                    )
+                    continue
+                name_to_file[strategy.name] = filename
                 strategies[strategy.name] = strategy
                 logger.info("Estrategia cargada: %s", strategy.name)
         except Exception as exc:
             logger.error("Error al cargar estrategia %s: %s", filename, exc)
+
+    if duplicates:
+        detail = "; ".join(
+            f"'{name}' ({first} vs {dup})" for name, first, dup in duplicates
+        )
+        raise ValueError(
+            "Nombres de estrategia duplicados (config ambigua — fail-closed, no se "
+            f"carga ninguna estrategia): {detail}. Renombrá o eliminá los archivos "
+            "en conflicto."
+        )
 
     return strategies
 

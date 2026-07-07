@@ -254,7 +254,14 @@ class TriggerEvaluator:
                 )
             return False
 
-        # freshness_tracker is None → skip per-condition staleness entirely.
+        # NOTA (Nivel-2 staleness): a diferencia del motor legacy en retiro
+        # (backend/signals/trigger_evaluator.py:267-279), el carril Nautilus NO
+        # tiene chequeo de staleness por-condición para fuentes REST-polled no
+        # críticas (open_interest/top_traders/ob_depth). No es que se "saltee
+        # cuando freshness_tracker es None": simplemente NO existe en ningún modo
+        # (ni backtest ni live) — nunca se portó. Es deuda pendiente hasta que
+        # esas fuentes se cableen a `touch()` en live; portarlo hoy, sin ese
+        # wiring, dejaría esas condiciones en HOLD permanente en live.
 
         # Separar dot-notation: "oi_divergence.signal" → base="oi_divergence", subfield="signal"
         base_name = condition.indicator
@@ -272,7 +279,12 @@ class TriggerEvaluator:
             return False
 
         # Extraer subfield si el valor es un dict
-        if subfield and isinstance(value, dict):
+        if subfield:
+            if not isinstance(value, dict):
+                # No se puede extraer un subfield de un escalar → la condición
+                # dot-notation no puede evaluarse como cumplida (evita falso
+                # positivo por fallthrough comparando el escalar crudo).
+                return False
             value = value.get(subfield)
             if value is None:
                 return False
