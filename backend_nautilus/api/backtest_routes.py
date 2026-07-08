@@ -446,9 +446,14 @@ def _validate_yaml_content_static(yaml_content: str) -> dict:
         # `"sizing_mode" in e` would demote a real name/module error whose text
         # happens to contain that token (e.g. name "../../sizing_mode" bypassing
         # the name-safe guard). Only the absence-of-key requirement is demoted.
+        # Match the FULL message ("...: requerido"), not just the "position_size.
+        # sizing_mode" prefix — so a future value-level check like
+        # "position_size.sizing_mode inválido: '<user value>'" is NEVER demoted.
+        # Only the absence-of-key requirement is reconciled with the loader default.
+        _SIZING_MODE_REQUIRED = "position_size.sizing_mode: requerido"
         kept, demoted = [], []
         for e in legacy_errors:
-            (demoted if e.startswith("position_size.sizing_mode") else kept).append(e)
+            (demoted if e.startswith(_SIZING_MODE_REQUIRED) else kept).append(e)
         legacy_errors = kept
         for e in demoted:
             warnings.append(f"{e} (aviso: el motor canónico usa 'convergence' por defecto)")
