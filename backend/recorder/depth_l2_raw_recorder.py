@@ -70,6 +70,16 @@ class DepthL2RawRecorder:
     NO se inicia automáticamente con el backend.
     Requiere llamada explícita a start() (via API o CLI, ver Task 3).
 
+    `checkpoint_interval_s` default = 5.0: el checkpoint es solo una SEMILLA para
+    que el reconstructor no replaye el día entero — no aporta señal. Los diffs
+    @depth@100ms llevan el order flow y NO dependen de esta cadencia: el book se
+    reconstruye a 100ms tenga el checkpoint 1s o 5s. Bajar la cadencia recorta el
+    piso de disco (el checkpoint domina el footprint) sin perder fidelidad; el
+    único costo es que la ventana de libro no-confiable tras un gap de secuencia
+    crece a ≤ checkpoint_interval_s (≪ CHECKPOINT_LOOKBACK_MS del reconstructor).
+    Override por env de proceso: DEPTH_L2_RAW_CHECKPOINT_INTERVAL_S (ver
+    backend/api/routes.py; NO se lee del .env). Detalle en docs/DEPTH_AND_SUPERVISOR.md.
+
     Uso:
         recorder = DepthL2RawRecorder()
         # Desde API/CLI: await recorder.start() / await recorder.stop()
@@ -87,7 +97,7 @@ class DepthL2RawRecorder:
         self,
         data_dir: str = "data",
         symbol: str = "btcusdt",
-        checkpoint_interval_s: float = 1.0,
+        checkpoint_interval_s: float = 5.0,  # semilla, no señal — ver docstring
         retention_days: int = 7,
         level_cap: int = 0,
         buffer_size: int = 2000,

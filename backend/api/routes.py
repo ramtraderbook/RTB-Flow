@@ -1450,7 +1450,7 @@ def _depth_l2_raw_recorder_config_from_env() -> dict:
 
     Permite tunear el recorder en el VPS sin tocar código. Si la env var no
     está seteada, no parsea, o está fuera de rango, se usa el default de
-    ``DepthL2RawRecorder`` (retention_days=7, checkpoint_interval_s=1.0,
+    ``DepthL2RawRecorder`` (retention_days=7, checkpoint_interval_s=5.0,
     level_cap=0) — sin cambio de comportamiento out-of-the-box.
 
     Bounds (además de parseable):

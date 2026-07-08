@@ -67,7 +67,7 @@ python scripts/depth_recorder_cli.py clean --before 2025-03-15  # Elimina archiv
   (`U`/`u`/`pu`, no sintetizados):
   - `diff/YYYY-MM-DD.parquet` — un row por mensaje `@depth@100ms` APLICADO
   - `checkpoint/YYYY-MM-DD.parquet` — un row por snapshot completo del book
-    (`get_book_snapshot()`), a cadencia configurable (`checkpoint_interval_s`, default 1.0s)
+    (`get_book_snapshot()`), a cadencia configurable (`checkpoint_interval_s`, default 5.0s)
   - Checkpoint + diffs subsiguientes permiten reconstruir el book en cualquier punto
     de la sesión sin reproducir todo desde el inicio.
 - **Formato:** nested list-columns (`bid_prices`/`bid_qtys`/`ask_prices`/`ask_qtys` como
@@ -76,8 +76,14 @@ python scripts/depth_recorder_cli.py clean --before 2025-03-15  # Elimina archiv
 - **Storage:** `data/btcusdt/depth_l2_raw/{diff,checkpoint}/YYYY-MM-DD.parquet`
 - **Cadencia de checkpoint:** gateada por el TIMESTAMP DEL EVENTO (`depth["timestamp"]`,
   sim-time/trade-clock), NO wall-clock — determinístico, cumple la regla de fidelity.
-- **Config (defaults):** `checkpoint_interval_s=1.0, retention_days=7, level_cap=0
-  (uncapped), buffer_size=2000, fmt="nested"`.
+- **Config (defaults):** `checkpoint_interval_s=5.0, retention_days=7, level_cap=0
+  (uncapped), buffer_size=2000, fmt="nested"`. El checkpoint es un PISO FIJO de disco
+  (~70% del footprint medido a 1s; a 5s ese peso cae ~5x) que solo actúa de semilla
+  del reconstructor; los diffs @100ms
+  llevan la señal. 5s (vs 1s) recorta ese piso sin perder fidelidad — el book se
+  reconstruye a 100ms igual; solo crece la ventana de recuperación tras un gap de
+  secuencia (≤5s). Override: env var `DEPTH_L2_RAW_CHECKPOINT_INTERVAL_S` (env de
+  PROCESO, ver abajo — NO se lee del `.env`).
 - **Hot path:** `on_depth(diff_message, book_snapshot_or_none)` es estrictamente O(1)
   (append a buffers en memoria, cero I/O). El caller (`backend/main.py`) decide con
   `checkpoint_due()` si arma el snapshot — evita pagar `get_book_snapshot()` en cada tick.
@@ -126,7 +132,7 @@ El reporte imprime:
 Con esos números reales, ajustar `retention_days` / `checkpoint_interval_s` / `level_cap`
 en la config del `DepthL2RawRecorder` (constructor o `start()` del control surface) —
 **NO requiere cambio de código**, solo config. El spike **NO bloquea** el ship del
-recorder con sus defaults documentados (`checkpoint_interval_s=1.0, retention_days=7,
+recorder con sus defaults documentados (`checkpoint_interval_s=5.0, retention_days=7,
 level_cap=0`); solo refina esos defaults post-deployment.
 
 ### Notas técnicas de ambos recorders

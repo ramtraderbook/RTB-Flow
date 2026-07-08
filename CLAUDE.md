@@ -292,6 +292,26 @@ MAINNET_EVIDENCE_MAX_AGE_DAYS=30
 RTB_LIVE_API_TOKEN=
 ```
 
+> **DepthL2RawRecorder tuning — OJO: env de PROCESO, NO `.env`.** El recorder de L2
+> crudo (diffs `@depth@100ms` + checkpoints del book) alimenta el backfill del
+> Liquidity Heatmap y, a futuro, los fills book-aware de P1.3 (`nautilus_l2_fill`).
+> **NO afecta la operativa live/paper/real** (esa come del WS en vivo). Su config
+> tiene defaults **committeados** — `checkpoint_interval_s=5.0`, `retention_days=7`,
+> `level_cap=0` — así que **no hace falta setear nada para obtener 5s**: el pull ya
+> los trae. Para overridear, `backend/api/routes.py` los lee de `os.environ` (vars
+> `DEPTH_L2_RAW_CHECKPOINT_INTERVAL_S` `>0` float, `DEPTH_L2_RAW_RETENTION_DAYS` `>0`
+> int, `DEPTH_L2_RAW_LEVEL_CAP` `>=0` int). **El backend NO carga estas vars desde
+> `.env`** (pydantic-settings solo puebla `Settings`, no `os.environ`) — para
+> overridear hay que exportarlas en el entorno del proceso que lanza el supervisor
+> (shell/systemd), no en el `.env`.
+>
+> Por qué 5.0 y no 1.0: el checkpoint es un PISO FIJO de disco (~70% del footprint
+> medido a la cadencia vieja de 1s; a 5s ese peso cae ~5x) que solo actúa de semilla
+> del reconstructor; los diffs @100ms llevan la señal. 5s
+> recorta ese piso sin perder fidelidad — el book se reconstruye a 100ms igual; solo
+> crece la ventana de recuperación tras un gap de secuencia (≤5s vs ≤1s). Ver
+> `docs/DEPTH_AND_SUPERVISOR.md`.
+
 > **Nota honesta (Paso 8 hardening):** el kill-switch de daily-loss usa como baseline
 > el `--capital` que le pasás (ledger interno), NO el equity REAL del venue. El
 > `account_status` del cockpit SÍ muestra el balance real del venue (`source: "venue"`)

@@ -149,7 +149,13 @@ def test_on_depth_defers_checkpoint_sort_off_hot_path_even_with_large_book(monke
     this must never run inline inside on_depth() (hot path), regardless of
     book size or checkpoint cadence. A large book (5000 levels/side) with
     frequent checkpoints must not trigger any inline sort work."""
-    rec = DepthL2RawRecorder(data_dir="unused", symbol="btcusdt", buffer_size=1_000_000)
+    # checkpoint_interval_s=1.0 explícito (no default): este test valida que el
+    # sort del book NO corre inline con checkpoints FRECUENTES — pinearlo lo
+    # desacopla del default del recorder (hoy 5.0) para que el intent (cadencia
+    # densa) no dependa de ese valor.
+    rec = DepthL2RawRecorder(
+        data_dir="unused", symbol="btcusdt", buffer_size=1_000_000, checkpoint_interval_s=1.0
+    )
     rec._running = True
     rec._last_periodic_flush_s = int(time.time())
 
@@ -164,7 +170,7 @@ def test_on_depth_defers_checkpoint_sort_off_hot_path_even_with_large_book(monke
     }
 
     for i in range(20):
-        ts = 1000 + i * 2000  # > checkpoint_interval_s default (1.0s -> 1000ms)
+        ts = 1000 + i * 2000  # > checkpoint_interval_s pineado arriba (1.0s -> 1000ms)
         diff = _diff_msg(ts, 100 + i, 99 + i, bids=[[50000.0, 1.0]])
         due = rec.checkpoint_due(ts)
         snapshot = large_book if due else None
@@ -487,7 +493,7 @@ def test_env_config_retention_days_honored(monkeypatch) -> None:
     rec = DepthL2RawRecorder(data_dir="data", symbol="btcusdt", **config)
     assert rec._retention_days == 30
     # Defaults preservados para lo que no vino de env
-    assert rec._checkpoint_interval_s == 1.0
+    assert rec._checkpoint_interval_s == 5.0
     assert rec._level_cap == 0
 
 
@@ -569,7 +575,7 @@ def test_env_config_zero_checkpoint_interval_falls_back_to_default(monkeypatch) 
     assert "checkpoint_interval_s" not in config
 
     rec = DepthL2RawRecorder(data_dir="data", symbol="btcusdt", **config)
-    assert rec._checkpoint_interval_s == 1.0  # default preservado
+    assert rec._checkpoint_interval_s == 5.0  # default preservado
 
 
 def test_env_config_negative_checkpoint_interval_falls_back_to_default(monkeypatch) -> None:
