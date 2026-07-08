@@ -1152,10 +1152,14 @@ def build_registry_and_actors(
     if verbose:
         print("[RUNNER] Wiring LiquidationActor...", flush=True)
     liquidation_actor = reg(LiquidationActor(
-        registry=registry, data_dir=data_dir,
+        registry=registry, data_dir=data_dir, replay_start_ms=replay_start_ms,
     ))
-    # No seeding needed — default absent-data contract publishes None for all keys.
-    # When liquidation Parquet is available, seed_events() is called externally.
+    # Passive-load + as-of cursor contract (see LiquidationActor module/class
+    # docstrings): recorded forceOrder events are loaded once in __init__,
+    # filtered to timestamp >= replay_start_ms (drops pre-window backlog so
+    # backtest cold-starts like live), then drained incrementally by sim-time
+    # via `_drain_up_to()` from `on_trade_tick`/`on_bar`. No bulk seed here.
+    # `seed_events()` remains for unit tests / live injection only.
 
     # ── 20. TechnicalIndicatorsActor (Módulo 3.3) ─────────────────────────────
     if verbose:
@@ -1481,7 +1485,7 @@ def build_raw_actors_and_strategy(
         ("LevelRejectionActor", LevelRejectionActor(registry=registry, data_dir=data_dir, strict_warmup=False)),
         ("FlowConfluenceActor", FlowConfluenceActor(registry=registry)),
         ("OISignalsActor", OISignalsActor(registry=registry, data_dir=data_dir, strict_warmup=False)),
-        ("LiquidationActor", LiquidationActor(registry=registry, data_dir=data_dir)),
+        ("LiquidationActor", LiquidationActor(registry=registry, data_dir=data_dir, replay_start_ms=replay_start_ms)),
         ("TechnicalIndicatorsActor", TechnicalIndicatorsActor(registry=registry)),
     ]
 

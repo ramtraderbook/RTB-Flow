@@ -299,10 +299,12 @@ def _run(run_id: str, db_path: str, cache_dir: str) -> None:
             )
             sys.exit(1)
 
-        # ── Change 2c: Depth/liq pre-flight gate — filter strategies with unsupported indicators ──
-        # Strategies referencing depth (Tier 3) or liq_* (Tier 2) indicators are not
-        # computable by Nautilus Cribado actors. They are skipped and recorded as
-        # SCREENING failures with a clear reason so the batch continues for valid strategies.
+        # ── Change 2c: Depth pre-flight gate — filter strategies with unsupported indicators ──
+        # Strategies referencing depth (Tier 3) indicators are not computable by
+        # Nautilus Cribado actors. They are skipped and recorded as SCREENING
+        # failures with a clear reason so the batch continues for valid strategies.
+        # liq_* indicators are un-gated — LiquidationActor feeds recorded forceOrder
+        # events via a sim-time as-of cursor, so liq_* strategies pass through here.
         # NEVER silently produces empty/misleading signals. NEVER falls back to Legacy.
         from backend.generator.nautilus_indicator_gate import (
             find_unsupported_nautilus_indicators,
@@ -318,7 +320,7 @@ def _run(run_id: str, db_path: str, cache_dir: str) -> None:
             _unsupported = find_unsupported_nautilus_indicators(s.get("yaml", ""))
             if _unsupported:
                 _reason = (
-                    "NAUTILUS_UNSUPPORTED: depth/liq_* indicators not published by "
+                    "NAUTILUS_UNSUPPORTED: depth indicators not published by "
                     f"Cribado actors — {', '.join(_unsupported)}"
                 )
                 logger.warning(
@@ -357,7 +359,7 @@ def _run(run_id: str, db_path: str, cache_dir: str) -> None:
 
         if skipped_fitness_results:
             logger.warning(
-                "NautilusBatchWorker: %d/%d strategies skipped (unsupported depth/liq_* indicators "
+                "NautilusBatchWorker: %d/%d strategies skipped (unsupported depth indicators "
                 "not yet available in Cribado). Proceeding with %d valid strategies.",
                 len(skipped_fitness_results),
                 len(generated_strategies),

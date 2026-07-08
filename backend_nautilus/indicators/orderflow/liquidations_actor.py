@@ -108,11 +108,13 @@ class LiquidationActor(Actor):
         registry: RegistryAdapter,
         data_dir: str | Path = "C:/Users/ramir/Desktop/RTB-Flow-v1.0/data",
         symbol: str = "btcusdt",
+        replay_start_ms: int | None = None,
     ) -> None:
         super().__init__()
         self._registry = registry
         self._data_dir = Path(data_dir)
         self._symbol = symbol
+        self._replay_start_ms = replay_start_ms
 
         self._calc = LiquidationCalculator()
         self._has_data: bool = False
@@ -146,6 +148,17 @@ class LiquidationActor(Actor):
         `self._events` stays empty and all liq_* keys publish None
         (unchanged absent-data contract). Loading does NOT feed the
         calculator — see `_drain_up_to()`.
+
+        Pre-replay-window filtering (fidelity fix): recorded liquidation
+        Parquet covers the FULL available history, not just the backtest
+        window. Without filtering, `_drain_up_to()` would dump the entire
+        pre-window backlog into the calculator's period counters at the
+        first tick (period counters are only reset on `close_period`, not
+        window-pruned) — a false signal at the opening bar(s) that live
+        never sees (live starts cold, with empty liq windows at session
+        start). Dropping events with `timestamp < replay_start_ms` makes
+        backtest match live's cold start. When `replay_start_ms` is None
+        (fixture-gen path only), keep all events (current behavior).
         """
         liq_dir = self._data_dir / self._symbol.lower() / "liquidations"
         if not liq_dir.is_dir():
@@ -160,7 +173,10 @@ class LiquidationActor(Actor):
         if df is None or df.empty:
             return
 
-        self._events = df.to_dict("records")
+        events = df.to_dict("records")
+        if self._replay_start_ms is not None:
+            events = [ev for ev in events if ev["timestamp"] >= self._replay_start_ms]
+        self._events = events
 
     # ------------------------------------------------------------------
     # Lifecycle
@@ -261,11 +277,16 @@ class LiquidationActor(Actor):
         if tf is None:
             return
 
+        # Defensive drain — belt-and-suspenders so an event landing exactly on
+        # a bar boundary can't be mis-bucketed into the wrong period. No-op if
+        # on_trade_tick already drained up to this sim-time (the common case).
+        sim_ts_ms = bar.ts_event // 1_000_000
+        self._drain_up_to(sim_ts_ms)
+
         if not self._has_data:
             return
 
         # Close period with bar OHLC data
-        sim_ts_ms = bar.ts_event // 1_000_000
         kline_data = {
             "open": float(bar.open),
             "close": float(bar.close),

@@ -226,3 +226,95 @@ class TestCursorIntegrity:
         assert actor._next_idx == len(actor._events) == 3
         indicators = actor._get_current_indicators()
         assert indicators["liq_total_count_5m"] == 3
+
+
+# ═══════════════════════════════════════════════════════════════════════
+# 5. Pre-replay-window backlog filtering (CRITICAL fix, JD Round 1 C1)
+# ═══════════════════════════════════════════════════════════════════════
+
+
+class TestPreReplayWindowBacklogFiltering:
+    """Recorded liquidation Parquet covers the FULL available history, not
+    just the backtest window. Without filtering, `_drain_up_to()` at the
+    first tick would dump the entire pre-window backlog into the
+    calculator's period counters (period counters are only reset on
+    `close_period`, not window-pruned) — a false signal at the opening
+    bar(s) that live never sees (live starts cold). This test MUST fail
+    against the unfiltered (pre-fix) code and pass after the fix.
+    """
+
+    def test_pre_window_backlog_dropped_opening_period_starts_cold(self, tmp_path):
+        """Events strictly before replay_start_ms must NOT reach the calculator.
+
+        Two events are BEFORE replay_start_ms (the historical backlog) and
+        one event is AT/AFTER it (inside the backtest window). Draining at
+        the first in-window tick must reflect ONLY the in-window event.
+        """
+        replay_start_ms = _DAY_START_MS + 150_000
+
+        backlog_1 = {
+            "timestamp": _DAY_START_MS + 60_000,  # strictly before window
+            "price": 85_000.0,
+            "quantity": 1.0,
+            "side": "SELL",
+        }
+        backlog_2 = {
+            "timestamp": _DAY_START_MS + 120_000,  # strictly before window
+            "price": 85_100.0,
+            "quantity": 2.0,
+            "side": "SELL",
+        }
+        in_window = {
+            "timestamp": _DAY_START_MS + 180_000,  # at/after replay_start_ms
+            "price": 85_200.0,
+            "quantity": 3.0,
+            "side": "BUY",
+        }
+        _write_liq_parquet(tmp_path, "btcusdt", _DAY, [backlog_1, backlog_2, in_window])
+
+        registry = RegistryAdapter()
+        actor = LiquidationActor(
+            registry=registry,
+            data_dir=tmp_path,
+            symbol="btcusdt",
+            replay_start_ms=replay_start_ms,
+        )
+
+        # The pre-window backlog must never even be loaded into the passive queue.
+        assert len(actor._events) == 1, (
+            f"Expected only the in-window event to be loaded, got "
+            f"{len(actor._events)} events — pre-replay-start backlog leaked into "
+            f"the passive queue."
+        )
+
+        # First tick of the backtest arrives at (or after) the in-window event's
+        # timestamp — mirrors the real replay, where the first tick's sim-time
+        # is >= replay_start_ms and >= any in-window event that happened by then.
+        # WITHOUT the fix, this single drain call would sweep up BOTH backlog
+        # events (their timestamp <= sim_ts) plus the in-window event, since the
+        # unfiltered `_events` queue still contains all 3 in sorted order.
+        actor._drain_up_to(in_window["timestamp"])
+
+        indicators = actor._get_current_indicators()
+        assert indicators["liq_total_count_5m"] == 1, (
+            f"Expected exactly 1 event (the in-window one) at the opening tick, "
+            f"got {indicators['liq_total_count_5m']} — pre-replay-start backlog "
+            f"leaked into the current-period counter."
+        )
+        assert indicators["liq_short_volume_5m"] == pytest.approx(3.0)
+        assert indicators["liq_long_volume_5m"] == 0.0, (
+            "backlog_1/backlog_2 (LONG liquidations) must not contribute volume "
+            "— they predate replay_start_ms."
+        )
+
+    def test_replay_start_ms_none_keeps_legacy_unfiltered_behavior(self, tmp_path):
+        """replay_start_ms=None (fixture-gen path) must keep loading all events."""
+        t1, t2, t3 = _three_events()
+        _write_liq_parquet(tmp_path, "btcusdt", _DAY, [t1, t2, t3])
+
+        registry = RegistryAdapter()
+        actor = LiquidationActor(
+            registry=registry, data_dir=tmp_path, symbol="btcusdt", replay_start_ms=None,
+        )
+
+        assert len(actor._events) == 3
