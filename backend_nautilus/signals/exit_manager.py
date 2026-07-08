@@ -302,14 +302,25 @@ class ExitManager:
         _price_fresh = _ft is None or _ft.is_fresh("aggTrade", now_ms)
         if not _price_fresh:
             self._warning(
-                "[%s] aggTrade stale — precio no confiable. Solo context invalidation.",
+                "[%s] aggTrade stale — precio no confiable. Solo context invalidation + max_hold.",
                 position.strategy_name,
             )
+            # Under a stale aggTrade stream current_price cannot be trusted for any
+            # PRICE-based exit (SL/TP/trailing/exhaustion), so none of those run here.
+            # But two exits are price-INDEPENDENT and must still fire, otherwise a
+            # stale stream (e.g. a WS reconnect) could trap a live position open
+            # indefinitely — in live-native the ExitManager is the ONLY exit path:
+            #   1. context_invalidation (macro 4H, computed at bar close) — priority
+            #   2. max_hold_time (purely time-based on sim-time now_ms)
+            # Keep context_invalidation macro-priority FIRST, then max_hold. Same
+            # sim-time source (now_ms) — no wall-clock introduced.
             if config.exit_on_context_invalidation:
-                return self._check_context_invalidation(
+                ctx_exit = self._check_context_invalidation(
                     position, current_price, context, config
                 )
-            return None
+                if ctx_exit:
+                    return ctx_exit
+            return self._check_max_hold(position, current_price, config, now_ms)
 
         # ── 1. STOP LOSS — prioridad máxima, protección de capital ────────────
         # FIX CRÍTICO: engine.py nunca comparaba precio vs SL en live.
@@ -398,21 +409,11 @@ class ExitManager:
                 return ctx_exit
 
         # ── 6. MAX HOLD TIME ──────────────────────────────────────────────────
-        if config.max_hold_seconds > 0:
-            hold_s = (now_ms - position.entry_time_ms) / 1000
-            if hold_s >= config.max_hold_seconds:
-                pnl = self._calc_pnl_pct(position, current_price)
-                self._info(
-                    "[%s] Max hold time — held %.0fs (max %ds) pnl=%.2f%%",
-                    position.strategy_name, hold_s, config.max_hold_seconds, pnl,
-                )
-                return ExitSignal(
-                    reason="max_hold_time",
-                    exit_price=current_price,
-                    close_pct=100.0,
-                    pnl_pct=pnl,
-                    details=f"Held {hold_s:.0f}s (max: {config.max_hold_seconds}s)",
-                )
+        # Shared helper (_check_max_hold) — identical logic to the step-0 stale
+        # branch so the two never diverge.
+        max_hold_exit = self._check_max_hold(position, current_price, config, now_ms)
+        if max_hold_exit:
+            return max_hold_exit
 
         # ── 7. TAPE EXHAUSTION — solo si estamos en profit y depth es fresco ───
         # FIDELITY (PR3-3.2, INTENTIONAL — do NOT "un-invert" this gate): the
@@ -451,6 +452,44 @@ class ExitManager:
                 )
 
         return None  # Mantener posición
+
+    # ── Max hold time (time-based, price-independent) ─────────────────────────
+
+    def _check_max_hold(
+        self,
+        position: OpenPosition,
+        current_price: float,
+        config: ExitConfig,
+        now_ms: float,
+    ) -> Optional[ExitSignal]:
+        """Evalúa la salida por max_hold_time, que es PURAMENTE temporal.
+
+        Depende sólo de sim-time (``now_ms``) y ``position.entry_time_ms`` — NO
+        necesita precio fresco. Por eso puede dispararse incluso bajo un aggTrade
+        stale (rama step-0): la estimación de PnL usa el último ``current_price``
+        conocido (que PUEDE estar stale bajo esa rama), pero el TRIGGER en sí es
+        puramente temporal, así que un market exit por tiempo sigue siendo correcto.
+
+        Factorizado para que la rama stale (step 0) y el step 6 compartan la MISMA
+        lógica y no puedan divergir. Sim-time únicamente — nunca wall-clock.
+        """
+        if config.max_hold_seconds <= 0:
+            return None
+        hold_s = (now_ms - position.entry_time_ms) / 1000
+        if hold_s < config.max_hold_seconds:
+            return None
+        pnl = self._calc_pnl_pct(position, current_price)
+        self._info(
+            "[%s] Max hold time — held %.0fs (max %ds) pnl=%.2f%%",
+            position.strategy_name, hold_s, config.max_hold_seconds, pnl,
+        )
+        return ExitSignal(
+            reason="max_hold_time",
+            exit_price=current_price,
+            close_pct=100.0,
+            pnl_pct=pnl,
+            details=f"Held {hold_s:.0f}s (max: {config.max_hold_seconds}s)",
+        )
 
     # ── Helpers de comparación precio/nivel ───────────────────────────────────
 
