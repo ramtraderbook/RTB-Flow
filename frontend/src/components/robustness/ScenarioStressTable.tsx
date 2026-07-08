@@ -10,7 +10,7 @@
  * is no button, no disabled state, no side effect tied to the gate value.
  * Null-safe throughout: never renders the literal "null"/"undefined".
  */
-import { formatNumber, formatPct } from '../../utils/formatNumber'
+import { formatNumber, formatPct, formatFractionPct } from '../../utils/formatNumber'
 import { VERDICT_COLORS } from '../../utils/robustnessVerdict'
 
 interface SegmentMetrics {
@@ -191,8 +191,8 @@ export default function ScenarioStressTable({ report }: ScenarioStressTableProps
                   <td style={styles.td}>{s.name}</td>
                   <td style={styles.td}>{formatNumber(s.fees_multiplier, 1)}</td>
                   <td style={styles.td}>{formatNumber(s.slippage_multiplier, 1)}</td>
-                  <td style={styles.td}>{formatPct(s.retention_pct)}</td>
-                  <td style={styles.td}>{formatPct(s.degradation_pct)}</td>
+                  <td style={styles.td}>{formatFractionPct(s.retention_pct)}</td>
+                  <td style={styles.td}>{formatFractionPct(s.degradation_pct)}</td>
                   <td style={styles.td}>{s.sign_flipped ? 'yes' : s.sign_flipped == null ? '—' : 'no'}</td>
                   <td style={styles.td}>
                     {s.passed == null ? (

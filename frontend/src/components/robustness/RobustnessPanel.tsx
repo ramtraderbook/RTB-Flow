@@ -442,6 +442,7 @@ function WfoTab() {
   const [seed, setSeed] = useState('')
   const [capital, setCapital] = useState('')
   const [leverage, setLeverage] = useState('')
+  const [optimize, setOptimize] = useState(false)
 
   const [formError, setFormError] = useState<string | null>(null)
   const [job, setJob] = useState<any>(null)
@@ -549,6 +550,7 @@ function WfoTab() {
     if (seed !== '') body.seed = parseInt(seed, 10)
     if (capital !== '') body.capital = parseFloat(capital)
     if (leverage !== '') body.leverage = parseFloat(leverage)
+    if (optimize) body.optimize = true
 
     setBusy(true)
     try {
@@ -636,6 +638,17 @@ function WfoTab() {
         <input style={styles.input} type="number" value={capital} onChange={(e) => setCapital(e.target.value)} placeholder="optional" disabled={isRunning} />
         <span style={styles.label}>Leverage:</span>
         <input style={styles.input} type="number" value={leverage} onChange={(e) => setLeverage(e.target.value)} placeholder="optional" disabled={isRunning} />
+      </div>
+      <div style={styles.formRow}>
+        <label style={{ ...styles.label, minWidth: 0, display: 'flex', alignItems: 'center', gap: 4 }}>
+          <input
+            type="checkbox"
+            checked={optimize}
+            onChange={(e) => setOptimize(e.target.checked)}
+            disabled={isRunning}
+          />
+          Optimize (Optuna TPE)
+        </label>
       </div>
 
       {formError && <div style={styles.fieldError}>{formError}</div>}
@@ -905,9 +918,23 @@ function RobustnessPanel() {
         </button>
       </div>
 
-      {activeTab === 'familiaA' && <FamiliaATab />}
-      {activeTab === 'wfo' && <WfoTab />}
-      {activeTab === 'scenarios' && <ScenariosTab />}
+      {/*
+        A6 (judgment-day): tabs stay MOUNTED and are hidden via CSS
+        (display:none) instead of conditionally rendered — unmounting a tab
+        on switch would drop its `job`/`result`/form state, making a
+        multi-hour WFO/Scenarios subprocess unreachable from the UI after
+        the user tabs away and back. An idle tab (no job launched) has no
+        poll timer running, so hiding it has no side effect.
+      */}
+      <div data-testid="tab-panel-familiaA" style={{ display: activeTab === 'familiaA' ? 'block' : 'none' }}>
+        <FamiliaATab />
+      </div>
+      <div data-testid="tab-panel-wfo" style={{ display: activeTab === 'wfo' ? 'block' : 'none' }}>
+        <WfoTab />
+      </div>
+      <div data-testid="tab-panel-scenarios" style={{ display: activeTab === 'scenarios' ? 'block' : 'none' }}>
+        <ScenariosTab />
+      </div>
     </div>
   )
 }

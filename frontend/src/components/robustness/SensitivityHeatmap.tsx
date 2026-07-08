@@ -68,6 +68,10 @@ const styles = {
 const STABLE_COLOR = '#16a34a'
 const CAUTION_COLOR = '#fbbf24'
 const UNSTABLE_COLOR = '#dc2626'
+// A single observation cannot demonstrate stability — reuse the same
+// neutral gray as VERDICT_COLORS.INCONCLUSIVE (never green) so a n=1 param
+// is never misread as "proven stable".
+const NEUTRAL_COLOR = '#4b5563'
 
 const CV_STABLE_MAX = 0.15
 const CV_CAUTION_MAX = 0.5
@@ -83,7 +87,7 @@ function computeNumericStability(values: number[]): { cv: number | null; color: 
   if (values.length === 0) return { cv: null, color: UNSTABLE_COLOR, label: '—' }
   const mean = values.reduce((a, b) => a + b, 0) / values.length
   if (values.length === 1) {
-    return { cv: 0, color: STABLE_COLOR, label: `CV 0,00 (n=1)` }
+    return { cv: null, color: NEUTRAL_COLOR, label: 'n=1 (inconclusive)' }
   }
   const variance = values.reduce((a, b) => a + (b - mean) ** 2, 0) / values.length
   const std = Math.sqrt(variance)

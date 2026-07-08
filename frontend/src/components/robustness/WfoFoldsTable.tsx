@@ -7,7 +7,7 @@
  * recomputes the PASS/WARNING/FAIL math (that lives in wfo/report.py).
  * Null-safe throughout: never renders the literal "null"/"undefined".
  */
-import { formatNumber, formatPct } from '../../utils/formatNumber'
+import { formatNumber, formatPct, formatFractionPct } from '../../utils/formatNumber'
 import { VERDICT_COLORS } from '../../utils/robustnessVerdict'
 
 interface SegmentMetrics {
@@ -162,7 +162,7 @@ export default function WfoFoldsTable({ report }: WfoFoldsTableProps) {
         <span style={styles.badge(colors.bg, colors.fg)}>{verdict || 'INCONCLUSIVE'}</span>
         <span style={styles.summary}>
           <span style={styles.summaryLabel}>Median decay: </span>
-          <span style={styles.summaryValue}>{formatPct(median_decay_pct)}</span>
+          <span style={styles.summaryValue}>{formatFractionPct(median_decay_pct)}</span>
         </span>
         <span style={styles.summary}>
           <span style={styles.summaryLabel}>OOS profitable: </span>
@@ -226,7 +226,7 @@ export default function WfoFoldsTable({ report }: WfoFoldsTableProps) {
                     <td style={styles.td}>{formatPct(oosM.win_rate)}</td>
                     <td style={styles.td}>{formatPct(isM.max_drawdown_pct)}</td>
                     <td style={styles.td}>{formatPct(oosM.max_drawdown_pct)}</td>
-                    <td style={styles.td}>{formatPct(fold.decay_pct)}</td>
+                    <td style={styles.td}>{formatFractionPct(fold.decay_pct)}</td>
                     <td style={styles.td}>
                       {foldDsr == null || Number.isNaN(foldDsr) ? '—' : formatNumber(foldDsr)}
                     </td>

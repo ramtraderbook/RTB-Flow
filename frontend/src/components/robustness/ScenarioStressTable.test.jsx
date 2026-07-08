@@ -9,8 +9,8 @@ function scenario(overrides = {}) {
     slippage_multiplier: 1.0,
     baseline_metrics: {},
     stressed_metrics: {},
-    degradation_pct: -12.5,
-    retention_pct: 87.5,
+    degradation_pct: -0.125,
+    retention_pct: 0.875,
     sign_flipped: false,
     passed: true,
     ...overrides,
@@ -75,6 +75,18 @@ describe('ScenarioStressTable', () => {
     expect(screen.getByText('PASS')).toBeInTheDocument()
     expect(screen.getByText('FAIL')).toBeInTheDocument()
     expect(screen.getByText('yes')).toBeInTheDocument()
+  })
+
+  it('renders retention_pct/degradation_pct as FRACTION-scale x100 (CRITICAL 100x unit fix)', () => {
+    render(
+      <ScenarioStressTable
+        report={report({
+          scenarios: [scenario({ retention_pct: 0.875, degradation_pct: -0.125 })],
+        })}
+      />
+    )
+    expect(screen.getByText('+87,50%')).toBeInTheDocument()
+    expect(screen.getByText('-12,50%')).toBeInTheDocument()
   })
 
   it('renders an interpretation line for the gate', () => {

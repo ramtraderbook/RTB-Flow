@@ -92,6 +92,40 @@ def test_run_invalid_slippage_multiplier_returns_422(client):
     assert resp.status_code == 422
 
 
+# ── Security: `strategy` path-traversal + numeric field guards ─────────────
+# `strategy` is forwarded verbatim into a `--strategy <value>` CLI arg that
+# `scripts/run_scenarios_nautilus.py` joins into a filesystem path with no
+# traversal check -- the API boundary MUST reject unsafe values (422)
+# before they ever reach the subprocess (judgment-day security finding).
+
+def test_run_strategy_path_traversal_returns_422(client):
+    resp = client.post(
+        f"{_BASE}/run",
+        json=_valid_body(strategy="../../../../etc/passwd"),
+    )
+    assert resp.status_code == 422
+
+
+def test_run_strategy_with_slash_returns_422(client):
+    resp = client.post(f"{_BASE}/run", json=_valid_body(strategy="sub/dir"))
+    assert resp.status_code == 422
+
+
+def test_run_non_positive_capital_returns_422(client):
+    resp = client.post(f"{_BASE}/run", json=_valid_body(capital=0))
+    assert resp.status_code == 422
+
+
+def test_run_non_positive_leverage_returns_422(client):
+    resp = client.post(f"{_BASE}/run", json=_valid_body(leverage=0))
+    assert resp.status_code == 422
+
+
+def test_run_negative_fees_pct_returns_422(client):
+    resp = client.post(f"{_BASE}/run", json=_valid_body(fees_pct=-0.1))
+    assert resp.status_code == 422
+
+
 # ── Launch with mocked subprocess ────────────────────────────────────────────
 
 def test_run_launches_subprocess_and_returns_job_id(client):
@@ -130,6 +164,28 @@ def test_built_cmd_never_carries_cache_flag(client):
     assert not any("cache" in str(tok).lower() for tok in cmd)
     assert "--output" in cmd
     assert "--yes" in cmd
+
+
+def test_spawn_raises_runtime_error_on_injected_cache_flag(client):
+    """FIDELITY GUARD (fix 2): must be an explicit runtime `raise`, not
+    `assert` -- `assert` is stripped under `python -O`, which would
+    silently defeat the guard. Exercise `JobManager.spawn` directly with an
+    injected cache-flag arg (bypassing the router, which never emits one
+    itself) to prove the guard actually fires."""
+    import asyncio
+
+    import backend_nautilus.api.scenarios_routes as scen_mod
+
+    async def _run():
+        await scen_mod._manager.spawn(
+            cli_script=scen_mod._CLI_SCRIPT,
+            cmd_args=["--use-nautilus-cache"],
+            output_filename_prefix="scenarios",
+            log_label="scenarios",
+        )
+
+    with pytest.raises(RuntimeError, match="Cribado cache flag"):
+        asyncio.run(_run())
 
 
 # ── Status / result lifecycle ────────────────────────────────────────────────
@@ -216,6 +272,27 @@ def test_result_promotion_gate_passes_through_untouched(client):
     assert data["passed_count"] == 1
     assert data["failed_count"] == 3
     assert data["scenarios"][0]["sign_flipped"] is True
+
+
+# ── Single-flight guard (fix 4): one running job per feed at a time ────────
+
+def test_second_concurrent_run_returns_409(client):
+    """While a Scenario job is still `running`, a second POST /run on the
+    same feed must be rejected with 409 (DoS hardening -- unbounded
+    concurrent heavyweight replay subprocesses)."""
+    release = threading.Event()
+    mock_proc = MagicMock()
+    mock_proc.pid = 66667
+    mock_proc.wait = MagicMock(side_effect=lambda: (release.wait(timeout=10), 0)[1])
+
+    with patch("subprocess.Popen", return_value=mock_proc):
+        first_resp = client.post(f"{_BASE}/run", json=_valid_body())
+        assert first_resp.status_code == 200, first_resp.text
+
+        second_resp = client.post(f"{_BASE}/run", json=_valid_body())
+        assert second_resp.status_code == 409
+
+    release.set()
 
 
 def test_job_error_status_on_nonzero_exit(client):

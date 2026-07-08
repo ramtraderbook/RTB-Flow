@@ -33,7 +33,7 @@ function fold(overrides = {}) {
       max_drawdown_pct: -5.2,
       exit_model: 'native_bracket',
     },
-    decay_pct: -40.4,
+    decay_pct: -0.404,
     is_window: ['2026-01-01', '2026-02-01'],
     oos_window: ['2026-02-02', '2026-02-16'],
     gap_days: 1,
@@ -56,7 +56,7 @@ function report(overrides = {}) {
     fitness_metric: 'sharpe_ratio',
     folds: [fold()],
     oos_profitable_count: 1,
-    median_decay_pct: -40.4,
+    median_decay_pct: -0.404,
     verdict: 'WARNING',
     dsr: 0.65,
     dsr_incomplete: false,
@@ -75,6 +75,15 @@ describe('WfoFoldsTable', () => {
     render(<WfoFoldsTable report={report()} />)
     expect(screen.getAllByText(/-40,40%/).length).toBeGreaterThan(0)
     expect(screen.getByText(/OOS profitable:/).parentElement.textContent).toMatch('1')
+  })
+
+  it('renders median_decay_pct/decay_pct as FRACTION-scale x100 (CRITICAL 100x unit fix)', () => {
+    render(
+      <WfoFoldsTable
+        report={report({ median_decay_pct: -0.55, folds: [fold({ decay_pct: -0.55 })] })}
+      />
+    )
+    expect(screen.getAllByText('-55,00%').length).toBeGreaterThan(0)
   })
 
   it('renders one row per fold, multi-fold', () => {

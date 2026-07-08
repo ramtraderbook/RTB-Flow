@@ -47,6 +47,13 @@ describe('SensitivityHeatmap', () => {
     expect(screen.getByText(/\(stable\)/)).toBeInTheDocument()
   })
 
+  it('a single-fold numeric param (n=1) reads inconclusive/neutral, NOT stable-green', () => {
+    render(<SensitivityHeatmap folds={[foldWith({ threshold: 0.5 })]} />)
+    const cell = screen.getByText(/n=1 \(inconclusive\)/)
+    expect(cell).toBeInTheDocument()
+    expect(cell).toHaveStyle({ background: '#4b5563' })
+  })
+
   it('an unstable numeric param (high CV / wide spread) reads "unstable"', () => {
     render(
       <SensitivityHeatmap

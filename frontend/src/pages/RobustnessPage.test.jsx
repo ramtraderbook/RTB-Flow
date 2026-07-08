@@ -5,7 +5,7 @@
  * helpers/patterns.
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
-import { render, screen, act, waitFor } from '@testing-library/react'
+import { render, screen, act, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import RobustnessPage from './RobustnessPage'
 
@@ -100,9 +100,15 @@ describe('RobustnessPage (smoke)', () => {
 
     expect(screen.getByText('Robustness Analysis')).toBeInTheDocument()
 
-    await user.type(screen.getByPlaceholderText(/results\/momentum_long/), 'results/momentum_long')
-    await user.type(screen.getByPlaceholderText('required'), '50')
-    await user.click(screen.getByText('Run'))
+    // A6 (judgment-day, RobustnessPanel): all three tabs are always mounted
+    // (hidden via CSS, never unmounted) so a launched job survives a tab
+    // switch — scope queries to the Familia A tab's container to avoid
+    // ambiguous matches against the other two tabs' identical "Run" button.
+    const familiaA = within(screen.getByTestId('tab-panel-familiaA'))
+
+    await user.type(familiaA.getByPlaceholderText(/results\/momentum_long/), 'results/momentum_long')
+    await user.type(familiaA.getByPlaceholderText('required'), '50')
+    await user.click(familiaA.getByText('Run'))
 
     await waitFor(() => expect(intervalCallback).not.toBeNull())
 
@@ -110,8 +116,8 @@ describe('RobustnessPage (smoke)', () => {
       await intervalCallback()
     })
 
-    expect(await screen.findByText('ROBUST')).toBeInTheDocument()
-    expect(screen.getByText(/What-If Summary/)).toBeInTheDocument()
-    expect(screen.getByText(/client-side/i)).toBeInTheDocument()
+    expect(await familiaA.findByText('ROBUST')).toBeInTheDocument()
+    expect(familiaA.getByText(/What-If Summary/)).toBeInTheDocument()
+    expect(familiaA.getByText(/client-side/i)).toBeInTheDocument()
   })
 })

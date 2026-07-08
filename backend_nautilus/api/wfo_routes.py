@@ -19,8 +19,8 @@ Routes:
 
 Notas de implementacion:
 - Este router es un wrapper delgado sobre `_subprocess_job.JobManager` (ver
-  ese modulo para el detalle de la hardening compartida: TOCTOU-safe path
-  scoping, watcher async, pruning con borrado de archivos huerfanos).
+  ese modulo para el detalle de la hardening compartida: watcher async,
+  pruning con borrado de archivos huerfanos, single-flight guard por feed).
 - FIDELITY (inviolable, CLAUDE.md "Cribado NUNCA para PnL/WR"): este router
   NUNCA agrega un flag de cache. El WFO valida PnL de estrategias -> debe
   correr como Replay Nautilus fresco (`nautilus_trade_fill`). No existe
@@ -57,7 +57,15 @@ class RunBody(BaseModel):
 
     model_config = ConfigDict(populate_by_name=True)
 
-    strategy: str
+    # `strategy` is forwarded verbatim into a `--strategy <value>` CLI arg
+    # that the underlying script joins into a filesystem path
+    # (`scripts/run_wfo_nautilus.py`: `os.path.join(strategies_dir, f"{strategy}.yaml")`)
+    # with no traversal check of its own. Constrain it here at the API
+    # boundary to a safe filename-charset so a body like
+    # `{"strategy": "../../../../etc/whatever"}` is rejected with 422 before
+    # it ever reaches the subprocess (security hardening, judgment-day
+    # finding, unauthenticated HTTP surface — backend binds 0.0.0.0).
+    strategy: str = Field(pattern=r"^[A-Za-z0-9_-]+$")
     date_from: str = Field(alias="from")
     date_to: str = Field(alias="to")
     k_folds: int = 3
@@ -65,10 +73,10 @@ class RunBody(BaseModel):
     oos_days: int = 5
     purge_days: int = 1
     embargo_days: int = 1
-    capital: float = 500.0
-    leverage: int = 5
-    slippage_pct: float = 0.01
-    fees_pct: float = 0.055
+    capital: float = Field(default=500.0, gt=0)
+    leverage: int = Field(default=5, gt=0)
+    slippage_pct: float = Field(default=0.01, ge=0)
+    fees_pct: float = Field(default=0.055, ge=0)
     optimize: bool = False
     n_trials: int = 30
     fitness_metric: str = "sharpe_ratio"

@@ -38,6 +38,18 @@ export function formatPct(value) {
 }
 
 /**
+ * Porcentaje a partir de una FRACCIÓN (escala 0-1, no 0-100) con signo:
+ * formatFractionPct(-0.55) → "-55,00%".
+ * Usar para campos backend que son fracciones (ej: decay_pct, retention_pct,
+ * degradation_pct) — NUNCA para campos que ya vienen en escala porcentual
+ * (ej: total_pnl_pct, win_rate, max_drawdown_pct), esos usan formatPct.
+ */
+export function formatFractionPct(value) {
+  if (value == null || isNaN(value)) return '—'
+  return formatPct(value * 100)
+}
+
+/**
  * Timestamp ISO o ms → fecha-hora local compacta: 12/03/2026 14:32:18
  */
 export function formatTimestamp(value) {

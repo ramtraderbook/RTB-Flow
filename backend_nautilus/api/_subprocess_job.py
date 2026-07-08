@@ -1,13 +1,10 @@
 """Shared hardened subprocess-worker helper for the WFO and Scenario robustness
 routers (`wfo_routes.py`, `scenarios_routes.py`).
 
-Factors the job-store + async watcher + pruning + results-root path-scoping
-that the Familia A router (`robustness_routes.py`) earned across judgment-day
-rounds 1-3, so the two new feeds do not hand-copy (and re-drift) the same
-hardening:
+Factors the job-store + async watcher + pruning that the Familia A router
+(`robustness_routes.py`) earned across judgment-day rounds 1-3, so the two
+new feeds do not hand-copy (and re-drift) the same hardening:
 
-- TOCTOU-safe realpath resolution of any user-supplied path against a
-  configured results root (mirrors D1/FIX 3 in `robustness_routes.py`).
 - A background-watcher `asyncio.Task` kept in a strong-referenced set until
   it completes, so it cannot be garbage-collected mid-flight (GROUP I2,
   judgment-day round 3 — the event loop alone only holds a weak reference).
@@ -16,6 +13,11 @@ hardening:
 - Per-job output filenames under a scratch directory derived from the
   results root AT CALL TIME (not at import time), so tests that monkeypatch
   the results root see it honored (FIX 5, judgment-day round 2 re-judge).
+- A per-manager single-flight guard: `spawn()` rejects a new run with HTTP
+  409 while a prior job for that same feed is still `running` (judgment-day
+  finding — unbounded concurrent heavyweight replay subprocesses is a DoS
+  vector, and the UI's `disabled={isRunning}` falsely implied one-at-a-time
+  was already enforced server-side).
 
 Each feed (WFO, Scenarios) owns its OWN `JobManager` instance with a
 distinct `job_id_prefix` and `scratch_dirname` — the in-memory job dict,
@@ -147,28 +149,6 @@ class JobManager:
         d.mkdir(parents=True, exist_ok=True)
         return d
 
-    def resolve_scoped_path(self, raw_path: str, *, field_name: str = "path") -> str:
-        """TOCTOU-safe resolution: reject any path outside `results_root`.
-
-        Returns the REALPATH — callers MUST use this resolved string for
-        every downstream use (never the raw request string again), matching
-        FIX 3 (judgment-day round 2 re-judge) in `robustness_routes.py`.
-        """
-        if not raw_path or not raw_path.strip():
-            raise HTTPException(status_code=400, detail=f"{field_name} must not be empty")
-        raw_path = raw_path.strip()
-        resolved_root = os.path.realpath(str(self.results_root))
-        resolved = os.path.realpath(raw_path)
-        if resolved != resolved_root and not resolved.startswith(resolved_root + os.sep):
-            raise HTTPException(
-                status_code=400,
-                detail=(
-                    f"{field_name} '{raw_path}' is outside the results root "
-                    f"'{resolved_root}' — refusing to read/write an arbitrary path"
-                ),
-            )
-        return resolved
-
     async def spawn(
         self,
         *,
@@ -186,10 +166,27 @@ class JobManager:
         FIDELITY GUARD (inviolable — CLAUDE.md "Cribado NUNCA para PnL/WR"):
         this command must NEVER carry a Cribado cache flag. WFO/Scenario
         reports validate strategy PnL and MUST come from a fresh Replay
-        Nautilus (nautilus_trade_fill). Asserted defensively here (in
-        addition to the endpoint tests) so a future `cmd_args` change cannot
-        silently reopen the hole.
+        Nautilus (nautilus_trade_fill). Enforced defensively here via a
+        runtime `raise` (in addition to the endpoint tests) so a future
+        `cmd_args` change cannot silently reopen the hole.
+
+        SINGLE-FLIGHT GUARD (judgment-day finding, DoS hardening): each
+        heavyweight replay subprocess is expensive (full Nautilus replay).
+        Without a limit, an unbounded number of concurrent jobs could be
+        launched per feed. Reject with HTTP 409 while any job on THIS
+        manager is still `running` -- minimal, per-feed, no auth/global
+        scope added (out of scope for this fix).
         """
+        if any(j.status == "running" for j in self.jobs.values()):
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    f"A {self.job_id_prefix} job is already running -- "
+                    "wait for it to finish (or poll /status) before "
+                    "starting another one"
+                ),
+            )
+
         job_id = self.new_job_id()
         job = Job(job_id)
         self.jobs[job_id] = job
@@ -208,10 +205,15 @@ class JobManager:
             "--yes",
         ]
 
-        assert "--use-nautilus-cache" not in cmd, (
-            "Cribado cache flag must never reach the WFO/Scenario feeds "
-            "(CLAUDE.md: Cribado NUNCA para PnL/WR)"
-        )
+        # NOTE: intentionally a runtime `if`/`raise`, NOT `assert` -- `assert`
+        # statements are stripped when Python runs under `-O` (optimized
+        # mode), which would silently defeat this guard's stated purpose of
+        # protecting against a future refactor (judgment-day finding).
+        if "--use-nautilus-cache" in cmd:
+            raise RuntimeError(
+                "Cribado cache flag must never reach the WFO/Scenario feeds "
+                "(CLAUDE.md: Cribado NUNCA para PnL/WR)"
+            )
 
         env = {**os.environ, "PYTHONIOENCODING": "utf-8"}
 

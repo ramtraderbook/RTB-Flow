@@ -80,6 +80,61 @@ def test_run_without_to_returns_422(client):
     assert resp.status_code == 422
 
 
+# ── Security: `strategy` path-traversal + numeric field guards ─────────────
+# `strategy` is forwarded verbatim into a `--strategy <value>` CLI arg that
+# `scripts/run_wfo_nautilus.py` joins into a filesystem path with no
+# traversal check -- the API boundary MUST reject unsafe values (422)
+# before they ever reach the subprocess (judgment-day security finding).
+
+def test_run_strategy_path_traversal_returns_422(client):
+    body = {
+        "strategy": "../../../../etc/passwd",
+        "from": "2026-02-13",
+        "to": "2026-05-31",
+    }
+    resp = client.post(f"{_BASE}/run", json=body)
+    assert resp.status_code == 422
+
+
+def test_run_strategy_with_slash_returns_422(client):
+    body = {"strategy": "sub/dir", "from": "2026-02-13", "to": "2026-05-31"}
+    resp = client.post(f"{_BASE}/run", json=body)
+    assert resp.status_code == 422
+
+
+def test_run_non_positive_capital_returns_422(client):
+    body = {
+        "strategy": "momentum_long",
+        "from": "2026-02-13",
+        "to": "2026-05-31",
+        "capital": 0,
+    }
+    resp = client.post(f"{_BASE}/run", json=body)
+    assert resp.status_code == 422
+
+
+def test_run_non_positive_leverage_returns_422(client):
+    body = {
+        "strategy": "momentum_long",
+        "from": "2026-02-13",
+        "to": "2026-05-31",
+        "leverage": 0,
+    }
+    resp = client.post(f"{_BASE}/run", json=body)
+    assert resp.status_code == 422
+
+
+def test_run_negative_fees_pct_returns_422(client):
+    body = {
+        "strategy": "momentum_long",
+        "from": "2026-02-13",
+        "to": "2026-05-31",
+        "fees_pct": -0.1,
+    }
+    resp = client.post(f"{_BASE}/run", json=body)
+    assert resp.status_code == 422
+
+
 # ── Launch with mocked subprocess ────────────────────────────────────────────
 
 def _valid_body(**overrides) -> dict:
@@ -127,6 +182,28 @@ def test_built_cmd_never_carries_cache_flag(client):
     # optimize params propagate when requested
     assert "--optimize" in cmd
     assert "--n-trials" in cmd
+
+
+def test_spawn_raises_runtime_error_on_injected_cache_flag(client):
+    """FIDELITY GUARD (fix 2): must be an explicit runtime `raise`, not
+    `assert` -- `assert` is stripped under `python -O`, which would
+    silently defeat the guard. Exercise `JobManager.spawn` directly with an
+    injected cache-flag arg (bypassing the router, which never emits one
+    itself) to prove the guard actually fires."""
+    import asyncio
+
+    import backend_nautilus.api.wfo_routes as wfo_mod
+
+    async def _run():
+        await wfo_mod._manager.spawn(
+            cli_script=wfo_mod._CLI_SCRIPT,
+            cmd_args=["--use-nautilus-cache"],
+            output_filename_prefix="wfo",
+            log_label="wfo",
+        )
+
+    with pytest.raises(RuntimeError, match="Cribado cache flag"):
+        asyncio.run(_run())
 
 
 def test_built_cmd_omits_optuna_flags_when_not_optimizing(client):
@@ -228,6 +305,27 @@ def test_job_lifecycle_run_status_result(client, tmp_path):
     assert data["schema_version"] == "familia_b_wfo/4"
     assert data["verdict"] == "PASS"
     assert data["oos_profitable_count"] == 3
+
+
+# ── Single-flight guard (fix 4): one running job per feed at a time ────────
+
+def test_second_concurrent_run_returns_409(client):
+    """While a WFO job is still `running`, a second POST /run on the same
+    feed must be rejected with 409 (DoS hardening -- unbounded concurrent
+    heavyweight replay subprocesses)."""
+    release = threading.Event()
+    mock_proc = MagicMock()
+    mock_proc.pid = 66666
+    mock_proc.wait = MagicMock(side_effect=lambda: (release.wait(timeout=10), 0)[1])
+
+    with patch("subprocess.Popen", return_value=mock_proc):
+        first_resp = client.post(f"{_BASE}/run", json=_valid_body())
+        assert first_resp.status_code == 200, first_resp.text
+
+        second_resp = client.post(f"{_BASE}/run", json=_valid_body())
+        assert second_resp.status_code == 409
+
+    release.set()
 
 
 def test_job_error_status_on_nonzero_exit(client):

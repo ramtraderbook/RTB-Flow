@@ -6,11 +6,30 @@
  * - setInterval spy → captures polling callback so we can fire it manually,
  *   mirroring NautilusPanel.test.jsx's pattern (avoids vi.useFakeTimers()
  *   which breaks waitFor/findByText in @testing-library/react).
+ *
+ * Scoping note (A6, judgment-day): all three tabs (Familia A / WFO /
+ * Scenarios) are now ALWAYS mounted simultaneously (hidden via CSS, not
+ * unmounted — see RobustnessPanel.tsx) so a launched job's state survives a
+ * tab switch. That means plain `screen.getByText('Run')` etc. are
+ * AMBIGUOUS (each tab has its own "Run" button, its own "momentum_long"
+ * placeholder, etc.) even before any tab switch happens. Every query below
+ * is scoped with `within(screen.getByTestId('tab-panel-<tab>'))` to the
+ * tab it actually targets.
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
-import { render, screen, act, fireEvent, waitFor } from '@testing-library/react'
+import { render, screen, act, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import RobustnessPanel from './RobustnessPanel'
+
+function familiaA() {
+  return within(screen.getByTestId('tab-panel-familiaA'))
+}
+function wfoPanel() {
+  return within(screen.getByTestId('tab-panel-wfo'))
+}
+function scenariosPanel() {
+  return within(screen.getByTestId('tab-panel-scenarios'))
+}
 
 function _resultPayload(overrides = {}) {
   return {
@@ -77,11 +96,12 @@ function _mockFetch(routes) {
 }
 
 async function fillForm(user, { sourceDir = 'results/momentum_long', nTrials = '50' } = {}) {
+  const t = familiaA()
   if (sourceDir !== null) {
-    await user.type(screen.getByPlaceholderText(/results\/momentum_long/), sourceDir)
+    await user.type(t.getByPlaceholderText(/results\/momentum_long/), sourceDir)
   }
   if (nTrials !== null) {
-    await user.type(screen.getByPlaceholderText('required'), nTrials)
+    await user.type(t.getByPlaceholderText('required'), nTrials)
   }
 }
 
@@ -123,10 +143,11 @@ describe('RobustnessPanel', () => {
     })
 
     render(<RobustnessPanel />)
-    await user.type(screen.getByPlaceholderText('required'), '50')
-    await user.click(screen.getByText('Run'))
+    const t = familiaA()
+    await user.type(t.getByPlaceholderText('required'), '50')
+    await user.click(t.getByText('Run'))
 
-    expect(screen.getByText(/source_dir is required/)).toBeInTheDocument()
+    expect(t.getByText(/source_dir is required/)).toBeInTheDocument()
     expect(runCalls).toHaveLength(0)
   })
 
@@ -142,9 +163,10 @@ describe('RobustnessPanel', () => {
 
     render(<RobustnessPanel />)
     await fillForm(user, { nTrials: '1' })
-    await user.click(screen.getByText('Run'))
+    const t = familiaA()
+    await user.click(t.getByText('Run'))
 
-    expect(screen.getByText(/n_trials must be >= 2/)).toBeInTheDocument()
+    expect(t.getByText(/n_trials must be >= 2/)).toBeInTheDocument()
     expect(runCalls).toHaveLength(0)
   })
 
@@ -160,7 +182,8 @@ describe('RobustnessPanel', () => {
 
     render(<RobustnessPanel />)
     await fillForm(user)
-    await user.click(screen.getByText('Run'))
+    const t = familiaA()
+    await user.click(t.getByText('Run'))
 
     await waitFor(() => {
       expect(runCalls).toHaveLength(1)
@@ -181,7 +204,8 @@ describe('RobustnessPanel', () => {
 
     render(<RobustnessPanel />)
     await fillForm(user)
-    await user.click(screen.getByText('Run'))
+    const t = familiaA()
+    await user.click(t.getByText('Run'))
 
     await waitFor(() => expect(intervalCallback).not.toBeNull())
 
@@ -189,8 +213,8 @@ describe('RobustnessPanel', () => {
       await intervalCallback()
     })
 
-    expect(await screen.findByText('ROBUST')).toBeInTheDocument()
-    expect(screen.getByText('0,72')).toBeInTheDocument() // dsr from OverfitStatsCard
+    expect(await t.findByText('ROBUST')).toBeInTheDocument()
+    expect(t.getByText('0,72')).toBeInTheDocument() // dsr from OverfitStatsCard
   })
 
   it('done result renders exit_model/execution_mode/validation_status provenance (A1, judgment-day round 2)', async () => {
@@ -203,16 +227,17 @@ describe('RobustnessPanel', () => {
 
     render(<RobustnessPanel />)
     await fillForm(user)
-    await user.click(screen.getByText('Run'))
+    const t = familiaA()
+    await user.click(t.getByText('Run'))
 
     await waitFor(() => expect(intervalCallback).not.toBeNull())
     await act(async () => {
       await intervalCallback()
     })
 
-    expect(await screen.findByText(/native_bracket/)).toBeInTheDocument()
-    expect(screen.getByText(/nautilus_trade_fill/)).toBeInTheDocument()
-    expect(screen.getByText(/VALIDATED/)).toBeInTheDocument()
+    expect(await t.findByText(/native_bracket/)).toBeInTheDocument()
+    expect(t.getByText(/nautilus_trade_fill/)).toBeInTheDocument()
+    expect(t.getByText(/VALIDATED/)).toBeInTheDocument()
   })
 
   it('running -> error renders error banner and stops polling', async () => {
@@ -229,14 +254,15 @@ describe('RobustnessPanel', () => {
 
     render(<RobustnessPanel />)
     await fillForm(user)
-    await user.click(screen.getByText('Run'))
+    const t = familiaA()
+    await user.click(t.getByText('Run'))
 
     await waitFor(() => expect(intervalCallback).not.toBeNull())
     await act(async () => {
       await intervalCallback()
     })
 
-    expect(await screen.findByText(/Exit code 1/)).toBeInTheDocument()
+    expect(await t.findByText(/Exit code 1/)).toBeInTheDocument()
     expect(clearIntervalSpy).toHaveBeenCalled()
   })
 
@@ -249,14 +275,15 @@ describe('RobustnessPanel', () => {
 
     render(<RobustnessPanel />)
     await fillForm(user)
-    await user.click(screen.getByText('Run'))
+    const t = familiaA()
+    await user.click(t.getByText('Run'))
 
     await waitFor(() => expect(intervalCallback).not.toBeNull())
     await act(async () => {
       await intervalCallback()
     })
 
-    expect(await screen.findByText(/backend may have restarted/)).toBeInTheDocument()
+    expect(await t.findByText(/backend may have restarted/)).toBeInTheDocument()
     expect(clearIntervalSpy).toHaveBeenCalled()
   })
 
@@ -272,9 +299,10 @@ describe('RobustnessPanel', () => {
 
     render(<RobustnessPanel />)
     await fillForm(user)
-    await user.click(screen.getByText('Run'))
+    const t = familiaA()
+    await user.click(t.getByText('Run'))
 
-    expect(await screen.findByText('n_trials required')).toBeInTheDocument()
+    expect(await t.findByText('n_trials required')).toBeInTheDocument()
   })
 
   it('422 response with the real FastAPI array-shaped detail renders a readable string, no crash', async () => {
@@ -293,9 +321,10 @@ describe('RobustnessPanel', () => {
 
     render(<RobustnessPanel />)
     await fillForm(user)
-    await user.click(screen.getByText('Run'))
+    const t = familiaA()
+    await user.click(t.getByText('Run'))
 
-    expect(await screen.findByText('field required')).toBeInTheDocument()
+    expect(await t.findByText('field required')).toBeInTheDocument()
   })
 
   it('poll HTTP 500 re-enables the form (Run button + inputs) and shows a re-runnable error', async () => {
@@ -307,17 +336,18 @@ describe('RobustnessPanel', () => {
 
     render(<RobustnessPanel />)
     await fillForm(user)
-    await user.click(screen.getByText('Run'))
+    const t = familiaA()
+    await user.click(t.getByText('Run'))
 
     await waitFor(() => expect(intervalCallback).not.toBeNull())
     await act(async () => {
       await intervalCallback()
     })
 
-    expect(await screen.findByText(/Please re-run/i)).toBeInTheDocument()
+    expect(await t.findByText(/Please re-run/i)).toBeInTheDocument()
     expect(clearIntervalSpy).toHaveBeenCalled()
-    expect(screen.getByText('Run')).not.toBeDisabled()
-    expect(screen.getByPlaceholderText(/results\/momentum_long/)).not.toBeDisabled()
+    expect(t.getByText('Run')).not.toBeDisabled()
+    expect(t.getByPlaceholderText(/results\/momentum_long/)).not.toBeDisabled()
   })
 
   it('poll network error (fetch rejects) re-enables the form and shows a re-runnable error', async () => {
@@ -335,17 +365,18 @@ describe('RobustnessPanel', () => {
 
     render(<RobustnessPanel />)
     await fillForm(user)
-    await user.click(screen.getByText('Run'))
+    const t = familiaA()
+    await user.click(t.getByText('Run'))
 
     await waitFor(() => expect(intervalCallback).not.toBeNull())
     await act(async () => {
       await intervalCallback()
     })
 
-    expect(await screen.findByText(/backend may have restarted/i)).toBeInTheDocument()
+    expect(await t.findByText(/backend may have restarted/i)).toBeInTheDocument()
     expect(clearIntervalSpy).toHaveBeenCalled()
-    expect(screen.getByText('Run')).not.toBeDisabled()
-    expect(screen.getByPlaceholderText(/results\/momentum_long/)).not.toBeDisabled()
+    expect(t.getByText('Run')).not.toBeDisabled()
+    expect(t.getByPlaceholderText(/results\/momentum_long/)).not.toBeDisabled()
   })
 
   it('unmount while polling clears the interval', async () => {
@@ -356,7 +387,8 @@ describe('RobustnessPanel', () => {
 
     const { unmount } = render(<RobustnessPanel />)
     await fillForm(user)
-    await user.click(screen.getByText('Run'))
+    const t = familiaA()
+    await user.click(t.getByText('Run'))
 
     await waitFor(() => expect(intervalCallback).not.toBeNull())
 
@@ -368,17 +400,23 @@ describe('RobustnessPanel', () => {
 describe('RobustnessPanel — tab switch', () => {
   it('defaults to the Familia A tab (unchanged behavior — regression)', () => {
     render(<RobustnessPanel />)
-    expect(screen.getByPlaceholderText(/results\/momentum_long/)).toBeInTheDocument()
+    expect(familiaA().getByPlaceholderText(/results\/momentum_long/)).toBeInTheDocument()
   })
 
-  it('switching to the WFO tab mounts the WFO launch form and unmounts the Familia A form', async () => {
+  it('switching to the WFO tab hides (not unmounts) the Familia A form and shows the WFO form', async () => {
     const user = userEvent.setup()
     render(<RobustnessPanel />)
     await user.click(screen.getByText('WFO'))
 
-    expect(screen.queryByPlaceholderText(/results\/momentum_long/)).not.toBeInTheDocument()
-    expect(screen.getByPlaceholderText('momentum_long')).toBeInTheDocument()
-    expect(screen.getByPlaceholderText('2026-01-01')).toBeInTheDocument()
+    // A6 (judgment-day): tabs stay mounted (hidden via CSS), never unmounted —
+    // so the Familia A form is still in the DOM, just not visible.
+    const familiaAContainer = screen.getByTestId('tab-panel-familiaA')
+    expect(familiaA().getByPlaceholderText(/results\/momentum_long/)).toBeInTheDocument()
+    expect(familiaAContainer).toHaveStyle({ display: 'none' })
+    expect(screen.getByTestId('tab-panel-wfo')).toHaveStyle({ display: 'block' })
+    const t = wfoPanel()
+    expect(t.getByPlaceholderText('momentum_long')).toBeInTheDocument()
+    expect(t.getByPlaceholderText('2026-01-01')).toBeInTheDocument()
   })
 
   it('switching to the Scenarios tab mounts the scenarios launch form', async () => {
@@ -386,8 +424,9 @@ describe('RobustnessPanel — tab switch', () => {
     render(<RobustnessPanel />)
     await user.click(screen.getByText('Scenarios'))
 
-    expect(screen.getByPlaceholderText('momentum_long')).toBeInTheDocument()
-    expect(screen.getByText('Fees %:')).toBeInTheDocument()
+    const t = scenariosPanel()
+    expect(t.getByPlaceholderText('momentum_long')).toBeInTheDocument()
+    expect(t.getByText('Fees %:')).toBeInTheDocument()
   })
 
   it('switching back to Familia A restores its (fresh) launch form, no crash', async () => {
@@ -396,7 +435,34 @@ describe('RobustnessPanel — tab switch', () => {
     await user.click(screen.getByText('WFO'))
     await user.click(screen.getByText('Familia A'))
 
-    expect(screen.getByPlaceholderText(/results\/momentum_long/)).toBeInTheDocument()
+    expect(familiaA().getByPlaceholderText(/results\/momentum_long/)).toBeInTheDocument()
+  })
+
+  it('switching tabs away and back preserves a launched WFO job (A6, judgment-day)', async () => {
+    const user = userEvent.setup()
+    global.fetch = _mockFetch({
+      '/api/robustness/wfo/run': { job_id: 'wfo_persist', status: 'running' },
+    })
+
+    render(<RobustnessPanel />)
+    await user.click(screen.getByText('WFO'))
+    const t = wfoPanel()
+    await user.type(t.getByPlaceholderText('momentum_long'), 'momentum_long')
+    await user.type(t.getByPlaceholderText('2026-01-01'), '2026-01-01')
+    await user.type(t.getByPlaceholderText('2026-06-30'), '2026-06-30')
+    await user.click(t.getByText('Run'))
+
+    await waitFor(() => {
+      expect(t.getByText(/job_id: wfo_persist/)).toBeInTheDocument()
+    })
+
+    // Switch away to another tab (unmounting the OLD conditional-render
+    // implementation would have dropped the running job) and back.
+    await user.click(screen.getByText('Scenarios'))
+    await user.click(screen.getByText('WFO'))
+
+    expect(wfoPanel().getByText(/job_id: wfo_persist/)).toBeInTheDocument()
+    expect(wfoPanel().getByText(/RUNNING/)).toBeInTheDocument()
   })
 
   it('WFO tab: submitting without strategy shows inline validation error, does NOT POST /wfo/run', async () => {
@@ -411,12 +477,73 @@ describe('RobustnessPanel — tab switch', () => {
 
     render(<RobustnessPanel />)
     await user.click(screen.getByText('WFO'))
-    await user.type(screen.getByPlaceholderText('2026-01-01'), '2026-01-01')
-    await user.type(screen.getByPlaceholderText('2026-06-30'), '2026-06-30')
-    await user.click(screen.getByText('Run'))
+    const t = wfoPanel()
+    await user.type(t.getByPlaceholderText('2026-01-01'), '2026-01-01')
+    await user.type(t.getByPlaceholderText('2026-06-30'), '2026-06-30')
+    await user.click(t.getByText('Run'))
 
-    expect(screen.getByText(/strategy is required/)).toBeInTheDocument()
+    expect(t.getByText(/strategy is required/)).toBeInTheDocument()
     expect(runCalls).toHaveLength(0)
+  })
+
+  it('WFO tab: optimize checkbox includes optimize:true + n_trials in the POST body', async () => {
+    const user = userEvent.setup()
+    const runCalls = []
+    global.fetch = _mockFetch({
+      '/api/robustness/wfo/run': (path, init) => {
+        runCalls.push(JSON.parse(init.body))
+        return { job_id: 'wfo_opt', status: 'running' }
+      },
+    })
+
+    render(<RobustnessPanel />)
+    await user.click(screen.getByText('WFO'))
+    const t = wfoPanel()
+    await user.type(t.getByPlaceholderText('momentum_long'), 'momentum_long')
+    await user.type(t.getByPlaceholderText('2026-01-01'), '2026-01-01')
+    await user.type(t.getByPlaceholderText('2026-06-30'), '2026-06-30')
+    // N trials field shares placeholder "optional" with several other
+    // fields (K folds, IS/OOS days, capital, leverage...) — locate it via
+    // its label association instead of the placeholder.
+    const nTrialsInput = t.getByText('N trials:').parentElement.querySelector('input')
+    await user.type(nTrialsInput, '30')
+    await user.click(t.getByText(/Optimize \(Optuna TPE\)/))
+    await user.click(t.getByText('Run'))
+
+    await waitFor(() => {
+      expect(runCalls).toHaveLength(1)
+      expect(runCalls[0]).toMatchObject({
+        strategy: 'momentum_long',
+        from: '2026-01-01',
+        to: '2026-06-30',
+        n_trials: 30,
+        optimize: true,
+      })
+    })
+  })
+
+  it('WFO tab: unchecked optimize does NOT send optimize in the POST body', async () => {
+    const user = userEvent.setup()
+    const runCalls = []
+    global.fetch = _mockFetch({
+      '/api/robustness/wfo/run': (path, init) => {
+        runCalls.push(JSON.parse(init.body))
+        return { job_id: 'wfo_fixed', status: 'running' }
+      },
+    })
+
+    render(<RobustnessPanel />)
+    await user.click(screen.getByText('WFO'))
+    const t = wfoPanel()
+    await user.type(t.getByPlaceholderText('momentum_long'), 'momentum_long')
+    await user.type(t.getByPlaceholderText('2026-01-01'), '2026-01-01')
+    await user.type(t.getByPlaceholderText('2026-06-30'), '2026-06-30')
+    await user.click(t.getByText('Run'))
+
+    await waitFor(() => {
+      expect(runCalls).toHaveLength(1)
+      expect(runCalls[0].optimize).toBeUndefined()
+    })
   })
 
   it('WFO tab: full run lifecycle POSTs /wfo/run, polls status, fetches result, renders WfoFoldsTable + SensitivityHeatmap', async () => {
@@ -428,7 +555,7 @@ describe('RobustnessPanel — tab switch', () => {
           fold_id: 1,
           is_metrics: { total_pnl_pct: 5, sharpe_ratio: 1.1, win_rate: 55, max_drawdown_pct: -5 },
           oos_metrics: { total_pnl_pct: 2, sharpe_ratio: 0.5, win_rate: 48, max_drawdown_pct: -8 },
-          decay_pct: -60,
+          decay_pct: -0.6,
           is_window: ['2026-01-01', '2026-02-01'],
           oos_window: ['2026-02-02', '2026-02-16'],
           params: { threshold: 0.5 },
@@ -437,7 +564,7 @@ describe('RobustnessPanel — tab switch', () => {
         },
       ],
       oos_profitable_count: 1,
-      median_decay_pct: -60,
+      median_decay_pct: -0.6,
       verdict: 'WARNING',
       dsr: 0.5,
       dsr_incomplete: false,
@@ -451,17 +578,18 @@ describe('RobustnessPanel — tab switch', () => {
 
     render(<RobustnessPanel />)
     await user.click(screen.getByText('WFO'))
-    await user.type(screen.getByPlaceholderText('momentum_long'), 'momentum_long')
-    await user.type(screen.getByPlaceholderText('2026-01-01'), '2026-01-01')
-    await user.type(screen.getByPlaceholderText('2026-06-30'), '2026-06-30')
-    await user.click(screen.getByText('Run'))
+    const t = wfoPanel()
+    await user.type(t.getByPlaceholderText('momentum_long'), 'momentum_long')
+    await user.type(t.getByPlaceholderText('2026-01-01'), '2026-01-01')
+    await user.type(t.getByPlaceholderText('2026-06-30'), '2026-06-30')
+    await user.click(t.getByText('Run'))
 
     await waitFor(() => expect(intervalCallback).not.toBeNull())
     await act(async () => {
       await intervalCallback()
     })
 
-    expect(await screen.findByText('WARNING')).toBeInTheDocument()
+    expect(await t.findByText('WARNING')).toBeInTheDocument()
   })
 
   it('Scenarios tab: full run lifecycle POSTs /scenarios/run, polls status, fetches result, renders ScenarioStressTable', async () => {
@@ -473,8 +601,8 @@ describe('RobustnessPanel — tab switch', () => {
           name: 'high_fees',
           fees_multiplier: 2,
           slippage_multiplier: 1,
-          retention_pct: 90,
-          degradation_pct: -10,
+          retention_pct: 0.9,
+          degradation_pct: -0.1,
           sign_flipped: false,
           passed: true,
         },
@@ -492,17 +620,18 @@ describe('RobustnessPanel — tab switch', () => {
 
     render(<RobustnessPanel />)
     await user.click(screen.getByText('Scenarios'))
-    await user.type(screen.getByPlaceholderText('momentum_long'), 'momentum_long')
-    await user.type(screen.getByPlaceholderText('2026-01-01'), '2026-01-01')
-    await user.type(screen.getByPlaceholderText('2026-06-30'), '2026-06-30')
-    await user.click(screen.getByText('Run'))
+    const t = scenariosPanel()
+    await user.type(t.getByPlaceholderText('momentum_long'), 'momentum_long')
+    await user.type(t.getByPlaceholderText('2026-01-01'), '2026-01-01')
+    await user.type(t.getByPlaceholderText('2026-06-30'), '2026-06-30')
+    await user.click(t.getByText('Run'))
 
     await waitFor(() => expect(intervalCallback).not.toBeNull())
     await act(async () => {
       await intervalCallback()
     })
 
-    expect(await screen.findByText('ROBUST')).toBeInTheDocument()
-    expect(screen.getByText('high_fees')).toBeInTheDocument()
+    expect(await t.findByText('ROBUST')).toBeInTheDocument()
+    expect(t.getByText('high_fees')).toBeInTheDocument()
   })
 })
