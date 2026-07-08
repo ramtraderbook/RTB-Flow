@@ -71,6 +71,23 @@ except ImportError:
     _NAUTILUS_ROBUSTNESS_AVAILABLE = False
     nautilus_robustness_router = None
 
+# WFO (Familia B) + Scenario stress (Paso 6C) robustness HTTP feed — additive
+# siblings of the Familia A router above, sharing the same import-guard shape
+# (openspec/changes/paso6-robustness-wfo-scenario-ui).
+try:
+    from backend_nautilus.api.wfo_routes import router as nautilus_wfo_router
+    _NAUTILUS_WFO_AVAILABLE = True
+except ImportError:
+    _NAUTILUS_WFO_AVAILABLE = False
+    nautilus_wfo_router = None
+
+try:
+    from backend_nautilus.api.scenarios_routes import router as nautilus_scenarios_router
+    _NAUTILUS_SCENARIOS_AVAILABLE = True
+except ImportError:
+    _NAUTILUS_SCENARIOS_AVAILABLE = False
+    nautilus_scenarios_router = None
+
 from backend.signals import SignalEngine
 from backend.runtime_limits import (
     WS_CRITICAL_EVENT_QUEUE_MAXSIZE,
@@ -1590,6 +1607,10 @@ if _NAUTILUS_LIVE_AVAILABLE and nautilus_live_router is not None:
     app.include_router(nautilus_live_router)
 if _NAUTILUS_ROBUSTNESS_AVAILABLE and nautilus_robustness_router is not None:
     app.include_router(nautilus_robustness_router)
+if _NAUTILUS_WFO_AVAILABLE and nautilus_wfo_router is not None:
+    app.include_router(nautilus_wfo_router)
+if _NAUTILUS_SCENARIOS_AVAILABLE and nautilus_scenarios_router is not None:
+    app.include_router(nautilus_scenarios_router)
 
 
 if __name__ == "__main__":

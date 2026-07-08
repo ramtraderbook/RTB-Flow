@@ -1,15 +1,26 @@
 /**
- * RobustnessPanel — launch form + poll state machine for the Paso 6
- * Familia A robustness analysis (`/api/robustness/*`).
+ * RobustnessPanel — tab switch (Familia A | WFO | Scenarios) + launch form +
+ * poll state machine for the Paso 6 Robustness suite.
  *
- * Lifecycle mirrors CachePanel.tsx: useState/useRef poll timer, API_BASE='',
+ * Familia A (`/api/robustness/*`) keeps its exact original behavior —
+ * lifecycle mirrors CachePanel.tsx: useState/useRef poll timer, API_BASE='',
  * setInterval(2000) while status==='running', stop + cleanup on terminal
  * state (done/error/404) or unmount.
+ *
+ * The WFO and Scenarios tabs (`/api/robustness/wfo/*` and
+ * `/api/robustness/scenarios/*`) are each a clone of that exact state
+ * machine, retargeted at their own endpoint group + result components.
+ * Neither feed carries a cache flag — both WFO and Scenario runs MUST be a
+ * fresh Replay Nautilus (`nautilus_trade_fill`), never Cribado (CLAUDE.md:
+ * "Cribado NUNCA para PnL/WR").
  */
 import { useState, useEffect, useRef } from 'react'
 import VerdictBadge from './VerdictBadge'
 import OverfitStatsCard from './OverfitStatsCard'
 import MonteCarloFanChart from './MonteCarloFanChart'
+import WfoFoldsTable from './WfoFoldsTable'
+import SensitivityHeatmap from './SensitivityHeatmap'
+import ScenarioStressTable from './ScenarioStressTable'
 import { formatNumber, formatPnl } from '../../utils/formatNumber'
 
 const API_BASE = ''
@@ -30,6 +41,17 @@ const styles = {
     textTransform: 'uppercase' as const,
     marginBottom: 10,
   },
+  tabRow: { display: 'flex', gap: 6, marginBottom: 10 },
+  tabBtn: (active: boolean) => ({
+    background: active ? '#0ea5e9' : '#0f172a',
+    border: '1px solid ' + (active ? '#0ea5e9' : '#374151'),
+    borderRadius: 4,
+    color: active ? 'white' : '#9ca3af',
+    fontSize: 11,
+    fontWeight: 'bold' as const,
+    padding: '5px 10px',
+    cursor: 'pointer',
+  }),
   formRow: { display: 'flex', gap: 6, alignItems: 'center', marginBottom: 6, flexWrap: 'wrap' as const },
   label: { color: '#9ca3af', fontSize: 10, minWidth: 90 },
   input: {
@@ -128,7 +150,9 @@ function normalizeErrorDetail(detail: unknown, status: number): string {
   return `HTTP ${status}`
 }
 
-function RobustnessPanel() {
+type Tab = 'familiaA' | 'wfo' | 'scenarios'
+
+function FamiliaATab() {
   const [sourceDir, setSourceDir] = useState('')
   const [nTrials, setNTrials] = useState('')
   const [seed, setSeed] = useState('')
@@ -276,9 +300,7 @@ function RobustnessPanel() {
   const isRunning = job?.status === 'running'
 
   return (
-    <div className="bg-panel" style={styles.panel}>
-      <div style={styles.title}>Robustness Analysis (Familia A)</div>
-
+    <>
       <div style={styles.formRow}>
         <span style={styles.label}>Source dir:</span>
         <input
@@ -403,6 +425,489 @@ function RobustnessPanel() {
           )}
         </div>
       )}
+    </>
+  )
+}
+
+function WfoTab() {
+  const [strategy, setStrategy] = useState('')
+  const [fromDate, setFromDate] = useState('')
+  const [toDate, setToDate] = useState('')
+  const [kFolds, setKFolds] = useState('')
+  const [isDays, setIsDays] = useState('')
+  const [oosDays, setOosDays] = useState('')
+  const [purgeDays, setPurgeDays] = useState('')
+  const [embargoDays, setEmbargoDays] = useState('')
+  const [nTrials, setNTrials] = useState('')
+  const [seed, setSeed] = useState('')
+  const [capital, setCapital] = useState('')
+  const [leverage, setLeverage] = useState('')
+
+  const [formError, setFormError] = useState<string | null>(null)
+  const [job, setJob] = useState<any>(null)
+  const [result, setResult] = useState<any>(null)
+  const [error, setError] = useState<string | null>(null)
+  const [expired, setExpired] = useState(false)
+  const [busy, setBusy] = useState(false)
+
+  const pollTimer = useRef<any>(null)
+
+  const stopPolling = () => {
+    if (pollTimer.current) {
+      clearInterval(pollTimer.current)
+      pollTimer.current = null
+    }
+  }
+
+  const fetchResult = async (jobId: string) => {
+    try {
+      const r = await fetch(`${API_BASE}/api/robustness/wfo/result/${jobId}`)
+      if (!r.ok) {
+        const detail = await r.json().catch(() => ({}))
+        throw new Error(detail.detail || `HTTP ${r.status}`)
+      }
+      const j = await r.json()
+      setResult(j)
+    } catch (e: any) {
+      setError(`Result: ${e.message}`)
+    }
+  }
+
+  const pollStatus = async (jobId: string) => {
+    try {
+      const r = await fetch(`${API_BASE}/api/robustness/wfo/status/${jobId}`)
+      if (r.status === 404) {
+        stopPolling()
+        setExpired(true)
+        setJob((prev: any) => (prev ? { ...prev, status: 'not_found' } : prev))
+        return
+      }
+      if (!r.ok) {
+        stopPolling()
+        setJob((prev: any) => (prev ? { ...prev, status: 'error' } : prev))
+        setError(`Status: HTTP ${r.status} — polling failed; the backend may be unavailable. Please re-run.`)
+        return
+      }
+      const j = await r.json()
+      setJob(j)
+      if (j.status === 'done') {
+        stopPolling()
+        await fetchResult(jobId)
+      } else if (j.status === 'error') {
+        stopPolling()
+        setError(j.error || 'WFO job failed')
+      }
+    } catch (e: any) {
+      stopPolling()
+      setJob((prev: any) => (prev ? { ...prev, status: 'error' } : prev))
+      setError(`Status: ${e.message} — the backend may have restarted; please re-run.`)
+    }
+  }
+
+  useEffect(() => {
+    if (!job?.job_id || job.status !== 'running') return
+    stopPolling()
+    pollTimer.current = setInterval(() => pollStatus(job.job_id), POLL_INTERVAL_MS)
+    return () => stopPolling()
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [job?.job_id, job?.status])
+
+  useEffect(() => {
+    return () => stopPolling()
+  }, [])
+
+  const handleLaunch = async () => {
+    setFormError(null)
+    setError(null)
+    setExpired(false)
+    setResult(null)
+
+    if (!strategy.trim()) {
+      setFormError('strategy is required')
+      return
+    }
+    if (!fromDate.trim()) {
+      setFormError('from is required')
+      return
+    }
+    if (!toDate.trim()) {
+      setFormError('to is required')
+      return
+    }
+
+    const body: any = {
+      strategy: strategy.trim(),
+      from: fromDate.trim(),
+      to: toDate.trim(),
+    }
+    if (kFolds !== '') body.k_folds = parseInt(kFolds, 10)
+    if (isDays !== '') body.is_days = parseInt(isDays, 10)
+    if (oosDays !== '') body.oos_days = parseInt(oosDays, 10)
+    if (purgeDays !== '') body.purge_days = parseInt(purgeDays, 10)
+    if (embargoDays !== '') body.embargo_days = parseInt(embargoDays, 10)
+    if (nTrials !== '') body.n_trials = parseInt(nTrials, 10)
+    if (seed !== '') body.seed = parseInt(seed, 10)
+    if (capital !== '') body.capital = parseFloat(capital)
+    if (leverage !== '') body.leverage = parseFloat(leverage)
+
+    setBusy(true)
+    try {
+      const r = await fetch(`${API_BASE}/api/robustness/wfo/run`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      })
+      if (!r.ok) {
+        const detail = await r.json().catch(() => ({}))
+        const msg = normalizeErrorDetail(detail.detail, r.status)
+        if (r.status === 422) {
+          setFormError(msg)
+        } else {
+          setError(msg)
+        }
+        return
+      }
+      const j = await r.json()
+      setJob(j)
+    } catch (e: any) {
+      setError(`Launch: ${e.message}`)
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const isRunning = job?.status === 'running'
+
+  return (
+    <>
+      <div style={styles.formRow}>
+        <span style={styles.label}>Strategy:</span>
+        <input
+          style={styles.input}
+          type="text"
+          value={strategy}
+          onChange={(e) => setStrategy(e.target.value)}
+          placeholder="momentum_long"
+          disabled={isRunning}
+        />
+      </div>
+      <div style={styles.formRow}>
+        <span style={styles.label}>From:</span>
+        <input
+          style={styles.input}
+          type="text"
+          value={fromDate}
+          onChange={(e) => setFromDate(e.target.value)}
+          placeholder="2026-01-01"
+          disabled={isRunning}
+        />
+        <span style={styles.label}>To:</span>
+        <input
+          style={styles.input}
+          type="text"
+          value={toDate}
+          onChange={(e) => setToDate(e.target.value)}
+          placeholder="2026-06-30"
+          disabled={isRunning}
+        />
+      </div>
+      <div style={styles.formRow}>
+        <span style={styles.label}>K folds:</span>
+        <input style={styles.input} type="number" value={kFolds} onChange={(e) => setKFolds(e.target.value)} placeholder="optional" disabled={isRunning} />
+        <span style={styles.label}>IS days:</span>
+        <input style={styles.input} type="number" value={isDays} onChange={(e) => setIsDays(e.target.value)} placeholder="optional" disabled={isRunning} />
+        <span style={styles.label}>OOS days:</span>
+        <input style={styles.input} type="number" value={oosDays} onChange={(e) => setOosDays(e.target.value)} placeholder="optional" disabled={isRunning} />
+      </div>
+      <div style={styles.formRow}>
+        <span style={styles.label}>Purge days:</span>
+        <input style={styles.input} type="number" value={purgeDays} onChange={(e) => setPurgeDays(e.target.value)} placeholder="optional" disabled={isRunning} />
+        <span style={styles.label}>Embargo days:</span>
+        <input style={styles.input} type="number" value={embargoDays} onChange={(e) => setEmbargoDays(e.target.value)} placeholder="optional" disabled={isRunning} />
+      </div>
+      <div style={styles.formRow}>
+        <span style={styles.label}>N trials:</span>
+        <input style={styles.input} type="number" value={nTrials} onChange={(e) => setNTrials(e.target.value)} placeholder="optional" disabled={isRunning} />
+        <span style={styles.label}>Seed:</span>
+        <input style={styles.input} type="number" value={seed} onChange={(e) => setSeed(e.target.value)} placeholder="42" disabled={isRunning} />
+      </div>
+      <div style={styles.formRow}>
+        <span style={styles.label}>Capital:</span>
+        <input style={styles.input} type="number" value={capital} onChange={(e) => setCapital(e.target.value)} placeholder="optional" disabled={isRunning} />
+        <span style={styles.label}>Leverage:</span>
+        <input style={styles.input} type="number" value={leverage} onChange={(e) => setLeverage(e.target.value)} placeholder="optional" disabled={isRunning} />
+      </div>
+
+      {formError && <div style={styles.fieldError}>{formError}</div>}
+
+      <div style={styles.formRow}>
+        <button style={styles.btn} onClick={handleLaunch} disabled={busy || isRunning}>
+          Run
+        </button>
+      </div>
+
+      {job && (
+        <div style={styles.jobBox}>
+          job_id: {job.job_id} · status: {String(job.status).toUpperCase()}
+        </div>
+      )}
+
+      {expired && (
+        <div style={styles.expiredBanner}>
+          Job not found — the backend may have restarted; please re-run.
+        </div>
+      )}
+
+      {error && <div style={styles.banner}>{error}</div>}
+
+      {result && (
+        <div style={styles.resultGrid}>
+          <WfoFoldsTable report={result} />
+          <SensitivityHeatmap folds={result.folds} />
+        </div>
+      )}
+    </>
+  )
+}
+
+function ScenariosTab() {
+  const [strategy, setStrategy] = useState('')
+  const [fromDate, setFromDate] = useState('')
+  const [toDate, setToDate] = useState('')
+  const [capital, setCapital] = useState('')
+  const [leverage, setLeverage] = useState('')
+  const [feesPct, setFeesPct] = useState('')
+  const [slippagePct, setSlippagePct] = useState('')
+
+  const [formError, setFormError] = useState<string | null>(null)
+  const [job, setJob] = useState<any>(null)
+  const [result, setResult] = useState<any>(null)
+  const [error, setError] = useState<string | null>(null)
+  const [expired, setExpired] = useState(false)
+  const [busy, setBusy] = useState(false)
+
+  const pollTimer = useRef<any>(null)
+
+  const stopPolling = () => {
+    if (pollTimer.current) {
+      clearInterval(pollTimer.current)
+      pollTimer.current = null
+    }
+  }
+
+  const fetchResult = async (jobId: string) => {
+    try {
+      const r = await fetch(`${API_BASE}/api/robustness/scenarios/result/${jobId}`)
+      if (!r.ok) {
+        const detail = await r.json().catch(() => ({}))
+        throw new Error(detail.detail || `HTTP ${r.status}`)
+      }
+      const j = await r.json()
+      setResult(j)
+    } catch (e: any) {
+      setError(`Result: ${e.message}`)
+    }
+  }
+
+  const pollStatus = async (jobId: string) => {
+    try {
+      const r = await fetch(`${API_BASE}/api/robustness/scenarios/status/${jobId}`)
+      if (r.status === 404) {
+        stopPolling()
+        setExpired(true)
+        setJob((prev: any) => (prev ? { ...prev, status: 'not_found' } : prev))
+        return
+      }
+      if (!r.ok) {
+        stopPolling()
+        setJob((prev: any) => (prev ? { ...prev, status: 'error' } : prev))
+        setError(`Status: HTTP ${r.status} — polling failed; the backend may be unavailable. Please re-run.`)
+        return
+      }
+      const j = await r.json()
+      setJob(j)
+      if (j.status === 'done') {
+        stopPolling()
+        await fetchResult(jobId)
+      } else if (j.status === 'error') {
+        stopPolling()
+        setError(j.error || 'Scenario job failed')
+      }
+    } catch (e: any) {
+      stopPolling()
+      setJob((prev: any) => (prev ? { ...prev, status: 'error' } : prev))
+      setError(`Status: ${e.message} — the backend may have restarted; please re-run.`)
+    }
+  }
+
+  useEffect(() => {
+    if (!job?.job_id || job.status !== 'running') return
+    stopPolling()
+    pollTimer.current = setInterval(() => pollStatus(job.job_id), POLL_INTERVAL_MS)
+    return () => stopPolling()
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [job?.job_id, job?.status])
+
+  useEffect(() => {
+    return () => stopPolling()
+  }, [])
+
+  const handleLaunch = async () => {
+    setFormError(null)
+    setError(null)
+    setExpired(false)
+    setResult(null)
+
+    if (!strategy.trim()) {
+      setFormError('strategy is required')
+      return
+    }
+    if (!fromDate.trim()) {
+      setFormError('from is required')
+      return
+    }
+    if (!toDate.trim()) {
+      setFormError('to is required')
+      return
+    }
+
+    const body: any = {
+      strategy: strategy.trim(),
+      from: fromDate.trim(),
+      to: toDate.trim(),
+    }
+    if (capital !== '') body.capital = parseFloat(capital)
+    if (leverage !== '') body.leverage = parseFloat(leverage)
+    if (feesPct !== '') body.fees_pct = parseFloat(feesPct)
+    if (slippagePct !== '') body.slippage_pct = parseFloat(slippagePct)
+
+    setBusy(true)
+    try {
+      const r = await fetch(`${API_BASE}/api/robustness/scenarios/run`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      })
+      if (!r.ok) {
+        const detail = await r.json().catch(() => ({}))
+        const msg = normalizeErrorDetail(detail.detail, r.status)
+        if (r.status === 422) {
+          setFormError(msg)
+        } else {
+          setError(msg)
+        }
+        return
+      }
+      const j = await r.json()
+      setJob(j)
+    } catch (e: any) {
+      setError(`Launch: ${e.message}`)
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const isRunning = job?.status === 'running'
+
+  return (
+    <>
+      <div style={styles.formRow}>
+        <span style={styles.label}>Strategy:</span>
+        <input
+          style={styles.input}
+          type="text"
+          value={strategy}
+          onChange={(e) => setStrategy(e.target.value)}
+          placeholder="momentum_long"
+          disabled={isRunning}
+        />
+      </div>
+      <div style={styles.formRow}>
+        <span style={styles.label}>From:</span>
+        <input
+          style={styles.input}
+          type="text"
+          value={fromDate}
+          onChange={(e) => setFromDate(e.target.value)}
+          placeholder="2026-01-01"
+          disabled={isRunning}
+        />
+        <span style={styles.label}>To:</span>
+        <input
+          style={styles.input}
+          type="text"
+          value={toDate}
+          onChange={(e) => setToDate(e.target.value)}
+          placeholder="2026-06-30"
+          disabled={isRunning}
+        />
+      </div>
+      <div style={styles.formRow}>
+        <span style={styles.label}>Capital:</span>
+        <input style={styles.input} type="number" value={capital} onChange={(e) => setCapital(e.target.value)} placeholder="optional" disabled={isRunning} />
+        <span style={styles.label}>Leverage:</span>
+        <input style={styles.input} type="number" value={leverage} onChange={(e) => setLeverage(e.target.value)} placeholder="optional" disabled={isRunning} />
+      </div>
+      <div style={styles.formRow}>
+        <span style={styles.label}>Fees %:</span>
+        <input style={styles.input} type="number" value={feesPct} onChange={(e) => setFeesPct(e.target.value)} placeholder="optional" disabled={isRunning} />
+        <span style={styles.label}>Slippage %:</span>
+        <input style={styles.input} type="number" value={slippagePct} onChange={(e) => setSlippagePct(e.target.value)} placeholder="optional" disabled={isRunning} />
+      </div>
+
+      {formError && <div style={styles.fieldError}>{formError}</div>}
+
+      <div style={styles.formRow}>
+        <button style={styles.btn} onClick={handleLaunch} disabled={busy || isRunning}>
+          Run
+        </button>
+      </div>
+
+      {job && (
+        <div style={styles.jobBox}>
+          job_id: {job.job_id} · status: {String(job.status).toUpperCase()}
+        </div>
+      )}
+
+      {expired && (
+        <div style={styles.expiredBanner}>
+          Job not found — the backend may have restarted; please re-run.
+        </div>
+      )}
+
+      {error && <div style={styles.banner}>{error}</div>}
+
+      {result && (
+        <div style={styles.resultGrid}>
+          <ScenarioStressTable report={result} />
+        </div>
+      )}
+    </>
+  )
+}
+
+function RobustnessPanel() {
+  const [activeTab, setActiveTab] = useState<Tab>('familiaA')
+
+  return (
+    <div className="bg-panel" style={styles.panel}>
+      <div style={styles.title}>Robustness Analysis</div>
+
+      <div style={styles.tabRow}>
+        <button style={styles.tabBtn(activeTab === 'familiaA')} onClick={() => setActiveTab('familiaA')}>
+          Familia A
+        </button>
+        <button style={styles.tabBtn(activeTab === 'wfo')} onClick={() => setActiveTab('wfo')}>
+          WFO
+        </button>
+        <button style={styles.tabBtn(activeTab === 'scenarios')} onClick={() => setActiveTab('scenarios')}>
+          Scenarios
+        </button>
+      </div>
+
+      {activeTab === 'familiaA' && <FamiliaATab />}
+      {activeTab === 'wfo' && <WfoTab />}
+      {activeTab === 'scenarios' && <ScenariosTab />}
     </div>
   )
 }

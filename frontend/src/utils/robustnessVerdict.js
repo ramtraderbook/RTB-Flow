@@ -21,6 +21,17 @@ export const VERDICT_COLORS = {
   // test". Reusing REJECT's red here would misread insufficient data as a
   // rejected strategy.
   INSUFFICIENT: { bg: '#4b5563', fg: '#f3f4f6' },
+  // WFO/Scenario feed (Paso 6B/6C): `verdict` (WfoReport: PASS/WARNING/FAIL)
+  // and `promotion_gate` (ScenarioReport: reuses ROBUST/CAUTION/REJECT above
+  // + INCONCLUSIVE) are backend-computed and rendered VERBATIM — never
+  // recomputed client-side. PASS/WARNING/FAIL reuse the same semantic
+  // colors as ROBUST/CAUTION/REJECT (green/amber/red). INCONCLUSIVE is
+  // "can't tell" (no trades / non-positive baseline / no scenarios),
+  // deliberately neutral gray like INSUFFICIENT, NOT red.
+  PASS: { bg: '#16a34a', fg: '#f0fdf4' },
+  WARNING: { bg: '#fbbf24', fg: '#1c1400' },
+  FAIL: { bg: '#dc2626', fg: '#fef2f2' },
+  INCONCLUSIVE: { bg: '#4b5563', fg: '#f3f4f6' },
 }
 
 /**

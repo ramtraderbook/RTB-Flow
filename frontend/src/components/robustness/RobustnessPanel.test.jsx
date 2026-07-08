@@ -364,3 +364,145 @@ describe('RobustnessPanel', () => {
     expect(clearIntervalSpy).toHaveBeenCalledWith(999)
   })
 })
+
+describe('RobustnessPanel — tab switch', () => {
+  it('defaults to the Familia A tab (unchanged behavior — regression)', () => {
+    render(<RobustnessPanel />)
+    expect(screen.getByPlaceholderText(/results\/momentum_long/)).toBeInTheDocument()
+  })
+
+  it('switching to the WFO tab mounts the WFO launch form and unmounts the Familia A form', async () => {
+    const user = userEvent.setup()
+    render(<RobustnessPanel />)
+    await user.click(screen.getByText('WFO'))
+
+    expect(screen.queryByPlaceholderText(/results\/momentum_long/)).not.toBeInTheDocument()
+    expect(screen.getByPlaceholderText('momentum_long')).toBeInTheDocument()
+    expect(screen.getByPlaceholderText('2026-01-01')).toBeInTheDocument()
+  })
+
+  it('switching to the Scenarios tab mounts the scenarios launch form', async () => {
+    const user = userEvent.setup()
+    render(<RobustnessPanel />)
+    await user.click(screen.getByText('Scenarios'))
+
+    expect(screen.getByPlaceholderText('momentum_long')).toBeInTheDocument()
+    expect(screen.getByText('Fees %:')).toBeInTheDocument()
+  })
+
+  it('switching back to Familia A restores its (fresh) launch form, no crash', async () => {
+    const user = userEvent.setup()
+    render(<RobustnessPanel />)
+    await user.click(screen.getByText('WFO'))
+    await user.click(screen.getByText('Familia A'))
+
+    expect(screen.getByPlaceholderText(/results\/momentum_long/)).toBeInTheDocument()
+  })
+
+  it('WFO tab: submitting without strategy shows inline validation error, does NOT POST /wfo/run', async () => {
+    const user = userEvent.setup()
+    const runCalls = []
+    global.fetch = _mockFetch({
+      '/api/robustness/wfo/run': (path, init) => {
+        runCalls.push(JSON.parse(init.body))
+        return { job_id: 'wfo_1', status: 'running' }
+      },
+    })
+
+    render(<RobustnessPanel />)
+    await user.click(screen.getByText('WFO'))
+    await user.type(screen.getByPlaceholderText('2026-01-01'), '2026-01-01')
+    await user.type(screen.getByPlaceholderText('2026-06-30'), '2026-06-30')
+    await user.click(screen.getByText('Run'))
+
+    expect(screen.getByText(/strategy is required/)).toBeInTheDocument()
+    expect(runCalls).toHaveLength(0)
+  })
+
+  it('WFO tab: full run lifecycle POSTs /wfo/run, polls status, fetches result, renders WfoFoldsTable + SensitivityHeatmap', async () => {
+    const user = userEvent.setup()
+    const wfoResult = {
+      schema_version: 'familia_b_wfo/4',
+      folds: [
+        {
+          fold_id: 1,
+          is_metrics: { total_pnl_pct: 5, sharpe_ratio: 1.1, win_rate: 55, max_drawdown_pct: -5 },
+          oos_metrics: { total_pnl_pct: 2, sharpe_ratio: 0.5, win_rate: 48, max_drawdown_pct: -8 },
+          decay_pct: -60,
+          is_window: ['2026-01-01', '2026-02-01'],
+          oos_window: ['2026-02-02', '2026-02-16'],
+          params: { threshold: 0.5 },
+          candidate_params: [{ threshold: 0.5 }],
+          overfit_stats: { dsr: 0.5 },
+        },
+      ],
+      oos_profitable_count: 1,
+      median_decay_pct: -60,
+      verdict: 'WARNING',
+      dsr: 0.5,
+      dsr_incomplete: false,
+      decay_incomplete: false,
+    }
+    global.fetch = _mockFetch({
+      '/api/robustness/wfo/run': { job_id: 'wfo_1', status: 'running' },
+      '/api/robustness/wfo/status/wfo_1': { job_id: 'wfo_1', status: 'done', returncode: 0 },
+      '/api/robustness/wfo/result/wfo_1': wfoResult,
+    })
+
+    render(<RobustnessPanel />)
+    await user.click(screen.getByText('WFO'))
+    await user.type(screen.getByPlaceholderText('momentum_long'), 'momentum_long')
+    await user.type(screen.getByPlaceholderText('2026-01-01'), '2026-01-01')
+    await user.type(screen.getByPlaceholderText('2026-06-30'), '2026-06-30')
+    await user.click(screen.getByText('Run'))
+
+    await waitFor(() => expect(intervalCallback).not.toBeNull())
+    await act(async () => {
+      await intervalCallback()
+    })
+
+    expect(await screen.findByText('WARNING')).toBeInTheDocument()
+  })
+
+  it('Scenarios tab: full run lifecycle POSTs /scenarios/run, polls status, fetches result, renders ScenarioStressTable', async () => {
+    const user = userEvent.setup()
+    const scenarioResult = {
+      schema_version: 'scenarios/2',
+      scenarios: [
+        {
+          name: 'high_fees',
+          fees_multiplier: 2,
+          slippage_multiplier: 1,
+          retention_pct: 90,
+          degradation_pct: -10,
+          sign_flipped: false,
+          passed: true,
+        },
+      ],
+      passed_count: 1,
+      failed_count: 0,
+      promotion_gate: 'ROBUST',
+      inconclusive: false,
+    }
+    global.fetch = _mockFetch({
+      '/api/robustness/scenarios/run': { job_id: 'scen_1', status: 'running' },
+      '/api/robustness/scenarios/status/scen_1': { job_id: 'scen_1', status: 'done', returncode: 0 },
+      '/api/robustness/scenarios/result/scen_1': scenarioResult,
+    })
+
+    render(<RobustnessPanel />)
+    await user.click(screen.getByText('Scenarios'))
+    await user.type(screen.getByPlaceholderText('momentum_long'), 'momentum_long')
+    await user.type(screen.getByPlaceholderText('2026-01-01'), '2026-01-01')
+    await user.type(screen.getByPlaceholderText('2026-06-30'), '2026-06-30')
+    await user.click(screen.getByText('Run'))
+
+    await waitFor(() => expect(intervalCallback).not.toBeNull())
+    await act(async () => {
+      await intervalCallback()
+    })
+
+    expect(await screen.findByText('ROBUST')).toBeInTheDocument()
+    expect(screen.getByText('high_fees')).toBeInTheDocument()
+  })
+})

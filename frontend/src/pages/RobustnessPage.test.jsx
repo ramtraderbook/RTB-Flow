@@ -98,7 +98,7 @@ describe('RobustnessPage (smoke)', () => {
 
     render(<RobustnessPage />)
 
-    expect(screen.getByText('Robustness Analysis (Familia A)')).toBeInTheDocument()
+    expect(screen.getByText('Robustness Analysis')).toBeInTheDocument()
 
     await user.type(screen.getByPlaceholderText(/results\/momentum_long/), 'results/momentum_long')
     await user.type(screen.getByPlaceholderText('required'), '50')
