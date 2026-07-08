@@ -33,7 +33,6 @@ import VolumeAnalysisTable from '../components/VolumeAnalysisTable'
 import TradeActivityTable from '../components/TradeActivityTable'
 import FootprintLiveTable from '../components/FootprintLiveTable'
 import DomPanel from '../components/DomPanel'
-import LiquidityHeatmap from '../components/LiquidityHeatmap'
 import OBDepthTable from '../components/OBDepthTable'
 import SignalsHistoryPanel from '../components/signals/SignalsHistoryPanel'
 
@@ -233,7 +232,7 @@ const COL5_REVEAL_BATCH = 3
 const PANEL_TO_COLUMN = {
   'panel-aggressive': 1, 'panel-whales': 1, 'panel-whale-pct': 1,
   'panel-dom': 2, 'panel-obdepth': 2,
-  'panel-footprint-live': 3, 'panel-passive-levels': 3, 'panel-liquidity-heatmap': 3,
+  'panel-footprint-live': 3, 'panel-passive-levels': 3,
   'panel-signals': 4, 'panel-volume': 4, 'panel-trades': 4,
 }
 
@@ -870,29 +869,23 @@ export default function TradingPage() {
                 </div>
               </div>
 
-              {/* Columna 3 — Footprint Live + Passive Levels + Liquidity Heatmap */}
+              {/* Columna 3 — Footprint Live (66%) + Passive Levels (34%) */}
               <div id="col-3-stack" data-col="3" className="fixed-dashboard-column" style={{
                 display: colVisible[3] ? 'flex' : 'none',
                 flexDirection: 'column',
                 height: '100%',
                 gap: '8px',
-                overflowY: 'auto',
-                overflowX: 'hidden',
+                overflow: 'hidden',
                 minWidth: '400px',
               }}>
-                <div id="panel-footprint-live" style={{ flex: '1.2 1 40%', minHeight: '280px', overflow: 'hidden' }}>
+                <div id="panel-footprint-live" style={{ flex: '1.2 1 66%', minHeight: '280px', overflow: 'hidden' }}>
                   <ErrorBoundary name="Live Footprint">
                     <FootprintLiveTable />
                   </ErrorBoundary>
                 </div>
-                <div id="panel-passive-levels" style={{ flex: '0.8 1 25%', minHeight: '200px', overflow: 'hidden' }}>
+                <div id="panel-passive-levels" style={{ flex: '0.8 1 34%', minHeight: '200px', overflow: 'hidden' }}>
                   <ErrorBoundary name="Passive Levels">
                     <DomPanel />
-                  </ErrorBoundary>
-                </div>
-                <div id="panel-liquidity-heatmap" style={{ flex: '1 1 35%', minHeight: '280px', overflow: 'hidden' }}>
-                  <ErrorBoundary name="Liquidity Heatmap">
-                    <LiquidityHeatmap />
                   </ErrorBoundary>
                 </div>
               </div>

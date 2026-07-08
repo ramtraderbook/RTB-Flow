@@ -4,7 +4,7 @@
  */
 import { describe, it, expect, beforeAll, beforeEach, afterEach, vi } from 'vitest'
 import { render, screen, fireEvent, act, waitFor } from '@testing-library/react'
-import LiquidityHeatmap, { tradeToXY, tradeRadius, cellFromXY, mapTsToX } from './LiquidityHeatmap'
+import LiquidityHeatmap, { tradeToXY, tradeRadius, cellFromXY } from './LiquidityHeatmap'
 import DomPanel from './DomPanel'
 import useStore from '../hooks/useStore'
 import { __resetDepthHistoryForTest } from '../hooks/useDepthHistory'
@@ -309,19 +309,14 @@ describe('LiquidityHeatmap — TRADES overlay toggle', () => {
   })
 })
 
-// ── Aggressive-trade overlay: pure geometry helpers (time-based) ───────
+// ── Aggressive-trade overlay: pure geometry helpers ────────────────────
 describe('tradeToXY / tradeRadius', () => {
-  // Wall-clock window: [windowStart, windowStart+windowMs] = [1000, 3000].
-  // plotWidth 300, nominalCellW 20 → margined mapping (FIX 1) reserves
-  // nominalCellW/2 (=10) on each side: windowStart→74 (gutter+10, flush to
-  // gutter, not bled into it), windowEnd→354 (gutter+plotWidth-10, fully
-  // inside the right edge, not clipped).
   const baseCtx = {
-    windowStart: 1000,
-    windowMs: 2000,
+    columns: [{ ts: 1000 }, { ts: 2000 }, { ts: 3000 }],
+    startColIdx: 0,
+    cols: 3,
     gutterWidth: 64,
-    plotWidth: 300,
-    nominalCellW: 20,
+    colWidth: 100,
     topBucket: 100200,
     bucketSize: 100,
     rowHeight: 10,
@@ -329,38 +324,33 @@ describe('tradeToXY / tradeRadius', () => {
     sampleIntervalMs: 1000,
   }
 
-  it('maps a mid-window trade to a proportional x and interpolated y', () => {
+  it('maps an in-range trade to the nearest column center and interpolated y', () => {
     const xy = tradeToXY({ timestamp: 2000, price: 100000 }, baseCtx)
-    // usableW = 300-20 = 280; x = 64 + 10 + ((2000-1000)/2000)*280 = 64+10+140 = 214
-    // (midpoint is unaffected by the symmetric margin)
+    // nearest col idx = 1 → xIdx = 3 - (3 - 1) = 1 → x = 64 + 100 + 50 = 214
     expect(xy).not.toBeNull()
     expect(xy.x).toBeCloseTo(214)
     // y = (100200 + 50 - 100000)/100 * 10 = 25
     expect(xy.y).toBeCloseTo(25)
   })
 
-  it('maps a trade at windowStart to the margined left edge (flush to gutter, FIX 1)', () => {
-    const xy = tradeToXY({ timestamp: 1000, price: 100200 }, baseCtx)
-    expect(xy.x).toBeCloseTo(74) // gutterWidth + nominalCellW/2
-  })
-
-  it('maps a trade at windowEnd to the margined right edge (fully inside, FIX 1)', () => {
+  it('pins the newest trade to the right-edge column', () => {
     const xy = tradeToXY({ timestamp: 3000, price: 100200 }, baseCtx)
-    expect(xy.x).toBeCloseTo(354) // gutterWidth + plotWidth - nominalCellW/2
+    // nearest col idx = 2 → xIdx = 2 → x = 64 + 200 + 50 = 314
+    expect(xy.x).toBeCloseTo(314)
   })
 
   it('returns null when the trade time is beyond the visible window + tolerance', () => {
     // Tolerance is 2x sampleIntervalMs (clock-skew + sampling-lag headroom).
-    // windowEnd=3000, tol=2000 → cutoff 5000
+    // lastTs=3000, tol=2000 → cutoff 5000
     expect(tradeToXY({ timestamp: 5001, price: 100000 }, baseCtx)).toBeNull()
-    // windowStart=1000, tol=2000 → cutoff -1000
+    // firstTs=1000, tol=2000 → cutoff -1000
     expect(tradeToXY({ timestamp: -1001, price: 100000 }, baseCtx)).toBeNull()
   })
 
-  it('clamps a very-recent trade just past windowEnd (within tolerance) to the margined right edge', () => {
+  it('accepts a very-recent trade just past the last column within tolerance', () => {
     const xy = tradeToXY({ timestamp: 3500, price: 100000 }, baseCtx)
     expect(xy).not.toBeNull()
-    expect(xy.x).toBeCloseTo(354) // clamped to windowEnd → margined right edge
+    expect(xy.x).toBeCloseTo(314) // still the right-edge column
   })
 
   it('returns null when the price is outside the visible price window', () => {
@@ -378,85 +368,46 @@ describe('tradeToXY / tradeRadius', () => {
   })
 })
 
-// ── mapTsToX (FIX 1 regression guard) ──────────────────────────────────
-// The draw() fillRect calls aren't pixel-tested (jsdom canvas is a stub), so
-// this pure-helper assertion is the actual regression guard for FIX 1: the
-// newest column's strip must render fully inside the plot (not clipped at
-// the right edge) and the oldest column's strip must be flush to the gutter
-// (not bleeding into it).
-describe('mapTsToX (shared time-axis mapping, FIX 1)', () => {
-  const windowStart = 1000
-  const windowMs = 2000
-  const windowEnd = windowStart + windowMs
-  const gutterWidth = 64
-  const plotWidth = 300
-  const nominalCellW = 20
-
-  it('maps windowEnd to gutterWidth + plotWidth - nominalCellW/2 (newest column fully inside)', () => {
-    const x = mapTsToX(windowEnd, windowStart, windowMs, gutterWidth, plotWidth, nominalCellW)
-    expect(x).toBeCloseTo(gutterWidth + plotWidth - nominalCellW / 2)
-  })
-
-  it('maps windowStart to gutterWidth + nominalCellW/2 (oldest column flush to gutter, no bleed)', () => {
-    const x = mapTsToX(windowStart, windowStart, windowMs, gutterWidth, plotWidth, nominalCellW)
-    expect(x).toBeCloseTo(gutterWidth + nominalCellW / 2)
-  })
-
-  it('clamps usableW to 0 instead of dividing by a negative when plotWidth <= nominalCellW (tiny panel)', () => {
-    const tinyPlotWidth = 15 // < nominalCellW (20)
-    const xStart = mapTsToX(windowStart, windowStart, windowMs, gutterWidth, tinyPlotWidth, nominalCellW)
-    const xEnd = mapTsToX(windowEnd, windowStart, windowMs, gutterWidth, tinyPlotWidth, nominalCellW)
-    // usableW clamped to 0 → every ts collapses to the same x, no NaN/negative.
-    expect(xStart).toBeCloseTo(gutterWidth + nominalCellW / 2)
-    expect(xEnd).toBeCloseTo(gutterWidth + nominalCellW / 2)
-  })
-})
-
-// ── Hover hit-testing: pure geometry helper (time-based) ───────────────
+// ── Hover hit-testing: pure geometry helper ────────────────────────────
 describe('cellFromXY', () => {
-  // Window [1000, 4000], plotWidth 300, cols 3 → nominalCellW 100.
-  // Margined mapping (FIX 1): usableW = plotWidth - nominalCellW = 200.
-  // Column centers: ts 2000→x180.667, ts 3000→x247.333, ts 4000→x314
-  // (ts 4000 = windowEnd, so its strip is fully inside the right edge at
-  // gutter+plotWidth-nominalCellW/2 = 314, not clipped at the raw 364).
   const geom = {
     gutterWidth: 64,
-    plotWidth: 300,
+    colWidth: 100,
     rowHeight: 10,
     topBucket: 100200,
     rowCount: 41,
+    startColIdx: 0,
+    cols: 3,
     bucketSize: 100,
     maxQty: 5,
     width: 364,
     height: 410,
-    windowStart: 1000,
-    windowMs: 3000,
-    nominalCellW: 100,
+    columnsLen: 3,
   }
   const columns = [
-    { ts: 2000, price: 100000, buckets: new Map([[100000, { bid: 3, ask: 1 }]]) },
-    { ts: 3000, price: 100050, buckets: new Map([[100100, { bid: 2, ask: 4 }]]) },
-    { ts: 4000, price: 100100, buckets: new Map() },
+    { ts: 1000, price: 100000, buckets: new Map([[100000, { bid: 3, ask: 1 }]]) },
+    { ts: 2000, price: 100050, buckets: new Map([[100100, { bid: 2, ask: 4 }]]) },
+    { ts: 3000, price: 100100, buckets: new Map() },
   ]
 
-  it('maps an in-range (x,y) to the nearest column ts + bucket + bid/ask', () => {
-    // mouseX 247.333 → nearest column center is ts 3000 (dx 0) → colIndex 1
+  it('maps an in-range (x,y) to the correct column ts + bucket + bid/ask', () => {
+    // xIdx = floor((200-64)/100) = 1 → i = 3-3+1 = 1 (ts 2000)
     // rowIdx = floor(15/10) = 1 → bucketPrice = 100200 - 100 = 100100
-    const cell = cellFromXY(247.3333, 15, geom, columns)
+    const cell = cellFromXY(200, 15, geom, columns)
     expect(cell).not.toBeNull()
     expect(cell.colIndex).toBe(1)
-    expect(cell.ts).toBe(3000)
+    expect(cell.ts).toBe(2000)
     expect(cell.bucketPrice).toBe(100100)
     expect(cell.bid).toBe(2)
     expect(cell.ask).toBe(4)
   })
 
   it('reports bid/ask 0 when the bucket has no depth at that price', () => {
-    // mouseX 314 → nearest is ts 4000 (empty buckets Map) → bucketPrice absent
-    const cell = cellFromXY(314, 15, geom, columns)
+    // i = 2 (empty buckets Map), same row → bucketPrice 100100 absent
+    const cell = cellFromXY(300, 15, geom, columns)
     expect(cell).not.toBeNull()
     expect(cell.colIndex).toBe(2)
-    expect(cell.ts).toBe(4000)
+    expect(cell.ts).toBe(3000)
     expect(cell.bucketPrice).toBe(100100)
     expect(cell.bid).toBe(0)
     expect(cell.ask).toBe(0)
@@ -467,74 +418,54 @@ describe('cellFromXY', () => {
   })
 
   it('returns null out of horizontal plot bounds', () => {
-    // 420 > gutterWidth + plotWidth (364)
-    expect(cellFromXY(420, 15, geom, columns)).toBeNull()
+    // xIdx = floor((400-64)/100) = 3 >= cols(3)
+    expect(cellFromXY(400, 15, geom, columns)).toBeNull()
   })
 
   it('returns null out of vertical plot bounds', () => {
     // rowIdx = floor(500/10) = 50 >= rowCount(41)
-    expect(cellFromXY(264, 500, geom, columns)).toBeNull()
+    expect(cellFromXY(200, 500, geom, columns)).toBeNull()
   })
 
   it('returns null when geom is unset (before first draw)', () => {
-    expect(cellFromXY(264, 15, null, columns)).toBeNull()
+    expect(cellFromXY(200, 15, null, columns)).toBeNull()
   })
 
-  // A cursor inside a time GAP — where the nearest column center is more than
-  // half a nominal cell away — must return null instead of snapping to a
-  // distant column. Columns here are ts 2000 (x180.667) and 4000 (x314); the
-  // missing ts 3000 slot would be at x247.333, which is ~66.7px
-  // (> nominalCellW/2 = 50) from either real column.
-  it('returns null when the cursor falls in a time gap (no column within half a cell)', () => {
-    const gapColumns = [
-      { ts: 2000, price: 100000, buckets: new Map([[100000, { bid: 1, ask: 1 }]]) },
-      { ts: 4000, price: 100100, buckets: new Map([[100100, { bid: 1, ask: 1 }]]) },
-    ]
-    expect(cellFromXY(247.3333, 15, geom, gapColumns)).toBeNull()
-    // But hovering right over a real column still hits it.
-    const hit = cellFromXY(181, 15, geom, gapColumns)
+  // FIX T1 — defensive guard against a stale-geom hover race: `i` is derived
+  // from the geom SNAPSHOT's `columnsLen`, then used to index the LIVE
+  // `columns` array. If the live array shrank (or the ref hasn't caught up)
+  // since the snapshot was recorded, `i` can point past the live array's end
+  // even though it passes the geom-based `[startColIdx, columnsLen-1]` check.
+  it('returns null when the live columns array is shorter than the geom snapshot (T1 guard)', () => {
+    // geom says columnsLen=3, so xIdx=2 → i=2, which passes the geom check
+    // (0 <= 2 <= 2). But the LIVE columns array here only has 2 entries
+    // (index 2 is out of range) — the T1 guard must catch this and null out.
+    const shrunkColumns = columns.slice(0, 2)
+    expect(cellFromXY(300, 15, geom, shrunkColumns)).toBeNull()
+  })
+
+  it('returns null when i would fall before startColIdx (buffer below window)', () => {
+    // columnsLen 1 < cols 3, so leftmost cells map to negative indices
+    const partial = { ...geom, columnsLen: 1, startColIdx: 0 }
+    const cols1 = [{ ts: 9000, price: 100000, buckets: new Map([[100100, { bid: 7, ask: 0 }]]) }]
+    // xIdx=0 → i = 1-3+0 = -2 → below startColIdx → null
+    expect(cellFromXY(100, 15, partial, cols1)).toBeNull()
+    // xIdx=2 → i = 1-3+2 = 0 → valid, ts 9000
+    const hit = cellFromXY(300, 15, partial, cols1)
     expect(hit).not.toBeNull()
-    expect(hit.ts).toBe(2000)
-  })
-
-  it('returns null when the columns array is empty', () => {
-    expect(cellFromXY(264, 15, geom, [])).toBeNull()
-  })
-
-  // FIX 2 — a column with ts < windowStart (can exist because the count-based
-  // tail-slice can span slightly more than windowMs) must never be selected as
-  // "nearest", even if its unbounded mapped x would land near the cursor. This
-  // keeps the hover-null region exactly matching the painted region (draw()
-  // only paints columns with ts in [windowStart, windowEnd]).
-  it('returns null when the nearest-by-x column is actually outside [windowStart, windowEnd] (FIX 2)', () => {
-    // windowStart=1000. This column's ts is BEFORE the window (unpainted),
-    // but its unbounded mapTsToX would land very close to the cursor at the
-    // left edge — without the FIX 2 bounds check it would incorrectly win.
-    const outOfWindowColumns = [
-      { ts: 700, price: 99900, buckets: new Map([[100000, { bid: 9, ask: 9 }]]) },
-    ]
-    const cursorNearLeftEdge = geom.gutterWidth + geom.nominalCellW / 2 // ≈ where ts=1000 would map
-    expect(cellFromXY(cursorNearLeftEdge, 15, geom, outOfWindowColumns)).toBeNull()
+    expect(hit.ts).toBe(9000)
+    expect(hit.bid).toBe(7)
   })
 })
 
-describe('DomPanel — no LIQUIDITY tab (heatmap promoted to standalone panel)', () => {
-  it('no longer exposes a LIQUIDITY tab but keeps its remaining tabs', () => {
+describe('DomPanel — LIQUIDITY tab', () => {
+  it('exposes the LIQUIDITY tab and renders the heatmap when selected', () => {
     useStore.setState({ connected: true, price: { last: 100000, mark: 100000, funding_rate: 0, next_funding: 0 }, dom: emptyDom })
     localStorage.removeItem('rtbflow_dom_panel_tab')
     render(<DomPanel />)
-    expect(screen.queryByText('LIQUIDITY')).toBeNull()
-    expect(screen.getByText('PASSIVE LEVELS')).toBeInTheDocument()
-    expect(screen.getByText('OB CHANGES')).toBeInTheDocument()
-  })
-
-  it('falls back to the default tab when a stale "heatmap" value is persisted', () => {
-    useStore.setState({ connected: true, price: { last: 100000, mark: 100000, funding_rate: 0, next_funding: 0 }, dom: emptyDom })
-    localStorage.setItem('rtbflow_dom_panel_tab', 'heatmap')
-    render(<DomPanel />)
-    // Stale 'heatmap' is rejected by the TABS.some(...) guard -> defaults to
-    // 'levels' (PASSIVE LEVELS active) without crashing.
-    expect(screen.getByText('PASSIVE LEVELS')).toBeInTheDocument()
-    expect(screen.queryByText('LIQUIDITY')).toBeNull()
+    const tabButton = screen.getByText('LIQUIDITY')
+    expect(tabButton).toBeInTheDocument()
+    fireEvent.click(tabButton)
+    expect(screen.getByText(/Accumulating liquidity/i)).toBeInTheDocument()
   })
 })

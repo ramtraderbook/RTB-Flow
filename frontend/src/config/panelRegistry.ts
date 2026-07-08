@@ -36,7 +36,6 @@ import DomTable from '../components/DomTable'
 import OBDepthTable from '../components/OBDepthTable'
 import FootprintLiveTable from '../components/FootprintLiveTable'
 import DomPanel from '../components/DomPanel'
-import LiquidityHeatmap from '../components/LiquidityHeatmap'
 import SignalsHistoryPanel from '../components/signals/SignalsHistoryPanel'
 import VolumeAnalysisTable from '../components/VolumeAnalysisTable'
 import TradeActivityTable from '../components/TradeActivityTable'
@@ -137,16 +136,6 @@ export const PANEL_REGISTRY: PanelDef[] = [
     Component: DomPanel,
     defaultColumn: 3,
     defaultOrder: 1,
-    sizing: 'grow',
-    minHeight: 280,
-  },
-  {
-    panelId: 'panel-liquidity-heatmap',
-    label: 'Liquidity Heatmap',
-    group: 'Columna 3',
-    Component: LiquidityHeatmap,
-    defaultColumn: 3,
-    defaultOrder: 2,
     sizing: 'grow',
     minHeight: 280,
   },

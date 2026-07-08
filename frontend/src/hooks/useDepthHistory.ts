@@ -74,13 +74,11 @@ interface ModuleState {
   /** Bumped on every mutation of `columns` (append or reset) — see
    * `DepthHistorySnapshot.revision` for why this exists. */
   revision: number
-  /** Largest historical-backfill window (in ms) already seeded per bucket
-   * size. Guards against duplicate prepends on remount AND enables BACKFILL
-   * ON WINDOW ENLARGE: a seed is only skipped when an equal-or-larger window
-   * was already fetched for that bucket, so growing the window (2m→20m)
-   * fetches and prepends the extra older history. Cleared for a bucket size
-   * when it is switched away from (buffer resets), so returning re-seeds. */
-  seededWindowMs: Map<number, number>
+  /** Set of bucket sizes whose historical backfill has already been seeded.
+   * Guards against duplicate prepends on component remount (the buffer is an
+   * app-lifetime singleton). Cleared for a bucket size when it is switched
+   * away from (buffer resets), so returning to it re-seeds. */
+  seededBuckets: Set<number>
 }
 
 const moduleState: ModuleState = {
@@ -90,7 +88,7 @@ const moduleState: ModuleState = {
   subscribed: false,
   listeners: new Set(),
   revision: 0,
-  seededWindowMs: new Map(),
+  seededBuckets: new Set(),
 }
 
 function buildColumn(bucketSize: number): Column | null {
@@ -177,59 +175,40 @@ export function columnFromApiRow(row: DepthHistoryApiRow | null | undefined): Co
   return { ts: Number.isFinite(ts) ? ts : Date.now(), price, buckets, gap: !!row.gap }
 }
 
-/** Whether `bucketSize` has already been seeded from the backend history
- * endpoint for a window at least `windowMs` wide (successfully, even if the
- * response had zero columns). Callers (e.g. `LiquidityHeatmap`) use this to
- * skip a redundant network fetch — the seed guard inside `seedDepthHistory`
- * only prevents the buffer mutation, not the fetch itself. When `windowMs` is
- * omitted, reports whether ANY window has been seeded for the bucket. */
-export function isDepthHistorySeeded(bucketSize: number, windowMs?: number): boolean {
-  const seeded = moduleState.seededWindowMs.get(bucketSize)
-  if (seeded === undefined) return false
-  if (windowMs === undefined) return true
-  return seeded >= windowMs
-}
-
 /**
  * Seeds the ring buffer with historical (older) columns fetched from the
- * backend for a window `windowMs` wide, prepending the NEW older columns
- * BEFORE the current head so the heatmap shows history immediately on cold
- * start and gains deeper history when the window is enlarged.
+ * backend, prepending them BEFORE the current live columns so the heatmap
+ * shows history immediately on cold start, then keeps live-appending.
  *
- * Best-effort augmentation with these guards:
+ * Best-effort augmentation with two guards:
  *  - Stale response: ignored if `bucketSize` no longer matches the module's
  *    current bucket size (the user switched buckets while the fetch was in
  *    flight — those columns were bucketed differently and must not be mixed).
- *  - Redundant seed: ignored if an equal-or-larger window was already seeded
- *    for this bucket (prevents re-prepending on remount and no-ops a
- *    window-shrink). A LARGER window proceeds and backfills the extra older
- *    columns.
- *  - Overlap dedupe: only fetched columns strictly older than the current
- *    head are prepended, so the region overlapping the existing buffer is not
- *    duplicated.
+ *  - Duplicate seed: ignored if this bucket size was already seeded (prevents
+ *    re-prepending the same history when the component remounts, since the
+ *    buffer survives for the app lifetime).
  */
-export function seedDepthHistory(bucketSize: number, windowMs: number, columns: Column[]) {
-  if (bucketSize !== moduleState.bucketSize) return
-  const prevSeeded = moduleState.seededWindowMs.get(bucketSize)
-  if (prevSeeded !== undefined && prevSeeded >= windowMs) return
+/** Whether `bucketSize` has already been seeded from the backend history
+ * endpoint (successfully, even if the response had zero columns). Callers
+ * (e.g. `LiquidityHeatmap`) use this to skip a redundant network fetch on
+ * remount — the seed guard inside `seedDepthHistory` only prevents the
+ * buffer mutation, not the fetch itself. */
+export function isDepthHistorySeeded(bucketSize: number): boolean {
+  return moduleState.seededBuckets.has(bucketSize)
+}
 
-  // Record the (now largest) seeded window even if there are no columns, so an
-  // available-but-empty response is not re-fetched-and-seeded on every remount.
-  moduleState.seededWindowMs.set(bucketSize, windowMs)
+export function seedDepthHistory(bucketSize: number, columns: Column[]) {
+  if (bucketSize !== moduleState.bucketSize) return
+  if (moduleState.seededBuckets.has(bucketSize)) return
+
+  // Mark seeded even if there are no columns, so an available-but-empty
+  // response is not re-fetched-and-seeded on every remount.
+  moduleState.seededBuckets.add(bucketSize)
   if (columns.length === 0) return
 
-  const existing = moduleState.columns
-  if (existing.length === 0) {
-    // Cold buffer — take the full fetched history in chronological order.
-    moduleState.columns = columns.slice()
-  } else {
-    // Prepend ONLY columns strictly older than the current head; the overlap
-    // (columns whose ts is already covered) is dropped to avoid duplicates.
-    const headTs = existing[0].ts
-    const older = columns.filter((c) => c.ts < headTs)
-    if (older.length === 0) return
-    moduleState.columns = older.concat(existing)
-  }
+  // History is older → goes in front of any live columns, preserving the
+  // API's chronological order.
+  moduleState.columns = columns.concat(moduleState.columns)
   if (moduleState.columns.length > MAX_COLS) {
     moduleState.columns.splice(0, moduleState.columns.length - MAX_COLS)
   }
@@ -243,9 +222,9 @@ export function seedDepthHistory(bucketSize: number, windowMs: number, columns: 
  * affect how many of the buffered columns the component slices off. */
 function setBucketSize(bs: number) {
   if (bs === moduleState.bucketSize) return
-  // Clear the seeded window for the size we're leaving so returning to it later
+  // Clear the seeded flag for the size we're leaving so returning to it later
   // (buffer now empty) can re-seed its historical backfill.
-  moduleState.seededWindowMs.delete(moduleState.bucketSize)
+  moduleState.seededBuckets.delete(moduleState.bucketSize)
   moduleState.bucketSize = bs
   moduleState.columns = []
   moduleState.lastSampleAt = 0
@@ -279,7 +258,7 @@ export function __resetDepthHistoryForTest() {
   moduleState.lastSampleAt = 0
   moduleState.listeners.clear()
   moduleState.revision = 0
-  moduleState.seededWindowMs.clear()
+  moduleState.seededBuckets.clear()
 }
 
 export default function useDepthHistory(options: DepthHistoryOptions = {}): DepthHistorySnapshot {
