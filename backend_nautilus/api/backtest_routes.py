@@ -440,9 +440,15 @@ def _validate_yaml_content_static(yaml_content: str) -> dict:
     # a warning instead. Legacy checks the canonical layer does NOT cover (e.g. name)
     # stay as hard errors.
     if not canonical_errors:
+        # EXACT-prefix match on the one legacy message this reconciles
+        # ("position_size.sizing_mode: requerido") — NOT a substring test: legacy
+        # errors interpolate user strings (name/module/timeframe), and a naive
+        # `"sizing_mode" in e` would demote a real name/module error whose text
+        # happens to contain that token (e.g. name "../../sizing_mode" bypassing
+        # the name-safe guard). Only the absence-of-key requirement is demoted.
         kept, demoted = [], []
         for e in legacy_errors:
-            (demoted if "sizing_mode" in e else kept).append(e)
+            (demoted if e.startswith("position_size.sizing_mode") else kept).append(e)
         legacy_errors = kept
         for e in demoted:
             warnings.append(f"{e} (aviso: el motor canónico usa 'convergence' por defecto)")

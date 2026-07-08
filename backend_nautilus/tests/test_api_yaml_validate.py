@@ -404,3 +404,44 @@ position_size:
     assert any("sizing_mode" in w for w in res["warnings"])
     # and the loader agrees it is loadable
     assert _loader_accepts(no_sizing_mode, "t_no_sizing_mode") is True
+
+
+def test_sizing_mode_demotion_does_not_over_demote_name_or_module_errors():
+    """Guard against over-demotion: the sizing_mode reconciliation must match the
+    EXACT legacy message ('position_size.sizing_mode: ...') by prefix, NOT a
+    substring — otherwise a legacy name/module/timeframe error whose interpolated
+    user string merely contains 'sizing_mode' would be wrongly demoted, re-opening
+    the name-safe guard (incl. a path-traversal name that flows into a file write).
+    """
+    try:
+        from backend_nautilus.api.backtest_routes import _validate_yaml_content_static
+    except ImportError:
+        pytest.skip("backtest_routes not importable in this environment")
+
+    def _doc(name: str) -> str:
+        return f"""\
+name: "{name}"
+direction: LONG
+required_conditions:
+  - module: general
+    indicator: x
+    operator: ">"
+    value: 1
+    description: d
+stop_loss:
+  type: fixed_pct
+  value: 0.5
+exit_config:
+  max_hold_seconds: 300
+position_size:
+  base_pct: 5
+  per_extra_optional: 2
+  max_pct: 10.0
+"""
+
+    # A name containing the token 'sizing_mode' (incl. a path-traversal attempt)
+    # must STILL be rejected — the name-safe legacy guard is not sizing_mode and
+    # must not be demoted.
+    for bad_name in ("../../sizing_mode", "bad sizing_mode!"):
+        res = _validate_yaml_content_static(_doc(bad_name))
+        assert res["valid"] is False, f"name {bad_name!r} should be invalid, got {res}"
