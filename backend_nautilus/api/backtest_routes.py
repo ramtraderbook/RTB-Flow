@@ -396,16 +396,18 @@ def _validate_yaml_content_static(yaml_content: str) -> dict:
 
     strategy_name = yaml_dict.get("name") if isinstance(yaml_dict.get("name"), str) else None
 
-    # 2. Legacy structural validation (no registry needed)
+    # 2. Legacy structural validation (no registry needed). Kept separate so its
+    #    checks that are STRICTER than the canonical engine can be reconciled below.
+    legacy_errors: list[str] = []
     try:
         from backend.signals.strategy_validator import validate_strategy_dict
-        struct_errors = validate_strategy_dict(yaml_dict)
-        errors.extend(struct_errors)
+        legacy_errors = list(validate_strategy_dict(yaml_dict))
     except ImportError as exc:
         warnings.append(f"Could not import structural validator: {exc}")
 
     # 3. Canonical Nautilus load-time validation — the SAME path the runtime
     #    loader uses. Guarantees the API rejects anything the loader would reject.
+    canonical_errors: list[str] = []
     try:
         from backend_nautilus.signals.strategy_loader import parse_strategy_dict
         from backend_nautilus.signals.strategy_validator import (
@@ -419,14 +421,34 @@ def _validate_yaml_content_static(yaml_content: str) -> dict:
                     parsed, yaml_dict, source=strategy_name or "<inline>"
                 )
         except StrategyValidationError as exc:
-            errors.append(str(exc))
+            canonical_errors.append(str(exc))
         except Exception as exc:  # noqa: BLE001
             # Never let a malformed-shape YAML 500 the validate endpoint — any
             # unexpected error from the canonical parse becomes a validation error
             # so the caller gets {valid: False} instead of a server crash.
-            errors.append(f"validación canónica falló: {type(exc).__name__}: {exc}")
+            canonical_errors.append(
+                f"validación canónica falló: {type(exc).__name__}: {exc}"
+            )
     except ImportError as exc:
         warnings.append(f"Could not import canonical validator: {exc}")
+
+    # Reconcile inverse drift: the canonical Nautilus loader DEFAULTS
+    # position_size.sizing_mode to "convergence" (strategy_loader.py), whereas the
+    # retired legacy validator REQUIRES it explicitly. When the canonical engine —
+    # the one that actually runs the strategy — accepts the YAML, a legacy-only
+    # sizing_mode complaint must NOT mark a loadable strategy invalid; surface it as
+    # a warning instead. Legacy checks the canonical layer does NOT cover (e.g. name)
+    # stay as hard errors.
+    if not canonical_errors:
+        kept, demoted = [], []
+        for e in legacy_errors:
+            (demoted if "sizing_mode" in e else kept).append(e)
+        legacy_errors = kept
+        for e in demoted:
+            warnings.append(f"{e} (aviso: el motor canónico usa 'convergence' por defecto)")
+
+    errors.extend(legacy_errors)
+    errors.extend(canonical_errors)
 
     return {
         "valid": len(errors) == 0,

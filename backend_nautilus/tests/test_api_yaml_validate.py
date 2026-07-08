@@ -363,3 +363,44 @@ def test_malformed_shapes_return_invalid_not_500():
         res = _validate_yaml_content_static(doc)
         assert res["valid"] is False, f"{label}: expected invalid, got {res}"
         assert res["errors"], f"{label}: expected an error message"
+
+
+def test_position_size_without_sizing_mode_is_valid_via_api():
+    """Inverse-drift regression: the canonical loader DEFAULTS
+    position_size.sizing_mode to 'convergence', so a YAML that omits it (e.g.
+    absorption_fade_short.yaml) loads fine at runtime. The API must therefore
+    report it valid=True (the legacy 'sizing_mode requerido' complaint is demoted
+    to a warning), instead of the pre-existing inverse drift where /validate-yaml
+    rejected a strategy the loader accepts. Real strategies without an explicit
+    sizing_mode must NOT be false-rejected.
+    """
+    try:
+        from backend_nautilus.api.backtest_routes import _validate_yaml_content_static
+    except ImportError:
+        pytest.skip("backtest_routes not importable in this environment")
+
+    no_sizing_mode = """\
+name: t_no_sizing_mode
+direction: LONG
+required_conditions:
+  - module: general
+    indicator: vwap_position_5m
+    operator: "=="
+    value: "above"
+    description: p
+stop_loss:
+  type: fixed_pct
+  value: 0.5
+exit_config:
+  max_hold_seconds: 300
+position_size:
+  base_pct: 5
+  per_extra_optional: 2
+  max_pct: 10.0
+"""
+    res = _validate_yaml_content_static(no_sizing_mode)
+    assert res["valid"] is True, f"expected valid, got {res}"
+    # the legacy strictness is surfaced as a warning, not an error
+    assert any("sizing_mode" in w for w in res["warnings"])
+    # and the loader agrees it is loadable
+    assert _loader_accepts(no_sizing_mode, "t_no_sizing_mode") is True
