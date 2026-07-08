@@ -9,7 +9,6 @@ import Header from './components/Header'
 import Footer from './components/Footer'
 import ToastStack from './components/alerts/ToastStack'
 import TradingPage from './pages/TradingPage'
-import BacktestPage from './pages/BacktestPage'
 import AnalysisPage from './pages/AnalysisPage'
 import GeneratorPage from './pages/GeneratorPage'
 import NautilusPage from './pages/NautilusPage'
@@ -48,7 +47,6 @@ export default function App() {
       >
         <Routes>
           <Route path="/" element={<TradingPage />} />
-          <Route path="/backtest" element={<BacktestPage />} />
           <Route path="/analysis" element={<AnalysisPage />} />
           <Route path="/generator" element={<GeneratorPage />} />
           <Route path="/nautilus" element={<NautilusPage />} />

@@ -119,23 +119,6 @@ export default function Header() {
             TRADING
           </NavLink>
           <NavLink
-            to="/backtest"
-            style={({ isActive }) => ({
-              color: isActive ? '#a855f7' : '#6b7280',
-              fontWeight: isActive ? '700' : '400',
-              textDecoration: 'none',
-              fontSize: '11px',
-              letterSpacing: '0.08em',
-              padding: '3px 8px',
-              borderRadius: '4px',
-              background: isActive ? 'rgba(168,85,247,0.08)' : 'transparent',
-              border: isActive ? '1px solid rgba(168,85,247,0.2)' : '1px solid transparent',
-              fontFamily: 'monospace',
-            })}
-          >
-            BACKTEST
-          </NavLink>
-          <NavLink
             to="/analysis"
             style={({ isActive }) => ({
               color: isActive ? '#f59e0b' : '#6b7280',

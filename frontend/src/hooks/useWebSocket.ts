@@ -1,6 +1,5 @@
 import { useEffect, useRef } from 'react'
 import useStore from './useStore'
-import useBacktestStore from './useBacktestStore'
 import usePassiveLevelsStore from '../stores/passiveLevelsStore'
 import { WS_BASE } from '../config/endpoints'
 
@@ -550,10 +549,6 @@ export default function useWebSocket() {
           case 'passive_levels_update':
             s.touchMarketData()
             usePassiveLevelsStore.getState().applyPassiveLevelsUpdate(data)
-            break
-
-          case 'backtest_progress':
-            useBacktestStore.getState().syncProgress(data)
             break
 
           case 'snapshot': {
