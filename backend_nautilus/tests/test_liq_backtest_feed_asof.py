@@ -307,6 +307,48 @@ class TestPreReplayWindowBacklogFiltering:
             "— they predate replay_start_ms."
         )
 
+    def test_event_exactly_at_replay_start_ms_is_kept(self, tmp_path):
+        """Boundary: an event with timestamp == replay_start_ms is INCLUSIVE (kept).
+
+        Locks the `>=` filter against a future refactor flipping it to `>`.
+        One event strictly before replay_start_ms (dropped) and one exactly
+        AT replay_start_ms (kept).
+        """
+        replay_start_ms = _DAY_START_MS + 150_000
+
+        before = {
+            "timestamp": replay_start_ms - 1,  # strictly before → dropped
+            "price": 85_000.0,
+            "quantity": 1.0,
+            "side": "SELL",
+        }
+        at_boundary = {
+            "timestamp": replay_start_ms,  # exactly at → KEPT
+            "price": 85_200.0,
+            "quantity": 3.0,
+            "side": "BUY",
+        }
+        _write_liq_parquet(tmp_path, "btcusdt", _DAY, [before, at_boundary])
+
+        registry = RegistryAdapter()
+        actor = LiquidationActor(
+            registry=registry,
+            data_dir=tmp_path,
+            symbol="btcusdt",
+            replay_start_ms=replay_start_ms,
+        )
+
+        assert len(actor._events) == 1, (
+            "The boundary event (ts == replay_start_ms) must be KEPT and the "
+            "strictly-before event dropped — filter must be inclusive (>=)."
+        )
+        assert actor._events[0]["timestamp"] == replay_start_ms
+
+        actor._drain_up_to(replay_start_ms)
+        indicators = actor._get_current_indicators()
+        assert indicators["liq_total_count_5m"] == 1
+        assert indicators["liq_short_volume_5m"] == pytest.approx(3.0)
+
     def test_replay_start_ms_none_keeps_legacy_unfiltered_behavior(self, tmp_path):
         """replay_start_ms=None (fixture-gen path) must keep loading all events."""
         t1, t2, t3 = _three_events()
