@@ -107,6 +107,9 @@ function computeNumericStability(values: number[]): { cv: number | null; color: 
 
 function computeCategoricalStability(values: unknown[]): { share: number; color: string; label: string } {
   if (values.length === 0) return { share: 0, color: UNSTABLE_COLOR, label: '—' }
+  if (values.length === 1) {
+    return { share: 1, color: NEUTRAL_COLOR, label: 'n=1 (inconclusive)' }
+  }
   const counts = new Map<string, number>()
   for (const v of values) {
     const key = String(v)

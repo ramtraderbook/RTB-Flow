@@ -295,6 +295,55 @@ def test_second_concurrent_run_returns_409(client):
     release.set()
 
 
+def test_run_after_terminal_job_is_not_409(client):
+    """A DONE (terminal) job on the same feed must NOT block a subsequent
+    POST /run -- the single-flight guard only protects against a job that is
+    still `running`, never a finished one."""
+    fake_report = {
+        "schema_version": "scenarios/2",
+        "promotion_gate": "PASS",
+        "passed_count": 4,
+        "failed_count": 0,
+        "inconclusive": False,
+        "scenarios": [],
+    }
+
+    class _FakeProc:
+        def __init__(self, output_path: str):
+            self.pid = 77778
+            self._output_path = output_path
+            self._waited = False
+
+        def wait(self):
+            if not self._waited:
+                self._waited = True
+                with open(self._output_path, "w", encoding="utf-8") as fh:
+                    json.dump(fake_report, fh)
+            return 0
+
+    def fake_popen(cmd, **kwargs):
+        output_idx = cmd.index("--output")
+        return _FakeProc(cmd[output_idx + 1])
+
+    with patch("subprocess.Popen", side_effect=fake_popen):
+        first_resp = client.post(f"{_BASE}/run", json=_valid_body())
+        assert first_resp.status_code == 200, first_resp.text
+        job_id = first_resp.json()["job_id"]
+
+        deadline = time.time() + 10
+        status = "running"
+        while time.time() < deadline:
+            status_resp = client.get(f"{_BASE}/status/{job_id}")
+            status = status_resp.json()["status"]
+            if status != "running":
+                break
+            time.sleep(0.05)
+        assert status == "done", f"job did not finish in time (last status={status})"
+
+        second_resp = client.post(f"{_BASE}/run", json=_valid_body())
+        assert second_resp.status_code == 200, second_resp.text
+
+
 def test_job_error_status_on_nonzero_exit(client):
     class _FakeFailProc:
         pid = 55556

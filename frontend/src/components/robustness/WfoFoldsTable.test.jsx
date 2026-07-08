@@ -16,7 +16,7 @@ function fold(overrides = {}) {
       source_dir: 'results/x',
       profit_factor: 1.8,
       calmar_ratio: 2.1,
-      max_drawdown_pct: -8.5,
+      max_drawdown_pct: 8.5,
       exit_model: 'native_bracket',
     },
     oos_metrics: {
@@ -30,7 +30,7 @@ function fold(overrides = {}) {
       source_dir: 'results/y',
       profit_factor: 1.3,
       calmar_ratio: 1.1,
-      max_drawdown_pct: -5.2,
+      max_drawdown_pct: 5.2,
       exit_model: 'native_bracket',
     },
     decay_pct: -0.404,

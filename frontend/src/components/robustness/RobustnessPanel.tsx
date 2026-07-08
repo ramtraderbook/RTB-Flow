@@ -549,7 +549,7 @@ function WfoTab() {
     if (nTrials !== '') body.n_trials = parseInt(nTrials, 10)
     if (seed !== '') body.seed = parseInt(seed, 10)
     if (capital !== '') body.capital = parseFloat(capital)
-    if (leverage !== '') body.leverage = parseFloat(leverage)
+    if (leverage !== '') body.leverage = parseInt(leverage, 10)
     if (optimize) body.optimize = true
 
     setBusy(true)
@@ -637,7 +637,7 @@ function WfoTab() {
         <span style={styles.label}>Capital:</span>
         <input style={styles.input} type="number" value={capital} onChange={(e) => setCapital(e.target.value)} placeholder="optional" disabled={isRunning} />
         <span style={styles.label}>Leverage:</span>
-        <input style={styles.input} type="number" value={leverage} onChange={(e) => setLeverage(e.target.value)} placeholder="optional" disabled={isRunning} />
+        <input style={styles.input} type="number" step={1} min={1} value={leverage} onChange={(e) => setLeverage(e.target.value)} placeholder="optional" disabled={isRunning} />
       </div>
       <div style={styles.formRow}>
         <label style={{ ...styles.label, minWidth: 0, display: 'flex', alignItems: 'center', gap: 4 }}>
@@ -790,7 +790,7 @@ function ScenariosTab() {
       to: toDate.trim(),
     }
     if (capital !== '') body.capital = parseFloat(capital)
-    if (leverage !== '') body.leverage = parseFloat(leverage)
+    if (leverage !== '') body.leverage = parseInt(leverage, 10)
     if (feesPct !== '') body.fees_pct = parseFloat(feesPct)
     if (slippagePct !== '') body.slippage_pct = parseFloat(slippagePct)
 
@@ -859,7 +859,7 @@ function ScenariosTab() {
         <span style={styles.label}>Capital:</span>
         <input style={styles.input} type="number" value={capital} onChange={(e) => setCapital(e.target.value)} placeholder="optional" disabled={isRunning} />
         <span style={styles.label}>Leverage:</span>
-        <input style={styles.input} type="number" value={leverage} onChange={(e) => setLeverage(e.target.value)} placeholder="optional" disabled={isRunning} />
+        <input style={styles.input} type="number" step={1} min={1} value={leverage} onChange={(e) => setLeverage(e.target.value)} placeholder="optional" disabled={isRunning} />
       </div>
       <div style={styles.formRow}>
         <span style={styles.label}>Fees %:</span>
