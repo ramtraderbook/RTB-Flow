@@ -1267,7 +1267,15 @@ orderflow:
       BULLISH (un TF con ambos cuenta como uno solo, OR no aditivo). false
       por defecto — incluye warmup y ausencia genuina de divergencia
       (indistinguibles). No modifica la detección per-TF, solo agrega sus
-      valores ya publicados.
+      valores ya publicados. Lee el último valor de divergencia YA CERRADO
+      de cada TF (puede venir de un ciclo previo para los TFs que aún no
+      cerraron en el tick actual) — determinístico pero no garantiza
+      frescura por-tick de los 3 TFs. NO es mutuamente excluyente con
+      cvd_divergence_bearish_confluence: regular e hidden se calculan de
+      forma independiente (min-pivots vs max-pivots), así que un mismo TF
+      puede tener regular=BULLISH e hidden=BEARISH a la vez; con >=2 TFs en
+      ese conflicto, ambos booleanos pueden ser true simultáneamente
+      (estado de "mercado en conflicto") — no asumir XOR entre ambas keys.
     interpretation: >
       Confluencia alcista de divergencia CVD entre timeframes: expresa en
       una sola condición YAML lo que antes requería cablear 6 condiciones
@@ -1284,7 +1292,15 @@ orderflow:
       BEARISH (un TF con ambos cuenta como uno solo, OR no aditivo). false
       por defecto — incluye warmup y ausencia genuina de divergencia
       (indistinguibles). No modifica la detección per-TF, solo agrega sus
-      valores ya publicados.
+      valores ya publicados. Lee el último valor de divergencia YA CERRADO
+      de cada TF (puede venir de un ciclo previo para los TFs que aún no
+      cerraron en el tick actual) — determinístico pero no garantiza
+      frescura por-tick de los 3 TFs. NO es mutuamente excluyente con
+      cvd_divergence_bullish_confluence: regular e hidden se calculan de
+      forma independiente (min-pivots vs max-pivots), así que un mismo TF
+      puede tener regular=BEARISH e hidden=BULLISH a la vez; con >=2 TFs en
+      ese conflicto, ambos booleanos pueden ser true simultáneamente
+      (estado de "mercado en conflicto") — no asumir XOR entre ambas keys.
     interpretation: >
       Confluencia bajista de divergencia CVD entre timeframes: espejo
       exacto de cvd_divergence_bullish_confluence sustituyendo BEARISH.

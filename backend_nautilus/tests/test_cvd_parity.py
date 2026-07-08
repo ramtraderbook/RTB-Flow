@@ -1347,6 +1347,19 @@ class TestDivergenceConfluenceUnit:
         result2 = divergence_confluence(regular, hidden)
         assert result1 == result2
 
+    def test_bullish_and_bearish_both_true_when_regular_hidden_conflict(self):
+        """judgment-day R1 Fix 1: regular and hidden divergence are computed
+        independently (min-pivots vs max-pivots), so a single TF can show
+        regular="BULLISH" AND hidden="BEARISH" at the same time. With 2 of
+        the 3 TFs in that conflicted state, BOTH confluence booleans reach
+        their >=2 threshold simultaneously — they are NOT mutually
+        exclusive. Strategy authors must not assume XOR between them."""
+        regular = {"15m": "BULLISH", "1h": "BULLISH", "4h": None}
+        hidden = {"15m": "BEARISH", "1h": "BEARISH", "4h": None}
+        bullish, bearish = divergence_confluence(regular, hidden)
+        assert bullish is True
+        assert bearish is True
+
 
 # ---------------------------------------------------------------------------
 # p2b-cvd-divergence-confluence: Legacy vs Nautilus parity matrix

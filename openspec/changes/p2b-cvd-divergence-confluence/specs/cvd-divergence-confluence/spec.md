@@ -73,13 +73,40 @@ bullish confluence, substituting `"BEARISH"` for `"BULLISH"` in every source rea
 - WHEN confluence is computed
 - THEN `cvd_divergence_bearish_confluence == True`
 
-### Requirement: Deterministic, same-cycle, sim-time-only computation
+### Requirement: Bullish and bearish confluence are NOT mutually exclusive
+
+Because regular divergence (min-pivots) and hidden divergence (max-pivots) are
+computed independently per TF, a single timeframe MAY show
+`cvd_divergence_{tf} == "BULLISH"` AND `cvd_divergence_hidden_{tf} == "BEARISH"`
+simultaneously. Consequently `cvd_divergence_bullish_confluence` and
+`cvd_divergence_bearish_confluence` MUST NOT be assumed to be an XOR pair — both MAY
+be `True` at the same time when at least 2 of the 3 TFs are each in this
+regular/hidden-conflicted state. Strategy authors MUST NOT gate logic on the
+assumption that only one of the two confluence keys can be `True` per cycle.
+
+#### Scenario: Both confluence keys True when regular and hidden conflict across TFs
+
+- GIVEN `cvd_divergence_15m == "BULLISH"` and `cvd_divergence_1h == "BULLISH"`
+- AND `cvd_divergence_hidden_15m == "BEARISH"` and `cvd_divergence_hidden_1h == "BEARISH"`
+- WHEN confluence is computed
+- THEN `cvd_divergence_bullish_confluence == True`
+- AND `cvd_divergence_bearish_confluence == True`
+
+### Requirement: Deterministic, sim-time-only computation over each TF's last-closed value
 
 Both confluence keys MUST be pure functions of the per-TF divergence values already
-published within the SAME evaluation cycle — no caching of stale prior-cycle values,
-no new timers. Computation MUST NOT introduce `time.monotonic()`, `datetime.now()`,
-or any wall-clock read, and MUST NOT alter existing `cvd_divergence_{tf}` /
-`cvd_divergence_hidden_{tf}` values or their publication timing.
+published in the registry — no new timers, no wall-clock reads. Computation MUST NOT
+introduce `time.monotonic()`, `datetime.now()`, or any wall-clock read, and MUST NOT
+alter existing `cvd_divergence_{tf}` / `cvd_divergence_hidden_{tf}` values or their
+publication timing. Only ONE of the three TFs closes a bar per evaluation cycle (see
+`design.md`), so the confluence read reflects each TF's most-recently-CLOSED
+divergence value — for the TF that just closed this cycle, that value is fresh; for
+the other two TFs, it is whatever they last published, which may be from a PRIOR
+cycle. This is a deterministic, sim-time-driven read of already-published state (never
+a wall-clock leak, never re-derived outside the registry), but it does NOT guarantee
+fresh-per-tick agreement across all 3 TFs simultaneously. Staleness class of the
+confluence output = "the last of the 3 TFs to close" (standard per-bar snapshot
+semantics), matching the precedent cross-TF/cross-key registry read (`level_rejection`).
 
 #### Scenario: Identical replay produces bit-exact confluence output
 
@@ -87,11 +114,15 @@ or any wall-clock read, and MUST NOT alter existing `cvd_divergence_{tf}` /
 - WHEN both confluence keys are compared across both runs, per cycle
 - THEN both values are bit-exact identical between runs
 
-#### Scenario: Confluence never lags or leads the source keys
+#### Scenario: Confluence reflects each TF's last-closed value, not a fresh read of all three every tick
 
-- GIVEN a cycle where per-TF divergence values change from the previous cycle
-- WHEN confluence is recomputed in the same cycle
-- THEN it reflects only the CURRENT cycle's per-TF values, not a prior cycle's
+- GIVEN a cycle where TF `t` closes and its per-TF divergence value changes
+- AND the other two TFs have not closed on this tick
+- WHEN confluence is recomputed in the same cycle as `t`'s close
+- THEN it combines `t`'s newly-closed value with the OTHER TFs' most recently
+  published values (which may predate this cycle)
+- AND it never uses a value from BEFORE that value was actually published to the
+  registry, and never recomputes a TF's divergence outside the registry read
 
 ### Requirement: Cross-engine parity
 

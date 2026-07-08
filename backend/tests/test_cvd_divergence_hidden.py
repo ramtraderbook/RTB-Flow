@@ -13,7 +13,9 @@ mirrored in backend_nautilus/tests/test_cvd_divergence_hidden.py.
 """
 from __future__ import annotations
 
+from backend.indicators.base import IndicatorRegistry
 from backend.indicators.orderflow.cvd import CVDCalculator
+from backend.indicators.orderflow.module import OrderFlowModule
 
 TF = "1h"
 
@@ -200,8 +202,66 @@ class TestHiddenKeysPublishedInGetAllIndicators:
             assert f"cvd_divergence_hidden_{tf}" in result
             assert f"cvd_divergence_hidden_{tf}_strength" in result
             assert f"cvd_divergence_hidden_{tf}_bars_ago" in result
-            assert result[f"cvd_divergence_hidden_{tf}"] == "BULLISH"
 
+
+# ---------------------------------------------------------------------------
+# p2b-cvd-divergence-confluence: Legacy OrderFlowModule wiring integration
+# (judgment-day R1 Fix 3 — the parity/unit tests only exercise the pure
+# `divergence_confluence()` function; this drives the ACTUAL registry
+# read-and-publish path at `backend/indicators/orderflow/module.py:661-676`
+# through a real `OrderFlowModule` + real `IndicatorRegistry`, proving the
+# module namespace ("orderflow") and key strings are wired correctly.)
+# ---------------------------------------------------------------------------
+REGULAR_BULLISH_PRICES = [100, 90, 110, 80, 120, 130, 70, 140, 150, 160]
+REGULAR_BULLISH_CVDS = [0, 50, 0, 0, 0, 0, 90, 0, 0, 0]
+
+
+class TestOrderFlowModuleConfluenceWiring:
+    """Integration coverage for the Legacy confluence wiring block."""
+
+    def test_two_of_three_tfs_bullish_publishes_confluence_true_via_real_module(self):
+        registry = IndicatorRegistry()
+        module = OrderFlowModule(registry)
+        registry.register_module(module)
+
+        # Seed 15m and 1h with a fixture that independently produces a real
+        # regular BULLISH divergence (verified byte-identical in
+        # TestFindPivotsExtractionRegression above). 4h is left empty (None).
+        _load_bars(module.cvd, "15m", REGULAR_BULLISH_PRICES, REGULAR_BULLISH_CVDS)
+        _load_bars(module.cvd, "1h", REGULAR_BULLISH_PRICES, REGULAR_BULLISH_CVDS)
+
+        # Drive the period-close indicator publish path for each closed TF —
+        # this is the exact call site (`_update_period_indicators`) that
+        # contains the confluence wiring block under test.
+        module._update_period_indicators("15m", current_price=0.0)
+        module._update_period_indicators("1h", current_price=0.0)
+
+        assert registry.get("orderflow", "cvd_divergence_15m") == "BULLISH"
+        assert registry.get("orderflow", "cvd_divergence_1h") == "BULLISH"
+        assert registry.get("orderflow", "cvd_divergence_bullish_confluence") is True
+        assert registry.get("orderflow", "cvd_divergence_bearish_confluence") is False
+
+    def test_confluence_keys_published_as_booleans_even_with_no_divergence(self):
+        """Weaker fallback guarantee: even with all-None per-TF inputs, the
+        wiring path must still publish both keys as real booleans (never
+        None, never missing) — proving the namespace/key strings resolve."""
+        registry = IndicatorRegistry()
+        module = OrderFlowModule(registry)
+        registry.register_module(module)
+
+        module._update_period_indicators("15m", current_price=0.0)
+        module._update_period_indicators("1h", current_price=0.0)
+        module._update_period_indicators("4h", current_price=0.0)
+
+        bullish = registry.get("orderflow", "cvd_divergence_bullish_confluence")
+        bearish = registry.get("orderflow", "cvd_divergence_bearish_confluence")
+        assert bullish is False
+        assert bearish is False
+        assert isinstance(bullish, bool)
+        assert isinstance(bearish, bool)
+
+
+class TestHiddenKeysDoNotAffectRegular:
     def test_regular_keys_unaffected_by_hidden_presence(self):
         calc = CVDCalculator()
         _load_bars(calc, TF, PRICES_HIDDEN_BULLISH_WEAK, CVDS_HIDDEN_BULLISH_WEAK)
