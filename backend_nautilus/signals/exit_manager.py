@@ -26,7 +26,7 @@ Ported from backend/signals/exit_manager.py:
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING, List, Optional
 
 from backend_nautilus.signals.models import ExitConfig
 from backend_nautilus.utils.logger import get_logger
@@ -129,6 +129,16 @@ class OpenPosition:
     # Configuración de salidas para esta posición. Si None, solo se usan SL/TP fijos
     # y las exit_conditions del YAML.
 
+    # ── Macro regime restriction (A1: context_invalidation) ─────────────────────
+    allowed_market_modes: List[str] = field(default_factory=list)
+    # Los market modes 4H bajo los cuales la ESTRATEGIA que abrió esta posición
+    # permite operar (copiado de Strategy.allowed_market_modes en from_signal).
+    # Lo usa _check_context_invalidation: si el modo 4H actual cae FUERA de este
+    # set (y es un modo real, no UNKNOWN), la red de seguridad macro cierra la
+    # posición. Set VACÍO = sin restricción = context_invalidation nunca cierra
+    # por modo (nada contra qué invalidar). Un set con los 4 modos equivale a
+    # "sin restricción" en la práctica (todo modo real está adentro).
+
     # ── Propiedades derivadas ─────────────────────────────────────────────────
 
     @property
@@ -178,6 +188,7 @@ class OpenPosition:
         cls,
         signal: "Signal",
         exit_config: Optional[ExitConfig] = None,
+        allowed_market_modes: Optional[List[str]] = None,
     ) -> "OpenPosition":
         """Crea un OpenPosition a partir de un Signal emitido por el motor.
 
@@ -188,6 +199,12 @@ class OpenPosition:
           - ``signal.take_profit``     → Optional[float]; 0.0 si no hay TP
           - ``signal.take_profit_2``   → Optional[float]; puede ser None
           - ``signal.position_size_pct`` → Optional[float]; fallback a 100.0
+
+        ``allowed_market_modes`` (A1): los modos 4H permitidos por la estrategia
+        que emitió la señal. El caller (yaml_signal_strategy) lo pasa desde
+        ``strategy.allowed_market_modes`` para que la red de seguridad macro
+        (_check_context_invalidation) sepa contra qué set invalidar. None/omitido
+        → set vacío = sin restricción (context_invalidation nunca cierra por modo).
         """
         direction = signal.type.value  # "LONG" | "SHORT"
         entry = signal.entry_price if signal.entry_price is not None else signal.price
@@ -207,6 +224,7 @@ class OpenPosition:
             position_size_pct=size_pct,
             convergence_score=signal.convergence_score,
             exit_config=exit_config,
+            allowed_market_modes=list(allowed_market_modes) if allowed_market_modes else [],
         )
 
         # Inicializar extremes con el precio de entrada
@@ -477,15 +495,58 @@ class ExitManager:
         context: "ContextState",
         config: ExitConfig,
     ) -> Optional[ExitSignal]:
-        """Salir si el contexto macro ya no respalda la dirección de la posición.
+        """Cerrar si el régimen macro 4H ya no permite la dirección de esta posición.
 
-        Se usa el permiso de dirección del contexto (basado solo en market mode).
+        BEHAVIORAL CHANGE (A1, context-invalidation-noop-fix): antes esto usaba
+        ``context.allows_direction(direction)``, cuyo permiso lo calcula
+        ``ContextState.compute_permissions`` con los CUATRO market modes
+        (context_evaluator._DEFAULT_ALLOWED_MODES). Como todo modo REAL cae dentro
+        de ese set, ``allows_direction`` devolvía True para cualquier régimen real
+        y el chequeo NUNCA disparaba: ``exit_config.context_invalidation`` era una
+        red de seguridad macro documentada pero MUERTA (no-op). Ahora se compara
+        contra el ``allowed_market_modes`` de la PROPIA estrategia (persistido en
+        la posición al abrir): si el modo 4H actual es un modo real FUERA de ese
+        set, se cierra la posición.
+
+        Consecuencia (owner al tanto): las posiciones ahora SÍ cierran ante un flip
+        de régimen → el PnL/WR del backtest CAMBIA → hay que re-screenear las
+        estrategias afectadas.
+
+        Invariante REAL de seguridad (FIX 3 — corrección de docstring): NO existe
+        un centinela "warmup = UNKNOWN". ``MarketModeClassifier`` siembra
+        ``current_mode = RANGE`` y DEVUELVE RANGE (un modo real, no UNKNOWN) durante
+        el warmup (< 6 barras de 4h). Lo que realmente protege el warmup es la
+        SIMETRÍA DEL ENTRY-GATE: una posición sólo puede ABRIRSE en un modo que la
+        estrategia permite (trigger_evaluator filtra ``context.market_mode in
+        strategy.allowed_market_modes`` en la entrada). Entonces un warmup que se
+        presenta como RANGE sólo puede tener una posición abierta si la estrategia
+        PERMITE RANGE — y RANGE es entonces un modo permitido real → no se cierra.
+        El guard ``UNKNOWN/None`` de abajo es defensa-en-profundidad inofensiva
+        (nunca dispara contra un valor de warmup real), no el mecanismo de warmup.
+
+        Una estrategia sin restricción de ``allowed_market_modes`` (set vacío) nunca
+        se invalida por modo — no hay nada contra qué invalidar.
         """
-        mode_allows = context.allows_direction(position.direction)
-        pnl = self._calc_pnl_pct(position, current_price)
+        allowed = position.allowed_market_modes
+        if not allowed:
+            # Sin restricción persistida → nada contra qué invalidar (preserva el
+            # comportamiento previo para estrategias sin restricción de modo).
+            return None
 
-        if not mode_allows:
-            reason = f"Modo mercado={context.market_mode} no permite {position.direction}"
+        mode = context.market_mode
+        # Defensa-en-profundidad (no es el mecanismo de warmup — ver docstring):
+        # nunca cerrar con un modo vacío o UNKNOWN. El clasificador real jamás
+        # devuelve UNKNOWN (siembra RANGE), así que esto sólo cubre un placeholder
+        # de ContextState nunca evaluado.
+        if not mode or mode == "UNKNOWN":
+            return None
+
+        if mode not in allowed:
+            pnl = self._calc_pnl_pct(position, current_price)
+            reason = (
+                f"Modo mercado={mode} fuera de allowed_market_modes={allowed} "
+                f"para {position.direction}"
+            )
             self._info(
                 "[%s] Context invalidation — %s pnl=%.2f%%",
                 position.strategy_name, reason, pnl,

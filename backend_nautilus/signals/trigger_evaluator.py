@@ -165,7 +165,9 @@ class TriggerEvaluator:
             opt_conditions = optional_conds.conditions
 
         for cond in opt_conditions:
-            result = self._evaluate_condition(cond, now_ms)
+            # A-LOW2: optional condition on an inactive module → False in backtest
+            # (matching live), never aborts. Only required conditions fail-loud.
+            result = self._evaluate_condition(cond, now_ms, is_required=False)
             optional_met[cond.description] = result
             if result:
                 optional_passed += 1
@@ -243,17 +245,30 @@ class TriggerEvaluator:
         self,
         condition: SignalCondition,
         now_ms: Optional[float] = None,
+        is_required: bool = True,
     ) -> bool:
         """Evalúa una condición trigger contra el registry (via RegistryBridge).
 
         Verbatim logic from master trigger_evaluator._evaluate_condition:
-          - get_module None + _backtest_mode → BacktestInvalidStrategyError (FR-TE-1).
           - freshness_tracker None → skip per-condition staleness.
           - dot-notation, timeframe suffix, None→False all verbatim.
+
+        A-LOW2 (backtest↔live parity for inactive modules): a condition on a module
+        that isn't active for this backtest mode used to raise
+        BacktestInvalidStrategyError for BOTH required AND optional conditions,
+        aborting the whole backtest — but in LIVE the same condition returns False
+        (never raises). That broke parity for an OPTIONAL condition (backtest
+        aborted, live kept going). Now the required/optional distinction is honored:
+          - REQUIRED on an inactive module → keeps the fail-loud abort (a required
+            module that genuinely can't run must not be silently skipped).
+          - OPTIONAL on an inactive module → returns False in backtest too, matching
+            live (the optional simply counts as not-met). ``is_required`` defaults to
+            True so every other caller (exit_conditions eval, tests) keeps the abort.
         """
-        # Si el módulo no existe y estamos en backtest → error estructural (abortar).
+        # Si el módulo no existe y estamos en backtest, una condición REQUIRED es un
+        # error estructural (abortar); una OPTIONAL degrada a False (paridad live).
         if self.registry.get_module(condition.module) is None:
-            if self._backtest_mode:
+            if self._backtest_mode and is_required:
                 mode_label = self._backtest_mode_str
                 if mode_label:
                     raise BacktestInvalidStrategyError(
@@ -268,6 +283,7 @@ class TriggerEvaluator:
                     f"Quitá las condiciones de {condition.module} o asegurate de que "
                     f"el módulo esté activo en este backtest (p.ej. 'depth' requiere data de profundidad)."
                 )
+            # OPTIONAL en backtest, o cualquier condición en live → False (parity).
             return False
 
         # ── B2 (M4): per-condition REST staleness — FAIL-SAFE, live-only ──────

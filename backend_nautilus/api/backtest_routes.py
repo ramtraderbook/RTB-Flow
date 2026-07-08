@@ -408,12 +408,18 @@ def _validate_yaml_content_static(yaml_content: str) -> dict:
     # 3. Canonical Nautilus load-time validation — the SAME path the runtime
     #    loader uses. Guarantees the API rejects anything the loader would reject.
     canonical_errors: list[str] = []
+    # A-LOW1: whether the canonical validator actually ran. If its import fails we
+    # CANNOT green-light the strategy (the canonical layer is the source of truth
+    # for what the loader accepts) — fail CLOSED and skip the legacy-error
+    # reconciliation below (which trusts a clean canonical pass).
+    canonical_ran = False
     try:
         from backend_nautilus.signals.strategy_loader import parse_strategy_dict
         from backend_nautilus.signals.strategy_validator import (
             StrategyValidationError,
             validate_and_normalize_strategy,
         )
+        canonical_ran = True
         try:
             parsed = parse_strategy_dict(yaml_dict, source=strategy_name or "<inline>")
             if parsed is not None:
@@ -430,7 +436,14 @@ def _validate_yaml_content_static(yaml_content: str) -> dict:
                 f"validación canónica falló: {type(exc).__name__}: {exc}"
             )
     except ImportError as exc:
-        warnings.append(f"Could not import canonical validator: {exc}")
+        # A-LOW1: FAIL-CLOSED. The endpoint must not report valid=True for a
+        # strategy it could not actually validate against the loader. (Both modules
+        # are always importable in practice, so this only changes the degraded
+        # import path.)
+        canonical_errors.append(
+            f"validador canónico no disponible (ImportError: {exc}); no se puede "
+            f"validar contra el loader — se rechaza fail-closed"
+        )
 
     # Reconcile inverse drift: the canonical Nautilus loader DEFAULTS
     # position_size.sizing_mode to "convergence" (strategy_loader.py), whereas the
@@ -439,28 +452,87 @@ def _validate_yaml_content_static(yaml_content: str) -> dict:
     # sizing_mode complaint must NOT mark a loadable strategy invalid; surface it as
     # a warning instead. Legacy checks the canonical layer does NOT cover (e.g. name)
     # stay as hard errors.
-    if not canonical_errors:
-        # EXACT-prefix match on the one legacy message this reconciles
-        # ("position_size.sizing_mode: requerido") — NOT a substring test: legacy
-        # errors interpolate user strings (name/module/timeframe), and a naive
-        # `"sizing_mode" in e` would demote a real name/module error whose text
-        # happens to contain that token (e.g. name "../../sizing_mode" bypassing
-        # the name-safe guard). Only the absence-of-key requirement is demoted.
-        # Match the FULL message ("...: requerido"), not just the "position_size.
-        # sizing_mode" prefix — so a future value-level check like
-        # "position_size.sizing_mode inválido: '<user value>'" is NEVER demoted.
-        # Only the absence-of-key requirement is reconciled with the loader default.
+    if canonical_ran and not canonical_errors:
+        # Only reconcile when the canonical layer ACTUALLY ran AND accepted the
+        # strategy (A-LOW1: a fail-closed unavailable canonical validator must NOT
+        # let legacy errors be demoted). Each reconciled legacy message is one the
+        # canonical loader is KNOWN to accept — demoting it to a warning is safe
+        # precisely because a clean canonical pass proves the loader would load it.
+        #
+        # EXACT/prefix match (NOT substring): legacy errors interpolate user strings
+        # (name/module/timeframe), and a naive `"sizing_mode" in e` would demote a
+        # real name/module error whose text happens to contain that token (e.g. a
+        # name "../../sizing_mode" bypassing the name-safe guard). Mirror the
+        # sizing_mode precedent for every reconciled message.
+        #
+        #   1. "position_size.sizing_mode: requerido" — the canonical loader DEFAULTS
+        #      sizing_mode to "convergence" (strategy_loader). Prefix-match the FULL
+        #      message so a future value-level check like "position_size.sizing_mode
+        #      inválido: '<user value>'" is NEVER demoted (only the absence-of-key).
+        #   2. "required_conditions: debe ser una lista no vacía" — A2: the canonical
+        #      loader treats empty required_conditions as vacuously True (a legit
+        #      N-of-M-only strategy). A strategy with NEITHER required NOR optional
+        #      is rejected by the canonical layer ("sin condiciones"), so this only
+        #      demotes when canonical genuinely accepted → optional covers the gate.
+        #   3. "falta exit_config ... o exit_conditions ..." — the canonical loader
+        #      does NOT require exit_config/exit_conditions; it requires stop_loss
+        #      (top-level OR exit_config.stop_loss). When canonical accepts, a valid
+        #      stop is present, so the legacy exit-block requirement is redundant.
+        #      A genuinely stop-less strategy makes canonical emit "falta stop_loss"
+        #      → canonical_errors non-empty → this branch is skipped (no demotion).
         _SIZING_MODE_REQUIRED = "position_size.sizing_mode: requerido"
+        _REQUIRED_NONEMPTY = "required_conditions: debe ser una lista no vacía"
+        # FIX 6b: pin the FULL legacy message (not the partial "falta exit_config")
+        # so a future value-level legacy error that merely STARTS with "falta
+        # exit_config" cannot be wrongly demoted — mirrors the sizing_mode precedent.
+        _EXIT_BLOCK_REQUIRED = (
+            "falta exit_config (dict no vacío) o exit_conditions (list no vacía)"
+        )
+
+        def _demote_note(msg: str) -> str:
+            # FIX 6b: an EXPLICIT branch per demotable prefix — no "else = exit
+            # block" fallthrough. _is_demotable is the sole gate for what reaches
+            # here, so any message that is not one of the three known prefixes is
+            # an unreachable programming error, not a silent exit-block note.
+            if msg.startswith(_SIZING_MODE_REQUIRED):
+                return " (aviso: el motor canónico usa 'convergence' por defecto)"
+            if msg.startswith(_REQUIRED_NONEMPTY):
+                return (
+                    " (aviso: el motor canónico acepta required_conditions vacío "
+                    "cuando optional_conditions cubre el gate)"
+                )
+            if msg.startswith(_EXIT_BLOCK_REQUIRED):
+                return (
+                    " (aviso: el motor canónico requiere stop_loss, no exit_config/"
+                    "exit_conditions — el stop presente ya satisface el loader)"
+                )
+            raise AssertionError(
+                f"_demote_note called on a non-demotable message: {msg!r} "
+                "(_is_demotable and _demote_note are out of sync)"
+            )
+
+        def _is_demotable(msg: str) -> bool:
+            return (
+                msg.startswith(_SIZING_MODE_REQUIRED)
+                or msg.startswith(_REQUIRED_NONEMPTY)
+                or msg.startswith(_EXIT_BLOCK_REQUIRED)
+            )
+
         kept, demoted = [], []
         for e in legacy_errors:
-            (demoted if e.startswith(_SIZING_MODE_REQUIRED) else kept).append(e)
+            (demoted if _is_demotable(e) else kept).append(e)
         legacy_errors = kept
         for e in demoted:
-            warnings.append(f"{e} (aviso: el motor canónico usa 'convergence' por defecto)")
+            warnings.append(f"{e}{_demote_note(e)}")
 
     errors.extend(legacy_errors)
     errors.extend(canonical_errors)
 
+    # NOTE (JD follow-up): an explicitly-empty allowed_market_modes is now a HARD
+    # REJECT in the canonical validator (validate_and_normalize_strategy) — [] means
+    # the entry gate never matches, so the strategy would never enter (dead config).
+    # The canonical layer therefore returns valid=False for it; no warning needed here
+    # (the earlier "empty = sin restricción" warning was WRONG — empty ≠ unrestricted).
     return {
         "valid": len(errors) == 0,
         "errors": errors,

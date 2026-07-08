@@ -263,9 +263,16 @@ def parse_strategy_dict(data: dict, source: str = "?") -> Strategy | None:
         take_profit=take_profit,
         take_profit_2=take_profit_2,
         position_size=position_size,
-        allowed_market_modes=data.get(
-            "allowed_market_modes",
-            ["TRENDING_BULLISH", "TRENDING_BEARISH", "RANGE", "TRANSITION"],
+        # `.get(key, default)` only applies the default when the key is ABSENT, not
+        # when it's present with value None (`allowed_market_modes:` with no value,
+        # or `null`). Coerce present-None → the 4-mode default too, so a null never
+        # reaches the `for mode in allowed_market_modes` loop as a raw None (which
+        # would TypeError and get silently swallowed by load_strategies' generic
+        # except). An explicit [] stays [] and is rejected by validate_and_normalize.
+        allowed_market_modes=(
+            data.get("allowed_market_modes")
+            if data.get("allowed_market_modes") is not None
+            else ["TRENDING_BULLISH", "TRENDING_BEARISH", "RANGE", "TRANSITION"]
         ),
         cooldown_seconds=data.get("cooldown_seconds", 300),
         max_daily_trades=data.get("max_daily_trades", 10),
