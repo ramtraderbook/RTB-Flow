@@ -6,7 +6,7 @@ Extracted from _ab_capture_new.py so that:
 
 ...can share the same wiring code without duplication.
 
-Currently wires 26 actors: 10 General + 15 OrderFlow + 1 Technical + Strategy.
+Currently wires 27 actors: 10 General + 16 OrderFlow + 1 Technical + Strategy.
 
 Usage:
     from backend_nautilus.backtest.engine_runner import (
@@ -87,6 +87,7 @@ _RAW_ACTOR_FACTORY_NAMES: tuple[str, ...] = (
     "AggTradeOrderFlowExtrasActor",
     "TradeVelocityActor",
     "LevelRejectionActor",
+    "FlowConfluenceActor",
     "OISignalsActor",
     "LiquidationActor",
     "TechnicalIndicatorsActor",
@@ -96,7 +97,7 @@ _RAW_ACTOR_FACTORY_NAMES: tuple[str, ...] = (
 def _assert_canonical_actor_set(actor_names: list[str], *, context: str) -> None:
     """Guard against drift between an engine_runner build path and
     actor_planner.FULL_ACTOR_ORDER (the single source of truth for the
-    canonical 26-actor plan).
+    canonical 27-actor plan).
 
     Compares as a SET (not order) — build_registry_and_actors and
     build_raw_actors_and_strategy construct actors in slightly different
@@ -169,6 +170,7 @@ _EXPECTED_ACTOR_ROUTING: dict[str, str] = {
     "AggTradeOrderFlowExtrasActor": _ROUTING_BOTH,
     "TradeVelocityActor": _ROUTING_TICK_ONLY,
     "LevelRejectionActor": _ROUTING_BOTH,
+    "FlowConfluenceActor": _ROUTING_BAR_ONLY,
     "OISignalsActor": _ROUTING_BOTH,
     "LiquidationActor": _ROUTING_BOTH,
     "TechnicalIndicatorsActor": _ROUTING_BAR_ONLY,
@@ -884,6 +886,7 @@ def build_registry_and_actors(
         SweepActor, _make_bar_type_agg as _sweep_bar,
     )
     from backend_nautilus.indicators.orderflow.level_rejection_actor import LevelRejectionActor
+    from backend_nautilus.indicators.orderflow.flow_confluence_actor import FlowConfluenceActor
     from backend_nautilus.indicators.orderflow.oi_signals_actor import OISignalsActor
     from backend_nautilus.indicators.orderflow.footprint_actor import (
         FootprintActor, _make_bar_type_agg as _fp_bar,
@@ -1124,6 +1127,18 @@ def build_registry_and_actors(
     level_rej_actor._setup_bar_types()
     level_rej_actor._seed_all()
 
+    # ── 18b. FlowConfluenceActor ───────────────────────────────────────────────
+    # Stateless composite cross-read. Constructed here (symmetry with other
+    # orderflow actors) but placed LAST in actors_with_bar below (NOT here in
+    # construction order) — see the runtime-order comment near actors_with_bar
+    # for why: vol_profile_actor (value_area_state_4h) is deliberately placed
+    # near the END of actors_with_bar, after level_rej_actor's slot.
+    if verbose:
+        print("[RUNNER] Seeding FlowConfluenceActor...", flush=True)
+    flow_confluence_actor = reg(FlowConfluenceActor(registry=registry))
+    flow_confluence_actor._setup_bar_types()
+    flow_confluence_actor._seed_all()
+
     # ── 18. OISignalsActor ────────────────────────────────────────────────────
     if verbose:
         print("[RUNNER] Seeding OISignalsActor...", flush=True)
@@ -1181,6 +1196,15 @@ def build_registry_and_actors(
         vwap_mp_actor,      # internal boundary detection
         price_levels_actor,
         technical_actor,    # Módulo 3.3 — bar-based technical indicators (fire before strategy)
+        # FlowConfluenceActor MUST be LAST here (after technical_actor), NOT
+        # near level_rej_actor's FULL_ACTOR_ORDER name-slot — vol_profile_actor
+        # (value_area_state_4h) fires near the END of this list, AFTER
+        # level_rej_actor. Placing FlowConfluenceActor last guarantees all 6
+        # upstream producers (VWAPActor, CVDActor, DeltaActor, AbsorptionActor,
+        # GeneralAccumulatorsActor, VolumeProfileActor) have already published
+        # this cycle. Do NOT move this next to level_rej_actor above — that
+        # would silently read a one-cycle-stale value_area_state_4h.
+        flow_confluence_actor,
         # strategy appended last by build_strategy()
     ]
 
@@ -1347,10 +1371,10 @@ def build_raw_actors_and_strategy(
     registration, subscriptions, and on_start() dispatch.
 
     If actor_plan (ActorPlan) is provided, only needed actors are instantiated.
-    Otherwise, the full canonical set of 26 actors is used.
+    Otherwise, the full canonical set of 27 actors is used.
 
     If `cache_build=True`, the actor plan is asserted to be the full canonical
-    26-actor `FULL_ACTOR_ORDER` before any actor is constructed; cache builders
+    27-actor `FULL_ACTOR_ORDER` before any actor is constructed; cache builders
     set this, backtest and live do not (design D3, Tier 2b). This makes the
     shared builder seam itself authoritative for the full-canonical-plan guard
     in a cache-build context, in addition to the pre-call assert each cache
@@ -1386,6 +1410,7 @@ def build_raw_actors_and_strategy(
     from backend_nautilus.indicators.orderflow.trapped_actor import TrappedActor
     from backend_nautilus.indicators.orderflow.sweep_actor import SweepActor
     from backend_nautilus.indicators.orderflow.level_rejection_actor import LevelRejectionActor
+    from backend_nautilus.indicators.orderflow.flow_confluence_actor import FlowConfluenceActor
     from backend_nautilus.indicators.orderflow.oi_signals_actor import OISignalsActor
     from backend_nautilus.indicators.orderflow.footprint_actor import FootprintActor
     from backend_nautilus.indicators.orderflow.aggtrade_extras_actor import AggTradeOrderFlowExtrasActor
@@ -1454,6 +1479,7 @@ def build_raw_actors_and_strategy(
         ("AggTradeOrderFlowExtrasActor", AggTradeOrderFlowExtrasActor(registry=registry, data_dir=data_dir)),
         ("TradeVelocityActor", TradeVelocityActor(registry=registry)),
         ("LevelRejectionActor", LevelRejectionActor(registry=registry, data_dir=data_dir, strict_warmup=False)),
+        ("FlowConfluenceActor", FlowConfluenceActor(registry=registry)),
         ("OISignalsActor", OISignalsActor(registry=registry, data_dir=data_dir, strict_warmup=False)),
         ("LiquidationActor", LiquidationActor(registry=registry, data_dir=data_dir)),
         ("TechnicalIndicatorsActor", TechnicalIndicatorsActor(registry=registry)),
@@ -1477,7 +1503,7 @@ def build_raw_actors_and_strategy(
     # via the "actor_plan is None → use all actors" fallback: it must be
     # explicitly present in actor_plan.actors (a dom_*-referencing strategy
     # pulled it in via actor_planner.py's dependency-aware plan). This keeps
-    # the canonical 26-actor plan intact for every non-depth build, including
+    # the canonical 27-actor plan intact for every non-depth build, including
     # callers that pass actor_plan=None.
     if actor_plan is not None and "DepthSnapshotActor" in set(actor_plan.actors):
         from backend_nautilus.indicators.depth.depth_actor import DepthSnapshotActor
@@ -1525,7 +1551,7 @@ def build_raw_actors_and_strategy(
     # depth_active (PR1, A1): plan-derived, mirrors the DepthSnapshotActor/
     # WallActor/StackingActor/ExhaustionActor gating above — true only when
     # the active ActorPlan actually pulled in a SCREENING-tier depth actor.
-    # `actor_plan=None` (canonical 26-actor fallback) never includes depth
+    # `actor_plan=None` (canonical 27-actor fallback) never includes depth
     # actors, so depth_active is correctly False there too.
     #
     # Uses `depth_actor_trust_tiers` (depth-only subset), NOT the general

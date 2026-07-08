@@ -1306,6 +1306,73 @@ orderflow:
       exacto de cvd_divergence_bullish_confluence sustituyendo BEARISH.
     requires_context: [cvd_divergence_15m, cvd_divergence_hidden_15m, cvd_divergence_1h, cvd_divergence_hidden_1h, cvd_divergence_4h, cvd_divergence_hidden_4h]
 
+  # --- Flow confluence score — composite read-only, agrega 5 componentes GENERAL+ORDERFLOW ---
+  # NOTA (p3-flow-context-score, T0.1): `_gen_catalog.py` confirmado AUSENTE en
+  # este checkout (mismo hallazgo que orderflow-aggtrade-indicators Slice 6).
+  # Pese al header "Generado automáticamente" arriba, este archivo es de facto
+  # la fuente hand-maintained hoy — estas 3 entradas se agregan directamente
+  # aquí, no en un generador inexistente.
+  - name: "flow_confluence_long"
+    horizon: intraday
+    family: orderflow_event
+    role_hint: context
+    data_type: int
+    semantic_description: >
+      Conteo 0-5 (nunca None) de cuántos de 5 componentes de flujo ya
+      publicados favorecen el lado LONG en el ciclo actual: (1) CVD
+      cvd_direction_1h Y cvd_direction_4h ambos RISING, (2)
+      delta_dominance_15m == BUYERS, (3) value_area_state_4h == ABOVE_VA,
+      (4) vwap_session_position == ABOVE (global), (5)
+      absorption_active_15m (fallback volume_15m_unusual si absorción no
+      disponible) confirma +1 al lado con estrictamente más puntos entre
+      1-4 (no-op en empate, incluido 0-0). Un valor >= 3 se considera
+      "confluencia fuerte"; el input faltante/None de cualquier componente
+      contribuye 0 puntos, nunca rompe el cálculo. Solo lectura — no
+      recalcula ni sustituye los indicadores base, es un agregado de
+      conveniencia para reducir cableado YAML.
+    interpretation: >
+      Cuanto más alto, más señales de flujo independientes apuntan a LONG
+      en el mismo ciclo. Usar como contexto/filtro de convergencia
+      (role_hint=context), NUNCA como único disparador — combinar siempre
+      con al menos un indicador trigger real en required_conditions.
+    requires_context: [cvd_direction_1h, cvd_direction_4h, delta_dominance_15m, value_area_state_4h, vwap_session_position, absorption_active_15m, volume_15m_unusual]
+  - name: "flow_confluence_short"
+    horizon: intraday
+    family: orderflow_event
+    role_hint: context
+    data_type: int
+    semantic_description: >
+      Conteo 0-5 (nunca None) de cuántos de 5 componentes de flujo ya
+      publicados favorecen el lado SHORT en el ciclo actual — espejo
+      exacto de flow_confluence_long sustituyendo cada condición por su
+      contraparte bajista: (1) cvd_direction_1h Y cvd_direction_4h ambos
+      FALLING, (2) delta_dominance_15m == SELLERS, (3)
+      value_area_state_4h == BELOW_VA, (4) vwap_session_position ==
+      BELOW, (5) absorption_active_15m/volume_15m_unusual confirma +1 al
+      lado con estrictamente más puntos entre 1-4 (no-op en empate). Un
+      valor >= 3 se considera "confluencia fuerte". Input faltante/None
+      contribuye 0 puntos.
+    interpretation: >
+      Cuanto más alto, más señales de flujo independientes apuntan a
+      SHORT en el mismo ciclo. Usar como contexto/filtro de convergencia,
+      NUNCA como único disparador.
+    requires_context: [cvd_direction_1h, cvd_direction_4h, delta_dominance_15m, value_area_state_4h, vwap_session_position, absorption_active_15m, volume_15m_unusual]
+  - name: "flow_confluence_signal"
+    horizon: intraday
+    family: orderflow_event
+    role_hint: filter
+    data_type: str
+    semantic_description: >
+      Etiqueta derivada de flow_confluence_long/flow_confluence_short:
+      "LONG" si long >= 3 Y long > short; "SHORT" si short >= 3 Y short >
+      long; "NEUTRAL" en cualquier otro caso, incluido el empate cuando
+      ambos lados son >= 3. Read-only — no dispara órdenes por sí sola.
+    interpretation: >
+      Resumen textual de flow_confluence_long/_short para condiciones
+      YAML que prefieran comparar contra un string en vez de dos enteros.
+      Usar como filtro de contexto, no como trigger exclusivo.
+    requires_context: [flow_confluence_long, flow_confluence_short]
+
   # --- Absorption — por TF ---
   - name: "absorption_buy_5m"
     horizon: scalping

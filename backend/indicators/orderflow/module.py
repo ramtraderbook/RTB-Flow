@@ -14,6 +14,7 @@ if TYPE_CHECKING:
     from backend.binance.rest_client import BinanceRESTClient
 from backend.indicators.orderflow.delta import DeltaCalculator
 from backend.indicators.orderflow.cvd import CVDCalculator, CONFLUENCE_TFS, divergence_confluence
+from backend.indicators.orderflow.flow_confluence import flow_confluence_score
 from backend.indicators.orderflow.imbalance import ImbalanceCalculator
 from backend.indicators.orderflow.absorption import AbsorptionDetector
 from backend.indicators.orderflow.aggressive import AggressiveOrderTracker
@@ -743,6 +744,23 @@ class OrderFlowModule(BaseIndicatorModule):
                 ):
                     continue
                 self._set(k, v)
+
+        # Flow confluence — composite read-only cross-read (mirrors the
+        # LevelRejection cross-read guarantee: GeneralModule publishes
+        # value_area_state_4h / vwap_session_position / volume_15m_unusual
+        # before OrderFlowModule's period-close tail runs in the same cycle).
+        # Gated: only computed when a strategy actually references
+        # flow_confluence_* keys.
+        if self._needs_any("flow_confluence_"):
+            def _get(k: str):
+                if k in ("value_area_state_4h", "vwap_session_position", "volume_15m_unusual"):
+                    return self.registry.get("general", k)
+                return self.registry.get("orderflow", k)
+
+            long, short, sig = flow_confluence_score(_get)
+            self._set("flow_confluence_long", long)
+            self._set("flow_confluence_short", short)
+            self._set("flow_confluence_signal", sig)
 
     def _update_all_realtime_indicators(self) -> None:
         """Inicialización inicial de todos los indicadores."""

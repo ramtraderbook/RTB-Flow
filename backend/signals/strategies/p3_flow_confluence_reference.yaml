@@ -1,0 +1,80 @@
+name: "p3_flow_confluence_reference"
+version: "1.0"
+description: >
+  REFERENCE (not active): demonstrates a condition on the new p3
+  flow-confluence-score composite indicators flow_confluence_long /
+  flow_confluence_signal. flow_confluence_* are role_hint=context/filter
+  read-only aggregates (0-5 counts + derived label) — never the sole trigger
+  of a strategy (repeats the p2c lesson: a strategy validated purely on
+  filter/context indicators fails semantic validation R06). Uses a real
+  orderflow trigger (cvd_divergence_bullish_confluence) in
+  required_conditions to define entry timing, and flow_confluence as
+  optional context/confluence. Documentation/catalog purposes only — not
+  tuned, not backtested for edge.
+direction: "LONG"
+enabled: false
+primary_timeframe: "1h"
+cooldown_seconds: 900
+max_daily_trades: 4
+
+allowed_market_modes:
+  - TRENDING_BULLISH
+  - TRANSITION
+
+required_conditions:
+  # Confluencia multi-TF (15m/1h/4h) de divergencia CVD alcista — trigger
+  # operativo real (horizon=intraday, role_hint=filter) que define el
+  # timing de entrada de la tesis LONG.
+  - module: "orderflow"
+    indicator: "cvd_divergence_bullish_confluence"
+    operator: "=="
+    value: true
+    description: "cvd_confluencia_alcista_multi_tf"
+
+optional_conditions:
+  min_required: 1
+  conditions:
+    # Flow confluence score compuesto — solo contexto/confluencia, no tesis
+    # direccional standalone (role_hint=context). >= 3 se considera
+    # confluencia fuerte a favor de LONG.
+    - module: "orderflow"
+      indicator: "flow_confluence_long"
+      operator: ">="
+      value: 3
+      description: "flow_confluence_long_fuerte"
+    # Etiqueta derivada — filtro adicional de contexto (role_hint=filter),
+    # tampoco standalone.
+    - module: "orderflow"
+      indicator: "flow_confluence_signal"
+      operator: "=="
+      value: "LONG"
+      description: "flow_confluence_signal_long"
+
+exit_conditions: []
+
+stop_loss:
+  type: "fixed_pct"
+  value: 0.8
+
+take_profit:
+  type: "rr_ratio"
+  value: 2.0
+
+position_size:
+  sizing_mode: "fixed_usd"
+  fixed_usd_amount: 333.33
+
+exit_config:
+  trailing:
+    enabled: false
+  tp1_close_pct: 100
+  context_invalidation: true
+  max_hold_seconds: 10800
+  exit_on_exhaustion: false
+
+tags:
+  - reference
+  - orderflow
+  - flow-confluence
+  - p3
+  - not-active

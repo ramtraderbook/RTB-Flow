@@ -95,11 +95,10 @@ class TestDepthActorGatedInclusion:
         )
 
         assert not any(isinstance(a, DepthSnapshotActor) for a in actors)
-        # 26 canonical actors (FULL_ACTOR_ORDER) — stale "25" predates the
-        # ChangepointActor port (changepoint-bocpd-orderflow); unrelated to
-        # this slice's WallActor wiring, corrected here since it blocks the
-        # depth-actor-wireup regression suite.
-        assert len(actors) == 26, f"Expected 26 canonical actors, got {len(actors)}"
+        # 27 canonical actors (FULL_ACTOR_ORDER) — bumped for FlowConfluenceActor
+        # (p3-flow-context-score); unrelated to this slice's WallActor wiring,
+        # corrected here since it blocks the depth-actor-wireup regression suite.
+        assert len(actors) == 27, f"Expected 27 canonical actors, got {len(actors)}"
 
 
 class TestAddDepthDataToEngine:

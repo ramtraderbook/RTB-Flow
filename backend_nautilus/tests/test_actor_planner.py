@@ -417,10 +417,10 @@ def test_implicit_actors_subset_of_full_order():
     assert not missing, f"Implicit actors not in FULL_ACTOR_ORDER: {missing}"
 
 
-def test_full_actor_plan_has_twenty_six_actors():
-    """Sanity: FULL_ACTOR_ORDER has exactly 26 actors after ChangepointActor port."""
-    assert len(FULL_ACTOR_ORDER) == 26, (
-        f"Expected 26 actors after ChangepointActor port, got {len(FULL_ACTOR_ORDER)}"
+def test_full_actor_plan_has_twenty_seven_actors():
+    """Sanity: FULL_ACTOR_ORDER has exactly 27 actors after FlowConfluenceActor port."""
+    assert len(FULL_ACTOR_ORDER) == 27, (
+        f"Expected 27 actors after FlowConfluenceActor port, got {len(FULL_ACTOR_ORDER)}"
     )
     assert "LiquidationActor" in FULL_ACTOR_ORDER, (
         "LiquidationActor must be in FULL_ACTOR_ORDER"
@@ -688,11 +688,11 @@ def test_compat_mode_uses_full_plan_but_flags_unsupported():
         mode="precise",
         planner_mode=PlannerMode.COMPAT,
     )
-    # 26 canonical (incl. ChangepointActor) + StackingActor: absorption_fade_long
+    # 27 canonical (incl. FlowConfluenceActor) + StackingActor: absorption_fade_long
     # references sat_on_bid (now supported by StackingActor), and no dom_*/
     # wall keys, so only the one gated depth actor is appended. passive_
     # absorption_active stays unsupported (Depth Módulo 3.2 not ported).
-    assert len(plan.actors) == 27
+    assert len(plan.actors) == 28
     assert "StackingActor" in plan.actors
     assert len(plan.unsupported) > 0  # still reports unsupported indicators (passive_absorption_active)
 
@@ -943,11 +943,11 @@ def test_compat_mode_uses_full_plan_with_liquidation_actor():
         mode="precise",
         planner_mode=PlannerMode.COMPAT,
     )
-    # 26 canonical (incl. ChangepointActor) + gated DepthSnapshotActor
+    # 27 canonical (incl. FlowConfluenceActor) + gated DepthSnapshotActor
     # (dom_imbalance_pct) + gated WallActor (nearest_bid_wall) + gated
     # StackingActor (sat_on_bid) — momentum_long references all three gated
     # depth key families.
-    assert len(plan.actors) == 29
+    assert len(plan.actors) == 30
     assert "LiquidationActor" in plan.actors
     assert "DepthSnapshotActor" in plan.actors
     assert "WallActor" in plan.actors

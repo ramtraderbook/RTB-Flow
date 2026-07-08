@@ -59,6 +59,7 @@ FULL_ACTOR_ORDER: tuple[str, ...] = (
     "AggTradeOrderFlowExtrasActor",
     "TradeVelocityActor",
     "LevelRejectionActor",
+    "FlowConfluenceActor",
     "OISignalsActor",
     "LiquidationActor",
     "TechnicalIndicatorsActor",
@@ -357,7 +358,7 @@ def plan_for_strategies(
     planner_mode controls the gate:
       - strict: dependency plan, unsupported indicators BLOCK the backtest.
       - warn:    dependency plan, unsupported indicators allow but mark WARNING.
-      - compat:  full canonical plan (all 26 actors), warns if unsupported exist.
+      - compat:  full canonical plan (all 27 actors), warns if unsupported exist.
     """
     refs = collect_indicator_refs(strategies)
     unsupported: list[IndicatorRef] = []
@@ -394,7 +395,7 @@ def plan_for_strategies(
         # `engine_runner.build_raw_actors_and_strategy()`. That function only
         # appends DepthSnapshotActor/WallActor/StackingActor/ExhaustionActor
         # when `actor_plan is not None`, so a `None` actor_plan silently
-        # falls back to the canonical 26-actor plan WITHOUT depth actors —
+        # falls back to the canonical 27-actor plan WITHOUT depth actors —
         # and `_abort_if_compat_drops_depth()` (B4) then hard-aborts the run
         # before it can produce a misleading depth-less result. This
         # `compat_actors` list (this whole `PlannerMode.COMPAT` branch, not
@@ -429,7 +430,7 @@ def plan_for_strategies(
         actor_set.update(actors)
 
     # DepthSnapshotActor is additive/gated — NOT part of FULL_ACTOR_ORDER
-    # (canonical 26-actor plan stays intact for non-depth builds). Append it
+    # (canonical 27-actor plan stays intact for non-depth builds). Append it
     # after the 26 canonical actors when a dom_*-referencing strategy pulled
     # it in (design "Append the depth actor after the 26 canonical actors").
     ordered_actors = [actor for actor in FULL_ACTOR_ORDER if actor in actor_set]
@@ -520,6 +521,22 @@ def _actors_for_ref(ref: IndicatorRef) -> set[str]:
         return {"TradeVelocityActor"}
     if _has_any_prefix(key, ("level_rejection_",)):
         return {"FootprintActor", "LevelRejectionActor", "VWAPActor"}
+    if _has_any_prefix(key, ("flow_confluence_",)):
+        # FlowConfluenceActor cross-reads 6 keys published by these producer
+        # actors (VWAP session position, CVD 1h/4h direction agreement, Delta
+        # dominance 15m, Absorption 15m / GeneralAccumulators volume_15m_unusual
+        # fallback, VolumeProfile value_area_state_4h) — a partial/Cribado plan
+        # that only references flow_confluence_* keys must still build all of
+        # them, or FlowConfluenceActor would silently read stale/missing inputs.
+        return {
+            "VWAPActor",
+            "CVDActor",
+            "DeltaActor",
+            "AbsorptionActor",
+            "GeneralAccumulatorsActor",
+            "VolumeProfileActor",
+            "FlowConfluenceActor",
+        }
     if _has_any_prefix(key, ("oi_squeeze_", "oi_alignment_", "oi_longs_", "oi_shorts_")):
         return {"DeltaActor", "OISignalsActor"}
     if _has_any_prefix(key, ("funding_", "next_funding_")):
