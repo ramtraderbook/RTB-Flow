@@ -813,6 +813,39 @@ orderflow:
     interpretation: >
       strong = diferencia de dirección amplia. weak = marginal.
     requires_context: [cvd_divergence_5m]
+  - name: "cvd_divergence_hidden_5m"
+    horizon: scalping
+    family: orderflow_reversal
+    role_hint: either
+    data_type: str
+    semantic_description: >
+      Divergencia HIDDEN (continuación de tendencia) entre CVD y precio en 5m: BULLISH | BEARISH | null. Es el espejo de cvd_divergence_5m (reversal), no su negación. BULLISH = precio hace Higher Low pero CVD hace Lower Low (compradores acumulando en la continuación alcista). BEARISH = precio hace Lower High pero CVD hace Higher High (vendedores acumulando en la continuación bajista).
+    interpretation: >
+      Divergencia hidden activa = señal de continuación de tendencia, distinta de la señal de reversión de cvd_divergence_5m.
+    requires_context: [cvd_5m]
+  - name: "cvd_divergence_hidden_5m_bars_ago"
+    horizon: scalping
+    family: orderflow_reversal
+    role_hint: context
+    data_type: int
+    semantic_description: >
+      Hace cuántas barras 5m se detectó la divergencia hidden CVD activa. 0 = sin divergencia hidden.
+    typical_thresholds:
+      fresh: "<= 2"
+      stale: "> 5"
+    interpretation: >
+      Más reciente = más relevante. Ignorar si > 5 barras.
+    requires_context: [cvd_5m]
+  - name: "cvd_divergence_hidden_5m_strength"
+    horizon: scalping
+    family: orderflow_reversal
+    role_hint: filter
+    data_type: str
+    semantic_description: >
+      Fuerza de la divergencia hidden CVD en 5m: strong | weak.
+    interpretation: >
+      strong = pivote reciente (<=2 barras). weak = marginal.
+    requires_context: [cvd_5m]
   - name: "cvd_15m"
     horizon: intraday
     family: orderflow_momentum
@@ -881,6 +914,39 @@ orderflow:
     interpretation: >
       strong = diferencia de dirección amplia. weak = marginal.
     requires_context: [cvd_divergence_15m]
+  - name: "cvd_divergence_hidden_15m"
+    horizon: intraday
+    family: orderflow_reversal
+    role_hint: either
+    data_type: str
+    semantic_description: >
+      Divergencia HIDDEN (continuación de tendencia) entre CVD y precio en 15m: BULLISH | BEARISH | null. Es el espejo de cvd_divergence_15m (reversal), no su negación. BULLISH = precio hace Higher Low pero CVD hace Lower Low. BEARISH = precio hace Lower High pero CVD hace Higher High.
+    interpretation: >
+      Divergencia hidden activa = señal de continuación de tendencia, distinta de la señal de reversión de cvd_divergence_15m.
+    requires_context: [cvd_15m]
+  - name: "cvd_divergence_hidden_15m_bars_ago"
+    horizon: intraday
+    family: orderflow_reversal
+    role_hint: context
+    data_type: int
+    semantic_description: >
+      Hace cuántas barras 15m se detectó la divergencia hidden CVD activa. 0 = sin divergencia hidden.
+    typical_thresholds:
+      fresh: "<= 2"
+      stale: "> 5"
+    interpretation: >
+      Más reciente = más relevante. Ignorar si > 5 barras.
+    requires_context: [cvd_15m]
+  - name: "cvd_divergence_hidden_15m_strength"
+    horizon: intraday
+    family: orderflow_reversal
+    role_hint: filter
+    data_type: str
+    semantic_description: >
+      Fuerza de la divergencia hidden CVD en 15m: strong | weak.
+    interpretation: >
+      strong = pivote reciente (<=2 barras). weak = marginal.
+    requires_context: [cvd_15m]
   - name: "cvd_1h"
     horizon: intraday_long
     family: orderflow_momentum
@@ -949,6 +1015,39 @@ orderflow:
     interpretation: >
       strong = diferencia de dirección amplia. weak = marginal.
     requires_context: [cvd_divergence_1h]
+  - name: "cvd_divergence_hidden_1h"
+    horizon: intraday_long
+    family: orderflow_reversal
+    role_hint: either
+    data_type: str
+    semantic_description: >
+      Divergencia HIDDEN (continuación de tendencia) entre CVD y precio en 1h: BULLISH | BEARISH | null. Es el espejo de cvd_divergence_1h (reversal), no su negación. BULLISH = precio hace Higher Low pero CVD hace Lower Low. BEARISH = precio hace Lower High pero CVD hace Higher High.
+    interpretation: >
+      Divergencia hidden activa = señal de continuación de tendencia, distinta de la señal de reversión de cvd_divergence_1h.
+    requires_context: [cvd_1h]
+  - name: "cvd_divergence_hidden_1h_bars_ago"
+    horizon: intraday_long
+    family: orderflow_reversal
+    role_hint: context
+    data_type: int
+    semantic_description: >
+      Hace cuántas barras 1h se detectó la divergencia hidden CVD activa. 0 = sin divergencia hidden.
+    typical_thresholds:
+      fresh: "<= 2"
+      stale: "> 5"
+    interpretation: >
+      Más reciente = más relevante. Ignorar si > 5 barras.
+    requires_context: [cvd_1h]
+  - name: "cvd_divergence_hidden_1h_strength"
+    horizon: intraday_long
+    family: orderflow_reversal
+    role_hint: filter
+    data_type: str
+    semantic_description: >
+      Fuerza de la divergencia hidden CVD en 1h: strong | weak.
+    interpretation: >
+      strong = pivote reciente (<=2 barras). weak = marginal.
+    requires_context: [cvd_1h]
   - name: "cvd_4h"
     horizon: macro_context
     family: orderflow_momentum
@@ -1017,6 +1116,39 @@ orderflow:
     interpretation: >
       strong = diferencia de dirección amplia. weak = marginal.
     requires_context: [cvd_divergence_4h]
+  - name: "cvd_divergence_hidden_4h"
+    horizon: macro_context
+    family: orderflow_reversal
+    role_hint: either
+    data_type: str
+    semantic_description: >
+      Divergencia HIDDEN (continuación de tendencia) entre CVD y precio en 4h: BULLISH | BEARISH | null. Es el espejo de cvd_divergence_4h (reversal), no su negación. BULLISH = precio hace Higher Low pero CVD hace Lower Low. BEARISH = precio hace Lower High pero CVD hace Higher High.
+    interpretation: >
+      Divergencia hidden activa = señal de continuación de tendencia, distinta de la señal de reversión de cvd_divergence_4h.
+    requires_context: [cvd_4h]
+  - name: "cvd_divergence_hidden_4h_bars_ago"
+    horizon: macro_context
+    family: orderflow_reversal
+    role_hint: context
+    data_type: int
+    semantic_description: >
+      Hace cuántas barras 4h se detectó la divergencia hidden CVD activa. 0 = sin divergencia hidden.
+    typical_thresholds:
+      fresh: "<= 2"
+      stale: "> 5"
+    interpretation: >
+      Más reciente = más relevante. Ignorar si > 5 barras.
+    requires_context: [cvd_4h]
+  - name: "cvd_divergence_hidden_4h_strength"
+    horizon: macro_context
+    family: orderflow_reversal
+    role_hint: filter
+    data_type: str
+    semantic_description: >
+      Fuerza de la divergencia hidden CVD en 4h: strong | weak.
+    interpretation: >
+      strong = pivote reciente (<=2 barras). weak = marginal.
+    requires_context: [cvd_4h]
   - name: "cvd_1D"
     horizon: macro
     family: orderflow_momentum
@@ -1085,6 +1217,39 @@ orderflow:
     interpretation: >
       strong = diferencia de dirección amplia. weak = marginal.
     requires_context: [cvd_divergence_1D]
+  - name: "cvd_divergence_hidden_1D"
+    horizon: macro
+    family: orderflow_reversal
+    role_hint: either
+    data_type: str
+    semantic_description: >
+      Divergencia HIDDEN (continuación de tendencia) entre CVD y precio en 1D: BULLISH | BEARISH | null. Es el espejo de cvd_divergence_1D (reversal), no su negación. BULLISH = precio hace Higher Low pero CVD hace Lower Low. BEARISH = precio hace Lower High pero CVD hace Higher High.
+    interpretation: >
+      Divergencia hidden activa = señal de continuación de tendencia macro, distinta de la señal de reversión de cvd_divergence_1D.
+    requires_context: [cvd_1D]
+  - name: "cvd_divergence_hidden_1D_bars_ago"
+    horizon: macro
+    family: orderflow_reversal
+    role_hint: context
+    data_type: int
+    semantic_description: >
+      Hace cuántas barras 1D se detectó la divergencia hidden CVD activa. 0 = sin divergencia hidden.
+    typical_thresholds:
+      fresh: "<= 2"
+      stale: "> 5"
+    interpretation: >
+      Más reciente = más relevante. Ignorar si > 5 barras.
+    requires_context: [cvd_1D]
+  - name: "cvd_divergence_hidden_1D_strength"
+    horizon: macro
+    family: orderflow_reversal
+    role_hint: filter
+    data_type: str
+    semantic_description: >
+      Fuerza de la divergencia hidden CVD en 1D: strong | weak.
+    interpretation: >
+      strong = pivote reciente (<=2 barras). weak = marginal.
+    requires_context: [cvd_1D]
 
   # --- Absorption — por TF ---
   - name: "absorption_buy_5m"

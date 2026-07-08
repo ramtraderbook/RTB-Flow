@@ -255,6 +255,9 @@ class TestSyntheticParity:
                         f"cvd_divergence_{tf}": registry.get(f"cvd_divergence_{tf}"),
                         f"cvd_divergence_{tf}_bars_ago": registry.get(f"cvd_divergence_{tf}_bars_ago"),
                         f"cvd_divergence_{tf}_strength": registry.get(f"cvd_divergence_{tf}_strength"),
+                        f"cvd_divergence_hidden_{tf}": registry.get(f"cvd_divergence_hidden_{tf}"),
+                        f"cvd_divergence_hidden_{tf}_bars_ago": registry.get(f"cvd_divergence_hidden_{tf}_bars_ago"),
+                        f"cvd_divergence_hidden_{tf}_strength": registry.get(f"cvd_divergence_hidden_{tf}_strength"),
                         f"cvd_history_{tf}": registry.get(f"cvd_history_{tf}"),
                     }
                     comparison_points.append((tf, nautilus_snap, master_snap))
@@ -273,18 +276,31 @@ class TestSyntheticParity:
                 elif abs(float(n_val) - float(m_val)) > 1e-9:
                     failures.append(f"{key}: nautilus={n_val:.12f}, master={m_val:.12f}")
 
-            for key in [f"cvd_direction_{tf}", f"cvd_divergence_{tf}", f"cvd_divergence_{tf}_strength"]:
+            for key in [
+                f"cvd_direction_{tf}",
+                f"cvd_divergence_{tf}",
+                f"cvd_divergence_{tf}_strength",
+                f"cvd_divergence_hidden_{tf}",
+                f"cvd_divergence_hidden_{tf}_strength",
+            ]:
                 n_val = nautilus_snap.get(key)
                 m_key = key  # same key format
                 m_val = master_snap.get(m_key)
                 if n_val != m_val:
                     failures.append(f"{key}: nautilus={n_val!r}, master={m_val!r}")
 
-            # bars_ago
+            # bars_ago (regular + hidden)
             n_ago = nautilus_snap.get(f"cvd_divergence_{tf}_bars_ago")
             m_ago = master_snap.get(f"cvd_divergence_{tf}_bars_ago")
             if n_ago != m_ago:
                 failures.append(f"cvd_divergence_{tf}_bars_ago: nautilus={n_ago}, master={m_ago}")
+
+            n_hidden_ago = nautilus_snap.get(f"cvd_divergence_hidden_{tf}_bars_ago")
+            m_hidden_ago = master_snap.get(f"cvd_divergence_hidden_{tf}_bars_ago")
+            if n_hidden_ago != m_hidden_ago:
+                failures.append(
+                    f"cvd_divergence_hidden_{tf}_bars_ago: nautilus={n_hidden_ago}, master={m_hidden_ago}"
+                )
 
             # cvd_percentile: float|None. Both engines round to 1dp with identical
             # math, so None==None and exact float equality both hold.
@@ -421,6 +437,9 @@ class TestRealDayParity:
                             f"cvd_divergence_{tf_k}": registry.get(f"cvd_divergence_{tf_k}"),
                             f"cvd_divergence_{tf_k}_bars_ago": registry.get(f"cvd_divergence_{tf_k}_bars_ago"),
                             f"cvd_divergence_{tf_k}_strength": registry.get(f"cvd_divergence_{tf_k}_strength"),
+                            f"cvd_divergence_hidden_{tf_k}": registry.get(f"cvd_divergence_hidden_{tf_k}"),
+                            f"cvd_divergence_hidden_{tf_k}_bars_ago": registry.get(f"cvd_divergence_hidden_{tf_k}_bars_ago"),
+                            f"cvd_divergence_hidden_{tf_k}_strength": registry.get(f"cvd_divergence_hidden_{tf_k}_strength"),
                             f"cvd_history_{tf_k}": registry.get(f"cvd_history_{tf_k}"),
                         }
                         comparison_points_after_cut.append((tf_k, nautilus_snap, master_snap))
@@ -442,7 +461,13 @@ class TestRealDayParity:
                 elif abs(float(n_val) - float(m_val)) > 1e-9:
                     failures.append(f"{key}: diff={abs(float(n_val)-float(m_val)):.2e}")
 
-            for key in [f"cvd_direction_{tf_k}", f"cvd_divergence_{tf_k}", f"cvd_divergence_{tf_k}_strength"]:
+            for key in [
+                f"cvd_direction_{tf_k}",
+                f"cvd_divergence_{tf_k}",
+                f"cvd_divergence_{tf_k}_strength",
+                f"cvd_divergence_hidden_{tf_k}",
+                f"cvd_divergence_hidden_{tf_k}_strength",
+            ]:
                 n_val = nautilus_snap.get(key)
                 m_val = master_snap.get(key)
                 if n_val != m_val:
@@ -452,6 +477,13 @@ class TestRealDayParity:
             m_ago = master_snap.get(f"cvd_divergence_{tf_k}_bars_ago")
             if n_ago != m_ago:
                 failures.append(f"cvd_divergence_{tf_k}_bars_ago: {n_ago} != {m_ago}")
+
+            n_hidden_ago = nautilus_snap.get(f"cvd_divergence_hidden_{tf_k}_bars_ago")
+            m_hidden_ago = master_snap.get(f"cvd_divergence_hidden_{tf_k}_bars_ago")
+            if n_hidden_ago != m_hidden_ago:
+                failures.append(
+                    f"cvd_divergence_hidden_{tf_k}_bars_ago: {n_hidden_ago} != {m_hidden_ago}"
+                )
 
             # cvd_history element-wise (FR-CF-3)
             n_hist = nautilus_snap.get(f"cvd_history_{tf_k}")

@@ -55,6 +55,23 @@ class CVDCalculator:
         })
         self._bars_since_reset[timeframe] += 1
 
+    @staticmethod
+    def _find_pivots(prices: list[float]) -> tuple[list[int], list[int]]:
+        """Escanea `prices` en busca de mínimos y máximos locales.
+
+        Extraído de `check_divergence()` (verbatim, sin cambio de lógica) para
+        que `check_divergence_hidden()` reuse EXACTAMENTE los mismos pivotes —
+        garantiza que regular e hidden operan sobre la misma detección de
+        estructura de precio.
+        """
+        # Buscar mínimos locales
+        min_indices = [i for i in range(1, len(prices)-1)
+                       if prices[i] < prices[i-1] and prices[i] < prices[i+1]]
+        # Buscar máximos locales
+        max_indices = [i for i in range(1, len(prices)-1)
+                       if prices[i] > prices[i-1] and prices[i] > prices[i+1]]
+        return min_indices, max_indices
+
     def check_divergence(self, timeframe: str) -> dict:
         """Detecta divergencia CVD vs precio en las últimas 10 barras.
 
@@ -69,12 +86,7 @@ class CVDCalculator:
         prices = [b["price"] for b in last_10]
         cvds = [b["cvd_value"] for b in last_10]
 
-        # Buscar 2 mínimos locales
-        min_indices = [i for i in range(1, len(prices)-1)
-                       if prices[i] < prices[i-1] and prices[i] < prices[i+1]]
-        # Buscar 2 máximos locales
-        max_indices = [i for i in range(1, len(prices)-1)
-                       if prices[i] > prices[i-1] and prices[i] > prices[i+1]]
+        min_indices, max_indices = self._find_pivots(prices)
 
         divergence = None
         bars_ago = 0
@@ -90,6 +102,50 @@ class CVDCalculator:
         if len(max_indices) >= 2 and divergence is None:
             i1, i2 = max_indices[-2], max_indices[-1]
             if prices[i2] > prices[i1] and cvds[i2] < cvds[i1]:
+                divergence = "BEARISH"
+                bars_ago = len(last_10) - 1 - i2
+
+        strength = None
+        if divergence:
+            strength = "STRONG" if bars_ago <= 2 else "WEAK"
+
+        return {"divergence": divergence, "bars_ago": bars_ago, "strength": strength}
+
+    def check_divergence_hidden(self, timeframe: str) -> dict:
+        """Detecta divergencia HIDDEN (continuación de tendencia) CVD vs precio.
+
+        Es el ESPEJO de `check_divergence()` (reversal), no su negación:
+        - BULLISH: precio Higher Low + CVD Lower Low (continuación alcista).
+        - BEARISH: precio Lower High + CVD Higher High (continuación bajista).
+
+        Reusa `_find_pivots()` — misma detección de pivotes que `check_divergence`,
+        misma ventana (últimas 10 barras cerradas), mismo guard de warmup/pivotes
+        insuficientes, mismo cómputo de `bars_ago`/`strength`.
+        """
+        bars = list(self._history[timeframe])
+        if len(bars) < 10:
+            return {"divergence": None, "bars_ago": 0, "strength": None}
+
+        last_10 = bars[-10:]
+        prices = [b["price"] for b in last_10]
+        cvds = [b["cvd_value"] for b in last_10]
+
+        min_indices, max_indices = self._find_pivots(prices)
+
+        divergence = None
+        bars_ago = 0
+
+        # Hidden alcista (continuación): precio Higher Low + CVD Lower Low
+        if len(min_indices) >= 2:
+            i1, i2 = min_indices[-2], min_indices[-1]
+            if prices[i2] > prices[i1] and cvds[i2] < cvds[i1]:
+                divergence = "BULLISH"
+                bars_ago = len(last_10) - 1 - i2
+
+        # Hidden bajista (continuación): precio Lower High + CVD Higher High
+        if len(max_indices) >= 2 and divergence is None:
+            i1, i2 = max_indices[-2], max_indices[-1]
+            if prices[i2] < prices[i1] and cvds[i2] > cvds[i1]:
                 divergence = "BEARISH"
                 bars_ago = len(last_10) - 1 - i2
 
@@ -203,6 +259,7 @@ class CVDCalculator:
     def get_all_indicators(self, timeframe: str) -> dict:
         hist = list(self._history[timeframe])
         div = self.check_divergence(timeframe)
+        div_hidden = self.check_divergence_hidden(timeframe)
         change = 0.0
         if len(hist) >= 2:
             change = hist[-1]["cvd_value"] - hist[-2]["cvd_value"]
@@ -214,5 +271,8 @@ class CVDCalculator:
             f"cvd_divergence_{timeframe}": div["divergence"],
             f"cvd_divergence_{timeframe}_bars_ago": div["bars_ago"],
             f"cvd_divergence_{timeframe}_strength": div["strength"],
+            f"cvd_divergence_hidden_{timeframe}": div_hidden["divergence"],
+            f"cvd_divergence_hidden_{timeframe}_bars_ago": div_hidden["bars_ago"],
+            f"cvd_divergence_hidden_{timeframe}_strength": div_hidden["strength"],
             f"cvd_history_{timeframe}": hist[-50:],
         }

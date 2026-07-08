@@ -183,6 +183,9 @@ class CVDSnapshot(NautilusData):
         cvd_divergence: "str | None",
         cvd_divergence_bars_ago: int,
         cvd_divergence_strength: "str | None",
+        cvd_divergence_hidden: "str | None",
+        cvd_divergence_hidden_bars_ago: int,
+        cvd_divergence_hidden_strength: "str | None",
         cvd_history: list,
     ) -> "CVDSnapshot":
         instance = super().__new__(cls, ts_event=ts_event, ts_init=ts_init)
@@ -195,6 +198,9 @@ class CVDSnapshot(NautilusData):
         instance.cvd_divergence = cvd_divergence
         instance.cvd_divergence_bars_ago = cvd_divergence_bars_ago
         instance.cvd_divergence_strength = cvd_divergence_strength
+        instance.cvd_divergence_hidden = cvd_divergence_hidden
+        instance.cvd_divergence_hidden_bars_ago = cvd_divergence_hidden_bars_ago
+        instance.cvd_divergence_hidden_strength = cvd_divergence_hidden_strength
         instance.cvd_history = cvd_history
         return instance
 
@@ -420,6 +426,9 @@ class CVDActor(BaseAccumulatorActor):
             cvd_divergence=all_ind[f"cvd_divergence_{tf}"],
             cvd_divergence_bars_ago=all_ind[f"cvd_divergence_{tf}_bars_ago"],
             cvd_divergence_strength=all_ind[f"cvd_divergence_{tf}_strength"],
+            cvd_divergence_hidden=all_ind[f"cvd_divergence_hidden_{tf}"],
+            cvd_divergence_hidden_bars_ago=all_ind[f"cvd_divergence_hidden_{tf}_bars_ago"],
+            cvd_divergence_hidden_strength=all_ind[f"cvd_divergence_hidden_{tf}_strength"],
             cvd_history=all_ind[f"cvd_history_{tf}"],  # already sliced to [-50:] by master
         )
 
