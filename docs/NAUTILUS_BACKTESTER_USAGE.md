@@ -622,6 +622,7 @@ Safe-use rules:
    - execution mode changes.
    - **p1b-vwap-events** (`vwap_{session,weekly}_reclaim/_stretch/_slope`): touched `backend_nautilus/indicators/general/vwap.py` and `vwap_multiperiod.py` — `code_hash` drifts for any strategy referencing VWAP indicators. Rebuild via `scripts/build_cache_nautilus.py` post-merge before re-screening.
    - **p2a-cvd-hidden-divergence** (`cvd_divergence_hidden_{tf}`, `_bars_ago`, `_strength` — all 5 TFs): touched `backend_nautilus/indicators/orderflow/cvd.py`, `cvd_actor.py`, and `registry/adapter.py` — `code_hash` drifts for any strategy referencing CVD indicators. Rebuild via `scripts/build_cache_nautilus.py` post-merge before trusting Cribado screening runs that reference the new `cvd_divergence_hidden_*` keys.
+   - **p2b-cvd-divergence-confluence** (`cvd_divergence_bullish_confluence`, `cvd_divergence_bearish_confluence` — flat scalars aggregating 15m/1h/4h): touched `backend_nautilus/indicators/orderflow/cvd.py` (adds `divergence_confluence()`) and `cvd_actor.py` (wires it in `on_bar`) — `code_hash` drifts for any strategy referencing CVD indicators. No `adapter.py`/snapshot changes. Rebuild via `scripts/build_cache_nautilus.py` post-merge before trusting Cribado screening runs that reference the new confluence keys.
 4. Incremental builds are idempotent: existing valid day-keys are skipped, missing keys are built.
 
 Parity scope note:

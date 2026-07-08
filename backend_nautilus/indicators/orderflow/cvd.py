@@ -13,6 +13,26 @@ CVD_HISTORY_BARS = {"5m": 96, "15m": 64, "1h": 24, "4h": 42, "1D": 30}
 # Barras previas mínimas para un percentil de CVD estable (mismo guard que absorción).
 CVD_PERCENTILE_MIN_PRIOR = 5
 
+# Timeframes considerados para la confluencia multi-TF de divergencia CVD.
+CONFLUENCE_TFS = ("15m", "1h", "4h")
+
+
+def divergence_confluence(
+    regular: dict, hidden: dict, tfs: tuple[str, ...] = CONFLUENCE_TFS
+) -> tuple[bool, bool]:
+    """Cuenta TFs (no señales) donde regular OR hidden matchean una dirección.
+
+    Pura, determinística: entrada son los valores YA publicados por TF
+    (`cvd_divergence_{tf}` / `cvd_divergence_hidden_{tf}`), sin recomputar
+    nada. Un TF con regular Y hidden matcheando la misma dirección cuenta
+    UNA sola vez (OR, no aditivo). `None` no contribuye a ninguna dirección.
+    Umbral: >= 2 de los `tfs` deben matchear. Default `False`, nunca `None`.
+    """
+    def _count(direction: str) -> int:
+        return sum(1 for t in tfs if regular.get(t) == direction or hidden.get(t) == direction)
+
+    return _count("BULLISH") >= 2, _count("BEARISH") >= 2
+
 
 def _percentile_rank(value: float, history: list[float]) -> float:
     """Percentil rank (0-100) de `value` en `history`: % de valores por debajo.

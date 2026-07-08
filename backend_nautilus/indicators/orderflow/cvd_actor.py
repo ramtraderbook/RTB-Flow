@@ -33,7 +33,11 @@ from backend_nautilus.indicators.base_accumulator_actor import (
     _bar_type_to_tf,
     INSTRUMENT_ID_STR,
 )
-from backend_nautilus.indicators.orderflow.cvd import CVDCalculator
+from backend_nautilus.indicators.orderflow.cvd import (
+    CVDCalculator,
+    CONFLUENCE_TFS,
+    divergence_confluence,
+)
 from backend_nautilus.registry.adapter import RegistryAdapter
 
 if TYPE_CHECKING:
@@ -434,6 +438,20 @@ class CVDActor(BaseAccumulatorActor):
 
         # Publish to registry (flat keys)
         self._registry.set_snapshot(tf, snapshot)
+
+        # Confluencia multi-TF de divergencia CVD — lee del registry los
+        # valores YA publicados para cada TF de CONFLUENCE_TFS (parity twin
+        # del wiring legacy en module.py). Scalars planos, sin CVDSnapshot ni
+        # adapter.py edit.
+        regular = {
+            t: self._registry.get(f"cvd_divergence_{t}") for t in CONFLUENCE_TFS
+        }
+        hidden = {
+            t: self._registry.get(f"cvd_divergence_hidden_{t}") for t in CONFLUENCE_TFS
+        }
+        bullish_confluence, bearish_confluence = divergence_confluence(regular, hidden)
+        self._registry.set("cvd_divergence_bullish_confluence", bullish_confluence)
+        self._registry.set("cvd_divergence_bearish_confluence", bearish_confluence)
 
         # Publish snapshot on message bus (FR-CF-1)
         data_type = DataType(CVDSnapshot, metadata={"tf": tf})

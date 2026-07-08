@@ -1,0 +1,60 @@
+name: "p2b_cvd_confluence_reference"
+version: "1.0"
+description: >
+  REFERENCE (not active): demonstrates a condition on the new
+  p2b-cvd-divergence-confluence indicator cvd_divergence_bullish_confluence.
+  True when at least 2 of [15m, 1h, 4h] agree via regular OR hidden CVD
+  divergence in the bullish direction — a single YAML condition replacing
+  6 hand-wired per-TF conditions. Documentation/catalog purposes only — not
+  tuned, not backtested for edge.
+direction: "LONG"
+enabled: false
+primary_timeframe: "1h"
+cooldown_seconds: 900
+max_daily_trades: 4
+
+allowed_market_modes:
+  - TRENDING_BULLISH
+  - TRANSITION
+
+required_conditions:
+  # Confluencia multi-TF (15m/1h/4h) de divergencia CVD alcista — regular
+  # OR hidden por TF, >= 2 TFs de acuerdo. Global scalar, sin timeframe.
+  - module: "orderflow"
+    indicator: "cvd_divergence_bullish_confluence"
+    operator: "=="
+    value: true
+    description: "cvd_confluencia_alcista_multi_tf"
+
+optional_conditions:
+  min_required: 0
+  conditions: []
+
+exit_conditions: []
+
+stop_loss:
+  type: "fixed_pct"
+  value: 0.8
+
+take_profit:
+  type: "rr_ratio"
+  value: 2.0
+
+position_size:
+  sizing_mode: "fixed_usd"
+  fixed_usd_amount: 333.33
+
+exit_config:
+  trailing:
+    enabled: false
+  tp1_close_pct: 100
+  context_invalidation: true
+  max_hold_seconds: 10800
+  exit_on_exhaustion: false
+
+tags:
+  - reference
+  - cvd
+  - divergence-confluence
+  - p2b
+  - not-active

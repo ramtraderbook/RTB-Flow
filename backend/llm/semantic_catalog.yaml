@@ -1255,6 +1255,41 @@ orderflow:
       strong = pivote reciente (<=2 barras). weak = marginal.
     requires_context: [cvd_1D]
 
+  # --- CVD divergence confluence — agregado multi-TF, no TF-suffixed ---
+  - name: "cvd_divergence_bullish_confluence"
+    horizon: intraday
+    family: orderflow_event
+    role_hint: filter
+    data_type: bool
+    semantic_description: >
+      true si, entre 15m/1h/4h, al menos 2 timeframes distintos tienen
+      cvd_divergence_{tf} == BULLISH y/o cvd_divergence_hidden_{tf} ==
+      BULLISH (un TF con ambos cuenta como uno solo, OR no aditivo). false
+      por defecto — incluye warmup y ausencia genuina de divergencia
+      (indistinguibles). No modifica la detección per-TF, solo agrega sus
+      valores ya publicados.
+    interpretation: >
+      Confluencia alcista de divergencia CVD entre timeframes: expresa en
+      una sola condición YAML lo que antes requería cablear 6 condiciones
+      per-TF a mano.
+    requires_context: [cvd_divergence_15m, cvd_divergence_hidden_15m, cvd_divergence_1h, cvd_divergence_hidden_1h, cvd_divergence_4h, cvd_divergence_hidden_4h]
+  - name: "cvd_divergence_bearish_confluence"
+    horizon: intraday
+    family: orderflow_event
+    role_hint: filter
+    data_type: bool
+    semantic_description: >
+      true si, entre 15m/1h/4h, al menos 2 timeframes distintos tienen
+      cvd_divergence_{tf} == BEARISH y/o cvd_divergence_hidden_{tf} ==
+      BEARISH (un TF con ambos cuenta como uno solo, OR no aditivo). false
+      por defecto — incluye warmup y ausencia genuina de divergencia
+      (indistinguibles). No modifica la detección per-TF, solo agrega sus
+      valores ya publicados.
+    interpretation: >
+      Confluencia bajista de divergencia CVD entre timeframes: espejo
+      exacto de cvd_divergence_bullish_confluence sustituyendo BEARISH.
+    requires_context: [cvd_divergence_15m, cvd_divergence_hidden_15m, cvd_divergence_1h, cvd_divergence_hidden_1h, cvd_divergence_4h, cvd_divergence_hidden_4h]
+
   # --- Absorption — por TF ---
   - name: "absorption_buy_5m"
     horizon: scalping

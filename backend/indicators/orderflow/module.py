@@ -13,7 +13,7 @@ from backend.indicators.orderflow.cvd import CVD_HISTORY_BARS
 if TYPE_CHECKING:
     from backend.binance.rest_client import BinanceRESTClient
 from backend.indicators.orderflow.delta import DeltaCalculator
-from backend.indicators.orderflow.cvd import CVDCalculator
+from backend.indicators.orderflow.cvd import CVDCalculator, CONFLUENCE_TFS, divergence_confluence
 from backend.indicators.orderflow.imbalance import ImbalanceCalculator
 from backend.indicators.orderflow.absorption import AbsorptionDetector
 from backend.indicators.orderflow.aggressive import AggressiveOrderTracker
@@ -657,6 +657,23 @@ class OrderFlowModule(BaseIndicatorModule):
             cvd_indicators = self.cvd.get_all_indicators(timeframe)
             for k, v in cvd_indicators.items():
                 self._set(k, v, timeframe=timeframe)
+
+            # Confluencia multi-TF de divergencia CVD — lee del registry los
+            # valores YA publicados para cada TF de CONFLUENCE_TFS (el único
+            # lugar donde coexisten los 3 TFs dentro de un mismo ciclo; ver
+            # precedente level_rejection ~L614-625). Global scalar, no
+            # timeframe= kwarg.
+            regular = {
+                t: self.registry.get("orderflow", f"cvd_divergence_{t}")
+                for t in CONFLUENCE_TFS
+            }
+            hidden = {
+                t: self.registry.get("orderflow", f"cvd_divergence_hidden_{t}")
+                for t in CONFLUENCE_TFS
+            }
+            bullish_confluence, bearish_confluence = divergence_confluence(regular, hidden)
+            self._set("cvd_divergence_bullish_confluence", bullish_confluence)
+            self._set("cvd_divergence_bearish_confluence", bearish_confluence)
 
         # Imbalance
         if need_imbalance:

@@ -38,6 +38,7 @@ from nautilus_trader.test_kit.stubs.component import TestComponentStubs
 from backend_nautilus.indicators.orderflow.cvd_actor import (
     CVDActor, CVDSnapshot, TIMEFRAMES, _make_bar_type, _TF_TO_BAR_SPEC,
 )
+from backend_nautilus.indicators.orderflow.cvd import CONFLUENCE_TFS, divergence_confluence
 from backend_nautilus.registry.adapter import RegistryAdapter
 
 # Master paths
@@ -204,6 +205,14 @@ class TestSyntheticParity:
 
         comparison_points: list[tuple[str, dict, dict]] = []  # (tf, nautilus, master)
 
+        # Master-side registry mirror — mirrors what the Nautilus registry
+        # holds for cvd_divergence_{tf}/hidden_{tf} across CONFLUENCE_TFS at
+        # any given moment, so the confluence expectation can be recomputed
+        # with the SAME staleness semantics the actor uses (reads whatever
+        # was last published per TF, not necessarily fresh this cycle).
+        master_reg_regular: dict[str, object] = {t: None for t in CONFLUENCE_TFS}
+        master_reg_hidden: dict[str, object] = {t: None for t in CONFLUENCE_TFS}
+
         for i, trade in enumerate(trades):
             ts_ns = epoch_ns + i * trade_interval_ns
 
@@ -246,6 +255,17 @@ class TestSyntheticParity:
                     bar = _make_bar(bar_close_ns, tf, price=trade["price"])
                     actor.on_bar(bar)
 
+                    # Mirror the just-closed TF's divergence values into the
+                    # master-side registry mirror (if it's a confluence TF).
+                    if tf in CONFLUENCE_TFS:
+                        master_reg_regular[tf] = master_snap[f"cvd_divergence_{tf}"]
+                        master_reg_hidden[tf] = master_snap[f"cvd_divergence_hidden_{tf}"]
+                    expected_bullish, expected_bearish = divergence_confluence(
+                        master_reg_regular, master_reg_hidden
+                    )
+                    master_snap["cvd_divergence_bullish_confluence"] = expected_bullish
+                    master_snap["cvd_divergence_bearish_confluence"] = expected_bearish
+
                     # Collect comparison
                     nautilus_snap = {
                         f"cvd_{tf}": registry.get(f"cvd_{tf}"),
@@ -259,6 +279,8 @@ class TestSyntheticParity:
                         f"cvd_divergence_hidden_{tf}_bars_ago": registry.get(f"cvd_divergence_hidden_{tf}_bars_ago"),
                         f"cvd_divergence_hidden_{tf}_strength": registry.get(f"cvd_divergence_hidden_{tf}_strength"),
                         f"cvd_history_{tf}": registry.get(f"cvd_history_{tf}"),
+                        "cvd_divergence_bullish_confluence": registry.get("cvd_divergence_bullish_confluence"),
+                        "cvd_divergence_bearish_confluence": registry.get("cvd_divergence_bearish_confluence"),
                     }
                     comparison_points.append((tf, nautilus_snap, master_snap))
                     next_bar_close[tf] += TIMEFRAMES[tf] * 1_000_000_000
@@ -286,6 +308,16 @@ class TestSyntheticParity:
                 n_val = nautilus_snap.get(key)
                 m_key = key  # same key format
                 m_val = master_snap.get(m_key)
+                if n_val != m_val:
+                    failures.append(f"{key}: nautilus={n_val!r}, master={m_val!r}")
+
+            # Confluence keys (flat scalars, not TF-suffixed)
+            for key in [
+                "cvd_divergence_bullish_confluence",
+                "cvd_divergence_bearish_confluence",
+            ]:
+                n_val = nautilus_snap.get(key)
+                m_val = master_snap.get(key)
                 if n_val != m_val:
                     failures.append(f"{key}: nautilus={n_val!r}, master={m_val!r}")
 
@@ -1251,6 +1283,117 @@ class TestCvdSeedNoDoubleCount:
         assert master_calc._cvd[tf] == pytest.approx(expected_final_cvd, abs=1e-9), (
             f"Double-count suspected: expected {expected_final_cvd}, got {master_calc._cvd[tf]}"
         )
+
+
+# ---------------------------------------------------------------------------
+# p2b-cvd-divergence-confluence: unit tests for divergence_confluence()
+# ---------------------------------------------------------------------------
+
+class TestDivergenceConfluenceUnit:
+    """Pure-function unit tests for `divergence_confluence()` (Nautilus copy).
+
+    Mirrored 1:1 against the Legacy copy in TestDivergenceConfluenceParity
+    below — both must produce identical outputs for identical inputs.
+    """
+
+    def test_two_tfs_mixed_regular_hidden_reaches_bullish_threshold(self):
+        regular = {"15m": "BULLISH", "1h": None, "4h": None}
+        hidden = {"15m": None, "1h": "BULLISH", "4h": None}
+        bullish, bearish = divergence_confluence(regular, hidden)
+        assert bullish is True
+        assert bearish is False
+
+    def test_only_one_tf_bullish_falls_short(self):
+        regular = {"15m": "BULLISH", "1h": None, "4h": None}
+        hidden = {"15m": None, "1h": None, "4h": None}
+        bullish, bearish = divergence_confluence(regular, hidden)
+        assert bullish is False
+        assert bearish is False
+
+    def test_all_none_yields_false_not_none(self):
+        regular = {"15m": None, "1h": None, "4h": None}
+        hidden = {"15m": None, "1h": None, "4h": None}
+        bullish, bearish = divergence_confluence(regular, hidden)
+        assert bullish is False
+        assert bearish is False
+        assert bullish is not None
+        assert bearish is not None
+
+    def test_one_tf_both_regular_and_hidden_bullish_counts_once(self):
+        regular = {"15m": "BULLISH", "1h": None, "4h": None}
+        hidden = {"15m": "BULLISH", "1h": None, "4h": None}
+        bullish, bearish = divergence_confluence(regular, hidden)
+        assert bullish is False, "1 distinct TF matched — must NOT double-count regular+hidden"
+        assert bearish is False
+
+    def test_two_tfs_bearish_mirror_reaches_threshold(self):
+        regular = {"15m": None, "1h": None, "4h": "BEARISH"}
+        hidden = {"15m": None, "1h": "BEARISH", "4h": None}
+        bullish, bearish = divergence_confluence(regular, hidden)
+        assert bullish is False
+        assert bearish is True
+
+    def test_three_tfs_all_bullish(self):
+        regular = {"15m": "BULLISH", "1h": "BULLISH", "4h": "BULLISH"}
+        hidden = {"15m": None, "1h": None, "4h": None}
+        bullish, bearish = divergence_confluence(regular, hidden)
+        assert bullish is True
+        assert bearish is False
+
+    def test_determinism_repeat_calls_identical(self):
+        regular = {"15m": "BULLISH", "1h": "BEARISH", "4h": None}
+        hidden = {"15m": None, "1h": None, "4h": "BULLISH"}
+        result1 = divergence_confluence(regular, hidden)
+        result2 = divergence_confluence(regular, hidden)
+        assert result1 == result2
+
+
+# ---------------------------------------------------------------------------
+# p2b-cvd-divergence-confluence: Legacy vs Nautilus parity matrix
+# ---------------------------------------------------------------------------
+
+class TestDivergenceConfluenceParity:
+    """Import both Legacy and Nautilus `divergence_confluence` copies and
+    assert byte-identical outputs over a representative input matrix
+    (0/1/2/3 matching TFs, mixed regular/hidden, all-None)."""
+
+    def test_legacy_nautilus_parity_matrix(self):
+        from backend.indicators.orderflow.cvd import (
+            divergence_confluence as legacy_divergence_confluence,
+        )
+        from backend_nautilus.indicators.orderflow.cvd import (
+            divergence_confluence as nautilus_divergence_confluence,
+        )
+
+        matrix: list[tuple[dict, dict]] = [
+            # 0 matching TFs
+            ({"15m": None, "1h": None, "4h": None}, {"15m": None, "1h": None, "4h": None}),
+            # 1 matching TF (regular only)
+            ({"15m": "BULLISH", "1h": None, "4h": None}, {"15m": None, "1h": None, "4h": None}),
+            # 1 matching TF via hidden only
+            ({"15m": None, "1h": None, "4h": None}, {"15m": None, "1h": "BEARISH", "4h": None}),
+            # 1 TF with BOTH regular+hidden matching (still counts as 1)
+            ({"15m": "BULLISH", "1h": None, "4h": None}, {"15m": "BULLISH", "1h": None, "4h": None}),
+            # 2 matching TFs, mixed regular/hidden, same direction
+            ({"15m": "BULLISH", "1h": None, "4h": None}, {"15m": None, "1h": "BULLISH", "4h": None}),
+            # 2 matching TFs, opposite directions on different TFs
+            ({"15m": "BULLISH", "1h": "BEARISH", "4h": None}, {"15m": None, "1h": None, "4h": None}),
+            # 3 matching TFs, all bearish
+            ({"15m": "BEARISH", "1h": "BEARISH", "4h": "BEARISH"}, {"15m": None, "1h": None, "4h": None}),
+            # Mixed bullish + bearish across TFs (2 bullish, 1 bearish)
+            (
+                {"15m": "BULLISH", "1h": "BULLISH", "4h": "BEARISH"},
+                {"15m": None, "1h": None, "4h": None},
+            ),
+        ]
+
+        for regular, hidden in matrix:
+            legacy_result = legacy_divergence_confluence(regular, hidden)
+            nautilus_result = nautilus_divergence_confluence(regular, hidden)
+            assert legacy_result == nautilus_result, (
+                f"Parity mismatch for regular={regular}, hidden={hidden}: "
+                f"legacy={legacy_result}, nautilus={nautilus_result}"
+            )
 
 
 def _gen_trades(n: int, rng: random.Random) -> list[dict]:
