@@ -1,6 +1,5 @@
 import { useEffect } from 'react'
 import ConfigPanel from '../components/generator/ConfigPanel'
-import CachePanel from '../components/generator/CachePanel'
 import ProgressPanel from '../components/generator/ProgressPanel'
 import ResultsTable from '../components/generator/ResultsTable'
 import LLMResultsPanel from '../components/generator/LLMResultsPanel'
@@ -82,9 +81,8 @@ export default function GeneratorPage() {
           alignItems: 'start',
         }}
       >
-        {/* ── Columna izquierda: Cache + Config ─────────────────────── */}
+        {/* ── Columna izquierda: Config ─────────────────────────────── */}
         <div>
-          <CachePanel />
           <ConfigPanel />
         </div>
 

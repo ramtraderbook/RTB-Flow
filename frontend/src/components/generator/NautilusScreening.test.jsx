@@ -161,7 +161,6 @@ describe('ConfigPanel default payload: use_nautilus omitted, no engine toggle (S
       setConfig: vi.fn(),
       setCombinator: vi.fn(),
       startRun: mockStartRun,
-      runManual: vi.fn(),
       stopRun: vi.fn(),
       pauseRun: vi.fn(),
       resumeRun: vi.fn(),

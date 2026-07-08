@@ -11,6 +11,7 @@ import ToastStack from './components/alerts/ToastStack'
 import TradingPage from './pages/TradingPage'
 import AnalysisPage from './pages/AnalysisPage'
 import GeneratorPage from './pages/GeneratorPage'
+import IndicatorCachePage from './pages/IndicatorCachePage'
 import NautilusPage from './pages/NautilusPage'
 import NautilusLivePage from './pages/NautilusLivePage'
 import BacktestPaperComparatorPage from './pages/BacktestPaperComparatorPage'
@@ -49,6 +50,7 @@ export default function App() {
           <Route path="/" element={<TradingPage />} />
           <Route path="/analysis" element={<AnalysisPage />} />
           <Route path="/generator" element={<GeneratorPage />} />
+          <Route path="/indicator-cache" element={<IndicatorCachePage />} />
           <Route path="/nautilus" element={<NautilusPage />} />
           <Route path="/nautilus/live" element={<NautilusLivePage />} />
           <Route path="/nautilus/compare" element={<BacktestPaperComparatorPage />} />

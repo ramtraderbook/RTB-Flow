@@ -153,6 +153,23 @@ export default function Header() {
             GEN
           </NavLink>
           <NavLink
+            to="/indicator-cache"
+            style={({ isActive }) => ({
+              color: isActive ? '#2dd4bf' : '#6b7280',
+              fontWeight: isActive ? '700' : '400',
+              textDecoration: 'none',
+              fontSize: '11px',
+              letterSpacing: '0.08em',
+              padding: '3px 8px',
+              borderRadius: '4px',
+              background: isActive ? 'rgba(45,212,191,0.08)' : 'transparent',
+              border: isActive ? '1px solid rgba(45,212,191,0.2)' : '1px solid transparent',
+              fontFamily: 'monospace',
+            })}
+          >
+            CACHE
+          </NavLink>
+          <NavLink
             to="/nautilus"
             end
             style={({ isActive }) => ({

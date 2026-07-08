@@ -3,7 +3,7 @@
  *
  * Provee:
  *   - Estado: status, progress, results, runHistory, config, loading, toast, sort, expanded
- *   - Acciones: startRun, runManual, stopRun, loadRun, loadHistory, deleteRun, saveStrategy, downloadYaml
+ *   - Acciones: startRun, stopRun, loadRun, loadHistory, deleteRun, saveStrategy, downloadYaml
  *   - Estado LLM: runType, llmHistory, llmProviders, llmModels, llmIterations, llmTopResults
  *   - Acciones LLM: startLLMRun, stopLLMRun, loadLLMHistory, loadLLMProviders, loadLLMModels
  *
@@ -180,7 +180,6 @@ export interface GeneratorStoreState {
 
   // ── API calls ────────────────────────────────────────────────────────────
   startRun: (config: any) => Promise<void>
-  runManual: (config: any) => Promise<void>
   stopRun: () => Promise<void>
   pauseRun: () => Promise<void>
   resumeRun: () => Promise<void>
@@ -354,66 +353,6 @@ export const useGeneratorStore = create<GeneratorStoreState>((set, get) => ({
       }
       set({ runId: data.run_id, status: 'generating', runType: 'auto', progress: optimisticProgress })
       get().showToast(`Run iniciado: ${data.total_strategies} estrategias a testear`, 'info')
-    } catch (err: any) {
-      set({ error: err.message, status: 'error' })
-      get().showToast(err.message, 'error')
-    } finally {
-      set({ loading: false })
-    }
-  },
-
-  runManual: async (config) => {
-    // Bug fix: el backend /run-manual ejecuta el backtest en BACKGROUND
-    // (correcto, modo precise con 190d puede tardar 10+ min) y devuelve
-    // inmediatamente {run_id, status: 'started'} SIN data.result.
-    // El handler anterior esperaba data.result sincrono y mostraba
-    // "Sin trades — revisa el YAML y el rango de fechas" cuando el
-    // backtest aun ni habia comenzado. El polling externo de status
-    // (handleProgress) ya carga el resultado cuando termina via loadRun().
-    //
-    // Validación de rango de fechas antes del POST.
-    const _df = (config || {}).date_from || ''
-    const _dt = (config || {}).date_to || ''
-    if (_df && _dt) {
-      const _d0 = new Date(_df)
-      const _d1 = new Date(_dt)
-      if (!isNaN(_d0.getTime()) && !isNaN(_d1.getTime()) && _d0 >= _d1) {
-        const _msg = `Rango de fechas inválido: desde (${_df}) debe ser anterior a hasta (${_dt}).`
-        set({ error: _msg, status: 'error' })
-        get().showToast(_msg, 'error')
-        return
-      }
-    }
-    set({ loading: true, error: null, results: [], allResults: [], expandedId: null })
-    try {
-      const res = await fetch(`${API}/run-manual`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(config),
-      })
-      const data = await res.json()
-      if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`)
-      // Progreso optimista: limpia estado anterior y muestra actividad inmediata.
-      // Status 'started' es lo que devuelve /run-manual. La UI trata 'started'
-      // como estado activo (igual que 'backtesting') gracias al fix en ConfigPanel.
-      const optimisticProgress = {
-        run_id: data.run_id,
-        status: 'started',
-        total_strategies: 1,
-        tested: 0,
-        passed: 0,
-        failed: 0,
-        current_strategy: 'Preparando backtest manual...',
-        elapsed_seconds: 0,
-        estimated_remaining_seconds: 0,
-      }
-      set({
-        runId: data.run_id,
-        runType: 'manual',
-        status: 'started',
-        progress: optimisticProgress,
-      })
-      get().showToast('Backtest manual iniciado — espera resultados...', 'info')
     } catch (err: any) {
       set({ error: err.message, status: 'error' })
       get().showToast(err.message, 'error')
@@ -878,7 +817,6 @@ export default function useGenerator() {
       setCombinator:    s.setCombinator,
       setLLMConfig:     s.setLLMConfig,
       startRun:         s.startRun,
-      runManual:        s.runManual,
       stopRun:          s.stopRun,
       loadRun:          s.loadRun,
       loadHistory:      s.loadHistory,
