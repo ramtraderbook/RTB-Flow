@@ -135,6 +135,166 @@ def _cached_days_for(symbol: str, mode: str) -> set[str]:
     return {f.name.replace(".pkl.gz", "") for f in cache_dir.glob("*.pkl.gz")}
 
 
+def _nautilus_cache_dir() -> Path:
+    """Directorio del cache Nautilus (canónico). Env-overridable."""
+    return Path(os.environ.get(
+        "NAUTILUS_CACHE_DIR",
+        "data/nautilus_indicator_cache/btcusdt_precise",
+    ))
+
+
+# Log de-dup para el escaneo rico del cache Nautilus — evita floodear WARNING
+# en un endpoint polleado cada 2-8s cuando el dir queda persistentemente roto.
+_last_scan_warning: str | None = None
+
+
+def _log_scan_warning_once(msg: str) -> None:
+    global _last_scan_warning
+    if msg != _last_scan_warning:
+        logger.warning("nautilus cache rich scan failed: %s", msg)
+        _last_scan_warning = msg
+
+
+def _classify_nautilus_cache(cache_dir: Path, symbol: str):
+    """Resuelve el contexto de cache Nautilus ACTUAL y clasifica cada archivo
+    presente en ``cache_dir`` en (valid_dates, stale_dates) — ambos ``set[str]``.
+
+    Clasifica CADA artefacto por su NOMBRE DE ARCHIVO únicamente — nunca
+    gzip+unpickle-ea el contenido. Este endpoint se pollea cada 2-8s y
+    comparte el event loop con el WS de live: unpicklear cada artefacto en
+    cada request (lo que hacía el helper de integridad de ``CacheStorage``,
+    y lo que sigue haciendo ``check_nautilus_cache_coverage`` vía
+    ``storage.load()`` por-fecha — correcto para el preflight del generator,
+    inaceptable acá) es inaceptable en este endpoint.
+
+    El nombre de archivo tiene el formato exacto de ``CacheKey.file_name()``:
+    ``{date}__{SYMBOL}__{code_hash}__{actor_plan_hash}__{mode}__{engine_order_hash}.pkl.gz``.
+
+    VALID = el archivo matchea el contexto de cache ACTUAL en TODOS sus
+    componentes (symbol, code_hash, actor_plan_hash, execution_mode,
+    engine_order_hash) — el mismo contexto que resuelve
+    ``check_nautilus_cache_coverage`` (misma llamada a
+    ``resolve_nautilus_cache_context`` con los mismos defaults: actor_plan
+    default, execution_mode="compat_fixed_slippage", imbalance deshabilitado),
+    para que el set VALID quede en lockstep con el rango cubierto por esa
+    función. STALE = archivo presente para esa fecha pero con ``code_hash``
+    distinto (dispara ``code_hash_warning`` — cache construido con otro
+    código). Un archivo cuyo ``code_hash`` matchea pero difiere en
+    actor_plan_hash/execution_mode/engine_order_hash es un contexto de build
+    distinto (no "código viejo") — queda excluido de ambas listas.
+    Nombres que no parsean (artefactos corruptos/garbage) también quedan
+    excluidos de ambas listas.
+
+    Única fuente de verdad para el contexto + clasificación de esta ruta:
+    tanto los campos "rich" (legacy-shaped) como uncovered_dates/build_command
+    se derivan de UNA sola llamada a esta función por request (evita resolver
+    el contexto dos veces).
+
+    Puede lanzar ``ImportError`` (contrato Nautilus ausente) u ``OSError``
+    (``cache_dir`` roto/no accesible durante el glob) — el caller decide cómo
+    degradar la respuesta.
+    """
+    from backend_nautilus.backtest.cache import resolve_nautilus_cache_context
+
+    context = resolve_nautilus_cache_context(
+        symbol=symbol,
+        execution_mode="compat_fixed_slippage",
+    )
+
+    valid: set[str] = set()
+    stale: set[str] = set()
+    if cache_dir.is_dir():
+        for f in cache_dir.glob("*.pkl.gz"):
+            name = f.name[: -len(".pkl.gz")]
+            parts = name.split("__")
+            if len(parts) != 6:
+                continue  # nombre no parsea (garbage/corrupto) — excluido de ambas
+            date, f_symbol, code_hash, actor_plan_hash, mode, engine_order_hash = parts
+            try:
+                datetime.strptime(date, "%Y-%m-%d")
+            except ValueError:
+                continue  # primer segmento no es fecha real (garbage) — excluido de ambas
+            if f_symbol != context.symbol:
+                continue  # otro symbol — no aplica a este contexto
+            if (
+                code_hash == context.code_hash
+                and actor_plan_hash == context.actor_plan_hash
+                and mode == context.execution_mode
+                and engine_order_hash == context.engine_order_hash
+            ):
+                valid.add(date)
+            elif code_hash != context.code_hash:
+                stale.add(date)
+            # else: code_hash matchea pero otro componente difiere → contexto
+            # de build distinto, NO "código viejo" — no cuenta como stale.
+    return context, valid, stale
+
+
+def _nautilus_rich_fields(
+    cache_dir: Path,
+    symbol: str,
+    valid_dates: list[str],
+    stale_dates: list[str],
+    rich_scan_error: str | None,
+) -> dict:
+    """Campos ricos (forma legacy) calculados contra el cache NAUTILUS.
+
+    ``valid_dates``/``stale_dates``/``rich_scan_error`` vienen YA resueltos por
+    el caller (una sola llamada a ``_classify_nautilus_cache`` por request —
+    esta función no vuelve a resolver el contexto ni a re-escanear el dir para
+    esa parte). Acá solo se agregan tamaño en disco y el lado ``data_*``
+    (aggTrades en disco).
+
+    Degrada con gracia: si el escaneo de ``data/`` falla, ``data_days_list``
+    vuelve vacío (con ``rich_scan_error`` seteado para que el frontend
+    distinga "escaneo falló" de "cache genuinamente vacío"). Corre ANTES de
+    los try/except de la ruta — cualquier excepción acá debe quedar
+    contenida, nunca propagar a un 500.
+    """
+    try:
+        data_avail = _data_days_for(symbol)
+    except Exception as exc:
+        # data/ es gitignored y puede vivir en un volumen removible/red —
+        # Path.glob() es un generador lazy que puede lanzar OSError/
+        # PermissionError a mitad de iteración. Contener acá, nunca dejar
+        # que se propague a un 500 del endpoint polleado.
+        data_avail = set()
+        if rich_scan_error is None:
+            rich_scan_error = str(exc)
+        _log_scan_warning_once(f"data days scan failed: {exc}")
+    data_sorted = sorted(data_avail)
+
+    total_size = 0
+    if cache_dir.is_dir():
+        try:
+            for f in cache_dir.glob("*.pkl.gz"):
+                try:
+                    total_size += f.stat().st_size
+                except OSError:
+                    pass
+        except OSError as exc:
+            if rich_scan_error is None:
+                rich_scan_error = str(exc)
+            _log_scan_warning_once(str(exc))
+
+    missing = sorted(data_avail - set(valid_dates))
+    return {
+        "cached_days": len(valid_dates),
+        "cached_first_day": valid_dates[0] if valid_dates else None,
+        "cached_last_day": valid_dates[-1] if valid_dates else None,
+        "cached_days_list": valid_dates,
+        "total_size_mb": round(total_size / (1024 * 1024), 2),
+        "data_days": len(data_avail),
+        "data_first_day": data_sorted[0] if data_sorted else None,
+        "data_last_day": data_sorted[-1] if data_sorted else None,
+        "data_days_list": data_sorted,
+        "missing_days": len(missing),
+        "missing_examples": missing[:10],
+        "code_hash_warning": bool(stale_dates),
+        "rich_scan_error": rich_scan_error,
+    }
+
+
 def _daterange_days(date_from: str, date_to: str) -> list[str]:
     """Lista YYYY-MM-DD inclusiva entre dos fechas."""
     d = datetime.strptime(date_from, "%Y-%m-%d")
@@ -399,7 +559,9 @@ async def cancel_job(job_id: str) -> dict:
 # Triggers scripts/build_cache_nautilus.py under the isolated .venv-nautilus Python.
 # Accepts workers in body (UI parity + future script extension) but current build
 # script runs chunks serially (no --workers flag). Idempotent fills gaps.
-# Leverages existing check_nautilus_cache_coverage for /nautilus-status actionable report.
+# /nautilus-status derives its actionable coverage report from a cheap
+# filename-based classification (_classify_nautilus_cache) instead of
+# check_nautilus_cache_coverage — see that route's docstring for why.
 
 
 def _get_nautilus_venv_python() -> str:
@@ -542,63 +704,117 @@ async def nautilus_cache_status(
 ) -> dict:
     """Actionable Nautilus cache coverage status.
 
-    Leverages the PR1 check_nautilus_cache_coverage helper.
-    Returns uncovered_dates + exact build_command for the UI "Nautilus Cache Build" panel.
-    Safe to call from system Python (check does not require nautilus_trader at runtime).
-    """
-    try:
-        from backend_nautilus.backtest.cache import (
-            check_nautilus_cache_coverage,
-            CacheContractError,
-        )
-        from pathlib import Path as _P
-    except Exception as exc:
-        return {
-            "error": f"Nautilus cache contract unavailable: {exc}",
-            "nautilus_available": False,
-            "uncovered_dates": [],
-            "build_command": "",
-            "has_full_coverage": False,
-        }
+    Enriches the response with the legacy-shaped rich coverage fields
+    (cached_days_list, total_size_mb, data_days_list, missing_days,
+    code_hash_warning, …) computed against the NAUTILUS cache dir, AND derives
+    uncovered_dates/build_command/has_full_coverage from the SAME
+    filename-based classification (``_classify_nautilus_cache``) — so the
+    single UI panel can render the full manager view pointed at the canonical
+    cache, resolving the cache context exactly ONCE per request.
 
-    cache_dir = _P(os.environ.get(
-        "NAUTILUS_CACHE_DIR",
-        "data/nautilus_indicator_cache/btcusdt_precise",
-    ))
+    Deliberately does NOT call ``check_nautilus_cache_coverage`` (which does a
+    ``storage.load()`` — full gzip+pickle.load — per covered day). That cost
+    is acceptable for the generator's one-shot dispatch preflight but not for
+    this endpoint, which is polled every 2-8s and shares the event loop with
+    the live trading WS. Tradeoff: this status view counts a present-but-
+    CORRUPT correctly-named file as covered (filename match only, no content
+    read) — an acceptable approximation for a status/poll view. The real
+    build/eval gate (generator preflight, ``check_nautilus_cache_coverage`` /
+    ``storage.load()``) still reads content and remains the source of truth
+    for correctness.
+
+    Safe to call from system Python (classification does not require
+    nautilus_trader at runtime).
+    """
+    cache_dir = _nautilus_cache_dir()
 
     # If no explicit range, use broad defaults (UI will typically pass the Generator range)
     df = date_from or "2026-01-01"
     dt = date_to or "2026-06-30"
 
     try:
-        report = check_nautilus_cache_coverage(
-            date_from=df,
-            date_to=dt,
-            symbol=symbol,
-            cache_dir=cache_dir,
-        )
-    except CacheContractError as exc:
+        context, valid_dates, stale_dates = _classify_nautilus_cache(cache_dir, symbol)
+    except ImportError as exc:
+        rich = _nautilus_rich_fields(cache_dir, symbol, [], [], None)
         return {
+            "symbol": symbol,
+            "cache_dir": str(cache_dir),
+            "error": f"Nautilus cache contract unavailable: {exc}",
+            "nautilus_available": False,
+            "uncovered_dates": [],
+            "build_command": "",
+            "has_full_coverage": False,
+            **rich,
+        }
+    except Exception as exc:
+        # cache_dir.glob() over a bad/unwritable/removed NAUTILUS_CACHE_DIR
+        # can raise OSError/PermissionError mid-iteration. This is a 2-8s-
+        # polled endpoint: never let it 500, always return the same degraded
+        # shape so the frontend can render a clear error state.
+        _log_scan_warning_once(f"coverage classify failed: {exc}")
+        rich = _nautilus_rich_fields(cache_dir, symbol, [], [], str(exc))
+        return {
+            "symbol": symbol,
+            "cache_dir": str(cache_dir),
             "error": str(exc),
             "nautilus_available": True,
             "uncovered_dates": [],
             "build_command": "",
             "has_full_coverage": False,
+            **rich,
         }
+
+    valid_dates_sorted = sorted(valid_dates)
+    stale_dates_sorted = sorted(stale_dates)
+    rich = _nautilus_rich_fields(cache_dir, symbol, valid_dates_sorted, stale_dates_sorted, None)
+
+    try:
+        all_dates = _daterange_days(df, dt)
+    except ValueError as exc:
+        return {
+            "symbol": symbol,
+            "cache_dir": str(cache_dir),
+            "error": f"Invalid date range: date_from={df} date_to={dt} ({exc})",
+            "nautilus_available": True,
+            "uncovered_dates": [],
+            "build_command": "",
+            "has_full_coverage": False,
+            **rich,
+        }
+
+    # uncovered_dates: cada fecha calendario en [df, dt] que NO está en el set
+    # VALID derivado por nombre de archivo arriba — mirrors
+    # CacheCoverageReport.uncovered_dates en backend_nautilus/backtest/cache.py
+    # (check_nautilus_cache_coverage), pero sin el storage.load() por-fecha.
+    uncovered_dates = [d for d in all_dates if d not in valid_dates]
+    has_full_coverage = len(uncovered_dates) == 0
+
+    # build_command: mirrors CacheCoverageReport.build_command in
+    # backend_nautilus/backtest/cache.py — keep in sync. No imbalance-warmup
+    # flag: this status route never enables it (imbalance_warmup_enabled is
+    # always False here, same as the classification context above).
+    if uncovered_dates:
+        build_command = (
+            f"python scripts/build_cache_nautilus.py "
+            f"--from {uncovered_dates[0]} --to {uncovered_dates[-1]}"
+        )
+    else:
+        build_command = f"python scripts/build_cache_nautilus.py --from {df} --to {dt}"
 
     return {
         "symbol": symbol,
         "cache_dir": str(cache_dir),
         "date_from": df,
         "date_to": dt,
-        "uncovered_dates": report.uncovered_dates,
-        "build_command": report.build_command,
-        "has_full_coverage": len(report.uncovered_dates) == 0,
+        "uncovered_dates": uncovered_dates,
+        "build_command": build_command,
+        "has_full_coverage": has_full_coverage,
         "resolved_context": {
-            "symbol": report.resolved_context.symbol,
-            "code_hash": report.resolved_context.code_hash,
-            "actor_plan_hash": report.resolved_context.actor_plan_hash,
-            "execution_mode": report.resolved_context.execution_mode,
+            "symbol": context.symbol,
+            "code_hash": context.code_hash,
+            "actor_plan_hash": context.actor_plan_hash,
+            "execution_mode": context.execution_mode,
         },
         "nautilus_available": True,
+        **rich,
     }

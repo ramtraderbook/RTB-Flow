@@ -1,8 +1,10 @@
 /**
- * CachePanel — gestión del Indicator Stream Cache desde el UI.
+ * CachePanel — gestión del Indicator Cache Nautilus (canónico) desde el UI.
  *
- * Muestra cobertura actual y permite buildear días faltantes sin terminal.
- * Polling de status cada 5s en idle, cada 2s cuando hay job activo.
+ * Muestra cobertura actual del cache Nautilus (el que alimenta el Cribado /
+ * screening) y permite buildear días faltantes sin terminal. El cache legacy
+ * quedó fuera del flujo canónico y ya no se maneja desde acá.
+ * Polling de status cada 8s en idle, cada 2s cuando hay job activo.
  */
 import { useState, useEffect, useRef } from 'react'
 
@@ -132,14 +134,22 @@ function CachePanel() {
   const [warmupDays, setWarmupDays] = useState<any>(14)
   const [error, setError] = useState<any>(null)
   const [busy, setBusy] = useState(false)
-  const [nautilusStatus, setNautilusStatus] = useState<any>(null)
   const pollTimer = useRef<any>(null)
+  const dateFromTouched = useRef(false)
+  const dateToTouched = useRef(false)
 
-  const fetchStatus = async () => {
+  const fetchNautilusStatus = async () => {
     try {
-      const r = await fetch(`${API_BASE}/api/cache/status?symbol=btcusdt&mode=precise`)
+      // Fuente única: el cache Nautilus (canónico), enriquecido con los campos
+      // ricos de cobertura. Pasamos el rango del form para que el reporte de
+      // coverage (uncovered_dates/build_command) matchee lo que el usuario pide.
+      const qs = `?symbol=btcusdt&date_from=${encodeURIComponent(dateFrom)}&date_to=${encodeURIComponent(dateTo)}`
+      const r = await fetch(`${API_BASE}/api/cache/nautilus-status${qs}`)
       if (!r.ok) throw new Error(`HTTP ${r.status}`)
       const j = await r.json()
+      // Limpiar el error SOLO al recuperar (éxito) — no al arrancar el fetch,
+      // para no borrar un error de build en el próximo poll idle.
+      setError(null)
       setStatus(j)
       // Si el cache tiene data, pre-popular date_from con el primer día disponible
       if (j.data_first_day && !dateFromTouched.current) {
@@ -153,20 +163,7 @@ function CachePanel() {
     }
   }
 
-  const fetchNautilusStatus = async () => {
-    try {
-      // Use the Generator date range if possible (fallback broad)
-      const qs = `?date_from=${encodeURIComponent(dateFrom)}&date_to=${encodeURIComponent(dateTo)}`
-      const r = await fetch(`${API_BASE}/api/cache/nautilus-status${qs}`)
-      if (!r.ok) return
-      const j = await r.json()
-      setNautilusStatus(j)
-    } catch {
-      // non-fatal for basic panel
-    }
-  }
-
-  const handleBuildNautilus = async () => {
+  const handleBuildNautilus = async (from, to) => {
     setError(null)
     setBusy(true)
     try {
@@ -174,8 +171,8 @@ function CachePanel() {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          date_from: dateFrom,
-          date_to: dateTo,
+          date_from: from,
+          date_to: to,
           symbol: 'btcusdt',
           workers: Math.max(1, Math.min(32, parseInt(workers, 10) || 1)),
           chunk_days: Math.max(1, Math.min(365, parseInt(chunkDays, 10) || 30)),
@@ -188,17 +185,14 @@ function CachePanel() {
       }
       const j = await r.json()
       setJob(j)
-      // Refresh nautilus coverage after kickoff (job will fill gaps)
+      // Refresh coverage after kickoff (job will fill gaps)
       setTimeout(fetchNautilusStatus, 800)
     } catch (e) {
-      setError(`Nautilus build: ${e.message}`)
+      setError(`Build: ${e.message}`)
     } finally {
       setBusy(false)
     }
   }
-
-  const dateFromTouched = useRef(false)
-  const dateToTouched = useRef(false)
 
   const fetchActiveJob = async () => {
     try {
@@ -224,9 +218,8 @@ function CachePanel() {
 
   // Polling adaptativo: rápido si hay job activo, lento en idle
   useEffect(() => {
-    fetchStatus()
-    fetchActiveJob()
     fetchNautilusStatus()
+    fetchActiveJob()
     return () => { if (pollTimer.current) clearInterval(pollTimer.current) }
   }, [])
 
@@ -237,40 +230,15 @@ function CachePanel() {
     pollTimer.current = setInterval(() => {
       fetchActiveJob()
       if (!isActive) {
-        fetchStatus()
         fetchNautilusStatus()
       }
     }, interval)
     return () => { if (pollTimer.current) clearInterval(pollTimer.current) }
-  }, [job?.status])
-
-  const handleBuild = async (from, to) => {
-    setError(null)
-    setBusy(true)
-    try {
-      const r = await fetch(`${API_BASE}/api/cache/build`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          date_from: from, date_to: to,
-          symbol: 'btcusdt', mode: 'precise',
-          workers: Math.max(1, Math.min(32, parseInt(workers, 10) || 1)),
-          chunk_days: Math.max(1, Math.min(365, parseInt(chunkDays, 10) || 30)),
-          warmup_days: Math.max(0, Math.min(90, parseInt(warmupDays, 10) || 0)),
-        }),
-      })
-      if (!r.ok) {
-        const detail = await r.json().catch(() => ({}))
-        throw new Error(detail.detail || `HTTP ${r.status}`)
-      }
-      const j = await r.json()
-      setJob(j)
-    } catch (e) {
-      setError(`Build: ${e.message}`)
-    } finally {
-      setBusy(false)
-    }
-  }
+    // dateFrom/dateTo incluidos: fetchNautilusStatus manda el rango del form
+    // en la query string (uncovered_dates/build_command dependen de él). Sin
+    // estas deps, editar las fechas no re-armaba el interval y los polls de
+    // fondo seguían pegándole al rango viejo.
+  }, [job?.status, dateFrom, dateTo])
 
   const handleCancel = async () => {
     if (!job?.job_id) return
@@ -282,15 +250,33 @@ function CachePanel() {
   }
 
   if (!status) {
+    // Si el PRIMER fetch falló, no quedarse pegado en "Cargando..." para
+    // siempre — mostrar el error + una forma de reintentar.
+    if (error) {
+      return (
+        <div className="bg-panel" style={styles.panel}>
+          <div style={styles.header}>
+            <div style={styles.title}>Indicator Cache (Nautilus)</div>
+            <button style={styles.btnSecondary} onClick={fetchNautilusStatus}>↻ Reintentar</button>
+          </div>
+          <div style={{ color: '#fca5a5', fontSize: 11 }}>{error}</div>
+        </div>
+      )
+    }
     return (
       <div className="bg-panel" style={styles.panel}>
         <div style={styles.header}>
-          <div style={styles.title}>Indicator Cache</div>
+          <div style={styles.title}>Indicator Cache (Nautilus)</div>
         </div>
         <div style={{ color: '#6b7280', fontSize: 11 }}>Cargando...</div>
       </div>
     )
   }
+
+  // Un 200 "degradado" (falló el check de coverage o el escaneo del cache
+  // dir) no debe mostrar ceros engañosos — mostrar un estado explícito de
+  // cobertura desconocida.
+  const scanErrorMsg = status.error || status.rich_scan_error || null
 
   // Calcular missing dentro del rango seleccionado (date_from, date_to).
   // Cruza data_days_list (con data) contra cached_days_list (ya construidos)
@@ -309,9 +295,17 @@ function CachePanel() {
   return (
     <div className="bg-panel" style={styles.panel}>
       <div style={styles.header}>
-        <div style={styles.title}>Indicator Cache · {status.symbol} {status.mode}</div>
-        <button style={styles.btnSecondary} onClick={fetchStatus} disabled={busy}>↻</button>
+        {/* Sin "precise": el payload de /nautilus-status no trae campo `mode`
+            (era un literal hardcodeado que no reflejaba nada real). */}
+        <div style={styles.title}>Indicator Cache (Nautilus) · {status.symbol}</div>
+        <button style={styles.btnSecondary} onClick={fetchNautilusStatus} disabled={busy}>↻</button>
       </div>
+
+      {scanErrorMsg && (
+        <div style={{ color: '#fca5a5', fontSize: 10, marginBottom: 8 }}>
+          ⚠ Cobertura desconocida — falló el escaneo del cache: {scanErrorMsg}
+        </div>
+      )}
 
       <div style={styles.statusRow}>
         <div style={styles.statusItem}>
@@ -346,8 +340,10 @@ function CachePanel() {
 
       {status.code_hash_warning && (
         <div style={styles.warning}>
-          ⚠ Cache fue construido con otro commit del código.
-          Considerar rebuildear si tocaste backend/indicators/*.
+          ⚠ Hay artefactos stale en disco (construidos con otro código —
+          seguros de borrar). El rebuild escribe archivos NUEVOS y deja los
+          viejos ahí; este warning no se auto-limpia. Considerar rebuildear
+          si tocaste backend_nautilus/indicators/*.
         </div>
       )}
 
@@ -416,7 +412,7 @@ function CachePanel() {
         <div style={{ display: 'flex', gap: 6 }}>
           <button
             style={styles.btn}
-            onClick={() => handleBuild(dateFrom, dateTo)}
+            onClick={() => handleBuildNautilus(dateFrom, dateTo)}
             disabled={busy || isActive}
           >
             Buildear rango
@@ -424,7 +420,7 @@ function CachePanel() {
           {hasGaps && !isActive && missingInRange.length > 0 && (
             <button
               style={styles.btnSecondary}
-              onClick={() => handleBuild(missingInRange[0], missingInRange[missingInRange.length - 1])}
+              onClick={() => handleBuildNautilus(missingInRange[0], missingInRange[missingInRange.length - 1])}
               disabled={busy}
               title={`Construir los ${missingCountInRange} días faltantes dentro del rango ${dateFrom} -> ${dateTo}`}
             >
@@ -434,32 +430,19 @@ function CachePanel() {
         </div>
       </div>
 
-      {/* Nautilus Cache Build (PR2) — for Generator screening (Nautilus) / mass batch SCREENING.
-          Reuses the same form fields (workers/chunk/warmup) for simplicity.
-          Posts to /api/cache/build-nautilus (triggers venv-nautilus + build_cache_nautilus.py).
-          Coverage via /api/cache/nautilus-status (leverages check_nautilus_cache_coverage).
-          Jobs appear in shared /jobs + log tail. Result class is always SCREENING; validate finalists with fresh replay.
-      */}
-      <div style={{ marginTop: 12, paddingTop: 10, borderTop: '1px dashed #334155' }}>
-        <div style={{ ...styles.title, color: '#60a5fa', marginBottom: 6 }}>Nautilus Cache Build (SCREENING only — Generator screening (Nautilus))</div>
-        <div style={styles.formRow}>
-          <button
-            style={{ ...styles.btn, background: '#3b82f6' }}
-            onClick={handleBuildNautilus}
-            disabled={busy || isActive}
-            title="Build Nautilus-native cache for the selected range. Use for Generator mass-batch SCREENING runs. Always followed by fresh Nautilus replay for VALIDATED finalists."
-          >
-            Build Nautilus Cache
-          </button>
-          <span style={{ color: '#64748b', fontSize: 9, marginLeft: 8 }}>
-            (chunk {chunkDays}d + warmup {warmupDays}d; workers param accepted for future)
-          </span>
-        </div>
-        {/* Nautilus coverage summary (populated from /nautilus-status) */}
-        {nautilusStatus && (
-          <div className="text-fg-dim" style={{ fontSize: 10, marginTop: 4 }}>
-            Nautilus coverage: {nautilusStatus.has_full_coverage ? 'FULL' : `${(nautilusStatus.uncovered_dates || []).length} gaps`} 
-            {nautilusStatus.build_command && ` · cmd: ${nautilusStatus.build_command}`}
+      <div style={{ marginTop: 8 }}>
+        {/* Cobertura Nautilus (del mismo /nautilus-status ya cargado en `status`).
+            El cache siempre es de clase SCREENING; los finalistas se validan
+            con un fresh Replay Nautilus. */}
+        {'has_full_coverage' in status && (
+          <div className="text-fg-dim" style={{ fontSize: 10, marginTop: 6 }}>
+            Cobertura [{status.date_from || dateFrom} → {status.date_to || dateTo}]:{' '}
+            {scanErrorMsg
+              ? 'desconocida (scan falló)'
+              : status.has_full_coverage
+                ? 'COMPLETA'
+                : `${(status.uncovered_dates || []).length} gaps`}
+            {' · uso SCREENING (validar finalistas con Replay Nautilus)'}
           </div>
         )}
       </div>

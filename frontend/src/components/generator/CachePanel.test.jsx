@@ -1,15 +1,22 @@
 /**
- * Tests del CachePanel — verifica que la UI del Indicator Cache funciona.
+ * Tests del CachePanel — verifica que la UI del Indicator Cache (Nautilus,
+ * canónico) funciona.
+ *
+ * El panel ahora tiene UNA sola fuente de verdad: GET /api/cache/nautilus-status
+ * (enriquecido con los campos ricos de cobertura) y UN solo path de build:
+ * POST /api/cache/build-nautilus. El cache legacy quedó fuera del flujo.
  *
  * Cobertura:
  * - Renderiza loading state inicial
  * - Renderiza coverage correctamente (cached / missing / size / rangos)
  * - Muestra warning si code_hash mismatch
  * - Botón "Buildear faltantes" aparece solo cuando hay gaps
- * - Click en "Buildear rango" llama POST /api/cache/build con params correctos
- * - Click en "Buildear faltantes" usa el rango completo de data
+ * - Click en "Buildear rango" llama POST /api/cache/build-nautilus con params correctos
+ * - Click en "Buildear faltantes" usa el rango exacto de missing
  * - Display de job activo con badge de status correcto
  * - Botón cancelar visible solo cuando job está running
+ * - FALTAN recomputa según el rango del form
+ * - Display de error
  *
  * Estrategia: mock global de fetch, render del componente, simular interacciones,
  * assertir contra el DOM y contra las llamadas a fetch.
@@ -33,13 +40,22 @@ function _dateRange(from, to) {
   return out
 }
 
+/**
+ * Payload con la forma enriquecida de /api/cache/nautilus-status:
+ * campos ricos (mismos nombres que el legacy) + campos de cobertura Nautilus.
+ */
 function _statusPayload(overrides = {}) {
   const cached_days_list = overrides.cached_days_list ?? _dateRange('2026-01-01', '2026-01-05')
   const data_days_list = overrides.data_days_list ?? _dateRange('2026-01-01', '2026-01-30')
+  // uncovered = data - cached (aprox., para el reporte de cobertura Nautilus)
+  const cachedSet = new Set(cached_days_list)
+  const uncovered_dates = data_days_list.filter((d) => !cachedSet.has(d))
   return {
     symbol: 'btcusdt',
-    mode: 'precise',
-    cache_dir: 'data/indicator_cache/btcusdt_precise',
+    cache_dir: 'data/nautilus_indicator_cache/btcusdt_precise',
+    date_from: data_days_list[0] || null,
+    date_to: data_days_list[data_days_list.length - 1] || null,
+    // ── Rich fields (forma legacy, calculados contra el cache Nautilus) ──
     cached_days: cached_days_list.length,
     cached_first_day: cached_days_list[0] || null,
     cached_last_day: cached_days_list[cached_days_list.length - 1] || null,
@@ -49,27 +65,35 @@ function _statusPayload(overrides = {}) {
     data_first_day: data_days_list[0] || null,
     data_last_day: data_days_list[data_days_list.length - 1] || null,
     data_days_list,
-    missing_days: 25,
-    missing_examples: ['2026-01-06', '2026-01-07'],
+    missing_days: uncovered_dates.length,
+    missing_examples: uncovered_dates.slice(0, 10),
     code_hash_warning: false,
+    // ── Coverage contract fields (preservados) ──
+    uncovered_dates,
+    build_command: uncovered_dates.length
+      ? `python scripts/build_cache_nautilus.py --from ${uncovered_dates[0]} --to ${uncovered_dates[uncovered_dates.length - 1]}`
+      : '',
+    has_full_coverage: uncovered_dates.length === 0,
+    nautilus_available: true,
     ...overrides,
   }
 }
 
 function _jobPayload(overrides = {}) {
   return {
-    job_id: 'cache_12345_abc',
+    job_id: 'nautilus_cache_12345_abc',
     status: 'running',
     date_from: '2026-01-06',
     date_to: '2026-01-30',
     symbol: 'btcusdt',
-    mode: 'precise',
+    mode: 'nautilus',
+    build_type: 'nautilus',
     started_at: 1716000000,
     finished_at: 0,
     elapsed_seconds: 42.5,
     return_code: null,
     error: null,
-    log_path: 'logs/cache_build_cache_12345_abc.log',
+    log_path: 'logs/nautilus_cache_build_nautilus_cache_12345_abc.log',
     log_tail: '[1/25] Building 2026-01-06 ...\n   ok (140.5s)',
     ...overrides,
   }
@@ -102,7 +126,7 @@ describe('CachePanel', () => {
   beforeEach(() => {
     // Reset fetch mock entre tests
     global.fetch = _mockFetch({
-      '/api/cache/status': _statusPayload(),
+      '/api/cache/nautilus-status': _statusPayload(),
       '/api/cache/jobs': [],
     })
   })
@@ -138,11 +162,11 @@ describe('CachePanel', () => {
 
   it('muestra warning cuando code_hash no matchea', async () => {
     global.fetch = _mockFetch({
-      '/api/cache/status': _statusPayload({ code_hash_warning: true }),
+      '/api/cache/nautilus-status': _statusPayload({ code_hash_warning: true }),
       '/api/cache/jobs': [],
     })
     render(<CachePanel />)
-    expect(await screen.findByText(/Cache fue construido con otro commit/)).toBeInTheDocument()
+    expect(await screen.findByText(/artefactos stale en disco/)).toBeInTheDocument()
   })
 
   it('botón "Buildear faltantes" aparece SOLO cuando hay gaps', async () => {
@@ -154,10 +178,9 @@ describe('CachePanel', () => {
     // Cached cubre exactamente la misma lista que data → no hay gaps
     const fullList = _dateRange('2026-01-01', '2026-01-30')
     global.fetch = _mockFetch({
-      '/api/cache/status': _statusPayload({
+      '/api/cache/nautilus-status': _statusPayload({
         cached_days_list: fullList,
         data_days_list: fullList,
-        missing_days: 0,
       }),
       '/api/cache/jobs': [],
     })
@@ -168,18 +191,18 @@ describe('CachePanel', () => {
     expect(screen.queryByText(/Buildear faltantes/)).not.toBeInTheDocument()
   })
 
-  it('click en "Buildear rango" llama POST /api/cache/build con date_from/to del form', async () => {
+  it('click en "Buildear rango" llama POST /api/cache/build-nautilus con date_from/to del form', async () => {
     const user = userEvent.setup()
     const buildCalls = []
     global.fetch = _mockFetch({
-      '/api/cache/status': _statusPayload(),
+      '/api/cache/nautilus-status': _statusPayload(),
+      '/api/cache/build-nautilus': (path, init) => {
+        buildCalls.push(JSON.parse(init.body))
+        return _jobPayload()
+      },
       '/api/cache/jobs': (path) => {
         if (path.includes('/jobs/')) return _jobPayload()
         return []
-      },
-      '/api/cache/build': (path, init) => {
-        buildCalls.push(JSON.parse(init.body))
-        return _jobPayload()
       },
     })
 
@@ -195,11 +218,12 @@ describe('CachePanel', () => {
         date_from: '2026-01-01',
         date_to: '2026-01-30',
         symbol: 'btcusdt',
-        mode: 'precise',
         workers: 8, // default del componente
         chunk_days: 30, // default del componente
         warmup_days: 14, // default del componente
       })
+      // build-nautilus NO lleva campo `mode`
+      expect(buildCalls[0]).not.toHaveProperty('mode')
     })
   })
 
@@ -207,12 +231,12 @@ describe('CachePanel', () => {
     const user = userEvent.setup()
     const buildCalls = []
     global.fetch = _mockFetch({
-      '/api/cache/status': _statusPayload(),
-      '/api/cache/jobs': [],
-      '/api/cache/build': (path, init) => {
+      '/api/cache/nautilus-status': _statusPayload(),
+      '/api/cache/build-nautilus': (path, init) => {
         buildCalls.push(JSON.parse(init.body))
         return _jobPayload()
       },
+      '/api/cache/jobs': [],
     })
 
     render(<CachePanel />)
@@ -244,12 +268,12 @@ describe('CachePanel', () => {
     // cached: Jan 1-5, data: Jan 1-30 → missing en rango Jan 1-30 = Jan 6-30
     // missingInRange[0] = '2026-01-06', missingInRange[last] = '2026-01-30'
     global.fetch = _mockFetch({
-      '/api/cache/status': _statusPayload(),
-      '/api/cache/jobs': [],
-      '/api/cache/build': (path, init) => {
+      '/api/cache/nautilus-status': _statusPayload(),
+      '/api/cache/build-nautilus': (path, init) => {
         buildCalls.push(JSON.parse(init.body))
         return _jobPayload()
       },
+      '/api/cache/jobs': [],
     })
 
     render(<CachePanel />)
@@ -269,7 +293,7 @@ describe('CachePanel', () => {
 
   it('renderiza job activo con badge RUNNING', async () => {
     global.fetch = _mockFetch({
-      '/api/cache/status': _statusPayload(),
+      '/api/cache/nautilus-status': _statusPayload(),
       '/api/cache/jobs': (path) => {
         if (path.includes('/jobs/')) return _jobPayload({ status: 'running' })
         return [_jobPayload({ status: 'running' })]
@@ -284,7 +308,7 @@ describe('CachePanel', () => {
 
   it('botón cancelar visible solo cuando job está running', async () => {
     global.fetch = _mockFetch({
-      '/api/cache/status': _statusPayload(),
+      '/api/cache/nautilus-status': _statusPayload(),
       '/api/cache/jobs': (path) => {
         if (path.includes('/jobs/')) return _jobPayload({ status: 'completed', finished_at: 1716000100 })
         return [_jobPayload({ status: 'completed' })]
@@ -300,7 +324,7 @@ describe('CachePanel', () => {
     const user = userEvent.setup()
     // Cached: Jan 1-5, Data: Jan 1-30 (global missing = 25)
     global.fetch = _mockFetch({
-      '/api/cache/status': _statusPayload(),
+      '/api/cache/nautilus-status': _statusPayload(),
       '/api/cache/jobs': [],
     })
 
@@ -321,15 +345,67 @@ describe('CachePanel', () => {
     })
   })
 
-  it('muestra error rojo si POST /api/cache/build falla', async () => {
+  it('muestra el error (no queda pegado en Cargando...) si el primer fetch falla', async () => {
+    global.fetch = _mockFetch({
+      '/api/cache/nautilus-status': () => ({ ok: false, status: 500, body: {} }),
+      '/api/cache/jobs': [],
+    })
+    render(<CachePanel />)
+    expect(await screen.findByText(/Cache status:.*HTTP 500/)).toBeInTheDocument()
+    expect(screen.queryByText('Cargando...')).not.toBeInTheDocument()
+    expect(screen.getByText('↻ Reintentar')).toBeInTheDocument()
+  })
+
+  it('muestra estado de cobertura desconocida cuando el payload trae error/rich_scan_error (no "0 gaps" engañoso)', async () => {
+    global.fetch = _mockFetch({
+      '/api/cache/nautilus-status': _statusPayload({
+        error: 'Nautilus cache contract unavailable: boom',
+        rich_scan_error: null,
+        cached_days_list: [],
+        cached_days: 0,
+        has_full_coverage: true, // el backend degradado fuerza false, pero probamos que el frontend no confía ciegamente
+        uncovered_dates: [],
+      }),
+      '/api/cache/jobs': [],
+    })
+    render(<CachePanel />)
+    expect(await screen.findByText(/Cobertura desconocida — falló el escaneo del cache/)).toBeInTheDocument()
+    expect(screen.getByText(/desconocida \(scan falló\)/)).toBeInTheDocument()
+    expect(screen.queryByText(/COMPLETA/)).not.toBeInTheDocument()
+  })
+
+  it('un poll exitoso limpia el error de un fetch previo fallido (no queda el banner rojo pegado)', async () => {
     const user = userEvent.setup()
     global.fetch = _mockFetch({
-      '/api/cache/status': _statusPayload(),
+      '/api/cache/nautilus-status': () => ({ ok: false, status: 500, body: {} }),
       '/api/cache/jobs': [],
-      '/api/cache/build': () => ({
+    })
+    render(<CachePanel />)
+    expect(await screen.findByText(/Cache status:.*HTTP 500/)).toBeInTheDocument()
+
+    // El endpoint se recupera — el próximo fetch (disparado por "Reintentar",
+    // que llama al mismo fetchNautilusStatus del polling) debe limpiar el error.
+    global.fetch = _mockFetch({
+      '/api/cache/nautilus-status': _statusPayload(),
+      '/api/cache/jobs': [],
+    })
+    await user.click(screen.getByText('↻ Reintentar'))
+
+    await waitFor(() => {
+      expect(screen.queryByText(/Cache status:.*HTTP 500/)).not.toBeInTheDocument()
+    })
+    expect(await screen.findByText('5 dias')).toBeInTheDocument()
+  })
+
+  it('muestra error rojo si POST /api/cache/build-nautilus falla', async () => {
+    const user = userEvent.setup()
+    global.fetch = _mockFetch({
+      '/api/cache/nautilus-status': _statusPayload(),
+      '/api/cache/build-nautilus': () => ({
         ok: false, status: 400,
         body: { detail: 'date_from > date_to' },
       }),
+      '/api/cache/jobs': [],
     })
 
     render(<CachePanel />)
