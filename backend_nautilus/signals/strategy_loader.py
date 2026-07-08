@@ -29,11 +29,32 @@ logger = get_logger("signals.strategy_loader")
 def load_strategies(
     strategies_dir: str,
     strategy_name: Optional[str] = None,
+    strict: bool = False,
 ) -> Dict[str, Strategy]:
     """Carga estrategias .yaml de un directorio.
 
     Si strategy_name no es None, solo carga el archivo cuyo nombre de archivo
     (sin extensión) coincida exactamente con strategy_name.
+
+    ``strict`` (default False) controls the failure mode of a NAMED
+    (single-strategy) request whose file raises an unexpected error:
+      - False (DEFAULT, tolerant): skip-with-error-log — the SAME behavior the
+        whole-directory load has. This is what the Cribado BATCH evaluator and
+        every shared caller (YAMLSignalStrategy, engine_runner) rely on: ONE
+        malformed candidate among hundreds must NOT abort the entire screening
+        run. This applies UNIFORMLY to BOTH generic build errors (yaml syntax,
+        TypeError) AND StrategyValidationError (structural config error, e.g.
+        base_pct<=0, bad fixed_usd_amount, NaN/Inf sizing) — otherwise a single
+        malformed candidate could still abort the batch via the validation
+        exception channel.
+      - True (fail-closed): re-raise for a named-strategy request that could not
+        be built (ValueError for generic errors, the original
+        StrategyValidationError for structural config errors). Only the
+        SINGLE-RUN CLI entrypoints (run_backtest_nautilus / run_live_nautilus)
+        opt into this — a malformed/missing REQUESTED strategy must fail loud,
+        not silently run 0 signals.
+    A whole-directory load (``strategy_name is None``) is ALWAYS tolerant,
+    regardless of ``strict``.
     """
     strategies: Dict[str, Strategy] = {}
     # name → filename de la primera estrategia cargada con ese nombre, para
@@ -73,12 +94,42 @@ def load_strategies(
                 name_to_file[strategy.name] = filename
                 strategies[strategy.name] = strategy
                 logger.info("Estrategia cargada: %s", strategy.name)
-        except StrategyValidationError:
-            # FAIL CLOSED: una estrategia con config estructuralmente inválida
-            # NO se salta en silencio — se propaga para abortar la carga. Un
-            # sistema de trading no arranca con una estrategia inválida.
-            raise
+        except StrategyValidationError as exc:
+            # Structural config error (bad operator, SL-TP type, base_pct<=0, bad
+            # fixed_usd_amount, NaN/Inf sizing, allowed_market_modes=[], etc.).
+            # Gated on the SAME `strict` knob as the generic except below:
+            #   - strict=True + named request (single-run CLI) → re-raise loud,
+            #     so a malformed REQUESTED strategy fails closed (a trading system
+            #     must not start on an invalid strategy).
+            #   - tolerant default (Cribado BATCH loop / whole-directory load) →
+            #     skip-with-error-log. ONE structurally-invalid candidate (e.g. an
+            #     LLM-generated YAML with base_pct: -1) must NEVER abort a
+            #     100-1000 strategy screen via this exception channel.
+            if strict and strategy_name is not None:
+                raise
+            logger.error(
+                "Estrategia inválida (validación) en %s, se omite: %s",
+                filename,
+                exc,
+            )
+            continue
         except Exception as exc:
+            # A SINGLE-strategy request (strategy_name set) that matches THIS file
+            # failed with an unexpected error (yaml.safe_load syntax error,
+            # TypeError, etc.) → the requested strategy could NOT be built.
+            #
+            # Only re-raise when strict=True (single-run CLI): returning {} there
+            # would make a single-strategy backtest "succeed" with 0 signals —
+            # indistinguishable from "no edge". The DEFAULT (strict=False) stays
+            # tolerant: the Cribado BATCH loops load_strategies(..., strategy_name)
+            # over hundreds of candidates, and one malformed YAML must NOT abort
+            # the whole screening run. The whole-directory load (no strategy_name)
+            # is likewise tolerant, always.
+            if strict and strategy_name is not None:
+                raise ValueError(
+                    f"Error al cargar la estrategia solicitada '{strategy_name}' "
+                    f"({filename}): {exc}"
+                ) from exc
             logger.error("Error al cargar estrategia %s: %s", filename, exc)
 
     if duplicates:
@@ -89,6 +140,18 @@ def load_strategies(
             "Nombres de estrategia duplicados (config ambigua — fail-closed, no se "
             f"carga ninguna estrategia): {detail}. Renombrá o eliminá los archivos "
             "en conflicto."
+        )
+
+    # JD3-001: strict honors the docstring's "malformed/MISSING requested strategy
+    # must fail loud" promise at the loader level too. A named strict request that
+    # loaded nothing (file absent, or present-but-empty YAML) would otherwise return
+    # {} silently → a single-run CLI would "succeed" with 0 signals. The CLIs already
+    # pre-check existence via _find_strategy_file, but this makes the loader itself
+    # fail-closed for any future strict caller. Tolerant default (batch) is untouched.
+    if strict and strategy_name is not None and not strategies:
+        raise ValueError(
+            f"Estrategia solicitada '{strategy_name}' no encontrada o vacía en "
+            f"{strategies_dir} (strict) — no se puede continuar con 0 estrategias."
         )
 
     return strategies
@@ -221,14 +284,26 @@ def parse_strategy_dict(data: dict, source: str = "?") -> Strategy | None:
         take_profit_2 = TakeProfitConfig(type="rr_ratio", value=float(tp2_rr))
 
     # ── Parsear position_size ─────────────────────────────────────────────────
-    ps_data = data.get("position_size", {})
+    # A PRESENT-but-null `position_size:` returns None (not absent), and
+    # None.get(...) raises AttributeError → the strategy is silently dropped
+    # (directory load) or raised (strict). Coerce present-None → {} so it falls
+    # through to the backward-compat convergence defaults, same as absent.
+    ps_data = data.get("position_size") or {}
 
     sizing_mode = ps_data.get("sizing_mode", "convergence")
 
     if sizing_mode == "fixed_usd":
+        # Null-coerce fixed_usd_amount: a present-null `fixed_usd_amount:` returns
+        # None and an eager float(None) would raise TypeError → the strategy is
+        # silently dropped. Coerce present-None → the default (100.0), same class
+        # of fix as the exit_config `_num` fields. A NON-numeric value (a string
+        # like "100") is passed through UNCHANGED (no eager float) so the Group E
+        # validator can reject it with a clear, strategy-named message instead of
+        # crashing opaquely here (mirrors how convergence base_pct/max_pct flow).
+        raw_fixed = ps_data.get("fixed_usd_amount")
         position_size = PositionSizeConfig(
             sizing_mode="fixed_usd",
-            fixed_usd_amount=float(ps_data.get("fixed_usd_amount", 100.0)),
+            fixed_usd_amount=100.0 if raw_fixed is None else raw_fixed,
         )
     elif "base_pct" in ps_data or "per_extra_optional" in ps_data or "max_pct" in ps_data:
         # Formato convergencia explícito
@@ -303,15 +378,25 @@ def _parse_exit_config(data: dict, strategy_name: str = "?") -> ExitConfig:
     if (flat_arr := ec.get("trailing_activation_rr")) is not None:
         trailing.setdefault("activation_rr", flat_arr)
 
-    activation_rr = float(trailing.get("activation_rr", 1.0))
+    # `.get(key, default)` only applies the default when the key is ABSENT — a key
+    # PRESENT with value None (`max_hold_seconds:` with no value, or an explicit
+    # `null`) returns None, and int(None)/float(None) raises TypeError. That would
+    # be swallowed by load_strategies' generic except → the strategy is SILENTLY
+    # dropped. Coerce present-None → the same default as absent (same fix class as
+    # allowed_market_modes at parse_strategy_dict).
+    def _num(d: dict, key: str, default, cast):
+        v = d.get(key)
+        return default if v is None else cast(v)
+
+    activation_rr = _num(trailing, "activation_rr", 1.0, float)
     if activation_rr <= 0:
         logger.warning("[%s] trailing.activation_rr debe ser > 0, usando 1.0", strategy_name)
         activation_rr = 1.0
 
-    tp1_close_pct = float(ec.get("tp1_close_pct", 50.0))
+    tp1_close_pct = _num(ec, "tp1_close_pct", 50.0, float)
     tp1_close_pct = max(0.0, min(100.0, tp1_close_pct))
 
-    max_hold = int(ec.get("max_hold_seconds", 0))
+    max_hold = _num(ec, "max_hold_seconds", 0, int)
     if max_hold < 0:
         logger.warning("[%s] max_hold_seconds no puede ser negativo, usando 0", strategy_name)
         max_hold = 0
@@ -323,10 +408,10 @@ def _parse_exit_config(data: dict, strategy_name: str = "?") -> ExitConfig:
         trailing_enabled=bool(trailing.get("enabled", False)),
         trailing_type=str(trailing.get("type", "structure")),
         trailing_activation_rr=activation_rr,
-        trailing_pct=float(trailing.get("pct", 0.3)),
+        trailing_pct=_num(trailing, "pct", 0.3, float),
         trailing_use_vpoc=bool(trailing.get("use_vpoc", True)),
         trailing_use_swing=bool(trailing.get("use_swing", True)),
-        trailing_offset_pct=float(trailing.get("offset_pct", 0.05)),
+        trailing_offset_pct=_num(trailing, "offset_pct", 0.05, float),
         tp1_close_pct=tp1_close_pct,
         exit_on_context_invalidation=bool(ec.get("context_invalidation", True)),
         max_hold_seconds=max_hold,

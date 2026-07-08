@@ -277,8 +277,13 @@ def test_a1_loader_end_to_end_normalizes_and_rejects():
 
     with tempfile.TemporaryDirectory() as d:
         (Path(d) / "bad.yaml").write_text(bad, encoding="utf-8")
+        # strict=True (single-run CLI mode): a structurally-invalid REQUESTED
+        # strategy must fail closed and re-raise StrategyValidationError. Under
+        # the tolerant batch default it would be skipped-with-log (so the Cribado
+        # screen can't be aborted by one bad candidate) — that path is covered in
+        # test_strategy_loader.py::test_structurally_invalid_candidate_*.
         with pytest.raises(StrategyValidationError):
-            load_strategies(d, strategy_name="bad")
+            load_strategies(d, strategy_name="bad", strict=True)
 
 
 # ═══════════════ A2: empty-required semantics ════════════════════════════════
