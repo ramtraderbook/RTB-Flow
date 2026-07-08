@@ -33,8 +33,8 @@ split; p2a hidden-divergence and p2b confluence already shipped.
 ## Approach
 
 New pure helper mirrors `_find_nearest_nodes` style. From `sorted(profile.items())`, compute
-`vpoc_rel_pos = vpoc_idx / (n-1)`: `>= UPPER(0.65)`→P_SHAPE/LONG, `<= LOWER(0.35)`→B_SHAPE/SHORT,
-else D_SHAPE/NEUTRAL. Bimodality override: `>= 2` HVN peaks (reuse the p1a HVN candidate scan)
+`vpoc_position = (vpoc_price - min_price) / (max_price - min_price)`: `>= UPPER(0.65)`→P_SHAPE/LONG,
+`<= LOWER(0.35)`→B_SHAPE/SHORT, else D_SHAPE/NEUTRAL. Bimodality override: `>= 2` HVN peaks (reuse the p1a HVN candidate scan)
 separated by `>= 3` bins with an LVN valley between → DOUBLE_DISTRIBUTION/NEUTRAL. Wired into the
 existing trade-TF loop (`get_indicators()`, `for tf in ("4h","1D","1W")`); the Nautilus actor
 auto-publishes via its generic dict-loop (zero actor wiring). Thresholds are documented,

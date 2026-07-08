@@ -17,17 +17,26 @@ allowed_market_modes:
   - TRANSITION
 
 required_conditions:
-  # Estructura del Volume Profile 4h: VPOC en el tercio superior del rango
-  # de precio (P_SHAPE) — solo contexto, no tesis direccional standalone.
-  - module: "general"
-    indicator: "profile_shape_4h"
+  # Confluencia multi-TF (15m/1h/4h) de divergencia CVD alcista — trigger
+  # operativo real (horizon=intraday, role_hint=filter) que define el
+  # timing de entrada de la tesis LONG.
+  - module: "orderflow"
+    indicator: "cvd_divergence_bullish_confluence"
     operator: "=="
-    value: "P_SHAPE"
-    description: "profile_shape_p_4h"
+    value: true
+    description: "cvd_confluencia_alcista_multi_tf"
 
 optional_conditions:
   min_required: 0
-  conditions: []
+  conditions:
+    # Estructura del Volume Profile 4h: VPOC en el tercio superior del
+    # rango de precio (P_SHAPE) — solo contexto/confluencia, no tesis
+    # direccional standalone.
+    - module: "general"
+      indicator: "profile_shape_4h"
+      operator: "=="
+      value: "P_SHAPE"
+      description: "profile_shape_p_4h"
 
 exit_conditions: []
 
