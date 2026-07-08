@@ -197,6 +197,13 @@ class NetPositionsActor(Actor):
         if df is None or df.empty:
             return
 
+        # Pin `timestamp` to int64 ms explicitly — `pd.read_parquet` dtype
+        # is normally int64 already, but coercing defensively here keeps the
+        # `>= replay_start_ms` comparison below dtype-stable (int64 vs
+        # python int) regardless of how the Parquet was produced upstream
+        # (mirrors the same coercion in LiquidationActor._load_recorded_events).
+        df = df.assign(timestamp=df["timestamp"].astype("int64"))
+
         events = df.to_dict("records")
         if self._replay_start_ms is not None:
             events = [ev for ev in events if ev["timestamp"] >= self._replay_start_ms]

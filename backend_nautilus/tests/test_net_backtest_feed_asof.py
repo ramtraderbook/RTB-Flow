@@ -21,6 +21,7 @@ Coverage:
 """
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 import pandas as pd
@@ -39,7 +40,18 @@ def _write_net_parquet(data_dir: Path, symbol: str, day: str, events: list[dict]
     # Written parquet mirrors the downloader's schema (no `price` column —
     # the endpoint has none; the actor injects the current sim-tick price).
     cols = ["timestamp", "longAccount", "shortAccount", "longShortRatio"]
-    pd.DataFrame(events)[cols].to_parquet(path, index=False)
+    df = pd.DataFrame(events)[cols]
+    # Pin timestamp to int64 ms explicitly at write time — matches the
+    # dtype the actor coerces to on read, so the fixture never depends on
+    # pandas' column-dtype inference from a plain python-int list.
+    df = df.assign(timestamp=df["timestamp"].astype("int64"))
+    # Atomic write (tmp file + os.replace): eliminates a Windows
+    # write-visibility race where a reader (glob + read_parquet) in the
+    # SAME test could observe a partially-flushed or stale file if a
+    # previous run's numbered tmp_path directory lingered on disk.
+    tmp_path_ = path.with_suffix(".parquet.tmp")
+    df.to_parquet(tmp_path_, index=False)
+    os.replace(tmp_path_, path)
 
 
 def _three_events() -> tuple[dict, dict, dict]:
@@ -284,6 +296,15 @@ class TestPreReplayWindowBacklogFiltering:
             f"Expected only the in-window row to be loaded, got "
             f"{len(actor._events)} rows — pre-replay-start backlog leaked into "
             f"the passive queue."
+        )
+        # Pin the dtype: the `>= replay_start_ms` filter must compare
+        # int64-vs-int, never a Timestamp/ns/float sneaking in from the
+        # parquet round-trip.
+        assert isinstance(actor._events[0]["timestamp"], (int,)) or str(
+            type(actor._events[0]["timestamp"])
+        ).endswith("int64'>"), (
+            f"Expected timestamp to be an int/int64, got "
+            f"{type(actor._events[0]['timestamp'])!r}"
         )
 
         actor._current_price = 90_000.0

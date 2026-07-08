@@ -18,6 +18,7 @@ Coverage:
 """
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 import pandas as pd
@@ -33,7 +34,16 @@ _DAY_START_MS = 1_772_323_200_000  # 2026-03-01T00:00:00Z
 def _write_liq_parquet(data_dir: Path, symbol: str, day: str, events: list[dict]) -> None:
     path = data_dir / symbol.lower() / "liquidations" / f"{day}.parquet"
     path.parent.mkdir(parents=True, exist_ok=True)
-    pd.DataFrame(events).to_parquet(path, index=False)
+    df = pd.DataFrame(events)
+    # Pin timestamp to int64 ms explicitly at write time — matches the
+    # dtype the actor coerces to on read (mirrors test_net_backtest_feed_asof.py).
+    df = df.assign(timestamp=df["timestamp"].astype("int64"))
+    # Atomic write (tmp file + os.replace): eliminates a Windows
+    # write-visibility race where a reader (glob + read_parquet) in the
+    # SAME test could observe a partially-flushed or stale file.
+    tmp_path_ = path.with_suffix(".parquet.tmp")
+    df.to_parquet(tmp_path_, index=False)
+    os.replace(tmp_path_, path)
 
 
 def _three_events() -> tuple[dict, dict, dict]:
