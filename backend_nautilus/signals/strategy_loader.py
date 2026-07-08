@@ -16,6 +16,11 @@ from backend_nautilus.signals.models import (
     Strategy,
     TakeProfitConfig,
 )
+from backend_nautilus.signals.strategy_validator import (
+    StrategyValidationError,
+    precheck_raw_strategy_shapes,
+    validate_and_normalize_strategy,
+)
 from backend_nautilus.utils.logger import get_logger
 
 logger = get_logger("signals.strategy_loader")
@@ -68,6 +73,11 @@ def load_strategies(
                 name_to_file[strategy.name] = filename
                 strategies[strategy.name] = strategy
                 logger.info("Estrategia cargada: %s", strategy.name)
+        except StrategyValidationError:
+            # FAIL CLOSED: una estrategia con config estructuralmente inválida
+            # NO se salta en silencio — se propaga para abortar la carga. Un
+            # sistema de trading no arranca con una estrategia inválida.
+            raise
         except Exception as exc:
             logger.error("Error al cargar estrategia %s: %s", filename, exc)
 
@@ -97,14 +107,43 @@ def _load_condition(c: dict) -> SignalCondition:
 
 
 def _load_from_file(filepath: str) -> Strategy | None:
-    """Parsea un archivo YAML en un objeto Strategy."""
+    """Parsea un archivo YAML en un objeto Strategy (parse + validación)."""
     with open(filepath, encoding="utf-8") as f:
         data = yaml.safe_load(f)
 
     if not data:
         return None
 
-    strategy_name = data.get("name", filepath)
+    strategy = parse_strategy_dict(data, source=filepath)
+    if strategy is None:
+        return None
+
+    # ── Validación load-time (FAIL CLOSED) ────────────────────────────────────
+    # Normaliza direction/min_required/cooldown/max_daily y rechaza cualquier
+    # config estructuralmente inválida (operador/tipo SL-TP/market mode/rango/
+    # stop_loss ausente).
+    return validate_and_normalize_strategy(strategy, data, source=filepath)
+
+
+def parse_strategy_dict(data: dict, source: str = "?") -> Strategy | None:
+    """Construye un objeto Strategy (SIN validar) desde un dict YAML ya parseado.
+
+    Corre precheck_raw_strategy_shapes() PRIMERO, de modo que las formas
+    malformadas (stop_loss escalar, condición sin 'module', etc.) fallan con un
+    StrategyValidationError claro en vez de un TypeError/KeyError opaco durante
+    la construcción. Retorna None para data vacía.
+
+    Compartido por _load_from_file (motor) y la pre-flight de la API
+    (/validate-yaml + backtest inline) para que ambos rechacen exactamente lo
+    mismo que el loader rechazaría en runtime.
+    """
+    if not data:
+        return None
+
+    strategy_name = data.get("name", source)
+
+    # Shape precheck (fail-closed) ANTES de construir cualquier config.
+    precheck_raw_strategy_shapes(data, strategy_name)
 
     # ── Parsear required_conditions ───────────────────────────────────────────
     # Nuevo formato: required_conditions
@@ -211,11 +250,11 @@ def _load_from_file(filepath: str) -> Strategy | None:
     # ── Parsear exit_config ───────────────────────────────────────────────────
     exit_config = _parse_exit_config(data, strategy_name)
 
-    return Strategy(
+    strategy = Strategy(
         name=strategy_name,
         version=str(data.get("version", "2.0")),
         description=data.get("description", ""),
-        direction=data["direction"],
+        direction=data.get("direction", ""),
         enabled=data.get("enabled", True),
         required_conditions=required_conditions,
         optional_conditions=optional_conditions,
@@ -234,6 +273,9 @@ def _load_from_file(filepath: str) -> Strategy | None:
         tags=data.get("tags", []),
         exit_config=exit_config,
     )
+
+    # Unvalidated — caller runs validate_and_normalize_strategy().
+    return strategy
 
 
 def _parse_exit_config(data: dict, strategy_name: str = "?") -> ExitConfig:

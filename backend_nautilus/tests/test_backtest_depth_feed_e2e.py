@@ -85,6 +85,9 @@ required_conditions:
     operator: ">"
     value: 0
     description: "Depth feed E2E probe — requires DepthSnapshotActor in the plan"
+stop_loss:
+  type: "fixed_pct"
+  value: 0.5
 """
 
 _NON_DEPTH_STRATEGY_NAME = "non_depth_control"
@@ -104,6 +107,9 @@ required_conditions:
     operator: ">"
     value: 0
     description: "Harmless always-supported condition (never evaluated in this test)"
+stop_loss:
+  type: "fixed_pct"
+  value: 0.5
 """
 
 

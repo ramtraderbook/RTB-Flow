@@ -357,8 +357,16 @@ def _read_log_tail(log_path: Path, max_bytes: int = _LOG_TAIL_BYTES) -> str:
 def _validate_yaml_content_static(yaml_content: str) -> dict:
     """Parse and structurally validate a YAML strategy string.
 
-    Uses backend.signals.strategy_validator.validate_strategy_dict — a
-    standalone function that requires NO IndicatorRegistry runtime.
+    Runs TWO layers so the API pre-flight agrees with runtime ``load_strategies``:
+      1. backend.signals.strategy_validator.validate_strategy_dict — the LEGACY
+         structural checks (name-safe regex, exit_config-or-exit_conditions
+         required, timeframe whitelist, …). Registry-free.
+      2. The CANONICAL Nautilus load-time validator
+         (backend_nautilus.signals.strategy_loader.parse_strategy_dict +
+         validate_and_normalize_strategy) — the SAME code the loader runs. This
+         is the fix for the drift where a YAML could pass /validate-yaml (legacy
+         only) and then raise StrategyValidationError at load (or vice-versa):
+         anything the loader rejects, the API now rejects too.
 
     Returns:
         {valid: bool, errors: list[str], warnings: list[str], strategy_name: str | None}
@@ -388,13 +396,70 @@ def _validate_yaml_content_static(yaml_content: str) -> dict:
 
     strategy_name = yaml_dict.get("name") if isinstance(yaml_dict.get("name"), str) else None
 
-    # 2. Structural validation (no registry needed)
+    # 2. Legacy structural validation (no registry needed). Kept separate so its
+    #    checks that are STRICTER than the canonical engine can be reconciled below.
+    legacy_errors: list[str] = []
     try:
         from backend.signals.strategy_validator import validate_strategy_dict
-        struct_errors = validate_strategy_dict(yaml_dict)
-        errors.extend(struct_errors)
+        legacy_errors = list(validate_strategy_dict(yaml_dict))
     except ImportError as exc:
         warnings.append(f"Could not import structural validator: {exc}")
+
+    # 3. Canonical Nautilus load-time validation — the SAME path the runtime
+    #    loader uses. Guarantees the API rejects anything the loader would reject.
+    canonical_errors: list[str] = []
+    try:
+        from backend_nautilus.signals.strategy_loader import parse_strategy_dict
+        from backend_nautilus.signals.strategy_validator import (
+            StrategyValidationError,
+            validate_and_normalize_strategy,
+        )
+        try:
+            parsed = parse_strategy_dict(yaml_dict, source=strategy_name or "<inline>")
+            if parsed is not None:
+                validate_and_normalize_strategy(
+                    parsed, yaml_dict, source=strategy_name or "<inline>"
+                )
+        except StrategyValidationError as exc:
+            canonical_errors.append(str(exc))
+        except Exception as exc:  # noqa: BLE001
+            # Never let a malformed-shape YAML 500 the validate endpoint — any
+            # unexpected error from the canonical parse becomes a validation error
+            # so the caller gets {valid: False} instead of a server crash.
+            canonical_errors.append(
+                f"validación canónica falló: {type(exc).__name__}: {exc}"
+            )
+    except ImportError as exc:
+        warnings.append(f"Could not import canonical validator: {exc}")
+
+    # Reconcile inverse drift: the canonical Nautilus loader DEFAULTS
+    # position_size.sizing_mode to "convergence" (strategy_loader.py), whereas the
+    # retired legacy validator REQUIRES it explicitly. When the canonical engine —
+    # the one that actually runs the strategy — accepts the YAML, a legacy-only
+    # sizing_mode complaint must NOT mark a loadable strategy invalid; surface it as
+    # a warning instead. Legacy checks the canonical layer does NOT cover (e.g. name)
+    # stay as hard errors.
+    if not canonical_errors:
+        # EXACT-prefix match on the one legacy message this reconciles
+        # ("position_size.sizing_mode: requerido") — NOT a substring test: legacy
+        # errors interpolate user strings (name/module/timeframe), and a naive
+        # `"sizing_mode" in e` would demote a real name/module error whose text
+        # happens to contain that token (e.g. name "../../sizing_mode" bypassing
+        # the name-safe guard). Only the absence-of-key requirement is demoted.
+        # Match the FULL message ("...: requerido"), not just the "position_size.
+        # sizing_mode" prefix — so a future value-level check like
+        # "position_size.sizing_mode inválido: '<user value>'" is NEVER demoted.
+        # Only the absence-of-key requirement is reconciled with the loader default.
+        _SIZING_MODE_REQUIRED = "position_size.sizing_mode: requerido"
+        kept, demoted = [], []
+        for e in legacy_errors:
+            (demoted if e.startswith(_SIZING_MODE_REQUIRED) else kept).append(e)
+        legacy_errors = kept
+        for e in demoted:
+            warnings.append(f"{e} (aviso: el motor canónico usa 'convergence' por defecto)")
+
+    errors.extend(legacy_errors)
+    errors.extend(canonical_errors)
 
     return {
         "valid": len(errors) == 0,

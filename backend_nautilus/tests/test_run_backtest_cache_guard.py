@@ -46,6 +46,9 @@ required_conditions:
     operator: ">"
     value: 0
     description: "Cache guard probe — requires DepthSnapshotActor in the plan"
+stop_loss:
+  type: "fixed_pct"
+  value: 0.5
 """
 
 _NON_DEPTH_STRATEGY_NAME = "cache_guard_non_depth_control"
@@ -65,6 +68,9 @@ required_conditions:
     operator: ">"
     value: 0
     description: "Harmless always-supported condition"
+stop_loss:
+  type: "fixed_pct"
+  value: 0.5
 """
 
 
@@ -147,6 +153,9 @@ required_conditions:
     operator: "=="
     value: true
     description: "Cache guard probe — requires ChangepointActor only, no depth actor"
+stop_loss:
+  type: "fixed_pct"
+  value: 0.5
 """
 
 

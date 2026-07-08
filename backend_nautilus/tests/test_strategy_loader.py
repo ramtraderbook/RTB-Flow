@@ -20,6 +20,9 @@ required_conditions:
     operator: ">"
     value: true
     description: "price > vwap"
+stop_loss:
+  type: "fixed_pct"
+  value: 0.5
 """
 
 
