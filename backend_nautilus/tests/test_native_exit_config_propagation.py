@@ -69,7 +69,9 @@ def _bare_native_strategy(exit_config: ExitConfig) -> YAMLSignalStrategy:
     strat._check_cooldown = Mock(return_value=True)
     strat._check_daily_limit = Mock(return_value=True)
 
-    evaluation = SimpleNamespace(signal="LONG")
+    # A3 naked-SL guard reads evaluation.stop_loss_price on entry — a real
+    # non-HOLD EvaluationResult always carries a computed stop, so the mock must too.
+    evaluation = SimpleNamespace(signal="LONG", stop_loss_price=49_000.0)
     strat._trigger_evaluator = Mock()
     strat._trigger_evaluator.evaluate_strategy.return_value = evaluation
 

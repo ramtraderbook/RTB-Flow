@@ -1648,9 +1648,15 @@ class _OIPollerThread(threading.Thread):
     _RETRY_ATTEMPTS = 3
     _RETRY_DELAY_S = 5
 
-    def __init__(self, oi_actor: Any, testnet: bool = False) -> None:
+    def __init__(
+        self, oi_actor: Any, testnet: bool = False, freshness_tracker: Any = None
+    ) -> None:
         super().__init__(daemon=True, name="OIPoller")
         self._oi_actor = oi_actor
+        # B2/M4: when set, touch("open_interest") after a successful inject so the
+        # per-condition staleness gate in TriggerEvaluator activates in live. None
+        # in backtest / when the strategy has no tracker (gate stays inert).
+        self._freshness_tracker = freshness_tracker
         self._stop_event = threading.Event()
         self._log = logging.getLogger("live.oi_poller")
         # Testnet uses demo-fapi — OI endpoint is still public on fapi.binance.com.
@@ -1693,6 +1699,13 @@ class _OIPollerThread(threading.Thread):
             oi_val, ts_ms = result
             try:
                 self._oi_actor.inject_oi_live(oi_val, ts_ms)
+                # B2/M4: mark the open_interest source fresh so oi_* conditions
+                # are gated on staleness during subsequent REST gaps.
+                if self._freshness_tracker is not None:
+                    try:
+                        self._freshness_tracker.touch("open_interest", ts_ms)
+                    except Exception as exc:
+                        self._log.debug("freshness touch(open_interest) failed: %s", exc)
                 self._log.info("OI updated: oi=%.4f ts_ms=%.0f", oi_val, ts_ms)
             except Exception as exc:
                 self._log.warning("inject_oi_live error: %s", exc)
@@ -2833,7 +2846,13 @@ def main() -> None:
         (a for a in actors_all if type(a).__name__ == "OITrackerActor"), None
     )
     if _oi_actor_inst is not None:
-        oi_poller = _OIPollerThread(_oi_actor_inst, testnet=args.testnet)
+        oi_poller = _OIPollerThread(
+            _oi_actor_inst,
+            testnet=args.testnet,
+            # B2/M4: wire the strategy's freshness tracker (live-only; None in
+            # backtest) so touch("open_interest") activates the staleness gate.
+            freshness_tracker=getattr(strategy_inst, "_freshness_tracker", None),
+        )
         oi_poller.start()
         log.info("OI REST poller started — OI indicators will update every 60s.")
     else:

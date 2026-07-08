@@ -1,0 +1,363 @@
+"""Load-time strategy validation for the canonical Nautilus signal engine.
+
+Ported in spirit from backend/signals/strategy_validator.py (legacy engine),
+adapted to Nautilus idioms. Runs at load time (strategy_loader._load_from_file)
+and FAILS CLOSED — raising StrategyValidationError with a clear, strategy-named
+message — on any structural config error that would otherwise silently produce a
+dead strategy (permanent HOLD), a naked entry, or a wrong-source lookup.
+
+Validation is deterministic and free of wall-clock / IO — it only inspects the
+already-parsed Strategy object plus the raw YAML dict.
+"""
+from __future__ import annotations
+
+from typing import List
+
+from backend_nautilus.signals.models import (
+    ExitCondition,
+    MarketMode,
+    SignalCondition,
+    Strategy,
+)
+from backend_nautilus.utils.logger import get_logger
+
+logger = get_logger("signals.strategy_validator")
+
+
+class StrategyValidationError(ValueError):
+    """A strategy YAML has a structural config error and must not be loaded.
+
+    Subclasses ValueError so callers catching ValueError (e.g. the loader's
+    duplicate-name guard) keep working.
+    """
+
+
+# Operators supported by trigger_evaluator._OPS (kept in sync manually — the
+# import would create a cycle at module import time; both are tiny and stable).
+VALID_OPERATORS = {">", "<", ">=", "<=", "==", "!="}
+
+# Ordering operators — a lexicographic string compare here is a silent bug.
+ORDERING_OPERATORS = {">", "<", ">=", "<="}
+
+VALID_DIRECTIONS = {"LONG", "SHORT"}
+
+# Explicit "no stop / no take-profit" opt-in. trigger_evaluator returns None for
+# it (falls through), but here it is a KNOWN, intentional sentinel — not a typo —
+# so it is whitelisted and A3's naked-SL downgrade honors it (see _create_signal
+# path). Used by parity/test fixtures that exit only via max_hold_seconds.
+_NO_STOP_SENTINEL = "none"
+
+# stop_loss.type values handled by trigger_evaluator._calculate_stop_loss, PLUS
+# the explicit no-stop sentinel. Everything else falls through to `return None`
+# (naked SL) and is REJECTED as a likely typo.
+VALID_STOP_LOSS_TYPES = {
+    "fixed_pct",
+    "pct_from_entry",
+    "pct",
+    "percentage",
+    "below_indicator",
+    "atr_multiple",
+    _NO_STOP_SENTINEL,
+}
+
+# take_profit.type values handled by trigger_evaluator._calculate_take_profit,
+# PLUS the explicit no-TP sentinel.
+VALID_TAKE_PROFIT_TYPES = {
+    "rr_ratio",
+    "fixed_pct",
+    "percentage",
+    "indicator_level",
+    _NO_STOP_SENTINEL,
+}
+
+VALID_MARKET_MODES = {m.value for m in MarketMode}
+
+# Keys the loader dereferences on every condition dict (`c["module"]`, etc.).
+# A condition missing any of these raises an opaque KeyError during construction
+# (silently dropped by the loader's generic except) — precheck turns it into a
+# clear, strategy-named StrategyValidationError instead.
+_REQUIRED_CONDITION_KEYS = ("module", "indicator", "operator", "value", "description")
+
+
+def precheck_raw_strategy_shapes(raw_data: dict, name: str = "?") -> None:
+    """Validate the raw YAML dict's SHAPES before the loader constructs configs.
+
+    FAILS CLOSED (StrategyValidationError) on malformed shapes that would
+    otherwise raise an opaque TypeError/KeyError deep in construction (and be
+    swallowed by the loader's generic ``except Exception``), e.g.:
+      - stop_loss / take_profit / take_profit_2 / exit_config present but not a mapping
+      - a condition entry that is not a mapping, or missing module/indicator/operator/…
+      - required_conditions / optional_conditions.conditions / exit_conditions not a list
+
+    Deterministic, IO-free. Idempotent — safe to call more than once.
+    """
+    if not isinstance(raw_data, dict):
+        return
+
+    def _fail(msg: str) -> None:
+        raise StrategyValidationError(f"[{name}] {msg}")
+
+    # ── mapping-shaped sections ───────────────────────────────────────────────
+    exit_cfg = raw_data.get("exit_config")
+    if exit_cfg is not None and not isinstance(exit_cfg, dict):
+        _fail(
+            f"exit_config debe ser un mapping (dict); recibido "
+            f"{type(exit_cfg).__name__}"
+        )
+    exit_cfg_map = exit_cfg if isinstance(exit_cfg, dict) else {}
+
+    for field_name, raw_val in (
+        ("stop_loss", raw_data.get("stop_loss")),
+        ("take_profit", raw_data.get("take_profit")),
+        ("take_profit_2", raw_data.get("take_profit_2")),
+        ("exit_config.stop_loss", exit_cfg_map.get("stop_loss")),
+    ):
+        if raw_val is not None and not isinstance(raw_val, dict):
+            _fail(
+                f"{field_name} debe ser un mapping (dict) con al menos 'type'; "
+                f"recibido {type(raw_val).__name__} ({raw_val!r})"
+            )
+
+    # position_size must be a mapping (loader does ps_data.get(...) → AttributeError
+    # on a scalar/string otherwise).
+    raw_ps = raw_data.get("position_size")
+    if raw_ps is not None and not isinstance(raw_ps, dict):
+        _fail(
+            f"position_size debe ser un mapping (dict) o estar ausente; "
+            f"recibido {type(raw_ps).__name__} ({raw_ps!r})"
+        )
+
+    # allowed_market_modes must be a list (validate_and_normalize iterates it →
+    # TypeError on a non-iterable like an int, or per-character on a string).
+    raw_modes = raw_data.get("allowed_market_modes")
+    if raw_modes is not None and not isinstance(raw_modes, list):
+        _fail(
+            f"allowed_market_modes debe ser una lista o estar ausente; "
+            f"recibido {type(raw_modes).__name__} ({raw_modes!r})"
+        )
+
+    # ── condition lists ───────────────────────────────────────────────────────
+    def _check_condition_list(raw_list, ctx: str) -> None:
+        if raw_list is None:
+            return
+        if not isinstance(raw_list, list):
+            _fail(f"{ctx} debe ser una lista; recibido {type(raw_list).__name__}")
+        for i, cond in enumerate(raw_list):
+            if not isinstance(cond, dict):
+                _fail(f"{ctx}[{i}] debe ser un mapping (dict); recibido "
+                      f"{type(cond).__name__}")
+            missing = [k for k in _REQUIRED_CONDITION_KEYS if k not in cond]
+            if missing:
+                _fail(
+                    f"{ctx}[{i}] le falta(n) el/los campo(s) {missing} "
+                    f"(requeridos: {list(_REQUIRED_CONDITION_KEYS)})"
+                )
+
+    # required_conditions OR the legacy entry_conditions alias (loader accepts both)
+    raw_required = raw_data.get("required_conditions")
+    if raw_required is None:
+        raw_required = raw_data.get("entry_conditions")
+    _check_condition_list(raw_required, "required_conditions")
+
+    raw_optional = raw_data.get("optional_conditions")
+    if raw_optional is not None:
+        if not isinstance(raw_optional, dict):
+            _fail(
+                f"optional_conditions debe ser un mapping (dict); recibido "
+                f"{type(raw_optional).__name__}"
+            )
+        _check_condition_list(
+            raw_optional.get("conditions"), "optional_conditions.conditions"
+        )
+
+    _check_condition_list(raw_data.get("exit_conditions"), "exit_conditions")
+
+
+def validate_and_normalize_strategy(
+    strategy: Strategy,
+    raw_data: dict,
+    source: str = "?",
+) -> Strategy:
+    """Validate + normalize a parsed Strategy in-place. FAILS CLOSED on error.
+
+    Normalizations applied in-place:
+      - direction → .upper()
+      - optional_conditions.min_required → int(...)
+      - cooldown_seconds / max_daily_trades → int(...)
+
+    Raises:
+        StrategyValidationError: on any structural config error, naming the
+            strategy + offending field.
+
+    Returns:
+        The same Strategy object (mutated), for convenience.
+    """
+    name = strategy.name
+
+    def _fail(msg: str) -> None:
+        raise StrategyValidationError(f"[{name}] {msg}")
+
+    # ── direction: normalize + validate ──────────────────────────────────────
+    strategy.direction = str(strategy.direction).upper()
+    if strategy.direction not in VALID_DIRECTIONS:
+        _fail(
+            f"direction='{strategy.direction}' inválido; "
+            f"esperado uno de {sorted(VALID_DIRECTIONS)}"
+        )
+
+    # ── operators on every condition (required / optional / exit) ────────────
+    all_conditions: List[tuple[str, object]] = []
+    for cond in strategy.required_conditions:
+        all_conditions.append(("required_conditions", cond))
+    if strategy.optional_conditions is not None:
+        for cond in strategy.optional_conditions.conditions:
+            all_conditions.append(("optional_conditions", cond))
+    for cond in strategy.exit_conditions:
+        all_conditions.append(("exit_conditions", cond))
+
+    for ctx, cond in all_conditions:
+        if cond.operator not in VALID_OPERATORS:
+            _fail(
+                f"{ctx}: operador '{cond.operator}' inválido "
+                f"(condición '{cond.description}'); "
+                f"esperado uno de {sorted(VALID_OPERATORS)}"
+            )
+
+    # ── stop_loss REQUIRED + type whitelist ──────────────────────────────────
+    # A3 defense-in-depth at load time: an ENTRY with an uncomputable stop is a
+    # naked position. A YAML that OMITS stop_loss entirely would otherwise load
+    # fine and then silently HOLD forever at runtime (the _evaluate A3 guard
+    # downgrades every naked entry to HOLD). Convert that silent permanent-HOLD
+    # into a LOUD load-time error: stop_loss must be present with a whitelisted
+    # type, OR opt out explicitly via type: "none".
+    if strategy.stop_loss is None:
+        _fail(
+            "falta stop_loss: toda estrategia debe declarar stop_loss con un type "
+            f"de {sorted(VALID_STOP_LOSS_TYPES)} — o optar explícitamente por "
+            "'none' (sin stop). Sin stop_loss cada entrada es una posición desnuda "
+            "que el guard A3 degrada a HOLD permanente (config muerta silenciosa)."
+        )
+    if strategy.stop_loss.type not in VALID_STOP_LOSS_TYPES:
+        _fail(
+            f"stop_loss.type='{strategy.stop_loss.type}' no soportado; "
+            f"esperado uno de {sorted(VALID_STOP_LOSS_TYPES)} "
+            f"(cualquier otro deja el SL en None → entrada sin stop)"
+        )
+    for tp_field, tp_cfg in (
+        ("take_profit", strategy.take_profit),
+        ("take_profit_2", strategy.take_profit_2),
+    ):
+        if tp_cfg is not None and tp_cfg.type not in VALID_TAKE_PROFIT_TYPES:
+            _fail(
+                f"{tp_field}.type='{tp_cfg.type}' no soportado; "
+                f"esperado uno de {sorted(VALID_TAKE_PROFIT_TYPES)}"
+            )
+
+    # ── min_required: coerce int + range 0..len(optional) ────────────────────
+    n_optional = 0
+    if strategy.optional_conditions is not None:
+        n_optional = len(strategy.optional_conditions.conditions)
+        raw_min_req = strategy.optional_conditions.min_required
+        # Reject a fractional value (e.g. 1.5) instead of silently int()-truncating
+        # it to 1 — a fractional min_required is a config typo, not a valid count.
+        # An int-valued float (2.0) or an integer string ("2") is accepted and
+        # normalized. bool is rejected (True/False is not a meaningful count).
+        if isinstance(raw_min_req, bool):
+            _fail(
+                f"optional_conditions.min_required={raw_min_req!r} no es un entero "
+                f"(bool no es un conteo válido)"
+            )
+        if isinstance(raw_min_req, float) and not raw_min_req.is_integer():
+            _fail(
+                f"optional_conditions.min_required={raw_min_req!r} no es un entero "
+                f"(un conteo fraccionario no es válido)"
+            )
+        try:
+            min_req = int(raw_min_req)
+        except (TypeError, ValueError):
+            _fail(
+                f"optional_conditions.min_required="
+                f"{strategy.optional_conditions.min_required!r} no es un entero"
+            )
+        strategy.optional_conditions.min_required = min_req
+        if not (0 <= min_req <= n_optional):
+            _fail(
+                f"optional_conditions.min_required={min_req} fuera de rango "
+                f"[0, {n_optional}] (hay {n_optional} condiciones opcionales)"
+            )
+
+    # ── no conditions at all → reject (supports A2 vacuous-True fix) ──────────
+    if not strategy.required_conditions and n_optional == 0:
+        _fail(
+            "sin condiciones: no hay required_conditions ni optional_conditions — "
+            "una estrategia sin ninguna condición nunca puede disparar (config muerta)"
+        )
+
+    # ── cooldown_seconds / max_daily_trades: coerce int, >= 0, warn on 0 ──────
+    for field_name in ("cooldown_seconds", "max_daily_trades"):
+        try:
+            coerced = int(getattr(strategy, field_name))
+        except (TypeError, ValueError):
+            _fail(f"{field_name}={getattr(strategy, field_name)!r} no es un entero")
+        if coerced < 0:
+            _fail(f"{field_name}={coerced} no puede ser negativo")
+        setattr(strategy, field_name, coerced)
+
+    if strategy.max_daily_trades == 0:
+        logger.warning(
+            "[%s] max_daily_trades=0 — la estrategia queda BLOQUEADA "
+            "(0 trades/día permitidos). ¿Intencional?",
+            name,
+        )
+    if strategy.cooldown_seconds == 0:
+        logger.warning(
+            "[%s] cooldown_seconds=0 — sin cooldown entre señales "
+            "(puede re-disparar en cada barra). ¿Intencional?",
+            name,
+        )
+
+    # ── allowed_market_modes ─────────────────────────────────────────────────
+    # A bare string ("RANGE") instead of a list (["RANGE"]) would iterate
+    # per-character below and reject 'R','A','N',… with a confusing message —
+    # catch the shape up front with a clear error.
+    if isinstance(strategy.allowed_market_modes, str):
+        _fail(
+            f"allowed_market_modes debe ser una lista de modos "
+            f"(ej: ['RANGE']); recibido un string '{strategy.allowed_market_modes}'"
+        )
+    for mode in strategy.allowed_market_modes:
+        if mode not in VALID_MARKET_MODES:
+            _fail(
+                f"allowed_market_modes: modo '{mode}' desconocido; "
+                f"esperado uno de {sorted(VALID_MARKET_MODES)}"
+            )
+
+    # ── raw-dict-only warnings (non-fatal) ───────────────────────────────────
+    if isinstance(raw_data, dict):
+        if (
+            raw_data.get("required_conditions") is not None
+            and raw_data.get("entry_conditions") is not None
+        ):
+            logger.warning(
+                "[%s] tanto required_conditions como entry_conditions (legacy) "
+                "presentes — entry_conditions se IGNORA.",
+                name,
+            )
+
+    # ── double-suffix trap: indicator already ends in _{tf} AND timeframe set ─
+    def _warn_double_suffix(conds: List[SignalCondition | ExitCondition]) -> None:
+        for cond in conds:
+            tf = cond.timeframe
+            if tf and isinstance(cond.indicator, str) and cond.indicator.endswith(f"_{tf}"):
+                logger.warning(
+                    "[%s] condición '%s': indicator='%s' ya termina en '_%s' Y "
+                    "timeframe='%s' — el resolver concatenaría a '%s_%s' (doble sufijo → lookup muerto).",
+                    name, cond.description, cond.indicator, tf, tf, cond.indicator, tf,
+                )
+
+    _warn_double_suffix(strategy.required_conditions)
+    if strategy.optional_conditions is not None:
+        _warn_double_suffix(strategy.optional_conditions.conditions)
+    _warn_double_suffix(strategy.exit_conditions)
+
+    return strategy

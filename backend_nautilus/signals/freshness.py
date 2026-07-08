@@ -30,11 +30,13 @@ class FreshnessConfig:
         "markPrice": 10.0,
 
         # REST polling
-        # NOTE (P1.3 debt): this threshold is currently DEAD config — "open_interest"
-        # is NOT in critical_sources and nothing calls touch("open_interest") /
-        # is_fresh("open_interest") in production, so a stale OI value during a REST
-        # gap is not gated (see the stale-OI comments in oi_tracker_actor/oi_signals_actor).
-        # Wiring this up is deferred to the Nivel-2 freshness work (P1.3).
+        # NOTE: "open_interest" is now LIVE-GATED — scripts/run_live_nautilus.py's
+        # OI REST poller calls touch("open_interest") after each successful inject,
+        # so the per-condition staleness gate (B2/M4 in trigger_evaluator) blocks
+        # oi_* conditions when the OI feed goes stale in live. "top_traders" and
+        # "ob_depth" remain INERT for now: their REST pollers are not yet wired to
+        # touch(), so — with was_touched() as the fail-safe — their conditions can
+        # never be gated until those pollers land (deferred to P1.3).
         "open_interest": 180.0,
         "top_traders":   900.0,
         "ob_depth":       90.0,
@@ -106,6 +108,16 @@ class FreshnessTracker:
             return None
         return (now_ms - last) / 1000.0
 
+    def was_touched(self, source: str) -> bool:
+        """True if 'source' has ever received a touch() (fail-safe gate for the
+        per-condition staleness check — a never-touched source must NOT block)."""
+        return source in self._last_updated
+
+    def has_threshold(self, source: str) -> bool:
+        """True if 'source' has an explicitly configured max_age threshold
+        (i.e. not falling back to 'default')."""
+        return source in self.config.max_age
+
     def has_critical_stale(self, now_ms: float) -> Tuple[bool, List[str]]:
         """True if ANY critical source is stale.
 
@@ -131,3 +143,93 @@ class FreshnessTracker:
                 "is_critical": source in self.config.critical_sources,
             }
         return report
+
+
+# ── Indicator → REST/stream source resolution ────────────────────────────────
+# Ported from backend/signals/freshness.py INDICATOR_SOURCE_MAP. Used by the
+# per-condition staleness gate (M4) in trigger_evaluator — resolves which source
+# group's freshness gates a given indicator condition. Prefix match, longest wins.
+INDICATOR_SOURCE_MAP: Dict[str, str] = {
+    # ── Módulo 3.0 — General ───────────────────────────────────────────────
+    "vwap_":             "aggTrade",
+    "price_above_vwap":  "aggTrade",
+    "ohlcv_":            "aggTrade",
+    "vpoc_":             "aggTrade",
+    "vah_":              "aggTrade",
+    "val_":              "aggTrade",
+    # NOTE: "naked_vpoc" (live VPOC read, aggTrade) and "naked_vpoc_" (below, the
+    # per-TF bar-close variant) are INTENTIONALLY distinct entries — longest-prefix
+    # wins, so "naked_vpoc_5m" resolves to bar_close_5m while a bare "naked_vpoc"
+    # resolves here to aggTrade. Do not "dedupe" them.
+    "naked_vpoc":        "aggTrade",
+    "bar_stats_4h_":     "bar_close_4h",
+    "bar_stats_1h_":     "bar_close_1h",
+    "bar_stats_15m_":    "bar_close_15m",
+    "bar_stats_5m_":     "bar_close_5m",
+    "bar_stats_":        "bar_close_5m",
+    "volume_4h_":        "bar_close_4h",
+    "volume_1h_":        "bar_close_1h",
+    "volume_15m_":       "bar_close_15m",
+    "volume_5m_":        "bar_close_5m",
+    "volume_1D_":        "bar_close_5m",
+    "volume_":           "bar_close_5m",
+    "trades_4h_":        "bar_close_4h",
+    "trades_1h_":        "bar_close_1h",
+    "trades_15m_":       "bar_close_15m",
+    "trades_5m_":        "bar_close_5m",
+    "trades_1D_":        "bar_close_5m",
+    "trades_":           "bar_close_5m",
+    "oi_":               "open_interest",   # REST poll every 60s
+    "net_":              "top_traders",     # REST poll every 5min
+    "funding_":          "markPrice",
+    "mark_price":        "markPrice",
+    "price":             "aggTrade",
+
+    # ── Módulo 3.1 — Order Flow ────────────────────────────────────────────
+    "delta_":            "aggTrade",
+    "cvd_":              "aggTrade",
+    "absorption_":       "aggTrade",
+    "imbalance_":        "aggTrade",
+    "aggressive_":       "aggTrade",
+    "trapped_":          "aggTrade",
+    "sweep_":            "aggTrade",
+    "footprint_":        "aggTrade",
+    "naked_vpoc_":       "bar_close_5m",
+    "liq_":              "aggTrade",
+    "level_rejection_":  "aggTrade",
+
+    # ── Módulo 3.2 — Profundidad ───────────────────────────────────────────
+    "dom_":              "depth",
+    "nearest_bid_wall":  "depth",
+    "nearest_ask_wall":  "depth",
+    "wall_":             "depth",
+    "pulling_":          "depth",
+    "stacking_":         "depth",
+    "ltht_":             "depth",
+    "channeling_":       "depth",
+    "passive_absorption_": "depth",
+    "pay_up_":           "depth",
+    "pay_down_":         "depth",
+    "flipping_":         "depth",
+    "spoofing_":         "depth",
+    "layering_":         "depth",
+    "exhaustion_":       "depth",
+    "sat_on_":           "depth",
+    "ob_depth_":         "ob_depth",     # REST poll every 30s
+    "nearest_persistent_": "depth",
+    "persistent_":       "depth",
+}
+
+
+def get_source_for_indicator(indicator_name: str) -> str:
+    """Resolve the source group of an indicator by prefix (longest match wins).
+
+    Returns the source group name, or "default" if no prefix matches.
+    """
+    best_match = "default"
+    best_len = 0
+    for prefix, source in INDICATOR_SOURCE_MAP.items():
+        if indicator_name.startswith(prefix) and len(prefix) > best_len:
+            best_match = source
+            best_len = len(prefix)
+    return best_match

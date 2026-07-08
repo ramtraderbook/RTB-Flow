@@ -184,3 +184,182 @@ def test_validator_helper_invalid_yaml():
     result = _validate_yaml_content_static(INVALID_YAML_NO_NAME)
     assert result["valid"] is False
     assert len(result["errors"]) > 0
+
+
+# ── FIX 1: API pre-flight agrees with the runtime loader ────────────────────────
+# The /validate-yaml endpoint (and the inline-backtest pre-flight) must reject
+# anything the canonical loader (load_strategies → validate_and_normalize_strategy)
+# rejects, and accept what it accepts. Regression guard for the drift where the
+# API only ran the LEGACY structural validator.
+
+import tempfile
+from pathlib import Path as _Path
+
+
+def _api_valid(yaml_str: str) -> bool:
+    from backend_nautilus.api.backtest_routes import _validate_yaml_content_static
+    return _validate_yaml_content_static(yaml_str)["valid"]
+
+
+def _loader_accepts(yaml_str: str, name: str) -> bool:
+    """True if load_strategies loads the YAML without raising."""
+    from backend_nautilus.signals.strategy_loader import load_strategies
+    from backend_nautilus.signals.strategy_validator import StrategyValidationError
+    with tempfile.TemporaryDirectory() as d:
+        (_Path(d) / f"{name}.yaml").write_text(yaml_str, encoding="utf-8")
+        try:
+            loaded = load_strategies(d, strategy_name=name)
+        except (StrategyValidationError, ValueError):
+            return False
+        return name in loaded
+
+
+# A YAML that violates a NEW canonical rule but would pass the legacy structural
+# check. Each must be flagged invalid by BOTH the API and the loader.
+_YAML_BAD_OPERATOR = """\
+name: bad_op
+direction: LONG
+required_conditions:
+  - module: general
+    indicator: ohlcv_close
+    operator: "=>"
+    value: 1.0
+    description: p
+stop_loss:
+  type: fixed_pct
+  value: 0.5
+"""
+
+_YAML_BAD_SL_TYPE = """\
+name: bad_sl
+direction: LONG
+required_conditions:
+  - module: general
+    indicator: ohlcv_close
+    operator: ">"
+    value: 1.0
+    description: p
+stop_loss:
+  type: teleport
+  value: 0.5
+"""
+
+_YAML_MIN_REQUIRED_OOR = """\
+name: bad_minreq
+direction: LONG
+required_conditions:
+  - module: general
+    indicator: ohlcv_close
+    operator: ">"
+    value: 1.0
+    description: p
+optional_conditions:
+  min_required: 5
+  conditions:
+    - module: general
+      indicator: vwap_position_5m
+      operator: "=="
+      value: "above"
+      description: q
+stop_loss:
+  type: fixed_pct
+  value: 0.5
+"""
+
+_YAML_VALID_CANONICAL = """\
+name: good_canonical
+direction: LONG
+required_conditions:
+  - module: general
+    indicator: ohlcv_close
+    operator: ">"
+    value: 1.0
+    description: p
+exit_config:
+  stop_loss:
+    type: fixed_pct
+    value: 0.5
+"""
+
+
+def test_fix1_api_agrees_valid():
+    """A valid YAML: API says valid AND the loader loads it."""
+    try:
+        import backend_nautilus.api.backtest_routes  # noqa: F401
+    except ImportError:
+        pytest.skip("backtest_routes not importable in this environment")
+    assert _api_valid(_YAML_VALID_CANONICAL) is True
+    assert _loader_accepts(_YAML_VALID_CANONICAL, "good_canonical") is True
+
+
+@pytest.mark.parametrize(
+    "yaml_str,name",
+    [
+        (_YAML_BAD_OPERATOR, "bad_op"),
+        (_YAML_BAD_SL_TYPE, "bad_sl"),
+        (_YAML_MIN_REQUIRED_OOR, "bad_minreq"),
+    ],
+)
+def test_fix1_api_rejects_what_loader_rejects(yaml_str, name):
+    """A YAML that violates a NEW canonical rule must be invalid in the API AND
+    rejected by the loader — the two must agree."""
+    try:
+        import backend_nautilus.api.backtest_routes  # noqa: F401
+    except ImportError:
+        pytest.skip("backtest_routes not importable in this environment")
+    loader_ok = _loader_accepts(yaml_str, name)
+    api_ok = _api_valid(yaml_str)
+    assert loader_ok is False, "precondition: the loader must reject this YAML"
+    assert api_ok is False, (
+        "API disagreed with loader — /validate-yaml accepted a YAML the loader rejects"
+    )
+
+
+def test_fix1_missing_stop_loss_rejected_by_api():
+    """A YAML that omits stop_loss (new FIX 2a rule) is rejected by the API."""
+    try:
+        import backend_nautilus.api.backtest_routes  # noqa: F401
+    except ImportError:
+        pytest.skip("backtest_routes not importable in this environment")
+    no_sl = """\
+name: no_sl
+direction: LONG
+required_conditions:
+  - module: general
+    indicator: ohlcv_close
+    operator: ">"
+    value: 1.0
+    description: p
+exit_config:
+  max_hold_seconds: 300
+"""
+    assert _loader_accepts(no_sl, "no_sl") is False
+    assert _api_valid(no_sl) is False
+
+
+def test_malformed_shapes_return_invalid_not_500():
+    """Regression: a legacy-valid YAML whose position_size/allowed_market_modes
+    is the wrong SHAPE must return valid=False from the API pre-flight, NEVER
+    raise (which would 500 the /validate-yaml endpoint). The canonical validator
+    layer added by the validator-unification only caught StrategyValidationError;
+    a scalar position_size / non-list allowed_market_modes raised
+    AttributeError/TypeError and crashed the endpoint. Fixed via precheck shape
+    checks + a broad except in _validate_yaml_content_static.
+    """
+    try:
+        from backend_nautilus.api.backtest_routes import _validate_yaml_content_static
+    except ImportError:
+        pytest.skip("backtest_routes not importable in this environment")
+
+    bad_position_size = VALID_YAML.replace(
+        "position_size:\n  sizing_mode: fixed_usd\n  fixed_usd_amount: 100\n",
+        "position_size: big\n",
+    )
+    bad_market_modes = VALID_YAML + "allowed_market_modes: 5\n"
+
+    for label, doc in (("position_size", bad_position_size),
+                       ("allowed_market_modes", bad_market_modes)):
+        # Must not raise (no 500) and must report invalid.
+        res = _validate_yaml_content_static(doc)
+        assert res["valid"] is False, f"{label}: expected invalid, got {res}"
+        assert res["errors"], f"{label}: expected an error message"

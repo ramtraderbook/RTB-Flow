@@ -84,6 +84,13 @@ logger = get_logger("signals.yaml_signal_strategy")
 # Not used for throttling anymore — evaluation cadence is driven by on_bar(5min).
 _EVAL_THROTTLE_MS: float = 5_000.0
 
+# One-time warning guard for the A3 naked-SL downgrade (keyed by strategy name),
+# mirroring trigger_evaluator._ORDERING_TYPE_WARNED. Without it, a strategy that
+# structurally cannot compute a stop would log a WARNING on EVERY 5m bar in live
+# (a real config error should already have been caught at load, but this guard
+# keeps the hot eval path quiet if one slips through). Reset in tests as needed.
+_A3_NAKED_SL_WARNED: set[str] = set()
+
 # 4H bar step
 _4H_STEP = 4
 _4H_AGG = BarAggregation.HOUR
@@ -330,6 +337,18 @@ class YAMLSignalStrategy(Strategy):
             "YAMLSignalStrategy: %d estrategia(s) cargadas desde %s",
             len(self._strategies), cfg.strategies_dir,
         )
+
+        # B1 defense-in-depth (FIX 3): fail-fast at START if any exit_condition
+        # references a module not active for this backtest mode, BEFORE any
+        # position can open. The actor_planner normally plans actors for
+        # exit_conditions, so this is unreachable on the planned path — but a
+        # bypass-the-planner harness would otherwise raise the same
+        # BacktestInvalidStrategyError mid-run from on_bar (uncaught, possibly
+        # with a position already open). Raising here surfaces it the SAME clean
+        # way the entry path does. Live-only asymmetry preserved: the guard is
+        # backtest-only (mirrors _evaluate_condition, which returns False — never
+        # raises — for a missing module in live).
+        self._validate_exit_condition_modules()
 
         self._instrument_id = InstrumentId.from_str(INSTRUMENT_ID_STR)
 
@@ -801,6 +820,29 @@ class YAMLSignalStrategy(Strategy):
                 raise
 
             if evaluation.signal != "HOLD":
+                # A3: naked-SL fail-closed (defense in depth over the load-time SL
+                # type whitelist). An entry with an uncomputable stop
+                # (stop_loss_price None or 0) would be a naked position — never
+                # emit it, UNLESS the strategy explicitly opted into no-stop via
+                # stop_loss.type == "none" (a known intentional sentinel, e.g. the
+                # parity fixture that exits only by max_hold_seconds).
+                _sl_cfg = getattr(strategy, "stop_loss", None)
+                _opted_no_stop = _sl_cfg is not None and getattr(_sl_cfg, "type", None) == "none"
+                if (
+                    evaluation.signal in ("LONG", "SHORT")
+                    and not evaluation.stop_loss_price
+                    and not _opted_no_stop
+                ):
+                    # Rate-limit: warn once per strategy, not every 5m bar in live.
+                    if name not in _A3_NAKED_SL_WARNED:
+                        _A3_NAKED_SL_WARNED.add(name)
+                        logger.warning(
+                            "[%s] entry signal=%s DOWNGRADED to HOLD — stop_loss_price is "
+                            "None/0 (uncomputable stop; refusing naked entry). price=%s ts=%d "
+                            "(further occurrences for this strategy are suppressed)",
+                            name, evaluation.signal, price, now_ms,
+                        )
+                    continue
                 sig = self._create_signal(strategy, evaluation, price, now_ms)
                 self.signals.append(sig)
                 self._last_signal_time[name] = now_ms
@@ -873,6 +915,82 @@ class YAMLSignalStrategy(Strategy):
             return False
         return self._native_float(pending.get("close_pct") or 100.0) >= 100.0
 
+    def _validate_exit_condition_modules(self) -> None:
+        """Fail-fast (B1 defense-in-depth): reject at START any exit_condition
+        referencing a module not active for this backtest mode.
+
+        Mirrors _evaluate_condition's backtest-mode guard (missing module →
+        BacktestInvalidStrategyError) but runs ONCE at on_start, before any
+        position opens, instead of lazily mid-run from on_bar. In live mode the
+        evaluator returns False (never raises) for a missing module, so this
+        guard is backtest-only to keep that asymmetry intact.
+        """
+        te = self._trigger_evaluator
+        if te is None or not getattr(te, "_backtest_mode", False):
+            return
+        if self._bridge is None:
+            return
+        for strategy in self._strategies.values():
+            for cond in strategy.exit_conditions:
+                if self._bridge.get_module(cond.module) is None:
+                    mode_label = (
+                        getattr(te, "_backtest_mode_str", None)
+                        or self._config.backtest_mode
+                    )
+                    raise BacktestInvalidStrategyError(
+                        f"La estrategia '{strategy.name}' tiene un exit_condition "
+                        f"que usa el módulo '{cond.module}' que no está activo en "
+                        f"modo backtest '{mode_label}'. Quitá esa exit_condition o "
+                        f"asegurate de que el módulo esté activo en este backtest "
+                        f"(p.ej. 'depth' requiere data de profundidad)."
+                    )
+
+    def _eval_exit_conditions(
+        self, pos: OpenPosition, price: float, timestamp: float
+    ) -> Optional[ExitSignal]:
+        """Evaluate the open position's strategy YAML exit_conditions (B1).
+
+        Fidelity port of backend/signals/engine.py::_check_exit_conditions: after
+        the ExitManager produced no exit, close the position on the FIRST matching
+        declared exit_condition. Each condition is evaluated through the SAME path
+        the entry TriggerEvaluator uses (module+timeframe+subfield resolution,
+        operator, None→False fail-closed, ordering-op string guard, live staleness
+        gate) so backtest↔live evaluation stays identical.
+
+        B2 exit asymmetry (intended, not a bug): the per-condition REST staleness
+        gate inside _evaluate_condition is LIVE-ONLY (freshness_tracker is None in
+        backtest). So in live, a stale REST source (e.g. OI) can DELAY an
+        exit_condition-driven close that backtest would take immediately — the
+        exit_condition simply reads False until the source refreshes. This only
+        defers a *condition* exit; SL/TP still protect the position unconditionally.
+        The asymmetry is the deliberate cost of not acting on stale live data.
+
+        Uses sim-time (``timestamp``) — no wall-clock. Returns a full-close
+        ExitSignal(reason="exit_condition") or None if nothing matched.
+        """
+        if self._trigger_evaluator is None:
+            return None
+        strategy = self._strategies.get(pos.strategy_name)
+        if strategy is None or not strategy.exit_conditions:
+            return None
+
+        for cond in strategy.exit_conditions:
+            # ExitCondition is structurally identical to SignalCondition
+            # (module/indicator/operator/value/description/timeframe) — the
+            # evaluator resolves it by duck typing, same as entry conditions.
+            if self._trigger_evaluator._evaluate_condition(cond, float(timestamp)):
+                logger.info(
+                    "[%s] exit_condition met '%s' → closing position @ %.2f ts=%d",
+                    pos.strategy_name, cond.description, price, int(timestamp),
+                )
+                return ExitSignal(
+                    reason="exit_condition",
+                    exit_price=price,
+                    close_pct=100.0,
+                    details=cond.description,
+                )
+        return None
+
     def _check_exit_at_price(self, price: float, timestamp: float, conditions_only: bool = False) -> bool:
         """Check ExitManager and process close if signal fires.
 
@@ -902,6 +1020,12 @@ class YAMLSignalStrategy(Strategy):
             # orders); only condition exits (context_invalidation, max_hold) run here.
             price_levels_owned_externally=conditions_only,
         )
+        # B1: after ExitManager (SL/TP/trailing/context/max_hold) yields nothing,
+        # evaluate the strategy's declared YAML exit_conditions — the legacy engine
+        # does this (backend/signals/engine.py::_check_exit_conditions) and the
+        # Nautilus lane previously dropped it (parsed but never evaluated).
+        if exit_sig is None:
+            exit_sig = self._eval_exit_conditions(pos, price, timestamp)
         if exit_sig is None:
             return False
 

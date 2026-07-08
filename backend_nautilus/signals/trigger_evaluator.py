@@ -1,8 +1,9 @@
 """TriggerEvaluator — Evalúa la capa de triggers de baja latencia.
 
 Ported from backend/signals/trigger_evaluator.py:
-  - Dropped freshness import (FreshnessTracker, get_source_for_indicator).
-  - freshness_tracker always None (backtest — no live freshness tracking).
+  - freshness_tracker is None in backtest (no live freshness tracking); a real
+    FreshnessTracker in live enables the fail-safe per-condition staleness gate
+    (B2/M4) — see _evaluate_condition.
   - registry type: RegistryBridge (not IndicatorRegistry).
   - Import paths: backend. → backend_nautilus.
   - _backtest_mode=True by default; _backtest_mode_str="precise" by default.
@@ -17,6 +18,7 @@ import logging
 from typing import Dict, List, Optional, TYPE_CHECKING
 
 from backend_nautilus.signals.context_state import ContextState
+from backend_nautilus.signals.freshness import get_source_for_indicator
 from backend_nautilus.signals.models import (
     BacktestInvalidStrategyError,
     EvaluationResult,
@@ -39,6 +41,14 @@ _OPS = {
     "==": lambda a, b: a == b,
     "!=": lambda a, b: a != b,
 }
+
+# Ordering operators — applying these to a string operand does a lexicographic
+# ASCII compare ("UP" > "DOWN" → True) which silently corrupts a condition.
+_ORDERING_OPS = {">", "<", ">=", "<="}
+
+# One-time warning guard for ordering-on-string type mismatches (keyed by
+# (indicator, operator)) to avoid log spam in the hot evaluation path.
+_ORDERING_TYPE_WARNED: set[tuple[str, str]] = set()
 
 # Module-level set for one-time deprecation warnings (sweep_direction BUY→UP, SELL→DOWN).
 # Tracks which deprecated alias (key, legacy_value) has already been warned.
@@ -137,7 +147,11 @@ class TriggerEvaluator:
                 strategy.name, cond.description, result,
             )
 
-        all_required_met = bool(required_met) and all(required_met.values())
+        # A2: empty required_conditions is vacuously True (a legit N-of-M-only
+        # strategy gates on optional_conditions instead). A strategy with NEITHER
+        # required NOR optional conditions is rejected at load time (see
+        # strategy_validator), so this can never fire unconditionally.
+        all_required_met = all(required_met.values()) if required_met else True
 
         # ── 5. Evaluar optional_conditions (N of M logic) ───────────────
         optional_conds = strategy.optional_conditions
@@ -245,23 +259,41 @@ class TriggerEvaluator:
                     raise BacktestInvalidStrategyError(
                         f"La estrategia usa el módulo '{condition.module}' que no está activo "
                         f"en modo backtest '{mode_label}'. "
-                        f"Usá modo 'full' o quitá las condiciones de {condition.module}."
+                        f"Quitá las condiciones de {condition.module} o asegurate de que "
+                        f"el módulo esté activo en este backtest (p.ej. 'depth' requiere data de profundidad)."
                     )
                 raise BacktestInvalidStrategyError(
                     f"La estrategia usa el módulo '{condition.module}' que no está activo "
                     f"en este modo de backtest. "
-                    f"Usá modo 'full' o quitá las condiciones de {condition.module}."
+                    f"Quitá las condiciones de {condition.module} o asegurate de que "
+                    f"el módulo esté activo en este backtest (p.ej. 'depth' requiere data de profundidad)."
                 )
             return False
 
-        # NOTA (Nivel-2 staleness): a diferencia del motor legacy en retiro
-        # (backend/signals/trigger_evaluator.py:267-279), el carril Nautilus NO
-        # tiene chequeo de staleness por-condición para fuentes REST-polled no
-        # críticas (open_interest/top_traders/ob_depth). No es que se "saltee
-        # cuando freshness_tracker es None": simplemente NO existe en ningún modo
-        # (ni backtest ni live) — nunca se portó. Es deuda pendiente hasta que
-        # esas fuentes se cableen a `touch()` en live; portarlo hoy, sin ese
-        # wiring, dejaría esas condiciones en HOLD permanente en live.
+        # ── B2 (M4): per-condition REST staleness — FAIL-SAFE, live-only ──────
+        # Ported from backend/signals/trigger_evaluator.py:267-279. Backtest sets
+        # freshness_tracker=None → skipped entirely (backtest behavior UNCHANGED).
+        # In live, gate a condition to False only when its REST source (a) has an
+        # EXPLICITLY configured staleness threshold (never one falling back to the
+        # generic "default" bucket), (b) was touched at least once (a poller is
+        # actually wired) AND (c) is stale. A source with no configured threshold
+        # can never block — combined with the was_touched() guard this keeps OI/
+        # top-trader/ob-depth conditions alive before their pollers are wired.
+        if self._freshness_tracker is not None and now_ms is not None:
+            indicator_for_source = condition.indicator
+            if condition.timeframe:
+                indicator_for_source = f"{condition.indicator}_{condition.timeframe}"
+            source = get_source_for_indicator(indicator_for_source)
+            if (
+                self._freshness_tracker.has_threshold(source)
+                and self._freshness_tracker.was_touched(source)
+                and not self._freshness_tracker.is_fresh(source, now_ms)
+            ):
+                logger.debug(
+                    "Condición '%s' omitida — source '%s' stale (live).",
+                    condition.description, source,
+                )
+                return False
 
         # Separar dot-notation: "oi_divergence.signal" → base="oi_divergence", subfield="signal"
         base_name = condition.indicator
@@ -299,6 +331,23 @@ class TriggerEvaluator:
 
         op_func = _OPS.get(condition.operator)
         if op_func is None:
+            return False
+
+        # A4: guard ordering operators against string operands. Python would do
+        # a lexicographic ASCII compare (e.g. "UP" > "DOWN" → True) instead of
+        # raising — a silent wrong result. Equality (==/!=) on strings is
+        # intended and stays. bool is an int subclass → numeric, not blocked.
+        if condition.operator in _ORDERING_OPS and (
+            isinstance(value, str) or isinstance(cond_value, str)
+        ):
+            warn_key = (indicator_name, condition.operator)
+            if warn_key not in _ORDERING_TYPE_WARNED:
+                _ORDERING_TYPE_WARNED.add(warn_key)
+                logger.warning(
+                    "Condición '%s': operador de orden '%s' con operando string "
+                    "(value=%r, cond=%r) — se rechaza (evita compare lexicográfico). False.",
+                    condition.description, condition.operator, value, cond_value,
+                )
             return False
 
         try:

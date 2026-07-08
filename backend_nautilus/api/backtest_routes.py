@@ -357,8 +357,16 @@ def _read_log_tail(log_path: Path, max_bytes: int = _LOG_TAIL_BYTES) -> str:
 def _validate_yaml_content_static(yaml_content: str) -> dict:
     """Parse and structurally validate a YAML strategy string.
 
-    Uses backend.signals.strategy_validator.validate_strategy_dict — a
-    standalone function that requires NO IndicatorRegistry runtime.
+    Runs TWO layers so the API pre-flight agrees with runtime ``load_strategies``:
+      1. backend.signals.strategy_validator.validate_strategy_dict — the LEGACY
+         structural checks (name-safe regex, exit_config-or-exit_conditions
+         required, timeframe whitelist, …). Registry-free.
+      2. The CANONICAL Nautilus load-time validator
+         (backend_nautilus.signals.strategy_loader.parse_strategy_dict +
+         validate_and_normalize_strategy) — the SAME code the loader runs. This
+         is the fix for the drift where a YAML could pass /validate-yaml (legacy
+         only) and then raise StrategyValidationError at load (or vice-versa):
+         anything the loader rejects, the API now rejects too.
 
     Returns:
         {valid: bool, errors: list[str], warnings: list[str], strategy_name: str | None}
@@ -388,13 +396,37 @@ def _validate_yaml_content_static(yaml_content: str) -> dict:
 
     strategy_name = yaml_dict.get("name") if isinstance(yaml_dict.get("name"), str) else None
 
-    # 2. Structural validation (no registry needed)
+    # 2. Legacy structural validation (no registry needed)
     try:
         from backend.signals.strategy_validator import validate_strategy_dict
         struct_errors = validate_strategy_dict(yaml_dict)
         errors.extend(struct_errors)
     except ImportError as exc:
         warnings.append(f"Could not import structural validator: {exc}")
+
+    # 3. Canonical Nautilus load-time validation — the SAME path the runtime
+    #    loader uses. Guarantees the API rejects anything the loader would reject.
+    try:
+        from backend_nautilus.signals.strategy_loader import parse_strategy_dict
+        from backend_nautilus.signals.strategy_validator import (
+            StrategyValidationError,
+            validate_and_normalize_strategy,
+        )
+        try:
+            parsed = parse_strategy_dict(yaml_dict, source=strategy_name or "<inline>")
+            if parsed is not None:
+                validate_and_normalize_strategy(
+                    parsed, yaml_dict, source=strategy_name or "<inline>"
+                )
+        except StrategyValidationError as exc:
+            errors.append(str(exc))
+        except Exception as exc:  # noqa: BLE001
+            # Never let a malformed-shape YAML 500 the validate endpoint — any
+            # unexpected error from the canonical parse becomes a validation error
+            # so the caller gets {valid: False} instead of a server crash.
+            errors.append(f"validación canónica falló: {type(exc).__name__}: {exc}")
+    except ImportError as exc:
+        warnings.append(f"Could not import canonical validator: {exc}")
 
     return {
         "valid": len(errors) == 0,
