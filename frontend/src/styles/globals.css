@@ -163,6 +163,21 @@ body {
   animation: flashNew 0.6s ease-out forwards;
 }
 
+/*
+ * Toast entrance animation. Unlike flashNew (used by rows that live on an
+ * opaque panel and correctly END transparent), toasts FLOAT over other panels,
+ * so their animation must never touch background-color — only opacity/transform
+ * — otherwise the toast's opaque inline background gets overridden and the
+ * panel behind bleeds through.
+ */
+@keyframes toastEnter {
+  0% { opacity: 0; transform: translateX(8px); }
+  100% { opacity: 1; transform: translateX(0); }
+}
+.toast-enter {
+  animation: toastEnter 0.2s ease-out;
+}
+
 /* Blink animation for disconnected indicator */
 @keyframes blink {
   0%, 100% { opacity: 1; }

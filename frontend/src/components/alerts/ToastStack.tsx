@@ -10,8 +10,15 @@ import AlertToast from './AlertToast'
 export default function ToastStack() {
   const toasts = useAlertsStore((s) => s.toasts)
   const dismissToast = useAlertsStore((s) => s.dismissToast)
+  const menuOpen = useAlertsStore((s) => s.menuOpen)
 
   if (typeof document === 'undefined') return null
+
+  // Mientras el popover de config de alertas está abierto, pausamos la pila de
+  // toasts: ambos viven en la esquina superior derecha y se solaparían. Las
+  // alertas siguen registrándose en el store (tape/historial); sólo se oculta
+  // la capa visual efímera durante los segundos que dura la configuración.
+  if (menuOpen) return null
 
   return createPortal(
     <div

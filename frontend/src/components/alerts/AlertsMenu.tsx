@@ -15,6 +15,15 @@ export default function AlertsMenu() {
   const detectors = useAlertsStore((s) => s.detectors)
   const toggleMaster = useAlertsStore((s) => s.toggleMaster)
   const toggleChannel = useAlertsStore((s) => s.toggleChannel)
+  const setMenuOpen = useAlertsStore((s) => s.setMenuOpen)
+
+  // Espeja el estado del popover al store para que el ToastStack pause los
+  // toasts mientras el menú de config está abierto (evita el solape en la
+  // esquina superior derecha). Al desmontar, garantiza que quede en false.
+  useEffect(() => {
+    setMenuOpen(open)
+    return () => setMenuOpen(false)
+  }, [open, setMenuOpen])
 
   useEffect(() => {
     if (!open) return

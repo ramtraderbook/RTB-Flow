@@ -22,7 +22,7 @@ export default function AlertToast({ toast, onDismiss }: AlertToastProps) {
   return (
     <div
       role="status"
-      className="flex items-start gap-2 rounded font-mono flash-new"
+      className="flex items-start gap-2 rounded font-mono toast-enter"
       style={{
         width: 260,
         padding: '8px 10px',

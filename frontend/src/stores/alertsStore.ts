@@ -36,10 +36,13 @@ interface AlertsConfig {
 
 interface AlertsState extends AlertsConfig {
   toasts: Toast[]
+  /** True mientras el popover de config de AlertsMenu está abierto. */
+  menuOpen: boolean
 
   pushToast: (toast: Omit<Toast, 'id' | 'ts'>) => number
   dismissToast: (id: number) => void
   clearToasts: () => void
+  setMenuOpen: (open: boolean) => void
   toggleMaster: () => void
   toggleChannel: (detectorId: string, channel: keyof DetectorChannels) => void
   isChannelActive: (detectorId: string, channel: keyof DetectorChannels) => boolean
@@ -84,6 +87,7 @@ let _toastSeq = 0
 const useAlertsStore = create<AlertsState>()((set, get) => ({
   ...loadConfig(),
   toasts: [],
+  menuOpen: false,
 
   /** Agrega un toast a la cola; retorna su id para dismiss programático. */
   pushToast(toast) {
@@ -98,6 +102,10 @@ const useAlertsStore = create<AlertsState>()((set, get) => ({
 
   clearToasts() {
     set({ toasts: [] })
+  },
+
+  setMenuOpen(open) {
+    set({ menuOpen: open })
   },
 
   toggleMaster() {
