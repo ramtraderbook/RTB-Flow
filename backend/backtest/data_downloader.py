@@ -337,6 +337,105 @@ class DataDownloader:
         }
 
     # ------------------------------------------------------------------
+    # Top-Trader Long/Short Position Ratio History (net_*)
+    # ------------------------------------------------------------------
+
+    async def download_top_position_ratio(self, date_from: str, date_to: str) -> dict:
+        """Descarga historial de Top Trader Position Ratio (5m) para cada día del rango.
+
+        Cloned from `download_oi_history`. Same endpoint family
+        (`/futures/data/*`), same ~30-day retention window on Binance's side —
+        requesting days outside that window simply returns no rows for that
+        day (documented limitation, not a defect; same as OI history).
+
+        Returns:
+            {"days_downloaded": N, "days_skipped": M, "total_rows": K}
+        """
+        dates = self._date_range(date_from, date_to)
+        total_days = len(dates)
+        days_downloaded = 0
+        days_skipped = 0
+        total_rows = 0
+
+        save_dir = os.path.join(self.data_dir, self.symbol.lower(), "net_positions")
+        os.makedirs(save_dir, exist_ok=True)
+
+        async with httpx.AsyncClient(timeout=30.0) as client:
+            for idx, date in enumerate(dates, start=1):
+                date_str = date.strftime("%Y-%m-%d")
+                out_path = os.path.join(save_dir, f"{date_str}.parquet")
+
+                self.logger.info(
+                    "[Día %d/%d] %s — net_positions", idx, total_days, date_str
+                )
+
+                net_expected_cols = [
+                    "timestamp", "longAccount", "shortAccount", "longShortRatio",
+                ]
+                if self._validate_parquet(out_path, net_expected_cols):
+                    self.logger.info("  Existe (válido), saltando.")
+                    days_skipped += 1
+                    continue
+                elif os.path.exists(out_path):
+                    self.logger.warning(
+                        "  Archivo existe pero corrupto/inválido — redescarando %s", date_str
+                    )
+
+                start_ts, end_ts = DataDownloader._utc_day_bounds(date)
+
+                all_records: list[dict] = []
+                try:
+                    response = await client.get(
+                        f"{self.base_url}/futures/data/topLongShortPositionRatio",
+                        params={
+                            "symbol": self.symbol,
+                            "period": "5m",
+                            "startTime": start_ts,
+                            "endTime": end_ts,
+                            "limit": 500,
+                        },
+                    )
+                    response.raise_for_status()
+                    all_records = response.json()
+                except Exception as exc:
+                    self.logger.error(
+                        "  Error descargando net_positions %s: %s", date_str, exc
+                    )
+                    await asyncio.sleep(0.2)
+                    continue
+
+                if not all_records:
+                    self.logger.warning("  Sin datos net_positions para %s.", date_str)
+                    days_skipped += 1
+                    continue
+
+                df = pd.DataFrame(all_records)
+
+                # La API retorna: symbol, longAccount, shortAccount, longShortRatio, timestamp
+                keep = ["timestamp", "longAccount", "shortAccount", "longShortRatio"]
+                df = df[[c for c in keep if c in df.columns]]
+
+                df["timestamp"] = df["timestamp"].astype("int64")
+                for col in ("longAccount", "shortAccount", "longShortRatio"):
+                    df[col] = df[col].astype("float64")
+
+                df.sort_values("timestamp", inplace=True)
+                df.reset_index(drop=True, inplace=True)
+
+                self._write_parquet_atomic(df, out_path)
+                days_downloaded += 1
+                total_rows += len(df)
+                self.logger.info("  Guardado: %d filas → %s", len(df), out_path)
+
+                await asyncio.sleep(0.2)
+
+        return {
+            "days_downloaded": days_downloaded,
+            "days_skipped": days_skipped,
+            "total_rows": total_rows,
+        }
+
+    # ------------------------------------------------------------------
     # Estimación
     # ------------------------------------------------------------------
 

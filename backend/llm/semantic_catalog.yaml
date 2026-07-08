@@ -9941,15 +9941,83 @@ general:
     interpretation: >
       detected=True = evitar entrar. Alta volatilidad sistémica.
 
-  # NOTE: Net Positions (Top Trader L/S Ratio) and Funding entries were REMOVED from
-  # the catalog (Module 3.0 forensic audit). In the CANONICAL NAUTILUS engine their
-  # actors (NetPositionsActor, FundingActor) publish None: the seed_events()/
-  # seed_mark_events() injection seam is never called in the Nautilus backtest or
-  # live build paths, so all net_*/funding_* keys are silently dead there (condition
-  # -> None -> never fires). (The Legacy engine does feed them, but the Generator
-  # screens on Nautilus Cribado, so a generated strategy using them is dead.) Re-add
-  # only once the Nautilus feed is wired (funding via markPrice WS, net via
-  # topLongShort REST) WITH a sim-time as-of lookup (like OITracker) to avoid look-ahead.
+  # --- Net Positions (Top Trader L/S Ratio) — global ---
+  - name: "net_ls_ratio"
+    horizon: macro_context
+    family: positioning
+    role_hint: filter
+    data_type: float
+    semantic_description: >
+      Ratio Long/Short de posiciones de Top Traders de Binance. > 1 = más longs.
+    typical_thresholds:
+      bullish: "> 1.2"
+      bearish: "< 0.8"
+    interpretation: >
+      Mide sesgo del 'smart money'.
+  - name: "net_long_pct"
+    horizon: macro_context
+    family: positioning
+    role_hint: context
+    data_type: float
+    semantic_description: >
+      Porcentaje de dinero de Top Traders en posiciones long.
+  - name: "net_short_pct"
+    horizon: macro_context
+    family: positioning
+    role_hint: context
+    data_type: float
+    semantic_description: >
+      Porcentaje de dinero de Top Traders en posiciones short.
+  - name: "net_trend_1h"
+    horizon: intraday_long
+    family: positioning
+    role_hint: filter
+    data_type: str
+    semantic_description: >
+      Tendencia del ratio L/S de Top Traders en 1h: rising | falling | flat.
+    interpretation: >
+      rising = smart money aumentando longs.
+  - name: "net_trend_4h"
+    horizon: macro_context
+    family: positioning
+    role_hint: filter
+    data_type: str
+    semantic_description: >
+      Tendencia del ratio L/S de Top Traders en 4h: rising | falling | flat.
+    interpretation: >
+      rising = smart money aumentando longs.
+  - name: "net_percentile_7d"
+    horizon: macro_context
+    family: positioning
+    role_hint: filter
+    data_type: float
+    semantic_description: >
+      Percentil del ratio L/S de Top Traders en los últimos 7 días (0-100).
+    typical_thresholds:
+      extreme_long: ">= 90"
+      extreme_short: "<= 10"
+  - name: "net_divergence"
+    horizon: macro_context
+    family: positioning
+    role_hint: either
+    data_type: dict
+    semantic_description: >
+      Divergencia del ratio L/S vs precio en ventana 4H: BULLISH_DIVERGENCE | BEARISH_DIVERGENCE | TREND_CONFIRM | NEUTRAL.
+    interpretation: >
+      BULLISH_DIVERGENCE = smart money comprando mientras precio cae. Señal alcista.
+
+  # NOTE: Funding entries stay REMOVED from the catalog (Module 3.0 forensic
+  # audit). In the CANONICAL NAUTILUS engine FundingActor still publishes
+  # None: the seed_mark_events() injection seam is never called in the
+  # Nautilus backtest or live build paths, so all funding_*/next_funding_*
+  # keys are silently dead there (condition -> None -> never fires). (The
+  # Legacy engine does feed them, but the Generator screens on Nautilus
+  # Cribado, so a generated strategy using them is dead.) Re-add only once
+  # the Nautilus funding feed is wired (via markPrice WS) WITH a sim-time
+  # as-of lookup (like OITracker/NetPositionsActor) to avoid look-ahead.
+  # Net Positions (net_*) was un-gated in net-positions-backtest-feed:
+  # NetPositionsActor now feeds from recorded topLongShortPositionRatio
+  # Parquet via a sim-time as-of cursor (see NetPositionsActor docstring).
 
   # --- BarStats — por TF (deprecated, solo para MarketModeClassifier) ---
   - name: "bar_stats_5m_current"

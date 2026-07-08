@@ -1,37 +1,56 @@
 """NetPositionsActor — NautilusTrader Actor for NetPositionsCalculator.
 
 Thin glue between NautilusTrader and NetPositionsCalculator. Follows the
-actor-seam pattern established by FundingActor and LiquidationActor.
+liq-backtest-seeding actor-seam pattern (`LiquidationActor`,
+`backend_nautilus/indicators/orderflow/liquidations_actor.py`): recorded
+top-trader position-ratio rows are LOADED once, passively, in `__init__`
+(LOAD is not FEED), then drained incrementally into the calculator via a
+monotonic sim-time cursor (`_drain_up_to()`) called at the top of
+`on_trade_tick` — no bulk-seed lookahead.
+
+`NetPositionsCalculator.feed()` is a streaming append-to-deque calculator
+(builds `_history_short`/`_history_week` rolling history per row) —
+structurally identical to `LiquidationCalculator.add_liquidation()`. This is
+why the actor mirrors `LiquidationActor`'s cursor pattern rather than
+`OITrackerActor`/`OILookup`'s point-value lookup pattern (OI does not build
+rolling history the same way).
+
+Price injection (documented approximation): the topLongShortPositionRatio
+endpoint has NO price field, but `NetPositionsCalculator.feed()` needs one
+for `net_divergence`. This actor tracks `self._current_price` at the top of
+`on_trade_tick` (current sim-tick price) and injects it into each drained
+event before `feed()`. This mirrors the OI precedent
+(`oi_tracker_actor.py:244` `update_price`, `:290`/`:335` price snapshot at
+publish time) — using the current sim-tick price is a no-lookahead
+approximation, matching how live polling attaches "now" price to a "now"
+ratio sample.
 
 Data contract:
-  - When no net position REST data is available (default backtest, no history),
-    all net_* keys publish None via get_none_snapshot().
-  - When seeded events are loaded via seed_events(), the calculator
-    produces computed indicator values published to the registry.
+  - When no net-position Parquet is available for the backtest range (no
+    `data/{symbol}/net_positions/*.parquet`), all net_* keys publish None
+    via get_none_snapshot().
+  - When recorded topLongShortPositionRatio rows exist, they are drained
+    in timestamp order via `_drain_up_to(sim_ts_ms)`, exactly once per row,
+    never re-processed, never skipped, never bulk-fed at t=0.
 
 Sim-time compliance:
-  - All timestamps come from event timestamps (sim-time in backtest,
-    wall-clock in live injection at the actor boundary).
-  - Zero wall-clock calls in actor logic.
+  - All timestamps come from tick.ts_event / bar.ts_event (sim-time in
+    backtest, wall-clock in live).
+  - Zero wall-clock calls in actor logic (no direct time/datetime module
+    access for anything that affects published values).
 
 Publish cadence:
-  - Net positions change slowly (REST polling every 5 min). The actor publishes
-    on bar close (1h cadence) for efficient YAML re-evaluation.
-  - Tick-driven throttled publish at 500ms sim-time for consistency.
+  - get_all_indicators() called from on_trade_tick (throttled at 500ms
+    sim-time).
+  - Defensive publish also on 1h bar close.
 
 Subscriptions:
-  - TradeTick: for throttled snapshot publication
+  - TradeTick: for throttled get_all_indicators
   - BarType 1h: for period-based publication
 
 Published keys (8 flat):
   net_ls_ratio, net_long_pct, net_short_pct, net_trend_1h, net_trend_4h,
   net_percentile_7d, net_divergence, timestamp
-
-Open question (from design):
-  - Exact recorded directory conventions for net-position history not yet confirmed.
-    Until confirmed, the actor operates in absent-data mode (all keys None).
-    seed_events() provides the injection seam for future file-based or
-    live feed adapters.
 """
 from __future__ import annotations
 
@@ -44,6 +63,7 @@ from nautilus_trader.model.data import Bar, BarSpecification, BarType, TradeTick
 from nautilus_trader.model.enums import BarAggregation, PriceType
 from nautilus_trader.model.identifiers import InstrumentId
 
+from backend_nautilus.backtest.data_loader import DataLoader
 from backend_nautilus.indicators.general.net_positions import NetPositionsCalculator
 from backend_nautilus.registry.adapter import RegistryAdapter
 
@@ -88,24 +108,31 @@ class NetPositionsActor(Actor):
     seeding from klines. Tick-driven publish with 500ms sim-time throttle.
 
     Absent-data contract:
-      - When no net position events are loaded (no REST history, no
-        seed_events call), the actor publishes None for all 8 net_* keys.
-      - After seed_events() is called with topLongShortPositionRatio data,
-        the calculator produces computed indicator values.
+      - When no recorded net-position Parquet exists for the symbol, the
+        actor publishes None for all 8 net_* keys.
+      - When recorded rows exist, they are loaded passively in __init__ and
+        drained incrementally by sim-time via `_drain_up_to()` — called from
+        `on_trade_tick` before every publish. `seed_events()` remains for
+        unit tests / live injection only; it is NOT the production backtest
+        feed path (see `_drain_up_to`, `inject_net_live`).
 
-    Open: net-position history directory convention not confirmed. The actor
-    defaults to absent-data mode (all keys None). seed_events() is
-    the injection seam for file-based/live adapters when confirmed.
+    Sim-time compliance:
+      - All timestamps from tick.ts_event (sim-time in backtest).
+      - No wall-clock calls in actor logic.
     """
 
     def __init__(
         self,
         registry: RegistryAdapter,
         data_dir: str | Path = "C:/Users/ramir/Desktop/RTB-Flow-v1.0/data",
+        symbol: str = "btcusdt",
+        replay_start_ms: int | None = None,
     ) -> None:
         super().__init__()
         self._registry = registry
         self._data_dir = Path(data_dir)
+        self._symbol = symbol
+        self._replay_start_ms = replay_start_ms
 
         self._calc = NetPositionsCalculator()
         self._has_data: bool = False
@@ -114,6 +141,66 @@ class NetPositionsActor(Actor):
 
         # Throttle state — last sim-time ms when we published to registry
         self._last_publish_ts_ms: int = -_NET_PUBLISH_THROTTLE_MS
+
+        # Current sim-tick price — the endpoint has no price field, so the
+        # calculator's divergence calc is fed the current sim-tick price at
+        # drain time (approximation, documented in module docstring above).
+        self._current_price: float = 0.0
+
+        # ------------------------------------------------------------
+        # Passive load — LOAD is not FEED (mirrors LiquidationActor,
+        # liquidations_actor.py). Reads the full recorded net-position set
+        # into a globally-sorted list ONCE, here in __init__, so this works
+        # in BOTH build paths regardless of whether on_start() runs (the
+        # manual build_registry_and_actors path never calls on_start).
+        # Nothing is fed into the calculator here — self._events is a
+        # passive queue; `_drain_up_to()` (called from on_trade_tick) is the
+        # only path that ever reaches `self._calc.feed()` in production.
+        # ------------------------------------------------------------
+        self._events: list[dict[str, Any]] = []
+        self._next_idx: int = 0
+        self._load_recorded_events()
+
+    def _load_recorded_events(self) -> None:
+        """Load the recorded topLongShortPositionRatio set once, passively.
+
+        Globs `data/{symbol}/net_positions/*.parquet`, takes the min/max
+        available date, and loads the globally-sorted event list via
+        `DataLoader.load_net_positions()` (same sort/concat path used by the
+        rest of the backtest data layer). If no parquet files exist,
+        `self._events` stays empty and all net_* keys publish None
+        (unchanged absent-data contract). Loading does NOT feed the
+        calculator — see `_drain_up_to()`.
+
+        Pre-replay-window filtering (no-lookahead, mirrors the liq_
+        CRITICAL fix): recorded net-position Parquet covers the FULL
+        available history, not just the backtest window. Without filtering,
+        `_drain_up_to()` would dump the entire pre-window backlog into the
+        calculator's rolling deques at the first tick — a false-warm state
+        that live never sees (live starts cold, with empty history at
+        session start). Dropping rows with `timestamp < replay_start_ms`
+        makes backtest match live's cold start. A row with
+        `timestamp == replay_start_ms` is kept (inclusive boundary). When
+        `replay_start_ms` is None (fixture-gen path only), keep all events
+        (current behavior).
+        """
+        net_dir = self._data_dir / self._symbol.lower() / "net_positions"
+        if not net_dir.is_dir():
+            return
+
+        dates = sorted(p.stem for p in net_dir.glob("*.parquet"))
+        if not dates:
+            return
+
+        loader = DataLoader(str(self._data_dir))
+        df = loader.load_net_positions(dates[0], dates[-1], self._symbol)
+        if df is None or df.empty:
+            return
+
+        events = df.to_dict("records")
+        if self._replay_start_ms is not None:
+            events = [ev for ev in events if ev["timestamp"] >= self._replay_start_ms]
+        self._events = events
 
     # ------------------------------------------------------------------
     # Lifecycle
@@ -137,7 +224,12 @@ class NetPositionsActor(Actor):
     # ------------------------------------------------------------------
 
     def seed_events(self, events: list[dict[str, Any]]) -> None:
-        """Seed net position events into the calculator.
+        """Bulk-seed net-position events — UNIT TESTS ONLY, NOT the production feed path.
+
+        This bypasses the sim-time cursor and feeds every event immediately,
+        which is a lookahead violation if used during a real backtest replay
+        (see `_drain_up_to()` for the actual as-of production feed). Kept for
+        test convenience and standalone-parity assertions only.
 
         Args:
             events: List of topLongShortPositionRatio dicts with keys:
@@ -163,11 +255,18 @@ class NetPositionsActor(Actor):
     # ------------------------------------------------------------------
 
     def on_trade_tick(self, tick: TradeTick) -> None:
-        # Sim-time injection
+        # Sim-time injection — the ONLY time source used here (no wall-clock).
         sim_ts_ms = tick.ts_event // 1_000_000
+        self._current_price = float(tick.price)
+
+        # Drain every recorded event whose timestamp has been reached BEFORE
+        # any throttle/publish decision — this is the as-of, no-lookahead
+        # feed. Must run every tick regardless of throttle state so events
+        # aren't delayed past their sim-time.
+        self._drain_up_to(sim_ts_ms)
 
         if not self._has_data:
-            # No net position data — None values already published, nothing to update
+            # No net-position data — None values already published, nothing to update
             return
 
         # Throttled publish at 500ms sim-time
@@ -176,6 +275,32 @@ class NetPositionsActor(Actor):
             indicators = self._calc.get_all_indicators()
             for key, val in indicators.items():
                 self._registry.set(key, val)
+
+    def _drain_up_to(self, sim_ts_ms: int) -> None:
+        """Feed the calculator every loaded event whose timestamp has been reached.
+
+        Monotonic cursor (`self._next_idx`) over the globally-sorted,
+        passively-loaded `self._events` list. Never re-scans from 0, never
+        re-processes an already-drained event, never skips an event whose
+        timestamp has been reached. This is the ONLY path that feeds
+        recorded (non-live-injected) events into the calculator during a
+        backtest — no bulk seed at t=0 (see module/class docstrings).
+
+        PRICE-INJECTION: the endpoint has no price field, so each drained
+        event is enriched with `price=self._current_price` (the current
+        sim-tick price at drain time) before being fed to the calculator.
+        This is a documented approximation, not a lookahead — the price is
+        always the price known as-of the current sim-time.
+        """
+        while (
+            self._next_idx < len(self._events)
+            and self._events[self._next_idx]["timestamp"] <= sim_ts_ms
+        ):
+            ev = dict(self._events[self._next_idx])
+            ev["price"] = self._current_price
+            self._calc.feed(ev)
+            self._has_data = True
+            self._next_idx += 1
 
     # ------------------------------------------------------------------
     # Bar handler — publish on 1h bar close
@@ -186,14 +311,44 @@ class NetPositionsActor(Actor):
         if tf is None:
             return
 
+        # Defensive drain — belt-and-suspenders so a row landing exactly on
+        # a bar boundary is not stalled between ticks. No-op if
+        # on_trade_tick already drained up to this sim-time (the common
+        # case).
+        sim_ts_ms = bar.ts_event // 1_000_000
+        self._drain_up_to(sim_ts_ms)
+
         if not self._has_data:
             return
 
-        sim_ts_ms = bar.ts_event // 1_000_000
         indicators = self._calc.get_all_indicators()
         for key, val in indicators.items():
             self._registry.set(key, val)
         self._last_publish_ts_ms = sim_ts_ms
+
+    # ------------------------------------------------------------------
+    # Live net-position injection (REST polling — live trading path)
+    # ------------------------------------------------------------------
+
+    def inject_net_live(self, ev: dict[str, Any]) -> None:
+        """Inject a single topLongShortPositionRatio event in live mode.
+
+        Called externally from a live REST-polling task. No lookahead risk
+        by construction — live events only ever arrive at or after
+        wall-clock "now", mirroring `inject_liquidation_live`
+        (liquidations_actor.py:308) and `inject_oi_live`
+        (oi_tracker_actor.py:312).
+
+        Args:
+            ev: topLongShortPositionRatio dict with keys: timestamp (ms),
+                longAccount, shortAccount, longShortRatio, price.
+        """
+        self._calc.feed(ev)
+        self._has_data = True
+
+        indicators = self._calc.get_all_indicators()
+        for key, val in indicators.items():
+            self._registry.set(key, val)
 
     # ------------------------------------------------------------------
     # Public API for external callers (tests, engine runner)

@@ -74,6 +74,8 @@ La familia completa `liq_*` del módulo OrderFlow ya está portado a Nautilus me
 
 > **Nota post-`liq-backtest-seeding` — rebuild del cache Cribado:** el feed forceOrder ahora está wired (cursor sim-time as-of, `LiquidationActor._drain_up_to()`). Cualquier cache de Cribado (`build_cache_nautilus.py`) construido ANTES de este cambio quedó con `liq_*` siempre `None` — el `code_hash` del cache detecta el drift y se invalida automáticamente (`cache.py:272`), forzando un rebuild antes de confiar en señales `liq_*` desde cache. El `actor_plan_hash` NO cambia — `LiquidationActor` ya estaba en `FULL_ACTOR_ORDER`, no es un actor nuevo.
 
+> **Nota post-`net-positions-backtest-feed` — rebuild del cache Cribado:** el feed topLongShortPositionRatio ahora está wired (mismo patrón: cursor sim-time as-of, `NetPositionsActor._drain_up_to()`). Cualquier cache de Cribado construido ANTES de este cambio quedó con `net_*` siempre `None` — el `code_hash` del cache detecta el drift (el actor pasó a leer parquet + drenar por cursor) y se invalida automáticamente, forzando un rebuild antes de confiar en señales `net_*` desde cache. El `actor_plan_hash` NO cambia — `NetPositionsActor` ya estaba en `FULL_ACTOR_ORDER`, no es un actor nuevo. **Retención del endpoint:** `/futures/data/topLongShortPositionRatio` tiene la misma ventana de ~30 días de Binance que `openInterestHist` — historial más viejo es irrecuperable (mismo caveat que el OI histórico, ver `CLAUDE.md` sección "Estado del Proyecto"). Backtests fuera de esa ventana reciente publican `net_*` en `None`, no fabrican datos.
+
 ### Importante — semántica antes de usar
 
 Estos no son indicadores "simples" (como VWAP). Son **señales derivadas**: percentiles, regimes, dominancias, scores. Tres consecuencias prácticas:
@@ -375,7 +377,7 @@ Eso es la **prueba de que el sistema dejó de mentirte**. No vas a tener "0 trad
 | `vpoc_{tf}`, `vah_{tf}`, `val_{tf}`, `naked_vpoc*` | VolumeProfileActor | ✅ ported | float | None (warmup) | Volume Profile levels |
 | `price_high_*`, `price_low_*`, `price_range_*`, `price_daily_*`, `price_weekly_*` | PriceLevelsActor | ✅ ported | float | None (warmup) | Price level extremes |
 | `funding_*` | FundingActor | ✅ ported (PR2) | float / str | None (no mark data) | Funding rate indicators |
-| `net_ls_ratio`, `net_*` | NetPositionsActor | ✅ ported (PR3) | float / dict | None (no REST history) | Net long/short ratios; 8-key parity with legacy |
+| `net_ls_ratio`, `net_*` | NetPositionsActor | ✅ ported (PR3) + feed wired (`net-positions-backtest-feed`) | float / dict | None (no recorded topLongShortPositionRatio parquet) | Net long/short ratios; 8-key parity with legacy. Feed wired via cursor sim-time as-of (`_drain_up_to()`, drained on every `on_trade_tick` before publish, no lookahead) — usable in the generator. Retention: same ~30-day Binance endpoint window as OI history (see note below). |
 
 ### Módulo 3.1 — Order Flow
 

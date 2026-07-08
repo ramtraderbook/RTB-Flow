@@ -107,7 +107,8 @@ def test_reclassified_indicators_have_expected_role(catalog: dict) -> None:
     errors: list[str] = []
 
     # Grupo 1 + 2: esperamos 'either'. (net_divergence — Grupo 3 — fue removido del
-    # catálogo en el audit del Módulo 3.0: su actor publica None en todos lados.)
+    # catálogo en el audit del Módulo 3.0 y luego re-agregado en
+    # net-positions-backtest-feed una vez wireado el feed sim-time as-of.)
     for name in PRICE_TAP_INDICATORS + CVD_DIVERGENCE_INDICATORS:
         entry = entries.get(name)
         if entry is None:

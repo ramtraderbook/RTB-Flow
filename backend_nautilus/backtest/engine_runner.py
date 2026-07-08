@@ -994,10 +994,14 @@ def build_registry_and_actors(
     if verbose:
         print("[RUNNER] Wiring NetPositionsActor...", flush=True)
     net_positions_actor = reg(NetPositionsActor(
-        registry=registry, data_dir=data_dir,
+        registry=registry, data_dir=data_dir, replay_start_ms=replay_start_ms,
     ))
-    # No seeding needed — default absent-data contract publishes None for all keys.
-    # When net position REST history is available, seed_events() is called externally.
+    # Passive-load + as-of cursor contract (see NetPositionsActor module/class
+    # docstrings): recorded topLongShortPositionRatio rows are loaded once in
+    # __init__, filtered to timestamp >= replay_start_ms (drops pre-window
+    # backlog so backtest cold-starts like live), then drained incrementally
+    # by sim-time via `_drain_up_to()` from `on_trade_tick`/`on_bar`. No bulk
+    # seed here — `seed_events()` is test/live-inject only.
 
     # ── 11. CVDActor ───────────────────────────────────────────────────────────
     if verbose:
@@ -1464,7 +1468,7 @@ def build_raw_actors_and_strategy(
         ("VwapMultiperiodActor", VwapMultiperiodActor(registry=registry, data_dir=data_dir, replay_start_ms=replay_start_ms)),
         ("PriceLevelsActor", PriceLevelsActor(registry=registry, data_dir=data_dir, replay_start_ms=replay_start_ms)),
         ("FundingActor", FundingActor(registry=registry, data_dir=data_dir)),
-        ("NetPositionsActor", NetPositionsActor(registry=registry, data_dir=data_dir)),
+        ("NetPositionsActor", NetPositionsActor(registry=registry, data_dir=data_dir, replay_start_ms=replay_start_ms)),
         ("CVDActor", CVDActor(registry=registry, data_dir=data_dir, strict_warmup=False)),
         ("DeltaActor", DeltaActor(registry=registry, data_dir=data_dir, strict_warmup=False)),
         ("ChangepointActor", ChangepointActor(registry=registry, strict_warmup=False)),

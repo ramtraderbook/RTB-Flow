@@ -231,6 +231,20 @@ class DataLoader:
             date_from, date_to, symbol, "liquidations", "timestamp"
         )
 
+    def load_net_positions(
+        self, date_from: str, date_to: str, symbol: str = "btcusdt"
+    ) -> pd.DataFrame:
+        """Carga top-trader position-ratio histórico, ordenado por timestamp.
+
+        Returns:
+            DataFrame con columnas: timestamp (int64 ms), longAccount (float64),
+            shortAccount (float64), longShortRatio (float64). DataFrame vacío
+            si no hay datos.
+        """
+        return self._load_range(
+            date_from, date_to, symbol, "net_positions", "timestamp"
+        )
+
     def iter_liquidations_by_day(
         self, date_from: str, date_to: str, symbol: str = "btcusdt"
     ):

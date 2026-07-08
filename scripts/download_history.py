@@ -136,22 +136,30 @@ async def _run_download(args: argparse.Namespace) -> None:
     results: dict = {}
 
     if args.mode == "fast":
-        print("[1/2] Descargando klines 1m...")
+        print("[1/3] Descargando klines 1m...")
         klines_result = await downloader.download_klines_1m(args.date_from, args.date_to)
         results["klines_1m"] = klines_result
 
-        print("\n[2/2] Descargando OI History...")
+        print("\n[2/3] Descargando OI History...")
         oi_result = await downloader.download_oi_history(args.date_from, args.date_to)
         results["oi_history"] = oi_result
 
+        print("\n[3/3] Descargando Net Positions (Top Trader Ratio) History...")
+        net_result = await downloader.download_top_position_ratio(args.date_from, args.date_to)
+        results["net_positions"] = net_result
+
     elif args.mode == "precise":
-        print("[1/2] Descargando aggTrades (tick-by-tick)...")
+        print("[1/3] Descargando aggTrades (tick-by-tick)...")
         trades_result = await downloader.download_agg_trades(args.date_from, args.date_to)
         results["aggTrades"] = trades_result
 
-        print("\n[2/2] Descargando OI History...")
+        print("\n[2/3] Descargando OI History...")
         oi_result = await downloader.download_oi_history(args.date_from, args.date_to)
         results["oi_history"] = oi_result
+
+        print("\n[3/3] Descargando Net Positions (Top Trader Ratio) History...")
+        net_result = await downloader.download_top_position_ratio(args.date_from, args.date_to)
+        results["net_positions"] = net_result
 
     _print_summary(args.mode, results)
 
