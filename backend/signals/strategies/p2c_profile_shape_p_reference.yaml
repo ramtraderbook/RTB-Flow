@@ -1,0 +1,59 @@
+name: "p2c_profile_shape_p_reference"
+version: "1.0"
+description: >
+  REFERENCE (not active): demonstrates a condition on the new p2c
+  profile-shape-regime indicator profile_shape_4h. True when the 4h Volume
+  Profile VPOC sits in the upper third of its price range (P_SHAPE — bulge
+  at the top, short-covering rally, canonical market-profile convention).
+  Documentation/catalog purposes only — not tuned, not backtested for edge.
+direction: "LONG"
+enabled: false
+primary_timeframe: "1h"
+cooldown_seconds: 900
+max_daily_trades: 4
+
+allowed_market_modes:
+  - TRENDING_BULLISH
+  - TRANSITION
+
+required_conditions:
+  # Estructura del Volume Profile 4h: VPOC en el tercio superior del rango
+  # de precio (P_SHAPE) — solo contexto, no tesis direccional standalone.
+  - module: "general"
+    indicator: "profile_shape_4h"
+    operator: "=="
+    value: "P_SHAPE"
+    description: "profile_shape_p_4h"
+
+optional_conditions:
+  min_required: 0
+  conditions: []
+
+exit_conditions: []
+
+stop_loss:
+  type: "fixed_pct"
+  value: 0.8
+
+take_profit:
+  type: "rr_ratio"
+  value: 2.0
+
+position_size:
+  sizing_mode: "fixed_usd"
+  fixed_usd_amount: 333.33
+
+exit_config:
+  trailing:
+    enabled: false
+  tp1_close_pct: 100
+  context_invalidation: true
+  max_hold_seconds: 10800
+  exit_on_exhaustion: false
+
+tags:
+  - reference
+  - volume-profile
+  - profile-shape
+  - p2c
+  - not-active

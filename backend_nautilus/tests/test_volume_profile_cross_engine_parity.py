@@ -48,6 +48,12 @@ _CORE_KEYS = [
 ] + [
     f"lvn_nearest_{tf}"
     for tf in ("4h", "1D")
+] + [
+    f"profile_shape_{tf}"
+    for tf in ("4h", "1D")
+] + [
+    f"profile_bias_{tf}"
+    for tf in ("4h", "1D")
 ]
 
 

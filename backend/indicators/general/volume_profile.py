@@ -30,6 +30,18 @@ VALUE_AREA_PCT = 0.70    # 70% del volumen para VAH/VAL
 HVN_MIN_VPOC_FRACTION = 0.30
 LVN_MAX_VPOC_FRACTION = 0.20
 
+# Profile shape thresholds: vpoc_position = (vpoc_price - min_price) /
+# (max_price - min_price) in [0,1], price-range-normalized (not
+# index-normalized) so gaps in the histogram don't distort the region test.
+# Symmetric +-0.15 around the midpoint -> lower/middle/upper thirds.
+# Heuristic, tunable defaults (p2c).
+PROFILE_SHAPE_UPPER_THRESHOLD = 0.65
+PROFILE_SHAPE_LOWER_THRESHOLD = 0.35
+# Minimum bin separation (in profile bucket indices) between two HVN peaks to
+# qualify as a genuine DOUBLE_DISTRIBUTION (not adjacent noise). ~$30 at the
+# $10 tick size.
+PROFILE_SHAPE_MIN_PEAK_SEPARATION = 3
+
 # Timeframes: (period_seconds, source, tap_cooldown_seconds)
 # source: "trade" = trades en vivo, "kline_1h" = klines 1h, "kline_1d" = klines 1d
 TIMEFRAMES_VP: dict[str, tuple[int, Literal["trade", "kline_1h", "kline_1d"], int]] = {
@@ -146,6 +158,88 @@ def _find_nearest_nodes(
     hvn = min(hvn_candidates, key=lambda p: abs(price - p)) if hvn_candidates else None
     lvn = min(lvn_candidates, key=lambda p: abs(price - p)) if lvn_candidates else None
     return hvn, lvn
+
+
+def _classify_shape(
+    profile: dict, vpoc_price: float | None
+) -> tuple[str | None, str | None]:
+    """Clasifica la FORMA del histograma de Volume Profile y deriva un bias.
+
+    Pure function sobre el perfil `$10`-bucketizado ya calculado (no consulta
+    trades, klines ni otro estado de indicador). Sin lecturas de wall-clock —
+    determinístico.
+
+    Algoritmo (ver design.md "Classifier Algorithm"):
+    1. Guards de warmup/degenerado -> (None, None): <3 bins poblados,
+       `vpoc_price` falsy, volumen del VPOC <= 0, perfil plano
+       (`min(vols) == max(vols)`), o rango de precio cero
+       (`max_price == min_price`).
+    2. DOUBLE_DISTRIBUTION (override, se chequea PRIMERO): reusa el scan de
+       extremos locales estrictos de `_find_nearest_nodes` (HVN/LVN) para
+       encontrar >=2 picos HVN separados por >= `PROFILE_SHAPE_MIN_PEAK_SEPARATION`
+       bins, con un valle LVN entre ellos -> `("DOUBLE_DISTRIBUTION", "NEUTRAL")`.
+    3. Si no hay bimodalidad: `vpoc_position = (vpoc_price - min_price) /
+       (max_price - min_price)` en `[0,1]` (normalizado por rango de precio,
+       no por índice — así los gaps del histograma no distorsionan el test):
+       - `>= PROFILE_SHAPE_UPPER_THRESHOLD` -> `("P_SHAPE", "LONG")`
+         (bulge arriba — letra "P" — short-covering rally).
+       - `<= PROFILE_SHAPE_LOWER_THRESHOLD` -> `("B_SHAPE", "SHORT")`
+         (bulge abajo — letra "b" — long-liquidation).
+       - de lo contrario -> `("D_SHAPE", "NEUTRAL")` (balanceado, centrado).
+
+    Returns:
+        `(shape, bias)` donde `shape` ∈ {P_SHAPE, B_SHAPE, D_SHAPE,
+        DOUBLE_DISTRIBUTION} y `bias` ∈ {LONG, SHORT, NEUTRAL}, o
+        `(None, None)` en warmup/degenerado. Nunca un shape/bias default.
+    """
+    if not vpoc_price:
+        return None, None
+    sorted_levels = sorted(profile.items())
+    n = len(sorted_levels)
+    if n < 3:
+        return None, None
+
+    vols = [v["vol"] for _, v in sorted_levels]
+    vpoc_vol = max(vols)
+    if vpoc_vol <= 0 or min(vols) == max(vols):
+        return None, None
+
+    prices = [p for p, _ in sorted_levels]
+    min_price, max_price = prices[0], prices[-1]
+    if max_price == min_price:
+        return None, None
+
+    # 1. DOUBLE_DISTRIBUTION (override): >=2 picos HVN (extremo local
+    # estricto, vol >= HVN_MIN_VPOC_FRACTION*vpoc_vol) separados por
+    # >= PROFILE_SHAPE_MIN_PEAK_SEPARATION índices de bin, con un valle LVN
+    # (vol <= LVN_MAX_VPOC_FRACTION*vpoc_vol) en algún índice entre ellos.
+    hvn_indices: list[int] = []
+    lvn_indices: list[int] = []
+    for i in range(1, n - 1):
+        vol_i = vols[i]
+        prev_vol = vols[i - 1]
+        next_vol = vols[i + 1]
+        if vol_i > prev_vol and vol_i > next_vol and vol_i >= HVN_MIN_VPOC_FRACTION * vpoc_vol:
+            hvn_indices.append(i)
+        if vol_i < prev_vol and vol_i < next_vol and vol_i <= LVN_MAX_VPOC_FRACTION * vpoc_vol:
+            lvn_indices.append(i)
+
+    if len(hvn_indices) >= 2:
+        for a in range(len(hvn_indices)):
+            for b in range(a + 1, len(hvn_indices)):
+                lo, hi = hvn_indices[a], hvn_indices[b]
+                if hi - lo < PROFILE_SHAPE_MIN_PEAK_SEPARATION:
+                    continue
+                if any(lo < lvn_i < hi for lvn_i in lvn_indices):
+                    return "DOUBLE_DISTRIBUTION", "NEUTRAL"
+
+    # 2. Posición del VPOC normalizada por rango de precio.
+    vpoc_position = (vpoc_price - min_price) / (max_price - min_price)
+    if vpoc_position >= PROFILE_SHAPE_UPPER_THRESHOLD:
+        return "P_SHAPE", "LONG"
+    if vpoc_position <= PROFILE_SHAPE_LOWER_THRESHOLD:
+        return "B_SHAPE", "SHORT"
+    return "D_SHAPE", "NEUTRAL"
 
 
 # ─── _TapTracker ──────────────────────────────────────────────────────────────
@@ -940,6 +1034,11 @@ class VolumeProfileCalculator:
 
                 # Value area state
                 result[f"value_area_state_{tf}"] = self._value_area_state(price, vp["vah"], vp["val"])
+
+                # Profile shape + bias (p2c) — trade-TF-only, screening-tier.
+                shape, bias = _classify_shape(calc._profile, vp["vpoc"])
+                result[f"profile_shape_{tf}"] = shape
+                result[f"profile_bias_{tf}"] = bias
 
                 # Tap indicators
                 result[f"vpoc_{tf}_tap"] = self._tap.is_active(f"vpoc_{tf}", now_s)

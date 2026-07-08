@@ -9217,6 +9217,82 @@ general:
       Estado del precio respecto a la Value Area del período 1W: ABOVE_VA | BELOW_VA | INSIDE_VA.
     interpretation: >
       ABOVE_VA = precio por encima del VAH (fuera del área de valor, hacia extensión alcista). BELOW_VA = precio por debajo del VAL (extensión bajista). INSIDE_VA = precio dentro del área de valor (equilibrio, 70% del volumen negociado). Estado intrabar por trade, no bar-stable — puede flickear al cruzar VAH/VAL, a diferencia de indicadores de cierre de barra.
+
+  # --- VolumeProfile — Profile Shape Regime (p2c, screening-tier, structural context) ---
+  - name: "profile_shape_4h"
+    horizon: macro_context
+    family: volume_profile
+    role_hint: context
+    data_type: str
+    semantic_description: >
+      Forma del histograma de Volume Profile en 4h según posición del VPOC en el rango de precio
+      (vpoc_position normalizado por precio, no por índice): P_SHAPE | B_SHAPE | D_SHAPE |
+      DOUBLE_DISTRIBUTION | null. P_SHAPE = VPOC en el tercio superior del rango (bulge arriba,
+      short-covering rally). B_SHAPE = VPOC en el tercio inferior (bulge abajo, long-liquidation).
+      D_SHAPE = VPOC centrado, perfil balanceado. DOUBLE_DISTRIBUTION = dos clusters de alto
+      volumen separados por un valle de baja liquidez (anula la clasificación de un solo modo).
+      null en warmup o perfil degenerado (menos de 3 buckets poblados, volumen plano, o rango de
+      precio cero) — nunca un shape default.
+    interpretation: >
+      Solo estructura/contexto — no un trigger direccional aislado. Combinar con otros indicadores
+      de convergencia.
+  - name: "profile_shape_1D"
+    horizon: macro
+    family: volume_profile
+    role_hint: context
+    data_type: str
+    semantic_description: >
+      Forma del histograma de Volume Profile en 1D. Misma taxonomía y reglas que profile_shape_4h
+      (P_SHAPE | B_SHAPE | D_SHAPE | DOUBLE_DISTRIBUTION | null).
+    interpretation: >
+      Solo estructura/contexto — no un trigger direccional aislado. Combinar con otros indicadores
+      de convergencia.
+  - name: "profile_shape_1W"
+    horizon: macro
+    family: volume_profile
+    role_hint: context
+    data_type: str
+    semantic_description: >
+      Forma del histograma de Volume Profile en 1W. Misma taxonomía y reglas que profile_shape_4h
+      (P_SHAPE | B_SHAPE | D_SHAPE | DOUBLE_DISTRIBUTION | null).
+    interpretation: >
+      Solo estructura/contexto — no un trigger direccional aislado. Combinar con otros indicadores
+      de convergencia.
+  - name: "profile_bias_4h"
+    horizon: macro_context
+    family: volume_profile
+    role_hint: context
+    data_type: str
+    semantic_description: >
+      Bias direccional-de-contexto derivado determinísticamente de profile_shape_4h: LONG | SHORT |
+      NEUTRAL | null. Mapeo fijo: P_SHAPE→LONG, B_SHAPE→SHORT, D_SHAPE→NEUTRAL,
+      DOUBLE_DISTRIBUTION→NEUTRAL, null→null. Sin entradas independientes propias.
+    interpretation: >
+      Bias débil por sí solo (solo posición del VPOC) — role_hint context, no trigger. No usar como
+      tesis direccional standalone.
+  - name: "profile_bias_1D"
+    horizon: macro
+    family: volume_profile
+    role_hint: context
+    data_type: str
+    semantic_description: >
+      Bias direccional-de-contexto derivado determinísticamente de profile_shape_1D. Misma
+      taxonomía y mapeo fijo que profile_bias_4h (LONG | SHORT | NEUTRAL | null).
+    interpretation: >
+      Bias débil por sí solo (solo posición del VPOC) — role_hint context, no trigger. No usar como
+      tesis direccional standalone.
+  - name: "profile_bias_1W"
+    horizon: macro
+    family: volume_profile
+    role_hint: context
+    data_type: str
+    semantic_description: >
+      Bias direccional-de-contexto derivado determinísticamente de profile_shape_1W. Misma
+      taxonomía y mapeo fijo que profile_bias_4h (LONG | SHORT | NEUTRAL | null).
+    interpretation: >
+      Bias débil por sí solo (solo posición del VPOC) — role_hint context, no trigger. No usar como
+      tesis direccional standalone.
+
   - name: "vpoc_1M"
     horizon: macro
     family: volume_profile
