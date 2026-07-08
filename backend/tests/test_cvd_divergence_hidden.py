@@ -200,6 +200,7 @@ class TestHiddenKeysPublishedInGetAllIndicators:
             result = calc.get_all_indicators(tf)
 
             assert f"cvd_divergence_hidden_{tf}" in result
+            assert result[f"cvd_divergence_hidden_{tf}"] == "BULLISH"
             assert f"cvd_divergence_hidden_{tf}_strength" in result
             assert f"cvd_divergence_hidden_{tf}_bars_ago" in result
 
