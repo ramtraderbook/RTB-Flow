@@ -525,6 +525,29 @@ def test_level_rejection_requires_footprint_vwap_actors():
     assert actors == {"FootprintActor", "LevelRejectionActor", "VWAPActor"}
 
 
+def test_flow_confluence_requires_all_producer_actors():
+    """flow_confluence_* cross-reads keys published by 6 producer actors
+    (VWAP session position, CVD 1h/4h direction, Delta dominance 15m,
+    Absorption 15m / GeneralAccumulators volume_15m_unusual fallback,
+    VolumeProfile value_area_state_4h) plus FlowConfluenceActor itself.
+
+    A partial/Cribado plan referencing ONLY flow_confluence_* keys must still
+    build all producers, or FlowConfluenceActor would silently read
+    stale/missing inputs. This would fail if the mapping were narrowed to
+    just {"FlowConfluenceActor"}.
+    """
+    actors = _actors_for_ref(IndicatorRef("orderflow", "flow_confluence_long"))
+    assert actors == {
+        "VWAPActor",
+        "CVDActor",
+        "DeltaActor",
+        "AbsorptionActor",
+        "GeneralAccumulatorsActor",
+        "VolumeProfileActor",
+        "FlowConfluenceActor",
+    }
+
+
 def test_oi_longs_entering_requires_delta_and_oi_signals():
     """oi_longs_* indicators need DeltaActor (dependency) + OISignalsActor."""
     actors = _actors_for_ref(IndicatorRef("orderflow", "oi_longs_entering", "4h"))

@@ -273,6 +273,29 @@ class SignalEngine:
             "ohlcv_4h_close",
         })
 
+        # flow_confluence_* is a composite cross-read: flow_confluence_score()
+        # reads producer keys published by OTHER calculators (CVD, Delta,
+        # Absorption/GeneralAccumulators, VWAP, VolumeProfile). In backtest
+        # fast-mode, GeneralModule/OrderFlowModule only compute the families
+        # literally present in this ref set (`_needs_any()` gates) — a strategy
+        # referencing ONLY flow_confluence_* keys would otherwise skip all its
+        # producers and silently degrade the score to (0, 0, "NEUTRAL"). Mirrors
+        # the Nautilus dependency map in
+        # `backend_nautilus/backtest/actor_planner.py::_actors_for_ref`
+        # (the `flow_confluence_` branch).
+        if any(k.startswith("flow_confluence_") for k in refs.get("orderflow", set())):
+            refs["orderflow"].update({
+                "cvd_direction_1h",
+                "cvd_direction_4h",
+                "delta_dominance_15m",
+                "absorption_active_15m",
+            })
+            refs.setdefault("general", set()).update({
+                "value_area_state_4h",
+                "vwap_session_position",
+                "volume_15m_unusual",
+            })
+
         return refs
 
     def touch_source(self, source: str, now_ms: float) -> None:
