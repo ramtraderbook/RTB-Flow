@@ -51,12 +51,14 @@ class BacktestMetrics:
         """Calculate metrics from Nautilus-native event-ledger trade dicts."""
         # BUG 3 (fidelity): exclude ledger rows that carry no realized PnL. The
         # end-of-data synthetic close (exit_source="native_end_of_data_synthetic",
-        # exit_reason="END_OF_DATA") is written as status="CLOSED" but with
-        # pnl_net=None so it stays auditable in trades.json — it MUST NOT count in
-        # trade stats. _safe_float(None) -> 0.0 would otherwise book it as a $0
-        # LOSING trade (is_winner = 0.0 > 0 -> False), contaminating total_trades,
-        # win_rate, avg_loss, sharpe, sortino and total_fees. total_pnl is
-        # equity-based and is unaffected either way. Bounded to <=1 row/backtest
+        # exit_reason="END_OF_DATA") has pnl_net=None and MUST NOT count in trade
+        # stats. It is EXCLUDED from the persisted trades.json (the writer,
+        # run_backtest_nautilus.py::_persistable_trades, drops it) — the open-at-EOD
+        # position stays represented via metrics["native_open_trades"], and its entry
+        # fee remains a real cost counted in total_fees below. _safe_float(None) -> 0.0
+        # would otherwise book it as a $0 LOSING trade (is_winner = 0.0 > 0 -> False),
+        # contaminating total_trades, win_rate, avg_loss, sharpe and sortino. total_pnl
+        # is equity-based and is unaffected either way. Bounded to <=1 row/backtest
         # (the last open position at end-of-data) but can flip a borderline finalist.
         #
         # HARDENING: the ORIGINAL filter relied SOLELY on pnl_net being None,

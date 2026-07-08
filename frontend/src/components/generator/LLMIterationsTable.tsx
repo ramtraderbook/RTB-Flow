@@ -2,6 +2,7 @@ import { useState } from 'react'
 import LLMOutcomeBadge from './LLMOutcomeBadge'
 import LLMReasoningPanel from './LLMReasoningPanel'
 import { formatNumber } from '../../utils/format'
+import { fmtRatio, pfColor } from '../../utils/metricFormat'
 import StrategyTradesPanel from './StrategyTradesPanel'
 
 // ── Estilos ────────────────────────────────────────────────────────────────────
@@ -89,7 +90,7 @@ function parseFitnessBreakdown(iter: any): Record<string, any> {
 }
 
 const pnlColor = (v: any) => (v == null ? '#6b7280' : v > 0 ? '#4ade80' : v < 0 ? '#f87171' : '#6b7280')
-const pfColor = (v: any) => (v == null ? '#6b7280' : v >= 1.5 ? '#4ade80' : v >= 1.0 ? '#fbbf24' : '#f87171')
+// pfColor imported from shared metricFormat (handles the ∞ sentinel).
 const fitnessColor = (v: any) => (v == null ? '#6b7280' : v >= 0.6 ? '#4ade80' : v >= 0.4 ? '#fbbf24' : '#f87171')
 const ddColor = (v: any) => {
   if (v == null) return '#6b7280'
@@ -237,7 +238,7 @@ export default function LLMIterationsTable({ iterations }: { iterations?: any[] 
 
                   {/* PF */}
                   <td style={{ ...S.td, color: pfColor(pf) }}>
-                    {fmt(pf)}
+                    {fmtRatio(pf)}
                   </td>
 
                   {/* WR% */}

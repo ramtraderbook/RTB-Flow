@@ -4,9 +4,12 @@ import {
   ResponsiveContainer, ReferenceLine,
 } from 'recharts'
 import { formatNumber } from '../../utils/format'
+import { fmtRatio, pfColor, isInfMetric, isLiquidated } from '../../utils/metricFormat'
 import { useGeneratorStore } from '../../hooks/useGenerator'
 
 // ── Utilidades ────────────────────────────────────────────────────────────────
+// Infinite-metric handling (fmtRatio / pfColor / isInfMetric) and the LIQUIDATED
+// reader (isLiquidated) are shared via ../../utils/metricFormat (FIX 1b/1c).
 
 const fmt  = (v: any, d = 2) => v == null ? '—' : formatNumber(v, d)
 const fmtPct = (v: any) => v == null ? '—' : `${formatNumber(v, 1)}%`
@@ -16,7 +19,6 @@ const fmtSign = (v: any, d = 2) => {
   return `${s}${formatNumber(v, d)}`
 }
 
-const pfColor    = (v: any) => v >= 1.5 ? '#4ade80' : v >= 1.0 ? '#fbbf24' : '#f87171'
 const wrColor    = (v: any) => v >= 55 ? '#4ade80' : v >= 45 ? '#fbbf24' : '#f87171'
 const ddColor    = (v: any) => { const a = Math.abs(v || 0); return a < 5 ? '#4ade80' : a < 10 ? '#fbbf24' : '#f87171' }
 const fitColor   = (v: any) => v >= 0.6 ? '#4ade80' : v >= 0.4 ? '#fbbf24' : '#f87171'
@@ -84,14 +86,14 @@ function MetricsGrid({ s, fit }: { s: any; fit?: any }) {
   const rows = [
     [
       { label: 'Net Profit',      value: `$${fmt(s.net_profit)}`,              color: pnlColor(s.net_profit) },
-      { label: 'Profit Factor',   value: fmt(s.profit_factor),                 color: pfColor(s.profit_factor) },
+      { label: 'Profit Factor',   value: fmtRatio(s.profit_factor),            color: pfColor(s.profit_factor) },
       { label: 'Win Rate',        value: fmtPct(s.win_rate),                   color: wrColor(s.win_rate) },
       { label: 'Max Drawdown',    value: `${fmt(s.max_drawdown_pct, 1)}%`,     color: ddColor(s.max_drawdown_pct) },
     ],
     [
       { label: 'Ret / DD',        value: fmt(s.ret_dd_ratio),                  color: (s.ret_dd_ratio || 0) > 0 ? '#93c5fd' : '#6b7280' },
       { label: 'Sharpe',          value: fmt(fit?.sharpe),                     color: sharpeColor(fit?.sharpe) },
-      { label: 'Sortino',         value: fmt(fit?.sortino),                    color: sharpeColor(fit?.sortino) },
+      { label: 'Sortino',         value: fmtRatio(fit?.sortino),               color: isInfMetric(fit?.sortino) ? (fit?.sortino < 0 ? '#f87171' : '#4ade80') : sharpeColor(fit?.sortino) },
       { label: 'Stability (R²)',  value: fmt(fit?.stability, 3),               color: (fit?.stability || 0) > 0.7 ? '#4ade80' : '#fbbf24' },
     ],
     [
@@ -366,6 +368,10 @@ export default function DetailPanel({ strategy, onClose, initialCapital = 500 }:
   // badge/warning shown in ResultsTable so this detail view can't be read as a
   // promotable result. result_class may live on the row or inside fitness_json.
   const isScreening = (strategy?.result_class || fit?.result_class) === 'SCREENING'
+  // FIX B3: wipeout (B4) honesty flag — surface a distinct banner when the account
+  // was liquidated during the backtest. Shared reader handles the top-level flag, a
+  // parsed fitness_json dict, and the raw-string fitness_json shape (FIX 1c).
+  const liquidated = isLiquidated(strategy)
 
   return (
     <div style={{
@@ -428,6 +434,41 @@ export default function DetailPanel({ strategy, onClose, initialCapital = 500 }:
           </span>
           Net Profit, Win Rate and per-trade PnL are APPROXIMATE (5m bar-close, not
           tick-by-tick). Re-run a fresh replay to confirm edge before promoting.
+        </div>
+      )}
+
+      {/* LIQUIDATED banner — the account was wiped out during this backtest */}
+      {liquidated && (
+        <div
+          style={{
+            marginBottom: 12,
+            padding: '6px 10px',
+            borderRadius: 4,
+            background: '#450a0a',
+            border: '1px solid #ef4444',
+            color: '#fca5a5',
+            fontSize: 11,
+            lineHeight: 1.4,
+          }}
+        >
+          <span
+            style={{
+              display: 'inline-block',
+              padding: '0px 4px',
+              borderRadius: 2,
+              background: '#7f1d1d',
+              border: '1px solid #ef4444',
+              color: '#fca5a5',
+              fontSize: 9,
+              fontWeight: 'bold',
+              letterSpacing: '0.04em',
+              marginRight: 6,
+            }}
+          >
+            💀 LIQUIDATED
+          </span>
+          The account was LIQUIDATED (equity floored to zero) during this backtest — a
+          wipeout, not a recoverable drawdown. Discard this strategy.
         </div>
       )}
 
