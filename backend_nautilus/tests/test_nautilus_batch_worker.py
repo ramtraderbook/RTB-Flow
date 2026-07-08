@@ -119,6 +119,40 @@ def _read_run(db_path: str, run_id: str) -> dict | None:
 
 # ─── Mock helpers ─────────────────────────────────────────────────────────────
 
+def _valid_stub_yaml(name: str, direction: str = "LONG") -> str:
+    """A structurally-valid candidate YAML that passes the worker's R4-001 pre-flight
+    gate, using only Cribado-supported general indicators.
+
+    Tests whose strategy must REACH the cache evaluator use this instead of a name-only
+    stub — the structural-validity gate now correctly rejects stubs that lack a valid
+    direction/stop_loss/conditions (they would be dropped by the tolerant loader at
+    runtime anyway).
+    """
+    return (
+        f"name: {name}\n"
+        "version: '2.0'\n"
+        f"direction: {direction}\n"
+        "primary_timeframe: '5m'\n"
+        "required_conditions:\n"
+        "  - module: general\n"
+        "    indicator: price_above_vwap_session\n"
+        "    operator: '=='\n"
+        "    value: true\n"
+        "    description: price above vwap\n"
+        "stop_loss:\n"
+        "  type: fixed_pct\n"
+        "  value: 0.5\n"
+        "take_profit:\n"
+        "  type: rr_ratio\n"
+        "  value: 2.0\n"
+        "position_size:\n"
+        "  sizing_mode: convergence\n"
+        "  base_pct: 1.0\n"
+        "  per_extra_optional: 0.25\n"
+        "  max_pct: 2.5\n"
+    )
+
+
 def _mock_metrics(avg_duration_seconds: float = 600.0) -> dict:
     """Return a plausible metrics dict from BacktestMetrics.calculate()."""
     return {
@@ -164,8 +198,8 @@ def test_worker_happy_path(tmp_path):
 
     db_path = str(tmp_path / "gen_happy.db")
     strategies = [
-        {"name": "strat_alpha", "yaml": "name: strat_alpha\ndirection: LONG\n"},
-        {"name": "strat_beta",  "yaml": "name: strat_beta\ndirection: LONG\n"},
+        {"name": "strat_alpha", "yaml": _valid_stub_yaml("strat_alpha")},
+        {"name": "strat_beta",  "yaml": _valid_stub_yaml("strat_beta")},
     ]
     _setup_test_db(db_path, "run_happy", strategies)
 
@@ -205,7 +239,7 @@ def test_worker_forwards_imbalance_warmup_days_to_cache_evaluator(tmp_path):
     from backend_nautilus.generator.nautilus_batch_worker import _run
 
     db_path = str(tmp_path / "gen_warmup.db")
-    strategies = [{"name": "strat_warm", "yaml": "name: strat_warm\ndirection: LONG\n"}]
+    strategies = [{"name": "strat_warm", "yaml": _valid_stub_yaml("strat_warm")}]
     _setup_test_db(
         db_path,
         "run_warmup",
@@ -238,7 +272,7 @@ def test_worker_metric_adapter_avg_duration(tmp_path):
     from backend_nautilus.generator.nautilus_batch_worker import _run
 
     db_path = str(tmp_path / "gen_adapter.db")
-    strategies = [{"name": "strat_x", "yaml": "name: strat_x\n"}]
+    strategies = [{"name": "strat_x", "yaml": _valid_stub_yaml("strat_x")}]
     _setup_test_db(db_path, "run_adapter", strategies)
 
     # Metrics use 'avg_duration' (no _seconds) — legacy gap
@@ -277,7 +311,7 @@ def test_worker_cache_miss_no_fallback(tmp_path):
     from backend_nautilus.generator.nautilus_batch_worker import _run
 
     db_path = str(tmp_path / "gen_miss.db")
-    strategies = [{"name": "strat_missing", "yaml": "name: strat_missing\n"}]
+    strategies = [{"name": "strat_missing", "yaml": _valid_stub_yaml("strat_missing")}]
     _setup_test_db(db_path, "run_miss", strategies)
 
     with patch(
@@ -314,7 +348,7 @@ def test_worker_cache_stale_no_fallback(tmp_path):
     from backend_nautilus.generator.nautilus_batch_worker import _run
 
     db_path = str(tmp_path / "gen_stale.db")
-    strategies = [{"name": "strat_stale", "yaml": "name: strat_stale\n"}]
+    strategies = [{"name": "strat_stale", "yaml": _valid_stub_yaml("strat_stale")}]
     _setup_test_db(db_path, "run_stale", strategies)
 
     with patch(
@@ -343,7 +377,7 @@ def test_worker_screening_tag_inviolable(tmp_path):
     from backend_nautilus.generator.nautilus_batch_worker import _run
 
     db_path = str(tmp_path / "gen_tag.db")
-    strategies = [{"name": "strat_fail_filters", "yaml": "name: strat_fail_filters\n"}]
+    strategies = [{"name": "strat_fail_filters", "yaml": _valid_stub_yaml("strat_fail_filters")}]
     _setup_test_db(db_path, "run_tag", strategies)
 
     # Metrics that fail most filters (very low profit, too few trades)
@@ -386,8 +420,8 @@ def test_worker_derives_short_direction_from_yaml(tmp_path):
 
     db_path = str(tmp_path / "gen_short.db")
     strategies = [
-        {"name": "strat_short", "yaml": "name: strat_short\ndirection: SHORT\n"},
-        {"name": "strat_long",  "yaml": "name: strat_long\ndirection: LONG\n"},
+        {"name": "strat_short", "yaml": _valid_stub_yaml("strat_short", "SHORT")},
+        {"name": "strat_long",  "yaml": _valid_stub_yaml("strat_long", "LONG")},
     ]
     _setup_test_db(db_path, "run_short", strategies)
 
@@ -500,3 +534,105 @@ def test_build_fitness_filters_null_safe():
     f = _build_fitness_filters({"min_profit_factor": None, "min_trades": None})
     assert f.min_profit_factor == d.min_profit_factor
     assert f.min_trades == d.min_trades
+
+
+# ─── structural-invalid candidate labeling (R4-001) ───────────────────────────
+
+from backend_nautilus.generator.nautilus_batch_worker import _validate_candidate_config
+
+# A structurally VALID YAML using only Cribado-supported (general) indicators, so
+# it also passes the unsupported-indicator gate (Gate A) in the end-to-end test.
+_VALID_YAML = """
+name: strat_valid
+version: "2.0"
+direction: LONG
+primary_timeframe: "5m"
+required_conditions:
+  - module: general
+    indicator: price_above_vwap_session
+    operator: "=="
+    value: true
+    description: price above vwap
+stop_loss:
+  type: fixed_pct
+  value: 0.5
+take_profit:
+  type: rr_ratio
+  value: 2.0
+position_size:
+  sizing_mode: convergence
+  base_pct: 1.0
+  per_extra_optional: 0.25
+  max_pct: 2.5
+"""
+
+# Same as _VALID_YAML but with base_pct: -1 → structural config error.
+_INVALID_YAML = _VALID_YAML.replace("base_pct: 1.0", "base_pct: -1")
+
+
+def test_validate_candidate_config_accepts_valid():
+    """A structurally valid candidate → None (no skip reason)."""
+    assert _validate_candidate_config(_VALID_YAML, "strat_valid") is None
+
+
+def test_validate_candidate_config_rejects_invalid_base_pct():
+    """base_pct: -1 → non-None reason string (used to build the INVALID_CONFIG label)."""
+    reason = _validate_candidate_config(_INVALID_YAML, "strat_bad")
+    assert reason is not None and isinstance(reason, str) and reason.strip()
+
+
+def test_validate_candidate_config_rejects_unparseable_yaml():
+    """Empty/garbage YAML → labeled reason, never a crash."""
+    assert _validate_candidate_config("", "strat_empty") is not None
+    assert _validate_candidate_config(": : :", "strat_garbage") is not None
+
+
+def test_worker_labels_structurally_invalid_candidate(tmp_path):
+    """A structurally-invalid candidate (base_pct:-1) among valid ones is RECORDED
+    with an 'INVALID_CONFIG' filter_failure + passes_filters=0 — never silently
+    dropped — and the valid candidate is unaffected (R4-001)."""
+    from backend_nautilus.generator.nautilus_batch_worker import _run
+
+    db_path = str(tmp_path / "gen_invalid.db")
+    strategies = [
+        {"name": "strat_valid", "yaml": _VALID_YAML},
+        {"name": "strat_bad", "yaml": _INVALID_YAML},
+    ]
+    _setup_test_db(db_path, "run_invalid", strategies)
+
+    # Only the valid strategy should reach the evaluator; the invalid one is
+    # filtered out pre-flight and must NOT appear in strategy_names.
+    def _fake_eval(*, strategy_names, **kwargs):
+        assert "strat_bad" not in strategy_names, (
+            "structurally-invalid candidate must NOT reach the cache evaluator"
+        )
+        return {
+            name: ([], _mock_metrics(), _MockStrategy())
+            for name in strategy_names
+        }
+
+    with patch(
+        "backend_nautilus.backtest.nautilus_cache_evaluator"
+        ".batch_evaluate_from_nautilus_cache",
+        side_effect=_fake_eval,
+    ):
+        _run("run_invalid", db_path, str(tmp_path / "cache"))
+
+    rows = {r["strategy_name"]: r for r in _read_strategies(db_path, "run_invalid")}
+    assert "strat_bad" in rows, "invalid candidate must be recorded, not dropped"
+    assert "strat_valid" in rows, "valid candidate must still be evaluated + recorded"
+
+    bad = rows["strat_bad"]
+    assert bad["passes_filters"] == 0, "invalid candidate must not pass filters"
+    assert bad["result_class"] == "SCREENING"
+    failures = json.loads(bad["filter_failures"] or "[]")
+    assert any(f.startswith("INVALID_CONFIG") for f in failures), (
+        f"invalid candidate must carry an INVALID_CONFIG filter_failure, got {failures!r}"
+    )
+
+    # Valid candidate unaffected: it was evaluated (SCREENING, not an INVALID_CONFIG skip).
+    good = rows["strat_valid"]
+    good_failures = json.loads(good["filter_failures"] or "[]")
+    assert not any(f.startswith("INVALID_CONFIG") for f in good_failures), (
+        "valid candidate must NOT be labeled INVALID_CONFIG"
+    )

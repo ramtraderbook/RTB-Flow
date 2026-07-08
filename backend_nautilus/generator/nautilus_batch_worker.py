@@ -249,6 +249,81 @@ def _count_period_days(date_from: str, date_to: str) -> int:
         return 1
 
 
+# ─── Candidate pre-flight validation (R4-001) ─────────────────────────────────
+
+
+def _validate_candidate_config(yaml_str: str, name: str) -> str | None:
+    """Structurally validate a generated candidate's YAML via the CANONICAL loader/validator.
+
+    Returns None when the candidate is structurally valid, or a short reason string
+    (WITHOUT the "INVALID_CONFIG:" prefix) when it is not.
+
+    Mirrors exactly what strategy_loader._load_from_file does at runtime
+    (parse_strategy_dict → validate_and_normalize_strategy), so a candidate rejected
+    here is a candidate the Cribado batch evaluator's tolerant load_strategies would
+    SILENTLY skip. Without this the candidate would vanish from batch_result and the
+    DB entirely, leaving the operator unable to tell "structural config bug" from
+    "no edge". Pure + side-effect free → unit-testable in isolation.
+    """
+    from backend_nautilus.signals.strategy_loader import parse_strategy_dict
+    from backend_nautilus.signals.strategy_validator import (
+        StrategyValidationError,
+        validate_and_normalize_strategy,
+    )
+
+    try:
+        data = yaml.safe_load(yaml_str)
+        if not data:
+            return "empty or unparseable YAML"
+        strat = parse_strategy_dict(data, source=name)
+        if strat is None:
+            return "empty or unparseable YAML"
+        validate_and_normalize_strategy(strat, data, source=name)
+    except StrategyValidationError as exc:
+        # Structural config error (base_pct<=0, bad operator, missing stop_loss, ...).
+        return str(exc)
+    except Exception as exc:
+        # YAML syntax error, TypeError, or any other build-time failure.
+        return str(exc)
+    return None
+
+
+def _make_skipped_fitness_result(name: str, yaml_str: str, reason: str, period_days: int):
+    """Build a synthetic labeled SCREENING FitnessResult for a skipped candidate.
+
+    Shared by the unsupported-indicator skip and the structural-validity skip so both
+    produce an identically shaped, zeroed, non-passing row that is recorded in the DB
+    with a clear ``filter_failures`` reason — never silently omitted.
+    """
+    from backend.generator.fitness import FitnessResult as _FitnessResult
+
+    return _FitnessResult(
+        strategy_name=name,
+        net_profit=0.0,
+        profit_factor=0.0,
+        max_drawdown_pct=0.0,
+        total_trades=0,
+        win_rate=0.0,
+        avg_trade_pnl=0.0,
+        max_consecutive_losses=0,
+        payout_ratio=0.0,
+        sharpe=0.0,
+        sortino=0.0,
+        avg_duration_minutes=0.0,
+        ret_dd_ratio=0.0,
+        stagnation_pct=0.0,
+        stability=0.0,
+        fitness_score=0.0,
+        passes_filters=False,
+        filter_failures=[reason],
+        backtest_mode="precise",
+        period_days=period_days,
+        direction="",
+        yaml_content=yaml_str,
+        result_class="SCREENING",
+    )
+
+
 # ─── Main entry ───────────────────────────────────────────────────────────────
 
 
@@ -310,13 +385,15 @@ def _run(run_id: str, db_path: str, cache_dir: str) -> None:
             find_unsupported_nautilus_indicators,
             build_unsupported_error_message,
         )
-        from backend.generator.fitness import FitnessResult as _FitnessResult
 
         valid_strategies: list[dict] = []
         skipped_fitness_results: list = []
+        skipped_unsupported_count = 0
+        skipped_invalid_count = 0
         period_days_for_skip = _count_period_days(date_from, date_to)
 
         for s in generated_strategies:
+            # ── Gate A: unsupported (depth/Tier-3) indicators ─────────────────
             _unsupported = find_unsupported_nautilus_indicators(s.get("yaml", ""))
             if _unsupported:
                 _reason = (
@@ -327,42 +404,49 @@ def _run(run_id: str, db_path: str, cache_dir: str) -> None:
                     "NautilusBatchWorker: skipping strategy %s — unsupported indicators: %s",
                     s["name"], _unsupported,
                 )
-                # Create a synthetic SCREENING FitnessResult for the DB record
-                _fr = _FitnessResult(
-                    strategy_name=s["name"],
-                    net_profit=0.0,
-                    profit_factor=0.0,
-                    max_drawdown_pct=0.0,
-                    total_trades=0,
-                    win_rate=0.0,
-                    avg_trade_pnl=0.0,
-                    max_consecutive_losses=0,
-                    payout_ratio=0.0,
-                    sharpe=0.0,
-                    sortino=0.0,
-                    avg_duration_minutes=0.0,
-                    ret_dd_ratio=0.0,
-                    stagnation_pct=0.0,
-                    stability=0.0,
-                    fitness_score=0.0,
-                    passes_filters=False,
-                    filter_failures=[_reason],
-                    backtest_mode="precise",
-                    period_days=period_days_for_skip,
-                    direction="",
-                    yaml_content=s.get("yaml", ""),
-                    result_class="SCREENING",
+                skipped_fitness_results.append(
+                    _make_skipped_fitness_result(
+                        s["name"], s.get("yaml", ""), _reason, period_days_for_skip
+                    )
                 )
-                skipped_fitness_results.append(_fr)
-            else:
-                valid_strategies.append(s)
+                skipped_unsupported_count += 1
+                continue
+
+            # ── Gate B (R4-001): structural config validity ───────────────────
+            # A candidate can pass Gate A yet still be structurally invalid
+            # (base_pct<=0, bad operator, missing stop_loss, ...). load_strategies
+            # (tolerant default) would SILENTLY skip it → it vanishes from the DB and
+            # the operator can't distinguish a config bug from "no edge". Label it
+            # exactly like the unsupported path instead of dropping it.
+            # Gate ordering is deterministic: Gate A (unsupported) `continue`s before
+            # Gate B runs, so a candidate that is BOTH unsupported AND invalid is
+            # labeled NAUTILUS_UNSUPPORTED (never double-counted / never both labels).
+            _invalid_reason = _validate_candidate_config(s.get("yaml", ""), s["name"])
+            if _invalid_reason is not None:
+                _reason = f"INVALID_CONFIG: {_invalid_reason}"
+                logger.warning(
+                    "NautilusBatchWorker: skipping strategy %s — invalid config: %s",
+                    s["name"], _invalid_reason,
+                )
+                skipped_fitness_results.append(
+                    _make_skipped_fitness_result(
+                        s["name"], s.get("yaml", ""), _reason, period_days_for_skip
+                    )
+                )
+                skipped_invalid_count += 1
+                continue
+
+            valid_strategies.append(s)
 
         if skipped_fitness_results:
             logger.warning(
-                "NautilusBatchWorker: %d/%d strategies skipped (unsupported depth indicators "
-                "not yet available in Cribado). Proceeding with %d valid strategies.",
+                "NautilusBatchWorker: %d/%d strategies skipped "
+                "(%d unsupported depth indicators, %d structurally-invalid config). "
+                "Proceeding with %d valid strategies.",
                 len(skipped_fitness_results),
                 len(generated_strategies),
+                skipped_unsupported_count,
+                skipped_invalid_count,
                 len(valid_strategies),
             )
 
@@ -449,8 +533,9 @@ def _run(run_id: str, db_path: str, cache_dir: str) -> None:
 
             fitness_results.append(result)
 
-        # Merge skipped (unsupported-indicator) strategies into the results so they
-        # appear in the DB with a clear failure reason — never silently omitted.
+        # Merge skipped strategies (Gate A unsupported-indicator + Gate B
+        # structurally-invalid config) into the results so they appear in the DB with
+        # a clear failure reason — never silently omitted.
         fitness_results.extend(skipped_fitness_results)
 
         elapsed = time.monotonic() - t0
