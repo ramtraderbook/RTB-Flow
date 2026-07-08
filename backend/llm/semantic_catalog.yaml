@@ -813,9 +813,13 @@ orderflow:
     interpretation: >
       strong = diferencia de dirección amplia. weak = marginal.
     requires_context: [cvd_divergence_5m]
+  # NOTE: hidden divergence is a trend-CONTINUATION signal (see semantic_description
+  # below), not a reversal signal — tagged orderflow_momentum (not orderflow_reversal)
+  # so archetypes requiring orderflow_reversal (e.g. mean_reversion_rejection) never
+  # pick it up as "confirmation" of a reversal thesis.
   - name: "cvd_divergence_hidden_5m"
     horizon: scalping
-    family: orderflow_reversal
+    family: orderflow_momentum
     role_hint: either
     data_type: str
     semantic_description: >
@@ -825,7 +829,7 @@ orderflow:
     requires_context: [cvd_5m]
   - name: "cvd_divergence_hidden_5m_bars_ago"
     horizon: scalping
-    family: orderflow_reversal
+    family: orderflow_momentum
     role_hint: context
     data_type: int
     semantic_description: >
@@ -838,7 +842,7 @@ orderflow:
     requires_context: [cvd_5m]
   - name: "cvd_divergence_hidden_5m_strength"
     horizon: scalping
-    family: orderflow_reversal
+    family: orderflow_momentum
     role_hint: filter
     data_type: str
     semantic_description: >
@@ -916,7 +920,7 @@ orderflow:
     requires_context: [cvd_divergence_15m]
   - name: "cvd_divergence_hidden_15m"
     horizon: intraday
-    family: orderflow_reversal
+    family: orderflow_momentum
     role_hint: either
     data_type: str
     semantic_description: >
@@ -926,7 +930,7 @@ orderflow:
     requires_context: [cvd_15m]
   - name: "cvd_divergence_hidden_15m_bars_ago"
     horizon: intraday
-    family: orderflow_reversal
+    family: orderflow_momentum
     role_hint: context
     data_type: int
     semantic_description: >
@@ -939,7 +943,7 @@ orderflow:
     requires_context: [cvd_15m]
   - name: "cvd_divergence_hidden_15m_strength"
     horizon: intraday
-    family: orderflow_reversal
+    family: orderflow_momentum
     role_hint: filter
     data_type: str
     semantic_description: >
@@ -1017,7 +1021,7 @@ orderflow:
     requires_context: [cvd_divergence_1h]
   - name: "cvd_divergence_hidden_1h"
     horizon: intraday_long
-    family: orderflow_reversal
+    family: orderflow_momentum
     role_hint: either
     data_type: str
     semantic_description: >
@@ -1027,7 +1031,7 @@ orderflow:
     requires_context: [cvd_1h]
   - name: "cvd_divergence_hidden_1h_bars_ago"
     horizon: intraday_long
-    family: orderflow_reversal
+    family: orderflow_momentum
     role_hint: context
     data_type: int
     semantic_description: >
@@ -1040,7 +1044,7 @@ orderflow:
     requires_context: [cvd_1h]
   - name: "cvd_divergence_hidden_1h_strength"
     horizon: intraday_long
-    family: orderflow_reversal
+    family: orderflow_momentum
     role_hint: filter
     data_type: str
     semantic_description: >
@@ -1118,7 +1122,7 @@ orderflow:
     requires_context: [cvd_divergence_4h]
   - name: "cvd_divergence_hidden_4h"
     horizon: macro_context
-    family: orderflow_reversal
+    family: orderflow_momentum
     role_hint: either
     data_type: str
     semantic_description: >
@@ -1128,7 +1132,7 @@ orderflow:
     requires_context: [cvd_4h]
   - name: "cvd_divergence_hidden_4h_bars_ago"
     horizon: macro_context
-    family: orderflow_reversal
+    family: orderflow_momentum
     role_hint: context
     data_type: int
     semantic_description: >
@@ -1141,7 +1145,7 @@ orderflow:
     requires_context: [cvd_4h]
   - name: "cvd_divergence_hidden_4h_strength"
     horizon: macro_context
-    family: orderflow_reversal
+    family: orderflow_momentum
     role_hint: filter
     data_type: str
     semantic_description: >
@@ -1219,7 +1223,7 @@ orderflow:
     requires_context: [cvd_divergence_1D]
   - name: "cvd_divergence_hidden_1D"
     horizon: macro
-    family: orderflow_reversal
+    family: orderflow_momentum
     role_hint: either
     data_type: str
     semantic_description: >
@@ -1229,7 +1233,7 @@ orderflow:
     requires_context: [cvd_1D]
   - name: "cvd_divergence_hidden_1D_bars_ago"
     horizon: macro
-    family: orderflow_reversal
+    family: orderflow_momentum
     role_hint: context
     data_type: int
     semantic_description: >
@@ -1242,7 +1246,7 @@ orderflow:
     requires_context: [cvd_1D]
   - name: "cvd_divergence_hidden_1D_strength"
     horizon: macro
-    family: orderflow_reversal
+    family: orderflow_momentum
     role_hint: filter
     data_type: str
     semantic_description: >
