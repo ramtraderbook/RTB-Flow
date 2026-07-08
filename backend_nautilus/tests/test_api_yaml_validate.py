@@ -445,3 +445,312 @@ position_size:
     for bad_name in ("../../sizing_mode", "bad sizing_mode!"):
         res = _validate_yaml_content_static(_doc(bad_name))
         assert res["valid"] is False, f"name {bad_name!r} should be invalid, got {res}"
+
+
+# ── A2: empty required_conditions + optional-only + stop_loss is VALID ───────────
+# The canonical loader treats empty required_conditions as vacuously True (an
+# N-of-M-only strategy gates on optional_conditions). The legacy validator is
+# STRICTER — it emits both "required_conditions: debe ser una lista no vacía" AND
+# "falta exit_config ... o exit_conditions ..." (this YAML uses a TOP-LEVEL
+# stop_loss, no exit_config). Both must be demoted to warnings when the canonical
+# layer accepts, so the API agrees with the loader.
+
+_YAML_A2_OPTIONAL_ONLY = """\
+name: a2_optional_only
+direction: LONG
+required_conditions: []
+optional_conditions:
+  min_required: 1
+  conditions:
+    - module: general
+      indicator: vwap_position_5m
+      operator: "=="
+      value: "above"
+      description: q
+stop_loss:
+  type: fixed_pct
+  value: 0.5
+"""
+
+
+def test_a2_empty_required_optional_only_is_valid_via_api():
+    """required_conditions: [] + valid optional + stop_loss → API valid=True,
+    matching the loader (both legacy strict errors demoted to warnings)."""
+    try:
+        from backend_nautilus.api.backtest_routes import _validate_yaml_content_static
+    except ImportError:
+        pytest.skip("backtest_routes not importable in this environment")
+
+    res = _validate_yaml_content_static(_YAML_A2_OPTIONAL_ONLY)
+    assert res["valid"] is True, f"expected valid, got {res}"
+    # The loader must agree (proves the demotion is safe, not a false-accept).
+    assert _loader_accepts(_YAML_A2_OPTIONAL_ONLY, "a2_optional_only") is True
+    # Both legacy strictness messages surface as warnings, not errors.
+    assert any("required_conditions" in w for w in res["warnings"]), res["warnings"]
+    assert any("exit_config" in w for w in res["warnings"]), res["warnings"]
+
+
+def test_a2_no_name_still_invalid():
+    """A2 demotion must NOT loosen unrelated legacy checks: a no-name YAML with
+    empty required_conditions is STILL invalid (the name error is not demotable)."""
+    try:
+        from backend_nautilus.api.backtest_routes import _validate_yaml_content_static
+    except ImportError:
+        pytest.skip("backtest_routes not importable in this environment")
+
+    no_name = _YAML_A2_OPTIONAL_ONLY.replace("name: a2_optional_only\n", "")
+    res = _validate_yaml_content_static(no_name)
+    assert res["valid"] is False, f"no-name YAML must stay invalid, got {res}"
+    assert any("name" in e for e in res["errors"]), res["errors"]
+
+
+# ── FIX 1: always-fire hole (empty required + min_required 0) is REJECTED ─────────
+
+_YAML_ALWAYS_FIRE = """\
+name: always_fire
+direction: LONG
+required_conditions: []
+optional_conditions:
+  min_required: 0
+  conditions:
+    - module: general
+      indicator: vwap_position_5m
+      operator: "=="
+      value: "above"
+      description: q
+stop_loss:
+  type: fixed_pct
+  value: 0.5
+"""
+
+
+def test_fix1_always_fire_rejected_by_api_and_loader():
+    """empty required + min_required=0 has NO effective entry gate → both the API
+    and the loader must reject it (fires every cycle with zero signal basis)."""
+    try:
+        from backend_nautilus.api.backtest_routes import _validate_yaml_content_static
+    except ImportError:
+        pytest.skip("backtest_routes not importable in this environment")
+
+    res = _validate_yaml_content_static(_YAML_ALWAYS_FIRE)
+    assert res["valid"] is False, f"always-fire strategy must be invalid, got {res}"
+    assert any("gate de entrada" in e for e in res["errors"]), res["errors"]
+    assert _loader_accepts(_YAML_ALWAYS_FIRE, "always_fire") is False
+
+
+def test_fix1_empty_required_min1_still_valid_via_api():
+    """The legit N-of-M case (empty required + min_required>=1) stays VALID."""
+    try:
+        from backend_nautilus.api.backtest_routes import _validate_yaml_content_static
+    except ImportError:
+        pytest.skip("backtest_routes not importable in this environment")
+
+    res = _validate_yaml_content_static(_YAML_A2_OPTIONAL_ONLY)  # min_required: 1
+    assert res["valid"] is True, f"empty required + min_required 1 must be valid, got {res}"
+
+
+# ── FIX 5: typo'd module name is REJECTED by the API ─────────────────────────────
+
+_YAML_TYPO_MODULE = """\
+name: typo_mod
+direction: LONG
+required_conditions:
+  - module: geenral
+    indicator: ohlcv_close
+    operator: ">"
+    value: 1.0
+    description: p
+stop_loss:
+  type: fixed_pct
+  value: 0.5
+"""
+
+
+def test_fix5_typo_module_rejected_by_api_and_loader():
+    """A condition on a typo'd module NAME ('geenral') is invalid in the API AND
+    rejected by the loader."""
+    try:
+        from backend_nautilus.api.backtest_routes import _validate_yaml_content_static
+    except ImportError:
+        pytest.skip("backtest_routes not importable in this environment")
+
+    res = _validate_yaml_content_static(_YAML_TYPO_MODULE)
+    assert res["valid"] is False, f"typo'd module must be invalid, got {res}"
+    assert any("desconocido" in e for e in res["errors"]), res["errors"]
+    assert _loader_accepts(_YAML_TYPO_MODULE, "typo_mod") is False
+
+
+# ── allowed_market_modes: explicit [] is REJECTED (dead strategy); null → default ──
+
+_YAML_EMPTY_AMM = """\
+name: empty_amm
+direction: LONG
+required_conditions:
+  - module: general
+    indicator: ohlcv_close
+    operator: ">"
+    value: 1.0
+    description: p
+allowed_market_modes: []
+stop_loss:
+  type: fixed_pct
+  value: 0.5
+"""
+
+
+def test_fix6a_empty_allowed_market_modes_is_rejected():
+    """JD follow-up: an explicit empty allowed_market_modes is a DEAD strategy (the
+    entry gate requires context.market_mode in the list, so [] never matches → never
+    enters). It is now a HARD REJECT in the canonical validator (superseding the old,
+    WRONG 'empty = sin restricción' warning), and the loader rejects it too."""
+    try:
+        from backend_nautilus.api.backtest_routes import _validate_yaml_content_static
+    except ImportError:
+        pytest.skip("backtest_routes not importable in this environment")
+
+    res = _validate_yaml_content_static(_YAML_EMPTY_AMM)
+    assert res["valid"] is False, f"empty allowed_market_modes must be invalid, got {res}"
+    assert any("allowed_market_modes" in e for e in res["errors"]), res["errors"]
+    # And the loader rejects it too (fail-closed at the source).
+    assert _loader_accepts(_YAML_EMPTY_AMM, "empty_amm") is False
+
+
+def test_fix6a_absent_allowed_market_modes_no_warning():
+    """Absent allowed_market_modes (defaults to the 4-mode set) → valid, and no
+    stale empty-list warning is emitted (the old warning was removed; empty is now
+    a hard reject, absent is unrestricted)."""
+    try:
+        from backend_nautilus.api.backtest_routes import _validate_yaml_content_static
+    except ImportError:
+        pytest.skip("backtest_routes not importable in this environment")
+
+    res = _validate_yaml_content_static(_YAML_VALID_CANONICAL)  # no allowed_market_modes
+    assert not any("sin restricción de modo" in w for w in res["warnings"]), res["warnings"]
+
+
+_YAML_NULL_AMM = """\
+name: null_amm
+direction: LONG
+required_conditions:
+  - module: general
+    indicator: ohlcv_close
+    operator: ">"
+    value: 1.0
+    description: p
+allowed_market_modes:
+stop_loss:
+  type: fixed_pct
+  value: 0.5
+"""
+
+
+def test_null_allowed_market_modes_defaults_not_crash():
+    """`allowed_market_modes:` with a null value (YAML None) must behave like an
+    ABSENT field = unrestricted (the 4-mode default), NOT like an explicit []. The
+    loader coerces present-None → default, so it never reaches the `for mode in
+    allowed_market_modes` loop as a raw None (which would TypeError and get silently
+    swallowed by load_strategies' generic except → a fail-OPEN silent skip)."""
+    try:
+        from backend_nautilus.api.backtest_routes import _validate_yaml_content_static
+    except ImportError:
+        pytest.skip("backtest_routes not importable in this environment")
+
+    res = _validate_yaml_content_static(_YAML_NULL_AMM)
+    assert res["valid"] is True, f"null allowed_market_modes must be valid (= absent), got {res}"
+    # The loader must ACCEPT it (no silent skip) and populate the 4-mode default.
+    assert _loader_accepts(_YAML_NULL_AMM, "null_amm") is True
+
+    from backend_nautilus.signals.strategy_loader import load_strategies
+    with tempfile.TemporaryDirectory() as d:
+        (_Path(d) / "null_amm.yaml").write_text(_YAML_NULL_AMM, encoding="utf-8")
+        loaded = load_strategies(d, strategy_name="null_amm")
+    strat = loaded["null_amm"]
+    assert strat.allowed_market_modes == [
+        "TRENDING_BULLISH",
+        "TRENDING_BEARISH",
+        "RANGE",
+        "TRANSITION",
+    ], strat.allowed_market_modes
+
+
+def test_a2_empty_required_without_optional_still_rejected():
+    """Empty required AND no optional → canonical rejects ('sin condiciones') →
+    canonical_errors non-empty → NO demotion → API invalid (the demotion only
+    fires when the canonical layer actually accepts)."""
+    try:
+        from backend_nautilus.api.backtest_routes import _validate_yaml_content_static
+    except ImportError:
+        pytest.skip("backtest_routes not importable in this environment")
+
+    doc = """\
+name: a2_no_conditions
+direction: LONG
+required_conditions: []
+stop_loss:
+  type: fixed_pct
+  value: 0.5
+"""
+    res = _validate_yaml_content_static(doc)
+    assert res["valid"] is False, f"a strategy with no conditions must be invalid, got {res}"
+
+
+# ── A-LOW1: canonical validator ImportError fails CLOSED ─────────────────────────
+
+def test_a_low1_canonical_import_failure_fails_closed(monkeypatch):
+    """If the canonical validator import fails, the endpoint must NOT green-light
+    the strategy — it fails closed (valid=False), even for a legacy-clean YAML.
+
+    (Both modules are always importable in practice; this only exercises the
+    degraded-import path.)"""
+    import sys
+    import types as _types
+
+    try:
+        from backend_nautilus.api.backtest_routes import _validate_yaml_content_static
+    except ImportError:
+        pytest.skip("backtest_routes not importable in this environment")
+
+    # Inject a fake strategy_loader module WITHOUT parse_strategy_dict so the
+    # in-function `from ... import parse_strategy_dict` raises ImportError.
+    fake = _types.ModuleType("backend_nautilus.signals.strategy_loader")
+    monkeypatch.setitem(sys.modules, "backend_nautilus.signals.strategy_loader", fake)
+
+    res = _validate_yaml_content_static(_YAML_VALID_CANONICAL)
+    assert res["valid"] is False, (
+        "canonical validator ImportError must fail closed (valid=False), got "
+        f"{res}"
+    )
+    assert any("canónico" in e or "canonical" in e.lower() for e in res["errors"]), res["errors"]
+
+
+def test_empty_allowed_market_modes_is_rejected_dead_strategy():
+    """JD follow-up (Fable LOW): an explicitly-empty allowed_market_modes is a DEAD
+    strategy — the entry gate requires context.market_mode in allowed_market_modes,
+    so [] never matches and the strategy NEVER enters. Must be REJECTED (symmetric
+    with the always-fire 'no entry gate' reject), NOT warned as 'sin restricción'.
+    Absent (defaults to all 4 modes) stays valid.
+    """
+    try:
+        from backend_nautilus.api.backtest_routes import _validate_yaml_content_static
+    except ImportError:
+        pytest.skip("backtest_routes not importable in this environment")
+
+    base = """\
+name: t_amm
+direction: LONG
+required_conditions:
+  - module: general
+    indicator: vwap_position_5m
+    operator: "=="
+    value: above
+    description: r
+stop_loss:
+  type: fixed_pct
+  value: 0.5
+"""
+    empty = _validate_yaml_content_static(base + "allowed_market_modes: []\n")
+    assert empty["valid"] is False, f"empty allowed_market_modes must be invalid, got {empty}"
+    assert any("allowed_market_modes" in e for e in empty["errors"])
+    # legit: one mode, and absent (defaults to all 4) both valid
+    assert _validate_yaml_content_static(base + "allowed_market_modes: [RANGE]\n")["valid"] is True
+    assert _validate_yaml_content_static(base)["valid"] is True

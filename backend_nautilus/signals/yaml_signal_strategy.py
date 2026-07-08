@@ -521,12 +521,40 @@ class YAMLSignalStrategy(Strategy):
         spec, no exit can be in-flight at startup (any prior in-flight exit was
         settled externally during the downtime, since the Sandbox exchange
         itself never persists state across process restarts).
+
+        FIX 2 (live-resume fidelity): the resumed ``OpenPosition`` re-derives
+        ``allowed_market_modes`` AND ``exit_config`` from the LOADED strategy (by
+        ``strategy_name``) — NOT from the persisted payload. Without
+        ``allowed_market_modes`` a resumed position would silently DISABLE A1's
+        context_invalidation macro safety net after a restart, while a backtest
+        over the same window WOULD close it on a regime flip → backtest↔live
+        divergence. Re-deriving from the same strategy the entry path uses keeps
+        the resumed position's macro safety net identical to a fresh entry.
+        Sim-time only — this is a one-shot state assignment, no wall-clock.
         """
         entry_price = self._finite_resume_float(position_data.get("entry_price", 0.0), 0.0)
         initial_sl = self._finite_resume_float(position_data.get("initial_sl", 0.0), 0.0)
         tp2_raw = position_data.get("tp2_price")
+        strategy_name = str(position_data.get("strategy_name", ""))
+        # Re-derive the macro safety net + exit config from the loaded strategy.
+        # A resume against an unknown strategy_name (strategy removed/renamed
+        # during downtime) falls back to no restriction / default exit config —
+        # the same as a position with no persisted restriction.
+        resumed_strategy = self._strategies.get(strategy_name)
+        if resumed_strategy is not None:
+            allowed_market_modes = list(resumed_strategy.allowed_market_modes)
+            resumed_exit_config = self._load_exit_config(resumed_strategy)
+        else:
+            allowed_market_modes = []
+            resumed_exit_config = None
+            logger.warning(
+                "[native] reconcile_resume: strategy '%s' not loaded — resumed "
+                "position gets NO allowed_market_modes restriction and default "
+                "exit_config (A1 context_invalidation will not close by mode).",
+                strategy_name,
+            )
         self._current_position = OpenPosition(
-            strategy_name=str(position_data.get("strategy_name", "")),
+            strategy_name=strategy_name,
             direction=str(position_data.get("side", position_data.get("direction", "LONG"))),
             entry_price=entry_price,
             entry_time_ms=self._finite_resume_float(position_data.get("entry_time_ms", 0.0), 0.0),
@@ -545,6 +573,8 @@ class YAMLSignalStrategy(Strategy):
             lowest_price=self._finite_resume_float(position_data.get("lowest_price", entry_price), entry_price),
             tp1_hit=bool(position_data.get("tp1_hit", False)),
             remaining_pct=self._finite_resume_float(position_data.get("remaining_pct", 100.0), 100.0),
+            exit_config=resumed_exit_config,
+            allowed_market_modes=allowed_market_modes,
         )
         self._pending_native_exit = None
         self._pending_native_exit_reason = None
@@ -854,17 +884,24 @@ class YAMLSignalStrategy(Strategy):
                 # FR-POS-3 (entry): open position + feed simulator (compat) or
                 # submit native Nautilus order (nautilus_trade_fill).
                 if sig.type in (SignalType.LONG, SignalType.SHORT):
+                    # FIX 4b (readability): build the OpenPosition ONCE, above the
+                    # native/compat branch, so the exit_config load and the
+                    # allowed_market_modes kwarg cannot DRIFT between the two lanes
+                    # (both lanes must open an identical position — only the FILL
+                    # path differs below). Load the strategy's actual exit_config so
+                    # tp1_close_pct, exit_on_context_invalidation, and
+                    # max_hold_seconds match the YAML. A1: thread
+                    # allowed_market_modes so context_invalidation can close on a
+                    # macro regime flip outside the strategy's set.
+                    exit_config = self._load_exit_config(strategy)
+                    self._current_position = OpenPosition.from_signal(
+                        sig, exit_config,
+                        allowed_market_modes=strategy.allowed_market_modes,
+                    )
                     if self._sim is not None:
-                        exit_config = self._load_exit_config(strategy)
-                        self._current_position = OpenPosition.from_signal(sig, exit_config)
                         self._sim.on_signal(sig, price, now_ms)
                     else:
                         # nautilus_trade_fill: native Nautilus order submission.
-                        # Load the strategy's actual exit_config so tp1_close_pct,
-                        # exit_on_context_invalidation, and max_hold_seconds match
-                        # the YAML — same as the compat path (lines 483-484).
-                        exit_config = self._load_exit_config(strategy)
-                        self._current_position = OpenPosition.from_signal(sig, exit_config)
                         # FIX A1: mark the position-id guard TENTATIVE so that any
                         # async on_position_closed for a PREVIOUS position (same-bar
                         # re-entry) does not wipe this new _current_position. The

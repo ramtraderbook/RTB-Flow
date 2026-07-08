@@ -42,13 +42,27 @@ def _make_strategy(exit_config: ExitConfig):
     strategy.enabled = True
     strategy.cooldown_seconds = 0
     strategy.max_daily_trades = 100
+    # A1: from_signal now reads strategy.allowed_market_modes (must be a real list,
+    # not a Mock — the code copies it via list(...)).
+    strategy.allowed_market_modes = ["TRENDING_BULLISH", "TRENDING_BEARISH", "RANGE", "TRANSITION"]
     return strategy
 
 
-def _bare_native_strategy(exit_config: ExitConfig) -> YAMLSignalStrategy:
-    """YAMLSignalStrategy in native mode (sim=None) with all path guards stubbed."""
+def _bare_native_strategy(
+    exit_config: ExitConfig,
+    *,
+    sim=None,
+    allowed_market_modes=None,
+) -> YAMLSignalStrategy:
+    """YAMLSignalStrategy with all path guards stubbed.
+
+    sim=None → native lane (the ExitConfig bug lived in this branch).
+    sim=<Mock> → compat lane (TradeSimulator.on_signal called).
+    allowed_market_modes overrides the strategy's default 4-mode list so a test
+    can prove the value is THREADED, not defaulted.
+    """
     strat = YAMLSignalStrategy.__new__(YAMLSignalStrategy)
-    strat._sim = None  # native mode: the ExitConfig bug lives in this branch
+    strat._sim = sim
     strat._current_position = None
     # JD cleanup: bare __new__ harness never runs __init__, so the position
     # gate's `self._pending_native_exit is not None` read in `_evaluate`
@@ -56,7 +70,10 @@ def _bare_native_strategy(exit_config: ExitConfig) -> YAMLSignalStrategy:
     # to the ExitConfig propagation this file tests — trivial init-only fix, no
     # product code touched.
     strat._pending_native_exit = None
-    strat._strategies = {"test_strat": _make_strategy(exit_config)}
+    strategy = _make_strategy(exit_config)
+    if allowed_market_modes is not None:
+        strategy.allowed_market_modes = list(allowed_market_modes)
+    strat._strategies = {"test_strat": strategy}
     strat._last_signal_time = {}
     strat._daily_count = {}
     strat.signals = []
@@ -145,3 +162,36 @@ def test_native_entry_propagates_max_hold_seconds():
         f"{strat._current_position.exit_config.max_hold_seconds}. "
         f"ExitConfig() default=0 is the known bug."
     )
+
+
+# ── FIX 4a: allowed_market_modes threaded on BOTH lanes ─────────────────────────
+# A regression that drops the allowed_market_modes kwarg on EITHER lane (native or
+# compat) must fail a test — previously only asserted by source-reading. The block
+# is now hoisted above the native/compat branch (FIX 4b), so both lanes share it,
+# but each lane is still exercised so a future re-split can't silently drop it.
+
+def test_native_entry_threads_allowed_market_modes():
+    """Native lane: _current_position carries strategy.allowed_market_modes."""
+    strat = _bare_native_strategy(
+        ExitConfig(), sim=None, allowed_market_modes=["RANGE"]
+    )
+    strat._submit_native_entry = Mock(return_value=True)
+    strat._evaluate(now_ms=1_000.0)
+    assert strat._current_position is not None
+    assert strat._current_position.allowed_market_modes == ["RANGE"], (
+        "native lane must thread strategy.allowed_market_modes, not default it"
+    )
+
+
+def test_compat_entry_threads_allowed_market_modes():
+    """Compat lane (TradeSimulator): _current_position carries the same value."""
+    sim = Mock()
+    strat = _bare_native_strategy(
+        ExitConfig(), sim=sim, allowed_market_modes=["RANGE"]
+    )
+    strat._evaluate(now_ms=1_000.0)
+    assert strat._current_position is not None
+    assert strat._current_position.allowed_market_modes == ["RANGE"], (
+        "compat lane must thread strategy.allowed_market_modes, not default it"
+    )
+    sim.on_signal.assert_called_once()

@@ -13,6 +13,7 @@ from __future__ import annotations
 
 from typing import List
 
+from backend_nautilus.registry.bridge import ACTIVE_MODULES
 from backend_nautilus.signals.models import (
     ExitCondition,
     MarketMode,
@@ -71,6 +72,17 @@ VALID_TAKE_PROFIT_TYPES = {
 }
 
 VALID_MARKET_MODES = {m.value for m in MarketMode}
+
+# FIX 5 (A-LOW2 typo masking): the set of module NAMES that EXIST at all — the
+# union of every backtest mode's active set (general/orderflow/technical/depth),
+# read from the canonical bridge registry so this stays in sync automatically.
+# This is module-NAME validity (does the module exist?), which is DISTINCT from
+# module ACTIVE-for-this-run (per backtest mode) that trigger_evaluator enforces.
+# A typo'd module name (e.g. "geenral") would otherwise be indistinguishable from
+# a genuinely-inactive module: an OPTIONAL condition on it silently degrades to
+# False (A-LOW2 parity), starving the optional bucket without a peep. Reject the
+# typo loudly at load instead.
+KNOWN_MODULES: frozenset[str] = frozenset().union(*ACTIVE_MODULES.values())
 
 # Keys the loader dereferences on every condition dict (`c["module"]`, etc.).
 # A condition missing any of these raises an opaque KeyError during construction
@@ -223,6 +235,22 @@ def validate_and_normalize_strategy(
                 f"esperado uno de {sorted(VALID_OPERATORS)}"
             )
 
+    # ── FIX 5: module NAME validity (typo guard) on every condition ───────────
+    # A condition on an unknown/typo'd module NAME (not one of general/orderflow/
+    # technical/depth) would silently degrade to False for an OPTIONAL condition
+    # (A-LOW2 backtest↔live parity) — masking a config typo as a genuinely-inactive
+    # module. Reject it loudly at load. NOTE: this is module-NAME validity, NOT
+    # module ACTIVE-for-this-run — trigger_evaluator still handles the per-mode
+    # active gate (e.g. 'depth' inactive in 'precise') separately.
+    for ctx, cond in all_conditions:
+        if cond.module not in KNOWN_MODULES:
+            _fail(
+                f"{ctx}: módulo '{cond.module}' desconocido "
+                f"(condición '{cond.description}'); esperado uno de "
+                f"{sorted(KNOWN_MODULES)}. ¿Typo? Un nombre de módulo inválido "
+                f"degradaría la condición a False en silencio (paridad A-LOW2)."
+            )
+
     # ── stop_loss REQUIRED + type whitelist ──────────────────────────────────
     # A3 defense-in-depth at load time: an ENTRY with an uncomputable stop is a
     # naked position. A YAML that OMITS stop_loss entirely would otherwise load
@@ -286,11 +314,47 @@ def validate_and_normalize_strategy(
                 f"[0, {n_optional}] (hay {n_optional} condiciones opcionales)"
             )
 
-    # ── no conditions at all → reject (supports A2 vacuous-True fix) ──────────
-    if not strategy.required_conditions and n_optional == 0:
+    # ── FIX 1: no EFFECTIVE entry gate → reject (closes the always-fire hole) ─
+    # A strategy fires when required_conditions (AND) pass AND optional_conditions
+    # pass (>= min_required of N). Empty required is vacuously True — a LEGIT
+    # N-of-M-only strategy — but ONLY when the optional gate is real
+    # (min_required >= 1). If required is empty AND the optional gate is vacuous
+    # too (no optional_conditions, OR min_required == 0), BOTH gates are vacuously
+    # true → the strategy would emit an entry EVERY cycle with zero signal basis.
+    # Before FIX 1 the legacy 'required-non-empty' error blocked this; A2 demoted
+    # that error, so the canonical layer must reject it here at the SOURCE (guards
+    # both /validate-yaml and the CLI loader).
+    #
+    # The two LEGIT cases stay valid:
+    #   (a) empty required + min_required >= 1  → real N-of-M gate.
+    #   (b) NON-empty required + min_required 0 → the required conditions ARE the
+    #       gate (7 real YAMLs use min_required 0 as an optional booster).
+    opt = strategy.optional_conditions
+    no_effective_optional_gate = opt is None or opt.min_required == 0
+    if not strategy.required_conditions and no_effective_optional_gate:
+        if opt is None or n_optional == 0:
+            _fail(
+                "sin condiciones: no hay required_conditions ni optional_conditions "
+                "efectivas — una estrategia sin ninguna condición nunca puede "
+                "disparar (config muerta)"
+            )
         _fail(
-            "sin condiciones: no hay required_conditions ni optional_conditions — "
-            "una estrategia sin ninguna condición nunca puede disparar (config muerta)"
+            "estrategia sin gate de entrada: required_conditions vacío y "
+            "min_required=0 → dispararía en cada ciclo sin base de señal. "
+            "Agregá al menos una required_condition o subí min_required a >= 1."
+        )
+
+    # An EXPLICITLY-empty allowed_market_modes is a DEAD strategy: the entry gate
+    # (trigger_evaluator) requires context.market_mode in allowed_market_modes, so
+    # [] can never match → the strategy NEVER enters. Symmetric with the "no entry
+    # gate" reject above (dead config → fail-closed). Absent defaults to all 4 modes
+    # (= no restriction), which is fine — only an explicit [] is rejected.
+    if isinstance(raw_data.get("allowed_market_modes"), list) and not raw_data["allowed_market_modes"]:
+        _fail(
+            "allowed_market_modes vacío: la entrada exige context.market_mode ∈ "
+            "allowed_market_modes → una lista vacía nunca matchea y la estrategia "
+            "NUNCA entra (config muerta). Quitá el campo (= sin restricción de modo) "
+            "o listá al menos un modo."
         )
 
     # ── cooldown_seconds / max_daily_trades: coerce int, >= 0, warn on 0 ──────

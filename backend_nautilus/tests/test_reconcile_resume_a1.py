@@ -1,0 +1,130 @@
+"""FIX 2 — live-resume must thread allowed_market_modes (A1 macro safety net).
+
+reconcile_resume used to rebuild the resumed OpenPosition WITHOUT
+allowed_market_modes → after a live restart, A1's context_invalidation was
+silently disabled for the resumed position, while a backtest over the same window
+WOULD close it on a regime flip → backtest↔live divergence.
+
+FIX 2 re-derives allowed_market_modes AND exit_config from the LOADED strategy
+(by strategy_name) so the resumed position carries the SAME macro safety net a
+fresh entry would.
+"""
+from __future__ import annotations
+
+from unittest.mock import MagicMock
+
+from backend_nautilus.signals.context_state import ContextState
+from backend_nautilus.signals.exit_manager import ExitManager
+from backend_nautilus.signals.strategy_loader import (
+    parse_strategy_dict,
+)
+from backend_nautilus.signals.strategy_validator import validate_and_normalize_strategy
+from backend_nautilus.signals.yaml_signal_strategy import YAMLSignalStrategy
+
+
+_NOW_MS = 1_700_000_000_000.0
+
+
+def _real_strategy(allowed_modes):
+    d = {
+        "name": "resume_strat",
+        "direction": "LONG",
+        "required_conditions": [
+            {
+                "module": "general",
+                "indicator": "ohlcv_close",
+                "operator": ">",
+                "value": 1.0,
+                "description": "d",
+            }
+        ],
+        "stop_loss": {"type": "fixed_pct", "value": 0.5},
+        "allowed_market_modes": list(allowed_modes),
+        "exit_config": {"context_invalidation": True, "max_hold_seconds": 0},
+    }
+    parsed = parse_strategy_dict(d, source="resume_strat")
+    return validate_and_normalize_strategy(parsed, d, source="resume_strat")
+
+
+def _bare_strategy(loaded_strategy) -> YAMLSignalStrategy:
+    strat = YAMLSignalStrategy.__new__(YAMLSignalStrategy)
+    strat._strategies = {loaded_strategy.name: loaded_strategy}
+    strat._current_position = None
+    strat._pending_native_exit = None
+    strat._pending_native_exit_reason = None
+    return strat
+
+
+def _position_payload() -> dict:
+    return {
+        "strategy_name": "resume_strat",
+        "side": "LONG",
+        "entry_price": 100_000.0,
+        "entry_time_ms": _NOW_MS,
+        "initial_sl": 90_000.0,
+        "current_sl": 90_000.0,
+        "tp1_price": 200_000.0,
+        "tp2_price": None,
+        "position_size_pct": 100.0,
+    }
+
+
+def _ctx(mode: str) -> ContextState:
+    ctx = ContextState()
+    ctx.market_mode = mode
+    return ctx
+
+
+def test_resume_carries_allowed_market_modes():
+    """The resumed position re-derives allowed_market_modes from the strategy."""
+    strat = _bare_strategy(_real_strategy(["TRENDING_BULLISH", "RANGE"]))
+    strat.reconcile_resume(_position_payload())
+    assert strat._current_position is not None
+    assert strat._current_position.allowed_market_modes == ["TRENDING_BULLISH", "RANGE"]
+    # exit_config is also threaded (A1 requires exit_on_context_invalidation=True).
+    assert strat._current_position.exit_config is not None
+    assert strat._current_position.exit_config.exit_on_context_invalidation is True
+
+
+def test_resumed_position_closes_on_disallowed_mode():
+    """A1 closes the RESUMED position on a regime flip outside the allowed set —
+    mirrors the entry-path behavior (would diverge from backtest before FIX 2)."""
+    strat = _bare_strategy(_real_strategy(["TRENDING_BULLISH", "RANGE"]))
+    strat.reconcile_resume(_position_payload())
+
+    em = ExitManager(registry=MagicMock(), freshness_tracker=None)
+    em.registry.get.return_value = None
+    result = em.check_exit(
+        position=strat._current_position,
+        current_price=100_500.0,
+        context=_ctx("TRENDING_BEARISH"),  # outside allowed set
+        now_ms=_NOW_MS,
+    )
+    assert result is not None and result.reason == "context_invalidation"
+
+
+def test_resumed_position_holds_on_allowed_mode():
+    """A1 does NOT close the resumed position while the mode is inside the set."""
+    strat = _bare_strategy(_real_strategy(["TRENDING_BULLISH", "RANGE"]))
+    strat.reconcile_resume(_position_payload())
+
+    em = ExitManager(registry=MagicMock(), freshness_tracker=None)
+    em.registry.get.return_value = None
+    result = em.check_exit(
+        position=strat._current_position,
+        current_price=100_500.0,
+        context=_ctx("TRENDING_BULLISH"),
+        now_ms=_NOW_MS,
+    )
+    assert result is None
+
+
+def test_resume_unknown_strategy_falls_back_to_no_restriction():
+    """Resume against an unknown strategy_name → empty allowed set (no A1 close)."""
+    strat = YAMLSignalStrategy.__new__(YAMLSignalStrategy)
+    strat._strategies = {}  # strategy not loaded
+    strat._current_position = None
+    strat._pending_native_exit = None
+    strat._pending_native_exit_reason = None
+    strat.reconcile_resume(_position_payload())
+    assert strat._current_position.allowed_market_modes == []
