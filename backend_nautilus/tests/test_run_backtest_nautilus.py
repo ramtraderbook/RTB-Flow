@@ -514,9 +514,28 @@ def test_momentum_long_advisory_unsupported_includes_liq_indicators():
     assert len(liq_in_plan) >= 1, "liq_* must appear in advisory_plan.unsupported"
 
 
+def _strategy_references_depth(strat_name: str) -> bool:
+    """True if the strategy has ANY condition on the `depth` module. Used to scope
+    the advisory depth-actor carve-out to ONLY depth-referencing strategies."""
+    from backend_nautilus.signals.strategy_loader import load_strategies
+
+    loaded = load_strategies(str(STRAT_DIR), strategy_name=strat_name)
+    strat = loaded.get(strat_name) or next(iter(loaded.values()), None)
+    if strat is None:
+        return False
+    conds = list(strat.required_conditions) + list(strat.exit_conditions)
+    if strat.optional_conditions is not None:
+        conds += list(strat.optional_conditions.conditions)
+    return any(getattr(c, "module", None) == "depth" for c in conds)
+
+
 def test_advisory_plan_is_subset_of_runtime_plan():
     """Advisory dependency plan actors must be a subset of the runtime full plan."""
     from scripts.run_backtest_nautilus import _resolve_actor_plan_metadata
+
+    _DEPTH_ACTORS = {
+        "DepthSnapshotActor", "WallActor", "StackingActor", "ExhaustionActor",
+    }
 
     for strat_name in ["momentum_long", DIAG_STRATEGY]:
         metadata = _resolve_actor_plan_metadata(
@@ -527,9 +546,33 @@ def test_advisory_plan_is_subset_of_runtime_plan():
         runtime_actors = set(metadata["plan"].get("actors", []))
         advisory_actors = set(metadata["advisory_plan"].get("actors", []))
         extra = advisory_actors - runtime_actors
-        assert not extra, (
-            f"'{strat_name}': advisory plan has actors NOT in runtime plan: {extra}"
-        )
+
+        # Depth actors (DepthSnapshotActor/WallActor/StackingActor/ExhaustionActor)
+        # are now ported (SCREENING-only) and are OPT-IN ONLY via the dependency
+        # (advisory) plan — the `full_canonical` runtime plan deliberately EXCLUDES
+        # them (see _abort_if_compat_drops_depth docstring + CLAUDE.md). So for a
+        # depth-REFERENCING strategy the advisory plan is a SUPERSET of runtime by
+        # exactly those depth actors — intentional, not a leak.
+        #
+        # TIGHTENED (FIX 6a): the carve-out applies ONLY to strategies that
+        # actually reference the depth module. A depth actor leaking into a
+        # PURE-ORDERFLOW strategy's advisory plan is a real bug and must still fail
+        # — for those strategies the FULL extra set (incl. any depth actor) must
+        # be empty.
+        if _strategy_references_depth(strat_name):
+            non_depth_extra = extra - _DEPTH_ACTORS
+            assert not non_depth_extra, (
+                f"'{strat_name}': advisory plan has NON-depth actors NOT in runtime "
+                f"plan: {non_depth_extra} (depth actors {extra & _DEPTH_ACTORS} are "
+                f"opt-in-only and legitimately absent from full_canonical runtime)"
+            )
+        else:
+            assert not extra, (
+                f"'{strat_name}' does NOT reference the depth module, so its "
+                f"advisory plan must be a strict subset of runtime — no exempted "
+                f"actors allowed. Leaked actors: {extra} "
+                f"(depth leak: {extra & _DEPTH_ACTORS})"
+            )
 
 
 def test_runtime_plan_always_full_canonical():
@@ -2108,6 +2151,10 @@ primary_timeframe: "5m"
 cooldown_seconds: 300
 max_daily_trades: 10
 
+stop_loss:
+  type: "fixed_pct"
+  value: 0.5
+
 required_conditions:
   - module: "depth"
     indicator: "dom_mid_price"
@@ -2126,6 +2173,10 @@ enabled: true
 primary_timeframe: "5m"
 cooldown_seconds: 300
 max_daily_trades: 10
+
+stop_loss:
+  type: "fixed_pct"
+  value: 0.5
 
 required_conditions:
   - module: "general"
@@ -2204,7 +2255,13 @@ class TestCompatDepthDropGuard:
             tmp_path, _COMPAT_NON_DEPTH_STRATEGY_NAME, _COMPAT_NON_DEPTH_STRATEGY_YAML,
             planner_mode=PlannerMode.COMPAT,
         )
-        assert not plan.actor_trust_tiers
+        # Assert on the DEPTH-only subset (`depth_actor_trust_tiers`) — the exact
+        # predicate the guard uses — not the general `actor_trust_tiers`. A non-depth
+        # strategy still pulls the canonical ChangepointActor, which is SCREENING-tier
+        # for promotion-honesty but is NOT a depth actor, so `actor_trust_tiers` is no
+        # longer empty. What matters here is that NO depth actor is present, hence the
+        # guard has nothing to drop and must never fire.
+        assert not plan.depth_actor_trust_tiers
         dependency_plan_active = False
 
         # Must not raise — no depth to drop.

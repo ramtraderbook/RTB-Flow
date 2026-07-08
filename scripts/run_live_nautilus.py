@@ -2212,6 +2212,28 @@ def main() -> None:
     strategy_path = _find_strategy_file(args.strategies_dir, args.strategy)
     log.info("Strategy: %s (%s)", args.strategy, strategy_path)
 
+    # SINGLE-RUN fail-closed pre-flight: strict=True raises a loud, actionable
+    # ValueError if the REQUESTED strategy file is malformed, instead of the live
+    # node coming up with a silently-tolerant load that emits 0 signals. This is a
+    # single-strategy CLI entrypoint — the tolerant default (strict=False) is only
+    # for the Cribado batch, which is never on this path.
+    from backend_nautilus.signals.strategy_loader import load_strategies as _load_strict
+    from backend_nautilus.signals.strategy_validator import StrategyValidationError
+    try:
+        _load_strict(args.strategies_dir, strategy_name=args.strategy, strict=True)
+    except (ValueError, StrategyValidationError) as exc:
+        # strict=True re-raises ValueError (generic build error) or
+        # StrategyValidationError (structural config error). Present a clean,
+        # actionable message + exit(2) — matching the other CLI guards above —
+        # instead of an uncaught traceback. Fail-loud, just better presented.
+        print(
+            f"ERROR: strategy '{args.strategy}' is invalid and cannot be "
+            f"launched live: {exc}. Fix the YAML (or pick a valid --strategy) "
+            "and re-run.",
+            file=sys.stderr,
+        )
+        sys.exit(2)
+
     # ── API keys ──────────────────────────────────────────────────────────────
     if args.testnet:
         # Testnet requires SEPARATE testnet keys (demo-fapi.binance.com).

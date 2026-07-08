@@ -1448,8 +1448,32 @@ def main() -> None:
         plan_for_strategies,
     )
     from backend_nautilus.signals.strategy_loader import load_strategies
+    from backend_nautilus.signals.strategy_validator import StrategyValidationError
 
-    strategies_for_plan = load_strategies(args.strategies_dir, strategy_name=args.strategy)
+    # SINGLE-RUN fail-closed: strict=True so a malformed/broken REQUESTED strategy
+    # fails loud here instead of resolving to {} and running the backtest with 0
+    # signals (indistinguishable from "no edge"). The Cribado BATCH evaluator
+    # loads with the tolerant default (strict=False) and is unaffected — one bad
+    # candidate must not abort a 100-1000 strategy screen.
+    #
+    # strict=True re-raises ValueError (generic build error: yaml syntax, etc.)
+    # or StrategyValidationError (structural config error: bad operator, base_pct
+    # <=0, ...). Present it as a clean, actionable message + exit(1), consistent
+    # with the other CLI error paths (BLOCKED gate below), instead of dumping a
+    # raw traceback.
+    try:
+        strategies_for_plan = load_strategies(
+            args.strategies_dir, strategy_name=args.strategy, strict=True
+        )
+    except (ValueError, StrategyValidationError) as exc:
+        print(f"\n{'='*60}")
+        print("BACKTEST BLOCKED — invalid strategy")
+        print(f"{'='*60}")
+        print(f"  Strategy:  {args.strategy}")
+        print(f"  Reason:    {exc}")
+        print("\n  Fix the YAML (or pick a valid --strategy) and re-run.")
+        print(f"{'='*60}\n")
+        sys.exit(1)
     planner_mode = PlannerMode(args.planner_mode)
     plan = plan_for_strategies(
         strategies_for_plan.values(),

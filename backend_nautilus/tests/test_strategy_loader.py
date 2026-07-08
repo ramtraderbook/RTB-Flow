@@ -133,3 +133,186 @@ def test_duplicate_strategy_name_raises():
         # Names both conflicting files and the duplicated strategy name.
         assert "dup" in msg
         assert "a_first.yaml" in msg and "b_second.yaml" in msg
+
+
+# ── GROUP B — loader fail-open silent-skip fixes ─────────────────────────────
+
+_YAML_NULL_EXIT_FIELD = """\
+name: null_exit_field
+version: "2.0"
+description: "Test strategy"
+direction: LONG
+required_conditions:
+  - module: general
+    indicator: price_above_vwap
+    operator: ">"
+    value: true
+    description: "price > vwap"
+stop_loss:
+  type: "fixed_pct"
+  value: 0.5
+exit_config:
+  max_hold_seconds:
+  tp1_close_pct:
+  trailing:
+    pct:
+    activation_rr:
+"""
+
+
+def test_null_exit_config_field_loads_with_default():
+    """GROUP B — a PRESENT-but-null numeric exit_config field (`max_hold_seconds:`
+    with no value) must LOAD with the default, not silently vanish. `.get(k, d)`
+    returns None for a present-null key, and int(None)/float(None) would raise →
+    swallowed by the generic except → strategy silently dropped."""
+    with tempfile.TemporaryDirectory() as tmpdir:
+        (Path(tmpdir) / "null_exit_field.yaml").write_text(_YAML_NULL_EXIT_FIELD)
+        strategies = load_strategies(tmpdir, strategy_name="null_exit_field")
+        assert "null_exit_field" in strategies, (
+            "strategy with a present-null exit_config field must NOT be dropped"
+        )
+        ec = strategies["null_exit_field"].exit_config
+        # Present-None coerced to the same defaults as absent.
+        assert ec.max_hold_seconds == 0
+        assert ec.tp1_close_pct == 50.0
+        assert ec.trailing_pct == 0.3
+        assert ec.trailing_activation_rr == 1.0
+
+
+def test_broken_single_strategy_request_raises_with_strict():
+    """GROUP B / FIX 1 — a genuinely broken-YAML SINGLE-strategy request under
+    strict=True (the single-run CLI mode) must RAISE ValueError, not return {} (a
+    0-signal 'success' indistinguishable from 'no edge')."""
+    with tempfile.TemporaryDirectory() as tmpdir:
+        # Invalid YAML syntax (unclosed bracket) → yaml.safe_load raises.
+        (Path(tmpdir) / "broken.yaml").write_text("name: broken\nrequired_conditions: [\n")
+        # pin the contract to ValueError specifically (not the catch-all Exception).
+        with pytest.raises(ValueError) as excinfo:
+            load_strategies(tmpdir, strategy_name="broken", strict=True)
+        assert "broken" in str(excinfo.value)
+
+
+def test_broken_single_strategy_request_tolerant_by_default():
+    """FIX 1 — the DEFAULT (strict=False) named request is TOLERANT: a broken file
+    is skipped-with-log and yields {} (no raise). This is the behavior the Cribado
+    BATCH evaluator loop depends on — one malformed candidate must NOT abort a
+    100-1000 strategy screen with an unhandled traceback."""
+    with tempfile.TemporaryDirectory() as tmpdir:
+        (Path(tmpdir) / "broken.yaml").write_text("name: broken\nrequired_conditions: [\n")
+        strategies = load_strategies(tmpdir, strategy_name="broken")  # default strict=False
+        assert strategies == {}
+
+
+def test_broken_yaml_in_directory_load_is_tolerated():
+    """GROUP B — the WHOLE-directory load (no strategy_name) keeps its
+    skip-with-error-log tolerance: one bad file must not abort loading the rest."""
+    with tempfile.TemporaryDirectory() as tmpdir:
+        (Path(tmpdir) / "good.yaml").write_text(_MINIMAL_YAML.format(name="good"))
+        (Path(tmpdir) / "broken.yaml").write_text("name: broken\nrequired_conditions: [\n")
+        strategies = load_strategies(tmpdir)  # no strategy_name → tolerant
+        assert "good" in strategies
+        assert "broken" not in strategies
+
+
+def test_batch_loop_tolerates_one_broken_candidate():
+    """FIX 1 (regression) — simulate the nautilus_cache_evaluator batch pattern:
+    load_strategies(dir, strategy_name=name) called in a LOOP over candidates with
+    the tolerant default. One malformed candidate must be skipped (no raise) while
+    every good candidate still loads."""
+    with tempfile.TemporaryDirectory() as tmpdir:
+        (Path(tmpdir) / "alpha.yaml").write_text(_MINIMAL_YAML.format(name="alpha"))
+        (Path(tmpdir) / "beta.yaml").write_text(_MINIMAL_YAML.format(name="beta"))
+        (Path(tmpdir) / "gamma.yaml").write_text(_MINIMAL_YAML.format(name="gamma"))
+        (Path(tmpdir) / "broken.yaml").write_text("name: broken\nrequired_conditions: [\n")
+
+        candidate_names = ["alpha", "beta", "broken", "gamma"]
+        loaded_names: list[str] = []
+        for name in candidate_names:
+            # Mirrors _raise_if_depth_actors_required / _build_strategy_context:
+            # default strict=False — must never raise on the broken candidate.
+            loaded = load_strategies(tmpdir, strategy_name=name)
+            loaded_names.extend(loaded.keys())
+
+        assert sorted(loaded_names) == ["alpha", "beta", "gamma"]
+        assert "broken" not in loaded_names
+
+
+# ── FIX 1 (residual CRITICAL) — StrategyValidationError must ALSO honor `strict` ──
+# The YAML-syntax broken file above is caught by the GENERIC except. Group E's
+# position_size / fixed_usd validation raises StrategyValidationError on inputs
+# that previously loaded (base_pct<=0, bad fixed_usd_amount, NaN/Inf). That is a
+# DIFFERENT exception channel — these tests pin that the batch/tolerant default
+# skips-with-log for a STRUCTURALLY-INVALID candidate (no raise), while the
+# single-run strict path still fails closed.
+
+# A structurally-invalid strategy: base_pct: -1 is caught by validate_and_normalize
+# (a non-positive convergence base_pct is a sizing error), raising
+# StrategyValidationError — NOT a YAML syntax error.
+_YAML_STRUCTURALLY_INVALID = """\
+name: {name}
+version: "2.0"
+description: "Structurally invalid: negative base_pct"
+direction: LONG
+required_conditions:
+  - module: general
+    indicator: price_above_vwap
+    operator: ">"
+    value: true
+    description: "price > vwap"
+stop_loss:
+  type: "fixed_pct"
+  value: 0.5
+position_size:
+  base_pct: -1
+"""
+
+
+def test_structurally_invalid_candidate_skipped_under_tolerant_default():
+    """FIX 1 — a StructurallyInvalid candidate (position_size.base_pct: -1 →
+    StrategyValidationError, NOT a YAML syntax error) must be SKIPPED under the
+    tolerant default (strict=False), exactly like a generic build error. Proves
+    the batch cannot be aborted through the validation-exception channel."""
+    with tempfile.TemporaryDirectory() as tmpdir:
+        (Path(tmpdir) / "alpha.yaml").write_text(_MINIMAL_YAML.format(name="alpha"))
+        (Path(tmpdir) / "beta.yaml").write_text(_MINIMAL_YAML.format(name="beta"))
+        (Path(tmpdir) / "invalid.yaml").write_text(
+            _YAML_STRUCTURALLY_INVALID.format(name="invalid")
+        )
+
+        candidate_names = ["alpha", "invalid", "beta"]
+        loaded_names: list[str] = []
+        for name in candidate_names:
+            # Tolerant default — must NOT raise on the structurally-invalid one.
+            loaded = load_strategies(tmpdir, strategy_name=name)
+            loaded_names.extend(loaded.keys())
+
+        assert sorted(loaded_names) == ["alpha", "beta"]
+        assert "invalid" not in loaded_names
+
+
+def test_structurally_invalid_candidate_skipped_in_directory_load():
+    """FIX 1 — the WHOLE-directory load (no strategy_name) also tolerates a
+    structurally-invalid file: good ones load, the invalid one is skipped, no
+    raise."""
+    with tempfile.TemporaryDirectory() as tmpdir:
+        (Path(tmpdir) / "good.yaml").write_text(_MINIMAL_YAML.format(name="good"))
+        (Path(tmpdir) / "invalid.yaml").write_text(
+            _YAML_STRUCTURALLY_INVALID.format(name="invalid")
+        )
+        strategies = load_strategies(tmpdir)  # tolerant default
+        assert "good" in strategies
+        assert "invalid" not in strategies
+
+
+def test_structurally_invalid_candidate_raises_under_strict():
+    """FIX 1 — the SAME structurally-invalid file, requested by name under
+    strict=True (single-run CLI), MUST fail closed (raise). The single-run path
+    must never resolve a malformed requested strategy to {} and run 0 signals."""
+    from backend_nautilus.signals.strategy_validator import StrategyValidationError
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        (Path(tmpdir) / "invalid.yaml").write_text(
+            _YAML_STRUCTURALLY_INVALID.format(name="invalid")
+        )
+        with pytest.raises(StrategyValidationError):
+            load_strategies(tmpdir, strategy_name="invalid", strict=True)

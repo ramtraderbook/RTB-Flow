@@ -11,6 +11,7 @@ already-parsed Strategy object plus the raw YAML dict.
 """
 from __future__ import annotations
 
+import math
 from typing import List
 
 from backend_nautilus.registry.bridge import ACTIVE_MODULES
@@ -89,6 +90,18 @@ KNOWN_MODULES: frozenset[str] = frozenset().union(*ACTIVE_MODULES.values())
 # (silently dropped by the loader's generic except) — precheck turns it into a
 # clear, strategy-named StrategyValidationError instead.
 _REQUIRED_CONDITION_KEYS = ("module", "indicator", "operator", "value", "description")
+
+
+def _is_number(v) -> bool:
+    """True only for a FINITE real number. bool is an int subclass but is NOT a
+    valid numeric config value. NaN/Inf are numbers but slip past every ``<= 0`` /
+    ``< base_pct`` comparison (all False), so ``base_pct: .nan`` (YAML 1.1 parses
+    ``.nan``/``.inf``) would otherwise be silently ACCEPTED — reject them here."""
+    return (
+        isinstance(v, (int, float))
+        and not isinstance(v, bool)
+        and math.isfinite(v)
+    )
 
 
 def precheck_raw_strategy_shapes(raw_data: dict, name: str = "?") -> None:
@@ -356,6 +369,77 @@ def validate_and_normalize_strategy(
             "NUNCA entra (config muerta). Quitá el campo (= sin restricción de modo) "
             "o listá al menos un modo."
         )
+
+    # ── position_size sanity (convergence sizing) ────────────────────────────
+    # The validator otherwise has ZERO numeric checks on position_size. A degenerate
+    # size (base_pct<=0, per_extra_optional<0, max_pct<base_pct) or a non-numeric
+    # value ("5%") passes load, then downstream a computed size of 0.0/negative is
+    # SILENTLY coerced to 1%/100% via `... or 1.0`/`... or 100.0` (simulator.py,
+    # yaml_signal_strategy.py) — a sign-typo trades a silent 1% instead of failing
+    # loud, and a string crashes live mid-session. Reject at load. Only the
+    # convergence fields are validated (fixed_usd ignores base_pct/per/max, which
+    # keep their harmless defaults). Absent position_size → convergence defaults
+    # (all valid) → no false reject.
+    # raw position_size dict (present-null → {}) — used to tell an EXPLICIT
+    # max_pct apart from a parser DEFAULT (FIX 3 false-positive guard).
+    raw_ps = raw_data.get("position_size") if isinstance(raw_data, dict) else None
+    raw_ps = raw_ps if isinstance(raw_ps, dict) else {}
+
+    ps = strategy.position_size
+    if ps is not None and ps.sizing_mode == "convergence":
+        for ps_field in ("base_pct", "per_extra_optional", "max_pct"):
+            val = getattr(ps, ps_field)
+            if not _is_number(val):
+                _fail(
+                    f"position_size.{ps_field}={val!r} no es un número finito "
+                    f"(¿un string como '5%', o .nan/.inf?) — el sizing por "
+                    f"convergencia lo usaría como valor numérico y fallaría en "
+                    f"runtime."
+                )
+        if ps.base_pct <= 0:
+            _fail(
+                f"position_size.base_pct={ps.base_pct} debe ser > 0 (un base_pct "
+                f"<= 0 produce un size muerto que el fallback `or 1.0` convierte "
+                f"silenciosamente en 1%)."
+            )
+        if ps.per_extra_optional < 0:
+            _fail(
+                f"position_size.per_extra_optional={ps.per_extra_optional} no puede "
+                f"ser negativo (un booster negativo reduce el size al sumar "
+                f"convergencia — no tiene sentido)."
+            )
+        # FIX 3: only cross-check max_pct >= base_pct when max_pct was EXPLICITLY
+        # written in the YAML. A partial `position_size: {base_pct: 5.0}` gets the
+        # PARSER default max_pct (2.5) → cross-checking it would reject a value the
+        # user never wrote, blaming a phantom cap. An explicit max_pct < base_pct
+        # is still a real config error and is rejected.
+        if "max_pct" in raw_ps and ps.max_pct < ps.base_pct:
+            _fail(
+                f"position_size.max_pct={ps.max_pct} < base_pct={ps.base_pct}: el "
+                f"tope por debajo del base mata el sizing por convergencia "
+                f"(min(max_pct, base + extras) queda clavado en max_pct)."
+            )
+
+    # FIX 2c: fixed_usd sizing has the SAME silent-coercion footgun as convergence
+    # — a computed size of 0.0/negative/non-numeric fixed_usd_amount is masked by
+    # a downstream `... or 100.0` fallback (yaml_signal_strategy.py). Validate it
+    # is a finite number > 0 at load (rejects non-numeric string, null-coerced
+    # default is fine, <= 0, NaN/Inf).
+    if ps is not None and ps.sizing_mode == "fixed_usd":
+        amt = ps.fixed_usd_amount
+        if not _is_number(amt):
+            _fail(
+                f"position_size.fixed_usd_amount={amt!r} no es un número finito "
+                f"(¿un string, null, o .nan/.inf?) — el sizing fixed_usd lo usaría "
+                f"como monto y un valor inválido colapsaría al fallback `or 100.0` "
+                f"en silencio o fallaría en runtime."
+            )
+        if amt <= 0:
+            _fail(
+                f"position_size.fixed_usd_amount={amt} debe ser > 0 (un monto <= 0 "
+                f"produce un size muerto que el fallback `or 100.0` convierte "
+                f"silenciosamente en 100 USD)."
+            )
 
     # ── cooldown_seconds / max_daily_trades: coerce int, >= 0, warn on 0 ──────
     for field_name in ("cooldown_seconds", "max_daily_trades"):

@@ -128,3 +128,70 @@ def test_resume_unknown_strategy_falls_back_to_no_restriction():
     strat._pending_native_exit_reason = None
     strat.reconcile_resume(_position_payload())
     assert strat._current_position.allowed_market_modes == []
+
+
+def test_resume_null_convergence_score_does_not_crash():
+    """GROUP C — a persisted payload with `convergence_score: null` (present-None,
+    not absent) must resume cleanly. `int(None)` would raise; the null-safe
+    `_finite_resume_int` maps present-None (and any non-numeric / NaN) → the
+    default 0 (a real 0 also stays 0)."""
+    strat = _bare_strategy(_real_strategy(["TRENDING_BULLISH", "RANGE"]))
+    payload = _position_payload()
+    payload["convergence_score"] = None  # present, but null
+    strat.reconcile_resume(payload)
+    assert strat._current_position is not None
+    assert strat._current_position.convergence_score == 0
+
+
+def test_resume_real_convergence_score_preserved():
+    """A real (non-null) convergence_score survives the null-safe coercion."""
+    strat = _bare_strategy(_real_strategy(["TRENDING_BULLISH", "RANGE"]))
+    payload = _position_payload()
+    payload["convergence_score"] = 4
+    strat.reconcile_resume(payload)
+    assert strat._current_position.convergence_score == 4
+
+
+# ── FIX 5 — resume defensiveness on non-numeric / present-null payloads ───────
+
+def test_resume_string_convergence_score_falls_back_to_default():
+    """FIX 5 — a NON-numeric convergence_score ('x') in the payload must not crash
+    resume (unlike the prior `int(... or 0)`, which raised on a string). The new
+    `_finite_resume_int` mirrors `_finite_resume_float` → falls back to 0."""
+    strat = _bare_strategy(_real_strategy(["TRENDING_BULLISH", "RANGE"]))
+    payload = _position_payload()
+    payload["convergence_score"] = "x"  # non-numeric string
+    strat.reconcile_resume(payload)
+    assert strat._current_position is not None
+    assert strat._current_position.convergence_score == 0
+
+
+def test_resume_float_string_convergence_score_truncates():
+    """A float-valued string ('2.0') is accepted and int-truncated, like int()."""
+    strat = _bare_strategy(_real_strategy(["TRENDING_BULLISH", "RANGE"]))
+    payload = _position_payload()
+    payload["convergence_score"] = "2.0"
+    strat.reconcile_resume(payload)
+    assert strat._current_position.convergence_score == 2
+
+
+def test_resume_null_side_falls_through_to_direction():
+    """FIX 5 — a PRESENT-null `side` must not become str(None) == 'None' (a wrong
+    side matching no direction). It falls through to the persisted `direction`,
+    then 'LONG'."""
+    strat = _bare_strategy(_real_strategy(["TRENDING_BULLISH", "RANGE"]))
+    payload = _position_payload()
+    payload["side"] = None            # present, but null
+    payload["direction"] = "SHORT"    # fallback source
+    strat.reconcile_resume(payload)
+    assert strat._current_position.direction == "SHORT"
+
+
+def test_resume_null_side_and_direction_defaults_to_long():
+    """Present-null side AND no direction → defaults to 'LONG' (never 'None')."""
+    strat = _bare_strategy(_real_strategy(["TRENDING_BULLISH", "RANGE"]))
+    payload = _position_payload()
+    payload["side"] = None
+    payload.pop("direction", None)
+    strat.reconcile_resume(payload)
+    assert strat._current_position.direction == "LONG"

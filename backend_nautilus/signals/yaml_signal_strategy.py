@@ -513,6 +513,20 @@ class YAMLSignalStrategy(Strategy):
             return float(default)
         return result
 
+    @staticmethod
+    def _finite_resume_int(value: Any, default: int) -> int:
+        """Int sibling of _finite_resume_float: a non-numeric / null / NaN
+        persisted payload must not crash resume. int(float(x)) truncates a
+        float-valued string ("2.0") the same way int() would; any bad value
+        falls back to the default instead of raising."""
+        try:
+            result = float(value)
+        except (TypeError, ValueError):
+            return int(default)
+        if not math.isfinite(result):
+            return int(default)
+        return int(result)
+
     def reconcile_resume(self, position_data: dict) -> None:
         """Apply the A+C invariant for a resume reconciliation outcome.
 
@@ -555,7 +569,10 @@ class YAMLSignalStrategy(Strategy):
             )
         self._current_position = OpenPosition(
             strategy_name=strategy_name,
-            direction=str(position_data.get("side", position_data.get("direction", "LONG"))),
+            # A PRESENT-but-null `side` yields str(None) == "None" (a wrong side
+            # that matches no direction). `or` chains through: present-null side →
+            # persisted direction → "LONG".
+            direction=str(position_data.get("side") or position_data.get("direction") or "LONG"),
             entry_price=entry_price,
             entry_time_ms=self._finite_resume_float(position_data.get("entry_time_ms", 0.0), 0.0),
             initial_sl=initial_sl,
@@ -567,7 +584,11 @@ class YAMLSignalStrategy(Strategy):
                 else None
             ),
             position_size_pct=self._finite_resume_float(position_data.get("position_size_pct", 100.0), 100.0),
-            convergence_score=int(position_data.get("convergence_score", 0)),
+            # Null-safe like every other numeric field above: a persisted payload
+            # with `convergence_score: null` OR a non-numeric string ("x") must not
+            # crash resume. `_finite_resume_int` mirrors `_finite_resume_float` —
+            # any bad value (None, "x", NaN) falls back to 0.
+            convergence_score=self._finite_resume_int(position_data.get("convergence_score"), 0),
             trailing_activated=bool(position_data.get("trailing_activated", False)),
             highest_price=self._finite_resume_float(position_data.get("highest_price", entry_price), entry_price),
             lowest_price=self._finite_resume_float(position_data.get("lowest_price", entry_price), entry_price),

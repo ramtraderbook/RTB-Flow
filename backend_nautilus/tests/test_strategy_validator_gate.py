@@ -170,3 +170,177 @@ def test_all_real_yamls_still_load():
         f"expected all {len(yaml_files)} real YAMLs to load, got {len(loaded)}: "
         f"{sorted(loaded)}"
     )
+
+
+# ── GROUP E — position_size sanity (convergence sizing) ──────────────────────
+
+def _strategy_with_position_size(ps: dict) -> dict:
+    return {
+        "name": "ps_probe",
+        "direction": "LONG",
+        "required_conditions": [_cond()],
+        "stop_loss": dict(_STOP_LOSS),
+        "position_size": ps,
+    }
+
+
+def test_group_e_base_pct_zero_rejected():
+    """base_pct <= 0 is a dead entry that the `or 1.0` fallback silently turns
+    into 1% — reject it loudly at load."""
+    with pytest.raises(StrategyValidationError, match="base_pct"):
+        _validate(_strategy_with_position_size({"base_pct": 0, "max_pct": 5.0}))
+
+
+def test_group_e_base_pct_negative_rejected():
+    with pytest.raises(StrategyValidationError, match="base_pct"):
+        _validate(_strategy_with_position_size({"base_pct": -5, "max_pct": 5.0}))
+
+
+def test_group_e_negative_per_extra_optional_rejected():
+    with pytest.raises(StrategyValidationError, match="per_extra_optional"):
+        _validate(_strategy_with_position_size(
+            {"base_pct": 1.0, "per_extra_optional": -3, "max_pct": 5.0}
+        ))
+
+
+def test_group_e_max_pct_below_base_rejected():
+    """A cap below base silently kills convergence sizing (min(max, base+extras)
+    is clamped to max)."""
+    with pytest.raises(StrategyValidationError, match="max_pct"):
+        _validate(_strategy_with_position_size({"base_pct": 5.0, "max_pct": 1.0}))
+
+
+def test_group_e_string_base_pct_rejected():
+    """A non-numeric value ('5%') would crash live mid-session — reject at load."""
+    with pytest.raises(StrategyValidationError, match="base_pct"):
+        _validate(_strategy_with_position_size({"base_pct": "5%", "max_pct": 5.0}))
+
+
+def test_group_e_valid_convergence_position_size_accepted():
+    """A sane convergence position_size must still load."""
+    _validate(_strategy_with_position_size(
+        {"base_pct": 1.0, "per_extra_optional": 0.5, "max_pct": 3.0}
+    ))
+
+
+def test_group_e_absent_position_size_accepted():
+    """No position_size → convergence defaults (all valid) → no false reject."""
+    d = {
+        "name": "ps_absent",
+        "direction": "LONG",
+        "required_conditions": [_cond()],
+        "stop_loss": dict(_STOP_LOSS),
+    }
+    _validate(d)
+
+
+def test_group_e_fixed_usd_ignores_convergence_fields():
+    """fixed_usd sizing doesn't use base_pct/max_pct — a stray value there must
+    not trip the convergence gate."""
+    _validate(_strategy_with_position_size(
+        {"sizing_mode": "fixed_usd", "fixed_usd_amount": 100.0}
+    ))
+
+
+# ── FIX 2c — fixed_usd_amount finite > 0 gate ────────────────────────────────
+
+def test_group_e_fixed_usd_amount_zero_rejected():
+    """fixed_usd_amount <= 0 is a dead size masked by the `or 100.0` fallback."""
+    with pytest.raises(StrategyValidationError, match="fixed_usd_amount"):
+        _validate(_strategy_with_position_size(
+            {"sizing_mode": "fixed_usd", "fixed_usd_amount": 0}
+        ))
+
+
+def test_group_e_fixed_usd_amount_negative_rejected():
+    with pytest.raises(StrategyValidationError, match="fixed_usd_amount"):
+        _validate(_strategy_with_position_size(
+            {"sizing_mode": "fixed_usd", "fixed_usd_amount": -50}
+        ))
+
+
+def test_group_e_fixed_usd_amount_string_rejected():
+    """A non-numeric fixed_usd_amount ('100') passes through parse unchanged and is
+    rejected at the gate (not crashed opaquely at parse)."""
+    with pytest.raises(StrategyValidationError, match="fixed_usd_amount"):
+        _validate(_strategy_with_position_size(
+            {"sizing_mode": "fixed_usd", "fixed_usd_amount": "100"}
+        ))
+
+
+def test_group_e_fixed_usd_amount_null_coerced_to_default():
+    """A PRESENT-null fixed_usd_amount is null-coerced to the 100.0 default at
+    parse → accepted (must NOT crash or be dropped)."""
+    _validate(_strategy_with_position_size(
+        {"sizing_mode": "fixed_usd", "fixed_usd_amount": None}
+    ))
+
+
+def test_group_e_fixed_usd_amount_absent_accepted():
+    """fixed_usd with no amount → default 100.0 → accepted."""
+    _validate(_strategy_with_position_size({"sizing_mode": "fixed_usd"}))
+
+
+# ── FIX 3 — partial position_size false-positive (max_pct default) ────────────
+
+def test_group_e_base_pct_explicit_max_pct_absent_accepted():
+    """`position_size: {base_pct: 5.0}` with NO max_pct must NOT be rejected for a
+    PARSER-default max_pct (2.5) below base — the user never wrote a cap."""
+    _validate(_strategy_with_position_size({"base_pct": 5.0}))
+
+
+def test_group_e_base_pct_explicit_smaller_max_pct_rejected():
+    """An EXPLICIT max_pct < base_pct is still a real config error → rejected."""
+    with pytest.raises(StrategyValidationError, match="max_pct"):
+        _validate(_strategy_with_position_size({"base_pct": 5.0, "max_pct": 2.5}))
+
+
+# ── FIX 4 — NaN/Inf bypass the gate ──────────────────────────────────────────
+
+def test_group_e_base_pct_nan_rejected():
+    with pytest.raises(StrategyValidationError, match="base_pct"):
+        _validate(_strategy_with_position_size(
+            {"base_pct": float("nan"), "max_pct": 5.0}
+        ))
+
+
+def test_group_e_base_pct_inf_rejected():
+    with pytest.raises(StrategyValidationError, match="base_pct"):
+        _validate(_strategy_with_position_size(
+            {"base_pct": float("inf"), "max_pct": 5.0}
+        ))
+
+
+def test_group_e_max_pct_nan_rejected():
+    with pytest.raises(StrategyValidationError, match="max_pct"):
+        _validate(_strategy_with_position_size(
+            {"base_pct": 1.0, "max_pct": float("nan")}
+        ))
+
+
+def test_group_e_max_pct_inf_rejected():
+    with pytest.raises(StrategyValidationError, match="max_pct"):
+        _validate(_strategy_with_position_size(
+            {"base_pct": 1.0, "max_pct": float("inf")}
+        ))
+
+
+def test_group_e_fixed_usd_amount_nan_rejected():
+    with pytest.raises(StrategyValidationError, match="fixed_usd_amount"):
+        _validate(_strategy_with_position_size(
+            {"sizing_mode": "fixed_usd", "fixed_usd_amount": float("nan")}
+        ))
+
+
+# ── FIX 6c — boundary cases (must be ACCEPTED) ───────────────────────────────
+
+def test_group_e_max_pct_equals_base_pct_accepted():
+    """max_pct == base_pct is a valid (degenerate but legal) cap → accepted."""
+    _validate(_strategy_with_position_size({"base_pct": 3.0, "max_pct": 3.0}))
+
+
+def test_group_e_per_extra_optional_zero_accepted():
+    """per_extra_optional == 0 (no convergence booster) is valid → accepted."""
+    _validate(_strategy_with_position_size(
+        {"base_pct": 2.0, "per_extra_optional": 0, "max_pct": 5.0}
+    ))
