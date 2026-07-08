@@ -72,6 +72,8 @@ La familia completa `liq_*` del módulo OrderFlow ya está portado a Nautilus me
 2. **Dejar correr** — días o semanas según cuánta historia querés. Para que los percentiles/regimes signifiquen algo, mínimo ~30-60 días.
 3. **Backtestear sobre rangos donde haya data grabada.** Si pedís un rango sin data, Nautilus publica `None` para `liq_*` y las condiciones quedan no cumplidas; no se fabrican señales.
 
+> **Nota post-`liq-backtest-seeding` — rebuild del cache Cribado:** el feed forceOrder ahora está wired (cursor sim-time as-of, `LiquidationActor._drain_up_to()`). Cualquier cache de Cribado (`build_cache_nautilus.py`) construido ANTES de este cambio quedó con `liq_*` siempre `None` — el `code_hash` del cache detecta el drift y se invalida automáticamente (`cache.py:272`), forzando un rebuild antes de confiar en señales `liq_*` desde cache. El `actor_plan_hash` NO cambia — `LiquidationActor` ya estaba en `FULL_ACTOR_ORDER`, no es un actor nuevo.
+
 ### Importante — semántica antes de usar
 
 Estos no son indicadores "simples" (como VWAP). Son **señales derivadas**: percentiles, regimes, dominancias, scores. Tres consecuencias prácticas:
@@ -389,7 +391,7 @@ Eso es la **prueba de que el sistema dejó de mentirte**. No vas a tener "0 trad
 | `footprint_*` | FootprintActor | ✅ ported | dict | None (warmup) | DOM Footprint (bid/ask volume per level) |
 | `level_rejection_*` | LevelRejectionActor | ✅ ported | float / dict | None (warmup) | Level rejection signals |
 | `oi_squeeze_*`, `oi_alignment_*`, `oi_longs_*`, `oi_shorts_*` | OISignalsActor | ✅ ported | float / str | Absent (period skipped, no fabricated 0.0) | OI-derived signals. **Feed-window caveat**: `openInterestHist` sirve solo feb-13-2026+; polls faltantes se SALTAN (keys ausentes), no se fabrica 0.0 |
-| `liq_*` | LiquidationActor | ✅ ported (PR1) | float / str / dict | None (no forceOrder data) | 145-key parity. Actor+calc parity-tested pero el feed forceOrder NO está wired en Nautilus (`seed_events` nunca se llama) → publica `None` SIEMPRE. Re-gated OFF en el generator |
+| `liq_*` | LiquidationActor | ✅ ported (PR1) | float / str / dict | None (sin data forceOrder grabada) | 145-key parity. Feed wired vía cursor sim-time as-of (`_drain_up_to()`, drenado en cada `on_trade_tick` antes del publish, sin lookahead) — usable en el generator |
 | `vpin_*` | AggTradeOrderFlowExtrasActor | ✅ ported | float / bool / str | None (warmup) | VPIN toxicity desde aggTrades. `V=50 BTC`, `N=50`, toxicidad activa a percentil ≥ 90 |
 | `poi_*` | AggTradeOrderFlowExtrasActor | ✅ ported | int / list / float | None (warmup) | POI zones desde bins de $10. **Computed pero NO bridged al catálogo LLM** → unreachable por estrategias; downgraded a `partial` en `coverage_matrix.py` |
 | `unfinished_auction_*` | AggTradeOrderFlowExtrasActor | ✅ ported | bool / float | None (warmup/empty) | Two-sided high/low bin heuristic. **Computed pero NO bridged al catálogo LLM** → unreachable; downgraded a `partial` |

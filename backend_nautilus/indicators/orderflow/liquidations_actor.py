@@ -4,10 +4,15 @@ Thin glue between NautilusTrader and LiquidationCalculator. Follows the
 actor-seam pattern established by SweepActor and other orderflow actors.
 
 Data contract:
-  - When no liquidation data is available (default backtest with no Parquet),
-    all liq_* keys publish None via get_none_snapshot().
-  - When seeded events are loaded via seed_events(), the calculator produces
-    computed indicator values published to the registry.
+  - When no liquidation data is available for the backtest range (no Parquet
+    under data/{symbol}/liquidations/), all liq_* keys publish None via
+    get_none_snapshot().
+  - When recorded forceOrder events exist, they are loaded ONCE in __init__
+    as a globally-sorted, passive list (mirrors OITrackerActor/OILookup —
+    LOAD is not FEED) and drained incrementally into the calculator via
+    `_drain_up_to(sim_ts_ms)`, called at the top of `on_trade_tick` BEFORE
+    every event whose `timestamp <= sim_ts_ms` reaches the calculator — no
+    lookahead, no bulk seed at t=0.
 
 Sim-time compliance:
   - All timestamps come from tick.ts_event (sim-time in backtest, wall-clock in live).
@@ -38,6 +43,7 @@ from nautilus_trader.model.data import Bar, BarSpecification, BarType, TradeTick
 from nautilus_trader.model.enums import AggressorSide, BarAggregation, PriceType
 from nautilus_trader.model.identifiers import InstrumentId
 
+from backend_nautilus.backtest.data_loader import DataLoader
 from backend_nautilus.indicators.orderflow.liquidations import LiquidationCalculator
 from backend_nautilus.registry.adapter import RegistryAdapter
 
@@ -84,10 +90,13 @@ class LiquidationActor(Actor):
     seeding from klines. Tick-driven publish with 250ms sim-time throttle.
 
     Absent-data contract:
-      - When no liquidation events are loaded (no Parquet, no seed_events call),
-        the actor publishes None for all 145 liq_* keys.
-      - After seed_events() is called with forceOrder data, the calculator
-        produces computed indicator values.
+      - When no recorded liquidation Parquet exists for the symbol, the
+        actor publishes None for all 145 liq_* keys.
+      - When recorded events exist, they are loaded passively in __init__
+        and drained incrementally by sim-time via `_drain_up_to()` — called
+        from `on_trade_tick` before every publish. `seed_events()` remains
+        for unit tests / live injection only; it is NOT the production
+        backtest feed path (see `_drain_up_to`, `inject_liquidation_live`).
 
     Sim-time compliance:
       - All timestamps from tick.ts_event (sim-time in backtest).
@@ -98,10 +107,12 @@ class LiquidationActor(Actor):
         self,
         registry: RegistryAdapter,
         data_dir: str | Path = "C:/Users/ramir/Desktop/RTB-Flow-v1.0/data",
+        symbol: str = "btcusdt",
     ) -> None:
         super().__init__()
         self._registry = registry
         self._data_dir = Path(data_dir)
+        self._symbol = symbol
 
         self._calc = LiquidationCalculator()
         self._has_data: bool = False
@@ -110,6 +121,46 @@ class LiquidationActor(Actor):
 
         # Throttle state — last sim-time ms when we published to registry
         self._last_publish_ts_ms: int = -_LIQ_PUBLISH_THROTTLE_MS
+
+        # ------------------------------------------------------------
+        # Passive load — LOAD is not FEED (mirrors OITrackerActor/OILookup,
+        # oi_tracker_actor.py). Reads the full recorded liquidation set into
+        # a globally-sorted list ONCE, here in __init__, so this works in
+        # BOTH build paths regardless of whether on_start() runs (the manual
+        # build_registry_and_actors path never calls on_start). Nothing is
+        # fed into the calculator here — self._events is a passive queue;
+        # `_drain_up_to()` (called from on_trade_tick) is the only path that
+        # ever reaches `self._calc.add_liquidation()` in production.
+        # ------------------------------------------------------------
+        self._events: list[dict[str, Any]] = []
+        self._next_idx: int = 0
+        self._load_recorded_events()
+
+    def _load_recorded_events(self) -> None:
+        """Load the recorded forceOrder liquidation set once, passively.
+
+        Globs `data/{symbol}/liquidations/*.parquet`, takes the min/max
+        available date, and loads the globally-sorted event list via
+        `DataLoader.load_liquidations()` (same sort/concat path used by the
+        rest of the backtest data layer). If no parquet files exist,
+        `self._events` stays empty and all liq_* keys publish None
+        (unchanged absent-data contract). Loading does NOT feed the
+        calculator — see `_drain_up_to()`.
+        """
+        liq_dir = self._data_dir / self._symbol.lower() / "liquidations"
+        if not liq_dir.is_dir():
+            return
+
+        dates = sorted(p.stem for p in liq_dir.glob("*.parquet"))
+        if not dates:
+            return
+
+        loader = DataLoader(str(self._data_dir))
+        df = loader.load_liquidations(dates[0], dates[-1], self._symbol)
+        if df is None or df.empty:
+            return
+
+        self._events = df.to_dict("records")
 
     # ------------------------------------------------------------------
     # Lifecycle
@@ -133,7 +184,12 @@ class LiquidationActor(Actor):
     # ------------------------------------------------------------------
 
     def seed_events(self, events: list[dict[str, Any]]) -> None:
-        """Seed liquidation events into the calculator (from Parquet or live injection).
+        """Bulk-seed liquidation events — UNIT TESTS ONLY, NOT the production feed path.
+
+        This bypasses the sim-time cursor and feeds every event immediately,
+        which is a lookahead violation if used during a real backtest replay
+        (see `_drain_up_to()` for the actual as-of production feed). Kept for
+        test convenience and standalone-parity assertions only.
 
         Args:
             events: List of forceOrder dicts with keys: timestamp (ms), price,
@@ -158,8 +214,14 @@ class LiquidationActor(Actor):
     # ------------------------------------------------------------------
 
     def on_trade_tick(self, tick: TradeTick) -> None:
-        # Sim-time injection
+        # Sim-time injection — the ONLY time source used here (no wall-clock).
         sim_ts_ms = tick.ts_event // 1_000_000
+
+        # Drain every recorded event whose timestamp has been reached BEFORE
+        # any throttle/publish decision — this is the as-of, no-lookahead
+        # feed. Must run every tick regardless of throttle state so events
+        # aren't delayed past their sim-time.
+        self._drain_up_to(sim_ts_ms)
 
         if not self._has_data:
             # No liquidation data — None values already published, nothing to update
@@ -171,6 +233,24 @@ class LiquidationActor(Actor):
             indicators = self._calc.get_all_indicators()
             for key, val in indicators.items():
                 self._registry.set(key, val)
+
+    def _drain_up_to(self, sim_ts_ms: int) -> None:
+        """Feed the calculator every loaded event whose timestamp has been reached.
+
+        Monotonic cursor (`self._next_idx`) over the globally-sorted,
+        passively-loaded `self._events` list. Never re-scans from 0, never
+        re-processes an already-drained event, never skips an event whose
+        timestamp has been reached. This is the ONLY path that feeds
+        recorded (non-live-injected) events into the calculator during a
+        backtest — no bulk seed at t=0 (see module/class docstrings).
+        """
+        while (
+            self._next_idx < len(self._events)
+            and self._events[self._next_idx]["timestamp"] <= sim_ts_ms
+        ):
+            self._calc.add_liquidation(self._events[self._next_idx])
+            self._has_data = True
+            self._next_idx += 1
 
     # ------------------------------------------------------------------
     # Bar handler
@@ -199,6 +279,28 @@ class LiquidationActor(Actor):
             self._registry.set(key, val)
 
         self._last_publish_ts_ms = sim_ts_ms
+
+    # ------------------------------------------------------------------
+    # Live liquidation injection (WS forceOrder — live trading path)
+    # ------------------------------------------------------------------
+
+    def inject_liquidation_live(self, ev: dict[str, Any]) -> None:
+        """Inject a single forceOrder liquidation event in live mode.
+
+        Called externally from the live WS forceOrder handler. No lookahead
+        risk by construction — live events only ever arrive at or after
+        wall-clock "now", mirroring `inject_oi_live` (oi_tracker_actor.py:312).
+
+        Args:
+            ev: forceOrder dict with keys: timestamp (ms), price, quantity,
+                side (BUY/SELL).
+        """
+        self._calc.add_liquidation(ev)
+        self._has_data = True
+
+        indicators = self._calc.get_all_indicators()
+        for key, val in indicators.items():
+            self._registry.set(key, val)
 
     # ------------------------------------------------------------------
     # Public API for external callers (tests, engine runner)

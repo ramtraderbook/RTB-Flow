@@ -6,10 +6,9 @@ Nautilus Cribado runs 22 actors covering Module 3.0 (General) + 3.1 (OrderFlow)
   - Module 3.2 Depth indicators (dom_*, pulling_*, stacking_*, walls_*, lthttf_*,
     spoofing_*, layering_*, flipping_*, etc.)
 
-  - liq_* liquidation indicators: LiquidationActor is ported, but its forceOrder
-    feed seam is NOT wired in Nautilus (seed_events() has no production caller —
-    only tests), so all 145 liq_* keys publish None in every backtest. Wiring the
-    real feed with sim-time as-of ordering is a validated follow-up (finding #3).
+  - liq_* liquidation indicators are now fed via a sim-time as-of cursor
+    (`LiquidationActor._drain_up_to()`, drained on every `on_trade_tick` before
+    publish — no lookahead) and are SUPPORTED in Nautilus screening.
 
 Strategies referencing unsupported indicators would produce empty/zero signals
 silently and mislead the user. This gate names them explicitly.
@@ -29,10 +28,10 @@ import yaml as _yaml
 # All conditions with module="depth" are blocked.
 _UNSUPPORTED_MODULE: str = "depth"
 
-# liq_* re-gated: LiquidationActor is ported but its forceOrder feed seam is not
-# wired (seed_events never called in production) -> publishes None in Nautilus
-# screening. Mirror the NetPositionsActor honesty (finding #3).
-_UNSUPPORTED_INDICATOR_PREFIXES: tuple[str, ...] = ("liq_",)
+# liq_* un-gated: LiquidationActor now feeds recorded forceOrder events via a
+# sim-time as-of cursor (see liquidations_actor.py::_drain_up_to) — no longer
+# always-None in Nautilus screening.
+_UNSUPPORTED_INDICATOR_PREFIXES: tuple[str, ...] = ()
 
 
 def _is_unsupported(module: str, indicator: str) -> bool:
