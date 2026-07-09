@@ -57,9 +57,11 @@ class _OnBarHighLowProbe(Actor):
         self.observed_high: list[float | None] = []
         self.observed_low: list[float | None] = []
         self.observed_open: list[float | None] = []
+        self.observed_close: list[float | None] = []
         self.bar_high: list[float] = []
         self.bar_low: list[float] = []
         self.bar_open: list[float] = []
+        self.bar_close: list[float] = []
 
     def on_start(self) -> None:
         self.subscribe_bars(self._bar_type_5m)
@@ -70,9 +72,11 @@ class _OnBarHighLowProbe(Actor):
         self.observed_high.append(self._registry.get("ohlcv_5m_high"))
         self.observed_low.append(self._registry.get("ohlcv_5m_low"))
         self.observed_open.append(self._registry.get("ohlcv_5m_open"))
+        self.observed_close.append(self._registry.get("ohlcv_5m_close"))
         self.bar_high.append(float(bar.high))
         self.bar_low.append(float(bar.low))
         self.bar_open.append(float(bar.open))
+        self.bar_close.append(float(bar.close))
 
 
 def _build_5m_bars(ticks: list[TradeTick], instrument, bar_type: BarType) -> list[Bar]:
@@ -192,10 +196,11 @@ class TestOHLCVHighLowOpenSourceFix:
 
         assert len(probe.observed_high) >= 2
 
-        for i, (obs_h, obs_l, obs_o, bar_h, bar_l, bar_o) in enumerate(
+        for i, (obs_h, obs_l, obs_o, obs_c, bar_h, bar_l, bar_o, bar_c) in enumerate(
             zip(
                 probe.observed_high, probe.observed_low, probe.observed_open,
-                probe.bar_high, probe.bar_low, probe.bar_open,
+                probe.observed_close,
+                probe.bar_high, probe.bar_low, probe.bar_open, probe.bar_close,
             )
         ):
             assert obs_h is not None and obs_l is not None and obs_o is not None, (
@@ -211,6 +216,16 @@ class TestOHLCVHighLowOpenSourceFix:
             )
             assert abs(float(obs_o) - bar_o) < 1e-9, (
                 f"bar close #{i}: ohlcv_5m_open={obs_o!r} != bar.open={bar_o!r}"
+            )
+            # JD-A-003: symmetric assertion for ohlcv_5m_close — the tf-suffixed
+            # close key must also carry the just-closed bar's true close, not
+            # the per-tick contaminated value from on_trade_tick.
+            assert obs_c is not None, (
+                f"bar close #{i}: ohlcv_5m_close was None inside on_bar — "
+                "OHLCVActor.on_bar did not publish the tf-suffixed close"
+            )
+            assert abs(float(obs_c) - bar_c) < 1e-9, (
+                f"bar close #{i}: ohlcv_5m_close={obs_c!r} != bar.close={bar_c!r}"
             )
             # The regression signature: a collapsed single-tick bar would have
             # high == low == open == close, but our sawtooth guarantees the

@@ -182,9 +182,12 @@ class OHLCVActor(BaseAccumulatorActor):
         # ohlcv_5m_high/low from bar.high/low as defense-in-depth (see
         # bar_snapshot_actor.py) — this closes the gap at the SOURCE so the
         # LIVE registry (read by the strategy's entry/exit condition
-        # evaluation, not just the cache snapshot) also holds bar-true values,
-        # for EVERY timeframe this actor tracks (not just 5m). BarSnapshotActor's
-        # override remains as defense-in-depth for the 5m cache path.
+        # evaluation) also holds bar-true values, for EVERY timeframe this
+        # actor tracks. Note this LIVE-registry fix applies per-TF, but the
+        # cache SNAPSHOT only captures values at the 5m bar close (see
+        # BarSnapshotActor) — the live fix is broader than what the cache
+        # persists. BarSnapshotActor's override remains as defense-in-depth
+        # for the 5m cache path.
         bar_high_val = float(bar.high)
         bar_low_val = float(bar.low)
         bar_open_val = float(bar.open)
@@ -194,6 +197,13 @@ class OHLCVActor(BaseAccumulatorActor):
             self._registry.set(f"ohlcv_{tf}_low", bar_low_val)
         if bar_open_val > 0:
             self._registry.set(f"ohlcv_{tf}_open", bar_open_val)
+        # JD-A-003 (completes G5): the tf-suffixed close (e.g. ohlcv_5m_close)
+        # was missing from this block — only the unsuffixed ohlcv_close (line
+        # ~173 above) got the bar-true fix. ohlcv_{tf}_close stayed on the
+        # per-tick contaminated value, same cache-vs-replay boundary divergence
+        # G5 targets for high/low/open. bar_close_val is already computed above.
+        if bar_close_val > 0:
+            self._registry.set(f"ohlcv_{tf}_close", bar_close_val)
 
         # OHLCVSnapshot carries the full bar dict (open/high/low/close/volume)
         # and is published for downstream consumers. It still uses on_period_close
