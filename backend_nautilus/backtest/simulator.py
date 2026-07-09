@@ -69,6 +69,14 @@ class SimulatedTrade:
     pnl_gross: Optional[float] = None  # sin fees
     pnl_net: Optional[float] = None    # con fees
     pnl_pct: Optional[float] = None    # % del capital en ese momento
+    # D2 (fidelity note — READ before consuming this field for ROE): pnl_pct is
+    # ``pnl_net / capital_at_entry * 100`` where ``capital_at_entry`` is the ORIGINAL
+    # position capital, NOT the capital allocated to THIS leg. On a PARTIAL close
+    # (TP1) and its remainder, each leg divides its own dollar pnl_net by the same
+    # original capital, so a partial's pnl_pct reads LOW and the remainder's reads
+    # HIGH — it is NOT the per-leg ROE. This is intentional: the two legs' pnl_pct
+    # then SUM to the correct blended trade return (dollar pnl_net, fees, and equity
+    # are all exact per leg). Do NOT read a single partial leg's pnl_pct as its ROE.
     duration_seconds: Optional[float] = None
     max_favorable: Optional[float] = None   # MFE en USDT
     max_adverse: Optional[float] = None     # MAE en USDT (negativo)
@@ -258,8 +266,15 @@ class TradeSimulator:
 
     def _open_position(
         self, signal, direction: str, price: float, timestamp: float
-    ) -> SimulatedTrade:
-        """Abre una posición con slippage y fee."""
+    ) -> Optional[SimulatedTrade]:
+        """Abre una posición con slippage y fee.
+
+        Retorna None (sin abrir posición) cuando el capital disponible o el notional
+        computado son <= 0 — mismo comportamiento que el carril nativo, que saltea
+        la entrada cuando la qty es <= 0 (yaml_signal_strategy._submit_native_entry).
+        Abrir con capital 0 produciría un trade fantasma de notional 0 y luego una
+        ZeroDivisionError en el cálculo de pnl_pct (capital_at_entry == 0).
+        """
         # Slippage: comprar más caro, vender más barato
         slippage = self.config.slippage_pct / 100
         if direction == "LONG":
@@ -302,6 +317,22 @@ class TradeSimulator:
                 size_pct = min(size_pct, self.config.max_position_size_pct)
                 capital_used = self.capital * (size_pct / 100)
                 notional = capital_used * self.config.leverage
+
+        # A1: capital agotado (floored a 0 en _update_equity tras una liquidación) o
+        # notional/capital_used no positivos → NO abrir. Un trade de notional 0 sería
+        # fantasma y su pnl_pct dividiría por capital_at_entry == 0 (ZeroDivisionError).
+        # El carril nativo ya saltea la entrada cuando la qty resultante es <= 0.
+        if self.capital <= 0 or capital_used <= 0 or notional <= 0:
+            # R4-001: log at WARNING with NO verbose gate, matching the native lane
+            # (_submit_native_entry logs its non-positive-qty skip unconditionally).
+            # A compat run going flat after a capital wipe must be visible by default
+            # — a silenced INFO hid the fact that entries had stopped firing.
+            self.logger.warning(
+                "SKIP entry %s: capital/notional no positivo "
+                "(capital=%.2f capital_used=%.2f notional=%.2f)",
+                direction, self.capital, capital_used, notional,
+            )
+            return None
 
         # Fee de entrada
         fee_rate = (
@@ -385,7 +416,9 @@ class TradeSimulator:
             )
 
         pnl_net = pnl_gross - entry_fee_remaining - exit_fee
-        pnl_pct = pnl_net / trade.capital_at_entry * 100
+        # A1 defensive guard (mirror _calc_pnl_pct entry_price==0): a wiped-to-0
+        # capital_at_entry must not raise ZeroDivisionError.
+        pnl_pct = (pnl_net / trade.capital_at_entry * 100) if trade.capital_at_entry > 0 else 0.0
         duration = (timestamp - trade.entry_time) / 1000
 
         # Si hubo cierre parcial previo, generar trade separado para el remanente.
@@ -526,7 +559,9 @@ class TradeSimulator:
             )
 
         pnl_net = pnl_gross - partial_entry_fee - exit_fee
-        pnl_pct = pnl_net / trade.capital_at_entry * 100
+        # A1 defensive guard (mirror _calc_pnl_pct entry_price==0): a wiped-to-0
+        # capital_at_entry must not raise ZeroDivisionError.
+        pnl_pct = (pnl_net / trade.capital_at_entry * 100) if trade.capital_at_entry > 0 else 0.0
         duration = (timestamp - trade.entry_time) / 1000
 
         # Crear trade parcial para el historial

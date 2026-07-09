@@ -90,6 +90,20 @@ Zero impact on Cribado (screening) — cache screening only answers "does it sig
 
 ---
 
+## Known limitations (deferred)
+
+- **Bar-cadence trailing recompute is optimistic on a same-bar breach.**
+  `_recompute_bracket_trailing` (in `backend_nautilus/signals/yaml_signal_strategy.py`)
+  recomputes the trailing SL at bar close off the bar's FAVORABLE extreme, then checks
+  only `seg_close` for a breach within that same bar. In a high-then-low (LONG) / low-then-high
+  (SHORT) bar, a real tick-level trailing stop could have exited on the intrabar ADVERSE
+  extreme; the `seg_close`-only check lets the position survive (optimistic survival →
+  slightly overstated edge). Deferred: a faithful fix needs either a tick-level trailing
+  stop or a leak-free SL-capped market close. A prior cap-based attempt (`_pending_stop_exit_cap`)
+  was reverted for generating same-bar-re-entry ledger races (JD R4).
+
+---
+
 ## References
 
 - Archived change: `openspec/changes/archive/2026-07-07-native-intrabar-bracket-exits/`
