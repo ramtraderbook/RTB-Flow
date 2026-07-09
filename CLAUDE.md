@@ -127,7 +127,7 @@ MOTOR DE SEÑALES — Modo Mercado + Convergencia de Indicadores (agnóstico al 
 
 **Backend (Python 3.11+):** FastAPI, websockets (no python-binance), httpx, aiosqlite, pydantic-settings, pandas+pyarrow+numpy, pyyaml, anthropic≥0.40, requests (CLI/supervisor).
 
-**Frontend (React 18):** Vite, TailwindCSS (tema dark trading), Zustand, Native WebSocket API.
+**Frontend (React 19):** Vite, TailwindCSS (tema dark trading), Zustand, Native WebSocket API.
 
 **Fuentes de datos:**
 - **WS:** `btcusdt@aggTrade`, `btcusdt@depth@100ms`, `btcusdt@markPrice@1s`, `btcusdt@forceOrder`
@@ -170,7 +170,7 @@ RTB-Flow-v1.0/
 │   ├── live/                      # TradingNode, FreshnessTracker, OI polling (paper/testnet/real)
 │   ├── signals/                   # YAMLSignalStrategy (Nautilus)
 │   ├── generator/, api/, utils/, tests/
-├── frontend/src/                  # components, hooks, pages, styles
+├── frontend/src/                  # components, hooks, stores, pages, styles, utils, config, test
 ├── tests/                         # Tests del LLM Generator (FUERA del pytest.ini default — ver Tests)
 ├── scripts/                       # download_history, run_backtest, depth_recorder_cli, llm_generator, supervisor
 ├── logs/                          # signals/, supervisor.log, backend.log, frontend.log
@@ -394,7 +394,7 @@ cd frontend && npm run test:watch # watch mode (re-corre al cambiar)
 
 **OJO:** `pytest.ini` tiene `testpaths = backend/tests`. La carpeta `tests/` raíz contiene tests del LLM Generator y NO se ejecuta con `pytest` solo — hay que pasarle el path explícito (`pytest tests`). Si modificás algo del LLM Generator, correr ambos.
 
-**Tests del frontend:** archivos `*.test.jsx` o `*.spec.jsx` junto a sus componentes en `frontend/src/`. Setup global en `frontend/src/test/setup.js`. Hoy cubren el `CachePanel` (11 tests); agregar nuevos siguiendo el mismo patrón cuando se toque UI compleja.
+**Tests del frontend:** archivos `*.test.jsx`/`*.test.js`/`*.test.ts`/`*.test.tsx` junto a sus componentes en `frontend/src/`. Setup global en `frontend/src/test/setup.js`. Hoy hay **68 archivos de test (~675 tests)** cubriendo components, hooks, stores, utils, config y pages (el `CachePanel` por sí solo tiene 16); agregar nuevos siguiendo el mismo patrón cuando se toque UI compleja.
 
 ---
 

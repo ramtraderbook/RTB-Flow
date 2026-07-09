@@ -1,9 +1,10 @@
 # DOM Panel — Passive Levels & OB Changes
 
-Panel inferior de la columna 3 en TradingPage. Contiene **dos tabs** que comparten UI y se complementan operativamente:
+Panel inferior de la columna 3 en TradingPage. Contiene **tres tabs** que comparten UI y se complementan operativamente:
 
 - **PASSIVE LEVELS** — foto del estado ACTUAL del orderbook: muestra paredes (walls) activas con z-score MAD por banda y persistencia mínima de 30 segundos.
 - **OB CHANGES** — flujo NETO acumulado por nivel en ventanas de 1h, 4h, 12h o 1D: cambio neto = qty(final) − qty(inicial).
+- **LIQUIDITY** — heatmap precio×tiempo de liquidez del orderbook (ver sección Liquidity Heatmap más abajo).
 
 Son **complementarias, no redundantes**: Passive Levels te dice *dónde están las paredes ahora*; OB Changes te dice *cómo se construyeron* en las últimas N horas.
 
@@ -17,10 +18,10 @@ Son **complementarias, no redundantes**: Passive Levels te dice *dónde están l
 
 ### Wrapper `frontend/src/components/DomPanel.tsx`
 
-Renderiza el header con tab switcher **LEVELS / OB CHANGES** y monta condicionalmente uno u otro componente body. La tab activa se persiste en `localStorage` bajo `rtbflow_dom_panel_tab`.
+Renderiza el header con tab switcher **PASSIVE LEVELS / OB CHANGES / LIQUIDITY** y monta condicionalmente uno de los tres componentes body. La tab activa se persiste en `localStorage` bajo `rtbflow_dom_panel_tab`.
 
 ```
-┌─ PASSIVE LEVELS │ OB CHANGES ──────────────┐
+┌─ PASSIVE LEVELS │ OB CHANGES │ LIQUIDITY ───┐
 ├──────────────────────────────────────────────┤
 │ (preset / window / bucket selector)           │
 ├──────────────────────────────────────────────┤
