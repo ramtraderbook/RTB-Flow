@@ -2,10 +2,16 @@
 RTB-Flow v1.0 (change: module-33-technical-audit-hardening, finding #10).
 
 The TechnicalIndicatorsActor (backend_nautilus/indicators/technical/) publishes
-23 keys × 5 TFs = 115 registry keys. They are net-new to the Nautilus engine
+26 keys × 5 TFs = 130 registry keys. They are net-new to the Nautilus engine
 (no legacy IndicatorRegistry counterpart), so — like VPIN / flow_ema /
 changepoint — they must be advertised in semantic_catalog.yaml to be reachable
 by the LLM Generator and the manual catalog-validation path.
+
+NOTE: the three newest keys per TF — adx_{tf}, macd_signal_{tf}, macd_hist_{tf}
+(Módulo 3.3.1) — are now advertised in semantic_catalog.yaml AND bridged into the
+LLM catalog (change: indicator-debt). adx_{tf} carries the technical_trend family
+(trend STRENGTH, direction-agnostic); macd_signal_{tf} / macd_hist_{tf} carry
+technical_momentum. They are covered by the representative-key checks below.
 
 Only the single genuinely-unreachable high-TF long-period MA — ema_1D_200
 (~200 days of warmup) — is deliberately OMITTED from the catalog: advertising a
@@ -37,6 +43,8 @@ REPRESENTATIVE_KEYS = [
     "stoch_5m_k", "stoch_5m_d",
     "roc_5m", "roc_1D",
     "macd_5m", "macd_1h",
+    "macd_signal_5m", "macd_signal_1h", "macd_hist_5m", "macd_hist_1D",
+    "adx_5m", "adx_1h", "adx_1D",
     "ema_5m_20", "ema_5m_50", "ema_5m_200", "ema_1h_200",
     "sma_5m_50",
     "wma_5m_20",
@@ -132,7 +140,7 @@ class TestTechnicalFamiliesPresent:
         prefix_to_family = {
             "technical_momentum": ("rsi_", "stoch_", "roc_", "macd_"),
             "technical_volatility": ("atr_", "bb_", "donchian_", "keltner_"),
-            "technical_trend": ("ema_", "sma_", "wma_", "dmi_"),
+            "technical_trend": ("ema_", "sma_", "wma_", "dmi_", "adx_"),
         }
 
         def expected_family(key: str) -> str:

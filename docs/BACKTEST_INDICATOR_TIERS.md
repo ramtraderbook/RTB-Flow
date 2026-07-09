@@ -44,8 +44,8 @@ Funciona sobre tus aggTrades históricos (2025-01-01 → 2026-04-15, ~470 días)
 - VPIN (`vpin_*`) desde aggTrades: bucket fijo de 50 BTC, ventana 50 buckets, percentil/gate de toxicidad; durante warmup publica `None`. Catalog-discoverable en `backend/llm/semantic_catalog.yaml` (family `orderflow_event`). Gate de entrada de ejemplo (fail-closed en warmup, cero código nuevo del evaluador) en `backend/signals/strategies/vpin_toxicity_gate_scalp_long.yaml`.
 - Flow EMA (`flow_ema_5m`/`_15m`/`_1h`/`_4h`/`_1D`) desde `FlowEmaActor`: EMA de `delta_{tf}` al cierre de barra (seed = primer valor, sin warmup SMA), mismo período por TF que `DELTA_ACCUM_BARS_BY_TF` (5m=96, 15m=64, 1h=24, 4h=42, 1D=30). Sin reset diario — indicador de smoothing/tendencia continuo. Catalog-discoverable en `backend/llm/semantic_catalog.yaml` (family `orderflow_momentum`, mismo family que `delta_{tf}`).
 - Trade Velocity (`trade_velocity_rate`, `trade_velocity_z`, `trade_velocity_bucket_count`) desde `TradeVelocityActor`: tasa de trades (trades/segundo) en buckets fijos de 10s sim-time, stream global sin sufijo TF; event-driven por tick, sin dependencia de otros actores. `trade_velocity_rate` publica el bucket con MAYOR actividad (**pico**, no necesariamente el último bucket cerrado del batch); `trade_velocity_z` es el z-score contra baseline rolling de 180 buckets (30min), `None` durante warmup. Catalog-discoverable en `backend/llm/semantic_catalog.yaml` (family `orderflow_event`).
-- POI (`poi_*`) desde footprint trade-based: zonas por bin de $10 con volumen dominante > 2× mediana; no usa Depth/DOM.
-- Unfinished Auctions (`unfinished_auction_*`) desde footprint trade-based: extremo high/low con volumen agresivo de ambos lados; no es semántica DOM.
+- POI (`poi_*`) desde footprint trade-based: zonas por bin de $10 con volumen dominante > 2× mediana; no usa Depth/DOM. Los 8 escalares por TF (`poi_buy_count`/`poi_sell_count`/`poi_nearest_buy`/`poi_nearest_sell` + los 4 `unfinished_auction_*`) están catalog-discoverable en `backend/llm/semantic_catalog.yaml` (change: indicator-debt). Las LISTAS de zonas (`poi_buy_zones_{tf}`/`poi_sell_zones_{tf}`) NO se bridgean por diseño: su campo `ratio` usa el sentinel `POI_PURE_SIDE_RATIO=999.0` (DISPLAY-ONLY, nunca ordenar/thresholdear).
+- Unfinished Auctions (`unfinished_auction_*`) desde footprint trade-based: extremo high/low con volumen agresivo de ambos lados; no es semántica DOM. Catalog-discoverable (change: indicator-debt): `high`/`low` (bool), `high_price`/`low_price` (float, pueden ser `None`).
 
 **Modo a usar:** `precise` o `full` (ambos hacen trade-aware replay). `fast` también sirve pero con menor fidelidad de order flow.
 
@@ -91,12 +91,13 @@ Estos no son indicadores "simples" (como VWAP). Son **señales derivadas**: perc
 Indicadores técnicos built-in de NautilusTrader (`TechnicalIndicatorsActor`,
 `backend_nautilus/indicators/technical/`). **Net-new en Nautilus, sin counterpart
 legacy** → la parity cross-engine es N/A. Se computan sobre bar closes de los 5 TFs
-(solo aggTrades/bars; **cero setup**, Tier 1). Publican 23 keys × 5 TFs = 115 registry
-entries. Advertidos en `backend/llm/semantic_catalog.yaml` bajo la sección top-level
+(solo aggTrades/bars; **cero setup**, Tier 1). Publican 26 keys × 5 TFs = 130 registry
+entries (incluye `adx_{tf}`, `macd_signal_{tf}`, `macd_hist_{tf}` — ver Módulo 3.3.1
+más abajo). Advertidos en `backend/llm/semantic_catalog.yaml` bajo la sección top-level
 `technical:` con familias **type-specific** `technical_momentum` / `technical_volatility`
 / `technical_trend` (NO la family orderflow `market_structure`), **excepto la única
 key que nunca inicializa en ventanas realistas** (`ema_1D_200`, ver más abajo), que
-está OMITIDA del catálogo → 114 keys advertidas de las 115.
+está OMITIDA del catálogo → 129 keys advertidas de las 130.
 
 **Familias (reemplazar `{tf}` con 5m/15m/1h/4h/1D):**
 
@@ -109,9 +110,9 @@ está OMITIDA del catálogo → 114 keys advertidas de las 115.
 | RSI | `rsi_{tf}` | **Wilder**, escalado a [0,100] (= RSI clásico/TradingView) |
 | Stochastics | `stoch_{tf}_k/_d` | [0,100] |
 | ROC | `roc_{tf}` | FRACCIÓN (0.002 = +0.2%), no porcentaje |
-| MACD | `macd_{tf}` | solo la línea (EMA12−EMA26); sin signal/histograma |
+| MACD | `macd_{tf}`, `macd_signal_{tf}`, `macd_hist_{tf}` | línea (EMA12−EMA26) + señal (EMA9 de la línea) + histograma (`macd − signal`). Señal/hist se publican al inicializar la EMA9 |
 | EMA/SMA/WMA | `ema_{tf}_20/50/200`, `sma_{tf}_50`, `wma_{tf}_20` | `wma` es WMA lineal real (pesos 1..20), NO una SMA |
-| DMI | `dmi_plus_{tf}`, `dmi_minus_{tf}` | **DI% canónico [0,100]** = `100·Wilder(±DM)/ATR_wilder`, NO ±DM crudo. Sin ADX (follow-up) |
+| DMI / ADX | `dmi_plus_{tf}`, `dmi_minus_{tf}`, `adx_{tf}` | **DI% canónico [0,100]** = `100·Wilder(±DM)/ATR_wilder`, NO ±DM crudo. `adx_{tf}` = Wilder ADX(14) hand-rolled (`_WilderAdx`, NautilusTrader no trae ADX), fuerza de tendencia [0,100] direction-agnostic |
 
 **Convención Wilder (importante):** ATR, RSI, el ATR interno de Keltner y el
 suavizado del DMI usan `ma_type=WILDER` → coinciden con TradingView. Si calibrás
@@ -154,7 +155,7 @@ en Cribado y, sujeto a warmup honesto, en el ladder normal de promoción.
 |----------|--------|----------------------|---------------|
 | **DOM** (`dom_*`) | ✅ **LISTO** (screening) | Sí — 8 keys reales + 3 en `None` (best_bid/spread/spread_ticks) | Portado; data bucketeada $100 |
 | **WALLS** (`bid_walls`/`ask_walls`/`nearest_*_wall`/`*_wall_*`) | ✅ **LISTO** (screening) | Sí — 13 keys, granularidad bucket-floor | Portado; z-MAD adaptativo |
-| **STACKING** (`stacking_*`/`sat_on_*`) | ✅ **LISTO** (screening) | Sí — 11 reales + 3 en `None` (`refreshing_*`) | Portado; ventana 5min sim-time |
+| **STACKING** (`stacking_*`/`sat_on_*`) | ✅ **LISTO** (screening) | Sí — 11 reales + 3 en `None` (`refreshing_*`, ver [ADR-0011](ADR/ADR-0011-refreshing-keys-none.md)) | Portado; ventana 5min sim-time |
 | **EXHAUSTION** (`exhaustion_*`) | ✅ **LISTO** (screening) | Sí — 7 keys, todas reales | Portado; umbral legacy `mean*0.2` verbatim (scale-invariant, bucket-safe) |
 | `spoofing`, `layering`, `flipping`, `ltht`, `absorption_passive`, heatmap-a-precio | ⏳ **PENDIENTE** | **NO** — no publican nada en Nautilus | Necesitan **L2 crudo** (sub-bucket/precio-exacto/timing). El `DepthL2RawRecorder` (mergeado) tiene que acumular semanas de data primero; después una integración de replay; después portar cada uno |
 | **`pay_movement`** | ⏳ **PENDIENTE** (reclasificado — antes "portable-ya") | **NO** — su núcleo se rompe sobre buckets | Necesita **L2 crudo**, NO es portable-ya. Su semántica es spoof detection vía pull+stack con gate de distancia **$10–$200** ("nivel cercano pero distinto"). En buckets de $100 los adyacentes están a exactamente $100 → el gate **se colapsa** a "mismo bucket vs el de al lado", destruyendo el núcleo — independiente de la aproximación de trades. Las 7 keys afectadas. Ver explore Engram #2387, decisión #2389 |
@@ -238,6 +239,8 @@ Ambos siguen el mismo contrato: nunca un stub silencioso ni un valor derivado de
 | `refreshing_side` | ❌ `None` — idem `refreshing_levels` | ✅ real |
 
 Los 3 keys `refreshing_*` **nunca** se fabrican con un valor fantasma — resuelven a `None` en el registry (una estrategia YAML que los referencia queda con esa condición no cumplida, no con un valor inventado), y el actor emite un warning de cobertura **una sola vez** por corrida: `depth(backtest): refreshing_levels/refreshing_active/refreshing_side unavailable -> None (no raw-trade subscription, no EXECUTION correlation)`.
+
+**Por qué `None` y no una aproximación (ADR-0011):** `refreshing_*` exige correlación `EXECUTION` **por precio exacto** (`book_tracker.py::_classify`, `trade_vol >= abs(delta)*0.8`), pero la fuente es un bucket de $100 — su delta neto no resuelve qué sub-nivel se ejecutó. Suscribir a `TradeTick` sólo diría "hubo trading en la banda", produciendo una heurística inventada a nivel bucket → **rechazado**. Además la "verdad" legacy no es reproducible (usa `time.time()` wall-clock y hard-codea `side="bid"`), así que "portar" es el verbo equivocado. Se desbloquea sólo con replay de **L2 crudo** (Phase 5/"P1.3"), re-autorado sobre sim-time y simétrico, moviendo **backtest Y live a la vez** (hoy live también come del feed bucketed → ambos ciegos por igual). Rationale completo en [`ADR/ADR-0011-refreshing-keys-none.md`](ADR/ADR-0011-refreshing-keys-none.md).
 
 **Granularidad bucket-floor, no precio exacto** — misma asimetría que WALLS/DOM. **Threshold DIFERENTE al legacy `StackingDetector`**: `StackingActor` deriva significancia con el mismo umbral z-score-MAD adaptativo que WALLS (`z >= Z_SIG=2.0` sobre la población de deltas positivos del snapshot actual, con piso absoluto `SIG_FLOOR_BTC=0.5` cuando la población no alcanza `MIN_POPULATION`), en vez de las constantes estáticas del legacy (`STACKING_SIGNIFICANT_BTC=0.5` fijo). Por diseño, la parity contra legacy es un chequeo suelto (mismo orden de magnitud sobre las keys derivadas de deltas), **no** igualdad exacta — ver `backend_nautilus/tests/test_stacking_parity.py`.
 
@@ -395,14 +398,14 @@ Eso es la **prueba de que el sistema dejó de mentirte**. No vas a tener "0 trad
 | `oi_squeeze_*`, `oi_alignment_*`, `oi_longs_*`, `oi_shorts_*` | OISignalsActor | ✅ ported | float / str | Absent (period skipped, no fabricated 0.0) | OI-derived signals. **Feed-window caveat**: `openInterestHist` sirve solo feb-13-2026+; polls faltantes se SALTAN (keys ausentes), no se fabrica 0.0 |
 | `liq_*` | LiquidationActor | ✅ ported (PR1) | float / str / dict | None (sin data forceOrder grabada) | 145-key parity. Feed wired vía cursor sim-time as-of (`_drain_up_to()`, drenado en cada `on_trade_tick` antes del publish, sin lookahead) — usable en el generator |
 | `vpin_*` | AggTradeOrderFlowExtrasActor | ✅ ported | float / bool / str | None (warmup) | VPIN toxicity desde aggTrades. `V=50 BTC`, `N=50`, toxicidad activa a percentil ≥ 90 |
-| `poi_*` | AggTradeOrderFlowExtrasActor | ✅ ported | int / list / float | None (warmup) | POI zones desde bins de $10. **Computed pero NO bridged al catálogo LLM** → unreachable por estrategias; downgraded a `partial` en `coverage_matrix.py` |
-| `unfinished_auction_*` | AggTradeOrderFlowExtrasActor | ✅ ported | bool / float | None (warmup/empty) | Two-sided high/low bin heuristic. **Computed pero NO bridged al catálogo LLM** → unreachable; downgraded a `partial` |
+| `poi_*` (escalares) | AggTradeOrderFlowExtrasActor | ✅ ported | int / float | None (warmup) | POI zones desde bins de $10. Los 8 escalares por TF **bridged al catálogo LLM** (change: indicator-debt); `ready` en `coverage_matrix.py`. Las LISTAS `poi_*_zones_{tf}` (int/list) NO se bridgean por diseño (sentinel `ratio=999.0` DISPLAY-ONLY) |
+| `unfinished_auction_*` | AggTradeOrderFlowExtrasActor | ✅ ported | bool / float | None (warmup/empty) | Two-sided high/low bin heuristic. **Bridged al catálogo LLM** (change: indicator-debt); `ready`. `high_price`/`low_price` pueden ser `None` |
 
 ### Módulo 3.3 — Technical
 
 | Key Pattern | Actor (Nautilus) | Status | Value Type | Absent Data | Notes |
 |---|---|---|---|---|---|
-| `atr_{tf}`, `rsi_{tf}`, `ema_{tf}_*`, `sma_{tf}_*`, `wma_{tf}_*`, `bb_{tf}_*`, `macd_{tf}`, `stoch_{tf}_*`, `donchian_{tf}_*`, `keltner_{tf}_*`, `dmi_*_{tf}`, `roc_{tf}` | TechnicalIndicatorsActor | ✅ ported | float / dict | None (warmup) | Net-new Nautilus: sin contraparte legacy |
+| `atr_{tf}`, `rsi_{tf}`, `ema_{tf}_*`, `sma_{tf}_*`, `wma_{tf}_*`, `bb_{tf}_*`, `macd_{tf}`, `macd_signal_{tf}`, `macd_hist_{tf}`, `adx_{tf}`, `stoch_{tf}_*`, `donchian_{tf}_*`, `keltner_{tf}_*`, `dmi_*_{tf}`, `roc_{tf}` | TechnicalIndicatorsActor | ✅ ported | float / dict | None (warmup) | Net-new Nautilus: sin contraparte legacy. `adx_{tf}` (fuerza de tendencia 0-100), `macd_signal_{tf}`/`macd_hist_{tf}` bridged al catálogo LLM (change: indicator-debt) |
 
 ### Contrato: normalización de `sweep_direction`
 
@@ -425,7 +428,7 @@ actuales son la única fuente de verdad, validadas por parity tests contra legac
 | Módulo | Familias | Ported | Notas |
 |---|---|---|---|
 | 3.0 General | 11 | 11 | 100% |
-| 3.1 OrderFlow | 14 | 14 | 100% (con caveats de feed en `liq_*` y bridge LLM en `poi_*`/`unfinished_auction_*`) |
+| 3.1 OrderFlow | 14 | 14 | 100% (con caveat de feed en `liq_*`; `poi_*`/`unfinished_auction_*` escalares ahora bridged al catálogo LLM — las listas de zonas siguen sin bridgear por diseño) |
 | 3.2 Depth | — | DOM/WALLS/STACKING/EXHAUSTION | SCREENING-only; resto sin portar (ver secciones de arriba) |
 | 3.3 Technical | 1 | 1 | 100% |
 

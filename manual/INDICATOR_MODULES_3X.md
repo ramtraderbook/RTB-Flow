@@ -4272,7 +4272,7 @@ Sat on Offer: Stacking ask con zona cerca del precio (≤$50)
 | `stacking_dominant` | "BID"/"ASK"/"NEUTRAL" |
 | `stacking_near_price` | Booleano: stacking <$200 del precio |
 | `stacking_direction_signal` | "BULLISH" (bid stacking) / "BEARISH" (ask stacking) |
-| `refreshing_active` | Booleano: refreshing detectado — **LEGACY-only**. El actor canónico (`stacking_actor.py`) NO emite las keys `refreshing_*` (quedan `None` en backtest: requieren correlación EXECUTION/REMOVED_LEVEL contra el stream crudo de trades, aún no portada) |
+| `refreshing_active` | Booleano: refreshing detectado — **LEGACY-only**. El actor canónico (`stacking_actor.py`) mantiene las keys `refreshing_*` en `None` por **decisión de diseño bloqueada** ([ADR-0011](../docs/ADR/ADR-0011-refreshing-keys-none.md)), NO por un port pendiente: requieren correlación `EXECUTION` **por precio exacto** contra el stream de trades, pero la fuente es un bucket de $100 a 1 Hz; además la "verdad" legacy no es reproducible (usa `time.time()` wall-clock y hard-codea `side="bid"`). Se desbloquea sólo con replay de L2 crudo (Phase 5), re-autorado sobre sim-time |
 | `sat_on_bid` | Booleano: sat on bid activo |
 | `sat_on_offer` | Booleano: sat on offer activo |
 

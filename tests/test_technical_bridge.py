@@ -32,7 +32,9 @@ from backend.signals.semantic_validator import load_semantic_catalog
 
 # Representative keys spanning every technical family (must be LLM-reachable).
 REPRESENTATIVE_KEYS = ["rsi_5m", "atr_1h", "macd_5m", "ema_5m_20", "wma_5m_20",
-                       "dmi_plus_4h", "roc_1D", "bb_5m_width", "keltner_4h_lower"]
+                       "dmi_plus_4h", "roc_1D", "bb_5m_width", "keltner_4h_lower",
+                       # change: indicator-debt — newly-bridged Módulo 3.3.1 keys
+                       "adx_5m", "adx_1D", "macd_signal_5m", "macd_hist_1h"]
 
 
 class StubModule(BaseIndicatorModule):

@@ -37,10 +37,19 @@ POI_MIN_VOL_THRESHOLD = 0.001
 # Consequence: `ratio` is DISPLAY-ONLY (zone emission is gated purely by
 # the volume threshold `2 * median(dominant_volumes)`, never by `ratio`).
 # It MUST NOT be used for sorting/ranking/thresholding as if the sentinel
-# meant "most one-sided". Today no consumer reads it (verified). If
-# `poi_*` is ever wired into a ranking/threshold consumer, revisit this
-# (e.g. use None for "infinitely one-sided", or clamp real ratios) —
-# do not assume 999.0 dominates.
+# meant "most one-sided".
+#
+# Bridge status (change: indicator-debt): the 8 SCALAR keys per TF —
+# poi_buy_count/poi_sell_count/poi_nearest_buy/poi_nearest_sell and the four
+# unfinished_auction_* keys — ARE now bridged to the LLM catalog
+# (indicator_catalog.py + semantic_catalog.yaml). The zone LISTS
+# (poi_buy_zones_{tf}/poi_sell_zones_{tf}) are DELIBERATELY NOT bridged: they
+# carry this sentinel-bearing `ratio` field, and _should_skip_key already
+# skips list/dict types by design. Never bridge the zone lists — doing so
+# would let a strategy threshold/sort on the fabricated `ratio` value.
+# The sentinel caveat above still stands. If the zone lists are ever wired
+# into a ranking/threshold consumer, revisit this (e.g. use None for
+# "infinitely one-sided", or clamp real ratios) — do not assume 999.0 dominates.
 POI_PURE_SIDE_RATIO = 999.0
 
 VPIN_BUCKET_VOLUME = 50.0

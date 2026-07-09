@@ -45,7 +45,7 @@ Cribado (filter candidates)  →  Replay Nautilus (validate finalist PnL)  →  
 - The **Cribado** PnL/WR is approximate by design (it evaluates at 5m-bar granularity, not tick-by-tick). Any cache-backed result is `SCREENING` — re-run finalists with a fresh **Replay Nautilus** (no cache flags) before claiming edge.
 - **Replay compat** exists only as a deterministic baseline for parity tests; it is not faithful to paper/real fills.
 
-> Nautilus runs a **26-actor canonical plan** (Módulo 3.0 General + 3.1 OrderFlow + 3.3 Technical, including Liquidation/Funding/NetPositions/Changepoint). Módulo 3.2 (depth) IS partially ported: up to 4 SCREENING-only depth actors (DepthSnapshot/Wall/Stacking/Exhaustion) are added when a strategy references their keys. Pulling/Spoofing/Layering/Flipping remain unported (tech debt). See `docs/NAUTILUS_STATUS.md` §4 and `docs/BACKTEST_INDICATOR_TIERS.md`.
+> Nautilus runs a **27-actor canonical plan** (Módulo 3.0 General + 3.1 OrderFlow + 3.3 Technical, including Liquidation/Funding/NetPositions/Changepoint/FlowConfluence). Módulo 3.2 (depth) IS partially ported: up to 4 SCREENING-only depth actors (DepthSnapshot/Wall/Stacking/Exhaustion) are added when a strategy references their keys. Pulling/Spoofing/Layering/Flipping remain unported (tech debt). See `docs/NAUTILUS_STATUS.md` §4 and `docs/BACKTEST_INDICATOR_TIERS.md`.
 
 ---
 
@@ -567,7 +567,7 @@ criterion and its threshold live in `docs/STRATEGY_PROMOTION_WORKFLOW.md`.
 | Matching engine | Fixed slippage % | Compat fixed slippage or native Nautilus fills depending `--execution-mode` |
 | Indicator cache | Legacy cache (`data/indicator_cache/...`) | Native cache (`data/nautilus_indicator_cache/...`) for bounded `SCREENING` only |
 | Final validation | Legacy full replay for legacy workflows | Fresh Nautilus replay with no cache flags |
-| Módulo 3.3 (technical) | No | Yes — 115 keys in 5 TFs |
+| Módulo 3.3 (technical) | No | Yes — 130 keys in 5 TFs |
 
 ### When to use which
 
@@ -625,6 +625,7 @@ Safe-use rules:
    - **p2b-cvd-divergence-confluence** (`cvd_divergence_bullish_confluence`, `cvd_divergence_bearish_confluence` — flat scalars aggregating 15m/1h/4h): touched `backend_nautilus/indicators/orderflow/cvd.py` (adds `divergence_confluence()`) and `cvd_actor.py` (wires it in `on_bar`) — `code_hash` drifts for any strategy referencing CVD indicators. No `adapter.py`/snapshot changes. Rebuild via `scripts/build_cache_nautilus.py` post-merge before trusting Cribado screening runs that reference the new confluence keys.
    - **p2c-profile-shape-regime** (`profile_shape_{4h,1D,1W}`, `profile_bias_{4h,1D,1W}`): touched `backend_nautilus/indicators/general/volume_profile.py` (adds `_classify_shape()` + 3 constants + wiring inside the existing trade-TF `if vp:` gate) — `code_hash` drifts for any strategy referencing Volume Profile indicators. `volume_profile_actor.py`'s generic dict-loop auto-publishes the new keys, no actor wiring change. Rebuild via `scripts/build_cache_nautilus.py` post-merge before trusting Cribado screening runs that reference the new `profile_shape_*`/`profile_bias_*` keys.
    - **p3-flow-context-score** (`flow_confluence_long`, `flow_confluence_short`, `flow_confluence_signal` — flat scalars, no `_{tf}` suffix): adds a NEW 27th canonical actor, `backend_nautilus/indicators/orderflow/flow_confluence_actor.py` (+ pure fn `flow_confluence.py`), registered in `FULL_ACTOR_ORDER`/`_RAW_ACTOR_FACTORY_NAMES`/`_EXPECTED_ACTOR_ROUTING` in `actor_planner.py`/`engine_runner.py` — `code_hash` AND `actor_plan_hash` both drift (new actor changes the canonical actor set, not just an existing actor's code). Rebuild via `scripts/build_cache_nautilus.py` post-merge before trusting Cribado screening runs that reference the new `flow_confluence_*` keys.
+   - **indicator-debt** (`adx_{tf}`, `macd_signal_{tf}`, `macd_hist_{tf}` in Módulo 3.3, plus a deque-truncation fix that changes published `liq_*`/`aggressive_burst_*` values on dense data): touched `backend_nautilus/indicators/technical/technical_actor.py`, `.../orderflow/aggressive.py`, `.../orderflow/liquidations.py`, `.../orderflow/sweep.py`, `.../orderflow/aggtrade_extras.py` — `code_hash` drifts for ANY cached strategy (the truncation fix alters liquidation/burst outputs on dense windows even for strategies that never reference the new keys). `actor_plan_hash` unchanged (no actor added/removed). Rebuild via `scripts/build_cache_nautilus.py` post-merge before trusting any Cribado screening run.
 4. Incremental builds are idempotent: existing valid day-keys are skipped, missing keys are built.
 
 Parity scope note:
@@ -721,7 +722,7 @@ The CLI is backed by three modules:
 
 | Module | Role |
 |---|---|
-| `backend_nautilus/backtest/engine_runner.py` | Shared wireup: builds the 26-actor canonical plan + YAMLSignalStrategy, runs replay loop |
+| `backend_nautilus/backtest/engine_runner.py` | Shared wireup: builds the 27-actor canonical plan + YAMLSignalStrategy, runs replay loop |
 | `backend_nautilus/backtest/config.py` | BacktestConfig dataclass (fees, leverage, slippage, etc.) |
 | `backend_nautilus/backtest/metrics.py` | BacktestMetrics.calculate() — same as legacy |
 | `backend_nautilus/backtest/simulator.py` | TradeSimulator — tracks positions, PnL, equity curve |

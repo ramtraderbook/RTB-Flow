@@ -1,13 +1,32 @@
 """AggressiveOrderTracker — Tracking mejorado de órdenes agresivas whale/large."""
 from __future__ import annotations
 import bisect
+import logging
 import time
 from collections import deque
+
+logger = logging.getLogger(__name__)
 
 WHALE_THRESHOLD = 0.1   # BTC — orden whale
 LARGE_THRESHOLD = 0.01  # BTC — orden large (mínimo para trackear)
 BURST_WINDOW = 60.0     # segundos — ventana de detección de burst
 BURST_MIN_COUNT = 5     # mínimo whales en la misma dirección para burst
+
+# Techo de memoria fail-safe del `_burst_window`. NO es el bound real: el cutoff
+# temporal de 60s (BURST_WINDOW) en add_trade poda ANTES de cada append (prune
+# entonces append — nunca al revés, ver add_trade) y limita el deque al
+# contenido real de la ventana. maxlen solo protege contra un feed con
+# timestamps estancados (que dejaría al cutoff sin podar). Derivación: peor caso
+# ~1.000 órdenes agresivas (≥ LARGE_THRESHOLD) por segundo en un flash event ×
+# 60s de ventana = 60.000; ×2 de margen = 120.000. A diferencia de las ventanas
+# de liquidations.py (throttle de Binance a 1 evento/s, cap exacto) y de las de
+# sweep (debounce de 1000ms, cap exacto), este cap es una HEURÍSTICA — asume
+# ≤~1.000 órdenes ≥0.01 BTC/s sostenidas durante 60s. No está garantizado por
+# ningún rate-limit del exchange; un flash event más extremo que ese supuesto
+# SÍ podría truncar dentro de la ventana. (El cap viejo de 2.000 = 33/s SÍ podía
+# truncar whales dentro de los 60s bajo carga normal y silenciar bursts — ese
+# era un bug de correctitud confirmado, distinto de este supuesto heurístico.)
+BURST_WINDOW_MAXLEN = 120_000
 
 # Historial de snapshots de ventanas rolling — mismo mapa unificado que Delta/CVD/Absorption
 # Cada snapshot = conteo de whale+large en esa ventana en ese momento
@@ -56,7 +75,7 @@ class AggressiveOrderTracker:
     def __init__(self):
         self._orders: deque = deque(maxlen=5000)
         self._recent: deque = deque(maxlen=100)
-        self._burst_window: deque = deque(maxlen=2_000)  # TODO: revisar maxlen — ventana 60s, ~500 large/min en BTC peak
+        self._burst_window: deque = deque(maxlen=BURST_WINDOW_MAXLEN)  # bound real = cutoff 60s; ver BURST_WINDOW_MAXLEN
 
         # ── Buckets pre-categorizados por (category, side) ───────────────────
         # Optimización para get_all_indicators / _get_rolling_raw, que antes
@@ -121,6 +140,12 @@ class AggressiveOrderTracker:
         # Último snapshot guardado por ventana (para evitar duplicados)
         self._last_snap_ts: dict[str, float] = {tf: 0.0 for tf in SNAPSHOT_HISTORY}
         self._last_event_ts_s: float = 0.0
+
+        # One-shot (no wall-clock, no per-event spam) visibility flag: se activa
+        # la primera vez que `_burst_window` llega a maxlen tras un append, para
+        # que una truncación silenciosa del cap heurístico (ver BURST_WINDOW_MAXLEN)
+        # nunca pase desapercibida. No afecta valores publicados.
+        self._burst_window_maxlen_warned: bool = False
 
     @staticmethod
     def _trim_old(bucket: deque, max_keep: int = 5000) -> None:
@@ -229,14 +254,45 @@ class AggressiveOrderTracker:
         if self._rolling_cache:
             self._rolling_cache.clear()
 
-        # Actualizar ventana deslizante para burst
+        # Actualizar ventana deslizante para burst. Poda ANTES de append (no al
+        # revés): con append-then-prune, al tocar maxlen el deque descarta el
+        # item más viejo en el propio append, ANTES de que el cutoff temporal
+        # pueda correr — silenciando eventos aún dentro de la ventana de 60s.
+        # Podar primero con el cutoff derivado del evento nuevo produce el
+        # mismo contenido que append-then-prune en todo caso donde maxlen no
+        # evictúa (mismo cutoff, mismo orden temporal) y es estrictamente
+        # correcto en el caso límite donde sí evictúa.
         now_ts = trade["timestamp"] / 1000  # a segundos
-        self._burst_window.append({"ts": now_ts, "side": side, "category": category})
         cutoff = now_ts - BURST_WINDOW
         while self._burst_window and self._burst_window[0]["ts"] < cutoff:
             self._burst_window.popleft()
+        self._burst_window.append({"ts": now_ts, "side": side, "category": category})
+        if len(self._burst_window) == self._burst_window.maxlen:
+            self._warn_burst_window_maxlen_once()
 
         return order
+
+    def _warn_burst_window_maxlen_once(self) -> None:
+        """One-shot WARNING the first time `_burst_window` hits maxlen.
+
+        `BURST_WINDOW_MAXLEN` is a heuristic ceiling (see comment above), not a
+        rate-limit-derived exact bound like liquidations.py/sweep. If it is
+        ever actually reached, a genuinely-in-window event could be silently
+        evicted — that must be observable, not silent. Emitted once per
+        tracker lifetime (not per-event) so a sustained flash event doesn't
+        spam the log; does not use wall-clock and does not affect published
+        values.
+        """
+        if self._burst_window_maxlen_warned:
+            return
+        self._burst_window_maxlen_warned = True
+        logger.warning(
+            "AggressiveOrderTracker: _burst_window reached maxlen=%d — the "
+            "heuristic cap (BURST_WINDOW_MAXLEN) was hit; events older than "
+            "the newest %d may have been evicted before the 60s cutoff could "
+            "prune them.",
+            BURST_WINDOW_MAXLEN, BURST_WINDOW_MAXLEN,
+        )
 
     def snapshot_rolling_window(self, window: str, now_ts_s: float | None = None) -> None:
         """Guarda un snapshot de la ventana rolling para el historial de percentiles.

@@ -13,7 +13,7 @@ El Módulo 3.3 expone los indicadores técnicos built-in de NautilusTrader como 
 La implementación es un único `TechnicalIndicatorsActor` que:
 - Suscribe a bar closes de los 5 timeframes (5m, 15m, 1h, 4h, 1D).
 - Actualiza todos los indicadores en cada cierre de barra.
-- Publica 23 keys por TF = **115 registry entries** total.
+- Publica 26 keys por TF = **130 registry entries** total.
 - No usa wall-clock en ningún punto (fidelity compliant).
 
 ---
@@ -37,6 +37,7 @@ La implementación es un único `TechnicalIndicatorsActor` que:
 | Stochastics | `Stochastics` | k_period=14, d_period=3 | `stoch_{tf}_k`, `stoch_{tf}_d` |
 | Rate of Change | `RateOfChange` | period=14 | `roc_{tf}` |
 | MACD Line | `MovingAverageConvergenceDivergence` | fast=12, slow=26 | `macd_{tf}` |
+| MACD Signal | `ExponentialMovingAverage` (de la MACD line) | signal=9 | `macd_signal_{tf}`, `macd_hist_{tf}` |
 
 ### Tendencia / Medias Móviles
 
@@ -48,6 +49,7 @@ La implementación es un único `TechnicalIndicatorsActor` que:
 | SMA | `SimpleMovingAverage` | period=50 | `sma_{tf}_50` |
 | WMA | `WeightedMovingAverage` | period=20 | `wma_{tf}_20` |
 | DMI | `DirectionalMovement` | period=14, `ma_type=WILDER` | `dmi_plus_{tf}`, `dmi_minus_{tf}` (DI% 0–100) |
+| ADX | `_WilderAdx` (hand-rolled) | period=14 | `adx_{tf}` (0–100) |
 
 ### Lista completa de keys por TF
 
@@ -70,6 +72,8 @@ stoch_{tf}_k
 stoch_{tf}_d
 roc_{tf}
 macd_{tf}
+macd_signal_{tf}
+macd_hist_{tf}
 ema_{tf}_20
 ema_{tf}_50
 ema_{tf}_200
@@ -77,6 +81,7 @@ sma_{tf}_50
 wma_{tf}_20
 dmi_plus_{tf}
 dmi_minus_{tf}
+adx_{tf}
 ```
 
 ---
@@ -97,19 +102,33 @@ Nautilus implementa RSI con `_rsi_max = 1`, produciendo valores en [0, 1]. El ac
 ### ROC: fracción (no porcentaje)
 `roc_{tf}` es la tasa de cambio como fracción: `roc = (close - close_N) / close_N`. Un valor de `0.002` significa +0.2%. En YAMLs usar `value: 0.005` para "0.5% de movimiento".
 
-### MACD: solo la línea MACD
-`MovingAverageConvergenceDivergence` en NautilusTrader 1.227.0 expone únicamente `value` (diferencia entre EMA rápida y EMA lenta). No hay línea de señal ni histograma separados. La key `macd_{tf}` representa la MACD line (EMA12 − EMA26).
+### MACD: línea + señal + histograma
+`MovingAverageConvergenceDivergence` en NautilusTrader 1.227.0 expone únicamente `value`
+(diferencia entre EMA rápida y EMA lenta) — la MACD line (`macd_{tf}` = EMA12 − EMA26).
+La línea de señal y el histograma se construyen a mano: `macd_signal_{tf}` es un
+`ExponentialMovingAverage(9)` alimentado con el valor de la MACD line, y
+`macd_hist_{tf} = macd − macd_signal`. La signal EMA se siembra desde el PRIMER valor
+inicializado de la MACD line (streaming estándar, no una pre-historia completa) — es
+bit-idéntico en backtest y live, así que la fidelity se mantiene. `macd_signal_{tf}` /
+`macd_hist_{tf}` se publican solo una vez inicializada la signal EMA (9 muestras de la
+MACD line tras la inicialización de la propia MACD line).
 
-Si necesitás señal + histograma, implementarlo como indicador custom (pendiente Módulo 3.3.1).
-
-### DMI: DI% canónico (0–100), sin ADX
+### DMI: DI% canónico (0–100) + ADX hand-rolled
 `DirectionalMovement` de Nautilus expone `pos` / `neg` como ±DM suavizado (Wilder)
 en UNIDADES DE PRECIO, no como DI%. El actor publica el **DI% canónico**:
 `dmi_plus_{tf} = 100 · Wilder(+DM) / ATR_wilder(14)` y análogo para `dmi_minus_{tf}`,
 usando el ATR Wilder del mismo período — quedan en [0, 100] como en TradingView.
 Se publican solo cuando el ATR Wilder está inicializado y es estrictamente positivo
-(guarda la división; si no, la key queda ausente/None). ADX NO está disponible
-como built-in (requiere DX + un segundo suavizado Wilder — follow-up, `adx_{tf}`).
+(guarda la división; si no, la key queda ausente/None).
+
+NautilusTrader NO tiene un ADX built-in, así que se implementa a mano (`_WilderAdx`):
+`DX = 100 · |DI+ − DI-| / (DI+ + DI-)` y `adx_{tf} = RMA_Wilder(DX, 14)`. La
+normalización por ATR de DI± se CANCELA dentro de DX, por lo que el ADX se alimenta
+directo con `dmi.pos` / `dmi.neg` (`DX = 100 · |pos − neg| / (pos + neg)`) — más limpio
+numéricamente y sin dependencia de `atr > 0`. Siembra clásica de Wilder: el primer ADX es
+el promedio simple de los primeros 14 valores de DX; luego RMA. Rango [0, 100]; se publica
+solo una vez inicializado (nunca un `0.0` fabricado durante el warmup). Guarda flat: si
+`pos + neg == 0` entonces `DX = 0.0` (convención TradingView).
 
 ### Warmup natural (sin kline seeding)
 Los indicadores se inicializan a medida que acumulan suficientes barras durante el replay:
@@ -121,6 +140,8 @@ Los indicadores se inicializan a medida que acumulan suficientes barras durante 
 | SMA-50, EMA-50 | 50 barras |
 | EMA-200 | 200 barras |
 | MACD (EMA12+EMA26) | 26 barras |
+| MACD signal / hist (EMA9 de la MACD line) | ~34 barras (26 + 9 − 1) |
+| ADX (Wilder, DMI + 14 muestras de DX) | ~28 barras (14 + 14) |
 
 El warmup NO es un número único: depende del TF y del período del indicador.
 La barra necesaria se traduce a días-equivalente distintos por TF. Regla:
@@ -201,7 +222,7 @@ TechnicalIndicatorsActor (Actor #20 en engine_runner.py)
 ├── on_start() — subscribe to 5 BarTypes (5m/15m/1h/4h/1D)
 ├── on_bar(bar)
 │   ├── _update_indicators(ind, bar) — feed all 13 Nautilus indicators
-│   └── _publish(ind, tf) — write 23 keys to RegistryAdapter
+│   └── _publish(ind, tf) — write 26 keys to RegistryAdapter
 └── expected_keys(tf) — static list for tests/introspection
 ```
 
@@ -216,7 +237,7 @@ El actor es **bar-only** — no está en `actors_tick`, solo en `actors_with_bar
 | Test | Verifica |
 |---|---|
 | `test_smoke_instantiate` | Actor instancia sin error |
-| `test_expected_keys_helper` | `expected_keys()` retorna 23 keys por TF |
+| `test_expected_keys_helper` | `expected_keys()` retorna 26 keys por TF |
 | `test_smoke_bar_update_publishes` | Después de 220 barras, las keys aparecen en el registry |
 | `test_sanity_rsi_range` | RSI ∈ [0, 100] |
 | `test_sanity_bb_order` | BB upper ≥ middle ≥ lower |

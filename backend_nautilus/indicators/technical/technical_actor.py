@@ -32,7 +32,9 @@ Indicators per timeframe:
     stoch_{tf}_k              — Stochastics(14, 3) %K
     stoch_{tf}_d              — Stochastics(14, 3) %D
     roc_{tf}                  — RateOfChange(14)
-    macd_{tf}                 — MACD line: EMA12 - EMA26 (value only; no separate signal/hist)
+    macd_{tf}                 — MACD line: EMA12 - EMA26
+    macd_signal_{tf}          — signal line: EMA9 of the MACD line
+    macd_hist_{tf}            — histogram: macd - macd_signal
 
   Trend / Moving Averages:
     ema_{tf}_20               — ExponentialMovingAverage(20)
@@ -42,19 +44,32 @@ Indicators per timeframe:
     wma_{tf}_20               — WeightedMovingAverage(20)
     dmi_plus_{tf}             — DirectionalMovement(14) positive DI
     dmi_minus_{tf}            — DirectionalMovement(14) negative DI
+    adx_{tf}                  — hand-rolled Wilder ADX(14): RMA of DX over DI+/DI-
 
-Total: 23 keys × 5 TFs = 115 registry entries.
+Total: 26 keys × 5 TFs = 130 registry entries.
 
 Notes:
-  - MACD exposes only the MACD line (fast EMA - slow EMA). NautilusTrader's
-    MovingAverageConvergenceDivergence does not expose a separate signal line or
-    histogram — only the difference. Naming reflects this: macd_{tf} (not macd_{tf}_line).
+  - MACD: macd_{tf} is the MACD line (fast EMA - slow EMA); NautilusTrader's
+    MovingAverageConvergenceDivergence exposes only that difference. The signal
+    line and histogram are hand-rolled here: macd_signal_{tf} is an
+    ExponentialMovingAverage(9) fed with the MACD line value, and macd_hist_{tf}
+    is macd - macd_signal. The signal EMA seeds from the FIRST initialized MACD
+    value (not from a pre-computed full history) — this is the standard streaming
+    behaviour and is bit-identical in backtest and live, so fidelity holds.
+    macd_signal_{tf} / macd_hist_{tf} are published only once the signal EMA is
+    initialized (9 MACD-line samples after the MACD line itself initializes).
   - Bollinger Bands are computed on the typical price (high + low + close) / 3 with a
     population standard deviation; the middle band is an SMA of the typical price (NOT an EMA).
   - dmi_plus_{tf} / dmi_minus_{tf} are canonical DI% oscillators in [0, 100]:
     100 * Wilder-smoothed(±DM) / ATR, using the same-period Wilder ATR(14). They are
     published only when the Wilder ATR is initialized and strictly positive (guards the
-    division; skipped/None otherwise). ADX is not available as a built-in (follow-up).
+    division; skipped/None otherwise).
+  - adx_{tf} is a hand-rolled Wilder ADX(14) (NautilusTrader ships no ADX built-in).
+    It is fed the Wilder-smoothed ±DM (dmi.pos / dmi.neg) directly: the ATR
+    normalization present in DI% CANCELS inside DX, so DX = 100 * |pos - neg| /
+    (pos + neg) needs neither ATR nor an atr>0 guard. First ADX = simple average of
+    the first 14 DX samples (classic Wilder seeding), then Wilder RMA. Range [0, 100];
+    published only once initialized (never 0.0 during warmup). See _WilderAdx.
   - bb_{tf}_width = (upper - lower) / middle when middle > 0, else 0.0.
   - All keys are published only when the indicator is initialized (initialized == True).
     Before initialization, keys are absent (RegistryAdapter.get returns None); they are
@@ -113,6 +128,60 @@ _TF_TO_BAR_SPEC: dict[str, tuple[int, BarAggregation]] = {
 ALL_TFS = ("5m", "15m", "1h", "4h", "1D")
 
 
+class _WilderAdx:
+    """Hand-rolled Wilder Average Directional Index (ADX).
+
+    NautilusTrader ships DirectionalMovement (Wilder-smoothed ±DM) but no ADX,
+    so this fills the gap. Pure and unit-testable: `update_raw(pos, neg)` plus
+    `.value` / `.initialized`. No wall-clock, no hidden state — deterministic.
+
+    Canonical Wilder definition:
+        DI+ = 100 * smoothed(+DM) / ATR ;  DI- = 100 * smoothed(-DM) / ATR
+        DX  = 100 * |DI+ - DI-| / (DI+ + DI-)
+        ADX = Wilder RMA of DX over `period`
+
+    The ATR normalization (and the factor 100) CANCEL inside DX, so we feed the
+    raw Wilder-smoothed ±DM directly:
+        DX = 100 * |pos - neg| / (pos + neg)
+    This is numerically cleaner and removes the atr>0 dependency. Do NOT
+    "simplify" this back to a DI% division — the cancellation is intentional.
+
+    Seeding (classic Wilder): the first ADX value is the SIMPLE average of the
+    first `period` DX values; thereafter adx = (prev_adx*(period-1) + dx)/period.
+    `initialized` flips True only once `period` DX samples have been collected;
+    before that `.value` is 0.0 and MUST NOT be published (fidelity: no fabricated
+    0.0 during warmup). The caller feeds this only when dmi.initialized is True,
+    so DX collection begins from the first valid Wilder ±DM.
+    """
+
+    def __init__(self, period: int = 14) -> None:
+        self._period = period
+        self._dx_seed: list[float] = []
+        self._adx: float | None = None
+        self._initialized = False
+
+    def update_raw(self, pos: float, neg: float) -> None:
+        denom = pos + neg
+        # Perfectly flat (no directional movement): DX = 0.0 (TradingView convention).
+        dx = 100.0 * abs(pos - neg) / denom if denom > 0.0 else 0.0
+        if self._adx is None:
+            # Warmup: collect the first `period` DX values, then seed with their mean.
+            self._dx_seed.append(dx)
+            if len(self._dx_seed) >= self._period:
+                self._adx = sum(self._dx_seed) / self._period
+                self._initialized = True
+        else:
+            self._adx = (self._adx * (self._period - 1) + dx) / self._period
+
+    @property
+    def value(self) -> float:
+        return self._adx if self._adx is not None else 0.0
+
+    @property
+    def initialized(self) -> bool:
+        return self._initialized
+
+
 @dataclass
 class _TFIndicators:
     """All technical indicators for one timeframe."""
@@ -140,6 +209,11 @@ class _TFIndicators:
     macd: MovingAverageConvergenceDivergence = field(
         default_factory=lambda: MovingAverageConvergenceDivergence(12, 26)
     )
+    # Signal line: EMA(9) of the MACD line. Nautilus's MACD exposes no signal/hist,
+    # so the signal EMA is fed the MACD line value in _update_indicators.
+    macd_signal: ExponentialMovingAverage = field(
+        default_factory=lambda: ExponentialMovingAverage(9)
+    )
 
     # Trend / MAs
     ema_20: ExponentialMovingAverage = field(default_factory=lambda: ExponentialMovingAverage(20))
@@ -157,13 +231,15 @@ class _TFIndicators:
     dmi: DirectionalMovement = field(
         default_factory=lambda: DirectionalMovement(14, ma_type=MovingAverageType.WILDER)
     )
+    # Hand-rolled Wilder ADX(14) fed from dmi.pos / dmi.neg (see _update_indicators).
+    adx: _WilderAdx = field(default_factory=lambda: _WilderAdx(14))
 
 
 class TechnicalIndicatorsActor(Actor):
     """NautilusTrader Actor for Módulo 3.3 — built-in technical indicators.
 
     Subscribes to Bar closes for all 5 timeframes. On each bar close,
-    updates the relevant indicators and publishes 23 keys per TF to
+    updates the relevant indicators and publishes 26 keys per TF to
     the shared RegistryAdapter.
 
     No klines seed: indicators warm up naturally during replay.
@@ -264,6 +340,7 @@ class TechnicalIndicatorsActor(Actor):
     def _update_indicators(self, ind: _TFIndicators, bar: Bar) -> None:
         """Feed one closed bar to all indicators for this TF."""
         # All handle_bar-capable indicators
+        dmi_updated_this_bar = False
         for indicator in (
             ind.atr,
             ind.bb,
@@ -289,22 +366,59 @@ class TechnicalIndicatorsActor(Actor):
                 # A successful update clears the throttle budget so a LATER
                 # transient burst warns again instead of staying silent forever.
                 self._reset_indicator_failure(type(indicator).__name__, ind.tf)
+                if indicator is ind.dmi:
+                    dmi_updated_this_bar = True
 
         # MACD: uses update_raw(close) — handle_bar is buggy in this build
         macd_name = type(ind.macd).__name__ + ".update_raw"
+        macd_updated_this_bar = False
         try:
             ind.macd.update_raw(bar.close.as_double())
         except Exception as exc:
             self._warn_indicator_failure(macd_name, ind.tf, exc)
         else:
+            macd_updated_this_bar = True
             self._reset_indicator_failure(macd_name, ind.tf)
+
+        # MACD signal line: EMA(9) of the MACD line. Fed ONCE per bar, ONLY after
+        # the MACD line is initialized AND it actually updated on THIS bar — its
+        # first value seeds the signal EMA (standard streaming behaviour,
+        # identical in backtest and live). Guarding on `macd_updated_this_bar`
+        # (not just `.initialized`) prevents feeding a stale/duplicate MACD
+        # value into the signal EMA when `update_raw` raised above: `.initialized`
+        # stays True after a failed update because it reflects the PREVIOUS
+        # successful call, not this bar's outcome. Without this guard a failure
+        # here permanently biases macd_signal (duplicate sample in its EMA).
+        if ind.macd.initialized and macd_updated_this_bar:
+            try:
+                ind.macd_signal.update_raw(float(ind.macd.value))
+            except Exception as exc:
+                self._warn_indicator_failure("MACDSignalEMA.update_raw", ind.tf, exc)
+            else:
+                self._reset_indicator_failure("MACDSignalEMA.update_raw", ind.tf)
+
+        # ADX: hand-rolled Wilder ADX fed from the just-updated DMI's Wilder-smoothed
+        # ±DM. Fed ONCE per bar, ONLY when the DMI is initialized AND it actually
+        # updated on THIS bar. Same rationale as macd_signal above: `ind.dmi
+        # .initialized` alone stays True after a failed `handle_bar` (it reflects
+        # a PRIOR successful call), so guarding on it alone would feed ADX's
+        # Wilder RMA a duplicate DX sample from the previous bar's pos/neg,
+        # permanently biasing `adx_{tf}` for all subsequent bars. The ATR
+        # normalization cancels inside DX so pos/neg are fed raw (see _WilderAdx).
+        if ind.dmi.initialized and dmi_updated_this_bar:
+            try:
+                ind.adx.update_raw(float(ind.dmi.pos), float(ind.dmi.neg))
+            except Exception as exc:
+                self._warn_indicator_failure("WilderAdx.update_raw", ind.tf, exc)
+            else:
+                self._reset_indicator_failure("WilderAdx.update_raw", ind.tf)
 
     # ------------------------------------------------------------------
     # Internal: publish keys to registry
     # ------------------------------------------------------------------
 
     def _publish(self, ind: _TFIndicators, tf: str) -> None:
-        """Write all 23 indicator keys for this TF to the registry."""
+        """Write all 26 indicator keys for this TF to the registry."""
         reg = self._registry
 
         # ATR
@@ -351,6 +465,15 @@ class TechnicalIndicatorsActor(Actor):
         if ind.macd.initialized:
             reg.set(f"macd_{tf}", float(ind.macd.value))
 
+        # MACD signal + histogram. Signal is EMA(9) of the MACD line; hist =
+        # macd - signal. Published only once the signal EMA is initialized (which
+        # implies the MACD line was already initialized when it was fed).
+        if ind.macd_signal.initialized:
+            macd_line = float(ind.macd.value)
+            macd_sig = float(ind.macd_signal.value)
+            reg.set(f"macd_signal_{tf}", macd_sig)
+            reg.set(f"macd_hist_{tf}", macd_line - macd_sig)
+
         # EMAs
         if ind.ema_20.initialized:
             reg.set(f"ema_{tf}_20", float(ind.ema_20.value))
@@ -374,6 +497,11 @@ class TechnicalIndicatorsActor(Actor):
             reg.set(f"dmi_plus_{tf}", 100.0 * float(ind.dmi.pos) / atr_value)
             reg.set(f"dmi_minus_{tf}", 100.0 * float(ind.dmi.neg) / atr_value)
 
+        # ADX — hand-rolled Wilder ADX(14). No ATR guard needed (the ATR cancels
+        # in DX). Published only once initialized; never fabricated as 0.0 in warmup.
+        if ind.adx.initialized:
+            reg.set(f"adx_{tf}", float(ind.adx.value))
+
     # ------------------------------------------------------------------
     # Public API (for tests)
     # ------------------------------------------------------------------
@@ -391,6 +519,13 @@ class TechnicalIndicatorsActor(Actor):
         result[f"stoch_{tf}_d"] = float(ind.stoch.value_d) if ind.stoch.initialized else None
         result[f"roc_{tf}"] = float(ind.roc.value) if ind.roc.initialized else None
         result[f"macd_{tf}"] = float(ind.macd.value) if ind.macd.initialized else None
+        if ind.macd_signal.initialized:
+            result[f"macd_signal_{tf}"] = float(ind.macd_signal.value)
+            result[f"macd_hist_{tf}"] = float(ind.macd.value) - float(ind.macd_signal.value)
+        else:
+            result[f"macd_signal_{tf}"] = None
+            result[f"macd_hist_{tf}"] = None
+        result[f"adx_{tf}"] = float(ind.adx.value) if ind.adx.initialized else None
         result[f"ema_{tf}_20"] = float(ind.ema_20.value) if ind.ema_20.initialized else None
         result[f"ema_{tf}_50"] = float(ind.ema_50.value) if ind.ema_50.initialized else None
         result[f"ema_{tf}_200"] = float(ind.ema_200.value) if ind.ema_200.initialized else None
@@ -430,9 +565,10 @@ class TechnicalIndicatorsActor(Actor):
             f"rsi_{tf}",
             f"stoch_{tf}_k", f"stoch_{tf}_d",
             f"roc_{tf}",
-            f"macd_{tf}",
+            f"macd_{tf}", f"macd_signal_{tf}", f"macd_hist_{tf}",
             f"ema_{tf}_20", f"ema_{tf}_50", f"ema_{tf}_200",
             f"sma_{tf}_50",
             f"wma_{tf}_20",
             f"dmi_plus_{tf}", f"dmi_minus_{tf}",
+            f"adx_{tf}",
         ]
