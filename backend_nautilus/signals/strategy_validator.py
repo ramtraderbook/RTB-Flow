@@ -294,6 +294,38 @@ def validate_and_normalize_strategy(
                 f"esperado uno de {sorted(VALID_TAKE_PROFIT_TYPES)}"
             )
 
+    # ── A2: exit_config.tp1_close_pct sanity — reject dead 0% (and out-of-range) ──
+    # A partial TP1 must close a positive slice of the position: valid range is
+    # (0, 100] (100 = terminal full-qty TP1, a documented/used value — see
+    # parity_test.yaml and the native bracket tests). The loader clamps to [0,100]
+    # INCLUSIVE, so `tp1_close_pct: 0` loads and is then mishandled 3 DIFFERENT ways
+    # across the lanes: compat `_partial_close` asserts `0 < close_pct < 100` →
+    # AssertionError crash; native non-bracket → rounded qty 0 → TP1 never sets
+    # tp1_hit → ExitManager re-fires TP1 every 5m bar; bracket lane → `float(... or
+    # 100.0)` silently turns 0 into a FULL 100% close. Reject it loudly at load so it
+    # can NEVER reach any lane. Read from the raw YAML (the user's literal value,
+    # before the loader's clamp masks it). Absent → loader default 50.0 (valid).
+    if isinstance(raw_data, dict):
+        _raw_ec = raw_data.get("exit_config")
+        if isinstance(_raw_ec, dict) and _raw_ec.get("tp1_close_pct") is not None:
+            _raw_tp1 = _raw_ec.get("tp1_close_pct")
+            try:
+                _tp1_val = float(_raw_tp1)
+            except (TypeError, ValueError):
+                _fail(
+                    f"exit_config.tp1_close_pct={_raw_tp1!r} no es un número; "
+                    f"esperado un porcentaje en (0, 100]."
+                )
+            if not math.isfinite(_tp1_val) or _tp1_val <= 0 or _tp1_val > 100:
+                _fail(
+                    f"exit_config.tp1_close_pct={_raw_tp1!r} fuera de rango (0, 100]. "
+                    f"Un TP1 parcial debe cerrar una fracción positiva de la posición: "
+                    f"0 (o <= 0) es config muerta (no cierra nada) y los 3 carriles la "
+                    f"tratan distinto (crash compat / re-fire nativo / cierre total en "
+                    f"bracket); > 100 no tiene sentido (no se puede cerrar más del 100%). "
+                    f"Usá 100 para un TP1 terminal de qty completa."
+                )
+
     # ── min_required: coerce int + range 0..len(optional) ────────────────────
     n_optional = 0
     if strategy.optional_conditions is not None:

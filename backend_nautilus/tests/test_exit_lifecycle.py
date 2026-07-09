@@ -94,7 +94,7 @@ def test_low_before_high_close_order_is_preserved_in_on_bar():
     strat._current_position = object()
     seen = []
 
-    def _check(price, _ts):
+    def _check(price, _ts, skip_condition_exits=False):
         seen.append(price)
         return False
 

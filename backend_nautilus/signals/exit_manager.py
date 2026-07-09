@@ -146,15 +146,6 @@ class OpenPosition:
         """Tamaño del riesgo inicial (R) en valor absoluto del precio."""
         return abs(self.entry_price - self.initial_sl)
 
-    @property
-    def current_rr(self, current_price: float = 0.0) -> float:
-        """R:R actual calculado sobre el precio pasado como argumento.
-
-        No se puede usar como propiedad con precio externo — llamar directamente
-        con ``position.calc_rr(price)`` en su lugar.
-        """
-        return 0.0
-
     def calc_rr(self, current_price: float) -> float:
         """Calcula el R:R actual respecto al SL original."""
         if self.risk_r == 0:
@@ -278,6 +269,7 @@ class ExitManager:
         context: "ContextState",
         now_ms: float,
         price_levels_owned_externally: bool = False,
+        skip_condition_exits: bool = False,
     ) -> Optional[ExitSignal]:
         """Evalúa todas las condiciones de salida y retorna la primera que dispara.
 
@@ -291,6 +283,15 @@ class ExitManager:
         las condiciones independientes del nivel (context_invalidation, max_hold,
         exhaustion). El trailing por nivel queda pendiente de portar a modify nativo
         (Phase 4), por eso también se saltea aquí.
+
+        ``skip_condition_exits`` (C2 — compat directional-bias fix): cuando True, los
+        chequeos price-INDEPENDIENTES (context_invalidation, max_hold, exhaustion) se
+        SALTEAN, dejando SOLO los price-DEPENDIENTES (SL/TP/trailing). Lo usa el poll
+        compat de barra (yaml_signal_strategy) en los pasos seg_low/seg_high para que
+        un exit disparado por tiempo/estado NO se contabilice al precio EXTREMO de la
+        barra (un max_hold en el seg_low bookearía al LOW → sesgo direccional). Esas
+        condiciones se evalúan una sola vez en el paso seg_close (precio neutro),
+        igual que el carril nativo. Ortogonal a ``price_levels_owned_externally``.
         """
         config = position.exit_config or ExitConfig()
         _ft = self._freshness_tracker  # alias local para brevedad
@@ -401,7 +402,9 @@ class ExitManager:
                 )
 
         # ── 5. INVALIDACIÓN DE CONTEXTO ───────────────────────────────────────
-        if config.exit_on_context_invalidation:
+        # C2: price-INDEPENDENT — skipped on the compat bar poll's seg_low/seg_high
+        # passes so a state-triggered exit books at seg_close, not the bar extreme.
+        if not skip_condition_exits and config.exit_on_context_invalidation:
             ctx_exit = self._check_context_invalidation(
                 position, current_price, context, config
             )
@@ -410,10 +413,11 @@ class ExitManager:
 
         # ── 6. MAX HOLD TIME ──────────────────────────────────────────────────
         # Shared helper (_check_max_hold) — identical logic to the step-0 stale
-        # branch so the two never diverge.
-        max_hold_exit = self._check_max_hold(position, current_price, config, now_ms)
-        if max_hold_exit:
-            return max_hold_exit
+        # branch so the two never diverge. C2: price-INDEPENDENT — see step 5.
+        if not skip_condition_exits:
+            max_hold_exit = self._check_max_hold(position, current_price, config, now_ms)
+            if max_hold_exit:
+                return max_hold_exit
 
         # ── 7. TAPE EXHAUSTION — solo si estamos en profit y depth es fresco ───
         # FIDELITY (PR3-3.2, INTENTIONAL — do NOT "un-invert" this gate): the
@@ -430,7 +434,7 @@ class ExitManager:
         #     P1.3 depth-live plumbing) → is_fresh() False → also skipped.
         # Consequence: `exit_on_exhaustion: true` is a no-op until depth-live
         # freshness is wired (P1.3). This is by design, not a bug.
-        if config.exit_on_exhaustion:
+        if not skip_condition_exits and config.exit_on_exhaustion:
             _depth_fresh_ex = _ft is not None and _ft.is_fresh("depth", now_ms)
             if not _depth_fresh_ex:
                 logger.debug(

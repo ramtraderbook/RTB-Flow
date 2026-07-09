@@ -567,12 +567,15 @@ class YAMLSignalStrategy(Strategy):
                 "exit_config (A1 context_invalidation will not close by mode).",
                 strategy_name,
             )
+        # A PRESENT-but-null `side` yields str(None) == "None" (a wrong side that
+        # matches no direction). `or` chains through: present-null side → persisted
+        # direction → "LONG".
+        resume_direction = str(
+            position_data.get("side") or position_data.get("direction") or "LONG"
+        )
         self._current_position = OpenPosition(
             strategy_name=strategy_name,
-            # A PRESENT-but-null `side` yields str(None) == "None" (a wrong side
-            # that matches no direction). `or` chains through: present-null side →
-            # persisted direction → "LONG".
-            direction=str(position_data.get("side") or position_data.get("direction") or "LONG"),
+            direction=resume_direction,
             entry_price=entry_price,
             entry_time_ms=self._finite_resume_float(position_data.get("entry_time_ms", 0.0), 0.0),
             initial_sl=initial_sl,
@@ -599,6 +602,96 @@ class YAMLSignalStrategy(Strategy):
         )
         self._pending_native_exit = None
         self._pending_native_exit_reason = None
+
+        # ── B1: seed the native trade-ledger state so a post-resume native exit works.
+        # reconcile_resume previously set _current_position but left _native_open_trade
+        # None. Consequence: a partial TP1 after resume called
+        # _native_open_trade_quantity() → 0.0 → logged CRITICAL and returned False (no
+        # reduce-only order was ever submitted), and a FULL close could flatten the
+        # venue with no local ledger row (on_position_closed had no _native_open_trade
+        # to finalize). Both are fidelity-critical for the future non-Sandbox exec
+        # client that can supply a real portfolio read (production paper/testnet
+        # restart FLAT and mainnet refuses to arm mid-trade, so this path is gated
+        # today — but must be correct).
+        #
+        # PAYLOAD LIMITATION (investigated): the persisted/portfolio position payload
+        # carries `size_usdt` + `position_size_pct`, but NOT a base-asset (BTC)
+        # quantity — which is exactly the basis `_native_open_trade_quantity()` needs.
+        # We DO NOT derive qty from `size_usdt / entry_price`: that fee-ignoring FX
+        # conversion would FABRICATE a wrong basis (over-close on a partial). A
+        # reliable base-asset quantity can ONLY come from the caller's real portfolio
+        # read (Nautilus `Position.quantity`), so we read it from the payload under the
+        # canonical `quantity`/`entry_quantity`/`base_quantity` keys. When the payload
+        # supplies one, the resumed partial/full exit sizes correctly. When it does
+        # NOT, `entry_quantity` is left UNSET → `_native_open_trade_quantity()` still
+        # returns 0.0 → the existing fail-closed CRITICAL still governs the partial
+        # (no wrong-basis reduce-only order). Sim-time only; one-shot state assignment.
+        resume_qty: Optional[float] = None
+        for _qk in ("quantity", "entry_quantity", "base_quantity"):
+            _qv = position_data.get(_qk)
+            if _qv is None:
+                continue
+            try:
+                _qf = float(_qv)
+            except (TypeError, ValueError):
+                continue
+            if math.isfinite(_qf) and _qf > 0:
+                resume_qty = _qf
+                break
+
+        try:
+            from nautilus_trader.model.enums import OrderSide
+            entry_side = OrderSide.BUY if resume_direction == "LONG" else OrderSide.SELL
+        except Exception:
+            # Nautilus enums unavailable (bare unit context) — fall back to a string
+            # side; entry_side is only consumed by the future real-exec matching path.
+            entry_side = "BUY" if resume_direction == "LONG" else "SELL"
+
+        # NOTE: `_native_trade_counter` / `_native_ledger` are set in __init__, but
+        # reconcile_resume is exercised by `__new__`-built unit harnesses that skip
+        # __init__ (see test_exec_fills_r4 / test_reconcile_resume_a1). The defensive
+        # getattr reads keep those harnesses working — do NOT switch to direct access.
+        native_trade: dict = {
+            "id": getattr(self, "_native_trade_counter", 0) + 1,
+            "strategy_name": strategy_name or "native_nautilus",
+            # FIX B1 (unit consistency): every other native trade row stores
+            # `entry_time` as a Nautilus `ts_event` in NANOSECONDS, and
+            # native_trades_for_metrics divides `entry_time` by 1e9 to derive
+            # duration seconds. The resume payload carries `entry_time_ms` in
+            # MILLISECONDS, so seed it converted ms->ns — otherwise a resumed
+            # trade's computed duration is off by 1e6 (decades instead of minutes).
+            "entry_time": self._finite_resume_float(
+                position_data.get("entry_time_ms", 0.0), 0.0
+            ) * 1_000_000,
+            "entry_price": entry_price,
+            "entry_side": entry_side,
+            "status": "OPEN",
+            "source": "reconcile_resume",
+        }
+        if resume_qty is not None:
+            native_trade["entry_quantity"] = resume_qty
+        else:
+            logger.warning(
+                "[native] reconcile_resume: payload has no base-asset quantity "
+                "(keys quantity/entry_quantity/base_quantity absent) — a post-resume "
+                "PARTIAL TP1 stays fail-closed (no reduce-only order) until the "
+                "portfolio read supplies a real position quantity."
+            )
+        _pid = position_data.get("position_id")
+        if _pid is not None:
+            native_trade["position_id"] = _pid
+            native_trade["entry_position_id"] = _pid
+
+        self._native_trade_counter = native_trade["id"]
+        self._native_open_trade = native_trade
+        # Record the OPEN row in the local ledger (when present) so a subsequent full
+        # close finalizes a real ledger entry instead of flattening the venue silently.
+        _ledger = getattr(self, "_native_ledger", None)
+        if _ledger is not None:
+            try:
+                _ledger.record_trade(self._native_open_trade)
+            except Exception as exc:  # never let ledger bookkeeping break resume
+                logger.warning("[native] reconcile_resume: ledger record_trade failed: %s", exc)
 
     def native_trades_for_metrics(self) -> List[dict]:
         """Return JSON-safe native trades in report/metrics-friendly shape.
@@ -788,16 +881,25 @@ class YAMLSignalStrategy(Strategy):
                     if self._current_position is not None:
                         self._check_exit_at_price(seg_close, ts_last, conditions_only=True)
                 else:
-                    for check_price, check_ts in [
-                        (seg_low,   ts_last),
-                        (seg_high,  ts_last),
-                        (seg_close, ts_last),
+                    # C2 (compat directional-bias fix): evaluate price-DEPENDENT
+                    # exits (SL/TP/trailing) at every pass, but DEFER the
+                    # price-INDEPENDENT condition exits (context_invalidation,
+                    # max_hold, YAML exit_conditions) to the seg_close pass. Before
+                    # this, a due max_hold booked at seg_low (the first pass) → best
+                    # price for SHORT, worst for LONG → directional bias and a
+                    # compat↔native parity skew. The native lane already evaluates
+                    # conditions only at seg_close.
+                    for check_price, check_ts, skip_cond in [
+                        (seg_low,   ts_last, True),
+                        (seg_high,  ts_last, True),
+                        (seg_close, ts_last, False),
                     ]:
                         if self._sim is not None:
                             self._sim.on_price_update(check_price, check_ts)
                         if self._current_position is not None:
                             fully_closed = self._check_exit_at_price(
-                                check_price, check_ts
+                                check_price, check_ts,
+                                skip_condition_exits=skip_cond,
                             )
                             if fully_closed:
                                 break
@@ -920,7 +1022,14 @@ class YAMLSignalStrategy(Strategy):
                         allowed_market_modes=strategy.allowed_market_modes,
                     )
                     if self._sim is not None:
-                        self._sim.on_signal(sig, price, now_ms)
+                        opened = self._sim.on_signal(sig, price, now_ms)
+                        if opened is None:
+                            # A1: the compat simulator REFUSED the entry (capital or
+                            # notional <= 0 after a wipe-to-0). Release the position
+                            # lock so the strategy does not hold a phantom position the
+                            # simulator has no trade for — mirrors the native lane,
+                            # which clears _current_position on a non-positive qty.
+                            self._current_position = None
                     else:
                         # nautilus_trade_fill: native Nautilus order submission.
                         # FIX A1: mark the position-id guard TENTATIVE so that any
@@ -1049,7 +1158,13 @@ class YAMLSignalStrategy(Strategy):
                 )
         return None
 
-    def _check_exit_at_price(self, price: float, timestamp: float, conditions_only: bool = False) -> bool:
+    def _check_exit_at_price(
+        self,
+        price: float,
+        timestamp: float,
+        conditions_only: bool = False,
+        skip_condition_exits: bool = False,
+    ) -> bool:
         """Check ExitManager and process close if signal fires.
 
         Mirrors replay.py::_check_exit_at_price (synchronous, no DB/callbacks).
@@ -1057,6 +1172,14 @@ class YAMLSignalStrategy(Strategy):
 
         Returns True if position was FULLY closed (stop iterating prices in this bar).
         Returns False if position is still open or partially closed (TP1).
+
+        ``skip_condition_exits`` (C2 — compat directional-bias fix): when True, the
+        price-INDEPENDENT exits (context_invalidation, max_hold, YAML exit_conditions)
+        are NOT evaluated — only price-DEPENDENT SL/TP/trailing run. The compat bar
+        poll passes this True on the seg_low/seg_high passes so a time/state exit
+        books at the neutral seg_close price, not the bar extreme (which favored one
+        direction). Distinct from ``conditions_only`` (bracket mode: the inverse —
+        run ONLY conditions, price levels owned by the SimulatedExchange).
         """
         pos = self._current_position
         if pos is None:
@@ -1077,12 +1200,17 @@ class YAMLSignalStrategy(Strategy):
             # Bracket mode: SL/TP/trailing are owned by the SimulatedExchange (native
             # orders); only condition exits (context_invalidation, max_hold) run here.
             price_levels_owned_externally=conditions_only,
+            # C2: on the compat seg_low/seg_high passes, suppress the price-independent
+            # condition exits so they book at seg_close (neutral), not the bar extreme.
+            skip_condition_exits=skip_condition_exits,
         )
         # B1: after ExitManager (SL/TP/trailing/context/max_hold) yields nothing,
         # evaluate the strategy's declared YAML exit_conditions — the legacy engine
         # does this (backend/signals/engine.py::_check_exit_conditions) and the
         # Nautilus lane previously dropped it (parsed but never evaluated).
-        if exit_sig is None:
+        # C2: YAML exit_conditions are price-INDEPENDENT (indicator/state based), so
+        # they are also deferred to the seg_close pass to avoid the bar-extreme bias.
+        if exit_sig is None and not skip_condition_exits:
             exit_sig = self._eval_exit_conditions(pos, price, timestamp)
         if exit_sig is None:
             return False
