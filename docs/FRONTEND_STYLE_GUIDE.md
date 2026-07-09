@@ -207,12 +207,12 @@ Estos colores son para estructura visual, NO para datos.
 
 ## 10.5. Layout del Dashboard (TradingPage)
 
-**5 columnas:** Órdenes Agresivas (300px) | DOM + OB Depth (380-440px aprox.) | Live Footprint (320-420px aprox.) | Histórico de Señales + Volume Analysis + Trade Activity (480-540px aprox.) | Indicadores (flex)
+**5 columnas:** Órdenes Agresivas + Whales + Whale Percentiles (340px) | DOM + OB Depth (~420-490px) | Live Footprint + Passive Levels (~400-500px) | Histórico de Señales + Volume Analysis + Trade Activity (480-540px aprox.) | Indicadores (flex)
 
 **Orden actual de paneles:**
-1. **Columna 1:** Órdenes Agresivas
+1. **Columna 1:** Órdenes Agresivas (`AggressiveOrders`, default 0.01 BTC) + Whales (≥1 BTC) + Whale Percentiles apilados
 2. **Columna 2:** DOM arriba + OB DEPTH — LIQUIDEZ abajo
-3. **Columna 3:** LIVE FOOTPRINT en columna dedicada
+3. **Columna 3:** LIVE FOOTPRINT arriba + Passive Levels (`DomPanel`) apilado debajo
 4. **Columna 4:** Histórico de Señales arriba (`flex: 1`) + Volume Analysis + Trade Activity apilados debajo
 5. **Columna 5 (configurable por el usuario):** ver sección 10.6 para detalles del picker y reglas de orden. Layout: **una tabla por fila, full-width**. Visibilidad controlada vía localStorage.
 
@@ -357,9 +357,9 @@ En **modo `dockable`** (ver la nota agregada en "Reglas actuales de composición
 
 ## 12. Referencia Rápida — Copy/Paste
 
-### Fuente única de verdad: `utils/colors.js`
+### Fuente única de verdad: `utils/colors.ts`
 
-Todos los componentes DEBEN importar colores de timeframe desde `utils/colors.js`:
+Todos los componentes DEBEN importar colores de timeframe desde `utils/colors.ts`:
 
 ```javascript
 import { tfColor, TF_ROLE_COLORS } from '../utils/colors'
@@ -401,9 +401,9 @@ const SEMANTIC = {
 
 ## 13. Layout Responsive
 
-El `TradingPage` mantiene siempre la arquitectura de 5 columnas y resuelve la responsividad con tres capas complementarias:
+El `TradingPage` define la arquitectura de 5 columnas como layout completo/default, pero el render es dinámico: solo se renderizan las columnas visibles (`visibleCols` + `gridTemplateColumns` derivado de `COLUMN_TRACKS`, según preset/toggles), de modo que un preset puede mostrar tan pocas como 3 columnas. Resuelve la responsividad con tres capas complementarias:
 
-1. **Scroll horizontal del layout principal:** la grilla usa `width: '100%'` con `minWidth: '2320px'`. Si el viewport es menor a 2320px, el contenedor padre habilita scroll horizontal sin reordenar las columnas 1-4.
+1. **Scroll horizontal del layout principal:** la grilla usa `width: '100%'` (sin `minWidth` fijo — se removió). Solo sobrevive una heurística blanda de ~2360px en `presetForWidth` (`frontend/src/config/layoutPresets.ts:44-51`) que elige el preset inicial según el viewport; no es un min-width de la grilla. Cuando las columnas visibles no entran, el contenedor padre habilita scroll horizontal sin reordenarlas.
 2. **Columna de señales:** usa ancho `minmax(480px, 540px)` y stack vertical; el Histórico de Señales usa `flex: 1`, `min-height: 0` y scroll interno.
 3. **Container Queries en columna 5:** la columna de indicadores declara `container-type: inline-size` con `@container indicator-column` para apilar filas automáticamente cuando el ancho real de esa columna no alcanza.
 4. **Overflow por panel:** los wrappers `.indicator-panel-shell` usan `overflow-x: auto` como fallback para tablas anchas, evitando cortes visuales cuando un panel individual necesita más ancho.
@@ -425,11 +425,11 @@ Ejemplo actual: `ORDER FLOW SNAPSHOT` (`frontend/src/components/FootprintLiveTab
 
 ---
 
-## 15. Formato numérico — Fuente única de verdad: `utils/format.js`
+## 15. Formato numérico — Fuente única de verdad: `utils/format.ts`
 
 **REGLA INQUEBRANTABLE:** todo número mostrado al usuario usa el contrato europeo/latino (**punto miles, coma decimal**, locale `es-AR`): `$95.432,50` · `1.234,5678 BTC` · `+0,45%`. Los ceros/nulos/`NaN` caen al sentinela `—`.
 
-Los componentes **DEBEN** importar los helpers de `utils/format.js` (y `utils/formatNumber.js` para PnL/duraciones). **PROHIBIDO** hacer `toLocaleString`/`toFixed` a mano para datos mostrados.
+Los componentes **DEBEN** importar los helpers de `utils/format.ts` (y `utils/formatNumber.ts` para PnL/duraciones). **PROHIBIDO** hacer `toLocaleString`/`toFixed` a mano para datos mostrados.
 
 ```javascript
 import { formatNumber, formatUSD, formatPriceLevel, formatPercent2, formatSigned } from '../utils/format'
@@ -441,15 +441,15 @@ formatPercent2(1.23)      // '+1,23%'
 formatSigned(-1234.56)    // '-1.234,56'
 ```
 
-**Por qué importa:** `toLocaleString('es-ES')` **no agrupa** miles en el rango 1.000–9.999 (`1234,50` en vez de `1.234,50`); `toFixed()` produce formato en-US con punto decimal. Ambos rompen el contrato en silencio. `es-AR` agrupa desde 4 dígitos, que es el requerido. Formateadores locales con locale distinto (`es-ES`/`de-DE`/`es`/sin locale) son un bug — centralizar siempre en `utils/format.js`.
+**Por qué importa:** `toLocaleString('es-ES')` **no agrupa** miles en el rango 1.000–9.999 (`1234,50` en vez de `1.234,50`); `toFixed()` produce formato en-US con punto decimal. Ambos rompen el contrato en silencio. `es-AR` agrupa desde 4 dígitos, que es el requerido. Formateadores locales con locale distinto (`es-ES`/`de-DE`/`es`/sin locale) son un bug — centralizar siempre en `utils/format.ts`.
 
-> Los strings de detalle del Histórico de Señales usan el helper `fmtNum` de `config/signalsCatalog.js`, también en `es-AR`.
+> Los strings de detalle del Histórico de Señales usan el helper `fmtNum` de `config/signalsCatalog.ts`, también en `es-AR`.
 
 ---
 
-## 16. Endpoints del backend — `config/endpoints.js`
+## 16. Endpoints del backend — `config/endpoints.ts`
 
-Los hooks **NUNCA** hardcodean el host del backend. Importan de `config/endpoints.js`:
+Los hooks **NUNCA** hardcodean el host del backend. Importan de `config/endpoints.ts`:
 
 ```javascript
 import { API_BASE, WS_BASE } from '../config/endpoints'

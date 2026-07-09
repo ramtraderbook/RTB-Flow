@@ -116,8 +116,7 @@ function groupRawLevels(rawBids, rawAsks, footprint, groupSize, currentPrice) {
 
 **Archivo:** `frontend/src/components/AggressiveOrders.tsx`
 
-Opciones de filtrado disponibles:
-- `≥0.001` BTC — Muestra prácticamente todo
+Opciones de filtrado disponibles (5 thresholds):
 - `≥0.01` BTC — Default, whales pequeños
 - `≥0.05` BTC — Trades medianos
 - `≥0.1` BTC — Whales (resaltado en amarillo)
@@ -153,7 +152,7 @@ El filtrado es **client-side** — el backend envía todas las órdenes ≥0.001
 
 ## Performance Considerations
 
-1. **Throttling:** El DOM se envía máximo cada 500ms para no saturar el WebSocket
+1. **Throttling:** El DOM se envía máximo cada 500ms para no saturar el WebSocket. Además, el frontend throttlea el render a 750ms (`DomTable.tsx` — `DOM_RENDER_THROTTLE_MS = 750`).
 2. **Agrupación:** Re-agrupar en el frontend es O(n) donde n = niveles visibles (~40)
 3. **Memoization:** `useMemo` en `groupRawLevels` evita recalcular si no cambian los datos
 4. **Max levels:** Limitado a 40 niveles por lado (ask/bid) para evitar renderizado excesivo

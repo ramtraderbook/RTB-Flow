@@ -31,13 +31,14 @@ ws_server.py → type:"indicator_update" (ciclo 2s)
 useStore.ts
   state.indicators  { general, orderflow }
   state.oi          { flush, divergence, trend_*, percentile_* }
-  state.price       { last }
-  state.lastUpdate  ← trigger de re-render
     │
     ▼
 useSignalDetector.ts  (montado una vez en App.tsx — side-effect puro)
-  buildSnapshot(state) → snap { indicators.general, indicators.orderflow, oi, price }
-  for each detector in signalsCatalog:
+  se suscribe vía useStore.subscribe y hace early-return salvo que
+  cambie `indicators` u `oi` (price/lastUpdate se ignoran — ningún
+  detector del catálogo los consume)
+  buildSnapshot(state) → snap { indicators.general, indicators.orderflow, oi }
+  for each detector in signalsCatalog.ts:
     result = detector.extract(currSnap, prevSnap)
     if result && debounce(2s) OK → pushSignal(...)
     │
@@ -83,9 +84,9 @@ SignalsHistoryPanel.tsx
 
 ---
 
-## signalsCatalog.js
+## signalsCatalog.ts
 
-**Archivo:** `frontend/src/config/signalsCatalog.js` (~1196 líneas, ~170 detectores)
+**Archivo:** `frontend/src/config/signalsCatalog.ts` (~1229 líneas, ~234 detectores — 16 entradas estáticas + ~218 generadas por `.map()` sobre TIMEFRAMES/PERIODS)
 
 Cada detector tiene la estructura:
 
@@ -139,7 +140,7 @@ Mostraba señales del Motor de Señales (LONG/SHORT/CLOSE_LONG/CLOSE_SHORT) desd
 
 El backend correspondiente sigue existente pero sin consumidor activo:
 - **Tabla SQLite:** `signal_history` en `backend/storage/database.py` (líneas 56–71)
-- **Endpoint REST:** `GET /api/signals/history?limit=50` — `get_signal_history` en `backend/api/routes.py` (líneas 1717–1723)
-- **Escritura:** `_persist_signal_history` en `backend/main.py` (líneas 993–1030) via `WriteQueue`
+- **Endpoint REST:** `GET /api/signals/history?limit=50` — `get_signal_history` en `backend/api/routes.py` (~línea 1752)
+- **Escritura:** `_persist_signal_history` en `backend/main.py` (~líneas 1010–1047) via `WriteQueue`
 
 No eliminar ese código backend sin evaluar si se reutilizará en Paso 8 (Motor de Ejecución).

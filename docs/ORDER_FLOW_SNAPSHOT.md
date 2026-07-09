@@ -25,11 +25,18 @@ useStore.ts  →  state.indicators  +  state.oi
 FootprintLiveTable.tsx
 ```
 
-El componente suscribe exactamente a dos slices del store:
+El componente suscribe a 8 selectores del store (nunca al slice completo `s.indicators`):
 
 ```js
-const indicators = useStore((s) => s.indicators)  // { general, orderflow, depth }
-const oi         = useStore((s) => s.oi)           // { change_*, percentile_* }
+const connected        = useStore((s) => s.connected)
+const connectedAt      = useStore((s) => s.connectedAt)
+const lastHeartbeatAt  = useStore((s) => s.lastHeartbeatAt)
+const lastMarketDataAt = useStore((s) => s.lastMarketDataAt)
+const oi               = useStore((s) => s.oi)  // { change_*, percentile_* }
+// Los tres slices de indicadores llegan filtrados por prefijo (pickByPrefix + useShallow):
+const orderflow = useStore(useShallow((s) => pickByPrefix(s.indicators?.orderflow || {}, FOOTPRINT_ORDERFLOW_PREFIXES)))
+const general   = useStore(useShallow((s) => pickByPrefix(s.indicators?.general   || {}, FOOTPRINT_GENERAL_PREFIXES)))
+const depth     = useStore(useShallow((s) => pickByPrefix(s.indicators?.depth     || {}, FOOTPRINT_DEPTH_PREFIXES)))
 ```
 
 ---
