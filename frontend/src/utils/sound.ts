@@ -9,11 +9,11 @@
  * resumirlo, pero nunca lanza si falla (política de autoplay).
  */
 
-let _ctx = null
+let _ctx: AudioContext | null = null
 
-function getCtx() {
+function getCtx(): AudioContext | null {
   if (typeof window === 'undefined') return null
-  const AC = window.AudioContext || window.webkitAudioContext
+  const AC = window.AudioContext || (window as any).webkitAudioContext
   if (!AC) return null
   if (!_ctx) {
     try {
@@ -27,13 +27,19 @@ function getCtx() {
 
 /**
  * Reproduce un beep corto.
- * @param {object} opts
- * @param {number} opts.freq     — frecuencia en Hz (default 440)
- * @param {number} opts.duration — duración en segundos (default 0.12)
- * @param {string} opts.type     — forma de onda (default 'sine')
- * @param {number} opts.gain     — volumen 0..1 (default 0.05)
+ * @param opts.freq     — frecuencia en Hz (default 440)
+ * @param opts.duration — duración en segundos (default 0.12)
+ * @param opts.type     — forma de onda (default 'sine')
+ * @param opts.gain     — volumen 0..1 (default 0.05)
  */
-export function playBeep({ freq = 440, duration = 0.12, type = 'sine', gain = 0.05 } = {}) {
+export interface BeepOptions {
+  freq?: number
+  duration?: number
+  type?: OscillatorType
+  gain?: number
+}
+
+export function playBeep({ freq = 440, duration = 0.12, type = 'sine', gain = 0.05 }: BeepOptions = {}): void {
   const ctx = getCtx()
   if (!ctx) return
   try {

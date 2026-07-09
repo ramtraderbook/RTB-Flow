@@ -12,11 +12,59 @@
 
 export const MATCH_TOLERANCE_MS = 60_000
 
+/** A trade record (from backtest or paper). Keys are largely dynamic. */
+export interface Trade {
+  id?: number
+  direction?: string | null
+  entry_time?: number | string | null
+  exit_time?: number | string | null
+  entry_price?: number | string | null
+  exit_price?: number | string | null
+  pnl_net?: number | string | null
+  pnl_pct?: number | string | null
+  duration_seconds?: number | string | null
+  convergence_score?: number | string | null
+  exit_reason?: string | null
+  market_mode?: string | null
+  [key: string]: unknown
+}
+
+/** A trade augmented with its parsed epoch-ms entry time. */
+interface NormalizedTrade extends Trade {
+  _epoch: number
+}
+
+/** Per-field deltas computed for a matched (backtest, paper) pair. */
+export interface TradeDeltas {
+  entry_price: number | null
+  exit_price: number | null
+  entry_time_ms: number
+  exit_time_ms: number
+  pnl_net: number | null
+  pnl_pct: number | null
+  duration_seconds: number | null
+  convergence_score: number | null
+  exit_reason_mismatch: boolean
+  market_mode_mismatch: boolean
+}
+
+export interface MatchedPair {
+  backtestTrade: Trade
+  paperTrade: Trade
+  deltas: TradeDeltas
+}
+
+export interface MatchResult {
+  matched: MatchedPair[]
+  unmatchedBacktest: Trade[]
+  unmatchedPaper: Trade[]
+}
+
 /**
  * Normalize a timestamp value (ms number, seconds number, or ISO string) to
  * epoch milliseconds. Returns NaN for null/undefined/unparseable input.
  */
-export function toEpochMs(value) {
+export function toEpochMs(value: number | string | null | undefined): number {
   if (value === null || value === undefined) return NaN
   if (typeof value === 'number') {
     if (Number.isNaN(value)) return NaN
@@ -30,11 +78,11 @@ export function toEpochMs(value) {
   return Number.isNaN(parsed) ? NaN : parsed
 }
 
-function normalize(trade) {
+function normalize(trade: Trade): NormalizedTrade {
   return { ...trade, _epoch: toEpochMs(trade.entry_time) }
 }
 
-function stableSort(trades) {
+function stableSort(trades: NormalizedTrade[]): NormalizedTrade[] {
   return [...trades].sort((a, b) => {
     if (a._epoch !== b._epoch) return a._epoch - b._epoch
     const aId = a.id ?? 0
@@ -43,14 +91,14 @@ function stableSort(trades) {
   })
 }
 
-function numDelta(a, b) {
+function numDelta(a: unknown, b: unknown): number | null {
   const an = Number(a)
   const bn = Number(b)
   if (Number.isNaN(an) || Number.isNaN(bn)) return null
   return bn - an
 }
 
-function computeDeltas(backtestTrade, paperTrade) {
+function computeDeltas(backtestTrade: Trade, paperTrade: Trade): TradeDeltas {
   return {
     entry_price: numDelta(backtestTrade.entry_price, paperTrade.entry_price),
     exit_price: numDelta(backtestTrade.exit_price, paperTrade.exit_price),
@@ -68,12 +116,15 @@ function computeDeltas(backtestTrade, paperTrade) {
 /**
  * Match backtest trades against paper trades.
  *
- * @param {Array} backtestTrades
- * @param {Array} paperTrades
- * @param {number} toleranceMs
- * @returns {{ matched: Array<{backtestTrade, paperTrade, deltas}>, unmatchedBacktest: Array, unmatchedPaper: Array }}
+ * @param backtestTrades
+ * @param paperTrades
+ * @param toleranceMs
  */
-export function matchTrades(backtestTrades = [], paperTrades = [], toleranceMs = MATCH_TOLERANCE_MS) {
+export function matchTrades(
+  backtestTrades: Trade[] = [],
+  paperTrades: Trade[] = [],
+  toleranceMs: number = MATCH_TOLERANCE_MS,
+): MatchResult {
   const btNorm = stableSort((backtestTrades || []).map(normalize))
   const ptNorm = stableSort((paperTrades || []).map(normalize))
 
@@ -84,7 +135,7 @@ export function matchTrades(backtestTrades = [], paperTrades = [], toleranceMs =
   // trade "steal" a paper trade that is objectively closer to a later
   // backtest trade (see test 2.10, JD R3 FIX 2) — global-nearest-first avoids
   // that by only ever consuming a pair once both sides are still free.
-  const candidates = []
+  const candidates: Array<{ b: NormalizedTrade; p: NormalizedTrade; delta: number }> = []
   for (const b of btNorm) {
     if (Number.isNaN(b._epoch)) continue
     for (const p of ptNorm) {
@@ -113,9 +164,9 @@ export function matchTrades(backtestTrades = [], paperTrades = [], toleranceMs =
     return xpId - ypId
   })
 
-  const usedPaper = new Set()
-  const usedBacktest = new Set()
-  const rawMatches = []
+  const usedPaper = new Set<NormalizedTrade>()
+  const usedBacktest = new Set<NormalizedTrade>()
+  const rawMatches: Array<{ b: NormalizedTrade; p: NormalizedTrade }> = []
 
   for (const { b, p } of candidates) {
     if (usedBacktest.has(b) || usedPaper.has(p)) continue
@@ -140,7 +191,7 @@ export function matchTrades(backtestTrades = [], paperTrades = [], toleranceMs =
   return { matched, unmatchedBacktest, unmatchedPaper }
 }
 
-function stripEpoch(trade) {
+function stripEpoch(trade: NormalizedTrade): Trade {
   const { _epoch, ...rest } = trade
   return rest
 }

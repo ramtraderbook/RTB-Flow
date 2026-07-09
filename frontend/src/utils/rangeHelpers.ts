@@ -8,12 +8,16 @@
  * - Editing the MAX field (index 1): new max = value; if value drops below
  *   the current min, the min is dragged down to match.
  *
- * @param {number[]} pair - current [min, max]
- * @param {0|1} index - which side is being edited
- * @param {number} value - new value for that side
- * @returns {[number, number]} corrected [min, max]
+ * @param pair - current [min, max]
+ * @param index - which side is being edited
+ * @param value - new value for that side
+ * @returns corrected [min, max]
  */
-export function clampRangePair(pair, index, value) {
+export function clampRangePair(
+  pair: readonly number[],
+  index: 0 | 1,
+  value: number,
+): [number, number] {
   const [min, max] = pair
   if (index === 0) {
     return [value, Math.max(value, max)]

@@ -6,8 +6,13 @@
  *   5m=🟢esmeralda  15m=🩵cyan  1h=🔵azul  4h=🟣púrpura  1D=🟠naranja
  */
 
+export interface RoleColor {
+  bg: string
+  text: string
+}
+
 // Text color por timeframe
-const TF_TEXT_COLORS = {
+const TF_TEXT_COLORS: Record<string, string> = {
   '5m':  '#34d399',  // esmeralda — Scalping
   '15m': '#22d3ee',  // cyan/teal — Intradía
   '1h':  '#60a5fa',  // azul — Intradía-L
@@ -17,7 +22,7 @@ const TF_TEXT_COLORS = {
 }
 
 // Badge colors (bg + text) por rol
-export const TF_ROLE_COLORS = {
+export const TF_ROLE_COLORS: Record<string, RoleColor> = {
   'Scalping':    { bg: '#0a2a20', text: '#34d399' },
   'Intradía':    { bg: '#0a2a30', text: '#22d3ee' },
   'Intradía-L':  { bg: '#1e3a5f', text: '#60a5fa' },
@@ -28,9 +33,9 @@ export const TF_ROLE_COLORS = {
 /**
  * Retorna el color de texto para un timeframe dado.
  * Si el TF no está mapeado, retorna gris neutro.
- * @param {string} tf - Timeframe (5m, 15m, 1h, 4h, 1D, 1W)
- * @returns {string} Hex color
+ * @param tf - Timeframe (5m, 15m, 1h, 4h, 1D, 1W)
+ * @returns Hex color
  */
-export function tfColor(tf) {
+export function tfColor(tf: string): string {
   return TF_TEXT_COLORS[tf] || '#64748b'
 }

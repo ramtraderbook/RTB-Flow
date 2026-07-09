@@ -6,10 +6,26 @@
 > bots genéricos (FreqUI/Jesse), sino terminales de order flow y microestructura
 > (Flowsurface, TapeFlow, order-book-heatmap).
 
-**Estado:** planificado, sin empezar. Este documento es la fuente de verdad del trabajo de UI.
+**Estado:** en progreso (Fases 1 y 2 mayormente entregadas). Este documento es la fuente de verdad del trabajo de UI.
 **Prioridad del producto:** la UI es prioridad #3 (monitoreo/debug), detrás de bots rentables (#1)
 y AI Engine (#2). Este roadmap NO debe desviar recursos de esos dos, pero sí profesionalizar la
 capa visual de forma incremental y de bajo riesgo.
+
+> **Estado real (actualizado 2026-07-09).** El encabezado original decía "planificado, sin empezar";
+> quedó desactualizado. Lo entregado y verificado en el código a la fecha:
+> - **Fase 1:** tokens `@theme` en `frontend/src/styles/globals.css` (1.1 ✅), 5 componentes muertos
+>   eliminados (1.2 ✅), virtualización de tape/señales (1.3 ✅), panel de alertas sonido+toast
+>   `components/alerts/` (1.4 ✅), hotkeys `hooks/useHotkeys.ts` (1.5 ✅). Migración inline→clases (1.7)
+>   sigue **en curso** (continua, por componente que se toca).
+> - **Fase 2:** layout dockable (2.1 ✅), `minWidth:2400px` eliminado + min-widths responsive por columna
+>   (2.2 ✅), presets de layout persistidos en `workspaceStore` (2.3 ✅), modo foco (2.4 ✅).
+> - **Fase 4:** error boundaries por panel — `components/ErrorBoundary.tsx` envuelve cada panel de las
+>   columnas 1–5 (fixed y dockable). ✅
+> - **Transversal (§4.6) — TypeScript:** `stores/`, `hooks/`, `utils/` y `config/` migrados a `.ts`.
+>   Solo restan como `.js` los archivos de test y `src/test/setup.js`.
+>
+> Pendiente real: Fase 3 (canvas heatmap/footprint, overlays, sparklines, TF linking — requiere librería
+> de canvas), migración inline→tokens continua, y los ítems de "AGREGAR" (§5).
 
 ---
 
@@ -24,7 +40,7 @@ terminal (alertas, hotkeys, layouts persistentes).
 
 | Hallazgo | Evidencia | Impacto |
 |----------|-----------|---------|
-| **~1900 estilos inline** (`style={{}}`) repartidos en **70 componentes** | `frontend/src/**/*.jsx` | Inconsistencia visual + difícil de mantener/unificar |
+| **~1900 estilos inline** (`style={{}}`) repartidos en **70 componentes** (diagnóstico original; hoy ~1760 en 86 archivos `.tsx/.jsx`, migración inline→tokens en curso) | `frontend/src/**/*.{tsx,jsx}` | Inconsistencia visual + difícil de mantener/unificar |
 | **Scroll horizontal obligatorio** | `frontend/src/pages/TradingPage.jsx:314` → `minWidth: '2400px'` en el grid principal | UX hostil en monitores < ultrawide |
 | **Tailwind v4 instalado pero subutilizado** | `package.json` (`@tailwindcss/vite` + `tailwindcss@4.2.1`), wired en `vite.config.js:3,6` y `frontend/src/styles/globals.css` | Ya tenés la herramienta idiomática para tokens (`@theme`); no hace falta `tailwind.config.js` en v4 |
 | **5 componentes muertos** (archivos existen, cero imports) | `SignalPanel.jsx`, `StrategiesTable.jsx`, `SignalHistoryTable.jsx`, `P1AlertsPanel.jsx`, `NakedVpocsTable.jsx` | Ruido; borrado seguro |
@@ -107,7 +123,9 @@ lo existente. Presupuestar en consecuencia (semanas, no un sprint).
 3. **Jerarquía visual** — 15 tablas en col5 abruman; resolver con presets por rol (Scalper, Swing context, Depth).
 4. **Navegación entre páginas** — los deep-links Analysis → `/#panel-X` ya existen; falta un hub "ir al indicador".
 5. **Portar patrones de Nautilus UI** — ControlBar, métricas rolling, export → a TradingPage.
-6. **TypeScript gradual** — empezar por `stores/` y `hooks/` (menos riesgo). Hoy todo es `.jsx`.
+6. **TypeScript gradual** — ✅ hecho para `stores/`, `hooks/`, `utils/` y `config/` (todos `.ts`). El
+   grueso de `components/` y `pages/` ya es `.tsx`; solo restan como `.js` los archivos de test y
+   `src/test/setup.js`. Migración incremental por bajo riesgo.
 
 ---
 

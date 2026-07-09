@@ -2,8 +2,11 @@
  * exportNautilus.js — Client-side export helpers for Nautilus backtest results.
  *
  * CSV values are RAW numerics (no European formatting).
- * UI display formatting lives in formatNumber.js.
+ * UI display formatting lives in formatNumber.ts.
  */
+
+/** A single backtest trade row (dynamic keys keyed by TRADE_COLUMNS). */
+export type TradeRow = Record<string, string | number | boolean | null | undefined>
 
 /** Ordered column list matching trades.json schema. */
 export const TRADE_COLUMNS = [
@@ -35,7 +38,7 @@ export const TRADE_COLUMNS = [
  *   with internal double-quotes doubled.
  * - Numbers and booleans are stringified as-is (raw, no locale formatting).
  */
-function escapeCell(value) {
+function escapeCell(value: unknown): string {
   if (value === null || value === undefined) return ''
   const str = String(value)
   if (str.includes(',') || str.includes('"') || str.includes('\n') || str.includes('\r')) {
@@ -47,10 +50,10 @@ function escapeCell(value) {
 /**
  * Serialize a trades array to CSV.
  *
- * @param {Array} trades - Array of trade objects.
- * @returns {string} CSV string with CRLF line endings (header + one row per trade).
+ * @param trades - Array of trade objects.
+ * @returns CSV string with CRLF line endings (header + one row per trade).
  */
-export function tradesToCsv(trades = []) {
+export function tradesToCsv(trades: TradeRow[] = []): string {
   const header = TRADE_COLUMNS.join(',')
   const rows = trades.map((t) =>
     TRADE_COLUMNS.map((col) => escapeCell(t[col])).join(',')
@@ -60,22 +63,19 @@ export function tradesToCsv(trades = []) {
 
 /**
  * Serialize a metrics object to pretty-printed JSON.
- *
- * @param {Object} metrics
- * @returns {string}
  */
-export function metricsToJson(metrics = {}) {
+export function metricsToJson(metrics: Record<string, unknown> = {}): string {
   return JSON.stringify(metrics, null, 2)
 }
 
 /**
  * Trigger a browser file download via a Blob URL.
  *
- * @param {string} filename - Suggested filename (e.g. "trades.csv").
- * @param {string} content  - File contents as a string.
- * @param {string} mime     - MIME type (e.g. "text/csv" or "application/json").
+ * @param filename - Suggested filename (e.g. "trades.csv").
+ * @param content  - File contents as a string.
+ * @param mime     - MIME type (e.g. "text/csv" or "application/json").
  */
-export function downloadBlob(filename, content, mime) {
+export function downloadBlob(filename: string, content: string, mime: string): void {
   const blob = new Blob([content], { type: mime })
   const url = URL.createObjectURL(blob)
   const a = document.createElement('a')

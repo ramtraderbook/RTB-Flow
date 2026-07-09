@@ -435,10 +435,14 @@ read-only, sin impacto en signal-engine/backtest:
 
 ### Limitaciones conocidas
 
-- **Cola frozen ≤10-min.** El endpoint solo lee parquet *flusheado*; el recorder bufferea hasta su flush
-  interval en memoria. Las columnas entre el último flush en disco y `end=now` pueden renderizar el último
-  book conocido congelado (`gap:false`) hasta que las columnas WS live tomen el relevo. Fast-follow: clampear
-  la historia servida al último checkpoint ts en disco, o flaggear esas columnas.
+- **Cola frozen ≤10-min — RESUELTO (clamp implementado).** El endpoint solo lee parquet *flusheado*; el
+  recorder bufferea hasta su flush interval en memoria. Antes, las columnas entre el último flush en disco y
+  `end=now` renderizaban el último book conocido congelado (`gap:false`) hasta que las columnas WS live tomaban
+  el relevo. El fast-follow ("clampear la historia servida al último dato real en disco") **ya está buildeado**:
+  el reconstructor expone `last_data_ts` (`backend/recorder/depth_l2_reconstructor.py`) y el endpoint recorta el
+  grid con `clamp_to_last_data` — activo **solo en queries live** (`end is None`); las ventanas históricas con
+  `end` explícito no se recortan (`backend/api/routes.py`, `_reconstruct_depth_history_grid`). El frontend
+  simplemente nunca recibe las columnas frozen recortadas.
 - **Sin data real todavía.** El raw L2 recorder recién se mergeó; hasta que acumule data el endpoint devuelve
   `available:false` y el heatmap se comporta live-only.
 - **Window seed-once.** Abrir en 2m y luego cambiar a 20m backfillea solo lo fetcheado para la primera window;

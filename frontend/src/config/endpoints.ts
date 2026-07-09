@@ -9,14 +9,14 @@
 //   3. 'localhost' — fallback para entornos sin `window` (SSR/tests).
 
 // Base HTTP del backend. Prioridad: env explícito > host actual (soporta LAN por IP) > localhost.
-export const API_BASE =
+export const API_BASE: string =
   import.meta.env.VITE_API_BASE_URL ||
   (typeof window !== 'undefined'
     ? `${window.location.protocol}//${window.location.hostname}:8000`
     : 'http://localhost:8000')
 
 // Base WS. Usa wss:// automáticamente si la página es https (evita mixed-content).
-export const WS_BASE =
+export const WS_BASE: string =
   import.meta.env.VITE_WS_URL ||
   (typeof window !== 'undefined'
     ? `${window.location.protocol === 'https:' ? 'wss:' : 'ws:'}//${window.location.hostname}:8000`

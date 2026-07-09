@@ -24,11 +24,44 @@ const PERIODS_BREAKOUT = ['daily', 'weekly', 'monthly', 'quarterly', 'semiannual
 const PERIODS_TAP_IMPORTANT = ['weekly', 'monthly', 'quarterly', 'semiannual', 'annual']
 const PERIODS_FALSE_BREAKOUT = ['daily', 'weekly', 'monthly']
 
+// ── Types ─────────────────────────────────────────────────────────────────────
+
+/**
+ * Snapshot subset the detectors read from. Indicator values are genuinely
+ * dynamic (hundreds of registry keys of mixed types), so the leaf maps are
+ * intentionally `Record<string, any>`.
+ */
+export interface SignalSnapshot {
+  indicators?: {
+    general?: Record<string, any>
+    orderflow?: Record<string, any>
+    [module: string]: Record<string, any> | undefined
+  } | null
+  oi?: Record<string, any> | null
+  [key: string]: any
+}
+
+/** Result returned by a detector when it fires an edge. */
+export interface SignalDetectorResult {
+  detail: string
+}
+
+/** A single edge detector in the catalog. */
+export interface SignalCatalogEntry {
+  id: string
+  level: string
+  module: string
+  source: string
+  label: string
+  tf: string | null
+  extract: (curr: SignalSnapshot, prev: SignalSnapshot | null) => SignalDetectorResult | null
+}
+
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
 /** European-formatted number (. thousands, , decimals) */
-export function fmtNum(value, decimals = 2) {
-  if (value === null || value === undefined || isNaN(value)) return '?'
+export function fmtNum(value: number | string | null | undefined, decimals = 2): string {
+  if (value === null || value === undefined || Number.isNaN(Number(value))) return '?'
   return Number(value).toLocaleString('es-AR', {
     minimumFractionDigits: decimals,
     maximumFractionDigits: decimals,
@@ -36,17 +69,17 @@ export function fmtNum(value, decimals = 2) {
 }
 
 /** Lee un indicador anidado del snapshot: snapshot.indicators[module][key] */
-function ind(snap, module, key) {
+function ind(snap: SignalSnapshot | null | undefined, module: string, key: string): any {
   return snap?.indicators?.[module]?.[key]
 }
 
 /** Lee del slice oi del snapshot (no está dentro de indicators) */
-function oiField(snap, key) {
+function oiField(snap: SignalSnapshot | null | undefined, key: string): any {
   return snap?.oi?.[key]
 }
 
 /** Devuelve true si el valor está definido (no null, undefined ni cadena vacía) */
-function hasValue(v) {
+function hasValue(v: unknown): boolean {
   return v != null && v !== ''
 }
 
@@ -55,14 +88,14 @@ function hasValue(v) {
  * Si prev tiene valor y es distinto del actual: "label: prev → curr"
  * Si prev no está definido: "label: curr"
  */
-function formatTransition(label, prev, curr) {
+function formatTransition(label: string, prev: unknown, curr: unknown): string {
   if (hasValue(prev) && prev !== curr) return `${label}: ${prev} → ${curr}`
   return `${label}: ${curr}`
 }
 
 // ── Catálogo ──────────────────────────────────────────────────────────────────
 
-export const signalsCatalog = [
+export const signalsCatalog: SignalCatalogEntry[] = [
 
   // ═══════════════════════════════════════════════════════════════════
   // CRITICAL

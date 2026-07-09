@@ -1,13 +1,13 @@
-let audioCtx = null
+let audioCtx: AudioContext | null = null
 
-function getAudioContext() {
-  const AudioContext = window.AudioContext || window.webkitAudioContext
-  if (!AudioContext) return null
-  if (!audioCtx) audioCtx = new AudioContext()
+function getAudioContext(): AudioContext | null {
+  const Ctor = window.AudioContext || (window as any).webkitAudioContext
+  if (!Ctor) return null
+  if (!audioCtx) audioCtx = new Ctor()
   return audioCtx
 }
 
-export function primeGeneratorDoneSound() {
+export function primeGeneratorDoneSound(): void {
   try {
     const ctx = getAudioContext()
     if (ctx?.state === 'suspended') ctx.resume().catch(() => undefined)
@@ -16,7 +16,7 @@ export function primeGeneratorDoneSound() {
   }
 }
 
-export function playGeneratorDoneSound() {
+export function playGeneratorDoneSound(): void {
   try {
     const ctx = getAudioContext()
     if (!ctx) return

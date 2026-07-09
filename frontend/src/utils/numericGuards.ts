@@ -7,12 +7,11 @@
 /**
  * Clamps a number to a minimum (and optional maximum), treating any
  * non-finite input (NaN, Infinity, -Infinity) as "below min".
- *
- * @param {number} value
- * @param {{min?: number, max?: number}} [opts]
- * @returns {number}
  */
-export function clampPositive(value, { min = 0.0001, max = Infinity } = {}) {
+export function clampPositive(
+  value: number,
+  { min = 0.0001, max = Infinity }: { min?: number; max?: number } = {},
+): number {
   if (!Number.isFinite(value)) return min
   if (value < min) return min
   if (value > max) return max
@@ -22,11 +21,18 @@ export function clampPositive(value, { min = 0.0001, max = Infinity } = {}) {
 /**
  * Validates the numeric run parameters before allowing the RUN button to
  * fire. Empty/NaN fields must never reach `JSON.stringify` as `null`.
- *
- * @param {{capital: string, leverage: string, slippagePct: string, feesPct: string}} params
- * @returns {boolean}
  */
-export function numericParamsValid({ capital, leverage, slippagePct, feesPct }) {
+export function numericParamsValid({
+  capital,
+  leverage,
+  slippagePct,
+  feesPct,
+}: {
+  capital: string
+  leverage: string
+  slippagePct: string
+  feesPct: string
+}): boolean {
   const c = parseFloat(capital)
   const l = parseFloat(leverage)
   const s = parseFloat(slippagePct)
