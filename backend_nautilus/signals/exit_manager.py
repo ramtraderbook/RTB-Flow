@@ -313,6 +313,15 @@ class ExitManager:
             # indefinitely — in live-native the ExitManager is the ONLY exit path:
             #   1. context_invalidation (macro 4H, computed at bar close) — priority
             #   2. max_hold_time (purely time-based on sim-time now_ms)
+            #
+            # NOTE: this branch does NOT consult `skip_condition_exits` (the C2 debias
+            # flag, #212). That is deliberate and unreachable-by-construction: the
+            # seg-sweep that sets `skip_condition_exits=True` runs only in the BACKTEST
+            # compat/cache lanes where `_ft is None` (so `_price_fresh` is always True
+            # and this branch is never entered), and LIVE never uses the seg-sweep
+            # (`skip_condition_exits` stays its default False). If a future change ever
+            # wires a live-style freshness tracker into the backtest seg-sweep, honor
+            # `skip_condition_exits` here too. See docs/ADR/ADR-0009 "Known limitations".
             # Keep context_invalidation macro-priority FIRST, then max_hold. Same
             # sim-time source (now_ms) — no wall-clock introduced.
             if config.exit_on_context_invalidation:
