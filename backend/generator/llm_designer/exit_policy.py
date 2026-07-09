@@ -39,11 +39,6 @@ _ENFORCED_VALUE: dict[str, bool] = {"deny": False, "allow": True}
 # silencio. Nombre explícito para que nadie lo confunda con el default de la UI.
 FALLBACK_POLICY = "optional"
 
-_POLICY_LABELS = {
-    "context_invalidation": "context_invalidation",
-    "exit_on_exhaustion": "exit_on_exhaustion",
-}
-
 # Valor que asume el `strategy_loader` (Legacy y Nautilus) cuando la key NO está en el
 # `exit_config` del YAML. Solo `context_invalidation` defaultea a True — de ahí que
 # omitirlo bajo política 'deny' sea el caso peligroso que este módulo coerciona.
@@ -99,7 +94,7 @@ def format_exit_policy_prompt(policy: dict[str, str]) -> list[str]:
     """
     lines: list[str] = []
     for key in POLICY_KEYS:
-        label = _POLICY_LABELS[key]
+        label = key
         pol = policy.get(key, FALLBACK_POLICY)
         if pol == "deny":
             # Solo `context_invalidation` defaultea a true al omitirse; decirlo de
