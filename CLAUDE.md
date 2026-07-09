@@ -442,7 +442,7 @@ Estrategias YAML v2.0 — referencia completa línea por línea en [`manual/MANU
   - Tendencial: HH+HL o LH+LL en 4H → convergencia a favor.
   - Rango: precio entre VAH-VAL → solo extremos.
   - Transición: OI Squeeze / divergencia CVD → mayor convergencia requerida.
-- **exit_config:** trailing por estructura (VPOC/VWAP), TP1 cierra parcial, `context_invalidation: true` siempre activo como red de seguridad macro.
+- **exit_config:** trailing por estructura (VPOC/VWAP), TP1 cierra parcial, `context_invalidation: true` siempre activo como red de seguridad macro en estrategias YAML escritas a mano. En estrategias generadas por el LLM Generator, `context_invalidation` sigue la política tri-state (`allow`/`optional`/`deny`) del run (default `deny` — ver `docs/LLM_GENERATOR.md` § "Resuelto: Enforcement de context_invalidation/exit_on_exhaustion en el prompt").
 
 Para indicadores con sufijo `_{tf}` (ej: trapped, delta_accum), usar `indicator: "trapped_longs_active"` con `timeframe: "4h"` — el resolver concatena a `trapped_longs_active_4h`.
 

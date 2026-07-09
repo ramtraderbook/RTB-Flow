@@ -65,6 +65,10 @@ from backend.backtest.config import BacktestConfig
 from backend.backtest.replay import BacktestReplay
 from backend.generator.combinator import StrategyCombinator
 from backend.generator.fitness import FitnessEvaluator, FitnessFilters
+from backend.generator.llm_designer.exit_policy import (
+    exit_policy_violations,
+    normalize_exit_policy,
+)
 from backend.generator.llm_designer.indicator_catalog import _MODULE_MODES
 from backend.generator.models import LLMRunConfig
 from backend.generator.storage import GeneratorStorage
@@ -484,31 +488,17 @@ def _validate_exit_constraints(yaml_data: dict, run_config: dict) -> list[str]:
                     f"exit_config.tp1_close_pct={tp1_close} fuera del rango permitido [{lo}, {hi}]"
                 )
 
-    # context_invalidation
-    ctx_inv = run_config.get("context_invalidation")
-    if ctx_inv and ec:
-        yaml_ctx = ec.get("exit_on_context_invalidation")
-        if ctx_inv == "deny" and yaml_ctx is True:
-            errors.append(
-                "exit_config.exit_on_context_invalidation=true no permitido (run constraint: deny)"
-            )
-        if ctx_inv == "allow" and yaml_ctx is False:
-            errors.append(
-                "exit_config.exit_on_context_invalidation=false no permitido (run constraint: allow)"
-            )
-
-    # exit_on_exhaustion
-    eoe = run_config.get("exit_on_exhaustion")
-    if eoe and ec:
-        yaml_eoe = ec.get("exit_on_exhaustion")
-        if eoe == "deny" and yaml_eoe is True:
-            errors.append(
-                "exit_config.exit_on_exhaustion=true no permitido (run constraint: deny)"
-            )
-        if eoe == "allow" and yaml_eoe is False:
-            errors.append(
-                "exit_config.exit_on_exhaustion=false no permitido (run constraint: allow)"
-            )
+    # context_invalidation / exit_on_exhaustion — política tri-state (allow/optional/
+    # deny). Delegado a exit_policy.py (fuente única de verdad, la misma que usa
+    # StrategyIterator._enforce_exit_policy en el loop del run). Bug histórico:
+    # este bloque leía `ec.get("exit_on_context_invalidation")` — el nombre del
+    # campo Python de `ExitConfig` — cuando el YAML crudo usa `context_invalidation`
+    # (la key que el LLM/loader realmente lee). `yaml_ctx` daba siempre `None`,
+    # así que las dos ramas de abajo nunca disparaban: el validador manual del CLI
+    # nunca enforceó nada. `run_config` acá trae los STRINGS de política directos
+    # bajo esas mismas keys (`**llm_cfg.exit_constraints` en el caller), que es
+    # exactamente el shape que espera `normalize_exit_policy`.
+    errors.extend(exit_policy_violations(ec, normalize_exit_policy(run_config)))
 
     return errors
 

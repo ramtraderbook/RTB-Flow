@@ -21,6 +21,10 @@ from backend.generator.llm_designer.indicator_catalog import (
     serialize_catalog_for_prompt,
 )
 from backend.generator.models import LLMRunConfig
+from backend.generator.llm_designer.exit_policy import (
+    format_exit_policy_prompt,
+    normalize_exit_policy,
+)
 from backend.llm.base import LLMMessage, LLMRequest, LLMRole, ResponseFormat
 from backend.generator.llm_designer.archetypes import (
     filter_catalog_for_archetype,
@@ -1282,23 +1286,32 @@ class PromptBuilder:
         return "\n".join(lines)
 
     def _format_exit_constraints(self) -> str:
-        ec = self._run.exit_constraints
-        if not ec:
-            return "- Sin restricciones específicas de salida. Usa valores razonables."
+        ec = self._run.exit_constraints or {}
         lines = []
-        if "sl_range" in ec:
-            lines.append(f"- **SL range**: {ec['sl_range'][0]}% – {ec['sl_range'][1]}%")
-        if "tp1_range" in ec:
-            lines.append(f"- **TP1 range** (RR ratio): {ec['tp1_range'][0]}x – {ec['tp1_range'][1]}x")
-        if "tp2_range" in ec:
-            lines.append(f"- **TP2 range** (RR ratio): {ec['tp2_range'][0]}x – {ec['tp2_range'][1]}x")
-        if "trailing_types" in ec:
-            lines.append(f"- **Trailing permitido**: {', '.join(ec['trailing_types'])}")
-        if "max_hold_range" in ec:
-            lines.append(f"- **max_hold_seconds**: {ec['max_hold_range'][0]}s – {ec['max_hold_range'][1]}s")
-        if not lines:
-            for k, v in ec.items():
-                lines.append(f"- {k}: {v}")
+        if not ec:
+            lines.append("- Sin restricciones específicas de salida. Usa valores razonables.")
+        else:
+            if "sl_range" in ec:
+                lines.append(f"- **SL range**: {ec['sl_range'][0]}% – {ec['sl_range'][1]}%")
+            if "tp1_range" in ec:
+                lines.append(f"- **TP1 range** (RR ratio): {ec['tp1_range'][0]}x – {ec['tp1_range'][1]}x")
+            if "tp2_range" in ec:
+                lines.append(f"- **TP2 range** (RR ratio): {ec['tp2_range'][0]}x – {ec['tp2_range'][1]}x")
+            if "tp1_close_range" in ec:
+                lines.append(
+                    f"- **tp1_close_pct range**: {ec['tp1_close_range'][0]}% – "
+                    f"{ec['tp1_close_range'][1]}%"
+                )
+            if "trailing_types" in ec:
+                lines.append(f"- **Trailing permitido**: {', '.join(ec['trailing_types'])}")
+            if "max_hold_range" in ec:
+                lines.append(f"- **max_hold_seconds**: {ec['max_hold_range'][0]}s – {ec['max_hold_range'][1]}s")
+        # Política tri-state de context_invalidation / exit_on_exhaustion — SIEMPRE
+        # se emite, incluso con ec vacío (ahí `normalize_exit_policy` resuelve
+        # ambas keys a `FALLBACK_POLICY` = "optional", fail-open: NO se enforcea
+        # nada por ausencia de configuración explícita). Esto es lo que evita que
+        # el override del usuario se pierda en silencio.
+        lines.extend(format_exit_policy_prompt(normalize_exit_policy(ec)))
         return "\n".join(lines)
 
     def _format_sl_range(self) -> str:
