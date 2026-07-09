@@ -446,10 +446,21 @@ def _feed_snapshot(
     strategy._maybe_daily_reset(ts_ms)
 
     if strategy._current_position is not None:
-        for current_price in (seg_low, seg_high, seg_close):
+        # C2 (#212 debias, extended to the Cribado cache lane): evaluate
+        # price-DEPENDENT exits (SL/TP/trailing) on every pass, but DEFER the
+        # price-INDEPENDENT condition exits (context_invalidation, max_hold,
+        # YAML exit_conditions) to the seg_close pass. Without this, a due
+        # condition exit booked at seg_low (the first pass) → best price for a
+        # SHORT, worst for a LONG → directional bias AND a cache↔compat
+        # divergence. Mirrors the compat lane in
+        # yaml_signal_strategy.on_bar (skip_condition_exits True on
+        # seg_low/seg_high, False on seg_close).
+        for current_price, skip_cond in ((seg_low, True), (seg_high, True), (seg_close, False)):
             if strategy._sim is not None:
                 strategy._sim.on_price_update(current_price, ts_ms)
-            if strategy._current_position is not None and strategy._check_exit_at_price(current_price, ts_ms):
+            if strategy._current_position is not None and strategy._check_exit_at_price(
+                current_price, ts_ms, skip_condition_exits=skip_cond
+            ):
                 break
 
     price = registry.get("ohlcv_close")

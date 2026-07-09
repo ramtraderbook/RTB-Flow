@@ -19,6 +19,7 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import math
 import os
 import sqlite3
 import sys
@@ -373,6 +374,22 @@ def _run(run_id: str, db_path: str, cache_dir: str) -> None:
                 conn, run_id, "NAUTILUS_CACHE_MISSING: no generated_strategies in config_json"
             )
             sys.exit(1)
+
+        # B2: fail-closed on an explicitly-provided invalid initial_capital.
+        # The API layer (backtest_routes.py) rejects its own `capital <= 0` field;
+        # this applies the same fail-closed posture to the worker's own
+        # `initial_capital` config field. The `or 500.0` default above only applies
+        # to an ABSENT/None value; an explicit non-finite (NaN/Inf — json.loads
+        # parses these by default, and `float("nan") <= 0` is False so they would
+        # otherwise slip through) or a value <= 0 must not silently run at 500.
+        _raw_capital = config.get("initial_capital")
+        if _raw_capital is not None:
+            _capital_val = float(_raw_capital)
+            if not math.isfinite(_capital_val) or _capital_val <= 0:
+                _mark_run_failed(
+                    conn, run_id, "initial_capital must be a finite number > 0"
+                )
+                sys.exit(1)
 
         # ── Change 2c: Depth pre-flight gate — filter strategies with unsupported indicators ──
         # Strategies referencing depth (Tier 3) indicators are not computable by

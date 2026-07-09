@@ -10,6 +10,7 @@ skipped or collected-only; run under .venv-nautilus for full execution.
 from __future__ import annotations
 
 import json
+import math
 import sqlite3
 from pathlib import Path
 from unittest.mock import patch
@@ -636,3 +637,118 @@ def test_worker_labels_structurally_invalid_candidate(tmp_path):
     assert not any(f.startswith("INVALID_CONFIG") for f in good_failures), (
         "valid candidate must NOT be labeled INVALID_CONFIG"
     )
+
+
+# ─── B2 — non-positive initial_capital is fail-closed (parity with API layer) ──
+
+
+@pytest.mark.parametrize("bad_capital", [0, 0.0, -100, -1.5])
+def test_worker_rejects_non_positive_initial_capital(tmp_path, bad_capital):
+    """An explicitly-provided initial_capital <= 0 must mark the run failed with a
+    clear reason (fail-closed), NOT silently run at the 500.0 default. Mirrors the
+    API-layer guard in backtest_routes.py."""
+    from backend_nautilus.generator.nautilus_batch_worker import _run
+
+    db_path = str(tmp_path / "gen_badcap.db")
+    strategies = [{"name": "strat_x", "yaml": _valid_stub_yaml("strat_x")}]
+    _setup_test_db(
+        db_path, "run_badcap", strategies,
+        extra_config={"initial_capital": bad_capital},
+    )
+
+    with pytest.raises(SystemExit) as exc_info:
+        _run("run_badcap", db_path, str(tmp_path / "cache"))
+
+    assert exc_info.value.code == 1
+
+    run = _read_run(db_path, "run_badcap")
+    assert run is not None
+    assert run["status"] == "error", f"run status must be 'error', got {run['status']!r}"
+    assert "initial_capital" in (run["error_message"] or ""), (
+        f"error_message must mention initial_capital, got {run['error_message']!r}"
+    )
+
+    # Fail-closed: no strategy rows written (the run aborted before evaluation).
+    rows = _read_strategies(db_path, "run_badcap")
+    assert len(rows) == 0, "no rows may be written when capital is rejected"
+
+
+def test_worker_absent_initial_capital_uses_default(tmp_path):
+    """An ABSENT initial_capital keeps the 500.0 default (guard only rejects an
+    explicit <= 0). This must NOT be treated as a rejection."""
+    from backend_nautilus.generator.nautilus_batch_worker import _run
+
+    db_path = str(tmp_path / "gen_defcap.db")
+    strategies = [{"name": "strat_def", "yaml": _valid_stub_yaml("strat_def")}]
+    # Build config WITHOUT initial_capital.
+    config = {
+        "date_from": "2026-03-10",
+        "date_to": "2026-03-10",
+        "leverage": 5,
+        "generated_strategies": strategies,
+    }
+    with sqlite3.connect(db_path) as conn:
+        conn.execute("PRAGMA journal_mode=WAL;")
+        conn.execute(_DDL_RUNS)
+        conn.execute(_DDL_STRATEGIES)
+        conn.execute(
+            "INSERT INTO generator_runs (run_id, status, config_json, created_at) "
+            "VALUES (?, 'pending', ?, '2026-01-01T00:00:00Z')",
+            ("run_defcap", json.dumps(config)),
+        )
+        conn.commit()
+
+    mock_batch_result = {
+        "strat_def": ([], _mock_metrics(), _MockStrategy()),
+    }
+    with patch(
+        "backend_nautilus.backtest.nautilus_cache_evaluator"
+        ".batch_evaluate_from_nautilus_cache",
+        return_value=mock_batch_result,
+    ):
+        _run("run_defcap", db_path, str(tmp_path / "cache"))
+
+    run = _read_run(db_path, "run_defcap")
+    assert run is not None
+    assert run["status"] == "completed", (
+        f"absent capital must default (not reject), got status {run['status']!r}"
+    )
+
+
+@pytest.mark.parametrize("bad_capital", [float("nan"), float("inf"), float("-inf")])
+def test_worker_rejects_non_finite_initial_capital(tmp_path, bad_capital):
+    """A non-finite initial_capital (NaN/Inf) must be fail-closed. json.loads parses
+    `NaN`/`Infinity` by default and `float('nan') <= 0` is False, so the plain
+    `<= 0` guard alone would let it slip through — math.isfinite catches it."""
+    from backend_nautilus.generator.nautilus_batch_worker import _run
+
+    db_path = str(tmp_path / "gen_nonfinite.db")
+    strategies = [{"name": "strat_x", "yaml": _valid_stub_yaml("strat_x")}]
+    _setup_test_db(
+        db_path, "run_nonfinite", strategies,
+        extra_config={"initial_capital": bad_capital},
+    )
+
+    # Sanity: the config_json actually round-trips a non-finite value (proves the
+    # guard, not the DB layer, is what rejects it).
+    stored = json.loads(_read_run(db_path, "run_nonfinite")["config_json"])
+    assert not math.isfinite(float(stored["initial_capital"]))
+
+    with pytest.raises(SystemExit) as exc_info:
+        _run("run_nonfinite", db_path, str(tmp_path / "cache"))
+
+    assert exc_info.value.code == 1
+
+    run = _read_run(db_path, "run_nonfinite")
+    assert run is not None
+    assert run["status"] == "error", f"run status must be 'error', got {run['status']!r}"
+    assert "initial_capital" in (run["error_message"] or ""), (
+        f"error_message must mention initial_capital, got {run['error_message']!r}"
+    )
+    assert "finite" in (run["error_message"] or ""), (
+        f"error_message must flag the finiteness requirement, got {run['error_message']!r}"
+    )
+
+    # Fail-closed: no strategy rows written.
+    rows = _read_strategies(db_path, "run_nonfinite")
+    assert len(rows) == 0, "no rows may be written when capital is non-finite"

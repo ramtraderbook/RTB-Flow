@@ -1327,6 +1327,7 @@ class YAMLSignalStrategy(Strategy):
             )
             self._current_position = None  # release FR-POS-1 lock
             self._pending_native_entry = None  # discard stale pending metadata (FIX C)
+            self._open_native_position_id = None  # B1: TENTATIVE must not survive a refused entry
             return False
         # ExecutionGate check (WU 4.5): before order creation and submit.
         # None default → backtest/paper paths unchanged.
@@ -1345,6 +1346,7 @@ class YAMLSignalStrategy(Strategy):
                 # Release position locks so future entries can proceed
                 self._current_position = None
                 self._pending_native_entry = None
+                self._open_native_position_id = None  # B1: TENTATIVE must not survive a refused entry
                 return False
 
         # TestInstrumentProvider.btcusdt_perp_binance() uses size precision=3.
@@ -1363,6 +1365,7 @@ class YAMLSignalStrategy(Strategy):
             )
             self._current_position = None
             self._pending_native_entry = None
+            self._open_native_position_id = None  # B1: TENTATIVE must not survive a refused entry
             return False
 
         # FIX R2: record the intended (quantized) entry quantity so that
@@ -1399,6 +1402,8 @@ class YAMLSignalStrategy(Strategy):
         """Clear tentative native entry state after submit failure/rejection."""
         self._current_position = None
         self._pending_native_entry = None
+        self._open_native_position_id = None  # B1: TENTATIVE must not survive a refused entry
+
         # NOTE: keep the invariant "bracket ids only refer to live
         # orders" — a failed submit leaves ids pointing at unsubmitted orders.
         self._bracket_sl_id = None
