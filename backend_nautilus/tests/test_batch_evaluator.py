@@ -515,6 +515,56 @@ def test_batch_raises_on_duplicate_strategy_names(monkeypatch):
         )
 
 
+# ── JD-A-002: one invalid strategy must not abort the whole batch ───────────
+
+def test_batch_invalid_strategy_isolated_does_not_abort_others(monkeypatch):
+    """JD-A-002 — one ctx raising BacktestInvalidStrategyError must not abort the
+    batch. The valid strategy is still evaluated normally, and the invalid one
+    is reported as result_class=INVALID (not a silent 0-signal SCREENING, not
+    an aborted batch).
+    """
+    from backend_nautilus.backtest.cache import CacheStorage
+    from backend_nautilus.backtest.nautilus_cache_evaluator import (
+        batch_evaluate_from_nautilus_cache,
+    )
+    from backend_nautilus.signals.models import BacktestInvalidStrategyError
+    from backend_nautilus.signals.yaml_signal_strategy import YAMLSignalStrategy
+
+    fake_days = [_make_synthetic_day_cache(TEST_DATE, n_snaps=5)]
+    monkeypatch.setattr(CacheStorage, "load_range_strict", lambda self, keys: fake_days)
+
+    original_evaluate = YAMLSignalStrategy._evaluate
+
+    def _selective_evaluate(self, ts_ms):
+        if self._config.strategy_name == STRATEGY_A:
+            raise BacktestInvalidStrategyError("depth module inactive in precise")
+        return original_evaluate(self, ts_ms)
+
+    monkeypatch.setattr(YAMLSignalStrategy, "_evaluate", _selective_evaluate)
+
+    result = batch_evaluate_from_nautilus_cache(
+        strategy_names=[STRATEGY_A, STRATEGY_B],
+        date_from=TEST_DATE,
+        date_to=TEST_DATE,
+        strategies_dir=str(STRATEGIES_DIR),
+        cache_dir=str(CACHE_DIR),
+    )
+
+    # Batch must complete for BOTH strategies — no abort.
+    assert set(result.keys()) == {STRATEGY_A, STRATEGY_B}
+
+    _, metrics_a, _ = result[STRATEGY_A]
+    _, metrics_b, _ = result[STRATEGY_B]
+
+    assert metrics_a["result_class"] == "INVALID", (
+        f"STRATEGY_A should be reported INVALID, got {metrics_a['result_class']}"
+    )
+    assert "invalid_error" in metrics_a and metrics_a["invalid_error"]
+
+    # The valid strategy must NOT be affected by the other one's abort.
+    assert metrics_b["result_class"] == "SCREENING"
+
+
 # ── FIX 3: list/dict value isolation across contexts ─────────────────────────
 
 def test_feed_snapshot_list_value_isolated_across_contexts():

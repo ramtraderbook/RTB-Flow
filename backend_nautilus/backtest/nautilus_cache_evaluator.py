@@ -128,6 +128,20 @@ class StrategyContext:
     Previously logged at DEBUG only (invisible without --verbose). This counter
     feeds a single WARNING summary at finalize so a high error rate is visible
     by default (F5: observability only, no behavior change)."""
+    invalid_strategy: bool = False
+    """Set when ``_feed_snapshot`` raised ``BacktestInvalidStrategyError`` for this
+    context inside ``batch_evaluate_from_nautilus_cache``'s per-ctx fan-out loop.
+
+    JD-A-002: the single-strategy path (``evaluate_from_nautilus_cache``) re-raises
+    that error and aborts — correct, it is a deliberate contract/abort signal for one
+    strategy. But the batch loop feeds N contexts from a shared snapshot iterator; one
+    invalid strategy must not abort the other N-1. Once set, remaining snapshots are
+    skipped for THIS ctx only, and the final result is reported as
+    ``result_class="INVALID"`` (distinct from a clean SCREENING result and from an
+    ordinary non-fatal ``eval_errors`` count) so a ranking consumer can tell "invalid
+    contract" apart from "no edge found"."""
+    invalid_error: str | None = None
+    """Message from the ``BacktestInvalidStrategyError`` that set ``invalid_strategy``."""
 
 
 class _TProxy:
@@ -565,6 +579,14 @@ def _finalize_strategy(
     )
     metrics["result_class"] = "SCREENING"
     metrics["cache_source"] = CACHE_SOURCE_NAUTILUS_NATIVE
+    # JD-A-002: a context that aborted with BacktestInvalidStrategyError mid-batch
+    # (contract/config error, e.g. an inactive depth module condition) is reported
+    # as INVALID — distinct from a clean SCREENING result (0 signals = "no edge")
+    # and from a non-fatal eval_errors count. A ranking consumer must never treat
+    # this the same as "screened clean, no edge".
+    if ctx.invalid_strategy:
+        metrics["result_class"] = "INVALID"
+        metrics["invalid_error"] = ctx.invalid_error
     # Eval integrity: surface dropped registry writes and evaluation errors into the
     # result so a partially-crashed run is not silently ranked as a clean one. These
     # were previously WARNING-logged only (invisible to ranking/UI/storage). A
@@ -814,7 +836,22 @@ def batch_evaluate_from_nautilus_cache(
             values = _snapshot_values(snap)
             ts_event_ms = _snapshot_timestamp_ms(snap, day_dt)
             for ctx in ctx_map.values():
-                _feed_snapshot(ctx, values, ts_event_ms)
+                if ctx.invalid_strategy:
+                    # JD-A-002: this ctx already aborted (BacktestInvalidStrategyError)
+                    # earlier in the replay — skip feeding it further snapshots, but
+                    # keep evaluating the other contexts sharing this snapshot loop.
+                    continue
+                try:
+                    _feed_snapshot(ctx, values, ts_event_ms)
+                except BacktestInvalidStrategyError as ex:
+                    ctx.invalid_strategy = True
+                    ctx.invalid_error = str(ex)
+                    _log.warning(
+                        "Batch cache eval: strategy context aborted with "
+                        "BacktestInvalidStrategyError, marking INVALID and continuing "
+                        "batch: %s",
+                        ex,
+                    )
 
         days_eval += 1
         if verbose and days_eval % 5 == 0:
