@@ -168,7 +168,7 @@ Script supervisor que mantiene el backend FastAPI, el frontend Vite y el DepthHF
   puerto 8000 pertenezca a este proyecto mediante `BackendTrust` y el marcador
   `--app-dir <ROOT_DIR>`. Procesos no confiables reciben ERROR log + wait; NUNCA
   se matan ni se gestionan. Ver la sección "Invariantes (test-backed)" más abajo en
-  este mismo archivo para la lista completa (I-1..I-11).
+  este mismo archivo para la lista completa (I-1..I-12).
 - **Reinicio automático del backend:**
   1. `confirm_stop()`: flush del DepthHF recorder + confirmar detenido (protegido
      por trust gate — solo flushea recorders de backends confiables).
@@ -203,7 +203,7 @@ Script supervisor que mantiene el backend FastAPI, el frontend Vite y el DepthHF
 | `logs/supervisor.log` | Log del supervisor (rotación 5 MB × 5 archivos, UTC) |
 | `logs/backend.log` | Logs de uvicorn (append, sin rotación automática) |
 | `logs/frontend.log` | Logs de npm run dev (overwrite en cada arranque) |
-| `logs/supervisor_state.json` | Estado persistente: PIDs, reinicios, cooldown |
+| `logs/supervisor_state.json` | Estado persistente: PIDs, reinicios, cooldown, y el **heartbeat del loop** (`supervisor_heartbeat_at` = ISO UTC del último latido, `supervisor_heartbeat_pid` = PID que lo escribió). El loop refresca ambas claves cada ciclo de salud Y alrededor de sus esperas largas de restart (`_beat`); son la prueba positiva de propiedad que usan `stop`/`status` (ver I-12) |
 
 ### Comandos
 ```bash
@@ -212,7 +212,35 @@ python scripts/supervisor.py start --daemon     # Background (Windows — DETACH
 python scripts/supervisor.py status             # Estado: supervisor + backend + frontend + recorder
 python scripts/supervisor.py log --lines 100    # Últimas N líneas del log
 python scripts/supervisor.py stop               # Flush recorder + kill frontend + kill backend
+python scripts/supervisor.py stop --force        # Ver "doble sentido de --force" abajo
 ```
+
+#### Doble sentido de `--force` en `stop`
+
+`--force` cubre DOS escenarios distintos donde la pertenencia no se pudo probar (ver I-12):
+
+1. **Backends huérfanos del proyecto sin flushear** — si el puerto 8000 estaba ocupado por un PID no
+   confiable esta corrida, un huérfano uvicorn de ESTE proyecto puede tener su buffer L2 sin flushear;
+   sin `--force` se lista y se deja vivo (matarlo perdería el buffer), con `--force` se mata igual.
+2. **Loop del supervisor rastreado** — cuando ni la línea de comandos (WMI `"unknown"`) ni el heartbeat
+   confirman que es nuestro loop, `--force` lo mata de todas formas (avisando que no se probó pertenencia).
+
+Sin `--force`, ambos casos se rehúsan y `stop` sale con **código 1** (preserve-on-doubt). El tier de
+**disown** (PID `"foreign"` + heartbeat viejo más allá del margen) NO necesita `--force`: descarta la
+referencia sin matar nada y sale con código 0.
+
+#### Env vars de PROCESO del presupuesto de arranque del backend
+
+`BACKEND_STARTUP_WAIT_S` (default **90**s) y `BACKEND_COLD_START_WAIT_S` (default **120**s) acotan la
+espera a que el backend responda `healthy: true` tras un (re)arranque. **CADA** restart lanza un uvicorn
+nuevo que re-corre `initialize()` → seeding completo de indicadores (klines/OI, sin guard de
+"ya-sembrado"), así que el presupuesto steady-state YA cubre el seeding; el de cold-start es mayor solo
+por el overhead extra de primer arranque (page-cache frío / imports). C9: cold se clampea hacia ARRIBA
+a steady si un override los invierte. Ambas se leen de `os.environ`, **NO del `.env`** (mismo gotcha que
+las vars del L2RawRecorder — pydantic-settings puebla `Settings`, no `os.environ`): para overridear hay
+que exportarlas en el entorno del proceso que lanza el supervisor, no en `.env`. Un override por debajo
+del piso (`_STARTUP_WAIT_FLOOR_S=10`) se clampea al piso; cualquier clamp se surfacea como warning
+(bufferizado en import, emitido al iniciar logging y por stdout en cada comando CLI — C8).
 
 ### Decisiones técnicas
 - Síncrono puro: `requests` + `subprocess` + `time.sleep()` en bucle. Sin asyncio.
@@ -332,6 +360,47 @@ Tanto `backend_nautilus/api/live_routes.py` como `scripts/trading_supervisor.py`
 `HEARTBEAT_STALE_S` de una única fuente compartida `backend_nautilus/heartbeat_contract.py`
 (valor `45.0` s). **Tests:** `test_heartbeat_constant_shared_source`,
 `test_trading_supervisor_uses_shared_constant`, `test_heartbeat_constant_is_positive`.
+
+### I-12: Contrato de propiedad del loop del supervisor (ownership tri-estado)
+
+El `stop`/`status` DEBEN identificar el loop del supervisor rastreado (`supervisor_pid` +
+heartbeat del state file) mediante un contrato de propiedad de **tres estados**, no un booleano
+ambiguo. `_supervisor_pid_ownership(pid)` retorna:
+
+- **`"ours"`** — WMI leyó la línea de comandos y coincide con el script de ESTE proyecto → se puede matar.
+- **`"foreign"`** — WMI leyó la línea de comandos y es definitivamente OTRO proceso (el SO reutilizó el PID).
+- **`"unknown"`** — WMI no pudo responder (`_get_process_info` retornó None: timeout de PowerShell/WMI, etc.).
+
+Reglas (test-backed):
+
+1. **El heartbeat solo avala un kill cuando WMI está mudo (`"unknown"`).** Si WMI dice `"foreign"`,
+   ningún heartbeat lo sobreescribe: bajo reutilización de PID, WMI reporta la línea de comandos REAL
+   del proceso ajeno, así que matar por heartbeat mataría a un inocente. Ensanchar la ventana de
+   staleness del heartbeat (`SUPERVISOR_LOOP_HEARTBEAT_STALE_S`, derivada del peor caso de bloqueo del
+   loop durante un restart) es seguro SOLO por esta restricción.
+2. **Tier de disown (sin matar):** `"foreign"` + heartbeat viejo más allá de `SUPERVISOR_DISOWN_STALE_S`
+   ⇒ el PID rastreado es demostrablemente ajeno → se LIMPIA la referencia (supervisor_pid + heartbeat)
+   SIN matar nada, y `stop` sale con código 0. Un `"foreign"` con heartbeat FRESCO es contradictorio
+   (archivo forjado / estado corrupto) → se rehúsa (no mata, no descarta).
+3. **Preserve-on-doubt + exit no-cero:** cuando la propiedad no se puede probar (`"unknown"`+viejo, o
+   `"foreign"`+viejo-pero-dentro-del-margen) y no hay `--force`, NO se mata y se PRESERVA la referencia
+   (para que `status` y el guard de instancia-única de `start` sigan viéndola); `stop` sale con
+   **código 1** para surfacear el "stop que no detuvo". Igual si la liveness de entrada es **indeterminada**
+   (glitch transitorio de `tasklist`): se trata como "posiblemente vivo", se preserva, exit 1 — un fallo
+   de herramienta nunca debe descartar un loop vivo (`_pid_liveness` tri-estado, C1).
+4. **Cadena de kill de `cmd_stop`:** `ours`→kill · `unknown`+fresco→kill · `foreign`+viejo-más-allá-del-disown→disown ·
+   `--force`→kill (avisando que no se probó pertenencia) · resto→rehúsa (exit 1).
+
+**Constante:** `SUPERVISOR_LOOP_HEARTBEAT_STALE_S` es DISTINTA de `HEARTBEAT_STALE_S`
+(`heartbeat_contract.py`, I-11) — otro concepto (freshness del nodo live de Nautilus), otro valor; no
+se comparten.
+
+**Tests:** `TestPidLivenessTriState`, `TestPollPidDeadDirect`, `TestSupervisorPidOwnershipTriState`,
+`TestCmdStopKillChainTriState` (incl. `test_foreign_fresh_refuses_no_kill` [C3 lock],
+`test_foreign_stale_beyond_disown_disowns_without_kill` [C4],
+`test_liveness_none_at_entry_gate_preserves_and_exits_nonzero` [C1]),
+`TestHeartbeatFreshnessEdgeCases`, `TestCmdStatusSupervisorHeartbeat`, `TestBeatHelper`,
+`TestWaitForBackendBeatsWhilePolling`.
 
 ### Fuera de alcance (otros cambios)
 

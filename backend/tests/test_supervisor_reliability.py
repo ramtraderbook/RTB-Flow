@@ -132,9 +132,14 @@ class TestHealthyTrueGate:
             "scripts.supervisor._get_backend_trust",
             lambda: BackendTrust("trusted", 12345, "project-owned uvicorn backend"),
         )
-        monkeypatch.setattr("scripts.supervisor._pid_alive", lambda pid: True)
+        # F3: _wait_for_backend now probes _pid_liveness directly (tri-state),
+        # not _pid_alive.
+        monkeypatch.setattr("scripts.supervisor._pid_liveness", lambda pid: True)
 
         # Simulate a 2-second wait with advancing clock
+        # _wait_for_backend now beats each poll (C5); no-op it so the poll-gate
+        # assertions here don't hit the real state file.
+        monkeypatch.setattr("scripts.supervisor._beat", lambda state=None: None)
         _now = [1000.0]
         monkeypatch.setattr("scripts.supervisor.time.sleep", lambda s: _now.__setitem__(0, _now[0] + s))
         monkeypatch.setattr("scripts.supervisor.time.time", lambda: _now[0])
@@ -157,7 +162,12 @@ class TestHealthyTrueGate:
             "scripts.supervisor._get_backend_trust",
             lambda: BackendTrust("trusted", 12345, "project-owned uvicorn backend"),
         )
-        monkeypatch.setattr("scripts.supervisor._pid_alive", lambda pid: True)
+        # F3: _wait_for_backend now probes _pid_liveness directly (tri-state),
+        # not _pid_alive.
+        monkeypatch.setattr("scripts.supervisor._pid_liveness", lambda pid: True)
+        # _wait_for_backend now beats each poll (C5); no-op it so the poll-gate
+        # assertions here don't hit the real state file.
+        monkeypatch.setattr("scripts.supervisor._beat", lambda state=None: None)
         _now = [1000.0]
         monkeypatch.setattr("scripts.supervisor.time.sleep", lambda s: _now.__setitem__(0, _now[0] + s))
         monkeypatch.setattr("scripts.supervisor.time.time", lambda: _now[0])
@@ -179,7 +189,12 @@ class TestHealthyTrueGate:
             "scripts.supervisor._get_backend_trust",
             lambda: BackendTrust("trusted", 12345, "project-owned uvicorn backend"),
         )
-        monkeypatch.setattr("scripts.supervisor._pid_alive", lambda pid: True)
+        # F3: _wait_for_backend now probes _pid_liveness directly (tri-state),
+        # not _pid_alive.
+        monkeypatch.setattr("scripts.supervisor._pid_liveness", lambda pid: True)
+        # _wait_for_backend now beats each poll (C5); no-op it so the poll-gate
+        # assertions here don't hit the real state file.
+        monkeypatch.setattr("scripts.supervisor._beat", lambda state=None: None)
         _now = [1000.0]
         monkeypatch.setattr("scripts.supervisor.time.sleep", lambda s: _now.__setitem__(0, _now[0] + s))
         monkeypatch.setattr("scripts.supervisor.time.time", lambda: _now[0])
@@ -206,7 +221,12 @@ class TestHealthyTrueGate:
             "scripts.supervisor._get_backend_trust",
             lambda: BackendTrust("trusted", 12345, "project-owned uvicorn backend"),
         )
-        monkeypatch.setattr("scripts.supervisor._pid_alive", lambda pid: True)
+        # F3: _wait_for_backend now probes _pid_liveness directly (tri-state),
+        # not _pid_alive.
+        monkeypatch.setattr("scripts.supervisor._pid_liveness", lambda pid: True)
+        # _wait_for_backend now beats each poll (C5); no-op it so the poll-gate
+        # assertions here don't hit the real state file.
+        monkeypatch.setattr("scripts.supervisor._beat", lambda state=None: None)
         _now = [1000.0]
         monkeypatch.setattr("scripts.supervisor.time.sleep", lambda s: _now.__setitem__(0, _now[0] + s))
         monkeypatch.setattr("scripts.supervisor.time.time", lambda: _now[0])
@@ -233,8 +253,13 @@ class TestHealthyTrueGate:
             "scripts.supervisor._get",
             lambda path, timeout=5: get_calls.append(path) or {"healthy": True},
         )
-        monkeypatch.setattr("scripts.supervisor._pid_alive", lambda pid: True)
+        # F3: _wait_for_backend now probes _pid_liveness directly (tri-state),
+        # not _pid_alive.
+        monkeypatch.setattr("scripts.supervisor._pid_liveness", lambda pid: True)
 
+        # _wait_for_backend now beats each poll (C5); no-op it so the poll-gate
+        # assertions here don't hit the real state file.
+        monkeypatch.setattr("scripts.supervisor._beat", lambda state=None: None)
         _now = [1000.0]
         monkeypatch.setattr("scripts.supervisor.time.sleep", lambda s: _now.__setitem__(0, _now[0] + s))
         monkeypatch.setattr("scripts.supervisor.time.time", lambda: _now[0])
@@ -257,8 +282,13 @@ class TestHealthyTrueGate:
             "scripts.supervisor._get",
             lambda path, timeout=5: get_calls.append(path) or {"healthy": True},
         )
-        monkeypatch.setattr("scripts.supervisor._pid_alive", lambda pid: True)
+        # F3: _wait_for_backend now probes _pid_liveness directly (tri-state),
+        # not _pid_alive.
+        monkeypatch.setattr("scripts.supervisor._pid_liveness", lambda pid: True)
 
+        # _wait_for_backend now beats each poll (C5); no-op it so the poll-gate
+        # assertions here don't hit the real state file.
+        monkeypatch.setattr("scripts.supervisor._beat", lambda state=None: None)
         _now = [1000.0]
         monkeypatch.setattr("scripts.supervisor.time.sleep", lambda s: _now.__setitem__(0, _now[0] + s))
         monkeypatch.setattr("scripts.supervisor.time.time", lambda: _now[0])
@@ -766,6 +796,9 @@ class TestCmdStopOwnershipSafety:
         monkeypatch.setattr("scripts.supervisor._is_port_8000_trusted", lambda: (True, None))
         monkeypatch.setattr("scripts.supervisor._should_query_trusted_backend", lambda trusted, occupant: False)
         monkeypatch.setattr("scripts.supervisor._pid_alive", lambda pid: pid == 11111)
+        # Supervisor 33333 is a sibling-clone (dead here); the entry gate uses
+        # _pid_liveness, so report it as not present to skip the ownership chain.
+        monkeypatch.setattr("scripts.supervisor._pid_liveness", lambda pid: pid == 11111)
         monkeypatch.setattr("scripts.supervisor._get_process_info", fake_process_info)
         monkeypatch.setattr("scripts.supervisor._kill_pid", lambda pid, tree=False: killed_pids.append(pid))
         monkeypatch.setattr("scripts.supervisor._safe_kill_port_8000", lambda state: None)
@@ -797,8 +830,12 @@ class TestCmdStopOwnershipSafety:
         monkeypatch.setattr("scripts.supervisor._is_port_8000_trusted", lambda: (True, None))
         monkeypatch.setattr("scripts.supervisor._should_query_trusted_backend", lambda trusted, occupant: False)
         monkeypatch.setattr("scripts.supervisor._pid_alive", lambda pid: pid == 33333)
+        monkeypatch.setattr("scripts.supervisor._pid_liveness", lambda pid: pid == 33333)
         monkeypatch.setattr("scripts.supervisor._is_pid_trusted_supervisor", lambda pid: pid == 33333)
+        monkeypatch.setattr("scripts.supervisor._supervisor_pid_ownership", lambda pid: "ours" if pid == 33333 else "unknown")
         monkeypatch.setattr("scripts.supervisor._kill_pid", lambda pid, tree=False: killed_pids.append(pid))
+        # A real kill removes the PID; the post-kill poll must see it dead.
+        monkeypatch.setattr("scripts.supervisor._poll_pid_dead", lambda pid, max_wait_s=5.0, interval_s=0.25: True)
         monkeypatch.setattr("scripts.supervisor._safe_kill_port_8000", lambda state: None)
         monkeypatch.setattr("scripts.supervisor._kill_all_rtb_backends", lambda exclude_pid=None: 0)
         monkeypatch.setattr("scripts.supervisor._save_state", lambda state: None)
@@ -811,9 +848,16 @@ class TestCmdStopOwnershipSafety:
         assert "Supervisor (PID 33333) terminado." in out
 
     def test_cmd_stop_skips_untrusted_supervisor_pid(self, monkeypatch, capsys):
+        """Fix E: when ownership cannot be proven (cmdline untrusted, no fresh
+        heartbeat) and --force is absent, the loop is NOT killed, its reference
+        is PRESERVED, and cmd_stop exits non-zero so the "stop that did not
+        stop" surfaces to the operator."""
+        import pytest
+
         from scripts.supervisor import cmd_stop
 
         killed_pids: list[int] = []
+        saved_states: list[dict] = []
 
         monkeypatch.setattr(
             "scripts.supervisor._load_state",
@@ -823,23 +867,33 @@ class TestCmdStopOwnershipSafety:
                 "supervisor_pid": 33333,
                 "in_cooldown": False,
                 "cooldown_until": None,
+                # No heartbeat → not a fresh, positive ownership proof either.
+                "supervisor_heartbeat_pid": None,
+                "supervisor_heartbeat_at": None,
             },
         )
         monkeypatch.setattr("scripts.supervisor._is_port_8000_trusted", lambda: (True, None))
         monkeypatch.setattr("scripts.supervisor._should_query_trusted_backend", lambda trusted, occupant: False)
         monkeypatch.setattr("scripts.supervisor._pid_alive", lambda pid: pid == 33333)
+        monkeypatch.setattr("scripts.supervisor._pid_liveness", lambda pid: pid == 33333)
         monkeypatch.setattr("scripts.supervisor._is_pid_trusted_supervisor", lambda pid: False)
+        # "unknown" ownership (WMI silent) + no heartbeat + no --force → refuse.
+        monkeypatch.setattr("scripts.supervisor._supervisor_pid_ownership", lambda pid: "unknown")
         monkeypatch.setattr("scripts.supervisor._kill_pid", lambda pid, tree=False: killed_pids.append(pid))
         monkeypatch.setattr("scripts.supervisor._safe_kill_port_8000", lambda state: None)
         monkeypatch.setattr("scripts.supervisor._kill_all_rtb_backends", lambda exclude_pid=None: 0)
-        monkeypatch.setattr("scripts.supervisor._save_state", lambda state: None)
+        monkeypatch.setattr("scripts.supervisor._save_state", lambda state: saved_states.append(dict(state)))
         monkeypatch.setattr("scripts.supervisor._get_pid_from_port", lambda port: None)
 
-        cmd_stop()
+        with pytest.raises(SystemExit) as exc:
+            cmd_stop()
         out = capsys.readouterr().out
 
+        assert exc.value.code == 1
         assert killed_pids == []
-        assert "no pertenece a este supervisor" in out.lower()
+        assert "no se pudo probar la pertenencia" in out.lower()
+        # CRITICAL: surviving loop stays visible to status/start.
+        assert saved_states[-1]["supervisor_pid"] == 33333
 
     def test_cmd_stop_aborts_shutdown_when_recorder_stop_state_is_unsafe(self, monkeypatch, capsys):
         from scripts.supervisor import cmd_stop
@@ -2318,6 +2372,8 @@ class TestCmdStopFlushesL2RawRecorder:
         monkeypatch.setattr("scripts.supervisor._is_pid_trusted_frontend", lambda pid, supervisor_pid=None: True)
         monkeypatch.setattr("scripts.supervisor._is_pid_trusted_backend", lambda pid: True)
         monkeypatch.setattr("scripts.supervisor._is_pid_trusted_supervisor", lambda pid: True)
+        # A real kill removes the PID; the post-kill poll must see it dead.
+        monkeypatch.setattr("scripts.supervisor._poll_pid_dead", lambda pid, max_wait_s=5.0, interval_s=0.25: True)
         monkeypatch.setattr("scripts.supervisor._kill_pid", lambda pid, tree=False: None)
         monkeypatch.setattr("scripts.supervisor._safe_kill_port_8000", lambda state: None)
         monkeypatch.setattr("scripts.supervisor._kill_all_rtb_backends", lambda exclude_pid=None: 0)
@@ -2354,6 +2410,8 @@ class TestCmdStopFlushesL2RawRecorder:
         monkeypatch.setattr("scripts.supervisor._is_pid_trusted_frontend", lambda pid, supervisor_pid=None: True)
         monkeypatch.setattr("scripts.supervisor._is_pid_trusted_backend", lambda pid: True)
         monkeypatch.setattr("scripts.supervisor._is_pid_trusted_supervisor", lambda pid: True)
+        # A real kill removes the PID; the post-kill poll must see it dead.
+        monkeypatch.setattr("scripts.supervisor._poll_pid_dead", lambda pid, max_wait_s=5.0, interval_s=0.25: True)
         monkeypatch.setattr("scripts.supervisor._kill_pid", lambda pid, tree=False: None)
         monkeypatch.setattr("scripts.supervisor._safe_kill_port_8000", lambda state: None)
         monkeypatch.setattr("scripts.supervisor._kill_all_rtb_backends", lambda exclude_pid=None: 0)
@@ -2392,6 +2450,8 @@ class TestCmdStopFlushesL2RawRecorder:
         monkeypatch.setattr("scripts.supervisor._is_pid_trusted_frontend", lambda pid, supervisor_pid=None: True)
         monkeypatch.setattr("scripts.supervisor._is_pid_trusted_backend", lambda pid: True)
         monkeypatch.setattr("scripts.supervisor._is_pid_trusted_supervisor", lambda pid: True)
+        # A real kill removes the PID; the post-kill poll must see it dead.
+        monkeypatch.setattr("scripts.supervisor._poll_pid_dead", lambda pid, max_wait_s=5.0, interval_s=0.25: True)
         monkeypatch.setattr("scripts.supervisor._kill_pid", lambda pid, tree=False: None)
         monkeypatch.setattr("scripts.supervisor._safe_kill_port_8000", lambda state: None)
         monkeypatch.setattr("scripts.supervisor._kill_all_rtb_backends", lambda exclude_pid=None: 0)
@@ -2431,6 +2491,8 @@ class TestCmdStopFlushesL2RawRecorder:
         monkeypatch.setattr("scripts.supervisor._is_pid_trusted_frontend", lambda pid, supervisor_pid=None: True)
         monkeypatch.setattr("scripts.supervisor._is_pid_trusted_backend", lambda pid: True)
         monkeypatch.setattr("scripts.supervisor._is_pid_trusted_supervisor", lambda pid: True)
+        # A real kill removes the PID; the post-kill poll must see it dead.
+        monkeypatch.setattr("scripts.supervisor._poll_pid_dead", lambda pid, max_wait_s=5.0, interval_s=0.25: True)
         monkeypatch.setattr("scripts.supervisor._kill_pid", lambda pid, tree=False: None)
         monkeypatch.setattr("scripts.supervisor._safe_kill_port_8000", lambda state: None)
         monkeypatch.setattr("scripts.supervisor._kill_all_rtb_backends", lambda exclude_pid=None: 0)
@@ -2496,6 +2558,8 @@ class TestCmdStopFlushesL2RawRecorder:
         monkeypatch.setattr("scripts.supervisor._is_pid_trusted_frontend", lambda pid, supervisor_pid=None: True)
         monkeypatch.setattr("scripts.supervisor._is_pid_trusted_backend", lambda pid: True)
         monkeypatch.setattr("scripts.supervisor._is_pid_trusted_supervisor", lambda pid: True)
+        # A real kill removes the PID; the post-kill poll must see it dead.
+        monkeypatch.setattr("scripts.supervisor._poll_pid_dead", lambda pid, max_wait_s=5.0, interval_s=0.25: True)
         monkeypatch.setattr("scripts.supervisor._kill_pid", lambda pid, tree=False: None)
         monkeypatch.setattr("scripts.supervisor._safe_kill_port_8000", lambda state: None)
         monkeypatch.setattr("scripts.supervisor._kill_all_rtb_backends", lambda exclude_pid=None: 0)
@@ -3481,3 +3545,1092 @@ class TestNoResponseBackoffExactCeiling:
 class _FakeDOMStore:
     def get_indicators(self):
         return {"dom_levels": []}
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# Fix E — Supervisor heartbeat ownership + reliable stop
+# ═══════════════════════════════════════════════════════════════════════════════
+
+
+def _fresh_iso(offset_s: float = 0.0) -> str:
+    """ISO timestamp `offset_s` seconds in the PAST, matching _now_iso() format."""
+    from datetime import datetime, timedelta, timezone
+
+    return (
+        datetime.now(timezone.utc) - timedelta(seconds=offset_s)
+    ).isoformat(timespec="seconds")
+
+
+def _run_cmd_stop_supervisor_env(
+    monkeypatch,
+    *,
+    sup_pid: int,
+    cmdline_trusted: bool,
+    heartbeat_pid,
+    heartbeat_at,
+    force: bool = False,
+    poll_dead: bool = True,
+):
+    """Drive cmd_stop with only the supervisor-kill path exercised.
+
+    Returns (killed_pids, saved_states, systemexit_code_or_None).
+    The real _supervisor_heartbeat_is_fresh runs against the injected heartbeat.
+    """
+    from scripts.supervisor import cmd_stop
+
+    killed_pids: list[int] = []
+    saved_states: list[dict] = []
+
+    state = {
+        "backend_pid": None,
+        "frontend_pid": None,
+        "supervisor_pid": sup_pid,
+        "in_cooldown": False,
+        "cooldown_until": None,
+        "supervisor_heartbeat_pid": heartbeat_pid,
+        "supervisor_heartbeat_at": heartbeat_at,
+    }
+
+    monkeypatch.setattr("scripts.supervisor._load_state", lambda: dict(state))
+    monkeypatch.setattr("scripts.supervisor._save_state", lambda s: saved_states.append(dict(s)))
+    monkeypatch.setattr("scripts.supervisor._is_port_8000_trusted", lambda: (True, None))
+    monkeypatch.setattr("scripts.supervisor._should_query_trusted_backend", lambda trusted, occupant: False)
+    monkeypatch.setattr("scripts.supervisor._pid_alive", lambda pid: pid == sup_pid)
+    # C1: the supervisor entry gate now uses _pid_liveness (tri-state). A trusted
+    # cmdline maps to ownership "ours"; an untrusted cmdline maps to "unknown"
+    # (WMI silent) so the heartbeat can still vouch — the pre-C3 semantics these
+    # tests were written against.
+    monkeypatch.setattr("scripts.supervisor._pid_liveness", lambda pid: True if pid == sup_pid else False)
+    monkeypatch.setattr("scripts.supervisor._is_pid_trusted_frontend", lambda pid, supervisor_pid=None: False)
+    monkeypatch.setattr("scripts.supervisor._is_pid_trusted_supervisor", lambda pid: cmdline_trusted)
+    monkeypatch.setattr(
+        "scripts.supervisor._supervisor_pid_ownership",
+        lambda pid: "ours" if cmdline_trusted else "unknown",
+    )
+    monkeypatch.setattr("scripts.supervisor._kill_pid", lambda pid, tree=False: killed_pids.append(pid))
+    monkeypatch.setattr("scripts.supervisor._safe_kill_port_8000", lambda s: None)
+    monkeypatch.setattr("scripts.supervisor._kill_all_rtb_backends", lambda exclude_pid=None: 0)
+    monkeypatch.setattr("scripts.supervisor._get_pid_from_port", lambda port: None)
+    monkeypatch.setattr("scripts.supervisor._poll_pid_dead", lambda pid, max_wait_s=5.0, interval_s=0.25: poll_dead)
+
+    exit_code = None
+    try:
+        cmd_stop(force=force)
+    except SystemExit as exc:
+        exit_code = exc.code
+
+    return killed_pids, saved_states, exit_code
+
+
+class TestSupervisorHeartbeatFreshness:
+    """_supervisor_heartbeat_is_fresh — positive ownership proof."""
+
+    def test_fresh_beat_same_pid_is_fresh(self):
+        from scripts.supervisor import _supervisor_heartbeat_is_fresh
+
+        state = {"supervisor_heartbeat_pid": 4242, "supervisor_heartbeat_at": _fresh_iso(0)}
+        assert _supervisor_heartbeat_is_fresh(state, 4242) is True
+
+    def test_stale_beat_is_not_fresh(self):
+        from scripts.supervisor import _supervisor_heartbeat_is_fresh
+
+        state = {"supervisor_heartbeat_pid": 4242, "supervisor_heartbeat_at": _fresh_iso(300)}
+        assert _supervisor_heartbeat_is_fresh(state, 4242) is False
+
+    def test_pid_mismatch_is_not_fresh(self):
+        from scripts.supervisor import _supervisor_heartbeat_is_fresh
+
+        # Beat is recent but self-reports a DIFFERENT pid → not proof for 4242.
+        state = {"supervisor_heartbeat_pid": 9999, "supervisor_heartbeat_at": _fresh_iso(0)}
+        assert _supervisor_heartbeat_is_fresh(state, 4242) is False
+
+    def test_none_timestamp_is_not_fresh_no_exception(self):
+        from scripts.supervisor import _supervisor_heartbeat_is_fresh
+
+        state = {"supervisor_heartbeat_pid": 4242, "supervisor_heartbeat_at": None}
+        assert _supervisor_heartbeat_is_fresh(state, 4242) is False
+
+    def test_malformed_timestamp_is_not_fresh_no_exception(self):
+        from scripts.supervisor import _supervisor_heartbeat_is_fresh
+
+        state = {"supervisor_heartbeat_pid": 4242, "supervisor_heartbeat_at": "not-a-timestamp"}
+        assert _supervisor_heartbeat_is_fresh(state, 4242) is False
+
+    def test_future_timestamp_clock_skew_is_fresh(self):
+        from scripts.supervisor import _supervisor_heartbeat_is_fresh
+
+        # A SMALL negative age (benign clock skew, within _HEARTBEAT_FUTURE_TOLERANCE_S)
+        # is treated as fresh. (A far-future beat beyond tolerance is NOT fresh — see
+        # test_far_future_timestamp_beyond_tolerance_is_not_fresh, C10.)
+        state = {"supervisor_heartbeat_pid": 4242, "supervisor_heartbeat_at": _fresh_iso(-10)}
+        assert _supervisor_heartbeat_is_fresh(state, 4242) is True
+
+
+class TestCmdStopHeartbeatOwnership:
+    """cmd_stop ownership chain: cmdline → heartbeat → --force → refuse."""
+
+    def test_fresh_heartbeat_untrusted_cmdline_kills(self, monkeypatch):
+        sup = 55501
+        killed, saved, code = _run_cmd_stop_supervisor_env(
+            monkeypatch, sup_pid=sup, cmdline_trusted=False,
+            heartbeat_pid=sup, heartbeat_at=_fresh_iso(0), poll_dead=True,
+        )
+        assert sup in killed
+        assert code is None  # confirmed dead → clean exit
+        assert saved[-1]["supervisor_pid"] is None  # cleared only when dead
+
+    def test_stale_heartbeat_untrusted_no_force_preserves_and_exits_nonzero(self, monkeypatch):
+        sup = 55502
+        killed, saved, code = _run_cmd_stop_supervisor_env(
+            monkeypatch, sup_pid=sup, cmdline_trusted=False,
+            heartbeat_pid=sup, heartbeat_at=_fresh_iso(300), force=False,
+        )
+        # Ownership unprovable and no --force → do NOT kill the loop.
+        assert sup not in killed
+        # CRITICAL: the tracked reference survives so status/start still see it.
+        assert saved[-1]["supervisor_pid"] == sup
+        assert saved[-1]["supervisor_heartbeat_pid"] == sup
+        assert code == 1
+
+    def test_stale_heartbeat_untrusted_with_force_kills(self, monkeypatch):
+        sup = 55503
+        killed, saved, code = _run_cmd_stop_supervisor_env(
+            monkeypatch, sup_pid=sup, cmdline_trusted=False,
+            heartbeat_pid=sup, heartbeat_at=_fresh_iso(300), force=True, poll_dead=True,
+        )
+        assert sup in killed
+        assert code is None
+        assert saved[-1]["supervisor_pid"] is None
+
+    def test_cmdline_trusted_kills_regardless_of_stale_heartbeat(self, monkeypatch):
+        sup = 55504
+        killed, saved, code = _run_cmd_stop_supervisor_env(
+            monkeypatch, sup_pid=sup, cmdline_trusted=True,
+            heartbeat_pid=None, heartbeat_at=None, poll_dead=True,
+        )
+        assert sup in killed
+        assert code is None
+        assert saved[-1]["supervisor_pid"] is None
+
+    def test_kill_that_fails_to_take_preserves_reference_and_exits_nonzero(self, monkeypatch):
+        sup = 55505
+        killed, saved, code = _run_cmd_stop_supervisor_env(
+            monkeypatch, sup_pid=sup, cmdline_trusted=True,
+            heartbeat_pid=sup, heartbeat_at=_fresh_iso(0), poll_dead=False,
+        )
+        # Kill was attempted but the loop is still alive after the poll.
+        assert sup in killed
+        assert saved[-1]["supervisor_pid"] == sup  # preserved because still alive
+        assert code == 1
+
+    def test_heartbeat_pid_mismatch_is_not_used_as_proof(self, monkeypatch):
+        sup = 55506
+        # Heartbeat is fresh but reports a foreign pid → not proof for `sup`.
+        killed, saved, code = _run_cmd_stop_supervisor_env(
+            monkeypatch, sup_pid=sup, cmdline_trusted=False,
+            heartbeat_pid=99999, heartbeat_at=_fresh_iso(0), force=False,
+        )
+        assert sup not in killed
+        assert saved[-1]["supervisor_pid"] == sup
+        assert code == 1
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# Fix F — cold-start vs steady-state backend startup budgets
+# ═══════════════════════════════════════════════════════════════════════════════
+
+
+class TestBackendStartupBudgets:
+    """_restart_backend must use the cold-start budget on initial_startup."""
+
+    def _patch_restart_deps(self, monkeypatch, captured):
+        from types import SimpleNamespace
+
+        from scripts.supervisor import BackendTrust
+
+        monkeypatch.setattr(
+            "scripts.supervisor._get_backend_trust",
+            lambda: BackendTrust("free", None, "port 8000 is free"),
+        )
+        monkeypatch.setattr("scripts.supervisor._save_state", lambda state: None)
+        monkeypatch.setattr("scripts.supervisor._safe_kill_port_8000", lambda state: None)
+        monkeypatch.setattr("scripts.supervisor._find_rtb_backend_pids", lambda exclude_pid=None: [])
+        monkeypatch.setattr("scripts.supervisor._kill_all_rtb_backends", lambda exclude_pid=None: 0)
+        monkeypatch.setattr("scripts.supervisor.time.sleep", lambda seconds: None)
+        monkeypatch.setattr("scripts.supervisor._start_uvicorn", lambda: SimpleNamespace(pid=77777))
+        monkeypatch.setattr("scripts.supervisor._record_restart_attempt", lambda state, reason=None: None)
+
+        def _capture_wait(max_wait_s, backend_pid=None):
+            captured.append(max_wait_s)
+            return True
+
+        monkeypatch.setattr("scripts.supervisor._wait_for_backend", _capture_wait)
+
+    def test_initial_startup_uses_cold_start_budget(self, monkeypatch):
+        from scripts.supervisor import BACKEND_COLD_START_WAIT_S, _restart_backend
+
+        captured: list[float] = []
+        self._patch_restart_deps(monkeypatch, captured)
+
+        _restart_backend({"backend_pid": None, "last_restart_reason": None}, initial_startup=True)
+
+        assert captured == [BACKEND_COLD_START_WAIT_S]
+
+    def test_steady_state_restart_uses_startup_budget(self, monkeypatch):
+        from scripts.supervisor import BACKEND_STARTUP_WAIT_S, _restart_backend
+
+        captured: list[float] = []
+        self._patch_restart_deps(monkeypatch, captured)
+
+        _restart_backend({"backend_pid": None, "last_restart_reason": None}, initial_startup=False)
+
+        assert captured == [BACKEND_STARTUP_WAIT_S]
+
+    def test_cold_start_budget_is_larger_than_steady_state_by_default(self):
+        from scripts.supervisor import BACKEND_COLD_START_WAIT_S, BACKEND_STARTUP_WAIT_S
+
+        assert BACKEND_COLD_START_WAIT_S > BACKEND_STARTUP_WAIT_S
+
+
+class TestStartupBudgetClamp:
+    """A 0/absurdly-small env override must clamp to the floor, never break startup."""
+
+    def test_zero_env_clamps_to_floor(self, monkeypatch):
+        import importlib
+
+        import scripts.supervisor as sup
+
+        monkeypatch.setenv("BACKEND_STARTUP_WAIT_S", "0")
+        monkeypatch.setenv("BACKEND_COLD_START_WAIT_S", "1")
+        importlib.reload(sup)
+        try:
+            assert sup.BACKEND_STARTUP_WAIT_S == sup._STARTUP_WAIT_FLOOR_S
+            assert sup.BACKEND_COLD_START_WAIT_S == sup._STARTUP_WAIT_FLOOR_S
+        finally:
+            monkeypatch.delenv("BACKEND_STARTUP_WAIT_S", raising=False)
+            monkeypatch.delenv("BACKEND_COLD_START_WAIT_S", raising=False)
+            importlib.reload(sup)
+
+    def test_env_helper_floors_directly(self):
+        from scripts.supervisor import _STARTUP_WAIT_FLOOR_S, _env_startup_budget
+
+        # Default path (no env set for this name) with a below-floor default.
+        assert _env_startup_budget("RTB_NONEXISTENT_BUDGET_VAR", 1) == _STARTUP_WAIT_FLOOR_S
+        assert _env_startup_budget("RTB_NONEXISTENT_BUDGET_VAR", 60) == 60
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# Round 2 — C1 tri-state liveness, C3/C4 ownership + disown, C5/C8/C9/C10/C12
+# ═══════════════════════════════════════════════════════════════════════════════
+
+
+class TestPidLivenessTriState:
+    """_pid_liveness returns True/False/None; _pid_alive collapses None→False (C1)."""
+
+    def _fake_run(self, returncode, stdout):
+        from types import SimpleNamespace
+
+        return lambda *a, **k: SimpleNamespace(returncode=returncode, stdout=stdout)
+
+    def test_alive(self, monkeypatch):
+        import scripts.supervisor as sup
+
+        monkeypatch.setattr("scripts.supervisor.subprocess.run", self._fake_run(0, "python.exe   1234 Console   1   50.000 K"))
+        assert sup._pid_liveness(1234) is True
+
+    def test_confirmed_dead(self, monkeypatch):
+        import scripts.supervisor as sup
+
+        monkeypatch.setattr("scripts.supervisor.subprocess.run", self._fake_run(0, "INFO: No tasks are running which match the specified criteria."))
+        assert sup._pid_liveness(1234) is False
+
+    def test_unknown_when_subprocess_raises(self, monkeypatch):
+        import scripts.supervisor as sup
+
+        def _boom(*a, **k):
+            raise TimeoutError("tasklist timed out")
+
+        monkeypatch.setattr("scripts.supervisor.subprocess.run", _boom)
+        assert sup._pid_liveness(1234) is None
+
+    def test_unknown_when_nonzero_returncode(self, monkeypatch):
+        import scripts.supervisor as sup
+
+        monkeypatch.setattr("scripts.supervisor.subprocess.run", self._fake_run(1, ""))
+        assert sup._pid_liveness(1234) is None
+
+    def test_pid_alive_collapses_unknown_to_false(self, monkeypatch):
+        """Back-compat lock: _pid_alive must still return False for an
+        indeterminate liveness (None), exactly as before _pid_liveness existed."""
+        import scripts.supervisor as sup
+
+        monkeypatch.setattr("scripts.supervisor._pid_liveness", lambda pid: None)
+        assert sup._pid_alive(1234) is False
+        monkeypatch.setattr("scripts.supervisor._pid_liveness", lambda pid: True)
+        assert sup._pid_alive(1234) is True
+        monkeypatch.setattr("scripts.supervisor._pid_liveness", lambda pid: False)
+        assert sup._pid_alive(1234) is False
+
+
+class TestPollPidDeadDirect:
+    """_poll_pid_dead exercised for real — the C1 regression lock."""
+
+    def test_returns_true_when_liveness_flips_false(self, monkeypatch):
+        import scripts.supervisor as sup
+
+        seq = [True, True, False]
+        monkeypatch.setattr("scripts.supervisor._pid_liveness", lambda pid: seq.pop(0))
+        monkeypatch.setattr("scripts.supervisor.time.sleep", lambda s: None)
+        assert sup._poll_pid_dead(123, max_wait_s=5.0, interval_s=0.01) is True
+
+    def test_returns_false_at_deadline_when_alive(self, monkeypatch):
+        import scripts.supervisor as sup
+
+        monkeypatch.setattr("scripts.supervisor._pid_liveness", lambda pid: True)
+        now = [0.0]
+        monkeypatch.setattr("scripts.supervisor.time.time", lambda: now[0])
+        monkeypatch.setattr("scripts.supervisor.time.sleep", lambda s: now.__setitem__(0, now[0] + 1.0))
+        assert sup._poll_pid_dead(123, max_wait_s=2.0, interval_s=1.0) is False
+
+    def test_returns_false_when_liveness_unknown_at_deadline(self, monkeypatch):
+        """C1 regression lock: an indeterminate probe (None) is NOT confirmed
+        dead — a transient tasklist glitch must never read as a successful kill."""
+        import scripts.supervisor as sup
+
+        monkeypatch.setattr("scripts.supervisor._pid_liveness", lambda pid: None)
+        now = [0.0]
+        monkeypatch.setattr("scripts.supervisor.time.time", lambda: now[0])
+        monkeypatch.setattr("scripts.supervisor.time.sleep", lambda s: now.__setitem__(0, now[0] + 1.0))
+        assert sup._poll_pid_dead(123, max_wait_s=2.0, interval_s=1.0) is False
+
+
+class TestSupervisorPidOwnershipTriState:
+    """_supervisor_pid_ownership: ours / foreign / unknown (C3)."""
+
+    def test_ours_when_cmdline_matches_repo_script(self, monkeypatch):
+        from scripts.supervisor import ROOT_DIR, _supervisor_pid_ownership
+
+        monkeypatch.setattr(
+            "scripts.supervisor._get_process_info",
+            lambda pid: {
+                "ProcessId": pid,
+                "ParentProcessId": 1,
+                "CommandLine": f'python "{ROOT_DIR / "scripts" / "supervisor.py"}" start',
+                "ExecutablePath": r"C:\Python314\python.exe",
+            },
+        )
+        assert _supervisor_pid_ownership(4242) == "ours"
+
+    def test_foreign_when_cmdline_is_sibling_clone(self, monkeypatch):
+        from scripts.supervisor import _supervisor_pid_ownership
+
+        monkeypatch.setattr(
+            "scripts.supervisor._get_process_info",
+            lambda pid: {
+                "ProcessId": pid,
+                "ParentProcessId": 1,
+                "CommandLine": r'C:\Python314\python.exe "C:\Users\ramir\Desktop\RTB-Flow-v1.0-clone\scripts\supervisor.py" start',
+                "ExecutablePath": r"C:\Python314\python.exe",
+            },
+        )
+        assert _supervisor_pid_ownership(4242) == "foreign"
+
+    def test_unknown_when_process_info_unavailable(self, monkeypatch):
+        from scripts.supervisor import _supervisor_pid_ownership
+
+        monkeypatch.setattr("scripts.supervisor._get_process_info", lambda pid: None)
+        assert _supervisor_pid_ownership(4242) == "unknown"
+
+
+def _run_cmd_stop_ownership(
+    monkeypatch,
+    *,
+    sup_pid,
+    ownership,
+    heartbeat_at,
+    heartbeat_pid=None,
+    force=False,
+    poll_dead=True,
+    liveness=True,
+):
+    """Drive cmd_stop's supervisor-kill path with an explicit ownership verdict.
+
+    Returns (killed_pids, saved_states, systemexit_code_or_None). The real
+    _supervisor_heartbeat_is_fresh / _supervisor_heartbeat_beyond_disown run
+    against the injected heartbeat."""
+    from scripts.supervisor import cmd_stop
+
+    killed_pids: list[int] = []
+    saved_states: list[dict] = []
+
+    state = {
+        "backend_pid": None,
+        "frontend_pid": None,
+        "supervisor_pid": sup_pid,
+        "in_cooldown": False,
+        "cooldown_until": None,
+        "supervisor_heartbeat_pid": sup_pid if heartbeat_pid is None else heartbeat_pid,
+        "supervisor_heartbeat_at": heartbeat_at,
+    }
+
+    monkeypatch.setattr("scripts.supervisor._load_state", lambda: dict(state))
+    monkeypatch.setattr("scripts.supervisor._save_state", lambda s: saved_states.append(dict(s)))
+    monkeypatch.setattr("scripts.supervisor._is_port_8000_trusted", lambda: (True, None))
+    monkeypatch.setattr("scripts.supervisor._should_query_trusted_backend", lambda trusted, occupant: False)
+    monkeypatch.setattr("scripts.supervisor._pid_alive", lambda pid: pid == sup_pid)
+    monkeypatch.setattr("scripts.supervisor._pid_liveness", lambda pid: (liveness if pid == sup_pid else False))
+    monkeypatch.setattr("scripts.supervisor._is_pid_trusted_frontend", lambda pid, supervisor_pid=None: False)
+    monkeypatch.setattr("scripts.supervisor._supervisor_pid_ownership", lambda pid: ownership)
+    monkeypatch.setattr("scripts.supervisor._kill_pid", lambda pid, tree=False: killed_pids.append(pid))
+    monkeypatch.setattr("scripts.supervisor._safe_kill_port_8000", lambda s: None)
+    monkeypatch.setattr("scripts.supervisor._kill_all_rtb_backends", lambda exclude_pid=None: 0)
+    monkeypatch.setattr("scripts.supervisor._get_pid_from_port", lambda port: None)
+    monkeypatch.setattr("scripts.supervisor._poll_pid_dead", lambda pid, max_wait_s=5.0, interval_s=0.25: poll_dead)
+
+    exit_code = None
+    try:
+        cmd_stop(force=force)
+    except SystemExit as exc:
+        exit_code = exc.code
+    return killed_pids, saved_states, exit_code
+
+
+class TestCmdStopKillChainTriState:
+    """cmd_stop kill chain: ours/unknown+fresh→kill; refuse; disown; force (C3/C4)."""
+
+    def test_liveness_none_at_entry_gate_preserves_and_exits_nonzero(self, monkeypatch):
+        """C1: an indeterminate entry-gate liveness must NOT clear the reference
+        nor kill — treat as possibly alive, preserve, exit non-zero."""
+        sup = 60001
+        killed, saved, code = _run_cmd_stop_ownership(
+            monkeypatch, sup_pid=sup, ownership="ours",
+            heartbeat_at=_fresh_iso(0), liveness=None,
+        )
+        assert sup not in killed
+        assert saved[-1]["supervisor_pid"] == sup   # preserved
+        assert code == 1
+
+    def test_ours_kills(self, monkeypatch):
+        sup = 60002
+        killed, saved, code = _run_cmd_stop_ownership(
+            monkeypatch, sup_pid=sup, ownership="ours",
+            heartbeat_at=_fresh_iso(9999), poll_dead=True,   # stale beat irrelevant
+        )
+        assert sup in killed
+        assert code is None
+        assert saved[-1]["supervisor_pid"] is None
+
+    def test_unknown_fresh_kills(self, monkeypatch):
+        sup = 60003
+        killed, saved, code = _run_cmd_stop_ownership(
+            monkeypatch, sup_pid=sup, ownership="unknown",
+            heartbeat_at=_fresh_iso(0), poll_dead=True,
+        )
+        assert sup in killed
+        assert code is None
+        assert saved[-1]["supervisor_pid"] is None
+
+    def test_unknown_stale_refuses_and_preserves(self, monkeypatch):
+        from scripts.supervisor import SUPERVISOR_LOOP_HEARTBEAT_STALE_S
+
+        sup = 60004
+        killed, saved, code = _run_cmd_stop_ownership(
+            monkeypatch, sup_pid=sup, ownership="unknown",
+            heartbeat_at=_fresh_iso(SUPERVISOR_LOOP_HEARTBEAT_STALE_S + 60), force=False,
+        )
+        assert sup not in killed
+        assert saved[-1]["supervisor_pid"] == sup
+        assert code == 1
+
+    def test_foreign_fresh_refuses_no_kill(self, monkeypatch):
+        """C3 regression lock: a reused PID that WMI positively identifies as
+        foreign is NEVER killed on a fresh heartbeat alone (contradictory state)."""
+        sup = 60005
+        killed, saved, code = _run_cmd_stop_ownership(
+            monkeypatch, sup_pid=sup, ownership="foreign",
+            heartbeat_at=_fresh_iso(0), force=False,
+        )
+        assert sup not in killed
+        assert saved[-1]["supervisor_pid"] == sup   # preserved, not killed
+        assert code == 1
+
+    def test_foreign_stale_beyond_disown_disowns_without_kill(self, monkeypatch):
+        """C4: foreign PID + beat stale beyond the disown margin → clear the
+        reference WITHOUT killing the innocent process, exit 0."""
+        from scripts.supervisor import SUPERVISOR_DISOWN_STALE_S
+
+        sup = 60006
+        killed, saved, code = _run_cmd_stop_ownership(
+            monkeypatch, sup_pid=sup, ownership="foreign",
+            heartbeat_at=_fresh_iso(SUPERVISOR_DISOWN_STALE_S + 120), force=False,
+        )
+        assert sup not in killed                      # nothing killed
+        assert saved[-1]["supervisor_pid"] is None    # reference CLEARED
+        assert saved[-1]["supervisor_heartbeat_pid"] is None
+        assert code is None                           # exit 0 — not an error
+
+    def test_force_kills_when_ownership_unprovable(self, monkeypatch):
+        from scripts.supervisor import SUPERVISOR_LOOP_HEARTBEAT_STALE_S
+
+        sup = 60007
+        killed, saved, code = _run_cmd_stop_ownership(
+            monkeypatch, sup_pid=sup, ownership="unknown",
+            heartbeat_at=_fresh_iso(SUPERVISOR_LOOP_HEARTBEAT_STALE_S + 60),
+            force=True, poll_dead=True,
+        )
+        assert sup in killed
+        assert code is None
+        assert saved[-1]["supervisor_pid"] is None
+
+
+class TestHeartbeatFreshnessEdgeCases:
+    """_supervisor_heartbeat_is_fresh — C10 far-future + C12 non-int pid."""
+
+    def test_far_future_beyond_tolerance_is_not_fresh(self):
+        """C10: a beat far in the future (beyond tolerance) must NOT be fresh —
+        a corrupted/clock-skewed future timestamp cannot authorise a kill forever."""
+        from scripts.supervisor import _supervisor_heartbeat_is_fresh
+
+        state = {"supervisor_heartbeat_pid": 4242, "supervisor_heartbeat_at": _fresh_iso(-3600)}
+        assert _supervisor_heartbeat_is_fresh(state, 4242) is False
+
+    def test_empty_string_timestamp_is_not_fresh(self):
+        from scripts.supervisor import _supervisor_heartbeat_is_fresh
+
+        state = {"supervisor_heartbeat_pid": 4242, "supervisor_heartbeat_at": ""}
+        assert _supervisor_heartbeat_is_fresh(state, 4242) is False
+
+    def test_non_int_tracked_pid_is_not_fresh(self):
+        """C12: a non-int supervisor_heartbeat_pid from a corrupt state file must
+        be treated as absent — never matched, never passed toward a kill."""
+        from scripts.supervisor import _supervisor_heartbeat_is_fresh
+
+        state = {"supervisor_heartbeat_pid": "not-an-int", "supervisor_heartbeat_at": _fresh_iso(0)}
+        assert _supervisor_heartbeat_is_fresh(state, 4242) is False
+
+
+class TestCmdStatusSupervisorHeartbeat:
+    """cmd_status: live+fresh → Activo; live+stale → zombie warning + last beat (C5)."""
+
+    def _base_state(self, sup_pid, heartbeat_at):
+        return {
+            "supervisor_pid": sup_pid,
+            "started_at": "2026-07-09T00:00:00+00:00",
+            "backend_pid": None,
+            "frontend_pid": None,
+            "restart_count": 0,
+            "cooldown_count": 0,
+            "in_cooldown": False,
+            "supervisor_heartbeat_pid": sup_pid,
+            "supervisor_heartbeat_at": heartbeat_at,
+        }
+
+    def _patch_common(self, monkeypatch, state):
+        monkeypatch.setattr("scripts.supervisor._load_state", lambda: dict(state))
+        monkeypatch.setattr("scripts.supervisor._pid_alive", lambda pid: pid == state["supervisor_pid"])
+        monkeypatch.setattr("scripts.supervisor._is_port_8000_trusted", lambda: (True, None))
+        monkeypatch.setattr("scripts.supervisor._get_pid_from_port", lambda port: None)
+        monkeypatch.setattr("scripts.supervisor._trusted_get", lambda path, timeout=5: None)
+
+    def test_live_fresh_beat_shows_activo(self, monkeypatch, capsys):
+        from scripts.supervisor import cmd_status
+
+        state = self._base_state(70001, _fresh_iso(0))
+        self._patch_common(monkeypatch, state)
+        cmd_status()
+        out = capsys.readouterr().out
+        assert "Activo" in out
+
+    def test_live_stale_beat_shows_zombie_with_last_beat(self, monkeypatch, capsys):
+        from scripts.supervisor import SUPERVISOR_LOOP_HEARTBEAT_STALE_S, cmd_status
+
+        beat = _fresh_iso(SUPERVISOR_LOOP_HEARTBEAT_STALE_S + 120)
+        state = self._base_state(70002, beat)
+        self._patch_common(monkeypatch, state)
+        cmd_status()
+        out = capsys.readouterr().out
+        assert "no late" in out.lower()
+        assert "Último latido" in out
+        # The stale beat's timestamp is surfaced (date part, T→space).
+        assert beat.split("T")[0] in out
+
+
+class TestBackendStartupBudgetDefaultsAndC9:
+    """C2 default budgets + C9 cold>=steady clamp."""
+
+    def test_default_budget_values(self):
+        from scripts.supervisor import BACKEND_COLD_START_WAIT_S, BACKEND_STARTUP_WAIT_S
+
+        assert BACKEND_STARTUP_WAIT_S == 90    # covers seeding on every restart
+        assert BACKEND_COLD_START_WAIT_S == 120  # first-boot cold-cache overhead too
+
+    def test_env_override_inverting_budgets_clamps_cold_up(self, monkeypatch):
+        import importlib
+
+        import scripts.supervisor as sup
+
+        monkeypatch.setenv("BACKEND_STARTUP_WAIT_S", "100")
+        monkeypatch.setenv("BACKEND_COLD_START_WAIT_S", "50")
+        importlib.reload(sup)
+        try:
+            assert sup.BACKEND_STARTUP_WAIT_S == 100
+            assert sup.BACKEND_COLD_START_WAIT_S == 100  # C9: clamped UP to steady
+        finally:
+            monkeypatch.delenv("BACKEND_STARTUP_WAIT_S", raising=False)
+            monkeypatch.delenv("BACKEND_COLD_START_WAIT_S", raising=False)
+            importlib.reload(sup)
+
+
+class TestStartupClampWarningBuffered:
+    """C8: a below-floor clamp is buffered at import and emitted via logger."""
+
+    def test_clamp_warning_buffered_and_emitted_on_setup_logging(self, monkeypatch, caplog):
+        import importlib
+        import logging
+
+        import scripts.supervisor as sup
+
+        monkeypatch.setenv("BACKEND_STARTUP_WAIT_S", "1")  # below floor → buffered
+        importlib.reload(sup)
+        try:
+            assert sup._STARTUP_CLAMP_WARNINGS, "clamp warning must be buffered at import"
+            with caplog.at_level(logging.WARNING, logger="supervisor"):
+                sup._setup_logging()
+            msgs = [r.getMessage() for r in caplog.records]
+            assert any("BACKEND_STARTUP_WAIT_S=1" in m for m in msgs), msgs
+        finally:
+            monkeypatch.delenv("BACKEND_STARTUP_WAIT_S", raising=False)
+            importlib.reload(sup)
+
+
+class TestBeatHelper:
+    """_beat refreshes only the heartbeat keys, persists, and never raises (C5)."""
+
+    def test_beat_with_state_touches_only_heartbeat_keys(self, monkeypatch):
+        import os
+
+        import scripts.supervisor as sup
+
+        saved: list[dict] = []
+        monkeypatch.setattr("scripts.supervisor._save_state", lambda s: saved.append(dict(s)))
+        state = {"backend_pid": 999, "confirm_stop_abort_streak": 3, "restart_count": 7}
+        sup._beat(state)
+        assert state["supervisor_heartbeat_pid"] == os.getpid()
+        assert state["supervisor_heartbeat_at"]
+        assert state["backend_pid"] == 999            # untouched
+        assert state["confirm_stop_abort_streak"] == 3
+        assert state["restart_count"] == 7
+        assert saved and saved[-1]["supervisor_heartbeat_pid"] == os.getpid()
+
+    def test_beat_without_state_does_load_save_touching_only_heartbeat(self, monkeypatch):
+        import os
+
+        import scripts.supervisor as sup
+
+        store = {"backend_pid": 7, "restart_count": 5}
+        monkeypatch.setattr("scripts.supervisor._load_state", lambda: dict(store))
+        saved: dict = {}
+        monkeypatch.setattr("scripts.supervisor._save_state", lambda s: saved.update(s))
+        sup._beat()
+        assert saved["supervisor_heartbeat_pid"] == os.getpid()
+        assert saved["supervisor_heartbeat_at"]
+        assert saved["backend_pid"] == 7              # preserved
+        assert saved["restart_count"] == 5
+
+    def test_beat_never_raises(self, monkeypatch):
+        import scripts.supervisor as sup
+
+        def _boom(_s):
+            raise RuntimeError("disk full")
+
+        monkeypatch.setattr("scripts.supervisor._save_state", _boom)
+        sup._beat({"x": 1})  # must not raise
+
+
+class TestWaitForBackendBeatsWhilePolling:
+    """C5: _wait_for_backend refreshes the heartbeat during its long poll."""
+
+    def test_beats_during_multi_iteration_wait(self, monkeypatch):
+        import scripts.supervisor as sup
+        from scripts.supervisor import BackendTrust
+
+        store: dict = {}
+        monkeypatch.setattr("scripts.supervisor._load_state", lambda: dict(store))
+        monkeypatch.setattr("scripts.supervisor._save_state", lambda s: store.update(s))
+
+        calls = [0]
+
+        def fake_get(path, timeout=5):
+            calls[0] += 1
+            return {"healthy": calls[0] >= 2}   # not ready on the first poll
+
+        monkeypatch.setattr("scripts.supervisor._get", fake_get)
+        monkeypatch.setattr("scripts.supervisor._get_backend_trust", lambda: BackendTrust("trusted", 123, "ok"))
+        # F3: _wait_for_backend now probes _pid_liveness directly (tri-state),
+        # not _pid_alive.
+        monkeypatch.setattr("scripts.supervisor._pid_liveness", lambda pid: True)
+        _now = [1000.0]
+        monkeypatch.setattr("scripts.supervisor.time.sleep", lambda s: _now.__setitem__(0, _now[0] + s))
+        monkeypatch.setattr("scripts.supervisor.time.time", lambda: _now[0])
+
+        assert sup._wait_for_backend(max_wait_s=30.0, backend_pid=123) is True
+        assert calls[0] >= 2                                   # polled more than once
+        assert store.get("supervisor_heartbeat_at")           # C5: beat refreshed
+
+
+class TestWaitForBackendLivenessTriState:
+    """F3: _wait_for_backend must only abort on a DEFINITIVE liveness=False —
+    an indeterminate probe (None, transient tasklist glitch) must keep polling
+    instead of declaring a possibly-healthy, still-seeding uvicorn dead."""
+
+    def test_indeterminate_liveness_keeps_polling_until_healthy(self, monkeypatch):
+        import scripts.supervisor as sup
+        from scripts.supervisor import BackendTrust
+
+        monkeypatch.setattr("scripts.supervisor._load_state", lambda: {})
+        monkeypatch.setattr("scripts.supervisor._save_state", lambda s: None)
+        monkeypatch.setattr("scripts.supervisor._get_backend_trust", lambda: BackendTrust("trusted", 321, "ok"))
+
+        calls = [0]
+
+        def fake_get(path, timeout=5):
+            calls[0] += 1
+            return {"healthy": calls[0] >= 3}
+
+        monkeypatch.setattr("scripts.supervisor._get", fake_get)
+        # Liveness stays indeterminate (None) every poll — must NOT be treated
+        # as "confirmed dead".
+        monkeypatch.setattr("scripts.supervisor._pid_liveness", lambda pid: None)
+        _now = [1000.0]
+        monkeypatch.setattr("scripts.supervisor.time.sleep", lambda s: _now.__setitem__(0, _now[0] + s))
+        monkeypatch.setattr("scripts.supervisor.time.time", lambda: _now[0])
+
+        assert sup._wait_for_backend(max_wait_s=30.0, backend_pid=321) is True
+        assert calls[0] >= 3
+
+    def test_definitive_false_liveness_aborts_immediately(self, monkeypatch):
+        import scripts.supervisor as sup
+        from scripts.supervisor import BackendTrust
+
+        monkeypatch.setattr("scripts.supervisor._load_state", lambda: {})
+        monkeypatch.setattr("scripts.supervisor._save_state", lambda s: None)
+        monkeypatch.setattr("scripts.supervisor._get_backend_trust", lambda: BackendTrust("trusted", 321, "ok"))
+
+        get_calls: list[str] = []
+        monkeypatch.setattr(
+            "scripts.supervisor._get",
+            lambda path, timeout=5: get_calls.append(path) or {"healthy": True},
+        )
+        # Liveness confirmed absent → must abort WITHOUT ever querying /health.
+        monkeypatch.setattr("scripts.supervisor._pid_liveness", lambda pid: False)
+        _now = [1000.0]
+        monkeypatch.setattr("scripts.supervisor.time.sleep", lambda s: _now.__setitem__(0, _now[0] + s))
+        monkeypatch.setattr("scripts.supervisor.time.time", lambda: _now[0])
+
+        assert sup._wait_for_backend(max_wait_s=30.0, backend_pid=321) is False
+        assert get_calls == []
+
+
+class TestWaitForBackendBeatThrottle:
+    """F5: the heartbeat inside _wait_for_backend must be throttled to at most
+    once per ~10s window, not once per 2s poll tick — but always beat on the
+    first iteration."""
+
+    def test_beat_throttled_across_many_iterations(self, monkeypatch):
+        import scripts.supervisor as sup
+        from scripts.supervisor import BackendTrust
+
+        beat_calls: list[float] = []
+        monkeypatch.setattr("scripts.supervisor._beat", lambda state=None: beat_calls.append(_now[0]))
+        monkeypatch.setattr("scripts.supervisor._get_backend_trust", lambda: BackendTrust("trusted", 321, "ok"))
+        # Never healthy — forces the loop to run until the deadline, exercising
+        # many 2s poll ticks over a wait long enough to cross several 10s windows.
+        monkeypatch.setattr("scripts.supervisor._get", lambda path, timeout=5: {"healthy": False})
+        monkeypatch.setattr("scripts.supervisor._pid_liveness", lambda pid: True)
+        _now = [1000.0]
+        monkeypatch.setattr("scripts.supervisor.time.sleep", lambda s: _now.__setitem__(0, _now[0] + s))
+        monkeypatch.setattr("scripts.supervisor.time.time", lambda: _now[0])
+
+        # 40s wait at 2s/poll = ~20 iterations; throttled to ~10s → expect ~4-5 beats.
+        assert sup._wait_for_backend(max_wait_s=40.0, backend_pid=321) is False
+        assert len(beat_calls) >= 1
+        assert len(beat_calls) <= 6, f"expected throttled beats (~4-5), got {len(beat_calls)}"
+        # First iteration must always beat.
+        assert beat_calls[0] == 1000.0
+        # No two beats closer than ~10s apart.
+        for prev, cur in zip(beat_calls, beat_calls[1:]):
+            assert cur - prev >= 10.0
+
+
+class TestRestartBackendPersistsPidBeforeWait:
+    """F4: backend_pid must be persisted BEFORE the long _wait_for_backend
+    blocking wait, so a concurrent status/_beat round-trip never observes the
+    STALE, already-killed backend_pid while a new uvicorn is actively starting."""
+
+    def test_backend_pid_saved_before_wait_for_backend_runs(self, monkeypatch):
+        from types import SimpleNamespace
+
+        from scripts.supervisor import BackendTrust, _restart_backend
+
+        saved_states: list[dict] = []
+        observed_pid_at_wait_entry: list[object] = []
+
+        monkeypatch.setattr(
+            "scripts.supervisor._get_backend_trust",
+            lambda: BackendTrust("free", None, "port 8000 is free"),
+        )
+        monkeypatch.setattr(
+            "scripts.supervisor.confirm_stop",
+            lambda state, max_wait_s=15.0: (_ for _ in ()).throw(AssertionError("must be skipped")),
+        )
+        monkeypatch.setattr("scripts.supervisor._save_state", lambda state: saved_states.append(dict(state)))
+        monkeypatch.setattr("scripts.supervisor._safe_kill_port_8000", lambda state: None)
+        monkeypatch.setattr("scripts.supervisor._find_rtb_backend_pids", lambda exclude_pid=None: [])
+        monkeypatch.setattr("scripts.supervisor._kill_all_rtb_backends", lambda exclude_pid=None: 0)
+        monkeypatch.setattr("scripts.supervisor.time.sleep", lambda seconds: None)
+        monkeypatch.setattr(
+            "scripts.supervisor._start_uvicorn",
+            lambda: SimpleNamespace(pid=99887),
+        )
+
+        def fake_wait(max_wait_s, backend_pid=None):
+            # At the moment _wait_for_backend is entered, the LAST persisted
+            # state must already carry the NEW backend_pid, not None/stale.
+            observed_pid_at_wait_entry.append(saved_states[-1]["backend_pid"])
+            return True
+
+        monkeypatch.setattr("scripts.supervisor._wait_for_backend", fake_wait)
+        monkeypatch.setattr("scripts.supervisor._record_restart_attempt", lambda state, reason=None: None)
+
+        state = {"backend_pid": None, "last_restart_reason": None}
+        result = _restart_backend(state, reason="dead")
+
+        assert result is True
+        assert observed_pid_at_wait_entry == [99887]
+        assert saved_states[-1]["backend_pid"] == 99887
+
+
+class TestSupervisorPidOwnershipNullCommandLine:
+    """F2: a present-but-unreadable CommandLine (None/blank) must map to
+    'unknown', never 'foreign' — WMI could not READ the cmdline, which is not
+    a positive foreign identification."""
+
+    def test_none_commandline_is_unknown(self, monkeypatch):
+        from scripts.supervisor import _supervisor_pid_ownership
+
+        monkeypatch.setattr(
+            "scripts.supervisor._get_process_info",
+            lambda pid: {"ProcessId": pid, "ParentProcessId": 1, "CommandLine": None, "ExecutablePath": None},
+        )
+        assert _supervisor_pid_ownership(4242) == "unknown"
+
+    def test_blank_commandline_is_unknown(self, monkeypatch):
+        from scripts.supervisor import _supervisor_pid_ownership
+
+        monkeypatch.setattr(
+            "scripts.supervisor._get_process_info",
+            lambda pid: {"ProcessId": pid, "ParentProcessId": 1, "CommandLine": "   ", "ExecutablePath": None},
+        )
+        assert _supervisor_pid_ownership(4242) == "unknown"
+
+    def test_nonempty_nonmatching_commandline_is_still_foreign(self, monkeypatch):
+        from scripts.supervisor import _supervisor_pid_ownership
+
+        monkeypatch.setattr(
+            "scripts.supervisor._get_process_info",
+            lambda pid: {
+                "ProcessId": pid,
+                "ParentProcessId": 1,
+                "CommandLine": r"C:\Windows\System32\notepad.exe",
+                "ExecutablePath": r"C:\Windows\System32\notepad.exe",
+            },
+        )
+        assert _supervisor_pid_ownership(4242) == "foreign"
+
+    def test_is_pid_trusted_supervisor_unchanged_for_all_three(self, monkeypatch):
+        """_is_pid_trusted_supervisor delegates via == 'ours'; its behavior must
+        be identical for none/blank ('unknown') and non-empty-mismatch ('foreign')."""
+        from scripts.supervisor import _is_pid_trusted_supervisor
+
+        monkeypatch.setattr(
+            "scripts.supervisor._get_process_info",
+            lambda pid: {"ProcessId": pid, "ParentProcessId": 1, "CommandLine": None, "ExecutablePath": None},
+        )
+        assert _is_pid_trusted_supervisor(4242) is False   # unknown → not trusted
+
+        monkeypatch.setattr(
+            "scripts.supervisor._get_process_info",
+            lambda pid: {"ProcessId": pid, "ParentProcessId": 1, "CommandLine": "", "ExecutablePath": None},
+        )
+        assert _is_pid_trusted_supervisor(4242) is False   # blank → not trusted
+
+        monkeypatch.setattr(
+            "scripts.supervisor._get_process_info",
+            lambda pid: {
+                "ProcessId": pid,
+                "ParentProcessId": 1,
+                "CommandLine": r"C:\Windows\System32\notepad.exe",
+                "ExecutablePath": None,
+            },
+        )
+        assert _is_pid_trusted_supervisor(4242) is False   # foreign → not trusted
+
+
+class TestCmdStopNullCommandLineNotDisowned:
+    """F2 integration/regression lock: OUR OWN live loop, whose cmdline WMI
+    cannot read (None), plus a heartbeat stale beyond the disown margin, must
+    land in the 'unknown'+stale → REFUSE branch (reference preserved, exit 1) —
+    NOT be disowned. Disowning would recreate the invisible-orphan bug for a
+    live-but-wedged loop wearing the new 'unknown' dress."""
+
+    def test_null_cmdline_stale_beat_refuses_preserves_reference(self, monkeypatch):
+        from scripts.supervisor import SUPERVISOR_DISOWN_STALE_S, cmd_stop
+
+        sup_pid = 60101
+        state = {
+            "backend_pid": None,
+            "frontend_pid": None,
+            "supervisor_pid": sup_pid,
+            "in_cooldown": False,
+            "cooldown_until": None,
+            "supervisor_heartbeat_pid": sup_pid,
+            "supervisor_heartbeat_at": _fresh_iso(SUPERVISOR_DISOWN_STALE_S + 120),
+        }
+        saved_states: list[dict] = []
+        killed_pids: list[int] = []
+
+        monkeypatch.setattr("scripts.supervisor._load_state", lambda: dict(state))
+        monkeypatch.setattr("scripts.supervisor._save_state", lambda s: saved_states.append(dict(s)))
+        monkeypatch.setattr("scripts.supervisor._is_port_8000_trusted", lambda: (True, None))
+        monkeypatch.setattr("scripts.supervisor._should_query_trusted_backend", lambda trusted, occupant: False)
+        monkeypatch.setattr("scripts.supervisor._pid_alive", lambda pid: pid == sup_pid)
+        monkeypatch.setattr("scripts.supervisor._pid_liveness", lambda pid: pid == sup_pid)
+        monkeypatch.setattr("scripts.supervisor._is_pid_trusted_frontend", lambda pid, supervisor_pid=None: False)
+        # Deliberately do NOT mock _supervisor_pid_ownership — let the real
+        # implementation run against a WMI info dict with an unreadable cmdline.
+        monkeypatch.setattr(
+            "scripts.supervisor._get_process_info",
+            lambda pid: {"ProcessId": pid, "ParentProcessId": 1, "CommandLine": None, "ExecutablePath": None},
+        )
+        monkeypatch.setattr("scripts.supervisor._kill_pid", lambda pid, tree=False: killed_pids.append(pid))
+        monkeypatch.setattr("scripts.supervisor._safe_kill_port_8000", lambda s: None)
+        monkeypatch.setattr("scripts.supervisor._kill_all_rtb_backends", lambda exclude_pid=None: 0)
+        monkeypatch.setattr("scripts.supervisor._get_pid_from_port", lambda port: None)
+        monkeypatch.setattr("scripts.supervisor._poll_pid_dead", lambda pid, max_wait_s=5.0, interval_s=0.25: True)
+
+        exit_code = None
+        try:
+            cmd_stop(force=False)
+        except SystemExit as exc:
+            exit_code = exc.code
+
+        assert sup_pid not in killed_pids
+        assert saved_states[-1]["supervisor_pid"] == sup_pid   # reference PRESERVED
+        assert exit_code == 1
+
+
+class TestCmdStartLivenessGate:
+    """F1: cmd_start's duplicate-instance guard must be fail-closed on the
+    tracked supervisor PID's tri-state liveness. Only a CONFIRMED-absent PID
+    (liveness=False) may proceed; both True and None (indeterminate) refuse."""
+
+    def test_daemon_refuses_to_spawn_on_indeterminate_liveness(self, monkeypatch):
+        from scripts.supervisor import cmd_start
+
+        popen_calls: list[object] = []
+        monkeypatch.setattr("scripts.supervisor._load_state", lambda: {"supervisor_pid": 70101})
+        monkeypatch.setattr("scripts.supervisor._pid_liveness", lambda pid: None)
+        monkeypatch.setattr(
+            "scripts.supervisor.subprocess.Popen",
+            lambda *a, **kw: popen_calls.append((a, kw)) or (_ for _ in ()).throw(
+                AssertionError("must not spawn a second supervisor on indeterminate liveness")
+            ),
+        )
+
+        exit_code = None
+        try:
+            cmd_start(daemon=True)
+        except SystemExit as exc:
+            exit_code = exc.code
+        assert exit_code is not None and exit_code != 0
+        assert popen_calls == []
+
+    def test_daemon_refuses_to_spawn_on_confirmed_alive(self, monkeypatch):
+        from scripts.supervisor import cmd_start
+
+        popen_calls: list[object] = []
+        monkeypatch.setattr("scripts.supervisor._load_state", lambda: {"supervisor_pid": 70102})
+        monkeypatch.setattr("scripts.supervisor._pid_liveness", lambda pid: True)
+        monkeypatch.setattr(
+            "scripts.supervisor.subprocess.Popen",
+            lambda *a, **kw: popen_calls.append((a, kw)) or (_ for _ in ()).throw(
+                AssertionError("must not spawn a second supervisor when tracked pid is confirmed alive")
+            ),
+        )
+
+        exit_code = None
+        try:
+            cmd_start(daemon=True)
+        except SystemExit as exc:
+            exit_code = exc.code
+        assert exit_code is not None and exit_code != 0
+        assert popen_calls == []
+
+    def test_daemon_proceeds_on_confirmed_absent(self, monkeypatch, tmp_path):
+        from types import SimpleNamespace
+
+        from scripts.supervisor import cmd_start
+
+        popen_calls: list[object] = []
+        saved_states: list[dict] = []
+
+        monkeypatch.setattr("scripts.supervisor._load_state", lambda: {"supervisor_pid": 70103})
+        monkeypatch.setattr("scripts.supervisor._save_state", lambda s: saved_states.append(dict(s)))
+        monkeypatch.setattr("scripts.supervisor._pid_liveness", lambda pid: False)
+        monkeypatch.setattr("scripts.supervisor.LOGS_DIR", tmp_path)
+        monkeypatch.setattr(
+            "scripts.supervisor.subprocess.Popen",
+            lambda *a, **kw: popen_calls.append((a, kw)) or SimpleNamespace(pid=55555),
+        )
+
+        cmd_start(daemon=True)   # must NOT raise SystemExit
+
+        assert len(popen_calls) == 1
+        assert saved_states[-1]["supervisor_pid"] == 55555
+
+    def test_foreground_refuses_to_run_on_indeterminate_liveness(self, monkeypatch):
+        from scripts.supervisor import cmd_start
+
+        loop_calls: list[str] = []
+        monkeypatch.setattr("scripts.supervisor._load_state", lambda: {"supervisor_pid": 70104})
+        monkeypatch.setattr("scripts.supervisor._pid_liveness", lambda pid: None)
+        monkeypatch.setattr("scripts.supervisor.os.getpid", lambda: 999999)  # != tracked pid
+        monkeypatch.setattr(
+            "scripts.supervisor._run_supervisor_loop",
+            lambda: loop_calls.append("ran") or (_ for _ in ()).throw(
+                AssertionError("must not run the loop on indeterminate liveness")
+            ),
+        )
+        monkeypatch.setattr("scripts.supervisor._setup_logging", lambda: None)
+
+        exit_code = None
+        try:
+            cmd_start(daemon=False)
+        except SystemExit as exc:
+            exit_code = exc.code
+        assert exit_code is not None and exit_code != 0
+        assert loop_calls == []
+
+    def test_foreground_proceeds_on_confirmed_absent(self, monkeypatch):
+        from scripts.supervisor import cmd_start
+
+        loop_calls: list[str] = []
+        monkeypatch.setattr("scripts.supervisor._load_state", lambda: {"supervisor_pid": 70105})
+        monkeypatch.setattr("scripts.supervisor._pid_liveness", lambda pid: False)
+        monkeypatch.setattr("scripts.supervisor.os.getpid", lambda: 999999)
+        monkeypatch.setattr("scripts.supervisor._setup_logging", lambda: None)
+        monkeypatch.setattr("scripts.supervisor._run_supervisor_loop", lambda: loop_calls.append("ran"))
+
+        cmd_start(daemon=False)   # must NOT raise SystemExit
+
+        assert loop_calls == ["ran"]

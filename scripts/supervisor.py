@@ -58,7 +58,6 @@ FRONTEND_DIR = ROOT_DIR / "frontend"
 BASE_URL = "http://localhost:8000/api"
 HEALTH_INTERVAL_S = 30       # segundos entre health checks
 HEALTH_TIMEOUT_S = 5         # timeout HTTP para el health check
-BACKEND_STARTUP_WAIT_S = 30  # tiempo máximo esperando que el backend arranque
 RECORDER_WARM_WAIT_S = 10    # espera tras arranque (conexiones WS de Binance)
 
 
@@ -73,6 +72,92 @@ def _env_nonneg_int(name: str, default: int) -> int:
     except ValueError:
         return default
     return parsed if parsed >= 0 else default
+
+
+# ── Startup-clamp deferred warnings (fixes C8) ────────────────────────────────
+# The budget clamps below (and the C9 cold>=steady clamp) run at IMPORT time,
+# BEFORE _setup_logging() has attached any handler — and `start --daemon` spawns
+# the child with stderr=DEVNULL, so a warning logged here is silently lost in the
+# primary 24/7 mode. Buffer the messages instead and surface them once real
+# logging exists (start of _setup_logging) AND at the top of every CLI command,
+# so a misconfigured override is never swallowed.
+_STARTUP_CLAMP_WARNINGS: list[str] = []
+
+
+def _buffer_startup_clamp_warning(message: str) -> None:
+    """Record a clamp warning to be flushed once logging/CLI output exists."""
+    _STARTUP_CLAMP_WARNINGS.append(message)
+
+
+def _flush_startup_clamp_warnings_to_logger() -> None:
+    """Emit buffered clamp warnings through the real logger (called by _setup_logging)."""
+    for message in _STARTUP_CLAMP_WARNINGS:
+        logger.warning("%s", message)
+
+
+def _print_startup_clamp_warnings() -> None:
+    """Print buffered clamp warnings to stdout so a CLI operator always sees them."""
+    for message in _STARTUP_CLAMP_WARNINGS:
+        print(f"[supervisor] {message}")
+
+
+# ── Backend startup budgets (fixes F — corrected in round 2, C2) ──────────────
+# EVERY backend start spawns a fresh uvicorn (_start_uvicorn), and EVERY uvicorn
+# boot runs lifespan() → orderflow_module.initialize()/depth_module.initialize()
+# → the historical indicator seeding (klines/OI) with NO skip-if-already-seeded
+# guard. So a "steady-state" restart re-seeds EXACTLY like a cold start: the
+# seeding cost is paid on every restart, not only on the first boot.
+#
+# The original Fix F split (steady 45s / cold 90s) was therefore WRONG: it left
+# degraded/RSS/crash restarts — the ones that fire precisely when the host is
+# already slow — at the SHORTER 45s budget and reproduced finding F on the path
+# that matters most. Correction: BOTH budgets must cover full seeding.
+#   BACKEND_STARTUP_WAIT_S    (default 90)  — every restart, all of which re-seed.
+#   BACKEND_COLD_START_WAIT_S (default 120) — the VERY FIRST boot additionally
+#       pays cold OS page-cache / import costs ON TOP of the same seeding.
+# The cold budget is larger ONLY for first-boot cold-cache overhead, NOT because
+# steady-state skips seeding (it does not).
+#
+# Both are PROCESS env vars (read from os.environ, NOT .env — same convention as
+# the L2 recorder / RSS-recycle tuning vars). A longer budget does NOT delay
+# failure detection for a genuinely crashed process: _wait_for_backend bails the
+# moment the uvicorn PID dies, so the budget only bounds the wait for a process
+# that is alive-but-not-yet-serving.
+#
+# _env_nonneg_int accepts 0 → clamp to _STARTUP_WAIT_FLOOR_S so a 0/absurdly-small
+# override cannot silently break startup. C9 (below) additionally enforces
+# cold >= steady. Both clamps buffer a deferred warning (logging at import is
+# lost — see _STARTUP_CLAMP_WARNINGS).
+_STARTUP_WAIT_FLOOR_S = 10   # never wait less than this, whatever the env says
+
+
+def _env_startup_budget(name: str, default: int) -> int:
+    """Startup-wait budget from a PROCESS env var, floored at _STARTUP_WAIT_FLOOR_S."""
+    value = _env_nonneg_int(name, default)
+    if value < _STARTUP_WAIT_FLOOR_S:
+        _buffer_startup_clamp_warning(
+            f"{name}={value} es demasiado bajo; usando el piso de "
+            f"{_STARTUP_WAIT_FLOOR_S}s para no romper el arranque."
+        )
+        return _STARTUP_WAIT_FLOOR_S
+    return value
+
+
+BACKEND_STARTUP_WAIT_S = _env_startup_budget("BACKEND_STARTUP_WAIT_S", 90)
+BACKEND_COLD_START_WAIT_S = _env_startup_budget("BACKEND_COLD_START_WAIT_S", 120)
+
+# C9: the cold-start budget MUST be at least the steady-state budget — cold pays
+# first-boot overhead ON TOP of the same seeding, so it can never legitimately be
+# smaller. If an env override inverts them, clamp cold UP to steady so the first
+# boot never gets a SHORTER budget than a routine restart.
+if BACKEND_COLD_START_WAIT_S < BACKEND_STARTUP_WAIT_S:
+    _buffer_startup_clamp_warning(
+        f"BACKEND_COLD_START_WAIT_S={BACKEND_COLD_START_WAIT_S} < "
+        f"BACKEND_STARTUP_WAIT_S={BACKEND_STARTUP_WAIT_S}; subiendo el cold-start "
+        f"al valor steady-state ({BACKEND_STARTUP_WAIT_S}s) — el primer arranque "
+        "nunca debe tener menos presupuesto que un reinicio de régimen."
+    )
+    BACKEND_COLD_START_WAIT_S = BACKEND_STARTUP_WAIT_S
 
 
 # ── Backend RSS proactive recycle (fixes A — heap-leak safety net) ────────────
@@ -187,6 +272,10 @@ def _setup_logging() -> None:
     sh.setFormatter(fmt)
     logger.addHandler(sh)
 
+    # C8: now that real handlers exist, flush any budget-clamp warnings that were
+    # buffered at import (before any handler was attached).
+    _flush_startup_clamp_warnings_to_logger()
+
 
 # ── State ───────────────────────────────────────────────────────────────────
 def _load_state() -> dict:
@@ -213,6 +302,8 @@ def _load_state() -> dict:
             state.setdefault("backend_started_at", None)
             state.setdefault("last_rss_recycle_at", None)
             state.setdefault("rss_recycle_count", 0)
+            state.setdefault("supervisor_heartbeat_at", None)
+            state.setdefault("supervisor_heartbeat_pid", None)
             return state
         except Exception:
             pass
@@ -239,6 +330,8 @@ def _load_state() -> dict:
         "backend_started_at": None,
         "last_rss_recycle_at": None,
         "rss_recycle_count": 0,
+        "supervisor_heartbeat_at": None,
+        "supervisor_heartbeat_pid": None,
     }
 
 
@@ -267,6 +360,44 @@ def _save_state(state: dict) -> None:
 
 def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def _coerce_positive_int(value: object) -> int | None:
+    """Coerce a state-file value to a positive int, else None (fixes C12).
+
+    ``supervisor_pid`` / ``supervisor_heartbeat_pid`` come from JSON and flow
+    toward ``taskkill /PID <value>``. A non-int or non-positive value must be
+    treated as absent (never passed on to a kill / freshness check)."""
+    try:
+        pid = int(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return None
+    return pid if pid > 0 else None
+
+
+def _beat(state: dict | None = None) -> None:
+    """Refresh ONLY the supervisor heartbeat keys and persist them (fixes C5).
+
+    Called at loop init, at the top of each main-loop iteration, inside
+    ``_wait_for_backend``'s poll loop, and around the long flush/confirm waits in
+    ``_restart_backend`` — so the heartbeat stays fresh even while the loop is
+    blocked for well over 90s during restart churn.
+
+    When ``state`` is provided it is mutated + saved in place. When it is None
+    (call sites where the loop's state dict is not in scope, e.g. deep inside
+    ``_wait_for_backend``), it does its OWN _load_state()/_save_state() round-trip
+    and touches ONLY the two heartbeat keys, so it can never clobber other fields.
+    Must NEVER raise: a heartbeat refresh failure must not break the restart it is
+    protecting (logged at debug)."""
+    try:
+        now = _now_iso()
+        pid = os.getpid()
+        target = state if state is not None else _load_state()
+        target["supervisor_heartbeat_pid"] = pid
+        target["supervisor_heartbeat_at"] = now
+        _save_state(target)
+    except Exception as exc:  # noqa: BLE001 — a heartbeat refresh must never break the loop
+        logger.debug("_beat: no se pudo refrescar el heartbeat: %s", exc)
 
 
 # ── HTTP helpers ─────────────────────────────────────────────────────────────
@@ -343,17 +474,44 @@ def _trusted_post(
 
 
 # ── Process helpers ──────────────────────────────────────────────────────────
-def _pid_alive(pid: int) -> bool:
-    """Verifica si un PID está vivo en Windows."""
+def _pid_liveness(pid: int) -> bool | None:
+    """Tri-state Windows liveness probe (fixes C1).
+
+    Returns:
+        True  — the PID is present (``tasklist`` listed it).
+        False — the PID is CONFIRMED absent (``tasklist`` ran cleanly with rc 0
+                and the PID is not in the output).
+        None  — liveness could NOT be determined: the subprocess raised / timed
+                out, or ``tasklist`` returned a non-zero rc. Collapsing this into
+                "dead" is the C1 bug — a transient tooling glitch would then read
+                as "process gone" and let callers clear a still-tracked loop or
+                mistake a failed kill for a successful one."""
     try:
         result = subprocess.run(
             ["tasklist", "/FI", f"PID eq {pid}", "/NH"],
             capture_output=True, text=True, timeout=10,
         )
-        return str(pid) in result.stdout
     except Exception as exc:
         logger.debug("tasklist falló para PID %d: %s", pid, exc)
-        return False
+        return None
+    if result.returncode != 0:
+        logger.debug(
+            "tasklist devolvió rc=%s para PID %d — liveness indeterminada",
+            result.returncode, pid,
+        )
+        return None
+    return str(pid) in (result.stdout or "")
+
+
+def _pid_alive(pid: int) -> bool:
+    """Thin bool wrapper over ``_pid_liveness`` for its MANY existing call sites.
+
+    Preserves the historical semantics EXACTLY: an indeterminate result (None)
+    collapses to False, same as before ``_pid_liveness`` existed. Only the
+    C1-sensitive call sites that must distinguish "unknown" from "dead"
+    (``_poll_pid_dead``, the ``cmd_stop`` supervisor gate) call ``_pid_liveness``
+    directly."""
+    return _pid_liveness(pid) is True
 
 
 def _kill_pid(pid: int, tree: bool = False) -> None:
@@ -376,6 +534,29 @@ def _kill_pid(pid: int, tree: bool = False) -> None:
         )
     except Exception as exc:
         logger.debug("taskkill falló para PID %d: %s", pid, exc)
+
+
+def _poll_pid_dead(pid: int, max_wait_s: float = 5.0, interval_s: float = 0.25) -> bool:
+    """Poll until ``pid`` is CONFIRMED not alive, up to ``max_wait_s``.
+
+    Uses ``_pid_liveness`` (tri-state), NOT ``_pid_alive``: only a definitive
+    False (``tasklist`` ran cleanly and the PID is absent) counts as dead. An
+    indeterminate probe (None — subprocess glitch / non-zero rc) at the deadline
+    returns False (NOT confirmed dead), so a transient tooling failure can never
+    be mistaken for a successful kill or clear a still-tracked loop (C1).
+
+    ``taskkill /F`` is not necessarily instantaneous, so callers that must know
+    whether a kill actually took cannot assume the process is gone right after
+    the call. Returns True as soon as liveness flips to a definitive False, False
+    if the PID is still alive OR indeterminate when the deadline expires.
+    """
+    deadline = time.time() + max_wait_s
+    while True:
+        if _pid_liveness(pid) is False:
+            return True
+        if time.time() >= deadline:
+            return False
+        time.sleep(interval_s)
 
 
 def _get_process_info(pid: int) -> dict | None:
@@ -449,17 +630,149 @@ def _is_pid_trusted_frontend(pid: int, supervisor_pid: int | None = None) -> boo
     return parent_pid == supervisor_pid and _is_pid_trusted_supervisor(supervisor_pid)
 
 
-def _is_pid_trusted_supervisor(pid: int) -> bool:
-    """Validate that a PID still looks like this repo's supervisor script."""
+def _supervisor_pid_ownership(pid: int) -> Literal["ours", "foreign", "unknown"]:
+    """Tri-state ownership of a tracked supervisor PID (fixes C3).
+
+    Splits the ambiguous FALSE of the old cmdline check into two OPPOSITE facts:
+      - ``"ours"``    — WMI read the cmdline and it matches THIS project's
+                        supervisor script.
+      - ``"foreign"`` — WMI read a NON-EMPTY cmdline and it is definitively NOT
+                        our supervisor (e.g. an unrelated process the OS reused
+                        the PID for).
+      - ``"unknown"`` — WMI could not answer (``_get_process_info`` returned
+                        None: PowerShell/WMI timeout, empty output, etc.), OR
+                        it answered but the ``CommandLine`` field itself is
+                        None/blank (WMI ran the query but could not READ the
+                        cmdline — happens when the tracked loop runs at a
+                        different integrity/elevation level than the caller).
+                        A missing cmdline is an unreadable fact, not a positive
+                        foreign identification, so it must NOT be conflated
+                        with a genuine mismatch (fixes F2).
+
+    The heartbeat may vouch for a kill ONLY when this is ``"unknown"`` — never
+    when WMI positively says ``"foreign"``. Under PID reuse WMI reports the
+    foreign process's real cmdline, so a heartbeat must not override it. See
+    ``cmd_stop``'s kill chain."""
     info = _get_process_info(pid)
     if not info:
-        return False
+        return "unknown"
     command_line = str(info.get("CommandLine") or "")
+    if not command_line.strip():
+        return "unknown"
     normalized_cmd = _normalize_process_text(command_line)
     script_path = _normalize_process_text(str(Path(__file__).resolve()))
     if script_path in normalized_cmd:
+        return "ours"
+    if "scripts\\supervisor.py" in normalized_cmd and _process_command_mentions_path(command_line, ROOT_DIR):
+        return "ours"
+    return "foreign"
+
+
+def _is_pid_trusted_supervisor(pid: int) -> bool:
+    """Validate that a PID still looks like this repo's supervisor script.
+
+    Thin wrapper over ``_supervisor_pid_ownership`` (== ``"ours"``) so its
+    existing call sites and tests (frontend parent fallback, etc.) keep working
+    unchanged."""
+    return _supervisor_pid_ownership(pid) == "ours"
+
+
+# ── Supervisor heartbeat (fixes E — positive ownership proof) ─────────────────
+# NOTE: SUPERVISOR_LOOP_HEARTBEAT_STALE_S is the supervisor-LOOP staleness window
+# and is DELIBERATELY distinct from HEARTBEAT_STALE_S in
+# backend_nautilus/heartbeat_contract.py (invariant I-11) — that one is the
+# unrelated live-trading-node freshness contract. Different concept, different
+# value; do not conflate or share them (C11).
+#
+# The running loop stamps state["supervisor_heartbeat_at"/"_pid"] each health
+# cycle AND around its long blocking waits (see _beat). A heartbeat that is BOTH
+# recent AND self-reports this exact PID can only have been written by a live
+# supervisor loop of THIS project. If the OS recycled the PID onto a foreign
+# process after our loop died, nobody refreshes it and it goes stale.
+#
+# C5: the window must EXCEED the loop's own worst-case blocking time. A restart
+# blocks the loop for the flush POST + confirm poll + _wait_for_backend (up to
+# the cold-start budget) + RECORDER_WARM_WAIT_S. If the window were shorter than
+# that, a perfectly healthy loop would look stale during restart churn (finding
+# E's scenario), `status` would cry zombie and `stop` would lose its proof:
+#   max(HEALTH_INTERVAL_S*3, BACKEND_COLD_START_WAIT_S + RECORDER_WARM_WAIT_S + 60)
+#   = max(90, 120 + 10 + 60) = 190s by default.
+# Widening this window is only safe BECAUSE C3 restricts heartbeat-vouching to
+# the "unknown" ownership case (WMI silent): a reused PID that WMI can positively
+# identify as foreign is NEVER killed on heartbeat alone, no matter how wide.
+SUPERVISOR_LOOP_HEARTBEAT_STALE_S = max(
+    HEALTH_INTERVAL_S * 3,
+    BACKEND_COLD_START_WAIT_S + RECORDER_WARM_WAIT_S + 60,
+)
+
+# C10: a beat further in the FUTURE than this tolerance is treated as corrupt.
+# Benign clock skew up to here is tolerated (still fresh); beyond it, a
+# corrupted/forged future timestamp must NOT read as "fresh forever".
+_HEARTBEAT_FUTURE_TOLERANCE_S = 2 * HEALTH_INTERVAL_S
+
+# C4: disown margin. A tracked PID that WMI positively identifies as FOREIGN and
+# whose heartbeat is stale beyond THIS (much wider) margin is provably not our
+# loop — the reference is cleared WITHOUT killing anything. Set well above the
+# loop-stale window so a merely-churning loop is never disowned; only a PID that
+# has been foreign-and-silent for a long time is.
+SUPERVISOR_DISOWN_STALE_S = SUPERVISOR_LOOP_HEARTBEAT_STALE_S * 4
+
+
+def _supervisor_heartbeat_age_s(state: dict, pid: int) -> float | None:
+    """Age in seconds of the tracked heartbeat for ``pid``, or None when it
+    cannot be established (absent / malformed / pid mismatch / non-int pid).
+
+    A None age means "no trustworthy beat for this pid" — callers combine it with
+    the WMI ownership verdict to decide disown vs refuse. Never raises."""
+    tracked_pid = _coerce_positive_int(state.get("supervisor_heartbeat_pid"))
+    if tracked_pid is None or tracked_pid != pid:
+        return None
+    raw = state.get("supervisor_heartbeat_at")
+    if not raw:
+        return None
+    try:
+        beat = datetime.fromisoformat(raw)
+    except (ValueError, TypeError):
+        return None
+    if beat.tzinfo is None:
+        beat = beat.replace(tzinfo=timezone.utc)
+    return (datetime.now(timezone.utc) - beat).total_seconds()
+
+
+def _supervisor_heartbeat_is_fresh(state: dict, pid: int) -> bool:
+    """True only when the tracked heartbeat self-reports ``pid`` AND is recent.
+
+    Never raises. Edge cases:
+      - pid mismatch / None / unparseable timestamp → not fresh.
+      - a non-int tracked pid (corrupt state file) → not fresh (C12).
+      - a small NEGATIVE age (the beat is slightly in the future — benign clock
+        skew, within _HEARTBEAT_FUTURE_TOLERANCE_S) → still fresh.
+      - a beat further in the future than _HEARTBEAT_FUTURE_TOLERANCE_S → NOT
+        fresh: a corrupted/clock-skewed FUTURE timestamp must not authorise a
+        kill forever (C10)."""
+    age = _supervisor_heartbeat_age_s(state, pid)
+    if age is None:
+        return False
+    if age < -_HEARTBEAT_FUTURE_TOLERANCE_S:
+        return False  # too far in the future → corrupt, not fresh (C10)
+    if age < 0:
+        return True   # small skew → fresh
+    return age < SUPERVISOR_LOOP_HEARTBEAT_STALE_S
+
+
+def _supervisor_heartbeat_beyond_disown(state: dict, pid: int) -> bool:
+    """True when the tracked loop's heartbeat is confidently stale beyond the
+    (wide) disown margin — i.e. it is NOT our live loop (fixes C4).
+
+    A missing / malformed / pid-mismatched beat counts as "beyond": combined with
+    a FOREIGN WMI verdict there is no evidence of a live loop of ours, so clearing
+    the stale reference (without killing) is safe. A fresh or merely-churning beat
+    (age <= margin, including a benign future skew) is NOT beyond."""
+    age = _supervisor_heartbeat_age_s(state, pid)
+    if age is None:
         return True
-    return "scripts\\supervisor.py" in normalized_cmd and _process_command_mentions_path(command_line, ROOT_DIR)
+    # A future-skewed beat (age < 0) is by definition recent, not beyond.
+    return age > SUPERVISOR_DISOWN_STALE_S
 
 
 def _find_rtb_backend_pids(exclude_pid: int | None = None) -> list[int]:
@@ -863,8 +1176,31 @@ def _wait_for_backend(max_wait_s: float = BACKEND_STARTUP_WAIT_S, backend_pid: i
     initialised.
     """
     deadline = time.time() + max_wait_s
+    # F5: this uses time.time() (wall-clock), which IS correct here — this is
+    # supervisor process-management/beat-throttling code, not indicator/backtest
+    # logic, so the project's sim-time-only rule (CLAUDE.md "Fidelity") does not
+    # apply. Do not "fix" this to sim-time.
+    last_beat_at: float | None = None
     while time.time() < deadline:
-        if backend_pid and not _pid_alive(backend_pid):
+        # C5: keep the loop heartbeat fresh during this long (up to cold-start
+        # budget) blocking wait, so a healthy loop mid-restart is never misread as
+        # stale. No state dict in scope here → _beat() does its own load/save
+        # round-trip touching only the heartbeat keys.
+        # F5: throttled to at most once every ~10s (the poll interval is 2s, so
+        # unthrottled this was ~60 full state-file rewrites per cold start — the
+        # heartbeat only needs to stay fresh relative to
+        # SUPERVISOR_LOOP_HEARTBEAT_STALE_S (190s), not every single poll tick).
+        # Always beat on the very first iteration.
+        now = time.time()
+        if last_beat_at is None or (now - last_beat_at) >= 10.0:
+            _beat()
+            last_beat_at = now
+        # F3: use _pid_liveness (tri-state), NOT _pid_alive — only a definitive
+        # False (tasklist ran cleanly and the PID is confirmed gone) aborts the
+        # wait. An indeterminate probe (None, transient tasklist glitch) must
+        # keep polling instead of declaring a possibly-healthy, still-seeding
+        # uvicorn dead and having the caller proc.kill() it.
+        if backend_pid and _pid_liveness(backend_pid) is False:
             logger.error("El proceso uvicorn (PID %d) terminó inesperadamente", backend_pid)
             return False
         if backend_pid is not None:
@@ -1075,6 +1411,7 @@ def _restart_backend(state: dict, initial_startup: bool = False, reason: str | N
 
     Retorna True si el backend responde."""
     logger.info("Iniciando secuencia de reinicio del backend...")
+    _beat(state)  # C5: refresh heartbeat before the long, loop-blocking restart
 
     if not initial_startup and reason is not None:
         state["last_restart_reason"] = reason
@@ -1169,6 +1506,12 @@ def _restart_backend(state: dict, initial_startup: bool = False, reason: str | N
     proc = _start_uvicorn()
     state["backend_pid"] = proc.pid
     state["backend_started_at"] = _now_iso()  # for the RSS-recycle uptime grace
+    # F4: persist NOW, before the long (up to cold-start budget) blocking wait.
+    # _beat()'s own load/save round-trips during that wait would otherwise keep
+    # re-persisting the STALE, already-killed backend_pid — so a `status` run
+    # (or the loop itself, if it crashes mid-wait) reads a dead PID while the
+    # new uvicorn is actively starting.
+    _save_state(state)
     logger.info("Uvicorn lanzado (PID %d)", proc.pid)
     if not initial_startup:
         if reason is None:
@@ -1176,9 +1519,16 @@ def _restart_backend(state: dict, initial_startup: bool = False, reason: str | N
         else:
             _record_restart_attempt(state, reason=reason)
 
-    # Esperar a que responda
-    if not _wait_for_backend(BACKEND_STARTUP_WAIT_S, backend_pid=proc.pid):
-        logger.error("Backend no respondió en %ds — reinicio fallido", BACKEND_STARTUP_WAIT_S)
+    # Esperar a que responda. EVERY restart spawns a fresh uvicorn that re-runs
+    # initialize() → full klines/OI seeding (no skip-if-seeded guard), so the
+    # steady-state budget already covers seeding. The cold-start budget is larger
+    # ONLY for first-boot cold-cache / import overhead, NOT because steady-state
+    # skips seeding — it does not (fixes F, corrected in C2).
+    startup_budget = (
+        BACKEND_COLD_START_WAIT_S if initial_startup else BACKEND_STARTUP_WAIT_S
+    )
+    if not _wait_for_backend(startup_budget, backend_pid=proc.pid):
+        logger.error("Backend no respondió en %ds — reinicio fallido", startup_budget)
         try:
             proc.kill()
             proc.wait(timeout=5)
@@ -1191,7 +1541,9 @@ def _restart_backend(state: dict, initial_startup: bool = False, reason: str | N
         "Backend responde OK — esperando %ds para conexiones WS de Binance...",
         RECORDER_WARM_WAIT_S,
     )
+    _beat(state)  # C5: refresh before the warm-wait sleep so the loop stays fresh
     time.sleep(RECORDER_WARM_WAIT_S)
+    _beat(state)
     state["confirm_stop_abort_streak"] = 0  # a completed restart clears the streak
     _save_state(state)
     return True
@@ -1927,6 +2279,11 @@ def _run_supervisor_loop() -> None:
     state = _load_state()
     state["supervisor_pid"] = os.getpid()
     state["started_at"] = _now_iso()
+    # Positive ownership proof (fixes E): stamp the heartbeat at loop init so
+    # `stop`/`status` can identify THIS loop even when the WMI cmdline check is
+    # unavailable. Refreshed once per iteration below.
+    state["supervisor_heartbeat_pid"] = os.getpid()
+    state["supervisor_heartbeat_at"] = _now_iso()
     # Session-scoped: never carry a confirm_stop abort streak across supervisor
     # boots (else one transient abort post-boot could jump straight to a forced
     # recycle without 3 real consecutive aborts of the CURRENT backend).
@@ -2061,6 +2418,14 @@ def _run_supervisor_loop() -> None:
             break
 
         state = _load_state()
+
+        # Refresh the ownership heartbeat every cycle, BEFORE any `continue`
+        # (fixes E). The cooldown branch below `continue`s early — the heartbeat
+        # must still be written on those cycles, otherwise a supervisor in
+        # cooldown looks dead and `stop` could not prove ownership of it.
+        state["supervisor_heartbeat_pid"] = os.getpid()
+        state["supervisor_heartbeat_at"] = _now_iso()
+        _save_state(state)
 
         # Verificar / activar cooldown
         in_cooldown, remaining = _check_and_update_cooldown(state)
@@ -2334,13 +2699,27 @@ def _run_supervisor_loop() -> None:
 
 # ── CLI Commands ─────────────────────────────────────────────────────────────
 def cmd_start(daemon: bool) -> None:
+    _print_startup_clamp_warnings()  # C8: surface any buffered budget-clamp warnings
     if daemon:
         state = _load_state()
-        sup_pid = state.get("supervisor_pid")
-        if sup_pid and _pid_alive(sup_pid):
-            print(f"El supervisor ya está corriendo (PID {sup_pid}).")
-            print("Usa 'python scripts/supervisor.py stop' para detenerlo primero.")
-            sys.exit(1)
+        sup_pid = _coerce_positive_int(state.get("supervisor_pid"))
+        if sup_pid:
+            # F1: fail-closed on the tracked supervisor PID's liveness. Spawning
+            # a SECOND live loop is far worse than refusing to start — two loops
+            # would fight over the backend and the recorders' writer markers,
+            # risking data loss. So a transient tasklist glitch (liveness=None)
+            # must refuse to start, exactly like a confirmed-alive PID — only a
+            # confirmed-absent PID (liveness=False) may proceed.
+            liveness = _pid_liveness(sup_pid)
+            if liveness is True:
+                print(f"El supervisor ya está corriendo (PID {sup_pid}).")
+                print("Usa 'python scripts/supervisor.py stop' para detenerlo primero.")
+                sys.exit(1)
+            elif liveness is None:
+                print(f"No se pudo determinar si el supervisor (PID {sup_pid}) sigue vivo.")
+                print("Por seguridad, NO se arranca un segundo supervisor a ciegas.")
+                print("Revisá 'python scripts/supervisor.py status' o usá 'stop' / 'stop --force'.")
+                sys.exit(1)
 
         LOGS_DIR.mkdir(exist_ok=True)
         proc = subprocess.Popen(
@@ -2350,6 +2729,19 @@ def cmd_start(daemon: bool) -> None:
             stderr=subprocess.DEVNULL,
             cwd=str(ROOT_DIR),
         )
+        # C7: re-load AFTER spawn so we don't write the PRE-spawn snapshot's stale
+        # heartbeat fields back over whatever the child's loop-init stamp already
+        # wrote. Set ONLY supervisor_pid/started_at; leave the heartbeat keys to
+        # the child. (F6: this narrows, but does NOT eliminate, the race — the
+        # dict is a whole-file overwrite, so if the parent's _load_state() above
+        # runs BEFORE the child's init beat lands and this _save_state() runs
+        # AFTER, the child's fresh heartbeat IS clobbered by this stale reload.
+        # The bounded residual: the beat can be lost for at most one loop cycle
+        # (HEALTH_INTERVAL_S) before the child's own next-iteration _beat()
+        # re-stamps it. The failure direction is safe either way — a `stop` in
+        # that narrow window reads a stale/missing heartbeat and REFUSES rather
+        # than kills, per the fail-closed kill chain below.)
+        state = _load_state()
         state["supervisor_pid"] = proc.pid
         state["started_at"] = _now_iso()
         _save_state(state)
@@ -2360,11 +2752,21 @@ def cmd_start(daemon: bool) -> None:
 
     # Modo foreground
     state = _load_state()
-    sup_pid = state.get("supervisor_pid")
-    if sup_pid and _pid_alive(sup_pid) and sup_pid != os.getpid():
-        print(f"Error: ya hay un supervisor corriendo (PID {sup_pid}).")
-        print("Usá 'python scripts/supervisor.py stop' primero.")
-        sys.exit(1)
+    sup_pid = _coerce_positive_int(state.get("supervisor_pid"))
+    if sup_pid and sup_pid != os.getpid():
+        # F1: same fail-closed reasoning as the --daemon branch above — an
+        # indeterminate liveness (None) must refuse to start too, not just a
+        # confirmed-alive PID. See the --daemon branch comment for why.
+        liveness = _pid_liveness(sup_pid)
+        if liveness is True:
+            print(f"Error: ya hay un supervisor corriendo (PID {sup_pid}).")
+            print("Usá 'python scripts/supervisor.py stop' primero.")
+            sys.exit(1)
+        elif liveness is None:
+            print(f"No se pudo determinar si el supervisor (PID {sup_pid}) sigue vivo.")
+            print("Por seguridad, NO se arranca un segundo supervisor a ciegas.")
+            print("Revisá 'python scripts/supervisor.py status' o usá 'stop' / 'stop --force'.")
+            sys.exit(1)
 
     _setup_logging()
     _run_supervisor_loop()
@@ -2382,6 +2784,7 @@ def _fmt_mb(mb: float) -> str:
 
 
 def cmd_status() -> None:
+    _print_startup_clamp_warnings()  # C8: surface any buffered budget-clamp warnings
     state = _load_state()
     sep = "═" * 44
 
@@ -2393,7 +2796,15 @@ def cmd_status() -> None:
     sup_pid = state.get("supervisor_pid")
     started_at = (state.get("started_at") or "—").replace("T", " ")
     if sup_pid and _pid_alive(sup_pid):
-        print(f" Supervisor:  🟢 Activo desde {started_at}")
+        # A live PID alone is not proof the loop is running: the PID may have
+        # been reused by a foreign process, or the loop may be wedged/zombie.
+        # A fresh heartbeat (fixes E) is the positive proof it is beating.
+        if _supervisor_heartbeat_is_fresh(state, sup_pid):
+            print(f" Supervisor:  🟢 Activo desde {started_at}")
+        else:
+            last_beat = (state.get("supervisor_heartbeat_at") or "—").replace("T", " ")
+            print(f" Supervisor:  ⚠️  PID {sup_pid} vivo pero el loop NO late (posible zombie/huérfano o PID reusado)")
+            print(f"              Último latido: {last_beat}")
     elif sup_pid:
         print(f" Supervisor:  🔴 PID {sup_pid} no encontrado (detenido)")
     else:
@@ -2557,6 +2968,7 @@ def cmd_status() -> None:
 
 
 def cmd_log(lines: int) -> None:
+    _print_startup_clamp_warnings()  # F7: keep the "cada comando CLI" doc claim true
     if not LOG_PATH.exists():
         print(f"No hay log todavía: {LOG_PATH}")
         return
@@ -2567,6 +2979,7 @@ def cmd_log(lines: int) -> None:
 
 
 def cmd_stop(force: bool = False) -> None:
+    _print_startup_clamp_warnings()  # C8: surface any buffered budget-clamp warnings
     state = _load_state()
     print("Deteniendo RTB-Flow...")
 
@@ -2680,17 +3093,97 @@ def cmd_stop(force: bool = False) -> None:
         elif not backend_pid:
             print("  Backend no encontrado (ya estaba detenido).")
 
-    # Kill supervisor
-    sup_pid = state.get("supervisor_pid")
-    if sup_pid and sup_pid != os.getpid() and _pid_alive(sup_pid):
-        if _is_pid_trusted_supervisor(sup_pid):
-            _kill_pid(sup_pid)
-            print(f"  Supervisor (PID {sup_pid}) terminado.")
+    # C6: re-load state so the ownership/heartbeat decision reads the loop's
+    # LATEST beat, not the snapshot loaded at the top of cmd_stop (>120s ago,
+    # before the recorder flush phase). A loop beating every 30s throughout would
+    # otherwise evaluate as stale against that old snapshot, and the terminal
+    # _save_state would write the old snapshot's heartbeat back over the loop's
+    # newer beats. Re-apply the teardown clears (backend/frontend/cooldown) onto
+    # the reloaded dict rather than resurrecting the stale values.
+    state = _load_state()
+    state["backend_pid"] = None
+    state["frontend_pid"] = None
+    state["in_cooldown"] = False
+    state["cooldown_until"] = None
+
+    # Kill supervisor — tri-state ownership chain (fixes C3/C4). WMI ownership is
+    # authoritative when it can SPEAK: "ours" → kill; "foreign" → never kill on
+    # heartbeat alone (under PID reuse WMI reports the FOREIGN process's real
+    # cmdline). The heartbeat may vouch ONLY when WMI is silent ("unknown"). C1:
+    # the entry gate uses _pid_liveness so a transient tasklist glitch (None) is
+    # treated as "possibly alive" and never drops the reference.
+    #   Chain: ours→kill · unknown+fresh→kill · foreign+stale-beyond-disown→
+    #          disown (clear ref, no kill, exit 0) · --force→kill · else→refuse.
+    sup_pid = _coerce_positive_int(state.get("supervisor_pid"))  # C12
+    if state.get("supervisor_pid") is not None and sup_pid is None:
+        logger.warning(
+            "supervisor_pid en el state file no es un entero positivo válido (%r) — tratándolo como ausente",
+            state.get("supervisor_pid"),
+        )
+    supervisor_still_alive = False
+    supervisor_disowned = False
+    if sup_pid is not None and sup_pid != os.getpid():
+        liveness = _pid_liveness(sup_pid)
+        if liveness is False:
+            print("  Supervisor ya estaba detenido.")
+        elif liveness is None:
+            # C1: liveness indeterminate (tasklist glitch/timeout). Treat as
+            # possibly alive — do NOT clear the tracked reference, so a transient
+            # tooling failure can't drop a still-running loop's reference and let
+            # it relaunch the backend invisibly.
+            print(f"  ⚠️  No se pudo determinar si el PID de supervisor {sup_pid} sigue vivo (fallo transitorio de tasklist). Se preserva la referencia por seguridad.")
+            supervisor_still_alive = True
         else:
-            print(f"  ⚠️  PID de supervisor rastreado {sup_pid} sigue vivo pero no pertenece a este supervisor/script.")
-            print("     Referencia limpiada — no se mató el proceso.")
-    elif sup_pid and not _pid_alive(sup_pid):
-        print("  Supervisor ya estaba detenido.")
+            ownership = _supervisor_pid_ownership(sup_pid)
+            hb_fresh = _supervisor_heartbeat_is_fresh(state, sup_pid)
+            kill_reason = None
+
+            if ownership == "ours":
+                kill_reason = "ours"
+            elif ownership == "unknown" and hb_fresh:
+                kill_reason = "heartbeat"
+            elif ownership == "foreign" and hb_fresh:
+                # Contradictory: WMI says this PID is a DIFFERENT process, yet a
+                # fresh beat claims it is our loop. Someone forged the file or the
+                # state is corrupt — refuse (do not kill an identified foreign
+                # process, do not disown on a fresh beat).
+                print(f"  ⚠️  PID de supervisor {sup_pid} identificado como AJENO por WMI pero con latido fresco — estado contradictorio/corrupto.")
+                print("     No se mata (WMI lo identifica como otro proceso) ni se descarta la referencia (el latido dice lo contrario).")
+                supervisor_still_alive = True
+            elif ownership == "foreign" and _supervisor_heartbeat_beyond_disown(state, sup_pid):
+                # C4: WMI positively identified a NON-supervisor process AND the
+                # beat is stale beyond the wide disown margin → provably not our
+                # loop (the OS reused the PID). Clear the reference WITHOUT killing
+                # the innocent process; this is not an error → exit 0.
+                print(f"  ℹ️  PID de supervisor rastreado {sup_pid} pertenece ahora a un proceso AJENO (reutilización de PID) y su latido está viejo — descartando la referencia sin matar nada.")
+                supervisor_disowned = True
+            elif force:
+                kill_reason = "force"
+            else:
+                # Unprovable (unknown+stale, or foreign+stale-but-within-disown)
+                # and no --force → do NOT kill. Keep the tracked reference.
+                print(f"  ⚠️  No se pudo probar la pertenencia del PID de supervisor rastreado {sup_pid} (sigue vivo).")
+                print("     Corré 'python scripts/supervisor.py stop --force' para matarlo igual.")
+                supervisor_still_alive = True
+
+            if kill_reason == "ours":
+                _kill_pid(sup_pid)
+                print(f"  Supervisor (PID {sup_pid}) terminado.")
+            elif kill_reason == "heartbeat":
+                _kill_pid(sup_pid)
+                print(f"  Supervisor (PID {sup_pid}) terminado (identificado por latido fresco porque los metadatos del proceso no estaban disponibles).")
+            elif kill_reason == "force":
+                _kill_pid(sup_pid)
+                print(f"  Supervisor (PID {sup_pid}) terminado con --force (no se pudo probar la pertenencia).")
+
+            # taskkill /F is not instantaneous — poll briefly to confirm the loop
+            # actually died before deciding whether to clear its reference.
+            if kill_reason is not None:
+                if _poll_pid_dead(sup_pid, max_wait_s=5.0, interval_s=0.25):
+                    print(f"  Supervisor (PID {sup_pid}) confirmado detenido.")
+                else:
+                    print(f"  ⚠️  El PID de supervisor {sup_pid} sigue vivo tras el intento de kill.")
+                    supervisor_still_alive = True
 
     # Cazar backends huérfanos (procesos uvicorn backend.main que perdieron
     # el puerto 8000 pero siguen corriendo — ej. de sesiones previas).
@@ -2711,15 +3204,30 @@ def cmd_stop(force: bool = False) -> None:
             print("     Omitiendo kill — su recorder no fue flusheado (puerto 8000 no confiable esta corrida).")
             print("     Corré 'python scripts/supervisor.py stop --force' para matarlos sin flush si es seguro.")
 
-    # Limpiar estado
-    state["backend_pid"] = None
-    state["frontend_pid"] = None
-    state["supervisor_pid"] = None
-    state["in_cooldown"] = False
-    state["cooldown_until"] = None
+    # State clears. backend_pid/frontend_pid/cooldown were already cleared on the
+    # reloaded dict in the C6 block above (the processes were terminated, or were
+    # untrusted and never ours). Only the supervisor reference is conditional:
+    #   - killed & confirmed dead → clear
+    #   - disowned (foreign PID reuse + stale beat) → clear, nothing was killed
+    #   - still alive / unprovable / liveness unknown → PRESERVE
+    # so `status` and the `start` duplicate-instance guard keep seeing a surviving
+    # loop, and the non-zero exit below surfaces the "stop that did not stop".
+    if not supervisor_still_alive:
+        state["supervisor_pid"] = None
+        state["supervisor_heartbeat_at"] = None
+        state["supervisor_heartbeat_pid"] = None
     _save_state(state)
 
+    if supervisor_disowned:
+        print("  ℹ️  Referencia de supervisor descartada (PID reutilizado por otro proceso, sin loop propio vivo).")
     print("Todo detenido.")
+
+    if supervisor_still_alive:
+        print("  ⚠️  El loop del supervisor sigue vivo — el estado rastreado se preservó.")
+        # Non-zero exit surfaces the "stop that did not stop" to the operator
+        # (and to any wrapping script), AFTER state was saved and the summary
+        # printed so nothing is skipped.
+        sys.exit(1)
 
 
 # ── Entry point ───────────────────────────────────────────────────────────────
@@ -2745,8 +3253,10 @@ def main() -> None:
     stop_p = sub.add_parser("stop", help="Detener todo: flush recorder + frontend + backend + supervisor")
     stop_p.add_argument(
         "--force", action="store_true",
-        help="Matar backends huérfanos del proyecto aunque su recorder no se haya podido "
-             "flushear (puerto 8000 ocupado por un PID no confiable) — puede perder el buffer L2"
+        help="Forzar el kill cuando no se puede probar la pertenencia: backends "
+             "huérfanos del proyecto cuyo recorder no se pudo flushear (puerto 8000 "
+             "ocupado por un PID no confiable — puede perder el buffer L2) Y el loop "
+             "del supervisor rastreado cuando ni la línea de comandos ni el latido lo confirman"
     )
 
     sub.add_parser(

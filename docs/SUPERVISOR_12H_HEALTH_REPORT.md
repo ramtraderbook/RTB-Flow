@@ -4,9 +4,19 @@
 **Método:** read-only, solo GET (`scripts/supervisor_healthcheck.py`) · sin efectos secundarios sobre el sistema vivo
 **Datos crudos:** `tmp/health_monitor/timeline.jsonl` + `snapshot_*.json`
 
-> **Estado de este informe:** DIAGNÓSTICO. Los hallazgos A–G son problemas de código del
-> backend/supervisor con **solución sugerida, no aplicada** al momento de escribirlo. Este doc
-> se versiona para poder **comparar** contra el estado después de aplicar los fixes.
+> **Estado de este informe:** DIAGNÓSTICO ORIGINAL + estado de aplicación. Los hallazgos A–G se
+> diagnosticaron con **solución sugerida, no aplicada** al momento de escribirlo; el diagnóstico
+> original se conserva intacto abajo para poder **comparar** antes/después. Estado de aplicación a hoy:
+>
+> | Hallazgo | Estado | Dónde |
+> |---|---|---|
+> | **A** — heap sin techo | **MITIGADO** (no resuelto de raíz) | Red de seguridad RSS-recycle (`11810dae`): recicla el backend graceful al cruzar `BACKEND_RSS_RECYCLE_MB`. La fuga NO se perfiló todavía — la causa raíz sigue abierta |
+> | **B** — degradado irreiniciable | **CORREGIDO** | `65104849` (escalación a forced recycle tras N aborts) |
+> | **C** — restart abortado deja recorders caídos | **CORREGIDO** | `65104849` (re-ensure inmediato de ambos recorders al abortar) |
+> | **D** — columna faltante pierde señales | **CORREGIDO** | `028a22e8` |
+> | **E** — stop que no detiene | **CORREGIDO** (esta rama) | Heartbeat de propiedad + ownership tri-estado + disown (I-12) |
+> | **F** — cold-start al borde del timeout | **CORREGIDO** (esta rama) | Presupuestos de arranque subidos — ver corrección abajo |
+> | **G** — errores de red vacíos | **CORREGIDO** (esta rama) | `type(exc)`+repr+`__cause__` y `path`/status en los logs de reintento |
 
 ---
 
@@ -59,6 +69,10 @@ y conexiones REST (`anyio connect_tcp`) apilándose.
 **Solución sugerida:** perfilar la retención de memoria (tracemalloc/objgraph) empezando por esas
 tareas y los buffers acumulativos de indicadores cross-day. Mitigación inmediata: rolling-restart
 programado del backend cada N horas en ventana de baja actividad.
+**Estado:** MITIGADO, no resuelto de raíz. Se implementó la red de seguridad RSS-recycle (`11810dae`):
+el supervisor recicla el backend graceful (mientras aún responde) al cruzar `BACKEND_RSS_RECYCLE_MB`
+(default 2500 MB), y `rss_recycle_count` en `status` es la señal de que la fuga sigue viva. La causa
+raíz **NO se perfiló** — la fuga sigue abierta.
 
 ### B — CRÍTICO · El backend degradado es irreiniciable por la vía graceful
 Cuando se degrada, `confirm_stop` intenta flushear los recorders antes de reiniciar; el backend ya no
@@ -68,6 +82,10 @@ El proceso enfermo sigue vivo horas. La única forma en que se recicló fue **cr
 hubo que matar el proceso (era seguro: `pending_diff_count=0`).
 **Solución sugerida:** tras N degraded-restarts abortados, escalar a kill duro controlado (pérdida
 acotada y registrada), o watchdog "backend degradado > X min → recycle forzado".
+**Estado:** CORREGIDO (`65104849`). Tras `FORCED_RECYCLE_ABORT_THRESHOLD` aborts consecutivos de
+`confirm_stop`, `_restart_backend` escala a un forced recycle (flush best-effort de AMBOS recorders +
+espera acotada, luego kill igual). El streak se consume al disparar (no queda pegajoso) y `status`
+surfacea `last_forced_recycle_at`.
 
 ### C — CRÍTICO · Un reinicio abortado deja los recorders caídos → hueco de grabación (~3–4 min)
 Al disparar el reinicio, `confirm_stop` **detiene los recorders antes** de confirmar que el reinicio
@@ -75,28 +93,52 @@ podrá completarse. Cuando aborta (07:00 UTC), los recorders quedan STOPPED y el
 relanza ~3–4 min después. El mecanismo anti-pérdida terminó **abriendo un hueco**.
 **Solución sugerida:** no detener recorders hasta confirmar que el reinicio procede; si se aborta,
 re-arrancarlos de inmediato en el mismo handler sin esperar los 2 ciclos del watchdog.
+**Estado:** CORREGIDO (`65104849`). Al abortar el restart destructivo, si el backend sigue vivo,
+`_restart_backend` re-asegura AMBOS recorders (`_ensure_recorder` + `_ensure_l2_raw_recorder`) en el
+mismo handler, cerrando el hueco sin esperar los 2 ciclos del watchdog.
 
 ### D — CRÍTICO · Bug de esquema: se pierden señales por columna faltante
 `table signal_history has no column named convergence_score` → tras 3 reintentos, `"señal perdida"`
 (observadas `LONG` y `CLOSE_LONG` de `05152026_diagnostic_vwap_tap_fidelity`). Pérdida de datos directa.
 **Solución sugerida:** migración de esquema (`ALTER TABLE signal_history ADD COLUMN convergence_score`)
 o alinear el INSERT con el esquema real.
+**Estado:** CORREGIDO (`028a22e8`).
 
 ### E — ALTO · "Stop que no detiene": el supervisor huérfano resucita el backend
 `supervisor.py stop` mató el backend pero no al loop supervisor (el trust-gate no lo reconoció como
 propio) → el loop huérfano relanzó el backend solo, con estado inconsistente. Riesgo de dos supervisores.
 **Solución sugerida:** el `stop` debe terminar de forma fiable el loop rastreado (PID+heartbeat del
 state file) o exponer `stop --force`; `status` debe reflejar el loop realmente vivo.
+**Estado:** CORREGIDO (esta rama). El loop estampa un heartbeat (`supervisor_heartbeat_at`/`_pid`) cada
+ciclo y alrededor de sus esperas largas de restart. `stop`/`status` usan un contrato de propiedad
+**tri-estado** (`ours`/`foreign`/`unknown`) donde el heartbeat solo avala un kill cuando WMI está mudo
+(`unknown`), nunca cuando identifica un proceso ajeno (evita matar a un inocente bajo reutilización de
+PID). Tier de **disown** (foreign + heartbeat viejo → descarta la referencia sin matar, exit 0) y
+**preserve-on-doubt** (no probable + sin `--force` → preserva + exit 1). Ver invariante I-12 en
+`docs/DEPTH_AND_SUPERVISOR.md`.
 
 ### F — ALTO · Cold-start al borde del timeout de 30 s → reinicio espurio al arranque
 El primer arranque tardó > 30 s (seeding de indicadores) → `"reinicio fallido"` → reintento.
 **Solución sugerida:** subir el timeout de arranque (45–60 s) o hacerlo adaptativo, separado del
 timeout de salud en régimen.
+**Estado:** CORREGIDO (esta rama). **Corrección del registro:** el diagnóstico original asumía que solo
+el cold-start siembra indicadores y que los restarts steady-state NO re-siembran — eso es FALSO. **CADA**
+restart lanza un uvicorn nuevo que re-corre `initialize()` → seeding completo (klines/OI, sin guard de
+"ya-sembrado"), así que TODOS los restarts pagan el seeding, no solo el primer arranque. Por eso se
+subieron AMBOS presupuestos, no solo el de cold-start: `BACKEND_STARTUP_WAIT_S` 45→**90** (cubre el
+seeding en cada restart) y `BACKEND_COLD_START_WAIT_S` **120** (primer arranque paga además el
+page-cache/imports fríos). El split viejo (45/90) dejaba los restarts degraded/RSS/crash — los que
+ocurren justo cuando el host ya está lento — en el presupuesto MÁS corto, reproduciendo F en el path que
+más importa.
 
 ### G — MENOR · Observabilidad: el cliente REST loguea errores de red vacíos
 `backend.binance.rest_client` emite `"Error de red en intento 1/3: . Reintentando"` con el mensaje
 en blanco.
 **Solución sugerida:** incluir `type(exc).__name__` + `repr(exc)` en el log del reintento.
+**Estado:** CORREGIDO (esta rama). El log de reintento de red ahora surfacea `type(exc).__name__` + `str`
+(fallback a `repr` cuando el mensaje está vacío) + `exc.__cause__` cuando existe (httpx suele encadenar
+el `OSError`/error ssl subyacente), y ambos logs de reintento (red y 5xx) incluyen el `path`; el de 5xx
+además incluye el status code — para saber QUÉ endpoint está flapeando.
 
 ---
 
