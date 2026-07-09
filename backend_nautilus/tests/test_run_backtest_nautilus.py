@@ -1390,7 +1390,13 @@ def test_native_mode_long_signal_submits_entry():
 
     submit_calls = []
     with patch.object(strat, "_submit_native_entry") as mock_submit:
-        mock_submit.side_effect = lambda sig, price, ts: submit_calls.append((sig.type, price, ts))
+        # D1: _submit_native_entry now returns True on an ACCEPTED entry; the
+        # signal/daily/cooldown consumption is gated on that return. Return True
+        # so this exercises the accepted path (the mock append itself returns
+        # None → would be treated as a REFUSED entry and no signal booked).
+        mock_submit.side_effect = lambda sig, price, ts: (
+            submit_calls.append((sig.type, price, ts)) or True
+        )
         strat._evaluate(now_ms)
 
     assert len(submit_calls) == 1, (
@@ -1416,7 +1422,10 @@ def test_native_mode_short_signal_submits_entry():
 
     submit_calls = []
     with patch.object(strat, "_submit_native_entry") as mock_submit:
-        mock_submit.side_effect = lambda sig, price, ts: submit_calls.append((sig.type, price, ts))
+        # D1: return True so the entry counts as ACCEPTED (see LONG test note).
+        mock_submit.side_effect = lambda sig, price, ts: (
+            submit_calls.append((sig.type, price, ts)) or True
+        )
         strat._evaluate(now_ms)
 
     assert len(submit_calls) == 1, (
@@ -1437,7 +1446,9 @@ def test_native_mode_position_gate_blocks_second_entry():
 
     submit_calls = []
     with patch.object(strat, "_submit_native_entry") as mock_submit:
-        mock_submit.side_effect = lambda sig, price, ts: submit_calls.append(1)
+        # D1: return True so the first entry is ACCEPTED and opens the position
+        # gate; the second entry must then be blocked by _current_position.
+        mock_submit.side_effect = lambda sig, price, ts: (submit_calls.append(1) or True)
 
         # First evaluation — should submit one entry
         strat._evaluate(now_ms)
