@@ -172,6 +172,29 @@ class OHLCVActor(BaseAccumulatorActor):
         if bar_close_val > 0:
             self._registry.set("ohlcv_close", bar_close_val)
 
+        # G5 (source symmetry): publish ohlcv_{tf}_high/low/open from the SAME
+        # just-closed Bar event, for the SAME reason as ohlcv_close above — the
+        # per-tick `ohlcv_{tf}_high/low/open` keys published in on_trade_tick
+        # reflect the IN-PROGRESS bar (see the landmine comment there) and, on a
+        # boundary-aligned tick (~2-3% of bars), collapse to the new bar's
+        # single-tick value instead of the just-closed bar's true wick range.
+        # The Nautilus cache lane's BarSnapshotActor already overrides
+        # ohlcv_5m_high/low from bar.high/low as defense-in-depth (see
+        # bar_snapshot_actor.py) — this closes the gap at the SOURCE so the
+        # LIVE registry (read by the strategy's entry/exit condition
+        # evaluation, not just the cache snapshot) also holds bar-true values,
+        # for EVERY timeframe this actor tracks (not just 5m). BarSnapshotActor's
+        # override remains as defense-in-depth for the 5m cache path.
+        bar_high_val = float(bar.high)
+        bar_low_val = float(bar.low)
+        bar_open_val = float(bar.open)
+        if bar_high_val > 0:
+            self._registry.set(f"ohlcv_{tf}_high", bar_high_val)
+        if bar_low_val > 0:
+            self._registry.set(f"ohlcv_{tf}_low", bar_low_val)
+        if bar_open_val > 0:
+            self._registry.set(f"ohlcv_{tf}_open", bar_open_val)
+
         # OHLCVSnapshot carries the full bar dict (open/high/low/close/volume)
         # and is published for downstream consumers. It still uses on_period_close
         # because the Nautilus Bar object does not carry all six OHLCV fields in
