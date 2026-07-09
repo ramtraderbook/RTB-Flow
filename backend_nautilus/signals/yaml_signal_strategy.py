@@ -101,6 +101,10 @@ _5M_AGG = BarAggregation.MINUTE
 
 INSTRUMENT_ID_STR = "BTCUSDT-PERP.BINANCE"
 
+# A2 diagnostic: 5m bar size in ms, used ONLY to bucket a just-closed position
+# and a subsequent same-bar re-entry for the _same_bar_reentries counter.
+_REENTRY_DIAG_BAR_MS = 300_000
+
 # Número máximo de re-intentos de cierre tras rechazo/denegación de orden de salida.
 # Tras agotar este límite se emite CRITICAL y el flag se mantiene activo (la posición
 # sigue abierta) para que un supervisor/operador pueda actuar manualmente.
@@ -245,6 +249,30 @@ class YAMLSignalStrategy(Strategy):
         # metrics["same_bar_sl_tp"] so the bias is measured before and after the fix.
         self._exit_check_bars: int = 0
         self._same_bar_sl_tp_bars: int = 0
+        # A2 (diagnostic, backtest-only): count entries that open in the SAME 5m
+        # bar as a just-closed position. In backtest the inline synchronous close
+        # (_process_exit_inline) clears the re-entry gate within the bar so a new
+        # entry can fire immediately; in live the gate stays shut until the async
+        # on_position_closed. This does NOT change behavior — it only makes the
+        # by-design backtest↔live divergence MEASURABLE (surfaced in native
+        # metrics as "same_bar_reentries"). _last_inline_full_close_ms records the
+        # sim-time (never wall-clock) of the last inline full close.
+        self._same_bar_reentries: int = 0
+        self._last_inline_full_close_ms: Optional[float] = None
+        # FIX D1/JD-005: refund snapshot for a native entry whose counters were
+        # already consumed but whose order is later REJECTED/DENIED asynchronously
+        # (backtest refuses sync in _submit_native_entry; live can refuse async via
+        # on_order_rejected). Holds enough to undo the D1 consumption (daily slot,
+        # cooldown restore, orphan-signal pop) so the accepted-entry count agrees
+        # backtest↔live. Set on consumption, cleared on the entry fill or on
+        # refund (idempotent). None when no entry is pending consumption.
+        self._pending_entry_refund: Optional[dict] = None
+        # C1: running Σ(price·qty) notional accumulator for the CURRENT native
+        # entry, so a multi-slice MARKET entry records the true VWAP entry_price
+        # (mirrors Nautilus Position.avg_px_open) instead of only the first
+        # slice's price. Seeded on the first entry-fill slice, folded on each
+        # subsequent slice in _aggregate_native_entry_fill.
+        self._native_entry_notional_accum: float = 0.0
         # Option A (native bracket exits, opt-in). When True AND native mode
         # (_sim is None), SL/TP are submitted as native reduce-only orders on
         # entry-fill and the bar-close price-poll is skipped — the SimulatedExchange
@@ -997,15 +1025,23 @@ class YAMLSignalStrategy(Strategy):
                         )
                     continue
                 sig = self._create_signal(strategy, evaluation, price, now_ms)
-                self.signals.append(sig)
-                self._last_signal_time[name] = now_ms
-                self._daily_count[name] = self._daily_count.get(name, 0) + 1
                 logger.debug(
                     "[%s] signal=%s price=%.2f ts=%d",
                     name, evaluation.signal, price, now_ms,
                 )
                 # FR-POS-3 (entry): open position + feed simulator (compat) or
                 # submit native Nautilus order (nautilus_trade_fill).
+                #
+                # D1 (fidelity): an entry consumes a daily slot + starts the
+                # cooldown, and is recorded in self.signals, ONLY once it is
+                # actually ACCEPTED (position opened / native order submitted). A
+                # REFUSED entry (gate block, qty<=0, the min_notional reject, or a
+                # submit failure) must NOT burn a daily slot or start the cooldown
+                # — otherwise, when refusals differ backtest vs live, the count of
+                # subsequent ALLOWED entries diverges. Same rule in both lanes.
+                # This also fixes the orphan-signal (a refused entry no longer
+                # leaves a phantom row in self.signals).
+                entry_accepted = True  # non-position signals keep prior behavior
                 if sig.type in (SignalType.LONG, SignalType.SHORT):
                     # FIX 4b (readability): build the OpenPosition ONCE, above the
                     # native/compat branch, so the exit_config load and the
@@ -1025,11 +1061,13 @@ class YAMLSignalStrategy(Strategy):
                         opened = self._sim.on_signal(sig, price, now_ms)
                         if opened is None:
                             # A1: the compat simulator REFUSED the entry (capital or
-                            # notional <= 0 after a wipe-to-0). Release the position
-                            # lock so the strategy does not hold a phantom position the
-                            # simulator has no trade for — mirrors the native lane,
-                            # which clears _current_position on a non-positive qty.
+                            # notional <= 0 after a wipe-to-0, or the B1 min_notional
+                            # reject). Release the position lock so the strategy does
+                            # not hold a phantom position the simulator has no trade
+                            # for — mirrors the native lane, which clears
+                            # _current_position on a non-positive qty.
                             self._current_position = None
+                            entry_accepted = False
                     else:
                         # nautilus_trade_fill: native Nautilus order submission.
                         # FIX A1: mark the position-id guard TENTATIVE so that any
@@ -1043,6 +1081,58 @@ class YAMLSignalStrategy(Strategy):
                                 "[%s] native entry submitted signal=%s price=%.2f ts=%d",
                                 name, evaluation.signal, price, now_ms,
                             )
+                        else:
+                            # Refused (gate block, qty<=0, min_notional, submit
+                            # failure); _submit_native_entry already released the
+                            # locks. Do not consume counters (D1).
+                            entry_accepted = False
+                if entry_accepted:
+                    # FIX D1/JD-005: for a native ENTRY (a pending native order that
+                    # may still be rejected async), stash a refund snapshot BEFORE
+                    # mutating the counters so an async on_order_rejected can undo
+                    # this exact consumption (daily slot, cooldown restore, orphan
+                    # signal pop). Only native LONG/SHORT entries have an in-flight
+                    # order; compat/non-position signals refuse synchronously and
+                    # never reach on_order_rejected, so no snapshot is needed there.
+                    if (
+                        sig.type in (SignalType.LONG, SignalType.SHORT)
+                        and self._sim is None
+                    ):
+                        self._pending_entry_refund = {
+                            "name": name,
+                            "prev_last_signal_time": self._last_signal_time.get(name),
+                            "signal": sig,
+                        }
+                    else:
+                        self._pending_entry_refund = None
+                    self.signals.append(sig)
+                    self._last_signal_time[name] = now_ms
+                    self._daily_count[name] = self._daily_count.get(name, 0) + 1
+                    # A2 (diagnostic, backtest-only): count an entry that opens in
+                    # the SAME 5m bar as a just-closed position. Behavior is
+                    # UNCHANGED — this only measures the by-design backtest↔live
+                    # divergence (inline sync close reopens the gate within the
+                    # bar; live waits for async on_position_closed).
+                    # getattr defaults keep this safe for strategies built via
+                    # __new__ (test harnesses that bypass __init__).
+                    #
+                    # JD-008: only a genuine LONG/SHORT ENTRY re-opens the gate, so
+                    # only such a signal can be a "same-bar re-entry". Gate the
+                    # increment AND the stamp consumption to entries — an accepted
+                    # CLOSE_LONG/CLOSE_SHORT (or any non-entry) signal in the same
+                    # bar must not miscount the diagnostic nor clear the close-bar
+                    # stamp before the real re-entry arrives.
+                    if sig.type in (SignalType.LONG, SignalType.SHORT):
+                        _last_close_ms = getattr(self, "_last_inline_full_close_ms", None)
+                        _cfg = getattr(self, "_config", None)
+                        if (
+                            not getattr(_cfg, "live_mode", False)
+                            and _last_close_ms is not None
+                            and int(now_ms // _REENTRY_DIAG_BAR_MS)
+                            == int(_last_close_ms // _REENTRY_DIAG_BAR_MS)
+                        ):
+                            self._same_bar_reentries = getattr(self, "_same_bar_reentries", 0) + 1
+                        self._last_inline_full_close_ms = None
 
     def _update_context(self, now_ms: float) -> None:
         """Recalculate ContextState synchronously (FR-SS-2, FR-SC-1)."""
@@ -1258,6 +1348,17 @@ class YAMLSignalStrategy(Strategy):
         unified re-entry gate (``_current_position OR _pending_native_exit``)
         permits same-bar re-entry in backtest mode.  ``_pending_native_exit_reason``
         is preserved — ``on_position_closed`` consumes it for the ledger entry.
+
+        A2 (backtest↔live divergence — DOCUMENTED, not changed): this inline
+        synchronous full close reopens the re-entry gate WITHIN the current 5m
+        bar, so ``_evaluate`` can open a NEW entry in the same bar. In live the
+        gate stays shut until the async ``on_position_closed`` arrives, so live
+        cannot re-enter the same bar. Backtest can therefore produce MORE trades
+        than live over identical data. The magnitude of this gap is made
+        measurable by the ``_same_bar_reentries`` counter (surfaced in native
+        metrics as ``same_bar_reentries``): the caller records the sim-time of
+        this close in ``_last_inline_full_close_ms`` and ``_evaluate`` increments
+        the counter when a subsequent entry opens in the same bar bucket.
         """
         pos = self._current_position
         if pos is None:
@@ -1329,11 +1430,53 @@ class YAMLSignalStrategy(Strategy):
             self._pending_native_entry = None  # discard stale pending metadata (FIX C)
             self._open_native_position_id = None  # B1: TENTATIVE must not survive a refused entry
             return False
-        # ExecutionGate check (WU 4.5): before order creation and submit.
-        # None default → backtest/paper paths unchanged.
+        # Quantize FIRST (round to the instrument's size_increment) so BOTH the
+        # min_notional guard and the ExecutionGate see the ACTUAL submitted qty.
+        # make_qty can round DOWN, so a raw qty that clears min_notional can be
+        # sub-min once quantized — checking the raw value would reintroduce the
+        # exact venue-reject divergence B1 exists to close (JD-002 follow-up).
+        #
+        # P0-3 guard: tiny quantities like 0.0002 round to "0.000" which the
+        # venue rejects. Reject the order cleanly instead of submitting a zero.
+        qty = self._safe_native_quantity(qty_value)
+        if qty is None:
+            logger.warning(
+                "[native][%s] Entry rejected: rounded qty zero (raw=%.6f). "
+                "Releasing position lock.",
+                sig.strategy_name,
+                qty_value,
+            )
+            self._current_position = None
+            self._pending_native_entry = None
+            self._open_native_position_id = None  # B1: TENTATIVE must not survive a refused entry
+            return False
+
+        # B1: min_notional fail-closed, checked on the QUANTIZED qty. Binance
+        # testnet/mainnet REJECTS an order whose notional (qty * price) is below
+        # the instrument's min_notional (10 USDT for BTCUSDT-PERP), but the
+        # backtest/Sandbox SimulatedExchange would fill it — a backtest/paper vs
+        # real divergence. Reject cleanly here (no order submitted, release the
+        # locks, and — via the D1 move — do NOT consume the daily/cooldown
+        # counters). The compat lane (TradeSimulator._open_position) enforces the
+        # identical guard so both lanes agree with the venue.
+        qty_float = float(qty)
+        min_notional = self._entry_min_notional()
+        entry_notional = qty_float * price
+        if min_notional > 0.0 and entry_notional < min_notional:
+            logger.warning(
+                "[native][%s] Entry rejected: notional %.2f USDT < min_notional "
+                "%.2f USDT (qty=%.6f price=%.2f). Releasing position lock.",
+                sig.strategy_name, entry_notional, min_notional, qty_float, price,
+            )
+            self._current_position = None
+            self._pending_native_entry = None
+            self._open_native_position_id = None  # B1: TENTATIVE must not survive a refused entry
+            return False
+        # ExecutionGate check (WU 4.5): before order creation and submit, on the
+        # quantized notional. None default → backtest/paper paths unchanged.
         gate = getattr(self._config, "execution_gate", None)
         if gate is not None:
-            notional = qty_value * price
+            notional = qty_float * price
             if not gate.allow_entry(
                 symbol=INSTRUMENT_ID_STR,
                 notional_usdt=notional,
@@ -1348,25 +1491,6 @@ class YAMLSignalStrategy(Strategy):
                 self._pending_native_entry = None
                 self._open_native_position_id = None  # B1: TENTATIVE must not survive a refused entry
                 return False
-
-        # TestInstrumentProvider.btcusdt_perp_binance() uses size precision=3.
-        # Keep order quantity precision instrument-compatible until we move this
-        # through instrument.make_qty/portfolio-backed sizing in the next slice.
-        #
-        # P0-3 guard: tiny quantities like 0.0002 round to "0.000" which
-        # Nautilus rejects.  Reject the order cleanly instead of crashing.
-        qty = self._safe_native_quantity(qty_value)
-        if qty is None:
-            logger.warning(
-                "[native][%s] Entry rejected: rounded qty zero (raw=%.6f). "
-                "Releasing position lock.",
-                sig.strategy_name,
-                qty_value,
-            )
-            self._current_position = None
-            self._pending_native_entry = None
-            self._open_native_position_id = None  # B1: TENTATIVE must not survive a refused entry
-            return False
 
         # FIX R2: record the intended (quantized) entry quantity so that
         # _submit_protective_orders can size SL/TP to the FULL intended position
@@ -1397,6 +1521,43 @@ class YAMLSignalStrategy(Strategy):
             self._rollback_tentative_native_entry()
             return False
         return True
+
+    def _refund_tentative_entry_counters(self) -> None:
+        """Undo the D1 entry consumption after an async ENTRY-order rejection.
+
+        FIX D1/JD-005. When a native entry order is rejected/denied ASYNC (live),
+        ``_submit_native_entry`` had already returned True and ``_evaluate``
+        consumed the daily slot, started the cooldown, and appended the signal.
+        The backtest lane refuses SYNC (before consumption), so without this the
+        accepted-entry counters diverge backtest↔live. Refund is driven off the
+        snapshot stashed at consumption time and is idempotent (a missing/cleared
+        snapshot is a no-op).
+
+        Only ever undoes an ENTRY consumption: the caller gates on
+        ``_pending_native_entry is not None`` (an entry, not an exit), and the
+        snapshot is discarded on the entry fill so a later exit rejection cannot
+        refund an accepted entry.
+        """
+        refund = self._pending_entry_refund
+        if refund is None:
+            return
+        self._pending_entry_refund = None  # idempotent: consume the snapshot first
+        name = refund.get("name")
+        if name is not None:
+            # Decrement the daily slot (never below zero).
+            self._daily_count[name] = max(0, self._daily_count.get(name, 0) - 1)
+            # Restore the cooldown clock to its pre-entry value (delete if there
+            # was none) so this refused entry did not start a cooldown.
+            prev = refund.get("prev_last_signal_time")
+            if prev is None:
+                self._last_signal_time.pop(name, None)
+            else:
+                self._last_signal_time[name] = prev
+        # Pop the orphan signal row if it is still the last one appended (identity
+        # match — do not touch a newer row).
+        sig = refund.get("signal")
+        if sig is not None and self.signals and self.signals[-1] is sig:
+            self.signals.pop()
 
     def _rollback_tentative_native_entry(self) -> None:
         """Clear tentative native entry state after submit failure/rejection."""
@@ -1817,6 +1978,12 @@ class YAMLSignalStrategy(Strategy):
             # set until on_position_closed confirms.
             if not self._config.live_mode:
                 self._process_exit_inline(exit_signal)
+                # A2 diagnostic: record the sim-time of this inline full close
+                # (never wall-clock — fidelity rule) so _evaluate can detect a
+                # same-bar re-entry. Only set on a genuine full close (this branch
+                # is close_pct >= 100), which is exactly when the re-entry gate
+                # reopens synchronously in backtest.
+                self._last_inline_full_close_ms = now_ms
             return True
 
         from nautilus_trader.model.enums import OrderSide
@@ -2031,12 +2198,26 @@ class YAMLSignalStrategy(Strategy):
                 "status": "OPEN",
                 "source": "nautilus_order_filled",
             }
+            # C1: seed the VWAP notional accumulator Σ(price·qty) from the FIRST
+            # entry-fill slice. Additional slices fold into it in
+            # _aggregate_native_entry_fill, which recomputes
+            # entry_price = accum / total_qty so the recorded entry_price is the
+            # true volume-weighted average open (mirrors Nautilus
+            # Position.avg_px_open), not just this first slice's price.
+            self._native_entry_notional_accum = (
+                self._native_float(fill.get("price"))
+                * self._native_float(fill.get("quantity"))
+            )
             self._native_ledger.record_trade(self._native_open_trade)
             # FIX R2: read intended_quantity BEFORE nulling _pending_native_entry so
             # _submit_protective_orders can size brackets to the full intended position
             # rather than the (potentially partial) first fill slice.
             _intended_qty = (self._pending_native_entry or {}).get("intended_quantity")
             self._pending_native_entry = None
+            # FIX D1/JD-005: the entry FILLED — the D1 consumption is final, so
+            # discard the refund snapshot (a later exit rejection must never undo
+            # an accepted entry's counters).
+            self._pending_entry_refund = None
             # Option A (Phase 3.3): protect the just-opened position with native
             # reduce-only SL + TP1(partial) + TP2(remainder) orders (filled intrabar
             # in tick order by the SimulatedExchange).
@@ -2895,6 +3076,13 @@ class YAMLSignalStrategy(Strategy):
                     rejection_type,
                     reason,
                 )
+                # FIX D1/JD-005: this is an ENTRY-order rejection (a pending native
+                # entry, NOT an exit). Its D1 counters were already consumed in
+                # _evaluate, so refund them here — otherwise a live async reject
+                # burns a daily slot + cooldown + leaves an orphan self.signals row
+                # that the backtest (sync refuse) never books → backtest↔live
+                # divergence. Refund BEFORE clearing _pending_native_entry.
+                self._refund_tentative_entry_counters()
                 self._rollback_tentative_native_entry()
                 return
             # FIX D: bracket protective-order rejections arrive here because
@@ -3068,6 +3256,22 @@ class YAMLSignalStrategy(Strategy):
         self._native_open_trade["entry_fee"] = self._sum_native_values(
             self._native_open_trade.get("entry_fee"), fill.get("commission")
         )
+        # C1: VWAP the entry_price across ALL entry-fill slices. Fold this slice's
+        # notional (price·qty) into the running accumulator and divide by the
+        # updated total quantity, so entry_price is the true volume-weighted
+        # average open (mirrors Nautilus Position.avg_px_open). Without this a
+        # multi-slice MARKET entry keeps only the FIRST slice's price, corrupting
+        # entry_price, the entry_fill_delta slippage metric and the exported
+        # notional (executed PnL is safe — it rolls off Position.realized_pnl).
+        self._native_entry_notional_accum += (
+            self._native_float(fill.get("price"))
+            * self._native_float(fill.get("quantity"))
+        )
+        total_qty = self._native_float(self._native_open_trade.get("entry_quantity"))
+        if total_qty > 0.0:
+            self._native_open_trade["entry_price"] = (
+                self._native_entry_notional_accum / total_qty
+            )
 
     # CONTRACT: NautilusTrader Position.realized_pnl is NET of commissions
     # ("including commissions", NT 1.227).  pnl_net = realized_pnl.
@@ -3218,14 +3422,50 @@ class YAMLSignalStrategy(Strategy):
                 return value
         return None
 
-    @staticmethod
-    def _safe_native_quantity(qty_value: float) -> Optional[Any]:
-        """Round quantity to instrument precision (3 dp) and guard against zero.
+    def _resolve_instrument(self) -> Optional[Any]:
+        """Return the cached Nautilus instrument, or None if no live cache yet.
 
-        Tiny quantities like 0.0002 round to ``"0.000"``, producing a zero
-        ``Quantity`` that Nautilus rejects.  This helper returns ``None``
-        when the rounded value is non-positive so callers can reject the order
-        cleanly instead of submitting an invalid zero-quantity order.
+        Reads are defensive: an unregistered strategy (unit test / pre-start)
+        has no kernel-backed cache, so callers fall back to the legacy
+        fixed-precision / canonical-min-notional paths. Inside a running
+        BacktestEngine/TradingNode the real cached instrument is always present.
+        """
+        inst_id = getattr(self, "_instrument_id", None)
+        if inst_id is None:
+            return None
+        try:
+            return self.cache.instrument(inst_id)
+        except Exception:
+            return None
+
+    def _entry_min_notional(self) -> float:
+        """Instrument min_notional (USDT) for the entry guard — fail-closed.
+
+        Uses the cached instrument when available, else the canonical
+        instrument's value, so the min_notional guard is never silently
+        disabled (see catalog_helpers.min_notional_usdt / B1)."""
+        from backend_nautilus.data.catalog_helpers import min_notional_usdt
+        return min_notional_usdt(self._resolve_instrument())
+
+    def _safe_native_quantity(self, qty_value: float) -> Optional[Any]:
+        """Quantize an order quantity to the instrument and guard against zero.
+
+        B2: quantize via ``instrument.make_qty`` so the venue's
+        ``size_precision`` / ``size_increment`` (and, where applicable,
+        min/max quantity) are honored — the same rounding live/paper apply —
+        instead of a hardcoded 3dp literal that only matched BTCUSDT-PERP by
+        coincidence. When the instrument is not in the cache yet (unit tests /
+        pre-start) fall back to the legacy fixed 3dp rounding, which is
+        bit-identical to ``make_qty`` for a 3dp instrument.
+
+        In both paths a quantity that rounds to zero (e.g. 0.0002 -> "0.000")
+        yields ``None`` so the caller rejects the order cleanly and releases
+        the re-entry gate, never submitting an invalid zero-quantity order.
+        Note make_qty typically RAISES (ValueError) on a round-to-zero rather
+        than returning a zero ``Quantity`` — that path is caught below and the
+        legacy 3dp fallback produces the ``None`` reject; the explicit
+        ``float(qty) <= 0.0`` guard is a defensive belt for any version that
+        returns a zero quantity instead of raising. Either way: clean reject.
 
         Returns:
             ``Quantity`` if the rounded value is positive, ``None`` otherwise.
@@ -3233,6 +3473,20 @@ class YAMLSignalStrategy(Strategy):
         from nautilus_trader.model.objects import Quantity
         if qty_value <= 0.0:
             return None
+        instrument = self._resolve_instrument()
+        if instrument is not None:
+            try:
+                qty = instrument.make_qty(qty_value)
+            except Exception:
+                qty = None  # make_qty unavailable/failed → legacy fallback below
+            else:
+                # make_qty returned a Quantity (did not raise). Defensively reject
+                # a non-positive result too (must not wedge the re-entry gate); a
+                # genuine round-to-zero normally RAISES above → legacy fallback.
+                if float(qty) <= 0.0:
+                    return None
+                return qty
+        # Fallback (no cached instrument, or make_qty unavailable): legacy 3dp.
         rounded_str = f"{qty_value:.3f}"
         try:
             rounded_float = float(rounded_str)

@@ -1021,6 +1021,13 @@ def _annotate_native_execution_metrics(
         "exit_check_bars": exit_bars,
         "ambiguous_pct": (same_bar / exit_bars * 100.0) if exit_bars else 0.0,
     }
+    # A2 fidelity diagnostic: how many entries opened in the SAME 5m bar as a
+    # just-closed position. In backtest the inline synchronous close reopens the
+    # re-entry gate within the bar; in live the gate waits for the async
+    # on_position_closed — so a positive count is exactly the backtest↔live
+    # trade-count divergence (backtest can produce MORE trades than live).
+    # Behavior is unchanged; this only measures the gap.
+    metrics["same_bar_reentries"] = int(getattr(strategy, "_same_bar_reentries", 0) or 0)
     ledger = getattr(strategy, "_native_ledger", None) if strategy is not None else None
     metrics["native_fills_count"] = len(getattr(ledger, "order_events", [])) if ledger else 0
     metrics["commission_events_total"] = len(getattr(ledger, "commission_events", [])) if ledger else 0
@@ -1857,6 +1864,17 @@ def main() -> None:
         base_currency=USDT,
         starting_balances=[Money(args.capital, USDT)],
         default_leverage=Decimal(str(args.leverage)),
+        # FIDELITY (backtest ↔ paper): match the paper Sandbox venue exactly.
+        # The paper SandboxExecutionClientConfig sets bar_execution=False,
+        # trade_execution=True (scripts/run_live_nautilus.py) so MARKET entries
+        # fill against real TRADE ticks. Without these, the backtest replay venue
+        # inherits Nautilus's default (bar_execution=True) and can fill a MARKET
+        # entry against the just-closed BAR (≈ the signal price) — an optimistic
+        # look-ahead divergence vs paper/real. The backtest feeds TradeTicks to
+        # the exchange (engine.add_data(ticks)), so trade-based matching is
+        # available. See the FIDELITY rule in CLAUDE.md.
+        bar_execution=False,
+        trade_execution=True,
     )
     if latency_nanos is not None:
         from nautilus_trader.backtest.models import LatencyModel

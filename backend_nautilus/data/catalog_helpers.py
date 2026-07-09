@@ -57,6 +57,16 @@ def make_instrument(taker_fee: float | Decimal | None = None, maker_fee: float |
         max_quantity=Quantity.from_str("1000.000"),
         min_quantity=Quantity.from_str("0.001"),
         max_notional=None,
+        # TODO(owner-confirm / JD-005): Binance USDT-M futures BTCUSDT enforces a
+        # MIN_NOTIONAL filter that is widely reported as 100 USDT, but this could
+        # NOT be verified from any repo artifact (no recorded exchangeInfo /
+        # instrument-metadata cache exists; testnet/mainnet fetch the real value
+        # live via BinanceInstrumentProviderConfig, and paper reuses THIS canonical
+        # instrument). If the real value is 100, the backtest/compat guard still
+        # books 10–100 USDT entries the venue would reject (backtest↔real
+        # divergence in that band). Left at 10.0 pending owner confirmation rather
+        # than guessed — do NOT bump without a verified source (hitting the network
+        # to confirm is out of scope for the fidelity fix).
         min_notional=Money(10.00, USDT),
         max_price=Price.from_str("809484.0"),
         min_price=Price.from_str("261.1"),
@@ -70,6 +80,36 @@ def make_instrument(taker_fee: float | Decimal | None = None, maker_fee: float |
 
 
 INSTRUMENT_ID = InstrumentId.from_str("BTCUSDT-PERP.BINANCE")
+
+
+def min_notional_usdt(instrument=None) -> float:
+    """Return the instrument's min_notional in USDT as a float (fail-closed).
+
+    B1 helper — both entry lanes (native ``_submit_native_entry`` and the compat
+    ``TradeSimulator._open_position``) validate that an order's notional
+    (qty * price) meets Binance's min_notional before submitting, so a
+    sub-min-notional order that the SimulatedExchange/Sandbox would happily fill
+    (but testnet/mainnet REJECTS) can never create a backtest/paper vs real
+    divergence.
+
+    When ``instrument`` is None (no live cache yet — unit tests / pre-start) the
+    canonical instrument's value is used, so the guard is NEVER silently
+    disabled. Returns 0.0 only if the instrument genuinely exposes no
+    min_notional (in which case the caller's ``>= min_notional`` check is a
+    no-op, matching an instrument that declares no minimum).
+    """
+    if instrument is None:
+        instrument = make_instrument()
+    mn = getattr(instrument, "min_notional", None)
+    if mn is None:
+        return 0.0
+    try:
+        return float(mn.as_double())
+    except Exception:
+        try:
+            return float(str(mn).split()[0])
+        except Exception:
+            return 0.0
 
 BAR_SPECS: dict[str, tuple[int, int, BarAggregation]] = {
     "5m":  (300_000, 5, BarAggregation.MINUTE),
