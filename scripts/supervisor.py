@@ -2471,10 +2471,19 @@ def cmd_status() -> None:
             l2_config = l2_data.get("config", {})
             print(f" L2RawRecorder: 🟢 GRABANDO — {l2_dur_str} continuas")
             print(f"              Diffs sesión: {_fmt_n(session_diffs)} · Checkpoints: {_fmt_n(session_ckpts)}")
-            print(
-                f"              Retention: {l2_config.get('retention_days', '—')}d · "
-                f"Checkpoint interval: {l2_config.get('checkpoint_interval_s', '—')}s"
-            )
+            # Purga automática = por PESO (size-cap). retention_days quedó vestigial
+            # (solo el cutoff manual de /clean por fecha), así que lo mostramos como tal.
+            l2_max_gb = l2_config.get("max_gb")
+            l2_disk_gb = l2_data.get("disk_total_gb")
+            if l2_max_gb:
+                disk_str = f"{l2_disk_gb:.1f}" if l2_disk_gb is not None else "midiendo…"
+                cap_str = f"Size-cap (peso): {disk_str}/{l2_max_gb:.0f} GB en disco"
+            elif l2_max_gb == 0:
+                cap_str = "Size-cap (peso): DESACTIVADO (max_gb=0)"
+            else:
+                cap_str = "Size-cap (peso): n/d — backend con código viejo (falta pull + restart)"
+            print(f"              {cap_str} · Checkpoint: {l2_config.get('checkpoint_interval_s', '—')}s")
+            print(f"              (retention_days={l2_config.get('retention_days', '—')} = solo cutoff manual del /clean por fecha)")
         else:
             print(" L2RawRecorder: 🔴 DETENIDO")
             # D4: surfacear writer_lock ocupado mientras NO corre — señal de
