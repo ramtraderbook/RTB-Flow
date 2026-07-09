@@ -57,17 +57,22 @@ def make_instrument(taker_fee: float | Decimal | None = None, maker_fee: float |
         max_quantity=Quantity.from_str("1000.000"),
         min_quantity=Quantity.from_str("0.001"),
         max_notional=None,
-        # TODO(owner-confirm / JD-005): Binance USDT-M futures BTCUSDT enforces a
-        # MIN_NOTIONAL filter that is widely reported as 100 USDT, but this could
-        # NOT be verified from any repo artifact (no recorded exchangeInfo /
-        # instrument-metadata cache exists; testnet/mainnet fetch the real value
-        # live via BinanceInstrumentProviderConfig, and paper reuses THIS canonical
-        # instrument). If the real value is 100, the backtest/compat guard still
-        # books 10–100 USDT entries the venue would reject (backtest↔real
-        # divergence in that band). Left at 10.0 pending owner confirmation rather
-        # than guessed — do NOT bump without a verified source (hitting the network
-        # to confirm is out of scope for the fidelity fix).
-        min_notional=Money(10.00, USDT),
+        # Owner-confirmed (2026-07): 100 USDT is the conservative Binance USDT-M
+        # BTCUSDT MIN_NOTIONAL for the backtest canonical instrument (live/testnet
+        # fetch the real value via BinanceInstrumentProviderConfig; paper reuses
+        # THIS instrument). 100 is never OPTIMISTIC vs reality, so the backtest can
+        # no longer book sub-notional entries the venue would reject.
+        #
+        # FOLLOW-UP (audit/entry-execution-fidelity): a fixed USD floor is only an
+        # approximation — the TRUE, price-independent constraint is the minimum
+        # QUANTITY (min_quantity = 0.001 BTC, the LOT_SIZE filter), which we already
+        # enforce via _safe_native_quantity/make_qty + the round-to-zero reject. As
+        # BTC rises the min order's USD notional scales with it (e.g. BTC > 100k →
+        # 0.001 BTC already > 100 USD), so this static 100 becomes redundant/stale.
+        # Deferred: drive the guard off min_quantity (0.001 BTC) rather than a fixed
+        # USD number, so it stays correct at any price. Not blocking — min_quantity
+        # is already enforced; this only tightens the secondary notional floor.
+        min_notional=Money(100.00, USDT),
         max_price=Price.from_str("809484.0"),
         min_price=Price.from_str("261.1"),
         margin_init=Decimal("0.0500"),
@@ -80,6 +85,12 @@ def make_instrument(taker_fee: float | Decimal | None = None, maker_fee: float |
 
 
 INSTRUMENT_ID = InstrumentId.from_str("BTCUSDT-PERP.BINANCE")
+
+
+# Canonical Binance USDT-M BTCUSDT MIN_NOTIONAL floor (USDT), owner-confirmed
+# (2026-07): ~100. The Nautilus test instrument declares a 10 USDT placeholder,
+# so `min_notional_usdt` floors at this value for the backtest/compat guard.
+CANONICAL_BTCUSDT_MIN_NOTIONAL_USDT: float = 100.0
 
 
 def min_notional_usdt(instrument=None) -> float:
@@ -101,15 +112,23 @@ def min_notional_usdt(instrument=None) -> float:
     if instrument is None:
         instrument = make_instrument()
     mn = getattr(instrument, "min_notional", None)
-    if mn is None:
-        return 0.0
-    try:
-        return float(mn.as_double())
-    except Exception:
+    declared = 0.0
+    if mn is not None:
         try:
-            return float(str(mn).split()[0])
+            declared = float(mn.as_double())
         except Exception:
-            return 0.0
+            try:
+                declared = float(str(mn).split()[0])
+            except Exception:
+                declared = 0.0
+    # BTCUSDT-PERP floor: Nautilus' TestInstrumentProvider.btcusdt_perp_binance()
+    # (the canonical backtest instrument) declares a placeholder min_notional of
+    # 10 USDT, but Binance USDT-M BTCUSDT enforces ~100 USDT (owner-confirmed).
+    # Floor the guard at the canonical value so the backtest can't book sub-notional
+    # entries the venue rejects. A genuinely-live instrument whose real min_notional
+    # is >= the floor passes through unchanged. FOLLOW-UP (multi-symbol): drive off
+    # min_quantity (0.001 BTC), which is price-independent, instead of this USD floor.
+    return max(declared, CANONICAL_BTCUSDT_MIN_NOTIONAL_USDT)
 
 BAR_SPECS: dict[str, tuple[int, int, BarAggregation]] = {
     "5m":  (300_000, 5, BarAggregation.MINUTE),

@@ -109,9 +109,10 @@ def test_a1_backtest_venue_matches_paper_sandbox_fill_config() -> None:
 # ── B1 — min_notional fail-closed, both lanes ────────────────────────────────
 
 def test_b1_min_notional_helper_reads_canonical_instrument() -> None:
-    # Canonical BTCUSDT-PERP declares min_notional = 10 USDT.
-    assert min_notional_usdt() == 10.0
-    assert min_notional_usdt(make_instrument()) == 10.0
+    # The Nautilus test instrument declares a 10 USDT placeholder, but the guard
+    # floors at the owner-confirmed canonical Binance BTCUSDT value (100 USDT).
+    assert min_notional_usdt() == 100.0
+    assert min_notional_usdt(make_instrument()) == 100.0
 
 
 def test_b1_native_entry_below_min_notional_rejected() -> None:
@@ -195,22 +196,22 @@ def test_b1_compat_entry_below_min_notional_rejected() -> None:
 
 
 def test_b1_compat_entry_positive_notional_survives_nonpositive_guard() -> None:
-    """Belt-and-suspenders: a 5 USDT notional is POSITIVE, so the compat
-    capital/notional-non-positive guard is NOT what rejects the entry above —
-    only min_notional can. Proven by opening a >=10 USDT entry from the SAME
+    """Belt-and-suspenders: a small notional is POSITIVE, so the compat
+    capital/notional-non-positive guard is NOT what rejects a sub-min entry —
+    only min_notional can. Proven by opening a >=100 USDT entry from the SAME
     capital (positive notional path succeeds when notional clears min_notional)."""
     cfg = BacktestConfig(strategy_file="", initial_capital=1_000.0, leverage=1)
     sim = TradeSimulator(cfg)
-    sig = SimpleNamespace(type="LONG", strategy_name="s", position_size_pct=5.0, convergence_score=0, market_mode="")
+    sig = SimpleNamespace(type="LONG", strategy_name="s", position_size_pct=15.0, convergence_score=0, market_mode="")
     trade = sim.on_signal(sig, current_price=100_000.0, timestamp=1_000)
-    assert trade is not None  # 50 USDT notional >= 10 → opens (guard not tripped)
+    assert trade is not None  # 150 USDT notional >= 100 → opens (guard not tripped)
 
 
 def test_b1_compat_entry_at_or_above_min_notional_opens() -> None:
     cfg = BacktestConfig(strategy_file="", initial_capital=1_000.0, leverage=1)
     sim = TradeSimulator(cfg)
-    # position_size_pct 5% → capital_used 50, notional 50 USDT >= 10.
-    sig = SimpleNamespace(type="LONG", strategy_name="s", position_size_pct=5.0, convergence_score=0, market_mode="")
+    # position_size_pct 15% → capital_used 150, notional 150 USDT >= 100.
+    sig = SimpleNamespace(type="LONG", strategy_name="s", position_size_pct=15.0, convergence_score=0, market_mode="")
     trade = sim.on_signal(sig, current_price=100_000.0, timestamp=1_000)
     assert trade is not None
     assert sim.position_open is True
