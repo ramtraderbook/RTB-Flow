@@ -17,10 +17,34 @@ Usage::
         context=context,
         data_dir=Path("/data"),
     )
+
+G4 — structural blind spot of snapshot-vs-snapshot spot_check (2026-07-09):
+
+``spot_check_day_against_fresh`` / ``_compare_snapshots_or_raise`` compare
+the CACHED snapshot's registry values against a FRESH replay's registry
+values, both captured by the SAME ``BarSnapshotActor.on_bar`` code path. This
+makes the check structurally BLIND to any bug that lives entirely OUTSIDE
+that shared capture path — most notably bugs in the per-strategy evaluator
+lane (``nautilus_cache_evaluator._feed_snapshot`` / ``_build_strategy_context``)
+that only run when a screening strategy actually consumes the cached
+snapshot, never during the snapshot-vs-snapshot comparison itself. G1 (stale
+None carryover across snapshots in the per-strategy registry) is the
+canonical example: both snapshots being compared here can be bit-identical
+and "pass" while a strategy fed through the buggy evaluator still fires a
+false-positive signal the fresh replay never produces.
+
+The guard for THAT class of bug is ``compare_entry_times()`` (G2, below) — a
+signal-level parity check that drives real strategies through both the
+cache-eval path and a fresh compat replay and diffs the actual entry
+timestamps produced, not snapshot dict values. Use spot_check for cheap,
+frequent structural/value sanity (drift in raw indicator values across
+builds) and ``compare_entry_times`` for anything that touches strategy
+evaluation logic (TriggerEvaluator, ContextEvaluator, exit conditions).
 """
 from __future__ import annotations
 
 import logging
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -112,29 +136,41 @@ def _compare_snapshots_or_raise(
                 day=day,
             )
 
-        # Intra-snapshot OHLCV coherence — frozen/stale entry-price guard.
+        # Intra-snapshot OHLCV coherence — cheap sanity check, NOT an
+        # independent-truth guard (G3 correction, 2026-07-09).
         #
-        # The snapshot-vs-snapshot comparison above is structurally BLIND to bugs
-        # that corrupt both the cached and the fresh-replay snapshot the same way
-        # (e.g. the frozen-ohlcv_close bug, fixed 2026-06-21): both come from the
-        # same BarSnapshotActor path, so they match bit-for-bit while both wrong.
-        # This WITHIN-snapshot check compares the snapshot against an independent
-        # truth instead: `ohlcv_5m_close` is the live per-tick close the cache
-        # evaluator actually books trades at (nautilus_cache_evaluator._feed_snapshot),
-        # and for a correct 5m bar it MUST lie within [ohlcv_5m_low, ohlcv_5m_high].
-        # A frozen/stale close drifts outside the bar range and fails here. Being a
-        # within-snapshot invariant, it does NOT false-positive on the legitimate
-        # bar-vs-tick gap between cache (screening) and fresh replay.
+        # CORRECTED CLAIM: this check used to be described as comparing against
+        # "an independent truth" (`ohlcv_5m_close`). That is no longer accurate.
+        # Since the ohlcv_close/high/low/open bar-event source fixes (2026-06-21
+        # and G5, 2026-07-09), BarSnapshotActor.on_bar OVERRIDES
+        # ohlcv_5m_low/high/close on every captured snapshot directly from the
+        # SAME `bar.low/high/close` object (see bar_snapshot_actor.py). The
+        # range check `ohlcv_5m_close ∈ [ohlcv_5m_low, ohlcv_5m_high]` therefore
+        # now holds BY CONSTRUCTION for every snapshot produced after that
+        # override — it is not an independent cross-check, it is checking that
+        # BarSnapshotActor did what it always does. It is VACUOUS against any
+        # bug that happens upstream of the override (e.g. G1's stale-None
+        # carryover, or an evaluator-lane bug in
+        # nautilus_cache_evaluator._feed_snapshot) — those bugs live entirely
+        # OUTSIDE the snapshot-capture path this check inspects.
         #
-        # NOTE: the bare `ohlcv_close` is deliberately NOT range-checked here.
-        # After the bar-event fix (2026-06-21) ohlcv_close is written in
-        # OHLCVActor.on_bar from bar.close (the just-closed bar N's price).
-        # BarSnapshotActor fires after OHLCVActor in the same on_bar cycle, so
-        # snapshots built after the fix carry the correct ohlcv_close. However,
-        # ohlcv_5m_close is the per-tick key and is always available even during
-        # warmup; the coherence range-check below uses it as the more robust
-        # invariant. Checking ohlcv_close separately would add noise without
-        # catching bugs that ohlcv_5m_close already catches.
+        # The snapshot-vs-snapshot comparison above is ALSO structurally BLIND
+        # to bugs that corrupt both the cached and the fresh-replay snapshot the
+        # same way (both come from the same BarSnapshotActor path, so they match
+        # bit-for-bit while both wrong — see docstring / G4 note at module top).
+        #
+        # THE REAL GUARD for evaluator-lane/parity bugs (like G1) is
+        # `compare_entry_times()` (G2, this module) — a signal-level parity
+        # check that drives the cache-eval path AND a fresh replay through the
+        # SAME strategy evaluation code and compares actual entry timestamps,
+        # not snapshot values. This range check is kept only as a cheap,
+        # near-zero-cost sanity net (catches gross corruption, e.g. a
+        # completely wrong bar being captured) — it is NOT a substitute for G2.
+        #
+        # Kept the ohlcv_5m_close range check (not ohlcv_close): ohlcv_5m_close
+        # is the per-tick key, always available even during warmup, whereas
+        # ohlcv_close is bar-event-only. Checking both would add noise without
+        # catching anything ohlcv_5m_close doesn't already catch.
         c5 = cached_vals.get("ohlcv_5m_close")
         lo5 = cached_vals.get("ohlcv_5m_low")
         hi5 = cached_vals.get("ohlcv_5m_high")
@@ -423,3 +459,187 @@ def spot_check_day_against_fresh(
     # ── Comparison ────────────────────────────────────────────────────────────
     _compare_snapshots_or_raise(fresh_snaps, cached_snaps, day=day, tolerance=tolerance)
     _log.info("spot_check OK for %s: %d snapshots bit-equal", day, len(cached_snaps))
+
+
+# ---------------------------------------------------------------------------
+# G2 — signal-level parity guard
+# ---------------------------------------------------------------------------
+
+class SignalParityError(RuntimeError):
+    """Raised when the cache-eval path and a fresh compat replay produce
+    divergent entry timestamps for the same strategy over the same window.
+
+    This is the real guard for evaluator-lane/parity bugs that
+    ``spot_check_day_against_fresh`` (snapshot-vs-snapshot, see G4 note in
+    this module's docstring) is structurally blind to — e.g. G1 (stale None
+    carryover in ``nautilus_cache_evaluator._feed_snapshot``).
+    """
+
+
+@dataclass
+class EntryTimesParityResult:
+    """Result of comparing entry timestamps between the cache-eval path and
+    a fresh compat replay for one strategy."""
+
+    strategy_name: str
+    cache_entry_times_ms: list[float] = field(default_factory=list)
+    fresh_entry_times_ms: list[float] = field(default_factory=list)
+
+    @property
+    def matches(self) -> bool:
+        return self.cache_entry_times_ms == self.fresh_entry_times_ms
+
+    @property
+    def only_in_cache(self) -> list[float]:
+        fresh_set = set(self.fresh_entry_times_ms)
+        return [t for t in self.cache_entry_times_ms if t not in fresh_set]
+
+    @property
+    def only_in_fresh(self) -> list[float]:
+        cache_set = set(self.cache_entry_times_ms)
+        return [t for t in self.fresh_entry_times_ms if t not in cache_set]
+
+
+def _entry_times_from_strategy(strategy: Any) -> list[float]:
+    """Extract entry timestamps (ms) from a YAMLSignalStrategy instance's
+    booked trade history — the actual entries the strategy fired, not just
+    candidate signals (a signal can be produced but not booked, e.g. blocked
+    by max_daily_trades or an already-open position)."""
+    sim = getattr(strategy, "_sim", None)
+    if sim is None:
+        return []
+    return sorted(float(t.entry_time) for t in getattr(sim, "trade_history", []))
+
+
+def compare_entry_times(
+    strategy_name: str,
+    *,
+    date_from: str,
+    date_to: str,
+    cache_dir: Path,
+    data_dir: Path,
+    strategies_dir: str,
+    symbol: str = "btcusdt",
+    initial_capital: float = 500.0,
+    leverage: int = 5,
+    slippage_pct: float = 0.01,
+    taker_fee: float = 0.00055,
+) -> EntryTimesParityResult:
+    """Signal-level parity guard (G2): drive ONE strategy through BOTH the
+    cache-eval path (``evaluate_from_nautilus_cache``) AND a fresh replay,
+    over the SAME window, and compare the actual booked entry timestamps.
+
+    G7 (compat-vs-compat): both lanes here run in ``compat_fixed_slippage``
+    execution mode — the Nautilus-native cache is hard-restricted to compat
+    (``NautilusCacheDepthUnsupportedError`` aside, compat is the only mode
+    the cache evaluator supports; see ``_build_strategy_context``'s
+    ``execution_mode`` default), and comparing against the DEFAULT native-fill
+    replay would diverge on exit timing (different fills change re-entry
+    windows) even with a perfectly-correct cache. This function does NOT
+    accept an ``execution_mode`` parameter for that reason — it is not a
+    knob, it is a correctness requirement.
+
+    Unlike ``spot_check_day_against_fresh`` (snapshot-vs-snapshot, blind to
+    evaluator-lane bugs — see G4 module docstring note), this compares the
+    OUTPUT of real strategy evaluation on both lanes: a bug like G1 (stale
+    None carryover) that only manifests when a strategy actually consumes
+    the cached snapshot through TriggerEvaluator will surface here as a
+    genuine entry-timestamp divergence, not a snapshot-value diff.
+
+    Requires a cache to already exist under *cache_dir* for the requested
+    window (build it first with ``build_nautilus_cache``) and the matching
+    aggTrades parquet under *data_dir* for the fresh replay.
+
+    Returns an ``EntryTimesParityResult``; callers decide whether to assert
+    on ``.matches`` or raise ``SignalParityError`` themselves.
+    """
+    from backend_nautilus.backtest.config import BacktestConfig
+    from backend_nautilus.backtest.engine_runner import build_registry_and_actors, build_strategy, run_replay_loop
+    from backend_nautilus.backtest.nautilus_cache_evaluator import evaluate_from_nautilus_cache
+    from nautilus_trader.model.identifiers import InstrumentId
+
+    import pandas as pd
+
+    data_dir = Path(data_dir)
+    instrument_id = InstrumentId.from_str("BTCUSDT-PERP.BINANCE")
+
+    # ── Cache-eval path (compat, hard-restricted — see docstring) ──────────
+    _, _, cached_strategy = evaluate_from_nautilus_cache(
+        strategy_name=strategy_name,
+        date_from=date_from,
+        date_to=date_to,
+        initial_capital=initial_capital,
+        leverage=leverage,
+        fees_pct=taker_fee * 100,
+        slippage_pct=slippage_pct,
+        strategies_dir=strategies_dir,
+        cache_dir=cache_dir,
+        verbose=False,
+    )
+    cache_entry_times = _entry_times_from_strategy(cached_strategy)
+
+    # ── Fresh compat replay over the SAME window ────────────────────────────
+    replay_start_ms = int(pd.Timestamp(f"{date_from}T00:00:00Z").timestamp() * 1000)
+    registry, actors_with_bar, actors_tick = build_registry_and_actors(
+        data_dir=data_dir,
+        replay_start_ms=replay_start_ms,
+        instrument_id=instrument_id,
+        trader_id=f"SIGNAL-PARITY-{strategy_name}",
+        verbose=False,
+    )
+    config = BacktestConfig(
+        strategy_file=strategies_dir,
+        strategy_name=strategy_name,
+        execution_mode="compat_fixed_slippage",
+        mode="precise",
+        initial_capital=initial_capital,
+        leverage=leverage,
+        slippage_pct=slippage_pct,
+        taker_fee=taker_fee,
+        data_dir=str(data_dir),
+    )
+    fresh_strategy = build_strategy(
+        registry=registry,
+        instrument_id=instrument_id,
+        strategies_dir=strategies_dir,
+        backtest_config=config,
+        actors_with_bar=actors_with_bar,
+        actors_tick=actors_tick,
+    )
+
+    dates = _requested_dates_local(date_from, date_to)
+    dfs = []
+    for day in dates:
+        agg_path = data_dir / symbol / "aggTrades" / f"{day}.parquet"
+        if not agg_path.exists():
+            raise SpotCheckError(f"aggTrades not found for {day}: {agg_path}", day=day)
+        dfs.append(pd.read_parquet(agg_path))
+    df_all = pd.concat(dfs, ignore_index=True).sort_values("timestamp", kind="mergesort").reset_index(drop=True)
+
+    run_replay_loop(
+        df_trades=df_all,
+        actors_with_bar=actors_with_bar,
+        actors_tick=actors_tick,
+        instrument_id=instrument_id,
+        strategy=fresh_strategy,
+        verbose=False,
+    )
+    fresh_entry_times = _entry_times_from_strategy(fresh_strategy)
+
+    return EntryTimesParityResult(
+        strategy_name=strategy_name,
+        cache_entry_times_ms=cache_entry_times,
+        fresh_entry_times_ms=fresh_entry_times,
+    )
+
+
+def _requested_dates_local(date_from: str, date_to: str) -> list[str]:
+    from datetime import datetime, timedelta, timezone
+
+    dt = datetime.strptime(date_from, "%Y-%m-%d").replace(tzinfo=timezone.utc)
+    dt_end = datetime.strptime(date_to, "%Y-%m-%d").replace(tzinfo=timezone.utc)
+    dates: list[str] = []
+    while dt <= dt_end:
+        dates.append(dt.strftime("%Y-%m-%d"))
+        dt += timedelta(days=1)
+    return dates
