@@ -345,6 +345,32 @@ class TradeSimulator:
             )
             return None
 
+        # B1: min_notional fail-closed (compat lane — must agree with the native
+        # lane's _submit_native_entry). Binance testnet/mainnet REJECTS an order
+        # whose notional is below the instrument's min_notional (10 USDT for
+        # BTCUSDT-PERP), but this simulator (like the Sandbox SimulatedExchange)
+        # would happily fill it — a backtest/paper vs real divergence. The
+        # simulator's `notional` is the order value in USDT (qty * price =
+        # capital_used * leverage), so it is compared directly against
+        # min_notional. Reject sub-min entries cleanly (no trade opened) so the
+        # backtest never books a fill the venue would refuse.
+        #
+        # JD-002 (compat lane): unlike the native lane, the compat simulator books
+        # positions purely in USDT `notional` and does NOT round a qty down to the
+        # instrument's size_increment before "submitting" — there is no
+        # post-check quantization step here. So this check already runs on the
+        # FINAL booked value (`notional`), which is exactly what the compat lane
+        # fills; it cannot be silently rounded below min after the check.
+        from backend_nautilus.data.catalog_helpers import min_notional_usdt
+        min_notional = min_notional_usdt()
+        if min_notional > 0.0 and notional < min_notional:
+            self.logger.warning(
+                "SKIP entry %s: notional %.2f USDT < min_notional %.2f USDT "
+                "(venue would reject; no trade opened)",
+                direction, notional, min_notional,
+            )
+            return None
+
         # Fee de entrada
         fee_rate = (
             self.config.taker_fee
