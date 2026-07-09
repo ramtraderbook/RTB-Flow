@@ -24,6 +24,7 @@ from backend_nautilus.backtest.cache import (
     default_actor_plan_metadata,
     resolve_nautilus_cache_context,
 )
+from backend_nautilus.signals.models import BacktestInvalidStrategyError
 
 _log = logging.getLogger(__name__)
 
@@ -248,11 +249,17 @@ def _snapshot_values(snap: RegistrySnapshot | dict) -> dict[str, Any]:
 def _snapshot_timestamp_ms(snap: RegistrySnapshot | dict, day_dt: datetime) -> int:
     if isinstance(snap, RegistrySnapshot):
         return int(snap.timestamp_ms)
-    ts_event_ms = snap.get("ts_event_ms") or snap.get("timestamp_ms")
-    if ts_event_ms:
+    # G10: use explicit `is not None` checks — a legit ``0`` timestamp (epoch,
+    # or a synthetic test fixture) is falsy and was previously treated as
+    # missing by `or`/truthiness, incorrectly falling through to the next
+    # fallback instead of being honored.
+    ts_event_ms = snap.get("ts_event_ms")
+    if ts_event_ms is None:
+        ts_event_ms = snap.get("timestamp_ms")
+    if ts_event_ms is not None:
         return int(ts_event_ms)
     ts_capture = snap.get("ts_capture")
-    if ts_capture:
+    if ts_capture is not None:
         return int(ts_capture * 1000)
     return int((day_dt + timedelta(days=1)).timestamp() * 1000)
 
@@ -456,6 +463,17 @@ def _feed_snapshot(
     # suppression across day boundaries (cache eval skips on_trade_tick entirely).
     strategy._maybe_daily_reset(ts_ms)
 
+    # G10 (price guard ordering): hoisted above the exit loop, defense-in-depth.
+    # Fresh replay's on_bar returns on an invalid price BEFORE evaluating any
+    # exits — the cache lane previously ran the exit loop first and only
+    # guarded entry evaluation below, so an invalid-price snapshot could still
+    # drive SL/TP/trailing checks the replay lane never reaches. Guarding here
+    # keeps both lanes symmetric: an invalid price short-circuits everything
+    # after the unconditional daily reset above.
+    price = registry.get("ohlcv_close")
+    if price is None or not isinstance(price, (int, float)) or price <= 0:
+        return
+
     if strategy._current_position is not None:
         # C2 (#212 debias, extended to the Cribado cache lane): evaluate
         # price-DEPENDENT exits (SL/TP/trailing) on every pass, but DEFER the
@@ -474,13 +492,15 @@ def _feed_snapshot(
             ):
                 break
 
-    price = registry.get("ohlcv_close")
-    if price is None or not isinstance(price, (int, float)) or price <= 0:
-        return
-
     strategy._last_eval_ms = ts_ms
     try:
         strategy._evaluate(ts_ms)
+    except BacktestInvalidStrategyError:
+        # G10: this is a deliberate contract/abort error re-raised by
+        # yaml_signal_strategy.py (e.g. an inactive `depth` module condition
+        # in "precise") — it must abort the run, not be swallowed and
+        # miscounted as an ordinary eval_errors observability metric.
+        raise
     except Exception as ex:
         ctx.eval_errors += 1
         _log.debug("Cache eval error snapshot: %s", ex)
