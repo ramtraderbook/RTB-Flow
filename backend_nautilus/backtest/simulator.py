@@ -345,15 +345,26 @@ class TradeSimulator:
             )
             return None
 
-        # B1: min_notional fail-closed (compat lane — must agree with the native
-        # lane's _submit_native_entry). Binance testnet/mainnet REJECTS an order
-        # whose notional is below the instrument's min_notional (10 USDT for
-        # BTCUSDT-PERP), but this simulator (like the Sandbox SimulatedExchange)
-        # would happily fill it — a backtest/paper vs real divergence. The
-        # simulator's `notional` is the order value in USDT (qty * price =
-        # capital_used * leverage), so it is compared directly against
-        # min_notional. Reject sub-min entries cleanly (no trade opened) so the
-        # backtest never books a fill the venue would refuse.
+        # B1: min_notional fail-closed (compat lane). Binance testnet/mainnet
+        # REJECTS an order whose notional is below the instrument's min_notional
+        # (10 USDT for BTCUSDT-PERP), but this simulator (like the Sandbox
+        # SimulatedExchange) would happily fill it — a backtest/paper vs real
+        # divergence. The simulator's `notional` is the order value in USDT
+        # (qty * price = capital_used * leverage), so it is compared directly
+        # against min_notional. Reject sub-min entries cleanly (no trade opened)
+        # so the backtest never books a fill the venue would refuse.
+        #
+        # G5 asymmetry (intentional, NOT a parity bug): the native lane's
+        # _submit_native_entry adds a small conservative buffer (min_notional *
+        # 1.001) because it fills a MARKET order at a LATER trade tick — an
+        # adverse move between signal and fill could push the real notional under
+        # the floor, so the native lane rejects the boundary band defensively.
+        # The compat simulator has NO such gap: it fills SYNCHRONOUSLY at the
+        # signal price, so `notional` here IS the booked fill value and the raw
+        # floor is already exact. Adding the buffer here would reject compat
+        # entries for a risk this lane does not have. The two lanes therefore
+        # intentionally differ only in the [min_notional, min_notional*1.001)
+        # band; compat is baseline/debug (never paper/real) per CLAUDE.md.
         #
         # JD-002 (compat lane): unlike the native lane, the compat simulator books
         # positions purely in USDT `notional` and does NOT round a qty down to the
