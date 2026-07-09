@@ -86,6 +86,19 @@ RECORDER_RESTART_CONSECUTIVE_FAILS = 2
 # tuneada — no hay ningún otro código que asuma que son el mismo valor.
 L2_RECORDER_RESTART_CONSECUTIVE_FAILS = RECORDER_RESTART_CONSECUTIVE_FAILS
 
+# ── Forced recycle escalation (fixes B) ──────────────────────────────────────
+# A backend degraded enough that confirm_stop can't flush its recorders can
+# never be restarted gracefully — it only recycles by fully crashing, after
+# hours of degraded live data. After this many consecutive confirm_stop-aborted
+# restarts, _restart_backend escalates to a forced recycle (best-effort flush of
+# BOTH recorders + bounded safe-stop wait, then kill regardless). Reaching 3
+# aborts takes SEVERAL MINUTES, not ~90s: each degraded-path attempt must first
+# re-accumulate 3 hot-path-degraded cycles (~30s each) before it even calls
+# _restart_backend, so ~4-15 min of being stuck. The 3-restarts-in-10min cooldown
+# remains the backstop against a recycle storm. The streak is session-scoped
+# (reset at supervisor boot) and consumed when a forced recycle fires.
+FORCED_RECYCLE_ABORT_THRESHOLD = 3
+
 # ── No-response backoff ──────────────────────────────────────────────────────
 # When the backend stops responding entirely (health check returns None), the
 # supervisor applies exponential backoff before declaring it dead.
@@ -165,6 +178,8 @@ def _load_state() -> dict:
             state.setdefault("l2_recorder_status_timeout_count", 0)
             state.setdefault("l2_recorder_not_running_count", 0)
             state.setdefault("last_restart_reason", None)
+            state.setdefault("confirm_stop_abort_streak", 0)
+            state.setdefault("last_forced_recycle_at", None)
             return state
         except Exception:
             pass
@@ -186,6 +201,8 @@ def _load_state() -> dict:
         "recorder_not_running_count": 0,
         "l2_recorder_status_timeout_count": 0,
         "l2_recorder_not_running_count": 0,
+        "confirm_stop_abort_streak": 0,
+        "last_forced_recycle_at": None,
     }
 
 
@@ -969,6 +986,47 @@ def _ensure_frontend(state: dict) -> None:
         logger.warning("Frontend: no se pudo arrancar (no crítico — backend y recorder siguen activos)")
 
 
+def _best_effort_flush_recorders(state: dict, max_wait_s: float = 6.0) -> None:
+    """Best-effort flush of BOTH capture-or-lose-forever recorders before a
+    forced kill, then a bounded wait for each to reach a SAFE-stopped state so
+    the kill can't truncate a parquet mid-write.
+
+    Used only by the forced-recycle path (fixes B): when confirm_stop keeps
+    aborting we still try to salvage both the HFRecorder AND the L2RawRecorder
+    (either can be the stream that wedged confirm_stop), but NEVER block the
+    recycle — after the stop POSTs and a short poll we proceed regardless and
+    log the actual unconfirmed pending counts so the operator can audit the loss.
+    """
+    for path, label in (
+        ("/recorder/depth-hf/stop", "HFRecorder"),
+        ("/recorder/depth-l2-raw/stop", "L2RawRecorder"),
+    ):
+        try:
+            code, _ = _trusted_post(path, timeout=8)
+            logger.warning("forced recycle: flush best-effort de %s (HTTP %s)", label, code)
+        except Exception as e:  # noqa: BLE001 — best effort, must not block the recycle
+            logger.warning("forced recycle: flush best-effort de %s falló: %s", label, e)
+
+    # Give the writers a moment to finish so the kill doesn't truncate a parquet.
+    deadline = time.time() + max_wait_s
+    hf = l2 = None
+    while time.time() < deadline:
+        hf = _trusted_get("/recorder/depth-hf/status", timeout=2)
+        l2 = _trusted_get("/recorder/depth-l2-raw/status", timeout=2)
+        if _is_safe_recorder_stopped_status(hf) and _is_safe_l2_recorder_stopped_status(l2):
+            logger.warning("forced recycle: ambos recorders en estado seguro pre-kill")
+            return
+        time.sleep(1.0)
+    logger.error(
+        "forced recycle: recorders NO confirmaron estado seguro en %ds — matando igual "
+        "(posible pérdida/truncado: HF pending=%s, L2 pending_diff=%s pending_ckpt=%s)",
+        int(max_wait_s),
+        (hf or {}).get("pending_buffer_count") if isinstance(hf, dict) else "?",
+        (l2 or {}).get("pending_diff_count") if isinstance(l2, dict) else "?",
+        (l2 or {}).get("pending_checkpoint_count") if isinstance(l2, dict) else "?",
+    )
+
+
 def _restart_backend(state: dict, initial_startup: bool = False, reason: str | None = None) -> bool:
     """Ciclo completo: flush recorder → matar → esperar → lanzar → verificar.
 
@@ -998,12 +1056,49 @@ def _restart_backend(state: dict, initial_startup: bool = False, reason: str | N
         or bool(orphan_backend_pids)
     )
 
-    # ── confirm_stop: flush del HFRecorder + confirmar detenido antes de matar ──
-    if needs_confirm_stop and not confirm_stop(state, max_wait_s=15.0):
-        logger.error(
-            "confirm_stop no confirmó un estado seguro del recorder — abortando reinicio destructivo del backend"
-        )
-        return False
+    # ── confirm_stop: flush de los recorders + confirmar detenido antes de matar ──
+    if needs_confirm_stop:
+        if confirm_stop(state, max_wait_s=15.0):
+            # Persist the reset NOW: state is reloaded from disk each loop
+            # iteration, so an in-memory-only reset would be lost if a later stage
+            # (kill/relaunch) fails before the end-of-function save.
+            state["confirm_stop_abort_streak"] = 0
+            _save_state(state)
+        else:
+            streak = state.get("confirm_stop_abort_streak", 0) + 1
+            state["confirm_stop_abort_streak"] = streak
+            _save_state(state)
+            if streak < FORCED_RECYCLE_ABORT_THRESHOLD:
+                logger.error(
+                    "confirm_stop no confirmó un estado seguro del recorder — "
+                    "abortando reinicio destructivo del backend (abort %d/%d)",
+                    streak, FORCED_RECYCLE_ABORT_THRESHOLD,
+                )
+                # Fix C: confirm_stop may have already STOPPED the recorders (HF
+                # flush succeeds, then the L2 flush fails) before aborting; if the
+                # backend is still ALIVE, re-ensure them NOW instead of leaving a
+                # multi-minute recording gap until the watchdog notices. Guard on
+                # liveness so a fully-hung/dead backend doesn't cost useless
+                # retries here. Both _ensure_* are idempotent.
+                backend_pid = state.get("backend_pid")
+                if backend_pid and _pid_alive(backend_pid):
+                    _ensure_recorder(state)
+                    _ensure_l2_raw_recorder(state)
+                return False
+            # Fix B: the graceful path is deadlocked — a backend too degraded to
+            # flush its recorders can never restart gracefully, so it would only
+            # recycle by fully crashing after hours of degraded live data. Force
+            # the recycle. CONSUME the strikes now (persist 0) so a failed forced
+            # relaunch can't leave a sticky >=threshold streak that would escalate
+            # a future unrelated incident on its very first abort.
+            logger.error(
+                "confirm_stop abortó %d veces seguidas — forzando recycle del backend",
+                streak,
+            )
+            state["confirm_stop_abort_streak"] = 0
+            state["last_forced_recycle_at"] = _now_iso()  # visible in `status`
+            _save_state(state)
+            _best_effort_flush_recorders(state)
 
     # Matar proceso en el puerto 8000 — solo si pertenece a este proyecto
     killed_pid = _safe_kill_port_8000(state)
@@ -1060,6 +1155,8 @@ def _restart_backend(state: dict, initial_startup: bool = False, reason: str | N
         RECORDER_WARM_WAIT_S,
     )
     time.sleep(RECORDER_WARM_WAIT_S)
+    state["confirm_stop_abort_streak"] = 0  # a completed restart clears the streak
+    _save_state(state)
     return True
 
 
@@ -1696,6 +1793,10 @@ def _run_supervisor_loop() -> None:
     state = _load_state()
     state["supervisor_pid"] = os.getpid()
     state["started_at"] = _now_iso()
+    # Session-scoped: never carry a confirm_stop abort streak across supervisor
+    # boots (else one transient abort post-boot could jump straight to a forced
+    # recycle without 3 real consecutive aborts of the CURRENT backend).
+    state["confirm_stop_abort_streak"] = 0
     _save_state(state)
 
     logger.info("=" * 52)
@@ -1860,6 +1961,7 @@ def _run_supervisor_loop() -> None:
             if healthy:
                 state["hot_path_degraded_count"] = 0
                 state["backend_no_response_count"] = 0  # reset — we got a response
+                state["confirm_stop_abort_streak"] = 0  # backend recovered → deadlock over
                 _save_state(state)
 
                 # ── Recorder control (port already confirmed trusted above) ──
@@ -2275,6 +2377,15 @@ def cmd_status() -> None:
         until = (state.get("cooldown_until") or "—").replace("T", " ")
         cooldown_str += f" (ACTIVO hasta {until})"
     print(f" Cooldowns:   {cooldown_str}")
+
+    # Forced recycles (fixes B) — surfaced only once one has fired, because it is
+    # the lossy escape hatch (kill despite an unconfirmed recorder flush).
+    forced_recycle_at = state.get("last_forced_recycle_at")
+    if forced_recycle_at:
+        print(
+            f" ⚠️  Último forced recycle: {forced_recycle_at.replace('T', ' ')} "
+            "(posible pérdida de buffer)"
+        )
 
     print(sep)
 

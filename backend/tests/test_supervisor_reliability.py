@@ -462,6 +462,8 @@ class TestRestartBackendSafety:
 
         kill_calls: list[object] = []
 
+        ensure_calls: list[str] = []
+
         monkeypatch.setattr("scripts.supervisor.confirm_stop", lambda state, max_wait_s=15.0: False)
         monkeypatch.setattr("scripts.supervisor._save_state", lambda state: None)
         monkeypatch.setattr("scripts.supervisor._safe_kill_port_8000", lambda state: kill_calls.append("port-8000") or 12345)
@@ -470,16 +472,160 @@ class TestRestartBackendSafety:
         monkeypatch.setattr("scripts.supervisor._kill_pid", lambda pid, tree=False: kill_calls.append(pid))
         monkeypatch.setattr("scripts.supervisor._kill_all_rtb_backends", lambda exclude_pid=None: kill_calls.append(("orphans", exclude_pid)) or 1)
         monkeypatch.setattr("scripts.supervisor._start_uvicorn", lambda: (_ for _ in ()).throw(AssertionError("must not start uvicorn")))
+        # Fix C: an aborted restart re-ensures the recorders confirm_stop stopped.
+        monkeypatch.setattr("scripts.supervisor._ensure_recorder", lambda state: ensure_calls.append("hf") or True)
+        monkeypatch.setattr("scripts.supervisor._ensure_l2_raw_recorder", lambda state: ensure_calls.append("l2") or True)
 
-        state = {"backend_pid": 12345, "last_restart_reason": None}
+        state = {"backend_pid": 12345, "last_restart_reason": None, "confirm_stop_abort_streak": 0}
 
         with caplog.at_level(logging.WARNING, logger="supervisor"):
             result = _restart_backend(state, reason="dead")
 
         assert result is False
-        assert kill_calls == []
+        assert kill_calls == []                       # aborts BEFORE any kill
+        assert ensure_calls == ["hf", "l2"]           # Fix C: recording gap closed now
+        assert state["confirm_stop_abort_streak"] == 1
         assert state["last_restart_reason"] == "dead"
         assert any("abortando reinicio destructivo" in record.getMessage().lower() for record in caplog.records)
+
+    def test_restart_backend_forces_recycle_after_threshold_aborts(self, monkeypatch, caplog):
+        """Fix B: after FORCED_RECYCLE_ABORT_THRESHOLD consecutive confirm_stop
+        aborts, escalate to a forced recycle (best-effort HF flush → kill →
+        relaunch) instead of staying deadlocked on a degraded backend."""
+        import logging
+        from types import SimpleNamespace
+
+        from scripts.supervisor import (
+            BackendTrust,
+            FORCED_RECYCLE_ABORT_THRESHOLD,
+            _restart_backend,
+        )
+
+        events: list[object] = []
+        recorded: list[str | None] = []
+
+        monkeypatch.setattr("scripts.supervisor._get_backend_trust", lambda: BackendTrust("trusted", 12345, "ok"))
+        monkeypatch.setattr("scripts.supervisor.confirm_stop", lambda state, max_wait_s=15.0: False)
+        monkeypatch.setattr("scripts.supervisor._save_state", lambda state: None)
+        monkeypatch.setattr("scripts.supervisor._best_effort_flush_recorders", lambda state, max_wait_s=6.0: events.append("flush"))
+        monkeypatch.setattr("scripts.supervisor._pid_alive", lambda pid: True)
+        monkeypatch.setattr("scripts.supervisor._is_pid_trusted_backend", lambda pid: True)
+        monkeypatch.setattr("scripts.supervisor._find_rtb_backend_pids", lambda exclude_pid=None: [])
+        monkeypatch.setattr("scripts.supervisor._safe_kill_port_8000", lambda state: events.append("kill") or 12345)
+        monkeypatch.setattr("scripts.supervisor._kill_pid", lambda pid, tree=False: events.append(("kill-pid", pid)))
+        monkeypatch.setattr("scripts.supervisor._kill_all_rtb_backends", lambda exclude_pid=None: 0)
+        monkeypatch.setattr("scripts.supervisor.time.sleep", lambda s: None)
+        monkeypatch.setattr("scripts.supervisor._start_uvicorn", lambda: events.append("start") or SimpleNamespace(pid=99999))
+        monkeypatch.setattr("scripts.supervisor._wait_for_backend", lambda max_wait_s, backend_pid=None: True)
+        monkeypatch.setattr("scripts.supervisor._record_restart_attempt", lambda state, reason=None: recorded.append(reason))
+        monkeypatch.setattr(
+            "scripts.supervisor._ensure_recorder",
+            lambda state: (_ for _ in ()).throw(AssertionError("forced recycle must not re-ensure before relaunch")),
+        )
+
+        state = {"backend_pid": 12345, "last_restart_reason": None,
+                 "confirm_stop_abort_streak": FORCED_RECYCLE_ABORT_THRESHOLD - 1}
+
+        with caplog.at_level(logging.WARNING, logger="supervisor"):
+            result = _restart_backend(state, reason="degraded")
+
+        assert result is True
+        assert events == ["flush", "kill", "start"]        # flush BOTH THEN kill THEN relaunch
+        assert recorded == ["degraded"]                    # forced recycle counts toward cooldown
+        assert state["confirm_stop_abort_streak"] == 0     # strikes consumed
+        assert state["last_forced_recycle_at"] is not None  # surfaced for the operator
+        assert state["backend_pid"] == 99999
+        assert any("forzando recycle" in r.getMessage().lower() for r in caplog.records)
+
+    def test_forced_recycle_consumes_streak_even_when_relaunch_fails(self, monkeypatch):
+        """JD/reliability: a forced recycle whose relaunch then fails must NOT
+        leave a sticky >=threshold streak — else a future unrelated incident would
+        force-recycle on its very first abort. The strikes are consumed up front."""
+        from types import SimpleNamespace
+
+        from scripts.supervisor import (
+            BackendTrust,
+            FORCED_RECYCLE_ABORT_THRESHOLD,
+            _restart_backend,
+        )
+
+        monkeypatch.setattr("scripts.supervisor._get_backend_trust", lambda: BackendTrust("trusted", 12345, "ok"))
+        monkeypatch.setattr("scripts.supervisor.confirm_stop", lambda state, max_wait_s=15.0: False)
+        monkeypatch.setattr("scripts.supervisor._save_state", lambda state: None)
+        monkeypatch.setattr("scripts.supervisor._best_effort_flush_recorders", lambda state, max_wait_s=6.0: None)
+        monkeypatch.setattr("scripts.supervisor._pid_alive", lambda pid: True)
+        monkeypatch.setattr("scripts.supervisor._is_pid_trusted_backend", lambda pid: True)
+        monkeypatch.setattr("scripts.supervisor._find_rtb_backend_pids", lambda exclude_pid=None: [])
+        monkeypatch.setattr("scripts.supervisor._safe_kill_port_8000", lambda state: 12345)
+        monkeypatch.setattr("scripts.supervisor._kill_pid", lambda pid, tree=False: None)
+        monkeypatch.setattr("scripts.supervisor._kill_all_rtb_backends", lambda exclude_pid=None: 0)
+        monkeypatch.setattr("scripts.supervisor.time.sleep", lambda s: None)
+        monkeypatch.setattr("scripts.supervisor._start_uvicorn", lambda: SimpleNamespace(pid=99999))
+        monkeypatch.setattr("scripts.supervisor._wait_for_backend", lambda max_wait_s, backend_pid=None: False)  # relaunch FAILS
+        monkeypatch.setattr("scripts.supervisor._record_restart_attempt", lambda state, reason=None: None)
+
+        state = {"backend_pid": 12345, "last_restart_reason": None,
+                 "confirm_stop_abort_streak": FORCED_RECYCLE_ABORT_THRESHOLD - 1}
+
+        assert _restart_backend(state, reason="degraded") is False
+        assert state["confirm_stop_abort_streak"] == 0  # consumed despite the failed relaunch
+
+    def test_confirm_stop_success_reset_survives_state_reload(self, monkeypatch, tmp_path):
+        """R3-001: the confirm_stop-success streak reset must be PERSISTED, not
+        just in-memory — the main loop reloads state from disk each iteration, so
+        a reset lost to a later relaunch failure would resurrect a stale streak."""
+        from types import SimpleNamespace
+
+        import scripts.supervisor as sup
+        from scripts.supervisor import BackendTrust, _load_state, _restart_backend, _save_state
+
+        monkeypatch.setattr(sup, "STATE_PATH", tmp_path / "state.json")
+        # seed a persisted streak of 2, as a prior degraded spell would leave
+        _save_state({"backend_pid": 12345, "confirm_stop_abort_streak": 2})
+
+        monkeypatch.setattr("scripts.supervisor._get_backend_trust", lambda: BackendTrust("trusted", 12345, "ok"))
+        monkeypatch.setattr("scripts.supervisor.confirm_stop", lambda state, max_wait_s=15.0: True)  # succeeds now
+        monkeypatch.setattr("scripts.supervisor._pid_alive", lambda pid: True)
+        monkeypatch.setattr("scripts.supervisor._is_pid_trusted_backend", lambda pid: True)
+        monkeypatch.setattr("scripts.supervisor._find_rtb_backend_pids", lambda exclude_pid=None: [])
+        monkeypatch.setattr("scripts.supervisor._safe_kill_port_8000", lambda state: 12345)
+        monkeypatch.setattr("scripts.supervisor._kill_pid", lambda pid, tree=False: None)
+        monkeypatch.setattr("scripts.supervisor._kill_all_rtb_backends", lambda exclude_pid=None: 0)
+        monkeypatch.setattr("scripts.supervisor.time.sleep", lambda s: None)
+        monkeypatch.setattr("scripts.supervisor._start_uvicorn", lambda: SimpleNamespace(pid=99999))
+        monkeypatch.setattr("scripts.supervisor._wait_for_backend", lambda max_wait_s, backend_pid=None: False)  # later stage FAILS
+        monkeypatch.setattr("scripts.supervisor._record_restart_attempt", lambda state, reason=None: None)
+
+        state = _load_state()
+        assert state["confirm_stop_abort_streak"] == 2  # precondition from disk
+        _restart_backend(state, reason="degraded")  # confirm_stop ok → reset, then relaunch fails
+
+        # a fresh reload (what the next loop iteration does) must see 0, not 2
+        assert _load_state()["confirm_stop_abort_streak"] == 0
+
+    def test_restart_backend_resets_abort_streak_on_confirm_stop_success(self, monkeypatch):
+        """A successful confirm_stop clears the abort streak (deadlock broken)."""
+        from types import SimpleNamespace
+
+        from scripts.supervisor import BackendTrust, _restart_backend
+
+        monkeypatch.setattr("scripts.supervisor._get_backend_trust", lambda: BackendTrust("trusted", 12345, "ok"))
+        monkeypatch.setattr("scripts.supervisor.confirm_stop", lambda state, max_wait_s=15.0: True)
+        monkeypatch.setattr("scripts.supervisor._save_state", lambda state: None)
+        monkeypatch.setattr("scripts.supervisor._pid_alive", lambda pid: True)
+        monkeypatch.setattr("scripts.supervisor._is_pid_trusted_backend", lambda pid: True)
+        monkeypatch.setattr("scripts.supervisor._find_rtb_backend_pids", lambda exclude_pid=None: [])
+        monkeypatch.setattr("scripts.supervisor._safe_kill_port_8000", lambda state: 12345)
+        monkeypatch.setattr("scripts.supervisor._kill_pid", lambda pid, tree=False: None)
+        monkeypatch.setattr("scripts.supervisor._kill_all_rtb_backends", lambda exclude_pid=None: 0)
+        monkeypatch.setattr("scripts.supervisor.time.sleep", lambda s: None)
+        monkeypatch.setattr("scripts.supervisor._start_uvicorn", lambda: SimpleNamespace(pid=88888))
+        monkeypatch.setattr("scripts.supervisor._wait_for_backend", lambda max_wait_s, backend_pid=None: True)
+        monkeypatch.setattr("scripts.supervisor._record_restart_attempt", lambda state, reason=None: None)
+
+        state = {"backend_pid": 12345, "last_restart_reason": None, "confirm_stop_abort_streak": 2}
+        assert _restart_backend(state, reason="degraded") is True
+        assert state["confirm_stop_abort_streak"] == 0
 
 
 class TestCmdStopOwnershipSafety:
