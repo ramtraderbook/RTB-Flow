@@ -239,6 +239,10 @@ def _parse_exit_config(data: dict, strategy_name: str = "?") -> ExitConfig:
         trailing_use_swing=bool(trailing.get("use_swing", True)),
         trailing_offset_pct=float(trailing.get("offset_pct", 0.05)),
         tp1_close_pct=tp1_close_pct,
+        # Default `True` mirrored in backend/generator/llm_designer/exit_policy.py::
+        # LOADER_DEFAULT_WHEN_ABSENT and locked by
+        # backend/tests/test_exit_policy_enforcement.py — do not change one without
+        # the other.
         exit_on_context_invalidation=bool(ec.get("context_invalidation", True)),
         max_hold_seconds=max_hold,
         exit_on_exhaustion=bool(ec.get("exit_on_exhaustion", False)),

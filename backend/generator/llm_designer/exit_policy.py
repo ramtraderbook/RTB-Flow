@@ -6,8 +6,10 @@ Bug que este módulo resuelve: `_format_exit_constraints` en `prompt_builder.py`
 por completo el override tri-state (`allow`/`optional`/`deny`) que el usuario configura en
 el frontend Generator, y el LLM producía YAMLs sin `context_invalidation` explícito. Como
 `strategy_loader.py` (Legacy y Nautilus) defaultea `context_invalidation=True` cuando el
-campo está AUSENTE, una política `deny` (el default) terminaba corriendo con la macro-red
-de seguridad activada — exactamente lo opuesto a lo que pidió el usuario, en silencio.
+campo está AUSENTE, una política `deny` (el default del PRODUCTO/UI — `LLMRunConfig`
+manda "deny" explícito vía `default_llm_exit_constraints`, NO el `FALLBACK_POLICY` de
+este módulo, que es "optional") terminaba corriendo con la macro-red de seguridad
+activada — exactamente lo opuesto a lo que pidió el usuario, en silencio.
 
 Este módulo centraliza: (1) normalizar el input crudo del usuario a una política válida,
 con warning si es inválido; (2) generar las líneas de prompt que le dicen al LLM qué hacer;
@@ -25,14 +27,17 @@ logger = logging.getLogger(__name__)
 POLICY_KEYS = ("context_invalidation", "exit_on_exhaustion")
 VALID_POLICIES = ("allow", "optional", "deny")
 
-# Fallback cuando la key está ausente o su valor es inválido: "optional" = no enforcear.
-# Ausencia de política NO es una política. Los runs de la UI siempre mandan un valor
-# explícito (`_default_llm_exit_constraints` en generator_routes.py manda "deny"), así que
-# este fallback solo aplica a runs programáticos/legacy que nunca configuraron la key.
-# Además es el lado SEGURO: `context_invalidation: true` es la red de seguridad macro del
-# motor de señales (ver CLAUDE.md), así que "deny" es la opción que la DESACTIVA. Ante un
-# valor inválido conviene fail-open (no enforcear) y avisar, no apagar la red en silencio.
-DEFAULT_POLICY = "optional"
+# Valor booleano que cada política exige en el `exit_config`. "optional" no exige nada.
+_ENFORCED_VALUE: dict[str, bool] = {"deny": False, "allow": True}
+
+# Fallback cuando la key está AUSENTE o su valor es inválido. Ojo: NO es el default del
+# producto — la UI y `LLMRunConfig` mandan "deny" explícito (`default_llm_exit_constraints`).
+# Este fallback solo aplica a runs programáticos/legacy que nunca configuraron la key.
+# Es "optional" (no enforcear) a propósito: `context_invalidation: true` es la red de
+# seguridad macro del motor de señales (ver CLAUDE.md), así que "deny" es la opción que la
+# APAGA. Ante ausencia o valor inválido conviene fail-open y avisar, no apagar la red en
+# silencio. Nombre explícito para que nadie lo confunda con el default de la UI.
+FALLBACK_POLICY = "optional"
 
 _POLICY_LABELS = {
     "context_invalidation": "context_invalidation",
@@ -51,15 +56,25 @@ LOADER_DEFAULT_WHEN_ABSENT = {
 def normalize_exit_policy(exit_constraints: dict[str, Any] | None) -> dict[str, str]:
     """Normaliza el override tri-state de `exit_constraints` a una política válida por key.
 
-    - Key ausente → `DEFAULT_POLICY` ("optional": no se enforcea nada).
-    - Valor presente pero inválido (tipo o string no reconocido) → `DEFAULT_POLICY`,
+    - Key ausente → `FALLBACK_POLICY` ("optional": no se enforcea nada).
+    - Valor presente pero inválido (tipo o string no reconocido) → `FALLBACK_POLICY`,
       con warning (nunca se ignora en silencio).
+    - `exit_constraints` no-dict (fila DB malformada, etc.) → tratado como `{}`,
+      con warning. Nunca levanta `AttributeError` — un caller (`iterator.py`)
+      no puede permitirse abortar el run entero por un dato malformado acá.
     - Strings case-insensitive, con whitespace recortado.
     """
+    if exit_constraints is not None and not isinstance(exit_constraints, dict):
+        logger.warning(
+            "[exit_policy] exit_constraints no es un dict (tipo=%s) — se trata como "
+            "vacío (todas las keys caen a FALLBACK_POLICY='%s').",
+            type(exit_constraints).__name__, FALLBACK_POLICY,
+        )
+        exit_constraints = {}
     result: dict[str, str] = {}
     src = exit_constraints or {}
     for key in POLICY_KEYS:
-        raw = src.get(key, DEFAULT_POLICY)
+        raw = src.get(key, FALLBACK_POLICY)
         if isinstance(raw, str):
             candidate = raw.strip().lower()
         else:
@@ -69,9 +84,9 @@ def normalize_exit_policy(exit_constraints: dict[str, Any] | None) -> dict[str, 
         else:
             logger.warning(
                 "[exit_policy] valor inválido para '%s': %r — usando default '%s'",
-                key, raw, DEFAULT_POLICY,
+                key, raw, FALLBACK_POLICY,
             )
-            result[key] = DEFAULT_POLICY
+            result[key] = FALLBACK_POLICY
     return result
 
 
@@ -85,7 +100,7 @@ def format_exit_policy_prompt(policy: dict[str, str]) -> list[str]:
     lines: list[str] = []
     for key in POLICY_KEYS:
         label = _POLICY_LABELS[key]
-        pol = policy.get(key, DEFAULT_POLICY)
+        pol = policy.get(key, FALLBACK_POLICY)
         if pol == "deny":
             # Solo `context_invalidation` defaultea a true al omitirse; decirlo de
             # `exit_on_exhaustion` sería mentirle al LLM.
@@ -101,9 +116,9 @@ def format_exit_policy_prompt(policy: dict[str, str]) -> list[str]:
             )
         elif pol == "allow":
             lines.append(
-                f"- **{label}** (política: allow): podés elegir `true` o `false` "
-                f"según lo que mejor sirva a la tesis, pero SIEMPRE emitilo "
-                f"explícito en `exit_config` — nunca lo omitas."
+                f"- **{label}** (política: allow): DEBE ir explícito como "
+                f"`{label}: true` en `exit_config`. El usuario pidió esta salida "
+                f"activa; no la desactives ni la omitas."
             )
         else:  # optional
             lines.append(
@@ -113,7 +128,37 @@ def format_exit_policy_prompt(policy: dict[str, str]) -> list[str]:
     return lines
 
 
-def check_exit_policy(
+def exit_policy_violations(
+    exit_config: dict[str, Any], policy: dict[str, str]
+) -> list[str]:
+    """Errores por valores PRESENTES en `exit_config` que contradicen la política.
+
+    No mira las keys ausentes (de eso se ocupa la coerción de `apply_exit_policy`,
+    o el default del `strategy_loader` bajo 'optional'). Fuente de verdad única:
+    la usan tanto el iterator del Generator como el submit manual del CLI.
+
+    Truthiness: se compara `bool(valor)` porque es exactamente lo que hace el
+    `strategy_loader` (`bool(ec.get(key, ...))`). Así el string `"false"` — truthy
+    en Python — se rechaza acá igual que se interpretaría como `True` en runtime.
+    """
+    errors: list[str] = []
+    if not isinstance(exit_config, dict):
+        return errors
+    for key in POLICY_KEYS:
+        expected = _ENFORCED_VALUE.get(policy.get(key, FALLBACK_POLICY))
+        if expected is None or key not in exit_config:
+            continue
+        raw = exit_config[key]
+        if bool(raw) is not expected:
+            errors.append(
+                f"EXIT_POLICY: '{key}' está en política "
+                f"'{policy.get(key)}' — debe ser {str(expected).lower()}, se recibió "
+                f"{raw!r}. Corregí exit_config.{key}: {str(expected).lower()}."
+            )
+    return errors
+
+
+def apply_exit_policy(
     yaml_dict: dict[str, Any], policy: dict[str, str]
 ) -> tuple[dict[str, Any], list[str]]:
     """Verifica el `exit_config` del YAML generado contra la política y, cuando
@@ -123,41 +168,51 @@ def check_exit_policy(
     si hubo alguna coerción (idempotente: correrlo dos veces da el mismo resultado).
 
     Reglas por key:
-    - policy "deny": presente y truthy → error (el LLM debe corregirlo). Ausente →
-      coerción determinística a `False` (no quema una iteración del LLM por un
-      campo que el usuario ya decidió). Presente y falsy → OK.
-    - policy "allow"/"optional": nunca error y nunca coerción. Sin política explícita
-      no hay nada que enforcear: el YAML pasa tal cual y, si el campo falta, aplica el
-      default del `strategy_loader` (`context_invalidation=True`, la red de seguridad
-      macro). El prompt igual le pide al LLM que lo emita explícito.
+    - policy "deny" (→ false) y "allow" (→ true) enforcean un valor: presente con el
+      valor contrario → error (el LLM lo corrige en la próxima iteración); ausente →
+      coerción determinística al valor exigido (no quema una iteración del LLM por un
+      campo que el usuario ya decidió).
+    - policy "optional": ni error ni coerción. El YAML pasa tal cual y, si el campo
+      falta, aplica el default del `strategy_loader` (`context_invalidation=True`,
+      la red de seguridad macro). El prompt igual le pide emitirlo explícito.
+
+    LIMITACIÓN CONOCIDA: `strategy_validator.py` acepta un schema alternativo con
+    `exit_conditions` (lista) en vez de `exit_config` (dict) — legado. Un YAML que
+    use ese schema NO tiene `exit_config` como dict, así que esta función no puede
+    enforcear nada sobre él (silenciosamente lo deja pasar, con un warning si había
+    una política `deny`/`allow` activa). No se convierte en error a propósito: eso
+    rompería estrategias legítimas del schema legacy.
     """
-    errors: list[str] = []
     exit_config = yaml_dict.get("exit_config")
     if not isinstance(exit_config, dict):
-        return yaml_dict, errors
+        if any(
+            _ENFORCED_VALUE.get(policy.get(key, FALLBACK_POLICY)) is not None
+            for key in POLICY_KEYS
+        ):
+            logger.warning(
+                "[exit_policy] 'exit_config' ausente o no es un dict — la política "
+                "tri-state (deny/allow) NO puede enforcearse sobre este YAML (bypass). "
+                "Aplica al schema legacy `exit_conditions` (lista); ver docstring de "
+                "`apply_exit_policy`.",
+            )
+        return yaml_dict, []
+
+    errors = exit_policy_violations(exit_config, policy)
 
     coerced = False
     new_exit_config = exit_config
     for key in POLICY_KEYS:
-        pol = policy.get(key, DEFAULT_POLICY)
-        if pol != "deny":
-            continue  # allow / optional → sin enforcement.
-        if key in exit_config:
-            if exit_config.get(key):
-                errors.append(
-                    f"EXIT_POLICY: '{key}' está en política 'deny' — debe ser "
-                    f"false, se recibió {exit_config.get(key)!r}. Corregí "
-                    f"exit_config.{key}: false."
-                )
-            # presente y falsy → OK, nada que hacer.
-            continue
+        pol = policy.get(key, FALLBACK_POLICY)
+        expected = _ENFORCED_VALUE.get(pol)
+        if expected is None or key in exit_config:
+            continue  # 'optional', o ya presente (validado arriba).
         if not coerced:
             new_exit_config = copy.deepcopy(exit_config)
             coerced = True
-        new_exit_config[key] = False
+        new_exit_config[key] = expected
         logger.info(
-            "[exit_policy] '%s' ausente bajo política 'deny' — coercionado a false "
-            "determinísticamente.", key,
+            "[exit_policy] '%s' ausente bajo política '%s' — coercionado a %s "
+            "determinísticamente.", key, pol, str(expected).lower(),
         )
 
     if not coerced:

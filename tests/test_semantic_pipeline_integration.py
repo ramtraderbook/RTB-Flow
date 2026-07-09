@@ -26,7 +26,7 @@ import yaml
 
 # `context_invalidation: false` en los fixtures no es incidental: LLMRunConfig defaultea
 # esa key a política "deny" (models.py::default_llm_exit_constraints), y el iterator la
-# enforcea (exit_policy.check_exit_policy). Un fixture con `true` sería rechazado con
+# enforcea (exit_policy.apply_exit_policy). Un fixture con `true` sería rechazado con
 # FAIL_VALIDATE antes de llegar a la validación semántica que estos tests ejercitan.
 _VALID_YAML_MOMENTUM = """\
 name: test_momentum_valid

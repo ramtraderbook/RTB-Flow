@@ -1307,8 +1307,10 @@ class PromptBuilder:
             if "max_hold_range" in ec:
                 lines.append(f"- **max_hold_seconds**: {ec['max_hold_range'][0]}s – {ec['max_hold_range'][1]}s")
         # Política tri-state de context_invalidation / exit_on_exhaustion — SIEMPRE
-        # se emite, incluso con ec vacío (ahí ambas keys defaultean a "deny"). Esto
-        # es lo que evita que el override del usuario se pierda en silencio.
+        # se emite, incluso con ec vacío (ahí `normalize_exit_policy` resuelve
+        # ambas keys a `FALLBACK_POLICY` = "optional", fail-open: NO se enforcea
+        # nada por ausencia de configuración explícita). Esto es lo que evita que
+        # el override del usuario se pierda en silencio.
         lines.extend(format_exit_policy_prompt(normalize_exit_policy(ec)))
         return "\n".join(lines)
 

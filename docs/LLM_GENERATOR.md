@@ -957,41 +957,46 @@ La validación semántica (R01-R08 + RA01) usa únicamente el catálogo semánti
 
 ## Hallazgos de Auditoría / TODOs
 
-### TODO: Enforcement de `context_invalidation`/`exit_on_exhaustion` en el prompt (P2-normalization)
+### Resuelto: Enforcement de `context_invalidation`/`exit_on_exhaustion` en el prompt
 
-**Hallazgo:** `LLMRunConfig.exit_constraints` puede traer las claves `context_invalidation` y
-`exit_on_exhaustion` (con valores `"allow"` / `"deny"`) desde la UI/CLI. Estas restricciones se
-almacenan correctamente en el run config (ver `backend/generator/models.py` defaults) y son
-validadas en `scripts/llm_generator.py` al hacer `submit` manual.
+**Estado:** implementado. `LLMRunConfig.exit_constraints` trae las claves `context_invalidation`
+y `exit_on_exhaustion` con una política **tri-state**: `"allow"` / `"optional"` / `"deny"` (no
+solo `allow`/`deny`). El contrato completo vive en
+`backend/generator/llm_designer/exit_policy.py`:
 
-Sin embargo, `PromptBuilder._format_exit_constraints()` (`prompt_builder.py:969`) **no incluye**
-esas claves en el texto de restricciones que recibe el LLM. El system prompt ya instruye valores
-fijos (`context_invalidation: false`, `exit_on_exhaustion: false`) que coinciden con el default
-`"deny"`, por lo que en la práctica no hay divergencia cuando se usan los defaults.
+- **`deny`** → `exit_config[key]` DEBE ser `false`. Un valor explícito truthy es un error de
+  validación (el LLM lo corrige en la siguiente iteración); si la key está ausente, se coerciona
+  determinísticamente a `false` (no quema una iteración por un campo que el usuario ya decidió).
+- **`allow`** → espejo simétrico de `deny`: DEBE ser `true`. Explícito falsy → error; ausente →
+  coerción a `true`. **NO** es "el LLM elige" — eso es lo que hace `optional`.
+- **`optional`** → sin error, sin coerción. El YAML pasa tal cual; si el campo falta, aplica el
+  default del `strategy_loader` (`context_invalidation=True`, la red de seguridad macro).
+- **Key ausente en `exit_constraints`, o valor inválido** → cae a `FALLBACK_POLICY = "optional"`
+  (fail-open, con `logger.warning`) — así un run programático/legacy que nunca configuró la key
+  no ve rechazado un YAML válido por una política que nunca pidió.
 
-**Riesgo real:** Si el usuario configura `context_invalidation: allow` o `exit_on_exhaustion: allow`
-desde la UI, el LLM no se entera y seguirá generando con los valores del system prompt.
+**Dónde se enforcea:**
+1. `PromptBuilder._format_exit_constraints()` → `format_exit_policy_prompt()` inyecta la
+   instrucción textual al LLM (con warning explícito de que omitir `context_invalidation` bajo
+   `deny` NO es aceptable, porque el loader la defaultea a `true`).
+2. `StrategyIterator._enforce_exit_policy()` (`iterator.py`) → verifica/coerciona el YAML
+   generado ANTES del backtest. Se llama **dos veces** en `_run_iteration`: una vez antes de la
+   validación semántica (`stage="pre_semantic"`) y otra después (`stage="post_semantic"`), porque
+   el retry semántico puede reemplazar el YAML por uno recién generado que nunca pasó por el
+   primer chequeo.
+3. `scripts/llm_generator.py::_validate_exit_constraints()` (CLI `submit` manual) → delega en
+   `exit_policy.exit_policy_violations()`, la misma fuente de verdad que usa el iterator.
 
-**Recomendación (no implementada para evitar regressions en los templates):** Agregar en
-`_format_exit_constraints()` la lógica que mapea `"allow"/"deny"` al valor booleano correspondiente
-y lo emite como restricción explícita al LLM. Ejemplo:
-```python
-ctx_inv = ec.get("context_invalidation")
-if ctx_inv == "allow":
-    lines.append("- **context_invalidation**: true (permitido)")
-elif ctx_inv == "deny":
-    lines.append("- **context_invalidation**: false (prohibido)")
-
-eoe = ec.get("exit_on_exhaustion")
-if eoe == "allow":
-    lines.append("- **exit_on_exhaustion**: true (permitido)")
-elif eoe == "deny":
-    lines.append("- **exit_on_exhaustion**: false (prohibido)")
-```
+**Escape hatch:** un run que quiera dejar la decisión al criterio del LLM (el comportamiento
+"allow" pre-tri-state) debe usar `"optional"` explícito para esa key — no hay otro flag.
 
 **Nota de nomenclatura:** En YAML de estrategias, el campo es `context_invalidation` (sin prefijo
 `exit_on_`). En `ExitConfig` (Python) es `exit_on_context_invalidation`. La conversión ocurre en
-`backend/signals/strategy_loader.py:242` — eso es correcto y no debe cambiarse.
+`backend/signals/strategy_loader.py:242` (y su espejo en
+`backend_nautilus/signals/strategy_loader.py:416`) — eso es correcto y no debe cambiarse. Un bug
+histórico del validador CLI (`_validate_exit_constraints`) leía el nombre Python
+(`ec.get("exit_on_context_invalidation")`) sobre el YAML crudo y nunca disparaba — corregido
+delegando en `exit_policy_violations()` (que opera sobre las keys reales del YAML).
 
 ---
 
