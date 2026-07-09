@@ -377,16 +377,27 @@ def _feed_snapshot(
     # in-place durante el build y NO es hot path. (Benchmark-gated: el deep copy
     # acá agregaba ~20h de overhead al screening — ver design ADR-5.)
     for key, value in values.items():
-        if value is not None:
-            try:
-                safe_value = (
-                    list(value) if isinstance(value, list)
-                    else dict(value) if isinstance(value, dict)
-                    else value
-                )
-                registry.set(key, safe_value)
-            except Exception:
-                ctx.dropped_values += 1
+        if value is None:
+            # G1 fix: inject None explicitly instead of skipping the key.
+            # The per-strategy registry is a single mutable object reused
+            # across every snapshot fed to this context — skipping None
+            # left a key FROZEN at its last non-None value across a
+            # value->None transition in the replay (e.g. cvd_divergence_5m
+            # "BULLISH" -> None), so TriggerEvaluator could read a stale
+            # value the fresh replay never actually holds at that
+            # timestamp (cache-only false-positive signal). The registry
+            # must mirror the decoded snapshot exactly on every pass.
+            registry.set(key, None)
+            continue
+        try:
+            safe_value = (
+                list(value) if isinstance(value, list)
+                else dict(value) if isinstance(value, dict)
+                else value
+            )
+            registry.set(key, safe_value)
+        except Exception:
+            ctx.dropped_values += 1
 
     # FIDELITY (source fix applied): OHLCVActor.on_bar now publishes ohlcv_close
     # from the just-closed bar BEFORE BarSnapshotActor captures the registry (both
