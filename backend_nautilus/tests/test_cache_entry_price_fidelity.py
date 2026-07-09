@@ -70,7 +70,10 @@ class _PositionStrategy:
     def on_price_update(self, price, ts_ms):
         self.prices_seen.append(price)
 
-    def _check_exit_at_price(self, price, ts_ms):
+    def _check_exit_at_price(self, price, ts_ms, skip_condition_exits=False):
+        # skip_condition_exits added by the #212 C2 cache-lane debias (True on the
+        # seg_low/seg_high passes, False on seg_close); this stub never exits, so it
+        # still observes all three prices regardless.
         return False  # never exit → see all three (low, high, close) prices
 
     def _evaluate(self, ts_ms):

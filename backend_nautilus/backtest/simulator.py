@@ -77,6 +77,12 @@ class SimulatedTrade:
     # HIGH — it is NOT the per-leg ROE. This is intentional: the two legs' pnl_pct
     # then SUM to the correct blended trade return (dollar pnl_net, fees, and equity
     # are all exact per leg). Do NOT read a single partial leg's pnl_pct as its ROE.
+    #
+    # For a true per-leg ROE, read ``pnl_pct_per_leg`` (below): it divides pnl_net
+    # by the capital ATTRIBUTABLE to that leg (capital_at_entry scaled by the leg's
+    # notional fraction), so a partial reads the leg's actual return, higher in
+    # magnitude than pnl_pct. It is DISPLAY-ONLY (exactly like pnl_pct) and is NEVER
+    # fed into equity/sizing/metrics — those stay on the dollar pnl_net.
     duration_seconds: Optional[float] = None
     max_favorable: Optional[float] = None   # MFE en USDT
     max_adverse: Optional[float] = None     # MAE en USDT (negativo)
@@ -86,6 +92,10 @@ class SimulatedTrade:
     leverage: int = 1
     capital_at_entry: float = 0.0     # capital cuando se abrió la posición original
     is_partial: bool = False          # True si es un cierre parcial (TP1)
+    # C (D2 follow-up): per-leg ROE = pnl_net / leg_capital * 100 (display-only,
+    # additive). See the pnl_pct docstring above. Default 0.0 keeps every existing
+    # constructor / snapshot / test unchanged.
+    pnl_pct_per_leg: float = 0.0
 
     @property
     def is_winner(self) -> bool:
@@ -104,6 +114,7 @@ class SimulatedTrade:
             "pnl_gross": self.pnl_gross,
             "pnl_net": self.pnl_net,
             "pnl_pct": self.pnl_pct,
+            "pnl_pct_per_leg": self.pnl_pct_per_leg,  # C: additive per-leg ROE (display-only)
             "duration_seconds": self.duration_seconds,
             "max_favorable": self.max_favorable,
             "max_adverse": self.max_adverse,
@@ -377,6 +388,28 @@ class TradeSimulator:
 
     # ── Internals: cierre total ────────────────────────────────────────────
 
+    @staticmethod
+    def _calc_pnl_pct_per_leg(
+        pnl_net: float,
+        capital_at_entry: float,
+        leg_notional: float,
+        full_notional: float,
+    ) -> float:
+        """C (D2 follow-up): per-leg ROE = pnl_net / leg_capital * 100.
+
+        ``leg_capital`` is the entry capital ATTRIBUTABLE to this leg: for a full
+        close it equals ``capital_at_entry`` (leg_notional == full_notional → ratio
+        1.0); for a partial/remainder it is ``capital_at_entry`` scaled by that
+        leg's notional fraction. Display-only, never fed into equity/sizing/metrics.
+        Guards div-by-zero (non-positive capital or notional → 0.0).
+        """
+        if capital_at_entry <= 0 or full_notional <= 0:
+            return 0.0
+        leg_capital = capital_at_entry * (leg_notional / full_notional)
+        if leg_capital <= 0:
+            return 0.0
+        return pnl_net / leg_capital * 100
+
     def _close_position(
         self, price: float, timestamp: float, reason: str
     ) -> SimulatedTrade:
@@ -419,6 +452,10 @@ class TradeSimulator:
         # A1 defensive guard (mirror _calc_pnl_pct entry_price==0): a wiped-to-0
         # capital_at_entry must not raise ZeroDivisionError.
         pnl_pct = (pnl_net / trade.capital_at_entry * 100) if trade.capital_at_entry > 0 else 0.0
+        # C: additive per-leg ROE (display-only). leg_notional = remaining notional.
+        pnl_pct_per_leg = self._calc_pnl_pct_per_leg(
+            pnl_net, trade.capital_at_entry, notional, trade.position_size_usdt
+        )
         duration = (timestamp - trade.entry_time) / 1000
 
         # Si hubo cierre parcial previo, generar trade separado para el remanente.
@@ -444,6 +481,7 @@ class TradeSimulator:
                 pnl_gross=pnl_gross,
                 pnl_net=pnl_net,
                 pnl_pct=pnl_pct,
+                pnl_pct_per_leg=pnl_pct_per_leg,
                 duration_seconds=duration,
                 max_favorable=trade.max_favorable,
                 max_adverse=trade.max_adverse,
@@ -464,6 +502,7 @@ class TradeSimulator:
             trade.pnl_gross = pnl_gross
             trade.pnl_net = pnl_net
             trade.pnl_pct = pnl_pct
+            trade.pnl_pct_per_leg = pnl_pct_per_leg
             trade.duration_seconds = duration
             close_trade = trade
 
@@ -562,6 +601,10 @@ class TradeSimulator:
         # A1 defensive guard (mirror _calc_pnl_pct entry_price==0): a wiped-to-0
         # capital_at_entry must not raise ZeroDivisionError.
         pnl_pct = (pnl_net / trade.capital_at_entry * 100) if trade.capital_at_entry > 0 else 0.0
+        # C: additive per-leg ROE (display-only). leg_notional = partial_notional.
+        pnl_pct_per_leg = self._calc_pnl_pct_per_leg(
+            pnl_net, trade.capital_at_entry, partial_notional, trade.position_size_usdt
+        )
         duration = (timestamp - trade.entry_time) / 1000
 
         # Crear trade parcial para el historial
@@ -582,6 +625,7 @@ class TradeSimulator:
             pnl_gross=pnl_gross,
             pnl_net=pnl_net,
             pnl_pct=pnl_pct,
+            pnl_pct_per_leg=pnl_pct_per_leg,
             duration_seconds=duration,
             max_favorable=trade.max_favorable,
             max_adverse=trade.max_adverse,
