@@ -33,6 +33,9 @@ class LiveConfig:
         leverage:        Leverage multiplier (1-125).
         slippage_pct:    Simulated slippage per trade side (0.01 = 0.01%).
         taker_fee:       Simulated taker fee (0.00055 = 0.055%).
+        paper_maker_fee_rate: Simulated maker fee for the paper instrument
+                         (0.0002 = 0.02%); distinct from taker so native LIMIT
+                         bracket exits (if ever enabled in paper) match backtest.
 
         execution_mode:  "nautilus_trade_fill" (native Sandbox/SimulatedExchange path,
                          canonical default for paper) or "compat_fixed_slippage"
@@ -69,6 +72,15 @@ class LiveConfig:
     # the exchange level (fills at market price, no directional adverse slippage).
     paper_slippage_bps: float = 0.0  # Adverse slippage in basis points (BUY: +bps, SELL: -bps)
     paper_fee_rate: float = 0.00055  # Taker fee rate (0.00055 = 0.055%); embedded in instrument
+    # Group 5a fix: distinct maker fee for the paper instrument. Entries are
+    # always taker (MARKET), so this was latent while paper pins
+    # _native_bracket_exits=False (all exits are also MARKET => taker). But
+    # backtest uses a distinct, LOWER maker fee (Binance maker ~0.02% vs taker
+    # ~0.055%) for native LIMIT bracket exits (ADR-0009). If native LIMIT
+    # bracket exits are ever enabled in paper, maker==taker here would
+    # overcharge paper vs backtest — a silent PnL divergence. Defaults to the
+    # Binance BTCUSDT-PERP maker fee (0.02%), NOT paper_fee_rate.
+    paper_maker_fee_rate: float = 0.0002  # Maker fee rate (0.0002 = 0.02%); embedded in instrument
 
     # Execution carrier for paper (this SDD: nautilus-paper-native-same-path).
     # LiveConfig is the single source for paper path (CLI, routes, runner).

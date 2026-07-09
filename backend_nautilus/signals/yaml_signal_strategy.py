@@ -1396,12 +1396,14 @@ class YAMLSignalStrategy(Strategy):
 
         For unit testing without a kernel, mock this method on the strategy instance.
 
-        LIMITATION (first slice): quantity is a placeholder (~0.1% of a default
-        $500 capital at 5x leverage). Real sizing requires portfolio/capital
-        integration (self.portfolio) which is only available inside a kernel.
-        This will be resolved in the portfolio/fill extraction slice.
+        Quantity is sized from the actual native equity/capital (see
+        ``_native_entry_quantity``), not a placeholder — this method quantizes
+        it, validates it against min_notional/ExecutionGate, submits a native
+        MARKET order, and detects sync-terminal denial/rejection (see the
+        OrderStatus check after ``submit_order``) so a venue-refused entry
+        never gets treated as an accepted position.
         """
-        from nautilus_trader.model.enums import OrderSide
+        from nautilus_trader.model.enums import OrderSide, OrderStatus
         from nautilus_trader.model.objects import Quantity
 
         side = OrderSide.BUY if sig.type == SignalType.LONG else OrderSide.SELL
@@ -1420,11 +1422,15 @@ class YAMLSignalStrategy(Strategy):
             # Submitting a 0-qty order produces undefined ledger behaviour in
             # Nautilus. Release the position lock so future entries can proceed
             # once equity is replenished (e.g. by a subsequent profitable trade).
+            _cfg = self._config.backtest_config or BacktestConfig(strategy_file="")
             logger.warning(
-                "[native][%s] Skipping entry: non-positive qty (equity=%.2f price=%.2f)",
+                "[native][%s] Skipping entry: non-positive qty "
+                "(equity=%.2f price=%.2f leverage=%s position_size_pct=%s)",
                 sig.strategy_name,
                 self._native_current_equity,
                 price,
+                getattr(_cfg, "leverage", None),
+                getattr(sig, "position_size_pct", None),
             )
             self._current_position = None  # release FR-POS-1 lock
             self._pending_native_entry = None  # discard stale pending metadata (FIX C)
@@ -1518,6 +1524,38 @@ class YAMLSignalStrategy(Strategy):
                 type(exc).__name__,
                 exc,
             )
+            self._rollback_tentative_native_entry()
+            return False
+
+        # Group 1a fix: Nautilus can dispatch OrderDenied/OrderRejected
+        # SYNCHRONOUSLY inside submit_order() (e.g. qty > instrument.max_quantity
+        # denies inline, before submit_order() returns). When that happens the
+        # sync on_order_denied/on_order_rejected callback already ran
+        # _handle_exit_rejection, but at THIS point in time (still inside
+        # _submit_native_entry, before _evaluate consumes the D1 counters and
+        # arms the refund snapshot) that refund was a no-op — the entry never
+        # actually opened at the venue. If we blindly returned True here,
+        # _evaluate would treat a DENIED/REJECTED order as an accepted entry:
+        # consume daily_count, start cooldown, append an orphan signal for a
+        # position that was never opened. Live denies the SAME order ASYNC
+        # (after consumption), so the refund path fires there and the counters
+        # ARE returned — leaving backtest (sync deny, no refund) permanently
+        # divergent from live (async deny, refunded) unless we catch the sync
+        # case here too.
+        #
+        # Discriminator: order.status, NOT `self._pending_native_entry is None`.
+        # A SYNC FILL also nulls `_pending_native_entry` (on_order_filled), so
+        # gating on that attribute would false-negative a real fill as a
+        # rejection and under-count an opened position. Only order.status
+        # distinguishes "filled inline" from "denied/rejected inline".
+        # getattr default (None) mirrors the file-wide defensive pattern for
+        # lightweight test doubles that omit `.status` entirely — a real
+        # Nautilus Order always exposes `.status`, so this only affects units
+        # that pre-date this fix and never model a sync deny/reject.
+        if getattr(order, "status", None) in (OrderStatus.DENIED, OrderStatus.REJECTED):
+            # The sync callback already rolled back + refunded (idempotent);
+            # call again defensively in case the callback path was skipped
+            # (e.g. a harness that drives status without dispatching events).
             self._rollback_tentative_native_entry()
             return False
         return True
@@ -3030,6 +3068,37 @@ class YAMLSignalStrategy(Strategy):
         reason = getattr(event, "reason", "unknown")
         client_order_id = getattr(event, "client_order_id", None)
         self._handle_exit_rejection("denied", reason, client_order_id=client_order_id)
+
+    def on_order_canceled(self, event: Any) -> None:
+        """Maneja OrderCanceled de Nautilus para órdenes en vuelo (entrada o salida).
+
+        Group 1b fix: without this handler a live/paper entry MARKET order that
+        terminally CANCELS (e.g. venue outage) left ``_current_position`` a
+        phantom + ``_pending_native_entry`` set forever (strategy wedged) and
+        the D1 daily/cooldown counters never refunded. Routes through
+        ``_handle_exit_rejection`` — verified safe: that method only refunds an
+        ENTRY when ``_pending_native_exit is None and _pending_native_entry is
+        not None`` (exactly the in-flight-entry window); a routine bracket
+        SL/TP leg cancel on position close has BOTH None and falls through to
+        the existing bracket-id logging branch (safe no-op), never refunding a
+        non-existent entry.
+        """
+        reason = getattr(event, "reason", "unknown")
+        client_order_id = getattr(event, "client_order_id", None)
+        self._handle_exit_rejection("canceled", reason, client_order_id=client_order_id)
+
+    def on_order_expired(self, event: Any) -> None:
+        """Maneja OrderExpired de Nautilus para órdenes en vuelo (entrada o salida).
+
+        Same rationale/routing safety as ``on_order_canceled`` (Group 1b fix):
+        an IOC/GTD entry order that terminally EXPIRES must roll back the
+        tentative entry state and refund the D1 counters exactly like a
+        rejection/denial/cancel. ``reason`` may be absent on an expiry event
+        (no venue-provided reason), hence the "unknown" default.
+        """
+        reason = getattr(event, "reason", "unknown")
+        client_order_id = getattr(event, "client_order_id", None)
+        self._handle_exit_rejection("expired", reason, client_order_id=client_order_id)
 
     def _handle_exit_rejection(
         self, rejection_type: str, reason: Any, *, client_order_id: Any = None
