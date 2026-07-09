@@ -60,6 +60,36 @@ HEALTH_INTERVAL_S = 30       # segundos entre health checks
 HEALTH_TIMEOUT_S = 5         # timeout HTTP para el health check
 BACKEND_STARTUP_WAIT_S = 30  # tiempo máximo esperando que el backend arranque
 RECORDER_WARM_WAIT_S = 10    # espera tras arranque (conexiones WS de Binance)
+
+
+def _env_nonneg_int(name: str, default: int) -> int:
+    """Non-negative int from a PROCESS env var, else the default. (Read from
+    os.environ, NOT .env — same convention as the L2 recorder tuning vars.)"""
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        parsed = int(raw.strip())
+    except ValueError:
+        return default
+    return parsed if parsed >= 0 else default
+
+
+# ── Backend RSS proactive recycle (fixes A — heap-leak safety net) ────────────
+# The backend heap leaks (~430MB → several GB over hours), degrading the hot path
+# and eventually crashing/OOMing. Until the leak's root cause is profiled, recycle
+# the backend GRACEFULLY once its RSS crosses BACKEND_RSS_RECYCLE_MB — while it is
+# still RESPONSIVE, so the flush+restart is clean (not the forced-recycle path).
+# Default 2500 MB sits below the graceful-restart-abort onset observed in the 12h
+# run (~2.85-3.05GB, where the backend was too degraded to flush cleanly); at the
+# observed ~1GB/h growth the 30s health-check cadence catches the crossing well
+# before that point. rss_recycle restarts DO count toward the shared 3-in-10min
+# cooldown (any restart = churn), but the uptime grace (>= cooldown window) keeps
+# routine recycles from self-tripping it. Process-env tunable:
+# BACKEND_RSS_RECYCLE_MB=0 disables it; BACKEND_RSS_RECYCLE_MIN_UPTIME_S is a grace
+# so a just-(re)started backend that hasn't leaked yet is never cycled.
+BACKEND_RSS_RECYCLE_MB = _env_nonneg_int("BACKEND_RSS_RECYCLE_MB", 2500)
+BACKEND_RSS_RECYCLE_MIN_UPTIME_S = _env_nonneg_int("BACKEND_RSS_RECYCLE_MIN_UPTIME_S", 1800)
 RECORDER_RETRY_COUNT = 3     # intentos para iniciar el recorder
 RECORDER_RETRY_WAIT_S = 5    # segundos entre intentos del recorder
 COOLDOWN_RESTARTS = 3        # número de reinicios que activa cooldown
@@ -180,6 +210,9 @@ def _load_state() -> dict:
             state.setdefault("last_restart_reason", None)
             state.setdefault("confirm_stop_abort_streak", 0)
             state.setdefault("last_forced_recycle_at", None)
+            state.setdefault("backend_started_at", None)
+            state.setdefault("last_rss_recycle_at", None)
+            state.setdefault("rss_recycle_count", 0)
             return state
         except Exception:
             pass
@@ -203,6 +236,9 @@ def _load_state() -> dict:
         "l2_recorder_not_running_count": 0,
         "confirm_stop_abort_streak": 0,
         "last_forced_recycle_at": None,
+        "backend_started_at": None,
+        "last_rss_recycle_at": None,
+        "rss_recycle_count": 0,
     }
 
 
@@ -1132,6 +1168,7 @@ def _restart_backend(state: dict, initial_startup: bool = False, reason: str | N
     logger.info("Lanzando uvicorn (logs en %s)...", BACKEND_LOG_PATH.name)
     proc = _start_uvicorn()
     state["backend_pid"] = proc.pid
+    state["backend_started_at"] = _now_iso()  # for the RSS-recycle uptime grace
     logger.info("Uvicorn lanzado (PID %d)", proc.pid)
     if not initial_startup:
         if reason is None:
@@ -1780,6 +1817,89 @@ def _graceful_shutdown(state: dict) -> None:
                 pass
 
 
+def _get_process_rss_mb(pid: int) -> float | None:
+    """Return the process resident set size in MB via PowerShell Get-Process, or
+    None if it can't be read.
+
+    Emits the RAW int64 byte count and divides in Python — NOT PowerShell's
+    ``[math]::Round(.../1MB,1)``, whose output uses the system culture's decimal
+    separator (a comma-decimal locale like es-* yields ``"2600,5"`` and breaks
+    float(), silently disabling the whole safety net on the owner's machine).
+    Read-only; logs at DEBUG on failure; never raises."""
+    try:
+        r = subprocess.run(
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command",
+             f"$p = Get-Process -Id {int(pid)} -ErrorAction SilentlyContinue; "
+             "if ($p) {$p.WorkingSet64}"],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=10,
+        )
+        out = (r.stdout or "").strip()
+        if not out:
+            logger.debug("RSS: Get-Process sin datos para PID %s (rc=%s)", pid, r.returncode)
+            return None
+        return int(out) / (1024 * 1024)  # int64 bytes → MB, locale-independent
+    except Exception as e:  # noqa: BLE001 — a metrics read must never break the loop
+        logger.debug("RSS: no se pudo leer el RSS del PID %s: %s", pid, e)
+        return None
+
+
+def _maybe_rss_recycle(state: dict) -> bool:
+    """Proactively recycle a healthy-but-bloated backend before its heap leak
+    degrades the hot path or crashes it (fixes A — safety net). Returns True if a
+    recycle was performed (the caller should ``continue`` the loop). No-op when
+    disabled (threshold 0), when the backend is too young (uptime grace), or when
+    RSS can't be measured. Runs only in the HEALTHY branch, so confirm_stop can
+    flush cleanly and the graceful restart succeeds without a forced recycle."""
+    if BACKEND_RSS_RECYCLE_MB <= 0:
+        return False
+    backend_pid = state.get("backend_pid")
+    if (not backend_pid or not _pid_alive(backend_pid)
+            or not _is_pid_trusted_backend(backend_pid)):
+        return False  # only ever recycle a live, project-owned backend
+    # Uptime grace — FAIL-SAFE: an unknown/unparsable start time means we cannot
+    # prove the backend is old enough, so we do NOT recycle (never cycle blindly).
+    started_at = state.get("backend_started_at")
+    if not started_at:
+        return False
+    try:
+        age_s = time.time() - datetime.fromisoformat(started_at).timestamp()
+    except (ValueError, TypeError):
+        return False
+    if age_s < BACKEND_RSS_RECYCLE_MIN_UPTIME_S:
+        return False
+    rss_mb = _get_process_rss_mb(backend_pid)
+    if rss_mb is None or rss_mb < BACKEND_RSS_RECYCLE_MB:
+        return False
+
+    logger.warning(
+        "Backend RSS %.0fMB ≥ umbral %dMB — reciclando proactivamente (red de "
+        "seguridad anti-leak; restart graceful mientras el backend aún responde)",
+        rss_mb, BACKEND_RSS_RECYCLE_MB,
+    )
+    state["last_restart_reason"] = "rss_recycle"
+    _save_state(state)
+    if _restart_backend(state, reason="rss_recycle"):
+        # Record only on SUCCESS. rss_recycle_count is the operator's leak signal:
+        # a rising count = the underlying leak is still there (see `status`).
+        state["last_rss_recycle_at"] = _now_iso()
+        state["rss_recycle_count"] = state.get("rss_recycle_count", 0) + 1
+        _save_state(state)
+        logger.info(
+            "Backend reciclado por RSS exitosamente (reinicio #%d, recycle RSS #%d, "
+            "RSS previo %.0fMB)",
+            state.get("restart_count", 0), state["rss_recycle_count"], rss_mb,
+        )
+        _ensure_recorder(state)
+        _ensure_l2_raw_recorder(state)
+    else:
+        logger.error(
+            "Recycle por RSS: reinicio fallido — se reintentará en el siguiente ciclo"
+        )
+        _save_state(state)
+    return True
+
+
 def _run_supervisor_loop() -> None:
     """Bucle principal: health check cada 30s, reinicio automático, cooldown."""
     global _stop_flag
@@ -1837,6 +1957,10 @@ def _run_supervisor_loop() -> None:
     if data is not None and data.get("healthy", False):
         if backend_trust.status == "trusted" and listening_pid:
                 state["backend_pid"] = listening_pid
+                # Adoption time as the uptime baseline for the RSS-recycle grace:
+                # we don't know when this pre-existing backend actually started, so
+                # give it a fresh grace window (conservative — never less grace).
+                state["backend_started_at"] = _now_iso()
                 _save_state(state)
                 logger.info("Backend ya corriendo (PID %d) — no se necesita reinicio", listening_pid)
                 _ensure_recorder(state)
@@ -1961,7 +2085,16 @@ def _run_supervisor_loop() -> None:
             if healthy:
                 state["hot_path_degraded_count"] = 0
                 state["backend_no_response_count"] = 0  # reset — we got a response
-                state["confirm_stop_abort_streak"] = 0  # backend recovered → deadlock over
+                _save_state(state)
+
+                # Fix A: recycle a bloated-but-still-responsive backend BEFORE
+                # clearing the abort streak, so a recycle whose confirm_stop keeps
+                # aborting still accumulates toward the Fix-B forced recycle instead
+                # of resetting to 0 on every healthy poll (would loop forever).
+                # Pre-empts the heap-leak → hot-path degradation → crash spiral.
+                if _maybe_rss_recycle(state):
+                    continue
+                state["confirm_stop_abort_streak"] = 0  # healthy & not recycling → deadlock over
                 _save_state(state)
 
                 # ── Recorder control (port already confirmed trusted above) ──
@@ -2385,6 +2518,16 @@ def cmd_status() -> None:
         print(
             f" ⚠️  Último forced recycle: {forced_recycle_at.replace('T', ' ')} "
             "(posible pérdida de buffer)"
+        )
+
+    # RSS recycle (fixes A) — graceful, no data loss. A RISING count is the
+    # operator's signal that the underlying heap leak is still present.
+    rss_recycle_at = state.get("last_rss_recycle_at")
+    if rss_recycle_at:
+        rss_count = state.get("rss_recycle_count", 0)
+        print(
+            f" ♻️  RSS recycles: {rss_count} (último: "
+            f"{rss_recycle_at.replace('T', ' ')}, graceful)"
         )
 
     print(sep)
