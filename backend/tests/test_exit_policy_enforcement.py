@@ -125,12 +125,33 @@ def test_check_allow_true_no_error():
 
 
 @pytest.mark.parametrize("policy_value", ["allow", "optional"])
-def test_check_allow_optional_absent_coerces_to_false(policy_value):
+def test_check_allow_optional_absent_does_not_coerce(policy_value):
+    """Sin política 'deny' no hay nada que enforcear: el YAML pasa intacto.
+
+    Coercionar acá apagaría `context_invalidation` (la red de seguridad macro del
+    motor de señales) en runs que nunca pidieron eso — ver DEFAULT_POLICY.
+    """
     yaml_dict = {"exit_config": {}}
     result_dict, errors = check_exit_policy(yaml_dict, _policy(policy_value, policy_value))
     assert errors == []
-    assert result_dict["exit_config"]["context_invalidation"] is False
-    assert result_dict["exit_config"]["exit_on_exhaustion"] is False
+    assert result_dict["exit_config"] == {}
+
+
+@pytest.mark.parametrize("policy_value", ["allow", "optional"])
+def test_check_allow_optional_never_rejects_true(policy_value):
+    yaml_dict = {"exit_config": {"context_invalidation": True, "exit_on_exhaustion": True}}
+    result_dict, errors = check_exit_policy(yaml_dict, _policy(policy_value, policy_value))
+    assert errors == []
+    assert result_dict["exit_config"]["context_invalidation"] is True
+
+
+def test_check_absent_policy_keys_do_not_enforce():
+    """Un run programático/legacy sin `exit_constraints` no debe rechazar un YAML
+    que use `context_invalidation: true`. Ausencia de política != 'deny'."""
+    yaml_dict = {"exit_config": {"context_invalidation": True}}
+    result_dict, errors = check_exit_policy(yaml_dict, normalize_exit_policy({}))
+    assert errors == []
+    assert result_dict["exit_config"]["context_invalidation"] is True
 
 
 def test_check_exit_policy_idempotent():

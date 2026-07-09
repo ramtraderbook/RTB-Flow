@@ -24,6 +24,10 @@ import yaml
 # Para los tests no necesitamos que los indicadores existan en el IndicatorRegistry
 # (usamos validate_strategy_dict sin registry en los mocks).
 
+# `context_invalidation: false` en los fixtures no es incidental: LLMRunConfig defaultea
+# esa key a política "deny" (models.py::default_llm_exit_constraints), y el iterator la
+# enforcea (exit_policy.check_exit_policy). Un fixture con `true` sería rechazado con
+# FAIL_VALIDATE antes de llegar a la validación semántica que estos tests ejercitan.
 _VALID_YAML_MOMENTUM = """\
 name: test_momentum_valid
 direction: LONG
@@ -51,7 +55,7 @@ exit_config:
     sl_pct: 0.5
   take_profit:
     tp1_pct: 0.8
-  context_invalidation: true
+  context_invalidation: false
   max_hold_seconds: 1800
 """
 
@@ -72,7 +76,7 @@ required_conditions:
 exit_config:
   stop_loss:
     sl_pct: 0.5
-  context_invalidation: true
+  context_invalidation: false
   max_hold_seconds: 1800
 """
 
