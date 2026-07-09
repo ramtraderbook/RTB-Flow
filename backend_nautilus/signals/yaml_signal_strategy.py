@@ -1978,6 +1978,10 @@ class YAMLSignalStrategy(Strategy):
                 try:
                     self.cancel_order(order)
                 except Exception as exc:
+                    # The cancel never reached the venue, so no OrderCanceled/
+                    # OrderExpired event will arrive to discard this cid — drop it
+                    # now so the routine-cancel set cannot leak on a cancel failure.
+                    self._native_routine_cancel_ids.discard(str(cid))
                     logger.warning("[native][bracket] cancel %s failed: %s", cid, exc)
         self._bracket_sl_id = None
         self._bracket_tp1_id = None
@@ -3190,14 +3194,19 @@ class YAMLSignalStrategy(Strategy):
         # re-assert close_all_positions, and it must never be mistaken for a
         # genuine ENTRY cancel/expire (those cids are never added to this set,
         # so they fall through to the refund/rollback branch below unchanged).
-        if client_order_id is not None:
+        # Gate on the terminal-cancel event types only: a stray REJECTED/DENIED for
+        # a tracked cid must still surface via the bracket-id CRITICAL/WARNING branch
+        # below (position-unprotected), never be silently swallowed here. Only a
+        # genuine CANCELED/EXPIRED for a strategy-initiated leg is a routine no-op.
+        if client_order_id is not None and rejection_type in ("canceled", "expired"):
             _routine_cid = str(client_order_id)
             _routine_ids = getattr(self, "_native_routine_cancel_ids", set())
             if _routine_cid in _routine_ids:
                 _routine_ids.discard(_routine_cid)
                 logger.debug(
-                    "[native][bracket] routine leg %s (reason=%s) — "
+                    "[native][bracket] routine leg %s %s (reason=%s) — "
                     "strategy-initiated cancel, ignoring",
+                    _routine_cid,
                     rejection_type,
                     reason,
                 )
