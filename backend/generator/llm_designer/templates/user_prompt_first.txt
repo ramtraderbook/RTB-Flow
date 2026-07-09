@@ -13,9 +13,14 @@ Necesito que diseñes una estrategia de trading algorítmico para BTCUSDT Perpet
 
 {fitness_targets_text}
 
-## Restricciones de salida
+## Restricciones de salida (incluye EXIT POLICY — ver abajo)
 
 {exit_constraints_text}
+
+Las líneas marcadas "política: allow/optional/deny" arriba son la **EXIT POLICY** de
+este run — son AUTORITATIVAS y tienen prioridad sobre cualquier default de
+`context_invalidation`/`exit_on_exhaustion` que aparezca en los ejemplos del system
+prompt.
 
 ## ALLOWED INDICATORS — SOLO USA ESTOS, cualquier otro será rechazado
 
@@ -68,7 +73,7 @@ Nunca uses un módulo que no aparezca en [{allowed_modules_text}].
 2. Usa 1-2 indicadores en `required_conditions` (AND lógico) — deben ser señales core de alta confianza, pero SIN sobrefiltrar.
 3. Agrega 2-4 opciones en `optional_conditions` con `min_required: 1` o `2` según complejidad. Prioriza generar suficientes trades.
 4. El SL debe estar entre {sl_range_text} dentro de `exit_config.stop_loss`.
-5. Usa `context_invalidation: false` en el exit_config (para estrategias scalping/intraday 5m/15m/1h — el trigger ya define la tesis).
+5. Para `context_invalidation` y `exit_on_exhaustion` en el exit_config, seguí la **EXIT POLICY** de la sección "Restricciones de salida" de arriba — es autoritativa sobre cualquier ejemplo del system prompt. Siempre emití ambos campos explícitos, nunca los omitas.
 6. NO incluyas `position_size` — se inyecta automáticamente.
 7. `stop_loss` VA DENTRO de `exit_config`, nunca como campo top-level.
 8. NO uses campo `timeframe` en ninguna condición — el timeframe ya está en el nombre del indicador.

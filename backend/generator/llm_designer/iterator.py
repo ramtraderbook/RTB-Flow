@@ -29,6 +29,10 @@ from backend.generator.nautilus_indicator_gate import (
     build_unsupported_error_message,
 )
 from backend.generator.llm_designer.context_manager import ContextManager
+from backend.generator.llm_designer.exit_policy import (
+    check_exit_policy,
+    normalize_exit_policy,
+)
 from backend.generator.llm_designer.models import (
     DesignerConfig,
     IterationOutcome,
@@ -1495,6 +1499,19 @@ class StrategyIterator:
             return result
         t_validate = time.time() - t_validate_start
 
+        # ── 5a2. Exit policy enforcement (context_invalidation / exit_on_exhaustion) ──
+        yaml_dict, result, exit_policy_early_return = await self._enforce_exit_policy(
+            yaml_dict=yaml_dict,
+            result=result,
+            iteration=iteration,
+            t0=t0,
+            t_llm_call=t_llm_call,
+            t_parse=t_parse,
+            t_validate=t_validate,
+        )
+        if exit_policy_early_return:
+            return result
+
         # ── 5b. Validación semántica (R01-R08 + RA01 del arquetipo) ──────────
         # Hasta `semantic_repair_attempts` reintentos si falla la validación semántica.
         # Configurable en DesignerConfig.semantic_repair_attempts (default 1).
@@ -1513,6 +1530,23 @@ class StrategyIterator:
             max_retries=_sem_retries,
         )
         if semantic_early_return:
+            return result
+
+        # ── 5b2. Re-enforce exit policy ──────────────────────────────────────
+        # El retry semántico puede REEMPLAZAR yaml_dict por un YAML recién generado
+        # por el LLM, que no pasó por el chequeo de 5a2. Sin este segundo pase, esa
+        # rama devolvería la política del usuario a la nada. `check_exit_policy` es
+        # idempotente: en el camino sin retry esto es un no-op.
+        yaml_dict, result, exit_policy_early_return = await self._enforce_exit_policy(
+            yaml_dict=yaml_dict,
+            result=result,
+            iteration=iteration,
+            t0=t0,
+            t_llm_call=t_llm_call,
+            t_parse=t_parse,
+            t_validate=t_validate,
+        )
+        if exit_policy_early_return:
             return result
 
         # ── 5c. Fire-rate guard (guidance → enforcement) ─────────────────────
@@ -1862,6 +1896,59 @@ class StrategyIterator:
             )
 
         return errors
+
+    async def _enforce_exit_policy(
+        self,
+        yaml_dict: dict,
+        result: IterationResult,
+        iteration: int,
+        t0: float,
+        t_llm_call: float,
+        t_parse: float,
+        t_validate: float,
+    ) -> tuple[dict, IterationResult, bool]:
+        """Aplica la política tri-state de exits del usuario sobre el YAML del LLM.
+
+        El usuario configura `context_invalidation` y `exit_on_exhaustion` como
+        allow/optional/deny desde el frontend del Generator (`run.exit_constraints`).
+        El prompt ya le pide al LLM emitirlas explícitas, pero un LLM no es un
+        contrato: acá se verifica y, si hace falta, se coerciona el YAML ANTES del
+        backtest. Sin esto el runtime hereda en silencio el default `true` de
+        `context_invalidation` del strategy_loader cuando el LLM omite el campo.
+
+        Idempotente: correrla dos veces sobre el mismo dict no cambia nada.
+
+        Returns:
+            (yaml_dict coercionado, result, early_return) — si `early_return` es
+            True el llamador debe retornar `result` (FAIL_VALIDATE ya persistido).
+        """
+        yaml_dict, errors = check_exit_policy(
+            yaml_dict, normalize_exit_policy(self._run.exit_constraints)
+        )
+        if not errors:
+            return yaml_dict, result, False
+
+        numbered = "\n".join(f"{i+1}. {e}" for i, e in enumerate(errors))
+        result.error_msg = f"Previous YAML was rejected by validator:\n{numbered}"
+        result.outcome = IterationOutcome.FAIL_VALIDATE
+        result.filter_failures = errors
+        logger.warning(
+            "[StrategyIterator] FAIL_VALIDATE iter=%d: %s", iteration, result.error_msg
+        )
+        logger.info(
+            "[StrategyIterator][TIMING] iter=%d t_llm_call=%.2fs t_parse=%.2fs "
+            "t_validate=%.2fs outcome=FAIL_VALIDATE total=%.2fs",
+            iteration, t_llm_call, t_parse, t_validate, time.time() - t0,
+        )
+        await self._persist_iteration(result, iteration)
+        await self._persist_rejected(
+            result=result,
+            iteration_number=iteration,
+            rejection_layer="syntactic",
+            rejection_details=result.error_msg,
+            rejection_payload={"errors": errors},
+        )
+        return yaml_dict, result, True
 
     async def _run_semantic_validation_with_retry(
         self,
