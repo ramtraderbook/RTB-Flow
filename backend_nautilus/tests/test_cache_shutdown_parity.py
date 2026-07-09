@@ -195,6 +195,7 @@ class TestCliShutdownEndToEnd:
             cache_dir=str(tmp_path / "cache"),
             chunk_days=30,
             warmup_days=0,
+            imbalance_warmup_days=0,
             workers=1,
             verbose=False,
             dry_run=False,
