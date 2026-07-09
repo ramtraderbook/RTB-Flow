@@ -45,6 +45,38 @@ Cribado (filter candidates)  →  Replay Nautilus (validate finalist PnL)  →  
 - The **Cribado** PnL/WR is approximate by design (it evaluates at 5m-bar granularity, not tick-by-tick). Any cache-backed result is `SCREENING` — re-run finalists with a fresh **Replay Nautilus** (no cache flags) before claiming edge.
 - **Replay compat** exists only as a deterministic baseline for parity tests; it is not faithful to paper/real fills.
 
+> **Ranking-replay warmup continuity (G6, 2026-07-09):** when you re-run a
+> Cribado-screened finalist as a fresh Replay Nautilus (or Replay compat) to
+> validate PnL, that replay **MUST use continuous data with the SAME warmup
+> window as the cache build** (`--warmup-days` matching `build_cache_nautilus.py`'s
+> `--warmup-days` for the chunk the finalist's dates belong to, or a longer
+> continuous lookback). Do NOT day-segment the ranking replay or start it
+> "cold" (`--from` == the target day with no prior days) — indicators that
+> accumulate cross-day history (VWAP weekly, `volume_15m_percentile`,
+> `cvd_divergence` pivots, delta accumulators, OI-derived indicators, etc.)
+> will read as under-seeded (`None` or degraded), diverging silently from
+> what the cache build actually saw. This is the SAME requirement
+> `cache_verify.spot_check_day_against_fresh` already enforces internally
+> (it replays `[chunk_start_day, day]`, never a bare `[day - warmup_days, day]`
+> lookback — see that module's docstring for why the per-chunk constant is
+> insufficient for a mid-chunk day). A day-segmented/cold ranking replay is
+> the single most common way to manufacture a false PnL divergence that has
+> nothing to do with a real cache-vs-replay bug.
+
+> **Signal-parity comparisons must be compat-vs-compat (G7, 2026-07-09):**
+> `backend_nautilus/backtest/cache_verify.py::compare_entry_times()` — the
+> signal-level parity guard for evaluator-lane bugs (see the module's own
+> docstring) — always runs BOTH lanes (cache-eval and fresh replay) in
+> `compat_fixed_slippage`. Never compare a cache-eval run against the DEFAULT
+> native-fill replay (`nautilus_trade_fill`): the cache is hard-restricted to
+> compat (`nautilus_cache.py` raises `Nautilus cache builder supports
+> compat_fixed_slippage only`), and native brackets fill intrabar differently
+> from the compat `TradeSimulator`'s bar-close heuristic — a different exit
+> price changes re-entry timing downstream, producing an apparent entry-time
+> "divergence" that has nothing to do with a real cache-vs-replay bug.
+> `compare_entry_times()` does not expose an `execution_mode` parameter for
+> this reason — it is a correctness requirement, not a configurable knob.
+
 > Nautilus runs a **27-actor canonical plan** (Módulo 3.0 General + 3.1 OrderFlow + 3.3 Technical, including Liquidation/Funding/NetPositions/Changepoint/FlowConfluence). Módulo 3.2 (depth) IS partially ported: up to 4 SCREENING-only depth actors (DepthSnapshot/Wall/Stacking/Exhaustion) are added when a strategy references their keys. Pulling/Spoofing/Layering/Flipping remain unported (tech debt). See `docs/NAUTILUS_STATUS.md` §4 and `docs/BACKTEST_INDICATOR_TIERS.md`.
 
 ---
