@@ -316,6 +316,7 @@ def _run_replay_nautilus() -> list[dict[str, Any]]:
         bars_from_df, make_instrument, trade_ticks_from_df,
     )
     from backend_nautilus.registry.adapter import RegistryAdapter
+    from backend_nautilus.tests._venue_helpers import add_fidelity_venue
 
     instrument_id = InstrumentId.from_str("BTCUSDT-PERP.BINANCE")
     registry = RegistryAdapter()
@@ -360,7 +361,15 @@ def _run_replay_nautilus() -> list[dict[str, Any]]:
         trader_id=TraderId("PARITY-NATIVE-001"),
         logging=LoggingConfig(log_level="ERROR"),
     ))
-    engine.add_venue(
+    # G1 fix: this engine feeds BOTH bars and trade ticks (see add_data below)
+    # and runs the REAL production YAMLSignalStrategy, so — unlike the
+    # TradeTick-only oracles — it was previously exposed to Nautilus's default
+    # bar_execution=True, an optimistic bar-close fill that production
+    # (scripts/run_backtest_nautilus.py) never uses. Apply the same
+    # bar_execution=False, trade_execution=True kwargs production uses so this
+    # parity gate exercises the actual production fill model.
+    add_fidelity_venue(
+        engine,
         venue=Venue("BINANCE"),
         oms_type=OmsType.NETTING,
         account_type=AccountType.MARGIN,
