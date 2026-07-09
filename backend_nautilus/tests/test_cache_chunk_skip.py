@@ -44,6 +44,7 @@ def _make_args(cache_dir: str, force: bool = False, verbose: bool = False) -> ar
         cache_dir=cache_dir,
         chunk_days=30,
         warmup_days=14,
+        imbalance_warmup_days=0,
         workers=1,
         verbose=verbose,
         dry_run=False,

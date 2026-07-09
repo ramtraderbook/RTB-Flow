@@ -200,6 +200,7 @@ def test_warmup_day_success_still_counts_ticks(tmp_path):
         cache_dir=str(cache_dir),
         chunk_days=30,
         warmup_days=1,
+        imbalance_warmup_days=0,
         workers=1,
         verbose=False,
         dry_run=False,
