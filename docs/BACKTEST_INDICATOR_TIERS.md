@@ -110,9 +110,9 @@ está OMITIDA del catálogo → 129 keys advertidas de las 130.
 | RSI | `rsi_{tf}` | **Wilder**, escalado a [0,100] (= RSI clásico/TradingView) |
 | Stochastics | `stoch_{tf}_k/_d` | [0,100] |
 | ROC | `roc_{tf}` | FRACCIÓN (0.002 = +0.2%), no porcentaje |
-| MACD | `macd_{tf}` | solo la línea (EMA12−EMA26); sin signal/histograma |
+| MACD | `macd_{tf}`, `macd_signal_{tf}`, `macd_hist_{tf}` | línea (EMA12−EMA26) + señal (EMA9 de la línea) + histograma (`macd − signal`). Señal/hist se publican al inicializar la EMA9 |
 | EMA/SMA/WMA | `ema_{tf}_20/50/200`, `sma_{tf}_50`, `wma_{tf}_20` | `wma` es WMA lineal real (pesos 1..20), NO una SMA |
-| DMI | `dmi_plus_{tf}`, `dmi_minus_{tf}` | **DI% canónico [0,100]** = `100·Wilder(±DM)/ATR_wilder`, NO ±DM crudo. Sin ADX (follow-up) |
+| DMI / ADX | `dmi_plus_{tf}`, `dmi_minus_{tf}`, `adx_{tf}` | **DI% canónico [0,100]** = `100·Wilder(±DM)/ATR_wilder`, NO ±DM crudo. `adx_{tf}` = Wilder ADX(14) hand-rolled (`_WilderAdx`, NautilusTrader no trae ADX), fuerza de tendencia [0,100] direction-agnostic |
 
 **Convención Wilder (importante):** ATR, RSI, el ATR interno de Keltner y el
 suavizado del DMI usan `ma_type=WILDER` → coinciden con TradingView. Si calibrás
