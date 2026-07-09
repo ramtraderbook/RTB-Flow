@@ -564,7 +564,7 @@ def compare_entry_times(
     instrument_id = InstrumentId.from_str("BTCUSDT-PERP.BINANCE")
 
     # ── Cache-eval path (compat, hard-restricted — see docstring) ──────────
-    _, _, cached_strategy = evaluate_from_nautilus_cache(
+    _, cached_metrics, cached_strategy = evaluate_from_nautilus_cache(
         strategy_name=strategy_name,
         date_from=date_from,
         date_to=date_to,
@@ -577,6 +577,29 @@ def compare_entry_times(
         verbose=False,
     )
     cache_entry_times = _entry_times_from_strategy(cached_strategy)
+
+    # JD-A-004: warn (not fail) when the cache was built with warmup_days > 0.
+    # The fresh compat lane below cold-starts at date_from with NO warmup-tick
+    # replay, while the cache-eval lane consumes indicator state seeded by the
+    # cache builder's warmup replay. Comparing entry times across that
+    # warmup-state mismatch can report spurious divergences that are an
+    # artifact of this function's cold-start fresh lane, not an evaluator bug
+    # — an operator reading a mismatch here must know this before concluding
+    # the evaluator is broken.
+    cache_warmup_days = (cached_metrics.get("cache_stats") or {}).get("warmup_days") or []
+    if any(int(d) > 0 for d in cache_warmup_days):
+        _log.warning(
+            "compare_entry_times(%s): cache was built with warmup_days=%s, but "
+            "the fresh compat replay lane in this function cold-starts at "
+            "date_from=%s with NO warmup-tick replay. Any entry-time "
+            "divergence reported below may be a warmup-state artifact of this "
+            "parity check, not necessarily an evaluator bug — verify against "
+            "a warmup-matched fresh replay before treating a mismatch as a "
+            "regression.",
+            strategy_name,
+            cache_warmup_days,
+            date_from,
+        )
 
     # ── Fresh compat replay over the SAME window ────────────────────────────
     replay_start_ms = int(pd.Timestamp(f"{date_from}T00:00:00Z").timestamp() * 1000)
@@ -607,7 +630,9 @@ def compare_entry_times(
         actors_tick=actors_tick,
     )
 
-    dates = _requested_dates_local(date_from, date_to)
+    from backend_nautilus.backtest.nautilus_cache_evaluator import _requested_dates
+
+    dates = _requested_dates(date_from, date_to)
     dfs = []
     for day in dates:
         agg_path = data_dir / symbol / "aggTrades" / f"{day}.parquet"
@@ -632,14 +657,3 @@ def compare_entry_times(
         fresh_entry_times_ms=fresh_entry_times,
     )
 
-
-def _requested_dates_local(date_from: str, date_to: str) -> list[str]:
-    from datetime import datetime, timedelta, timezone
-
-    dt = datetime.strptime(date_from, "%Y-%m-%d").replace(tzinfo=timezone.utc)
-    dt_end = datetime.strptime(date_to, "%Y-%m-%d").replace(tzinfo=timezone.utc)
-    dates: list[str] = []
-    while dt <= dt_end:
-        dates.append(dt.strftime("%Y-%m-%d"))
-        dt += timedelta(days=1)
-    return dates

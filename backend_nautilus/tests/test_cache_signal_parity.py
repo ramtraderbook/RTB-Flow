@@ -206,6 +206,17 @@ class TestRealDataSignalParity:
             strategies_dir=str(strategies_dir),
         )
 
+        # JD-A-005: this real-data companion check would pass VACUOUSLY if both
+        # lanes produce zero entries (result.matches is trivially True for two
+        # empty lists) — that tells us nothing about parity. Surface the entry
+        # count so a silent zero-entry canary is visible in test output; the
+        # synthetic test above remains the real (non-vacuous) G2 guard.
+        print(
+            f"\n[G2 real-data canary] {strategy_name}: "
+            f"cache_entry_times={len(result.cache_entry_times_ms)} "
+            f"fresh_entry_times={len(result.fresh_entry_times_ms)}"
+        )
+
         assert result.matches, (
             f"Signal parity violation for {strategy_name}: "
             f"only_in_cache={result.only_in_cache} only_in_fresh={result.only_in_fresh}"
