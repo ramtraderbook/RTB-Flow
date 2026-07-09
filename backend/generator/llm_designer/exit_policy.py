@@ -39,6 +39,14 @@ _POLICY_LABELS = {
     "exit_on_exhaustion": "exit_on_exhaustion",
 }
 
+# Valor que asume el `strategy_loader` (Legacy y Nautilus) cuando la key NO está en el
+# `exit_config` del YAML. Solo `context_invalidation` defaultea a True — de ahí que
+# omitirlo bajo política 'deny' sea el caso peligroso que este módulo coerciona.
+LOADER_DEFAULT_WHEN_ABSENT = {
+    "context_invalidation": True,
+    "exit_on_exhaustion": False,
+}
+
 
 def normalize_exit_policy(exit_constraints: dict[str, Any] | None) -> dict[str, str]:
     """Normaliza el override tri-state de `exit_constraints` a una política válida por key.
@@ -70,20 +78,26 @@ def normalize_exit_policy(exit_constraints: dict[str, Any] | None) -> dict[str, 
 def format_exit_policy_prompt(policy: dict[str, str]) -> list[str]:
     """Genera las líneas de prompt (estilo `- **Label**: ...`) que instruyen al LLM.
 
-    En los TRES casos se exige emitir el campo explícitamente en `exit_config` —
-    nunca omitirlo, porque el runtime defaultea `context_invalidation` a `true`
-    cuando está ausente (ver docstring del módulo).
+    En los TRES casos se exige emitir el campo explícitamente en `exit_config`. Para
+    `context_invalidation` omitirlo es además peligroso: el `strategy_loader` lo
+    defaultea a `true` cuando está ausente (ver `LOADER_DEFAULT_WHEN_ABSENT`).
     """
     lines: list[str] = []
     for key in POLICY_KEYS:
         label = _POLICY_LABELS[key]
         pol = policy.get(key, DEFAULT_POLICY)
         if pol == "deny":
+            # Solo `context_invalidation` defaultea a true al omitirse; decirlo de
+            # `exit_on_exhaustion` sería mentirle al LLM.
+            omission_note = (
+                " OMITIR el campo NO es aceptable — el runtime lo defaultea a `true` "
+                "cuando está ausente, lo cual violaría esta política."
+                if LOADER_DEFAULT_WHEN_ABSENT[key]
+                else " Emitilo igual explícito, no lo omitas."
+            )
             lines.append(
                 f"- **{label}** (política: deny): DEBE ir explícito como "
-                f"`{label}: false` en `exit_config`. OMITIR el campo NO es aceptable "
-                f"— el runtime defaultea a `true` cuando está ausente, lo cual "
-                f"violaría esta política."
+                f"`{label}: false` en `exit_config`.{omission_note}"
             )
         elif pol == "allow":
             lines.append(

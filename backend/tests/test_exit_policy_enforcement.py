@@ -47,7 +47,7 @@ def test_normalize_case_insensitive_and_strips_whitespace():
     assert result["context_invalidation"] == "allow"
 
 
-def test_normalize_invalid_value_falls_back_to_deny_and_warns(caplog):
+def test_normalize_invalid_value_falls_back_to_default_and_warns(caplog):
     caplog.set_level("WARNING")
     result = normalize_exit_policy({"context_invalidation": True, "exit_on_exhaustion": "si"})
     assert result["context_invalidation"] == DEFAULT_POLICY
@@ -247,3 +247,31 @@ def test_run_iteration_enforces_exit_policy_on_both_paths():
         f"_run_iteration debe enforcear la exit policy 2 veces (pre y post "
         f"validación semántica), encontradas {len(calls)}"
     )
+
+
+def test_loader_default_when_absent_matches_real_strategy_loader():
+    """`LOADER_DEFAULT_WHEN_ABSENT` no debe ser una constante que miente.
+
+    El texto del prompt bajo 'deny' le dice al LLM que omitir `context_invalidation`
+    lo deja en `true`. Ese hecho vive en `strategy_loader`, no acá. Si alguien cambia
+    el default del loader, este test rompe antes de que el prompt empiece a mentir.
+    """
+    import inspect
+
+    from backend.generator.llm_designer.exit_policy import LOADER_DEFAULT_WHEN_ABSENT
+    from backend.signals import strategy_loader
+
+    src = inspect.getsource(strategy_loader)
+    for key, expected in LOADER_DEFAULT_WHEN_ABSENT.items():
+        literal = f'ec.get("{key}", {expected})'
+        assert literal in src, (
+            f"strategy_loader ya no defaultea {key!r} a {expected}; "
+            f"actualizá LOADER_DEFAULT_WHEN_ABSENT y el texto del prompt."
+        )
+
+
+def test_deny_prompt_only_warns_about_omission_for_context_invalidation():
+    policy = {"context_invalidation": "deny", "exit_on_exhaustion": "deny"}
+    lines = {l.split("**")[1]: l for l in format_exit_policy_prompt(policy)}
+    assert "defaultea a `true`" in lines["context_invalidation"]
+    assert "defaultea a `true`" not in lines["exit_on_exhaustion"]
