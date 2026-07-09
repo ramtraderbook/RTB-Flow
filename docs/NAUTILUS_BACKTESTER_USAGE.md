@@ -567,7 +567,7 @@ criterion and its threshold live in `docs/STRATEGY_PROMOTION_WORKFLOW.md`.
 | Matching engine | Fixed slippage % | Compat fixed slippage or native Nautilus fills depending `--execution-mode` |
 | Indicator cache | Legacy cache (`data/indicator_cache/...`) | Native cache (`data/nautilus_indicator_cache/...`) for bounded `SCREENING` only |
 | Final validation | Legacy full replay for legacy workflows | Fresh Nautilus replay with no cache flags |
-| Módulo 3.3 (technical) | No | Yes — 115 keys in 5 TFs |
+| Módulo 3.3 (technical) | No | Yes — 130 keys in 5 TFs |
 
 ### When to use which
 

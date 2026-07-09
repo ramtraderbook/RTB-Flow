@@ -553,9 +553,10 @@ def _has_any_prefix(key: str, prefixes: Sequence[str]) -> bool:
     return any(key.startswith(prefix) for prefix in prefixes)
 
 
+# macd_ also covers macd_signal_ / macd_hist_; adx_ is the hand-rolled Wilder ADX.
 _TECHNICAL_PREFIXES = (
     "atr_", "rsi_", "ema_", "sma_", "wma_", "bb_", "macd_",
-    "stoch_", "donchian_", "keltner_", "dmi_", "roc_",
+    "stoch_", "donchian_", "keltner_", "dmi_", "roc_", "adx_",
 )
 
 _DEPTH_PREFIXES = (

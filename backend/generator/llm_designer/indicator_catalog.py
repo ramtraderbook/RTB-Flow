@@ -111,10 +111,14 @@ _NAUTILUS_ONLY_BRIDGE_NAMES: dict[str, str] = {
     "trade_velocity_z": "orderflow",
     "trade_velocity_bucket_count": "orderflow",
     # change: module-33-technical-audit-hardening (finding #10) — Módulo 3.3
-    # TechnicalIndicatorsActor. 114 claves Nautilus-only (23 keys x 5 TFs, menos
-    # ema_1D_200 que nunca inicializa en ventanas realistas — finding #7).
+    # TechnicalIndicatorsActor. 129 claves Nautilus-only en total: 26 keys x 5
+    # TFs = 130 (incluye adx/macd_signal/macd_hist agregadas por
+    # change: indicator-debt Group B, ver bloque más abajo), menos ema_1D_200
+    # que nunca inicializa en ventanas realistas (finding #7) = 129.
     # DEBEN mantenerse en sync con la sección `technical:` de semantic_catalog.yaml
-    # (misma fuente de verdad). Generadas programáticamente para evitar typos.
+    # (misma fuente de verdad). Escritas a mano entrada por entrada (NO
+    # generadas programáticamente) — al agregar/quitar una clave del actor,
+    # actualizar esta lista manualmente en ambos bloques.
     "atr_5m": "technical",
     "atr_15m": "technical",
     "atr_1h": "technical",
@@ -229,6 +233,68 @@ _NAUTILUS_ONLY_BRIDGE_NAMES: dict[str, str] = {
     "dmi_minus_1h": "technical",
     "dmi_minus_4h": "technical",
     "dmi_minus_1D": "technical",
+    # change: indicator-debt (Group A) — AggTradeOrderFlowExtrasActor poi_*/
+    # unfinished_auction_* SCALARS only. The poi_*_zones_{tf} LISTS are
+    # deliberately NOT bridged (sentinel-bearing ratio field; see
+    # aggtrade_extras.py POI_PURE_SIDE_RATIO comment).
+    "poi_buy_count_5m": "orderflow",
+    "poi_sell_count_5m": "orderflow",
+    "poi_nearest_buy_5m": "orderflow",
+    "poi_nearest_sell_5m": "orderflow",
+    "unfinished_auction_high_5m": "orderflow",
+    "unfinished_auction_low_5m": "orderflow",
+    "unfinished_auction_high_price_5m": "orderflow",
+    "unfinished_auction_low_price_5m": "orderflow",
+    "poi_buy_count_15m": "orderflow",
+    "poi_sell_count_15m": "orderflow",
+    "poi_nearest_buy_15m": "orderflow",
+    "poi_nearest_sell_15m": "orderflow",
+    "unfinished_auction_high_15m": "orderflow",
+    "unfinished_auction_low_15m": "orderflow",
+    "unfinished_auction_high_price_15m": "orderflow",
+    "unfinished_auction_low_price_15m": "orderflow",
+    "poi_buy_count_1h": "orderflow",
+    "poi_sell_count_1h": "orderflow",
+    "poi_nearest_buy_1h": "orderflow",
+    "poi_nearest_sell_1h": "orderflow",
+    "unfinished_auction_high_1h": "orderflow",
+    "unfinished_auction_low_1h": "orderflow",
+    "unfinished_auction_high_price_1h": "orderflow",
+    "unfinished_auction_low_price_1h": "orderflow",
+    "poi_buy_count_4h": "orderflow",
+    "poi_sell_count_4h": "orderflow",
+    "poi_nearest_buy_4h": "orderflow",
+    "poi_nearest_sell_4h": "orderflow",
+    "unfinished_auction_high_4h": "orderflow",
+    "unfinished_auction_low_4h": "orderflow",
+    "unfinished_auction_high_price_4h": "orderflow",
+    "unfinished_auction_low_price_4h": "orderflow",
+    "poi_buy_count_1D": "orderflow",
+    "poi_sell_count_1D": "orderflow",
+    "poi_nearest_buy_1D": "orderflow",
+    "poi_nearest_sell_1D": "orderflow",
+    "unfinished_auction_high_1D": "orderflow",
+    "unfinished_auction_low_1D": "orderflow",
+    "unfinished_auction_high_price_1D": "orderflow",
+    "unfinished_auction_low_price_1D": "orderflow",
+    # change: indicator-debt (Group B) — Modulo 3.3 adx/macd_signal/macd_hist.
+    # adx_ uses the same module as dmi_plus_; macd_signal_/macd_hist_ use the
+    # same module as macd_.
+    "adx_5m": "technical",
+    "adx_15m": "technical",
+    "adx_1h": "technical",
+    "adx_4h": "technical",
+    "adx_1D": "technical",
+    "macd_signal_5m": "technical",
+    "macd_signal_15m": "technical",
+    "macd_signal_1h": "technical",
+    "macd_signal_4h": "technical",
+    "macd_signal_1D": "technical",
+    "macd_hist_5m": "technical",
+    "macd_hist_15m": "technical",
+    "macd_hist_1h": "technical",
+    "macd_hist_4h": "technical",
+    "macd_hist_1D": "technical",
 }
 
 

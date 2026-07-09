@@ -58,7 +58,7 @@ Decisión firme: continuar con Nautilus como backbone, **NO reescribir desde cer
 | Componente | Estado | Notas |
 |------------|--------|-------|
 | BacktestEngine / streaming | ✅ DONE | Kernel, clock y dispatch de Nautilus |
-| 26 actores canónicos (3.0/3.1/3.3) | ✅ DONE | Paridad byte-exact; incluye Liquidation/Funding/NetPositions; `TechnicalIndicatorsActor` = 115 keys en 5 TFs. El 26.º es `ChangepointActor` (Módulo 3.1, SCREENING-tier, parte del plan canónico). |
+| 26 actores canónicos (3.0/3.1/3.3) | ✅ DONE | Paridad byte-exact; incluye Liquidation/Funding/NetPositions; `TechnicalIndicatorsActor` = 130 keys en 5 TFs. El 26.º es `ChangepointActor` (Módulo 3.1, SCREENING-tier, parte del plan canónico). |
 | Actores 3.2 Depth (DOM/WALLS/STACKING/EXHAUSTION) | ✅ DONE (SCREENING-only) | Hasta 4 actores depth se agregan cuando la estrategia los referencia. **SCREENING/Cribado únicamente** — nunca VALIDATED/paper/real hasta fills book-aware "P1.3". Pulling/Spoofing/Layering/Flipping siguen SIN portar (deuda). |
 | `YAMLSignalStrategy` dentro de Nautilus | ✅ DONE | Evalúa señales y emite órdenes Nautilus |
 | Ejecución `nautilus_trade_fill` (NATIVA) | ✅ DONE (default, canónico) | Fills/PnL del `SimulatedExchange` + event ledger; parity CI gate activo (B1 promovido 2026-06-11) |
@@ -287,7 +287,7 @@ Esquema del reporte de characterization (`results/parity_characterization/<run-d
 |-----------|------|-----------|
 | Uso operativo (CLI/API/UI, cache, benchmark) | `docs/NAUTILUS_BACKTESTER_USAGE.md` | Contrato de operación actual |
 | Ladder de promoción | `docs/STRATEGY_PROMOTION_WORKFLOW.md` | backtest → screening → paper → testnet → real |
-| Módulo 3.3 técnico | `docs/MODULO_3_3_TECHNICAL_INDICATORS.md` | 115 indicadores técnicos nativos |
+| Módulo 3.3 técnico | `docs/MODULO_3_3_TECHNICAL_INDICATORS.md` | 130 indicadores técnicos nativos (26 keys × 5 TFs) |
 | Contexto histórico de migración | `docs/archive/MIGRACION_NAUTILUS.md` | Narrativa original (superseded) |
 | Actor planner | `backend_nautilus/backtest/actor_planner.py` | Selección de actores dependency-aware |
 | YAML Strategy | `backend_nautilus/signals/yaml_signal_strategy.py` | Intérprete de estrategias |

@@ -2,15 +2,51 @@
 
 from __future__ import annotations
 
+import logging
 import time
 from collections import deque
 from typing import Any
 
 from backend.config import DELTA_ACCUM_BARS_BY_TF, DELTA_ACCUM_LABEL_BY_TF, TIMEFRAMES
 
+logger = logging.getLogger(__name__)
+
 CASCADE_WINDOW = 60.0  # segundos
 CASCADE_MIN_COUNT = 10
 WINDOW_SECONDS_BY_TF = {tf: TIMEFRAMES[tf] * DELTA_ACCUM_BARS_BY_TF[tf] for tf in TIMEFRAMES}
+
+# ── Techos de memoria fail-safe de las ventanas temporales ───────────────────
+# En TODAS estas ventanas el bound REAL es el cutoff temporal (_prune_cascade /
+# _prune_window), que poda ANTES de cada append en add_liquidation (nunca al
+# revés — append-then-prune dejaría que, al tocar maxlen, el propio append
+# evicte el item más viejo ANTES de que el cutoff pueda correr, silenciando
+# eventos aún vigentes). maxlen es solo un techo de memoria contra un feed con
+# timestamps estancados (que dejaría al cutoff sin podar — la única forma real
+# de llegar a maxlen). Se derivan del throttle de Binance: el stream
+# `<symbol>@forceOrder` empuja como máximo 1 liquidación por símbolo cada
+# 1000ms → ≤ N eventos en una ventana de N segundos.
+#
+# Cascada (60s): ≤ ~60 eventos → 500 deja >8× de margen (ya era seguro).
+CASCADE_WINDOW_MAXLEN = 500
+# Ventana por TF: ≤ window_seconds eventos; ×2 de margen. El cap viejo fijo de
+# 5.000 TRUNCABA las ventanas largas (1h=1d→86.400s, 4h=7d→604.800s,
+# 1D=30d→2,59M s de capacidad): con >5.000 liquidaciones DENTRO de la ventana,
+# los eventos más viejos-pero-vigentes se caían y subcontaban total_count/
+# value_usd/percentiles/severidad — bug de correctitud, no solo memoria.
+#
+# Memoria worst-case (HONESTO, no redondeado): WINDOW_MAXLEN_BY_TF["1D"] =
+# 2_592_000s (30d) × 2 = 5_184_000 entries. Sumado a los otros 4 TFs
+# (57_600 + 115_200 + 172_800 + 1_209_600 + 5_184_000 = 6_739_200 ≈ 6.7M
+# entries), cada uno un dict `enriched` COPIADO por TF (`dict(enriched)` en
+# add_liquidation, no comparten identidad) → multi-GB en el caso worst-case.
+# Ese worst-case SOLO es alcanzable bajo un feed de timestamps estancado (el
+# cutoff deja de podar porque `now_ts_s` no avanza) — a la cadencia real del
+# throttle Binance (1 evento/s), llenar el maxlen de 1D (5_184_000 entries)
+# tomaría ~5_184_000s ≈ 60 días de stream estancado sostenido. Correctitud del
+# cutoff pesa más que el bound de memoria: un cap fijo tipo
+# min(window_s*2, 100_000) truncaría el caso 1D real, donde hasta 2,59M eventos
+# caben legítimamente en ventana (30 días × 1 evento/s).
+WINDOW_MAXLEN_BY_TF = {tf: WINDOW_SECONDS_BY_TF[tf] * 2 for tf in TIMEFRAMES}
 MIN_BARS_FOR_PRELIMINARY = 1
 MIN_BARS_FOR_MATURE = 5
 MIN_EVENTS_FOR_PRELIMINARY = 2
@@ -138,7 +174,7 @@ class LiquidationTracker:
     def __init__(self) -> None:
         self._liqs: deque[dict[str, Any]] = deque(maxlen=200)
         self._recent: deque[dict[str, Any]] = deque(maxlen=50)
-        self._cascade_window: deque[dict[str, Any]] = deque(maxlen=500)  # TODO: revisar maxlen — ventana 60s, liquidaciones raras
+        self._cascade_window: deque[dict[str, Any]] = deque(maxlen=CASCADE_WINDOW_MAXLEN)  # bound real = cutoff 60s
 
         self._period: dict[str, dict[str, Any]] = {
             tf: self._empty_period(tf) for tf in TIMEFRAMES
@@ -150,6 +186,13 @@ class LiquidationTracker:
             tf: deque(maxlen=DELTA_ACCUM_BARS_BY_TF[tf]) for tf in TIMEFRAMES
         }
         self._last_event_ts_s: float = 0.0
+
+        # One-shot (no wall-clock, no per-event spam) visibility flags: se
+        # activan la primera vez que cada ventana llega a maxlen tras un
+        # append, para que una truncación silenciosa del feed estancado nunca
+        # pase desapercibida. No afectan valores publicados.
+        self._cascade_window_maxlen_warned: bool = False
+        self._window_maxlen_warned: dict[str, bool] = {tf: False for tf in TIMEFRAMES}
 
     def _empty_period(self, timeframe: str) -> dict[str, Any]:
         return {
@@ -198,6 +241,43 @@ class LiquidationTracker:
             "count_percentile": None,
         }
 
+    def _warn_cascade_window_maxlen_once(self) -> None:
+        """One-shot WARNING the first time `_cascade_window` hits maxlen.
+
+        Only reachable under a pathologically stalled-timestamp feed (see
+        derivation above CASCADE_WINDOW_MAXLEN) — must be observable, not
+        silent. Emitted once per tracker lifetime, no wall-clock, does not
+        affect published values.
+        """
+        if self._cascade_window_maxlen_warned:
+            return
+        self._cascade_window_maxlen_warned = True
+        logger.warning(
+            "LiquidationTracker: _cascade_window reached maxlen=%d — events "
+            "older than the newest %d may have been evicted before the 60s "
+            "cutoff could prune them (stalled-timestamp feed?).",
+            CASCADE_WINDOW_MAXLEN, CASCADE_WINDOW_MAXLEN,
+        )
+
+    def _warn_window_maxlen_once(self, timeframe: str) -> None:
+        """One-shot WARNING the first time a per-TF window hits maxlen.
+
+        Only reachable under a pathologically stalled-timestamp feed — see
+        the memory worst-case derivation above WINDOW_MAXLEN_BY_TF. Emitted
+        once per (tracker, timeframe), no wall-clock, does not affect
+        published values.
+        """
+        if self._window_maxlen_warned.get(timeframe):
+            return
+        self._window_maxlen_warned[timeframe] = True
+        maxlen = WINDOW_MAXLEN_BY_TF[timeframe]
+        logger.warning(
+            "LiquidationTracker: window for tf=%s reached maxlen=%d — events "
+            "older than the newest %d may have been evicted before the "
+            "%.0fs cutoff could prune them (stalled-timestamp feed?).",
+            timeframe, maxlen, maxlen, WINDOW_SECONDS_BY_TF[timeframe],
+        )
+
     def _prune_cascade(self, now_ts_s: float) -> None:
         cutoff = now_ts_s - CASCADE_WINDOW
         while self._cascade_window and self._cascade_window[0]["timestamp_s"] < cutoff:
@@ -211,9 +291,9 @@ class LiquidationTracker:
 
     def _period_window(self, timeframe: str) -> deque[dict[str, Any]]:
         if not hasattr(self, "_windows"):
-            # TODO: revisar maxlen — ventana time-based por TF, 5k conservador para liquidaciones
+            # bound real = cutoff temporal por TF (_prune_window); ver WINDOW_MAXLEN_BY_TF
             self._windows: dict[str, deque[dict[str, Any]]] = {
-                tf: deque(maxlen=5_000) for tf in TIMEFRAMES
+                tf: deque(maxlen=WINDOW_MAXLEN_BY_TF[tf]) for tf in TIMEFRAMES
             }
         return self._windows[timeframe]
 
@@ -366,8 +446,18 @@ class LiquidationTracker:
                 period["short_count"] += 1
                 period["short_value_usd"] += value_usd
 
-        self._cascade_window.append({"timestamp_s": ts_s, "liq_type": liq_type, "quantity": qty, "value_usd": value_usd})
+        # Poda ANTES de append (no al revés) — ver comentario de
+        # WINDOW_MAXLEN_BY_TF / CASCADE_WINDOW_MAXLEN arriba: con
+        # append-then-prune, al tocar maxlen el propio append evictúa el item
+        # más viejo ANTES de que el cutoff temporal pueda correr, silenciando
+        # eventos aún dentro de la ventana. Podar primero con el cutoff
+        # derivado del evento nuevo produce el mismo contenido que
+        # append-then-prune en todo caso donde maxlen no evictúa, y es
+        # estrictamente correcto en el caso límite donde sí evictúa.
         self._prune_cascade(ts_s)
+        self._cascade_window.append({"timestamp_s": ts_s, "liq_type": liq_type, "quantity": qty, "value_usd": value_usd})
+        if len(self._cascade_window) == self._cascade_window.maxlen:
+            self._warn_cascade_window_maxlen_once()
         cascade = self.detect_cascade(ts_s)
         enriched.update(
             {
@@ -379,8 +469,12 @@ class LiquidationTracker:
         )
 
         for tf in TIMEFRAMES:
-            self._period_window(tf).append(dict(enriched))
+            # Poda ANTES de append — misma razón que _cascade_window arriba.
             self._prune_window(tf, ts_s)
+            window = self._period_window(tf)
+            window.append(dict(enriched))
+            if len(window) == window.maxlen:
+                self._warn_window_maxlen_once(tf)
 
         feed_summary = self.get_summary("5m")
         enriched.update(

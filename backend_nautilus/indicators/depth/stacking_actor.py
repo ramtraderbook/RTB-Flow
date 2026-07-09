@@ -13,7 +13,8 @@ Legacy `StackingDetector` (`backend/indicators/depth/stacking.py`) correlates
 refilled after being taken). This actor has NO raw-trade subscription, so
 `refreshing_levels`/`refreshing_active`/`refreshing_side` are NOT
 recoverable — published as `None` via the `_UNRECOVERABLE_KEYS` idiom
-(design ADR-4), same pattern as `depth_actor.py`'s 3 top-of-book keys.
+(docs/ADR/ADR-0011-refreshing-keys-none.md), same pattern as
+`depth_actor.py`'s 3 top-of-book keys.
 
 All timestamps are sim-time ns from `data.ts_event` — never wall-clock
 (fidelity CORE rule). The 5-minute stacking window is evicted purely by
@@ -83,8 +84,11 @@ SAT_ON_RANGE: float = 50.0
 SAT_ON_THRESHOLD_BTC: float = 2.0
 
 # The 3 refreshing_* keys need EXECUTION/REMOVED_LEVEL correlation against a
-# trade stream — NOT recoverable without a raw-trade subscription (design
-# ADR-4). Published as None, never fabricated.
+# per-price trade stream — NOT recoverable from a $100 bucket, and a raw-trade
+# subscription would only manufacture a bucket-level heuristic. Adding it is
+# rejected; the legacy detector is itself non-reproducible (wall-clock + bid-
+# only). Full rationale + unblocking condition: docs/ADR/ADR-0011-refreshing-
+# keys-none.md. Published as None, never fabricated.
 _UNRECOVERABLE_KEYS: tuple[str, ...] = (
     "refreshing_levels",
     "refreshing_active",

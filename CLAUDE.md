@@ -621,7 +621,7 @@ Documentación más corta y específica, orientada a tareas puntuales.
 | [`docs/NAUTILUS_BACKTESTER_USAGE.md`](docs/NAUTILUS_BACKTESTER_USAGE.md) | **Operar el backtester Nautilus**: CLI, API/UI, cache modes (Cribado), benchmark de screening, verificación de paridad. Fuente operativa #1 |
 | [`docs/NAUTILUS_STATUS.md`](docs/NAUTILUS_STATUS.md) | **Estado real de la migración**: matriz de componentes, roadmap por fases, fidelity gates, criterios de "migration complete". Fuente de verdad única (fusiona los 3 viejos status docs) |
 | [`docs/STRATEGY_PROMOTION_WORKFLOW.md`](docs/STRATEGY_PROMOTION_WORKFLOW.md) | Ladder de promoción: backtest → Cribado → paper → testnet → real. Gates y blockers de cada paso |
-| [`docs/MODULO_3_3_TECHNICAL_INDICATORS.md`](docs/MODULO_3_3_TECHNICAL_INDICATORS.md) | Módulo 3.3 — 115 indicadores técnicos nativos de Nautilus (`TechnicalIndicatorsActor`) |
+| [`docs/MODULO_3_3_TECHNICAL_INDICATORS.md`](docs/MODULO_3_3_TECHNICAL_INDICATORS.md) | Módulo 3.3 — 130 indicadores técnicos nativos de Nautilus (`TechnicalIndicatorsActor`, 26 keys × 5 TFs) |
 | [`docs/DEPRECATION_BACKEND_OLD.md`](docs/DEPRECATION_BACKEND_OLD.md) | Qué del motor Legacy (`backend/`) sigue vivo y qué está en retiro |
 
 **Módulos / frontend / LLM:**
@@ -642,7 +642,7 @@ Documentación más corta y específica, orientada a tareas puntuales.
 | [`docs/LLM_MAINTENANCE.md`](docs/LLM_MAINTENANCE.md) | Mantenimiento del LLM Generator |
 | [`docs/ORDER_FLOW_SNAPSHOT.md`](docs/ORDER_FLOW_SNAPSHOT.md) | Panel ORDER FLOW SNAPSHOT: fuentes por fila, registry keys, flujo de datos, badge de freshness |
 | [`docs/SIGNAL_HISTORY.md`](docs/SIGNAL_HISTORY.md) | Panel HISTÓRICO DE SEÑALES: flujo, signalsCatalog (~170 detectores), signalsStore, componente removido SignalHistoryTable |
-| [`docs/ADR/`](docs/ADR/) | Architecture Decision Records. Clave: **ADR-0006** (throttle WallActor/StackingActor corta antes del tracker — desviación SCREENING), **ADR-0008** (sonda BLOQUEADA del clear-timing de `_current_position`), **ADR-0009** (native intrabar bracket exits — SHIPPED, default backtest; el que citar para brackets), **ADR-0010** (arquitectura de dos motores Legacy vs Nautilus canónico), passive-levels, footprint lifecycle, pipeline LLM v2 semantic |
+| [`docs/ADR/`](docs/ADR/) | Architecture Decision Records. Clave: **ADR-0006** (throttle WallActor/StackingActor corta antes del tracker — desviación SCREENING), **ADR-0008** (sonda BLOQUEADA del clear-timing de `_current_position`), **ADR-0009** (native intrabar bracket exits — SHIPPED, default backtest; el que citar para brackets), **ADR-0010** (arquitectura de dos motores Legacy vs Nautilus canónico), **ADR-0011** (`refreshing_*` se queda en `None` — la fuente bucketed $100 no resuelve EXECUTION por precio; TradeTick rechazado; desbloqueo = L2 crudo Phase 5), passive-levels, footprint lifecycle, pipeline LLM v2 semantic |
 
 ### Regla de oro
 

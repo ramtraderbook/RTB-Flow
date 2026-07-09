@@ -27,6 +27,24 @@ SWEEP_SNAPSHOT_HISTORY = {
 
 SWEEP_ACTIVE_WINDOW_MS = 30_000  # un sweep permanece "activo" en indicadores 30 segundos
 
+# ── Techos de memoria fail-safe de las ventanas deslizantes de sweeps ─────────
+# NO son el bound real: el cutoff temporal (_clean_windows) poda por timestamp en
+# CADA add_trade, así que cada ventana contiene sólo su volumen real de eventos.
+# maxlen sólo protege contra un feed con timestamps estancados (que dejaría al
+# cutoff sin podar). Derivación: un sweep se REGISTRA como máximo una vez cada
+# SWEEP_DEBOUNCE_MS (1000ms) — el debounce en add_trade rechaza toda segunda
+# registración dentro de 1s — así que el pico dentro de una ventana de N segundos
+# es <= N sweeps registrados. 5m=300s -> <=300, 15m=900s -> <=900, 1h=3600s ->
+# <=3600. Los caps de abajo están a ~3,3x de ese techo, así que NUNCA podan un
+# sweep todavía-dentro-de-ventana en condiciones reales — ya son provablemente
+# seguros, se mantienen tal cual (cero cambio de valor publicado). Espejo exacto
+# del actor Nautilus (backend_nautilus/indicators/orderflow/sweep.py) por fidelidad.
+SWEEP_WINDOW_MAXLEN = {
+    "5m":  1_000,   # <= 300 in-window (300s / 1s debounce) — 3,3x de margen
+    "15m": 3_000,   # <= 900 in-window
+    "1h":  12_000,  # <= 3.600 in-window
+}
+
 
 def _percentile_rank(value: float, history: list[float]) -> float:
     """Percentil rank-based (0-100). Robusto contra outliers."""
@@ -71,11 +89,12 @@ class SweepDetector:
         self._last_sweep: dict | None = None
         self._last_sweep_ts: float = 0.0
 
-        # Ventanas deslizantes de sweeps por duración
-        # TODO: revisar maxlen — sweeps son raros (<1/s), valores son conservadores
-        self._window_5m:  deque = deque(maxlen=1_000)   # últimos 5 min
-        self._window_15m: deque = deque(maxlen=3_000)   # últimos 15 min
-        self._window_1h:  deque = deque(maxlen=12_000)  # última hora
+        # Ventanas deslizantes de sweeps por duración. Caps derivados del debounce
+        # (ver SWEEP_WINDOW_MAXLEN) — el bound real es el cutoff temporal en
+        # _clean_windows; maxlen sólo es techo de memoria contra un feed estancado.
+        self._window_5m:  deque = deque(maxlen=SWEEP_WINDOW_MAXLEN["5m"])   # últimos 5 min
+        self._window_15m: deque = deque(maxlen=SWEEP_WINDOW_MAXLEN["15m"])  # últimos 15 min
+        self._window_1h:  deque = deque(maxlen=SWEEP_WINDOW_MAXLEN["1h"])   # última hora
 
         # Historial de snapshots para percentiles (al cierre de barra)
         self._snap_history: dict[str, deque] = {

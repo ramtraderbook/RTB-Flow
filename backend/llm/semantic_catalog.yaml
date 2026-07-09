@@ -6964,6 +6964,286 @@ orderflow:
     data_type: int
     semantic_description: >
       Igual que changepoint_run_length_5m pero sobre delta_1D. SCREENING-tier only.
+  - name: "poi_buy_count_5m"
+    horizon: scalping
+    family: volume_profile
+    role_hint: context
+    data_type: int
+    semantic_description: >
+      Cantidad de zonas POI (point-of-interest) de compra en el footprint del periodo 5m. Una zona POI es un nivel de precio ($10 bins) con volumen dominante > 2x la mediana. Mas zonas = mas niveles de acumulacion compradora. 0 si el periodo no tuvo POIs; None durante warmup/periodo vacio.
+  - name: "poi_sell_count_5m"
+    horizon: scalping
+    family: volume_profile
+    role_hint: context
+    data_type: int
+    semantic_description: >
+      Cantidad de zonas POI (point-of-interest) de venta en el footprint del periodo 5m. Nivel de precio ($10 bins) con volumen vendedor dominante > 2x la mediana. Mas zonas = mas niveles de distribucion vendedora. 0 si no hubo POIs; None durante warmup/periodo vacio.
+  - name: "poi_nearest_buy_5m"
+    horizon: scalping
+    family: price_level
+    role_hint: context
+    data_type: float
+    semantic_description: >
+      Precio de la zona POI de compra mas cercana al ultimo precio en 5m. Nivel de soporte por volumen comprador. None si no hay zonas POI de compra en el periodo (legitimo).
+  - name: "poi_nearest_sell_5m"
+    horizon: scalping
+    family: price_level
+    role_hint: context
+    data_type: float
+    semantic_description: >
+      Precio de la zona POI de venta mas cercana al ultimo precio en 5m. Nivel de resistencia por volumen vendedor. None si no hay zonas POI de venta en el periodo (legitimo).
+  - name: "unfinished_auction_high_5m"
+    horizon: scalping
+    family: market_structure
+    role_hint: context
+    data_type: bool
+    semantic_description: >
+      True si el extremo SUPERIOR del periodo 5m tuvo volumen en AMBOS lados (compra y venta) — la subasta NO termino ahi y el precio tiende a revisitar ese nivel. Heuristica de footprint (no semantica DOM de liquidez pasiva). None durante warmup/periodo vacio.
+  - name: "unfinished_auction_low_5m"
+    horizon: scalping
+    family: market_structure
+    role_hint: context
+    data_type: bool
+    semantic_description: >
+      True si el extremo INFERIOR del periodo 5m tuvo volumen en AMBOS lados — subasta inconclusa que el precio tiende a revisitar. Heuristica de footprint. None durante warmup/periodo vacio.
+  - name: "unfinished_auction_high_price_5m"
+    horizon: scalping
+    family: price_level
+    role_hint: context
+    data_type: float
+    semantic_description: >
+      Precio del extremo superior cuando unfinished_auction_high_5m es True (nivel a revisitar). None cuando la subasta del maximo SI termino (extremo de un solo lado) o durante warmup.
+  - name: "unfinished_auction_low_price_5m"
+    horizon: scalping
+    family: price_level
+    role_hint: context
+    data_type: float
+    semantic_description: >
+      Precio del extremo inferior cuando unfinished_auction_low_5m es True (nivel a revisitar). None cuando la subasta del minimo SI termino (extremo de un solo lado) o durante warmup.
+  - name: "poi_buy_count_15m"
+    horizon: intraday
+    family: volume_profile
+    role_hint: context
+    data_type: int
+    semantic_description: >
+      Cantidad de zonas POI (point-of-interest) de compra en el footprint del periodo 15m. Una zona POI es un nivel de precio ($10 bins) con volumen dominante > 2x la mediana. Mas zonas = mas niveles de acumulacion compradora. 0 si el periodo no tuvo POIs; None durante warmup/periodo vacio.
+  - name: "poi_sell_count_15m"
+    horizon: intraday
+    family: volume_profile
+    role_hint: context
+    data_type: int
+    semantic_description: >
+      Cantidad de zonas POI (point-of-interest) de venta en el footprint del periodo 15m. Nivel de precio ($10 bins) con volumen vendedor dominante > 2x la mediana. Mas zonas = mas niveles de distribucion vendedora. 0 si no hubo POIs; None durante warmup/periodo vacio.
+  - name: "poi_nearest_buy_15m"
+    horizon: intraday
+    family: price_level
+    role_hint: context
+    data_type: float
+    semantic_description: >
+      Precio de la zona POI de compra mas cercana al ultimo precio en 15m. Nivel de soporte por volumen comprador. None si no hay zonas POI de compra en el periodo (legitimo).
+  - name: "poi_nearest_sell_15m"
+    horizon: intraday
+    family: price_level
+    role_hint: context
+    data_type: float
+    semantic_description: >
+      Precio de la zona POI de venta mas cercana al ultimo precio en 15m. Nivel de resistencia por volumen vendedor. None si no hay zonas POI de venta en el periodo (legitimo).
+  - name: "unfinished_auction_high_15m"
+    horizon: intraday
+    family: market_structure
+    role_hint: context
+    data_type: bool
+    semantic_description: >
+      True si el extremo SUPERIOR del periodo 15m tuvo volumen en AMBOS lados (compra y venta) — la subasta NO termino ahi y el precio tiende a revisitar ese nivel. Heuristica de footprint (no semantica DOM de liquidez pasiva). None durante warmup/periodo vacio.
+  - name: "unfinished_auction_low_15m"
+    horizon: intraday
+    family: market_structure
+    role_hint: context
+    data_type: bool
+    semantic_description: >
+      True si el extremo INFERIOR del periodo 15m tuvo volumen en AMBOS lados — subasta inconclusa que el precio tiende a revisitar. Heuristica de footprint. None durante warmup/periodo vacio.
+  - name: "unfinished_auction_high_price_15m"
+    horizon: intraday
+    family: price_level
+    role_hint: context
+    data_type: float
+    semantic_description: >
+      Precio del extremo superior cuando unfinished_auction_high_15m es True (nivel a revisitar). None cuando la subasta del maximo SI termino (extremo de un solo lado) o durante warmup.
+  - name: "unfinished_auction_low_price_15m"
+    horizon: intraday
+    family: price_level
+    role_hint: context
+    data_type: float
+    semantic_description: >
+      Precio del extremo inferior cuando unfinished_auction_low_15m es True (nivel a revisitar). None cuando la subasta del minimo SI termino (extremo de un solo lado) o durante warmup.
+  - name: "poi_buy_count_1h"
+    horizon: intraday
+    family: volume_profile
+    role_hint: context
+    data_type: int
+    semantic_description: >
+      Cantidad de zonas POI (point-of-interest) de compra en el footprint del periodo 1h. Una zona POI es un nivel de precio ($10 bins) con volumen dominante > 2x la mediana. Mas zonas = mas niveles de acumulacion compradora. 0 si el periodo no tuvo POIs; None durante warmup/periodo vacio.
+  - name: "poi_sell_count_1h"
+    horizon: intraday
+    family: volume_profile
+    role_hint: context
+    data_type: int
+    semantic_description: >
+      Cantidad de zonas POI (point-of-interest) de venta en el footprint del periodo 1h. Nivel de precio ($10 bins) con volumen vendedor dominante > 2x la mediana. Mas zonas = mas niveles de distribucion vendedora. 0 si no hubo POIs; None durante warmup/periodo vacio.
+  - name: "poi_nearest_buy_1h"
+    horizon: intraday
+    family: price_level
+    role_hint: context
+    data_type: float
+    semantic_description: >
+      Precio de la zona POI de compra mas cercana al ultimo precio en 1h. Nivel de soporte por volumen comprador. None si no hay zonas POI de compra en el periodo (legitimo).
+  - name: "poi_nearest_sell_1h"
+    horizon: intraday
+    family: price_level
+    role_hint: context
+    data_type: float
+    semantic_description: >
+      Precio de la zona POI de venta mas cercana al ultimo precio en 1h. Nivel de resistencia por volumen vendedor. None si no hay zonas POI de venta en el periodo (legitimo).
+  - name: "unfinished_auction_high_1h"
+    horizon: intraday
+    family: market_structure
+    role_hint: context
+    data_type: bool
+    semantic_description: >
+      True si el extremo SUPERIOR del periodo 1h tuvo volumen en AMBOS lados (compra y venta) — la subasta NO termino ahi y el precio tiende a revisitar ese nivel. Heuristica de footprint (no semantica DOM de liquidez pasiva). None durante warmup/periodo vacio.
+  - name: "unfinished_auction_low_1h"
+    horizon: intraday
+    family: market_structure
+    role_hint: context
+    data_type: bool
+    semantic_description: >
+      True si el extremo INFERIOR del periodo 1h tuvo volumen en AMBOS lados — subasta inconclusa que el precio tiende a revisitar. Heuristica de footprint. None durante warmup/periodo vacio.
+  - name: "unfinished_auction_high_price_1h"
+    horizon: intraday
+    family: price_level
+    role_hint: context
+    data_type: float
+    semantic_description: >
+      Precio del extremo superior cuando unfinished_auction_high_1h es True (nivel a revisitar). None cuando la subasta del maximo SI termino (extremo de un solo lado) o durante warmup.
+  - name: "unfinished_auction_low_price_1h"
+    horizon: intraday
+    family: price_level
+    role_hint: context
+    data_type: float
+    semantic_description: >
+      Precio del extremo inferior cuando unfinished_auction_low_1h es True (nivel a revisitar). None cuando la subasta del minimo SI termino (extremo de un solo lado) o durante warmup.
+  - name: "poi_buy_count_4h"
+    horizon: macro_context
+    family: volume_profile
+    role_hint: context
+    data_type: int
+    semantic_description: >
+      Cantidad de zonas POI (point-of-interest) de compra en el footprint del periodo 4h. Una zona POI es un nivel de precio ($10 bins) con volumen dominante > 2x la mediana. Mas zonas = mas niveles de acumulacion compradora. 0 si el periodo no tuvo POIs; None durante warmup/periodo vacio.
+  - name: "poi_sell_count_4h"
+    horizon: macro_context
+    family: volume_profile
+    role_hint: context
+    data_type: int
+    semantic_description: >
+      Cantidad de zonas POI (point-of-interest) de venta en el footprint del periodo 4h. Nivel de precio ($10 bins) con volumen vendedor dominante > 2x la mediana. Mas zonas = mas niveles de distribucion vendedora. 0 si no hubo POIs; None durante warmup/periodo vacio.
+  - name: "poi_nearest_buy_4h"
+    horizon: macro_context
+    family: price_level
+    role_hint: context
+    data_type: float
+    semantic_description: >
+      Precio de la zona POI de compra mas cercana al ultimo precio en 4h. Nivel de soporte por volumen comprador. None si no hay zonas POI de compra en el periodo (legitimo).
+  - name: "poi_nearest_sell_4h"
+    horizon: macro_context
+    family: price_level
+    role_hint: context
+    data_type: float
+    semantic_description: >
+      Precio de la zona POI de venta mas cercana al ultimo precio en 4h. Nivel de resistencia por volumen vendedor. None si no hay zonas POI de venta en el periodo (legitimo).
+  - name: "unfinished_auction_high_4h"
+    horizon: macro_context
+    family: market_structure
+    role_hint: context
+    data_type: bool
+    semantic_description: >
+      True si el extremo SUPERIOR del periodo 4h tuvo volumen en AMBOS lados (compra y venta) — la subasta NO termino ahi y el precio tiende a revisitar ese nivel. Heuristica de footprint (no semantica DOM de liquidez pasiva). None durante warmup/periodo vacio.
+  - name: "unfinished_auction_low_4h"
+    horizon: macro_context
+    family: market_structure
+    role_hint: context
+    data_type: bool
+    semantic_description: >
+      True si el extremo INFERIOR del periodo 4h tuvo volumen en AMBOS lados — subasta inconclusa que el precio tiende a revisitar. Heuristica de footprint. None durante warmup/periodo vacio.
+  - name: "unfinished_auction_high_price_4h"
+    horizon: macro_context
+    family: price_level
+    role_hint: context
+    data_type: float
+    semantic_description: >
+      Precio del extremo superior cuando unfinished_auction_high_4h es True (nivel a revisitar). None cuando la subasta del maximo SI termino (extremo de un solo lado) o durante warmup.
+  - name: "unfinished_auction_low_price_4h"
+    horizon: macro_context
+    family: price_level
+    role_hint: context
+    data_type: float
+    semantic_description: >
+      Precio del extremo inferior cuando unfinished_auction_low_4h es True (nivel a revisitar). None cuando la subasta del minimo SI termino (extremo de un solo lado) o durante warmup.
+  - name: "poi_buy_count_1D"
+    horizon: macro
+    family: volume_profile
+    role_hint: context
+    data_type: int
+    semantic_description: >
+      Cantidad de zonas POI (point-of-interest) de compra en el footprint del periodo 1D. Una zona POI es un nivel de precio ($10 bins) con volumen dominante > 2x la mediana. Mas zonas = mas niveles de acumulacion compradora. 0 si el periodo no tuvo POIs; None durante warmup/periodo vacio.
+  - name: "poi_sell_count_1D"
+    horizon: macro
+    family: volume_profile
+    role_hint: context
+    data_type: int
+    semantic_description: >
+      Cantidad de zonas POI (point-of-interest) de venta en el footprint del periodo 1D. Nivel de precio ($10 bins) con volumen vendedor dominante > 2x la mediana. Mas zonas = mas niveles de distribucion vendedora. 0 si no hubo POIs; None durante warmup/periodo vacio.
+  - name: "poi_nearest_buy_1D"
+    horizon: macro
+    family: price_level
+    role_hint: context
+    data_type: float
+    semantic_description: >
+      Precio de la zona POI de compra mas cercana al ultimo precio en 1D. Nivel de soporte por volumen comprador. None si no hay zonas POI de compra en el periodo (legitimo).
+  - name: "poi_nearest_sell_1D"
+    horizon: macro
+    family: price_level
+    role_hint: context
+    data_type: float
+    semantic_description: >
+      Precio de la zona POI de venta mas cercana al ultimo precio en 1D. Nivel de resistencia por volumen vendedor. None si no hay zonas POI de venta en el periodo (legitimo).
+  - name: "unfinished_auction_high_1D"
+    horizon: macro
+    family: market_structure
+    role_hint: context
+    data_type: bool
+    semantic_description: >
+      True si el extremo SUPERIOR del periodo 1D tuvo volumen en AMBOS lados (compra y venta) — la subasta NO termino ahi y el precio tiende a revisitar ese nivel. Heuristica de footprint (no semantica DOM de liquidez pasiva). None durante warmup/periodo vacio.
+  - name: "unfinished_auction_low_1D"
+    horizon: macro
+    family: market_structure
+    role_hint: context
+    data_type: bool
+    semantic_description: >
+      True si el extremo INFERIOR del periodo 1D tuvo volumen en AMBOS lados — subasta inconclusa que el precio tiende a revisitar. Heuristica de footprint. None durante warmup/periodo vacio.
+  - name: "unfinished_auction_high_price_1D"
+    horizon: macro
+    family: price_level
+    role_hint: context
+    data_type: float
+    semantic_description: >
+      Precio del extremo superior cuando unfinished_auction_high_1D es True (nivel a revisitar). None cuando la subasta del maximo SI termino (extremo de un solo lado) o durante warmup.
+  - name: "unfinished_auction_low_price_1D"
+    horizon: macro
+    family: price_level
+    role_hint: context
+    data_type: float
+    semantic_description: >
+      Precio del extremo inferior cuando unfinished_auction_low_1D es True (nivel a revisitar). None cuando la subasta del minimo SI termino (extremo de un solo lado) o durante warmup.
 
 general:
 
@@ -12263,3 +12543,108 @@ technical:
     data_type: float
     semantic_description: >
       DI- canonico en [0,100] (100*Wilder(-DM)/ATR) en 1D. Fuerza direccional bajista; DI- > DI+ = presion vendedora.
+  - name: "adx_5m"
+    horizon: scalping
+    family: technical_trend
+    role_hint: filter
+    data_type: float
+    semantic_description: >
+      ADX(14) de Wilder en 5m: FUERZA de tendencia agnostica a la direccion, rango 0-100. >25 = tendencia definida; <20 = rango/lateral. Usar como filtro de regimen, no como direccion. Los indicadores Wilder siembran desde el primer valor: descartar el buffer de convergencia inicial (~3-5x periodo barras).
+  - name: "adx_15m"
+    horizon: intraday
+    family: technical_trend
+    role_hint: filter
+    data_type: float
+    semantic_description: >
+      ADX(14) de Wilder en 15m: FUERZA de tendencia agnostica a la direccion, rango 0-100. >25 = tendencia definida; <20 = rango/lateral. Usar como filtro de regimen, no como direccion. Los indicadores Wilder siembran desde el primer valor: descartar el buffer de convergencia inicial (~3-5x periodo barras).
+  - name: "adx_1h"
+    horizon: intraday
+    family: technical_trend
+    role_hint: filter
+    data_type: float
+    semantic_description: >
+      ADX(14) de Wilder en 1h: FUERZA de tendencia agnostica a la direccion, rango 0-100. >25 = tendencia definida; <20 = rango/lateral. Usar como filtro de regimen, no como direccion. Los indicadores Wilder siembran desde el primer valor: descartar el buffer de convergencia inicial (~3-5x periodo barras).
+  - name: "adx_4h"
+    horizon: macro_context
+    family: technical_trend
+    role_hint: filter
+    data_type: float
+    semantic_description: >
+      ADX(14) de Wilder en 4h: FUERZA de tendencia agnostica a la direccion, rango 0-100. >25 = tendencia definida; <20 = rango/lateral. Usar como filtro de regimen, no como direccion. Los indicadores Wilder siembran desde el primer valor: descartar el buffer de convergencia inicial (~3-5x periodo barras).
+  - name: "adx_1D"
+    horizon: macro
+    family: technical_trend
+    role_hint: filter
+    data_type: float
+    semantic_description: >
+      ADX(14) de Wilder en 1D: FUERZA de tendencia agnostica a la direccion, rango 0-100. >25 = tendencia definida; <20 = rango/lateral. Usar como filtro de regimen, no como direccion. Los indicadores Wilder siembran desde el primer valor: descartar el buffer de convergencia inicial (~3-5x periodo barras).
+  - name: "macd_signal_5m"
+    horizon: scalping
+    family: technical_momentum
+    role_hint: either
+    data_type: float
+    semantic_description: >
+      Linea signal del MACD (EMA9 de la linea MACD) en 5m. Cruce macd vs signal = senal de momentum. None hasta que la EMA de signal se inicializa. Descartar el buffer de convergencia inicial (~3-5x periodo barras).
+  - name: "macd_signal_15m"
+    horizon: intraday
+    family: technical_momentum
+    role_hint: either
+    data_type: float
+    semantic_description: >
+      Linea signal del MACD (EMA9 de la linea MACD) en 15m. Cruce macd vs signal = senal de momentum. None hasta que la EMA de signal se inicializa. Descartar el buffer de convergencia inicial (~3-5x periodo barras).
+  - name: "macd_signal_1h"
+    horizon: intraday
+    family: technical_momentum
+    role_hint: either
+    data_type: float
+    semantic_description: >
+      Linea signal del MACD (EMA9 de la linea MACD) en 1h. Cruce macd vs signal = senal de momentum. None hasta que la EMA de signal se inicializa. Descartar el buffer de convergencia inicial (~3-5x periodo barras).
+  - name: "macd_signal_4h"
+    horizon: macro_context
+    family: technical_momentum
+    role_hint: either
+    data_type: float
+    semantic_description: >
+      Linea signal del MACD (EMA9 de la linea MACD) en 4h. Cruce macd vs signal = senal de momentum. None hasta que la EMA de signal se inicializa. Descartar el buffer de convergencia inicial (~3-5x periodo barras).
+  - name: "macd_signal_1D"
+    horizon: macro
+    family: technical_momentum
+    role_hint: either
+    data_type: float
+    semantic_description: >
+      Linea signal del MACD (EMA9 de la linea MACD) en 1D. Cruce macd vs signal = senal de momentum. None hasta que la EMA de signal se inicializa. Descartar el buffer de convergencia inicial (~3-5x periodo barras).
+  - name: "macd_hist_5m"
+    horizon: scalping
+    family: technical_momentum
+    role_hint: either
+    data_type: float
+    semantic_description: >
+      Histograma MACD = linea MACD menos linea signal en 5m. Aceleracion del momentum: >0 y creciendo = impulso alcista; <0 y cayendo = impulso bajista. None hasta que la EMA de signal se inicializa. Descartar el buffer de convergencia inicial.
+  - name: "macd_hist_15m"
+    horizon: intraday
+    family: technical_momentum
+    role_hint: either
+    data_type: float
+    semantic_description: >
+      Histograma MACD = linea MACD menos linea signal en 15m. Aceleracion del momentum: >0 y creciendo = impulso alcista; <0 y cayendo = impulso bajista. None hasta que la EMA de signal se inicializa. Descartar el buffer de convergencia inicial.
+  - name: "macd_hist_1h"
+    horizon: intraday
+    family: technical_momentum
+    role_hint: either
+    data_type: float
+    semantic_description: >
+      Histograma MACD = linea MACD menos linea signal en 1h. Aceleracion del momentum: >0 y creciendo = impulso alcista; <0 y cayendo = impulso bajista. None hasta que la EMA de signal se inicializa. Descartar el buffer de convergencia inicial.
+  - name: "macd_hist_4h"
+    horizon: macro_context
+    family: technical_momentum
+    role_hint: either
+    data_type: float
+    semantic_description: >
+      Histograma MACD = linea MACD menos linea signal en 4h. Aceleracion del momentum: >0 y creciendo = impulso alcista; <0 y cayendo = impulso bajista. None hasta que la EMA de signal se inicializa. Descartar el buffer de convergencia inicial.
+  - name: "macd_hist_1D"
+    horizon: macro
+    family: technical_momentum
+    role_hint: either
+    data_type: float
+    semantic_description: >
+      Histograma MACD = linea MACD menos linea signal en 1D. Aceleracion del momentum: >0 y creciendo = impulso alcista; <0 y cayendo = impulso bajista. None hasta que la EMA de signal se inicializa. Descartar el buffer de convergencia inicial.

@@ -2,7 +2,7 @@
 
 Test suite:
 1. test_smoke_instantiate              — actor instantiates without error
-2. test_expected_keys_helper           — expected_keys() returns 22 keys per TF
+2. test_expected_keys_helper           — expected_keys() returns 26 keys per TF
 3. test_smoke_bar_update_publishes     — after N bars, expected keys appear in registry
 4. test_sanity_rsi_range              — RSI stays in [0, 100]
 5. test_sanity_bb_order               — BB upper > middle > lower
@@ -14,6 +14,12 @@ Test suite:
 11. test_multiple_tfs_independent     — bars for 5m and 1h update independently
 12. test_no_wallclock_in_on_bar       — on_bar uses ts_event, not wall-clock (structural)
 13. test_registry_keys_all_tfs        — after full warmup, all 5 TFs have keys
+14. ADX / MACD-signal follow-up (Módulo 3.3.1):
+    - _WilderAdx hand-computed reference (period=3, arithmetic in comment)
+    - ADX rises in a strong uptrend, stays low in a choppy series
+    - ADX is absent before warmup and always in [0, 100]
+    - MACD histogram == macd - macd_signal on every published bar
+    - macd_signal / macd_hist absent before the signal EMA initializes
 """
 from __future__ import annotations
 
@@ -29,12 +35,18 @@ from nautilus_trader.model.enums import BarAggregation, PriceType
 from nautilus_trader.model.identifiers import InstrumentId, TraderId
 from nautilus_trader.model.objects import Price, Quantity
 from nautilus_trader.test_kit.stubs.component import TestComponentStubs
+from nautilus_trader.indicators.trend import (
+    DirectionalMovement,
+    MovingAverageConvergenceDivergence,
+)
+from nautilus_trader.indicators.averages import MovingAverageType
 
 from backend_nautilus.indicators.technical.technical_actor import (
     TechnicalIndicatorsActor,
     ALL_TFS,
     _TF_TO_BAR_SPEC,
     INSTRUMENT_ID_STR,
+    _WilderAdx,
 )
 from backend_nautilus.registry.adapter import RegistryAdapter
 
@@ -218,15 +230,20 @@ def test_smoke_instantiate():
 
 
 def test_expected_keys_helper():
-    """expected_keys() returns exactly 23 keys per TF."""
+    """expected_keys() returns exactly 26 keys per TF."""
     for tf in ALL_TFS:
         keys = TechnicalIndicatorsActor.expected_keys(tf)
-        assert len(keys) == 23, f"{tf}: expected 23 keys, got {len(keys)}"
+        assert len(keys) == 26, f"{tf}: expected 26 keys, got {len(keys)}"
+        # No duplicate keys.
+        assert len(set(keys)) == len(keys), f"{tf}: duplicate keys in expected_keys()"
         # Spot-check a few
         assert f"atr_{tf}" in keys
         assert f"rsi_{tf}" in keys
         assert f"ema_{tf}_200" in keys
         assert f"dmi_plus_{tf}" in keys
+        assert f"adx_{tf}" in keys
+        assert f"macd_signal_{tf}" in keys
+        assert f"macd_hist_{tf}" in keys
 
 
 def test_smoke_bar_update_publishes():
@@ -653,3 +670,311 @@ def test_dmi_guards_zero_atr():
     # With zero range, ATR value is 0 -> guard yields None (never published as inf/NaN).
     assert di_plus is None, f"DI+ should be None with zero ATR, got {di_plus}"
     assert di_minus is None, f"DI- should be None with zero ATR, got {di_minus}"
+
+
+# ---------------------------------------------------------------------------
+# ADX (hand-rolled Wilder) + MACD signal / histogram (Módulo 3.3.1)
+# ---------------------------------------------------------------------------
+
+def _feed_uptrend(actor: TechnicalIndicatorsActor, tf: str, n: int,
+                  start: float = 100.0, step: float = 5.0) -> None:
+    """Deterministic strong uptrend: every bar makes a strictly higher high AND
+    higher low by `step`. +DM dominates, -DM stays 0 -> DX ~= 100 -> ADX -> ~100."""
+    step_s = {"5m": 300, "15m": 900, "1h": 3600, "4h": 14400, "1D": 86400}[tf]
+    base_ts_ms = 1_741_564_800_000
+    for i in range(n):
+        c = start + step * i
+        ts_ms = base_ts_ms + i * step_s * 1_000
+        actor.on_bar(_make_bar_ohlc(tf, c, c + 1.0, c - 1.0, c, ts_ms))
+
+
+def _feed_choppy(actor: TechnicalIndicatorsActor, tf: str, n: int) -> None:
+    """Deterministic tight oscillation: close alternates 100 <-> 102. +DM and -DM
+    alternate in equal magnitude -> DI+ ~= DI- -> DX ~= 0 -> ADX stays low."""
+    step_s = {"5m": 300, "15m": 900, "1h": 3600, "4h": 14400, "1D": 86400}[tf]
+    base_ts_ms = 1_741_564_800_000
+    for i in range(n):
+        c = 100.0 if i % 2 == 0 else 102.0
+        ts_ms = base_ts_ms + i * step_s * 1_000
+        actor.on_bar(_make_bar_ohlc(tf, c, c + 1.0, c - 1.0, c, ts_ms))
+
+
+def test_wilder_adx_hand_computed_reference():
+    """_WilderAdx must match a hand-computed Wilder ADX on a fixed short input.
+
+    period = 3. Feed (pos, neg) pairs; DX = 100*|pos-neg|/(pos+neg):
+      1. (10, 0) -> DX = 100*10/10 = 100   (warmup, not yet initialized)
+      2. ( 8, 2) -> DX = 100* 6/10 =  60   (warmup)
+      3. ( 6, 4) -> DX = 100* 2/10 =  20   -> seed = mean(100,60,20) = 60  (INIT)
+      4. ( 5, 5) -> DX = 0                  -> adx = (60*2 + 0)/3   = 40
+      5. ( 9, 1) -> DX = 100* 8/10 =  80    -> adx = (40*2 + 80)/3  = 160/3
+    """
+    adx = _WilderAdx(period=3)
+
+    adx.update_raw(10.0, 0.0)
+    assert not adx.initialized and adx.value == 0.0  # warmup: never a fabricated value
+    adx.update_raw(8.0, 2.0)
+    assert not adx.initialized
+    adx.update_raw(6.0, 4.0)
+    assert adx.initialized
+    assert adx.value == pytest.approx(60.0, rel=1e-12)  # seed mean
+    adx.update_raw(5.0, 5.0)
+    assert adx.value == pytest.approx(40.0, rel=1e-12)
+    adx.update_raw(9.0, 1.0)
+    assert adx.value == pytest.approx(160.0 / 3.0, rel=1e-12)
+    # Range sanity across the run.
+    assert 0.0 <= adx.value <= 100.0
+
+
+def test_wilder_adx_flat_guard_no_divzero():
+    """Perfectly flat DI (pos == neg == 0) yields DX = 0.0 (no ZeroDivisionError)."""
+    adx = _WilderAdx(period=3)
+    for _ in range(5):
+        adx.update_raw(0.0, 0.0)
+    assert adx.initialized
+    assert adx.value == 0.0
+
+
+def test_adx_absent_before_warmup():
+    """adx_{tf} must be None/absent until DMI init + `period` DX samples collected.
+
+    DMI(14) needs ~14 bars, then ADX needs 14 more DX samples (~28 bars total).
+    After only 20 bars ADX must NOT be published (no fabricated 0.0)."""
+    actor, registry = _make_actor()
+    _prime_bar_map(actor)
+    _feed_uptrend(actor, "5m", 20)
+    assert registry.get("adx_5m") is None, "adx_5m must be absent during warmup"
+
+
+def test_adx_high_in_strong_uptrend():
+    """A sustained strong uptrend must drive ADX well above a mid threshold."""
+    actor, registry = _make_actor()
+    _prime_bar_map(actor)
+    _feed_uptrend(actor, "5m", 80)
+    adx = registry.get("adx_5m")
+    assert adx is not None, "adx_5m should be published after 80 trend bars"
+    assert 0.0 <= adx <= 100.0, f"ADX out of [0,100]: {adx}"
+    assert adx > 40.0, f"strong uptrend ADX should be high, got {adx}"
+
+
+def test_adx_low_in_choppy_series():
+    """A tight alternating (choppy) series must keep ADX low."""
+    actor, registry = _make_actor()
+    _prime_bar_map(actor)
+    _feed_choppy(actor, "5m", 80)
+    adx = registry.get("adx_5m")
+    assert adx is not None, "adx_5m should be published after 80 bars"
+    assert 0.0 <= adx <= 100.0, f"ADX out of [0,100]: {adx}"
+    assert adx < 25.0, f"choppy series ADX should be low, got {adx}"
+
+
+def test_macd_hist_equals_macd_minus_signal_every_bar():
+    """macd_hist == macd - macd_signal on EVERY published bar, and both are absent
+    until the signal EMA(9) initializes."""
+    actor, registry = _make_actor()
+    _prime_bar_map(actor)
+
+    highs, lows, closes = _synthetic_ohlc(80)
+    step_s = 300
+    base_ts_ms = 1_741_564_800_000
+    saw_published = False
+    for i in range(len(closes)):
+        ts_ms = base_ts_ms + i * step_s * 1_000
+        actor.on_bar(_make_bar_ohlc("5m", closes[i], highs[i], lows[i], closes[i], ts_ms))
+
+        macd = registry.get("macd_5m")
+        signal = registry.get("macd_signal_5m")
+        hist = registry.get("macd_hist_5m")
+
+        if signal is None:
+            # Before the signal EMA initializes, neither derived key is published.
+            assert hist is None, f"bar {i}: macd_hist present before signal init"
+        else:
+            saw_published = True
+            assert macd is not None, f"bar {i}: signal present but macd line absent"
+            assert hist == pytest.approx(macd - signal, rel=1e-12, abs=1e-12), (
+                f"bar {i}: macd_hist {hist} != macd {macd} - signal {signal}"
+            )
+    assert saw_published, "signal/hist never initialized over 80 bars — check warmup"
+
+
+# ---------------------------------------------------------------------------
+# FIX 1 regression — a raising upstream (dmi/macd) must NEVER feed a stale/
+# duplicate sample into its derived indicator (adx/macd_signal). Before the
+# fix, `dmi.initialized`/`macd.initialized` stayed True after a failed
+# `handle_bar`/`update_raw` call (they reflect the PREVIOUS successful call,
+# not this bar's outcome) — so the derived indicator was fed the frozen
+# pre-failure value a SECOND time, permanently biasing its Wilder RMA / EMA.
+# ---------------------------------------------------------------------------
+
+class _RaisingOnceHandleBarWrapper:
+    """Wraps a real handle_bar-based indicator; raises on exactly one 0-based
+    call index WITHOUT delegating to the wrapped indicator for that call —
+    mirrors a genuine exception that aborts before the bar's data is
+    consumed, so the wrapped indicator's internal state is left untouched."""
+
+    def __init__(self, inner: Any, raise_at_call_index: int) -> None:
+        self._inner = inner
+        self._raise_at = raise_at_call_index
+        self._call_count = 0
+
+    def handle_bar(self, bar: Bar) -> None:
+        idx = self._call_count
+        self._call_count += 1
+        if idx == self._raise_at:
+            raise RuntimeError("injected DMI failure (test)")
+        self._inner.handle_bar(bar)
+
+    @property
+    def pos(self) -> float:
+        return self._inner.pos
+
+    @property
+    def neg(self) -> float:
+        return self._inner.neg
+
+    @property
+    def initialized(self) -> bool:
+        return self._inner.initialized
+
+
+class _RaisingOnceUpdateRawWrapper:
+    """Same as `_RaisingOnceHandleBarWrapper` but for update_raw-based
+    indicators (MACD is fed via `update_raw(close)`, not `handle_bar`)."""
+
+    def __init__(self, inner: Any, raise_at_call_index: int) -> None:
+        self._inner = inner
+        self._raise_at = raise_at_call_index
+        self._call_count = 0
+
+    def update_raw(self, *args: Any) -> None:
+        idx = self._call_count
+        self._call_count += 1
+        if idx == self._raise_at:
+            raise RuntimeError("injected MACD failure (test)")
+        self._inner.update_raw(*args)
+
+    @property
+    def value(self) -> float:
+        return self._inner.value
+
+    @property
+    def initialized(self) -> bool:
+        return self._inner.initialized
+
+
+class _RecordingSink:
+    """Spies on `update_raw(*args)` calls fed to a derived indicator (adx /
+    macd_signal) without changing its behaviour — records every fed tuple."""
+
+    def __init__(self, inner: Any) -> None:
+        self._inner = inner
+        self.calls: list[tuple[Any, ...]] = []
+
+    def update_raw(self, *args: Any) -> None:
+        self.calls.append(args)
+        self._inner.update_raw(*args)
+
+    @property
+    def value(self) -> float:
+        return self._inner.value
+
+    @property
+    def initialized(self) -> bool:
+        return self._inner.initialized
+
+
+def test_adx_skips_duplicate_sample_when_dmi_handle_bar_raises_mid_stream():
+    """FIX 1 regression (dmi -> adx).
+
+    If `dmi.handle_bar` raises on a bar, `dmi.initialized` stays True (it
+    reflects the PREVIOUS successful update) while `.pos`/`.neg` stay frozen
+    at the prior bar's values. Prove ADX does NOT get fed that frozen value a
+    second time: the (pos, neg) sequence actually fed to `adx.update_raw` for
+    a faulty actor must be BIT-IDENTICAL to the sequence fed to an
+    independent reference DMI that never saw the failing bar at all (i.e. the
+    failing bar injects no duplicate/stale sample).
+    """
+    n_bars = 60
+    raise_at = 30  # well past DMI(14) warmup
+    highs, lows, closes = _synthetic_ohlc(n_bars)
+    step_s = 300
+    base_ts_ms = 1_741_564_800_000
+
+    # --- Reference: independent real DMI fed every bar EXCEPT the failing
+    # one (never called at all) -> its internal state after the skip is
+    # exactly what the wrapped/faulty DMI's internal state will be too,
+    # since the wrapper never delegates to the inner indicator on the raise.
+    ref_dmi = DirectionalMovement(14, ma_type=MovingAverageType.WILDER)
+    expected_calls: list[tuple[float, float]] = []
+    for i in range(n_bars):
+        if i == raise_at:
+            continue
+        ts_ms = base_ts_ms + i * step_s * 1_000
+        bar = _make_bar_ohlc("5m", closes[i], highs[i], lows[i], closes[i], ts_ms)
+        ref_dmi.handle_bar(bar)
+        if ref_dmi.initialized:
+            expected_calls.append((float(ref_dmi.pos), float(ref_dmi.neg)))
+
+    # --- Actor under test: real dmi wrapped to raise exactly once.
+    actor, registry = _make_actor()
+    _prime_bar_map(actor)
+    ind = actor._inds["5m"]
+    ind.dmi = _RaisingOnceHandleBarWrapper(ind.dmi, raise_at_call_index=raise_at)  # type: ignore[assignment]
+    ind.adx = _RecordingSink(ind.adx)  # type: ignore[assignment]
+
+    _feed_ohlc(actor, "5m", highs, lows, closes)
+
+    actual_calls = ind.adx.calls
+    assert actual_calls == expected_calls, (
+        "adx.update_raw must receive exactly the same (pos, neg) sequence as "
+        "a DMI stream that never saw the failing bar -- a mismatch means the "
+        "failed bar injected a duplicate/stale sample into the Wilder RMA "
+        f"(actual={actual_calls[:5]}..., expected={expected_calls[:5]}...)"
+    )
+    # One bar strictly skipped (not fed twice, not fabricated).
+    assert len(actual_calls) == len(expected_calls)
+
+
+def test_macd_signal_skips_duplicate_sample_when_macd_update_raw_raises_mid_stream():
+    """FIX 1 regression (macd -> macd_signal).
+
+    Same pathology as the DMI/ADX case: if `macd.update_raw` raises,
+    `macd.initialized` stays True (reflects the prior successful call) while
+    `.value` stays frozen. Prove `macd_signal.update_raw` is NOT fed that
+    frozen value a second time.
+    """
+    n_bars = 60
+    raise_at = 30  # well past MACD(12,26) warmup
+    highs, lows, closes = _synthetic_ohlc(n_bars)
+    step_s = 300
+    base_ts_ms = 1_741_564_800_000
+
+    # --- Reference: independent real MACD fed every bar EXCEPT the failing one.
+    ref_macd = MovingAverageConvergenceDivergence(12, 26)
+    expected_calls: list[tuple[float, ...]] = []
+    for i in range(n_bars):
+        if i == raise_at:
+            continue
+        ref_macd.update_raw(closes[i])
+        if ref_macd.initialized:
+            expected_calls.append((float(ref_macd.value),))
+
+    # --- Actor under test: real macd wrapped to raise exactly once.
+    actor, registry = _make_actor()
+    _prime_bar_map(actor)
+    ind = actor._inds["5m"]
+    ind.macd = _RaisingOnceUpdateRawWrapper(ind.macd, raise_at_call_index=raise_at)  # type: ignore[assignment]
+    ind.macd_signal = _RecordingSink(ind.macd_signal)  # type: ignore[assignment]
+
+    _feed_ohlc(actor, "5m", highs, lows, closes)
+
+    actual_calls = ind.macd_signal.calls
+    assert actual_calls == expected_calls, (
+        "macd_signal.update_raw must receive exactly the same MACD-line "
+        "sequence as a MACD stream that never saw the failing bar -- a "
+        "mismatch means the failed bar injected a duplicate/stale sample "
+        f"into the signal EMA (actual={actual_calls[:5]}..., "
+        f"expected={expected_calls[:5]}...)"
+    )
+    assert len(actual_calls) == len(expected_calls)
