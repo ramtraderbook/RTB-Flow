@@ -90,9 +90,11 @@ class BinanceRESTClient:
 
             except httpx.HTTPStatusError as exc:
                 if exc.response.status_code >= 500 and attempt < MAX_RETRIES:
+                    # Incluir status code y path: sin ellos el operador no puede
+                    # saber QUÉ endpoint está fallando ni con qué código.
                     logger.warning(
-                        "Error 5xx en intento %d/%d. Reintentando en %.1fs.",
-                        attempt, MAX_RETRIES, delay,
+                        "Error 5xx (HTTP %d) en %s, intento %d/%d. Reintentando en %.1fs.",
+                        exc.response.status_code, path, attempt, MAX_RETRIES, delay,
                     )
                     await asyncio.sleep(delay)
                     delay = min(delay * 2, 60.0)
@@ -101,9 +103,24 @@ class BinanceRESTClient:
 
             except httpx.RequestError as exc:
                 if attempt < MAX_RETRIES:
+                    # Un httpx.RequestError pelado (ej. RequestError("")) formatea
+                    # a string vacío, produciendo un log inútil "... intento 1/3: .".
+                    # Siempre exponemos la clase de la excepción; si str(exc) está
+                    # vacío caemos a repr, y además surfaceamos exc.__cause__ (httpx
+                    # suele encadenar el OSError/error ssl subyacente) para no dejar
+                    # el detalle en un opaco "RequestError()".
+                    exc_detail = str(exc)
+                    exc_detail = (
+                        f"{type(exc).__name__}: {exc_detail}"
+                        if exc_detail
+                        else repr(exc)
+                    )
+                    if exc.__cause__ is not None:
+                        exc_detail = f"{exc_detail} (causa: {exc.__cause__!r})"
+                    # Incluir path: sin él no se sabe qué endpoint está flapeando.
                     logger.warning(
-                        "Error de red en intento %d/%d: %s. Reintentando en %.1fs.",
-                        attempt, MAX_RETRIES, exc, delay,
+                        "Error de red en %s, intento %d/%d: %s. Reintentando en %.1fs.",
+                        path, attempt, MAX_RETRIES, exc_detail, delay,
                     )
                     await asyncio.sleep(delay)
                     delay = min(delay * 2, 60.0)
