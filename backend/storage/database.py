@@ -5,6 +5,7 @@ from __future__ import annotations
 
 
 import json
+import sqlite3
 import time
 
 import aiosqlite
@@ -69,6 +70,24 @@ CREATE TABLE IF NOT EXISTS signal_history (
     raw_json TEXT
 );
 """
+
+# Columns a legacy on-disk signal_history (from an older build, pre-dating this
+# repo's history) may lack. CREATE TABLE IF NOT EXISTS never adds columns to an
+# existing table → INSERTs fail ("no column named ...") and signals are lost.
+# _reconcile_columns() ADDs any missing one (all nullable, so safe on old rows).
+# DRIFT GUARD: any column added to CREATE_SIGNAL_HISTORY must be added here too;
+# test_migrated_legacy_matches_fresh_schema fails if they drift apart.
+SIGNAL_HISTORY_ADDED_COLUMNS = {
+    "convergence_score": "INTEGER",
+    "market_mode": "TEXT",
+    "entry_price": "REAL",
+    "stop_loss_price": "REAL",
+    "take_profit_price": "REAL",
+    "position_size_pct": "REAL",
+    "risk_reward": "REAL",
+    "reason": "TEXT",
+    "raw_json": "TEXT",
+}
 
 CREATE_BACKTEST_RUNS = """
 CREATE TABLE IF NOT EXISTS backtest_runs (
@@ -229,9 +248,33 @@ class Database:
             CREATE_OPEN_POSITION, CREATE_AI_ANALYSIS_HISTORY,
         ]:
             await self._conn.execute(stmt)
+        # Reconcile columns for tables whose schema grew after first creation.
+        await self._reconcile_columns("signal_history", SIGNAL_HISTORY_ADDED_COLUMNS)
         for idx in CREATE_INDEXES:
             await self._conn.execute(idx)
         await self._conn.commit()
+
+    async def _reconcile_columns(self, table: str, expected: dict[str, str]) -> None:
+        """Add any missing (nullable) column to an existing table — lightweight
+        forward-only migration. ``table``/``expected`` are code constants, never
+        user input, so the f-string interpolation carries no injection risk."""
+        assert self._conn is not None
+        async with self._conn.execute(f"PRAGMA table_info({table})") as cur:
+            existing = {row[1] for row in await cur.fetchall()}  # row[1] = name
+        for col, coltype in expected.items():
+            if col not in existing:
+                try:
+                    await self._conn.execute(
+                        f"ALTER TABLE {table} ADD COLUMN {col} {coltype}"
+                    )
+                except sqlite3.OperationalError as e:
+                    # Another connection migrating the same file first (rare race
+                    # on concurrent first-connect). Tolerate the duplicate only;
+                    # re-raise anything else.
+                    if "duplicate column" not in str(e).lower():
+                        raise
+                    continue
+                logger.info("Migración DB: +columna %s.%s (%s)", table, col, coltype)
 
     async def close(self) -> None:
         """Cierra la conexión a la base de datos."""
