@@ -297,13 +297,24 @@ RTB_LIVE_API_TOKEN=
 > Liquidity Heatmap y, a futuro, los fills book-aware de P1.3 (`nautilus_l2_fill`).
 > **NO afecta la operativa live/paper/real** (esa come del WS en vivo). Su config
 > tiene defaults **committeados** — `checkpoint_interval_s=5.0`, `retention_days=7`,
-> `level_cap=0` — así que **no hace falta setear nada para obtener 5s**: el pull ya
+> `level_cap=0`, `max_gb=90.0` — así que **no hace falta setear nada**: el pull ya
 > los trae. Para overridear, `backend/api/routes.py` los lee de `os.environ` (vars
 > `DEPTH_L2_RAW_CHECKPOINT_INTERVAL_S` `>0` float, `DEPTH_L2_RAW_RETENTION_DAYS` `>0`
-> int, `DEPTH_L2_RAW_LEVEL_CAP` `>=0` int). **El backend NO carga estas vars desde
-> `.env`** (pydantic-settings solo puebla `Settings`, no `os.environ`) — para
-> overridear hay que exportarlas en el entorno del proceso que lanza el supervisor
-> (shell/systemd), no en el `.env`.
+> int, `DEPTH_L2_RAW_LEVEL_CAP` `>=0` int, `DEPTH_L2_RAW_MAX_GB` `>=0` float [0=off]).
+> **El backend NO carga estas vars desde `.env`** (pydantic-settings solo puebla
+> `Settings`, no `os.environ`) — para overridear hay que exportarlas en el entorno del
+> proceso que lanza el supervisor (shell/systemd), no en el `.env`.
+>
+> **Purga de disco = por PESO, automática (no por fecha).** El recorder se
+> auto-enforcea un **cap de tamaño** (`max_gb`, default 90 GB — bajo un presupuesto
+> de ~100 GB con aire para el día en curso) desde su timer periódico (~1x/h): borra
+> los **días más viejos** (diff/ + checkpoint/) hasta bajar del cap, protegiendo un
+> **piso de 2 días** (nunca toca el día en escritura). Es más robusto que por fecha
+> para un presupuesto fijo: se autoajusta a días volátiles (el diff se dispara). Con
+> `max_gb=0` se desactiva. Endpoint manual: `DELETE /api/recorder/depth-l2-raw/enforce-size-cap?max_gb=X`.
+> **OJO:** `retention_days` YA NO purga solo — el endpoint `DELETE .../clean` **exige**
+> `?before=YYYY-MM-DD` (no acepta "sin fecha") y nada lo llama en loop; quedó como
+> limpieza manual/ad-hoc por fecha. El mecanismo automático es el size-cap de arriba.
 >
 > Por qué 5.0 y no 1.0: el checkpoint es un PISO FIJO de disco (~70% del footprint
 > medido a la cadencia vieja de 1s; a 5s ese peso cae ~5x) que solo actúa de semilla

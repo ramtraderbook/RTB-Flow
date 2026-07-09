@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import math
 import os
 import time
 import uuid
@@ -1504,6 +1505,19 @@ def _depth_l2_raw_recorder_config_from_env() -> dict:
                 raw_level_cap,
             )
 
+    raw_max_gb = os.environ.get("DEPTH_L2_RAW_MAX_GB")
+    if raw_max_gb is not None:
+        try:
+            max_gb = float(raw_max_gb)
+            if not math.isfinite(max_gb) or max_gb < 0:  # reject nan/inf/negative
+                raise ValueError("debe ser un float finito >= 0 (0 desactiva)")
+            config["max_gb"] = max_gb  # 0 = disabled; default (sin var) = DEFAULT_SIZE_CAP_GB
+        except ValueError:
+            logger.warning(
+                "DEPTH_L2_RAW_MAX_GB='%s' no es un float finito >= 0 válido — usando default",
+                raw_max_gb,
+            )
+
     return config
 
 
@@ -1583,6 +1597,26 @@ async def clean_depth_l2_raw_recorder(
     if not re.match(r"^\d{4}-\d{2}-\d{2}$", before):
         raise HTTPException(status_code=400, detail="Formato de fecha inválido. Use YYYY-MM-DD")
     return await _app_state.depth_l2_raw_recorder.delete_before(before)
+
+
+@router.delete("/recorder/depth-l2-raw/enforce-size-cap")
+async def enforce_depth_l2_raw_size_cap(
+    max_gb: float = Query(..., gt=0, description="Presupuesto de disco en GB; borra los días más viejos hasta bajar de este peso"),
+) -> dict:
+    """Purga por PESO: elimina los días más viejos (diff/ + checkpoint/) hasta que
+    el total en disco baje de `max_gb`, protegiendo los días más recientes.
+
+    Manual/ad-hoc — el recorder ya la aplica solo y periódicamente desde su timer
+    (config.max_gb, default DEFAULT_SIZE_CAP_GB). Este endpoint sirve para
+    forzarla o verificarla a mano."""
+    if not _app_state or not _app_state.depth_l2_raw_recorder:
+        raise HTTPException(status_code=503, detail="DepthL2RawRecorder no inicializado")
+    rec = _app_state.depth_l2_raw_recorder
+    result = await asyncio.get_running_loop().run_in_executor(
+        None, rec.enforce_size_cap_gb, max_gb
+    )
+    rec._record_size_cap_result(result, error=None)  # reflejar en /status
+    return result
 
 
 # ── Freshness endpoints ──────────────────────────────────────────────────

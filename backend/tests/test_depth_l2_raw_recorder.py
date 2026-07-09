@@ -296,6 +296,230 @@ def test_delete_before_prunes_both_diff_and_checkpoint_subdirs() -> None:
     asyncio.run(run())
 
 
+# ── 5b. Size-cap purge (fixed disk budget) ────────────────────────────
+
+def _write_bytes(path: str, nbytes: int) -> None:
+    with open(path, "wb") as f:
+        f.write(b"\0" * nbytes)
+
+
+def test_enforce_size_cap_drops_oldest_until_under_budget() -> None:
+    with tempfile.TemporaryDirectory() as tmpdir:
+        rec = DepthL2RawRecorder(data_dir=tmpdir, symbol="btcusdt")
+        os.makedirs(rec._diff_dir, exist_ok=True)
+        os.makedirs(rec._checkpoint_dir, exist_ok=True)
+        one_mb = 1024 * 1024
+        for d in ["2026-01-01", "2026-01-02", "2026-01-03", "2026-01-04", "2026-01-05"]:
+            _write_bytes(os.path.join(rec._diff_dir, f"{d}.parquet"), one_mb)
+            _write_bytes(os.path.join(rec._checkpoint_dir, f"{d}.parquet"), one_mb)
+        # 10 MB total (2 MB/day). Cap 6 MB → drop the 2 oldest days down to 6 MB.
+        result = rec.enforce_size_cap_gb(max_gb=6 / 1024, min_keep_days=2)
+
+        assert result["enabled"] is True
+        assert result["deleted_days"] == ["2026-01-01", "2026-01-02"]  # oldest first
+        assert result["deleted_files"] == 4
+        assert result["floor_hit"] is False
+        # exact remaining bytes on disk = the 6 MB cap (avoid GB-rounding artifacts)
+        remaining_bytes = sum(
+            os.path.getsize(os.path.join(sub, f))
+            for sub in (rec._diff_dir, rec._checkpoint_dir)
+            for f in os.listdir(sub)
+        )
+        assert remaining_bytes == 6 * 1024 * 1024
+        assert not os.path.exists(os.path.join(rec._diff_dir, "2026-01-01.parquet"))
+        assert os.path.exists(os.path.join(rec._diff_dir, "2026-01-05.parquet"))
+
+
+def test_enforce_size_cap_respects_min_keep_floor() -> None:
+    with tempfile.TemporaryDirectory() as tmpdir:
+        rec = DepthL2RawRecorder(data_dir=tmpdir, symbol="btcusdt")
+        os.makedirs(rec._diff_dir, exist_ok=True)
+        os.makedirs(rec._checkpoint_dir, exist_ok=True)
+        one_mb = 1024 * 1024
+        for d in ["2026-01-01", "2026-01-02", "2026-01-03"]:  # 6 MB total
+            _write_bytes(os.path.join(rec._diff_dir, f"{d}.parquet"), one_mb)
+            _write_bytes(os.path.join(rec._checkpoint_dir, f"{d}.parquet"), one_mb)
+        # Cap 1 MB, but the 2-newest floor stops it after dropping only the oldest.
+        result = rec.enforce_size_cap_gb(max_gb=1 / 1024, min_keep_days=2)
+
+        assert result["floor_hit"] is True
+        assert result["deleted_days"] == ["2026-01-01"]
+        assert os.path.exists(os.path.join(rec._diff_dir, "2026-01-02.parquet"))
+        assert os.path.exists(os.path.join(rec._diff_dir, "2026-01-03.parquet"))
+
+
+def test_enforce_size_cap_disabled_when_max_gb_non_positive() -> None:
+    with tempfile.TemporaryDirectory() as tmpdir:
+        rec = DepthL2RawRecorder(data_dir=tmpdir, symbol="btcusdt", max_gb=0.0)
+        os.makedirs(rec._diff_dir, exist_ok=True)
+        _write_bytes(os.path.join(rec._diff_dir, "2026-01-01.parquet"), 4096)
+        assert rec.enforce_size_cap_gb(max_gb=0)["enabled"] is False   # explicit arg
+        assert rec.enforce_size_cap_gb()["enabled"] is False           # instance max_gb=0
+        assert os.path.exists(os.path.join(rec._diff_dir, "2026-01-01.parquet"))
+
+
+def test_enforce_size_cap_noop_when_under_budget() -> None:
+    with tempfile.TemporaryDirectory() as tmpdir:
+        rec = DepthL2RawRecorder(data_dir=tmpdir, symbol="btcusdt")
+        os.makedirs(rec._diff_dir, exist_ok=True)
+        os.makedirs(rec._checkpoint_dir, exist_ok=True)
+        _write_bytes(os.path.join(rec._diff_dir, "2026-01-01.parquet"), 4096)
+        result = rec.enforce_size_cap_gb(max_gb=1.0)  # 1 GB cap, a few KB of data
+        assert result["deleted_files"] == 0
+        assert result["floor_hit"] is False
+
+
+def test_enforce_size_cap_ignores_atomic_write_temp_files() -> None:
+    """Regression (JD-001): atomic-write temp files `tmpXXXX.parquet` must NOT be
+    counted nor deletable — else they sort after real dates and displace the
+    protection floor, exposing the live day to deletion."""
+    with tempfile.TemporaryDirectory() as tmpdir:
+        rec = DepthL2RawRecorder(data_dir=tmpdir, symbol="btcusdt")
+        os.makedirs(rec._diff_dir, exist_ok=True)
+        os.makedirs(rec._checkpoint_dir, exist_ok=True)
+        one_mb = 1024 * 1024
+        for d in ["2026-01-01", "2026-01-02", "2026-01-03"]:  # 6 MB total in day files
+            _write_bytes(os.path.join(rec._diff_dir, f"{d}.parquet"), one_mb)
+            _write_bytes(os.path.join(rec._checkpoint_dir, f"{d}.parquet"), one_mb)
+        # two live temp files (as a concurrent flush would leave)
+        _write_bytes(os.path.join(rec._diff_dir, "tmp7f3a.parquet"), one_mb)
+        _write_bytes(os.path.join(rec._checkpoint_dir, "tmp9b2c.parquet"), one_mb)
+
+        result = rec.enforce_size_cap_gb(max_gb=1 / 1024, min_keep_days=2)
+
+        # temp files never counted (before_gb == 6 MB, not 8) nor deleted
+        assert result["before_gb"] == round(6 * 1024 * 1024 / (1024 ** 3), 3)
+        assert os.path.exists(os.path.join(rec._diff_dir, "tmp7f3a.parquet"))
+        # floor protects the 2 newest REAL days; only the oldest real day is dropped
+        assert result["deleted_days"] == ["2026-01-01"]
+        assert result["floor_hit"] is True
+        assert os.path.exists(os.path.join(rec._diff_dir, "2026-01-03.parquet"))
+
+
+def test_enforce_size_cap_counts_and_purges_recovery_sidecars() -> None:
+    """Recovery sidecars `<date>.recovery_*.parquet` count toward the budget and
+    are purged with their day (else the disk budget can be blown silently)."""
+    with tempfile.TemporaryDirectory() as tmpdir:
+        rec = DepthL2RawRecorder(data_dir=tmpdir, symbol="btcusdt")
+        os.makedirs(rec._diff_dir, exist_ok=True)
+        os.makedirs(rec._checkpoint_dir, exist_ok=True)
+        one_mb = 1024 * 1024
+        for d in ["2026-01-01", "2026-01-02", "2026-01-03"]:
+            _write_bytes(os.path.join(rec._diff_dir, f"{d}.parquet"), one_mb)
+            _write_bytes(os.path.join(rec._checkpoint_dir, f"{d}.parquet"), one_mb)
+        # a sidecar for the oldest day (from a past corruption event)
+        sidecar = os.path.join(rec._diff_dir, "2026-01-01.recovery_123.parquet")
+        _write_bytes(sidecar, one_mb)
+
+        result = rec.enforce_size_cap_gb(max_gb=1 / 1024, min_keep_days=2)
+
+        # 7 MB counted (6 day + 1 sidecar); oldest day + its sidecar purged together
+        assert result["before_gb"] == round(7 * 1024 * 1024 / (1024 ** 3), 3)
+        assert "2026-01-01" in result["deleted_days"]
+        assert not os.path.exists(sidecar)
+
+
+def test_enforce_size_cap_partial_delete_goes_to_failed_days(monkeypatch) -> None:
+    """A locked/undeletable file lands the day in failed_days, NOT deleted_days —
+    never a false 'purged' claim (R1-002/JD-004)."""
+    with tempfile.TemporaryDirectory() as tmpdir:
+        rec = DepthL2RawRecorder(data_dir=tmpdir, symbol="btcusdt")
+        os.makedirs(rec._diff_dir, exist_ok=True)
+        os.makedirs(rec._checkpoint_dir, exist_ok=True)
+        one_mb = 1024 * 1024
+        for d in ["2026-01-01", "2026-01-02", "2026-01-03"]:
+            _write_bytes(os.path.join(rec._diff_dir, f"{d}.parquet"), one_mb)
+            _write_bytes(os.path.join(rec._checkpoint_dir, f"{d}.parquet"), one_mb)
+        locked = os.path.join(rec._checkpoint_dir, "2026-01-01.parquet")
+        real_remove = os.remove
+
+        def fake_remove(path):
+            if path == locked:
+                raise PermissionError("archivo bloqueado")
+            real_remove(path)
+
+        monkeypatch.setattr(os, "remove", fake_remove)
+        result = rec.enforce_size_cap_gb(max_gb=1 / 1024, min_keep_days=2)
+
+        assert result["failed_days"] == ["2026-01-01"]
+        assert "2026-01-01" not in result["deleted_days"]
+        assert os.path.exists(locked)  # still on disk
+
+
+def test_enforce_size_cap_skips_when_lock_held() -> None:
+    """A concurrent run (lock held) returns skipped instead of purging from a
+    stale snapshot (JD-003 concurrency guard)."""
+    with tempfile.TemporaryDirectory() as tmpdir:
+        rec = DepthL2RawRecorder(data_dir=tmpdir, symbol="btcusdt")
+        os.makedirs(rec._diff_dir, exist_ok=True)
+        _write_bytes(os.path.join(rec._diff_dir, "2026-01-01.parquet"), 4096)
+        assert rec._size_cap_lock.acquire(blocking=False)
+        try:
+            result = rec.enforce_size_cap_gb(max_gb=1 / 1024 / 1024)
+            assert result.get("skipped") == "already_running"
+        finally:
+            rec._size_cap_lock.release()
+
+
+def test_enforce_size_cap_disabled_on_nan_and_inf() -> None:
+    with tempfile.TemporaryDirectory() as tmpdir:
+        rec = DepthL2RawRecorder(data_dir=tmpdir, symbol="btcusdt")
+        assert rec.enforce_size_cap_gb(max_gb=float("nan"))["enabled"] is False
+        assert rec.enforce_size_cap_gb(max_gb=float("inf"))["enabled"] is False
+
+
+def test_maybe_enforce_size_cap_throttles_and_records(monkeypatch) -> None:
+    """_maybe_enforce_size_cap runs once, advances the throttle, and is a no-op on
+    the next call within the interval; the result is recorded for get_status."""
+    with tempfile.TemporaryDirectory() as tmpdir:
+        rec = DepthL2RawRecorder(data_dir=tmpdir, symbol="btcusdt", max_gb=90.0)
+        calls = {"n": 0}
+        monkeypatch.setattr(rec, "enforce_size_cap_gb",
+                            lambda: calls.__setitem__("n", calls["n"] + 1) or {"enabled": True})
+
+        async def run():
+            await rec._maybe_enforce_size_cap()   # throttle=0 → runs
+            await rec._maybe_enforce_size_cap()   # within interval → skipped
+
+        asyncio.run(run())
+        assert calls["n"] == 1
+        assert rec._last_size_cap_result == {"enabled": True}
+        assert rec._last_size_cap_error is None
+
+
+def test_maybe_enforce_size_cap_failure_records_error_and_survives(monkeypatch) -> None:
+    """A failing enforce must not kill the timer: the exception is caught, the
+    error is recorded in status, and the throttle is NOT advanced (retry next tick)."""
+    with tempfile.TemporaryDirectory() as tmpdir:
+        rec = DepthL2RawRecorder(data_dir=tmpdir, symbol="btcusdt", max_gb=90.0)
+
+        def boom():
+            raise OSError("disk gone")
+
+        monkeypatch.setattr(rec, "enforce_size_cap_gb", boom)
+        asyncio.run(rec._maybe_enforce_size_cap())
+
+        assert rec._last_size_cap_error is not None and "disk gone" in rec._last_size_cap_error
+        assert rec._last_size_cap_check_s == 0.0  # not advanced → retries next tick
+
+
+def test_enforce_size_cap_reports_disk_total_in_status() -> None:
+    """Even when under budget (no purge), the measured on-disk total is recorded
+    and surfaced in get_status (disk_total_gb) for operator visibility."""
+    with tempfile.TemporaryDirectory() as tmpdir:
+        rec = DepthL2RawRecorder(data_dir=tmpdir, symbol="btcusdt")
+        os.makedirs(rec._diff_dir, exist_ok=True)
+        _write_bytes(os.path.join(rec._diff_dir, "2026-01-01.parquet"), 2 * 1024 * 1024)
+
+        result = rec.enforce_size_cap_gb(max_gb=90.0)  # under budget → no deletion
+        assert result["deleted_files"] == 0
+        expected_gb = round(2 * 1024 * 1024 / (1024 ** 3), 3)
+        assert rec._last_total_gb == expected_gb
+        status = rec.get_status()
+        assert status["disk_total_gb"] == expected_gb
+        assert status["config"]["max_gb"] == 90.0
+
+
 # ── 6. Integration — book reconstruction fidelity vs DOMProcessor ──────
 
 def test_book_reconstruction_from_checkpoint_plus_diffs_matches_dom_processor() -> None:
@@ -474,6 +698,7 @@ def test_env_config_absent_returns_empty_dict(monkeypatch) -> None:
     monkeypatch.delenv("DEPTH_L2_RAW_RETENTION_DAYS", raising=False)
     monkeypatch.delenv("DEPTH_L2_RAW_CHECKPOINT_INTERVAL_S", raising=False)
     monkeypatch.delenv("DEPTH_L2_RAW_LEVEL_CAP", raising=False)
+    monkeypatch.delenv("DEPTH_L2_RAW_MAX_GB", raising=False)
 
     assert _depth_l2_raw_recorder_config_from_env() == {}
 
@@ -504,6 +729,7 @@ def test_env_config_all_three_honored(monkeypatch) -> None:
     monkeypatch.setenv("DEPTH_L2_RAW_RETENTION_DAYS", "90")
     monkeypatch.setenv("DEPTH_L2_RAW_CHECKPOINT_INTERVAL_S", "2.5")
     monkeypatch.setenv("DEPTH_L2_RAW_LEVEL_CAP", "50")
+    monkeypatch.delenv("DEPTH_L2_RAW_MAX_GB", raising=False)
 
     config = _depth_l2_raw_recorder_config_from_env()
     assert config == {
@@ -516,6 +742,26 @@ def test_env_config_all_three_honored(monkeypatch) -> None:
     assert rec._retention_days == 90
     assert rec._checkpoint_interval_s == 2.5
     assert rec._level_cap == 50
+
+
+def test_env_config_max_gb_honored(monkeypatch) -> None:
+    """DEPTH_L2_RAW_MAX_GB=120 → recorder con max_gb=120; 0 desactiva la purga."""
+    from backend.api.routes import _depth_l2_raw_recorder_config_from_env
+
+    for var in ("DEPTH_L2_RAW_RETENTION_DAYS", "DEPTH_L2_RAW_CHECKPOINT_INTERVAL_S",
+                "DEPTH_L2_RAW_LEVEL_CAP"):
+        monkeypatch.delenv(var, raising=False)
+
+    monkeypatch.setenv("DEPTH_L2_RAW_MAX_GB", "120")
+    assert _depth_l2_raw_recorder_config_from_env() == {"max_gb": 120.0}
+    rec = DepthL2RawRecorder(data_dir="data", symbol="btcusdt", max_gb=120.0)
+    assert rec._max_gb == 120.0
+
+    monkeypatch.setenv("DEPTH_L2_RAW_MAX_GB", "0")   # explicit disable
+    assert _depth_l2_raw_recorder_config_from_env() == {"max_gb": 0.0}
+
+    monkeypatch.setenv("DEPTH_L2_RAW_MAX_GB", "-5")  # invalid → falls back to default
+    assert _depth_l2_raw_recorder_config_from_env() == {}
 
 
 def test_env_config_invalid_value_falls_back_to_default(monkeypatch, caplog) -> None:
