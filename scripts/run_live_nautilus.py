@@ -135,6 +135,16 @@ NOTE: Must be run with .venv-nautilus Python:
         help="Taker fee percentage. Default: 0.055 (Binance futures taker).",
     )
     parser.add_argument(
+        "--maker-fees-pct", type=float, default=0.02,
+        help=(
+            "Maker fee percentage for the paper instrument. Default: 0.02 "
+            "(Binance futures maker). Distinct from --fees-pct (taker) so a "
+            "native LIMIT bracket exit in paper matches backtest fee fidelity "
+            "(ADR-0009). Entries are always taker; latent today since paper "
+            "pins native_bracket_exits=False (all exits MARKET/taker)."
+        ),
+    )
+    parser.add_argument(
         "--testnet", action="store_true",
         help="Connect to Binance Futures testnet. Requires testnet API keys.",
     )
@@ -2387,6 +2397,10 @@ def main() -> None:
         # Thread CLI fee into LiveConfig so it is the declared source for paper instrument pre-seed.
         # (paper_fee_rate / paper_slippage_bps were previously dead / split-truth; now paper path reads from here.)
         paper_fee_rate=args.fees_pct / 100.0,
+        # Group 5a fix: distinct maker fee (see LiveConfig.paper_maker_fee_rate
+        # docstring) so a future native LIMIT bracket exit in paper does not
+        # silently overcharge vs backtest's distinct maker fee.
+        paper_maker_fee_rate=args.maker_fees_pct / 100.0,
         paper_slippage_bps=0.0,  # native paper: adverse slippage=0; fills at market via Sandbox (per LiveConfig doc)
     )
     if getattr(args, "testnet_exec", False):
@@ -2804,12 +2818,17 @@ def main() -> None:
         # instrument must be present.
         _paper_instrument = make_instrument(
             taker_fee=live_config.paper_fee_rate,
-            maker_fee=live_config.paper_fee_rate,
+            # Group 5a fix: distinct maker fee (was live_config.paper_fee_rate,
+            # i.e. maker==taker) — see LiveConfig.paper_maker_fee_rate.
+            maker_fee=live_config.paper_maker_fee_rate,
         )
         node.kernel.cache.add_instrument(_paper_instrument)
         log.info(
-            "Instrument pre-seeded: %s  taker_fee=%.5f (from live_config.paper_fee_rate)",
-            _paper_instrument.id, float(str(_paper_instrument.taker_fee)),
+            "Instrument pre-seeded: %s  taker_fee=%.5f (from live_config.paper_fee_rate) "
+            "maker_fee=%.5f (from live_config.paper_maker_fee_rate)",
+            _paper_instrument.id,
+            float(str(_paper_instrument.taker_fee)),
+            float(str(_paper_instrument.maker_fee)),
         )
 
     # ── Register actors and strategy with the trader ───────────────────────────
