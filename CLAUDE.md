@@ -323,6 +323,16 @@ RTB_LIVE_API_TOKEN=
 > crece la ventana de recuperación tras un gap de secuencia (≤5s vs ≤1s). Ver
 > `docs/DEPTH_AND_SUPERVISOR.md`.
 
+> **Presupuestos de arranque del backend — TAMBIÉN env de PROCESO, NO `.env`.**
+> `BACKEND_STARTUP_WAIT_S` (default 90) acota la espera de un restart de régimen y
+> `BACKEND_COLD_START_WAIT_S` (default 120) la del arranque inicial. Misma convención que
+> los `DEPTH_L2_RAW_*` de arriba: `scripts/supervisor.py` los lee de `os.environ`, así que
+> **el `.env` NO los aplica** — hay que exportarlos en el entorno del proceso que lanza el
+> supervisor. Ambos tienen piso de 10s, y el cold se clampea hacia arriba si un override lo
+> deja por debajo del de régimen. **Todo** arranque del backend re-siembra indicadores
+> (`initialize()` → `_load_klines_history()`, sin guard de "ya sembré"): no existe un restart
+> "liviano". Ver `docs/DEPTH_AND_SUPERVISOR.md` (invariante I-12).
+
 > **Nota honesta (Paso 8 hardening):** el kill-switch de daily-loss usa como baseline
 > el `--capital` que le pasás (ledger interno), NO el equity REAL del venue. El
 > `account_status` del cockpit SÍ muestra el balance real del venue (`source: "venue"`)

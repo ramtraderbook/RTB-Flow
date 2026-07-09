@@ -178,7 +178,9 @@ Script supervisor que mantiene el backend FastAPI, el frontend Vite y el DepthHF
      colisión por reutilización de PID del OS).
   3. Espera 3s para liberar el puerto
   4. Lanza `uvicorn backend.main:app --app-dir <ROOT_DIR> --host 0.0.0.0 --port 8000`
-  5. Polling hasta 30s esperando que responda con `healthy: true`
+  5. Polling esperando `healthy: true`, acotado por `BACKEND_STARTUP_WAIT_S` (default 90s) en un
+     restart de régimen, o por `BACKEND_COLD_START_WAIT_S` (default 120s) en el arranque inicial.
+     Ambos son env de PROCESO (ver más abajo). El loop late (`_beat`) durante la espera.
   6. Espera 10s adicionales (conexiones WS de Binance)
   7. Inicia el DepthHFRecorder (retry x3 con 5s entre intentos; 409 = ya activo).
      Gated behind trust: nunca inicia un recorder contra un backend no confiable.
@@ -195,7 +197,9 @@ Script supervisor que mantiene el backend FastAPI, el frontend Vite y el DepthHF
 - **Protección anti-loop:** 3 reinicios en 10 min → cooldown de 30 min con alerta en log
 - **Log periódico cada 2h:** estado compacto (recorder on/off, snapshots, MB, frontend, reinicios)
 - **Scheduler health:** El supervisor verifica que el IndicatorScheduler complete ciclos cada <10s. Si se traba, reporta degradación.
-- **Apagado limpio (Ctrl+C / stop):** flush recorder → kill frontend (puerto 5173) → kill backend
+- **Apagado limpio (Ctrl+C / stop):** flush recorders → kill frontend (puerto 5173) → kill backend →
+  terminar o descartar el loop supervisor rastreado (contrato tri-estado, ver I-12). `stop` sale con
+  código 1 si no pudo probar la pertenencia del loop ni terminarlo.
 
 ### Archivos generados
 | Archivo | Descripción |
@@ -240,7 +244,8 @@ a steady si un override los invierte. Ambas se leen de `os.environ`, **NO del `.
 las vars del L2RawRecorder — pydantic-settings puebla `Settings`, no `os.environ`): para overridear hay
 que exportarlas en el entorno del proceso que lanza el supervisor, no en `.env`. Un override por debajo
 del piso (`_STARTUP_WAIT_FLOOR_S=10`) se clampea al piso; cualquier clamp se surfacea como warning
-(bufferizado en import, emitido al iniciar logging y por stdout en cada comando CLI — C8).
+(bufferizado en import, emitido al iniciar logging y por stdout en los comandos CLI `start`/`status`/
+`log`/`stop` — C8. `clear-l2-marker` no las emite).
 
 ### Decisiones técnicas
 - Síncrono puro: `requests` + `subprocess` + `time.sleep()` en bucle. Sin asyncio.
@@ -378,6 +383,14 @@ Reglas (test-backed):
    del proceso ajeno, así que matar por heartbeat mataría a un inocente. Ensanchar la ventana de
    staleness del heartbeat (`SUPERVISOR_LOOP_HEARTBEAT_STALE_S`, derivada del peor caso de bloqueo del
    loop durante un restart) es seguro SOLO por esta restricción.
+
+   **Riesgo residual ACEPTADO:** un kill avalado por heartbeat en el caso `"unknown"` puede, en teoría,
+   matar a un proceso AJENO si se combinan DOS fallas simultáneas dentro de la ventana de frescura
+   (~190s): (a) WMI no logra leer la línea de comandos (timeout) justo cuando (b) el SO ya reutilizó el
+   PID de un loop nuestro recién muerto sobre otro proceso, con el latido todavía fresco. Se asume a
+   conciencia: rehusar ante `"unknown"` reproduciría el bug E original — la flakiness rutinaria de
+   PowerShell/WMI volvería a un loop sano imposible de detener sin `--force`. Fuera de esa ventana el
+   latido se enfría y deja de avalar el kill.
 2. **Tier de disown (sin matar):** `"foreign"` + heartbeat viejo más allá de `SUPERVISOR_DISOWN_STALE_S`
    ⇒ el PID rastreado es demostrablemente ajeno → se LIMPIA la referencia (supervisor_pid + heartbeat)
    SIN matar nada, y `stop` sale con código 0. Un `"foreign"` con heartbeat FRESCO es contradictorio

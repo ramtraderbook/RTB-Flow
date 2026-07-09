@@ -4,6 +4,22 @@
 **Método:** read-only, solo GET (`scripts/supervisor_healthcheck.py`) · sin efectos secundarios sobre el sistema vivo
 **Datos crudos:** `tmp/health_monitor/timeline.jsonl` + `snapshot_*.json`
 
+> ## 🔴 PENDIENTE PRIORITARIO — perfilar la fuga de heap (hallazgo A)
+>
+> **Es el único hallazgo de este informe que NO está resuelto de raíz.** Hoy existe una red de
+> seguridad (`BACKEND_RSS_RECYCLE_MB`, default 2500 MB) que recicla el backend antes de que la fuga
+> lo tumbe. Eso evita el crash/OOM, **no cura la fuga**: el sistema se sigue degradando durante todo
+> el camino hasta el umbral (lag observado de 22–26 s y scheduler stale a 27 s **antes** de llegar a
+> los 2500 MB). El operador ve un backend "vivo" que ya está tomando decisiones tarde.
+>
+> **Punto de partida:** la telemetría `[LOOP-LAG]` del propio backend apunta siempre a las mismas
+> tareas del event loop — `wall-persistence`, `oi-tracker-general`, `delta-broadcast` y conexiones
+> REST (`anyio connect_tcp`) apilándose. Perfilar la retención con `tracemalloc`/`objgraph`
+> empezando por esas tareas y por los buffers acumulativos de indicadores cross-day.
+>
+> **Por qué importa:** un backend degradado toma decisiones de trading con datos viejos. La red de
+> seguridad compra tiempo, no fidelidad.
+
 > **Estado de este informe:** DIAGNÓSTICO ORIGINAL + estado de aplicación. Los hallazgos A–G se
 > diagnosticaron con **solución sugerida, no aplicada** al momento de escribirlo; el diagnóstico
 > original se conserva intacto abajo para poder **comparar** antes/después. Estado de aplicación a hoy:
