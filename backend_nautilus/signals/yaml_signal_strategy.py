@@ -110,6 +110,22 @@ _REENTRY_DIAG_BAR_MS = 300_000
 # sigue abierta) para que un supervisor/operador pueda actuar manualmente.
 _MAX_EXIT_REJECTION_RETRIES: int = 3
 
+# G5 fix: conservative buffer added on TOP of the raw min_notional at the
+# pre-submit entry guard. The pre-submit check uses the SIGNAL (bar-close)
+# price, but a MARKET order fills at the NEXT trade tick, which can be at a
+# different (adverse) price. At the exact min_notional boundary, a borderline
+# entry that clears the raw min_notional against the signal price could still
+# fall BELOW min_notional against the real fill price if the tick moves
+# against the position between signal and fill — the backtest/Sandbox
+# SimulatedExchange would still book it, but a real venue would reject it,
+# producing a backtest/paper vs REAL divergence. Requiring
+# entry_notional >= min_notional * (1 + BUFFER) is deterministic (no fill
+# dependency, so backtest and live evaluate it identically) and fail-closed
+# toward what mainnet would reject. 0.001 (0.1%) covers a ~1-tick adverse move
+# at the 100 USDT boundary without meaningfully over-rejecting legitimate
+# entries.
+_MIN_NOTIONAL_BUFFER: float = 0.001
+
 
 @dataclass
 class YAMLSignalStrategyConfig:
@@ -466,6 +482,38 @@ class YAMLSignalStrategy(Strategy):
             logger.debug(
                 "YAMLSignalStrategy on_stop: force_close_all @ %.2f", close_price
             )
+        elif (
+            self._sim is None
+            # getattr defaults mirror the file-wide defensive pattern so
+            # lightweight `__new__`-built unit harnesses that skip __init__
+            # (and never set _pending_native_entry) still work.
+            and getattr(self, "_pending_native_entry", None) is not None
+            and getattr(self, "_native_open_trade", None) is None
+        ):
+            # G2 fix: the entry order was SUBMITTED (accepted, `_current_position`
+            # set optimistically) but never confirmed FILLED by a subsequent trade
+            # tick before the run ended — either this was the very last tick of
+            # the replay, or a data gap. A MARKET order normally fills on the
+            # next tick, so this only bites at the tail of the data; live
+            # resolves the same in-flight order via async fill/reject events
+            # before the TradingNode stops. Because `_native_open_trade` is
+            # only populated on fill (on_order_filled), there is NO real venue
+            # position to close here — issuing close_all_positions would be a
+            # phantom close on an order that never opened. Instead, refund the
+            # D1 daily-count/cooldown counters + pop the orphan signal row
+            # (both idempotent) and roll back the tentative entry state. This
+            # branch is mutually exclusive with the phantom-close branch below
+            # because _rollback_tentative_native_entry clears
+            # `_pending_native_entry`, so a normally-filled-then-closed
+            # position (which already nulled `_pending_native_entry` at fill
+            # time) can never be double-refunded here.
+            logger.warning(
+                "[native] on_stop: pending entry for %s never filled before "
+                "end of data — refunding tentative entry state (no close issued).",
+                self._pending_native_entry.get("strategy_name"),
+            )
+            self._refund_tentative_entry_counters()
+            self._rollback_tentative_native_entry()
         elif self._sim is None and self._current_position is not None and self._instrument_id is not None:
             if self._pending_native_exit is not None:
                 logger.warning(
@@ -723,6 +771,19 @@ class YAMLSignalStrategy(Strategy):
         if _pid is not None:
             native_trade["position_id"] = _pid
             native_trade["entry_position_id"] = _pid
+            # G6 fix: seed the pid-identity guard from the resumed position,
+            # mirroring how a normally-opened position sets it in
+            # on_position_opened. Without this, `_open_native_position_id`
+            # stayed at its __init__ default (None) after a resume, and
+            # `_close_applies_to_tracked_position` treats "tracked is None"
+            # as "nothing to protect" — a stray/malformed on_position_closed
+            # event (even one with closing_pid=None) would then wipe the
+            # resumed `_current_position` and re-open the entry gate while
+            # the venue position is still genuinely open. Currently
+            # unreachable in production (paper/testnet restart FLAT, mainnet
+            # refuses to arm mid-trade — see the docstring above), but this
+            # closes the guard gap for a future real-portfolio resume.
+            self._open_native_position_id = _pid
 
         self._native_trade_counter = native_trade["id"]
         self._native_open_trade = native_trade
@@ -885,7 +946,26 @@ class YAMLSignalStrategy(Strategy):
             # OHLCVCalculator._Bar.update) — timing-independent and correct
             # regardless of when the next period's first tick arrives. Same fix
             # family as ohlcv_close (see ohlcv_actor.py on_bar comment).
-            if self._current_position is not None:
+            #
+            # G3 fix: skip the exit poll entirely while the entry order for
+            # `_current_position` is still IN-FLIGHT (submitted via
+            # _submit_native_entry, but not yet confirmed filled by a
+            # subsequent trade tick — `_pending_native_entry` is set and
+            # `_native_open_trade` is still None, the latter only being
+            # populated on fill in on_order_filled). Without this guard a
+            # condition exit (max_hold/context_invalidation) could reach
+            # _check_exit_at_price/_submit_native_exit and act on a position
+            # that is not actually open at the venue yet. The exit poll
+            # simply re-evaluates on the next bar once the entry has filled
+            # (`_native_open_trade` set) — symmetric backtest/live.
+            # getattr defaults mirror the file-wide defensive pattern (see
+            # _native_bracket_exits/_bracket_sl_id) so lightweight
+            # `__new__`-built unit harnesses that skip __init__ still work.
+            _entry_in_flight = (
+                getattr(self, "_pending_native_entry", None) is not None
+                and getattr(self, "_native_open_trade", None) is None
+            )
+            if self._current_position is not None and not _entry_in_flight:
                 seg_low   = float(bar.low)
                 seg_high  = float(bar.high)
                 seg_close = float(bar.close)
@@ -1481,11 +1561,17 @@ class YAMLSignalStrategy(Strategy):
         qty_float = float(qty)
         min_notional = self._entry_min_notional()
         entry_notional = qty_float * price
-        if min_notional > 0.0 and entry_notional < min_notional:
+        # G5 fix: require a small buffer ABOVE the raw min_notional (see
+        # _MIN_NOTIONAL_BUFFER docstring) — the pre-submit notional is computed
+        # off the SIGNAL price, not the actual next-tick fill price.
+        required_notional = min_notional * (1.0 + _MIN_NOTIONAL_BUFFER)
+        if min_notional > 0.0 and entry_notional < required_notional:
             logger.warning(
-                "[native][%s] Entry rejected: notional %.2f USDT < min_notional "
-                "%.2f USDT (qty=%.6f price=%.2f). Releasing position lock.",
-                sig.strategy_name, entry_notional, min_notional, qty_float, price,
+                "[native][%s] Entry rejected: notional %.2f USDT < required "
+                "%.2f USDT (min_notional=%.2f + %.2f%% buffer; qty=%.6f price=%.2f). "
+                "Releasing position lock.",
+                sig.strategy_name, entry_notional, required_notional, min_notional,
+                _MIN_NOTIONAL_BUFFER * 100.0, qty_float, price,
             )
             self._current_position = None
             self._pending_native_entry = None
@@ -2141,7 +2227,8 @@ class YAMLSignalStrategy(Strategy):
         override = getattr(cfg, "sizing_mode_override", "strategy")
 
         if override == "fixed_usd":
-            capital_used = min(float(getattr(cfg, "fixed_usd_amount_override", 100.0)), capital)
+            fixed_usd = float(getattr(cfg, "fixed_usd_amount_override", 100.0))
+            capital_used = self._apply_max_pct_cap_to_fixed_usd(fixed_usd, capital, max_pct)
         elif override == "convergence":
             size_pct = float(getattr(sig, "position_size_pct", 1.0) or 1.0)
             if size_pct < 0:
@@ -2149,7 +2236,8 @@ class YAMLSignalStrategy(Strategy):
             capital_used = capital * (min(size_pct, max_pct) / 100.0)
         else:
             if getattr(sig, "sizing_mode", "convergence") == "fixed_usd":
-                capital_used = min(float(getattr(sig, "fixed_usd_amount", None) or 100.0), capital)
+                fixed_usd = float(getattr(sig, "fixed_usd_amount", None) or 100.0)
+                capital_used = self._apply_max_pct_cap_to_fixed_usd(fixed_usd, capital, max_pct)
             else:
                 size_pct = float(getattr(sig, "position_size_pct", 100.0) or 100.0)
                 if size_pct < 0:
@@ -2160,6 +2248,34 @@ class YAMLSignalStrategy(Strategy):
             raise ValueError("price must be positive for native sizing")
         quantity = (capital_used * leverage) / float(price)
         return max(quantity, 0.0)
+
+    @staticmethod
+    def _apply_max_pct_cap_to_fixed_usd(fixed_usd: float, capital: float, max_pct: float) -> float:
+        """Clamp a fixed_usd sizing request to the max_position_size_pct ceiling.
+
+        G4 (owner-approved): ``max_position_size_pct`` must be a HARD ceiling
+        over ``fixed_usd``/``sizing_mode="fixed_usd"``, matching the cap the
+        convergence branches already apply via ``min(size_pct, max_pct)``.
+        Previously only ``capital`` capped fixed_usd — a fixed_usd amount
+        larger than the intended risk ceiling could silently bypass it.
+
+        Backward-compat: ``max_position_size_pct`` defaults to 100.0
+        (BacktestConfig), a non-binding sentinel — at the default this clamp
+        is a NO-OP (``capital * 100.0 / 100.0 == capital``, so
+        ``min(fixed_usd, capital, capital) == min(fixed_usd, capital)``,
+        identical to the pre-fix behavior). The cap only actually binds when
+        an operator sets ``max_position_size_pct`` below 100.
+        """
+        capital_cap = capital * (max_pct / 100.0)
+        capital_used = min(fixed_usd, capital, capital_cap)
+        if capital_used < min(fixed_usd, capital):
+            logger.warning(
+                "[native] fixed_usd sizing clamped by max_position_size_pct: "
+                "requested=%.2f USDT cap=%.2f USDT (max_pct=%.2f%% of capital=%.2f) "
+                "applied=%.2f USDT",
+                fixed_usd, capital_cap, max_pct, capital, capital_used,
+            )
+        return capital_used
 
     # ── Native Nautilus event ledger (nautilus_trade_fill) ────────────────────
 
@@ -3683,6 +3799,17 @@ class YAMLSignalStrategy(Strategy):
             # close whose position_id matches it. A null or mismatched closing_pid
             # (malformed event) must NOT wipe a real open position.
             return closing_pid is not None and str(closing_pid) == str(tracked)
+        # G6 hardening: "tracked is None" is normally a harmless no-op (no
+        # position open to protect). reconcile_resume now seeds
+        # `_open_native_position_id` from the resumed position_id (see G6
+        # fix above) so this branch should not fire for a resumed position in
+        # practice — but as defense-in-depth against any future path that
+        # sets `_current_position` without confirming a pid, a None
+        # closing_pid must NEVER be allowed to wipe a genuinely open tracked
+        # position. A non-None closing_pid is still accepted here (pre-existing
+        # behavior for the untracked case).
+        if self._current_position is not None and closing_pid is None:
+            return False
         return True  # nothing tracked → clearing is a harmless no-op
 
     def _native_open_trade_quantity(self) -> float:

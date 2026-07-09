@@ -14,6 +14,7 @@ from __future__ import annotations
 
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import Mock, PropertyMock, patch
 
 from backend_nautilus.backtest.config import BacktestConfig
@@ -103,6 +104,146 @@ def test_a1_backtest_venue_matches_paper_sandbox_fill_config() -> None:
     assert "trade_execution=True" in backtest_src, (
         "backtest venue_kwargs must set trade_execution=True (as a kwarg, not a "
         "comment) to match paper"
+    )
+
+
+def test_g1_market_entry_fills_at_real_trade_price_not_bar_close() -> None:
+    """Behavioral anti-look-ahead guard (G1) — the grep test above only proves
+    the production kwargs are TEXTUALLY present; it cannot catch a regression
+    where the kwargs stop actually mattering (e.g. a Nautilus version change,
+    or a copy-paste that drops them from a NEW call site). This test drives a
+    REAL BacktestEngine with the production venue kwargs
+    (bar_execution=False, trade_execution=True, via add_fidelity_venue) and
+    proves the property those kwargs exist to guarantee: a MARKET order
+    submitted in reaction to a bar close can ONLY fill at a price a REAL
+    TradeTick actually printed — never at the bar's own (synthetic) close
+    price, which no real trade necessarily touched.
+
+    Setup: a real trade prints at 99.0, strictly BEFORE a 5m Bar closes at
+    100.0 (a price NO trade tick in this test ever prints — chosen precisely
+    so a fill AT 100.0 can only mean the venue matched against the bar
+    itself, not a real trade). A second real trade prints at 101.0 strictly
+    AFTER the bar. The strategy submits a MARKET BUY reacting to the bar
+    close. Empirically (verified against this exact scenario): under the
+    production kwargs the MARKET order fills at 99.0 — the last REAL trade
+    price known to the venue at submission time — proving the fill is
+    trade-tick-driven. Under Nautilus's DEFAULT (bar_execution=True, i.e.
+    calling ``engine.add_venue`` WITHOUT these kwargs), the same scenario
+    fills at 100.0 — the bar's own close, a price no real trade ever
+    printed — the exact look-ahead divergence these kwargs (and this test)
+    exist to close.
+    """
+    from decimal import Decimal
+
+    from nautilus_trader.backtest.config import BacktestEngineConfig
+    from nautilus_trader.backtest.engine import BacktestEngine
+    from nautilus_trader.common.config import LoggingConfig
+    from nautilus_trader.model.currencies import USDT
+    from nautilus_trader.model.data import Bar, BarSpecification, BarType, TradeTick
+    from nautilus_trader.model.enums import (
+        AccountType,
+        AggressorSide,
+        BarAggregation,
+        OmsType,
+        OrderSide,
+        PriceType,
+    )
+    from nautilus_trader.model.identifiers import TradeId, TraderId, Venue
+    from nautilus_trader.model.objects import Money, Price, Quantity
+    from nautilus_trader.trading.strategy import Strategy, StrategyConfig
+
+    from backend_nautilus.tests._venue_helpers import add_fidelity_venue
+
+    class _MarketOnBarProbe(Strategy):
+        """Submits ONE MARKET BUY on the first bar close; records its fill price."""
+
+        def __init__(self, bar_type: BarType) -> None:
+            super().__init__(config=StrategyConfig(strategy_id="G1-BEHAVIOR-PROBE"))
+            self._bar_type = bar_type
+            self.submitted = False
+            self.fill_price: float | None = None
+
+        def on_start(self) -> None:
+            self.subscribe_bars(self._bar_type)
+
+        def on_bar(self, bar: Bar) -> None:  # type: ignore[override]
+            if self.submitted:
+                return
+            self.submitted = True
+            self.submit_order(self.order_factory.market(
+                instrument_id=INSTRUMENT_ID,
+                order_side=OrderSide.BUY,
+                quantity=Quantity.from_str("0.010"),
+            ))
+
+        def on_order_filled(self, event) -> None:  # type: ignore[override]
+            self.fill_price = float(event.last_px)
+
+    instrument = make_instrument(taker_fee=0.00055, maker_fee=0.00055)
+    bar_type = BarType(
+        instrument_id=INSTRUMENT_ID,
+        bar_spec=BarSpecification(5, BarAggregation.MINUTE, PriceType.LAST),
+    )
+
+    engine = BacktestEngine(config=BacktestEngineConfig(
+        trader_id=TraderId("G1-BEHAVIOR-001"),
+        logging=LoggingConfig(log_level="ERROR"),
+    ))
+    add_fidelity_venue(
+        engine,
+        venue=Venue("BINANCE"),
+        oms_type=OmsType.NETTING,
+        account_type=AccountType.MARGIN,
+        base_currency=USDT,
+        starting_balances=[Money(100_000.0, USDT)],
+        default_leverage=Decimal("5"),
+    )
+    engine.add_instrument(instrument)
+    probe = _MarketOnBarProbe(bar_type)
+    engine.add_strategy(probe)
+
+    ts_base = 1_700_000_000_000_000_000
+    # tick_before: a REAL trade at 99.0, strictly before the bar event.
+    # bar: closes at 100.0 — a price NO real trade ever prints in this test.
+    # tick_after: a REAL trade at 101.0, strictly after the bar event.
+    tick_before = TradeTick(
+        instrument_id=INSTRUMENT_ID, price=Price.from_str("99.0"),
+        size=Quantity.from_str("1.000"), aggressor_side=AggressorSide.BUYER,
+        trade_id=TradeId("G1-T0"), ts_event=ts_base, ts_init=ts_base,
+    )
+    bar = Bar(
+        bar_type=bar_type,
+        open=Price.from_str("99.0"), high=Price.from_str("100.0"),
+        low=Price.from_str("99.0"), close=Price.from_str("100.0"),
+        volume=Quantity.from_str("1.000"),
+        ts_event=ts_base + 500_000_000, ts_init=ts_base + 500_000_000,
+    )
+    tick_after = TradeTick(
+        instrument_id=INSTRUMENT_ID, price=Price.from_str("101.0"),
+        size=Quantity.from_str("1.000"), aggressor_side=AggressorSide.BUYER,
+        trade_id=TradeId("G1-T1"), ts_event=ts_base + 1_000_000_000, ts_init=ts_base + 1_000_000_000,
+    )
+
+    engine.add_data([bar])
+    engine.add_data([tick_before, tick_after])
+    engine.sort_data()
+    try:
+        engine.run(streaming=True)
+    finally:
+        engine.clear_data()
+        try:
+            engine.end()
+        except Exception:
+            pass  # best-effort cleanup
+
+    assert probe.submitted is True, "probe never received the bar / never submitted"
+    assert probe.fill_price == 99.0, (
+        f"MARKET entry filled at {probe.fill_price}, expected 99.0 (the last "
+        "REAL trade tick known to the venue at submission time). A "
+        "bar_execution=True regression would instead fill at the bar's own "
+        "close price (100.0) — a price no real trade ever printed in this "
+        "test — which is exactly the look-ahead divergence these kwargs "
+        "(and this test) exist to close."
     )
 
 
@@ -444,3 +585,248 @@ def test_fix4_entry_fill_finalizes_consumption_no_refund_on_later_exit() -> None
     assert strat._daily_count.get("s", 0) == 1
     assert strat._last_signal_time.get("s") == 300_000.0
     assert len(strat.signals) == 1
+
+
+# ── G2 — refund a tentative-but-unfilled entry at on_stop (end of data) ───────
+
+def test_g2_on_stop_refunds_unfilled_entry_without_phantom_close() -> None:
+    """G2: the entry order was SUBMITTED (D1 counters consumed) but never
+    confirmed FILLED before on_stop runs — the very last tick of the replay,
+    or a data gap. There is NO real venue position (`_native_open_trade` is
+    only populated on fill), so on_stop must refund the D1 counters + pop the
+    orphan signal and must NOT issue a phantom close_all_positions."""
+    strat = _build_strategy()
+    _accept_native_entry(strat)
+    # Simulate what the REAL _submit_native_entry would have set — the stub in
+    # _prime_evaluate_strategy bypasses the real method body.
+    strat._pending_native_entry = {"strategy_name": "s", "intended_quantity": 0.01}
+    strat._native_open_trade = None  # never filled
+    strat._instrument_id = INSTRUMENT_ID
+    strat.close_all_positions = Mock()
+
+    assert strat._daily_count.get("s", 0) == 1  # accepted, consumed
+    assert len(strat.signals) == 1
+
+    strat.on_stop()
+
+    strat.close_all_positions.assert_not_called()
+    assert strat._daily_count.get("s", 0) == 0  # refunded
+    assert "s" not in strat._last_signal_time
+    assert len(strat.signals) == 0
+    assert strat._current_position is None
+    assert strat._pending_native_entry is None
+
+
+def test_g2_on_stop_still_phantom_closes_a_confirmed_open_position() -> None:
+    """Regression guard: on_stop's EXISTING phantom-close branch (a genuinely
+    open native position, no in-flight entry) is unchanged by the G2 fix."""
+    strat = _build_strategy()
+    _accept_native_entry(strat)
+    # Entry has FILLED: _pending_native_entry cleared, _native_open_trade set —
+    # this is NOT the G2 in-flight case.
+    strat._pending_native_entry = None
+    strat._native_open_trade = {"status": "OPEN"}
+    strat._instrument_id = INSTRUMENT_ID
+    strat.close_all_positions = Mock()
+
+    strat.on_stop()
+
+    strat.close_all_positions.assert_called_once_with(INSTRUMENT_ID)
+
+
+# ── G3 — skip the exit poll while the entry is still in-flight ────────────────
+
+def _prime_on_bar_exit_guard(strat: YAMLSignalStrategy) -> Any:
+    """Stub just enough of on_bar's 5m branch to exercise the G3 exit guard
+    without a real Nautilus kernel/Bar object."""
+    strat._sim = None
+    strat._bar_type_5m = "5M-SENTINEL"
+    strat._bar_type_4h = "4H-SENTINEL"
+    strat._config.registry = SimpleNamespace(get=lambda key: 100_000.0)
+    strat._current_position = SimpleNamespace(current_sl=None, tp1_price=None)
+    strat._check_exit_at_price = Mock(return_value=False)
+    strat._evaluate = Mock()
+    bar = SimpleNamespace(
+        bar_type="5M-SENTINEL",
+        ts_event=300_000 * 1_000_000,  # -> now_ms = 300_000
+        low=99_000.0, high=101_000.0, close=100_000.0,
+    )
+    return bar
+
+
+def test_g3_exit_poll_skipped_while_entry_in_flight() -> None:
+    """G3: while `_pending_native_entry` is set and `_native_open_trade` is
+    still None (entry submitted, not yet filled), the exit poll must be
+    SKIPPED entirely — a condition exit must never act on a position that
+    isn't actually open at the venue yet."""
+    strat = _build_strategy()
+    bar = _prime_on_bar_exit_guard(strat)
+    strat._pending_native_entry = {"strategy_name": "s"}
+    strat._native_open_trade = None  # not yet filled → entry in flight
+
+    strat.on_bar(bar)
+
+    strat._check_exit_at_price.assert_not_called()
+    # _evaluate still runs (harmless no-op — its own position gate blocks it).
+    strat._evaluate.assert_called_once()
+
+
+def test_g3_exit_poll_runs_once_entry_has_filled() -> None:
+    """Once the entry has FILLED (`_native_open_trade` set), the exit poll
+    resumes normally — the G3 guard does not change post-fill behavior."""
+    strat = _build_strategy()
+    bar = _prime_on_bar_exit_guard(strat)
+    strat._pending_native_entry = None
+    strat._native_open_trade = {"status": "OPEN"}  # filled
+
+    strat.on_bar(bar)
+
+    assert strat._check_exit_at_price.called
+
+
+def test_g3_exit_poll_runs_with_no_pending_entry_at_all() -> None:
+    """A position opened with no in-flight entry bookkeeping at all (the
+    common case, e.g. compat lane or after the entry snapshot was cleared)
+    still runs the exit poll normally."""
+    strat = _build_strategy()
+    bar = _prime_on_bar_exit_guard(strat)
+    strat._pending_native_entry = None
+    strat._native_open_trade = None
+
+    strat.on_bar(bar)
+
+    assert strat._check_exit_at_price.called
+
+
+# ── G4 — max_position_size_pct is a HARD ceiling over fixed_usd sizing ────────
+
+def _strategy_with_equity_and_pct(fixed_usd_override: float, max_pct: float) -> YAMLSignalStrategy:
+    strat = _build_strategy()
+    strat._config.backtest_config = BacktestConfig(
+        strategy_file="",
+        initial_capital=1_000.0,
+        leverage=1,
+        sizing_mode_override="fixed_usd",
+        fixed_usd_amount_override=fixed_usd_override,
+        max_position_size_pct=max_pct,
+    )
+    strat._native_current_equity = 1_000.0
+    return strat
+
+
+def test_g4_fixed_usd_clamped_by_binding_max_position_size_pct() -> None:
+    """A fixed_usd request larger than max_position_size_pct's share of
+    capital must be clamped DOWN to that cap — previously only `capital`
+    capped it, silently bypassing the intended risk ceiling."""
+    # capital=1000, max_pct=20 -> cap=200 USDT, but fixed_usd asks for 500.
+    strat = _strategy_with_equity_and_pct(fixed_usd_override=500.0, max_pct=20.0)
+    qty = strat._native_entry_quantity(
+        SimpleNamespace(position_size_pct=100.0, sizing_mode="convergence"),
+        price=100.0,
+    )
+    # capital_used = min(500, 1000, 1000*0.20) = 200 -> qty = 200*1 / 100 = 2.0
+    assert qty == 2.0
+
+
+def test_g4_fixed_usd_unclamped_at_default_max_position_size_pct() -> None:
+    """Backward-compat: at the BacktestConfig DEFAULT max_position_size_pct
+    (100.0, a non-binding sentinel), the G4 clamp is a NO-OP — identical to
+    pre-fix behavior (only capital capped fixed_usd)."""
+    default_max_pct = BacktestConfig(strategy_file="").max_position_size_pct
+    assert default_max_pct == 100.0
+    strat = _strategy_with_equity_and_pct(fixed_usd_override=500.0, max_pct=default_max_pct)
+    qty = strat._native_entry_quantity(
+        SimpleNamespace(position_size_pct=100.0, sizing_mode="convergence"),
+        price=100.0,
+    )
+    # capital_used = min(500, 1000, 1000*1.00) = 500 (unchanged from pre-fix:
+    # min(fixed_usd, capital) also equals 500) -> qty = 500 / 100 = 5.0
+    assert qty == 5.0
+
+
+def test_g4_fixed_usd_still_capped_by_capital_when_below_pct_cap() -> None:
+    """The pre-existing `capital` cap still applies when it is the tighter
+    bound (capital < the max_pct share) — G4 only ADDS a ceiling, it does not
+    relax the existing one."""
+    # capital=1000, max_pct=90 -> cap=900, but fixed_usd asks for 2000 -> both
+    # capital (1000) and the pct cap (900) are below the request; the TIGHTER
+    # one (900) wins.
+    strat = _strategy_with_equity_and_pct(fixed_usd_override=2_000.0, max_pct=90.0)
+    qty = strat._native_entry_quantity(
+        SimpleNamespace(position_size_pct=100.0, sizing_mode="convergence"),
+        price=100.0,
+    )
+    assert qty == 9.0  # capital_used = min(2000, 1000, 900) = 900 -> 900/100
+
+
+def test_g4_signal_level_fixed_usd_branch_also_clamped() -> None:
+    """The OTHER fixed_usd path (per-signal `sizing_mode="fixed_usd"`, when
+    `sizing_mode_override` is left at the default 'strategy') is clamped
+    identically — G4 must apply to BOTH fixed_usd branches."""
+    strat = _build_strategy()
+    strat._config.backtest_config = BacktestConfig(
+        strategy_file="",
+        initial_capital=1_000.0,
+        leverage=1,
+        max_position_size_pct=20.0,  # binding
+    )
+    strat._native_current_equity = 1_000.0
+    sig = SimpleNamespace(sizing_mode="fixed_usd", fixed_usd_amount=500.0)
+    qty = strat._native_entry_quantity(sig, price=100.0)
+    assert qty == 2.0  # min(500, 1000, 200) = 200 -> 200/100
+
+
+# ── G5 — min_notional pre-submit buffer against next-tick fill divergence ────
+
+def test_g5_entry_just_above_raw_min_notional_now_rejected_by_buffer() -> None:
+    """An entry whose notional clears the RAW min_notional but not the
+    buffered floor (min_notional * 1.001) must be rejected pre-submit — this
+    is exactly the boundary case where an adverse next-tick fill could dip
+    below the venue's real min_notional after the signal price."""
+    strat = _build_strategy()
+    strat._instrument_id = INSTRUMENT_ID
+    strat.submit_order = Mock()
+    inst = make_instrument()
+    stub_cache = SimpleNamespace(instrument=lambda _id: inst)
+    with patch.object(YAMLSignalStrategy, "cache", new_callable=PropertyMock) as c:
+        c.return_value = stub_cache
+        min_notional = min_notional_usdt(inst)  # 100.0 (canonical floor)
+        # qty * price sits between raw min_notional and the buffered floor.
+        qty = min_notional / 100.0 * 1.0002  # -> notional ~100.02, < 100.10 buffer
+        strat._native_entry_quantity = lambda sig, price: qty  # type: ignore[assignment]
+        sig = Signal(
+            type=SignalType.LONG, strategy_name="s", timestamp=0.0,
+            price=100.0, position_size_pct=10.0,
+        )
+        result = strat._submit_native_entry(sig, price=100.0, now_ms=0.0)
+
+    assert result is False
+    strat.submit_order.assert_not_called()
+
+
+def test_g5_entry_comfortably_above_buffer_still_accepted() -> None:
+    """An entry well above the buffered floor is unaffected — the buffer must
+    not meaningfully over-reject legitimate entries."""
+    strat = _build_strategy()
+    strat._instrument_id = INSTRUMENT_ID
+    inst = make_instrument()
+    stub_cache = SimpleNamespace(instrument=lambda _id: inst)
+    order = SimpleNamespace(client_order_id="CID-G5", status=None)
+    factory = Mock()
+    factory.market.return_value = order
+    strat.submit_order = Mock()
+    with patch.object(YAMLSignalStrategy, "cache", new_callable=PropertyMock) as c, \
+         patch.object(YAMLSignalStrategy, "order_factory", new_callable=PropertyMock) as of:
+        c.return_value = stub_cache
+        of.return_value = factory
+        # notional = 0.02 * 100_000 = 2000 USDT, comfortably above the 100
+        # USDT floor plus its 0.1% buffer.
+        strat._native_entry_quantity = lambda sig, price: 0.02  # type: ignore[assignment]
+        sig = Signal(
+            type=SignalType.LONG, strategy_name="s", timestamp=0.0,
+            price=100_000.0, position_size_pct=10.0,
+        )
+        result = strat._submit_native_entry(sig, price=100_000.0, now_ms=0.0)
+
+    assert result is True
+    strat.submit_order.assert_called_once()

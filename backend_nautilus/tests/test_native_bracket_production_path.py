@@ -49,6 +49,7 @@ from nautilus_trader.model.objects import Money, Price, Quantity
 from nautilus_trader.trading.strategy import Strategy, StrategyConfig
 
 from backend_nautilus.data.catalog_helpers import INSTRUMENT_ID, make_instrument
+from backend_nautilus.tests._venue_helpers import add_fidelity_venue
 
 _QTY = "0.010"
 
@@ -166,7 +167,14 @@ def _build_engine(probe: Strategy, prices: list[float]) -> BacktestEngine:
         trader_id=TraderId("PROD-PATH-001"),
         logging=LoggingConfig(log_level="ERROR"),
     ))
-    engine.add_venue(
+    # G1 fix: apply the production fill-model kwargs (bar_execution=False,
+    # trade_execution=True) so this fidelity probe runs under the same fill
+    # model as the real backtest/paper venue. This engine is fed only
+    # TradeTicks/QuoteTicks (no Bars) so the flag flip is a no-op here in
+    # practice, but is applied for consistency with the other native fidelity
+    # engines (see backend_nautilus/tests/_venue_helpers.py).
+    add_fidelity_venue(
+        engine,
         venue=Venue("BINANCE"), oms_type=OmsType.NETTING, account_type=AccountType.MARGIN,
         base_currency=USDT, starting_balances=[Money(100_000.0, USDT)],
         default_leverage=Decimal("5"),

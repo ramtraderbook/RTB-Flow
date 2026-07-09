@@ -1644,6 +1644,7 @@ def test_native_trade_fill_kernel_emits_fill_events_to_yaml_ledger():
         YAMLSignalStrategy,
         YAMLSignalStrategyConfig,
     )
+    from backend_nautilus.tests._venue_helpers import add_fidelity_venue
 
     instrument = make_instrument()
 
@@ -1685,7 +1686,13 @@ def test_native_trade_fill_kernel_emits_fill_events_to_yaml_ledger():
             logging=LoggingConfig(log_level="ERROR"),
         )
     )
-    engine.add_venue(
+    # G1 fix: production fill-model kwargs (bar_execution=False,
+    # trade_execution=True) — see backend_nautilus/tests/_venue_helpers.py.
+    # This engine is fed only TradeTicks (no Bars), so the flip is a no-op
+    # here in practice; applied for consistency with the other native
+    # fidelity engines.
+    add_fidelity_venue(
+        engine,
         venue=Venue("BINANCE"),
         oms_type=OmsType.NETTING,
         account_type=AccountType.MARGIN,
@@ -1754,6 +1761,7 @@ def test_native_trade_fill_kernel_can_close_position_into_ledger():
         YAMLSignalStrategy,
         YAMLSignalStrategyConfig,
     )
+    from backend_nautilus.tests._venue_helpers import add_fidelity_venue
 
     instrument = make_instrument()
 
@@ -1800,7 +1808,9 @@ def test_native_trade_fill_kernel_can_close_position_into_ledger():
             logging=LoggingConfig(log_level="ERROR"),
         )
     )
-    engine.add_venue(
+    # G1 fix: production fill-model kwargs — see backend_nautilus/tests/_venue_helpers.py.
+    add_fidelity_venue(
+        engine,
         venue=Venue("BINANCE"),
         oms_type=OmsType.NETTING,
         account_type=AccountType.MARGIN,

@@ -195,3 +195,49 @@ def test_resume_null_side_and_direction_defaults_to_long():
     payload.pop("direction", None)
     strat.reconcile_resume(payload)
     assert strat._current_position.direction == "LONG"
+
+
+# ── G6 — reconcile_resume seeds the pid-identity guard ────────────────────────
+#
+# PROBLEM (JD residual): reconcile_resume set `_current_position` and the
+# native ledger's `_native_open_trade` pids, but never `_open_native_position_id`
+# (the field `_close_applies_to_tracked_position` actually keys off). With that
+# left at its __init__ default (None), the identity guard treats "nothing
+# tracked" as true for ANY closing_pid — including a malformed event with
+# `closing_pid=None` — and would wipe the resumed `_current_position`. FIX:
+# reconcile_resume now seeds `_open_native_position_id` from the resumed
+# `position_id` (mirroring on_position_opened), AND
+# `_close_applies_to_tracked_position` no longer treats a None closing_pid as
+# harmless when a position is genuinely tracked via `_current_position`.
+
+def test_resume_seeds_open_native_position_id_from_payload():
+    """reconcile_resume with a position_id seeds `_open_native_position_id`,
+    mirroring how a normally-opened position sets it in on_position_opened."""
+    strat = _bare_strategy(_real_strategy(["TRENDING_BULLISH", "RANGE"]))
+    payload = _position_payload()
+    payload["position_id"] = "RESUMED-POS-1"
+    strat.reconcile_resume(payload)
+    assert strat._open_native_position_id == "RESUMED-POS-1"
+
+
+def test_resumed_position_survives_close_event_with_none_pid():
+    """A close event with closing_pid=None must NOT wipe a resumed (tracked)
+    `_current_position` — only an explicit matching pid may clear it."""
+    strat = _bare_strategy(_real_strategy(["TRENDING_BULLISH", "RANGE"]))
+    payload = _position_payload()
+    payload["position_id"] = "RESUMED-POS-1"
+    strat.reconcile_resume(payload)
+
+    assert strat._close_applies_to_tracked_position(None) is False
+    assert strat._current_position is not None  # still tracked, unaffected
+
+
+def test_resumed_position_cleared_by_matching_pid():
+    """A close event whose pid MATCHES the resumed position_id DOES clear it —
+    the identity guard is not over-hardened into refusing legitimate closes."""
+    strat = _bare_strategy(_real_strategy(["TRENDING_BULLISH", "RANGE"]))
+    payload = _position_payload()
+    payload["position_id"] = "RESUMED-POS-1"
+    strat.reconcile_resume(payload)
+
+    assert strat._close_applies_to_tracked_position("RESUMED-POS-1") is True
