@@ -1290,10 +1290,15 @@ def _log_periodic_status(state: dict) -> None:
             f"cycles={int(scheduler_data.get('cycles_total', 0))}"
         )
 
+    l2_disk_gb = l2_data.get("disk_total_gb") if l2_data is not None else None
+    l2_cap_gb = (l2_data.get("config") or {}).get("max_gb") if l2_data is not None else None
     if l2_data is not None and l2_data.get("running"):
+        disk_part = ""
+        if l2_disk_gb is not None and l2_cap_gb:
+            disk_part = f", {l2_disk_gb:.1f}/{l2_cap_gb:.0f} GB disco"
         l2_status_str = (
             f"GRABANDO ({l2_data.get('current_session_diffs', 0)} diffs, "
-            f"{l2_data.get('current_session_checkpoints', 0)} ckpts)"
+            f"{l2_data.get('current_session_checkpoints', 0)} ckpts{disk_part})"
         )
     elif l2_data is not None:
         l2_status_str = "DETENIDO"
@@ -1313,6 +1318,15 @@ def _log_periodic_status(state: dict) -> None:
         scheduler_status,
         state.get("restart_count", 0),
     )
+
+    # Heads-up en la terminal del supervisor cuando el L2 se acerca al cap de peso:
+    # la purga por peso borrará los días más viejos al cruzarlo (no es un error).
+    if l2_disk_gb is not None and l2_cap_gb and l2_cap_gb > 0 and l2_disk_gb >= 0.9 * l2_cap_gb:
+        logger.warning(
+            "L2RawRecorder: %.1f GB en disco (%.0f%% del cap %.0f GB) — la purga por peso "
+            "borrará los días más viejos al cruzar el cap",
+            l2_disk_gb, 100 * l2_disk_gb / l2_cap_gb, l2_cap_gb,
+        )
 
 
 # ── No-response backoff helper ────────────────────────────────────────────────

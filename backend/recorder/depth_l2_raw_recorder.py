@@ -141,6 +141,8 @@ class DepthL2RawRecorder:
         self._last_size_cap_at: str | None = None
         self._last_size_cap_result: dict | None = None
         self._last_size_cap_error: str | None = None
+        self._last_total_gb: float | None = None  # last measured on-disk total (GB)
+        self._last_size_bucket: int = -1          # for 10-GB milestone logging
         # Serializes destructive purge runs (periodic timer vs manual endpoint vs
         # two manual calls) so overlapping runs can't over-purge from stale totals.
         self._size_cap_lock = threading.Lock()
@@ -1095,6 +1097,14 @@ class DepthL2RawRecorder:
                 total += size
 
         before_gb = round(total / (1024 ** 3), 3)
+        self._last_total_gb = before_gb
+        # Progress visibility: log each time the total crosses a 10-GB boundary
+        # (up while growing, down after a purge), louder within 10 GB of the cap.
+        bucket = int(before_gb // 10)
+        if bucket != self._last_size_bucket:
+            self._last_size_bucket = bucket
+            log = logger.warning if (cap - before_gb) <= 10 else logger.info
+            log("DepthL2RawRecorder: L2 en disco ~%.1f GB / cap %.0f GB", before_gb, cap)
         dates_sorted = sorted(files_by_date)  # ascending → oldest first
         deleted_files = 0
         deleted_days: list[str] = []
@@ -1269,6 +1279,7 @@ class DepthL2RawRecorder:
             "last_size_cap_at": self._last_size_cap_at,
             "last_size_cap": self._last_size_cap_result,
             "last_size_cap_error": self._last_size_cap_error,
+            "disk_total_gb": self._last_total_gb,  # última medición del size-cap (GB)
             "diff_dir": self._diff_dir,
             "checkpoint_dir": self._checkpoint_dir,
         }

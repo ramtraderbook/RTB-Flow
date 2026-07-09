@@ -99,6 +99,10 @@ python scripts/depth_recorder_cli.py clean --before 2025-03-15  # Elimina archiv
   `max_gb=0` desactiva. `retention_days` YA NO purga solo — quedó como cutoff por defecto
   de `delete_before()` para limpiezas manuales por fecha (el endpoint `/clean` exige
   `?before`; nada lo llama en loop).
+  **Visibilidad:** la medición es el TOTAL en disco (toda la historia, no un contador de
+  sesión — sobrevive reinicios, no crece infinito). Se ve en la línea `[STATUS]` del
+  supervisor (`X.X/90 GB disco`), con un WARNING al ≥90% del cap, un milestone cada 10 GB
+  en `backend.log`, y `disk_total_gb`/`last_size_cap`/`last_size_cap_error` en `get_status`.
 - **Fuera de alcance (este slice):** queue-position/por-orden (no se modelan IDs de
   orden individuales), y cualquier consumidor (replay/detector/Nautilus) — solo captura.
 - **⚠️ Rollback UNSAFE tras el fix G6 (`last_u` backfill):** `checkpoint/YYYY-MM-DD.parquet`

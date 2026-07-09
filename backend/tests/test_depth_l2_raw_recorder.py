@@ -503,6 +503,23 @@ def test_maybe_enforce_size_cap_failure_records_error_and_survives(monkeypatch) 
         assert rec._last_size_cap_check_s == 0.0  # not advanced → retries next tick
 
 
+def test_enforce_size_cap_reports_disk_total_in_status() -> None:
+    """Even when under budget (no purge), the measured on-disk total is recorded
+    and surfaced in get_status (disk_total_gb) for operator visibility."""
+    with tempfile.TemporaryDirectory() as tmpdir:
+        rec = DepthL2RawRecorder(data_dir=tmpdir, symbol="btcusdt")
+        os.makedirs(rec._diff_dir, exist_ok=True)
+        _write_bytes(os.path.join(rec._diff_dir, "2026-01-01.parquet"), 2 * 1024 * 1024)
+
+        result = rec.enforce_size_cap_gb(max_gb=90.0)  # under budget → no deletion
+        assert result["deleted_files"] == 0
+        expected_gb = round(2 * 1024 * 1024 / (1024 ** 3), 3)
+        assert rec._last_total_gb == expected_gb
+        status = rec.get_status()
+        assert status["disk_total_gb"] == expected_gb
+        assert status["config"]["max_gb"] == 90.0
+
+
 # ── 6. Integration — book reconstruction fidelity vs DOMProcessor ──────
 
 def test_book_reconstruction_from_checkpoint_plus_diffs_matches_dom_processor() -> None:
