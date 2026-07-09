@@ -30,8 +30,11 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 import os
+import re
 import tempfile
+import threading
 import time
 from collections import defaultdict, deque
 from datetime import datetime, timezone
@@ -40,6 +43,12 @@ from typing import Any
 import pandas as pd
 
 logger = logging.getLogger(__name__)
+
+# Leading YYYY-MM-DD of a day-stamped parquet: matches BOTH the canonical
+# `<date>.parquet` and recovery sidecars `<date>.recovery_<ns>.parquet`, but NOT
+# atomic-write temp files `tmpXXXX.parquet` (which have no date prefix and would
+# otherwise sort as the newest days and displace the size-cap protection floor).
+_DAY_PREFIX_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})\.")
 
 DIFF_COLS = ["timestamp", "U", "u", "pu", "bid_prices", "bid_qtys", "ask_prices", "ask_qtys"]
 # G6: last_u = final_update_id (u) del ULTIMO diff aplicado antes de capturar
@@ -58,6 +67,18 @@ PERIODIC_FLUSH_INTERVAL_S = 300  # 5 minutos — housekeeping, no decisión de i
 BUFFER_HARD_CAP_MULTIPLIER = 10
 MIN_BUFFER_HARD_CAP = 20_000
 BUFFER_DROP_LOG_INTERVAL_S = 5.0
+
+# ── Size-cap purge (fixed disk budget) ───────────────────────────────────────
+# Housekeeping: keep the total on-disk footprint (diff/ + checkpoint/) under a
+# byte budget by dropping the OLDEST day-files first. Enforced from the periodic
+# flush timer, throttled to SIZE_CAP_CHECK_INTERVAL_S. Preferred over date-based
+# retention for a fixed disk budget: self-adjusts to volatile days (the diff file
+# spikes) instead of guessing GB/day. The date-based delete_before() path stays
+# for manual/ad-hoc cleans; retention_days is no longer the automatic mechanism.
+DEFAULT_SIZE_CAP_GB = 90.0          # below a ~100GB budget → headroom for the live day
+SIZE_CAP_CHECK_INTERVAL_S = 3600    # enforce at most hourly (cheap dir scan)
+SIZE_CAP_MIN_KEEP_DAYS = 2          # never delete the 2 newest days (incl. the live one)
+SIZE_CAP_TASK_TIMEOUT_S = 120       # bound the executor scan so a hung disk can't stall the timer
 
 
 class DepthL2RawRecorder:
@@ -100,6 +121,7 @@ class DepthL2RawRecorder:
         checkpoint_interval_s: float = 5.0,  # semilla, no señal — ver docstring
         retention_days: int = 7,
         level_cap: int = 0,
+        max_gb: float = DEFAULT_SIZE_CAP_GB,  # disk budget; <=0 disables the purge
         buffer_size: int = 2000,
         fmt: str = "nested",
     ) -> None:
@@ -110,8 +132,18 @@ class DepthL2RawRecorder:
         self._checkpoint_interval_s = checkpoint_interval_s
         self._retention_days = retention_days
         self._level_cap = level_cap
+        self._max_gb = max_gb
         self._buffer_size = buffer_size
         self._fmt = fmt
+
+        # Size-cap purge bookkeeping (throttle + last-run observability + mutex).
+        self._last_size_cap_check_s: float = 0.0
+        self._last_size_cap_at: str | None = None
+        self._last_size_cap_result: dict | None = None
+        self._last_size_cap_error: str | None = None
+        # Serializes destructive purge runs (periodic timer vs manual endpoint vs
+        # two manual calls) so overlapping runs can't over-purge from stale totals.
+        self._size_cap_lock = threading.Lock()
 
         # C4: deque con maxlen = hard cap (>= buffer_size, ver constantes de
         # módulo) — bounded, drop-oldest O(1) si la persistencia no puede
@@ -702,23 +734,26 @@ class DepthL2RawRecorder:
                     pass
                 if not self._running:
                     return
-                if not (self._diff_buffer or self._checkpoint_buffer):
-                    continue
-                try:
-                    await self._flush_async()
-                except Exception as exc:
-                    logger.warning(
-                        "DepthL2RawRecorder: timer de flush periódico falló (%s) — "
-                        "se reintenta en el próximo tick", exc,
-                    )
-                else:
-                    # R4-4: `_last_periodic_flush_s` es compartido A PROPÓSITO
-                    # con el trigger oportunista de on_depth() (ver ese
-                    # bloque) -- ambos disparadores se suprimen mutuamente vía
-                    # esta misma variable. Darle al timer su propia variable
-                    # ("cleanup" aparente) reintroduciría el doble-flush que
-                    # este acoplamiento deliberado evita.
-                    self._last_periodic_flush_s = int(time.time())
+                if self._diff_buffer or self._checkpoint_buffer:
+                    try:
+                        await self._flush_async()
+                    except Exception as exc:
+                        logger.warning(
+                            "DepthL2RawRecorder: timer de flush periódico falló (%s) — "
+                            "se reintenta en el próximo tick", exc,
+                        )
+                    else:
+                        # R4-4: `_last_periodic_flush_s` es compartido A PROPÓSITO
+                        # con el trigger oportunista de on_depth() (ver ese
+                        # bloque) -- ambos disparadores se suprimen mutuamente vía
+                        # esta misma variable. Darle al timer su propia variable
+                        # ("cleanup" aparente) reintroduciría el doble-flush que
+                        # este acoplamiento deliberado evita.
+                        self._last_periodic_flush_s = int(time.time())
+                # Size-cap housekeeping AFTER the flush — a hung scan can't defeat
+                # the G5 flush backstop (bounded by a timeout in _maybe_enforce),
+                # and it runs on EVERY tick incl. quiet ones (throttled to ~1h).
+                await self._maybe_enforce_size_cap()
         except asyncio.CancelledError:
             raise
 
@@ -855,6 +890,8 @@ class DepthL2RawRecorder:
         self._session_checkpoints = 0
         self._last_checkpoint_ts_ms = None
         self._last_periodic_flush_s = 0
+        self._last_size_cap_check_s = 0.0  # enforce the cap on the first timer tick
+        self._last_size_cap_error = None
         # R4-1: un restart in-process no debe heredar el "ya avisé ERROR"
         # de una sesión anterior — si no se limpia acá, un SEGUNDO incidente
         # de disco lleno tras un restart solo loguearía WARNING, nunca ERROR.
@@ -1003,6 +1040,144 @@ class DepthL2RawRecorder:
 
     # ── Retención / prune ────────────────────────────────────────────────────
 
+    def enforce_size_cap_gb(self, max_gb: float | None = None,
+                            min_keep_days: int = SIZE_CAP_MIN_KEEP_DAYS) -> dict:
+        """Drop the OLDEST day-files (diff/ + checkpoint/, incl. their recovery
+        sidecars) until the total on-disk footprint is under ``max_gb`` GB —
+        fixed-budget retention, preferred over date-based for a disk cap because
+        it self-adjusts to volatile days.
+
+        Never deletes the ``min_keep_days`` newest days (the live day is always
+        among them), so an over-budget spike can't wipe recent/active data; if the
+        floor alone still exceeds the budget it logs and stops. A day is only
+        reported in ``deleted_days`` when ALL its files were removed — a locked
+        file lands it in ``failed_days`` instead (never a false "purged"). Held
+        under a non-blocking mutex so overlapping runs can't over-purge from stale
+        totals. Synchronous file I/O — call it via an executor from async code.
+        """
+        cap = self._max_gb if max_gb is None else max_gb
+        if cap is None or not math.isfinite(cap) or cap <= 0:  # <=0/nan/inf → off
+            return {"enabled": False, "max_gb": cap}
+        if not self._size_cap_lock.acquire(blocking=False):
+            return {"enabled": True, "max_gb": cap, "skipped": "already_running"}
+        try:
+            return self._enforce_size_cap_locked(cap, min_keep_days)
+        finally:
+            self._size_cap_lock.release()
+
+    def _enforce_size_cap_locked(self, cap: float, min_keep_days: int) -> dict:
+        max_bytes = cap * (1024 ** 3)
+
+        # Group ALL day-stamped parquet files by their date prefix — canonical
+        # `<date>.parquet` AND recovery sidecars `<date>.recovery_*.parquet` both
+        # count toward the budget and get purged with their day. `_DAY_PREFIX_RE`
+        # excludes atomic-write temp files (no date prefix), so a temp file can
+        # never be counted nor displace the newest-days protection floor.
+        files_by_date: dict[str, list[tuple[str, int]]] = {}
+        total = 0
+        for subdir in (self._diff_dir, self._checkpoint_dir):
+            try:
+                names = os.listdir(subdir)
+            except OSError:
+                continue  # subdir transiently inaccessible → skip it this run
+            for fname in names:
+                if not fname.endswith(".parquet"):
+                    continue
+                m = _DAY_PREFIX_RE.match(fname)
+                if not m:
+                    continue
+                fpath = os.path.join(subdir, fname)
+                try:
+                    size = os.path.getsize(fpath)
+                except OSError:
+                    continue
+                files_by_date.setdefault(m.group(1), []).append((fpath, size))
+                total += size
+
+        before_gb = round(total / (1024 ** 3), 3)
+        dates_sorted = sorted(files_by_date)  # ascending → oldest first
+        deleted_files = 0
+        deleted_days: list[str] = []
+        failed_days: list[str] = []
+        floor_hit = False
+        i = 0
+        while total > max_bytes and i < len(dates_sorted):
+            if len(dates_sorted) - i <= min_keep_days:
+                floor_hit = True  # protect the newest min_keep_days (incl. live day)
+                break
+            day = dates_sorted[i]
+            i += 1
+            day_ok = True
+            for fpath, size in files_by_date[day]:
+                try:
+                    os.remove(fpath)
+                    total -= size
+                    deleted_files += 1
+                    logger.info("DepthL2RawRecorder: size-cap eliminó %s", fpath)
+                except OSError as e:
+                    day_ok = False  # locked/permission → don't claim this day purged
+                    logger.warning("DepthL2RawRecorder: size-cap no pudo borrar %s: %s", fpath, e)
+            (deleted_days if day_ok else failed_days).append(day)
+
+        after_gb = round(total / (1024 ** 3), 3)
+        result = {
+            "enabled": True, "max_gb": cap, "before_gb": before_gb,
+            "after_gb": after_gb, "deleted_files": deleted_files,
+            "deleted_days": deleted_days, "failed_days": failed_days,
+            "floor_hit": floor_hit,
+        }
+        if failed_days:
+            logger.error(
+                "DepthL2RawRecorder: size-cap NO pudo borrar %d día(s) (%s) — archivos "
+                "bloqueados/sin permiso; posibles pares diff/checkpoint huérfanos, revisar",
+                len(failed_days), ", ".join(failed_days),
+            )
+        if floor_hit and total > max_bytes:
+            logger.error(
+                "DepthL2RawRecorder: size-cap NO pudo bajar de %.1f GB — piso de %d días "
+                "en %.2f GB%s",
+                cap, min_keep_days, after_gb,
+                " (además hubo días no borrables)" if failed_days else "",
+            )
+        elif deleted_files:
+            logger.warning(
+                "DepthL2RawRecorder: size-cap purgó %d archivo(s) de %d día(s) viejos: "
+                "%.2f → %.2f GB (cap %.1f GB)",
+                deleted_files, len(deleted_days), before_gb, after_gb, cap,
+            )
+        return result
+
+    def _record_size_cap_result(self, result: dict | None, error: str | None) -> None:
+        """Persist the last size-cap outcome (success OR failure) for get_status()."""
+        self._last_size_cap_at = datetime.now(timezone.utc).isoformat()
+        self._last_size_cap_result = result
+        self._last_size_cap_error = error
+
+    async def _maybe_enforce_size_cap(self) -> None:
+        """Throttled size-cap enforcement, driven by the periodic flush timer. Runs
+        the blocking prune in an executor bounded by a timeout, so neither a hung
+        disk nor a bug can stall the timer (which also drives the flush backstop).
+        The throttle advances only on a COMPLETED run — a failure retries next tick,
+        matching the log. No-op when disabled (max_gb <= 0 / non-finite)."""
+        if self._max_gb is None or not math.isfinite(self._max_gb) or self._max_gb <= 0:
+            return
+        now_s = time.time()
+        if (now_s - self._last_size_cap_check_s) < SIZE_CAP_CHECK_INTERVAL_S:
+            return
+        try:
+            loop = asyncio.get_running_loop()
+            result = await asyncio.wait_for(
+                loop.run_in_executor(None, self.enforce_size_cap_gb),
+                timeout=SIZE_CAP_TASK_TIMEOUT_S,
+            )
+            self._record_size_cap_result(result, error=None)
+            self._last_size_cap_check_s = now_s  # advance only after a completed run
+        except Exception as exc:  # noqa: BLE001 — housekeeping must not kill the timer
+            self._record_size_cap_result(None, error=f"{type(exc).__name__}: {exc}")
+            logger.warning(
+                "DepthL2RawRecorder: size-cap falló (%s) — reintenta al próximo tick", exc
+            )
+
     async def delete_before(self, before_date: str | None = None) -> dict:
         """Elimina archivos Parquet (diff/ + checkpoint/) anteriores a before_date.
 
@@ -1087,9 +1262,13 @@ class DepthL2RawRecorder:
                 "checkpoint_interval_s": self._checkpoint_interval_s,
                 "retention_days": self._retention_days,
                 "level_cap": self._level_cap,
+                "max_gb": self._max_gb,
                 "buffer_size": self._buffer_size,
                 "fmt": self._fmt,
             },
+            "last_size_cap_at": self._last_size_cap_at,
+            "last_size_cap": self._last_size_cap_result,
+            "last_size_cap_error": self._last_size_cap_error,
             "diff_dir": self._diff_dir,
             "checkpoint_dir": self._checkpoint_dir,
         }
@@ -1134,4 +1313,7 @@ class DepthL2RawRecorder:
 
     @staticmethod
     def _is_canonical_day_parquet(fname: str) -> bool:
-        return fname.endswith(".parquet") and ".recovery_" not in fname
+        # STRICT: exactly `<YYYY-MM-DD>.parquet`. Excludes recovery sidecars AND
+        # atomic-write temp files (`tmpXXXX.parquet`) — the latter would otherwise
+        # pass and, sorting after real dates, displace the size-cap protection floor.
+        return bool(re.fullmatch(r"\d{4}-\d{2}-\d{2}\.parquet", fname))

@@ -77,7 +77,7 @@ python scripts/depth_recorder_cli.py clean --before 2025-03-15  # Elimina archiv
 - **Cadencia de checkpoint:** gateada por el TIMESTAMP DEL EVENTO (`depth["timestamp"]`,
   sim-time/trade-clock), NO wall-clock — determinístico, cumple la regla de fidelity.
 - **Config (defaults):** `checkpoint_interval_s=5.0, retention_days=7, level_cap=0
-  (uncapped), buffer_size=2000, fmt="nested"`. El checkpoint es un PISO FIJO de disco
+  (uncapped), max_gb=90.0, buffer_size=2000, fmt="nested"`. El checkpoint es un PISO FIJO de disco
   (~70% del footprint medido a 1s; a 5s ese peso cae ~5x) que solo actúa de semilla
   del reconstructor; los diffs @100ms
   llevan la señal. 5s (vs 1s) recorta ese piso sin perder fidelidad — el book se
@@ -91,8 +91,14 @@ python scripts/depth_recorder_cli.py clean --before 2025-03-15  # Elimina archiv
   (independiente del de `DepthHFRecorder`/`DepthRecorder` — no los toca ni los lee).
 - **Sidecar recovery:** mismo patrón que `DepthHFRecorder` — Parquet existente corrupto
   nunca se sobreescribe, los datos nuevos van a un sidecar `.recovery_*.parquet`.
-- **Retención:** rolling-window configurable (`retention_days`), prune en ambos
-  subdirectorios (`diff/` + `checkpoint/`).
+- **Retención (por PESO, automática):** el recorder se auto-enforcea un **size-cap**
+  (`max_gb`, default 90 GB — bajo un presupuesto de ~100 GB) desde su timer periódico
+  (~1x/h): borra los días más viejos (`diff/` + `checkpoint/`) hasta bajar del cap, con
+  un **piso de 2 días** (nunca toca el día en escritura). Preferido sobre por-fecha para
+  un presupuesto de disco fijo: se autoajusta a días volátiles (el diff se dispara).
+  `max_gb=0` desactiva. `retention_days` YA NO purga solo — quedó como cutoff por defecto
+  de `delete_before()` para limpiezas manuales por fecha (el endpoint `/clean` exige
+  `?before`; nada lo llama en loop).
 - **Fuera de alcance (este slice):** queue-position/por-orden (no se modelan IDs de
   orden individuales), y cualquier consumidor (replay/detector/Nautilus) — solo captura.
 - **⚠️ Rollback UNSAFE tras el fix G6 (`last_u` backfill):** `checkpoint/YYYY-MM-DD.parquet`
@@ -109,7 +115,10 @@ python scripts/depth_recorder_cli.py clean --before 2025-03-15  # Elimina archiv
   - `POST /api/recorder/depth-l2-raw/start` — instancia bajo demanda + inicia (409 si ya activo)
   - `POST /api/recorder/depth-l2-raw/stop` — detiene + flush final → resumen de sesión
   - `GET /api/recorder/depth-l2-raw/status` — estado + buffers pendientes + config
-  - `DELETE /api/recorder/depth-l2-raw/clean?before=YYYY-MM-DD` — elimina archivos anteriores
+  - `DELETE /api/recorder/depth-l2-raw/clean?before=YYYY-MM-DD` — limpieza manual por
+    fecha (`before` es **obligatorio** — no acepta "sin fecha")
+  - `DELETE /api/recorder/depth-l2-raw/enforce-size-cap?max_gb=X` — purga por peso
+    manual/ad-hoc (borra días viejos hasta bajar de X GB; la automática ya la corre el recorder)
 
 ### Spike de medición: `scripts/measure_l2_raw_size.py`
 
