@@ -326,6 +326,20 @@ class YAMLSignalStrategy(Strategy):
         # Guard against re-entrant flatten submissions while one is already in-flight
         # for the same overfill (defense against a multi-slice reverse).
         self._native_overfill_flatten_in_flight: bool = False
+        # Regression fix (judgment-day r2, post-02118e1f): client_order_ids of
+        # bracket SL/TP1/TP2 legs that WE cancel ourselves (via
+        # `_cancel_bracket_orders`, called from `_submit_native_exit` and
+        # `on_stop` right before a condition-exit/force-close market close).
+        # Nautilus delivers the resulting OrderCanceled/OrderExpired events
+        # ASYNCHRONOUSLY (queued), so they can arrive AFTER `_pending_native_exit`
+        # is already set for that same condition exit. Without this set, the new
+        # on_order_canceled/on_order_expired handlers would misroute a routine,
+        # strategy-initiated leg cancel into `_handle_exit_rejection`'s
+        # retry/refund machinery (burning retry budget + re-asserting a
+        # redundant close_all_positions on an already-flat exchange). Populated
+        # by `_cancel_bracket_orders`; consumed (discard-and-return) at the top
+        # of `_handle_exit_rejection`.
+        self._native_routine_cancel_ids: set = set()
 
     # ── Lifecycle ─────────────────────────────────────────────────────────────
 
@@ -1422,14 +1436,13 @@ class YAMLSignalStrategy(Strategy):
             # Submitting a 0-qty order produces undefined ledger behaviour in
             # Nautilus. Release the position lock so future entries can proceed
             # once equity is replenished (e.g. by a subsequent profitable trade).
-            _cfg = self._config.backtest_config or BacktestConfig(strategy_file="")
             logger.warning(
                 "[native][%s] Skipping entry: non-positive qty "
                 "(equity=%.2f price=%.2f leverage=%s position_size_pct=%s)",
                 sig.strategy_name,
                 self._native_current_equity,
                 price,
-                getattr(_cfg, "leverage", None),
+                getattr(self._config.backtest_config, "leverage", None),
                 getattr(sig, "position_size_pct", None),
             )
             self._current_position = None  # release FR-POS-1 lock
@@ -1544,15 +1557,27 @@ class YAMLSignalStrategy(Strategy):
         # case here too.
         #
         # Discriminator: order.status, NOT `self._pending_native_entry is None`.
-        # A SYNC FILL also nulls `_pending_native_entry` (on_order_filled), so
-        # gating on that attribute would false-negative a real fill as a
-        # rejection and under-count an opened position. Only order.status
-        # distinguishes "filled inline" from "denied/rejected inline".
+        # `_pending_native_entry` is also nulled by a FILL (on_order_filled), so
+        # gating on that attribute risks misclassifying a fill as a rejection —
+        # order.status is the only field that unambiguously distinguishes
+        # "filled" from "denied/rejected/canceled/expired inline", independent
+        # of whether the fill/deny dispatch happens sync or async in a given
+        # Nautilus version/harness.
         # getattr default (None) mirrors the file-wide defensive pattern for
         # lightweight test doubles that omit `.status` entirely — a real
         # Nautilus Order always exposes `.status`, so this only affects units
         # that pre-date this fix and never model a sync deny/reject.
-        if getattr(order, "status", None) in (OrderStatus.DENIED, OrderStatus.REJECTED):
+        #
+        # Also cover CANCELED/EXPIRED (FIX B): a synchronously-terminated entry
+        # that never opened a position can only end in one of these four
+        # statuses at this point in the call — any of them means "no position
+        # was opened", so all four must roll back + report False identically.
+        if getattr(order, "status", None) in (
+            OrderStatus.DENIED,
+            OrderStatus.REJECTED,
+            OrderStatus.CANCELED,
+            OrderStatus.EXPIRED,
+        ):
             # The sync callback already rolled back + refunded (idempotent);
             # call again defensively in case the callback path was skipped
             # (e.g. a harness that drives status without dispatching events).
@@ -1941,6 +1966,15 @@ class YAMLSignalStrategy(Strategy):
                 # pure cleanup of the leftover reduce_only order. (A partial leg
                 # cancelled by a condition/max_hold market exit is handled by the
                 # phantom-row stash path, Fix A / mem #2483.)
+                # Regression fix (judgment-day r2): record this cid as a
+                # ROUTINE, strategy-initiated cancel BEFORE calling
+                # cancel_order — the resulting OrderCanceled/OrderExpired event
+                # is delivered asynchronously and must be suppressed by
+                # on_order_canceled/on_order_expired, not routed into
+                # _handle_exit_rejection's retry/refund machinery.
+                if not hasattr(self, "_native_routine_cancel_ids"):
+                    self._native_routine_cancel_ids = set()
+                self._native_routine_cancel_ids.add(str(cid))
                 try:
                     self.cancel_order(order)
                 except Exception as exc:
@@ -3076,12 +3110,19 @@ class YAMLSignalStrategy(Strategy):
         terminally CANCELS (e.g. venue outage) left ``_current_position`` a
         phantom + ``_pending_native_entry`` set forever (strategy wedged) and
         the D1 daily/cooldown counters never refunded. Routes through
-        ``_handle_exit_rejection`` — verified safe: that method only refunds an
-        ENTRY when ``_pending_native_exit is None and _pending_native_entry is
-        not None`` (exactly the in-flight-entry window); a routine bracket
-        SL/TP leg cancel on position close has BOTH None and falls through to
-        the existing bracket-id logging branch (safe no-op), never refunding a
-        non-existent entry.
+        ``_handle_exit_rejection``, which now guards THREE distinct cases
+        (checked in order): (1) a ROUTINE bracket-leg cancel WE ourselves
+        submitted via ``_cancel_bracket_orders`` — its cid is tracked in
+        ``_native_routine_cancel_ids`` and is discarded/ignored immediately,
+        regardless of ``_pending_native_exit`` state (judgment-day r2
+        regression fix: these events are delivered ASYNCHRONOUSLY and can
+        arrive after a condition exit already set ``_pending_native_exit``,
+        which previously misrouted them into the retry/refund machinery);
+        (2) a genuine in-flight ENTRY cancel (``_pending_native_exit is None
+        and _pending_native_entry is not None`` — its cid is NEVER in
+        ``_native_routine_cancel_ids``) — refunds + rolls back; (3) a genuine
+        venue-initiated bracket-leg cancel (falls through to the existing
+        bracket-id logging branch).
         """
         reason = getattr(event, "reason", "unknown")
         client_order_id = getattr(event, "client_order_id", None)
@@ -3090,11 +3131,13 @@ class YAMLSignalStrategy(Strategy):
     def on_order_expired(self, event: Any) -> None:
         """Maneja OrderExpired de Nautilus para órdenes en vuelo (entrada o salida).
 
-        Same rationale/routing safety as ``on_order_canceled`` (Group 1b fix):
-        an IOC/GTD entry order that terminally EXPIRES must roll back the
-        tentative entry state and refund the D1 counters exactly like a
-        rejection/denial/cancel. ``reason`` may be absent on an expiry event
-        (no venue-provided reason), hence the "unknown" default.
+        Same rationale/routing safety as ``on_order_canceled`` (Group 1b fix +
+        judgment-day r2 routine-cancel guard): an IOC/GTD entry order that
+        terminally EXPIRES must roll back the tentative entry state and refund
+        the D1 counters exactly like a rejection/denial/cancel, while a
+        routine bracket-leg expiry (tracked in ``_native_routine_cancel_ids``)
+        is ignored. ``reason`` may be absent on an expiry event (no
+        venue-provided reason), hence the "unknown" default.
         """
         reason = getattr(event, "reason", "unknown")
         client_order_id = getattr(event, "client_order_id", None)
@@ -3138,6 +3181,28 @@ class YAMLSignalStrategy(Strategy):
                 )
                 return
 
+        # Regression fix (judgment-day r2, post-02118e1f): a ROUTINE
+        # strategy-initiated bracket-leg cancel (submitted by
+        # `_cancel_bracket_orders`) whose OrderCanceled/OrderExpired event
+        # arrives asynchronously — possibly AFTER `_pending_native_exit` was
+        # already set for the condition exit that triggered the cancel. This
+        # is NOT a venue rejection; it must never burn exit-retry budget nor
+        # re-assert close_all_positions, and it must never be mistaken for a
+        # genuine ENTRY cancel/expire (those cids are never added to this set,
+        # so they fall through to the refund/rollback branch below unchanged).
+        if client_order_id is not None:
+            _routine_cid = str(client_order_id)
+            _routine_ids = getattr(self, "_native_routine_cancel_ids", set())
+            if _routine_cid in _routine_ids:
+                _routine_ids.discard(_routine_cid)
+                logger.debug(
+                    "[native][bracket] routine leg %s (reason=%s) — "
+                    "strategy-initiated cancel, ignoring",
+                    rejection_type,
+                    reason,
+                )
+                return
+
         if self._pending_native_exit is None:
             if self._pending_native_entry is not None:
                 logger.warning(
@@ -3154,16 +3219,23 @@ class YAMLSignalStrategy(Strategy):
                 self._refund_tentative_entry_counters()
                 self._rollback_tentative_native_entry()
                 return
-            # FIX D: bracket protective-order rejections arrive here because
-            # _pending_native_exit is None for bracket orders (set on fill, not on
-            # submit).  Surface them loudly rather than swallowing at DEBUG.
+            # FIX D: bracket protective-order rejections/cancels/expiries arrive
+            # here because _pending_native_exit is None for bracket orders (set
+            # on fill, not on submit). Surface them loudly rather than
+            # swallowing at DEBUG. Any cid reaching this point already passed
+            # the routine-cancel guard above, so this IS a genuine
+            # venue-initiated terminal event (reject/deny/cancel/expire), never
+            # our own `_cancel_bracket_orders` call — use `rejection_type` in
+            # the wording (FIX C) so a venue-cancelled leg isn't mislabeled
+            # "REJECTED".
             if client_order_id is not None:
                 _cid_str = str(client_order_id)
                 _sl_id = getattr(self, "_bracket_sl_id", None)
                 if _sl_id is not None and str(_sl_id) == _cid_str:
                     logger.critical(
-                        "[native][bracket] SL order REJECTED (reason=%s) — "
+                        "[native][bracket] SL order %s (reason=%s) — "
                         "position is UNPROTECTED; manual intervention required.",
+                        rejection_type.upper(),
                         reason,
                     )
                     return
@@ -3174,8 +3246,9 @@ class YAMLSignalStrategy(Strategy):
                     _tp_id = getattr(self, _tp_attr, None)
                     if _tp_id is not None and str(_tp_id) == _cid_str:
                         logger.warning(
-                            "[native][bracket] %s order REJECTED (reason=%s).",
+                            "[native][bracket] %s order %s (reason=%s).",
                             _tp_label,
+                            rejection_type.upper(),
                             reason,
                         )
                         return
