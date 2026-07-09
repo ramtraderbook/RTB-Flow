@@ -92,15 +92,48 @@ Zero impact on Cribado (screening) — cache screening only answers "does it sig
 
 ## Known limitations (deferred)
 
-- **Bar-cadence trailing recompute is optimistic on a same-bar breach.**
+- **Bar-cadence trailing recompute is optimistic on a same-bar breach — GATED, not open code debt.**
   `_recompute_bracket_trailing` (in `backend_nautilus/signals/yaml_signal_strategy.py`)
   recomputes the trailing SL at bar close off the bar's FAVORABLE extreme, then checks
   only `seg_close` for a breach within that same bar. In a high-then-low (LONG) / low-then-high
   (SHORT) bar, a real tick-level trailing stop could have exited on the intrabar ADVERSE
-  extreme; the `seg_close`-only check lets the position survive (optimistic survival →
-  slightly overstated edge). Deferred: a faithful fix needs either a tick-level trailing
-  stop or a leak-free SL-capped market close. A prior cap-based attempt (`_pending_stop_exit_cap`)
-  was reverted for generating same-bar-re-entry ledger races (JD R4).
+  extreme; the `seg_close`-only check lets the position survive (optimistic survival vs. an
+  *idealized tick-level* stop).
+
+  **Why this is NOT a standalone fix (and why the current state is fidelity-correct):**
+  `_recompute_bracket_trailing` runs ONLY on the native intrabar bracket path, which is
+  **backtest-only** — `_native_bracket_exits = (not config.live_mode) and native_bracket_exits`
+  pins it OFF in live (`yaml_signal_strategy.py`), and live is pinned to the legacy bar-close
+  exit heuristic (see "Terminología canónica" in CLAUDE.md, Default B). Since the fidelity rule
+  is backtest ↔ **live**, and live's trailing is itself bar-cadence (not tick-level), making the
+  backtest native path tick-level in isolation would make the backtest exit on intrabar moves
+  that live never produces → a NEW fidelity divergence, worse than the current bounded optimism.
+  The honest resolution is therefore **gated on the native-bracket-vs-live reconciliation
+  (Default B):** enabling native brackets in LIVE and validating them against real paper fills.
+  Until that gate opens, the `seg_close`-only trailing is the correct, fidelity-preserving state
+  (it matches live's bar-cadence behavior), not open debt to "just fix".
+
+  When the Default B gate opens, the faithful design is a **native Nautilus `TRAILING_STOP`
+  order** submitted to the venue (backtest `SimulatedExchange` AND live), so the exchange ratchets
+  and fills the stop per-tick at the real trigger — eliminating both the bar-cadence approximation
+  and any post-hoc ledger cap. Structure trailing (VPOC/VWAP) stays bar/indicator-cadence by
+  nature. A prior cap-based attempt (`_pending_stop_exit_cap`) that market-closed and re-booked
+  the ledger price was reverted for generating same-bar-re-entry ledger races (JD R4) — do NOT
+  revive the cap approach; use native trailing-stop orders instead.
+
+- **Stale-freshness gate × `skip_condition_exits` interaction is unreachable-by-construction
+  (documented, no code change).** `ExitManager.check_exit`'s step-0 stale-aggTrade branch
+  (`backend_nautilus/signals/exit_manager.py`) evaluates the price-independent condition exits
+  (context_invalidation / max_hold — Group D) WITHOUT consulting the `skip_condition_exits` flag
+  that the C2 debias (#212) uses to defer condition exits to the `seg_close` pass. This looks like
+  a bias hole but it cannot fire: the `skip_condition_exits` seg-sweep runs only in the BACKTEST
+  compat/cache lanes, where the freshness tracker is `None` (`_price_fresh` is always `True`) so
+  the stale branch is never entered; and the LIVE path never uses the seg-sweep (`skip_condition_exits`
+  is always its default `False`). There is no reachable code path where honoring the flag inside the
+  stale branch changes behavior. Touching Group D (live-critical: max_hold MUST fire under a stale
+  stream) for this unreachable case is net-negative risk, so it is intentionally left as-is.
+  **If a future change ever wires a live-style freshness tracker into the backtest seg-sweep, the
+  stale branch must be updated to honor `skip_condition_exits` at that time.**
 
 ---
 
