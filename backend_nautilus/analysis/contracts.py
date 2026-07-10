@@ -151,16 +151,31 @@ class MonteCarloBlock:
 
 @dataclass(frozen=True)
 class OverfitStats:
-    """DSR + PBO bajo un mismo bloque."""
+    """DSR + PBO bajo un mismo bloque, cada mitad INDEPENDIENTEMENTE opcional.
 
-    n_trials: int  # ECHOED input del usuario, nunca defaulteado
-    sharpe: float
-    skew: float
-    kurtosis: float
-    dsr: float | None  # Deflated Sharpe Ratio (probabilidad, 0..1); None si n<3
+    DSR y PBO pueden seleccionarse por separado (`runner.run(analyses=...)`).
+    El caso "uno si y el otro no" se resuelve de forma honesta, sin fabricar
+    ni confundir "no se pidio" con "se corrio pero no hubo datos":
+
+    - DSR NO seleccionado: `n_trials`, `sharpe`, `skew`, `kurtosis`, `dsr` y
+      `psr_benchmark` quedan TODOS en `None`. El marcador de "DSR ausente" es
+      `n_trials is None` (un run que SI corrio DSR siempre ecoa un `n_trials`
+      entero, incluso en el shell degenerado n<3).
+    - PBO NO seleccionado: `pbo=None`, `pbo_status="not_selected"`,
+      `pbo_n_splits=None`. Distinto de `pbo_status="insufficient_data"`, que
+      significa "se pidio PBO pero faltaron trades".
+    - Si NINGUNO de los dos fue seleccionado, `runner` pone
+      `RobustnessReport.overfit_stats = None` (este dataclass no se construye).
+    """
+
+    n_trials: int | None  # ECHOED input; None si DSR no fue seleccionado
+    sharpe: float | None
+    skew: float | None
+    kurtosis: float | None
+    dsr: float | None  # Deflated Sharpe Ratio (probabilidad, 0..1); None si n<3 o DSR no seleccionado
     psr_benchmark: float | None  # umbral SR* usado
-    pbo: float | None  # None cuando hay datos insuficientes
-    pbo_status: str  # "computed_single_config_proxy" | "insufficient_data"
+    pbo: float | None  # None cuando hay datos insuficientes o PBO no seleccionado
+    pbo_status: str  # "computed_single_config_proxy" | "insufficient_data" | "not_selected"
     pbo_n_splits: int | None
 
 
@@ -178,11 +193,20 @@ class WhatIfBlock:
 
 @dataclass(frozen=True)
 class RobustnessReport:
-    schema_version: str  # "familia_a/4"
+    """Reporte Familia A. Los bloques de stats son OPCIONALES: un bloque en
+    `None` significa que su analisis NO fue seleccionado (`runner.run(
+    analyses=...)`). Esto es DISTINTO de un bloque que corrio pero no tuvo
+    datos — ese caso conserva su shell degenerado propio (guards n<2/n<3/
+    n<min_trades de cada modulo), NUNCA `None`. `analyses_run` es la lista
+    ordenada y determinista de que corrio, para auditabilidad.
+    """
+
+    schema_version: str  # "familia_a/6"
     seed: int  # ECHOED
     generated_at: str  # ISO8601 — solo metadata, NUNCA usado en un calculo
     run: RunIdentity
-    bootstrap: BootstrapBlock
-    montecarlo: MonteCarloBlock
-    overfit_stats: OverfitStats
-    whatif: WhatIfBlock
+    analyses_run: tuple[str, ...]  # subconjunto seleccionado, en orden canonico
+    bootstrap: BootstrapBlock | None
+    montecarlo: MonteCarloBlock | None
+    overfit_stats: OverfitStats | None
+    whatif: WhatIfBlock | None

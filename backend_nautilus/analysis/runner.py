@@ -20,12 +20,14 @@ no se exige.
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from datetime import datetime, timezone
 
 import numpy as np
 
 from backend_nautilus.analysis.contracts import (
     OverfitStats,
+    RobustnessInputError,
     RobustnessReport,
     RunIdentity,
     RunInputs,
@@ -63,7 +65,14 @@ from backend_nautilus.analysis.stats.whatif import run_whatif
 # index. This changes the published `bootstrap.*`/`montecarlo.*` VALUES for a
 # given seed (the RNG substreams differ from the old chained one) even though
 # the report SHAPE is unchanged — same value-semantics precedent as /3 and /4.
-SCHEMA_VERSION = "familia_a/5"
+# Bumped to /6 (granular analysis selection): the report SHAPE changed —
+# bootstrap/montecarlo/overfit_stats/whatif became optional (None when not
+# selected), OverfitStats fields became optional with a "not_selected" marker,
+# and a new `analyses_run` tuple was added. Kept as a SECOND explicit bump (not
+# consolidated into /5) because the two changes shipped as separate commits and
+# each commit's tests pin their own version string — the doctrine is one bump
+# per published-contract change, whether value-semantics or shape.
+SCHEMA_VERSION = "familia_a/6"
 
 # Canonical, order-stable list of the five Familia A analyses. Also fixes the
 # RNG substream index of each stochastic analysis (see `run`): bootstrap and
@@ -74,31 +83,71 @@ ALL_ANALYSES: tuple[str, ...] = ("bootstrap", "montecarlo", "dsr", "pbo", "whati
 _RNG_STREAM_INDEX = {name: i for i, name in enumerate(ALL_ANALYSES)}
 
 
+def _normalize_analyses(analyses: Iterable[str] | None) -> frozenset[str]:
+    """Valida y normaliza la seleccion de analisis.
+
+    `None` -> los cinco (backward-compat de comportamiento). Una seleccion
+    vacia o con nombres desconocidos levanta `RobustnessInputError` (nunca un
+    `assert`, que `python -O` strippea).
+    """
+    if analyses is None:
+        return frozenset(ALL_ANALYSES)
+    selected = frozenset(analyses)
+    if not selected:
+        raise RobustnessInputError(
+            "analyses selection is empty — pick at least one of "
+            f"{sorted(ALL_ANALYSES)} or pass None for all five."
+        )
+    unknown = selected - frozenset(ALL_ANALYSES)
+    if unknown:
+        raise RobustnessInputError(
+            f"unknown analyses {sorted(unknown)} — valid names are {sorted(ALL_ANALYSES)}."
+        )
+    return selected
+
+
 def run(
     inputs: RunInputs,
     seed: int,
-    n_trials: int,
+    n_trials: int | None = None,
     n_resamples: int = 10_000,
     n_permutations: int = 10_000,
+    analyses: Iterable[str] | None = None,
 ) -> RobustnessReport:
-    """Ejecuta el pipeline completo de robustez Familia A sobre `inputs`.
+    """Ejecuta el pipeline de robustez Familia A sobre `inputs`.
 
     Args:
         inputs: `RunInputs` ya cargado por `loader.load_run(...)`.
-        seed: semilla unica, hilada a `run_bootstrap` -> `run_montecarlo`
-            (mismo objeto `rng`, orden fijo). Se ecoa en el reporte.
-        n_trials: cantidad DECLARADA de trials/configs probados —
-            REQUERIDO, sin default (regla de oro DSR, ver dsr.py). Se ecoa
-            en `overfit_stats.n_trials`.
+        seed: semilla unica; cada analisis estocastico deriva su propio stream
+            RNG por indice fijo (ver docstring del modulo). Se ecoa.
+        n_trials: cantidad DECLARADA de trials/configs probados. CONDICIONALMENTE
+            requerido: solo si "dsr" esta en `analyses`. Sin default silencioso
+            que infle el DSR (regla de oro, ver dsr.py); si DSR se corre y esto
+            es `None` -> `RobustnessInputError`. Se ecoa en `overfit_stats.n_trials`.
         n_resamples: draws de bootstrap (A2). Default 10_000.
         n_permutations: shuffles de Monte Carlo (A3). Default 10_000.
+        analyses: subconjunto de {bootstrap,montecarlo,dsr,pbo,whatif} a correr.
+            Default `None` = los cinco (backward-compat). Vacio o nombre
+            desconocido -> `RobustnessInputError`.
 
     Returns:
-        `RobustnessReport` completo. Camino de trades vacios: cada bloque
-        de stats devuelve su propio shell "insufficient_data"/degenerado
-        (guards `n<2`/`n<3`/`n<min_trades` de cada modulo) — el runner no
-        fabrica numeros, solo ensambla lo que cada stat ya devuelve.
+        `RobustnessReport`. Un bloque NO seleccionado es `None` (distinto de un
+        bloque que corrio pero no tuvo datos -> conserva su shell degenerado).
+        `analyses_run` lista, en orden canonico, que corrio.
+
+    Raises:
+        RobustnessInputError: seleccion vacia/desconocida, o DSR seleccionado
+            sin `n_trials`.
     """
+    selected = _normalize_analyses(analyses)
+
+    # n_trials es requerido SOLO si DSR se corre (regla de oro condicional).
+    if "dsr" in selected and n_trials is None:
+        raise RobustnessInputError(
+            "n_trials is required when 'dsr' is selected — a silent default "
+            "dishonestly inflates the Deflated Sharpe Ratio (see stats/dsr.py)."
+        )
+
     trades = inputs.trades
     returns = trade_returns(trades, inputs.initial_capital)
 
@@ -107,41 +156,76 @@ def run(
     # SeedSequence por analisis; cada `default_rng` es funcion pura de
     # (seed, indice) — inmune al orden de ejecucion y a si el otro analisis
     # corre. Se derivan las cinco aunque solo dos consuman RNG, para que el
-    # indice de bootstrap/montecarlo sea estable pase lo que pase.
+    # indice de bootstrap/montecarlo sea estable pase lo que pase (y para que
+    # un subconjunto reproduzca bit-exact los valores del paquete completo).
     child_seqs = np.random.SeedSequence(seed).spawn(len(ALL_ANALYSES))
-    bootstrap_rng = np.random.default_rng(child_seqs[_RNG_STREAM_INDEX["bootstrap"]])
-    montecarlo_rng = np.random.default_rng(child_seqs[_RNG_STREAM_INDEX["montecarlo"]])
 
-    bootstrap_block = run_bootstrap(
-        returns=returns,
-        trades=trades,
-        initial_capital=inputs.initial_capital,
-        rng=bootstrap_rng,
-        n_resamples=n_resamples,
-    )
-    montecarlo_block = run_montecarlo(
-        returns=returns,
-        trades=trades,
-        initial_capital=inputs.initial_capital,
-        rng=montecarlo_rng,
-        n_permutations=n_permutations,
-    )
+    bootstrap_block = None
+    if "bootstrap" in selected:
+        bootstrap_rng = np.random.default_rng(child_seqs[_RNG_STREAM_INDEX["bootstrap"]])
+        bootstrap_block = run_bootstrap(
+            returns=returns,
+            trades=trades,
+            initial_capital=inputs.initial_capital,
+            rng=bootstrap_rng,
+            n_resamples=n_resamples,
+        )
 
-    dsr_stats = run_dsr(returns=returns, n_trials=n_trials)
-    whatif_block = run_whatif(trades=trades)
-    pbo_value, pbo_status, pbo_n_splits = run_pbo(returns=returns)
+    montecarlo_block = None
+    if "montecarlo" in selected:
+        montecarlo_rng = np.random.default_rng(child_seqs[_RNG_STREAM_INDEX["montecarlo"]])
+        montecarlo_block = run_montecarlo(
+            returns=returns,
+            trades=trades,
+            initial_capital=inputs.initial_capital,
+            rng=montecarlo_rng,
+            n_permutations=n_permutations,
+        )
 
-    overfit_stats = OverfitStats(
-        n_trials=int(n_trials),
-        sharpe=dsr_stats.sharpe,
-        skew=dsr_stats.skew,
-        kurtosis=dsr_stats.kurtosis,
-        dsr=dsr_stats.dsr,
-        psr_benchmark=dsr_stats.psr_benchmark,
-        pbo=pbo_value,
-        pbo_status=pbo_status,
-        pbo_n_splits=pbo_n_splits,
-    )
+    whatif_block = run_whatif(trades=trades) if "whatif" in selected else None
+
+    # OverfitStats acopla DSR + PBO; cada mitad es independientemente opcional.
+    # None entero solo si NINGUNA de las dos fue seleccionada (ver contracts.py).
+    dsr_selected = "dsr" in selected
+    pbo_selected = "pbo" in selected
+    overfit_stats = None
+    if dsr_selected or pbo_selected:
+        if dsr_selected:
+            dsr_stats = run_dsr(returns=returns, n_trials=n_trials)
+            dsr_n_trials: int | None = int(n_trials)
+            dsr_sharpe = float(dsr_stats.sharpe)
+            dsr_skew = float(dsr_stats.skew)
+            dsr_kurtosis = float(dsr_stats.kurtosis)
+            dsr_value = float(dsr_stats.dsr) if dsr_stats.dsr is not None else None
+            psr_benchmark = (
+                float(dsr_stats.psr_benchmark) if dsr_stats.psr_benchmark is not None else None
+            )
+        else:
+            # DSR no seleccionado: marcador de ausencia (n_trials=None + campos None).
+            dsr_n_trials = None
+            dsr_sharpe = dsr_skew = dsr_kurtosis = None
+            dsr_value = psr_benchmark = None
+
+        if pbo_selected:
+            pbo_value, pbo_status, pbo_n_splits = run_pbo(returns=returns)
+            pbo_value = float(pbo_value) if pbo_value is not None else None
+            pbo_n_splits = int(pbo_n_splits) if pbo_n_splits is not None else None
+        else:
+            pbo_value, pbo_status, pbo_n_splits = None, "not_selected", None
+
+        overfit_stats = OverfitStats(
+            n_trials=dsr_n_trials,
+            sharpe=dsr_sharpe,
+            skew=dsr_skew,
+            kurtosis=dsr_kurtosis,
+            dsr=dsr_value,
+            psr_benchmark=psr_benchmark,
+            pbo=pbo_value,
+            pbo_status=pbo_status,
+            pbo_n_splits=pbo_n_splits,
+        )
+
+    analyses_run = tuple(name for name in ALL_ANALYSES if name in selected)
 
     # RunIdentity: observed_sharpe/observed_pnl_net RECOMPUTADOS via
     # returns.py, NUNCA leidos de vuelta de metrics.json (design.md §2b).
@@ -175,6 +259,7 @@ def run(
         seed=int(seed),
         generated_at=generated_at,
         run=run_identity,
+        analyses_run=analyses_run,
         bootstrap=bootstrap_block,
         montecarlo=montecarlo_block,
         overfit_stats=overfit_stats,

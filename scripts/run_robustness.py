@@ -65,12 +65,23 @@ Examples:
     parser.add_argument(
         "--n-trials",
         type=int,
-        required=True,
+        default=None,
         help=(
-            "Declared count of trials/configs tested (DSR/PBO deflation input). "
-            "REQUIRED — no default. Silently defaulting this dishonestly inflates DSR. "
-            "Must be >= 2 (n_trials<2 saturates DSR to a degenerate value, see "
-            "stats/dsr.py's n_trials<2 guard)."
+            "Declared count of trials/configs tested (DSR deflation input). "
+            "CONDITIONALLY REQUIRED: needed only when 'dsr' is in --analyses "
+            "(the default selection includes it). No silent default — that "
+            "dishonestly inflates DSR. When DSR runs it must be >= 2 (n_trials<2 "
+            "saturates DSR to a degenerate value, see stats/dsr.py's guard). "
+            "Ignored entirely when DSR is not selected."
+        ),
+    )
+    parser.add_argument(
+        "--analyses",
+        default=None,
+        help=(
+            "Comma-separated subset of {bootstrap,montecarlo,dsr,pbo,whatif} to run "
+            "(e.g. --analyses bootstrap,montecarlo). Default: all five. An empty "
+            "selection or an unknown name is rejected with exit code 1."
         ),
     )
     parser.add_argument(
@@ -101,20 +112,17 @@ Examples:
 
 
 def _print_summary(report) -> None:
+    # Every stat block may be None (its analysis was not selected). Each line
+    # guards its block and prints an explicit "not selected" marker instead of
+    # dereferencing None (which would raise AttributeError).
     overfit = report.overfit_stats
     montecarlo = report.montecarlo
     whatif = report.whatif
-    worst_whatif_delta = min(
-        whatif.ex_worst_trade_pnl - whatif.baseline_pnl_net,
-        whatif.ex_best_trade_pnl - whatif.baseline_pnl_net,
-        whatif.ex_top3_winners_pnl - whatif.baseline_pnl_net,
-        whatif.high_fee_pnl - whatif.baseline_pnl_net,
-        whatif.missed_signal_pnl - whatif.baseline_pnl_net,
-    )
     # ASCII-only output: Windows console default codepage (cp1252) cannot
     # encode box-drawing unicode chars and would crash the CLI on print().
     print("-- Familia A Robustness Summary " + "-" * 40)
     print(f"  strategy:          {report.run.strategy}")
+    print(f"  analyses_run:      {', '.join(report.analyses_run)}")
     # A1 (judgment-day round 2): RunIdentity already carries exit_model/
     # execution_mode/validation_status, but they were never surfaced to a
     # human — disclose which fill model produced these trades.
@@ -125,11 +133,35 @@ def _print_summary(report) -> None:
     print(f"  n_trades:          {report.run.n_trades}")
     print(f"  observed_sharpe:   {report.run.observed_sharpe:.4f}")
     print(f"  observed_pnl_net:  {report.run.observed_pnl_net:.2f}")
-    dsr_str = f"{overfit.dsr:.4f}" if overfit.dsr is not None else "N/A (insufficient_data)"
-    print(f"  DSR (n_trials={overfit.n_trials}): {dsr_str}")
-    print(f"  MC p_value:        {montecarlo.p_value:.4f}")
-    print(f"  PBO:               {overfit.pbo if overfit.pbo is not None else 'N/A'} ({overfit.pbo_status})")
-    print(f"  worst what-if delta: {worst_whatif_delta:.2f}")
+
+    if overfit is not None and overfit.n_trials is not None:
+        dsr_str = f"{overfit.dsr:.4f}" if overfit.dsr is not None else "N/A (insufficient_data)"
+        print(f"  DSR (n_trials={overfit.n_trials}): {dsr_str}")
+    else:
+        print("  DSR:               not selected")
+
+    if montecarlo is not None:
+        print(f"  MC p_value:        {montecarlo.p_value:.4f}")
+    else:
+        print("  MC p_value:        not selected")
+
+    if overfit is not None and overfit.pbo_status != "not_selected":
+        pbo_str = overfit.pbo if overfit.pbo is not None else "N/A"
+        print(f"  PBO:               {pbo_str} ({overfit.pbo_status})")
+    else:
+        print("  PBO:               not selected")
+
+    if whatif is not None:
+        worst_whatif_delta = min(
+            whatif.ex_worst_trade_pnl - whatif.baseline_pnl_net,
+            whatif.ex_best_trade_pnl - whatif.baseline_pnl_net,
+            whatif.ex_top3_winners_pnl - whatif.baseline_pnl_net,
+            whatif.high_fee_pnl - whatif.baseline_pnl_net,
+            whatif.missed_signal_pnl - whatif.baseline_pnl_net,
+        )
+        print(f"  worst what-if delta: {worst_whatif_delta:.2f}")
+    else:
+        print("  worst what-if delta: not selected")
     print("-" * 72)
 
 
@@ -141,16 +173,35 @@ def main(argv: list[str] | None = None) -> int:
         format="%(asctime)s [%(levelname)s] %(message)s",
     )
 
-    # G7 (judgment-day round 1) — n_trials<2 saturates DSR to a degenerate
-    # value (n_trials<1) or None (see stats/dsr.py's honest floor). Reject
-    # at the boundary instead of silently launching a meaningless run.
-    if args.n_trials < 2:
-        print(
-            f"ERROR: --n-trials must be >= 2 (got {args.n_trials}) — n_trials<2 "
-            "makes the Deflated Sharpe Ratio degenerate/undefined (see stats/dsr.py).",
-            file=sys.stderr,
-        )
-        return 1
+    # Parse --analyses into a selection list (None = all five). The runner is
+    # the authoritative validator for empty/unknown names (RobustnessInputError,
+    # caught below); here we only split the string.
+    selected = None
+    if args.analyses is not None:
+        selected = [name.strip() for name in args.analyses.split(",") if name.strip()]
+
+    dsr_selected = selected is None or "dsr" in selected
+
+    # n_trials is CONDITIONALLY required: only when DSR runs. Reject a missing
+    # or <2 value at the boundary (n_trials<2 saturates DSR to a degenerate
+    # value/None — see stats/dsr.py's honest floor) instead of launching a
+    # meaningless run. When DSR is not selected, n_trials is ignored entirely.
+    if dsr_selected:
+        if args.n_trials is None:
+            print(
+                "ERROR: --n-trials is required when 'dsr' is selected (the default "
+                "selection includes it) — omitting it dishonestly inflates the "
+                "Deflated Sharpe Ratio (see stats/dsr.py).",
+                file=sys.stderr,
+            )
+            return 1
+        if args.n_trials < 2:
+            print(
+                f"ERROR: --n-trials must be >= 2 (got {args.n_trials}) — n_trials<2 "
+                "makes the Deflated Sharpe Ratio degenerate/undefined (see stats/dsr.py).",
+                file=sys.stderr,
+            )
+            return 1
 
     # GROUP E2 (judgment-day round 3) — n_resamples/n_permutations < 1 used
     # to reach `np.percentile` on an empty distribution downstream
@@ -185,6 +236,7 @@ def main(argv: list[str] | None = None) -> int:
             n_trials=args.n_trials,
             n_resamples=args.n_resamples,
             n_permutations=args.n_permutations,
+            analyses=selected,
         )
 
         output_path = args.output or os.path.join(args.input, "robustness.json")
@@ -195,6 +247,11 @@ def main(argv: list[str] | None = None) -> int:
         logger.info("robustness.json written to %s", output_path)
         _print_summary(report)
         return 0
+    except RobustnessInputError as exc:
+        # Empty/unknown --analyses selection (or DSR-without-n_trials, if it
+        # slipped past the CLI guard): an actionable domain error, not a crash.
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
     except Exception as exc:  # noqa: BLE001 — surface any infra failure cleanly
         traceback.print_exc(file=sys.stderr)
         print(f"ERROR: {exc}", file=sys.stderr)
