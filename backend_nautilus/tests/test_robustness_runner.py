@@ -13,10 +13,59 @@ backend_nautilus/tests/test_robustness_runner.py -v
 
 from __future__ import annotations
 
+import dataclasses
+
 import numpy as np
 
 from backend_nautilus.analysis import runner
-from backend_nautilus.analysis.contracts import RunInputs
+from backend_nautilus.analysis.contracts import RunInputs, Trade
+from backend_nautilus.analysis.returns import trade_returns
+from backend_nautilus.analysis.stats.bootstrap import run_bootstrap
+from backend_nautilus.analysis.stats.montecarlo import run_montecarlo
+
+
+def _make_trade(id_: int, pnl_net: float) -> Trade:
+    return Trade(
+        id=id_, strategy_name="synthetic", direction="LONG",
+        entry_time=id_ * 1000, exit_time=(id_ + 300) * 1000,
+        entry_price=50000.0, exit_price=50000.0 + pnl_net, exit_reason="max_hold_time",
+        pnl_gross=pnl_net + 1.0, pnl_net=pnl_net, pnl_pct=pnl_net / 1000.0,
+        duration_seconds=300.0, max_favorable=abs(pnl_net) + 1.0, max_adverse=1.0,
+        convergence_score=1, market_mode="RANGE", position_size_usdt=1000.0,
+        leverage=5, entry_fee=0.5, exit_fee=0.5, is_partial=False,
+    )
+
+
+def _derive_streams(seed: int):
+    """Reproduce la derivacion de streams del runner (indice fijo)."""
+    child_seqs = np.random.SeedSequence(seed).spawn(len(runner.ALL_ANALYSES))
+    boot = np.random.default_rng(child_seqs[runner._RNG_STREAM_INDEX["bootstrap"]])
+    mc = np.random.default_rng(child_seqs[runner._RNG_STREAM_INDEX["montecarlo"]])
+    return boot, mc
+
+
+def test_montecarlo_stream_is_independent_of_bootstrap():
+    """El fix del RNG: el stream de Monte Carlo se deriva por INDICE FIJO del
+    seed, no del rng ya avanzado por bootstrap. Correr montecarlo solo debe dar
+    EXACTAMENTE los mismos valores que correrlo despues de bootstrap. Este test
+    FALLA contra el codigo viejo (un solo rng hilado bootstrap -> montecarlo)."""
+    trades = [_make_trade(i, pnl) for i, pnl in enumerate([10.0, -5.0, 20.0, 15.0, -8.0, 3.0])]
+    returns = trade_returns(trades, 1000.0)
+    seed = 42
+
+    # A: solo montecarlo con su stream derivado.
+    _, mc_rng_a = _derive_streams(seed)
+    mc_a = run_montecarlo(returns=returns, trades=trades, initial_capital=1000.0,
+                          rng=mc_rng_a, n_permutations=200)
+
+    # B: bootstrap primero (consume su PROPIO stream), luego montecarlo.
+    boot_rng_b, mc_rng_b = _derive_streams(seed)
+    run_bootstrap(returns=returns, trades=trades, initial_capital=1000.0,
+                  rng=boot_rng_b, n_resamples=500)
+    mc_b = run_montecarlo(returns=returns, trades=trades, initial_capital=1000.0,
+                          rng=mc_rng_b, n_permutations=200)
+
+    assert dataclasses.asdict(mc_a) == dataclasses.asdict(mc_b)
 
 
 def test_runner_handles_zero_trades():

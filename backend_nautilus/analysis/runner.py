@@ -1,15 +1,21 @@
 """A7 — Orquestador: loader -> stats -> `RobustnessReport`.
 
-Unico punto donde se crea el `numpy.random.Generator` (design.md §5): UN
-solo `rng = numpy.random.default_rng(seed)` que se hila secuencialmente,
-en orden fijo, primero por `run_bootstrap` y despues por `run_montecarlo`
-(los unicos dos consumidores de RNG). `run_dsr`, `run_whatif` y `run_pbo`
-son deterministicos (sin RNG) y se llaman despues, en orden fijo por
-legibilidad (no importa el orden entre ellos porque no comparten estado).
+Unico punto donde se derivan los `numpy.random.Generator` (design.md §5).
+Ya NO se hila un solo `default_rng(seed)` secuencialmente por bootstrap ->
+montecarlo (eso acoplaba silenciosamente el resultado de Monte Carlo al
+hecho de que bootstrap corriera antes y con que `n_resamples`, rompiendo la
+seleccion granular de analisis). En su lugar se usan STREAMS INDEPENDIENTES
+derivados del seed via `SeedSequence(seed).spawn(...)`: un `default_rng` por
+analisis estocastico, mapeado por INDICE FIJO documentado (no por orden de
+ejecucion). Asi "solo montecarlo" produce EXACTAMENTE los mismos valores que
+"bootstrap+montecarlo" para el mismo seed — inmune al orden y a si el otro
+analisis corre. Los unicos dos consumidores de RNG son bootstrap y
+montecarlo; `run_dsr`, `run_whatif` y `run_pbo` son deterministicos.
 
-`n_trials` es un parametro REQUERIDO de `run(...)`, sin default — propaga
-hacia el runner la regla de oro de honestidad de A4 (design.md §9.2): un
-default silencioso infla el DSR de forma deshonesta.
+`n_trials` es CONDICIONALMENTE requerido: solo hace falta si "dsr" esta en
+la seleccion (regla de oro de honestidad de A4, design.md §9.2 — un default
+silencioso infla el DSR de forma deshonesta). Si DSR no se corre, `n_trials`
+no se exige.
 """
 
 from __future__ import annotations
@@ -45,7 +51,27 @@ from backend_nautilus.analysis.stats.whatif import run_whatif
 # published `MonteCarloBlock.p_value`/`percentile_rank` VALUES (p_value
 # direction + smoothing + degenerate-constants handling) under the same
 # unchanged schema string — same precedent as the /3 bump above.
-SCHEMA_VERSION = "familia_a/4"
+# Bumped to /5 (RNG stream isolation): bootstrap/montecarlo no longer share
+# one sequentially-threaded `default_rng`; each analysis now draws from an
+# INDEPENDENT stream derived by `SeedSequence(seed).spawn(...)` at a FIXED
+# index. This changes the published `bootstrap.*`/`montecarlo.*` VALUES for a
+# given seed (the RNG substreams differ from the old chained one) even though
+# the report SHAPE is unchanged — same value-semantics precedent as /3 and /4.
+# Bumped to /5 (RNG stream isolation): bootstrap/montecarlo no longer share
+# one sequentially-threaded `default_rng`; each analysis now draws from an
+# INDEPENDENT stream derived by `SeedSequence(seed).spawn(...)` at a FIXED
+# index. This changes the published `bootstrap.*`/`montecarlo.*` VALUES for a
+# given seed (the RNG substreams differ from the old chained one) even though
+# the report SHAPE is unchanged — same value-semantics precedent as /3 and /4.
+SCHEMA_VERSION = "familia_a/5"
+
+# Canonical, order-stable list of the five Familia A analyses. Also fixes the
+# RNG substream index of each stochastic analysis (see `run`): bootstrap and
+# montecarlo derive their generator from `SeedSequence(seed).spawn(...)` at
+# their index in this tuple, so a substream is a pure function of (seed, name)
+# — never of execution order or of which other analyses ran.
+ALL_ANALYSES: tuple[str, ...] = ("bootstrap", "montecarlo", "dsr", "pbo", "whatif")
+_RNG_STREAM_INDEX = {name: i for i, name in enumerate(ALL_ANALYSES)}
 
 
 def run(
@@ -76,22 +102,28 @@ def run(
     trades = inputs.trades
     returns = trade_returns(trades, inputs.initial_capital)
 
-    # UNICO rng del run completo — hilado en orden fijo: bootstrap primero,
-    # montecarlo despues (design.md §5, unicos dos consumidores de RNG).
-    rng = np.random.default_rng(seed)
+    # Streams RNG independientes por analisis, derivados del seed por INDICE
+    # FIJO (design.md §5). `spawn(len(ALL_ANALYSES))` produce una child
+    # SeedSequence por analisis; cada `default_rng` es funcion pura de
+    # (seed, indice) — inmune al orden de ejecucion y a si el otro analisis
+    # corre. Se derivan las cinco aunque solo dos consuman RNG, para que el
+    # indice de bootstrap/montecarlo sea estable pase lo que pase.
+    child_seqs = np.random.SeedSequence(seed).spawn(len(ALL_ANALYSES))
+    bootstrap_rng = np.random.default_rng(child_seqs[_RNG_STREAM_INDEX["bootstrap"]])
+    montecarlo_rng = np.random.default_rng(child_seqs[_RNG_STREAM_INDEX["montecarlo"]])
 
     bootstrap_block = run_bootstrap(
         returns=returns,
         trades=trades,
         initial_capital=inputs.initial_capital,
-        rng=rng,
+        rng=bootstrap_rng,
         n_resamples=n_resamples,
     )
     montecarlo_block = run_montecarlo(
         returns=returns,
         trades=trades,
         initial_capital=inputs.initial_capital,
-        rng=rng,
+        rng=montecarlo_rng,
         n_permutations=n_permutations,
     )
 
