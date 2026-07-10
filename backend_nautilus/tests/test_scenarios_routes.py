@@ -369,3 +369,107 @@ def test_job_error_status_on_nonzero_exit(client):
 
     result_resp = client.get(f"{_BASE}/result/{job_id}")
     assert result_resp.status_code == 404
+
+
+# ── ENTREGA 2: fee_multiplier / slippage_multiplier reach the argv ──────────
+
+
+def _capture_cmd(client, body):
+    captured: dict = {}
+
+    def fake_popen(cmd, **kwargs):
+        captured["cmd"] = cmd
+        proc = MagicMock()
+        proc.pid = 88201
+        return proc
+
+    with patch("subprocess.Popen", side_effect=fake_popen):
+        resp = client.post(f"{_BASE}/run", json=body)
+    assert resp.status_code == 200, resp.text
+    return captured["cmd"]
+
+
+def _arg_after(cmd, flag):
+    return cmd[cmd.index(flag) + 1]
+
+
+def test_multiplier_defaults_reach_argv(client):
+    cmd = _capture_cmd(client, _valid_body())
+    assert _arg_after(cmd, "--fee-multiplier") == "2.0"
+    assert _arg_after(cmd, "--slippage-multiplier") == "5.0"
+
+
+def test_multiplier_explicit_reach_argv(client):
+    cmd = _capture_cmd(client, _valid_body(fee_multiplier=3.5, slippage_multiplier=8.0))
+    assert _arg_after(cmd, "--fee-multiplier") == "3.5"
+    assert _arg_after(cmd, "--slippage-multiplier") == "8.0"
+
+
+# ── ENTREGA 3: cancel + list jobs ────────────────────────────────────────────
+
+
+def test_cancel_running_job_marks_cancelled(client):
+    release = threading.Event()
+    mock_proc = MagicMock()
+    mock_proc.pid = 88301
+    mock_proc.wait = MagicMock(side_effect=lambda: (release.wait(timeout=10), 0)[1])
+    try:
+        with patch("subprocess.Popen", return_value=mock_proc):
+            job_id = client.post(f"{_BASE}/run", json=_valid_body()).json()["job_id"]
+
+        cancel_resp = client.post(f"{_BASE}/cancel/{job_id}")
+        assert cancel_resp.status_code == 200, cancel_resp.text
+        assert cancel_resp.json()["status"] == "cancelled"
+        assert mock_proc.terminate.called
+
+        status_resp = client.get(f"{_BASE}/status/{job_id}")
+        assert status_resp.json()["status"] == "cancelled"
+    finally:
+        release.set()
+
+
+def test_cancel_idempotent_and_frees_single_flight(client):
+    release = threading.Event()
+    mock_proc = MagicMock()
+    mock_proc.pid = 88302
+    mock_proc.wait = MagicMock(side_effect=lambda: (release.wait(timeout=10), 0)[1])
+    try:
+        with patch("subprocess.Popen", return_value=mock_proc):
+            job_id = client.post(f"{_BASE}/run", json=_valid_body()).json()["job_id"]
+            client.post(f"{_BASE}/cancel/{job_id}")
+            again = client.post(f"{_BASE}/cancel/{job_id}")
+            assert again.status_code == 200
+            assert again.json()["status"] == "cancelled"
+            new_resp = client.post(f"{_BASE}/run", json=_valid_body())
+            assert new_resp.status_code == 200
+    finally:
+        release.set()
+
+
+def test_cancel_missing_job_returns_404(client):
+    resp = client.post(f"{_BASE}/cancel/nonexistent_job_xyz")
+    assert resp.status_code == 404
+
+
+def test_list_jobs_reflects_metadata_and_cancel(client):
+    release = threading.Event()
+    mock_proc = MagicMock()
+    mock_proc.pid = 88303
+    mock_proc.wait = MagicMock(side_effect=lambda: (release.wait(timeout=10), 0)[1])
+    try:
+        with patch("subprocess.Popen", return_value=mock_proc):
+            job_id = client.post(f"{_BASE}/run", json=_valid_body()).json()["job_id"]
+
+        jobs = client.get(f"{_BASE}/jobs").json()
+        assert len(jobs) == 1
+        assert jobs[0]["job_id"] == job_id
+        assert jobs[0]["status"] == "running"
+        assert jobs[0]["strategy"] == "momentum_long"
+        assert "created_at" in jobs[0]
+
+        client.post(f"{_BASE}/cancel/{job_id}")
+        jobs_after = client.get(f"{_BASE}/jobs").json()
+        assert jobs_after[0]["status"] == "cancelled"
+        assert jobs_after[0]["ended_at"] is not None
+    finally:
+        release.set()

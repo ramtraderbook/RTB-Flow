@@ -87,19 +87,19 @@ function computeNumericStability(values: number[]): { cv: number | null; color: 
   if (values.length === 0) return { cv: null, color: UNSTABLE_COLOR, label: '—' }
   const mean = values.reduce((a, b) => a + b, 0) / values.length
   if (values.length === 1) {
-    return { cv: null, color: NEUTRAL_COLOR, label: 'n=1 (inconclusive)' }
+    return { cv: null, color: NEUTRAL_COLOR, label: 'n=1 (no concluyente)' }
   }
   const variance = values.reduce((a, b) => a + (b - mean) ** 2, 0) / values.length
   const std = Math.sqrt(variance)
   const cv = mean === 0 ? (std === 0 ? 0 : Infinity) : Math.abs(std / mean)
   let color = UNSTABLE_COLOR
-  let label = 'unstable'
+  let label = 'inestable'
   if (cv <= CV_STABLE_MAX) {
     color = STABLE_COLOR
-    label = 'stable'
+    label = 'estable'
   } else if (cv <= CV_CAUTION_MAX) {
     color = CAUTION_COLOR
-    label = 'moderate'
+    label = 'moderado'
   }
   const cvText = Number.isFinite(cv) ? formatNumber(cv, 2) : '∞'
   return { cv, color, label: `CV ${cvText} (${label})` }
@@ -108,7 +108,7 @@ function computeNumericStability(values: number[]): { cv: number | null; color: 
 function computeCategoricalStability(values: unknown[]): { share: number; color: string; label: string } {
   if (values.length === 0) return { share: 0, color: UNSTABLE_COLOR, label: '—' }
   if (values.length === 1) {
-    return { share: 1, color: NEUTRAL_COLOR, label: 'n=1 (inconclusive)' }
+    return { share: 1, color: NEUTRAL_COLOR, label: 'n=1 (no concluyente)' }
   }
   const counts = new Map<string, number>()
   for (const v of values) {
@@ -118,15 +118,15 @@ function computeCategoricalStability(values: unknown[]): { share: number; color:
   const maxCount = Math.max(...counts.values())
   const share = maxCount / values.length
   let color = UNSTABLE_COLOR
-  let label = 'unstable'
+  let label = 'inestable'
   if (share >= MODE_SHARE_STABLE_MIN) {
     color = STABLE_COLOR
-    label = 'stable'
+    label = 'estable'
   } else if (share >= MODE_SHARE_CAUTION_MIN) {
     color = CAUTION_COLOR
-    label = 'moderate'
+    label = 'moderado'
   }
-  return { share, color, label: `mode share ${formatNumber(share * 100, 0)}% (${label})` }
+  return { share, color, label: `cuota modal ${formatNumber(share * 100, 0)}% (${label})` }
 }
 
 export default function SensitivityHeatmap({ folds }: SensitivityHeatmapProps) {
@@ -139,8 +139,8 @@ export default function SensitivityHeatmap({ folds }: SensitivityHeatmapProps) {
   if (!hasAnyCandidateParams) {
     return (
       <div className="bg-panel" style={styles.card}>
-        <div style={styles.title}>Sensitivity Heatmap</div>
-        <div style={styles.empty}>no param search — fixed params</div>
+        <div style={styles.title}>Mapa de sensibilidad</div>
+        <div style={styles.empty}>sin búsqueda de parámetros — parámetros fijos</div>
       </div>
     )
   }
@@ -157,8 +157,8 @@ export default function SensitivityHeatmap({ folds }: SensitivityHeatmapProps) {
   if (paramKeys.size === 0) {
     return (
       <div className="bg-panel" style={styles.card}>
-        <div style={styles.title}>Sensitivity Heatmap</div>
-        <div style={styles.empty}>no chosen params available across folds</div>
+        <div style={styles.title}>Mapa de sensibilidad</div>
+        <div style={styles.empty}>no hay parámetros elegidos disponibles en los folds</div>
       </div>
     )
   }
@@ -180,7 +180,7 @@ export default function SensitivityHeatmap({ folds }: SensitivityHeatmapProps) {
 
   return (
     <div className="bg-panel" style={styles.card}>
-      <div style={styles.title}>Sensitivity Heatmap</div>
+      <div style={styles.title}>Mapa de sensibilidad</div>
       {rows.map((row) => (
         <div key={row.key} style={styles.row}>
           <span style={styles.paramLabel}>{row.key}</span>

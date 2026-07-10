@@ -170,7 +170,7 @@ def test_golden_fixture_known_values(tmp_path):
     known_std = statistics.stdev(known_returns)
     known_sharpe = (known_mean / known_std) * math.sqrt(365)
 
-    assert data["schema_version"] == "familia_a/4"
+    assert data["schema_version"] == "familia_a/6"
     assert data["seed"] == 123
     assert data["run"]["strategy"] == "robustness_fixture_min"
     assert data["run"]["n_trades"] == 6
@@ -188,12 +188,53 @@ def test_golden_fixture_known_values(tmp_path):
         assert key in data
 
 
-def test_cli_missing_n_trials_is_argparse_error():
-    """`--n-trials` es required=True en argparse — su ausencia debe dar un
-    error de uso de argparse (exit code 2), no una excepcion Python."""
+def test_cli_analyses_subset_without_n_trials_writes_partial_report(tmp_path):
+    """--analyses sin 'dsr' no exige --n-trials; el JSON escrito tiene solo los
+    bloques seleccionados no-nulos y el resto en null, con analyses_run correcto."""
+    output_path = tmp_path / "subset.json"
+    result = _run_cli(
+        "--input", FIXTURE_DIR,
+        "--analyses", "bootstrap,montecarlo",
+        "--seed", "42",
+        "--n-resamples", "100",
+        "--n-permutations", "100",
+        "--output", str(output_path),
+    )
+    assert result.returncode == 0, result.stderr
+    with open(output_path, "r", encoding="utf-8") as fh:
+        data = json.load(fh)
+    assert data["analyses_run"] == ["bootstrap", "montecarlo"]
+    assert data["bootstrap"] is not None
+    assert data["montecarlo"] is not None
+    assert data["overfit_stats"] is None
+    assert data["whatif"] is None
+
+
+def test_cli_unknown_analysis_is_clean_error(tmp_path):
+    """Un nombre de analisis desconocido debe dar un error de dominio claro
+    (exit 1), no un traceback crudo ni un argparse error 2."""
+    output_path = tmp_path / "run.json"
+    result = _run_cli(
+        "--input", FIXTURE_DIR,
+        "--analyses", "bootstrap,bogus",
+        "--n-trials", "10",
+        "--output", str(output_path),
+    )
+    assert result.returncode == 1
+    assert not output_path.exists()
+    assert "ERROR:" in result.stderr
+    assert "Traceback" not in result.stderr
+
+
+def test_cli_missing_n_trials_when_dsr_selected_is_clean_error():
+    """`--n-trials` es CONDICIONALMENTE requerido: la seleccion default incluye
+    DSR, asi que omitirlo debe dar un error de dominio claro con exit code 1
+    (ya no un argparse error 2 — el flag dejo de ser required=True), no una
+    excepcion Python cruda."""
     result = _run_cli("--input", FIXTURE_DIR)
-    assert result.returncode == 2
-    assert "--n-trials" in result.stderr or "required" in result.stderr.lower()
+    assert result.returncode == 1
+    assert "--n-trials" in result.stderr
+    assert "Traceback" not in result.stderr
 
 
 def test_cli_missing_input_dir_returns_nonzero_with_clean_error(tmp_path):

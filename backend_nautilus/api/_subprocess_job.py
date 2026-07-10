@@ -38,6 +38,7 @@ import subprocess
 import sys
 import time
 import uuid
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
 
@@ -46,6 +47,16 @@ from fastapi import HTTPException
 logger = logging.getLogger(__name__)
 
 PROJECT_ROOT = Path(__file__).parent.parent.parent  # RTB-Flow-v1.0/
+
+# Estados terminales del ciclo de vida de un job. `cancelled` es un estado
+# terminal NUEVO (distinto de `done`/`error`): lo produce una cancelacion
+# explicita del operador via `JobManager.cancel`.
+TERMINAL_STATUSES = ("done", "error", "cancelled")
+
+
+def _utc_iso() -> str:
+    """Timestamp UTC ISO-8601 (con microsegundos) para created_at/ended_at."""
+    return datetime.now(timezone.utc).isoformat()
 
 # Nautilus venv Python — mirrors backtest_routes.py's / robustness_routes.py's
 # resolution order exactly.
@@ -70,18 +81,28 @@ def resolve_nautilus_python() -> str:
 
 
 class Job:
-    """Lifecycle: running -> done | error. One instance per launched subprocess."""
+    """Lifecycle: running -> done | error | cancelled. One instance per launched
+    subprocess. `metadata` lleva los campos user-facing (strategy/from/to, ...)
+    que el router quiera exponer en `GET /jobs` para el reattach/historial."""
 
-    def __init__(self, job_id: str):
+    def __init__(self, job_id: str, metadata: Optional[dict] = None):
         self.job_id = job_id
         self.status = "running"
         self.returncode: Optional[int] = None
         self.error: Optional[str] = None
         self.started_at: float = 0.0
         self.finished_at: float = 0.0
+        # ISO-8601 UTC — created_at al construir, ended_at al llegar a terminal.
+        self.created_at: str = _utc_iso()
+        self.ended_at: Optional[str] = None
         self.output_path: Optional[Path] = None
         self.log_path: Optional[Path] = None
         self.proc: Optional[subprocess.Popen] = None
+        # Set por `cancel()` ANTES de terminar el proceso, para que el watcher
+        # marque el estado final como `cancelled` en vez de `error` (el rc de
+        # un proceso terminado seria no-cero).
+        self.cancelled: bool = False
+        self.metadata: dict = dict(metadata or {})
 
     def to_status_dict(self) -> dict:
         out: dict = {"job_id": self.job_id, "status": self.status}
@@ -89,6 +110,21 @@ class Job:
             out["returncode"] = self.returncode
         if self.error is not None:
             out["error"] = self.error
+        return out
+
+    def to_list_dict(self) -> dict:
+        """Vista para `GET /jobs`: estado + timestamps + metadata conocida."""
+        out: dict = {
+            "job_id": self.job_id,
+            "status": self.status,
+            "created_at": self.created_at,
+            "ended_at": self.ended_at,
+        }
+        if self.returncode is not None:
+            out["returncode"] = self.returncode
+        if self.error is not None:
+            out["error"] = self.error
+        out.update(self.metadata)
         return out
 
 
@@ -123,7 +159,7 @@ class JobManager:
     def prune_jobs(self) -> None:
         if len(self.jobs) <= self.jobs_max_keep:
             return
-        terminal = [j for j in self.jobs.values() if j.status in ("done", "error")]
+        terminal = [j for j in self.jobs.values() if j.status in TERMINAL_STATUSES]
         terminal.sort(key=lambda j: j.started_at)
         excess = len(self.jobs) - self.jobs_max_keep
         for j in terminal[:excess]:
@@ -156,6 +192,7 @@ class JobManager:
         cmd_args: list[str],
         output_filename_prefix: str,
         log_label: str,
+        metadata: Optional[dict] = None,
     ) -> Job:
         """Launch `cli_script` as a subprocess with `cmd_args` plus a per-job
         `--output <scratch>/<output_filename_prefix>_<job_id>.json` and
@@ -188,7 +225,7 @@ class JobManager:
             )
 
         job_id = self.new_job_id()
-        job = Job(job_id)
+        job = Job(job_id, metadata=metadata)
         self.jobs[job_id] = job
         self.prune_jobs()
 
@@ -249,7 +286,12 @@ class JobManager:
                 rc = await asyncio.to_thread(proc.wait)
                 job.finished_at = time.time()
                 job.returncode = rc
-                if rc == 0:
+                # Una cancelacion explicita gana sobre el rc: un proceso
+                # terminado por `cancel()` sale no-cero, pero ese no-cero NO es
+                # un `error` legitimo — es el estado terminal `cancelled`.
+                if job.cancelled:
+                    job.status = "cancelled"
+                elif rc == 0:
                     job.status = "done"
                 else:
                     job.status = "error"
@@ -264,10 +306,13 @@ class JobManager:
                     else:
                         job.error = f"Subprocess exited with code {rc}"
             except Exception as exc:
-                job.status = "error"
-                job.error = str(exc)
+                job.status = "cancelled" if job.cancelled else "error"
+                if not job.cancelled:
+                    job.error = str(exc)
                 job.finished_at = time.time()
             finally:
+                if job.ended_at is None:
+                    job.ended_at = _utc_iso()
                 try:
                     fh.close()
                 except Exception:
@@ -300,3 +345,57 @@ class JobManager:
                 return json.load(fh)
         except Exception as exc:
             raise HTTPException(status_code=500, detail=f"Failed to load result: {exc}")
+
+    def cancel(self, job_id: str) -> dict:
+        """Cancela un job en curso: termina el subprocess y lo marca `cancelled`.
+
+        - Job inexistente -> 404.
+        - Job ya terminal (done/error/cancelled) -> idempotente: devuelve su
+          estado sin error (cancelar dos veces no rompe).
+        - Job `running` -> marca `cancelled` ANTES de `terminate()` (asi el
+          watcher no lo confunde con `error`), termina el proceso, limpia el
+          artefacto de salida parcial y devuelve el estado.
+        """
+        job = self.jobs.get(job_id)
+        if job is None:
+            raise HTTPException(status_code=404, detail=f"Job '{job_id}' not found")
+        if job.status in TERMINAL_STATUSES:
+            return job.to_status_dict()
+
+        # Marcar ANTES de terminar: el watcher lee este flag al desbloquearse
+        # `proc.wait()` y conserva `cancelled` en vez de derivar `error` del rc.
+        job.cancelled = True
+        proc = job.proc
+        if proc is not None:
+            # Windows: `terminate()` == TerminateProcess (inmediato). Desbloquea
+            # el `proc.wait()` del watcher, que corre su done-callback y se
+            # descarta de `_background_tasks` (no queda colgado ni huerfano).
+            try:
+                proc.terminate()
+            except Exception:
+                pass
+        job.status = "cancelled"
+        job.finished_at = time.time()
+        if job.ended_at is None:
+            job.ended_at = _utc_iso()
+
+        # Limpieza best-effort del JSON de salida parcial (el CLI lo escribe al
+        # final, asi que en una cancelacion mid-run normalmente ni existe). El
+        # log se conserva para debug; el pruning lo borra al evictar el job.
+        if job.output_path is not None:
+            try:
+                Path(job.output_path).unlink(missing_ok=True)
+            except OSError:
+                pass
+
+        logger.info("%s job %s cancelled by operator", self.job_id_prefix, job_id)
+        return job.to_status_dict()
+
+    def list_jobs(self) -> list[dict]:
+        """Lista los jobs conocidos EN MEMORIA del store, mas reciente primero.
+
+        Refleja honestamente solo lo que el store sabe (un reinicio del backend
+        pierde estos jobs — NO hay persistencia). Ordenado por `created_at`
+        descendente."""
+        jobs = sorted(self.jobs.values(), key=lambda j: j.created_at, reverse=True)
+        return [j.to_list_dict() for j in jobs]

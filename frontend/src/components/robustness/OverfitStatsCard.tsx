@@ -2,9 +2,22 @@
  * OverfitStatsCard — renders `overfit_stats` (DSR / PBO / PSR + sharpe/skew/
  * kurtosis/n_trials) with a short plain-language interpretation per metric.
  * Null-safe: never renders the literal string "null"/"undefined".
+ *
+ * Granular-selection aware (this reform): when the run did NOT select `dsr`
+ * and/or `pbo` (see `analysesRun` / `pbo_status: 'not_selected'`), the card
+ * shows an explicit neutral "not selected" — distinct from "insufficient
+ * data" (selected but degenerate) and never mistaken for a failure.
  */
 import { formatNumber } from '../../utils/formatNumber'
 import { DSR_MIN, PBO_MAX } from '../../utils/robustnessVerdict'
+import {
+  BORDER,
+  TEXT_MUTED,
+  TEXT_SECONDARY,
+  TEXT_PRIMARY,
+  NEUTRAL,
+  MONO,
+} from './robustnessTheme'
 
 interface OverfitStats {
   n_trials?: number | null
@@ -19,22 +32,26 @@ interface OverfitStats {
   // already on disk (pre G11) can still carry it, and narrowing this type
   // without a corresponding runtime fallback would silently mis-render
   // those older artifacts.
-  pbo_status?: 'computed' | 'computed_single_config_proxy' | 'insufficient_data'
+  // 'not_selected' (this reform): PBO was not part of the requested analyses.
+  pbo_status?: 'computed' | 'computed_single_config_proxy' | 'insufficient_data' | 'not_selected'
   pbo_n_splits?: number | null
 }
 
 interface OverfitStatsCardProps {
   overfitStats: OverfitStats
+  /** Which analyses actually ran (from RobustnessReport.analyses_run). When
+   * present, a metric whose analysis is absent renders "not selected". */
+  analysesRun?: string[] | null
 }
 
 const styles = {
   card: {
-    border: '1px solid #1f2937',
+    border: `1px solid ${BORDER}`,
     borderRadius: 8,
     padding: 12,
   },
   title: {
-    color: '#9ca3af',
+    color: TEXT_SECONDARY,
     fontSize: 11,
     fontWeight: 'bold' as const,
     letterSpacing: '0.04em',
@@ -48,9 +65,11 @@ const styles = {
     marginBottom: 6,
     fontSize: 11,
   },
-  label: { color: '#6b7280' },
-  value: { color: '#e5e7eb', fontWeight: 'bold' as const },
-  interpretation: { color: '#9ca3af', fontSize: 10, marginTop: -2, marginBottom: 6 },
+  label: { color: TEXT_MUTED },
+  value: { color: TEXT_PRIMARY, fontWeight: 'bold' as const, fontFamily: MONO },
+  notSelected: { color: NEUTRAL, fontWeight: 'bold' as const, fontStyle: 'italic' as const },
+  interpretation: { color: TEXT_SECONDARY, fontSize: 10, marginTop: -2, marginBottom: 6 },
+  thresholds: { color: TEXT_MUTED, fontSize: 9, marginTop: -2, marginBottom: 8 },
 }
 
 function dsrInterpretation(dsr?: number | null): string {
@@ -65,29 +84,36 @@ function dsrInterpretation(dsr?: number | null): string {
   // single-cause message ("n_trades < 3") would misattribute the OTHER
   // guard's cause. Use a cause-agnostic message covering both possible
   // triggers instead of guessing which one fired.
-  if (dsr == null || Number.isNaN(dsr)) return 'not computable (n_trades < 3 or n_trials < 2)'
-  if (dsr > DSR_MIN) return 'likely genuine'
-  return 'weak after deflation'
+  if (dsr == null || Number.isNaN(dsr)) return 'no calculable (n_trades < 3 o n_trials < 2)'
+  if (dsr > DSR_MIN) return 'probablemente real'
+  return 'débil tras la deflación'
 }
 
 function pboInterpretation(pbo: number | null | undefined, pboStatus?: string): string {
-  if (pboStatus === 'insufficient_data') return 'not enough splits'
-  if (pbo == null || Number.isNaN(pbo)) return 'not enough splits'
-  if (pbo < PBO_MAX) return 'low overfit probability'
-  return 'high overfit probability'
+  if (pboStatus === 'insufficient_data') return 'splits insuficientes'
+  if (pbo == null || Number.isNaN(pbo)) return 'splits insuficientes'
+  if (pbo < PBO_MAX) return 'probabilidad de sobreajuste baja'
+  return 'probabilidad de sobreajuste alta'
 }
 
-export default function OverfitStatsCard({ overfitStats }: OverfitStatsCardProps) {
+export default function OverfitStatsCard({ overfitStats, analysesRun }: OverfitStatsCardProps) {
   const {
     n_trials, sharpe, skew, kurtosis,
     dsr, psr_benchmark, pbo, pbo_status, pbo_n_splits,
   } = overfitStats || {}
 
-  const showPboValue = pbo_status !== 'insufficient_data' && pbo != null && !Number.isNaN(pbo)
+  // A metric counts as "not selected" only when we have an explicit
+  // analyses_run list that omits it (or the backend flagged pbo_status).
+  const dsrSelected = analysesRun == null || analysesRun.includes('dsr')
+  const pboSelected =
+    pbo_status !== 'not_selected' && (analysesRun == null || analysesRun.includes('pbo'))
+
+  const showPboValue =
+    pboSelected && pbo_status !== 'insufficient_data' && pbo != null && !Number.isNaN(pbo)
 
   return (
     <div className="bg-panel" style={styles.card}>
-      <div style={styles.title}>Overfit Stats</div>
+      <div style={styles.title}>Estadísticos de sobreajuste</div>
 
       <div style={styles.row}>
         <span style={styles.label}>N trials</span>
@@ -98,21 +124,32 @@ export default function OverfitStatsCard({ overfitStats }: OverfitStatsCardProps
         <span style={styles.value}>{formatNumber(sharpe)}</span>
       </div>
       <div style={styles.row}>
-        <span style={styles.label}>Skew</span>
+        <span style={styles.label}>Asimetría</span>
         <span style={styles.value}>{formatNumber(skew)}</span>
       </div>
       <div style={styles.row}>
-        <span style={styles.label}>Kurtosis</span>
+        <span style={styles.label}>Curtosis</span>
         <span style={styles.value}>{formatNumber(kurtosis)}</span>
       </div>
 
       <div style={styles.row}>
         <span style={styles.label}>DSR</span>
-        <span style={styles.value}>
-          {dsr == null || Number.isNaN(dsr) ? 'not computable' : formatNumber(dsr)}
-        </span>
+        {dsrSelected ? (
+          <span style={styles.value}>
+            {dsr == null || Number.isNaN(dsr) ? 'no calculable' : formatNumber(dsr)}
+          </span>
+        ) : (
+          <span style={styles.notSelected}>no seleccionado</span>
+        )}
       </div>
-      <div style={styles.interpretation}>{dsrInterpretation(dsr)}</div>
+      {dsrSelected ? (
+        <>
+          <div style={styles.interpretation}>{dsrInterpretation(dsr)}</div>
+          <div style={styles.thresholds}>Robusto cuando DSR &gt; {formatNumber(DSR_MIN, 1)} (tras la deflación).</div>
+        </>
+      ) : (
+        <div style={styles.interpretation}>DSR no formó parte de los análisis solicitados.</div>
+      )}
 
       <div style={styles.row}>
         <span style={styles.label}>PSR benchmark</span>
@@ -121,16 +158,27 @@ export default function OverfitStatsCard({ overfitStats }: OverfitStatsCardProps
 
       <div style={styles.row}>
         <span style={styles.label}>PBO</span>
-        <span style={styles.value}>
-          {pbo_status === 'insufficient_data'
-            ? 'insufficient data'
-            : showPboValue
-              ? formatNumber(pbo)
-              : 'insufficient data'}
-        </span>
+        {!pboSelected ? (
+          <span style={styles.notSelected}>no seleccionado</span>
+        ) : (
+          <span style={styles.value}>
+            {pbo_status === 'insufficient_data'
+              ? 'datos insuficientes'
+              : showPboValue
+                ? formatNumber(pbo)
+                : 'datos insuficientes'}
+          </span>
+        )}
       </div>
-      <div style={styles.interpretation}>{pboInterpretation(pbo, pbo_status)}</div>
-      {(pbo_status === 'computed_single_config_proxy' || pbo_status === 'computed') && (
+      {!pboSelected ? (
+        <div style={styles.interpretation}>PBO no formó parte de los análisis solicitados.</div>
+      ) : (
+        <>
+          <div style={styles.interpretation}>{pboInterpretation(pbo, pbo_status)}</div>
+          <div style={styles.thresholds}>Sobreajuste bajo cuando PBO &lt; {formatNumber(PBO_MAX, 1)}.</div>
+        </>
+      )}
+      {pboSelected && (pbo_status === 'computed_single_config_proxy' || pbo_status === 'computed') && (
         // G11 (judgment-day round 1): this PBO is a single-config
         // auto-consistency proxy, NOT a full multi-config CSCV — must not
         // be mistaken for one.
@@ -140,7 +188,7 @@ export default function OverfitStatsCard({ overfitStats }: OverfitStatsCardProps
         // single-config-proxy semantics under the old status name. Treat it
         // identically to `computed_single_config_proxy` so legacy artifacts
         // don't silently lose the disclaimer.
-        <div style={styles.interpretation}>single-config proxy, not a full multi-config PBO</div>
+        <div style={styles.interpretation}>proxy de configuración única, no un PBO multi-config completo</div>
       )}
 
       <div style={styles.row}>

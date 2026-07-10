@@ -12,6 +12,7 @@
  */
 import { formatNumber, formatPct, formatFractionPct } from '../../utils/formatNumber'
 import { VERDICT_COLORS } from '../../utils/robustnessVerdict'
+import { POSITIVE, NEGATIVE, TEXT_MUTED, ROW_ALT, MONO } from './robustnessTheme'
 
 interface SegmentMetrics {
   total_pnl_pct?: number | null
@@ -108,9 +109,14 @@ const styles = {
     padding: '4px 6px',
     borderBottom: '1px solid #1f2937',
     whiteSpace: 'nowrap' as const,
+    fontFamily: MONO,
   },
-  passText: { color: '#4ade80', fontWeight: 'bold' as const },
-  failText: { color: '#f87171', fontWeight: 'bold' as const },
+  rowAlt: { background: ROW_ALT },
+  // Decision text uses the pure semantic colors (§2), not the lighter
+  // #4ade80/#f87171 background variants.
+  passText: { color: POSITIVE, fontWeight: 'bold' as const },
+  failText: { color: NEGATIVE, fontWeight: 'bold' as const },
+  legend: { color: TEXT_MUTED, fontSize: 9, marginTop: 8, lineHeight: 1.5 },
   empty: { color: '#6b7280', fontSize: 11, padding: 8 },
 }
 
@@ -122,15 +128,15 @@ function gateBadgeColors(gate?: string | null) {
 function interpretationFor(gate?: string | null): string {
   switch (gate) {
     case 'ROBUST':
-      return 'Retention held up (>=80%) across all fee/slippage stress scenarios — advisory only, does not gate promotion.'
+      return 'La retención se mantuvo (>=80%) en todos los escenarios de estrés de fees/slippage — solo informativo, no condiciona la promoción.'
     case 'CAUTION':
-      return 'Some scenarios show degraded retention — review before promoting, does not gate promotion.'
+      return 'Algunos escenarios muestran retención degradada — revisar antes de promover, no condiciona la promoción.'
     case 'REJECT':
-      return 'A sign flip or retention below 50% occurred in at least one scenario — advisory flag, does not gate promotion.'
+      return 'Hubo un cambio de signo o retención por debajo del 50% en al menos un escenario — señal informativa, no condiciona la promoción.'
     case 'INCONCLUSIVE':
-      return 'Not enough data to judge (non-positive baseline PnL, zero trades, or no scenarios run).'
+      return 'Datos insuficientes para juzgar (PnL base no positivo, cero trades, o ningún escenario ejecutado).'
     default:
-      return 'Unknown gate value.'
+      return 'Valor de gate desconocido.'
   }
 }
 
@@ -138,8 +144,8 @@ export default function ScenarioStressTable({ report }: ScenarioStressTableProps
   if (!report) {
     return (
       <div className="bg-panel" style={styles.card}>
-        <div style={styles.title}>Scenario Stress Test</div>
-        <div style={styles.empty}>No scenario report available</div>
+        <div style={styles.title}>Test de estrés por escenarios</div>
+        <div style={styles.empty}>No hay reporte de escenarios disponible</div>
       </div>
     )
   }
@@ -150,63 +156,76 @@ export default function ScenarioStressTable({ report }: ScenarioStressTableProps
 
   return (
     <div className="bg-panel" style={styles.card}>
-      <div style={styles.title}>Scenario Stress Test</div>
+      <div style={styles.title}>Test de estrés por escenarios</div>
 
       <div style={styles.header}>
         <span style={styles.badge(colors.bg, colors.fg)}>{promotion_gate || 'INCONCLUSIVE'}</span>
         <span style={styles.summary}>
-          <span style={styles.summaryLabel}>Passed: </span>
+          <span style={styles.summaryLabel}>Superados: </span>
           <span style={styles.summaryValue}>{passed_count == null ? '—' : formatNumber(passed_count, 0)}</span>
         </span>
         <span style={styles.summary}>
-          <span style={styles.summaryLabel}>Failed: </span>
+          <span style={styles.summaryLabel}>Fallidos: </span>
           <span style={styles.summaryValue}>{failed_count == null ? '—' : formatNumber(failed_count, 0)}</span>
         </span>
       </div>
 
       <div style={styles.interpretation}>{interpretationFor(promotion_gate)}</div>
       <div style={styles.disclaimer}>
-        Advisory only — this badge does not block or enable paper/testnet/real promotion.
+        Solo informativo — este badge no bloquea ni habilita la promoción a paper/testnet/real.
       </div>
 
       {scenarioList.length === 0 ? (
-        <div style={styles.empty}>No scenarios in this report</div>
+        <div style={styles.empty}>No hay escenarios en este reporte</div>
       ) : (
         <div style={styles.tableWrap}>
           <table style={styles.table}>
             <thead>
               <tr>
-                <th style={styles.th}>Scenario</th>
+                <th style={styles.th}>Escenario</th>
                 <th style={styles.th}>Fees x</th>
                 <th style={styles.th}>Slippage x</th>
-                <th style={styles.th}>Retention%</th>
-                <th style={styles.th}>Degradation%</th>
-                <th style={styles.th}>Sign flip</th>
-                <th style={styles.th}>Passed</th>
+                <th style={styles.th}>Retención%</th>
+                <th style={styles.th}>Degradación%</th>
+                <th style={styles.th}>Cambio de signo</th>
+                <th style={styles.th}>Superado</th>
               </tr>
             </thead>
             <tbody>
-              {scenarioList.map((s) => (
-                <tr key={s.name}>
+              {scenarioList.map((s, i) => (
+                <tr key={s.name} style={i % 2 === 1 ? styles.rowAlt : undefined}>
                   <td style={styles.td}>{s.name}</td>
                   <td style={styles.td}>{formatNumber(s.fees_multiplier, 1)}</td>
                   <td style={styles.td}>{formatNumber(s.slippage_multiplier, 1)}</td>
                   <td style={styles.td}>{formatFractionPct(s.retention_pct)}</td>
                   <td style={styles.td}>{formatFractionPct(s.degradation_pct)}</td>
-                  <td style={styles.td}>{s.sign_flipped ? 'yes' : s.sign_flipped == null ? '—' : 'no'}</td>
+                  <td style={styles.td}>{s.sign_flipped ? 'sí' : s.sign_flipped == null ? '—' : 'no'}</td>
                   <td style={styles.td}>
                     {s.passed == null ? (
                       '—'
                     ) : s.passed ? (
-                      <span style={styles.passText}>PASS</span>
+                      <span style={styles.passText}>PASA</span>
                     ) : (
-                      <span style={styles.failText}>FAIL</span>
+                      <span style={styles.failText}>FALLA</span>
                     )}
                   </td>
                 </tr>
               ))}
             </tbody>
           </table>
+        </div>
+      )}
+
+      {scenarioList.length > 0 && (
+        <div style={styles.legend}>
+          <div>
+            <strong>Retención%</strong>: PnL bajo estrés como fracción del PnL base. ≥ 80% = robusto al
+            shock de fees/slippage; 50–80% = frágil; &lt; 50% o un cambio de signo = falla el escenario.
+          </div>
+          <div>
+            <strong>Degradación%</strong>: el complemento (cuánto PnL borró el estrés). Un cambio de signo
+            (ganancia → pérdida) es el fallo más duro — el edge no sobrevivió a costos realistas.
+          </div>
         </div>
       )}
     </div>

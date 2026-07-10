@@ -51,7 +51,7 @@ export default function VerdictBadge({ dsr, pbo }: VerdictBadgeProps) {
         <span style={styles.disclaimer}>datos insuficientes (n_trials/n_trades bajo) — no es un REJECT</span>
       )}
       <span style={styles.disclaimer}>
-        client-side estimate, not a backend promotion gate
+        estimación local, no un gate de promoción del backend
       </span>
     </div>
   )
