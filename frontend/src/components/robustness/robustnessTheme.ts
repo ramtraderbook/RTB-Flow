@@ -43,15 +43,15 @@ export interface StatusChrome {
 export function statusChrome(status?: string | null): StatusChrome {
   switch (status) {
     case 'running':
-      return { color: WARNING, label: 'RUNNING' }
+      return { color: WARNING, label: 'EN CURSO' }
     case 'done':
-      return { color: POSITIVE, label: 'DONE' }
+      return { color: POSITIVE, label: 'COMPLETADO' }
     case 'error':
       return { color: NEGATIVE, label: 'ERROR' }
     case 'cancelled':
-      return { color: NEUTRAL, label: 'CANCELLED' }
+      return { color: NEUTRAL, label: 'CANCELADO' }
     case 'not_found':
-      return { color: NEUTRAL, label: 'NOT FOUND' }
+      return { color: NEUTRAL, label: 'NO ENCONTRADO' }
     default:
       return { color: NEUTRAL, label: String(status || 'UNKNOWN').toUpperCase() }
   }

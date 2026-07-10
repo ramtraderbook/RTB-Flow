@@ -98,7 +98,7 @@ describe('RobustnessPage (smoke)', () => {
 
     render(<RobustnessPage />)
 
-    expect(screen.getByText('Robustness Analysis')).toBeInTheDocument()
+    expect(screen.getByText('Análisis de robustez')).toBeInTheDocument()
 
     // A6 (judgment-day, RobustnessPanel): all three tabs are always mounted
     // (hidden via CSS, never unmounted) so a launched job survives a tab
@@ -107,8 +107,8 @@ describe('RobustnessPage (smoke)', () => {
     const familiaA = within(screen.getByTestId('tab-panel-familiaA'))
 
     await user.type(familiaA.getByPlaceholderText(/results\/momentum_long/), 'results/momentum_long')
-    await user.type(familiaA.getByPlaceholderText('required'), '50')
-    await user.click(familiaA.getByText('Run'))
+    await user.type(familiaA.getByPlaceholderText('obligatorio'), '50')
+    await user.click(familiaA.getByText('Ejecutar'))
 
     await waitFor(() => expect(intervalCallback).not.toBeNull())
 
@@ -117,7 +117,7 @@ describe('RobustnessPage (smoke)', () => {
     })
 
     expect(await familiaA.findByText('ROBUST')).toBeInTheDocument()
-    expect(familiaA.getByText(/What-If Summary/)).toBeInTheDocument()
-    expect(familiaA.getByText(/client-side/i)).toBeInTheDocument()
+    expect(familiaA.getByText(/Resumen What-If/)).toBeInTheDocument()
+    expect(familiaA.getByText(/estimación local/i)).toBeInTheDocument()
   })
 })

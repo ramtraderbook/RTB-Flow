@@ -49,27 +49,27 @@ interface Validated<T> {
 
 function validateInt(raw: string, label: string, min: number): Validated<number> {
   const s = raw.trim()
-  if (!/^-?\d+$/.test(s)) return { ok: false, error: `${label} must be an integer` }
+  if (!/^-?\d+$/.test(s)) return { ok: false, error: `${label} debe ser un número entero` }
   const v = parseInt(s, 10)
-  if (v < min) return { ok: false, error: `${label} must be >= ${min}` }
+  if (v < min) return { ok: false, error: `${label} debe ser >= ${min}` }
   return { ok: true, value: v }
 }
 
 function validateFloat(raw: string, label: string, min: number): Validated<number> {
   const s = raw.trim()
-  if (!/^-?\d*\.?\d+$/.test(s)) return { ok: false, error: `${label} must be a number` }
+  if (!/^-?\d*\.?\d+$/.test(s)) return { ok: false, error: `${label} debe ser un número` }
   const v = parseFloat(s)
-  if (Number.isNaN(v)) return { ok: false, error: `${label} must be a number` }
-  if (v < min) return { ok: false, error: `${label} must be >= ${min}` }
+  if (Number.isNaN(v)) return { ok: false, error: `${label} debe ser un número` }
+  if (v < min) return { ok: false, error: `${label} debe ser >= ${min}` }
   return { ok: true, value: v }
 }
 
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/
 
 function validateDateRange(from: string, to: string): string | null {
-  if (!DATE_RE.test(from)) return 'from must be a date (YYYY-MM-DD)'
-  if (!DATE_RE.test(to)) return 'to must be a date (YYYY-MM-DD)'
-  if (from > to) return 'from must be on or before to'
+  if (!DATE_RE.test(from)) return 'from debe ser una fecha (YYYY-MM-DD)'
+  if (!DATE_RE.test(to)) return 'to debe ser una fecha (YYYY-MM-DD)'
+  if (from > to) return 'from debe ser anterior o igual a to'
   return null
 }
 
@@ -183,7 +183,7 @@ function Onboarding({ title, children, meta }: { title: string; children: ReactN
 function NotSelectedCard({ label }: { label: string }) {
   return (
     <div className="bg-panel" style={styles.notSelectedCard}>
-      {label} — not selected in this run.
+      {label} — no seleccionado en esta ejecución.
     </div>
   )
 }
@@ -219,11 +219,11 @@ function FamiliaATab() {
 
   const handleLaunch = async () => {
     setFormError(null)
-    if (!sourceDir.trim()) return setFormError('source_dir is required')
+    if (!sourceDir.trim()) return setFormError('source_dir es obligatorio')
 
     const selected = ALL_A_ANALYSES.filter((a) => analyses[a])
     if (selected.length === 0) {
-      return setFormError('Select at least one analysis to run.')
+      return setFormError('Seleccione al menos un análisis para ejecutar.')
     }
 
     const body: Record<string, unknown> = { source_dir: sourceDir.trim() }
@@ -233,13 +233,13 @@ function FamiliaATab() {
     // so we block client-side before the API's own 422.
     if (dsrOn) {
       if (nTrials.trim() === '') {
-        return setFormError('n_trials is required when DSR is selected (it deflates the Sharpe by the number of trials/configs tried).')
+        return setFormError('n_trials es obligatorio cuando se selecciona DSR (desinfla el Sharpe según la cantidad de trials/configs probados).')
       }
       const v = validateInt(nTrials, 'n_trials', 2)
       if (!v.ok) {
         return setFormError(
-          v.error === 'n_trials must be >= 2'
-            ? 'n_trials must be >= 2 (DSR is degenerate/undefined below 2)'
+          v.error === 'n_trials debe ser >= 2'
+            ? 'n_trials debe ser >= 2 (por debajo de 2 el DSR es degenerado/indefinido)'
             : v.error!,
         )
       }
@@ -282,19 +282,19 @@ function FamiliaATab() {
   return (
     <>
       <Onboarding
-        title="Familia A — Statistical robustness on an existing result"
-        meta="Needs: a finished backtest folder under results/. Runs in seconds (it re-analyzes saved trades, it does not re-run the backtest)."
+        title="Familia A — Robustez estadística sobre un resultado existente"
+        meta="Necesita: una carpeta de backtest terminado bajo results/. Corre en segundos (reanaliza los trades guardados, no vuelve a correr el backtest)."
       >
-        Point it at a saved backtest and it stress-tests the numbers: is the edge real or luck? It
-        bootstraps confidence intervals, permutes trade order (Monte Carlo), deflates the Sharpe for
-        the number of configs you tried (DSR), estimates overfit probability (PBO), and runs what-if
-        removals of your best/worst trades. Pick a subset below or run all five.
+        Apúntelo a un backtest guardado y pone a prueba los números: ¿el edge es real o suerte? Calcula
+        intervalos de confianza por bootstrap, permuta el orden de los trades (Monte Carlo), desinfla el
+        Sharpe según la cantidad de configs probadas (DSR), estima la probabilidad de sobreajuste (PBO) y
+        corre escenarios what-if quitando sus mejores/peores trades. Elija un subconjunto o corra los cinco.
       </Onboarding>
 
       <div style={styles.formRow}>
         <LabeledInput
           id="fa-source-dir"
-          label="Source dir:"
+          label="Directorio origen:"
           width={280}
           type="text"
           value={sourceDir}
@@ -304,12 +304,12 @@ function FamiliaATab() {
         />
       </div>
       <div style={styles.hint}>
-        Path to a finished backtest folder, relative to the project's <code>results/</code> root
-        (paths outside it are rejected).
+        Ruta a una carpeta de backtest terminado, relativa a la raíz <code>results/</code> del proyecto
+        (se rechazan rutas fuera de ella).
       </div>
 
       <fieldset style={{ border: 'none', padding: 0, margin: 0 }}>
-        <legend style={styles.label}>Analyses:</legend>
+        <legend style={styles.label}>Análisis:</legend>
         <div style={styles.checkGroup}>
           {([
             ['bootstrap', 'Bootstrap CI'],
@@ -338,7 +338,7 @@ function FamiliaATab() {
           type="number"
           value={nTrials}
           onChange={(e) => setNTrials(e.target.value)}
-          placeholder={dsrOn ? 'required' : 'n/a (DSR off)'}
+          placeholder={dsrOn ? 'obligatorio' : 'n/d (DSR off)'}
           disabled={isRunning || !dsrOn}
         />
         <LabeledInput
@@ -353,15 +353,15 @@ function FamiliaATab() {
       </div>
       {dsrOn && (
         <div style={styles.hint}>
-          n_trials = how many strategies/configs you tried before this one. DSR uses it to deflate the
-          Sharpe; below 2 it is undefined.
+          n_trials = cuántas estrategias/configs probó antes de esta. El DSR lo usa para desinflar el
+          Sharpe; por debajo de 2 queda indefinido.
         </div>
       )}
 
       <div style={styles.formRow}>
         <LabeledInput
           id="fa-n-resamples"
-          label="N resamples:"
+          label="N remuestreos:"
           type="number"
           value={nResamples}
           onChange={(e) => setNResamples(e.target.value)}
@@ -370,7 +370,7 @@ function FamiliaATab() {
         />
         <LabeledInput
           id="fa-n-permutations"
-          label="N permutations:"
+          label="N permutaciones:"
           type="number"
           value={nPermutations}
           onChange={(e) => setNPermutations(e.target.value)}
@@ -386,7 +386,7 @@ function FamiliaATab() {
           type="number"
           value={capital}
           onChange={(e) => setCapital(e.target.value)}
-          placeholder="optional"
+          placeholder="opcional"
           disabled={isRunning}
         />
       </div>
@@ -395,7 +395,7 @@ function FamiliaATab() {
 
       <div style={styles.formRow}>
         <button style={styles.btn} onClick={handleLaunch} disabled={busy || isRunning}>
-          Run
+          Ejecutar
         </button>
       </div>
 
@@ -427,7 +427,7 @@ function FamiliaATab() {
               <OverfitStatsCard overfitStats={result.overfit_stats} analysesRun={analysesRun} />
             </>
           ) : (
-            <NotSelectedCard label="Overfit stats (DSR / PBO)" />
+            <NotSelectedCard label="Estadísticos de sobreajuste (DSR / PBO)" />
           )}
 
           {result.montecarlo ? (
@@ -438,25 +438,25 @@ function FamiliaATab() {
 
           {result.whatif ? (
             <div className="bg-panel" style={styles.whatifCard}>
-              <div style={styles.title}>What-If Summary</div>
+              <div style={styles.title}>Resumen What-If</div>
               <div style={styles.whatifRow}>
-                <span style={{ color: TEXT_MUTED }}>Baseline PnL net</span>
+                <span style={{ color: TEXT_MUTED }}>PnL neto base</span>
                 <span style={{ color: TEXT_PRIMARY }}>{formatPnl(result.whatif.baseline_pnl_net)}</span>
               </div>
               <div style={styles.whatifRow}>
-                <span style={{ color: TEXT_MUTED }}>Ex-worst trade</span>
+                <span style={{ color: TEXT_MUTED }}>Sin el peor trade</span>
                 <span style={{ color: TEXT_PRIMARY }}>{formatPnl(result.whatif.ex_worst_trade_pnl)}</span>
               </div>
               <div style={styles.whatifRow}>
-                <span style={{ color: TEXT_MUTED }}>Ex-best trade</span>
+                <span style={{ color: TEXT_MUTED }}>Sin el mejor trade</span>
                 <span style={{ color: TEXT_PRIMARY }}>{formatPnl(result.whatif.ex_best_trade_pnl)}</span>
               </div>
               <div style={styles.whatifRow}>
-                <span style={{ color: TEXT_MUTED }}>High fee (x{formatNumber(result.whatif.high_fee_multiplier, 1)})</span>
+                <span style={{ color: TEXT_MUTED }}>Fee alto (x{formatNumber(result.whatif.high_fee_multiplier, 1)})</span>
                 <span style={{ color: TEXT_PRIMARY }}>{formatPnl(result.whatif.high_fee_pnl)}</span>
               </div>
               <div style={styles.whatifRow}>
-                <span style={{ color: TEXT_MUTED }}>Missed signal</span>
+                <span style={{ color: TEXT_MUTED }}>Señal perdida</span>
                 <span style={{ color: TEXT_PRIMARY }}>{formatPnl(result.whatif.missed_signal_pnl)}</span>
               </div>
             </div>
@@ -500,9 +500,9 @@ function WfoTab() {
 
   const handleLaunch = async () => {
     setFormError(null)
-    if (!strategy.trim()) return setFormError('strategy is required')
-    if (!fromDate.trim()) return setFormError('from is required')
-    if (!toDate.trim()) return setFormError('to is required')
+    if (!strategy.trim()) return setFormError('strategy es obligatorio')
+    if (!fromDate.trim()) return setFormError('from es obligatorio')
+    if (!toDate.trim()) return setFormError('to es obligatorio')
     const dateErr = validateDateRange(fromDate.trim(), toDate.trim())
     if (dateErr) return setFormError(dateErr)
 
@@ -535,7 +535,7 @@ function WfoTab() {
     }
     if (capital.trim() !== '') {
       const v = validateFloat(capital, 'capital', 0)
-      if (!v.ok || v.value! <= 0) return setFormError('capital must be > 0')
+      if (!v.ok || v.value! <= 0) return setFormError('capital debe ser > 0')
       body.capital = v.value
     }
     if (slippagePct.trim() !== '') {
@@ -572,36 +572,36 @@ function WfoTab() {
   return (
     <>
       <Onboarding
-        title="WFO — Walk-forward out-of-sample validation"
-        meta="Needs: a strategy YAML + a date range with downloaded data. Runs a fresh Nautilus replay per fold — minutes to hours depending on range/folds."
+        title="WFO — Validación walk-forward fuera de muestra"
+        meta="Necesita: un YAML de estrategia + un rango de fechas con datos descargados. Corre un replay Nautilus fresco por fold — de minutos a horas según el rango/folds."
       >
-        Splits the range into rolling in-sample/out-of-sample folds (with purge + embargo gaps to kill
-        leakage) and measures how much the edge decays out-of-sample. Optionally tunes params per fold
-        with Optuna. This is the honest test of whether the strategy generalizes forward in time.
+        Divide el rango en folds rodantes de in-sample/out-of-sample (con huecos de purga + embargo para
+        eliminar fugas) y mide cuánto decae el edge fuera de muestra. Opcionalmente ajusta parámetros por
+        fold con Optuna. Es la prueba honesta de si la estrategia generaliza hacia adelante en el tiempo.
       </Onboarding>
 
       <div style={styles.formRow}>
-        <LabeledInput id="wfo-strategy" label="Strategy:" type="text" value={strategy}
+        <LabeledInput id="wfo-strategy" label="Estrategia:" type="text" value={strategy}
           onChange={(e) => setStrategy(e.target.value)} placeholder="momentum_long" disabled={isRunning} />
       </div>
       <div style={styles.formRow}>
-        <LabeledInput id="wfo-from" label="From:" type="text" value={fromDate}
+        <LabeledInput id="wfo-from" label="Desde:" type="text" value={fromDate}
           onChange={(e) => setFromDate(e.target.value)} placeholder="2026-01-01" disabled={isRunning} />
-        <LabeledInput id="wfo-to" label="To:" type="text" value={toDate}
+        <LabeledInput id="wfo-to" label="Hasta:" type="text" value={toDate}
           onChange={(e) => setToDate(e.target.value)} placeholder="2026-06-30" disabled={isRunning} />
       </div>
       <div style={styles.formRow}>
         <LabeledInput id="wfo-kfolds" label="K folds:" type="number" value={kFolds}
           onChange={(e) => setKFolds(e.target.value)} placeholder="3" disabled={isRunning} />
-        <LabeledInput id="wfo-isdays" label="IS days:" type="number" value={isDays}
+        <LabeledInput id="wfo-isdays" label="IS días:" type="number" value={isDays}
           onChange={(e) => setIsDays(e.target.value)} placeholder="10" disabled={isRunning} />
-        <LabeledInput id="wfo-oosdays" label="OOS days:" type="number" value={oosDays}
+        <LabeledInput id="wfo-oosdays" label="OOS días:" type="number" value={oosDays}
           onChange={(e) => setOosDays(e.target.value)} placeholder="5" disabled={isRunning} />
       </div>
       <div style={styles.formRow}>
-        <LabeledInput id="wfo-purge" label="Purge days:" type="number" value={purgeDays}
+        <LabeledInput id="wfo-purge" label="Purga días:" type="number" value={purgeDays}
           onChange={(e) => setPurgeDays(e.target.value)} placeholder="1" disabled={isRunning} />
-        <LabeledInput id="wfo-embargo" label="Embargo days:" type="number" value={embargoDays}
+        <LabeledInput id="wfo-embargo" label="Embargo días:" type="number" value={embargoDays}
           onChange={(e) => setEmbargoDays(e.target.value)} placeholder="1" disabled={isRunning} />
       </div>
       <div style={styles.formRow}>
@@ -623,15 +623,15 @@ function WfoTab() {
           onChange={(e) => setNTrials(e.target.value)} placeholder="30" disabled={isRunning} />
         <label style={{ ...styles.check }}>
           <input type="checkbox" checked={optimize} onChange={(e) => setOptimize(e.target.checked)} disabled={isRunning} />
-          Optimize (Optuna TPE)
+          Optimizar (Optuna TPE)
         </label>
       </div>
       {optimize && (
         <>
-          <div style={styles.hint}>Optimize settings apply only with Optuna enabled:</div>
+          <div style={styles.hint}>Los ajustes de optimización solo aplican con Optuna activado:</div>
           <div style={styles.formRow}>
             <div style={styles.field}>
-              <label htmlFor="wfo-fitness" style={styles.label}>Fitness metric:</label>
+              <label htmlFor="wfo-fitness" style={styles.label}>Métrica de fitness:</label>
               <select
                 id="wfo-fitness"
                 style={{ ...styles.input, width: 150 }}
@@ -654,7 +654,7 @@ function WfoTab() {
 
       <div style={styles.formRow}>
         <button style={styles.btn} onClick={handleLaunch} disabled={busy || isRunning}>
-          Run
+          Ejecutar
         </button>
       </div>
 
@@ -693,9 +693,9 @@ function ScenariosTab() {
 
   const handleLaunch = async () => {
     setFormError(null)
-    if (!strategy.trim()) return setFormError('strategy is required')
-    if (!fromDate.trim()) return setFormError('from is required')
-    if (!toDate.trim()) return setFormError('to is required')
+    if (!strategy.trim()) return setFormError('strategy es obligatorio')
+    if (!fromDate.trim()) return setFormError('from es obligatorio')
+    if (!toDate.trim()) return setFormError('to es obligatorio')
     const dateErr = validateDateRange(fromDate.trim(), toDate.trim())
     if (dateErr) return setFormError(dateErr)
 
@@ -706,7 +706,7 @@ function ScenariosTab() {
     }
     if (capital.trim() !== '') {
       const v = validateFloat(capital, 'capital', 0)
-      if (!v.ok || v.value! <= 0) return setFormError('capital must be > 0')
+      if (!v.ok || v.value! <= 0) return setFormError('capital debe ser > 0')
       body.capital = v.value
     }
     if (leverage.trim() !== '') {
@@ -726,12 +726,12 @@ function ScenariosTab() {
     }
     if (feeMultiplier.trim() !== '') {
       const v = validateFloat(feeMultiplier, 'fee_multiplier', 0)
-      if (!v.ok || v.value! <= 0) return setFormError('fee_multiplier must be > 0')
+      if (!v.ok || v.value! <= 0) return setFormError('fee_multiplier debe ser > 0')
       body.fee_multiplier = v.value
     }
     if (slippageMultiplier.trim() !== '') {
       const v = validateFloat(slippageMultiplier, 'slippage_multiplier', 0)
-      if (!v.ok || v.value! <= 0) return setFormError('slippage_multiplier must be > 0')
+      if (!v.ok || v.value! <= 0) return setFormError('slippage_multiplier debe ser > 0')
       body.slippage_multiplier = v.value
     }
 
@@ -743,22 +743,22 @@ function ScenariosTab() {
   return (
     <>
       <Onboarding
-        title="Scenarios — Fee / slippage stress test"
-        meta="Needs: a strategy YAML + a date range with data. Runs a fresh Nautilus replay per scenario — minutes."
+        title="Escenarios — Test de estrés de fees / slippage"
+        meta="Necesita: un YAML de estrategia + un rango de fechas con datos. Corre un replay Nautilus fresco por escenario — minutos."
       >
-        Re-runs the strategy under harsher trading costs (fees × multiplier, slippage × multiplier) and
-        reports how much PnL survives (retention). It answers: does the edge hold once real-world
-        friction is doubled/quintupled, or does it flip to a loss?
+        Vuelve a correr la estrategia bajo costos de trading más duros (fees × multiplicador, slippage ×
+        multiplicador) e informa cuánto PnL sobrevive (retención). Responde: ¿el edge se mantiene cuando
+        la fricción real se duplica o quintuplica, o se da vuelta a pérdida?
       </Onboarding>
 
       <div style={styles.formRow}>
-        <LabeledInput id="scen-strategy" label="Strategy:" type="text" value={strategy}
+        <LabeledInput id="scen-strategy" label="Estrategia:" type="text" value={strategy}
           onChange={(e) => setStrategy(e.target.value)} placeholder="momentum_long" disabled={isRunning} />
       </div>
       <div style={styles.formRow}>
-        <LabeledInput id="scen-from" label="From:" type="text" value={fromDate}
+        <LabeledInput id="scen-from" label="Desde:" type="text" value={fromDate}
           onChange={(e) => setFromDate(e.target.value)} placeholder="2026-01-01" disabled={isRunning} />
-        <LabeledInput id="scen-to" label="To:" type="text" value={toDate}
+        <LabeledInput id="scen-to" label="Hasta:" type="text" value={toDate}
           onChange={(e) => setToDate(e.target.value)} placeholder="2026-06-30" disabled={isRunning} />
       </div>
       <div style={styles.formRow}>
@@ -774,20 +774,20 @@ function ScenariosTab() {
           onChange={(e) => setSlippagePct(e.target.value)} placeholder="0.01" disabled={isRunning} />
       </div>
       <div style={styles.formRow}>
-        <LabeledInput id="scen-fee-mult" label="Fee multiplier:" type="number" value={feeMultiplier}
+        <LabeledInput id="scen-fee-mult" label="Multiplicador fee:" type="number" value={feeMultiplier}
           onChange={(e) => setFeeMultiplier(e.target.value)} placeholder="2.0" disabled={isRunning} />
-        <LabeledInput id="scen-slip-mult" label="Slippage multiplier:" type="number" value={slippageMultiplier}
+        <LabeledInput id="scen-slip-mult" label="Multiplicador slippage:" type="number" value={slippageMultiplier}
           onChange={(e) => setSlippageMultiplier(e.target.value)} placeholder="5.0" disabled={isRunning} />
       </div>
       <div style={styles.hint}>
-        Multipliers scale the baseline fees/slippage in the stress scenarios (e.g. fee ×2, slippage ×5).
+        Los multiplicadores escalan los fees/slippage base en los escenarios de estrés (p. ej. fee ×2, slippage ×5).
       </div>
 
       {formError && <div style={styles.fieldError} role="alert">{formError}</div>}
 
       <div style={styles.formRow}>
         <button style={styles.btn} onClick={handleLaunch} disabled={busy || isRunning}>
-          Run
+          Ejecutar
         </button>
       </div>
 
@@ -822,12 +822,12 @@ function RobustnessPanel() {
 
   return (
     <div className="bg-panel" style={styles.panel}>
-      <div style={styles.title}>Robustness Analysis</div>
+      <div style={styles.title}>Análisis de robustez</div>
 
-      <div style={styles.tabRow} role="tablist" aria-label="Robustness analysis families">
+      <div style={styles.tabRow} role="tablist" aria-label="Familias de análisis de robustez">
         {tab('familiaA', 'Familia A')}
         {tab('wfo', 'WFO')}
-        {tab('scenarios', 'Scenarios')}
+        {tab('scenarios', 'Escenarios')}
       </div>
 
       {/*

@@ -139,8 +139,8 @@ export default function WfoFoldsTable({ report }: WfoFoldsTableProps) {
   if (!report) {
     return (
       <div className="bg-panel" style={styles.card}>
-        <div style={styles.title}>WFO Folds</div>
-        <div style={styles.empty}>No WFO report available</div>
+        <div style={styles.title}>Folds WFO</div>
+        <div style={styles.empty}>No hay reporte WFO disponible</div>
       </div>
     )
   }
@@ -160,16 +160,16 @@ export default function WfoFoldsTable({ report }: WfoFoldsTableProps) {
 
   return (
     <div className="bg-panel" style={styles.card}>
-      <div style={styles.title}>WFO Folds</div>
+      <div style={styles.title}>Folds WFO</div>
 
       <div style={styles.header}>
         <span style={styles.badge(colors.bg, colors.fg)}>{verdict || 'INCONCLUSIVE'}</span>
         <span style={styles.summary}>
-          <span style={styles.summaryLabel}>Median decay: </span>
+          <span style={styles.summaryLabel}>Decaimiento mediano: </span>
           <span style={styles.summaryValue}>{formatFractionPct(median_decay_pct)}</span>
         </span>
         <span style={styles.summary}>
-          <span style={styles.summaryLabel}>OOS profitable: </span>
+          <span style={styles.summaryLabel}>OOS rentables: </span>
           <span style={styles.summaryValue}>
             {oos_profitable_count == null ? '—' : formatNumber(oos_profitable_count, 0)}
           </span>
@@ -183,23 +183,23 @@ export default function WfoFoldsTable({ report }: WfoFoldsTableProps) {
       {(dsr_incomplete || decay_incomplete) && (
         <div style={styles.incompleteNote}>
           {dsr_incomplete && decay_incomplete
-            ? 'DSR and decay are incomplete — verdict may be downgraded'
+            ? 'DSR y decaimiento incompletos — el verdict puede degradarse'
             : dsr_incomplete
-              ? 'DSR is incomplete — verdict may be downgraded'
-              : 'Decay is incomplete — verdict may be downgraded'}
+              ? 'DSR incompleto — el verdict puede degradarse'
+              : 'Decaimiento incompleto — el verdict puede degradarse'}
         </div>
       )}
 
       {foldList.length === 0 ? (
-        <div style={styles.empty}>No folds in this report</div>
+        <div style={styles.empty}>No hay folds en este reporte</div>
       ) : (
         <div style={styles.tableWrap}>
           <table style={styles.table}>
             <thead>
               <tr>
                 <th style={styles.th}>Fold</th>
-                <th style={styles.th}>IS window</th>
-                <th style={styles.th}>OOS window</th>
+                <th style={styles.th}>Ventana IS</th>
+                <th style={styles.th}>Ventana OOS</th>
                 <th style={styles.th}>IS PnL%</th>
                 <th style={styles.th}>OOS PnL%</th>
                 <th style={styles.th}>IS Sharpe</th>
@@ -208,7 +208,7 @@ export default function WfoFoldsTable({ report }: WfoFoldsTableProps) {
                 <th style={styles.th}>OOS WR</th>
                 <th style={styles.th}>IS MaxDD%</th>
                 <th style={styles.th}>OOS MaxDD%</th>
-                <th style={styles.th}>Decay%</th>
+                <th style={styles.th}>Decaim.%</th>
                 <th style={styles.th}>Fold DSR</th>
               </tr>
             </thead>
@@ -245,12 +245,13 @@ export default function WfoFoldsTable({ report }: WfoFoldsTableProps) {
       {foldList.length > 0 && (
         <div style={styles.legend}>
           <div>
-            <strong>Decay%</strong>: OOS-vs-IS performance drop (fraction). Near 0% = the edge holds
-            out-of-sample; ≤ -50% = the edge mostly evaporates OOS (fragile / likely overfit).
+            <strong>Decaim.%</strong>: caída de rendimiento OOS respecto de IS (fracción). Cerca de 0% =
+            el edge se mantiene fuera de muestra; ≤ -50% = el edge se evapora casi por completo OOS
+            (frágil / probable sobreajuste).
           </div>
           <div>
-            <strong>Fold DSR</strong>: per-fold Deflated Sharpe. Robust when &gt; {formatNumber(DSR_MIN, 1)};
-            a dash means &lt; 3 closed trades in that fold (not computable), not a failure.
+            <strong>Fold DSR</strong>: Sharpe deflactado por fold. Robusto cuando &gt; {formatNumber(DSR_MIN, 1)};
+            un guion significa &lt; 3 trades cerrados en ese fold (no calculable), no un fallo.
           </div>
         </div>
       )}

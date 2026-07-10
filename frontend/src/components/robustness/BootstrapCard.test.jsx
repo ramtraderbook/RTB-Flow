@@ -32,22 +32,22 @@ describe('BootstrapCard', () => {
 
   it('positive PnL CI low renders an honest "edge survives resampling" interpretation', () => {
     render(<BootstrapCard bootstrap={fullBootstrap({ pnl_ci_low: 50 })} />)
-    expect(screen.getByText(/edge survives resampling/)).toBeInTheDocument()
+    expect(screen.getByText(/sobrevive al remuestreo/)).toBeInTheDocument()
   })
 
   it('non-positive PnL CI low renders an honest "does not survive" interpretation', () => {
     render(<BootstrapCard bootstrap={fullBootstrap({ pnl_ci_low: -10 })} />)
-    expect(screen.getByText(/does not survive resampling/)).toBeInTheDocument()
+    expect(screen.getByText(/no sobrevive al remuestreo/)).toBeInTheDocument()
   })
 
   it('bootstrap null renders a neutral "not selected" placeholder, not an error', () => {
     render(<BootstrapCard bootstrap={null} />)
-    expect(screen.getByText(/not selected/)).toBeInTheDocument()
+    expect(screen.getByText(/no seleccionado/)).toBeInTheDocument()
   })
 
   it('bootstrap undefined also renders the "not selected" placeholder', () => {
     render(<BootstrapCard />)
-    expect(screen.getByText(/not selected/)).toBeInTheDocument()
+    expect(screen.getByText(/no seleccionado/)).toBeInTheDocument()
   })
 
   it('missing individual fields render the "—" sentinel, never null/undefined', () => {

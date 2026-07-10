@@ -76,17 +76,17 @@ function ciRange(low?: number | null, high?: number | null): string {
 }
 
 function pnlInterpretation(low?: number | null): string {
-  if (low == null || Number.isNaN(low)) return 'not computable'
+  if (low == null || Number.isNaN(low)) return 'no calculable'
   return low > 0
-    ? 'PnL CI low > 0 — the edge survives resampling'
-    : 'PnL CI low <= 0 — the edge does not survive resampling'
+    ? 'IC inferior de PnL > 0 — el edge sobrevive al remuestreo'
+    : 'IC inferior de PnL <= 0 — el edge no sobrevive al remuestreo'
 }
 
 export default function BootstrapCard({ bootstrap }: BootstrapCardProps) {
   if (!bootstrap) {
     return (
       <div className="bg-panel" style={styles.notSelected}>
-        Bootstrap CI — not selected in this run.
+        Bootstrap CI — no seleccionado en esta ejecución.
       </div>
     )
   }
@@ -107,27 +107,27 @@ export default function BootstrapCard({ bootstrap }: BootstrapCardProps) {
       <div style={styles.title}>Bootstrap CI</div>
 
       <div style={styles.row}>
-        <span style={styles.label}>N resamples</span>
+        <span style={styles.label}>N remuestreos</span>
         <span style={styles.value}>{n_resamples == null ? '—' : formatNumber(n_resamples, 0)}</span>
       </div>
 
       <div style={styles.row}>
-        <span style={styles.label}>PnL median</span>
+        <span style={styles.label}>PnL mediana</span>
         <span style={styles.value}>{formatNumber(pnl_median)}</span>
       </div>
       <div style={styles.row}>
-        <span style={styles.label}>PnL CI (2,5–97,5%)</span>
+        <span style={styles.label}>PnL — IC (2,5–97,5%)</span>
         <span style={styles.value}>{ciRange(pnl_ci_low, pnl_ci_high)}</span>
       </div>
       <div style={styles.interpretation}>{pnlInterpretation(pnl_ci_low)}</div>
 
       <div style={styles.row}>
-        <span style={styles.label}>Sharpe CI (2,5–97,5%)</span>
+        <span style={styles.label}>Sharpe — IC (2,5–97,5%)</span>
         <span style={styles.value}>{ciRange(sharpe_ci_low, sharpe_ci_high)}</span>
       </div>
 
       <div style={styles.row}>
-        <span style={styles.label}>MaxDD CI (2,5–97,5%)</span>
+        <span style={styles.label}>MaxDD — IC (2,5–97,5%)</span>
         <span style={styles.value}>{ciRange(maxdd_ci_low, maxdd_ci_high)}</span>
       </div>
     </div>

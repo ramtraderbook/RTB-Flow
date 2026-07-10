@@ -99,24 +99,24 @@ function CustomTooltip({ active, payload }: { active?: any; payload?: any }) {
       fontFamily: MONO,
       fontSize: 11,
     }}>
-      <div>band low: {formatNumber(p.low)}</div>
-      <div>band high: {formatNumber(p.high)}</div>
+      <div>banda inf: {formatNumber(p.low)}</div>
+      <div>banda sup: {formatNumber(p.high)}</div>
     </div>
   )
 }
 
 // Threshold guides shown inline so a trader reads robust-vs-fragile without a stats book.
 function percentileHint(rank?: number): { text: string; color: string } {
-  if (rank == null || Number.isNaN(rank)) return { text: 'no data', color: TEXT_MUTED }
-  if (rank >= 95) return { text: 'strong (≥95)', color: POSITIVE }
-  if (rank >= 90) return { text: 'borderline (90–95)', color: WARNING }
-  return { text: 'weak (<90)', color: TEXT_MUTED }
+  if (rank == null || Number.isNaN(rank)) return { text: 'sin datos', color: TEXT_MUTED }
+  if (rank >= 95) return { text: 'fuerte (≥95)', color: POSITIVE }
+  if (rank >= 90) return { text: 'límite (90–95)', color: WARNING }
+  return { text: 'débil (<90)', color: TEXT_MUTED }
 }
 
 function pValueHint(p?: number): { text: string; color: string } {
-  if (p == null || Number.isNaN(p)) return { text: 'no data', color: TEXT_MUTED }
-  if (p <= 0.05) return { text: 'significant (≤0,05)', color: POSITIVE }
-  return { text: 'not significant (>0,05)', color: WARNING }
+  if (p == null || Number.isNaN(p)) return { text: 'sin datos', color: TEXT_MUTED }
+  if (p <= 0.05) return { text: 'significativo (≤0,05)', color: POSITIVE }
+  return { text: 'no significativo (>0,05)', color: WARNING }
 }
 
 export default function MonteCarloFanChart({ montecarlo }: MonteCarloFanChartProps) {
@@ -150,45 +150,45 @@ export default function MonteCarloFanChart({ montecarlo }: MonteCarloFanChartPro
 
   return (
     <div className="bg-panel-alt border border-border" style={styles.wrapper}>
-      <div style={styles.title}>Monte Carlo — Permutation test</div>
+      <div style={styles.title}>Monte Carlo — Test de permutación</div>
 
       {/* Decision statistics — the protagonists. */}
       <div style={styles.statGrid}>
         <div style={styles.statCell}>
-          <div style={styles.statLabel}>PERCENTILE RANK</div>
+          <div style={styles.statLabel}>RANGO PERCENTIL</div>
           <div style={styles.statValue}>{formatNumber(percentile_rank)}</div>
           <div style={styles.statHint(pctHint.color)}>{pctHint.text}</div>
         </div>
         <div style={styles.statCell}>
-          <div style={styles.statLabel}>P-VALUE</div>
+          <div style={styles.statLabel}>VALOR P</div>
           <div style={styles.statValue}>{formatNumber(p_value, 4)}</div>
           <div style={styles.statHint(pHint.color)}>{pHint.text}</div>
         </div>
         <div style={styles.statCell}>
           <div style={styles.statLabel}>MAXDD P95</div>
           <div style={styles.statValue}>{formatNumber(maxdd_p95)}</div>
-          <div style={styles.statHint(TEXT_MUTED)}>tail drawdown (95th)</div>
+          <div style={styles.statHint(TEXT_MUTED)}>drawdown de cola (p95)</div>
         </div>
         <div style={styles.statCell}>
           <div style={styles.statLabel}>MAXDD P99</div>
           <div style={styles.statValue}>{formatNumber(maxdd_p99)}</div>
-          <div style={styles.statHint(TEXT_MUTED)}>worst-case (99th)</div>
+          <div style={styles.statHint(TEXT_MUTED)}>peor caso (p99)</div>
         </div>
       </div>
 
       <div style={styles.caption}>
-        Null-distribution summary — permutation null Sharpe band, not per-path equity.
+        Resumen de la distribución nula — banda de Sharpe nula por permutación, no equity por trayectoria.
       </div>
       {/* G9 (judgment-day round 1): Sharpe is order-invariant under trade-order
           permutation, so the band below is near-flat/degenerate by construction
           — it is NOT the test statistic. The real statistic is Max Drawdown
           (percentile_rank / p_value above are computed on MaxDD). */}
       <div style={styles.caption}>
-        Note: the Sharpe band below is order-invariant (permutation cannot change it) — the real
-        Monte Carlo test statistic is Max Drawdown, see MaxDD p95/p99 above.
+        Nota: la banda de Sharpe de abajo es invariante al orden (la permutación no la cambia); el
+        estadístico real del test Monte Carlo es el Max Drawdown, ver MaxDD p95/p99 arriba.
       </div>
 
-      <div style={styles.chartLabel}>Null Sharpe band (decorative)</div>
+      <div style={styles.chartLabel}>Banda de Sharpe nula (decorativa)</div>
       <div style={{ height: 96 }}>
         <ResponsiveContainer width="100%" height="100%">
           <ComposedChart data={data} margin={{ top: 10, right: 10, bottom: 4, left: 0 }}>

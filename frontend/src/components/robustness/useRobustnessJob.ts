@@ -174,7 +174,7 @@ export function useRobustnessJob(config: UseRobustnessJobConfig): UseRobustnessJ
         setResult(j)
       } catch (e: any) {
         if (stale()) return
-        setError(`Result: ${e.message}`)
+        setError(`Resultado: ${e.message}`)
       }
     },
     [basePath],
@@ -217,7 +217,7 @@ export function useRobustnessJob(config: UseRobustnessJobConfig): UseRobustnessJ
           settled.current = true
           stopPolling()
           setJob((prev: any) => (prev ? { ...prev, status: 'error' } : prev))
-          setError(`Status: HTTP ${r.status} — polling failed; the backend may be unavailable. Please re-run.`)
+          setError(`Estado: HTTP ${r.status} — falló el sondeo; el backend puede no estar disponible. Hay que volver a ejecutar.`)
           return
         }
         const j = await r.json()
@@ -232,7 +232,7 @@ export function useRobustnessJob(config: UseRobustnessJobConfig): UseRobustnessJ
         } else if (j.status === 'error') {
           settled.current = true
           stopPolling()
-          setError(j.error || `${jobLabel} job failed`)
+          setError(j.error || `Falló el job de ${jobLabel}`)
           refreshJobs()
         } else if (j.status === 'cancelled') {
           settled.current = true
@@ -246,7 +246,7 @@ export function useRobustnessJob(config: UseRobustnessJobConfig): UseRobustnessJ
         settled.current = true
         stopPolling()
         setJob((prev: any) => (prev ? { ...prev, status: 'error' } : prev))
-        setError(`Status: ${e.message} — the backend may have restarted; please re-run.`)
+        setError(`Estado: ${e.message} — el backend pudo haberse reiniciado. Hay que volver a ejecutar.`)
       } finally {
         pollInFlight.current = false
       }
@@ -299,7 +299,7 @@ export function useRobustnessJob(config: UseRobustnessJobConfig): UseRobustnessJ
         if (r.status === 404) {
           writeStored(storageKey, null)
           setReattachNotice(
-            `A previous job (${stored.jobId}) was lost — the backend restarted (jobs live in memory only). Please re-run.`,
+            `Se perdió un job anterior (${stored.jobId}) — el backend se reinició (los jobs viven solo en memoria). Hay que volver a ejecutar.`,
           )
           return
         }
@@ -308,13 +308,13 @@ export function useRobustnessJob(config: UseRobustnessJobConfig): UseRobustnessJ
         if (aborted || stored.jobId !== activeJobIdRef.current) return
         setStartedAt(stored.startedAt)
         setJob(j)
-        setReattachNotice(`Reattached to job ${stored.jobId} (${j.status}).`)
+        setReattachNotice(`Reconectado al job ${stored.jobId} (${j.status}).`)
         if (j.status === 'done') {
           settled.current = true
           await fetchResult(stored.jobId, { guardActive: true })
         } else if (j.status === 'error') {
           settled.current = true
-          setError(j.error || `${jobLabel} job failed`)
+          setError(j.error || `Falló el job de ${jobLabel}`)
         } else if (j.status === 'cancelled') {
           settled.current = true
           writeStored(storageKey, null)
@@ -373,7 +373,7 @@ export function useRobustnessJob(config: UseRobustnessJobConfig): UseRobustnessJ
         if (j.job_id) writeStored(storageKey, { jobId: j.job_id, startedAt: launchedAt })
         refreshJobs()
       } catch (e: any) {
-        setError(`Launch: ${e.message}`)
+        setError(`Lanzamiento: ${e.message}`)
       } finally {
         setBusy(false)
       }
@@ -389,7 +389,7 @@ export function useRobustnessJob(config: UseRobustnessJobConfig): UseRobustnessJ
       const r = await fetch(`${basePath}/cancel/${jobId}`, { method: 'POST' })
       if (!r.ok) {
         const detail = await r.json().catch(() => ({}))
-        setError(`Cancel: ${normalizeErrorDetail(detail.detail, r.status)}`)
+        setError(`Cancelación: ${normalizeErrorDetail(detail.detail, r.status)}`)
         return
       }
       const j = await r.json()
@@ -399,7 +399,7 @@ export function useRobustnessJob(config: UseRobustnessJobConfig): UseRobustnessJ
       setJob(j)
       refreshJobs()
     } catch (e: any) {
-      setError(`Cancel: ${e.message}`)
+      setError(`Cancelación: ${e.message}`)
     } finally {
       setCancelling(false)
     }

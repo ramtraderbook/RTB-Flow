@@ -32,7 +32,7 @@ describe('OverfitStatsCard', () => {
     const { container } = render(
       <OverfitStatsCard overfitStats={fullStats({ dsr: null, n_trials: 2 })} />
     )
-    expect(screen.getByText('not computable')).toBeInTheDocument()
+    expect(screen.getByText('no calculable')).toBeInTheDocument()
     expect(container.textContent).not.toMatch(/null|undefined/i)
   })
 
@@ -62,18 +62,18 @@ describe('OverfitStatsCard', () => {
         overfitStats={fullStats({ pbo_status: 'insufficient_data', pbo: null })}
       />
     )
-    expect(screen.getAllByText('insufficient data').length).toBeGreaterThan(0)
-    expect(screen.getByText('not enough splits')).toBeInTheDocument()
+    expect(screen.getAllByText('datos insuficientes').length).toBeGreaterThan(0)
+    expect(screen.getByText('splits insuficientes')).toBeInTheDocument()
   })
 
   it('dsr <= 0.6 (non-null) renders "weak after deflation"', () => {
     render(<OverfitStatsCard overfitStats={fullStats({ dsr: 0.4 })} />)
-    expect(screen.getByText('weak after deflation')).toBeInTheDocument()
+    expect(screen.getByText('débil tras la deflación')).toBeInTheDocument()
   })
 
   it('G11 — pbo_status=computed_single_config_proxy is surfaced, distinct from a full multi-config PBO', () => {
     render(<OverfitStatsCard overfitStats={fullStats()} />)
-    expect(screen.getByText(/single.config proxy/i)).toBeInTheDocument()
+    expect(screen.getByText(/configuración única/i)).toBeInTheDocument()
   })
 
   it('round-3 FIX B — legacy pbo_status=computed also renders the single-config proxy caveat', () => {
@@ -81,6 +81,6 @@ describe('OverfitStatsCard', () => {
     // 'computed' — the TS union was widened to tolerate it (Fix 5) but with
     // no runtime handling, silently dropping the disclaimer for those files.
     render(<OverfitStatsCard overfitStats={fullStats({ pbo_status: 'computed' })} />)
-    expect(screen.getByText(/single.config proxy/i)).toBeInTheDocument()
+    expect(screen.getByText(/configuración única/i)).toBeInTheDocument()
   })
 })

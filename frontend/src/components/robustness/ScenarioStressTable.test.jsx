@@ -72,9 +72,9 @@ describe('ScenarioStressTable', () => {
     )
     expect(screen.getByText('high_fees')).toBeInTheDocument()
     expect(screen.getByText('high_slippage')).toBeInTheDocument()
-    expect(screen.getByText('PASS')).toBeInTheDocument()
-    expect(screen.getByText('FAIL')).toBeInTheDocument()
-    expect(screen.getByText('yes')).toBeInTheDocument()
+    expect(screen.getByText('PASA')).toBeInTheDocument()
+    expect(screen.getByText('FALLA')).toBeInTheDocument()
+    expect(screen.getByText('sí')).toBeInTheDocument()
   })
 
   it('renders retention_pct/degradation_pct as FRACTION-scale x100 (CRITICAL 100x unit fix)', () => {
@@ -91,14 +91,14 @@ describe('ScenarioStressTable', () => {
 
   it('renders an interpretation line for the gate', () => {
     render(<ScenarioStressTable report={report({ promotion_gate: 'CAUTION' })} />)
-    expect(screen.getByText(/degraded retention/)).toBeInTheDocument()
+    expect(screen.getByText(/retención degradada/)).toBeInTheDocument()
   })
 
   it('is advisory-only: no button, no disabled control, no promotion side effect exists in the DOM', () => {
     const { container } = render(<ScenarioStressTable report={report({ promotion_gate: 'REJECT' })} />)
     expect(container.querySelectorAll('button')).toHaveLength(0)
     expect(container.querySelectorAll('[disabled]')).toHaveLength(0)
-    expect(screen.getByText(/does not block or enable/)).toBeInTheDocument()
+    expect(screen.getByText(/no bloquea ni habilita/)).toBeInTheDocument()
   })
 
   it('null metrics render "—", never the literal null/undefined', () => {
@@ -114,11 +114,11 @@ describe('ScenarioStressTable', () => {
 
   it('missing report renders empty-state, no crash', () => {
     render(<ScenarioStressTable report={null} />)
-    expect(screen.getByText(/No scenario report available/)).toBeInTheDocument()
+    expect(screen.getByText(/No hay reporte de escenarios/)).toBeInTheDocument()
   })
 
   it('empty scenarios array renders "No scenarios" without crashing', () => {
     render(<ScenarioStressTable report={report({ scenarios: [] })} />)
-    expect(screen.getByText(/No scenarios in this report/)).toBeInTheDocument()
+    expect(screen.getByText(/No hay escenarios en este reporte/)).toBeInTheDocument()
   })
 })

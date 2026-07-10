@@ -4,8 +4,9 @@
  * job, the reattach/expired/error banners, and an in-memory job history list
  * (GET /jobs) with click-to-load for finished runs.
  *
- * All copy is English (project rule). Timestamps/durations use the European
- * formatters (formatTimestamp / formatDuration). Status colors are semantic
+ * User-facing copy is Spanish (owner request for the Paso 6 Robustness UI);
+ * code/comments stay English (project rule). Timestamps/durations use the
+ * European formatters (formatTimestamp / formatDuration). Status colors are semantic
  * (robustnessTheme.statusChrome): a `cancelled` job is neutral, never the red
  * of a failed run.
  */
@@ -145,7 +146,7 @@ export default function JobLifecyclePanel({ ctrl, metaKey }: JobLifecyclePanelPr
 
   const handleCancel = () => {
     const ok = window.confirm(
-      `Cancel the running ${metaKey === 'strategy' ? 'analysis' : 'analysis'} job ${job?.job_id}? This terminates the subprocess.`,
+      `¿Cancelar el análisis en curso (${job?.job_id})? Esto termina el subproceso.`,
     )
     if (ok) ctrl.cancel()
   }
@@ -161,8 +162,8 @@ export default function JobLifecyclePanel({ ctrl, metaKey }: JobLifecyclePanelPr
             </span>
             <span style={styles.jobId}>job_id: {job.job_id}</span>
             {isRunning && startedAt != null && (
-              <span style={styles.elapsed} aria-label="elapsed time">
-                elapsed {formatDuration(elapsedSec)}
+              <span style={styles.elapsed} aria-label="tiempo transcurrido">
+                transcurrido {formatDuration(elapsedSec)}
               </span>
             )}
             {isRunning && (
@@ -172,13 +173,13 @@ export default function JobLifecyclePanel({ ctrl, metaKey }: JobLifecyclePanelPr
                 onClick={handleCancel}
                 disabled={cancelling}
               >
-                {cancelling ? 'Cancelling…' : 'Cancel'}
+                {cancelling ? 'Cancelando…' : 'Cancelar'}
               </button>
             )}
           </div>
           {longRunning && (
             <div style={styles.longWarn}>
-              Running unusually long ({formatDuration(elapsedSec)}) — it may be stuck. Consider cancelling.
+              Lleva un tiempo inusualmente largo ({formatDuration(elapsedSec)}); puede estar bloqueado. Considere cancelarlo.
             </div>
           )}
         </div>
@@ -192,7 +193,7 @@ export default function JobLifecyclePanel({ ctrl, metaKey }: JobLifecyclePanelPr
 
       {expired && (
         <div style={styles.expiredBanner} role="alert">
-          Job not found — the backend may have restarted (jobs live in memory only); please re-run.
+          Job no encontrado — el backend pudo haberse reiniciado (los jobs viven solo en memoria). Hay que volver a ejecutar.
         </div>
       )}
 
@@ -203,12 +204,12 @@ export default function JobLifecyclePanel({ ctrl, metaKey }: JobLifecyclePanelPr
       )}
 
       <div style={styles.historyWrap}>
-        <div style={styles.historyTitle}>Run history</div>
+        <div style={styles.historyTitle}>Historial de ejecuciones</div>
         <div style={styles.historyHint}>
-          In-memory on the backend — this list is lost when the backend restarts.
+          En memoria del backend — esta lista se pierde al reiniciar el backend.
         </div>
         {jobs.length === 0 ? (
-          <div style={styles.empty}>No runs recorded yet.</div>
+          <div style={styles.empty}>Todavía no hay ejecuciones registradas.</div>
         ) : (
           jobs.map((j: any, i: number) => {
             const c = statusChrome(j.status)
@@ -226,7 +227,7 @@ export default function JobLifecyclePanel({ ctrl, metaKey }: JobLifecyclePanelPr
                     style={styles.loadBtn}
                     onClick={() => ctrl.loadHistoricalResult(j.job_id)}
                   >
-                    Load
+                    Cargar
                   </button>
                 )}
                 <span style={styles.historyTs}>{formatTimestamp(j.created_at)}</span>

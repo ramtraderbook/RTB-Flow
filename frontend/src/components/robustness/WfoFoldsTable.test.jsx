@@ -74,7 +74,7 @@ describe('WfoFoldsTable', () => {
   it('renders median_decay_pct and oos_profitable_count summary', () => {
     render(<WfoFoldsTable report={report()} />)
     expect(screen.getAllByText(/-40,40%/).length).toBeGreaterThan(0)
-    expect(screen.getByText(/OOS profitable:/).parentElement.textContent).toMatch('1')
+    expect(screen.getByText(/OOS rentables:/).parentElement.textContent).toMatch('1')
   })
 
   it('renders median_decay_pct/decay_pct as FRACTION-scale x100 (CRITICAL 100x unit fix)', () => {
@@ -121,17 +121,17 @@ describe('WfoFoldsTable', () => {
 
   it('missing report renders empty-state, no crash', () => {
     render(<WfoFoldsTable report={null} />)
-    expect(screen.getByText(/No WFO report available/)).toBeInTheDocument()
+    expect(screen.getByText(/No hay reporte WFO/)).toBeInTheDocument()
   })
 
   it('empty folds array renders "No folds" without crashing', () => {
     render(<WfoFoldsTable report={report({ folds: [] })} />)
-    expect(screen.getByText(/No folds in this report/)).toBeInTheDocument()
+    expect(screen.getByText(/No hay folds en este reporte/)).toBeInTheDocument()
   })
 
   it('dsr_incomplete/decay_incomplete surfaces a downgrade note', () => {
     render(<WfoFoldsTable report={report({ dsr_incomplete: true })} />)
-    expect(screen.getByText(/DSR is incomplete/)).toBeInTheDocument()
+    expect(screen.getByText(/DSR incompleto/)).toBeInTheDocument()
   })
 
   it('unknown verdict falls back to INCONCLUSIVE styling, still renders its own text', () => {
