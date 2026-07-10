@@ -842,7 +842,7 @@ Alineación triple 1D: {v(g.get('oi_alignment_1D'))}
 Delta 4H (última barra cerrada): {qty_fmt(g.get('delta_4h'))} BTC ({v(g.get('delta_direction_4h'))}) | pctl {pctl(g.get('delta_percentile_4h'))} | |pctl| {pctl(g.get('delta_abs_percentile_4h'))}
 Delta 4H acumulado 24 barras: {qty_fmt(g.get('delta_accum_24bars_4h'))} BTC (usando {v(g.get('delta_accum_24bars_4h_n'))} barras)
 CVD 4H: {qty_fmt(g.get('cvd_4h'))} | Dirección: {v(g.get('cvd_direction_4h'))} | pctl ciclo: {pctl(g.get('cvd_percentile_4h'))}
-CVD 4H Divergencia: {v(g.get('cvd_divergence_4h'))} (fuerza: {num_fmt(g.get('cvd_divergence_strength_4h'), 2)}, barras: {v(g.get('cvd_divergence_bars_4h'))})
+CVD 4H Divergencia: {v(g.get('cvd_divergence_4h'))} (fuerza: {v(g.get('cvd_divergence_strength_4h'))}, barras atrás: {v(g.get('cvd_divergence_bars_4h'))})
 Absorción 4H: {bool_str(g.get('absorption_detected_4h'))} | Tipo: {v(g.get('absorption_type_4h'))} | Señal: {v(g.get('absorption_signal_4h'))}
 OI Squeeze 4H: {bool_str(g.get('oi_squeeze_4h'))} ({v(g.get('oi_squeeze_bars_4h'))} barras) | Alineación triple: {v(g.get('oi_alignment_4h'))}
 Liquidaciones 4H: Longs {qty_fmt(g.get('liq_long_vol_4h'))} BTC | Shorts {qty_fmt(g.get('liq_short_vol_4h'))} BTC | Cascada: {bool_str(g.get('liq_cascade_4h'))}
@@ -851,10 +851,9 @@ Footprint 4H: VPOC {price_fmt(g.get('footprint_vpoc_4h'))} | VAH {price_fmt(g.ge
 ## TIMEFRAME 1H — CONTEXTUAL / CONFIRMACIÓN
 {vwap_line('VWAP sesión', 'vwap_session')}
 Delta 1H (última barra cerrada): {qty_fmt(g.get('delta_1h'))} BTC ({v(g.get('delta_direction_1h'))}) | pctl {pctl(g.get('delta_percentile_1h'))} | |pctl| {pctl(g.get('delta_abs_percentile_1h'))}
-Delta 1H cerrado: {qty_fmt(g.get('delta_1h_closed'))} BTC
-Volumen compras 1H: {qty_fmt(g.get('delta_buy_vol_1h'))} BTC | Ventas 1H: {qty_fmt(g.get('delta_sell_vol_1h'))} BTC
+Volumen 1H (última barra cerrada): compras {qty_fmt(g.get('delta_buy_volume_1h'))} BTC | ventas {qty_fmt(g.get('delta_sell_volume_1h'))} BTC
 CVD 1H: {qty_fmt(g.get('cvd_1h'))} | Dirección: {v(g.get('cvd_direction_1h'))} | pctl ciclo: {pctl(g.get('cvd_percentile_1h'))}
-CVD 1H Divergencia: {v(g.get('cvd_divergence_1h'))} (fuerza: {num_fmt(g.get('cvd_divergence_strength_1h'), 2)}, barras: {v(g.get('cvd_divergence_bars_1h'))})
+CVD 1H Divergencia: {v(g.get('cvd_divergence_1h'))} (fuerza: {v(g.get('cvd_divergence_strength_1h'))}, barras atrás: {v(g.get('cvd_divergence_bars_1h'))})
 Absorción 1H: {bool_str(g.get('absorption_detected_1h'))} | Tipo: {v(g.get('absorption_type_1h'))} | Fuerza: {num_fmt(g.get('absorption_strength_1h'), 2)}x | Señal: {v(g.get('absorption_signal_1h'))}
 Imbalance 1H: Buy stacked: {bool_str(g.get('imbalance_stacked_buy_1h'))} | Sell stacked: {bool_str(g.get('imbalance_stacked_sell_1h'))}
 Footprint 1H: VPOC {price_fmt(g.get('footprint_vpoc_1h'))} | VAH {price_fmt(g.get('footprint_vah_1h'))} | VAL {price_fmt(g.get('footprint_val_1h'))}

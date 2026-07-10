@@ -258,11 +258,15 @@ class MarketDataCollector:
             snap[f"delta_{tf}"] = self._get("orderflow", f"delta_{tf}", gaps)
             snap[f"delta_accum_24bars_{tf}"] = self._get("orderflow", f"delta_accum_24bars_{tf}", gaps)
             snap[f"delta_accum_24bars_{tf}_n"] = self._get("orderflow", f"delta_accum_24bars_{tf}_n", gaps)
-            snap[f"delta_direction_{tf}"] = self._get("orderflow", f"delta_direction_{tf}", gaps)
+            # El registry publica la dirección como `delta_dominance_{tf}`
+            # (BUYERS/SELLERS/NEUTRAL). La clave del snapshot conserva el nombre
+            # `delta_direction_{tf}` porque es la base key de _INDICATOR_META.
+            snap[f"delta_direction_{tf}"] = self._get("orderflow", f"delta_dominance_{tf}", gaps)
 
-        snap["delta_1h_closed"] = self._get("orderflow", "delta_1h_closed", gaps)
-        snap["delta_buy_vol_1h"] = self._get("orderflow", "delta_buy_vol_1h", gaps)
-        snap["delta_sell_vol_1h"] = self._get("orderflow", "delta_sell_vol_1h", gaps)
+        # Desglose comprador/vendedor de la última barra 1H cerrada. Los nombres
+        # publicados por DeltaCalculator son `*_volume_*`, no `*_vol_*`.
+        snap["delta_buy_volume_1h"] = self._get("orderflow", "delta_buy_volume_1h", gaps)
+        snap["delta_sell_volume_1h"] = self._get("orderflow", "delta_sell_volume_1h", gaps)
 
         # ── ORDER FLOW — CVD ──────────────────────────────────────────────
         for tf in TIMEFRAMES:
@@ -271,8 +275,32 @@ class MarketDataCollector:
             snap[f"cvd_divergence_{tf}"] = self._get("orderflow", f"cvd_divergence_{tf}", gaps)
 
         for tf in ["1h", "4h"]:
-            snap[f"cvd_divergence_strength_{tf}"] = self._get("orderflow", f"cvd_divergence_strength_{tf}", gaps)
-            snap[f"cvd_divergence_bars_{tf}"] = self._get("orderflow", f"cvd_divergence_bars_{tf}", gaps)
+            # CVDCalculator publica el sufijo al final: `cvd_divergence_{tf}_strength`
+            # (STRONG/WEAK, es un string) y `cvd_divergence_{tf}_bars_ago` (int).
+            #
+            # OJO — `bars_ago` es un SENTINEL, no una medición: check_divergence()
+            # devuelve `bars_ago=0` tanto cuando NO hay divergencia como cuando el
+            # warmup está bloqueado (ver cvd.py check_divergence()). Publicarlo
+            # siempre haría que el prompt lea "barras atrás: 0" como si una
+            # divergencia acabara de ocurrir, y en claim_extractor.py el `0` sería
+            # tomado como el primer valor no-None de la regla "divergencia CVD"
+            # (cvd_divergence → cvd_divergence_strength → cvd_divergence_bars),
+            # generando un evidence chip fantasma sobre una NO-divergencia. Solo
+            # se publican strength/bars_ago cuando SÍ hay una divergencia real
+            # (`cvd_divergence_{tf}` no es None); si no, quedan en None sin
+            # registrar gap — la ausencia de divergencia es información, no un
+            # dato faltante (el gap real, si lo hay, ya lo registra la clave
+            # `cvd_divergence_{tf}` de arriba).
+            if snap.get(f"cvd_divergence_{tf}") is not None:
+                snap[f"cvd_divergence_strength_{tf}"] = self._get(
+                    "orderflow", f"cvd_divergence_{tf}_strength", gaps
+                )
+                snap[f"cvd_divergence_bars_{tf}"] = self._get(
+                    "orderflow", f"cvd_divergence_{tf}_bars_ago", gaps
+                )
+            else:
+                snap[f"cvd_divergence_strength_{tf}"] = None
+                snap[f"cvd_divergence_bars_{tf}"] = None
 
         # ── ORDER FLOW — PERCENTILES DE FLUJO (normalización) ─────────────
         # cvd_percentile_{tf} YA existe en el registry (cvd.get_cvd_percentile) —
