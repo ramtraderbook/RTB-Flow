@@ -205,6 +205,20 @@ class OHLCVActor(BaseAccumulatorActor):
         if bar_close_val > 0:
             self._registry.set(f"ohlcv_{tf}_close", bar_close_val)
 
+        # JD-A-005 (JD-R3): ohlcv_{tf}_volume was the one G5 field left off this
+        # block — BarSnapshotActor overrides `ohlcv_5m_volume` from `bar.volume`
+        # when persisting a cache snapshot (see FIX 5 in bar_snapshot_actor.py),
+        # but the LIVE registry never got the matching source-side publish, so a
+        # live/paper consumer of `ohlcv_{tf}_volume` (or a fresh-replay reader
+        # outside the cache path) still saw the per-tick, boundary-contaminated
+        # value. Same fix family and same 0-is-invalid-sentinel convention as
+        # open/high/low/close above — a bar can legitimately have zero volume
+        # (extremely low-liquidity period), so guard with `>=` not `>` to avoid
+        # silently dropping a genuine all-zero bar the way a strict `> 0` would.
+        bar_volume_val = float(bar.volume)
+        if bar_volume_val >= 0:
+            self._registry.set(f"ohlcv_{tf}_volume", bar_volume_val)
+
         # OHLCVSnapshot carries the full bar dict (open/high/low/close/volume)
         # and is published for downstream consumers. It still uses on_period_close
         # because the Nautilus Bar object does not carry all six OHLCV fields in
