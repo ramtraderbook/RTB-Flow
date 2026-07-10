@@ -8,7 +8,8 @@
  * Null-safe throughout: never renders the literal "null"/"undefined".
  */
 import { formatNumber, formatPct, formatFractionPct } from '../../utils/formatNumber'
-import { VERDICT_COLORS } from '../../utils/robustnessVerdict'
+import { VERDICT_COLORS, DSR_MIN } from '../../utils/robustnessVerdict'
+import { WARNING, TEXT_MUTED, ROW_ALT, MONO } from './robustnessTheme'
 
 interface SegmentMetrics {
   total_pnl_pct?: number | null
@@ -100,7 +101,7 @@ const styles = {
   summary: { color: '#9ca3af', fontSize: 11 },
   summaryLabel: { color: '#6b7280' },
   summaryValue: { color: '#e5e7eb', fontWeight: 'bold' as const },
-  incompleteNote: { color: '#fbbf24', fontSize: 10, marginBottom: 8 },
+  incompleteNote: { color: WARNING, fontSize: 10, marginBottom: 8 },
   tableWrap: { overflowX: 'auto' as const },
   table: { width: '100%', borderCollapse: 'collapse' as const, fontSize: 10 },
   th: {
@@ -116,7 +117,10 @@ const styles = {
     padding: '4px 6px',
     borderBottom: '1px solid #1f2937',
     whiteSpace: 'nowrap' as const,
+    fontFamily: MONO,
   },
+  rowAlt: { background: ROW_ALT },
+  legend: { color: TEXT_MUTED, fontSize: 9, marginTop: 8, lineHeight: 1.5 },
   empty: { color: '#6b7280', fontSize: 11, padding: 8 },
 }
 
@@ -209,12 +213,12 @@ export default function WfoFoldsTable({ report }: WfoFoldsTableProps) {
               </tr>
             </thead>
             <tbody>
-              {foldList.map((fold) => {
+              {foldList.map((fold, i) => {
                 const isM = fold.is_metrics || {}
                 const oosM = fold.oos_metrics || {}
                 const foldDsr = fold.overfit_stats?.dsr
                 return (
-                  <tr key={fold.fold_id}>
+                  <tr key={fold.fold_id} style={i % 2 === 1 ? styles.rowAlt : undefined}>
                     <td style={styles.td}>{fold.fold_id}</td>
                     <td style={styles.td}>{formatWindow(fold.is_window)}</td>
                     <td style={styles.td}>{formatWindow(fold.oos_window)}</td>
@@ -235,6 +239,19 @@ export default function WfoFoldsTable({ report }: WfoFoldsTableProps) {
               })}
             </tbody>
           </table>
+        </div>
+      )}
+
+      {foldList.length > 0 && (
+        <div style={styles.legend}>
+          <div>
+            <strong>Decay%</strong>: OOS-vs-IS performance drop (fraction). Near 0% = the edge holds
+            out-of-sample; ≤ -50% = the edge mostly evaporates OOS (fragile / likely overfit).
+          </div>
+          <div>
+            <strong>Fold DSR</strong>: per-fold Deflated Sharpe. Robust when &gt; {formatNumber(DSR_MIN, 1)};
+            a dash means &lt; 3 closed trades in that fold (not computable), not a failure.
+          </div>
         </div>
       )}
     </div>

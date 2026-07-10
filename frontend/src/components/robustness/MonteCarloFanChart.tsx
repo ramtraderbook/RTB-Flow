@@ -1,13 +1,18 @@
 /**
- * MonteCarloFanChart — renders the `montecarlo` block of a RobustnessReport
- * as a null-distribution SUMMARY: a ~68% null-distribution band
- * (null_sharpe_mean ± 1·std — NOT a confidence interval) plus the observed
- * Sharpe as a reference marker.
+ * MonteCarloFanChart — renders the `montecarlo` block of a RobustnessReport.
+ *
+ * HIERARCHY (this reform): the DECISION statistics — Max Drawdown p95/p99,
+ * percentile rank, p-value — are the protagonists (prominent stat grid at the
+ * top with interpretation), because the permutation test's real statistic is
+ * Max Drawdown. The null-Sharpe band chart is DEMOTED to a small, secondary,
+ * explicitly-decorative strip: Sharpe is order-invariant under trade-order
+ * permutation, so that band is near-flat by construction and carries no
+ * decision signal. The honesty disclaimer to that effect is always in the DOM.
  *
  * IMPORTANT (honesty constraint): `montecarlo` contains ONLY scalar fields
- * (no per-permutation arrays of simulated outcomes). Keep all copy in this
- * file scoped to the null-distribution summary — never describe this as a
- * chart of individual simulated trajectories.
+ * (no per-permutation arrays). Keep all copy scoped to the null-distribution
+ * summary — never describe this as a chart of individual simulated
+ * trajectories.
  */
 import {
   ComposedChart,
@@ -20,6 +25,15 @@ import {
   ReferenceLine,
 } from 'recharts'
 import { formatNumber } from '../../utils/formatNumber'
+import {
+  BORDER,
+  TEXT_SECONDARY,
+  TEXT_MUTED,
+  TEXT_PRIMARY,
+  POSITIVE,
+  WARNING,
+  MONO,
+} from './robustnessTheme'
 
 interface MonteCarloBlock {
   n_permutations?: number
@@ -39,25 +53,39 @@ interface MonteCarloFanChartProps {
 
 const styles = {
   empty: {
-    height: 200,
+    height: 120,
     display: 'flex',
     alignItems: 'center' as const,
     justifyContent: 'center' as const,
     borderRadius: 6,
-    fontFamily: 'monospace',
+    fontFamily: MONO,
     fontSize: 12,
   },
-  wrapper: { borderRadius: 6, padding: 8 },
-  caption: { color: '#9ca3af', fontSize: 10, marginBottom: 6 },
-  footer: {
-    display: 'flex',
-    gap: 14,
-    marginTop: 6,
-    color: '#9ca3af',
-    fontSize: 10,
-    flexWrap: 'wrap' as const,
+  wrapper: { borderRadius: 6, padding: 10 },
+  title: {
+    color: TEXT_SECONDARY,
+    fontSize: 11,
+    fontWeight: 'bold' as const,
+    letterSpacing: '0.04em',
+    textTransform: 'uppercase' as const,
+    marginBottom: 8,
   },
-  footerLabel: { color: '#6b7280' },
+  statGrid: {
+    display: 'grid',
+    gridTemplateColumns: 'repeat(auto-fit, minmax(110px, 1fr))',
+    gap: 8,
+    marginBottom: 8,
+  },
+  statCell: {
+    border: `1px solid ${BORDER}`,
+    borderRadius: 4,
+    padding: '6px 8px',
+  },
+  statLabel: { color: TEXT_MUTED, fontSize: 9, letterSpacing: '0.03em' },
+  statValue: { color: TEXT_PRIMARY, fontFamily: MONO, fontSize: 14, fontWeight: 'bold' as const },
+  statHint: (color: string) => ({ color, fontSize: 9, marginTop: 2 }),
+  chartLabel: { color: TEXT_MUTED, fontSize: 9, marginTop: 6, marginBottom: 2, textTransform: 'uppercase' as const, letterSpacing: '0.04em' },
+  caption: { color: TEXT_MUTED, fontSize: 9, marginBottom: 4, fontStyle: 'italic' as const },
 }
 
 function CustomTooltip({ active, payload }: { active?: any; payload?: any }) {
@@ -67,14 +95,28 @@ function CustomTooltip({ active, payload }: { active?: any; payload?: any }) {
     <div className="bg-panel-alt border border-border" style={{
       borderRadius: 4,
       padding: '6px 8px',
-      color: '#e5e7eb',
-      fontFamily: 'monospace',
+      color: TEXT_PRIMARY,
+      fontFamily: MONO,
       fontSize: 11,
     }}>
       <div>band low: {formatNumber(p.low)}</div>
       <div>band high: {formatNumber(p.high)}</div>
     </div>
   )
+}
+
+// Threshold guides shown inline so a trader reads robust-vs-fragile without a stats book.
+function percentileHint(rank?: number): { text: string; color: string } {
+  if (rank == null || Number.isNaN(rank)) return { text: 'no data', color: TEXT_MUTED }
+  if (rank >= 95) return { text: 'strong (≥95)', color: POSITIVE }
+  if (rank >= 90) return { text: 'borderline (90–95)', color: WARNING }
+  return { text: 'weak (<90)', color: TEXT_MUTED }
+}
+
+function pValueHint(p?: number): { text: string; color: string } {
+  if (p == null || Number.isNaN(p)) return { text: 'no data', color: TEXT_MUTED }
+  if (p <= 0.05) return { text: 'significant (≤0,05)', color: POSITIVE }
+  return { text: 'not significant (>0,05)', color: WARNING }
 }
 
 export default function MonteCarloFanChart({ montecarlo }: MonteCarloFanChartProps) {
@@ -98,37 +140,64 @@ export default function MonteCarloFanChart({ montecarlo }: MonteCarloFanChartPro
 
   const low = null_sharpe_mean - null_sharpe_std
   const high = null_sharpe_mean + null_sharpe_std
-
-  // Two-point band so Recharts can draw the CI area as a flat Area chart.
   const data = [
     { x: 0, low, high },
     { x: 1, low, high },
   ]
 
+  const pctHint = percentileHint(percentile_rank)
+  const pHint = pValueHint(p_value)
+
   return (
     <div className="bg-panel-alt border border-border" style={styles.wrapper}>
-      <div style={styles.caption}>
-        Null-distribution summary — permutation null Sharpe band, not per-path equity
+      <div style={styles.title}>Monte Carlo — Permutation test</div>
+
+      {/* Decision statistics — the protagonists. */}
+      <div style={styles.statGrid}>
+        <div style={styles.statCell}>
+          <div style={styles.statLabel}>PERCENTILE RANK</div>
+          <div style={styles.statValue}>{formatNumber(percentile_rank)}</div>
+          <div style={styles.statHint(pctHint.color)}>{pctHint.text}</div>
+        </div>
+        <div style={styles.statCell}>
+          <div style={styles.statLabel}>P-VALUE</div>
+          <div style={styles.statValue}>{formatNumber(p_value, 4)}</div>
+          <div style={styles.statHint(pHint.color)}>{pHint.text}</div>
+        </div>
+        <div style={styles.statCell}>
+          <div style={styles.statLabel}>MAXDD P95</div>
+          <div style={styles.statValue}>{formatNumber(maxdd_p95)}</div>
+          <div style={styles.statHint(TEXT_MUTED)}>tail drawdown (95th)</div>
+        </div>
+        <div style={styles.statCell}>
+          <div style={styles.statLabel}>MAXDD P99</div>
+          <div style={styles.statValue}>{formatNumber(maxdd_p99)}</div>
+          <div style={styles.statHint(TEXT_MUTED)}>worst-case (99th)</div>
+        </div>
       </div>
+
       <div style={styles.caption}>
-        {/* G9 (judgment-day round 1): Sharpe is order-invariant under
-            trade-order permutation, so the band drawn above is near-flat/
-            degenerate by construction — it is NOT the Monte Carlo test
-            statistic. The actual test statistic is Max Drawdown
-            (percentile_rank / p_value above are computed on MaxDD); see the
-            MaxDD p95/p99 figures below for the real headline numbers. */}
-        Note: the Sharpe band above is order-invariant (permutation cannot change
-        it) — the real Monte Carlo test statistic is Max Drawdown, see MaxDD p95/p99 below.
+        Null-distribution summary — permutation null Sharpe band, not per-path equity.
       </div>
-      <div style={{ height: 180 }}>
+      {/* G9 (judgment-day round 1): Sharpe is order-invariant under trade-order
+          permutation, so the band below is near-flat/degenerate by construction
+          — it is NOT the test statistic. The real statistic is Max Drawdown
+          (percentile_rank / p_value above are computed on MaxDD). */}
+      <div style={styles.caption}>
+        Note: the Sharpe band below is order-invariant (permutation cannot change it) — the real
+        Monte Carlo test statistic is Max Drawdown, see MaxDD p95/p99 above.
+      </div>
+
+      <div style={styles.chartLabel}>Null Sharpe band (decorative)</div>
+      <div style={{ height: 96 }}>
         <ResponsiveContainer width="100%" height="100%">
-          <ComposedChart data={data} margin={{ top: 12, right: 10, bottom: 6, left: 0 }}>
+          <ComposedChart data={data} margin={{ top: 10, right: 10, bottom: 4, left: 0 }}>
             <CartesianGrid stroke="var(--color-border)" strokeDasharray="3 3" />
-            <XAxis dataKey="x" tick={false} stroke="#334155" />
+            <XAxis dataKey="x" tick={false} stroke={BORDER} />
             <YAxis
               tickFormatter={(v) => formatNumber(v)}
-              tick={{ fill: '#64748b', fontSize: 10 }}
-              stroke="#334155"
+              tick={{ fill: TEXT_MUTED, fontSize: 10 }}
+              stroke={BORDER}
               width={56}
             />
             <Tooltip content={<CustomTooltip />} />
@@ -140,10 +209,6 @@ export default function MonteCarloFanChart({ montecarlo }: MonteCarloFanChartPro
               fillOpacity={0.2}
               isAnimationActive={false}
             />
-            {/* Mask area: hides the portion of the "high" band below "low" so
-                only the [low, high] band renders. Uses the panel-alt token
-                (this chart's own wrapper background) instead of a hardcoded
-                hex so it stays consistent with the dark-trading theme. */}
             <Area
               type="monotone"
               dataKey="low"
@@ -163,12 +228,6 @@ export default function MonteCarloFanChart({ montecarlo }: MonteCarloFanChartPro
             )}
           </ComposedChart>
         </ResponsiveContainer>
-      </div>
-      <div style={styles.footer}>
-        <span><span style={styles.footerLabel}>Percentile rank:</span> {formatNumber(percentile_rank)}</span>
-        <span><span style={styles.footerLabel}>p-value:</span> {formatNumber(p_value, 4)}</span>
-        <span><span style={styles.footerLabel}>MaxDD p95:</span> {formatNumber(maxdd_p95)}</span>
-        <span><span style={styles.footerLabel}>MaxDD p99:</span> {formatNumber(maxdd_p99)}</span>
       </div>
     </div>
   )

@@ -12,6 +12,7 @@
  */
 import { formatNumber, formatPct, formatFractionPct } from '../../utils/formatNumber'
 import { VERDICT_COLORS } from '../../utils/robustnessVerdict'
+import { POSITIVE, NEGATIVE, TEXT_MUTED, ROW_ALT, MONO } from './robustnessTheme'
 
 interface SegmentMetrics {
   total_pnl_pct?: number | null
@@ -108,9 +109,14 @@ const styles = {
     padding: '4px 6px',
     borderBottom: '1px solid #1f2937',
     whiteSpace: 'nowrap' as const,
+    fontFamily: MONO,
   },
-  passText: { color: '#4ade80', fontWeight: 'bold' as const },
-  failText: { color: '#f87171', fontWeight: 'bold' as const },
+  rowAlt: { background: ROW_ALT },
+  // Decision text uses the pure semantic colors (§2), not the lighter
+  // #4ade80/#f87171 background variants.
+  passText: { color: POSITIVE, fontWeight: 'bold' as const },
+  failText: { color: NEGATIVE, fontWeight: 'bold' as const },
+  legend: { color: TEXT_MUTED, fontSize: 9, marginTop: 8, lineHeight: 1.5 },
   empty: { color: '#6b7280', fontSize: 11, padding: 8 },
 }
 
@@ -186,8 +192,8 @@ export default function ScenarioStressTable({ report }: ScenarioStressTableProps
               </tr>
             </thead>
             <tbody>
-              {scenarioList.map((s) => (
-                <tr key={s.name}>
+              {scenarioList.map((s, i) => (
+                <tr key={s.name} style={i % 2 === 1 ? styles.rowAlt : undefined}>
                   <td style={styles.td}>{s.name}</td>
                   <td style={styles.td}>{formatNumber(s.fees_multiplier, 1)}</td>
                   <td style={styles.td}>{formatNumber(s.slippage_multiplier, 1)}</td>
@@ -207,6 +213,19 @@ export default function ScenarioStressTable({ report }: ScenarioStressTableProps
               ))}
             </tbody>
           </table>
+        </div>
+      )}
+
+      {scenarioList.length > 0 && (
+        <div style={styles.legend}>
+          <div>
+            <strong>Retention%</strong>: stressed PnL as a fraction of baseline PnL. ≥ 80% = robust to the
+            fee/slippage shock; 50–80% = fragile; &lt; 50% or a sign flip = fails the scenario.
+          </div>
+          <div>
+            <strong>Degradation%</strong>: the complement (how much PnL the stress erased). A sign flip
+            (profit → loss) is the hardest fail — the edge did not survive realistic costs.
+          </div>
         </div>
       )}
     </div>
