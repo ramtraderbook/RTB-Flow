@@ -78,20 +78,51 @@ class TestSimEquityStateResetAtBoundary:
 
     def test_shrunk_capital_would_refuse_entry_but_reset_admits_it(self):
         """The behavioral regression this fix closes: a capital-shrunk sim
-        refuses to open a position (capital <= 0 guard in
-        TradeSimulator.open_trade), while a freshly-reset sim (matching the
-        cache lane's cold start) admits the SAME signal."""
-        config = _make_config(initial_capital=500.0)
+        refuses to open a position (``self.capital <= 0`` guard inside
+        ``TradeSimulator._open_position``, reached via the public
+        ``on_signal`` entrypoint), while a freshly-reset sim (matching the
+        cache lane's cold start) admits the SAME signal.
+
+        JD-R4 FIX 5 (strengthened, was capital<=0 proxy only): drives the
+        REAL admit/refuse decision through ``TradeSimulator.on_signal`` (the
+        actual entry-signal entrypoint the strategy calls) instead of only
+        asserting the ``capital <= 0`` value as a proxy for "would refuse" —
+        proves the simulator itself, not just its state, behaves as
+        expected on both sides of the reset."""
+        from backend_nautilus.signals.models import Signal, SignalType
+
+        config = _make_config(initial_capital=500.0, leverage=5)
         sim = TradeSimulator(config)
         sim.capital = 0.0  # warmup trade wiped out capital
         strat = _FakeStrategyWithSim(sim)
 
+        signal = Signal(
+            type=SignalType.LONG,
+            strategy_name="test_strategy",
+            timestamp=1_000.0,
+            price=50_000.0,
+            position_size_pct=100.0,
+            sizing_mode="convergence",
+        )
+
         assert strat._sim.capital <= 0  # pre-reset: entry would be refused
+        pre_reset_trade = strat._sim.on_signal(signal, 50_000.0, 1_000.0)
+        assert pre_reset_trade is None, (
+            "a capital-wiped sim must REFUSE the entry (real on_signal call, "
+            "not a proxy assertion on .capital)"
+        )
 
         _reset_strategy_trade_state_at_boundary(strat, date_from="2026-03-10")
 
         assert strat._sim.capital == config.initial_capital
         assert strat._sim.capital > 0  # post-reset: entry admission restored
+
+        post_reset_trade = strat._sim.on_signal(signal, 50_000.0, 2_000.0)
+        assert post_reset_trade is not None, (
+            "the SAME signal must be ADMITTED after the reset restores "
+            "capital to config.initial_capital — real on_signal call"
+        )
+        assert post_reset_trade.direction == "LONG"
 
     def test_no_sim_attribute_is_a_noop_for_the_sim_reset(self):
         """Native-lane strategies (``_sim is None``) must not error."""

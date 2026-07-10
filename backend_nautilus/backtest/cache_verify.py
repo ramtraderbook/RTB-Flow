@@ -64,11 +64,37 @@ _log = logging.getLogger(__name__)
 # process constructs a brand-new ``BacktestEngine`` with that same identity
 # while the first engine's Rust-side kernel state may not be fully
 # deregistered by ``dispose()`` — a native crash (no Python traceback) on the
-# second in-process call is consistent with a TraderId collision in
+# second in-process call would be consistent with a TraderId collision in
 # NautilusTrader's kernel-level component registry. Suffixing every call
 # with a fresh counter value guarantees each engine instance this module
 # builds gets a distinct identity, closing off that collision vector
 # entirely regardless of whether it is the true root cause.
+#
+# JD-R4 FIX 1 (correction, was overclaiming "closed off entirely" above):
+# the ORIGINAL reported crash mode was a Rust panic from NautilusTrader's
+# global logging singleton ("attempted to set a logger after the logging
+# system was already initialized"), NOT (necessarily) a TraderId collision —
+# that panic mode is DISTINCT from anything a unique TraderId can prevent.
+# Verified against the installed ``nautilus_trader`` (1.227.0,
+# ``system/kernel.py`` around ``NautilusKernel.__init__``): the kernel
+# already guards its own ``init_logging`` call with
+# ``if not is_logging_initialized(): ...`` — so a second (or Nth)
+# ``BacktestEngine`` built in the same process does NOT attempt to
+# re-initialize the Rust logging subsystem at all; the guard is a no-op on
+# every call after the first. Empirically, 3 sequential
+# ``compare_entry_times`` calls in one process (over the same cache/window)
+# succeed cleanly on this version — see
+# ``test_cache_r4_compare_entry_times_repeatable_3x.py``. The TraderId
+# uniqueness fix above remains in place as defense-in-depth against a
+# DIFFERENT collision class (component registry identity), but it is not
+# what prevents the logging panic — that is already handled by
+# NautilusTrader itself on this version. If a future NautilusTrader upgrade
+# regresses this guarantee, re-run the 3x repeatability test; the fallback
+# documented for that case is subprocess isolation (hard-killed on
+# completion/timeout) for the fresh-lane engine replay — not attempted here
+# because there is no reproducible failure to fix against, and unconditional
+# subprocess isolation would add real overhead/complexity to a hot path
+# (batch screening loops) for a currently non-reproducing failure mode.
 _trader_id_counter = itertools.count(1)
 
 
@@ -155,6 +181,47 @@ def _compare_snapshots_or_raise(
             raise SpotCheckError(
                 f"Value mismatch at snapshot[{i}] (ts={cached_ts}) for {day}. "
                 f"First {min(5, len(mismatches))} diverging keys: {mismatches[:5]}",
+                day=day,
+            )
+
+        # JD-R4 FIX 3: this comparison previously only checked `values` — the
+        # PRE-boundary main snapshot dict — leaving `values_post_htf` (the
+        # POST-boundary HTF overlay captured by
+        # `BarSnapshotActor._capture_post_htf_keys`, JD-R3 FIX A) completely
+        # uncompared. A build/overlay regression that corrupts
+        # values_post_htf (e.g. the overlay silently drops a key, or captures
+        # the wrong boundary's values) passed this structural gate silently,
+        # since it never looked at that field at all. Compare it with the
+        # SAME mismatch-raising semantics as the main values dict above.
+        # `values_post_htf` is empty on every non-boundary snapshot and on
+        # cache artifacts built before JD-R3 FIX A (graceful: empty == empty,
+        # no false positive on old/non-boundary snapshots).
+        fresh_post_htf: dict = dict(fresh.get("values_post_htf") or {})
+        _cached_metadata = getattr(cached, "metadata", None) or {}
+        cached_post_htf: dict = dict(_cached_metadata.get("values_post_htf") or {})
+
+        post_htf_keys = set(fresh_post_htf) | set(cached_post_htf)
+        post_htf_mismatches: list[str] = []
+        for k in sorted(post_htf_keys):
+            fv = fresh_post_htf.get(k)
+            cv = cached_post_htf.get(k)
+            if fv is None and cv is None:
+                continue
+            if fv is None or cv is None:
+                post_htf_mismatches.append(f"{k}: fresh={fv!r} cached={cv!r}")
+                continue
+            try:
+                if abs(float(fv) - float(cv)) > tolerance:
+                    post_htf_mismatches.append(f"{k}: fresh={fv!r} cached={cv!r}")
+            except (TypeError, ValueError):
+                if fv != cv:
+                    post_htf_mismatches.append(f"{k}: fresh={fv!r} cached={cv!r}")
+
+        if post_htf_mismatches:
+            raise SpotCheckError(
+                f"values_post_htf mismatch at snapshot[{i}] (ts={cached_ts}) for "
+                f"{day}. First {min(5, len(post_htf_mismatches))} diverging keys: "
+                f"{post_htf_mismatches[:5]}",
                 day=day,
             )
 
@@ -779,10 +846,37 @@ def _reset_strategy_trade_state_at_boundary(strat: Any, *, date_from: str) -> No
     docstring warns about: a masked divergence would instead show up as a
     silent non-report).
 
-    Indicator/actor state (registry, ContextEvaluator cache, MarketMode
-    history, etc.) is intentionally left untouched — only the strategy's own
-    per-instance TRADE bookkeeping is reset, exactly mirroring the cache
-    lane's cold-start contract.
+    Registry/actor indicator state (the shared ``RegistryAdapter`` populated
+    by the warmup tick replay — VWAP, CVD, volume profile, etc.) is
+    intentionally left WARM — that is the entire point of a warmup-matched
+    replay, mirroring how the cache build itself seeds indicator accumulators
+    from a continuous warmup replay before the target day.
+
+    JD-R4 FIX 2 (was: "ContextEvaluator cache, MarketMode history... left
+    untouched"): that framing UNDERSTATED a real cold-start asymmetry. The
+    cache-eval lane's ``_build_strategy_context`` seeds a BRAND NEW
+    ``ContextEvaluator``/``MarketModeClassifier`` pair and cold-seeds context
+    via ``context_evaluator.evaluate(0.0, 0.0)`` (``current_mode`` starts at
+    ``MarketMode.RANGE``, ``mode_since=0.0``, ``_cached_state``/
+    ``_cached_4h_boundary_ms`` seeded at the ``0.0`` boundary) — then lazily
+    refreshes at the FIRST real snapshot fed to it. The warmup-matched fresh
+    lane, by contrast, replays the warmup window through the SAME strategy
+    instance used for ``[date_from, date_to]`` specifically to carry
+    ACTOR/indicator state forward — but that same continuity also carries the
+    strategy's ``ContextEvaluator``/``MarketModeClassifier`` WARM past
+    ``date_from`` (a real ``current_mode`` classified from the warmup
+    window's own history, a non-zero ``mode_since``, and a
+    ``_cached_state``/``_cached_4h_boundary_ms`` pinned to whatever 4h period
+    the warmup replay last closed). In the FIRST 4h window
+    ``[date_from, date_from + 4h)`` this can classify a DIFFERENT market_mode
+    than the cache lane's cold start — a false divergence in
+    ``compare_entry_times`` that is an artifact of this parity check's own
+    warmup lane, not an evaluator bug. Reset the context/market-mode state to
+    the SAME cold values ``_build_strategy_context`` uses, so the fresh lane
+    also cold-starts context classification at ``date_from`` while indicator
+    state (the registry the classifier reads FROM) stays warm — exactly like
+    the cache lane, which classifies from a warm-seeded cache snapshot but a
+    cold ``ContextEvaluator``/``MarketModeClassifier``.
 
     JD-A-R3-001 (WARNING, confirmed): the reset above only covered the
     strategy's own trade-state attributes — it left ``strategy._sim`` (the
@@ -827,6 +921,25 @@ def _reset_strategy_trade_state_at_boundary(strat: Any, *, date_from: str) -> No
     strat._daily_count = {}
     strat._last_day = -1
     strat._last_signal_time = {}
+
+    # JD-R4 FIX 2: cold-start market_mode/context classification at the
+    # date_from boundary, mirroring _build_strategy_context's construction-time
+    # seed (`market_mode = MarketModeClassifier(...)`; `current_mode` defaults
+    # to MarketMode.RANGE, `mode_since` to 0.0; `context_evaluator.evaluate(0.0,
+    # 0.0)` seeds `_cached_state`/`_cached_4h_boundary_ms` at the 0.0 boundary).
+    # Indicator/actor state (the registry these two read FROM) is left warm —
+    # only the classifier's OWN carried-forward classification state resets.
+    market_mode = getattr(strat, "_market_mode", None)
+    context_evaluator = getattr(strat, "_context_evaluator", None)
+    if market_mode is not None and context_evaluator is not None:
+        from backend_nautilus.signals.models import MarketMode
+
+        market_mode.current_mode = MarketMode.RANGE
+        market_mode.mode_since = 0.0
+        context_evaluator._cached_state = None
+        context_evaluator._cached_4h_boundary_ms = None
+        strat._context = context_evaluator.evaluate(0.0, 0.0)
+
     if getattr(strat, "_sim", None) is not None:
         from backend_nautilus.backtest.simulator import TradeSimulator
 
@@ -1215,15 +1328,28 @@ def compare_entry_times(
             parity result obtained this way does NOT certify parity against
             what production actually runs.
         allow_warmup_mismatch: when the cache was built with
-            ``warmup_days > 0`` (the fresh lane here always cold-starts at
-            *date_from* with no warmup-tick replay, regardless of
-            ``fresh_lane``), the default (``False``) is FAIL-CLOSED: this
-            function raises ``WarmupMismatchError`` before running the fresh
-            lane, because any divergence found afterward could be a
-            cold-start artifact of this comparison, not an evaluator bug
-            (Round-2 JD FIX 4 — previously this only logged a warning,
-            JD-A-004). Pass ``True`` to downgrade back to a warning and get a
-            best-effort ``EntryTimesParityResult`` with
+            ``warmup_days > 0``, this function FIRST tries to build a
+            WARMUP-MATCHED fresh replay (``fresh_lane="engine"`` only — see
+            ``_resolve_chunk_start_day`` / JD-R3-002 FIX 2): it resolves the
+            cache's build-time ``chunk_start_day`` and replays that same
+            warmup window through the fresh engine before ``date_from``,
+            closing the cold-start gap for a correctly-built production
+            cache. ONLY when no warmup-matched replay can be built (legacy
+            cache with no ``chunk_start_day`` metadata, or
+            ``fresh_lane="harness"``, which has no warmup-replay parameter
+            and always cold-starts at *date_from*) does the fresh lane
+            actually cold-start — and in that case only, the default
+            (``False``) is FAIL-CLOSED: this function raises
+            ``WarmupMismatchError`` before running the fresh lane, because
+            any divergence found afterward could be a cold-start artifact of
+            this comparison, not an evaluator bug (Round-2 JD FIX 4 —
+            previously this only logged a warning, JD-A-004; JD-R3-002 FIX 2
+            downgraded this from "the fresh lane ALWAYS cold-starts" to "the
+            fresh lane cold-starts only when a warmup-matched replay could
+            not be built" — this docstring previously still claimed the
+            former, obsolete wording, JD-R4 FIX 5). Pass ``True`` to
+            downgrade back to a warning and get a best-effort
+            ``EntryTimesParityResult`` with
             ``.warmup_mismatch=True``.
 
     Returns an ``EntryTimesParityResult``; callers decide whether to assert
