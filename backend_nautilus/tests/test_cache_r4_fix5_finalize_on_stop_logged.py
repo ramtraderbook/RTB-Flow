@@ -1,0 +1,54 @@
+"""JD-R4 FIX 5 — ``_finalize_strategy``'s ``on_stop()`` exception must be
+LOGGED, not silently swallowed.
+
+Root cause: ``try: ctx.strategy.on_stop() except Exception: pass`` — an
+exception during ``on_stop()`` (which drives ``ExitManager.force_close_all``)
+could mean an end-of-window OPEN position silently fails to close and
+vanishes from ``trade_history`` with zero trace. Control flow must stay
+unchanged (a broken on_stop() for one strategy must not abort the whole
+finalize/metrics path in a batch run) — only observability changes.
+"""
+from __future__ import annotations
+
+import logging
+
+from backend_nautilus.backtest.nautilus_cache_evaluator import (
+    _build_strategy_context,
+    _finalize_strategy,
+)
+
+
+class _FakeCacheContext:
+    code_hash = "test-hash"
+    actor_plan_hash = "test-plan-hash"
+    execution_mode = "compat_fixed_slippage"
+
+
+def test_on_stop_exception_is_logged_not_silently_swallowed(caplog):
+    ctx = _build_strategy_context(
+        strategy_name="momentum_long",
+        date_from="2026-03-10",
+        date_to="2026-03-10",
+    )
+
+    def _boom():
+        raise RuntimeError("force_close_all blew up")
+
+    ctx.strategy.on_stop = _boom
+
+    with caplog.at_level(logging.WARNING, logger="backend_nautilus.backtest.nautilus_cache_evaluator"):
+        # Must NOT raise — control flow unchanged.
+        trades, metrics, strategy = _finalize_strategy(
+            ctx,
+            initial_capital=500.0,
+            cache_path=__import__("pathlib").Path("."),
+            requested_dates=["2026-03-10"],
+            validated_dates=["2026-03-10"],
+            cache_context=_FakeCacheContext(),
+        )
+
+    assert trades == []
+    assert metrics["result_class"] == "SCREENING"
+    assert any(
+        "on_stop() raised" in record.message for record in caplog.records
+    ), "the on_stop() exception must be logged, not silently swallowed"

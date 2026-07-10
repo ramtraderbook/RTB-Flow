@@ -169,19 +169,25 @@ class TestFix1FourHourContextRefresh:
 
 
 class TestJdAR2Fix002DeferredRefreshOnInvalidPrice:
-    """JD-A-R2-002: a 4h boundary crossing detected on a snapshot with an
-    INVALID price (G10 early-return, ``ohlcv_close <= 0``) must NOT be
-    dropped. The crossing must stay pending and the refresh must fire on the
-    next snapshot with a valid price — mirroring the replay's on_bar(4h),
-    which refreshes unconditionally regardless of the 5m price guard.
+    """JD-A-R2-002 (original fix) + JD-R4 FIX 4 (this test updated): a 4h
+    boundary crossing detected on a snapshot with an INVALID price
+    (``ohlcv_close <= 0``) must NOT be dropped.
 
-    Before the fix, ``ctx.last_4h_boundary_ms`` advanced to the new boundary
-    in the SAME statement that set the (local, non-persistent)
-    ``_context_refresh_due`` flag — so the G10 early-return below it silently
-    consumed the crossing without ever calling ``_update_context``.
+    JD-R4 FIX 4 changed WHEN the refresh fires on an invalid-price boundary
+    snapshot: the fresh replay's ``on_bar(4h)`` is an INDEPENDENT actor
+    dispatch that refreshes context regardless of what the coincident 5m
+    bar's price looks like — the 5m price guard only gates on_bar(5m)'s OWN
+    exit/evaluate logic, never on_bar(4h). Before FIX 4, the cache lane's
+    price guard was a hard `return` positioned BEFORE the deferred
+    context-refresh block, so an invalid-price boundary snapshot deferred the
+    refresh to the NEXT valid-price snapshot — one snapshot late vs the
+    replay. FIX 4 moves the context-refresh block to run unconditionally
+    (before the price guard's early return), so the refresh now fires
+    immediately on the SAME invalid-price boundary snapshot that detected the
+    crossing — matching on_bar(4h)'s price-independence exactly.
     """
 
-    def test_refresh_is_dropped_without_the_fix_is_now_applied_on_next_valid_snapshot(self):
+    def test_refresh_fires_immediately_even_on_invalid_price_boundary_snapshot(self):
         ctx = _build_strategy_context(
             strategy_name="momentum_long",
             date_from="2026-03-10",
@@ -196,24 +202,15 @@ class TestJdAR2Fix002DeferredRefreshOnInvalidPrice:
         assert calls == []
         assert ctx.last_4h_boundary_ms == 0
 
-        # Crosses into the next 4h period, but with an INVALID price — the
-        # G10 guard early-returns before the deferred _update_context call.
+        # Crosses into the next 4h period, with an INVALID price. JD-R4 FIX 4:
+        # the deferred refresh now fires on THIS snapshot regardless — mirrors
+        # on_bar(4h), an independent actor dispatch unaffected by the 5m
+        # price guard.
         _feed_snapshot(ctx, _base_snapshot(price=0.0), ts_event_ms=_PERIOD_4H_MS)
-        assert calls == [], "refresh must not fire on the invalid-price snapshot itself"
-        assert ctx.last_4h_boundary_ms == 0, (
-            "the boundary must NOT advance while the refresh is still pending — "
-            "advancing here (the pre-fix behavior) would silently drop the crossing"
-        )
-        assert ctx.context_refresh_pending is True
-
-        # Next snapshot has a valid price, still within the SAME (new) 4h
-        # period — the deferred refresh must fire now, not be lost.
-        _feed_snapshot(
-            ctx, _base_snapshot(), ts_event_ms=_PERIOD_4H_MS + 5 * 60 * 1_000
-        )
-        assert calls == [float(_PERIOD_4H_MS + 5 * 60 * 1_000)], (
-            "the pending refresh must fire on the first valid-price snapshot "
-            "after the crossing, not be dropped"
+        assert calls == [float(_PERIOD_4H_MS)], (
+            "the refresh must fire on the SAME snapshot that detected the "
+            "crossing, even with an invalid price — mirrors on_bar(4h)'s "
+            "price-independence"
         )
         assert ctx.context_refresh_pending is False
         assert ctx.last_4h_boundary_ms == _PERIOD_4H_MS

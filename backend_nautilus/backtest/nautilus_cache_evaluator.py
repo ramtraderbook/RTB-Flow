@@ -623,13 +623,26 @@ def _feed_snapshot(
     # exits — the cache lane previously ran the exit loop first and only
     # guarded entry evaluation below, so an invalid-price snapshot could still
     # drive SL/TP/trailing checks the replay lane never reaches. Guarding here
-    # keeps both lanes symmetric: an invalid price short-circuits everything
+    # keeps both lanes symmetric: an invalid price short-circuits the
+    # price-DEPENDENT exit loop and the entry-path _evaluate() call below,
     # after the unconditional daily reset above.
+    #
+    # JD-R4 FIX 4: this guard used to be a hard `return` BEFORE the deferred
+    # 4h context-refresh block further down, so an invalid-price snapshot at
+    # a 4h boundary deferred the position-open POST-htf refresh to the NEXT
+    # valid-price snapshot — one snapshot late vs the fresh replay, where
+    # on_bar(4h) fires as an INDEPENDENT actor dispatch and refreshes
+    # regardless of whatever the coincident 5m bar's price looks like (the
+    # 5m price guard only gates on_bar(5m)'s OWN exit/evaluate logic, never
+    # on_bar(4h)). `price_valid` below scopes the guard to ONLY the
+    # price-dependent exit loop and the final `return` before `_evaluate`,
+    # while the boundary-crossing detection above and the context-refresh
+    # block below both run unconditionally — mirroring on_bar(4h)'s
+    # price-independence exactly.
     price = registry.get("ohlcv_close")
-    if price is None or not isinstance(price, (int, float)) or price <= 0:
-        return
+    price_valid = isinstance(price, (int, float)) and price > 0
 
-    if strategy._current_position is not None:
+    if price_valid and strategy._current_position is not None:
         # C2 (#212 debias, extended to the Cribado cache lane): evaluate
         # price-DEPENDENT exits (SL/TP/trailing) on every pass, but DEFER the
         # price-INDEPENDENT condition exits (context_invalidation, max_hold,
@@ -742,6 +755,15 @@ def _feed_snapshot(
         ctx.context_refresh_pending = False
         ctx.last_4h_boundary_ms = current_boundary
 
+    # JD-R4 FIX 4: the price guard now only short-circuits FROM here on — the
+    # boundary-crossing detection and the deferred context-refresh block
+    # above both already ran unconditionally regardless of price validity
+    # (mirroring on_bar(4h)'s own price-independence). This is where the
+    # ORIGINAL `return` used to sit, before the context-refresh block existed
+    # further up in the function.
+    if not price_valid:
+        return
+
     strategy._last_eval_ms = ts_ms
     try:
         strategy._evaluate(ts_ms)
@@ -797,7 +819,21 @@ def _finalize_strategy(
     try:
         ctx.strategy.on_stop()
     except Exception:
-        pass
+        # JD-R4 FIX 5: this used to swallow the exception silently. on_stop()
+        # drives ExitManager's force_close_all — an exception here means an
+        # end-of-window OPEN position could fail to close and vanish from
+        # trade_history without a trace (no log line, no error, just a
+        # missing trade). Log it (with the strategy name) so a silent
+        # force-close failure is at least visible; control flow is
+        # unchanged — a broken on_stop() must not abort the whole
+        # finalize/metrics path for one strategy in a batch run.
+        _log.warning(
+            "Cache eval: strategy.on_stop() raised for %s — a still-open "
+            "position may have failed to force-close and could be missing "
+            "from trade_history.",
+            getattr(ctx.strategy, "_strategy_name", "<unknown>"),
+            exc_info=True,
+        )
 
     sim = ctx.strategy._sim
     all_trades = [trade.to_dict() for trade in sim.trade_history] if sim else []
