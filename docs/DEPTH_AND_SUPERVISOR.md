@@ -112,9 +112,14 @@ python scripts/depth_recorder_cli.py clean --before 2025-03-15  # Elimina archiv
   (independiente del de `DepthHFRecorder`/`DepthRecorder` — no los toca ni los lee).
 - **Sidecar recovery: YA NO APLICA al L2 raw.** El writer sharded nunca lee un Parquet
   existente, así que "archivo existente corrupto" no puede ocurrir en el write — la rama
-  de sidecars `.recovery_*.parquet` se eliminó por construcción. Sidecars legacy que
-  queden en disco se siguen logueando al start, leyendo y purgando con su día.
-  (`DepthHFRecorder` conserva su propio patrón de sidecar, sin cambios.)
+  de sidecars `.recovery_*.parquet` se eliminó por construcción. **OJO con los sidecars
+  legacy que queden en disco:** el reconstructor **NO los lee** (solo matchea
+  `YYYY-MM-DD.parquet` y day-dirs `YYYY-MM-DD/`) — su contenido NO está cubierto por
+  ninguna lectura automática. Por eso el size-cap los **cuenta para el presupuesto pero
+  NUNCA los borra** (`preserved_sidecars` en el resultado): son data potencialmente
+  irrecuperable **pendiente de revisión manual** (se loguean al start). El operador debe
+  revisarlos y borrarlos/mergearlos a mano. (`DepthHFRecorder` conserva su propio patrón
+  de sidecar, sin cambios.)
 - **Retención (por PESO, automática):** el recorder se auto-enforcea un **size-cap**
   (`max_gb`, default 90 GB — bajo un presupuesto de ~100 GB) desde su timer periódico
   (~1x/h): borra los días más viejos (`diff/` + `checkpoint/`, archivos planos legacy Y
@@ -136,6 +141,16 @@ python scripts/depth_recorder_cli.py clean --before 2025-03-15  # Elimina archiv
   plano del día. La data sharded NO se corrompe (el binario nuevo la vuelve a ver), pero
   el día del rollback queda partido en dos vistas que solo el reconstructor dual-read
   nuevo mergea. Si hace falta revertir, aceptar ese hueco de visibilidad o re-grabar.
+  **⚠️ Consecuencia de DISCO (no solo de lectura):** el `enforce_size_cap_gb` PRE-shard
+  solo matchea archivos planos `YYYY-MM-DD.parquet` — los day-dirs **ni se cuentan ni se
+  purgan** para ese binario. Tras ≥7 días en el layout sharded, un revert puede dejar
+  hasta ~90 GB de shards congelados INVISIBLES para el size-cap viejo **más** hasta
+  90 GB de archivos planos sí contados, sobre un presupuesto de ~100 GB → disco lleno →
+  fallas de flush en AMBOS recorders (L2 y HF) → pérdida de data. **Remediación del
+  operador tras un rollback:** borrar manualmente los day-dirs `diff/YYYY-MM-DD/` y
+  `checkpoint/YYYY-MM-DD/` que ya no se necesiten (o correr `delete_before` /
+  `DELETE .../clean?before=...` desde el binario NUEVO antes de revertir), y vigilar el
+  espacio en disco hasta que el layout quede homogéneo.
 - **⚠️ Rollback UNSAFE tras el fix G6 (`last_u`):** los checkpoints incluyen la columna
   `last_u` (`final_update_id` del último diff aplicado antes del snapshot — ver
   `CHECKPOINT_COLS`). Con el layout sharded ya no hay concat/backfill en el write (el
