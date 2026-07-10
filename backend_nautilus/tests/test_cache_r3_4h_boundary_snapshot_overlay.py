@@ -216,23 +216,30 @@ class TestPostHtfCaptureNeverTouchesMainValues:
 
 
 class TestPostHtfCaptureHelperIsANoOpWithoutACoincidentSnapshot:
-    def test_no_snapshots_yet_is_a_safe_no_op(self) -> None:
+    def test_no_snapshots_yet_is_a_safe_no_op(self, caplog) -> None:
         """If a 4h bar somehow closes before any 5m snapshot has ever been
         captured, the capture must not raise or fabricate a snapshot."""
+        import logging
+
         registry = RegistryAdapter()
         actor = BarSnapshotActor(registry=registry, instrument_id=INSTRUMENT_ID)
         instrument = make_instrument(taker_fee=0.00055, maker_fee=0.00055)
         bar = _make_4h_bars(actor._bar_type_4h, instrument, n_periods=1)[0]
 
-        actor._capture_post_htf_keys(bar, "4h")  # must not raise
+        with caplog.at_level(logging.DEBUG, logger="backend_nautilus.backtest.bar_snapshot_actor"):
+            actor._capture_post_htf_keys(bar, "4h")  # must not raise
 
         assert actor.snapshots == []
+        # JD-R4 FIX 5: this gap is now observable, not a bare silent no-op.
+        assert any("no 5m" in r.message for r in caplog.records)
 
-    def test_mismatched_timestamp_does_not_corrupt_the_last_snapshot(self) -> None:
+    def test_mismatched_timestamp_does_not_corrupt_the_last_snapshot(self, caplog) -> None:
         """A 4h bar whose ts_event does NOT match the last captured 5m
         snapshot (should not happen with real, aligned data) must leave the
         last snapshot untouched rather than silently attaching a
         `values_post_htf` dict onto the wrong bar."""
+        import logging
+
         registry = RegistryAdapter()
         actor = BarSnapshotActor(registry=registry, instrument_id=INSTRUMENT_ID)
         actor.snapshots.append({
@@ -245,10 +252,13 @@ class TestPostHtfCaptureHelperIsANoOpWithoutACoincidentSnapshot:
         mismatched_bar = _make_4h_bars(actor._bar_type_4h, instrument, n_periods=1)[0]
         assert mismatched_bar.ts_event != 123
 
-        actor._capture_post_htf_keys(mismatched_bar, "4h")
+        with caplog.at_level(logging.DEBUG, logger="backend_nautilus.backtest.bar_snapshot_actor"):
+            actor._capture_post_htf_keys(mismatched_bar, "4h")
 
         assert actor.snapshots[-1]["values"] == {"fake_indicator_4h": "ORIGINAL"}
         assert "values_post_htf" not in actor.snapshots[-1]
+        # JD-R4 FIX 5: this gap is now observable, not a bare silent no-op.
+        assert any("no exact match" in r.message for r in caplog.records)
 
 
 class TestHtfKeyMatchingCoversInfixTokensAndConfluenceKeys:

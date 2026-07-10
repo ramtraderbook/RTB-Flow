@@ -40,12 +40,66 @@ _HTF_TOKEN_RE = {
 # cvd_actor.py. These two keys therefore depend on the 4h leg but carry no
 # `4h` token at all, so the regex above cannot catch them; they must be
 # enumerated explicitly.
+#
+# JD-R4 FIX 5 (defensive HTF-key enumeration): this dict is the fix's OWN
+# contract — any registry key that is republished ONLY inside a higher-TF
+# actor's own on_bar(4h)/on_bar(1D) handler (never per-tick, never on lower
+# TFs) but does NOT carry a `_4h`/`_1D` token MUST be listed here, or it
+# silently carries a PRE/POST-boundary staleness gap this module cannot
+# detect. Not currently read by MarketModeClassifier — latent, not yet a
+# live divergence — but the enumeration itself is what closes the gap for
+# ANY future consumer (e.g. a strategy YAML condition, or a future
+# MarketMode input) that starts reading these keys.
+#
+#   - flow_confluence_long/short/signal (FlowConfluenceActor.on_bar, fires on
+#     EVERY bar TF — see flow_confluence_actor.py): recomputed on the 4h bar
+#     close too, reading `value_area_state_4h` (VolumeProfileActor, itself
+#     4h-gated) among its 6 producer keys. Same pattern as the CVD
+#     confluence keys above — global scalars, no `_{tf}` suffix.
+#   - vwap_semiannual/vwap_annual and their directly-derived sibling keys
+#     (VwapMultiperiodActor.on_bar(1D) -> `calc.on_daily_close()` ->
+#     `get_indicators()`, see vwap_multiperiod_actor.py/vwap_multiperiod.py):
+#     these two VALUES only advance once per day, inside on_bar(1D)'s
+#     `on_daily_close()` call — unlike vwap_weekly/vwap_monthly, which are
+#     ALSO re-accumulated per-tick (`update_with_trade`) and therefore have no
+#     PRE/POST staleness gap. Every key `get_indicators()` derives FROM
+#     vwap_semiannual/vwap_annual (dev, position, 1sd/2sd bands, tap flags)
+#     shares the exact same one-publish-per-day staleness at the coincident
+#     1D boundary, so all of them are listed, not just the two raw values.
 _HTF_EXTRA_KEYS = {
     "4h": frozenset({
         "cvd_divergence_bullish_confluence",
         "cvd_divergence_bearish_confluence",
+        "flow_confluence_long",
+        "flow_confluence_short",
+        "flow_confluence_signal",
     }),
-    "1D": frozenset(),
+    "1D": frozenset({
+        "vwap_semiannual",
+        "vwap_semiannual_dev",
+        "vwap_semiannual_position",
+        "vwap_semiannual_1sd_upper",
+        "vwap_semiannual_1sd_lower",
+        "vwap_semiannual_2sd_upper",
+        "vwap_semiannual_2sd_lower",
+        "vwap_semiannual_tap",
+        "vwap_semiannual_1sd_upper_tap",
+        "vwap_semiannual_1sd_lower_tap",
+        "vwap_semiannual_2sd_upper_tap",
+        "vwap_semiannual_2sd_lower_tap",
+        "vwap_annual",
+        "vwap_annual_dev",
+        "vwap_annual_position",
+        "vwap_annual_1sd_upper",
+        "vwap_annual_1sd_lower",
+        "vwap_annual_2sd_upper",
+        "vwap_annual_2sd_lower",
+        "vwap_annual_tap",
+        "vwap_annual_1sd_upper_tap",
+        "vwap_annual_1sd_lower_tap",
+        "vwap_annual_2sd_upper_tap",
+        "vwap_annual_2sd_lower_tap",
+    }),
 }
 
 
@@ -173,10 +227,29 @@ class BarSnapshotActor(Actor):
         into a separate ``snapshot["values_post_htf"]`` dict, so the main
         snapshot dict stays PRE-boundary.
         """
+        # JD-R4 FIX 5 (Composer JD-R4-003, observability): if the coincident
+        # 5m snapshot is missing at this HTF close (should not happen with
+        # production data — 4h/1D are exact multiples of 5m — but a data gap
+        # or dispatch-order surprise would otherwise silently drop the
+        # overlay), make it OBSERVABLE instead of a bare, unlogged no-op.
         if not self.snapshots:
+            _log.debug(
+                "BarSnapshotActor: %s bar closed at ts_event=%d but no 5m "
+                "snapshot has been captured yet — values_post_htf overlay "
+                "skipped (theoretical: 4h/1D should always be exact "
+                "multiples of 5m).",
+                tf_token, bar.ts_event,
+            )
             return
         last = self.snapshots[-1]
         if last["ts_event_ns"] != bar.ts_event:
+            _log.debug(
+                "BarSnapshotActor: %s bar closed at ts_event=%d but the last "
+                "captured 5m snapshot has ts_event=%d (no exact match) — "
+                "values_post_htf overlay skipped for this boundary "
+                "(theoretical: should not happen with production data).",
+                tf_token, bar.ts_event, last["ts_event_ns"],
+            )
             return
         if not hasattr(self._registry, '_store'):
             return
