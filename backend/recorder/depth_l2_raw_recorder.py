@@ -251,6 +251,14 @@ class DepthL2RawRecorder:
         self._flush_lock: asyncio.Lock = asyncio.Lock()
         self._inflight_executor_futures: set[asyncio.Future] = set()
         self._stop_failure: dict | None = None
+        # W3: último motivo de rechazo de start() — surfaceado en get_status()
+        # para que un outage por fail-closed nunca parezca salud verde.
+        self._last_start_error: dict | None = None
+        # W7: True mientras ESTA instancia adquirió el marker y todavía no lo
+        # liberó con éxito. Distingue "residuo propio de un stop() fallido"
+        # (re-adquirible) de "otra instancia de este mismo proceso lo tiene"
+        # (rechazar) — el PID solo no alcanza para eso.
+        self._writer_marker_owned: bool = False
 
         # R4-4: compartida A PROPÓSITO entre el trigger oportunista de
         # on_depth() y el timer backstop de `_periodic_flush_timer()` (G5) --
@@ -910,11 +918,33 @@ class DepthL2RawRecorder:
                 "started_at": datetime.now(timezone.utc).isoformat(),
             }, f)
 
-    def _replace_stale_writer_marker(self, marker_path: str, json_module) -> bool:
+    def _replace_stale_writer_marker(
+        self, marker_path: str, json_module, expected_raw: str | None = None
+    ) -> bool:
+        """Compare-and-delete (C3): remueve el marker SOLO si su contenido
+        actual es byte-idéntico al que se sondeó (``expected_raw``).
+
+        Cierra el TOCTOU: entre la sonda ("PID muerto") y el remove, otro
+        proceso pudo barrer el marker stale y crear el suyo FRESCO — un
+        remove ciego lo borraría y habilitaría dos writers (parquet
+        irrecuperable). Ver la justificación completa en el método homónimo
+        de DepthHFRecorder. ``expected_raw=None`` ⇒ solo avanzar si el marker
+        ya no existe.
+        """
         try:
-            os.remove(marker_path)
+            with open(marker_path, encoding="utf-8") as mf:
+                current_raw = mf.read()
+        except FileNotFoundError:
+            current_raw = None  # ya no está — pasar directo al create atómico
         except OSError:
-            pass
+            return False  # no verificable ⇒ fail-closed, no remover
+        if current_raw is not None:
+            if expected_raw is None or current_raw != expected_raw:
+                return False  # el marker cambió desde la sonda — abortar
+            try:
+                os.remove(marker_path)
+            except OSError:
+                pass
         try:
             self._create_writer_marker(marker_path, json_module)
             return True
@@ -953,11 +983,44 @@ class DepthL2RawRecorder:
         try:
             self._create_writer_marker(marker_path, _json)
         except FileExistsError:
+            raw_marker_text: str | None = None
             try:
                 with open(marker_path, encoding="utf-8") as mf:
-                    raw_existing = _json.loads(mf.read())
+                    raw_marker_text = mf.read()
+                raw_existing = _json.loads(raw_marker_text)
                 existing, holder_pid = self._normalize_writer_marker_metadata(raw_existing)
-                if holder_pid is not None:
+                if (
+                    holder_pid is not None
+                    and holder_pid == os.getpid()
+                    and self._writer_marker_owned
+                ):
+                    # W7: marker residual con NUESTRO PID que ESTA instancia
+                    # adquirió y cuyo stop() no pudo liberar. Sondear el PID
+                    # propio daría True para siempre ⇒ stalemate de por vida
+                    # del proceso. self._running ya es False acá ⇒ residuo
+                    # propio: re-adquirir. El flag _writer_marker_owned evita
+                    # robarle el marker a OTRA instancia del mismo proceso
+                    # (mismo PID).
+                    logger.warning(
+                        "DepthL2RawRecorder: writer marker residual del PID propio %d "
+                        "(stop() previo no lo liberó) — re-adquiriendo",
+                        holder_pid,
+                    )
+                    if not self._replace_stale_writer_marker(
+                        marker_path, _json, expected_raw=raw_marker_text
+                    ):
+                        self._last_start_error = {
+                            "reason": "marker_changed_during_reclaim",
+                            "marker_path": marker_path,
+                            "holder_pid": holder_pid,
+                        }
+                        logger.error(
+                            "DepthL2RawRecorder: writer marker %s cambió durante la "
+                            "re-adquisición del residuo propio. start() rechazado.",
+                            marker_path,
+                        )
+                        return False
+                elif holder_pid is not None:
                     # Sonda tri-estado compartida (True/False/None), corrida
                     # off-loop — la versión inline (tasklist bloqueante en el
                     # event loop, except ⇒ "muerto") era el bug B1/B2 del 8h
@@ -972,26 +1035,55 @@ class DepthL2RawRecorder:
                         # huérfano (dos writers = parquet irrecuperable). El
                         # supervisor reintenta /start 3x cada 5s, así que un
                         # glitch transitorio de la sonda solo demora el arranque.
+                        # W3: el detalle de la causa (excepción/rc/stdout vacío)
+                        # lo loguea process_liveness a WARNING; acá va el
+                        # contexto accionable + el remedio manual.
+                        self._last_start_error = {
+                            "reason": "holder_liveness_indeterminate",
+                            "marker_path": marker_path,
+                            "holder_pid": holder_pid,
+                            "holder_started_at": (existing or {}).get("started_at"),
+                            "remedy": "python scripts/supervisor.py clear-l2-marker [--force]",
+                        }
                         logger.error(
-                            "DepthL2RawRecorder: liveness del PID holder %d INDETERMINADA "
-                            "(sonda falló/timeout/rc!=0) — fail-closed: se preserva el "
-                            "marker y se rechaza start().",
-                            holder_pid,
+                            "DepthL2RawRecorder: liveness del PID holder %d INDETERMINADA — "
+                            "fail-closed: se preserva el marker %s (started_at=%s) y se "
+                            "rechaza start(). Causa concreta de la sonda: ver WARNING "
+                            "previo de process_liveness. Si persiste (tasklist roto, PID "
+                            "absurdo, PID reciclado), verificá a mano que no haya writer "
+                            "y usá `python scripts/supervisor.py clear-l2-marker --force`.",
+                            holder_pid, marker_path,
+                            (existing or {}).get("started_at", "desconocido"),
                         )
                         return False
 
                     if pid_alive:
+                        self._last_start_error = {
+                            "reason": "holder_alive",
+                            "marker_path": marker_path,
+                            "holder_pid": holder_pid,
+                            "holder_started_at": (existing or {}).get("started_at"),
+                        }
                         logger.error(
-                            "DepthL2RawRecorder: writer marker ocupado por PID %d (vivo desde %s). "
-                            "start() rechazado.",
-                            holder_pid, (existing or {}).get("started_at", "desconocido"),
+                            "DepthL2RawRecorder: writer marker %s ocupado por PID %d (vivo desde %s). "
+                            "start() rechazado. Ojo PID reuse: si ese PID es de OTRO proceso "
+                            "no-writer (el SO lo recicló), verificá a mano y usá "
+                            "clear-l2-marker --force.",
+                            marker_path, holder_pid, (existing or {}).get("started_at", "desconocido"),
                         )
                         return False
                     logger.warning(
                         "DepthL2RawRecorder: writer marker stale (PID %d muerto) — removiendo y adquiriendo",
                         holder_pid,
                     )
-                    if not self._replace_stale_writer_marker(marker_path, _json):
+                    if not self._replace_stale_writer_marker(
+                        marker_path, _json, expected_raw=raw_marker_text
+                    ):
+                        self._last_start_error = {
+                            "reason": "marker_reacquired_by_other_process",
+                            "marker_path": marker_path,
+                            "holder_pid": holder_pid,
+                        }
                         logger.error(
                             "DepthL2RawRecorder: writer marker re-adquirido por otro proceso. start() rechazado."
                         )
@@ -1002,9 +1094,19 @@ class DepthL2RawRecorder:
                             "DepthL2RawRecorder: writer marker parcial/corrupto pero fresco — "
                             "preservando y rechazando start()"
                         )
+                        self._last_start_error = {
+                            "reason": "marker_corrupt_but_fresh",
+                            "marker_path": marker_path,
+                        }
                         return False
                     logger.warning("DepthL2RawRecorder: writer marker corrupto (sin PID) — removiendo")
-                    if not self._replace_stale_writer_marker(marker_path, _json):
+                    if not self._replace_stale_writer_marker(
+                        marker_path, _json, expected_raw=raw_marker_text
+                    ):
+                        self._last_start_error = {
+                            "reason": "marker_reacquired_by_other_process",
+                            "marker_path": marker_path,
+                        }
                         logger.error(
                             "DepthL2RawRecorder: writer marker re-adquirido por otro proceso. start() rechazado."
                         )
@@ -1015,14 +1117,26 @@ class DepthL2RawRecorder:
                         "DepthL2RawRecorder: writer marker parcial/corrupto pero fresco — "
                         "preservando y rechazando start()"
                     )
+                    self._last_start_error = {
+                        "reason": "marker_corrupt_but_fresh",
+                        "marker_path": marker_path,
+                    }
                     return False
                 logger.warning("DepthL2RawRecorder: writer marker corrupto — removiendo")
-                if not self._replace_stale_writer_marker(marker_path, _json):
+                if not self._replace_stale_writer_marker(
+                    marker_path, _json, expected_raw=raw_marker_text
+                ):
+                    self._last_start_error = {
+                        "reason": "marker_reacquired_by_other_process",
+                        "marker_path": marker_path,
+                    }
                     logger.error(
                         "DepthL2RawRecorder: writer marker re-adquirido por otro proceso. start() rechazado."
                     )
                     return False
 
+        self._last_start_error = None
+        self._writer_marker_owned = True
         logger.info("DepthL2RawRecorder: writer marker adquirido (PID %d)", os.getpid())
 
         self._log_recovery_sidecars()
@@ -1132,6 +1246,9 @@ class DepthL2RawRecorder:
 
     def _release_writer_marker(self) -> None:
         marker_path = self._writer_marker_path
+        if not os.path.exists(marker_path):
+            self._writer_marker_owned = False
+            return
         if os.path.exists(marker_path):
             try:
                 with open(marker_path, encoding="utf-8") as fh:
@@ -1147,6 +1264,7 @@ class DepthL2RawRecorder:
                     )
                     return
                 os.remove(marker_path)
+                self._writer_marker_owned = False
                 logger.debug("DepthL2RawRecorder: writer marker liberado")
             except (OSError, ValueError, TypeError, json.JSONDecodeError) as exc:
                 logger.warning("DepthL2RawRecorder: no se pudo verificar/liberar writer marker — %s", exc)
@@ -1518,6 +1636,9 @@ class DepthL2RawRecorder:
             "current_session_checkpoints": self._session_checkpoints if self._running else 0,
             "current_session_duration_minutes": round(duration_min, 1),
             "writer_lock": writer_lock,
+            # W3: motivo del último start() rechazado — un outage por
+            # fail-closed no puede parecer salud verde en supervisor/API.
+            "last_start_error": self._last_start_error,
             "pending_diff_count": len(self._diff_buffer),
             "pending_checkpoint_count": len(self._checkpoint_buffer),
             "dirty_buffer": (len(self._diff_buffer) + len(self._checkpoint_buffer)) > 0,

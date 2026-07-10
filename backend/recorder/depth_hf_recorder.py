@@ -80,6 +80,14 @@ class DepthHFRecorder:
         self._flush_lock: asyncio.Lock = asyncio.Lock()
         self._inflight_executor_futures: set[asyncio.Future] = set()
         self._stop_failure: dict | None = None
+        # W3: último motivo de rechazo de start() — surfaceado en get_status()
+        # para que un outage por fail-closed nunca parezca salud verde.
+        self._last_start_error: dict | None = None
+        # W7: True mientras ESTA instancia adquirió el marker y todavía no lo
+        # liberó con éxito. Distingue "residuo propio de un stop() fallido"
+        # (re-adquirible) de "otra instancia de este mismo proceso lo tiene"
+        # (rechazar) — el PID solo no alcanza para eso.
+        self._writer_marker_owned: bool = False
 
     # ── Setup ─────────────────────────────────────────────────────────────
 
@@ -115,12 +123,36 @@ class DepthHFRecorder:
                 "started_at": datetime.now(timezone.utc).isoformat(),
             }, f)
 
-    def _replace_stale_writer_marker(self, marker_path: str, json_module) -> bool:
-        """Remove a stale/malformed marker and try to acquire a fresh one."""
+    def _replace_stale_writer_marker(
+        self, marker_path: str, json_module, expected_raw: str | None = None
+    ) -> bool:
+        """Compare-and-delete (C3): remueve el marker SOLO si su contenido
+        actual es byte-idéntico al que se sondeó (``expected_raw``).
+
+        Cierra el TOCTOU: entre la sonda ("PID muerto") y el remove, otro
+        proceso pudo haber barrido el marker stale y creado el suyo FRESCO —
+        un remove ciego borraría ese marker vivo y habilitaría dos writers
+        sobre el mismo árbol (parquet irrecuperable). Se eligió compare-and-
+        delete sobre un lock exclusivo del SO porque no suma un segundo
+        artefacto de lock (el marker YA es el lock) ni semántica por-OS; el
+        guard `FileExistsError` del create cubre el lado de adquisición.
+        ``expected_raw=None`` (marker que no se pudo leer) ⇒ solo se avanza
+        si el marker ya no existe; si reapareció legible, abortar.
+        """
         try:
-            os.remove(marker_path)
+            with open(marker_path, encoding="utf-8") as mf:
+                current_raw = mf.read()
+        except FileNotFoundError:
+            current_raw = None  # ya no está — pasar directo al create atómico
         except OSError:
-            pass
+            return False  # no verificable ⇒ fail-closed, no remover
+        if current_raw is not None:
+            if expected_raw is None or current_raw != expected_raw:
+                return False  # el marker cambió desde la sonda — abortar
+            try:
+                os.remove(marker_path)
+            except OSError:
+                pass
         try:
             self._create_writer_marker(marker_path, json_module)
             return True
@@ -378,11 +410,44 @@ class DepthHFRecorder:
             self._create_writer_marker(marker_path, _json)
         except FileExistsError:
             # Marker exists — check if holder is still alive
+            raw_marker_text: str | None = None
             try:
                 with open(marker_path, encoding="utf-8") as mf:
-                    raw_existing = _json.loads(mf.read())
+                    raw_marker_text = mf.read()
+                raw_existing = _json.loads(raw_marker_text)
                 existing, holder_pid = self._normalize_writer_marker_metadata(raw_existing)
-                if holder_pid is not None:
+                if (
+                    holder_pid is not None
+                    and holder_pid == os.getpid()
+                    and self._writer_marker_owned
+                ):
+                    # W7: marker residual con NUESTRO PID que ESTA instancia
+                    # adquirió y cuyo stop() no pudo liberar. Sondear el PID
+                    # propio daría True para siempre ⇒ stalemate de por vida
+                    # del proceso. self._running ya es False acá (guard al
+                    # inicio) ⇒ residuo propio: re-adquirir. El flag
+                    # _writer_marker_owned evita robarle el marker a OTRA
+                    # instancia del mismo proceso (mismo PID).
+                    logger.warning(
+                        "DepthHFRecorder: writer marker residual del PID propio %d "
+                        "(stop() previo no lo liberó) — re-adquiriendo",
+                        holder_pid,
+                    )
+                    if not self._replace_stale_writer_marker(
+                        marker_path, _json, expected_raw=raw_marker_text
+                    ):
+                        self._last_start_error = {
+                            "reason": "marker_changed_during_reclaim",
+                            "marker_path": marker_path,
+                            "holder_pid": holder_pid,
+                        }
+                        logger.error(
+                            "DepthHFRecorder: writer marker %s cambió durante la "
+                            "re-adquisición del residuo propio. start() rechazado.",
+                            marker_path,
+                        )
+                        return False
+                elif holder_pid is not None:
                     # Sonda tri-estado compartida (True/False/None), corrida
                     # off-loop — la versión inline (tasklist bloqueante en el
                     # event loop, except ⇒ "muerto") era el bug B1/B2 del 8h
@@ -397,19 +462,41 @@ class DepthHFRecorder:
                         # huérfano (dos writers = parquet irrecuperable). El
                         # supervisor reintenta /start 3x cada 5s, así que un
                         # glitch transitorio de la sonda solo demora el arranque.
+                        # W3: el detalle de la causa (excepción/rc/stdout vacío)
+                        # lo loguea process_liveness a WARNING; acá va el
+                        # contexto accionable + el remedio manual.
+                        self._last_start_error = {
+                            "reason": "holder_liveness_indeterminate",
+                            "marker_path": marker_path,
+                            "holder_pid": holder_pid,
+                            "holder_started_at": (existing or {}).get("started_at"),
+                            "remedy": "python scripts/supervisor.py clear-hf-marker [--force]",
+                        }
                         logger.error(
-                            "DepthHFRecorder: liveness del PID holder %d INDETERMINADA "
-                            "(sonda falló/timeout/rc!=0) — fail-closed: se preserva el "
-                            "marker y se rechaza start().",
-                            holder_pid,
+                            "DepthHFRecorder: liveness del PID holder %d INDETERMINADA — "
+                            "fail-closed: se preserva el marker %s (started_at=%s) y se "
+                            "rechaza start(). Causa concreta de la sonda: ver WARNING "
+                            "previo de process_liveness. Si persiste (tasklist roto, PID "
+                            "absurdo, PID reciclado), verificá a mano que no haya writer "
+                            "y usá `python scripts/supervisor.py clear-hf-marker --force`.",
+                            holder_pid, marker_path,
+                            (existing or {}).get("started_at", "desconocido"),
                         )
                         return False
 
                     if pid_alive:
+                        self._last_start_error = {
+                            "reason": "holder_alive",
+                            "marker_path": marker_path,
+                            "holder_pid": holder_pid,
+                            "holder_started_at": (existing or {}).get("started_at"),
+                        }
                         logger.error(
-                            "DepthHFRecorder: writer marker ocupado por PID %d (vivo desde %s). "
-                            "Otra instancia del recorder ya está grabando. start() rechazado.",
-                            holder_pid, (existing or {}).get("started_at", "desconocido"),
+                            "DepthHFRecorder: writer marker %s ocupado por PID %d (vivo desde %s). "
+                            "Otra instancia del recorder ya está grabando. start() rechazado. "
+                            "Ojo PID reuse: si ese PID es de OTRO proceso no-writer (el SO lo "
+                            "recicló), verificá a mano y usá clear-hf-marker --force.",
+                            marker_path, holder_pid, (existing or {}).get("started_at", "desconocido"),
                         )
                         return False
                     else:
@@ -418,7 +505,14 @@ class DepthHFRecorder:
                             "removiendo y adquiriendo nuevo",
                             holder_pid,
                         )
-                        if not self._replace_stale_writer_marker(marker_path, _json):
+                        if not self._replace_stale_writer_marker(
+                            marker_path, _json, expected_raw=raw_marker_text
+                        ):
+                            self._last_start_error = {
+                                "reason": "marker_reacquired_by_other_process",
+                                "marker_path": marker_path,
+                                "holder_pid": holder_pid,
+                            }
                             logger.error(
                                 "DepthHFRecorder: writer marker re-adquirido por otro proceso "
                                 "tras limpiar marker stale. start() rechazado."
@@ -430,9 +524,19 @@ class DepthHFRecorder:
                             "DepthHFRecorder: writer marker parcial/corrupto pero fresco — "
                             "preservando y rechazando start() para no interferir con un writer activo"
                         )
+                        self._last_start_error = {
+                            "reason": "marker_corrupt_but_fresh",
+                            "marker_path": marker_path,
+                        }
                         return False
                     logger.warning("DepthHFRecorder: writer marker corrupto (sin PID) — removiendo")
-                    if not self._replace_stale_writer_marker(marker_path, _json):
+                    if not self._replace_stale_writer_marker(
+                        marker_path, _json, expected_raw=raw_marker_text
+                    ):
+                        self._last_start_error = {
+                            "reason": "marker_reacquired_by_other_process",
+                            "marker_path": marker_path,
+                        }
                         logger.error(
                             "DepthHFRecorder: writer marker re-adquirido por otro proceso "
                             "tras limpiar marker corrupto. start() rechazado."
@@ -444,15 +548,27 @@ class DepthHFRecorder:
                         "DepthHFRecorder: writer marker parcial/corrupto pero fresco — "
                         "preservando y rechazando start() para no interferir con un writer activo"
                     )
+                    self._last_start_error = {
+                        "reason": "marker_corrupt_but_fresh",
+                        "marker_path": marker_path,
+                    }
                     return False
                 logger.warning("DepthHFRecorder: writer marker corrupto — removiendo")
-                if not self._replace_stale_writer_marker(marker_path, _json):
+                if not self._replace_stale_writer_marker(
+                    marker_path, _json, expected_raw=raw_marker_text
+                ):
+                    self._last_start_error = {
+                        "reason": "marker_reacquired_by_other_process",
+                        "marker_path": marker_path,
+                    }
                     logger.error(
                         "DepthHFRecorder: writer marker re-adquirido por otro proceso "
                         "tras limpiar marker corrupto. start() rechazado."
                     )
                     return False
 
+        self._last_start_error = None
+        self._writer_marker_owned = True
         logger.info(
             "DepthHFRecorder: writer marker adquirido (PID %d)",
             os.getpid(),
@@ -532,6 +648,9 @@ class DepthHFRecorder:
     def _release_writer_marker(self) -> None:
         """Release the single-writer marker on orderly stop."""
         marker_path = self._writer_marker_path
+        if not os.path.exists(marker_path):
+            self._writer_marker_owned = False
+            return
         if os.path.exists(marker_path):
             try:
                 with open(marker_path, encoding="utf-8") as fh:
@@ -550,6 +669,7 @@ class DepthHFRecorder:
                     )
                     return
                 os.remove(marker_path)
+                self._writer_marker_owned = False
                 logger.debug("DepthHFRecorder: writer marker liberado")
             except (OSError, ValueError, TypeError, json.JSONDecodeError) as exc:
                 logger.warning(
@@ -681,6 +801,9 @@ class DepthHFRecorder:
             "current_session_snapshots": self._session_snapshots if self._running else 0,
             "current_session_duration_minutes": round(duration_min, 1),
             "writer_lock": writer_lock,
+            # W3: motivo del último start() rechazado — un outage por
+            # fail-closed no puede parecer salud verde en supervisor/API.
+            "last_start_error": self._last_start_error,
             "dirty_buffer": pending_buffer_count > 0,
             "pending_buffer_count": pending_buffer_count,
             "recovery_sidecars_count": len(recovery_sidecars),

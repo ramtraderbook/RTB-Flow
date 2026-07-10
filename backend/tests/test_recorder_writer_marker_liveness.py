@@ -166,6 +166,216 @@ def test_start_reclaims_marker_when_holder_confirmed_dead(kind: str, monkeypatch
     asyncio.run(run())
 
 
+# ── C3: TOCTOU — compare-and-delete del marker stale ─────────────────────
+
+@pytest.mark.parametrize("kind", RECORDER_KINDS)
+def test_replace_stale_marker_aborts_if_content_changed(kind: str) -> None:
+    """C3 (invariante directa): _replace_stale_writer_marker solo puede
+    remover el marker si su contenido es byte-idéntico al que se sondeó.
+    Si otro proceso ya lo reemplazó por uno fresco, abortar (False)."""
+    with tempfile.TemporaryDirectory() as tmpdir:
+        rec = _make_recorder(kind, tmpdir)
+        probed = _write_marker(rec, pid=424242)
+
+        # Otro writer reemplaza el marker entre la sonda y el remove
+        fresh = _write_marker(rec, pid=555555)
+        assert fresh != probed
+
+        ok = rec._replace_stale_writer_marker(
+            rec._writer_marker_path, json, expected_raw=probed
+        )
+        assert ok is False, "el marker cambió desde la sonda — no se puede robar"
+        with open(rec._writer_marker_path, encoding="utf-8") as f:
+            assert f.read() == fresh, "el marker fresco del otro writer debe quedar intacto"
+
+
+@pytest.mark.parametrize("kind", RECORDER_KINDS)
+def test_toctou_interleaved_starts_yield_single_writer(kind: str, monkeypatch) -> None:
+    """C3 (carrera real, determinística): dos recorders leen el MISMO marker
+    stale (PID muerto) y sondean en paralelo. El primero re-adquiere; la
+    sonda del segundo termina DESPUÉS (ventana ensanchada por to_thread) —
+    sin compare-and-delete, el segundo borraría el marker FRESCO del primero
+    y ambos creerían ser dueños del árbol (dos writers ⇒ corrupción)."""
+    import threading
+
+    both_probing = threading.Event()
+    first_start_done = threading.Event()
+    lock = threading.Lock()
+    calls: list[int] = []
+
+    def probe(pid, timeout_s=5.0):
+        with lock:
+            calls.append(pid)
+            idx = len(calls)
+        if idx == 1:
+            # 1ra sonda: espera a que la 2da esté en vuelo (garantiza que
+            # ambos starts leyeron el marker VIEJO antes de que nadie lo toque)
+            both_probing.wait(timeout=10)
+            return False
+        both_probing.set()
+        # 2da sonda: retorna recién cuando el primer start() ya re-adquirió
+        first_start_done.wait(timeout=10)
+        return False
+
+    monkeypatch.setattr("backend.utils.process_liveness.pid_liveness", probe)
+
+    async def run() -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            rec_a = _make_recorder(kind, tmpdir)
+            rec_b = _make_recorder(kind, tmpdir)
+            _write_marker(rec_a, pid=424242)
+
+            t_a = asyncio.create_task(rec_a.start())
+            t_b = asyncio.create_task(rec_b.start())
+            done, pending = await asyncio.wait(
+                {t_a, t_b}, return_when=asyncio.FIRST_COMPLETED
+            )
+            first_start_done.set()
+            await asyncio.gather(*pending)
+
+            results = sorted([t_a.result(), t_b.result()])
+            assert results == [False, True], (
+                f"exactamente UN start debe ganar el marker, obtuve {results} — "
+                "dos True = dos writers sobre el mismo árbol (corrupción)"
+            )
+            assert os.path.exists(rec_a._writer_marker_path)
+            winner = rec_a if t_a.result() else rec_b
+            await winner.stop()
+
+    asyncio.run(run())
+
+
+# ── W7: stalemate con el PID propio ──────────────────────────────────────
+
+@pytest.mark.parametrize("kind", RECORDER_KINDS)
+def test_start_reclaims_own_leftover_marker(kind: str, monkeypatch) -> None:
+    """W7: si un stop() previo de ESTA instancia no pudo borrar el marker, el
+    marker tiene NUESTRO PID — sondearlo daría True para siempre y el recorder
+    quedaría rechazado de por vida dentro del mismo proceso. Un marker propio
+    (PID nuestro + esta instancia lo adquirió) es residuo ⇒ re-adquirir."""
+    monkeypatch.setattr(
+        "backend.utils.process_liveness.pid_liveness",
+        lambda pid, timeout_s=5.0: True,  # el PID propio SIEMPRE está vivo
+    )
+
+    async def run() -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            rec = _make_recorder(kind, tmpdir)
+            ok = await rec.start()
+            assert ok is True
+
+            # Simular un stop() que falló ANTES de liberar el marker: la
+            # sesión se apaga pero el .writer_lock (con nuestro PID) queda.
+            rec._running = False
+            assert os.path.exists(rec._writer_marker_path)
+
+            ok2 = await rec.start()
+            assert ok2 is True, "un marker residual propio no debe causar stalemate de por vida"
+            with open(rec._writer_marker_path, encoding="utf-8") as f:
+                assert json.load(f)["pid"] == os.getpid()
+            await rec.stop()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("kind", RECORDER_KINDS)
+def test_start_does_not_steal_marker_of_sibling_instance_same_process(
+    kind: str, monkeypatch
+) -> None:
+    """W7 guard: un marker con nuestro PID pero adquirido por OTRA instancia
+    de este mismo proceso NO es residuo propio — se rechaza (el flag
+    _writer_marker_owned distingue los dos casos; el PID solo no puede)."""
+    monkeypatch.setattr(
+        "backend.utils.process_liveness.pid_liveness",
+        lambda pid, timeout_s=5.0: True,
+    )
+
+    async def run() -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            rec_a = _make_recorder(kind, tmpdir)
+            rec_b = _make_recorder(kind, tmpdir)
+            assert await rec_a.start() is True
+            assert await rec_b.start() is False, (
+                "una segunda instancia del mismo proceso no puede robar el marker"
+            )
+            await rec_a.stop()
+
+    asyncio.run(run())
+
+
+# ── W3: la negativa debe ser observable y accionable ─────────────────────
+
+@pytest.mark.parametrize("kind", RECORDER_KINDS)
+def test_refusal_surfaces_last_start_error_in_status(kind: str, monkeypatch) -> None:
+    """W3: un start() rechazado no puede ser un outage silencioso — el motivo
+    debe quedar en get_status() (last_start_error) para supervisor/API."""
+    monkeypatch.setattr(
+        "backend.utils.process_liveness.pid_liveness",
+        lambda pid, timeout_s=5.0: None,
+    )
+
+    async def run() -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            rec = _make_recorder(kind, tmpdir)
+            _write_marker(rec, pid=424242)
+
+            ok = await rec.start()
+            assert ok is False
+            status = rec.get_status()
+            err = status.get("last_start_error")
+            assert err, "la negativa de start() debe surfacearse en get_status()"
+            assert "424242" in str(err), "debe incluir el PID holder"
+            assert ".writer_lock" in str(err), "debe incluir el path del marker"
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("kind", RECORDER_KINDS)
+def test_successful_start_clears_last_start_error(kind: str, monkeypatch) -> None:
+    monkeypatch.setattr(
+        "backend.utils.process_liveness.pid_liveness",
+        lambda pid, timeout_s=5.0: False,
+    )
+
+    async def run() -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            rec = _make_recorder(kind, tmpdir)
+            _write_marker(rec, pid=424242)
+
+            rec._last_start_error = {"reason": "stale"}
+            ok = await rec.start()
+            assert ok is True
+            assert rec.get_status().get("last_start_error") is None
+            await rec.stop()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("kind", RECORDER_KINDS)
+def test_indeterminate_refusal_log_is_actionable(kind: str, monkeypatch, caplog) -> None:
+    """W3: el ERROR de la negativa debe darle al operador el path del marker,
+    el PID holder y el remedio manual — no una disyunción de 3 causas."""
+    import logging
+
+    monkeypatch.setattr(
+        "backend.utils.process_liveness.pid_liveness",
+        lambda pid, timeout_s=5.0: None,
+    )
+
+    async def run() -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            rec = _make_recorder(kind, tmpdir)
+            _write_marker(rec, pid=424242)
+            with caplog.at_level(logging.ERROR):
+                assert await rec.start() is False
+
+    asyncio.run(run())
+    joined = " ".join(r.getMessage() for r in caplog.records)
+    assert "424242" in joined
+    assert ".writer_lock" in joined
+    assert "clear-" in joined, "debe citar el comando manual de remedio (clear-*-marker)"
+
+
 # ── B2: la sonda no bloquea el event loop ────────────────────────────────
 
 @pytest.mark.parametrize("kind", RECORDER_KINDS)
