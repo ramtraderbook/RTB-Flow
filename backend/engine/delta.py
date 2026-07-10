@@ -1,8 +1,57 @@
-"""Cálculo de Delta y Delta Acumulado por timeframe."""
+"""Delta and cumulative delta per timeframe, plus incremental summation."""
 
 from __future__ import annotations
 
+import math
+
 from backend.config import TIMEFRAMES
+
+
+class NeumaierSum:
+    """Incremental float summation bit-identical to built-in ``sum()``.
+
+    CPython >= 3.12 computes ``sum()`` over floats with Neumaier compensated
+    summation (gh-100425), so a plain ``acc += x`` loop is NOT bit-identical
+    to ``sum(list)``. This class replicates the interpreter's float fast path
+    element by element: feeding values in arrival order and reading ``value``
+    yields the exact same bits as ``sum()`` over the same prefix. It lets the
+    aggregator retire its full-list rescans without changing a single bit of
+    published output (fidelity/determinism invariant).
+    """
+
+    __slots__ = ("_f", "_c")
+
+    def __init__(self) -> None:
+        self._f: float = 0.0
+        self._c: float = 0.0
+
+    def add(self, x: float) -> None:
+        """Add one value, mirroring CPython's compensated update."""
+        f = self._f
+        t = f + x
+        if abs(f) >= abs(x):
+            self._c += (f - t) + x
+        else:
+            self._c += (x - t) + f
+        self._f = t
+
+    @property
+    def value(self) -> float:
+        """Current sum, bit-identical to ``sum()`` of the values added so far.
+
+        Mirrors ``sum()``'s termination: the compensation is folded in only
+        when nonzero and finite (avoids turning an infinite sum into NaN and
+        preserves signed zeros).
+        """
+        c = self._c
+        if c and math.isfinite(c):
+            return self._f + c
+        return self._f
+
+    def reset(self) -> None:
+        """Reset the accumulator to zero."""
+        self._f = 0.0
+        self._c = 0.0
 
 
 def calculate_delta(trades: list[dict]) -> float:
