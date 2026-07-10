@@ -1269,12 +1269,20 @@ async def _loop_lag_monitor() -> None:
                 continue  # una muestra por stall alcanza
             all_frames = _sys._current_frames()
             frame = all_frames.get(_loop_thread_id)
-            if frame is None:
-                continue
-            _stall_sample["stack"] = _fmt_stack(frame)
-            _stall_sample["busy"] = _busiest_non_loop_thread(all_frames)
-            _stall_sample["t"] = time.monotonic()
-            sampled_this_stall = True
+            try:
+                if frame is None:
+                    continue
+                _stall_sample["stack"] = _fmt_stack(frame)
+                _stall_sample["busy"] = _busiest_non_loop_thread(all_frames)
+                _stall_sample["t"] = time.monotonic()
+                sampled_this_stall = True
+            finally:
+                # F1 (JD r2): soltar los frames YA — si quedan ligados hasta
+                # el próximo stall, pinnean el grafo de frames de TODOS los
+                # threads (con sus f_locals: DataFrames pandas/pyarrow bajo el
+                # mismo modo de falla que se diagnostica) por horas o días.
+                # En finally para que una excepción a mitad tampoco los filtre.
+                del all_frames, frame
 
     _sampler_thread = _threading.Thread(
         target=_stall_sampler, name="loop-lag-stall-sampler", daemon=True

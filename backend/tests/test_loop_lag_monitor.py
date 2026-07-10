@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import sys
 import threading
 import time
 
@@ -109,6 +110,72 @@ def test_stall_sampler_thread_stops_when_monitor_cancelled():
         time.sleep(0.05)
     leaked = _sampler_threads()
     assert not leaked, f"sampler thread(s) leaked tras cancelar el monitor: {leaked}"
+
+
+def test_stall_sampler_releases_frame_references_after_sample():
+    """F1 (JD r2): tras completar la muestra, el sampler NO debe seguir
+    reteniendo `all_frames`/`frame` en sus locals — pinnean el grafo de frames
+    de TODOS los threads al instante del stall (con sus f_locals: DataFrames
+    pandas/pyarrow bajo el mismo modo de falla que se diagnostica) hasta el
+    PRÓXIMO stall, que puede tardar horas o días."""
+    records: list[logging.LogRecord] = []
+
+    class _Collector(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            records.append(record)
+
+    leak_observed: dict = {"value": None}
+
+    async def scenario() -> None:
+        monitor = asyncio.create_task(_loop_lag_monitor(), name="loop-lag-monitor")
+        try:
+            await asyncio.sleep(0.5)  # dejar arrancar monitor + sampler
+            _blocking_marker_sleep()  # stall >500ms → el sampler toma la muestra
+            await asyncio.sleep(0.3)  # el monitor loguea (prueba de que hubo muestra)
+
+            samplers = _sampler_threads()
+            assert samplers, "el sampler debe estar vivo durante la inspección"
+            # Inspeccionar los locals VIVOS del frame _stall_sampler: si
+            # all_frames/frame siguen ligados después del sample, el frame
+            # graph completo quedó pinneado.
+            found = False
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline and not found:
+                frames = sys._current_frames()
+                fr = frames.get(samplers[0].ident)
+                del frames  # no reproducir el bug dentro del test
+                while fr is not None and fr.f_code.co_name != "_stall_sampler":
+                    fr = fr.f_back
+                if fr is not None:
+                    loc = fr.f_locals
+                    leak_observed["value"] = (
+                        loc.get("all_frames") is not None
+                        or loc.get("frame") is not None
+                    )
+                    found = True
+                del fr
+                await asyncio.sleep(0.05)
+            assert found, "no se encontró el frame del sampler para inspeccionar"
+        finally:
+            monitor.cancel()
+            try:
+                await monitor
+            except asyncio.CancelledError:
+                pass
+
+    target_logger = logging.getLogger("backend.main")
+    handler = _Collector(level=logging.WARNING)
+    target_logger.addHandler(handler)
+    try:
+        asyncio.run(scenario())
+    finally:
+        target_logger.removeHandler(handler)
+
+    msg = " ".join(r.getMessage() for r in records if "[LOOP-LAG]" in r.getMessage())
+    assert "_blocking_marker_sleep" in msg, "precondición: el sampler tomó una muestra"
+    assert leak_observed["value"] is False, (
+        "el sampler retiene all_frames/frame tras completar la muestra"
+    )
 
 
 def _busy_executor_marker(stop: dict) -> None:
