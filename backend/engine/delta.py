@@ -1,59 +1,92 @@
-"""Delta and cumulative delta per timeframe, plus incremental summation."""
+"""Delta y delta acumulado por timeframe, más suma incremental de floats."""
 
 from __future__ import annotations
 
 import math
+import sys
 
 from backend.config import TIMEFRAMES
 
+# ¿El ``sum()`` builtin de ESTE intérprete usa suma compensada?
+# CPython >= 3.12 compensa el fast path de floats con Neumaier (gh-100425);
+# 3.11 y anteriores acumulan naive (``acc + x``). La invariante de fidelidad
+# es que el refactor incremental no cambie NI UN BIT respecto del código
+# retirado (que llamaba ``sum()``) EN EL INTÉRPRETE QUE CORRE — la
+# bit-exactitud ENTRE versiones nunca existió (el código viejo también
+# divergía entre 3.11 y 3.12 por el propio ``sum()``). Por eso la estrategia
+# se elige en runtime según ``sys.version_info``.
+_BUILTIN_SUM_COMPENSATED: bool = sys.version_info >= (3, 12)
+
 
 class NeumaierSum:
-    """Incremental float summation bit-identical to built-in ``sum()``.
+    """Suma incremental de floats bit-idéntica al ``sum()`` builtin.
 
-    CPython >= 3.12 computes ``sum()`` over floats with Neumaier compensated
-    summation (gh-100425), so a plain ``acc += x`` loop is NOT bit-identical
-    to ``sum(list)``. This class replicates the interpreter's float fast path
-    element by element: feeding values in arrival order and reading ``value``
-    yields the exact same bits as ``sum()`` over the same prefix. It lets the
-    aggregator retire its full-list rescans without changing a single bit of
-    published output (fidelity/determinism invariant).
+    Replica elemento a elemento el ``sum()`` del intérprete en ejecución:
+    compensada (Neumaier, gh-100425) en CPython >= 3.12, acumulación naive
+    en < 3.12. Alimentar valores en orden de llegada y leer ``value`` produce
+    exactamente los mismos bits que ``sum()`` sobre el mismo prefijo — incluso
+    el caso vacío (``sum([])`` retorna ``int 0``, no ``0.0``). Esto permite
+    que el agregador retire sus rescans de lista completa sin cambiar un solo
+    bit del output publicado (invariante de fidelidad/determinismo).
     """
 
-    __slots__ = ("_f", "_c")
+    __slots__ = ("_f", "_c", "_n", "_compensated")
 
-    def __init__(self) -> None:
+    def __init__(self, compensated: bool | None = None) -> None:
+        """Crea el acumulador.
+
+        Args:
+            compensated: ``None`` (default) autodetecta el intérprete.
+                Forzar ``True``/``False`` es SOLO para tests, que deben
+                ejercitar ambas ramas sin depender del intérprete local.
+        """
+        self._compensated: bool = (
+            _BUILTIN_SUM_COMPENSATED if compensated is None else compensated
+        )
         self._f: float = 0.0
         self._c: float = 0.0
+        self._n: int = 0
 
     def add(self, x: float) -> None:
-        """Add one value, mirroring CPython's compensated update."""
+        """Agrega un valor, espejando el update de ``sum()`` del intérprete."""
+        self._n += 1
         f = self._f
         t = f + x
-        if abs(f) >= abs(x):
-            self._c += (f - t) + x
-        else:
-            self._c += (x - t) + f
+        if self._compensated:
+            if abs(f) >= abs(x):
+                self._c += (f - t) + x
+            else:
+                self._c += (x - t) + f
         self._f = t
 
     @property
     def value(self) -> float:
-        """Current sum, bit-identical to ``sum()`` of the values added so far.
+        """Suma actual, bit-idéntica a ``sum()`` de los valores agregados.
 
-        Mirrors ``sum()``'s termination: the compensation is folded in only
-        when nonzero and finite (avoids turning an infinite sum into NaN and
-        preserves signed zeros).
+        Sin valores retorna ``int 0`` (como ``sum([])``). En la rama
+        compensada espeja la terminación de ``sum()``: la compensación se
+        pliega solo cuando es no-cero y finita (evita convertir una suma
+        infinita en NaN y preserva ceros con signo).
         """
+        if self._n == 0:
+            return 0  # sum([]) retorna int 0, no 0.0
+        if not self._compensated:
+            return self._f
         c = self._c
         if c and math.isfinite(c):
             return self._f + c
         return self._f
 
     def reset(self) -> None:
-        """Reset the accumulator to zero."""
+        """Reinicia el acumulador a cero (conserva la estrategia elegida)."""
         self._f = 0.0
         self._c = 0.0
+        self._n = 0
 
 
+# OJO: sin llamadores en producción — se conserva a propósito como ORÁCULO de
+# bit-exactitud para test_aggregator_incremental_fidelity.py y el profiling
+# offline (scripts/profile_aggregator_stacking.py). NO borrar.
 def calculate_delta(trades: list[dict]) -> float:
     """Calcula el delta (compras agresivas - ventas agresivas) de una lista de trades.
 

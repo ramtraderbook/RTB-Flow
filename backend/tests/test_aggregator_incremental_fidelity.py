@@ -22,7 +22,10 @@ from __future__ import annotations
 
 import asyncio
 import random
+import sys
 import time
+
+import pytest
 
 from backend.engine.aggregator import TimeframeAggregator, _TimeframeBuffer
 from backend.engine.delta import DeltaAccumulator, NeumaierSum, calculate_delta
@@ -57,25 +60,89 @@ def _feed(agg: TimeframeAggregator, trades: list[dict]) -> None:
 # NeumaierSum: incremental reads must equal built-in sum() on every prefix
 # ---------------------------------------------------------------------------
 
+def _naive_sum(values: list[float]) -> float:
+    """Oráculo del ``sum()`` de CPython < 3.12: acumulación naive (acc + x)."""
+    acc: float = 0
+    for x in values:
+        acc = acc + x
+    return acc
+
+
+def _rand_values(seed: int, n: int = 5_000) -> list[float]:
+    rng = random.Random(seed)
+    return [rng.uniform(-1e9, 1e9) * (10.0 ** rng.randint(-12, 12))
+            for _ in range(n)]
+
+
 class TestNeumaierSum:
     def test_prefix_reads_bit_exact_vs_builtin_sum(self) -> None:
-        rng = random.Random(2024)
-        values = [rng.uniform(-1e9, 1e9) * (10.0 ** rng.randint(-12, 12))
-                  for _ in range(5_000)]
+        # Autodetección: en el intérprete que corre, el default DEBE ser
+        # bit-idéntico al sum() builtin real (sea 3.11 naive o >=3.12
+        # compensado). Este test es el contrato principal de fidelidad.
+        values = _rand_values(2024)
         acc = NeumaierSum()
         for i, x in enumerate(values, start=1):
             acc.add(x)
             if i % 137 == 0 or i == len(values):
                 assert acc.value == sum(values[:i]), f"diverged at prefix {i}"
 
+    def test_default_strategy_tracks_running_interpreter(self) -> None:
+        # El default debe elegir la rama según el intérprete en ejecución:
+        # compensada en >=3.12 (gh-100425), naive en <3.12.
+        assert NeumaierSum()._compensated is (sys.version_info >= (3, 12))
+
+    def test_naive_branch_bit_exact_vs_311_sum_semantics(self) -> None:
+        # Rama forzada <3.12: en CPython 3.11 sum() es un loop naive
+        # (pre gh-100425). No podemos invocar un 3.11 real acá, así que el
+        # oráculo es el loop naive explícito — que ES la semántica 3.11.
+        values = _rand_values(7331)
+        acc = NeumaierSum(compensated=False)
+        for i, x in enumerate(values, start=1):
+            acc.add(x)
+            if i % 137 == 0 or i == len(values):
+                assert acc.value == _naive_sum(values[:i]), f"diverged at prefix {i}"
+
+    @pytest.mark.skipif(sys.version_info < (3, 12),
+                        reason="el sum() compensado existe desde 3.12")
+    def test_compensated_branch_bit_exact_vs_builtin_sum(self) -> None:
+        # Rama forzada >=3.12 contra el sum() REAL del intérprete (no un
+        # oráculo reimplementado): solo corre donde sum() es compensado.
+        values = _rand_values(1337)
+        acc = NeumaierSum(compensated=True)
+        for i, x in enumerate(values, start=1):
+            acc.add(x)
+            if i % 137 == 0 or i == len(values):
+                assert acc.value == sum(values[:i]), f"diverged at prefix {i}"
+
+    def test_branches_actually_differ(self) -> None:
+        # Guard de honestidad: si ambas ramas dieran los mismos bits para
+        # todo input, el condicional sería teatro. Este input los separa.
+        values = [1e16, 1.0, 1.0, -1e16]
+        comp = NeumaierSum(compensated=True)
+        naive = NeumaierSum(compensated=False)
+        for x in values:
+            comp.add(x)
+            naive.add(x)
+        assert comp.value == 2.0
+        assert naive.value != comp.value
+
+    def test_empty_value_matches_builtin_sum_empty(self) -> None:
+        # sum([]) retorna int 0 (no 0.0) — el acumulador vacío también debe.
+        for compensated in (True, False):
+            acc = NeumaierSum(compensated=compensated)
+            assert acc.value == sum([])
+            assert type(acc.value) is type(sum([]))
+
     def test_reset(self) -> None:
-        acc = NeumaierSum()
-        acc.add(1e300)
-        acc.add(-1e300)
-        acc.reset()
-        assert acc.value == 0.0
-        acc.add(0.1)
-        assert acc.value == sum([0.1])
+        for compensated in (True, False):
+            acc = NeumaierSum(compensated=compensated)
+            acc.add(1e300)
+            acc.add(-1e300)
+            acc.reset()
+            assert acc.value == sum([])
+            assert type(acc.value) is type(sum([]))
+            acc.add(0.1)
+            assert acc.value == sum([0.1])
 
 
 # ---------------------------------------------------------------------------
@@ -100,10 +167,15 @@ class TestBitExactness:
         assert buf.get_close_vwap() == calculate_vwap(trades)
 
     def test_empty_buffer_reads_zero(self) -> None:
+        # El caso vacío también se contrasta contra el ORÁCULO, no contra un
+        # literal: calculate_delta([]) retorna int 0 (sum([]) es int), y el
+        # buffer debe reproducirlo bit a bit, tipo incluido.
         buf = _TimeframeBuffer("5m", 300)
         buf.reset(0)
-        assert buf.get_delta() == 0.0
-        assert buf.get_close_vwap() == 0.0
+        assert buf.get_delta() == calculate_delta([])
+        assert type(buf.get_delta()) is type(calculate_delta([]))
+        assert buf.get_close_vwap() == calculate_vwap([])
+        assert type(buf.get_close_vwap()) is type(calculate_vwap([]))
         assert buf.trade_count == 0
 
     def test_get_current_state_bit_exact_all_timeframes(self) -> None:
