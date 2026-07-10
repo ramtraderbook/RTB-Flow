@@ -631,7 +631,16 @@ class EntryTimesParityResult:
     a ``WarmupMismatchError`` is raised before this result is ever returned —
     this field only reaches a caller when the mismatch was explicitly
     allowed, as a visible reminder that ``.matches`` is not fully trustworthy
-    here."""
+    here.
+
+    JD-R3-002 FIX 2: this is now ``False`` (not a mismatch) whenever
+    ``compare_entry_times`` successfully resolved the cache's
+    ``chunk_start_day`` metadata and ran a WARMUP-MATCHED fresh replay
+    instead of cold-starting — the comparison is apples-to-apples in that
+    case, so a production cache with ``warmup_days > 0`` can be certified
+    without ``allow_warmup_mismatch=True``. It remains ``True`` only when no
+    warmup-matched replay could be built (legacy cache missing
+    ``chunk_start_day``, or ``fresh_lane='harness'``)."""
 
     @property
     def matches(self) -> bool:
@@ -750,6 +759,7 @@ def _run_fresh_replay_via_engine(
     leverage: int = 5,
     slippage_pct: float = 0.01,
     taker_fee: float = 0.00055,
+    warmup_start_date: str | None = None,
 ) -> Any:
     """Run ONE strategy over ``[date_from, date_to]`` through the PRODUCTION
     ``nautilus_trader.backtest.engine.BacktestEngine`` (compat execution mode)
@@ -766,8 +776,24 @@ def _run_fresh_replay_via_engine(
     THIRD thing. Returns the strategy instance (trade history readable via
     ``strategy._sim.trade_history``, same convention as
     ``_entry_times_from_strategy``).
+
+    JD-R3-002 FIX 2 (warmup-matched fresh lane): when *warmup_start_date* is
+    given (the cache's ``chunk_start_day`` for *date_from* — see
+    ``compare_entry_times``), every day in ``[warmup_start_date, date_from)``
+    is replayed FIRST, through the SAME engine/strategy, before the requested
+    ``[date_from, date_to]`` window — mirroring exactly how the cache build
+    seeds indicator state (``build_nautilus_cache`` replays the whole
+    ``[chunk_start_day, day]`` window continuously through one engine).
+    Warmup days with missing parquet are SKIPPED with a warning (mirroring
+    the build's own tolerant skip of absent days — see
+    ``spot_check_day_against_fresh``'s identical policy), not treated as a
+    hard failure; only the REQUESTED ``[date_from, date_to]`` days raise on
+    missing data. The strategy may book trades during the warmup replay too
+    (same as the cache build's throwaway build-time strategy) — the caller
+    (``compare_entry_times``) filters those out of the returned entry times,
+    keeping only entries at/after *date_from*.
     """
-    from datetime import datetime, timezone
+    from datetime import datetime, timedelta, timezone
 
     import pandas as pd
 
@@ -778,8 +804,27 @@ def _run_fresh_replay_via_engine(
     data_dir = Path(data_dir)
 
     dates = _requested_dates(date_from, date_to)
+
+    warmup_dates: list[str] = []
+    if warmup_start_date is not None:
+        from datetime import date as _date
+
+        warmup_d = _date.fromisoformat(warmup_start_date)
+        target_d = _date.fromisoformat(date_from)
+        if warmup_d > target_d:
+            raise SpotCheckError(
+                f"warmup_start_date {warmup_start_date} is after date_from {date_from} — "
+                "corrupt cache metadata.",
+                day=date_from,
+            )
+        while warmup_d < target_d:
+            warmup_dates.append(warmup_d.isoformat())
+            warmup_d += timedelta(days=1)
+
     replay_start_ms = int(
-        datetime.strptime(dates[0], "%Y-%m-%d").replace(tzinfo=timezone.utc).timestamp() * 1000
+        datetime.strptime(
+            warmup_dates[0] if warmup_dates else dates[0], "%Y-%m-%d"
+        ).replace(tzinfo=timezone.utc).timestamp() * 1000
     )
 
     # Full canonical actor plan (superset) is applied inside _build_parity_engine
@@ -814,6 +859,33 @@ def _run_fresh_replay_via_engine(
     noop_snapper = _NoopSnapper()
 
     try:
+        for day in warmup_dates:
+            agg_path = data_dir / symbol / "aggTrades" / f"{day}.parquet"
+            if not agg_path.exists():
+                # Mirrors the cache build's own tolerant skip of an absent
+                # warmup-day parquet (see build_nautilus_cache /
+                # spot_check_day_against_fresh) — a missing warmup day is a
+                # data gap the build already tolerated, not a hard failure
+                # here either. Only the REQUESTED days below raise.
+                _log.warning(
+                    "compare_entry_times warmup replay: day %s parquet missing — "
+                    "skipped, mirroring the cache build's own skip of absent days.",
+                    day,
+                )
+                continue
+            df = pd.read_parquet(str(agg_path))
+            df = df.sort_values("timestamp", kind="mergesort").reset_index(drop=True)
+            outcome = replay_one_day(
+                engine=engine,
+                snapper=noop_snapper,
+                instrument=instrument,
+                df=df,
+                trade_ticks_from_df=trade_ticks_from_df,
+                bars_from_df=bars_from_df,
+            )
+            if not outcome.ok:
+                raise SpotCheckError(f"Fresh engine warmup replay failed for {day}: {outcome.error}", day=day)
+
         for day in dates:
             agg_path = data_dir / symbol / "aggTrades" / f"{day}.parquet"
             if not agg_path.exists():
@@ -862,6 +934,53 @@ def _run_fresh_replay_via_engine(
             # (finalize_engine's own contract propagates end() failures when
             # no on_error sink is passed; see its docstring).
             engine.dispose()
+
+
+def _resolve_chunk_start_day(
+    *,
+    cache_dir: Path,
+    symbol: str,
+    date_from: str,
+) -> str | None:
+    """Resolve the build-time ``chunk_start_day`` metadata for *date_from*'s
+    cached day (JD-R3-002 FIX 2).
+
+    Returns ``None`` when the cache is missing for *date_from*, or when the
+    cached day predates ``chunk_start_day`` being recorded (legacy caches) —
+    both cases fall back to the OLD fail-closed warmup-mismatch handling in
+    ``compare_entry_times``, since a warmup-matched replay cannot be built
+    without knowing where the build's warmup window started.
+
+    Uses the DEFAULT actor plan / no imbalance-warmup override to resolve the
+    ``CacheContext`` — this matches what ``evaluate_from_nautilus_cache``
+    resolves internally for the ``compat_fixed_slippage`` cache lane
+    ``compare_entry_times`` always uses. If the cache was built with a
+    non-default imbalance-warmup config, the ``CacheKey`` here would miss
+    (day_cache is None) and this simply returns ``None``, falling back safely
+    to the legacy path rather than resolving a wrong day.
+    """
+    from backend_nautilus.backtest.cache import CacheKey, CacheStorage
+    from backend_nautilus.backtest.nautilus_cache_evaluator import _resolve_cache_context
+
+    context = _resolve_cache_context(
+        symbol=symbol,
+        execution_mode="compat_fixed_slippage",
+        imbalance_warmup_enabled=False,
+        imbalance_warmup_lookback_days=0,
+    )
+    storage = CacheStorage(Path(cache_dir))
+    key = CacheKey(
+        date=date_from,
+        symbol=context.symbol,
+        code_hash=context.code_hash,
+        actor_plan_hash=context.actor_plan_hash,
+        execution_mode=context.execution_mode,
+        engine_order_hash=context.engine_order_hash,
+    )
+    day_cache = storage.load(key)
+    if day_cache is None:
+        return None
+    return day_cache.metadata.get("chunk_start_day")
 
 
 def compare_entry_times(
@@ -983,6 +1102,35 @@ def compare_entry_times(
         cache_warmup_days = _raw_warmup_days
         warmup_mismatch = any(int(d) > 0 for d in cache_warmup_days)
         _warmup_metadata_missing = False
+    # JD-R3-002 FIX 2: before failing closed, try to give the fresh lane a
+    # WARMUP-MATCHED replay instead — resolve the cache's build-time
+    # ``chunk_start_day`` for date_from and replay that same warmup window
+    # through the fresh engine lane first. This makes the comparison apples-
+    # to-apples for a correctly-built production cache (warmup_days > 0),
+    # letting the gate PASS it instead of only ever being usable with
+    # ``allow_warmup_mismatch=True`` (which reports an untrusted result).
+    # Only supported for fresh_lane="engine" — the harness lane has no
+    # warmup-replay parameter and keeps the old fail-closed behavior.
+    warmup_start_date: str | None = None
+    if warmup_mismatch and fresh_lane == "engine":
+        warmup_start_date = _resolve_chunk_start_day(
+            cache_dir=cache_dir, symbol=symbol, date_from=date_from
+        )
+        if warmup_start_date is not None and warmup_start_date < date_from:
+            _log.info(
+                "compare_entry_times(%s): cache warmup detected — running a "
+                "WARMUP-MATCHED fresh replay from chunk_start_day=%s through "
+                "date_from=%s before comparing, instead of failing closed.",
+                strategy_name,
+                warmup_start_date,
+                date_from,
+            )
+            # A warmup-matched replay closes the cold-start gap FIX 4 guards
+            # against — this is no longer a "mismatch" for reporting purposes.
+            warmup_mismatch = False
+        else:
+            warmup_start_date = None
+
     if warmup_mismatch:
         if _warmup_metadata_missing:
             _log.warning(
@@ -1001,11 +1149,12 @@ def compare_entry_times(
             _log.warning(
                 "compare_entry_times(%s): cache was built with warmup_days=%s, but "
                 "the fresh replay lane in this function cold-starts at "
-                "date_from=%s with NO warmup-tick replay. Any entry-time "
-                "divergence reported below may be a warmup-state artifact of this "
-                "parity check, not necessarily an evaluator bug — verify against "
-                "a warmup-matched fresh replay before treating a mismatch as a "
-                "regression.",
+                "date_from=%s with NO warmup-tick replay (no chunk_start_day "
+                "metadata found to build a warmup-matched replay — legacy cache "
+                "or fresh_lane='harness'). Any entry-time divergence reported "
+                "below may be a warmup-state artifact of this parity check, not "
+                "necessarily an evaluator bug — verify against a warmup-matched "
+                "fresh replay before treating a mismatch as a regression.",
                 strategy_name,
                 cache_warmup_days,
                 date_from,
@@ -1014,7 +1163,9 @@ def compare_entry_times(
             raise WarmupMismatchError(
                 f"compare_entry_times({strategy_name}): cache warmup_days="
                 f"{'<missing metadata>' if _warmup_metadata_missing else cache_warmup_days} "
-                f"but the fresh lane cold-starts with no warmup replay. "
+                f"but the fresh lane cold-starts with no warmup replay, and no "
+                f"chunk_start_day metadata was found to build a warmup-matched "
+                f"replay instead (legacy cache, or fresh_lane='harness'). "
                 f"Fail-closed by default (Round-2 JD FIX 4 / JD-A-005) — "
                 f"pass allow_warmup_mismatch=True to get a best-effort result "
                 f"anyway (see WarmupMismatchError docstring)."
@@ -1058,8 +1209,22 @@ def compare_entry_times(
             leverage=leverage,
             slippage_pct=slippage_pct,
             taker_fee=taker_fee,
+            warmup_start_date=warmup_start_date,
         )
     fresh_entry_times = _entry_times_from_strategy(fresh_strategy)
+
+    if warmup_start_date is not None:
+        # The warmup-matched replay may have booked trades DURING the
+        # warmup window itself (mirrors the cache build's own throwaway
+        # build-time strategy) — the cache-eval lane never evaluates
+        # anything before date_from, so those warmup-period entries must be
+        # excluded from the comparison, keeping it apples-to-apples.
+        from datetime import datetime, timezone
+
+        _date_from_ms = datetime.strptime(date_from, "%Y-%m-%d").replace(
+            tzinfo=timezone.utc
+        ).timestamp() * 1000
+        fresh_entry_times = [t for t in fresh_entry_times if t >= _date_from_ms]
 
     return EntryTimesParityResult(
         strategy_name=strategy_name,
