@@ -233,6 +233,72 @@ describe('NautilusPanel', () => {
     expect(screen.getByText('BY MARKET MODE')).toBeInTheDocument()
   })
 
+  it('does not switch away from a live run when a history row is clicked (FIX-3)', async () => {
+    const seen = { oldResult: false }
+    global.fetch = vi.fn(async (url, init) => {
+      const path = typeof url === 'string' ? url : url.toString()
+      const method = (init?.method ?? 'GET').toUpperCase()
+
+      if (path.includes('/runs/run-old/result')) {
+        seen.oldResult = true
+        return makeJsonResponse({ run_id: 'run-old', strategy: 'old_strat', trades: [], metrics: {} })
+      }
+      if (path.includes('/runs/run-live/status')) {
+        return makeJsonResponse({
+          status: 'running',
+          progress_pct: 10,
+          strategy: 'momentum_long.yaml',
+          date_from: '2026-03-10',
+          date_to: '2026-03-10',
+        })
+      }
+      if (path.endsWith('/run') && method === 'POST') {
+        return makeJsonResponse({
+          run_id: 'run-live',
+          status: 'running',
+          strategy: 'momentum_long.yaml',
+          date_from: '2026-03-10',
+          date_to: '2026-03-10',
+        })
+      }
+      if (path.endsWith('/strategies')) return makeJsonResponse({ strategies: ['momentum_long.yaml'] })
+      if (path.endsWith('/runs')) {
+        return makeJsonResponse([
+          {
+            run_id: 'run-old',
+            status: 'done',
+            strategy: 'old_strat',
+            date_from: '2026-03-01',
+            date_to: '2026-03-01',
+            result_class: 'VALIDATED',
+          },
+        ])
+      }
+      return makeJsonResponse({}, false)
+    })
+
+    render(<NautilusPanel />)
+    await screen.findByText('momentum_long.yaml')
+    // The finished run shows in history and is selectable while idle.
+    const idleRow = await screen.findByText('old_strat')
+    expect(idleRow.closest('button')).not.toBeDisabled()
+
+    // Launch a run — it stays 'running' (poll callback captured, never fired).
+    fireEvent.click(screen.getByRole('button', { name: 'RUN BACKTEST' }))
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: 'RUNNING…' })).toBeDisabled()
+    })
+
+    // History rows go inert; clicking one must NOT repoint runId or fetch its result.
+    const liveRow = screen.getByText('old_strat').closest('button')
+    expect(liveRow).toBeDisabled()
+    fireEvent.click(liveRow)
+
+    expect(seen.oldResult).toBe(false)
+    // RUN stays disabled — no double-launch, poll target unchanged.
+    expect(screen.getByRole('button', { name: 'RUNNING…' })).toBeDisabled()
+  })
+
   it('renders TRADES (0) section with an explicit empty-state message when result has 0 trades', async () => {
     global.fetch = makeFetch({ trades: [] })
 

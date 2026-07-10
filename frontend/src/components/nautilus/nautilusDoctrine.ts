@@ -38,6 +38,18 @@ export interface DoctrineConfig {
   parityReport: boolean
   /** Days inside [from, to] with no aggTrades on disk. Known before the run. */
   daysMissing?: string[]
+  /**
+   * Whether the day list could actually be loaded from the backend. Defaults to
+   * true (current behavior). When false, missing days CANNOT be ruled out, so a
+   * VALIDATED prediction must not claim to be certain-clean.
+   */
+  coverageKnown?: boolean
+  /** Extra submit latency (ms). Part of a preset's known state (FIX-8). */
+  insertLatencyMs?: number
+  /** Extra cancel latency (ms). Part of a preset's known state (FIX-8). */
+  cancelLatencyMs?: number
+  /** Imbalance warmup (days). Part of a preset's known state (FIX-8). */
+  imbalanceWarmupDays?: number
 }
 
 // ── Result classes ────────────────────────────────────────────────────────────
@@ -159,10 +171,30 @@ export function predictResultClass(cfg: DoctrineConfig): Prediction {
   }
 
   if (demoted.length > 0) {
-    return { resultClass: 'EXPERIMENTAL', certain: true, reasons: demoted, demotionRisks: [] }
+    // FIX-6: even an already-demoted EXPERIMENTAL native run can be dragged to
+    // BLOCKED by the parity override. When parity is on, this is NOT certain.
+    const experimentalRisks: string[] = []
+    if (cfg.parityReport) {
+      experimentalRisks.push(
+        'Parity report is on: if native and compat fills diverge, the result is downgraded to BLOCKED.',
+      )
+    }
+    return {
+      resultClass: 'EXPERIMENTAL',
+      certain: experimentalRisks.length === 0,
+      reasons: demoted,
+      demotionRisks: experimentalRisks,
+    }
   }
 
   reasons.push('Fresh tick replay with native fills — the only configuration that can reach VALIDATED.')
+
+  // FIX-1c: coverage could not be verified — missing days cannot be ruled out.
+  if (cfg.coverageKnown === false) {
+    demotionRisks.push(
+      'Data coverage is unknown (the day list could not be loaded), so missing days cannot be ruled out.',
+    )
+  }
 
   if (cfg.plannerMode === 'warn') {
     demotionRisks.push(
@@ -272,7 +304,8 @@ export function configProblems(cfg: DoctrineConfig): ConfigProblem[] {
     problems.push({
       field: 'maxTicks',
       severity: 'warning',
-      message: 'Max Ticks truncates the replay. Any value here caps the result at EXPERIMENTAL.',
+      message:
+        'Max Ticks truncates the replay. In a fresh native replay, any value here caps the result at EXPERIMENTAL.',
     })
   }
 
@@ -307,6 +340,22 @@ export function configProblems(cfg: DoctrineConfig): ConfigProblem[] {
 
 // ── Presets: the promotion ladder, as three buttons ───────────────────────────
 
+/**
+ * A preset is a KNOWN state: applying it must define every fidelity-vs-baseline
+ * knob, not just the doctrine-relevant ones, so a leftover value can never
+ * survive an apply or fake a "matches preset" badge (FIX-8). Maker fee is
+ * deliberately NOT here — it is a user economic input, not a baseline knob.
+ */
+export interface PresetConfig
+  extends Pick<
+    DoctrineConfig,
+    'executionMode' | 'plannerMode' | 'cacheMode' | 'maxTicks' | 'latencyMs' | 'legacyBarExits' | 'parityReport'
+  > {
+  insertLatencyMs: number
+  cancelLatencyMs: number
+  imbalanceWarmupDays: number
+}
+
 export interface Preset {
   id: string
   name: string
@@ -314,10 +363,7 @@ export interface Preset {
   /** When a trader should reach for this. */
   when: string
   yields: ResultClass
-  config: Pick<
-    DoctrineConfig,
-    'executionMode' | 'plannerMode' | 'cacheMode' | 'maxTicks' | 'latencyMs' | 'legacyBarExits' | 'parityReport'
-  >
+  config: PresetConfig
 }
 
 export const PRESETS: Preset[] = [
@@ -335,6 +381,9 @@ export const PRESETS: Preset[] = [
       latencyMs: 0,
       legacyBarExits: false,
       parityReport: false,
+      insertLatencyMs: 0,
+      cancelLatencyMs: 0,
+      imbalanceWarmupDays: 0,
     },
   },
   {
@@ -351,11 +400,14 @@ export const PRESETS: Preset[] = [
       latencyMs: 0,
       legacyBarExits: false,
       parityReport: false,
+      insertLatencyMs: 0,
+      cancelLatencyMs: 0,
+      imbalanceWarmupDays: 0,
     },
   },
   {
     id: 'stress',
-    name: 'Stress de latencia',
+    name: 'Latency stress',
     tagline: 'How optimistic was that edge?',
     when: 'Your finalist came back VALIDATED at zero latency. Re-run it with a realistic 50 ms round-trip and see how much of the edge survives.',
     yields: 'VALIDATED',
@@ -367,22 +419,31 @@ export const PRESETS: Preset[] = [
       latencyMs: 50,
       legacyBarExits: false,
       parityReport: false,
+      insertLatencyMs: 0,
+      cancelLatencyMs: 0,
+      imbalanceWarmupDays: 0,
     },
   },
   {
     id: 'debug',
-    name: 'Debug de fills',
-    tagline: 'Compare the two fill engines',
-    when: 'A native run and a compat run disagree. Run this, then diff the trades against the native run to find where the fills part ways.',
-    yields: 'COMPAT',
+    name: 'Fill debug',
+    tagline: 'Native run with the parity check on',
+    when: 'You suspect the native and compat fill engines disagree. This runs a native replay with the parity check ON — if the two diverge beyond tolerance the result is BLOCKED rather than trusted. Then diff it against a separate compat run to see where the fills part ways.',
+    yields: 'VALIDATED',
     config: {
-      executionMode: 'compat_fixed_slippage',
-      plannerMode: 'compat',
+      // FIX-5 (option B): the parity diagnostic only runs under native fills; the
+      // engine records "skipped_not_native_mode" in compat, so the old compat
+      // preset advertised a no-op. Native + parity is where divergence is caught.
+      executionMode: 'nautilus_trade_fill',
+      plannerMode: 'strict',
       cacheMode: 'none',
       maxTicks: null,
       latencyMs: 0,
       legacyBarExits: false,
       parityReport: true,
+      insertLatencyMs: 0,
+      cancelLatencyMs: 0,
+      imbalanceWarmupDays: 0,
     },
   },
 ]
@@ -398,7 +459,11 @@ export function matchPreset(cfg: DoctrineConfig): Preset | null {
         (p.config.maxTicks ?? null) === (cfg.maxTicks ?? null) &&
         p.config.latencyMs === cfg.latencyMs &&
         p.config.legacyBarExits === cfg.legacyBarExits &&
-        p.config.parityReport === cfg.parityReport,
+        p.config.parityReport === cfg.parityReport &&
+        // FIX-8: a leftover fidelity knob must break the "matches preset" badge.
+        (p.config.insertLatencyMs ?? 0) === (cfg.insertLatencyMs ?? 0) &&
+        (p.config.cancelLatencyMs ?? 0) === (cfg.cancelLatencyMs ?? 0) &&
+        (p.config.imbalanceWarmupDays ?? 0) === (cfg.imbalanceWarmupDays ?? 0),
     ) ?? null
   )
 }

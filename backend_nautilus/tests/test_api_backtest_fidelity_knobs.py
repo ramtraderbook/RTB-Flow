@@ -203,6 +203,60 @@ def test_latency_boundary_values_are_accepted(client, tmp_path):
     assert _flag_value(cmd, "--latency-ms") == "60000.0"
 
 
+# ── FIX-4: non-finite (NaN / Infinity) must be rejected, not silently accepted ──
+
+
+def _run_raw(client, tmp_path, field, token):
+    """POST /run with a raw JSON body so we can smuggle a bare NaN/Infinity token.
+
+    `json=` cannot emit these tokens; we build the body string by hand and post it
+    with an explicit content-type. Returns (response, popen_mock).
+    """
+    import backend_nautilus.api.backtest_routes as routes_mod
+
+    mock_proc = MagicMock(pid=31338)
+    mock_proc.poll.return_value = None
+
+    raw = (
+        '{"strategy": "momentum_long", "date_from": "2026-03-10", '
+        f'"date_to": "2026-03-10", "{field}": {token}}}'
+    )
+    with (
+        patch.object(routes_mod, "_strategy_exists", return_value=True),
+        patch.object(routes_mod, "_check_data_available", return_value=["2026-03-10"]),
+        patch.object(routes_mod, "_RESULTS_DIR", tmp_path),
+        patch.object(routes_mod, "_LOGS_DIR", tmp_path),
+        patch("subprocess.Popen", return_value=mock_proc) as popen,
+    ):
+        resp = client.post(
+            f"{_BASE}/run",
+            content=raw,
+            headers={"content-type": "application/json"},
+        )
+    return resp, popen
+
+
+@pytest.mark.parametrize(
+    "field",
+    ["latency_ms", "insert_latency_ms", "cancel_latency_ms", "maker_fees_pct"],
+)
+@pytest.mark.parametrize("token", ["NaN", "Infinity", "-Infinity"])
+def test_non_finite_knob_rejected_with_400(client, tmp_path, field, token):
+    """NaN passes `< 0 or > MAX` (NaN comparisons are False) — must be rejected."""
+    resp, popen = _run_raw(client, tmp_path, field, token)
+    assert resp.status_code == 400, resp.text
+    popen.assert_not_called()
+
+
+@pytest.mark.parametrize("field", ["capital", "slippage_pct", "fees_pct"])
+@pytest.mark.parametrize("token", ["NaN", "Infinity"])
+def test_non_finite_core_param_rejected_with_400(client, tmp_path, field, token):
+    """The pre-existing core float bounds shared the same NaN-bypass flaw."""
+    resp, popen = _run_raw(client, tmp_path, field, token)
+    assert resp.status_code == 400, resp.text
+    popen.assert_not_called()
+
+
 # ── GET /data-range ───────────────────────────────────────────────────────────
 
 def test_data_range_reports_days_with_internal_holes(client, tmp_path):

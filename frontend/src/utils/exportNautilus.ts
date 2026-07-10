@@ -48,17 +48,43 @@ function escapeCell(value: unknown): string {
 }
 
 /**
+ * Provenance columns appended to a tagged export so a SCREENING (Cribado) CSV can
+ * never be mistaken, once separated from the UI, for a real profitable run.
+ */
+export interface TradesCsvMeta {
+  result_class?: string
+  execution_mode?: string
+}
+
+/**
  * Serialize a trades array to CSV.
  *
  * @param trades - Array of trade objects.
+ * @param meta   - Optional provenance (result_class, execution_mode). When given,
+ *   two trailing columns are appended so the trust level travels with the file.
+ *   Omitting it preserves the exact legacy schema (TRADE_COLUMNS only).
  * @returns CSV string with CRLF line endings (header + one row per trade).
  */
-export function tradesToCsv(trades: TradeRow[] = []): string {
-  const header = TRADE_COLUMNS.join(',')
-  const rows = trades.map((t) =>
-    TRADE_COLUMNS.map((col) => escapeCell(t[col])).join(',')
-  )
+export function tradesToCsv(trades: TradeRow[] = [], meta?: TradesCsvMeta): string {
+  const columns = meta ? [...TRADE_COLUMNS, 'result_class', 'execution_mode'] : TRADE_COLUMNS
+  const header = columns.join(',')
+  const rows = trades.map((t) => {
+    const cells = TRADE_COLUMNS.map((col) => escapeCell(t[col]))
+    if (meta) {
+      cells.push(escapeCell(meta.result_class), escapeCell(meta.execution_mode))
+    }
+    return cells.join(',')
+  })
   return [header, ...rows].join('\r\n')
+}
+
+/**
+ * Filename for a trades CSV export. A SCREENING run is prefixed so its file is
+ * visibly untrustworthy at a glance in the download list (FIX-2 / B-003).
+ */
+export function tradesCsvFilename(strategy: string | undefined, resultClass?: string): string {
+  const prefix = resultClass === 'SCREENING' ? 'SCREENING_' : ''
+  return `${prefix}${strategy || 'backtest'}_trades.csv`
 }
 
 /**

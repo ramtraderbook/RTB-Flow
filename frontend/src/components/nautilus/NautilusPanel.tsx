@@ -34,6 +34,10 @@ const VALIDATION_PRESET = PRESETS.find((p) => p.id === 'validation')!
 export default function NautilusPanel() {
   const [config, setConfig] = useState<FormConfig>(DEFAULT_CONFIG)
   const [dataRange, setDataRange] = useState<DataRange | null>(null)
+  // FIX-1: a failed getDataRange() must be DISTINGUISHABLE from success. When the
+  // day list could not be loaded, coverage is unknown and the trust preview must
+  // not claim VALIDATED-certain-clean. Defaults true (= current behavior).
+  const [coverageKnown, setCoverageKnown] = useState(true)
 
   const [runId, setRunId] = useState<string | null>(null)
   const [runStatus, setRunStatus] = useState<RunStatus | null>(null)
@@ -63,8 +67,15 @@ export default function NautilusPanel() {
   // Load data range + run history on mount.
   useEffect(() => {
     getDataRange()
-      .then(setDataRange)
-      .catch(() => {})
+      .then((dr) => {
+        setDataRange(dr)
+        setCoverageKnown(true)
+      })
+      .catch(() => {
+        // Backend unreachable / 500 / missing dir — coverage is UNKNOWN, not empty.
+        setDataRange(null)
+        setCoverageKnown(false)
+      })
     refreshRuns()
   }, [refreshRuns])
 
@@ -174,8 +185,19 @@ export default function NautilusPanel() {
     setConfig((prev) => applyPreset(prev, VALIDATION_PRESET))
   }
 
+  const isRunning = runStatus?.status === 'running' || runStatus?.status === 'queued'
+  const isDone = runStatus?.status === 'done'
+
   // Load a past run's result for viewing, keeping the current config intact.
+  //
+  // FIX-3: while a run is in flight, selecting another run from history used to
+  // clobber the live state — it never cleared pollTimer, flipped isRunning off
+  // (re-enabling RUN → double launch), repointed runId (so CANCEL would delete the
+  // wrong run) and let the live poll overwrite the selected view. History browsing
+  // is therefore DISABLED during an active run (RunHistory renders it inert with an
+  // explanation); this guard is the belt-and-suspenders backstop.
   const handleSelectRun = async (id: string) => {
+    if (isRunning) return
     try {
       const snapshot = runs.find((r) => r.run_id === id)
       if (snapshot) setRunStatus(snapshot)
@@ -186,9 +208,6 @@ export default function NautilusPanel() {
       setLaunchError(`Could not load run ${id}: ${(e as Error).message}`)
     }
   }
-
-  const isRunning = runStatus?.status === 'running' || runStatus?.status === 'queued'
-  const isDone = runStatus?.status === 'done'
 
   return (
     <div
@@ -237,6 +256,7 @@ export default function NautilusPanel() {
           isRunning={isRunning}
           launching={launching}
           dataRange={dataRange}
+          coverageKnown={coverageKnown}
           launchError={launchError}
         />
 
@@ -259,6 +279,7 @@ export default function NautilusPanel() {
           activeRunId={runId}
           onSelect={handleSelectRun}
           onRefresh={refreshRuns}
+          disabled={isRunning}
         />
       </div>
     </div>

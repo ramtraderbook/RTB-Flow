@@ -19,9 +19,11 @@ vi.mock('./nautilusApi', () => ({
 function Harness({
   initial,
   onRun = () => {},
+  coverageKnown = true,
 }: {
   initial?: Partial<FormConfig>
   onRun?: (payload: RunRequest) => void
+  coverageKnown?: boolean
 }) {
   const [config, setConfig] = useState<FormConfig>({ ...DEFAULT_CONFIG, ...initial })
   return (
@@ -33,6 +35,7 @@ function Harness({
       isRunning={false}
       launching={false}
       dataRange={null}
+      coverageKnown={coverageKnown}
       launchError={null}
     />
   )
@@ -45,7 +48,9 @@ beforeEach(() => {
 describe('ConfigForm — presets', () => {
   it('clicking the Cribado preset sets cache + compat and the trust preview shows SCREENING', () => {
     render(<Harness />)
-    fireEvent.click(screen.getByText('Cribado').closest('button')!)
+    // Anchor on the preset's unique tagline: the word "Cribado" now also appears in
+    // the LADDER_INTRO onboarding (FIX-12), so target the preset button directly.
+    fireEvent.click(screen.getByText('Fast filter — does it even fire?').closest('button')!)
 
     // Trust preview reflects the SCREENING prediction (unique headline).
     expect(screen.getByText('Signals only — PnL is NOT real')).toBeInTheDocument()
@@ -91,5 +96,28 @@ describe('ConfigForm — RUN gating', () => {
     render(<Harness initial={{ activeTab: 'saved', strategy: '' }} />)
     expect(screen.getByText('RUN is disabled because:')).toBeInTheDocument()
     expect(screen.getByText('Select a saved strategy.')).toBeInTheDocument()
+  })
+
+  // FIX-9: an empty maker fee is coerced to 0 (free TP fills) → block RUN.
+  it('blocks RUN with a named reason when the maker fee is empty', () => {
+    render(<Harness initial={{ strategy: 'momentum_long', makerFeesPct: '' }} />)
+    expect(screen.getByText('Maker fee is empty.')).toBeInTheDocument()
+  })
+
+  // FIX-11: a fractional leverage silently truncates via parseInt in buildRunRequest.
+  it('blocks RUN when leverage is not a whole number', () => {
+    render(<Harness initial={{ strategy: 'momentum_long', leverage: '5.9' }} />)
+    expect(screen.getByText('Leverage must be a whole number.')).toBeInTheDocument()
+  })
+})
+
+// FIX-1b: coverage that could not be checked shows a visible warning in place of
+// the "Data available" line, so the trust preview is not silently trusted.
+describe('ConfigForm — coverage unknown', () => {
+  it('renders the coverage-unknown warning when coverageKnown is false', () => {
+    render(<Harness initial={{ strategy: 'momentum_long' }} coverageKnown={false} />)
+    expect(
+      screen.getByText(/Data coverage could not be checked/),
+    ).toBeInTheDocument()
   })
 })

@@ -37,6 +37,7 @@ import {
   CACHE_MODE_OPTIONS,
   FIELD_HELP,
   PLANNER_MODE_INTRO,
+  LADDER_INTRO,
   type OptionHelp,
 } from './nautilusHelp'
 import type { RunRequest, DataRange, ValidationResult } from './nautilusApi'
@@ -103,8 +104,13 @@ export const DEFAULT_CONFIG: FormConfig = {
 }
 
 /** Reduce the form to the subset the doctrine reasons about. */
-export function toDoctrine(cfg: FormConfig, daysMissing: string[]): DoctrineConfig {
+export function toDoctrine(
+  cfg: FormConfig,
+  daysMissing: string[],
+  coverageKnown = true,
+): DoctrineConfig {
   const ticks = cfg.maxTicks.trim() === '' ? null : parseInt(cfg.maxTicks, 10)
+  const warmup = cfg.imbalanceWarmupDays.trim() === '' ? 0 : parseInt(cfg.imbalanceWarmupDays, 10) || 0
   return {
     executionMode: cfg.executionMode,
     plannerMode: cfg.plannerMode,
@@ -114,6 +120,10 @@ export function toDoctrine(cfg: FormConfig, daysMissing: string[]): DoctrineConf
     legacyBarExits: cfg.legacyBarExits,
     parityReport: cfg.parityReport,
     daysMissing,
+    coverageKnown,
+    insertLatencyMs: parseFloat(cfg.insertLatencyMs) || 0,
+    cancelLatencyMs: parseFloat(cfg.cancelLatencyMs) || 0,
+    imbalanceWarmupDays: warmup,
   }
 }
 
@@ -128,6 +138,13 @@ export function applyPreset(cfg: FormConfig, preset: Preset): FormConfig {
     latencyMs: String(preset.config.latencyMs),
     legacyBarExits: preset.config.legacyBarExits,
     parityReport: preset.config.parityReport,
+    // FIX-8: a preset is a known state — reset ALL fidelity-vs-baseline knobs so a
+    // leftover insert/cancel latency or warmup can't survive an apply. Maker fee is
+    // intentionally left untouched (it is a user economic input, not a baseline knob).
+    insertLatencyMs: String(preset.config.insertLatencyMs),
+    cancelLatencyMs: String(preset.config.cancelLatencyMs),
+    imbalanceWarmupDays:
+      preset.config.imbalanceWarmupDays > 0 ? String(preset.config.imbalanceWarmupDays) : '',
     cacheDir: preset.config.cacheMode === 'nautilus_native' ? DEFAULT_CACHE_DIR : '',
   }
 }
@@ -177,6 +194,12 @@ function numericFieldIssues(cfg: FormConfig): string[] {
   check(cfg.insertLatencyMs, 'Extra submit latency', 0)
   check(cfg.cancelLatencyMs, 'Extra cancel latency', 0)
   check(cfg.imbalanceWarmupDays, 'Imbalance warmup', 0, true)
+  // FIX-11: numericParamsValid accepts a fractional leverage (parseFloat), but
+  // buildRunRequest sends parseInt — "5.9" would silently become 5. Reject it.
+  if (cfg.leverage.trim() !== '') {
+    const lev = parseFloat(cfg.leverage)
+    if (Number.isFinite(lev) && !Number.isInteger(lev)) out.push('Leverage must be a whole number.')
+  }
   return out
 }
 
@@ -403,6 +426,11 @@ interface ConfigFormProps {
   isRunning: boolean
   launching: boolean
   dataRange: DataRange | null
+  /**
+   * Whether the data-coverage day list was successfully loaded. When false the
+   * trust preview cannot rule out missing days (FIX-1). Defaults to true.
+   */
+  coverageKnown?: boolean
   launchError: string | null
 }
 
@@ -416,6 +444,7 @@ export default function ConfigForm({
   isRunning,
   launching,
   dataRange,
+  coverageKnown = true,
   launchError,
 }: ConfigFormProps) {
   const [strategies, setStrategies] = useState<string[]>([])
@@ -441,7 +470,7 @@ export default function ConfigForm({
 
   // ── Derived doctrine state ────────────────────────────────────────────────
   const daysMissing = missingDays(config.dateFrom, config.dateTo, dataRange?.days || [])
-  const doctrine = toDoctrine(config, daysMissing)
+  const doctrine = toDoctrine(config, daysMissing, coverageKnown)
   const prediction = predictResultClass(doctrine)
   const meta = RESULT_CLASS_META[prediction.resultClass]
   const activePreset = matchPreset(doctrine)
@@ -476,6 +505,9 @@ export default function ConfigForm({
     runReasons.push('The YAML is invalid — fix the errors listed above.')
   if (!numericOk)
     runReasons.push('Capital, leverage, slippage and taker fee must all be valid non-negative numbers.')
+  // FIX-9: an empty maker fee is coerced to 0 in buildRunRequest → free TP fills →
+  // inflated PnL. Block RUN with a named reason instead of silently sending 0.
+  if (config.makerFeesPct.trim() === '') runReasons.push('Maker fee is empty.')
   if (dateRangeInverted) runReasons.push('"From" must fall on or before "To".')
   for (const issue of numericIssues) runReasons.push(issue)
   for (const err of problemErrors) runReasons.push(err.message)
@@ -538,6 +570,34 @@ export default function ConfigForm({
 
   return (
     <div style={{ fontFamily: MONO, fontSize: 12, color: 'var(--color-text)' }}>
+      {/* ── Onboarding: the promotion ladder, explained once ────────────── */}
+      <details style={{ marginBottom: 8 }}>
+        <summary
+          style={{
+            cursor: 'pointer',
+            userSelect: 'none',
+            color: 'var(--color-text-secondary)',
+            fontSize: 11,
+            letterSpacing: '0.06em',
+          }}
+        >
+          What am I looking at?
+        </summary>
+        <div
+          style={{
+            marginTop: 6,
+            padding: '8px 10px',
+            borderRadius: 4,
+            border: '1px solid var(--color-border)',
+            color: 'var(--color-text-muted)',
+            fontSize: 10,
+            lineHeight: 1.5,
+          }}
+        >
+          {LADDER_INTRO}
+        </div>
+      </details>
+
       {/* ── Tab bar ─────────────────────────────────────────────────────── */}
       <div style={{ display: 'flex', borderBottom: '1px solid var(--color-border)', marginBottom: 6 }}>
         {(
@@ -810,18 +870,28 @@ export default function ConfigForm({
           />
         </div>
       </div>
-      {dataRange && dataRange.min_date && dataRange.max_date && (
-        <div style={{ color: 'var(--color-text-muted)', fontSize: 10, marginTop: 4 }}>
-          Data available: {dataRange.min_date} to {dataRange.max_date} ({dataRange.available_days} days)
-        </div>
+      {!coverageKnown ? (
+        <Callout tone="warn">
+          Data coverage could not be checked — the backend may be unreachable. The trust preview below
+          cannot account for missing data.
+        </Callout>
+      ) : (
+        dataRange &&
+        dataRange.min_date &&
+        dataRange.max_date && (
+          <div style={{ color: 'var(--color-text-muted)', fontSize: 10, marginTop: 4 }}>
+            Data available: {dataRange.min_date} to {dataRange.max_date} ({dataRange.available_days} days)
+          </div>
+        )
       )}
       {dateRangeInverted && (
         <Callout tone="danger">"From" must be on or before "To" — swap the dates to enable RUN.</Callout>
       )}
       {daysMissing.length > 0 && (
         <Callout tone="warn">
-          {daysMissing.length} day{daysMissing.length === 1 ? '' : 's'} in this range have no aggTrades
-          on disk ({daysMissing.slice(0, 4).join(', ')}
+          {daysMissing.length} day{daysMissing.length === 1 ? '' : 's'} in this range{' '}
+          {daysMissing.length === 1 ? 'has' : 'have'} no aggTrades on disk (
+          {daysMissing.slice(0, 4).join(', ')}
           {daysMissing.length > 4 ? `, +${daysMissing.length - 4} more` : ''}). Any missing day forces
           the result to EXPERIMENTAL.
         </Callout>

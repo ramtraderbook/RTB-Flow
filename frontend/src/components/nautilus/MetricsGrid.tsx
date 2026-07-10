@@ -1,11 +1,9 @@
 import InfoTooltip from '../InfoTooltip'
 import type { Metrics } from './nautilusApi'
-import type { ResultClass } from './nautilusDoctrine'
 import { formatNumber } from '../../utils/formatNumber'
 
 interface MetricsGridProps {
   metrics: Metrics | undefined | null
-  resultClass?: ResultClass
   /** True when resultClass === 'SCREENING' — Cribado PnL is approximate by design. */
   degraded: boolean
 }
@@ -78,7 +76,7 @@ function Tile({ spec, metrics, degraded }: { spec: TileSpec; metrics: Metrics; d
   )
 }
 
-export default function MetricsGrid({ metrics, resultClass, degraded }: MetricsGridProps) {
+export default function MetricsGrid({ metrics, degraded }: MetricsGridProps) {
   const m = metrics || {}
 
   return (

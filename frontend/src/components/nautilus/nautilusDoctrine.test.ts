@@ -154,6 +154,34 @@ describe('predictResultClass — backend precedence chain', () => {
     expect(parity.demotionRisks.length).toBe(base.demotionRisks.length + 1)
     expect(parity.demotionRisks.some((r) => /BLOCKED/.test(r))).toBe(true)
   })
+
+  // FIX-1c: coverage that could not be checked must not yield a certain-clean VALIDATED.
+  it('coverageKnown:false on an otherwise-clean native config → certain=false + coverage risk', () => {
+    const p = predictResultClass(makeConfig({ coverageKnown: false }))
+    expect(p.resultClass).toBe('VALIDATED')
+    expect(p.certain).toBe(false)
+    expect(p.demotionRisks.some((r) => /coverage is unknown/i.test(r))).toBe(true)
+  })
+
+  it('coverageKnown undefined (=true) does not add the coverage risk (46-test compat)', () => {
+    const p = predictResultClass(makeConfig())
+    expect(p.demotionRisks.some((r) => /coverage is unknown/i.test(r))).toBe(false)
+  })
+
+  // FIX-6: parity can drag even an EXPERIMENTAL native run down to BLOCKED, so the
+  // maxTicks/daysMissing early-return branch is NOT certain when parity is on.
+  it('maxTicks > 0 + parityReport → EXPERIMENTAL, certain=false, parity risk present', () => {
+    const p = predictResultClass(makeConfig({ maxTicks: 10_000, parityReport: true }))
+    expect(p.resultClass).toBe('EXPERIMENTAL')
+    expect(p.certain).toBe(false)
+    expect(p.demotionRisks.some((r) => /BLOCKED/.test(r))).toBe(true)
+  })
+
+  it('daysMissing + parityReport → EXPERIMENTAL, certain=false', () => {
+    const p = predictResultClass(makeConfig({ daysMissing: ['2026-03-05'], parityReport: true }))
+    expect(p.resultClass).toBe('EXPERIMENTAL')
+    expect(p.certain).toBe(false)
+  })
 })
 
 // ── missingDays ────────────────────────────────────────────────────────────────

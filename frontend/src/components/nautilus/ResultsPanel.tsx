@@ -14,7 +14,13 @@ import ExecutionQualityPanel from './ExecutionQualityPanel'
 import TradesDetailTable from './TradesDetailTable'
 import { RESULT_CLASS_META, type ResultClass, type Severity } from './nautilusDoctrine'
 import type { RunResult } from './nautilusApi'
-import { tradesToCsv, metricsToJson, downloadBlob, type TradeRow } from '../../utils/exportNautilus'
+import {
+  tradesToCsv,
+  tradesCsvFilename,
+  metricsToJson,
+  downloadBlob,
+  type TradeRow,
+} from '../../utils/exportNautilus'
 import { formatNumber, formatPnl } from '../../utils/formatNumber'
 
 interface ResultsPanelProps {
@@ -133,6 +139,47 @@ const thLeft: React.CSSProperties = { ...th, textAlign: 'left' }
 const td: React.CSSProperties = { padding: '3px 6px', textAlign: 'right', color: 'var(--color-text)' }
 const tdLeft: React.CSSProperties = { ...td, textAlign: 'left' }
 
+/**
+ * The single suppression decision, shared with MetricsGrid's `degraded` gate: a
+ * SCREENING (Cribado) run's PnL and win rate are approximate BY DESIGN and must
+ * never render as profitable-and-real. `degraded === (resultClass === 'SCREENING')`
+ * is decided once in the component and threaded down, not re-derived here.
+ */
+const NotMeaningful = () => (
+  <span
+    title="not meaningful"
+    style={{ marginLeft: 3, fontSize: 9, fontStyle: 'italic', color: 'var(--color-text-muted)' }}
+  >
+    n/m
+  </span>
+)
+
+/** A PnL breakdown cell — colored when trustworthy, suppressed when SCREENING. */
+function PnlCell({ value, degraded }: { value: number | undefined; degraded: boolean }) {
+  if (degraded) {
+    return (
+      <td style={{ ...td, color: 'var(--color-neutral)', opacity: 0.5 }}>
+        {formatPnl(value)}
+        <NotMeaningful />
+      </td>
+    )
+  }
+  return <td style={{ ...td, color: pnlTone(value) }}>{formatPnl(value)}</td>
+}
+
+/** A win-rate breakdown cell — suppressed when SCREENING (approximate exits). */
+function WinRateCell({ value, degraded }: { value: number | undefined; degraded: boolean }) {
+  if (degraded) {
+    return (
+      <td style={{ ...td, color: 'var(--color-neutral)', opacity: 0.5 }}>
+        {formatNumber(value, 1)}%
+        <NotMeaningful />
+      </td>
+    )
+  }
+  return <td style={td}>{formatNumber(value, 1)}%</td>
+}
+
 export default function ResultsPanel({ result, onPromote }: ResultsPanelProps) {
   const m = result.metrics || {}
   const executionMode = result.execution_mode || m.execution_mode
@@ -156,8 +203,11 @@ export default function ResultsPanel({ result, onPromote }: ResultsPanelProps) {
   const degraded = resultClass === 'SCREENING'
 
   const handleExportCsv = () => {
-    const csv = tradesToCsv((result.trades || []) as TradeRow[])
-    downloadBlob(`${result.strategy || 'backtest'}_trades.csv`, csv, 'text/csv')
+    const csv = tradesToCsv((result.trades || []) as TradeRow[], {
+      result_class: resultClass,
+      execution_mode: executionMode,
+    })
+    downloadBlob(tradesCsvFilename(result.strategy, resultClass), csv, 'text/csv')
   }
   const handleExportJson = () => {
     const json = metricsToJson(result.metrics || {})
@@ -270,7 +320,7 @@ export default function ResultsPanel({ result, onPromote }: ResultsPanelProps) {
 
       {/* ── Metrics ─────────────────────────────────────────────────────── */}
       <SectionHeader>METRICS</SectionHeader>
-      <MetricsGrid metrics={m} resultClass={resultClass} degraded={degraded} />
+      <MetricsGrid metrics={m} degraded={degraded} />
 
       {/* ── Equity curve ────────────────────────────────────────────────── */}
       {result.equity_curve && result.equity_curve.length > 1 && (
@@ -379,9 +429,9 @@ export default function ResultsPanel({ result, onPromote }: ResultsPanelProps) {
                 <tr key={reason} style={{ borderBottom: '1px solid var(--color-border-row)' }}>
                   <td style={tdLeft}>{reason}</td>
                   <td style={td}>{row.count}</td>
-                  <td style={td}>{formatNumber(row.win_rate, 1)}%</td>
-                  <td style={{ ...td, color: pnlTone(row.total_pnl) }}>{formatPnl(row.total_pnl)}</td>
-                  <td style={{ ...td, color: pnlTone(row.avg_pnl) }}>{formatPnl(row.avg_pnl)}</td>
+                  <WinRateCell value={row.win_rate} degraded={degraded} />
+                  <PnlCell value={row.total_pnl} degraded={degraded} />
+                  <PnlCell value={row.avg_pnl} degraded={degraded} />
                 </tr>
               ))}
             </tbody>
@@ -414,9 +464,9 @@ export default function ResultsPanel({ result, onPromote }: ResultsPanelProps) {
                     <tr key={mode} style={{ borderBottom: '1px solid var(--color-border-row)' }}>
                       <td style={tdLeft}>{mode}</td>
                       <td style={td}>{row.trades}</td>
-                      <td style={td}>{formatNumber(row.win_rate, 1)}%</td>
-                      <td style={{ ...td, color: pnlTone(row.total_pnl) }}>{formatPnl(row.total_pnl)}</td>
-                      {hasAvgPnl && <td style={{ ...td, color: pnlTone(row.avg_pnl) }}>{formatPnl(row.avg_pnl)}</td>}
+                      <WinRateCell value={row.win_rate} degraded={degraded} />
+                      <PnlCell value={row.total_pnl} degraded={degraded} />
+                      {hasAvgPnl && <PnlCell value={row.avg_pnl} degraded={degraded} />}
                     </tr>
                   ))}
                 </tbody>

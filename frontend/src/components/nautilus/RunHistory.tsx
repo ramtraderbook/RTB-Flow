@@ -6,6 +6,11 @@ interface RunHistoryProps {
   activeRunId: string | null
   onSelect: (runId: string) => void
   onRefresh: () => void
+  /**
+   * FIX-3: while a run is in flight, selecting a history row would desync runId
+   * from the polled run. Rows render inert (with an explanation) when set.
+   */
+  disabled?: boolean
 }
 
 const STATUS_DOT: Record<RunLifecycle, string> = {
@@ -34,7 +39,13 @@ function relativeAge(startedAt?: number): string {
   return `${Math.floor(secs / 86400)}d ago`
 }
 
-export default function RunHistory({ runs, activeRunId, onSelect, onRefresh }: RunHistoryProps) {
+export default function RunHistory({
+  runs,
+  activeRunId,
+  onSelect,
+  onRefresh,
+  disabled = false,
+}: RunHistoryProps) {
   const list = runs || []
 
   return (
@@ -71,6 +82,12 @@ export default function RunHistory({ runs, activeRunId, onSelect, onRefresh }: R
         </button>
       </div>
 
+      {disabled && list.length > 0 && (
+        <div style={{ color: 'var(--color-text-muted)', fontSize: 10, padding: '2px 4px 6px' }}>
+          Finish or cancel the current run to browse history.
+        </div>
+      )}
+
       {list.length === 0 ? (
         <div style={{ color: 'var(--color-text-muted)', fontSize: 11, padding: '10px 4px', textAlign: 'center' }}>
           No runs yet.
@@ -85,7 +102,8 @@ export default function RunHistory({ runs, activeRunId, onSelect, onRefresh }: R
               <button
                 key={run.run_id}
                 onClick={() => onSelect(run.run_id)}
-                title={run.run_id}
+                disabled={disabled}
+                title={disabled ? 'Finish or cancel the current run to browse history.' : run.run_id}
                 style={{
                   display: 'flex',
                   alignItems: 'center',
@@ -99,7 +117,8 @@ export default function RunHistory({ runs, activeRunId, onSelect, onRefresh }: R
                   color: 'var(--color-text)',
                   fontFamily: 'var(--font-mono)',
                   fontSize: 11,
-                  cursor: 'pointer',
+                  cursor: disabled ? 'not-allowed' : 'pointer',
+                  opacity: disabled ? 0.5 : 1,
                 }}
               >
                 <span

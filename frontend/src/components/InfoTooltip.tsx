@@ -29,9 +29,14 @@ export default function InfoTooltip({ label = '?', content, align = 'right' }: I
   return (
     <span
       ref={ref}
+      role="button"
+      tabIndex={0}
+      aria-label="More information"
       style={{ cursor: 'help', display: 'inline-block' }}
       onMouseEnter={show}
       onMouseLeave={() => setVisible(false)}
+      onFocus={show}
+      onBlur={() => setVisible(false)}
     >
       <span style={{ borderBottom: '1px dashed #475569', paddingBottom: 1 }}>{label}</span>
       {visible && createPortal(

@@ -13,6 +13,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import {
   TRADE_COLUMNS,
   tradesToCsv,
+  tradesCsvFilename,
   metricsToJson,
   downloadBlob,
 } from './exportNautilus'
@@ -105,6 +106,42 @@ describe('tradesToCsv', () => {
     const lines = csv.split('\r\n')
     expect(lines).toHaveLength(1)
     expect(lines[0]).toBe(TRADE_COLUMNS.join(','))
+  })
+
+  // FIX-2 / B-003: a tagged export carries provenance columns so the trust level
+  // travels with the file once it is separated from the UI.
+  it('appends result_class and execution_mode columns when meta is provided', () => {
+    const csv = tradesToCsv([SAMPLE_TRADE], {
+      result_class: 'SCREENING',
+      execution_mode: 'compat_fixed_slippage',
+    })
+    const lines = csv.split('\r\n')
+    const header = lines[0].split(',')
+    expect(header[header.length - 2]).toBe('result_class')
+    expect(header[header.length - 1]).toBe('execution_mode')
+    const cells = lines[1].split(',')
+    expect(cells[cells.length - 2]).toBe('SCREENING')
+    expect(cells[cells.length - 1]).toBe('compat_fixed_slippage')
+  })
+
+  it('omitting meta preserves the exact legacy schema', () => {
+    expect(tradesToCsv([]).split('\r\n')[0]).toBe(TRADE_COLUMNS.join(','))
+  })
+})
+
+describe('tradesCsvFilename', () => {
+  it('prefixes a SCREENING run', () => {
+    expect(tradesCsvFilename('momentum_long', 'SCREENING')).toBe(
+      'SCREENING_momentum_long_trades.csv',
+    )
+  })
+
+  it('does not prefix a VALIDATED run', () => {
+    expect(tradesCsvFilename('momentum_long', 'VALIDATED')).toBe('momentum_long_trades.csv')
+  })
+
+  it('falls back to "backtest" when the strategy is missing', () => {
+    expect(tradesCsvFilename(undefined, 'VALIDATED')).toBe('backtest_trades.csv')
   })
 })
 

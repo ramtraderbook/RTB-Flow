@@ -434,6 +434,82 @@ def test_run_result_includes_metadata_fields(client, tmp_path):
     assert "X-Native-Parity-Approved" not in resp.headers
 
 
+# ── FIX-7: non-finite metrics are sanitized at the HTTP boundary ──────────────
+
+
+def test_result_sanitizes_non_finite_metrics(client, tmp_path):
+    """profit_factor / sortino_ratio written as Infinity must return as valid JSON.
+
+    A zero-loss run writes float('inf'); json.dump emits a bare `Infinity` token
+    that the browser's JSON.parse rejects. The endpoint must sanitize it to null.
+    """
+    import backend_nautilus.api.backtest_routes as routes_mod
+
+    run = routes_mod._BacktestRun(
+        run_id="done_inf",
+        strategy="momentum_long",
+        date_from="2026-03-10",
+        date_to="2026-03-10",
+        capital=500,
+        leverage=5,
+        slippage_pct=0.01,
+        fees_pct=0.055,
+        execution_mode="nautilus_trade_fill",
+    )
+    run.status = "done"
+    run.out_dir = tmp_path
+    (tmp_path / "metrics.json").write_text(
+        json.dumps({
+            "profit_factor": float("inf"),
+            "sortino_ratio": float("-inf"),
+            "total_pnl": 1.5,
+        }),
+        encoding="utf-8",
+    )
+
+    with patch.dict(routes_mod._RUNS, {"done_inf": run}, clear=False):
+        resp = client.get(f"{_BASE}/runs/done_inf/result")
+
+    assert resp.status_code == 200, resp.text
+    data = resp.json()
+    assert data["metrics"]["profit_factor"] is None
+    assert data["metrics"]["sortino_ratio"] is None
+    # Finite values pass through untouched.
+    assert data["metrics"]["total_pnl"] == 1.5
+
+
+# ── FIX-10: /runs carries result_class for the RunHistory badge ───────────────
+
+
+def test_list_runs_includes_result_class_for_done_run(client, tmp_path):
+    """A completed run's /runs entry surfaces result_class (read from metrics.json)."""
+    import backend_nautilus.api.backtest_routes as routes_mod
+
+    run = routes_mod._BacktestRun(
+        run_id="done_rc",
+        strategy="momentum_long",
+        date_from="2026-03-10",
+        date_to="2026-03-10",
+        capital=500,
+        leverage=5,
+        slippage_pct=0.01,
+        fees_pct=0.055,
+        execution_mode="nautilus_trade_fill",
+    )
+    run.status = "done"
+    run.out_dir = tmp_path
+    (tmp_path / "metrics.json").write_text(
+        json.dumps({"result_class": "VALIDATED"}), encoding="utf-8"
+    )
+
+    with patch.dict(routes_mod._RUNS, {"done_rc": run}, clear=True):
+        resp = client.get(f"{_BASE}/runs")
+
+    assert resp.status_code == 200, resp.text
+    entry = next(r for r in resp.json() if r["run_id"] == "done_rc")
+    assert entry["result_class"] == "VALIDATED"
+
+
 # ── Verbose guard ─────────────────────────────────────────────────────────────
 
 
