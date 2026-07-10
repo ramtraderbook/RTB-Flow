@@ -60,7 +60,10 @@ class StackingDetector:
         self._last_price_key_prune_ts = now
         cutoff = now - REFRESHING_WINDOW
         for tracked in (self._execution_timestamps, self._refreshing_candidates):
-            stale = [price for price, ts in tracked.items() if not ts or ts[-1] < cutoff]
+            # Snapshot con list(...) como en _detect_refreshing: si otro thread
+            # mutara el dict durante el sweep, la iteración viva levantaría
+            # RuntimeError (dictionary changed size during iteration).
+            stale = [price for price, ts in list(tracked.items()) if not ts or ts[-1] < cutoff]
             for price in stale:
                 del tracked[price]
 
