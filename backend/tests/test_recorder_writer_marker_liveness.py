@@ -376,6 +376,110 @@ def test_indeterminate_refusal_log_is_actionable(kind: str, monkeypatch, caplog)
     assert "clear-" in joined, "debe citar el comando manual de remedio (clear-*-marker)"
 
 
+# ── W1 (JD round 2): nonce por instancia + flag limpiado en cada release ─
+
+@pytest.mark.parametrize("kind", RECORDER_KINDS)
+def test_release_clears_owned_flag_on_pid_mismatch(kind: str, monkeypatch) -> None:
+    """W1: si el marker en disco pertenece a OTRO PID, nuestro claim terminó —
+    el early-return de _release_writer_marker debe limpiar _writer_marker_owned
+    (dejarlo True autoriza un futuro reclaim 'residuo propio' equivocado)."""
+    monkeypatch.setattr(
+        "backend.utils.process_liveness.pid_liveness",
+        lambda pid, timeout_s=5.0: True,
+    )
+
+    async def run() -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            rec = _make_recorder(kind, tmpdir)
+            assert await rec.start() is True
+            assert rec._writer_marker_owned is True
+
+            # Otro proceso reemplazó el marker (PID ajeno)
+            _write_marker(rec, pid=999999)
+            rec._release_writer_marker()
+
+            assert os.path.exists(rec._writer_marker_path), (
+                "el marker ajeno debe preservarse"
+            )
+            assert rec._writer_marker_owned is False, (
+                "el flag debe limpiarse: el marker en disco ya no es nuestro"
+            )
+            rec._running = False
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("kind", RECORDER_KINDS)
+def test_stale_owned_flag_cannot_steal_sibling_reacquired_marker(
+    kind: str, monkeypatch
+) -> None:
+    """W1 (escenario completo): A adquiere; el marker es reemplazado por un
+    PID ajeno; el release de A early-returnea (PID mismatch); el marker ajeno
+    desaparece y una instancia HERMANA B (mismo proceso) adquiere. El start()
+    de A NO puede robar el marker de B usando su flag stale + PID compartido
+    — el nonce por instancia distingue los markers del mismo PID."""
+    monkeypatch.setattr(
+        "backend.utils.process_liveness.pid_liveness",
+        lambda pid, timeout_s=5.0: True,  # todo PID sondeado está vivo
+    )
+
+    async def run() -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            rec_a = _make_recorder(kind, tmpdir)
+            rec_b = _make_recorder(kind, tmpdir)
+
+            assert await rec_a.start() is True
+            # Reemplazo externo del marker (PID ajeno) + release de A
+            _write_marker(rec_a, pid=999999)
+            rec_a._release_writer_marker()  # early-return: PID mismatch
+            rec_a._running = False
+
+            # El marker ajeno desaparece; la hermana B adquiere legítimamente
+            os.remove(rec_a._writer_marker_path)
+            assert await rec_b.start() is True
+            with open(rec_b._writer_marker_path, encoding="utf-8") as f:
+                b_marker_raw = f.read()
+
+            # A intenta arrancar: mismo PID en el marker, pero es de B
+            ok = await rec_a.start()
+            assert ok is False, (
+                "el flag stale de A no puede autorizar el robo del marker de B "
+                "(dos writers sobre el mismo árbol)"
+            )
+            with open(rec_b._writer_marker_path, encoding="utf-8") as f:
+                assert f.read() == b_marker_raw, "el marker de B debe quedar intacto"
+            await rec_b.stop()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("kind", RECORDER_KINDS)
+def test_old_format_marker_without_nonce_is_not_reclaimed_as_own(
+    kind: str, monkeypatch
+) -> None:
+    """Backward-compat documentada: un marker escrito por el código anterior
+    (sin nonce) NUNCA califica como 'residuo propio' — fail-closed: se
+    rechaza el start (el remedio es clear-*-marker tras verificar a mano)."""
+    monkeypatch.setattr(
+        "backend.utils.process_liveness.pid_liveness",
+        lambda pid, timeout_s=5.0: True,
+    )
+
+    async def run() -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            rec = _make_recorder(kind, tmpdir)
+            # Formato viejo: PID propio, sin campo nonce
+            original = _write_marker(rec, pid=os.getpid())
+            rec._writer_marker_owned = True  # flag como si hubiera adquirido
+
+            ok = await rec.start()
+            assert ok is False, "marker sin nonce no es verificablemente nuestro — fail-closed"
+            with open(rec._writer_marker_path, encoding="utf-8") as f:
+                assert f.read() == original
+
+    asyncio.run(run())
+
+
 # ── B2: la sonda no bloquea el event loop ────────────────────────────────
 
 @pytest.mark.parametrize("kind", RECORDER_KINDS)

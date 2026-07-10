@@ -43,6 +43,7 @@ import stat
 import tempfile
 import threading
 import time
+import uuid
 from collections import defaultdict, deque
 from datetime import datetime, timezone
 from typing import Any
@@ -260,6 +261,11 @@ class DepthL2RawRecorder:
         # (re-adquirible) de "otra instancia de este mismo proceso lo tiene"
         # (rechazar) — el PID solo no alcanza para eso.
         self._writer_marker_owned: bool = False
+        # W1 (JD r2): nonce por INSTANCIA en el marker JSON — el reclaim de
+        # "residuo propio" exige nonce match además del par (PID, flag). Ver
+        # justificación completa en DepthHFRecorder.__init__. Markers del
+        # código anterior (sin nonce) nunca califican ⇒ fail-closed.
+        self._writer_marker_nonce: str = uuid.uuid4().hex
 
         # R4-4: compartida A PROPÓSITO entre el trigger oportunista de
         # on_depth() y el timer backstop de `_periodic_flush_timer()` (G5) --
@@ -917,6 +923,7 @@ class DepthL2RawRecorder:
             json_module.dump({
                 "pid": os.getpid(),
                 "started_at": datetime.now(timezone.utc).isoformat(),
+                "nonce": self._writer_marker_nonce,  # W1: identidad por instancia
             }, f)
 
     def _replace_stale_writer_marker(
@@ -1003,14 +1010,17 @@ class DepthL2RawRecorder:
                     holder_pid is not None
                     and holder_pid == os.getpid()
                     and self._writer_marker_owned
+                    and (existing or {}).get("nonce") == self._writer_marker_nonce
                 ):
                     # W7: marker residual con NUESTRO PID que ESTA instancia
                     # adquirió y cuyo stop() no pudo liberar. Sondear el PID
                     # propio daría True para siempre ⇒ stalemate de por vida
                     # del proceso. self._running ya es False acá ⇒ residuo
-                    # propio: re-adquirir. El flag _writer_marker_owned evita
-                    # robarle el marker a OTRA instancia del mismo proceso
-                    # (mismo PID).
+                    # propio: re-adquirir. W1 (JD r2): el flag solo no alcanza
+                    # (puede quedar stale si un release early-returneó) — el
+                    # nonce por instancia debe TAMBIÉN matchear para no
+                    # robarle el marker a una hermana del mismo proceso.
+                    # Marker viejo sin nonce ⇒ nunca residuo propio.
                     logger.warning(
                         "DepthL2RawRecorder: writer marker residual del PID propio %d "
                         "(stop() previo no lo liberó) — re-adquiriendo",
@@ -1255,29 +1265,45 @@ class DepthL2RawRecorder:
         return summary
 
     def _release_writer_marker(self) -> None:
+        """Libera el writer marker en un stop ordenado.
+
+        W1 (JD r2): todo path que determine que el marker ya no es
+        verificablemente nuestro limpia ``_writer_marker_owned`` (ver
+        justificación en DepthHFRecorder._release_writer_marker). Solo el
+        path de excepción lo deja intacto.
+        """
         marker_path = self._writer_marker_path
         if not os.path.exists(marker_path):
             self._writer_marker_owned = False
             return
-        if os.path.exists(marker_path):
-            try:
-                with open(marker_path, encoding="utf-8") as fh:
-                    raw_marker_data = json.load(fh)
-                marker_data, marker_pid = self._normalize_writer_marker_metadata(raw_marker_data)
-                if marker_pid is None:
-                    logger.warning("DepthL2RawRecorder: writer marker preservado — metadata inválida")
-                    return
-                if marker_pid != os.getpid():
-                    logger.warning(
-                        "DepthL2RawRecorder: writer marker preservado — pertenece al PID %d, no al actual %d",
-                        marker_pid, os.getpid(),
-                    )
-                    return
-                os.remove(marker_path)
+        try:
+            with open(marker_path, encoding="utf-8") as fh:
+                raw_marker_data = json.load(fh)
+            marker_data, marker_pid = self._normalize_writer_marker_metadata(raw_marker_data)
+            if marker_pid is None:
                 self._writer_marker_owned = False
-                logger.debug("DepthL2RawRecorder: writer marker liberado")
-            except (OSError, ValueError, TypeError, json.JSONDecodeError) as exc:
-                logger.warning("DepthL2RawRecorder: no se pudo verificar/liberar writer marker — %s", exc)
+                logger.warning("DepthL2RawRecorder: writer marker preservado — metadata inválida")
+                return
+            if marker_pid != os.getpid():
+                self._writer_marker_owned = False
+                logger.warning(
+                    "DepthL2RawRecorder: writer marker preservado — pertenece al PID %d, no al actual %d",
+                    marker_pid, os.getpid(),
+                )
+                return
+            if (marker_data or {}).get("nonce") != self._writer_marker_nonce:
+                # W1: mismo PID pero nonce de otra instancia (o formato viejo)
+                self._writer_marker_owned = False
+                logger.warning(
+                    "DepthL2RawRecorder: writer marker preservado — mismo PID pero "
+                    "nonce de otra instancia (no es nuestro marker)"
+                )
+                return
+            os.remove(marker_path)
+            self._writer_marker_owned = False
+            logger.debug("DepthL2RawRecorder: writer marker liberado")
+        except (OSError, ValueError, TypeError, json.JSONDecodeError) as exc:
+            logger.warning("DepthL2RawRecorder: no se pudo verificar/liberar writer marker — %s", exc)
 
     async def _drain_flush_tasks(self) -> None:
         current = asyncio.current_task()
