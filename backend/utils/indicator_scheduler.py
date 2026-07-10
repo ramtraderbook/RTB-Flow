@@ -273,13 +273,28 @@ class IndicatorScheduler:
         return depth_data, trades, mark_price, bars
 
     def _run_async_on_main_loop(self, coroutine: Any, *, timeout: float | None = None) -> Any:
-        """Ejecuta una coroutine en el loop principal desde el thread de cómputo."""
+        """Ejecuta una coroutine en el loop principal desde el thread de cómputo.
+
+        C2: el `future.result()` bloquea al WORKER con el GIL LIBERADO (la
+        coroutine corre en el main loop) — ese span NO es GIL hold. Se
+        contabiliza el hold real acumulado hasta acá y se resetea el marker
+        al salir del wait, para que `max_gil_hold_ms` no lo incluya. Sin
+        sleep antes del wait: el wait mismo ya entrega el GIL al loop.
+        """
         if coroutine is None or self._main_loop is None or self._main_loop.is_closed():
             return None
         future = asyncio.run_coroutine_threadsafe(coroutine, self._main_loop)
         if timeout is None:
             return future
-        return future.result(timeout=timeout)
+        gap_ms = (time.perf_counter() - self._yield_marker) * 1000.0
+        if gap_ms > self._cycle_max_gil_hold_ms:
+            self._cycle_max_gil_hold_ms = gap_ms
+        try:
+            return future.result(timeout=timeout)
+        finally:
+            # Reset SIEMPRE (también en timeout/excepción): el tiempo dentro
+            # del wait transcurrió con el GIL liberado.
+            self._yield_marker = time.perf_counter()
 
     def _maybe_yield(self) -> None:
         """Cede el GIL si el cómputo continuo superó el budget (B3).

@@ -320,6 +320,43 @@ class TestYieldBudgetBitExact:
         assert stats2["max_gil_hold_ms"] <= stats["max_gil_hold_ms"]
 
 
+# ── Test 4b — C2: el wait de signal_eval NO cuenta como GIL hold ─────────
+
+class TestSignalEvalWaitNotCountedAsGilHold:
+    def test_signal_eval_wait_does_not_inflate_max_gil_hold(self) -> None:
+        """C2 (judgment-day round 1): mientras el worker espera en
+        `future.result()` (signal_engine.evaluate() corriendo en el MAIN loop)
+        el GIL está LIBERADO — ese span no puede reportarse como gil_hold.
+        Antes del fix, un evaluate() de N ms en el loop inflaba
+        `max_gil_hold_ms` ≈ N y la telemetría mentía sobre el propio fix B3."""
+        eval_block_s = 0.25
+
+        class _FakeSignalEngine:
+            async def evaluate(self) -> None:
+                # Bloquea al WORKER (future.result), no al loop: el loop corre.
+                await asyncio.sleep(eval_block_s)
+
+        async def run() -> IndicatorScheduler:
+            loop = asyncio.get_running_loop()
+            scheduler = IndicatorScheduler(
+                interval_s=2.0,
+                signal_engine=_FakeSignalEngine(),
+                main_loop=loop,
+            )
+            await asyncio.to_thread(scheduler._compute_cycle_sync)
+            return scheduler
+
+        scheduler = asyncio.run(run())
+        stats = scheduler.get_stats()
+        # El ciclo no computa nada pesado: el hold real es de µs. Umbral
+        # generoso para CI, pero ≪ eval_block_s — si el wait se contara,
+        # la métrica sería ≈ 250ms.
+        assert stats["max_gil_hold_ms"] < eval_block_s * 1000.0 / 2, (
+            f"max_gil_hold_ms={stats['max_gil_hold_ms']:.1f}ms incluye el wait "
+            f"GIL-liberado de signal_eval (~{eval_block_s * 1000:.0f}ms)"
+        )
+
+
 # ── Test 5 — B3: _maybe_yield acota el starvation del event loop ─────────
 
 class TestEventLoopStarvation:
