@@ -136,6 +136,17 @@ pesado bastó.
 O(niveles) y O(trades) — numpy suelta el GIL. Es la misma enfermedad del flush de pandas que se curó
 en esta rama, en otro órgano. Merece su propio ciclo, con medición antes/después.
 
+> **✅ ADDRESSED** (rama `fix/scheduler-gil-and-book-snapshot`): se implementó el presupuesto de
+> GIL — `IndicatorScheduler._maybe_yield()` con `GIL_YIELD_BUDGET_MS=10` y `time.sleep(0.001)`
+> (positivo: `sleep(0)` no entrega el GIL en Windows). Se llama en safe boundaries que no cambian
+> ningún valor computado: cada 64 trades dentro de los tres loops per-trade, entre fases, entre
+> bars y antes de signal_eval — interleaving puro (mismas llamadas, mismo orden, solo se intercala
+> un sleep). NO se vectorizó con numpy (prohibido por fidelity: reordena acumulación float).
+> Medible via `max_gil_hold_ms` en `GET /api/scheduler/stats` y en la línea `[SCHED-TIMING]`
+> (`gil_hold_max`). Tests bit-exact: `backend/tests/test_scheduler_gil_and_book_snapshot.py`.
+> El `yield_hook` opcional per-detector dentro de `backend/indicators/depth/module.py` quedó
+> DIFERIDO a un follow-up medido (cruza a código de indicadores).
+
 ### 🟡 B4 — `get_book_snapshot()` construye el book entero en el event loop · BAJA-MEDIA
 
 **Dónde:** `backend/engine/dom.py:139-145`, llamado desde `backend/main.py:514` (throttle 0,5 s) y en
@@ -152,6 +163,19 @@ Dos list-comprehensions sobre miles de niveles (`level_cap: 0`), con un `round()
 
 **Solución:** cap de niveles para el consumo de indicadores, o mover a executor. Prioridad baja por
 frecuencia, alta por consecuencia.
+
+> **✅ ADDRESSED** (rama `fix/scheduler-gil-and-book-snapshot`): NO se capearon niveles (el Módulo
+> 3.2 necesita el book completo para walls estáticos — ver comentario en `backend/main.py`). En su
+> lugar el loop ahora toma solo `DOMProcessor.copy_book_raw()` (copia C-level de los dicts, sin
+> comprensiones por nivel) y la materialización legacy VERBATIM (`materialize_snapshot()`, mismo
+> filtro `q>0` + `round(q,4)` + orden) corre 1x por ciclo de 2 s en el worker thread del scheduler
+> — o en el executor del flush para el checkpoint del L2 raw recorder (`_checkpoint_row` acepta la
+> forma cruda; los bytes del parquet quedan idénticos). `get_book_snapshot()` se conserva como API
+> síncrona bit-exact (fallback legacy + oráculo). Tests de identidad bit-exact (incluido orden de
+> listas): `backend/tests/test_scheduler_gil_and_book_snapshot.py`.
+>
+> Nota de precisión: el push al scheduler (`push_depth`) corre en CADA evento depth (~10x/s), sin
+> throttle de 0,5 s — ese throttle es solo del fallback legacy sin scheduler y del broadcast DOM.
 
 ---
 

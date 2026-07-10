@@ -67,7 +67,9 @@ python scripts/depth_recorder_cli.py clean --before 2025-03-15  # Elimina archiv
   (`U`/`u`/`pu`, no sintetizados):
   - `diff/` — un row por mensaje `@depth@100ms` APLICADO
   - `checkpoint/` — un row por snapshot completo del book
-    (`get_book_snapshot()`), a cadencia configurable (`checkpoint_interval_s`, default 5.0s)
+    (`copy_book_raw()`, forma cruda; el filtro `q>0` + `round(q,4)` legacy se aplica en
+    `_checkpoint_row()` dentro del executor del flush — bytes de parquet idénticos), a
+    cadencia configurable (`checkpoint_interval_s`, default 5.0s)
   - Checkpoint + diffs subsiguientes permiten reconstruir el book en cualquier punto
     de la sesión sin reproducir todo desde el inicio.
 - **Formato:** nested list-columns (`bid_prices`/`bid_qtys`/`ask_prices`/`ask_qtys` como
@@ -107,7 +109,9 @@ python scripts/depth_recorder_cli.py clean --before 2025-03-15  # Elimina archiv
   PROCESO, ver abajo — NO se lee del `.env`).
 - **Hot path:** `on_depth(diff_message, book_snapshot_or_none)` es estrictamente O(1)
   (append a buffers en memoria, cero I/O). El caller (`backend/main.py`) decide con
-  `checkpoint_due()` si arma el snapshot — evita pagar `get_book_snapshot()` en cada tick.
+  `checkpoint_due()` si arma el snapshot — y desde B4 arma solo `copy_book_raw()` (copia
+  C-level de dicts, síncrona en el loop justo tras aplicar el diff, preservando el acople
+  con `last_u`); la materialización a listas ya no corre en el event loop.
 - **Single-writer safety:** marker atómico propio en `depth_l2_raw/.writer_lock`
   (independiente del de `DepthHFRecorder`/`DepthRecorder` — no los toca ni los lee).
 - **Sidecar recovery: YA NO APLICA al L2 raw.** El writer sharded nunca lee un Parquet
