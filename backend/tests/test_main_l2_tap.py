@@ -23,6 +23,9 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from backend.engine.dom import DOMProcessor
+from backend.indicators.base import IndicatorRegistry
+from backend.indicators.depth.module import DepthModule
 from backend.main import AppState
 
 
@@ -151,3 +154,76 @@ class TestL2TapExceptionDoesNotSkipDownstreamWork:
 
         assert recorder.on_depth.call_count == 1
         assert state.indicator_scheduler.push_depth.call_count == 1
+
+
+class TestNoSchedulerFallbackReceivesListForm:
+    """C1 (judgment-day round 1): el fallback legacy sin scheduler debe recibir
+    la forma LISTA — no el dict crudo de copy_book_raw().
+
+    Post-B4, `checkpoint_snapshot` es la forma cruda ({price: qty}). El branch
+    `else` (indicator_scheduler=None) la pasaba tal cual a
+    queue_depth_indicator_update() → BookTracker.process_depth() hace
+    `float(b[0])` sobre `depth["bids"]` — iterar el dict crudo entrega floats
+    y `b[0]` revienta con TypeError.
+    """
+
+    _RAW = {
+        "bids": {50_000.0: 1.23456789, 49_999.5: 0.0, 49_999.0: 2.5},
+        "asks": {50_000.5: 0.7654321, 50_001.0: 3.0},
+        "timestamp": 1_700_000_000_000,
+    }
+
+    def _build_state_no_scheduler(self) -> AppState:
+        state = _build_state_for_depth_event()
+        state.indicator_scheduler = None
+        # Capturar la vista sin arrancar el drain task del path legacy.
+        state.queue_depth_indicator_update = MagicMock()
+        # Fallback due desde el primer evento.
+        state._last_depth_indicator_update = 0.0
+        state.dom_processor.copy_book_raw.return_value = dict(self._RAW)
+        state.dom_processor.get_book_snapshot.return_value = (
+            DOMProcessor.materialize_snapshot(self._RAW)
+        )
+        return state
+
+    def test_checkpoint_raw_snapshot_is_materialized_before_legacy_path(self):
+        state = self._build_state_no_scheduler()
+
+        recorder = MagicMock()
+        recorder.is_running = True
+        recorder.checkpoint_due.return_value = True  # checkpoint dispara → raw
+        state.depth_l2_raw_recorder = recorder
+
+        asyncio.run(state._handle_critical_event(_depth_event()))
+
+        assert state.queue_depth_indicator_update.call_count == 1
+        view = state.queue_depth_indicator_update.call_args.args[0]
+
+        # Forma lista, bit-exact contra la materialización legacy.
+        assert isinstance(view["bids"], list), (
+            "el fallback sin scheduler recibió la forma cruda dict — "
+            "BookTracker.process_depth() revienta con TypeError"
+        )
+        assert view == DOMProcessor.materialize_snapshot(self._RAW)
+
+        # Prueba end-to-end: la vista entregada NO revienta en el pipeline
+        # de indicadores depth real (BookTracker.process_depth incluido).
+        registry = IndicatorRegistry()
+        module = DepthModule(registry=registry)
+        registry.register_module(module)
+        module.process_depth_sync(view)  # no debe lanzar
+
+    def test_no_checkpoint_fallback_still_uses_legacy_snapshot(self):
+        state = self._build_state_no_scheduler()
+
+        recorder = MagicMock()
+        recorder.is_running = True
+        recorder.checkpoint_due.return_value = False  # sin checkpoint → legacy
+        state.depth_l2_raw_recorder = recorder
+
+        asyncio.run(state._handle_critical_event(_depth_event()))
+
+        assert state.queue_depth_indicator_update.call_count == 1
+        view = state.queue_depth_indicator_update.call_args.args[0]
+        assert isinstance(view["bids"], list)
+        assert view == DOMProcessor.materialize_snapshot(self._RAW)

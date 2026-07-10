@@ -524,8 +524,14 @@ class AppState:
                 else:
                     depth_indicator_due = now - self._last_depth_indicator_update >= self._depth_indicator_throttle_s
                     if depth_indicator_due:
+                        # C1 (fallback sin scheduler): `checkpoint_snapshot` es
+                        # la forma CRUDA de copy_book_raw() ({price: qty}) —
+                        # materializarla acá antes de entrar al path legacy.
+                        # BookTracker.process_depth() espera la forma lista
+                        # [[price, qty], ...]; con el dict crudo revienta con
+                        # TypeError ('float' object is not subscriptable).
                         self.queue_depth_indicator_update(
-                            checkpoint_snapshot
+                            DOMProcessor.materialize_snapshot(checkpoint_snapshot)
                             if checkpoint_snapshot is not None
                             else self.dom_processor.get_book_snapshot()
                         )
