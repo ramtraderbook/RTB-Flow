@@ -1377,6 +1377,12 @@ async def start_depth_hf_recorder() -> dict:
         since = hf._recording_since.strftime("%H:%M:%S UTC") if hf._recording_since else "—"
         raise HTTPException(status_code=409, detail=f"El recorder ya está activo desde {since}")
     started = await hf.start()
+    if not started:
+        # C1 fix (espejo del D2 de la ruta L2 más abajo): writer_lock ocupado
+        # o liveness indeterminada es una falla REAL — devolver 200 "started"
+        # acá hacía que el supervisor loguee "iniciado exitosamente" y nunca
+        # reintente, dejando al HF sin grabar indefinidamente con logs verdes.
+        raise HTTPException(status_code=500, detail="No se pudo iniciar el recorder (writer_lock ocupado)")
     from datetime import datetime, timezone
     return {
         "status": "started",
