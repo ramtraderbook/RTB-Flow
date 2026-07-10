@@ -422,7 +422,12 @@ El heatmap backfillea liquidez histórica reconstruyendo el book L2 desde la dat
 read-only, sin impacto en signal-engine/backtest:
 
 - **Reconstructor** `backend/recorder/depth_l2_reconstructor.py`: lee el parquet del `DepthL2RawRecorder`
-  (`data/{symbol}/depth_l2_raw/{diff,checkpoint}/*.parquet`), siembra desde el último checkpoint ≤ target,
+  con **dual-read por día** — el archivo plano legacy `{diff,checkpoint}/YYYY-MM-DD.parquet` (si existe)
+  MÁS todos los shards del layout per-flush `{diff,checkpoint}/YYYY-MM-DD/{first_ts}-{last_ts}.{ns}.parquet`
+  (poda shards por el rango del nombre sin abrir footers; ambos layouts se mergean sin flag — caso deploy-day
+  incluido). Ordena en memoria (diffs por `(ts,u,U,pu)`, checkpoints por `(ts,last_u)`) y **dedupea en
+  lectura** (duplicados cross-flush de un requeue tras write parcial fallido son idempotentes para el book
+  pero dispararían `gap` en falso). Siembra desde el último checkpoint ≤ target,
   aplica los diffs @depth de Binance subsiguientes (qty==0 → remove) con guard anti-double-count
   `u > last_u`, y detecta gaps de secuencia (`pu != prev.u`, incluida la frontera checkpoint→primer-diff).
   Puro y determinístico; validado por un fidelity oracle checkpoint-a-checkpoint (reconstruir desde CP_n +

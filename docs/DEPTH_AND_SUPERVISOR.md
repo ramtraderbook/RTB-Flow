@@ -65,15 +65,36 @@ python scripts/depth_recorder_cli.py clean --before 2025-03-15  # Elimina archiv
   ver endpoints abajo). `start()` NO se llama en el startup ni en el supervisor.
 - **Qué graba:** DOS streams separados, con los IDs de secuencia REALES de Binance
   (`U`/`u`/`pu`, no sintetizados):
-  - `diff/YYYY-MM-DD.parquet` — un row por mensaje `@depth@100ms` APLICADO
-  - `checkpoint/YYYY-MM-DD.parquet` — un row por snapshot completo del book
+  - `diff/` — un row por mensaje `@depth@100ms` APLICADO
+  - `checkpoint/` — un row por snapshot completo del book
     (`get_book_snapshot()`), a cadencia configurable (`checkpoint_interval_s`, default 5.0s)
   - Checkpoint + diffs subsiguientes permiten reconstruir el book en cualquier punto
     de la sesión sin reproducir todo desde el inicio.
 - **Formato:** nested list-columns (`bid_prices`/`bid_qtys`/`ask_prices`/`ask_qtys` como
   `list<float>`), validado empíricamente (round-trip pyarrow snappy, ancho variable,
   lado vacío, qty=0 — ver tests).
-- **Storage:** `data/btcusdt/depth_l2_raw/{diff,checkpoint}/YYYY-MM-DD.parquet`
+- **Storage (layout SHARDED, un shard NUEVO por flush — append-only):**
+  `data/btcusdt/depth_l2_raw/{diff,checkpoint}/YYYY-MM-DD/{first_ts:013d}-{last_ts:013d}.{time_ns}.parquet`
+  - **Por qué:** el layout viejo (un `YYYY-MM-DD.parquet` plano por día) hacía
+    read-modify-write del día COMPLETO en cada flush. Con list-columns object-dtype eso
+    aloca transitoriamente ~4,4 MB por cada 1.000 filas ya en el archivo — el pico crecía
+    con las horas transcurridas del día UTC y un solo flush avanzado el día cruzaba el
+    RSS-recycle de 2500 MB del supervisor (hallazgo A), además de lag del event loop por
+    el trabajo pandas multi-segundo con el GIL tomado. Medido: pico de flush 32,6→255,4 MB
+    (lineal con el día) antes; **6,4 MB planos** después. Test de regresión:
+    `backend/tests/test_depth_l2_flush_peak.py`.
+  - El writer ordena y dedupea SOLO dentro del batch ((timestamp,U,u,pu), estable); el
+    orden/dedup GLOBAL vive en el reader (`DepthL2Reconstructor.load()` re-ordena y
+    dedupea en memoria — ningún consumidor depende del orden en disco). Duplicados
+    cross-flush (posibles tras `_requeue_after_failed_write` con un write parcial
+    fallido) los absorbe el reader; un diff duplicado es idempotente para el book y el
+    dedup en lectura evita que dispare `gap` en falso.
+  - El rango `[first_ts, last_ts]` del nombre permite al reader podar shards sin abrir
+    footers de parquet; `time_ns` hace el nombre único entre restarts.
+  - **Legacy sin migración:** los `YYYY-MM-DD.parquet` planos pre-shard siguen siendo
+    leídos (dual-read del reconstructor: legacy + shards del mismo día se mergean — el
+    día del deploy convive un legacy parcial congelado con un shard-dir creciente),
+    contados y purgados por el size-cap, hasta expirar por retención.
 - **Cadencia de checkpoint:** gateada por el TIMESTAMP DEL EVENTO (`depth["timestamp"]`,
   sim-time/trade-clock), NO wall-clock — determinístico, cumple la regla de fidelity.
 - **Config (defaults):** `checkpoint_interval_s=5.0, retention_days=7, level_cap=0
@@ -89,12 +110,16 @@ python scripts/depth_recorder_cli.py clean --before 2025-03-15  # Elimina archiv
   `checkpoint_due()` si arma el snapshot — evita pagar `get_book_snapshot()` en cada tick.
 - **Single-writer safety:** marker atómico propio en `depth_l2_raw/.writer_lock`
   (independiente del de `DepthHFRecorder`/`DepthRecorder` — no los toca ni los lee).
-- **Sidecar recovery:** mismo patrón que `DepthHFRecorder` — Parquet existente corrupto
-  nunca se sobreescribe, los datos nuevos van a un sidecar `.recovery_*.parquet`.
+- **Sidecar recovery: YA NO APLICA al L2 raw.** El writer sharded nunca lee un Parquet
+  existente, así que "archivo existente corrupto" no puede ocurrir en el write — la rama
+  de sidecars `.recovery_*.parquet` se eliminó por construcción. Sidecars legacy que
+  queden en disco se siguen logueando al start, leyendo y purgando con su día.
+  (`DepthHFRecorder` conserva su propio patrón de sidecar, sin cambios.)
 - **Retención (por PESO, automática):** el recorder se auto-enforcea un **size-cap**
   (`max_gb`, default 90 GB — bajo un presupuesto de ~100 GB) desde su timer periódico
-  (~1x/h): borra los días más viejos (`diff/` + `checkpoint/`) hasta bajar del cap, con
-  un **piso de 2 días** (nunca toca el día en escritura). Preferido sobre por-fecha para
+  (~1x/h): borra los días más viejos (`diff/` + `checkpoint/`, archivos planos legacy Y
+  shard day-dirs, orden oldest-first cruzando ambos layouts; los day-dirs vaciados se
+  eliminan) hasta bajar del cap, con un **piso de 2 días** (nunca toca el día en escritura). Preferido sobre por-fecha para
   un presupuesto de disco fijo: se autoajusta a días volátiles (el diff se dispara).
   `max_gb=0` desactiva. `retention_days` YA NO purga solo — quedó como cutoff por defecto
   de `delete_before()` para limpiezas manuales por fecha (el endpoint `/clean` exige
@@ -105,16 +130,19 @@ python scripts/depth_recorder_cli.py clean --before 2025-03-15  # Elimina archiv
   en `backend.log`, y `disk_total_gb`/`last_size_cap`/`last_size_cap_error` en `get_status`.
 - **Fuera de alcance (este slice):** queue-position/por-orden (no se modelan IDs de
   orden individuales), y cualquier consumidor (replay/detector/Nautilus) — solo captura.
-- **⚠️ Rollback UNSAFE tras el fix G6 (`last_u` backfill):** `checkpoint/YYYY-MM-DD.parquet`
-  incluye la columna `last_u` (`final_update_id` del último diff aplicado antes del
-  snapshot — ver `CHECKPOINT_COLS` en el código). Una vez que un binario CON el fix G6
-  escribió/appendeó a un `checkpoint/*.parquet` de un día dado, hacer rollback a un
-  binario PRE-G6 (que no conoce esta columna ni el backfill) sobre ese mismo día es
-  **inseguro**: el código viejo escribe `NaN`/valor sentinela en `last_u` para las filas
-  nuevas en vez de backfillearlo correctamente, contaminando la columna con datos
-  irrecuperables sin re-grabar el día. Si hace falta revertir el binario, no reusar el
-  directorio `checkpoint/` de un día ya tocado por G6 — rotar a uno nuevo o aceptar la
-  pérdida de continuidad de `last_u` para ese día.
+- **⚠️ Rollback tras el layout SHARDED:** un binario PRE-shard no lee los day-dirs
+  `YYYY-MM-DD/` — todo lo grabado como shards queda invisible para ese binario (recorder
+  Y reconstructor viejos), y su writer volvería a crear/append el `YYYY-MM-DD.parquet`
+  plano del día. La data sharded NO se corrompe (el binario nuevo la vuelve a ver), pero
+  el día del rollback queda partido en dos vistas que solo el reconstructor dual-read
+  nuevo mergea. Si hace falta revertir, aceptar ese hueco de visibilidad o re-grabar.
+- **⚠️ Rollback UNSAFE tras el fix G6 (`last_u`):** los checkpoints incluyen la columna
+  `last_u` (`final_update_id` del último diff aplicado antes del snapshot — ver
+  `CHECKPOINT_COLS`). Con el layout sharded ya no hay concat/backfill en el write (el
+  reader normaliza `last_u` ausente → sentinel -1 por archivo), pero hacer rollback a un
+  binario PRE-G6 sobre un `checkpoint/YYYY-MM-DD.parquet` plano legacy ya tocado por G6
+  sigue siendo **inseguro** (el código viejo contamina la columna con `NaN`). No reusar
+  ese archivo plano — rotar o aceptar la pérdida de continuidad de `last_u` de ese día.
 - **API:**
   - `POST /api/recorder/depth-l2-raw/start` — instancia bajo demanda + inicia (409 si ya activo)
   - `POST /api/recorder/depth-l2-raw/stop` — detiene + flush final → resumen de sesión

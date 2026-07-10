@@ -144,6 +144,53 @@ measurement spike without a spec/code change to the pruning logic itself.
 
 ---
 
+### Requirement: Sharded Per-Flush Storage with Bounded Flush Memory
+
+The recorder MUST persist each flush as a NEW parquet shard under a per-day
+directory (`{diff,checkpoint}/YYYY-MM-DD/{first_ts:013d}-{last_ts:013d}.{time_ns}.parquet`)
+and MUST NOT read existing on-disk data back at write time. Flush cost
+(transient memory and wall time) MUST be bounded by the batch size, never by
+the amount of data already persisted for the day. Global ordering and
+deduplication are a READ-time responsibility (`DepthL2Reconstructor`), which
+sorts diffs by `(ts, u, U, pu)`, checkpoints by `(ts, last_u)`, and drops
+adjacent duplicates so cross-flush duplicate rows (possible when a partially
+failed write is requeued and re-flushed) can never fabricate a false sequence
+gap.
+
+#### Scenario: Flush memory peak does not grow with the day
+
+- GIVEN a day already holding N persisted rows, for increasing N
+- WHEN one buffer flush of fixed batch size runs
+- THEN the transient allocation peak of the flush stays flat across the N
+  sweep (batch-bounded), instead of growing linearly with N
+
+#### Scenario: Partial write failure duplicates rows without corrupting reads
+
+- GIVEN a flush whose diff-dir shards persisted but whose checkpoint-dir
+  write failed, causing the whole batch to be requeued and re-flushed
+- WHEN the day is read back through the reconstructor
+- THEN duplicated diff rows exist on disk across shards
+- AND the reconstructed book states equal a no-failure run, with `gap: false`
+
+#### Scenario: Legacy flat day files remain readable without migration
+
+- GIVEN a day holding both a legacy flat `YYYY-MM-DD.parquet` file (e.g.
+  frozen partial data from deploy day) and a shard directory for the same day
+- WHEN the reconstructor loads a window covering that day
+- THEN rows from both layouts are merged, ordered, and deduplicated
+  seamlessly, with no format flag or migration step
+
+#### Scenario: Retention and size-cap cover both layouts
+
+- GIVEN a mixed tree of legacy flat day files and shard day directories
+- WHEN the size-cap purge or `delete_before` runs
+- THEN shard day directories count toward the disk budget and are purged
+  oldest-first alongside legacy files (respecting the newest-days floor),
+  emptied day directories are removed, and atomic-write temp files inside
+  day directories are ignored
+
+---
+
 ### Requirement: Manual-Start Only
 
 The recorder MUST NOT auto-start when the supervisor starts the backend in
