@@ -28,6 +28,93 @@ logger = logging.getLogger(__name__)
 
 HISTORY_MAX = 10  # Máximo de análisis almacenados en memoria
 
+# Patrones podados a lo que `MarketDataCollector.collect()` puede REALMENTE
+# registrar en `data_gaps` — ver
+# backend/tests/test_ai_module_confidence_metadata.py::test_domain_patterns_all_reachable,
+# que corre collect() contra un registry all-None y falla si un patrón
+# sobreviviente no matchea ningún gap real. Vive a nivel de módulo (no local a
+# `_build_confidence_metadata`) exactamente para que ese test pueda importarlo
+# sin duplicar la lista. `ohlcv_*` nunca se pide (collector no tiene bloque
+# OHLCV); `absorption_consecutive_*` tampoco existe; `imbalance_stacked_*_4h`/
+# `imbalance_ratio_*`/`oi_squeeze_1h`/`oi_alignment_1h`/`liq_dominant_4h` no
+# tienen llamada correspondiente en collector.py; `absorption_buy_strength_1h`/
+# `absorption_sell_strength_1h` solo se piden cuando el cluster respectivo es
+# truthy — con un blackout total nunca se disparan.
+_CONFIDENCE_DOMAIN_PATTERNS: dict[str, tuple[str, ...]] = {
+    "macro_1D": (
+        "volume_1D",
+        "trades_1D",
+        "delta_1D",
+        "cvd_1D",
+        "vwap_session",
+        "vwap_weekly",
+        "vwap_monthly",
+        "vpoc_1D",
+        "vpoc_1W",
+        "vpoc_1M",
+        "vah_1D",
+        "vah_1W",
+        "vah_1M",
+        "val_1D",
+        "val_1W",
+        "val_1M",
+        "naked_vpocs_",
+        "oi_",
+        "net_",
+        "funding_rate",
+        "price_high_weekly",
+        "price_low_weekly",
+        "price_high_monthly",
+        "price_low_monthly",
+    ),
+    "tactical_4H": (
+        "volume_4h",
+        "trades_4h",
+        "delta_4h",
+        "cvd_4h",
+        # AbsorptionDetector publica absorption_active_{tf}/
+        # absorption_buy_{tf}/absorption_sell_{tf} — NUNCA
+        # absorption_detected_{tf}/absorption_type_{tf}/
+        # absorption_signal_{tf} (fantasma, ver collector.py).
+        # absorption_strength solo existe para 1h (no 4h) — no aplica acá.
+        "absorption_active_4h",
+        "absorption_buy_4h",
+        "absorption_sell_4h",
+        "oi_squeeze_4h",
+        "oi_alignment_4h",
+        # LiquidationTracker publica el sufijo "_volume_", no "_vol_".
+        "liq_long_volume_4h",
+        "liq_short_volume_4h",
+        "vpoc_4h",
+        "vah_4h",
+        "val_4h",
+    ),
+    "contextual_1H": (
+        "volume_1h",
+        "trades_1h",
+        "delta_1h",
+        "cvd_1h",
+        "absorption_active_1h",
+        "absorption_buy_1h",
+        "absorption_sell_1h",
+        "absorption_buy_cluster_1h",
+        "absorption_sell_cluster_1h",
+        "imbalance_stacked_buy_1h",
+        "imbalance_stacked_sell_1h",
+        "liq_long_volume_1h",
+        "liq_short_volume_1h",
+        "liq_dominant_1h",
+        # Cascada: GLOBAL (ventana 60s), sin variante por TF — se renderiza
+        # en el bloque 1H/contextual del prompt (ver prompt_builder.py), así
+        # que su gap cuenta acá.
+        "liq_cascade_active",
+        "liq_cascade_direction",
+        "liq_cascade_volume",
+        "price_high_daily",
+        "price_low_daily",
+    ),
+}
+
 
 class AIAnalysisModule:
     """Orquestador del análisis IA.
@@ -87,82 +174,10 @@ class AIAnalysisModule:
         uptime_h = float(snapshot.get("system_uptime_hours") or 0.0)
         gaps = snapshot.get("data_gaps", []) or []
 
-        domain_patterns: dict[str, tuple[str, ...]] = {
-            "macro_1D": (
-                "ohlcv_1D_",
-                "volume_1D",
-                "trades_1D",
-                "delta_1D",
-                "cvd_1D",
-                "vwap_session",
-                "vwap_weekly",
-                "vwap_monthly",
-                "vpoc_1D",
-                "vpoc_1W",
-                "vpoc_1M",
-                "vah_1D",
-                "vah_1W",
-                "vah_1M",
-                "val_1D",
-                "val_1W",
-                "val_1M",
-                "naked_vpocs_",
-                "oi_",
-                "net_",
-                "funding_rate",
-                "price_high_weekly",
-                "price_low_weekly",
-                "price_high_monthly",
-                "price_low_monthly",
-            ),
-            "tactical_4H": (
-                "ohlcv_4h_",
-                "volume_4h",
-                "trades_4h",
-                "delta_4h",
-                "cvd_4h",
-                "absorption_detected_4h",
-                "absorption_type_4h",
-                "absorption_strength_4h",
-                "absorption_signal_4h",
-                "absorption_consecutive_4h",
-                "imbalance_stacked_buy_4h",
-                "imbalance_stacked_sell_4h",
-                "imbalance_ratio_4h",
-                "oi_squeeze_4h",
-                "oi_alignment_4h",
-                "liq_long_vol_4h",
-                "liq_short_vol_4h",
-                "liq_dominant_4h",
-                "liq_cascade_4h",
-                "vpoc_4h",
-                "vah_4h",
-                "val_4h",
-            ),
-            "contextual_1H": (
-                "ohlcv_1h_",
-                "volume_1h",
-                "trades_1h",
-                "delta_1h",
-                "cvd_1h",
-                "absorption_detected_1h",
-                "absorption_type_1h",
-                "absorption_strength_1h",
-                "absorption_signal_1h",
-                "absorption_consecutive_1h",
-                "imbalance_stacked_buy_1h",
-                "imbalance_stacked_sell_1h",
-                "imbalance_ratio_1h",
-                "oi_squeeze_1h",
-                "oi_alignment_1h",
-                "liq_long_vol_1h",
-                "liq_short_vol_1h",
-                "liq_dominant_1h",
-                "liq_cascade_1h",
-                "price_high_daily",
-                "price_low_daily",
-            ),
-        }
+        # Ver _CONFIDENCE_DOMAIN_PATTERNS a nivel de módulo (arriba de la
+        # clase) — vive ahí para que el test de reachability pueda
+        # importarlo sin duplicar la lista.
+        domain_patterns = _CONFIDENCE_DOMAIN_PATTERNS
 
         def count_gaps(patterns: tuple[str, ...]) -> int:
             return sum(1 for gap in gaps if any(pattern in gap for pattern in patterns))

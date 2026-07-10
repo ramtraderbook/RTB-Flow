@@ -320,10 +320,10 @@ Todo claim del LLM puede verificarse en el dashboard via `evidence_blocks`.
 | `trades_{tf}_vol_divergence`, `trades_{tf}_regime` | Trade Activity | ✅ |
 | `oi_current`, `oi_change_*`, `oi_divergence` | OI | ✅ |
 | `net_ls_ratio`, `net_divergence` | Net Positions | ✅ |
-| `absorption_detected_*`, `absorption_signal_*` | Absorción | ✅ |
+| `absorption_detected_*` (cluster), `absorption_type_*` (última barra) | Absorción | ✅ |
 | `imbalance_stacked_*`, `imbalance_ratio_*` | Imbalance | ✅ |
-| `liq_{long,short}_vol_*`, `liq_cascade_*` | Liquidaciones | ✅ |
-| `trapped_longs`, `trapped_shorts` | Trapped Traders | ✅ |
+| `liq_{long,short}_vol_*`, `liq_readiness_*`, `liq_cascade_active` (global, ventana 60s) | Liquidaciones | ✅ |
+| `trapped_{longs,shorts}_zones_{4h,1h}` | Trapped Traders | ✅ |
 | `sweeps_recent` | Sweeps | ✅ |
 | `vpoc_{tf}`, `vah_{tf}`, `val_{tf}` | Volume Profile | ✅ |
 | `footprint_vpoc_*`, `footprint_vah_*` | Volume Profile | ✅ |

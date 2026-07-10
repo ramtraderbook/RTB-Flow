@@ -343,12 +343,58 @@ class MarketDataCollector:
                 gaps.append(f"orderflow.delta_abs_percentile_{tf}")
 
         # ── ORDER FLOW — ABSORCIÓN ────────────────────────────────────────
+        # AbsorptionDetector NUNCA publica absorption_detected_{tf}/
+        # absorption_type_{tf}/absorption_signal_{tf} — esos nombres eran
+        # fantasma (ver _KNOWN_PHANTOM_DEBT histórico). Los reales son
+        # absorption_active_{tf} (bool = buy_cluster OR sell_cluster) y los
+        # bools de lado absorption_buy_{tf}/absorption_sell_{tf} (última barra
+        # cerrada). `absorption_detected_{tf}` conserva su nombre de snapshot
+        # (es la base key de _INDICATOR_META/prompt) pero ahora se alimenta de
+        # `absorption_active_{tf}`. `absorption_type_{tf}` NO tiene productor
+        # real — se sintetiza acá desde los dos bools de lado (si cualquiera
+        # es None, el tipo es None: no hay base para afirmar dirección).
+        # `absorption_signal_{tf}` se elimina: no hay productor y nada honesto
+        # que sintetizar (ver prompt_builder.py, ya no imprime "Señal: ...").
+        #
+        # OJO — `absorption_detected_{tf}` (cluster, ≥2 barras consecutivas) y
+        # `absorption_type_{tf}` (última barra individual, LAST-BAR bool) son
+        # DOS SEÑALES DISTINTAS del productor, no una sola. Un único bar de
+        # absorción es alcanzable (no requiere cluster) y produce
+        # `absorption_type_{tf}` no-None con `absorption_detected_{tf}=False`
+        # — eso NO es una contradicción del productor, es información real:
+        # "no hay cluster todavía, pero la última barra sí muestra un lado".
+        # prompt_builder.py debe rotular ambas por separado (cluster vs
+        # última barra), nunca fusionarlas en una sola afirmación.
         for tf in ["1h", "4h"]:
-            snap[f"absorption_detected_{tf}"] = self._get("orderflow", f"absorption_detected_{tf}", gaps)
-            snap[f"absorption_type_{tf}"] = self._get("orderflow", f"absorption_type_{tf}", gaps)
-            snap[f"absorption_signal_{tf}"] = self._get("orderflow", f"absorption_signal_{tf}", gaps)
+            absorption_buy = self._get("orderflow", f"absorption_buy_{tf}", gaps)
+            absorption_sell = self._get("orderflow", f"absorption_sell_{tf}", gaps)
+            snap[f"absorption_detected_{tf}"] = self._get("orderflow", f"absorption_active_{tf}", gaps)
+            if absorption_buy is None or absorption_sell is None:
+                snap[f"absorption_type_{tf}"] = None
+            elif absorption_buy and absorption_sell:
+                snap[f"absorption_type_{tf}"] = "AMBAS"
+            elif absorption_buy:
+                snap[f"absorption_type_{tf}"] = "COMPRADORA"
+            elif absorption_sell:
+                snap[f"absorption_type_{tf}"] = "VENDEDORA"
+            else:
+                snap[f"absorption_type_{tf}"] = None
 
-        snap["absorption_strength_1h"] = self._get("orderflow", "absorption_strength_1h", gaps)
+        # absorption_strength_1h: NO es un multiplicador (el prompt viejo lo
+        # imprimía con sufijo "x") — AbsorptionDetector.detect_cluster()
+        # publica absorption_buy_strength_1h/absorption_sell_strength_1h como
+        # un PERCENTIL 0-100 (promedio del percentil de las barras del cluster
+        # consecutivo). Se toma el del lado ACTIVO (buy_cluster u
+        # sell_cluster); si ninguno está activo, None (no hay cluster del cual
+        # reportar fuerza).
+        buy_cluster_1h = self._get("orderflow", "absorption_buy_cluster_1h", gaps)
+        sell_cluster_1h = self._get("orderflow", "absorption_sell_cluster_1h", gaps)
+        if buy_cluster_1h:
+            snap["absorption_strength_1h"] = self._get("orderflow", "absorption_buy_strength_1h", gaps)
+        elif sell_cluster_1h:
+            snap["absorption_strength_1h"] = self._get("orderflow", "absorption_sell_strength_1h", gaps)
+        else:
+            snap["absorption_strength_1h"] = None
 
         # ── ORDER FLOW — IMBALANCE ────────────────────────────────────────
         for tf in ["1h"]:
@@ -359,23 +405,68 @@ class MarketDataCollector:
         snap["oi_alignment_1D"] = self._get("orderflow", "oi_alignment_1D", gaps)
         snap["oi_alignment_4h"] = self._get("orderflow", "oi_alignment_4h", gaps)
         snap["oi_squeeze_4h"] = self._get("orderflow", "oi_squeeze_4h", gaps)
-        snap["oi_squeeze_bars_4h"] = self._get("orderflow", "oi_squeeze_bars_4h", gaps)
+        # OISignalDetector publica el sufijo "_bars" AL FINAL del nombre ya
+        # sufijado con TF: "oi_squeeze_4h_bars", no "oi_squeeze_bars_4h".
+        #
+        # OJO — `oi_squeeze_4h_bars` es un SENTINEL, no una medición: durante
+        # warmup (<10 barras) o con OI todo-cero, oi_squeeze_4h es None pero
+        # su contador de barras ya publica 0 (ver oi_signals.py). Publicarlo
+        # siempre haría que el prompt lea "0 barras" como un hecho medido
+        # mientras el squeeze mismo es desconocido, y en claim_extractor.py
+        # ese 0 sería tomado como evidence chip de un claim de squeeze que
+        # nunca se confirmó. Mismo patrón que cvd_divergence_bars_{tf} arriba:
+        # solo se publica cuando SÍ hay squeeze real (oi_squeeze_4h no es
+        # None); si no, queda en None sin registrar gap — la ausencia de
+        # squeeze es información, no un dato faltante (el gap real, si lo
+        # hay, ya lo registra la clave oi_squeeze_4h de arriba).
+        if snap.get("oi_squeeze_4h") is not None:
+            snap["oi_squeeze_bars_4h"] = self._get("orderflow", "oi_squeeze_4h_bars", gaps)
+        else:
+            snap["oi_squeeze_bars_4h"] = None
 
         # ── ORDER FLOW — LIQUIDACIONES ────────────────────────────────────
+        # LiquidationTracker publica el sufijo "_volume_" (no "_vol_"). La
+        # cascada es GLOBAL (ventana de 60s, sin variante por TF) — no existe
+        # liq_cascade_{tf}; se recolecta una sola vez debajo del loop.
+        # `liq_long_vol_{tf}`/`liq_short_vol_{tf}` NUNCA son None (default
+        # 0.0) y `liq_dominant_{tf}` NUNCA es None (default "BALANCED") —
+        # en un cold start sin forceOrder events, el prompt afirmaría "0,0000
+        # BTC" / "Dominante: BALANCED" como si fueran mediciones reales. El
+        # productor ya expone `liq_readiness_{tf}` ("warming_up" / "preliminary"
+        # / "mature") exactamente para este caso — se recolecta acá y
+        # `prompt_builder.py` lo usa para etiquetar la línea (no se ocultan
+        # los números: se anota su nivel de madurez para que el modelo no
+        # sobre-pese un cero de warmup como una lectura confirmada).
         for tf in ["1h", "4h"]:
-            snap[f"liq_long_vol_{tf}"] = self._get("orderflow", f"liq_long_vol_{tf}", gaps)
-            snap[f"liq_short_vol_{tf}"] = self._get("orderflow", f"liq_short_vol_{tf}", gaps)
+            snap[f"liq_long_vol_{tf}"] = self._get("orderflow", f"liq_long_volume_{tf}", gaps)
+            snap[f"liq_short_vol_{tf}"] = self._get("orderflow", f"liq_short_volume_{tf}", gaps)
+            snap[f"liq_readiness_{tf}"] = self._get("orderflow", f"liq_readiness_{tf}", gaps)
             if tf == "1h":
                 snap[f"liq_dominant_{tf}"] = self._get("orderflow", f"liq_dominant_{tf}", gaps)
-            if tf == "4h":
-                snap[f"liq_cascade_{tf}"] = self._get("orderflow", f"liq_cascade_{tf}", gaps)
+
+        snap["liq_cascade_active"] = self._get("orderflow", "liq_cascade_active", gaps)
+        snap["liq_cascade_direction"] = self._get("orderflow", "liq_cascade_direction", gaps)
+        # Sentinel: liq_cascade_volume es 0.0 cuando NO hay cascada activa — no
+        # es una medición, es el valor por defecto de la ventana vacía. El
+        # prompt (prompt_builder.py) gatea su render con liq_cascade_active,
+        # no imprime este 0.0 como si fuera un dato real de volumen.
+        snap["liq_cascade_volume"] = self._get("orderflow", "liq_cascade_volume", gaps)
 
         # ── ORDER FLOW — SWEEPS ───────────────────────────────────────────
-        snap["sweeps_recent"] = self._get("orderflow", "sweeps_recent", gaps) or []
+        # SweepDetector publica sweep_recent_list, no sweeps_recent. Se
+        # conserva el nombre de snapshot "sweeps_recent" (base key de
+        # _INDICATOR_META/prompt) — solo cambia la clave real de origen.
+        snap["sweeps_recent"] = self._get("orderflow", "sweep_recent_list", gaps) or []
 
         # ── ORDER FLOW — TRAPPED TRADERS ──────────────────────────────────
-        snap["trapped_longs"] = self._get("orderflow", "trapped_longs", gaps) or []
-        snap["trapped_shorts"] = self._get("orderflow", "trapped_shorts", gaps) or []
+        # TrappedTraderDetector publica trapped_longs_zones_{tf}/
+        # trapped_shorts_zones_{tf} (per-TF) — no existe un "trapped_longs"/
+        # "trapped_shorts" bare sin timeframe. Decisión del owner: recolectar
+        # AMBOS 4h y 1h; prompt_builder.py renderiza una sola tabla con
+        # columna de TF (4h antes que 1h).
+        for tf in ["4h", "1h"]:
+            snap[f"trapped_longs_zones_{tf}"] = self._get("orderflow", f"trapped_longs_zones_{tf}", gaps) or []
+            snap[f"trapped_shorts_zones_{tf}"] = self._get("orderflow", f"trapped_shorts_zones_{tf}", gaps) or []
 
         # ── ORDER FLOW — FOOTPRINT ────────────────────────────────────────
         for tf in ["1h", "4h"]:
@@ -421,7 +512,14 @@ class MarketDataCollector:
             snap[f"price_low_{period}_breakout_false"] = self._get("general", f"price_low_{period}_breakout_false", gaps)
 
         # ── ORDER FLOW — ÓRDENES AGRESIVAS (WHALES) ───────────────────────
-        snap["aggressive_recent_whales"] = self._get("orderflow", "aggressive_recent_whales", gaps) or []
+        # AggressiveOrderTracker publica aggressive_recent_list (whale+large
+        # mezclados, sin filtrar), no aggressive_recent_whales. El header del
+        # prompt dice "whales ≥ 0.1 BTC" — filtrar acá a category == "WHALE"
+        # (LARGE ≥0.01 BTC quedaría afuera).
+        _aggressive_recent = self._get("orderflow", "aggressive_recent_list", gaps) or []
+        snap["aggressive_recent_whales"] = [
+            order for order in _aggressive_recent if order.get("category") == "WHALE"
+        ]
 
         # ── METADATA ──────────────────────────────────────────────────────
         snap["collected_at"] = datetime.now(timezone.utc).isoformat()
