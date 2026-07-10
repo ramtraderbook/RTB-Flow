@@ -1159,16 +1159,69 @@ async def _loop_lag_monitor() -> None:
     """Monitorea el lag del event loop cada 100ms y loguea histograma cada 60s.
 
     Prefijo [LOOP-LAG]. Solo diagnóstico — sin side effects.
+
+    Atribución honesta (F4): el viejo `Counter(names).most_common(5)` era un
+    CENSO de tasks vivas, no una atribución de culpa — con todos los counts en
+    1, los empates se resolvían por orden de inserción y los singletons
+    long-lived (wall-persistence, oi-tracker-general, delta-broadcast)
+    aparecían en CADA warning solo por existir. Eso desvió una investigación
+    entera hacia componentes inocentes. Ahora:
+    - Un sampler en thread aparte captura el stack del thread del loop CUANDO
+      el heartbeat se pone stale (>500ms) — atrapa al callback bloqueante EN
+      EL ACTO, que es la única atribución real posible desde fuera del loop.
+    - El censo solo reporta nombres con count > 1 (acumulación genuina de
+      tasks homónimas) y queda etiquetado como inventario, no como ranking.
     """
+    import sys as _sys
+    import threading as _threading
+    import traceback as _traceback
+    from pathlib import Path
+
     _INTERVAL_S = 0.1
     _REPORT_INTERVAL_S = 60.0
+    _STALL_THRESHOLD_S = 0.5
+    _SAMPLE_MAX_AGE_S = 5.0
     _BUCKET_KEYS = ("<200ms", "200-500ms", "500ms-1s", "1-3s", ">3s")
     _counts: dict[str, int] = {k: 0 for k in _BUCKET_KEYS}
     _last_report = time.monotonic()
 
+    # ── Stall sampler: watchdog thread del heartbeat de esta corrutina ──
+    # Si el heartbeat queda stale >500ms, el loop está BLOQUEADO ahora mismo,
+    # así que samplear el stack de su thread captura al culpable in fraganti.
+    # Costo: un thread daemon que duerme 250ms — despreciable.
+    _loop_thread_id = _threading.get_ident()
+    _heartbeat = {"t": time.monotonic()}
+    _stall_sample: dict = {"stack": None, "t": 0.0}
+
+    def _stall_sampler() -> None:
+        sampled_this_stall = False
+        while True:
+            time.sleep(0.25)
+            stale_s = time.monotonic() - _heartbeat["t"]
+            if stale_s <= _STALL_THRESHOLD_S:
+                sampled_this_stall = False
+                continue
+            if sampled_this_stall:
+                continue  # una muestra por stall alcanza
+            frame = _sys._current_frames().get(_loop_thread_id)
+            if frame is None:
+                continue
+            frames = _traceback.extract_stack(frame)[-5:]
+            _stall_sample["stack"] = " <- ".join(
+                f"{fs.name}({Path(fs.filename).name}:{fs.lineno})" for fs in reversed(frames)
+            )
+            _stall_sample["t"] = time.monotonic()
+            sampled_this_stall = True
+
+    _threading.Thread(
+        target=_stall_sampler, name="loop-lag-stall-sampler", daemon=True
+    ).start()
+
     while True:
         _t0 = time.monotonic()
+        _heartbeat["t"] = _t0
         await asyncio.sleep(_INTERVAL_S)
+        _heartbeat["t"] = time.monotonic()
         lag_ms = (time.monotonic() - _t0 - _INTERVAL_S) * 1000.0
 
         # Bucket
@@ -1185,13 +1238,22 @@ async def _loop_lag_monitor() -> None:
 
         if lag_ms >= 500:
             all_tasks = asyncio.all_tasks()
-            names = [t.get_name() for t in all_tasks]
-            top5 = collections.Counter(names).most_common(5)
+            name_counts = collections.Counter(t.get_name() for t in all_tasks)
+            accumulating = [(n, c) for n, c in name_counts.most_common() if c > 1]
+            sample_age = time.monotonic() - _stall_sample["t"]
+            blocked_at = (
+                _stall_sample["stack"]
+                if _stall_sample["stack"] and sample_age < _SAMPLE_MAX_AGE_S
+                else None
+            )
             logger.warning(
-                "[LOOP-LAG] lag=%.1fms active_tasks=%d top5=%s",
+                "[LOOP-LAG] lag=%.1fms active_tasks=%d blocked_at=%s "
+                "accumulating_tasks(count>1)=%s "
+                "(censo de tasks vivas — NO es un ranking de culpables)",
                 lag_ms,
                 len(all_tasks),
-                top5,
+                blocked_at or "n/a",
+                accumulating or "none",
             )
 
         now = time.monotonic()
