@@ -69,7 +69,12 @@ export default function NautilusPanel() {
     getDataRange()
       .then((dr) => {
         setDataRange(dr)
-        setCoverageKnown(true)
+        // An empty day list is not proof of "no missing days" — a healthy
+        // backend with data always returns days. Zero days means either the
+        // archive is empty or the endpoint hit an OSError and returned its
+        // fail-soft empty shape; either way coverage cannot be confirmed, so
+        // the trust preview must not claim a certain VALIDATED (RA2-001).
+        setCoverageKnown((dr?.available_days ?? 0) > 0)
       })
       .catch(() => {
         // Backend unreachable / 500 / missing dir — coverage is UNKNOWN, not empty.
@@ -196,8 +201,12 @@ export default function NautilusPanel() {
   // wrong run) and let the live poll overwrite the selected view. History browsing
   // is therefore DISABLED during an active run (RunHistory renders it inert with an
   // explanation); this guard is the belt-and-suspenders backstop.
+  // `launching` is included because during the POST /run window runStatus is
+  // null (so isRunning is momentarily false) while a run is about to become
+  // live — selecting a history row there would still repoint runId (RA2-002).
+  const browseLocked = isRunning || launching
   const handleSelectRun = async (id: string) => {
-    if (isRunning) return
+    if (browseLocked) return
     try {
       const snapshot = runs.find((r) => r.run_id === id)
       if (snapshot) setRunStatus(snapshot)
@@ -279,7 +288,7 @@ export default function NautilusPanel() {
           activeRunId={runId}
           onSelect={handleSelectRun}
           onRefresh={refreshRuns}
-          disabled={isRunning}
+          disabled={browseLocked}
         />
       </div>
     </div>

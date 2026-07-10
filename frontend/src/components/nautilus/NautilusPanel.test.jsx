@@ -110,13 +110,14 @@ function makeJsonResponse(body, ok = true) {
   return { ok, status: ok ? 200 : 400, json: async () => body }
 }
 
-function makeFetch({ trades = MOCK_TRADES } = {}) {
+function makeFetch({ trades = MOCK_TRADES, dataRange = { min_date: '2026-01-01', max_date: '2026-06-30', available_days: 181, days: ['2026-03-10'] } } = {}) {
   const result = { ...MOCK_RESULT, trades }
   return vi.fn(async (url, init) => {
     const path = typeof url === 'string' ? url : url.toString()
     const method = (init?.method ?? 'GET').toUpperCase()
 
     // Most specific patterns first to avoid substring collisions
+    if (path.includes('/data-range')) return makeJsonResponse(dataRange)
     if (path.includes('/runs/run-001/result')) return makeJsonResponse(result)
     if (path.includes('/runs/run-001/status')) {
       return makeJsonResponse({
@@ -310,5 +311,28 @@ describe('NautilusPanel', () => {
     expect(screen.getByText('METRICS')).toBeInTheDocument()
     expect(screen.getByText('TRADES (0)')).toBeInTheDocument()
     expect(screen.getByText(/strategy opened no positions/i)).toBeInTheDocument()
+  })
+
+  // RA2-001: a /data-range that reports zero days (empty archive OR the
+  // endpoint's fail-soft OSError shape) must not be read as "all covered".
+  it('treats a zero-day data-range as coverage-unknown, not full coverage', async () => {
+    global.fetch = makeFetch({
+      dataRange: { min_date: null, max_date: null, available_days: 0, days: [] },
+    })
+
+    render(<NautilusPanel />)
+
+    expect(
+      await screen.findByText(/Data coverage could not be checked/i),
+    ).toBeInTheDocument()
+  })
+
+  it('treats a populated data-range as coverage-known', async () => {
+    render(<NautilusPanel />)
+
+    await waitFor(() =>
+      expect(screen.getByRole('button', { name: 'RUN BACKTEST' })).toBeEnabled(),
+    )
+    expect(screen.queryByText(/Data coverage could not be checked/i)).toBeNull()
   })
 })
