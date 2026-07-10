@@ -19,6 +19,7 @@ Uso:
 from __future__ import annotations
 
 import argparse
+import contextlib
 import csv
 import io
 import json
@@ -2167,6 +2168,108 @@ def _is_safe_l2_recorder_stopped_status(data: dict | None) -> bool:
 
 
 # ── Orphan sweep ─────────────────────────────────────────────────────────────
+@contextlib.contextmanager
+def _reclaim_lock(lock_path: str):
+    """Lock exclusivo inter-proceso del reclaim de writer markers (C2, JD r2).
+
+    Copia deliberada de ``backend/utils/reclaim_lock.py::reclaim_lock`` —
+    este script es standalone y no puede importar ``backend.*`` (misma razón
+    que ``_pid_liveness``). Ambas copias DEBEN lockear el mismo path
+    (``<marker>.reclaim``) con el mismo primitivo (msvcrt.locking en Windows,
+    flock en POSIX); si cambiás la semántica acá, revisá la copia compartida.
+
+    Yields True si se adquirió; False ⇒ otro reclaim (backend o supervisor)
+    está corriendo AHORA — el caller debe fail-closed (no tocar el marker).
+    Adquisición no bloqueante, un solo intento. El lock file NUNCA se borra
+    (unlink-vs-open race); residual es inocuo — el SO libera el lock cuando
+    el holder muere.
+    """
+    fd: int | None = None
+    acquired = False
+    try:
+        fd = os.open(lock_path, os.O_CREAT | os.O_RDWR)
+        if os.name == "nt":
+            import msvcrt
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        acquired = True
+    except OSError as exc:
+        logger.warning(
+            "reclaim lock %s NO adquirido (%s) — otro reclaim en curso; fail-closed",
+            lock_path, exc,
+        )
+    try:
+        yield acquired
+    finally:
+        if fd is not None:
+            if acquired:
+                try:
+                    if os.name == "nt":
+                        import msvcrt
+                        os.lseek(fd, 0, os.SEEK_SET)
+                        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+                    else:
+                        import fcntl
+                        fcntl.flock(fd, fcntl.LOCK_UN)
+                except OSError:
+                    pass
+            os.close(fd)
+
+
+def _locked_compare_and_unlink(marker_path: Path, probed_raw: str | None, label: str) -> int:
+    """Unlink del marker SOLO si sigue byte-idéntico a lo sondeado, bajo el
+    reclaim lock inter-proceso (C2, JD round 2).
+
+    Cierra el TOCTOU del sweep: entre la lectura y la sonda (ventana de hasta
+    10s de tasklist) un backend huérfano/ya corriendo pudo reclamar el marker
+    stale y escribir uno FRESCO con su PID vivo — un unlink ciego lo borraría
+    y habilitaría dos writers. El re-read bajo el MISMO lock que usan los
+    recorders (``.writer_lock.reclaim``) garantiza que solo se borra
+    exactamente lo que se sondeó muerto.
+
+    Returns:
+        1 si se borró el marker sondeado; 0 en cualquier otro caso (fail-closed).
+    """
+    if probed_raw is None:
+        logger.error(
+            "%s writer marker ilegible en la primera lectura — fail-closed, no se borra",
+            label,
+        )
+        return 0
+    with _reclaim_lock(str(marker_path) + ".reclaim") as acquired:
+        if not acquired:
+            logger.error(
+                "%s writer marker: reclaim lock ocupado (otro reclaim en curso) — se preserva %s",
+                label, marker_path,
+            )
+            return 0
+        try:
+            current_raw = marker_path.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            return 0  # ya no está — otro reclaim lo resolvió; nada que limpiar
+        except OSError:
+            logger.error(
+                "%s writer marker: no re-legible tras la sonda — fail-closed, se preserva %s",
+                label, marker_path,
+            )
+            return 0
+        if current_raw != probed_raw:
+            logger.warning(
+                "%s writer marker cambió durante la sonda (un writer nuevo lo "
+                "re-adquirió) — se preserva %s",
+                label, marker_path,
+            )
+            return 0
+        try:
+            marker_path.unlink()
+        except OSError:
+            return 0
+        return 1
+
+
 def _sweep_stale_depthhf_marker(state: dict) -> int:
     """Remove stale DepthHF writer marker when the holder PID is dead.
 
@@ -2181,6 +2284,12 @@ def _sweep_stale_depthhf_marker(state: dict) -> int:
     vivo (dos writers ⇒ parquet irrecuperable). Solo un False confirmado
     habilita el unlink; None ⇒ preservar y avisar al operador.
 
+    C2 (JD round 2): el unlink post-sonda NO es ciego — pasa por
+    `_locked_compare_and_unlink` (re-read bajo el reclaim lock inter-proceso,
+    borra solo si el contenido sigue byte-idéntico a lo sondeado). Sin eso,
+    un backend que reclamara el marker DURANTE la ventana de la sonda perdería
+    su marker fresco.
+
     Returns:
         Number of stale markers cleaned (0 or 1).
     """
@@ -2189,10 +2298,12 @@ def _sweep_stale_depthhf_marker(state: dict) -> int:
     if not marker_path.exists():
         return 0
 
+    raw_text: str | None = None
     metadata: dict | None = None
     pid: int | None = None
     try:
-        raw_metadata = json.loads(marker_path.read_text(encoding="utf-8"))
+        raw_text = marker_path.read_text(encoding="utf-8")
+        raw_metadata = json.loads(raw_text)
         metadata, pid = _normalize_writer_marker_metadata(raw_metadata)
         if pid is not None:
             liveness = _pid_liveness(pid)
@@ -2201,8 +2312,7 @@ def _sweep_stale_depthhf_marker(state: dict) -> int:
                     "DepthHF writer marker stale (PID %d está muerto desde %s) — limpiando",
                     pid, (metadata or {}).get("started_at", "desconocido"),
                 )
-                marker_path.unlink()
-                return 1
+                return _locked_compare_and_unlink(marker_path, raw_text, "DepthHF")
             if liveness is None:
                 logger.error(
                     "DepthHF writer marker: liveness del PID holder %d INDETERMINADA "
@@ -2227,13 +2337,11 @@ def _sweep_stale_depthhf_marker(state: dict) -> int:
                 age_s,
             )
             return 0
-        # Corrupt marker — remove it safely
+        # Corrupt marker — remove it safely (compare-and-delete bajo lock,
+        # C2 r2: si un writer nuevo lo reemplazó, preservar; si la primera
+        # lectura falló (raw_text=None), fail-closed).
         logger.warning("DepthHF writer marker corrupto — removiendo")
-        try:
-            marker_path.unlink()
-        except OSError:
-            pass
-        return 1
+        return _locked_compare_and_unlink(marker_path, raw_text, "DepthHF")
     return 0
 
 
@@ -2248,7 +2356,8 @@ def _sweep_stale_l2_raw_marker(state: dict) -> int:
     is False — tri-estado, fail-closed C2: None/indeterminado preserva),
     or the marker is corrupt/partial AND older than
     WRITER_MARKER_CORRUPT_GRACE_S. A marker held by a live PID is NEVER
-    touched.
+    touched. C2 (JD round 2): el unlink post-sonda pasa por
+    `_locked_compare_and_unlink` — nunca es ciego (ver el sweep HF).
 
     Returns:
         Number of stale markers cleaned (0 or 1).
@@ -2258,10 +2367,12 @@ def _sweep_stale_l2_raw_marker(state: dict) -> int:
     if not marker_path.exists():
         return 0
 
+    raw_text: str | None = None
     metadata: dict | None = None
     pid: int | None = None
     try:
-        raw_metadata = json.loads(marker_path.read_text(encoding="utf-8"))
+        raw_text = marker_path.read_text(encoding="utf-8")
+        raw_metadata = json.loads(raw_text)
         metadata, pid = _normalize_writer_marker_metadata(raw_metadata)
         if pid is not None:
             liveness = _pid_liveness(pid)
@@ -2270,8 +2381,7 @@ def _sweep_stale_l2_raw_marker(state: dict) -> int:
                     "L2RawRecorder writer marker stale (PID %d está muerto desde %s) — limpiando",
                     pid, (metadata or {}).get("started_at", "desconocido"),
                 )
-                marker_path.unlink()
-                return 1
+                return _locked_compare_and_unlink(marker_path, raw_text, "L2RawRecorder")
             if liveness is None:
                 logger.error(
                     "L2RawRecorder writer marker: liveness del PID holder %d INDETERMINADA "
@@ -2297,11 +2407,7 @@ def _sweep_stale_l2_raw_marker(state: dict) -> int:
             )
             return 0
         logger.warning("L2RawRecorder writer marker corrupto — removiendo")
-        try:
-            marker_path.unlink()
-        except OSError:
-            pass
-        return 1
+        return _locked_compare_and_unlink(marker_path, raw_text, "L2RawRecorder")
     return 0
 
 
