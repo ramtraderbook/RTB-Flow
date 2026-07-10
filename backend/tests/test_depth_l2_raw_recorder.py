@@ -33,6 +33,43 @@ def _diff_msg(ts: int, u: int, pu: int, bids=None, asks=None) -> dict:
     }
 
 
+def _read_day_rows(base_dir: str, date_str: str) -> pd.DataFrame:
+    """Reader-visible rows for one day: legacy `{date}.parquet` (if present)
+    plus every shard under `{date}/`, sorted and deduped the same way
+    `DepthL2Reconstructor.load()` does (mirrors the dual-read contract)."""
+    frames = []
+    legacy = os.path.join(base_dir, f"{date_str}.parquet")
+    if os.path.exists(legacy):
+        frames.append(DepthL2RawRecorder._read_parquet_normalized(legacy))
+    day_dir = os.path.join(base_dir, date_str)
+    if os.path.isdir(day_dir):
+        for name in sorted(os.listdir(day_dir)):
+            if name.endswith(".parquet") and not name.startswith("tmp"):
+                frames.append(
+                    DepthL2RawRecorder._read_parquet_normalized(os.path.join(day_dir, name))
+                )
+    if not frames:
+        return pd.DataFrame()
+    df = pd.concat(frames, ignore_index=True)
+    if "last_u" in df.columns:
+        # Legacy pre-`last_u` rows concat as NaN — normalize to the -1 sentinel
+        # (same normalization the reconstructor applies per row).
+        df["last_u"] = df["last_u"].fillna(-1).astype("int64")
+    key = [c for c in ("timestamp", "U", "u", "pu", "last_u") if c in df.columns]
+    return df.sort_values(key, kind="stable").drop_duplicates(subset=key).reset_index(drop=True)
+
+
+def _day_shards(base_dir: str, date_str: str) -> list[str]:
+    """Shard filenames written for a day (excludes atomic-write temp files)."""
+    day_dir = os.path.join(base_dir, date_str)
+    if not os.path.isdir(day_dir):
+        return []
+    return sorted(
+        f for f in os.listdir(day_dir)
+        if f.endswith(".parquet") and not f.startswith("tmp")
+    )
+
+
 # ── 1. Nested round-trip ────────────────────────────────────────────────
 
 def test_nested_round_trip_variable_width_empty_side_and_zero_qty() -> None:
@@ -68,13 +105,11 @@ def test_nested_round_trip_variable_width_empty_side_and_zero_qty() -> None:
 
         rec._write_parquet(diff_rows, ckpt_rows)
 
-        diff_path = os.path.join(rec._diff_dir, "2026-01-15.parquet")
-        ckpt_path = os.path.join(rec._checkpoint_dir, "2026-01-15.parquet")
-        assert os.path.exists(diff_path)
-        assert os.path.exists(ckpt_path)
+        assert _day_shards(rec._diff_dir, "2026-01-15"), "diff shard dir must exist"
+        assert _day_shards(rec._checkpoint_dir, "2026-01-15"), "checkpoint shard dir must exist"
 
-        diff_df = DepthL2RawRecorder._read_parquet_normalized(diff_path)
-        ckpt_df = DepthL2RawRecorder._read_parquet_normalized(ckpt_path)
+        diff_df = _read_day_rows(rec._diff_dir, "2026-01-15")
+        ckpt_df = _read_day_rows(rec._checkpoint_dir, "2026-01-15")
 
         assert list(diff_df.columns) == DIFF_COLS
         assert list(ckpt_df.columns) == CHECKPOINT_COLS
@@ -238,9 +273,13 @@ def test_writer_lock_sweeps_stale_pid_and_reacquires() -> None:
     asyncio.run(run())
 
 
-# ── 4. Sidecar recovery ─────────────────────────────────────────────────
+# ── 4. Writes never touch existing files (sharded, append-only) ─────────
 
-def test_write_parquet_recovery_sidecar_when_diff_file_corrupt() -> None:
+def test_write_parquet_never_reads_or_touches_existing_day_files() -> None:
+    """The sharded writer never reads existing data back, so a corrupt legacy
+    day file can neither fail the write nor be overwritten — new rows land in
+    a fresh shard and NO recovery sidecar is needed (that branch is gone by
+    construction)."""
     with tempfile.TemporaryDirectory() as tmpdir:
         rec = DepthL2RawRecorder(data_dir=tmpdir, symbol="btcusdt")
         os.makedirs(rec._diff_dir, exist_ok=True)
@@ -255,18 +294,16 @@ def test_write_parquet_recovery_sidecar_when_diff_file_corrupt() -> None:
             "timestamp": 1768478400000, "U": 1, "u": 2, "pu": 0,
             "bid_prices": [], "bid_qtys": [], "ask_prices": [], "ask_qtys": [],
         }]
-        rec._write_parquet(new_rows, [])
+        rec._write_parquet(new_rows, [])  # must not raise
 
-        # El corrupto original NO debe sobreescribirse.
-        assert os.path.exists(corrupt_path)
+        # The legacy (corrupt) file is untouched, byte for byte.
         with open(corrupt_path, "rb") as f:
             assert f.read() == b"garbage not parquet"
 
-        sidecars = [
-            f for f in os.listdir(rec._diff_dir)
-            if f.startswith(f"{date_str}.recovery_") and f.endswith(".parquet")
-        ]
-        assert len(sidecars) == 1
+        # New rows landed in a shard; no recovery sidecar was created.
+        shards = _day_shards(rec._diff_dir, date_str)
+        assert len(shards) == 1
+        assert not any("recovery_" in f for f in os.listdir(rec._diff_dir))
 
 
 # ── 5. Retention / prune ────────────────────────────────────────────────
@@ -559,12 +596,8 @@ def test_book_reconstruction_from_checkpoint_plus_diffs_matches_dom_processor() 
 
         # Reconstrucción independiente: partir del checkpoint grabado y
         # reaplicar los diffs grabados, SIN reusar el DOMProcessor original.
-        diff_df = DepthL2RawRecorder._read_parquet_normalized(
-            os.path.join(rec._diff_dir, "1970-01-01.parquet")
-        )
-        ckpt_df = DepthL2RawRecorder._read_parquet_normalized(
-            os.path.join(rec._checkpoint_dir, "1970-01-01.parquet")
-        )
+        diff_df = _read_day_rows(rec._diff_dir, "1970-01-01")
+        ckpt_df = _read_day_rows(rec._checkpoint_dir, "1970-01-01")
 
         recon_bids = {
             p: q for p, q in zip(ckpt_df.iloc[0]["bid_prices"], ckpt_df.iloc[0]["bid_qtys"])
@@ -649,8 +682,7 @@ def test_periodic_flush_persists_buffer_below_buffer_size_threshold() -> None:
             await rec._periodic_flush_task
 
             assert len(rec._diff_buffer) == 0  # flush periódico limpió el buffer
-            diff_path = os.path.join(rec._diff_dir, "2026-01-15.parquet")
-            assert os.path.exists(diff_path)
+            assert len(_read_day_rows(rec._diff_dir, "2026-01-15")) == 1
 
     asyncio.run(run())
 
@@ -891,17 +923,17 @@ def test_write_parquet_retains_both_diffs_sharing_timestamp_but_distinct_sequenc
         ]
         rec._write_parquet(rows, [])
 
-        diff_path = os.path.join(rec._diff_dir, "2026-01-15.parquet")
-        df = DepthL2RawRecorder._read_parquet_normalized(diff_path)
+        df = _read_day_rows(rec._diff_dir, "2026-01-15")
 
         assert len(df) == 2, "ambos diffs (mismo timestamp, distinto u) deben sobrevivir"
         assert set(df["u"]) == {101, 103}
 
-        # Re-escribir el MISMO row exacto (append real de datos ya vistos)
-        # sigue deduplicando correctamente por (timestamp,U,u,pu) completo.
+        # Re-persisting the SAME exact row (requeue-after-failure scenario)
+        # lands in a new shard, but the READER-visible view stays deduped on
+        # the full (timestamp, U, u, pu) identity.
         rec._write_parquet([rows[0]], [])
-        df2 = DepthL2RawRecorder._read_parquet_normalized(diff_path)
-        assert len(df2) == 2, "un row idéntico ya persistido no debe duplicarse"
+        df2 = _read_day_rows(rec._diff_dir, "2026-01-15")
+        assert len(df2) == 2, "an already-persisted identical row must stay reader-invisible"
 
 
 def test_stop_releases_writer_marker_on_flush_failure() -> None:
@@ -1247,8 +1279,13 @@ def test_write_parquet_sorts_same_ms_diffs_by_sequence_not_arrival_order() -> No
         ]
         rec._write_parquet(rows, [])
 
-        diff_path = os.path.join(rec._diff_dir, "2026-01-15.parquet")
-        df = DepthL2RawRecorder._read_parquet_normalized(diff_path)
+        # A single flush = a single shard; assert the on-disk shard order
+        # directly (write-side C3 contract, independent of reader dedup).
+        shards = _day_shards(rec._diff_dir, "2026-01-15")
+        assert len(shards) == 1
+        df = DepthL2RawRecorder._read_parquet_normalized(
+            os.path.join(rec._diff_dir, "2026-01-15", shards[0])
+        )
 
         assert list(df["U"]) == [100, 200, 300], (
             f"same-ms diffs must land in sequence (U-ascending) order, got: {list(df['U'])}"
@@ -1281,8 +1318,11 @@ def test_write_parquet_sorts_checkpoints_by_timestamp_when_no_sequence_cols() ->
         ]
         rec._write_parquet([], rows)
 
-        ckpt_path = os.path.join(rec._checkpoint_dir, "2026-01-15.parquet")
-        df = DepthL2RawRecorder._read_parquet_normalized(ckpt_path)
+        shards = _day_shards(rec._checkpoint_dir, "2026-01-15")
+        assert len(shards) == 1
+        df = DepthL2RawRecorder._read_parquet_normalized(
+            os.path.join(rec._checkpoint_dir, "2026-01-15", shards[0])
+        )
 
         assert list(df["timestamp"]) == [1768478400100, 1768478400200, 1768478400300]
 
@@ -1391,8 +1431,7 @@ def test_checkpoint_last_u_matches_triggering_diffs_final_update_id() -> None:
 
             await rec._flush_async()
 
-            ckpt_path = os.path.join(rec._checkpoint_dir, "2026-01-15.parquet")
-            df = DepthL2RawRecorder._read_parquet_normalized(ckpt_path)
+            df = _read_day_rows(rec._checkpoint_dir, "2026-01-15")
             assert "last_u" in list(df.columns)
             assert int(df.iloc[0]["last_u"]) == 42
 
@@ -1408,13 +1447,14 @@ def test_checkpoint_row_default_last_u_is_negative_one_when_unspecified() -> Non
     assert row["last_u"] == -1
 
 
-def test_checkpoint_append_onto_pre_migration_file_backfills_last_u_as_negative_one() -> None:
-    """G6 regression: a checkpoint Parquet written BEFORE `last_u` existed
-    (no `last_u` column at all) gets a new-schema row appended via
-    `pd.concat()`. Pandas upcasts the column to float64 and back-fills the
-    old rows with NaN -- not the documented -1 sentinel. `int(row["last_u"])`
-    on such an old row must still work (must read back as -1, an int), not
-    raise `ValueError: cannot convert float NaN to integer`."""
+def test_checkpoint_write_next_to_pre_migration_file_reads_back_with_last_u_sentinel() -> None:
+    """G6 regression, sharded-layout version: a checkpoint Parquet written
+    BEFORE `last_u` existed (no `last_u` column at all) now coexists with
+    new-schema shards instead of being concat-rewritten. The DUAL-READ path
+    must still normalize the legacy rows to the -1 sentinel (never NaN) while
+    new rows keep their real `last_u` — and the legacy file stays untouched."""
+    from backend.recorder.depth_l2_reconstructor import DepthL2Reconstructor
+
     with tempfile.TemporaryDirectory() as tmpdir:
         rec = DepthL2RawRecorder(data_dir=tmpdir, symbol="btcusdt")
         os.makedirs(rec._checkpoint_dir, exist_ok=True)
@@ -1429,6 +1469,7 @@ def test_checkpoint_append_onto_pre_migration_file_backfills_last_u_as_negative_
         old_path = os.path.join(rec._checkpoint_dir, f"{date_str}.parquet")
         # Pre-migration schema: NO `last_u` column at all.
         pd.DataFrame([old_row]).to_parquet(old_path, compression="snappy", index=False)
+        legacy_bytes = os.path.getsize(old_path)
 
         new_row = {
             "timestamp": ts + 100,
@@ -1438,12 +1479,20 @@ def test_checkpoint_append_onto_pre_migration_file_backfills_last_u_as_negative_
         }
         rec._write_rows_by_date([new_row], rec._checkpoint_dir, CHECKPOINT_COLS)
 
-        df = DepthL2RawRecorder._read_parquet_normalized(old_path)
-        old_read = df[df["timestamp"] == ts].iloc[0]
-        # Must not raise ValueError: cannot convert float NaN to integer.
-        assert int(old_read["last_u"]) == -1
-        new_read = df[df["timestamp"] == ts + 100].iloc[0]
-        assert int(new_read["last_u"]) == 42
+        # Legacy file untouched (no read-modify-write anymore).
+        assert os.path.getsize(old_path) == legacy_bytes
+
+        # Test-helper merged view: NaN backfilled to the -1 sentinel.
+        df = _read_day_rows(rec._checkpoint_dir, date_str)
+        assert int(df[df["timestamp"] == ts].iloc[0]["last_u"]) == -1
+        assert int(df[df["timestamp"] == ts + 100].iloc[0]["last_u"]) == 42
+
+        # Production reader: same normalization through the real dual-read.
+        r = DepthL2Reconstructor(data_dir=tmpdir, symbol="btcusdt")
+        r.load(ts, ts + 1_000)
+        by_ts = {c["ts"]: c["last_u"] for c in r._checkpoints}
+        assert by_ts[ts] == -1
+        assert by_ts[ts + 100] == 42
 
 
 def test_materialize_and_write_parquet_sorts_raw_checkpoint_entries() -> None:
@@ -1464,8 +1513,7 @@ def test_materialize_and_write_parquet_sorts_raw_checkpoint_entries() -> None:
 
         rec._materialize_and_write_parquet([], ckpt_entries)
 
-        ckpt_path = os.path.join(rec._checkpoint_dir, "2026-01-15.parquet")
-        df = DepthL2RawRecorder._read_parquet_normalized(ckpt_path)
+        df = _read_day_rows(rec._checkpoint_dir, "2026-01-15")
         row = df.iloc[0]
         assert row["bid_prices"] == [50000.0, 49990.0, 49980.0]  # desc
         assert row["ask_prices"] == [50010.0, 50020.0]  # asc
@@ -1519,8 +1567,7 @@ def test_periodic_flush_timer_persists_buffer_without_any_on_depth_calls(monkeyp
             assert len(rec._diff_buffer) == 0, (
                 "the standalone timer must flush the buffer without any on_depth() calls"
             )
-            diff_path = os.path.join(rec._diff_dir, "2026-01-15.parquet")
-            assert os.path.exists(diff_path)
+            assert len(_read_day_rows(rec._diff_dir, "2026-01-15")) == 1
 
     asyncio.run(run())
 
@@ -1608,5 +1655,221 @@ def test_stop_resolves_promptly_when_periodic_timer_flush_is_in_flight(monkeypat
                 "swallow its own cancellation and re-enter a full "
                 "PERIODIC_FLUSH_INTERVAL_S sleep before re-checking _running"
             )
+
+    asyncio.run(run())
+
+
+# ── Sharded per-flush layout (heap-peak fix) ────────────────────────────────
+
+def test_each_flush_writes_one_new_range_named_shard() -> None:
+    """Every flush lands as a NEW shard `{first_ts:013d}-{last_ts:013d}.{ns}.parquet`
+    inside `{side}/{date}/`; earlier shards are never rewritten."""
+    import re as _re
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        rec = DepthL2RawRecorder(data_dir=tmpdir, symbol="btcusdt")
+        os.makedirs(rec._diff_dir, exist_ok=True)
+
+        ts = 1768478400000  # 2026-01-15T12:00:00Z
+        batch1 = [{
+            "timestamp": ts + i * 100, "U": 10 + i, "u": 10 + i, "pu": 9 + i,
+            "bid_prices": [], "bid_qtys": [], "ask_prices": [], "ask_qtys": [],
+        } for i in range(3)]
+        batch2 = [{
+            "timestamp": ts + 1_000 + i * 100, "U": 20 + i, "u": 20 + i, "pu": 19 + i,
+            "bid_prices": [], "bid_qtys": [], "ask_prices": [], "ask_qtys": [],
+        } for i in range(2)]
+
+        rec._write_rows_by_date(batch1, rec._diff_dir, DIFF_COLS)
+        shards_after_1 = _day_shards(rec._diff_dir, "2026-01-15")
+        mtimes_1 = {
+            s: os.path.getmtime(os.path.join(rec._diff_dir, "2026-01-15", s))
+            for s in shards_after_1
+        }
+        rec._write_rows_by_date(batch2, rec._diff_dir, DIFF_COLS)
+        shards_after_2 = _day_shards(rec._diff_dir, "2026-01-15")
+
+        assert len(shards_after_1) == 1
+        assert len(shards_after_2) == 2
+        name_re = _re.compile(r"^(\d{13})-(\d{13})\.\d+\.parquet$")
+        for shard in shards_after_2:
+            m = name_re.fullmatch(shard)
+            assert m, f"shard name not range-formatted: {shard}"
+            assert int(m.group(1)) <= int(m.group(2))
+        # First shard untouched by the second flush (append-only layout).
+        first = shards_after_1[0]
+        assert os.path.getmtime(os.path.join(rec._diff_dir, "2026-01-15", first)) == mtimes_1[first]
+        # Range in the name matches the batch actually written.
+        m1 = name_re.fullmatch(first)
+        assert int(m1.group(1)) == ts and int(m1.group(2)) == ts + 200
+
+        # No legacy flat day file is created anymore.
+        assert not os.path.exists(os.path.join(rec._diff_dir, "2026-01-15.parquet"))
+
+
+def test_partial_write_failure_duplicates_on_disk_but_reconstruction_is_clean() -> None:
+    """Duplicate-injection (approved design, test 2): fail the checkpoint dir
+    write AFTER the diff shards persisted -> the whole batch is requeued -> the
+    re-flush re-persists the already-written diff rows into a new shard.
+    Duplicated diff rows MUST exist on disk, and reconstruction MUST equal the
+    no-failure run with gap=False (reader-side dedup closes the hazard)."""
+    from backend.recorder.depth_l2_reconstructor import DepthL2Reconstructor
+
+    ts = 1768478400000  # 2026-01-15T12:00:00Z
+
+    def _fill(rec: DepthL2RawRecorder) -> None:
+        rec._running = True
+        rec._last_periodic_flush_s = int(time.time())
+        for i in range(4):
+            diff = _diff_msg(ts + i * 100, 100 + i, 99 + i, bids=[[50000.0 + i, 1.0]])
+            snapshot = (
+                {"bids": [[50000.0, 1.0]], "asks": [[50010.0, 2.0]]}
+                if i == 0 else None
+            )
+            rec.on_depth(diff, snapshot)
+
+    def _outputs(data_dir: str) -> dict:
+        r = DepthL2Reconstructor(data_dir=data_dir, symbol="btcusdt")
+        r.load(ts, ts + 10_000)
+        book = r.reconstruct_book_at(ts + 5_000)
+        return {"book": book, "diff_count": r.diff_count, "ckpt_count": r.checkpoint_count}
+
+    async def run() -> None:
+        with tempfile.TemporaryDirectory() as tmp_ok, tempfile.TemporaryDirectory() as tmp_fail:
+            # Reference: no-failure run.
+            rec_ok = DepthL2RawRecorder(data_dir=tmp_ok, symbol="btcusdt")
+            _fill(rec_ok)
+            await rec_ok._flush_async()
+
+            # Failure run: checkpoint-dir write throws AFTER diff shards landed.
+            rec = DepthL2RawRecorder(data_dir=tmp_fail, symbol="btcusdt")
+            _fill(rec)
+            real_atomic_write = DepthL2RawRecorder._atomic_write
+
+            def failing_atomic_write(df, path, tmp_dir):
+                if os.sep + "checkpoint" + os.sep in path:
+                    raise OSError("disk hiccup on checkpoint write")
+                real_atomic_write(df, path, tmp_dir)
+
+            rec._atomic_write = failing_atomic_write
+            await rec._flush_async()  # diff persisted, checkpoint failed -> requeue ALL
+
+            assert len(rec._diff_buffer) == 4, "failed flush must requeue the whole batch"
+            assert len(rec._checkpoint_buffer) == 1
+
+            rec._atomic_write = real_atomic_write
+            await rec._flush_async()  # re-flush persists everything again
+
+            # On-disk diff rows ARE duplicated across shards...
+            raw_frames = [
+                DepthL2RawRecorder._read_parquet_normalized(
+                    os.path.join(rec._diff_dir, "2026-01-15", shard)
+                )
+                for shard in _day_shards(rec._diff_dir, "2026-01-15")
+            ]
+            raw = pd.concat(raw_frames, ignore_index=True)
+            assert len(raw) == 8, "diff rows must be duplicated on disk after the requeue"
+            assert raw.duplicated(subset=["timestamp", "U", "u", "pu"]).sum() == 4
+
+            # ...but reconstruction equals the clean run, with gap=False.
+            out_fail = _outputs(tmp_fail)
+            out_ok = _outputs(tmp_ok)
+            assert out_fail == out_ok
+            assert out_fail["book"]["gap"] is False
+            assert out_fail["diff_count"] == 4  # reader-side dedup
+
+    asyncio.run(run())
+
+
+def test_enforce_size_cap_counts_and_purges_shard_day_dirs_in_mixed_tree() -> None:
+    """Size-cap over a MIXED legacy+shard tree: day dirs count toward the
+    budget, oldest-first ordering spans both layouts, the 2-day floor holds,
+    tmp files inside day dirs are ignored, and shards purge with their day."""
+    with tempfile.TemporaryDirectory() as tmpdir:
+        rec = DepthL2RawRecorder(data_dir=tmpdir, symbol="btcusdt")
+        os.makedirs(rec._diff_dir, exist_ok=True)
+        os.makedirs(rec._checkpoint_dir, exist_ok=True)
+        one_mb = 1024 * 1024
+
+        # Legacy flat day files (oldest two days).
+        for d in ["2026-01-01", "2026-01-02"]:
+            _write_bytes(os.path.join(rec._diff_dir, f"{d}.parquet"), one_mb)
+            _write_bytes(os.path.join(rec._checkpoint_dir, f"{d}.parquet"), one_mb)
+        # Shard day dirs (newest three days), 2 shards + 1 ignored tmp each.
+        for d in ["2026-01-03", "2026-01-04", "2026-01-05"]:
+            for sub in (rec._diff_dir, rec._checkpoint_dir):
+                day_dir = os.path.join(sub, d)
+                os.makedirs(day_dir)
+                _write_bytes(os.path.join(day_dir, "0000000000001-0000000000002.1.parquet"), one_mb // 2)
+                _write_bytes(os.path.join(day_dir, "0000000000003-0000000000004.2.parquet"), one_mb // 2)
+                _write_bytes(os.path.join(day_dir, "tmp1234.parquet"), one_mb)
+
+        # 10 MB of real data (2 MB/day x 5 days); tmp files never counted.
+        result = rec.enforce_size_cap_gb(max_gb=4 / 1024, min_keep_days=2)
+
+        assert result["before_gb"] == round(10 * 1024 * 1024 / (1024 ** 3), 3)
+        # Oldest-first across the mixed tree: both legacy days + 1 shard day.
+        assert result["deleted_days"] == ["2026-01-01", "2026-01-02", "2026-01-03"]
+        assert result["floor_hit"] is False
+        assert not os.path.exists(os.path.join(rec._diff_dir, "2026-01-01.parquet"))
+        # The purged shard day dir kept its (ignored) tmp file -> rmdir failed
+        # best-effort and the dir may remain; its SHARDS must be gone.
+        assert _day_shards(rec._diff_dir, "2026-01-03") == []
+        assert _day_shards(rec._checkpoint_dir, "2026-01-03") == []
+        # Protected newest days intact (2-day floor).
+        assert len(_day_shards(rec._diff_dir, "2026-01-05")) == 2
+        assert len(_day_shards(rec._diff_dir, "2026-01-04")) == 2
+
+
+def test_enforce_size_cap_removes_emptied_day_dirs() -> None:
+    """A purged shard day dir with no leftover files is removed entirely."""
+    with tempfile.TemporaryDirectory() as tmpdir:
+        rec = DepthL2RawRecorder(data_dir=tmpdir, symbol="btcusdt")
+        os.makedirs(rec._diff_dir, exist_ok=True)
+        os.makedirs(rec._checkpoint_dir, exist_ok=True)
+        one_mb = 1024 * 1024
+        for d in ["2026-01-01", "2026-01-02", "2026-01-03"]:
+            day_dir = os.path.join(rec._diff_dir, d)
+            os.makedirs(day_dir)
+            _write_bytes(os.path.join(day_dir, "0000000000001-0000000000002.1.parquet"), one_mb)
+
+        result = rec.enforce_size_cap_gb(max_gb=1 / 1024, min_keep_days=2)
+
+        assert result["deleted_days"] == ["2026-01-01"]
+        assert not os.path.isdir(os.path.join(rec._diff_dir, "2026-01-01")), (
+            "an emptied shard day dir must be removed"
+        )
+        assert os.path.isdir(os.path.join(rec._diff_dir, "2026-01-03"))
+
+
+def test_delete_before_removes_shard_day_dirs_and_keeps_accounting() -> None:
+    """delete_before(): day dirs older than the cutoff are purged per file and
+    the dir removed; newer day dirs count their shards in remaining_files."""
+    async def run() -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            rec = DepthL2RawRecorder(data_dir=tmpdir, symbol="btcusdt")
+            os.makedirs(rec._diff_dir, exist_ok=True)
+            os.makedirs(rec._checkpoint_dir, exist_ok=True)
+
+            # Legacy old + new files (existing behavior must keep working).
+            _write_bytes(os.path.join(rec._diff_dir, "2026-01-01.parquet"), 4096)
+            _write_bytes(os.path.join(rec._diff_dir, "2026-06-01.parquet"), 4096)
+            # Shard day dirs: one old, one new (2 shards each).
+            for d, sub in (("2026-01-02", rec._diff_dir), ("2026-06-02", rec._checkpoint_dir)):
+                day_dir = os.path.join(sub, d)
+                os.makedirs(day_dir)
+                _write_bytes(os.path.join(day_dir, "0000000000001-0000000000002.1.parquet"), 4096)
+                _write_bytes(os.path.join(day_dir, "0000000000003-0000000000004.2.parquet"), 4096)
+
+            result = await rec.delete_before("2026-02-01")
+
+            # 1 legacy file + 2 shards from the old day dir.
+            assert result["deleted_files"] == 3
+            assert not os.path.exists(os.path.join(rec._diff_dir, "2026-01-01.parquet"))
+            assert not os.path.isdir(os.path.join(rec._diff_dir, "2026-01-02"))
+            # Remaining: 1 legacy new file + 2 shards in the new day dir.
+            assert result["remaining_files"] == 3
+            assert os.path.exists(os.path.join(rec._diff_dir, "2026-06-01.parquet"))
+            assert len(_day_shards(rec._checkpoint_dir, "2026-06-02")) == 2
 
     asyncio.run(run())

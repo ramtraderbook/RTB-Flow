@@ -1,10 +1,16 @@
 """DepthL2RawRecorder — Graba diffs L2 crudos (U/u/pu reales) + checkpoints periódicos.
 
 Captura DOS streams separados, en formato Parquet nested list-columns
-(formato validado empíricamente — ver Engram #2330, no re-validar):
+(formato validado empíricamente — ver Engram #2330, no re-validar).
+Layout: un shard NUEVO por flush dentro de un directorio por día (append-only,
+sin read-modify-write — ver `_write_rows_by_date`):
 
-    data/{symbol}/depth_l2_raw/diff/YYYY-MM-DD.parquet
-    data/{symbol}/depth_l2_raw/checkpoint/YYYY-MM-DD.parquet
+    data/{symbol}/depth_l2_raw/diff/YYYY-MM-DD/{first_ts}-{last_ts}.{ns}.parquet
+    data/{symbol}/depth_l2_raw/checkpoint/YYYY-MM-DD/{first_ts}-{last_ts}.{ns}.parquet
+
+(Los archivos planos legacy `YYYY-MM-DD.parquet` pre-shard siguen siendo
+leídos por el reconstructor y purgados por el size-cap hasta que expiren —
+sin migración.)
 
 - diff/: un row por mensaje @depth@100ms APLICADO, con los IDs de secuencia
   Binance reales (U/u/pu) preservados tal cual llegan — NO sintetizados.
@@ -49,6 +55,11 @@ logger = logging.getLogger(__name__)
 # atomic-write temp files `tmpXXXX.parquet` (which have no date prefix and would
 # otherwise sort as the newest days and displace the size-cap protection floor).
 _DAY_PREFIX_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})\.")
+# Shard-layout day directory: `diff/YYYY-MM-DD/` or `checkpoint/YYYY-MM-DD/`
+# holding one `{first_ts:013d}-{last_ts:013d}.{time_ns}.parquet` per flush.
+# Legacy flat `YYYY-MM-DD.parquet` day files (+ their recovery sidecars) keep
+# being read/counted/purged until they age out — no migration.
+_DAY_DIR_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
 DIFF_COLS = ["timestamp", "U", "u", "pu", "bid_prices", "bid_qtys", "ask_prices", "ask_qtys"]
 # G6: last_u = final_update_id (u) del ULTIMO diff aplicado antes de capturar
@@ -84,9 +95,10 @@ SIZE_CAP_TASK_TIMEOUT_S = 120       # bound the executor scan so a hung disk can
 class DepthL2RawRecorder:
     """Graba diffs L2 crudos (con U/u/pu reales) + checkpoints periódicos del book.
 
-    Formato de salida: Parquet snappy, nested list-columns, dos archivos por día
-        data/{symbol}/depth_l2_raw/diff/YYYY-MM-DD.parquet
-        data/{symbol}/depth_l2_raw/checkpoint/YYYY-MM-DD.parquet
+    Formato de salida: Parquet snappy, nested list-columns, un shard por flush
+    dentro de un directorio por día (ver `_write_rows_by_date`):
+        data/{symbol}/depth_l2_raw/diff/YYYY-MM-DD/{first_ts}-{last_ts}.{ns}.parquet
+        data/{symbol}/depth_l2_raw/checkpoint/YYYY-MM-DD/{first_ts}-{last_ts}.{ns}.parquet
 
     NO se inicia automáticamente con el backend.
     Requiere llamada explícita a start() (via API o CLI, ver Task 3).
@@ -565,12 +577,11 @@ class DepthL2RawRecorder:
         self._write_parquet(diff_rows, ckpt_rows)
 
     def _write_parquet(self, diff_rows: list[dict], ckpt_rows: list[dict]) -> None:
-        """Escribe/append filas a los Parquet diarios de diff/ y checkpoint/.
+        """Write rows as one NEW shard per (day, flush) under diff/ and
+        checkpoint/ — append-only, never reads existing data back.
 
-        Nunca sobreescribe un Parquet existente si falla la lectura — si el
-        existente está corrupto, los datos nuevos van a un sidecar de
-        recuperación (`.recovery_<ns>.parquet`), mismo patrón que
-        DepthHFRecorder. Todas las escrituras: temp file + atomic replace.
+        All writes: temp file + atomic replace, temp inside the day dir
+        (same filesystem for `os.replace`).
         """
         if diff_rows:
             self._write_rows_by_date(diff_rows, self._diff_dir, DIFF_COLS)
@@ -578,6 +589,34 @@ class DepthL2RawRecorder:
             self._write_rows_by_date(ckpt_rows, self._checkpoint_dir, CHECKPOINT_COLS)
 
     def _write_rows_by_date(self, rows: list[dict], out_dir: str, cols: list[str]) -> None:
+        """One shard parquet per (date, flush):
+        `{out_dir}/{YYYY-MM-DD}/{first_ts:013d}-{last_ts:013d}.{time_ns}.parquet`.
+
+        HEAP-PEAK FIX (finding A): the previous implementation read the WHOLE
+        existing day file back on every flush (read + concat + dedup + sort +
+        atomic rewrite). With object-dtype list columns that transiently
+        allocates ~4.4 MB per 1,000 rows already in the file, so the flush
+        peak grew with hours-elapsed-in-the-UTC-day and a single flush late in
+        the day crossed the supervisor's 2500 MB RSS recycle (plus multi-second
+        GIL-holding pandas work = event-loop lag). No reader ever relied on
+        on-disk global order/dedup — `DepthL2Reconstructor.load()` re-sorts
+        and dedups everything in memory — so the write is now batch-bounded:
+
+        - sort by (timestamp, U, u, pu) when present (C3: same-ms bursts in
+          Binance sequence order), `kind="stable"` for determinism;
+        - dedup WITHIN the batch on that same subset (C1: never on `timestamp`
+          alone for diffs; list columns are unhashable — Engram #2330);
+        - write a brand-new range-named shard; never touch existing files.
+
+        Cross-flush duplicates (only possible via `_requeue_after_failed_write`
+        re-flushing rows that a partially-failed write already persisted) are
+        deduped at READ time by the reconstructor. The shard filename's
+        [first_ts, last_ts] range lets readers prune by name without opening
+        parquet footers; `time_ns` keeps names unique across restarts.
+        Since no existing file is ever read, the old "existing file corrupt →
+        recovery sidecar" branch is gone by construction (legacy sidecars on
+        disk are still read/purged by the reader and the size cap).
+        """
         by_date: dict[str, list[dict]] = defaultdict(list)
         for row in rows:
             date_str = datetime.fromtimestamp(
@@ -586,80 +625,21 @@ class DepthL2RawRecorder:
             by_date[date_str].append(row)
 
         for date_str, date_rows in by_date.items():
-            path = os.path.join(out_dir, f"{date_str}.parquet")
+            day_dir = os.path.join(out_dir, date_str)
+            os.makedirs(day_dir, exist_ok=True)
             new_df = pd.DataFrame(date_rows, columns=cols)
-
-            if os.path.exists(path):
-                try:
-                    existing = self._read_parquet_normalized(path)
-                    combined = pd.concat([existing, new_df], ignore_index=True)
-                    # G6 fix: si `existing` viene de un Parquet pre-migración
-                    # (sin columna `last_u`, checkpoint/ escrito antes de este
-                    # cambio de schema) y `new_df` SÍ la trae, el concat de
-                    # arriba upcastea la columna a float64 y rellena las filas
-                    # viejas con NaN — no con el sentinel documentado -1. Un
-                    # `int(row["last_u"])` downstream sobre esas filas viejas
-                    # revienta con "cannot convert float NaN to integer".
-                    # Backfillear NaN → -1 (mismo sentinel que
-                    # `_checkpoint_row()` usa para "sin info de secuencia") y
-                    # castear de vuelta a int ANTES de escribir, para que las
-                    # filas legacy queden con el sentinel real, no NaN.
-                    if "last_u" in combined.columns:
-                        combined["last_u"] = combined["last_u"].fillna(-1).astype("int64")
-                    # Gotcha 2 (Engram #2330): dedup NO puede usar todas las
-                    # columnas — drop_duplicates() revienta con TypeError:
-                    # unhashable type en las columnas lista (bid_prices, etc).
-                    # C1 fix: dedup solo por subset=["timestamp"] era lossy —
-                    # dos diffs @depth@100ms distintos pueden compartir el
-                    # mismo ms wall-clock pero difieren en U/u/pu (secuencia
-                    # real de Binance); descartar por timestamp solo rompe la
-                    # reconstrucción del book (P1.3). Dedup por
-                    # (timestamp, U, u, pu) cuando esas columnas existen
-                    # (diff/); checkpoint/ no las tiene, dedup queda igual
-                    # que antes (por timestamp, semánticamente correcto ahí).
-                    dedup_cols = [c for c in ("timestamp", "U", "u", "pu") if c in combined.columns]
-                    combined.drop_duplicates(subset=dedup_cols, inplace=True)
-                    # C3: same-ms diffs (several @depth@100ms messages sharing
-                    # one wall-clock millisecond) must land in Binance's real
-                    # sequence order — sorting by `timestamp` alone left ties
-                    # in arrival/concat order, not sequence order, breaking
-                    # reconstruction (P1.3). Sort by the full identity tuple
-                    # when U/u/pu are present (diff/); checkpoint/ has no
-                    # sequence columns, so it falls back to timestamp only
-                    # (semantically correct there — unchanged). `kind="stable"`
-                    # keeps this deterministic across pandas/numpy versions.
-                    combined.sort_values(dedup_cols, kind="stable", inplace=True)
-                    combined.reset_index(drop=True, inplace=True)
-                except Exception as exc:
-                    recovery_ns = time.time_ns()
-                    sidecar = os.path.join(out_dir, f"{date_str}.recovery_{recovery_ns}.parquet")
-                    if os.path.exists(sidecar):
-                        for seq in range(1, 1000):
-                            alt = os.path.join(out_dir, f"{date_str}.recovery_{recovery_ns}_{seq}.parquet")
-                            if not os.path.exists(alt):
-                                sidecar = alt
-                                break
-                    logger.error(
-                        "DepthL2RawRecorder: Parquet existente corrupto %s: %s — "
-                        "NO se sobreescribe. Nuevos datos en sidecar: %s",
-                        path, exc, sidecar,
-                    )
-                    self._atomic_write(new_df, sidecar, out_dir)
-                    logger.debug(
-                        "DepthL2RawRecorder: %d filas en sidecar %s (día %s, original corrupto)",
-                        len(new_df), os.path.basename(sidecar), date_str,
-                    )
-                    continue
-            else:
-                # C3: sort applies on the FIRST write too — otherwise a
-                # same-ms burst landing in a fresh file (no existing Parquet
-                # to merge against) would keep whatever arrival order the
-                # in-memory buffer happened to flush in, never sorted at all.
-                sort_cols = [c for c in ("timestamp", "U", "u", "pu") if c in new_df.columns]
-                combined = new_df.sort_values(sort_cols, kind="stable").reset_index(drop=True)
-
-            self._atomic_write(combined, path, out_dir)
-            logger.debug("DepthL2RawRecorder: %d filas en %s", len(combined), path)
+            sort_cols = [c for c in ("timestamp", "U", "u", "pu") if c in new_df.columns]
+            new_df = (
+                new_df.sort_values(sort_cols, kind="stable")
+                .drop_duplicates(subset=sort_cols)
+                .reset_index(drop=True)
+            )
+            first_ts = int(new_df["timestamp"].iloc[0])
+            last_ts = int(new_df["timestamp"].iloc[-1])
+            shard_name = f"{first_ts:013d}-{last_ts:013d}.{time.time_ns()}.parquet"
+            path = os.path.join(day_dir, shard_name)
+            self._atomic_write(new_df, path, day_dir)
+            logger.debug("DepthL2RawRecorder: %d rows in shard %s", len(new_df), path)
 
     @staticmethod
     def _atomic_write(df: pd.DataFrame, path: str, tmp_dir: str) -> None:
@@ -1083,18 +1063,36 @@ class DepthL2RawRecorder:
             except OSError:
                 continue  # subdir transiently inaccessible → skip it this run
             for fname in names:
-                if not fname.endswith(".parquet"):
-                    continue
-                m = _DAY_PREFIX_RE.match(fname)
-                if not m:
-                    continue
                 fpath = os.path.join(subdir, fname)
-                try:
-                    size = os.path.getsize(fpath)
-                except OSError:
-                    continue
-                files_by_date.setdefault(m.group(1), []).append((fpath, size))
-                total += size
+                if fname.endswith(".parquet"):
+                    m = _DAY_PREFIX_RE.match(fname)
+                    if not m:
+                        continue
+                    try:
+                        size = os.path.getsize(fpath)
+                    except OSError:
+                        continue
+                    files_by_date.setdefault(m.group(1), []).append((fpath, size))
+                    total += size
+                elif _DAY_DIR_RE.fullmatch(fname) and os.path.isdir(fpath):
+                    # Shard-layout day dir: every contained shard counts toward
+                    # the budget under its day; atomic-write temp files
+                    # (`tmp*.parquet`) inside the day dir are ignored, same as
+                    # in the flat layout.
+                    try:
+                        shard_names = os.listdir(fpath)
+                    except OSError:
+                        continue
+                    for shard in shard_names:
+                        if not shard.endswith(".parquet") or shard.startswith("tmp"):
+                            continue
+                        spath = os.path.join(fpath, shard)
+                        try:
+                            size = os.path.getsize(spath)
+                        except OSError:
+                            continue
+                        files_by_date.setdefault(fname, []).append((spath, size))
+                        total += size
 
         before_gb = round(total / (1024 ** 3), 3)
         self._last_total_gb = before_gb
@@ -1127,6 +1125,15 @@ class DepthL2RawRecorder:
                 except OSError as e:
                     day_ok = False  # locked/permission → don't claim this day purged
                     logger.warning("DepthL2RawRecorder: size-cap no pudo borrar %s: %s", fpath, e)
+            # Best-effort removal of now-empty shard day dirs (fails silently
+            # if anything — e.g. a live tmp file — is still inside).
+            for subdir in (self._diff_dir, self._checkpoint_dir):
+                day_dir = os.path.join(subdir, day)
+                if os.path.isdir(day_dir):
+                    try:
+                        os.rmdir(day_dir)
+                    except OSError:
+                        pass
             (deleted_days if day_ok else failed_days).append(day)
 
         after_gb = round(total / (1024 ** 3), 3)
@@ -1215,17 +1222,49 @@ class DepthL2RawRecorder:
             if not os.path.isdir(subdir):
                 continue
             for fname in sorted(os.listdir(subdir)):
-                if not self._is_canonical_day_parquet(fname):
-                    continue
-                date_str = fname.replace(".parquet", "")
                 fpath = os.path.join(subdir, fname)
-                if date_str < before_date:
-                    freed_bytes += os.path.getsize(fpath)
-                    os.remove(fpath)
-                    deleted += 1
-                    logger.info("DepthL2RawRecorder: eliminado %s", fpath)
-                else:
-                    remaining += 1
+                if self._is_canonical_day_parquet(fname):
+                    date_str = fname.replace(".parquet", "")
+                    if date_str < before_date:
+                        freed_bytes += os.path.getsize(fpath)
+                        os.remove(fpath)
+                        deleted += 1
+                        logger.info("DepthL2RawRecorder: eliminado %s", fpath)
+                    else:
+                        remaining += 1
+                elif _DAY_DIR_RE.fullmatch(fname) and os.path.isdir(fpath):
+                    # Shard-layout day dir: purge per file, then drop the dir.
+                    if fname < before_date:
+                        try:
+                            inner = os.listdir(fpath)
+                        except OSError as exc:
+                            logger.warning(
+                                "DepthL2RawRecorder: no se pudo listar %s (%s)", fpath, exc
+                            )
+                            continue
+                        for shard in inner:
+                            spath = os.path.join(fpath, shard)
+                            try:
+                                freed_bytes += os.path.getsize(spath)
+                                os.remove(spath)
+                                deleted += 1
+                            except OSError as exc:
+                                logger.warning(
+                                    "DepthL2RawRecorder: no se pudo borrar %s (%s)", spath, exc
+                                )
+                        try:
+                            os.rmdir(fpath)
+                            logger.info("DepthL2RawRecorder: eliminado %s", fpath)
+                        except OSError:
+                            pass  # something (e.g. a locked file) is still inside
+                    else:
+                        try:
+                            remaining += sum(
+                                1 for s in os.listdir(fpath)
+                                if s.endswith(".parquet") and not s.startswith("tmp")
+                            )
+                        except OSError:
+                            pass
 
         return {
             "deleted_files": deleted,
