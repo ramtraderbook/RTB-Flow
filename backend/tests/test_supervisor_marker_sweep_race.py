@@ -166,6 +166,78 @@ def test_sweep_corrupt_marker_still_removed_after_grace(
     assert not marker.exists()
 
 
+# ── W2 (JD round 2): --force sondea y anuncia el veredicto antes de borrar ──
+
+CLEAR_CMDS = [
+    ("hf", "depth_snapshots"),
+    ("l2", "depth_l2_raw"),
+]
+
+
+def _clear_cmd(kind: str):
+    return sup.cmd_clear_hf_marker if kind == "hf" else sup.cmd_clear_l2_marker
+
+
+@pytest.mark.parametrize("kind,subdir", CLEAR_CMDS)
+def test_force_clear_probes_and_warns_loudly_when_holder_alive(
+    kind: str, subdir: str, tmp_path: Path, monkeypatch, capsys
+) -> None:
+    """W2: --force sigue borrando (override deliberado), pero ANTES sondea el
+    PID holder y anuncia FUERTE si está VIVO — atrapa al operador que
+    force-clearea el árbol equivocado."""
+    monkeypatch.setattr(sup, "ROOT_DIR", tmp_path)
+    marker = _marker_path(tmp_path, subdir)
+    _write_stale_marker(marker, pid=12345)
+    monkeypatch.setattr(sup, "_pid_liveness", lambda pid: True)
+
+    _clear_cmd(kind)(force=True)
+
+    out = capsys.readouterr().out
+    assert "VIVO" in out, "el veredicto de la sonda (holder VIVO) debe imprimirse fuerte"
+    assert "12345" in out, "debe citar el PID holder"
+    assert not marker.exists(), "--force borra igual (es el override deliberado)"
+
+
+@pytest.mark.parametrize("kind,subdir", CLEAR_CMDS)
+def test_force_clear_reports_confirmed_dead_holder(
+    kind: str, subdir: str, tmp_path: Path, monkeypatch, capsys
+) -> None:
+    """W2 (rama benigna): holder confirmado muerto ⇒ el veredicto lo dice y
+    el marker se borra."""
+    monkeypatch.setattr(sup, "ROOT_DIR", tmp_path)
+    marker = _marker_path(tmp_path, subdir)
+    _write_stale_marker(marker, pid=12345)
+    monkeypatch.setattr(sup, "_pid_liveness", lambda pid: False)
+
+    _clear_cmd(kind)(force=True)
+
+    out = capsys.readouterr().out
+    assert "muerto" in out.lower(), "el veredicto (confirmado muerto) debe imprimirse"
+    assert not marker.exists()
+
+
+@pytest.mark.parametrize("kind,subdir", CLEAR_CMDS)
+def test_force_clear_reports_indeterminate_and_unreadable(
+    kind: str, subdir: str, tmp_path: Path, monkeypatch, capsys
+) -> None:
+    """W2: liveness indeterminada y marker ilegible también anuncian su
+    veredicto — y --force borra igual en ambos casos."""
+    monkeypatch.setattr(sup, "ROOT_DIR", tmp_path)
+    marker = _marker_path(tmp_path, subdir)
+    _write_stale_marker(marker, pid=12345)
+    monkeypatch.setattr(sup, "_pid_liveness", lambda pid: None)
+    _clear_cmd(kind)(force=True)
+    out = capsys.readouterr().out
+    assert "INDETERMINADA" in out
+    assert not marker.exists()
+
+    marker.write_text("not json", encoding="utf-8")
+    _clear_cmd(kind)(force=True)
+    out = capsys.readouterr().out
+    assert "sin PID legible" in out
+    assert not marker.exists()
+
+
 @pytest.mark.parametrize("kind,subdir", SWEEPS)
 def test_sweep_corrupt_marker_preserved_if_replaced_during_sweep(
     kind: str, subdir: str, tmp_path: Path, monkeypatch

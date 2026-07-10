@@ -66,3 +66,33 @@ def test_probe_exception_is_none(monkeypatch) -> None:
         raise OSError("glitch")
     monkeypatch.setattr(sup.subprocess, "run", boom)
     assert sup._pid_liveness(12345) is None
+
+
+# ── W3 (JD round 2): la causa de la sonda debe verse a nivel WARNING ──────
+
+def test_probe_exception_cause_logged_at_warning(monkeypatch, caplog) -> None:
+    """W3: el nivel default del proyecto es INFO — un logger.debug de la causa
+    (tasklist lanzó / rc != 0) es invisible en un incidente. Paridad con el
+    helper compartido (backend/utils/process_liveness.py): WARNING."""
+    import logging
+
+    def boom(*args, **kwargs):
+        raise OSError("glitch")
+
+    monkeypatch.setattr(sup.subprocess, "run", boom)
+    with caplog.at_level(logging.WARNING):
+        assert sup._pid_liveness(12345) is None
+    joined = " ".join(r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING)
+    assert "tasklist" in joined and "12345" in joined, (
+        "la causa concreta de la sonda debe loguearse a WARNING (visible con nivel INFO)"
+    )
+
+
+def test_probe_nonzero_rc_cause_logged_at_warning(monkeypatch, caplog) -> None:
+    import logging
+
+    monkeypatch.setattr(sup.subprocess, "run", _fake_run(2, ""))
+    with caplog.at_level(logging.WARNING):
+        assert sup._pid_liveness(12345) is None
+    joined = " ".join(r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING)
+    assert "rc=" in joined and "12345" in joined

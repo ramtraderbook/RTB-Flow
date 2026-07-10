@@ -597,10 +597,13 @@ def _pid_liveness(pid: int) -> bool | None:
             encoding="oem", errors="replace",
         )
     except Exception as exc:
-        logger.debug("tasklist falló para PID %d: %s", pid, exc)
+        # W3 (JD r2): WARNING, no debug — el nivel default del proyecto es
+        # INFO y la causa de una sonda indeterminada debe verse en un
+        # incidente (paridad con backend/utils/process_liveness.py).
+        logger.warning("tasklist falló para PID %d: %s — liveness indeterminada", pid, exc)
         return None
     if result.returncode != 0:
-        logger.debug(
+        logger.warning(
             "tasklist devolvió rc=%s para PID %d — liveness indeterminada",
             result.returncode, pid,
         )
@@ -2430,7 +2433,32 @@ def _cmd_clear_marker(label: str, marker_path: Path, sweep_fn, force_cmd: str, f
         print(f"No hay writer marker de {label} — nada que limpiar.")
         return
     if force:
-        print("⚠️  --force: override manual — se borra el marker SIN verificar la liveness del holder.")
+        # W2 (JD r2): sondear ANTES del borrado forzado y anunciar el
+        # veredicto FUERTE — no cambia el comportamiento (borra igual, es el
+        # override deliberado), pero atrapa al operador que force-clearea el
+        # árbol equivocado con un writer vivo encima.
+        holder_pid: int | None = None
+        try:
+            raw_metadata = json.loads(marker_path.read_text(encoding="utf-8"))
+            _, holder_pid = _normalize_writer_marker_metadata(raw_metadata)
+        except (json.JSONDecodeError, OSError, ValueError, KeyError, TypeError):
+            holder_pid = None
+        if holder_pid is None:
+            verdict = "marker ilegible/corrupto (sin PID legible) — no se pudo sondear"
+        else:
+            liveness = _pid_liveness(holder_pid)
+            if liveness is True:
+                verdict = (
+                    f"🔴 el PID holder {holder_pid} está VIVO AHORA MISMO — se borra igual "
+                    "(override deliberado). Si ese proceso está grabando sobre este árbol, "
+                    "esto habilita DOS writers (corrupción irrecuperable)."
+                )
+            elif liveness is False:
+                verdict = f"PID holder {holder_pid} confirmado muerto (marker huérfano)"
+            else:
+                verdict = f"liveness del PID holder {holder_pid} INDETERMINADA (sonda falló)"
+        print("⚠️  --force: override manual — se borra el marker SIN respetar el fail-closed.")
+        print(f"    Veredicto de la sonda antes de borrar: {verdict}")
         print("    Si un writer sigue vivo sobre este árbol, esto habilita DOS writers (corrupción).")
         print("    Asegurate de haber verificado a mano que ningún proceso está grabando.")
         try:
