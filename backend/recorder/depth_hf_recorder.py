@@ -85,6 +85,11 @@ class DepthHFRecorder:
         # W3: último motivo de rechazo de start() — surfaceado en get_status()
         # para que un outage por fail-closed nunca parezca salud verde.
         self._last_start_error: dict | None = None
+        # Causa del último reclaim fallido (seteada por
+        # _replace_stale_writer_marker): distingue contención del reclaim lock
+        # (transitoria, benigna) del conflicto de contenido / marker recreado
+        # (posible segundo writer real) en el reason de last_start_error.
+        self._last_reclaim_failure_cause: str | None = None
         # W7: True mientras ESTA instancia adquirió el marker y todavía no lo
         # liberó con éxito. Distingue "residuo propio de un stop() fallido"
         # (re-adquirible) de "otra instancia de este mismo proceso lo tiene"
@@ -157,7 +162,14 @@ class DepthHFRecorder:
           (fuera de alcance — ver runbook en docs/DEPTH_AND_SUPERVISOR.md).
         - ``expected_raw=None`` (marker ilegible) ⇒ solo avanzar si el marker
           ya no existe; si reapareció legible, abortar.
+
+        Deja la causa del fallo en ``_last_reclaim_failure_cause``
+        (``reclaim_lock_busy`` / ``marker_conflict`` / ``marker_recreated``)
+        para que el caller pueda darle un reason estable y distinguible en
+        ``last_start_error`` — tres causas semánticamente distintas que antes
+        colapsaban en un mismo reason genérico.
         """
+        self._last_reclaim_failure_cause = None
         with reclaim_lock(reclaim_lock_path(marker_path)) as lock_acquired:
             if not lock_acquired:
                 logger.error(
@@ -165,6 +177,7 @@ class DepthHFRecorder:
                     "curso) — fail-closed, no se reclama",
                     marker_path,
                 )
+                self._last_reclaim_failure_cause = "reclaim_lock_busy"
                 return False
             try:
                 with open(marker_path, encoding="utf-8") as mf:
@@ -172,10 +185,14 @@ class DepthHFRecorder:
             except FileNotFoundError:
                 current_raw = None  # ya no está — pasar directo al create atómico
             except OSError:
-                return False  # no verificable ⇒ fail-closed, no remover
+                # no verificable ⇒ fail-closed, no remover
+                self._last_reclaim_failure_cause = "marker_conflict"
+                return False
             if current_raw is not None:
                 if expected_raw is None or current_raw != expected_raw:
-                    return False  # el marker cambió desde la sonda — abortar
+                    # el marker cambió desde la sonda — abortar
+                    self._last_reclaim_failure_cause = "marker_conflict"
+                    return False
                 try:
                     os.remove(marker_path)
                 except OSError:
@@ -184,7 +201,39 @@ class DepthHFRecorder:
                 self._create_writer_marker(marker_path, json_module)
                 return True
             except FileExistsError:
+                self._last_reclaim_failure_cause = "marker_recreated"
                 return False
+
+    def _reclaim_failure_start_error(
+        self, fallback_reason: str, marker_path: str, holder_pid: int | None = None
+    ) -> dict:
+        """Arma el ``last_start_error`` de un reclaim fallido con reason estable.
+
+        Traduce la causa dejada por ``_replace_stale_writer_marker``:
+        - ``reclaim_lock_busy`` ⇒ transitorio/benigno (otro reclaim en curso);
+          lo resuelve el retry del supervisor (3x cada 5s), sin acción manual.
+        - ``marker_recreated`` ⇒ ``marker_recreated_during_reclaim``: alguien
+          recreó el marker en la ventana remove→create O_EXCL (un competidor
+          vivo ganó — verificar que no haya un segundo writer).
+        - ``marker_conflict`` (o causa desconocida) ⇒ ``fallback_reason`` del
+          call site (conflicto de contenido bajo el lock).
+        """
+        cause = self._last_reclaim_failure_cause
+        if cause == "reclaim_lock_busy":
+            reason = "reclaim_lock_busy"
+        elif cause == "marker_recreated":
+            reason = "marker_recreated_during_reclaim"
+        else:
+            reason = fallback_reason
+        err: dict = {"reason": reason, "marker_path": marker_path}
+        if holder_pid is not None:
+            err["holder_pid"] = holder_pid
+        if reason == "reclaim_lock_busy":
+            err["remedy"] = (
+                "benigno/transitorio: otro reclaim en curso — esperar el "
+                "retry del supervisor (3x cada 5s); no requiere acción manual"
+            )
+        return err
 
     # ── Callbacks del stream ───────────────────────────────────────────────
 
@@ -468,11 +517,10 @@ class DepthHFRecorder:
                     if not self._replace_stale_writer_marker(
                         marker_path, _json, expected_raw=raw_marker_text
                     ):
-                        self._last_start_error = {
-                            "reason": "marker_changed_during_reclaim",
-                            "marker_path": marker_path,
-                            "holder_pid": holder_pid,
-                        }
+                        self._last_start_error = self._reclaim_failure_start_error(
+                            "marker_changed_during_reclaim", marker_path,
+                            holder_pid=holder_pid,
+                        )
                         logger.error(
                             "DepthHFRecorder: writer marker %s cambió durante la "
                             "re-adquisición del residuo propio. start() rechazado.",
@@ -540,11 +588,10 @@ class DepthHFRecorder:
                         if not self._replace_stale_writer_marker(
                             marker_path, _json, expected_raw=raw_marker_text
                         ):
-                            self._last_start_error = {
-                                "reason": "marker_reacquired_by_other_process",
-                                "marker_path": marker_path,
-                                "holder_pid": holder_pid,
-                            }
+                            self._last_start_error = self._reclaim_failure_start_error(
+                                "marker_reacquired_by_other_process", marker_path,
+                                holder_pid=holder_pid,
+                            )
                             logger.error(
                                 "DepthHFRecorder: writer marker re-adquirido por otro proceso "
                                 "tras limpiar marker stale. start() rechazado."
@@ -565,10 +612,9 @@ class DepthHFRecorder:
                     if not self._replace_stale_writer_marker(
                         marker_path, _json, expected_raw=raw_marker_text
                     ):
-                        self._last_start_error = {
-                            "reason": "marker_reacquired_by_other_process",
-                            "marker_path": marker_path,
-                        }
+                        self._last_start_error = self._reclaim_failure_start_error(
+                            "marker_reacquired_by_other_process", marker_path,
+                        )
                         logger.error(
                             "DepthHFRecorder: writer marker re-adquirido por otro proceso "
                             "tras limpiar marker corrupto. start() rechazado."
@@ -589,10 +635,9 @@ class DepthHFRecorder:
                 if not self._replace_stale_writer_marker(
                     marker_path, _json, expected_raw=raw_marker_text
                 ):
-                    self._last_start_error = {
-                        "reason": "marker_reacquired_by_other_process",
-                        "marker_path": marker_path,
-                    }
+                    self._last_start_error = self._reclaim_failure_start_error(
+                        "marker_reacquired_by_other_process", marker_path,
+                    )
                     logger.error(
                         "DepthHFRecorder: writer marker re-adquirido por otro proceso "
                         "tras limpiar marker corrupto. start() rechazado."

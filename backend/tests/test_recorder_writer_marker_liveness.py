@@ -480,6 +480,111 @@ def test_old_format_marker_without_nonce_is_not_reclaimed_as_own(
     asyncio.run(run())
 
 
+# ── Observabilidad: causas del reclaim fallido distinguibles en el reason ─
+
+@pytest.mark.parametrize("kind", RECORDER_KINDS)
+def test_last_start_error_reason_is_reclaim_lock_busy_when_lock_held(
+    kind: str, monkeypatch
+) -> None:
+    """Contención del reclaim lock (transitoria, benigna — la resuelve el
+    retry del supervisor) debe surfacearse con su PROPIO reason estable en
+    last_start_error, no colapsada con el conflicto de contenido (que puede
+    ser un segundo writer real)."""
+    from backend.utils.reclaim_lock import reclaim_lock, reclaim_lock_path
+
+    monkeypatch.setattr(
+        "backend.utils.process_liveness.pid_liveness",
+        lambda pid, timeout_s=5.0: False,  # holder confirmado muerto
+    )
+
+    async def run() -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            rec = _make_recorder(kind, tmpdir)
+            _write_marker(rec, pid=424242)
+
+            # Otro reclaim "en curso": el lock del SO está tomado.
+            with reclaim_lock(reclaim_lock_path(rec._writer_marker_path)) as acquired:
+                assert acquired is True
+                ok = await rec.start()
+
+            assert ok is False
+            err = rec.get_status().get("last_start_error")
+            assert err is not None
+            assert err["reason"] == "reclaim_lock_busy", (
+                f"la contención del lock debe tener reason propio, obtuve {err['reason']!r}"
+            )
+            assert "remedy" in err, "el reason benigno debe traer el remedio (esperar retry)"
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("kind", RECORDER_KINDS)
+def test_last_start_error_reason_differs_for_content_conflict_vs_lock_busy(
+    kind: str, monkeypatch
+) -> None:
+    """Conflicto de contenido bajo el lock (un competidor vivo ganó el marker)
+    ⇒ reason distinto de reclaim_lock_busy: el operador debe poder distinguir
+    'esperar' de 'investigar un segundo writer'."""
+    calls: dict = {}
+
+    def probe(pid, timeout_s=5.0):
+        # Durante la sonda, un competidor reemplaza el marker (contenido nuevo)
+        if "swapped" not in calls:
+            calls["swapped"] = True
+            _write_marker(calls["rec"], pid=555555)
+        return False
+
+    monkeypatch.setattr("backend.utils.process_liveness.pid_liveness", probe)
+
+    async def run() -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            rec = _make_recorder(kind, tmpdir)
+            calls["rec"] = rec
+            _write_marker(rec, pid=424242)
+
+            ok = await rec.start()
+            assert ok is False
+            err = rec.get_status().get("last_start_error")
+            assert err is not None
+            assert err["reason"] == "marker_reacquired_by_other_process"
+            assert err["reason"] != "reclaim_lock_busy"
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("kind", RECORDER_KINDS)
+def test_last_start_error_reason_marker_recreated_during_reclaim(
+    kind: str, monkeypatch
+) -> None:
+    """FileExistsError en el create O_EXCL del reclaim (alguien recreó el
+    marker en la ventana remove→create) ⇒ reason propio, familia 'un
+    competidor ganó' pero code path distinto del conflicto de contenido."""
+    monkeypatch.setattr(
+        "backend.utils.process_liveness.pid_liveness",
+        lambda pid, timeout_s=5.0: False,
+    )
+
+    async def run() -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            rec = _make_recorder(kind, tmpdir)
+            _write_marker(rec, pid=424242)
+
+            # Simular el O_EXCL perdido: el create SIEMPRE ve el marker ajeno
+            # (como si un start() competidor lo recreara en la ventana).
+            def always_exists(marker_path, json_module):
+                raise FileExistsError(marker_path)
+
+            monkeypatch.setattr(rec, "_create_writer_marker", always_exists)
+
+            ok = await rec.start()
+            assert ok is False
+            err = rec.get_status().get("last_start_error")
+            assert err is not None
+            assert err["reason"] == "marker_recreated_during_reclaim"
+
+    asyncio.run(run())
+
+
 # ── B2: la sonda no bloquea el event loop ────────────────────────────────
 
 @pytest.mark.parametrize("kind", RECORDER_KINDS)
