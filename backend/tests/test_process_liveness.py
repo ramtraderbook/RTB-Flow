@@ -64,6 +64,39 @@ def test_windows_pid_match_is_exact_not_substring(monkeypatch) -> None:
     assert pl._pid_liveness_windows(123, timeout_s=5.0) is False
 
 
+def test_windows_rc0_empty_stdout_is_none(monkeypatch) -> None:
+    """W1: rc == 0 con stdout VACÍO es anómalo (tasklist sano siempre imprime
+    una fila CSV o la línea INFO de no-match) — debe ser None, no False.
+    Clasificarlo como 'ausente confirmado' habilita robar el marker de un
+    holder vivo (el desastre B1)."""
+    monkeypatch.setattr(pl.subprocess, "run", _fake_run(0, ""))
+    assert pl._pid_liveness_windows(12345, timeout_s=5.0) is None
+
+
+def test_windows_rc0_whitespace_stdout_is_none(monkeypatch) -> None:
+    """W1: stdout solo-whitespace (pipe truncado / glitch de captura) tampoco
+    es evidencia de ausencia — None."""
+    monkeypatch.setattr(pl.subprocess, "run", _fake_run(0, "\r\n  \r\n"))
+    assert pl._pid_liveness_windows(12345, timeout_s=5.0) is None
+
+
+# ── W4: guard de PID inválido en el helper compartido ────────────────────
+
+@pytest.mark.parametrize("bad_pid", [0, -1, -12345])
+def test_nonpositive_pid_returns_none(bad_pid) -> None:
+    """W4: pid <= 0 en POSIX sondea el process group entero (os.kill(0,0)) o
+    TODOS los procesos señalizables (os.kill(-1,0)) — un 'vivo' sin sentido.
+    El helper compartido debe rechazarlo con None (defensa en profundidad)."""
+    assert pl.pid_liveness(bad_pid) is None
+
+
+@pytest.mark.parametrize("bad_pid", [True, False, 1.0, 12345.7, "123", None])
+def test_non_integral_pid_returns_none(bad_pid) -> None:
+    """W4: int(True) == 1 (PID 1, vivo para siempre en POSIX) y los floats se
+    truncan — tipos no-int se rechazan con None."""
+    assert pl.pid_liveness(bad_pid) is None
+
+
 # ── POSIX branch (os.kill(pid, 0)) ───────────────────────────────────────
 
 def test_posix_live_pid_is_true(monkeypatch) -> None:
@@ -129,6 +162,50 @@ def test_async_wrapper_returns_same_result(monkeypatch) -> None:
     monkeypatch.setattr(pl, "pid_liveness", lambda pid, timeout_s=5.0: None)
     result = asyncio.run(pl.pid_liveness_async(12345))
     assert result is None
+
+
+def test_async_wrapper_bounds_executor_queueing(monkeypatch) -> None:
+    """W5: el await de pid_liveness_async debe estar acotado. Si el executor
+    default está saturado (writes de parquet de ~12s en cola), el timeout del
+    subprocess NUNCA empieza a contar — el wait_for externo garantiza que
+    start() no queda colgado; timeout ⇒ None (fail-closed)."""
+    def stuck_probe(pid, timeout_s=5.0):
+        time.sleep(5.0)  # simula quedar en cola / colgado
+        return True
+
+    monkeypatch.setattr(pl, "pid_liveness", stuck_probe)
+    monkeypatch.setattr(pl, "ASYNC_PROBE_GRACE_S", 0.05)
+
+    async def run():
+        t0 = time.monotonic()
+        result = await pl.pid_liveness_async(12345, timeout_s=0.1)
+        elapsed = time.monotonic() - t0
+        return result, elapsed
+
+    result, elapsed = asyncio.run(run())
+    assert result is None, "timeout del await debe ser indeterminado (fail-closed), no True/False"
+    assert elapsed < 3.0, f"el await no quedó acotado (tardó {elapsed:.1f}s)"
+
+
+# ── W6: contrato real de tasklist (Windows-only, sin mocks) ──────────────
+
+_ON_WINDOWS = pl._IS_WINDOWS
+
+
+@pytest.mark.skipif(not _ON_WINDOWS, reason="requiere el binario tasklist real (Windows)")
+def test_real_tasklist_own_pid_is_true() -> None:
+    """W6: la sonda real contra el PID propio retorna True — pinnea el
+    contrato rc/stdout de tasklist con un match (fila CSV)."""
+    assert pl._pid_liveness_windows(os.getpid(), timeout_s=10.0) is True
+
+
+@pytest.mark.skipif(not _ON_WINDOWS, reason="requiere el binario tasklist real (Windows)")
+def test_real_tasklist_unused_pid_is_false_not_none() -> None:
+    """W6: un PID altísimo casi seguro inexistente retorna False (ausencia
+    CONFIRMADA), NO None — pinnea que el no-match de tasklist es rc 0 + línea
+    INFO, la suposición de la que depende W1."""
+    result = pl._pid_liveness_windows(99_999_999, timeout_s=10.0)
+    assert result is False, f"esperaba False (ausencia confirmada), obtuve {result!r}"
 
 
 def test_async_wrapper_does_not_block_event_loop(monkeypatch) -> None:
