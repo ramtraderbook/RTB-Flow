@@ -113,6 +113,14 @@ def _is_real_dir(path: str) -> bool:
     /J` no pide admin). En Windows <3.12 se detecta el reparse point vía
     `st_file_attributes`. Fail-closed: si no puede determinarse, se trata la
     entrada como insegura (jamás borrar).
+
+    JD r3: el gate del fallback es `os.stat_result.st_file_attributes` (solo
+    existe en Windows), NO `stat.FILE_ATTRIBUTE_REPARSE_POINT` — esa constante
+    la define `Lib/stat.py` en Python puro y está presente en TODAS las
+    plataformas. Usarla como gate hacía que en POSIX+3.11 el `os.stat()` tirara
+    AttributeError, el fail-closed devolviera False para CUALQUIER directorio
+    real, y el size-cap dejara de purgar para siempre (disco lleno, en silencio).
+    En POSIX no existen las junctions: `islink()` de arriba ya alcanza.
     """
     if not os.path.isdir(path) or os.path.islink(path):
         return False
@@ -122,7 +130,7 @@ def _is_real_dir(path: str) -> bool:
             return not isjunction(path)
         except OSError:
             return False  # fail-closed: indeterminable → no borrar
-    if hasattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT"):  # Windows en 3.11
+    if hasattr(os.stat_result, "st_file_attributes"):  # Windows <3.12
         try:
             attrs = os.stat(path, follow_symlinks=False).st_file_attributes
         except (OSError, AttributeError):

@@ -2171,7 +2171,7 @@ def _patch_stat_reparse(monkeypatch, target_path: str) -> None:
 
 
 @pytest.mark.skipif(
-    not hasattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT"),
+    not hasattr(os.stat_result, "st_file_attributes"),
     reason="las junctions (reparse points) son de Windows",
 )
 def test_is_real_dir_detects_junction_without_os_path_isjunction(monkeypatch) -> None:
@@ -2191,12 +2191,14 @@ def test_is_real_dir_detects_junction_without_os_path_isjunction(monkeypatch) ->
         )
 
 
-@pytest.mark.skipif(
-    not hasattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT"),
-    reason="las junctions (reparse points) son de Windows",
-)
 def test_is_real_dir_accepts_plain_dir_without_os_path_isjunction(monkeypatch) -> None:
-    """F3: un directorio real común sigue pasando el guard en el path 3.11."""
+    """F3: un directorio real común sigue pasando el guard en el path 3.11.
+
+    SIN skipif a propósito: debe correr en TODAS las plataformas. En POSIX+3.11
+    (sin `os.path.isjunction`) un gate mal elegido hacía que el fail-closed
+    rechazara cualquier directorio real y el size-cap dejara de purgar. Este
+    test es la red contra esa regresión.
+    """
     from backend.recorder.depth_l2_raw_recorder import _is_real_dir
 
     with tempfile.TemporaryDirectory() as tmpdir:
@@ -2208,7 +2210,7 @@ def test_is_real_dir_accepts_plain_dir_without_os_path_isjunction(monkeypatch) -
 
 
 @pytest.mark.skipif(
-    not hasattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT"),
+    not hasattr(os.stat_result, "st_file_attributes"),
     reason="las junctions (reparse points) son de Windows",
 )
 def test_is_real_dir_fails_closed_when_stat_undeterminable(monkeypatch) -> None:
@@ -2233,7 +2235,7 @@ def test_is_real_dir_fails_closed_when_stat_undeterminable(monkeypatch) -> None:
 
 
 @pytest.mark.skipif(
-    not hasattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT"),
+    not hasattr(os.stat_result, "st_file_attributes"),
     reason="las junctions (reparse points) son de Windows",
 )
 def test_size_cap_refuses_junction_day_dir_on_py311_floor(monkeypatch) -> None:
