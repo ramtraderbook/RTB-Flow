@@ -57,8 +57,10 @@ logger = logging.getLogger(__name__)
 _DAY_PREFIX_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})\.")
 # Shard-layout day directory: `diff/YYYY-MM-DD/` or `checkpoint/YYYY-MM-DD/`
 # holding one `{first_ts:013d}-{last_ts:013d}.{time_ns}.parquet` per flush.
-# Legacy flat `YYYY-MM-DD.parquet` day files (+ their recovery sidecars) keep
-# being read/counted/purged until they age out — no migration.
+# Legacy flat `YYYY-MM-DD.parquet` day files keep being read/counted/purged
+# until they age out — no migration. W1: los sidecars `.recovery_*.parquet` NO
+# los lee el reconstructor; el size-cap los cuenta pero JAMÁS los borra
+# (pendientes de revisión manual del operador).
 _DAY_DIR_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
 DIFF_COLS = ["timestamp", "U", "u", "pu", "bid_prices", "bid_qtys", "ask_prices", "ask_qtys"]
@@ -90,6 +92,50 @@ DEFAULT_SIZE_CAP_GB = 90.0          # below a ~100GB budget → headroom for the
 SIZE_CAP_CHECK_INTERVAL_S = 3600    # enforce at most hourly (cheap dir scan)
 SIZE_CAP_MIN_KEEP_DAYS = 2          # never delete the 2 newest days (incl. the live one)
 SIZE_CAP_TASK_TIMEOUT_S = 120       # bound the executor scan so a hung disk can't stall the timer
+# W3: un `tmp*.parquet` huérfano (crash entre mkstemp y os.replace) dentro de
+# un day-dir no se cuenta ni se borra por diseño — pero sin sweep bloquea el
+# rmdir del día para siempre y acumula residuo fuera del presupuesto. El
+# size-cap barre los tmp con mtime más viejo que esto (un write en vuelo dura
+# segundos; 1 día de margen jamás toca un write vivo).
+STALE_TMP_MAX_AGE_S = 86400
+
+
+def _is_real_dir(path: str) -> bool:
+    """True solo si `path` es un directorio REAL (ni symlink ni junction).
+
+    W11: los paths DESTRUCTIVOS (size-cap / delete_before) no deben descender
+    en un day-dir symlinkeado — el os.remove borraría el contenido del TARGET.
+    """
+    if not os.path.isdir(path) or os.path.islink(path):
+        return False
+    isjunction = getattr(os.path, "isjunction", None)  # Python 3.12+
+    if isjunction is not None:
+        try:
+            if isjunction(path):
+                return False
+        except OSError:
+            return False
+    return True
+
+
+class _PartialFlushError(Exception):
+    """W5: falla PARCIAL de un flush sharded — algunas fechas commitearon.
+
+    Transporta SOLO las filas/entradas de las fechas fallidas para que
+    `_flush_async()` re-encole exactamente eso (no el batch entero, que
+    incluiría fechas ya persistidas y las duplicaría/reintentaría por siempre).
+    """
+
+    def __init__(self, failed_diff_rows: list[dict], failed_ckpt_entries: list[dict],
+                 causes: list[Exception]) -> None:
+        self.failed_diff_rows = failed_diff_rows
+        self.failed_ckpt_entries = failed_ckpt_entries
+        self.causes = causes
+        summary = "; ".join(f"{type(c).__name__}: {c}" for c in causes[:3])
+        super().__init__(
+            f"flush parcial: {len(failed_diff_rows)} diffs / "
+            f"{len(failed_ckpt_entries)} checkpoints sin persistir ({summary})"
+        )
 
 
 class DepthL2RawRecorder:
@@ -474,6 +520,21 @@ class DepthL2RawRecorder:
             self._checkpoint_buffer = deque(maxlen=self._buffer_hard_cap)
             try:
                 await self._run_write_parquet_in_executor(diff_buf, ckpt_buf)
+            except _PartialFlushError as exc:
+                # W5: falla PARCIAL — las fechas exitosas ya commitearon su
+                # shard; re-encolar SOLO las filas de las fechas fallidas.
+                # Re-encolar el batch entero duplicaría las fechas ya
+                # persistidas y, con una fecha envenenada, reintentaría el
+                # mismo batch para siempre sin drenar nunca.
+                self._requeue_after_failed_write(exc.failed_diff_rows, exc.failed_ckpt_entries)
+                logger.error(
+                    "DepthL2RawRecorder flush parcial: %d diffs / %d checkpoints re-encolados "
+                    "(el resto del batch commiteó): %s",
+                    len(exc.failed_diff_rows), len(exc.failed_ckpt_entries), exc,
+                )
+                if raise_on_error:
+                    raise
+                return
             except Exception as exc:
                 # Write falló: las filas swapeadas nunca se persistieron —
                 # re-encolarlas al frente de lo que el buffer live haya
@@ -569,26 +630,57 @@ class DepthL2RawRecorder:
         thread del flush, nunca en el hot path. `ckpt_entries` son dicts
         `{"snapshot", "timestamp", "last_u"}` sin ordenar; acá se convierten
         a rows finales (`_checkpoint_row()`, O(n log n) por entry) antes de
-        delegar a `_write_parquet()`."""
+        delegar a `_write_parquet()`.
+
+        W5: si alguna fecha falló su shard, traduce las filas de checkpoint
+        fallidas (materializadas) de vuelta a sus entradas CRUDAS (por fecha,
+        la granularidad real de la falla) y lanza `_PartialFlushError` para
+        que `_flush_async()` re-encole SOLO eso."""
         ckpt_rows = [
             self._checkpoint_row(entry["snapshot"], entry["timestamp"], last_u=entry.get("last_u", -1))
             for entry in ckpt_entries
         ]
-        self._write_parquet(diff_rows, ckpt_rows)
+        failed_diff_rows, failed_ckpt_rows, causes = self._write_parquet(diff_rows, ckpt_rows)
+        if failed_diff_rows or failed_ckpt_rows:
+            failed_dates = {self._date_str_of_ts(r["timestamp"]) for r in failed_ckpt_rows}
+            failed_entries = [
+                e for e in ckpt_entries
+                if self._date_str_of_ts(e["timestamp"]) in failed_dates
+            ]
+            raise _PartialFlushError(failed_diff_rows, failed_entries, causes)
 
-    def _write_parquet(self, diff_rows: list[dict], ckpt_rows: list[dict]) -> None:
+    def _write_parquet(
+        self, diff_rows: list[dict], ckpt_rows: list[dict]
+    ) -> tuple[list[dict], list[dict], list[Exception]]:
         """Write rows as one NEW shard per (day, flush) under diff/ and
         checkpoint/ — append-only, never reads existing data back.
 
         All writes: temp file + atomic replace, temp inside the day dir
         (same filesystem for `os.replace`).
-        """
-        if diff_rows:
-            self._write_rows_by_date(diff_rows, self._diff_dir, DIFF_COLS)
-        if ckpt_rows:
-            self._write_rows_by_date(ckpt_rows, self._checkpoint_dir, CHECKPOINT_COLS)
 
-    def _write_rows_by_date(self, rows: list[dict], out_dir: str, cols: list[str]) -> None:
+        W5: NO lanza en falla por-fecha — retorna
+        `(failed_diff_rows, failed_ckpt_rows, causes)` para que el caller
+        decida qué re-encolar (las fechas exitosas ya quedaron commiteadas).
+        """
+        failed_diff_rows: list[dict] = []
+        failed_ckpt_rows: list[dict] = []
+        causes: list[Exception] = []
+        if diff_rows:
+            failed_diff_rows, diff_causes = self._write_rows_by_date(diff_rows, self._diff_dir, DIFF_COLS)
+            causes.extend(diff_causes)
+        if ckpt_rows:
+            failed_ckpt_rows, ckpt_causes = self._write_rows_by_date(ckpt_rows, self._checkpoint_dir, CHECKPOINT_COLS)
+            causes.extend(ckpt_causes)
+        return failed_diff_rows, failed_ckpt_rows, causes
+
+    @staticmethod
+    def _date_str_of_ts(ts_ms: int) -> str:
+        """Fecha UTC (YYYY-MM-DD) de un timestamp ms — clave de agrupación por día."""
+        return datetime.fromtimestamp(int(ts_ms) / 1000, tz=timezone.utc).strftime("%Y-%m-%d")
+
+    def _write_rows_by_date(
+        self, rows: list[dict], out_dir: str, cols: list[str]
+    ) -> tuple[list[dict], list[Exception]]:
         """One shard parquet per (date, flush):
         `{out_dir}/{YYYY-MM-DD}/{first_ts:013d}-{last_ts:013d}.{time_ns}.parquet`.
 
@@ -614,32 +706,65 @@ class DepthL2RawRecorder:
         [first_ts, last_ts] range lets readers prune by name without opening
         parquet footers; `time_ns` keeps names unique across restarts.
         Since no existing file is ever read, the old "existing file corrupt →
-        recovery sidecar" branch is gone by construction (legacy sidecars on
-        disk are still read/purged by the reader and the size cap).
+        recovery sidecar" branch is gone by construction. OJO (W1): los
+        sidecars legacy `.recovery_*.parquet` que queden en disco NO los lee
+        el reconstructor (solo matchea `{date}.parquet` y day-dirs); el
+        size-cap los cuenta pero NUNCA los borra — quedan pendientes de
+        revisión manual (se loguean al start).
+
+        W5: la excepción de una fecha NO aborta las demás — cada fecha
+        commitea o falla de forma aislada; las filas de las fechas fallidas
+        se retornan para que el caller re-encole SOLO eso.
+
+        Returns:
+            (failed_rows, causes): filas de fechas cuyo shard no se pudo
+            escribir + sus excepciones (vacías si todo commiteó).
         """
         by_date: dict[str, list[dict]] = defaultdict(list)
         for row in rows:
-            date_str = datetime.fromtimestamp(
-                row["timestamp"] / 1000, tz=timezone.utc
-            ).strftime("%Y-%m-%d")
-            by_date[date_str].append(row)
+            by_date[self._date_str_of_ts(row["timestamp"])].append(row)
 
+        failed_rows: list[dict] = []
+        causes: list[Exception] = []
         for date_str, date_rows in by_date.items():
-            day_dir = os.path.join(out_dir, date_str)
-            os.makedirs(day_dir, exist_ok=True)
-            new_df = pd.DataFrame(date_rows, columns=cols)
-            sort_cols = [c for c in ("timestamp", "U", "u", "pu") if c in new_df.columns]
-            new_df = (
-                new_df.sort_values(sort_cols, kind="stable")
-                .drop_duplicates(subset=sort_cols)
-                .reset_index(drop=True)
-            )
-            first_ts = int(new_df["timestamp"].iloc[0])
-            last_ts = int(new_df["timestamp"].iloc[-1])
-            shard_name = f"{first_ts:013d}-{last_ts:013d}.{time.time_ns()}.parquet"
-            path = os.path.join(day_dir, shard_name)
-            self._atomic_write(new_df, path, day_dir)
-            logger.debug("DepthL2RawRecorder: %d rows in shard %s", len(new_df), path)
+            try:
+                day_dir = os.path.join(out_dir, date_str)
+                os.makedirs(day_dir, exist_ok=True)
+                new_df = pd.DataFrame(date_rows, columns=cols)
+                # W10: para checkpoints el subset incluye `last_u` — misma
+                # identidad que usa el reader ((ts, last_u)); dos checkpoints
+                # same-ms con last_u distinto no deben colapsarse acá si el
+                # reader los preservaría cross-shard.
+                sort_cols = [c for c in ("timestamp", "U", "u", "pu", "last_u") if c in new_df.columns]
+                new_df = (
+                    new_df.sort_values(sort_cols, kind="stable")
+                    .drop_duplicates(subset=sort_cols)
+                    .reset_index(drop=True)
+                )
+                first_ts = int(new_df["timestamp"].iloc[0])
+                last_ts = int(new_df["timestamp"].iloc[-1])
+                shard_name = f"{first_ts:013d}-{last_ts:013d}.{time.time_ns()}.parquet"
+                path = os.path.join(day_dir, shard_name)
+                # W9: nunca pisar un shard existente — el invariante de todo
+                # el layout es append-only ("jamás tocar un shard ya escrito")
+                # y os.replace sobreescribe en silencio. El sufijo -{seq}
+                # garantiza terminación aunque time_ns() no avance.
+                seq = 0
+                while os.path.exists(path):
+                    seq += 1
+                    shard_name = f"{first_ts:013d}-{last_ts:013d}.{time.time_ns()}-{seq}.parquet"
+                    path = os.path.join(day_dir, shard_name)
+                self._atomic_write(new_df, path, day_dir)
+                logger.debug("DepthL2RawRecorder: %d rows in shard %s", len(new_df), path)
+            except Exception as exc:
+                failed_rows.extend(date_rows)
+                causes.append(exc)
+                logger.error(
+                    "DepthL2RawRecorder: shard de la fecha %s falló (%d filas se re-encolan; "
+                    "las demás fechas del batch commitean igual): %s",
+                    date_str, len(date_rows), exc,
+                )
+        return failed_rows, causes
 
     @staticmethod
     def _atomic_write(df: pd.DataFrame, path: str, tmp_dir: str) -> None:
@@ -1024,10 +1149,18 @@ class DepthL2RawRecorder:
 
     def enforce_size_cap_gb(self, max_gb: float | None = None,
                             min_keep_days: int = SIZE_CAP_MIN_KEEP_DAYS) -> dict:
-        """Drop the OLDEST day-files (diff/ + checkpoint/, incl. their recovery
-        sidecars) until the total on-disk footprint is under ``max_gb`` GB —
-        fixed-budget retention, preferred over date-based for a disk cap because
-        it self-adjusts to volatile days.
+        """Drop the OLDEST day-files (diff/ + checkpoint/) until the total
+        on-disk footprint is under ``max_gb`` GB — fixed-budget retention,
+        preferred over date-based for a disk cap because it self-adjusts to
+        volatile days.
+
+        W1: los sidecars legacy `.recovery_*.parquet` se CUENTAN en el
+        presupuesto (contabilidad honesta) pero NUNCA se borran — el
+        reconstructor no los lee, así que son data potencialmente
+        irrecuperable pendiente de revisión manual (`preserved_sidecars`
+        en el resultado). W3: los `tmp*.parquet` huérfanos (crash entre
+        mkstemp y os.replace) con mtime > STALE_TMP_MAX_AGE_S se barren
+        durante el scan; un tmp fresco (write en vuelo) nunca se toca.
 
         Never deletes the ``min_keep_days`` newest days (the live day is always
         among them), so an over-budget spike can't wipe recent/active data; if the
@@ -1057,6 +1190,9 @@ class DepthL2RawRecorder:
         # never be counted nor displace the newest-days protection floor.
         files_by_date: dict[str, list[tuple[str, int]]] = {}
         total = 0
+        preserved_sidecars = 0
+        stale_tmp_removed = 0
+        now_s = time.time()
         for subdir in (self._diff_dir, self._checkpoint_dir):
             try:
                 names = os.listdir(subdir)
@@ -1072,27 +1208,53 @@ class DepthL2RawRecorder:
                         size = os.path.getsize(fpath)
                     except OSError:
                         continue
+                    if "recovery_" in fname:
+                        # W1: cuenta para el presupuesto pero JAMÁS se borra —
+                        # el reconstructor NO lee sidecars: son data única
+                        # pendiente de revisión manual del operador.
+                        total += size
+                        preserved_sidecars += 1
+                        continue
                     files_by_date.setdefault(m.group(1), []).append((fpath, size))
                     total += size
-                elif _DAY_DIR_RE.fullmatch(fname) and os.path.isdir(fpath):
-                    # Shard-layout day dir: every contained shard counts toward
-                    # the budget under its day; atomic-write temp files
-                    # (`tmp*.parquet`) inside the day dir are ignored, same as
-                    # in the flat layout.
+                elif _DAY_DIR_RE.fullmatch(fname) and _is_real_dir(fpath):
+                    # Shard-layout day dir (W11: nunca descender en un day-dir
+                    # symlink/junction — borraría el contenido del target).
+                    # Los temp files frescos (`tmp*.parquet`, write en vuelo)
+                    # se ignoran; los huérfanos viejos se barren (W3), si no
+                    # quedan sin contar y bloquean el rmdir del día por siempre.
                     try:
                         shard_names = os.listdir(fpath)
                     except OSError:
                         continue
                     for shard in shard_names:
-                        if not shard.endswith(".parquet") or shard.startswith("tmp"):
+                        if not shard.endswith(".parquet"):
                             continue
                         spath = os.path.join(fpath, shard)
+                        if shard.startswith("tmp"):
+                            try:
+                                if (now_s - os.path.getmtime(spath)) > STALE_TMP_MAX_AGE_S:
+                                    os.remove(spath)
+                                    stale_tmp_removed += 1
+                                    logger.warning(
+                                        "DepthL2RawRecorder: tmp huérfano barrido (crash "
+                                        "de un write previo): %s", spath,
+                                    )
+                            except OSError:
+                                pass  # en vuelo/bloqueado → nunca forzar
+                            continue
                         try:
                             size = os.path.getsize(spath)
                         except OSError:
                             continue
                         files_by_date.setdefault(fname, []).append((spath, size))
                         total += size
+        if preserved_sidecars:
+            logger.warning(
+                "DepthL2RawRecorder: %d sidecar(s) .recovery_* preservados (cuentan "
+                "para el presupuesto pero NO se borran) — pendientes de revisión manual",
+                preserved_sidecars,
+            )
 
         before_gb = round(total / (1024 ** 3), 3)
         self._last_total_gb = before_gb
@@ -1142,6 +1304,8 @@ class DepthL2RawRecorder:
             "after_gb": after_gb, "deleted_files": deleted_files,
             "deleted_days": deleted_days, "failed_days": failed_days,
             "floor_hit": floor_hit,
+            "preserved_sidecars": preserved_sidecars,   # W1: nunca se borran solos
+            "stale_tmp_removed": stale_tmp_removed,     # W3: tmp huérfanos barridos
         }
         if failed_days:
             logger.error(
@@ -1187,6 +1351,21 @@ class DepthL2RawRecorder:
                 loop.run_in_executor(None, self.enforce_size_cap_gb),
                 timeout=SIZE_CAP_TASK_TIMEOUT_S,
             )
+            if result.get("skipped"):
+                # W4: "skipped" NO es "completed" — si un run previo quedó
+                # colgado sosteniendo el lock, avanzar el throttle acá
+                # pospondría el enforcement real UNA HORA por tick, con el
+                # disco sobre el cap y el status luciendo sano. No se avanza
+                # el throttle (reintenta al próximo tick) ni se pisa el último
+                # resultado real; el skip se surfacea en last_size_cap_error.
+                self._last_size_cap_error = (
+                    f"skipped: {result['skipped']} (un run previo aún sostiene el lock)"
+                )
+                logger.warning(
+                    "DepthL2RawRecorder: size-cap salteado (%s) — reintenta al próximo tick",
+                    result["skipped"],
+                )
+                return
             self._record_size_cap_result(result, error=None)
             self._last_size_cap_check_s = now_s  # advance only after a completed run
         except Exception as exc:  # noqa: BLE001 — housekeeping must not kill the timer
@@ -1232,8 +1411,10 @@ class DepthL2RawRecorder:
                         logger.info("DepthL2RawRecorder: eliminado %s", fpath)
                     else:
                         remaining += 1
-                elif _DAY_DIR_RE.fullmatch(fname) and os.path.isdir(fpath):
-                    # Shard-layout day dir: purge per file, then drop the dir.
+                elif _DAY_DIR_RE.fullmatch(fname) and _is_real_dir(fpath):
+                    # Shard-layout day dir (W11: nunca descender en un day-dir
+                    # symlink/junction — borraría el contenido del target):
+                    # purge per file, then drop the dir.
                     if fname < before_date:
                         try:
                             inner = os.listdir(fpath)

@@ -433,9 +433,11 @@ def test_enforce_size_cap_ignores_atomic_write_temp_files() -> None:
         assert os.path.exists(os.path.join(rec._diff_dir, "2026-01-03.parquet"))
 
 
-def test_enforce_size_cap_counts_and_purges_recovery_sidecars() -> None:
-    """Recovery sidecars `<date>.recovery_*.parquet` count toward the budget and
-    are purged with their day (else the disk budget can be blown silently)."""
+def test_enforce_size_cap_counts_but_preserves_recovery_sidecars() -> None:
+    """W1: los sidecars `<date>.recovery_*.parquet` cuentan para el presupuesto
+    (contabilidad honesta) pero NUNCA se borran automáticamente — el
+    reconstructor NO los lee (data irrecuperable pendiente de revisión manual)
+    y borrarlos bajo un claim falso de cobertura destruía market data."""
     with tempfile.TemporaryDirectory() as tmpdir:
         rec = DepthL2RawRecorder(data_dir=tmpdir, symbol="btcusdt")
         os.makedirs(rec._diff_dir, exist_ok=True)
@@ -450,10 +452,86 @@ def test_enforce_size_cap_counts_and_purges_recovery_sidecars() -> None:
 
         result = rec.enforce_size_cap_gb(max_gb=1 / 1024, min_keep_days=2)
 
-        # 7 MB counted (6 day + 1 sidecar); oldest day + its sidecar purged together
+        # 7 MB counted (6 day + 1 sidecar) — honest accounting
         assert result["before_gb"] == round(7 * 1024 * 1024 / (1024 ** 3), 3)
+        # the day file is purged, but the sidecar SURVIVES and is surfaced
         assert "2026-01-01" in result["deleted_days"]
-        assert not os.path.exists(sidecar)
+        assert not os.path.exists(os.path.join(rec._diff_dir, "2026-01-01.parquet"))
+        assert os.path.exists(sidecar), "un sidecar sin revisar nunca se borra solo"
+        assert result["preserved_sidecars"] == 1
+
+
+def test_enforce_size_cap_sweeps_stale_tmp_files_in_day_dirs() -> None:
+    """W3: un tmp*.parquet huérfano (crash entre mkstemp y os.replace) dentro
+    de un day-dir debe barrerse cuando su mtime es viejo — si no, nunca se
+    cuenta ni se borra y bloquea el rmdir del día para siempre. Un tmp fresco
+    (write en vuelo) NUNCA se toca."""
+    with tempfile.TemporaryDirectory() as tmpdir:
+        rec = DepthL2RawRecorder(data_dir=tmpdir, symbol="btcusdt")
+        day_dir = os.path.join(rec._diff_dir, "2026-01-01")
+        os.makedirs(day_dir, exist_ok=True)
+        os.makedirs(rec._checkpoint_dir, exist_ok=True)
+        stale_tmp = os.path.join(day_dir, "tmpdead.parquet")
+        fresh_tmp = os.path.join(day_dir, "tmplive.parquet")
+        _write_bytes(stale_tmp, 4096)
+        _write_bytes(fresh_tmp, 4096)
+        two_days_ago = time.time() - 2 * 86400
+        os.utime(stale_tmp, (two_days_ago, two_days_ago))
+
+        result = rec.enforce_size_cap_gb(max_gb=90.0)  # under budget — sweep still runs
+
+        assert result["stale_tmp_removed"] == 1
+        assert not os.path.exists(stale_tmp), "el tmp huérfano viejo debe barrerse"
+        assert os.path.exists(fresh_tmp), "un tmp fresco (write en vuelo) nunca se toca"
+
+
+def test_enforce_size_cap_purged_day_dir_removed_after_stale_tmp_sweep() -> None:
+    """W3: tras el sweep, un day-dir purgado que solo retenía un tmp huérfano
+    viejo debe poder eliminarse (antes persistía para siempre)."""
+    with tempfile.TemporaryDirectory() as tmpdir:
+        rec = DepthL2RawRecorder(data_dir=tmpdir, symbol="btcusdt")
+        one_mb = 1024 * 1024
+        os.makedirs(rec._checkpoint_dir, exist_ok=True)
+        for d in ["2026-01-01", "2026-01-02", "2026-01-03"]:
+            day_dir = os.path.join(rec._diff_dir, d)
+            os.makedirs(day_dir, exist_ok=True)
+            _write_bytes(os.path.join(day_dir, f"0000000000001-0000000000002.{d[-2:]}.parquet"), one_mb)
+        stale_tmp = os.path.join(rec._diff_dir, "2026-01-01", "tmpdead.parquet")
+        _write_bytes(stale_tmp, 4096)
+        two_days_ago = time.time() - 2 * 86400
+        os.utime(stale_tmp, (two_days_ago, two_days_ago))
+
+        result = rec.enforce_size_cap_gb(max_gb=1 / 1024, min_keep_days=2)
+
+        assert result["deleted_days"] == ["2026-01-01"]
+        assert not os.path.isdir(os.path.join(rec._diff_dir, "2026-01-01")), (
+            "el day-dir purgado no debe quedar retenido por un tmp huérfano viejo"
+        )
+
+
+def test_maybe_enforce_size_cap_skipped_is_not_treated_as_completed(monkeypatch) -> None:
+    """W4: {'skipped': 'already_running'} NO es un run completado — no debe
+    avanzar el throttle horario ni pisar el último resultado real; el estado
+    skipped se surfacea en last_size_cap_error."""
+    with tempfile.TemporaryDirectory() as tmpdir:
+        rec = DepthL2RawRecorder(data_dir=tmpdir, symbol="btcusdt", max_gb=90.0)
+        prior_result = {"enabled": True, "deleted_files": 3}
+        rec._last_size_cap_result = prior_result
+        monkeypatch.setattr(
+            rec, "enforce_size_cap_gb",
+            lambda: {"enabled": True, "max_gb": 90.0, "skipped": "already_running"},
+        )
+
+        asyncio.run(rec._maybe_enforce_size_cap())
+
+        assert rec._last_size_cap_check_s == 0.0, (
+            "un skip no debe posponer el enforcement real una hora"
+        )
+        assert rec._last_size_cap_result == prior_result, (
+            "el último resultado REAL no debe pisarse con un skip"
+        )
+        assert rec._last_size_cap_error is not None
+        assert "already_running" in rec._last_size_cap_error
 
 
 def test_enforce_size_cap_partial_delete_goes_to_failed_days(monkeypatch) -> None:
@@ -1708,11 +1786,12 @@ def test_each_flush_writes_one_new_range_named_shard() -> None:
 
 
 def test_partial_write_failure_duplicates_on_disk_but_reconstruction_is_clean() -> None:
-    """Duplicate-injection (approved design, test 2): fail the checkpoint dir
-    write AFTER the diff shards persisted -> the whole batch is requeued -> the
-    re-flush re-persists the already-written diff rows into a new shard.
-    Duplicated diff rows MUST exist on disk, and reconstruction MUST equal the
-    no-failure run with gap=False (reader-side dedup closes the hazard)."""
+    """Duplicate-injection (approved design, test 2): tras un write parcial
+    fallido, W5 re-encola SOLO la fecha fallida (los diffs ya commiteados NO
+    se re-encolan). Los duplicados cross-flush siguen siendo posibles por el
+    path de falla total (requeue del batch entero) — acá se inyectan
+    explícitamente para verificar que el dedup del reader cierra el hazard:
+    duplicados en disco, reconstrucción idéntica al run limpio con gap=False."""
     from backend.recorder.depth_l2_reconstructor import DepthL2Reconstructor
 
     ts = 1768478400000  # 2026-01-15T12:00:00Z
@@ -1752,13 +1831,22 @@ def test_partial_write_failure_duplicates_on_disk_but_reconstruction_is_clean() 
                 real_atomic_write(df, path, tmp_dir)
 
             rec._atomic_write = failing_atomic_write
-            await rec._flush_async()  # diff persisted, checkpoint failed -> requeue ALL
+            await rec._flush_async()  # diff persisted, checkpoint failed
 
-            assert len(rec._diff_buffer) == 4, "failed flush must requeue the whole batch"
+            # W5: solo la fecha/stream fallida se re-encola — los diffs ya
+            # commiteados NO vuelven al buffer.
+            assert len(rec._diff_buffer) == 0, "los diffs commiteados no deben re-encolarse (W5)"
             assert len(rec._checkpoint_buffer) == 1
 
             rec._atomic_write = real_atomic_write
-            await rec._flush_async()  # re-flush persists everything again
+            # Inyectar duplicados cross-flush explícitamente (mismo efecto que
+            # un requeue de batch entero por falla total): re-encolar los
+            # mismos 4 diffs ya persistidos y re-flushear.
+            for i in range(4):
+                rec._diff_buffer.append(
+                    rec._diff_row(_diff_msg(ts + i * 100, 100 + i, 99 + i, bids=[[50000.0 + i, 1.0]]))
+                )
+            await rec._flush_async()  # re-flush persists diff duplicates + the pending checkpoint
 
             # On-disk diff rows ARE duplicated across shards...
             raw_frames = [
@@ -1871,5 +1959,178 @@ def test_delete_before_removes_shard_day_dirs_and_keeps_accounting() -> None:
             assert result["remaining_files"] == 3
             assert os.path.exists(os.path.join(rec._diff_dir, "2026-06-01.parquet"))
             assert len(_day_shards(rec._checkpoint_dir, "2026-06-02")) == 2
+
+    asyncio.run(run())
+
+
+# ── JD round 1 fixes — W5 / W9 / W10 / W11 ─────────────────────────────────
+
+def test_flush_partial_failure_commits_good_dates_and_requeues_only_failed_date(monkeypatch) -> None:
+    """W5: si el shard de UNA fecha falla, las otras fechas del batch deben
+    commitear igual y SOLO las filas de la fecha fallida se re-encolan — sin
+    esto, una fecha envenenada re-encola el batch entero para siempre."""
+    async def run() -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            rec = DepthL2RawRecorder(data_dir=tmpdir, symbol="btcusdt")
+            day1_ts = 1735689600000   # 2025-01-01 00:00:00 UTC
+            day2_ts = 1735776000000   # 2025-01-02 00:00:00 UTC
+            rec._diff_buffer.append(rec._diff_row(_diff_msg(day1_ts, 10, 9)))
+            rec._diff_buffer.append(rec._diff_row(_diff_msg(day2_ts, 20, 19)))
+
+            real_atomic = DepthL2RawRecorder._atomic_write
+
+            def failing_atomic(df, path, tmp_dir):
+                if os.sep + "2025-01-02" + os.sep in path:
+                    raise OSError("fecha envenenada")
+                real_atomic(df, path, tmp_dir)
+
+            monkeypatch.setattr(DepthL2RawRecorder, "_atomic_write", staticmethod(failing_atomic))
+
+            await rec._flush_async()
+
+            # day1 committed on disk despite day2 failing
+            assert len(_day_shards(rec._diff_dir, "2025-01-01")) == 1
+            assert len(_day_shards(rec._diff_dir, "2025-01-02")) == 0
+            # ONLY day2's row remains queued
+            assert len(rec._diff_buffer) == 1
+            assert rec._diff_buffer[0]["timestamp"] == day2_ts
+
+            # once the failure clears, the queued rows drain (no infinite requeue)
+            monkeypatch.setattr(DepthL2RawRecorder, "_atomic_write", staticmethod(real_atomic))
+            await rec._flush_async()
+            assert len(rec._diff_buffer) == 0
+            assert len(_day_shards(rec._diff_dir, "2025-01-02")) == 1
+
+    asyncio.run(run())
+
+
+def test_flush_partial_failure_requeues_raw_checkpoint_entries_of_failed_date(monkeypatch) -> None:
+    """W5 (checkpoints): las entradas CRUDAS (snapshot sin materializar) de la
+    fecha fallida vuelven al buffer; las de fechas exitosas no se re-encolan."""
+    async def run() -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            rec = DepthL2RawRecorder(data_dir=tmpdir, symbol="btcusdt")
+            day1_ts = 1735689600000
+            day2_ts = 1735776000000
+            for ts, last_u in ((day1_ts, 5), (day2_ts, 6)):
+                rec._checkpoint_buffer.append({
+                    "snapshot": {"bids": [(100.0, 1.0)], "asks": [(101.0, 2.0)]},
+                    "timestamp": ts,
+                    "last_u": last_u,
+                })
+
+            real_atomic = DepthL2RawRecorder._atomic_write
+
+            def failing_atomic(df, path, tmp_dir):
+                if os.sep + "2025-01-02" + os.sep in path:
+                    raise OSError("fecha envenenada")
+                real_atomic(df, path, tmp_dir)
+
+            monkeypatch.setattr(DepthL2RawRecorder, "_atomic_write", staticmethod(failing_atomic))
+            await rec._flush_async()
+
+            assert len(_day_shards(rec._checkpoint_dir, "2025-01-01")) == 1
+            assert len(rec._checkpoint_buffer) == 1
+            requeued = rec._checkpoint_buffer[0]
+            assert requeued["timestamp"] == day2_ts
+            assert "snapshot" in requeued, (
+                "debe re-encolarse la entrada CRUDA, no la fila materializada"
+            )
+
+    asyncio.run(run())
+
+
+def test_shard_filename_collision_never_overwrites_existing_shard(monkeypatch) -> None:
+    """W9: con time_ns congelado (colisión de nombre), el writer NO debe pisar
+    un shard existente — regenera el nombre hasta encontrar uno libre."""
+    with tempfile.TemporaryDirectory() as tmpdir:
+        rec = DepthL2RawRecorder(data_dir=tmpdir, symbol="btcusdt")
+        ts = 1735689600000
+        day_dir = os.path.join(rec._diff_dir, "2025-01-01")
+        os.makedirs(day_dir, exist_ok=True)
+
+        frozen_ns = 123456789
+        monkeypatch.setattr(
+            "backend.recorder.depth_l2_raw_recorder.time.time_ns", lambda: frozen_ns
+        )
+        existing = os.path.join(day_dir, f"{ts:013d}-{ts:013d}.{frozen_ns}.parquet")
+        sentinel_df = pd.DataFrame([{"marker": 1}])
+        sentinel_df.to_parquet(existing, index=False)
+
+        rec._write_parquet([rec._diff_row(_diff_msg(ts, 10, 9))], [])
+
+        # the pre-existing shard is intact and a NEW distinct shard was written
+        assert list(pd.read_parquet(existing).columns) == ["marker"], (
+            "el shard preexistente no debe sobreescribirse jamás"
+        )
+        shards = _day_shards(rec._diff_dir, "2025-01-01")
+        assert len(shards) == 2
+
+
+def test_write_parquet_checkpoint_batch_keeps_same_ms_distinct_last_u() -> None:
+    """W10: el dedup in-batch del writer debe usar la MISMA identidad que el
+    reader ((timestamp, last_u) para checkpoints) — dos checkpoints same-ms con
+    last_u distinto deben sobrevivir al write."""
+    with tempfile.TemporaryDirectory() as tmpdir:
+        rec = DepthL2RawRecorder(data_dir=tmpdir, symbol="btcusdt")
+        ts = 1735689600000
+        rows = [
+            rec._checkpoint_row({"bids": [(100.0, 1.0)], "asks": []}, ts, last_u=5),
+            rec._checkpoint_row({"bids": [(100.0, 2.0)], "asks": []}, ts, last_u=6),
+        ]
+        rec._write_parquet([], rows)
+        df = _read_day_rows(rec._checkpoint_dir, "2025-01-01")
+        assert len(df) == 2, "checkpoints same-ms con last_u distinto no deben colapsarse"
+        assert sorted(df["last_u"].tolist()) == [5, 6]
+
+
+def test_size_cap_refuses_to_descend_symlinked_day_dirs(monkeypatch) -> None:
+    """W11: un day-dir symlink/junction dentro de diff/ no debe enumerarse ni
+    borrarse — el os.remove destruiría el contenido del TARGET."""
+    with tempfile.TemporaryDirectory() as tmpdir:
+        rec = DepthL2RawRecorder(data_dir=tmpdir, symbol="btcusdt")
+        one_mb = 1024 * 1024
+        os.makedirs(rec._checkpoint_dir, exist_ok=True)
+        for d in ["2026-01-01", "2026-01-02", "2026-01-03"]:
+            day_dir = os.path.join(rec._diff_dir, d)
+            os.makedirs(day_dir, exist_ok=True)
+            _write_bytes(
+                os.path.join(day_dir, f"0000000000001-0000000000002.{d[-2:]}.parquet"),
+                one_mb,
+            )
+        linked = os.path.join(rec._diff_dir, "2026-01-01")
+        monkeypatch.setattr(
+            "backend.recorder.depth_l2_raw_recorder.os.path.islink",
+            lambda p: os.path.abspath(p) == os.path.abspath(linked),
+        )
+
+        result = rec.enforce_size_cap_gb(max_gb=1 / 1024, min_keep_days=1)
+
+        # the symlinked day is neither counted nor deleted; its content survives
+        assert "2026-01-01" not in result["deleted_days"]
+        assert os.path.exists(
+            os.path.join(linked, "0000000000001-0000000000002.01.parquet")
+        ), "el contenido detrás del symlink no debe tocarse"
+
+
+def test_delete_before_refuses_symlinked_day_dirs(monkeypatch) -> None:
+    """W11 (delete_before): mismo guard para la limpieza manual por fecha."""
+    async def run() -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            rec = DepthL2RawRecorder(data_dir=tmpdir, symbol="btcusdt")
+            os.makedirs(rec._checkpoint_dir, exist_ok=True)
+            day_dir = os.path.join(rec._diff_dir, "2026-01-01")
+            os.makedirs(day_dir, exist_ok=True)
+            shard = os.path.join(day_dir, "0000000000001-0000000000002.99.parquet")
+            _write_bytes(shard, 4096)
+            monkeypatch.setattr(
+                "backend.recorder.depth_l2_raw_recorder.os.path.islink",
+                lambda p: os.path.abspath(p) == os.path.abspath(day_dir),
+            )
+
+            result = await rec.delete_before("2026-06-01")
+
+            assert result["deleted_files"] == 0
+            assert os.path.exists(shard), "el contenido detrás del symlink no debe tocarse"
 
     asyncio.run(run())
