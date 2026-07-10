@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 
+# OJO: sin llamadores en producción — se conserva a propósito como ORÁCULO de
+# bit-exactitud para test_aggregator_incremental_fidelity.py. NO borrar.
 def calculate_vwap(trades: list[dict]) -> float:
     """Calcula el VWAP de una lista de trades.
 

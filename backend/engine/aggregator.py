@@ -32,21 +32,22 @@ def _period_start(timestamp_ms: int, duration_seconds: int) -> int:
 
 
 class _TimeframeBuffer:
-    """Per-timeframe accumulator for the current period.
+    """Acumulador por timeframe del periodo en curso.
 
-    Memory-bounded by design: raw trade dicts are NOT retained (the 1D
-    buffer used to pin every aggTrade of the UTC day, ~4 GB by day's end).
-    Every metric formerly derived by rescanning the trade list is maintained
-    incrementally in O(1) per trade:
+    Memoria acotada por diseño: NO retiene los dicts de trades crudos (el
+    buffer 1D llegaba a pinnear cada aggTrade del día UTC, ~4 GB al final).
+    Cada métrica que antes se derivaba re-escaneando la lista se mantiene
+    incremental en O(1) por trade:
 
-    - ``delta`` uses per-side :class:`NeumaierSum` accumulators, bit-identical
-      to the retired ``calculate_delta(list)`` (which relied on built-in
-      ``sum()``'s compensated summation on CPython >= 3.12).
-    - close-time ``vwap`` uses Neumaier price*qty / qty sums, bit-identical to
-      the retired ``calculate_vwap(list)``.
-    - intra-period ``vwap`` keeps the pre-existing plain-accumulation
-      :class:`VWAPCalculator`, preserving the exact bits ``get_current_state``
-      always published (it never used ``calculate_vwap``).
+    - ``delta`` usa acumuladores :class:`NeumaierSum` por lado, bit-idénticos
+      al retirado ``calculate_delta(list)`` (que dependía del ``sum()``
+      builtin — compensado en CPython >= 3.12, naive en < 3.12; el
+      acumulador replica el del intérprete en ejecución).
+    - el ``vwap`` de cierre usa sumas Neumaier de precio*qty / qty,
+      bit-idénticas al retirado ``calculate_vwap(list)``.
+    - el ``vwap`` intra-periodo conserva el :class:`VWAPCalculator` de
+      acumulación plana preexistente, preservando los bits exactos que
+      ``get_current_state`` siempre publicó (nunca usó ``calculate_vwap``).
     """
 
     def __init__(self, timeframe: str, duration: int) -> None:
@@ -63,7 +64,7 @@ class _TimeframeBuffer:
         self._qty_sum: NeumaierSum = NeumaierSum()
 
     def reset(self, period_start_ms: int) -> None:
-        """Reset the buffer for a new period."""
+        """Reinicia el buffer para un nuevo periodo."""
         self.trade_count = 0
         self.period_start_ms = period_start_ms
         self.buy_volume = 0.0
@@ -75,7 +76,7 @@ class _TimeframeBuffer:
         self._qty_sum.reset()
 
     def add_trade(self, trade: dict) -> None:
-        """Fold one trade into the running accumulators (O(1), no retention)."""
+        """Pliega un trade en los acumuladores (O(1), sin retención)."""
         qty = trade["quantity"]
         self.trade_count += 1
         if trade["is_buyer_maker"]:
@@ -89,11 +90,11 @@ class _TimeframeBuffer:
         self.vwap_calc.add_trade(trade["price"], qty)
 
     def get_delta(self) -> float:
-        """Period delta, bit-identical to ``calculate_delta`` over the trades."""
+        """Delta del periodo, bit-idéntico a ``calculate_delta`` sobre los trades."""
         return self._buy_qty.value - self._sell_qty.value
 
     def get_close_vwap(self) -> float:
-        """Period VWAP, bit-identical to ``calculate_vwap`` over the trades."""
+        """VWAP del periodo, bit-idéntico a ``calculate_vwap`` sobre los trades."""
         denominator = self._qty_sum.value
         return self._pv_sum.value / denominator if denominator > 0 else 0.0
 
@@ -152,7 +153,7 @@ class TimeframeAggregator:
                     await self._on_period_open(tf, period_start)
 
             if period_start > buf.period_start_ms:
-                # Period rollover: close the current one first
+                # Rollover de periodo: cerrar el actual primero
                 if buf.trade_count:
                     await self._close_period(buf)
                 buf.reset(period_start)
@@ -165,7 +166,7 @@ class TimeframeAggregator:
         """Cierra un periodo, calcula métricas y notifica via callback.
 
         Args:
-            buf: Timeframe buffer holding the period's running accumulators.
+            buf: Buffer del timeframe con los acumuladores del periodo.
         """
         delta = buf.get_delta()
         vwap = buf.get_close_vwap()
