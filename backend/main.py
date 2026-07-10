@@ -1174,7 +1174,6 @@ async def _loop_lag_monitor() -> None:
     """
     import sys as _sys
     import threading as _threading
-    import traceback as _traceback
     from pathlib import Path
 
     _INTERVAL_S = 0.1
@@ -1188,35 +1187,122 @@ async def _loop_lag_monitor() -> None:
     # ── Stall sampler: watchdog thread del heartbeat de esta corrutina ──
     # Si el heartbeat queda stale >500ms, el loop está BLOQUEADO ahora mismo,
     # así que samplear el stack de su thread captura al culpable in fraganti.
-    # Costo: un thread daemon que duerme 250ms — despreciable.
+    # Además, el driver dominante perfilado son cómputos pandas/pyarrow que
+    # retienen el GIL dentro de run_in_executor: en ese modo el stack del
+    # loop muestra internals del scheduler ("esperando") y el culpable real
+    # es un thread NO-loop. Por eso el sampler también identifica el thread
+    # no-loop más sospechoso (top frame que NO está estacionado en una
+    # primitiva de espera; prioridad a frames de pandas/pyarrow/código del
+    # proyecto). Solo se retienen strings — nunca objetos frame vivos.
+    # Costo: un thread que duerme 250ms y samplea 1 vez por stall.
+    # Se detiene vía _sampler_stop cuando el monitor se cancela (shutdown del
+    # lifespan o fin de un asyncio.run en tests) — sin stop-event quedaría un
+    # thread huérfano por ciclo de vida sampleando basura del main thread.
     _loop_thread_id = _threading.get_ident()
     _heartbeat = {"t": time.monotonic()}
-    _stall_sample: dict = {"stack": None, "t": 0.0}
+    _stall_sample: dict = {"stack": None, "busy": None, "t": 0.0}
+    _sampler_stop = _threading.Event()
+
+    # Top frames "estacionados": el thread espera en una primitiva, no muele.
+    _IDLE_FUNCS = frozenset({
+        "wait", "wait_for", "select", "poll", "accept", "recv", "recvfrom",
+        "recv_into", "get", "acquire", "sleep", "_wait_for_tstate_lock",
+        "read", "readinto", "join", "epoll", "kqueue",
+    })
+    _IDLE_FILES = frozenset({
+        "threading.py", "selectors.py", "queue.py", "socket.py",
+        "connection.py", "ssl.py",
+    })
+    _SUSPECT_MARKERS = ("pandas", "pyarrow", "numpy", "backend")
+
+    # NO usar traceback.extract_stack acá: hace lookup de líneas de source
+    # vía linecache (I/O + tokenización, puro Python). Bajo el mismo GIL
+    # starvation que se intenta diagnosticar, eso demora el sample cientos de
+    # ms y puede llegar DESPUÉS del warning. Caminar los frames crudos es
+    # unas pocas decenas de bytecodes y no retiene referencias a frames.
+    def _fmt_stack(frame) -> str:
+        parts: list[str] = []
+        f = frame
+        while f is not None and len(parts) < 5:
+            code = f.f_code
+            parts.append(f"{code.co_name}({Path(code.co_filename).name}:{f.f_lineno})")
+            f = f.f_back
+        return " <- ".join(parts)  # newest primero
+
+    def _busiest_non_loop_thread(all_frames: dict) -> str | None:
+        """Thread no-loop más sospechoso, como string (barato: 1 vez por stall)."""
+        names = {t.ident: t.name for t in _threading.enumerate()}
+        best: str | None = None
+        best_score = 0
+        own_id = _threading.get_ident()
+        for tid, fr in all_frames.items():
+            if tid in (_loop_thread_id, own_id):
+                continue
+            top_code = fr.f_code
+            if (top_code.co_name in _IDLE_FUNCS
+                    or Path(top_code.co_filename).name in _IDLE_FILES):
+                continue  # estacionado esperando — inocente
+            score = 1
+            paths = []
+            f = fr
+            depth = 0
+            while f is not None and depth < 5:
+                paths.append(f.f_code.co_filename.replace("\\", "/"))
+                f = f.f_back
+                depth += 1
+            joined = " ".join(paths)
+            if any(m in joined for m in _SUSPECT_MARKERS):
+                score = 2
+            if score > best_score:
+                best_score = score
+                best = f"{names.get(tid, tid)}: {_fmt_stack(fr)}"
+        return best
 
     def _stall_sampler() -> None:
         sampled_this_stall = False
-        while True:
-            time.sleep(0.25)
+        while not _sampler_stop.wait(0.25):
             stale_s = time.monotonic() - _heartbeat["t"]
             if stale_s <= _STALL_THRESHOLD_S:
                 sampled_this_stall = False
                 continue
             if sampled_this_stall:
                 continue  # una muestra por stall alcanza
-            frame = _sys._current_frames().get(_loop_thread_id)
+            all_frames = _sys._current_frames()
+            frame = all_frames.get(_loop_thread_id)
             if frame is None:
                 continue
-            frames = _traceback.extract_stack(frame)[-5:]
-            _stall_sample["stack"] = " <- ".join(
-                f"{fs.name}({Path(fs.filename).name}:{fs.lineno})" for fs in reversed(frames)
-            )
+            _stall_sample["stack"] = _fmt_stack(frame)
+            _stall_sample["busy"] = _busiest_non_loop_thread(all_frames)
             _stall_sample["t"] = time.monotonic()
             sampled_this_stall = True
 
-    _threading.Thread(
+    _sampler_thread = _threading.Thread(
         target=_stall_sampler, name="loop-lag-stall-sampler", daemon=True
-    ).start()
+    )
+    _sampler_thread.start()
 
+    try:
+        await _loop_lag_monitor_loop(
+            _counts, _last_report, _heartbeat, _stall_sample,
+            _INTERVAL_S, _REPORT_INTERVAL_S, _SAMPLE_MAX_AGE_S,
+        )
+    finally:
+        # Apagar el sampler junto con la corrutina (cancelación incluida):
+        # sin esto, cada ciclo de vida filtra un thread while-True.
+        _sampler_stop.set()
+        _sampler_thread.join(timeout=1.0)
+
+
+async def _loop_lag_monitor_loop(
+    _counts: dict,
+    _last_report: float,
+    _heartbeat: dict,
+    _stall_sample: dict,
+    _INTERVAL_S: float,
+    _REPORT_INTERVAL_S: float,
+    _SAMPLE_MAX_AGE_S: float,
+) -> None:
+    """Loop de medición del lag (separado para poder apagar el sampler en finally)."""
     while True:
         _t0 = time.monotonic()
         _heartbeat["t"] = _t0
@@ -1241,18 +1327,28 @@ async def _loop_lag_monitor() -> None:
             name_counts = collections.Counter(t.get_name() for t in all_tasks)
             accumulating = [(n, c) for n, c in name_counts.most_common() if c > 1]
             sample_age = time.monotonic() - _stall_sample["t"]
+            sample_fresh = sample_age < _SAMPLE_MAX_AGE_S
             blocked_at = (
                 _stall_sample["stack"]
-                if _stall_sample["stack"] and sample_age < _SAMPLE_MAX_AGE_S
+                if _stall_sample["stack"] and sample_fresh
+                else None
+            )
+            # busy_thread: cuando el culpable es trabajo GIL-bound en un
+            # executor, blocked_at muestra al loop "esperando" — el thread
+            # ocupado es la atribución real en ese modo.
+            busy_thread = (
+                _stall_sample["busy"]
+                if _stall_sample["busy"] and sample_fresh
                 else None
             )
             logger.warning(
                 "[LOOP-LAG] lag=%.1fms active_tasks=%d blocked_at=%s "
-                "accumulating_tasks(count>1)=%s "
+                "busy_thread=%s accumulating_tasks(count>1)=%s "
                 "(censo de tasks vivas — NO es un ranking de culpables)",
                 lag_ms,
                 len(all_tasks),
                 blocked_at or "n/a",
+                busy_thread or "n/a",
                 accumulating or "none",
             )
 
