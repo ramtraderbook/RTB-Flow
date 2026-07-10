@@ -224,6 +224,7 @@ async def get_scheduler_stats(request: Request) -> dict:
             "last_cycle_ms": 0.0,
             "avg_cycle_ms": 0.0,
             "max_cycle_ms": 0.0,
+            "max_gil_hold_ms": 0.0,
             "trades_buffered": 0,
             "depth_pending": False,
             "running": False,

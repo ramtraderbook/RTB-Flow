@@ -16,6 +16,17 @@ logger = get_logger(__name__)
 SLOW_CYCLE_THRESHOLD_MS = 500.0
 SUMMARY_LOG_INTERVAL_S = 300.0
 
+# ── B3: presupuesto de GIL del worker thread ────────────────────────────
+# Máximo de cómputo continuo (ms) antes de ceder el GIL al event loop.
+GIL_YIELD_BUDGET_MS = 10.0
+# Duración del sleep de yield. DEBE ser > 0: time.sleep(0) NO garantiza
+# entregar el GIL al thread del loop en Windows (el worker lo re-adquiere
+# inmediatamente — GIL convoy); un sleep positivo sí lo libera de verdad.
+GIL_YIELD_SLEEP_S = 0.001
+# Cada cuántos trades del loop per-trade se chequea el budget (el chequeo es
+# un time.perf_counter(), barato, pero no gratis a 50k trades/ciclo).
+_GIL_YIELD_CHECK_EVERY_TRADES = 64
+
 # [SCHED-TIMING] — log per-phase breakdown every N cycles (~2 min at 2s interval)
 _SCHED_TIMING_LOG_INTERVAL_CYCLES = 60
 
@@ -80,6 +91,15 @@ class IndicatorScheduler:
         # Accumulator for averaging over the timing window
         self._phase_sum_ms: dict[str, float] = {k: 0.0 for k in self._phase_max_ms}
         self._timing_window_cycles: int = 0
+
+        # ── B3: estado del yield de GIL (telemetría/scheduling, nunca llega a
+        # un valor computado — exento de la regla wall-clock, misma categoría
+        # que los probes de timing de arriba) ────────────────────────────────
+        self._gil_yield_budget_ms: float = GIL_YIELD_BUDGET_MS
+        self._yield_marker: float = 0.0          # perf_counter del último yield
+        self._cycle_max_gil_hold_ms: float = 0.0  # máximo del ciclo en curso
+        self._last_max_gil_hold_ms: float = 0.0   # máximo del ÚLTIMO ciclo (stats)
+        self._window_max_gil_hold_ms: float = 0.0  # máximo de la ventana [SCHED-TIMING]
 
     def push_depth(self, depth_data: dict) -> None:
         """Almacena solo el snapshot más reciente de depth."""
@@ -261,11 +281,33 @@ class IndicatorScheduler:
             return future
         return future.result(timeout=timeout)
 
+    def _maybe_yield(self) -> None:
+        """Cede el GIL si el cómputo continuo superó el budget (B3).
+
+        Interleaving PURO: las mismas llamadas ocurren en el mismo orden —
+        solo se intercala un `time.sleep(>0)` para que el event loop (que lee
+        el WS de Binance) pueda tomar el GIL. `time.perf_counter()` acá es
+        telemetría/scheduling, nunca alcanza un valor computado ni publicado
+        (exento de la regla wall-clock, misma categoría que los probes
+        [SCHED-TIMING]).
+        """
+        now = time.perf_counter()
+        gap_ms = (now - self._yield_marker) * 1000.0
+        if gap_ms > self._cycle_max_gil_hold_ms:
+            self._cycle_max_gil_hold_ms = gap_ms
+        if gap_ms >= self._gil_yield_budget_ms:
+            time.sleep(GIL_YIELD_SLEEP_S)
+            self._yield_marker = time.perf_counter()
+
     def _compute_cycle_sync(self) -> dict[str, Any]:
         """Ejecuta el ciclo completo de cómputo desacoplado del event loop."""
         with self._compute_lock:
             started = time.perf_counter()
             computed_at_ms = int(time.time() * 1000)
+
+            # B3: reset de los marcadores de GIL-hold del ciclo.
+            self._yield_marker = started
+            self._cycle_max_gil_hold_ms = 0.0
 
             depth_data, trades, mark_price, bars = self._swap_buffers()
 
@@ -273,20 +315,27 @@ class IndicatorScheduler:
             _p0 = time.perf_counter()
 
             if trades and self._depth_module and hasattr(self._depth_module, "process_trade_sync"):
-                for trade in trades:
+                for _i, trade in enumerate(trades):
                     self._depth_module.process_trade_sync(trade)
+                    if _i % _GIL_YIELD_CHECK_EVERY_TRADES == 0:
+                        self._maybe_yield()
 
             if trades and self._orderflow_module and hasattr(self._orderflow_module, "process_trade_sync"):
-                for trade in trades:
+                for _i, trade in enumerate(trades):
                     self._orderflow_module.process_trade_sync(trade)
+                    if _i % _GIL_YIELD_CHECK_EVERY_TRADES == 0:
+                        self._maybe_yield()
 
             if trades and self._general_module and hasattr(self._general_module, "process_trade_sync"):
-                for trade in trades:
+                for _i, trade in enumerate(trades):
                     self._general_module.process_trade_sync(trade)
+                    if _i % _GIL_YIELD_CHECK_EVERY_TRADES == 0:
+                        self._maybe_yield()
 
             if mark_price and self._general_module and hasattr(self._general_module, "process_mark_price_sync"):
                 self._general_module.process_mark_price_sync(mark_price)
 
+            self._maybe_yield()
             _t_mod30 = (time.perf_counter() - _p0) * 1000.0
 
             # ── [SCHED-TIMING] Phase 2: Module 3.2 (Depth) ─────────────────
@@ -303,12 +352,14 @@ class IndicatorScheduler:
             if depth_data and self._depth_module and hasattr(self._depth_module, "process_depth_sync"):
                 self._depth_module.process_depth_sync(depth_data)
 
+            self._maybe_yield()
             _t_mod32 = (time.perf_counter() - _p1) * 1000.0
 
             # ── [SCHED-TIMING] Phase 3: Module 3.1 (OrderFlow bar closes) ──
             _p2 = time.perf_counter()
 
             for timeframe, bar_data in bars:
+                self._maybe_yield()
                 period_start = float(bar_data.get("period_start", 0) or 0)
                 if self._general_module and hasattr(self._general_module, "on_period_close_sync"):
                     self._general_module.on_period_close_sync(timeframe, bar_data, period_start)
@@ -327,6 +378,7 @@ class IndicatorScheduler:
             _t_mod31 = (time.perf_counter() - _p2) * 1000.0
 
             # ── [SCHED-TIMING] Phase 4: Signal evaluation ───────────────────
+            self._maybe_yield()
             _p3 = time.perf_counter()
 
             if self._signal_engine:
@@ -348,6 +400,9 @@ class IndicatorScheduler:
                 snapshot = self._indicator_registry.get_frontend_snapshot()
 
             _t_serialize = (time.perf_counter() - _p4) * 1000.0
+
+            # B3: contabilizar el tramo final del ciclo en el máximo de GIL-hold.
+            self._maybe_yield()
 
             cycle_ms = round((time.perf_counter() - started) * 1000.0, 3)
             trades_count = len(trades)
@@ -387,6 +442,12 @@ class IndicatorScheduler:
                         self._phase_max_ms[ph] = ms
                 self._timing_window_cycles += 1
 
+                # ── B3: publicar el máximo de GIL-hold del ciclo (se resetea
+                # por ciclo; la ventana [SCHED-TIMING] guarda su propio máx) ──
+                self._last_max_gil_hold_ms = self._cycle_max_gil_hold_ms
+                if self._cycle_max_gil_hold_ms > self._window_max_gil_hold_ms:
+                    self._window_max_gil_hold_ms = self._cycle_max_gil_hold_ms
+
                 if self._timing_window_cycles >= _SCHED_TIMING_LOG_INTERVAL_CYCLES:
                     n = self._timing_window_cycles
                     timing_payload = {
@@ -404,11 +465,13 @@ class IndicatorScheduler:
                         "signal_eval_max": round(self._phase_max_ms["signal_eval"], 2),
                         "serialize_max": round(self._phase_max_ms["serialize"], 2),
                         "total_max": round(self._max_cycle_ms, 2),
+                        "gil_hold_max": round(self._window_max_gil_hold_ms, 2),
                     }
                     # Reset window accumulators (keep lifetime maxes)
                     for ph in self._phase_sum_ms:
                         self._phase_sum_ms[ph] = 0.0
                     self._timing_window_cycles = 0
+                    self._window_max_gil_hold_ms = 0.0
 
                 elapsed_summary_s = completed_at_ts - self._summary_started_ts
                 if elapsed_summary_s >= SUMMARY_LOG_INTERVAL_S and self._summary_cycles:
@@ -452,14 +515,14 @@ class IndicatorScheduler:
                     "[SCHED-TIMING] cycle=%d n=%d | "
                     "3_0=%.1fms(max %.1f) 3_1=%.1fms(max %.1f) 3_2=%.1fms(max %.1f) "
                     "signal=%.1fms(max %.1f) serial=%.1fms(max %.1f) | "
-                    "total_avg=%.1fms total_max=%.1fms",
+                    "total_avg=%.1fms total_max=%.1fms gil_hold_max=%.1fms",
                     tp["cycle"], tp["n"],
                     tp["module_3_0_avg"], tp["module_3_0_max"],
                     tp["module_3_1_avg"], tp["module_3_1_max"],
                     tp["module_3_2_avg"], tp["module_3_2_max"],
                     tp["signal_eval_avg"], tp["signal_eval_max"],
                     tp["serialize_avg"], tp["serialize_max"],
-                    tp["total_avg"], tp["total_max"],
+                    tp["total_avg"], tp["total_max"], tp["gil_hold_max"],
                 )
 
             if summary_payload is not None:
@@ -561,6 +624,7 @@ class IndicatorScheduler:
             last_cycle_ms = round(self._last_cycle_ms, 3)
             avg_cycle_ms = round(self._total_cycle_ms / cycles_total, 3) if cycles_total else 0.0
             max_cycle_ms = round(self._max_cycle_ms, 3)
+            max_gil_hold_ms = round(self._last_max_gil_hold_ms, 3)
             last_cycle_completed_at_ms = self._last_cycle_completed_at_ms
             last_cycle_ts = self._last_cycle_ts
             started_ts = self._started_ts
@@ -572,6 +636,7 @@ class IndicatorScheduler:
             "last_cycle_ms": last_cycle_ms,
             "avg_cycle_ms": avg_cycle_ms,
             "max_cycle_ms": max_cycle_ms,
+            "max_gil_hold_ms": max_gil_hold_ms,
             "trades_buffered": trades_buffered,
             "depth_pending": depth_pending,
             "running": running,
