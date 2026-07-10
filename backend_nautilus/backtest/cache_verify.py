@@ -278,23 +278,34 @@ def _build_parity_engine(
         trader_id=TraderId(trader_id),
         logging=LoggingConfig(log_level="ERROR"),
     ))
-    engine.add_venue(
-        venue=Venue("BINANCE"),
-        oms_type=OmsType.NETTING,
-        account_type=AccountType.MARGIN,
-        base_currency=USDT,
-        starting_balances=[Money(initial_capital, USDT)],
-        default_leverage=Decimal(str(leverage)),
-    )
-    engine.add_instrument(instrument)
-    for actor in actors:
-        engine.add_actor(actor)
+    try:
+        engine.add_venue(
+            venue=Venue("BINANCE"),
+            oms_type=OmsType.NETTING,
+            account_type=AccountType.MARGIN,
+            base_currency=USDT,
+            starting_balances=[Money(initial_capital, USDT)],
+            default_leverage=Decimal(str(leverage)),
+        )
+        engine.add_instrument(instrument)
+        for actor in actors:
+            engine.add_actor(actor)
 
-    extra_actors = list(extra_actor_factory(registry, instrument_id)) if extra_actor_factory else []
-    for extra_actor in extra_actors:
-        engine.add_actor(extra_actor)
+        extra_actors = list(extra_actor_factory(registry, instrument_id)) if extra_actor_factory else []
+        for extra_actor in extra_actors:
+            engine.add_actor(extra_actor)
 
-    engine.add_strategy(strat)
+        engine.add_strategy(strat)
+    except Exception:
+        # JD-A-R2-003: a failure anywhere in venue/instrument/actor/strategy
+        # wiring used to leak the already-constructed ``BacktestEngine`` —
+        # callers only ``engine.dispose()`` in a ``finally`` around code that
+        # runs AFTER this function returns, so a raise from inside here never
+        # reached that cleanup. Dispose the partially-built engine before
+        # re-raising so construction failures don't leak Nautilus kernel
+        # resources.
+        engine.dispose()
+        raise
 
     return engine, registry, instrument, strat, instrument_id, extra_actors
 
@@ -366,7 +377,7 @@ def spot_check_day_against_fresh(
     import pandas as pd
 
     from backend_nautilus.backtest.cache import CacheKey, CacheStorage
-    from backend_nautilus.backtest.cache_build_core import replay_one_day
+    from backend_nautilus.backtest.cache_build_core import finalize_engine, replay_one_day
 
     storage = CacheStorage(Path(cache_dir))
     key = CacheKey(
@@ -528,10 +539,32 @@ def spot_check_day_against_fresh(
         _compare_snapshots_or_raise(fresh_snaps, cached_snaps, day=day, tolerance=tolerance)
         _log.info("spot_check OK for %s: %d snapshots bit-equal", day, len(cached_snaps))
     finally:
-        # JD-B-001: neither parity fresh-lane previously disposed its engine —
-        # repeated verification calls (e.g. a range driver looping over many
-        # days) leaked one BacktestEngine per call.
-        engine.dispose()
+        # JD-B-001 (dispose): neither parity fresh-lane previously disposed
+        # its engine — repeated verification calls (e.g. a range driver
+        # looping over many days) leaked one BacktestEngine per call.
+        #
+        # JD-A-R2-001 (end-before-dispose): mirrors the same fix applied to
+        # ``_run_fresh_replay_via_engine`` — calling ``dispose()`` while the
+        # Trader is still RUNNING logs an ``InvalidStateTrigger`` error and
+        # skips the normal stop sequence. Safe to apply here too WITHOUT
+        # perturbing the snapshot comparison: ``BarSnapshotActor.on_bar``
+        # (the only thing that populates ``snapper.snapshots``) only fires
+        # during ``engine.run()``, never from ``on_stop()``/``end()`` — and
+        # the strategy instance here is built with ``strategy_name=""``,
+        # which ``load_strategies`` resolves to a NO YAML FILE MATCH (an
+        # empty strategies dict, per its "exact filename match" contract) —
+        # i.e. a strategy that never opens a position, so its ``on_stop()``
+        # force_close_all is a guaranteed no-op. ``end()`` only affects
+        # engine/trader/strategy lifecycle state, never the already-captured
+        # ``fresh_snaps``/``cached_snaps`` lists compared above.
+        try:
+            finalize_engine(engine)
+        finally:
+            # dispose() must run even if finalize_engine (engine.end()) itself
+            # raises — otherwise an end() failure would ALSO leak the engine
+            # (finalize_engine's own contract propagates end() failures when
+            # no on_error sink is passed; see its docstring).
+            engine.dispose()
 
 
 # ---------------------------------------------------------------------------
@@ -716,7 +749,7 @@ def _run_fresh_replay_via_engine(
 
     import pandas as pd
 
-    from backend_nautilus.backtest.cache_build_core import replay_one_day
+    from backend_nautilus.backtest.cache_build_core import finalize_engine, replay_one_day
     from backend_nautilus.backtest.nautilus_cache_evaluator import _requested_dates
     from backend_nautilus.data.catalog_helpers import bars_from_df, trade_ticks_from_df
 
@@ -778,10 +811,35 @@ def _run_fresh_replay_via_engine(
 
         return strat
     finally:
-        # JD-B-001: dispose the engine so repeated verification calls (e.g. a
-        # range driver looping over many strategies/days) don't leak one
-        # BacktestEngine per call.
-        engine.dispose()
+        # JD-A-R2-001 fix (was JD-B-001, dispose-only): calling
+        # ``engine.dispose()`` while the Trader is still RUNNING (right after
+        # ``engine.run(streaming=True)``) logs an ``InvalidStateTrigger
+        # ('RUNNING -> DISPOSE')`` error and skips the Trader's normal stop
+        # sequence entirely — strategies/actors/component-clocks are never
+        # properly stopped, only partially torn down. Concretely, this fresh
+        # engine lane never called ``strategy.on_stop()`` (-> ``ExitManager``
+        # force_close_all), while the cache-eval lane's ``_finalize_strategy``
+        # (nautilus_cache_evaluator.py) DOES call ``on_stop()`` before reading
+        # the trade history. A position still OPEN at the end of the window
+        # was therefore booked into the cache lane's entry_times but silently
+        # OMITTED from this fresh lane's — a structural false-mismatch vector
+        # for ``compare_entry_times`` on any strategy that has a position open
+        # at window end. Calling ``finalize_engine`` (which wraps
+        # ``engine.end()``) BEFORE ``dispose()`` transitions the Trader out of
+        # RUNNING first, so: (a) dispose is clean (no InvalidStateTrigger),
+        # (b) strategies/actors/clocks are actually freed, and (c) on_stop()
+        # fires -> force_close_all runs here too, symmetrizing this lane with
+        # the cache lane so an open-at-end trade appears in BOTH entry_times
+        # sets. This is an intentional behavior change, not a no-op cleanup
+        # fix — it corrects a real fresh-vs-cache lane asymmetry.
+        try:
+            finalize_engine(engine)
+        finally:
+            # dispose() must run even if finalize_engine (engine.end()) itself
+            # raises — otherwise an end() failure would ALSO leak the engine
+            # (finalize_engine's own contract propagates end() failures when
+            # no on_error sink is passed; see its docstring).
+            engine.dispose()
 
 
 def compare_entry_times(
