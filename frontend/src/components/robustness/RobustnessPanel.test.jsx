@@ -866,6 +866,69 @@ describe('RobustnessPanel — cancel + history', () => {
     await user.click(t.getByText('Cargar'))
     expect(await t.findByText('ROBUST')).toBeInTheDocument()
   })
+
+  it('a slow historical load does NOT clobber a newly launched job (judgment-day R2 FIX B)', async () => {
+    const user = userEvent.setup()
+    let resolveHistoricalResult
+    const historicalResultPending = new Promise((resolve) => {
+      resolveHistoricalResult = resolve
+    })
+
+    global.fetch = vi.fn(async (url, init) => {
+      const path = typeof url === 'string' ? url : url.toString()
+      if (path.includes('/api/robustness/jobs')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => [
+            { job_id: 'rob_hist_done', status: 'done', created_at: '2026-07-08T10:00:00Z', source_dir: 'results/aaa' },
+          ],
+        }
+      }
+      if (path.includes('/api/robustness/result/rob_hist_done')) {
+        // Never resolves until the test manually releases it — simulates the
+        // historical /result fetch still in flight when the user launches a
+        // fresh job.
+        await historicalResultPending
+        return { ok: true, status: 200, json: async () => _resultPayload() }
+      }
+      if (path.includes('/api/robustness/run')) {
+        return { ok: true, status: 200, json: async () => ({ job_id: 'rob_new', status: 'running' }) }
+      }
+      if (path.includes('/api/robustness/status/rob_new')) {
+        return { ok: true, status: 200, json: async () => ({ job_id: 'rob_new', status: 'running' }) }
+      }
+      if (path.includes('/jobs')) {
+        return { ok: true, status: 200, json: async () => [] }
+      }
+      throw new Error(`No mock for ${path}`)
+    })
+
+    render(<RobustnessPanel />)
+    const t = familiaA()
+    expect(await t.findByText('results/aaa')).toBeInTheDocument()
+
+    // Kick off the historical load — its /result fetch hangs.
+    await user.click(t.getByText('Cargar'))
+
+    // Before it resolves, launch a fresh job.
+    await fillForm(user)
+    await user.click(t.getByText('Ejecutar'))
+    await waitFor(() => expect(t.getByText(/job_id: rob_new/)).toBeInTheDocument())
+    expect(t.getByText('EN CURSO')).toBeInTheDocument()
+
+    // Now release the stale historical /result fetch.
+    await act(async () => {
+      resolveHistoricalResult()
+      await historicalResultPending
+    })
+
+    // The new job's running state must be untouched — the historical result
+    // must NOT have landed on top of it.
+    expect(t.getByText(/job_id: rob_new/)).toBeInTheDocument()
+    expect(t.getByText('EN CURSO')).toBeInTheDocument()
+    expect(t.queryByText('ROBUST')).not.toBeInTheDocument()
+  })
 })
 
 describe('RobustnessPanel — fetchResult error normalization + polling guard', () => {

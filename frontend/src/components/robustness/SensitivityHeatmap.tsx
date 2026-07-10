@@ -180,7 +180,7 @@ export default function SensitivityHeatmap({ folds }: SensitivityHeatmapProps) {
 
   return (
     <div className="bg-panel" style={styles.card}>
-      <div style={styles.title}>Sensitivity Heatmap</div>
+      <div style={styles.title}>Mapa de sensibilidad</div>
       {rows.map((row) => (
         <div key={row.key} style={styles.row}>
           <span style={styles.paramLabel}>{row.key}</span>

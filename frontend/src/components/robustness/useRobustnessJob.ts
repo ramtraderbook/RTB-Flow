@@ -150,6 +150,15 @@ export function useRobustnessJob(config: UseRobustnessJobConfig): UseRobustnessJ
   // a DIFFERENT job_id is stale-by-definition and must be dropped — see the
   // "cross-job race" note in the module docstring above.
   const activeJobIdRef = useRef<string | null>(null)
+  // Monotonic token for `loadHistoricalResult` calls, scoped SEPARATELY from
+  // `activeJobIdRef` (which `launch()` resets to `null` on every call — reusing
+  // it here would make a historical load race aggressively against the next
+  // launch). Bumped by every `loadHistoricalResult` call AND by `launch()`, so
+  // whichever fired last "wins": two fast historical loads → the later one's
+  // resolution lands; a historical load followed by a launch → the launch
+  // invalidates the in-flight historical fetch so it can never clobber the
+  // new job's `result`.
+  const historicalLoadTokenRef = useRef(0)
 
   const stopPolling = useCallback(() => {
     if (pollTimer.current) {
@@ -351,6 +360,10 @@ export function useRobustnessJob(config: UseRobustnessJobConfig): UseRobustnessJ
       // the moment they resolve, however late that is. Re-pointed to the
       // real job_id once /run responds.
       activeJobIdRef.current = null
+      // Also invalidate any in-flight `loadHistoricalResult` call: a launch
+      // must always win over a late-resolving historical fetch, regardless
+      // of which one started first (see historicalLoadTokenRef docstring).
+      historicalLoadTokenRef.current += 1
       setBusy(true)
       const launchedAt = Date.now()
       try {
@@ -407,13 +420,27 @@ export function useRobustnessJob(config: UseRobustnessJobConfig): UseRobustnessJ
 
   const loadHistoricalResult = useCallback(
     async (jobId: string) => {
+      const token = ++historicalLoadTokenRef.current
       setError(null)
       setExpired(false)
       setReattachNotice(null)
       setResult(null)
-      await fetchResult(jobId)
+      try {
+        const r = await fetch(`${basePath}/result/${jobId}`)
+        if (token !== historicalLoadTokenRef.current) return
+        if (!r.ok) {
+          const detail = await r.json().catch(() => ({}))
+          throw new Error(normalizeErrorDetail(detail.detail, r.status))
+        }
+        const j = await r.json()
+        if (token !== historicalLoadTokenRef.current) return
+        setResult(j)
+      } catch (e: any) {
+        if (token !== historicalLoadTokenRef.current) return
+        setError(`Resultado: ${e.message}`)
+      }
     },
-    [fetchResult],
+    [basePath],
   )
 
   const isRunning = job?.status === 'running'
