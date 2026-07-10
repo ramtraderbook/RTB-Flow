@@ -84,7 +84,7 @@ describe('predictResultClass — backend precedence chain', () => {
     )
     expect(p.resultClass).toBe('SCREENING')
     expect(p.certain).toBe(true)
-    expect(p.reasons.some((r) => /rejected/i.test(r))).toBe(true)
+    expect(p.reasons.some((r) => /rechazado/i.test(r))).toBe(true)
   })
 
   it('compat_fixed_slippage without cache → COMPAT, certain', () => {
@@ -129,7 +129,7 @@ describe('predictResultClass — backend precedence chain', () => {
     const warn = predictResultClass(makeConfig({ plannerMode: 'warn' }))
     expect(warn.resultClass).toBe('VALIDATED')
     expect(warn.demotionRisks.length).toBe(base.demotionRisks.length + 1)
-    expect(warn.demotionRisks.some((r) => /Planner Mode "warn"/.test(r))).toBe(true)
+    expect(warn.demotionRisks.some((r) => /Modo del planner "warn"/.test(r))).toBe(true)
   })
 
   it("plannerMode 'compat' adds a planner demotionRisk", () => {
@@ -137,12 +137,12 @@ describe('predictResultClass — backend precedence chain', () => {
     const compat = predictResultClass(makeConfig({ plannerMode: 'compat' }))
     expect(compat.resultClass).toBe('VALIDATED')
     expect(compat.demotionRisks.length).toBe(base.demotionRisks.length + 1)
-    expect(compat.demotionRisks.some((r) => /Planner Mode "compat"/.test(r))).toBe(true)
+    expect(compat.demotionRisks.some((r) => /Modo del planner "compat"/.test(r))).toBe(true)
   })
 
   it("plannerMode 'strict' adds none of the planner risks", () => {
     const strict = predictResultClass(makeConfig({ plannerMode: 'strict' }))
-    expect(strict.demotionRisks.some((r) => /Planner Mode/.test(r))).toBe(false)
+    expect(strict.demotionRisks.some((r) => /Modo del planner/.test(r))).toBe(false)
     // Only the two unconditional risks (stale gates + SCREENING-tier actors).
     expect(strict.demotionRisks.length).toBe(2)
   })
@@ -160,12 +160,12 @@ describe('predictResultClass — backend precedence chain', () => {
     const p = predictResultClass(makeConfig({ coverageKnown: false }))
     expect(p.resultClass).toBe('VALIDATED')
     expect(p.certain).toBe(false)
-    expect(p.demotionRisks.some((r) => /coverage is unknown/i.test(r))).toBe(true)
+    expect(p.demotionRisks.some((r) => /cobertura de datos es desconocida/i.test(r))).toBe(true)
   })
 
   it('coverageKnown undefined (=true) does not add the coverage risk (46-test compat)', () => {
     const p = predictResultClass(makeConfig())
-    expect(p.demotionRisks.some((r) => /coverage is unknown/i.test(r))).toBe(false)
+    expect(p.demotionRisks.some((r) => /cobertura de datos es desconocida/i.test(r))).toBe(false)
   })
 
   // FIX-6: parity can drag even an EXPERIMENTAL native run down to BLOCKED, so the

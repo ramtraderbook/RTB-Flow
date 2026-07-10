@@ -38,7 +38,7 @@ const fullMontecarlo = {
 describe('MonteCarloFanChart', () => {
   it('renders with full montecarlo payload -> caption matches /null distribution/i', () => {
     render(<MonteCarloFanChart montecarlo={fullMontecarlo} />)
-    expect(screen.getByText(/null.distribution/i)).toBeInTheDocument()
+    expect(screen.getByText(/distribución nula/i)).toBeInTheDocument()
   })
 
   it('renders percentile_rank / p_value formatted values in the DOM', () => {
@@ -65,7 +65,7 @@ describe('MonteCarloFanChart', () => {
 
   it('G9 — discloses that the drawn Sharpe band is order-invariant and the real test statistic is MaxDD', () => {
     render(<MonteCarloFanChart montecarlo={fullMontecarlo} />)
-    expect(screen.getByText(/order-invariant/i)).toBeInTheDocument()
+    expect(screen.getByText(/invariante al orden/i)).toBeInTheDocument()
     expect(screen.getByText(/max drawdown/i)).toBeInTheDocument()
   })
 })

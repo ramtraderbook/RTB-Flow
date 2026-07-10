@@ -404,3 +404,150 @@ def test_job_error_status_on_nonzero_exit(client):
 
     result_resp = client.get(f"{_BASE}/result/{job_id}")
     assert result_resp.status_code == 404
+
+
+# ── ENTREGA 2: config fields (slippage_pct / fees_pct / fitness_metric /
+# min_trades) reach the argv with defaults and explicit values ───────────────
+
+
+def _capture_cmd(client, body):
+    captured: dict = {}
+
+    def fake_popen(cmd, **kwargs):
+        captured["cmd"] = cmd
+        proc = MagicMock()
+        proc.pid = 88001
+        return proc
+
+    with patch("subprocess.Popen", side_effect=fake_popen):
+        resp = client.post(f"{_BASE}/run", json=body)
+    assert resp.status_code == 200, resp.text
+    return captured["cmd"]
+
+
+def _arg_after(cmd, flag):
+    return cmd[cmd.index(flag) + 1]
+
+
+def test_slippage_and_fees_defaults_reach_argv(client):
+    """slippage_pct/fees_pct apply ALWAYS (not only under --optimize) with
+    their defaults when omitted."""
+    cmd = _capture_cmd(client, _valid_body())
+    assert _arg_after(cmd, "--slippage-pct") == "0.01"
+    assert _arg_after(cmd, "--fees-pct") == "0.055"
+
+
+def test_slippage_and_fees_explicit_reach_argv(client):
+    cmd = _capture_cmd(client, _valid_body(slippage_pct=0.02, fees_pct=0.07))
+    assert _arg_after(cmd, "--slippage-pct") == "0.02"
+    assert _arg_after(cmd, "--fees-pct") == "0.07"
+
+
+def test_fitness_metric_and_min_trades_reach_argv_when_optimizing(client):
+    cmd = _capture_cmd(
+        client, _valid_body(optimize=True, fitness_metric="calmar_ratio", min_trades=8)
+    )
+    assert _arg_after(cmd, "--fitness-metric") == "calmar_ratio"
+    assert _arg_after(cmd, "--min-trades") == "8"
+
+
+def test_fitness_metric_and_min_trades_omitted_when_not_optimizing(client):
+    """These two only make sense for the optimizer — omitted from the argv on
+    a fixed-param run (matches the CLI's --optimize-gated wiring)."""
+    cmd = _capture_cmd(client, _valid_body())
+    assert "--fitness-metric" not in cmd
+    assert "--min-trades" not in cmd
+
+
+def test_fitness_metric_default_reaches_argv_when_optimizing(client):
+    cmd = _capture_cmd(client, _valid_body(optimize=True))
+    assert _arg_after(cmd, "--fitness-metric") == "sharpe_ratio"
+    assert _arg_after(cmd, "--min-trades") == "5"
+
+
+def test_invalid_fitness_metric_returns_422(client):
+    """fitness_metric is a Literal — an unknown value is rejected (422) at the
+    boundary instead of reaching the subprocess and failing argparse."""
+    resp = client.post(f"{_BASE}/run", json=_valid_body(fitness_metric="bogus_metric"))
+    assert resp.status_code == 422
+
+
+def test_min_trades_below_1_returns_422(client):
+    resp = client.post(f"{_BASE}/run", json=_valid_body(min_trades=0))
+    assert resp.status_code == 422
+
+
+# ── ENTREGA 3: cancel + list jobs ────────────────────────────────────────────
+
+
+def test_cancel_running_job_marks_cancelled(client):
+    release = threading.Event()
+    mock_proc = MagicMock()
+    mock_proc.pid = 88101
+    mock_proc.wait = MagicMock(side_effect=lambda: (release.wait(timeout=10), 0)[1])
+    try:
+        with patch("subprocess.Popen", return_value=mock_proc):
+            run_resp = client.post(f"{_BASE}/run", json=_valid_body())
+            job_id = run_resp.json()["job_id"]
+
+        cancel_resp = client.post(f"{_BASE}/cancel/{job_id}")
+        assert cancel_resp.status_code == 200, cancel_resp.text
+        assert cancel_resp.json()["status"] == "cancelled"
+        assert mock_proc.terminate.called
+
+        status_resp = client.get(f"{_BASE}/status/{job_id}")
+        assert status_resp.json()["status"] == "cancelled"
+    finally:
+        release.set()
+
+
+def test_cancel_idempotent_and_frees_single_flight(client):
+    """Cancelling a running job is terminal, so a NEW run afterwards must not
+    be blocked by the single-flight 409 guard."""
+    release = threading.Event()
+    mock_proc = MagicMock()
+    mock_proc.pid = 88102
+    mock_proc.wait = MagicMock(side_effect=lambda: (release.wait(timeout=10), 0)[1])
+    try:
+        with patch("subprocess.Popen", return_value=mock_proc):
+            job_id = client.post(f"{_BASE}/run", json=_valid_body()).json()["job_id"]
+            client.post(f"{_BASE}/cancel/{job_id}")
+            # Idempotent second cancel.
+            again = client.post(f"{_BASE}/cancel/{job_id}")
+            assert again.status_code == 200
+            assert again.json()["status"] == "cancelled"
+            # Single-flight freed: a new run is accepted, not 409.
+            new_resp = client.post(f"{_BASE}/run", json=_valid_body())
+            assert new_resp.status_code == 200
+    finally:
+        release.set()
+
+
+def test_cancel_missing_job_returns_404(client):
+    resp = client.post(f"{_BASE}/cancel/nonexistent_job_xyz")
+    assert resp.status_code == 404
+
+
+def test_list_jobs_reflects_metadata_and_cancel(client):
+    release = threading.Event()
+    mock_proc = MagicMock()
+    mock_proc.pid = 88103
+    mock_proc.wait = MagicMock(side_effect=lambda: (release.wait(timeout=10), 0)[1])
+    try:
+        with patch("subprocess.Popen", return_value=mock_proc):
+            job_id = client.post(f"{_BASE}/run", json=_valid_body()).json()["job_id"]
+
+        jobs = client.get(f"{_BASE}/jobs").json()
+        assert len(jobs) == 1
+        assert jobs[0]["job_id"] == job_id
+        assert jobs[0]["status"] == "running"
+        assert jobs[0]["strategy"] == "momentum_long"
+        assert jobs[0]["from"] == "2026-02-13"
+        assert "created_at" in jobs[0]
+
+        client.post(f"{_BASE}/cancel/{job_id}")
+        jobs_after = client.get(f"{_BASE}/jobs").json()
+        assert jobs_after[0]["status"] == "cancelled"
+        assert jobs_after[0]["ended_at"] is not None
+    finally:
+        release.set()

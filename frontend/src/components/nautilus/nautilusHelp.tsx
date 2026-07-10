@@ -1,10 +1,10 @@
 /**
- * nautilusHelp — plain-language explanations for every control on the Nautilus
- * backtester form.
+ * nautilusHelp — explicaciones en lenguaje claro para cada control del
+ * formulario del backtester Nautilus.
  *
- * The rule for every entry: say WHAT it does, then say WHEN you would change
- * it. A definition without a decision rule is useless to the person holding
- * the mouse.
+ * Regla para cada entrada: primero QUÉ hace, después CUÁNDO lo cambiarías. Una
+ * definición sin una regla de decisión no le sirve a quien tiene el mouse en
+ * la mano.
  */
 
 import type { ReactNode } from 'react'
@@ -12,113 +12,113 @@ import type { CacheMode, ExecutionMode, PlannerMode } from './nautilusDoctrine'
 
 export interface OptionHelp {
   value: string
-  /** Short label for the <option> element. */
+  /** Etiqueta corta para el elemento <option>. */
   label: string
-  /** One-line summary shown next to the selected value. */
+  /** Resumen de una línea que se muestra junto al valor elegido. */
   summary: string
-  /** Full explanation shown in the tooltip / help drawer. */
+  /** Explicación completa que aparece en el tooltip / panel de ayuda. */
   detail: string
-  /** Concrete trigger for picking this value. */
+  /** Disparador concreto para elegir este valor. */
   pickWhen: string
   disabled?: boolean
   disabledReason?: string
 }
 
-// ── Execution Mode ────────────────────────────────────────────────────────────
+// ── Modo de ejecución ─────────────────────────────────────────────────────────
 
 export const EXECUTION_MODE_OPTIONS: Record<ExecutionMode, OptionHelp> = {
   nautilus_trade_fill: {
     value: 'nautilus_trade_fill',
-    label: 'Replay Nautilus — native fills',
-    summary: 'The faithful one. Fills come from the simulated exchange.',
+    label: 'Replay Nautilus — fills nativos',
+    summary: 'El fiel. Los fills salen del exchange simulado.',
     detail:
-      'Every aggTrade is replayed tick by tick. Indicators are built from those ticks, and orders are matched by the Nautilus SimulatedExchange exactly as they would be by the venue. Stop-loss and take-profit are submitted as real reduce-only bracket orders and fill intrabar, in true tick order. This is the only mode whose PnL is meant to resemble paper and real trading.',
-    pickWhen: 'Always, unless you have a specific reason not to. This is the default and the only path to a VALIDATED result.',
+      'Cada aggTrade se reproduce tick a tick. Los indicadores se construyen con esos ticks y las órdenes se ejecutan en el SimulatedExchange de Nautilus, igual que lo haría el exchange real. El stop-loss y el take-profit se mandan como órdenes bracket reduce-only y se llenan intrabar, en el orden real de los ticks. Es el único modo cuyo PnL se parece al de paper y real.',
+    pickWhen: 'Siempre, salvo que tengas una razón concreta para no hacerlo. Es el modo por defecto y el único camino a un resultado VALIDATED.',
   },
   compat_fixed_slippage: {
     value: 'compat_fixed_slippage',
     label: 'Replay compat — TradeSimulator',
-    summary: 'Baseline fills with a fixed slippage. Never certified.',
+    summary: 'Fills de baseline con slippage fijo. Nunca se certifica.',
     detail:
-      'Indicators are still built from real ticks, but fills are simulated by the legacy TradeSimulator, which applies the fixed Slippage % you set above instead of matching against the book. The engine always labels this COMPAT, no matter how good the numbers look.',
+      'Los indicadores se siguen construyendo con ticks reales, pero los fills los simula el viejo TradeSimulator, que aplica el Slippage % que pusiste arriba en vez de ejecutar contra el book. El motor siempre lo etiqueta COMPAT, por lindos que se vean los números.',
     pickWhen:
-      'You are reproducing a pre-Nautilus baseline, or you are diffing against a native run to find where the two fill engines disagree. Also required by the Cribado cache.',
+      'Cuando reproducís un baseline pre-Nautilus, o cuando comparás contra un run nativo para encontrar dónde difieren los dos motores de fills. También lo exige el cache de Cribado.',
   },
   nautilus_l2_fill: {
     value: 'nautilus_l2_fill',
-    label: 'L2 book-aware fills',
-    summary: 'Not implemented yet (Phase 5).',
+    label: 'Fills L2 (book-aware)',
+    summary: 'Todavía no está implementado (Fase 5).',
     detail:
-      'Would match orders against the reconstructed Level-2 order book, accounting for queue position and available depth at each price. The L2 recorder and reconstructor exist, but the fill model does not. Selecting this guarantees a BLOCKED result.',
-    pickWhen: 'Never, for now.',
+      'Ejecutaría las órdenes contra el order book de Nivel 2 reconstruido, teniendo en cuenta la posición en la cola y la profundidad disponible en cada precio. El grabador y el reconstructor L2 existen, pero el modelo de fills no. Elegirlo garantiza un resultado BLOCKED.',
+    pickWhen: 'Por ahora, nunca.',
     disabled: true,
-    disabledReason: 'Phase 5 — the fill model has not been built yet.',
+    disabledReason: 'Fase 5 — el modelo de fills todavía no está construido.',
   },
 }
 
-// ── Planner Mode ──────────────────────────────────────────────────────────────
+// ── Modo del planner ──────────────────────────────────────────────────────────
 
 export const PLANNER_MODE_INTRO: ReactNode = (
   <>
-    Before a backtest runs, the <strong>actor planner</strong> reads your strategy and maps every
-    indicator it references onto a Nautilus actor. Some indicators have no actor yet — the
-    liquidation feed, and the pulling / spoofing / layering detectors of Module 3.2. Planner Mode
-    decides what happens when your strategy asks for one of those.
+    Antes de correr un backtest, el <strong>planner de actores</strong> lee tu estrategia y mapea
+    cada indicador que usás a un actor de Nautilus. Algunos indicadores todavía no tienen actor: el
+    feed de liquidaciones y los detectores de pulling / spoofing / layering del Módulo 3.2. El modo
+    del planner decide qué pasa cuando tu estrategia pide uno de esos.
   </>
 )
 
 export const PLANNER_MODE_OPTIONS: Record<PlannerMode, OptionHelp> = {
   strict: {
     value: 'strict',
-    label: 'strict — refuse to run',
-    summary: 'Aborts if any indicator has no actor.',
+    label: 'strict — no corre si falta un actor',
+    summary: 'Aborta si algún indicador no tiene actor.',
     detail:
-      'The run does not start. You get a list of the unsupported indicators instead of a result. Nothing is silently approximated.',
+      'El run no arranca. En vez de un resultado obtenés la lista de los indicadores no soportados. Nada se aproxima en silencio.',
     pickWhen:
-      'You are validating a finalist before paper trading and you want proof that the strategy uses only indicators the engine can actually compute.',
+      'Cuando validás un finalista antes de paper y querés la prueba de que la estrategia usa solo indicadores que el motor puede calcular de verdad.',
   },
   warn: {
     value: 'warn',
-    label: 'warn — run, but do not certify',
-    summary: 'Runs anyway, and caps the result at EXPERIMENTAL.',
+    label: 'warn — corre, pero no certifica',
+    summary: 'Corre igual y limita el resultado a EXPERIMENTAL.',
     detail:
-      'The run proceeds with a reduced plan. Unsupported indicators produce no value, and the engine marks the run as WARNING, which demotes the result to EXPERIMENTAL even if every fidelity gate passes. Honest: you may look, you may not promote.',
-    pickWhen: 'Exploring. You want to see whether the rest of the thesis produces anything before you invest in porting an indicator.',
+      'El run avanza con un plan reducido. Los indicadores no soportados no producen valor y el motor marca el run como WARNING, lo que baja el resultado a EXPERIMENTAL aunque pasen todos los gates de fidelidad. Es honesto: podés mirar, no podés promover.',
+    pickWhen: 'Explorando. Querés ver si el resto de la tesis produce algo antes de invertir en portar un indicador.',
   },
   compat: {
     value: 'compat',
-    label: 'compat — load everything, warn quietly',
-    summary: 'Loads all actors; unsupported indicators become advisory notes.',
+    label: 'compat — carga todo, avisa bajito',
+    summary: 'Carga todos los actores; los no soportados quedan como notas.',
     detail:
-      'The full canonical actor plan is loaded and the unsupported indicators are downgraded to informational warnings. The dangerous part: a condition on an unsupported indicator reads as no-value, so the strategy can appear to "run fine" while one of its legs never evaluates.',
+      'Carga el plan canónico completo de actores y baja los indicadores no soportados a advertencias informativas. Lo peligroso: una condición sobre un indicador no soportado se lee como sin-valor, así que la estrategia puede parecer que "corre bien" mientras una de sus patas nunca se evalúa.',
     pickWhen:
-      'Rarely. Debugging the planner itself, or comparing plans. If you pick this to make a warning go away, you are lying to yourself.',
+      'Rara vez. Depurando el propio planner, o comparando planes. Si lo elegís para que una advertencia desaparezca, te estás mintiendo.',
   },
 }
 
-// ── Cache Mode ────────────────────────────────────────────────────────────────
+// ── Modo de cache ─────────────────────────────────────────────────────────────
 
 export const CACHE_MODE_OPTIONS: Record<CacheMode, OptionHelp> = {
   none: {
     value: 'none',
-    label: 'No cache — fresh replay',
-    summary: 'Replays every tick. Slow, honest, promotable.',
+    label: 'Sin cache — replay fresco',
+    summary: 'Reproduce cada tick. Lento, honesto, promovible.',
     detail:
-      'Reads the aggTrades files and replays each trade through the indicator actors. This is the only path that can produce a VALIDATED result, and the only one whose PnL means anything.',
-    pickWhen: 'Validating a finalist. Any time the number matters.',
+      'Lee los archivos de aggTrades y reproduce cada trade por los actores de indicadores. Es el único camino que puede dar un resultado VALIDATED, y el único cuyo PnL significa algo.',
+    pickWhen: 'Validando un finalista. Cada vez que el número importa.',
   },
   nautilus_native: {
     value: 'nautilus_native',
-    label: 'Cribado — cached snapshots (SCREENING only)',
-    summary: 'Fast filter. Answers "does it fire?" and nothing else.',
+    label: 'Cribado — snapshots cacheados (solo SCREENING)',
+    summary: 'Filtro rápido. Responde "¿genera señales?" y nada más.',
     detail:
-      'Evaluates the strategy against pre-computed 5-minute indicator snapshots instead of replaying ticks. Exits are decided at bar close, so PnL and win rate are approximate by design — this is a known, accepted gap, not a bug. Requires Execution Mode = Replay compat, and a cache already built for the date range.',
+      'Evalúa la estrategia contra snapshots de indicadores de 5 minutos precalculados, en vez de reproducir ticks. Los exits se deciden al cierre de vela, así que el PnL y el win rate son aproximados por diseño — es un gap conocido y aceptado, no un bug. Requiere Modo de ejecución = Replay compat y un cache ya construido para el rango de fechas.',
     pickWhen:
-      'You are screening dozens or hundreds of candidates and you only need to know which ones generate signals at all. Never rank by the PnL it reports.',
+      'Cuando estás cribando decenas o cientos de candidatos y solo necesitás saber cuáles generan señales. Nunca rankees por el PnL que reporta.',
   },
 }
 
-// ── Numeric and boolean fields ────────────────────────────────────────────────
+// ── Campos numéricos y booleanos ──────────────────────────────────────────────
 
 export interface FieldHelp {
   title: string
@@ -130,109 +130,109 @@ export const FIELD_HELP: Record<string, FieldHelp> = {
   capital: {
     title: 'Capital (USDT)',
     detail:
-      'The starting equity of the simulated account. Position sizes in your strategy are percentages of this number, so it changes both the absolute PnL and, through sizing, which trades are even affordable.',
-    pickWhen: 'Set it to the account size you actually intend to trade. A backtest on 100.000 USDT tells you nothing about a 500 USDT account.',
+      'El equity inicial de la cuenta simulada. Los tamaños de posición de tu estrategia son porcentajes de este número, así que cambia tanto el PnL absoluto como, vía sizing, qué trades te alcanza a abrir.',
+    pickWhen: 'Ponelo en el tamaño de cuenta que realmente vas a operar. Un backtest sobre 100.000 USDT no te dice nada sobre una cuenta de 500 USDT.',
   },
   leverage: {
-    title: 'Leverage',
+    title: 'Apalancamiento',
     detail:
-      'Multiplies buying power and, symmetrically, the speed at which a drawdown becomes a liquidation. The engine models liquidation and will mark the run as liquidated if the account is wiped.',
-    pickWhen: 'Match the leverage you would set on the venue. Raising it to make a backtest look better is how accounts die.',
+      'Multiplica el poder de compra y, en la misma medida, la velocidad con la que un drawdown se vuelve una liquidación. El motor modela la liquidación y marca el run como liquidado si la cuenta se barre.',
+    pickWhen: 'Igualalo al apalancamiento que pondrías en el exchange. Subirlo para que el backtest se vea mejor es como mueren las cuentas.',
   },
   slippagePct: {
     title: 'Slippage %',
     detail:
-      'A fixed penalty applied to the fill price of every order, in percent. It only exists in the compat fill model — under native fills the engine matches against real ticks and ignores this field entirely.',
-    pickWhen: 'Only when Execution Mode is Replay compat. Otherwise it does nothing, and the form will tell you so.',
+      'Una penalización fija sobre el precio de fill de cada orden, en porcentaje. Solo existe en el modelo de fills compat — con fills nativos el motor ejecuta contra ticks reales e ignora este campo por completo.',
+    pickWhen: 'Solo cuando el Modo de ejecución es Replay compat. Si no, no hace nada, y el formulario te lo va a avisar.',
   },
   feesPct: {
-    title: 'Taker fee %',
+    title: 'Comisión taker %',
     detail:
-      'The fee charged when your order crosses the spread and takes liquidity. Market entries, stop-loss market exits, and every exit under the legacy bar-close model are takers.',
-    pickWhen: 'Set it to your actual Binance futures fee tier. The default 0,055% is the standard taker rate.',
+      'La comisión que se cobra cuando tu orden cruza el spread y toma liquidez. Las entradas a mercado, los stop-loss a mercado y todos los exits bajo el modelo de cierre de vela son takers.',
+    pickWhen: 'Ponela en tu tier de comisión real de Binance futures. El default 0,055% es la tasa taker estándar.',
   },
   makerFeesPct: {
-    title: 'Maker fee %',
+    title: 'Comisión maker %',
     detail:
-      'The fee charged when your order rests on the book and provides liquidity. Under native bracket exits, a take-profit is submitted as a resting LIMIT order, so it fills as a maker and is charged this cheaper rate. Nautilus charges the true liquidity side per fill.',
+      'La comisión que se cobra cuando tu orden descansa en el book y provee liquidez. Con exits bracket nativos, un take-profit se manda como una orden LIMIT que descansa, así que se llena como maker y se cobra a esta tasa más barata. Nautilus cobra el lado de liquidez real por cada fill.',
     pickWhen:
-      'Set it to your fee tier whenever you run native bracket exits. Leaving it at the taker rate quietly understates the PnL of every take-profit.',
+      'Ponela en tu tier de comisión siempre que corras exits bracket nativos. Dejarla en la tasa taker subestima en silencio el PnL de cada take-profit.',
   },
   maxTicks: {
-    title: 'Max Ticks',
+    title: 'Máximo de ticks',
     detail:
-      'Stops the replay after N trade ticks per day. It exists so a developer can smoke-test that the pipeline runs end to end in seconds instead of hours.',
+      'Corta el replay después de N ticks de trade por día. Existe para que un desarrollador pueda hacer un smoke-test de que el pipeline corre de punta a punta en segundos en vez de horas.',
     pickWhen:
-      'Only for smoke tests. Any value above zero truncates the market and permanently caps the result at EXPERIMENTAL. Leave it empty for every run whose numbers you intend to read.',
+      'Solo para smoke-tests. Cualquier valor por encima de cero trunca el mercado y limita el resultado a EXPERIMENTAL de forma permanente. Dejalo vacío en cada run cuyos números vayas a leer.',
   },
   latencyMs: {
-    title: 'Latency (ms)',
+    title: 'Latencia (ms)',
     detail:
-      'Models the round trip between your machine and the venue. At the default of zero, your orders reach the exchange the instant the signal fires — an advantage no real account has ever had. Raising it delays every submission and cancellation against the tick stream.',
+      'Modela el viaje de ida y vuelta entre tu máquina y el exchange. En el default de cero, tus órdenes llegan al exchange en el instante en que dispara la señal — una ventaja que ninguna cuenta real tuvo jamás. Subirla demora cada envío y cada cancelación contra el stream de ticks.',
     pickWhen:
-      'After a finalist comes back VALIDATED. Re-run it at 30–80 ms. An edge that evaporates at 50 ms was never an edge; it was a measurement of your zero-latency assumption.',
+      'Después de que un finalista vuelva VALIDATED. Volvé a correrlo con 30–80 ms. Un edge que se evapora a 50 ms nunca fue un edge; era una medición de tu supuesto de latencia cero.',
   },
   insertLatencyMs: {
-    title: 'Extra submit latency (ms)',
-    detail: 'Added on top of the base latency, for order submissions only. Models a venue that accepts orders more slowly than it cancels them.',
-    pickWhen: 'Fine-tuning a latency stress test. Leave at zero unless you are modelling a specific venue asymmetry.',
+    title: 'Latencia extra de envío (ms)',
+    detail: 'Se suma a la latencia base, solo para los envíos de órdenes. Modela un exchange que acepta órdenes más lento de lo que cancela.',
+    pickWhen: 'Afinando un test de stress de latencia. Dejala en cero salvo que estés modelando una asimetría concreta del exchange.',
   },
   cancelLatencyMs: {
-    title: 'Extra cancel latency (ms)',
-    detail: 'Added on top of the base latency, for order cancellations only. A slow cancel is how a bracket order fills on the wrong side.',
-    pickWhen: 'Fine-tuning a latency stress test. Leave at zero unless you are modelling a specific venue asymmetry.',
+    title: 'Latencia extra de cancelación (ms)',
+    detail: 'Se suma a la latencia base, solo para las cancelaciones de órdenes. Una cancelación lenta es como una orden bracket se llena del lado equivocado.',
+    pickWhen: 'Afinando un test de stress de latencia. Dejala en cero salvo que estés modelando una asimetría concreta del exchange.',
   },
   imbalanceWarmupDays: {
-    title: 'Imbalance warmup (days)',
+    title: 'Warmup de imbalance (días)',
     detail:
-      'Replays this many days of aggTrades before the start date, purely to seed the imbalance calculator so it is not cold on day one. It does not extend the backtest window; no trades are taken during warmup.',
+      'Reproduce esta cantidad de días de aggTrades antes de la fecha de inicio, solo para sembrar el calculador de imbalance y que no arranque en frío el día uno. No extiende la ventana del backtest; no se toma ningún trade durante el warmup.',
     pickWhen:
-      'When your strategy leans on imbalance and your window starts abruptly. If you are screening against a cache, this must match the value the cache was built with, or the numbers will not line up.',
+      'Cuando tu estrategia se apoya en el imbalance y tu ventana arranca de golpe. Si estás cribando contra un cache, este valor tiene que coincidir con el que se usó para construir el cache, o los números no van a cuadrar.',
   },
   legacyBarExits: {
-    title: 'Legacy bar exits',
+    title: 'Exits legacy por vela',
     detail:
-      'Reverts stop-loss and take-profit to the old heuristic: instead of filling intrabar in true tick order, exits resolve at the close of each 5-minute bar by walking low, then high, then close. This was the behaviour before ADR-0009.',
+      'Vuelve el stop-loss y el take-profit a la heurística vieja: en vez de llenarse intrabar en el orden real de los ticks, los exits se resuelven al cierre de cada vela de 5 minutos recorriendo mínimo, luego máximo, luego cierre. Era el comportamiento previo a ADR-0009.',
     pickWhen:
-      'Only to reproduce a backtest recorded before the native-bracket flip, or to isolate whether an exit discrepancy comes from the exit model. Live trading still runs the legacy model, so this is also how you approximate today\'s live exit behaviour.',
+      'Solo para reproducir un backtest grabado antes del cambio a bracket nativo, o para aislar si una discrepancia de exit viene del modelo de exit. El trading en vivo todavía usa el modelo legacy, así que también es como aproximás el comportamiento de exit en vivo de hoy.',
   },
   parityReport: {
-    title: 'Parity report',
+    title: 'Reporte de paridad',
     detail:
-      'Runs the native fills alongside the compat model and adds a divergence diagnostic to the metrics. If the two disagree beyond tolerance, the engine downgrades the result to BLOCKED rather than let you trust a number it cannot reconcile.',
-    pickWhen: 'When you suspect the fill engines disagree, or as a paranoid final check on a strategy about to go to paper.',
+      'Corre los fills nativos junto al modelo compat y agrega un diagnóstico de divergencia a las métricas. Si los dos difieren más allá de la tolerancia, el motor baja el resultado a BLOCKED en vez de dejarte confiar en un número que no puede reconciliar.',
+    pickWhen: 'Cuando sospechás que los motores de fills difieren, o como chequeo final paranoico de una estrategia a punto de ir a paper.',
   },
   cacheDir: {
-    title: 'Cache directory',
-    detail: 'Where the Cribado snapshots live on disk. Build it with scripts/build_cache_nautilus.py.',
-    pickWhen: 'Leave the default unless you keep several caches side by side.',
+    title: 'Directorio del cache',
+    detail: 'Dónde viven los snapshots de Cribado en disco. Se construye con scripts/build_cache_nautilus.py.',
+    pickWhen: 'Dejá el default salvo que mantengas varios caches en paralelo.',
   },
 }
 
-// ── The ladder, explained once, at the top of the form ────────────────────────
+// ── El ladder, explicado una vez, arriba del formulario ───────────────────────
 
 export const LADDER_INTRO: ReactNode = (
   <>
     <p style={{ margin: '0 0 6px' }}>
-      A strategy earns the right to trade real money by climbing four rungs, and each rung answers a
-      different question.
+      Una estrategia se gana el derecho a operar dinero real subiendo cuatro escalones, y cada
+      escalón responde una pregunta distinta.
     </p>
     <ol style={{ margin: 0, paddingLeft: 16, lineHeight: 1.6 }}>
       <li>
-        <strong>Cribado</strong> — does it generate signals at all? Fast, and its PnL is meaningless.
+        <strong>Cribado</strong> — ¿genera señales? Rápido, y su PnL no significa nada.
       </li>
       <li>
-        <strong>Validación</strong> — what would it actually have earned? Slow, tick by tick, honest.
+        <strong>Validación</strong> — ¿cuánto habría ganado de verdad? Lento, tick a tick, honesto.
       </li>
       <li>
-        <strong>Paper</strong> — does it survive a live feed?
+        <strong>Paper</strong> — ¿sobrevive a un feed en vivo?
       </li>
       <li>
-        <strong>Real</strong> — does it survive your own money?
+        <strong>Real</strong> — ¿sobrevive a tu propio dinero?
       </li>
     </ol>
     <p style={{ margin: '6px 0 0' }}>
-      This page covers the first two. The badge on every result tells you which rung it belongs to.
+      Esta página cubre los primeros dos. El badge de cada resultado te dice a qué escalón pertenece.
     </p>
   </>
 )

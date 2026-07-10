@@ -66,44 +66,44 @@ export interface ResultClassMeta {
 export const RESULT_CLASS_META: Record<ResultClass, ResultClassMeta> = {
   VALIDATED: {
     severity: 'ok',
-    headline: 'Trustworthy for promotion',
+    headline: 'Confiable para promover',
     meaning:
-      'Fresh tick-by-tick replay with native SimulatedExchange fills, all fidelity gates passed, full data coverage and a fully supported indicator plan.',
-    allowed: 'Rank strategies, compare PnL, promote a finalist to paper trading.',
-    forbidden: 'Nothing — this is the highest trust level the backtester can emit.',
+      'Replay fresco tick a tick con fills nativos del SimulatedExchange, todos los gates de fidelidad pasados, cobertura de datos completa y un plan de indicadores totalmente soportado.',
+    allowed: 'Rankear estrategias, comparar PnL, promover un finalista a paper trading.',
+    forbidden: 'Nada — es el nivel de confianza más alto que el backtester puede emitir.',
   },
   SCREENING: {
     severity: 'warn',
-    headline: 'Signals only — PnL is NOT real',
+    headline: 'Solo señales — el PnL NO es real',
     meaning:
-      'Evaluated from cached 5-minute indicator snapshots (Cribado). Exits resolve at bar close, not tick by tick, so PnL and win rate are approximate BY DESIGN.',
-    allowed: 'Answer one question: "does this strategy generate signals at all?"',
+      'Evaluado desde snapshots de indicadores de 5 minutos cacheados (Cribado). Los exits se resuelven al cierre de vela, no tick a tick, así que el PnL y el win rate son aproximados POR DISEÑO.',
+    allowed: 'Responder una sola pregunta: "¿esta estrategia genera señales?"',
     forbidden:
-      'Never rank, never compare PnL/WR, never promote. A profitable Cribado run means nothing until a fresh replay confirms it.',
+      'Nunca rankear, nunca comparar PnL/WR, nunca promover. Un run de Cribado rentable no significa nada hasta que un replay fresco lo confirme.',
   },
   COMPAT: {
     severity: 'warn',
-    headline: 'Baseline fills — debug only',
+    headline: 'Fills de baseline — solo debug',
     meaning:
-      'Ticks feed the indicators, but fills come from the legacy TradeSimulator with fixed slippage instead of the Nautilus SimulatedExchange.',
-    allowed: 'Reproduce a legacy baseline, or diff against a native run to hunt a fill discrepancy.',
-    forbidden: 'Do not treat this PnL as what paper or real trading would produce.',
+      'Los ticks alimentan los indicadores, pero los fills salen del viejo TradeSimulator con slippage fijo en vez del SimulatedExchange de Nautilus.',
+    allowed: 'Reproducir un baseline legacy, o comparar contra un run nativo para cazar una discrepancia de fills.',
+    forbidden: 'No tomes este PnL como lo que produciría el trading en paper o real.',
   },
   EXPERIMENTAL: {
     severity: 'danger',
-    headline: 'Something degraded the run',
+    headline: 'Algo degradó el run',
     meaning:
-      'The engine refuses to certify this result. Causes include a truncated replay (Max Ticks), missing data days, unsupported indicators in the plan, stale fidelity gates, or a plan built only from SCREENING-tier actors.',
-    allowed: 'Inspect and debug.',
-    forbidden: 'Do not promote. Do not claim edge. Fix the cause and re-run.',
+      'El motor se niega a certificar este resultado. Las causas incluyen un replay truncado (Máximo de ticks), días de datos faltantes, indicadores no soportados en el plan, gates de fidelidad vencidos, o un plan construido solo con actores de tier SCREENING.',
+    allowed: 'Inspeccionar y depurar.',
+    forbidden: 'No promover. No afirmar que hay edge. Arreglá la causa y volvé a correr.',
   },
   BLOCKED: {
     severity: 'danger',
-    headline: 'The run cannot produce a usable result',
+    headline: 'El run no puede producir un resultado usable',
     meaning:
-      'Either the execution mode is not implemented, or a fidelity gate / parity check failed outright.',
-    allowed: 'Read the failed gates and fix the configuration.',
-    forbidden: 'Everything else.',
+      'O el modo de ejecución no está implementado, o un gate de fidelidad / chequeo de paridad falló de plano.',
+    allowed: 'Leer los gates que fallaron y arreglar la configuración.',
+    forbidden: 'Todo lo demás.',
   },
 }
 
@@ -139,21 +139,21 @@ export function predictResultClass(cfg: DoctrineConfig): Prediction {
     return {
       resultClass: 'BLOCKED',
       certain: true,
-      reasons: ['L2 book-aware fills are not implemented (Phase 5). This run cannot classify.'],
+      reasons: ['Los fills L2 book-aware no están implementados (Fase 5). Este run no puede clasificarse.'],
       demotionRisks: [],
     }
   }
 
   if (cfg.cacheMode === 'nautilus_native') {
-    reasons.push('Cribado cache is on, so the engine always labels the result SCREENING.')
+    reasons.push('El cache de Cribado está activado, así que el motor siempre etiqueta el resultado como SCREENING.')
     if (cfg.executionMode !== 'compat_fixed_slippage') {
-      reasons.push('Cribado requires Execution Mode = Replay compat; the run would be rejected.')
+      reasons.push('El Cribado requiere Modo de ejecución = Replay compat; el run sería rechazado.')
     }
     return { resultClass: 'SCREENING', certain: true, reasons, demotionRisks: [] }
   }
 
   if (cfg.executionMode === 'compat_fixed_slippage') {
-    reasons.push('TradeSimulator fills are never certified, so the result is always COMPAT.')
+    reasons.push('Los fills del TradeSimulator nunca se certifican, así que el resultado siempre es COMPAT.')
     return { resultClass: 'COMPAT', certain: true, reasons, demotionRisks: [] }
   }
 
@@ -161,12 +161,12 @@ export function predictResultClass(cfg: DoctrineConfig): Prediction {
   const demoted: string[] = []
 
   if (cfg.maxTicks != null && cfg.maxTicks > 0) {
-    demoted.push(`Max Ticks = ${cfg.maxTicks} truncates the replay, which forces EXPERIMENTAL.`)
+    demoted.push(`El Máximo de ticks = ${cfg.maxTicks} trunca el replay, lo que fuerza EXPERIMENTAL.`)
   }
   if (cfg.daysMissing && cfg.daysMissing.length > 0) {
     const n = cfg.daysMissing.length
     demoted.push(
-      `${n} day${n === 1 ? '' : 's'} in this range ${n === 1 ? 'has' : 'have'} no aggTrades on disk, which forces EXPERIMENTAL.`,
+      `${n} día${n === 1 ? '' : 's'} de este rango no ${n === 1 ? 'tiene' : 'tienen'} aggTrades en disco, lo que fuerza EXPERIMENTAL.`,
     )
   }
 
@@ -176,7 +176,7 @@ export function predictResultClass(cfg: DoctrineConfig): Prediction {
     const experimentalRisks: string[] = []
     if (cfg.parityReport) {
       experimentalRisks.push(
-        'Parity report is on: if native and compat fills diverge, the result is downgraded to BLOCKED.',
+        'El reporte de paridad está activado: si los fills nativos y compat divergen, el resultado baja a BLOCKED.',
       )
     }
     return {
@@ -187,39 +187,39 @@ export function predictResultClass(cfg: DoctrineConfig): Prediction {
     }
   }
 
-  reasons.push('Fresh tick replay with native fills — the only configuration that can reach VALIDATED.')
+  reasons.push('Replay fresco tick a tick con fills nativos — la única configuración que puede llegar a VALIDATED.')
 
   // FIX-1c: coverage could not be verified — missing days cannot be ruled out.
   if (cfg.coverageKnown === false) {
     demotionRisks.push(
-      'Data coverage is unknown (the day list could not be loaded), so missing days cannot be ruled out.',
+      'La cobertura de datos es desconocida (no se pudo cargar la lista de días), así que no se pueden descartar días faltantes.',
     )
   }
 
   if (cfg.plannerMode === 'warn') {
     demotionRisks.push(
-      'If the strategy uses an indicator that has no Nautilus actor, Planner Mode "warn" lets the run proceed but demotes the result to EXPERIMENTAL.',
+      'Si la estrategia usa un indicador que no tiene actor de Nautilus, el Modo del planner "warn" deja correr el run pero baja el resultado a EXPERIMENTAL.',
     )
   }
   if (cfg.plannerMode === 'compat') {
     demotionRisks.push(
-      'Planner Mode "compat" silences unsupported-indicator errors. Those conditions read as no-value while the run still looks clean.',
+      'El Modo del planner "compat" silencia los errores de indicadores no soportados. Esas condiciones se leen como sin-valor mientras el run igual parece limpio.',
     )
   }
   demotionRisks.push(
-    'The result is demoted to EXPERIMENTAL if the fidelity gates are stale or were never run.',
+    'El resultado baja a EXPERIMENTAL si los gates de fidelidad están vencidos o nunca se corrieron.',
   )
   demotionRisks.push(
-    'The result is demoted to EXPERIMENTAL if the actor plan contains SCREENING-tier depth actors, which are not promotable.',
+    'El resultado baja a EXPERIMENTAL si el plan de actores contiene actores de profundidad de tier SCREENING, que no son promovibles.',
   )
   if (cfg.legacyBarExits) {
     reasons.push(
-      'Legacy bar exits are on: SL/TP resolve at 5-minute bar close instead of intrabar tick order.',
+      'Los exits legacy por vela están activados: el SL/TP se resuelve al cierre de vela de 5 minutos en vez del orden intrabar de los ticks.',
     )
   }
   if (cfg.parityReport) {
     demotionRisks.push(
-      'Parity report is on: if native and compat fills diverge, the result is downgraded to BLOCKED.',
+      'El reporte de paridad está activado: si los fills nativos y compat divergen, el resultado baja a BLOCKED.',
     )
   }
 
@@ -243,7 +243,7 @@ export function slippageRelevance(cfg: Pick<DoctrineConfig, 'executionMode'>): F
   if (cfg.executionMode === 'compat_fixed_slippage') return { active: true }
   return {
     active: false,
-    reason: 'Native fills match against real ticks, so this value is ignored.',
+    reason: 'Los fills nativos ejecutan contra ticks reales, así que este valor se ignora.',
   }
 }
 
@@ -254,7 +254,7 @@ export function makerFeeRelevance(
   if (cfg.executionMode === 'nautilus_trade_fill' && !cfg.legacyBarExits) return { active: true }
   return {
     active: false,
-    reason: 'Only native bracket exits can fill a take-profit as maker. Every other exit is a taker market order.',
+    reason: 'Solo los exits bracket nativos pueden llenar un take-profit como maker. Cualquier otro exit es una orden market taker.',
   }
 }
 
@@ -263,7 +263,7 @@ export function latencyRelevance(cfg: Pick<DoctrineConfig, 'cacheMode'>): FieldR
   if (cfg.cacheMode === 'none') return { active: true }
   return {
     active: false,
-    reason: 'The Cribado cache replays no venue, so latency cannot be modelled.',
+    reason: 'El cache de Cribado no reproduce ningún venue, así que la latencia no se puede modelar.',
   }
 }
 
@@ -287,7 +287,7 @@ export function configProblems(cfg: DoctrineConfig): ConfigProblem[] {
     problems.push({
       field: 'executionMode',
       severity: 'error',
-      message: 'L2 book-aware fills are not implemented yet (Phase 5). Pick another execution mode.',
+      message: 'Los fills L2 book-aware todavía no están implementados (Fase 5). Elegí otro modo de ejecución.',
     })
   }
 
@@ -296,7 +296,7 @@ export function configProblems(cfg: DoctrineConfig): ConfigProblem[] {
       field: 'cacheMode',
       severity: 'error',
       message:
-        'The Cribado cache only works with Execution Mode = Replay compat. Use the "Cribado" preset to set both at once.',
+        'El cache de Cribado solo funciona con Modo de ejecución = Replay compat. Usá el preset "Cribado" para setear ambos de una.',
     })
   }
 
@@ -305,7 +305,7 @@ export function configProblems(cfg: DoctrineConfig): ConfigProblem[] {
       field: 'maxTicks',
       severity: 'warning',
       message:
-        'Max Ticks truncates the replay. In a fresh native replay, any value here caps the result at EXPERIMENTAL.',
+        'El Máximo de ticks trunca el replay. En un replay nativo fresco, cualquier valor acá limita el resultado a EXPERIMENTAL.',
     })
   }
 
@@ -314,7 +314,7 @@ export function configProblems(cfg: DoctrineConfig): ConfigProblem[] {
       field: 'plannerMode',
       severity: 'warning',
       message:
-        'Planner Mode "compat" downgrades unsupported indicators to advisory warnings. Conditions on those indicators silently read as no-value.',
+        'El Modo del planner "compat" baja los indicadores no soportados a advertencias informativas. Las condiciones sobre esos indicadores se leen en silencio como sin-valor.',
     })
   }
 
@@ -322,7 +322,7 @@ export function configProblems(cfg: DoctrineConfig): ConfigProblem[] {
     problems.push({
       field: 'latencyMs',
       severity: 'warning',
-      message: 'Latency is ignored on the Cribado path — there is no venue to delay.',
+      message: 'La latencia se ignora en el camino de Cribado — no hay venue para demorar.',
     })
   }
 
@@ -331,7 +331,7 @@ export function configProblems(cfg: DoctrineConfig): ConfigProblem[] {
       field: 'legacyBarExits',
       severity: 'warning',
       message:
-        'Legacy bar exits revert SL/TP to the pre-ADR-0009 bar-close heuristic. Use only to reproduce an old baseline.',
+        'Los exits legacy por vela vuelven el SL/TP a la heurística de cierre de vela previa a ADR-0009. Usalo solo para reproducir un baseline viejo.',
     })
   }
 
@@ -370,8 +370,8 @@ export const PRESETS: Preset[] = [
   {
     id: 'screening',
     name: 'Cribado',
-    tagline: 'Fast filter — does it even fire?',
-    when: 'You have many candidate strategies and you want to discard the ones that never generate a signal. Minutes, not hours.',
+    tagline: 'Filtro rápido — ¿siquiera dispara?',
+    when: 'Tenés muchas estrategias candidatas y querés descartar las que nunca generan una señal. Minutos, no horas.',
     yields: 'SCREENING',
     config: {
       executionMode: 'compat_fixed_slippage',
@@ -389,8 +389,8 @@ export const PRESETS: Preset[] = [
   {
     id: 'validation',
     name: 'Validación',
-    tagline: 'The honest run, before paper',
-    when: 'You have a finalist and you need the PnL you would actually have made. This is the only configuration that can return VALIDATED.',
+    tagline: 'El run honesto, antes de paper',
+    when: 'Tenés un finalista y necesitás el PnL que realmente habrías hecho. Es la única configuración que puede devolver VALIDATED.',
     yields: 'VALIDATED',
     config: {
       executionMode: 'nautilus_trade_fill',
@@ -407,9 +407,9 @@ export const PRESETS: Preset[] = [
   },
   {
     id: 'stress',
-    name: 'Latency stress',
-    tagline: 'How optimistic was that edge?',
-    when: 'Your finalist came back VALIDATED at zero latency. Re-run it with a realistic 50 ms round-trip and see how much of the edge survives.',
+    name: 'Stress de latencia',
+    tagline: '¿Qué tan optimista era ese edge?',
+    when: 'Tu finalista volvió VALIDATED a latencia cero. Volvé a correrlo con un ida y vuelta realista de 50 ms y mirá cuánto del edge sobrevive.',
     yields: 'VALIDATED',
     config: {
       executionMode: 'nautilus_trade_fill',
@@ -426,9 +426,9 @@ export const PRESETS: Preset[] = [
   },
   {
     id: 'debug',
-    name: 'Fill debug',
-    tagline: 'Native run with the parity check on',
-    when: 'You suspect the native and compat fill engines disagree. This runs a native replay with the parity check ON — if the two diverge beyond tolerance the result is BLOCKED rather than trusted. Then diff it against a separate compat run to see where the fills part ways.',
+    name: 'Depurar fills',
+    tagline: 'Run nativo con el chequeo de paridad activado',
+    when: 'Sospechás que los motores de fills nativo y compat no coinciden. Corre un replay nativo con el chequeo de paridad ACTIVADO — si los dos divergen más allá de la tolerancia el resultado es BLOCKED en vez de confiable. Después compará contra un run compat aparte para ver dónde se separan los fills.',
     yields: 'VALIDATED',
     config: {
       // FIX-5 (option B): the parity diagnostic only runs under native fills; the

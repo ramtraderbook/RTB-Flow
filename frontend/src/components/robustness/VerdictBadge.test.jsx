@@ -6,26 +6,26 @@ describe('VerdictBadge', () => {
   it('dsr=0.7, pbo=0.4 -> renders ROBUST', () => {
     render(<VerdictBadge dsr={0.7} pbo={0.4} />)
     expect(screen.getByText('ROBUST')).toBeInTheDocument()
-    expect(screen.getByText(/client-side/i)).toBeInTheDocument()
+    expect(screen.getByText(/estimación local/i)).toBeInTheDocument()
   })
 
   it('dsr=0.5, pbo=0.4 -> renders CAUTION', () => {
     render(<VerdictBadge dsr={0.5} pbo={0.4} />)
     expect(screen.getByText('CAUTION')).toBeInTheDocument()
-    expect(screen.getByText(/client-side/i)).toBeInTheDocument()
+    expect(screen.getByText(/estimación local/i)).toBeInTheDocument()
   })
 
   it('dsr=0.6, pbo=0.5 (boundary) -> renders REJECT', () => {
     render(<VerdictBadge dsr={0.6} pbo={0.5} />)
     expect(screen.getByText('REJECT')).toBeInTheDocument()
-    expect(screen.getByText(/client-side/i)).toBeInTheDocument()
+    expect(screen.getByText(/estimación local/i)).toBeInTheDocument()
   })
 
   it('dsr=null, pbo=0.4 -> renders INSUFFICIENT (C2, judgment-day round 2 — insufficient data is not a failed test)', () => {
     render(<VerdictBadge dsr={null} pbo={0.4} />)
     expect(screen.getByText('INSUFFICIENT')).toBeInTheDocument()
     expect(screen.queryByText('REJECT')).not.toBeInTheDocument()
-    expect(screen.getByText(/client-side/i)).toBeInTheDocument()
+    expect(screen.getByText(/estimación local/i)).toBeInTheDocument()
   })
 
   it('dsr=null, pbo=null -> renders INSUFFICIENT with a neutral (non-red) label', () => {

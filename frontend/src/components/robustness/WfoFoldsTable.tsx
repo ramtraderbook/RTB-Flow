@@ -8,7 +8,8 @@
  * Null-safe throughout: never renders the literal "null"/"undefined".
  */
 import { formatNumber, formatPct, formatFractionPct } from '../../utils/formatNumber'
-import { VERDICT_COLORS } from '../../utils/robustnessVerdict'
+import { VERDICT_COLORS, DSR_MIN } from '../../utils/robustnessVerdict'
+import { WARNING, TEXT_MUTED, ROW_ALT, MONO } from './robustnessTheme'
 
 interface SegmentMetrics {
   total_pnl_pct?: number | null
@@ -100,7 +101,7 @@ const styles = {
   summary: { color: '#9ca3af', fontSize: 11 },
   summaryLabel: { color: '#6b7280' },
   summaryValue: { color: '#e5e7eb', fontWeight: 'bold' as const },
-  incompleteNote: { color: '#fbbf24', fontSize: 10, marginBottom: 8 },
+  incompleteNote: { color: WARNING, fontSize: 10, marginBottom: 8 },
   tableWrap: { overflowX: 'auto' as const },
   table: { width: '100%', borderCollapse: 'collapse' as const, fontSize: 10 },
   th: {
@@ -116,7 +117,10 @@ const styles = {
     padding: '4px 6px',
     borderBottom: '1px solid #1f2937',
     whiteSpace: 'nowrap' as const,
+    fontFamily: MONO,
   },
+  rowAlt: { background: ROW_ALT },
+  legend: { color: TEXT_MUTED, fontSize: 9, marginTop: 8, lineHeight: 1.5 },
   empty: { color: '#6b7280', fontSize: 11, padding: 8 },
 }
 
@@ -135,8 +139,8 @@ export default function WfoFoldsTable({ report }: WfoFoldsTableProps) {
   if (!report) {
     return (
       <div className="bg-panel" style={styles.card}>
-        <div style={styles.title}>WFO Folds</div>
-        <div style={styles.empty}>No WFO report available</div>
+        <div style={styles.title}>Folds WFO</div>
+        <div style={styles.empty}>No hay reporte WFO disponible</div>
       </div>
     )
   }
@@ -156,16 +160,16 @@ export default function WfoFoldsTable({ report }: WfoFoldsTableProps) {
 
   return (
     <div className="bg-panel" style={styles.card}>
-      <div style={styles.title}>WFO Folds</div>
+      <div style={styles.title}>Folds WFO</div>
 
       <div style={styles.header}>
         <span style={styles.badge(colors.bg, colors.fg)}>{verdict || 'INCONCLUSIVE'}</span>
         <span style={styles.summary}>
-          <span style={styles.summaryLabel}>Median decay: </span>
+          <span style={styles.summaryLabel}>Decaimiento mediano: </span>
           <span style={styles.summaryValue}>{formatFractionPct(median_decay_pct)}</span>
         </span>
         <span style={styles.summary}>
-          <span style={styles.summaryLabel}>OOS profitable: </span>
+          <span style={styles.summaryLabel}>OOS rentables: </span>
           <span style={styles.summaryValue}>
             {oos_profitable_count == null ? '—' : formatNumber(oos_profitable_count, 0)}
           </span>
@@ -179,23 +183,23 @@ export default function WfoFoldsTable({ report }: WfoFoldsTableProps) {
       {(dsr_incomplete || decay_incomplete) && (
         <div style={styles.incompleteNote}>
           {dsr_incomplete && decay_incomplete
-            ? 'DSR and decay are incomplete — verdict may be downgraded'
+            ? 'DSR y decaimiento incompletos — el verdict puede degradarse'
             : dsr_incomplete
-              ? 'DSR is incomplete — verdict may be downgraded'
-              : 'Decay is incomplete — verdict may be downgraded'}
+              ? 'DSR incompleto — el verdict puede degradarse'
+              : 'Decaimiento incompleto — el verdict puede degradarse'}
         </div>
       )}
 
       {foldList.length === 0 ? (
-        <div style={styles.empty}>No folds in this report</div>
+        <div style={styles.empty}>No hay folds en este reporte</div>
       ) : (
         <div style={styles.tableWrap}>
           <table style={styles.table}>
             <thead>
               <tr>
                 <th style={styles.th}>Fold</th>
-                <th style={styles.th}>IS window</th>
-                <th style={styles.th}>OOS window</th>
+                <th style={styles.th}>Ventana IS</th>
+                <th style={styles.th}>Ventana OOS</th>
                 <th style={styles.th}>IS PnL%</th>
                 <th style={styles.th}>OOS PnL%</th>
                 <th style={styles.th}>IS Sharpe</th>
@@ -204,17 +208,17 @@ export default function WfoFoldsTable({ report }: WfoFoldsTableProps) {
                 <th style={styles.th}>OOS WR</th>
                 <th style={styles.th}>IS MaxDD%</th>
                 <th style={styles.th}>OOS MaxDD%</th>
-                <th style={styles.th}>Decay%</th>
+                <th style={styles.th}>Decaim.%</th>
                 <th style={styles.th}>Fold DSR</th>
               </tr>
             </thead>
             <tbody>
-              {foldList.map((fold) => {
+              {foldList.map((fold, i) => {
                 const isM = fold.is_metrics || {}
                 const oosM = fold.oos_metrics || {}
                 const foldDsr = fold.overfit_stats?.dsr
                 return (
-                  <tr key={fold.fold_id}>
+                  <tr key={fold.fold_id} style={i % 2 === 1 ? styles.rowAlt : undefined}>
                     <td style={styles.td}>{fold.fold_id}</td>
                     <td style={styles.td}>{formatWindow(fold.is_window)}</td>
                     <td style={styles.td}>{formatWindow(fold.oos_window)}</td>
@@ -235,6 +239,20 @@ export default function WfoFoldsTable({ report }: WfoFoldsTableProps) {
               })}
             </tbody>
           </table>
+        </div>
+      )}
+
+      {foldList.length > 0 && (
+        <div style={styles.legend}>
+          <div>
+            <strong>Decaim.%</strong>: caída de rendimiento OOS respecto de IS (fracción). Cerca de 0% =
+            el edge se mantiene fuera de muestra; ≤ -50% = el edge se evapora casi por completo OOS
+            (frágil / probable sobreajuste).
+          </div>
+          <div>
+            <strong>Fold DSR</strong>: Sharpe deflactado por fold. Robusto cuando &gt; {formatNumber(DSR_MIN, 1)};
+            un guion significa &lt; 3 trades cerrados en ese fold (no calculable), no un fallo.
+          </div>
         </div>
       )}
     </div>

@@ -16,7 +16,7 @@ describe('SensitivityHeatmap', () => {
         ]}
       />
     )
-    expect(screen.getByText(/no param search — fixed params/)).toBeInTheDocument()
+    expect(screen.getByText(/sin búsqueda de parámetros — parámetros fijos/)).toBeInTheDocument()
   })
 
   it('absent candidate_params (undefined) across all folds also renders empty-state', () => {
@@ -25,12 +25,12 @@ describe('SensitivityHeatmap', () => {
         folds={[{ fold_id: 1, params: { threshold: 0.5 } }]}
       />
     )
-    expect(screen.getByText(/no param search — fixed params/)).toBeInTheDocument()
+    expect(screen.getByText(/sin búsqueda de parámetros — parámetros fijos/)).toBeInTheDocument()
   })
 
   it('missing/null folds prop renders empty-state without crashing', () => {
     render(<SensitivityHeatmap folds={null} />)
-    expect(screen.getByText(/no param search — fixed params/)).toBeInTheDocument()
+    expect(screen.getByText(/sin búsqueda de parámetros — parámetros fijos/)).toBeInTheDocument()
   })
 
   it('a stable numeric param (low CV) reads "stable"', () => {
@@ -44,19 +44,19 @@ describe('SensitivityHeatmap', () => {
       />
     )
     expect(screen.getByText('threshold')).toBeInTheDocument()
-    expect(screen.getByText(/\(stable\)/)).toBeInTheDocument()
+    expect(screen.getByText(/\(estable\)/)).toBeInTheDocument()
   })
 
   it('a single-fold numeric param (n=1) reads inconclusive/neutral, NOT stable-green', () => {
     render(<SensitivityHeatmap folds={[foldWith({ threshold: 0.5 })]} />)
-    const cell = screen.getByText(/n=1 \(inconclusive\)/)
+    const cell = screen.getByText(/n=1 \(no concluyente\)/)
     expect(cell).toBeInTheDocument()
     expect(cell).toHaveStyle({ background: '#4b5563' })
   })
 
   it('a single-fold categorical param (n=1) reads inconclusive/neutral, NOT stable-green', () => {
     render(<SensitivityHeatmap folds={[foldWith({ mode: 'trend' })]} />)
-    const cell = screen.getByText(/n=1 \(inconclusive\)/)
+    const cell = screen.getByText(/n=1 \(no concluyente\)/)
     expect(cell).toBeInTheDocument()
     expect(cell).toHaveStyle({ background: '#4b5563' })
   })
@@ -71,7 +71,7 @@ describe('SensitivityHeatmap', () => {
         ]}
       />
     )
-    expect(screen.getByText(/\(unstable\)/)).toBeInTheDocument()
+    expect(screen.getByText(/\(inestable\)/)).toBeInTheDocument()
   })
 
   it('non-numeric (categorical) param computes mode share', () => {
@@ -84,7 +84,7 @@ describe('SensitivityHeatmap', () => {
         ]}
       />
     )
-    expect(screen.getByText(/mode share/)).toBeInTheDocument()
+    expect(screen.getByText(/cuota modal/)).toBeInTheDocument()
   })
 
   it('renders one row per distinct param key across folds', () => {

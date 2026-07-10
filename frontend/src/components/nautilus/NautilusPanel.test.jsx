@@ -181,7 +181,7 @@ async function driveRunToDone() {
   await screen.findByText('momentum_long.yaml')
 
   // Click Run (triggers async handleRun → POST /run → startPolling → setInterval)
-  fireEvent.click(screen.getByRole('button', { name: 'RUN BACKTEST' }))
+  fireEvent.click(screen.getByRole('button', { name: 'CORRER BACKTEST' }))
 
   // Wait for startPolling to capture the interval callback
   await waitFor(() => {
@@ -201,7 +201,7 @@ describe('NautilusPanel', () => {
   it('renders idle state with strategies dropdown and enabled Run button', async () => {
     render(<NautilusPanel />)
     expect(await screen.findByText('momentum_long.yaml')).toBeInTheDocument()
-    expect(screen.getByRole('button', { name: 'RUN BACKTEST' })).not.toBeDisabled()
+    expect(screen.getByRole('button', { name: 'CORRER BACKTEST' })).not.toBeDisabled()
   })
 
   it('shows TRADES section with trade count after run completes', async () => {
@@ -213,25 +213,25 @@ describe('NautilusPanel', () => {
   it('shows CSV Trades export button after run completes', async () => {
     render(<NautilusPanel />)
     await driveRunToDone()
-    expect(screen.getByRole('button', { name: 'CSV Trades' })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'CSV de trades' })).toBeInTheDocument()
   })
 
   it('shows JSON Metrics export button after run completes', async () => {
     render(<NautilusPanel />)
     await driveRunToDone()
-    expect(screen.getByRole('button', { name: 'JSON Metrics' })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'JSON de métricas' })).toBeInTheDocument()
   })
 
   it('shows BY EXIT REASON breakdown after run completes', async () => {
     render(<NautilusPanel />)
     await driveRunToDone()
-    expect(screen.getByText('BY EXIT REASON')).toBeInTheDocument()
+    expect(screen.getByText('POR MOTIVO DE SALIDA')).toBeInTheDocument()
   })
 
   it('shows BY MARKET MODE breakdown after run completes', async () => {
     render(<NautilusPanel />)
     await driveRunToDone()
-    expect(screen.getByText('BY MARKET MODE')).toBeInTheDocument()
+    expect(screen.getByText('POR MODO DE MERCADO')).toBeInTheDocument()
   })
 
   it('does not switch away from a live run when a history row is clicked (FIX-3)', async () => {
@@ -285,9 +285,9 @@ describe('NautilusPanel', () => {
     expect(idleRow.closest('button')).not.toBeDisabled()
 
     // Launch a run — it stays 'running' (poll callback captured, never fired).
-    fireEvent.click(screen.getByRole('button', { name: 'RUN BACKTEST' }))
+    fireEvent.click(screen.getByRole('button', { name: 'CORRER BACKTEST' }))
     await waitFor(() => {
-      expect(screen.getByRole('button', { name: 'RUNNING…' })).toBeDisabled()
+      expect(screen.getByRole('button', { name: 'CORRIENDO…' })).toBeDisabled()
     })
 
     // History rows go inert; clicking one must NOT repoint runId or fetch its result.
@@ -297,7 +297,7 @@ describe('NautilusPanel', () => {
 
     expect(seen.oldResult).toBe(false)
     // RUN stays disabled — no double-launch, poll target unchanged.
-    expect(screen.getByRole('button', { name: 'RUNNING…' })).toBeDisabled()
+    expect(screen.getByRole('button', { name: 'CORRIENDO…' })).toBeDisabled()
   })
 
   it('renders TRADES (0) section with an explicit empty-state message when result has 0 trades', async () => {
@@ -308,9 +308,9 @@ describe('NautilusPanel', () => {
 
     // Section is always shown; with 0 trades it surfaces an empty-state message
     // instead of the table (no silent hide).
-    expect(screen.getByText('METRICS')).toBeInTheDocument()
+    expect(screen.getByText('MÉTRICAS')).toBeInTheDocument()
     expect(screen.getByText('TRADES (0)')).toBeInTheDocument()
-    expect(screen.getByText(/strategy opened no positions/i)).toBeInTheDocument()
+    expect(screen.getByText(/no abrió ninguna posición/i)).toBeInTheDocument()
   })
 
   // RA2-001: a /data-range that reports zero days (empty archive OR the
@@ -323,7 +323,7 @@ describe('NautilusPanel', () => {
     render(<NautilusPanel />)
 
     expect(
-      await screen.findByText(/Data coverage could not be checked/i),
+      await screen.findByText(/No se pudo verificar la cobertura de datos/i),
     ).toBeInTheDocument()
   })
 
@@ -331,8 +331,8 @@ describe('NautilusPanel', () => {
     render(<NautilusPanel />)
 
     await waitFor(() =>
-      expect(screen.getByRole('button', { name: 'RUN BACKTEST' })).toBeEnabled(),
+      expect(screen.getByRole('button', { name: 'CORRER BACKTEST' })).toBeEnabled(),
     )
-    expect(screen.queryByText(/Data coverage could not be checked/i)).toBeNull()
+    expect(screen.queryByText(/No se pudo verificar la cobertura de datos/i)).toBeNull()
   })
 })

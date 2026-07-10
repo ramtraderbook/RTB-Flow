@@ -108,6 +108,11 @@ async def run_scenarios(body: RunBody) -> dict:
         cmd_args=cmd_args,
         output_filename_prefix="scenarios",
         log_label="scenarios",
+        metadata={
+            "strategy": body.strategy,
+            "from": body.date_from,
+            "to": body.date_to,
+        },
     )
     return {"job_id": job.job_id, "status": job.status}
 
@@ -125,3 +130,17 @@ async def get_scenarios_result(job_id: str) -> dict:
     sigue corriendo, o fallo sin haber producido nunca un archivo de
     salida."""
     return _manager.get_result(job_id)
+
+
+@router.post("/cancel/{job_id}")
+async def cancel_scenarios(job_id: str) -> dict:
+    """Cancela un job de scenarios en curso (termina el subprocess -> estado
+    `cancelled`). Idempotente sobre un job ya terminal; 404 si es desconocido."""
+    return _manager.cancel(job_id)
+
+
+@router.get("/jobs")
+async def list_scenarios_jobs() -> list[dict]:
+    """Lista los jobs de scenarios conocidos EN MEMORIA, mas reciente primero
+    (habilita reattach/historial en la UI). Un reinicio del backend los pierde."""
+    return _manager.list_jobs()
