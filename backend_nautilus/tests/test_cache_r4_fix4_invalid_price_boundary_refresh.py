@@ -115,11 +115,21 @@ class TestInvalidPriceBoundaryStillRefreshesImmediately:
         assert exit_calls == [], "exit loop must not run on an invalid-price snapshot"
         assert evaluate_calls == [], "_evaluate must not run on an invalid-price snapshot"
 
-    def test_flat_case_invalid_price_boundary_still_reads_pre(self):
-        """Flat-case symmetry: even on an invalid-price boundary snapshot,
-        the flat-case deferred refresh must read PRE-boundary data (never
-        the POST overlay) — FIX 4 only changes WHEN the refresh fires, not
-        FIX A's PRE/POST source selection."""
+    def test_flat_case_invalid_price_boundary_reads_post(self):
+        """Flat-case, INVALID-price boundary: unlike the valid-price flat
+        case (which reads PRE because `_evaluate()`'s own lazy refresh runs
+        first within the SAME on_bar(5m) dispatch, strictly before
+        on_bar(4h)), an invalid-price boundary makes on_bar(4h) the FIRST
+        `ContextEvaluator` caller for this boundary in the fresh replay —
+        `_evaluate()` never runs on an invalid-price bar at all (G10
+        early-return). on_bar(4h) always reads POST-boundary state (every
+        4h/1D actor has already published by the time it fires), so to
+        match the replay, the cache lane's deferred refresh must ALSO read
+        POST here, regardless of position.
+
+        A prior version of this test asserted the opposite (PRE) — that
+        PINNED the divergent behavior instead of catching it. This is the
+        corrected assertion (JD-A-004)."""
         ctx = _build_strategy_context(
             strategy_name="momentum_long",
             date_from="2026-03-10",
@@ -141,6 +151,38 @@ class TestInvalidPriceBoundaryStillRefreshesImmediately:
         _feed_snapshot(
             ctx,
             {"ohlcv_close": 0.0, _PROBE_KEY: "PRE_1"},
+            ts_event_ms=_PERIOD_4H_MS,
+            values_post_htf={_PROBE_KEY: "POST_1"},
+        )
+
+        assert observed == ["POST_1"]
+
+    def test_flat_case_valid_price_boundary_still_reads_pre(self):
+        """Valid-price flat case is UNCHANGED by FIX 4: `_evaluate()` runs
+        within this same on_bar(5m) dispatch, strictly before on_bar(4h), so
+        its own lazy refresh locks in PRE-boundary state first — exactly
+        like before this fix."""
+        ctx = _build_strategy_context(
+            strategy_name="momentum_long",
+            date_from="2026-03-10",
+            date_to="2026-03-10",
+        )
+        strategy = ctx.strategy
+        registry = ctx.registry
+
+        observed: list[object] = []
+
+        def _spy_update_context(now_ms):
+            observed.append(registry.get(_PROBE_KEY))
+
+        strategy._update_context = _spy_update_context
+        strategy._evaluate = lambda now_ms: None
+        strategy._current_position = None  # FLAT
+
+        _feed_snapshot(ctx, _snapshot_values(probe="PRE_0"), ts_event_ms=0)
+        _feed_snapshot(
+            ctx,
+            {"ohlcv_close": 50_000.0, _PROBE_KEY: "PRE_1"},
             ts_event_ms=_PERIOD_4H_MS,
             values_post_htf={_PROBE_KEY: "POST_1"},
         )

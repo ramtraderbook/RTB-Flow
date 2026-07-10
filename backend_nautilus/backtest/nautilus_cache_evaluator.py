@@ -720,8 +720,22 @@ def _feed_snapshot(
             strategy._current_position is not None
             or strategy._pending_native_exit is not None
         )
+        # JD-A-004 (WARNING, confirmed): at an INVALID-price 4h boundary, the
+        # fresh replay's on_bar(5m) early-returns before `_evaluate` runs —
+        # its own lazy PRE-locking context refresh never fires for this
+        # boundary. That makes on_bar(4h) the FIRST `ContextEvaluator` caller
+        # for this boundary, REGARDLESS of position — and on_bar(4h) always
+        # reads POST-boundary state (every 4h/1D indicator actor has already
+        # published by the time it fires). So on an invalid-price boundary
+        # the flat case must ALSO read POST here, not just the
+        # position-open case — mirroring on_bar(4h) being first, unqualified
+        # by position. On a VALID-price boundary the flat case is unaffected
+        # (`_position_open` alone still gates it): `_evaluate()` DOES run
+        # within this same on_bar(5m) dispatch there, strictly before
+        # on_bar(4h), so its own lazy refresh locks in PRE-boundary state
+        # first, exactly as before.
         _restore_keys: dict[str, Any] | None = None
-        if _position_open and values_post_htf:
+        if (_position_open or not price_valid) and values_post_htf:
             # JD-A-R3-002 (SUGGESTION, confirmed): apply the same shallow-copy
             # isolation + try/except-with-dropped_values handling the main
             # snapshot-injection loop above uses for the same class of shared
@@ -778,6 +792,23 @@ def _feed_snapshot(
         _log.debug("Cache eval error snapshot: %s", ex)
 
 
+def _ctx_strategy_name(ctx: StrategyContext) -> str:
+    """JD-A-007: the WARNING logs in ``_finalize_strategy`` used to read
+    ``getattr(ctx.strategy, "_strategy_name", "<unknown>")`` — no such
+    attribute is EVER assigned on ``YAMLSignalStrategy``, so every log line
+    always printed the literal ``"<unknown>"``, regardless of which
+    strategy actually triggered it. ``ctx.strategy._strategies`` (populated
+    by ``_build_strategy_context`` via ``load_strategies(...,
+    strategy_name=...)``) is a ``{display_name: Strategy}`` dict scoped to
+    exactly the one strategy this context evaluates — its (single) key is
+    the real, human-readable identifier (the YAML's own ``name:`` field,
+    e.g. "Momentum_OrderFlow_Long") already used elsewhere for strategy
+    identification.
+    """
+    strategies = getattr(ctx.strategy, "_strategies", None) or {}
+    return next(iter(strategies), "<unknown>")
+
+
 def _finalize_strategy(
     ctx: StrategyContext,
     *,
@@ -796,7 +827,7 @@ def _finalize_strategy(
         _log.warning(
             "Cache eval observability summary for %s: dropped_values=%d eval_errors=%d "
             "(previously silent — see _feed_snapshot in nautilus_cache_evaluator.py)",
-            getattr(ctx.strategy, "_strategy_name", "<unknown>"),
+            _ctx_strategy_name(ctx),
             ctx.dropped_values,
             ctx.eval_errors,
         )
@@ -811,7 +842,7 @@ def _finalize_strategy(
             "DEGRADED warmup (a warmup-day parquet was missing at build "
             "time) — results for these day(s) may diverge from a fully-"
             "warmed continuous run: %s",
-            getattr(ctx.strategy, "_strategy_name", "<unknown>"),
+            _ctx_strategy_name(ctx),
             len(warmup_degraded_dates),
             warmup_degraded_dates,
         )
@@ -831,7 +862,7 @@ def _finalize_strategy(
             "Cache eval: strategy.on_stop() raised for %s — a still-open "
             "position may have failed to force-close and could be missing "
             "from trade_history.",
-            getattr(ctx.strategy, "_strategy_name", "<unknown>"),
+            _ctx_strategy_name(ctx),
             exc_info=True,
         )
 

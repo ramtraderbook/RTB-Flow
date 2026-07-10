@@ -52,3 +52,16 @@ def test_on_stop_exception_is_logged_not_silently_swallowed(caplog):
     assert any(
         "on_stop() raised" in record.message for record in caplog.records
     ), "the on_stop() exception must be logged, not silently swallowed"
+
+    # JD-A-007: the log line must identify WHICH strategy raised — the old
+    # `getattr(ctx.strategy, "_strategy_name", "<unknown>")` always printed
+    # the literal "<unknown>" (that attribute is never assigned). The YAML
+    # strategy loaded here is named "Momentum_OrderFlow_Long" internally
+    # (its own `name:` field) — assert the real identifier appears, and that
+    # the useless "<unknown>" placeholder does not.
+    on_stop_records = [r for r in caplog.records if "on_stop() raised" in r.message]
+    assert on_stop_records, "expected at least one on_stop() log record"
+    assert all("<unknown>" not in r.message for r in on_stop_records), (
+        "on_stop() log must not fall back to the useless '<unknown>' placeholder"
+    )
+    assert any("Momentum_OrderFlow_Long" in r.message for r in on_stop_records)
