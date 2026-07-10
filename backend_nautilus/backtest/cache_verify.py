@@ -70,31 +70,65 @@ _log = logging.getLogger(__name__)
 # builds gets a distinct identity, closing off that collision vector
 # entirely regardless of whether it is the true root cause.
 #
-# JD-R4 FIX 1 (correction, was overclaiming "closed off entirely" above):
-# the ORIGINAL reported crash mode was a Rust panic from NautilusTrader's
-# global logging singleton ("attempted to set a logger after the logging
-# system was already initialized"), NOT (necessarily) a TraderId collision —
-# that panic mode is DISTINCT from anything a unique TraderId can prevent.
-# Verified against the installed ``nautilus_trader`` (1.227.0,
-# ``system/kernel.py`` around ``NautilusKernel.__init__``): the kernel
-# already guards its own ``init_logging`` call with
-# ``if not is_logging_initialized(): ...`` — so a second (or Nth)
-# ``BacktestEngine`` built in the same process does NOT attempt to
-# re-initialize the Rust logging subsystem at all; the guard is a no-op on
-# every call after the first. Empirically, 3 sequential
-# ``compare_entry_times`` calls in one process (over the same cache/window)
-# succeed cleanly on this version — see
-# ``test_cache_r4_compare_entry_times_repeatable_3x.py``. The TraderId
-# uniqueness fix above remains in place as defense-in-depth against a
-# DIFFERENT collision class (component registry identity), but it is not
-# what prevents the logging panic — that is already handled by
-# NautilusTrader itself on this version. If a future NautilusTrader upgrade
-# regresses this guarantee, re-run the 3x repeatability test; the fallback
-# documented for that case is subprocess isolation (hard-killed on
-# completion/timeout) for the fresh-lane engine replay — not attempted here
-# because there is no reproducible failure to fix against, and unconditional
-# subprocess isolation would add real overhead/complexity to a hot path
-# (batch screening loops) for a currently non-reproducing failure mode.
+# JD-R4 FIX 1 (correction — the prior comment here was WRONG and the "fix"
+# attached to it only masked the bug instead of closing it):
+#
+# The kernel's own guard (``if not is_logging_initialized(): ...`` in
+# ``NautilusKernel.__init__``) does NOT save you across separate engines.
+# ``is_logging_initialized()`` is a process-global flag that goes back to
+# False the moment the FIRST engine's ``LogGuard`` is garbage-collected
+# (``LogGuard.__del__`` calls ``logger_drop``, which resets the Rust-side
+# "logger installed" flag — ``log::set_logger`` is a one-shot call per
+# process). Nothing in ``_build_parity_engine`` (nor its callers) ever keeps
+# a reference to ``engine.get_log_guard()``, so once the first parity
+# engine returned by this module goes out of scope and its guard is
+# collected, the guard's flag flips back to False. The NEXT
+# ``BacktestEngine`` construction then sees ``is_logging_initialized() ==
+# False``, takes the "first ever init" branch, and PANICS at
+# ``crates/common/src/ffi/logging.rs:146`` ("Failed to initialize logging:
+# attempted to set a logger after the logging system was already
+# initialized") — a Rust panic with no Python traceback, which previously
+# left the process in a runaway/hung state.
+#
+# Empirically reproduced (2026-07-10, nautilus_trader 1.227.0, standalone
+# non-pytest script that builds two ``_build_parity_engine`` engines in one
+# process with no LogGuard pinned — outside pytest, since
+# ``backend_nautilus/tests/conftest.py``'s session-scoped
+# ``_nautilus_logging_guard`` fixture ALREADY pins a guard for the whole
+# test session and would otherwise mask this in every pytest run): the
+# SECOND engine construction panics every time.
+#
+# REAL FIX: pin the very first parity engine's ``LogGuard`` in a
+# module-level global (``_PINNED_LOG_GUARD``, below) so it is NEVER dropped
+# for the lifetime of the process. That keeps
+# ``is_logging_initialized()`` True for every subsequent engine built by
+# this module (``_build_parity_engine`` is the sole construction site for
+# both parity lanes), so no later engine ever re-attempts Rust logging init
+# — mirroring exactly what the pytest conftest fixture already does for the
+# test session, but now also covering the PRODUCTION composition (range
+# driver script, repeated ``compare_entry_times``/spot-check calls outside
+# pytest).
+_PINNED_LOG_GUARD = None
+
+
+def _pin_log_guard(engine) -> None:
+    """Keep *engine*'s ``LogGuard`` alive for the process lifetime.
+
+    Idempotent: only the FIRST call actually pins a guard; later calls are
+    no-ops (the first pinned guard is enough to keep
+    ``is_logging_initialized()`` True forever).
+    """
+    global _PINNED_LOG_GUARD
+    if _PINNED_LOG_GUARD is not None:
+        return
+    try:
+        guard = engine.get_log_guard()
+    except Exception:  # pragma: no cover - defensive, version-dependent API
+        guard = None
+    if guard is not None:
+        _PINNED_LOG_GUARD = guard
+
+
 _trader_id_counter = itertools.count(1)
 
 
@@ -193,9 +227,27 @@ def _compare_snapshots_or_raise(
         # the wrong boundary's values) passed this structural gate silently,
         # since it never looked at that field at all. Compare it with the
         # SAME mismatch-raising semantics as the main values dict above.
-        # `values_post_htf` is empty on every non-boundary snapshot and on
-        # cache artifacts built before JD-R3 FIX A (graceful: empty == empty,
-        # no false positive on old/non-boundary snapshots).
+        # `values_post_htf` is empty on every non-boundary snapshot, so a
+        # non-boundary snapshot always compares empty==empty here (no false
+        # positive there).
+        #
+        # JD-A-005 (correction — the claim below used to overclaim "no false
+        # positive on old caches" too; that is FALSE post-FIX-A/FIX-5): an
+        # OLD cache artifact built BEFORE `values_post_htf` capture existed
+        # (JD-R3 FIX A) has an empty `values_post_htf` on EVERY snapshot,
+        # including 4h/1D boundary ones. A FRESH replay run with the CURRENT
+        # code captures a genuinely non-empty `values_post_htf` at those same
+        # boundary snapshots. Comparing an old cache against a fresh replay
+        # therefore legitimately raises `SpotCheckError` here (empty vs
+        # non-empty) at every boundary snapshot — this is INTENTIONAL
+        # fail-loud behavior, not a bug: it forces a rebuild of any cache
+        # artifact predating the POST-htf overlay mechanism instead of
+        # silently spot-checking it as if the overlay had always been
+        # captured. Operational consequence: after upgrading past JD-R3 FIX A
+        # (or after any change to `_HTF_EXTRA_KEYS`/`_is_htf_key`, e.g.
+        # JD-R4 FIX 5), rebuild the Cribado cache before running this
+        # spot-check gate against it — an old cache artifact WILL fail here,
+        # by design.
         fresh_post_htf: dict = dict(fresh.get("values_post_htf") or {})
         _cached_metadata = getattr(cached, "metadata", None) or {}
         cached_post_htf: dict = dict(_cached_metadata.get("values_post_htf") or {})
@@ -367,6 +419,11 @@ def _build_parity_engine(
         trader_id=TraderId(trader_id),
         logging=LoggingConfig(log_level="ERROR"),
     ))
+    # JD-R4 FIX 1: pin this engine's LogGuard for the process lifetime the
+    # FIRST time we get here, so a later engine construction in this module
+    # never sees is_logging_initialized() go back to False and panic. See
+    # the comment block above _PINNED_LOG_GUARD for the full root cause.
+    _pin_log_guard(engine)
     try:
         engine.add_venue(
             venue=Venue("BINANCE"),
@@ -925,20 +982,52 @@ def _reset_strategy_trade_state_at_boundary(strat: Any, *, date_from: str) -> No
     # JD-R4 FIX 2: cold-start market_mode/context classification at the
     # date_from boundary, mirroring _build_strategy_context's construction-time
     # seed (`market_mode = MarketModeClassifier(...)`; `current_mode` defaults
-    # to MarketMode.RANGE, `mode_since` to 0.0; `context_evaluator.evaluate(0.0,
-    # 0.0)` seeds `_cached_state`/`_cached_4h_boundary_ms` at the 0.0 boundary).
-    # Indicator/actor state (the registry these two read FROM) is left warm —
-    # only the classifier's OWN carried-forward classification state resets.
+    # to MarketMode.RANGE, `mode_since` to 0.0). Indicator/actor state (the
+    # registry these two read FROM) is left warm — only the classifier's OWN
+    # carried-forward classification state resets.
+    #
+    # REAL FIX (this used to call `context_evaluator.evaluate(0.0, 0.0)` here
+    # — WRONG: `evaluate()` invokes `MarketModeClassifier.classify()`, which
+    # reads `bar_stats_4h_history` (and friends) off the SAME warm registry
+    # the just-completed warmup replay populated. With >=6 warm 4h bars
+    # already on the registry, `classify()` does NOT take its early-return
+    # branch (`if not bar_history or len(bar_history) < 6: return
+    # self.current_mode`) — it runs the full trend/range/transition logic
+    # and can immediately overwrite the `current_mode = RANGE` reset just
+    # above with a decisive TRENDING/TRANSITION verdict. The cache lane's
+    # `_build_strategy_context` also calls `evaluate(0.0, 0.0)`, but at
+    # CONSTRUCTION TIME against a brand-new, EMPTY registry — `bar_history`
+    # there is empty, so `classify()` DOES take the early-return branch and
+    # `current_mode` stays exactly RANGE. Reproduce that cold-path RESULT
+    # directly — WITHOUT calling `classify()`/`evaluate()` at all, so the
+    # warm registry is never consulted here — so the fresh lane cold-starts
+    # identically to the cache lane and re-classifies naturally the next
+    # time a real 4h boundary is crossed after date_from (the first
+    # `evaluate()` call with now_ms > 0 sees `current_4h_boundary_ms(now_ms)
+    # > _cached_4h_boundary_ms` and recalculates for real, against the by
+    # -then-correctly-timed warm registry).
     market_mode = getattr(strat, "_market_mode", None)
     context_evaluator = getattr(strat, "_context_evaluator", None)
     if market_mode is not None and context_evaluator is not None:
+        from backend_nautilus.signals.context_evaluator import (
+            _DEFAULT_ALLOWED_MODES,
+            current_4h_boundary_ms,
+        )
+        from backend_nautilus.signals.context_state import ContextState
         from backend_nautilus.signals.models import MarketMode
 
         market_mode.current_mode = MarketMode.RANGE
         market_mode.mode_since = 0.0
-        context_evaluator._cached_state = None
-        context_evaluator._cached_4h_boundary_ms = None
-        strat._context = context_evaluator.evaluate(0.0, 0.0)
+
+        cold_state = ContextState()
+        cold_state.evaluated_at = 0.0
+        cold_state.valid_until = context_evaluator.next_4h_close_ms(0.0)
+        cold_state.market_mode = MarketMode.RANGE.value
+        cold_state.compute_permissions(_DEFAULT_ALLOWED_MODES, _DEFAULT_ALLOWED_MODES)
+
+        context_evaluator._cached_state = cold_state
+        context_evaluator._cached_4h_boundary_ms = current_4h_boundary_ms(0.0)
+        strat._context = cold_state
 
     if getattr(strat, "_sim", None) is not None:
         from backend_nautilus.backtest.simulator import TradeSimulator
