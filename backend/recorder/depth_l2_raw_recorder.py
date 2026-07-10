@@ -50,6 +50,7 @@ from typing import Any
 import pandas as pd
 
 from backend.utils.process_liveness import pid_liveness_async
+from backend.utils.reclaim_lock import reclaim_lock, reclaim_lock_path
 
 logger = logging.getLogger(__name__)
 
@@ -921,35 +922,44 @@ class DepthL2RawRecorder:
     def _replace_stale_writer_marker(
         self, marker_path: str, json_module, expected_raw: str | None = None
     ) -> bool:
-        """Compare-and-delete (C3): remueve el marker SOLO si su contenido
-        actual es byte-idéntico al que se sondeó (``expected_raw``).
+        """Reclaim serializado del marker stale: compare-and-delete BAJO un
+        lock exclusivo inter-proceso (C1, JD round 2).
 
-        Cierra el TOCTOU: entre la sonda ("PID muerto") y el remove, otro
-        proceso pudo barrer el marker stale y crear el suyo FRESCO — un
-        remove ciego lo borraría y habilitaría dos writers (parquet
-        irrecuperable). Ver la justificación completa en el método homónimo
-        de DepthHFRecorder. ``expected_raw=None`` ⇒ solo avanzar si el marker
-        ya no existe.
+        Sección crítica entera (re-read → compare → remove → create O_EXCL)
+        bajo ``reclaim_lock`` (``.writer_lock.reclaim``). Sin el lock, el
+        compare-and-delete solo ANGOSTABA el TOCTOU: el perdedor podía borrar
+        el marker fresco del ganador. Justificación completa y garantías en
+        el método homónimo de DepthHFRecorder. Lock no adquirible ⇒
+        fail-closed (False). ``expected_raw=None`` ⇒ solo avanzar si el
+        marker ya no existe.
         """
-        try:
-            with open(marker_path, encoding="utf-8") as mf:
-                current_raw = mf.read()
-        except FileNotFoundError:
-            current_raw = None  # ya no está — pasar directo al create atómico
-        except OSError:
-            return False  # no verificable ⇒ fail-closed, no remover
-        if current_raw is not None:
-            if expected_raw is None or current_raw != expected_raw:
-                return False  # el marker cambió desde la sonda — abortar
+        with reclaim_lock(reclaim_lock_path(marker_path)) as lock_acquired:
+            if not lock_acquired:
+                logger.error(
+                    "DepthL2RawRecorder: reclaim lock de %s ocupado (otro reclaim "
+                    "en curso) — fail-closed, no se reclama",
+                    marker_path,
+                )
+                return False
             try:
-                os.remove(marker_path)
+                with open(marker_path, encoding="utf-8") as mf:
+                    current_raw = mf.read()
+            except FileNotFoundError:
+                current_raw = None  # ya no está — pasar directo al create atómico
             except OSError:
-                pass
-        try:
-            self._create_writer_marker(marker_path, json_module)
-            return True
-        except FileExistsError:
-            return False
+                return False  # no verificable ⇒ fail-closed, no remover
+            if current_raw is not None:
+                if expected_raw is None or current_raw != expected_raw:
+                    return False  # el marker cambió desde la sonda — abortar
+                try:
+                    os.remove(marker_path)
+                except OSError:
+                    pass
+            try:
+                self._create_writer_marker(marker_path, json_module)
+                return True
+            except FileExistsError:
+                return False
 
     def _marker_is_fresh(self, marker_path: str) -> bool:
         try:

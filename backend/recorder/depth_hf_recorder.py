@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING
 import pandas as pd
 
 from backend.utils.process_liveness import pid_liveness_async
+from backend.utils.reclaim_lock import reclaim_lock, reclaim_lock_path
 
 if TYPE_CHECKING:
     from backend.indicators.depth.dom import DOMProcessor
@@ -126,38 +127,54 @@ class DepthHFRecorder:
     def _replace_stale_writer_marker(
         self, marker_path: str, json_module, expected_raw: str | None = None
     ) -> bool:
-        """Compare-and-delete (C3): remueve el marker SOLO si su contenido
-        actual es byte-idéntico al que se sondeó (``expected_raw``).
+        """Reclaim serializado del marker stale: compare-and-delete BAJO un
+        lock exclusivo inter-proceso (C1, JD round 2).
 
-        Cierra el TOCTOU: entre la sonda ("PID muerto") y el remove, otro
-        proceso pudo haber barrido el marker stale y creado el suyo FRESCO —
-        un remove ciego borraría ese marker vivo y habilitaría dos writers
-        sobre el mismo árbol (parquet irrecuperable). Se eligió compare-and-
-        delete sobre un lock exclusivo del SO porque no suma un segundo
-        artefacto de lock (el marker YA es el lock) ni semántica por-OS; el
-        guard `FileExistsError` del create cubre el lado de adquisición.
-        ``expected_raw=None`` (marker que no se pudo leer) ⇒ solo se avanza
-        si el marker ya no existe; si reapareció legible, abortar.
+        La sección crítica entera (re-read → compare → remove → create O_EXCL)
+        corre bajo ``reclaim_lock`` (``.writer_lock.reclaim``, msvcrt/flock).
+        Sin el lock, el compare-and-delete solo ANGOSTABA el TOCTOU de
+        segundos a microsegundos: dos procesos podían re-leer el mismo marker
+        stale (ambos matchean), y el perdedor ejecutar su remove ya decidido
+        sobre el marker FRESCO del ganador ⇒ dos writers. Con el lock, el
+        perdedor entra a la sección DESPUÉS del create del ganador: su re-read
+        ve contenido que ya no matchea ``expected_raw`` y aborta (test
+        cross-process: ``test_cross_process_interleaved_reclaim_yields_single_writer``).
+
+        - Lock no adquirible ⇒ fail-closed: False, no se toca el marker.
+        - Sin awaits ni I/O larga bajo el lock (todo sync, archivos <200 B).
+        - Garantía honesta: bajo el lock, el remove solo ocurre byte-idéntico
+          a lo sondeado. El residuo restante es PID-reuse en la sonda previa
+          (fuera de alcance — ver runbook en docs/DEPTH_AND_SUPERVISOR.md).
+        - ``expected_raw=None`` (marker ilegible) ⇒ solo avanzar si el marker
+          ya no existe; si reapareció legible, abortar.
         """
-        try:
-            with open(marker_path, encoding="utf-8") as mf:
-                current_raw = mf.read()
-        except FileNotFoundError:
-            current_raw = None  # ya no está — pasar directo al create atómico
-        except OSError:
-            return False  # no verificable ⇒ fail-closed, no remover
-        if current_raw is not None:
-            if expected_raw is None or current_raw != expected_raw:
-                return False  # el marker cambió desde la sonda — abortar
+        with reclaim_lock(reclaim_lock_path(marker_path)) as lock_acquired:
+            if not lock_acquired:
+                logger.error(
+                    "DepthHFRecorder: reclaim lock de %s ocupado (otro reclaim en "
+                    "curso) — fail-closed, no se reclama",
+                    marker_path,
+                )
+                return False
             try:
-                os.remove(marker_path)
+                with open(marker_path, encoding="utf-8") as mf:
+                    current_raw = mf.read()
+            except FileNotFoundError:
+                current_raw = None  # ya no está — pasar directo al create atómico
             except OSError:
-                pass
-        try:
-            self._create_writer_marker(marker_path, json_module)
-            return True
-        except FileExistsError:
-            return False
+                return False  # no verificable ⇒ fail-closed, no remover
+            if current_raw is not None:
+                if expected_raw is None or current_raw != expected_raw:
+                    return False  # el marker cambió desde la sonda — abortar
+                try:
+                    os.remove(marker_path)
+                except OSError:
+                    pass
+            try:
+                self._create_writer_marker(marker_path, json_module)
+                return True
+            except FileExistsError:
+                return False
 
     # ── Callbacks del stream ───────────────────────────────────────────────
 
