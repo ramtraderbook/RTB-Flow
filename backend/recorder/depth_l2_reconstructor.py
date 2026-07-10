@@ -1,10 +1,19 @@
 """DepthL2Reconstructor — Reconstruye el order book L2 a partir de los
 diffs + checkpoints crudos grabados por `DepthL2RawRecorder`.
 
-Consume los Parquet de:
+Consume los Parquet en DUAL-READ por día (ambos layouts se mergean sin flag
+de formato — en el día del deploy conviven):
 
+    # Layout sharded (actual): un shard por flush dentro de un day-dir
+    data/{symbol}/depth_l2_raw/diff/YYYY-MM-DD/{first_ts}-{last_ts}.{ns}.parquet
+    data/{symbol}/depth_l2_raw/checkpoint/YYYY-MM-DD/{first_ts}-{last_ts}.{ns}.parquet
+    # Layout plano legacy (pre-shard): un archivo por día, hasta expirar
     data/{symbol}/depth_l2_raw/diff/YYYY-MM-DD.parquet
     data/{symbol}/depth_l2_raw/checkpoint/YYYY-MM-DD.parquet
+
+El orden/dedup GLOBAL vive acá (el writer solo ordena/dedupea dentro del
+batch): `load()` re-ordena y dedupea todo en memoria. Los sidecars legacy
+`.recovery_*.parquet` NO se leen — quedan pendientes de revisión manual.
 
 Es PURO y DETERMINÍSTICO: mismas entradas → misma salida, bit a bit. No usa
 wall-clock en la lógica (solo el campo `timestamp` grabado). Sirve para que un
@@ -223,10 +232,16 @@ class DepthL2Reconstructor:
         # (absolute quantities) but would break the pu/prev_u sequence and
         # falsely raise `gap` — it is filtered here, not in the writer.
         diffs = self._drop_adjacent_duplicates(
-            diffs, key=lambda d: (d["ts"], d["U"], d["u"], d["pu"])
+            diffs,
+            key=lambda d: (d["ts"], d["U"], d["u"], d["pu"]),
+            payload=lambda d: (d["bids"], d["asks"]),
+            label="diff",
         )
         checkpoints = self._drop_adjacent_duplicates(
-            checkpoints, key=lambda c: (c["ts"], c["last_u"])
+            checkpoints,
+            key=lambda c: (c["ts"], c["last_u"]),
+            payload=lambda c: (c["bids"], c["asks"]),
+            label="checkpoint",
         )
 
         self._diffs = diffs
@@ -235,16 +250,33 @@ class DepthL2Reconstructor:
         self._diff_ts = [d["ts"] for d in diffs]
 
     @staticmethod
-    def _drop_adjacent_duplicates(rows: list[dict], key) -> list[dict]:
-        """Drop rows whose key equals the previous row's (list already sorted)."""
+    def _drop_adjacent_duplicates(rows: list[dict], key, payload=None,
+                                  label: str = "") -> list[dict]:
+        """Drop rows whose key equals the previous row's (list already sorted).
+
+        W14: la semántica es keep-first SIEMPRE, pero un duplicado descartado
+        cuyo `payload` difiere del conservado ya no es el caso benigno del
+        requeue exacto — se cuenta y se loguea UNA sola vez por load()
+        (rate-limit natural), sin cambiar qué fila se conserva.
+        """
         out: list[dict] = []
         prev_key = None
+        divergent = 0
         for row in rows:
             k = key(row)
             if k == prev_key:
+                if payload is not None and out and payload(row) != payload(out[-1]):
+                    divergent += 1
                 continue
             prev_key = k
             out.append(row)
+        if divergent:
+            logger.warning(
+                "DepthL2Reconstructor: %d duplicado(s) '%s' descartados con payload distinto "
+                "al conservado (misma identidad, contenido divergente) — keep-first se mantiene, "
+                "pero esto NO es un requeue exacto benigno; revisar la fuente",
+                divergent, label,
+            )
         return out
 
     def _candidate_files(self, base_dir: str, date_str: str,

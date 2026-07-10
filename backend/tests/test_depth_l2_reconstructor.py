@@ -874,3 +874,57 @@ def test_missing_data_graceful(tmp_path):
     grid = r.iter_reconstructed_grid(_BASE_MS, _BASE_MS + 3_000, 1_000, 100.0)
     assert len(grid) == 4
     assert all(c["buckets"] == {} and c["mid"] is None for c in grid)
+
+
+def test_read_dedup_logs_divergent_payload_duplicates(tmp_path, caplog):
+    """W14: el dedup en lectura (keep-first) debe LOGUEAR cuando el duplicado
+    descartado tiene un payload DISTINTO al conservado — un requeue exacto es
+    benigno, pero payloads distintos bajo la misma identidad son pérdida
+    silenciosa de información. La semántica keep-first NO cambia."""
+    import logging
+
+    base = os.path.join(str(tmp_path), "btcusdt", "depth_l2_raw")
+    diff_dir = os.path.join(base, "diff")
+    ts = _BASE_MS + 1_000
+
+    def _row(bid_qty: float) -> dict:
+        return {
+            "timestamp": ts, "U": 10, "u": 10, "pu": 9,
+            "bid_prices": [100.0], "bid_qtys": [bid_qty],
+            "ask_prices": [], "ask_qtys": [],
+        }
+
+    _write_shard(diff_dir, [_row(1.0)], DIFF_COLS)
+    _write_shard(diff_dir, [_row(2.0)], DIFF_COLS)  # misma clave, payload distinto
+
+    r = DepthL2Reconstructor(data_dir=str(tmp_path), symbol="btcusdt")
+    with caplog.at_level(logging.WARNING, logger="backend.recorder.depth_l2_reconstructor"):
+        r.load(ts - 1_000, ts + 1_000)
+
+    assert r.diff_count == 1  # keep-first se mantiene
+    assert any(
+        "payload distinto" in rec.getMessage() for rec in caplog.records
+    ), "un duplicado con payload distinto debe loguearse (W14)"
+
+
+def test_read_dedup_stays_silent_on_exact_duplicates(tmp_path, caplog):
+    """W14 (control): un duplicado EXACTO (caso requeue) no debe loguear."""
+    import logging
+
+    base = os.path.join(str(tmp_path), "btcusdt", "depth_l2_raw")
+    diff_dir = os.path.join(base, "diff")
+    ts = _BASE_MS + 1_000
+    row = {
+        "timestamp": ts, "U": 10, "u": 10, "pu": 9,
+        "bid_prices": [100.0], "bid_qtys": [1.0],
+        "ask_prices": [], "ask_qtys": [],
+    }
+    _write_shard(diff_dir, [row], DIFF_COLS)
+    _write_shard(diff_dir, [dict(row)], DIFF_COLS)
+
+    r = DepthL2Reconstructor(data_dir=str(tmp_path), symbol="btcusdt")
+    with caplog.at_level(logging.WARNING, logger="backend.recorder.depth_l2_reconstructor"):
+        r.load(ts - 1_000, ts + 1_000)
+
+    assert r.diff_count == 1
+    assert not any("payload distinto" in rec.getMessage() for rec in caplog.records)
