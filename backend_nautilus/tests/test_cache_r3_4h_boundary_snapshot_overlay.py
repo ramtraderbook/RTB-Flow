@@ -270,7 +270,15 @@ class TestHtfKeyMatchingCoversInfixTokensAndConfluenceKeys:
         from backend_nautilus.backtest.bar_snapshot_actor import _is_htf_key
 
         assert _is_htf_key("vah_4h", "4h")
-        assert _is_htf_key("val_1D", "1D")
+        # JD-A-R5-011 (contract change): the "1D" leg is now excluded from the
+        # POST overlay UNCONDITIONALLY — the strategy's context-refresh call
+        # fires from the 4h dispatch, strictly BEFORE 1D in `_ALL_TFS` order,
+        # so the fresh replay always reads PRE-1D there. A `_1D`-token key
+        # that the regex alone would still match (like this one) must no
+        # longer be considered an HTF-overlay key at all. See
+        # backend_nautilus/tests/test_cache_r4_fix5_htf_extra_keys_enumeration.py
+        # for the dedicated coverage of this contract.
+        assert not _is_htf_key("val_1D", "1D")
 
     def test_infix_key_matches(self) -> None:
         from backend_nautilus.backtest.bar_snapshot_actor import _is_htf_key
