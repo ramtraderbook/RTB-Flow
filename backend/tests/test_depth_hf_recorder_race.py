@@ -7,7 +7,6 @@ import importlib.util
 import json
 import os
 import pathlib
-from types import SimpleNamespace
 
 
 def _load_depth_hf_module():
@@ -57,9 +56,11 @@ def test_start_rejects_file_exists_race_after_stale_marker_cleanup(tmp_path, mon
 
     monkeypatch.setattr(module.os, "remove", fake_remove)
     monkeypatch.setattr(module.os, "open", fake_open)
+    # Sonda tri-estado compartida: False = PID confirmado muerto (habilita el
+    # sweep del marker stale, que es donde vive la race bajo test).
     monkeypatch.setattr(
-        "subprocess.run",
-        lambda *args, **kwargs: SimpleNamespace(stdout=""),
+        "backend.utils.process_liveness.pid_liveness",
+        lambda pid, timeout_s=5.0: False,
     )
 
     started = asyncio.run(recorder.start())

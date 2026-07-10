@@ -49,6 +49,8 @@ from typing import Any
 
 import pandas as pd
 
+from backend.utils.process_liveness import pid_liveness_async
+
 logger = logging.getLogger(__name__)
 
 # Leading YYYY-MM-DD of a day-stamped parquet: matches BOTH the canonical
@@ -956,15 +958,27 @@ class DepthL2RawRecorder:
                     raw_existing = _json.loads(mf.read())
                 existing, holder_pid = self._normalize_writer_marker_metadata(raw_existing)
                 if holder_pid is not None:
-                    try:
-                        import subprocess as _sp
-                        result = _sp.run(
-                            ["tasklist", "/FI", f"PID eq {holder_pid}", "/NH"],
-                            capture_output=True, text=True, timeout=5,
+                    # Sonda tri-estado compartida (True/False/None), corrida
+                    # off-loop — la versión inline (tasklist bloqueante en el
+                    # event loop, except ⇒ "muerto") era el bug B1/B2 del 8h
+                    # report. NOTA: scripts/supervisor.py mantiene su propia
+                    # copia (_pid_liveness) por ser script standalone sin
+                    # backend.* en sys.path — cambios de semántica van en ambos.
+                    pid_alive = await pid_liveness_async(holder_pid)
+
+                    if pid_alive is None:
+                        # FAIL-CLOSED: liveness indeterminada ⇒ tratar el marker
+                        # como ocupado. NUNCA robar un marker que no se probó
+                        # huérfano (dos writers = parquet irrecuperable). El
+                        # supervisor reintenta /start 3x cada 5s, así que un
+                        # glitch transitorio de la sonda solo demora el arranque.
+                        logger.error(
+                            "DepthL2RawRecorder: liveness del PID holder %d INDETERMINADA "
+                            "(sonda falló/timeout/rc!=0) — fail-closed: se preserva el "
+                            "marker y se rechaza start().",
+                            holder_pid,
                         )
-                        pid_alive = str(holder_pid) in result.stdout
-                    except Exception:
-                        pid_alive = False
+                        return False
 
                     if pid_alive:
                         logger.error(

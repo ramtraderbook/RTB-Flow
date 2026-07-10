@@ -571,7 +571,14 @@ def _pid_liveness(pid: int) -> bool | None:
                 out, or ``tasklist`` returned a non-zero rc. Collapsing this into
                 "dead" is the C1 bug — a transient tooling glitch would then read
                 as "process gone" and let callers clear a still-tracked loop or
-                mistake a failed kill for a successful one."""
+                mistake a failed kill for a successful one.
+
+    NOTA de duplicación deliberada: ``backend/utils/process_liveness.py`` tiene
+    la versión compartida y cross-platform de esta misma sonda (la consumen los
+    writer markers de DepthL2RawRecorder/DepthHFRecorder, fix B1/B2). Este
+    script es standalone y corre SIN el root del repo en ``sys.path`` (no puede
+    importar ``backend.*``), así que mantiene su copia Windows-only. Si cambiás
+    la semántica acá, revisá también la copia compartida (y viceversa)."""
     try:
         result = subprocess.run(
             ["tasklist", "/FI", f"PID eq {pid}", "/NH"],
