@@ -33,6 +33,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import subprocess
 import sys
 import time
@@ -640,6 +641,15 @@ class RunBody(BaseModel):
     # explicit opt-out to the legacy bar_close_heuristic exit model. Default False
     # keeps the tick default unchanged; only appends --legacy-bar-exits when True.
     legacy_bar_exits: bool = False
+    # Fidelity & stress knobs. Previously CLI-only, which meant every run
+    # launched from the UI was silently pinned to the zero-latency,
+    # taker-only, no-parity-check baseline.
+    maker_fees_pct: float = 0.02
+    latency_ms: float = 0.0
+    insert_latency_ms: float = 0.0
+    cancel_latency_ms: float = 0.0
+    imbalance_warmup_days: int = 0
+    parity_report: bool = False
 
 
 @router.post("/run")
@@ -744,6 +754,23 @@ async def run_backtest(body: RunBody, response: Response) -> dict:
         )
     if body.max_ticks is not None and body.max_ticks < 1:
         raise HTTPException(status_code=400, detail="max_ticks must be >= 1 when provided")
+    if body.maker_fees_pct < 0 or body.maker_fees_pct > 1:
+        raise HTTPException(status_code=400, detail="maker_fees_pct must be between 0 and 1")
+    for _name, _value in (
+        ("latency_ms", body.latency_ms),
+        ("insert_latency_ms", body.insert_latency_ms),
+        ("cancel_latency_ms", body.cancel_latency_ms),
+    ):
+        if _value < 0 or _value > 60_000:
+            raise HTTPException(
+                status_code=400,
+                detail=f"{_name} must be between 0 and 60000 milliseconds",
+            )
+    if body.imbalance_warmup_days < 0 or body.imbalance_warmup_days > 365:
+        raise HTTPException(
+            status_code=400,
+            detail="imbalance_warmup_days must be between 0 and 365",
+        )
 
     # Resolve cache request (may raise 400 on illegal combinations)
     resolved_cache_mode, resolved_cache_dir, cache_warnings = _resolve_cache_request(body)
@@ -799,6 +826,7 @@ async def run_backtest(body: RunBody, response: Response) -> dict:
         "--leverage", str(body.leverage),
         "--slippage-pct", str(body.slippage_pct),
         "--fees-pct", str(body.fees_pct),
+        "--maker-fees-pct", str(body.maker_fees_pct),
         "--execution-mode", body.execution_mode,
         "--planner-mode", body.planner_mode,
         "--output", str(run.out_dir),
@@ -813,6 +841,20 @@ async def run_backtest(body: RunBody, response: Response) -> dict:
     # none: no cache flags
     if body.legacy_bar_exits:
         cmd.append("--legacy-bar-exits")
+    # Latency is modelled on the fresh replay venue only; the Cribado cache has
+    # no venue to delay, so passing the flag there would be a silent no-op that
+    # makes the run look more conservative than it is.
+    if resolved_cache_mode != "nautilus_native":
+        if body.latency_ms > 0:
+            cmd.extend(["--latency-ms", str(body.latency_ms)])
+        if body.insert_latency_ms > 0:
+            cmd.extend(["--insert-latency-ms", str(body.insert_latency_ms)])
+        if body.cancel_latency_ms > 0:
+            cmd.extend(["--cancel-latency-ms", str(body.cancel_latency_ms)])
+    if body.imbalance_warmup_days > 0:
+        cmd.extend(["--imbalance-warmup-days", str(body.imbalance_warmup_days)])
+    if body.parity_report:
+        cmd.append("--parity-report")
     env = {**os.environ, "PYTHONIOENCODING": "utf-8"}
 
     try:
@@ -1092,6 +1134,33 @@ async def delete_run(run_id: str) -> dict:
 
     _RUNS.pop(run_id, None)
     return {"deleted": run_id}
+
+
+@router.get("/data-range")
+async def get_data_range() -> dict:
+    """Report which aggTrades days exist on disk.
+
+    Returns the full day list, not just min/max: the archive can have internal
+    holes, and a UI that clamps a date picker to [min, max] would happily let
+    the user select a gap and only discover it after a wasted replay.
+    """
+    agg_dir = _DATA_DIR / "btcusdt" / "aggTrades"
+    if not agg_dir.is_dir():
+        return {"min_date": None, "max_date": None, "available_days": 0, "days": []}
+
+    pattern = re.compile(r"^(\d{4}-\d{2}-\d{2})\.parquet$")
+    days = sorted(
+        m.group(1) for m in (pattern.match(f.name) for f in agg_dir.iterdir()) if m
+    )
+    if not days:
+        return {"min_date": None, "max_date": None, "available_days": 0, "days": []}
+
+    return {
+        "min_date": days[0],
+        "max_date": days[-1],
+        "available_days": len(days),
+        "days": days,
+    }
 
 
 @router.get("/strategies")
