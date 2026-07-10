@@ -110,13 +110,14 @@ function makeJsonResponse(body, ok = true) {
   return { ok, status: ok ? 200 : 400, json: async () => body }
 }
 
-function makeFetch({ trades = MOCK_TRADES } = {}) {
+function makeFetch({ trades = MOCK_TRADES, dataRange = { min_date: '2026-01-01', max_date: '2026-06-30', available_days: 181, days: ['2026-03-10'] } } = {}) {
   const result = { ...MOCK_RESULT, trades }
   return vi.fn(async (url, init) => {
     const path = typeof url === 'string' ? url : url.toString()
     const method = (init?.method ?? 'GET').toUpperCase()
 
     // Most specific patterns first to avoid substring collisions
+    if (path.includes('/data-range')) return makeJsonResponse(dataRange)
     if (path.includes('/runs/run-001/result')) return makeJsonResponse(result)
     if (path.includes('/runs/run-001/status')) {
       return makeJsonResponse({
@@ -233,6 +234,72 @@ describe('NautilusPanel', () => {
     expect(screen.getByText('BY MARKET MODE')).toBeInTheDocument()
   })
 
+  it('does not switch away from a live run when a history row is clicked (FIX-3)', async () => {
+    const seen = { oldResult: false }
+    global.fetch = vi.fn(async (url, init) => {
+      const path = typeof url === 'string' ? url : url.toString()
+      const method = (init?.method ?? 'GET').toUpperCase()
+
+      if (path.includes('/runs/run-old/result')) {
+        seen.oldResult = true
+        return makeJsonResponse({ run_id: 'run-old', strategy: 'old_strat', trades: [], metrics: {} })
+      }
+      if (path.includes('/runs/run-live/status')) {
+        return makeJsonResponse({
+          status: 'running',
+          progress_pct: 10,
+          strategy: 'momentum_long.yaml',
+          date_from: '2026-03-10',
+          date_to: '2026-03-10',
+        })
+      }
+      if (path.endsWith('/run') && method === 'POST') {
+        return makeJsonResponse({
+          run_id: 'run-live',
+          status: 'running',
+          strategy: 'momentum_long.yaml',
+          date_from: '2026-03-10',
+          date_to: '2026-03-10',
+        })
+      }
+      if (path.endsWith('/strategies')) return makeJsonResponse({ strategies: ['momentum_long.yaml'] })
+      if (path.endsWith('/runs')) {
+        return makeJsonResponse([
+          {
+            run_id: 'run-old',
+            status: 'done',
+            strategy: 'old_strat',
+            date_from: '2026-03-01',
+            date_to: '2026-03-01',
+            result_class: 'VALIDATED',
+          },
+        ])
+      }
+      return makeJsonResponse({}, false)
+    })
+
+    render(<NautilusPanel />)
+    await screen.findByText('momentum_long.yaml')
+    // The finished run shows in history and is selectable while idle.
+    const idleRow = await screen.findByText('old_strat')
+    expect(idleRow.closest('button')).not.toBeDisabled()
+
+    // Launch a run — it stays 'running' (poll callback captured, never fired).
+    fireEvent.click(screen.getByRole('button', { name: 'RUN BACKTEST' }))
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: 'RUNNING…' })).toBeDisabled()
+    })
+
+    // History rows go inert; clicking one must NOT repoint runId or fetch its result.
+    const liveRow = screen.getByText('old_strat').closest('button')
+    expect(liveRow).toBeDisabled()
+    fireEvent.click(liveRow)
+
+    expect(seen.oldResult).toBe(false)
+    // RUN stays disabled — no double-launch, poll target unchanged.
+    expect(screen.getByRole('button', { name: 'RUNNING…' })).toBeDisabled()
+  })
+
   it('renders TRADES (0) section with an explicit empty-state message when result has 0 trades', async () => {
     global.fetch = makeFetch({ trades: [] })
 
@@ -244,5 +311,28 @@ describe('NautilusPanel', () => {
     expect(screen.getByText('METRICS')).toBeInTheDocument()
     expect(screen.getByText('TRADES (0)')).toBeInTheDocument()
     expect(screen.getByText(/strategy opened no positions/i)).toBeInTheDocument()
+  })
+
+  // RA2-001: a /data-range that reports zero days (empty archive OR the
+  // endpoint's fail-soft OSError shape) must not be read as "all covered".
+  it('treats a zero-day data-range as coverage-unknown, not full coverage', async () => {
+    global.fetch = makeFetch({
+      dataRange: { min_date: null, max_date: null, available_days: 0, days: [] },
+    })
+
+    render(<NautilusPanel />)
+
+    expect(
+      await screen.findByText(/Data coverage could not be checked/i),
+    ).toBeInTheDocument()
+  })
+
+  it('treats a populated data-range as coverage-known', async () => {
+    render(<NautilusPanel />)
+
+    await waitFor(() =>
+      expect(screen.getByRole('button', { name: 'RUN BACKTEST' })).toBeEnabled(),
+    )
+    expect(screen.queryByText(/Data coverage could not be checked/i)).toBeNull()
   })
 })

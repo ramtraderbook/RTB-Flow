@@ -1,0 +1,1202 @@
+/**
+ * ConfigForm — the entire left column of the Nautilus backtester.
+ *
+ * The point of this form is trust: before a single tick is replayed, the trader
+ * can read exactly what class of result the current configuration can produce
+ * and why. Every disabled control explains itself, every ignored field says so,
+ * and the RUN button never greys out in silence.
+ *
+ * The component is controlled: NautilusPanel owns the `config` object so that a
+ * preset applied here, or the "promote" call-to-action fired from the results
+ * panel, both flow through the same single source of truth.
+ */
+
+import { useEffect, useState } from 'react'
+import type { ReactNode } from 'react'
+import InfoTooltip from '../InfoTooltip'
+import {
+  PRESETS,
+  matchPreset,
+  missingDays,
+  predictResultClass,
+  slippageRelevance,
+  makerFeeRelevance,
+  latencyRelevance,
+  configProblems,
+  RESULT_CLASS_META,
+  type Preset,
+  type DoctrineConfig,
+  type ExecutionMode,
+  type PlannerMode,
+  type CacheMode,
+  type Severity,
+} from './nautilusDoctrine'
+import {
+  EXECUTION_MODE_OPTIONS,
+  PLANNER_MODE_OPTIONS,
+  CACHE_MODE_OPTIONS,
+  FIELD_HELP,
+  PLANNER_MODE_INTRO,
+  LADDER_INTRO,
+  type OptionHelp,
+} from './nautilusHelp'
+import type { RunRequest, DataRange, ValidationResult } from './nautilusApi'
+import { listStrategies, validateYaml } from './nautilusApi'
+import { numericParamsValid } from '../../utils/numericGuards'
+
+// ── Config shape ──────────────────────────────────────────────────────────────
+
+export type TabId = 'saved' | 'yaml'
+
+/**
+ * The full form state. Numeric fields are kept as strings because that is what
+ * an <input> holds — an empty field is "" (not NaN), and only the payload
+ * builder coerces to numbers.
+ */
+export interface FormConfig {
+  activeTab: TabId
+  strategy: string
+  yamlContent: string
+  dateFrom: string
+  dateTo: string
+  capital: string
+  leverage: string
+  slippagePct: string
+  feesPct: string
+  makerFeesPct: string
+  executionMode: ExecutionMode
+  plannerMode: PlannerMode
+  cacheMode: CacheMode
+  cacheDir: string
+  maxTicks: string
+  legacyBarExits: boolean
+  parityReport: boolean
+  imbalanceWarmupDays: string
+  latencyMs: string
+  insertLatencyMs: string
+  cancelLatencyMs: string
+}
+
+export const DEFAULT_CACHE_DIR = 'data/nautilus_indicator_cache/btcusdt_precise'
+
+export const DEFAULT_CONFIG: FormConfig = {
+  activeTab: 'saved',
+  strategy: '',
+  yamlContent: '',
+  dateFrom: '2026-03-10',
+  dateTo: '2026-03-10',
+  capital: '500',
+  leverage: '5',
+  slippagePct: '0.01',
+  feesPct: '0.055',
+  makerFeesPct: '0.02',
+  executionMode: 'nautilus_trade_fill',
+  plannerMode: 'warn',
+  cacheMode: 'none',
+  cacheDir: '',
+  maxTicks: '',
+  legacyBarExits: false,
+  parityReport: false,
+  imbalanceWarmupDays: '',
+  latencyMs: '0',
+  insertLatencyMs: '0',
+  cancelLatencyMs: '0',
+}
+
+/** Reduce the form to the subset the doctrine reasons about. */
+export function toDoctrine(
+  cfg: FormConfig,
+  daysMissing: string[],
+  coverageKnown = true,
+): DoctrineConfig {
+  const ticks = cfg.maxTicks.trim() === '' ? null : parseInt(cfg.maxTicks, 10)
+  const warmup = cfg.imbalanceWarmupDays.trim() === '' ? 0 : parseInt(cfg.imbalanceWarmupDays, 10) || 0
+  return {
+    executionMode: cfg.executionMode,
+    plannerMode: cfg.plannerMode,
+    cacheMode: cfg.cacheMode,
+    maxTicks: Number.isFinite(ticks as number) ? (ticks as number) : null,
+    latencyMs: parseFloat(cfg.latencyMs) || 0,
+    legacyBarExits: cfg.legacyBarExits,
+    parityReport: cfg.parityReport,
+    daysMissing,
+    coverageKnown,
+    insertLatencyMs: parseFloat(cfg.insertLatencyMs) || 0,
+    cancelLatencyMs: parseFloat(cfg.cancelLatencyMs) || 0,
+    imbalanceWarmupDays: warmup,
+  }
+}
+
+/** Apply a promotion-ladder preset without touching strategy/date/param fields. */
+export function applyPreset(cfg: FormConfig, preset: Preset): FormConfig {
+  return {
+    ...cfg,
+    executionMode: preset.config.executionMode,
+    plannerMode: preset.config.plannerMode,
+    cacheMode: preset.config.cacheMode,
+    maxTicks: preset.config.maxTicks == null ? '' : String(preset.config.maxTicks),
+    latencyMs: String(preset.config.latencyMs),
+    legacyBarExits: preset.config.legacyBarExits,
+    parityReport: preset.config.parityReport,
+    // FIX-8: a preset is a known state — reset ALL fidelity-vs-baseline knobs so a
+    // leftover insert/cancel latency or warmup can't survive an apply. Maker fee is
+    // intentionally left untouched (it is a user economic input, not a baseline knob).
+    insertLatencyMs: String(preset.config.insertLatencyMs),
+    cancelLatencyMs: String(preset.config.cancelLatencyMs),
+    imbalanceWarmupDays:
+      preset.config.imbalanceWarmupDays > 0 ? String(preset.config.imbalanceWarmupDays) : '',
+    cacheDir: preset.config.cacheMode === 'nautilus_native' ? DEFAULT_CACHE_DIR : '',
+  }
+}
+
+/** Build the typed request body the backend expects. */
+export function buildRunRequest(cfg: FormConfig): RunRequest {
+  const ticks = cfg.maxTicks.trim() === '' ? null : parseInt(cfg.maxTicks, 10)
+  const body: RunRequest = {
+    date_from: cfg.dateFrom,
+    date_to: cfg.dateTo,
+    capital: parseFloat(cfg.capital),
+    leverage: parseInt(cfg.leverage, 10),
+    slippage_pct: parseFloat(cfg.slippagePct),
+    fees_pct: parseFloat(cfg.feesPct),
+    execution_mode: cfg.executionMode,
+    planner_mode: cfg.plannerMode,
+    max_ticks: ticks,
+    cache_mode: cfg.cacheMode,
+    legacy_bar_exits: cfg.legacyBarExits,
+    parity_report: cfg.parityReport,
+    maker_fees_pct: parseFloat(cfg.makerFeesPct) || 0,
+    latency_ms: parseFloat(cfg.latencyMs) || 0,
+    insert_latency_ms: parseFloat(cfg.insertLatencyMs) || 0,
+    cancel_latency_ms: parseFloat(cfg.cancelLatencyMs) || 0,
+    imbalance_warmup_days:
+      cfg.imbalanceWarmupDays.trim() === '' ? 0 : parseInt(cfg.imbalanceWarmupDays, 10) || 0,
+  }
+  if (cfg.activeTab === 'saved') body.strategy = cfg.strategy
+  else body.yaml_content = cfg.yamlContent
+  if (cfg.cacheMode === 'nautilus_native' && cfg.cacheDir.trim()) {
+    body.cache_dir = cfg.cacheDir.trim()
+  }
+  return body
+}
+
+/** Every numeric field that is filled in but not a usable number. */
+function numericFieldIssues(cfg: FormConfig): string[] {
+  const out: string[] = []
+  const check = (raw: string, name: string, min: number, int = false) => {
+    if (raw.trim() === '') return
+    const n = int ? parseInt(raw, 10) : parseFloat(raw)
+    if (!Number.isFinite(n) || n < min) out.push(`${name} must be a number of at least ${min}.`)
+  }
+  check(cfg.makerFeesPct, 'Maker fee', 0)
+  check(cfg.maxTicks, 'Max Ticks', 1, true)
+  check(cfg.latencyMs, 'Latency', 0)
+  check(cfg.insertLatencyMs, 'Extra submit latency', 0)
+  check(cfg.cancelLatencyMs, 'Extra cancel latency', 0)
+  check(cfg.imbalanceWarmupDays, 'Imbalance warmup', 0, true)
+  // FIX-11: numericParamsValid accepts a fractional leverage (parseFloat), but
+  // buildRunRequest sends parseInt — "5.9" would silently become 5. Reject it.
+  if (cfg.leverage.trim() !== '') {
+    const lev = parseFloat(cfg.leverage)
+    if (Number.isFinite(lev) && !Number.isInteger(lev)) out.push('Leverage must be a whole number.')
+  }
+  return out
+}
+
+// ── Shared style helpers (tokens only) ─────────────────────────────────────────
+
+const MONO = 'var(--font-mono)'
+
+const SEV_COLOR: Record<Severity, string> = {
+  ok: 'var(--color-positive)',
+  info: 'var(--color-focus-ring)',
+  warn: 'var(--color-warning)',
+  danger: 'var(--color-negative)',
+}
+
+const inputStyle: React.CSSProperties = {
+  background: 'var(--color-bg)',
+  border: '1px solid var(--color-border)',
+  borderRadius: 4,
+  color: 'var(--color-text)',
+  padding: '4px 8px',
+  fontFamily: MONO,
+  fontSize: 12,
+  width: '100%',
+  boxSizing: 'border-box',
+}
+
+const labelStyle: React.CSSProperties = {
+  display: 'flex',
+  alignItems: 'center',
+  gap: 5,
+  color: 'var(--color-text-secondary)',
+  marginBottom: 3,
+  fontSize: 11,
+}
+
+function SectionHeader({ children }: { children: ReactNode }) {
+  return (
+    <div
+      style={{
+        marginTop: 12,
+        marginBottom: 6,
+        paddingBottom: 3,
+        borderBottom: '1px solid var(--color-border)',
+        color: 'var(--color-text-secondary)',
+        fontSize: 11,
+        letterSpacing: '0.06em',
+      }}
+    >
+      {children}
+    </div>
+  )
+}
+
+function Badge({ tone, children }: { tone: string; children: ReactNode }) {
+  return (
+    <span
+      style={{
+        display: 'inline-block',
+        padding: '2px 7px',
+        borderRadius: 4,
+        border: `1px solid ${tone}`,
+        color: tone,
+        fontSize: 10,
+        fontWeight: 'bold',
+        letterSpacing: '0.05em',
+      }}
+    >
+      {children}
+    </span>
+  )
+}
+
+function Callout({
+  tone,
+  children,
+}: {
+  tone: 'warn' | 'danger' | 'info'
+  children: ReactNode
+}) {
+  const color =
+    tone === 'danger'
+      ? 'var(--color-negative)'
+      : tone === 'warn'
+        ? 'var(--color-warning)'
+        : 'var(--color-focus-ring)'
+  return (
+    <div
+      style={{
+        marginTop: 8,
+        padding: '6px 9px',
+        borderRadius: 4,
+        border: `1px solid ${color}`,
+        color,
+        fontSize: 10,
+        lineHeight: 1.5,
+        whiteSpace: 'pre-wrap',
+      }}
+    >
+      {children}
+    </div>
+  )
+}
+
+/** A select whose selected option carries help text (summary + tooltip). */
+function HelpSelect<T extends string>({
+  title,
+  value,
+  onChange,
+  options,
+  disabled,
+  intro,
+}: {
+  title: string
+  value: T
+  onChange: (v: T) => void
+  options: Record<T, OptionHelp>
+  disabled: boolean
+  intro?: ReactNode
+}) {
+  const selected = options[value]
+  return (
+    <div>
+      {intro && (
+        <div style={{ color: 'var(--color-text-muted)', fontSize: 10, lineHeight: 1.5, marginBottom: 5 }}>
+          {intro}
+        </div>
+      )}
+      <div style={labelStyle}>
+        <span>{title}</span>
+        <InfoTooltip
+          content={
+            <div style={{ color: 'var(--color-text)', lineHeight: 1.55 }}>
+              <div style={{ marginBottom: 6 }}>{selected.detail}</div>
+              <div style={{ color: 'var(--color-text-secondary)' }}>
+                <strong>Pick this when:</strong> {selected.pickWhen}
+              </div>
+            </div>
+          }
+        />
+      </div>
+      <select
+        value={value}
+        disabled={disabled}
+        onChange={(e) => onChange(e.target.value as T)}
+        style={{ ...inputStyle, cursor: disabled ? 'not-allowed' : 'pointer' }}
+      >
+        {(Object.values(options) as OptionHelp[]).map((opt) => (
+          <option key={opt.value} value={opt.value} disabled={opt.disabled}>
+            {opt.label}
+            {opt.disabled ? ' — unavailable' : ''}
+          </option>
+        ))}
+      </select>
+      <div style={{ color: 'var(--color-text-muted)', fontSize: 10, marginTop: 3, lineHeight: 1.4 }}>
+        {selected.summary}
+      </div>
+    </div>
+  )
+}
+
+/** A numeric field that can dim + explain itself when the mode ignores it. */
+function NumberField({
+  helpKey,
+  value,
+  onChange,
+  disabled,
+  inactive,
+  min,
+  step,
+  placeholder,
+}: {
+  helpKey: keyof typeof FIELD_HELP
+  value: string
+  onChange: (v: string) => void
+  disabled: boolean
+  inactive?: { active: boolean; reason?: string }
+  min?: string
+  step?: string
+  placeholder?: string
+}) {
+  const help = FIELD_HELP[helpKey]
+  const dead = inactive && !inactive.active
+  return (
+    <div style={{ opacity: dead ? 0.45 : 1 }}>
+      <div style={labelStyle}>
+        <span>{help.title}</span>
+        <InfoTooltip
+          content={
+            <div style={{ color: 'var(--color-text)', lineHeight: 1.55 }}>
+              <div style={{ marginBottom: 6 }}>{help.detail}</div>
+              <div style={{ color: 'var(--color-text-secondary)' }}>
+                <strong>Set it when:</strong> {help.pickWhen}
+              </div>
+            </div>
+          }
+        />
+      </div>
+      <input
+        type="number"
+        value={value}
+        min={min}
+        step={step}
+        placeholder={placeholder}
+        disabled={disabled || dead}
+        onChange={(e) => onChange(e.target.value)}
+        style={inputStyle}
+      />
+      {dead && inactive?.reason && (
+        <div style={{ color: 'var(--color-text-muted)', fontSize: 10, marginTop: 3, lineHeight: 1.4 }}>
+          {inactive.reason}
+        </div>
+      )}
+    </div>
+  )
+}
+
+// ── Props ──────────────────────────────────────────────────────────────────────
+
+interface ConfigFormProps {
+  config: FormConfig
+  onChange: (patch: Partial<FormConfig>) => void
+  onRun: (payload: RunRequest) => void
+  onCancel: () => void
+  isRunning: boolean
+  launching: boolean
+  dataRange: DataRange | null
+  /**
+   * Whether the data-coverage day list was successfully loaded. When false the
+   * trust preview cannot rule out missing days (FIX-1). Defaults to true.
+   */
+  coverageKnown?: boolean
+  launchError: string | null
+}
+
+// ── Component ────────────────────────────────────────────────────────────────
+
+export default function ConfigForm({
+  config,
+  onChange,
+  onRun,
+  onCancel,
+  isRunning,
+  launching,
+  dataRange,
+  coverageKnown = true,
+  launchError,
+}: ConfigFormProps) {
+  const [strategies, setStrategies] = useState<string[]>([])
+  const [validationResult, setValidationResult] = useState<ValidationResult | null>(null)
+  const [validating, setValidating] = useState(false)
+  const [clipboardError, setClipboardError] = useState<string | null>(null)
+
+  // Load saved strategies once.
+  useEffect(() => {
+    let cancelled = false
+    listStrategies()
+      .then((list) => {
+        if (cancelled) return
+        setStrategies(list)
+        if (list.length > 0 && !config.strategy) onChange({ strategy: list[0] })
+      })
+      .catch(() => {})
+    return () => {
+      cancelled = true
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
+
+  // ── Derived doctrine state ────────────────────────────────────────────────
+  const daysMissing = missingDays(config.dateFrom, config.dateTo, dataRange?.days || [])
+  const doctrine = toDoctrine(config, daysMissing, coverageKnown)
+  const prediction = predictResultClass(doctrine)
+  const meta = RESULT_CLASS_META[prediction.resultClass]
+  const activePreset = matchPreset(doctrine)
+  const problems = configProblems(doctrine)
+  const problemErrors = problems.filter((p) => p.severity === 'error')
+  const problemWarnings = problems.filter((p) => p.severity === 'warning')
+
+  const slip = slippageRelevance(doctrine)
+  const makerFee = makerFeeRelevance(doctrine)
+  const latency = latencyRelevance(doctrine)
+
+  const dateRangeInverted =
+    Boolean(config.dateFrom) && Boolean(config.dateTo) && config.dateFrom > config.dateTo
+  const numericOk = numericParamsValid({
+    capital: config.capital,
+    leverage: config.leverage,
+    slippagePct: config.slippagePct,
+    feesPct: config.feesPct,
+  })
+  const numericIssues = numericFieldIssues(config)
+
+  // ── RUN readiness: every reason gathered as a sentence ────────────────────
+  const runReasons: string[] = []
+  if (launching) runReasons.push('A launch is already in progress.')
+  if (isRunning) runReasons.push('A backtest is already running.')
+  if (config.activeTab === 'saved' && !config.strategy) runReasons.push('Select a saved strategy.')
+  if (config.activeTab === 'yaml' && !config.yamlContent.trim())
+    runReasons.push('Paste a YAML strategy into the editor.')
+  if (config.activeTab === 'yaml' && config.yamlContent.trim() && !validationResult)
+    runReasons.push('Validate the YAML before running.')
+  if (config.activeTab === 'yaml' && validationResult && !validationResult.valid)
+    runReasons.push('The YAML is invalid — fix the errors listed above.')
+  if (!numericOk)
+    runReasons.push('Capital, leverage, slippage and taker fee must all be valid non-negative numbers.')
+  // FIX-9: an empty maker fee is coerced to 0 in buildRunRequest → free TP fills →
+  // inflated PnL. Block RUN with a named reason instead of silently sending 0.
+  if (config.makerFeesPct.trim() === '') runReasons.push('Maker fee is empty.')
+  if (dateRangeInverted) runReasons.push('"From" must fall on or before "To".')
+  for (const issue of numericIssues) runReasons.push(issue)
+  for (const err of problemErrors) runReasons.push(err.message)
+
+  const runDisabled = runReasons.length > 0
+
+  // ── YAML editor actions ───────────────────────────────────────────────────
+  const handlePaste = () => {
+    setClipboardError(null)
+    navigator.clipboard
+      .readText()
+      .then((text) => {
+        onChange({ yamlContent: text })
+        setValidationResult(null)
+      })
+      .catch(() => setClipboardError('Clipboard read failed — paste manually into the editor.'))
+  }
+  const handleCopy = () => {
+    if (config.yamlContent) navigator.clipboard.writeText(config.yamlContent).catch(() => {})
+  }
+  const handleClear = () => {
+    onChange({ yamlContent: '' })
+    setValidationResult(null)
+  }
+  const handleValidate = async () => {
+    if (!config.yamlContent.trim()) return
+    setValidating(true)
+    setValidationResult(null)
+    try {
+      const data = await validateYaml(config.yamlContent)
+      setValidationResult(data)
+    } catch (e) {
+      setValidationResult({
+        valid: false,
+        errors: [`Validation request failed: ${(e as Error).message}`],
+        warnings: [],
+        strategy_name: null,
+      })
+    } finally {
+      setValidating(false)
+    }
+  }
+
+  const handleRunClick = () => {
+    if (runDisabled) return
+    onRun(buildRunRequest(config))
+  }
+
+  const smallBtn = (tone: string): React.CSSProperties => ({
+    padding: '3px 10px',
+    borderRadius: 4,
+    border: `1px solid ${tone}`,
+    background: 'transparent',
+    color: tone,
+    fontFamily: MONO,
+    fontSize: 11,
+    cursor: 'pointer',
+    letterSpacing: '0.05em',
+  })
+
+  return (
+    <div style={{ fontFamily: MONO, fontSize: 12, color: 'var(--color-text)' }}>
+      {/* ── Onboarding: the promotion ladder, explained once ────────────── */}
+      <details style={{ marginBottom: 8 }}>
+        <summary
+          style={{
+            cursor: 'pointer',
+            userSelect: 'none',
+            color: 'var(--color-text-secondary)',
+            fontSize: 11,
+            letterSpacing: '0.06em',
+          }}
+        >
+          What am I looking at?
+        </summary>
+        <div
+          style={{
+            marginTop: 6,
+            padding: '8px 10px',
+            borderRadius: 4,
+            border: '1px solid var(--color-border)',
+            color: 'var(--color-text-muted)',
+            fontSize: 10,
+            lineHeight: 1.5,
+          }}
+        >
+          {LADDER_INTRO}
+        </div>
+      </details>
+
+      {/* ── Tab bar ─────────────────────────────────────────────────────── */}
+      <div style={{ display: 'flex', borderBottom: '1px solid var(--color-border)', marginBottom: 6 }}>
+        {(
+          [
+            ['saved', 'Saved Strategy', 'Run a strategy already saved on the server.'],
+            ['yaml', 'YAML Direct', 'Paste raw YAML to test a strategy before you save it.'],
+          ] as Array<[TabId, string, string]>
+        ).map(([id, label, desc]) => {
+          const active = config.activeTab === id
+          return (
+            <button
+              key={id}
+              onClick={() => onChange({ activeTab: id })}
+              title={desc}
+              style={{
+                padding: '5px 12px',
+                fontSize: 11,
+                fontFamily: MONO,
+                cursor: 'pointer',
+                border: 'none',
+                borderBottom: active
+                  ? '2px solid var(--color-focus-ring)'
+                  : '2px solid transparent',
+                background: 'transparent',
+                color: active ? 'var(--color-focus-ring)' : 'var(--color-text-muted)',
+                fontWeight: active ? 'bold' : 'normal',
+                letterSpacing: '0.05em',
+                marginBottom: -1,
+              }}
+            >
+              {label}
+            </button>
+          )
+        })}
+      </div>
+      <div style={{ color: 'var(--color-text-muted)', fontSize: 10, marginBottom: 4 }}>
+        {config.activeTab === 'saved'
+          ? 'Run a strategy already saved on the server.'
+          : 'Paste raw YAML to test a strategy before you save it.'}
+      </div>
+
+      {/* ── Presets ─────────────────────────────────────────────────────── */}
+      <SectionHeader>PRESET</SectionHeader>
+      <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
+        {PRESETS.map((preset) => {
+          const isActive = activePreset?.id === preset.id
+          return (
+            <button
+              key={preset.id}
+              onClick={() => onChange(applyPreset(config, preset))}
+              disabled={isRunning}
+              style={{
+                textAlign: 'left',
+                padding: '5px 9px',
+                borderRadius: 5,
+                border: isActive
+                  ? '1px solid var(--color-focus-ring)'
+                  : '1px solid var(--color-border)',
+                background: isActive ? 'var(--color-row-alt)' : 'transparent',
+                color: 'var(--color-text)',
+                fontFamily: MONO,
+                cursor: isRunning ? 'not-allowed' : 'pointer',
+              }}
+            >
+              <span style={{ display: 'flex', alignItems: 'center', gap: 5 }}>
+                <span style={{ fontSize: 11, fontWeight: 'bold' }}>{preset.name}</span>
+                <InfoTooltip
+                  content={
+                    <div style={{ color: 'var(--color-text)', lineHeight: 1.55 }}>
+                      <div style={{ marginBottom: 6 }}>
+                        <strong>When:</strong> {preset.when}
+                      </div>
+                      <div style={{ color: 'var(--color-text-secondary)' }}>
+                        <strong>Yields:</strong> {preset.yields}
+                      </div>
+                    </div>
+                  }
+                />
+              </span>
+              <span style={{ display: 'block', fontSize: 9, color: 'var(--color-text-muted)' }}>
+                {preset.tagline}
+              </span>
+            </button>
+          )
+        })}
+        <span style={{ fontSize: 10, color: 'var(--color-text-muted)' }}>
+          {activePreset ? `Preset: ${activePreset.name}` : 'Custom configuration'}
+        </span>
+      </div>
+
+      {/* ── Trust preview ───────────────────────────────────────────────── */}
+      <SectionHeader>TRUST PREVIEW</SectionHeader>
+      <div
+        style={{
+          padding: '9px 10px',
+          borderRadius: 6,
+          border: `1px solid ${SEV_COLOR[meta.severity]}`,
+        }}
+      >
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 6 }}>
+          <Badge tone={SEV_COLOR[meta.severity]}>{prediction.resultClass}</Badge>
+          <span style={{ color: 'var(--color-text)', fontSize: 11, fontWeight: 'bold' }}>
+            {meta.headline}
+          </span>
+        </div>
+        {prediction.reasons.length > 0 && (
+          <ul style={{ margin: '0 0 4px', paddingLeft: 16, lineHeight: 1.5 }}>
+            {prediction.reasons.map((r, i) => (
+              <li key={i} style={{ color: 'var(--color-text-secondary)', fontSize: 10 }}>
+                {r}
+              </li>
+            ))}
+          </ul>
+        )}
+        {!prediction.certain && prediction.demotionRisks.length > 0 && (
+          <>
+            <div style={{ color: 'var(--color-warning)', fontSize: 10, marginTop: 4 }}>
+              The engine may still demote this at run time, because:
+            </div>
+            <ul style={{ margin: '2px 0 0', paddingLeft: 16, lineHeight: 1.5 }}>
+              {prediction.demotionRisks.map((r, i) => (
+                <li key={i} style={{ color: 'var(--color-text-muted)', fontSize: 10 }}>
+                  {r}
+                </li>
+              ))}
+            </ul>
+          </>
+        )}
+      </div>
+
+      {/* ── Strategy / YAML ─────────────────────────────────────────────── */}
+      {config.activeTab === 'saved' ? (
+        <>
+          <SectionHeader>STRATEGY</SectionHeader>
+          <div style={labelStyle}>Strategy</div>
+          <select
+            value={config.strategy}
+            disabled={isRunning}
+            onChange={(e) => onChange({ strategy: e.target.value })}
+            style={{ ...inputStyle, cursor: isRunning ? 'not-allowed' : 'pointer' }}
+          >
+            {strategies.length === 0 && <option value="">Loading…</option>}
+            {strategies.map((s) => (
+              <option key={s} value={s}>
+                {s}
+              </option>
+            ))}
+          </select>
+        </>
+      ) : (
+        <>
+          <SectionHeader>
+            YAML STRATEGY
+            {validationResult && (
+              <Badge tone={validationResult.valid ? 'var(--color-positive)' : 'var(--color-negative)'}>
+                {validationResult.valid ? 'VALID' : 'INVALID'}
+              </Badge>
+            )}
+          </SectionHeader>
+          <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginBottom: 6 }}>
+            <button style={smallBtn('var(--color-focus-ring)')} onClick={handlePaste} disabled={isRunning}>
+              PASTE
+            </button>
+            <button style={smallBtn('var(--color-text-secondary)')} onClick={handleCopy} disabled={!config.yamlContent}>
+              COPY
+            </button>
+            <button
+              style={smallBtn('var(--color-negative)')}
+              onClick={handleClear}
+              disabled={isRunning || !config.yamlContent}
+            >
+              CLEAR
+            </button>
+            <button
+              style={smallBtn('var(--color-warning)')}
+              onClick={handleValidate}
+              disabled={isRunning || !config.yamlContent.trim() || validating}
+            >
+              {validating ? 'VALIDATING…' : 'VALIDATE YAML'}
+            </button>
+          </div>
+          <textarea
+            value={config.yamlContent}
+            disabled={isRunning}
+            spellCheck={false}
+            onChange={(e) => {
+              onChange({ yamlContent: e.target.value })
+              setValidationResult(null)
+            }}
+            placeholder={
+              'name: my_strategy\ndirection: LONG\nrequired_conditions:\n  - module: general\n    indicator: vwap_position_5m\n    operator: "=="\n    value: "above"'
+            }
+            style={{
+              ...inputStyle,
+              minHeight: 170,
+              resize: 'vertical',
+              lineHeight: 1.5,
+              opacity: isRunning ? 0.5 : 1,
+            }}
+          />
+          {validationResult && (
+            <div
+              style={{
+                marginTop: 6,
+                padding: '6px 8px',
+                borderRadius: 4,
+                border: '1px solid var(--color-border)',
+                maxHeight: 120,
+                overflowY: 'auto',
+                fontSize: 10,
+              }}
+            >
+              {validationResult.valid && (
+                <div style={{ color: 'var(--color-positive)' }}>
+                  Structure valid
+                  {validationResult.strategy_name ? ` — "${validationResult.strategy_name}"` : ''}
+                </div>
+              )}
+              {validationResult.errors?.map((e, i) => (
+                <div key={`e${i}`} style={{ color: 'var(--color-negative)' }}>
+                  • {e}
+                </div>
+              ))}
+              {validationResult.warnings?.map((w, i) => (
+                <div key={`w${i}`} style={{ color: 'var(--color-warning)' }}>
+                  ⚠ {w}
+                </div>
+              ))}
+              {!validationResult.valid && (
+                <div style={{ color: 'var(--color-text-muted)', marginTop: 4 }}>
+                  Fix the errors above, then validate again before running.
+                </div>
+              )}
+            </div>
+          )}
+          {!validationResult && config.yamlContent.trim() && (
+            <div style={{ color: 'var(--color-text-muted)', fontSize: 10, marginTop: 4 }}>
+              Click VALIDATE YAML before running.
+            </div>
+          )}
+          {clipboardError && <Callout tone="warn">{clipboardError}</Callout>}
+        </>
+      )}
+
+      {/* ── Date range ──────────────────────────────────────────────────── */}
+      <SectionHeader>DATE RANGE</SectionHeader>
+      <div style={{ display: 'flex', gap: 8 }}>
+        <div style={{ flex: 1 }}>
+          <div style={labelStyle}>From</div>
+          <input
+            type="date"
+            value={config.dateFrom}
+            min={dataRange?.min_date || undefined}
+            max={dataRange?.max_date || undefined}
+            disabled={isRunning}
+            onChange={(e) => onChange({ dateFrom: e.target.value })}
+            style={inputStyle}
+          />
+        </div>
+        <div style={{ flex: 1 }}>
+          <div style={labelStyle}>To</div>
+          <input
+            type="date"
+            value={config.dateTo}
+            min={dataRange?.min_date || undefined}
+            max={dataRange?.max_date || undefined}
+            disabled={isRunning}
+            onChange={(e) => onChange({ dateTo: e.target.value })}
+            style={inputStyle}
+          />
+        </div>
+      </div>
+      {!coverageKnown ? (
+        <Callout tone="warn">
+          Data coverage could not be checked — the backend may be unreachable. The trust preview below
+          cannot account for missing data.
+        </Callout>
+      ) : (
+        dataRange &&
+        dataRange.min_date &&
+        dataRange.max_date && (
+          <div style={{ color: 'var(--color-text-muted)', fontSize: 10, marginTop: 4 }}>
+            Data available: {dataRange.min_date} to {dataRange.max_date} ({dataRange.available_days} days)
+          </div>
+        )
+      )}
+      {dateRangeInverted && (
+        <Callout tone="danger">"From" must be on or before "To" — swap the dates to enable RUN.</Callout>
+      )}
+      {daysMissing.length > 0 && (
+        <Callout tone="warn">
+          {daysMissing.length} day{daysMissing.length === 1 ? '' : 's'} in this range{' '}
+          {daysMissing.length === 1 ? 'has' : 'have'} no aggTrades on disk (
+          {daysMissing.slice(0, 4).join(', ')}
+          {daysMissing.length > 4 ? `, +${daysMissing.length - 4} more` : ''}). Any missing day forces
+          the result to EXPERIMENTAL.
+        </Callout>
+      )}
+
+      {/* ── Parameters ──────────────────────────────────────────────────── */}
+      <SectionHeader>PARAMETERS</SectionHeader>
+      <div style={{ display: 'flex', gap: 8, marginBottom: 8 }}>
+        <div style={{ flex: 1 }}>
+          <NumberField
+            helpKey="capital"
+            value={config.capital}
+            onChange={(v) => onChange({ capital: v })}
+            disabled={isRunning}
+            min="10"
+            step="100"
+          />
+        </div>
+        <div style={{ flex: 1 }}>
+          <NumberField
+            helpKey="leverage"
+            value={config.leverage}
+            onChange={(v) => onChange({ leverage: v })}
+            disabled={isRunning}
+            min="1"
+            step="1"
+          />
+        </div>
+      </div>
+      <div style={{ display: 'flex', gap: 8, marginBottom: 8 }}>
+        <div style={{ flex: 1 }}>
+          <NumberField
+            helpKey="feesPct"
+            value={config.feesPct}
+            onChange={(v) => onChange({ feesPct: v })}
+            disabled={isRunning}
+            min="0"
+            step="0.001"
+          />
+        </div>
+        <div style={{ flex: 1 }}>
+          <NumberField
+            helpKey="makerFeesPct"
+            value={config.makerFeesPct}
+            onChange={(v) => onChange({ makerFeesPct: v })}
+            disabled={isRunning}
+            inactive={makerFee}
+            min="0"
+            step="0.001"
+          />
+        </div>
+      </div>
+      <div style={{ display: 'flex', gap: 8 }}>
+        <div style={{ flex: 1 }}>
+          <NumberField
+            helpKey="slippagePct"
+            value={config.slippagePct}
+            onChange={(v) => onChange({ slippagePct: v })}
+            disabled={isRunning}
+            inactive={slip}
+            min="0"
+            step="0.001"
+          />
+        </div>
+        <div style={{ flex: 1 }} />
+      </div>
+
+      {/* ── Advanced ────────────────────────────────────────────────────── */}
+      <details style={{ marginTop: 10 }}>
+        <summary style={{ cursor: 'pointer', userSelect: 'none', color: 'var(--color-text-secondary)', fontSize: 11, letterSpacing: '0.06em' }}>
+          ADVANCED
+        </summary>
+        <div style={{ marginTop: 8, display: 'flex', flexDirection: 'column', gap: 10 }}>
+          <HelpSelect
+            title="Execution Mode"
+            value={config.executionMode}
+            onChange={(v) => onChange({ executionMode: v })}
+            options={EXECUTION_MODE_OPTIONS}
+            disabled={isRunning}
+          />
+          <HelpSelect
+            title="Planner Mode"
+            value={config.plannerMode}
+            onChange={(v) => onChange({ plannerMode: v })}
+            options={PLANNER_MODE_OPTIONS}
+            disabled={isRunning}
+            intro={PLANNER_MODE_INTRO}
+          />
+          <HelpSelect
+            title="Cache Mode"
+            value={config.cacheMode}
+            onChange={(v) =>
+              onChange({
+                cacheMode: v,
+                cacheDir: v === 'nautilus_native' ? DEFAULT_CACHE_DIR : '',
+              })
+            }
+            options={CACHE_MODE_OPTIONS}
+            disabled={isRunning}
+          />
+          {config.cacheMode === 'nautilus_native' && (
+            <div>
+              <div style={labelStyle}>
+                <span>{FIELD_HELP.cacheDir.title}</span>
+                <InfoTooltip
+                  content={
+                    <div style={{ color: 'var(--color-text)', lineHeight: 1.55 }}>
+                      <div style={{ marginBottom: 6 }}>{FIELD_HELP.cacheDir.detail}</div>
+                      <div style={{ color: 'var(--color-text-secondary)' }}>
+                        <strong>Set it when:</strong> {FIELD_HELP.cacheDir.pickWhen}
+                      </div>
+                    </div>
+                  }
+                />
+              </div>
+              <input
+                type="text"
+                value={config.cacheDir}
+                disabled={isRunning}
+                placeholder={DEFAULT_CACHE_DIR}
+                onChange={(e) => onChange({ cacheDir: e.target.value })}
+                style={inputStyle}
+              />
+            </div>
+          )}
+          <div style={{ display: 'flex', gap: 8 }}>
+            <div style={{ flex: 1 }}>
+              <NumberField
+                helpKey="maxTicks"
+                value={config.maxTicks}
+                onChange={(v) => onChange({ maxTicks: v })}
+                disabled={isRunning}
+                min="1"
+                placeholder="no limit"
+              />
+            </div>
+            <div style={{ flex: 1 }}>
+              <NumberField
+                helpKey="imbalanceWarmupDays"
+                value={config.imbalanceWarmupDays}
+                onChange={(v) => onChange({ imbalanceWarmupDays: v })}
+                disabled={isRunning}
+                min="0"
+                placeholder="0"
+              />
+            </div>
+          </div>
+          <label style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 11, color: 'var(--color-text-secondary)' }}>
+            <input
+              type="checkbox"
+              checked={config.legacyBarExits}
+              disabled={isRunning}
+              onChange={(e) => onChange({ legacyBarExits: e.target.checked })}
+            />
+            <span>{FIELD_HELP.legacyBarExits.title}</span>
+            <InfoTooltip
+              content={
+                <div style={{ color: 'var(--color-text)', lineHeight: 1.55 }}>
+                  <div style={{ marginBottom: 6 }}>{FIELD_HELP.legacyBarExits.detail}</div>
+                  <div style={{ color: 'var(--color-text-secondary)' }}>
+                    <strong>Set it when:</strong> {FIELD_HELP.legacyBarExits.pickWhen}
+                  </div>
+                </div>
+              }
+            />
+          </label>
+          <label style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 11, color: 'var(--color-text-secondary)' }}>
+            <input
+              type="checkbox"
+              checked={config.parityReport}
+              disabled={isRunning}
+              onChange={(e) => onChange({ parityReport: e.target.checked })}
+            />
+            <span>{FIELD_HELP.parityReport.title}</span>
+            <InfoTooltip
+              content={
+                <div style={{ color: 'var(--color-text)', lineHeight: 1.55 }}>
+                  <div style={{ marginBottom: 6 }}>{FIELD_HELP.parityReport.detail}</div>
+                  <div style={{ color: 'var(--color-text-secondary)' }}>
+                    <strong>Set it when:</strong> {FIELD_HELP.parityReport.pickWhen}
+                  </div>
+                </div>
+              }
+            />
+          </label>
+        </div>
+      </details>
+
+      {/* ── Fidelity & stress ───────────────────────────────────────────── */}
+      <details style={{ marginTop: 10 }}>
+        <summary style={{ cursor: 'pointer', userSelect: 'none', color: 'var(--color-text-secondary)', fontSize: 11, letterSpacing: '0.06em' }}>
+          FIDELITY &amp; STRESS
+        </summary>
+        <div style={{ marginTop: 8, display: 'flex', flexDirection: 'column', gap: 10 }}>
+          <NumberField
+            helpKey="latencyMs"
+            value={config.latencyMs}
+            onChange={(v) => onChange({ latencyMs: v })}
+            disabled={isRunning}
+            inactive={latency}
+            min="0"
+            step="1"
+          />
+          <div style={{ display: 'flex', gap: 8 }}>
+            <div style={{ flex: 1 }}>
+              <NumberField
+                helpKey="insertLatencyMs"
+                value={config.insertLatencyMs}
+                onChange={(v) => onChange({ insertLatencyMs: v })}
+                disabled={isRunning}
+                inactive={latency}
+                min="0"
+                step="1"
+              />
+            </div>
+            <div style={{ flex: 1 }}>
+              <NumberField
+                helpKey="cancelLatencyMs"
+                value={config.cancelLatencyMs}
+                onChange={(v) => onChange({ cancelLatencyMs: v })}
+                disabled={isRunning}
+                inactive={latency}
+                min="0"
+                step="1"
+              />
+            </div>
+          </div>
+        </div>
+      </details>
+
+      {/* ── Problems panel ──────────────────────────────────────────────── */}
+      {(problemErrors.length > 0 || problemWarnings.length > 0) && (
+        <>
+          <SectionHeader>CONFIGURATION NOTES</SectionHeader>
+          {problemErrors.map((p, i) => (
+            <Callout key={`pe${i}`} tone="danger">
+              {p.message}
+            </Callout>
+          ))}
+          {problemWarnings.map((p, i) => (
+            <Callout key={`pw${i}`} tone="warn">
+              {p.message}
+            </Callout>
+          ))}
+        </>
+      )}
+
+      {/* ── Run / cancel ────────────────────────────────────────────────── */}
+      <button
+        onClick={handleRunClick}
+        disabled={runDisabled}
+        style={{
+          width: '100%',
+          padding: '9px 0',
+          borderRadius: 4,
+          border: 'none',
+          background: runDisabled ? 'var(--color-row-alt)' : 'var(--color-focus-ring)',
+          color: runDisabled ? 'var(--color-text-muted)' : 'var(--color-bg)',
+          fontFamily: MONO,
+          fontSize: 12,
+          fontWeight: 'bold',
+          letterSpacing: '0.06em',
+          cursor: runDisabled ? 'not-allowed' : 'pointer',
+          marginTop: 12,
+        }}
+      >
+        {launching ? 'LAUNCHING…' : isRunning ? 'RUNNING…' : 'RUN BACKTEST'}
+      </button>
+      {runDisabled && !isRunning && !launching && (
+        <div style={{ marginTop: 6 }}>
+          <div style={{ color: 'var(--color-text-muted)', fontSize: 10, marginBottom: 2 }}>
+            RUN is disabled because:
+          </div>
+          <ul style={{ margin: 0, paddingLeft: 16, lineHeight: 1.5 }}>
+            {runReasons.map((r, i) => (
+              <li key={i} style={{ color: 'var(--color-warning)', fontSize: 10 }}>
+                {r}
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+
+      {isRunning && (
+        <button
+          onClick={onCancel}
+          style={{
+            width: '100%',
+            padding: '6px 0',
+            borderRadius: 4,
+            border: '1px solid var(--color-negative)',
+            background: 'transparent',
+            color: 'var(--color-negative)',
+            fontFamily: MONO,
+            fontSize: 11,
+            cursor: 'pointer',
+            letterSpacing: '0.06em',
+            marginTop: 6,
+          }}
+        >
+          CANCEL
+        </button>
+      )}
+
+      {launchError && <Callout tone="danger">{launchError}</Callout>}
+    </div>
+  )
+}

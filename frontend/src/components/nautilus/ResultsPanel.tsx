@@ -1,0 +1,480 @@
+/**
+ * ResultsPanel — the full read-out of a completed backtest.
+ *
+ * The design goal is that the trust level of the numbers is impossible to miss:
+ * the class explainer card sits above the metrics, a SCREENING run visibly
+ * suppresses its PnL tiles and offers a one-click promotion, and every gate or
+ * plan caveat is stated in plain language rather than a terse coloured banner.
+ */
+
+import type { ReactNode } from 'react'
+import MetricsGrid from './MetricsGrid'
+import EquityCurveChart from './EquityCurveChart'
+import ExecutionQualityPanel from './ExecutionQualityPanel'
+import TradesDetailTable from './TradesDetailTable'
+import { RESULT_CLASS_META, type ResultClass, type Severity } from './nautilusDoctrine'
+import type { RunResult } from './nautilusApi'
+import {
+  tradesToCsv,
+  tradesCsvFilename,
+  metricsToJson,
+  downloadBlob,
+  type TradeRow,
+} from '../../utils/exportNautilus'
+import { formatNumber, formatPnl } from '../../utils/formatNumber'
+
+interface ResultsPanelProps {
+  result: RunResult
+  /** Applies the Validación preset so the user can re-run a SCREENING hit honestly. */
+  onPromote: () => void
+}
+
+const MONO = 'var(--font-mono)'
+
+const SEV_COLOR: Record<Severity, string> = {
+  ok: 'var(--color-positive)',
+  info: 'var(--color-focus-ring)',
+  warn: 'var(--color-warning)',
+  danger: 'var(--color-negative)',
+}
+
+const CLASS_TONE: Record<ResultClass, string> = {
+  VALIDATED: 'var(--color-positive)',
+  SCREENING: 'var(--color-warning)',
+  COMPAT: 'var(--color-warning)',
+  EXPERIMENTAL: 'var(--color-negative)',
+  BLOCKED: 'var(--color-negative)',
+}
+
+function Badge({ tone, title, children }: { tone: string; title?: string; children: ReactNode }) {
+  return (
+    <span
+      title={title}
+      style={{
+        display: 'inline-block',
+        padding: '2px 7px',
+        borderRadius: 4,
+        border: `1px solid ${tone}`,
+        color: tone,
+        fontSize: 10,
+        fontWeight: 'bold',
+        letterSpacing: '0.05em',
+      }}
+    >
+      {children}
+    </span>
+  )
+}
+
+function SectionHeader({ children }: { children: ReactNode }) {
+  return (
+    <div
+      style={{
+        marginTop: 14,
+        marginBottom: 6,
+        paddingBottom: 3,
+        borderBottom: '1px solid var(--color-border)',
+        color: 'var(--color-text-secondary)',
+        fontSize: 11,
+        letterSpacing: '0.06em',
+      }}
+    >
+      {children}
+    </div>
+  )
+}
+
+function Callout({ tone, children }: { tone: 'warn' | 'danger' | 'info'; children: ReactNode }) {
+  const color =
+    tone === 'danger'
+      ? 'var(--color-negative)'
+      : tone === 'warn'
+        ? 'var(--color-warning)'
+        : 'var(--color-focus-ring)'
+  return (
+    <div
+      style={{
+        marginTop: 8,
+        padding: '6px 9px',
+        borderRadius: 4,
+        border: `1px solid ${color}`,
+        color,
+        fontSize: 10,
+        lineHeight: 1.5,
+        whiteSpace: 'pre-wrap',
+      }}
+    >
+      {children}
+    </div>
+  )
+}
+
+const execTone = (mode: string | undefined): string =>
+  mode === 'nautilus_trade_fill'
+    ? 'var(--color-positive)'
+    : mode === 'compat_fixed_slippage'
+      ? 'var(--color-focus-ring)'
+      : 'var(--color-negative)'
+
+interface BreakdownRow {
+  count?: number
+  trades?: number
+  win_rate?: number
+  total_pnl?: number
+  avg_pnl?: number
+}
+
+function pnlTone(v: number | undefined): string {
+  if (v == null) return 'var(--color-neutral)'
+  return v > 0 ? 'var(--color-positive)' : v < 0 ? 'var(--color-negative)' : 'var(--color-warning)'
+}
+
+const th: React.CSSProperties = {
+  padding: '3px 6px',
+  borderBottom: '1px solid var(--color-border)',
+  textAlign: 'right',
+  color: 'var(--color-text-secondary)',
+}
+const thLeft: React.CSSProperties = { ...th, textAlign: 'left' }
+const td: React.CSSProperties = { padding: '3px 6px', textAlign: 'right', color: 'var(--color-text)' }
+const tdLeft: React.CSSProperties = { ...td, textAlign: 'left' }
+
+/**
+ * The single suppression decision, shared with MetricsGrid's `degraded` gate: a
+ * SCREENING (Cribado) run's PnL and win rate are approximate BY DESIGN and must
+ * never render as profitable-and-real. `degraded === (resultClass === 'SCREENING')`
+ * is decided once in the component and threaded down, not re-derived here.
+ */
+const NotMeaningful = () => (
+  <span
+    title="not meaningful"
+    style={{ marginLeft: 3, fontSize: 9, fontStyle: 'italic', color: 'var(--color-text-muted)' }}
+  >
+    n/m
+  </span>
+)
+
+/** A PnL breakdown cell — colored when trustworthy, suppressed when SCREENING. */
+function PnlCell({ value, degraded }: { value: number | undefined; degraded: boolean }) {
+  if (degraded) {
+    return (
+      <td style={{ ...td, color: 'var(--color-neutral)', opacity: 0.5 }}>
+        {formatPnl(value)}
+        <NotMeaningful />
+      </td>
+    )
+  }
+  return <td style={{ ...td, color: pnlTone(value) }}>{formatPnl(value)}</td>
+}
+
+/** A win-rate breakdown cell — suppressed when SCREENING (approximate exits). */
+function WinRateCell({ value, degraded }: { value: number | undefined; degraded: boolean }) {
+  if (degraded) {
+    return (
+      <td style={{ ...td, color: 'var(--color-neutral)', opacity: 0.5 }}>
+        {formatNumber(value, 1)}%
+        <NotMeaningful />
+      </td>
+    )
+  }
+  return <td style={td}>{formatNumber(value, 1)}%</td>
+}
+
+export default function ResultsPanel({ result, onPromote }: ResultsPanelProps) {
+  const m = result.metrics || {}
+  const executionMode = result.execution_mode || m.execution_mode
+  const resultClass = (result.result_class || m.result_class) as ResultClass | undefined
+  const validationStatus = result.validation_status || m.validation_status
+  const gateStatus = result.gate_status || m.gate_status
+  const gateMetadata = result.gate_metadata || m.gate_metadata
+  const failedGates = gateMetadata?.failed_gates
+  const actorWarning = result.actor_plan?.warning || m.actor_plan?.warning
+  const meta = resultClass ? RESULT_CLASS_META[resultClass] : null
+
+  const cacheSource = (result.cache_source as string | null | undefined) || null
+  const cacheStats = (result.cache_stats as Record<string, unknown> | undefined) || undefined
+  const cacheBadge =
+    cacheSource && cacheSource !== 'none'
+      ? cacheSource === 'nautilus_native'
+        ? 'Cribado (SCREENING cache)'
+        : `Cache: ${cacheSource}`
+      : null
+
+  const degraded = resultClass === 'SCREENING'
+
+  const handleExportCsv = () => {
+    const csv = tradesToCsv((result.trades || []) as TradeRow[], {
+      result_class: resultClass,
+      execution_mode: executionMode,
+    })
+    downloadBlob(tradesCsvFilename(result.strategy, resultClass), csv, 'text/csv')
+  }
+  const handleExportJson = () => {
+    const json = metricsToJson(result.metrics || {})
+    downloadBlob(`${result.strategy || 'backtest'}_metrics.json`, json, 'application/json')
+  }
+
+  const byExitReason = m.by_exit_reason
+  const byMarketMode = m.by_market_mode
+
+  return (
+    <div style={{ fontFamily: MONO }}>
+      {/* ── Trust badges ────────────────────────────────────────────────── */}
+      <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center', marginBottom: 6 }}>
+        {executionMode && <Badge tone={execTone(executionMode)}>{executionMode}</Badge>}
+        {resultClass && <Badge tone={CLASS_TONE[resultClass] || 'var(--color-neutral)'}>{resultClass}</Badge>}
+        {validationStatus && (
+          <Badge
+            tone={validationStatus === 'VALIDATED' ? 'var(--color-focus-ring)' : 'var(--color-warning)'}
+            title="Whether the indicator plan was complete (no approximated indicators). This is about the PLAN, not the result's trust level — read the result class for that."
+          >
+            {`PLAN: ${validationStatus === 'VALIDATED' ? 'COMPLETE' : validationStatus}`}
+          </Badge>
+        )}
+        {cacheBadge && (
+          <Badge
+            tone="var(--color-focus-ring)"
+            title={cacheStats ? JSON.stringify(cacheStats, null, 2) : undefined}
+          >
+            {cacheBadge}
+          </Badge>
+        )}
+      </div>
+
+      {/* ── Result class explainer ──────────────────────────────────────── */}
+      {meta && resultClass && (
+        <div
+          style={{
+            padding: '9px 11px',
+            borderRadius: 6,
+            border: `1px solid ${SEV_COLOR[meta.severity]}`,
+          }}
+        >
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 6 }}>
+            <Badge tone={SEV_COLOR[meta.severity]}>{resultClass}</Badge>
+            <span style={{ color: 'var(--color-text)', fontSize: 12, fontWeight: 'bold' }}>{meta.headline}</span>
+          </div>
+          <div style={{ color: 'var(--color-text-secondary)', fontSize: 10, lineHeight: 1.55, marginBottom: 5 }}>
+            {meta.meaning}
+          </div>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
+            <div style={{ fontSize: 10, lineHeight: 1.5 }}>
+              <span style={{ color: 'var(--color-positive)', fontWeight: 'bold' }}>Allowed: </span>
+              <span style={{ color: 'var(--color-text-secondary)' }}>{meta.allowed}</span>
+            </div>
+            <div style={{ fontSize: 10, lineHeight: 1.5 }}>
+              <span style={{ color: 'var(--color-negative)', fontWeight: 'bold' }}>Forbidden: </span>
+              <span style={{ color: 'var(--color-text-secondary)' }}>{meta.forbidden}</span>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ── Doctrine banners ────────────────────────────────────────────── */}
+      {resultClass === 'BLOCKED' && (
+        <Callout tone="danger">
+          This run is blocked{failedGates?.length ? ` — failed gates: ${failedGates.join(', ')}` : ''}. Read
+          the failed gates and fix the configuration before trusting anything here.
+        </Callout>
+      )}
+      {gateStatus === 'untested' && (
+        <Callout tone="warn">
+          The fidelity gates were never run for this result, so its trust level is unverified.
+        </Callout>
+      )}
+      {actorWarning && <Callout tone="warn">{actorWarning}</Callout>}
+
+      {/* ── SCREENING promotion CTA ─────────────────────────────────────── */}
+      {degraded && (
+        <div
+          style={{
+            marginTop: 12,
+            padding: '9px 11px',
+            borderRadius: 6,
+            border: '1px solid var(--color-warning)',
+          }}
+        >
+          <div style={{ color: 'var(--color-text)', fontSize: 11, lineHeight: 1.55, marginBottom: 6 }}>
+            This tells you the strategy fires. It does not tell you it is profitable. Re-run with the
+            Validación preset to find out.
+          </div>
+          <button
+            onClick={onPromote}
+            style={{
+              padding: '6px 12px',
+              borderRadius: 4,
+              border: 'none',
+              background: 'var(--color-focus-ring)',
+              color: 'var(--color-bg)',
+              fontFamily: MONO,
+              fontSize: 11,
+              fontWeight: 'bold',
+              letterSpacing: '0.05em',
+              cursor: 'pointer',
+            }}
+          >
+            Apply Validación preset
+          </button>
+        </div>
+      )}
+
+      {/* ── Metrics ─────────────────────────────────────────────────────── */}
+      <SectionHeader>METRICS</SectionHeader>
+      <MetricsGrid metrics={m} degraded={degraded} />
+
+      {/* ── Equity curve ────────────────────────────────────────────────── */}
+      {result.equity_curve && result.equity_curve.length > 1 && (
+        <>
+          <SectionHeader>EQUITY CURVE</SectionHeader>
+          <EquityCurveChart equity={result.equity_curve} startingCapital={m.initial_capital} />
+        </>
+      )}
+
+      {/* ── Execution quality / fidelity ────────────────────────────────── */}
+      <ExecutionQualityPanel metrics={m} />
+
+      {/* ── Report text ─────────────────────────────────────────────────── */}
+      {result.report_text && (
+        <>
+          <SectionHeader>REPORT</SectionHeader>
+          <div
+            style={{
+              padding: '6px 8px',
+              borderRadius: 4,
+              border: '1px solid var(--color-border)',
+              background: 'var(--color-panel-alt)',
+              color: 'var(--color-text-muted)',
+              fontSize: 10,
+              lineHeight: 1.5,
+              whiteSpace: 'pre-wrap',
+              maxHeight: 200,
+              overflowY: 'auto',
+            }}
+          >
+            {result.report_text}
+          </div>
+        </>
+      )}
+
+      {/* ── Export ──────────────────────────────────────────────────────── */}
+      <div style={{ display: 'flex', gap: 8, marginTop: 12 }}>
+        <button
+          onClick={handleExportCsv}
+          style={{
+            padding: '4px 12px',
+            borderRadius: 4,
+            border: '1px solid var(--color-focus-ring)',
+            background: 'transparent',
+            color: 'var(--color-focus-ring)',
+            fontFamily: MONO,
+            fontSize: 11,
+            cursor: 'pointer',
+            letterSpacing: '0.05em',
+          }}
+        >
+          CSV Trades
+        </button>
+        <button
+          onClick={handleExportJson}
+          style={{
+            padding: '4px 12px',
+            borderRadius: 4,
+            border: '1px solid var(--color-focus-ring)',
+            background: 'transparent',
+            color: 'var(--color-focus-ring)',
+            fontFamily: MONO,
+            fontSize: 11,
+            cursor: 'pointer',
+            letterSpacing: '0.05em',
+          }}
+        >
+          JSON Metrics
+        </button>
+      </div>
+
+      {/* ── Trades ──────────────────────────────────────────────────────── */}
+      <details style={{ marginTop: 14 }}>
+        <summary style={{ cursor: 'pointer', userSelect: 'none', color: 'var(--color-text-secondary)', fontSize: 11, letterSpacing: '0.06em' }}>
+          TRADES ({result.trades?.length ?? 0})
+        </summary>
+        {result.trades && result.trades.length > 0 ? (
+          <div style={{ height: 440, marginTop: 6 }}>
+            <TradesDetailTable trades={result.trades} />
+          </div>
+        ) : (
+          <div style={{ color: 'var(--color-text-muted)', fontSize: 11, padding: '12px 4px', textAlign: 'center' }}>
+            No trades for this run — the strategy opened no positions in the selected range.
+          </div>
+        )}
+      </details>
+
+      {/* ── By exit reason ──────────────────────────────────────────────── */}
+      {byExitReason && Object.keys(byExitReason).length > 0 && (
+        <details style={{ marginTop: 12 }}>
+          <summary style={{ cursor: 'pointer', userSelect: 'none', color: 'var(--color-text-secondary)', fontSize: 11, letterSpacing: '0.06em' }}>
+            BY EXIT REASON
+          </summary>
+          <table style={{ width: '100%', borderCollapse: 'collapse', marginTop: 6, fontSize: 11 }}>
+            <thead>
+              <tr>
+                <th style={thLeft}>Reason</th>
+                <th style={th}>Count</th>
+                <th style={th}>Win%</th>
+                <th style={th}>Total PnL</th>
+                <th style={th}>Avg PnL</th>
+              </tr>
+            </thead>
+            <tbody>
+              {(Object.entries(byExitReason) as [string, BreakdownRow][]).map(([reason, row]) => (
+                <tr key={reason} style={{ borderBottom: '1px solid var(--color-border-row)' }}>
+                  <td style={tdLeft}>{reason}</td>
+                  <td style={td}>{row.count}</td>
+                  <WinRateCell value={row.win_rate} degraded={degraded} />
+                  <PnlCell value={row.total_pnl} degraded={degraded} />
+                  <PnlCell value={row.avg_pnl} degraded={degraded} />
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </details>
+      )}
+
+      {/* ── By market mode ──────────────────────────────────────────────── */}
+      {byMarketMode && Object.keys(byMarketMode).length > 0 && (
+        <details style={{ marginTop: 12 }}>
+          <summary style={{ cursor: 'pointer', userSelect: 'none', color: 'var(--color-text-secondary)', fontSize: 11, letterSpacing: '0.06em' }}>
+            BY MARKET MODE
+          </summary>
+          {(() => {
+            const entries = Object.entries(byMarketMode) as [string, BreakdownRow][]
+            const hasAvgPnl = entries.some(([, row]) => row.avg_pnl !== undefined)
+            return (
+              <table style={{ width: '100%', borderCollapse: 'collapse', marginTop: 6, fontSize: 11 }}>
+                <thead>
+                  <tr>
+                    <th style={thLeft}>Mode</th>
+                    <th style={th}>Trades</th>
+                    <th style={th}>Win%</th>
+                    <th style={th}>Total PnL</th>
+                    {hasAvgPnl && <th style={th}>Avg PnL</th>}
+                  </tr>
+                </thead>
+                <tbody>
+                  {entries.map(([mode, row]) => (
+                    <tr key={mode} style={{ borderBottom: '1px solid var(--color-border-row)' }}>
+                      <td style={tdLeft}>{mode}</td>
+                      <td style={td}>{row.trades}</td>
+                      <WinRateCell value={row.win_rate} degraded={degraded} />
+                      <PnlCell value={row.total_pnl} degraded={degraded} />
+                      {hasAvgPnl && <PnlCell value={row.avg_pnl} degraded={degraded} />}
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            )
+          })()}
+        </details>
+      )}
+    </div>
+  )
+}

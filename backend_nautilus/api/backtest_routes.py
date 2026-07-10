@@ -32,7 +32,9 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 import os
+import re
 import subprocess
 import sys
 import time
@@ -143,6 +145,25 @@ class _BacktestRun:
         self.out_dir: Optional[Path] = None
         self.log_path: Optional[Path] = None
         self.proc: Optional[subprocess.Popen] = None
+        # FIX-10: result_class is only known after the run finishes (written to
+        # metrics.json on disk). Cached lazily on first read so GET /runs can carry
+        # the badge the RunHistory UI renders, without re-reading the file every list.
+        self.result_class: Optional[str] = None
+
+    def _load_result_class(self) -> Optional[str]:
+        """Read result_class from metrics.json once, caching it. None if unavailable."""
+        if self.result_class is not None:
+            return self.result_class
+        if self.status != "done" or self.out_dir is None:
+            return None
+        try:
+            metrics_path = self.out_dir / "metrics.json"
+            if metrics_path.exists():
+                with open(metrics_path, "r", encoding="utf-8") as fh:
+                    self.result_class = json.load(fh).get("result_class")
+        except Exception:
+            self.result_class = None
+        return self.result_class
 
     def to_status_dict(self) -> dict:
         elapsed = None
@@ -173,6 +194,8 @@ class _BacktestRun:
             "error_msg": self.error_msg,
             "out_dir": str(self.out_dir) if self.out_dir else None,
             "yaml_inline": self.yaml_inline,
+            # FIX-10: surface result_class for the RunHistory badge (done runs only).
+            "result_class": self._load_result_class(),
         }
         return out
 
@@ -235,6 +258,25 @@ def _check_data_available(date_from: str, date_to: str) -> list[str]:
 
 # ── Result loading helpers ─────────────────────────────────────────────────────
 
+def _json_safe(obj: object) -> object:
+    """Recursively replace non-finite floats (Infinity/-Infinity/NaN) with None.
+
+    FIX-7: for a zero-loss run the backtester writes profit_factor / sortino_ratio
+    as float('inf'); json.dump emits a bare ``Infinity`` token, which the browser's
+    JSON.parse rejects (and Starlette's allow_nan=False serializer would 500 on).
+    Sanitizing at the HTTP boundary keeps the endpoint returning valid JSON for the
+    BEST runs. Mirrors generator_routes._coerce_deep, but maps every non-finite to
+    null (a large sentinel would misread here as a real, sortable metric).
+    """
+    if isinstance(obj, float):
+        return obj if math.isfinite(obj) else None
+    if isinstance(obj, dict):
+        return {k: _json_safe(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_json_safe(v) for v in obj]
+    return obj
+
+
 def _load_result(run: _BacktestRun) -> dict:
     """Load trades.json, metrics.json, equity.json, report.txt from out_dir."""
     if run.out_dir is None or not run.out_dir.is_dir():
@@ -270,7 +312,8 @@ def _load_result(run: _BacktestRun) -> dict:
     else:
         result["report_text"] = ""
 
-    return result
+    # FIX-7: strip non-finite floats before the value leaves the HTTP boundary.
+    return _json_safe(result)  # type: ignore[return-value]
 
 
 # ── Progress parser ────────────────────────────────────────────────────────────
@@ -640,6 +683,15 @@ class RunBody(BaseModel):
     # explicit opt-out to the legacy bar_close_heuristic exit model. Default False
     # keeps the tick default unchanged; only appends --legacy-bar-exits when True.
     legacy_bar_exits: bool = False
+    # Fidelity & stress knobs. Previously CLI-only, which meant every run
+    # launched from the UI was silently pinned to the zero-latency,
+    # taker-only, no-parity-check baseline.
+    maker_fees_pct: float = 0.02
+    latency_ms: float = 0.0
+    insert_latency_ms: float = 0.0
+    cancel_latency_ms: float = 0.0
+    imbalance_warmup_days: int = 0
+    parity_report: bool = False
 
 
 @router.post("/run")
@@ -723,14 +775,19 @@ async def run_backtest(body: RunBody, response: Response) -> dict:
             ),
         )
 
-    # Validate numeric params
-    if body.capital <= 0:
+    # Validate numeric params.
+    # NaN/±Infinity survive plain `< 0 or > MAX` comparisons (every comparison with
+    # NaN is False) and json.loads accepts the bare `NaN`/`Infinity` tokens, so each
+    # float bound below is guarded with math.isfinite() first (FIX-4). leverage /
+    # imbalance_warmup_days are pydantic ints — a non-finite value fails coercion
+    # (422) before reaching here, so they need no isfinite guard.
+    if not math.isfinite(body.capital) or body.capital <= 0:
         raise HTTPException(status_code=400, detail="capital must be > 0")
     if body.leverage < 1 or body.leverage > 125:
         raise HTTPException(status_code=400, detail="leverage must be between 1 and 125")
-    if body.slippage_pct < 0 or body.slippage_pct > 1:
+    if not math.isfinite(body.slippage_pct) or body.slippage_pct < 0 or body.slippage_pct > 1:
         raise HTTPException(status_code=400, detail="slippage_pct must be between 0 and 1")
-    if body.fees_pct < 0 or body.fees_pct > 1:
+    if not math.isfinite(body.fees_pct) or body.fees_pct < 0 or body.fees_pct > 1:
         raise HTTPException(status_code=400, detail="fees_pct must be between 0 and 1")
     if body.execution_mode not in _EXECUTION_MODES:
         raise HTTPException(
@@ -744,6 +801,23 @@ async def run_backtest(body: RunBody, response: Response) -> dict:
         )
     if body.max_ticks is not None and body.max_ticks < 1:
         raise HTTPException(status_code=400, detail="max_ticks must be >= 1 when provided")
+    if not math.isfinite(body.maker_fees_pct) or body.maker_fees_pct < 0 or body.maker_fees_pct > 1:
+        raise HTTPException(status_code=400, detail="maker_fees_pct must be between 0 and 1")
+    for _name, _value in (
+        ("latency_ms", body.latency_ms),
+        ("insert_latency_ms", body.insert_latency_ms),
+        ("cancel_latency_ms", body.cancel_latency_ms),
+    ):
+        if not math.isfinite(_value) or _value < 0 or _value > 60_000:
+            raise HTTPException(
+                status_code=400,
+                detail=f"{_name} must be between 0 and 60000 milliseconds",
+            )
+    if body.imbalance_warmup_days < 0 or body.imbalance_warmup_days > 365:
+        raise HTTPException(
+            status_code=400,
+            detail="imbalance_warmup_days must be between 0 and 365",
+        )
 
     # Resolve cache request (may raise 400 on illegal combinations)
     resolved_cache_mode, resolved_cache_dir, cache_warnings = _resolve_cache_request(body)
@@ -799,6 +873,7 @@ async def run_backtest(body: RunBody, response: Response) -> dict:
         "--leverage", str(body.leverage),
         "--slippage-pct", str(body.slippage_pct),
         "--fees-pct", str(body.fees_pct),
+        "--maker-fees-pct", str(body.maker_fees_pct),
         "--execution-mode", body.execution_mode,
         "--planner-mode", body.planner_mode,
         "--output", str(run.out_dir),
@@ -813,6 +888,20 @@ async def run_backtest(body: RunBody, response: Response) -> dict:
     # none: no cache flags
     if body.legacy_bar_exits:
         cmd.append("--legacy-bar-exits")
+    # Latency is modelled on the fresh replay venue only; the Cribado cache has
+    # no venue to delay, so passing the flag there would be a silent no-op that
+    # makes the run look more conservative than it is.
+    if resolved_cache_mode != "nautilus_native":
+        if body.latency_ms > 0:
+            cmd.extend(["--latency-ms", str(body.latency_ms)])
+        if body.insert_latency_ms > 0:
+            cmd.extend(["--insert-latency-ms", str(body.insert_latency_ms)])
+        if body.cancel_latency_ms > 0:
+            cmd.extend(["--cancel-latency-ms", str(body.cancel_latency_ms)])
+    if body.imbalance_warmup_days > 0:
+        cmd.extend(["--imbalance-warmup-days", str(body.imbalance_warmup_days)])
+    if body.parity_report:
+        cmd.append("--parity-report")
     env = {**os.environ, "PYTHONIOENCODING": "utf-8"}
 
     try:
@@ -1092,6 +1181,37 @@ async def delete_run(run_id: str) -> dict:
 
     _RUNS.pop(run_id, None)
     return {"deleted": run_id}
+
+
+@router.get("/data-range")
+async def get_data_range() -> dict:
+    """Report which aggTrades days exist on disk.
+
+    Returns the full day list, not just min/max: the archive can have internal
+    holes, and a UI that clamps a date picker to [min, max] would happily let
+    the user select a gap and only discover it after a wasted replay.
+    """
+    agg_dir = _DATA_DIR / "btcusdt" / "aggTrades"
+    if not agg_dir.is_dir():
+        return {"min_date": None, "max_date": None, "available_days": 0, "days": []}
+
+    pattern = re.compile(r"^(\d{4}-\d{2}-\d{2})\.parquet$")
+    try:
+        entries = list(agg_dir.iterdir())
+    except OSError:
+        # FIX-1d: a permission/symlink error must not 500 the endpoint — return the
+        # empty shape so the frontend treats coverage as unknown, not silently clean.
+        return {"min_date": None, "max_date": None, "available_days": 0, "days": []}
+    days = sorted(m.group(1) for m in (pattern.match(f.name) for f in entries) if m)
+    if not days:
+        return {"min_date": None, "max_date": None, "available_days": 0, "days": []}
+
+    return {
+        "min_date": days[0],
+        "max_date": days[-1],
+        "available_days": len(days),
+        "days": days,
+    }
 
 
 @router.get("/strategies")
