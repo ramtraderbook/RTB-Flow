@@ -29,6 +29,8 @@ Notas de implementacion:
 """
 from __future__ import annotations
 
+from typing import Literal
+
 from fastapi import APIRouter
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -78,9 +80,12 @@ class RunBody(BaseModel):
     slippage_pct: float = Field(default=0.01, ge=0)
     fees_pct: float = Field(default=0.055, ge=0)
     optimize: bool = False
-    n_trials: int = 30
-    fitness_metric: str = "sharpe_ratio"
-    min_trades: int = 5
+    n_trials: int = Field(default=30, gt=0)
+    # Literal mirrors the CLI's `choices=[...]` — an unknown metric is rejected
+    # with 422 at the boundary instead of reaching the subprocess and failing
+    # argparse with an opaque exit-2 job error.
+    fitness_metric: Literal["sharpe_ratio", "profit_factor", "calmar_ratio"] = "sharpe_ratio"
+    min_trades: int = Field(default=5, ge=1)
     seed: int = 42
 
 
@@ -127,6 +132,12 @@ async def run_wfo(body: RunBody) -> dict:
         cmd_args=cmd_args,
         output_filename_prefix="wfo",
         log_label="wfo",
+        metadata={
+            "strategy": body.strategy,
+            "from": body.date_from,
+            "to": body.date_to,
+            "optimize": body.optimize,
+        },
     )
     return {"job_id": job.job_id, "status": job.status}
 
@@ -143,3 +154,17 @@ async def get_wfo_result(job_id: str) -> dict:
     terminado. 404 si el job es desconocido, sigue corriendo, o fallo sin
     haber producido nunca un archivo de salida."""
     return _manager.get_result(job_id)
+
+
+@router.post("/cancel/{job_id}")
+async def cancel_wfo(job_id: str) -> dict:
+    """Cancela un job WFO en curso (termina el subprocess -> estado `cancelled`).
+    Idempotente sobre un job ya terminal; 404 si el job es desconocido."""
+    return _manager.cancel(job_id)
+
+
+@router.get("/jobs")
+async def list_wfo_jobs() -> list[dict]:
+    """Lista los jobs WFO conocidos EN MEMORIA, mas reciente primero (habilita
+    reattach/historial en la UI). Un reinicio del backend los pierde."""
+    return _manager.list_jobs()
