@@ -314,10 +314,20 @@ class TestYieldBudgetBitExact:
         assert "max_gil_hold_ms" in stats
         assert stats["max_gil_hold_ms"] > 0.0
 
-        # Ciclo vacío posterior → el máximo por ciclo se resetea (no es lifetime).
+        # W1 (revert-sensitive): inyectar un carry-over centinela imposible.
+        # Si el reset per-cycle de `_cycle_max_gil_hold_ms` se borrara, el
+        # ciclo vacío publicaría el centinela (1e9) tal cual — un `<=` contra
+        # el ciclo anterior NO caza esa regresión (pasa por igualdad).
+        sentinel_ms = 1e9
+        scheduler._cycle_max_gil_hold_ms = sentinel_ms
         scheduler._compute_cycle_sync()
         stats2 = scheduler.get_stats()
-        assert stats2["max_gil_hold_ms"] <= stats["max_gil_hold_ms"]
+        assert stats2["max_gil_hold_ms"] < sentinel_ms, (
+            "el máximo por ciclo NO se reseteó: el ciclo vacío publicó el "
+            "carry-over del estado anterior (métrica lifetime, no per-cycle)"
+        )
+        # El ciclo vacío real debe reportar un hold chico, no el del ciclo pesado.
+        assert stats2["max_gil_hold_ms"] < stats["max_gil_hold_ms"]
 
 
 # ── Test 4b — C2: el wait de signal_eval NO cuenta como GIL hold ─────────
