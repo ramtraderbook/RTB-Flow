@@ -1,0 +1,404 @@
+/**
+ * useRobustnessJob — shared launch + poll state machine for the three
+ * Robustness feeds (Familia A / WFO / Scenarios). Each tab instantiates it
+ * with its own endpoint prefix + localStorage key; the machine is otherwise
+ * identical, so the three hand-cloned copies that used to live in
+ * RobustnessPanel.tsx collapse into this one hook.
+ *
+ * Behavior preserved verbatim from the original per-tab machine (covered by
+ * RobustnessPanel.test.jsx):
+ *   - setInterval(POLL_INTERVAL_MS) while status==='running', cleared on any
+ *     terminal state (done/error/cancelled/404) or unmount.
+ *   - 404 → "expired" (backend restarted, job lost); 5xx/other non-ok →
+ *     unlock the form + re-runnable error; network reject → same.
+ *   - 422 from /run → inline form error; other non-ok → error banner.
+ *
+ * New capabilities (this reform):
+ *   - Reattach after F5: the active job_id + its start time are persisted to
+ *     localStorage; on mount the hook re-queries /status and reattaches a
+ *     running job, loads a finished one, or clears+notifies on a 404 (the
+ *     in-memory backend job was lost to a restart).
+ *   - Cancel: POST /cancel/{job_id}, reflect the terminal `cancelled` state.
+ *   - History: GET /jobs (in-memory, most-recent-first) + load a done job's
+ *     /result on demand.
+ *   - Live elapsed clock for a running job (from the persisted start time, so
+ *     it survives reload).
+ *
+ * FIX (this reform): fetchResult now normalizes the FastAPI `detail` array
+ * (via normalizeErrorDetail) instead of rendering `[object Object]`.
+ * In-flight poll guard + a settled latch kill the "resurrection race" where a
+ * stale poll resolving `running` reverts an already-terminal state.
+ */
+import { useCallback, useEffect, useRef, useState } from 'react'
+
+export const POLL_INTERVAL_MS = 2000
+const ELAPSED_TICK_MS = 1000
+
+/**
+ * Normalizes a FastAPI error `detail` field into a renderable string.
+ * FastAPI's 422 validation errors return `detail` as an ARRAY of
+ * `{loc, msg, type}` objects — rendering that array directly as a React
+ * child crashes with "Objects are not valid as a React child". Other error
+ * paths (e.g. HTTPException) return `detail` as a plain string.
+ */
+export function normalizeErrorDetail(detail: unknown, status: number): string {
+  if (Array.isArray(detail)) {
+    const joined = detail
+      .map((e: any) => (e && typeof e === 'object' ? e.msg : String(e)))
+      .filter(Boolean)
+      .join('; ')
+    return joined || `HTTP ${status}`
+  }
+  if (typeof detail === 'string' && detail) {
+    return detail
+  }
+  return `HTTP ${status}`
+}
+
+interface StoredJob {
+  jobId: string
+  startedAt: number
+}
+
+function readStored(key: string): StoredJob | null {
+  try {
+    const raw = localStorage.getItem(key)
+    if (!raw) return null
+    const parsed = JSON.parse(raw)
+    if (parsed && typeof parsed.jobId === 'string') {
+      return { jobId: parsed.jobId, startedAt: Number(parsed.startedAt) || Date.now() }
+    }
+  } catch {
+    /* corrupt entry — ignore */
+  }
+  return null
+}
+
+function writeStored(key: string, value: StoredJob | null): void {
+  try {
+    if (value === null) localStorage.removeItem(key)
+    else localStorage.setItem(key, JSON.stringify(value))
+  } catch {
+    /* storage unavailable (private mode) — non-fatal */
+  }
+}
+
+export interface UseRobustnessJobConfig {
+  /** Endpoint prefix, e.g. '/api/robustness' or '/api/robustness/wfo'. */
+  basePath: string
+  /** localStorage key for the active job_id (one per feed). */
+  storageKey: string
+  /** Human label used in generic job-failure messages. */
+  jobLabel: string
+}
+
+export interface UseRobustnessJob {
+  job: any
+  result: any
+  error: string | null
+  expired: boolean
+  reattachNotice: string | null
+  busy: boolean
+  cancelling: boolean
+  formError: string | null
+  setFormError: (msg: string | null) => void
+  isRunning: boolean
+  startedAt: number | null
+  nowTick: number
+  jobs: any[]
+  jobsLoaded: boolean
+  launch: (body: Record<string, unknown>) => Promise<void>
+  cancel: () => Promise<void>
+  refreshJobs: () => Promise<void>
+  loadHistoricalResult: (jobId: string) => Promise<void>
+}
+
+export function useRobustnessJob(config: UseRobustnessJobConfig): UseRobustnessJob {
+  const { basePath, storageKey, jobLabel } = config
+
+  const [job, setJob] = useState<any>(null)
+  const [result, setResult] = useState<any>(null)
+  const [error, setError] = useState<string | null>(null)
+  const [expired, setExpired] = useState(false)
+  const [reattachNotice, setReattachNotice] = useState<string | null>(null)
+  const [busy, setBusy] = useState(false)
+  const [cancelling, setCancelling] = useState(false)
+  const [formError, setFormError] = useState<string | null>(null)
+  const [startedAt, setStartedAt] = useState<number | null>(null)
+  const [nowTick, setNowTick] = useState<number>(Date.now())
+  const [jobs, setJobs] = useState<any[]>([])
+  const [jobsLoaded, setJobsLoaded] = useState(false)
+
+  const pollTimer = useRef<any>(null)
+  const elapsedTimer = useRef<any>(null)
+  const pollInFlight = useRef(false)
+  // Latched true once the job reaches a terminal state. A late in-flight poll
+  // that resolves `running` afterward must NOT resurrect the running UI.
+  const settled = useRef(false)
+
+  const stopPolling = useCallback(() => {
+    if (pollTimer.current) {
+      clearInterval(pollTimer.current)
+      pollTimer.current = null
+    }
+  }, [])
+
+  const fetchResult = useCallback(
+    async (jobId: string) => {
+      try {
+        const r = await fetch(`${basePath}/result/${jobId}`)
+        if (!r.ok) {
+          const detail = await r.json().catch(() => ({}))
+          throw new Error(normalizeErrorDetail(detail.detail, r.status))
+        }
+        const j = await r.json()
+        setResult(j)
+      } catch (e: any) {
+        setError(`Result: ${e.message}`)
+      }
+    },
+    [basePath],
+  )
+
+  const refreshJobs = useCallback(async () => {
+    try {
+      const r = await fetch(`${basePath}/jobs`)
+      if (!r.ok) return
+      const j = await r.json()
+      if (Array.isArray(j)) {
+        setJobs(j)
+        setJobsLoaded(true)
+      }
+    } catch {
+      /* history is best-effort — a failure just leaves the last list */
+    }
+  }, [basePath])
+
+  const pollStatus = useCallback(
+    async (jobId: string) => {
+      if (pollInFlight.current) return
+      pollInFlight.current = true
+      try {
+        const r = await fetch(`${basePath}/status/${jobId}`)
+        if (settled.current) return
+        if (r.status === 404) {
+          settled.current = true
+          stopPolling()
+          setExpired(true)
+          writeStored(storageKey, null)
+          setJob((prev: any) => (prev ? { ...prev, status: 'not_found' } : prev))
+          return
+        }
+        if (!r.ok) {
+          settled.current = true
+          stopPolling()
+          setJob((prev: any) => (prev ? { ...prev, status: 'error' } : prev))
+          setError(`Status: HTTP ${r.status} — polling failed; the backend may be unavailable. Please re-run.`)
+          return
+        }
+        const j = await r.json()
+        if (settled.current) return
+        setJob(j)
+        if (j.status === 'done') {
+          settled.current = true
+          stopPolling()
+          await fetchResult(jobId)
+          refreshJobs()
+        } else if (j.status === 'error') {
+          settled.current = true
+          stopPolling()
+          setError(j.error || `${jobLabel} job failed`)
+          refreshJobs()
+        } else if (j.status === 'cancelled') {
+          settled.current = true
+          stopPolling()
+          writeStored(storageKey, null)
+          refreshJobs()
+        }
+      } catch (e: any) {
+        if (settled.current) return
+        settled.current = true
+        stopPolling()
+        setJob((prev: any) => (prev ? { ...prev, status: 'error' } : prev))
+        setError(`Status: ${e.message} — the backend may have restarted; please re-run.`)
+      } finally {
+        pollInFlight.current = false
+      }
+    },
+    [basePath, storageKey, jobLabel, stopPolling, fetchResult, refreshJobs],
+  )
+
+  // Poll while running.
+  useEffect(() => {
+    if (!job?.job_id || job.status !== 'running') return
+    stopPolling()
+    pollTimer.current = setInterval(() => pollStatus(job.job_id), POLL_INTERVAL_MS)
+    return () => stopPolling()
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [job?.job_id, job?.status])
+
+  // Live elapsed clock while running.
+  useEffect(() => {
+    if (job?.status !== 'running' || startedAt == null) {
+      if (elapsedTimer.current) {
+        clearInterval(elapsedTimer.current)
+        elapsedTimer.current = null
+      }
+      return
+    }
+    setNowTick(Date.now())
+    elapsedTimer.current = setInterval(() => setNowTick(Date.now()), ELAPSED_TICK_MS)
+    return () => {
+      if (elapsedTimer.current) {
+        clearInterval(elapsedTimer.current)
+        elapsedTimer.current = null
+      }
+    }
+  }, [job?.status, startedAt])
+
+  // Reattach on mount + load history.
+  useEffect(() => {
+    refreshJobs()
+    const stored = readStored(storageKey)
+    if (!stored) return
+    let aborted = false
+    ;(async () => {
+      try {
+        const r = await fetch(`${basePath}/status/${stored.jobId}`)
+        if (aborted) return
+        if (r.status === 404) {
+          writeStored(storageKey, null)
+          setReattachNotice(
+            `A previous job (${stored.jobId}) was lost — the backend restarted (jobs live in memory only). Please re-run.`,
+          )
+          return
+        }
+        if (!r.ok) return
+        const j = await r.json()
+        if (aborted) return
+        setStartedAt(stored.startedAt)
+        setJob(j)
+        setReattachNotice(`Reattached to job ${stored.jobId} (${j.status}).`)
+        if (j.status === 'done') {
+          settled.current = true
+          await fetchResult(stored.jobId)
+        } else if (j.status === 'error') {
+          settled.current = true
+          setError(j.error || `${jobLabel} job failed`)
+        } else if (j.status === 'cancelled') {
+          settled.current = true
+          writeStored(storageKey, null)
+        }
+        // 'running' → the poll effect above starts on the setJob update.
+      } catch {
+        /* backend unreachable at mount — keep the stored id for a later retry */
+      }
+    })()
+    return () => {
+      aborted = true
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
+
+  // Cleanup on unmount.
+  useEffect(() => {
+    return () => {
+      stopPolling()
+      if (elapsedTimer.current) clearInterval(elapsedTimer.current)
+    }
+  }, [stopPolling])
+
+  const launch = useCallback(
+    async (body: Record<string, unknown>) => {
+      setError(null)
+      setExpired(false)
+      setReattachNotice(null)
+      setResult(null)
+      settled.current = false
+      setBusy(true)
+      const launchedAt = Date.now()
+      try {
+        const r = await fetch(`${basePath}/run`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(body),
+        })
+        if (!r.ok) {
+          const detail = await r.json().catch(() => ({}))
+          const msg = normalizeErrorDetail(detail.detail, r.status)
+          if (r.status === 422) setFormError(msg)
+          else setError(msg)
+          return
+        }
+        const j = await r.json()
+        setStartedAt(launchedAt)
+        setJob(j)
+        if (j.job_id) writeStored(storageKey, { jobId: j.job_id, startedAt: launchedAt })
+        refreshJobs()
+      } catch (e: any) {
+        setError(`Launch: ${e.message}`)
+      } finally {
+        setBusy(false)
+      }
+    },
+    [basePath, storageKey, refreshJobs],
+  )
+
+  const cancel = useCallback(async () => {
+    const jobId = job?.job_id
+    if (!jobId) return
+    setCancelling(true)
+    try {
+      const r = await fetch(`${basePath}/cancel/${jobId}`, { method: 'POST' })
+      if (!r.ok) {
+        const detail = await r.json().catch(() => ({}))
+        setError(`Cancel: ${normalizeErrorDetail(detail.detail, r.status)}`)
+        return
+      }
+      const j = await r.json()
+      settled.current = true
+      stopPolling()
+      writeStored(storageKey, null)
+      setJob(j)
+      refreshJobs()
+    } catch (e: any) {
+      setError(`Cancel: ${e.message}`)
+    } finally {
+      setCancelling(false)
+    }
+  }, [basePath, storageKey, job?.job_id, stopPolling, refreshJobs])
+
+  const loadHistoricalResult = useCallback(
+    async (jobId: string) => {
+      setError(null)
+      setExpired(false)
+      setReattachNotice(null)
+      setResult(null)
+      await fetchResult(jobId)
+    },
+    [fetchResult],
+  )
+
+  const isRunning = job?.status === 'running'
+
+  return {
+    job,
+    result,
+    error,
+    expired,
+    reattachNotice,
+    busy,
+    cancelling,
+    formError,
+    setFormError,
+    isRunning,
+    startedAt,
+    nowTick,
+    jobs,
+    jobsLoaded,
+    launch,
+    cancel,
+    refreshJobs,
+    loadHistoricalResult,
+  }
+}

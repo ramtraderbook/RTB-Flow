@@ -1,40 +1,88 @@
 /**
- * RobustnessPanel — tab switch (Familia A | WFO | Scenarios) + launch form +
- * poll state machine for the Paso 6 Robustness suite.
+ * RobustnessPanel — tab switch (Familia A | WFO | Scenarios) + launch forms +
+ * live job lifecycle for the Paso 6 Robustness suite.
  *
- * Familia A (`/api/robustness/*`) keeps its exact original behavior —
- * lifecycle mirrors CachePanel.tsx: useState/useRef poll timer, API_BASE='',
- * setInterval(2000) while status==='running', stop + cleanup on terminal
- * state (done/error/404) or unmount.
+ * The poll state machine, reattach-after-F5, cancel, and in-memory job
+ * history all live in the shared `useRobustnessJob` hook — each tab
+ * instantiates it against its own endpoint prefix + localStorage key, so the
+ * three tabs no longer hand-clone a state machine. `JobLifecyclePanel` renders
+ * the shared running-job chrome (spinner/elapsed/cancel), banners, and history.
  *
- * The WFO and Scenarios tabs (`/api/robustness/wfo/*` and
- * `/api/robustness/scenarios/*`) are each a clone of that exact state
- * machine, retargeted at their own endpoint group + result components.
- * Neither feed carries a cache flag — both WFO and Scenario runs MUST be a
- * fresh Replay Nautilus (`nautilus_trade_fill`), never Cribado (CLAUDE.md:
- * "Cribado NUNCA para PnL/WR").
+ * Neither WFO nor Scenarios carries a cache flag — both MUST be a fresh Replay
+ * Nautilus (`nautilus_trade_fill`), never Cribado (CLAUDE.md: "Cribado NUNCA
+ * para PnL/WR"); that guard is enforced server-side.
+ *
+ * A11y: real <label htmlFor> per input, role="tablist"/"tab"/"tabpanel" with
+ * aria-selected/aria-controls, banners with role="alert"/aria-live.
  */
-import { useState, useEffect, useRef } from 'react'
+import { useState, type ReactNode, type InputHTMLAttributes } from 'react'
 import VerdictBadge from './VerdictBadge'
 import OverfitStatsCard from './OverfitStatsCard'
 import MonteCarloFanChart from './MonteCarloFanChart'
 import WfoFoldsTable from './WfoFoldsTable'
 import SensitivityHeatmap from './SensitivityHeatmap'
 import ScenarioStressTable from './ScenarioStressTable'
+import JobLifecyclePanel from './JobLifecyclePanel'
+import { useRobustnessJob } from './useRobustnessJob'
 import { formatNumber, formatPnl } from '../../utils/formatNumber'
+import {
+  ACCENT,
+  BORDER,
+  INPUT_BG,
+  TEXT_PRIMARY,
+  TEXT_SECONDARY,
+  TEXT_MUTED,
+  NEUTRAL,
+} from './robustnessTheme'
 
-const API_BASE = ''
-const POLL_INTERVAL_MS = 2000
+// ── Client-side validation helpers ─────────────────────────────────────────
+// parseInt/parseFloat both silently truncate/parse-prefix bad input
+// ("2.9"→2, "-5"→-5). Validate against the TYPED STRING first so the UI never
+// sends a value that differs from what the user sees.
+
+interface Validated<T> {
+  ok: boolean
+  value?: T
+  error?: string
+}
+
+function validateInt(raw: string, label: string, min: number): Validated<number> {
+  const s = raw.trim()
+  if (!/^-?\d+$/.test(s)) return { ok: false, error: `${label} must be an integer` }
+  const v = parseInt(s, 10)
+  if (v < min) return { ok: false, error: `${label} must be >= ${min}` }
+  return { ok: true, value: v }
+}
+
+function validateFloat(raw: string, label: string, min: number): Validated<number> {
+  const s = raw.trim()
+  if (!/^-?\d*\.?\d+$/.test(s)) return { ok: false, error: `${label} must be a number` }
+  const v = parseFloat(s)
+  if (Number.isNaN(v)) return { ok: false, error: `${label} must be a number` }
+  if (v < min) return { ok: false, error: `${label} must be >= ${min}` }
+  return { ok: true, value: v }
+}
+
+const DATE_RE = /^\d{4}-\d{2}-\d{2}$/
+
+function validateDateRange(from: string, to: string): string | null {
+  if (!DATE_RE.test(from)) return 'from must be a date (YYYY-MM-DD)'
+  if (!DATE_RE.test(to)) return 'to must be a date (YYYY-MM-DD)'
+  if (from > to) return 'from must be on or before to'
+  return null
+}
+
+// ── Styles ──────────────────────────────────────────────────────────────────
 
 const styles = {
   panel: {
-    border: '1px solid #1f2937',
+    border: `1px solid ${BORDER}`,
     borderRadius: 8,
     padding: 12,
     marginBottom: 8,
   },
   title: {
-    color: '#9ca3af',
+    color: TEXT_SECONDARY,
     fontSize: 11,
     fontWeight: 'bold' as const,
     letterSpacing: '0.04em',
@@ -43,28 +91,45 @@ const styles = {
   },
   tabRow: { display: 'flex', gap: 6, marginBottom: 10 },
   tabBtn: (active: boolean) => ({
-    background: active ? '#0ea5e9' : '#0f172a',
-    border: '1px solid ' + (active ? '#0ea5e9' : '#374151'),
+    background: active ? ACCENT : INPUT_BG,
+    border: '1px solid ' + (active ? ACCENT : BORDER),
     borderRadius: 4,
-    color: active ? 'white' : '#9ca3af',
+    color: active ? 'white' : TEXT_SECONDARY,
     fontSize: 11,
     fontWeight: 'bold' as const,
     padding: '5px 10px',
     cursor: 'pointer',
   }),
-  formRow: { display: 'flex', gap: 6, alignItems: 'center', marginBottom: 6, flexWrap: 'wrap' as const },
-  label: { color: '#9ca3af', fontSize: 10, minWidth: 90 },
-  input: {
-    background: '#0f172a',
-    border: '1px solid #374151',
+  onboard: {
+    background: 'rgba(148,163,184,0.05)',
+    border: `1px solid ${BORDER}`,
     borderRadius: 4,
-    color: '#e5e7eb',
+    padding: '8px 10px',
+    marginBottom: 10,
+    fontSize: 10,
+    color: TEXT_SECONDARY,
+    lineHeight: 1.5,
+  },
+  onboardTitle: { color: TEXT_PRIMARY, fontWeight: 'bold' as const, fontSize: 11, marginBottom: 2 },
+  onboardMeta: { color: TEXT_MUTED, fontSize: 9, marginTop: 3 },
+  formRow: { display: 'flex', gap: 8, alignItems: 'center', marginBottom: 6, flexWrap: 'wrap' as const },
+  field: { display: 'flex', gap: 6, alignItems: 'center' },
+  label: { color: TEXT_SECONDARY, fontSize: 10 },
+  input: {
+    background: INPUT_BG,
+    border: `1px solid ${BORDER}`,
+    borderRadius: 4,
+    color: TEXT_PRIMARY,
     fontSize: 11,
     padding: '4px 6px',
-    width: 140,
+    width: 130,
   },
+  hint: { color: TEXT_MUTED, fontSize: 9, marginTop: 2, marginBottom: 4 },
+  checkGroup: { display: 'flex', gap: 12, flexWrap: 'wrap' as const, marginBottom: 6 },
+  check: { display: 'flex', alignItems: 'center', gap: 4, color: TEXT_SECONDARY, fontSize: 10, cursor: 'pointer' },
+  fieldError: { color: '#fca5a5', fontSize: 10, marginTop: -2, marginBottom: 4 },
   btn: {
-    background: '#0ea5e9',
+    background: ACCENT,
     border: 'none',
     borderRadius: 4,
     color: 'white',
@@ -73,238 +138,163 @@ const styles = {
     padding: '5px 10px',
     cursor: 'pointer',
   },
-  fieldError: { color: '#fca5a5', fontSize: 10, marginTop: -2, marginBottom: 4 },
-  banner: {
-    color: '#fca5a5',
-    background: 'rgba(220,38,38,0.08)',
-    border: '1px solid #7f1d1d',
-    borderRadius: 4,
-    padding: '6px 10px',
-    fontSize: 11,
-    marginTop: 8,
-  },
-  expiredBanner: {
-    color: '#fbbf24',
-    background: 'rgba(251,191,36,0.08)',
-    border: '1px solid #92400e',
-    borderRadius: 4,
-    padding: '6px 10px',
-    fontSize: 11,
-    marginTop: 8,
-  },
-  jobBox: {
-    background: '#0f172a',
-    border: '1px solid #1e3a5f',
-    borderRadius: 4,
-    padding: 8,
-    marginTop: 8,
-    fontSize: 10,
-    color: '#9ca3af',
-  },
-  resultGrid: {
-    display: 'flex',
-    flexDirection: 'column' as const,
-    gap: 10,
-    marginTop: 10,
-  },
-  whatifCard: {
-    border: '1px solid #1f2937',
+  resultGrid: { display: 'flex', flexDirection: 'column' as const, gap: 10, marginTop: 10 },
+  provenance: { color: TEXT_MUTED, fontSize: 10, marginTop: -4, marginBottom: 4 },
+  whatifCard: { border: `1px solid ${BORDER}`, borderRadius: 8, padding: 12 },
+  whatifRow: { display: 'flex', justifyContent: 'space-between' as const, fontSize: 11, marginBottom: 4 },
+  notSelectedCard: {
+    border: `1px dashed ${BORDER}`,
     borderRadius: 8,
     padding: 12,
-  },
-  whatifRow: {
-    display: 'flex',
-    justifyContent: 'space-between' as const,
+    color: NEUTRAL,
     fontSize: 11,
-    marginBottom: 4,
-  },
-  // A1 (judgment-day round 2): small provenance line — exit_model/
-  // execution_mode/validation_status are already echoed by the backend
-  // (RunIdentity) but were never surfaced in the UI.
-  provenance: {
-    color: '#6b7280',
-    fontSize: 10,
-    marginTop: -4,
-    marginBottom: 4,
+    fontStyle: 'italic' as const,
   },
 }
 
-/**
- * Normalizes a FastAPI error `detail` field into a renderable string.
- * FastAPI's 422 validation errors return `detail` as an ARRAY of
- * `{loc, msg, type}` objects — rendering that array directly as a React
- * child crashes with "Objects are not valid as a React child". Other error
- * paths (e.g. HTTPException) return `detail` as a plain string.
- */
-function normalizeErrorDetail(detail: unknown, status: number): string {
-  if (Array.isArray(detail)) {
-    const joined = detail
-      .map((e: any) => (e && typeof e === 'object' ? e.msg : String(e)))
-      .filter(Boolean)
-      .join('; ')
-    return joined || `HTTP ${status}`
-  }
-  if (typeof detail === 'string' && detail) {
-    return detail
-  }
-  return `HTTP ${status}`
+// ── Small building blocks ───────────────────────────────────────────────────
+
+interface LabeledInputProps extends InputHTMLAttributes<HTMLInputElement> {
+  id: string
+  label: string
+  width?: number
+}
+
+function LabeledInput({ id, label, width, style, ...rest }: LabeledInputProps) {
+  return (
+    <div style={styles.field}>
+      <label htmlFor={id} style={styles.label}>{label}</label>
+      <input id={id} style={{ ...styles.input, ...(width ? { width } : {}), ...style }} {...rest} />
+    </div>
+  )
+}
+
+function Onboarding({ title, children, meta }: { title: string; children: ReactNode; meta: string }) {
+  return (
+    <div style={styles.onboard}>
+      <div style={styles.onboardTitle}>{title}</div>
+      <div>{children}</div>
+      <div style={styles.onboardMeta}>{meta}</div>
+    </div>
+  )
+}
+
+function NotSelectedCard({ label }: { label: string }) {
+  return (
+    <div className="bg-panel" style={styles.notSelectedCard}>
+      {label} — not selected in this run.
+    </div>
+  )
 }
 
 type Tab = 'familiaA' | 'wfo' | 'scenarios'
 
+const ALL_A_ANALYSES = ['bootstrap', 'montecarlo', 'dsr', 'pbo', 'whatif'] as const
+type AAnalysis = (typeof ALL_A_ANALYSES)[number]
+
+// ── Familia A ────────────────────────────────────────────────────────────────
+
 function FamiliaATab() {
+  const ctrl = useRobustnessJob({
+    basePath: '/api/robustness',
+    storageKey: 'rtb.robustness.familiaA.jobId',
+    jobLabel: 'Robustness',
+  })
+
   const [sourceDir, setSourceDir] = useState('')
+  const [analyses, setAnalyses] = useState<Record<AAnalysis, boolean>>({
+    bootstrap: true, montecarlo: true, dsr: true, pbo: true, whatif: true,
+  })
   const [nTrials, setNTrials] = useState('')
   const [seed, setSeed] = useState('')
   const [nResamples, setNResamples] = useState('')
   const [nPermutations, setNPermutations] = useState('')
   const [capital, setCapital] = useState('')
 
-  const [formError, setFormError] = useState<string | null>(null)
-  const [job, setJob] = useState<any>(null)
-  const [result, setResult] = useState<any>(null)
-  const [error, setError] = useState<string | null>(null)
-  const [expired, setExpired] = useState(false)
-  const [busy, setBusy] = useState(false)
+  const { isRunning, busy, formError, setFormError } = ctrl
+  const dsrOn = analyses.dsr
 
-  const pollTimer = useRef<any>(null)
-
-  const stopPolling = () => {
-    if (pollTimer.current) {
-      clearInterval(pollTimer.current)
-      pollTimer.current = null
-    }
-  }
-
-  const fetchResult = async (jobId: string) => {
-    try {
-      const r = await fetch(`${API_BASE}/api/robustness/result/${jobId}`)
-      if (!r.ok) {
-        const detail = await r.json().catch(() => ({}))
-        throw new Error(detail.detail || `HTTP ${r.status}`)
-      }
-      const j = await r.json()
-      setResult(j)
-    } catch (e: any) {
-      setError(`Result: ${e.message}`)
-    }
-  }
-
-  const pollStatus = async (jobId: string) => {
-    try {
-      const r = await fetch(`${API_BASE}/api/robustness/status/${jobId}`)
-      if (r.status === 404) {
-        stopPolling()
-        setExpired(true)
-        setJob((prev: any) => (prev ? { ...prev, status: 'not_found' } : prev))
-        return
-      }
-      if (!r.ok) {
-        // A transient 5xx (or any other non-ok, non-404 response) must NOT
-        // leave the form permanently locked: clear the running state so the
-        // form becomes relaunchable, and surface a re-runnable error.
-        stopPolling()
-        setJob((prev: any) => (prev ? { ...prev, status: 'error' } : prev))
-        setError(`Status: HTTP ${r.status} — polling failed; the backend may be unavailable. Please re-run.`)
-        return
-      }
-      const j = await r.json()
-      setJob(j)
-      if (j.status === 'done') {
-        stopPolling()
-        await fetchResult(jobId)
-      } else if (j.status === 'error') {
-        stopPolling()
-        setError(j.error || 'Robustness job failed')
-      }
-    } catch (e: any) {
-      // A network-level failure (connection refused/reset, etc.) is the
-      // realistic shape of a backend restart — it never reaches the 404
-      // branch. Treat it the same way: stop polling, unlock the form, and
-      // surface a re-runnable message.
-      stopPolling()
-      setJob((prev: any) => (prev ? { ...prev, status: 'error' } : prev))
-      setError(`Status: ${e.message} — the backend may have restarted; please re-run.`)
-    }
-  }
-
-  useEffect(() => {
-    if (!job?.job_id || job.status !== 'running') return
-    stopPolling()
-    pollTimer.current = setInterval(() => pollStatus(job.job_id), POLL_INTERVAL_MS)
-    return () => stopPolling()
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [job?.job_id, job?.status])
-
-  useEffect(() => {
-    return () => stopPolling()
-  }, [])
+  const toggle = (k: AAnalysis) => setAnalyses((prev) => ({ ...prev, [k]: !prev[k] }))
 
   const handleLaunch = async () => {
     setFormError(null)
-    setError(null)
-    setExpired(false)
-    setResult(null)
+    if (!sourceDir.trim()) return setFormError('source_dir is required')
 
-    if (!sourceDir.trim()) {
-      setFormError('source_dir is required')
-      return
-    }
-    if (nTrials === '' || Number.isNaN(Number(nTrials))) {
-      setFormError('n_trials is required')
-      return
-    }
-    // G7 (judgment-day round 1) — n_trials<2 saturates DSR to a degenerate
-    // value (see stats/dsr.py's n_trials<2 guard). Block client-side before
-    // even hitting the API's ge=2 pydantic validation.
-    if (parseInt(nTrials, 10) < 2) {
-      setFormError('n_trials must be >= 2 (DSR is degenerate/undefined below 2)')
-      return
+    const selected = ALL_A_ANALYSES.filter((a) => analyses[a])
+    if (selected.length === 0) {
+      return setFormError('Select at least one analysis to run.')
     }
 
-    const body: any = {
-      source_dir: sourceDir.trim(),
-      n_trials: parseInt(nTrials, 10),
-    }
-    if (seed !== '') body.seed = parseInt(seed, 10)
-    if (nResamples !== '') body.n_resamples = parseInt(nResamples, 10)
-    if (nPermutations !== '') body.n_permutations = parseInt(nPermutations, 10)
-    if (capital !== '') body.capital = parseFloat(capital)
+    const body: Record<string, unknown> = { source_dir: sourceDir.trim() }
 
-    setBusy(true)
-    try {
-      const r = await fetch(`${API_BASE}/api/robustness/run`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(body),
-      })
-      if (!r.ok) {
-        const detail = await r.json().catch(() => ({}))
-        const msg = normalizeErrorDetail(detail.detail, r.status)
-        if (r.status === 422) {
-          setFormError(msg)
-        } else {
-          setError(msg)
-        }
-        return
+    // n_trials is the DSR deflation input — required ONLY when DSR runs.
+    // Omitting it dishonestly inflates the Deflated Sharpe Ratio toward ~1.0,
+    // so we block client-side before the API's own 422.
+    if (dsrOn) {
+      if (nTrials.trim() === '') {
+        return setFormError('n_trials is required when DSR is selected (it deflates the Sharpe by the number of trials/configs tried).')
       }
-      const j = await r.json()
-      setJob(j)
-    } catch (e: any) {
-      setError(`Launch: ${e.message}`)
-    } finally {
-      setBusy(false)
+      const v = validateInt(nTrials, 'n_trials', 2)
+      if (!v.ok) {
+        return setFormError(
+          v.error === 'n_trials must be >= 2'
+            ? 'n_trials must be >= 2 (DSR is degenerate/undefined below 2)'
+            : v.error!,
+        )
+      }
+      body.n_trials = v.value
     }
+
+    // Send `analyses` only when the user narrowed the default five (keeps the
+    // omit-for-all-five backward-compat contract).
+    if (selected.length < ALL_A_ANALYSES.length) body.analyses = selected
+
+    if (seed.trim() !== '') {
+      const v = validateInt(seed, 'seed', 0)
+      if (!v.ok) return setFormError(v.error!)
+      body.seed = v.value
+    }
+    if (analyses.bootstrap && nResamples.trim() !== '') {
+      const v = validateInt(nResamples, 'n_resamples', 1)
+      if (!v.ok) return setFormError(v.error!)
+      body.n_resamples = v.value
+    }
+    if (analyses.montecarlo && nPermutations.trim() !== '') {
+      const v = validateInt(nPermutations, 'n_permutations', 1)
+      if (!v.ok) return setFormError(v.error!)
+      body.n_permutations = v.value
+    }
+    if (capital.trim() !== '') {
+      const v = validateFloat(capital, 'capital', 0)
+      if (!v.ok) return setFormError(v.error!)
+      body.capital = v.value
+    }
+
+    await ctrl.launch(body)
   }
 
-  const isRunning = job?.status === 'running'
+  const result = ctrl.result
+  const analysesRun: string[] | null = result?.analyses_run ?? null
+  const dsrRan = analysesRun == null || analysesRun.includes('dsr')
+  const pboRan = analysesRun == null || analysesRun.includes('pbo')
 
   return (
     <>
+      <Onboarding
+        title="Familia A — Statistical robustness on an existing result"
+        meta="Needs: a finished backtest folder under results/. Runs in seconds (it re-analyzes saved trades, it does not re-run the backtest)."
+      >
+        Point it at a saved backtest and it stress-tests the numbers: is the edge real or luck? It
+        bootstraps confidence intervals, permutes trade order (Monte Carlo), deflates the Sharpe for
+        the number of configs you tried (DSR), estimates overfit probability (PBO), and runs what-if
+        removals of your best/worst trades. Pick a subset below or run all five.
+      </Onboarding>
+
       <div style={styles.formRow}>
-        <span style={styles.label}>Source dir:</span>
-        <input
-          style={{ ...styles.input, width: 260 }}
+        <LabeledInput
+          id="fa-source-dir"
+          label="Source dir:"
+          width={280}
           type="text"
           value={sourceDir}
           onChange={(e) => setSourceDir(e.target.value)}
@@ -312,19 +302,47 @@ function FamiliaATab() {
           disabled={isRunning}
         />
       </div>
+      <div style={styles.hint}>
+        Path to a finished backtest folder, relative to the project's <code>results/</code> root
+        (paths outside it are rejected).
+      </div>
+
+      <fieldset style={{ border: 'none', padding: 0, margin: 0 }}>
+        <legend style={styles.label}>Analyses:</legend>
+        <div style={styles.checkGroup}>
+          {([
+            ['bootstrap', 'Bootstrap CI'],
+            ['montecarlo', 'Monte Carlo'],
+            ['dsr', 'DSR'],
+            ['pbo', 'PBO'],
+            ['whatif', 'What-if'],
+          ] as [AAnalysis, string][]).map(([key, lbl]) => (
+            <label key={key} style={styles.check}>
+              <input
+                type="checkbox"
+                checked={analyses[key]}
+                onChange={() => toggle(key)}
+                disabled={isRunning}
+              />
+              {lbl}
+            </label>
+          ))}
+        </div>
+      </fieldset>
+
       <div style={styles.formRow}>
-        <span style={styles.label}>N trials:</span>
-        <input
-          style={styles.input}
+        <LabeledInput
+          id="fa-n-trials"
+          label="N trials:"
           type="number"
           value={nTrials}
           onChange={(e) => setNTrials(e.target.value)}
-          placeholder="required"
-          disabled={isRunning}
+          placeholder={dsrOn ? 'required' : 'n/a (DSR off)'}
+          disabled={isRunning || !dsrOn}
         />
-        <span style={styles.label}>Seed:</span>
-        <input
-          style={styles.input}
+        <LabeledInput
+          id="fa-seed"
+          label="Seed:"
           type="number"
           value={seed}
           onChange={(e) => setSeed(e.target.value)}
@@ -332,30 +350,38 @@ function FamiliaATab() {
           disabled={isRunning}
         />
       </div>
+      {dsrOn && (
+        <div style={styles.hint}>
+          n_trials = how many strategies/configs you tried before this one. DSR uses it to deflate the
+          Sharpe; below 2 it is undefined.
+        </div>
+      )}
+
       <div style={styles.formRow}>
-        <span style={styles.label}>N resamples:</span>
-        <input
-          style={styles.input}
+        <LabeledInput
+          id="fa-n-resamples"
+          label="N resamples:"
           type="number"
           value={nResamples}
           onChange={(e) => setNResamples(e.target.value)}
           placeholder="10000"
-          disabled={isRunning}
+          disabled={isRunning || !analyses.bootstrap}
         />
-        <span style={styles.label}>N permutations:</span>
-        <input
-          style={styles.input}
+        <LabeledInput
+          id="fa-n-permutations"
+          label="N permutations:"
           type="number"
           value={nPermutations}
           onChange={(e) => setNPermutations(e.target.value)}
           placeholder="10000"
-          disabled={isRunning}
+          disabled={isRunning || !analyses.montecarlo}
         />
       </div>
+
       <div style={styles.formRow}>
-        <span style={styles.label}>Capital:</span>
-        <input
-          style={styles.input}
+        <LabeledInput
+          id="fa-capital"
+          label="Capital:"
           type="number"
           value={capital}
           onChange={(e) => setCapital(e.target.value)}
@@ -364,7 +390,7 @@ function FamiliaATab() {
         />
       </div>
 
-      {formError && <div style={styles.fieldError}>{formError}</div>}
+      {formError && <div style={styles.fieldError} role="alert">{formError}</div>}
 
       <div style={styles.formRow}>
         <button style={styles.btn} onClick={handleLaunch} disabled={busy || isRunning}>
@@ -372,19 +398,7 @@ function FamiliaATab() {
         </button>
       </div>
 
-      {job && (
-        <div style={styles.jobBox}>
-          job_id: {job.job_id} · status: {String(job.status).toUpperCase()}
-        </div>
-      )}
-
-      {expired && (
-        <div style={styles.expiredBanner}>
-          Job not found — the backend may have restarted; please re-run.
-        </div>
-      )}
-
-      {error && <div style={styles.banner}>{error}</div>}
+      <JobLifecyclePanel ctrl={ctrl} metaKey="source_dir" />
 
       {result && (
         <div style={styles.resultGrid}>
@@ -394,34 +408,53 @@ function FamiliaATab() {
               {' '}validation_status: {result.run.validation_status || 'N/A'}
             </div>
           )}
-          <VerdictBadge dsr={result.overfit_stats?.dsr ?? null} pbo={result.overfit_stats?.pbo ?? null} />
-          <OverfitStatsCard overfitStats={result.overfit_stats || {}} />
-          <MonteCarloFanChart montecarlo={result.montecarlo} />
 
-          {result.whatif && (
+          {result.overfit_stats ? (
+            <>
+              {dsrRan && pboRan && (
+                <VerdictBadge
+                  dsr={result.overfit_stats?.dsr ?? null}
+                  pbo={result.overfit_stats?.pbo ?? null}
+                />
+              )}
+              <OverfitStatsCard overfitStats={result.overfit_stats} analysesRun={analysesRun} />
+            </>
+          ) : (
+            <NotSelectedCard label="Overfit stats (DSR / PBO)" />
+          )}
+
+          {result.montecarlo ? (
+            <MonteCarloFanChart montecarlo={result.montecarlo} />
+          ) : (
+            analysesRun && !analysesRun.includes('montecarlo') && <NotSelectedCard label="Monte Carlo" />
+          )}
+
+          {result.whatif ? (
             <div className="bg-panel" style={styles.whatifCard}>
               <div style={styles.title}>What-If Summary</div>
               <div style={styles.whatifRow}>
-                <span style={{ color: '#6b7280' }}>Baseline PnL net</span>
-                <span style={{ color: '#e5e7eb' }}>{formatPnl(result.whatif.baseline_pnl_net)}</span>
+                <span style={{ color: TEXT_MUTED }}>Baseline PnL net</span>
+                <span style={{ color: TEXT_PRIMARY }}>{formatPnl(result.whatif.baseline_pnl_net)}</span>
               </div>
               <div style={styles.whatifRow}>
-                <span style={{ color: '#6b7280' }}>Ex-worst trade</span>
-                <span style={{ color: '#e5e7eb' }}>{formatPnl(result.whatif.ex_worst_trade_pnl)}</span>
+                <span style={{ color: TEXT_MUTED }}>Ex-worst trade</span>
+                <span style={{ color: TEXT_PRIMARY }}>{formatPnl(result.whatif.ex_worst_trade_pnl)}</span>
               </div>
               <div style={styles.whatifRow}>
-                <span style={{ color: '#6b7280' }}>Ex-best trade</span>
-                <span style={{ color: '#e5e7eb' }}>{formatPnl(result.whatif.ex_best_trade_pnl)}</span>
+                <span style={{ color: TEXT_MUTED }}>Ex-best trade</span>
+                <span style={{ color: TEXT_PRIMARY }}>{formatPnl(result.whatif.ex_best_trade_pnl)}</span>
               </div>
               <div style={styles.whatifRow}>
-                <span style={{ color: '#6b7280' }}>High fee (x{formatNumber(result.whatif.high_fee_multiplier, 1)})</span>
-                <span style={{ color: '#e5e7eb' }}>{formatPnl(result.whatif.high_fee_pnl)}</span>
+                <span style={{ color: TEXT_MUTED }}>High fee (x{formatNumber(result.whatif.high_fee_multiplier, 1)})</span>
+                <span style={{ color: TEXT_PRIMARY }}>{formatPnl(result.whatif.high_fee_pnl)}</span>
               </div>
               <div style={styles.whatifRow}>
-                <span style={{ color: '#6b7280' }}>Missed signal</span>
-                <span style={{ color: '#e5e7eb' }}>{formatPnl(result.whatif.missed_signal_pnl)}</span>
+                <span style={{ color: TEXT_MUTED }}>Missed signal</span>
+                <span style={{ color: TEXT_PRIMARY }}>{formatPnl(result.whatif.missed_signal_pnl)}</span>
               </div>
             </div>
+          ) : (
+            analysesRun && !analysesRun.includes('whatif') && <NotSelectedCard label="What-if" />
           )}
         </div>
       )}
@@ -429,7 +462,15 @@ function FamiliaATab() {
   )
 }
 
+// ── WFO ──────────────────────────────────────────────────────────────────────
+
 function WfoTab() {
+  const ctrl = useRobustnessJob({
+    basePath: '/api/robustness/wfo',
+    storageKey: 'rtb.robustness.wfo.jobId',
+    jobLabel: 'WFO',
+  })
+
   const [strategy, setStrategy] = useState('')
   const [fromDate, setFromDate] = useState('')
   const [toDate, setToDate] = useState('')
@@ -438,220 +479,171 @@ function WfoTab() {
   const [oosDays, setOosDays] = useState('')
   const [purgeDays, setPurgeDays] = useState('')
   const [embargoDays, setEmbargoDays] = useState('')
-  const [nTrials, setNTrials] = useState('')
-  const [seed, setSeed] = useState('')
   const [capital, setCapital] = useState('')
   const [leverage, setLeverage] = useState('')
+  const [slippagePct, setSlippagePct] = useState('')
+  const [feesPct, setFeesPct] = useState('')
   const [optimize, setOptimize] = useState(false)
+  const [nTrials, setNTrials] = useState('')
+  const [fitnessMetric, setFitnessMetric] = useState('sharpe_ratio')
+  const [minTrades, setMinTrades] = useState('')
+  const [seed, setSeed] = useState('')
 
-  const [formError, setFormError] = useState<string | null>(null)
-  const [job, setJob] = useState<any>(null)
-  const [result, setResult] = useState<any>(null)
-  const [error, setError] = useState<string | null>(null)
-  const [expired, setExpired] = useState(false)
-  const [busy, setBusy] = useState(false)
-
-  const pollTimer = useRef<any>(null)
-
-  const stopPolling = () => {
-    if (pollTimer.current) {
-      clearInterval(pollTimer.current)
-      pollTimer.current = null
-    }
-  }
-
-  const fetchResult = async (jobId: string) => {
-    try {
-      const r = await fetch(`${API_BASE}/api/robustness/wfo/result/${jobId}`)
-      if (!r.ok) {
-        const detail = await r.json().catch(() => ({}))
-        throw new Error(detail.detail || `HTTP ${r.status}`)
-      }
-      const j = await r.json()
-      setResult(j)
-    } catch (e: any) {
-      setError(`Result: ${e.message}`)
-    }
-  }
-
-  const pollStatus = async (jobId: string) => {
-    try {
-      const r = await fetch(`${API_BASE}/api/robustness/wfo/status/${jobId}`)
-      if (r.status === 404) {
-        stopPolling()
-        setExpired(true)
-        setJob((prev: any) => (prev ? { ...prev, status: 'not_found' } : prev))
-        return
-      }
-      if (!r.ok) {
-        stopPolling()
-        setJob((prev: any) => (prev ? { ...prev, status: 'error' } : prev))
-        setError(`Status: HTTP ${r.status} — polling failed; the backend may be unavailable. Please re-run.`)
-        return
-      }
-      const j = await r.json()
-      setJob(j)
-      if (j.status === 'done') {
-        stopPolling()
-        await fetchResult(jobId)
-      } else if (j.status === 'error') {
-        stopPolling()
-        setError(j.error || 'WFO job failed')
-      }
-    } catch (e: any) {
-      stopPolling()
-      setJob((prev: any) => (prev ? { ...prev, status: 'error' } : prev))
-      setError(`Status: ${e.message} — the backend may have restarted; please re-run.`)
-    }
-  }
-
-  useEffect(() => {
-    if (!job?.job_id || job.status !== 'running') return
-    stopPolling()
-    pollTimer.current = setInterval(() => pollStatus(job.job_id), POLL_INTERVAL_MS)
-    return () => stopPolling()
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [job?.job_id, job?.status])
-
-  useEffect(() => {
-    return () => stopPolling()
-  }, [])
+  const { isRunning, busy, formError, setFormError } = ctrl
 
   const handleLaunch = async () => {
     setFormError(null)
-    setError(null)
-    setExpired(false)
-    setResult(null)
+    if (!strategy.trim()) return setFormError('strategy is required')
+    if (!fromDate.trim()) return setFormError('from is required')
+    if (!toDate.trim()) return setFormError('to is required')
+    const dateErr = validateDateRange(fromDate.trim(), toDate.trim())
+    if (dateErr) return setFormError(dateErr)
 
-    if (!strategy.trim()) {
-      setFormError('strategy is required')
-      return
-    }
-    if (!fromDate.trim()) {
-      setFormError('from is required')
-      return
-    }
-    if (!toDate.trim()) {
-      setFormError('to is required')
-      return
-    }
-
-    const body: any = {
+    const body: Record<string, unknown> = {
       strategy: strategy.trim(),
       from: fromDate.trim(),
       to: toDate.trim(),
     }
-    if (kFolds !== '') body.k_folds = parseInt(kFolds, 10)
-    if (isDays !== '') body.is_days = parseInt(isDays, 10)
-    if (oosDays !== '') body.oos_days = parseInt(oosDays, 10)
-    if (purgeDays !== '') body.purge_days = parseInt(purgeDays, 10)
-    if (embargoDays !== '') body.embargo_days = parseInt(embargoDays, 10)
-    if (nTrials !== '') body.n_trials = parseInt(nTrials, 10)
-    if (seed !== '') body.seed = parseInt(seed, 10)
-    if (capital !== '') body.capital = parseFloat(capital)
-    if (leverage !== '') body.leverage = parseInt(leverage, 10)
-    if (optimize) body.optimize = true
 
-    setBusy(true)
-    try {
-      const r = await fetch(`${API_BASE}/api/robustness/wfo/run`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(body),
-      })
-      if (!r.ok) {
-        const detail = await r.json().catch(() => ({}))
-        const msg = normalizeErrorDetail(detail.detail, r.status)
-        if (r.status === 422) {
-          setFormError(msg)
-        } else {
-          setError(msg)
-        }
-        return
-      }
-      const j = await r.json()
-      setJob(j)
-    } catch (e: any) {
-      setError(`Launch: ${e.message}`)
-    } finally {
-      setBusy(false)
+    const intFields: [string, string, string, (v: number) => void][] = [
+      [kFolds, 'k_folds', 'k_folds', (v) => (body.k_folds = v)],
+      [isDays, 'is_days', 'is_days', (v) => (body.is_days = v)],
+      [oosDays, 'oos_days', 'oos_days', (v) => (body.oos_days = v)],
+      [purgeDays, 'purge_days', 'purge_days', (v) => (body.purge_days = v)],
+      [embargoDays, 'embargo_days', 'embargo_days', (v) => (body.embargo_days = v)],
+      [seed, 'seed', 'seed', (v) => (body.seed = v)],
+    ]
+    for (const [raw, label, , set] of intFields) {
+      if (raw.trim() === '') continue
+      const min = label === 'seed' ? 0 : 1
+      const v = validateInt(raw, label, min)
+      if (!v.ok) return setFormError(v.error!)
+      set(v.value!)
     }
+
+    if (leverage.trim() !== '') {
+      const v = validateInt(leverage, 'leverage', 1)
+      if (!v.ok) return setFormError(v.error!)
+      body.leverage = v.value
+    }
+    if (capital.trim() !== '') {
+      const v = validateFloat(capital, 'capital', 0)
+      if (!v.ok || v.value! <= 0) return setFormError('capital must be > 0')
+      body.capital = v.value
+    }
+    if (slippagePct.trim() !== '') {
+      const v = validateFloat(slippagePct, 'slippage_pct', 0)
+      if (!v.ok) return setFormError(v.error!)
+      body.slippage_pct = v.value
+    }
+    if (feesPct.trim() !== '') {
+      const v = validateFloat(feesPct, 'fees_pct', 0)
+      if (!v.ok) return setFormError(v.error!)
+      body.fees_pct = v.value
+    }
+
+    if (optimize) {
+      body.optimize = true
+      if (nTrials.trim() !== '') {
+        const v = validateInt(nTrials, 'n_trials', 1)
+        if (!v.ok) return setFormError(v.error!)
+        body.n_trials = v.value
+      }
+      body.fitness_metric = fitnessMetric
+      if (minTrades.trim() !== '') {
+        const v = validateInt(minTrades, 'min_trades', 1)
+        if (!v.ok) return setFormError(v.error!)
+        body.min_trades = v.value
+      }
+    }
+
+    await ctrl.launch(body)
   }
 
-  const isRunning = job?.status === 'running'
+  const result = ctrl.result
 
   return (
     <>
+      <Onboarding
+        title="WFO — Walk-forward out-of-sample validation"
+        meta="Needs: a strategy YAML + a date range with downloaded data. Runs a fresh Nautilus replay per fold — minutes to hours depending on range/folds."
+      >
+        Splits the range into rolling in-sample/out-of-sample folds (with purge + embargo gaps to kill
+        leakage) and measures how much the edge decays out-of-sample. Optionally tunes params per fold
+        with Optuna. This is the honest test of whether the strategy generalizes forward in time.
+      </Onboarding>
+
       <div style={styles.formRow}>
-        <span style={styles.label}>Strategy:</span>
-        <input
-          style={styles.input}
-          type="text"
-          value={strategy}
-          onChange={(e) => setStrategy(e.target.value)}
-          placeholder="momentum_long"
-          disabled={isRunning}
-        />
+        <LabeledInput id="wfo-strategy" label="Strategy:" type="text" value={strategy}
+          onChange={(e) => setStrategy(e.target.value)} placeholder="momentum_long" disabled={isRunning} />
       </div>
       <div style={styles.formRow}>
-        <span style={styles.label}>From:</span>
-        <input
-          style={styles.input}
-          type="text"
-          value={fromDate}
-          onChange={(e) => setFromDate(e.target.value)}
-          placeholder="2026-01-01"
-          disabled={isRunning}
-        />
-        <span style={styles.label}>To:</span>
-        <input
-          style={styles.input}
-          type="text"
-          value={toDate}
-          onChange={(e) => setToDate(e.target.value)}
-          placeholder="2026-06-30"
-          disabled={isRunning}
-        />
+        <LabeledInput id="wfo-from" label="From:" type="text" value={fromDate}
+          onChange={(e) => setFromDate(e.target.value)} placeholder="2026-01-01" disabled={isRunning} />
+        <LabeledInput id="wfo-to" label="To:" type="text" value={toDate}
+          onChange={(e) => setToDate(e.target.value)} placeholder="2026-06-30" disabled={isRunning} />
       </div>
       <div style={styles.formRow}>
-        <span style={styles.label}>K folds:</span>
-        <input style={styles.input} type="number" value={kFolds} onChange={(e) => setKFolds(e.target.value)} placeholder="optional" disabled={isRunning} />
-        <span style={styles.label}>IS days:</span>
-        <input style={styles.input} type="number" value={isDays} onChange={(e) => setIsDays(e.target.value)} placeholder="optional" disabled={isRunning} />
-        <span style={styles.label}>OOS days:</span>
-        <input style={styles.input} type="number" value={oosDays} onChange={(e) => setOosDays(e.target.value)} placeholder="optional" disabled={isRunning} />
+        <LabeledInput id="wfo-kfolds" label="K folds:" type="number" value={kFolds}
+          onChange={(e) => setKFolds(e.target.value)} placeholder="3" disabled={isRunning} />
+        <LabeledInput id="wfo-isdays" label="IS days:" type="number" value={isDays}
+          onChange={(e) => setIsDays(e.target.value)} placeholder="10" disabled={isRunning} />
+        <LabeledInput id="wfo-oosdays" label="OOS days:" type="number" value={oosDays}
+          onChange={(e) => setOosDays(e.target.value)} placeholder="5" disabled={isRunning} />
       </div>
       <div style={styles.formRow}>
-        <span style={styles.label}>Purge days:</span>
-        <input style={styles.input} type="number" value={purgeDays} onChange={(e) => setPurgeDays(e.target.value)} placeholder="optional" disabled={isRunning} />
-        <span style={styles.label}>Embargo days:</span>
-        <input style={styles.input} type="number" value={embargoDays} onChange={(e) => setEmbargoDays(e.target.value)} placeholder="optional" disabled={isRunning} />
+        <LabeledInput id="wfo-purge" label="Purge days:" type="number" value={purgeDays}
+          onChange={(e) => setPurgeDays(e.target.value)} placeholder="1" disabled={isRunning} />
+        <LabeledInput id="wfo-embargo" label="Embargo days:" type="number" value={embargoDays}
+          onChange={(e) => setEmbargoDays(e.target.value)} placeholder="1" disabled={isRunning} />
       </div>
       <div style={styles.formRow}>
-        <span style={styles.label}>N trials:</span>
-        <input style={styles.input} type="number" value={nTrials} onChange={(e) => setNTrials(e.target.value)} placeholder="optional" disabled={isRunning} />
-        <span style={styles.label}>Seed:</span>
-        <input style={styles.input} type="number" value={seed} onChange={(e) => setSeed(e.target.value)} placeholder="42" disabled={isRunning} />
+        <LabeledInput id="wfo-capital" label="Capital:" type="number" value={capital}
+          onChange={(e) => setCapital(e.target.value)} placeholder="500" disabled={isRunning} />
+        <LabeledInput id="wfo-leverage" label="Leverage:" type="number" step={1} min={1} value={leverage}
+          onChange={(e) => setLeverage(e.target.value)} placeholder="5" disabled={isRunning} />
       </div>
       <div style={styles.formRow}>
-        <span style={styles.label}>Capital:</span>
-        <input style={styles.input} type="number" value={capital} onChange={(e) => setCapital(e.target.value)} placeholder="optional" disabled={isRunning} />
-        <span style={styles.label}>Leverage:</span>
-        <input style={styles.input} type="number" step={1} min={1} value={leverage} onChange={(e) => setLeverage(e.target.value)} placeholder="optional" disabled={isRunning} />
+        <LabeledInput id="wfo-slippage" label="Slippage %:" type="number" value={slippagePct}
+          onChange={(e) => setSlippagePct(e.target.value)} placeholder="0.01" disabled={isRunning} />
+        <LabeledInput id="wfo-fees" label="Fees %:" type="number" value={feesPct}
+          onChange={(e) => setFeesPct(e.target.value)} placeholder="0.055" disabled={isRunning} />
+        <LabeledInput id="wfo-seed" label="Seed:" type="number" value={seed}
+          onChange={(e) => setSeed(e.target.value)} placeholder="42" disabled={isRunning} />
       </div>
       <div style={styles.formRow}>
-        <label style={{ ...styles.label, minWidth: 0, display: 'flex', alignItems: 'center', gap: 4 }}>
-          <input
-            type="checkbox"
-            checked={optimize}
-            onChange={(e) => setOptimize(e.target.checked)}
-            disabled={isRunning}
-          />
+        <LabeledInput id="wfo-ntrials" label="N trials:" type="number" value={nTrials}
+          onChange={(e) => setNTrials(e.target.value)} placeholder="30" disabled={isRunning} />
+        <label style={{ ...styles.check }}>
+          <input type="checkbox" checked={optimize} onChange={(e) => setOptimize(e.target.checked)} disabled={isRunning} />
           Optimize (Optuna TPE)
         </label>
       </div>
+      {optimize && (
+        <>
+          <div style={styles.hint}>Optimize settings apply only with Optuna enabled:</div>
+          <div style={styles.formRow}>
+            <div style={styles.field}>
+              <label htmlFor="wfo-fitness" style={styles.label}>Fitness metric:</label>
+              <select
+                id="wfo-fitness"
+                style={{ ...styles.input, width: 150 }}
+                value={fitnessMetric}
+                onChange={(e) => setFitnessMetric(e.target.value)}
+                disabled={isRunning}
+              >
+                <option value="sharpe_ratio">sharpe_ratio</option>
+                <option value="profit_factor">profit_factor</option>
+                <option value="calmar_ratio">calmar_ratio</option>
+              </select>
+            </div>
+            <LabeledInput id="wfo-mintrades" label="Min trades:" type="number" value={minTrades}
+              onChange={(e) => setMinTrades(e.target.value)} placeholder="5" disabled={isRunning} />
+          </div>
+        </>
+      )}
 
-      {formError && <div style={styles.fieldError}>{formError}</div>}
+      {formError && <div style={styles.fieldError} role="alert">{formError}</div>}
 
       <div style={styles.formRow}>
         <button style={styles.btn} onClick={handleLaunch} disabled={busy || isRunning}>
@@ -659,19 +651,7 @@ function WfoTab() {
         </button>
       </div>
 
-      {job && (
-        <div style={styles.jobBox}>
-          job_id: {job.job_id} · status: {String(job.status).toUpperCase()}
-        </div>
-      )}
-
-      {expired && (
-        <div style={styles.expiredBanner}>
-          Job not found — the backend may have restarted; please re-run.
-        </div>
-      )}
-
-      {error && <div style={styles.banner}>{error}</div>}
+      <JobLifecyclePanel ctrl={ctrl} metaKey="strategy" />
 
       {result && (
         <div style={styles.resultGrid}>
@@ -683,7 +663,15 @@ function WfoTab() {
   )
 }
 
+// ── Scenarios ────────────────────────────────────────────────────────────────
+
 function ScenariosTab() {
+  const ctrl = useRobustnessJob({
+    basePath: '/api/robustness/scenarios',
+    storageKey: 'rtb.robustness.scenarios.jobId',
+    jobLabel: 'Scenario',
+  })
+
   const [strategy, setStrategy] = useState('')
   const [fromDate, setFromDate] = useState('')
   const [toDate, setToDate] = useState('')
@@ -691,184 +679,104 @@ function ScenariosTab() {
   const [leverage, setLeverage] = useState('')
   const [feesPct, setFeesPct] = useState('')
   const [slippagePct, setSlippagePct] = useState('')
+  const [feeMultiplier, setFeeMultiplier] = useState('')
+  const [slippageMultiplier, setSlippageMultiplier] = useState('')
 
-  const [formError, setFormError] = useState<string | null>(null)
-  const [job, setJob] = useState<any>(null)
-  const [result, setResult] = useState<any>(null)
-  const [error, setError] = useState<string | null>(null)
-  const [expired, setExpired] = useState(false)
-  const [busy, setBusy] = useState(false)
-
-  const pollTimer = useRef<any>(null)
-
-  const stopPolling = () => {
-    if (pollTimer.current) {
-      clearInterval(pollTimer.current)
-      pollTimer.current = null
-    }
-  }
-
-  const fetchResult = async (jobId: string) => {
-    try {
-      const r = await fetch(`${API_BASE}/api/robustness/scenarios/result/${jobId}`)
-      if (!r.ok) {
-        const detail = await r.json().catch(() => ({}))
-        throw new Error(detail.detail || `HTTP ${r.status}`)
-      }
-      const j = await r.json()
-      setResult(j)
-    } catch (e: any) {
-      setError(`Result: ${e.message}`)
-    }
-  }
-
-  const pollStatus = async (jobId: string) => {
-    try {
-      const r = await fetch(`${API_BASE}/api/robustness/scenarios/status/${jobId}`)
-      if (r.status === 404) {
-        stopPolling()
-        setExpired(true)
-        setJob((prev: any) => (prev ? { ...prev, status: 'not_found' } : prev))
-        return
-      }
-      if (!r.ok) {
-        stopPolling()
-        setJob((prev: any) => (prev ? { ...prev, status: 'error' } : prev))
-        setError(`Status: HTTP ${r.status} — polling failed; the backend may be unavailable. Please re-run.`)
-        return
-      }
-      const j = await r.json()
-      setJob(j)
-      if (j.status === 'done') {
-        stopPolling()
-        await fetchResult(jobId)
-      } else if (j.status === 'error') {
-        stopPolling()
-        setError(j.error || 'Scenario job failed')
-      }
-    } catch (e: any) {
-      stopPolling()
-      setJob((prev: any) => (prev ? { ...prev, status: 'error' } : prev))
-      setError(`Status: ${e.message} — the backend may have restarted; please re-run.`)
-    }
-  }
-
-  useEffect(() => {
-    if (!job?.job_id || job.status !== 'running') return
-    stopPolling()
-    pollTimer.current = setInterval(() => pollStatus(job.job_id), POLL_INTERVAL_MS)
-    return () => stopPolling()
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [job?.job_id, job?.status])
-
-  useEffect(() => {
-    return () => stopPolling()
-  }, [])
+  const { isRunning, busy, formError, setFormError } = ctrl
 
   const handleLaunch = async () => {
     setFormError(null)
-    setError(null)
-    setExpired(false)
-    setResult(null)
+    if (!strategy.trim()) return setFormError('strategy is required')
+    if (!fromDate.trim()) return setFormError('from is required')
+    if (!toDate.trim()) return setFormError('to is required')
+    const dateErr = validateDateRange(fromDate.trim(), toDate.trim())
+    if (dateErr) return setFormError(dateErr)
 
-    if (!strategy.trim()) {
-      setFormError('strategy is required')
-      return
-    }
-    if (!fromDate.trim()) {
-      setFormError('from is required')
-      return
-    }
-    if (!toDate.trim()) {
-      setFormError('to is required')
-      return
-    }
-
-    const body: any = {
+    const body: Record<string, unknown> = {
       strategy: strategy.trim(),
       from: fromDate.trim(),
       to: toDate.trim(),
     }
-    if (capital !== '') body.capital = parseFloat(capital)
-    if (leverage !== '') body.leverage = parseInt(leverage, 10)
-    if (feesPct !== '') body.fees_pct = parseFloat(feesPct)
-    if (slippagePct !== '') body.slippage_pct = parseFloat(slippagePct)
-
-    setBusy(true)
-    try {
-      const r = await fetch(`${API_BASE}/api/robustness/scenarios/run`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(body),
-      })
-      if (!r.ok) {
-        const detail = await r.json().catch(() => ({}))
-        const msg = normalizeErrorDetail(detail.detail, r.status)
-        if (r.status === 422) {
-          setFormError(msg)
-        } else {
-          setError(msg)
-        }
-        return
-      }
-      const j = await r.json()
-      setJob(j)
-    } catch (e: any) {
-      setError(`Launch: ${e.message}`)
-    } finally {
-      setBusy(false)
+    if (capital.trim() !== '') {
+      const v = validateFloat(capital, 'capital', 0)
+      if (!v.ok || v.value! <= 0) return setFormError('capital must be > 0')
+      body.capital = v.value
     }
+    if (leverage.trim() !== '') {
+      const v = validateInt(leverage, 'leverage', 1)
+      if (!v.ok) return setFormError(v.error!)
+      body.leverage = v.value
+    }
+    if (feesPct.trim() !== '') {
+      const v = validateFloat(feesPct, 'fees_pct', 0)
+      if (!v.ok) return setFormError(v.error!)
+      body.fees_pct = v.value
+    }
+    if (slippagePct.trim() !== '') {
+      const v = validateFloat(slippagePct, 'slippage_pct', 0)
+      if (!v.ok) return setFormError(v.error!)
+      body.slippage_pct = v.value
+    }
+    if (feeMultiplier.trim() !== '') {
+      const v = validateFloat(feeMultiplier, 'fee_multiplier', 0)
+      if (!v.ok || v.value! <= 0) return setFormError('fee_multiplier must be > 0')
+      body.fee_multiplier = v.value
+    }
+    if (slippageMultiplier.trim() !== '') {
+      const v = validateFloat(slippageMultiplier, 'slippage_multiplier', 0)
+      if (!v.ok || v.value! <= 0) return setFormError('slippage_multiplier must be > 0')
+      body.slippage_multiplier = v.value
+    }
+
+    await ctrl.launch(body)
   }
 
-  const isRunning = job?.status === 'running'
+  const result = ctrl.result
 
   return (
     <>
+      <Onboarding
+        title="Scenarios — Fee / slippage stress test"
+        meta="Needs: a strategy YAML + a date range with data. Runs a fresh Nautilus replay per scenario — minutes."
+      >
+        Re-runs the strategy under harsher trading costs (fees × multiplier, slippage × multiplier) and
+        reports how much PnL survives (retention). It answers: does the edge hold once real-world
+        friction is doubled/quintupled, or does it flip to a loss?
+      </Onboarding>
+
       <div style={styles.formRow}>
-        <span style={styles.label}>Strategy:</span>
-        <input
-          style={styles.input}
-          type="text"
-          value={strategy}
-          onChange={(e) => setStrategy(e.target.value)}
-          placeholder="momentum_long"
-          disabled={isRunning}
-        />
+        <LabeledInput id="scen-strategy" label="Strategy:" type="text" value={strategy}
+          onChange={(e) => setStrategy(e.target.value)} placeholder="momentum_long" disabled={isRunning} />
       </div>
       <div style={styles.formRow}>
-        <span style={styles.label}>From:</span>
-        <input
-          style={styles.input}
-          type="text"
-          value={fromDate}
-          onChange={(e) => setFromDate(e.target.value)}
-          placeholder="2026-01-01"
-          disabled={isRunning}
-        />
-        <span style={styles.label}>To:</span>
-        <input
-          style={styles.input}
-          type="text"
-          value={toDate}
-          onChange={(e) => setToDate(e.target.value)}
-          placeholder="2026-06-30"
-          disabled={isRunning}
-        />
+        <LabeledInput id="scen-from" label="From:" type="text" value={fromDate}
+          onChange={(e) => setFromDate(e.target.value)} placeholder="2026-01-01" disabled={isRunning} />
+        <LabeledInput id="scen-to" label="To:" type="text" value={toDate}
+          onChange={(e) => setToDate(e.target.value)} placeholder="2026-06-30" disabled={isRunning} />
       </div>
       <div style={styles.formRow}>
-        <span style={styles.label}>Capital:</span>
-        <input style={styles.input} type="number" value={capital} onChange={(e) => setCapital(e.target.value)} placeholder="optional" disabled={isRunning} />
-        <span style={styles.label}>Leverage:</span>
-        <input style={styles.input} type="number" step={1} min={1} value={leverage} onChange={(e) => setLeverage(e.target.value)} placeholder="optional" disabled={isRunning} />
+        <LabeledInput id="scen-capital" label="Capital:" type="number" value={capital}
+          onChange={(e) => setCapital(e.target.value)} placeholder="500" disabled={isRunning} />
+        <LabeledInput id="scen-leverage" label="Leverage:" type="number" step={1} min={1} value={leverage}
+          onChange={(e) => setLeverage(e.target.value)} placeholder="5" disabled={isRunning} />
       </div>
       <div style={styles.formRow}>
-        <span style={styles.label}>Fees %:</span>
-        <input style={styles.input} type="number" value={feesPct} onChange={(e) => setFeesPct(e.target.value)} placeholder="optional" disabled={isRunning} />
-        <span style={styles.label}>Slippage %:</span>
-        <input style={styles.input} type="number" value={slippagePct} onChange={(e) => setSlippagePct(e.target.value)} placeholder="optional" disabled={isRunning} />
+        <LabeledInput id="scen-fees" label="Fees %:" type="number" value={feesPct}
+          onChange={(e) => setFeesPct(e.target.value)} placeholder="0.055" disabled={isRunning} />
+        <LabeledInput id="scen-slippage" label="Slippage %:" type="number" value={slippagePct}
+          onChange={(e) => setSlippagePct(e.target.value)} placeholder="0.01" disabled={isRunning} />
+      </div>
+      <div style={styles.formRow}>
+        <LabeledInput id="scen-fee-mult" label="Fee multiplier:" type="number" value={feeMultiplier}
+          onChange={(e) => setFeeMultiplier(e.target.value)} placeholder="2.0" disabled={isRunning} />
+        <LabeledInput id="scen-slip-mult" label="Slippage multiplier:" type="number" value={slippageMultiplier}
+          onChange={(e) => setSlippageMultiplier(e.target.value)} placeholder="5.0" disabled={isRunning} />
+      </div>
+      <div style={styles.hint}>
+        Multipliers scale the baseline fees/slippage in the stress scenarios (e.g. fee ×2, slippage ×5).
       </div>
 
-      {formError && <div style={styles.fieldError}>{formError}</div>}
+      {formError && <div style={styles.fieldError} role="alert">{formError}</div>}
 
       <div style={styles.formRow}>
         <button style={styles.btn} onClick={handleLaunch} disabled={busy || isRunning}>
@@ -876,19 +784,7 @@ function ScenariosTab() {
         </button>
       </div>
 
-      {job && (
-        <div style={styles.jobBox}>
-          job_id: {job.job_id} · status: {String(job.status).toUpperCase()}
-        </div>
-      )}
-
-      {expired && (
-        <div style={styles.expiredBanner}>
-          Job not found — the backend may have restarted; please re-run.
-        </div>
-      )}
-
-      {error && <div style={styles.banner}>{error}</div>}
+      <JobLifecyclePanel ctrl={ctrl} metaKey="strategy" />
 
       {result && (
         <div style={styles.resultGrid}>
@@ -899,40 +795,65 @@ function ScenariosTab() {
   )
 }
 
+// ── Shell ────────────────────────────────────────────────────────────────────
+
 function RobustnessPanel() {
   const [activeTab, setActiveTab] = useState<Tab>('familiaA')
+
+  const tab = (id: Tab, label: string) => (
+    <button
+      role="tab"
+      id={`tab-${id}`}
+      aria-selected={activeTab === id}
+      aria-controls={`tab-panel-${id}`}
+      style={styles.tabBtn(activeTab === id)}
+      onClick={() => setActiveTab(id)}
+    >
+      {label}
+    </button>
+  )
 
   return (
     <div className="bg-panel" style={styles.panel}>
       <div style={styles.title}>Robustness Analysis</div>
 
-      <div style={styles.tabRow}>
-        <button style={styles.tabBtn(activeTab === 'familiaA')} onClick={() => setActiveTab('familiaA')}>
-          Familia A
-        </button>
-        <button style={styles.tabBtn(activeTab === 'wfo')} onClick={() => setActiveTab('wfo')}>
-          WFO
-        </button>
-        <button style={styles.tabBtn(activeTab === 'scenarios')} onClick={() => setActiveTab('scenarios')}>
-          Scenarios
-        </button>
+      <div style={styles.tabRow} role="tablist" aria-label="Robustness analysis families">
+        {tab('familiaA', 'Familia A')}
+        {tab('wfo', 'WFO')}
+        {tab('scenarios', 'Scenarios')}
       </div>
 
       {/*
-        A6 (judgment-day): tabs stay MOUNTED and are hidden via CSS
-        (display:none) instead of conditionally rendered — unmounting a tab
-        on switch would drop its `job`/`result`/form state, making a
-        multi-hour WFO/Scenarios subprocess unreachable from the UI after
-        the user tabs away and back. An idle tab (no job launched) has no
-        poll timer running, so hiding it has no side effect.
+        Tabs stay MOUNTED and are hidden via CSS (display:none) instead of
+        conditionally rendered — unmounting a tab on switch would drop its
+        job/result/form state, making a multi-hour WFO/Scenarios subprocess
+        unreachable from the UI after the user tabs away and back.
       */}
-      <div data-testid="tab-panel-familiaA" style={{ display: activeTab === 'familiaA' ? 'block' : 'none' }}>
+      <div
+        role="tabpanel"
+        id="tab-panel-familiaA"
+        aria-labelledby="tab-familiaA"
+        data-testid="tab-panel-familiaA"
+        style={{ display: activeTab === 'familiaA' ? 'block' : 'none' }}
+      >
         <FamiliaATab />
       </div>
-      <div data-testid="tab-panel-wfo" style={{ display: activeTab === 'wfo' ? 'block' : 'none' }}>
+      <div
+        role="tabpanel"
+        id="tab-panel-wfo"
+        aria-labelledby="tab-wfo"
+        data-testid="tab-panel-wfo"
+        style={{ display: activeTab === 'wfo' ? 'block' : 'none' }}
+      >
         <WfoTab />
       </div>
-      <div data-testid="tab-panel-scenarios" style={{ display: activeTab === 'scenarios' ? 'block' : 'none' }}>
+      <div
+        role="tabpanel"
+        id="tab-panel-scenarios"
+        aria-labelledby="tab-scenarios"
+        data-testid="tab-panel-scenarios"
+        style={{ display: activeTab === 'scenarios' ? 'block' : 'none' }}
+      >
         <ScenariosTab />
       </div>
     </div>

@@ -34,7 +34,7 @@ class RobustnessErrorBoundary extends Component<any, any> {
             Robustness panel crashed, but the backend job may still be running.
           </div>
           <div style={{ color: '#9ca3af', marginBottom: 10 }}>
-            Reload the page and re-run the analysis (a running job continues on the server, but the UI cannot reattach to it). Check the browser console for the captured stack trace.
+            Reload the page — a running job continues on the server and the panel now reattaches to it on mount (the active job_id is persisted locally). If the backend was restarted the in-memory job is gone and you will be told to re-run. Check the browser console for the captured stack trace.
           </div>
           <pre style={{ whiteSpace: 'pre-wrap', color: '#fca5a5', margin: 0 }}>
             {String(this.state.error?.message || this.state.error)}
