@@ -120,6 +120,26 @@ def test_start_already_running_returns_409(client):
     recorder.start.assert_not_called()
 
 
+def test_start_lost_concurrent_race_returns_409_not_500(client):
+    """W5 (JD round 2, espejo del test HF): el perdedor de un doble-POST
+    concurrente recibe False de start() mientras el recorder SÍ está
+    grabando — es 'ya activo' (409), no una falla de adquisición (500)."""
+    recorder = MagicMock()
+    recorder._running = False
+    recorder._recording_since = None
+
+    async def losing_start():
+        recorder._running = True  # el otro request ganó durante el await
+        return False
+
+    recorder.start = AsyncMock(side_effect=losing_start)
+    _set_fake_state(recorder)
+
+    resp = client.post("/api/recorder/depth-l2-raw/start")
+
+    assert resp.status_code == 409
+
+
 def test_start_writer_lock_busy_is_not_409(client):
     """Writer-lock-busy (real failure, l2.start() returns False) must NOT
     reuse the "already active" 409 — a caller (e.g. the supervisor) that

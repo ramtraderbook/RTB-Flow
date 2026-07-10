@@ -73,6 +73,33 @@ def test_start_success_returns_200_started(client):
     assert resp.json()["status"] == "started"
 
 
+def test_start_lost_concurrent_race_returns_409_not_500(client):
+    """W5 (JD round 2): doble-POST concurrente — ambos requests pasan el guard
+    `_running` (hay awaits dentro de start() en el path marker-exists), el
+    perdedor recibe False del guard interno de start() MIENTRAS el recorder
+    SÍ está grabando. Eso es 'ya activo' (409), no 'no se pudo adquirir'
+    (500): un 500 acá es un incidente falso para el operador."""
+    recorder = MagicMock()
+    recorder._running = False
+    recorder._recording_since = None
+
+    async def losing_start():
+        # El otro request ganó durante el await: al retornar, el recorder
+        # ESTÁ corriendo aunque este start() haya devuelto False.
+        recorder._running = True
+        return False
+
+    recorder.start = AsyncMock(side_effect=losing_start)
+    _set_fake_state(recorder)
+
+    resp = client.post("/api/recorder/depth-hf/start")
+
+    assert resp.status_code == 409, (
+        "perder la carrera de un doble-POST no es una falla de adquisición: "
+        "el recorder está grabando — debe ser 409, no 500"
+    )
+
+
 def test_start_writer_lock_busy_is_500_not_silent_200(client):
     """C1: start() -> False (writer_lock ocupado / liveness indeterminada) NO
     puede devolver 200 'started' — el supervisor lo tomaría como éxito y el

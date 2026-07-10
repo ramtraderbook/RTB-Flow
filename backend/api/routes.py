@@ -1378,6 +1378,16 @@ async def start_depth_hf_recorder() -> dict:
         raise HTTPException(status_code=409, detail=f"El recorder ya está activo desde {since}")
     started = await hf.start()
     if not started:
+        # W5 (JD r2): distinguir "perdió la carrera de un doble-POST" (el
+        # otro request ganó durante un await interno de start(); el recorder
+        # SÍ está grabando ⇒ caso benigno idéntico al guard de arriba, 409)
+        # de "no se pudo adquirir el writer_lock" (falla real, 500).
+        if hf._running:
+            since = hf._recording_since.strftime("%H:%M:%S UTC") if hf._recording_since else "—"
+            raise HTTPException(
+                status_code=409,
+                detail=f"El recorder ya está activo desde {since} (start concurrente)",
+            )
         # C1 fix (espejo del D2 de la ruta L2 más abajo): writer_lock ocupado
         # o liveness indeterminada es una falla REAL — devolver 200 "started"
         # acá hacía que el supervisor loguee "iniciado exitosamente" y nunca
@@ -1551,6 +1561,14 @@ async def start_depth_l2_raw_recorder() -> dict:
         raise HTTPException(status_code=409, detail=f"El recorder ya está activo desde {since}")
     started = await l2.start()
     if not started:
+        # W5 (JD r2): perdedor de un doble-POST concurrente — el recorder SÍ
+        # está grabando (el otro request ganó) ⇒ 409 benigno, no 500.
+        if l2._running:
+            since = l2._recording_since.strftime("%H:%M:%S UTC") if l2._recording_since else "—"
+            raise HTTPException(
+                status_code=409,
+                detail=f"El recorder ya está activo desde {since} (start concurrente)",
+            )
         # D2 fix: writer_lock ocupado es una falla REAL de recuperación, no un
         # "ya está activo" idempotente — 500 (no 409) para que un caller (ej.
         # el supervisor) que trata 409 como éxito benigno no reporte
