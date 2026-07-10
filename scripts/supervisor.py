@@ -217,11 +217,17 @@ FORCED_RECYCLE_ABORT_THRESHOLD = 3
 # ── Recorder stop budgets (F3b/F3c) ─────────────────────────────────────────
 # The recorder /stop endpoints drain in-flight flush tasks and run a FINAL
 # synchronous parquet flush — on a bloated backend that routinely exceeds the
-# old 10s client cap. The stop POST now gets min(this ceiling, max_wait_s):
-# proportional to the caller's budget, but never unbounded. If the POST still
-# times out client-side, the /status poll (bounded by max_wait_s) is the
-# authoritative confirmation — the server-side stop usually completes moments
-# later. Worst case per recorder = POST timeout + max_wait_s poll, both capped.
+# old 10s client cap. The stop POST gets min(this ceiling, max_wait_s):
+# proportional to the caller's budget, but never unbounded. W2: BOTH call
+# sites (the automated restart path in _restart_backend and the manual
+# cmd_stop teardown) now grant max_wait_s = this ceiling, so the full 30s
+# actually binds — with the old 15s restart budget the effective POST timeout
+# was min(30, 15) = 15s and this constant documented a budget no caller
+# granted. If the POST still times out client-side, the /status poll (bounded
+# by max_wait_s) is the authoritative confirmation — the server-side stop
+# usually completes moments later. Worst case per recorder = POST timeout +
+# max_wait_s poll, both capped; the restart-path heartbeat stays fresh via
+# the W13 beats.
 RECORDER_STOP_POST_TIMEOUT_CEILING_S = 30.0
 # After a timeout-flavoured confirm_stop abort, how long the aborted-restart
 # path waits for the recorders to SETTLE (running again, or stopped with the
@@ -474,6 +480,32 @@ def _post(path: str, timeout: float = 15.0) -> tuple[int, dict | None]:
         return POST_TIMEOUT, None
     except Exception:
         return POST_UNREACHABLE, None
+
+
+# W6: sentinel para _trusted_get_with_status — no hubo respuesta HTTP (sin
+# conexión, timeout, o trust gate). Distinto de cualquier código HTTP real.
+GET_NO_ANSWER = 0
+
+
+def _trusted_get_with_status(path: str, timeout: float = HEALTH_TIMEOUT_S) -> tuple[int, dict | None]:
+    """GET trusted que PRESERVA el código HTTP (W6).
+
+    `_trusted_get` colapsa todo no-200 en None — indistinguible de "backend
+    caído". El settle-wait necesita distinguir el 503 del HFRecorder nunca
+    inicializado (`GET /recorder/depth-hf/status` lanza HTTPException 503 en
+    ese caso, a diferencia del L2 que devuelve 200 + not_initialized) de una
+    genuina falta de respuesta. Retorna (status_code, json|None);
+    GET_NO_ANSWER cuando no hubo respuesta HTTP.
+    """
+    trust = _get_backend_trust()
+    if trust.status != "trusted" or trust.pid is None:
+        return GET_NO_ANSWER, None
+    try:
+        r = requests.get(f"{BASE_URL}{path}", timeout=timeout)
+        body = r.json() if r.content else {}
+        return r.status_code, body if isinstance(body, dict) else None
+    except Exception:
+        return GET_NO_ANSWER, None
 
 
 def _trusted_get(
@@ -1487,7 +1519,14 @@ def _restart_backend(state: dict, initial_startup: bool = False, reason: str | N
 
     # ── confirm_stop: flush de los recorders + confirmar detenido antes de matar ──
     if needs_confirm_stop:
-        if confirm_stop(state, max_wait_s=15.0):
+        # W2: presupuesto = el ceiling completo del stop POST (30s). Con 15s el
+        # min(ceiling, max_wait_s) dejaba el ceiling documentado sin efecto
+        # (10s→15s reales) — y la evidencia de campo (~16/20 recycles abortados
+        # por stop >10s, con drain de flushes + flush parquet final síncrono en
+        # un backend bloated) pide el presupuesto completo. Mismo valor que el
+        # teardown manual (cmd_stop). El peor caso del path de restart sigue
+        # dentro del heartbeat-stale de 190s gracias a los beats (W13).
+        if confirm_stop(state, max_wait_s=RECORDER_STOP_POST_TIMEOUT_CEILING_S):
             # Persist the reset NOW: state is reloaded from disk each loop
             # iteration, so an in-memory-only reset would be lost if a later stage
             # (kill/relaunch) fails before the end-of-function save.
@@ -1511,25 +1550,25 @@ def _restart_backend(state: dict, initial_startup: bool = False, reason: str | N
                 # retries here. Both _ensure_* are idempotent.
                 backend_pid = state.get("backend_pid")
                 if backend_pid and _pid_alive(backend_pid):
-                    if state.get("confirm_stop_last_abort") == "timeout":
-                        # F3c: the abort came from a TIMED-OUT stop POST — the
-                        # server-side stop() may still be running and holding
-                        # the writer_lock. Re-POSTing /start now races it and
-                        # fails with HTTP 500. Wait (bounded) until /status
-                        # settles before deciding to restart the recorders.
-                        if _wait_recorders_stop_settled():
-                            _ensure_recorder(state)
-                            _ensure_l2_raw_recorder(state)
-                        else:
-                            logger.warning(
-                                "confirm_stop abort por timeout: los recorders no "
-                                "asentaron su stop en %.0fs — NO se re-arrancan ahora "
-                                "(el watchdog del loop los re-asegura en el próximo ciclo)",
-                                RECORDER_STOP_SETTLE_WAIT_S,
-                            )
-                    else:
+                    _beat(state)  # W13: settle-wait + ensures bloquean el loop
+                    # F3c/W7: gate por ESTADO, no por sabor del abort. Un stop
+                    # POST que falla con connection-reset DESPUÉS de que el
+                    # server recibió el request mapea a "unreachable", pero el
+                    # stop() server-side puede seguir corriendo sosteniendo el
+                    # writer_lock — re-POSTear /start ahí es el mismo race
+                    # (HTTP 500) que el sabor "timeout". El settle-wait es
+                    # barato y seguro de correr incondicionalmente: si no hay
+                    # stop en vuelo, el primer poll ya devuelve settled.
+                    if _wait_recorders_stop_settled():
                         _ensure_recorder(state)
                         _ensure_l2_raw_recorder(state)
+                    else:
+                        logger.warning(
+                            "confirm_stop abortó: los recorders no asentaron su "
+                            "stop en %.0fs — NO se re-arrancan ahora (el watchdog "
+                            "del loop los re-asegura en el próximo ciclo)",
+                            RECORDER_STOP_SETTLE_WAIT_S,
+                        )
                 return False
             # Fix B: the graceful path is deadlocked — a backend too degraded to
             # flush its recorders can never restart gracefully, so it would only
@@ -1545,6 +1584,11 @@ def _restart_backend(state: dict, initial_startup: bool = False, reason: str | N
             state["last_forced_recycle_at"] = _now_iso()  # visible in `status`
             _save_state(state)
             _best_effort_flush_recorders(state)
+
+    # W13: confirm_stop pudo consumir hasta ~2 min (POST + poll por recorder) —
+    # refrescar el heartbeat antes de seguir con el kill/relaunch para que un
+    # recycle largo no se reporte como loop-stale justo durante el incidente.
+    _beat(state)
 
     # Matar proceso en el puerto 8000 — solo si pertenece a este proyecto
     killed_pid = _safe_kill_port_8000(state)
@@ -2013,16 +2057,33 @@ def _recorder_stop_settled(data: dict | None) -> bool:
 def _wait_recorders_stop_settled(max_wait_s: float = RECORDER_STOP_SETTLE_WAIT_S) -> bool:
     """F3c: poll both recorders' /status until any in-flight stop() settles.
 
-    Used by the aborted-restart path when the abort was caused by a client-side
-    TIMEOUT of a stop POST: the server-side stop may still be running and
-    holding the writer_lock, so re-POSTing /start immediately races it and
-    fails with HTTP 500. Bounded by max_wait_s; returns False on deadline.
+    Used by the aborted-restart path when the abort may have left a server-side
+    stop() in flight: re-POSTing /start while it still holds the writer_lock
+    races it and fails with HTTP 500. Bounded by max_wait_s; returns False on
+    deadline.
+
+    W6: un recorder NUNCA inicializado esta sesión cuenta como settled — no
+    hay stop() posible en vuelo. El HFRecorder responde 503 en ese caso
+    (HTTPException, a diferencia del L2 que devuelve 200 + not_initialized);
+    sin distinguirlo de "sin respuesta", el wait quemaba el presupuesto entero
+    y se salteaba el re-ensure sin motivo. W13: refresca el heartbeat en cada
+    iteración — esta espera corre dentro del path de restart que bloquea el
+    loop principal.
     """
+
+    def _settled(code: int, data: dict | None) -> bool:
+        if code == 503:
+            return True  # nunca inicializado — no hay stop() que asentar
+        if data is not None and data.get("status") == "not_initialized":
+            return True  # convención del L2 (HTTP 200)
+        return _recorder_stop_settled(data if code == 200 else None)
+
     deadline = time.time() + max_wait_s
     while time.time() < deadline:
-        hf = _trusted_get("/recorder/depth-hf/status", timeout=3)
-        l2 = _trusted_get("/recorder/depth-l2-raw/status", timeout=3)
-        if _recorder_stop_settled(hf) and _recorder_stop_settled(l2):
+        _beat()  # W13: el loop principal está bloqueado en este wait
+        hf_code, hf = _trusted_get_with_status("/recorder/depth-hf/status", timeout=3)
+        l2_code, l2 = _trusted_get_with_status("/recorder/depth-l2-raw/status", timeout=3)
+        if _settled(hf_code, hf) and _settled(l2_code, l2):
             return True
         time.sleep(1.5)
     return False

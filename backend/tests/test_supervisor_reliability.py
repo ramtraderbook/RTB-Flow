@@ -503,6 +503,8 @@ class TestRestartBackendSafety:
         monkeypatch.setattr("scripts.supervisor._kill_all_rtb_backends", lambda exclude_pid=None: kill_calls.append(("orphans", exclude_pid)) or 1)
         monkeypatch.setattr("scripts.supervisor._start_uvicorn", lambda: (_ for _ in ()).throw(AssertionError("must not start uvicorn")))
         # Fix C: an aborted restart re-ensures the recorders confirm_stop stopped.
+        # W7: TODO abort settle-pollea antes del ensure — acá el stop ya asentó.
+        monkeypatch.setattr("scripts.supervisor._wait_recorders_stop_settled", lambda max_wait_s=20.0: True)
         monkeypatch.setattr("scripts.supervisor._ensure_recorder", lambda state: ensure_calls.append("hf") or True)
         monkeypatch.setattr("scripts.supervisor._ensure_l2_raw_recorder", lambda state: ensure_calls.append("l2") or True)
 

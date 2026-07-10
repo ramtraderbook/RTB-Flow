@@ -203,6 +203,7 @@ class TestRestartAbortSettleBeforeEnsure:
 
     def _patch_restart_common(self, monkeypatch):
         monkeypatch.setattr("scripts.supervisor._save_state", lambda state: None)
+        monkeypatch.setattr("scripts.supervisor._beat", lambda state=None: None)
         monkeypatch.setattr("scripts.supervisor._pid_alive", lambda pid: True)
         monkeypatch.setattr("scripts.supervisor._is_pid_trusted_backend", lambda pid: True)
         monkeypatch.setattr(
@@ -221,8 +222,8 @@ class TestRestartAbortSettleBeforeEnsure:
 
         monkeypatch.setattr("scripts.supervisor.confirm_stop", fake_confirm_stop)
         monkeypatch.setattr(
-            "scripts.supervisor._trusted_get",
-            lambda path, timeout=3: dict(STOP_IN_FLIGHT_L2),  # never settles
+            "scripts.supervisor._trusted_get_with_status",
+            lambda path, timeout=3: (200, dict(STOP_IN_FLIGHT_L2)),  # never settles
         )
         monkeypatch.setattr("scripts.supervisor.time.time", lambda: now[0])
         monkeypatch.setattr(
@@ -254,12 +255,12 @@ class TestRestartAbortSettleBeforeEnsure:
         def fake_trusted_get(path, timeout=3):
             status_calls["n"] += 1
             if status_calls["n"] <= 2:
-                return dict(STOP_IN_FLIGHT_L2)
+                return 200, dict(STOP_IN_FLIGHT_L2)
             data = dict(SAFE_STOPPED_L2) if "l2" in path else dict(SAFE_STOPPED_HF)
-            return data
+            return 200, data
 
         monkeypatch.setattr("scripts.supervisor.confirm_stop", fake_confirm_stop)
-        monkeypatch.setattr("scripts.supervisor._trusted_get", fake_trusted_get)
+        monkeypatch.setattr("scripts.supervisor._trusted_get_with_status", fake_trusted_get)
         monkeypatch.setattr("scripts.supervisor.time.time", lambda: now[0])
         monkeypatch.setattr(
             "scripts.supervisor.time.sleep", lambda s: now.__setitem__(0, now[0] + s)
@@ -277,22 +278,30 @@ class TestRestartAbortSettleBeforeEnsure:
         assert _restart_backend(state, reason="rss") is False
         assert ensure_calls == ["hf", "l2"]
 
-    def test_non_timeout_abort_keeps_legacy_immediate_ensure(self, monkeypatch):
-        """A clean 'unsafe' abort (recorder answered) keeps the pre-F3c path:
-        re-ensure immediately, no settle wait."""
+    def test_non_timeout_abort_also_settles_before_ensure(self, monkeypatch):
+        """W7: el gate es por ESTADO, no por sabor del abort. Un stop POST que
+        falla con connection-reset DESPUÉS de entregado mapea a 'unreachable',
+        pero el stop() server-side puede seguir sosteniendo el writer_lock —
+        el settle-wait debe correr también en aborts no-timeout."""
         self._patch_restart_common(monkeypatch)
         ensure_calls: list[str] = []
+        settle_polls = {"n": 0}
+        now = [1000.0]
 
         def fake_confirm_stop(state, max_wait_s=15.0):
-            state["confirm_stop_last_abort"] = "unsafe"
+            state["confirm_stop_last_abort"] = "unreachable"
             return False
 
+        def fake_trusted_get(path, timeout=3):
+            settle_polls["n"] += 1
+            data = dict(SAFE_STOPPED_L2) if "l2" in path else dict(SAFE_STOPPED_HF)
+            return 200, data
+
         monkeypatch.setattr("scripts.supervisor.confirm_stop", fake_confirm_stop)
+        monkeypatch.setattr("scripts.supervisor._trusted_get_with_status", fake_trusted_get)
+        monkeypatch.setattr("scripts.supervisor.time.time", lambda: now[0])
         monkeypatch.setattr(
-            "scripts.supervisor._trusted_get",
-            lambda path, timeout=3: (_ for _ in ()).throw(
-                AssertionError("non-timeout abort must not settle-poll")
-            ),
+            "scripts.supervisor.time.sleep", lambda s: now.__setitem__(0, now[0] + s)
         )
         monkeypatch.setattr(
             "scripts.supervisor._ensure_recorder",
@@ -305,4 +314,120 @@ class TestRestartAbortSettleBeforeEnsure:
 
         state = {"backend_pid": 12345, "last_restart_reason": None, "confirm_stop_abort_streak": 0}
         assert _restart_backend(state, reason="degraded") is False
+        assert settle_polls["n"] > 0, "todo abort debe settle-pollear antes del ensure (W7)"
         assert ensure_calls == ["hf", "l2"]
+
+
+class TestSettleNotInitialized:
+    """W6: un recorder nunca inicializado no tiene stop() en vuelo — debe
+    contar como settled, no quemar los 20s del settle-wait."""
+
+    def _patch(self, monkeypatch):
+        now = [1000.0]
+        monkeypatch.setattr("scripts.supervisor._beat", lambda state=None: None)
+        monkeypatch.setattr("scripts.supervisor.time.time", lambda: now[0])
+        monkeypatch.setattr(
+            "scripts.supervisor.time.sleep", lambda s: now.__setitem__(0, now[0] + s)
+        )
+        return now
+
+    def test_hf_503_not_initialized_counts_as_settled(self, monkeypatch):
+        """El HFRecorder responde HTTPException(503) cuando nunca se instanció
+        — antes eso se colapsaba con 'sin respuesta' y el settle jamás cerraba."""
+        from scripts.supervisor import _wait_recorders_stop_settled
+
+        self._patch(monkeypatch)
+        polls = {"n": 0}
+
+        def fake_get(path, timeout=3):
+            polls["n"] += 1
+            if "depth-hf" in path:
+                return 503, None
+            return 200, dict(SAFE_STOPPED_L2)
+
+        monkeypatch.setattr("scripts.supervisor._trusted_get_with_status", fake_get)
+        assert _wait_recorders_stop_settled(max_wait_s=20.0) is True
+        assert polls["n"] == 2, "debe asentar en el PRIMER poll, sin quemar el presupuesto"
+
+    def test_l2_not_initialized_200_counts_as_settled(self, monkeypatch):
+        """La convención del L2 (HTTP 200 + status=not_initialized) también asienta."""
+        from scripts.supervisor import _wait_recorders_stop_settled
+
+        self._patch(monkeypatch)
+
+        def fake_get(path, timeout=3):
+            if "depth-hf" in path:
+                return 200, dict(SAFE_STOPPED_HF)
+            return 200, {"status": "not_initialized", "running": False}
+
+        monkeypatch.setattr("scripts.supervisor._trusted_get_with_status", fake_get)
+        assert _wait_recorders_stop_settled(max_wait_s=20.0) is True
+
+    def test_no_answer_still_not_settled(self, monkeypatch):
+        """GET_NO_ANSWER (backend genuinamente sin respuesta) sigue sin asentar."""
+        from scripts.supervisor import GET_NO_ANSWER, _wait_recorders_stop_settled
+
+        self._patch(monkeypatch)
+        monkeypatch.setattr(
+            "scripts.supervisor._trusted_get_with_status",
+            lambda path, timeout=3: (GET_NO_ANSWER, None),
+        )
+        assert _wait_recorders_stop_settled(max_wait_s=5.0) is False
+
+    def test_settle_wait_refreshes_heartbeat(self, monkeypatch):
+        """W13: el settle-wait corre con el loop principal bloqueado — debe
+        latir el heartbeat en cada iteración para no reportarse loop-stale."""
+        from scripts.supervisor import GET_NO_ANSWER, _wait_recorders_stop_settled
+
+        now = [1000.0]
+        beats = {"n": 0}
+        monkeypatch.setattr(
+            "scripts.supervisor._beat",
+            lambda state=None: beats.__setitem__("n", beats["n"] + 1),
+        )
+        monkeypatch.setattr("scripts.supervisor.time.time", lambda: now[0])
+        monkeypatch.setattr(
+            "scripts.supervisor.time.sleep", lambda s: now.__setitem__(0, now[0] + s)
+        )
+        monkeypatch.setattr(
+            "scripts.supervisor._trusted_get_with_status",
+            lambda path, timeout=3: (GET_NO_ANSWER, None),
+        )
+        _wait_recorders_stop_settled(max_wait_s=6.0)
+        assert beats["n"] >= 2
+
+
+class TestRestartConfirmStopBudget:
+    """W2: el path automatizado de restart debe otorgar el presupuesto completo
+    del ceiling del stop POST — con 15s el ceiling de 30s jamás aplicaba."""
+
+    def test_restart_grants_full_post_ceiling_budget(self, monkeypatch):
+        from scripts.supervisor import (
+            RECORDER_STOP_POST_TIMEOUT_CEILING_S,
+            _restart_backend,
+        )
+
+        captured: dict = {}
+        monkeypatch.setattr("scripts.supervisor._save_state", lambda state: None)
+        monkeypatch.setattr("scripts.supervisor._beat", lambda state=None: None)
+        monkeypatch.setattr("scripts.supervisor._pid_alive", lambda pid: True)
+        monkeypatch.setattr("scripts.supervisor._is_pid_trusted_backend", lambda pid: True)
+        monkeypatch.setattr(
+            "scripts.supervisor._wait_recorders_stop_settled",
+            lambda max_wait_s=20.0: False,
+        )
+        monkeypatch.setattr(
+            "scripts.supervisor._start_uvicorn",
+            lambda: (_ for _ in ()).throw(AssertionError("must not start uvicorn")),
+        )
+
+        def fake_confirm_stop(state, max_wait_s):
+            captured["max_wait_s"] = max_wait_s
+            state["confirm_stop_last_abort"] = "unsafe"
+            return False
+
+        monkeypatch.setattr("scripts.supervisor.confirm_stop", fake_confirm_stop)
+
+        state = {"backend_pid": 12345, "last_restart_reason": None, "confirm_stop_abort_streak": 0}
+        assert _restart_backend(state, reason="rss") is False
+        assert captured["max_wait_s"] == RECORDER_STOP_POST_TIMEOUT_CEILING_S == 30.0
