@@ -4,7 +4,7 @@
 **Método:** read-only, solo GET (`scripts/supervisor_healthcheck.py`) · sin efectos secundarios sobre el sistema vivo
 **Datos crudos:** `tmp/health_monitor/timeline.jsonl` + `snapshot_*.json`
 
-> ## 🔴 PENDIENTE PRIORITARIO — perfilar la fuga de heap (hallazgo A)
+> ## 🔴 PENDIENTE PRIORITARIO — atacar los drivers reales de la fuga (hallazgo A, ya perfilado)
 >
 > **Es el único hallazgo de este informe que NO está resuelto de raíz.** Hoy existe una red de
 > seguridad (`BACKEND_RSS_RECYCLE_MB`, default 2500 MB) que recicla el backend antes de que la fuga
@@ -12,10 +12,13 @@
 > el camino hasta el umbral (lag observado de 22–26 s y scheduler stale a 27 s **antes** de llegar a
 > los 2500 MB). El operador ve un backend "vivo" que ya está tomando decisiones tarde.
 >
-> **Punto de partida:** la telemetría `[LOOP-LAG]` del propio backend apunta siempre a las mismas
-> tareas del event loop — `wall-persistence`, `oi-tracker-general`, `delta-broadcast` y conexiones
-> REST (`anyio connect_tcp`) apilándose. Perfilar la retención con `tracemalloc`/`objgraph`
-> empezando por esas tareas y por los buffers acumulativos de indicadores cross-day.
+> **Punto de partida (actualizado tras el perfilado):** los drivers reales son (1) el
+> read-modify-write del parquet de día completo en cada flush de los recorders y (2) los trades
+> crudos que `TimeframeAggregator` retiene hasta el cierre de la vela 1D — ver el hallazgo A abajo.
+> La pista anterior (tareas `wall-persistence`, `oi-tracker-general`, `delta-broadcast`,
+> `anyio connect_tcp` según `[LOOP-LAG]`) era un artefacto del censo de tasks y quedó **descartada**;
+> la caza con `tracemalloc`/`objgraph` tampoco aplica (la memoria es pico transitorio +
+> fragmentación, no retención).
 >
 > **Por qué importa:** un backend degradado toma decisiones de trading con datos viejos. La red de
 > seguridad compra tiempo, no fidelidad.
@@ -26,7 +29,7 @@
 >
 > | Hallazgo | Estado | Dónde |
 > |---|---|---|
-> | **A** — heap sin techo | **MITIGADO** (no resuelto de raíz) | Red de seguridad RSS-recycle (`11810dae`): recicla el backend graceful al cruzar `BACKEND_RSS_RECYCLE_MB`. La fuga NO se perfiló todavía — la causa raíz sigue abierta |
+> | **A** — heap sin techo | **MITIGADO** (no resuelto de raíz) | Red de seguridad RSS-recycle (`11810dae`): recicla el backend graceful al cruzar `BACKEND_RSS_RECYCLE_MB`. Causa raíz YA perfilada (flush RMW de los recorders + trades crudos retenidos por `TimeframeAggregator`) — el fix de fondo sigue abierto |
 > | **B** — degradado irreiniciable | **CORREGIDO** | `65104849` (escalación a forced recycle tras N aborts) |
 > | **C** — restart abortado deja recorders caídos | **CORREGIDO** | `65104849` (re-ensure inmediato de ambos recorders al abortar) |
 > | **D** — columna faltante pierde señales | **CORREGIDO** | `028a22e8` |
@@ -79,16 +82,39 @@ igual a 5,0 s).
 
 ### A — CRÍTICO · El heap del backend crece sin techo → degradación creciente → crash/OOM
 De 429 MB a 4.885 MB en ~7 h sin estabilizarse. A mayor uptime: lag de ms a 22–26 s, scheduler stale
-a 27 s, "backend no responde" de 4 a 28/h. La telemetría interna `[LOOP-LAG]` del backend apunta
-siempre a las mismas tareas en el loop: `wall-persistence`, `oi-tracker-general`, `delta-broadcast`
-y conexiones REST (`anyio connect_tcp`) apilándose.
-**Solución sugerida:** perfilar la retención de memoria (tracemalloc/objgraph) empezando por esas
-tareas y los buffers acumulativos de indicadores cross-day. Mitigación inmediata: rolling-restart
-programado del backend cada N horas en ventana de baja actividad.
-**Estado:** MITIGADO, no resuelto de raíz. Se implementó la red de seguridad RSS-recycle (`11810dae`):
-el supervisor recicla el backend graceful (mientras aún responde) al cruzar `BACKEND_RSS_RECYCLE_MB`
-(default 2500 MB), y `rss_recycle_count` en `status` es la señal de que la fuga sigue viva. La causa
-raíz **NO se perfiló** — la fuga sigue abierta.
+a 27 s, "backend no responde" de 4 a 28/h.
+
+**Corrección (post-perfilado):** la versión anterior de este hallazgo tomaba la telemetría
+`[LOOP-LAG]` como evidencia y apuntaba a `wall-persistence`, `oi-tracker-general`, `delta-broadcast`
+y `anyio connect_tcp`. Esas tareas quedan **exoneradas**: aquel `top5` era un censo de tasks vivas
+resuelto por orden de inserción (`Counter(...).most_common(5)` con todos los counts en 1), no una
+atribución de culpa — los singletons long-lived aparecían en cada warning solo por existir. El conteo
+de tasks en 18 h se mantiene plano en ~44 mientras el RSS pasó de 429 MB a 4,9 GB: no hay acumulación
+de tareas. (La telemetría ya fue corregida para samplear el stack bloqueante real.)
+
+Los drivers reales, perfilados:
+1. **Read-modify-write del parquet de día completo en cada flush de los recorders**: cada flush relee,
+   concatena y reordena el archivo del día entero (~4,41 MB por cada 1.000 filas del archivo, ~43×
+   de amplificación sobre el peso en disco). Explica los picos rápidos de RSS **y** el lag de ~5 s
+   del event-loop: el `pd.concat`/`sort_values` sobre columnas object-dtype dentro de
+   `run_in_executor` retiene el GIL lo suficiente como para starvear el loop.
+2. **`TimeframeAggregator` retiene cada dict de trade crudo hasta el cierre de la vela**: a 322 B por
+   trade y ~150 trades/s, la vela 1D acumula ~4,1 GB hacia el final del día UTC; además
+   `calculate_delta` re-escanea la lista 1D completa cada 5 s **en el event loop** (~1,3 s por
+   llamada al final del día).
+
+La memoria observada es **pico transitorio de asignación + fragmentación del allocator**, no objetos
+retenidos: `tracemalloc` current tras `gc.collect()` se mantiene plano. La caza ingenua con
+`tracemalloc`/`objgraph` que recomendaba la versión anterior de este hallazgo no habría encontrado
+nada.
+
+**Nota sobre la mitigación:** el rolling-restart programado es **inútil por diseño** contra el driver
+(1): el costo escala con las horas transcurridas del día UTC, así que el proceso fresco relee de
+inmediato el mismo archivo grande.
+**Estado:** MITIGADO por la red RSS-recycle (`11810dae`, `BACKEND_RSS_RECYCLE_MB` default 2500 MB;
+`rss_recycle_count` en `status` como señal), con la causa raíz ya perfilada — el fix de fondo es
+cambiar el patrón de flush de los recorders (append/particionado en vez de RMW del día completo) y
+no retener los trades crudos de la vela 1D.
 
 ### B — CRÍTICO · El backend degradado es irreiniciable por la vía graceful
 Cuando se degrada, `confirm_stop` intenta flushear los recorders antes de reiniciar; el backend ya no
