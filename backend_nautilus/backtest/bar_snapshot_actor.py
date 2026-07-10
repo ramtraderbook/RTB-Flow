@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import logging
+import re
 from typing import Any
 
 from nautilus_trader.common.actor import Actor
@@ -13,61 +14,86 @@ from backend_nautilus.backtest.cache import snapshot_copy
 
 _log = logging.getLogger(__name__)
 
-# Registry key suffixes that identify values derived from (and only ever
-# republished inside) a higher-timeframe bar close. Used by the dual-capture
-# overlay below (JD-R3-001 FIX 1) to detect which keys need refreshing when a
-# 4h/1D bar closes coincidentally with the captured 5m snapshot.
-_HTF_SUFFIXES = ("_4h", "_1D")
+# JD-R3 FIX A (redesign of the JD-R3-001 FIX 1 dual-capture overlay): a
+# registry key is "HTF-influenced" for a given timeframe token ("4h"/"1D")
+# when it is only ever republished inside that timeframe's own actor
+# on_bar(4h)/on_bar(1D) handler. Matching by publisher SEMANTICS (not by
+# `key.endswith("_4h")`) is required because many such keys carry the token
+# as an INFIX, not a suffix — e.g. `cvd_divergence_4h_strength`,
+# `cvd_divergence_4h_bars_ago`, `oi_squeeze_4h_bars`, `ohlcv_4h_close`. A
+# bare `endswith` check misses every one of these (JD-A-002).
+#
+# `bar_stats_{tf}_history` deliberately does NOT need this treatment: it is
+# republished PER-TICK (BarStatsActor.on_trade_tick), not gated behind
+# on_bar(4h)/on_bar(1D), so it is already fresh by the time a coincident 5m
+# snapshot is captured — there is no PRE/POST-boundary gap to close for it.
+# Matching it anyway via the token regex below is harmless (its PRE and POST
+# captures are identical), just redundant.
+_HTF_TOKEN_RE = {
+    "4h": re.compile(r"(^|_)4h(_|$)"),
+    "1D": re.compile(r"(^|_)1D(_|$)"),
+}
+
+# CVDActor recomputes multi-TF divergence confluence on EVERY on_bar call
+# (any timeframe), reading whatever `cvd_divergence_{t}` currently sits in
+# the registry for each `t` in CONFLUENCE_TFS = ("15m", "1h", "4h") — see
+# cvd_actor.py. These two keys therefore depend on the 4h leg but carry no
+# `4h` token at all, so the regex above cannot catch them; they must be
+# enumerated explicitly.
+_HTF_EXTRA_KEYS = {
+    "4h": frozenset({
+        "cvd_divergence_bullish_confluence",
+        "cvd_divergence_bearish_confluence",
+    }),
+    "1D": frozenset(),
+}
+
+
+def _is_htf_key(key: str, tf_token: str) -> bool:
+    return bool(_HTF_TOKEN_RE[tf_token].search(key)) or key in _HTF_EXTRA_KEYS[tf_token]
 
 
 class BarSnapshotActor(Actor):
     """Captures registry snapshots at each 5m bar close during replay.
 
-    JD-R3-001 FIX 1 (dual-capture overlay for higher-timeframe staleness):
-
-    Root cause: this actor only used to subscribe to the 5m bar and captured
-    the registry snapshot inside ``on_bar(5m)``. At a boundary where a 4h (or
+    JD-R3 FIX A (redesign of JD-R3-001 FIX 1): at a boundary where a 4h (or
     1D) bar closes COINCIDENTALLY with a 5m bar (e.g. every 4h at :00), the
     fixed dispatch order shared by every actor in this codebase (`_ALL_TFS =
     ("5m", "15m", "1h", "4h", "1D")`, a stable sort over that tuple) means
     ``on_bar(5m)`` always fires BEFORE ``on_bar(4h)``/``on_bar(1D)`` for the
     SAME timestamp — for every actor, including this one. Any registry key
-    that is only republished inside a higher-TF actor's own ``on_bar(4h)`` /
-    ``on_bar(1D)`` (e.g. ``cvd_divergence_4h``, ``oi_squeeze_4h``,
-    ``vah_4h``/``val_4h``, ``ohlcv_4h_close``, ``bar_stats_4h_history``, and
-    any dynamically-suffixed ``*_4h``/``*_1D`` key from the orderflow
-    multi-TF actors) is therefore STILL the PRE-boundary value at the instant
-    this actor's own ``on_bar(5m)`` captures the snapshot — the higher-TF
-    actors haven't run yet for this timestamp.
+    only republished inside a higher-TF actor's own ``on_bar(4h)``/
+    ``on_bar(1D)`` (see ``_is_htf_key`` above) is therefore STILL the
+    PRE-boundary value at the instant this actor's own ``on_bar(5m)``
+    captures the snapshot — the higher-TF actors haven't run yet for this
+    timestamp.
 
-    This is invisible for ordinary 5m snapshots (every 5m bar strictly
-    BETWEEN two 4h boundaries already reflects fresh 4h data, captured
-    normally, because by the time that snapshot's own on_bar(5m) fires, the
-    PRECEDING boundary's on_bar(4h) already ran). Only the snapshot exactly
-    AT the boundary is one 4h/1D period stale. That single stale snapshot is
-    what the Cribado cache lane's deferred ``_update_context`` call
-    (``nautilus_cache_evaluator.py``) reads when a position is open across
-    the boundary — reading the persisted snapshot's registry dict directly,
-    with no fresh-replay equivalent to correct it.
+    The FIRST attempt at fixing this (JD-R3-001 FIX 1, commit 2577c525)
+    OVERLAID the fresh post-boundary values directly into the main
+    ``snapshot["values"]`` dict. That traded one divergence for another: the
+    Cribado cache lane's ``_evaluate()`` reads that SAME dict for BOTH the
+    FLAT-position entry path (which, in a fresh replay, only ever sees
+    PRE-boundary registry state at this exact instant — ``on_bar(4h)``
+    strictly follows ``on_bar(5m)``) and the deferred, position-open-only
+    ``_update_context`` refresh (which mirrors ``on_bar(4h)`` and DOES need
+    the POST-boundary values). Overlaying into the single shared dict made
+    the flat-case entry path see POST-boundary data the replay never has at
+    that instant — a NEW divergence, confirmed by two independent
+    Judgment-Day judges.
 
-    Fix: subscribe to the 4h and 1D bars too. When ``on_bar(4h)``/
-    ``on_bar(1D)`` fires — AFTER every indicator actor's own on_bar for that
-    TF, since this actor is registered LAST in the actor plan (see
-    ``nautilus_cache.py``/``cache_verify.py`` registration order) — take a
-    fresh registry snapshot and OVERLAY only the keys suffixed ``_4h``/``_1D``
-    onto the just-captured coincident 5m snapshot (matched by identical
-    ``ts_event``), replacing the stale pre-boundary values with the
-    post-boundary ones. This makes the persisted snapshot for the boundary
-    bar carry the SAME post-4h/1D-publish values the fresh replay has when it
-    processes ``on_bar(4h)``/``on_bar(1D)`` right after ``on_bar(5m)`` for
-    that instant — closing the gap the deferred ``_update_context`` call
-    exploited.
+    FIX A: keep ``snapshot["values"]`` PRE-boundary always (revert to
+    pre-2577c525 behavior for the main dict). Separately capture the
+    POST-boundary HTF keys into ``snapshot["values_post_htf"]`` — a sibling
+    dict on the SAME coincident snapshot, used ONLY by the cache evaluator's
+    position-open deferred context refresh (see
+    ``nautilus_cache_evaluator.py::_feed_snapshot``), never injected into the
+    main values dict.
 
-    NOTE: this changes what gets PERSISTED to the cache (one snapshot per 4h
-    boundary carries different values for `_4h`/`_1D`-suffixed keys than
-    before this fix) — any cache built before this change must be rebuilt for
-    the fix to take effect (existing cache artifacts still carry the old,
-    stale values at those specific boundary snapshots).
+    NOTE: this changes the cache's on-disk schema (new ``values_post_htf``
+    key inside each snapshot's metadata) — any cache built before this change
+    must be rebuilt (old artifacts simply have no post-boundary overlay data,
+    degrading gracefully to "no HTF-aware position-open refresh" behavior,
+    not a crash).
     """
 
     def __init__(self, registry: Any, instrument_id: InstrumentId):
@@ -90,9 +116,9 @@ class BarSnapshotActor(Actor):
         if bar.bar_type == self._bar_type_5m:
             self._on_bar_5m(bar)
         elif bar.bar_type == self._bar_type_4h:
-            self._overlay_htf_keys(bar, "_4h")
+            self._capture_post_htf_keys(bar, "4h")
         elif bar.bar_type == self._bar_type_1d:
-            self._overlay_htf_keys(bar, "_1D")
+            self._capture_post_htf_keys(bar, "1D")
 
     def _on_bar_5m(self, bar: Bar) -> None:
         values = {}
@@ -133,16 +159,19 @@ class BarSnapshotActor(Actor):
             "values": values,
         })
 
-    def _overlay_htf_keys(self, bar: Bar, suffix: str) -> None:
-        """Overlay ``suffix``-tagged registry keys onto the coincident 5m
-        snapshot (JD-R3-001 FIX 1 — see class docstring).
+    def _capture_post_htf_keys(self, bar: Bar, tf_token: str) -> None:
+        """Capture POST-boundary HTF-influenced keys onto a sibling dict of
+        the coincident 5m snapshot (JD-R3 FIX A — see class docstring).
 
         Only runs when the just-closed higher-TF bar's ``ts_event`` matches
         the LAST captured 5m snapshot exactly — i.e. the two bars closed at
         the same instant. If no 5m snapshot has been captured yet, or the
         timestamps don't line up (should not happen in production data, since
         4h/1D are exact multiples of 5m), this is a silent no-op: it must
-        never raise or corrupt an unrelated snapshot.
+        never raise or corrupt an unrelated snapshot. Crucially, unlike the
+        reverted FIX 1, this NEVER writes into ``snapshot["values"]`` — only
+        into a separate ``snapshot["values_post_htf"]`` dict, so the main
+        snapshot dict stays PRE-boundary.
         """
         if not self.snapshots:
             return
@@ -152,8 +181,10 @@ class BarSnapshotActor(Actor):
         if not hasattr(self._registry, '_store'):
             return
         fresh_values = snapshot_copy(self._registry._store)
-        overlay = {k: v for k, v in fresh_values.items() if k.endswith(suffix)}
-        last["values"].update(overlay)
+        overlay = {
+            k: v for k, v in fresh_values.items() if _is_htf_key(k, tf_token)
+        }
+        last.setdefault("values_post_htf", {}).update(overlay)
 
     def clear(self) -> None:
         self.snapshots.clear()

@@ -1,31 +1,30 @@
-"""JD-R3-001 FIX 1 — dual-capture overlay closes the stale-4h-snapshot gap.
+"""JD-R3 FIX A (redesign of JD-R3-001 FIX 1) — POST-boundary HTF capture into
+a SEPARATE ``values_post_htf`` dict, never overlaid into the main snapshot.
 
-Root cause: BarSnapshotActor only subscribed to the 5m bar and captured its
-registry snapshot inside on_bar(5m). At a 4h-boundary-coincident 5m bar close,
-the fixed dispatch order (on_bar(5m) always fires BEFORE on_bar(4h) for every
-actor, per the shared `_ALL_TFS` stable-sort ordering) meant the persisted
-snapshot for that ONE boundary bar carried the PRE-boundary values for any
-registry key only republished inside a higher-TF actor's own on_bar(4h)/
-on_bar(1D) — e.g. cvd_divergence_4h, oi_squeeze_4h, vah_4h/val_4h. The Cribado
-cache lane's deferred `_update_context` call
-(nautilus_cache_evaluator.py::_feed_snapshot) reads exactly that persisted
-snapshot, so a position held open across a 4h boundary could classify
-MarketMode from one-period-stale context data — diverging from a fresh
-replay, whose on_bar(4h) always sees the FRESH post-boundary values.
+Root cause of the original bug (still present at commit 4ace0c10, BEFORE this
+redesign): ``BarSnapshotActor`` only subscribed to the 5m bar and captured its
+registry snapshot inside ``on_bar(5m)``. At a 4h-boundary-coincident 5m bar
+close, the fixed dispatch order (``on_bar(5m)`` always fires BEFORE
+``on_bar(4h)`` for every actor, per the shared ``_ALL_TFS`` stable-sort
+ordering) meant the persisted snapshot for that ONE boundary bar carried the
+PRE-boundary values for any registry key only republished inside a
+higher-TF actor's own ``on_bar(4h)``/``on_bar(1D)``.
 
-Fix: BarSnapshotActor now also subscribes to the 4h and 1D bars. When
-on_bar(4h)/on_bar(1D) fires (registered LAST in the actor plan, so it runs
-strictly after every indicator actor's own on_bar for that TF), it overlays
-the freshly-published `_4h`/`_1D`-suffixed registry keys onto the coincident
-5m snapshot captured moments earlier — replacing the stale pre-boundary
-values with the correct post-boundary ones, exactly mirroring what a fresh
-replay's on_bar(4h) sees at that same instant.
+FIX 1 (2577c525) OVERLAID the fresh post-boundary values directly into
+``snapshot["values"]`` — the SAME dict the cache lane's FLAT-position entry
+path reads. That traded the original (position-open) staleness bug for a NEW
+one: a fresh replay's flat-case entry evaluation at the boundary bar ALWAYS
+sees PRE-boundary registry state (``on_bar(4h)`` strictly follows
+``on_bar(5m)``), but the overlaid snapshot now fed it POST-boundary data
+instead — confirmed by two independent Judgment-Day judges.
 
-These tests drive BarSnapshotActor through a REAL Nautilus BacktestEngine
-(mirrors test_exit_price_bar_event_fix.py's harness) with a synthetic
-indicator actor that republishes a `_4h`-suffixed registry key only inside
-its own on_bar(4h) — isolating the overlay mechanism from any real indicator
-actor's internals.
+FIX A (this file): ``BarSnapshotActor`` still subscribes to the 4h and 1D
+bars, but when ``on_bar(4h)``/``on_bar(1D)`` fires it captures the fresh
+HTF-influenced keys into a SEPARATE sibling dict,
+``snapshot["values_post_htf"]`` — NEVER into ``snapshot["values"]``. The main
+``values`` dict stays PRE-boundary always; the cache evaluator's deferred,
+position-open-only context refresh (mirroring ``on_bar(4h)``) is the only
+reader of ``values_post_htf`` — see ``nautilus_cache_evaluator.py``.
 """
 from __future__ import annotations
 
@@ -127,7 +126,7 @@ def _build_engine():
     instrument = make_instrument(taker_fee=0.00055, maker_fee=0.00055)
     engine = BacktestEngine(
         config=BacktestEngineConfig(
-            trader_id=TraderId("R3-FIX1-OVERLAY-001"),
+            trader_id=TraderId("R3-FIXA-POSTHTF-001"),
             logging=LoggingConfig(log_level="ERROR"),
         )
     )
@@ -168,66 +167,72 @@ def _build_engine():
     return engine, registry, fake_actor, snapshot_actor
 
 
-class TestDualCaptureOverlayClosesStaleness:
-    def test_boundary_5m_snapshot_carries_the_fresh_post_4h_value(self) -> None:
-        """THE FIX: the 5m snapshot exactly AT a 4h boundary must carry the
-        FRESH `_4h`-suffixed value (published inside on_bar(4h), which fires
-        AFTER on_bar(5m) for the same instant) — not the stale pre-boundary
-        value that would have been captured if BarSnapshotActor only ever
-        looked at the 5m bar in isolation."""
+class TestPostHtfCaptureNeverTouchesMainValues:
+    def test_boundary_5m_snapshot_main_values_stay_pre_boundary(self) -> None:
+        """FIX A: the main `values` dict of the 5m snapshot exactly AT a 4h
+        boundary must stay PRE-boundary — matching what a fresh replay's
+        on_bar(5m)->_evaluate() sees at that same instant (strictly BEFORE
+        on_bar(4h) fires)."""
         engine, registry, fake_actor, snapshot_actor = _build_engine()
         engine.run()
         engine.dispose()
 
-        # 96 5m bars -> 96 captured 5m snapshots (boundaries at index 47 and 95).
         assert len(snapshot_actor.snapshots) == 96
 
         boundary_snap_1 = snapshot_actor.snapshots[47]  # ts = 4h exactly
         boundary_snap_2 = snapshot_actor.snapshots[95]  # ts = 8h exactly
 
-        assert boundary_snap_1["values"]["fake_indicator_4h"] == "FRESH_1", (
-            "the boundary snapshot must carry the value on_bar(4h) just "
-            "published for this SAME instant, not the stale pre-boundary one"
+        assert boundary_snap_1["values"]["fake_indicator_4h"] == "STALE_INITIAL", (
+            "the main values dict must NEVER be overlaid with post-boundary "
+            "data — it must stay exactly what on_bar(5m) saw, PRE-boundary"
         )
-        assert boundary_snap_2["values"]["fake_indicator_4h"] == "FRESH_2"
+        assert boundary_snap_2["values"]["fake_indicator_4h"] == "FRESH_1"
 
-    def test_non_boundary_snapshots_are_unaffected(self) -> None:
-        """5m snapshots strictly BETWEEN two 4h boundaries must be untouched
-        by the overlay — they already reflect whatever `_4h` value was
-        current at capture time (normal capture, no overlay applies)."""
+    def test_boundary_5m_snapshot_carries_the_fresh_value_in_the_sibling_dict(self) -> None:
+        """The fresh post-boundary value IS captured, but only into the
+        separate `values_post_htf` dict — never into `values`."""
         engine, registry, fake_actor, snapshot_actor = _build_engine()
         engine.run()
         engine.dispose()
 
-        # Snapshot 0 (first 5m bar, well before the first 4h close) must still
-        # carry the INITIAL pre-boundary value — proves the overlay only
-        # touches the coincident boundary snapshot, not everything retroactively.
+        boundary_snap_1 = snapshot_actor.snapshots[47]
+        boundary_snap_2 = snapshot_actor.snapshots[95]
+
+        assert boundary_snap_1["values_post_htf"]["fake_indicator_4h"] == "FRESH_1"
+        assert boundary_snap_2["values_post_htf"]["fake_indicator_4h"] == "FRESH_2"
+
+    def test_non_boundary_snapshots_have_no_post_htf_dict(self) -> None:
+        """5m snapshots strictly BETWEEN two 4h boundaries must carry no
+        `values_post_htf` key at all — the sibling dict only ever appears on
+        a coincident boundary snapshot."""
+        engine, registry, fake_actor, snapshot_actor = _build_engine()
+        engine.run()
+        engine.dispose()
+
+        assert "values_post_htf" not in snapshot_actor.snapshots[0]
+        assert "values_post_htf" not in snapshot_actor.snapshots[60]
         assert snapshot_actor.snapshots[0]["values"]["fake_indicator_4h"] == "STALE_INITIAL"
-
-        # A mid-period snapshot AFTER the first boundary but before the second
-        # must carry FRESH_1 (captured normally, not via overlay).
-        mid_period_snap = snapshot_actor.snapshots[60]
-        assert mid_period_snap["values"]["fake_indicator_4h"] == "FRESH_1"
+        assert snapshot_actor.snapshots[60]["values"]["fake_indicator_4h"] == "FRESH_1"
 
 
-class TestOverlayHelperIsANoOpWithoutACoincidentSnapshot:
+class TestPostHtfCaptureHelperIsANoOpWithoutACoincidentSnapshot:
     def test_no_snapshots_yet_is_a_safe_no_op(self) -> None:
         """If a 4h bar somehow closes before any 5m snapshot has ever been
-        captured, the overlay must not raise or fabricate a snapshot."""
+        captured, the capture must not raise or fabricate a snapshot."""
         registry = RegistryAdapter()
         actor = BarSnapshotActor(registry=registry, instrument_id=INSTRUMENT_ID)
         instrument = make_instrument(taker_fee=0.00055, maker_fee=0.00055)
         bar = _make_4h_bars(actor._bar_type_4h, instrument, n_periods=1)[0]
 
-        actor._overlay_htf_keys(bar, "_4h")  # must not raise
+        actor._capture_post_htf_keys(bar, "4h")  # must not raise
 
         assert actor.snapshots == []
 
     def test_mismatched_timestamp_does_not_corrupt_the_last_snapshot(self) -> None:
         """A 4h bar whose ts_event does NOT match the last captured 5m
         snapshot (should not happen with real, aligned data) must leave the
-        last snapshot untouched rather than silently overlaying onto the
-        wrong bar."""
+        last snapshot untouched rather than silently attaching a
+        `values_post_htf` dict onto the wrong bar."""
         registry = RegistryAdapter()
         actor = BarSnapshotActor(registry=registry, instrument_id=INSTRUMENT_ID)
         actor.snapshots.append({
@@ -240,6 +245,43 @@ class TestOverlayHelperIsANoOpWithoutACoincidentSnapshot:
         mismatched_bar = _make_4h_bars(actor._bar_type_4h, instrument, n_periods=1)[0]
         assert mismatched_bar.ts_event != 123
 
-        actor._overlay_htf_keys(mismatched_bar, "_4h")
+        actor._capture_post_htf_keys(mismatched_bar, "4h")
 
-        assert actor.snapshots[-1]["values"]["fake_indicator_4h"] == "ORIGINAL"
+        assert actor.snapshots[-1]["values"] == {"fake_indicator_4h": "ORIGINAL"}
+        assert "values_post_htf" not in actor.snapshots[-1]
+
+
+class TestHtfKeyMatchingCoversInfixTokensAndConfluenceKeys:
+    """JD-A-002: `endswith("_4h")` misses infix keys like
+    `cvd_divergence_4h_strength` and the no-suffix confluence keys. These
+    unit tests exercise `_is_htf_key` directly (no engine needed)."""
+
+    def test_suffix_key_matches(self) -> None:
+        from backend_nautilus.backtest.bar_snapshot_actor import _is_htf_key
+
+        assert _is_htf_key("vah_4h", "4h")
+        assert _is_htf_key("val_1D", "1D")
+
+    def test_infix_key_matches(self) -> None:
+        from backend_nautilus.backtest.bar_snapshot_actor import _is_htf_key
+
+        assert _is_htf_key("cvd_divergence_4h_strength", "4h")
+        assert _is_htf_key("cvd_divergence_4h_bars_ago", "4h")
+        assert _is_htf_key("oi_squeeze_4h_bars", "4h")
+        assert _is_htf_key("ohlcv_4h_close", "4h")
+
+    def test_confluence_keys_match_only_for_4h_token(self) -> None:
+        from backend_nautilus.backtest.bar_snapshot_actor import _is_htf_key
+
+        assert _is_htf_key("cvd_divergence_bullish_confluence", "4h")
+        assert _is_htf_key("cvd_divergence_bearish_confluence", "4h")
+        # These keys have no dependency on the daily close; must not match "1D".
+        assert not _is_htf_key("cvd_divergence_bullish_confluence", "1D")
+
+    def test_unrelated_key_does_not_match(self) -> None:
+        from backend_nautilus.backtest.bar_snapshot_actor import _is_htf_key
+
+        assert not _is_htf_key("ohlcv_5m_close", "4h")
+        assert not _is_htf_key("cvd_divergence_15m", "4h")
+        # Substring-but-not-token collisions must not false-positive.
+        assert not _is_htf_key("something4hlike", "4h")

@@ -422,7 +422,17 @@ def _build_chunk(
                     RegistrySnapshot(
                         timestamp_ms=int(snap["ts_event_ms"]),
                         values=dict(snap.get("values") or {}),
-                        metadata={"boundary": "5m_bar_close", "day": day_str, "ts_event_ns": snap.get("ts_event_ns")},
+                        metadata={
+                            "boundary": "5m_bar_close",
+                            "day": day_str,
+                            "ts_event_ns": snap.get("ts_event_ns"),
+                            # JD-R3 FIX A: POST-boundary HTF keys captured by
+                            # BarSnapshotActor._capture_post_htf_keys, used
+                            # ONLY by the cache evaluator's position-open
+                            # deferred context refresh — never merged into
+                            # `values` (see bar_snapshot_actor.py).
+                            "values_post_htf": dict(snap.get("values_post_htf") or {}),
+                        },
                     )
                     for snap in snapper.snapshots
                 ]
