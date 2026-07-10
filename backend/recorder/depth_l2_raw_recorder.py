@@ -1197,11 +1197,13 @@ class DepthL2RawRecorder:
     def _enforce_size_cap_locked(self, cap: float, min_keep_days: int) -> dict:
         max_bytes = cap * (1024 ** 3)
 
-        # Group ALL day-stamped parquet files by their date prefix — canonical
-        # `<date>.parquet` AND recovery sidecars `<date>.recovery_*.parquet` both
-        # count toward the budget and get purged with their day. `_DAY_PREFIX_RE`
-        # excludes atomic-write temp files (no date prefix), so a temp file can
-        # never be counted nor displace the newest-days protection floor.
+        # Agrupa TODOS los parquet con prefijo de fecha: los `<date>.parquet`
+        # canónicos cuentan para el presupuesto y se purgan con su día; los
+        # sidecars `<date>.recovery_*.parquet` cuentan pero JAMÁS se borran
+        # (W1: data única de eventos de corrupción pendiente de revisión
+        # manual del operador). `_DAY_PREFIX_RE` excluye los temp files del
+        # atomic-write (sin prefijo de fecha), así un temp nunca se cuenta ni
+        # desplaza el piso de protección de los días más nuevos.
         files_by_date: dict[str, list[tuple[str, int]]] = {}
         total = 0
         preserved_sidecars = 0
