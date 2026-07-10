@@ -136,16 +136,29 @@ pesado bastó.
 O(niveles) y O(trades) — numpy suelta el GIL. Es la misma enfermedad del flush de pandas que se curó
 en esta rama, en otro órgano. Merece su propio ciclo, con medición antes/después.
 
-> **✅ ADDRESSED** (rama `fix/scheduler-gil-and-book-snapshot`): se implementó el presupuesto de
-> GIL — `IndicatorScheduler._maybe_yield()` con `GIL_YIELD_BUDGET_MS=10` y `time.sleep(0.001)`
-> (positivo: `sleep(0)` no entrega el GIL en Windows). Se llama en safe boundaries que no cambian
-> ningún valor computado: cada 64 trades dentro de los tres loops per-trade, entre fases, entre
-> bars y antes de signal_eval — interleaving puro (mismas llamadas, mismo orden, solo se intercala
-> un sleep). NO se vectorizó con numpy (prohibido por fidelity: reordena acumulación float).
+> **🟡 PARTIALLY ADDRESSED** (rama `fix/scheduler-gil-and-book-snapshot`): se implementó el
+> presupuesto de GIL — `IndicatorScheduler._maybe_yield()` con `GIL_YIELD_BUDGET_MS=10` y
+> `time.sleep(0.001)` (positivo: `sleep(0)` no entrega el GIL en Windows). Se llama en safe
+> boundaries que no cambian ningún valor computado: cada 64 trades dentro de los tres loops
+> per-trade, entre fases, entre bars y antes de signal_eval — interleaving puro (mismas llamadas,
+> mismo orden, solo se intercala un sleep). NO se vectorizó con numpy (prohibido por fidelity:
+> reordena acumulación float).
+>
+> **Alcance honesto:** el budget acota el hold SOLO entre boundaries instrumentados (entre llamadas
+> a módulos, cada 64 trades, por bar) y con eso rompe el feedback loop de backlog de trades. NO
+> acota todavía un hold atómico DENTRO de una fase: un solo `process_depth_sync()` (la cadena
+> completa de detectores del Módulo 3.2 sobre el book entero — `bucket(dom.py:102)` ←
+> `_build_levels` ← `process_depth`, nombrado arriba entre los culpables medidos) o un
+> `on_period_close_sync` pesado pueden seguir reteniendo el GIL bastante más de 10ms. El
+> `yield_hook` per-detector dentro de `backend/indicators/depth/module.py` que cerraría ese gap
+> quedó DIFERIDO deliberadamente a un follow-up medido (cruza a `backend/indicators/**`,
+> fidelity-sensitive).
+>
 > Medible via `max_gil_hold_ms` en `GET /api/scheduler/stats` y en la línea `[SCHED-TIMING]`
-> (`gil_hold_max`). Tests bit-exact: `backend/tests/test_scheduler_gil_and_book_snapshot.py`.
-> El `yield_hook` opcional per-detector dentro de `backend/indicators/depth/module.py` quedó
-> DIFERIDO a un follow-up medido (cruza a código de indicadores).
+> (`gil_hold_max`) — esa métrica mide solo GIL hold real del worker (los waits sobre el main loop,
+> p.ej. `signal_engine.evaluate()`, corren con el GIL liberado y se excluyen) y es la que va a
+> revelar en producción si un hold atómico intra-fase sigue siendo problema. Tests bit-exact:
+> `backend/tests/test_scheduler_gil_and_book_snapshot.py`.
 
 ### 🟡 B4 — `get_book_snapshot()` construye el book entero en el event loop · BAJA-MEDIA
 
