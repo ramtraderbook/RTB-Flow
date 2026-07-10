@@ -26,9 +26,11 @@ class _FakeBar:
     def __init__(self, bar_type, ts_event: int) -> None:
         self.bar_type = bar_type
         self.ts_event = ts_event
+        self.open = 102.0
         self.low = 100.0
         self.high = 110.0
         self.close = 105.0
+        self.volume = 1.0
 
 
 def test_snapshot_copy_breaks_top_level_list_reference():
