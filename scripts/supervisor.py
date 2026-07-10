@@ -1557,9 +1557,18 @@ def _restart_backend(state: dict, initial_startup: bool = False, reason: str | N
                     # stop() server-side puede seguir corriendo sosteniendo el
                     # writer_lock — re-POSTear /start ahí es el mismo race
                     # (HTTP 500) que el sabor "timeout". El settle-wait es
-                    # barato y seguro de correr incondicionalmente: si no hay
-                    # stop en vuelo, el primer poll ya devuelve settled.
-                    if _wait_recorders_stop_settled():
+                    # barato y seguro para todo sabor donde un stop pudo llegar
+                    # a NUESTRO backend (timeout/unreachable/unsafe/
+                    # unconfirmed): si no hay stop en vuelo, el primer poll ya
+                    # devuelve settled.
+                    # F4 (JD r2): EXCEPTO 'untrusted' — ahí el trust gate
+                    # short-circuitea cada poll a GET_NO_ANSWER (quemaría los
+                    # 20s enteros sin información) y ningún stop() nuestro
+                    # puede estar en vuelo detrás de un ocupante ajeno del
+                    # puerto. Re-asegurar de inmediato, como antes: los
+                    # _ensure_* son idempotentes y trust-gated por sí mismos.
+                    if (state.get("confirm_stop_last_abort") == "untrusted"
+                            or _wait_recorders_stop_settled()):
                         _ensure_recorder(state)
                         _ensure_l2_raw_recorder(state)
                     else:

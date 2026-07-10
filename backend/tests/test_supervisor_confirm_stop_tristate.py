@@ -278,6 +278,50 @@ class TestRestartAbortSettleBeforeEnsure:
         assert _restart_backend(state, reason="rss") is False
         assert ensure_calls == ["hf", "l2"]
 
+    def test_untrusted_abort_skips_settle_wait_and_reensures_immediately(self, monkeypatch):
+        """F4 (JD r2): con el sabor 'untrusted' el settle-wait es puro
+        desperdicio — _trusted_get_with_status short-circuitea a GET_NO_ANSWER
+        en cada poll (quema los 20s sin información) y ningún stop() NUESTRO
+        puede estar en vuelo detrás de un ocupante ajeno del puerto. Debe
+        saltarse el settle-wait y re-asegurar los recorders de inmediato
+        (los _ensure_* son idempotentes y trust-gated por sí mismos)."""
+        self._patch_restart_common(monkeypatch)
+        ensure_calls: list[str] = []
+        settle_polls = {"n": 0}
+        now = [1000.0]
+
+        def fake_confirm_stop(state, max_wait_s=15.0):
+            state["confirm_stop_last_abort"] = "untrusted"
+            return False
+
+        def fake_trusted_get(path, timeout=3):
+            settle_polls["n"] += 1
+            return 0, None  # GET_NO_ANSWER: el trust gate no envía el request
+
+        monkeypatch.setattr("scripts.supervisor.confirm_stop", fake_confirm_stop)
+        monkeypatch.setattr("scripts.supervisor._trusted_get_with_status", fake_trusted_get)
+        monkeypatch.setattr("scripts.supervisor.time.time", lambda: now[0])
+        monkeypatch.setattr(
+            "scripts.supervisor.time.sleep", lambda s: now.__setitem__(0, now[0] + s)
+        )
+        monkeypatch.setattr(
+            "scripts.supervisor._ensure_recorder",
+            lambda state: ensure_calls.append("hf") or True,
+        )
+        monkeypatch.setattr(
+            "scripts.supervisor._ensure_l2_raw_recorder",
+            lambda state: ensure_calls.append("l2") or True,
+        )
+
+        state = {"backend_pid": 12345, "last_restart_reason": None, "confirm_stop_abort_streak": 0}
+        assert _restart_backend(state, reason="rss") is False
+        assert settle_polls["n"] == 0, (
+            "con abort 'untrusted' el settle-wait no debe pollear (GET_NO_ANSWER garantizado)"
+        )
+        assert ensure_calls == ["hf", "l2"], (
+            "los recorders deben re-asegurarse de inmediato, como antes del settle-wait"
+        )
+
     def test_non_timeout_abort_also_settles_before_ensure(self, monkeypatch):
         """W7: el gate es por ESTADO, no por sabor del abort. Un stop POST que
         falla con connection-reset DESPUÉS de entregado mapea a 'unreachable',
