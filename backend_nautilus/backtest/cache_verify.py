@@ -186,6 +186,119 @@ def _compare_snapshots_or_raise(
                 )
 
 
+def _build_parity_engine(
+    *,
+    strategy_file: str,
+    strategy_name: str,
+    date_from: str,
+    date_to: str,
+    data_dir: Path,
+    trader_id: str,
+    initial_capital: float,
+    leverage: int,
+    slippage_pct: float,
+    taker_fee: float,
+    replay_start_ms: int,
+    extra_actor_factory=None,
+):
+    """Shared engine/venue/actor-plan setup for the two parity fresh-replay
+    lanes (``spot_check_day_against_fresh`` and ``_run_fresh_replay_via_engine``).
+
+    Round-2 JD FIX (JD-A-003 / JD-B-001): the two call sites previously
+    duplicated ~80 lines of ``RegistryAdapter`` / ``BacktestEngine`` / venue /
+    actor-plan setup that could silently drift apart — exactly the lane-drift
+    vector FIX 3 (the "engine" fresh lane) exists to eliminate. Extracting one
+    implementation means both callers are now, by construction, driven
+    through the identical setup.
+
+    Args:
+        extra_actor_factory: optional ``callable(registry, instrument_id) ->
+            list[Actor]``, invoked AFTER the canonical actor plan is added but
+            BEFORE ``engine.add_strategy`` — e.g. ``spot_check_day_against_fresh``
+            uses it to attach a ``BarSnapshotActor`` bound to the same registry
+            instance. The instantiated extra actors are returned to the caller
+            (3rd element of the returned tuple) so it can read state off them
+            after the replay (e.g. ``snapper.snapshots``).
+
+    Returns:
+        ``(engine, registry, instrument, strategy, instrument_id, extra_actors)``.
+        The caller owns the engine's lifecycle (running days via
+        ``cache_build_core.replay_one_day`` and disposing it when done).
+    """
+    from decimal import Decimal
+
+    from nautilus_trader.backtest.config import BacktestEngineConfig
+    from nautilus_trader.backtest.engine import BacktestEngine
+    from nautilus_trader.common.config import LoggingConfig
+    from nautilus_trader.model.currencies import USDT
+    from nautilus_trader.model.enums import AccountType, OmsType
+    from nautilus_trader.model.identifiers import InstrumentId, TraderId, Venue
+    from nautilus_trader.model.objects import Money
+
+    from backend_nautilus.backtest.actor_planner import full_actor_plan
+    from backend_nautilus.backtest.config import BacktestConfig
+    from backend_nautilus.backtest.engine_runner import build_raw_actors_and_strategy
+    from backend_nautilus.data.catalog_helpers import make_instrument
+    from backend_nautilus.registry.adapter import RegistryAdapter
+
+    data_dir = Path(data_dir)
+    instrument_id = InstrumentId.from_str("BTCUSDT-PERP.BINANCE")
+
+    registry = RegistryAdapter()
+    instrument = make_instrument(taker_fee=taker_fee, maker_fee=taker_fee)
+    plan = full_actor_plan()
+
+    config = BacktestConfig(
+        strategy_file=strategy_file,
+        strategy_name=strategy_name,
+        date_from=date_from,
+        date_to=date_to,
+        mode="precise",
+        execution_mode="compat_fixed_slippage",
+        initial_capital=initial_capital,
+        leverage=leverage,
+        slippage_pct=slippage_pct,
+        taker_fee=taker_fee,
+        data_dir=str(data_dir),
+    )
+
+    actors, strat = build_raw_actors_and_strategy(
+        registry=registry,
+        data_dir=data_dir,
+        instrument_id=instrument_id,
+        replay_start_ms=replay_start_ms,
+        strategies_dir=strategy_file,
+        backtest_config=config,
+        live_mode=False,
+        verbose=False,
+        actor_plan=plan,
+    )
+
+    engine = BacktestEngine(BacktestEngineConfig(
+        trader_id=TraderId(trader_id),
+        logging=LoggingConfig(log_level="ERROR"),
+    ))
+    engine.add_venue(
+        venue=Venue("BINANCE"),
+        oms_type=OmsType.NETTING,
+        account_type=AccountType.MARGIN,
+        base_currency=USDT,
+        starting_balances=[Money(initial_capital, USDT)],
+        default_leverage=Decimal(str(leverage)),
+    )
+    engine.add_instrument(instrument)
+    for actor in actors:
+        engine.add_actor(actor)
+
+    extra_actors = list(extra_actor_factory(registry, instrument_id)) if extra_actor_factory else []
+    for extra_actor in extra_actors:
+        engine.add_actor(extra_actor)
+
+    engine.add_strategy(strat)
+
+    return engine, registry, instrument, strat, instrument_id, extra_actors
+
+
 def spot_check_day_against_fresh(
     cache_dir: Path,
     day: str,
@@ -281,30 +394,12 @@ def spot_check_day_against_fresh(
 
     # ── Fresh Nautilus replay ──────────────────────────────────────────────────
     from datetime import datetime, timedelta, timezone
-    from decimal import Decimal
 
-    from nautilus_trader.backtest.config import BacktestEngineConfig
-    from nautilus_trader.backtest.engine import BacktestEngine
-    from nautilus_trader.common.config import LoggingConfig
-    from nautilus_trader.model.currencies import USDT
-    from nautilus_trader.model.enums import AccountType, OmsType
-    from nautilus_trader.model.identifiers import InstrumentId, TraderId, Venue
-    from nautilus_trader.model.objects import Money
-
-    from backend_nautilus.backtest.actor_planner import full_actor_plan
     from backend_nautilus.backtest.bar_snapshot_actor import BarSnapshotActor
-    from backend_nautilus.backtest.config import BacktestConfig
-    from backend_nautilus.backtest.engine_runner import build_raw_actors_and_strategy
-    from backend_nautilus.data.catalog_helpers import bars_from_df, make_instrument, trade_ticks_from_df
-    from backend_nautilus.registry.adapter import RegistryAdapter
+    from backend_nautilus.data.catalog_helpers import bars_from_df, trade_ticks_from_df
 
     data_dir = Path(data_dir)
     _strats = strategies_dir or str(data_dir.parent / "backend" / "signals" / "strategies")
-    INSTRUMENT_ID = InstrumentId.from_str("BTCUSDT-PERP.BINANCE")
-
-    registry = RegistryAdapter()
-    instrument = make_instrument(taker_fee=0.00055, maker_fee=0.00055)
-    plan = full_actor_plan()
 
     from datetime import date as _date
 
@@ -347,118 +442,96 @@ def spot_check_day_against_fresh(
         ).timestamp() * 1000
     )
 
-    config = BacktestConfig(
+    engine, _registry, instrument, strat, _instrument_id, extra_actors = _build_parity_engine(
         strategy_file=_strats,
         strategy_name="",
         date_from=day,
         date_to=day,
-        mode="precise",
-        execution_mode="compat_fixed_slippage",
+        data_dir=data_dir,
+        trader_id="RTB-SPOTCHECK-001",
         initial_capital=500.0,
         leverage=5,
         slippage_pct=0.01,
         taker_fee=0.00055,
-        data_dir=str(data_dir),
-    )
-
-    actors, strat = build_raw_actors_and_strategy(
-        registry=registry,
-        data_dir=data_dir,
-        instrument_id=INSTRUMENT_ID,
         replay_start_ms=replay_start_ms,
-        strategies_dir=_strats,
-        backtest_config=config,
-        live_mode=False,
-        verbose=False,
-        actor_plan=plan,
+        extra_actor_factory=lambda reg, iid: [BarSnapshotActor(reg, iid)],
     )
+    snapper = extra_actors[0]
 
-    engine = BacktestEngine(BacktestEngineConfig(
-        trader_id=TraderId("RTB-SPOTCHECK-001"),
-        logging=LoggingConfig(log_level="ERROR"),
-    ))
-    engine.add_venue(
-        venue=Venue("BINANCE"),
-        oms_type=OmsType.NETTING,
-        account_type=AccountType.MARGIN,
-        base_currency=USDT,
-        starting_balances=[Money(500.0, USDT)],
-        default_leverage=Decimal("5"),
-    )
-    snapper = BarSnapshotActor(registry, INSTRUMENT_ID)
-    engine.add_instrument(instrument)
-    for actor in actors:
-        engine.add_actor(actor)
-    engine.add_actor(snapper)
-    engine.add_strategy(strat)
-
-    # ── Warmup replay (seeds indicator history, same as chunk build) ───────────
-    # Replay EVERY day in [chunk_start .. day) in ascending order through the SAME
-    # engine, so indicator accumulators carry forward into the target day's replay
-    # exactly as they did at build time. replay_one_day calls snapper.clear() at
-    # the start of each day and engine.clear_data() in finally — the warmup
-    # snapshots are discarded; only the target-day snapshots survive for the
-    # comparison. For a cold chunk-0 day (chunk_start == day) this loop is empty.
-    warmup_d = chunk_start_d
-    while warmup_d < target_d:
-        warmup_day_str = warmup_d.isoformat()
-        warmup_d += timedelta(days=1)
-        w_agg_path = Path(data_dir) / symbol / "aggTrades" / f"{warmup_day_str}.parquet"
-        if not w_agg_path.exists():
-            # The build itself SKIPS a missing-parquet day (``continue``; the
-            # accumulators carry forward without it — see build_nautilus_cache and
-            # scripts/build_cache_nautilus.py::_build_chunk). To reproduce the
-            # build FAITHFULLY, the verifier must skip the SAME day, not fail:
-            # raising here would turn a data gap the build tolerated into a false
-            # SpotCheckError on a valid cache. Skipping does NOT hide a real
-            # divergence — if this day was actually present at build time,
-            # replaying without it under-seeds the comparison and the value-level
-            # check below raises on the resulting mismatch. Kept at WARNING (not
-            # debug) so the skipped gap is visible without --verbose.
-            _log.warning(
-                "Warmup day %s parquet missing — skipped, mirroring the build's "
-                "own skip of absent days (spot-check for %s reproduces the build's "
-                "gap; a genuine divergence still surfaces as a value mismatch).",
-                warmup_day_str, day,
+    try:
+        # ── Warmup replay (seeds indicator history, same as chunk build) ───────
+        # Replay EVERY day in [chunk_start .. day) in ascending order through the
+        # SAME engine, so indicator accumulators carry forward into the target
+        # day's replay exactly as they did at build time. replay_one_day calls
+        # snapper.clear() at the start of each day and engine.clear_data() in
+        # finally — the warmup snapshots are discarded; only the target-day
+        # snapshots survive for the comparison. For a cold chunk-0 day
+        # (chunk_start == day) this loop is empty.
+        warmup_d = chunk_start_d
+        while warmup_d < target_d:
+            warmup_day_str = warmup_d.isoformat()
+            warmup_d += timedelta(days=1)
+            w_agg_path = Path(data_dir) / symbol / "aggTrades" / f"{warmup_day_str}.parquet"
+            if not w_agg_path.exists():
+                # The build itself SKIPS a missing-parquet day (``continue``; the
+                # accumulators carry forward without it — see build_nautilus_cache and
+                # scripts/build_cache_nautilus.py::_build_chunk). To reproduce the
+                # build FAITHFULLY, the verifier must skip the SAME day, not fail:
+                # raising here would turn a data gap the build tolerated into a false
+                # SpotCheckError on a valid cache. Skipping does NOT hide a real
+                # divergence — if this day was actually present at build time,
+                # replaying without it under-seeds the comparison and the value-level
+                # check below raises on the resulting mismatch. Kept at WARNING (not
+                # debug) so the skipped gap is visible without --verbose.
+                _log.warning(
+                    "Warmup day %s parquet missing — skipped, mirroring the build's "
+                    "own skip of absent days (spot-check for %s reproduces the build's "
+                    "gap; a genuine divergence still surfaces as a value mismatch).",
+                    warmup_day_str, day,
+                )
+                continue
+            w_df = pd.read_parquet(str(w_agg_path))
+            w_df = w_df.sort_values("timestamp", kind="mergesort").reset_index(drop=True)
+            replay_one_day(
+                engine=engine,
+                snapper=snapper,
+                instrument=instrument,
+                df=w_df,
+                trade_ticks_from_df=trade_ticks_from_df,
+                bars_from_df=bars_from_df,
             )
-            continue
-        w_df = pd.read_parquet(str(w_agg_path))
-        w_df = w_df.sort_values("timestamp", kind="mergesort").reset_index(drop=True)
-        replay_one_day(
+            _log.debug("spot_check warmup replayed %s (%d rows)", warmup_day_str, len(w_df))
+
+        # ── Target day replay ────────────────────────────────────────────────
+        # replay_one_day calls snapper.clear() before engine.run(), so warmup
+        # snapshots are discarded here.  Only the target-day snapshots remain.
+        df = pd.read_parquet(str(agg_path))
+        df = df.sort_values("timestamp", kind="mergesort").reset_index(drop=True)
+        outcome = replay_one_day(
             engine=engine,
             snapper=snapper,
             instrument=instrument,
-            df=w_df,
+            df=df,
             trade_ticks_from_df=trade_ticks_from_df,
             bars_from_df=bars_from_df,
         )
-        _log.debug("spot_check warmup replayed %s (%d rows)", warmup_day_str, len(w_df))
+        if not outcome.ok:
+            raise SpotCheckError(
+                f"Fresh replay failed for {day}: {outcome.error}",
+                day=day,
+            )
 
-    # ── Target day replay ──────────────────────────────────────────────────────
-    # replay_one_day calls snapper.clear() before engine.run(), so warmup
-    # snapshots are discarded here.  Only the target-day snapshots remain.
-    df = pd.read_parquet(str(agg_path))
-    df = df.sort_values("timestamp", kind="mergesort").reset_index(drop=True)
-    outcome = replay_one_day(
-        engine=engine,
-        snapper=snapper,
-        instrument=instrument,
-        df=df,
-        trade_ticks_from_df=trade_ticks_from_df,
-        bars_from_df=bars_from_df,
-    )
-    if not outcome.ok:
-        raise SpotCheckError(
-            f"Fresh replay failed for {day}: {outcome.error}",
-            day=day,
-        )
+        fresh_snaps: list[dict] = snapper.snapshots
+        cached_snaps = day_cache.snapshots
 
-    fresh_snaps: list[dict] = snapper.snapshots
-    cached_snaps = day_cache.snapshots
-
-    # ── Comparison ────────────────────────────────────────────────────────────
-    _compare_snapshots_or_raise(fresh_snaps, cached_snaps, day=day, tolerance=tolerance)
-    _log.info("spot_check OK for %s: %d snapshots bit-equal", day, len(cached_snaps))
+        # ── Comparison ───────────────────────────────────────────────────────
+        _compare_snapshots_or_raise(fresh_snaps, cached_snaps, day=day, tolerance=tolerance)
+        _log.info("spot_check OK for %s: %d snapshots bit-equal", day, len(cached_snaps))
+    finally:
+        # JD-B-001: neither parity fresh-lane previously disposed its engine —
+        # repeated verification calls (e.g. a range driver looping over many
+        # days) leaked one BacktestEngine per call.
+        engine.dispose()
 
 
 # ---------------------------------------------------------------------------
@@ -640,84 +713,39 @@ def _run_fresh_replay_via_engine(
     ``_entry_times_from_strategy``).
     """
     from datetime import datetime, timezone
-    from decimal import Decimal
 
     import pandas as pd
-    from nautilus_trader.backtest.config import BacktestEngineConfig
-    from nautilus_trader.backtest.engine import BacktestEngine
-    from nautilus_trader.common.config import LoggingConfig
-    from nautilus_trader.model.currencies import USDT
-    from nautilus_trader.model.enums import AccountType, OmsType
-    from nautilus_trader.model.identifiers import InstrumentId, TraderId, Venue
-    from nautilus_trader.model.objects import Money
 
-    from backend_nautilus.backtest.actor_planner import full_actor_plan
     from backend_nautilus.backtest.cache_build_core import replay_one_day
-    from backend_nautilus.backtest.config import BacktestConfig
-    from backend_nautilus.backtest.engine_runner import build_raw_actors_and_strategy
     from backend_nautilus.backtest.nautilus_cache_evaluator import _requested_dates
-    from backend_nautilus.data.catalog_helpers import bars_from_df, make_instrument, trade_ticks_from_df
-    from backend_nautilus.registry.adapter import RegistryAdapter
+    from backend_nautilus.data.catalog_helpers import bars_from_df, trade_ticks_from_df
 
     data_dir = Path(data_dir)
-    instrument_id = InstrumentId.from_str("BTCUSDT-PERP.BINANCE")
 
     dates = _requested_dates(date_from, date_to)
     replay_start_ms = int(
         datetime.strptime(dates[0], "%Y-%m-%d").replace(tzinfo=timezone.utc).timestamp() * 1000
     )
 
-    registry = RegistryAdapter()
-    instrument = make_instrument(taker_fee=taker_fee, maker_fee=taker_fee)
-    # Full canonical plan (superset), mirroring spot_check_day_against_fresh —
-    # this function only ever reaches non-depth strategies (evaluate_from_
+    # Full canonical actor plan (superset) is applied inside _build_parity_engine
+    # via full_actor_plan(), mirroring spot_check_day_against_fresh — this
+    # function only ever reaches non-depth strategies (evaluate_from_
     # nautilus_cache's fail-closed depth guard runs before compare_entry_times
     # gets here at all), so the extra depth actors are simply unused, never
     # incorrect.
-    plan = full_actor_plan()
-
-    config = BacktestConfig(
+    engine, _registry, instrument, strat, _instrument_id, _extra_actors = _build_parity_engine(
         strategy_file=strategies_dir,
         strategy_name=strategy_name,
         date_from=date_from,
         date_to=date_to,
-        mode="precise",
-        execution_mode="compat_fixed_slippage",
+        data_dir=data_dir,
+        trader_id="RTB-PARITY-ENGINE-001",
         initial_capital=initial_capital,
         leverage=leverage,
         slippage_pct=slippage_pct,
         taker_fee=taker_fee,
-        data_dir=str(data_dir),
-    )
-
-    actors, strat = build_raw_actors_and_strategy(
-        registry=registry,
-        data_dir=data_dir,
-        instrument_id=instrument_id,
         replay_start_ms=replay_start_ms,
-        strategies_dir=strategies_dir,
-        backtest_config=config,
-        live_mode=False,
-        verbose=False,
-        actor_plan=plan,
     )
-
-    engine = BacktestEngine(BacktestEngineConfig(
-        trader_id=TraderId("RTB-PARITY-ENGINE-001"),
-        logging=LoggingConfig(log_level="ERROR"),
-    ))
-    engine.add_venue(
-        venue=Venue("BINANCE"),
-        oms_type=OmsType.NETTING,
-        account_type=AccountType.MARGIN,
-        base_currency=USDT,
-        starting_balances=[Money(initial_capital, USDT)],
-        default_leverage=Decimal(str(leverage)),
-    )
-    engine.add_instrument(instrument)
-    for actor in actors:
-        engine.add_actor(actor)
-    engine.add_strategy(strat)
 
     class _NoopSnapper:
         """``replay_one_day`` calls ``snapper.clear()`` unconditionally —
@@ -730,24 +758,30 @@ def _run_fresh_replay_via_engine(
 
     noop_snapper = _NoopSnapper()
 
-    for day in dates:
-        agg_path = data_dir / symbol / "aggTrades" / f"{day}.parquet"
-        if not agg_path.exists():
-            raise SpotCheckError(f"aggTrades not found for {day}: {agg_path}", day=day)
-        df = pd.read_parquet(str(agg_path))
-        df = df.sort_values("timestamp", kind="mergesort").reset_index(drop=True)
-        outcome = replay_one_day(
-            engine=engine,
-            snapper=noop_snapper,
-            instrument=instrument,
-            df=df,
-            trade_ticks_from_df=trade_ticks_from_df,
-            bars_from_df=bars_from_df,
-        )
-        if not outcome.ok:
-            raise SpotCheckError(f"Fresh engine replay failed for {day}: {outcome.error}", day=day)
+    try:
+        for day in dates:
+            agg_path = data_dir / symbol / "aggTrades" / f"{day}.parquet"
+            if not agg_path.exists():
+                raise SpotCheckError(f"aggTrades not found for {day}: {agg_path}", day=day)
+            df = pd.read_parquet(str(agg_path))
+            df = df.sort_values("timestamp", kind="mergesort").reset_index(drop=True)
+            outcome = replay_one_day(
+                engine=engine,
+                snapper=noop_snapper,
+                instrument=instrument,
+                df=df,
+                trade_ticks_from_df=trade_ticks_from_df,
+                bars_from_df=bars_from_df,
+            )
+            if not outcome.ok:
+                raise SpotCheckError(f"Fresh engine replay failed for {day}: {outcome.error}", day=day)
 
-    return strat
+        return strat
+    finally:
+        # JD-B-001: dispose the engine so repeated verification calls (e.g. a
+        # range driver looping over many strategies/days) don't leak one
+        # BacktestEngine per call.
+        engine.dispose()
 
 
 def compare_entry_times(
@@ -849,26 +883,59 @@ def compare_entry_times(
     # let the caller trust `.matches` regardless. Fail-closed by default: a
     # caller must explicitly opt in via allow_warmup_mismatch=True to get a
     # best-effort result instead of an exception.
-    cache_warmup_days = (cached_metrics.get("cache_stats") or {}).get("warmup_days") or []
-    warmup_mismatch = any(int(d) > 0 for d in cache_warmup_days)
+    # JD-A-005: the previous ``... or []`` fallback treated a cache_stats dict
+    # that is MISSING the "warmup_days" key the exact same way as one that
+    # explicitly reports "warmup_days": [] — a fail-OPEN hole that let a cache
+    # whose metrics simply lack this metadata silently bypass FIX 4's
+    # fail-closed gate. A sentinel distinguishes "explicitly zero/empty"
+    # (genuinely no warmup, gate correctly stays closed-but-passing) from
+    # "unknown" (the metadata is absent, so warmup state can't be verified at
+    # all — must be treated as a mismatch requiring the same explicit
+    # allow_warmup_mismatch=True opt-in as a genuine warmup_days > 0).
+    _MISSING_WARMUP_METADATA = object()
+    _cache_stats = cached_metrics.get("cache_stats") or {}
+    _raw_warmup_days = _cache_stats.get("warmup_days", _MISSING_WARMUP_METADATA)
+    if _raw_warmup_days is _MISSING_WARMUP_METADATA or _raw_warmup_days is None:
+        cache_warmup_days: list = []
+        warmup_mismatch = True
+        _warmup_metadata_missing = True
+    else:
+        cache_warmup_days = _raw_warmup_days
+        warmup_mismatch = any(int(d) > 0 for d in cache_warmup_days)
+        _warmup_metadata_missing = False
     if warmup_mismatch:
-        _log.warning(
-            "compare_entry_times(%s): cache was built with warmup_days=%s, but "
-            "the fresh replay lane in this function cold-starts at "
-            "date_from=%s with NO warmup-tick replay. Any entry-time "
-            "divergence reported below may be a warmup-state artifact of this "
-            "parity check, not necessarily an evaluator bug — verify against "
-            "a warmup-matched fresh replay before treating a mismatch as a "
-            "regression.",
-            strategy_name,
-            cache_warmup_days,
-            date_from,
-        )
+        if _warmup_metadata_missing:
+            _log.warning(
+                "compare_entry_times(%s): cache metrics are MISSING warmup_days "
+                "metadata (cache_stats=%r) — warmup state cannot be verified, "
+                "so this is treated as a mismatch (JD-A-005 fail-closed). The "
+                "fresh replay lane in this function cold-starts at "
+                "date_from=%s with NO warmup-tick replay; any entry-time "
+                "divergence reported below may be a warmup-state artifact of "
+                "this parity check, not necessarily an evaluator bug.",
+                strategy_name,
+                _cache_stats,
+                date_from,
+            )
+        else:
+            _log.warning(
+                "compare_entry_times(%s): cache was built with warmup_days=%s, but "
+                "the fresh replay lane in this function cold-starts at "
+                "date_from=%s with NO warmup-tick replay. Any entry-time "
+                "divergence reported below may be a warmup-state artifact of this "
+                "parity check, not necessarily an evaluator bug — verify against "
+                "a warmup-matched fresh replay before treating a mismatch as a "
+                "regression.",
+                strategy_name,
+                cache_warmup_days,
+                date_from,
+            )
         if not allow_warmup_mismatch:
             raise WarmupMismatchError(
                 f"compare_entry_times({strategy_name}): cache warmup_days="
-                f"{cache_warmup_days} but the fresh lane cold-starts with no "
-                f"warmup replay. Fail-closed by default (Round-2 JD FIX 4) — "
+                f"{'<missing metadata>' if _warmup_metadata_missing else cache_warmup_days} "
+                f"but the fresh lane cold-starts with no warmup replay. "
+                f"Fail-closed by default (Round-2 JD FIX 4 / JD-A-005) — "
                 f"pass allow_warmup_mismatch=True to get a best-effort result "
                 f"anyway (see WarmupMismatchError docstring)."
             )

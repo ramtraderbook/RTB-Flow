@@ -60,6 +60,20 @@ def _stub_cache_eval(monkeypatch, *, warmup_days: list[int], cache_entries: list
     )
 
 
+def _stub_cache_eval_missing_warmup_metadata(monkeypatch, *, cache_entries: list[float], cache_stats: dict | None = None):
+    """Like ``_stub_cache_eval`` but the cache_stats dict has NO ``warmup_days``
+    key at all (JD-A-005: distinguishes "unknown" from "explicitly zero")."""
+
+    def _fake_evaluate_from_nautilus_cache(**kwargs):
+        metrics = {"cache_stats": cache_stats if cache_stats is not None else {}}
+        return ([], metrics, _FakeStrategy(cache_entries))
+
+    monkeypatch.setattr(
+        "backend_nautilus.backtest.nautilus_cache_evaluator.evaluate_from_nautilus_cache",
+        _fake_evaluate_from_nautilus_cache,
+    )
+
+
 class TestFix3EngineIsDefaultFreshLane:
     def test_default_fresh_lane_is_engine(self):
         sig = inspect.signature(compare_entry_times)
@@ -184,3 +198,42 @@ class TestFix4WarmupMismatchFailClosed:
         )
 
         assert result.warmup_mismatch is False
+
+    def test_missing_warmup_metadata_raises_by_default(self, monkeypatch):
+        """JD-A-005: a cache_stats dict with NO 'warmup_days' key at all must
+        NOT silently bypass the fail-closed gate the way the previous
+        ``... or []`` fallback did — it must be treated as an unverifiable
+        (unknown) warmup state, same as an explicit warmup_days > 0."""
+        _stub_cache_eval_missing_warmup_metadata(monkeypatch, cache_entries=[1.0])
+        monkeypatch.setattr(
+            cache_verify, "_run_fresh_replay_via_engine", lambda *a, **kw: _FakeStrategy([1.0])
+        )
+
+        with pytest.raises(WarmupMismatchError):
+            compare_entry_times(
+                "whatever",
+                date_from="2026-03-10",
+                date_to="2026-03-10",
+                cache_dir="unused",
+                data_dir="unused",
+                strategies_dir="unused",
+            )
+
+    def test_missing_warmup_metadata_allowed_returns_flagged_result(self, monkeypatch):
+        _stub_cache_eval_missing_warmup_metadata(monkeypatch, cache_entries=[1.0])
+        monkeypatch.setattr(
+            cache_verify, "_run_fresh_replay_via_engine", lambda *a, **kw: _FakeStrategy([1.0])
+        )
+
+        result = compare_entry_times(
+            "whatever",
+            date_from="2026-03-10",
+            date_to="2026-03-10",
+            cache_dir="unused",
+            data_dir="unused",
+            strategies_dir="unused",
+            allow_warmup_mismatch=True,
+        )
+
+        assert result.warmup_mismatch is True
+        assert result.matches
