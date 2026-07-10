@@ -5,6 +5,9 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any
 
+from backend.config import DELTA_ACCUM_BARS_BY_TF
+from backend.ai_analysis.percentiles import delta_percentile
+
 if TYPE_CHECKING:
     from backend.indicators.base import IndicatorRegistry
 
@@ -270,6 +273,46 @@ class MarketDataCollector:
         for tf in ["1h", "4h"]:
             snap[f"cvd_divergence_strength_{tf}"] = self._get("orderflow", f"cvd_divergence_strength_{tf}", gaps)
             snap[f"cvd_divergence_bars_{tf}"] = self._get("orderflow", f"cvd_divergence_bars_{tf}", gaps)
+
+        # ── ORDER FLOW — PERCENTILES DE FLUJO (normalización) ─────────────
+        # cvd_percentile_{tf} YA existe en el registry (cvd.get_cvd_percentile) —
+        # solo se cablea acá. delta_percentile_{tf}/delta_abs_percentile_{tf} se
+        # CALCULAN localmente desde delta_history_{tf} (ya publicado) — ver
+        # percentiles.py para la razón de fidelidad de por qué NO se agrega como
+        # registry key nueva en backend/indicators/.
+        #
+        # OJO — dos semánticas distintas bajo el mismo vocabulario 0-100:
+        # cvd_percentile es POSICIONAL (rank del CVD acumulado dentro de su
+        # ciclo de reset actual; satura en 0/100 en una tendencia sostenida).
+        # delta_percentile/delta_abs_percentile son DISTRIBUCIONALES (rank de
+        # UNA barra de delta vs sus barras previas, igual que volumen/trades).
+        # No renombrar las keys — cvd_percentile_{tf} debe seguir reflejando
+        # el nombre de la registry key.
+        for tf in TIMEFRAMES:
+            snap[f"cvd_percentile_{tf}"] = self._get("orderflow", f"cvd_percentile_{tf}", gaps)
+
+            history = self._get("orderflow", f"delta_history_{tf}", gaps, record_gap=False) or []
+            window_bars = DELTA_ACCUM_BARS_BY_TF.get(tf)
+            if window_bars is None:
+                # Defensivo: hoy TIMEFRAMES ⊂ DELTA_ACCUM_BARS_BY_TF.keys(), así
+                # que esta rama es inalcanzable con la config actual. Guarda
+                # contra un TF futuro agregado a TIMEFRAMES sin su entrada
+                # correspondiente en el mapa de horizonte unificado — degrada a
+                # None + data_gaps en vez de un KeyError/TypeError aguas abajo.
+                snap[f"delta_percentile_{tf}"] = None
+                snap[f"delta_abs_percentile_{tf}"] = None
+                gaps.append(f"orderflow.delta_percentile_{tf}")
+                gaps.append(f"orderflow.delta_abs_percentile_{tf}")
+                continue
+
+            delta_pctl = delta_percentile(history, window_bars)
+            delta_abs_pctl = delta_percentile(history, window_bars, absolute=True)
+            snap[f"delta_percentile_{tf}"] = delta_pctl
+            snap[f"delta_abs_percentile_{tf}"] = delta_abs_pctl
+            if delta_pctl is None:
+                gaps.append(f"orderflow.delta_percentile_{tf}")
+            if delta_abs_pctl is None:
+                gaps.append(f"orderflow.delta_abs_percentile_{tf}")
 
         # ── ORDER FLOW — ABSORCIÓN ────────────────────────────────────────
         for tf in ["1h", "4h"]:

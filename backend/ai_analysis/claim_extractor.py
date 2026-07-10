@@ -39,6 +39,36 @@ _CONCEPT_RULES: tuple[_ConceptRule, ...] = (
         ("cvd_divergence", "cvd_divergence_strength", "cvd_divergence_bars"),
     ),
     _ConceptRule(re.compile(r"\bCVD\b|cumulative\s+volume\s+delta", re.I), ("cvd", "cvd_direction", "cvd_session")),
+    # Percentiles de flujo (delta/CVD). El orden de las reglas NO es load-bearing:
+    # el loop de abajo aplica TODAS las reglas que matcheen una oración, y el
+    # dedupe es por (base_key, tf) independiente por regla — así que una oración
+    # con "percentil de delta" produce el chip del percentil Y el chip genérico
+    # de delta (más evidencia, no evidencia contradictoria).
+    _ConceptRule(
+        re.compile(r"percentil.{0,25}\bCVD\b|\bCVD\b.{0,25}percentil|pctl\s+ciclo", re.I),
+        ("cvd_percentile",),
+    ),
+    # Signed pctl / "percentil de delta" — resolves the SIGNED rank first.
+    # Excludes the bare `|pctl|` (magnitude) token via the pipe lookaround so
+    # it never fires on a magnitude claim (see the dedicated rule below), and
+    # excludes "pctl ciclo" (that belongs to the CVD-cycle rule, not delta).
+    _ConceptRule(
+        re.compile(
+            r"percentil.{0,25}\bdelta\b|\bdelta\b.{0,25}percentil"
+            r"|\bdelta\b.{0,25}(?<!\|)\bpctl\b(?!\s*ciclo)(?!\|)"
+            r"|(?<!\|)\bpctl\b(?!\s*ciclo)(?!\|).{0,25}\bdelta\b",
+            re.I,
+        ),
+        ("delta_percentile", "delta_abs_percentile"),
+    ),
+    # Bare `|pctl|` — the legend teaches this as standalone MAGNITUDE
+    # vocabulary, so it must resolve even without the word "delta" nearby
+    # (G1), and it must resolve delta_abs_percentile FIRST (G2) since the
+    # value quoted alongside `|pctl|` is the magnitude rank, not the signed one.
+    _ConceptRule(
+        re.compile(r"\|\s*pctl\s*\|", re.I),
+        ("delta_abs_percentile", "delta_percentile"),
+    ),
     _ConceptRule(
         re.compile(r"delta\s+acumulad|acumulado\s+.{0,20}delta", re.I),
         ("delta_accum_24bars", "delta_accum_24bars_n"),
