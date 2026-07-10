@@ -7,8 +7,8 @@ from collections.abc import Callable, Coroutine
 from typing import Any
 
 from backend.config import TIMEFRAMES
-from backend.engine.delta import DeltaAccumulator, calculate_delta
-from backend.engine.vwap import VWAPCalculator, calculate_vwap
+from backend.engine.delta import DeltaAccumulator, NeumaierSum
+from backend.engine.vwap import VWAPCalculator
 from backend.utils.logger import get_logger
 
 logger = get_logger(__name__)
@@ -32,34 +32,70 @@ def _period_start(timestamp_ms: int, duration_seconds: int) -> int:
 
 
 class _TimeframeBuffer:
-    """Buffer interno para un timeframe específico."""
+    """Per-timeframe accumulator for the current period.
+
+    Memory-bounded by design: raw trade dicts are NOT retained (the 1D
+    buffer used to pin every aggTrade of the UTC day, ~4 GB by day's end).
+    Every metric formerly derived by rescanning the trade list is maintained
+    incrementally in O(1) per trade:
+
+    - ``delta`` uses per-side :class:`NeumaierSum` accumulators, bit-identical
+      to the retired ``calculate_delta(list)`` (which relied on built-in
+      ``sum()``'s compensated summation on CPython >= 3.12).
+    - close-time ``vwap`` uses Neumaier price*qty / qty sums, bit-identical to
+      the retired ``calculate_vwap(list)``.
+    - intra-period ``vwap`` keeps the pre-existing plain-accumulation
+      :class:`VWAPCalculator`, preserving the exact bits ``get_current_state``
+      always published (it never used ``calculate_vwap``).
+    """
 
     def __init__(self, timeframe: str, duration: int) -> None:
         self.timeframe = timeframe
         self.duration = duration
-        self.trades: list[dict] = []
+        self.trade_count: int = 0
         self.period_start_ms: int = 0
         self.buy_volume: float = 0.0
         self.sell_volume: float = 0.0
         self.vwap_calc: VWAPCalculator = VWAPCalculator()
+        self._buy_qty: NeumaierSum = NeumaierSum()
+        self._sell_qty: NeumaierSum = NeumaierSum()
+        self._pv_sum: NeumaierSum = NeumaierSum()
+        self._qty_sum: NeumaierSum = NeumaierSum()
 
     def reset(self, period_start_ms: int) -> None:
-        """Reinicia el buffer para un nuevo periodo."""
-        self.trades = []
+        """Reset the buffer for a new period."""
+        self.trade_count = 0
         self.period_start_ms = period_start_ms
         self.buy_volume = 0.0
         self.sell_volume = 0.0
         self.vwap_calc.reset()
+        self._buy_qty.reset()
+        self._sell_qty.reset()
+        self._pv_sum.reset()
+        self._qty_sum.reset()
 
     def add_trade(self, trade: dict) -> None:
-        """Agrega un trade al buffer actual."""
-        self.trades.append(trade)
+        """Fold one trade into the running accumulators (O(1), no retention)."""
         qty = trade["quantity"]
+        self.trade_count += 1
         if trade["is_buyer_maker"]:
             self.sell_volume += qty
+            self._sell_qty.add(qty)
         else:
             self.buy_volume += qty
+            self._buy_qty.add(qty)
+        self._pv_sum.add(trade["price"] * qty)
+        self._qty_sum.add(qty)
         self.vwap_calc.add_trade(trade["price"], qty)
+
+    def get_delta(self) -> float:
+        """Period delta, bit-identical to ``calculate_delta`` over the trades."""
+        return self._buy_qty.value - self._sell_qty.value
+
+    def get_close_vwap(self) -> float:
+        """Period VWAP, bit-identical to ``calculate_vwap`` over the trades."""
+        denominator = self._qty_sum.value
+        return self._pv_sum.value / denominator if denominator > 0 else 0.0
 
 
 class TimeframeAggregator:
@@ -116,8 +152,8 @@ class TimeframeAggregator:
                     await self._on_period_open(tf, period_start)
 
             if period_start > buf.period_start_ms:
-                # Cambio de periodo: cerrar el actual
-                if buf.trades:
+                # Period rollover: close the current one first
+                if buf.trade_count:
                     await self._close_period(buf)
                 buf.reset(period_start)
                 if self._on_period_open:
@@ -129,10 +165,10 @@ class TimeframeAggregator:
         """Cierra un periodo, calcula métricas y notifica via callback.
 
         Args:
-            buf: Buffer del timeframe con los trades del periodo.
+            buf: Timeframe buffer holding the period's running accumulators.
         """
-        delta = calculate_delta(buf.trades)
-        vwap = calculate_vwap(buf.trades)
+        delta = buf.get_delta()
+        vwap = buf.get_close_vwap()
         self._delta_acc.add_delta(buf.timeframe, delta)
 
         data = {
@@ -143,13 +179,13 @@ class TimeframeAggregator:
             "vwap": vwap,
             "buy_volume": buf.buy_volume,
             "sell_volume": buf.sell_volume,
-            "trade_count": len(buf.trades),
+            "trade_count": buf.trade_count,
             "is_current": False,
         }
 
         logger.info(
             "Periodo cerrado [%s] start=%d | delta=%.4f | vwap=%.2f | trades=%d",
-            buf.timeframe, buf.period_start_ms, delta, vwap, len(buf.trades),
+            buf.timeframe, buf.period_start_ms, delta, vwap, buf.trade_count,
         )
 
         if self._on_period_close:
@@ -169,7 +205,7 @@ class TimeframeAggregator:
             Dict de métricas parciales del periodo actual.
         """
         def _buf_state(buf: _TimeframeBuffer) -> dict:
-            delta = calculate_delta(buf.trades) if buf.trades else 0.0
+            delta = buf.get_delta()
             vwap = buf.vwap_calc.get_vwap()
             return {
                 "timeframe": buf.timeframe,
@@ -179,7 +215,7 @@ class TimeframeAggregator:
                 "vwap": vwap,
                 "buy_volume": buf.buy_volume,
                 "sell_volume": buf.sell_volume,
-                "trade_count": len(buf.trades),
+                "trade_count": buf.trade_count,
                 "is_current": True,
             }
 
