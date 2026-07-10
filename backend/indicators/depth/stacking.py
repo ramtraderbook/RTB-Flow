@@ -13,6 +13,7 @@ WINDOW_SECONDS = 300  # 5 minutos
 NEAR_PRICE_RANGE = 200  # $200
 REFRESHING_MIN_COUNT = 3  # veces en 1 minuto para confirmar refreshing
 REFRESHING_WINDOW = 60.0  # segundos
+PRICE_KEY_PRUNE_INTERVAL_S = 60.0  # cadencia del sweep de keys de precio stale
 
 
 class StackingEvent:
@@ -38,12 +39,34 @@ class StackingDetector:
         self._refreshing_candidates: dict[float, deque] = defaultdict(lambda: deque(maxlen=20))
         self._confirmed_refreshing: dict[str, dict] = {}  # "side:price" -> info
         self._indicators: dict = {}
+        self._last_price_key_prune_ts: float = 0.0
 
     def set_price(self, price: float) -> None:
         self._current_price = price
 
+    def _prune_stale_price_keys(self, now: float) -> None:
+        """Poda keys de precio cuya muestra más nueva quedó fuera de toda ventana de relevancia.
+
+        `_execution_timestamps` solo se lee vía ``exec_times[-1]`` dentro de los
+        5s posteriores a un stacking, y `_refreshing_candidates` solo vía
+        timestamps >= now - REFRESHING_WINDOW (60s). Una key sin actividad en
+        los últimos REFRESHING_WINDOW segundos no puede volver a influir en la
+        detección, así que borrarla preserva el comportamiento exactamente.
+        Sin este sweep los dicts crecen una key por precio distinto para
+        siempre (~27.600 keys/día medidos, ~100 MB/día).
+        """
+        if now - self._last_price_key_prune_ts < PRICE_KEY_PRUNE_INTERVAL_S:
+            return
+        self._last_price_key_prune_ts = now
+        cutoff = now - REFRESHING_WINDOW
+        for tracked in (self._execution_timestamps, self._refreshing_candidates):
+            stale = [price for price, ts in tracked.items() if not ts or ts[-1] < cutoff]
+            for price in stale:
+                del tracked[price]
+
     def on_book_changes(self, changes: list[BookChange], bids: dict, asks: dict) -> None:
         now = time.time()
+        self._prune_stale_price_keys(now)
 
         # Track executions y stacking para refreshing
         for ch in changes:
