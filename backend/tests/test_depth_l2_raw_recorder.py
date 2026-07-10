@@ -7,9 +7,11 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import stat
 import tempfile
 import time
 from collections import deque
+from types import SimpleNamespace
 
 import pandas as pd
 import pytest
@@ -2134,3 +2136,127 @@ def test_delete_before_refuses_symlinked_day_dirs(monkeypatch) -> None:
             assert os.path.exists(shard), "el contenido detrás del symlink no debe tocarse"
 
     asyncio.run(run())
+
+
+# ── F3 (JD r2): junctions de Windows en el piso declarado Python 3.11 ────────
+# `os.path.isjunction` existe recién en 3.12 y `os.path.islink()` da False
+# para una junction — que es EXACTAMENTE lo que un operador sin elevación
+# puede crear (`mklink /J` no pide admin; los symlinks sí). Sin detección por
+# reparse-point, en 3.11 una junction con nombre de day-dir pasa el guard y
+# los paths destructivos borran el contenido del TARGET.
+# NOTA: crear una junction real requiere Windows + mklink; acá se SIMULA el
+# atributo reparse-point monkeypatcheando os.stat (dicho explícitamente:
+# simulación, no junction real) — el bit del atributo es el mismo que setea
+# el filesystem en una junction verdadera.
+
+_FILE_ATTRIBUTE_REPARSE_POINT = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+
+
+def _patch_stat_reparse(monkeypatch, target_path: str) -> None:
+    """Simula que `target_path` tiene el atributo reparse-point (junction)."""
+    real_stat = os.stat
+
+    def fake_stat(path, *args, follow_symlinks=True, **kwargs):
+        st = real_stat(path, *args, follow_symlinks=follow_symlinks, **kwargs)
+        if not follow_symlinks and os.path.abspath(str(path)) == os.path.abspath(target_path):
+            return SimpleNamespace(
+                st_file_attributes=_FILE_ATTRIBUTE_REPARSE_POINT,
+                st_mode=st.st_mode,
+                st_size=st.st_size,
+                st_mtime=st.st_mtime,
+            )
+        return st
+
+    monkeypatch.setattr(os, "stat", fake_stat)
+
+
+@pytest.mark.skipif(
+    not hasattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT"),
+    reason="las junctions (reparse points) son de Windows",
+)
+def test_is_real_dir_detects_junction_without_os_path_isjunction(monkeypatch) -> None:
+    """F3: sin `os.path.isjunction` (Python 3.11), el guard debe detectar la
+    junction vía st_file_attributes & FILE_ATTRIBUTE_REPARSE_POINT."""
+    from backend.recorder.depth_l2_raw_recorder import _is_real_dir
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        day = os.path.join(tmpdir, "2026-01-01")
+        os.makedirs(day)
+        # Piso 3.11: no existe os.path.isjunction
+        monkeypatch.delattr(os.path, "isjunction", raising=False)
+        _patch_stat_reparse(monkeypatch, day)
+
+        assert _is_real_dir(day) is False, (
+            "una junction (reparse point) debe rechazarse aun sin os.path.isjunction"
+        )
+
+
+@pytest.mark.skipif(
+    not hasattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT"),
+    reason="las junctions (reparse points) son de Windows",
+)
+def test_is_real_dir_accepts_plain_dir_without_os_path_isjunction(monkeypatch) -> None:
+    """F3: un directorio real común sigue pasando el guard en el path 3.11."""
+    from backend.recorder.depth_l2_raw_recorder import _is_real_dir
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        day = os.path.join(tmpdir, "2026-01-01")
+        os.makedirs(day)
+        monkeypatch.delattr(os.path, "isjunction", raising=False)
+
+        assert _is_real_dir(day) is True
+
+
+@pytest.mark.skipif(
+    not hasattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT"),
+    reason="las junctions (reparse points) son de Windows",
+)
+def test_is_real_dir_fails_closed_when_stat_undeterminable(monkeypatch) -> None:
+    """F3: si el atributo no puede determinarse, el guard falla CERRADO
+    (tratar como inseguro → jamás borrar)."""
+    from backend.recorder.depth_l2_raw_recorder import _is_real_dir
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        day = os.path.join(tmpdir, "2026-01-01")
+        os.makedirs(day)
+        monkeypatch.delattr(os.path, "isjunction", raising=False)
+        real_stat = os.stat
+
+        def fail_stat(path, *args, follow_symlinks=True, **kwargs):
+            if not follow_symlinks and os.path.abspath(str(path)) == os.path.abspath(day):
+                raise OSError("stat indeterminable")
+            return real_stat(path, *args, follow_symlinks=follow_symlinks, **kwargs)
+
+        monkeypatch.setattr(os, "stat", fail_stat)
+
+        assert _is_real_dir(day) is False
+
+
+@pytest.mark.skipif(
+    not hasattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT"),
+    reason="las junctions (reparse points) son de Windows",
+)
+def test_size_cap_refuses_junction_day_dir_on_py311_floor(monkeypatch) -> None:
+    """F3 end-to-end: en el piso 3.11 (sin isjunction) el size-cap no debe
+    descender ni borrar el contenido detrás de una junction day-dir."""
+    with tempfile.TemporaryDirectory() as tmpdir:
+        rec = DepthL2RawRecorder(data_dir=tmpdir, symbol="btcusdt")
+        one_mb = 1024 * 1024
+        os.makedirs(rec._checkpoint_dir, exist_ok=True)
+        for d in ["2026-01-01", "2026-01-02", "2026-01-03"]:
+            day_dir = os.path.join(rec._diff_dir, d)
+            os.makedirs(day_dir, exist_ok=True)
+            _write_bytes(
+                os.path.join(day_dir, f"0000000000001-0000000000002.{d[-2:]}.parquet"),
+                one_mb,
+            )
+        junction = os.path.join(rec._diff_dir, "2026-01-01")
+        monkeypatch.delattr(os.path, "isjunction", raising=False)
+        _patch_stat_reparse(monkeypatch, junction)
+
+        result = rec.enforce_size_cap_gb(max_gb=1 / 1024, min_keep_days=1)
+
+        assert "2026-01-01" not in result["deleted_days"]
+        assert os.path.exists(
+            os.path.join(junction, "0000000000001-0000000000002.01.parquet")
+        ), "el contenido detrás de la junction no debe tocarse"

@@ -39,6 +39,7 @@ import logging
 import math
 import os
 import re
+import stat
 import tempfile
 import threading
 import time
@@ -105,15 +106,28 @@ def _is_real_dir(path: str) -> bool:
 
     W11: los paths DESTRUCTIVOS (size-cap / delete_before) no deben descender
     en un day-dir symlinkeado — el os.remove borraría el contenido del TARGET.
+
+    F3 (JD r2): `os.path.isjunction` existe recién en 3.12 y el piso declarado
+    del proyecto es 3.11, donde `os.path.islink()` da False para una junction
+    (que es exactamente lo que un operador SIN elevación puede crear: `mklink
+    /J` no pide admin). En Windows <3.12 se detecta el reparse point vía
+    `st_file_attributes`. Fail-closed: si no puede determinarse, se trata la
+    entrada como insegura (jamás borrar).
     """
     if not os.path.isdir(path) or os.path.islink(path):
         return False
     isjunction = getattr(os.path, "isjunction", None)  # Python 3.12+
     if isjunction is not None:
         try:
-            if isjunction(path):
-                return False
+            return not isjunction(path)
         except OSError:
+            return False  # fail-closed: indeterminable → no borrar
+    if hasattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT"):  # Windows en 3.11
+        try:
+            attrs = os.stat(path, follow_symlinks=False).st_file_attributes
+        except (OSError, AttributeError):
+            return False  # fail-closed: indeterminable → no borrar
+        if attrs & stat.FILE_ATTRIBUTE_REPARSE_POINT:
             return False
     return True
 
