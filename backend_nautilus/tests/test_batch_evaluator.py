@@ -646,12 +646,22 @@ def test_feed_snapshot_dict_value_isolated_across_contexts():
 # ── FIX 4: daily reset fires in cache evaluation ─────────────────────────────
 
 def test_daily_reset_fires_across_day_boundary_in_cache_eval():
-    """FIX 4 — _daily_count must reset when snapshots cross a UTC midnight boundary.
+    """FIX 4 (original) / Round-2 JD FIX 2 — _daily_count must reset across a
+    UTC midnight boundary, WITHOUT resetting one bar too early.
 
-    Before FIX 4, _maybe_daily_reset was never called from _feed_snapshot, so a
-    strategy with max_daily_trades=1 would be permanently suppressed after day 1's
-    first signal in a multi-day cache run.  After the fix, the counter resets and
-    the strategy can fire again on day 2.
+    Before the original FIX 4, _maybe_daily_reset was never called from
+    _feed_snapshot at all, so a strategy with max_daily_trades=1 would be
+    permanently suppressed after day 1's first signal in a multi-day cache
+    run. That fix made the counter reset eventually — but by calling
+    _maybe_daily_reset(ts_ms) with the SNAPSHOT'S OWN ts_ms, it reset the
+    counter on the very snapshot whose ts_event_ms IS the new day's midnight
+    (the 5m bar closing [23:55, 00:00)) — one bar too early relative to the
+    fresh replay, where the reset (on_trade_tick) only takes effect starting
+    with the NEXT bar's _evaluate() (see the FIX 2 comment in
+    nautilus_cache_evaluator.py::_feed_snapshot). This test now asserts the
+    CORRECTED sequencing: the exact midnight-boundary snapshot must NOT reset
+    yet; the reset must land on the FOLLOWING snapshot — while still
+    confirming the original bug (permanent suppression) stays fixed.
     """
     from backend_nautilus.backtest.nautilus_cache_evaluator import (
         _build_strategy_context,
@@ -663,19 +673,33 @@ def test_daily_reset_fires_across_day_boundary_in_cache_eval():
 
     # Simulate day 1: set _last_day to day 0 (epoch day).
     DAY_MS = 86_400_000
-    day0_ts = DAY_MS * 1  # 1970-01-02 00:00:00 UTC
-    day1_ts = DAY_MS * 2  # 1970-01-03 00:00:00 UTC
+    day1_ts = DAY_MS * 2  # 1970-01-03 00:00:00 UTC — the midnight-close bar's ts
 
     # Manually prime _last_day and inject a daily count as if day 1 fired.
     strategy._last_day = 1  # epoch day 1
     strategy._daily_count["some_strategy"] = 5
 
-    # Feed a snapshot from day 2 — should trigger reset.
+    # Feed the EXACT midnight-boundary snapshot — this bar must still
+    # evaluate under day 1's counter (Round-2 JD FIX 2: no early reset).
     values = {"ohlcv_close": 80000.0}
     _feed_snapshot(ctx, values, day1_ts)
 
+    assert strategy._daily_count == {"some_strategy": 5}, (
+        "the exact midnight-close bar must NOT reset yet — resetting here is "
+        f"one bar too early, got: {strategy._daily_count}"
+    )
+    assert strategy._last_day == 1, (
+        f"_last_day must not flip on the midnight-close bar itself, got: {strategy._last_day}"
+    )
+
+    # Feed the NEXT snapshot (first 5m bar fully inside day 2) — reset must
+    # have landed by now, confirming the original bug (permanent
+    # suppression across day boundaries) stays fixed.
+    _feed_snapshot(ctx, values, day1_ts + 5 * 60 * 1_000)
+
     assert strategy._daily_count == {}, (
-        f"_daily_count should be cleared on day boundary, got: {strategy._daily_count}"
+        f"_daily_count should be cleared by the bar following the midnight "
+        f"boundary, got: {strategy._daily_count}"
     )
     assert strategy._last_day == 2, (
         f"_last_day should update to 2 after reset, got: {strategy._last_day}"
