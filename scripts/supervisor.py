@@ -214,6 +214,21 @@ L2_RECORDER_RESTART_CONSECUTIVE_FAILS = RECORDER_RESTART_CONSECUTIVE_FAILS
 # (reset at supervisor boot) and consumed when a forced recycle fires.
 FORCED_RECYCLE_ABORT_THRESHOLD = 3
 
+# ── Recorder stop budgets (F3b/F3c) ─────────────────────────────────────────
+# The recorder /stop endpoints drain in-flight flush tasks and run a FINAL
+# synchronous parquet flush — on a bloated backend that routinely exceeds the
+# old 10s client cap. The stop POST now gets min(this ceiling, max_wait_s):
+# proportional to the caller's budget, but never unbounded. If the POST still
+# times out client-side, the /status poll (bounded by max_wait_s) is the
+# authoritative confirmation — the server-side stop usually completes moments
+# later. Worst case per recorder = POST timeout + max_wait_s poll, both capped.
+RECORDER_STOP_POST_TIMEOUT_CEILING_S = 30.0
+# After a timeout-flavoured confirm_stop abort, how long the aborted-restart
+# path waits for the recorders to SETTLE (running again, or stopped with the
+# writer_lock released) before re-ensuring them — re-POSTing /start while the
+# server-side stop() still holds the writer_lock is a guaranteed HTTP 500.
+RECORDER_STOP_SETTLE_WAIT_S = 20.0
+
 # ── No-response backoff ──────────────────────────────────────────────────────
 # When the backend stops responding entirely (health check returns None), the
 # supervisor applies exponential backoff before declaring it dead.
@@ -417,14 +432,48 @@ def _get(path: str, timeout: float = HEALTH_TIMEOUT_S) -> dict | None:
     return None
 
 
+# ── POST outcome sentinels (F3a) ─────────────────────────────────────────────
+# NUNCA colapsar los tres modos de fallo sin status HTTP: cada uno exige una
+# reacción distinta del supervisor. El bug de campo: un ReadTimeout del stop
+# del L2RawRecorder (backend VIVO pero lento flusheando) se logueaba como
+# "backend no disponible" y abortaba el RSS-recycle, dejando el heap crecer.
+POST_UNREACHABLE = 0        # fallo de conexión — el backend NO recibió el request
+POST_SKIPPED_UNTRUSTED = -1  # trust gate rechazó — NO se envió ningún request
+POST_TIMEOUT = -2           # request enviado; el backend no respondió a tiempo (vivo, lento)
+
+
+def _fmt_post_code(code: int) -> str:
+    """Representación honesta de un resultado de _post/_trusted_post para logs."""
+    if code == POST_SKIPPED_UNTRUSTED:
+        return "skipped-untrusted (no se envió request)"
+    if code == POST_TIMEOUT:
+        return "client-timeout (backend vivo pero lento)"
+    if code == POST_UNREACHABLE:
+        return "unreachable (fallo de conexión)"
+    return f"HTTP {code}"
+
+
 def _post(path: str, timeout: float = 15.0) -> tuple[int, dict | None]:
-    """POST al backend. Retorna (status_code, json_body) o (0, None) si falla."""
+    """POST al backend. Retorna (status_code, json_body).
+
+    Fallos sin status HTTP se distinguen con sentinels (F3a):
+    - POST_TIMEOUT: el backend recibió el request pero no respondió dentro del
+      timeout (ReadTimeout) — está vivo, solo lento. El caller puede confirmar
+      el efecto por otra vía (ej. polling de /status).
+    - POST_UNREACHABLE: la conexión nunca se estableció (ConnectTimeout,
+      ConnectionError, etc.) — el backend genuinamente no está disponible.
+    """
     try:
         r = requests.post(f"{BASE_URL}{path}", timeout=timeout)
         body = r.json() if r.content else {}
         return r.status_code, body
+    except requests.exceptions.ConnectTimeout:
+        # Subclase de Timeout, pero significa "nunca conectó" — chequear primero.
+        return POST_UNREACHABLE, None
+    except requests.exceptions.Timeout:
+        return POST_TIMEOUT, None
     except Exception:
-        return 0, None
+        return POST_UNREACHABLE, None
 
 
 def _trusted_get(
@@ -456,12 +505,17 @@ def _trusted_post(
     *,
     expected_pid: int | None = None,
 ) -> tuple[int, dict | None]:
-    """POST only when port 8000 is currently owned by a trusted backend PID."""
+    """POST only when port 8000 is currently owned by a trusted backend PID.
+
+    F3a: a trust-gate refusal returns POST_SKIPPED_UNTRUSTED (no HTTP request
+    was made) — never the same code as a connection failure, so callers can
+    log each truthfully.
+    """
     trust = _get_backend_trust()
     if trust.status != "trusted" or trust.pid is None:
         if trust.status == "free":
             logger.debug("Skipping POST %s because port 8000 is free", path)
-        return 0, None
+        return POST_SKIPPED_UNTRUSTED, None
     if expected_pid is not None and trust.pid != expected_pid:
         logger.debug(
             "Skipping POST %s because trusted port-8000 PID %d != expected PID %d",
@@ -469,7 +523,7 @@ def _trusted_post(
             trust.pid,
             expected_pid,
         )
-        return 0, None
+        return POST_SKIPPED_UNTRUSTED, None
     return _post(path, timeout=timeout)
 
 
@@ -1263,8 +1317,8 @@ def _ensure_recorder(state: dict) -> bool:
             return True
         else:
             logger.warning(
-                "HFRecorder: fallo al iniciar (HTTP %d, intento %d/%d)",
-                code, attempt, RECORDER_RETRY_COUNT,
+                "HFRecorder: fallo al iniciar (%s, intento %d/%d)",
+                _fmt_post_code(code), attempt, RECORDER_RETRY_COUNT,
             )
             if attempt < RECORDER_RETRY_COUNT:
                 time.sleep(RECORDER_RETRY_WAIT_S)
@@ -1319,8 +1373,8 @@ def _ensure_l2_raw_recorder(state: dict) -> bool:
             return True
         else:
             logger.warning(
-                "L2RawRecorder: fallo al iniciar (HTTP %d, intento %d/%d)",
-                code, attempt, RECORDER_RETRY_COUNT,
+                "L2RawRecorder: fallo al iniciar (%s, intento %d/%d)",
+                _fmt_post_code(code), attempt, RECORDER_RETRY_COUNT,
             )
             if attempt < RECORDER_RETRY_COUNT:
                 time.sleep(RECORDER_RETRY_WAIT_S)
@@ -1375,7 +1429,9 @@ def _best_effort_flush_recorders(state: dict, max_wait_s: float = 6.0) -> None:
     ):
         try:
             code, _ = _trusted_post(path, timeout=8)
-            logger.warning("forced recycle: flush best-effort de %s (HTTP %s)", label, code)
+            logger.warning(
+                "forced recycle: flush best-effort de %s (%s)", label, _fmt_post_code(code)
+            )
         except Exception as e:  # noqa: BLE001 — best effort, must not block the recycle
             logger.warning("forced recycle: flush best-effort de %s falló: %s", label, e)
 
@@ -1455,8 +1511,25 @@ def _restart_backend(state: dict, initial_startup: bool = False, reason: str | N
                 # retries here. Both _ensure_* are idempotent.
                 backend_pid = state.get("backend_pid")
                 if backend_pid and _pid_alive(backend_pid):
-                    _ensure_recorder(state)
-                    _ensure_l2_raw_recorder(state)
+                    if state.get("confirm_stop_last_abort") == "timeout":
+                        # F3c: the abort came from a TIMED-OUT stop POST — the
+                        # server-side stop() may still be running and holding
+                        # the writer_lock. Re-POSTing /start now races it and
+                        # fails with HTTP 500. Wait (bounded) until /status
+                        # settles before deciding to restart the recorders.
+                        if _wait_recorders_stop_settled():
+                            _ensure_recorder(state)
+                            _ensure_l2_raw_recorder(state)
+                        else:
+                            logger.warning(
+                                "confirm_stop abort por timeout: los recorders no "
+                                "asentaron su stop en %.0fs — NO se re-arrancan ahora "
+                                "(el watchdog del loop los re-asegura en el próximo ciclo)",
+                                RECORDER_STOP_SETTLE_WAIT_S,
+                            )
+                    else:
+                        _ensure_recorder(state)
+                        _ensure_l2_raw_recorder(state)
                 return False
             # Fix B: the graceful path is deadlocked — a backend too degraded to
             # flush its recorders can never restart gracefully, so it would only
@@ -1720,12 +1793,17 @@ def confirm_stop(state: dict, max_wait_s: float = 15.0) -> bool:
                 "proyecto (%s). Omitiendo flush.",
                 occupant, ROOT_DIR,
             )
+        state["confirm_stop_last_abort"] = "untrusted"
         return False
 
     if not _confirm_stop_hf_recorder(state, max_wait_s):
         return False
 
-    return _confirm_stop_l2_raw_recorder(state, max_wait_s)
+    if not _confirm_stop_l2_raw_recorder(state, max_wait_s):
+        return False
+
+    state["confirm_stop_last_abort"] = None
+    return True
 
 
 def _confirm_stop_hf_recorder(state: dict, max_wait_s: float) -> bool:
@@ -1739,21 +1817,44 @@ def _confirm_stop_hf_recorder(state: dict, max_wait_s: float) -> bool:
     def _is_safe_stopped_status(data: dict | None) -> bool:
         return _is_safe_recorder_stopped_status(data)
 
-    # Attempt stop
-    code, body = _trusted_post("/recorder/depth-hf/stop", timeout=min(10, max_wait_s))
+    # Attempt stop. F3b: the stop endpoint drains flush tasks + runs a final
+    # synchronous flush — budget the POST proportionally to max_wait_s (hard
+    # ceiling RECORDER_STOP_POST_TIMEOUT_CEILING_S) instead of an arbitrary 10s.
+    stop_post_timeout = min(RECORDER_STOP_POST_TIMEOUT_CEILING_S, max_wait_s)
+    stop_timed_out = False
+    code, body = _trusted_post("/recorder/depth-hf/stop", timeout=stop_post_timeout)
     if code == 200:
         if (body or {}).get("status") != "stopped":
             logger.warning(
                 "confirm_stop: stop devolvió éxito HTTP pero status inseguro=%s",
                 (body or {}).get("status"),
             )
+            state["confirm_stop_last_abort"] = "unsafe"
             return False
         snaps = (body or {}).get("session_snapshots", 0)
         logger.info("confirm_stop: recorder flush exitoso (%d snapshots)", snaps)
     elif code in (404, 409):
         logger.debug("confirm_stop: recorder no estaba activo")
-    elif code == 0:
+    elif code == POST_TIMEOUT:
+        # F3b: el backend está VIVO (respondió /status hace segundos) pero el
+        # stop tardó más que el timeout del cliente. El stop server-side puede
+        # completar igual — el poll de /status de abajo es la confirmación
+        # autoritativa. NO loguear "backend no disponible": es falso.
+        stop_timed_out = True
+        logger.warning(
+            "confirm_stop: stop del recorder excedió el timeout del cliente (%.0fs) — "
+            "backend vivo pero lento; confirmando por /status",
+            stop_post_timeout,
+        )
+    elif code == POST_SKIPPED_UNTRUSTED:
+        logger.warning(
+            "confirm_stop: trust gate rechazó el stop del recorder (no se envió request)"
+        )
+        state["confirm_stop_last_abort"] = "untrusted"
+        return False
+    elif code == POST_UNREACHABLE:
         logger.warning("confirm_stop: backend no disponible para flush")
+        state["confirm_stop_last_abort"] = "unreachable"
         return False
     else:
         logger.warning(
@@ -1761,6 +1862,7 @@ def _confirm_stop_hf_recorder(state: dict, max_wait_s: float) -> bool:
             code,
             (body or {}).get("status"),
         )
+        state["confirm_stop_last_abort"] = "unsafe"
         return False
 
     # Poll until recorder confirms stopped or deadline expires
@@ -1769,6 +1871,7 @@ def _confirm_stop_hf_recorder(state: dict, max_wait_s: float) -> bool:
     while time.time() < deadline:
         if backend_pid and not _pid_alive(backend_pid):
             logger.debug("confirm_stop: backend murió durante la espera")
+            state["confirm_stop_last_abort"] = "unreachable"
             return False
         data = _trusted_get("/recorder/depth-hf/status", timeout=3)
         if _is_safe_stopped_status(data):
@@ -1783,6 +1886,7 @@ def _confirm_stop_hf_recorder(state: dict, max_wait_s: float) -> bool:
                 data.get("dirty_buffer"),
                 data.get("pending_buffer_count"),
             )
+            state["confirm_stop_last_abort"] = "unsafe"
             return False
         if data is None:
             logger.debug("confirm_stop: esperando status del recorder...")
@@ -1791,6 +1895,7 @@ def _confirm_stop_hf_recorder(state: dict, max_wait_s: float) -> bool:
         "confirm_stop: recorder no confirmó parada en %ds — continuando",
         int(max_wait_s),
     )
+    state["confirm_stop_last_abort"] = "timeout" if stop_timed_out else "unconfirmed"
     return False
 
 
@@ -1805,13 +1910,22 @@ def _confirm_stop_l2_raw_recorder(state: dict, max_wait_s: float) -> bool:
     real post-stop state via GET /status (dirty_buffer/pending counts), so
     an unsafe stop still surfaces as a failed confirm_stop.
     """
-    code, body = _trusted_post("/recorder/depth-l2-raw/stop", timeout=min(10, max_wait_s))
+    # F3b: this stop cancels the timer, drains in-flight flush tasks and runs a
+    # final SYNCHRONOUS parquet flush — on a bloated backend that exceeds the
+    # old 10s cap routinely (field evidence: ~16/20 RSS-recycle aborts). Budget
+    # the POST proportionally to max_wait_s (hard-capped) and, if it still
+    # times out client-side, trust the /status poll below instead: the
+    # server-side stop usually completes moments after the client gives up.
+    stop_post_timeout = min(RECORDER_STOP_POST_TIMEOUT_CEILING_S, max_wait_s)
+    stop_timed_out = False
+    code, body = _trusted_post("/recorder/depth-l2-raw/stop", timeout=stop_post_timeout)
     if code == 200:
         if (body or {}).get("status") != "stopped":
             logger.warning(
                 "confirm_stop: L2RawRecorder stop devolvió éxito HTTP pero status inseguro=%s",
                 (body or {}).get("status"),
             )
+            state["confirm_stop_last_abort"] = "unsafe"
             return False
         diffs = (body or {}).get("session_diffs", 0)
         ckpts = (body or {}).get("session_checkpoints", 0)
@@ -1820,8 +1934,22 @@ def _confirm_stop_l2_raw_recorder(state: dict, max_wait_s: float) -> bool:
         )
     elif code in (404, 409, 503):
         logger.debug("confirm_stop: L2RawRecorder no estaba activo/inicializado")
-    elif code == 0:
+    elif code == POST_TIMEOUT:
+        stop_timed_out = True
+        logger.warning(
+            "confirm_stop: stop del L2RawRecorder excedió el timeout del cliente (%.0fs) — "
+            "backend vivo pero lento; confirmando por /status",
+            stop_post_timeout,
+        )
+    elif code == POST_SKIPPED_UNTRUSTED:
+        logger.warning(
+            "confirm_stop: trust gate rechazó el stop del L2RawRecorder (no se envió request)"
+        )
+        state["confirm_stop_last_abort"] = "untrusted"
+        return False
+    elif code == POST_UNREACHABLE:
         logger.warning("confirm_stop: backend no disponible para flush del L2RawRecorder")
+        state["confirm_stop_last_abort"] = "unreachable"
         return False
     else:
         logger.warning(
@@ -1829,6 +1957,7 @@ def _confirm_stop_l2_raw_recorder(state: dict, max_wait_s: float) -> bool:
             code,
             (body or {}).get("status"),
         )
+        state["confirm_stop_last_abort"] = "unsafe"
         return False
 
     deadline = time.time() + max_wait_s
@@ -1836,6 +1965,7 @@ def _confirm_stop_l2_raw_recorder(state: dict, max_wait_s: float) -> bool:
     while time.time() < deadline:
         if backend_pid and not _pid_alive(backend_pid):
             logger.debug("confirm_stop: backend murió durante la espera del L2RawRecorder")
+            state["confirm_stop_last_abort"] = "unreachable"
             return False
         data = _trusted_get("/recorder/depth-l2-raw/status", timeout=3)
         if _is_safe_l2_recorder_stopped_status(data):
@@ -1852,6 +1982,7 @@ def _confirm_stop_l2_raw_recorder(state: dict, max_wait_s: float) -> bool:
                 data.get("pending_diff_count"),
                 data.get("pending_checkpoint_count"),
             )
+            state["confirm_stop_last_abort"] = "unsafe"
             return False
         if data is None:
             logger.debug("confirm_stop: esperando status del L2RawRecorder...")
@@ -1860,6 +1991,40 @@ def _confirm_stop_l2_raw_recorder(state: dict, max_wait_s: float) -> bool:
         "confirm_stop: L2RawRecorder no confirmó parada en %ds — continuando",
         int(max_wait_s),
     )
+    state["confirm_stop_last_abort"] = "timeout" if stop_timed_out else "unconfirmed"
+    return False
+
+
+def _recorder_stop_settled(data: dict | None) -> bool:
+    """True when a recorder's /status shows no server-side stop() in flight.
+
+    Settled = still running (the stop never took effect — restarting is a
+    no-op) OR stopped with the writer_lock released (the stop completed).
+    NOT settled = no answer, or stopped-shaped status with the writer_lock
+    still held (final flush in progress — a /start now would 500).
+    """
+    if data is None:
+        return False
+    if data.get("running"):
+        return True
+    return not bool(data.get("writer_lock"))
+
+
+def _wait_recorders_stop_settled(max_wait_s: float = RECORDER_STOP_SETTLE_WAIT_S) -> bool:
+    """F3c: poll both recorders' /status until any in-flight stop() settles.
+
+    Used by the aborted-restart path when the abort was caused by a client-side
+    TIMEOUT of a stop POST: the server-side stop may still be running and
+    holding the writer_lock, so re-POSTing /start immediately races it and
+    fails with HTTP 500. Bounded by max_wait_s; returns False on deadline.
+    """
+    deadline = time.time() + max_wait_s
+    while time.time() < deadline:
+        hf = _trusted_get("/recorder/depth-hf/status", timeout=3)
+        l2 = _trusted_get("/recorder/depth-l2-raw/status", timeout=3)
+        if _recorder_stop_settled(hf) and _recorder_stop_settled(l2):
+            return True
+        time.sleep(1.5)
     return False
 
 
@@ -3007,7 +3172,11 @@ def cmd_stop(force: bool = False) -> None:
         elif code in (404, 409):
             print("  HFRecorder no estaba activo.")
             should_confirm_stop = False
-        elif code == 0:
+        elif code == POST_TIMEOUT:
+            print("  HFRecorder stop excedió el timeout del cliente — confirmando por /status...")
+        elif code == POST_SKIPPED_UNTRUSTED:
+            print("  Trust gate rechazó el stop del HFRecorder (no se envió request).")
+        elif code == POST_UNREACHABLE:
             print("  Backend no disponible — no se pudo flushear el recorder.")
         else:
             print(f"  HFRecorder stop: HTTP {code}")
@@ -3036,7 +3205,11 @@ def cmd_stop(force: bool = False) -> None:
         elif l2_code in (404, 409, 503):
             print("  L2RawRecorder no estaba activo/inicializado.")
             should_confirm_l2_stop = False
-        elif l2_code == 0:
+        elif l2_code == POST_TIMEOUT:
+            print("  L2RawRecorder stop excedió el timeout del cliente — confirmando por /status...")
+        elif l2_code == POST_SKIPPED_UNTRUSTED:
+            print("  Trust gate rechazó el stop del L2RawRecorder (no se envió request).")
+        elif l2_code == POST_UNREACHABLE:
             print("  Backend no disponible — no se pudo flushear el L2RawRecorder.")
         else:
             print(f"  L2RawRecorder stop: HTTP {l2_code}")
