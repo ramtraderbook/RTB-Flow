@@ -43,6 +43,7 @@ evaluation logic (TriggerEvaluator, ContextEvaluator, exit conditions).
 """
 from __future__ import annotations
 
+import itertools
 import logging
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -52,6 +53,27 @@ if TYPE_CHECKING:
     from backend_nautilus.backtest.cache import CacheContext
 
 _log = logging.getLogger(__name__)
+
+# JD-R3 FIX 3: monotonically-increasing per-process counter used to mint a
+# UNIQUE TraderId for every ``_build_parity_engine`` call (see its
+# ``trader_id`` parameter). Both parity fresh-lane call sites
+# (``spot_check_day_against_fresh`` and ``_run_fresh_replay_via_engine``)
+# previously passed a FIXED, literal ``TraderId`` string
+# ("RTB-SPOTCHECK-001" / "RTB-PARITY-ENGINE-001") on every call. Calling
+# ``compare_entry_times`` (or the spot-check) a second time in the SAME
+# process constructs a brand-new ``BacktestEngine`` with that same identity
+# while the first engine's Rust-side kernel state may not be fully
+# deregistered by ``dispose()`` — a native crash (no Python traceback) on the
+# second in-process call is consistent with a TraderId collision in
+# NautilusTrader's kernel-level component registry. Suffixing every call
+# with a fresh counter value guarantees each engine instance this module
+# builds gets a distinct identity, closing off that collision vector
+# entirely regardless of whether it is the true root cause.
+_trader_id_counter = itertools.count(1)
+
+
+def _unique_trader_id(prefix: str) -> str:
+    return f"{prefix}-{next(_trader_id_counter):06d}"
 
 
 class SpotCheckError(RuntimeError):
@@ -459,7 +481,7 @@ def spot_check_day_against_fresh(
         date_from=day,
         date_to=day,
         data_dir=data_dir,
-        trader_id="RTB-SPOTCHECK-001",
+        trader_id=_unique_trader_id("RTB-SPOTCHECK"),
         initial_capital=500.0,
         leverage=5,
         slippage_pct=0.01,
@@ -772,7 +794,7 @@ def _run_fresh_replay_via_engine(
         date_from=date_from,
         date_to=date_to,
         data_dir=data_dir,
-        trader_id="RTB-PARITY-ENGINE-001",
+        trader_id=_unique_trader_id("RTB-PARITY-ENGINE"),
         initial_capital=initial_capital,
         leverage=leverage,
         slippage_pct=slippage_pct,
