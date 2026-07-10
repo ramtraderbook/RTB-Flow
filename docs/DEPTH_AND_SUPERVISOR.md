@@ -381,7 +381,18 @@ indefinidamente. **FAIL-CLOSED (C2):** los sweeps (`_sweep_stale_depthhf_marker`
 `False` confirmado habilita el unlink; `None` (indeterminado) preserva el marker y loguea un ERROR
 accionable con el remedio manual (`clear-{hf,l2}-marker --force`). Un glitch transitorio de tasklist
 en el boot del supervisor nunca puede borrar el marker de un writer posiblemente vivo.
-**Tests:** `TestOrphanSweep`, `TestSweepStaleL2RawMarker`, `TestWriterMarkerSweepFailClosed`.
+
+**Unlink nunca ciego (C2, JD round 2):** el unlink confirmado-muerto de ambos sweeps pasa por
+`_locked_compare_and_unlink`: re-lee el marker DESPUÉS de la sonda (ventana de hasta 10 s de
+tasklist) **bajo el reclaim lock inter-proceso** (`.writer_lock.reclaim`, el mismo que usan los
+recorders — ver I-7) y solo borra si el contenido sigue **byte-idéntico** a lo sondeado. Si un
+backend huérfano/ya corriendo reclamó el marker stale durante la sonda y escribió el suyo fresco,
+el sweep lo preserva (test: `test_sweep_preserves_marker_reacquired_during_probe`, con un proceso
+real reclamando dentro de la ventana). Lock ocupado o marker ilegible en la primera lectura ⇒
+fail-closed (se preserva). El reclaim legítimo de un marker confirmado muerto sigue intacto
+(`test_sweep_still_reclaims_confirmed_dead_marker`) — es lo que permite recuperarse de hard kills.
+**Tests:** `TestOrphanSweep`, `TestSweepStaleL2RawMarker`, `TestWriterMarkerSweepFailClosed`,
+`backend/tests/test_supervisor_marker_sweep_race.py`.
 
 ### I-7: DepthHF Single-Writer Safety
 
@@ -405,13 +416,36 @@ y corre **off-loop** con await **acotado** (`asyncio.wait_for(asyncio.to_thread(
 timeout_s + ASYNC_PROBE_GRACE_S)` — W5: si el executor default está saturado por writes de parquet,
 el timeout del wrapper garantiza que `start()` no queda colgado; timeout ⇒ `None`).
 
-**Compare-and-delete al re-adquirir (C3):** `_replace_stale_writer_marker` re-lee el marker
-inmediatamente antes del `os.remove` y solo lo remueve si su contenido es **byte-idéntico** al que
-se sondeó — cierra el TOCTOU donde dos procesos sondean el mismo marker stale y el segundo (sonda
-aún en vuelo) borraría el marker FRESCO que el primero acaba de crear (dos writers ⇒ parquet
-irrecuperable). **Residuo propio (W7):** un marker con el PID propio que ESTA instancia adquirió y
-cuyo `stop()` no pudo liberar se re-adquiere (flag `_writer_marker_owned`) en vez de quedar en
-stalemate de por vida; un marker con el PID propio de OTRA instancia del mismo proceso se rechaza.
+**Reclaim serializado con lock inter-proceso (C1, JD round 2 — supersede el compare-and-delete
+"a secas" de C3):** la sección crítica ENTERA del reclaim de un marker stale (re-read → compare →
+remove → create O_EXCL, `_replace_stale_writer_marker`) corre bajo un **lock exclusivo del SO**
+sobre el archivo compañero `.writer_lock.reclaim` (`backend/utils/reclaim_lock.py` —
+`msvcrt.locking(LK_NBLCK)` en Windows, `flock(LOCK_EX|LOCK_NB)` en POSIX; el supervisor usa su
+copia `_reclaim_lock`, misma razón standalone que `_pid_liveness`). El compare-and-delete solo
+ANGOSTABA el TOCTOU: dos procesos podían re-leer el mismo marker stale (ambos matchean) y el
+perdedor ejecutar su remove ya decidido sobre el marker FRESCO del ganador. Con el lock, el
+perdedor entra a la sección después del create del ganador, su re-read ya no matchea y aborta.
+Adquisición no bloqueante: lock ocupado ⇒ fail-closed (no se reclama, `start()` se rechaza). El
+lock file NUNCA se borra (evita la carrera unlink-vs-open); un lock file residual es inocuo — el
+SO libera el lock al morir el holder (test:
+`test_reclaim_lock_released_by_dead_holder_does_not_block_next_reclaim`).
+
+**Garantía delivered (test-backed):** ningún interleaving de reclaims — entre recorders,
+supervisor y procesos separados — puede producir dos writers sobre el mismo árbol; el test
+cross-process `test_cross_process_interleaved_reclaim_yields_single_writer` fuerza la
+interleaving exacta con dos procesos reales y verifica exactamente UN ganador. **Residuo
+conocido que queda fuera:** PID-reuse en la sonda (un PID reciclado lee "vivo") — mitigado por
+runbook + `--force`, no por el lock.
+
+**Residuo propio (W7 + nonce W1):** un marker con el PID propio que ESTA instancia adquirió y
+cuyo `stop()` no pudo liberar se re-adquiere en vez de quedar en stalemate de por vida — pero
+solo si **también** matchea el **nonce por instancia** (`uuid4` escrito en el marker JSON): el
+par (PID, flag `_writer_marker_owned`) solo no alcanza, porque un flag stale (release con
+early-return) permitiría robarle el marker a una instancia hermana del mismo proceso. Todos los
+paths de release que determinan que el marker ya no es verificablemente nuestro limpian el flag.
+**Backward-compat:** un marker escrito por el código anterior (sin campo `nonce`) NUNCA califica
+como residuo propio ⇒ fail-closed (start rechazado; remedio: `clear-{hf,l2}-marker` tras
+verificación manual).
 
 **Observabilidad del rechazo (W3):** cada `start()` rechazado deja el motivo en
 `get_status()["last_start_error"]` (reason + marker_path + holder_pid + started_at + remedio) y
@@ -438,12 +472,16 @@ desde W2 esa copia usa el MISMO match exacto por campo CSV y la MISMA semántica
    un marker corrupto): verificá a mano que NINGÚN proceso esté grabando sobre el árbol.
 4. Solo tras confirmar que no hay writer vivo:
    `python scripts/supervisor.py clear-{hf,l2}-marker` (fail-closed) o, si la liveness sigue
-   indeterminada, `... --force` (override manual DELIBERADO: borra sin verificar — avisando fuerte).
+   indeterminada, `... --force` (override manual DELIBERADO: borra igual, pero desde W2/JD-r2
+   sondea el PID holder ANTES y anuncia fuerte el veredicto — en particular si el holder está
+   **VIVO ahora mismo**, para atrapar el force-clear del árbol equivocado).
 **Tests:** `backend/tests/test_process_liveness.py` (helper, incl. contrato real de tasklist
-Windows-only), `backend/tests/test_supervisor_pid_liveness.py` (paridad W2) y
+Windows-only), `backend/tests/test_supervisor_pid_liveness.py` (paridad W2 + causas a WARNING),
 `backend/tests/test_recorder_writer_marker_liveness.py` (fail-closed + preservación del marker +
-alive-rechaza + dead-readquiere + TOCTOU + residuo propio + last_start_error + no bloqueo del
-loop, parametrizado sobre ambos recorders).
+alive-rechaza + dead-readquiere + TOCTOU + residuo propio/nonce + last_start_error + no bloqueo
+del loop, parametrizado sobre ambos recorders),
+`backend/tests/test_writer_marker_reclaim_cross_process.py` (exclusión mutua real entre procesos)
+y `backend/tests/test_supervisor_marker_sweep_race.py` (sweeps + --force).
 
 ### I-8: DepthHF Sidecar Visibility
 
