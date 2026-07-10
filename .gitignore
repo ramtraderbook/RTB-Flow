@@ -74,6 +74,9 @@ token-usage-output.txt
 # Pytest cache
 .pytest_cache/
 
+# Output de profiling/diagnostico local (scripts/profile_*.py, healthcheck)
+/tmp/
+
 # Throwaway debug/audit scripts (root-level scratch)
 /analyze_ra01.py
 /check_roles.py
