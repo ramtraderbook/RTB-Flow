@@ -50,21 +50,21 @@ describe('ConfigForm — presets', () => {
     render(<Harness />)
     // Anchor on the preset's unique tagline: the word "Cribado" now also appears in
     // the LADDER_INTRO onboarding (FIX-12), so target the preset button directly.
-    fireEvent.click(screen.getByText('Fast filter — does it even fire?').closest('button')!)
+    fireEvent.click(screen.getByText('Filtro rápido — ¿siquiera dispara?').closest('button')!)
 
     // Trust preview reflects the SCREENING prediction (unique headline).
-    expect(screen.getByText('Signals only — PnL is NOT real')).toBeInTheDocument()
+    expect(screen.getByText('Solo señales — el PnL NO es real')).toBeInTheDocument()
     // Execution mode is now compat (its summary is the selected-option helper text).
-    expect(screen.getByText('Baseline fills with a fixed slippage. Never certified.')).toBeInTheDocument()
+    expect(screen.getByText('Fills de baseline con slippage fijo. Nunca se certifica.')).toBeInTheDocument()
     // Cache mode is now the Cribado cache (its summary helper text).
-    expect(screen.getByText('Fast filter. Answers "does it fire?" and nothing else.')).toBeInTheDocument()
+    expect(screen.getByText('Filtro rápido. Responde "¿genera señales?" y nada más.')).toBeInTheDocument()
   })
 })
 
 describe('ConfigForm — field relevance', () => {
   it('renders the L2 execution-mode option as disabled', () => {
     render(<Harness />)
-    const l2 = screen.getByText(/L2 book-aware fills/) as HTMLOptionElement
+    const l2 = screen.getByText(/Fills L2 \(book-aware\)/) as HTMLOptionElement
     expect(l2.tagName).toBe('OPTION')
     expect(l2.disabled).toBe(true)
   })
@@ -74,7 +74,7 @@ describe('ConfigForm — field relevance', () => {
     const slip = screen.getByDisplayValue('0.01') // slippagePct default
     expect(slip).toBeDisabled()
     expect(
-      screen.getByText('Native fills match against real ticks, so this value is ignored.'),
+      screen.getByText('Los fills nativos ejecutan contra ticks reales, así que este valor se ignora.'),
     ).toBeInTheDocument()
   })
 })
@@ -82,11 +82,11 @@ describe('ConfigForm — field relevance', () => {
 describe('ConfigForm — trust preview demotions', () => {
   it('a Max Ticks value surfaces the EXPERIMENTAL prediction', () => {
     render(<Harness />)
-    fireEvent.change(screen.getByPlaceholderText('no limit'), { target: { value: '5000' } })
+    fireEvent.change(screen.getByPlaceholderText('sin límite'), { target: { value: '5000' } })
     // The EXPERIMENTAL result class is now predicted (unique headline).
-    expect(screen.getByText('Something degraded the run')).toBeInTheDocument()
+    expect(screen.getByText('Algo degradó el run')).toBeInTheDocument()
     // ...and the reason names Max Ticks explicitly.
-    expect(screen.getByText(/Max Ticks = 5000 truncates the replay/)).toBeInTheDocument()
+    expect(screen.getByText(/El Máximo de ticks = 5000 trunca el replay/)).toBeInTheDocument()
   })
 })
 
@@ -94,20 +94,20 @@ describe('ConfigForm — RUN gating', () => {
   it('renders an explicit reason when RUN is disabled', () => {
     // No saved strategy selected (mock returns []), so RUN cannot fire.
     render(<Harness initial={{ activeTab: 'saved', strategy: '' }} />)
-    expect(screen.getByText('RUN is disabled because:')).toBeInTheDocument()
-    expect(screen.getByText('Select a saved strategy.')).toBeInTheDocument()
+    expect(screen.getByText('El backtest no puede arrancar porque:')).toBeInTheDocument()
+    expect(screen.getByText('Elegí una estrategia guardada.')).toBeInTheDocument()
   })
 
   // FIX-9: an empty maker fee is coerced to 0 (free TP fills) → block RUN.
   it('blocks RUN with a named reason when the maker fee is empty', () => {
     render(<Harness initial={{ strategy: 'momentum_long', makerFeesPct: '' }} />)
-    expect(screen.getByText('Maker fee is empty.')).toBeInTheDocument()
+    expect(screen.getByText('La comisión maker está vacía.')).toBeInTheDocument()
   })
 
   // FIX-11: a fractional leverage silently truncates via parseInt in buildRunRequest.
   it('blocks RUN when leverage is not a whole number', () => {
     render(<Harness initial={{ strategy: 'momentum_long', leverage: '5.9' }} />)
-    expect(screen.getByText('Leverage must be a whole number.')).toBeInTheDocument()
+    expect(screen.getByText('El apalancamiento debe ser un número entero.')).toBeInTheDocument()
   })
 })
 
@@ -117,7 +117,7 @@ describe('ConfigForm — coverage unknown', () => {
   it('renders the coverage-unknown warning when coverageKnown is false', () => {
     render(<Harness initial={{ strategy: 'momentum_long' }} coverageKnown={false} />)
     expect(
-      screen.getByText(/Data coverage could not be checked/),
+      screen.getByText(/No se pudo verificar la cobertura de datos/),
     ).toBeInTheDocument()
   })
 })

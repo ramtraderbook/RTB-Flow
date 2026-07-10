@@ -309,7 +309,7 @@ export default function TradesDetailTable({ trades = [] }) {
           </div>
 
           {sorted.length === 0 ? (
-            <div style={S.empty}>No trades yet</div>
+            <div style={S.empty}>Todavía no hay trades</div>
           ) : (
             <div style={S.body(totalSize)}>
               {virtualItems.map((vr) => {

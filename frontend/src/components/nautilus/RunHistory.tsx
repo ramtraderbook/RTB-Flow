@@ -32,11 +32,11 @@ const CLASS_TONE: Record<ResultClass, string> = {
 function relativeAge(startedAt?: number): string {
   if (!startedAt) return ''
   const secs = Date.now() / 1000 - startedAt
-  if (secs < 0) return 'now'
-  if (secs < 60) return `${Math.floor(secs)}s ago`
-  if (secs < 3600) return `${Math.floor(secs / 60)}m ago`
-  if (secs < 86400) return `${Math.floor(secs / 3600)}h ago`
-  return `${Math.floor(secs / 86400)}d ago`
+  if (secs < 0) return 'ahora'
+  if (secs < 60) return `hace ${Math.floor(secs)}s`
+  if (secs < 3600) return `hace ${Math.floor(secs / 60)}m`
+  if (secs < 86400) return `hace ${Math.floor(secs / 3600)}h`
+  return `hace ${Math.floor(secs / 86400)}d`
 }
 
 export default function RunHistory({
@@ -63,7 +63,7 @@ export default function RunHistory({
           letterSpacing: '0.06em',
         }}
       >
-        <span>RUN HISTORY</span>
+        <span>HISTORIAL DE RUNS</span>
         <button
           onClick={onRefresh}
           style={{
@@ -78,19 +78,19 @@ export default function RunHistory({
             letterSpacing: '0.05em',
           }}
         >
-          REFRESH
+          ACTUALIZAR
         </button>
       </div>
 
       {disabled && list.length > 0 && (
         <div style={{ color: 'var(--color-text-muted)', fontSize: 10, padding: '2px 4px 6px' }}>
-          Finish or cancel the current run to browse history.
+          Terminá o cancelá el run actual para navegar el historial.
         </div>
       )}
 
       {list.length === 0 ? (
         <div style={{ color: 'var(--color-text-muted)', fontSize: 11, padding: '10px 4px', textAlign: 'center' }}>
-          No runs yet.
+          Todavía no hay runs.
         </div>
       ) : (
         <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
@@ -103,7 +103,7 @@ export default function RunHistory({
                 key={run.run_id}
                 onClick={() => onSelect(run.run_id)}
                 disabled={disabled}
-                title={disabled ? 'Finish or cancel the current run to browse history.' : run.run_id}
+                title={disabled ? 'Terminá o cancelá el run actual para navegar el historial.' : run.run_id}
                 style={{
                   display: 'flex',
                   alignItems: 'center',

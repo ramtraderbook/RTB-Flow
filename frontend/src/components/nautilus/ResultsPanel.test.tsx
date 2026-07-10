@@ -44,13 +44,13 @@ describe('ResultsPanel — SCREENING', () => {
 
     // The promote call-to-action is present.
     expect(
-      screen.getByText(/Re-run with the Validación preset to find out\./),
+      screen.getByText(/Volvé a correr con el preset Validación para averiguarlo\./),
     ).toBeInTheDocument()
     // PnL tiles are marked as not meaningful (degraded suppression).
-    expect(screen.getAllByText('not meaningful').length).toBeGreaterThan(0)
+    expect(screen.getAllByText('no significativo').length).toBeGreaterThan(0)
 
     // The CTA button fires onPromote.
-    fireEvent.click(screen.getByText('Apply Validación preset'))
+    fireEvent.click(screen.getByText('Aplicar preset Validación'))
     expect(onPromote).toHaveBeenCalledTimes(1)
   })
 })
@@ -60,10 +60,10 @@ describe('ResultsPanel — VALIDATED', () => {
     const onPromote = vi.fn()
     render(<ResultsPanel result={makeResult('VALIDATED')} onPromote={onPromote} />)
 
-    expect(screen.queryByText(/Re-run with the Validación preset/)).toBeNull()
-    expect(screen.queryByText('not meaningful')).toBeNull()
+    expect(screen.queryByText(/Volvé a correr con el preset Validación/)).toBeNull()
+    expect(screen.queryByText('no significativo')).toBeNull()
     // The trustworthy headline explains this is promotable.
-    expect(screen.getByText('Trustworthy for promotion')).toBeInTheDocument()
+    expect(screen.getByText('Confiable para promover')).toBeInTheDocument()
   })
 })
 
@@ -74,7 +74,7 @@ describe('ResultsPanel — SCREENING breakdown suppression', () => {
     render(<ResultsPanel result={makeResult('SCREENING')} onPromote={vi.fn()} />)
 
     // Every suppressed breakdown cell carries the n/m marker (title="not meaningful").
-    const markers = screen.getAllByTitle('not meaningful')
+    const markers = screen.getAllByTitle('no significativo')
     // 2 tables × 2 rows × (win% + total + avg) = 12 suppressed cells.
     expect(markers.length).toBe(12)
 
@@ -86,7 +86,7 @@ describe('ResultsPanel — SCREENING breakdown suppression', () => {
 
   it('a VALIDATED breakdown keeps colored, non-suppressed cells', () => {
     render(<ResultsPanel result={makeResult('VALIDATED')} onPromote={vi.fn()} />)
-    expect(screen.queryAllByTitle('not meaningful')).toHaveLength(0)
+    expect(screen.queryAllByTitle('no significativo')).toHaveLength(0)
   })
 })
 
@@ -109,13 +109,13 @@ describe('ResultsPanel — CSV export tagging', () => {
 
   it('prefixes the SCREENING trades CSV filename', () => {
     render(<ResultsPanel result={makeResult('SCREENING')} onPromote={vi.fn()} />)
-    fireEvent.click(screen.getByRole('button', { name: 'CSV Trades' }))
+    fireEvent.click(screen.getByRole('button', { name: 'CSV de trades' }))
     expect(mockAnchor.download).toBe('SCREENING_momentum_long_trades.csv')
   })
 
   it('does not prefix a VALIDATED trades CSV filename', () => {
     render(<ResultsPanel result={makeResult('VALIDATED')} onPromote={vi.fn()} />)
-    fireEvent.click(screen.getByRole('button', { name: 'CSV Trades' }))
+    fireEvent.click(screen.getByRole('button', { name: 'CSV de trades' }))
     expect(mockAnchor.download).toBe('momentum_long_trades.csv')
   })
 })

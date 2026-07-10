@@ -86,86 +86,86 @@ export default function ExecutionQualityPanel({ metrics }: ExecutionQualityPanel
       {showExecQuality && (
         <>
           <Heading
-            title="EXECUTION QUALITY"
+            title="CALIDAD DE EJECUCIÓN"
             help={
               <>
-                How much worse your fills were than the price the signal fired at. In a fresh
-                replay this is the slippage you would actually have paid crossing the spread; a
-                strategy whose edge is thinner than its slippage has no edge at all.
+                Cuánto peores fueron tus fills respecto del precio al que disparó la señal. En un
+                replay fresco esto es el slippage que realmente habrías pagado cruzando el spread; una
+                estrategia cuyo edge es más fino que su slippage no tiene edge en absoluto.
               </>
             }
           />
           {hasSlippage && (
             <>
-              <Row label="Adverse slip — entry" value={bps(eq?.avg_entry_slippage_bps)} tone={slipTone(eq?.avg_entry_slippage_bps)} />
-              <Row label="Adverse slip — exit" value={bps(eq?.avg_exit_slippage_bps)} tone={slipTone(eq?.avg_exit_slippage_bps)} />
-              <Row label="Adverse slip — roundtrip" value={bps(eq?.avg_roundtrip_slippage_bps)} tone={slipTone(eq?.avg_roundtrip_slippage_bps)} />
-              <Row label="Worst entry / exit" value={`${bps(eq?.worst_entry_slippage_bps)} / ${bps(eq?.worst_exit_slippage_bps)}`} tone={slipTone(Math.max(eq?.worst_entry_slippage_bps ?? 0, eq?.worst_exit_slippage_bps ?? 0))} />
+              <Row label="Slip adverso — entrada" value={bps(eq?.avg_entry_slippage_bps)} tone={slipTone(eq?.avg_entry_slippage_bps)} />
+              <Row label="Slip adverso — salida" value={bps(eq?.avg_exit_slippage_bps)} tone={slipTone(eq?.avg_exit_slippage_bps)} />
+              <Row label="Slip adverso — ida y vuelta" value={bps(eq?.avg_roundtrip_slippage_bps)} tone={slipTone(eq?.avg_roundtrip_slippage_bps)} />
+              <Row label="Peor entrada / salida" value={`${bps(eq?.worst_entry_slippage_bps)} / ${bps(eq?.worst_exit_slippage_bps)}`} tone={slipTone(Math.max(eq?.worst_entry_slippage_bps ?? 0, eq?.worst_exit_slippage_bps ?? 0))} />
             </>
           )}
           {hasPartial && (
-            <Row label="Partial exit rate" value={`${formatNumber(eq?.partial_exit_rate_pct, 1)}%`} />
+            <Row label="Tasa de salida parcial" value={`${formatNumber(eq?.partial_exit_rate_pct, 1)}%`} />
           )}
-          <Note>Positive bps means the fill was worse than the intended price. Measured over trades that carry a decision price.</Note>
+          <Note>Un valor positivo en bps significa que el fill fue peor que el precio pretendido. Medido sobre los trades que llevan un precio de decisión.</Note>
         </>
       )}
 
       {hasFill && (
         <>
           <Heading
-            title="FILL REALISM"
+            title="REALISMO DE FILLS"
             help={
               <>
-                The assumptions baked into how orders filled. These are the knobs most likely to
-                make a backtest look better than live: an optimistic exit model, zero latency, and
-                intrabar ambiguity that the engine had to resolve one way or another.
+                Los supuestos horneados en cómo se llenaron las órdenes. Son las perillas con más
+                chance de hacer que un backtest se vea mejor que el live: un modelo de exit optimista,
+                latencia cero, y la ambigüedad intrabar que el motor tuvo que resolver de una forma u otra.
               </>
             }
           />
           {exitModel && (
             <>
               <Row
-                label="Exit model"
-                value={exitModel === 'native_bracket' ? 'native bracket' : exitModel === 'bar_close_heuristic' ? 'bar-close heuristic' : exitModel}
+                label="Modelo de exit"
+                value={exitModel === 'native_bracket' ? 'bracket nativo' : exitModel === 'bar_close_heuristic' ? 'heurística de cierre de vela' : exitModel}
                 tone={exitModel === 'native_bracket' ? 'var(--color-positive)' : 'var(--color-warning)'}
               />
               <Note>
                 {exitModel === 'native_bracket'
-                  ? 'SL/TP submitted as real reduce-only orders and filled intrabar in true tick order.'
+                  ? 'SL/TP enviados como órdenes reduce-only reales y llenados intrabar en el orden real de los ticks.'
                   : exitModel === 'bar_close_heuristic'
-                    ? 'SL/TP resolved at 5-minute bar close by walking low → high → close — the pre-ADR-0009 approximation, and what live still runs.'
-                    : 'Unknown exit model.'}
+                    ? 'SL/TP resueltos al cierre de vela de 5 minutos recorriendo mínimo → máximo → cierre — la aproximación previa a ADR-0009, y lo que el live todavía corre.'
+                    : 'Modelo de exit desconocido.'}
               </Note>
             </>
           )}
           {lat != null && (
             <>
               <Row
-                label="Latency model"
+                label="Modelo de latencia"
                 value={`${formatNumber(latBase, 0)} ms`}
                 tone={latBase === 0 ? 'var(--color-warning)' : 'var(--color-text)'}
               />
               <Note>
                 {latBase === 0
-                  ? 'Zero-latency baseline — an optimistic assumption no real account has. Re-run a finalist at 30–80 ms to see how much edge survives.'
-                  : 'Round-trip latency modelled against the tick stream.'}
+                  ? 'Baseline de latencia cero — un supuesto optimista que ninguna cuenta real tiene. Volvé a correr un finalista a 30–80 ms para ver cuánto edge sobrevive.'
+                  : 'Latencia de ida y vuelta modelada contra el stream de ticks.'}
               </Note>
             </>
           )}
           {sbt && (sbt.exit_check_bars || 0) > 0 && (
             <>
               <Row
-                label="Same-bar SL + TP"
+                label="SL + TP en la misma vela"
                 value={`${sbt.ambiguous_bars ?? 0}/${sbt.exit_check_bars ?? 0} (${formatNumber(sbt.ambiguous_pct, 1)}%)`}
                 tone={(sbt.ambiguous_pct ?? 0) > 20 ? 'var(--color-warning)' : 'var(--color-text)'}
               />
-              <Note>Share of trades where SL and TP were both touched inside one bar — the intrabar ambiguity the engine had to break. The higher it is, the more the PnL depends on tick ordering rather than the strategy.</Note>
+              <Note>Proporción de trades donde el SL y el TP se tocaron ambos dentro de una vela — la ambigüedad intrabar que el motor tuvo que romper. Cuanto más alta, más depende el PnL del orden de los ticks que de la estrategia.</Note>
             </>
           )}
           {m.same_bar_reentries != null && (
             <>
-              <Row label="Same-bar re-entries" value={formatNumber(m.same_bar_reentries, 0)} tone={(m.same_bar_reentries || 0) > 0 ? 'var(--color-warning)' : 'var(--color-text)'} />
-              <Note>Entries opened in the same bar a position just closed. Backtest reopens synchronously; live waits for the async close, so a positive count is a backtest-vs-live trade-count gap.</Note>
+              <Row label="Reentradas en la misma vela" value={formatNumber(m.same_bar_reentries, 0)} tone={(m.same_bar_reentries || 0) > 0 ? 'var(--color-warning)' : 'var(--color-text)'} />
+              <Note>Entradas abiertas en la misma vela en que una posición recién se cerró. El backtest reabre de forma síncrona; el live espera el cierre asíncrono, así que un conteo positivo es un gap de cantidad de trades entre backtest y live.</Note>
             </>
           )}
         </>
@@ -174,17 +174,17 @@ export default function ExecutionQualityPanel({ metrics }: ExecutionQualityPanel
       {showCoverage && (
         <>
           <Heading
-            title="DATA COVERAGE"
+            title="COBERTURA DE DATOS"
             help={
               <>
-                Whether every day you asked for actually had aggTrades on disk. A backtest over a
-                range with holes silently tested fewer days than you think, and any missing day is
-                enough to cap the result at EXPERIMENTAL.
+                Si cada día que pediste realmente tenía aggTrades en disco. Un backtest sobre un
+                rango con huecos probó en silencio menos días de los que creés, y cualquier día
+                faltante alcanza para limitar el resultado a EXPERIMENTAL.
               </>
             }
           />
           <Row
-            label="Days covered"
+            label="Días cubiertos"
             value={`${m.days_covered ?? '?'} / ${m.days_requested ?? '?'}`}
             tone={daysMissing.length > 0 ? 'var(--color-warning)' : 'var(--color-positive)'}
           />
@@ -200,7 +200,7 @@ export default function ExecutionQualityPanel({ metrics }: ExecutionQualityPanel
                 lineHeight: 1.5,
               }}
             >
-              {daysMissing.length} day{daysMissing.length === 1 ? '' : 's'} missing: {daysMissing.join(', ')}
+              {daysMissing.length} día{daysMissing.length === 1 ? '' : 's'} faltante{daysMissing.length === 1 ? '' : 's'}: {daysMissing.join(', ')}
             </div>
           )}
         </>
@@ -209,22 +209,22 @@ export default function ExecutionQualityPanel({ metrics }: ExecutionQualityPanel
       {showActor && plan && (
         <>
           <Heading
-            title="ACTOR PLAN"
+            title="PLAN DE ACTORES"
             help={
               <>
-                Which indicator actors the engine loaded for this strategy, and whether that plan
-                is promotable. A plan built on SCREENING-tier depth actors, or one that skipped an
-                indicator with no Nautilus actor, cannot produce a promotable result.
+                Qué actores de indicadores cargó el motor para esta estrategia, y si ese plan es
+                promovible. Un plan construido sobre actores de profundidad de tier SCREENING, o uno
+                que salteó un indicador sin actor de Nautilus, no puede producir un resultado promovible.
               </>
             }
           />
           {plan.plan?.actors && (
-            <Row label="Actors" value={formatNumber(plan.plan.actors.length, 0)} />
+            <Row label="Actores" value={formatNumber(plan.plan.actors.length, 0)} />
           )}
           {plan.is_promotable != null && (
             <Row
-              label="Promotable"
-              value={plan.is_promotable ? 'yes' : 'no'}
+              label="Promovible"
+              value={plan.is_promotable ? 'sí' : 'no'}
               tone={plan.is_promotable ? 'var(--color-positive)' : 'var(--color-warning)'}
             />
           )}
@@ -240,7 +240,8 @@ export default function ExecutionQualityPanel({ metrics }: ExecutionQualityPanel
                 lineHeight: 1.5,
               }}
             >
-              {plan.advisory_unsupported_indicators?.length} unsupported indicator
+              {plan.advisory_unsupported_indicators?.length} indicador
+              {(plan.advisory_unsupported_indicators?.length || 0) === 1 ? '' : 'es'} no soportado
               {(plan.advisory_unsupported_indicators?.length || 0) === 1 ? '' : 's'}: {plan.advisory_unsupported_indicators?.join(', ')}
             </div>
           )}

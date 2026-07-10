@@ -165,7 +165,7 @@ export default function NautilusPanel() {
       setRunStatus(data)
       startPolling(data.run_id)
     } catch (e) {
-      setLaunchError((e as Error).message || 'Failed to launch run')
+      setLaunchError((e as Error).message || 'No se pudo lanzar el run')
     } finally {
       setLaunching(false)
     }
@@ -244,7 +244,7 @@ export default function NautilusPanel() {
         <span style={{ color: 'var(--color-focus-ring)' }}>N</span>
         <span>Nautilus Backtester</span>
         <span style={{ color: 'var(--color-text-muted)', fontWeight: 'normal', fontSize: 10 }}>
-          precise mode • aggTrades tick-by-tick
+          modo precise • aggTrades tick a tick
         </span>
       </div>
 
@@ -275,7 +275,7 @@ export default function NautilusPanel() {
           {isDone && result && <ResultsPanel result={result} onPromote={handlePromote} />}
           {!runStatus && !launchError && (
             <div style={{ color: 'var(--color-text-muted)', fontSize: 11, marginTop: 20, textAlign: 'center' }}>
-              Configure and run a backtest to see results.
+              Configurá y corré un backtest para ver resultados.
             </div>
           )}
         </div>

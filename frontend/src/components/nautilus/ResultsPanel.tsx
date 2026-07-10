@@ -147,7 +147,7 @@ const tdLeft: React.CSSProperties = { ...td, textAlign: 'left' }
  */
 const NotMeaningful = () => (
   <span
-    title="not meaningful"
+    title="no significativo"
     style={{ marginLeft: 3, fontSize: 9, fontStyle: 'italic', color: 'var(--color-text-muted)' }}
   >
     n/m
@@ -196,7 +196,7 @@ export default function ResultsPanel({ result, onPromote }: ResultsPanelProps) {
   const cacheBadge =
     cacheSource && cacheSource !== 'none'
       ? cacheSource === 'nautilus_native'
-        ? 'Cribado (SCREENING cache)'
+        ? 'Cribado (cache SCREENING)'
         : `Cache: ${cacheSource}`
       : null
 
@@ -226,9 +226,9 @@ export default function ResultsPanel({ result, onPromote }: ResultsPanelProps) {
         {validationStatus && (
           <Badge
             tone={validationStatus === 'VALIDATED' ? 'var(--color-focus-ring)' : 'var(--color-warning)'}
-            title="Whether the indicator plan was complete (no approximated indicators). This is about the PLAN, not the result's trust level — read the result class for that."
+            title="Si el plan de indicadores estuvo completo (sin indicadores aproximados). Esto es sobre el PLAN, no sobre el nivel de confianza del resultado — para eso leé la clase de resultado."
           >
-            {`PLAN: ${validationStatus === 'VALIDATED' ? 'COMPLETE' : validationStatus}`}
+            {`PLAN: ${validationStatus === 'VALIDATED' ? 'COMPLETO' : validationStatus}`}
           </Badge>
         )}
         {cacheBadge && (
@@ -259,11 +259,11 @@ export default function ResultsPanel({ result, onPromote }: ResultsPanelProps) {
           </div>
           <div style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
             <div style={{ fontSize: 10, lineHeight: 1.5 }}>
-              <span style={{ color: 'var(--color-positive)', fontWeight: 'bold' }}>Allowed: </span>
+              <span style={{ color: 'var(--color-positive)', fontWeight: 'bold' }}>Permitido: </span>
               <span style={{ color: 'var(--color-text-secondary)' }}>{meta.allowed}</span>
             </div>
             <div style={{ fontSize: 10, lineHeight: 1.5 }}>
-              <span style={{ color: 'var(--color-negative)', fontWeight: 'bold' }}>Forbidden: </span>
+              <span style={{ color: 'var(--color-negative)', fontWeight: 'bold' }}>Prohibido: </span>
               <span style={{ color: 'var(--color-text-secondary)' }}>{meta.forbidden}</span>
             </div>
           </div>
@@ -273,13 +273,13 @@ export default function ResultsPanel({ result, onPromote }: ResultsPanelProps) {
       {/* ── Doctrine banners ────────────────────────────────────────────── */}
       {resultClass === 'BLOCKED' && (
         <Callout tone="danger">
-          This run is blocked{failedGates?.length ? ` — failed gates: ${failedGates.join(', ')}` : ''}. Read
-          the failed gates and fix the configuration before trusting anything here.
+          Este run está bloqueado{failedGates?.length ? ` — gates que fallaron: ${failedGates.join(', ')}` : ''}. Leé
+          los gates que fallaron y arreglá la configuración antes de confiar en nada de acá.
         </Callout>
       )}
       {gateStatus === 'untested' && (
         <Callout tone="warn">
-          The fidelity gates were never run for this result, so its trust level is unverified.
+          Los gates de fidelidad nunca se corrieron para este resultado, así que su nivel de confianza no está verificado.
         </Callout>
       )}
       {actorWarning && <Callout tone="warn">{actorWarning}</Callout>}
@@ -295,8 +295,8 @@ export default function ResultsPanel({ result, onPromote }: ResultsPanelProps) {
           }}
         >
           <div style={{ color: 'var(--color-text)', fontSize: 11, lineHeight: 1.55, marginBottom: 6 }}>
-            This tells you the strategy fires. It does not tell you it is profitable. Re-run with the
-            Validación preset to find out.
+            Esto te dice que la estrategia dispara. No te dice que sea rentable. Volvé a correr con el
+            preset Validación para averiguarlo.
           </div>
           <button
             onClick={onPromote}
@@ -313,19 +313,19 @@ export default function ResultsPanel({ result, onPromote }: ResultsPanelProps) {
               cursor: 'pointer',
             }}
           >
-            Apply Validación preset
+            Aplicar preset Validación
           </button>
         </div>
       )}
 
       {/* ── Metrics ─────────────────────────────────────────────────────── */}
-      <SectionHeader>METRICS</SectionHeader>
+      <SectionHeader>MÉTRICAS</SectionHeader>
       <MetricsGrid metrics={m} degraded={degraded} />
 
       {/* ── Equity curve ────────────────────────────────────────────────── */}
       {result.equity_curve && result.equity_curve.length > 1 && (
         <>
-          <SectionHeader>EQUITY CURVE</SectionHeader>
+          <SectionHeader>CURVA DE EQUITY</SectionHeader>
           <EquityCurveChart equity={result.equity_curve} startingCapital={m.initial_capital} />
         </>
       )}
@@ -336,7 +336,7 @@ export default function ResultsPanel({ result, onPromote }: ResultsPanelProps) {
       {/* ── Report text ─────────────────────────────────────────────────── */}
       {result.report_text && (
         <>
-          <SectionHeader>REPORT</SectionHeader>
+          <SectionHeader>REPORTE</SectionHeader>
           <div
             style={{
               padding: '6px 8px',
@@ -372,7 +372,7 @@ export default function ResultsPanel({ result, onPromote }: ResultsPanelProps) {
             letterSpacing: '0.05em',
           }}
         >
-          CSV Trades
+          CSV de trades
         </button>
         <button
           onClick={handleExportJson}
@@ -388,7 +388,7 @@ export default function ResultsPanel({ result, onPromote }: ResultsPanelProps) {
             letterSpacing: '0.05em',
           }}
         >
-          JSON Metrics
+          JSON de métricas
         </button>
       </div>
 
@@ -403,7 +403,7 @@ export default function ResultsPanel({ result, onPromote }: ResultsPanelProps) {
           </div>
         ) : (
           <div style={{ color: 'var(--color-text-muted)', fontSize: 11, padding: '12px 4px', textAlign: 'center' }}>
-            No trades for this run — the strategy opened no positions in the selected range.
+            Sin trades en este run — la estrategia no abrió ninguna posición en el rango seleccionado.
           </div>
         )}
       </details>
@@ -412,16 +412,16 @@ export default function ResultsPanel({ result, onPromote }: ResultsPanelProps) {
       {byExitReason && Object.keys(byExitReason).length > 0 && (
         <details style={{ marginTop: 12 }}>
           <summary style={{ cursor: 'pointer', userSelect: 'none', color: 'var(--color-text-secondary)', fontSize: 11, letterSpacing: '0.06em' }}>
-            BY EXIT REASON
+            POR MOTIVO DE SALIDA
           </summary>
           <table style={{ width: '100%', borderCollapse: 'collapse', marginTop: 6, fontSize: 11 }}>
             <thead>
               <tr>
-                <th style={thLeft}>Reason</th>
-                <th style={th}>Count</th>
+                <th style={thLeft}>Motivo</th>
+                <th style={th}>Cantidad</th>
                 <th style={th}>Win%</th>
-                <th style={th}>Total PnL</th>
-                <th style={th}>Avg PnL</th>
+                <th style={th}>PnL total</th>
+                <th style={th}>PnL prom</th>
               </tr>
             </thead>
             <tbody>
@@ -443,7 +443,7 @@ export default function ResultsPanel({ result, onPromote }: ResultsPanelProps) {
       {byMarketMode && Object.keys(byMarketMode).length > 0 && (
         <details style={{ marginTop: 12 }}>
           <summary style={{ cursor: 'pointer', userSelect: 'none', color: 'var(--color-text-secondary)', fontSize: 11, letterSpacing: '0.06em' }}>
-            BY MARKET MODE
+            POR MODO DE MERCADO
           </summary>
           {(() => {
             const entries = Object.entries(byMarketMode) as [string, BreakdownRow][]
@@ -452,11 +452,11 @@ export default function ResultsPanel({ result, onPromote }: ResultsPanelProps) {
               <table style={{ width: '100%', borderCollapse: 'collapse', marginTop: 6, fontSize: 11 }}>
                 <thead>
                   <tr>
-                    <th style={thLeft}>Mode</th>
+                    <th style={thLeft}>Modo</th>
                     <th style={th}>Trades</th>
                     <th style={th}>Win%</th>
-                    <th style={th}>Total PnL</th>
-                    {hasAvgPnl && <th style={th}>Avg PnL</th>}
+                    <th style={th}>PnL total</th>
+                    {hasAvgPnl && <th style={th}>PnL prom</th>}
                   </tr>
                 </thead>
                 <tbody>
