@@ -41,31 +41,50 @@ _HTF_TOKEN_RE = {
 # `4h` token at all, so the regex above cannot catch them; they must be
 # enumerated explicitly.
 #
-# JD-R4 FIX 5 (defensive HTF-key enumeration): this dict is the fix's OWN
-# contract — any registry key that is republished ONLY inside a higher-TF
-# actor's own on_bar(4h)/on_bar(1D) handler (never per-tick, never on lower
-# TFs) but does NOT carry a `_4h`/`_1D` token MUST be listed here, or it
-# silently carries a PRE/POST-boundary staleness gap this module cannot
-# detect. Not currently read by MarketModeClassifier — latent, not yet a
-# live divergence — but the enumeration itself is what closes the gap for
-# ANY future consumer (e.g. a strategy YAML condition, or a future
-# MarketMode input) that starts reading these keys.
+# JD-R4 FIX 5 (defensive HTF-key enumeration, CORRECTED — see JD-A-006):
+# this dict's contract is precise: a registry key belongs here ONLY when
+# BOTH of the following hold —
+#
+#   1. It is republished ONLY inside that timeframe's own on_bar(4h)/
+#      on_bar(1D) handler, never per-tick and never on a lower TF (a
+#      per-tick-republished key is already fresh by the time a coincident
+#      5m snapshot is captured — there is no PRE/POST-boundary gap to close
+#      for it; see the `bar_stats_{tf}_history` note above).
+#   2. The strategy's own context-refresh call (`_update_context`, fired
+#      from the 4h dispatch — see `nautilus_cache_evaluator._feed_snapshot`)
+#      runs AFTER that timeframe's actor dispatch in `_ALL_TFS = ("5m",
+#      "15m", "1h", "4h", "1D")` order, so a POST-boundary value is actually
+#      what the fresh replay reads at the context-refresh instant. The 4h
+#      leg satisfies this (context-refresh IS the 4h dispatch, and every 4h
+#      actor registers before the strategy). The 1D leg does NOT: 1D comes
+#      AFTER 4h in `_ALL_TFS`, so at the SAME context-refresh instant (which
+#      fires from the 4h dispatch) no 1D actor has dispatched yet even at a
+#      coincident midnight boundary — the replay reads PRE-1D there, always.
 #
 #   - flow_confluence_long/short/signal (FlowConfluenceActor.on_bar, fires on
 #     EVERY bar TF — see flow_confluence_actor.py): recomputed on the 4h bar
 #     close too, reading `value_area_state_4h` (VolumeProfileActor, itself
 #     4h-gated) among its 6 producer keys. Same pattern as the CVD
-#     confluence keys above — global scalars, no `_{tf}` suffix.
+#     confluence keys above — global scalars, no `_{tf}` suffix. Satisfies
+#     both criteria for "4h" — KEPT.
 #   - vwap_semiannual/vwap_annual and their directly-derived sibling keys
-#     (VwapMultiperiodActor.on_bar(1D) -> `calc.on_daily_close()` ->
-#     `get_indicators()`, see vwap_multiperiod_actor.py/vwap_multiperiod.py):
-#     these two VALUES only advance once per day, inside on_bar(1D)'s
-#     `on_daily_close()` call — unlike vwap_weekly/vwap_monthly, which are
-#     ALSO re-accumulated per-tick (`update_with_trade`) and therefore have no
-#     PRE/POST staleness gap. Every key `get_indicators()` derives FROM
-#     vwap_semiannual/vwap_annual (dev, position, 1sd/2sd bands, tap flags)
-#     shares the exact same one-publish-per-day staleness at the coincident
-#     1D boundary, so all of them are listed, not just the two raw values.
+#     (VwapMultiperiodActor) were previously listed under "1D". REMOVED —
+#     both criteria fail: (1) `get_indicators()` republishes these keys on
+#     EVERY throttled trade tick (`on_trade_tick` -> `get_indicators()` ->
+#     `registry.set(...)` for ALL keys, see vwap_multiperiod_actor.py), not
+#     only inside `on_bar(1D)` — the underlying VALUE only advances once a
+#     day (`on_daily_close`), but the key itself is not exclusively
+#     on_bar(1D)-gated the way this dict's contract requires; (2) even if it
+#     were, `_update_context` fires from the 4h dispatch, strictly BEFORE
+#     1D in `_ALL_TFS` order — so at the context-refresh instant the fresh
+#     replay has NEVER seen this day's `on_bar(1D)` fire yet (even at an
+#     exact midnight boundary) and always reads PRE-1D. Injecting the POST
+#     overlay here would DIVERGE from the replay, not match it — this was a
+#     real bug, not a defensive no-op (no MarketModeClassifier/
+#     ContextEvaluator read set currently touches a 1D key, so it was
+#     latent-only, never a live divergence — but latent-correct is the
+#     standard this contract exists to guarantee for the NEXT consumer that
+#     reads a 1D key from context).
 _HTF_EXTRA_KEYS = {
     "4h": frozenset({
         "cvd_divergence_bullish_confluence",
@@ -74,32 +93,7 @@ _HTF_EXTRA_KEYS = {
         "flow_confluence_short",
         "flow_confluence_signal",
     }),
-    "1D": frozenset({
-        "vwap_semiannual",
-        "vwap_semiannual_dev",
-        "vwap_semiannual_position",
-        "vwap_semiannual_1sd_upper",
-        "vwap_semiannual_1sd_lower",
-        "vwap_semiannual_2sd_upper",
-        "vwap_semiannual_2sd_lower",
-        "vwap_semiannual_tap",
-        "vwap_semiannual_1sd_upper_tap",
-        "vwap_semiannual_1sd_lower_tap",
-        "vwap_semiannual_2sd_upper_tap",
-        "vwap_semiannual_2sd_lower_tap",
-        "vwap_annual",
-        "vwap_annual_dev",
-        "vwap_annual_position",
-        "vwap_annual_1sd_upper",
-        "vwap_annual_1sd_lower",
-        "vwap_annual_2sd_upper",
-        "vwap_annual_2sd_lower",
-        "vwap_annual_tap",
-        "vwap_annual_1sd_upper_tap",
-        "vwap_annual_1sd_lower_tap",
-        "vwap_annual_2sd_upper_tap",
-        "vwap_annual_2sd_lower_tap",
-    }),
+    "1D": frozenset(),
 }
 
 
