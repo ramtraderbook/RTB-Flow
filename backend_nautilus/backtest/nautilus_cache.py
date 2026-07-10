@@ -30,6 +30,7 @@ from backend_nautilus.backtest.cache_build_core import (
     finalize_engine,
     replay_one_day,
 )
+from backend_nautilus.backtest.cache_verify import _pin_log_guard
 
 _log = logging.getLogger(__name__)
 
@@ -389,6 +390,28 @@ def build_nautilus_cache(
             trader_id=TraderId("RTB-CACHE-001"),
             logging=LoggingConfig(log_level="ERROR"),
         ))
+        # JD-A-R5 FIX 1b: pin this engine's LogGuard for the process lifetime the
+        # FIRST time we get here too, not just in cache_verify._build_parity_engine.
+        # A driver composition that BUILDS the cache (this engine, constructed
+        # here) and then COMPARES in the SAME process (cache_verify's parity
+        # engines) previously kept is_logging_initialized() True ONLY for as
+        # long as THIS engine stayed reachable/undisposed — this build path
+        # today never calls engine.dispose() (only finalize_engine()'s
+        # engine.end()), which happens to leak the Rust-side kernel and its
+        # logger registration for the rest of the process; but that is an
+        # accident of the current shutdown sequence, not a guarantee any
+        # caller of build_nautilus_cache() can rely on (a resource-hygiene fix
+        # that adds a proper dispose() here, or any OTHER caller that disposes
+        # its own build engine, would silently reopen the Rust logging panic
+        # — crates/common/src/ffi/logging.rs:146 — the moment this engine is
+        # actually freed). Pinning here too makes the FIRST BacktestEngine of
+        # ANY composition (build-first or compare-first) the one that pins
+        # process-wide, independent of that engine's own dispose/GC timing.
+        # Shared helper is idempotent (only the first call across the whole
+        # process actually pins; see cache_verify._pin_log_guard). See
+        # backend_nautilus/tests/test_cache_r4_fix1b_build_then_compare_same_process.py
+        # for the empirical RED/GREEN evidence (simulated prompt disposal).
+        _pin_log_guard(engine)
         engine.add_venue(
             venue=Venue("BINANCE"),
             oms_type=OmsType.NETTING,
