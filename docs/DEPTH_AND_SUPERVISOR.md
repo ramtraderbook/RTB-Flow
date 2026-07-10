@@ -46,7 +46,7 @@
 - **Auto-limpieza:** NO. El usuario limpia manualmente via CLI o API.
 - **Shutdown:** flush automático del buffer al cerrar el backend (estuviera corriendo o no)
 - **API:**
-  - `POST /api/recorder/depth-hf/start` — inicia (409 si ya está activo)
+  - `POST /api/recorder/depth-hf/start` — inicia (409 si ya está activo; **500 si `start()` falla** — writer_lock ocupado/liveness indeterminada, fix C1)
   - `POST /api/recorder/depth-hf/stop` — detiene + flush → retorna resumen de sesión
   - `GET /api/recorder/depth-hf/status` — estado + sesión actual + archivos en disco
   - `DELETE /api/recorder/depth-hf/clean?before=YYYY-MM-DD` — elimina archivos anteriores
@@ -159,7 +159,7 @@ python scripts/depth_recorder_cli.py clean --before 2025-03-15  # Elimina archiv
   sigue siendo **inseguro** (el código viejo contamina la columna con `NaN`). No reusar
   ese archivo plano — rotar o aceptar la pérdida de continuidad de `last_u` de ese día.
 - **API:**
-  - `POST /api/recorder/depth-l2-raw/start` — instancia bajo demanda + inicia (409 si ya activo)
+  - `POST /api/recorder/depth-l2-raw/start` — instancia bajo demanda + inicia (409 si ya activo; **500 si `start()` falla** — writer_lock ocupado, fix D2)
   - `POST /api/recorder/depth-l2-raw/stop` — detiene + flush final → resumen de sesión
   - `GET /api/recorder/depth-l2-raw/status` — estado + buffers pendientes + config
   - `DELETE /api/recorder/depth-l2-raw/clean?before=YYYY-MM-DD` — limpieza manual por
@@ -260,6 +260,10 @@ python scripts/supervisor.py status             # Estado: supervisor + backend +
 python scripts/supervisor.py log --lines 100    # Últimas N líneas del log
 python scripts/supervisor.py stop               # Flush recorder + kill frontend + kill backend
 python scripts/supervisor.py stop --force        # Ver "doble sentido de --force" abajo
+python scripts/supervisor.py clear-l2-marker    # Limpia marker huérfano del L2Raw (fail-closed)
+python scripts/supervisor.py clear-hf-marker    # Ídem para el DepthHF (W3 — antes no existía)
+python scripts/supervisor.py clear-l2-marker --force  # Override manual: borra SIN verificar liveness
+python scripts/supervisor.py clear-hf-marker --force  # (solo tras verificar a mano — ver runbook I-7)
 ```
 
 #### Doble sentido de `--force` en `stop`
@@ -288,7 +292,7 @@ las vars del L2RawRecorder — pydantic-settings puebla `Settings`, no `os.envir
 que exportarlas en el entorno del proceso que lanza el supervisor, no en `.env`. Un override por debajo
 del piso (`_STARTUP_WAIT_FLOOR_S=10`) se clampea al piso; cualquier clamp se surfacea como warning
 (bufferizado en import, emitido al iniciar logging y por stdout en los comandos CLI `start`/`status`/
-`log`/`stop` — C8. `clear-l2-marker` no las emite).
+`log`/`stop` — C8. `clear-l2-marker`/`clear-hf-marker` no las emiten).
 
 ### Decisiones técnicas
 - Síncrono puro: `requests` + `subprocess` + `time.sleep()` en bucle. Sin asyncio.
@@ -371,8 +375,13 @@ Antes de matar el backend, el supervisor DEBE flushear el recorder DepthHF y con
 ### I-6: DepthHF Orphan Sweep
 
 En el startup del supervisor, los markers stale de writer DepthHF (`.writer_lock`) cuyo PID holder
-está muerto DEBEN removerse, para que un recorder muerto no bloquee una sesión nueva indefinidamente.
-**Test:** `test_orphan_sweep`.
+está **CONFIRMADO muerto** DEBEN removerse, para que un recorder muerto no bloquee una sesión nueva
+indefinidamente. **FAIL-CLOSED (C2):** los sweeps (`_sweep_stale_depthhf_marker` /
+`_sweep_stale_l2_raw_marker`) usan `_pid_liveness` tri-estado directo, NO `_pid_alive` — solo un
+`False` confirmado habilita el unlink; `None` (indeterminado) preserva el marker y loguea un ERROR
+accionable con el remedio manual (`clear-{hf,l2}-marker --force`). Un glitch transitorio de tasklist
+en el boot del supervisor nunca puede borrar el marker de un writer posiblemente vivo.
+**Tests:** `TestOrphanSweep`, `TestSweepStaleL2RawMarker`, `TestWriterMarkerSweepFailClosed`.
 
 ### I-7: DepthHF Single-Writer Safety
 
@@ -382,25 +391,59 @@ rechaza. Guard TOCTOU: al remover y re-adquirir un marker stale, el código capt
 y retorna `False` en vez de crashear. **Tests:** `test_writer_marker_created_on_start`,
 `test_writer_marker_released_on_stop`, `test_start_fails_when_marker_held_by_live_process`.
 
-**Liveness tri-estado FAIL-CLOSED (fix B1/B2 del 8h report — aplica a AMBOS recorders,
-DepthHF y L2Raw):** la liveness del PID holder del marker se sondea con el helper compartido
-`backend/utils/process_liveness.py` (`pid_liveness_async`), que retorna `True`/`False`/`None`.
-`None` (indeterminado: la sonda lanzó, expiró o `tasklist` devolvió rc != 0) DEBE tratarse como
-"marker ocupado" ⇒ `start()` se rechaza sin tocar el marker. Solo un `False` confirmado (sonda
-limpia, PID ausente) habilita el barrido — el sweep de PID muerto sigue funcionando igual (el
-supervisor depende de eso para recuperarse de hard kills). La sonda es cross-platform (Windows:
-`tasklist` con chequeo de rc + match exacto del campo PID en CSV; POSIX: `os.kill(pid, 0)` con
-`PermissionError` ⇒ vivo) y corre **off-loop** (`asyncio.to_thread`) para no congelar el event
-loop durante un recycle (antes: 2,3–3,4 s de `[LOOP-LAG]` por `subprocess.run` inline).
+**Liveness tri-estado FAIL-CLOSED (fix B1/B2 del 8h report + JD round 1 — aplica a AMBOS
+recorders, DepthHF y L2Raw):** la liveness del PID holder del marker se sondea con el helper
+compartido `backend/utils/process_liveness.py` (`pid_liveness_async`), que retorna
+`True`/`False`/`None`. `None` (indeterminado: la sonda lanzó, expiró, `tasklist` devolvió rc != 0,
+o rc == 0 con **stdout vacío** — W1: un tasklist sano siempre imprime una fila CSV o la línea INFO
+de no-match) DEBE tratarse como "marker ocupado" ⇒ `start()` se rechaza sin tocar el marker. Un
+PID no-int-positivo también da `None` (W4). Solo un `False` confirmado (sonda limpia, PID ausente)
+habilita el barrido — el sweep de PID muerto sigue funcionando igual (el supervisor depende de eso
+para recuperarse de hard kills). La sonda es cross-platform (Windows: `tasklist /FO CSV` con
+chequeo de rc + match exacto del campo PID; POSIX: `os.kill(pid, 0)` con `PermissionError` ⇒ vivo)
+y corre **off-loop** con await **acotado** (`asyncio.wait_for(asyncio.to_thread(...),
+timeout_s + ASYNC_PROBE_GRACE_S)` — W5: si el executor default está saturado por writes de parquet,
+el timeout del wrapper garantiza que `start()` no queda colgado; timeout ⇒ `None`).
+
+**Compare-and-delete al re-adquirir (C3):** `_replace_stale_writer_marker` re-lee el marker
+inmediatamente antes del `os.remove` y solo lo remueve si su contenido es **byte-idéntico** al que
+se sondeó — cierra el TOCTOU donde dos procesos sondean el mismo marker stale y el segundo (sonda
+aún en vuelo) borraría el marker FRESCO que el primero acaba de crear (dos writers ⇒ parquet
+irrecuperable). **Residuo propio (W7):** un marker con el PID propio que ESTA instancia adquirió y
+cuyo `stop()` no pudo liberar se re-adquiere (flag `_writer_marker_owned`) en vez de quedar en
+stalemate de por vida; un marker con el PID propio de OTRA instancia del mismo proceso se rechaza.
+
+**Observabilidad del rechazo (W3):** cada `start()` rechazado deja el motivo en
+`get_status()["last_start_error"]` (reason + marker_path + holder_pid + started_at + remedio) y
+loguea un ERROR accionable; la causa concreta de una sonda `None` (excepción / rc / stdout vacío)
+se loguea a WARNING en `process_liveness.py` (visible con el nivel INFO default del proyecto).
+
 Consecuencia operativa del fail-closed: un glitch transitorio de la sonda demora el arranque del
 recorder, pero el supervisor reintenta `/start` 3 veces cada 5 s (`RECORDER_RETRY_COUNT`/
-`RECORDER_RETRY_WAIT_S` en `_ensure_recorder`/`_ensure_l2_raw_recorder`), así que es recuperable.
-`scripts/supervisor.py` mantiene su PROPIA copia Windows-only de la sonda (`_pid_liveness`, fix
-C1) porque es un script standalone sin `backend.*` importable — ambas copias se cross-referencian
-en comentarios; si cambiás la semántica en una, revisá la otra.
-**Tests:** `backend/tests/test_process_liveness.py` (helper) y
+`RECORDER_RETRY_WAIT_S` en `_ensure_recorder`/`_ensure_l2_raw_recorder`) — y las rutas
+`/recorder/depth-{hf,l2-raw}/start` devuelven **500** (no 200) cuando `start()` falla (C1/D2),
+así que el retry realmente dispara. `scripts/supervisor.py` mantiene su PROPIA copia Windows-only
+de la sonda (`_pid_liveness`, fix C1) porque es un script standalone sin `backend.*` importable —
+desde W2 esa copia usa el MISMO match exacto por campo CSV y la MISMA semántica de stdout vacío
+(paridad real, test-backed); si cambiás la semántica en una, revisá la otra.
+
+**Runbook del operador — el recorder rehúsa arrancar por el writer marker:**
+1. `python scripts/supervisor.py status` o `GET /api/recorder/depth-{hf,l2-raw}/status` → mirar
+   `last_start_error` (reason, holder_pid, marker_path) y el ERROR del log del backend.
+2. `reason=holder_alive`: hay otro writer grabando (o el SO **recicló el PID** hacia un proceso
+   ajeno — riesgo residual conocido: desambiguar por process-start-time quedó fuera de alcance;
+   este runbook + la alarma son la mitigación acordada). Verificá a mano qué proceso es ese PID
+   (`tasklist /FI "PID eq N" /V`).
+3. `reason=holder_liveness_indeterminate` persistente (tasklist deshabilitado/roto, PID absurdo de
+   un marker corrupto): verificá a mano que NINGÚN proceso esté grabando sobre el árbol.
+4. Solo tras confirmar que no hay writer vivo:
+   `python scripts/supervisor.py clear-{hf,l2}-marker` (fail-closed) o, si la liveness sigue
+   indeterminada, `... --force` (override manual DELIBERADO: borra sin verificar — avisando fuerte).
+**Tests:** `backend/tests/test_process_liveness.py` (helper, incl. contrato real de tasklist
+Windows-only), `backend/tests/test_supervisor_pid_liveness.py` (paridad W2) y
 `backend/tests/test_recorder_writer_marker_liveness.py` (fail-closed + preservación del marker +
-alive-rechaza + dead-readquiere + no bloqueo del loop, parametrizado sobre ambos recorders).
+alive-rechaza + dead-readquiere + TOCTOU + residuo propio + last_start_error + no bloqueo del
+loop, parametrizado sobre ambos recorders).
 
 ### I-8: DepthHF Sidecar Visibility
 
