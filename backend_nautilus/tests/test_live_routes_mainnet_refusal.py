@@ -189,6 +189,274 @@ def test_flatten_all_bypasses_gate_kill_switch(tmp_path, client):
     assert flatten_root.exists()
 
 
+# ── F3 (forensic audit) — mainnet sessions require RTB_LIVE_API_TOKEN for
+# mutating endpoints even when the token is globally unset (require_mainnet_token) ──
+#
+# Root cause: `require_live_api_token` no-ops entirely when RTB_LIVE_API_TOKEN
+# is unset, and the project's own default BACKEND_HOST=0.0.0.0 contradicts the
+# "loopback-only" assumption that opt-in default relies on — an unauthenticated
+# LAN caller could force-close/kill a real mainnet session. `require_mainnet_token`
+# closes this: it resolves the TARGET session's mode and, when mainnet, requires
+# a valid token regardless of whether one is globally configured.
+
+def test_flatten_mainnet_session_no_token_configured_403(client, tmp_path, monkeypatch):
+    import backend_nautilus.api.live_routes as mod
+    monkeypatch.delenv("RTB_LIVE_API_TOKEN", raising=False)
+    snap_file = tmp_path / "live_state_snapshot.json"
+    snap_file.write_text(json.dumps(_fresh_snapshot(mode="mainnet")), encoding="utf-8")
+    flatten_root = tmp_path / "flatten_legacy.request"
+
+    with patch.object(mod, "_SNAPSHOT_FILE", snap_file), \
+         patch.object(mod, "_session_is_live", return_value=True), \
+         patch.object(mod, "_FLATTEN_FILE", flatten_root):
+        resp = client.post("/api/nautilus/live/flatten")
+
+    assert resp.status_code == 403
+    assert not flatten_root.exists()
+
+
+def test_flatten_mainnet_session_with_correct_token_allowed(client, tmp_path, monkeypatch):
+    import backend_nautilus.api.live_routes as mod
+    monkeypatch.setenv("RTB_LIVE_API_TOKEN", "s3cr3t-token")
+    snap_file = tmp_path / "live_state_snapshot.json"
+    snap_file.write_text(json.dumps(_fresh_snapshot(mode="mainnet")), encoding="utf-8")
+    flatten_root = tmp_path / "flatten_legacy.request"
+
+    with patch.object(mod, "_SNAPSHOT_FILE", snap_file), \
+         patch.object(mod, "_session_is_live", return_value=True), \
+         patch.object(mod, "_FLATTEN_FILE", flatten_root):
+        resp = client.post(
+            "/api/nautilus/live/flatten",
+            headers={"X-RTB-Live-Token": "s3cr3t-token"},
+        )
+
+    assert resp.status_code == 200
+    assert resp.json()["status"] == "flatten_requested"
+    assert flatten_root.exists()
+
+
+def test_flatten_mainnet_session_wrong_token_401_from_general_guard(client, tmp_path, monkeypatch):
+    """When RTB_LIVE_API_TOKEN IS globally configured, the general
+    `require_live_api_token` guard runs FIRST and already rejects a wrong
+    token with 401 for ANY session — `require_mainnet_token`'s 403 only
+    fires for the case the general guard would otherwise let through: no
+    token globally configured at all (see the 403 tests above)."""
+    import backend_nautilus.api.live_routes as mod
+    monkeypatch.setenv("RTB_LIVE_API_TOKEN", "s3cr3t-token")
+    snap_file = tmp_path / "live_state_snapshot.json"
+    snap_file.write_text(json.dumps(_fresh_snapshot(mode="mainnet")), encoding="utf-8")
+    flatten_root = tmp_path / "flatten_legacy.request"
+
+    with patch.object(mod, "_SNAPSHOT_FILE", snap_file), \
+         patch.object(mod, "_session_is_live", return_value=True), \
+         patch.object(mod, "_FLATTEN_FILE", flatten_root):
+        resp = client.post(
+            "/api/nautilus/live/flatten",
+            headers={"X-RTB-Live-Token": "wrong-token"},
+        )
+
+    assert resp.status_code == 401
+    assert not flatten_root.exists()
+
+
+def test_flatten_paper_session_no_token_still_allowed_no_regression(client, tmp_path, monkeypatch):
+    """The mainnet-only guard must never force a token requirement onto a
+    paper/testnet session — existing tokenless workflows keep working."""
+    import backend_nautilus.api.live_routes as mod
+    monkeypatch.delenv("RTB_LIVE_API_TOKEN", raising=False)
+    snap_file = tmp_path / "live_state_snapshot.json"
+    snap_file.write_text(json.dumps(_fresh_snapshot(mode="paper")), encoding="utf-8")
+    flatten_root = tmp_path / "flatten_legacy.request"
+
+    with patch.object(mod, "_SNAPSHOT_FILE", snap_file), \
+         patch.object(mod, "_session_is_live", return_value=True), \
+         patch.object(mod, "_FLATTEN_FILE", flatten_root):
+        resp = client.post("/api/nautilus/live/flatten")
+
+    assert resp.status_code == 200
+    assert resp.json()["status"] == "flatten_requested"
+    assert flatten_root.exists()
+
+
+def test_stop_mainnet_session_no_token_configured_403(client, tmp_path, monkeypatch):
+    """/stop must carry the same mainnet-token guard as /flatten."""
+    import backend_nautilus.api.live_routes as mod
+    monkeypatch.delenv("RTB_LIVE_API_TOKEN", raising=False)
+    snap_file = tmp_path / "live_state_snapshot.json"
+    snap_file.write_text(json.dumps(_fresh_snapshot(mode="mainnet")), encoding="utf-8")
+    stop_file = tmp_path / "stop_legacy.request"
+
+    with patch.object(mod, "_SNAPSHOT_FILE", snap_file), \
+         patch.object(mod, "_session_is_live", return_value=True), \
+         patch.object(mod, "_STOP_FILE", stop_file):
+        resp = client.post("/api/nautilus/live/stop")
+
+    assert resp.status_code == 403
+    assert not stop_file.exists()
+
+
+def test_stop_mainnet_session_with_correct_token_allowed(client, tmp_path, monkeypatch):
+    import backend_nautilus.api.live_routes as mod
+    monkeypatch.setenv("RTB_LIVE_API_TOKEN", "s3cr3t-token")
+    snap_file = tmp_path / "live_state_snapshot.json"
+    snap_file.write_text(json.dumps(_fresh_snapshot(mode="mainnet")), encoding="utf-8")
+    stop_file = tmp_path / "stop_legacy.request"
+
+    with patch.object(mod, "_SNAPSHOT_FILE", snap_file), \
+         patch.object(mod, "_session_is_live", return_value=True), \
+         patch.object(mod, "_STOP_FILE", stop_file):
+        resp = client.post(
+            "/api/nautilus/live/stop",
+            headers={"X-RTB-Live-Token": "s3cr3t-token"},
+        )
+
+    assert resp.status_code == 200
+    assert resp.json()["status"] == "stop_requested"
+    assert stop_file.exists()
+
+
+def test_flatten_mainnet_token_never_echoed_in_response(client, tmp_path, monkeypatch):
+    import backend_nautilus.api.live_routes as mod
+    monkeypatch.delenv("RTB_LIVE_API_TOKEN", raising=False)
+    snap_file = tmp_path / "live_state_snapshot.json"
+    snap_file.write_text(json.dumps(_fresh_snapshot(mode="mainnet")), encoding="utf-8")
+    flatten_root = tmp_path / "flatten_legacy.request"
+
+    with patch.object(mod, "_SNAPSHOT_FILE", snap_file), \
+         patch.object(mod, "_session_is_live", return_value=True), \
+         patch.object(mod, "_FLATTEN_FILE", flatten_root):
+        resp = client.post(
+            "/api/nautilus/live/flatten",
+            headers={"X-RTB-Live-Token": "attempted-secret-value"},
+        )
+
+    assert resp.status_code == 403
+    assert "attempted-secret-value" not in resp.text
+
+
+# ── R2-F1 (round-2 forensic fix, both blind judges) — require_mainnet_token
+# must classify from the RAW snapshot, freshness-independent, and fail closed
+# on an unclassifiable existing session ──────────────────────────────────────
+#
+# Root cause: `require_mainnet_token` used to resolve mode via
+# `_resolve_snapshot_for_session`, which applies the heartbeat freshness gate
+# — a stale or unreadable mainnet snapshot collapsed to `_OFFLINE_RESPONSE`
+# (no `mode` key), so the guard no-opped and an unauthenticated caller could
+# flatten/stop a REAL mainnet session whenever its snapshot went stale or
+# unreadable (exactly the degraded state where the guard matters most, since
+# the publisher thread swallows all exceptions). The fix reads the RAW file
+# via `_resolve_snapshot_path` + `_read_snapshot`, bypassing the freshness
+# gate entirely for classification.
+
+def test_flatten_mainnet_session_stale_snapshot_no_token_still_403(client, tmp_path, monkeypatch):
+    """The reopened hole: a mainnet snapshot with a heartbeat far in the past
+    (past _HEARTBEAT_STALE_S) must still require the token — classification
+    is freshness-independent."""
+    import backend_nautilus.api.live_routes as mod
+    monkeypatch.delenv("RTB_LIVE_API_TOKEN", raising=False)
+    snap_file = tmp_path / "live_state_snapshot.json"
+    stale_mainnet = _fresh_snapshot(
+        mode="mainnet",
+        heartbeat_ts=int((time.time() - 3600) * 1000),  # way past _HEARTBEAT_STALE_S
+    )
+    snap_file.write_text(json.dumps(stale_mainnet), encoding="utf-8")
+    flatten_root = tmp_path / "flatten_legacy.request"
+
+    with patch.object(mod, "_SNAPSHOT_FILE", snap_file), \
+         patch.object(mod, "_session_is_live", return_value=True), \
+         patch.object(mod, "_FLATTEN_FILE", flatten_root):
+        resp = client.post("/api/nautilus/live/flatten")
+
+    assert resp.status_code == 403
+    assert not flatten_root.exists()
+
+
+def test_stop_mainnet_session_stale_snapshot_no_token_still_403(client, tmp_path, monkeypatch):
+    """Same reopened hole, via /stop."""
+    import backend_nautilus.api.live_routes as mod
+    monkeypatch.delenv("RTB_LIVE_API_TOKEN", raising=False)
+    snap_file = tmp_path / "live_state_snapshot.json"
+    stale_mainnet = _fresh_snapshot(
+        mode="mainnet",
+        heartbeat_ts=int((time.time() - 3600) * 1000),
+    )
+    snap_file.write_text(json.dumps(stale_mainnet), encoding="utf-8")
+    stop_file = tmp_path / "stop_legacy.request"
+
+    with patch.object(mod, "_SNAPSHOT_FILE", snap_file), \
+         patch.object(mod, "_session_is_live", return_value=True), \
+         patch.object(mod, "_STOP_FILE", stop_file):
+        resp = client.post("/api/nautilus/live/stop")
+
+    assert resp.status_code == 403
+    assert not stop_file.exists()
+
+
+def test_flatten_mainnet_session_stale_snapshot_with_token_allowed(client, tmp_path, monkeypatch):
+    """Mainnet stale snapshot WITH the correct token is still allowed through
+    — freshness-independence must not block a legitimately authenticated
+    caller either."""
+    import backend_nautilus.api.live_routes as mod
+    monkeypatch.setenv("RTB_LIVE_API_TOKEN", "s3cr3t-token")
+    snap_file = tmp_path / "live_state_snapshot.json"
+    stale_mainnet = _fresh_snapshot(
+        mode="mainnet",
+        heartbeat_ts=int((time.time() - 3600) * 1000),
+    )
+    snap_file.write_text(json.dumps(stale_mainnet), encoding="utf-8")
+    flatten_root = tmp_path / "flatten_legacy.request"
+
+    with patch.object(mod, "_SNAPSHOT_FILE", snap_file), \
+         patch.object(mod, "_session_is_live", return_value=True), \
+         patch.object(mod, "_FLATTEN_FILE", flatten_root):
+        resp = client.post(
+            "/api/nautilus/live/flatten",
+            headers={"X-RTB-Live-Token": "s3cr3t-token"},
+        )
+
+    assert resp.status_code == 200
+    assert resp.json()["status"] == "flatten_requested"
+    assert flatten_root.exists()
+
+
+def test_flatten_existing_session_corrupt_snapshot_no_token_403_fail_closed(client, tmp_path, monkeypatch):
+    """An existing-but-unclassifiable snapshot (corrupt JSON) can never be
+    proven non-mainnet — fail closed and require the token, even though the
+    raw read cannot determine a mode at all."""
+    import backend_nautilus.api.live_routes as mod
+    monkeypatch.delenv("RTB_LIVE_API_TOKEN", raising=False)
+    snap_file = tmp_path / "live_state_snapshot.json"
+    snap_file.write_text("{ not json", encoding="utf-8")
+    flatten_root = tmp_path / "flatten_legacy.request"
+
+    with patch.object(mod, "_SNAPSHOT_FILE", snap_file), \
+         patch.object(mod, "_session_is_live", return_value=True), \
+         patch.object(mod, "_FLATTEN_FILE", flatten_root):
+        resp = client.post("/api/nautilus/live/flatten")
+
+    assert resp.status_code == 403
+    assert not flatten_root.exists()
+
+
+def test_flatten_fresh_paper_session_no_token_still_200_no_regression(client, tmp_path, monkeypatch):
+    """Regression guard: a fresh paper session, no token configured, must
+    still be allowed through untouched by the R2-F1 fix."""
+    import backend_nautilus.api.live_routes as mod
+    monkeypatch.delenv("RTB_LIVE_API_TOKEN", raising=False)
+    snap_file = tmp_path / "live_state_snapshot.json"
+    snap_file.write_text(json.dumps(_fresh_snapshot(mode="paper")), encoding="utf-8")
+    flatten_root = tmp_path / "flatten_legacy.request"
+
+    with patch.object(mod, "_SNAPSHOT_FILE", snap_file), \
+         patch.object(mod, "_session_is_live", return_value=True), \
+         patch.object(mod, "_FLATTEN_FILE", flatten_root):
+        resp = client.post("/api/nautilus/live/flatten")
+
+    assert resp.status_code == 200
+    assert resp.json()["status"] == "flatten_requested"
+    assert flatten_root.exists()
+
+
 # ── /gate-status ──────────────────────────────────────────────────────────
 
 def test_gate_status_readonly(client, tmp_path):
