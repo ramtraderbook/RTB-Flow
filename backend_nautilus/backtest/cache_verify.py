@@ -747,6 +747,67 @@ def _run_fresh_replay_via_harness(
     return fresh_strategy
 
 
+class WarmupPositionStillOpenError(SpotCheckError):
+    """Raised by ``_reset_strategy_trade_state_at_boundary`` (JD-A-003) when
+    the warmup-matched fresh lane still has a position open at ``date_from``.
+
+    Forcibly clearing an open position here (instead of failing) would
+    silently drop it from ``fresh_entry_times`` / distort PnL bookkeeping
+    without a corresponding, honest accounting of its exit — a worse outcome
+    than refusing to certify. The caller must either narrow the warmup window
+    so it does not straddle an open trade, or accept the divergence via
+    ``allow_warmup_mismatch=True`` (which skips the warmup-matched lane
+    entirely and reports an explicitly untrusted result)."""
+
+
+def _reset_strategy_trade_state_at_boundary(strat: Any, *, date_from: str) -> None:
+    """JD-A-003 (WARNING, confirmed): the warmup-matched fresh lane
+    (``_run_fresh_replay_via_engine``) replays ``[warmup_start_date,
+    date_from)`` through the SAME strategy instance used for
+    ``[date_from, date_to]`` — to keep ACTOR/indicator state warm (the whole
+    point of a warmup-matched replay). But without this reset, the
+    strategy's own TRADE state (cooldowns, daily counters) also survives past
+    ``date_from``, while the cache-eval lane (``_build_strategy_context``)
+    always starts perfectly FLAT and COLD at ``date_from`` (see its
+    ``_current_position = None``, ``_last_eval_ms = 0.0``, ``_last_day = -1``
+    seeding, and a strategy instance's own ``__init__`` defaults for
+    ``_daily_count``/``_last_signal_time``). A cooldown or daily-trade-count
+    booked during the warmup window could then suppress an entry the cache
+    lane still emits at/after ``date_from`` — a false "divergence" that is
+    actually an artifact of this parity check's own warmup lane, not an
+    evaluator bug (the mirror image of the false-MATCH risk this function's
+    docstring warns about: a masked divergence would instead show up as a
+    silent non-report).
+
+    Indicator/actor state (registry, ContextEvaluator cache, MarketMode
+    history, etc.) is intentionally left untouched — only the strategy's own
+    per-instance TRADE bookkeeping is reset, exactly mirroring the cache
+    lane's cold-start contract.
+
+    Fail-closed (not silently force-flattened) when a position is still open
+    at the boundary: forcibly clearing it here would drop it from
+    ``fresh_entry_times`` without any corresponding exit accounting — see
+    ``WarmupPositionStillOpenError``.
+    """
+    if getattr(strat, "_current_position", None) is not None:
+        raise WarmupPositionStillOpenError(
+            "compare_entry_times warmup-matched fresh lane: a position is "
+            f"still OPEN at the date_from={date_from} boundary after the "
+            "warmup replay. Forcibly clearing it would silently drop it "
+            "from fresh_entry_times without exit accounting. Narrow the "
+            "warmup window so it does not straddle an open trade, or pass "
+            "allow_warmup_mismatch=True to skip the warmup-matched lane "
+            "entirely.",
+            day=date_from,
+        )
+    strat._pending_native_exit = None
+    strat._pending_native_entry = None
+    strat._native_open_trade = None
+    strat._daily_count = {}
+    strat._last_day = -1
+    strat._last_signal_time = {}
+
+
 def _run_fresh_replay_via_engine(
     strategy_name: str,
     *,
@@ -886,6 +947,9 @@ def _run_fresh_replay_via_engine(
             if not outcome.ok:
                 raise SpotCheckError(f"Fresh engine warmup replay failed for {day}: {outcome.error}", day=day)
 
+        if warmup_dates:
+            _reset_strategy_trade_state_at_boundary(strat, date_from=date_from)
+
         for day in dates:
             agg_path = data_dir / symbol / "aggTrades" / f"{day}.parquet"
             if not agg_path.exists():
@@ -981,6 +1045,96 @@ def _resolve_chunk_start_day(
     if day_cache is None:
         return None
     return day_cache.metadata.get("chunk_start_day")
+
+
+class MultiChunkRangeError(SpotCheckError):
+    """Raised by ``_assert_single_chunk_range`` (JD-A-004, confirmed WARNING)
+    when the requested ``[date_from, date_to]`` window spans more than one
+    build-time cache chunk.
+
+    ``_resolve_chunk_start_day`` only ever resolves ``chunk_start_day`` for
+    ``date_from``'s cached day. A day later in the requested range that
+    belongs to a DIFFERENT chunk was seeded from ITS OWN chunk's warmup
+    restart at build time — replaying ``[date_from's chunk_start_day, ...]``
+    CONTINUOUSLY through one fresh-lane engine (as
+    ``_run_fresh_replay_via_engine`` does) does not reproduce that later
+    day's actual build-time indicator state. A parity result reported as
+    "trusted" over such a range would be silently comparing the cache lane
+    against a fresh lane that was warmed differently than the cache actually
+    was for part of the range — the opposite of a warmup-matched replay."""
+
+
+def _assert_single_chunk_range(
+    *,
+    cache_dir: Path,
+    symbol: str,
+    date_from: str,
+    date_to: str,
+    execution_mode: str = "compat_fixed_slippage",
+) -> None:
+    """JD-A-004: fail-closed if the requested range spans more than one
+    build-time cache chunk.
+
+    Resolves ``chunk_start_day`` for EVERY requested day (not just
+    ``date_from`` — see ``_resolve_chunk_start_day``) and raises
+    ``MultiChunkRangeError`` the moment a day reports a DIFFERENT
+    ``chunk_start_day`` than ``date_from``'s. Days with no cache entry, or no
+    ``chunk_start_day`` metadata (legacy caches), are skipped here — they are
+    already handled by the existing warmup-mismatch fail-closed path in
+    ``compare_entry_times`` and must not be double-reported.
+
+    A single-chunk range (the common case — one ``build_nautilus_cache`` /
+    ``build_cache_incremental``-style call covering the whole requested
+    window) is unaffected: every requested day shares the same
+    ``chunk_start_day`` and this is a no-op.
+    """
+    from backend_nautilus.backtest.cache import CacheKey, CacheStorage
+    from backend_nautilus.backtest.nautilus_cache_evaluator import (
+        _requested_dates,
+        _resolve_cache_context,
+    )
+
+    context = _resolve_cache_context(
+        symbol=symbol,
+        execution_mode=execution_mode,
+        imbalance_warmup_enabled=False,
+        imbalance_warmup_lookback_days=0,
+    )
+    storage = CacheStorage(Path(cache_dir))
+
+    reference_chunk_start: str | None = None
+    for day in _requested_dates(date_from, date_to):
+        key = CacheKey(
+            date=day,
+            symbol=context.symbol,
+            code_hash=context.code_hash,
+            actor_plan_hash=context.actor_plan_hash,
+            execution_mode=context.execution_mode,
+            engine_order_hash=context.engine_order_hash,
+        )
+        day_cache = storage.load(key)
+        if day_cache is None:
+            continue
+        chunk_start = day_cache.metadata.get("chunk_start_day")
+        if chunk_start is None:
+            continue
+        if day == date_from:
+            reference_chunk_start = chunk_start
+            continue
+        if reference_chunk_start is not None and chunk_start != reference_chunk_start:
+            raise MultiChunkRangeError(
+                f"compare_entry_times: requested range [{date_from}, {date_to}] "
+                f"spans more than one build-time cache chunk — day {day} was "
+                f"built from chunk_start_day={chunk_start!r}, but date_from="
+                f"{date_from} was built from chunk_start_day="
+                f"{reference_chunk_start!r}. A warmup-matched fresh replay "
+                "cannot honor both chunks' warmup windows in a single "
+                "continuous engine run. Split the comparison per chunk "
+                "(one compare_entry_times call per chunk's date range) "
+                "instead of requesting a range that straddles chunk "
+                "boundaries.",
+                day=day,
+            )
 
 
 def compare_entry_times(
@@ -1113,6 +1267,15 @@ def compare_entry_times(
     # warmup-replay parameter and keeps the old fail-closed behavior.
     warmup_start_date: str | None = None
     if warmup_mismatch and fresh_lane == "engine":
+        # JD-A-004: fail-closed BEFORE building a warmup-matched replay if the
+        # requested range spans more than one build-time cache chunk — see
+        # MultiChunkRangeError docstring. Must run first: a multi-chunk range
+        # would otherwise silently pass the single-chunk warmup match below
+        # and get reported as a trusted result for days it does not actually
+        # cover.
+        _assert_single_chunk_range(
+            cache_dir=cache_dir, symbol=symbol, date_from=date_from, date_to=date_to,
+        )
         warmup_start_date = _resolve_chunk_start_day(
             cache_dir=cache_dir, symbol=symbol, date_from=date_from
         )
