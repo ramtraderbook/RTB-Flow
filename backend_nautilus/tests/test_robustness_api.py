@@ -480,3 +480,229 @@ def test_prune_jobs_deletes_orphaned_output_and_log_files(tmp_path):
             assert job.log_path.exists()
     finally:
         routes_mod._JOBS.clear()
+
+
+# ── ENTREGA 1: granular analysis selection (--analyses) ─────────────────────
+
+
+def _capture_popen():
+    """Returns (fake_popen, captured) where captured['cmd'] holds the argv."""
+    captured: dict = {}
+
+    def fake_popen(cmd, **kwargs):
+        captured["cmd"] = cmd
+        proc = MagicMock()
+        proc.pid = 90001
+        return proc
+
+    return fake_popen, captured
+
+
+def test_run_unknown_analysis_name_returns_422(client):
+    """An unknown analysis name is rejected at the API boundary (422), never
+    left to explode the subprocess."""
+    body = {"source_dir": FIXTURE_DIR, "n_trials": 10, "analyses": ["bootstrap", "bogus"]}
+    resp = client.post(f"{_BASE}/run", json=body)
+    assert resp.status_code == 422
+    assert "bogus" in resp.text
+
+
+def test_run_empty_analyses_list_returns_422(client):
+    """An explicit empty analyses list is rejected (422) — distinct from
+    omitting the field (which means all five)."""
+    body = {"source_dir": FIXTURE_DIR, "n_trials": 10, "analyses": []}
+    resp = client.post(f"{_BASE}/run", json=body)
+    assert resp.status_code == 422
+
+
+def test_run_valid_analyses_subset_reaches_argv(client, tmp_path):
+    """A valid subset is forwarded as `--analyses bootstrap,montecarlo`."""
+    import backend_nautilus.api.robustness_routes as routes_mod
+
+    fake_popen, captured = _capture_popen()
+    with (
+        patch.object(routes_mod, "_LOGS_DIR", tmp_path),
+        patch.object(routes_mod, "_RESULTS_ROOT", os.path.dirname(FIXTURE_DIR)),
+        patch("subprocess.Popen", side_effect=fake_popen),
+    ):
+        body = {"source_dir": FIXTURE_DIR, "analyses": ["bootstrap", "montecarlo"]}
+        resp = client.post(f"{_BASE}/run", json=body)
+        assert resp.status_code == 200, resp.text
+
+    cmd = captured["cmd"]
+    idx = cmd.index("--analyses")
+    assert cmd[idx + 1] == "bootstrap,montecarlo"
+
+
+def test_run_n_trials_omitted_when_dsr_deselected_returns_200_and_no_flag(client, tmp_path):
+    """DSR NOT in the selection -> n_trials may be omitted (200), and the
+    subprocess argv must NOT carry a `--n-trials` flag."""
+    import backend_nautilus.api.robustness_routes as routes_mod
+
+    fake_popen, captured = _capture_popen()
+    with (
+        patch.object(routes_mod, "_LOGS_DIR", tmp_path),
+        patch.object(routes_mod, "_RESULTS_ROOT", os.path.dirname(FIXTURE_DIR)),
+        patch("subprocess.Popen", side_effect=fake_popen),
+    ):
+        body = {"source_dir": FIXTURE_DIR, "analyses": ["bootstrap", "montecarlo", "pbo", "whatif"]}
+        resp = client.post(f"{_BASE}/run", json=body)
+        assert resp.status_code == 200, resp.text
+
+    assert "--n-trials" not in captured["cmd"]
+    assert "--analyses" in captured["cmd"]
+
+
+def test_run_n_trials_required_when_dsr_explicitly_selected_returns_422(client):
+    """DSR explicitly in the selection without n_trials -> 422, and the error
+    must name DSR (honesty guard, stats/dsr.py REGLA DE ORO)."""
+    body = {"source_dir": FIXTURE_DIR, "analyses": ["dsr", "bootstrap"]}
+    resp = client.post(f"{_BASE}/run", json=body)
+    assert resp.status_code == 422
+    assert "dsr" in resp.text.lower()
+
+
+def test_run_n_trials_below_2_with_dsr_deselected_still_422(client):
+    """n_trials<2 is ALWAYS an error even when DSR is not selected (a present
+    value must be valid)."""
+    body = {"source_dir": FIXTURE_DIR, "n_trials": 1, "analyses": ["bootstrap"]}
+    resp = client.post(f"{_BASE}/run", json=body)
+    assert resp.status_code == 422
+
+
+def test_default_selection_argv_has_no_cache_flag(client, tmp_path):
+    """FIDELITY: the robustness feed must NEVER carry a Cribado cache flag
+    (post-processing has no replay, but assert it for parity with WFO/Scen)."""
+    import backend_nautilus.api.robustness_routes as routes_mod
+
+    fake_popen, captured = _capture_popen()
+    with (
+        patch.object(routes_mod, "_LOGS_DIR", tmp_path),
+        patch.object(routes_mod, "_RESULTS_ROOT", os.path.dirname(FIXTURE_DIR)),
+        patch("subprocess.Popen", side_effect=fake_popen),
+    ):
+        body = {"source_dir": FIXTURE_DIR, "n_trials": 10}
+        resp = client.post(f"{_BASE}/run", json=body)
+        assert resp.status_code == 200, resp.text
+
+    assert "--use-nautilus-cache" not in captured["cmd"]
+    assert not any("cache" in str(tok).lower() for tok in captured["cmd"])
+
+
+# ── ENTREGA 3: cancel + list jobs ────────────────────────────────────────────
+
+
+def _launch_blocking_job(client, tmp_path, release):
+    """Launch a robustness job whose subprocess.wait() blocks on `release`."""
+    import backend_nautilus.api.robustness_routes as routes_mod
+
+    mock_proc = MagicMock()
+    mock_proc.pid = 91001
+    mock_proc.wait = MagicMock(side_effect=lambda: (release.wait(timeout=10), 0)[1])
+
+    with (
+        patch.object(routes_mod, "_LOGS_DIR", tmp_path),
+        patch.object(routes_mod, "_RESULTS_ROOT", os.path.dirname(FIXTURE_DIR)),
+        patch("subprocess.Popen", return_value=mock_proc),
+    ):
+        body = {"source_dir": FIXTURE_DIR, "n_trials": 10}
+        resp = client.post(f"{_BASE}/run", json=body)
+    assert resp.status_code == 200, resp.text
+    return resp.json()["job_id"], mock_proc
+
+
+def test_cancel_running_job_marks_cancelled(client, tmp_path):
+    import backend_nautilus.api.robustness_routes as routes_mod
+
+    routes_mod._JOBS.clear()
+    release = threading.Event()
+    try:
+        job_id, mock_proc = _launch_blocking_job(client, tmp_path, release)
+
+        cancel_resp = client.post(f"{_BASE}/cancel/{job_id}")
+        assert cancel_resp.status_code == 200, cancel_resp.text
+        assert cancel_resp.json()["status"] == "cancelled"
+        # The subprocess was actually terminated.
+        assert mock_proc.terminate.called
+
+        status_resp = client.get(f"{_BASE}/status/{job_id}")
+        assert status_resp.json()["status"] == "cancelled"
+    finally:
+        release.set()
+        routes_mod._JOBS.clear()
+
+
+def test_cancel_is_idempotent_on_terminal_job(client, tmp_path):
+    import backend_nautilus.api.robustness_routes as routes_mod
+
+    routes_mod._JOBS.clear()
+    release = threading.Event()
+    try:
+        job_id, _ = _launch_blocking_job(client, tmp_path, release)
+        first = client.post(f"{_BASE}/cancel/{job_id}")
+        assert first.status_code == 200
+        # Second cancel on the now-terminal (cancelled) job -> still 200, same state.
+        second = client.post(f"{_BASE}/cancel/{job_id}")
+        assert second.status_code == 200
+        assert second.json()["status"] == "cancelled"
+    finally:
+        release.set()
+        routes_mod._JOBS.clear()
+
+
+def test_cancel_missing_job_returns_404(client):
+    resp = client.post(f"{_BASE}/cancel/nonexistent_job_xyz")
+    assert resp.status_code == 404
+
+
+def test_list_jobs_ordered_and_reflects_cancel(client, tmp_path):
+    import backend_nautilus.api.robustness_routes as routes_mod
+
+    routes_mod._JOBS.clear()
+    release = threading.Event()
+    try:
+        job_id, _ = _launch_blocking_job(client, tmp_path, release)
+
+        jobs_resp = client.get(f"{_BASE}/jobs")
+        assert jobs_resp.status_code == 200
+        jobs = jobs_resp.json()
+        assert len(jobs) == 1
+        assert jobs[0]["job_id"] == job_id
+        assert jobs[0]["status"] == "running"
+        assert "created_at" in jobs[0]
+        assert jobs[0]["source_dir"] == os.path.realpath(FIXTURE_DIR)
+
+        client.post(f"{_BASE}/cancel/{job_id}")
+        jobs_after = client.get(f"{_BASE}/jobs").json()
+        assert jobs_after[0]["status"] == "cancelled"
+        assert jobs_after[0]["ended_at"] is not None
+    finally:
+        release.set()
+        routes_mod._JOBS.clear()
+
+
+def test_list_jobs_newest_first(client, tmp_path):
+    """GET /jobs is ordered most-recent-first by created_at."""
+    import backend_nautilus.api.robustness_routes as routes_mod
+
+    routes_mod._JOBS.clear()
+    try:
+        # Two completed jobs (mock proc returns 0 immediately).
+        mock_proc = MagicMock()
+        mock_proc.pid = 92001
+        mock_proc.wait = MagicMock(return_value=0)
+        with (
+            patch.object(routes_mod, "_LOGS_DIR", tmp_path),
+            patch.object(routes_mod, "_RESULTS_ROOT", os.path.dirname(FIXTURE_DIR)),
+            patch("subprocess.Popen", return_value=mock_proc),
+        ):
+            body = {"source_dir": FIXTURE_DIR, "n_trials": 10}
+            first = client.post(f"{_BASE}/run", json=body).json()["job_id"]
+            time.sleep(0.01)
+            second = client.post(f"{_BASE}/run", json=body).json()["job_id"]
+
+        jobs = client.get(f"{_BASE}/jobs").json()
+        ids = [j["job_id"] for j in jobs]
+        assert ids.index(second) < ids.index(first)
+    finally:
+        routes_mod._JOBS.clear()

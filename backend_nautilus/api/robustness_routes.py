@@ -37,15 +37,26 @@ import subprocess
 import sys
 import time
 import uuid
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
 
 from fastapi import APIRouter, HTTPException
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
+
+from backend_nautilus.analysis.runner import ALL_ANALYSES
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/robustness")
+
+# Estado terminal `cancelled` (NUEVO, distinto de done/error) via POST /cancel.
+_TERMINAL_STATUSES = ("done", "error", "cancelled")
+
+
+def _utc_iso() -> str:
+    """Timestamp UTC ISO-8601 (con microsegundos) para created_at/ended_at."""
+    return datetime.now(timezone.utc).isoformat()
 
 # ── Constants ────────────────────────────────────────────────────────────────
 
@@ -96,11 +107,12 @@ class _RobustnessJob:
         self,
         job_id: str,
         source_dir: str,
-        n_trials: int,
+        n_trials: Optional[int],
         seed: int,
         n_resamples: int,
         n_permutations: int,
         capital: Optional[float],
+        analyses: Optional[list[str]] = None,
     ):
         self.job_id = job_id
         self.source_dir = source_dir
@@ -109,20 +121,44 @@ class _RobustnessJob:
         self.n_resamples = n_resamples
         self.n_permutations = n_permutations
         self.capital = capital
+        self.analyses = analyses
 
         self.status = "running"
         self.returncode: Optional[int] = None
         self.error: Optional[str] = None
         self.started_at: float = 0.0
         self.finished_at: float = 0.0
+        # ISO-8601 UTC — created_at al construir, ended_at al llegar a terminal.
+        self.created_at: str = _utc_iso()
+        self.ended_at: Optional[str] = None
         self.output_path: Optional[Path] = None
         self.log_path: Optional[Path] = None
         self.proc: Optional[subprocess.Popen] = None
+        # Set por cancel() antes de terminar el proceso: el watcher conserva
+        # `cancelled` en vez de derivar `error` del rc no-cero.
+        self.cancelled: bool = False
 
     def to_status_dict(self) -> dict:
         out = {
             "job_id": self.job_id,
             "status": self.status,
+        }
+        if self.returncode is not None:
+            out["returncode"] = self.returncode
+        if self.error is not None:
+            out["error"] = self.error
+        return out
+
+    def to_list_dict(self) -> dict:
+        """Vista para `GET /jobs`: estado + timestamps + metadata conocida."""
+        out: dict = {
+            "job_id": self.job_id,
+            "status": self.status,
+            "created_at": self.created_at,
+            "ended_at": self.ended_at,
+            "source_dir": self.source_dir,
+            "n_trials": self.n_trials,
+            "analyses": self.analyses,
         }
         if self.returncode is not None:
             out["returncode"] = self.returncode
@@ -167,10 +203,17 @@ def _prune_jobs() -> None:
 
 class RunBody(BaseModel):
     source_dir: str
-    # REQUIRED — no default. Absence -> HTTP 422 (honesty guard). ge=2 (G7,
-    # judgment-day round 1): n_trials<2 saturates DSR to a degenerate value
-    # (see stats/dsr.py's n_trials<2 guard) — reject at the boundary.
-    n_trials: int = Field(ge=2)
+    # CONDITIONALLY required (no longer an unconditional Field(ge=2)): it is the
+    # DSR deflation input. A silent default would inflate the Deflated Sharpe
+    # Ratio to ~1.0 ("no overfitting") — the worst lie this module could tell
+    # (see stats/dsr.py §"REGLA DE ORO"). The rule is NOT relaxed, only made
+    # conditional to DSR actually running — enforced in the model_validator
+    # below. A present-but-<2 value is ALWAYS an error (degenerate DSR).
+    n_trials: Optional[int] = None
+    # None (field omitted) = all five analyses (backward-compat for old clients).
+    # A subset of {bootstrap,montecarlo,dsr,pbo,whatif}; empty list / unknown
+    # name -> 422 (validated below, never left to explode the subprocess).
+    analyses: Optional[list[str]] = None
     seed: int = 42
     # GROUP E2 (judgment-day round 3): n_resamples/n_permutations = 0 used
     # to reach `np.percentile` on an empty distribution downstream
@@ -178,6 +221,47 @@ class RunBody(BaseModel):
     n_resamples: int = Field(default=10_000, ge=1)
     n_permutations: int = Field(default=10_000, ge=1)
     capital: Optional[float] = None
+
+    @model_validator(mode="after")
+    def _validate_analyses_and_n_trials(self) -> "RunBody":
+        """Valida la seleccion de analisis y la regla condicional de n_trials.
+
+        Espeja la validacion autoritativa de `runner._normalize_analyses` +
+        la regla de oro del DSR, pero en el borde HTTP (422) para no dejar que
+        el subprocess explote con un error opaco.
+        """
+        # Seleccion efectiva: None -> los cinco (incluye DSR).
+        if self.analyses is None:
+            selected = set(ALL_ANALYSES)
+        else:
+            selected = set(self.analyses)
+            if not selected:
+                raise ValueError(
+                    "analyses selection is empty — pick at least one of "
+                    f"{sorted(ALL_ANALYSES)} or omit the field for all five."
+                )
+            unknown = selected - set(ALL_ANALYSES)
+            if unknown:
+                raise ValueError(
+                    f"unknown analyses {sorted(unknown)} — valid names are "
+                    f"{sorted(ALL_ANALYSES)}."
+                )
+
+        # n_trials < 2 -> SIEMPRE error (DSR degenerado, ver stats/dsr.py).
+        if self.n_trials is not None and self.n_trials < 2:
+            raise ValueError(
+                f"n_trials must be >= 2 (got {self.n_trials}) — n_trials<2 makes "
+                "the Deflated Sharpe Ratio degenerate/undefined (see stats/dsr.py)."
+            )
+
+        # DSR en la seleccion efectiva -> n_trials es REQUERIDO.
+        if "dsr" in selected and self.n_trials is None:
+            raise ValueError(
+                "n_trials is required when 'dsr' is selected (the default "
+                "selection includes it) — omitting it dishonestly inflates the "
+                "Deflated Sharpe Ratio (see stats/dsr.py)."
+            )
+        return self
 
 
 @router.post("/run")
@@ -229,6 +313,7 @@ async def run_robustness(body: RunBody) -> dict:
         n_resamples=body.n_resamples,
         n_permutations=body.n_permutations,
         capital=body.capital,
+        analyses=body.analyses,
     )
     _JOBS[job_id] = job
     _prune_jobs()
@@ -257,12 +342,20 @@ async def run_robustness(body: RunBody) -> dict:
         nautilus_python,
         str(_CLI_SCRIPT),
         "--input", resolved_source,
-        "--n-trials", str(body.n_trials),
         "--seed", str(body.seed),
         "--n-resamples", str(body.n_resamples),
         "--n-permutations", str(body.n_permutations),
         "--output", str(job.output_path),
     ]
+    # --n-trials solo cuando esta presente: es opcional en el body (requerido
+    # solo si DSR corre, ya validado). Omitirlo deja que el CLI aplique su
+    # propia regla condicional (default None, ignorado si DSR no esta).
+    if body.n_trials is not None:
+        cmd.extend(["--n-trials", str(body.n_trials)])
+    # --analyses solo cuando el cliente pidio un subconjunto explicito; None
+    # (omitido) preserva el default del CLI = los cinco.
+    if body.analyses is not None:
+        cmd.extend(["--analyses", ",".join(body.analyses)])
     if body.capital is not None:
         cmd.extend(["--capital", str(body.capital)])
     env = {**os.environ, "PYTHONIOENCODING": "utf-8"}
@@ -299,7 +392,11 @@ async def run_robustness(body: RunBody) -> dict:
             rc = await asyncio.to_thread(proc.wait)
             job.finished_at = time.time()
             job.returncode = rc
-            if rc == 0:
+            # Una cancelacion explicita gana sobre el rc no-cero del proceso
+            # terminado — es el estado terminal `cancelled`, no `error`.
+            if job.cancelled:
+                job.status = "cancelled"
+            elif rc == 0:
                 job.status = "done"
             else:
                 job.status = "error"
@@ -314,10 +411,13 @@ async def run_robustness(body: RunBody) -> dict:
                 else:
                     job.error = f"Subprocess exited with code {rc}"
         except Exception as exc:
-            job.status = "error"
-            job.error = str(exc)
+            job.status = "cancelled" if job.cancelled else "error"
+            if not job.cancelled:
+                job.error = str(exc)
             job.finished_at = time.time()
         finally:
+            if job.ended_at is None:
+                job.ended_at = _utc_iso()
             try:
                 fh.close()
             except Exception:
@@ -366,3 +466,59 @@ async def get_job_result(job_id: str) -> dict:
             return json.load(fh)
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"Failed to load result: {exc}")
+
+
+@router.post("/cancel/{job_id}")
+async def cancel_job(job_id: str) -> dict:
+    """Cancela un job de robustez en curso: termina el subprocess y lo marca
+    `cancelled`.
+
+    - Job inexistente -> 404.
+    - Job ya terminal (done/error/cancelled) -> idempotente: devuelve su estado
+      sin error.
+    - Job `running` -> marca `cancelled` ANTES de `terminate()` (para que el
+      watcher no lo confunda con `error`), termina el proceso y limpia el JSON
+      de salida parcial.
+    """
+    job = _JOBS.get(job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail=f"Job '{job_id}' not found")
+    if job.status in _TERMINAL_STATUSES:
+        return job.to_status_dict()
+
+    # Marcar ANTES de terminar: el watcher lee este flag al desbloquearse
+    # `proc.wait()` y conserva `cancelled` en vez de derivar `error` del rc.
+    job.cancelled = True
+    if job.proc is not None:
+        # Windows: terminate() == TerminateProcess (inmediato). Desbloquea el
+        # `proc.wait()` del watcher, que corre su done-callback y se descarta
+        # de `_BACKGROUND_TASKS` (no queda huerfano ni colgado).
+        try:
+            job.proc.terminate()
+        except Exception:
+            pass
+    job.status = "cancelled"
+    job.finished_at = time.time()
+    if job.ended_at is None:
+        job.ended_at = _utc_iso()
+
+    # Limpieza best-effort del JSON de salida parcial (el CLI lo escribe al
+    # final; en una cancelacion mid-run normalmente ni existe). El log se
+    # conserva para debug; el pruning lo borra al evictar el job.
+    if job.output_path is not None:
+        try:
+            Path(job.output_path).unlink(missing_ok=True)
+        except OSError:
+            pass
+
+    logger.info("Robustness job %s cancelled by operator", job_id)
+    return job.to_status_dict()
+
+
+@router.get("/jobs")
+async def list_jobs() -> list[dict]:
+    """Lista los jobs de robustez conocidos EN MEMORIA del store, mas reciente
+    primero (habilita reattach/historial en la UI). Un reinicio del backend los
+    pierde — refleja honestamente solo lo que el store sabe, sin persistencia."""
+    jobs = sorted(_JOBS.values(), key=lambda j: j.created_at, reverse=True)
+    return [j.to_list_dict() for j in jobs]
