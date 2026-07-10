@@ -382,6 +382,26 @@ rechaza. Guard TOCTOU: al remover y re-adquirir un marker stale, el código capt
 y retorna `False` en vez de crashear. **Tests:** `test_writer_marker_created_on_start`,
 `test_writer_marker_released_on_stop`, `test_start_fails_when_marker_held_by_live_process`.
 
+**Liveness tri-estado FAIL-CLOSED (fix B1/B2 del 8h report — aplica a AMBOS recorders,
+DepthHF y L2Raw):** la liveness del PID holder del marker se sondea con el helper compartido
+`backend/utils/process_liveness.py` (`pid_liveness_async`), que retorna `True`/`False`/`None`.
+`None` (indeterminado: la sonda lanzó, expiró o `tasklist` devolvió rc != 0) DEBE tratarse como
+"marker ocupado" ⇒ `start()` se rechaza sin tocar el marker. Solo un `False` confirmado (sonda
+limpia, PID ausente) habilita el barrido — el sweep de PID muerto sigue funcionando igual (el
+supervisor depende de eso para recuperarse de hard kills). La sonda es cross-platform (Windows:
+`tasklist` con chequeo de rc + match exacto del campo PID en CSV; POSIX: `os.kill(pid, 0)` con
+`PermissionError` ⇒ vivo) y corre **off-loop** (`asyncio.to_thread`) para no congelar el event
+loop durante un recycle (antes: 2,3–3,4 s de `[LOOP-LAG]` por `subprocess.run` inline).
+Consecuencia operativa del fail-closed: un glitch transitorio de la sonda demora el arranque del
+recorder, pero el supervisor reintenta `/start` 3 veces cada 5 s (`RECORDER_RETRY_COUNT`/
+`RECORDER_RETRY_WAIT_S` en `_ensure_recorder`/`_ensure_l2_raw_recorder`), así que es recuperable.
+`scripts/supervisor.py` mantiene su PROPIA copia Windows-only de la sonda (`_pid_liveness`, fix
+C1) porque es un script standalone sin `backend.*` importable — ambas copias se cross-referencian
+en comentarios; si cambiás la semántica en una, revisá la otra.
+**Tests:** `backend/tests/test_process_liveness.py` (helper) y
+`backend/tests/test_recorder_writer_marker_liveness.py` (fail-closed + preservación del marker +
+alive-rechaza + dead-readquiere + no bloqueo del loop, parametrizado sobre ambos recorders).
+
 ### I-8: DepthHF Sidecar Visibility
 
 Los Parquet sidecar (`*recovery_*.parquet`) de crash recovery DEBEN reportarse al operador para
