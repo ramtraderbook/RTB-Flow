@@ -58,9 +58,8 @@ _INDICATOR_META: dict[str, tuple[str, bool]] = {
     "cvd_percentile":               ("CVD",            True),
     # ── Delta ──────────────────────────────────────────────────────────────
     "delta":                        ("Delta",          True),
-    "delta_closed":                 ("Delta",          True),
-    "delta_buy_vol":                ("Delta",          True),
-    "delta_sell_vol":               ("Delta",          True),
+    "delta_buy_volume":             ("Delta",          True),
+    "delta_sell_volume":            ("Delta",          True),
     "delta_accum_24bars":           ("Delta",          True),
     "delta_accum_24bars_n":         ("Delta",          True),
     "delta_direction":              ("Delta",          True),
@@ -115,7 +114,6 @@ _INDICATOR_META: dict[str, tuple[str, bool]] = {
     "absorption_detected":          ("Absorción",      True),
     "absorption_type":              ("Absorción",      True),
     "absorption_strength":          ("Absorción",      True),
-    "absorption_signal":            ("Absorción",      True),
     "absorption_consecutive":       ("Absorción",      True),
     # ── Imbalance ──────────────────────────────────────────────────────────
     "imbalance_stacked_buy":        ("Imbalance",      True),
@@ -125,10 +123,15 @@ _INDICATOR_META: dict[str, tuple[str, bool]] = {
     "liq_long_vol":                 ("Liquidaciones",  True),
     "liq_short_vol":                ("Liquidaciones",  True),
     "liq_dominant":                 ("Liquidaciones",  True),
-    "liq_cascade":                  ("Liquidaciones",  True),
+    # Cascada: GLOBAL (ventana 60s), sin variante por TF — no existe
+    # "liq_cascade_{tf}", así que estas 3 claves se registran SIN sufijo de
+    # TF (lookup directo en _resolve_indicator, no vía _normalize_indicator_key).
+    "liq_cascade_active":           ("Liquidaciones",  True),
+    "liq_cascade_direction":        ("Liquidaciones",  True),
+    "liq_cascade_volume":           ("Liquidaciones",  True),
     # ── Trapped / Sweeps / Whales ──────────────────────────────────────────
-    "trapped_longs":                ("Trapped Traders", True),
-    "trapped_shorts":               ("Trapped Traders", True),
+    "trapped_longs_zones":          ("Trapped Traders", True),
+    "trapped_shorts_zones":         ("Trapped Traders", True),
     "sweeps_recent":                ("Sweeps",         True),
     "aggressive_recent_whales":     ("Órdenes Agresivas", True),
     # ── Volume Profile ─────────────────────────────────────────────────────
@@ -252,7 +255,7 @@ _KNOWN_TFS = ["1D", "4h", "1h", "15m", "5m", "1W", "1M"]
 
 # ── Indicadores de tipo lista/dict que no tienen valor escalar útil ─────────────
 _LIST_INDICATORS = frozenset({
-    "trapped_longs", "trapped_shorts", "sweeps_recent",
+    "trapped_longs_zones", "trapped_shorts_zones", "sweeps_recent",
     "aggressive_recent_whales", "naked_vpocs_daily", "naked_vpocs_weekly",
     "naked_vpocs_monthly", "oi_divergence", "oi_flush", "net_divergence",
     "zone_analysis", "bid_walls", "ask_walls", "nearest_support",
@@ -271,9 +274,11 @@ _INDICATOR_DESCRIPTIONS: dict[str, str] = {
     "cvd":                      "CVD acumulado",
     "cvd_divergence":           "Divergencia CVD vs precio",
     "cvd_divergence_strength":  "Fuerza de la divergencia CVD",
-    "cvd_divergence_bars":      "Barras de duración de la divergencia CVD",
+    "cvd_divergence_bars":      "Barras transcurridas desde el pivote de la divergencia CVD",
     "cvd_percentile":           "Percentil del CVD (posicional, dentro del ciclo)",
     "delta":                    "Delta actual de la barra",
+    "delta_buy_volume":         "Volumen comprador de la última barra cerrada",
+    "delta_sell_volume":        "Volumen vendedor de la última barra cerrada",
     "delta_accum_24bars":       "Delta acumulado 24 barras",
     "delta_direction":          "Dirección del delta",
     "delta_percentile":         "Percentil del delta (distribucional, vs barras previas)",
@@ -295,14 +300,13 @@ _INDICATOR_DESCRIPTIONS: dict[str, str] = {
     "net_divergence":           "Divergencia Net Positions vs precio",
     "net_percentile_7d":        "Percentil del ratio L/S en 7 días",
     "absorption_detected":      "Absorción detectada",
-    "absorption_signal":        "Señal de absorción (continuación/reversión)",
-    "absorption_strength":      "Fuerza de la absorción",
+    "absorption_strength":      "Fuerza de la absorción (percentil del cluster activo)",
     "imbalance_stacked_buy":    "Imbalance stacked buy activo",
     "imbalance_stacked_sell":   "Imbalance stacked sell activo",
-    "liq_cascade":              "Cascada de liquidaciones activa",
+    "liq_cascade_active":       "Cascada de liquidaciones activa (global, ventana 60s)",
     "liq_dominant":             "Dominancia de liquidaciones (longs/shorts)",
-    "trapped_longs":            "Traders longs atrapados",
-    "trapped_shorts":           "Traders shorts atrapados",
+    "trapped_longs_zones":      "Zonas de traders longs atrapados",
+    "trapped_shorts_zones":     "Zonas de traders shorts atrapados",
     "sweeps_recent":            "Sweeps de liquidez recientes",
     "vpoc":                     "VPOC (Punto de Control de Volumen)",
     "vwap_session":             "VWAP de sesión",

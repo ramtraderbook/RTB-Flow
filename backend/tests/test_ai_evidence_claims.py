@@ -6,6 +6,12 @@ from backend.ai_analysis.response_parser import AnalysisResponseParser
 
 
 def _minimal_snapshot() -> dict:
+    # Keys reales que `MarketDataCollector.collect()` produce hoy (ver
+    # collector.py) — `absorption_signal_4h`/`trapped_longs`/`ohlcv_4h_close`
+    # eran nombres fantasma sin productor y ya fueron removidos del pipeline;
+    # se reemplazan acá por sus equivalentes reales (`absorption_type_4h`,
+    # `trapped_longs_zones_4h`) para que el fixture deje de aceptar claves
+    # muertas por accidente.
     return {
         "cvd_4h": -1250.5,
         "cvd_divergence_4h": "BEARISH",
@@ -13,12 +19,11 @@ def _minimal_snapshot() -> dict:
         "oi_current": 98_500.0,
         "oi_change_day_pct": -1.2,
         "absorption_detected_4h": True,
-        "absorption_signal_4h": "REVERSAL",
+        "absorption_type_4h": "COMPRADORA",
         "vpoc_4h": 95_200.0,
-        "trapped_longs": [{"price": 95100, "qty": 0.5}],
+        "trapped_longs_zones_4h": [{"level": 95100, "buy_vol": 0.5}],
         "funding_rate": 0.0003,
         "volume_4h_regime": "HIGH",
-        "ohlcv_4h_close": 95400.0,
     }
 
 
@@ -55,12 +60,14 @@ def test_extracts_claims_from_claude_text_not_snapshot_dump():
 
     indicators = {b["indicator"] for b in blocks}
     assert "cvd_divergence_4h" in indicators or "cvd_4h" in indicators
-    assert "absorption_detected_4h" in indicators or "absorption_signal_4h" in indicators
+    # `absorption_signal_4h` es un nombre fantasma sin productor (removido del
+    # pipeline) — el real es `absorption_detected_4h`; ya no aceptar el
+    # fantasma como alternativa válida.
+    assert "absorption_detected_4h" in indicators
     assert "vpoc_4h" in indicators or "footprint_vpoc_4h" in indicators
 
-    # No debe incluir indicadores no mencionados (ej: trapped, ohlcv close)
-    assert "trapped_longs" not in indicators
-    assert "ohlcv_4h_close" not in indicators
+    # No debe incluir indicadores no mencionados (ej: trapped)
+    assert "trapped_longs_zones_4h" not in indicators
 
 
 def test_claim_is_real_sentence_not_generic_description():
@@ -279,3 +286,50 @@ def test_delta_rule_does_not_fire_on_volume_or_trades_percentile_sentences():
         indicators = {b["indicator"] for b in blocks}
         assert "delta_percentile_4h" not in indicators, sentence
         assert "delta_abs_percentile_4h" not in indicators, sentence
+
+
+# ── J3 — la regla de liquidaciones ponía `liq_cascade_active` PRIMERO ──────
+#
+# `liq_cascade_active` es un bool GLOBAL (ventana 60s) que NUNCA es None —
+# encabezando la lista de base_keys, `_pick_snapshot_key` (primer non-None
+# gana) lo elegía SIEMPRE para cualquier claim de liquidaciones, dejando las
+# claves per-TF (`liq_dominant`/`liq_long_vol`/`liq_short_vol`) inalcanzables
+# — incluso para un claim de VOLUMEN por TF que nada tenía que ver con la
+# cascada global.
+
+
+def test_liquidation_volume_claim_resolves_per_tf_key_not_cascade_bool():
+    """Con `liq_long_vol_4h` presente, un claim de VOLUMEN de liquidaciones en
+    4H debe resolver a la clave per-TF — no al bool global de cascada. Este
+    test FALLA contra el orden viejo de `base_keys`
+    (`("liq_cascade_active", "liq_dominant", "liq_long_vol", "liq_short_vol")`):
+    `liq_cascade_active` (bool, nunca None) ganaba siempre.
+    """
+    resolver = AnalysisResponseParser()
+    snapshot = {"liq_long_vol_4h": 123.4, "liq_cascade_active": False}
+    blocks = extract_evidence_blocks_from_text(
+        "Las liquidaciones de longs en 4H fueron masivas.",
+        snapshot,
+        resolve_indicator=resolver._resolve_indicator,
+        format_value=resolver._format_value,
+    )
+    indicators = {b["indicator"] for b in blocks}
+    assert "liq_long_vol_4h" in indicators
+    assert "liq_cascade_active" not in indicators
+
+
+def test_liquidation_cascade_claim_still_resolves_cascade_bool():
+    """Un claim que SÍ menciona "cascada" debe seguir resolviendo el bool
+    global de cascada — la regla dedicada para cascada no debe romperse por
+    el reordenamiento del volumen per-TF.
+    """
+    resolver = AnalysisResponseParser()
+    snapshot = {"liq_cascade_active": True, "liq_long_vol_4h": 5.0}
+    blocks = extract_evidence_blocks_from_text(
+        "Se detectó una cascada de liquidaciones en el mercado.",
+        snapshot,
+        resolve_indicator=resolver._resolve_indicator,
+        format_value=resolver._format_value,
+    )
+    indicators = {b["indicator"] for b in blocks}
+    assert "liq_cascade_active" in indicators

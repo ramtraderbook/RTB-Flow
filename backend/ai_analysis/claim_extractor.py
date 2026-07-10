@@ -82,7 +82,7 @@ _CONCEPT_RULES: tuple[_ConceptRule, ...] = (
     _ConceptRule(re.compile(r"divergencia.{0,30}\bOI\b|\bOI\b.{0,30}diverg|flush", re.I), ("oi_divergence", "oi_flush")),
     _ConceptRule(
         re.compile(r"absorci[oó]n", re.I),
-        ("absorption_detected", "absorption_signal", "absorption_strength", "absorption_type"),
+        ("absorption_detected", "absorption_strength", "absorption_type"),
     ),
     _ConceptRule(
         re.compile(r"imbalance|desequilibrio\s+stacked|stacked\s+(?:buy|sell)", re.I),
@@ -104,11 +104,24 @@ _CONCEPT_RULES: tuple[_ConceptRule, ...] = (
         re.compile(r"order\s+book|profundidad\s+.{0,15}libro|ob\s+depth", re.I),
         ("ob_depth_ratio_1pct", "ob_depth_ratio_2pct", "ob_depth_ratio_5pct", "ob_depth_pressure"),
     ),
+    # Cascada (ventana GLOBAL de 60s, sin variante por TF): regla dedicada,
+    # matcheada por un patrón específico de cascada — no comparte base_keys
+    # con la regla de volumen/lado de abajo.
     _ConceptRule(
-        re.compile(r"liquidaciones?|liq\s+cascade|cascada", re.I),
-        ("liq_cascade", "liq_dominant", "liq_long_vol", "liq_short_vol"),
+        re.compile(r"cascada(?:\s+de\s+liquidaci\w*)?|liq\s+cascade", re.I),
+        ("liq_cascade_active",),
     ),
-    _ConceptRule(re.compile(r"trapped|atrapad[oa]s?", re.I), ("trapped_longs", "trapped_shorts")),
+    # Liquidaciones por TF (volumen/lado dominante). `liq_cascade_active` es
+    # un bool GLOBAL que NUNCA es None — si encabezara esta lista, ganaría
+    # SIEMPRE en `_pick_snapshot_key` (primer non-None) para cualquier claim
+    # de liquidaciones, dejando las claves per-TF (liq_dominant/liq_long_vol/
+    # liq_short_vol) inalcanzables. Van primero; cascade queda de fallback
+    # AL FINAL solo por si ninguna key per-TF está disponible.
+    _ConceptRule(
+        re.compile(r"liquidaciones?", re.I),
+        ("liq_dominant", "liq_long_vol", "liq_short_vol", "liq_cascade_active"),
+    ),
+    _ConceptRule(re.compile(r"trapped|atrapad[oa]s?", re.I), ("trapped_longs_zones", "trapped_shorts_zones")),
     _ConceptRule(re.compile(r"sweep|barrid[oa]s?\s+de\s+liquidez", re.I), ("sweeps_recent",)),
     _ConceptRule(
         re.compile(r"net\s+position|long/short\s+ratio|top\s+traders?", re.I),

@@ -242,19 +242,26 @@ class TestExitPriceBarEventFix:
                 f"!= bar low/high={bar_low,bar_high}"
             )
 
-    def test_boundary_aligned_ticks_registry_desyncs_but_bar_event_is_correct(self) -> None:
-        """THE BUG CASE: ticks land exactly on the 5m boundary (1s spacing, 300
-        ticks/period — the 300th tick of period 0 IS the first tick of period
-        1, landing at ts=300_000ms exactly). This rolls OHLCVCalculator to
-        period 1 inside on_trade_tick BEFORE period 0's bar event fires.
+    def test_boundary_aligned_ticks_registry_and_bar_event_both_correct(self) -> None:
+        """FIX 4 (JD-R3, 2026-07-10): this test used to be RED against master —
+        it asserted a registry-key desync that no longer exists. The upstream
+        OHLCV source fix (G5, 2026-07-09; see OHLCVActor.on_bar) made
+        ohlcv_5m_low/high/close publish from the just-closed bar BEFORE the
+        bar event dispatches, eliminating the registry-key desync this test
+        originally documented as a KNOWN BUG.
 
-        Assert:
-          1. The registry's ohlcv_5m_low/high/close at on_bar(0) time do NOT
-             match bar 0's true low/high/close (proves the bug exists at the
-             registry-key source — this is what the OLD strategy code read).
-          2. bar.low/high/close (read directly from the Bar event — the FIX)
-             DOES match the true wick values for every bar (proves the fix is
-             correct and timing-independent).
+        Boundary-aligned ticks (1s spacing, 300 ticks/period — the 300th tick
+        of period 0 IS the first tick of period 1, landing at ts=300_000ms
+        exactly) used to roll OHLCVCalculator to period 1 inside
+        on_trade_tick BEFORE period 0's bar event fired, desyncing the raw
+        registry keys from the true bar. That desync is GONE now.
+
+        Assert the CURRENT correct invariant (not the obsolete bug):
+          1. bar.low/high/close (read directly from the Bar event) match the
+             true wick values for every bar — unchanged, always was correct.
+          2. The raw registry ohlcv_5m_low/high/close ALSO match the true wick
+             values for every bar — the desync is closed, not just "not
+             hard-required" as the old (now-obsolete) comment put it.
         """
         ticks_per_bar = 300
         n_ticks = ticks_per_bar * 2 + 1  # 2 full periods + 1 tick to roll the 2nd
@@ -272,13 +279,12 @@ class TestExitPriceBarEventFix:
             # offsets = [open, high, low, mid, close] -> low=base-50, high=base+50, close=base+10
             return (base - 50.0, base + 50.0, base + 10.0)
 
-        registry_desync_found = False
         for i, (bar_vals, reg_vals) in enumerate(zip(probe.bar_ohlc, probe.registry_ohlc)):
             bar_low, bar_high, bar_close = bar_vals
             reg_low, reg_high, reg_close = reg_vals
             true_low, true_high, true_close = _ground_truth(i)
 
-            # FIX assertion: bar event values are ALWAYS correct.
+            # Bar event values are ALWAYS correct (unchanged invariant).
             assert abs(bar_low - true_low) < 1e-6, (
                 f"bar #{i}: bar.low={bar_low!r} != true_low={true_low!r} — "
                 "the fix's source (bar event) is wrong"
@@ -292,23 +298,25 @@ class TestExitPriceBarEventFix:
                 "the fix's source (bar event) is wrong"
             )
 
-            # BUG documentation: the raw registry keys desync on boundary-aligned
-            # ticks. We don't hard-require desync on every bar (only the ticks
-            # that exactly hit the boundary trigger it), but we expect it on at
-            # least one bar in this boundary-aligned feed, and we flag it.
-            if reg_close is not None and abs(reg_close - true_close) > 1e-6:
-                registry_desync_found = True
-            if reg_low is not None and abs(reg_low - true_low) > 1e-6:
-                registry_desync_found = True
-            if reg_high is not None and abs(reg_high - true_high) > 1e-6:
-                registry_desync_found = True
-
-        assert registry_desync_found, (
-            "Expected at least one bar where the raw registry ohlcv_5m_low/high/"
-            "close desyncs from the true bar OHLC on boundary-aligned ticks — "
-            "if this assertion fails, the synthetic feed did not reproduce the "
-            "bug scenario (check tick_interval_ms / period alignment)"
-        )
+            # NEW invariant (FIX 4): the raw registry keys must NOT desync
+            # anymore either, on the same boundary-aligned feed that used to
+            # reproduce the bug. A regression here means the G5 OHLCV source
+            # fix (OHLCVActor.on_bar publishing from the just-closed bar
+            # before the bar event dispatches) has been broken.
+            assert reg_close is not None, f"bar #{i}: registry ohlcv_5m_close was None"
+            assert abs(reg_close - true_close) < 1e-6, (
+                f"bar #{i}: registry ohlcv_5m_close={reg_close!r} != "
+                f"true_close={true_close!r} — the registry-key desync this test "
+                "used to document as a known bug has regressed"
+            )
+            assert abs(reg_low - true_low) < 1e-6, (
+                f"bar #{i}: registry ohlcv_5m_low={reg_low!r} != true_low={true_low!r} — "
+                "registry-key desync regression"
+            )
+            assert abs(reg_high - true_high) < 1e-6, (
+                f"bar #{i}: registry ohlcv_5m_high={reg_high!r} != true_high={true_high!r} — "
+                "registry-key desync regression"
+            )
 
     def test_bar_snapshot_actor_persists_corrected_ohlc_on_boundary_aligned_ticks(self) -> None:
         """Cache-build path: BarSnapshotActor.on_bar must override the

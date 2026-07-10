@@ -275,6 +275,19 @@ def _snapshot_values(snap: RegistrySnapshot | dict) -> dict[str, Any]:
     return snap.get("values", {})
 
 
+def _snapshot_values_post_htf(snap: RegistrySnapshot | dict) -> dict[str, Any]:
+    """POST-boundary HTF-influenced keys captured by
+    ``BarSnapshotActor._capture_post_htf_keys`` (JD-R3 FIX A), stored inside
+    the persisted snapshot's ``metadata`` dict — see ``nautilus_cache.py`` /
+    ``scripts/build_cache_nautilus.py``. Empty on every non-boundary snapshot
+    and on any cache artifact built before this fix (graceful degrade: no
+    values_post_htf means the deferred context refresh below simply reads
+    whatever is already in the registry, same as before this fix existed)."""
+    if isinstance(snap, RegistrySnapshot):
+        return dict(snap.metadata.get("values_post_htf") or {})
+    return dict(snap.get("metadata", {}).get("values_post_htf") or {})
+
+
 def _snapshot_timestamp_ms(snap: RegistrySnapshot | dict, day_dt: datetime) -> int:
     if isinstance(snap, RegistrySnapshot):
         return int(snap.timestamp_ms)
@@ -384,6 +397,7 @@ def _feed_snapshot(
     ctx: StrategyContext,
     values: dict[str, Any],
     ts_event_ms: int,
+    values_post_htf: dict[str, Any] | None = None,
 ) -> None:
     """Apply one decoded registry snapshot to an isolated strategy context.
 
@@ -393,9 +407,15 @@ def _feed_snapshot(
     for entry/exit price — see inline comment below).
 
     Args:
-        ctx:          Isolated strategy context.
-        values:       Decoded snapshot dict (from _snapshot_values).
-        ts_event_ms:  Event timestamp in milliseconds (from _snapshot_timestamp_ms).
+        ctx:              Isolated strategy context.
+        values:            Decoded snapshot dict (from _snapshot_values) — ALWAYS
+            the PRE-boundary main snapshot, never HTF-overlaid (JD-R3 FIX A).
+        ts_event_ms:       Event timestamp in milliseconds (from _snapshot_timestamp_ms).
+        values_post_htf:  POST-boundary HTF-influenced keys (from
+            _snapshot_values_post_htf), non-empty ONLY on a 4h/1D boundary
+            snapshot. Used exclusively by the deferred, position-open-only
+            context refresh below (JD-R3 FIX A) — never injected into the
+            main registry state read by the entry path.
     """
     strategy = ctx.strategy
     registry = ctx.registry
@@ -510,6 +530,24 @@ def _feed_snapshot(
     # with ts_ms - 1 (1ms before the boundary) defers the reset to the NEXT
     # snapshot (the first one whose ts_ms - 1 also lands past midnight), exactly
     # mirroring the replay's one-bar-later reset.
+    #
+    # KNOWN RESIDUAL RISK (JD-R3-005, 2026-07-10): "only ticks strictly AFTER
+    # 00:00:00 push day_index to the new day" above is the USUAL case, NOT an
+    # unconditional NautilusTrader dispatch guarantee. Empirically (see
+    # test_cache_r3_midnight_tick_before_bar_dispatch_order.py), when a trade
+    # tick's ts_event exactly TIES with a bar's ts_event, the engine dispatches
+    # the TICK before the BAR. So on a day where an aggTrade genuinely lands at
+    # EXACTLY millisecond 0 of a UTC day boundary, the fresh replay's
+    # on_trade_tick reset fires for THAT tick before the midnight-closing bar's
+    # own _evaluate() — i.e. the midnight-closing bar is evaluated under the
+    # ALREADY-RESET (new day) counter in that specific case, contrary to this
+    # function's blanket ts_ms - 1 deferral. The Cribado cache format (5m
+    # aggregated snapshots, no raw tick stream) cannot detect from a persisted
+    # snapshot alone whether that day's midnight period had such an exact-tie
+    # tick — closing this fully would require plumbing NEW tick-level metadata
+    # into the cache (out of scope here; accepted, documented residual risk,
+    # not a silent assumption). Narrow/low-frequency: requires a real aggTrade
+    # timestamp landing at exactly ms 0 of a UTC-midnight-aligned boundary.
     strategy._maybe_daily_reset(ts_ms - 1)
 
     # FIX 1 (Round-2 JD, CRITICAL: missing 4h context refresh under an open
@@ -622,8 +660,85 @@ def _feed_snapshot(
     # point a pending crossing survives across any number of invalid-price
     # snapshots (see the detection block above), so the refresh is applied on
     # the first valid-price snapshot after the crossing, never dropped.
+    #
+    # JD-R3 FIX A (redesign of JD-R3-001 FIX 1, replaces the reverted
+    # main-values overlay): WHICH registry state this call reads depends on
+    # whether a position is open, mirroring the fresh replay exactly —
+    #
+    #   - Position OPEN (still open after the exit loop above): in the fresh
+    #     replay, _evaluate()'s position-gate early-return means _update_context
+    #     is NEVER called from within on_bar(5m) for this boundary — the ONLY
+    #     caller is on_bar(4h), which fires strictly AFTER on_bar(5m), by
+    #     which time every 4h/1D indicator actor has already published its
+    #     POST-boundary values (they're registered before the strategy).  So
+    #     this call must read POST-boundary data: temporarily overlay
+    #     ``values_post_htf`` into the registry, call ``_update_context``, then
+    #     restore the PRE-boundary ``values`` for those same keys so any
+    #     subsequent read in THIS snapshot (direct timeframed conditions,
+    #     _evaluate's own lazy refresh) still sees PRE-boundary state — exactly
+    #     like the replay, where on_bar(4h) hasn't happened yet from the
+    #     perspective of this same on_bar(5m) dispatch.
+    #
+    #   - Position FLAT (or just closed by the exit loop above): in the fresh
+    #     replay, _evaluate() DOES run within this SAME on_bar(5m) dispatch —
+    #     strictly BEFORE on_bar(4h) — so if its own staleness check triggers a
+    #     lazy _update_context call, THAT call (whichever call reaches
+    #     ContextEvaluator.evaluate() first for this boundary_ms) locks in the
+    #     PRE-boundary classification for the whole 4h period (see
+    #     context_evaluator.py:98-101 — the cache keys off boundary_ms, so a
+    #     later on_bar(4h) call for the SAME boundary_ms is a pure no-op
+    #     regardless of what the registry then holds). This explicit deferred
+    #     call, when it fires here (before _evaluate) with NO post_htf
+    #     injection, produces the byte-identical PRE-boundary result — the
+    #     registry still holds the ``values`` main snapshot injected at the top
+    #     of this function. Do NOT inject ``values_post_htf`` on this path: doing
+    #     so would classify from POST-boundary data the flat-case replay never
+    #     has at this instant (this was the R3 FIX 1 regression both judges
+    #     caught).
     if ctx.context_refresh_pending:
+        # JD-A-R3-003 (SUGGESTION, confirmed): mirror _evaluate's FULL
+        # position gate (yaml_signal_strategy.py — gates on both
+        # `_current_position` and `_pending_native_exit`), not just half of
+        # it. Currently unreachable in this compat-only cache lane
+        # (`_pending_native_exit` is only ever set on native execution
+        # paths), but this keeps the condition correct-by-construction
+        # against future native-lane reuse of this evaluator.
+        _position_open = (
+            strategy._current_position is not None
+            or strategy._pending_native_exit is not None
+        )
+        _restore_keys: dict[str, Any] | None = None
+        if _position_open and values_post_htf:
+            # JD-A-R3-002 (SUGGESTION, confirmed): apply the same shallow-copy
+            # isolation + try/except-with-dropped_values handling the main
+            # snapshot-injection loop above uses for the same class of shared
+            # batch-mode containers (ADR-5 read-only isolation convention),
+            # so an exotic value here can't abort the run and a mutation
+            # inside this context can't bleed into sibling batch contexts.
+            for _k, _v in values_post_htf.items():
+                try:
+                    _safe_v = (
+                        list(_v) if isinstance(_v, list)
+                        else dict(_v) if isinstance(_v, dict)
+                        else _v
+                    )
+                    registry.set(_k, _safe_v)
+                except Exception:
+                    ctx.dropped_values += 1
+            _restore_keys = values_post_htf
         strategy._update_context(ts_ms)
+        if _restore_keys:
+            for _k in _restore_keys:
+                _v = values.get(_k)
+                try:
+                    _safe_v = (
+                        list(_v) if isinstance(_v, list)
+                        else dict(_v) if isinstance(_v, dict)
+                        else _v
+                    )
+                    registry.set(_k, _safe_v)
+                except Exception:
+                    ctx.dropped_values += 1
         ctx.context_refresh_pending = False
         ctx.last_4h_boundary_ms = current_boundary
 
@@ -828,7 +943,8 @@ def evaluate_from_nautilus_cache(
         for snap in _iter_snapshots(day_cache):
             values = _snapshot_values(snap)
             ts_event_ms = _snapshot_timestamp_ms(snap, day_dt)
-            _feed_snapshot(ctx, values, ts_event_ms)
+            values_post_htf = _snapshot_values_post_htf(snap)
+            _feed_snapshot(ctx, values, ts_event_ms, values_post_htf)
 
         days_eval += 1
         if verbose and days_eval % 10 == 0:
@@ -959,6 +1075,7 @@ def batch_evaluate_from_nautilus_cache(
         for snap in _iter_snapshots(day_cache):
             values = _snapshot_values(snap)
             ts_event_ms = _snapshot_timestamp_ms(snap, day_dt)
+            values_post_htf = _snapshot_values_post_htf(snap)
             for ctx in ctx_map.values():
                 if ctx.invalid_strategy:
                     # JD-A-002: this ctx already aborted (BacktestInvalidStrategyError)
@@ -966,7 +1083,7 @@ def batch_evaluate_from_nautilus_cache(
                     # keep evaluating the other contexts sharing this snapshot loop.
                     continue
                 try:
-                    _feed_snapshot(ctx, values, ts_event_ms)
+                    _feed_snapshot(ctx, values, ts_event_ms, values_post_htf)
                 except BacktestInvalidStrategyError as ex:
                     ctx.invalid_strategy = True
                     ctx.invalid_error = str(ex)

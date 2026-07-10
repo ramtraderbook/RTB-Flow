@@ -400,6 +400,22 @@ class AnalysisPromptBuilder:
                 return "N/D"
             return "SÍ" if val else "NO"
 
+        def liq_readiness_label(val: Any) -> str:
+            """Traduce `liq_readiness_{tf}` a una etiqueta corta para el prompt.
+
+            `liq_long_vol_{tf}`/`liq_short_vol_{tf}` (default 0.0) y
+            `liq_dominant_{tf}` (default "BALANCED") nunca son None — en un
+            cold start sin forceOrder events, esos ceros/"BALANCED" se
+            leerían como una medición real. Se anota la madurez del feed en
+            vez de ocultar los números, para que el modelo no sobre-pese un
+            cero de warmup como si fuera una lectura confirmada.
+            """
+            return {
+                "warming_up": "calentando, datos preliminares",
+                "preliminary": "preliminar",
+                "mature": "maduro",
+            }.get(val, "N/D")
+
         def vwap_dev(tf_key: str) -> str:
             price_ref = g.get("price_last")
             vw = g.get(tf_key)
@@ -409,6 +425,28 @@ class AnalysisPromptBuilder:
                 return pct((float(price_ref) - float(vw)) / float(vw) * 100)
             except (ZeroDivisionError, TypeError, ValueError):
                 return "N/D"
+
+        def epoch_ms_fmt(ts: Any) -> str:
+            """Formatea un epoch en MILISEGUNDOS a HH:MM:SS UTC.
+
+            Los elementos de sweep_recent_list y aggressive_recent_list llevan
+            `timestamp` como epoch ms (int) — NO un string ISO. El path viejo
+            hacía `datetime.fromisoformat(str(ts))` dentro de un try/except
+            mudo, que SIEMPRE fallaba para un int y dejaba el milisegundo
+            crudo en pantalla. Mismo patrón que `next_funding_time` arriba:
+            `datetime.fromtimestamp(int(ts) / 1000, tz=timezone.utc)`. Se
+            mantiene un fallback ISO defensivo por si algún productor futuro
+            cambia de formato, pero el path ms es el primario.
+            """
+            if not ts:
+                return ""
+            try:
+                return datetime.fromtimestamp(int(ts) / 1000, tz=timezone.utc).strftime("%H:%M:%S")
+            except (TypeError, ValueError, OSError, OverflowError):
+                try:
+                    return datetime.fromisoformat(str(ts)).strftime("%H:%M:%S")
+                except Exception:
+                    return str(ts)
 
         def text_list(items: Any, fallback: str = "N/D") -> str:
             if not items:
@@ -654,42 +692,56 @@ class AnalysisPromptBuilder:
         zone_high = za.get("high", {}).get("ratio", 0)
 
         # ── Trapped traders ───────────────────────────────────────────────
-        trapped_longs  = g.get("trapped_longs", []) or []
-        trapped_shorts = g.get("trapped_shorts", []) or []
+        # TrappedTraderDetector emite zonas por TF: {level, buy_vol, sell_vol,
+        # bars_ago, loss_pct} — ya ordenadas por loss_pct descendente (ver
+        # TrappedTraderDetector.get_trapped()). Una sola tabla con columna TF,
+        # 4h antes que 1h (decisión del owner). Cap top 5 por lado/TF —
+        # suficiente para la lectura narrativa sin inflar el prompt; el
+        # productor ya trunca a 10, esto solo recorta más para el texto.
+        def _trapped_rows(zones: list, side_label: str, tf_label: str) -> list[str]:
+            vol_key = "buy_vol" if side_label == "LONG" else "sell_vol"
+            rows: list[str] = []
+            for z in (zones or [])[:5]:
+                loss_pct = z.get("loss_pct")
+                # loss_pct del productor siempre es positivo (distancia de
+                # pérdida) — se niega acá para que se lea como pérdida real
+                # (-2,10%), no como una ganancia con signo positivo.
+                loss_str = pct(-loss_pct) if loss_pct is not None else "N/D"
+                rows.append(
+                    f"  {side_label:<5} | {tf_label} | {price_fmt(z.get('level'))} | "
+                    f"{qty_fmt(z.get(vol_key))} BTC | {loss_str} | "
+                    f"{z.get('bars_ago', '?')} barras"
+                )
+            return rows
 
-        if trapped_longs or trapped_shorts:
-            rows = []
-            for t in trapped_longs[:5]:
-                rows.append(
-                    f"  LONG  | {price_fmt(t.get('price'))} | "
-                    f"{qty_fmt(t.get('volume'))} BTC | "
-                    f"dist {pct(t.get('distance_pct'))} | "
-                    f"{t.get('age_minutes', '?')} min"
-                )
-            for t in trapped_shorts[:5]:
-                rows.append(
-                    f"  SHORT | {price_fmt(t.get('price'))} | "
-                    f"{qty_fmt(t.get('volume'))} BTC | "
-                    f"dist {pct(t.get('distance_pct'))} | "
-                    f"{t.get('age_minutes', '?')} min"
-                )
-            trapped_section = "  Tipo  | Precio | Volumen | Distancia | Antigüedad\n" + "\n".join(rows)
+        trapped_rows: list[str] = []
+        for tf_label in ("4h", "1h"):
+            trapped_rows += _trapped_rows(g.get(f"trapped_longs_zones_{tf_label}"), "LONG", tf_label)
+            trapped_rows += _trapped_rows(g.get(f"trapped_shorts_zones_{tf_label}"), "SHORT", tf_label)
+
+        if trapped_rows:
+            trapped_section = (
+                "  Tipo  | TF | Nivel     | Vol      | Pérdida | Antigüedad\n"
+                + "\n".join(trapped_rows)
+            )
         else:
             trapped_section = "  Sin traders atrapados significativos detectados."
 
         # ── Sweeps recientes ──────────────────────────────────────────────
+        # SweepDetector emite {timestamp(ms), direction, volume, price_range,
+        # levels, score, intensity} — side/qty se leen de direction/volume
+        # (nombres reales), no se reshapea el dict del productor.
+        # El productor (`_recent_sweeps = deque(maxlen=20)`) es append-ordered:
+        # índice 0 = el MÁS VIEJO. Tomar la COLA (`[-5:]`) y revertir para que
+        # la fila más reciente quede primera — de lo contrario "recientes" son
+        # en realidad los eventos más antiguos del buffer.
         sweeps = g.get("sweeps_recent", []) or []
         if sweeps:
             rows = []
-            for s in sweeps[:5]:
-                ts_str = s.get("timestamp", "")
-                if ts_str:
-                    try:
-                        ts_str = datetime.fromisoformat(str(ts_str)).strftime("%H:%M:%S")
-                    except Exception:
-                        pass
+            for s in reversed(sweeps[-5:]):
+                ts_str = epoch_ms_fmt(s.get("timestamp"))
                 rows.append(
-                    f"  {s.get('side', '?')} | {qty_fmt(s.get('qty'))} BTC | "
+                    f"  {s.get('direction', '?')} | {qty_fmt(s.get('volume'))} BTC | "
                     f"rango {price_fmt(s.get('price_range'))} | "
                     f"{s.get('levels', '?')} niveles | {ts_str}"
                 )
@@ -698,20 +750,21 @@ class AnalysisPromptBuilder:
             sweeps_section = "  Sin sweeps recientes detectados."
 
         # ── Whales ────────────────────────────────────────────────────────
+        # AggressiveOrderTracker emite {timestamp(ms), price, quantity, side,
+        # category, value_usd} — qty se lee de quantity (nombre real). La
+        # lista ya viene filtrada a category == "WHALE" desde collector.py.
+        # Mismo append-ordered deque (`_recent = deque(maxlen=100)`): tomar la
+        # COLA y revertir (más reciente primero) — con el buffer lleno, la
+        # cabeza nunca avanza y renderizaba siempre las mismas filas viejas.
         whales = g.get("aggressive_recent_whales", []) or []
         if whales:
             rows = []
-            for w in whales[:10]:
-                ts_str = w.get("timestamp", "")
-                if ts_str:
-                    try:
-                        ts_str = datetime.fromisoformat(str(ts_str)).strftime("%H:%M:%S")
-                    except Exception:
-                        pass
+            for w in reversed(whales[-10:]):
+                ts_str = epoch_ms_fmt(w.get("timestamp"))
                 rows.append(
                     f"  {w.get('side', '?')} | "
                     f"{price_fmt(w.get('price'))} | "
-                    f"{qty_fmt(w.get('qty'))} BTC | {ts_str}"
+                    f"{qty_fmt(w.get('quantity'))} BTC | {ts_str}"
                 )
             whale_section = "  Lado | Precio | Qty | Hora\n" + "\n".join(rows)
         else:
@@ -842,23 +895,23 @@ Alineación triple 1D: {v(g.get('oi_alignment_1D'))}
 Delta 4H (última barra cerrada): {qty_fmt(g.get('delta_4h'))} BTC ({v(g.get('delta_direction_4h'))}) | pctl {pctl(g.get('delta_percentile_4h'))} | |pctl| {pctl(g.get('delta_abs_percentile_4h'))}
 Delta 4H acumulado 24 barras: {qty_fmt(g.get('delta_accum_24bars_4h'))} BTC (usando {v(g.get('delta_accum_24bars_4h_n'))} barras)
 CVD 4H: {qty_fmt(g.get('cvd_4h'))} | Dirección: {v(g.get('cvd_direction_4h'))} | pctl ciclo: {pctl(g.get('cvd_percentile_4h'))}
-CVD 4H Divergencia: {v(g.get('cvd_divergence_4h'))} (fuerza: {num_fmt(g.get('cvd_divergence_strength_4h'), 2)}, barras: {v(g.get('cvd_divergence_bars_4h'))})
-Absorción 4H: {bool_str(g.get('absorption_detected_4h'))} | Tipo: {v(g.get('absorption_type_4h'))} | Señal: {v(g.get('absorption_signal_4h'))}
+CVD 4H Divergencia: {v(g.get('cvd_divergence_4h'))} (fuerza: {v(g.get('cvd_divergence_strength_4h'))}, barras atrás: {v(g.get('cvd_divergence_bars_4h'))})
+Absorción 4H: {bool_str(g.get('absorption_detected_4h'))} (cluster ≥2 barras) | Última barra: {v(g.get('absorption_type_4h'))}
 OI Squeeze 4H: {bool_str(g.get('oi_squeeze_4h'))} ({v(g.get('oi_squeeze_bars_4h'))} barras) | Alineación triple: {v(g.get('oi_alignment_4h'))}
-Liquidaciones 4H: Longs {qty_fmt(g.get('liq_long_vol_4h'))} BTC | Shorts {qty_fmt(g.get('liq_short_vol_4h'))} BTC | Cascada: {bool_str(g.get('liq_cascade_4h'))}
+Liquidaciones 4H: Longs {qty_fmt(g.get('liq_long_vol_4h'))} BTC | Shorts {qty_fmt(g.get('liq_short_vol_4h'))} BTC | Madurez feed: {liq_readiness_label(g.get('liq_readiness_4h'))}
 Footprint 4H: VPOC {price_fmt(g.get('footprint_vpoc_4h'))} | VAH {price_fmt(g.get('footprint_vah_4h'))} | VAL {price_fmt(g.get('footprint_val_4h'))}
 
 ## TIMEFRAME 1H — CONTEXTUAL / CONFIRMACIÓN
 {vwap_line('VWAP sesión', 'vwap_session')}
 Delta 1H (última barra cerrada): {qty_fmt(g.get('delta_1h'))} BTC ({v(g.get('delta_direction_1h'))}) | pctl {pctl(g.get('delta_percentile_1h'))} | |pctl| {pctl(g.get('delta_abs_percentile_1h'))}
-Delta 1H cerrado: {qty_fmt(g.get('delta_1h_closed'))} BTC
-Volumen compras 1H: {qty_fmt(g.get('delta_buy_vol_1h'))} BTC | Ventas 1H: {qty_fmt(g.get('delta_sell_vol_1h'))} BTC
+Volumen 1H (última barra cerrada): compras {qty_fmt(g.get('delta_buy_volume_1h'))} BTC | ventas {qty_fmt(g.get('delta_sell_volume_1h'))} BTC
 CVD 1H: {qty_fmt(g.get('cvd_1h'))} | Dirección: {v(g.get('cvd_direction_1h'))} | pctl ciclo: {pctl(g.get('cvd_percentile_1h'))}
-CVD 1H Divergencia: {v(g.get('cvd_divergence_1h'))} (fuerza: {num_fmt(g.get('cvd_divergence_strength_1h'), 2)}, barras: {v(g.get('cvd_divergence_bars_1h'))})
-Absorción 1H: {bool_str(g.get('absorption_detected_1h'))} | Tipo: {v(g.get('absorption_type_1h'))} | Fuerza: {num_fmt(g.get('absorption_strength_1h'), 2)}x | Señal: {v(g.get('absorption_signal_1h'))}
+CVD 1H Divergencia: {v(g.get('cvd_divergence_1h'))} (fuerza: {v(g.get('cvd_divergence_strength_1h'))}, barras atrás: {v(g.get('cvd_divergence_bars_1h'))})
+Absorción 1H: {bool_str(g.get('absorption_detected_1h'))} (cluster ≥2 barras) | Última barra: {v(g.get('absorption_type_1h'))} | Fuerza: {pctl(g.get('absorption_strength_1h'))} pctl
 Imbalance 1H: Buy stacked: {bool_str(g.get('imbalance_stacked_buy_1h'))} | Sell stacked: {bool_str(g.get('imbalance_stacked_sell_1h'))}
 Footprint 1H: VPOC {price_fmt(g.get('footprint_vpoc_1h'))} | VAH {price_fmt(g.get('footprint_vah_1h'))} | VAL {price_fmt(g.get('footprint_val_1h'))}
-Liquidaciones 1H: Longs {qty_fmt(g.get('liq_long_vol_1h'))} BTC | Shorts {qty_fmt(g.get('liq_short_vol_1h'))} BTC | Dominante: {v(g.get('liq_dominant_1h'))}
+Liquidaciones 1H: Longs {qty_fmt(g.get('liq_long_vol_1h'))} BTC | Shorts {qty_fmt(g.get('liq_short_vol_1h'))} BTC | Dominante: {v(g.get('liq_dominant_1h'))} | Madurez feed: {liq_readiness_label(g.get('liq_readiness_1h'))}
+Cascada de liquidaciones (global, ventana 60s): {bool_str(g.get('liq_cascade_active'))} | Dirección: {v(g.get('liq_cascade_direction'))} | Volumen: {(qty_fmt(g.get('liq_cascade_volume')) if g.get('liq_cascade_active') else 'N/D')} BTC
 
 ## TRADERS ATRAPADOS
 {trapped_section}
