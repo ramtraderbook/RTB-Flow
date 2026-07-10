@@ -2703,7 +2703,7 @@ class TestOrphanSweep:
 
         monkeypatch.setattr("scripts.supervisor.ROOT_DIR", tmp_path)
         monkeypatch.setattr(
-            "scripts.supervisor._pid_alive", lambda pid: False,
+            "scripts.supervisor._pid_liveness", lambda pid: False,
         )
 
         cleaned = _sweep_stale_depthhf_marker({})
@@ -2725,7 +2725,7 @@ class TestOrphanSweep:
 
         monkeypatch.setattr("scripts.supervisor.ROOT_DIR", tmp_path)
         monkeypatch.setattr(
-            "scripts.supervisor._pid_alive", lambda pid: True if pid == 12345 else False,
+            "scripts.supervisor._pid_liveness", lambda pid: True if pid == 12345 else False,
         )
 
         cleaned = _sweep_stale_depthhf_marker({})
@@ -2832,7 +2832,7 @@ class TestSweepStaleL2RawMarker:
         marker.write_text(json.dumps({"pid": 99999, "started_at": "2026-01-01T00:00:00"}))
 
         monkeypatch.setattr("scripts.supervisor.ROOT_DIR", tmp_path)
-        monkeypatch.setattr("scripts.supervisor._pid_alive", lambda pid: False)
+        monkeypatch.setattr("scripts.supervisor._pid_liveness", lambda pid: False)
 
         cleaned = _sweep_stale_l2_raw_marker({})
         assert cleaned == 1
@@ -2848,7 +2848,7 @@ class TestSweepStaleL2RawMarker:
         marker.write_text(json.dumps({"pid": 12345, "started_at": "2026-01-01T00:00:00"}))
 
         monkeypatch.setattr("scripts.supervisor.ROOT_DIR", tmp_path)
-        monkeypatch.setattr("scripts.supervisor._pid_alive", lambda pid: pid == 12345)
+        monkeypatch.setattr("scripts.supervisor._pid_liveness", lambda pid: pid == 12345)
 
         cleaned = _sweep_stale_l2_raw_marker({})
         assert cleaned == 0
@@ -2862,6 +2862,124 @@ class TestSweepStaleL2RawMarker:
         monkeypatch.setattr("scripts.supervisor.ROOT_DIR", tmp_path)
 
         assert _sweep_stale_l2_raw_marker({}) == 0
+
+
+class TestWriterMarkerSweepFailClosed:
+    """C2 (JD round 1): los sweeps que BORRAN writer markers deben ser
+    fail-closed como los starts que los adquieren — solo un False confirmado
+    de `_pid_liveness` habilita el unlink. `None` (tasklist glitch) NO puede
+    leerse como 'muerto': el sweep corre en CADA boot del supervisor y un
+    glitch transitorio borraría el marker de un writer posiblemente vivo
+    (dos writers ⇒ parquet irrecuperable)."""
+
+    def _hf_marker(self, tmp_path) -> "Path":
+        import json
+        depth_dir = tmp_path / "data" / "btcusdt" / "depth_snapshots"
+        depth_dir.mkdir(parents=True)
+        marker = depth_dir / ".writer_lock"
+        marker.write_text(json.dumps({"pid": 99999, "started_at": "2026-01-01T00:00:00"}))
+        return marker
+
+    def _l2_marker(self, tmp_path) -> "Path":
+        import json
+        l2_dir = tmp_path / "data" / "btcusdt" / "depth_l2_raw"
+        l2_dir.mkdir(parents=True)
+        marker = l2_dir / ".writer_lock"
+        marker.write_text(json.dumps({"pid": 99999, "started_at": "2026-01-01T00:00:00"}))
+        return marker
+
+    def test_hf_sweep_preserves_marker_when_liveness_indeterminate(self, tmp_path, monkeypatch):
+        from scripts.supervisor import _sweep_stale_depthhf_marker
+
+        marker = self._hf_marker(tmp_path)
+        monkeypatch.setattr("scripts.supervisor.ROOT_DIR", tmp_path)
+        monkeypatch.setattr("scripts.supervisor._pid_liveness", lambda pid: None)
+
+        cleaned = _sweep_stale_depthhf_marker({})
+        assert cleaned == 0
+        assert marker.exists(), (
+            "liveness indeterminada (None) NO es 'muerto' — el sweep no puede "
+            "borrar el marker de un writer posiblemente vivo"
+        )
+
+    def test_l2_sweep_preserves_marker_when_liveness_indeterminate(self, tmp_path, monkeypatch):
+        from scripts.supervisor import _sweep_stale_l2_raw_marker
+
+        marker = self._l2_marker(tmp_path)
+        monkeypatch.setattr("scripts.supervisor.ROOT_DIR", tmp_path)
+        monkeypatch.setattr("scripts.supervisor._pid_liveness", lambda pid: None)
+
+        cleaned = _sweep_stale_l2_raw_marker({})
+        assert cleaned == 0
+        assert marker.exists()
+
+    def test_cmd_clear_l2_marker_default_refuses_when_indeterminate(self, tmp_path, monkeypatch, capsys):
+        """Sin --force, liveness indeterminada preserva el marker y el CLI
+        le explica al operador cómo forzar con intención explícita."""
+        from scripts.supervisor import cmd_clear_l2_marker
+
+        marker = self._l2_marker(tmp_path)
+        monkeypatch.setattr("scripts.supervisor.ROOT_DIR", tmp_path)
+        monkeypatch.setattr("scripts.supervisor._pid_liveness", lambda pid: None)
+
+        cmd_clear_l2_marker()
+        out = capsys.readouterr().out
+        assert marker.exists()
+        assert "--force" in out
+
+    def test_cmd_clear_l2_marker_force_deletes_with_loud_warning(self, tmp_path, monkeypatch, capsys):
+        """--force es el override manual deliberado: borra incondicionalmente
+        pero avisa FUERTE que es destructivo."""
+        from scripts.supervisor import cmd_clear_l2_marker
+
+        marker = self._l2_marker(tmp_path)
+        monkeypatch.setattr("scripts.supervisor.ROOT_DIR", tmp_path)
+        monkeypatch.setattr("scripts.supervisor._pid_liveness", lambda pid: None)
+
+        cmd_clear_l2_marker(force=True)
+        out = capsys.readouterr().out
+        assert not marker.exists(), "--force debe borrar el marker (override manual)"
+        assert "force" in out.lower()
+
+    # ── W3: escape hatch equivalente para el HF (antes solo existía en L2) ──
+
+    def test_cmd_clear_hf_marker_exists(self):
+        from scripts.supervisor import cmd_clear_hf_marker
+        assert callable(cmd_clear_hf_marker)
+
+    def test_cmd_clear_hf_marker_cleans_stale(self, tmp_path, monkeypatch, capsys):
+        from scripts.supervisor import cmd_clear_hf_marker
+
+        marker = self._hf_marker(tmp_path)
+        monkeypatch.setattr("scripts.supervisor.ROOT_DIR", tmp_path)
+        monkeypatch.setattr("scripts.supervisor._pid_liveness", lambda pid: False)
+
+        cmd_clear_hf_marker()
+        out = capsys.readouterr().out
+        assert "huérfano limpiado" in out.lower()
+        assert not marker.exists()
+
+    def test_cmd_clear_hf_marker_default_refuses_when_indeterminate(self, tmp_path, monkeypatch, capsys):
+        from scripts.supervisor import cmd_clear_hf_marker
+
+        marker = self._hf_marker(tmp_path)
+        monkeypatch.setattr("scripts.supervisor.ROOT_DIR", tmp_path)
+        monkeypatch.setattr("scripts.supervisor._pid_liveness", lambda pid: None)
+
+        cmd_clear_hf_marker()
+        out = capsys.readouterr().out
+        assert marker.exists()
+        assert "--force" in out
+
+    def test_cmd_clear_hf_marker_force_deletes(self, tmp_path, monkeypatch, capsys):
+        from scripts.supervisor import cmd_clear_hf_marker
+
+        marker = self._hf_marker(tmp_path)
+        monkeypatch.setattr("scripts.supervisor.ROOT_DIR", tmp_path)
+        monkeypatch.setattr("scripts.supervisor._pid_liveness", lambda pid: None)
+
+        cmd_clear_hf_marker(force=True)
+        assert not marker.exists()
 
 
 class TestCmdClearL2Marker:
@@ -2891,7 +3009,7 @@ class TestCmdClearL2Marker:
         marker.write_text(json.dumps({"pid": 88888, "started_at": "2026-01-01T00:00:00"}))
 
         monkeypatch.setattr("scripts.supervisor.ROOT_DIR", tmp_path)
-        monkeypatch.setattr("scripts.supervisor._pid_alive", lambda pid: False)
+        monkeypatch.setattr("scripts.supervisor._pid_liveness", lambda pid: False)
 
         cmd_clear_l2_marker()
         out = capsys.readouterr().out
@@ -2909,7 +3027,7 @@ class TestCmdClearL2Marker:
         marker.write_text(json.dumps({"pid": 12345, "started_at": "2026-01-01T00:00:00"}))
 
         monkeypatch.setattr("scripts.supervisor.ROOT_DIR", tmp_path)
-        monkeypatch.setattr("scripts.supervisor._pid_alive", lambda pid: True)
+        monkeypatch.setattr("scripts.supervisor._pid_liveness", lambda pid: True)
 
         cmd_clear_l2_marker()
         out = capsys.readouterr().out
@@ -3837,7 +3955,9 @@ class TestPidLivenessTriState:
     def test_alive(self, monkeypatch):
         import scripts.supervisor as sup
 
-        monkeypatch.setattr("scripts.supervisor.subprocess.run", self._fake_run(0, "python.exe   1234 Console   1   50.000 K"))
+        # W2: la sonda ahora pide /FO CSV y matchea el campo PID exacto —
+        # el stdout fakeado refleja ese contrato (antes: substring sobre /NH).
+        monkeypatch.setattr("scripts.supervisor.subprocess.run", self._fake_run(0, '"python.exe","1234","Console","1","50.000 K"\r\n'))
         assert sup._pid_liveness(1234) is True
 
     def test_confirmed_dead(self, monkeypatch):

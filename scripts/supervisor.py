@@ -19,6 +19,7 @@ Uso:
 from __future__ import annotations
 
 import argparse
+import csv
 import io
 import json
 import logging
@@ -577,12 +578,22 @@ def _pid_liveness(pid: int) -> bool | None:
     la versión compartida y cross-platform de esta misma sonda (la consumen los
     writer markers de DepthL2RawRecorder/DepthHFRecorder, fix B1/B2). Este
     script es standalone y corre SIN el root del repo en ``sys.path`` (no puede
-    importar ``backend.*``), así que mantiene su copia Windows-only. Si cambiás
-    la semántica acá, revisá también la copia compartida (y viceversa)."""
+    importar ``backend.*``), así que mantiene su copia Windows-only. Semántica
+    ESPEJO (W2): tasklist con ``/FO CSV`` + match EXACTO por campo PID (nunca
+    substring del stdout — el PID 123 no debe matchear dentro de 12345 ni de
+    una columna Mem Usage "50,123 K"), y rc 0 con stdout VACÍO ⇒ None (W1: un
+    tasklist sano siempre imprime una fila CSV o la línea INFO de no-match).
+    Si cambiás la semántica acá, revisá también la copia compartida (y
+    viceversa)."""
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
+        logger.warning("_pid_liveness: PID inválido %r — liveness indeterminada", pid)
+        return None
     try:
         result = subprocess.run(
-            ["tasklist", "/FI", f"PID eq {pid}", "/NH"],
-            capture_output=True, text=True, timeout=10,
+            ["tasklist", "/FI", f"PID eq {pid}", "/NH", "/FO", "CSV"],
+            capture_output=True, timeout=10,
+            # Decodificación explícita del codepage OEM de consola (W1).
+            encoding="oem", errors="replace",
         )
     except Exception as exc:
         logger.debug("tasklist falló para PID %d: %s", pid, exc)
@@ -593,7 +604,27 @@ def _pid_liveness(pid: int) -> bool | None:
             result.returncode, pid,
         )
         return None
-    return str(pid) in (result.stdout or "")
+    target = str(pid)
+    saw_any_line = False
+    for line in (result.stdout or "").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        saw_any_line = True
+        if not line.startswith('"'):
+            continue  # línea informativa "INFO: No tasks..." (no-match confirmado)
+        try:
+            row = next(csv.reader(io.StringIO(line)))
+        except (StopIteration, csv.Error):
+            continue
+        if len(row) >= 2 and row[1].strip() == target:
+            return True
+    if not saw_any_line:
+        logger.warning(
+            "tasklist rc=0 con stdout vacío para PID %d — liveness indeterminada", pid
+        )
+        return None
+    return False
 
 
 def _pid_alive(pid: int) -> bool:
@@ -2140,8 +2171,15 @@ def _sweep_stale_depthhf_marker(state: dict) -> int:
     """Remove stale DepthHF writer marker when the holder PID is dead.
 
     The writer marker (.writer_lock) in depth_snapshots/ contains the PID of
-    the writer that created it.  If that PID is no longer alive, the marker
+    the writer that created it.  If that PID is CONFIRMED dead, the marker
     is stale and can be safely removed so a new writer can start.
+
+    FAIL-CLOSED (C2, JD round 1): usa `_pid_liveness` (tri-estado) directo,
+    NO `_pid_alive` — ese wrapper colapsa None (sonda indeterminada) en
+    "muerto", y este sweep corre en CADA boot del supervisor: un glitch
+    transitorio de tasklist borraría el marker de un writer posiblemente
+    vivo (dos writers ⇒ parquet irrecuperable). Solo un False confirmado
+    habilita el unlink; None ⇒ preservar y avisar al operador.
 
     Returns:
         Number of stale markers cleaned (0 or 1).
@@ -2156,14 +2194,23 @@ def _sweep_stale_depthhf_marker(state: dict) -> int:
     try:
         raw_metadata = json.loads(marker_path.read_text(encoding="utf-8"))
         metadata, pid = _normalize_writer_marker_metadata(raw_metadata)
-        if pid is not None and not _pid_alive(pid):
-            logger.warning(
-                "DepthHF writer marker stale (PID %d está muerto desde %s) — limpiando",
-                pid, (metadata or {}).get("started_at", "desconocido"),
-            )
-            marker_path.unlink()
-            return 1
         if pid is not None:
+            liveness = _pid_liveness(pid)
+            if liveness is False:
+                logger.warning(
+                    "DepthHF writer marker stale (PID %d está muerto desde %s) — limpiando",
+                    pid, (metadata or {}).get("started_at", "desconocido"),
+                )
+                marker_path.unlink()
+                return 1
+            if liveness is None:
+                logger.error(
+                    "DepthHF writer marker: liveness del PID holder %d INDETERMINADA "
+                    "(tasklist falló/rc!=0/stdout vacío) — fail-closed: se preserva %s. "
+                    "Si confirmás a mano que no hay writer vivo, usá "
+                    "`python scripts/supervisor.py clear-hf-marker --force`.",
+                    pid, marker_path,
+                )
             return 0
         metadata = None
     except (json.JSONDecodeError, OSError, ValueError, KeyError, TypeError):
@@ -2197,7 +2244,8 @@ def _sweep_stale_l2_raw_marker(state: dict) -> int:
     depth_l2_raw/.writer_lock. Handles the sibling-clone zombie case (a
     different checkout/process crashed without releasing the marker, or
     left a marker whose PID no longer exists) — safe by construction:
-    only clears when the marker's PID is verifiably dead (via _pid_alive),
+    only clears when the marker's PID is CONFIRMED dead (`_pid_liveness`
+    is False — tri-estado, fail-closed C2: None/indeterminado preserva),
     or the marker is corrupt/partial AND older than
     WRITER_MARKER_CORRUPT_GRACE_S. A marker held by a live PID is NEVER
     touched.
@@ -2215,14 +2263,23 @@ def _sweep_stale_l2_raw_marker(state: dict) -> int:
     try:
         raw_metadata = json.loads(marker_path.read_text(encoding="utf-8"))
         metadata, pid = _normalize_writer_marker_metadata(raw_metadata)
-        if pid is not None and not _pid_alive(pid):
-            logger.warning(
-                "L2RawRecorder writer marker stale (PID %d está muerto desde %s) — limpiando",
-                pid, (metadata or {}).get("started_at", "desconocido"),
-            )
-            marker_path.unlink()
-            return 1
         if pid is not None:
+            liveness = _pid_liveness(pid)
+            if liveness is False:
+                logger.warning(
+                    "L2RawRecorder writer marker stale (PID %d está muerto desde %s) — limpiando",
+                    pid, (metadata or {}).get("started_at", "desconocido"),
+                )
+                marker_path.unlink()
+                return 1
+            if liveness is None:
+                logger.error(
+                    "L2RawRecorder writer marker: liveness del PID holder %d INDETERMINADA "
+                    "(tasklist falló/rc!=0/stdout vacío) — fail-closed: se preserva %s. "
+                    "Si confirmás a mano que no hay writer vivo, usá "
+                    "`python scripts/supervisor.py clear-l2-marker --force`.",
+                    pid, marker_path,
+                )
             return 0
         metadata = None
     except (json.JSONDecodeError, OSError, ValueError, KeyError, TypeError):
@@ -2248,27 +2305,80 @@ def _sweep_stale_l2_raw_marker(state: dict) -> int:
     return 0
 
 
-def cmd_clear_l2_marker() -> None:
+def _cmd_clear_marker(label: str, marker_path: Path, sweep_fn, force_cmd: str, force: bool) -> None:
+    """Cuerpo común de los escape hatches clear-{l2,hf}-marker (C2/W3).
+
+    Default (sin ``force``): reusa el sweep fail-closed — solo limpia si el
+    PID holder está CONFIRMADO muerto; liveness indeterminada o PID vivo
+    preservan el marker y se le explica al operador cómo proceder.
+
+    ``force=True`` es el override manual DELIBERADO: borra incondicionalmente
+    (avisando fuerte). Existe porque el fail-closed convirtió "corrupción
+    silenciosa" en "outage sin salida" ante causas de None permanentes
+    (tasklist deshabilitado, PID absurdo de un marker corrupto) y ante PID
+    reuse (un PID reciclado por el SO lee "vivo" para siempre — desambiguar
+    por process-start-time queda fuera de alcance; este hatch + la alarma
+    son la mitigación acordada).
+    """
+    if not marker_path.exists():
+        print(f"No hay writer marker de {label} — nada que limpiar.")
+        return
+    if force:
+        print("⚠️  --force: override manual — se borra el marker SIN verificar la liveness del holder.")
+        print("    Si un writer sigue vivo sobre este árbol, esto habilita DOS writers (corrupción).")
+        print("    Asegurate de haber verificado a mano que ningún proceso está grabando.")
+        try:
+            marker_path.unlink()
+        except OSError as exc:
+            print(f"No se pudo borrar el marker: {exc}")
+            return
+        print(f"{label} writer marker borrado por --force: {marker_path}")
+        return
+    cleaned = sweep_fn({})
+    if cleaned:
+        print(f"{label} writer marker huérfano limpiado: {marker_path}")
+    else:
+        print(f"{label} writer marker NO se limpió (PID holder vivo o liveness indeterminada): {marker_path}")
+        print(f"Verificá a mano que no haya writer activo; si confirmás que no lo hay (ej. PID")
+        print(f"reciclado por el SO, tasklist roto), forzá con: python scripts/supervisor.py {force_cmd} --force")
+
+
+def cmd_clear_l2_marker(force: bool = False) -> None:
     """CLI manual: limpia el writer marker huérfano del L2RawRecorder (D4).
 
     Escape hatch para el caso "sibling-clone zombie": otro checkout/proceso
     dejó `data/btcusdt/depth_l2_raw/.writer_lock` en disco con un PID que ya
     no existe, y por eso `POST /recorder/depth-l2-raw/start` rechaza el
     arranque (writer_lock ocupado) aunque en verdad no hay ningún writer
-    activo. Reusa `_sweep_stale_l2_raw_marker()` — la misma lógica segura
-    del auto-clear que corre dentro de `DepthL2RawRecorder.start()|`: NUNCA
-    borra un marker cuyo PID sigue vivo.
+    activo. Sin --force reusa `_sweep_stale_l2_raw_marker()` (fail-closed:
+    NUNCA borra un marker cuyo PID sigue vivo o cuya liveness es
+    indeterminada); --force borra incondicionalmente (ver _cmd_clear_marker).
     """
-    marker_path = ROOT_DIR / "data" / "btcusdt" / "depth_l2_raw" / ".writer_lock"
-    if not marker_path.exists():
-        print("No hay writer marker de L2RawRecorder — nada que limpiar.")
-        return
-    cleaned = _sweep_stale_l2_raw_marker({})
-    if cleaned:
-        print(f"L2RawRecorder writer marker huérfano limpiado: {marker_path}")
-    else:
-        print(f"L2RawRecorder writer marker sigue en uso por un PID vivo — NO se limpió: {marker_path}")
-        print("Si estás seguro de que es un falso positivo (ej. PID reciclado por el SO), borralo manualmente.")
+    _cmd_clear_marker(
+        "L2RawRecorder",
+        ROOT_DIR / "data" / "btcusdt" / "depth_l2_raw" / ".writer_lock",
+        _sweep_stale_l2_raw_marker,
+        "clear-l2-marker",
+        force,
+    )
+
+
+def cmd_clear_hf_marker(force: bool = False) -> None:
+    """CLI manual: limpia el writer marker huérfano del DepthHFRecorder (W3).
+
+    Espejo de `cmd_clear_l2_marker` para `depth_snapshots/.writer_lock` — el
+    HF no tenía escape hatch propio y el fail-closed B1 podía dejarlo sin
+    grabar para siempre ante causas de None permanentes. Misma semántica:
+    default fail-closed vía `_sweep_stale_depthhf_marker()`, --force borra
+    incondicionalmente con aviso fuerte.
+    """
+    _cmd_clear_marker(
+        "DepthHF",
+        ROOT_DIR / "data" / "btcusdt" / "depth_snapshots" / ".writer_lock",
+        _sweep_stale_depthhf_marker,
+        "clear-hf-marker",
+        force,
+    )
 
 
 # ── Supervisor loop ──────────────────────────────────────────────────────────
@@ -3509,10 +3619,25 @@ def main() -> None:
              "del supervisor rastreado cuando ni la línea de comandos ni el latido lo confirman"
     )
 
-    sub.add_parser(
+    clear_l2_p = sub.add_parser(
         "clear-l2-marker",
         help="Limpia el writer marker huérfano del L2RawRecorder (sibling-clone zombie) — "
-             "nunca borra uno cuyo PID sigue vivo",
+             "sin --force nunca borra uno cuyo PID sigue vivo o cuya liveness es indeterminada",
+    )
+    clear_l2_p.add_argument(
+        "--force", action="store_true",
+        help="Override manual DELIBERADO: borra el marker sin verificar liveness. Solo tras "
+             "confirmar a mano que ningún writer está grabando (PID reciclado, tasklist roto).",
+    )
+
+    clear_hf_p = sub.add_parser(
+        "clear-hf-marker",
+        help="Limpia el writer marker huérfano del DepthHFRecorder — espejo de clear-l2-marker",
+    )
+    clear_hf_p.add_argument(
+        "--force", action="store_true",
+        help="Override manual DELIBERADO: borra el marker sin verificar liveness. Solo tras "
+             "confirmar a mano que ningún writer está grabando (PID reciclado, tasklist roto).",
     )
 
     args = parser.parse_args()
@@ -3526,7 +3651,9 @@ def main() -> None:
     elif args.command == "stop":
         cmd_stop(force=getattr(args, "force", False))
     elif args.command == "clear-l2-marker":
-        cmd_clear_l2_marker()
+        cmd_clear_l2_marker(force=getattr(args, "force", False))
+    elif args.command == "clear-hf-marker":
+        cmd_clear_hf_marker(force=getattr(args, "force", False))
 
 
 if __name__ == "__main__":
