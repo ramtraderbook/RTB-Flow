@@ -526,24 +526,30 @@ def _feed_snapshot(
     # (spy on strategy._update_context) matches the replay's call pattern
     # exactly, not just its net effect.
     #
-    # Runs BEFORE the exit loop below (unlike the daily reset, which mirrors
-    # on_trade_tick and has no such requirement) so a context_invalidation exit
-    # due on THIS snapshot sees the freshly-recalculated context, not a stale one
-    # from before the boundary crossed.
+    # FIX (Round-2 JD, JD-A-001): the actual _update_context(ts_ms) CALL is
+    # deferred to AFTER the exit loop below (right before _evaluate), NOT run
+    # here. Dispatch order across the two bar-type actors is DETERMINISTIC in
+    # the fresh replay, not an "intra-instant kernel-dispatch nuance": both
+    # lanes iterate timeframes via the same fixed `_ALL_TFS = ("5m", "15m",
+    # "1h", "4h", "1D")` tuple (Nautilus's per-instant dispatch is a stable
+    # sort over that order), so at a coincident 4h boundary on_bar(5m) always
+    # fires BEFORE on_bar(4h). The replay's 5m exit loop therefore always reads
+    # the OLD context on the boundary bar — the 4h refresh only takes effect
+    # starting with the NEXT 5m bar's exit loop. Calling _update_context BEFORE
+    # this snapshot's exit loop would let the cache lane's context_invalidation
+    # exit fire one 5m bar EARLIER than the replay's, freeing the position gate
+    # one bar early and shifting the next entry_time by -1 bar. The entry-side
+    # evaluation for THIS snapshot is unaffected either way: _evaluate() already
+    # does its own lazy context refresh at the boundary (see
+    # yaml_signal_strategy.py _evaluate), so deferring the explicit call here
+    # does not stale the entry path.
     #
-    # Residual fidelity gap (documented, not eliminated by this fix): the fresh
-    # replay's on_bar(4h) fires at the real 4h Bar event's own kernel dispatch;
-    # at a 4h boundary the coincident 5m bar closes at the exact same ts_event,
-    # and the RELATIVE dispatch order between the two bar types (and the shared
-    # BarSnapshotActor capture the cache is built from) depends on
-    # actor/strategy registration order inside the Nautilus kernel. The cache
-    # lane instead derives the crossing purely from the 5m snapshot's own
-    # ts_event_ms, which is numerically identical to the 4h close timestamp at a
-    # boundary, but cannot reproduce whichever intra-instant dispatch-order
-    # nuance the live kernel applies. Expected to be a sub-snapshot (<5m) timing
-    # nuance, not a multi-bar divergence; full data-driven confirmation is
-    # deferred to a post-rebuild multi-day parity experiment.
+    # The boundary CROSSING detection and ctx.last_4h_boundary_ms bookkeeping
+    # below still run unconditionally (independent of the price guard further
+    # down), so a crossing is never missed even on an invalid-price snapshot —
+    # only the _update_context call itself is deferred.
     current_boundary = current_4h_boundary_ms(ts_ms)
+    _context_refresh_due = False
     if ctx.last_4h_boundary_ms is None:
         # First snapshot ever fed to this context. The initial ContextState was
         # already seeded cold at construction time
@@ -553,7 +559,7 @@ def _feed_snapshot(
         # on_bar(4h) never fires before the first 4h bar actually closes.
         ctx.last_4h_boundary_ms = current_boundary
     elif current_boundary != ctx.last_4h_boundary_ms:
-        strategy._update_context(ts_ms)
+        _context_refresh_due = True
         ctx.last_4h_boundary_ms = current_boundary
 
     # G10 (price guard ordering): hoisted above the exit loop, defense-in-depth.
@@ -584,6 +590,16 @@ def _feed_snapshot(
                 current_price, ts_ms, skip_condition_exits=skip_cond
             ):
                 break
+
+    # FIX (Round-2 JD, JD-A-001): apply the deferred 4h context refresh AFTER
+    # the exit loop above (which mirrors the replay's exit loop reading the OLD
+    # context on the boundary bar) and BEFORE _evaluate (whose own entry-path
+    # lazy refresh already covers this snapshot regardless). This makes the
+    # refresh take effect starting with the NEXT snapshot's exit loop, exactly
+    # like the replay's on_bar(4h) firing after on_bar(5m) at a coincident
+    # boundary.
+    if _context_refresh_due:
+        strategy._update_context(ts_ms)
 
     strategy._last_eval_ms = ts_ms
     try:

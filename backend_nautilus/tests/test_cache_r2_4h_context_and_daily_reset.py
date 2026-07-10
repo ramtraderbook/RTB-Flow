@@ -123,6 +123,50 @@ class TestFix1FourHourContextRefresh:
         _feed_snapshot(ctx, _base_snapshot(), ts_event_ms=2 * _PERIOD_4H_MS)
         assert calls == [float(_PERIOD_4H_MS), float(2 * _PERIOD_4H_MS)]
 
+    def test_boundary_snapshots_exit_loop_still_sees_the_old_context(self):
+        """Round-2 JD FIX (JD-A-001): at the boundary-crossing snapshot itself,
+        the exit loop (_check_exit_at_price) must run and observe the OLD
+        context BEFORE _update_context is applied — the refresh must only take
+        effect starting with the NEXT snapshot's exit loop. This mirrors the
+        fresh replay, where the coincident 5m bar's on_bar dispatches (and
+        therefore its exit-loop-driven _evaluate) strictly BEFORE the 4h bar's
+        on_bar(4h) -> _update_context, per the fixed _ALL_TFS dispatch order.
+
+        Previously _update_context was invoked BEFORE the exit loop on the
+        boundary snapshot itself, letting a context_invalidation exit fire one
+        5m bar earlier than the replay (freeing the position gate early and
+        shifting the next entry_time by -1 bar)."""
+        ctx = _build_strategy_context(
+            strategy_name="momentum_long",
+            date_from="2026-03-10",
+            date_to="2026-03-10",
+        )
+        call_order: list[str] = []
+        ctx.strategy._update_context = lambda now_ms: call_order.append("update_context")
+
+        def _spy_check_exit(*_a, **_kw):
+            call_order.append("check_exit")
+            return False
+
+        ctx.strategy._check_exit_at_price = _spy_check_exit
+        ctx.strategy._evaluate = lambda now_ms: None
+        ctx.strategy._current_position = object()  # sentinel: position OPEN so the exit loop runs
+
+        _feed_snapshot(ctx, _base_snapshot(), ts_event_ms=0)  # seeds boundary, no exit loop call recorded yet
+        call_order.clear()
+
+        # Crosses into the next 4h period WHILE a position is open: the exit
+        # loop for THIS snapshot must run (and thus be recorded) strictly
+        # BEFORE update_context is applied.
+        _feed_snapshot(ctx, _base_snapshot(), ts_event_ms=_PERIOD_4H_MS)
+
+        assert "check_exit" in call_order
+        assert "update_context" in call_order
+        assert call_order.index("check_exit") < call_order.index("update_context"), (
+            "the boundary snapshot's exit loop must observe the OLD context — "
+            "_update_context must be applied AFTER the exit loop, not before"
+        )
+
 
 class TestFix2MidnightDailyResetOffByOneBar:
     def test_midnight_close_bar_still_sees_the_old_days_counter(self):
