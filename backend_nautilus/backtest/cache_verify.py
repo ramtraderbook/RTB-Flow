@@ -784,6 +784,27 @@ def _reset_strategy_trade_state_at_boundary(strat: Any, *, date_from: str) -> No
     per-instance TRADE bookkeeping is reset, exactly mirroring the cache
     lane's cold-start contract.
 
+    JD-A-R3-001 (WARNING, confirmed): the reset above only covered the
+    strategy's own trade-state attributes — it left ``strategy._sim`` (the
+    compat-lane ``TradeSimulator``) untouched. In compat mode
+    (``self._sim is not None``), ``TradeSimulator.capital``/``peak_equity``/
+    ``current_drawdown_pct``/``trade_history``/``equity_curve`` all mutate on
+    every fill (see ``backend_nautilus/backtest/simulator.py``'s
+    ``_open_position``/``_close_position``), and a losing (or capital-
+    shrinking) warmup-window trade would carry its post-fill equity state
+    past ``date_from`` — while the cache-eval lane's ``TradeSimulator``
+    always starts fresh at ``config.initial_capital``. Since
+    ``TradeSimulator.open_trade`` can refuse an entry when
+    ``self.capital <= 0`` or the sized notional falls below the configured
+    minimum, a capital-shrunk fresh sim could refuse (or size differently)
+    an entry the cache lane still emits — a false divergence in
+    ``compare_entry_times``, or worse, a real divergence masked by the sim
+    state drift instead of the actual evaluator bug. Re-instantiating
+    ``TradeSimulator`` (rather than hand-picking fields) guarantees every
+    equity/drawdown/history field it owns — including ones added later —
+    starts fresh at the ``date_from`` boundary, exactly like the cache
+    lane's cold start.
+
     Fail-closed (not silently force-flattened) when a position is still open
     at the boundary: forcibly clearing it here would drop it from
     ``fresh_entry_times`` without any corresponding exit accounting — see
@@ -806,6 +827,10 @@ def _reset_strategy_trade_state_at_boundary(strat: Any, *, date_from: str) -> No
     strat._daily_count = {}
     strat._last_day = -1
     strat._last_signal_time = {}
+    if getattr(strat, "_sim", None) is not None:
+        from backend_nautilus.backtest.simulator import TradeSimulator
+
+        strat._sim = TradeSimulator(strat._sim.config)
 
 
 def _run_fresh_replay_via_engine(
