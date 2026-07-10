@@ -5,7 +5,7 @@ DOMProcessor, alimenta el DepthHFRecorder, alimenta el DepthL2RawRecorder (el
 "tap"), y recién DESPUÉS empuja al IndicatorScheduler + hace el broadcast DOM
 al frontend. `_critical_event_worker` atrapa excepciones a nivel de WORKER
 (loguea y descarta TODO el evento) — así que una excepción sin capturar en el
-tap del recorder (checkpoint_due/get_book_snapshot/on_depth) tira abajo el
+tap del recorder (checkpoint_due/copy_book_raw/on_depth) tira abajo el
 resto del procesamiento de ESE evento: el push al scheduler y el broadcast DOM
 nunca corren, aunque el fallo esté aislado al recorder.
 
@@ -34,6 +34,9 @@ def _build_state_for_depth_event() -> AppState:
     state.dom_processor = MagicMock()
     state.dom_processor.apply_depth_update.return_value = True
     state.dom_processor.is_book_valid.return_value = True
+    # B4: el hot path depth usa copy_book_raw() (forma cruda dict);
+    # get_book_snapshot() queda solo para el fallback legacy sin scheduler.
+    state.dom_processor.copy_book_raw.return_value = {"bids": {}, "asks": {}, "timestamp": 0}
     state.dom_processor.get_book_snapshot.return_value = {"bids": [], "asks": []}
 
     state.signal_engine = None
@@ -75,7 +78,7 @@ class TestL2TapExceptionDoesNotSkipDownstreamWork:
             "A recorder tap exception must not skip the DOM broadcast"
         )
 
-    def test_get_book_snapshot_raising_does_not_skip_scheduler_push_or_broadcast(self):
+    def test_copy_book_raw_raising_does_not_skip_scheduler_push_or_broadcast(self):
         state = _build_state_for_depth_event()
 
         recorder = MagicMock()
@@ -83,12 +86,12 @@ class TestL2TapExceptionDoesNotSkipDownstreamWork:
         recorder.checkpoint_due.return_value = True
         state.depth_l2_raw_recorder = recorder
 
-        # dom_processor.get_book_snapshot() is called BOTH for the recorder tap
+        # dom_processor.copy_book_raw() is called BOTH for the recorder tap
         # (only when checkpoint_due) AND for the scheduler push — raise only
         # on the first call (the tap), succeed on the second (scheduler push).
-        state.dom_processor.get_book_snapshot.side_effect = [
-            RuntimeError("boom: get_book_snapshot"),
-            {"bids": [], "asks": []},
+        state.dom_processor.copy_book_raw.side_effect = [
+            RuntimeError("boom: copy_book_raw"),
+            {"bids": {}, "asks": {}, "timestamp": 0},
         ]
 
         asyncio.run(state._handle_critical_event(_depth_event()))

@@ -663,7 +663,8 @@ def test_book_reconstruction_from_checkpoint_plus_diffs_matches_dom_processor() 
         rec._running = True
 
         # Checkpoint inicial ANTES de aplicar diffs (estado seed del book).
-        initial_snapshot = dom.get_book_snapshot()
+        # B4: producción entrega la forma CRUDA (copy_book_raw) al recorder.
+        initial_snapshot = dom.copy_book_raw()
         ckpt_row = rec._checkpoint_row(initial_snapshot, event_ts_ms=999)
         recorded_diff_rows = []
 
