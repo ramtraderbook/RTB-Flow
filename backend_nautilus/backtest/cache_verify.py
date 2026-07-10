@@ -476,6 +476,18 @@ class SignalParityError(RuntimeError):
     """
 
 
+class WarmupMismatchError(RuntimeError):
+    """Raised (fail-closed default) when the cache was built with
+    ``warmup_days > 0`` but the fresh lane run by ``compare_entry_times`` does
+    NOT replay that same warmup window — a divergence reported under this
+    condition may be a cold-start artifact of the comparison itself, not an
+    evaluator bug (Round-2 JD FIX 4). Previously this only WARNED (JD-A-004);
+    a caller could silently trust ``.matches`` without ever seeing the log
+    line. Pass ``allow_warmup_mismatch=True`` to ``compare_entry_times`` to
+    downgrade this back to a warning (e.g. for callers that have
+    independently verified the mismatch doesn't matter for their case)."""
+
+
 @dataclass
 class EntryTimesParityResult:
     """Result of comparing entry timestamps between the cache-eval path and
@@ -484,6 +496,14 @@ class EntryTimesParityResult:
     strategy_name: str
     cache_entry_times_ms: list[float] = field(default_factory=list)
     fresh_entry_times_ms: list[float] = field(default_factory=list)
+    warmup_mismatch: bool = False
+    """True when the cache was built with warmup_days > 0 while the fresh
+    lane cold-started with no warmup replay (Round-2 JD FIX 4). When True and
+    ``compare_entry_times`` was NOT called with ``allow_warmup_mismatch=True``,
+    a ``WarmupMismatchError`` is raised before this result is ever returned —
+    this field only reaches a caller when the mismatch was explicitly
+    allowed, as a visible reminder that ``.matches`` is not fully trustworthy
+    here."""
 
     @property
     def matches(self) -> bool:
@@ -511,12 +531,11 @@ def _entry_times_from_strategy(strategy: Any) -> list[float]:
     return sorted(float(t.entry_time) for t in getattr(sim, "trade_history", []))
 
 
-def compare_entry_times(
+def _run_fresh_replay_via_harness(
     strategy_name: str,
     *,
     date_from: str,
     date_to: str,
-    cache_dir: Path,
     data_dir: Path,
     strategies_dir: str,
     symbol: str = "btcusdt",
@@ -524,38 +543,18 @@ def compare_entry_times(
     leverage: int = 5,
     slippage_pct: float = 0.01,
     taker_fee: float = 0.00055,
-) -> EntryTimesParityResult:
-    """Signal-level parity guard (G2): drive ONE strategy through BOTH the
-    cache-eval path (``evaluate_from_nautilus_cache``) AND a fresh replay,
-    over the SAME window, and compare the actual booked entry timestamps.
-
-    G7 (compat-vs-compat): both lanes here run in ``compat_fixed_slippage``
-    execution mode — the Nautilus-native cache is hard-restricted to compat
-    (``NautilusCacheDepthUnsupportedError`` aside, compat is the only mode
-    the cache evaluator supports; see ``_build_strategy_context``'s
-    ``execution_mode`` default), and comparing against the DEFAULT native-fill
-    replay would diverge on exit timing (different fills change re-entry
-    windows) even with a perfectly-correct cache. This function does NOT
-    accept an ``execution_mode`` parameter for that reason — it is not a
-    knob, it is a correctness requirement.
-
-    Unlike ``spot_check_day_against_fresh`` (snapshot-vs-snapshot, blind to
-    evaluator-lane bugs — see G4 module docstring note), this compares the
-    OUTPUT of real strategy evaluation on both lanes: a bug like G1 (stale
-    None carryover) that only manifests when a strategy actually consumes
-    the cached snapshot through TriggerEvaluator will surface here as a
-    genuine entry-timestamp divergence, not a snapshot-value diff.
-
-    Requires a cache to already exist under *cache_dir* for the requested
-    window (build it first with ``build_nautilus_cache``) and the matching
-    aggTrades parquet under *data_dir* for the fresh replay.
-
-    Returns an ``EntryTimesParityResult``; callers decide whether to assert
-    on ``.matches`` or raise ``SignalParityError`` themselves.
+) -> Any:
+    """LEGACY fresh lane (pre-Round-2-JD default): drives ticks/bars directly
+    through ``build_registry_and_actors`` + ``run_replay_loop`` — a hand-rolled
+    dispatch loop, NOT the real Nautilus ``BacktestEngine`` kernel. Kept only
+    for ``fresh_lane="harness"`` opt-in (debugging / comparing the two
+    dispatchers against each other); ``compare_entry_times`` no longer uses
+    this by default (see FIX 3 in the module-level Round-2 JD notes and
+    ``_run_fresh_replay_via_engine``, now the default fresh lane).
     """
     from backend_nautilus.backtest.config import BacktestConfig
     from backend_nautilus.backtest.engine_runner import build_registry_and_actors, build_strategy, run_replay_loop
-    from backend_nautilus.backtest.nautilus_cache_evaluator import evaluate_from_nautilus_cache
+    from backend_nautilus.backtest.nautilus_cache_evaluator import _requested_dates
     from nautilus_trader.model.identifiers import InstrumentId
 
     import pandas as pd
@@ -563,45 +562,6 @@ def compare_entry_times(
     data_dir = Path(data_dir)
     instrument_id = InstrumentId.from_str("BTCUSDT-PERP.BINANCE")
 
-    # ── Cache-eval path (compat, hard-restricted — see docstring) ──────────
-    _, cached_metrics, cached_strategy = evaluate_from_nautilus_cache(
-        strategy_name=strategy_name,
-        date_from=date_from,
-        date_to=date_to,
-        initial_capital=initial_capital,
-        leverage=leverage,
-        fees_pct=taker_fee * 100,
-        slippage_pct=slippage_pct,
-        strategies_dir=strategies_dir,
-        cache_dir=cache_dir,
-        verbose=False,
-    )
-    cache_entry_times = _entry_times_from_strategy(cached_strategy)
-
-    # JD-A-004: warn (not fail) when the cache was built with warmup_days > 0.
-    # The fresh compat lane below cold-starts at date_from with NO warmup-tick
-    # replay, while the cache-eval lane consumes indicator state seeded by the
-    # cache builder's warmup replay. Comparing entry times across that
-    # warmup-state mismatch can report spurious divergences that are an
-    # artifact of this function's cold-start fresh lane, not an evaluator bug
-    # — an operator reading a mismatch here must know this before concluding
-    # the evaluator is broken.
-    cache_warmup_days = (cached_metrics.get("cache_stats") or {}).get("warmup_days") or []
-    if any(int(d) > 0 for d in cache_warmup_days):
-        _log.warning(
-            "compare_entry_times(%s): cache was built with warmup_days=%s, but "
-            "the fresh compat replay lane in this function cold-starts at "
-            "date_from=%s with NO warmup-tick replay. Any entry-time "
-            "divergence reported below may be a warmup-state artifact of this "
-            "parity check, not necessarily an evaluator bug — verify against "
-            "a warmup-matched fresh replay before treating a mismatch as a "
-            "regression.",
-            strategy_name,
-            cache_warmup_days,
-            date_from,
-        )
-
-    # ── Fresh compat replay over the SAME window ────────────────────────────
     replay_start_ms = int(pd.Timestamp(f"{date_from}T00:00:00Z").timestamp() * 1000)
     registry, actors_with_bar, actors_tick = build_registry_and_actors(
         data_dir=data_dir,
@@ -630,8 +590,6 @@ def compare_entry_times(
         actors_tick=actors_tick,
     )
 
-    from backend_nautilus.backtest.nautilus_cache_evaluator import _requested_dates
-
     dates = _requested_dates(date_from, date_to)
     dfs = []
     for day in dates:
@@ -649,11 +607,317 @@ def compare_entry_times(
         strategy=fresh_strategy,
         verbose=False,
     )
+    return fresh_strategy
+
+
+def _run_fresh_replay_via_engine(
+    strategy_name: str,
+    *,
+    date_from: str,
+    date_to: str,
+    data_dir: Path,
+    strategies_dir: str,
+    symbol: str = "btcusdt",
+    initial_capital: float = 500.0,
+    leverage: int = 5,
+    slippage_pct: float = 0.01,
+    taker_fee: float = 0.00055,
+) -> Any:
+    """Run ONE strategy over ``[date_from, date_to]`` through the PRODUCTION
+    ``nautilus_trader.backtest.engine.BacktestEngine`` (compat execution mode)
+    — the same dispatcher ``scripts/run_backtest_nautilus.py`` drives, and the
+    same one ``spot_check_day_against_fresh`` uses for its fresh replay.
+
+    Round-2 JD FIX 3: this replaces the previous fresh lane in
+    ``compare_entry_times`` (``build_registry_and_actors`` +
+    ``run_replay_loop``, a hand-rolled harness), which dispatches ticks/bars
+    directly rather than through a real Nautilus kernel. At boundary-aligned
+    ticks the two dispatchers can order tick/bar events differently, so a
+    parity check run through the harness does not certify parity against what
+    production (BacktestEngine) actually runs — it certifies parity against a
+    THIRD thing. Returns the strategy instance (trade history readable via
+    ``strategy._sim.trade_history``, same convention as
+    ``_entry_times_from_strategy``).
+    """
+    from datetime import datetime, timezone
+    from decimal import Decimal
+
+    import pandas as pd
+    from nautilus_trader.backtest.config import BacktestEngineConfig
+    from nautilus_trader.backtest.engine import BacktestEngine
+    from nautilus_trader.common.config import LoggingConfig
+    from nautilus_trader.model.currencies import USDT
+    from nautilus_trader.model.enums import AccountType, OmsType
+    from nautilus_trader.model.identifiers import InstrumentId, TraderId, Venue
+    from nautilus_trader.model.objects import Money
+
+    from backend_nautilus.backtest.actor_planner import full_actor_plan
+    from backend_nautilus.backtest.cache_build_core import replay_one_day
+    from backend_nautilus.backtest.config import BacktestConfig
+    from backend_nautilus.backtest.engine_runner import build_raw_actors_and_strategy
+    from backend_nautilus.backtest.nautilus_cache_evaluator import _requested_dates
+    from backend_nautilus.data.catalog_helpers import bars_from_df, make_instrument, trade_ticks_from_df
+    from backend_nautilus.registry.adapter import RegistryAdapter
+
+    data_dir = Path(data_dir)
+    instrument_id = InstrumentId.from_str("BTCUSDT-PERP.BINANCE")
+
+    dates = _requested_dates(date_from, date_to)
+    replay_start_ms = int(
+        datetime.strptime(dates[0], "%Y-%m-%d").replace(tzinfo=timezone.utc).timestamp() * 1000
+    )
+
+    registry = RegistryAdapter()
+    instrument = make_instrument(taker_fee=taker_fee, maker_fee=taker_fee)
+    # Full canonical plan (superset), mirroring spot_check_day_against_fresh —
+    # this function only ever reaches non-depth strategies (evaluate_from_
+    # nautilus_cache's fail-closed depth guard runs before compare_entry_times
+    # gets here at all), so the extra depth actors are simply unused, never
+    # incorrect.
+    plan = full_actor_plan()
+
+    config = BacktestConfig(
+        strategy_file=strategies_dir,
+        strategy_name=strategy_name,
+        date_from=date_from,
+        date_to=date_to,
+        mode="precise",
+        execution_mode="compat_fixed_slippage",
+        initial_capital=initial_capital,
+        leverage=leverage,
+        slippage_pct=slippage_pct,
+        taker_fee=taker_fee,
+        data_dir=str(data_dir),
+    )
+
+    actors, strat = build_raw_actors_and_strategy(
+        registry=registry,
+        data_dir=data_dir,
+        instrument_id=instrument_id,
+        replay_start_ms=replay_start_ms,
+        strategies_dir=strategies_dir,
+        backtest_config=config,
+        live_mode=False,
+        verbose=False,
+        actor_plan=plan,
+    )
+
+    engine = BacktestEngine(BacktestEngineConfig(
+        trader_id=TraderId("RTB-PARITY-ENGINE-001"),
+        logging=LoggingConfig(log_level="ERROR"),
+    ))
+    engine.add_venue(
+        venue=Venue("BINANCE"),
+        oms_type=OmsType.NETTING,
+        account_type=AccountType.MARGIN,
+        base_currency=USDT,
+        starting_balances=[Money(initial_capital, USDT)],
+        default_leverage=Decimal(str(leverage)),
+    )
+    engine.add_instrument(instrument)
+    for actor in actors:
+        engine.add_actor(actor)
+    engine.add_strategy(strat)
+
+    class _NoopSnapper:
+        """``replay_one_day`` calls ``snapper.clear()`` unconditionally —
+        this fresh lane doesn't capture indicator snapshots (only entry
+        times, read off the strategy's trade history at the end), so a
+        no-op stand-in avoids pulling in BarSnapshotActor for no reason."""
+
+        def clear(self) -> None:
+            pass
+
+    noop_snapper = _NoopSnapper()
+
+    for day in dates:
+        agg_path = data_dir / symbol / "aggTrades" / f"{day}.parquet"
+        if not agg_path.exists():
+            raise SpotCheckError(f"aggTrades not found for {day}: {agg_path}", day=day)
+        df = pd.read_parquet(str(agg_path))
+        df = df.sort_values("timestamp", kind="mergesort").reset_index(drop=True)
+        outcome = replay_one_day(
+            engine=engine,
+            snapper=noop_snapper,
+            instrument=instrument,
+            df=df,
+            trade_ticks_from_df=trade_ticks_from_df,
+            bars_from_df=bars_from_df,
+        )
+        if not outcome.ok:
+            raise SpotCheckError(f"Fresh engine replay failed for {day}: {outcome.error}", day=day)
+
+    return strat
+
+
+def compare_entry_times(
+    strategy_name: str,
+    *,
+    date_from: str,
+    date_to: str,
+    cache_dir: Path,
+    data_dir: Path,
+    strategies_dir: str,
+    symbol: str = "btcusdt",
+    initial_capital: float = 500.0,
+    leverage: int = 5,
+    slippage_pct: float = 0.01,
+    taker_fee: float = 0.00055,
+    fresh_lane: str = "engine",
+    allow_warmup_mismatch: bool = False,
+) -> EntryTimesParityResult:
+    """Signal-level parity guard (G2): drive ONE strategy through BOTH the
+    cache-eval path (``evaluate_from_nautilus_cache``) AND a fresh replay,
+    over the SAME window, and compare the actual booked entry timestamps.
+
+    G7 (compat-vs-compat): both lanes here run in ``compat_fixed_slippage``
+    execution mode — the Nautilus-native cache is hard-restricted to compat
+    (``NautilusCacheDepthUnsupportedError`` aside, compat is the only mode
+    the cache evaluator supports; see ``_build_strategy_context``'s
+    ``execution_mode`` default), and comparing against the DEFAULT native-fill
+    replay would diverge on exit timing (different fills change re-entry
+    windows) even with a perfectly-correct cache. This function does NOT
+    accept an ``execution_mode`` parameter for that reason — it is not a
+    knob, it is a correctness requirement.
+
+    Unlike ``spot_check_day_against_fresh`` (snapshot-vs-snapshot, blind to
+    evaluator-lane bugs — see G4 module docstring note), this compares the
+    OUTPUT of real strategy evaluation on both lanes: a bug like G1 (stale
+    None carryover) that only manifests when a strategy actually consumes
+    the cached snapshot through TriggerEvaluator will surface here as a
+    genuine entry-timestamp divergence, not a snapshot-value diff.
+
+    Requires a cache to already exist under *cache_dir* for the requested
+    window (build it first with ``build_nautilus_cache``) and the matching
+    aggTrades parquet under *data_dir* for the fresh replay.
+
+    Args:
+        fresh_lane: ``"engine"`` (default, Round-2 JD FIX 3) drives the fresh
+            lane through the real ``nautilus_trader.backtest.engine.
+            BacktestEngine`` — the SAME dispatcher production
+            (``scripts/run_backtest_nautilus.py``) uses. ``"harness"`` keeps
+            the OLD ``build_registry_and_actors`` + ``run_replay_loop`` manual
+            harness, which dispatches ticks/bars directly and can order
+            boundary-aligned tick/bar events differently than the real
+            kernel — selecting it emits a loud runtime warning, because a
+            parity result obtained this way does NOT certify parity against
+            what production actually runs.
+        allow_warmup_mismatch: when the cache was built with
+            ``warmup_days > 0`` (the fresh lane here always cold-starts at
+            *date_from* with no warmup-tick replay, regardless of
+            ``fresh_lane``), the default (``False``) is FAIL-CLOSED: this
+            function raises ``WarmupMismatchError`` before running the fresh
+            lane, because any divergence found afterward could be a
+            cold-start artifact of this comparison, not an evaluator bug
+            (Round-2 JD FIX 4 — previously this only logged a warning,
+            JD-A-004). Pass ``True`` to downgrade back to a warning and get a
+            best-effort ``EntryTimesParityResult`` with
+            ``.warmup_mismatch=True``.
+
+    Returns an ``EntryTimesParityResult``; callers decide whether to assert
+    on ``.matches`` or raise ``SignalParityError`` themselves.
+    """
+    from backend_nautilus.backtest.nautilus_cache_evaluator import evaluate_from_nautilus_cache
+
+    if fresh_lane not in ("engine", "harness"):
+        raise ValueError(f"fresh_lane must be 'engine' or 'harness', got {fresh_lane!r}")
+
+    data_dir = Path(data_dir)
+
+    # ── Cache-eval path (compat, hard-restricted — see docstring) ──────────
+    _, cached_metrics, cached_strategy = evaluate_from_nautilus_cache(
+        strategy_name=strategy_name,
+        date_from=date_from,
+        date_to=date_to,
+        initial_capital=initial_capital,
+        leverage=leverage,
+        fees_pct=taker_fee * 100,
+        slippage_pct=slippage_pct,
+        strategies_dir=strategies_dir,
+        cache_dir=cache_dir,
+        verbose=False,
+    )
+    cache_entry_times = _entry_times_from_strategy(cached_strategy)
+
+    # FIX 4 (Round-2 JD, was JD-A-004 warn-only): the fresh lane below ALWAYS
+    # cold-starts at date_from with NO warmup-tick replay (true for both
+    # "engine" and "harness"), while the cache-eval lane consumes indicator
+    # state seeded by the cache builder's warmup replay. Comparing entry
+    # times across that warmup-state mismatch can report spurious
+    # divergences that are an artifact of this function's cold-start fresh
+    # lane, not an evaluator bug. Previously this only logged a WARNING and
+    # let the caller trust `.matches` regardless. Fail-closed by default: a
+    # caller must explicitly opt in via allow_warmup_mismatch=True to get a
+    # best-effort result instead of an exception.
+    cache_warmup_days = (cached_metrics.get("cache_stats") or {}).get("warmup_days") or []
+    warmup_mismatch = any(int(d) > 0 for d in cache_warmup_days)
+    if warmup_mismatch:
+        _log.warning(
+            "compare_entry_times(%s): cache was built with warmup_days=%s, but "
+            "the fresh replay lane in this function cold-starts at "
+            "date_from=%s with NO warmup-tick replay. Any entry-time "
+            "divergence reported below may be a warmup-state artifact of this "
+            "parity check, not necessarily an evaluator bug — verify against "
+            "a warmup-matched fresh replay before treating a mismatch as a "
+            "regression.",
+            strategy_name,
+            cache_warmup_days,
+            date_from,
+        )
+        if not allow_warmup_mismatch:
+            raise WarmupMismatchError(
+                f"compare_entry_times({strategy_name}): cache warmup_days="
+                f"{cache_warmup_days} but the fresh lane cold-starts with no "
+                f"warmup replay. Fail-closed by default (Round-2 JD FIX 4) — "
+                f"pass allow_warmup_mismatch=True to get a best-effort result "
+                f"anyway (see WarmupMismatchError docstring)."
+            )
+
+    # ── Fresh replay over the SAME window ───────────────────────────────────
+    if fresh_lane == "harness":
+        _log.warning(
+            "compare_entry_times(%s): fresh_lane='harness' selected — the "
+            "fresh lane is driven through the manual build_registry_and_actors "
+            "+ run_replay_loop harness, NOT the production BacktestEngine "
+            "dispatcher. At boundary-aligned ticks the harness can order "
+            "tick/bar events differently than the real Nautilus kernel, so a "
+            "parity result from this mode does not certify parity against "
+            "what production (scripts/run_backtest_nautilus.py) actually "
+            "runs. Prefer fresh_lane='engine' (the default) unless you have "
+            "a specific reason to use the harness.",
+            strategy_name,
+        )
+        fresh_strategy = _run_fresh_replay_via_harness(
+            strategy_name,
+            date_from=date_from,
+            date_to=date_to,
+            data_dir=data_dir,
+            strategies_dir=strategies_dir,
+            symbol=symbol,
+            initial_capital=initial_capital,
+            leverage=leverage,
+            slippage_pct=slippage_pct,
+            taker_fee=taker_fee,
+        )
+    else:
+        fresh_strategy = _run_fresh_replay_via_engine(
+            strategy_name,
+            date_from=date_from,
+            date_to=date_to,
+            data_dir=data_dir,
+            strategies_dir=strategies_dir,
+            symbol=symbol,
+            initial_capital=initial_capital,
+            leverage=leverage,
+            slippage_pct=slippage_pct,
+            taker_fee=taker_fee,
+        )
     fresh_entry_times = _entry_times_from_strategy(fresh_strategy)
 
     return EntryTimesParityResult(
         strategy_name=strategy_name,
         cache_entry_times_ms=cache_entry_times,
         fresh_entry_times_ms=fresh_entry_times,
+        warmup_mismatch=warmup_mismatch,
     )
 
