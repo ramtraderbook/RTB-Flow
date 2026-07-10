@@ -188,12 +188,10 @@ def _requires_fixture() -> bool:
     return (_STRATEGIES_DIR / f"{_STRATEGY_NAME}.yaml").exists()
 
 
-pytestmark = pytest.mark.skipif(
+@pytest.mark.skipif(
     not _requires_fixture(),
     reason=f"aggTrades fixture {_FIXTURE_DAY}.parquet or canary strategy not found",
 )
-
-
 class TestWarmupMatchedFreshLaneCertifiesProductionCache:
     def test_cache_with_warmup_days_does_not_raise_and_is_not_reported_as_a_mismatch(
         self, tmp_path

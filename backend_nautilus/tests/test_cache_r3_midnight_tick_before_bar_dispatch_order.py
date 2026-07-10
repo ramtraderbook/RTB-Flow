@@ -31,6 +31,24 @@ documented residual risk). Given real aggTrade timestamps are integer
 milliseconds and continuous trading rarely (but not with zero probability)
 produces a tick at exactly millisecond 0 of a day boundary, this is a
 narrow, low-frequency divergence vector, not a silent design assumption.
+
+JD-A-007 (WARNING, confirmed): the tick-before-bar observation below is NOT
+evidence of an unconditional NautilusTrader dispatch-priority rule for
+"tick beats bar at a tie" in the abstract. It is an artifact of INSERTION
+ORDER: ``_build_engine_with_boundary_tie`` below calls ``engine.add_data``
+for ticks FIRST, then for bars (both with ``sort=False``, followed by one
+``engine.sort_data()``) — the exact same call order
+``cache_build_core.replay_one_day`` uses in production (see its
+``engine.add_data(trade_ticks_from_df(...), sort=False)`` immediately
+followed by ``engine.add_data(bars_from_df(...), sort=False)``). Nautilus's
+``sort_data()`` is a STABLE sort keyed on ``ts_event`` — at an exact tie, it
+preserves the ORIGINAL insertion order, not some fixed tick/bar priority. If
+a caller added bars before ticks instead, the tie-break would flip. This
+test is therefore pinned against production's own add-order, not a
+kernel-level guarantee independent of it — reordering
+``replay_one_day``'s two ``add_data`` calls would silently invalidate both
+this empirical finding AND the ``ts_ms - 1`` probe rationale in
+``nautilus_cache_evaluator.py`` that depends on it.
 """
 from __future__ import annotations
 
@@ -137,6 +155,12 @@ def _build_engine_with_boundary_tie():
         ),
     ]
 
+    # JD-A-007: this add_data ORDER (ticks, then bars) is deliberately pinned
+    # to match cache_build_core.replay_one_day's own call order exactly — see
+    # the module docstring. sort_data()'s stable sort resolves an exact-ts
+    # tie by insertion order, not by data type; swapping these two calls
+    # would flip the tie-break this test (and the FIX 2 rationale it
+    # documents) depends on.
     engine.add_data(ticks, sort=False)
     engine.add_data(bars, sort=False)
     engine.sort_data()
