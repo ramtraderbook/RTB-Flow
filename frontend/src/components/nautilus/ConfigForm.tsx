@@ -186,19 +186,19 @@ function numericFieldIssues(cfg: FormConfig): string[] {
   const check = (raw: string, name: string, min: number, int = false) => {
     if (raw.trim() === '') return
     const n = int ? parseInt(raw, 10) : parseFloat(raw)
-    if (!Number.isFinite(n) || n < min) out.push(`${name} must be a number of at least ${min}.`)
+    if (!Number.isFinite(n) || n < min) out.push(`${name} debe ser un número de al menos ${min}.`)
   }
-  check(cfg.makerFeesPct, 'Maker fee', 0)
-  check(cfg.maxTicks, 'Max Ticks', 1, true)
-  check(cfg.latencyMs, 'Latency', 0)
-  check(cfg.insertLatencyMs, 'Extra submit latency', 0)
-  check(cfg.cancelLatencyMs, 'Extra cancel latency', 0)
-  check(cfg.imbalanceWarmupDays, 'Imbalance warmup', 0, true)
+  check(cfg.makerFeesPct, 'La comisión maker', 0)
+  check(cfg.maxTicks, 'El Máximo de ticks', 1, true)
+  check(cfg.latencyMs, 'La latencia', 0)
+  check(cfg.insertLatencyMs, 'La latencia extra de envío', 0)
+  check(cfg.cancelLatencyMs, 'La latencia extra de cancelación', 0)
+  check(cfg.imbalanceWarmupDays, 'El warmup de imbalance', 0, true)
   // FIX-11: numericParamsValid accepts a fractional leverage (parseFloat), but
   // buildRunRequest sends parseInt — "5.9" would silently become 5. Reject it.
   if (cfg.leverage.trim() !== '') {
     const lev = parseFloat(cfg.leverage)
-    if (Number.isFinite(lev) && !Number.isInteger(lev)) out.push('Leverage must be a whole number.')
+    if (Number.isFinite(lev) && !Number.isInteger(lev)) out.push('El apalancamiento debe ser un número entero.')
   }
   return out
 }
@@ -334,7 +334,7 @@ function HelpSelect<T extends string>({
             <div style={{ color: 'var(--color-text)', lineHeight: 1.55 }}>
               <div style={{ marginBottom: 6 }}>{selected.detail}</div>
               <div style={{ color: 'var(--color-text-secondary)' }}>
-                <strong>Pick this when:</strong> {selected.pickWhen}
+                <strong>Elegí esto cuando:</strong> {selected.pickWhen}
               </div>
             </div>
           }
@@ -349,7 +349,7 @@ function HelpSelect<T extends string>({
         {(Object.values(options) as OptionHelp[]).map((opt) => (
           <option key={opt.value} value={opt.value} disabled={opt.disabled}>
             {opt.label}
-            {opt.disabled ? ' — unavailable' : ''}
+            {opt.disabled ? ' — no disponible' : ''}
           </option>
         ))}
       </select>
@@ -391,7 +391,7 @@ function NumberField({
             <div style={{ color: 'var(--color-text)', lineHeight: 1.55 }}>
               <div style={{ marginBottom: 6 }}>{help.detail}</div>
               <div style={{ color: 'var(--color-text-secondary)' }}>
-                <strong>Set it when:</strong> {help.pickWhen}
+                <strong>Ponelo cuando:</strong> {help.pickWhen}
               </div>
             </div>
           }
@@ -494,21 +494,21 @@ export default function ConfigForm({
 
   // ── RUN readiness: every reason gathered as a sentence ────────────────────
   const runReasons: string[] = []
-  if (launching) runReasons.push('A launch is already in progress.')
-  if (isRunning) runReasons.push('A backtest is already running.')
-  if (config.activeTab === 'saved' && !config.strategy) runReasons.push('Select a saved strategy.')
+  if (launching) runReasons.push('Ya hay un lanzamiento en curso.')
+  if (isRunning) runReasons.push('Ya hay un backtest corriendo.')
+  if (config.activeTab === 'saved' && !config.strategy) runReasons.push('Elegí una estrategia guardada.')
   if (config.activeTab === 'yaml' && !config.yamlContent.trim())
-    runReasons.push('Paste a YAML strategy into the editor.')
+    runReasons.push('Pegá una estrategia YAML en el editor.')
   if (config.activeTab === 'yaml' && config.yamlContent.trim() && !validationResult)
-    runReasons.push('Validate the YAML before running.')
+    runReasons.push('Validá el YAML antes de correr.')
   if (config.activeTab === 'yaml' && validationResult && !validationResult.valid)
-    runReasons.push('The YAML is invalid — fix the errors listed above.')
+    runReasons.push('El YAML es inválido — arreglá los errores listados arriba.')
   if (!numericOk)
-    runReasons.push('Capital, leverage, slippage and taker fee must all be valid non-negative numbers.')
+    runReasons.push('Capital, apalancamiento, slippage y comisión taker tienen que ser todos números válidos no negativos.')
   // FIX-9: an empty maker fee is coerced to 0 in buildRunRequest → free TP fills →
   // inflated PnL. Block RUN with a named reason instead of silently sending 0.
-  if (config.makerFeesPct.trim() === '') runReasons.push('Maker fee is empty.')
-  if (dateRangeInverted) runReasons.push('"From" must fall on or before "To".')
+  if (config.makerFeesPct.trim() === '') runReasons.push('La comisión maker está vacía.')
+  if (dateRangeInverted) runReasons.push('"Desde" tiene que ser igual o anterior a "Hasta".')
   for (const issue of numericIssues) runReasons.push(issue)
   for (const err of problemErrors) runReasons.push(err.message)
 
@@ -523,7 +523,7 @@ export default function ConfigForm({
         onChange({ yamlContent: text })
         setValidationResult(null)
       })
-      .catch(() => setClipboardError('Clipboard read failed — paste manually into the editor.'))
+      .catch(() => setClipboardError('Falló la lectura del portapapeles — pegá manualmente en el editor.'))
   }
   const handleCopy = () => {
     if (config.yamlContent) navigator.clipboard.writeText(config.yamlContent).catch(() => {})
@@ -542,7 +542,7 @@ export default function ConfigForm({
     } catch (e) {
       setValidationResult({
         valid: false,
-        errors: [`Validation request failed: ${(e as Error).message}`],
+        errors: [`La validación falló: ${(e as Error).message}`],
         warnings: [],
         strategy_name: null,
       })
@@ -581,7 +581,7 @@ export default function ConfigForm({
             letterSpacing: '0.06em',
           }}
         >
-          What am I looking at?
+          ¿Qué estoy viendo?
         </summary>
         <div
           style={{
@@ -602,8 +602,8 @@ export default function ConfigForm({
       <div style={{ display: 'flex', borderBottom: '1px solid var(--color-border)', marginBottom: 6 }}>
         {(
           [
-            ['saved', 'Saved Strategy', 'Run a strategy already saved on the server.'],
-            ['yaml', 'YAML Direct', 'Paste raw YAML to test a strategy before you save it.'],
+            ['saved', 'Estrategia guardada', 'Corré una estrategia ya guardada en el servidor.'],
+            ['yaml', 'YAML directo', 'Pegá YAML crudo para probar una estrategia antes de guardarla.'],
           ] as Array<[TabId, string, string]>
         ).map(([id, label, desc]) => {
           const active = config.activeTab === id
@@ -635,12 +635,12 @@ export default function ConfigForm({
       </div>
       <div style={{ color: 'var(--color-text-muted)', fontSize: 10, marginBottom: 4 }}>
         {config.activeTab === 'saved'
-          ? 'Run a strategy already saved on the server.'
-          : 'Paste raw YAML to test a strategy before you save it.'}
+          ? 'Corré una estrategia ya guardada en el servidor.'
+          : 'Pegá YAML crudo para probar una estrategia antes de guardarla.'}
       </div>
 
       {/* ── Presets ─────────────────────────────────────────────────────── */}
-      <SectionHeader>PRESET</SectionHeader>
+      <SectionHeader>PRESETS</SectionHeader>
       <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
         {PRESETS.map((preset) => {
           const isActive = activePreset?.id === preset.id
@@ -668,10 +668,10 @@ export default function ConfigForm({
                   content={
                     <div style={{ color: 'var(--color-text)', lineHeight: 1.55 }}>
                       <div style={{ marginBottom: 6 }}>
-                        <strong>When:</strong> {preset.when}
+                        <strong>Cuándo:</strong> {preset.when}
                       </div>
                       <div style={{ color: 'var(--color-text-secondary)' }}>
-                        <strong>Yields:</strong> {preset.yields}
+                        <strong>Devuelve:</strong> {preset.yields}
                       </div>
                     </div>
                   }
@@ -684,12 +684,12 @@ export default function ConfigForm({
           )
         })}
         <span style={{ fontSize: 10, color: 'var(--color-text-muted)' }}>
-          {activePreset ? `Preset: ${activePreset.name}` : 'Custom configuration'}
+          {activePreset ? `Preset: ${activePreset.name}` : 'Configuración personalizada'}
         </span>
       </div>
 
       {/* ── Trust preview ───────────────────────────────────────────────── */}
-      <SectionHeader>TRUST PREVIEW</SectionHeader>
+      <SectionHeader>VISTA PREVIA DE CONFIANZA</SectionHeader>
       <div
         style={{
           padding: '9px 10px',
@@ -715,7 +715,7 @@ export default function ConfigForm({
         {!prediction.certain && prediction.demotionRisks.length > 0 && (
           <>
             <div style={{ color: 'var(--color-warning)', fontSize: 10, marginTop: 4 }}>
-              The engine may still demote this at run time, because:
+              El motor todavía puede bajarlo en tiempo de ejecución, porque:
             </div>
             <ul style={{ margin: '2px 0 0', paddingLeft: 16, lineHeight: 1.5 }}>
               {prediction.demotionRisks.map((r, i) => (
@@ -731,15 +731,15 @@ export default function ConfigForm({
       {/* ── Strategy / YAML ─────────────────────────────────────────────── */}
       {config.activeTab === 'saved' ? (
         <>
-          <SectionHeader>STRATEGY</SectionHeader>
-          <div style={labelStyle}>Strategy</div>
+          <SectionHeader>ESTRATEGIA</SectionHeader>
+          <div style={labelStyle}>Estrategia</div>
           <select
             value={config.strategy}
             disabled={isRunning}
             onChange={(e) => onChange({ strategy: e.target.value })}
             style={{ ...inputStyle, cursor: isRunning ? 'not-allowed' : 'pointer' }}
           >
-            {strategies.length === 0 && <option value="">Loading…</option>}
+            {strategies.length === 0 && <option value="">Cargando…</option>}
             {strategies.map((s) => (
               <option key={s} value={s}>
                 {s}
@@ -750,33 +750,33 @@ export default function ConfigForm({
       ) : (
         <>
           <SectionHeader>
-            YAML STRATEGY
+            ESTRATEGIA YAML
             {validationResult && (
               <Badge tone={validationResult.valid ? 'var(--color-positive)' : 'var(--color-negative)'}>
-                {validationResult.valid ? 'VALID' : 'INVALID'}
+                {validationResult.valid ? 'VÁLIDO' : 'INVÁLIDO'}
               </Badge>
             )}
           </SectionHeader>
           <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginBottom: 6 }}>
             <button style={smallBtn('var(--color-focus-ring)')} onClick={handlePaste} disabled={isRunning}>
-              PASTE
+              PEGAR
             </button>
             <button style={smallBtn('var(--color-text-secondary)')} onClick={handleCopy} disabled={!config.yamlContent}>
-              COPY
+              COPIAR
             </button>
             <button
               style={smallBtn('var(--color-negative)')}
               onClick={handleClear}
               disabled={isRunning || !config.yamlContent}
             >
-              CLEAR
+              LIMPIAR
             </button>
             <button
               style={smallBtn('var(--color-warning)')}
               onClick={handleValidate}
               disabled={isRunning || !config.yamlContent.trim() || validating}
             >
-              {validating ? 'VALIDATING…' : 'VALIDATE YAML'}
+              {validating ? 'VALIDANDO…' : 'VALIDAR YAML'}
             </button>
           </div>
           <textarea
@@ -812,7 +812,7 @@ export default function ConfigForm({
             >
               {validationResult.valid && (
                 <div style={{ color: 'var(--color-positive)' }}>
-                  Structure valid
+                  Estructura válida
                   {validationResult.strategy_name ? ` — "${validationResult.strategy_name}"` : ''}
                 </div>
               )}
@@ -828,14 +828,14 @@ export default function ConfigForm({
               ))}
               {!validationResult.valid && (
                 <div style={{ color: 'var(--color-text-muted)', marginTop: 4 }}>
-                  Fix the errors above, then validate again before running.
+                  Arreglá los errores de arriba y volvé a validar antes de correr.
                 </div>
               )}
             </div>
           )}
           {!validationResult && config.yamlContent.trim() && (
             <div style={{ color: 'var(--color-text-muted)', fontSize: 10, marginTop: 4 }}>
-              Click VALIDATE YAML before running.
+              Hacé click en VALIDAR YAML antes de correr.
             </div>
           )}
           {clipboardError && <Callout tone="warn">{clipboardError}</Callout>}
@@ -843,10 +843,10 @@ export default function ConfigForm({
       )}
 
       {/* ── Date range ──────────────────────────────────────────────────── */}
-      <SectionHeader>DATE RANGE</SectionHeader>
+      <SectionHeader>RANGO DE FECHAS</SectionHeader>
       <div style={{ display: 'flex', gap: 8 }}>
         <div style={{ flex: 1 }}>
-          <div style={labelStyle}>From</div>
+          <div style={labelStyle}>Desde</div>
           <input
             type="date"
             value={config.dateFrom}
@@ -858,7 +858,7 @@ export default function ConfigForm({
           />
         </div>
         <div style={{ flex: 1 }}>
-          <div style={labelStyle}>To</div>
+          <div style={labelStyle}>Hasta</div>
           <input
             type="date"
             value={config.dateTo}
@@ -872,33 +872,33 @@ export default function ConfigForm({
       </div>
       {!coverageKnown ? (
         <Callout tone="warn">
-          Data coverage could not be checked — the backend may be unreachable. The trust preview below
-          cannot account for missing data.
+          No se pudo verificar la cobertura de datos — puede que el backend no esté accesible. La vista
+          previa de confianza de abajo no puede tener en cuenta datos faltantes.
         </Callout>
       ) : (
         dataRange &&
         dataRange.min_date &&
         dataRange.max_date && (
           <div style={{ color: 'var(--color-text-muted)', fontSize: 10, marginTop: 4 }}>
-            Data available: {dataRange.min_date} to {dataRange.max_date} ({dataRange.available_days} days)
+            Datos disponibles: {dataRange.min_date} a {dataRange.max_date} ({dataRange.available_days} días)
           </div>
         )
       )}
       {dateRangeInverted && (
-        <Callout tone="danger">"From" must be on or before "To" — swap the dates to enable RUN.</Callout>
+        <Callout tone="danger">"Desde" debe ser igual o anterior a "Hasta" — invertí las fechas para habilitar RUN.</Callout>
       )}
       {daysMissing.length > 0 && (
         <Callout tone="warn">
-          {daysMissing.length} day{daysMissing.length === 1 ? '' : 's'} in this range{' '}
-          {daysMissing.length === 1 ? 'has' : 'have'} no aggTrades on disk (
+          {daysMissing.length} día{daysMissing.length === 1 ? '' : 's'} de este rango{' '}
+          {daysMissing.length === 1 ? 'no tiene' : 'no tienen'} aggTrades en disco (
           {daysMissing.slice(0, 4).join(', ')}
-          {daysMissing.length > 4 ? `, +${daysMissing.length - 4} more` : ''}). Any missing day forces
-          the result to EXPERIMENTAL.
+          {daysMissing.length > 4 ? `, +${daysMissing.length - 4} más` : ''}). Cualquier día faltante
+          fuerza el resultado a EXPERIMENTAL.
         </Callout>
       )}
 
       {/* ── Parameters ──────────────────────────────────────────────────── */}
-      <SectionHeader>PARAMETERS</SectionHeader>
+      <SectionHeader>PARÁMETROS</SectionHeader>
       <div style={{ display: 'flex', gap: 8, marginBottom: 8 }}>
         <div style={{ flex: 1 }}>
           <NumberField
@@ -962,18 +962,18 @@ export default function ConfigForm({
       {/* ── Advanced ────────────────────────────────────────────────────── */}
       <details style={{ marginTop: 10 }}>
         <summary style={{ cursor: 'pointer', userSelect: 'none', color: 'var(--color-text-secondary)', fontSize: 11, letterSpacing: '0.06em' }}>
-          ADVANCED
+          AVANZADO
         </summary>
         <div style={{ marginTop: 8, display: 'flex', flexDirection: 'column', gap: 10 }}>
           <HelpSelect
-            title="Execution Mode"
+            title="Modo de ejecución"
             value={config.executionMode}
             onChange={(v) => onChange({ executionMode: v })}
             options={EXECUTION_MODE_OPTIONS}
             disabled={isRunning}
           />
           <HelpSelect
-            title="Planner Mode"
+            title="Modo del planner"
             value={config.plannerMode}
             onChange={(v) => onChange({ plannerMode: v })}
             options={PLANNER_MODE_OPTIONS}
@@ -981,7 +981,7 @@ export default function ConfigForm({
             intro={PLANNER_MODE_INTRO}
           />
           <HelpSelect
-            title="Cache Mode"
+            title="Modo de cache"
             value={config.cacheMode}
             onChange={(v) =>
               onChange({
@@ -1001,7 +1001,7 @@ export default function ConfigForm({
                     <div style={{ color: 'var(--color-text)', lineHeight: 1.55 }}>
                       <div style={{ marginBottom: 6 }}>{FIELD_HELP.cacheDir.detail}</div>
                       <div style={{ color: 'var(--color-text-secondary)' }}>
-                        <strong>Set it when:</strong> {FIELD_HELP.cacheDir.pickWhen}
+                        <strong>Ponelo cuando:</strong> {FIELD_HELP.cacheDir.pickWhen}
                       </div>
                     </div>
                   }
@@ -1025,7 +1025,7 @@ export default function ConfigForm({
                 onChange={(v) => onChange({ maxTicks: v })}
                 disabled={isRunning}
                 min="1"
-                placeholder="no limit"
+                placeholder="sin límite"
               />
             </div>
             <div style={{ flex: 1 }}>
@@ -1052,7 +1052,7 @@ export default function ConfigForm({
                 <div style={{ color: 'var(--color-text)', lineHeight: 1.55 }}>
                   <div style={{ marginBottom: 6 }}>{FIELD_HELP.legacyBarExits.detail}</div>
                   <div style={{ color: 'var(--color-text-secondary)' }}>
-                    <strong>Set it when:</strong> {FIELD_HELP.legacyBarExits.pickWhen}
+                    <strong>Ponelo cuando:</strong> {FIELD_HELP.legacyBarExits.pickWhen}
                   </div>
                 </div>
               }
@@ -1071,7 +1071,7 @@ export default function ConfigForm({
                 <div style={{ color: 'var(--color-text)', lineHeight: 1.55 }}>
                   <div style={{ marginBottom: 6 }}>{FIELD_HELP.parityReport.detail}</div>
                   <div style={{ color: 'var(--color-text-secondary)' }}>
-                    <strong>Set it when:</strong> {FIELD_HELP.parityReport.pickWhen}
+                    <strong>Ponelo cuando:</strong> {FIELD_HELP.parityReport.pickWhen}
                   </div>
                 </div>
               }
@@ -1083,7 +1083,7 @@ export default function ConfigForm({
       {/* ── Fidelity & stress ───────────────────────────────────────────── */}
       <details style={{ marginTop: 10 }}>
         <summary style={{ cursor: 'pointer', userSelect: 'none', color: 'var(--color-text-secondary)', fontSize: 11, letterSpacing: '0.06em' }}>
-          FIDELITY &amp; STRESS
+          FIDELIDAD Y STRESS
         </summary>
         <div style={{ marginTop: 8, display: 'flex', flexDirection: 'column', gap: 10 }}>
           <NumberField
@@ -1125,7 +1125,7 @@ export default function ConfigForm({
       {/* ── Problems panel ──────────────────────────────────────────────── */}
       {(problemErrors.length > 0 || problemWarnings.length > 0) && (
         <>
-          <SectionHeader>CONFIGURATION NOTES</SectionHeader>
+          <SectionHeader>NOTAS DE CONFIGURACIÓN</SectionHeader>
           {problemErrors.map((p, i) => (
             <Callout key={`pe${i}`} tone="danger">
               {p.message}
@@ -1158,12 +1158,12 @@ export default function ConfigForm({
           marginTop: 12,
         }}
       >
-        {launching ? 'LAUNCHING…' : isRunning ? 'RUNNING…' : 'RUN BACKTEST'}
+        {launching ? 'LANZANDO…' : isRunning ? 'CORRIENDO…' : 'CORRER BACKTEST'}
       </button>
       {runDisabled && !isRunning && !launching && (
         <div style={{ marginTop: 6 }}>
           <div style={{ color: 'var(--color-text-muted)', fontSize: 10, marginBottom: 2 }}>
-            RUN is disabled because:
+            El backtest no puede arrancar porque:
           </div>
           <ul style={{ margin: 0, paddingLeft: 16, lineHeight: 1.5 }}>
             {runReasons.map((r, i) => (
@@ -1192,7 +1192,7 @@ export default function ConfigForm({
             marginTop: 6,
           }}
         >
-          CANCEL
+          CANCELAR
         </button>
       )}
 

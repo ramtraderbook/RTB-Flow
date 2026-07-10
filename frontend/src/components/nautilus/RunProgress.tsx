@@ -21,6 +21,15 @@ const STATUS_TONE: Record<RunLifecycle, string> = {
   cancelled: 'var(--color-warning)',
 }
 
+/** Etiqueta en español para cada estado del ciclo de vida del run. */
+const STATUS_LABEL: Record<RunLifecycle, string> = {
+  queued: 'EN COLA',
+  running: 'CORRIENDO',
+  done: 'LISTO',
+  error: 'ERROR',
+  cancelled: 'CANCELADO',
+}
+
 /** Linear ETA from progress and elapsed time. Honest below 5%: unknown. */
 function estimateRemaining(pct: number | undefined, elapsed: number | null | undefined): string {
   if (pct == null || pct < 5 || !elapsed || elapsed <= 0) return '—'
@@ -58,7 +67,7 @@ export default function RunProgress({ status }: RunProgressProps) {
           letterSpacing: '0.06em',
         }}
       >
-        STATUS
+        ESTADO
       </div>
 
       <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 6 }}>
@@ -74,7 +83,7 @@ export default function RunProgress({ status }: RunProgressProps) {
             letterSpacing: '0.1em',
           }}
         >
-          {status.status.toUpperCase()}
+          {STATUS_LABEL[status.status] || status.status.toUpperCase()}
         </span>
         <span style={{ color: 'var(--color-text-muted)', fontSize: 10 }}>
           {status.strategy}
@@ -102,8 +111,8 @@ export default function RunProgress({ status }: RunProgressProps) {
 
       <div style={{ color: 'var(--color-text-muted)', fontSize: 10, marginTop: 3 }}>
         {pct.toFixed(0)}%
-        {status.elapsed_seconds ? ` · ${status.elapsed_seconds}s elapsed` : ''}
-        {active ? ` · ${eta} remaining (estimated)` : ''}
+        {status.elapsed_seconds ? ` · ${status.elapsed_seconds}s transcurridos` : ''}
+        {active ? ` · ${eta} restante (estimado)` : ''}
       </div>
 
       {status.status_message && (

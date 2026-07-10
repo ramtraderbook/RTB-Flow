@@ -58,12 +58,12 @@ const THREE_TRADES = [
 describe('TradesDetailTable', () => {
   it('shows empty state when trades array is empty', () => {
     render(<TradesDetailTable trades={[]} />)
-    expect(screen.getByText('No trades yet')).toBeInTheDocument()
+    expect(screen.getByText('Todavía no hay trades')).toBeInTheDocument()
   })
 
   it('does not show "No trades yet" when there are trades', () => {
     render(<TradesDetailTable trades={THREE_TRADES} />)
-    expect(screen.queryByText('No trades yet')).not.toBeInTheDocument()
+    expect(screen.queryByText('Todavía no hay trades')).not.toBeInTheDocument()
   })
 
   it('footer shows "3 trades shown" for 3 trades', () => {
