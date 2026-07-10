@@ -6,6 +6,8 @@ import re
 from datetime import datetime, timezone
 from typing import Any
 
+from backend.ai_analysis.percentiles import MIN_PRIOR_BARS
+
 # ── SYSTEM PROMPT (protocolo de trading personal del usuario) ─────────────────
 
 _SYSTEM_PROMPT = """Eres un trader profesional especializado en Bitcoin y criptomonedas, con dominio
@@ -72,6 +74,11 @@ PRINCIPIOS DE LECTURA PROFESIONAL — NO NEGOCIABLES
    indicador traiga percentil, z-score o régimen, úsalo para pesar la señal. Un
    volumen "alto" en el percentil 55 es ruido; en el percentil 95 es un evento.
    Distinguí explícitamente señal de ruido — no le des el mismo peso a todo.
+   Delta y CVD ahora traen percentil: usalos con el mismo criterio, pero
+   respetando que son de naturaleza distinta — el percentil de CVD es
+   POSICIONAL (dónde está el CVD dentro de su ciclo acumulativo actual, no qué
+   tan inusual es) y el de delta es DISTRIBUCIONAL (compara la barra contra su
+   propia historia reciente, como volumen o trades).
 
 2. CONFLUENCIA SOBRE ANÉCDOTA: una sola señal no hace una tesis. La probabilidad
    alta nace cuando varios indicadores independientes (flujo, OI, niveles, DOM)
@@ -372,6 +379,14 @@ class AnalysisPromptBuilder:
         def pct(val: Any, fallback: str = "N/D") -> str:
             formatted = num_fmt(val, 2, fallback=fallback, signed=True)
             return fallback if formatted == fallback else f"{formatted}%"
+
+        def pctl(val: Any, fallback: str = "N/D") -> str:
+            """Percentil 0-100 SIN signo y SIN '%' — no es un cambio porcentual.
+
+            Distinto de `pct()` a propósito: un percentil de 87 impreso como
+            "+87,00%" confundiría al modelo con un cambio direccional.
+            """
+            return num_fmt(val, 1, fallback=fallback)
 
         def price_fmt(val: Any, fallback: str = "N/D") -> str:
             formatted = num_fmt(val, 2, fallback=fallback)
@@ -756,7 +771,12 @@ class AnalysisPromptBuilder:
             user_ctx_section = f"\n## CONTEXTO ADICIONAL DEL TRADER\n{user_context.strip()}\n"
 
         # ── Gaps list ─────────────────────────────────────────────────────
-        gaps_list = ", ".join(gaps[:20]) if gaps else "ninguno"
+        if gaps:
+            gaps_list = ", ".join(gaps[:20])
+            if len(gaps) > 20:
+                gaps_list += f" (+{len(gaps) - 20} más)"
+        else:
+            gaps_list = "ninguno"
 
         # ── Construir prompt ──────────────────────────────────────────────
         prompt = f"""# Análisis BTCUSDT — {collected_at}
@@ -784,10 +804,20 @@ Muros BID relevantes: {bid_walls_fmt}
 Muros ASK relevantes: {ask_walls_fmt}
 Análisis por zona DOM: Inferior {num_fmt(zone_low, 2)} | Media {num_fmt(zone_mid, 2)} | Superior {num_fmt(zone_high, 2)}
 
+## CÓMO LEER LOS PERCENTILES DE FLUJO
+- pctl de delta = rank del delta con signo de la última barra cerrada vs sus barras previas del mismo TF (0 = barra más vendedora, 100 = más compradora, ~50 = típica).
+- |pctl| = rank de la MAGNITUD del delta, sin importar dirección: es el que distingue evento de ruido.
+- pctl ciclo de CVD = posición del CVD acumulado dentro de su ciclo de reset actual (100 = máximo del ciclo).
+- ADVERTENCIA: el CVD es acumulativo — en una tendencia sostenida satura en 0 o 100. Leelo como posición dentro del ciclo, NO como sorpresa estadística.
+- N/D = warmup insuficiente (menos de {MIN_PRIOR_BARS} barras previas); ignoralo, no lo infieras.
+- Nota: el seed de delta y el de CVD son independientes tras un reinicio en frío —
+  es normal ver un percentil disponible y el otro en N/D en el mismo TF de forma
+  transitoria; no es corrupción de datos.
+
 ## TIMEFRAME DIARIO — MACRO / SESGO DOMINANTE
-Delta 1D: {qty_fmt(g.get('delta_1D'))} BTC ({v(g.get('delta_direction_1D'))})
+Delta 1D (última barra cerrada): {qty_fmt(g.get('delta_1D'))} BTC ({v(g.get('delta_direction_1D'))}) | pctl {pctl(g.get('delta_percentile_1D'))} | |pctl| {pctl(g.get('delta_abs_percentile_1D'))}
 Delta 1D acumulado 24 barras: {qty_fmt(g.get('delta_accum_24bars_1D'))} BTC (usando {v(g.get('delta_accum_24bars_1D_n'))} barras)
-CVD diario: {qty_fmt(g.get('cvd_1D'))} | Dirección: {v(g.get('cvd_direction_1D'))} | Divergencia: {v(g.get('cvd_divergence_1D'))}
+CVD diario: {qty_fmt(g.get('cvd_1D'))} | Dirección: {v(g.get('cvd_direction_1D'))} | Divergencia: {v(g.get('cvd_divergence_1D'))} | pctl ciclo: {pctl(g.get('cvd_percentile_1D'))}
 OI actual: {qty_fmt(g.get('oi_current'))} BTC | Cambio 1H: {pct(g.get('oi_change_1h_pct'))} | 4H: {pct(g.get('oi_change_4h_pct'))} | 24H: {pct(g.get('oi_change_day_pct'))}
 OI 24H rango: {qty_fmt(g.get('oi_low_24h'))} - {qty_fmt(g.get('oi_high_24h'))} BTC | Percentil 24H: {pct(g.get('oi_percentile_24h'))} | Percentil 7D: {pct(g.get('oi_percentile_week'))}
 Tendencia OI: 1H {v(g.get('oi_trend_1h'))} | 4H {v(g.get('oi_trend_4h'))} | Divergencia vs Precio: {v(oi_divergence.get('signal'))} | Flush/Liq: {bool_str(oi_flush.get('detected'))} ({v(oi_flush.get('direction'))})
@@ -809,9 +839,9 @@ Alineación triple 1D: {v(g.get('oi_alignment_1D'))}
 {market_structure_section}
 
 ## TIMEFRAME 4H — TÁCTICO / ESTRUCTURAL
-Delta 4H actual: {qty_fmt(g.get('delta_4h'))} BTC ({v(g.get('delta_direction_4h'))})
+Delta 4H (última barra cerrada): {qty_fmt(g.get('delta_4h'))} BTC ({v(g.get('delta_direction_4h'))}) | pctl {pctl(g.get('delta_percentile_4h'))} | |pctl| {pctl(g.get('delta_abs_percentile_4h'))}
 Delta 4H acumulado 24 barras: {qty_fmt(g.get('delta_accum_24bars_4h'))} BTC (usando {v(g.get('delta_accum_24bars_4h_n'))} barras)
-CVD 4H: {qty_fmt(g.get('cvd_4h'))} | Dirección: {v(g.get('cvd_direction_4h'))}
+CVD 4H: {qty_fmt(g.get('cvd_4h'))} | Dirección: {v(g.get('cvd_direction_4h'))} | pctl ciclo: {pctl(g.get('cvd_percentile_4h'))}
 CVD 4H Divergencia: {v(g.get('cvd_divergence_4h'))} (fuerza: {num_fmt(g.get('cvd_divergence_strength_4h'), 2)}, barras: {v(g.get('cvd_divergence_bars_4h'))})
 Absorción 4H: {bool_str(g.get('absorption_detected_4h'))} | Tipo: {v(g.get('absorption_type_4h'))} | Señal: {v(g.get('absorption_signal_4h'))}
 OI Squeeze 4H: {bool_str(g.get('oi_squeeze_4h'))} ({v(g.get('oi_squeeze_bars_4h'))} barras) | Alineación triple: {v(g.get('oi_alignment_4h'))}
@@ -820,10 +850,10 @@ Footprint 4H: VPOC {price_fmt(g.get('footprint_vpoc_4h'))} | VAH {price_fmt(g.ge
 
 ## TIMEFRAME 1H — CONTEXTUAL / CONFIRMACIÓN
 {vwap_line('VWAP sesión', 'vwap_session')}
-Delta 1H actual: {qty_fmt(g.get('delta_1h'))} BTC ({v(g.get('delta_direction_1h'))})
+Delta 1H (última barra cerrada): {qty_fmt(g.get('delta_1h'))} BTC ({v(g.get('delta_direction_1h'))}) | pctl {pctl(g.get('delta_percentile_1h'))} | |pctl| {pctl(g.get('delta_abs_percentile_1h'))}
 Delta 1H cerrado: {qty_fmt(g.get('delta_1h_closed'))} BTC
 Volumen compras 1H: {qty_fmt(g.get('delta_buy_vol_1h'))} BTC | Ventas 1H: {qty_fmt(g.get('delta_sell_vol_1h'))} BTC
-CVD 1H: {qty_fmt(g.get('cvd_1h'))} | Dirección: {v(g.get('cvd_direction_1h'))}
+CVD 1H: {qty_fmt(g.get('cvd_1h'))} | Dirección: {v(g.get('cvd_direction_1h'))} | pctl ciclo: {pctl(g.get('cvd_percentile_1h'))}
 CVD 1H Divergencia: {v(g.get('cvd_divergence_1h'))} (fuerza: {num_fmt(g.get('cvd_divergence_strength_1h'), 2)}, barras: {v(g.get('cvd_divergence_bars_1h'))})
 Absorción 1H: {bool_str(g.get('absorption_detected_1h'))} | Tipo: {v(g.get('absorption_type_1h'))} | Fuerza: {num_fmt(g.get('absorption_strength_1h'), 2)}x | Señal: {v(g.get('absorption_signal_1h'))}
 Imbalance 1H: Buy stacked: {bool_str(g.get('imbalance_stacked_buy_1h'))} | Sell stacked: {bool_str(g.get('imbalance_stacked_sell_1h'))}

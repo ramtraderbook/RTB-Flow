@@ -24,6 +24,7 @@ from backend_nautilus.backtest.cache import (
     default_actor_plan_metadata,
     resolve_nautilus_cache_context,
 )
+from backend_nautilus.signals.context_evaluator import current_4h_boundary_ms
 from backend_nautilus.signals.models import BacktestInvalidStrategyError
 
 _log = logging.getLogger(__name__)
@@ -142,6 +143,20 @@ class StrategyContext:
     contract" apart from "no edge found"."""
     invalid_error: str | None = None
     """Message from the ``BacktestInvalidStrategyError`` that set ``invalid_strategy``."""
+    last_4h_boundary_ms: int | None = None
+    """Start-of-4h-period timestamp (ms) as of the last snapshot fed to this
+    context — tracks the last 4h boundary ``_feed_snapshot`` has already
+    refreshed the market-mode context for (Round-2 JD FIX 1). ``None`` means
+    no snapshot has been fed yet."""
+    context_refresh_pending: bool = False
+    """True when a 4h boundary crossing was detected but the refresh could not
+    be applied yet because the snapshot that detected it had an invalid price
+    (G10 early-return before the deferred ``_update_context`` call). While
+    True, ``last_4h_boundary_ms`` is deliberately NOT advanced to the new
+    boundary — only once the pending refresh actually fires does the boundary
+    advance (JD-A-R2-002 fix). This prevents the crossing from being consumed
+    (and the refresh silently dropped) on a snapshot that never reaches the
+    ``_update_context`` call."""
 
 
 class _TProxy:
@@ -475,7 +490,95 @@ def _feed_snapshot(
     # the UTC-midnight boundary in multi-day runs even if a boundary snapshot lacks
     # a valid price. Without it, _daily_count never resets → progressive signal
     # suppression across day boundaries (cache eval skips on_trade_tick entirely).
-    strategy._maybe_daily_reset(ts_ms)
+    #
+    # FIX 2 (Round-2 JD, ±1 bar midnight divergence): pass ts_ms - 1, NOT ts_ms.
+    # The 5m snapshot that CLOSES the [23:55, 00:00) bar carries ts_event=00:00:00
+    # of the NEW day. In the fresh replay, the reset lives in on_trade_tick, which
+    # dispatches on the raw tick stream — the tick(s) that land exactly at 00:00:00
+    # (day_index=new day) are processed as part of that SAME midnight-close bar's
+    # tick stream, but the bar's own on_bar(5m)->_evaluate() dispatch for this
+    # closing bar happens BEFORE the reset takes effect for the *next* bar (the
+    # reset is a per-tick side effect keyed to each tick's own timestamp, and only
+    # ticks strictly AFTER 00:00:00 push day_index to the new day before the NEXT
+    # 5m bar's _evaluate runs). Net effect: the replay evaluates the midnight-close
+    # bar under the OLD day's counter and only resets by the time the FOLLOWING
+    # bar evaluates. The cache lane has no tick stream — only one ts_ms per 5m
+    # snapshot — so calling _maybe_daily_reset(ts_ms) directly would reset the
+    # counter for the SAME bar it's about to evaluate (one bar too early: an
+    # off-by-one that let one extra trade slip through max_daily_trades right at
+    # UTC midnight, or blocked one that the replay would have allowed). Probing
+    # with ts_ms - 1 (1ms before the boundary) defers the reset to the NEXT
+    # snapshot (the first one whose ts_ms - 1 also lands past midnight), exactly
+    # mirroring the replay's one-bar-later reset.
+    strategy._maybe_daily_reset(ts_ms - 1)
+
+    # FIX 1 (Round-2 JD, CRITICAL: missing 4h context refresh under an open
+    # position): mirror on_bar(bar_type=4h) -> _update_context(now_ms), which in
+    # the fresh replay fires UNCONDITIONALLY at every 4h bar close (see
+    # yaml_signal_strategy.py on_bar, `elif bar.bar_type == self._bar_type_4h`) —
+    # regardless of whether a position is currently open. The cache lane had NO
+    # equivalent: its only context refresh lived inside _evaluate() (a lazy
+    # recompute when the cached ContextState looks stale), which is GATED behind
+    # _evaluate's OWN position-open early-return. While a position was open, the
+    # cache lane's MarketMode classification never advanced past whatever 4h
+    # period it was on when the position opened — both entry gating
+    # (allowed_market_modes for the NEXT signal) and, critically,
+    # context_invalidation exits (which read the CURRENT context) were inert for
+    # the entire life of that position.
+    #
+    # Fires exactly once per 4h boundary CROSSING (tracked in
+    # ctx.last_4h_boundary_ms), not on every 5m snapshot — mirroring on_bar(4h)
+    # firing once per closed 4h bar, not once per tick/snapshot.
+    # ContextEvaluator.evaluate() itself also caches on its own internal
+    # boundary tracker, so a redundant call would be a cheap no-op regardless;
+    # this explicit crossing check exists so the TEST-observable call pattern
+    # (spy on strategy._update_context) matches the replay's call pattern
+    # exactly, not just its net effect.
+    #
+    # FIX (Round-2 JD, JD-A-001): the actual _update_context(ts_ms) CALL is
+    # deferred to AFTER the exit loop below (right before _evaluate), NOT run
+    # here. Dispatch order across the two bar-type actors is DETERMINISTIC in
+    # the fresh replay, not an "intra-instant kernel-dispatch nuance": both
+    # lanes iterate timeframes via the same fixed `_ALL_TFS = ("5m", "15m",
+    # "1h", "4h", "1D")` tuple (Nautilus's per-instant dispatch is a stable
+    # sort over that order), so at a coincident 4h boundary on_bar(5m) always
+    # fires BEFORE on_bar(4h). The replay's 5m exit loop therefore always reads
+    # the OLD context on the boundary bar — the 4h refresh only takes effect
+    # starting with the NEXT 5m bar's exit loop. Calling _update_context BEFORE
+    # this snapshot's exit loop would let the cache lane's context_invalidation
+    # exit fire one 5m bar EARLIER than the replay's, freeing the position gate
+    # one bar early and shifting the next entry_time by -1 bar. The entry-side
+    # evaluation for THIS snapshot is unaffected either way: _evaluate() already
+    # does its own lazy context refresh at the boundary (see
+    # yaml_signal_strategy.py _evaluate), so deferring the explicit call here
+    # does not stale the entry path.
+    #
+    # The boundary CROSSING detection below still runs unconditionally
+    # (independent of the price guard further down), so a crossing is never
+    # missed even on an invalid-price snapshot. JD-A-R2-002 fix: previously
+    # ``ctx.last_4h_boundary_ms`` was advanced to the new boundary right here,
+    # in the SAME statement that set the local ``_context_refresh_due`` flag.
+    # That local flag does not survive the G10 invalid-price early-return
+    # below — so on that path the crossing was CONSUMED (boundary advanced)
+    # while the refresh itself was silently DROPPED, leaving the context
+    # stale until the *next* 4h boundary (the replay's on_bar(4h) refreshes
+    # regardless of the 5m price guard). The fix persists the pending state on
+    # ``ctx`` and only advances ``last_4h_boundary_ms`` once the deferred
+    # refresh actually fires (see the ``ctx.context_refresh_pending`` block
+    # after the exit loop below) — so a snapshot that early-returns here
+    # leaves the crossing pending for the next snapshot to apply, exactly
+    # mirroring the replay's price-independent on_bar(4h).
+    current_boundary = current_4h_boundary_ms(ts_ms)
+    if ctx.last_4h_boundary_ms is None:
+        # First snapshot ever fed to this context. The initial ContextState was
+        # already seeded cold at construction time
+        # (_build_strategy_context -> context_evaluator.evaluate(0.0, 0.0)),
+        # mirroring on_start — just record the boundary so the FIRST real
+        # crossing is detected correctly. Do not fire _update_context here:
+        # on_bar(4h) never fires before the first 4h bar actually closes.
+        ctx.last_4h_boundary_ms = current_boundary
+    elif current_boundary != ctx.last_4h_boundary_ms:
+        ctx.context_refresh_pending = True
 
     # G10 (price guard ordering): hoisted above the exit loop, defense-in-depth.
     # Fresh replay's on_bar returns on an invalid price BEFORE evaluating any
@@ -505,6 +608,24 @@ def _feed_snapshot(
                 current_price, ts_ms, skip_condition_exits=skip_cond
             ):
                 break
+
+    # FIX (Round-2 JD, JD-A-001): apply the deferred 4h context refresh AFTER
+    # the exit loop above (which mirrors the replay's exit loop reading the OLD
+    # context on the boundary bar) and BEFORE _evaluate (whose own entry-path
+    # lazy refresh already covers this snapshot regardless). This makes the
+    # refresh take effect starting with the NEXT snapshot's exit loop, exactly
+    # like the replay's on_bar(4h) firing after on_bar(5m) at a coincident
+    # boundary.
+    #
+    # JD-A-R2-002 fix: only NOW — once the refresh is actually about to fire —
+    # does ``last_4h_boundary_ms`` advance to ``current_boundary``. Until this
+    # point a pending crossing survives across any number of invalid-price
+    # snapshots (see the detection block above), so the refresh is applied on
+    # the first valid-price snapshot after the crossing, never dropped.
+    if ctx.context_refresh_pending:
+        strategy._update_context(ts_ms)
+        ctx.context_refresh_pending = False
+        ctx.last_4h_boundary_ms = current_boundary
 
     strategy._last_eval_ms = ts_ms
     try:
@@ -714,10 +835,13 @@ def evaluate_from_nautilus_cache(
             pnl = ctx.strategy._sim.capital - initial_capital if ctx.strategy._sim else 0
             trades = len(ctx.strategy._sim.trade_history) if ctx.strategy._sim else 0
             print(f"  [{day_cache.key.date}] {days_eval}d | {trades} trades | PnL ${pnl:+,.2f}")
-        # ADR-3: _maybe_daily_reset(ts_ms) is called inside _feed_snapshot (before
-        # _evaluate), mirroring on_trade_tick → on_bar ordering in live/replay.
-        # This ensures max_daily_trades counters reset at UTC midnight boundaries
-        # in multi-day cache runs — without it _daily_count never resets.
+        # ADR-3: _maybe_daily_reset(ts_ms - 1) is called inside _feed_snapshot
+        # (before _evaluate), mirroring on_trade_tick → on_bar ordering in
+        # live/replay (the `ts_ms - 1` probe is FIX 2, Round-2 JD — see the
+        # inline comment in _feed_snapshot for why the -1ms offset is required
+        # to avoid an off-by-one-bar reset at UTC midnight). This ensures
+        # max_daily_trades counters reset at UTC midnight boundaries in
+        # multi-day cache runs — without it _daily_count never resets.
 
     return _finalize_strategy(
         ctx,

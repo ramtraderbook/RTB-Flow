@@ -121,3 +121,161 @@ def test_empty_snapshot_returns_no_blocks():
     parser = AnalysisResponseParser()
     parsed = parser.parse(_SAMPLE_ANALYSIS, snapshot={})
     assert parsed["evidence_blocks"] == []
+
+
+# ── Percentile claim extraction (F1/F3 regression) ─────────────────────────
+#
+# These pin the bug two independent judges found: before the fix,
+# _INDICATOR_META had no "cvd_percentile"/"delta_percentile"/"delta_abs_percentile"
+# entries, so _resolve_indicator returned ("", False, "", "") for every
+# percentile key and extract_evidence_blocks_from_text silently dropped the
+# chip (`if not section: continue`). Confirmed locally: reverting the
+# _INDICATOR_META additions makes these three tests fail with empty `blocks`.
+
+def _percentile_snapshot() -> dict:
+    return {
+        # Plain delta/cvd keys included alongside the percentiles — a real
+        # production snapshot always has both (collector wires them
+        # together). Without the plain keys present, _pick_snapshot_key's
+        # prefix-fallback loop (unrelated to G1-G4) would loosely cross-match
+        # the generic "delta"/"cvd" concept rules onto the percentile keys —
+        # an artifact of an unrealistic fixture, not the bug under test here.
+        "cvd_4h": -1250.5,
+        "delta_4h": 5.0,
+        "cvd_percentile_4h": 87.0,
+        "delta_percentile_4h": 92.0,
+        "delta_abs_percentile_4h": 95.0,
+    }
+
+
+def test_percentil_de_cvd_mention_resolves_to_cvd_percentile_chip():
+    resolver = AnalysisResponseParser()
+    blocks = extract_evidence_blocks_from_text(
+        "El percentil de CVD en 4H está en zona extrema.",
+        _percentile_snapshot(),
+        resolve_indicator=resolver._resolve_indicator,
+        format_value=resolver._format_value,
+    )
+    matches = [b for b in blocks if b["indicator"] == "cvd_percentile_4h"]
+    assert matches, "Debe resolver un chip para cvd_percentile_4h"
+    assert matches[0]["value"] == 87.0
+    assert matches[0]["timeframe"] == "4h"
+
+
+def test_percentil_de_delta_mention_resolves_to_delta_percentile_chip():
+    resolver = AnalysisResponseParser()
+    blocks = extract_evidence_blocks_from_text(
+        "El percentil de delta en 4H confirma un desequilibrio fuerte.",
+        _percentile_snapshot(),
+        resolve_indicator=resolver._resolve_indicator,
+        format_value=resolver._format_value,
+    )
+    matches = [b for b in blocks if b["indicator"] == "delta_percentile_4h"]
+    assert matches, "Debe resolver un chip para delta_percentile_4h"
+    assert matches[0]["value"] == 92.0
+    assert matches[0]["timeframe"] == "4h"
+
+
+def test_bare_pctl_with_delta_word_resolves_signed_delta_percentile_chip():
+    # "El pctl de delta 92 en 4H" — bare (unpiped) pctl next to "delta" must
+    # resolve the SIGNED rank (delta_percentile), not the magnitude one.
+    resolver = AnalysisResponseParser()
+    blocks = extract_evidence_blocks_from_text(
+        "El pctl de delta 92 en 4H es extremo.",
+        _percentile_snapshot(),
+        resolve_indicator=resolver._resolve_indicator,
+        format_value=resolver._format_value,
+    )
+    matches = [b for b in blocks if b["indicator"] == "delta_percentile_4h"]
+    assert matches, "Debe resolver un chip para delta_percentile_4h"
+    assert matches[0]["value"] == 92.0
+    assert not any(b["indicator"] == "delta_abs_percentile_4h" for b in blocks)
+
+
+def test_bare_pipe_pctl_without_delta_word_resolves_abs_delta_percentile_chip():
+    # G1/G2 regression: a bare `|pctl|` claim with NO "delta" word nearby must
+    # still produce a chip (G1), and it must be the MAGNITUDE one
+    # (delta_abs_percentile), because `|pctl|` is taught as the magnitude
+    # token in the legend — never the signed rank (G2). This test MUST FAIL
+    # before the fix (no rule matched a bare `|pctl|` at all).
+    resolver = AnalysisResponseParser()
+    blocks = extract_evidence_blocks_from_text(
+        "|pctl| 95 en 4H es un evento claro.",
+        _percentile_snapshot(),
+        resolve_indicator=resolver._resolve_indicator,
+        format_value=resolver._format_value,
+    )
+    matches = [b for b in blocks if b["indicator"] == "delta_abs_percentile_4h"]
+    assert matches, "Debe resolver un chip para delta_abs_percentile_4h"
+    assert matches[0]["value"] == 95.0
+    assert not any(b["indicator"] == "delta_percentile_4h" for b in blocks)
+
+
+def test_piped_pctl_with_delta_word_resolves_abs_delta_percentile_chip():
+    # G2 regression: the model quotes the MAGNITUDE value (95) alongside the
+    # explicit `|pctl|` token, even with "delta" nearby — the chip must match
+    # what was quoted, not silently swap in the signed rank (92).
+    resolver = AnalysisResponseParser()
+    blocks = extract_evidence_blocks_from_text(
+        "|pctl| de delta 95 en 4H confirma un evento, no ruido.",
+        _percentile_snapshot(),
+        resolve_indicator=resolver._resolve_indicator,
+        format_value=resolver._format_value,
+    )
+    matches = [b for b in blocks if b["indicator"] == "delta_abs_percentile_4h"]
+    assert matches, "Debe resolver un chip para delta_abs_percentile_4h"
+    assert matches[0]["value"] == 95.0
+    assert not any(b["indicator"] == "delta_percentile_4h" for b in blocks)
+
+
+def test_percentil_de_cvd_pins_exact_value_no_or_escape_hatch():
+    resolver = AnalysisResponseParser()
+    blocks = extract_evidence_blocks_from_text(
+        "percentil de CVD 87 en 1H fue confirmado.",
+        {"cvd_percentile_1h": 87.0},
+        resolve_indicator=resolver._resolve_indicator,
+        format_value=resolver._format_value,
+    )
+    matches = [b for b in blocks if b["indicator"] == "cvd_percentile_1h"]
+    assert matches, "Debe resolver un chip para cvd_percentile_1h"
+    assert matches[0]["value"] == 87.0
+    assert matches[0]["timeframe"] == "1h"
+
+
+def test_pctl_ciclo_cross_match_does_not_produce_delta_chip():
+    # G3 regression: "el delta acompaña el pctl ciclo del CVD" must NOT get a
+    # delta-percentile chip — "pctl ciclo" belongs to the CVD-cycle rule.
+    resolver = AnalysisResponseParser()
+    blocks = extract_evidence_blocks_from_text(
+        "el delta acompaña el pctl ciclo del CVD",
+        _percentile_snapshot(),
+        resolve_indicator=resolver._resolve_indicator,
+        format_value=resolver._format_value,
+    )
+    indicators = {b["indicator"] for b in blocks}
+    assert not any(ind.startswith("delta_percentile") for ind in indicators)
+    assert not any(ind.startswith("delta_abs_percentile") for ind in indicators)
+
+
+def test_delta_rule_does_not_fire_on_volume_or_trades_percentile_sentences():
+    # Negative controls: the delta percentile rule must stay scoped to delta.
+    resolver = AnalysisResponseParser()
+    snapshot = {
+        "volume_percentile_4h": 70.0,
+        "trades_percentile_4h": 55.0,
+        "delta_percentile_4h": 92.0,
+        "delta_abs_percentile_4h": 95.0,
+    }
+    for sentence in [
+        "El percentil de volumen en 4H está elevado.",
+        "El percentil de trades en 4H muestra actividad inusual.",
+    ]:
+        blocks = extract_evidence_blocks_from_text(
+            sentence,
+            snapshot,
+            resolve_indicator=resolver._resolve_indicator,
+            format_value=resolver._format_value,
+        )
+        indicators = {b["indicator"] for b in blocks}
+        assert "delta_percentile_4h" not in indicators, sentence
+        assert "delta_abs_percentile_4h" not in indicators, sentence

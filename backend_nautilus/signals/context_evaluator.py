@@ -33,6 +33,24 @@ _DEFAULT_ALLOWED_MODES = [
 ]
 
 
+def current_4h_boundary_ms(now_ms: float) -> int:
+    """Start-of-current-4h-period timestamp (ms), UTC-aligned to 00/04/08/12/16/20.
+
+    Free function (not a ``ContextEvaluator`` method) so callers outside this
+    class can detect a 4h-close boundary crossing without duplicating the
+    arithmetic. Used by ``ContextEvaluator._current_4h_boundary_ms`` (below)
+    AND by the Cribado cache lane's 4h boundary-crossing detector in
+    ``nautilus_cache_evaluator._feed_snapshot`` (Round-2 Judgment-Day FIX 1) —
+    the cache lane has no real 4h ``Bar`` events to key off of the way the
+    fresh replay's ``on_bar(bar_type=4h)`` does, so it derives the same
+    crossing from each 5m snapshot's own ``ts_event_ms`` instead.
+    """
+    period_s = 4 * 3600  # 14400 segundos
+    now_s = now_ms / 1000
+    current_period_start = (int(now_s) // period_s) * period_s
+    return int(current_period_start * 1000)
+
+
 class ContextEvaluator:
     """Evalúa la capa de contexto (4H): solo Market Mode.
 
@@ -101,10 +119,7 @@ class ContextEvaluator:
 
         Binance alinea las velas 4H a UTC: 00:00, 04:00, 08:00, 12:00, 16:00, 20:00.
         """
-        period_s = 4 * 3600  # 14400 segundos
-        now_s = now_ms / 1000
-        current_period_start = (int(now_s) // period_s) * period_s
-        return int(current_period_start * 1000)
+        return current_4h_boundary_ms(now_ms)
 
     def _calculate_context(
         self,
