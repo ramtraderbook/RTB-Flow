@@ -206,7 +206,12 @@ class TimeframeAggregator:
             Dict de métricas parciales del periodo actual.
         """
         def _buf_state(buf: _TimeframeBuffer) -> dict:
-            delta = buf.get_delta()
+            # F2 (JD r2): el contrato publicado en periodos vacíos siempre fue
+            # ``float 0.0`` (master: ``calculate_delta(buf.trades) if
+            # buf.trades else 0.0``). El ``int 0`` de NeumaierSum.value (que
+            # espeja ``sum([])`` para el oráculo interno) no debe llegar al
+            # wire: cambiaría el JSON de cada poll idle de ``0.0`` a ``0``.
+            delta = buf.get_delta() if buf.trade_count else 0.0
             vwap = buf.vwap_calc.get_vwap()
             return {
                 "timeframe": buf.timeframe,

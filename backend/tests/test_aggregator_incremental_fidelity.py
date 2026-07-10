@@ -204,6 +204,42 @@ class TestBitExactness:
             assert tf_state["vwap"] == ref_vwap.get_vwap()
             assert tf_state["trade_count"] == len(period_trades)
 
+    def test_get_current_state_publishes_master_float_zero_when_idle(self) -> None:
+        """F2 (JD r2): el contrato PUBLICADO de get_current_state en periodos
+        sin trades siempre fue ``float 0.0`` (master:
+        ``calculate_delta(buf.trades) if buf.trades else 0.0``) — el ``int 0``
+        de ``NeumaierSum.value`` (semántica interna de ``sum([])``) no debe
+        filtrarse al wire (JSON ``0`` vs ``0.0`` en cada poll idle del WS)."""
+
+        def _master_delta(trades: list[dict]) -> float:
+            # Oráculo literal de origin/master para _buf_state.
+            return calculate_delta(trades) if trades else 0.0
+
+        agg = TimeframeAggregator(DeltaAccumulator())
+
+        # 1) Periodo vacío (idle, sin trade alguno): float 0.0, jamás int 0.
+        state = agg.get_current_state("5m")
+        assert state["delta"] == _master_delta([])
+        assert type(state["delta"]) is float
+        assert type(state["vwap"]) is float
+
+        # 2) Periodo con trades: bit-igual al oráculo de master, float.
+        t1 = _make_trades(3, seed=11, start_ts_ms=1_750_000_200_000)
+        _feed(agg, t1)
+        state = agg.get_current_state("5m")
+        assert state["delta"] == _master_delta(t1)
+        assert type(state["delta"]) is float
+        assert type(state["vwap"]) is float
+
+        # 3) Inmediatamente tras un rollover (primer trade del periodo nuevo).
+        t2 = _make_trades(1, seed=12, start_ts_ms=1_750_000_500_000)
+        _feed(agg, t2)
+        state = agg.get_current_state("5m")
+        assert state["period_start"] == 1_750_000_500_000
+        assert state["delta"] == _master_delta(t2)
+        assert type(state["delta"]) is float
+        assert type(state["vwap"]) is float
+
     def test_period_close_payload_bit_exact(self) -> None:
         """Close a 5m period and compare the payload with the reference."""
         closed: list[tuple[str, dict]] = []
