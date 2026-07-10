@@ -470,6 +470,15 @@ desde W2 esa copia usa el MISMO match exacto por campo CSV y la MISMA semántica
    (`tasklist /FI "PID eq N" /V`).
 3. `reason=holder_liveness_indeterminate` persistente (tasklist deshabilitado/roto, PID absurdo de
    un marker corrupto): verificá a mano que NINGÚN proceso esté grabando sobre el árbol.
+3b. **Causas de un reclaim fallido — cada una con reason propio** (antes colapsaban en un mismo
+   reason genérico; ahora `last_start_error.reason` las distingue):
+
+   | `reason` | Qué significa | Qué hacer |
+   |---|---|---|
+   | `reclaim_lock_busy` | El lock del SO `.writer_lock.reclaim` estaba tomado: OTRO reclaim corría en ese instante. | **Benigno/transitorio, se auto-repara**: el supervisor reintenta `/start` 3x cada 5 s y el próximo intento adquiere el lock. No requiere acción manual; solo investigar si persiste a través de varios ciclos de retry. |
+   | `marker_changed_during_reclaim` | El contenido del marker cambió bajo el lock durante la re-adquisición del residuo propio: un competidor VIVO ganó el marker. | Si persiste, verificá que no haya un **segundo recorder/proceso rogue** escribiendo sobre el mismo árbol (`tasklist /FI "PID eq N" /V` con el `holder_pid` del status). |
+   | `marker_reacquired_by_other_process` | Ídem anterior pero en el path de marker stale/corrupto: otro proceso re-adquirió el marker entre la sonda y el reclaim. | Igual que el anterior: en general es el ganador legítimo de una carrera de arranque (benigno una vez); si persiste, buscar un segundo writer. |
+   | `marker_recreated_during_reclaim` | `FileExistsError` en el create O_EXCL: alguien recreó el marker en la ventana remove→create (un `start()` competidor ganó por el path directo, sin pasar por el lock de reclaim). | Misma familia "un competidor ganó": verificar que no haya un segundo writer si se repite. |
 4. Solo tras confirmar que no hay writer vivo:
    `python scripts/supervisor.py clear-{hf,l2}-marker` (fail-closed) o, si la liveness sigue
    indeterminada, `... --force` (override manual DELIBERADO: borra igual, pero desde W2/JD-r2
