@@ -121,6 +121,11 @@ class TestWarmupContextColdStartAtBoundary:
         assert strat._context_evaluator._cached_state is not None
         assert strat._context_evaluator._cached_4h_boundary_ms == 0
         assert strat._context.market_mode == MarketMode.RANGE.value
+        # JD-A-R5-003: byte-exact parity with _build_strategy_context's
+        # construction-time cold seed, which calls
+        # context_evaluator.evaluate(0.0, 0.0) -> valid_until == 0.0 (NOT the
+        # next 4h close boundary).
+        assert strat._context.valid_until == 0.0
 
     def test_no_market_mode_attribute_is_a_noop(self):
         """A strategy stand-in without the context attributes wired (e.g. the

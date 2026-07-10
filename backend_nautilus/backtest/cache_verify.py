@@ -1021,7 +1021,14 @@ def _reset_strategy_trade_state_at_boundary(strat: Any, *, date_from: str) -> No
 
         cold_state = ContextState()
         cold_state.evaluated_at = 0.0
-        cold_state.valid_until = context_evaluator.next_4h_close_ms(0.0)
+        # JD-A-R5-003: use 0.0, NOT next_4h_close_ms(0.0) — the cache lane's
+        # construction-time cold seed (_build_strategy_context) calls
+        # context_evaluator.evaluate(0.0, 0.0), which seeds valid_until = 0.0
+        # (see ContextState's own evaluate() semantics), not the NEXT 4h
+        # close boundary. Using next_4h_close_ms(0.0) here reproduced a
+        # different, non-byte-identical cold value than the cache lane's true
+        # cold seed.
+        cold_state.valid_until = 0.0
         cold_state.market_mode = MarketMode.RANGE.value
         cold_state.compute_permissions(_DEFAULT_ALLOWED_MODES, _DEFAULT_ALLOWED_MODES)
 
