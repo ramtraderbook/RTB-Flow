@@ -36,7 +36,11 @@ as before.
 """
 from __future__ import annotations
 
-from backend_nautilus.backtest.bar_snapshot_actor import _HTF_EXTRA_KEYS, _is_htf_key
+from backend_nautilus.backtest.bar_snapshot_actor import (
+    _HTF_EXTRA_KEYS,
+    _HTF_TOKEN_RE,
+    _is_htf_key,
+)
 
 
 class TestFlowConfluenceKeysAreHtfGated:
@@ -84,6 +88,25 @@ class TestVwapSemiannualAnnualKeysAreNotHtfOverlaid:
         PRE/POST staleness gap and must NOT be in the enumeration either."""
         assert not _is_htf_key("vwap_weekly", "1D")
         assert not _is_htf_key("vwap_monthly", "1D")
+
+
+class TestNo1dKeyEverEntersPostOverlay:
+    """JD-A-R5-011: the "1D" leg is excluded from the POST overlay
+    UNCONDITIONALLY (``_is_htf_key`` short-circuits ``return False`` for
+    ``tf_token == "1D"`` before even consulting ``_HTF_TOKEN_RE``/
+    ``_HTF_EXTRA_KEYS``) — a genuinely `_1D`-token-matching key (one the
+    regex alone WOULD catch) must still be rejected, not just the keys this
+    dict happens to enumerate today."""
+
+    def test_regex_matching_1d_token_key_is_still_rejected(self) -> None:
+        # This key WOULD match _HTF_TOKEN_RE["1D"] on a pure regex basis —
+        # proves the unconditional short-circuit, not just an empty
+        # enumeration, is what keeps it out.
+        assert _HTF_TOKEN_RE["1D"].search("some_1D_gated_key")
+        assert not _is_htf_key("some_1D_gated_key", "1D")
+
+    def test_ohlcv_1d_close_style_key_is_rejected(self) -> None:
+        assert not _is_htf_key("ohlcv_1D_close", "1D")
 
 
 class TestHtfExtraKeysCoverage:

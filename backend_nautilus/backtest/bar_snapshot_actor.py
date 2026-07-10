@@ -98,6 +98,23 @@ _HTF_EXTRA_KEYS = {
 
 
 def _is_htf_key(key: str, tf_token: str) -> bool:
+    # JD-A-R5-011: the strategy's own context-refresh call (`_update_context`)
+    # fires from the 4h dispatch — see the module-level `_HTF_EXTRA_KEYS`
+    # comment, point 2 above. 1D strictly follows 4h in `_ALL_TFS`, so at
+    # that SAME context-refresh instant no 1D actor has dispatched yet even
+    # on a coincident midnight boundary — the fresh replay always reads
+    # PRE-1D there. A `_1D`-token key therefore NEVER belongs in
+    # `values_post_htf` (the same reasoning that already excluded
+    # vwap_semiannual/vwap_annual from `_HTF_EXTRA_KEYS["1D"]`, JD-R4 FIX 5 /
+    # JD-A-006) — exclude the whole "1D" leg from the POST overlay
+    # unconditionally, not just the keys explicitly enumerated in
+    # `_HTF_EXTRA_KEYS`, so a `_1D`-token key matched only by
+    # `_HTF_TOKEN_RE["1D"]` (regex) can never slip into the overlay either.
+    # Latent-only today (no MarketModeClassifier/ContextEvaluator read set
+    # currently touches a 1D key), but latent-correct is the standard this
+    # contract exists to guarantee for the NEXT consumer that reads one.
+    if tf_token == "1D":
+        return False
     return bool(_HTF_TOKEN_RE[tf_token].search(key)) or key in _HTF_EXTRA_KEYS[tf_token]
 
 
