@@ -168,6 +168,57 @@ class TestFix1FourHourContextRefresh:
         )
 
 
+class TestJdAR2Fix002DeferredRefreshOnInvalidPrice:
+    """JD-A-R2-002: a 4h boundary crossing detected on a snapshot with an
+    INVALID price (G10 early-return, ``ohlcv_close <= 0``) must NOT be
+    dropped. The crossing must stay pending and the refresh must fire on the
+    next snapshot with a valid price — mirroring the replay's on_bar(4h),
+    which refreshes unconditionally regardless of the 5m price guard.
+
+    Before the fix, ``ctx.last_4h_boundary_ms`` advanced to the new boundary
+    in the SAME statement that set the (local, non-persistent)
+    ``_context_refresh_due`` flag — so the G10 early-return below it silently
+    consumed the crossing without ever calling ``_update_context``.
+    """
+
+    def test_refresh_is_dropped_without_the_fix_is_now_applied_on_next_valid_snapshot(self):
+        ctx = _build_strategy_context(
+            strategy_name="momentum_long",
+            date_from="2026-03-10",
+            date_to="2026-03-10",
+        )
+        calls: list[float] = []
+        ctx.strategy._update_context = lambda now_ms: calls.append(now_ms)
+        ctx.strategy._evaluate = lambda now_ms: None
+
+        # Seed the first boundary (no call expected).
+        _feed_snapshot(ctx, _base_snapshot(), ts_event_ms=0)
+        assert calls == []
+        assert ctx.last_4h_boundary_ms == 0
+
+        # Crosses into the next 4h period, but with an INVALID price — the
+        # G10 guard early-returns before the deferred _update_context call.
+        _feed_snapshot(ctx, _base_snapshot(price=0.0), ts_event_ms=_PERIOD_4H_MS)
+        assert calls == [], "refresh must not fire on the invalid-price snapshot itself"
+        assert ctx.last_4h_boundary_ms == 0, (
+            "the boundary must NOT advance while the refresh is still pending — "
+            "advancing here (the pre-fix behavior) would silently drop the crossing"
+        )
+        assert ctx.context_refresh_pending is True
+
+        # Next snapshot has a valid price, still within the SAME (new) 4h
+        # period — the deferred refresh must fire now, not be lost.
+        _feed_snapshot(
+            ctx, _base_snapshot(), ts_event_ms=_PERIOD_4H_MS + 5 * 60 * 1_000
+        )
+        assert calls == [float(_PERIOD_4H_MS + 5 * 60 * 1_000)], (
+            "the pending refresh must fire on the first valid-price snapshot "
+            "after the crossing, not be dropped"
+        )
+        assert ctx.context_refresh_pending is False
+        assert ctx.last_4h_boundary_ms == _PERIOD_4H_MS
+
+
 class TestFix2MidnightDailyResetOffByOneBar:
     def test_midnight_close_bar_still_sees_the_old_days_counter(self):
         """The snapshot whose ts_event_ms IS the new day's midnight (the

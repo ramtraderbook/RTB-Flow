@@ -148,6 +148,15 @@ class StrategyContext:
     context — tracks the last 4h boundary ``_feed_snapshot`` has already
     refreshed the market-mode context for (Round-2 JD FIX 1). ``None`` means
     no snapshot has been fed yet."""
+    context_refresh_pending: bool = False
+    """True when a 4h boundary crossing was detected but the refresh could not
+    be applied yet because the snapshot that detected it had an invalid price
+    (G10 early-return before the deferred ``_update_context`` call). While
+    True, ``last_4h_boundary_ms`` is deliberately NOT advanced to the new
+    boundary — only once the pending refresh actually fires does the boundary
+    advance (JD-A-R2-002 fix). This prevents the crossing from being consumed
+    (and the refresh silently dropped) on a snapshot that never reaches the
+    ``_update_context`` call."""
 
 
 class _TProxy:
@@ -544,12 +553,22 @@ def _feed_snapshot(
     # yaml_signal_strategy.py _evaluate), so deferring the explicit call here
     # does not stale the entry path.
     #
-    # The boundary CROSSING detection and ctx.last_4h_boundary_ms bookkeeping
-    # below still run unconditionally (independent of the price guard further
-    # down), so a crossing is never missed even on an invalid-price snapshot —
-    # only the _update_context call itself is deferred.
+    # The boundary CROSSING detection below still runs unconditionally
+    # (independent of the price guard further down), so a crossing is never
+    # missed even on an invalid-price snapshot. JD-A-R2-002 fix: previously
+    # ``ctx.last_4h_boundary_ms`` was advanced to the new boundary right here,
+    # in the SAME statement that set the local ``_context_refresh_due`` flag.
+    # That local flag does not survive the G10 invalid-price early-return
+    # below — so on that path the crossing was CONSUMED (boundary advanced)
+    # while the refresh itself was silently DROPPED, leaving the context
+    # stale until the *next* 4h boundary (the replay's on_bar(4h) refreshes
+    # regardless of the 5m price guard). The fix persists the pending state on
+    # ``ctx`` and only advances ``last_4h_boundary_ms`` once the deferred
+    # refresh actually fires (see the ``ctx.context_refresh_pending`` block
+    # after the exit loop below) — so a snapshot that early-returns here
+    # leaves the crossing pending for the next snapshot to apply, exactly
+    # mirroring the replay's price-independent on_bar(4h).
     current_boundary = current_4h_boundary_ms(ts_ms)
-    _context_refresh_due = False
     if ctx.last_4h_boundary_ms is None:
         # First snapshot ever fed to this context. The initial ContextState was
         # already seeded cold at construction time
@@ -559,8 +578,7 @@ def _feed_snapshot(
         # on_bar(4h) never fires before the first 4h bar actually closes.
         ctx.last_4h_boundary_ms = current_boundary
     elif current_boundary != ctx.last_4h_boundary_ms:
-        _context_refresh_due = True
-        ctx.last_4h_boundary_ms = current_boundary
+        ctx.context_refresh_pending = True
 
     # G10 (price guard ordering): hoisted above the exit loop, defense-in-depth.
     # Fresh replay's on_bar returns on an invalid price BEFORE evaluating any
@@ -598,8 +616,16 @@ def _feed_snapshot(
     # refresh take effect starting with the NEXT snapshot's exit loop, exactly
     # like the replay's on_bar(4h) firing after on_bar(5m) at a coincident
     # boundary.
-    if _context_refresh_due:
+    #
+    # JD-A-R2-002 fix: only NOW — once the refresh is actually about to fire —
+    # does ``last_4h_boundary_ms`` advance to ``current_boundary``. Until this
+    # point a pending crossing survives across any number of invalid-price
+    # snapshots (see the detection block above), so the refresh is applied on
+    # the first valid-price snapshot after the crossing, never dropped.
+    if ctx.context_refresh_pending:
         strategy._update_context(ts_ms)
+        ctx.context_refresh_pending = False
+        ctx.last_4h_boundary_ms = current_boundary
 
     strategy._last_eval_ms = ts_ms
     try:
