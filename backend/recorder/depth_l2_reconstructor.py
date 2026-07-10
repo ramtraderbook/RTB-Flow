@@ -35,6 +35,7 @@ import bisect
 import logging
 import math
 import os
+import re
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
@@ -43,6 +44,13 @@ import pandas as pd
 logger = logging.getLogger(__name__)
 
 _LIST_COLS = ("bid_prices", "bid_qtys", "ask_prices", "ask_qtys")
+
+# Shard filename written by DepthL2RawRecorder (one file per flush):
+# `{first_ts_ms:013d}-{last_ts_ms:013d}.{time_ns}.parquet`. The embedded
+# [first, last] event-ts range lets the reader prune whole shards by name
+# without opening parquet footers. Unparseable names are read anyway (the
+# per-file predicate pushdown still bounds their rows).
+_SHARD_RANGE_RE = re.compile(r"^(\d{13})-(\d{13})\.")
 
 # Cuánto hacia atrás de `start_ts_ms` se busca el checkpoint-semilla más
 # reciente. Un checkpoint más viejo que esto se considera STALE (el recorder
@@ -193,25 +201,84 @@ class DepthL2Reconstructor:
         diffs: list[dict] = []
         checkpoints: list[dict] = []
         for date_str in dates:
-            diffs.extend(
-                self._read_diff_file(
-                    os.path.join(self._diff_dir, f"{date_str}.parquet"), ckpt_lo, end_ts_ms
-                )
-            )
-            checkpoints.extend(
-                self._read_checkpoint_file(
-                    os.path.join(self._checkpoint_dir, f"{date_str}.parquet"), ckpt_lo, end_ts_ms
-                )
-            )
+            # Dual-read per day: legacy `{date}.parquet` (if present) PLUS every
+            # shard under `{date}/` (the recorder's per-flush layout). On deploy
+            # day a frozen partial legacy file coexists with a growing shard
+            # dir — both are merged seamlessly, no format flag.
+            for path in self._candidate_files(self._diff_dir, date_str, ckpt_lo, end_ts_ms):
+                diffs.extend(self._read_diff_file(path, ckpt_lo, end_ts_ms))
+            for path in self._candidate_files(self._checkpoint_dir, date_str, ckpt_lo, end_ts_ms):
+                checkpoints.extend(self._read_checkpoint_file(path, ckpt_lo, end_ts_ms))
 
-        # Orden determinístico: diffs por (ts, u); checkpoints por (ts, last_u).
-        diffs.sort(key=lambda d: (d["ts"], d["u"]))
+        # Deterministic TOTAL order: diffs by (ts, u, U, pu) — `u` is Binance-
+        # unique, so for real data this matches the previous (ts, u) order
+        # bit-exact; extending the key only removes ties for degenerate/legacy
+        # rows. Checkpoints by (ts, last_u), unchanged.
+        diffs.sort(key=lambda d: (d["ts"], d["u"], d["U"], d["pu"]))
         checkpoints.sort(key=lambda c: (c["ts"], c["last_u"]))
+
+        # Read-time dedup (adjacent after sort): the sharded writer may leave
+        # duplicate rows across shards after a requeue caused by a partially
+        # failed write. A duplicated diff is idempotent for book state
+        # (absolute quantities) but would break the pu/prev_u sequence and
+        # falsely raise `gap` — it is filtered here, not in the writer.
+        diffs = self._drop_adjacent_duplicates(
+            diffs, key=lambda d: (d["ts"], d["U"], d["u"], d["pu"])
+        )
+        checkpoints = self._drop_adjacent_duplicates(
+            checkpoints, key=lambda c: (c["ts"], c["last_u"])
+        )
 
         self._diffs = diffs
         self._checkpoints = checkpoints
         self._ckpt_ts = [c["ts"] for c in checkpoints]
         self._diff_ts = [d["ts"] for d in diffs]
+
+    @staticmethod
+    def _drop_adjacent_duplicates(rows: list[dict], key) -> list[dict]:
+        """Drop rows whose key equals the previous row's (list already sorted)."""
+        out: list[dict] = []
+        prev_key = None
+        for row in rows:
+            k = key(row)
+            if k == prev_key:
+                continue
+            prev_key = k
+            out.append(row)
+        return out
+
+    def _candidate_files(self, base_dir: str, date_str: str,
+                         lo_ts_ms: int, hi_ts_ms: int) -> list[str]:
+        """Files to read for one day: legacy `{date}.parquet` + shards under
+        `{date}/` whose filename timestamp range overlaps the query window.
+
+        Shards with unparseable names are read anyway (the per-file predicate
+        pushdown still bounds their rows); atomic-write temp files (`tmp*`)
+        are always ignored.
+        """
+        paths: list[str] = []
+        legacy = os.path.join(base_dir, f"{date_str}.parquet")
+        if os.path.isfile(legacy):
+            paths.append(legacy)
+        day_dir = os.path.join(base_dir, date_str)
+        if os.path.isdir(day_dir):
+            try:
+                names = sorted(os.listdir(day_dir))
+            except OSError as exc:
+                logger.warning(
+                    "DepthL2Reconstructor: could not list %s (%s) — skipped", day_dir, exc
+                )
+                names = []
+            for name in names:
+                if not name.endswith(".parquet") or name.startswith("tmp"):
+                    continue
+                m = _SHARD_RANGE_RE.match(name)
+                if m:
+                    first_ts, last_ts = int(m.group(1)), int(m.group(2))
+                    if last_ts < lo_ts_ms or first_ts > hi_ts_ms:
+                        continue  # disjoint range → prune without opening the file
+                paths.append(os.path.join(day_dir, name))
+        return paths
 
     @staticmethod
     def _dates_for_range(start_ts_ms: int, end_ts_ms: int) -> list[str]:

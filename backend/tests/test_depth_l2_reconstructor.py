@@ -94,6 +94,70 @@ def _write_checkpoints(ckpt_dir: str, checkpoints: list[dict]) -> None:
         df.to_parquet(os.path.join(ckpt_dir, f"{date_str}.parquet"), compression="snappy", index=False)
 
 
+def _diff_row_from_fixture(d: dict) -> dict:
+    """Convert a fixture diff dict ({bids: {p: q}}) into the DIFF_COLS row shape."""
+    return {
+        "timestamp": int(d["timestamp"]),
+        "U": int(d["U"]),
+        "u": int(d["u"]),
+        "pu": int(d["pu"]),
+        "bid_prices": [float(p) for p in d["bids"].keys()],
+        "bid_qtys": [float(q) for q in d["bids"].values()],
+        "ask_prices": [float(p) for p in d["asks"].keys()],
+        "ask_qtys": [float(q) for q in d["asks"].values()],
+    }
+
+
+def _ckpt_row_from_fixture(c: dict) -> dict:
+    """Convert a fixture checkpoint dict into the CHECKPOINT_COLS row shape."""
+    bid_items = sorted(c["bids"].items(), key=lambda x: x[0], reverse=True)
+    ask_items = sorted(c["asks"].items(), key=lambda x: x[0])
+    return {
+        "timestamp": int(c["timestamp"]),
+        "bid_prices": [float(p) for p, _ in bid_items],
+        "bid_qtys": [float(q) for _, q in bid_items],
+        "ask_prices": [float(p) for p, _ in ask_items],
+        "ask_qtys": [float(q) for _, q in ask_items],
+        "last_u": int(c["last_u"]),
+    }
+
+
+def _write_shard(base_dir: str, rows: list[dict], cols: list[str],
+                 name: str | None = None) -> str:
+    """Write one shard parquet under `{base_dir}/{date}/` (per-flush layout).
+
+    Default shard name follows the writer convention
+    `{first_ts:013d}-{last_ts:013d}.{ns}.parquet`; pass `name` to override
+    (e.g. to test unparseable/misnamed shards).
+    """
+    import time as _time
+
+    assert rows, "a shard fixture needs at least one row"
+    date_str = _date_str(rows[0]["timestamp"])
+    day_dir = os.path.join(base_dir, date_str)
+    os.makedirs(day_dir, exist_ok=True)
+    if name is None:
+        first_ts = min(r["timestamp"] for r in rows)
+        last_ts = max(r["timestamp"] for r in rows)
+        name = f"{first_ts:013d}-{last_ts:013d}.{_time.time_ns()}.parquet"
+    path = os.path.join(day_dir, name)
+    pd.DataFrame(rows, columns=cols).to_parquet(path, compression="snappy", index=False)
+    return path
+
+
+def _write_diff_shards(diff_dir: str, diffs: list[dict], shard_size: int) -> None:
+    """Write fixture diffs as N shards of `shard_size` rows (per-flush layout)."""
+    rows = [_diff_row_from_fixture(d) for d in diffs]
+    for i in range(0, len(rows), shard_size):
+        _write_shard(diff_dir, rows[i:i + shard_size], DIFF_COLS)
+
+
+def _write_checkpoint_shards(ckpt_dir: str, checkpoints: list[dict], shard_size: int) -> None:
+    rows = [_ckpt_row_from_fixture(c) for c in checkpoints]
+    for i in range(0, len(rows), shard_size):
+        _write_shard(ckpt_dir, rows[i:i + shard_size], CHECKPOINT_COLS)
+
+
 def _apply_diffs_to_book(book_bids: dict, book_asks: dict, diffs: list[dict]) -> tuple[dict, dict]:
     """Verdad independiente: aplica diffs a un book (semántica absoluta)."""
     bids = dict(book_bids)
@@ -601,6 +665,199 @@ def test_route_helper_empty_when_only_stale_lookback_seed(tmp_path):
     r = DepthL2Reconstructor(data_dir=str(tmp_path))
     columns_live = _reconstruct_depth_history_grid(r, start_ms, end_ms, 30_000, 100.0, clamp_to_last_data=True)
     assert columns_live == [], "clamp LIVE debe vaciar cuando el único dato es más viejo que la ventana"
+
+
+# ── Sharded per-flush layout (dual-read: legacy day file + shard dirs) ───────
+
+def _synthetic_day() -> tuple[list[dict], list[dict], int, int]:
+    """Synthetic day: same-ms diff bursts + checkpoints incl. a legacy last_u=-1
+    row. Returns (diffs, checkpoints, window_start, window_end)."""
+    t0 = _BASE_MS + 10_000
+    diffs = [
+        # Same-ms burst at t0+100 (three chained diffs sharing one wall-clock ms).
+        {"timestamp": t0 + 100, "U": 101, "u": 101, "pu": 100,
+         "bids": {100_00.0: 2.0}, "asks": {}},
+        {"timestamp": t0 + 100, "U": 102, "u": 102, "pu": 101,
+         "bids": {99_50.0: 1.5}, "asks": {101_50.0: 0.5}},
+        {"timestamp": t0 + 100, "U": 103, "u": 103, "pu": 102,
+         "bids": {}, "asks": {101_00.0: 0.0}},
+        {"timestamp": t0 + 600, "U": 104, "u": 105, "pu": 103,
+         "bids": {99_00.0: 4.0}, "asks": {102_00.0: 6.0}},
+        # Another same-ms burst later.
+        {"timestamp": t0 + 1_200, "U": 106, "u": 106, "pu": 105,
+         "bids": {100_00.0: 0.0}, "asks": {}},
+        {"timestamp": t0 + 1_200, "U": 107, "u": 107, "pu": 106,
+         "bids": {98_50.0: 3.0}, "asks": {}},
+        {"timestamp": t0 + 2_000, "U": 108, "u": 108, "pu": 107,
+         "bids": {}, "asks": {101_50.0: 9.0}},
+    ]
+    checkpoints = [
+        # Legacy checkpoint without sequence info (last_u = -1 sentinel).
+        {"timestamp": t0, "last_u": -1,
+         "bids": {100_00.0: 1.0, 99_50.0: 2.0}, "asks": {101_00.0: 1.0, 101_50.0: 2.0}},
+        # Proper checkpoint mid-window, folded up to u=105.
+        {"timestamp": t0 + 1_000, "last_u": 105,
+         "bids": {100_00.0: 2.0, 99_50.0: 1.5, 99_00.0: 4.0},
+         "asks": {101_50.0: 0.5, 102_00.0: 6.0}},
+    ]
+    return diffs, checkpoints, t0, t0 + 3_000
+
+
+def _reconstruction_outputs(data_dir: str, start: int, end: int) -> dict:
+    """Full reader-visible output set for a dataset (for dict-equality checks)."""
+    r = DepthL2Reconstructor(data_dir=data_dir, symbol="btcusdt")
+    r.load(start, end)
+    return {
+        "books": {ts: r.reconstruct_book_at(ts) for ts in range(start, end + 1, 500)},
+        "grid": r.iter_reconstructed_grid(start, end, 500, 100.0),
+        "diff_count": r.diff_count,
+        "checkpoint_count": r.checkpoint_count,
+        "last_data_ts": r.last_data_ts,
+    }
+
+
+def test_load_reads_shard_dir_layout(tmp_path):
+    """Shard-only layout (`{side}/{date}/{first}-{last}.{ns}.parquet`) is read
+    and reconstructs identically to the manually applied truth."""
+    diff_dir, ckpt_dir = _raw_dirs(str(tmp_path))
+    diffs, checkpoints, start, end = _synthetic_day()
+
+    _write_diff_shards(diff_dir, diffs, shard_size=2)
+    _write_checkpoint_shards(ckpt_dir, checkpoints, shard_size=1)
+
+    r = DepthL2Reconstructor(data_dir=str(tmp_path))
+    r.load(start, end)
+    assert r.diff_count == len(diffs)
+    assert r.checkpoint_count == len(checkpoints)
+
+    book = r.reconstruct_book_at(end)
+    cp = checkpoints[1]
+    tail = [d for d in diffs if d["u"] > cp["last_u"]]
+    exp_bids, exp_asks = _apply_diffs_to_book(cp["bids"], cp["asks"], tail)
+    assert book["bids"] == exp_bids
+    assert book["asks"] == exp_asks
+    assert book["gap"] is False
+    assert book["checkpoint_ts"] == cp["timestamp"]
+
+
+def test_equivalence_legacy_vs_shards_vs_mixed(tmp_path):
+    """KEY equivalence/determinism test: the same synthetic day materialized as
+    (a) one legacy day file, (b) N shards from repeated small flushes, and
+    (c) mixed legacy + shards MUST produce dict-equal (bit-identical floats)
+    `reconstruct_book_at` and `iter_reconstructed_grid` outputs, including
+    `gap` and `checkpoint_ts`."""
+    diffs, checkpoints, start, end = _synthetic_day()
+
+    # (a) Legacy: single day file per side.
+    dir_a = tmp_path / "a"
+    diff_a, ckpt_a = _raw_dirs(str(dir_a))
+    _write_diffs(diff_a, diffs)
+    _write_checkpoints(ckpt_a, checkpoints)
+
+    # (b) Sharded: repeated small flushes (shards of 2 diffs / 1 checkpoint).
+    dir_b = tmp_path / "b"
+    diff_b, ckpt_b = _raw_dirs(str(dir_b))
+    _write_diff_shards(diff_b, diffs, shard_size=2)
+    _write_checkpoint_shards(ckpt_b, checkpoints, shard_size=1)
+
+    # (c) Mixed: first half frozen in a legacy day file (deploy-day scenario),
+    # rest as shards in the day dir.
+    dir_c = tmp_path / "c"
+    diff_c, ckpt_c = _raw_dirs(str(dir_c))
+    _write_diffs(diff_c, diffs[:4])
+    _write_diff_shards(diff_c, diffs[4:], shard_size=2)
+    _write_checkpoints(ckpt_c, checkpoints[:1])
+    _write_checkpoint_shards(ckpt_c, checkpoints[1:], shard_size=1)
+
+    out_a = _reconstruction_outputs(str(dir_a), start, end)
+    out_b = _reconstruction_outputs(str(dir_b), start, end)
+    out_c = _reconstruction_outputs(str(dir_c), start, end)
+
+    assert out_a == out_b
+    assert out_a == out_c
+
+
+def test_read_time_dedup_of_duplicated_diff_rows_no_false_gap(tmp_path):
+    """A diff row duplicated across shards (requeue-after-partial-failure) is
+    idempotent for book state but would falsely trip the gap flag (its `pu`
+    can't match the previous copy's `u`). Read-time dedup on (ts,U,u,pu) must
+    make the duplicated dataset reconstruct EXACTLY like the clean one,
+    with gap=False."""
+    diffs, checkpoints, start, end = _synthetic_day()
+
+    dir_clean = tmp_path / "clean"
+    diff_cl, ckpt_cl = _raw_dirs(str(dir_clean))
+    _write_diff_shards(diff_cl, diffs, shard_size=3)
+    _write_checkpoint_shards(ckpt_cl, checkpoints, shard_size=1)
+
+    dir_dup = tmp_path / "dup"
+    diff_du, ckpt_du = _raw_dirs(str(dir_dup))
+    _write_diff_shards(diff_du, diffs, shard_size=3)
+    _write_checkpoint_shards(ckpt_du, checkpoints, shard_size=1)
+    # Re-persisted batch: rows 2..4 duplicated in an extra shard (as a failed
+    # write's requeue would re-flush them), plus a duplicated checkpoint.
+    _write_diff_shards(diff_du, diffs[2:5], shard_size=3)
+    _write_checkpoint_shards(ckpt_du, checkpoints[1:], shard_size=1)
+
+    out_clean = _reconstruction_outputs(str(dir_clean), start, end)
+    out_dup = _reconstruction_outputs(str(dir_dup), start, end)
+
+    assert out_dup == out_clean
+    assert all(book["gap"] is False for book in out_dup["books"].values())
+    assert all(col["gap"] is False for col in out_dup["grid"])
+
+
+def test_shard_filename_pruning_skips_disjoint_ranges_and_reads_unparseable(tmp_path):
+    """Shards whose filename ts-range is disjoint from the query window are
+    pruned WITHOUT opening them; shards with unparseable names are read anyway
+    (the parquet-level predicate pushdown still bounds their rows)."""
+    diff_dir, ckpt_dir = _raw_dirs(str(tmp_path))
+    diffs, checkpoints, start, end = _synthetic_day()
+    _write_checkpoint_shards(ckpt_dir, checkpoints, shard_size=1)
+
+    in_window = [_diff_row_from_fixture(d) for d in diffs[:3]]
+    _write_shard(diff_dir, in_window, DIFF_COLS)
+
+    # Unparseable name → must still be read (rows are inside the window).
+    extra = [_diff_row_from_fixture(d) for d in diffs[3:4]]
+    _write_shard(diff_dir, extra, DIFF_COLS, name="not-a-range.parquet")
+
+    # Well-formed name CLAIMING a range far after the window, but containing an
+    # in-window poison row: filename pruning must skip it without opening.
+    poison = [_diff_row_from_fixture({
+        "timestamp": diffs[0]["timestamp"], "U": 999, "u": 999, "pu": 1,
+        "bids": {1.0: 1.0}, "asks": {},
+    })]
+    far = end + 100_000_000
+    _write_shard(diff_dir, poison, DIFF_COLS,
+                 name=f"{far:013d}-{far + 1:013d}.1.parquet")
+
+    # Atomic-write temp files inside the day dir are never read.
+    _write_shard(diff_dir, poison, DIFF_COLS, name="tmpabcd.parquet")
+
+    r = DepthL2Reconstructor(data_dir=str(tmp_path))
+    r.load(start, end)
+
+    assert r.diff_count == 4  # 3 shard rows + 1 unparseable-name row; no poison
+    assert all(d["u"] != 999 for d in r._diffs)
+
+
+def test_corrupt_shard_is_skipped_with_warning_not_fatal(tmp_path):
+    """A corrupt shard file inside a day dir degrades gracefully (skipped with
+    a warning), preserving `_read_parquet_safe` semantics per file."""
+    diff_dir, ckpt_dir = _raw_dirs(str(tmp_path))
+    diffs, checkpoints, start, end = _synthetic_day()
+    _write_checkpoint_shards(ckpt_dir, checkpoints, shard_size=1)
+    _write_diff_shards(diff_dir, diffs, shard_size=len(diffs))
+
+    day_dir = os.path.join(diff_dir, _date_str(start))
+    with open(os.path.join(day_dir, f"{start:013d}-{start:013d}.9.parquet"), "wb") as f:
+        f.write(b"garbage not parquet")
+
+    r = DepthL2Reconstructor(data_dir=str(tmp_path))
+    r.load(start, end)  # must not raise
+    assert r.diff_count == len(diffs)
+    assert r.reconstruct_book_at(end)["gap"] is False
 
 
 def test_missing_data_graceful(tmp_path):
