@@ -86,7 +86,11 @@ Examples:
     )
     parser.add_argument(
         "--seed", type=int, default=42,
-        help="Seed for the single shared numpy.random.default_rng(...). Default: 42.",
+        help=(
+            "Seed for SeedSequence(seed).spawn(...) — each stochastic analysis "
+            "(bootstrap, montecarlo) draws from its own independent RNG stream "
+            "derived from this seed, not a single shared generator. Default: 42."
+        ),
     )
     parser.add_argument(
         "--n-resamples", type=int, default=10_000,

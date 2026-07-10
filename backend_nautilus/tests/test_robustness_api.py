@@ -482,6 +482,55 @@ def test_prune_jobs_deletes_orphaned_output_and_log_files(tmp_path):
         routes_mod._JOBS.clear()
 
 
+def test_prune_jobs_evicts_cancelled_jobs_too(tmp_path):
+    """`cancelled` is a terminal status (via POST /cancel) but used to be
+    excluded from `_prune_jobs`'s eviction-candidate filter (only "done"/
+    "error" were considered) — cancelled jobs accumulated without bound,
+    defeating the `_JOBS_MAX_KEEP` cap. Must be evicted like any other
+    terminal job once the cap is exceeded."""
+    import backend_nautilus.api.robustness_routes as routes_mod
+
+    routes_mod._JOBS.clear()
+    scratch_dir = tmp_path / "_robustness_jobs"
+    scratch_dir.mkdir(parents=True)
+    logs_dir = tmp_path / "logs"
+    logs_dir.mkdir()
+
+    jobs = []
+    for i in range(routes_mod._JOBS_MAX_KEEP + 5):
+        job = routes_mod._RobustnessJob(
+            job_id=f"rob_cancelled_{i}",
+            source_dir=str(tmp_path),
+            n_trials=10,
+            seed=42,
+            n_resamples=100,
+            n_permutations=100,
+            capital=None,
+        )
+        job.status = "cancelled"
+        job.started_at = float(i)
+        job.output_path = scratch_dir / f"robustness_{job.job_id}.json"
+        job.log_path = logs_dir / f"robustness_{job.job_id}.log"
+        job.output_path.write_text("{}", encoding="utf-8")
+        job.log_path.write_text("log", encoding="utf-8")
+        routes_mod._JOBS[job.job_id] = job
+        jobs.append(job)
+
+    try:
+        routes_mod._prune_jobs()
+
+        remaining_ids = set(routes_mod._JOBS.keys())
+        assert len(remaining_ids) == routes_mod._JOBS_MAX_KEEP
+
+        evicted = [j for j in jobs if j.job_id not in remaining_ids]
+        assert len(evicted) == 5
+        for job in evicted:
+            assert not job.output_path.exists()
+            assert not job.log_path.exists()
+    finally:
+        routes_mod._JOBS.clear()
+
+
 # ── ENTREGA 1: granular analysis selection (--analyses) ─────────────────────
 
 

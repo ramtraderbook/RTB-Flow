@@ -159,7 +159,7 @@ class JobManager:
     def prune_jobs(self) -> None:
         if len(self.jobs) <= self.jobs_max_keep:
             return
-        terminal = [j for j in self.jobs.values() if j.status in ("done", "error")]
+        terminal = [j for j in self.jobs.values() if j.status in TERMINAL_STATUSES]
         terminal.sort(key=lambda j: j.started_at)
         excess = len(self.jobs) - self.jobs_max_keep
         for j in terminal[:excess]:

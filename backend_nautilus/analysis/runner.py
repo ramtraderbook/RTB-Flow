@@ -59,12 +59,6 @@ from backend_nautilus.analysis.stats.whatif import run_whatif
 # index. This changes the published `bootstrap.*`/`montecarlo.*` VALUES for a
 # given seed (the RNG substreams differ from the old chained one) even though
 # the report SHAPE is unchanged — same value-semantics precedent as /3 and /4.
-# Bumped to /5 (RNG stream isolation): bootstrap/montecarlo no longer share
-# one sequentially-threaded `default_rng`; each analysis now draws from an
-# INDEPENDENT stream derived by `SeedSequence(seed).spawn(...)` at a FIXED
-# index. This changes the published `bootstrap.*`/`montecarlo.*` VALUES for a
-# given seed (the RNG substreams differ from the old chained one) even though
-# the report SHAPE is unchanged — same value-semantics precedent as /3 and /4.
 # Bumped to /6 (granular analysis selection): the report SHAPE changed —
 # bootstrap/montecarlo/overfit_stats/whatif became optional (None when not
 # selected), OverfitStats fields became optional with a "not_selected" marker,

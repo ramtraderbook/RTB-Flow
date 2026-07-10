@@ -2,17 +2,28 @@
 
 Routes:
 - POST /api/robustness/run
-      body: {source_dir, n_trials, seed?, n_resamples?, n_permutations?, capital?}
-      `n_trials` es REQUERIDO (refleja el honesty guard del CLI — sin default en
-      ningún punto de la cadena, proposal §4a). Ausencia -> HTTP 422 (validación
-      pydantic). Lanza scripts/run_robustness.py como subprocess, retorna
+      body: {source_dir, analyses?, n_trials?, seed?, n_resamples?, n_permutations?, capital?}
+      `analyses` selects a subset of the five Familia A analyses (bootstrap,
+      montecarlo, dsr, pbo, whatif); omitted -> all five (backward-compat).
+      `n_trials` is REQUIRED only when `dsr` is among the selected analyses
+      (reflects the CLI's honesty guard — no default anywhere in the chain,
+      proposal §4a). Missing when required -> HTTP 422 (pydantic validation).
+      Launches scripts/run_robustness.py as a subprocess, returns
       {job_id, status: "running"}.
 
 - GET  /api/robustness/status/{job_id}
-      {job_id, status: running|done|error, returncode?, error?}
+      {job_id, status: running|done|error|cancelled, returncode?, error?}
 
 - GET  /api/robustness/result/{job_id}
-      robustness.json parseado. 404 si el job es desconocido o aún no terminó.
+      Parsed robustness.json. 404 if the job is unknown or not yet finished.
+
+- POST /api/robustness/cancel/{job_id}
+      Terminates a running job and marks it `cancelled` (idempotent on an
+      already-terminal job). Returns the job's status dict.
+
+- GET  /api/robustness/jobs
+      In-memory job history, most-recent-first (subject to `_JOBS_MAX_KEEP`
+      pruning).
 
 Notas de implementación:
 - Refleja EXACTAMENTE el patrón de subprocess worker de
@@ -181,7 +192,7 @@ _BACKGROUND_TASKS: set[asyncio.Task] = set()
 def _prune_jobs() -> None:
     if len(_JOBS) <= _JOBS_MAX_KEEP:
         return
-    terminal = [j for j in _JOBS.values() if j.status in ("done", "error")]
+    terminal = [j for j in _JOBS.values() if j.status in _TERMINAL_STATUSES]
     terminal.sort(key=lambda j: j.started_at)
     excess = len(_JOBS) - _JOBS_MAX_KEEP
     for j in terminal[:excess]:
