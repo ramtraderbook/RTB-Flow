@@ -696,16 +696,49 @@ def _feed_snapshot(
     #     has at this instant (this was the R3 FIX 1 regression both judges
     #     caught).
     if ctx.context_refresh_pending:
-        _position_open = strategy._current_position is not None
+        # JD-A-R3-003 (SUGGESTION, confirmed): mirror _evaluate's FULL
+        # position gate (yaml_signal_strategy.py — gates on both
+        # `_current_position` and `_pending_native_exit`), not just half of
+        # it. Currently unreachable in this compat-only cache lane
+        # (`_pending_native_exit` is only ever set on native execution
+        # paths), but this keeps the condition correct-by-construction
+        # against future native-lane reuse of this evaluator.
+        _position_open = (
+            strategy._current_position is not None
+            or strategy._pending_native_exit is not None
+        )
         _restore_keys: dict[str, Any] | None = None
         if _position_open and values_post_htf:
+            # JD-A-R3-002 (SUGGESTION, confirmed): apply the same shallow-copy
+            # isolation + try/except-with-dropped_values handling the main
+            # snapshot-injection loop above uses for the same class of shared
+            # batch-mode containers (ADR-5 read-only isolation convention),
+            # so an exotic value here can't abort the run and a mutation
+            # inside this context can't bleed into sibling batch contexts.
             for _k, _v in values_post_htf.items():
-                registry.set(_k, _v)
+                try:
+                    _safe_v = (
+                        list(_v) if isinstance(_v, list)
+                        else dict(_v) if isinstance(_v, dict)
+                        else _v
+                    )
+                    registry.set(_k, _safe_v)
+                except Exception:
+                    ctx.dropped_values += 1
             _restore_keys = values_post_htf
         strategy._update_context(ts_ms)
         if _restore_keys:
             for _k in _restore_keys:
-                registry.set(_k, values.get(_k))
+                _v = values.get(_k)
+                try:
+                    _safe_v = (
+                        list(_v) if isinstance(_v, list)
+                        else dict(_v) if isinstance(_v, dict)
+                        else _v
+                    )
+                    registry.set(_k, _safe_v)
+                except Exception:
+                    ctx.dropped_values += 1
         ctx.context_refresh_pending = False
         ctx.last_4h_boundary_ms = current_boundary
 
