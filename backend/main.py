@@ -462,18 +462,19 @@ class AppState:
                     with self._telemetry_span("runtime.critical_event.depth.depth_hf_recorder.on_depth"):
                         self.depth_hf_recorder.on_depth()
 
-                # Dedupe guard (INFO doc pass, JD Round 3): `get_book_snapshot()`
-                # rebuilds two full list comprehensions over the entire raw book
-                # (every non-zero bid/ask level) on every call — not a cheap
-                # accessor. `checkpoint_snapshot` below is captured once here
-                # and reused for the `indicator_scheduler.push_depth()` call
-                # further down when both fire on the SAME depth event, instead
-                # of rebuilding the snapshot twice per event.
+                # Dedupe guard (B4): `copy_book_raw()` es una copia C-level del
+                # book crudo (dict copy, sin comprensiones por nivel) — la
+                # materialización a listas se difiere al worker thread del
+                # scheduler (DOMProcessor.materialize_snapshot, 1x por ciclo
+                # de 2s en vez de ~10x/s en el loop). `checkpoint_snapshot` se
+                # captura una vez acá y la MISMA copia cruda se comparte con
+                # el `indicator_scheduler.push_depth()` de más abajo cuando
+                # ambos disparan en el MISMO evento depth.
                 checkpoint_snapshot: dict | None = None
 
                 if self.depth_l2_raw_recorder and self.depth_l2_raw_recorder.is_running:
                     # C1: el tap del L2 raw recorder (checkpoint_due/
-                    # get_book_snapshot/on_depth) queda AISLADO — una excepción
+                    # copy_book_raw/on_depth) queda AISLADO — una excepción
                     # acá NO debe saltear el push al scheduler ni el broadcast
                     # DOM de más abajo (que dependen de ESTE MISMO evento
                     # "depth"). Antes del fix, cualquier excepción sin capturar
@@ -484,7 +485,12 @@ class AppState:
                     try:
                         checkpoint_due = self.depth_l2_raw_recorder.checkpoint_due(depth["timestamp"])
                         if checkpoint_due:
-                            checkpoint_snapshot = self.dom_processor.get_book_snapshot()
+                            # Fidelity-critical (B4): la copia cruda se toma acá,
+                            # SÍNCRONA en el loop, inmediatamente después de
+                            # aplicar el diff — ningún otro diff puede
+                            # intercalarse, preservando el acople del
+                            # checkpoint con `last_u`.
+                            checkpoint_snapshot = self.dom_processor.copy_book_raw()
                         with self._telemetry_span("runtime.critical_event.depth.depth_l2_raw_recorder.on_depth"):
                             self.depth_l2_raw_recorder.on_depth(depth, checkpoint_snapshot)
                     except Exception as exc:
@@ -508,10 +514,12 @@ class AppState:
                     # para detectar walls que persisten sin cambios (ej: walls
                     # institucionales estáticos). Bug detectado en v6 — los walls
                     # de >100 BTC no aparecían porque solo recibíamos diffs.
+                    # B4: se pushea la forma CRUDA (dicts) — el scheduler la
+                    # materializa a listas en su worker thread, 1x por ciclo.
                     self.indicator_scheduler.push_depth(
                         checkpoint_snapshot
                         if checkpoint_snapshot is not None
-                        else self.dom_processor.get_book_snapshot()
+                        else self.dom_processor.copy_book_raw()
                     )
                 else:
                     depth_indicator_due = now - self._last_depth_indicator_update >= self._depth_indicator_throttle_s

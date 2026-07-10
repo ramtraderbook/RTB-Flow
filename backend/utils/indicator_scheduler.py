@@ -8,6 +8,7 @@ import time
 from collections import deque
 from typing import Any
 
+from backend.engine.dom import DOMProcessor
 from backend.utils.logger import get_logger
 
 logger = get_logger(__name__)
@@ -290,6 +291,14 @@ class IndicatorScheduler:
 
             # ── [SCHED-TIMING] Phase 2: Module 3.2 (Depth) ─────────────────
             _p1 = time.perf_counter()
+
+            if depth_data and isinstance(depth_data.get("bids"), dict):
+                # B4: forma CRUDA (copy_book_raw del loop) → materializar acá,
+                # en el worker thread, UNA vez por ciclo. La expresión es la
+                # legacy VERBATIM (materialize_snapshot); process_depth_sync
+                # sigue recibiendo la MISMA forma lista de siempre — ese
+                # boundary de fidelity compartido con backtest NO cambia.
+                depth_data = DOMProcessor.materialize_snapshot(depth_data)
 
             if depth_data and self._depth_module and hasattr(self._depth_module, "process_depth_sync"):
                 self._depth_module.process_depth_sync(depth_data)

@@ -14,7 +14,7 @@ sin migración.)
 
 - diff/: un row por mensaje @depth@100ms APLICADO, con los IDs de secuencia
   Binance reales (U/u/pu) preservados tal cual llegan — NO sintetizados.
-- checkpoint/: un row por snapshot completo del book (get_book_snapshot()),
+- checkpoint/: un row por snapshot completo del book (copy_book_raw()),
   a cadencia configurable, para poder reconstruir el book sin reproducir
   toda la sesión desde el inicio.
 
@@ -190,7 +190,7 @@ class DepthL2RawRecorder:
         # Desde API/CLI: await recorder.start() / await recorder.stop()
         # En el hot path (backend/main.py):
         #   checkpoint_due = recorder.checkpoint_due(depth["timestamp"])
-        #   snapshot = dom.get_book_snapshot() if checkpoint_due else None
+        #   snapshot = dom.copy_book_raw() if checkpoint_due else None
         #   recorder.on_depth(depth, snapshot)   # O(1) estricto -- el sort
         #                                         # del book (O(n log n)) se
         #                                         # difiere al flush/executor
@@ -310,7 +310,7 @@ class DepthL2RawRecorder:
 
         Gate público de solo lectura para que el caller (backend/main.py)
         pueda decidir si el tap del hot path debe correr — incluye el costo
-        de checkpoint_due()/get_book_snapshot() que solo tiene sentido
+        de checkpoint_due()/copy_book_raw() que solo tiene sentido
         cuando el recorder está efectivamente grabando.
         """
         return self._running
@@ -341,8 +341,11 @@ class DepthL2RawRecorder:
         prev_final_update_id (pu), bids, asks — IDs reales, no sintetizados.
 
         `book_snapshot`: solo cuando `checkpoint_due()` dio True (el caller
-        decide y arma el snapshot solo en ese caso, para no pagar el costo
-        de get_book_snapshot() en cada tick).
+        decide y arma el snapshot solo en ese caso). B4: llega en forma CRUDA
+        (`DOMProcessor.copy_book_raw()`, dicts {price: qty} congelados,
+        copiados SÍNCRONOS en el loop justo después de aplicar el diff — el
+        acople con `last_u` se preserva); el filtro q>0 + round(q, 4) legacy
+        se aplica en `_checkpoint_row()` dentro del executor del flush.
 
         Estrictamente O(1): solo appends a deques acotados en memoria (C4:
         `deque(maxlen=...)` — drop-oldest O(1) si el hard cap se alcanza,
@@ -493,12 +496,18 @@ class DepthL2RawRecorder:
     def _checkpoint_row(self, book_snapshot: dict, event_ts_ms: int, last_u: int = -1) -> dict:
         """Construye un row de checkpoint a partir de un book snapshot crudo.
 
-        C5 honestidad / G1 fix: NO es O(1) — `book_snapshot["bids"/"asks"]`
-        llega desde `DOMProcessor.get_book_snapshot()` como `dict.items()`
-        (orden de inserción, no ordenado por precio), así que acá se ordena
-        el book completo: O(n log n) sobre n = niveles activos del book.
-        Antes esto corría INLINE en on_depth() (hot path); ahora
-        `_checkpoint_row()` solo se invoca desde
+        B4: el tap de main.py ahora entrega la forma CRUDA de
+        `DOMProcessor.copy_book_raw()` — `bids`/`asks` como dict
+        {price: qty} sin filtrar ni redondear. Acá se aplica el MISMO filtro
+        `q > 0` y el MISMO `round(q, 4)` que aplicaba el
+        `get_book_snapshot()` legacy (el round se movió acá junto con la
+        materialización), así los bytes del parquet quedan idénticos a los
+        de antes. También se acepta la forma lista legacy
+        `[[price, qty], ...]` (tests/oráculo de paridad).
+
+        C5 honestidad / G1 fix: NO es O(1) — acá se ordena el book completo:
+        O(n log n) sobre n = niveles activos. Antes esto corría INLINE en
+        on_depth() (hot path); ahora `_checkpoint_row()` solo se invoca desde
         `_materialize_and_write_parquet()`, dentro del executor thread del
         flush — nunca desde on_depth(). on_depth() solo encola el snapshot
         crudo sin ordenar (ver su docstring).
@@ -509,8 +518,16 @@ class DepthL2RawRecorder:
         aplicar. Default -1 quedó reservado para callers legacy/tests que no
         lo proveen explícitamente (nunca es un `u` real de Binance).
         """
-        bids = sorted(book_snapshot.get("bids") or [], key=lambda x: x[0], reverse=True)
-        asks = sorted(book_snapshot.get("asks") or [], key=lambda x: x[0])
+        bids_src = book_snapshot.get("bids") or []
+        asks_src = book_snapshot.get("asks") or []
+        if isinstance(bids_src, dict):
+            # Forma cruda: mismo filtro q>0 + round(q, 4) que el legacy
+            # get_book_snapshot() aplicaba ANTES de llegar acá.
+            bids_src = [[p, round(q, 4)] for p, q in bids_src.items() if q > 0]
+        if isinstance(asks_src, dict):
+            asks_src = [[p, round(q, 4)] for p, q in asks_src.items() if q > 0]
+        bids = sorted(bids_src, key=lambda x: x[0], reverse=True)
+        asks = sorted(asks_src, key=lambda x: x[0])
         if self._level_cap > 0:
             bids = bids[: self._level_cap]
             asks = asks[: self._level_cap]

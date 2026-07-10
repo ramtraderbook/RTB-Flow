@@ -136,13 +136,45 @@ class DOMProcessor:
         self._last_depth_timestamp = float(depth_data.get("timestamp", 0) or 0.0)
         return True
 
-    def get_book_snapshot(self) -> dict:
-        """Devuelve una vista ligera del libro crudo para cálculos internos."""
+    def copy_book_raw(self) -> dict:
+        """Copia cruda del libro para materializar FUERA del event loop (B4).
+
+        `dict(...)` es una copia C-level: cero objetos Python nuevos por nivel
+        (keys/values compartidos por referencia) y preserva el insertion order.
+        El dict retornado queda CONGELADO — nada lo muta después — así que
+        puede leerse desde otro thread sin lock. Llamar SOLO desde el thread
+        del event loop (el único que muta el libro).
+        """
         return {
-            "bids": [[price, round(qty, 4)] for price, qty in self._bids.items() if qty > 0],
-            "asks": [[price, round(qty, 4)] for price, qty in self._asks.items() if qty > 0],
+            "bids": dict(self._bids),
+            "asks": dict(self._asks),
             "timestamp": self._last_depth_timestamp,
         }
+
+    @staticmethod
+    def materialize_snapshot(raw: dict) -> dict:
+        """Materializa una copia cruda al formato lista legacy (bit-exact).
+
+        Expresión VERBATIM del `get_book_snapshot()` histórico: mismo filtro
+        `q > 0`, mismo `round(q, 4)`, mismo orden (insertion order del dict).
+        Segura de correr en el worker thread del scheduler — solo lee el dict
+        congelado que retornó `copy_book_raw()`.
+        """
+        return {
+            "bids": [[price, round(qty, 4)] for price, qty in raw["bids"].items() if qty > 0],
+            "asks": [[price, round(qty, 4)] for price, qty in raw["asks"].items() if qty > 0],
+            "timestamp": raw["timestamp"],
+        }
+
+    def get_book_snapshot(self) -> dict:
+        """Devuelve una vista ligera del libro crudo para cálculos internos.
+
+        Bit-exact al legacy: copia cruda + materialización síncrona. Sigue
+        siendo la API síncrona (fallback legacy y oráculo de referencia); el
+        path del scheduler usa `copy_book_raw()` y difiere la materialización
+        al worker thread.
+        """
+        return self.materialize_snapshot(self.copy_book_raw())
 
     def process_trade(self, trade: dict) -> None:
         """Acumula un trade agresivo en el footprint por nivel de precio.
