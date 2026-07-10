@@ -510,6 +510,24 @@ def _feed_snapshot(
     # with ts_ms - 1 (1ms before the boundary) defers the reset to the NEXT
     # snapshot (the first one whose ts_ms - 1 also lands past midnight), exactly
     # mirroring the replay's one-bar-later reset.
+    #
+    # KNOWN RESIDUAL RISK (JD-R3-005, 2026-07-10): "only ticks strictly AFTER
+    # 00:00:00 push day_index to the new day" above is the USUAL case, NOT an
+    # unconditional NautilusTrader dispatch guarantee. Empirically (see
+    # test_cache_r3_midnight_tick_before_bar_dispatch_order.py), when a trade
+    # tick's ts_event exactly TIES with a bar's ts_event, the engine dispatches
+    # the TICK before the BAR. So on a day where an aggTrade genuinely lands at
+    # EXACTLY millisecond 0 of a UTC day boundary, the fresh replay's
+    # on_trade_tick reset fires for THAT tick before the midnight-closing bar's
+    # own _evaluate() — i.e. the midnight-closing bar is evaluated under the
+    # ALREADY-RESET (new day) counter in that specific case, contrary to this
+    # function's blanket ts_ms - 1 deferral. The Cribado cache format (5m
+    # aggregated snapshots, no raw tick stream) cannot detect from a persisted
+    # snapshot alone whether that day's midnight period had such an exact-tie
+    # tick — closing this fully would require plumbing NEW tick-level metadata
+    # into the cache (out of scope here; accepted, documented residual risk,
+    # not a silent assumption). Narrow/low-frequency: requires a real aggTrade
+    # timestamp landing at exactly ms 0 of a UTC-midnight-aligned boundary.
     strategy._maybe_daily_reset(ts_ms - 1)
 
     # FIX 1 (Round-2 JD, CRITICAL: missing 4h context refresh under an open
