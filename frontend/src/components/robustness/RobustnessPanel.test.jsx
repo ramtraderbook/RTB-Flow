@@ -733,6 +733,39 @@ describe('RobustnessPanel — Familia A granular analysis selection', () => {
     expect(t.getByText(/Monte Carlo — not selected/i)).toBeInTheDocument()
     expect(t.getByText(/What-if — not selected/i)).toBeInTheDocument()
     expect(t.queryByText('ROBUST')).not.toBeInTheDocument()
+    // FIX 3 (judgment-day): bootstrap WAS selected (analyses_run includes
+    // it) — its card must render, not a "not selected" placeholder.
+    expect(t.getByText('Bootstrap CI', { selector: 'div' })).toBeInTheDocument()
+    expect(t.queryByText(/Bootstrap CI — not selected/i)).not.toBeInTheDocument()
+  })
+
+  it('bootstrap NOT selected (analyses_run subset omits it) renders the neutral "not selected" placeholder', async () => {
+    const user = userEvent.setup()
+    global.fetch = _mockFetch({
+      '/api/robustness/run': { job_id: 'rob_2', status: 'running' },
+      '/api/robustness/status/rob_2': { job_id: 'rob_2', status: 'done', returncode: 0 },
+      '/api/robustness/result/rob_2': {
+        schema_version: 'familia_a/6',
+        analyses_run: ['montecarlo'],
+        run: {},
+        bootstrap: null,
+        montecarlo: { n_permutations: 100 },
+        overfit_stats: null,
+        whatif: null,
+      },
+      '/jobs': [],
+    })
+
+    render(<RobustnessPanel />)
+    await fillForm(user)
+    const t = familiaA()
+    await user.click(t.getByText('Run'))
+    await waitFor(() => expect(intervalCallback).not.toBeNull())
+    await act(async () => {
+      await intervalCallback()
+    })
+
+    expect(await t.findByText(/Bootstrap CI — not selected/i)).toBeInTheDocument()
   })
 })
 
@@ -890,6 +923,89 @@ describe('RobustnessPanel — fetchResult error normalization + polling guard', 
     })
     expect(t.getByText('ROBUST')).toBeInTheDocument()
     expect(t.queryByText('RUNNING')).not.toBeInTheDocument()
+  })
+
+  it('a stale in-flight poll from a CANCELLED job A resolving after job B is launched does NOT clobber B (cross-job race, judgment-day FIX 1)', async () => {
+    vi.spyOn(window, 'confirm').mockReturnValue(true)
+    const user = userEvent.setup()
+    let runCallCount = 0
+    let resolveStatusA
+    const statusAPending = new Promise((resolve) => {
+      resolveStatusA = resolve
+    })
+
+    global.fetch = vi.fn(async (url, init) => {
+      const path = typeof url === 'string' ? url : url.toString()
+      if (path.includes('/api/robustness/run')) {
+        runCallCount += 1
+        const jobId = runCallCount === 1 ? 'rob_a' : 'rob_b'
+        return { ok: true, status: 200, json: async () => ({ job_id: jobId, status: 'running' }) }
+      }
+      if (path.includes('/api/robustness/cancel/rob_a')) {
+        return { ok: true, status: 200, json: async () => ({ job_id: 'rob_a', status: 'cancelled' }) }
+      }
+      if (path.includes('/api/robustness/status/rob_a')) {
+        // Never resolves until the test manually releases it — simulates a
+        // poll still in flight when the user cancels A and launches B.
+        await statusAPending
+        return { ok: true, status: 200, json: async () => ({ job_id: 'rob_a', status: 'done', returncode: 0 }) }
+      }
+      if (path.includes('/api/robustness/status/rob_b')) {
+        return { ok: true, status: 200, json: async () => ({ job_id: 'rob_b', status: 'running' }) }
+      }
+      if (path.includes('/api/robustness/result/rob_a')) {
+        return { ok: true, status: 200, json: async () => _resultPayload() }
+      }
+      if (path.includes('/jobs')) {
+        return { ok: true, status: 200, json: async () => [] }
+      }
+      throw new Error(`No mock for ${path}`)
+    })
+
+    render(<RobustnessPanel />)
+    await fillForm(user)
+    const t = familiaA()
+
+    // Launch job A.
+    await user.click(t.getByText('Run'))
+    await waitFor(() => expect(t.getByText(/job_id: rob_a/)).toBeInTheDocument())
+    await waitFor(() => expect(intervalCallback).not.toBeNull())
+    const pollA = intervalCallback
+
+    // Kick off A's poll — its /status fetch hangs on statusAPending.
+    act(() => {
+      pollA()
+    })
+
+    // Cancel A while its poll is still in flight, then launch a fresh job B.
+    await user.click(t.getByText('Cancel'))
+    await waitFor(() => expect(t.getByText('CANCELLED')).toBeInTheDocument())
+
+    await user.click(t.getByText('Run'))
+    await waitFor(() => expect(t.getByText(/job_id: rob_b/)).toBeInTheDocument())
+    expect(t.getByText('RUNNING')).toBeInTheDocument()
+    expect(JSON.parse(localStorage.getItem('rtb.robustness.familiaA.jobId')).jobId).toBe('rob_b')
+
+    // Now release A's stale in-flight poll — it resolves 'done' (terminal)
+    // for a job that is no longer active.
+    await act(async () => {
+      resolveStatusA()
+      await statusAPending
+    })
+
+    // B's state must be untouched: still running, still in localStorage, and
+    // NOT overwritten with A's stale 'done' payload/result.
+    expect(t.getByText(/job_id: rob_b/)).toBeInTheDocument()
+    expect(t.getByText('RUNNING')).toBeInTheDocument()
+    expect(t.queryByText('DONE')).not.toBeInTheDocument()
+    expect(JSON.parse(localStorage.getItem('rtb.robustness.familiaA.jobId')).jobId).toBe('rob_b')
+
+    // B's own polling must still be alive — firing its interval should still
+    // reflect B's (mocked) running status, not have been silently stopped.
+    await act(async () => {
+      await intervalCallback()
+    })
+    expect(t.getByText('RUNNING')).toBeInTheDocument()
   })
 })
 

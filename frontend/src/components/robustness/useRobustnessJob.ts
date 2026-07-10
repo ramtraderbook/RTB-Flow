@@ -28,6 +28,16 @@
  * (via normalizeErrorDetail) instead of rendering `[object Object]`.
  * In-flight poll guard + a settled latch kill the "resurrection race" where a
  * stale poll resolving `running` reverts an already-terminal state.
+ *
+ * FIX (cross-job race, judgment-day): `settled` is a SINGLE ref reused across
+ * every job this hook instance ever launches — `launch()` resets it to
+ * `false` for the NEW job, so a stale in-flight request from the OLD job
+ * (e.g. a poll or the on-mount reattach) that resolves AFTER a new job has
+ * been launched passes the settled guard and can clobber the new job's state
+ * (overwrite `job`, call `stopPolling()`, wipe `localStorage`). `activeJobIdRef`
+ * additionally scopes every async response to the job_id it was requested
+ * for: any response whose `jobId` no longer matches `activeJobIdRef.current`
+ * is dropped before touching any state, regardless of `settled`.
  */
 import { useCallback, useEffect, useRef, useState } from 'react'
 
@@ -135,6 +145,11 @@ export function useRobustnessJob(config: UseRobustnessJobConfig): UseRobustnessJ
   // Latched true once the job reaches a terminal state. A late in-flight poll
   // that resolves `running` afterward must NOT resurrect the running UI.
   const settled = useRef(false)
+  // job_id of the job this hook instance currently considers "active" (the
+  // one polling/reattach/launch are acting on). Any async response scoped to
+  // a DIFFERENT job_id is stale-by-definition and must be dropped — see the
+  // "cross-job race" note in the module docstring above.
+  const activeJobIdRef = useRef<string | null>(null)
 
   const stopPolling = useCallback(() => {
     if (pollTimer.current) {
@@ -144,16 +159,21 @@ export function useRobustnessJob(config: UseRobustnessJobConfig): UseRobustnessJ
   }, [])
 
   const fetchResult = useCallback(
-    async (jobId: string) => {
+    async (jobId: string, opts: { guardActive?: boolean } = {}) => {
+      const { guardActive = false } = opts
+      const stale = () => guardActive && jobId !== activeJobIdRef.current
       try {
         const r = await fetch(`${basePath}/result/${jobId}`)
+        if (stale()) return
         if (!r.ok) {
           const detail = await r.json().catch(() => ({}))
           throw new Error(normalizeErrorDetail(detail.detail, r.status))
         }
         const j = await r.json()
+        if (stale()) return
         setResult(j)
       } catch (e: any) {
+        if (stale()) return
         setError(`Result: ${e.message}`)
       }
     },
@@ -180,6 +200,10 @@ export function useRobustnessJob(config: UseRobustnessJobConfig): UseRobustnessJ
       pollInFlight.current = true
       try {
         const r = await fetch(`${basePath}/status/${jobId}`)
+        // Cross-job guard FIRST (see module docstring): a stale response for
+        // a job that is no longer the active one must never touch state,
+        // even if `settled` was reset (false) by a newer job's launch().
+        if (jobId !== activeJobIdRef.current) return
         if (settled.current) return
         if (r.status === 404) {
           settled.current = true
@@ -197,12 +221,13 @@ export function useRobustnessJob(config: UseRobustnessJobConfig): UseRobustnessJ
           return
         }
         const j = await r.json()
+        if (jobId !== activeJobIdRef.current) return
         if (settled.current) return
         setJob(j)
         if (j.status === 'done') {
           settled.current = true
           stopPolling()
-          await fetchResult(jobId)
+          await fetchResult(jobId, { guardActive: true })
           refreshJobs()
         } else if (j.status === 'error') {
           settled.current = true
@@ -216,6 +241,7 @@ export function useRobustnessJob(config: UseRobustnessJobConfig): UseRobustnessJ
           refreshJobs()
         }
       } catch (e: any) {
+        if (jobId !== activeJobIdRef.current) return
         if (settled.current) return
         settled.current = true
         stopPolling()
@@ -261,11 +287,15 @@ export function useRobustnessJob(config: UseRobustnessJobConfig): UseRobustnessJ
     refreshJobs()
     const stored = readStored(storageKey)
     if (!stored) return
+    // Mark this stored job as the active one BEFORE the async gap below, so
+    // a launch() that happens to race the reattach fetch (user clicks Run
+    // before it resolves) correctly invalidates this response too.
+    activeJobIdRef.current = stored.jobId
     let aborted = false
     ;(async () => {
       try {
         const r = await fetch(`${basePath}/status/${stored.jobId}`)
-        if (aborted) return
+        if (aborted || stored.jobId !== activeJobIdRef.current) return
         if (r.status === 404) {
           writeStored(storageKey, null)
           setReattachNotice(
@@ -275,13 +305,13 @@ export function useRobustnessJob(config: UseRobustnessJobConfig): UseRobustnessJ
         }
         if (!r.ok) return
         const j = await r.json()
-        if (aborted) return
+        if (aborted || stored.jobId !== activeJobIdRef.current) return
         setStartedAt(stored.startedAt)
         setJob(j)
         setReattachNotice(`Reattached to job ${stored.jobId} (${j.status}).`)
         if (j.status === 'done') {
           settled.current = true
-          await fetchResult(stored.jobId)
+          await fetchResult(stored.jobId, { guardActive: true })
         } else if (j.status === 'error') {
           settled.current = true
           setError(j.error || `${jobLabel} job failed`)
@@ -315,6 +345,12 @@ export function useRobustnessJob(config: UseRobustnessJobConfig): UseRobustnessJ
       setReattachNotice(null)
       setResult(null)
       settled.current = false
+      // Invalidate any in-flight poll/reattach response from a PREVIOUS job
+      // immediately (before the /run await below): none of them share this
+      // job_id, so they'll fail the `jobId !== activeJobIdRef.current` guard
+      // the moment they resolve, however late that is. Re-pointed to the
+      // real job_id once /run responds.
+      activeJobIdRef.current = null
       setBusy(true)
       const launchedAt = Date.now()
       try {
@@ -331,6 +367,7 @@ export function useRobustnessJob(config: UseRobustnessJobConfig): UseRobustnessJ
           return
         }
         const j = await r.json()
+        if (j.job_id) activeJobIdRef.current = j.job_id
         setStartedAt(launchedAt)
         setJob(j)
         if (j.job_id) writeStored(storageKey, { jobId: j.job_id, startedAt: launchedAt })

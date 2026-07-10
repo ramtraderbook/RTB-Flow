@@ -17,6 +17,7 @@
  */
 import { useState, type ReactNode, type InputHTMLAttributes } from 'react'
 import VerdictBadge from './VerdictBadge'
+import BootstrapCard from './BootstrapCard'
 import OverfitStatsCard from './OverfitStatsCard'
 import MonteCarloFanChart from './MonteCarloFanChart'
 import WfoFoldsTable from './WfoFoldsTable'
@@ -407,6 +408,12 @@ function FamiliaATab() {
               exit_model: {result.run.exit_model || 'N/A'} · execution_mode: {result.run.execution_mode || 'N/A'} ·
               {' '}validation_status: {result.run.validation_status || 'N/A'}
             </div>
+          )}
+
+          {result.bootstrap ? (
+            <BootstrapCard bootstrap={result.bootstrap} />
+          ) : (
+            analysesRun && !analysesRun.includes('bootstrap') && <NotSelectedCard label="Bootstrap CI" />
           )}
 
           {result.overfit_stats ? (
