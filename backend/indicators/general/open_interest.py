@@ -44,6 +44,12 @@ class OITracker:
     - _history_short: cada 60s, maxlen=30 → 30min de granularidad fina (OISignals)
     - _history_long:  cada 30min, maxlen=48 → 24h de contexto para Signal Engine P3
     - _history_week:  alimentado desde history_long cada 30min, maxlen=336 → 7 días
+
+    DUPLICACIÓN CONOCIDA: el ``OpenInterestTracker`` legacy
+    (``backend/engine/open_interest.py``, task ``oi-poll``) pollea el mismo
+    endpoint cada 60s en el mismo proceso, para consumidores distintos
+    (métricas SQLite, rutas /metrics*, fallback del snapshot). Ver el
+    docstring de esa clase para el detalle y por qué NO se mergean.
     """
 
     def __init__(self, rest_client: BinanceRESTClient) -> None:

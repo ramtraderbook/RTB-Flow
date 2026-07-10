@@ -1492,6 +1492,11 @@ async def lifespan(app: FastAPI):
         state.ws_manager.start(),
         state._write_queue_worker_task,
         state._write_queue_stats_task,
+        # NOTA: segundo poller de OI del proceso — el OITracker del Módulo
+        # General (task oi-tracker-general) pollea el mismo endpoint cada 60s
+        # para otros consumidores. Duplicación documentada en el docstring de
+        # backend/engine/open_interest.py (mismo httpx client pooled, 2 GETs
+        # livianos/min en total — dentro del rate limit).
         state.oi_tracker.start_polling(),
         asyncio.create_task(_daily_reset_utc(), name="daily-reset"),
         asyncio.create_task(_periodic_delta_broadcast(), name="delta-broadcast"),

@@ -20,6 +20,22 @@ class OpenInterestTracker:
 
     Sondea la API cada OI_POLL_INTERVAL segundos y calcula cambios absolutos
     y porcentuales respecto al valor anterior.
+
+    DUPLICACIÓN CONOCIDA (documentada, NO mergear a ciegas): este tracker
+    legacy (task ``oi-poll``) y el ``OITracker`` del Módulo General
+    (``backend/indicators/general/open_interest.py``, task
+    ``oi-tracker-general``) POLLEAN el mismo endpoint de Binance cada 60s en
+    el mismo proceso. Se mantienen separados porque alimentan consumidores
+    distintos: este tracker alimenta ``_on_period_close`` (columna ``oi`` de
+    las métricas en SQLite), las rutas ``/metrics*`` y el fallback del
+    snapshot cuando el Módulo General no está; el ``OITracker`` publica las
+    ~13 keys ``oi_*`` del Indicator Registry que consume el Signal Engine.
+    El costo real es bajo: ambos comparten la MISMA instancia de
+    ``BinanceRESTClient`` (httpx con connection pooling), así que no hay
+    churn de conexiones TCP — son 2 GETs livianos por minuto en total,
+    dentro del rate limit (la regla "no bajar de 60s" es por poller).
+    Unificarlos requeriría rutear estos consumidores al ``OITracker``
+    (cambio de datos live) — deuda consciente, no un descuido.
     """
 
     def __init__(self, rest_client: BinanceRESTClient) -> None:
