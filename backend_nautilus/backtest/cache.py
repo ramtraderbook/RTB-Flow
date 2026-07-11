@@ -264,6 +264,22 @@ def _config_cache_relevant_source(config_path: Path) -> bytes:
                 config_path,
             )
             return config_path.read_bytes()
+        if not snippets:
+            # JD-B-001: found_fields is non-empty but EVERY found field was in
+            # the execution-only blacklist, so `snippets` collapsed to empty
+            # and the old code hashed b"" — a whitelisted-out cache-relevant
+            # field added later (or a bug that mis-blacklists an existing one)
+            # could silently never invalidate the cache. Fail-CLOSED the same
+            # way as the found_fields-empty branch above: hash the whole file
+            # rather than an empty/blind hash.
+            _log.warning(
+                "cache: all %d annotated BacktestConfig field(s) found in %s are "
+                "execution-only (blacklisted) — falling back to whole-file hashing "
+                "instead of an empty cache-relevant hash",
+                len(found_fields),
+                config_path,
+            )
+            return config_path.read_bytes()
         return "\n".join(sorted(snippets)).encode("utf-8")
     except Exception:
         return config_path.read_bytes()
