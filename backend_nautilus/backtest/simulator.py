@@ -467,13 +467,18 @@ class TradeSimulator:
         else:
             exit_price = price * (1 + slippage)
 
-        # Fee de salida sobre el notional remanente
+        # Fee de salida sobre el notional de SALIDA (qty × exit_price), no sobre el
+        # notional de ENTRADA. F7: Binance cobra la comisión sobre el valor del fill
+        # de salida; usar `notional` (= valor de entrada del remanente) sesga el fee
+        # por rate × qty × |exit−entry|. Chico (<0.001 USDT) pero sistemático, y
+        # también contamina el TP1 cuando el precio de salida difiere del de entrada.
         fee_rate = (
             self.config.taker_fee
             if self.config.exit_fee_type == "taker"
             else self.config.maker_fee
         )
-        exit_fee = notional * fee_rate
+        exit_qty = notional / trade.entry_price if trade.entry_price > 0 else 0.0
+        exit_fee = (exit_qty * exit_price) * fee_rate
 
         # PnL bruto del remanente
         if trade.direction == "LONG":
@@ -614,13 +619,18 @@ class TradeSimulator:
         else:
             exit_price = price * (1 + slippage)
 
-        # Fee de salida sobre la porción cerrada
+        # Fee de salida sobre el notional de SALIDA de la porción cerrada
+        # (qty × exit_price), no sobre el notional de ENTRADA. Ver F7 en
+        # _close_position: el venue cobra sobre el valor del fill de salida.
         fee_rate = (
             self.config.taker_fee
             if self.config.exit_fee_type == "taker"
             else self.config.maker_fee
         )
-        exit_fee = partial_notional * fee_rate
+        exit_qty = (
+            partial_notional / trade.entry_price if trade.entry_price > 0 else 0.0
+        )
+        exit_fee = (exit_qty * exit_price) * fee_rate
 
         # PnL de la porción cerrada
         if trade.direction == "LONG":

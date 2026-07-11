@@ -123,7 +123,131 @@ def parse_args() -> argparse.Namespace:
             "complete one."
         ),
     )
+    p.add_argument(
+        "--verify-parity",
+        action="store_true",
+        help=(
+            "JD-A-R5 M1b: after building, run the REAL signal-parity gate "
+            "(backend_nautilus.backtest.cache_verify.compare_entry_times) on a "
+            "small set of canary strategies over ONE built day (the last "
+            "requested date that ACTUALLY has a cached artifact -- not "
+            "necessarily the last requested date; with --allow-partial and a "
+            "trailing gap, the canary falls back to the last day that was "
+            "really cached, and is skipped with a warning only if no "
+            "requested day has an artifact at all), and FAIL the build "
+            "(non-zero exit) if any canary's entry timestamps diverge between "
+            "the cache-eval path and a fresh compat replay. Default OFF -- "
+            "unlike the always-on spot_check (snapshot-vs-snapshot, blind to "
+            "evaluator-lane bugs), compare_entry_times drives a real fresh "
+            "engine replay per canary strategy and is comparatively slow, so "
+            "this is opt-in, not run on every build. See "
+            "docs/NAUTILUS_BACKTESTER_USAGE.md."
+        ),
+    )
+    p.add_argument(
+        "--verify-parity-strategy",
+        dest="verify_parity_strategies",
+        action="append",
+        default=None,
+        help=(
+            "Canary strategy name for --verify-parity (repeatable). Defaults to "
+            "a small built-in canary set when --verify-parity is passed without "
+            "this flag."
+        ),
+    )
     return p.parse_args()
+
+
+# JD-A-R5 M1b: default canary strategy set used by --verify-parity when the
+# operator does not pass --verify-parity-strategy explicitly. Kept small (real
+# fresh-engine replays per canary — see the flag's help text) but non-trivial
+# (a strategy that actually books trades, not a 0-signal no-op) so a genuine
+# evaluator-lane divergence has a chance to surface.
+DEFAULT_PARITY_CANARY_STRATEGIES = ["05152026_diagnostic_vwap_tap_fidelity"]
+
+
+def _run_parity_canary(
+    *,
+    canary_strategies: list[str],
+    date: str,
+    cache_dir: str,
+    data_dir: str,
+    strategies_dir: str,
+    symbol: str = "btcusdt",
+) -> None:
+    """Run the REAL signal-parity gate (JD-A-R5 M1b) on each canary strategy
+    over a single built day, raising ``SignalParityError`` if ANY canary's
+    entry timestamps diverge between the cache-eval path and a fresh compat
+    replay.
+
+    Unlike ``spot_check`` (blind to evaluator-lane bugs — see
+    ``cache_verify.py``'s module docstring), ``compare_entry_times`` drives a
+    real fresh ``BacktestEngine`` replay per canary strategy, so this is
+    deliberately opt-in (``--verify-parity``), never run on every build.
+    """
+    from backend_nautilus.backtest.cache_verify import SignalParityError, compare_entry_times
+
+    mismatches: list[str] = []
+    for strategy_name in canary_strategies:
+        result = compare_entry_times(
+            strategy_name,
+            date_from=date,
+            date_to=date,
+            cache_dir=Path(cache_dir),
+            data_dir=Path(data_dir),
+            strategies_dir=strategies_dir,
+            symbol=symbol,
+        )
+        if not result.matches:
+            # JD-A-004: only_in_cache/only_in_fresh are TIMESTAMP diffs — a
+            # same-ts direction (LONG<->SHORT) or entry_price swap (exactly
+            # the class M2's .matches was widened to catch) leaves BOTH of
+            # those empty, so surfacing only them makes the exact failure
+            # class this gate exists for undiagnosable. Also print
+            # direction_mismatches/price_mismatches so a same-ts swap is
+            # visible in the failure message.
+            detail = (
+                f"{strategy_name}: only_in_cache={result.only_in_cache} "
+                f"only_in_fresh={result.only_in_fresh}"
+            )
+            if result.direction_mismatches:
+                detail += f" direction_mismatches={result.direction_mismatches}"
+            if result.price_mismatches:
+                detail += f" price_mismatches={result.price_mismatches}"
+            if result.count_mismatches:
+                # JD-A-B1/JD-B-001: a same-ts UNEQUAL-COUNT divergence (e.g.
+                # cache=2/fresh=1 trades at the same entry_time) leaves
+                # only_in_cache, only_in_fresh, direction_mismatches AND
+                # price_mismatches all empty (the timestamp sets match, and
+                # there's no same-position pair to diff) -- without this, that
+                # failure class prints as a blank/undiagnosable message.
+                detail += f" count_mismatches={result.count_mismatches}"
+            mismatches.append(detail)
+
+    if mismatches:
+        raise SignalParityError(
+            "JD-A-R5 M1b --verify-parity: signal-parity gate FAILED for "
+            f"{len(mismatches)}/{len(canary_strategies)} canary strategy/ies "
+            f"on {date}:\n  " + "\n  ".join(mismatches)
+        )
+
+
+def _select_canary_date(days: list[tuple[str, int]], cache_dir: str, cache_context) -> str | None:
+    """Return the last (by requested order) day among ``days`` that actually
+    has a cached artifact for ``cache_context``, or ``None`` if none do.
+
+    JD-A-R5/JD-B-R5 M1b fix: replaces the old ``days[-1][0]`` (last REQUESTED
+    day, which may be unbuilt under ``--allow-partial``) — see the call site
+    in ``main()`` for the full rationale.
+    """
+    from backend_nautilus.backtest.cache import CacheKey, CacheStorage
+
+    storage = CacheStorage(Path(cache_dir))
+    for day_str, _ in reversed(days):
+        key = CacheKey.from_context(cache_context, date=day_str)
+        if storage.exists(key):
+            return day_str
+    return None
 
 
 from backend_nautilus.backtest.cache_build_core import chunk_with_warmup, enumerate_days, finalize_engine, replay_one_day
@@ -303,6 +427,7 @@ def _build_chunk(
 
     from backend_nautilus.data.catalog_helpers import make_instrument, trade_ticks_from_df, bars_from_df
     from backend_nautilus.backtest.bar_snapshot_actor import BarSnapshotActor
+    from backend_nautilus.backtest.cache_verify import _pin_log_guard
 
     DATA_DIR = Path(args.data_dir)
     INSTRUMENT_ID = InstrumentId.from_str("BTCUSDT-PERP.BINANCE")
@@ -338,15 +463,20 @@ def _build_chunk(
         trader_id=TraderId("RTB-CACHE-001"),
         logging=LoggingConfig(log_level="ERROR"),
     ))
-    # R1-008: pin the Nautilus LogGuard for the process lifetime, mirroring the
-    # facade (nautilus_cache.py::build_nautilus_cache). Without this, disposing
-    # this engine can leave is_logging_initialized() False for the rest of the
-    # process, reopening a Rust-side logging panic for any LATER BacktestEngine
-    # built in the same process (e.g. a subsequent chunk in the sequential
-    # (--workers 1) path, or cache_verify's spot-check engine). No fidelity
-    # impact — crash-hygiene only. _pin_log_guard is idempotent (first call in
-    # the process wins), so calling it here AND in the facade is safe.
-    from backend_nautilus.backtest.cache_verify import _pin_log_guard
+    # JD-A-R5 FIX M1a / R1-008: pin this engine's LogGuard for the process
+    # lifetime, mirroring nautilus_cache.py::build_nautilus_cache's FIX 1b (R4).
+    # This CLI builds ONE BacktestEngine PER CHUNK, and multi-chunk single-process
+    # builds (sequential workers==1, or a multiprocessing.Pool worker process
+    # reused across more than one chunk when n_chunks>workers) construct a SECOND
+    # engine in the same process. Without the pin, disposing this engine can leave
+    # is_logging_initialized() False for the rest of the process, reopening a
+    # Rust-side logging panic for any LATER BacktestEngine (subsequent chunk, or
+    # cache_verify's spot-check engine). No fidelity impact — crash-hygiene only.
+    # Pinning here makes the FIRST engine built in this process the one that pins
+    # process-wide, independent of that engine's own dispose/GC timing. The shared
+    # helper (imported above at function top) is idempotent — first call wins — so
+    # calling it here AND in the facade is safe. See
+    # backend_nautilus/tests/test_cache_r5_m1a_cli_build_chunk_log_guard_pin.py.
     _pin_log_guard(engine)
     engine.add_venue(
         venue=Venue("BINANCE"), oms_type=OmsType.NETTING, account_type=AccountType.MARGIN,
@@ -863,6 +993,48 @@ def main() -> None:
             "this result and exit 0 anyway."
         )
         sys.exit(1)
+
+    # JD-A-R5/JD-B-R5 M1b FIX (canary date): the canary must target a day that
+    # is ACTUALLY in the cache, not just the last REQUESTED day (days[-1]).
+    # With --allow-partial and the last requested day missing (skipped or
+    # failed), days[-1] is unbuilt — the canary would run against a day with
+    # no cache artifact, producing a confusing cache-miss failure instead of
+    # a real parity signal. On an all-cached idempotent re-run (total_cached
+    # == 0, every day already had a valid artifact from a prior run)
+    # verification must NOT be silently skipped just because nothing new was
+    # cached THIS run — a cached day from a prior run is still verifiable.
+    # So: query the cache directly for the last day (by requested order) that
+    # actually has a stored artifact, independent of what this run's tallies
+    # say, and target that. Only warn+skip if truly no requested day is
+    # cached at all.
+    if args.verify_parity:
+        canary_date = _select_canary_date(days, args.cache_dir, cache_context)
+
+        if canary_date is None:
+            print(
+                "\n[WARNING] --verify-parity requested but no requested day has a "
+                "cached artifact (0 day(s) cached this run and none pre-existing) — "
+                "nothing to verify. Skipping the parity canary."
+            )
+        else:
+            canary_strategies = args.verify_parity_strategies or DEFAULT_PARITY_CANARY_STRATEGIES
+            print(
+                f"\n[verify-parity] Running signal-parity gate for "
+                f"{len(canary_strategies)} canary strategy/ies on {canary_date}..."
+            )
+            try:
+                _run_parity_canary(
+                    canary_strategies=canary_strategies,
+                    date=canary_date,
+                    cache_dir=args.cache_dir,
+                    data_dir=args.data_dir,
+                    strategies_dir=args.strategies_dir,
+                    symbol=args.symbol,
+                )
+            except Exception as exc:
+                print(f"\n[FAILED] --verify-parity: {exc}")
+                sys.exit(1)
+            print("[verify-parity] OK — all canary strategies match.")
 
 
 if __name__ == "__main__":

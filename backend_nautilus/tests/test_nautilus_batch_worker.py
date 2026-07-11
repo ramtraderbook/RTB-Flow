@@ -409,6 +409,58 @@ def test_worker_screening_tag_inviolable(tmp_path):
     assert rows[0]["passes_filters"] == 0, "Strategy with bad metrics should fail filters"
 
 
+def test_worker_preserves_unreliable_result_class(tmp_path):
+    """JD-A-005: the worker must NOT overwrite an UNRELIABLE (M3: unclean
+    eval) or INVALID (L2: contract/config error) result_class with a plain
+    'SCREENING' — that erased the flag before DB persist. The old
+    unconditional `result.result_class = "SCREENING"` line is the
+    regression under test here."""
+    from backend_nautilus.generator.nautilus_batch_worker import _run
+
+    db_path = str(tmp_path / "gen_unreliable.db")
+    strategies = [
+        {"name": "strat_unreliable", "yaml": _valid_stub_yaml("strat_unreliable")},
+        {"name": "strat_invalid", "yaml": _valid_stub_yaml("strat_invalid")},
+        {"name": "strat_clean", "yaml": _valid_stub_yaml("strat_clean")},
+    ]
+    _setup_test_db(db_path, "run_unreliable", strategies)
+
+    unreliable_metrics = dict(_mock_metrics())
+    unreliable_metrics["result_class"] = "UNRELIABLE"
+    unreliable_metrics["eval_clean"] = False
+    unreliable_metrics["eval_errors"] = 3
+    unreliable_metrics["dropped_values"] = 0
+
+    invalid_metrics = dict(_mock_metrics())
+    invalid_metrics["result_class"] = "INVALID"
+    invalid_metrics["invalid_error"] = "fixture: inactive module"
+
+    mock_batch_result = {
+        "strat_unreliable": ([], unreliable_metrics, _MockStrategy()),
+        "strat_invalid": ([], invalid_metrics, _MockStrategy()),
+        "strat_clean": ([], _mock_metrics(), _MockStrategy()),
+    }
+
+    with patch(
+        "backend_nautilus.backtest.nautilus_cache_evaluator"
+        ".batch_evaluate_from_nautilus_cache",
+        return_value=mock_batch_result,
+    ):
+        _run("run_unreliable", db_path, str(tmp_path / "cache"))
+
+    rows = {r["strategy_name"]: r for r in _read_strategies(db_path, "run_unreliable")}
+    assert len(rows) == 3
+
+    assert rows["strat_unreliable"]["result_class"] == "UNRELIABLE"
+    assert rows["strat_invalid"]["result_class"] == "INVALID"
+    assert rows["strat_clean"]["result_class"] == "SCREENING"
+
+    # _apply_eval_integrity must still demote the UNRELIABLE strategy's
+    # filters/score, regardless of the preserved label.
+    assert rows["strat_unreliable"]["passes_filters"] == 0
+    assert rows["strat_unreliable"]["fitness_score"] == 0.0
+
+
 def test_worker_derives_short_direction_from_yaml(tmp_path):
     """Producer-side: a SHORT strategy YAML must land as direction='SHORT' in the DB.
 
@@ -486,6 +538,52 @@ def test_eval_integrity_noop_when_eval_clean_absent():
     _apply_eval_integrity(r, {"total_pnl": 5.0})
     assert r.passes_filters is True
     assert r.fitness_score == 0.7
+
+
+def test_eval_integrity_demotes_invalid_result_class_even_when_eval_clean():
+    """JD-B-002: INVALID (mid-run contract/config abort AFTER trades were
+    booked) can have eval_errors==0 → eval_clean==True, yet still carry
+    partial/dead metrics. Demotion must trigger on result_class alone."""
+    r = _fake_result(fitness_score=0.95, passes_filters=True)
+    r.result_class = "INVALID"
+    _apply_eval_integrity(r, {"eval_clean": True, "eval_errors": 0, "dropped_values": 0})
+    assert r.passes_filters is False
+    assert r.fitness_score == 0.0
+    assert "result_class_invalid" in r.filter_failures
+
+
+def test_eval_integrity_demotes_unreliable_result_class_even_when_eval_clean():
+    """Symmetric case for UNRELIABLE with eval_clean=True (defensive — normally
+    UNRELIABLE correlates with eval_clean=False, but demotion must not rely on
+    that correlation holding)."""
+    r = _fake_result(fitness_score=0.7, passes_filters=True)
+    r.result_class = "UNRELIABLE"
+    _apply_eval_integrity(r, {"eval_clean": True, "eval_errors": 0, "dropped_values": 0})
+    assert r.passes_filters is False
+    assert r.fitness_score == 0.0
+    assert "result_class_unreliable" in r.filter_failures
+
+
+def test_eval_integrity_noop_when_screening_and_eval_clean():
+    """SCREENING is never demoted by this function."""
+    r = _fake_result(fitness_score=0.6, passes_filters=True)
+    r.result_class = "SCREENING"
+    _apply_eval_integrity(r, {"eval_clean": True, "eval_errors": 0, "dropped_values": 0})
+    assert r.passes_filters is True
+    assert r.fitness_score == 0.6
+    assert r.filter_failures == []
+
+
+def test_eval_integrity_combines_both_reasons_when_both_apply():
+    """result_class=UNRELIABLE AND eval_clean=False both apply → both reasons
+    recorded (neither one silently wins over the other)."""
+    r = _fake_result(fitness_score=0.9, passes_filters=True)
+    r.result_class = "UNRELIABLE"
+    _apply_eval_integrity(r, {"eval_clean": False, "eval_errors": 2, "dropped_values": 1})
+    assert r.passes_filters is False
+    assert r.fitness_score == 0.0
+    assert "result_class_unreliable" in r.filter_failures
+    assert any("eval_not_clean" in f for f in r.filter_failures)
 
 
 # ─── fitness filter propagation (JD R5: route → config_json → worker) ──────────

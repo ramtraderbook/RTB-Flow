@@ -753,6 +753,18 @@ class SignalParityError(RuntimeError):
     """
 
 
+class ParityUnreliableError(RuntimeError):
+    """Raised (fail-closed default, JD-A-R5 FIX M3) when the cache-eval side
+    of ``compare_entry_times`` reports an UNCLEAN evaluation — i.e. its
+    metrics have ``eval_clean=False`` (``eval_errors>0`` or
+    ``dropped_values>0``). ``_evaluate()`` raising on some snapshots, or a
+    registry write being dropped, means the cache-eval trade history is
+    partial/untrustworthy — certifying parity over it (even a perfect
+    ``.matches``) would be a false-green result. Pass
+    ``allow_unreliable_eval=True`` to downgrade this to a best-effort
+    result with ``.parity_unreliable=True`` set instead of raising."""
+
+
 class WarmupMismatchError(RuntimeError):
     """Raised (fail-closed default) when the cache was built with
     ``warmup_days > 0`` but the fresh lane run by ``compare_entry_times`` does
@@ -773,6 +785,19 @@ class EntryTimesParityResult:
     strategy_name: str
     cache_entry_times_ms: list[float] = field(default_factory=list)
     fresh_entry_times_ms: list[float] = field(default_factory=list)
+    cache_entry_records: list[tuple[float, str, float]] = field(default_factory=list)
+    """(entry_time_ms, direction, entry_price) tuples for the cache-eval lane,
+    sorted by entry_time (JD-A-R5 FIX M2). ``.matches`` compares THESE, not
+    just the flat ``cache_entry_times_ms``/``fresh_entry_times_ms`` lists —
+    kept for backward compatibility with existing callers that only read
+    the flat timestamp lists."""
+    fresh_entry_records: list[tuple[float, str, float]] = field(default_factory=list)
+    """Same as ``cache_entry_records`` for the fresh replay lane."""
+    parity_unreliable: bool = False
+    """True when the cache-eval side reported an unclean evaluation
+    (``eval_clean=False``) and the caller explicitly opted in via
+    ``allow_unreliable_eval=True`` (JD-A-R5 FIX M3) to get a best-effort
+    result anyway instead of a raised ``ParityUnreliableError``."""
     warmup_mismatch: bool = False
     """True when the cache was built with warmup_days > 0 while the fresh
     lane cold-started with no warmup replay (Round-2 JD FIX 4). When True and
@@ -793,7 +818,113 @@ class EntryTimesParityResult:
 
     @property
     def matches(self) -> bool:
+        """JD-A-R5 FIX M2: compares full ``(entry_time, direction,
+        entry_price)`` tuples, not just entry timestamps — blind to a
+        direction (LONG<->SHORT) or entry_price swap at the SAME ts
+        otherwise. Falls back to timestamp-only comparison ONLY when neither
+        lane populated ``*_entry_records`` (legacy callers that construct
+        this result directly without records)."""
+        if self.cache_entry_records or self.fresh_entry_records:
+            return self.cache_entry_records == self.fresh_entry_records
         return self.cache_entry_times_ms == self.fresh_entry_times_ms
+
+    @property
+    def direction_mismatches(self) -> list[tuple[float, str, str]]:
+        """(entry_time, cache_direction, fresh_direction) for every entry_time
+        present in BOTH records lists whose direction differs.
+
+        JD-A-008: grouped by entry_time into LISTS (not a dict keyed by
+        entry_time) and paired positionally within each timestamp group, so
+        two+ trades sharing the exact same entry_time no longer collapse to
+        "last one wins" — every mismatch is reported, not just the last
+        duplicate-timestamp trade's.
+        """
+        return [
+            (t, cache_d, fresh_d)
+            for t, cache_d, fresh_d in self._paired_by_time(
+                lambda d, _p: d, lambda d, _p: d
+            )
+            if fresh_d is not None and fresh_d != cache_d
+        ]
+
+    @property
+    def price_mismatches(self) -> list[tuple[float, float, float]]:
+        """(entry_time, cache_entry_price, fresh_entry_price) for every
+        entry_time present in BOTH records lists whose entry_price differs.
+
+        JD-A-008: see ``direction_mismatches`` — same list-grouped, positional
+        pairing so duplicate entry_times don't collapse mismatches."""
+        return [
+            (t, cache_p, fresh_p)
+            for t, cache_p, fresh_p in self._paired_by_time(
+                lambda _d, p: p, lambda _d, p: p
+            )
+            if fresh_p is not None and fresh_p != cache_p
+        ]
+
+    def _paired_by_time(self, cache_field, fresh_field):
+        """Pair cache/fresh records sharing the same entry_time, in order of
+        occurrence within each timestamp group (JD-A-008 helper — grouping by
+        list, not dict, preserves ALL same-timestamp trades instead of only
+        the last one).
+
+        Uses plain ``zip`` (positional, truncates to the shorter of the two
+        same-ts lists): this pairing exists ONLY to compare genuine
+        same-position value swaps (direction/price) where BOTH sides have a
+        real record — a same-ts COUNT surplus on either side (cache has more
+        trades than fresh, or vice versa, at the same ts) is NOT this
+        function's concern and must never leak a synthetic ``None``-filled
+        record into ``direction_mismatches``/``price_mismatches`` (that would
+        mislabel a count surplus as a direction/price swap, and violate the
+        declared tuple types besides). ``count_mismatches`` below detects and
+        reports that surplus independently, by comparing group sizes
+        directly — it does NOT depend on anything ``_paired_by_time`` does or
+        does not pair here (``.matches`` full-list equality above is
+        unaffected either way — it was already fail-closed for this case)."""
+        from collections import defaultdict
+
+        fresh_groups: dict[float, list[tuple[str, float]]] = defaultdict(list)
+        for t, d, p in self.fresh_entry_records:
+            fresh_groups[t].append((d, p))
+
+        cache_groups: dict[float, list[tuple[str, float]]] = defaultdict(list)
+        for t, d, p in self.cache_entry_records:
+            cache_groups[t].append((d, p))
+
+        out: list[tuple[float, Any, Any]] = []
+        for t, cache_items in cache_groups.items():
+            fresh_items = fresh_groups.get(t)
+            if not fresh_items:
+                continue
+            for cache_item, fresh_item in zip(cache_items, fresh_items):
+                cache_val = cache_field(*cache_item)
+                fresh_val = fresh_field(*fresh_item)
+                out.append((t, cache_val, fresh_val))
+        return out
+
+    @property
+    def count_mismatches(self) -> list[tuple[float, int, int]]:
+        """(entry_time, cache_count, fresh_count) for every timestamp present
+        in BOTH cache and fresh records whose trade COUNT at that timestamp
+        differs (JD-A-005/JD-B-001/JD-B-003 — surfaces the diagnostic ``zip``
+        in ``_paired_by_time`` silently drops when a same-ts bucket has an
+        unequal cache/fresh count. Computed independently from group sizes,
+        not from ``_paired_by_time``'s pairing.)"""
+        from collections import defaultdict
+
+        fresh_groups: dict[float, int] = defaultdict(int)
+        for t, _d, _p in self.fresh_entry_records:
+            fresh_groups[t] += 1
+
+        cache_groups: dict[float, int] = defaultdict(int)
+        for t, _d, _p in self.cache_entry_records:
+            cache_groups[t] += 1
+
+        return [
+            (t, cache_groups[t], fresh_groups[t])
+            for t in cache_groups
+            if t in fresh_groups and cache_groups[t] != fresh_groups[t]
+        ]
 
     @property
     def only_in_cache(self) -> list[float]:
@@ -815,6 +946,54 @@ def _entry_times_from_strategy(strategy: Any) -> list[float]:
     if sim is None:
         return []
     return sorted(float(t.entry_time) for t in getattr(sim, "trade_history", []))
+
+
+def _entry_records_from_strategy(
+    strategy: Any,
+) -> list[tuple[float, str, float]]:
+    """JD-A-R5 FIX M2: extract ``(entry_time_ms, direction, entry_price)``
+    tuples from a YAMLSignalStrategy instance's booked trade history, sorted
+    by entry_time.
+
+    ``_entry_times_from_strategy`` (above) returns ONLY the flat timestamp
+    list — comparing just that is blind to a direction (LONG<->SHORT) or
+    entry_price swap at the SAME entry timestamp (a false-green certification
+    vector for ``compare_entry_times``' real signal-parity guard). This
+    sibling function is used by ``compare_entry_times`` to populate
+    ``EntryTimesParityResult.cache_entry_records`` /
+    ``.fresh_entry_records``, which ``.matches`` now compares.
+    """
+    sim = getattr(strategy, "_sim", None)
+    if sim is None:
+        return []
+    # getattr(..., None) rather than direct attribute access: some existing
+    # test doubles (e.g. pre-M2 fixtures in test_cache_r2/r3 suites) only set
+    # `entry_time` on their fake trade objects. Falling back to None for a
+    # missing direction/entry_price keeps those doubles working (they never
+    # exercise the new direction/price mismatch detection) while real
+    # SimulatedTrade instances (which always set both) get full protection.
+    records = [
+        (
+            float(t.entry_time),
+            str(getattr(t, "direction", None)),
+            _optional_float(getattr(t, "entry_price", None)),
+        )
+        for t in getattr(sim, "trade_history", [])
+    ]
+    # JD-A-007/JD-B-003: a plain `sorted()` over these 3-tuples raises
+    # TypeError if two records share (entry_time, direction) but one has a
+    # None entry_price and the other a float (Python cannot compare
+    # None < float) — real SimulatedTrade instances always set both, but
+    # some existing test doubles only set entry_time (see the comment
+    # above), so this is reachable with mixed fixtures. Sort with an
+    # explicit None-safe key ((x is None, x): False < True, so real floats
+    # sort BEFORE None — None sorts LAST) so it can never crash regardless of
+    # fixture shape.
+    return sorted(records, key=lambda r: (r[0], r[1], (r[2] is None, r[2])))
+
+
+def _optional_float(value: Any) -> float | None:
+    return None if value is None else float(value)
 
 
 def _run_fresh_replay_via_harness(
@@ -1411,6 +1590,7 @@ def compare_entry_times(
     taker_fee: float = 0.00055,
     fresh_lane: str = "engine",
     allow_warmup_mismatch: bool = False,
+    allow_unreliable_eval: bool = False,
 ) -> EntryTimesParityResult:
     """Signal-level parity guard (G2): drive ONE strategy through BOTH the
     cache-eval path (``evaluate_from_nautilus_cache``) AND a fresh replay,
@@ -1497,6 +1677,47 @@ def compare_entry_times(
         verbose=False,
     )
     cache_entry_times = _entry_times_from_strategy(cached_strategy)
+    cache_entry_records = _entry_records_from_strategy(cached_strategy)
+
+    # JD-A-R5 FIX M3(a): fail closed by default when the cache-eval side
+    # reports an unclean evaluation. `eval_clean` may be absent on very old
+    # metrics dicts (pre-observability fix) — treat that the same as `False`
+    # is NOT correct (would break legacy callers with metrics lacking the
+    # key at all); only gate on an EXPLICIT False/non-zero-error signal.
+    _cache_eval_clean = cached_metrics.get("eval_clean")
+    _cache_eval_errors = cached_metrics.get("eval_errors", 0) or 0
+    _cache_dropped_values = cached_metrics.get("dropped_values", 0) or 0
+    _eval_unclean = (
+        _cache_eval_clean is False
+        or _cache_eval_errors > 0
+        or _cache_dropped_values > 0
+    )
+    parity_unreliable = False
+    if _eval_unclean:
+        if not allow_unreliable_eval:
+            raise ParityUnreliableError(
+                f"compare_entry_times({strategy_name}): cache-eval reports an "
+                f"UNCLEAN evaluation (eval_clean={_cache_eval_clean!r}, "
+                f"eval_errors={_cache_eval_errors}, dropped_values="
+                f"{_cache_dropped_values}) — the cache-eval trade history is "
+                f"partial/untrustworthy, so certifying parity over it (even a "
+                f"perfect .matches) would be a false-green result. Fail-closed "
+                f"by default (JD-A-R5 FIX M3) — pass allow_unreliable_eval=True "
+                f"to get a best-effort result anyway."
+            )
+        _log.warning(
+            "compare_entry_times(%s): cache-eval reports an UNCLEAN evaluation "
+            "(eval_clean=%r, eval_errors=%d, dropped_values=%d) — proceeding "
+            "anyway because allow_unreliable_eval=True was passed. The result "
+            "carries .parity_unreliable=True; do NOT trust .matches for "
+            "ranking/promotion decisions without independently verifying the "
+            "eval errors are benign.",
+            strategy_name,
+            _cache_eval_clean,
+            _cache_eval_errors,
+            _cache_dropped_values,
+        )
+        parity_unreliable = True
 
     # FIX 4 (Round-2 JD, was JD-A-004 warn-only): the fresh lane below ALWAYS
     # cold-starts at date_from with NO warmup-tick replay (true for both
@@ -1647,6 +1868,7 @@ def compare_entry_times(
             warmup_start_date=warmup_start_date,
         )
     fresh_entry_times = _entry_times_from_strategy(fresh_strategy)
+    fresh_entry_records = _entry_records_from_strategy(fresh_strategy)
 
     if warmup_start_date is not None:
         # The warmup-matched replay may have booked trades DURING the
@@ -1660,11 +1882,15 @@ def compare_entry_times(
             tzinfo=timezone.utc
         ).timestamp() * 1000
         fresh_entry_times = [t for t in fresh_entry_times if t >= _date_from_ms]
+        fresh_entry_records = [r for r in fresh_entry_records if r[0] >= _date_from_ms]
 
     return EntryTimesParityResult(
         strategy_name=strategy_name,
         cache_entry_times_ms=cache_entry_times,
         fresh_entry_times_ms=fresh_entry_times,
+        cache_entry_records=cache_entry_records,
+        fresh_entry_records=fresh_entry_records,
+        parity_unreliable=parity_unreliable,
         warmup_mismatch=warmup_mismatch,
     )
 
