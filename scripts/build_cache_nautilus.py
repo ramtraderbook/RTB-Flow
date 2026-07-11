@@ -309,6 +309,16 @@ def _build_chunk(
         trader_id=TraderId("RTB-CACHE-001"),
         logging=LoggingConfig(log_level="ERROR"),
     ))
+    # R1-008: pin the Nautilus LogGuard for the process lifetime, mirroring the
+    # facade (nautilus_cache.py::build_nautilus_cache). Without this, disposing
+    # this engine can leave is_logging_initialized() False for the rest of the
+    # process, reopening a Rust-side logging panic for any LATER BacktestEngine
+    # built in the same process (e.g. a subsequent chunk in the sequential
+    # (--workers 1) path, or cache_verify's spot-check engine). No fidelity
+    # impact — crash-hygiene only. _pin_log_guard is idempotent (first call in
+    # the process wins), so calling it here AND in the facade is safe.
+    from backend_nautilus.backtest.cache_verify import _pin_log_guard
+    _pin_log_guard(engine)
     engine.add_venue(
         venue=Venue("BINANCE"), oms_type=OmsType.NETTING, account_type=AccountType.MARGIN,
         base_currency=USDT, starting_balances=[Money(500.0, USDT)],
