@@ -174,10 +174,22 @@ def _run_parity_canary(
             symbol=symbol,
         )
         if not result.matches:
-            mismatches.append(
+            # JD-A-004: only_in_cache/only_in_fresh are TIMESTAMP diffs — a
+            # same-ts direction (LONG<->SHORT) or entry_price swap (exactly
+            # the class M2's .matches was widened to catch) leaves BOTH of
+            # those empty, so surfacing only them makes the exact failure
+            # class this gate exists for undiagnosable. Also print
+            # direction_mismatches/price_mismatches so a same-ts swap is
+            # visible in the failure message.
+            detail = (
                 f"{strategy_name}: only_in_cache={result.only_in_cache} "
                 f"only_in_fresh={result.only_in_fresh}"
             )
+            if result.direction_mismatches:
+                detail += f" direction_mismatches={result.direction_mismatches}"
+            if result.price_mismatches:
+                detail += f" price_mismatches={result.price_mismatches}"
+            mismatches.append(detail)
 
     if mismatches:
         raise SignalParityError(

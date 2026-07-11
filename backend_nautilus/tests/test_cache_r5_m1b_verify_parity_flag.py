@@ -17,11 +17,19 @@ from scripts.build_cache_nautilus import _run_parity_canary
 
 
 class _FakeMatchResult:
-    def __init__(self, matches: bool, strategy_name: str = "fake"):
+    def __init__(
+        self,
+        matches: bool,
+        strategy_name: str = "fake",
+        direction_mismatches: list | None = None,
+        price_mismatches: list | None = None,
+    ):
         self.matches = matches
         self.strategy_name = strategy_name
         self.only_in_cache = [] if matches else [1.0]
         self.only_in_fresh = []
+        self.direction_mismatches = direction_mismatches or []
+        self.price_mismatches = price_mismatches or []
 
 
 class TestRunParityCanary:
@@ -60,6 +68,38 @@ class TestRunParityCanary:
             strategies_dir="/unused",
             symbol="btcusdt",
         )
+
+    def test_same_ts_direction_swap_is_diagnosable_in_failure_message(self, monkeypatch):
+        """JD-A-004: a same-ts direction/price swap leaves only_in_cache AND
+        only_in_fresh EMPTY (both timestamp lists match) — this is exactly
+        the class M2's .matches was widened to catch. The failure message
+        must still surface direction_mismatches/price_mismatches so the
+        swap is diagnosable, not an empty-looking failure."""
+        from backend_nautilus.backtest import cache_verify as cv
+
+        def _fake_compare(strategy_name, **kwargs):
+            return _FakeMatchResult(
+                matches=False,
+                strategy_name=strategy_name,
+                direction_mismatches=[(1000.0, "LONG", "SHORT")],
+                price_mismatches=[(1000.0, 80000.0, 80050.0)],
+            )
+
+        monkeypatch.setattr(cv, "compare_entry_times", _fake_compare)
+
+        with pytest.raises(cv.SignalParityError) as exc_info:
+            _run_parity_canary(
+                canary_strategies=["swapped_strategy"],
+                date="2026-03-10",
+                cache_dir="/unused",
+                data_dir="/unused",
+                strategies_dir="/unused",
+                symbol="btcusdt",
+            )
+
+        message = str(exc_info.value)
+        assert "direction_mismatches=[(1000.0, 'LONG', 'SHORT')]" in message
+        assert "price_mismatches=[(1000.0, 80000.0, 80050.0)]" in message
 
     def test_one_mismatch_among_several_still_raises(self, monkeypatch):
         from backend_nautilus.backtest import cache_verify as cv
