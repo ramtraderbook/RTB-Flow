@@ -25,10 +25,21 @@ class _FakeCacheContext:
 
 
 def test_on_stop_exception_is_logged_not_silently_swallowed(caplog):
+    # JD-B-001 fix: momentum_long has `module: "depth"` exit_conditions, and
+    # the L2 guard now runs UNSCOPED (no depth skip) in the cache lane —
+    # matching the fresh replay's on_start check — so momentum_long is
+    # correctly flagged invalid_strategy=True at context-build time here
+    # (depth is inactive in this bridge), which short-circuits before
+    # on_stop() is ever reached. Use a strategy with NO depth exit_condition
+    # so this test can still exercise the finalize-on-stop LOGGING path.
     ctx = _build_strategy_context(
-        strategy_name="momentum_long",
+        strategy_name="cvd_divergence_reversal_long",
         date_from="2026-03-10",
         date_to="2026-03-10",
+    )
+    assert not ctx.invalid_strategy, (
+        "fixture strategy must build valid (no depth exit_condition) to "
+        "reach the on_stop() finalize path this test targets"
     )
 
     def _boom():
@@ -56,7 +67,7 @@ def test_on_stop_exception_is_logged_not_silently_swallowed(caplog):
     # JD-A-007: the log line must identify WHICH strategy raised — the old
     # `getattr(ctx.strategy, "_strategy_name", "<unknown>")` always printed
     # the literal "<unknown>" (that attribute is never assigned). The YAML
-    # strategy loaded here is named "Momentum_OrderFlow_Long" internally
+    # strategy loaded here is named "cvd_divergence_reversal_long" internally
     # (its own `name:` field) — assert the real identifier appears, and that
     # the useless "<unknown>" placeholder does not.
     on_stop_records = [r for r in caplog.records if "on_stop() raised" in r.message]
@@ -64,4 +75,4 @@ def test_on_stop_exception_is_logged_not_silently_swallowed(caplog):
     assert all("<unknown>" not in r.message for r in on_stop_records), (
         "on_stop() log must not fall back to the useless '<unknown>' placeholder"
     )
-    assert any("Momentum_OrderFlow_Long" in r.message for r in on_stop_records)
+    assert any("cvd_divergence_reversal_long" in r.message for r in on_stop_records)
