@@ -158,10 +158,21 @@ def main() -> None:
     out_dir = Path(PROJECT_ROOT) / "results" / f"batch_{timestamp}"
     out_dir.mkdir(parents=True, exist_ok=True)
 
+    # M3/L2 introduced result_class="UNRELIABLE" (unclean eval — dropped
+    # registry writes or _evaluate() errors) and INVALID (contract/config
+    # error, e.g. an inactive-module exit_condition). Neither is a batch
+    # bug — both are legitimate, expected classifications a ranking
+    # consumer must be able to see and exclude. Only an UNKNOWN class would
+    # indicate an evaluator bug.
+    _KNOWN_RESULT_CLASSES = {"SCREENING", "UNRELIABLE", "INVALID"}
+    flagged_rows: list[dict] = []
+
     summary_rows: list[dict] = []
     for name, (trades, metrics, _strategy) in batch_result.items():
-        assert metrics.get("result_class") == "SCREENING", (
-            f"BUG: {name} emitted {metrics.get('result_class')} — must be SCREENING"
+        result_class = metrics.get("result_class")
+        assert result_class in _KNOWN_RESULT_CLASSES, (
+            f"BUG: {name} emitted unknown result_class={result_class!r} — "
+            f"expected one of {sorted(_KNOWN_RESULT_CLASSES)}"
         )
         assert metrics.get("cache_source") == "nautilus_native", (
             f"BUG: {name} cache_source={metrics.get('cache_source')!r}"
@@ -172,17 +183,27 @@ def main() -> None:
             json.dump(metrics, fh, indent=2, default=str)
 
         summary_rows.append(_summary_row(name, metrics))
+        if result_class in ("UNRELIABLE", "INVALID"):
+            flagged_rows.append({"strategy": name, "result_class": result_class})
 
         if args.verbose:
             print(
                 f"  {name}: {len(trades)} trades  "
                 f"PnL=${metrics.get('total_pnl', 0):+,.2f}  "
-                f"[{metrics.get('result_class')}]"
+                f"[{result_class}]"
             )
 
     # Summary table
     print("\nBatch summary:")
     _print_summary(summary_rows)
+
+    if flagged_rows:
+        print(
+            f"\n  WARNING: {len(flagged_rows)} strategy/ies flagged non-SCREENING "
+            "(excluded from any promotion decision):"
+        )
+        for row in flagged_rows:
+            print(f"    - {row['strategy']}: {row['result_class']}")
 
     # Combined summary JSON
     summary_path = out_dir / "batch_summary.json"
@@ -194,11 +215,14 @@ def main() -> None:
                 "date_to": args.date_to,
                 "strategies": len(args.strategy_list),
                 "result_class": "SCREENING",
+                "flagged_strategies": flagged_rows,
                 "cache_source": "nautilus_native",
                 "note": (
                     "All results are SCREENING-only. "
                     "Candidates passing threshold require fresh Nautilus replay "
-                    "(run_backtest_nautilus.py) before being treated as validated."
+                    "(run_backtest_nautilus.py) before being treated as validated. "
+                    "See 'flagged_strategies' for any UNRELIABLE/INVALID results — "
+                    "these must never be promoted regardless of PnL/WR."
                 ),
                 "rows": summary_rows,
             },

@@ -541,8 +541,22 @@ def _run(run_id: str, db_path: str, cache_dir: str) -> None:
                 backtest_mode="precise",
                 period_days=period_days,
             )
-            # Inviolable: every Nautilus result is SCREENING
-            result.result_class = "SCREENING"
+            # Inviolable: every Nautilus result is at most SCREENING (never
+            # VALIDATED/promoted from Cribado PnL/WR). But do NOT clobber a
+            # more severe classification the evaluator already assigned —
+            # M3's UNRELIABLE (unclean eval: dropped registry writes or
+            # _evaluate() errors) and L2's INVALID (contract/config error,
+            # e.g. an inactive-module exit_condition) must survive into the
+            # DB so a ranking consumer can exclude them; overwriting either
+            # with a plain "SCREENING" here erased that signal before
+            # persist (JD-A-005). _apply_eval_integrity below still demotes
+            # UNRELIABLE results' filters/score regardless of this label.
+            cache_result_class = metrics.get("result_class")
+            result.result_class = (
+                cache_result_class
+                if cache_result_class in ("UNRELIABLE", "INVALID")
+                else "SCREENING"
+            )
             result.yaml_content = yaml_map.get(strat_name, "")
 
             # Enforce eval integrity (eval_clean=False → fail filters + zero score).
