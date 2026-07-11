@@ -221,24 +221,47 @@ def _build_fitness_filters(config: dict):
 
 
 def _apply_eval_integrity(result, metrics: dict) -> None:
-    """Demote a result whose cache eval was not clean (in place).
+    """Demote a result whose cache eval was not clean, OR whose result_class
+    is UNRELIABLE/INVALID, in place.
 
     When _feed_snapshot recorded evaluation errors or dropped registry writes
     (eval_clean=False), the metrics are PARTIAL. Such a result must not pass
     filters NOR be ranked: results are ordered ORDER BY fitness_score DESC in
     storage, so leaving the score intact would surface a crashed eval at the top.
     The failure reason is appended to filter_failures (→ fitness_json, auditable).
-    No-op when eval_clean is True or absent (legacy/clean evals unaffected).
+
+    JD-B-002: eval_clean=False alone is NOT a sufficient demotion trigger — an
+    INVALID result_class (contract/config abort AFTER trades were booked, e.g.
+    an inactive-module exit_condition) can have eval_errors == 0 and thus
+    eval_clean == True, while still carrying partial/dead metrics. Demotion
+    must therefore ALSO trigger on result.result_class (or
+    metrics["result_class"]) being "INVALID" or "UNRELIABLE", independently of
+    eval_clean — both reasons can apply and are appended separately. SCREENING
+    is never demoted by this function.
     """
-    if metrics.get("eval_clean") is not False:
+    result_class = getattr(result, "result_class", None) or metrics.get("result_class")
+    reasons: list[str] = []
+
+    if metrics.get("eval_clean") is False:
+        ev = int(metrics.get("eval_errors") or 0)
+        dv = int(metrics.get("dropped_values") or 0)
+        reasons.append(f"eval_not_clean(eval_errors={ev},dropped_values={dv})")
+
+    if result_class == "INVALID":
+        reasons.append("result_class_invalid")
+    elif result_class == "UNRELIABLE":
+        reasons.append("result_class_unreliable")
+
+    if not reasons:
         return
-    ev = int(metrics.get("eval_errors") or 0)
-    dv = int(metrics.get("dropped_values") or 0)
+
     result.passes_filters = False
     result.fitness_score = 0.0
-    reason = f"eval_not_clean(eval_errors={ev},dropped_values={dv})"
-    if reason not in (result.filter_failures or []):
-        result.filter_failures = list(result.filter_failures or []) + [reason]
+    existing = list(result.filter_failures or [])
+    for reason in reasons:
+        if reason not in existing:
+            existing.append(reason)
+    result.filter_failures = existing
 
 
 def _count_period_days(date_from: str, date_to: str) -> int:
