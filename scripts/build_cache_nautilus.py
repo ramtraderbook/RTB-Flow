@@ -66,6 +66,17 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--chunk-days", type=int, default=30, help="Days per continuous chunk. Default: 30")
     p.add_argument("--warmup-days", type=int, default=14, help="Warmup days before each chunk. Default: 14")
     p.add_argument(
+        "--warmup-before-from",
+        type=int,
+        default=0,
+        help=(
+            "Inject N warmup days BEFORE --from into chunk 0. Used by the range "
+            "driver so a continuation sub-range's first chunk seeds WARM, "
+            "matching a direct contiguous CLI build. Default 0 = cold chunk 0 "
+            "(true range edge)."
+        ),
+    )
+    p.add_argument(
         "--imbalance-warmup-days",
         type=int,
         default=0,
@@ -337,10 +348,14 @@ def _build_chunk(
 
     # F1 fix: the TRUE per-chunk injected warmup count (leading days in
     # chunk_days that are NOT part of the requested save_dates range) — NOT
-    # the raw configured args.warmup_days parameter. Chunk 0 is always cold
-    # (save_dates == all chunk_days), so this is contractually 0 for it.
-    # Derived locally from data already present — no signature change across
-    # the multiprocessing.Pool pickling boundary.
+    # the raw configured args.warmup_days parameter. This is data-driven
+    # (never index-based): chunk 0 is cold (count 0) for a direct/facade build
+    # and for the range driver's FIRST sub-range, but a CONTINUATION sub-range
+    # (R1-001, --warmup-before-from > 0) legitimately gives chunk 0 a warmup
+    # prefix, so save_dates excludes those leading days and the count is
+    # warmup_before_first, not 0. Do NOT reintroduce an `i == 0 → assume cold`
+    # shortcut. Derived locally from data already present — no signature change
+    # across the multiprocessing.Pool pickling boundary.
     chunk_warmup_count = len(chunk_days) - len(save_dates)
 
     plan = full_actor_plan()
@@ -434,18 +449,20 @@ def _build_chunk(
         trader_id=TraderId("RTB-CACHE-001"),
         logging=LoggingConfig(log_level="ERROR"),
     ))
-    # JD-A-R5 FIX M1a: pin this engine's LogGuard for the process lifetime,
-    # mirroring nautilus_cache.py::build_nautilus_cache's FIX 1b (R4). This CLI
-    # builds ONE BacktestEngine PER CHUNK, and multi-chunk single-process builds
-    # (sequential workers==1, or a multiprocessing.Pool worker process reused
-    # across more than one chunk when n_chunks>workers) construct a SECOND
-    # engine in the same process. Today this is masked only because this
-    # function's cleanup (finalize_engine, below) never calls engine.dispose()
-    # — an accidental leak, not a contract callers can rely on. Pinning here
-    # makes the FIRST engine built in this process the one that pins
-    # process-wide, independent of that engine's own dispose/GC timing.
-    # Shared helper is idempotent — see backend_nautilus.backtest.cache_verify._pin_log_guard
-    # and backend_nautilus/tests/test_cache_r5_m1a_cli_build_chunk_log_guard_pin.py.
+    # JD-A-R5 FIX M1a / R1-008: pin this engine's LogGuard for the process
+    # lifetime, mirroring nautilus_cache.py::build_nautilus_cache's FIX 1b (R4).
+    # This CLI builds ONE BacktestEngine PER CHUNK, and multi-chunk single-process
+    # builds (sequential workers==1, or a multiprocessing.Pool worker process
+    # reused across more than one chunk when n_chunks>workers) construct a SECOND
+    # engine in the same process. Without the pin, disposing this engine can leave
+    # is_logging_initialized() False for the rest of the process, reopening a
+    # Rust-side logging panic for any LATER BacktestEngine (subsequent chunk, or
+    # cache_verify's spot-check engine). No fidelity impact — crash-hygiene only.
+    # Pinning here makes the FIRST engine built in this process the one that pins
+    # process-wide, independent of that engine's own dispose/GC timing. The shared
+    # helper (imported above at function top) is idempotent — first call wins — so
+    # calling it here AND in the facade is safe. See
+    # backend_nautilus/tests/test_cache_r5_m1a_cli_build_chunk_log_guard_pin.py.
     _pin_log_guard(engine)
     engine.add_venue(
         venue=Venue("BINANCE"), oms_type=OmsType.NETTING, account_type=AccountType.MARGIN,
@@ -794,9 +811,17 @@ def main() -> None:
     if args.strategy:
         print(f"  Strategy hint: {args.strategy} (metadata only; cache remains full canonical)")
 
-    chunks, chunk_warmup_counts = _chunk_days(days, args.chunk_days, args.warmup_days, return_warmup_counts=True)
+    chunks, chunk_warmup_counts = _chunk_days(
+        days,
+        args.chunk_days,
+        args.warmup_days,
+        return_warmup_counts=True,
+        warmup_before_first=args.warmup_before_from,
+    )
     workers = max(1, args.workers)
     print(f"  Chunks:  {len(chunks)} (chunk={args.chunk_days}d, warmup={args.warmup_days}d)")
+    if args.warmup_before_from > 0:
+        print(f"  Chunk-0 warmup: {args.warmup_before_from}d injected before --from (continuation range)")
     print(f"  Workers: {workers}")
 
     if args.dry_run:

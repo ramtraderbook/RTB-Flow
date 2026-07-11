@@ -45,6 +45,7 @@ from __future__ import annotations
 
 import itertools
 import logging
+import math
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -136,6 +137,30 @@ def _unique_trader_id(prefix: str) -> str:
     return f"{prefix}-{next(_trader_id_counter):06d}"
 
 
+def _floats_mismatch(fv: float, cv: float, tolerance: float) -> bool:
+    """Return True when *fv* and *cv* (already coerced to float) DIVERGE.
+
+    R1-005 fix: plain ``abs(fv - cv) > tolerance`` is silently blind to NaN —
+    any comparison against NaN evaluates to False in Python (``nan > x`` is
+    always False), so ``abs(nan - cv) > tolerance`` is False and a NaN baked
+    into the cache could NEVER fail this gate, regardless of what the fresh
+    replay produced. This makes the NaN/inf handling explicit instead of
+    relying on IEEE-754 comparison fallthrough:
+      - both NaN            -> match (equal, not a mismatch)
+      - exactly one NaN      -> mismatch
+      - both +-inf, same sign -> match
+      - one inf, other finite (or opposite-sign inf) -> mismatch
+      - otherwise            -> normal tolerance compare
+    """
+    fv_nan, cv_nan = math.isnan(fv), math.isnan(cv)
+    if fv_nan or cv_nan:
+        return fv_nan != cv_nan  # mismatch iff exactly one side is NaN
+    fv_inf, cv_inf = math.isinf(fv), math.isinf(cv)
+    if fv_inf or cv_inf:
+        return not (fv_inf and cv_inf and fv == cv)  # same-sign inf == inf is a match
+    return abs(fv - cv) > tolerance
+
+
 class SpotCheckError(RuntimeError):
     """Raised when a spot-check comparison detects divergence or a setup failure.
 
@@ -205,7 +230,7 @@ def _compare_snapshots_or_raise(
                 mismatches.append(f"{k}: fresh={fv!r} cached={cv!r}")
                 continue
             try:
-                if abs(float(fv) - float(cv)) > tolerance:
+                if _floats_mismatch(float(fv), float(cv), tolerance):
                     mismatches.append(f"{k}: fresh={fv!r} cached={cv!r}")
             except (TypeError, ValueError):
                 if fv != cv:
@@ -263,7 +288,7 @@ def _compare_snapshots_or_raise(
                 post_htf_mismatches.append(f"{k}: fresh={fv!r} cached={cv!r}")
                 continue
             try:
-                if abs(float(fv) - float(cv)) > tolerance:
+                if _floats_mismatch(float(fv), float(cv), tolerance):
                     post_htf_mismatches.append(f"{k}: fresh={fv!r} cached={cv!r}")
             except (TypeError, ValueError):
                 if fv != cv:

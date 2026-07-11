@@ -347,16 +347,24 @@ class PriceLevelTracker:
             lo = self._low[period]
             r = h - lo if h > 0 and lo != math.inf else 0.0
 
-            # Indicadores existentes
-            result[f"price_high_{period}"] = h
-            result[f"price_low_{period}"] = lo if lo != math.inf else 0.0
+            # Indicadores existentes.
+            # G-A-002: emit None (not an impossible sentinel price) while a
+            # period has not been seeded/observed yet — project contract is
+            # "None-on-warmup / None-on-absent-data" (see CLAUDE.md Fidelity).
+            # _high inits to 0.0 (never becomes -inf in this tracker) and
+            # _low inits to math.inf — guard both directions defensively.
+            # NOTE: this diverges intentionally from the legacy engine's
+            # backend/indicators/general/price_levels.py (separate, in-retiro
+            # code path) which still emits the old 0.0/inf sentinels.
+            result[f"price_high_{period}"] = h if (h > 0 and h != -math.inf) else None
+            result[f"price_low_{period}"] = lo if lo != math.inf else None
             result[f"price_range_{period}"] = round(r, 2)
 
             # Previous period levels (referencia para breakout)
             prev_h = self._prev_high[period]
             prev_l = self._prev_low[period]
-            result[f"price_prev_high_{period}"] = prev_h if prev_h > 0 else 0.0
-            result[f"price_prev_low_{period}"] = prev_l if prev_l > 0 else 0.0
+            result[f"price_prev_high_{period}"] = prev_h if (prev_h > 0 and prev_h != -math.inf) else None
+            result[f"price_prev_low_{period}"] = prev_l if (prev_l > 0 and prev_l != math.inf) else None
 
             # Price position pct (solo daily, weekly, monthly)
             if period in ("daily", "weekly", "monthly") and r > 0 and lo != math.inf:

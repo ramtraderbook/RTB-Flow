@@ -22,7 +22,10 @@ from pathlib import Path
 
 import pytest
 
-from backend_nautilus.backtest.cache import _compute_hash_for_backend_nautilus
+from backend_nautilus.backtest.cache import (
+    _compute_hash_for_backend_nautilus,
+    _config_cache_relevant_source,
+)
 
 CONFIG_PATH = (
     Path(__file__).resolve().parent.parent / "backtest" / "config.py"
@@ -261,6 +264,44 @@ def test_new_unclassified_field_fails_closed_and_still_changes_hash():
         "stale, silently serving wrong indicator data for Cribado screening. "
         f"h_new_field={h_new_field} h_new_field_changed={h_new_field_changed}"
     )
+
+
+def test_all_found_fields_blacklisted_falls_back_to_whole_file_hash(tmp_path):
+    """JD-B-001 — if EVERY annotated field found is execution-only (blacklisted),
+    `snippets` collapses to empty and the old code hashed b"" (an empty,
+    permanently-blind cache-relevant hash). A config change could then never
+    invalidate the cache. Must fall back to whole-file hashing instead,
+    exactly like the found_fields-empty branch.
+    """
+    fake_config = tmp_path / "config.py"
+    fake_config.write_text(
+        "class BacktestConfig:\n"
+        "    strategy_file: str = \"x\"\n"
+        "    strategy_name: str = \"y\"\n"
+        "    leverage: int = 5\n",
+        encoding="utf-8",
+    )
+    # All three fields (strategy_file, strategy_name, leverage) are in
+    # _CACHE_EXECUTION_ONLY_CONFIG_FIELDS — found_fields is non-empty but
+    # snippets is empty.
+    h1 = _config_cache_relevant_source(fake_config)
+    assert h1 == fake_config.read_bytes(), (
+        "Expected whole-file fallback (all found fields blacklisted), got a "
+        f"different/empty hash source: {h1!r}"
+    )
+
+    # Changing an execution-only field's value must now ALSO perturb this
+    # source hash (whole-file fallback is coarser than the snippet path —
+    # acceptable per the fail-closed design: extra invalidation, never stale).
+    fake_config.write_text(
+        "class BacktestConfig:\n"
+        "    strategy_file: str = \"x\"\n"
+        "    strategy_name: str = \"y\"\n"
+        "    leverage: int = 10\n",
+        encoding="utf-8",
+    )
+    h2 = _config_cache_relevant_source(fake_config)
+    assert h1 != h2, "Whole-file fallback must reflect the changed byte content"
 
 
 def test_indicator_dir_change_still_changes_hash_regression():

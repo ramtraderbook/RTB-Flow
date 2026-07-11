@@ -89,9 +89,11 @@ def chunk_with_warmup(
     warmup: int,
     *,
     return_warmup_counts: bool = False,
+    warmup_before_first: int = 0,
 ) -> list[list[tuple[str, int]]] | tuple[list[list[tuple[str, int]]], list[int]]:
     """Divide ``days`` en chunks, inyectando un prefijo de warmup en cada
-    chunk EXCEPTO el primero.
+    chunk EXCEPTO el primero (salvo que ``warmup_before_first`` diga lo
+    contrario — ver mas abajo).
 
     Byte-identico al comportamiento previo de
     ``scripts.build_cache_nautilus._chunk_days`` y al loop inline de
@@ -115,10 +117,35 @@ def chunk_with_warmup(
     explicito en lugar de inferirlo de la longitud del chunk
     (``len(chunk) > warmup``), que clasifica mal dias reales pedidos como
     warmup cuando el propio slice de un chunk es mas largo que ``warmup``.
+
+    ``warmup_before_first`` (R1-001, range-driver continuation fix): cuando
+    es > 0, el chunk 0 TAMBIEN recibe un prefijo de warmup de esa cantidad de
+    dias (calculado IDENTICO a la rama ``i > 0``: ``raw[0][1] -
+    warmup_before_first*_MS_PER_DAY``, iterando hacia adelante), y su entrada
+    en ``warmup_counts`` pasa a ser ``warmup_before_first`` (no 0). Default 0
+    preserva el comportamiento EXACTO de antes (chunk 0 siempre frio) — usado
+    por el facade y por el primer sub-rango del range driver (el verdadero
+    borde del rango total). El range driver lo usa para los sub-rangos de
+    CONTINUACION: su "chunk 0" es en realidad un borde INTERIOR del rango
+    total que un build CLI directo/contiguo alcanzaria CALIENTE (con el
+    prefijo de warmup de 14 dias). Sin esto, cada sub-rango de continuacion
+    congelaba en disco acumuladores sembrados en frio en cada borde mensual,
+    estampados como si frio fuera correcto — un bug de fidelidad indetectable
+    por el gate de verificacion (que replaya la misma ventana fria desde los
+    metadatos). Los chunks i>=1 quedan SIN CAMBIOS.
     """
     if chunk_size <= 0:
         chunks = [days]
         warmup_counts = [0]
+        if warmup_before_first > 0 and days:
+            warmup_start = days[0][1] - warmup_before_first * _MS_PER_DAY
+            prefix_days: list[tuple[str, int]] = []
+            w_dt = datetime.fromtimestamp(warmup_start / 1000, tz=timezone.utc)
+            for _ in range(warmup_before_first):
+                prefix_days.append((w_dt.strftime("%Y-%m-%d"), int(w_dt.timestamp() * 1000)))
+                w_dt += timedelta(days=1)
+            chunks = [prefix_days + days]
+            warmup_counts = [warmup_before_first]
         return (chunks, warmup_counts) if return_warmup_counts else chunks
 
     chunks: list[list[tuple[str, int]]] = []
@@ -134,6 +161,18 @@ def chunk_with_warmup(
                 w_dt += timedelta(days=1)
             chunks.append(warmup_days + raw)
             warmup_counts.append(warmup)
+        elif warmup_before_first > 0 and i == 0 and raw:
+            # R1-001: inject a warmup_before_first-day prefix into chunk 0
+            # too, identical to the i>0 branch above but keyed off
+            # warmup_before_first instead of warmup.
+            warmup_start = raw[0][1] - warmup_before_first * _MS_PER_DAY
+            warmup_days = []
+            w_dt = datetime.fromtimestamp(warmup_start / 1000, tz=timezone.utc)
+            for _ in range(warmup_before_first):
+                warmup_days.append((w_dt.strftime("%Y-%m-%d"), int(w_dt.timestamp() * 1000)))
+                w_dt += timedelta(days=1)
+            chunks.append(warmup_days + raw)
+            warmup_counts.append(warmup_before_first)
         else:
             chunks.append(raw)
             warmup_counts.append(0)

@@ -99,6 +99,7 @@ class GeneralAccumulatorsActor(BaseAccumulatorActor):
         registry: RegistryAdapter,
         data_dir: str | Path = "C:/Users/ramir/Desktop/RTB-Flow-v1.0/data",
         strict_warmup: bool = False,
+        replay_start_ms: int | None = None,
     ) -> None:
         super().__init__(
             registry=registry,
@@ -113,6 +114,11 @@ class GeneralAccumulatorsActor(BaseAccumulatorActor):
         # Per-TF trade counter for current bar
         self._trade_count: dict[str, int] = {tf: 0 for tf in TIMEFRAMES}
 
+        # Lookahead guard (G-A-001): seeding MUST be bounded to the replay
+        # window, never to "all klines on disk" (future data past sim-start).
+        self._replay_start_ms = replay_start_ms
+        self._seeded = False
+
     # ------------------------------------------------------------------
     # Lifecycle
     # ------------------------------------------------------------------
@@ -120,7 +126,7 @@ class GeneralAccumulatorsActor(BaseAccumulatorActor):
     def on_start(self) -> None:
         self._setup_bar_types()
         self._subscribe_all()
-        self._seed_all()
+        self._seed_all(self._replay_start_ms)
 
     # ------------------------------------------------------------------
     # Trade tick handler
@@ -189,11 +195,19 @@ class GeneralAccumulatorsActor(BaseAccumulatorActor):
     # ------------------------------------------------------------------
 
     def _seed_all(self, replay_start_ms: int | None = None) -> None:
-        """Seed VolumeAnalyzer + TradeActivityAnalyzer from klines parquet."""
+        """Seed VolumeAnalyzer + TradeActivityAnalyzer from klines parquet.
+
+        Idempotent (G-A-001): if both the constructor caller and on_start
+        invoke this, only the first call actually seeds — prevents double
+        seeding regardless of call ordering.
+        """
+        if self._seeded:
+            return
         df = self._load_klines_df(replay_start_ms)
         if df is None:
             for tf in self._tfs:
                 self._is_warmed_up[tf] = True
+            self._seeded = True
             return
 
         for tf in self._tfs:
@@ -216,3 +230,4 @@ class GeneralAccumulatorsActor(BaseAccumulatorActor):
                     tf, len(klines),
                 )
             self._is_warmed_up[tf] = True
+        self._seeded = True

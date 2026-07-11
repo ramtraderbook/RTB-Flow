@@ -151,10 +151,11 @@ class VwapMultiperiodActor(Actor):
                 calc._cum_v_weekly = v_w
                 calc._cum_pv2_weekly = pv2_w
                 calc.vwap_weekly = round(pv_w / v_w, 2)
-            calc.vwap_weekly = round(pv_w / v_w, 2)
-            calc._cum_pv_weekly = pv_w
-            calc._cum_v_weekly = v_w
-            calc._cum_pv2_weekly = pv2_w
+            # G-A-005: removed a duplicated UNGUARDED re-assignment that used
+            # to sit here (calc.vwap_weekly = round(pv_w / v_w, 2), same for
+            # the cum_* fields) — with a zero-volume anchor week (v_w == 0)
+            # it raised ZeroDivisionError, silently swallowed at debug level
+            # by the manual harness, freezing vwap_weekly at None forever.
 
         # --- Monthly: current calendar month at replay start ---
         monthly_klines = [
@@ -177,10 +178,8 @@ class VwapMultiperiodActor(Actor):
                 calc._cum_v_monthly = v_m
                 calc._cum_pv2_monthly = pv2_m
                 calc.vwap_monthly = round(pv_m / v_m, 2)
-            calc.vwap_monthly = round(pv_m / v_m, 2)
-            calc._cum_pv_monthly = pv_m
-            calc._cum_v_monthly = v_m
-            calc._cum_pv2_monthly = pv2_m
+            # G-A-005: same duplicated-unguarded-division bug as the weekly
+            # block above — removed (see comment there).
 
         # --- Semiannual/Annual: current calendar half/year at replay start ---
         if k1d:

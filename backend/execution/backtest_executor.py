@@ -256,8 +256,10 @@ async def _run_with_pm_injection(
         if config.mode == "full":
             raise RuntimeError(
                 f"Modo 'full' requiere datos completos de depth. "
-                f"Datos incompletos detectados. "
-                f"Usa DepthHFRecorder para grabar datos antes del backtest."
+                f"Datos incompletos detectados. NOTA: el modo 'full' está "
+                f"RETIRADO (fail-loud, ver BacktestReplay._setup_modules_full) "
+                f"— grabar datos con DepthHFRecorder no lo habilita. Usa "
+                f"--mode precise o el motor Nautilus (Cribado/Replay Nautilus)."
             )
 
     # ── 2. Ajuste de intervalo ─────────────────────────────────────────────────

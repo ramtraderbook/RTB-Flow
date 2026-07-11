@@ -24,6 +24,7 @@ These tests FAIL before scripts/build_cache_range_driver.py exists (ImportError)
 """
 from __future__ import annotations
 
+import argparse
 import json
 import os
 import sys
@@ -129,7 +130,7 @@ def test_driver_skips_range_when_valid_marker_exists(tmp_path):
 
     child_build_calls: list[dict] = []
 
-    def fake_child_build(range_f: str, range_t: str, args) -> int:
+    def fake_child_build(range_f: str, range_t: str, args, **_kwargs) -> int:
         child_build_calls.append({"from": range_f, "to": range_t})
         return 0
 
@@ -279,7 +280,7 @@ def test_driver_ignores_stale_marker_and_rebuilds(tmp_path):
 
     child_build_calls: list[dict] = []
 
-    def fake_child_build(range_f: str, range_t: str, args) -> int:
+    def fake_child_build(range_f: str, range_t: str, args, **_kwargs) -> int:
         child_build_calls.append({"from": range_f, "to": range_t})
         return 0
 
@@ -413,7 +414,7 @@ def test_driver_aggregates_honesty_counters_from_chunk_reports(tmp_path):
     chunk_reports = [report_a, report_b]
     call_count: list[int] = [0]
 
-    def fake_child_build_with_report(range_from: str, range_to: str, args) -> int:
+    def fake_child_build_with_report(range_from: str, range_to: str, args, **_kwargs) -> int:
         """Simulate a child that writes cache_build_report.json before exiting."""
         idx = call_count[0]
         call_count[0] += 1
@@ -472,7 +473,7 @@ def test_driver_graceful_degradation_on_missing_and_corrupt_reports(tmp_path):
 
     call_count: list[int] = [0]
 
-    def fake_child_with_degraded_reports(range_from: str, range_to: str, args) -> int:
+    def fake_child_with_degraded_reports(range_from: str, range_to: str, args, **_kwargs) -> int:
         idx = call_count[0]
         call_count[0] += 1
         report_path = cache_dir / "cache_build_report.json"
@@ -527,3 +528,118 @@ def test_driver_graceful_degradation_on_missing_and_corrupt_reports(tmp_path):
     )
     # Valid counters from chunk 2 must be reflected
     assert h["total_ticks"] == 50_000, f"Expected 50000 ticks from chunk 2, got {h['total_ticks']}"
+
+
+# ── R1-001: --warmup-before-from injected for continuation ranges only ──────
+
+
+def test_run_child_build_appends_warmup_before_from_for_continuation_only():
+    """(R1-001) _run_child_build must append --warmup-before-from <warmup_days>
+    ONLY when is_continuation=True (and warmup_days > 0) — the FIRST sub-range
+    is a true edge of the requested span and must stay cold, matching a
+    direct contiguous CLI build byte-for-byte only for continuation ranges.
+    """
+    from scripts.build_cache_range_driver import _run_child_build  # noqa: PLC0415
+
+    args = argparse.Namespace(
+        cache_dir="C:/fake/cache",
+        data_dir="C:/fake/data",
+        symbol="btcusdt",
+        chunk_days=30,
+        warmup_days=14,
+        workers=4,
+        force=False,
+        verbose=False,
+    )
+
+    captured_cmds: list[list[str]] = []
+
+    def _fake_run(cmd, **_kwargs):
+        captured_cmds.append(cmd)
+        return MagicMock(returncode=0)
+
+    with patch("subprocess.run", side_effect=_fake_run):
+        # First sub-range: is_continuation=False (default) — must NOT include the flag.
+        _run_child_build("2026-01-01", "2026-01-30", args, is_continuation=False)
+        # Continuation sub-range: is_continuation=True — MUST include the flag.
+        _run_child_build("2026-01-31", "2026-03-01", args, is_continuation=True)
+
+    assert len(captured_cmds) == 2
+    first_cmd, continuation_cmd = captured_cmds
+
+    assert "--warmup-before-from" not in first_cmd, (
+        f"First sub-range must stay cold (no --warmup-before-from): {first_cmd}"
+    )
+    assert "--warmup-before-from" in continuation_cmd, (
+        f"Continuation sub-range must inject --warmup-before-from: {continuation_cmd}"
+    )
+    idx = continuation_cmd.index("--warmup-before-from")
+    assert continuation_cmd[idx + 1] == "14", (
+        f"--warmup-before-from must equal warmup_days (14): {continuation_cmd}"
+    )
+
+
+def test_run_child_build_no_warmup_before_from_when_warmup_days_zero():
+    """A continuation range with warmup_days=0 must NOT append an empty/zero
+    --warmup-before-from — there is nothing useful to inject."""
+    from scripts.build_cache_range_driver import _run_child_build  # noqa: PLC0415
+
+    args = argparse.Namespace(
+        cache_dir="C:/fake/cache",
+        data_dir="C:/fake/data",
+        symbol="btcusdt",
+        chunk_days=30,
+        warmup_days=0,
+        workers=4,
+        force=False,
+        verbose=False,
+    )
+
+    captured_cmds: list[list[str]] = []
+
+    def _fake_run(cmd, **_kwargs):
+        captured_cmds.append(cmd)
+        return MagicMock(returncode=0)
+
+    with patch("subprocess.run", side_effect=_fake_run):
+        _run_child_build("2026-01-31", "2026-03-01", args, is_continuation=True)
+
+    assert "--warmup-before-from" not in captured_cmds[0]
+
+
+def test_run_driver_marks_only_first_range_as_non_continuation(tmp_path):
+    """Integration: run_driver over a span split into 3 sub-ranges must call
+    _run_child_build with is_continuation=False for range 0 and True for
+    ranges 1 and 2."""
+    from scripts.build_cache_range_driver import run_driver  # noqa: PLC0415
+
+    cache_dir = tmp_path / "cache"
+    cache_dir.mkdir()
+
+    date_from = "2026-01-01"
+    date_to = "2026-03-31"  # ~90 days -> 3 sub-ranges at range_days=31
+
+    calls: list[dict] = []
+
+    def fake_child_build(range_f, range_t, args, is_continuation=False):
+        calls.append({"from": range_f, "to": range_t, "is_continuation": is_continuation})
+        return 0
+
+    coverage_ok = _make_mock_coverage_ok(date_from, date_to)
+
+    with (
+        patch("scripts.build_cache_range_driver._run_child_build", side_effect=fake_child_build),
+        patch("scripts.build_cache_range_driver.check_nautilus_cache_coverage", return_value=coverage_ok),
+    ):
+        run_driver(
+            date_from=date_from,
+            date_to=date_to,
+            cache_dir=cache_dir,
+            data_dir=tmp_path / "data",
+            range_days=31,
+        )
+
+    assert len(calls) == 3, f"Expected 3 sub-range builds, got {len(calls)}: {calls}"
+    assert calls[0]["is_continuation"] is False, f"First sub-range must be non-continuation: {calls[0]}"
+    assert calls[1]["is_continuation"] is True, f"Second sub-range must be continuation: {calls[1]}"
+    assert calls[2]["is_continuation"] is True, f"Third sub-range must be continuation: {calls[2]}"
