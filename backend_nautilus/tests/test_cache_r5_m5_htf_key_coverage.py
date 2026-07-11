@@ -60,10 +60,12 @@ from pathlib import Path
 import pytest
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
-_NAUTILUS_ROOT = "C:/Users/ramir/Desktop/RTB-Flow-v1.0"
-for _p in [_NAUTILUS_ROOT, str(_REPO_ROOT)]:
-    if _p not in sys.path:
-        sys.path.insert(0, _p)
+# JD-A-006: no hardcoded absolute checkout path — `_REPO_ROOT`, derived from
+# this file's own location, is portable across machines/worktrees and
+# cannot shadow a DIFFERENT checkout's modules the way a hardcoded
+# `C:/Users/ramir/...` path could.
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
 
 _DAY_START_MS = 1_780_000_000_000 - (1_780_000_000_000 % 86_400_000)  # UTC midnight
 _SPAN_MS = int(4.35 * 3600 * 1000)  # 4h21m — past the first 4h boundary

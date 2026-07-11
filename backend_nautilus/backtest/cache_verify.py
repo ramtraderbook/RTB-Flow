@@ -806,25 +806,61 @@ class EntryTimesParityResult:
     @property
     def direction_mismatches(self) -> list[tuple[float, str, str]]:
         """(entry_time, cache_direction, fresh_direction) for every entry_time
-        present in BOTH records lists whose direction differs."""
-        fresh_by_time: dict[float, str] = {t: d for t, d, _p in self.fresh_entry_records}
-        out: list[tuple[float, str, str]] = []
-        for t, d, _p in self.cache_entry_records:
-            fresh_d = fresh_by_time.get(t)
-            if fresh_d is not None and fresh_d != d:
-                out.append((t, d, fresh_d))
-        return out
+        present in BOTH records lists whose direction differs.
+
+        JD-A-008: grouped by entry_time into LISTS (not a dict keyed by
+        entry_time) and paired positionally within each timestamp group, so
+        two+ trades sharing the exact same entry_time no longer collapse to
+        "last one wins" — every mismatch is reported, not just the last
+        duplicate-timestamp trade's.
+        """
+        return [
+            (t, cache_d, fresh_d)
+            for t, cache_d, fresh_d in self._paired_by_time(
+                lambda d, _p: d, lambda d, _p: d
+            )
+            if fresh_d is not None and fresh_d != cache_d
+        ]
 
     @property
     def price_mismatches(self) -> list[tuple[float, float, float]]:
         """(entry_time, cache_entry_price, fresh_entry_price) for every
-        entry_time present in BOTH records lists whose entry_price differs."""
-        fresh_by_time: dict[float, float] = {t: p for t, _d, p in self.fresh_entry_records}
-        out: list[tuple[float, float, float]] = []
-        for t, _d, p in self.cache_entry_records:
-            fresh_p = fresh_by_time.get(t)
-            if fresh_p is not None and fresh_p != p:
-                out.append((t, p, fresh_p))
+        entry_time present in BOTH records lists whose entry_price differs.
+
+        JD-A-008: see ``direction_mismatches`` — same list-grouped, positional
+        pairing so duplicate entry_times don't collapse mismatches."""
+        return [
+            (t, cache_p, fresh_p)
+            for t, cache_p, fresh_p in self._paired_by_time(
+                lambda _d, p: p, lambda _d, p: p
+            )
+            if fresh_p is not None and fresh_p != cache_p
+        ]
+
+    def _paired_by_time(self, cache_field, fresh_field):
+        """Pair cache/fresh records sharing the same entry_time, in order of
+        occurrence within each timestamp group (JD-A-008 helper — grouping by
+        list, not dict, preserves ALL same-timestamp trades instead of only
+        the last one)."""
+        from collections import defaultdict
+
+        fresh_groups: dict[float, list[tuple[str, float]]] = defaultdict(list)
+        for t, d, p in self.fresh_entry_records:
+            fresh_groups[t].append((d, p))
+
+        cache_groups: dict[float, list[tuple[str, float]]] = defaultdict(list)
+        for t, d, p in self.cache_entry_records:
+            cache_groups[t].append((d, p))
+
+        out: list[tuple[float, Any, Any]] = []
+        for t, cache_items in cache_groups.items():
+            fresh_items = fresh_groups.get(t)
+            if not fresh_items:
+                continue
+            for cache_item, fresh_item in zip(cache_items, fresh_items):
+                out.append(
+                    (t, cache_field(*cache_item), fresh_field(*fresh_item))
+                )
         return out
 
     @property
@@ -873,14 +909,23 @@ def _entry_records_from_strategy(
     # missing direction/entry_price keeps those doubles working (they never
     # exercise the new direction/price mismatch detection) while real
     # SimulatedTrade instances (which always set both) get full protection.
-    return sorted(
+    records = [
         (
             float(t.entry_time),
             str(getattr(t, "direction", None)),
             _optional_float(getattr(t, "entry_price", None)),
         )
         for t in getattr(sim, "trade_history", [])
-    )
+    ]
+    # JD-A-007/JD-B-003: a plain `sorted()` over these 3-tuples raises
+    # TypeError if two records share (entry_time, direction) but one has a
+    # None entry_price and the other a float (Python cannot compare
+    # None < float) — real SimulatedTrade instances always set both, but
+    # some existing test doubles only set entry_time (see the comment
+    # above), so this is reachable with mixed fixtures. Sort with an
+    # explicit None-safe key (None sorts first, like -inf) so it can never
+    # crash regardless of fixture shape.
+    return sorted(records, key=lambda r: (r[0], r[1], (r[2] is None, r[2])))
 
 
 def _optional_float(value: Any) -> float | None:

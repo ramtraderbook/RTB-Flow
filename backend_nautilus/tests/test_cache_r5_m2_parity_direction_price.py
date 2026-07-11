@@ -65,6 +65,30 @@ class TestEntryRecordsExtraction:
 
         assert _entry_records_from_strategy(_NoSimStrategy()) == []
 
+    def test_does_not_crash_on_mixed_none_and_float_price_at_same_ts(self):
+        """JD-A-007/JD-B-003: a plain `sorted()` over (ts, direction, price)
+        tuples raises TypeError when two records share (ts, direction) but
+        one has entry_price=None (a test-double-only fixture — real
+        SimulatedTrade instances always set entry_price) and the other a
+        float, since Python cannot compare None < float. Must not crash."""
+
+        class _NoPriceTrade:
+            def __init__(self, entry_time, direction):
+                self.entry_time = entry_time
+                self.direction = direction
+                # deliberately no entry_price attribute at all
+
+        strategy = _FakeStrategy(
+            [
+                _NoPriceTrade(entry_time=100.0, direction="LONG"),
+                _FakeTrade(entry_time=100.0, direction="LONG", entry_price=100.0),
+            ]
+        )
+        # Must not raise.
+        records = _entry_records_from_strategy(strategy)
+        assert len(records) == 2
+        assert {r[2] for r in records} == {None, 100.0}
+
     def test_flat_entry_times_still_available_for_backcompat(self):
         strategy = _FakeStrategy(
             [_FakeTrade(entry_time=100.0, direction="LONG", entry_price=100.0)]
@@ -114,3 +138,62 @@ class TestMatchesIsBlindToNothingNow:
         result = self._result(cache, fresh)
         assert result.cache_entry_times_ms == result.fresh_entry_times_ms
         assert result.matches is False
+
+
+class TestDirectionAndPriceMismatchesReportAllDuplicateTimestamps:
+    """JD-A-008: direction_mismatches/price_mismatches previously keyed a
+    dict by entry_time — two+ trades sharing the exact same entry_time
+    collapsed to "last one wins", under-reporting real mismatches. They must
+    now report EVERY same-timestamp trade's mismatch, not just the last."""
+
+    def _result(
+        self,
+        cache_trades: list[_FakeTrade],
+        fresh_trades: list[_FakeTrade],
+    ) -> EntryTimesParityResult:
+        cache_records = _entry_records_from_strategy(_FakeStrategy(cache_trades))
+        fresh_records = _entry_records_from_strategy(_FakeStrategy(fresh_trades))
+        return EntryTimesParityResult(
+            strategy_name="fake",
+            cache_entry_times_ms=[r[0] for r in cache_records],
+            fresh_entry_times_ms=[r[0] for r in fresh_records],
+            cache_entry_records=cache_records,
+            fresh_entry_records=fresh_records,
+        )
+
+    def test_two_trades_at_same_ts_both_direction_mismatches_reported(self):
+        # NOTE: _entry_records_from_strategy sorts by (entry_time, direction,
+        # entry_price) — use distinct entry_prices to control ordering
+        # deterministically within the same entry_time.
+        cache = [
+            _FakeTrade(entry_time=100.0, direction="LONG", entry_price=100.0),
+            _FakeTrade(entry_time=100.0, direction="LONG", entry_price=101.0),
+        ]
+        fresh = [
+            _FakeTrade(entry_time=100.0, direction="SHORT", entry_price=100.0),
+            _FakeTrade(entry_time=100.0, direction="SHORT", entry_price=101.0),
+        ]
+        result = self._result(cache, fresh)
+
+        # A dict-keyed-by-entry_time implementation would report only 1
+        # mismatch here (the second overwriting the first in the dict).
+        assert len(result.direction_mismatches) == 2
+        assert result.direction_mismatches == [
+            (100.0, "LONG", "SHORT"),
+            (100.0, "LONG", "SHORT"),
+        ]
+
+    def test_two_trades_at_same_ts_both_price_mismatches_reported(self):
+        cache = [
+            _FakeTrade(entry_time=100.0, direction="LONG", entry_price=100.0),
+            _FakeTrade(entry_time=100.0, direction="SHORT", entry_price=200.0),
+        ]
+        fresh = [
+            _FakeTrade(entry_time=100.0, direction="LONG", entry_price=150.0),
+            _FakeTrade(entry_time=100.0, direction="SHORT", entry_price=250.0),
+        ]
+        result = self._result(cache, fresh)
+
+        assert len(result.price_mismatches) == 2
+        assert (100.0, 100.0, 150.0) in result.price_mismatches
+        assert (100.0, 200.0, 250.0) in result.price_mismatches
