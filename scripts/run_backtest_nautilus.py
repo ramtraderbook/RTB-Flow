@@ -709,8 +709,13 @@ def _save_outputs(
     # or determinism change); skipped if a baseline is already present.
     equity_out = list(equity_curve)
     if equity_out and _safe_float(equity_out[0].get("equity")) != capital:
+        # Use a STRICTLY EARLIER timestamp than the first real point so the curve
+        # stays monotonic (RONDA 2: avoid two adjacent points sharing a timestamp,
+        # which would break any consumer that diffs/sorts by ts). Null-safe.
+        _first_ts = equity_out[0].get("timestamp")
+        _base_ts = (_first_ts - 1) if isinstance(_first_ts, (int, float)) else _first_ts
         baseline = {
-            "timestamp": equity_out[0].get("timestamp"),
+            "timestamp": _base_ts,
             "equity": capital,
             "peak": capital,
             "drawdown_pct": 0.0,
@@ -821,9 +826,10 @@ def _build_report_text(
            "at -100%; see PnL Total for the true unfloored loss."]
           if m.get("liquidated") else []),
         # F3: equity dipped below 0 mid-run and recovered — the floor masked part
-        # of the loss, so the headline PnL below is the honest unfloored figure.
+        # of the excursion, so the headline PnL below is the honest unfloored figure
+        # (which may be a smaller loss or even a profit on a recover-above run).
         *(["[FLOOR-MASKED] Equity hit 0 mid-run and recovered; PnL Total shows the "
-           "true (unfloored) loss. Without a liquidation model this run may be "
+           "true (unfloored) figure. Without a liquidation model this run may be "
            "physically unreachable on the venue -- treat with caution."]
           if m.get("equity_floor_masked") and not m.get("liquidated") else []),
         # F9: never let a silent PnL desync ship. If the independent trade-ledger
@@ -2206,10 +2212,12 @@ def main() -> None:
     # (documented spikes to 0.1-1%/8h). Modeling real funding settlement is a
     # separate follow-up; this is disclosure only.
     metrics["funding_modeled"] = False
-    # F9: fail-closed 3-way reconciliation control. Recomputes final_capital from
+    # F9: 3-way reconciliation control (WARN-ONLY). Recomputes final_capital from
     # the INDEPENDENT trade ledger and flags any silent divergence from the
-    # equity-derived figure (the exact failure mode F1/F3 address). Stored for
-    # auditability and logged loudly on mismatch.
+    # equity-derived figure (the exact failure mode F1/F3 address). It does NOT
+    # abort the run or degrade result_class today — it logs a WARNING and the report
+    # shows a banner; gating promotion on reconciliation.ok is a separate follow-up.
+    # Stored in metrics['reconciliation'] for auditability.
     metrics["reconciliation"] = BacktestMetrics.reconcile_three_way(
         metrics, metrics_input_trades, args.capital
     )
