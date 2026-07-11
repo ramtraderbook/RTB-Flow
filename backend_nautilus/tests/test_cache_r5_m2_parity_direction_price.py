@@ -197,3 +197,42 @@ class TestDirectionAndPriceMismatchesReportAllDuplicateTimestamps:
         assert len(result.price_mismatches) == 2
         assert (100.0, 100.0, 150.0) in result.price_mismatches
         assert (100.0, 200.0, 250.0) in result.price_mismatches
+
+
+class TestSameTimestampUnequalCountSurfacesDiagnostic:
+    """JD-A-005/JD-B-003: a same-ts bucket with a DIFFERENT trade count
+    between cache and fresh (e.g. cache has 2, fresh has 1) must not
+    silently truncate to the shorter list via ``zip`` — ``.matches`` must
+    stay False (already fail-closed) AND a diagnostic must name the surplus,
+    instead of leaving direction_mismatches/price_mismatches empty."""
+
+    def _result(
+        self,
+        cache_trades: list[_FakeTrade],
+        fresh_trades: list[_FakeTrade],
+    ) -> EntryTimesParityResult:
+        cache_records = _entry_records_from_strategy(_FakeStrategy(cache_trades))
+        fresh_records = _entry_records_from_strategy(_FakeStrategy(fresh_trades))
+        return EntryTimesParityResult(
+            strategy_name="fake",
+            cache_entry_times_ms=[r[0] for r in cache_records],
+            fresh_entry_times_ms=[r[0] for r in fresh_records],
+            cache_entry_records=cache_records,
+            fresh_entry_records=fresh_records,
+        )
+
+    def test_unequal_same_ts_count_fails_and_reports_count_mismatch(self):
+        cache = [
+            _FakeTrade(entry_time=100.0, direction="LONG", entry_price=100.0),
+            _FakeTrade(entry_time=100.0, direction="LONG", entry_price=101.0),
+        ]
+        fresh = [
+            _FakeTrade(entry_time=100.0, direction="LONG", entry_price=100.0),
+        ]
+        result = self._result(cache, fresh)
+
+        # Gate must still fail-closed (unaffected by this fix).
+        assert result.matches is False
+
+        # Diagnostic must be non-empty and name the surplus (2 cache vs 1 fresh).
+        assert result.count_mismatches == [(100.0, 2, 1)]

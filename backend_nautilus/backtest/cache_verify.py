@@ -841,8 +841,19 @@ class EntryTimesParityResult:
         """Pair cache/fresh records sharing the same entry_time, in order of
         occurrence within each timestamp group (JD-A-008 helper — grouping by
         list, not dict, preserves ALL same-timestamp trades instead of only
-        the last one)."""
+        the last one).
+
+        JD-A-005/JD-B-003: uses ``zip_longest`` (not ``zip``) so a same-
+        timestamp bucket with an UNEQUAL cache/fresh count (e.g. cache has 2
+        trades at ts=100, fresh has 1) still surfaces the surplus record(s)
+        instead of silently truncating to the shorter list. A surplus side is
+        reported with the OTHER side's field value as ``None`` — this makes
+        ``count_mismatches`` non-empty even when a whole extra trade has no
+        counterpart to diff against, closing the diagnostic blind spot ``zip``
+        left (``.matches`` full-list equality below is unaffected — it was
+        already fail-closed for this case)."""
         from collections import defaultdict
+        from itertools import zip_longest
 
         fresh_groups: dict[float, list[tuple[str, float]]] = defaultdict(list)
         for t, d, p in self.fresh_entry_records:
@@ -857,11 +868,33 @@ class EntryTimesParityResult:
             fresh_items = fresh_groups.get(t)
             if not fresh_items:
                 continue
-            for cache_item, fresh_item in zip(cache_items, fresh_items):
-                out.append(
-                    (t, cache_field(*cache_item), fresh_field(*fresh_item))
-                )
+            for cache_item, fresh_item in zip_longest(cache_items, fresh_items):
+                cache_val = cache_field(*cache_item) if cache_item is not None else None
+                fresh_val = fresh_field(*fresh_item) if fresh_item is not None else None
+                out.append((t, cache_val, fresh_val))
         return out
+
+    @property
+    def count_mismatches(self) -> list[tuple[float, int, int]]:
+        """(entry_time, cache_count, fresh_count) for every timestamp present
+        in BOTH cache and fresh records whose trade COUNT at that timestamp
+        differs (JD-A-005/JD-B-003 — surfaces the diagnostic ``zip`` silently
+        dropped when a same-ts bucket has an unequal cache/fresh count)."""
+        from collections import defaultdict
+
+        fresh_groups: dict[float, int] = defaultdict(int)
+        for t, _d, _p in self.fresh_entry_records:
+            fresh_groups[t] += 1
+
+        cache_groups: dict[float, int] = defaultdict(int)
+        for t, _d, _p in self.cache_entry_records:
+            cache_groups[t] += 1
+
+        return [
+            (t, cache_groups[t], fresh_groups[t])
+            for t in cache_groups
+            if t in fresh_groups and cache_groups[t] != fresh_groups[t]
+        ]
 
     @property
     def only_in_cache(self) -> list[float]:
@@ -923,8 +956,9 @@ def _entry_records_from_strategy(
     # None < float) — real SimulatedTrade instances always set both, but
     # some existing test doubles only set entry_time (see the comment
     # above), so this is reachable with mixed fixtures. Sort with an
-    # explicit None-safe key (None sorts first, like -inf) so it can never
-    # crash regardless of fixture shape.
+    # explicit None-safe key ((x is None, x): False < True, so real floats
+    # sort BEFORE None — None sorts LAST) so it can never crash regardless of
+    # fixture shape.
     return sorted(records, key=lambda r: (r[0], r[1], (r[2] is None, r[2])))
 
 
