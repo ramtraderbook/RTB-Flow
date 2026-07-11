@@ -1,3 +1,14 @@
+"""DEPRECATED — DO NOT USE for the canonical Nautilus backtest report.
+
+F10: this ``ReportGenerator`` has ZERO importers in the canonical path. The live
+Nautilus report is built by ``scripts/run_backtest_nautilus.py::_build_report_text``
+(+ ``_save_outputs`` for trades.json / metrics.json / equity.json), NOT here. This
+module is stale and its ``_build_report_text`` does NOT carry the current fields
+(liquidated / floor-masked / funding / reconciliation banners). Left in place only
+to avoid churn; if you need to change the report, change the runner's builder. Do
+not resurrect this class without wiring it into the canonical pipeline first.
+"""
+
 import os
 import json
 import csv

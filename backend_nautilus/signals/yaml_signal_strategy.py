@@ -3961,6 +3961,26 @@ class YAMLSignalStrategy(Strategy):
         self._native_open_trade["status"] = "CLOSED"
         self._native_open_trade["exit_source"] = "native_end_of_data_synthetic"
 
+        # ── F1: book the entry commission into equity ──────────────────────
+        # The venue charged this position's ENTRY commission at fill time
+        # (Position.realized_pnl = -entry_commission), but because no real close
+        # event ever fired, that cost never rolled into the shadow equity ledger.
+        # metrics.total_fees DOES count it (sum over all rows), so leaving equity
+        # untouched made final_capital/total_pnl OVERSTATE by exactly one entry
+        # fee — the two headline numbers stopped reconciling. Book it now via a
+        # synthetic equity snapshot that deducts the accrued entry fee (sim-time,
+        # deterministic, backtest-only). No unrealized PnL is booked — only the
+        # already-charged fee. When there is no entry fee, nothing is recorded
+        # (byte-identical to the prior behavior).
+        _entry_fee = self._native_float(self._native_open_trade.get("entry_fee"))
+        if _entry_fee:
+            self._record_native_equity_snapshot(
+                {
+                    "realized_pnl": self._native_last_realized_pnl - _entry_fee,
+                    "ts_event": exit_time,
+                }
+            )
+
         # ── Reset tracking state (prevent duplicate close) ─────────────────
         self._native_open_trade = None
         self._current_position = None

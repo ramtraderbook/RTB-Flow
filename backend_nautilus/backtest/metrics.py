@@ -104,7 +104,13 @@ class BacktestMetrics:
         Retorna dict con todas las métricas detalladas.
         """
         if not trades:
-            return BacktestMetrics._empty_metrics(initial_capital)
+            # F1: even with zero SCORABLE trades the equity curve can carry real
+            # charged costs — e.g. the entry commission of a position still open
+            # at end-of-data (booked into equity by the synthetic close). Deriving
+            # final_capital/total_pnl/drawdown from the curve keeps total_pnl
+            # consistent with total_fees instead of reporting total_pnl=0 while
+            # total_fees>0. WR/ratios stay 0 (there is no completed trade).
+            return BacktestMetrics._empty_metrics(initial_capital, equity_curve)
 
         final_capital = equity_curve[-1]["equity"] if equity_curve else initial_capital
         total_pnl = final_capital - initial_capital
@@ -120,10 +126,23 @@ class BacktestMetrics:
         # follow-up (out of scope here); this is a metrics-layer honesty fix only.
         _LIQUIDATION_EPS = 1e-9
         total_realized_pnl = sum(t.pnl_net for t in trades)
-        liquidated = (initial_capital + total_realized_pnl) < -_LIQUIDATION_EPS
-        if liquidated:
+        # F3 (generalizes B4): the producer floors rolling equity at 0. On a true
+        # wipeout the equity-derived total_pnl UNDERSTATES the loss. The SAME
+        # masking also happens if equity dips below 0 mid-run and later RECOVERS
+        # to a non-negative close: the floor "gives back" the sub-zero excursion,
+        # so initial+Σrealized can be >= 0 yet still BELOW the floored final. Both
+        # cases are caught by comparing the realized-sum-implied final against the
+        # (possibly floored) equity-derived final — whenever realized implies a
+        # SMALLER final, the floor masked a real loss, so report the honest
+        # (unfloored) figures. Normal runs have realized == equity-derived to the
+        # last bit → the branch is skipped → byte-identical (determinism preserved).
+        realized_final = initial_capital + total_realized_pnl
+        equity_floor_masked = realized_final < (final_capital - _LIQUIDATION_EPS)
+        # `liquidated` keeps its STRICT meaning: the account truly went to <= 0.
+        liquidated = realized_final < -_LIQUIDATION_EPS
+        if equity_floor_masked:
             total_pnl = total_realized_pnl
-            final_capital = initial_capital + total_realized_pnl
+            final_capital = realized_final
 
         # A8: guard initial_capital <= 0 (avoid ZeroDivisionError; a pct return over a
         # non-positive base is meaningless → 0.0).
@@ -299,8 +318,12 @@ class BacktestMetrics:
         total_fees = sum((t.entry_fee or 0) + (t.exit_fee or 0) for t in trades)
 
         # Desglose por Conviction Score
+        # F11: iterate over the ACTUAL convergence scores present (sorted), not a
+        # hardcoded 1..5 range — a strategy with >5 optional conditions can score
+        # CS 6+, and those trades would silently vanish from this breakdown (their
+        # counts/PnL never surfaced). sorted() keeps deterministic key order.
         by_cs: dict = {}
-        for cs in range(1, 6):
+        for cs in sorted(set(t.convergence_score for t in trades)):
             cs_trades = [t for t in trades if t.convergence_score == cs]
             if cs_trades:
                 cs_winners = [t for t in cs_trades if t.is_winner]
@@ -370,6 +393,7 @@ class BacktestMetrics:
             "max_drawdown_abs": max_drawdown_abs,
             "max_drawdown_abs_peak": max_drawdown_abs_peak,
             "liquidated": liquidated,
+            "equity_floor_masked": equity_floor_masked,
             "avg_duration_seconds": avg_duration,
             "avg_winner_duration_seconds": avg_winner_duration,
             "avg_loser_duration_seconds": avg_loser_duration,
@@ -391,15 +415,69 @@ class BacktestMetrics:
     def reconcile_final_capital(metrics: dict, producer_final_capital: float) -> float:
         """Return the final_capital to emit given a producer (execution-lane) value.
 
-        B4: on a LIQUIDATED run, calculate() already set the UNFLOORED final_capital
-        (initial + realized PnL, possibly negative). Producer/execution values are
-        floored at 0, so they MUST NOT overwrite it — that would hide the wipeout.
-        On normal runs the producer value wins (byte-identical to pre-B4 behavior).
-        Callers assign the result back to metrics["final_capital"].
+        B4/F3: on a LIQUIDATED or FLOOR-MASKED run, calculate() already set the
+        UNFLOORED final_capital (initial + realized PnL, possibly negative or just
+        lower than the floored curve). Producer/execution values are floored at 0,
+        so they MUST NOT overwrite it — that would hide the loss. On normal runs
+        the producer value wins (byte-identical to pre-B4 behavior). Callers assign
+        the result back to metrics["final_capital"].
         """
-        if metrics.get("liquidated"):
+        if metrics.get("liquidated") or metrics.get("equity_floor_masked"):
             return metrics.get("final_capital", producer_final_capital)
         return producer_final_capital
+
+    @staticmethod
+    def reconcile_three_way(
+        metrics: dict,
+        trades: List[dict[str, Any]],
+        initial_capital: float,
+        tol: float = 1e-6,
+    ) -> dict:
+        """F9: fail-closed 3-way reconciliation control.
+
+        Verifica que la equity-based final_capital del reporte concilie con un
+        cálculo INDEPENDIENTE hecho desde el ledger de trades:
+
+            final_capital == initial_capital
+                             + Σ(pnl_net de trades puntuables)
+                             − Σ(fees de posiciones NO puntuables abiertas al EOD)
+
+        Los fees de una posición que quedó abierta al fin de data (fila sintética
+        EOD) son un costo real que sí entra en la equity pero NO en la suma de
+        pnl_net (esa fila no puntúa), así que deben restarse para cerrar la cuenta.
+        En un run floor-masked/liquidado la equity se sobreescribe con el PnL
+        realizado a propósito (F3), así que esa pierna se omite. NO lanza — el
+        runner decide si loguea WARNING; se expone en metrics['reconciliation']
+        para que un desfase (F1/F3) nunca pase en silencio.
+        """
+        _EOD = "native_end_of_data_synthetic"
+        sum_pnl = 0.0
+        unscored_open_fees = 0.0
+        for t in trades:
+            pnl = t.get("pnl_net", t.get("realized_pnl"))
+            if t.get("exit_source") != _EOD and pnl is not None:
+                sum_pnl += BacktestMetrics._safe_float(pnl)
+            else:
+                unscored_open_fees += BacktestMetrics._safe_float(
+                    t.get("entry_fee")
+                ) + BacktestMetrics._safe_float(t.get("exit_fee"))
+        final_capital = BacktestMetrics._safe_float(metrics.get("final_capital"))
+        floor_masked = bool(
+            metrics.get("equity_floor_masked") or metrics.get("liquidated")
+        )
+        expected_final = initial_capital + sum_pnl - unscored_open_fees
+        diff = 0.0 if floor_masked else abs(final_capital - expected_final)
+        return {
+            "ok": diff <= tol,
+            "final_capital": final_capital,
+            "expected_final_from_trades": expected_final,
+            "sum_trade_pnl": sum_pnl,
+            "unscored_open_fees": unscored_open_fees,
+            "total_pnl": BacktestMetrics._safe_float(metrics.get("total_pnl")),
+            "max_abs_diff": diff,
+            "tolerance": tol,
+            "floor_masked": floor_masked,
+        }
 
     @staticmethod
     def _median(values: list) -> float:
@@ -508,13 +586,53 @@ class BacktestMetrics:
                 return 0.0
 
     @staticmethod
-    def _empty_metrics(initial_capital: float) -> dict:
-        """Métricas vacías cuando no hay trades."""
+    def _empty_metrics(
+        initial_capital: float,
+        equity_curve: Optional[List[dict]] = None,
+    ) -> dict:
+        """Métricas vacías cuando no hay trades PUNTUABLES.
+
+        F1: si se pasa una equity curve no vacía (p.ej. una posición abierta al
+        fin de data cuyo entry fee ya se cargó a la equity), se derivan
+        final_capital/total_pnl/drawdown de la curva para que total_pnl reconcilie
+        con total_fees. Sin curva, comportamiento previo (todo en initial_capital).
+        """
+        final_capital = initial_capital
+        total_pnl = 0.0
+        total_pnl_pct = 0.0
+        max_drawdown_pct = 0.0
+        max_drawdown_abs = 0.0
+        max_drawdown_abs_peak = 0.0
+        if equity_curve:
+            final_capital = BacktestMetrics._safe_float(
+                equity_curve[-1].get("equity", initial_capital)
+            )
+            total_pnl = final_capital - initial_capital
+            total_pnl_pct = (
+                total_pnl / initial_capital * 100 if initial_capital > 0 else 0.0
+            )
+            dd_points = [p for p in equity_curve if p.get("drawdown_pct", 0) < 0]
+            if dd_points:
+                worst = max(dd_points, key=lambda p: abs(p["drawdown_pct"]))
+                max_drawdown_pct = abs(worst["drawdown_pct"])
+                max_drawdown_abs = BacktestMetrics._safe_float(
+                    worst.get("peak", final_capital)
+                ) - BacktestMetrics._safe_float(worst.get("equity", final_capital))
+            max_drawdown_abs_peak = max(
+                (
+                    BacktestMetrics._safe_float(p.get("peak", 0))
+                    - BacktestMetrics._safe_float(p.get("equity", 0))
+                    for p in equity_curve
+                ),
+                default=0.0,
+            )
+            if max_drawdown_abs_peak < 0.0:
+                max_drawdown_abs_peak = 0.0
         return {
             "initial_capital": initial_capital,
-            "final_capital": initial_capital,
-            "total_pnl": 0,
-            "total_pnl_pct": 0,
+            "final_capital": final_capital,
+            "total_pnl": total_pnl,
+            "total_pnl_pct": total_pnl_pct,
             "total_trades": 0,
             "winners": 0,
             "losers": 0,
@@ -529,10 +647,11 @@ class BacktestMetrics:
             "avg_rr": 0,
             "max_consecutive_wins": 0,
             "max_consecutive_losses": 0,
-            "max_drawdown_pct": 0,
-            "max_drawdown_abs": 0,
-            "max_drawdown_abs_peak": 0,
+            "max_drawdown_pct": max_drawdown_pct,
+            "max_drawdown_abs": max_drawdown_abs,
+            "max_drawdown_abs_peak": max_drawdown_abs_peak,
             "liquidated": False,
+            "equity_floor_masked": False,
             "avg_duration_seconds": 0,
             "avg_winner_duration_seconds": 0,
             "avg_loser_duration_seconds": 0,
