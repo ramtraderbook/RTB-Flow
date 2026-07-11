@@ -162,13 +162,18 @@ class TestOISignalsSyntheticParity:
             delta_val = rng.uniform(-50, 50)
 
             bar_close_ns = epoch_ns + (i + 1) * tf_duration_ns
-            period_start_ms = (bar_close_ns // 1_000_000) - _TF_SECONDS[tf] * 1000
+            bar_close_ms = bar_close_ns // 1_000_000
 
             # Deterministic nonzero OI series — injected identically into
             # both master's data dict and the actor's OILookup map (via the
             # 5m-snapped key) so neither side hits the None/miss/skip path.
+            #
+            # PASS 2 fix (OI-lag): the actor now looks up OI at the bar-CLOSE
+            # bucket (bar_close_ms), not the bar-OPEN bucket (the old
+            # period_start_ms = bar_close_ms - tf_duration). Inject at the
+            # SAME bucket the actor will query.
             oi_val = 1000.0 + i * 0.5
-            snap_ms = (period_start_ms // 300_000) * 300_000
+            snap_ms = (bar_close_ms // 300_000) * 300_000
             actor._oi_lookup.map[snap_ms] = oi_val
 
             # Master: inject the same OI value as the actor's OILookup will resolve
@@ -270,10 +275,11 @@ class TestOISignalsRealDayParity:
                 while ts_ns >= next_bar_close[tf]:
                     bar_close_ns = next_bar_close[tf]
                     bar_close_ms = bar_close_ns // 1_000_000
-                    period_start_ms = bar_close_ms - _TF_SECONDS[tf] * 1000
 
-                    # Snap OI (same as OILookup.get)
-                    oi_val = oi_lookup.get(period_start_ms)
+                    # PASS 2 fix (OI-lag): actor now queries OI at the bar's
+                    # CLOSE bucket, not bar-OPEN (period_start_ms). Mirror
+                    # that here for master-vs-actor parity.
+                    oi_val = oi_lookup.get(bar_close_ms)
 
                     # Delta for this bar
                     delta_val = delta_accum[tf]

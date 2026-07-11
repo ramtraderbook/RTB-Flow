@@ -145,6 +145,28 @@ no como señal). Detalle completo en [`docs/MODULO_3_3_TECHNICAL_INDICATORS.md`]
 de `bar.ts_event`, deterministas) — no tienen el gate SCREENING-only de 3.2. Usables
 en Cribado y, sujeto a warmup honesto, en el ladder normal de promoción.
 
+**Máscara de convergencia (ADR-0012) — keys que quedan en `None` con el warmup
+default actual (60 días, ver `docs/NAUTILUS_BACKTESTER_USAGE.md`).** `initialized`
+NO es lo mismo que "convergido" (ver arriba): en un cache Cribado construido por
+chunks, un indicador `initialized == True` pero cold-start-biased es un artefacto
+de borde de chunk no reproducible. Desde ADR-0012 el gate de publicación es
+`initialized AND converged` (mismo código en cache, Replay Nautilus fresco y live —
+un solo code path, sin excepción por lane). Con warmup=60d, estas keys quedan
+SIEMPRE en `None` en el cache (necesitan 78–600 días para converger, fuera de
+alcance):
+
+- `ema_4h_200` (converge a 100d)
+- `ema_1D_200` (converge a 600d)
+- `ema_1D_50` (converge a 150d)
+- `macd_1D`, `macd_signal_1D`, `macd_hist_1D` (convergen a ~78–87d)
+- `adx_1D` (converge a ~84d)
+- `changepoint_prob_1D`, `changepoint_detected_1D`, `changepoint_run_length_1D` (BOCPD, converge a 250d)
+
+En un Replay Nautilus fresco de ventana larga (varios meses+) estas mismas keys SÍ
+pueden converger si la ventana supera su umbral — el gate es el mismo, solo cambia
+cuántos bars ya se alimentaron. Tabla completa de umbrales por key/TF en
+[`docs/ADR/ADR-0012-highTF-cache-convergence-mask.md`](ADR/ADR-0012-highTF-cache-convergence-mask.md).
+
 ---
 
 ## Módulo 3.2 Depth — matriz de estado (de un vistazo)

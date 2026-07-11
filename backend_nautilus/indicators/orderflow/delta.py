@@ -152,6 +152,51 @@ class DeltaCalculator:
     def get_history(self, timeframe: str) -> list:
         return list(self._history[timeframe])
 
+    def _compute_accum_zscore(self, hist: list[dict], window_bars: int) -> float | None:
+        """PASS 2: regime-independent z-score of the trailing accum-delta window.
+
+        The raw `delta_accum_{tf}` (a.k.a. `delta_accum_24bars_{tf}` legacy
+        key) is an absolute sum — it can't tell "unusually strong buying
+        pressure for THIS regime" from "just a normal accumulation reading in
+        a high-volatility regime". This companion z-scores the current
+        trailing `window_bars`-sum against the population of trailing sums
+        observed at each PAST bar close within the retained history (bounded
+        by `_HISTORY_MAXLEN[tf]` = window_bars + 10, so the population is
+        capped at ~11 samples — small by design, O(len(hist)) per call, never
+        unbounded).
+
+        Uses prefix sums so building the whole trailing-sum series is O(n)
+        instead of O(n * window_bars).
+
+        Returns None when:
+        - there isn't yet one full `window_bars` window (n < window_bars), or
+        - fewer than 2 trailing-sum samples exist (can't estimate variance), or
+        - the population std is 0 (degenerate/constant regime — division
+          would fabricate an infinite/undefined z-score).
+        """
+        n = len(hist)
+        if n < window_bars:
+            return None
+
+        prefix = [0.0]
+        for b in hist:
+            prefix.append(prefix[-1] + b["delta"])
+
+        series = [
+            prefix[i + 1] - prefix[i + 1 - window_bars]
+            for i in range(window_bars - 1, n)
+        ]
+        if len(series) < 2:
+            return None
+
+        mean = sum(series) / len(series)
+        variance = sum((x - mean) ** 2 for x in series) / len(series)
+        std = variance ** 0.5
+        if std == 0:
+            return None
+
+        return (series[-1] - mean) / std
+
     def reset_daily(self) -> None:
         self._session_delta = 0.0
 
@@ -195,6 +240,8 @@ class DeltaCalculator:
         vol_total_nbars = sum(b["total_volume"] for b in bars)
         delta_ratio_nbars = accum / vol_total_nbars if vol_total_nbars > 0 else 0.0
 
+        accum_zscore = self._compute_accum_zscore(hist, window_bars)
+
         return {
             f"delta_{timeframe}": delta,
             f"delta_current_{timeframe}": current["delta"],
@@ -209,4 +256,5 @@ class DeltaCalculator:
             f"delta_ratio_24bars_{timeframe}": delta_ratio_nbars,
             f"delta_accum_window_{timeframe}": window_bars,     # nuevo: ventana configurada
             f"delta_accum_horizon_{timeframe}": window_label,   # nuevo: label legible ("8h", "16h", etc.)
+            f"delta_accum_zscore_{timeframe}": accum_zscore,    # PASS 2: regime-independent z-score, None if insufficient history/std==0
         }

@@ -16,6 +16,14 @@ def _load_bars(calc: CVDCalculator, tf: str, prices: list[float], cvds: list[flo
     assert len(prices) == len(cvds)
     for i, (p, c) in enumerate(zip(prices, cvds)):
         calc._history[tf].append({"timestamp": float(i), "cvd_value": c, "price": p})
+    # PASS 2 (CVD divergence cycle-scoped gate): check_divergence()/
+    # check_divergence_hidden() now also require bars_since_reset[tf] >= 10,
+    # not just len(history) >= 10 — mirrors get_cvd_percentile()'s existing
+    # cycle-scoping. This test-only helper bypasses close_period() (which
+    # normally increments bars_since_reset), so it must set it explicitly to
+    # keep representing "these bars are within a single, uninterrupted
+    # cycle" — the semantics every fixture in this file already assumes.
+    calc._bars_since_reset[tf] = len(prices)
 
 
 PRICES_HIDDEN_BULLISH_WEAK = [100, 110, 90, 105, 115, 120, 95, 108, 112, 107]

@@ -220,7 +220,7 @@ describe('CachePanel', () => {
         symbol: 'btcusdt',
         workers: 8, // default del componente
         chunk_days: 30, // default del componente
-        warmup_days: 14, // default del componente
+        warmup_days: 60, // default del componente (ADR-0012)
       })
       // build-nautilus NO lleva campo `mode`
       expect(buildCalls[0]).not.toHaveProperty('mode')
@@ -286,7 +286,7 @@ describe('CachePanel', () => {
         date_to: '2026-01-30',
         workers: 8,
         chunk_days: 30,
-        warmup_days: 14,
+        warmup_days: 60,
       })
     })
   })

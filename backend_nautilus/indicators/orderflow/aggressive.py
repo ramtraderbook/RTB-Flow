@@ -45,6 +45,16 @@ PERCENTILE_ABOVE   = 60  # top 40% — por encima del promedio
 PERCENTILE_NORMAL  = 40  # rango normal
 # < 40 → LOW — mercado en calma
 
+# PASS 2 fix: finite pure-side sentinel for `aggressive_whale_ratio`, mirroring
+# imbalance.py's PURE_SIDE_RATIO. `buy/sell if sell>0 else 0.0` collapsed an
+# all-BUY whale tape (sell_vol==0, buy_vol>0 — the strongest possible bullish
+# read) onto the exact same 0.0 as genuine "no whale activity at all"
+# (buy_vol==0 and sell_vol==0), making the two indistinguishable to any
+# consumer. Must be FINITE (JSON-safe — float("inf") breaks FastAPI's strict
+# allow_nan=False serialization) and large enough to be unambiguous against
+# any realistic two-sided ratio.
+WHALE_PURE_SIDE_RATIO = 1000.0
+
 
 def _percentile_rank(value: float, history: list[float]) -> float:
     """Percentil rank-based (0-100). Robusto contra outliers."""
@@ -572,7 +582,25 @@ class AggressiveOrderTracker:
         # add_trade/_trim_whale_*; antes era sum() sobre 5000 items por call.
         whale_buy_vol  = self._whale_buy_qty
         whale_sell_vol = self._whale_sell_qty
-        whale_ratio    = whale_buy_vol / whale_sell_vol if whale_sell_vol > 0 else 0.0
+        if whale_buy_vol == 0 and whale_sell_vol == 0:
+            # No whale activity at all → no data, not a ratio. Emitting 0.0
+            # here (as before) collided with the genuine pure-sell case
+            # (buy==0, sell>0 → buy/sell == 0.0), making "no whale activity"
+            # indistinguishable from "100% whale selling". None means "no
+            # data"; once this is None, 0.0 unambiguously means pure-sell
+            # (buy==0, sell>0) and WHALE_PURE_SIDE_RATIO unambiguously means
+            # pure-buy (sell==0, buy>0). Intentional divergence from the
+            # legacy engine (backend/indicators/orderflow/aggressive.py,
+            # in retiro) which still fabricates 0.0 for this case.
+            whale_ratio = None
+        elif whale_sell_vol > 0:
+            whale_ratio = whale_buy_vol / whale_sell_vol
+        else:
+            # Pure-side: all whale volume is on the buy side. Finite sentinel
+            # (PASS 2 fix), not the fabricated 0.0 that made this
+            # indistinguishable from "no whale activity" — see
+            # WHALE_PURE_SIDE_RATIO docstring above.
+            whale_ratio = WHALE_PURE_SIDE_RATIO
 
         if whale_buy_vol > whale_sell_vol * 1.2:
             whale_dominance = "BUY"

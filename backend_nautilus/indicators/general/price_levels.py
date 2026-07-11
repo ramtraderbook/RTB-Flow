@@ -358,7 +358,13 @@ class PriceLevelTracker:
             # code path) which still emits the old 0.0/inf sentinels.
             result[f"price_high_{period}"] = h if (h > 0 and h != -math.inf) else None
             result[f"price_low_{period}"] = lo if lo != math.inf else None
-            result[f"price_range_{period}"] = round(r, 2)
+            # PASS 2 fix: price_range_{period} still emitted the impossible
+            # 0.0 sentinel while unseeded (h<=0 or lo==inf), the same
+            # class of bug G-A-002 already fixed for price_high/price_low/
+            # price_prev_high/price_prev_low above — a real range can never
+            # be 0.0 the moment a period hasn't been observed yet. None-on-
+            # warmup contract (CLAUDE.md Fidelity) now applies uniformly.
+            result[f"price_range_{period}"] = round(r, 2) if (h > 0 and lo != math.inf) else None
 
             # Previous period levels (referencia para breakout)
             prev_h = self._prev_high[period]
@@ -367,9 +373,15 @@ class PriceLevelTracker:
             result[f"price_prev_low_{period}"] = prev_l if (prev_l > 0 and prev_l != math.inf) else None
 
             # Price position pct (solo daily, weekly, monthly)
-            if period in ("daily", "weekly", "monthly") and r > 0 and lo != math.inf:
-                pct = (price - lo) / r * 100
-                result[f"price_position_{period}_pct"] = round(pct, 1)
+            if period in ("daily", "weekly", "monthly"):
+                if r > 0 and lo != math.inf:
+                    pct = (price - lo) / r * 100
+                    result[f"price_position_{period}_pct"] = round(pct, 1)
+                else:
+                    # PASS 2 fix: explicit None when unseeded, instead of the
+                    # key being silently absent — matches the None-on-warmup
+                    # contract other keys in this method already follow.
+                    result[f"price_position_{period}_pct"] = None
 
         return result
 

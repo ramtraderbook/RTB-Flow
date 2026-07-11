@@ -59,7 +59,19 @@ CHANGEPOINT_DETECT_THRESHOLD: float = 0.5
 CHANGEPOINT_SHORT_RUN_WINDOW: int = 3
 
 # Warmup observations before the actor trusts the raw posterior-derived values.
+# Kept as an inner fail-closed floor (ADR-0012 §3): the outer convergence gate
+# (CHANGEPOINT_CONVERGE_BARS) subsumes this in practice since it is larger, but
+# the floor still applies if a caller ever constructs the detector with a
+# smaller converge_bars override.
 CHANGEPOINT_WARMUP_BARS: int = 20
+
+# ADR-0012 — BOCPD posterior memory converges at the hazard run-length lambda
+# (1 / CHANGEPOINT_HAZARD_RATE = 250 bars). Before this many observations the
+# posterior is chunk-boundary-biased (cold-start artifact): `changepoint_prob`/
+# `changepoint_detected`/`changepoint_run_length` are gated to None until
+# `n_obs >= CHANGEPOINT_CONVERGE_BARS`, closing the run_length leak where the
+# old code published `n_obs - 1` (a chunk-relative artifact) during warmup.
+CHANGEPOINT_CONVERGE_BARS: int = 250
 
 # Publish throttle (gates registry.set only — never the posterior update).
 CHANGEPOINT_PUBLISH_THROTTLE_MS: int = 500
@@ -116,6 +128,7 @@ class ChangepointDetector:
         detect_threshold: float = CHANGEPOINT_DETECT_THRESHOLD,
         warmup_bars: int = CHANGEPOINT_WARMUP_BARS,
         short_run_window: int = CHANGEPOINT_SHORT_RUN_WINDOW,
+        converge_bars: int = CHANGEPOINT_CONVERGE_BARS,
     ) -> None:
         self._hazard_rate = hazard_rate
         self._log_h = math.log(hazard_rate)
@@ -125,6 +138,7 @@ class ChangepointDetector:
         self._detect_threshold = detect_threshold
         self._warmup_bars = warmup_bars
         self._short_run_window = short_run_window
+        self._converge_bars = converge_bars
 
         self._states: dict[str, _TfState] = {}
 
@@ -247,7 +261,15 @@ class ChangepointDetector:
         if state is None:
             return {}
 
-        if state.n_obs < self._warmup_bars:
+        # ADR-0012: outer convergence gate (posterior memory ~= hazard
+        # run-length lambda). Subsumes CHANGEPOINT_WARMUP_BARS (kept as an
+        # inner fail-closed floor — max() so a smaller converge_bars override
+        # never bypasses it). ALL THREE keys are gated: publishing
+        # `changepoint_run_length_{tf} = n_obs - 1` during warmup used to leak
+        # a chunk-relative artifact (bars-since-CHUNK-START, not a meaningful
+        # regime-run-length reading) — closed here per ADR-0012 §3.
+        effective_gate = max(self._warmup_bars, self._converge_bars)
+        if state.n_obs < effective_gate:
             # Round-2 Judgment-Day fix: publish None (NOT 0.0/False) for the
             # probability/detected pair during warmup — fail CLOSED, not
             # fail-open. `TriggerEvaluator._evaluate_condition` (backend_nautilus/
@@ -258,14 +280,10 @@ class ChangepointDetector:
             # make a calm-regime filter like `changepoint_prob_5m < 0.3`
             # evaluate vacuously TRUE for the first `warmup_bars` observations
             # of each timeframe — a signal firing on ABSENCE of evidence.
-            # `changepoint_run_length_{tf}` is left as a real bars-since-start
-            # count (0-indexed) — it is a meaningful, non-vacuous quantity
-            # during warmup, not a probability/verdict, so there is no
-            # fail-open footgun to close here.
             return {
                 f"changepoint_prob_{tf}": None,
                 f"changepoint_detected_{tf}": None,
-                f"changepoint_run_length_{tf}": state.n_obs - 1,
+                f"changepoint_run_length_{tf}": None,
             }
 
         # changepoint_prob = P(r_t <= k) — posterior mass on SHORT run-lengths,

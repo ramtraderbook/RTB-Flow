@@ -114,7 +114,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument(
         "--warmup-days",
         type=int,
-        default=14,
+        default=60,  # ADR-0012 — matches build_cache_nautilus.py default
         help="Passed through to build_cache_nautilus.py --warmup-days.",
     )
     p.add_argument(
@@ -311,7 +311,7 @@ def _run_child_build(
     Returns the child's exit code (0 = success).
     """
     child_script = os.path.join(PROJECT_ROOT, "scripts", "build_cache_nautilus.py")
-    warmup_days = getattr(args, "warmup_days", 14)
+    warmup_days = getattr(args, "warmup_days", 60)  # ADR-0012
     cmd = [
         sys.executable,
         child_script,
@@ -420,7 +420,7 @@ def run_driver(
     range_days: int = 30,
     *,
     chunk_days: int = 30,
-    warmup_days: int = 14,
+    warmup_days: int = 60,  # ADR-0012
     workers: int = 4,
     symbol: str = "btcusdt",
     spot_check: bool = False,

@@ -258,7 +258,7 @@ def build_nautilus_cache(
     strategy_name: str | None = None,
     strategies_dir: str = "",
     chunk_days: int = 30,
-    warmup_days: int = 14,
+    warmup_days: int = 60,  # ADR-0012 — see scripts/build_cache_nautilus.py --warmup-days
     execution_mode: str = "compat_fixed_slippage",
     imbalance_warmup_enabled: bool = False,
     imbalance_warmup_lookback_days: int = 0,
