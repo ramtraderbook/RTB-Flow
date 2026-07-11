@@ -3,7 +3,8 @@
 Subprocess entrypoint — runs under .venv-nautilus, physically isolated from the
 main FastAPI process.  Reads a pending generator run from the SQLite DB, evaluates
 all generated strategies via the Nautilus-native cache, writes FitnessResult rows
-tagged result_class='SCREENING', and exits.
+tagged result_class (usually 'SCREENING', but 'UNRELIABLE'/'INVALID' survive into
+the DB unchanged — JD-A-005 — so a ranking consumer can exclude them), and exits.
 
 Invocation (from generator_routes.py):
     {NAUTILUS_VENV_PATH} -m backend_nautilus.generator.nautilus_batch_worker \\
@@ -149,7 +150,10 @@ def _save_results(
                 json.dumps(fitness_d, default=str),
                 json.dumps(r.equity_curve),
                 now,
-                r.result_class,  # always "SCREENING"
+                r.result_class,  # usually "SCREENING", but UNRELIABLE/INVALID
+                                  # survive into the DB unchanged (JD-A-005 —
+                                  # see the comment above cache_result_class
+                                  # assignment further down in this file)
             ),
         )
 
@@ -236,8 +240,11 @@ def _apply_eval_integrity(result, metrics: dict) -> None:
     eval_clean == True, while still carrying partial/dead metrics. Demotion
     must therefore ALSO trigger on result.result_class (or
     metrics["result_class"]) being "INVALID" or "UNRELIABLE", independently of
-    eval_clean — both reasons can apply and are appended separately. SCREENING
-    is never demoted by this function.
+    eval_clean — both reasons can apply and are appended separately.
+    result_class == "SCREENING" is never a demotion trigger BY ITSELF (only
+    "INVALID"/"UNRELIABLE" are) — but a SCREENING result IS still demoted
+    when eval_clean is False, via the first check above. Demotion is never
+    skipped purely because result_class happens to be "SCREENING".
     """
     result_class = getattr(result, "result_class", None) or metrics.get("result_class")
     reasons: list[str] = []
