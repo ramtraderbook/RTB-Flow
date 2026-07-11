@@ -66,6 +66,17 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--chunk-days", type=int, default=30, help="Days per continuous chunk. Default: 30")
     p.add_argument("--warmup-days", type=int, default=14, help="Warmup days before each chunk. Default: 14")
     p.add_argument(
+        "--warmup-before-from",
+        type=int,
+        default=0,
+        help=(
+            "Inject N warmup days BEFORE --from into chunk 0. Used by the range "
+            "driver so a continuation sub-range's first chunk seeds WARM, "
+            "matching a direct contiguous CLI build. Default 0 = cold chunk 0 "
+            "(true range edge)."
+        ),
+    )
+    p.add_argument(
         "--imbalance-warmup-days",
         type=int,
         default=0,
@@ -666,9 +677,17 @@ def main() -> None:
     if args.strategy:
         print(f"  Strategy hint: {args.strategy} (metadata only; cache remains full canonical)")
 
-    chunks, chunk_warmup_counts = _chunk_days(days, args.chunk_days, args.warmup_days, return_warmup_counts=True)
+    chunks, chunk_warmup_counts = _chunk_days(
+        days,
+        args.chunk_days,
+        args.warmup_days,
+        return_warmup_counts=True,
+        warmup_before_first=args.warmup_before_from,
+    )
     workers = max(1, args.workers)
     print(f"  Chunks:  {len(chunks)} (chunk={args.chunk_days}d, warmup={args.warmup_days}d)")
+    if args.warmup_before_from > 0:
+        print(f"  Chunk-0 warmup: {args.warmup_before_from}d injected before --from (continuation range)")
     print(f"  Workers: {workers}")
 
     if args.dry_run:

@@ -92,3 +92,75 @@ def test_chunk_zero_no_warmup_when_warmup_disabled():
     assert len(chunks[0]) == 5
     assert len(chunks[1]) == 5
     assert warmup_counts == [0, 0]
+
+
+# ── R1-001 — warmup_before_first (range-driver continuation fix) ──────────
+
+
+def test_default_call_byte_identical_to_before_warmup_before_first():
+    """warmup_before_first defaults to 0 — must NOT change existing behavior
+    at all (chunk 0 stays cold, chunks 1+ unaffected)."""
+    days = _days("2026-03-01", "2026-03-10")
+    chunks_default, counts_default = _chunk_days(
+        days, chunk_size=5, warmup=3, return_warmup_counts=True
+    )
+    chunks_explicit_zero, counts_explicit_zero = _chunk_days(
+        days, chunk_size=5, warmup=3, return_warmup_counts=True, warmup_before_first=0
+    )
+    assert chunks_default == chunks_explicit_zero
+    assert counts_default == counts_explicit_zero
+    assert counts_default[0] == 0
+
+
+def test_warmup_before_first_injects_prefix_into_chunk_zero():
+    """warmup_before_first > 0 must inject a leading warmup prefix into chunk 0,
+    computed identically to the i>0 branch (continuous backward from chunk 0's
+    first requested day), and warmup_counts[0] must reflect it."""
+    days = _days("2026-03-01", "2026-03-10")  # 10 days
+    chunks, counts = _chunk_days(
+        days, chunk_size=5, warmup=3, return_warmup_counts=True, warmup_before_first=14
+    )
+
+    chunk0 = chunks[0]
+    # 14 warmup days + 5 requested days = 19 total.
+    assert len(chunk0) == 19
+    assert counts[0] == 14
+    # Warmup days are the 14 days immediately preceding 2026-03-01, i.e.
+    # 2026-02-15 .. 2026-02-28.
+    assert chunk0[0][0] == "2026-02-15"
+    assert chunk0[13][0] == "2026-02-28"
+    assert chunk0[14][0] == "2026-03-01"  # first requested day, unshifted
+    assert chunk0[-1][0] == "2026-03-05"
+
+
+def test_warmup_before_first_leaves_chunks_one_plus_unchanged():
+    """Chunks i>=1 must be IDENTICAL whether or not warmup_before_first is set —
+    only chunk 0 is affected."""
+    days = _days("2026-03-01", "2026-03-10")
+    chunks_a, counts_a = _chunk_days(days, chunk_size=5, warmup=3, return_warmup_counts=True)
+    chunks_b, counts_b = _chunk_days(
+        days, chunk_size=5, warmup=3, return_warmup_counts=True, warmup_before_first=14
+    )
+
+    assert chunks_a[1:] == chunks_b[1:]
+    assert counts_a[1:] == counts_b[1:]
+    # Only chunk 0 differs.
+    assert chunks_a[0] != chunks_b[0]
+    assert counts_a[0] != counts_b[0]
+
+
+def test_warmup_before_first_single_chunk_branch():
+    """chunk_size<=0 collapses to one chunk (CLI-only branch) — warmup_before_first
+    must still inject a prefix into that single chunk and set its count."""
+    days = _days("2026-03-01", "2026-03-05")  # 5 days
+    chunks, counts = _chunk_days(
+        days, chunk_size=0, warmup=0, return_warmup_counts=True, warmup_before_first=3
+    )
+
+    assert len(chunks) == 1
+    assert counts == [3]
+    chunk0 = chunks[0]
+    assert len(chunk0) == 8  # 3 warmup + 5 requested
+    assert chunk0[0][0] == "2026-02-26"
+    assert chunk0[2][0] == "2026-02-28"
+    assert chunk0[3][0] == "2026-03-01"

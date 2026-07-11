@@ -285,12 +285,28 @@ def _fold_chunk_report(status: dict[str, Any], report: dict[str, Any] | None) ->
 # ── child build ───────────────────────────────────────────────────────────────
 
 
-def _run_child_build(range_from: str, range_to: str, args: argparse.Namespace) -> int:
+def _run_child_build(
+    range_from: str, range_to: str, args: argparse.Namespace, *, is_continuation: bool = False
+) -> int:
     """Invoke build_cache_nautilus.py for [range_from, range_to] as a subprocess.
+
+    Args:
+        is_continuation: True for every sub-range EXCEPT the first (index 0).
+            R1-001 fix: a continuation sub-range's "chunk 0" is actually an
+            INTERIOR boundary of the OVERALL requested span — a direct
+            contiguous CLI build spanning the whole range would reach it
+            WARM (with the configured warmup-days prefix), never cold. Only
+            the FIRST sub-range's chunk 0 is a true edge of the requested
+            span and must stay cold. When True (and warmup_days > 0), pass
+            ``--warmup-before-from <warmup_days>`` so the child's chunk 0
+            seeds warm, matching a direct contiguous build byte-for-byte.
+            If the warmup-window parquet is missing, the child already
+            degrades honestly (G6 — warmup_days_achieved/_degraded metadata).
 
     Returns the child's exit code (0 = success).
     """
     child_script = os.path.join(PROJECT_ROOT, "scripts", "build_cache_nautilus.py")
+    warmup_days = getattr(args, "warmup_days", 14)
     cmd = [
         sys.executable,
         child_script,
@@ -300,9 +316,11 @@ def _run_child_build(range_from: str, range_to: str, args: argparse.Namespace) -
         "--data-dir", str(getattr(args, "data_dir", "")),
         "--symbol", str(getattr(args, "symbol", "btcusdt")),
         "--chunk-days", str(getattr(args, "chunk_days", 30)),
-        "--warmup-days", str(getattr(args, "warmup_days", 14)),
+        "--warmup-days", str(warmup_days),
         "--workers", str(getattr(args, "workers", 4)),
     ]
+    if is_continuation and warmup_days > 0:
+        cmd.extend(["--warmup-before-from", str(warmup_days)])
     if getattr(args, "force", False):
         cmd.append("--force")
     if getattr(args, "verbose", False):
@@ -493,7 +511,7 @@ def run_driver(
         status["last_progress_utc"] = datetime.now(timezone.utc).isoformat()
         _write_status(cache_dir, status)
 
-        returncode = _run_child_build(range_from, range_to, args)
+        returncode = _run_child_build(range_from, range_to, args, is_continuation=i > 0)
 
         # R3: read and fold per-chunk honesty report regardless of exit code.
         # If the file is absent or corrupt, _fold_chunk_report increments
