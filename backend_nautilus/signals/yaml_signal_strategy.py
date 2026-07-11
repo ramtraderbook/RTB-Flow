@@ -1283,15 +1283,21 @@ class YAMLSignalStrategy(Strategy):
         guard is backtest-only to keep that asymmetry intact.
 
         JD-B-001 fix: this runs UNSCOPED (no module skip) in both the replay's
-        on_start AND the Cribado cache lane (`_build_strategy_context`), so the
-        two lanes classify a strategy identically. Depth `module: "depth"`
-        exit_conditions are NOT special-cased: any strategy that can reach this
-        check with a depth exit_condition already has depth genuinely inactive
-        (ported-depth strategies referencing DOM/WALLS/STACKING/EXHAUSTION are
-        pre-blocked upstream by `_raise_if_depth_actors_required` before any
-        cache load; only unported-depth-indicator strategies, e.g. pulling/
-        spoofing/layering, reach here) — flagging INVALID is the same terminal
-        classification a fresh replay assigns at t=0, not a false abort.
+        on_start AND the Cribado cache lane (`_build_strategy_context`), so a
+        strategy that reaches this check gets the SAME terminal classification
+        in either lane. The check raises only when the module is inactive
+        (`get_module(cond.module) is None`):
+          - In the REPLAY lane, a ported-depth strategy reaches here with depth
+            ACTIVE (depth_actor_trust_tiers non-empty) and passes — it runs.
+          - In the CACHE lane, depth is ALWAYS inactive (the cache carries no
+            depth data) AND ported-depth strategies are pre-blocked upstream by
+            `_raise_if_depth_actors_required` before any cache load — so the
+            ONLY depth-exit strategies that reach here in the cache lane are
+            UNPORTED ones (e.g. pulling/spoofing/layering, which map to no
+            actor). Those have depth inactive in the replay lane TOO (empty
+            depth_actor_trust_tiers), so the replay rejects them at t=0 as well.
+        Hence flagging INVALID here is parity with the fresh replay, not a
+        false abort — depth is never special-cased.
         """
         te = self._trigger_evaluator
         if te is None or not getattr(te, "_backtest_mode", False):

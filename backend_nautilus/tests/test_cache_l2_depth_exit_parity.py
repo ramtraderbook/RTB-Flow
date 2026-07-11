@@ -124,7 +124,7 @@ def test_unported_depth_indicator_maps_to_no_actor(strategies_dir):
     )
 
 
-def test_depth_guard_does_not_block_unported_depth_strategy(strategies_dir, monkeypatch):
+def test_depth_guard_does_not_block_unported_depth_strategy(strategies_dir):
     """_raise_if_depth_actors_required must NOT reject this strategy (unlike
     a PORTED-depth strategy such as momentum_long/dom_imbalance_pct) — it
     sails through to _build_strategy_context/L2, which is the point of this
@@ -159,7 +159,9 @@ def test_cache_lane_classifies_unported_depth_exit_as_invalid_like_replay(strate
     assert ctx.invalid_strategy is True
     assert ctx.invalid_error is not None
     assert "depth" in ctx.invalid_error
-    assert STRATEGY_NAME.lower() in ctx.invalid_error.lower() or "depth" in ctx.invalid_error
+    # The message must name WHY it was rejected — an exit_condition on an
+    # inactive module — not just mention "depth" incidentally.
+    assert "exit_condition" in ctx.invalid_error
 
 
 def test_fresh_replay_on_start_raises_the_same_error(strategies_dir):
