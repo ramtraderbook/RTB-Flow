@@ -839,3 +839,72 @@ def test_perf() -> None:
 
     print(f"\nMultiPeriodVWAPCalculator: {n} trades in {elapsed:.2f}s")
     assert elapsed < 5.0, f"Performance too slow: {elapsed:.2f}s > 5.0s for {n} trades"
+
+
+# ---------------------------------------------------------------------------
+# G-A-005 — duplicated unguarded division in _seed() must not crash on a
+# zero-volume anchor week/month.
+# ---------------------------------------------------------------------------
+
+@pytest.fixture
+def _zero_volume_anchor_klines(monkeypatch):
+    """Monkeypatch aggregate_klines_1h/1d so the anchor week AND anchor month
+    both have zero total volume — this used to raise ZeroDivisionError from
+    a duplicated, UNGUARDED `calc.vwap_weekly = round(pv_w / v_w, 2)` /
+    `calc.vwap_monthly = round(pv_m / v_m, 2)` re-assignment that sat right
+    after the correctly-guarded `if v_w > 0:` / `if v_m > 0:` block."""
+    import backend_nautilus.indicators.general.vwap_multiperiod_actor as mod
+
+    anchor_ms = 1_773_100_800_000  # 2026-03-10 00:00:00 UTC (within the anchor week/month)
+
+    def _fake_aggregate_klines_1h(data_dir, replay_start_ms):
+        # Single 1h kline in the anchor week/month with ZERO volume.
+        return [{
+            "timestamp": anchor_ms,
+            "open": 68000.0, "high": 68000.0, "low": 68000.0, "close": 68000.0,
+            "volume": 0.0,
+        }]
+
+    def _fake_aggregate_klines_1d(data_dir, replay_start_ms):
+        return [{
+            "timestamp": anchor_ms,
+            "open": 68000.0, "high": 68000.0, "low": 68000.0, "close": 68000.0,
+            "volume": 0.0,
+        }]
+
+    monkeypatch.setattr(mod, "aggregate_klines_1h", _fake_aggregate_klines_1h)
+    monkeypatch.setattr(mod, "aggregate_klines_1d", _fake_aggregate_klines_1d)
+    return anchor_ms
+
+
+def test_seed_zero_volume_anchor_week_no_crash(_zero_volume_anchor_klines) -> None:
+    """A zero-volume anchor week must not raise ZeroDivisionError during
+    _seed() — vwap_weekly should stay None (never seeded), not crash."""
+    anchor_ms = _zero_volume_anchor_klines
+    registry = RegistryAdapter()
+
+    # _make_actor() calls on_start() -> _seed() internally is NOT wired
+    # through on_start for VwapMultiperiodActor (seed is called explicitly
+    # by the runner) — call _seed() directly here to isolate the bug.
+    actor = VwapMultiperiodActor(
+        registry=registry,
+        data_dir=MASTER_DATA,
+        replay_start_ms=anchor_ms,
+    )
+    clock = TestClock()
+    msgbus = MessageBus(trader_id=TraderId("ZERO-VOL-TESTER"), clock=clock)
+    cache = TestComponentStubs.cache()
+    portfolio = TestComponentStubs.portfolio()
+    actor.register_base(portfolio=portfolio, msgbus=msgbus, cache=cache, clock=clock)
+
+    # Must not raise ZeroDivisionError.
+    actor._seed()
+
+    assert actor._calc.vwap_weekly is None, (
+        f"vwap_weekly must stay None for a zero-volume anchor week (never "
+        f"validly seeded), got {actor._calc.vwap_weekly!r}"
+    )
+    assert actor._calc.vwap_monthly is None, (
+        f"vwap_monthly must stay None for a zero-volume anchor month (never "
+        f"validly seeded), got {actor._calc.vwap_monthly!r}"
+    )

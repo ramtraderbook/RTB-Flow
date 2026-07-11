@@ -1424,3 +1424,24 @@ def _gen_trades(n: int, rng: random.Random) -> list[dict]:
             "timestamp_ms": 0,  # overridden in test
         })
     return trades
+
+
+# ---------------------------------------------------------------------------
+# OF1-A-010 — `pd` referenced in a type annotation but never imported.
+# ---------------------------------------------------------------------------
+
+class TestPdTypeAnnotationImported:
+    def test_get_type_hints_does_not_raise_nameerror(self):
+        """_seed_tf_from_df(self, tf, df: pd.DataFrame, now_ms) referenced
+        `pd` without an import. Harmless under `from __future__ import
+        annotations` (annotations are strings, evaluated lazily), but
+        `typing.get_type_hints()` forces evaluation and would raise
+        NameError: name 'pd' is not defined. Regression guard: resolving
+        type hints for this method must not raise."""
+        import typing
+
+        import backend_nautilus.indicators.orderflow.cvd_actor as mod
+
+        # Must not raise NameError.
+        hints = typing.get_type_hints(mod.CVDActor._seed_tf_from_df)
+        assert "df" in hints

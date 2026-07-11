@@ -931,7 +931,9 @@ def build_registry_and_actors(
     # ── 4. GeneralAccumulatorsActor ───────────────────────────────────────────
     if verbose:
         print("[RUNNER] Seeding GeneralAccumulatorsActor...", flush=True)
-    gen_accum_actor = reg(GeneralAccumulatorsActor(registry=registry, data_dir=data_dir))
+    gen_accum_actor = reg(GeneralAccumulatorsActor(
+        registry=registry, data_dir=data_dir, replay_start_ms=replay_start_ms,
+    ))
     gen_accum_actor._setup_bar_types()
     gen_accum_actor._seed_all(replay_start_ms)
 
@@ -1459,7 +1461,7 @@ def build_raw_actors_and_strategy(
         ("VWAPActor", VWAPActor(registry=registry, data_dir=data_dir, replay_start_ms=replay_start_ms)),
         ("OHLCVActor", OHLCVActor(registry=registry, data_dir=data_dir)),
         ("BarStatsActor", BarStatsActor(registry=registry, data_dir=data_dir)),
-        ("GeneralAccumulatorsActor", GeneralAccumulatorsActor(registry=registry, data_dir=data_dir)),
+        ("GeneralAccumulatorsActor", GeneralAccumulatorsActor(registry=registry, data_dir=data_dir, replay_start_ms=replay_start_ms)),
         # live_mode=True → date_from_ms=0 seeds all available OI history for maximum
         # warmup (live REST polling supplements from here). Backtest uses replay_start_ms
         # to avoid seeding OI data beyond the replay window. ONE intentional difference.

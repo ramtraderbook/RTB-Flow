@@ -352,3 +352,76 @@ def test_confirm_tf_subscription() -> None:
     assert subscribed_tfs == {"5m", "15m", "1h"}, f"Unexpected bar subscriptions: {subscribed_tfs}"
     assert "4h" not in subscribed_tfs
     assert "1D" not in subscribed_tfs
+
+
+# ---------------------------------------------------------------------------
+# G-A-002 — price_low/high/prev_low/prev_high emit None (not an impossible
+# sentinel) while a period has not yet observed a real rollover.
+# ---------------------------------------------------------------------------
+
+def test_first_update_unseeded_period_prev_levels_are_none() -> None:
+    """First-ever update() on an unseeded period: price_prev_low_quarterly
+    and price_prev_high_quarterly must be None (not math.inf / 0.0).
+
+    Regression: _low inits to math.inf; the pre-fix guard on
+    price_prev_low_{period} only checked `prev_l > 0` (True for math.inf too,
+    since inf > 0), so an unseeded quarterly/etc. period emitted an
+    impossible inf price until the next real rollover (up to a quarter
+    later). price_prev_high_{period} used to sentinel to 0.0 instead of None.
+    """
+    tracker = PriceLevelTracker()
+    ind = tracker.update(68000.0, 1_773_014_400_000)
+
+    assert ind["price_prev_low_quarterly"] is None, (
+        f"price_prev_low_quarterly should be None on first-ever update "
+        f"(unseeded period), got {ind['price_prev_low_quarterly']!r}"
+    )
+    assert ind["price_prev_high_quarterly"] is None, (
+        f"price_prev_high_quarterly should be None on first-ever update "
+        f"(unseeded period), got {ind['price_prev_high_quarterly']!r}"
+    )
+    # Same contract for the other long-horizon periods that haven't rolled
+    # over yet either.
+    for period in ("semiannual", "annual"):
+        assert ind[f"price_prev_low_{period}"] is None, (
+            f"price_prev_low_{period} should be None before any rollover, "
+            f"got {ind[f'price_prev_low_{period}']!r}"
+        )
+        assert ind[f"price_prev_high_{period}"] is None, (
+            f"price_prev_high_{period} should be None before any rollover, "
+            f"got {ind[f'price_prev_high_{period}']!r}"
+        )
+
+
+def test_current_period_low_high_populated_after_first_update() -> None:
+    """price_low_{period}/price_high_{period} for the CURRENT (active)
+    period must reflect the observed price, never the math.inf/0.0 init
+    sentinel, once at least one update() has been observed."""
+    tracker = PriceLevelTracker()
+    ind = tracker.update(68000.0, 1_773_014_400_000)
+
+    assert ind["price_low_daily"] == pytest.approx(68000.0)
+    assert ind["price_high_daily"] == pytest.approx(68000.0)
+
+
+def test_prev_low_becomes_none_across_rollover_of_never_seen_period() -> None:
+    """A period rollover on a tracker that has ONLY ever seen this single
+    period occurrence (so _low was still math.inf at rollover time) must
+    still emit None for price_prev_low, not leak the math.inf sentinel."""
+    tracker = PriceLevelTracker()
+    # First observation inside daily period D1.
+    tracker.update(68000.0, 1_773_014_400_000)  # 2026-01-06 00:00:00 UTC daily period start
+
+    # Force a daily rollover by jumping to the next day. Weekly/monthly/etc.
+    # will NOT roll over here (still same week/month), so their _low is still
+    # a real observed value from D1 — but the DAILY period rolls, and its
+    # prev_low should be the D1 observed low (68000.0), not None or inf,
+    # since daily WAS observed in D1.
+    ind2 = tracker.update(69000.0, 1_773_014_400_000 + 86_400_000)  # +1 day
+    assert ind2["price_prev_low_daily"] == pytest.approx(68000.0), (
+        f"price_prev_low_daily should carry the D1 observed low (68000.0) "
+        f"after rollover, got {ind2['price_prev_low_daily']!r}"
+    )
+    # Quarterly/annual haven't rolled over and still haven't observed a full
+    # prior period, so they remain None (guard against inf sentinel leak).
+    assert ind2["price_prev_low_quarterly"] is None
