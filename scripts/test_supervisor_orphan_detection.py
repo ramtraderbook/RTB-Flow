@@ -578,7 +578,7 @@ class TestRestartBackendTrackedPidRevalidation:
         monkeypatch.setattr("scripts.supervisor.time.sleep", lambda s: None)
         monkeypatch.setattr(
             "scripts.supervisor._start_uvicorn",
-            lambda: type("FakeProc", (), {"pid": 99999})(),
+            lambda *a, **k: type("FakeProc", (), {"pid": 99999})(),
         )
         monkeypatch.setattr(
             "scripts.supervisor._wait_for_backend",
@@ -639,7 +639,7 @@ class TestRestartBackendTrackedPidRevalidation:
         monkeypatch.setattr("scripts.supervisor.time.sleep", lambda s: None)
         monkeypatch.setattr(
             "scripts.supervisor._start_uvicorn",
-            lambda: type("FakeProc", (), {"pid": 99999})(),
+            lambda *a, **k: type("FakeProc", (), {"pid": 99999})(),
         )
         monkeypatch.setattr(
             "scripts.supervisor._wait_for_backend",

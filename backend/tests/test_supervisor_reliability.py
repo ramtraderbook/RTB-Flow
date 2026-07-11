@@ -464,7 +464,7 @@ class TestRestartBackendSafety:
         monkeypatch.setattr("scripts.supervisor.time.sleep", lambda seconds: None)
         monkeypatch.setattr(
             "scripts.supervisor._start_uvicorn",
-            lambda: start_calls.append("start") or SimpleNamespace(pid=77777),
+            lambda *a, **k: start_calls.append("start") or SimpleNamespace(pid=77777),
         )
         monkeypatch.setattr(
             "scripts.supervisor._wait_for_backend",
@@ -501,7 +501,7 @@ class TestRestartBackendSafety:
         monkeypatch.setattr("scripts.supervisor._is_pid_trusted_backend", lambda pid: True)
         monkeypatch.setattr("scripts.supervisor._kill_pid", lambda pid, tree=False: kill_calls.append(pid))
         monkeypatch.setattr("scripts.supervisor._kill_all_rtb_backends", lambda exclude_pid=None: kill_calls.append(("orphans", exclude_pid)) or 1)
-        monkeypatch.setattr("scripts.supervisor._start_uvicorn", lambda: (_ for _ in ()).throw(AssertionError("must not start uvicorn")))
+        monkeypatch.setattr("scripts.supervisor._start_uvicorn", lambda *a, **k: (_ for _ in ()).throw(AssertionError("must not start uvicorn")))
         # Fix C: an aborted restart re-ensures the recorders confirm_stop stopped.
         # W7: TODO abort settle-pollea antes del ensure — acá el stop ya asentó.
         monkeypatch.setattr("scripts.supervisor._wait_recorders_stop_settled", lambda max_wait_s=20.0: True)
@@ -547,7 +547,7 @@ class TestRestartBackendSafety:
         monkeypatch.setattr("scripts.supervisor._kill_pid", lambda pid, tree=False: events.append(("kill-pid", pid)))
         monkeypatch.setattr("scripts.supervisor._kill_all_rtb_backends", lambda exclude_pid=None: 0)
         monkeypatch.setattr("scripts.supervisor.time.sleep", lambda s: None)
-        monkeypatch.setattr("scripts.supervisor._start_uvicorn", lambda: events.append("start") or SimpleNamespace(pid=99999))
+        monkeypatch.setattr("scripts.supervisor._start_uvicorn", lambda *a, **k: events.append("start") or SimpleNamespace(pid=99999))
         monkeypatch.setattr("scripts.supervisor._wait_for_backend", lambda max_wait_s, backend_pid=None: True)
         monkeypatch.setattr("scripts.supervisor._record_restart_attempt", lambda state, reason=None: recorded.append(reason))
         monkeypatch.setattr(
@@ -592,7 +592,7 @@ class TestRestartBackendSafety:
         monkeypatch.setattr("scripts.supervisor._kill_pid", lambda pid, tree=False: None)
         monkeypatch.setattr("scripts.supervisor._kill_all_rtb_backends", lambda exclude_pid=None: 0)
         monkeypatch.setattr("scripts.supervisor.time.sleep", lambda s: None)
-        monkeypatch.setattr("scripts.supervisor._start_uvicorn", lambda: SimpleNamespace(pid=99999))
+        monkeypatch.setattr("scripts.supervisor._start_uvicorn", lambda *a, **k: SimpleNamespace(pid=99999))
         monkeypatch.setattr("scripts.supervisor._wait_for_backend", lambda max_wait_s, backend_pid=None: False)  # relaunch FAILS
         monkeypatch.setattr("scripts.supervisor._record_restart_attempt", lambda state, reason=None: None)
 
@@ -624,7 +624,7 @@ class TestRestartBackendSafety:
         monkeypatch.setattr("scripts.supervisor._kill_pid", lambda pid, tree=False: None)
         monkeypatch.setattr("scripts.supervisor._kill_all_rtb_backends", lambda exclude_pid=None: 0)
         monkeypatch.setattr("scripts.supervisor.time.sleep", lambda s: None)
-        monkeypatch.setattr("scripts.supervisor._start_uvicorn", lambda: SimpleNamespace(pid=99999))
+        monkeypatch.setattr("scripts.supervisor._start_uvicorn", lambda *a, **k: SimpleNamespace(pid=99999))
         monkeypatch.setattr("scripts.supervisor._wait_for_backend", lambda max_wait_s, backend_pid=None: False)  # later stage FAILS
         monkeypatch.setattr("scripts.supervisor._record_restart_attempt", lambda state, reason=None: None)
 
@@ -651,7 +651,7 @@ class TestRestartBackendSafety:
         monkeypatch.setattr("scripts.supervisor._kill_pid", lambda pid, tree=False: None)
         monkeypatch.setattr("scripts.supervisor._kill_all_rtb_backends", lambda exclude_pid=None: 0)
         monkeypatch.setattr("scripts.supervisor.time.sleep", lambda s: None)
-        monkeypatch.setattr("scripts.supervisor._start_uvicorn", lambda: SimpleNamespace(pid=88888))
+        monkeypatch.setattr("scripts.supervisor._start_uvicorn", lambda *a, **k: SimpleNamespace(pid=88888))
         monkeypatch.setattr("scripts.supervisor._wait_for_backend", lambda max_wait_s, backend_pid=None: True)
         monkeypatch.setattr("scripts.supervisor._record_restart_attempt", lambda state, reason=None: None)
 
@@ -1292,7 +1292,7 @@ class TestNoResponseBackoff:
             "scripts.supervisor._restart_backend",
             lambda current, initial_startup=False, reason=None: restart_calls.append((dict(current), initial_startup, reason)),
         )
-        monkeypatch.setattr("scripts.supervisor._start_uvicorn", lambda: (_ for _ in ()).throw(AssertionError("must not start uvicorn")))
+        monkeypatch.setattr("scripts.supervisor._start_uvicorn", lambda *a, **k: (_ for _ in ()).throw(AssertionError("must not start uvicorn")))
         monkeypatch.setattr(
             "scripts.supervisor._ensure_frontend",
             lambda current: setattr(supervisor, "_stop_flag", True),
@@ -1364,7 +1364,7 @@ class TestNoResponseBackoff:
             "scripts.supervisor._restart_backend",
             lambda current, initial_startup=False, reason=None: restart_calls.append((dict(current), initial_startup, reason)),
         )
-        monkeypatch.setattr("scripts.supervisor._start_uvicorn", lambda: (_ for _ in ()).throw(AssertionError("must not start uvicorn")))
+        monkeypatch.setattr("scripts.supervisor._start_uvicorn", lambda *a, **k: (_ for _ in ()).throw(AssertionError("must not start uvicorn")))
         monkeypatch.setattr("scripts.supervisor._ensure_frontend", lambda current: None)
         monkeypatch.setattr("scripts.supervisor._ensure_recorder", lambda current: True)
         monkeypatch.setattr("scripts.supervisor._graceful_shutdown", lambda current: None)
@@ -3223,7 +3223,7 @@ class TestTrustBeforeHealthQuery:
         monkeypatch.setattr("scripts.supervisor._is_pid_trusted_backend", lambda pid: False)
         monkeypatch.setattr("scripts.supervisor._get", forbidden_get)
         monkeypatch.setattr("scripts.supervisor._restart_backend", lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("must not restart")))
-        monkeypatch.setattr("scripts.supervisor._start_uvicorn", lambda: (_ for _ in ()).throw(AssertionError("must not start uvicorn")))
+        monkeypatch.setattr("scripts.supervisor._start_uvicorn", lambda *a, **k: (_ for _ in ()).throw(AssertionError("must not start uvicorn")))
         monkeypatch.setattr("scripts.supervisor._ensure_frontend", lambda current: setattr(supervisor, "_stop_flag", True))
         monkeypatch.setattr("scripts.supervisor._ensure_recorder", lambda current: (_ for _ in ()).throw(AssertionError("must not touch recorder")))
         monkeypatch.setattr("scripts.supervisor._graceful_shutdown", lambda current: None)
@@ -3877,7 +3877,7 @@ class TestBackendStartupBudgets:
         monkeypatch.setattr("scripts.supervisor._find_rtb_backend_pids", lambda exclude_pid=None: [])
         monkeypatch.setattr("scripts.supervisor._kill_all_rtb_backends", lambda exclude_pid=None: 0)
         monkeypatch.setattr("scripts.supervisor.time.sleep", lambda seconds: None)
-        monkeypatch.setattr("scripts.supervisor._start_uvicorn", lambda: SimpleNamespace(pid=77777))
+        monkeypatch.setattr("scripts.supervisor._start_uvicorn", lambda *a, **k: SimpleNamespace(pid=77777))
         monkeypatch.setattr("scripts.supervisor._record_restart_attempt", lambda state, reason=None: None)
 
         def _capture_wait(max_wait_s, backend_pid=None):
@@ -4512,7 +4512,7 @@ class TestRestartBackendPersistsPidBeforeWait:
         monkeypatch.setattr("scripts.supervisor.time.sleep", lambda seconds: None)
         monkeypatch.setattr(
             "scripts.supervisor._start_uvicorn",
-            lambda: SimpleNamespace(pid=99887),
+            lambda *a, **k: SimpleNamespace(pid=99887),
         )
 
         def fake_wait(max_wait_s, backend_pid=None):

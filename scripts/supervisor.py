@@ -295,11 +295,26 @@ def _setup_logging() -> None:
         LOG_PATH, maxBytes=5 * 1024 * 1024, backupCount=5, encoding="utf-8"
     )
     fh.setFormatter(fmt)
+    # H3: rotar en cada boot — una sesión del supervisor por archivo. Solo el
+    # `start` foreground llama _setup_logging (status/log/stop NO), así que
+    # los comandos CLI nunca rotan.
+    rollover_error: Exception | None = None
+    try:
+        if LOG_PATH.exists() and LOG_PATH.stat().st_size > 0:
+            fh.doRollover()
+    except Exception as exc:  # PermissionError (tail del operador) incluido
+        rollover_error = exc
     logger.addHandler(fh)
 
     sh = logging.StreamHandler(sys.stdout)
     sh.setFormatter(fmt)
     logger.addHandler(sh)
+
+    if rollover_error is not None:
+        logger.warning(
+            "No se pudo rotar supervisor.log al boot (%s) — continuando con append",
+            rollover_error,
+        )
 
     # C8: now that real handlers exist, flush any budget-clamp warnings that were
     # buffered at import (before any handler was attached).
@@ -1194,19 +1209,22 @@ def _record_restart_attempt(state: dict, reason: str | None = None) -> None:
     _save_state(state)
 
 
-BACKEND_LOG_MAX_BYTES = 10 * 1024 * 1024  # 10 MB por archivo de log del backend
-BACKEND_LOG_BACKUPS  = 3                  # mantener backend.log + 3 rotaciones
+# H3: rotación por LANZAMIENTO (una sesión del backend = un archivo rotado),
+# ya no por tamaño — un backend.log chico acumulaba días y 19 reinicios
+# mezclados sin rotar nunca. 10 backups × ~10 MB típicos ≈ ≤100 MB acotados.
+BACKEND_LOG_BACKUPS = 10                  # mantener backend.log + 10 rotaciones
 
 
 def _rotate_backend_log() -> None:
-    """Rota backend.log si supera BACKEND_LOG_MAX_BYTES.
+    """Rota backend.log en CADA lanzamiento de uvicorn (H3).
 
-    Hace: backend.log.2 → backend.log.3 (borra), .1 → .2, .log → .1
-    Solo rota si el archivo existe y supera el tamaño límite.
+    Hace: backend.log.9 → backend.log.10 (borra el .10 previo), ..., .log → .1
+    Solo rota si el archivo existe y tiene contenido (>0 bytes) — así un
+    archivo rotado siempre corresponde a una sesión real del backend.
     """
     if not BACKEND_LOG_PATH.exists():
         return
-    if BACKEND_LOG_PATH.stat().st_size < BACKEND_LOG_MAX_BYTES:
+    if BACKEND_LOG_PATH.stat().st_size == 0:
         return
     # Rotar backups (del más antiguo al más reciente)
     try:
@@ -1229,16 +1247,28 @@ def _rotate_backend_log() -> None:
         logger.warning("No se pudo rotar backend.log → %s: %s — continuando con append", backup.name, exc)
 
 
-def _start_uvicorn() -> subprocess.Popen:
+def _start_uvicorn(
+    reason: str | None = None,
+    session_restart_count: int = 0,
+) -> subprocess.Popen:
     """Lanza uvicorn como proceso hijo. Logs del backend van a logs/backend.log.
 
-    Rota el log si supera 10 MB antes de cada reinicio, y cierra el handle
+    Rota el log en CADA lanzamiento (H3 — un archivo rotado = una sesión del
+    backend), escribe un banner grep-able de sesión nueva y cierra el handle
     anterior para evitar acumular file descriptors muertos.
+
+    Args:
+        reason: motivo del lanzamiento (boot/dead/degraded/rss_recycle/...),
+            solo informativo para el banner.
+        session_restart_count: número de reinicio DE ESTA SESIÓN que representa
+            este lanzamiento, solo informativo para el banner.
     """
     global _backend_log_handle
     LOGS_DIR.mkdir(parents=True, exist_ok=True)
 
-    # Cerrar handle anterior si existe (del restart previo)
+    # Cerrar handle anterior si existe (del restart previo). En ambos call
+    # paths el uvicorn viejo ya está muerto acá (kill + PORT_KILL_WAIT_S antes
+    # de llegar), así que el rename de la rotación no choca con nuestro handle.
     if _backend_log_handle is not None:
         try:
             _backend_log_handle.close()
@@ -1246,10 +1276,18 @@ def _start_uvicorn() -> subprocess.Popen:
             pass
         _backend_log_handle = None
 
-    # Rotar si el log creció demasiado
+    # Rotar SIEMPRE que haya contenido de una sesión previa
     _rotate_backend_log()
 
     _backend_log_handle = open(BACKEND_LOG_PATH, "a", encoding="utf-8")
+    # Banner de sesión directamente en el handle (no vía logger): garantiza el
+    # boundary grep-able incluso en el fallback degradado a append cuando el
+    # rename de la rotación falló por un lock ajeno (PermissionError).
+    _backend_log_handle.write(
+        f"=== NUEVA SESIÓN BACKEND {_now_iso()} (supervisor PID {os.getpid()}, "
+        f"reinicio de sesión #{session_restart_count}, motivo={reason}) ===\n"
+    )
+    _backend_log_handle.flush()
     # ``--app-dir`` es un marcador de identidad de proyecto inyectado en la
     # línea de comandos.  Sirve para que ``_find_rtb_backend_pids()`` pueda
     # detectar de forma inequívoca los backends que pertenecen a ESTE proyecto,
@@ -1687,7 +1725,17 @@ def _restart_backend(state: dict, initial_startup: bool = False, reason: str | N
 
     # Lanzar nuevo uvicorn
     logger.info("Lanzando uvicorn (logs en %s)...", BACKEND_LOG_PATH.name)
-    proc = _start_uvicorn()
+    # Para el banner de sesión del backend.log: en boot inicial el contador de
+    # sesión se queda como está (0 recién sellado); en un reinicio real este
+    # lanzamiento SERÁ el reinicio N+1 (el increment de _record_restart_attempt
+    # corre más abajo).
+    proc = _start_uvicorn(
+        reason="boot" if initial_startup else (reason or "restart"),
+        session_restart_count=(
+            state.get("session_restart_count", 0)
+            + (0 if initial_startup else 1)
+        ),
+    )
     state["backend_pid"] = proc.pid
     state["backend_started_at"] = _now_iso()  # for the RSS-recycle uptime grace
     # F4: persist NOW, before the long (up to cold-start budget) blocking wait.
@@ -2794,6 +2842,16 @@ def _stamp_session_boot(state: dict) -> None:
     state["session_restart_count"] = 0
     _save_state(state)
 
+    # Banner de boot (H3): literal fijo "NUEVA SESIÓN DEL SUPERVISOR" = ancla
+    # grep-able del boundary de sesión en supervisor.log.
+    logger.info("=" * 52)
+    logger.info(
+        "RTB-Flow Supervisor — NUEVA SESIÓN DEL SUPERVISOR %s PID %d",
+        _now_iso(), os.getpid(),
+    )
+    logger.info("Directorio raíz: %s", ROOT_DIR)
+    logger.info("=" * 52)
+
 
 def _run_supervisor_loop() -> None:
     """Bucle principal: health check cada 30s, reinicio automático, cooldown."""
@@ -2806,12 +2864,7 @@ def _run_supervisor_loop() -> None:
         signal.signal(signal.SIGBREAK, _on_stop_signal)
 
     state = _load_state()
-    _stamp_session_boot(state)
-
-    logger.info("=" * 52)
-    logger.info("RTB-Flow Supervisor iniciado (PID %d)", os.getpid())
-    logger.info("Directorio raíz: %s", ROOT_DIR)
-    logger.info("=" * 52)
+    _stamp_session_boot(state)  # sella session-scoped fields + banner de boot
 
     last_status_log_ts = time.time()
 

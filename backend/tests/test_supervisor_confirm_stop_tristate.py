@@ -208,7 +208,7 @@ class TestRestartAbortSettleBeforeEnsure:
         monkeypatch.setattr("scripts.supervisor._is_pid_trusted_backend", lambda pid: True)
         monkeypatch.setattr(
             "scripts.supervisor._start_uvicorn",
-            lambda: (_ for _ in ()).throw(AssertionError("must not start uvicorn")),
+            lambda *a, **k: (_ for _ in ()).throw(AssertionError("must not start uvicorn")),
         )
 
     def test_timeout_abort_skips_ensure_while_stop_unsettled(self, monkeypatch):
@@ -462,7 +462,7 @@ class TestRestartConfirmStopBudget:
         )
         monkeypatch.setattr(
             "scripts.supervisor._start_uvicorn",
-            lambda: (_ for _ in ()).throw(AssertionError("must not start uvicorn")),
+            lambda *a, **k: (_ for _ in ()).throw(AssertionError("must not start uvicorn")),
         )
 
         def fake_confirm_stop(state, max_wait_s):
