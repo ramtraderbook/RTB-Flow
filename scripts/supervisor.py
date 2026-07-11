@@ -327,6 +327,10 @@ def _load_state() -> dict:
             state.setdefault("l2_recorder_not_running_count", 0)
             state.setdefault("last_restart_reason", None)
             state.setdefault("confirm_stop_abort_streak", 0)
+            # Contador de reinicios de ESTA sesión del supervisor. Cargar el
+            # estado NUNCA lo resetea (cargar ≠ boundary de sesión): el reset
+            # a 0 vive solo en _stamp_session_boot().
+            state.setdefault("session_restart_count", 0)
             state.setdefault("last_forced_recycle_at", None)
             state.setdefault("backend_started_at", None)
             state.setdefault("last_rss_recycle_at", None)
@@ -342,6 +346,7 @@ def _load_state() -> dict:
         "backend_pid": None,
         "frontend_pid": None,
         "restart_count": 0,
+        "session_restart_count": 0,
         "last_restart": None,
         "last_restart_reason": None,
         "restart_timestamps": [],
@@ -1173,8 +1178,13 @@ def _safe_kill_port_8000(state: dict) -> int | None:
 
 
 def _record_restart_attempt(state: dict, reason: str | None = None) -> None:
-    """Actualiza el estado del supervisor tras un intento de reinicio del backend."""
+    """Actualiza el estado del supervisor tras un intento de reinicio del backend.
+
+    Incrementa el histórico (restart_count) Y el de sesión
+    (session_restart_count) en el MISMO sitio — nunca divergen en cadencia.
+    """
     state["restart_count"] = state.get("restart_count", 0) + 1
+    state["session_restart_count"] = state.get("session_restart_count", 0) + 1
     timestamps = state.get("restart_timestamps", [])
     timestamps = timestamps + [time.time()]
     state["restart_timestamps"] = timestamps
@@ -1833,7 +1843,8 @@ def _log_periodic_status(state: dict) -> None:
 
     logger.info(
         "[STATUS] Recorder: %s | Sesión: %s (%d snaps) | Total: %d snaps (%.1f MB) | "
-        "L2RawRecorder: %s | Frontend: %s | Scheduler: %s | Reinicios: %d",
+        "L2RawRecorder: %s | Frontend: %s | Scheduler: %s | "
+        "Reinicios: %d (histórico: %d)",
         "GRABANDO" if running else "DETENIDO",
         dur_str,
         session_snaps,
@@ -1842,6 +1853,7 @@ def _log_periodic_status(state: dict) -> None:
         l2_status_str,
         f"PID {fe_pid}" if fe_alive else "no disponible",
         scheduler_status,
+        state.get("session_restart_count", 0),
         state.get("restart_count", 0),
     )
 
@@ -2744,9 +2756,10 @@ def _maybe_rss_recycle(state: dict) -> bool:
         state["rss_recycle_count"] = state.get("rss_recycle_count", 0) + 1
         _save_state(state)
         logger.info(
-            "Backend reciclado por RSS exitosamente (reinicio #%d, recycle RSS #%d, "
-            "RSS previo %.0fMB)",
-            state.get("restart_count", 0), state["rss_recycle_count"], rss_mb,
+            "Backend reciclado por RSS exitosamente (reinicio #%d de esta sesión, "
+            "histórico #%d, recycle RSS #%d, RSS previo %.0fMB)",
+            state.get("session_restart_count", 0), state.get("restart_count", 0),
+            state["rss_recycle_count"], rss_mb,
         )
         _ensure_recorder(state)
         _ensure_l2_raw_recorder(state)
@@ -2756,6 +2769,30 @@ def _maybe_rss_recycle(state: dict) -> bool:
         )
         _save_state(state)
     return True
+
+
+def _stamp_session_boot(state: dict) -> None:
+    """Sella el estado en el arranque de un proceso supervisor NUEVO.
+
+    Es el ÚNICO boundary de sesión: acá (y solo acá) se resetean los campos
+    session-scoped. Cargar el estado (_load_state) nunca los resetea.
+    Muta ``state`` in-place y lo persiste.
+    """
+    state["supervisor_pid"] = os.getpid()
+    state["started_at"] = _now_iso()
+    # Positive ownership proof (fixes E): stamp the heartbeat at loop init so
+    # `stop`/`status` can identify THIS loop even when the WMI cmdline check is
+    # unavailable. Refreshed once per iteration of the loop.
+    state["supervisor_heartbeat_pid"] = os.getpid()
+    state["supervisor_heartbeat_at"] = _now_iso()
+    # Session-scoped: never carry a confirm_stop abort streak across supervisor
+    # boots (else one transient abort post-boot could jump straight to a forced
+    # recycle without 3 real consecutive aborts of the CURRENT backend).
+    state["confirm_stop_abort_streak"] = 0
+    # Session-scoped (H2): el contador de reinicios de ESTA sesión arranca en 0
+    # en cada boot del supervisor. restart_count (histórico) NO se toca.
+    state["session_restart_count"] = 0
+    _save_state(state)
 
 
 def _run_supervisor_loop() -> None:
@@ -2769,18 +2806,7 @@ def _run_supervisor_loop() -> None:
         signal.signal(signal.SIGBREAK, _on_stop_signal)
 
     state = _load_state()
-    state["supervisor_pid"] = os.getpid()
-    state["started_at"] = _now_iso()
-    # Positive ownership proof (fixes E): stamp the heartbeat at loop init so
-    # `stop`/`status` can identify THIS loop even when the WMI cmdline check is
-    # unavailable. Refreshed once per iteration below.
-    state["supervisor_heartbeat_pid"] = os.getpid()
-    state["supervisor_heartbeat_at"] = _now_iso()
-    # Session-scoped: never carry a confirm_stop abort streak across supervisor
-    # boots (else one transient abort post-boot could jump straight to a forced
-    # recycle without 3 real consecutive aborts of the CURRENT backend).
-    state["confirm_stop_abort_streak"] = 0
-    _save_state(state)
+    _stamp_session_boot(state)
 
     logger.info("=" * 52)
     logger.info("RTB-Flow Supervisor iniciado (PID %d)", os.getpid())
@@ -3101,7 +3127,9 @@ def _run_supervisor_loop() -> None:
                     _save_state(state)
                     if _restart_backend(state, reason="degraded"):
                         logger.info(
-                            "Backend reiniciado exitosamente (reinicio #%d)", state["restart_count"]
+                            "Backend reiniciado exitosamente (reinicio #%d de esta sesión, "
+                            "histórico #%d)",
+                            state.get("session_restart_count", 0), state["restart_count"]
                         )
                         _ensure_recorder(state)
                         _ensure_l2_raw_recorder(state)
@@ -3133,7 +3161,9 @@ def _run_supervisor_loop() -> None:
                 _save_state(state)
                 if _restart_backend(state, reason="dead"):
                     logger.info(
-                        "Backend reiniciado exitosamente (reinicio #%d)", state["restart_count"]
+                        "Backend reiniciado exitosamente (reinicio #%d de esta sesión, "
+                            "histórico #%d)",
+                            state.get("session_restart_count", 0), state["restart_count"]
                     )
                     _ensure_recorder(state)
                     _ensure_l2_raw_recorder(state)
@@ -3174,7 +3204,9 @@ def _run_supervisor_loop() -> None:
             _save_state(state)
             if _restart_backend(state, reason="dead"):
                 logger.info(
-                    "Backend reiniciado exitosamente (reinicio #%d)", state["restart_count"]
+                    "Backend reiniciado exitosamente (reinicio #%d de esta sesión, "
+                            "histórico #%d)",
+                            state.get("session_restart_count", 0), state["restart_count"]
                 )
                 _ensure_recorder(state)
                 _ensure_l2_raw_recorder(state)
@@ -3236,6 +3268,9 @@ def cmd_start(daemon: bool) -> None:
         state = _load_state()
         state["supervisor_pid"] = proc.pid
         state["started_at"] = _now_iso()
+        # H2 — guard del race F6: si este snapshot stale del padre pisa el
+        # init del hijo, que al menos NO resucite el contador de sesión viejo.
+        state["session_restart_count"] = 0
         _save_state(state)
         print(f"Supervisor iniciado en background (PID {proc.pid})")
         print(f"Log:    {LOG_PATH}")
@@ -3420,11 +3455,16 @@ def cmd_status() -> None:
     else:
         print(" L2RawRecorder: ⚠️  Desconocido (backend no disponible)")
 
-    # Reinicios
+    # Reinicios — el de SESIÓN habla de la salud ACTUAL; el histórico
+    # (de por vida) queda como contexto para no mentirle al operador.
     restarts = state.get("restart_count", 0)
+    session_restarts = state.get("session_restart_count", 0)
     last_restart = (state.get("last_restart") or "—").replace("T", " ")
-    if restarts > 0:
-        print(f" Reinicios:   {restarts} (último: {last_restart})")
+    if restarts > 0 or session_restarts > 0:
+        print(
+            f" Reinicios:   {session_restarts} en esta sesión "
+            f"(histórico: {restarts}, último: {last_restart})"
+        )
     else:
         print(" Reinicios:   0")
 
