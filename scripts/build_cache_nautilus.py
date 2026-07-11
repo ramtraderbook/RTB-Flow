@@ -224,10 +224,14 @@ def _build_chunk(
 
     # F1 fix: the TRUE per-chunk injected warmup count (leading days in
     # chunk_days that are NOT part of the requested save_dates range) — NOT
-    # the raw configured args.warmup_days parameter. Chunk 0 is always cold
-    # (save_dates == all chunk_days), so this is contractually 0 for it.
-    # Derived locally from data already present — no signature change across
-    # the multiprocessing.Pool pickling boundary.
+    # the raw configured args.warmup_days parameter. This is data-driven
+    # (never index-based): chunk 0 is cold (count 0) for a direct/facade build
+    # and for the range driver's FIRST sub-range, but a CONTINUATION sub-range
+    # (R1-001, --warmup-before-from > 0) legitimately gives chunk 0 a warmup
+    # prefix, so save_dates excludes those leading days and the count is
+    # warmup_before_first, not 0. Do NOT reintroduce an `i == 0 → assume cold`
+    # shortcut. Derived locally from data already present — no signature change
+    # across the multiprocessing.Pool pickling boundary.
     chunk_warmup_count = len(chunk_days) - len(save_dates)
 
     plan = full_actor_plan()
