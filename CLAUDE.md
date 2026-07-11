@@ -597,6 +597,7 @@ Detalles de arquitectura, APIs Python (Capa 1/2/3), tests de fidelity y troubles
 
 - **Nautilus (canónico) corre el Módulo 3.2 Depth PARCIALMENTE** — DOM/WALLS/STACKING/EXHAUSTION están portados (SCREENING-only, Cribado; nunca VALIDATED/paper/real hasta P1.3 fills book-aware), además de 3.0 General + 3.1 OrderFlow + 3.3 Technical (27 actores canónicos). Pulling/Spoofing/Layering/Flipping siguen SIN portar — las estrategias que dependan de esos detectores no tienen esos datos en backtest/live Nautilus (deuda de largo plazo, ver `docs/BACKTEST_INDICATOR_TIERS.md`).
 - **Cribado (cache Nautilus):** solo modo `precise`, solo BTCUSDT, y su PnL/WR no es confiable (usar solo para señales).
+- **Funding de perps NO modelado en el PnL del backtest.** El `SimulatedExchange` no cobra funding (el `FundingActor` es solo indicador). El PnL/equity queda **optimista** para posiciones que cruzan un settlement de 8h (00:00/08:00/16:00 UTC): a ~0,01%/8h el sesgo es inmaterial para scalping (holds cortos) pero material para swing/multi-día (spikes documentados 0,1-1%/8h). El reporte lo declara per-run (`funding_modeled: false` en `metrics.json` + línea "Funding: NOT MODELED"). Modelar el settlement real es follow-up. Igual criterio que la ausencia de modelo de liquidación real (equity floored a 0, sin halt de maintenance-margin).
 - (Legacy) Modo `full` requiere data del DepthHFRecorder; modos `fast`/`precise` legacy no activan 3.2; `fast` aproxima Order Flow.
 - Binance puede desconectar WS cada 24h → reconexión automática.
 - OI REST tiene rate limit → no bajar de 60s.
