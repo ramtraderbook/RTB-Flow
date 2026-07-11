@@ -9,17 +9,26 @@ Before this fix, ``_build_strategy_context`` never ran
 see its docstring), so ``_validate_exit_condition_modules()`` (the B1
 guard, normally called from ``on_start``) never fired in the cache lane.
 
-JD-A-R5/JD-B-R5 FOLLOW-UP FIX (post-L2 regression): the cache lane's
-``RegistryBridge`` is ALWAYS built with ``depth_active=False`` (the cache
-carries no depth data at all — see ``_raise_if_depth_actors_required``), so
-running L2's guard unscoped against ``module: "depth"`` exit_conditions
-false-flagged every real depth strategy (momentum_long, absorption_fade_*,
-...) as INVALID at context-build time, even though the dedicated depth
-guard (``_raise_if_depth_actors_required``, which runs BEFORE any cache
-load in both public entry points) already correctly fails closed on those.
-L2 now skips ``module: "depth"`` conditions and defers depth entirely to
-that guard — L2 only validates genuinely inactive NON-DEPTH modules, which
-is its original intent.
+JD-B-001 FIX (this file, superseding the JD-A-R5/JD-B-R5 depth-skip
+follow-up): the earlier follow-up made L2 SKIP ``module: "depth"``
+exit_conditions in the cache lane on the theory that
+``_raise_if_depth_actors_required`` (which runs BEFORE any cache load)
+already handles every depth strategy. That guard only blocks strategies
+whose depth indicator maps to a PORTED actor (DepthSnapshotActor/
+WallActor/StackingActor/ExhaustionActor — the ``dom_*``/``walls_*``/
+``stacking_*``/``sat_*`` family). A strategy referencing an UNPORTED depth
+indicator (``pulling_*``/``spoofing_*``/``layering_*``) maps to NO actor,
+so ``depth_actor_trust_tiers`` is empty and that guard passes it through.
+Such a strategy then reached L2 with depth genuinely inactive in the
+cache-lane bridge (it always builds with no depth data) — the SAME
+condition a fresh replay's unscoped ``on_start`` check flags as
+``BacktestInvalidStrategyError`` at t=0. The depth-skip masked that,
+making the cache lane silently diverge from the replay's terminal
+classification for unported-depth-exit strategies (JD-B-001). L2 now runs
+UNSCOPED again (no depth skip) — depth and non-depth inactive-module exit
+conditions are both flagged INVALID here, matching the replay exactly.
+Ported-depth strategies still never reach this classification in
+production because ``_raise_if_depth_actors_required`` front-runs them.
 
 NOTE: a genuinely-inactive-non-depth-module scenario cannot be reproduced
 via a loaded YAML file — ``strategy_loader`` already rejects (at load time,
@@ -142,14 +151,16 @@ def _make_synthetic_day_cache(date: str, n_snaps: int = 5):
     return DayCache(key=key, snapshots=snaps, total_ticks=n_snaps * 100)
 
 
-class TestBuildStrategyContextDoesNotFalseInvalidateDepth:
-    """JD-A-R5/JD-B-R5 follow-up fix: a 'depth' exit_condition must NOT be
-    flagged INVALID by L2 in the cache lane — the cache-lane bridge is
-    always depth_active=False, but depth strategies are already correctly
-    fail-closed by the dedicated ``_raise_if_depth_actors_required`` guard
-    at a higher level, not by L2."""
+class TestBuildStrategyContextClassifiesDepthLikeReplay:
+    """JD-B-001 fix: a 'depth' exit_condition IS flagged INVALID by L2 in the
+    cache lane, at context-build time — matching exactly what a fresh
+    replay's unscoped ``on_start`` check does at t=0. These tests call
+    ``_build_strategy_context`` directly (bypassing
+    ``_raise_if_depth_actors_required``, the way a real production call
+    never can for a PORTED-depth indicator like ``dom_imbalance_pct``) to
+    exercise the context-build classification in isolation."""
 
-    def test_depth_exit_condition_not_false_invalidated(self, strategies_dir):
+    def test_depth_exit_condition_is_flagged_invalid(self, strategies_dir):
         from backend_nautilus.backtest.nautilus_cache_evaluator import _build_strategy_context
 
         ctx = _build_strategy_context(
@@ -163,14 +174,20 @@ class TestBuildStrategyContextDoesNotFalseInvalidateDepth:
             taker_fee=0.00055,
             execution_mode="compat_fixed_slippage",
         )
-        assert ctx.invalid_strategy is False
-        assert ctx.invalid_error is None
+        assert ctx.invalid_strategy is True
+        assert ctx.invalid_error is not None
+        assert "depth" in ctx.invalid_error
 
-    def test_momentum_long_not_false_invalidated(self):
+    def test_momentum_long_is_flagged_invalid(self):
         """Real catalog regression check: momentum_long has 'depth'
-        exit_conditions and must build a context without being flagged
-        INVALID by L2 (this is the exact scenario the JD-A-001/JD-B-001
-        regression reported)."""
+        exit_conditions (sat_on_bid, dom_imbalance_pct) and, when
+        _build_strategy_context is called directly (bypassing the depth
+        guard), must be flagged INVALID by L2 — matching the fresh replay's
+        on_start classification for this strategy. In production,
+        momentum_long never actually reaches this call because
+        `_raise_if_depth_actors_required` (dom_imbalance_pct maps to
+        DepthSnapshotActor) blocks it first — see
+        TestSingleStrategyCacheLaneAbortsLikeReplayOnDepth below."""
         from backend_nautilus.backtest.nautilus_cache_evaluator import _build_strategy_context
 
         ctx = _build_strategy_context(
@@ -178,16 +195,16 @@ class TestBuildStrategyContextDoesNotFalseInvalidateDepth:
             date_from="2026-03-10",
             date_to="2026-03-10",
         )
-        assert ctx.invalid_strategy is False
-        assert ctx.invalid_error is None
+        assert ctx.invalid_strategy is True
+        assert ctx.invalid_error is not None
 
 
-class TestValidateExitConditionModulesStillCatchesNonDepth:
-    """L2's original intent — a genuinely inactive NON-DEPTH module — must
-    still be caught. Exercised directly against the private method with a
-    stub bridge, since a real loaded YAML can never reach this branch (the
-    loader already rejects unknown module names earlier — see module
-    docstring)."""
+class TestValidateExitConditionModulesCatchesAnyInactiveModule:
+    """L2's guard catches ANY inactive module (depth included) — no
+    special-casing. Non-depth branch is exercised directly against the
+    private method with a stub bridge, since a real loaded YAML can never
+    reach it (the loader already rejects unknown module names earlier —
+    see module docstring)."""
 
     def _strategy_with_exit_module(self, module: str) -> Strategy:
         return Strategy(
@@ -221,33 +238,31 @@ class TestValidateExitConditionModulesStillCatchesNonDepth:
         obj._config = SimpleNamespace(backtest_mode="precise")
         return obj
 
-    def test_inactive_non_depth_module_still_raises(self):
+    def test_inactive_non_depth_module_raises(self):
         obj = self._make_strategy_obj(active_modules={"general"}, exit_module="orderflow")
         with pytest.raises(BacktestInvalidStrategyError, match="orderflow"):
-            obj._validate_exit_condition_modules(skip_modules={"depth"})
+            obj._validate_exit_condition_modules()
 
-    def test_skipped_depth_module_does_not_raise(self):
-        # bridge has "depth" inactive (as in the real cache lane), but it's
-        # in skip_modules — must not raise.
-        obj = self._make_strategy_obj(active_modules={"general"}, exit_module="depth")
-        obj._validate_exit_condition_modules(skip_modules={"depth"})  # no raise
-
-    def test_unscoped_call_still_catches_depth(self):
-        # No skip_modules → old, unscoped behavior preserved for callers
-        # that DO want depth caught (e.g. the real replay's on_start()).
+    def test_inactive_depth_module_also_raises(self):
+        # bridge has "depth" inactive (as in the real cache lane AND the
+        # real replay's on_start) — must raise, no skip mechanism exists.
         obj = self._make_strategy_obj(active_modules={"general"}, exit_module="depth")
         with pytest.raises(BacktestInvalidStrategyError, match="depth"):
             obj._validate_exit_condition_modules()
 
 
 class TestSingleStrategyCacheLaneAbortsLikeReplayOnDepth:
-    def test_evaluate_from_nautilus_cache_does_not_raise_for_depth_exit_condition(
+    def test_evaluate_from_nautilus_cache_aborts_via_depth_guard_not_l2(
         self, strategies_dir, monkeypatch
     ):
-        """A depth exit_condition strategy no longer aborts the cache lane
-        via L2 — the dedicated depth guard (_raise_if_depth_actors_required)
-        is the one responsible for rejecting depth strategies, and it fires
-        BEFORE _build_strategy_context/L2 is ever reached."""
+        """A PORTED-depth exit_condition strategy (dom_imbalance_pct) aborts
+        the cache lane via the dedicated depth guard
+        (_raise_if_depth_actors_required), which fires BEFORE
+        _build_strategy_context/L2 is ever reached — so it never reaches L2's
+        classification at all. This documents why ported depth never
+        surfaces the JD-B-001 divergence: only UNPORTED depth indicators
+        (pulling_*/spoofing_*/layering_*, see
+        test_cache_l2_depth_exit_parity.py) reach L2 in production."""
         from backend_nautilus.backtest.cache import CacheStorage
         from backend_nautilus.backtest.nautilus_cache_evaluator import (
             NautilusCacheDepthUnsupportedError,
@@ -260,10 +275,8 @@ class TestSingleStrategyCacheLaneAbortsLikeReplayOnDepth:
         )
 
         # dom_imbalance_pct maps to DepthSnapshotActor (SCREENING-tier), so
-        # the dedicated depth guard rejects this strategy — but via its own
-        # clean NautilusCacheDepthUnsupportedError, NOT via L2's
-        # BacktestInvalidStrategyError. This proves L2 is no longer the one
-        # aborting depth strategies.
+        # the dedicated depth guard rejects this strategy — via its own
+        # clean NautilusCacheDepthUnsupportedError, BEFORE L2 ever runs.
         with pytest.raises(NautilusCacheDepthUnsupportedError):
             evaluate_from_nautilus_cache(
                 strategy_name=STRATEGY_NAME,
