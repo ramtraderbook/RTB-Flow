@@ -98,7 +98,89 @@ def parse_args() -> argparse.Namespace:
             "complete one."
         ),
     )
+    p.add_argument(
+        "--verify-parity",
+        action="store_true",
+        help=(
+            "JD-A-R5 M1b: after building, run the REAL signal-parity gate "
+            "(backend_nautilus.backtest.cache_verify.compare_entry_times) on a "
+            "small set of canary strategies over ONE built day (the last "
+            "requested date with a cached artifact), and FAIL the build "
+            "(non-zero exit) if any canary's entry timestamps diverge between "
+            "the cache-eval path and a fresh compat replay. Default OFF -- "
+            "unlike the always-on spot_check (snapshot-vs-snapshot, blind to "
+            "evaluator-lane bugs), compare_entry_times drives a real fresh "
+            "engine replay per canary strategy and is comparatively slow, so "
+            "this is opt-in, not run on every build. See "
+            "docs/NAUTILUS_BACKTESTER_USAGE.md."
+        ),
+    )
+    p.add_argument(
+        "--verify-parity-strategy",
+        dest="verify_parity_strategies",
+        action="append",
+        default=None,
+        help=(
+            "Canary strategy name for --verify-parity (repeatable). Defaults to "
+            "a small built-in canary set when --verify-parity is passed without "
+            "this flag."
+        ),
+    )
     return p.parse_args()
+
+
+# JD-A-R5 M1b: default canary strategy set used by --verify-parity when the
+# operator does not pass --verify-parity-strategy explicitly. Kept small (real
+# fresh-engine replays per canary — see the flag's help text) but non-trivial
+# (a strategy that actually books trades, not a 0-signal no-op) so a genuine
+# evaluator-lane divergence has a chance to surface.
+DEFAULT_PARITY_CANARY_STRATEGIES = ["05152026_diagnostic_vwap_tap_fidelity"]
+
+
+def _run_parity_canary(
+    *,
+    canary_strategies: list[str],
+    date: str,
+    cache_dir: str,
+    data_dir: str,
+    strategies_dir: str,
+    symbol: str = "btcusdt",
+) -> None:
+    """Run the REAL signal-parity gate (JD-A-R5 M1b) on each canary strategy
+    over a single built day, raising ``SignalParityError`` if ANY canary's
+    entry timestamps diverge between the cache-eval path and a fresh compat
+    replay.
+
+    Unlike ``spot_check`` (blind to evaluator-lane bugs — see
+    ``cache_verify.py``'s module docstring), ``compare_entry_times`` drives a
+    real fresh ``BacktestEngine`` replay per canary strategy, so this is
+    deliberately opt-in (``--verify-parity``), never run on every build.
+    """
+    from backend_nautilus.backtest.cache_verify import SignalParityError, compare_entry_times
+
+    mismatches: list[str] = []
+    for strategy_name in canary_strategies:
+        result = compare_entry_times(
+            strategy_name,
+            date_from=date,
+            date_to=date,
+            cache_dir=Path(cache_dir),
+            data_dir=Path(data_dir),
+            strategies_dir=strategies_dir,
+            symbol=symbol,
+        )
+        if not result.matches:
+            mismatches.append(
+                f"{strategy_name}: only_in_cache={result.only_in_cache} "
+                f"only_in_fresh={result.only_in_fresh}"
+            )
+
+    if mismatches:
+        raise SignalParityError(
+            "JD-A-R5 M1b --verify-parity: signal-parity gate FAILED for "
+            f"{len(mismatches)}/{len(canary_strategies)} canary strategy/ies "
+            f"on {date}:\n  " + "\n  ".join(mismatches)
+        )
 
 
 from backend_nautilus.backtest.cache_build_core import chunk_with_warmup, enumerate_days, finalize_engine, replay_one_day
@@ -830,6 +912,37 @@ def main() -> None:
             "this result and exit 0 anyway."
         )
         sys.exit(1)
+
+    # JD-A-R5 M1b: optional post-build parity canary — the REAL signal-parity
+    # gate (compare_entry_times), never run by default (slow — real fresh
+    # engine replay per canary strategy). Runs against the LAST requested day
+    # (days[-1]) so it exercises a day this run actually just cached.
+    if args.verify_parity:
+        if total_cached == 0:
+            print(
+                "\n[WARNING] --verify-parity requested but 0 day(s) were cached "
+                "this run — nothing to verify. Skipping the parity canary."
+            )
+        else:
+            canary_strategies = args.verify_parity_strategies or DEFAULT_PARITY_CANARY_STRATEGIES
+            canary_date = days[-1][0]
+            print(
+                f"\n[verify-parity] Running signal-parity gate for "
+                f"{len(canary_strategies)} canary strategy/ies on {canary_date}..."
+            )
+            try:
+                _run_parity_canary(
+                    canary_strategies=canary_strategies,
+                    date=canary_date,
+                    cache_dir=args.cache_dir,
+                    data_dir=args.data_dir,
+                    strategies_dir=args.strategies_dir,
+                    symbol=args.symbol,
+                )
+            except Exception as exc:
+                print(f"\n[FAILED] --verify-parity: {exc}")
+                sys.exit(1)
+            print("[verify-parity] OK — all canary strategies match.")
 
 
 if __name__ == "__main__":
