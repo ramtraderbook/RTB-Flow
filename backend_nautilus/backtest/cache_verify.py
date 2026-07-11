@@ -728,6 +728,18 @@ class SignalParityError(RuntimeError):
     """
 
 
+class ParityUnreliableError(RuntimeError):
+    """Raised (fail-closed default, JD-A-R5 FIX M3) when the cache-eval side
+    of ``compare_entry_times`` reports an UNCLEAN evaluation — i.e. its
+    metrics have ``eval_clean=False`` (``eval_errors>0`` or
+    ``dropped_values>0``). ``_evaluate()`` raising on some snapshots, or a
+    registry write being dropped, means the cache-eval trade history is
+    partial/untrustworthy — certifying parity over it (even a perfect
+    ``.matches``) would be a false-green result. Pass
+    ``allow_unreliable_eval=True`` to downgrade this to a best-effort
+    result with ``.parity_unreliable=True`` set instead of raising."""
+
+
 class WarmupMismatchError(RuntimeError):
     """Raised (fail-closed default) when the cache was built with
     ``warmup_days > 0`` but the fresh lane run by ``compare_entry_times`` does
@@ -756,6 +768,11 @@ class EntryTimesParityResult:
     the flat timestamp lists."""
     fresh_entry_records: list[tuple[float, str, float]] = field(default_factory=list)
     """Same as ``cache_entry_records`` for the fresh replay lane."""
+    parity_unreliable: bool = False
+    """True when the cache-eval side reported an unclean evaluation
+    (``eval_clean=False``) and the caller explicitly opted in via
+    ``allow_unreliable_eval=True`` (JD-A-R5 FIX M3) to get a best-effort
+    result anyway instead of a raised ``ParityUnreliableError``."""
     warmup_mismatch: bool = False
     """True when the cache was built with warmup_days > 0 while the fresh
     lane cold-started with no warmup replay (Round-2 JD FIX 4). When True and
@@ -850,10 +867,24 @@ def _entry_records_from_strategy(
     sim = getattr(strategy, "_sim", None)
     if sim is None:
         return []
+    # getattr(..., None) rather than direct attribute access: some existing
+    # test doubles (e.g. pre-M2 fixtures in test_cache_r2/r3 suites) only set
+    # `entry_time` on their fake trade objects. Falling back to None for a
+    # missing direction/entry_price keeps those doubles working (they never
+    # exercise the new direction/price mismatch detection) while real
+    # SimulatedTrade instances (which always set both) get full protection.
     return sorted(
-        (float(t.entry_time), str(t.direction), float(t.entry_price))
+        (
+            float(t.entry_time),
+            str(getattr(t, "direction", None)),
+            _optional_float(getattr(t, "entry_price", None)),
+        )
         for t in getattr(sim, "trade_history", [])
     )
+
+
+def _optional_float(value: Any) -> float | None:
+    return None if value is None else float(value)
 
 
 def _run_fresh_replay_via_harness(
@@ -1450,6 +1481,7 @@ def compare_entry_times(
     taker_fee: float = 0.00055,
     fresh_lane: str = "engine",
     allow_warmup_mismatch: bool = False,
+    allow_unreliable_eval: bool = False,
 ) -> EntryTimesParityResult:
     """Signal-level parity guard (G2): drive ONE strategy through BOTH the
     cache-eval path (``evaluate_from_nautilus_cache``) AND a fresh replay,
@@ -1537,6 +1569,46 @@ def compare_entry_times(
     )
     cache_entry_times = _entry_times_from_strategy(cached_strategy)
     cache_entry_records = _entry_records_from_strategy(cached_strategy)
+
+    # JD-A-R5 FIX M3(a): fail closed by default when the cache-eval side
+    # reports an unclean evaluation. `eval_clean` may be absent on very old
+    # metrics dicts (pre-observability fix) — treat that the same as `False`
+    # is NOT correct (would break legacy callers with metrics lacking the
+    # key at all); only gate on an EXPLICIT False/non-zero-error signal.
+    _cache_eval_clean = cached_metrics.get("eval_clean")
+    _cache_eval_errors = cached_metrics.get("eval_errors", 0) or 0
+    _cache_dropped_values = cached_metrics.get("dropped_values", 0) or 0
+    _eval_unclean = (
+        _cache_eval_clean is False
+        or _cache_eval_errors > 0
+        or _cache_dropped_values > 0
+    )
+    parity_unreliable = False
+    if _eval_unclean:
+        if not allow_unreliable_eval:
+            raise ParityUnreliableError(
+                f"compare_entry_times({strategy_name}): cache-eval reports an "
+                f"UNCLEAN evaluation (eval_clean={_cache_eval_clean!r}, "
+                f"eval_errors={_cache_eval_errors}, dropped_values="
+                f"{_cache_dropped_values}) — the cache-eval trade history is "
+                f"partial/untrustworthy, so certifying parity over it (even a "
+                f"perfect .matches) would be a false-green result. Fail-closed "
+                f"by default (JD-A-R5 FIX M3) — pass allow_unreliable_eval=True "
+                f"to get a best-effort result anyway."
+            )
+        _log.warning(
+            "compare_entry_times(%s): cache-eval reports an UNCLEAN evaluation "
+            "(eval_clean=%r, eval_errors=%d, dropped_values=%d) — proceeding "
+            "anyway because allow_unreliable_eval=True was passed. The result "
+            "carries .parity_unreliable=True; do NOT trust .matches for "
+            "ranking/promotion decisions without independently verifying the "
+            "eval errors are benign.",
+            strategy_name,
+            _cache_eval_clean,
+            _cache_eval_errors,
+            _cache_dropped_values,
+        )
+        parity_unreliable = True
 
     # FIX 4 (Round-2 JD, was JD-A-004 warn-only): the fresh lane below ALWAYS
     # cold-starts at date_from with NO warmup-tick replay (true for both
@@ -1709,6 +1781,7 @@ def compare_entry_times(
         fresh_entry_times_ms=fresh_entry_times,
         cache_entry_records=cache_entry_records,
         fresh_entry_records=fresh_entry_records,
+        parity_unreliable=parity_unreliable,
         warmup_mismatch=warmup_mismatch,
     )
 
