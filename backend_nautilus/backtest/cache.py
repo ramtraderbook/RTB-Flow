@@ -264,6 +264,22 @@ def _config_cache_relevant_source(config_path: Path) -> bytes:
                 config_path,
             )
             return config_path.read_bytes()
+        if not snippets:
+            # JD-B-001: found_fields is non-empty but EVERY found field was in
+            # the execution-only blacklist, so `snippets` collapsed to empty
+            # and the old code hashed b"" — a whitelisted-out cache-relevant
+            # field added later (or a bug that mis-blacklists an existing one)
+            # could silently never invalidate the cache. Fail-CLOSED the same
+            # way as the found_fields-empty branch above: hash the whole file
+            # rather than an empty/blind hash.
+            _log.warning(
+                "cache: all %d annotated BacktestConfig field(s) found in %s are "
+                "execution-only (blacklisted) — falling back to whole-file hashing "
+                "instead of an empty cache-relevant hash",
+                len(found_fields),
+                config_path,
+            )
+            return config_path.read_bytes()
         return "\n".join(sorted(snippets)).encode("utf-8")
     except Exception:
         return config_path.read_bytes()
@@ -609,14 +625,23 @@ class CacheStorage:
         self._atomic_write(path, data)
 
     def _atomic_write(self, path: Path, data: dict[str, Any]) -> None:
-        """Pickle+gzip *data* into *path* via a tmp-file + os.replace() swap."""
+        """Pickle+gzip *data* into *path* via a tmp-file + os.replace() swap.
+
+        ``mtime=0`` pins the gzip header's MTIME field to a constant instead of
+        the current wall-clock (the ``gzip`` module's default). Without this,
+        two builds of the SAME range/day produce byte-DIFFERENT ``.pkl.gz``
+        files purely because they ran at different wall-clock times — breaking
+        determinism verification (diffing/hashing two builds of the same
+        range) even though the pickled payload is identical. This has zero
+        effect on the decompressed content (R1-004).
+        """
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp_fd, tmp_name = tempfile.mkstemp(
             dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp"
         )
         try:
             with os.fdopen(tmp_fd, "wb") as raw_f:
-                with gzip.GzipFile(fileobj=raw_f, mode="wb") as gz_f:
+                with gzip.GzipFile(fileobj=raw_f, mode="wb", mtime=0) as gz_f:
                     pickle.dump(data, gz_f, protocol=pickle.HIGHEST_PROTOCOL)
                 raw_f.flush()
                 os.fsync(raw_f.fileno())
