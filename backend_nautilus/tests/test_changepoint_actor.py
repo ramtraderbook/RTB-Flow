@@ -116,12 +116,12 @@ class TestChangepointPublish:
         bar = _make_bar(1_000_000_000, "5m")
         actor.on_bar(bar)
 
-        # Round-2 Judgment-Day fix: prob/detected are None during warmup
-        # (fail-closed), only run_length is a real value at this stage.
+        # ADR-0012: ALL THREE keys are gated to None before convergence
+        # (n_obs >= CHANGEPOINT_CONVERGE_BARS = 250) — run_length no longer
+        # leaks a chunk-relative `n_obs - 1` count during warmup.
         assert registry.get("changepoint_prob_5m") is None
         assert registry.get("changepoint_detected_5m") is None
-        assert registry.get("changepoint_run_length_5m") is not None
-        assert registry.get("changepoint_run_length_5m") == 0
+        assert registry.get("changepoint_run_length_5m") is None
 
     def test_missing_delta_defaults_to_zero_not_crash(self):
         actor, registry, clock = _make_actor()
@@ -217,11 +217,11 @@ class TestChangepointPerTfIndependence:
         registry.set("delta_1h", 5.0)
         bar_1h = _make_bar(1_000_000_000, "1h")
         actor.on_bar(bar_1h)
-        # Still warmup (1 obs < CHANGEPOINT_WARMUP_BARS=20) — prob is None
-        # (fail-closed, Round-2 Judgment-Day fix), but run_length is real.
+        # ADR-0012: still pre-convergence (1 obs < CHANGEPOINT_CONVERGE_BARS=250)
+        # — ALL THREE keys, including run_length, are None (fail-closed).
         prior_1h_prob = registry.get("changepoint_prob_1h")
         assert prior_1h_prob is None
-        assert registry.get("changepoint_run_length_1h") is not None
+        assert registry.get("changepoint_run_length_1h") is None
 
         registry.set("delta_5m", 2.0)
         bar_5m = _make_bar(1_300_000_000, "5m")

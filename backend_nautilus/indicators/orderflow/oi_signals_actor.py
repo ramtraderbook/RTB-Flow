@@ -4,8 +4,10 @@ Fase 2 Lote 5: ports OISignalDetector from master to Nautilus Actor.
 
 Design:
 - OISignalDetector is the single source of truth (copied from master, 1 import edit).
-- On bar close: reads OI from OILookup + delta from RegistryAdapter, then calls
-  on_period_close(tf, data, delta_value, price_open, price_close).
+- On bar close: reads OI from OILookup at the bar's CLOSE timestamp (PASS 2
+  fix — see `on_bar` below; NOT the bar's open, which lagged OI-derived
+  signals a full TF period behind live) + delta from RegistryAdapter, then
+  calls on_period_close(tf, data, delta_value, price_open, price_close).
 - Publishes all keys from get_all_indicators(tf) to RegistryAdapter.
 - Parity window: [2026-02-13, 2026-03-10] (requires OI data in disk).
 - No wall-clock: all timestamps from bar.ts_event (sim-time).
@@ -40,8 +42,10 @@ class OISignalsActor(BaseAccumulatorActor):
     """Thin glue between NautilusTrader and OISignalDetector.
 
     On each bar close:
-    1. Compute period_start_ms (bar open time = bar close - TF duration).
-    2. Read OI from OILookup.get(period_start_ms).
+    1. Compute bar_close_ms (bar.ts_event, sim-time).
+    2. Read OI from OILookup.get(bar_close_ms) — sampled at the bar's CLOSE,
+       not its open (PASS 2 fix; matches what a live consumer reading
+       "current OI" at bar-close would see, see `on_bar` for the rationale).
     3. Read delta_{tf} from RegistryAdapter (published by DeltaActor).
     4. Read bar open/close prices from the Bar object.
     5. Call on_period_close(tf, data, delta_value, price_open, price_close).
@@ -109,12 +113,16 @@ class OISignalsActor(BaseAccumulatorActor):
         # Bar close sim-time in ms
         bar_close_ms = bar.ts_event // 1_000_000
 
-        # Period start = bar close - TF duration
-        tf_duration_ms = TIMEFRAMES[tf] * 1000
-        period_start_ms = bar_close_ms - tf_duration_ms
-
-        # OI from disk (OILookup snaps to 5m boundary internally)
-        oi_val = self._oi_lookup.get(period_start_ms)
+        # PASS 2 fix (OI-lag): sample OI at the bar's CLOSE timestamp, not its
+        # OPEN. The previous `period_start_ms = bar_close_ms - tf_duration_ms`
+        # looked up OI from a full TF ago (e.g. up to 1 day stale for the 1D
+        # TF), lagging oi_change/oi_squeeze/oi_alignment one full period
+        # behind LIVE — which always feeds the freshest polled OI at the
+        # moment the bar closes (OI REST polling is TF-agnostic, 60s cadence,
+        # decoupled from any bar). OILookup.get() snaps internally to its
+        # own 5m granularity, so passing bar_close_ms here mirrors exactly
+        # what a live consumer reading "current OI" at bar-close would see.
+        oi_val = self._oi_lookup.get(bar_close_ms)
 
         if oi_val is None:
             # FIX A/G1: no OI data for this period (gap, or pre-2026-02-13).
@@ -137,11 +145,11 @@ class OISignalsActor(BaseAccumulatorActor):
             # live share the same (stale-persists) behavior.
             if not self._warned_missing_oi.get(tf, False):
                 logger.warning(
-                    "OISignalsActor: no OI data for period_start_ms=%d (tf=%s) - "
+                    "OISignalsActor: no OI data for bar_close_ms=%d (tf=%s) - "
                     "skipping OI signal computation for this bar (NOT fabricating "
                     "0.0). Further gaps in this contiguous window are silenced "
                     "until data resumes.",
-                    period_start_ms, tf,
+                    bar_close_ms, tf,
                 )
                 self._warned_missing_oi[tf] = True
             return

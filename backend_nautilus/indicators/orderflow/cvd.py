@@ -97,9 +97,17 @@ class CVDCalculator:
 
         Requiere al menos 10 barras para evitar señales falsas durante el
         warmup post-reinicio o post-reset diario.
+
+        PASS 2 fix: además del largo crudo de `_history`, exige
+        `bars_since_reset[timeframe] >= 10` — mismo criterio cycle-scoped que
+        ya usa `get_cvd_percentile()`. Sin este gate, el slice `bars[-10:]`
+        podía mezclar barras PRE-reset con barras POST-reset (el `cvd_value`
+        de las pre-reset queda en la deque hasta que el maxlen las expulsa),
+        fabricando/enmascarando pivotes de divergencia hasta 10 barras después
+        de cada reset diario/semanal/trimestral.
         """
         bars = list(self._history[timeframe])
-        if len(bars) < 10:
+        if len(bars) < 10 or self._bars_since_reset[timeframe] < 10:
             return {"divergence": None, "bars_ago": 0, "strength": None}
 
         last_10 = bars[-10:]
@@ -140,10 +148,12 @@ class CVDCalculator:
 
         Reusa `_find_pivots()` — misma detección de pivotes que `check_divergence`,
         misma ventana (últimas 10 barras cerradas), mismo guard de warmup/pivotes
-        insuficientes, mismo cómputo de `bars_ago`/`strength`.
+        insuficientes (incluyendo el gate cycle-scoped `bars_since_reset >= 10`,
+        PASS 2 fix — ver docstring de `check_divergence`), mismo cómputo de
+        `bars_ago`/`strength`.
         """
         bars = list(self._history[timeframe])
-        if len(bars) < 10:
+        if len(bars) < 10 or self._bars_since_reset[timeframe] < 10:
             return {"divergence": None, "bars_ago": 0, "strength": None}
 
         last_10 = bars[-10:]

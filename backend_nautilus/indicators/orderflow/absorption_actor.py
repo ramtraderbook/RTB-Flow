@@ -6,8 +6,16 @@ Wall-clock discipline:
 - All 65 keys (13 per TF × 5 TFs) published on_bar.
 
 Klines seed:
-- seed_from_klines() is called BEFORE on_start() to pre-populate _history.
+- PASS 2 fix: on_start() now self-seeds via seed_history() when replay_start_ms
+  was provided at construction — mirrors VWAPActor/PriceLevelsActor/
+  VwapMultiperiodActor's own on_start()-driven `_seed_from_klines()` pattern.
+  Previously seed_history() existed but nothing ever called it, so absorption
+  started COLD every run (percentile=None, all flags False for up to ~5min@5m
+  ... days@1D of warmup).
 - Only klines with open_time STRICTLY BEFORE replay_start_ms are seeded (I-8).
+- Idempotent per-TF: seed_history() no-ops if that TF was already seeded
+  (`_seeded_tfs`), so an external caller (manual harness) invoking it again
+  after on_start() cannot double-seed the same bounded deque.
 - NO vectorized injection (fast-mode only artifact, omitted as per design).
 
 Subscriptions:
@@ -39,7 +47,10 @@ from nautilus_trader.model.data import Bar, BarType, BarSpecification, TradeTick
 from nautilus_trader.model.enums import AggressorSide, BarAggregation, PriceType
 from nautilus_trader.model.identifiers import InstrumentId, TraderId
 
-from backend_nautilus.indicators.orderflow.absorption import AbsorptionDetector
+from backend_nautilus.indicators.orderflow.absorption import (
+    ABSORPTION_LOOKBACK,
+    AbsorptionDetector,
+)
 from backend_nautilus.registry.adapter import RegistryAdapter
 
 logger = logging.getLogger(__name__)
@@ -123,10 +134,18 @@ class AbsorptionActor(Actor):
         self,
         registry: RegistryAdapter,
         data_dir: str | Path = "C:/Users/ramir/Desktop/RTB-Flow-v1.0/data",
+        replay_start_ms: int | None = None,
+        symbol: str = "btcusdt",
     ) -> None:
         super().__init__()
         self._registry = registry
         self._data_dir = Path(data_dir)
+        # PASS 2 fix: retained so on_start() can self-seed (mirrors
+        # VWAPActor/PriceLevelsActor). None (Nautilus-native live path) means
+        # "no bounded klines seed available yet" — same contract other
+        # actors use for their replay_start_ms=None branch.
+        self._replay_start_ms = replay_start_ms
+        self._symbol = symbol
 
         self._calc = AbsorptionDetector()
         self._instrument_id = InstrumentId.from_str(INSTRUMENT_ID_STR)
@@ -134,9 +153,14 @@ class AbsorptionActor(Actor):
         # Sim-time of the last intrabar live publish (ms). Seeded so the first
         # eligible tick publishes immediately.
         self._last_live_publish_ts_ms = -ABSORPTION_LIVE_PUBLISH_THROTTLE_MS
+        # Idempotency guard (PASS 2 fix): tracks which TFs already got their
+        # bounded klines seed, so calling seed_history() twice for the same TF
+        # (e.g. on_start() self-seed + a manual-harness caller re-invoking it)
+        # never double-appends into the bounded _history deque.
+        self._seeded_tfs: set[str] = set()
 
     # ------------------------------------------------------------------
-    # Seed (call before on_start/replay)
+    # Seed (call before on_start/replay, or let on_start() self-seed)
     # ------------------------------------------------------------------
 
     def seed_history(
@@ -157,7 +181,15 @@ class AbsorptionActor(Actor):
         Invariant I-8: only klines with open_time_ms STRICTLY before replay_start_ms
         are seeded — prevents double-counting the first bar that replay will close.
         Vectorized injection omitted intentionally (fast-mode only, see design I-9).
+
+        Idempotent per TF (PASS 2 fix): a second call for a TF already present
+        in `_seeded_tfs` is a silent no-op — protects the bounded `_history`
+        deque from double-seeding if both on_start() and an external caller
+        invoke this for the same TF.
         """
+        if tf in self._seeded_tfs:
+            return
+
         tf_seconds = {"5m": 300, "15m": 900, "1h": 3600, "4h": 14400, "1D": 86400}
         bar_duration_ms = tf_seconds.get(tf, 300) * 1000
 
@@ -177,6 +209,54 @@ class AbsorptionActor(Actor):
 
         if filtered:
             self._calc.seed_from_klines(tf, filtered)
+        self._seeded_tfs.add(tf)
+
+    def _seed_all_from_klines(self) -> None:
+        """Self-seed all TFs from 1m klines parquet, bounded to replay_start_ms.
+
+        No-op when `self._replay_start_ms` is None (Nautilus-native live
+        on_start path — no bounded backtest window to seed from; matches
+        other actors' replay_start_ms=None contract).
+        """
+        if self._replay_start_ms is None:
+            return
+
+        from backend_nautilus.data.klines import aggregate_klines
+
+        tf_interval_ms = {
+            "5m": 300_000, "15m": 900_000, "1h": 3_600_000,
+            "4h": 14_400_000, "1D": 86_400_000,
+        }
+        for tf in _ALL_TFS:
+            interval_ms = tf_interval_ms[tf]
+            # FIX 6 (re-judgment): bound the seed to the detector's own
+            # per-TF lookback (deque maxlen, see ABSORPTION_LOOKBACK) plus a
+            # small margin, instead of aggregating EVERY pre-replay disk
+            # kline for this TF. The deque is bounded so this was never a
+            # correctness bug (older bars would just get evicted), but it
+            # wastefully computed+discarded O(n) bars per TF on every seed.
+            max_bars = ABSORPTION_LOOKBACK[tf] + 5
+            try:
+                rows = aggregate_klines(
+                    self._data_dir, self._replay_start_ms, interval_ms,
+                    symbol=self._symbol, max_bars=max_bars,
+                )
+            except Exception as exc:
+                logger.debug("AbsorptionActor: klines seed skipped for tf=%s: %s", tf, exc)
+                continue
+            klines = [
+                {
+                    "open_time_ms": int(r["timestamp"]),
+                    "volume": r.get("volume", 0.0),
+                    "taker_buy_base_vol": r.get("taker_buy_volume", 0.0),
+                    "open": r.get("open", 0.0),
+                    "close": r.get("close", 0.0),
+                }
+                for r in rows
+            ]
+            if klines:
+                self.seed_history(tf, klines, self._replay_start_ms)
+                logger.info("Absorption warmup TF=%s: seeded %d bars", tf, len(klines))
 
     # ------------------------------------------------------------------
     # Lifecycle
@@ -185,6 +265,9 @@ class AbsorptionActor(Actor):
     def on_start(self) -> None:
         for tf in _ALL_TFS:
             self._bar_types[tf] = _make_bar_type_agg(self._instrument_id, tf)
+
+        # Seed before subscribing (mirrors VWAPActor/PriceLevelsActor).
+        self._seed_all_from_klines()
 
         self.subscribe_trade_ticks(self._instrument_id)
 
