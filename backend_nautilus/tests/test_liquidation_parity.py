@@ -518,3 +518,143 @@ class TestLiquidationActorWithData:
         assert len(present) == len(all_keys), (
             f"Missing keys in actor output: {set(all_keys) - set(present)}"
         )
+
+
+# ═══════════════════════════════════════════════════════════════════════
+# OF2-A-001: LiquidationActor must subscribe/close 4h and 1D periods too
+# ═══════════════════════════════════════════════════════════════════════
+
+class TestLiquidationActor4hAnd1DSubscription:
+    """Regression: _BAR_TFS/_BAR_SPEC only listed 5m/15m/1h, so on_bar's
+    _bar_type_to_tf() returned None for 4h/1D bars and close_period("4h"/"1D")
+    never fired — liq_*_4h/liq_*_1D stayed permanently degraded (readiness
+    stuck warming_up; period counters kept accumulating lifetime-cumulative
+    instead of resetting per period). aggtrade_extras_actor.py correctly
+    subscribes all 5 TFs — this actor must mirror that."""
+
+    @pytest.mark.skipif(not _LIQUIDATION_ACTOR_IMPORTED, reason="LiquidationActor not yet created")
+    def test_bar_tfs_include_4h_and_1d(self):
+        from backend_nautilus.indicators.orderflow.liquidations_actor import _BAR_TFS, _BAR_SPEC
+
+        assert "4h" in _BAR_TFS, "_BAR_TFS must include 4h (OF2-A-001)"
+        assert "1D" in _BAR_TFS, "_BAR_TFS must include 1D (OF2-A-001)"
+        assert "4h" in _BAR_SPEC, "_BAR_SPEC must include 4h (OF2-A-001)"
+        assert "1D" in _BAR_SPEC, "_BAR_SPEC must include 1D (OF2-A-001)"
+
+    @pytest.mark.skipif(not _LIQUIDATION_ACTOR_IMPORTED, reason="LiquidationActor not yet created")
+    def test_bar_type_to_tf_resolves_4h_and_1d(self):
+        from backend_nautilus.indicators.orderflow.liquidations_actor import (
+            _bar_type_to_tf, _make_bar_type_agg,
+        )
+        from nautilus_trader.model.identifiers import InstrumentId
+
+        instrument_id = InstrumentId.from_str("BTCUSDT-PERP.BINANCE")
+        bar_type_4h = _make_bar_type_agg(instrument_id, "4h")
+        bar_type_1d = _make_bar_type_agg(instrument_id, "1D")
+
+        assert _bar_type_to_tf(bar_type_4h) == "4h", (
+            "on_bar()'s TF lookup must resolve a 4h BarType — was returning "
+            "None before OF2-A-001 fix, silently dropping the bar"
+        )
+        assert _bar_type_to_tf(bar_type_1d) == "1D", (
+            "on_bar()'s TF lookup must resolve a 1D BarType — was returning "
+            "None before OF2-A-001 fix, silently dropping the bar"
+        )
+
+    @pytest.mark.skipif(not _LIQUIDATION_ACTOR_IMPORTED, reason="LiquidationActor not yet created")
+    def test_on_bar_closes_4h_period_and_resets_counters(self):
+        """Feeding a 4h Bar into on_bar() must fire close_period("4h", ...),
+        which resets the period counters (liq_total_count_4h back to 0 for
+        the new period) rather than leaving them accumulated forever."""
+        from backend_nautilus.indicators.orderflow.liquidations_actor import _make_bar_type_agg
+        from backend_nautilus.registry.adapter import RegistryAdapter
+        from nautilus_trader.model.data import Bar
+        from nautilus_trader.model.identifiers import InstrumentId
+        from nautilus_trader.model.objects import Price, Quantity
+
+        instrument_id = InstrumentId.from_str("BTCUSDT-PERP.BINANCE")
+        rng = random.Random(7)
+        events = _gen_synthetic_liq_events(50, rng, start_ts_ms=1_741_000_000_000)
+
+        registry = RegistryAdapter()
+        actor = LiquidationActor(registry=registry)
+        actor.seed_events(events)
+
+        bar_type_4h = _make_bar_type_agg(instrument_id, "4h")
+
+        def _make_bar(ts_close_ns: int) -> Bar:
+            return Bar(
+                bar_type=bar_type_4h,
+                open=Price.from_str("85000.0"),
+                high=Price.from_str("85100.0"),
+                low=Price.from_str("84900.0"),
+                close=Price.from_str("85050.0"),
+                volume=Quantity.from_str("1.0"),
+                ts_event=ts_close_ns,
+                ts_init=ts_close_ns,
+            )
+
+        # First 4h close (well after all seeded events).
+        first_close_ns = (events[-1]["timestamp"] + 3_600_000) * 1_000_000
+        actor.on_bar(_make_bar(first_close_ns))
+
+        count_after_first_close = registry.get("liq_total_count_4h")
+        assert count_after_first_close is not None, (
+            "liq_total_count_4h must be non-None after a 4h bar close "
+            "(OF2-A-001: on_bar() must resolve tf='4h' and call close_period)"
+        )
+        assert count_after_first_close == 50, (
+            f"Expected 50 seeded events counted in the first 4h period, "
+            f"got {count_after_first_close}"
+        )
+
+        # Second 4h close with NO new events -> period counter must reset to 0,
+        # not keep accumulating the previous period's 50.
+        second_close_ns = first_close_ns + 4 * 3_600 * 1_000_000_000
+        actor.on_bar(_make_bar(second_close_ns))
+
+        count_after_second_close = registry.get("liq_total_count_4h")
+        assert count_after_second_close == 0, (
+            f"liq_total_count_4h must reset to 0 for an empty new 4h period "
+            f"(period counters must not accumulate lifetime-cumulative), got "
+            f"{count_after_second_close}"
+        )
+
+    @pytest.mark.skipif(not _LIQUIDATION_ACTOR_IMPORTED, reason="LiquidationActor not yet created")
+    def test_on_bar_closes_1d_period(self):
+        """Feeding a 1D Bar into on_bar() must resolve tf='1D' and fire
+        close_period("1D", ...) — regression for the missing 1D entry."""
+        from backend_nautilus.indicators.orderflow.liquidations_actor import _make_bar_type_agg
+        from backend_nautilus.registry.adapter import RegistryAdapter
+        from nautilus_trader.model.data import Bar
+        from nautilus_trader.model.identifiers import InstrumentId
+        from nautilus_trader.model.objects import Price, Quantity
+
+        instrument_id = InstrumentId.from_str("BTCUSDT-PERP.BINANCE")
+        rng = random.Random(11)
+        events = _gen_synthetic_liq_events(30, rng, start_ts_ms=1_741_000_000_000)
+
+        registry = RegistryAdapter()
+        actor = LiquidationActor(registry=registry)
+        actor.seed_events(events)
+
+        bar_type_1d = _make_bar_type_agg(instrument_id, "1D")
+        close_ns = (events[-1]["timestamp"] + 3_600_000) * 1_000_000
+        bar = Bar(
+            bar_type=bar_type_1d,
+            open=Price.from_str("85000.0"),
+            high=Price.from_str("85100.0"),
+            low=Price.from_str("84900.0"),
+            close=Price.from_str("85050.0"),
+            volume=Quantity.from_str("1.0"),
+            ts_event=close_ns,
+            ts_init=close_ns,
+        )
+        actor.on_bar(bar)
+
+        assert registry.get("liq_total_count_1D") == 30, (
+            "liq_total_count_1D must reflect the closed 1D period (OF2-A-001)"
+        )
+        assert registry.get("liq_readiness_1D") is not None, (
+            "liq_readiness_1D must be computable once the 1D period closes"
+        )

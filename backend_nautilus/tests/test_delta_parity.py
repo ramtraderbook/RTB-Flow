@@ -229,6 +229,19 @@ class TestDeltaSyntheticParity:
                 if key == f"delta_history_{tf}":
                     continue
 
+                # OF1-A-001: intentional divergence at bar close. The master
+                # reference calls DeltaCalculator.close_period() then
+                # get_all_indicators() directly — close_period() resets the
+                # running buffer, so master's delta_current_{tf} reads back
+                # 0.0 right after close. DeltaActor.on_bar() (the fixed code
+                # under test) deliberately overrides delta_current_{tf} with
+                # the just-closed bar's delta at bar-close time so
+                # cache/Cribado snapshots aren't frozen at 0.0 (see
+                # TestDeltaCurrentAtBarClose). Compare against master's
+                # delta_{tf} (the closed-bar delta) instead for this one key.
+                if key == f"delta_current_{tf}":
+                    m_val = master_snap[f"delta_{tf}"]
+
                 if isinstance(m_val, float):
                     if m_val is None and n_val is None:
                         continue
@@ -559,3 +572,66 @@ class TestDeltaZeroVolumeNeutral:
         actor.on_bar(bar)
 
         assert registry.get("delta_dominance_5m") == "NEUTRAL"
+
+
+# ---------------------------------------------------------------------------
+# OF1-A-001: delta_current_{tf} must equal the closed bar's delta at bar
+# close, not 0.0 (close_period() resets the running buffer BEFORE
+# get_all_indicators() reads delta_current_{tf} from get_current()).
+# ---------------------------------------------------------------------------
+
+class TestDeltaCurrentAtBarClose:
+    def test_delta_current_matches_closed_bar_not_zero(self):
+        """Bar-close snapshot: delta_current_{tf} must equal the just-closed
+        bar's delta (buy - sell), NOT the post-reset 0.0.
+
+        Regression: DeltaActor.on_bar() called close_period(tf, ...) (which
+        resets self._current[tf] to zero) THEN get_all_indicators(tf), whose
+        delta_current_{tf} reads get_current(tf)["delta"] == 0.0. Cribado
+        cache snapshots taken at 5m bar close froze delta_current_5m at 0.0
+        forever, so conditions like `delta_current_5m > X` could never fire.
+        """
+        actor, registry, clock = _make_actor()
+        _start_actor_no_warmup(actor)
+
+        base_ns = 1_700_000_000_000_000_000
+        # Buy 3.0, sell 1.0 -> expected closed-bar delta = 2.0
+        actor.on_trade_tick(_make_tick(base_ns, size=3.0, aggressor=AggressorSide.BUYER, trade_id=1))
+        actor.on_trade_tick(_make_tick(base_ns + 1_000_000, size=1.0, aggressor=AggressorSide.SELLER, trade_id=2))
+
+        bar = _make_bar(base_ns + TIMEFRAMES["5m"] * 1_000_000_000, "5m")
+        actor.on_bar(bar)
+
+        delta_5m = registry.get("delta_5m")
+        delta_current_5m = registry.get("delta_current_5m")
+
+        assert delta_5m == pytest.approx(2.0), f"delta_5m should be 2.0, got {delta_5m}"
+        assert delta_current_5m == pytest.approx(2.0), (
+            f"delta_current_5m at bar close must equal the closed bar's delta "
+            f"(2.0), not the post-reset buffer (0.0) — got {delta_current_5m}"
+        )
+        # delta_current and delta must agree at bar-close time (they describe
+        # the same just-closed period).
+        assert delta_current_5m == delta_5m
+
+    def test_delta_current_resets_for_next_period_after_new_ticks(self):
+        """After a bar close, new intrabar ticks must still correctly drive
+        delta_current_{tf} for the NEXT period (the fix must not freeze
+        delta_current at the previous bar's value forever)."""
+        actor, registry, clock = _make_actor()
+        _start_actor_no_warmup(actor)
+
+        base_ns = 1_700_000_000_000_000_000
+        actor.on_trade_tick(_make_tick(base_ns, size=3.0, aggressor=AggressorSide.BUYER, trade_id=1))
+        actor.on_trade_tick(_make_tick(base_ns + 1_000_000, size=1.0, aggressor=AggressorSide.SELLER, trade_id=2))
+        bar1 = _make_bar(base_ns + TIMEFRAMES["5m"] * 1_000_000_000, "5m")
+        actor.on_bar(bar1)
+        assert registry.get("delta_current_5m") == pytest.approx(2.0)
+
+        # New period: single sell tick -> intrabar delta_current should be -0.5
+        next_tick_ns = base_ns + TIMEFRAMES["5m"] * 1_000_000_000 + 1_000_000
+        actor.on_trade_tick(_make_tick(next_tick_ns, size=0.5, aggressor=AggressorSide.SELLER, trade_id=3))
+        assert registry.get("delta_current_5m") == pytest.approx(-0.5), (
+            "delta_current_5m must track the new period's running partial after "
+            "the previous bar's close-time override, not stay frozen at 2.0"
+        )

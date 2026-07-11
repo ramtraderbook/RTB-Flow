@@ -161,8 +161,19 @@ class DeltaActor(BaseAccumulatorActor):
         period_start_ms = bar_close_ms - TIMEFRAMES[tf] * 1000
         period_start_s = period_start_ms / 1000.0
 
-        self._delta_calc.close_period(tf, period_start_s)
+        closed_bar = self._delta_calc.close_period(tf, period_start_s)
         all_ind = self._delta_calc.get_all_indicators(tf)
+
+        # OF1-A-001: close_period() resets the running buffer to zero, so
+        # get_all_indicators()'s delta_current_{tf} (sourced from get_current)
+        # reads back 0.0 right after a bar close. At bar-close time (this is
+        # the ONLY caller of close_period) the "current" delta IS the just-closed
+        # bar's delta — override with the value close_period() already returned,
+        # so Cribado/cache snapshots taken at bar close carry a meaningful
+        # delta_current_{tf} instead of a permanently frozen 0.0. Live intrabar
+        # reads of get_all_indicators() (which never call close_period first)
+        # are untouched and still return the true running partial delta.
+        all_ind[f"delta_current_{tf}"] = closed_bar["delta"]
 
         # Publish all 13 keys to registry
         for key, val in all_ind.items():

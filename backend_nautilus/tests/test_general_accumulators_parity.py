@@ -48,6 +48,7 @@ def _make_actor(
     data_dir: str | Path = MASTER_DATA,
     initial_time_ns: int = 0,
     trader_id: str = "GEN-TESTER-001",
+    replay_start_ms: int | None = None,
 ) -> tuple[GeneralAccumulatorsActor, RegistryAdapter, TestClock]:
     clock = TestClock()
     if initial_time_ns > 0:
@@ -56,7 +57,9 @@ def _make_actor(
     cache = TestComponentStubs.cache()
     portfolio = TestComponentStubs.portfolio()
     registry = RegistryAdapter()
-    actor = GeneralAccumulatorsActor(registry=registry, data_dir=data_dir, strict_warmup=False)
+    actor = GeneralAccumulatorsActor(
+        registry=registry, data_dir=data_dir, strict_warmup=False, replay_start_ms=replay_start_ms,
+    )
     actor.register_base(portfolio=portfolio, msgbus=msgbus, cache=cache, clock=clock)
     return actor, registry, clock
 
@@ -470,3 +473,117 @@ class TestUnderMinEntries:
             "volume_5m_percentile should be None below MIN_ENTRIES"
         assert registry.get("volume_5m_zscore") is None, \
             "volume_5m_zscore should be None below MIN_ENTRIES"
+
+
+# ---------------------------------------------------------------------------
+# Test 11 — G-A-001: replay_start_ms lookahead guard
+# ---------------------------------------------------------------------------
+
+class TestReplayStartMsLookaheadGuard:
+    def test_seed_bounded_excludes_future_klines(self, tmp_path):
+        """G-A-001: seeding with a bounded replay_start_ms must NOT leak
+        klines whose open_time >= replay_start_ms (future data relative to
+        the backtest/replay window). Regression for the bug where
+        GeneralAccumulatorsActor.__init__ had no replay_start_ms param, so
+        on_start()'s _seed_all() always loaded ALL klines on disk
+        (force_full=True) — seeding volume/trades percentile/zscore/regime
+        from data past the sim-start (lookahead + non-determinism)."""
+        n_rows = 11000
+        klines_dir = tmp_path / "btcusdt" / "klines_1m"
+        klines_dir.mkdir(parents=True)
+
+        open_times = [1_735_689_600_000 + i * 60_000 for i in range(n_rows)]
+        # Monotonically increasing, distinguishable volume per row — the
+        # last resampled bar's value reveals whether future rows leaked in.
+        volumes = [1.0 + i * 0.01 for i in range(n_rows)]
+        df = pd.DataFrame({
+            "open_time": open_times,
+            "open": [68000.0] * n_rows,
+            "high": [68100.0] * n_rows,
+            "low": [67900.0] * n_rows,
+            "close": [68050.0] * n_rows,
+            "volume": volumes,
+            "close_time": [t + 59999 for t in open_times],
+            "quote_volume": [340000.0] * n_rows,
+            "trades": [100] * n_rows,
+            "taker_buy_volume": [0.5 * v for v in volumes],
+            "taker_buy_quote_volume": [170000.0] * n_rows,
+        })
+        df.to_parquet(klines_dir / "seed.parquet", index=False)
+
+        # Bound the replay window well before the tail of the dataset.
+        cutoff_idx = 5500
+        replay_start_ms = open_times[cutoff_idx]
+
+        actor_bounded, registry_b, _ = _make_actor(data_dir=str(tmp_path), trader_id="GEN-BOUNDED")
+        actor_bounded._seed_all(replay_start_ms)
+
+        actor_full, registry_f, _ = _make_actor(data_dir=str(tmp_path), trader_id="GEN-FULL")
+        actor_full._seed_all(None)
+
+        bounded_hist = list(actor_bounded._volume._history["15m"])
+        full_hist = list(actor_full._volume._history["15m"])
+
+        assert len(bounded_hist) > 0 and len(full_hist) > 0, \
+            "Both bounded and full seeds should produce non-empty 15m volume history"
+
+        # The trailing resampled 15m bucket can be a PARTIAL window (fewer
+        # than 15 rows) whose sum is not comparable across differently-sized
+        # datasets, so use the last FULL bucket (index -2) for the ordering
+        # check — it is guaranteed to aggregate 15 whole rows in both seeds.
+        assert full_hist[-2] > bounded_hist[-2], (
+            "Bounded seed's last full 15m bar should be smaller than the "
+            "full-history seed's last full bar — bounded seed leaked future "
+            "klines at/after replay_start_ms (G-A-001 lookahead guard failed)"
+        )
+
+        # No bounded-seed bar (including the trailing partial one) may
+        # exceed the volume of the last row strictly before cutoff_idx
+        # (open_time < replay_start_ms) — a hard ceiling on any leakage.
+        max_allowed_volume = sum(volumes[cutoff_idx - 15:cutoff_idx])
+        assert max(bounded_hist) <= max_allowed_volume + 1e-6, (
+            f"Bounded seed leaked a kline at/after replay_start_ms: "
+            f"max_bounded_bar={max(bounded_hist)} > max_allowed={max_allowed_volume}"
+        )
+
+    def test_double_seed_is_idempotent(self, tmp_path):
+        """G-A-001: _seed_all() must be idempotent — calling it twice (e.g.
+        once explicitly from the manual-harness call site, once again from
+        on_start()) must not double-append seeded klines to the history."""
+        n_rows = 2000
+        klines_dir = tmp_path / "btcusdt" / "klines_1m"
+        klines_dir.mkdir(parents=True)
+
+        open_times = [1_735_689_600_000 + i * 60_000 for i in range(n_rows)]
+        df = pd.DataFrame({
+            "open_time": open_times,
+            "open": [68000.0] * n_rows,
+            "high": [68100.0] * n_rows,
+            "low": [67900.0] * n_rows,
+            "close": [68050.0] * n_rows,
+            "volume": [5.0] * n_rows,
+            "close_time": [t + 59999 for t in open_times],
+            "quote_volume": [340000.0] * n_rows,
+            "trades": [100] * n_rows,
+            "taker_buy_volume": [2.5] * n_rows,
+            "taker_buy_quote_volume": [170000.0] * n_rows,
+        })
+        df.to_parquet(klines_dir / "seed.parquet", index=False)
+
+        replay_start_ms = open_times[-1] + 60_000
+
+        actor, registry, _ = _make_actor(
+            data_dir=str(tmp_path), trader_id="GEN-IDEMPOTENT", replay_start_ms=replay_start_ms,
+        )
+        actor._seed_all(replay_start_ms)
+        count_after_first = len(actor._volume._history["15m"])
+
+        # Simulate on_start() firing the seed again (as would happen when
+        # both the manual harness AND on_start() call _seed_all()).
+        actor._seed_all(replay_start_ms)
+        count_after_second = len(actor._volume._history["15m"])
+
+        assert count_after_second == count_after_first, (
+            f"Second _seed_all() call must be a no-op (idempotent guard): "
+            f"count went from {count_after_first} to {count_after_second}"
+        )

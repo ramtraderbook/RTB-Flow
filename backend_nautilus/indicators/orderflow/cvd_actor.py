@@ -19,7 +19,16 @@ from __future__ import annotations
 import logging
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
-from typing import TYPE_CHECKING
+
+# OF1-A-010: `_seed_tf_from_df`'s `df: pd.DataFrame` annotation referenced
+# `pd` without an import — harmless today only because
+# `from __future__ import annotations` defers evaluation, but
+# `typing.get_type_hints()` would raise NameError. A TYPE_CHECKING-only guard
+# does NOT fix this (the import never executes at runtime, so get_type_hints
+# still fails) — import unconditionally instead. Zero import-time cost
+# concern here: base_accumulator_actor (imported below, unconditionally)
+# already imports pandas at module scope, so it is already loaded.
+import pandas as pd
 
 from nautilus_trader.core.data import Data as NautilusData
 from nautilus_trader.model.data import Bar, BarType, BarSpecification, TradeTick, DataType, CustomData
@@ -39,9 +48,6 @@ from backend_nautilus.indicators.orderflow.cvd import (
     divergence_confluence,
 )
 from backend_nautilus.registry.adapter import RegistryAdapter
-
-if TYPE_CHECKING:
-    pass
 
 logger = logging.getLogger(__name__)
 

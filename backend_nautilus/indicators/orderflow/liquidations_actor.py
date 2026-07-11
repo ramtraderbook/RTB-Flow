@@ -54,13 +54,16 @@ INSTRUMENT_ID_STR = "BTCUSDT-PERP.BINANCE"
 # Publish throttle in sim-time ms (mirrors master TRADE_PUBLISH_THROTTLE_S=0.25)
 _LIQ_PUBLISH_THROTTLE_MS: int = 250
 
-# Bar-close TFs for period closure
-_BAR_TFS = ("5m", "15m", "1h")
+# Bar-close TFs for period closure (OF2-A-001: was missing 4h/1D — mirrors
+# aggtrade_extras_actor.py's full 5-TF set)
+_BAR_TFS = ("5m", "15m", "1h", "4h", "1D")
 
 _BAR_SPEC: dict[str, tuple[int, BarAggregation]] = {
     "5m":  (5,  BarAggregation.MINUTE),
     "15m": (15, BarAggregation.MINUTE),
     "1h":  (1,  BarAggregation.HOUR),
+    "4h":  (4,  BarAggregation.HOUR),
+    "1D":  (1,  BarAggregation.DAY),
 }
 
 
