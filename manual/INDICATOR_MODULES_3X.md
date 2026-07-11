@@ -2739,6 +2739,27 @@ optional_conditions:
 - `sweep_count_5m P90+ + dominant=BUY` → sesión de compradores activos → sesgo alcista para todas las entradas
 - `sweep_detected=True + absorption_sell=True (mismo TF)` → sweep de compra + absorción de venta = posible techo → no entrar long
 
+#### Addendum: `sweep_follow_through_{tf}` (ADR-0013, Nautilus-only)
+
+**Motor Nautilus únicamente** (`backend_nautilus/indicators/orderflow/sweep.py` — `SweepDetector.on_bar_close_ft` / `SweepActor.on_bar`). Sin contraparte Legacy (net-new, ver `docs/ADR/ADR-0013-sweep-follow-through.md`).
+
+**Qué mide:** si un sweep "llevó a algún lado" — el descriptor LAGGING de continuación/fading más predictivo identificado en la auditoría OF1.
+
+```
+sweep_follow_through_{tf} = sign · (close[T+K] − close[T]) / close[T] · 100
+```
+
+- **T** = la barra `{tf}` en la que el sweep se registró (`ts_ms <= bar_close_ts`).
+- **K = 3 velas cerradas, fijo cross-TF** (15min en 5m, 45min en 15m, 3h en 1h).
+- **Precio de referencia = close de barra** (NO el precio del último trade del sweep) — ambos extremos son valores de cierre de barra, reproducibles idénticamente en live/Replay/Cribado.
+- **Signo:** `+1` para sweeps BUY, `−1` para sweeps SELL. Positivo = el precio continuó en la dirección del sweep (follow-through genuino); negativo = faded/absorbido.
+- **Normalización:** porcentaje-de-precio (regime-independent, $30k↔$110k). NO se normaliza por ATR (evita acoplamiento cross-actor con `TechnicalIndicatorsActor`).
+- **Tipo:** `float | None`. `None` hasta la primera resolución (o tras un restart live — sin seed).
+
+**Causalidad (crítico):** mecanismo resolve-then-enroll por cierre de barra dentro de `SweepDetector` — el valor publicado en la barra T describe SIEMPRE un sweep de origen `<= T-K`, nunca la barra de origen ni ninguna barra intermedia. Best-score gana dentro de una misma barra de origen; ventanas superpuestas resuelven independientemente (FIFO, la última resolución en un cierre gana la publicación). Ver ADR-0013 §2-3 para la traza bar-by-bar completa.
+
+**Uso en YAML:** requiere trade-aware (Cribado/Replay con ticks) — `sweep_follow_through_` es trade-only (mismo perfil que `sweep_detected`), ver `docs/BACKTEST_INDICATOR_TIERS.md`.
+
 ### 3.7 TrappedTraderDetector — Traders Atrapados
 
 **Archivo:** `backend/indicators/orderflow/trapped.py`

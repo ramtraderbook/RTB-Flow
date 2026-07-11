@@ -23,7 +23,7 @@ Subscriptions:
 - TradeTick: for add_trade + throttled get_all_indicators
 - BarType 5m, 15m, 1h: for snapshot_window + publish (1D/4h NOT subscribed — no snap history)
 
-Published keys (32 flat):
+Published keys (35 flat):
 - sweep_detected, sweep_direction, sweep_volume, sweep_price_range
 - sweep_levels, sweep_score, sweep_intensity
 - sweep_recent_list
@@ -32,6 +32,9 @@ Published keys (32 flat):
 - sweep_count_1h, sweep_buy_1h, sweep_sell_1h, sweep_dominant_1h
 - sweep_percentile_5m, sweep_percentile_15m, sweep_percentile_1h
   (each percentile is a dict: count_pct, score_pct, intensity, bars_history)
+- sweep_follow_through_5m, sweep_follow_through_15m, sweep_follow_through_1h
+  (ADR-0013: lagging follow-through, float | None, resolved via
+  on_bar_close_ft() called from on_bar BEFORE get_all_indicators()/publish)
 """
 from __future__ import annotations
 
@@ -197,6 +200,12 @@ class SweepActor(Actor):
 
         # Snapshot window for percentile history at bar close
         self._calc.snapshot_window(tf, now_ts_s=sim_ts_s)
+
+        # Follow-through resolve-then-enroll (ADR-0013 §2) — MUST run before
+        # get_all_indicators()/publish below, so the value published for THIS
+        # bar close reflects any pending sweep that just resolved (origin bar
+        # <= this bar - K), never the sweep captured as candidate on this bar.
+        self._calc.on_bar_close_ft(tf, float(bar.close), sim_ts_s)
 
         # Publish final state at bar close (sim-time ms at bar close)
         sim_ts_ms = bar.ts_event // 1_000_000
