@@ -424,6 +424,26 @@ def _feed_snapshot(
 ) -> None:
     """Apply one decoded registry snapshot to an isolated strategy context.
 
+    JD-A-R5 M4 (structural drift risk — READ BEFORE EDITING): this function
+    re-implements the ORCHESTRATION of ``YAMLSignalStrategy.on_bar`` (daily
+    reset -> exit loop -> deferred 4h context refresh -> ``_evaluate``)
+    instead of calling ``on_bar`` directly. The CONDITION LOGIC is
+    single-sourced (``strategy._evaluate`` is the SAME method both lanes
+    call), but this wrapper's ORCHESTRATION is hand-duplicated — this is the
+    ROOT CAUSE of the whole R2-R4 Judgment-Day bug saga documented inline
+    below (the 4h boundary, midnight, and invalid-price bugs all came from
+    this wrapper drifting from ``on_bar``'s real dispatch order, not from
+    the entry/exit condition logic itself). A full refactor to route this
+    through the real ``on_bar``/``on_trade_tick`` dispatch is OUT OF SCOPE
+    (high risk — the cache format has no raw tick stream, only 5m
+    snapshots). Any change to the ORDER of the steps below (daily reset,
+    exit loop, context-refresh application, ``_evaluate``) or to WHICH
+    registry state the deferred context refresh reads (PRE vs POST-boundary,
+    gated on position-open) is exactly the class of change that broke this
+    function 4+ times before. See
+    ``test_cache_r5_m4_orchestration_drift_guard.py`` for a golden ordering
+    regression test — extend it if you deliberately change this ordering.
+
     Extracted from the per-snapshot body of evaluate_from_nautilus_cache (ADR-1).
     Originally byte-identical to the inline code; now carries the frozen-ohlcv_close
     fidelity fix (prefers live `ohlcv_5m_close` over the stale snapshot `ohlcv_close`
