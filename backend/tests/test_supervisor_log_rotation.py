@@ -8,6 +8,7 @@ banner grep-able de sesión, y supervisor.log rota en cada boot foreground.
 
 import logging
 import os
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -151,3 +152,170 @@ class TestSupervisorLogBootRotation:
             "NUEVA SESIÓN DEL SUPERVISOR" in m and f"PID {os.getpid()}" in m
             for m in messages
         )
+
+
+class TestBootBannerResolvedPaths:
+    """C2 (JD round 1) — visibilidad del override RTB_SUPERVISOR_LOGS_DIR."""
+
+    def test_boot_banner_logs_resolved_paths(self, isolated_paths, monkeypatch, caplog):
+        # El banner nombra SIEMPRE los LOGS_DIR/STATE_PATH resueltos (antes solo
+        # ROOT_DIR), y sin la var seteada NO hay warning de override.
+        monkeypatch.setattr(sup, "_save_state", lambda s: None)
+        monkeypatch.delenv("RTB_SUPERVISOR_LOGS_DIR", raising=False)
+        with caplog.at_level(logging.INFO, logger="supervisor"):
+            sup._stamp_session_boot({})
+        messages = [r.getMessage() for r in caplog.records]
+        assert any(str(sup.LOGS_DIR) in m and str(sup.STATE_PATH) in m for m in messages)
+        assert not any(
+            r.levelno >= logging.WARNING and "RTB_SUPERVISOR_LOGS_DIR" in r.getMessage()
+            for r in caplog.records
+        )
+
+    def test_boot_banner_warns_loudly_when_logs_dir_overridden(
+        self, isolated_paths, monkeypatch, caplog
+    ):
+        # Con la var seteada (footgun split-brain en producción), el boot emite
+        # UN warning ruidoso nombrando el LOGS_DIR redirigido.
+        monkeypatch.setattr(sup, "_save_state", lambda s: None)
+        monkeypatch.setenv("RTB_SUPERVISOR_LOGS_DIR", str(isolated_paths))
+        with caplog.at_level(logging.INFO, logger="supervisor"):
+            sup._stamp_session_boot({})
+        warnings_ = [
+            r.getMessage() for r in caplog.records if r.levelno == logging.WARNING
+        ]
+        assert any(
+            "RTB_SUPERVISOR_LOGS_DIR" in m and str(sup.LOGS_DIR) in m
+            for m in warnings_
+        )
+
+
+def _burst_state(prev_healthy: bool) -> dict:
+    """Estado simulado: la sesión previa del backend fue sana o un crash rápido."""
+    started = datetime.now(timezone.utc) - timedelta(hours=2)
+    healthy_span = timedelta(seconds=3600 if prev_healthy else 30)
+    return {
+        "backend_started_at": started.isoformat(timespec="seconds"),
+        "backend_last_healthy_at": (started + healthy_span).isoformat(
+            timespec="seconds"
+        ),
+        "backend_first_crash_captured": False,
+    }
+
+
+class TestCrashLoopRetention:
+    """C3 (JD round 1) — la rotación por lanzamiento no debe perder la causa raíz.
+
+    En un crash loop sostenido (overnight), rotar en CADA lanzamiento recicla
+    los 10 slots y expulsa la PRIMERA sesión del burst (el traceback de la causa
+    raíz) antes de que el operador despierte. Fix: al relanzar tras una sesión
+    previa NO sana, la primera rotación del burst preserva una copia en
+    ``backend.first-crash.log`` que no se sobreescribe hasta que una sesión sana
+    resetee el marcador.
+    """
+
+    def _launch(self, state, content_after=None, tmp=None):
+        sup._start_uvicorn(reason="dead", session_restart_count=1, state=state)
+        sup._backend_log_handle.close()
+        sup._backend_log_handle = None
+        if content_after is not None:
+            (tmp / "backend.log").write_text(content_after, encoding="utf-8")
+
+    def test_prev_session_health_helper(self):
+        assert sup._prev_backend_session_was_healthy(_burst_state(True)) is True
+        assert sup._prev_backend_session_was_healthy(_burst_state(False)) is False
+        # Sin datos (estado fresco / nunca healthy) → conservador: NO sana.
+        assert sup._prev_backend_session_was_healthy({}) is False
+        assert (
+            sup._prev_backend_session_was_healthy(
+                {"backend_started_at": "no-es-iso", "backend_last_healthy_at": "x"}
+            )
+            is False
+        )
+        # last_healthy ANTERIOR al launch (quedó de la sesión previa) → NO sana.
+        now = datetime.now(timezone.utc)
+        assert (
+            sup._prev_backend_session_was_healthy(
+                {
+                    "backend_started_at": now.isoformat(timespec="seconds"),
+                    "backend_last_healthy_at": (
+                        now - timedelta(hours=1)
+                    ).isoformat(timespec="seconds"),
+                }
+            )
+            is False
+        )
+
+    def test_first_crash_log_survives_crash_burst(self, isolated_paths, monkeypatch):
+        tmp = isolated_paths
+        monkeypatch.setattr(
+            sup.subprocess, "Popen", lambda *a, **k: SimpleNamespace(pid=1234)
+        )
+
+        # Sesión previa SANA → rotación normal, sin captura.
+        (tmp / "backend.log").write_text("SESION-SANA\n", encoding="utf-8")
+        state = _burst_state(prev_healthy=True)
+        self._launch(state, content_after="ROOT-CAUSE-TRACEBACK\n", tmp=tmp)
+        assert not (tmp / "backend.first-crash.log").exists()
+        assert state["backend_first_crash_captured"] is False
+
+        # Primer crash del burst → se captura backend.first-crash.log.
+        state.update(_burst_state(prev_healthy=False))
+        state["backend_first_crash_captured"] = False
+        self._launch(state, content_after="crash-2\n", tmp=tmp)
+        first_crash = (tmp / "backend.first-crash.log").read_text(encoding="utf-8")
+        assert "ROOT-CAUSE-TRACEBACK" in first_crash
+        assert state["backend_first_crash_captured"] is True
+
+        # 12 relanzamientos más del burst: los slots .1...10 churnean pero el
+        # first-crash NO se sobreescribe.
+        for i in range(12):
+            self._launch(state, content_after=f"crash-{i + 3}\n", tmp=tmp)
+        preserved = (tmp / "backend.first-crash.log").read_text(encoding="utf-8")
+        assert "ROOT-CAUSE-TRACEBACK" in preserved
+        assert "crash-" not in preserved
+        # El burst expulsó la causa raíz de la ventana rodante — por eso existe
+        # la copia preservada.
+        rolling = [
+            (tmp / f"backend.log.{i}").read_text(encoding="utf-8")
+            for i in range(1, sup.BACKEND_LOG_BACKUPS + 1)
+            if (tmp / f"backend.log.{i}").exists()
+        ]
+        assert not any("ROOT-CAUSE-TRACEBACK" in c for c in rolling)
+
+    def test_healthy_session_resets_marker_and_next_burst_recaptures(
+        self, isolated_paths, monkeypatch
+    ):
+        tmp = isolated_paths
+        monkeypatch.setattr(
+            sup.subprocess, "Popen", lambda *a, **k: SimpleNamespace(pid=1234)
+        )
+
+        # Burst 1 capturado.
+        (tmp / "backend.log").write_text("BURST-1-ROOT\n", encoding="utf-8")
+        state = _burst_state(prev_healthy=False)
+        self._launch(state, content_after="SESION-SANA-LARGA\n", tmp=tmp)
+        assert "BURST-1-ROOT" in (tmp / "backend.first-crash.log").read_text(
+            encoding="utf-8"
+        )
+
+        # Una sesión SANA resetea el marcador (la copia queda en disco).
+        state.update(_burst_state(prev_healthy=True))
+        self._launch(state, content_after="BURST-2-ROOT\n", tmp=tmp)
+        assert state["backend_first_crash_captured"] is False
+
+        # Burst 2 → recaptura (sobreescribe el incidente viejo, ya obsoleto).
+        state.update(_burst_state(prev_healthy=False))
+        self._launch(state, tmp=tmp)
+        assert "BURST-2-ROOT" in (tmp / "backend.first-crash.log").read_text(
+            encoding="utf-8"
+        )
+
+    def test_launch_without_state_keeps_legacy_behavior(self, isolated_paths, monkeypatch):
+        # Compat: los call sites sin state (tests existentes) rotan sin capturar.
+        tmp = isolated_paths
+        monkeypatch.setattr(
+            sup.subprocess, "Popen", lambda *a, **k: SimpleNamespace(pid=1234)
+        )
+        (tmp / "backend.log").write_text("ALGO\n", encoding="utf-8")
+        sup._start_uvicorn(reason="dead", session_restart_count=1)
+        assert not (tmp / "backend.first-crash.log").exists()

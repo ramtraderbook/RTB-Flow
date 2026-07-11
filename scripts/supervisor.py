@@ -348,6 +348,8 @@ def _load_state() -> dict:
             state.setdefault("session_restart_count", 0)
             state.setdefault("last_forced_recycle_at", None)
             state.setdefault("backend_started_at", None)
+            state.setdefault("backend_last_healthy_at", None)
+            state.setdefault("backend_first_crash_captured", False)
             state.setdefault("last_rss_recycle_at", None)
             state.setdefault("rss_recycle_count", 0)
             state.setdefault("supervisor_heartbeat_at", None)
@@ -377,6 +379,8 @@ def _load_state() -> dict:
         "confirm_stop_abort_streak": 0,
         "last_forced_recycle_at": None,
         "backend_started_at": None,
+        "backend_last_healthy_at": None,
+        "backend_first_crash_captured": False,
         "last_rss_recycle_at": None,
         "rss_recycle_count": 0,
         "supervisor_heartbeat_at": None,
@@ -1214,18 +1218,79 @@ def _record_restart_attempt(state: dict, reason: str | None = None) -> None:
 # mezclados sin rotar nunca. 10 backups × ~10 MB típicos ≈ ≤100 MB acotados.
 BACKEND_LOG_BACKUPS = 10                  # mantener backend.log + 10 rotaciones
 
+# C3 (JD round 1): en un crash loop sostenido, rotar por lanzamiento recicla
+# los 10 slots (~2.2 h con cooldown) y expulsa la PRIMERA sesión del burst (la
+# causa raíz) antes de que el operador despierte. La primera rotación de un
+# burst preserva una copia en backend.first-crash.log, que NO se sobreescribe
+# hasta que una sesión sana resetee el marcador (state).
+BACKEND_FIRST_CRASH_LOG_NAME = "backend.first-crash.log"
+# Umbral de "sesión sana": la sesión previa acumuló al menos este uptime con
+# polls healthy (backend_last_healthy_at - backend_started_at). Igual a
+# COOLDOWN_WINDOW_S: una sesión que sobrevive la ventana anti-loop completa no
+# es parte de un burst. Deliberadamente NO usa el instante del relanzamiento
+# (una pausa de cooldown de 30 min lo inflaría y "sanaría" un crash falsamente).
+BACKEND_HEALTHY_SESSION_MIN_S = 600
 
-def _rotate_backend_log() -> None:
+
+def _prev_backend_session_was_healthy(state: dict) -> bool:
+    """True si la sesión previa del backend corrió SANA (no fue un crash rápido).
+
+    Sana ⇔ acumuló >= BACKEND_HEALTHY_SESSION_MIN_S entre su lanzamiento
+    (``backend_started_at``) y su último poll healthy (``backend_last_healthy_at``,
+    sellado por el loop en cada health check OK). Datos ausentes/malformados o
+    un last_healthy anterior al launch (heredado de otra sesión) ⇒ False
+    (conservador: capturar de más es inocuo, capturar de menos pierde evidencia).
+    Nunca levanta.
+    """
+    raw_started = state.get("backend_started_at")
+    raw_healthy = state.get("backend_last_healthy_at")
+    if not raw_started or not raw_healthy:
+        return False
+    try:
+        started = datetime.fromisoformat(raw_started)
+        last_healthy = datetime.fromisoformat(raw_healthy)
+    except (ValueError, TypeError):
+        return False
+    if started.tzinfo is None:
+        started = started.replace(tzinfo=timezone.utc)
+    if last_healthy.tzinfo is None:
+        last_healthy = last_healthy.replace(tzinfo=timezone.utc)
+    return (last_healthy - started).total_seconds() >= BACKEND_HEALTHY_SESSION_MIN_S
+
+
+def _rotate_backend_log(capture_first_crash: bool = False) -> bool:
     """Rota backend.log en CADA lanzamiento de uvicorn (H3).
 
     Hace: backend.log.9 → backend.log.10 (borra el .10 previo), ..., .log → .1
     Solo rota si el archivo existe y tiene contenido (>0 bytes) — así un
     archivo rotado siempre corresponde a una sesión real del backend.
+
+    Con ``capture_first_crash=True`` (C3: primera rotación de un crash burst),
+    ANTES de rotar copia el log actual a ``backend.first-crash.log`` para que
+    la causa raíz sobreviva aunque el burst recicle los 10 slots rodantes.
+    Retorna True solo si esa captura se concretó.
     """
     if not BACKEND_LOG_PATH.exists():
-        return
+        return False
     if BACKEND_LOG_PATH.stat().st_size == 0:
-        return
+        return False
+    captured = False
+    if capture_first_crash:
+        first_crash = BACKEND_LOG_PATH.with_name(BACKEND_FIRST_CRASH_LOG_NAME)
+        try:
+            first_crash.write_bytes(BACKEND_LOG_PATH.read_bytes())
+            captured = True
+            logger.warning(
+                "Crash burst detectado: primera sesión del burst preservada en %s "
+                "(no se sobreescribe hasta una sesión sana)",
+                first_crash.name,
+            )
+        except Exception as exc:
+            logger.warning(
+                "No se pudo preservar %s: %s — la causa raíz puede salir de la "
+                "ventana rodante",
+                first_crash.name, exc,
+            )
     # Rotar backups (del más antiguo al más reciente)
     try:
         for i in range(BACKEND_LOG_BACKUPS, 0, -1):
@@ -1245,11 +1310,13 @@ def _rotate_backend_log() -> None:
     except Exception as exc:
         # Si la rotación falla el log sigue creciendo — al menos loguearlo
         logger.warning("No se pudo rotar backend.log → %s: %s — continuando con append", backup.name, exc)
+    return captured
 
 
 def _start_uvicorn(
     reason: str | None = None,
     session_restart_count: int = 0,
+    state: dict | None = None,
 ) -> subprocess.Popen:
     """Lanza uvicorn como proceso hijo. Logs del backend van a logs/backend.log.
 
@@ -1262,6 +1329,13 @@ def _start_uvicorn(
             solo informativo para el banner.
         session_restart_count: número de reinicio DE ESTA SESIÓN que representa
             este lanzamiento, solo informativo para el banner.
+        state: estado persistido del supervisor. Si se pasa, habilita la
+            retención C3: si la sesión previa NO fue sana y aún no se capturó
+            la primera sesión del burst, la rotación preserva
+            ``backend.first-crash.log`` y sella el marcador
+            ``backend_first_crash_captured`` (el caller persiste el state).
+            Una sesión previa sana resetea el marcador. Sin state (None), la
+            rotación es la legacy pura (sin captura).
     """
     global _backend_log_handle
     LOGS_DIR.mkdir(parents=True, exist_ok=True)
@@ -1276,8 +1350,18 @@ def _start_uvicorn(
             pass
         _backend_log_handle = None
 
-    # Rotar SIEMPRE que haya contenido de una sesión previa
-    _rotate_backend_log()
+    # Rotar SIEMPRE que haya contenido de una sesión previa. C3: si venimos de
+    # una sesión NO sana (crash rápido) y el burst todavía no tiene su primera
+    # sesión preservada, capturarla antes de rotar.
+    capture_first_crash = False
+    if state is not None:
+        if _prev_backend_session_was_healthy(state):
+            # Una sesión sana cierra el burst: el próximo incidente recaptura.
+            state["backend_first_crash_captured"] = False
+        elif not state.get("backend_first_crash_captured", False):
+            capture_first_crash = True
+    if _rotate_backend_log(capture_first_crash=capture_first_crash) and state is not None:
+        state["backend_first_crash_captured"] = True
 
     _backend_log_handle = open(BACKEND_LOG_PATH, "a", encoding="utf-8")
     # Banner de sesión directamente en el handle (no vía logger): garantiza el
@@ -1735,6 +1819,7 @@ def _restart_backend(state: dict, initial_startup: bool = False, reason: str | N
             state.get("session_restart_count", 0)
             + (0 if initial_startup else 1)
         ),
+        state=state,  # C3: retención first-crash del burst (flag persistido abajo)
     )
     state["backend_pid"] = proc.pid
     state["backend_started_at"] = _now_iso()  # for the RSS-recycle uptime grace
@@ -2850,7 +2935,23 @@ def _stamp_session_boot(state: dict) -> None:
         _now_iso(), os.getpid(),
     )
     logger.info("Directorio raíz: %s", ROOT_DIR)
+    # C2 (JD round 1): nombrar SIEMPRE los paths resueltos de logs/estado en el
+    # boot — un override accidental tiene que ser visible en el log que lee el
+    # operador, no solo deducible.
+    logger.info("Logs: %s · Estado: %s", LOGS_DIR, STATE_PATH)
     logger.info("=" * 52)
+    if os.environ.get("RTB_SUPERVISOR_LOGS_DIR"):
+        logger.warning(
+            "RTB_SUPERVISOR_LOGS_DIR está seteada — LOGS_DIR/STATE_PATH "
+            "redirigidos a %s. Este override es SOLO para tests/herramientas: "
+            "un supervisor de PRODUCCIÓN con esta var parte logs+estado en dos "
+            "(split-brain) — `stop`/`status` desde una shell normal leen el "
+            "estado default, no pueden probar pertenencia, y un segundo `start` "
+            "puede armar un segundo supervisor peleando por el puerto 8000 y "
+            "los writer markers. Si esto es producción, apagá y relanzá SIN la "
+            "var.",
+            LOGS_DIR,
+        )
 
 
 def _run_supervisor_loop() -> None:
@@ -3035,6 +3136,10 @@ def _run_supervisor_loop() -> None:
             if healthy:
                 state["hot_path_degraded_count"] = 0
                 state["backend_no_response_count"] = 0  # reset — we got a response
+                # C3: sellar el último poll healthy de ESTA sesión del backend.
+                # (last_healthy - started) >= umbral define "sesión sana" para
+                # la retención first-crash — robusto a pausas de cooldown.
+                state["backend_last_healthy_at"] = _now_iso()
                 _save_state(state)
 
                 # Fix A: recycle a bloated-but-still-responsive backend BEFORE

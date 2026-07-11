@@ -253,6 +253,7 @@ Script supervisor que mantiene el backend FastAPI, el frontend Vite y el DepthHF
 |---------|-------------|
 | `logs/supervisor.log` | Log del supervisor (UTC). Rotación por tamaño (5 MB × 5 archivos) **y por sesión** (H3): cada `start` foreground hace `doRollover()` si el archivo tiene contenido, así una sesión del supervisor nunca se mezcla con la anterior. Los comandos CLI (`status`/`log`/`stop`) NO rotan. Ancla grep-able del boundary: `NUEVA SESIÓN DEL SUPERVISOR {UTC} PID {pid}` |
 | `logs/backend.log` | Logs de uvicorn. Rotación **por lanzamiento** (H3): cada `_start_uvicorn` rota el archivo si tiene contenido — un archivo rotado = una sesión del backend (`backend.log.1` … `.10`, retención `BACKEND_LOG_BACKUPS=10`, ≤~100 MB acotados; ya NO es por umbral de 10 MB). Cada sesión arranca con banner `=== NUEVA SESIÓN BACKEND {UTC} (supervisor PID …, reinicio de sesión #N, motivo=…) ===`, escrito directo al handle (sobrevive el fallback degradado a append si el rename falla por un lock ajeno) |
+| `logs/backend.first-crash.log` | **Retención de crash loop (C3)**: en un crash loop sostenido la rotación por lanzamiento recicla los 10 slots (~2.2 h con cooldown) y expulsaría la PRIMERA sesión del burst (la causa raíz). La primera rotación tras una sesión previa **NO sana** copia el log acá ANTES de rotar y sella `backend_first_crash_captured` en el state — el archivo NO se sobreescribe durante el resto del burst. "Sesión sana" = acumuló ≥ `BACKEND_HEALTHY_SESSION_MIN_S` (600 s) entre `backend_started_at` y su último poll healthy (`backend_last_healthy_at`, sellado por el loop en cada health check OK — robusto a pausas de cooldown). Una sesión sana resetea el marcador; el PRÓXIMO incidente recaptura (sobreescribiendo el incidente viejo, ya obsoleto). Las sesiones sanas nunca se mezclan (H3 intacto) |
 | `logs/frontend.log` | Logs de npm run dev (overwrite en cada arranque) |
 | `logs/supervisor_state.json` | Estado persistente: PIDs, reinicios, cooldown, y el **heartbeat del loop** (`supervisor_heartbeat_at` = ISO UTC del último latido, `supervisor_heartbeat_pid` = PID que lo escribió). El loop refresca ambas claves cada ciclo de salud Y alrededor de sus esperas largas de restart (`_beat`); son la prueba positiva de propiedad que usan `stop`/`status` (ver I-12) |
 
@@ -274,11 +275,30 @@ Los lectores muestran la sesión como señal de salud actual y el histórico com
 `supervisor_state.json`) es overrideable con la env var de PROCESO `RTB_SUPERVISOR_LOGS_DIR`
 (misma convención que `BACKEND_STARTUP_WAIT_S`: se lee de `os.environ`, **NO del `.env`**). Sin la
 var, producción es idéntica. `backend/tests/conftest.py` la setea a un tmpdir **a import-time**
-para TODOS los tests del scope pytest (sobrevive `importlib.reload` y se propaga a subprocesos),
-limpia por test los handlers agregados al logger singleton `supervisor`, y arma un **tripwire**
-que falla ruidosamente si un test llega a modificar el `logs/supervisor.log` o
-`supervisor_state.json` reales. Los tests nunca deben escribir líneas sintéticas de emergencia en
-el log que el operador usa para evaluar salud.
+para TODOS los tests del scope pytest (sobrevive `importlib.reload` y se propaga a subprocesos;
+el tmpdir se limpia al salir vía `atexit`, best-effort), limpia por test los handlers agregados al
+logger singleton `supervisor`, y arma un **tripwire** que falla ruidosamente si un test llega a
+modificar los 4 archivos reales de producción (`supervisor.log`, `supervisor_state.json`,
+`backend.log`, `frontend.log` — snapshot `(mtime_ns, size)` por test). Los tests nunca deben
+escribir líneas sintéticas de emergencia en el log que el operador usa para evaluar salud.
+
+**Coexistencia con un supervisor vivo (C1):** el loop 24/7 late en `supervisor_state.json` cada
+~30 s y escribe los logs continuamente — escrituras EXTERNAS que dispararían el tripwire como
+falso positivo. Por eso el conftest detecta UNA vez por sesión pytest si hay un supervisor vivo
+(heartbeat < 90 s de edad, o `supervisor_pid`/`supervisor_heartbeat_pid` vivo) y en ese caso
+**desactiva el tripwire para toda la sesión** con un warning ruidoso. La Capa 1 (env var) sigue
+garantizando el aislamiento; correr `pytest` con el supervisor arriba es soportado y la suite
+debe pasar.
+
+> ⚠️ **PELIGRO — split-brain**: `RTB_SUPERVISOR_LOGS_DIR` es **SOLO para tests/herramientas**.
+> **NUNCA** la exportes en el entorno de un supervisor de producción: parte logs+estado en dos —
+> `stop`/`status` desde una shell normal leen el estado del path default, no pueden probar
+> pertenencia del loop, y un segundo `start` puede armar un **segundo supervisor** peleando por el
+> puerto 8000 y los writer markers de los recorders (exactamente el desastre que el guard de
+> instancia única existe para prevenir). Si el tripwire dispara porque hay un supervisor vivo, la
+> remediación es **detener el supervisor antes de correr los tests o correr la suite desde otro
+> worktree** — no tocar el entorno del supervisor. El boot del supervisor loguea siempre los
+> `LOGS_DIR`/`STATE_PATH` resueltos y emite un WARNING ruidoso si detecta la var seteada.
 
 ### Comandos
 ```bash
