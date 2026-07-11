@@ -9,7 +9,17 @@ Run with:
 """
 from __future__ import annotations
 
+import os
 import re
+import tempfile
+
+# H4 — este archivo está FUERA de pytest.ini (testpaths=backend/tests), así
+# que NO hereda el conftest de aislamiento. Redirigimos los paths del
+# supervisor ANTES de que cualquier test lo importe, para que un logger/estado
+# tocado por accidente nunca escriba en logs/ de producción.
+os.environ.setdefault(
+    "RTB_SUPERVISOR_LOGS_DIR", tempfile.mkdtemp(prefix="rtb-test-logs-")
+)
 
 
 # ── Constants simulating the supervisor's ROOT_DIR ─────────────────────────

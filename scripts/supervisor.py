@@ -49,7 +49,13 @@ except ImportError:
 
 # ── Paths ───────────────────────────────────────────────────────────────────
 ROOT_DIR = Path(__file__).resolve().parent.parent
-LOGS_DIR = ROOT_DIR / "logs"
+# LOGS_DIR es overrideable vía env de PROCESO (RTB_SUPERVISOR_LOGS_DIR) para
+# que tests/herramientas NUNCA escriban en los logs/estado de producción.
+# Tiene que ser una env var y no un global seteable: sobrevive
+# importlib.reload() (un atributo monkeypatcheado revierte a producción tras
+# el reload) y se propaga a cualquier proceso hijo lanzado por accidente.
+# Sin la var seteada, el comportamiento de producción es idéntico.
+LOGS_DIR = Path(os.environ.get("RTB_SUPERVISOR_LOGS_DIR") or (ROOT_DIR / "logs"))
 LOG_PATH = LOGS_DIR / "supervisor.log"
 BACKEND_LOG_PATH = LOGS_DIR / "backend.log"
 FRONTEND_LOG_PATH = LOGS_DIR / "frontend.log"
@@ -276,7 +282,7 @@ logger = logging.getLogger("supervisor")
 
 def _setup_logging() -> None:
     """Configura file handler + stdout handler. Solo se llama en modo foreground."""
-    LOGS_DIR.mkdir(exist_ok=True)
+    LOGS_DIR.mkdir(parents=True, exist_ok=True)
     logger.setLevel(logging.DEBUG)
 
     fmt = logging.Formatter(
@@ -366,7 +372,7 @@ def _save_state(state: dict) -> None:
     mitad de la escritura, el JSON anterior queda intacto (no se corrompe),
     preservando el estado de cooldown y evitando restart loops descontrolados.
     """
-    LOGS_DIR.mkdir(exist_ok=True)
+    LOGS_DIR.mkdir(parents=True, exist_ok=True)
     tmp_path = STATE_PATH.with_suffix(".tmp")
     for attempt in range(3):
         try:
@@ -1220,7 +1226,7 @@ def _start_uvicorn() -> subprocess.Popen:
     anterior para evitar acumular file descriptors muertos.
     """
     global _backend_log_handle
-    LOGS_DIR.mkdir(exist_ok=True)
+    LOGS_DIR.mkdir(parents=True, exist_ok=True)
 
     # Cerrar handle anterior si existe (del restart previo)
     if _backend_log_handle is not None:
@@ -1262,7 +1268,7 @@ def _start_frontend() -> subprocess.Popen | None:
     if not FRONTEND_DIR.exists():
         logger.warning("Frontend: directorio '%s' no encontrado — omitiendo", FRONTEND_DIR)
         return None
-    LOGS_DIR.mkdir(exist_ok=True)
+    LOGS_DIR.mkdir(parents=True, exist_ok=True)
 
     # Cerrar handle anterior si existe
     if _frontend_log_handle is not None:
@@ -3207,7 +3213,7 @@ def cmd_start(daemon: bool) -> None:
                 print("Revisá 'python scripts/supervisor.py status' o usá 'stop' / 'stop --force'.")
                 sys.exit(1)
 
-        LOGS_DIR.mkdir(exist_ok=True)
+        LOGS_DIR.mkdir(parents=True, exist_ok=True)
         proc = subprocess.Popen(
             [sys.executable, str(Path(__file__).resolve()), "start"],
             creationflags=DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP,
