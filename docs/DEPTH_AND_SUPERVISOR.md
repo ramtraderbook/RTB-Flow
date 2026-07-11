@@ -251,10 +251,34 @@ Script supervisor que mantiene el backend FastAPI, el frontend Vite y el DepthHF
 ### Archivos generados
 | Archivo | Descripción |
 |---------|-------------|
-| `logs/supervisor.log` | Log del supervisor (rotación 5 MB × 5 archivos, UTC) |
-| `logs/backend.log` | Logs de uvicorn (append, sin rotación automática) |
+| `logs/supervisor.log` | Log del supervisor (UTC). Rotación por tamaño (5 MB × 5 archivos) **y por sesión** (H3): cada `start` foreground hace `doRollover()` si el archivo tiene contenido, así una sesión del supervisor nunca se mezcla con la anterior. Los comandos CLI (`status`/`log`/`stop`) NO rotan. Ancla grep-able del boundary: `NUEVA SESIÓN DEL SUPERVISOR {UTC} PID {pid}` |
+| `logs/backend.log` | Logs de uvicorn. Rotación **por lanzamiento** (H3): cada `_start_uvicorn` rota el archivo si tiene contenido — un archivo rotado = una sesión del backend (`backend.log.1` … `.10`, retención `BACKEND_LOG_BACKUPS=10`, ≤~100 MB acotados; ya NO es por umbral de 10 MB). Cada sesión arranca con banner `=== NUEVA SESIÓN BACKEND {UTC} (supervisor PID …, reinicio de sesión #N, motivo=…) ===`, escrito directo al handle (sobrevive el fallback degradado a append si el rename falla por un lock ajeno) |
 | `logs/frontend.log` | Logs de npm run dev (overwrite en cada arranque) |
 | `logs/supervisor_state.json` | Estado persistente: PIDs, reinicios, cooldown, y el **heartbeat del loop** (`supervisor_heartbeat_at` = ISO UTC del último latido, `supervisor_heartbeat_pid` = PID que lo escribió). El loop refresca ambas claves cada ciclo de salud Y alrededor de sus esperas largas de restart (`_beat`); son la prueba positiva de propiedad que usan `stop`/`status` (ver I-12) |
+
+#### Contadores de reinicio: sesión vs histórico (H2)
+
+`restart_count` es el acumulado **de por vida** (persistido, nunca se resetea).
+`session_restart_count` cuenta los reinicios de **ESTA sesión del supervisor**: se resetea a 0
+exactamente en el boot de un proceso supervisor nuevo (`_stamp_session_boot`, mismo precedente que
+`confirm_stop_abort_streak`) y se incrementa junto al histórico en `_record_restart_attempt` — nunca
+divergen en cadencia. Cargar el estado (`_load_state`) NO es boundary de sesión y no lo resetea.
+Los lectores muestran la sesión como señal de salud actual y el histórico como contexto:
+`[STATUS] … Reinicios: N (histórico: M)` y `status` → `Reinicios: N en esta sesión (histórico: M,
+último: …)`. El cooldown anti-loop NO usa estos contadores: sigue con la ventana deslizante de
+`restart_timestamps`.
+
+#### Aislamiento de tests: `RTB_SUPERVISOR_LOGS_DIR` (H4)
+
+`LOGS_DIR` (y por derivación `supervisor.log`, `backend.log`, `frontend.log`,
+`supervisor_state.json`) es overrideable con la env var de PROCESO `RTB_SUPERVISOR_LOGS_DIR`
+(misma convención que `BACKEND_STARTUP_WAIT_S`: se lee de `os.environ`, **NO del `.env`**). Sin la
+var, producción es idéntica. `backend/tests/conftest.py` la setea a un tmpdir **a import-time**
+para TODOS los tests del scope pytest (sobrevive `importlib.reload` y se propaga a subprocesos),
+limpia por test los handlers agregados al logger singleton `supervisor`, y arma un **tripwire**
+que falla ruidosamente si un test llega a modificar el `logs/supervisor.log` o
+`supervisor_state.json` reales. Los tests nunca deben escribir líneas sintéticas de emergencia en
+el log que el operador usa para evaluar salud.
 
 ### Comandos
 ```bash
@@ -304,7 +328,7 @@ del piso (`_STARTUP_WAIT_FLOOR_S=10`) se clampea al piso; cualquier clamp se sur
 - Helpers genéricos `_kill_port(port)` / `_get_pid_from_port(port)` — usados para puerto 8000 (backend) y 5173 (frontend).
 - Frontend: `shell=True` necesario en Windows para que `npm` se encuentre en PATH.
 - Frontend logs en overwrite (`"w"`) — se sobreescriben en cada arranque del supervisor.
-- Backend logs en append (`"a"`) — se acumulan entre reinicios.
+- Backend logs en append (`"a"`) dentro de una sesión, con rotación por lanzamiento entre sesiones (ver "Archivos generados" — H3).
 - El supervisor NO necesita ser resiliente a sus propios crashes. Si muere, reiniciar manualmente.
 - Al arrancar con backend ya corriendo: detecta el PID vía `netstat`, no lo reinicia, solo asegura recorder y frontend.
 
