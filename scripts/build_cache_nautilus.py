@@ -274,6 +274,7 @@ def _build_chunk(
 
     from backend_nautilus.data.catalog_helpers import make_instrument, trade_ticks_from_df, bars_from_df
     from backend_nautilus.backtest.bar_snapshot_actor import BarSnapshotActor
+    from backend_nautilus.backtest.cache_verify import _pin_log_guard
 
     DATA_DIR = Path(args.data_dir)
     INSTRUMENT_ID = InstrumentId.from_str("BTCUSDT-PERP.BINANCE")
@@ -309,6 +310,19 @@ def _build_chunk(
         trader_id=TraderId("RTB-CACHE-001"),
         logging=LoggingConfig(log_level="ERROR"),
     ))
+    # JD-A-R5 FIX M1a: pin this engine's LogGuard for the process lifetime,
+    # mirroring nautilus_cache.py::build_nautilus_cache's FIX 1b (R4). This CLI
+    # builds ONE BacktestEngine PER CHUNK, and multi-chunk single-process builds
+    # (sequential workers==1, or a multiprocessing.Pool worker process reused
+    # across more than one chunk when n_chunks>workers) construct a SECOND
+    # engine in the same process. Today this is masked only because this
+    # function's cleanup (finalize_engine, below) never calls engine.dispose()
+    # — an accidental leak, not a contract callers can rely on. Pinning here
+    # makes the FIRST engine built in this process the one that pins
+    # process-wide, independent of that engine's own dispose/GC timing.
+    # Shared helper is idempotent — see backend_nautilus.backtest.cache_verify._pin_log_guard
+    # and backend_nautilus/tests/test_cache_r5_m1a_cli_build_chunk_log_guard_pin.py.
+    _pin_log_guard(engine)
     engine.add_venue(
         venue=Venue("BINANCE"), oms_type=OmsType.NETTING, account_type=AccountType.MARGIN,
         base_currency=USDT, starting_balances=[Money(500.0, USDT)],
