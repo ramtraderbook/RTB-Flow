@@ -46,7 +46,13 @@ Indicators per timeframe:
     dmi_minus_{tf}            — DirectionalMovement(14) negative DI
     adx_{tf}                  — hand-rolled Wilder ADX(14): RMA of DX over DI+/DI-
 
-Total: 26 keys × 5 TFs = 130 registry entries.
+  Derived (ADR-0012, Pass 1 improvements):
+    bb_{tf}_pctb              — %B: (close - lower) / (upper - lower)
+    macd_cross_{tf}           — one-bar cross flag: macd_{tf} vs macd_signal_{tf}
+    stoch_cross_{tf}          — one-bar cross flag: stoch_{tf}_k vs stoch_{tf}_d
+    ema_20_50_cross_{tf}      — one-bar cross flag: ema_{tf}_20 vs ema_{tf}_50
+
+Total: 30 keys × 5 TFs = 150 registry entries.
 
 Notes:
   - MACD: macd_{tf} is the MACD line (fast EMA - slow EMA); NautilusTrader's
@@ -71,9 +77,38 @@ Notes:
     the first 14 DX samples (classic Wilder seeding), then Wilder RMA. Range [0, 100];
     published only once initialized (never 0.0 during warmup). See _WilderAdx.
   - bb_{tf}_width = (upper - lower) / middle when middle > 0, else 0.0.
-  - All keys are published only when the indicator is initialized (initialized == True).
-    Before initialization, keys are absent (RegistryAdapter.get returns None); they are
-    never published as 0.0.
+  - bb_{tf}_pctb = (close - lower) / (upper - lower) — %B, in [0,1] on a normal band
+    (can exceed the range on a breakout). Guards the flat-band division (upper==lower)
+    and the bb warmup itself (None until bb.initialized).
+  - Stochastics: classic SLOW form — Stochastics(14, 3, slowing=3,
+    ma_type=SIMPLE, d_method="moving_average") so %K = SMA(fast %K, 3) and
+    %D = SMA(%K, 3) (verified against a hand-computed reference sequence).
+  - RateOfChange(15): NautilusTrader's ROC compares the current price against
+    `_prices[0]` of a maxlen=`period` deque, so the EFFECTIVE lookback is
+    `period - 1` bars. period=15 -> a true 14-bar ROC (empirically verified:
+    roc.value at t == (close[t] - close[t-14]) / close[t-14]).
+  - macd_cross_{tf} / stoch_cross_{tf} / ema_20_50_cross_{tf}: one-bar numeric
+    cross flags (+1.0 = crossed up THIS bar, -1.0 = crossed down THIS bar,
+    0.0 = no cross), so YAML triggers can compare with `==`. A cross is
+    detected by comparing sign(a - b) this bar vs the PREVIOUS bar (deque of
+    size 1 per (indicator, tf), reset-free — sim-time bar-close driven, no
+    wall-clock). Emitted as 0.0 (not None) once BOTH inputs are initialized;
+    None while either input is still warming up (never a fabricated 0.0 before
+    both series exist).
+  - ADR-0012 convergence gate: `initialized == True` only means a recursive
+    smoother (EMA/Wilder RMA/MACD/BOCPD) has SEEDED, not that it has shed its
+    cold-start bias (~3x the slowest feeding period). Each (indicator, tf) now
+    tracks a fed-bar counter (`_TFIndicators.fed`); `_publish()`/`get_indicators()`
+    gate on `initialized AND fed_count >= _CONVERGE_BARS[name]` (see
+    `_CONVERGE_BARS` below and `docs/ADR/ADR-0012-highTF-cache-convergence-mask.md`).
+    Finite-window indicators (SMA/WMA/Donchian/Stoch/ROC/BB) get a threshold
+    equal to their window, making the gate a no-op (converged == initialized).
+    High-TF recursive keys (ema_4h_200, ema_1D_200, ema_1D_50, macd_1D,
+    macd_signal_1D, macd_hist_1D, adx_1D) stay None far longer than
+    `initialized` alone would suggest — by design, this is the fix.
+  - All keys are published only when the indicator is initialized AND converged
+    (see above). Before that, keys are absent (RegistryAdapter.get returns
+    None); they are never published as a fabricated 0.0.
 """
 from __future__ import annotations
 
@@ -126,6 +161,31 @@ _TF_TO_BAR_SPEC: dict[str, tuple[int, BarAggregation]] = {
 }
 
 ALL_TFS = ("5m", "15m", "1h", "4h", "1D")
+
+# ADR-0012 §1 convergence table — bars (NOT calendar days; day-equivalents
+# differ per TF because bars/day differs, but the bar THRESHOLD is fixed per
+# indicator across all 5 TFs). Finite-window indicators get a threshold equal
+# to their init window (gate is a no-op vs `.initialized`). Recursive/chained
+# smoothers get ~3x their slowest feeding period (or the documented chain
+# total) so cold-start bias has shed before publish.
+_CONVERGE_BARS: dict[str, int] = {
+    "roc": 15,
+    "stoch": 17,
+    "donchian": 20,
+    "bb": 20,
+    "wma_20": 20,
+    "sma_50": 50,
+    "atr": 42,
+    "rsi": 42,
+    "dmi": 42,
+    "adx": 84,
+    "ema_20": 60,
+    "keltner": 60,
+    "ema_50": 150,
+    "ema_200": 600,
+    "macd": 78,
+    "macd_signal": 87,
+}
 
 
 class _WilderAdx:
@@ -204,8 +264,18 @@ class _TFIndicators:
     rsi: RelativeStrengthIndex = field(
         default_factory=lambda: RelativeStrengthIndex(14, ma_type=MovingAverageType.WILDER)
     )
-    stoch: Stochastics = field(default_factory=lambda: Stochastics(14, 3))
-    roc: RateOfChange = field(default_factory=lambda: RateOfChange(14))
+    # Classic SLOW stochastic: %K = SMA(fast %K, slowing=3), %D = SMA(%K, 3)
+    # (verified empirically against a hand-computed reference — see module
+    # docstring). ma_type=SIMPLE is required: the Nautilus default is
+    # EXPONENTIAL, which would NOT reproduce the classic (14,3,3) form.
+    stoch: Stochastics = field(
+        default_factory=lambda: Stochastics(
+            14, 3, slowing=3, ma_type=MovingAverageType.SIMPLE, d_method="moving_average"
+        )
+    )
+    # period=15: NautilusTrader's ROC lookback is period-1 bars (compares
+    # against `_prices[0]` of a maxlen=period deque) -> a TRUE 14-bar ROC.
+    roc: RateOfChange = field(default_factory=lambda: RateOfChange(15))
     macd: MovingAverageConvergenceDivergence = field(
         default_factory=lambda: MovingAverageConvergenceDivergence(12, 26)
     )
@@ -233,6 +303,31 @@ class _TFIndicators:
     )
     # Hand-rolled Wilder ADX(14) fed from dmi.pos / dmi.neg (see _update_indicators).
     adx: _WilderAdx = field(default_factory=lambda: _WilderAdx(14))
+
+    # ADR-0012 convergence gate: per-(indicator) successful-feed counters,
+    # keyed by the same names used in `_CONVERGE_BARS`. Incremented exactly
+    # once per successful feed at the existing success sites in
+    # `_update_indicators` — no double-count with `.initialized`.
+    fed: dict[str, int] = field(default_factory=dict)
+
+    # Cross-flag state: previous bar's sign(a - b) per cross pair, so
+    # `_update_indicators`/`_publish` can detect a THIS-bar sign flip.
+    # None = no previous reading yet (either input still warming up).
+    prev_macd_sign: int | None = None
+    prev_stoch_sign: int | None = None
+    prev_ema_20_50_sign: int | None = None
+
+    # Current-bar cross flag values (computed in `_update_indicators`, read
+    # by `_publish`/`get_indicators`). None while either input is warming up;
+    # 0.0/±1.0 once both inputs are initialized.
+    cross_macd: float | None = None
+    cross_stoch: float | None = None
+    cross_ema_20_50: float | None = None
+
+    # Last-fed bar close, needed for bb_{tf}_pctb (%B uses the raw close,
+    # which BollingerBands itself does not expose). Set once per bar in
+    # `_update_indicators`, before `_publish` reads it.
+    last_close: float | None = None
 
 
 class TechnicalIndicatorsActor(Actor):
@@ -339,22 +434,26 @@ class TechnicalIndicatorsActor(Actor):
 
     def _update_indicators(self, ind: _TFIndicators, bar: Bar) -> None:
         """Feed one closed bar to all indicators for this TF."""
-        # All handle_bar-capable indicators
+        ind.last_close = bar.close.as_double()
+
+        # All handle_bar-capable indicators. `name` is the _CONVERGE_BARS key
+        # (ADR-0012 fed-counter) — feeding it here composes with, and never
+        # duplicates, the existing `initialized` gate.
         dmi_updated_this_bar = False
-        for indicator in (
-            ind.atr,
-            ind.bb,
-            ind.donchian,
-            ind.keltner,
-            ind.rsi,
-            ind.stoch,
-            ind.roc,
-            ind.ema_20,
-            ind.ema_50,
-            ind.ema_200,
-            ind.sma_50,
-            ind.wma_20,
-            ind.dmi,
+        for name, indicator in (
+            ("atr", ind.atr),
+            ("bb", ind.bb),
+            ("donchian", ind.donchian),
+            ("keltner", ind.keltner),
+            ("rsi", ind.rsi),
+            ("stoch", ind.stoch),
+            ("roc", ind.roc),
+            ("ema_20", ind.ema_20),
+            ("ema_50", ind.ema_50),
+            ("ema_200", ind.ema_200),
+            ("sma_50", ind.sma_50),
+            ("wma_20", ind.wma_20),
+            ("dmi", ind.dmi),
         ):
             try:
                 indicator.handle_bar(bar)
@@ -366,6 +465,7 @@ class TechnicalIndicatorsActor(Actor):
                 # A successful update clears the throttle budget so a LATER
                 # transient burst warns again instead of staying silent forever.
                 self._reset_indicator_failure(type(indicator).__name__, ind.tf)
+                ind.fed[name] = ind.fed.get(name, 0) + 1
                 if indicator is ind.dmi:
                     dmi_updated_this_bar = True
 
@@ -379,6 +479,7 @@ class TechnicalIndicatorsActor(Actor):
         else:
             macd_updated_this_bar = True
             self._reset_indicator_failure(macd_name, ind.tf)
+            ind.fed["macd"] = ind.fed.get("macd", 0) + 1
 
         # MACD signal line: EMA(9) of the MACD line. Fed ONCE per bar, ONLY after
         # the MACD line is initialized AND it actually updated on THIS bar — its
@@ -396,6 +497,7 @@ class TechnicalIndicatorsActor(Actor):
                 self._warn_indicator_failure("MACDSignalEMA.update_raw", ind.tf, exc)
             else:
                 self._reset_indicator_failure("MACDSignalEMA.update_raw", ind.tf)
+                ind.fed["macd_signal"] = ind.fed.get("macd_signal", 0) + 1
 
         # ADX: hand-rolled Wilder ADX fed from the just-updated DMI's Wilder-smoothed
         # ±DM. Fed ONCE per bar, ONLY when the DMI is initialized AND it actually
@@ -412,21 +514,111 @@ class TechnicalIndicatorsActor(Actor):
                 self._warn_indicator_failure("WilderAdx.update_raw", ind.tf, exc)
             else:
                 self._reset_indicator_failure("WilderAdx.update_raw", ind.tf)
+                ind.fed["adx"] = ind.fed.get("adx", 0) + 1
+
+        # Cross flags — computed LAST, after every input for this bar has
+        # already been updated above. Gated on the SAME ADR-0012 convergence
+        # threshold as their raw inputs (not merely `.initialized`): a cross
+        # flag is sign(a - b) of two cold-start-biased EMAs/lines, so if it
+        # published before both inputs shed their cold-start bias it would
+        # reintroduce the exact chunk-boundary artifact ADR-0012 closes, via
+        # a derived key. `both_initialized` below therefore means "both
+        # inputs initialized AND converged".
+        macd_conv = (
+            ind.macd.initialized
+            and ind.macd_signal.initialized
+            and self._converged(ind, "macd")
+            and self._converged(ind, "macd_signal")
+        )
+        ind.cross_macd = self._update_cross(
+            ind,
+            "prev_macd_sign",
+            macd_conv,
+            float(ind.macd.value) if ind.macd.initialized else 0.0,
+            float(ind.macd_signal.value) if ind.macd_signal.initialized else 0.0,
+        )
+        stoch_conv = ind.stoch.initialized and self._converged(ind, "stoch")
+        ind.cross_stoch = self._update_cross(
+            ind,
+            "prev_stoch_sign",
+            stoch_conv,
+            float(ind.stoch.value_k) if ind.stoch.initialized else 0.0,
+            float(ind.stoch.value_d) if ind.stoch.initialized else 0.0,
+        )
+        ema_conv = (
+            ind.ema_20.initialized
+            and ind.ema_50.initialized
+            and self._converged(ind, "ema_20")
+            and self._converged(ind, "ema_50")
+        )
+        ind.cross_ema_20_50 = self._update_cross(
+            ind,
+            "prev_ema_20_50_sign",
+            ema_conv,
+            float(ind.ema_20.value) if ind.ema_20.initialized else 0.0,
+            float(ind.ema_50.value) if ind.ema_50.initialized else 0.0,
+        )
+
+    @staticmethod
+    def _update_cross(
+        ind: _TFIndicators,
+        prev_attr: str,
+        both_initialized: bool,
+        a: float,
+        b: float,
+    ) -> float | None:
+        """One-bar numeric cross flag: +1.0 up, -1.0 down, 0.0 no cross.
+
+        A cross is a sign(a - b) flip vs the PREVIOUS bar's sign, stored per
+        (indicator, tf) in `prev_attr`. Returns None (and resets `prev_attr`)
+        while either input is still warming up — never a fabricated 0.0
+        before both series actually exist. Sim-time / bar-close driven only,
+        deterministic, no wall-clock.
+        """
+        if not both_initialized:
+            setattr(ind, prev_attr, None)
+            return None
+
+        diff = a - b
+        sign = 1 if diff > 0.0 else (-1 if diff < 0.0 else 0)
+        prev_sign = getattr(ind, prev_attr)
+
+        flag = 0.0
+        if prev_sign is not None:
+            if prev_sign <= 0 and sign > 0:
+                flag = 1.0
+            elif prev_sign >= 0 and sign < 0:
+                flag = -1.0
+
+        setattr(ind, prev_attr, sign)
+        return flag
 
     # ------------------------------------------------------------------
     # Internal: publish keys to registry
     # ------------------------------------------------------------------
 
+    @staticmethod
+    def _converged(ind: _TFIndicators, name: str) -> bool:
+        """ADR-0012 gate: has this (indicator, tf) shed its cold-start bias?
+
+        Finite-window indicators have a threshold equal to their init window,
+        making this a no-op vs `.initialized` (converged == initialized).
+        Recursive/chained smoothers get a higher threshold (~3x the slowest
+        feeding period, or the documented chain total) so high-TF keys stay
+        None past `.initialized` until the cold-start bias has shed.
+        """
+        return ind.fed.get(name, 0) >= _CONVERGE_BARS[name]
+
     def _publish(self, ind: _TFIndicators, tf: str) -> None:
-        """Write all 26 indicator keys for this TF to the registry."""
+        """Write all indicator keys for this TF to the registry."""
         reg = self._registry
 
         # ATR
-        if ind.atr.initialized:
+        if ind.atr.initialized and self._converged(ind, "atr"):
             reg.set(f"atr_{tf}", ind.atr.value)
 
         # Bollinger Bands
-        if ind.bb.initialized:
+        if ind.bb.initialized and self._converged(ind, "bb"):
             upper = float(ind.bb.upper)
             middle = float(ind.bb.middle)
             lower = float(ind.bb.lower)
@@ -435,72 +627,107 @@ class TechnicalIndicatorsActor(Actor):
             reg.set(f"bb_{tf}_lower", lower)
             width = (upper - lower) / middle if middle > 0 else 0.0
             reg.set(f"bb_{tf}_width", width)
+            # %B: position of close within the band, in [0,1] on a normal
+            # (non-breakout) bar. Flat band (upper == lower) is a degenerate
+            # division — guarded (never a fabricated value). Explicitly set
+            # None on the flat-band branch: RegistryAdapter keys persist, so
+            # merely skipping the `.set()` here would leave the PREVIOUS
+            # bar's stale value visible to consumers instead of clearing it.
+            band_range = upper - lower
+            if band_range != 0.0 and ind.last_close is not None:
+                reg.set(f"bb_{tf}_pctb", (ind.last_close - lower) / band_range)
+            else:
+                reg.set(f"bb_{tf}_pctb", None)
 
         # Donchian Channel
-        if ind.donchian.initialized:
+        if ind.donchian.initialized and self._converged(ind, "donchian"):
             reg.set(f"donchian_{tf}_upper", float(ind.donchian.upper))
             reg.set(f"donchian_{tf}_middle", float(ind.donchian.middle))
             reg.set(f"donchian_{tf}_lower", float(ind.donchian.lower))
 
         # Keltner Channel
-        if ind.keltner.initialized:
+        if ind.keltner.initialized and self._converged(ind, "keltner"):
             reg.set(f"keltner_{tf}_upper", float(ind.keltner.upper))
             reg.set(f"keltner_{tf}_middle", float(ind.keltner.middle))
             reg.set(f"keltner_{tf}_lower", float(ind.keltner.lower))
 
         # RSI — Nautilus returns [0, 1]; scale to [0, 100] for YAML compatibility
-        if ind.rsi.initialized:
+        if ind.rsi.initialized and self._converged(ind, "rsi"):
             reg.set(f"rsi_{tf}", float(ind.rsi.value) * 100.0)
 
         # Stochastics
-        if ind.stoch.initialized:
+        if ind.stoch.initialized and self._converged(ind, "stoch"):
             reg.set(f"stoch_{tf}_k", float(ind.stoch.value_k))
             reg.set(f"stoch_{tf}_d", float(ind.stoch.value_d))
 
         # Rate of Change
-        if ind.roc.initialized:
+        if ind.roc.initialized and self._converged(ind, "roc"):
             reg.set(f"roc_{tf}", float(ind.roc.value))
 
         # MACD line
-        if ind.macd.initialized:
+        if ind.macd.initialized and self._converged(ind, "macd"):
             reg.set(f"macd_{tf}", float(ind.macd.value))
 
         # MACD signal + histogram. Signal is EMA(9) of the MACD line; hist =
-        # macd - signal. Published only once the signal EMA is initialized (which
-        # implies the MACD line was already initialized when it was fed).
-        if ind.macd_signal.initialized:
+        # macd - signal. Published only once the signal EMA is initialized AND
+        # converged (which implies the MACD line was already initialized when
+        # it was fed).
+        if ind.macd_signal.initialized and self._converged(ind, "macd_signal"):
             macd_line = float(ind.macd.value)
             macd_sig = float(ind.macd_signal.value)
             reg.set(f"macd_signal_{tf}", macd_sig)
             reg.set(f"macd_hist_{tf}", macd_line - macd_sig)
 
         # EMAs
-        if ind.ema_20.initialized:
+        if ind.ema_20.initialized and self._converged(ind, "ema_20"):
             reg.set(f"ema_{tf}_20", float(ind.ema_20.value))
-        if ind.ema_50.initialized:
+        if ind.ema_50.initialized and self._converged(ind, "ema_50"):
             reg.set(f"ema_{tf}_50", float(ind.ema_50.value))
-        if ind.ema_200.initialized:
+        if ind.ema_200.initialized and self._converged(ind, "ema_200"):
             reg.set(f"ema_{tf}_200", float(ind.ema_200.value))
 
         # SMA
-        if ind.sma_50.initialized:
+        if ind.sma_50.initialized and self._converged(ind, "sma_50"):
             reg.set(f"sma_{tf}_50", float(ind.sma_50.value))
 
         # WMA
-        if ind.wma_20.initialized:
+        if ind.wma_20.initialized and self._converged(ind, "wma_20"):
             reg.set(f"wma_{tf}_20", float(ind.wma_20.value))
 
         # DMI — canonical DI% = 100 * Wilder-smoothed(±DM) / ATR (same-period Wilder ATR).
         # Guard division: only publish when ATR is initialized and strictly positive.
-        if ind.dmi.initialized and ind.atr.initialized and ind.atr.value > 0.0:
+        if (
+            ind.dmi.initialized
+            and self._converged(ind, "dmi")
+            and ind.atr.initialized
+            and ind.atr.value > 0.0
+        ):
             atr_value = float(ind.atr.value)
             reg.set(f"dmi_plus_{tf}", 100.0 * float(ind.dmi.pos) / atr_value)
             reg.set(f"dmi_minus_{tf}", 100.0 * float(ind.dmi.neg) / atr_value)
 
         # ADX — hand-rolled Wilder ADX(14). No ATR guard needed (the ATR cancels
-        # in DX). Published only once initialized; never fabricated as 0.0 in warmup.
-        if ind.adx.initialized:
+        # in DX). Published only once initialized AND converged; never
+        # fabricated as 0.0 in warmup.
+        if ind.adx.initialized and self._converged(ind, "adx"):
             reg.set(f"adx_{tf}", float(ind.adx.value))
+
+        # Cross flags — published whenever computed AND the inputs have
+        # converged (None while either input is still warming up or hasn't
+        # shed its cold-start bias yet; 0.0/±1.0 once both are converged).
+        # `ind.cross_*` is already None pre-convergence (see the gate in
+        # `_update_indicators`) — this mirrors that gate explicitly, same
+        # pattern as the raw keys above (belt-and-suspenders).
+        if ind.cross_macd is not None and self._converged(ind, "macd") and self._converged(ind, "macd_signal"):
+            reg.set(f"macd_cross_{tf}", ind.cross_macd)
+        if ind.cross_stoch is not None and self._converged(ind, "stoch"):
+            reg.set(f"stoch_cross_{tf}", ind.cross_stoch)
+        if (
+            ind.cross_ema_20_50 is not None
+            and self._converged(ind, "ema_20")
+            and self._converged(ind, "ema_50")
+        ):
+            reg.set(f"ema_20_50_cross_{tf}", ind.cross_ema_20_50)
 
     # ------------------------------------------------------------------
     # Public API (for tests)
@@ -513,45 +740,76 @@ class TechnicalIndicatorsActor(Actor):
             return {}
 
         result: dict[str, float | None] = {}
-        result[f"atr_{tf}"] = float(ind.atr.value) if ind.atr.initialized else None
-        result[f"rsi_{tf}"] = float(ind.rsi.value) * 100.0 if ind.rsi.initialized else None
-        result[f"stoch_{tf}_k"] = float(ind.stoch.value_k) if ind.stoch.initialized else None
-        result[f"stoch_{tf}_d"] = float(ind.stoch.value_d) if ind.stoch.initialized else None
-        result[f"roc_{tf}"] = float(ind.roc.value) if ind.roc.initialized else None
-        result[f"macd_{tf}"] = float(ind.macd.value) if ind.macd.initialized else None
-        if ind.macd_signal.initialized:
+        conv = self._converged
+        result[f"atr_{tf}"] = float(ind.atr.value) if ind.atr.initialized and conv(ind, "atr") else None
+        result[f"rsi_{tf}"] = (
+            float(ind.rsi.value) * 100.0 if ind.rsi.initialized and conv(ind, "rsi") else None
+        )
+        stoch_ok = ind.stoch.initialized and conv(ind, "stoch")
+        result[f"stoch_{tf}_k"] = float(ind.stoch.value_k) if stoch_ok else None
+        result[f"stoch_{tf}_d"] = float(ind.stoch.value_d) if stoch_ok else None
+        result[f"roc_{tf}"] = float(ind.roc.value) if ind.roc.initialized and conv(ind, "roc") else None
+        result[f"macd_{tf}"] = float(ind.macd.value) if ind.macd.initialized and conv(ind, "macd") else None
+        if ind.macd_signal.initialized and conv(ind, "macd_signal"):
             result[f"macd_signal_{tf}"] = float(ind.macd_signal.value)
             result[f"macd_hist_{tf}"] = float(ind.macd.value) - float(ind.macd_signal.value)
         else:
             result[f"macd_signal_{tf}"] = None
             result[f"macd_hist_{tf}"] = None
-        result[f"adx_{tf}"] = float(ind.adx.value) if ind.adx.initialized else None
-        result[f"ema_{tf}_20"] = float(ind.ema_20.value) if ind.ema_20.initialized else None
-        result[f"ema_{tf}_50"] = float(ind.ema_50.value) if ind.ema_50.initialized else None
-        result[f"ema_{tf}_200"] = float(ind.ema_200.value) if ind.ema_200.initialized else None
-        result[f"sma_{tf}_50"] = float(ind.sma_50.value) if ind.sma_50.initialized else None
-        result[f"wma_{tf}_20"] = float(ind.wma_20.value) if ind.wma_20.initialized else None
-        if ind.bb.initialized:
-            result[f"bb_{tf}_upper"] = float(ind.bb.upper)
-            result[f"bb_{tf}_middle"] = float(ind.bb.middle)
-            result[f"bb_{tf}_lower"] = float(ind.bb.lower)
-            m = float(ind.bb.middle)
-            result[f"bb_{tf}_width"] = (float(ind.bb.upper) - float(ind.bb.lower)) / m if m > 0 else 0.0
-        if ind.donchian.initialized:
+        result[f"adx_{tf}"] = float(ind.adx.value) if ind.adx.initialized and conv(ind, "adx") else None
+        result[f"ema_{tf}_20"] = (
+            float(ind.ema_20.value) if ind.ema_20.initialized and conv(ind, "ema_20") else None
+        )
+        result[f"ema_{tf}_50"] = (
+            float(ind.ema_50.value) if ind.ema_50.initialized and conv(ind, "ema_50") else None
+        )
+        result[f"ema_{tf}_200"] = (
+            float(ind.ema_200.value) if ind.ema_200.initialized and conv(ind, "ema_200") else None
+        )
+        result[f"sma_{tf}_50"] = (
+            float(ind.sma_50.value) if ind.sma_50.initialized and conv(ind, "sma_50") else None
+        )
+        result[f"wma_{tf}_20"] = (
+            float(ind.wma_20.value) if ind.wma_20.initialized and conv(ind, "wma_20") else None
+        )
+        if ind.bb.initialized and conv(ind, "bb"):
+            upper = float(ind.bb.upper)
+            middle = float(ind.bb.middle)
+            lower = float(ind.bb.lower)
+            result[f"bb_{tf}_upper"] = upper
+            result[f"bb_{tf}_middle"] = middle
+            result[f"bb_{tf}_lower"] = lower
+            result[f"bb_{tf}_width"] = (upper - lower) / middle if middle > 0 else 0.0
+            band_range = upper - lower
+            result[f"bb_{tf}_pctb"] = (
+                (ind.last_close - lower) / band_range
+                if band_range != 0.0 and ind.last_close is not None
+                else None
+            )
+        else:
+            result[f"bb_{tf}_pctb"] = None
+        if ind.donchian.initialized and conv(ind, "donchian"):
             result[f"donchian_{tf}_upper"] = float(ind.donchian.upper)
             result[f"donchian_{tf}_middle"] = float(ind.donchian.middle)
             result[f"donchian_{tf}_lower"] = float(ind.donchian.lower)
-        if ind.keltner.initialized:
+        if ind.keltner.initialized and conv(ind, "keltner"):
             result[f"keltner_{tf}_upper"] = float(ind.keltner.upper)
             result[f"keltner_{tf}_middle"] = float(ind.keltner.middle)
             result[f"keltner_{tf}_lower"] = float(ind.keltner.lower)
-        if ind.dmi.initialized and ind.atr.initialized and ind.atr.value > 0.0:
+        if ind.dmi.initialized and conv(ind, "dmi") and ind.atr.initialized and ind.atr.value > 0.0:
             atr_value = float(ind.atr.value)
             result[f"dmi_plus_{tf}"] = 100.0 * float(ind.dmi.pos) / atr_value
             result[f"dmi_minus_{tf}"] = 100.0 * float(ind.dmi.neg) / atr_value
         else:
             result[f"dmi_plus_{tf}"] = None
             result[f"dmi_minus_{tf}"] = None
+        result[f"macd_cross_{tf}"] = (
+            ind.cross_macd if conv(ind, "macd") and conv(ind, "macd_signal") else None
+        )
+        result[f"stoch_cross_{tf}"] = ind.cross_stoch if conv(ind, "stoch") else None
+        result[f"ema_20_50_cross_{tf}"] = (
+            ind.cross_ema_20_50 if conv(ind, "ema_20") and conv(ind, "ema_50") else None
+        )
         return result
 
     @staticmethod
@@ -559,7 +817,7 @@ class TechnicalIndicatorsActor(Actor):
         """Return the list of all registry keys published for a given TF."""
         return [
             f"atr_{tf}",
-            f"bb_{tf}_upper", f"bb_{tf}_middle", f"bb_{tf}_lower", f"bb_{tf}_width",
+            f"bb_{tf}_upper", f"bb_{tf}_middle", f"bb_{tf}_lower", f"bb_{tf}_width", f"bb_{tf}_pctb",
             f"donchian_{tf}_upper", f"donchian_{tf}_middle", f"donchian_{tf}_lower",
             f"keltner_{tf}_upper", f"keltner_{tf}_middle", f"keltner_{tf}_lower",
             f"rsi_{tf}",
@@ -571,4 +829,5 @@ class TechnicalIndicatorsActor(Actor):
             f"wma_{tf}_20",
             f"dmi_plus_{tf}", f"dmi_minus_{tf}",
             f"adx_{tf}",
+            f"macd_cross_{tf}", f"stoch_cross_{tf}", f"ema_20_50_cross_{tf}",
         ]

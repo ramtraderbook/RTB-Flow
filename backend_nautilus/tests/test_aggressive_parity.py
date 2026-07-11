@@ -34,6 +34,7 @@ from backend_nautilus.indicators.orderflow.aggressive import (
     AggressiveOrderTracker,
     WHALE_THRESHOLD,
     LARGE_THRESHOLD,
+    WHALE_PURE_SIDE_RATIO,
 )
 from backend_nautilus.indicators.orderflow.aggressive_actor import (
     AggressiveOrderTrackerActor,
@@ -673,13 +674,14 @@ class TestAggressiveRecentListParity:
 
 class TestAggressiveWhaleRatioZeroPassive:
     def test_whale_ratio_zero_passive(self):
-        """Only whale BUYs, zero whale SELLs → whale_ratio == 0.0, finite.
+        """Only whale BUYs, zero whale SELLs → whale_ratio == WHALE_PURE_SIDE_RATIO, finite.
 
-        Pins the guard `whale_buy_vol / whale_sell_vol if whale_sell_vol > 0
-        else 0.0` that prevents a ZeroDivisionError/inf when there is no
-        passive (sell) side to divide by — this is the class of bug that
-        would surface as an inf value or a REST-500 in production if the
-        guard were ever removed.
+        PASS 2 fix: the old guard collapsed a pure-BUY-side tape (the
+        strongest possible bullish read) onto the exact same 0.0 as "no
+        whale activity at all" — see `WHALE_PURE_SIDE_RATIO`'s docstring in
+        aggressive.py. This test now pins the CORRECTED contract: a
+        pure-buy-side tape must be finite (no ZeroDivisionError/inf/inf-JSON
+        crash) AND distinguishable from the true-neutral zero-activity case.
         """
         tracker = AggressiveOrderTracker()
         now_s = 1_000_000.0
@@ -704,8 +706,55 @@ class TestAggressiveWhaleRatioZeroPassive:
         assert snap["aggressive_whale_sell_volume"] == 0.0
 
         whale_ratio = snap["aggressive_whale_ratio"]
-        assert whale_ratio == 0.0, f"whale_ratio with zero passive side must be 0.0, got {whale_ratio}"
+        assert whale_ratio == WHALE_PURE_SIDE_RATIO, (
+            f"whale_ratio with zero passive side must be the finite pure-side "
+            f"sentinel WHALE_PURE_SIDE_RATIO={WHALE_PURE_SIDE_RATIO}, got {whale_ratio}"
+        )
+        assert whale_ratio != 0.0, (
+            "whale_ratio must NOT collapse to 0.0 — that value is reserved for "
+            "genuine pure-sell activity (see test_pure_sell_whale_activity)"
+        )
         assert math.isfinite(whale_ratio), f"whale_ratio must be finite, got {whale_ratio}"
+
+    def test_true_neutral_no_whale_activity(self):
+        """No whale trades at all → whale_ratio is None (no data, not a ratio).
+
+        FIX 3 (re-judgment): the old contract fabricated 0.0 here, which was
+        indistinguishable from genuine pure-sell activity (buy==0, sell>0 →
+        buy/sell == 0.0). None unambiguously means "no data"; 0.0 is now
+        reserved for pure-sell, WHALE_PURE_SIDE_RATIO for pure-buy.
+        """
+        tracker = AggressiveOrderTracker()
+        snap = tracker.get_all_indicators(now_ts_s=1_000_000.0)
+        assert snap["aggressive_whale_buy_count"] == 0
+        assert snap["aggressive_whale_sell_count"] == 0
+        assert snap["aggressive_whale_ratio"] is None
+
+    def test_pure_sell_whale_activity(self):
+        """Only whale SELLs, zero whale BUYs → whale_ratio == 0.0, unambiguous.
+
+        FIX 3 (re-judgment): before this fix, pure-sell (buy==0, sell>0)
+        computed buy/sell == 0.0, identical to the true-neutral no-activity
+        case. Now that true-neutral emits None, 0.0 here is unambiguous.
+        """
+        tracker = AggressiveOrderTracker()
+        now_s = 1_000_000.0
+        rng = random.Random(77)
+        n_whale_sells = 9
+        for i in range(n_whale_sells):
+            qty = round(rng.uniform(WHALE_THRESHOLD, WHALE_THRESHOLD + 0.4), 4)
+            tracker.add_trade({
+                "price": 68000.0 + i,
+                "quantity": qty,
+                "is_buyer_maker": True,  # SELL, whale-sized
+                "timestamp": 1000 + i * 1000,
+            })
+
+        snap = tracker.get_all_indicators(now_ts_s=now_s)
+        assert snap["aggressive_whale_buy_count"] == 0
+        assert snap["aggressive_whale_sell_count"] == n_whale_sells
+        assert snap["aggressive_whale_buy_volume"] == 0.0
+        assert snap["aggressive_whale_ratio"] == 0.0
 
 
 # ---------------------------------------------------------------------------

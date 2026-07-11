@@ -13,6 +13,7 @@ import pytest
 
 from backend_nautilus.indicators.orderflow.changepoint import (
     ChangepointDetector,
+    CHANGEPOINT_CONVERGE_BARS,
     CHANGEPOINT_DETECT_THRESHOLD,
     CHANGEPOINT_HAZARD_RATE,
     CHANGEPOINT_MAX_RUN_LENGTH,
@@ -84,11 +85,13 @@ def test_hazard_rate_default_and_override():
 # ---------------------------------------------------------------------------
 
 def test_hard_break_collapses_map_run_length_and_spikes_prob():
+    """ADR-0012: feed past CHANGEPOINT_CONVERGE_BARS (250) before reading
+    indicators — below that threshold all three keys are gated to None."""
     det = ChangepointDetector()
     rng = random.Random(42)
 
     ts = 0
-    for i in range(200):
+    for i in range(CHANGEPOINT_CONVERGE_BARS + 50):
         x = rng.gauss(0.0, 1.0)
         ts += 300_000
         det.update("5m", x, now_ts_ms=ts)
@@ -129,19 +132,21 @@ def test_hard_break_collapses_map_run_length_and_spikes_prob():
 
 def test_changepoint_prob_strictly_in_unit_interval():
     """During warmup prob is None (fail-closed, Round-2 fix) — only assert the
-    [0, 1] range once the detector trusts the raw posterior (post-warmup)."""
+    [0, 1] range once the detector CONVERGES (ADR-0012: n_obs >=
+    CHANGEPOINT_CONVERGE_BARS, which subsumes the smaller CHANGEPOINT_WARMUP_BARS
+    inner floor)."""
     det = ChangepointDetector()
     rng = random.Random(2024)
     ts = 0
-    for i in range(300):
+    for i in range(CHANGEPOINT_CONVERGE_BARS + 50):
         x = rng.gauss(0.0, 1.0) if i < 150 else rng.gauss(9.0, 1.0)
         ts += 300_000
         det.update("5m", x, now_ts_ms=ts)
         ind = det.get_all_indicators("5m")
         prob = ind["changepoint_prob_5m"]
-        if i < CHANGEPOINT_WARMUP_BARS - 1:
-            # n_obs == i + 1 after this update; warmup holds while n_obs < WARMUP_BARS.
-            assert prob is None, f"step {i}: expected None during warmup, got {prob}"
+        if i < CHANGEPOINT_CONVERGE_BARS - 1:
+            # n_obs == i + 1 after this update; gate holds while n_obs < CONVERGE_BARS.
+            assert prob is None, f"step {i}: expected None before convergence, got {prob}"
             continue
         assert 0.0 <= prob <= 1.0, f"step {i}: prob out of [0,1] range: {prob}"
 
@@ -157,16 +162,19 @@ def test_short_run_window_default_is_three():
 # ---------------------------------------------------------------------------
 
 def test_calm_period_no_false_positive():
+    """ADR-0012: the outer convergence gate (n_obs >= CHANGEPOINT_CONVERGE_BARS)
+    subsumes CHANGEPOINT_WARMUP_BARS, so only inspect indicators once
+    converged (prob is None, not a float, before that)."""
     det = ChangepointDetector()
     rng = random.Random(123)
 
     ts = 0
     max_prob = 0.0
-    for i in range(220):
+    for i in range(CHANGEPOINT_CONVERGE_BARS + 50):
         x = rng.gauss(0.0, 1.0)
         ts += 300_000
         det.update("5m", x, now_ts_ms=ts)
-        if i >= CHANGEPOINT_WARMUP_BARS:
+        if i >= CHANGEPOINT_CONVERGE_BARS:
             ind = det.get_all_indicators("5m")
             max_prob = max(max_prob, ind["changepoint_prob_5m"])
             assert not ind["changepoint_detected_5m"], (
@@ -202,33 +210,43 @@ def test_truncation_caps_vector_and_renormalizes():
 # ---------------------------------------------------------------------------
 
 def test_first_observation_safe_defaults_no_crash():
-    """Warmup fails CLOSED: prob/detected are None (never 0.0/False), so a
-    `changepoint_prob_5m < threshold` calm-regime filter cannot fire
-    vacuously true on absence of evidence (Round-2 Judgment-Day fix).
-    `changepoint_run_length_5m` stays a real, non-vacuous bars-since-start
-    count."""
+    """Warmup fails CLOSED: ALL THREE keys are None (never 0.0/False, and
+    never a leaked bars-since-start count) before convergence (ADR-0012:
+    n_obs >= CHANGEPOINT_CONVERGE_BARS). `changepoint_run_length_5m` used to
+    leak `n_obs - 1` here (a chunk-relative artifact in a chunked cache
+    build) — that leak is closed."""
     det = ChangepointDetector()
     det.update("5m", 12.5, now_ts_ms=1000)
     ind = det.get_all_indicators("5m")
     assert ind["changepoint_prob_5m"] is None
     assert ind["changepoint_detected_5m"] is None
-    assert ind["changepoint_run_length_5m"] == 0
+    assert ind["changepoint_run_length_5m"] is None
 
 
-def test_run_length_grows_monotonically_during_warmup():
+def test_run_length_none_before_convergence_real_after():
+    """ADR-0012 leak fix: `changepoint_run_length_{tf}` stays None for every
+    bar before n_obs reaches CHANGEPOINT_CONVERGE_BARS (no more chunk-relative
+    `n_obs - 1` leak), then publishes a real, non-negative MAP run-length from
+    that bar onward."""
     det = ChangepointDetector()
     ts = 0
-    last_rl = None
-    for i in range(10):
+    for i in range(CHANGEPOINT_CONVERGE_BARS - 1):
         ts += 300_000
         det.update("5m", 0.0, now_ts_ms=ts)
         ind = det.get_all_indicators("5m")
-        rl = ind["changepoint_run_length_5m"]
-        assert rl is not None and rl >= 0
-        if last_rl is not None:
-            assert rl >= last_rl
-        last_rl = rl
-    assert last_rl in (9, 10)
+        assert ind["changepoint_run_length_5m"] is None, (
+            f"step {i}: run_length must be None before convergence "
+            f"(n_obs={i + 1} < {CHANGEPOINT_CONVERGE_BARS})"
+        )
+
+    # One more update reaches n_obs == CHANGEPOINT_CONVERGE_BARS exactly.
+    ts += 300_000
+    det.update("5m", 0.0, now_ts_ms=ts)
+    ind = det.get_all_indicators("5m")
+    rl = ind["changepoint_run_length_5m"]
+    assert rl is not None and rl >= 0, (
+        f"run_length must publish a real value at n_obs == {CHANGEPOINT_CONVERGE_BARS}"
+    )
 
 
 def test_warmup_never_raises_on_missing_history():

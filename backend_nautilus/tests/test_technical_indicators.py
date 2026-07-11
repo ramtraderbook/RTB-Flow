@@ -230,10 +230,10 @@ def test_smoke_instantiate():
 
 
 def test_expected_keys_helper():
-    """expected_keys() returns exactly 26 keys per TF."""
+    """expected_keys() returns exactly 30 keys per TF (26 base + %B + 3 cross flags)."""
     for tf in ALL_TFS:
         keys = TechnicalIndicatorsActor.expected_keys(tf)
-        assert len(keys) == 26, f"{tf}: expected 26 keys, got {len(keys)}"
+        assert len(keys) == 30, f"{tf}: expected 30 keys, got {len(keys)}"
         # No duplicate keys.
         assert len(set(keys)) == len(keys), f"{tf}: duplicate keys in expected_keys()"
         # Spot-check a few
@@ -244,6 +244,10 @@ def test_expected_keys_helper():
         assert f"adx_{tf}" in keys
         assert f"macd_signal_{tf}" in keys
         assert f"macd_hist_{tf}" in keys
+        assert f"bb_{tf}_pctb" in keys
+        assert f"macd_cross_{tf}" in keys
+        assert f"stoch_cross_{tf}" in keys
+        assert f"ema_20_50_cross_{tf}" in keys
 
 
 def test_smoke_bar_update_publishes():
@@ -255,7 +259,8 @@ def test_smoke_bar_update_publishes():
         bt = BarType(INSTRUMENT_ID, spec)
         actor._bar_type_map[str(bt)] = tf
 
-    # Feed 220 bars (enough for EMA-200 to initialize)
+    # Feed 220 bars (enough for EMA-200 to INITIALIZE, but not to CONVERGE —
+    # ADR-0012 threshold for ema_200 is 600 fed bars).
     _feed_bars(actor, "5m", 220)
 
     # Fast-initializing indicators (period 14-20) should be present
@@ -266,8 +271,12 @@ def test_smoke_bar_update_publishes():
     assert registry.get("sma_5m_50") is not None, "sma_5m_50 should be published"
     assert registry.get("macd_5m") is not None, "macd_5m should be published"
     assert registry.get("stoch_5m_k") is not None, "stoch_5m_k should be published"
-    # EMA-200 needs 200+ bars
-    assert registry.get("ema_5m_200") is not None, "ema_5m_200 should be published"
+    # ADR-0012: ema_200 is INITIALIZED (>=200 feeds) but NOT YET CONVERGED
+    # (needs >=600 feeds) — must stay None at 220 bars.
+    assert registry.get("ema_5m_200") is None, (
+        "ema_5m_200 must stay gated (None) below its ADR-0012 converge "
+        "threshold (600 fed bars), even though it is already .initialized"
+    )
 
 
 def test_sanity_rsi_range():
@@ -519,7 +528,9 @@ def test_raising_indicator_surfaces_warning(caplog):
 
     ind.rsi = _RaisingRSI()  # type: ignore[assignment]
 
-    highs, lows, closes = _synthetic_ohlc(40)
+    # n=65: above BOTH atr's (42) and ema_20's (60) ADR-0012 converge
+    # thresholds, so their "still publish" assertions below are valid.
+    highs, lows, closes = _synthetic_ohlc(65)
     with caplog.at_level(logging.WARNING,
                          logger="backend_nautilus.indicators.technical.technical_actor"):
         _feed_ohlc(actor, "5m", highs, lows, closes)
@@ -530,9 +541,9 @@ def test_raising_indicator_surfaces_warning(caplog):
                for r in warnings), (
         f"warning must name the failing indicator; got {[r.getMessage() for r in warnings]}"
     )
-    # Rate-limited: must NOT warn once per bar (40 bars) — capped.
+    # Rate-limited: must NOT warn once per bar (65 bars) — capped.
     assert len(warnings) <= 5, (
-        f"warnings must be rate-limited, got {len(warnings)} for 40 failing bars"
+        f"warnings must be rate-limited, got {len(warnings)} for 65 failing bars"
     )
     # The other indicators still updated despite RSI raising every bar.
     assert registry.get("atr_5m") is not None, "atr_5m must still publish when RSI raises"
@@ -547,15 +558,17 @@ def test_registry_keys_all_tfs():
         bt = BarType(INSTRUMENT_ID, spec)
         actor._bar_type_map[str(bt)] = tf
 
+    # n=50: above atr/rsi's ADR-0012 converge threshold (42 fed bars), not
+    # just their .initialized window (14 bars).
     for tf in ALL_TFS:
-        _feed_bars(actor, tf, 30, rng_seed=hash(tf) % 1000)
+        _feed_bars(actor, tf, 50, rng_seed=hash(tf) % 1000)
 
-    # After 30 bars, at minimum atr, rsi, ema_20 should be initialized for each TF
+    # After 50 bars, at minimum atr, rsi should be converged for each TF
     for tf in ALL_TFS:
         atr_val = registry.get(f"atr_{tf}")
-        assert atr_val is not None, f"atr_{tf} missing after 30 bars"
+        assert atr_val is not None, f"atr_{tf} missing after 50 bars"
         rsi_val = registry.get(f"rsi_{tf}")
-        assert rsi_val is not None, f"rsi_{tf} missing after 30 bars"
+        assert rsi_val is not None, f"rsi_{tf} missing after 50 bars"
 
 
 # ---------------------------------------------------------------------------
@@ -592,10 +605,14 @@ def test_wma_is_linear_weighted_not_sma():
 
 
 def test_atr_is_wilder_rma():
-    """A.2 — ATR(14) must use Wilder RMA, matching an independent Wilder ATR."""
+    """A.2 — ATR(14) must use Wilder RMA, matching an independent Wilder ATR.
+
+    n=50: above ATR's ADR-0012 converge threshold (42 fed bars), not just
+    its .initialized window (14 bars).
+    """
     actor, registry = _make_actor()
     _prime_bar_map(actor)
-    highs, lows, closes = _synthetic_ohlc(40)
+    highs, lows, closes = _synthetic_ohlc(50)
     _feed_ohlc(actor, "5m", highs, lows, closes)
 
     atr = registry.get("atr_5m")
@@ -605,10 +622,13 @@ def test_atr_is_wilder_rma():
 
 
 def test_rsi_is_wilder():
-    """A.3 — RSI(14) must use Wilder smoothing (scaled to [0,100]), not Exponential."""
+    """A.3 — RSI(14) must use Wilder smoothing (scaled to [0,100]), not Exponential.
+
+    n=50: above RSI's ADR-0012 converge threshold (42 fed bars).
+    """
     actor, registry = _make_actor()
     _prime_bar_map(actor)
-    highs, lows, closes = _synthetic_ohlc(40)
+    highs, lows, closes = _synthetic_ohlc(50)
     _feed_ohlc(actor, "5m", highs, lows, closes)
 
     rsi = registry.get("rsi_5m")
@@ -620,10 +640,13 @@ def test_rsi_is_wilder():
 
 
 def test_keltner_width_reflects_wilder_atr():
-    """A.4 — Keltner(20,2.0) band width must reflect a Wilder ATR(20) (= 4*ATR)."""
+    """A.4 — Keltner(20,2.0) band width must reflect a Wilder ATR(20) (= 4*ATR).
+
+    n=70: above Keltner's ADR-0012 converge threshold (60 fed bars).
+    """
     actor, registry = _make_actor()
     _prime_bar_map(actor)
-    highs, lows, closes = _synthetic_ohlc(40)
+    highs, lows, closes = _synthetic_ohlc(70)
     _feed_ohlc(actor, "5m", highs, lows, closes)
 
     upper = registry.get("keltner_5m_upper")
@@ -637,10 +660,13 @@ def test_keltner_width_reflects_wilder_atr():
 
 
 def test_dmi_is_canonical_di_percent():
-    """A.5 — dmi_plus/minus must be canonical DI% (0-100), not raw DM in price units."""
+    """A.5 — dmi_plus/minus must be canonical DI% (0-100), not raw DM in price units.
+
+    n=50: above DMI's ADR-0012 converge threshold (42 fed bars).
+    """
     actor, registry = _make_actor()
     _prime_bar_map(actor)
-    highs, lows, closes = _synthetic_ohlc(40)
+    highs, lows, closes = _synthetic_ohlc(50)
     _feed_ohlc(actor, "5m", highs, lows, closes)
 
     di_plus = registry.get("dmi_plus_5m")
@@ -747,34 +773,46 @@ def test_adx_absent_before_warmup():
 
 
 def test_adx_high_in_strong_uptrend():
-    """A sustained strong uptrend must drive ADX well above a mid threshold."""
+    """A sustained strong uptrend must drive ADX well above a mid threshold.
+
+    n=110: ADX's own fed-counter starts only once DMI initializes (~14 bars),
+    then needs 84 more feeds to CONVERGE (ADR-0012) -> ~98 bars minimum.
+    """
     actor, registry = _make_actor()
     _prime_bar_map(actor)
-    _feed_uptrend(actor, "5m", 80)
+    _feed_uptrend(actor, "5m", 110)
     adx = registry.get("adx_5m")
-    assert adx is not None, "adx_5m should be published after 80 trend bars"
+    assert adx is not None, "adx_5m should be published after 110 trend bars"
     assert 0.0 <= adx <= 100.0, f"ADX out of [0,100]: {adx}"
     assert adx > 40.0, f"strong uptrend ADX should be high, got {adx}"
 
 
 def test_adx_low_in_choppy_series():
-    """A tight alternating (choppy) series must keep ADX low."""
+    """A tight alternating (choppy) series must keep ADX low.
+
+    n=110: same ADR-0012 rationale as test_adx_high_in_strong_uptrend.
+    """
     actor, registry = _make_actor()
     _prime_bar_map(actor)
-    _feed_choppy(actor, "5m", 80)
+    _feed_choppy(actor, "5m", 110)
     adx = registry.get("adx_5m")
-    assert adx is not None, "adx_5m should be published after 80 bars"
+    assert adx is not None, "adx_5m should be published after 110 bars"
     assert 0.0 <= adx <= 100.0, f"ADX out of [0,100]: {adx}"
     assert adx < 25.0, f"choppy series ADX should be low, got {adx}"
 
 
 def test_macd_hist_equals_macd_minus_signal_every_bar():
     """macd_hist == macd - macd_signal on EVERY published bar, and both are absent
-    until the signal EMA(9) initializes."""
+    until the signal EMA(9) initializes AND converges (ADR-0012).
+
+    n=140: macd_signal's own fed-counter starts once the MACD line initializes
+    (~26 bars, slow EMA-26), then needs 87 more feeds to converge -> ~113 bars
+    minimum.
+    """
     actor, registry = _make_actor()
     _prime_bar_map(actor)
 
-    highs, lows, closes = _synthetic_ohlc(80)
+    highs, lows, closes = _synthetic_ohlc(140)
     step_s = 300
     base_ts_ms = 1_741_564_800_000
     saw_published = False

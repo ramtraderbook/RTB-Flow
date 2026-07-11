@@ -64,7 +64,21 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--strategies-dir", default=os.path.join(PROJECT_ROOT, "backend", "signals", "strategies"))
     p.add_argument("--cache-dir", default=os.path.join(PROJECT_ROOT, "data", "nautilus_indicator_cache", "btcusdt_precise"))
     p.add_argument("--chunk-days", type=int, default=30, help="Days per continuous chunk. Default: 30")
-    p.add_argument("--warmup-days", type=int, default=14, help="Warmup days before each chunk. Default: 14")
+    p.add_argument(
+        "--warmup-days",
+        type=int,
+        default=60,
+        help=(
+            "Warmup days before each chunk. Default: 60 (ADR-0012 — rescues "
+            "atr/rsi/dmi_1D, sma_1D_50, ema_1D_20/keltner_1D_*, changepoint_*_4h, "
+            "ema_4h_50, ema_1h_200, adx_4h, macd*_4h. Does NOT rescue "
+            "ema_4h_200/ema_1D_200/ema_1D_50/macd*_1D/adx_1D/changepoint_*_1D — "
+            "those stay masked (None) regardless per the ADR-0012 convergence "
+            "gate; see docs/ADR/ADR-0012-highTF-cache-convergence-mask.md). "
+            "NOTE: chunk boundaries should stay warmup+chunk aligned — see the "
+            "range-driver warning below if you override this."
+        ),
+    )
     p.add_argument(
         "--warmup-before-from",
         type=int,

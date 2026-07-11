@@ -590,7 +590,13 @@ class NautilusBuildBody(BaseModel):
     date_to: str
     symbol: str = "btcusdt"
     chunk_days: int = 30
-    warmup_days: int = 14
+    warmup_days: int = 60
+    """ADR-0012: default bumped 14 -> 60 to rescue atr/rsi/dmi_1D, sma_1D_50,
+    ema_1D_20/keltner_1D_*, changepoint_*_4h, ema_4h_50, ema_1h_200, adx_4h,
+    macd*_4h from the convergence gate. Does NOT rescue the 1D-masked keys
+    (ema_1D_200/ema_1D_50, macd*_1D, adx_1D, changepoint_*_1D, ema_4h_200) —
+    see docs/ADR/ADR-0012-highTF-cache-convergence-mask.md. Validation cap
+    stays 90 (below)."""
     workers: int = 1  # accepted for UI + future; current script is single-process chunk loop
 
 

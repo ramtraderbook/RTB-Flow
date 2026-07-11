@@ -1048,12 +1048,20 @@ def build_registry_and_actors(
     # ── 12. AbsorptionActor ───────────────────────────────────────────────────
     if verbose:
         print("[RUNNER] Seeding AbsorptionActor...", flush=True)
-    absorption_actor = reg(AbsorptionActor(registry=registry, data_dir=data_dir))
+    absorption_actor = reg(AbsorptionActor(
+        registry=registry, data_dir=data_dir, replay_start_ms=replay_start_ms,
+    ))
     try:
         for tf in _ALL_TFS:
             absorption_actor._bar_types[tf] = _abs_bar(instrument_id, tf)
     except Exception:
         pass
+    # PASS 2 fix: this manual-harness path never calls actor.on_start()
+    # (register_base() only — see module docstring), so AbsorptionActor's
+    # own on_start()-driven self-seed never fires here. Seed explicitly,
+    # mirroring VWAPActor._seed_from_klines()/PriceLevelsActor._seed_from_klines()
+    # above.
+    absorption_actor._seed_all_from_klines()
 
     # ── 13. ImbalanceActor ────────────────────────────────────────────────────
     if verbose:
@@ -1476,7 +1484,9 @@ def build_raw_actors_and_strategy(
         ("ChangepointActor", ChangepointActor(registry=registry, strict_warmup=False)),
         ("FlowEmaActor", FlowEmaActor(registry=registry)),
         ("AggressiveOrderTrackerActor", AggressiveOrderTrackerActor(registry=registry, data_dir=data_dir, strict_warmup=False)),
-        ("AbsorptionActor", AbsorptionActor(registry=registry, data_dir=data_dir)),
+        ("AbsorptionActor", AbsorptionActor(
+            registry=registry, data_dir=data_dir, replay_start_ms=replay_start_ms,
+        )),
         ("ImbalanceActor", ImbalanceActor(
             registry=registry,
             data_dir=data_dir,

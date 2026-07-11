@@ -131,7 +131,7 @@ function CachePanel() {
   const [dateTo, setDateTo] = useState(todayUtcIso())
   const [workers, setWorkers] = useState<any>(8)
   const [chunkDays, setChunkDays] = useState<any>(30)
-  const [warmupDays, setWarmupDays] = useState<any>(14)
+  const [warmupDays, setWarmupDays] = useState<any>(60) // ADR-0012: default bumped 14 -> 60
   const [error, setError] = useState<any>(null)
   const [busy, setBusy] = useState(false)
   const pollTimer = useRef<any>(null)
