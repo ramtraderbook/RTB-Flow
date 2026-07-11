@@ -899,6 +899,14 @@ def _finalize_strategy(
     metrics["eval_errors"] = ctx.eval_errors
     metrics["dropped_values"] = ctx.dropped_values
     metrics["eval_clean"] = (ctx.eval_errors == 0 and ctx.dropped_values == 0)
+    # JD-A-R5 FIX M3(b): an unclean eval (some snapshot dropped a registry
+    # write or made _evaluate() raise) must carry an UNMISSABLE status a
+    # ranking consumer can hard-exclude on, not just the eval_clean metric
+    # field (which a consumer keying off result_class alone would silently
+    # ignore). INVALID (a contract/config error) takes priority — it is
+    # already its own distinct, more severe class.
+    if not ctx.invalid_strategy and not metrics["eval_clean"]:
+        metrics["result_class"] = "UNRELIABLE"
     metrics["cache_stats"] = _cache_stats(
         cache_dir=cache_path,
         requested_dates=requested_dates,
