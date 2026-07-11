@@ -338,6 +338,21 @@ Expected:
 
 The build produces valid `nautilus_native` cache entries consumable by `--use-nautilus-cache` (or the pre-flight gate in Generator dispatch). Always validate finalists with fresh replay (no cache flags).
 
+**Optional post-build parity canary (`--verify-parity`, JD-A-R5 M1b):** the build above (and the range/UI drivers) only run the BLIND `spot_check` gate (snapshot-vs-snapshot — blind to evaluator-lane bugs, see `cache_verify.py`'s module docstring). To also certify the build against the REAL signal-parity gate (`compare_entry_times`, which drives a genuine fresh `BacktestEngine` replay per canary strategy and compares actual booked entries), pass `--verify-parity`:
+
+```bash
+C:/Users/ramir/Desktop/RTB-Flow-v1.0/.venv-nautilus/Scripts/python.exe \
+  scripts/build_cache_nautilus.py \
+  --from 2026-03-10 --to 2026-03-12 \
+  --chunk-days 3 --warmup-days 0 \
+  --verify-parity
+```
+
+- **Default OFF.** `compare_entry_times` is comparatively slow (a real fresh engine replay per canary strategy) — do not force it on every routine build.
+- Runs against the LAST requested day of THIS run (the day just built).
+- Canary strategy set defaults to a small built-in list (currently `05152026_diagnostic_vwap_tap_fidelity`); override with one or more `--verify-parity-strategy NAME` flags (repeatable).
+- On ANY canary mismatch, the build exits non-zero with a `SignalParityError` message naming the diverging strategy/ies and their `only_in_cache`/`only_in_fresh` entry timestamps — the cache artifacts already written are NOT deleted (only the exit code signals the failure; investigate before trusting the range).
+
 ### 4. Native cache evaluation (`SCREENING`)
 
 ```bash

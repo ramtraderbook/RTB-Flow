@@ -1,0 +1,407 @@
+"""Regression tests for the PnL/equity accounting audit fixes (F1/F3/F9/F11).
+
+These lock in the behavior added after the judgment-day audit of the end-to-end
+PnL/equity chain. They are PURE unit tests over BacktestMetrics — no data, no
+Nautilus engine — so they run fast and deterministically.
+
+- F1: with zero SCORABLE trades, metrics derive final_capital/total_pnl from the
+      equity curve (so the entry fee of a position left open at end-of-data, which
+      IS counted in total_fees, also lands in total_pnl → the two reconcile).
+- F3: the equity floor (max(equity,0)) must not MASK a real loss. When realized
+      PnL implies a lower final than the floored curve, report the unfloored figure
+      (covers both a true wipeout and a floor-then-recover run).
+- F9: reconcile_three_way is an independent trade-ledger recomputation that flags
+      any silent divergence and accounts for open-at-EOD fees.
+- F11: by_convergence_score must include CS 6+ (not a hardcoded 1..5 range).
+"""
+
+from __future__ import annotations
+
+from unittest.mock import MagicMock
+
+from backend_nautilus.backtest.config import BacktestConfig
+from backend_nautilus.backtest.metrics import BacktestMetrics
+from backend_nautilus.backtest.simulator import TradeSimulator
+from backend_nautilus.registry.adapter import RegistryAdapter
+from backend_nautilus.signals.yaml_signal_strategy import (
+    YAMLSignalStrategy,
+    YAMLSignalStrategyConfig,
+)
+
+
+class _T:
+    """Minimal SimulatedTrade-like proxy."""
+
+    def __init__(self, pnl_net, cs=1, entry_fee=0.0, exit_fee=0.0):
+        self.pnl_net = pnl_net
+        self.is_winner = pnl_net > 0
+        self.entry_fee = entry_fee
+        self.exit_fee = exit_fee
+        self.convergence_score = cs
+        self.market_mode = ""
+        self.exit_reason = "tp"
+        self.duration_seconds = 60.0
+
+
+def _curve(points):
+    """points = list of (equity, peak) → equity-curve dicts with dd_pct."""
+    out = []
+    for i, (eq, peak) in enumerate(points):
+        dd = ((eq - peak) / peak * 100.0) if peak > 0 else 0.0
+        out.append({"timestamp": i, "equity": eq, "peak": peak, "drawdown_pct": dd})
+    return out
+
+
+# ── F1 ──────────────────────────────────────────────────────────────────────
+
+def test_f1_empty_metrics_derives_pnl_from_equity_curve():
+    """Zero scorable trades but an equity curve carrying a charged entry fee."""
+    initial = 1000.0
+    # Position opened, entry fee 0.90 booked into equity, never closed (EOD).
+    curve = _curve([(1000.0, 1000.0), (999.10, 1000.0)])
+    m = BacktestMetrics.calculate(trades=[], initial_capital=initial, equity_curve=curve)
+    assert m["total_trades"] == 0
+    assert m["final_capital"] == 999.10
+    assert abs(m["total_pnl"] - (-0.90)) < 1e-9
+    # total_pnl is no longer a phantom 0 while a real cost exists.
+    assert m["total_pnl"] != 0
+
+
+def test_f1_empty_metrics_no_curve_is_backward_compatible():
+    m = BacktestMetrics.calculate(trades=[], initial_capital=500.0, equity_curve=[])
+    assert m["final_capital"] == 500.0
+    assert m["total_pnl"] == 0
+
+
+# ── F3 ──────────────────────────────────────────────────────────────────────
+
+def test_f3_floor_recover_reports_unfloored_loss():
+    """Equity dips below 0 mid-run and recovers; floor masked part of the loss."""
+    initial = 1000.0
+    # Realized legs: -1200 then +300 → true final 100, but floored equity path:
+    # after -1200 equity floored 0, then +300 → floored curve final = 300.
+    trades = [_T(-1200.0), _T(300.0)]
+    curve = _curve([(0.0, 1000.0), (300.0, 1000.0)])
+    m = BacktestMetrics.calculate(trades, initial, curve)
+    # Honest (unfloored) loss = -900, NOT the floored -700.
+    assert m["equity_floor_masked"] is True
+    assert abs(m["total_pnl"] - (-900.0)) < 1e-9
+    assert abs(m["final_capital"] - 100.0) < 1e-9
+    # Not a true wipeout (initial + Σrealized = 100 > 0).
+    assert m["liquidated"] is False
+
+
+def test_f3_true_wipeout_still_liquidated():
+    initial = 1000.0
+    trades = [_T(-1200.0)]
+    curve = _curve([(0.0, 1000.0)])
+    m = BacktestMetrics.calculate(trades, initial, curve)
+    assert m["liquidated"] is True
+    assert m["equity_floor_masked"] is True
+    assert abs(m["total_pnl"] - (-1200.0)) < 1e-9
+
+
+def test_f3_normal_run_is_byte_identical():
+    """No floor → realized == equity-derived → branch skipped, nothing changes."""
+    initial = 1000.0
+    trades = [_T(50.0), _T(-20.0)]
+    curve = _curve([(1050.0, 1050.0), (1030.0, 1050.0)])
+    m = BacktestMetrics.calculate(trades, initial, curve)
+    assert m["equity_floor_masked"] is False
+    assert m["liquidated"] is False
+    assert abs(m["total_pnl"] - 30.0) < 1e-9
+    assert abs(m["final_capital"] - 1030.0) < 1e-9
+
+
+def test_f3_reconcile_final_capital_honors_floor_masked():
+    # producer (floored) final = 300, but metrics corrected to 100.
+    metrics = {"equity_floor_masked": True, "liquidated": False, "final_capital": 100.0}
+    assert BacktestMetrics.reconcile_final_capital(metrics, 300.0) == 100.0
+    # normal run → producer wins.
+    metrics2 = {"equity_floor_masked": False, "liquidated": False, "final_capital": 100.0}
+    assert BacktestMetrics.reconcile_final_capital(metrics2, 300.0) == 300.0
+
+
+# ── F9 ──────────────────────────────────────────────────────────────────────
+
+def test_f9_reconcile_ok_on_normal_run():
+    trades = [{"pnl_net": 50.0}, {"pnl_net": -20.0}]
+    metrics = {"total_pnl": 30.0, "final_capital": 1030.0}
+    r = BacktestMetrics.reconcile_three_way(metrics, trades, initial_capital=1000.0)
+    assert r["ok"] is True
+    assert abs(r["sum_trade_pnl"] - 30.0) < 1e-9
+    assert r["unscored_open_fees"] == 0.0
+
+
+def test_f9_reconcile_accounts_for_open_at_eod_fee():
+    """EOD-synthetic row: entry fee is a real cost in equity but not in sum_pnl."""
+    trades = [
+        {"pnl_net": 10.0},
+        {"pnl_net": None, "entry_fee": 0.90, "exit_fee": 0.0,
+         "exit_source": "native_end_of_data_synthetic"},
+    ]
+    # equity-derived final = 1000 + 10 - 0.90 = 1009.10
+    metrics = {"total_pnl": 9.10, "final_capital": 1009.10}
+    r = BacktestMetrics.reconcile_three_way(metrics, trades, initial_capital=1000.0)
+    assert r["ok"] is True
+    assert abs(r["unscored_open_fees"] - 0.90) < 1e-9
+    assert abs(r["expected_final_from_trades"] - 1009.10) < 1e-9
+
+
+def test_f9_reconcile_flags_a_silent_desync():
+    trades = [{"pnl_net": 10.0}]
+    # final_capital wrong by 5 (simulate a regression where equity desynced).
+    metrics = {"total_pnl": 15.0, "final_capital": 1015.0}
+    r = BacktestMetrics.reconcile_three_way(metrics, trades, initial_capital=1000.0)
+    assert r["ok"] is False
+    assert abs(r["max_abs_diff"] - 5.0) < 1e-9
+
+
+def test_f9_reconcile_skips_equity_leg_when_floor_masked():
+    trades = [{"pnl_net": -1200.0}, {"pnl_net": 300.0}]
+    metrics = {"total_pnl": -900.0, "final_capital": 100.0, "equity_floor_masked": True}
+    r = BacktestMetrics.reconcile_three_way(metrics, trades, initial_capital=1000.0)
+    assert r["ok"] is True
+    assert r["floor_masked"] is True
+
+
+# ── F11 ─────────────────────────────────────────────────────────────────────
+
+def test_f11_by_convergence_score_includes_cs_above_five():
+    initial = 1000.0
+    trades = [_T(10.0, cs=6), _T(-5.0, cs=7), _T(3.0, cs=1)]
+    curve = _curve([(1010.0, 1010.0), (1005.0, 1010.0), (1008.0, 1010.0)])
+    m = BacktestMetrics.calculate(trades, initial, curve)
+    by_cs = m["by_convergence_score"]
+    assert "6" in by_cs and "7" in by_cs and "1" in by_cs
+    assert by_cs["6"]["trades"] == 1
+    assert by_cs["7"]["trades"] == 1
+
+
+# ── F7 (compat lane) ─────────────────────────────────────────────────────────
+
+def _sig(direction, price):
+    sig = MagicMock()
+    sig.type.value = direction
+    sig.strategy_name = "t"
+    sig.convergence_score = 3
+    sig.market_mode = "RANGE"
+    sig.position_size_pct = 100.0
+    sig.sizing_mode = "convergence"
+    sig.entry_price = price
+    sig.price = price
+    sig.timestamp = 0.0
+    return sig
+
+
+def test_f7_compat_exit_fee_uses_exit_notional_not_entry_notional():
+    """TradeSimulator exit fee must be charged on qty*exit_price, not entry value."""
+    cfg = BacktestConfig(strategy_file="test")
+    cfg.initial_capital = 1000.0
+    cfg.leverage = 1
+    cfg.slippage_pct = 0.0
+    cfg.taker_fee = 0.00055
+    cfg.maker_fee = 0.0002
+    cfg.exit_fee_type = "taker"
+    cfg.verbose = False
+
+    sim = TradeSimulator(cfg)
+    entry_price = 100.0
+    sim.on_signal(_sig("LONG", entry_price), entry_price, 0.0)
+    trade = sim.current_trade
+    assert trade is not None
+    entry_notional = sim._remaining_notional
+    qty = entry_notional / entry_price
+
+    exit_price = 110.0
+    closed = sim._close_position(exit_price, 1_000.0, "take_profit_2")
+
+    expected_exit_fee = (qty * exit_price) * cfg.taker_fee  # exit-notional based
+    wrong_entry_based = entry_notional * cfg.taker_fee
+    assert abs(closed.exit_fee - expected_exit_fee) < 1e-9
+    # And it is meaningfully different from the old entry-notional formula.
+    assert abs(closed.exit_fee - wrong_entry_based) > 1e-9
+
+
+def test_f7_compat_partial_close_exit_fee_uses_exit_notional():
+    """The partial-close (TP1) leg must also charge exit fee on exit notional."""
+    cfg = BacktestConfig(strategy_file="test")
+    cfg.initial_capital = 1000.0
+    cfg.leverage = 1
+    cfg.slippage_pct = 0.0
+    cfg.taker_fee = 0.00055
+    cfg.maker_fee = 0.0002
+    cfg.exit_fee_type = "taker"
+    cfg.verbose = False
+
+    sim = TradeSimulator(cfg)
+    entry_price = 100.0
+    sim.on_signal(_sig("LONG", entry_price), entry_price, 0.0)
+    entry_notional = sim._remaining_notional
+    fraction = 0.5
+    partial_entry_notional = entry_notional * fraction
+    partial_qty = partial_entry_notional / entry_price
+
+    exit_price = 110.0
+    partial = sim._partial_close(exit_price, 1_000.0, "take_profit_1", 50.0)
+
+    expected = (partial_qty * exit_price) * cfg.taker_fee
+    wrong = partial_entry_notional * cfg.taker_fee
+    assert abs(partial.exit_fee - expected) < 1e-9
+    assert abs(partial.exit_fee - wrong) > 1e-9
+
+
+# ── RONDA 2 regression locks ─────────────────────────────────────────────────
+
+def _build_strategy() -> YAMLSignalStrategy:
+    cfg = BacktestConfig(strategy_file="", initial_capital=1_000.0, leverage=5)
+    return YAMLSignalStrategy(
+        YAMLSignalStrategyConfig(
+            strategies_dir="backend/signals/strategies",
+            registry=RegistryAdapter(),
+            backtest_config=cfg,
+            execution_mode="nautilus_trade_fill",
+        )
+    )
+
+
+def test_f1_eod_fee_NOT_double_booked_after_partial():
+    """RONDA 2 BLOCKER lock: a position with a prior partial close (its snapshot
+    already booked the full entry commission) must NOT have the remaining entry
+    fee deducted again at the EOD synthetic close."""
+    strat = _build_strategy()
+    strat._sim = None
+    strat._native_current_equity = 503.0
+    strat._native_peak_equity = 505.0
+    strat._native_last_realized_pnl = 3.0
+    strat._native_position_snapshot_fired = True  # a partial snapshot already fired
+    strat._native_open_trade = {"status": "OPEN", "entry_fee": 1.0}
+    strat._last_bar_close_price = 50_000.0
+    strat._last_bar_close_ms = 1_773_148_200_000
+
+    before = strat._native_current_equity
+    fired = strat._force_close_native_end_of_data_if_backtest()
+
+    assert fired is True
+    # Guard skips the (already-booked) fee → equity unchanged (NOT 502.0).
+    assert strat._native_current_equity == before
+
+
+def test_f1_eod_fee_NOT_double_booked_when_partial_netted_to_zero():
+    """RONDA 3 knife-edge: a partial whose cumulative realized_pnl netted to EXACTLY
+    0.0 still counts as 'snapshot fired' (flag), so the entry fee is not re-booked —
+    the exact-boolean discriminator, immune to the float-equality edge."""
+    strat = _build_strategy()
+    strat._sim = None
+    strat._native_current_equity = 500.0
+    strat._native_peak_equity = 500.0
+    strat._native_last_realized_pnl = 0.0  # cumulative netted to exactly 0.0...
+    strat._native_position_snapshot_fired = True  # ...but a snapshot DID fire
+    strat._native_open_trade = {"status": "OPEN", "entry_fee": 1.0}
+    strat._last_bar_close_price = 50_000.0
+    strat._last_bar_close_ms = 1_773_148_200_000
+
+    before = strat._native_current_equity
+    fired = strat._force_close_native_end_of_data_if_backtest()
+
+    assert fired is True
+    assert strat._native_current_equity == before  # NOT 499.0 (no double-book)
+
+
+def test_f1_eod_fee_booked_once_when_no_prior_partial():
+    """Never-partially-closed position: the entry fee IS un-booked, so the EOD
+    close books it exactly once."""
+    strat = _build_strategy()
+    strat._sim = None
+    strat._native_current_equity = 1_000.0
+    strat._native_peak_equity = 1_000.0
+    strat._native_last_realized_pnl = 0.0  # no snapshot yet → fee un-booked
+    strat._native_open_trade = {"status": "OPEN", "entry_fee": 0.9}
+    strat._last_bar_close_price = 50_000.0
+    strat._last_bar_close_ms = 1_773_148_200_000
+
+    fired = strat._force_close_native_end_of_data_if_backtest()
+
+    assert fired is True
+    assert abs(strat._native_current_equity - 999.1) < 1e-9  # booked exactly once
+
+
+def test_f9_reconcile_stays_active_on_floor_masked_and_catches_regression():
+    """RONDA 2: F9 must NOT blind-pass a floor-masked run. A wrong final_capital
+    on a floor-masked run must still be flagged."""
+    trades = [{"pnl_net": -1200.0}, {"pnl_net": 300.0}]
+    # F3 contract: final_capital should be initial + Σscored = -900 → 100.
+    good = {"total_pnl": -900.0, "final_capital": 100.0, "equity_floor_masked": True}
+    r_good = BacktestMetrics.reconcile_three_way(good, trades, initial_capital=1000.0)
+    assert r_good["ok"] is True
+    # A regression that leaves final_capital wrong must be caught even when masked.
+    bad = {"total_pnl": -900.0, "final_capital": 250.0, "equity_floor_masked": True}
+    r_bad = BacktestMetrics.reconcile_three_way(bad, trades, initial_capital=1000.0)
+    assert r_bad["ok"] is False
+    assert abs(r_bad["max_abs_diff"] - 150.0) < 1e-9
+
+
+def test_f9_reconcile_flags_anomalous_non_eod_none_pnl_row():
+    """A CLOSED, non-EOD row with no pnl_net is a data anomaly → ok=False."""
+    trades = [
+        {"pnl_net": 10.0},
+        {"pnl_net": None, "entry_fee": 0.5, "exit_fee": 0.0, "exit_source": "weird"},
+    ]
+    metrics = {"total_pnl": 9.5, "final_capital": 1009.5}
+    r = BacktestMetrics.reconcile_three_way(metrics, trades, initial_capital=1000.0)
+    assert r["anomalous_rows"] == 1
+    assert r["ok"] is False
+
+
+def test_f9_reconcile_partial_then_eod_invariant_holds():
+    """TP1 scored leg + an EOD-open remainder reconciles (fees accounted once)."""
+    # TP1 leg pnl_net already net of its proportional entry+exit fee.
+    trades = [
+        {"pnl_net": 4.5},  # scored TP1 leg
+        {"pnl_net": None, "entry_fee": 1.0, "exit_fee": 0.0,
+         "exit_source": "native_end_of_data_synthetic"},
+    ]
+    metrics = {"total_pnl": 3.5, "final_capital": 1003.5}  # 1000 + 4.5 - 1.0
+    r = BacktestMetrics.reconcile_three_way(metrics, trades, initial_capital=1000.0)
+    assert r["ok"] is True
+    assert r["anomalous_rows"] == 0
+
+
+def test_f3_floor_gate_no_false_positive_without_a_floored_point():
+    """RONDA 2: equity_floor_masked requires an actual 0.0 point in the curve —
+    a bare realized<final drift with no floor event must NOT trip masking."""
+    initial = 1000.0
+    trades = [_T(-50.0)]  # realized_final = 950
+    # Curve final 960 (> 950) but NEVER touches the floor (no 0.0 point).
+    curve = _curve([(980.0, 1000.0), (960.0, 1000.0)])
+    m = BacktestMetrics.calculate(trades, initial, curve)
+    assert m["equity_floor_masked"] is False
+    assert m["liquidated"] is False
+    assert abs(m["total_pnl"] - (-40.0)) < 1e-9  # equity-derived, NOT unfloored -50
+
+
+def test_f1_empty_metrics_derives_drawdown_from_curve():
+    """The zero-scorable-trades path also derives drawdown fields from the curve."""
+    curve = _curve([(1000.0, 1000.0), (940.0, 1000.0), (960.0, 1000.0)])
+    m = BacktestMetrics.calculate(trades=[], initial_capital=1000.0, equity_curve=curve)
+    assert abs(m["max_drawdown_pct"] - 6.0) < 1e-9  # worst dip 940 vs peak 1000
+    assert abs(m["max_drawdown_abs"] - 60.0) < 1e-9
+
+
+def test_empty_metrics_none_safe_on_malformed_curve():
+    """None equity/drawdown_pct in a curve point must not crash or fabricate loss."""
+    curve = [{"timestamp": 0, "equity": None, "peak": None, "drawdown_pct": None}]
+    m = BacktestMetrics.calculate(trades=[], initial_capital=500.0, equity_curve=curve)
+    # equity None → falls back to initial_capital (not a bogus 0.0 → -100%).
+    assert m["final_capital"] == 500.0
+    assert m["total_pnl"] == 0.0
+
+
+def test_f11_by_convergence_score_surfaces_cs_zero():
+    """CS 0 (previously hidden by range(1,6)) now appears — a data-anomaly tell."""
+    initial = 1000.0
+    trades = [_T(5.0, cs=0), _T(3.0, cs=1)]
+    curve = _curve([(1005.0, 1005.0), (1008.0, 1008.0)])
+    m = BacktestMetrics.calculate(trades, initial, curve)
+    assert "0" in m["by_convergence_score"]
+    assert m["by_convergence_score"]["0"]["trades"] == 1

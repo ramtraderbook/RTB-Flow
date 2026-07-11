@@ -244,7 +244,13 @@ class BarSnapshotActor(Actor):
         # or dispatch-order surprise would otherwise silently drop the
         # overlay), make it OBSERVABLE instead of a bare, unlogged no-op.
         if not self.snapshots:
-            _log.debug(
+            # JD-A-R5 FIX L3: promoted from DEBUG to WARNING — a 4h/1D close
+            # with no coincident 5m snapshot at all is silently dropping the
+            # HTF overlay for a boundary the cache evaluator's position-open
+            # context refresh will need. Theoretical with production data
+            # (4h/1D are exact multiples of 5m) but must not be invisible by
+            # default (DEBUG requires --verbose) if it ever happens.
+            _log.warning(
                 "BarSnapshotActor: %s bar closed at ts_event=%d but no 5m "
                 "snapshot has been captured yet — values_post_htf overlay "
                 "skipped (theoretical: 4h/1D should always be exact "
@@ -254,7 +260,20 @@ class BarSnapshotActor(Actor):
             return
         last = self.snapshots[-1]
         if last["ts_event_ns"] != bar.ts_event:
-            _log.debug(
+            # JD-A-R5 FIX L3: promoted from DEBUG to WARNING (same rationale
+            # as above). No automatic fallback to the nearest earlier 5m
+            # snapshot is attempted here: this overlay only ever mirrors what
+            # a fresh replay's deferred context refresh actually reads at the
+            # EXACT boundary instant (see BarSnapshotActor class docstring /
+            # FIX A) — attaching it to a non-coincident earlier snapshot would
+            # risk introducing a NEW divergence from the replay (the same
+            # class of bug FIX A itself was written to close), not close one.
+            # A locked-down regression test
+            # (test_cache_r3_4h_boundary_snapshot_overlay.py::
+            # test_mismatched_timestamp_does_not_corrupt_the_last_snapshot)
+            # already asserts no overlay is attached on a mismatch — keeping
+            # that invariant here deliberately.
+            _log.warning(
                 "BarSnapshotActor: %s bar closed at ts_event=%d but the last "
                 "captured 5m snapshot has ts_event=%d (no exact match) — "
                 "values_post_htf overlay skipped for this boundary "

@@ -390,7 +390,46 @@ def _build_strategy_context(
     strategy._last_day = -1
     strategy._strategies = load_strategies(strategies_dir, strategy_name=strategy_name)
 
-    return StrategyContext(registry=registry, bridge=bridge_obj, strategy=strategy)
+    ctx = StrategyContext(registry=registry, bridge=bridge_obj, strategy=strategy)
+
+    # JD-A-R5 FIX L2: _build_strategy_context never calls strategy.on_start(),
+    # so on_start's B1 defense-in-depth guard
+    # (strategy._validate_exit_condition_modules(), which fails fast for any
+    # exit_condition referencing a module not active for this backtest mode —
+    # e.g. `depth` in compat/precise mode) never fired in the cache lane. A
+    # strategy that would be rejected at t=0 by a fresh replay could instead
+    # silently book entries in the cache. Run the SAME guard here.
+    #
+    # Caught (not re-raised) so the batch lane (batch_evaluate_from_nautilus_cache)
+    # can isolate ONE invalid strategy without aborting the other N-1 sharing
+    # this snapshot fan-out (mirrors the JD-A-002 isolation contract already
+    # applied to a mid-run BacktestInvalidStrategyError from _feed_snapshot —
+    # see ctx.invalid_strategy there). The single-strategy caller
+    # (evaluate_from_nautilus_cache) checks ctx.invalid_strategy right after
+    # this call and re-raises, so it still aborts immediately like the replay.
+    #
+    # JD-A-R5/JD-B-R5 FIX (post-L2 regression): the cache-lane bridge is
+    # always built with depth_active=False (`RegistryBridge(registry,
+    # mode="precise")` above never activates the depth module — the cache
+    # carries no BucketedDepthSnapshot data at all, see
+    # `_raise_if_depth_actors_required`). Running the B1 guard unscoped
+    # against that bridge means EVERY `module: "depth"` exit_condition reads
+    # as "module not active" and gets flagged INVALID here, at build time —
+    # even though depth strategies are already correctly fail-closed by the
+    # dedicated `_raise_if_depth_actors_required` guard that runs BEFORE any
+    # cache load in `evaluate_from_nautilus_cache` /
+    # `batch_evaluate_from_nautilus_cache`. L2's actual intent was to catch
+    # exit_conditions on inactive NON-DEPTH modules (a real bug class); depth
+    # is a known, already-handled special case in the cache lane, not a bug.
+    # So skip `module: "depth"` conditions here and defer depth entirely to
+    # the existing depth guard — L2 only validates non-depth modules.
+    try:
+        strategy._validate_exit_condition_modules(skip_modules={"depth"})
+    except BacktestInvalidStrategyError as ex:
+        ctx.invalid_strategy = True
+        ctx.invalid_error = str(ex)
+
+    return ctx
 
 
 def _feed_snapshot(
@@ -400,6 +439,26 @@ def _feed_snapshot(
     values_post_htf: dict[str, Any] | None = None,
 ) -> None:
     """Apply one decoded registry snapshot to an isolated strategy context.
+
+    JD-A-R5 M4 (structural drift risk — READ BEFORE EDITING): this function
+    re-implements the ORCHESTRATION of ``YAMLSignalStrategy.on_bar`` (daily
+    reset -> exit loop -> deferred 4h context refresh -> ``_evaluate``)
+    instead of calling ``on_bar`` directly. The CONDITION LOGIC is
+    single-sourced (``strategy._evaluate`` is the SAME method both lanes
+    call), but this wrapper's ORCHESTRATION is hand-duplicated — this is the
+    ROOT CAUSE of the whole R2-R4 Judgment-Day bug saga documented inline
+    below (the 4h boundary, midnight, and invalid-price bugs all came from
+    this wrapper drifting from ``on_bar``'s real dispatch order, not from
+    the entry/exit condition logic itself). A full refactor to route this
+    through the real ``on_bar``/``on_trade_tick`` dispatch is OUT OF SCOPE
+    (high risk — the cache format has no raw tick stream, only 5m
+    snapshots). Any change to the ORDER of the steps below (daily reset,
+    exit loop, context-refresh application, ``_evaluate``) or to WHICH
+    registry state the deferred context refresh reads (PRE vs POST-boundary,
+    gated on position-open) is exactly the class of change that broke this
+    function 4+ times before. See
+    ``test_cache_r5_m4_orchestration_drift_guard.py`` for a golden ordering
+    regression test — extend it if you deliberately change this ordering.
 
     Extracted from the per-snapshot body of evaluate_from_nautilus_cache (ADR-1).
     Originally byte-identical to the inline code; now carries the frozen-ohlcv_close
@@ -899,6 +958,14 @@ def _finalize_strategy(
     metrics["eval_errors"] = ctx.eval_errors
     metrics["dropped_values"] = ctx.dropped_values
     metrics["eval_clean"] = (ctx.eval_errors == 0 and ctx.dropped_values == 0)
+    # JD-A-R5 FIX M3(b): an unclean eval (some snapshot dropped a registry
+    # write or made _evaluate() raise) must carry an UNMISSABLE status a
+    # ranking consumer can hard-exclude on, not just the eval_clean metric
+    # field (which a consumer keying off result_class alone would silently
+    # ignore). INVALID (a contract/config error) takes priority — it is
+    # already its own distinct, more severe class.
+    if not ctx.invalid_strategy and not metrics["eval_clean"]:
+        metrics["result_class"] = "UNRELIABLE"
     metrics["cache_stats"] = _cache_stats(
         cache_dir=cache_path,
         requested_dates=requested_dates,
@@ -1003,6 +1070,14 @@ def evaluate_from_nautilus_cache(
         taker_fee=fees_pct / 100.0,
         execution_mode=execution_mode,
     )
+
+    # JD-A-R5 FIX L2: _build_strategy_context CATCHES (not raises)
+    # BacktestInvalidStrategyError from the B1 exit-condition-module guard so
+    # the batch lane can isolate one invalid strategy — see its docstring
+    # note. The single-strategy path here must still abort immediately, the
+    # SAME as a fresh replay would at on_start, so re-raise it explicitly.
+    if ctx.invalid_strategy:
+        raise BacktestInvalidStrategyError(ctx.invalid_error)
 
     days_eval = 0
     for day_cache in sorted(day_caches, key=lambda day: day.key.date):

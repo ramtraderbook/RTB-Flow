@@ -701,8 +701,28 @@ def _save_outputs(
         json.dump(metrics, f, indent=2, default=str)
 
     # equity.json
+    # F8: seed a t=0 baseline point (equity == initial capital) so the exported
+    # curve anchors the reconciliation equity[-1]-equity[0] == total_pnl. The
+    # native ledger only starts snapshotting at the first position event, so
+    # equity[0] was the equity AFTER the first trade, not the starting capital.
+    # Export-only (the in-memory curve metrics consume is untouched → no metric
+    # or determinism change); skipped if a baseline is already present.
+    equity_out = list(equity_curve)
+    if equity_out and _safe_float(equity_out[0].get("equity")) != capital:
+        # Use a STRICTLY EARLIER timestamp than the first real point so the curve
+        # stays monotonic (RONDA 2: avoid two adjacent points sharing a timestamp,
+        # which would break any consumer that diffs/sorts by ts). Null-safe.
+        _first_ts = equity_out[0].get("timestamp")
+        _base_ts = (_first_ts - 1) if isinstance(_first_ts, (int, float)) else _first_ts
+        baseline = {
+            "timestamp": _base_ts,
+            "equity": capital,
+            "peak": capital,
+            "drawdown_pct": 0.0,
+        }
+        equity_out = [baseline, *equity_out]
     with open(os.path.join(out_dir, "equity.json"), "w", encoding="utf-8") as f:
-        json.dump(equity_curve, f, indent=2, default=str)
+        json.dump(equity_out, f, indent=2, default=str)
 
     # report.txt
     report = _build_report_text(
@@ -805,10 +825,29 @@ def _build_report_text(
         *(["[LIQUIDATED] Account wiped out -- Max Drawdown/DD$ are floor-capped "
            "at -100%; see PnL Total for the true unfloored loss."]
           if m.get("liquidated") else []),
+        # F3: equity dipped below 0 mid-run and recovered — the floor masked part
+        # of the excursion, so the headline PnL below is the honest unfloored figure
+        # (which may be a smaller loss or even a profit on a recover-above run).
+        *(["[FLOOR-MASKED] Equity hit 0 mid-run and recovered; PnL Total shows the "
+           "true (unfloored) figure. Without a liquidation model this run may be "
+           "physically unreachable on the venue -- treat with caution."]
+          if m.get("equity_floor_masked") and not m.get("liquidated") else []),
+        # F9: never let a silent PnL desync ship. If the independent trade-ledger
+        # reconciliation failed, shout it right in the result block.
+        *([f"[RECONCILIATION WARNING] 3-way PnL mismatch of "
+           f"${m['reconciliation']['max_abs_diff']:,.4f} -- numbers below may not "
+           f"be internally consistent; audit before trusting."]
+          if isinstance(m.get("reconciliation"), dict)
+          and not m["reconciliation"].get("ok", True) else []),
         f"Final capital:  ${m.get('final_capital', capital):,.2f}",
         f"PnL Total:      ${m.get('total_pnl', 0):+,.2f}  ({fmt_pct(m.get('total_pnl_pct', 0), sign=True)})",
         f"Total trades:   {m.get('total_trades', 0)}",
         f"Total fees:     ${m.get('total_fees', 0):,.2f}",
+        # F2: perp funding is not modeled — disclose per-run (optimistic on holds
+        # that cross an 8h settlement boundary). Immaterial for short scalps.
+        *(["Funding:        NOT MODELED (perp funding excluded -- PnL optimistic "
+           "on holds crossing 8h settlement)"]
+          if m.get("funding_modeled") is False else []),
         "-" * 30 + " WIN/LOSS " + "-" * 20,
         f"Win Rate:       {m.get('win_rate', 0):.1f}%",
         f"Winners:        {m.get('winners', 0)} | Losers: {m.get('losers', 0)}",
@@ -1643,6 +1682,11 @@ def main() -> None:
         leverage=args.leverage,
         slippage_pct=args.slippage_pct,
         taker_fee=args.fees_pct / 100.0,
+        # F6: sync the maker fee too. Only taker was wired here, so a CLI
+        # --maker-fees-pct override was a silent no-op for anything reading
+        # BacktestConfig.maker_fee (the compat TradeSimulator's maker fills), even
+        # though the native instrument already got it. Keep both in lockstep.
+        maker_fee=args.maker_fees_pct / 100.0,
         data_dir=str(DATA_DIR),
         verbose=args.verbose,
         imbalance_warmup_enabled=args.imbalance_warmup_days > 0,
@@ -2159,6 +2203,31 @@ def main() -> None:
     # 5.1: record both fee rates. In bracket mode a resting TP LIMIT fills MAKER
     # (charged this rate by Nautilus per the fill's liquidity side); SL/market = taker.
     metrics["maker_fees_pct"] = args.maker_fees_pct
+    # F2: perpetual funding is NOT modeled in the PnL/equity chain (FundingActor
+    # is an indicator input only; SimulatedExchange charges no funding). Disclose
+    # it per-run so a reader of a multi-day/overnight backtest sees the optimistic
+    # bias explicitly instead of only finding it buried in the roadmap docs. On
+    # BTCUSDT perp at ~0.01%/8h this is immaterial for short scalps (holds that
+    # never cross a 00:00/08:00/16:00 UTC boundary) but material for long holds
+    # (documented spikes to 0.1-1%/8h). Modeling real funding settlement is a
+    # separate follow-up; this is disclosure only.
+    metrics["funding_modeled"] = False
+    # F9: 3-way reconciliation control (WARN-ONLY). Recomputes final_capital from
+    # the INDEPENDENT trade ledger and flags any silent divergence from the
+    # equity-derived figure (the exact failure mode F1/F3 address). It does NOT
+    # abort the run or degrade result_class today — it logs a WARNING and the report
+    # shows a banner; gating promotion on reconciliation.ok is a separate follow-up.
+    # Stored in metrics['reconciliation'] for auditability.
+    metrics["reconciliation"] = BacktestMetrics.reconcile_three_way(
+        metrics, metrics_input_trades, args.capital
+    )
+    if not metrics["reconciliation"]["ok"]:
+        logger.warning(
+            "[RECONCILIATION] 3-way PnL mismatch (diff=%.8f > tol=%.0e): %s",
+            metrics["reconciliation"]["max_abs_diff"],
+            metrics["reconciliation"]["tolerance"],
+            metrics["reconciliation"],
+        )
     if config.execution_mode == "nautilus_trade_fill":
         _annotate_native_execution_metrics(
             metrics=metrics,
