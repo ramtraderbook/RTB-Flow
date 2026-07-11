@@ -105,7 +105,11 @@ def parse_args() -> argparse.Namespace:
             "JD-A-R5 M1b: after building, run the REAL signal-parity gate "
             "(backend_nautilus.backtest.cache_verify.compare_entry_times) on a "
             "small set of canary strategies over ONE built day (the last "
-            "requested date with a cached artifact), and FAIL the build "
+            "requested date that ACTUALLY has a cached artifact -- not "
+            "necessarily the last requested date; with --allow-partial and a "
+            "trailing gap, the canary falls back to the last day that was "
+            "really cached, and is skipped with a warning only if no "
+            "requested day has an artifact at all), and FAIL the build "
             "(non-zero exit) if any canary's entry timestamps diverge between "
             "the cache-eval path and a fresh compat replay. Default OFF -- "
             "unlike the always-on spot_check (snapshot-vs-snapshot, blind to "
@@ -181,6 +185,24 @@ def _run_parity_canary(
             f"{len(mismatches)}/{len(canary_strategies)} canary strategy/ies "
             f"on {date}:\n  " + "\n  ".join(mismatches)
         )
+
+
+def _select_canary_date(days: list[tuple[str, int]], cache_dir: str, cache_context) -> str | None:
+    """Return the last (by requested order) day among ``days`` that actually
+    has a cached artifact for ``cache_context``, or ``None`` if none do.
+
+    JD-A-R5/JD-B-R5 M1b fix: replaces the old ``days[-1][0]`` (last REQUESTED
+    day, which may be unbuilt under ``--allow-partial``) — see the call site
+    in ``main()`` for the full rationale.
+    """
+    from backend_nautilus.backtest.cache import CacheKey, CacheStorage
+
+    storage = CacheStorage(Path(cache_dir))
+    for day_str, _ in reversed(days):
+        key = CacheKey.from_context(cache_context, date=day_str)
+        if storage.exists(key):
+            return day_str
+    return None
 
 
 from backend_nautilus.backtest.cache_build_core import chunk_with_warmup, enumerate_days, finalize_engine, replay_one_day
@@ -913,19 +935,30 @@ def main() -> None:
         )
         sys.exit(1)
 
-    # JD-A-R5 M1b: optional post-build parity canary — the REAL signal-parity
-    # gate (compare_entry_times), never run by default (slow — real fresh
-    # engine replay per canary strategy). Runs against the LAST requested day
-    # (days[-1]) so it exercises a day this run actually just cached.
+    # JD-A-R5/JD-B-R5 M1b FIX (canary date): the canary must target a day that
+    # is ACTUALLY in the cache, not just the last REQUESTED day (days[-1]).
+    # With --allow-partial and the last requested day missing (skipped or
+    # failed), days[-1] is unbuilt — the canary would run against a day with
+    # no cache artifact, producing a confusing cache-miss failure instead of
+    # a real parity signal. On an all-cached idempotent re-run (total_cached
+    # == 0, every day already had a valid artifact from a prior run)
+    # verification must NOT be silently skipped just because nothing new was
+    # cached THIS run — a cached day from a prior run is still verifiable.
+    # So: query the cache directly for the last day (by requested order) that
+    # actually has a stored artifact, independent of what this run's tallies
+    # say, and target that. Only warn+skip if truly no requested day is
+    # cached at all.
     if args.verify_parity:
-        if total_cached == 0:
+        canary_date = _select_canary_date(days, args.cache_dir, cache_context)
+
+        if canary_date is None:
             print(
-                "\n[WARNING] --verify-parity requested but 0 day(s) were cached "
-                "this run — nothing to verify. Skipping the parity canary."
+                "\n[WARNING] --verify-parity requested but no requested day has a "
+                "cached artifact (0 day(s) cached this run and none pre-existing) — "
+                "nothing to verify. Skipping the parity canary."
             )
         else:
             canary_strategies = args.verify_parity_strategies or DEFAULT_PARITY_CANARY_STRATEGIES
-            canary_date = days[-1][0]
             print(
                 f"\n[verify-parity] Running signal-parity gate for "
                 f"{len(canary_strategies)} canary strategy/ies on {canary_date}..."
