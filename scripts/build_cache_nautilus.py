@@ -189,6 +189,14 @@ def _run_parity_canary(
                 detail += f" direction_mismatches={result.direction_mismatches}"
             if result.price_mismatches:
                 detail += f" price_mismatches={result.price_mismatches}"
+            if result.count_mismatches:
+                # JD-A-B1/JD-B-001: a same-ts UNEQUAL-COUNT divergence (e.g.
+                # cache=2/fresh=1 trades at the same entry_time) leaves
+                # only_in_cache, only_in_fresh, direction_mismatches AND
+                # price_mismatches all empty (the timestamp sets match, and
+                # there's no same-position pair to diff) -- without this, that
+                # failure class prints as a blank/undiagnosable message.
+                detail += f" count_mismatches={result.count_mismatches}"
             mismatches.append(detail)
 
     if mismatches:
