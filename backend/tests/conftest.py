@@ -17,18 +17,37 @@ intrusted). Dos capas:
    agregado por ``_setup_logging()`` persistiría el resto de la sesión pytest)
    y arma un tripwire sobre los archivos REALES de producción: si un test
    futuro encuentra un camino nuevo hacia ellos, falla ruidosamente acá.
+
+**Coexistencia con un supervisor VIVO (C1 — JD round 1):** el loop de
+producción persiste su heartbeat en ``supervisor_state.json`` cada ~30 s y
+escribe ``supervisor.log``/``backend.log`` continuamente. El tripwire NO debe
+acusar falsamente a un test por esas escrituras EXTERNAS: al inicio de la
+sesión pytest se detecta UNA vez si hay un supervisor vivo (heartbeat fresco
+o PID vivo en el state real) y, si lo hay, el tripwire se desactiva para toda
+la sesión con un warning ruidoso. La Capa 1 (env var) sigue garantizando el
+aislamiento; el tripwire es solo defensa en profundidad. Correr pytest y el
+supervisor a la vez NUNCA debe ser mutuamente excluyente.
 """
 
+import atexit
+import json
 import logging
 import os
+import shutil
 import tempfile
+import warnings
+from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
 
 # ── Capa 1: redirigir los paths del supervisor ANTES de cualquier import ────
 if not os.environ.get("RTB_SUPERVISOR_LOGS_DIR"):
-    os.environ["RTB_SUPERVISOR_LOGS_DIR"] = tempfile.mkdtemp(prefix="rtb-test-logs-")
+    _TEST_LOGS_DIR = tempfile.mkdtemp(prefix="rtb-test-logs-")
+    os.environ["RTB_SUPERVISOR_LOGS_DIR"] = _TEST_LOGS_DIR
+    # W1: no dejar un tmpdir huérfano por corrida en %TEMP%. Best-effort: en
+    # Windows un handle vivo puede impedir el borrado — no debe fallar la run.
+    atexit.register(shutil.rmtree, _TEST_LOGS_DIR, ignore_errors=True)
 
 # El tripwire vigila PRODUCCIÓN: se computa desde la ubicación de ESTE archivo
 # (backend/tests/conftest.py → repo root /logs), independiente del (ya
@@ -36,23 +55,150 @@ if not os.environ.get("RTB_SUPERVISOR_LOGS_DIR"):
 _REPO_LOGS_DIR = Path(__file__).resolve().parent.parent.parent / "logs"
 _PROD_SUPERVISOR_LOG = _REPO_LOGS_DIR / "supervisor.log"
 _PROD_SUPERVISOR_STATE = _REPO_LOGS_DIR / "supervisor_state.json"
+# W2: vigilar TAMBIÉN backend.log/frontend.log — un test que escape del
+# aislamiento vía _rotate_backend_log/_start_uvicorn los tocaría sin tripwire.
+_PROD_WATCHED_FILES = (
+    _PROD_SUPERVISOR_LOG,
+    _PROD_SUPERVISOR_STATE,
+    _REPO_LOGS_DIR / "backend.log",
+    _REPO_LOGS_DIR / "frontend.log",
+)
+
+# El loop del supervisor late cada ~30 s (HEALTH_INTERVAL_S). Un heartbeat más
+# joven que 3 latidos perdidos = supervisor vivo.
+_LIVE_HEARTBEAT_FRESH_S = 90.0
 
 
-def _mtime_ns(path: Path) -> int | None:
-    """mtime en ns del archivo, o None si no existe (skip limpio)."""
+def _pid_alive(pid: int) -> bool:
+    """True si ``pid`` es un proceso vivo. Best-effort, nunca levanta.
+
+    En Windows NO usar ``os.kill(pid, 0)`` (con sig!=CTRL_* llama
+    TerminateProcess — MATARÍA al supervisor que queremos detectar). Se usa
+    OpenProcess + GetExitCodeProcess==STILL_ACTIVE vía ctypes. Un falso
+    positivo por reutilización de PID solo desactiva el tripwire (fail-safe:
+    la Capa 1 sigue aislando).
+    """
+    if not isinstance(pid, int) or pid <= 0:
+        return False
     try:
-        return path.stat().st_mtime_ns
+        if os.name == "nt":
+            import ctypes
+
+            PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+            STILL_ACTIVE = 259
+            kernel32 = ctypes.windll.kernel32
+            handle = kernel32.OpenProcess(
+                PROCESS_QUERY_LIMITED_INFORMATION, False, pid
+            )
+            if not handle:
+                return False
+            try:
+                exit_code = ctypes.c_ulong()
+                ok = kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code))
+                return bool(ok) and exit_code.value == STILL_ACTIVE
+            finally:
+                kernel32.CloseHandle(handle)
+        os.kill(pid, 0)  # POSIX: señal 0 = probe sin efecto
+        return True
+    except OSError:
+        return False
+    except Exception:
+        return False
+
+
+def _live_supervisor_detected(state_path: Path) -> bool:
+    """True si el state REAL evidencia un supervisor vivo en este checkout.
+
+    Vivo ⇔ heartbeat fresco (< _LIVE_HEARTBEAT_FRESH_S) O el PID persistido
+    (``supervisor_pid``/``supervisor_heartbeat_pid``) sigue vivo. Cualquier
+    error de lectura/parseo ⇒ False (sin evidencia = tripwire activo).
+    """
+    try:
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    if not isinstance(state, dict):
+        return False
+
+    raw_beat = state.get("supervisor_heartbeat_at")
+    if raw_beat:
+        try:
+            beat = datetime.fromisoformat(raw_beat)
+            if beat.tzinfo is None:
+                beat = beat.replace(tzinfo=timezone.utc)
+            age_s = (datetime.now(timezone.utc) - beat).total_seconds()
+            if 0 <= age_s < _LIVE_HEARTBEAT_FRESH_S:
+                return True
+        except (ValueError, TypeError):
+            pass
+
+    for key in ("supervisor_pid", "supervisor_heartbeat_pid"):
+        pid = state.get(key)
+        if isinstance(pid, int) and _pid_alive(pid):
+            return True
+    return False
+
+
+def _compute_tripwire_active() -> bool:
+    """Decide UNA vez por sesión si el tripwire H4 corre. Emite el warning."""
+    if _live_supervisor_detected(_PROD_SUPERVISOR_STATE):
+        warnings.warn(
+            "H4: supervisor en vivo detectado en este checkout — tripwire H4 "
+            "desactivado para esta sesión pytest (sus escrituras externas de "
+            "heartbeat/logs dispararían falsos positivos). El aislamiento por "
+            "RTB_SUPERVISOR_LOGS_DIR sigue activo: los tests NO escriben en "
+            "producción.",
+            stacklevel=1,
+        )
+        return False
+    return True
+
+
+def _snapshot_one(path: Path) -> tuple[int, int] | None:
+    """(mtime_ns, size) del archivo, o None si no existe (skip limpio)."""
+    try:
+        st = path.stat()
+        return (st.st_mtime_ns, st.st_size)
     except OSError:
         return None
 
 
+def _prod_files_snapshot(paths=_PROD_WATCHED_FILES) -> dict[Path, tuple[int, int] | None]:
+    """Snapshot (mtime_ns, size) de los archivos de producción vigilados."""
+    return {path: _snapshot_one(path) for path in paths}
+
+
+def _assert_prod_files_unchanged(before: dict[Path, tuple[int, int] | None]) -> None:
+    """Falla ruidosamente si algún archivo vigilado cambió durante el test.
+
+    Compara (mtime_ns, size) — más robusto que mtime solo ante granularidad
+    del filesystem. Solo se invoca cuando NO hay supervisor vivo, así que un
+    cambio acá es una escritura del TEST a producción (bug del test).
+    """
+    for path, snapshot_before in before.items():
+        assert _snapshot_one(path) == snapshot_before, (
+            f"TRIPWIRE H4: el test modificó el archivo de PRODUCCIÓN {path} — "
+            f"los tests deben escribir solo bajo RTB_SUPERVISOR_LOGS_DIR. "
+            f"Si hay un supervisor corriendo en este checkout, detené el "
+            f"supervisor antes de correr los tests o corré la suite desde un "
+            f"worktree distinto. NUNCA exportes RTB_SUPERVISOR_LOGS_DIR en el "
+            f"entorno del supervisor de producción: parte logs+estado en dos "
+            f"(split-brain) y puede derrotar el guard de instancia única."
+        )
+
+
+@pytest.fixture(scope="session")
+def _h4_tripwire_active() -> bool:
+    """C1: detección de supervisor vivo UNA sola vez por sesión pytest."""
+    return _compute_tripwire_active()
+
+
 @pytest.fixture(autouse=True)
-def _supervisor_log_hygiene():
+def _supervisor_log_hygiene(_h4_tripwire_active):
     """Capa 2: mata el leak del handler-singleton + tripwire de producción."""
     sup_logger = logging.getLogger("supervisor")
     handlers_before = list(sup_logger.handlers)
-    log_mtime_before = _mtime_ns(_PROD_SUPERVISOR_LOG)
-    state_mtime_before = _mtime_ns(_PROD_SUPERVISOR_STATE)
+    snapshot_before = _prod_files_snapshot() if _h4_tripwire_active else None
 
     yield
 
@@ -67,17 +213,8 @@ def _supervisor_log_hygiene():
             except Exception:
                 pass
 
-    # Tripwire (defensa en profundidad). Si esto dispara: o el test tocó
-    # producción por un camino nuevo (bug del test), o hay un supervisor LIVE
-    # corriendo en ESTE checkout mientras corrés pytest (pará el supervisor o
-    # exportá RTB_SUPERVISOR_LOGS_DIR en su entorno de proceso).
-    assert _mtime_ns(_PROD_SUPERVISOR_LOG) == log_mtime_before, (
-        f"TRIPWIRE H4: el test modificó el log de PRODUCCIÓN "
-        f"{_PROD_SUPERVISOR_LOG} — los tests deben escribir solo bajo "
-        f"RTB_SUPERVISOR_LOGS_DIR"
-    )
-    assert _mtime_ns(_PROD_SUPERVISOR_STATE) == state_mtime_before, (
-        f"TRIPWIRE H4: el test modificó el estado de PRODUCCIÓN "
-        f"{_PROD_SUPERVISOR_STATE} — los tests deben escribir solo bajo "
-        f"RTB_SUPERVISOR_LOGS_DIR"
-    )
+    # Tripwire (defensa en profundidad). Gateado por sesión: con un supervisor
+    # vivo las escrituras externas (heartbeat cada ~30 s, logs) causarían
+    # falsos positivos — ver docstring del módulo.
+    if snapshot_before is not None:
+        _assert_prod_files_unchanged(snapshot_before)
