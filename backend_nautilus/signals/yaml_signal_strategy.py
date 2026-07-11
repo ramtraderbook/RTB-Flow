@@ -324,6 +324,12 @@ class YAMLSignalStrategy(Strategy):
         # lifecycle; we apply the delta each time instead of the raw value so
         # partial-close (TP1) PnL is not counted twice.
         self._native_last_realized_pnl: float = 0.0
+        # RONDA 3 (exact F1 discriminator): True once ANY equity snapshot has fired
+        # for the CURRENT position. Reset to False at each position open. Used by the
+        # EOD synthetic close to decide whether the entry commission is still
+        # un-booked — an exact boolean instead of the measure-zero-fragile
+        # `_native_last_realized_pnl == 0.0` float comparison.
+        self._native_position_snapshot_fired: bool = False
         # Follow-up fix (nautilus/native-bracket-exits/multislice-pnl-inflation-bug,
         # mem #2471 re-review): tracks position_ids that already emitted the
         # "no typed cache lookup available, falling back to immediate finalize"
@@ -2738,6 +2744,8 @@ class YAMLSignalStrategy(Strategy):
         self._open_native_position_id = position.get("position_id")
         # Reset cumulative-PnL baseline: each new position starts fresh (FIX 2).
         self._native_last_realized_pnl = 0.0
+        # RONDA 3: new position ⇒ no snapshot has booked its entry fee yet.
+        self._native_position_snapshot_fired = False
 
     def on_position_changed(self, event: Any) -> None:
         """Record Nautilus PositionChanged events for native execution.
@@ -3564,6 +3572,9 @@ class YAMLSignalStrategy(Strategy):
         cumulative_pnl = self._native_float(position.get("realized_pnl"))
         delta = cumulative_pnl - self._native_last_realized_pnl
         self._native_last_realized_pnl = cumulative_pnl
+        # RONDA 3: mark that this position's PnL/fees have now been reflected in
+        # equity, so the EOD synthetic close won't re-book the entry fee.
+        self._native_position_snapshot_fired = True
         self._native_current_equity += delta
         # Floor equity at 0: after a catastrophic loss the rolling equity must not
         # go negative, which would cause _native_entry_quantity to return 0 or a
@@ -3970,19 +3981,20 @@ class YAMLSignalStrategy(Strategy):
         # numbers stopped reconciling. Book it now via a synthetic equity snapshot
         # (sim-time, deterministic, backtest-only).
         #
-        # CRITICAL (RONDA 2, dual-judge BLOCKER): only book it if NO prior snapshot
-        # already absorbed it. NT Position.realized_pnl is cumulative and nets the
-        # FULL entry commission from the first fill, so a TP1/partial close for this
-        # position already booked the entire entry fee into equity via its own
-        # snapshot. `_native_last_realized_pnl` is reset to 0.0 at position open
-        # (see on_position_opened) and ONLY advances when a close/change snapshot
-        # fires, so `== 0.0` means "no snapshot yet for this position ⇒ the entry
-        # fee is genuinely un-booked". Without this gate, a partial-then-open-at-EOD
-        # position deducts the remaining entry-fee share a SECOND time. When it is
-        # non-zero (a partial already happened) we book nothing — the fee is already
-        # in equity. Byte-identical to prior behavior when there is no EOD-open.
+        # CRITICAL (RONDA 2 dual-judge BLOCKER; RONDA 3 exact discriminator): only
+        # book it if NO prior snapshot already absorbed it. NT Position.realized_pnl
+        # is cumulative and nets the FULL entry commission from the first fill, so a
+        # TP1/partial close already booked the entire entry fee into equity via its
+        # own snapshot. `_native_position_snapshot_fired` is False at position open
+        # and set True by the FIRST snapshot for this position, so False means "no
+        # snapshot yet ⇒ the entry fee is genuinely un-booked". This is an EXACT
+        # discriminator (a boolean), immune to the measure-zero float coincidence
+        # where a partial's cumulative realized_pnl nets to exactly 0.0. Without this
+        # gate a partial-then-open-at-EOD position deducts the remaining entry-fee
+        # share a SECOND time. Byte-identical to prior behavior when there is no
+        # EOD-open position.
         _entry_fee = self._native_float(self._native_open_trade.get("entry_fee"))
-        if _entry_fee and self._native_last_realized_pnl == 0.0:
+        if _entry_fee and not self._native_position_snapshot_fired:
             self._record_native_equity_snapshot(
                 {"realized_pnl": -_entry_fee, "ts_event": exit_time}
             )

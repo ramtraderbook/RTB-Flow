@@ -273,7 +273,8 @@ def test_f1_eod_fee_NOT_double_booked_after_partial():
     strat._sim = None
     strat._native_current_equity = 503.0
     strat._native_peak_equity = 505.0
-    strat._native_last_realized_pnl = 3.0  # non-zero → a partial snapshot fired
+    strat._native_last_realized_pnl = 3.0
+    strat._native_position_snapshot_fired = True  # a partial snapshot already fired
     strat._native_open_trade = {"status": "OPEN", "entry_fee": 1.0}
     strat._last_bar_close_price = 50_000.0
     strat._last_bar_close_ms = 1_773_148_200_000
@@ -284,6 +285,27 @@ def test_f1_eod_fee_NOT_double_booked_after_partial():
     assert fired is True
     # Guard skips the (already-booked) fee → equity unchanged (NOT 502.0).
     assert strat._native_current_equity == before
+
+
+def test_f1_eod_fee_NOT_double_booked_when_partial_netted_to_zero():
+    """RONDA 3 knife-edge: a partial whose cumulative realized_pnl netted to EXACTLY
+    0.0 still counts as 'snapshot fired' (flag), so the entry fee is not re-booked —
+    the exact-boolean discriminator, immune to the float-equality edge."""
+    strat = _build_strategy()
+    strat._sim = None
+    strat._native_current_equity = 500.0
+    strat._native_peak_equity = 500.0
+    strat._native_last_realized_pnl = 0.0  # cumulative netted to exactly 0.0...
+    strat._native_position_snapshot_fired = True  # ...but a snapshot DID fire
+    strat._native_open_trade = {"status": "OPEN", "entry_fee": 1.0}
+    strat._last_bar_close_price = 50_000.0
+    strat._last_bar_close_ms = 1_773_148_200_000
+
+    before = strat._native_current_equity
+    fired = strat._force_close_native_end_of_data_if_backtest()
+
+    assert fired is True
+    assert strat._native_current_equity == before  # NOT 499.0 (no double-book)
 
 
 def test_f1_eod_fee_booked_once_when_no_prior_partial():

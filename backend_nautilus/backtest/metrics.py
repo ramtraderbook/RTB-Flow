@@ -148,8 +148,12 @@ class BacktestMetrics:
         # run spuriously flips masking and swaps the equity-derived figures for the
         # realized sum. `liquidated` is OR-ed in belt-and-suspenders (a true wipeout
         # always floors, but never hide it on a float edge).
+        # Exact 0.0 check (RONDA 3): the producer writes the floored value as a real
+        # 0.0 float, so compare exactly. Using _safe_float here would coerce a
+        # malformed None equity point to 0.0 and count it as a spurious floor event
+        # (inconsistent with the None-hardening elsewhere). None == 0.0 is False.
         _floored = any(
-            BacktestMetrics._safe_float(p.get("equity")) == 0.0 for p in equity_curve
+            p.get("equity") == 0.0 for p in equity_curve
         ) if equity_curve else False
         equity_floor_masked = (realized_final < (final_capital - _LIQUIDATION_EPS)) and (
             _floored or liquidated
