@@ -609,14 +609,23 @@ class CacheStorage:
         self._atomic_write(path, data)
 
     def _atomic_write(self, path: Path, data: dict[str, Any]) -> None:
-        """Pickle+gzip *data* into *path* via a tmp-file + os.replace() swap."""
+        """Pickle+gzip *data* into *path* via a tmp-file + os.replace() swap.
+
+        ``mtime=0`` pins the gzip header's MTIME field to a constant instead of
+        the current wall-clock (the ``gzip`` module's default). Without this,
+        two builds of the SAME range/day produce byte-DIFFERENT ``.pkl.gz``
+        files purely because they ran at different wall-clock times — breaking
+        determinism verification (diffing/hashing two builds of the same
+        range) even though the pickled payload is identical. This has zero
+        effect on the decompressed content (R1-004).
+        """
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp_fd, tmp_name = tempfile.mkstemp(
             dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp"
         )
         try:
             with os.fdopen(tmp_fd, "wb") as raw_f:
-                with gzip.GzipFile(fileobj=raw_f, mode="wb") as gz_f:
+                with gzip.GzipFile(fileobj=raw_f, mode="wb", mtime=0) as gz_f:
                     pickle.dump(data, gz_f, protocol=pickle.HIGHEST_PROTOCOL)
                 raw_f.flush()
                 os.fsync(raw_f.fileno())
