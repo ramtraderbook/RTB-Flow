@@ -390,7 +390,30 @@ def _build_strategy_context(
     strategy._last_day = -1
     strategy._strategies = load_strategies(strategies_dir, strategy_name=strategy_name)
 
-    return StrategyContext(registry=registry, bridge=bridge_obj, strategy=strategy)
+    ctx = StrategyContext(registry=registry, bridge=bridge_obj, strategy=strategy)
+
+    # JD-A-R5 FIX L2: _build_strategy_context never calls strategy.on_start(),
+    # so on_start's B1 defense-in-depth guard
+    # (strategy._validate_exit_condition_modules(), which fails fast for any
+    # exit_condition referencing a module not active for this backtest mode —
+    # e.g. `depth` in compat/precise mode) never fired in the cache lane. A
+    # strategy that would be rejected at t=0 by a fresh replay could instead
+    # silently book entries in the cache. Run the SAME guard here.
+    #
+    # Caught (not re-raised) so the batch lane (batch_evaluate_from_nautilus_cache)
+    # can isolate ONE invalid strategy without aborting the other N-1 sharing
+    # this snapshot fan-out (mirrors the JD-A-002 isolation contract already
+    # applied to a mid-run BacktestInvalidStrategyError from _feed_snapshot —
+    # see ctx.invalid_strategy there). The single-strategy caller
+    # (evaluate_from_nautilus_cache) checks ctx.invalid_strategy right after
+    # this call and re-raises, so it still aborts immediately like the replay.
+    try:
+        strategy._validate_exit_condition_modules()
+    except BacktestInvalidStrategyError as ex:
+        ctx.invalid_strategy = True
+        ctx.invalid_error = str(ex)
+
+    return ctx
 
 
 def _feed_snapshot(
@@ -1011,6 +1034,14 @@ def evaluate_from_nautilus_cache(
         taker_fee=fees_pct / 100.0,
         execution_mode=execution_mode,
     )
+
+    # JD-A-R5 FIX L2: _build_strategy_context CATCHES (not raises)
+    # BacktestInvalidStrategyError from the B1 exit-condition-module guard so
+    # the batch lane can isolate one invalid strategy — see its docstring
+    # note. The single-strategy path here must still abort immediately, the
+    # SAME as a fresh replay would at on_start, so re-raise it explicitly.
+    if ctx.invalid_strategy:
+        raise BacktestInvalidStrategyError(ctx.invalid_error)
 
     days_eval = 0
     for day_cache in sorted(day_caches, key=lambda day: day.key.date):
