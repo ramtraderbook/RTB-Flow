@@ -81,6 +81,30 @@ class TestLiveSupervisorDetection:
         assert h4._pid_alive(0) is False
         assert h4._pid_alive(-5) is False
 
+    @pytest.mark.skipif(os.name != "nt", reason="ACCESS_DENIED es semántica de Windows")
+    def test_access_denied_pid_is_alive_not_dead(self):
+        # PID 4 = System: OpenProcess da ACCESS_DENIED (el proceso EXISTE).
+        # Colapsar "no pude abrirlo" en "muerto" reactivaría el flake de C1.
+        assert h4._pid_alive(4) is True
+
+    def test_live_backend_pid_detects_live_even_if_supervisor_dead(self, tmp_path):
+        # Un uvicorn huérfano (supervisor muerto) sigue escribiendo backend.log:
+        # debe contar como "vivo" para no acusar falsamente al test (A2-002).
+        state = tmp_path / "state.json"
+        stale = datetime.now(timezone.utc) - timedelta(hours=1)
+        state.write_text(
+            json.dumps(
+                {
+                    "supervisor_pid": _dead_pid(),
+                    "supervisor_heartbeat_pid": _dead_pid(),
+                    "supervisor_heartbeat_at": _iso(stale),
+                    "backend_pid": os.getpid(),
+                }
+            ),
+            encoding="utf-8",
+        )
+        assert h4._live_supervisor_detected(state) is True
+
 
 class TestTripwireGate:
     def test_tripwire_disabled_with_live_supervisor(self, tmp_path, monkeypatch, recwarn):

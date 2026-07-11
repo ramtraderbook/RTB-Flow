@@ -86,12 +86,16 @@ def _pid_alive(pid: int) -> bool:
 
             PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
             STILL_ACTIVE = 259
+            ERROR_ACCESS_DENIED = 5
             kernel32 = ctypes.windll.kernel32
             handle = kernel32.OpenProcess(
                 PROCESS_QUERY_LIMITED_INFORMATION, False, pid
             )
             if not handle:
-                return False
+                # ACCESS_DENIED ⇒ el proceso EXISTE (corre elevado/otra cuenta):
+                # NO colapsar "no pude abrirlo" en "muerto" — daría un falso
+                # negativo que reactiva el tripwire y el flake que C1 elimina.
+                return kernel32.GetLastError() == ERROR_ACCESS_DENIED
             try:
                 exit_code = ctypes.c_ulong()
                 ok = kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code))
@@ -109,9 +113,12 @@ def _pid_alive(pid: int) -> bool:
 def _live_supervisor_detected(state_path: Path) -> bool:
     """True si el state REAL evidencia un supervisor vivo en este checkout.
 
-    Vivo ⇔ heartbeat fresco (< _LIVE_HEARTBEAT_FRESH_S) O el PID persistido
-    (``supervisor_pid``/``supervisor_heartbeat_pid``) sigue vivo. Cualquier
-    error de lectura/parseo ⇒ False (sin evidencia = tripwire activo).
+    Vivo ⇔ heartbeat fresco (< _LIVE_HEARTBEAT_FRESH_S) O algún PID persistido
+    (``supervisor_pid``/``supervisor_heartbeat_pid``/``backend_pid``) sigue vivo.
+    Se incluye ``backend_pid`` porque un uvicorn HUÉRFANO (supervisor muerto)
+    sigue escribiendo ``backend.log`` en producción — sin este chequeo, W2
+    (que ahora vigila backend.log) daría un falso positivo acusando al test.
+    Cualquier error de lectura/parseo ⇒ False (sin evidencia = tripwire activo).
     """
     try:
         state = json.loads(state_path.read_text(encoding="utf-8"))
@@ -132,7 +139,7 @@ def _live_supervisor_detected(state_path: Path) -> bool:
         except (ValueError, TypeError):
             pass
 
-    for key in ("supervisor_pid", "supervisor_heartbeat_pid"):
+    for key in ("supervisor_pid", "supervisor_heartbeat_pid", "backend_pid"):
         pid = state.get(key)
         if isinstance(pid, int) and _pid_alive(pid):
             return True
