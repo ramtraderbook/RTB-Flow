@@ -109,6 +109,42 @@ class TestCoverageMatrixPortedActors:
         )
 
 
+class TestCoverageMatrixDepthPartialActors:
+    """Módulo 3.2 Depth: dom_*/walls_*/stacking_*/exhaustion_* son SCREENING-only
+    (status='partial', nunca 'ready' — no VALIDATED/paper/real hasta P1.3 fills
+    book-aware). Ancla la reconciliación para que no vuelva a driftear a
+    'unsupported' (ya están portados con parity+determinism tests) ni escale
+    sola a 'ready' (serían deshonestos: solo Cribado, no paper/real).
+    """
+
+    _PARTIAL_DEPTH_FAMILIES = ("dom_*", "walls_*", "stacking_*", "exhaustion_*")
+
+    def test_depth_partial_families_have_partial_status(self):
+        for family in self._PARTIAL_DEPTH_FAMILIES:
+            entry = _find_entry(family)
+            assert entry is not None, f"{family} entry missing from COVERAGE_ENTRIES"
+            assert entry.status == "partial", (
+                f"{family} expected status='partial' (SCREENING-only), got '{entry.status}'"
+            )
+
+    def test_depth_partial_families_have_real_actor(self):
+        for family in self._PARTIAL_DEPTH_FAMILIES:
+            entry = _find_entry(family)
+            assert entry is not None
+            assert entry.actor != "unsupported", (
+                f"{family} has actor='unsupported' but is ported (SCREENING)"
+            )
+            assert entry.actor != "", f"{family} has empty actor"
+
+    def test_depth_partial_families_have_parity_test(self):
+        for family in self._PARTIAL_DEPTH_FAMILIES:
+            entry = _find_entry(family)
+            assert entry is not None
+            assert entry.parity_test != "none", (
+                f"{family} has parity_test='none' but is ported and parity-tested"
+            )
+
+
 class TestCoverageMatrixStructure:
     """Structure and integrity checks on COVERAGE_ENTRIES."""
 

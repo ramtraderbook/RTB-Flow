@@ -546,7 +546,6 @@ function LLMConfigSection() {
           >
             <option value="fast">Fast</option>
             <option value="precise">Precise</option>
-            <option value="full">Full</option>
           </select>
         </div>
       </div>
@@ -1382,7 +1381,6 @@ export default function ConfigPanel() {
                 onChange={(e) => setCombinator({ backtest_mode: e.target.value })}>
                 <option value="fast">Fast</option>
                 <option value="precise">Precise</option>
-                <option value="full">Full</option>
               </select>
             </div>
           </div>
