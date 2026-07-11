@@ -1272,9 +1272,7 @@ class YAMLSignalStrategy(Strategy):
             return False
         return self._native_float(pending.get("close_pct") or 100.0) >= 100.0
 
-    def _validate_exit_condition_modules(
-        self, skip_modules: frozenset[str] | set[str] | None = None
-    ) -> None:
+    def _validate_exit_condition_modules(self) -> None:
         """Fail-fast (B1 defense-in-depth): reject at START any exit_condition
         referencing a module not active for this backtest mode.
 
@@ -1284,14 +1282,16 @@ class YAMLSignalStrategy(Strategy):
         evaluator returns False (never raises) for a missing module, so this
         guard is backtest-only to keep that asymmetry intact.
 
-        ``skip_modules`` (JD-A-R5/JD-B-R5 L2 fix): modules to exclude from this
-        check entirely, deferring to their own dedicated guard. Used by the
-        Cribado cache lane (`_build_strategy_context`) to skip ``"depth"`` —
-        that lane's bridge is always built with depth inactive (the cache
-        carries no depth data), so depth exit_conditions would otherwise be
-        false-flagged INVALID here even though
-        `_raise_if_depth_actors_required` already correctly fails closed on
-        depth strategies before any cache load.
+        JD-B-001 fix: this runs UNSCOPED (no module skip) in both the replay's
+        on_start AND the Cribado cache lane (`_build_strategy_context`), so the
+        two lanes classify a strategy identically. Depth `module: "depth"`
+        exit_conditions are NOT special-cased: any strategy that can reach this
+        check with a depth exit_condition already has depth genuinely inactive
+        (ported-depth strategies referencing DOM/WALLS/STACKING/EXHAUSTION are
+        pre-blocked upstream by `_raise_if_depth_actors_required` before any
+        cache load; only unported-depth-indicator strategies, e.g. pulling/
+        spoofing/layering, reach here) — flagging INVALID is the same terminal
+        classification a fresh replay assigns at t=0, not a false abort.
         """
         te = self._trigger_evaluator
         if te is None or not getattr(te, "_backtest_mode", False):
@@ -1300,8 +1300,6 @@ class YAMLSignalStrategy(Strategy):
             return
         for strategy in self._strategies.values():
             for cond in strategy.exit_conditions:
-                if skip_modules and cond.module in skip_modules:
-                    continue
                 if self._bridge.get_module(cond.module) is None:
                     mode_label = (
                         getattr(te, "_backtest_mode_str", None)
