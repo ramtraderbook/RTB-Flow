@@ -748,6 +748,14 @@ class EntryTimesParityResult:
     strategy_name: str
     cache_entry_times_ms: list[float] = field(default_factory=list)
     fresh_entry_times_ms: list[float] = field(default_factory=list)
+    cache_entry_records: list[tuple[float, str, float]] = field(default_factory=list)
+    """(entry_time_ms, direction, entry_price) tuples for the cache-eval lane,
+    sorted by entry_time (JD-A-R5 FIX M2). ``.matches`` compares THESE, not
+    just the flat ``cache_entry_times_ms``/``fresh_entry_times_ms`` lists —
+    kept for backward compatibility with existing callers that only read
+    the flat timestamp lists."""
+    fresh_entry_records: list[tuple[float, str, float]] = field(default_factory=list)
+    """Same as ``cache_entry_records`` for the fresh replay lane."""
     warmup_mismatch: bool = False
     """True when the cache was built with warmup_days > 0 while the fresh
     lane cold-started with no warmup replay (Round-2 JD FIX 4). When True and
@@ -768,7 +776,39 @@ class EntryTimesParityResult:
 
     @property
     def matches(self) -> bool:
+        """JD-A-R5 FIX M2: compares full ``(entry_time, direction,
+        entry_price)`` tuples, not just entry timestamps — blind to a
+        direction (LONG<->SHORT) or entry_price swap at the SAME ts
+        otherwise. Falls back to timestamp-only comparison ONLY when neither
+        lane populated ``*_entry_records`` (legacy callers that construct
+        this result directly without records)."""
+        if self.cache_entry_records or self.fresh_entry_records:
+            return self.cache_entry_records == self.fresh_entry_records
         return self.cache_entry_times_ms == self.fresh_entry_times_ms
+
+    @property
+    def direction_mismatches(self) -> list[tuple[float, str, str]]:
+        """(entry_time, cache_direction, fresh_direction) for every entry_time
+        present in BOTH records lists whose direction differs."""
+        fresh_by_time: dict[float, str] = {t: d for t, d, _p in self.fresh_entry_records}
+        out: list[tuple[float, str, str]] = []
+        for t, d, _p in self.cache_entry_records:
+            fresh_d = fresh_by_time.get(t)
+            if fresh_d is not None and fresh_d != d:
+                out.append((t, d, fresh_d))
+        return out
+
+    @property
+    def price_mismatches(self) -> list[tuple[float, float, float]]:
+        """(entry_time, cache_entry_price, fresh_entry_price) for every
+        entry_time present in BOTH records lists whose entry_price differs."""
+        fresh_by_time: dict[float, float] = {t: p for t, _d, p in self.fresh_entry_records}
+        out: list[tuple[float, float, float]] = []
+        for t, _d, p in self.cache_entry_records:
+            fresh_p = fresh_by_time.get(t)
+            if fresh_p is not None and fresh_p != p:
+                out.append((t, p, fresh_p))
+        return out
 
     @property
     def only_in_cache(self) -> list[float]:
@@ -790,6 +830,30 @@ def _entry_times_from_strategy(strategy: Any) -> list[float]:
     if sim is None:
         return []
     return sorted(float(t.entry_time) for t in getattr(sim, "trade_history", []))
+
+
+def _entry_records_from_strategy(
+    strategy: Any,
+) -> list[tuple[float, str, float]]:
+    """JD-A-R5 FIX M2: extract ``(entry_time_ms, direction, entry_price)``
+    tuples from a YAMLSignalStrategy instance's booked trade history, sorted
+    by entry_time.
+
+    ``_entry_times_from_strategy`` (above) returns ONLY the flat timestamp
+    list — comparing just that is blind to a direction (LONG<->SHORT) or
+    entry_price swap at the SAME entry timestamp (a false-green certification
+    vector for ``compare_entry_times``' real signal-parity guard). This
+    sibling function is used by ``compare_entry_times`` to populate
+    ``EntryTimesParityResult.cache_entry_records`` /
+    ``.fresh_entry_records``, which ``.matches`` now compares.
+    """
+    sim = getattr(strategy, "_sim", None)
+    if sim is None:
+        return []
+    return sorted(
+        (float(t.entry_time), str(t.direction), float(t.entry_price))
+        for t in getattr(sim, "trade_history", [])
+    )
 
 
 def _run_fresh_replay_via_harness(
@@ -1472,6 +1536,7 @@ def compare_entry_times(
         verbose=False,
     )
     cache_entry_times = _entry_times_from_strategy(cached_strategy)
+    cache_entry_records = _entry_records_from_strategy(cached_strategy)
 
     # FIX 4 (Round-2 JD, was JD-A-004 warn-only): the fresh lane below ALWAYS
     # cold-starts at date_from with NO warmup-tick replay (true for both
@@ -1622,6 +1687,7 @@ def compare_entry_times(
             warmup_start_date=warmup_start_date,
         )
     fresh_entry_times = _entry_times_from_strategy(fresh_strategy)
+    fresh_entry_records = _entry_records_from_strategy(fresh_strategy)
 
     if warmup_start_date is not None:
         # The warmup-matched replay may have booked trades DURING the
@@ -1635,11 +1701,14 @@ def compare_entry_times(
             tzinfo=timezone.utc
         ).timestamp() * 1000
         fresh_entry_times = [t for t in fresh_entry_times if t >= _date_from_ms]
+        fresh_entry_records = [r for r in fresh_entry_records if r[0] >= _date_from_ms]
 
     return EntryTimesParityResult(
         strategy_name=strategy_name,
         cache_entry_times_ms=cache_entry_times,
         fresh_entry_times_ms=fresh_entry_times,
+        cache_entry_records=cache_entry_records,
+        fresh_entry_records=fresh_entry_records,
         warmup_mismatch=warmup_mismatch,
     )
 
