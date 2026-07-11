@@ -330,8 +330,16 @@ class LLMRunConfig:
             errors.append(f"source='{self.source}' inválido")
         if self.direction not in ("LONG", "SHORT", "BOTH"):
             errors.append(f"direction='{self.direction}' inválido")
-        if self.backtest_mode not in ("fast", "precise", "full"):
-            errors.append(f"backtest_mode='{self.backtest_mode}' inválido")
+        if self.backtest_mode not in ("fast", "precise"):
+            if self.backtest_mode == "full":
+                errors.append(
+                    "backtest_mode='full' RETIRADO (fail-loud, ver "
+                    "BacktestReplay._setup_modules_full): instancia DepthModule "
+                    "en wall-clock, no determinístico. Usa 'fast'/'precise' o "
+                    "el motor Nautilus (Cribado/Replay Nautilus)."
+                )
+            else:
+                errors.append(f"backtest_mode='{self.backtest_mode}' inválido")
         if self.sizing_mode not in ("fixed_usd", "pct_capital", "convergence"):
             errors.append(f"sizing_mode='{self.sizing_mode}' inválido")
         if self.max_iterations < 1:

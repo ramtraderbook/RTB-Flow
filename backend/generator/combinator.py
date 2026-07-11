@@ -138,8 +138,15 @@ def validate_combinator_config(
     if config.direction not in ("LONG", "SHORT", "BOTH"):
         errors.append(f"direction='{config.direction}' inválido — valores válidos: LONG, SHORT, BOTH")
 
-    if config.backtest_mode not in ("fast", "precise", "full"):
-        errors.append(f"backtest_mode='{config.backtest_mode}' inválido — valores válidos: fast, precise, full")
+    if config.backtest_mode == "full":
+        errors.append(
+            "backtest_mode='full' RETIRADO — el modo full legacy corre el Módulo 3.2 Depth "
+            "en wall-clock (no determinístico e infiel al contrato de fidelidad). Para señales "
+            "de Depth usá el motor Nautilus (Cribado/Replay Nautilus, actores DOM/WALLS/STACKING/"
+            "EXHAUSTION SCREENING-only) vía scripts/run_backtest_nautilus.py."
+        )
+    elif config.backtest_mode not in ("fast", "precise"):
+        errors.append(f"backtest_mode='{config.backtest_mode}' inválido — valores válidos: fast, precise")
 
     if not config.timeframes:
         errors.append("timeframes no puede estar vacío — selecciona al menos un timeframe (1m, 5m, 15m, 1h, 4h)")

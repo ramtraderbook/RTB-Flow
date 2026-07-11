@@ -2005,6 +2005,18 @@ async def run_backtest(
     if mode not in ("fast", "precise", "full"):
         raise HTTPException(status_code=400, detail="mode debe ser 'fast', 'precise' o 'full'")
 
+    if mode == "full":
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                "Modo 'full' del backtester legacy está RETIRADO: instancia "
+                "DepthModule (Módulo 3.2), que corre en wall-clock y produce "
+                "una salida NO determinística — viola el contrato de fidelidad "
+                "del proyecto. Usa el motor Nautilus (canónico) en su lugar: "
+                "scripts/run_backtest_nautilus.py (Cribado o Replay Nautilus)."
+            ),
+        )
+
     if sizing_mode not in ("strategy", "convergence", "fixed_usd"):
         raise HTTPException(status_code=400, detail="sizing_mode debe ser 'strategy', 'convergence' o 'fixed_usd'")
 

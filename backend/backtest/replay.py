@@ -11,7 +11,6 @@ from backend.config import TIMEFRAMES
 from backend.indicators.base import IndicatorRegistry
 from backend.indicators.general.module import GeneralModule
 from backend.indicators.orderflow.module import OrderFlowModule
-from backend.indicators.depth.module import DepthModule
 from backend.signals.engine import SignalEngine
 from backend.backtest.config import BacktestConfig
 from backend.backtest.simulator import TradeSimulator, SimulatedTrade
@@ -47,8 +46,10 @@ class BacktestReplay:
     Soporta tres modos:
     - "fast"   : klines 1m  (~0.5 MB/día) — simulación rápida, menor precisión
     - "precise": aggTrades  (~300 MB/día) — tick-by-tick, máxima precisión
-    - "full"   : aggTrades + depth snapshots 1s — máxima precisión + Módulo 3.2
-                 Requiere datos grabados con DepthHFRecorder.
+    - "full"   : RETIRADO — fail-loud (ver `_setup_modules_full`). Instanciaba
+                 DepthModule (Módulo 3.2 legacy), que corre en wall-clock y
+                 produce salida no determinística. Para Depth en backtest usar
+                 el motor Nautilus (Cribado/Replay Nautilus).
     """
 
     def __init__(self) -> None:
@@ -86,9 +87,11 @@ class BacktestReplay:
                 depth_info = depth_ranges.get("depth", {})
                 if depth_info.get("days", 0) == 0:
                     raise RuntimeError(
-                        f"Sin datos de profundidad para modo 'full'. "
-                        f"Graba datos con el DepthHFRecorder (CLI: python scripts/depth_recorder_cli.py start) "
-                        f"o usa --mode precise (sin Módulo 3.2)."
+                        f"Sin datos de profundidad para modo 'full'. NOTA: el modo "
+                        f"'full' está RETIRADO (fail-loud, ver _setup_modules_full) "
+                        f"— grabar más datos con DepthHFRecorder no lo habilita. "
+                        f"Usá --mode precise (sin Módulo 3.2) o el motor Nautilus "
+                        f"(Cribado/Replay Nautilus) para señales de Depth."
                     )
                 raise RuntimeError(
                     f"Sin datos para {config.symbol} [{config.date_from} → {config.date_to}] "
@@ -329,20 +332,33 @@ class BacktestReplay:
         return registry, general_mod, orderflow_mod
 
     async def _setup_modules_full(self):
-        """Crea registry con General + OrderFlow + DepthModule para modo full."""
-        stub = _BacktestRESTStub()
-        registry = IndicatorRegistry()
-        general_mod = GeneralModule(stub)
-        general_mod._backtest_mode = True  # suprimir spam de logs por ciclo
-        orderflow_mod = OrderFlowModule(registry=registry)
-        depth_mod = DepthModule(registry=registry, rest_client=stub)
-        registry.register_module(general_mod)
-        registry.register_module(orderflow_mod)
-        registry.register_module(depth_mod)
-        await general_mod.initialize_for_backtest()
-        await orderflow_mod.initialize_for_backtest()
-        await depth_mod.initialize_for_backtest()
-        return registry, general_mod, orderflow_mod, depth_mod
+        """Crea registry con General + OrderFlow + DepthModule para modo full.
+
+        RETIRADO — fail-loud. El modo 'full' instancia DepthModule (Módulo 3.2
+        legacy), que corre en wall-clock: backend/indicators/depth/module.py
+        usa time.monotonic()/time.time() sin guard _backtest_mode en ~13
+        detectores. Eso produce una salida NO determinística e INFIEL al
+        contrato de fidelidad del proyecto (mismo código+datos+config debe dar
+        métricas bit-exact — ver CLAUDE.md § "Fidelity Backtester ↔
+        Live/Paper/Real"). El Módulo 3.2 legacy sigue vivo solo para live/AI
+        Analysis Engine, nunca para backtest.
+
+        Para señales de Depth en backtest/live usar el motor Nautilus
+        (canónico): Cribado (cache) o Replay Nautilus, con los actores
+        DOM/WALLS/STACKING/EXHAUSTION (SCREENING-only) vía
+        scripts/run_backtest_nautilus.py. Ver docs/BACKTEST_INDICATOR_TIERS.md
+        y docs/NAUTILUS_STATUS.md.
+        """
+        raise RuntimeError(
+            "Modo 'full' del backtester legacy RETIRADO: instancia DepthModule "
+            "(Módulo 3.2), que corre en wall-clock (time.monotonic()/time.time() "
+            "sin guard _backtest_mode) y produce una salida NO determinística e "
+            "INFIEL — viola el contrato de fidelidad del proyecto (ver CLAUDE.md "
+            "§ 'Fidelity Backtester ↔ Live/Paper/Real'). Para señales de Depth en "
+            "backtest usá el motor Nautilus (Cribado o Replay Nautilus, actores "
+            "DOM/WALLS/STACKING/EXHAUSTION SCREENING-only) vía "
+            "scripts/run_backtest_nautilus.py. Ver docs/BACKTEST_INDICATOR_TIERS.md."
+        )
 
     # ── Exit check helper (usado por los 3 modos de replay) ─────────
 
