@@ -71,12 +71,13 @@ class ExecutionGate:
         Check order per ADR-1:
           1. not enabled           → block "disabled"
           2. _tripped              → block "kill_switch_triggered"
-          3. kill-switch check     → latch + block "kill_switch_triggered"
-          4. symbol not in whitelist → block "symbol_not_allowed"
-          5. leverage > max        → block "leverage_exceeded"
-          6. notional > max        → block "over_position_cap"
-          7. dry_run               → log intent + return False
-          8. else                  → True (allow)
+          3. non-finite money input → block "non_finite_input" (fail-closed)
+          4. kill-switch check     → latch + block "kill_switch_triggered"
+          5. symbol not in whitelist → block "symbol_not_allowed"
+          6. leverage > max        → block "leverage_exceeded"
+          7. notional > max        → block "over_position_cap"
+          8. dry_run               → log intent + return False
+          9. else                  → True (allow)
         """
         # 1. Not enabled
         if not self.enabled:
@@ -94,7 +95,28 @@ class ExecutionGate:
             )
             return False
 
-        # 3. Kill-switch: daily loss check
+        # 3. Finiteness guard — NaN/inf money inputs must never silently
+        # bypass the kill-switch (`nan >= x` and `nan > x` are both False in
+        # IEEE 754) or the position cap. Fail closed: any non-finite input
+        # blocks the entry outright. Never log the actual values (they are
+        # not secrets, but a NaN/inf value tells us nothing useful and this
+        # mirrors validate_mainnet_evidence's math.isfinite guard).
+        if not (
+            math.isfinite(notional_usdt)
+            and math.isfinite(leverage)
+            and math.isfinite(current_equity)
+            and math.isfinite(self.session_start_equity)
+            and math.isfinite(self.max_daily_loss_usdt)
+            and math.isfinite(self.max_position_usdt)
+            and math.isfinite(self.max_leverage)
+        ):
+            _log.warning(
+                "[gate] Entry blocked — reason=non_finite_input symbol=%s",
+                symbol,
+            )
+            return False
+
+        # 4. Kill-switch: daily loss check
         session_loss = self.session_start_equity - current_equity
         if session_loss >= self.max_daily_loss_usdt:
             self.enabled = False
@@ -106,7 +128,7 @@ class ExecutionGate:
             )
             return False
 
-        # 4. Symbol whitelist
+        # 5. Symbol whitelist
         if symbol not in self.allowed_symbols:
             _log.warning(
                 "[gate] Entry blocked — reason=symbol_not_allowed symbol=%s "
@@ -115,7 +137,7 @@ class ExecutionGate:
             )
             return False
 
-        # 5. Leverage guard
+        # 6. Leverage guard
         if leverage > self.max_leverage:
             _log.warning(
                 "[gate] Entry blocked — reason=leverage_exceeded "
@@ -124,7 +146,7 @@ class ExecutionGate:
             )
             return False
 
-        # 6. Position cap
+        # 7. Position cap
         if notional_usdt > self.max_position_usdt:
             _log.warning(
                 "[gate] Entry blocked — reason=over_position_cap "
@@ -133,7 +155,7 @@ class ExecutionGate:
             )
             return False
 
-        # 7. Dry run — log intent, still block actual submission
+        # 8. Dry run — log intent, still block actual submission
         if self.dry_run:
             _log.warning(
                 "[gate] Entry DRY-RUN — reason=dry_run symbol=%s notional=%.2f "
@@ -142,7 +164,7 @@ class ExecutionGate:
             )
             return False
 
-        # 8. All checks passed — allow
+        # 9. All checks passed — allow
         return True
 
     def allow_exit(self, *, symbol: str) -> bool:
@@ -290,8 +312,21 @@ def validate_mainnet_evidence(
         ``max_age_days`` relative to ``now`` — a stale evidence file (e.g.
         from a testnet run months ago) can never satisfy the gate forever.
         A missing/malformed/future ``ended_at`` NEVER counts (fail-closed).
-      - the count of qualifying sessions with ``net_pnl_usdt > 0`` is
-        ``>= max(min_sessions, 1)`` (an empty list can never pass).
+      - each counted session has a non-empty string ``session_id`` — a
+        session with a missing/empty/non-str ``session_id`` NEVER counts
+        (fail-closed: an evidence entry with no identity cannot be a
+        distinct real session). Sessions are DEDUPED by ``session_id`` — a
+        ``session_id`` seen more than once is only counted the first time,
+        so N duplicate copies of ONE session can never satisfy
+        ``min_sessions``.
+      - ``net_pnl_usdt`` is only counted when it is strictly numeric:
+        ``isinstance(x, (int, float)) and not isinstance(x, bool) and
+        math.isfinite(x) and x > 0``. A JSON boolean (``true``/``false``)
+        or a non-finite value (``Infinity``/``NaN``) is rejected even
+        though ``bool`` is a Python ``int`` subclass and ``float("inf") > 0``
+        is technically true.
+      - the count of qualifying DISTINCT sessions is ``>= max(min_sessions, 1)``
+        (an empty list can never pass).
 
     Never raises — every error path returns False.
 
@@ -375,6 +410,7 @@ def validate_mainnet_evidence(
 
     max_age = timedelta(days=max_age_days)
     net_positive = 0
+    seen_session_ids: set = set()
     for s in sessions:
         if not isinstance(s, dict):
             # Non-dict entries are skipped, never counted, never raise.
@@ -393,11 +429,29 @@ def validate_mainnet_evidence(
         if now - ended_at > max_age:
             # Stale session — outside the recency window, never count.
             continue
-        try:
-            if float(s.get("net_pnl_usdt", 0)) > 0:
-                net_positive += 1
-        except (TypeError, ValueError):
+
+        # Identity check — a session with no usable session_id cannot be
+        # distinguished from any other and must never count (fail-closed).
+        session_id = s.get("session_id")
+        if not isinstance(session_id, str) or not session_id.strip():
             continue
+        if session_id in seen_session_ids:
+            # Duplicate entry for a session already counted — dedupe so
+            # N copies of ONE session can never satisfy min_sessions.
+            continue
+
+        net_pnl = s.get("net_pnl_usdt", 0)
+        # Strict numeric check: bool is an int subclass in Python (True==1)
+        # so it must be excluded explicitly; NaN/Infinity must be rejected
+        # too (float("inf") > 0 is technically True but not a real PnL).
+        if (
+            isinstance(net_pnl, (int, float))
+            and not isinstance(net_pnl, bool)
+            and math.isfinite(net_pnl)
+            and net_pnl > 0
+        ):
+            seen_session_ids.add(session_id)
+            net_positive += 1
 
     required = max(min_sessions, 1)
     if net_positive < required:

@@ -102,6 +102,30 @@ class TestExecutionGateEnabledLive:
         assert result is True
 
 
+class TestExecutionGateFinitenessGuard:
+    """R2-F3 (round-2 forensic fix): the finiteness guard's AND-chain must
+    cover ALL money/leverage inputs, including `max_leverage` — a non-finite
+    `max_leverage` must also fail closed per the guard's stated contract."""
+
+    def test_non_finite_max_leverage_blocks_entry(self) -> None:
+        from backend_nautilus.live.execution_gate import ExecutionGate
+        gate = ExecutionGate(
+            enabled=True,
+            dry_run=False,
+            max_position_usdt=500.0,
+            max_daily_loss_usdt=50.0,
+            max_leverage=float("nan"),
+            session_start_equity=500.0,
+        )
+        result = gate.allow_entry(
+            symbol="BTCUSDT-PERP.BINANCE",
+            notional_usdt=100.0,
+            leverage=5,
+            current_equity=500.0,
+        )
+        assert result is False
+
+
 class TestExecutionGatePositionCap:
 
     def test_position_cap_blocks_over_notional(self) -> None:

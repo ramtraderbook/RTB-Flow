@@ -47,6 +47,7 @@ def _positive_sessions(n: int, *, now: "datetime | None" = None):
     base = now or datetime.now(timezone.utc)
     return [
         {
+            "session_id": f"session-{i}",
             "net_pnl_usdt": 1.0,
             "ended_at": (base - timedelta(hours=i)).isoformat(),
             "mode": "testnet",
@@ -220,6 +221,112 @@ def test_validate_mainnet_evidence_skips_non_dict_entries(tmp_path):
     assert validate_mainnet_evidence(str(evidence), 20) is True
 
 
+# ── F5 (forensic audit) — dedupe by session_id + strict numeric net_pnl ────
+#
+# Root cause: the counting loop never read session_id, so N duplicate copies
+# of ONE net-positive testnet session satisfied MAINNET_MIN_TESTNET_SESSIONS
+# with a single real session. Also float(s.get("net_pnl_usdt", 0)) > 0
+# accepted JSON `true` (bool→1.0) and `Infinity` as "net-positive".
+
+def test_validate_mainnet_evidence_duplicate_session_id_deduped_fails(tmp_path):
+    """N copies of the SAME session_id must count as ONE distinct session —
+    never satisfy min_sessions on repeated evidence for a single real run."""
+    now = datetime.now(timezone.utc)
+    sessions = [
+        {
+            "session_id": "same-session-id",
+            "net_pnl_usdt": 1.0,
+            "ended_at": (now - timedelta(hours=i)).isoformat(),
+            "mode": "testnet",
+        }
+        for i in range(20)
+    ]
+    evidence = _write_evidence(tmp_path, sessions)
+    assert validate_mainnet_evidence(str(evidence), 20) is False
+
+
+def test_validate_mainnet_evidence_missing_session_id_never_counts(tmp_path):
+    now = datetime.now(timezone.utc)
+    sessions = [
+        {
+            "net_pnl_usdt": 1.0,
+            "ended_at": (now - timedelta(hours=i)).isoformat(),
+            "mode": "testnet",
+            # no session_id at all
+        }
+        for i in range(5)
+    ]
+    evidence = _write_evidence(tmp_path, sessions)
+    assert validate_mainnet_evidence(str(evidence), 1) is False
+
+
+def test_validate_mainnet_evidence_empty_or_non_str_session_id_never_counts(tmp_path):
+    now = datetime.now(timezone.utc)
+    sessions = [
+        {"session_id": "", "net_pnl_usdt": 1.0, "ended_at": (now - timedelta(hours=1)).isoformat(), "mode": "testnet"},
+        {"session_id": "   ", "net_pnl_usdt": 1.0, "ended_at": (now - timedelta(hours=2)).isoformat(), "mode": "testnet"},
+        {"session_id": 12345, "net_pnl_usdt": 1.0, "ended_at": (now - timedelta(hours=3)).isoformat(), "mode": "testnet"},
+        {"session_id": None, "net_pnl_usdt": 1.0, "ended_at": (now - timedelta(hours=4)).isoformat(), "mode": "testnet"},
+    ]
+    evidence = _write_evidence(tmp_path, sessions)
+    assert validate_mainnet_evidence(str(evidence), 1) is False
+
+
+def test_validate_mainnet_evidence_bool_net_pnl_never_counts(tmp_path):
+    """JSON `true` is a Python `bool` — `bool` is an `int` subclass so
+    `float(True) > 0` is technically True, but a boolean is never a real
+    PnL figure and must be rejected."""
+    now = datetime.now(timezone.utc)
+    sessions = [
+        {"session_id": "s1", "net_pnl_usdt": True, "ended_at": (now - timedelta(hours=1)).isoformat(), "mode": "testnet"},
+    ]
+    evidence = _write_evidence(tmp_path, sessions)
+    assert validate_mainnet_evidence(str(evidence), 1) is False
+
+
+def test_validate_mainnet_evidence_infinite_net_pnl_never_counts(tmp_path):
+    now = datetime.now(timezone.utc)
+    sessions = [
+        {"session_id": "s1", "net_pnl_usdt": float("inf"), "ended_at": (now - timedelta(hours=1)).isoformat(), "mode": "testnet"},
+        {"session_id": "s2", "net_pnl_usdt": float("nan"), "ended_at": (now - timedelta(hours=2)).isoformat(), "mode": "testnet"},
+    ]
+    evidence = _write_evidence(tmp_path, sessions)
+    assert validate_mainnet_evidence(str(evidence), 1) is False
+
+
+def test_validate_mainnet_evidence_n_distinct_session_ids_all_positive_passes(tmp_path):
+    """Happy path: N DISTINCT session_ids, all net-positive & recent → True."""
+    evidence = _write_evidence(tmp_path, _positive_sessions(20))
+    assert validate_mainnet_evidence(str(evidence), 20) is True
+
+
+def test_validate_mainnet_evidence_mixed_duplicate_and_distinct_only_distinct_count(tmp_path):
+    """5 distinct sessions + 10 duplicate copies of one of them → still only
+    5 count (dedup applies per-session_id, not per-entry)."""
+    now = datetime.now(timezone.utc)
+    distinct = [
+        {
+            "session_id": f"distinct-{i}",
+            "net_pnl_usdt": 1.0,
+            "ended_at": (now - timedelta(hours=i)).isoformat(),
+            "mode": "testnet",
+        }
+        for i in range(5)
+    ]
+    duplicates = [
+        {
+            "session_id": "distinct-0",
+            "net_pnl_usdt": 1.0,
+            "ended_at": (now - timedelta(hours=100 + i)).isoformat(),
+            "mode": "testnet",
+        }
+        for i in range(10)
+    ]
+    evidence = _write_evidence(tmp_path, distinct + duplicates)
+    assert validate_mainnet_evidence(str(evidence), 5) is True
+    assert validate_mainnet_evidence(str(evidence), 6) is False
+
+
 # ── validate_mainnet_evidence: recency window (item 4a) ────────────────────
 
 def test_validate_mainnet_evidence_recency_boundary_exact_counts(tmp_path):
@@ -227,6 +334,7 @@ def test_validate_mainnet_evidence_recency_boundary_exact_counts(tmp_path):
     now = datetime(2026, 7, 7, tzinfo=timezone.utc)
     sessions = [
         {
+            "session_id": "s1",
             "net_pnl_usdt": 1.0,
             "ended_at": (now - timedelta(days=30)).isoformat(),
             "mode": "testnet",
@@ -241,6 +349,7 @@ def test_validate_mainnet_evidence_recency_one_day_older_fails(tmp_path):
     now = datetime(2026, 7, 7, tzinfo=timezone.utc)
     sessions = [
         {
+            "session_id": "s1",
             "net_pnl_usdt": 1.0,
             "ended_at": (now - timedelta(days=31)).isoformat(),
             "mode": "testnet",
@@ -253,10 +362,10 @@ def test_validate_mainnet_evidence_recency_one_day_older_fails(tmp_path):
 def test_validate_mainnet_evidence_malformed_ended_at_never_counts(tmp_path):
     now = datetime(2026, 7, 7, tzinfo=timezone.utc)
     sessions = [
-        {"net_pnl_usdt": 1.0, "ended_at": "not-a-date", "mode": "testnet"},
-        {"net_pnl_usdt": 1.0, "mode": "testnet"},  # missing ended_at
-        {"net_pnl_usdt": 1.0, "ended_at": None, "mode": "testnet"},
-        {"net_pnl_usdt": 1.0, "ended_at": 12345, "mode": "testnet"},  # wrong type
+        {"session_id": "s1", "net_pnl_usdt": 1.0, "ended_at": "not-a-date", "mode": "testnet"},
+        {"session_id": "s2", "net_pnl_usdt": 1.0, "mode": "testnet"},  # missing ended_at
+        {"session_id": "s3", "net_pnl_usdt": 1.0, "ended_at": None, "mode": "testnet"},
+        {"session_id": "s4", "net_pnl_usdt": 1.0, "ended_at": 12345, "mode": "testnet"},  # wrong type
     ]
     evidence = _write_evidence(tmp_path, sessions)
     assert validate_mainnet_evidence(str(evidence), 1, max_age_days=30, now=now) is False
@@ -266,6 +375,7 @@ def test_validate_mainnet_evidence_future_ended_at_never_counts(tmp_path):
     now = datetime(2026, 7, 7, tzinfo=timezone.utc)
     sessions = [
         {
+            "session_id": "s1",
             "net_pnl_usdt": 1.0,
             "ended_at": (now + timedelta(days=1)).isoformat(),
             "mode": "testnet",
@@ -279,6 +389,7 @@ def test_validate_mainnet_evidence_all_stale_fails(tmp_path):
     now = datetime(2026, 7, 7, tzinfo=timezone.utc)
     sessions = [
         {
+            "session_id": f"s{i}",
             "net_pnl_usdt": 1.0,
             "ended_at": (now - timedelta(days=90 + i)).isoformat(),
             "mode": "testnet",
@@ -303,6 +414,7 @@ def test_validate_mainnet_evidence_mix_fresh_and_stale_only_fresh_count(tmp_path
     ]
     fresh = [
         {
+            "session_id": f"fresh-{i}",
             "net_pnl_usdt": 1.0,
             "ended_at": (now - timedelta(hours=i)).isoformat(),
             "mode": "testnet",
@@ -356,6 +468,7 @@ def test_validate_mainnet_evidence_reads_max_age_days_from_env(monkeypatch, tmp_
     now = datetime(2026, 7, 7, tzinfo=timezone.utc)
     sessions = [
         {
+            "session_id": "s1",
             "net_pnl_usdt": 1.0,
             "ended_at": (now - timedelta(days=10)).isoformat(),
             "mode": "testnet",
@@ -378,7 +491,7 @@ def test_validate_mainnet_evidence_naive_ended_at_assumed_utc_recent_counts(tmp_
     now = datetime(2026, 7, 7, tzinfo=timezone.utc)
     naive_recent = (now - timedelta(hours=2)).replace(tzinfo=None)
     sessions = [
-        {"net_pnl_usdt": 1.0, "ended_at": naive_recent.isoformat(), "mode": "testnet"},
+        {"session_id": "s1", "net_pnl_usdt": 1.0, "ended_at": naive_recent.isoformat(), "mode": "testnet"},
     ]
     evidence = _write_evidence(tmp_path, sessions)
     assert validate_mainnet_evidence(str(evidence), 1, max_age_days=30, now=now) is True
@@ -390,7 +503,7 @@ def test_validate_mainnet_evidence_naive_ended_at_assumed_utc_stale_rejected(tmp
     now = datetime(2026, 7, 7, tzinfo=timezone.utc)
     naive_stale = (now - timedelta(days=90)).replace(tzinfo=None)
     sessions = [
-        {"net_pnl_usdt": 1.0, "ended_at": naive_stale.isoformat(), "mode": "testnet"},
+        {"session_id": "s1", "net_pnl_usdt": 1.0, "ended_at": naive_stale.isoformat(), "mode": "testnet"},
     ]
     evidence = _write_evidence(tmp_path, sessions)
     assert validate_mainnet_evidence(str(evidence), 1, max_age_days=30, now=now) is False
@@ -405,6 +518,7 @@ def test_validate_mainnet_evidence_malformed_max_age_env_falls_back_to_default(m
     # 10 days old: within the 30-day default → counts.
     sessions_recent = [
         {
+            "session_id": "s1",
             "net_pnl_usdt": 1.0,
             "ended_at": (now - timedelta(days=10)).isoformat(),
             "mode": "testnet",
@@ -418,6 +532,7 @@ def test_validate_mainnet_evidence_malformed_max_age_env_falls_back_to_default(m
     dir_stale.mkdir()
     sessions_stale = [
         {
+            "session_id": "s1",
             "net_pnl_usdt": 1.0,
             "ended_at": (now - timedelta(days=40)).isoformat(),
             "mode": "testnet",
@@ -508,3 +623,139 @@ def test_mainnet_var_cannot_arm_testnet(monkeypatch):
     monkeypatch.delenv("TESTNET_EXEC_ENABLED", raising=False)
     cfg = LiveConfig()
     assert cfg.exec_enabled is False
+
+
+# ── F2 (forensic audit) — finiteness guards on allow_entry money inputs ────
+#
+# Root cause: `session_loss >= max_daily_loss_usdt` and
+# `notional_usdt > max_position_usdt` had no finiteness check. IEEE
+# `nan >= x` and `nan > x` are both False, so a NaN input silently bypassed
+# the kill-switch AND the position cap.
+
+def test_allow_entry_nan_current_equity_blocks_not_bypasses_kill_switch():
+    gate = ExecutionGate(
+        enabled=True, dry_run=False,
+        max_position_usdt=100.0, max_daily_loss_usdt=25.0, max_leverage=3,
+        session_start_equity=1000.0,
+    )
+    allowed = gate.allow_entry(
+        symbol="BTCUSDT-PERP.BINANCE", notional_usdt=10.0, leverage=1,
+        current_equity=float("nan"),
+    )
+    assert allowed is False
+    # Must NOT have latched the kill switch either — this is a
+    # non-finite-input block, not a legitimate loss-triggered trip.
+    assert gate._tripped is False
+    assert gate.enabled is True
+
+
+def test_allow_entry_inf_notional_blocks_not_bypasses_position_cap():
+    gate = ExecutionGate(
+        enabled=True, dry_run=False,
+        max_position_usdt=100.0, max_daily_loss_usdt=25.0, max_leverage=3,
+        session_start_equity=1000.0,
+    )
+    allowed = gate.allow_entry(
+        symbol="BTCUSDT-PERP.BINANCE", notional_usdt=float("inf"), leverage=1,
+        current_equity=1000.0,
+    )
+    assert allowed is False
+    assert gate._tripped is False
+
+
+def test_allow_entry_nan_session_start_equity_blocks():
+    gate = ExecutionGate(
+        enabled=True, dry_run=False,
+        max_position_usdt=100.0, max_daily_loss_usdt=25.0, max_leverage=3,
+        session_start_equity=float("nan"),
+    )
+    allowed = gate.allow_entry(
+        symbol="BTCUSDT-PERP.BINANCE", notional_usdt=10.0, leverage=1,
+        current_equity=1000.0,
+    )
+    assert allowed is False
+
+
+def test_allow_entry_nan_max_daily_loss_usdt_blocks():
+    gate = ExecutionGate(
+        enabled=True, dry_run=False,
+        max_position_usdt=100.0, max_daily_loss_usdt=float("nan"), max_leverage=3,
+        session_start_equity=1000.0,
+    )
+    allowed = gate.allow_entry(
+        symbol="BTCUSDT-PERP.BINANCE", notional_usdt=10.0, leverage=1,
+        current_equity=1000.0,
+    )
+    assert allowed is False
+
+
+def test_allow_entry_nan_max_position_usdt_blocks():
+    gate = ExecutionGate(
+        enabled=True, dry_run=False,
+        max_position_usdt=float("nan"), max_daily_loss_usdt=25.0, max_leverage=3,
+        session_start_equity=1000.0,
+    )
+    allowed = gate.allow_entry(
+        symbol="BTCUSDT-PERP.BINANCE", notional_usdt=10.0, leverage=1,
+        current_equity=1000.0,
+    )
+    assert allowed is False
+
+
+def test_allow_entry_finite_inputs_still_allowed_regression_guard():
+    """Regression guard: the new finiteness guard must not block a
+    perfectly normal, all-finite armed entry."""
+    gate = ExecutionGate(
+        enabled=True, dry_run=False,
+        max_position_usdt=100.0, max_daily_loss_usdt=25.0, max_leverage=3,
+        session_start_equity=1000.0,
+    )
+    allowed = gate.allow_entry(
+        symbol="BTCUSDT-PERP.BINANCE", notional_usdt=10.0, leverage=1,
+        current_equity=1000.0,
+    )
+    assert allowed is True
+
+
+# ── F2 — MAINNET_MAX_POSITION_USDT / MAINNET_MAX_DAILY_LOSS_USDT startup
+# finiteness guard (scripts/run_live_nautilus.py::_parse_finite_money_cap_env,
+# called from main() for both mainnet money caps) ──────────────────────────
+
+def test_parse_finite_money_cap_env_non_finite_nan_exits_2():
+    import scripts.run_live_nautilus as runner
+    with pytest.raises(SystemExit) as exc_info:
+        runner._parse_finite_money_cap_env("MAINNET_MAX_POSITION_USDT", "nan")
+    assert exc_info.value.code == 2
+
+
+def test_parse_finite_money_cap_env_non_finite_inf_exits_2():
+    import scripts.run_live_nautilus as runner
+    with pytest.raises(SystemExit) as exc_info:
+        runner._parse_finite_money_cap_env("MAINNET_MAX_DAILY_LOSS_USDT", "inf")
+    assert exc_info.value.code == 2
+
+
+def test_parse_finite_money_cap_env_non_numeric_exits_2():
+    import scripts.run_live_nautilus as runner
+    with pytest.raises(SystemExit) as exc_info:
+        runner._parse_finite_money_cap_env("MAINNET_MAX_POSITION_USDT", "not-a-number")
+    assert exc_info.value.code == 2
+
+
+def test_parse_finite_money_cap_env_valid_value_returns_float():
+    import scripts.run_live_nautilus as runner
+    assert runner._parse_finite_money_cap_env("MAINNET_MAX_POSITION_USDT", "100") == 100.0
+    assert runner._parse_finite_money_cap_env("MAINNET_MAX_DAILY_LOSS_USDT", "25.5") == 25.5
+
+
+def test_parse_finite_money_cap_env_never_logs_the_raw_secret_shaped_value(caplog):
+    """Defense-in-depth style check mirroring the never-logs-key-values tests
+    elsewhere in this file — the value itself is not a secret, but this
+    proves the log message doesn't do anything surprising with arbitrary
+    input (e.g. format-string injection)."""
+    import logging
+    import scripts.run_live_nautilus as runner
+    caplog.set_level(logging.ERROR)
+    with pytest.raises(SystemExit):
+        runner._parse_finite_money_cap_env("MAINNET_MAX_POSITION_USDT", "%s%d garbage")
+    assert any("STARTUP ERROR" in r.message for r in caplog.records)

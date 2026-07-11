@@ -85,3 +85,91 @@ def test_mainnet_with_session_id_parses_normally(monkeypatch):
     )
     assert args.mainnet_exec is True
     assert args.session_id == "mainnet-run-1"
+
+
+# ── F7/R-005 (forensic audit) — plain --testnet + --real/--mainnet-exec ────
+#
+# Root cause: only --testnet-exec + --real was rejected at the argparse
+# layer; plain --testnet (market-data testnet, no exec flag) together with
+# --real/--mainnet-exec relied on downstream gate-1 string matching inside
+# assert_mainnet_safe instead of an explicit, early CLI-level refusal.
+
+def test_testnet_and_real_together_rejected(monkeypatch):
+    with pytest.raises(SystemExit):
+        _parse(["--strategy", "momentum_long", "--testnet", "--real"], monkeypatch)
+
+
+def test_testnet_and_mainnet_exec_alias_together_rejected(monkeypatch):
+    with pytest.raises(SystemExit):
+        _parse(["--strategy", "momentum_long", "--testnet", "--mainnet-exec"], monkeypatch)
+
+
+def test_testnet_alone_still_parses_normally(monkeypatch):
+    """Regression guard: plain --testnet without --real must still parse."""
+    args = _parse(["--strategy", "momentum_long", "--testnet"], monkeypatch)
+    assert args.testnet is True
+    assert args.mainnet_exec is False
+
+
+def test_real_alone_still_parses_normally(monkeypatch):
+    """Regression guard: --real without --testnet must still parse."""
+    args = _parse(["--strategy", "momentum_long", "--real"], monkeypatch)
+    assert args.mainnet_exec is True
+    assert args.testnet is False
+
+
+# ── F7/JD-011 (forensic audit) — mis-provisioning key-collision guard now
+# also probes BINANCE_TESTNET_API_KEY/SECRET (market-data testnet namespace),
+# not just BINANCE_FUTURES_TESTNET_API_KEY/SECRET (testnet-exec namespace) ──
+
+def test_key_collision_guard_catches_futures_testnet_namespace(monkeypatch):
+    monkeypatch.setenv("BINANCE_FUTURES_TESTNET_API_KEY", "shared-key-value")
+    monkeypatch.delenv("BINANCE_TESTNET_API_KEY", raising=False)
+    with pytest.raises(SystemExit) as exc_info:
+        runner._check_mainnet_testnet_key_collision("shared-key-value", "mainnet-secret")
+    assert exc_info.value.code == 2
+
+
+def test_key_collision_guard_catches_plain_testnet_namespace(monkeypatch):
+    """The gap this fix closes: BINANCE_TESTNET_API_KEY (market-data-only
+    testnet namespace used by plain --testnet) previously was NOT probed."""
+    monkeypatch.delenv("BINANCE_FUTURES_TESTNET_API_KEY", raising=False)
+    monkeypatch.setenv("BINANCE_TESTNET_API_KEY", "shared-key-value")
+    with pytest.raises(SystemExit) as exc_info:
+        runner._check_mainnet_testnet_key_collision("shared-key-value", "mainnet-secret")
+    assert exc_info.value.code == 2
+
+
+def test_secret_collision_guard_catches_plain_testnet_namespace(monkeypatch):
+    monkeypatch.delenv("BINANCE_FUTURES_TESTNET_API_SECRET", raising=False)
+    monkeypatch.setenv("BINANCE_TESTNET_API_SECRET", "shared-secret-value")
+    with pytest.raises(SystemExit) as exc_info:
+        runner._check_mainnet_testnet_key_collision("mainnet-key", "shared-secret-value")
+    assert exc_info.value.code == 2
+
+
+def test_key_collision_guard_no_collision_returns_none(monkeypatch):
+    monkeypatch.setenv("BINANCE_FUTURES_TESTNET_API_KEY", "testnet-key")
+    monkeypatch.setenv("BINANCE_TESTNET_API_KEY", "other-testnet-key")
+    monkeypatch.setenv("BINANCE_FUTURES_TESTNET_API_SECRET", "testnet-secret")
+    monkeypatch.setenv("BINANCE_TESTNET_API_SECRET", "other-testnet-secret")
+    # Must NOT raise — mainnet credentials are distinct from both testnet namespaces.
+    assert runner._check_mainnet_testnet_key_collision("mainnet-key", "mainnet-secret") is None
+
+
+def test_key_collision_guard_testnet_vars_unset_returns_none(monkeypatch):
+    monkeypatch.delenv("BINANCE_FUTURES_TESTNET_API_KEY", raising=False)
+    monkeypatch.delenv("BINANCE_TESTNET_API_KEY", raising=False)
+    monkeypatch.delenv("BINANCE_FUTURES_TESTNET_API_SECRET", raising=False)
+    monkeypatch.delenv("BINANCE_TESTNET_API_SECRET", raising=False)
+    assert runner._check_mainnet_testnet_key_collision("mainnet-key", "mainnet-secret") is None
+
+
+def test_key_collision_guard_never_logs_key_values(monkeypatch, caplog):
+    import logging
+    monkeypatch.setenv("BINANCE_TESTNET_API_KEY", "SUPER_SECRET_SHARED_KEY")
+    caplog.set_level(logging.DEBUG)
+    with pytest.raises(SystemExit):
+        runner._check_mainnet_testnet_key_collision("SUPER_SECRET_SHARED_KEY", "mainnet-secret")
+    all_output = "\n".join(r.message for r in caplog.records)
+    assert "SUPER_SECRET_SHARED_KEY" not in all_output

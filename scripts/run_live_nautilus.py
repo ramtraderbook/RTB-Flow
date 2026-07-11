@@ -231,6 +231,11 @@ NOTE: Must be run with .venv-nautilus Python:
     # and mainnet-exec are requested together. These are mutually exclusive lanes.
     if getattr(args, "testnet_exec", False) and getattr(args, "mainnet_exec", False):
         parser.error("--testnet-exec and --real/--mainnet-exec are mutually exclusive.")
+    # (F7/R-005) Same for plain --testnet (market-data testnet, no exec flag) together
+    # with --real/--mainnet-exec: makes the refusal explicit at the CLI layer instead
+    # of relying on downstream gate-1 string matching (assert_mainnet_safe env checks).
+    if getattr(args, "testnet", False) and getattr(args, "mainnet_exec", False):
+        parser.error("--testnet and --real/--mainnet-exec are mutually exclusive.")
     return args
 
 
@@ -319,6 +324,98 @@ def _finite_float_or_default(value: Any, default: float) -> float:
     if not math.isfinite(result):
         return float(default)
     return result
+
+
+def _parse_finite_money_cap_env(env_name: str, raw: str) -> float:
+    """Parse a MAINNET_* money-cap env var, hard-exiting(2) on anything
+    non-numeric or non-finite (F2, forensic audit fix).
+
+    Unlike `_finite_float_or_default` (used for PERSISTED capital, where a
+    malformed value degrades to a safe default so a crash-recovery read
+    never crashes), a money CAP fed into `ExecutionGate` is a startup
+    CONFIGURATION value: a malformed/non-finite `MAINNET_MAX_POSITION_USDT`
+    or `MAINNET_MAX_DAILY_LOSS_USDT` means the operator's env is
+    mis-provisioned, and this must never silently fall back to a default or
+    (worse) arm the mainnet lane with a NaN/Infinity cap that
+    `ExecutionGate.allow_entry`'s finiteness guard would then have to catch
+    downstream on every single entry. Fail loud, at startup, instead.
+
+    Returns the parsed finite float on success. Logs a `STARTUP ERROR` and
+    calls `sys.exit(2)` (never returns) on a non-numeric or non-finite value.
+    """
+    log = logging.getLogger(__name__)
+    try:
+        parsed = float(raw)
+    except (TypeError, ValueError):
+        log.error(
+            "STARTUP ERROR: %s=%r is not a valid number — refusing to start.",
+            env_name, raw,
+        )
+        sys.exit(2)
+        raise AssertionError("unreachable")  # pragma: no cover — guards mocked sys.exit in tests
+    if not math.isfinite(parsed):
+        log.error(
+            "STARTUP ERROR: %s=%s is not finite — a non-finite money cap is a "
+            "mis-configuration that must never arm the mainnet lane. Refusing "
+            "to start.",
+            env_name, parsed,
+        )
+        sys.exit(2)
+        raise AssertionError("unreachable")  # pragma: no cover — guards mocked sys.exit in tests
+    return parsed
+
+
+def _check_mainnet_testnet_key_collision(
+    mainnet_key: Optional[str], mainnet_secret: Optional[str]
+) -> None:
+    """Mis-provisioning guard (F7/JD-011, forensic audit fix): detect a
+    mainnet key/secret that collides with a CONFIGURED testnet key/secret —
+    this would indicate the operator accidentally reused testnet credentials
+    for mainnet (or vice versa). NEVER logs key/secret values — only whether
+    a collision exists.
+
+    Probes BOTH testnet credential namespaces present in this codebase:
+    `BINANCE_FUTURES_TESTNET_API_KEY`/`_SECRET` (testnet-exec order
+    submission) AND `BINANCE_TESTNET_API_KEY`/`_SECRET` (the market-data-only
+    testnet namespace used by plain `--testnet`) — either one colliding with
+    a mainnet credential is the same mis-provisioning risk. The original
+    guard only probed the former namespace.
+
+    Reads the testnet probe values directly from `os.environ` (mirrors
+    `assert_mainnet_safe`'s pattern of reading gate-relevant env vars
+    directly rather than via a passed-in config) — callers only need to
+    supply the ALREADY-READ mainnet key/secret.
+
+    Calls `sys.exit(2)` (never returns) on a collision; returns `None`
+    silently otherwise (including when either value is falsy/unset).
+    """
+    log = logging.getLogger(__name__)
+    testnet_key_probes = [
+        os.getenv("BINANCE_FUTURES_TESTNET_API_KEY"),
+        os.getenv("BINANCE_TESTNET_API_KEY"),
+    ]
+    testnet_secret_probes = [
+        os.getenv("BINANCE_FUTURES_TESTNET_API_SECRET"),
+        os.getenv("BINANCE_TESTNET_API_SECRET"),
+    ]
+    if mainnet_key and any(p and p == mainnet_key for p in testnet_key_probes):
+        log.error(
+            "STARTUP ERROR: BINANCE_API_KEY collides with a configured "
+            "testnet API key (BINANCE_FUTURES_TESTNET_API_KEY / "
+            "BINANCE_TESTNET_API_KEY) — refusing to start (mis-provisioning "
+            "guard). MAINNET_* and TESTNET_* credentials MUST be distinct."
+        )
+        sys.exit(2)
+        return  # pragma: no cover — guards mocked sys.exit in tests
+    if mainnet_secret and any(p and p == mainnet_secret for p in testnet_secret_probes):
+        log.error(
+            "STARTUP ERROR: BINANCE_API_SECRET collides with a configured "
+            "testnet API secret (BINANCE_FUTURES_TESTNET_API_SECRET / "
+            "BINANCE_TESTNET_API_SECRET) — refusing to start (mis-provisioning "
+            "guard). MAINNET_* and TESTNET_* credentials MUST be distinct."
+        )
+        sys.exit(2)
+        return  # pragma: no cover — guards mocked sys.exit in tests
 
 
 def _sanitize_finite(obj: Any, _path: str = "") -> Any:
@@ -537,6 +634,209 @@ def _read_crash_recovery_state(state_file: str, snapshot_file: str, default_capi
                 snapshot_file, exc, state_file,
             )
     return _load_state(state_file, default_capital)
+
+
+def _read_crash_recovery_state_mainnet(
+    state_file: str, snapshot_file: str, default_capital: float
+) -> dict:
+    """Mainnet-only crash-recovery reader (F1, forensic audit fix).
+
+    Layers an explicit `"recovery_status"` signal on top of the same dict
+    shape `_read_crash_recovery_state` returns, WITHOUT changing that
+    function's behavior or callers — the paper/testnet lanes keep using
+    `_read_crash_recovery_state` untouched. Only the mainnet `elif` branch in
+    `main()` calls this function.
+
+    Root cause this closes: `_read_crash_recovery_state` / `_load_state`
+    return `{"position": None, ...}` INDISTINGUISHABLY for three different
+    situations — (a) a genuinely fresh session, (b) a state/snapshot file
+    that exists but is unreadable/corrupt (exception swallowed), and (c) a
+    snapshot that was overwritten by a prior `reconciliation_refused`
+    diagnostic (which drops the `"position"` key). `_reconcile_real_state`'s
+    Case 1 (fresh_start) fires on `(persisted_position=None,
+    portfolio_position=None)`, so (b) and (c) used to silently ARM the
+    mainnet lane — this reader lets the caller tell all three apart.
+
+    `recovery_status` is one of:
+      - "clean"     — NEITHER `snapshot_file` NOR `state_file` exists on
+                       disk. Genuinely fresh — the ONLY status that may
+                       auto-arm.
+      - "loaded"    — a file existed and parsed successfully (`position`
+                       may be `None` or set) — proceeds into the normal
+                       Case 1/2/3/4 logic in `_reconcile_real_state`.
+      - "refused"   — the snapshot exists and its `status` is
+                       `"reconciliation_refused"`: a PRIOR un-acknowledged
+                       refusal. STICKY — must refuse again on this restart
+                       too (a refusal must survive more than one restart).
+      - "ambiguous" — a file exists but could NOT be read/parsed (JSON
+                       error / `OSError`), or its `status` could not be
+                       positively classified as a normal running/offline
+                       snapshot AND carries no usable `position`. Anything
+                       not positively classified is ambiguous, never
+                       "clean".
+
+    Also surfaces `"kill_switch_tripped"` (bool, default `False`) read from
+    a normal snapshot's `gate_status.kill_switch_tripped` (F4) — a sticky
+    signal that a PRIOR run of this same session tripped the kill switch;
+    `_reconcile_real_state` refuses to arm when this is `True` rather than
+    silently re-seeding a fresh daily-loss budget on restart.
+
+    For `"refused"`, surfaces the original `persisted_position` (the refused
+    diagnostic stores it under `persisted_position` — see F1 item 3 in
+    `_handle_mainnet_reconciliation`) under both `"position"` and
+    `"persisted_position"` so downstream context is not lost.
+    """
+    log = logging.getLogger(__name__)
+    snapshot_exists = os.path.exists(snapshot_file)
+    state_exists = os.path.exists(state_file)
+    # Default when no offline-snapshot gate_status is ever read (e.g. only a
+    # state_file exists, no snapshot at all) — propagated, never silently
+    # re-defaulted to False, by the state_file fall-through returns below
+    # (round-2 forensic fix, F2).
+    kill_switch_tripped = False
+
+    if not snapshot_exists and not state_exists:
+        return {
+            "capital": default_capital, "position": None, "strategy": "",
+            "recovery_status": "clean", "kill_switch_tripped": False,
+        }
+
+    if snapshot_exists:
+        try:
+            with open(snapshot_file, encoding="utf-8") as f:
+                snap = json.load(f)
+        except Exception as exc:
+            log.warning(
+                "Mainnet crash-recovery: could not read/parse snapshot %s: "
+                "%s — recovery_status=ambiguous (fail-closed).",
+                snapshot_file, exc,
+            )
+            return {
+                "capital": default_capital, "position": None, "strategy": "",
+                "recovery_status": "ambiguous", "kill_switch_tripped": False,
+            }
+
+        if not isinstance(snap, dict):
+            log.warning(
+                "Mainnet crash-recovery: snapshot %s did not parse to a JSON "
+                "object — recovery_status=ambiguous (fail-closed).",
+                snapshot_file,
+            )
+            return {
+                "capital": default_capital, "position": None, "strategy": "",
+                "recovery_status": "ambiguous", "kill_switch_tripped": False,
+            }
+
+        status = snap.get("status")
+        capital = _finite_float_or_default(snap.get("capital", default_capital), default_capital)
+
+        if status == "reconciliation_refused":
+            persisted_position = snap.get("persisted_position")
+            position = snap.get("position", persisted_position)
+            log.warning(
+                "Mainnet crash-recovery: found a PRIOR reconciliation_refused "
+                "diagnostic at %s — recovery_status=refused (sticky, this "
+                "restart will refuse to arm again).",
+                snapshot_file,
+            )
+            return {
+                "capital": capital,
+                "position": position,
+                "persisted_position": persisted_position,
+                "strategy": snap.get("strategy", ""),
+                "recovery_status": "refused",
+                "kill_switch_tripped": False,
+            }
+
+        gate_status = snap.get("gate_status")
+        kill_switch_tripped = bool(
+            gate_status.get("kill_switch_tripped", False)
+        ) if isinstance(gate_status, dict) else False
+
+        position = snap.get("position", None)
+        if not (status == "offline" and position is None):
+            # `None` is deliberately excluded: the publisher ALWAYS writes a
+            # `status` field, so a status-less dict snapshot is never a
+            # legitimately-produced file (foreign/corrupt write) and must
+            # not be whitelisted into "loaded" — round-2 forensic fix (F4).
+            recognized = status in ("running", "offline", "starting")
+            if not recognized and position is None:
+                log.warning(
+                    "Mainnet crash-recovery: snapshot %s has unrecognized "
+                    "status=%r and no usable position — recovery_status="
+                    "ambiguous (fail-closed).",
+                    snapshot_file, status,
+                )
+                return {
+                    "capital": capital, "position": None,
+                    "strategy": snap.get("strategy", ""),
+                    "recovery_status": "ambiguous",
+                    "kill_switch_tripped": kill_switch_tripped,
+                }
+            return {
+                "capital": capital,
+                "position": position,
+                "strategy": snap.get("strategy", ""),
+                "recovery_status": "loaded",
+                "kill_switch_tripped": kill_switch_tripped,
+            }
+        # status == "offline" and position is None: fall through to the
+        # state_file branch below, exactly like the paper reader does.
+        log.info(
+            "Mainnet crash-recovery: offline snapshot has no position; "
+            "falling back to persisted state file %s",
+            state_file,
+        )
+
+    if state_exists:
+        try:
+            with open(state_file, encoding="utf-8") as f:
+                state = json.load(f)
+        except Exception as exc:
+            log.warning(
+                "Mainnet crash-recovery: could not read/parse state file %s: "
+                "%s — recovery_status=ambiguous (fail-closed).",
+                state_file, exc,
+            )
+            return {
+                "capital": default_capital, "position": None, "strategy": "",
+                "recovery_status": "ambiguous", "kill_switch_tripped": False,
+            }
+        if not isinstance(state, dict):
+            log.warning(
+                "Mainnet crash-recovery: state file %s did not parse to a "
+                "JSON object — recovery_status=ambiguous (fail-closed).",
+                state_file,
+            )
+            return {
+                "capital": default_capital, "position": None, "strategy": "",
+                "recovery_status": "ambiguous", "kill_switch_tripped": False,
+            }
+        capital = _finite_float_or_default(state.get("capital", default_capital), default_capital)
+        return {
+            "capital": capital,
+            "position": state.get("position", None),
+            "strategy": state.get("strategy", ""),
+            "recovery_status": "loaded",
+            # Propagate the sticky kill-switch signal already computed from
+            # the offline snapshot's gate_status (round-2 forensic fix, F2)
+            # — a graceful /stop after a trip must not lose the trip when
+            # the reader falls through to the state file.
+            "kill_switch_tripped": kill_switch_tripped,
+        }
+
+    # snapshot existed (offline, no position) but no state_file exists — a
+    # legitimately-classified prior graceful shutdown with nothing further
+    # to load. Not "clean" (a file WAS read successfully) — "loaded" with
+    # position=None, matching `_read_crash_recovery_state`'s equivalent path.
+    return {
+        "capital": capital,
+        "position": None,
+        "strategy": snap.get("strategy", ""),
+        "recovery_status": "loaded",
+        # Same propagation as above (round-2 forensic fix, F2).
+        "kill_switch_tripped": kill_switch_tripped,
+    }
 
 
 def _reconcile_paper_state(
@@ -874,8 +1174,58 @@ def _reconcile_real_state(
 
     Never used by the paper or testnet-exec paths (module-level guard: only
     the mainnet `elif` branch in `main()` calls this function).
+
+    LEADING GUARDS (F1 item 2 / F4 item 1, forensic audit): before the
+    Case 1/2/3/4 logic below, `persisted_state` may carry two mainnet-only
+    signals produced by `_read_crash_recovery_state_mainnet` —
+
+      - `recovery_status` in `{"refused", "ambiguous"}` — a prior sticky
+        refusal, or a state that could not be positively verified as a
+        genuinely clean fresh start (corrupt/unreadable file). Both REFUSE
+        TO ARM unconditionally, before even looking at `position`.
+        `recovery_status` in `{"clean", "loaded"}` (or absent, e.g. when a
+        caller/test supplies a plain dict without this key) proceeds into
+        the existing logic below exactly as before.
+      - `kill_switch_tripped is True` — the kill switch tripped in a PRIOR
+        run of this SAME session (persisted via `gate_status` in the
+        snapshot). A restart must never silently re-seed a fresh
+        daily-loss budget — REFUSE TO ARM; an explicit operator reset or a
+        fresh session is required (contained fix — full per-UTC-day
+        accounting against real venue equity remains a deferred follow-up,
+        same category as the ledger-baseline limitation documented in
+        CLAUDE.md "Nota honesta").
     """
     log = logging.getLogger(__name__)
+
+    recovery_status = persisted_state.get("recovery_status")
+    if recovery_status in ("refused", "ambiguous"):
+        log.warning(
+            "real reconciliation: REFUSING TO ARM — recovery_status=%s "
+            "(sticky prior refusal or unverifiable recovery state); an "
+            "operator must verify the real venue state and clear the "
+            "diagnostic snapshot / start a fresh session before this node "
+            "may arm.",
+            recovery_status,
+        )
+        raise RealReconciliationRefusedError(
+            f"mainnet recovery_status={recovery_status!r}: cannot positively "
+            "confirm a clean slate (sticky prior refusal or "
+            "corrupt/unreadable crash-recovery state) — refusing to arm."
+        )
+
+    if persisted_state.get("kill_switch_tripped"):
+        log.warning(
+            "real reconciliation: REFUSING TO ARM — kill switch was tripped "
+            "in a prior run of this session; a restart must not silently "
+            "re-seed the daily-loss budget. A fresh session or explicit "
+            "operator reset is required."
+        )
+        raise RealReconciliationRefusedError(
+            "mainnet kill-switch sticky: kill switch tripped in a prior "
+            "session run; a fresh session or explicit operator reset is "
+            "required — refusing to arm."
+        )
+
     persisted_position = persisted_state.get("position")
     persisted_capital = persisted_state.get("capital")
     portfolio_state = "FLAT" if portfolio_position is None else "OPEN"
@@ -984,12 +1334,23 @@ def _handle_mainnet_reconciliation(
             "MAINNET ARM REFUSED — reconciliation could not safely proceed: %s", exc
         )
         try:
+            # (F1 item 3) Mirror the (possibly-open) persisted position under
+            # "position" too — NOT just "persisted_position" — so a re-read
+            # of this diagnostic via `_read_crash_recovery_state_mainnet`
+            # still sees the open position instead of silently losing it
+            # (that was the landmine: a bare `{"position": None, ...}`-shaped
+            # re-read of THIS file used to be indistinguishable from a
+            # genuinely fresh session). `persisted_position` is kept for
+            # backward-compat/observability; the sticky refusal itself is
+            # driven by `status == "reconciliation_refused"`, handled by the
+            # mainnet reader/`_reconcile_real_state`'s leading guard.
             diagnostic = _sanitize_finite({
                 "status": "reconciliation_refused",
                 "strategy": getattr(args, "strategy", None),
                 "symbol": "BTCUSDT-PERP",
                 "mode": "mainnet",
                 "reason": str(exc),
+                "position": paper_state.get("position"),
                 "persisted_position": paper_state.get("position"),
                 "portfolio": "OPEN" if portfolio_position is not None else "FLAT",
                 "heartbeat_ts": int(time.time() * 1000),
@@ -2455,28 +2816,24 @@ def main() -> None:
         # collides with a configured testnet key/secret — this would indicate
         # the operator accidentally reused testnet credentials for mainnet (or
         # vice versa). Never logs key values — only whether a collision exists.
-        _testnet_key_probe = os.getenv("BINANCE_FUTURES_TESTNET_API_KEY")
-        _testnet_secret_probe = os.getenv("BINANCE_FUTURES_TESTNET_API_SECRET")
-        if _testnet_key_probe and _testnet_key_probe == mainnet_exec_api_key:
-            log.error(
-                "STARTUP ERROR: BINANCE_API_KEY collides with "
-                "BINANCE_FUTURES_TESTNET_API_KEY — refusing to start (mis-provisioning "
-                "guard). MAINNET_* and TESTNET_* credentials MUST be distinct."
-            )
-            sys.exit(2)
-        if _testnet_secret_probe and _testnet_secret_probe == mainnet_exec_api_secret:
-            log.error(
-                "STARTUP ERROR: BINANCE_API_SECRET collides with "
-                "BINANCE_FUTURES_TESTNET_API_SECRET — refusing to start (mis-provisioning "
-                "guard). MAINNET_* and TESTNET_* credentials MUST be distinct."
-            )
-            sys.exit(2)
+        _check_mainnet_testnet_key_collision(mainnet_exec_api_key, mainnet_exec_api_secret)
 
         live_config.mainnet_exec = True
         live_config.mainnet_exec_enabled = os.getenv("MAINNET_EXEC_ENABLED", "false").lower() == "true"
         live_config.mainnet_exec_dry_run = os.getenv("MAINNET_EXEC_DRY_RUN", "true").lower() != "false"
-        live_config.mainnet_max_position_usdt = float(os.getenv("MAINNET_MAX_POSITION_USDT", "100"))
-        live_config.mainnet_max_daily_loss_usdt = float(os.getenv("MAINNET_MAX_DAILY_LOSS_USDT", "25"))
+
+        # (F2) A non-finite money cap (NaN/Infinity from a malformed env var)
+        # must never silently arm the mainnet lane with an unusable/bypassed
+        # cap — ExecutionGate.allow_entry's finiteness guard already blocks
+        # NaN/Infinity comparisons, but catching a mis-configuration here, at
+        # startup, gives a clear STARTUP ERROR instead of a gate that silently
+        # blocks every single entry for a non-obvious reason.
+        live_config.mainnet_max_position_usdt = _parse_finite_money_cap_env(
+            "MAINNET_MAX_POSITION_USDT", os.getenv("MAINNET_MAX_POSITION_USDT", "100"),
+        )
+        live_config.mainnet_max_daily_loss_usdt = _parse_finite_money_cap_env(
+            "MAINNET_MAX_DAILY_LOSS_USDT", os.getenv("MAINNET_MAX_DAILY_LOSS_USDT", "25"),
+        )
         live_config.mainnet_use_reduce_only = os.getenv("MAINNET_USE_REDUCE_ONLY", "true").lower() != "false"
         live_config.mainnet_max_leverage = int(os.getenv("MAINNET_MAX_LEVERAGE", "3"))
         live_config.mainnet_evidence_path = os.getenv(
@@ -2853,11 +3210,19 @@ def main() -> None:
     # ADR-C; testnet-exec has no portfolio read implemented and preserves its
     # pre-existing behavior).
     if getattr(args, "mainnet_exec", False):
+        # (F1 item 4) Mainnet-only: re-read crash-recovery state via the
+        # mainnet reader so `recovery_status`/`kill_switch_tripped` are
+        # available to `_reconcile_real_state`'s leading guards (F1/F4).
+        # Paper/testnet-exec paths are UNTOUCHED — they keep using the
+        # `paper_state` built earlier via the plain `_read_crash_recovery_state`.
+        _mainnet_paper_state = _read_crash_recovery_state_mainnet(
+            _state_file, _snapshot_file, args.capital,
+        )
         # _handle_mainnet_reconciliation catches RealReconciliationRefusedError,
         # persists a best-effort diagnostic snapshot, and hard-exits(2) — it
         # NEVER returns in that case, so node.run() (below) is unreachable.
         reconciliation_result = _handle_mainnet_reconciliation(
-            node, strategy_inst, paper_state, INSTRUMENT_ID, args, _snapshot_file,
+            node, strategy_inst, _mainnet_paper_state, INSTRUMENT_ID, args, _snapshot_file,
         )
     else:
         reconciliation_result = _reconcile_paper_state(
