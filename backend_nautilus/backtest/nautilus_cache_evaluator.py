@@ -407,8 +407,24 @@ def _build_strategy_context(
     # see ctx.invalid_strategy there). The single-strategy caller
     # (evaluate_from_nautilus_cache) checks ctx.invalid_strategy right after
     # this call and re-raises, so it still aborts immediately like the replay.
+    #
+    # JD-A-R5/JD-B-R5 FIX (post-L2 regression): the cache-lane bridge is
+    # always built with depth_active=False (`RegistryBridge(registry,
+    # mode="precise")` above never activates the depth module — the cache
+    # carries no BucketedDepthSnapshot data at all, see
+    # `_raise_if_depth_actors_required`). Running the B1 guard unscoped
+    # against that bridge means EVERY `module: "depth"` exit_condition reads
+    # as "module not active" and gets flagged INVALID here, at build time —
+    # even though depth strategies are already correctly fail-closed by the
+    # dedicated `_raise_if_depth_actors_required` guard that runs BEFORE any
+    # cache load in `evaluate_from_nautilus_cache` /
+    # `batch_evaluate_from_nautilus_cache`. L2's actual intent was to catch
+    # exit_conditions on inactive NON-DEPTH modules (a real bug class); depth
+    # is a known, already-handled special case in the cache lane, not a bug.
+    # So skip `module: "depth"` conditions here and defer depth entirely to
+    # the existing depth guard — L2 only validates non-depth modules.
     try:
-        strategy._validate_exit_condition_modules()
+        strategy._validate_exit_condition_modules(skip_modules={"depth"})
     except BacktestInvalidStrategyError as ex:
         ctx.invalid_strategy = True
         ctx.invalid_error = str(ex)
