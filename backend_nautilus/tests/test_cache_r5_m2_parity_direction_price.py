@@ -236,3 +236,53 @@ class TestSameTimestampUnequalCountSurfacesDiagnostic:
 
         # Diagnostic must be non-empty and name the surplus (2 cache vs 1 fresh).
         assert result.count_mismatches == [(100.0, 2, 1)]
+
+    def test_cache_surplus_does_not_leak_none_into_direction_or_price_mismatches(self):
+        """JD-A-002/JD-B-002: cache=2/fresh=1 at the same ts, with the paired
+        (first) record equal on direction/price. The surplus cache record
+        must surface ONLY via count_mismatches -- it must NOT leak a
+        None-filled fake entry into direction_mismatches/price_mismatches."""
+        cache = [
+            _FakeTrade(entry_time=100.0, direction="LONG", entry_price=100.0),
+            _FakeTrade(entry_time=100.0, direction="LONG", entry_price=101.0),
+        ]
+        fresh = [
+            _FakeTrade(entry_time=100.0, direction="LONG", entry_price=100.0),
+        ]
+        result = self._result(cache, fresh)
+
+        assert result.matches is False
+        assert result.count_mismatches == [(100.0, 2, 1)]
+        assert result.direction_mismatches == []
+        assert result.price_mismatches == []
+
+    def test_fresh_surplus_does_not_leak_none_into_direction_or_price_mismatches(self):
+        """JD-A-002/JD-B-002 mirror case: cache=1/fresh=2 at the same ts. Must
+        be symmetric with the cache-surplus case above -- surfaced ONLY via
+        count_mismatches, never as a None-filled direction/price entry."""
+        cache = [
+            _FakeTrade(entry_time=100.0, direction="LONG", entry_price=100.0),
+        ]
+        fresh = [
+            _FakeTrade(entry_time=100.0, direction="LONG", entry_price=100.0),
+            _FakeTrade(entry_time=100.0, direction="LONG", entry_price=101.0),
+        ]
+        result = self._result(cache, fresh)
+
+        assert result.matches is False
+        assert result.count_mismatches == [(100.0, 1, 2)]
+        assert result.direction_mismatches == []
+        assert result.price_mismatches == []
+
+    def test_genuine_same_position_direction_swap_still_reported_with_no_none(self):
+        """A genuine same-position mismatch (equal counts, both sides present)
+        must still be caught, and must never contain a None -- restores the
+        declared tuple[float, str, str] / tuple[float, float, float] types."""
+        cache = [_FakeTrade(entry_time=100.0, direction="LONG", entry_price=100.0)]
+        fresh = [_FakeTrade(entry_time=100.0, direction="SHORT", entry_price=100.0)]
+        result = self._result(cache, fresh)
+
+        assert result.matches is False
+        assert result.direction_mismatches == [(100.0, "LONG", "SHORT")]
+        assert all(None not in entry for entry in result.direction_mismatches)
+        assert all(None not in entry for entry in result.price_mismatches)

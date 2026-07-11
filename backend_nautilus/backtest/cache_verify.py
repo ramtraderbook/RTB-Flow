@@ -843,17 +843,20 @@ class EntryTimesParityResult:
         list, not dict, preserves ALL same-timestamp trades instead of only
         the last one).
 
-        JD-A-005/JD-B-003: uses ``zip_longest`` (not ``zip``) so a same-
-        timestamp bucket with an UNEQUAL cache/fresh count (e.g. cache has 2
-        trades at ts=100, fresh has 1) still surfaces the surplus record(s)
-        instead of silently truncating to the shorter list. A surplus side is
-        reported with the OTHER side's field value as ``None`` — this makes
-        ``count_mismatches`` non-empty even when a whole extra trade has no
-        counterpart to diff against, closing the diagnostic blind spot ``zip``
-        left (``.matches`` full-list equality below is unaffected — it was
-        already fail-closed for this case)."""
+        Uses plain ``zip`` (positional, truncates to the shorter of the two
+        same-ts lists): this pairing exists ONLY to compare genuine
+        same-position value swaps (direction/price) where BOTH sides have a
+        real record — a same-ts COUNT surplus on either side (cache has more
+        trades than fresh, or vice versa, at the same ts) is NOT this
+        function's concern and must never leak a synthetic ``None``-filled
+        record into ``direction_mismatches``/``price_mismatches`` (that would
+        mislabel a count surplus as a direction/price swap, and violate the
+        declared tuple types besides). ``count_mismatches`` below detects and
+        reports that surplus independently, by comparing group sizes
+        directly — it does NOT depend on anything ``_paired_by_time`` does or
+        does not pair here (``.matches`` full-list equality above is
+        unaffected either way — it was already fail-closed for this case)."""
         from collections import defaultdict
-        from itertools import zip_longest
 
         fresh_groups: dict[float, list[tuple[str, float]]] = defaultdict(list)
         for t, d, p in self.fresh_entry_records:
@@ -868,9 +871,9 @@ class EntryTimesParityResult:
             fresh_items = fresh_groups.get(t)
             if not fresh_items:
                 continue
-            for cache_item, fresh_item in zip_longest(cache_items, fresh_items):
-                cache_val = cache_field(*cache_item) if cache_item is not None else None
-                fresh_val = fresh_field(*fresh_item) if fresh_item is not None else None
+            for cache_item, fresh_item in zip(cache_items, fresh_items):
+                cache_val = cache_field(*cache_item)
+                fresh_val = fresh_field(*fresh_item)
                 out.append((t, cache_val, fresh_val))
         return out
 
@@ -878,8 +881,10 @@ class EntryTimesParityResult:
     def count_mismatches(self) -> list[tuple[float, int, int]]:
         """(entry_time, cache_count, fresh_count) for every timestamp present
         in BOTH cache and fresh records whose trade COUNT at that timestamp
-        differs (JD-A-005/JD-B-003 — surfaces the diagnostic ``zip`` silently
-        dropped when a same-ts bucket has an unequal cache/fresh count)."""
+        differs (JD-A-005/JD-B-001/JD-B-003 — surfaces the diagnostic ``zip``
+        in ``_paired_by_time`` silently drops when a same-ts bucket has an
+        unequal cache/fresh count. Computed independently from group sizes,
+        not from ``_paired_by_time``'s pairing.)"""
         from collections import defaultdict
 
         fresh_groups: dict[float, int] = defaultdict(int)
