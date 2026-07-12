@@ -160,6 +160,20 @@ class BacktestMetrics:
         is a plausible future refinement) rather than dropped, since there are
         ~15 call sites across scripts/ and backend_nautilus/tests/ today; not
         touching the public signature.
+
+        M4 (fill-fidelity R2, doc-only): the cost model above is FLAT per exit
+        leg -- `slip_frac` is applied uniformly regardless of `exit_reason`. A
+        market-triggered `stop_loss` (which chases price and is gap-through
+        prone in fast markets) is costed IDENTICALLY to a passive
+        `take_profit_1`/`take_profit_2` LIMIT touch (which, per the
+        execution_quality docstring above, already fills optimistically
+        100%-on-touch with no queue model). This under-costs SL-heavy
+        strategies relative to TP-heavy ones. TODO: replace the single flat
+        `slippage_pct` with a per-`exit_reason` bps table derived from the
+        measured adverse-p95 (grouped by leg/exit type — the harness now
+        reports per-leg adverse percentiles, see `execution_quality`), with
+        SL/stop-market expected to carry the worst (highest) bps of the
+        group. Not implemented here -- doc/TODO only, no multiplier invented.
         """
         _EOD_SYNTHETIC_MARKER = "native_end_of_data_synthetic"
         _sf = BacktestMetrics._safe_float

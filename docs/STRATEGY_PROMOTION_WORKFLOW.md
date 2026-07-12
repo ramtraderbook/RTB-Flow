@@ -229,7 +229,15 @@ a fragile exit path so the gate is proven to discriminate, not just to pass):
 The gate discriminates cleanly, and the split is by **exit model**, not by entry
 thesis:
 
-- **`bar_close_heuristic` (default) → latency-robust.** SL/TP are decided at the 5m
+- **`bar_close_heuristic` → latency-robust.** This exit model is the
+  unconditional default on the LIVE path (paper/testnet/real, pinned
+  regardless of any backtest flag). In the BACKTEST it is NOT the default —
+  the backtest default is native bracket exits
+  (`native_bracket_exits=True`, `backend_nautilus/backtest/config.py:43`,
+  ADR-0009); the two 15m examples above ran with `bar_close_heuristic` in
+  the backtest (via `--legacy-bar-exits` or a pre-ADR-0009 run), which is
+  precisely why they are useful as the latency-robust calibration case here.
+  SL/TP are decided at the 5m
   bar close, so latency cannot make a fill miss a fleeting intrabar touch. Entries
   are market orders whose fill price barely moves in 80 ms on a liquid instrument;
   trade count is identical across latencies. Both 15m strategies keep ≈ 100 % of PnL
@@ -267,6 +275,13 @@ this gate). It is a manual promotion instrument, same category as Step 2b.
 scope as Step 2b. Reuses the WFO guarded seam (`wfo/fold_runner.run_segment`)
 verbatim — every scenario is a fresh `nautilus_trade_fill` replay, never
 Cribado cache.
+
+**Calibration note:** the fitness/ranking `execution_haircut` (native runs
+only — see `docs/NAUTILUS_BACKTESTER_USAGE.md`) defaults to `--slippage-pct
+0.01` (2 bps roundtrip). This is a **provisional, uncalibrated floor**, not a
+measured venue statistic — it should be replaced by the measured ADVERSE-p95
+from `scripts/compare_fills_vs_backtest.py` once real paper/testnet fill
+sessions exist to calibrate against.
 
 **Run (baseline + fee-shock + slippage-×5, all fresh native replays):**
 ```bash
