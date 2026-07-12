@@ -40,6 +40,12 @@ class DepthModule(BaseIndicatorModule):
         self._indicator_throttle: float = 0.5  # segundos
         self._last_alert_emit_ms: dict[str, float] = {}
 
+        # B3 (live-only): hook opcional para ceder el GIL entre detectores
+        # de _on_book_changes. Default None — en ese caso el chequeo es un
+        # solo `is not None` por detector, sin lectura de reloj ni cambio de
+        # valores; NUNCA se wirea desde ningún path de backtest/replay.
+        self._gil_yield_hook: Callable[[], None] | None = None
+
         # Core
         self.book_tracker = BookTracker()
 
@@ -129,6 +135,18 @@ class DepthModule(BaseIndicatorModule):
         """Inyecta SignalEngine para emitir touch_source de ob_depth (REST cada 30s)."""
         self._signal_engine = signal_engine
 
+    def set_gil_yield_hook(self, hook: Callable[[], None] | None) -> None:
+        """Inyecta el hook de yield del GIL entre detectores (B3, live-only).
+
+        Uso EXCLUSIVO del carril live: el scheduler wirea acá su
+        `_maybe_yield` (mismo presupuesto ya usado entre fases/trades del
+        ciclo). NO existe wiring equivalente en ningún path de backtest —
+        el `full` mode legacy que instancia `DepthModule` está retirado
+        fail-loud (`backend/backtest/replay.py`), así que el hook queda
+        siempre None ahí.
+        """
+        self._gil_yield_hook = hook
+
     def set_wall_persistence(self, analyzer: WallPersistenceAnalyzer) -> None:
         """Inyecta el WallPersistenceAnalyzer y arranca su tarea periódica."""
         self.wall_persistence = analyzer
@@ -187,42 +205,58 @@ class DepthModule(BaseIndicatorModule):
         """Listener del BookTracker — dispara cadena de detección."""
         _ms = 1000.0
         _d = self._m32_detect_sum_ms
+        _yield = self._gil_yield_hook
 
         _t = time.perf_counter()
         mid_price = self.dom.update(bids, asks)
         _t0 = time.perf_counter(); _d["dom"] += (_t0 - _t) * _ms
+        if _yield is not None: _yield()
         self.ob_depth.update(bids, asks, mid_price)
         _t1 = time.perf_counter(); _d["ob_depth"] += (_t1 - _t0) * _ms
+        if _yield is not None: _yield()
         self.heatmap.update(bids, asks)
         _t2 = time.perf_counter(); _d["heatmap"] += (_t2 - _t1) * _ms
+        if _yield is not None: _yield()
         self.pulling.on_book_changes(changes, bids, asks)
         _t3 = time.perf_counter(); _d["pulling"] += (_t3 - _t2) * _ms
+        if _yield is not None: _yield()
         self.stacking.on_book_changes(changes, bids, asks)
         _t4 = time.perf_counter(); _d["stacking"] += (_t4 - _t3) * _ms
+        if _yield is not None: _yield()
         self.walls.on_book_changes(changes, bids, asks)
         _t5 = time.perf_counter(); _d["walls"] += (_t5 - _t4) * _ms
+        if _yield is not None: _yield()
         self.layering.on_book_changes(changes, bids, asks)
         _t6 = time.perf_counter(); _d["layering"] += (_t6 - _t5) * _ms
+        if _yield is not None: _yield()
         self.pay_movement.on_book_changes(changes, bids, asks)
         _t7 = time.perf_counter(); _d["pay_movement"] += (_t7 - _t6) * _ms
+        if _yield is not None: _yield()
         self.absorption_passive.on_book_changes(changes, bids, asks)
         _t8 = time.perf_counter(); _d["absorption_passive"] += (_t8 - _t7) * _ms
+        if _yield is not None: _yield()
         self.exhaustion.update(bids, asks, mid_price)
         _t9 = time.perf_counter(); _d["exhaustion"] += (_t9 - _t8) * _ms
+        if _yield is not None: _yield()
 
         # Dependientes de walls
         wall_bids, wall_asks = self.walls.get_current_walls()
         _t10 = time.perf_counter(); _d["walls_get_current"] += (_t10 - _t9) * _ms
+        if _yield is not None: _yield()
         self.ltht.update(wall_bids, wall_asks, changes)
         _t11 = time.perf_counter(); _d["ltht"] += (_t11 - _t10) * _ms
+        if _yield is not None: _yield()
         self.spoofing.update(wall_bids, wall_asks, mid_price, changes)
         _t12 = time.perf_counter(); _d["spoofing"] += (_t12 - _t11) * _ms
+        if _yield is not None: _yield()
         self.flipping.update(wall_bids, wall_asks, mid_price)
         _t13 = time.perf_counter(); _d["flipping"] += (_t13 - _t12) * _ms
+        if _yield is not None: _yield()
 
         # Tracker de niveles pasivos — sigue mismo patrón que WallDetector
         self.passive_levels.on_book_changes(changes, bids, asks)
         _t14 = time.perf_counter(); _d["passive_levels"] += (_t14 - _t13) * _ms
+        if _yield is not None: _yield()
 
         # ── [MODULE32-DETECT] log top-5 detectores cada N invocaciones ─────
         self._m32_detect_calls += 1
