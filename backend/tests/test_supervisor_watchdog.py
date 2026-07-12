@@ -812,6 +812,55 @@ class TestUnreadableState:
         assert popen_calls == []
 
 
+class TestEnvDerivedDisownThreshold:
+    """R4b-003 — el umbral de disown del watchdog debe derivarse del MISMO
+    override de env de proceso (BACKEND_COLD_START_WAIT_S) que ensancha la
+    ventana churn-safe del supervisor — un 760 hardcodeado clasificaba
+    SUSPECT_STALE (ERROR cry-wolf cada ~3 min) a un supervisor legítimamente
+    reiniciándose en un host lento con presupuesto ensanchado."""
+
+    def _clear_env(self, monkeypatch):
+        monkeypatch.delenv("BACKEND_STARTUP_WAIT_S", raising=False)
+        monkeypatch.delenv("BACKEND_COLD_START_WAIT_S", raising=False)
+
+    def test_default_matches_supervisor_190(self, monkeypatch):
+        self._clear_env(monkeypatch)
+        # max(30*3, 120 + 10 + 60) = 190 — mismo valor que el supervisor.
+        assert wd._compute_heartbeat_stale_hint_s() == 190
+
+    def test_cold_start_override_widens_threshold(self, monkeypatch):
+        self._clear_env(monkeypatch)
+        monkeypatch.setenv("BACKEND_COLD_START_WAIT_S", "600")
+        # max(90, 600 + 10 + 60) = 670 → disown 2680 (vs 760 hardcodeado).
+        assert wd._compute_heartbeat_stale_hint_s() == 670
+
+    def test_cold_clamped_up_to_steady_like_supervisor_c9(self, monkeypatch):
+        self._clear_env(monkeypatch)
+        monkeypatch.setenv("BACKEND_STARTUP_WAIT_S", "800")
+        monkeypatch.setenv("BACKEND_COLD_START_WAIT_S", "120")
+        # C9 del supervisor: cold nunca menor que steady → 800 + 70 = 870.
+        assert wd._compute_heartbeat_stale_hint_s() == 870
+
+    def test_malformed_and_negative_fall_back_to_default(self, monkeypatch):
+        self._clear_env(monkeypatch)
+        monkeypatch.setenv("BACKEND_COLD_START_WAIT_S", "not-a-number")
+        assert wd._compute_heartbeat_stale_hint_s() == 190
+        monkeypatch.setenv("BACKEND_COLD_START_WAIT_S", "-5")
+        assert wd._compute_heartbeat_stale_hint_s() == 190
+
+    def test_tiny_override_hits_startup_floor(self, monkeypatch):
+        self._clear_env(monkeypatch)
+        monkeypatch.setenv("BACKEND_STARTUP_WAIT_S", "0")
+        monkeypatch.setenv("BACKEND_COLD_START_WAIT_S", "0")
+        # Piso de 10s en ambos → max(90, 10 + 70) = 90 (mismo clamp que el supervisor).
+        assert wd._compute_heartbeat_stale_hint_s() == 90
+
+    def test_module_constants_derive_from_formula(self):
+        # Los constantes de import-time salen de la MISMA función (no otro hardcode).
+        assert wd.HEARTBEAT_STALE_HINT_S == wd._compute_heartbeat_stale_hint_s()
+        assert wd.HEARTBEAT_DISOWN_STALE_S == wd.HEARTBEAT_STALE_HINT_S * 4
+
+
 class TestLogIsolation:
     def test_watchdog_log_respects_rtb_supervisor_logs_dir(self):
         # El conftest exporta RTB_SUPERVISOR_LOGS_DIR a import-time — el mismo

@@ -55,17 +55,59 @@ LAUNCH_LOCK_PATH = LOGS_DIR / "watchdog_launch.lock"
 # ── Constantes ──────────────────────────────────────────────────────────────
 LOCK_STALE_S = 5 * 60          # un lock más viejo que esto se considera huérfano
 POST_SPAWN_WAIT_S = 10         # espera antes de re-probar que el hijo se stampeó
-# Mismo valor que SUPERVISOR_LOOP_HEARTBEAT_STALE_S en scripts/supervisor.py
+# Espejo de SUPERVISOR_LOOP_HEARTBEAT_STALE_S en scripts/supervisor.py
 # (190s = max(HEALTH_INTERVAL_S*3, BACKEND_COLD_START_WAIT_S + RECORDER_WARM_WAIT_S + 60)
-# con los defaults del proyecto) — reusado acá SOLO como umbral de logging
-# secundario (nunca de decisión, ver decide()). Duplicado a propósito: este
-# script no puede importar scripts.supervisor (ver docstring del módulo).
-HEARTBEAT_STALE_HINT_S = 190
+# con los defaults del proyecto). Duplicación deliberada: este script no puede
+# importar scripts.supervisor (ver docstring del módulo; además ese módulo
+# importa `requests`, no-stdlib). R4b-003: el espejo era un 190 HARDCODEADO,
+# pero el supervisor lo calcula desde BACKEND_COLD_START_WAIT_S — un override
+# soportado de env de PROCESO (ver CLAUDE.md "presupuestos de arranque"). Si el
+# operador ensancha ese presupuesto para un host lento, la ventana churn-safe
+# del supervisor crece pero la copia del watchdog quedaba en 190/760 → un
+# supervisor legítimamente reiniciándose se clasificaba SUSPECT_STALE y metía
+# un ERROR cry-wolf cada ~3 min. Ahora se deriva con la MISMA fórmula, mismos
+# defaults, mismo piso y mismo clamp cold>=steady que scripts/supervisor.py.
+# Espejos de las constantes involucradas (si cambian allá, cambiar acá):
+_HEALTH_INTERVAL_S = 30       # HEALTH_INTERVAL_S
+_RECORDER_WARM_WAIT_S = 10    # RECORDER_WARM_WAIT_S
+_STARTUP_WAIT_FLOOR_S = 10    # _STARTUP_WAIT_FLOOR_S
+
+
+def _env_startup_budget(name: str, default: int) -> int:
+    """Espejo de scripts/supervisor.py::_env_nonneg_int + _env_startup_budget:
+    int no-negativo desde una env var de PROCESO (nunca .env), con default ante
+    valor ausente/malformado/negativo, y piso de ``_STARTUP_WAIT_FLOOR_S``."""
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        value = default
+    else:
+        try:
+            value = int(raw.strip())
+        except ValueError:
+            value = default
+        if value < 0:
+            value = default
+    return max(value, _STARTUP_WAIT_FLOOR_S)
+
+
+def _compute_heartbeat_stale_hint_s() -> int:
+    """Espejo de la fórmula de SUPERVISOR_LOOP_HEARTBEAT_STALE_S (R4b-003):
+    ``max(HEALTH_INTERVAL_S*3, cold + RECORDER_WARM_WAIT_S + 60)`` con
+    ``cold = max(BACKEND_COLD_START_WAIT_S, BACKEND_STARTUP_WAIT_S)`` (clamp C9
+    del supervisor: cold nunca menor que steady). Pura (solo lee os.environ),
+    sin side effects — testeable con env overrides sin recargar el módulo."""
+    steady = _env_startup_budget("BACKEND_STARTUP_WAIT_S", 90)
+    cold = max(_env_startup_budget("BACKEND_COLD_START_WAIT_S", 120), steady)
+    return max(_HEALTH_INTERVAL_S * 3, cold + _RECORDER_WARM_WAIT_S + 60)
+
+
+# Umbral de logging secundario (nunca de decisión para HEALTHY-wedged, ver
+# decide()/run_once()) — 190s con los defaults del proyecto.
+HEARTBEAT_STALE_HINT_S = _compute_heartbeat_stale_hint_s()
 # C2: espejo de SUPERVISOR_DISOWN_STALE_S (= SUPERVISOR_LOOP_HEARTBEAT_STALE_S*4)
-# de scripts/supervisor.py — misma duplicación deliberada que arriba. Un latido
-# más viejo que ESTE margen (mucho más ancho que el churn normal de un restart)
-# junto a un PID "vivo" es la firma de un PID reciclado por otro python o de un
-# loop colgado hace rato — ver decide().
+# de scripts/supervisor.py. Un latido más viejo que ESTE margen (mucho más ancho
+# que el churn normal de un restart) junto a un PID "vivo" es la firma de un PID
+# reciclado por otro python o de un loop colgado hace rato — ver decide().
 HEARTBEAT_DISOWN_STALE_S = HEARTBEAT_STALE_HINT_S * 4
 # C2: el supervisor SIEMPRE corre bajo python (spawneado vía sys.executable /
 # `python scripts/supervisor.py start`). Un PID rastreado cuya imagen tasklist
