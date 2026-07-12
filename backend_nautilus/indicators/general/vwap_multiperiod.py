@@ -534,6 +534,44 @@ class MultiPeriodVWAPCalculator:
         variance = (cum_pv2 / cum_v) - (vwap ** 2)
         return max(0.0, variance) * cum_v
 
+    @staticmethod
+    def _bootstrap_if_needed(
+        mu: float, M2: float, cum_pv: float, cum_v: float, cum_pv2: float,
+    ) -> tuple[float, float]:
+        """Lazily bootstraps West's (mu, M2) state from an externally-seeded
+        Σ(p·v)/Σv, Σ(p²·v) accumulator (initialize()/load_from_cached_klines())
+        the first time a trade goes through the incremental West path for this
+        period. No-op (returns mu, M2 unchanged) once bootstrap already ran
+        (mu/M2 != 0.0) or if nothing was seeded yet (cum_v <= 0) — mirrors the
+        original inline `if mu == 0.0 and M2 == 0.0 and cum_v > 0.0:` guard.
+
+        Uses the EXACT mean (cum_pv / cum_v), NOT the published/rounded vwap —
+        see _bootstrap_trade_M2 for why the rounding error matters at BTC
+        magnitude.
+        """
+        if mu == 0.0 and M2 == 0.0 and cum_v > 0.0:
+            mu = cum_pv / cum_v
+            M2 = MultiPeriodVWAPCalculator._bootstrap_trade_M2(cum_pv2, cum_v, mu)
+        return mu, M2
+
+    @staticmethod
+    def _west_step(mu: float, M2: float, w: float, price: float, qty: float) -> tuple[float, float]:
+        """West's incremental weighted variance step for a single trade.
+
+        `w` is the PRE-TRADE total weight (qty accumulated before this trade).
+        Op order is fixed for bit-exact fidelity: w_new = w + qty;
+        delta = price - mu; mu += (qty/w_new)*delta;
+        M2 += qty*delta*(price - mu) — M2 uses the UPDATED mu. No-op
+        (returns mu, M2 unchanged) when w_new <= 0, mirroring the original
+        inline `if w_new > 0:` guard.
+        """
+        w_new = w + qty
+        if w_new > 0:
+            delta = price - mu
+            mu = mu + (qty / w_new) * delta
+            M2 = M2 + qty * delta * (price - mu)
+        return mu, M2
+
     def _check_sd_band_taps(
         self,
         vwap: float | None,
@@ -586,31 +624,21 @@ class MultiPeriodVWAPCalculator:
 
         # Weekly
         if self._weekly_start is not None:
-            # Bootstrap M2 once if this period's accumulators were seeded
-            # externally (initialize()/load_from_cached_klines()/actor._seed())
-            # before any trade went through this incremental West path.
-            if self._weekly_mu == 0.0 and self._weekly_M2 == 0.0 and self._cum_v_weekly > 0.0:
-                self._weekly_mu = self._cum_pv_weekly / self._cum_v_weekly
-                # Use the EXACT mean (self._weekly_mu, just computed above),
-                # NOT the published self.vwap_weekly (rounded to 2 decimals).
-                # At BTC magnitude (~$95k) the ±0.005 rounding error can
-                # introduce up to ±950 absolute error into the seeded
-                # variance (able to clamp it to 0 via the max(0.0, ...)
-                # guard in _bootstrap_trade_M2). This also removes the
-                # silent-wrong `or 0.0` fallback: if it ever fired with
-                # cum_v > 0 (shouldn't happen), it would publish SD≈$95000.
-                self._weekly_M2 = self._bootstrap_trade_M2(
-                    self._cum_pv2_weekly, self._cum_v_weekly, self._weekly_mu
-                )
+            # Bootstrap (mu, M2) once if this period's accumulators were
+            # seeded externally (initialize()/load_from_cached_klines()/
+            # actor._seed()) before any trade went through this incremental
+            # West path.
+            self._weekly_mu, self._weekly_M2 = self._bootstrap_if_needed(
+                self._weekly_mu, self._weekly_M2,
+                self._cum_pv_weekly, self._cum_v_weekly, self._cum_pv2_weekly,
+            )
 
             # West's incremental weighted variance step (must run BEFORE
             # self._cum_v_weekly is incremented below — W_new needs the
             # pre-trade W).
-            w_new = self._cum_v_weekly + trade_qty
-            if w_new > 0:
-                delta_w = trade_price - self._weekly_mu
-                self._weekly_mu += (trade_qty / w_new) * delta_w
-                self._weekly_M2 += trade_qty * delta_w * (trade_price - self._weekly_mu)
+            self._weekly_mu, self._weekly_M2 = self._west_step(
+                self._weekly_mu, self._weekly_M2, self._cum_v_weekly, trade_price, trade_qty,
+            )
 
             self._cum_pv_weekly += trade_price * trade_qty
             self._cum_v_weekly += trade_qty
@@ -647,25 +675,19 @@ class MultiPeriodVWAPCalculator:
 
         # Monthly
         if self._monthly_start is not None:
-            # Bootstrap M2 once if this period's accumulators were seeded
-            # externally (initialize()/load_from_cached_klines()/actor._seed())
-            # before any trade went through this incremental West path.
-            if self._monthly_mu == 0.0 and self._monthly_M2 == 0.0 and self._cum_v_monthly > 0.0:
-                self._monthly_mu = self._cum_pv_monthly / self._cum_v_monthly
-                # Exact mean, not the rounded published vwap_monthly — see
-                # weekly branch above for the rationale.
-                self._monthly_M2 = self._bootstrap_trade_M2(
-                    self._cum_pv2_monthly, self._cum_v_monthly, self._monthly_mu
-                )
+            # Bootstrap (mu, M2) once — see weekly branch above for the
+            # rationale.
+            self._monthly_mu, self._monthly_M2 = self._bootstrap_if_needed(
+                self._monthly_mu, self._monthly_M2,
+                self._cum_pv_monthly, self._cum_v_monthly, self._cum_pv2_monthly,
+            )
 
             # West's incremental weighted variance step (must run BEFORE
             # self._cum_v_monthly is incremented below — W_new needs the
             # pre-trade W).
-            w_new_m = self._cum_v_monthly + trade_qty
-            if w_new_m > 0:
-                delta_m0 = trade_price - self._monthly_mu
-                self._monthly_mu += (trade_qty / w_new_m) * delta_m0
-                self._monthly_M2 += trade_qty * delta_m0 * (trade_price - self._monthly_mu)
+            self._monthly_mu, self._monthly_M2 = self._west_step(
+                self._monthly_mu, self._monthly_M2, self._cum_v_monthly, trade_price, trade_qty,
+            )
 
             self._cum_pv_monthly += trade_price * trade_qty
             self._cum_v_monthly += trade_qty

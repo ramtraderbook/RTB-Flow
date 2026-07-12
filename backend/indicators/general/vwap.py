@@ -5,19 +5,9 @@ from __future__ import annotations
 from collections import deque
 from datetime import datetime, timezone
 
+from backend.indicators.errors import MissingSimTimeError
 
-class MissingSimTimeError(ValueError):
-    """Se lanza cuando update_trade()/get_indicators() necesitan sim-time pero
-    no lo reciben.
-
-    FIDELITY: convierte un fallback silencioso a wall-clock (datetime.now())
-    en un error explícito. En backtest, trade["timestamp"] llega siempre desde
-    el replay de aggTrades; en live, desde el WS de Binance — alcanzar este
-    punto sin sim-time indica un wiring bug en el caller, nunca una condición
-    de runtime válida. Duplicado deliberado del equivalente en
-    backend_nautilus/indicators/errors.py — sigue la convención ya usada por
-    _VwapTapTracker/_ReclaimTracker en este archivo (no acoplar los motores).
-    """
+__all__ = ["MissingSimTimeError", "VWAPMultiPeriod"]
 
 
 # ─── _VwapTapTracker ──────────────────────────────────────────────────────────

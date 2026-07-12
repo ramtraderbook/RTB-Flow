@@ -14,28 +14,12 @@ from collections import defaultdict, deque
 from datetime import datetime, timezone, timedelta
 from typing import Literal
 
+from backend.indicators.errors import MissingSimTimeError
 from backend.utils.logger import get_logger
 
 logger = get_logger(__name__)
 
-
-class MissingSimTimeError(ValueError):
-    """Se lanza cuando get_nearest()/_calc_age_days() necesitan sim-time
-    para calcular age_days de un naked VPOC real, pero no lo reciben.
-
-    FIDELITY (B6): convierte el fallback silencioso a wall-clock
-    (datetime.now()) en un error explícito — SOLO cuando hay al menos un
-    naked VPOC real cuyo age_days sería VALUE-AFFECTING. `_current_ts_ms`
-    se setea siempre en la primera línea de `update_trade()`, así que en
-    operación normal (al menos 1 trade procesado) esto nunca dispara; solo
-    es alcanzable en un cold-start genuino (naked VPOCs restaurados de
-    SQLite via load_history() pero cero trades procesados aún en esta
-    sesión) — un wiring/timing bug del caller, no una condición de runtime
-    válida. Duplicado deliberado del equivalente en
-    backend/indicators/general/vwap.py, backend/indicators/general/
-    price_levels.py y backend_nautilus/indicators/errors.py — no acoplar
-    los motores/módulos.
-    """
+__all__ = ["MissingSimTimeError", "VolumeProfileCalculator", "NakedVPOCTracker"]
 
 # ─── Constantes ───────────────────────────────────────────────────────────────
 TICK_SIZE = 10.0         # Bin de $10
