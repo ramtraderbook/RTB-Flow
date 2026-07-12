@@ -88,6 +88,9 @@ _GENERAL_TRADE_ONLY_PREFIXES: frozenset[str] = frozenset({
 _ORDERFLOW_TRADE_ONLY_PREFIXES: frozenset[str] = frozenset({
     # Seteados explícitamente a None en initialize_for_backtest()
     "sweep_detected",
+    # ADR-0013: follow-through necesita el stream tick (sólo se enrola desde
+    # sweeps detectados tick-a-tick) — mismo perfil trade-only que sweep_detected.
+    "sweep_follow_through_",
     "aggressive_burst_detected",
     # Clusters de absorción (eventos tick-by-tick)
     "absorption_buy_cluster_",
@@ -108,6 +111,7 @@ _ORDERFLOW_TRADE_ONLY_PREFIXES: frozenset[str] = frozenset({
 # Solo permanecen bloqueados aquellos que requieren el stream forceOrder live.
 _ORDERFLOW_TRADE_AWARE_UNLOCKED: frozenset[str] = frozenset({
     "sweep_detected",
+    "sweep_follow_through_",
     "aggressive_burst_detected",
     "absorption_buy_cluster_",
     "absorption_sell_cluster_",

@@ -4299,6 +4299,52 @@ orderflow:
     typical_thresholds:
       high: ">= 75"
 
+  # --- Sweep follow-through (ADR-0013, motor Nautilus — SweepDetector.on_bar_close_ft(),
+  # backend_nautilus/indicators/orderflow/sweep.py). LAGGING por diseño: K=3 velas
+  # cerradas fijo cross-TF. Publica el movimiento de precio (%) posterior al sweep
+  # de mayor score capturado desde el cierre anterior de esa TF, resuelto K velas
+  # después del cierre de origen. None hasta la primera resolución. ---
+  - name: "sweep_follow_through_5m"
+    horizon: scalping
+    family: orderflow_event
+    role_hint: filter
+    data_type: float
+    semantic_description: >
+      Movimiento de precio (%) K=3 velas 5m después del cierre de la vela de origen
+      del sweep de mayor score capturado en esa ventana. Signo alineado con la
+      dirección del sweep (BUY sweep + precio sube = positivo). None hasta la
+      primera resolución (hold-last del último valor resuelto).
+    typical_thresholds:
+      confirmed: "> 0"
+      failed: "< 0"
+    interpretation: >
+      Positivo = el sweep tuvo continuación real (edge confirmado). Negativo =
+      el sweep fue absorbido/revertido (posible trampa de liquidez).
+  - name: "sweep_follow_through_15m"
+    horizon: intraday
+    family: orderflow_event
+    role_hint: filter
+    data_type: float
+    semantic_description: >
+      Igual que sweep_follow_through_5m pero medido en velas 15m (K=3 velas 15m).
+    typical_thresholds:
+      confirmed: "> 0"
+      failed: "< 0"
+    interpretation: >
+      Positivo = continuación del sweep en horizonte intradía. Negativo = reversión.
+  - name: "sweep_follow_through_1h"
+    horizon: intraday_long
+    family: orderflow_event
+    role_hint: filter
+    data_type: float
+    semantic_description: >
+      Igual que sweep_follow_through_5m pero medido en velas 1h (K=3 velas 1h).
+    typical_thresholds:
+      confirmed: "> 0"
+      failed: "< 0"
+    interpretation: >
+      Positivo = continuación del sweep en horizonte intradía largo. Negativo = reversión.
+
   # --- Liquidations — por TF ---
   - name: "liq_long_volume_5m"
     horizon: scalping

@@ -415,6 +415,7 @@ Eso es la **prueba de que el sistema dejó de mentirte**. No vas a tener "0 trad
 | `imbalance_*` | ImbalanceActor | ✅ ported | float / dict | None (warmup) | Parity-proven, canonical. Future redesign: idem |
 | `trapped_*` | TrappedActor | ✅ ported | float / dict | None (warmup) | Parity-proven, canonical. Future redesign: idem |
 | `sweep_*` | SweepActor | ✅ ported | float / str / dict | None (warmup) | `sweep_direction`: BUY/SELL (legacy) → UP/DOWN (canonical), normalized in `TriggerEvaluator` |
+| `sweep_follow_through_{5m,15m,1h}` | SweepActor | ✅ ported (ADR-0013) | float \| None | None (no resolution yet — first sweep's K=3-bar window hasn't closed, or restart) | LAGGING descriptor: `sign·(close[T+K]−close[T])/close[T]·100`, K=3 bars fixed cross-TF, ref=bar close (not sweep tick price). Positive=continuation, negative=faded/reversed. Hold-last-resolved (no decay). Cribado-safe (bar-close-driven, causal). Not ported to Legacy (net-new, Nautilus-only) |
 | `footprint_*` | FootprintActor | ✅ ported | dict | None (warmup) | DOM Footprint (bid/ask volume per level) |
 | `level_rejection_*` | LevelRejectionActor | ✅ ported | float / dict | None (warmup) | Level rejection signals |
 | `oi_squeeze_*`, `oi_alignment_*`, `oi_longs_*`, `oi_shorts_*` | OISignalsActor | ✅ ported | float / str | Absent (period skipped, no fabricated 0.0) | OI-derived signals. **Feed-window caveat**: `openInterestHist` sirve solo feb-13-2026+; polls faltantes se SALTAN (keys ausentes), no se fabrica 0.0 |

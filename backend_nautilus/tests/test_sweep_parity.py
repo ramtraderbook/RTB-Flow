@@ -115,10 +115,24 @@ def _gen_sweep_trades(
     rng: random.Random,
     start_price: float = 84000.0,
     sweep_every: int = 50,
+    background_gap_ms: int = 34_560,
 ) -> list[dict]:
-    """Generate trades including occasional sweep patterns (buy momentum)."""
+    """Generate trades including occasional sweep patterns (buy momentum).
+
+    Emits an explicit "timestamp" (relative ms offset from 0) on every
+    trade. Background trades are spaced `background_gap_ms` apart (roughly
+    preserves the ~2-day total span the old uniform-index spacing produced
+    for n=5000). Burst trades (the 4 ascending sweep trades) are spaced
+    ~1ms apart — well inside SWEEP_WINDOW_MS=100ms — so the caller can feed
+    these timestamps directly (instead of re-deriving evenly-spaced ones)
+    and actually trigger sweep detection. Previously the caller overwrote
+    every timestamp with a uniform i*interval (~34.5s apart even for burst
+    trades), which destroyed the burst grouping and made the test vacuous
+    (zero sweeps ever registered).
+    """
     trades = []
     price = start_price
+    ts_ms = 0
     for i in range(n):
         price += rng.uniform(-20, 20)
         qty = round(rng.uniform(0.001, 0.3), 4)
@@ -127,17 +141,22 @@ def _gen_sweep_trades(
         # Every sweep_every trades, inject a sweep pattern (3+ ascending prices, large vol)
         if i % sweep_every == 0 and i > 0:
             sweep_price = price
-            for j in range(4):  # 4 ascending buy trades
+            for j in range(4):  # 4 ascending buy trades, ~1ms apart
+                ts_ms += 1
                 trades.append({
                     "price": round(sweep_price + j * 5.0, 1),
                     "quantity": 0.1,
                     "is_buyer_maker": False,  # aggressive buy
+                    "timestamp": ts_ms,
                 })
+            ts_ms += background_gap_ms
         else:
+            ts_ms += background_gap_ms
             trades.append({
                 "price": round(price, 1),
                 "quantity": qty,
                 "is_buyer_maker": is_buyer_maker,
+                "timestamp": ts_ms,
             })
 
     return trades
@@ -262,8 +281,6 @@ class TestSweepSyntheticParity:
         trades = _gen_sweep_trades(5000, rng)
 
         epoch_ns = 1_735_689_600_000_000_000
-        total_span_s = 2 * 86400
-        trade_interval_ns = int(total_span_s / len(trades) * 1e9)
 
         master_calc = SweepDetector()
         actor, registry, clock = _make_actor(initial_time_ns=epoch_ns)
@@ -280,7 +297,10 @@ class TestSweepSyntheticParity:
         comparison_points: list[tuple[dict, dict]] = []
 
         for i, trade in enumerate(trades):
-            ts_ns = epoch_ns + i * trade_interval_ns
+            # Use the burst-preserving relative "timestamp" from _gen_sweep_trades
+            # directly (NOT a uniform i*interval re-derivation) — the ~1ms
+            # intra-burst deltas are what actually trigger sweep detection.
+            ts_ns = epoch_ns + trade["timestamp"] * 1_000_000
             sim_ts_ms = ts_ns // 1_000_000
             sim_ts_s = ts_ns / 1e9
 
@@ -314,8 +334,14 @@ class TestSweepSyntheticParity:
                     bar_close_s = bar_close_ns / 1e9
                     bar_close_ms = bar_close_ns // 1_000_000
 
-                    # Master snapshot + final state at bar close
+                    # Master snapshot + follow-through resolve-then-enroll (ADR-0013
+                    # §2) + final state at bar close — mirrors SweepActor.on_bar()'s
+                    # exact call order (snapshot_window → on_bar_close_ft →
+                    # get_all_indicators), R1-001: without on_bar_close_ft here the
+                    # 3 sweep_follow_through_{tf} keys go None on master while the
+                    # actor publishes a float → vacuous parity MISMATCH.
                     master_calc.snapshot_window(tf, now_ts_s=bar_close_s)
+                    master_calc.on_bar_close_ft(tf, trade["price"], bar_close_s)
                     master_snap = master_calc.get_all_indicators(now_ts_ms=bar_close_ms)
                     master_last_publish_ms = bar_close_ms
 
@@ -328,13 +354,38 @@ class TestSweepSyntheticParity:
 
         assert comparison_points, "No comparison points — test vacuous"
 
+        # Anti-vacuity guard (FIX 2): at least one sweep must have actually
+        # registered in master_calc, otherwise sweep_detected/sweep_direction
+        # (and the new sweep_follow_through_* keys, which only ever resolve
+        # to a non-None float if a sweep was enrolled) are compared
+        # None==None / False==False the whole run and this test proves nothing.
+        registered_sweep_count = len(master_calc._recent_sweeps)
+        assert registered_sweep_count > 0, (
+            "No sweep ever registered in master_calc across the synthetic "
+            "run — test would be vacuous (sweep_detected/sweep_direction/"
+            "sweep_follow_through_* compared None==None the whole time); "
+            "the burst-relative timestamps in _gen_sweep_trades must not "
+            "have been preserved"
+        )
+        # SJ2-A-001: also require at least one follow-through to have RESOLVED
+        # to a non-None float, so the sweep_follow_through_* keys are genuinely
+        # compared as floats (not None==None) in the parity check below — the
+        # sweep must register AND its K-bar window must close within the run.
+        assert any(v is not None for v in master_calc._ft_last.values()), (
+            "No sweep_follow_through_* ever resolved to a float in master_calc "
+            "— the ft parity comparison would be vacuous (None==None)"
+        )
+
         failures = []
         for nautilus_snap, master_snap in comparison_points:
             failures.extend(_compare_sweep_scalar_keys(nautilus_snap, master_snap))
 
         if failures:
             summary = "\n".join(failures[:15])
-            pytest.fail(f"Synthetic parity FAILED ({len(failures)} mismatches):\n{summary}")
+            pytest.fail(
+                f"Synthetic parity FAILED ({len(failures)} mismatches, "
+                f"{registered_sweep_count} sweeps registered):\n{summary}"
+            )
 
 
 # ---------------------------------------------------------------------------
@@ -411,7 +462,10 @@ class TestSweepRealDayParity:
                     bar_close_ms_k = bar_close_ns // 1_000_000
                     bar_close_s = bar_close_ns / 1e9
 
+                    # See test_synthetic_parity note above (R1-001): mirrors
+                    # SweepActor.on_bar()'s exact call order.
                     master_calc.snapshot_window(tf, now_ts_s=bar_close_s)
+                    master_calc.on_bar_close_ft(tf, price, bar_close_s)
                     master_snap = master_calc.get_all_indicators(now_ts_ms=bar_close_ms_k)
                     master_last_publish_ms = bar_close_ms_k
 
