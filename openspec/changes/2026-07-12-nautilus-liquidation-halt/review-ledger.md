@@ -33,3 +33,10 @@ Formula VERIFIED CORRECT by both judges (independent derivation + numeric LONG/S
 | R2-003 | fixed | `solve_liq` tracks conservative higher-mmr candidate; on MAX_TIER_ITERS exhaustion returns it + debug log; MMR monotonicity documented as assumed precondition. Design Tier Selection + margin spec "Tier Consistency" requirement + new non-convergent scenario. |
 | R2-004 | fixed | New "Degenerate-Position Guard" design section + spec requirement: WB−fee≤0 or wrong-side liq (LONG liq≥entry / SHORT liq≤entry) ⇒ log+skip, never book a liquidation profit. Data Flow + tests updated. |
 | R2-005 | fixed | Haircut exemption documented as a fidelity tradeoff in the SPEC (new "Liquidation-Price Haircut Exemption" requirement + scenario), not just design. Shared-swallow overfill-flag no-op interaction noted in Close Mechanics + File Changes impl notes. |
+
+## JD Round 3 (design v3) — APPROVED (both judges)
+Design ready for tasks/apply. `_pending_native_exit is None` gate verified NOT self-defeating (transient: set only on fill at :2559/:2237, None for resting brackets per :3425-3427, cleared on resolution). R2-001..R2-005 all resolved; R2-002 reconciliation verified through reconcile_three_way. Non-blocking impl notes to fold in:
+- R3-001 (WARNING): compute breach_but_escaped's liq from bar-START cached state (position cleared when check runs for TP-escape). Metric-only.
+- R3-002 (SUGGESTION): R2-001a harness test must use a real BacktestEngine interleaving, not a manual _pending_native_exit pre-set; consider extending ADR-0008 probe with a resting-order variant.
+- R3-003 (SUGGESTION): align Data Flow label to "realized_pnl = cumulative delta per R2-002".
+- JD-B-R3-001 (SUGGESTION): assert "no concurrent compensating closes" invariant when reusing the shared swallow.
