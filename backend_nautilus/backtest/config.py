@@ -92,3 +92,13 @@ class BacktestConfig:
     # Default on: no-op on non-liquidating runs (bit-exact), so leaving it on
     # is safe. CLI: `--no-liquidation-halt` flips this False for rollback/debug.
     liquidation_halt_enabled: bool = True
+
+    # Real funding-settlement modeling (native lane only, v1 bar-close accrual
+    # — see openspec/changes/2026-07-12-nautilus-funding-settlement/design.md).
+    # Default on: no-op without a provisioned funding table (fail-soft INFO,
+    # funding_modeled=False) and no-op on any run that never crosses an 8h
+    # settlement boundary (bit-exact by construction). CLI:
+    # `--no-funding-settlement` flips this False for rollback/debug.
+    # Execution-only field — see cache.py::_CACHE_EXECUTION_ONLY_CONFIG_FIELDS
+    # (must stay blacklisted so this flag never forces a Cribado rebuild).
+    funding_settlement_enabled: bool = True

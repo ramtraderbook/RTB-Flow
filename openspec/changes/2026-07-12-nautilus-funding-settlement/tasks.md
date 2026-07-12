@@ -36,7 +36,7 @@ Chain strategy: pending
 
 ## Group 1 — funding-reference-data: downloader + loader (foundation, no dependents yet)
 
-- [ ] **T1.1 [P]** Create `scripts/download_funding_history.py` (design File
+- [x] **T1.1 [P]** Create `scripts/download_funding_history.py` (design File
   Changes; "Downloader & Table Grid Contract" design.md:374-404). Owner-run
   fetch of Binance `/fapi/v1/fundingRate` (paged, 1000/req), idempotent merge.
   Snap each `fundingTime` to the 8h UTC grid with PURE INT arithmetic
@@ -50,7 +50,7 @@ Chain strategy: pending
   Satisfies: funding-reference-data → "Downloader Snaps fundingTime to the 8h
   UTC Grid", "Snapping Is Not Interpolation".
 
-- [ ] **T1.2 [P]** Create `backend_nautilus/backtest/funding_rates.py`
+- [x] **T1.2 [P]** Create `backend_nautilus/backtest/funding_rates.py`
   (mirrors `margin_tiers.py`; design Interfaces design.md:503-508):
   `FundingTableError`; `load_table(path)` cached, hard-validates
   `funding_time_ms % 28_800_000 == 0` for EVERY row plus monotonicity,
@@ -62,7 +62,7 @@ Chain strategy: pending
   Satisfies: funding-reference-data → "Loader Hard-Validates the 8h Grid",
   "Fail-Soft Posture — Absent vs Invalid".
 
-- [ ] **T1.3** Create `backend_nautilus/tests/test_funding_rates.py`
+- [x] **T1.3** Create `backend_nautilus/tests/test_funding_rates.py`
   (synthetic JSON fixtures — no network, no real table): grid-alignment
   validation → `FundingTableError`; monotonicity/cap/schema rejects;
   **jitter fixture (JA-001)**: canned API-shaped rows with ±ms jitter →
@@ -80,7 +80,7 @@ Chain strategy: pending
 
 ## Group 2 — Accrual seam in `yaml_signal_strategy.py` (the core; sequential chain)
 
-- [ ] **T2.1** Add strategy state + `_reset_funding_run_state()` called from
+- [x] **T2.1** Add strategy state + `_reset_funding_run_state()` called from
   `on_start` ONLY — NEVER `on_stop` (JD-B-203/JA2-001; `on_stop` runs inside
   `engine.end()` before the runner's metrics annotation reads counters,
   design.md:525-539). Exhaustive fields: `_funding_prev_bar_close_ms=None`,
@@ -92,7 +92,7 @@ Chain strategy: pending
   Satisfies: backtest-funding-settlement → "Exclusive Counters and Run-State
   Reset".
 
-- [ ] **T2.2** Init `accrued_funding = 0.0` at ALL THREE dict sites: primary
+- [x] **T2.2** Init `accrued_funding = 0.0` at ALL THREE dict sites: primary
   `_native_open_trade` construction (yaml_signal_strategy.py:2563) + both
   remainder-leg whitelist build sites (`_record_native_partial_close` +
   deferred finalize ~:3258) (JD-007/R2-005).
@@ -100,14 +100,14 @@ Chain strategy: pending
   Satisfies: backtest-funding-settlement → "Partial-Close Carry and Field
   Initialization".
 
-- [ ] **T2.3** Set `_funding_intrabar_fill_entry_time_ns` stamp in
+- [x] **T2.3** Set `_funding_intrabar_fill_entry_time_ns` stamp in
   `on_order_filled` at the bracket-fill branch (sole producer of
   `_pending_native_exit["source"] == "bracket_fill"`,
   yaml_signal_strategy.py:2695-2702); stamp carries the filled position's
   entry_time ns; cleared per-bar at the end of `_accrue_funding` (R2-004).
   Depends on: T2.1.
 
-- [ ] **T2.4** Implement `_accrue_funding(bar)` called in `on_bar` AFTER the
+- [x] **T2.4** Implement `_accrue_funding(bar)` called in `on_bar` AFTER the
   exit loop (:1078+) and BEFORE `_check_liquidation` (:1188) (design Data
   Flow design.md:423-474):
   - Cursor: `prev is None → cursor = close_ms, RETURN` (first-bar seed,
@@ -143,7 +143,7 @@ Chain strategy: pending
   "Accrual Seam Ordering and Boundary Cursor", "Signed Accrual Formula and
   Quantity Source", "Charge Whoever Holds at the Bar-Close Instant".
 
-- [ ] **T2.5** Create `backend_nautilus/tests/test_funding_settlement_seam.py`
+- [x] **T2.5** Create `backend_nautilus/tests/test_funding_settlement_seam.py`
   (synthetic fixtures/harness — no real table):
   condition-exit-on-settlement-bar CHARGE via stash (R2-001, doubles as the
   async-dispatch tripwire); bracket-fill-on-settlement-bar SKIP →
@@ -160,7 +160,7 @@ Chain strategy: pending
 
 ## Group 3 — Terminal-close booking + reconciliation (sequential, depends on Group 2)
 
-- [ ] **T3.1** Normal full close in `on_position_closed`: fold reads
+- [x] **T3.1** Normal full close in `on_position_closed`: fold reads
   `trade_to_close["accrued_funding"]` (stash-aware, JD-005 third source —
   NEVER `self._native_open_trade`); when `!= 0.0` (JA-010, −0.0-safe) apply
   to BOTH the equity snapshot payload (`nt_cumulative + accrued_funding`)
@@ -170,7 +170,7 @@ Chain strategy: pending
   Satisfies: backtest-funding-settlement → "Terminal-Close Booking of
   Accrued Funding".
 
-- [ ] **T3.2** Partial carry at BOTH split sites
+- [x] **T3.2** Partial carry at BOTH split sites
   (`_record_native_partial_close` + deferred finalize ~:3258): POP
   `accrued_funding` off the dict becoming the closed leg (leg books ZERO
   funding) and explicitly COPY it (and keep `entry_time`) onto the
@@ -179,7 +179,7 @@ Chain strategy: pending
   Satisfies: backtest-funding-settlement → "Partial-Close Carry and Field
   Initialization".
 
-- [ ] **T3.3** Liquidation-halt booking + WB interaction: in
+- [x] **T3.3** Liquidation-halt booking + WB interaction: in
   `_fire_liquidation_halt`, delta = `leg_pnl − entry_fee_open +
   accrued_funding`; in `_compute_liq_snapshot`, WB includes signed
   `accrued_funding` (gated `!= 0.0`); funding accrues FIRST, halt second
@@ -191,7 +191,7 @@ Chain strategy: pending
   Satisfies: backtest-funding-settlement → "Liquidation Wallet-Balance
   Interaction".
 
-- [ ] **T3.4** Widened EOD gate (JD-001/JA-006 CRITICAL): change
+- [x] **T3.4** Widened EOD gate (JD-001/JA-006 CRITICAL): change
   `if _fee_booked:` to `if _fee_booked or accrued_funding != 0.0:`; payload
   `(−entry_fee if _fee_booked else 0.0) + accrued_funding`; stamp
   `eod_funding_booked_to_equity` INDEPENDENTLY of `eod_fee_booked_to_equity`
@@ -200,7 +200,7 @@ Chain strategy: pending
   Satisfies: backtest-funding-settlement → "Terminal-Close Booking of
   Accrued Funding" (EOD scenario).
 
-- [ ] **T3.5** `backend_nautilus/backtest/metrics.py`: `reconcile_three_way`
+- [x] **T3.5** `backend_nautilus/backtest/metrics.py`: `reconcile_three_way`
   (:713) gains signed `unscored_open_funding` symmetric to
   `unscored_open_fees` (:749-779), summed from rows stamping
   `eod_funding_booked_to_equity` only; `expected_final = initial + Σpnl −
@@ -214,7 +214,7 @@ Chain strategy: pending
   Satisfies: backtest-funding-settlement → "Reconciliation and pnl_gross
   Purity".
 
-- [ ] **T3.6** Create
+- [x] **T3.6** Create
   `backend_nautilus/tests/test_funding_settlement_reconcile.py` (synthetic
   harness goldens): reconcile-exact (F9 `ok=True`, no warning) for
   {condition-exit-on-settlement, partial→settlement→EOD-open compound
@@ -230,14 +230,14 @@ Chain strategy: pending
 
 ## Group 4 — Config / CLI / disclosure / cache / determinism (parallelizable after Group 3)
 
-- [ ] **T4.1 [P]** `backend_nautilus/backtest/config.py`:
+- [x] **T4.1 [P]** `backend_nautilus/backtest/config.py`:
   `funding_settlement_enabled: bool = True`. Same commit:
   `backend_nautilus/backtest/cache.py` — add the field to
   `_CACHE_EXECUTION_ONLY_CONFIG_FIELDS` (Q5, one line — NO Cribado rebuild).
   Satisfies: backtest-funding-settlement → "Configuration, Disclosure, and
   Missing-Window Policy"; "Determinism and Cache-Hash Stability".
 
-- [ ] **T4.2 [P]** `scripts/run_backtest_nautilus.py`:
+- [x] **T4.2 [P]** `scripts/run_backtest_nautilus.py`:
   `--no-funding-settlement` CLI flag; replace the `funding_modeled=False`
   hardcode (:2601) with `enabled AND table loaded AND _funding_table_error
   is None` (post-run re-check, JA2-002 pattern :1246-1256); disclosure
@@ -250,7 +250,7 @@ Chain strategy: pending
   Satisfies: backtest-funding-settlement → "Configuration, Disclosure, and
   Missing-Window Policy"; "Native-Lane Scope Only".
 
-- [ ] **T4.3 [P]** Determinism + cache pins: extend
+- [x] **T4.3 [P]** Determinism + cache pins: extend
   `backend_nautilus/tests/test_backtest_determinism.py` — disabled-flag run,
   absent-table run, and enabled-but-no-crossing run all BYTE-IDENTICAL to
   pre-change baseline (fold + WB both gated `!= 0.0`); funding-active run
@@ -266,16 +266,16 @@ Chain strategy: pending
 
 ## Group 5 — Docs (parallelizable, after behavior is final)
 
-- [ ] **T5.1 [P]** `CLAUDE.md` — rewrite the "Funding de perps NO modelado"
+- [x] **T5.1 [P]** `CLAUDE.md` — rewrite the "Funding de perps NO modelado"
   limitation: modeled by default in the native lane (bar-close accrual,
   last-price proxy, gitignored owner-fetched table, `--no-funding-settlement`
   rollback, compat/live lanes still unmodeled).
 
-- [ ] **T5.2 [P]** `docs/NAUTILUS_BACKTESTER_USAGE.md` — flag, owner runbook
+- [x] **T5.2 [P]** `docs/NAUTILUS_BACKTESTER_USAGE.md` — flag, owner runbook
   (`download_funding_history.py --from 2025-01-01`, verify coverage),
   disclosure metrics/banners, coverage tri-state, ADR-0008 ambiguity posture.
 
-- [ ] **T5.3 [P]** `docs/NAUTILUS_STATUS.md` — add funding settlement to the
+- [x] **T5.3 [P]** `docs/NAUTILUS_STATUS.md` — add funding settlement to the
   fidelity matrix; native-lane-only scope; open questions (mark-vs-last
   quantification, promotion-report surface) as follow-ups.
 

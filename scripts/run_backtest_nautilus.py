@@ -301,6 +301,15 @@ NOTE: Must be run with .venv-nautilus Python:
              "openspec/changes/2026-07-12-nautilus-liquidation-halt/design.md.",
     )
     parser.add_argument(
+        "--no-funding-settlement",
+        action="store_true",
+        help="Disable real funding-settlement modeling (native lane, "
+             "nautilus_trade_fill only; v1 bar-close accrual, on by default "
+             "when a funding table is provisioned). Rollback/debug escape "
+             "hatch — see "
+             "openspec/changes/2026-07-12-nautilus-funding-settlement/design.md.",
+    )
+    parser.add_argument(
         "--max-ticks",
         type=int,
         default=0,
@@ -934,11 +943,25 @@ def _build_report_text(
         f"PnL Total:      ${m.get('total_pnl', 0):+,.2f}  ({fmt_pct(m.get('total_pnl_pct', 0), sign=True)})",
         f"Total trades:   {m.get('total_trades', 0)}",
         f"Total fees:     ${m.get('total_fees', 0):,.2f}",
-        # F2: perp funding is not modeled — disclose per-run (optimistic on holds
-        # that cross an 8h settlement boundary). Immaterial for short scalps.
-        *(["Funding:        NOT MODELED (perp funding excluded -- PnL optimistic "
-           "on holds crossing 8h settlement)"]
-          if m.get("funding_modeled") is False else []),
+        # Real funding-settlement modeling (v1, native lane only): disclose
+        # per-run whether funding was actually modeled, and how many windows.
+        *([f"Funding:        MODELED ({m.get('funding_windows_charged', 0)} window(s), "
+           f"total ${m.get('funding_total', 0):+,.2f} USDT"
+           + (f", {m.get('funding_windows_missing', 0)} missing" if m.get('funding_windows_missing', 0) else "")
+           + (f", {m.get('funding_windows_skipped_inflight', 0)} skipped in-flight" if m.get('funding_windows_skipped_inflight', 0) else "")
+           + ")"]
+          if m.get("funding_modeled") else
+          ["Funding:        NOT MODELED (perp funding excluded -- PnL optimistic "
+           "on holds crossing 8h settlement)"
+           + (f" [{m.get('funding_table_error')}]" if m.get("funding_table_error") else "")]),
+        # JA-011: loud partial-coverage banner, mirrors the OI under-seed
+        # disclosure posture — a gap in the funding table biases PnL
+        # optimistic for holds in the uncovered ranges.
+        *([f"[FUNDING: PARTIAL COVERAGE] {m.get('funding_windows_missing', 0)} of "
+           f"{m.get('funding_windows_charged', 0) + m.get('funding_windows_missing', 0)} "
+           f"settlement window(s) missing from the funding table -- PnL optimistic "
+           f"for holds in uncovered ranges."]
+          if m.get("funding_coverage") == "partial" else []),
         # F-3: no execution-layer liquidation model (equity floored at 0, no
         # maintenance-margin halt). Disclose per-run.
         *(["Liquidation:    NOT MODELED (equity floored at 0; no maintenance-margin "
@@ -1983,6 +2006,7 @@ def main() -> None:
         execution_mode=args.execution_mode,
         native_bracket_exits=native_bracket_exits,
         liquidation_halt_enabled=not args.no_liquidation_halt,
+        funding_settlement_enabled=not args.no_funding_settlement,
         initial_capital=args.capital,
         leverage=args.leverage,
         slippage_pct=args.slippage_pct,
@@ -2590,15 +2614,61 @@ def main() -> None:
     # 5.1: record both fee rates. In bracket mode a resting TP LIMIT fills MAKER
     # (charged this rate by Nautilus per the fill's liquidity side); SL/market = taker.
     metrics["maker_fees_pct"] = args.maker_fees_pct
-    # F2: perpetual funding is NOT modeled in the PnL/equity chain (FundingActor
-    # is an indicator input only; SimulatedExchange charges no funding). Disclose
-    # it per-run so a reader of a multi-day/overnight backtest sees the optimistic
-    # bias explicitly instead of only finding it buried in the roadmap docs. On
-    # BTCUSDT perp at ~0.01%/8h this is immaterial for short scalps (holds that
-    # never cross a 00:00/08:00/16:00 UTC boundary) but material for long holds
-    # (documented spikes to 0.1-1%/8h). Modeling real funding settlement is a
-    # separate follow-up; this is disclosure only.
-    metrics["funding_modeled"] = False
+    # Real funding-settlement modeling (v1, native lane only — see
+    # openspec/changes/2026-07-12-nautilus-funding-settlement/design.md).
+    # `funding_modeled` is a POST-RUN re-check (JA2-002 pattern, mirrors
+    # `liquidation_modeled`'s downgrade below): the flag/lane must be
+    # enabled AND a funding table must have actually loaded AND no
+    # FundingTableError must have been observed during the run. Absent flag,
+    # absent table, or a table failure ⇒ False (same disclosure line as
+    # before — PnL optimistic on holds crossing an 8h settlement boundary).
+    _funding_enabled_cfg = bool(getattr(config, "funding_settlement_enabled", True))
+    _funding_lane_ok = config.execution_mode == "nautilus_trade_fill"
+    _funding_table_meta = None
+    if _funding_enabled_cfg and _funding_lane_ok:
+        try:
+            from backend_nautilus.backtest import funding_rates as _funding_rates
+
+            _funding_table_meta = _funding_rates.table_meta()
+        except Exception:
+            _funding_table_meta = None
+    _funding_table_error = getattr(strat, "_funding_table_error", None)
+    metrics["funding_modeled"] = bool(
+        _funding_enabled_cfg
+        and _funding_lane_ok
+        and _funding_table_meta is not None
+        and _funding_table_error is None
+    )
+    if metrics["funding_modeled"]:
+        metrics["funding_table_retrieved_at"] = _funding_table_meta.get("retrieved_at_utc")
+    metrics["funding_windows_charged"] = int(getattr(strat, "funding_windows_charged", 0) or 0)
+    metrics["funding_windows_missing"] = int(getattr(strat, "funding_windows_missing", 0) or 0)
+    metrics["funding_windows_skipped_inflight"] = int(
+        getattr(strat, "funding_windows_skipped_inflight", 0) or 0
+    )
+    metrics["funding_windows_skipped_no_qty"] = int(
+        getattr(strat, "funding_windows_skipped_no_qty", 0) or 0
+    )
+    metrics["funding_ambiguous_charged"] = int(
+        getattr(strat, "funding_ambiguous_charged", 0) or 0
+    )
+    metrics["funding_total"] = _safe_float(getattr(strat, "funding_total", 0.0))
+    metrics["liq_guard_skips_funding_depleted"] = int(
+        getattr(strat, "liq_guard_skips_funding_depleted", 0) or 0
+    )
+    metrics["funding_table_error"] = _funding_table_error
+    # JA-011: coverage tri-state banner input, mirrors the OI under-seed
+    # disclosure posture. >5% missing (of in-scope charged+missing windows)
+    # ⇒ "partial" — PnL optimistic for holds in the uncovered ranges.
+    _funding_in_scope = metrics["funding_windows_charged"] + metrics["funding_windows_missing"]
+    if not metrics["funding_modeled"]:
+        metrics["funding_coverage"] = "none"
+    elif _funding_in_scope == 0 or metrics["funding_windows_missing"] == 0:
+        metrics["funding_coverage"] = "full"
+    elif (metrics["funding_windows_missing"] / _funding_in_scope) > 0.05:
+        metrics["funding_coverage"] = "partial"
+    else:
+        metrics["funding_coverage"] = "full"
     # As of the bar-close liquidation halt (v1, native lane only — see
     # openspec/changes/2026-07-12-nautilus-liquidation-halt/design.md), the
     # venue DOES enforce a maintenance-margin breach check on every 5m bar

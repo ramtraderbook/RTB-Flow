@@ -133,6 +133,70 @@ Check data availability:
 | `--use-catalog` | Off | Pre-converted catalog mode, if applicable |
 | `--catalog-dir` | `data/nautilus_catalog/btcusdt` | Applies to `--use-catalog` |
 | `--no-liquidation-halt` | Off (halt is on by default) | Disables the bar-close maintenance-margin liquidation halt (v1, `nautilus_trade_fill` only — see "Liquidation Halt" below). Rollback/debug escape hatch; no-op on non-liquidating runs either way. |
+| `--no-funding-settlement` | Off (funding is on by default when a table is provisioned) | Disables real funding-settlement modeling (v1, `nautilus_trade_fill` only — see "Funding Settlement" below). Rollback/debug escape hatch; no-op on runs with no funding table, no boundary crossed, or a compat/live lane. |
+
+### Funding Settlement (bar-close v1, native lane only)
+
+`nautilus_trade_fill` runs model REAL Binance USDT-M perp funding by default:
+every 5m bar, `_accrue_funding` detects 8h UTC settlement boundaries
+(00:00/08:00/16:00) crossed since the previous bar and accrues a signed cash
+flow (`accrued_funding`) on whoever holds the position at the settlement
+instant, using `bar.close` as the mark-price proxy (same documented proxy the
+liquidation halt uses) and the LIVE remaining quantity (never the original
+entry quantity during a deferred TP1 partial). The accrual is invisible to
+equity mid-hold — it folds into `pnl_net`/equity only at the position's
+terminal close (normal close, liquidation halt, or an EOD-open position via
+`unscored_open_funding` in the 3-way reconciliation).
+
+**Owner runbook (one-time + periodic refresh):**
+
+```bash
+python scripts/download_funding_history.py --from 2025-01-01
+```
+
+Fetches Binance `/fapi/v1/fundingRate` (full history, unlike OI's 30-day
+window), snaps every `fundingTime` to the 8h grid, and writes
+`data/btcusdt/funding_rate/funding_rates.json` (gitignored — not part of the
+repo, like aggTrades). Re-run periodically to extend coverage; the merge is
+idempotent. Verify the reported coverage range covers your backtest window
+before trusting funding-modeled PnL.
+
+Without a provisioned table, funding modeling fails soft: `funding_modeled:
+false` at INFO log level (never CRITICAL — an un-provisioned table is the
+expected state on a fresh clone), and the run behaves exactly as it did
+before this feature (byte-identical, gated on `accrued_funding != 0.0`).
+
+Key report fields (`metrics.json`):
+
+- `funding_modeled` — `True` only when the flag is on, the lane is native,
+  AND a funding table actually loaded with no validation error observed.
+- `funding_windows_charged` / `funding_windows_missing` /
+  `funding_windows_skipped_inflight` / `funding_windows_skipped_no_qty` —
+  mutually exclusive per-boundary buckets (see design.md "Boundary
+  accounting invariant").
+- `funding_ambiguous_charged` — annotation subset of `charged`: a position
+  that looked open at accrual time due to an undrained native bracket fill
+  (ADR-0008 ambiguity) was conservatively charged.
+- `funding_total` / `total_funding` — strategy-side counter vs. Σ row
+  `accrued_funding` cross-check (should always match).
+- `funding_coverage` — tri-state (`full` / `partial` / `none`); >5% missing
+  windows triggers a loud `[FUNDING: PARTIAL COVERAGE]` report banner
+  (PnL optimistic for holds in the uncovered ranges), mirroring the OI
+  under-seed disclosure posture.
+- `liq_guard_skips_funding_depleted` — count of times the liquidation-halt
+  wallet-balance guard skipped because funding alone drove WB to zero (a
+  blind spot: the real account was likely liquidated while this backtest
+  rides on).
+
+**Scope:** native lane (`nautilus_trade_fill`) backtest ONLY. The compat lane
+(`TradeSimulator`) and live/paper/testnet/real do NOT model funding — the
+real venue charges it directly on those paths; only the backtest needs a
+model. `pnl_gross` stays price-only by construction (funding is netted back
+out); `accrued_funding` is exported per-row for audit. See
+`openspec/changes/2026-07-12-nautilus-funding-settlement/design.md` for the
+full derivation (sign convention, the structural exit-state discriminator,
+the ADR-0008 conservative-ambiguity tie-breaker, and the ms/ns time-domain
+contract).
 
 ### Liquidation Halt (bar-close v1, native lane only)
 

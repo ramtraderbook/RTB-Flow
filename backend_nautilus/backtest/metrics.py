@@ -96,6 +96,12 @@ class BacktestMetrics:
             + BacktestMetrics._safe_float(t.get("exit_fee"))
             for t in trades
         )
+        # Funding-settlement modeling (v1): Σ row accrued_funding across ALL
+        # rows (scored + EOD-open) — a cross-check against the strategy's own
+        # `funding_total` counter (run_backtest_nautilus.py disclosure).
+        metrics["total_funding"] = sum(
+            BacktestMetrics._safe_float(t.get("accrued_funding")) for t in trades
+        )
         metrics["_source"] = "event_ledger"
         return metrics
 
@@ -747,6 +753,7 @@ class BacktestMetrics:
         _EOD = "native_end_of_data_synthetic"
         sum_pnl = 0.0
         unscored_open_fees = 0.0
+        unscored_open_funding = 0.0
         anomalous_rows = 0
         for t in trades:
             pnl = t.get("pnl_net", t.get("realized_pnl"))
@@ -769,6 +776,16 @@ class BacktestMetrics:
                 unscored_open_fees += BacktestMetrics._safe_float(
                     t.get("entry_fee")
                 ) + BacktestMetrics._safe_float(t.get("exit_fee"))
+            # Funding-settlement modeling (v1): signed symmetric term to
+            # `unscored_open_fees` — an EOD-open row's accrued funding was
+            # booked into equity but never scored into Σpnl (its realized_pnl
+            # stays None). Summed ONLY from rows stamping
+            # `eod_funding_booked_to_equity` (a SCORED close already carries
+            # its funding inside pnl_net, counted via `sum_pnl` above).
+            if t.get("eod_funding_booked_to_equity"):
+                unscored_open_funding += BacktestMetrics._safe_float(
+                    t.get("accrued_funding")
+                )
         final_capital = BacktestMetrics._safe_float(metrics.get("final_capital"))
         floor_masked = bool(
             metrics.get("equity_floor_masked") or metrics.get("liquidated")
@@ -776,7 +793,9 @@ class BacktestMetrics:
         if floor_masked:
             expected_final = initial_capital + sum_pnl
         else:
-            expected_final = initial_capital + sum_pnl - unscored_open_fees
+            expected_final = (
+                initial_capital + sum_pnl - unscored_open_fees + unscored_open_funding
+            )
         diff = abs(final_capital - expected_final)
         return {
             "ok": diff <= tol and anomalous_rows == 0,
@@ -784,6 +803,7 @@ class BacktestMetrics:
             "expected_final_from_trades": expected_final,
             "sum_trade_pnl": sum_pnl,
             "unscored_open_fees": unscored_open_fees,
+            "unscored_open_funding": unscored_open_funding,
             "anomalous_rows": anomalous_rows,
             "total_pnl": BacktestMetrics._safe_float(metrics.get("total_pnl")),
             "max_abs_diff": diff,

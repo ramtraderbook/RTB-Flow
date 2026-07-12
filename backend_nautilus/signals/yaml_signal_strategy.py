@@ -56,6 +56,7 @@ from nautilus_trader.model.identifiers import ClientOrderId, InstrumentId
 from nautilus_trader.trading.strategy import Strategy
 
 from backend_nautilus.backtest import margin_tiers
+from backend_nautilus.backtest import funding_rates
 from backend_nautilus.backtest.config import BacktestConfig
 from backend_nautilus.backtest.event_ledger import NativeEventLedger
 from backend_nautilus.backtest.simulator import TradeSimulator
@@ -118,6 +119,11 @@ _REENTRY_DIAG_BAR_MS = _BAR_PERIOD_MS
 # `BacktestConfig.taker_fee` is unset — was duplicated inline as a magic
 # number.
 _DEFAULT_TAKER_FEE_RATE = 0.00055
+
+# Funding-settlement 8h UTC grid, in milliseconds (00:00/08:00/16:00 UTC).
+# Single source of truth for the accrual seam's boundary arithmetic (see
+# openspec/changes/2026-07-12-nautilus-funding-settlement/design.md).
+_FUNDING_GRID_MS = 28_800_000
 
 # Número máximo de re-intentos de cierre tras rechazo/denegación de orden de salida.
 # Tras agotar este límite se emite CRITICAL y el flag se mantiene activo (la posición
@@ -431,7 +437,62 @@ class YAMLSignalStrategy(Strategy):
         # bar. None means no table error has been observed.
         self._liq_table_error: Optional[str] = None
 
+        # ── Real funding-settlement modeling (native lane v1) ───────────────
+        # See openspec/changes/2026-07-12-nautilus-funding-settlement/design.md.
+        # Strategy-owned boundary cursor, INT epoch-milliseconds (JA-009).
+        # None means "no bar has been seen yet" — the first bar seeds the
+        # cursor and charges nothing (no phantom pre-replay boundary).
+        self._funding_prev_bar_close_ms: Optional[int] = None
+        # Per-bar stamp (R2-004): entry_time (ns) of a position that filled a
+        # bracket exit intrabar this bar — lets the accrual seam COUNT the
+        # drained-fill skip instead of it being silently unobservable.
+        # Cleared at the end of every `_accrue_funding` call.
+        self._funding_intrabar_fill_entry_time_ns: Optional[int] = None
+        # A4-style fail-soft flag (mirrors `_liq_table_error`): set once a
+        # FundingTableError is observed, so accrual disables gracefully.
+        self._funding_table_error: Optional[str] = None
+        # Exclusive per-boundary buckets (R2-005 invariant).
+        self.funding_windows_charged: int = 0
+        self.funding_windows_missing: int = 0
+        self.funding_windows_skipped_inflight: int = 0
+        self.funding_windows_skipped_no_qty: int = 0
+        # Annotation SUBSET of charged (ADR-0008 conservative tie-breaker).
+        self.funding_ambiguous_charged: int = 0
+        # JA-008: wb<=0 liq-guard skip fired while funding was non-zero.
+        self.liq_guard_skips_funding_depleted: int = 0
+        # Strategy-side cross-check total (Σ cf across all charged windows).
+        self.funding_total: float = 0.0
+        # Rate-limited warning flags (first occurrence WARNING, rest DEBUG —
+        # mirrors `_record_liq_table_error`'s posture). Internal, not exported.
+        self._funding_missing_warned: bool = False
+        self._funding_no_qty_warned: bool = False
+        self._funding_depleted_warned: bool = False
+
     # ── Lifecycle ─────────────────────────────────────────────────────────────
+
+    def _reset_funding_run_state(self) -> None:
+        """Reset every funding-settlement-scoped per-run field.
+
+        Called from ``on_start`` ONLY (JD-B-203) — NEVER from ``on_stop``.
+        ``on_stop`` runs inside ``engine.end()`` BEFORE the runner's metrics
+        annotation reads these counters to build the CLI report; clearing
+        them here would permanently zero the report (the exact JA2-001 bug
+        the liquidation halt already hit — see
+        ``_reset_liquidation_halt_run_state``'s docstring).
+        """
+        self._funding_prev_bar_close_ms = None
+        self._funding_intrabar_fill_entry_time_ns = None
+        self._funding_table_error = None
+        self.funding_windows_charged = 0
+        self.funding_windows_missing = 0
+        self.funding_windows_skipped_inflight = 0
+        self.funding_windows_skipped_no_qty = 0
+        self.funding_ambiguous_charged = 0
+        self.liq_guard_skips_funding_depleted = 0
+        self.funding_total = 0.0
+        self._funding_missing_warned = False
+        self._funding_no_qty_warned = False
+        self._funding_depleted_warned = False
 
     def _reset_liquidation_halt_run_state(self) -> None:
         """Reset every liquidation-halt-scoped per-run field to its initial value.
@@ -466,6 +527,10 @@ class YAMLSignalStrategy(Strategy):
         # run's values — mirrors the existing `_same_bar_reentries` pattern,
         # which is deliberately NOT cleared in on_stop for the same reason.
         self._reset_liquidation_halt_run_state()
+        # JD-B-203: same rationale as the liquidation-halt reset above — reset
+        # funding-settlement-scoped per-run state HERE (on_start), never in
+        # on_stop (which runs before the runner reads these counters).
+        self._reset_funding_run_state()
 
         # In live_mode, sub-components emit INFO logs (not suppressed to DEBUG).
         # In backtest, they are silenced to DEBUG to reduce noise.
@@ -948,10 +1013,15 @@ class YAMLSignalStrategy(Strategy):
                     # Open trades (no realized_pnl yet) must NOT report a fake 0.0
                     # PnL — keep None so metrics never count an unrealized position
                     # as a breakeven closed trade. Closed trades carry realized_pnl.
+                    # Funding-settlement modeling (v1): pnl_gross stays
+                    # PRICE-ONLY (its documented meaning) by netting funding
+                    # back OUT — realized_pnl (pnl_net) already has it folded
+                    # in at terminal close (JD-002).
                     "pnl_gross": (
                         self._native_float(trade.get("realized_pnl"))
                         + self._native_float(trade.get("entry_fee"))
                         + self._native_float(trade.get("exit_fee"))
+                        - self._native_float(trade.get("accrued_funding"))
                     ) if trade.get("realized_pnl") is not None else None,
                     "pnl_net": (
                         self._native_float(trade.get("realized_pnl"))
@@ -959,6 +1029,10 @@ class YAMLSignalStrategy(Strategy):
                     ),
                     "entry_fee": self._native_float(trade.get("entry_fee")),
                     "exit_fee": self._native_float(trade.get("exit_fee")),
+                    "accrued_funding": self._native_float(trade.get("accrued_funding")),
+                    "eod_funding_booked_to_equity": bool(
+                        trade.get("eod_funding_booked_to_equity", False)
+                    ),
                     # Carry convergence_score/market_mode through so the metrics
                     # by_convergence_score / by_market_mode breakdowns populate on
                     # the native lane (the raw native_trade_history rows already
@@ -1180,6 +1254,14 @@ class YAMLSignalStrategy(Strategy):
                             )
                             if fully_closed:
                                 break
+
+            # Real funding-settlement modeling (v1, native lane only): AFTER
+            # the exit loop, BEFORE the liquidation check — the funding debit
+            # is a real cash obligation crystallized AT the settlement
+            # instant (= this bar's close), and the liquidation check at the
+            # same bar-close must see the wallet post-funding (Q4). See
+            # design.md "Data Flow".
+            self._accrue_funding(bar)
 
             # Liquidation halt (v1): AFTER the exit loop, BEFORE _evaluate — a
             # position closed intrabar by SL/TP/condition exit is already flat
@@ -2585,6 +2667,11 @@ class YAMLSignalStrategy(Strategy):
                 # harnesses build the strategy via __new__ (no __init__) → attribute
                 # absent → None, and metrics falls back to initial_capital for the row.
                 "capital_at_entry": getattr(self, "_native_current_equity", None),
+                # Real funding-settlement modeling (native lane v1): signed
+                # cumulative cash flow accrued mid-hold. Initialized at ALL
+                # THREE per-trade dict sites (JD-007/R2-005) — this is the
+                # PRIMARY entry-construction site.
+                "accrued_funding": 0.0,
             }
             # C1: seed the VWAP notional accumulator Σ(price·qty) from the FIRST
             # entry-fill slice. Additional slices fold into it in
@@ -2639,6 +2726,19 @@ class YAMLSignalStrategy(Strategy):
                 elif _cid is not None and str(_cid) == str(getattr(self, "_bracket_tp2_id", None)):
                     _bracket_reason = "take_profit_2"
                 if _bracket_reason is not None:
+                    # Funding-settlement stamp (R2-004): record the entry_time
+                    # of the position that just filled a bracket exit, WHILE
+                    # `_native_open_trade` is still bound. Cleared at the end
+                    # of every `_accrue_funding` call; survives
+                    # `on_position_closed` nulling the trade dict, which is
+                    # exactly what lets a same-bar SKIP be counted (the
+                    # position may LOOK flat by the time the accrual seam
+                    # runs, even though it held before this bar's close).
+                    self._funding_intrabar_fill_entry_time_ns = (
+                        self._native_open_trade.get("entry_time")
+                        if self._native_open_trade is not None
+                        else None
+                    )
                     # B-FIX (mem #2493): a full-close sibling (SL/TP2) must not
                     # overwrite/cancel a still-open PARTIAL TP1 leg. If TP1 filled
                     # across slices but never reached is_closed (so
@@ -3088,6 +3188,12 @@ class YAMLSignalStrategy(Strategy):
             # so on_position_closed can subtract it and store only the remainder's
             # share (preventing TP1 PnL from being counted twice in per-trade metrics).
             "_partial_pnl_baseline": self._native_float(position.get("realized_pnl")),
+            # Funding-settlement carry (JD-005/JA-005): COPY the accrued
+            # funding off the original row onto the remainder leg — the
+            # remainder is built from a field WHITELIST, so this must be
+            # listed explicitly or it silently vanishes. The closed leg is
+            # zeroed below (open_trade.update).
+            "accrued_funding": self._native_float(open_trade.get("accrued_funding")),
         }
 
         # FIX (multislice-pnl-inflation-bug): book the DELTA since this leg's own
@@ -3114,6 +3220,9 @@ class YAMLSignalStrategy(Strategy):
                 "is_partial": True,
                 "status": "CLOSED",
                 "exit_source": "nautilus_position_changed",
+                # Funding-settlement carry: the closed partial leg books ZERO
+                # funding — it was already copied onto the remainder leg above.
+                "accrued_funding": 0.0,
             }
         )
         self._record_native_equity_snapshot(position)
@@ -3282,6 +3391,10 @@ class YAMLSignalStrategy(Strategy):
             # (prevents TP1 PnL being counted twice) — same contract as
             # _record_native_partial_close's remainder leg.
             "_partial_pnl_baseline": _cum_pnl,
+            # Funding-settlement carry (JD-005/JA-005) — same contract as the
+            # sibling split site above: copy off the original row, zero the
+            # closed leg below.
+            "accrued_funding": self._native_float(open_trade.get("accrued_funding")),
         }
 
         # Transform the existing row into the CLOSED partial leg (own filled qty +
@@ -3297,6 +3410,8 @@ class YAMLSignalStrategy(Strategy):
                 "is_partial": True,
                 "status": "CLOSED",
                 "exit_source": "nautilus_deferred_partial_before_full_close",
+                # Funding-settlement carry: closed leg books ZERO funding.
+                "accrued_funding": 0.0,
             }
         )
 
@@ -3377,7 +3492,26 @@ class YAMLSignalStrategy(Strategy):
                     "exit_source": "nautilus_position_closed",
                 }
             )
-            self._record_native_equity_snapshot(position)
+            # Real funding-settlement modeling (v1): terminal-close fold.
+            # Fold SOURCE is `trade_to_close` — the dict being closed, NEVER
+            # `self._native_open_trade` (JD-005 third source: on the stash
+            # path `self._native_open_trade` may already be a NEW, unrelated
+            # position). Gated on `!= 0.0` (JA-010, -0.0-safe) so a run with
+            # no crossing/charge is byte-identical by construction. Snapshot
+            # payload AND row `realized_pnl` updated IN SYNC — the snapshot
+            # gets the FULL cumulative (`nt_cumulative + accrued_funding`) so
+            # `_record_native_equity_snapshot`'s internal delta isolates
+            # exactly the newly-added funding cash flow (R2-002 shape).
+            _accrued_funding = self._native_float(trade_to_close.get("accrued_funding"))
+            if _accrued_funding != 0.0:
+                trade_to_close["realized_pnl"] = (
+                    self._native_float(trade_to_close["realized_pnl"]) + _accrued_funding
+                )
+                _snapshot_position = dict(position)
+                _snapshot_position["realized_pnl"] = _cum_pnl + _accrued_funding
+                self._record_native_equity_snapshot(_snapshot_position)
+            else:
+                self._record_native_equity_snapshot(position)
             if trade_to_close is self._native_open_trade:
                 self._native_open_trade = None
             if trade_to_close is self._native_ledger_trade_pending_close:
@@ -4183,6 +4317,195 @@ class YAMLSignalStrategy(Strategy):
     # See openspec/changes/2026-07-12-nautilus-liquidation-halt/design.md +
     # specs/backtest-liquidation-halt/spec.md + specs/margin-reference-data/spec.md.
 
+    def _record_funding_table_error(self, reason: str) -> None:
+        """Record a funding-rate table load/validation failure. Logs
+        `logger.critical` only the FIRST time this run observes a failure
+        (rate-limited) — mirrors `_record_liq_table_error`. Once set, the
+        `_accrue_funding` gate disables accrual for the remainder of this run
+        (fail-soft, never crashes the backtest)."""
+        first_time = getattr(self, "_funding_table_error", None) is None
+        self._funding_table_error = reason
+        if first_time:
+            logger.critical(
+                "[native][funding] funding table load/validation failed — "
+                "funding-settlement accrual DISABLED for the remainder of "
+                "this run: %s",
+                reason,
+            )
+        else:
+            logger.debug(
+                "[native][funding] funding table still invalid (accrual disabled): %s",
+                reason,
+            )
+
+    def _accrue_funding(self, bar: Bar) -> None:
+        """Real funding-settlement modeling (v1, native lane only).
+
+        Accrues signed funding cash flow onto whoever holds a position at
+        each 8h settlement boundary crossed in ``(prev_bar_close, bar_close]``.
+        Pure accrual — NEVER mutates equity or NT-cumulative state mid-hold;
+        the accrued amount is folded into PnL only at terminal close (normal
+        close, liquidation halt, or the widened EOD gate). See
+        openspec/changes/2026-07-12-nautilus-funding-settlement/design.md
+        "Data Flow" for the full derivation this method mirrors line-by-line.
+        """
+        # Defensive init (mirrors the file-wide `__new__`-harness pattern): a
+        # lightweight unit-test strategy built via `YAMLSignalStrategy.__new__`
+        # skips `__init__`/`on_start` entirely, so the funding-scoped counters
+        # never got created. Seed them once via the same reset method
+        # `on_start` uses, so every downstream read/increment is safe.
+        if not hasattr(self, "_funding_prev_bar_close_ms"):
+            self._reset_funding_run_state()
+
+        close_ms = int(bar.ts_event // 1_000_000)
+        prev = self._funding_prev_bar_close_ms
+        if prev is None:
+            # First bar ever seen: seed the cursor, charge nothing (no
+            # phantom pre-replay boundary) — JA-009.
+            self._funding_prev_bar_close_ms = close_ms
+            return
+        # Advance the cursor ALWAYS, even while flat — a dedicated cursor
+        # (not `_last_bar_close_ms`, already overwritten earlier in on_bar)
+        # guarantees boundaries crossed while flat are consumed, never
+        # retro-charged on a later entry.
+        self._funding_prev_bar_close_ms = close_ms
+
+        # Gate: flag ON, lane-only conditions, table not previously observed
+        # broken — explicitly NOT the 5-condition `_compute_liq_snapshot` gate
+        # (JA3-001): its open-trade/status conditions would make the stash
+        # charge (case b) and the intrabar-skip (case c) unreachable. Checked
+        # BEFORE any loader touch (R4-002): flag off ⇒ zero loader calls.
+        bt_cfg = getattr(self._config, "backtest_config", None)
+        funding_enabled = (
+            bt_cfg is None or getattr(bt_cfg, "funding_settlement_enabled", True)
+        )
+        lane_ok = (
+            self._sim is None
+            and self._config.execution_mode == "nautilus_trade_fill"
+            and not self._config.live_mode
+        )
+        table_ok = getattr(self, "_funding_table_error", None) is None
+        if not (funding_enabled and lane_ok and table_ok):
+            return
+
+        # Integer 8h-grid boundaries strictly in (prev, close_ms] — no float
+        # modulo (JA-009).
+        first_boundary = ((prev // _FUNDING_GRID_MS) + 1) * _FUNDING_GRID_MS
+        boundaries = []
+        b_ms = first_boundary
+        while b_ms <= close_ms:
+            boundaries.append(b_ms)
+            b_ms += _FUNDING_GRID_MS
+        if not boundaries:
+            self._funding_intrabar_fill_entry_time_ns = None
+            return
+
+        # Structural holder discriminator (R2-004 table). Single holder for
+        # the whole call — state does not change mid-accrual.
+        open_trade = getattr(self, "_native_open_trade", None)
+        stash = getattr(self, "_native_ledger_trade_pending_close", None)
+        holder: Optional[dict] = None
+        ambiguous_bracket = False
+        if open_trade is not None:
+            holder = open_trade
+            pending = getattr(self, "_pending_native_exit", None)
+            ambiguous_bracket = bool(
+                pending is not None and pending.get("source") == "bracket_fill"
+            )
+        elif stash is not None and stash.get("status") == "OPEN":
+            holder = stash
+
+        intrabar_stamp = self._funding_intrabar_fill_entry_time_ns
+
+        for boundary_ms in boundaries:
+            if holder is None:
+                if (
+                    intrabar_stamp is not None
+                    and (int(intrabar_stamp) // 1_000_000) <= boundary_ms
+                ):
+                    # Case (c): flat now, but a bracket fill drained THIS
+                    # position intrabar strictly before the settlement
+                    # instant — SKIP, counted (not silently unobservable).
+                    self.funding_windows_skipped_inflight += 1
+                # else: genuinely flat / never held — out of scope, no bucket.
+                continue
+
+            entry_time = holder.get("entry_time")
+            if entry_time is None or (int(entry_time) // 1_000_000) > boundary_ms:
+                # Gap-entry guard (JA-004/R2-003): the holder entered AFTER
+                # this boundary — never held at the settlement timestamp.
+                continue
+
+            try:
+                rate = funding_rates.get_rate(boundary_ms)
+            except funding_rates.FundingTableError as exc:
+                self._record_funding_table_error(str(exc))
+                break  # table just broke — stop processing further boundaries this call
+            if rate is None:
+                self.funding_windows_missing += 1
+                if not self._funding_missing_warned:
+                    self._funding_missing_warned = True
+                    logger.warning(
+                        "[native][funding] no rate for settlement boundary "
+                        "%s ms — window skipped (funding_modeled stays True; "
+                        "coverage gap disclosed via funding_windows_missing).",
+                        boundary_ms,
+                    )
+                else:
+                    logger.debug(
+                        "[native][funding] no rate for settlement boundary %s ms",
+                        boundary_ms,
+                    )
+                continue
+
+            # Notional qty (JA-002): LIVE remaining_quantity if usable, else
+            # entry_quantity — NEVER `_native_open_trade_quantity()` (that
+            # helper returns the ORIGINAL qty during a deferred-partial
+            # window, a systematic overcharge).
+            qty: Optional[float] = None
+            remaining_qty = holder.get("remaining_quantity")
+            if remaining_qty is not None and self._native_float(remaining_qty) > 0.0:
+                qty = self._native_float(remaining_qty)
+            else:
+                entry_qty = holder.get("entry_quantity")
+                if entry_qty is not None and self._native_float(entry_qty) > 0.0:
+                    qty = self._native_float(entry_qty)
+            if qty is None:
+                self.funding_windows_skipped_no_qty += 1
+                if not self._funding_no_qty_warned:
+                    self._funding_no_qty_warned = True
+                    logger.warning(
+                        "[native][funding] no usable quantity (remaining/entry "
+                        "both absent/non-positive) at settlement boundary "
+                        "%s ms — window skipped, never fabricated.",
+                        boundary_ms,
+                    )
+                else:
+                    logger.debug(
+                        "[native][funding] no usable quantity at boundary %s ms",
+                        boundary_ms,
+                    )
+                continue
+
+            side = self._native_direction_from_side(holder.get("entry_side"))
+            if side not in ("LONG", "SHORT"):
+                continue
+            side_sign = 1.0 if side == "LONG" else -1.0
+            cf = -side_sign * qty * float(bar.close) * rate
+            holder["accrued_funding"] = self._native_float(holder.get("accrued_funding")) + cf
+            self.funding_windows_charged += 1
+            self.funding_total += cf
+            if ambiguous_bracket and holder is open_trade:
+                # ADR-0008 conservative tie-breaker: the position LOOKS open
+                # but may already be an undrained full-close bracket fill —
+                # charge (conservative when the charge is a debit) and
+                # annotate. Annotation subset of charged, never a bucket.
+                self.funding_ambiguous_charged += 1
+
+        # Per-bar stamp scope: clear at the end of every call that reaches
+        # here (R2-004).
+        self._funding_intrabar_fill_entry_time_ns = None
+
     def _record_liq_table_error(self, reason: str) -> None:
         """Record a MMR table load/validation failure (A4). Logs
         `logger.critical` only the FIRST time this run observes a failure
@@ -4239,7 +4562,15 @@ class YAMLSignalStrategy(Strategy):
             if self._native_position_snapshot_fired
             else self._native_float(trade.get("entry_fee"))
         )
+        # Real funding-settlement modeling (v1, Q4): WB includes the open
+        # position's accrued-but-unbooked funding (signed — credit raises WB,
+        # debit lowers it). Gated `!= 0.0` (JA-010) so untouched runs stay
+        # bit-exact. Funding accrues FIRST in on_bar (before this check
+        # runs), so a same-bar settlement is already reflected here.
+        _accrued_funding = self._native_float(trade.get("accrued_funding"))
         wb = self._native_current_equity - entry_fee_open
+        if _accrued_funding != 0.0:
+            wb += _accrued_funding
         # A4 fix (R4-001): a malformed/corrupted MMR table must disable the
         # halt gracefully — never crash the backtest run. Belt-and-braces:
         # catch `MarginTableError` (schema/sanity failures, A2) explicitly,
@@ -4266,6 +4597,24 @@ class YAMLSignalStrategy(Strategy):
         # fee (effectively requiring equity <= 2*entry_fee_open) and could
         # wrongly skip a physically valid degenerate case.
         if wb <= 0.0:
+            # JA-008: a funding-driven wb<=0 means the real account was
+            # almost certainly LIQUIDATED while the backtest rides on — a
+            # blind spot that must not be silent. Rate-limited WARNING (once
+            # per run), surfaced beside `breach_but_escaped`. A funding
+            # CREDIT can only raise WB, never trip this guard spuriously.
+            if _accrued_funding != 0.0:
+                self.liq_guard_skips_funding_depleted = (
+                    getattr(self, "liq_guard_skips_funding_depleted", 0) + 1
+                )
+                if not getattr(self, "_funding_depleted_warned", False):
+                    self._funding_depleted_warned = True
+                    logger.warning(
+                        "[native][funding] wb<=0 liq-guard skip with non-zero "
+                        "accrued funding (wb=%s accrued_funding=%s) — the real "
+                        "account was likely liquidated while this backtest "
+                        "rides on; see liq_guard_skips_funding_depleted.",
+                        wb, _accrued_funding,
+                    )
             logger.debug(
                 "[native][liquidation] guard: WB<=0, skipping "
                 "(entry=%s qty=%s wb=%s entry_fee_open=%s)",
@@ -4485,7 +4834,12 @@ class YAMLSignalStrategy(Strategy):
         # per-liquidation warning.
         side_sign = 1.0 if side == "LONG" else -1.0
         leg_pnl_component = side_sign * (liq - entry) * qty - exit_fee
-        delta = leg_pnl_component - entry_fee_open
+        # Real funding-settlement modeling (v1, Q4): this bar's settlement
+        # (if any) was already accrued BEFORE this check ran (on_bar order:
+        # _accrue_funding then _check_liquidation), so a liquidation on a
+        # settlement bar books that window's funding too.
+        _accrued_funding = self._native_float(trade.get("accrued_funding"))
+        delta = leg_pnl_component - entry_fee_open + _accrued_funding
         cumulative_liq_realized = self._native_last_realized_pnl + delta
 
         trade.update(
@@ -4702,9 +5056,32 @@ class YAMLSignalStrategy(Strategy):
         # EOD-open position.
         _entry_fee = self._native_float(self._native_open_trade.get("entry_fee"))
         _fee_booked = bool(_entry_fee and not self._native_position_snapshot_fired)
-        if _fee_booked:
+        # Real funding-settlement modeling (v1, JD-001/JA-006 CRITICAL): a
+        # partial-then-EOD-open position has `_native_position_snapshot_fired
+        # == True` ⇒ `_fee_booked == False`, so under the old `if _fee_booked:`
+        # gate any accrued-but-unbooked funding on the remainder leg would
+        # NEVER reach equity. Widen the gate to fire on EITHER condition, and
+        # book the fee/funding payload together in ONE snapshot when both
+        # apply (never two snapshots — avoids a spurious intermediate delta).
+        _accrued_funding = self._native_float(self._native_open_trade.get("accrued_funding"))
+        if _fee_booked or _accrued_funding != 0.0:
+            # `_record_native_equity_snapshot` treats its `realized_pnl` arg
+            # as the position's ABSOLUTE cumulative PnL-through-now (it
+            # internally computes delta = cumulative - _native_last_realized_pnl).
+            # The fee-only case relies on `_native_last_realized_pnl` still
+            # being at its position-open baseline of 0.0 (no prior snapshot
+            # fired for this position when `_fee_booked` is True) — passing
+            # `-entry_fee` there was ALREADY the correct absolute value.
+            # The funding-only case (partial-then-EOD-open,
+            # `_fee_booked=False`) does NOT have that invariant — a PRIOR
+            # partial-close snapshot already moved `_native_last_realized_pnl`
+            # to a nonzero cumulative baseline, so the new absolute value
+            # must be baseline + this increment, not the increment alone
+            # (byte-identical to the old formula when accrued_funding == 0.0).
+            _payload_delta = (-_entry_fee if _fee_booked else 0.0) + _accrued_funding
+            _new_cumulative = self._native_last_realized_pnl + _payload_delta
             self._record_native_equity_snapshot(
-                {"realized_pnl": -_entry_fee, "ts_event": exit_time}
+                {"realized_pnl": _new_cumulative, "ts_event": exit_time}
             )
         # R5-1: stamp whether the fee was booked SEPARATELY into equity so
         # reconcile_three_way subtracts it only for these rows. In the partial case
@@ -4713,6 +5090,11 @@ class YAMLSignalStrategy(Strategy):
         # RECONCILIATION WARNING. Stamped on the in-place row (survives into the
         # native_trades_for_metrics export).
         self._native_open_trade["eod_fee_booked_to_equity"] = _fee_booked
+        # Independent stamp (JD-001) — either/both of eod_fee_booked_to_equity
+        # and eod_funding_booked_to_equity may fire. `reconcile_three_way`'s
+        # `unscored_open_funding` sums accrued_funding for rows stamping this
+        # True, symmetric to `unscored_open_fees`.
+        self._native_open_trade["eod_funding_booked_to_equity"] = bool(_accrued_funding != 0.0)
 
         # ── Reset tracking state (prevent duplicate close) ─────────────────
         self._native_open_trade = None

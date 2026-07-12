@@ -208,6 +208,11 @@ _CACHE_EXECUTION_ONLY_CONFIG_FIELDS = frozenset(
         "save_equity_curve",
         "verbose",
         "max_trades",
+        # Funding settlement (2026-07-12-nautilus-funding-settlement, Q5):
+        # execution-only — funding books at the strategy PnL layer, never in
+        # the cached indicator stream. Must stay blacklisted so toggling it
+        # never forces a needless Cribado rebuild.
+        "funding_settlement_enabled",
     }
 )
 
