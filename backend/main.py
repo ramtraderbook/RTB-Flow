@@ -908,6 +908,18 @@ async def _periodic_depth_rest_fetch() -> None:
     thread (`run_in_executor`) — el event loop solo espera el resultado y
     hace un `swap_book()` O(1). El único trabajo síncrono en el loop es la
     asignación de atributos, no la iteración de hasta 1000 niveles.
+
+    Trade-off aceptado (resync periódico con libro VÁLIDO): durante el
+    `await` del parseo (~5-20ms) el loop sigue vivo y puede aplicar diffs WS
+    válidos al libro; el `swap_book()` posterior los DESCARTA — el snapshot
+    REST (levemente más viejo) gana. Antes de H5 el parseo on-loop bloqueaba
+    el loop, así que esa ventana era ~0; H5 la ensancha marginalmente a
+    cambio de sacar el parseo del hot path. Acotado y auto-corregible: los
+    diffs de Binance son absolutos por nivel (el nivel pisado se corrige en
+    su próximo update o en el próximo resync de 60s). Misma semántica de
+    "alineación pragmática, sin buffer de eventos pre-snapshot" que
+    `initialize_book`. Pinned en
+    backend/tests/test_dom_resync_offload.py.
     """
     while True:
         try:
@@ -934,6 +946,10 @@ async def _periodic_depth_rest_fetch() -> None:
                     "runtime.periodic.depth_rest.apply",
                     {"bids": len(bids), "asks": len(asks)},
                 ):
+                    # El snapshot REST gana: cualquier diff WS aplicado al
+                    # libro durante la ventana off-loop del parseo de arriba
+                    # se descarta acá (trade-off aceptado de H5 — ver
+                    # docstring de esta función y de `swap_book`).
                     state.dom_processor.swap_book(bids, asks)
             logger.info(
                 "Libro DOM re-sincronizado desde REST (%s)",

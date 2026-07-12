@@ -85,6 +85,15 @@ class DOMProcessor:
         loguear — segura de llamar sincrónicamente en el event loop tras un
         parseo hecho en `run_in_executor`, atómica respecto al único thread
         que muta el libro.
+
+        Trade-off aceptado (H5): el snapshot pisa TODO el estado previo —
+        diffs WS válidos aplicados durante la ventana del parseo off-loop
+        (~5-20ms en `_periodic_depth_rest_fetch`) se descartan. Acotado y
+        auto-corregible (los diffs de Binance son absolutos por nivel: el
+        nivel pisado se corrige en su próximo update o en el próximo resync
+        de 60s); misma semántica "sin buffer pre-snapshot" que
+        `initialize_book`, con ventana marginalmente más ancha que el viejo
+        parseo on-loop. Pinned en backend/tests/test_dom_resync_offload.py.
         """
         self._bids = bids
         self._asks = asks

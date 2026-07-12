@@ -246,3 +246,126 @@ class TestPeriodicDepthRestFetchOffload:
                     await task
 
         asyncio.run(run())
+
+    def test_periodic_resync_swap_discards_valid_diffs_applied_during_parse_window(
+        self, monkeypatch
+    ) -> None:
+        """PIN del trade-off aceptado de H5 (resync PERIÓDICO, libro VÁLIDO).
+
+        Durante la ventana off-loop del parseo (~5-20ms), un diff WS con
+        cadena VÁLIDA sí se aplica al libro vivo (esto NO pasaba antes de
+        H5: el parseo on-loop bloqueaba el loop). El `swap_book` posterior
+        lo DESCARTA: el snapshot REST gana y el post-estado es EXACTAMENTE
+        el snapshot (no snapshot+diff). Acotado y auto-corregible (diffs de
+        Binance absolutos por nivel) — misma semántica "sin buffer
+        pre-snapshot" que `initialize_book`. Si un refactor futuro cambia
+        esta semántica silenciosamente (ej: buffer de diffs, o el diff
+        sobrevive al swap), este test lo caza."""
+
+        async def run() -> None:
+            state = main_mod.state
+            proc = DOMProcessor()
+            proc.initialize_book(bids=[[50.0, 1.0]], asks=[[60.0, 1.0]])
+            proc.apply_depth_update(
+                {
+                    "first_update_id": 1, "final_update_id": 1,
+                    "prev_final_update_id": -1,
+                    "bids": [], "asks": [], "timestamp": 1,
+                }
+            )
+            assert proc._last_update_id == 1
+            assert proc.is_book_valid()
+            monkeypatch.setattr(state, "dom_processor", proc)
+            monkeypatch.setattr(state, "_dom_resync_event", asyncio.Event())
+
+            raw = json.dumps(
+                {"bids": [["200.0", "5.0"]], "asks": [["210.0", "5.0"]]}
+            ).encode()
+
+            class _FakeRestClient:
+                async def get_depth_raw(self, symbol: str, limit: int) -> bytes:
+                    return raw
+
+            monkeypatch.setattr(state, "rest_client", _FakeRestClient())
+
+            parse_started = asyncio.Event()
+            release_parse = asyncio.Event()
+
+            async def slow_run_in_executor(executor, fn, *args):
+                parse_started.set()
+                await release_parse.wait()
+                return fn(*args)
+
+            loop = asyncio.get_running_loop()
+            monkeypatch.setattr(loop, "run_in_executor", slow_run_in_executor)
+
+            # Caso PERIÓDICO: sin gap previo — NO seteamos el resync event;
+            # el fetch se dispara por el timeout de 60s (acá lo forzamos
+            # parcheando wait_for para simular el timeout inmediato).
+            real_wait_for = asyncio.wait_for
+            fired_once = asyncio.Event()
+
+            async def timeout_once(awaitable, timeout):
+                if timeout == 60.0 and not fired_once.is_set():
+                    fired_once.set()
+                    # Consumir el awaitable para no dejar coroutine colgada.
+                    inner = asyncio.ensure_future(awaitable)
+                    inner.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await inner
+                    raise asyncio.TimeoutError
+                return await real_wait_for(awaitable, timeout)
+
+            monkeypatch.setattr(main_mod.asyncio, "wait_for", timeout_once)
+
+            task = asyncio.create_task(main_mod._periodic_depth_rest_fetch())
+            try:
+                await real_wait_for(parse_started.wait(), timeout=1.0)
+
+                # Diff con cadena VÁLIDA (prev_u=1 == last_u=1) DURANTE la
+                # ventana del parseo: SÍ se aplica al libro vivo.
+                applied_mid = proc.apply_depth_update(
+                    {
+                        "first_update_id": 2, "final_update_id": 2,
+                        "prev_final_update_id": 1,
+                        "bids": [[55.0, 7.0]], "asks": [], "timestamp": 2,
+                    }
+                )
+                assert applied_mid is True
+                assert proc.is_book_valid()
+                assert proc._bids == {50.0: 1.0, 55.0: 7.0}
+                assert proc._last_update_id == 2
+
+                release_parse.set()
+                for _ in range(50):
+                    if proc._bids == {200.0: 5.0}:
+                        break
+                    await asyncio.sleep(0.01)
+
+                # El swap DESCARTA el diff aplicado en la ventana: el
+                # post-estado es EXACTAMENTE el snapshot (55.0 NO sobrevive)
+                # y el baseline de secuencia queda reseteado — determinístico.
+                assert proc._bids == {200.0: 5.0}
+                assert proc._asks == {210.0: 5.0}
+                assert 55.0 not in proc._bids
+                assert proc._last_update_id is None
+                assert proc.is_book_valid()
+
+                # Auto-corrección: el siguiente diff (absoluto por nivel)
+                # re-publica el nivel y fija el nuevo baseline sin gap.
+                applied_post = proc.apply_depth_update(
+                    {
+                        "first_update_id": 3, "final_update_id": 3,
+                        "prev_final_update_id": 2,
+                        "bids": [[55.0, 7.0]], "asks": [], "timestamp": 3,
+                    }
+                )
+                assert applied_post is True
+                assert proc._bids == {200.0: 5.0, 55.0: 7.0}
+                assert proc._last_update_id == 3
+            finally:
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await task
+
+        asyncio.run(run())
