@@ -92,7 +92,14 @@ price (not merely at entry), the system MUST resolve the tier via a bounded
 iterative search: solve the liquidation price with an assumed tier, verify the
 liquidation notional (`qty × liq`) falls within that tier's bracket, and
 re-solve with the corrected tier if it does not, up to a fixed maximum number of
-deterministic iterations.
+deterministic iterations. The iteration's convergence relies on the tier table's
+maintenance-margin rate being non-decreasing in notional (an assumed
+precondition, documented on the accessor; Binance's published schedule satisfies
+it). On exhausting the maximum iterations without a fixed point (only possible on
+a non-monotonic/edited table), the search MUST terminate deterministically by
+returning the most conservative candidate seen — the higher-`mmr` tier, whose
+liquidation price sits closer to entry — and log the exhaustion, rather than
+looping or returning an optimistic price.
 
 #### Scenario: Entry and liquidation notionals in the same bracket
 
@@ -110,6 +117,15 @@ deterministic iterations.
 - THEN the final liquidation price MUST be computed with the tier of the
   liquidation-notional bracket (self-consistent), within the bounded iteration
   limit, deterministically
+
+#### Scenario: Non-convergent table exhausts iterations conservatively
+
+- GIVEN a (pathological or edited) tier table for which the iterative search does
+  not reach a fixed point within the maximum iterations
+- WHEN the search exhausts its iteration budget
+- THEN it MUST return the most conservative candidate seen (the higher-`mmr`
+  tier, liquidation price closest to entry) and log the exhaustion, terminating
+  deterministically without returning an optimistic price
 
 ### Requirement: Last-Price Proxy Documented as Default
 

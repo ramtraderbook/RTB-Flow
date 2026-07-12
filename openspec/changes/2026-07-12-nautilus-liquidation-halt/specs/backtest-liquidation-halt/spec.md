@@ -58,9 +58,18 @@ on its entry bar in v1).
 
 ### Requirement: Conservative Interaction With SL/TP (v1)
 
-The v1 behavior with respect to the strategy's own SL/TP MUST be conservative —
-it MUST NOT fabricate edge, and it explicitly accepts a pessimistic outcome when
-a wider stop fills first.
+The v1 behavior with respect to the strategy's own SL/TP MUST be conservative for
+the ENUMERATED caught case, and it explicitly accepts a pessimistic outcome when
+a wider stop fills first. The conservative guarantee is **best-effort over the
+enumerated caught case, NOT an absolute "never fabricates edge" guarantee**: the
+caught case is a breach where the position survives the bar via NO exit path (see
+"Forced Close at Liquidation Price"). Two intrabar-ordering cases — the TP-escape
+(worst price breaches the liquidation price and then the price rallies so a TP
+fills before bar-close) and the entry-bar dip-through-and-recover — are
+disclosed, un-caught residuals of a bar-close model, resolvable only by the
+deferred intrabar `SimulatedExchange` liquidation-order fast-follow. The system
+MUST surface how often these residual cases occur via the `breach_but_escaped`
+metric (see "Best-Effort Disclosure of Residual Intrabar Cases").
 
 #### Scenario: Wider SL beyond the liquidation price fills first (accepted v1)
 
@@ -78,6 +87,44 @@ a wider stop fills first.
 - WHEN the bar is processed
 - THEN the SL fires first (as it would on the real venue) and NO liquidation halt
   occurs
+
+### Requirement: Best-Effort Disclosure of Residual Intrabar Cases
+
+The system MUST expose a per-run `breach_but_escaped` counter equal to the number
+of bars on which the bar's worst-case intrabar price breached the position's
+liquidation price BUT no liquidation halt fired because the position exited or was
+prevented from being liquidated via a non-liquidation path (an SL/TP/condition
+exit filling that bar, an in-flight exit standing the check down, or the
+entry-bar restriction declining). This counter MUST NOT affect the ledger,
+equity, or trade sequence — it is a transparency signal that makes the bar-close
+model's known intrabar blind spots (TP-escape, entry-bar dip-and-recover)
+auditable rather than silent.
+
+#### Scenario: Breach that escaped via a non-liquidation path is counted
+
+- GIVEN a bar whose worst-case price breached the liquidation price but on which
+  the position instead exited (TP filled) or survived without a forced close
+- WHEN the liquidation check evaluates that bar
+- THEN no liquidation halt MUST fire, and `breach_but_escaped` MUST be
+  incremented for that bar, with no change to the ledger or equity
+
+### Requirement: Degenerate-Position Guard — No Liquidation Profit
+
+The system MUST NOT book a liquidation as a PROFIT. In addition to requiring the
+computed liquidation price to be greater than zero, the check MUST skip (log, no
+halt) when the wallet balance net of the un-booked entry fee is not positive, or
+when the computed liquidation price is on the wrong side of entry (for a LONG,
+liquidation price at or above entry; for a SHORT, liquidation price at or below
+entry).
+
+#### Scenario: Wrong-side liquidation price is skipped
+
+- GIVEN a degenerate input (depleted wallet, or a tier computation) that yields a
+  LONG liquidation price at or above the entry price (or a SHORT at or below
+  entry)
+- WHEN the liquidation check evaluates
+- THEN it MUST log and skip without forcing a close, so no liquidation with a
+  positive (profitable) realized PnL is ever booked
 
 ### Requirement: Forced Close at Liquidation Price
 
@@ -102,6 +149,25 @@ for the liquidation notional and realized PnL.
 - THEN the entry commission MUST NOT be deducted a second time (the
   snapshot-fired discriminator gates it), and the equity snapshot MUST be driven
   by the exact cumulative realized-PnL payload so no fee is double-counted
+
+### Requirement: Liquidation-Price Haircut Exemption (Fidelity Tradeoff)
+
+The forced liquidation close MUST be exempt from the fill-price slippage/haircut
+applied to ordinary market exits (its `exit_source` MUST be excluded from the
+haircut, the same way END_OF_DATA synthetic closes are), booking the fill exactly
+at the computed liquidation price. This is a documented **fidelity tradeoff**: it
+models the liquidation as a reduce-only order executed at the fair liquidation
+price with zero additional execution cost, rather than applying the taker haircut
+a real market liquidation might incur. It is accepted for v1 to keep the
+liquidation PnL bit-exact and deterministic; a more realistic execution-cost model
+is deferred to the intrabar fast-follow.
+
+#### Scenario: Liquidation fill is exempt from the market haircut
+
+- GIVEN a forced liquidation close at the computed liquidation price
+- WHEN the fill is booked
+- THEN the fill price MUST equal the liquidation price exactly (no slippage
+  haircut applied), consistent with the END_OF_DATA synthetic-close exemption
 
 ### Requirement: Ledger-Neutral Native Flatten
 
@@ -130,7 +196,8 @@ fabricate a phantom entry row nor double-book any fee.
 ### Requirement: Native/Backtest-Only Gate
 
 The liquidation check MUST fire ONLY under the native backtest lane and MUST
-never fire in live, paper, or testnet execution.
+never fire in live, paper, or testnet execution. It MUST also stand down when a
+native exit is in-flight for the position on the current tick.
 
 #### Scenario: Live mode blocks the seam
 
@@ -139,6 +206,19 @@ never fire in live, paper, or testnet execution.
 - THEN the check MUST return without evaluating any breach (mirroring the EOD
   synthetic-close 5-condition gate: `_sim is None`, `execution_mode ==
   "nautilus_trade_fill"`, `not live_mode`, open trade present, status OPEN)
+
+#### Scenario: In-flight native exit blocks the seam (event-ordering race)
+
+- GIVEN the closing tick of a bar has already submitted a native SL/TP/condition
+  reduce-only exit for the position (so an exit is in-flight — the venue is
+  mid-close), and the position-closed/order-filled follow-up has NOT yet drained
+  from the message bus when `on_bar` is dispatched synchronously within
+  `on_trade_tick`
+- WHEN `on_bar` reaches the liquidation check while the open-trade state still
+  reads OPEN
+- THEN the check MUST stand down (no forced close, no halt) because an in-flight
+  exit is pending, preventing a FALSE liquidation being fired on a position the
+  venue is already closing (a double-book of an in-flight exit)
 
 ### Requirement: Post-Halt Order Suppression
 
@@ -215,15 +295,30 @@ purely from a floored-equity or MTM heuristic.
 The forced liquidation close MUST reconcile 3-way with the run's trade ledger,
 equity curve, and `total_fees` accounting (per existing fidelity gate F9) — the
 liquidation exit is an ordinary fee-bearing trade for reconciliation purposes,
-not an out-of-band adjustment. A fee-booked stamp MUST prevent double-subtracting
-the entry fee in reconciliation when a partial take-profit already booked it.
+not an out-of-band adjustment. The liquidation row's net PnL MUST be the
+cumulative snapshot delta (identical in shape to a normal close: the position's
+cumulative realized PnL minus the last-recorded cumulative), so the entry fee is
+contained in the cumulative exactly once and the F9 reconciliation
+(`final == initial + Σscored`) closes with NO per-liquidation warning. The
+fee-booked stamp recording which path booked the entry fee MUST be AUDIT-ONLY —
+it is for forensic tracing and MUST NOT be consumed by the reconciliation to add
+or subtract any amount (the cumulative delta already reconciles).
 
 #### Scenario: Liquidation trade reconciles like any other trade
 
 - GIVEN a run containing one forced liquidation close among other normal exits
 - WHEN the F9 3-way reconciliation check runs (trades vs equity vs total_fees)
 - THEN the liquidation trade's fee and PnL MUST reconcile exactly, with no
-  discrepancy attributable to the liquidation path
+  discrepancy attributable to the liquidation path, and no per-liquidation
+  entry-fee warning MUST be raised
+
+#### Scenario: Fee-booked stamp is audit-only
+
+- GIVEN a liquidation close whose entry fee was already booked by a prior partial
+  take-profit snapshot
+- WHEN reconciliation runs
+- THEN the fee-booked stamp MUST NOT cause the entry fee to be added or subtracted
+  a second time; reconciliation relies solely on the cumulative snapshot delta
 
 ### Requirement: Per-Position Halt, Not Run Halt
 
