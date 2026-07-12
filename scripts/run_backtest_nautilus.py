@@ -688,6 +688,12 @@ def _save_outputs(
     metrics["leverage"] = leverage
     metrics["date_from"] = date_from
     metrics["date_to"] = date_to
+    # WU1/WU2 (C1/H4/H5/M1/M5): persist the requested slippage/fees so a WFO/scenario
+    # read-back of this metrics.json can cross-check the artifact was produced with
+    # the SAME cost assumptions the caller requested — closes the stale-artifact
+    # caveat that let a cached/mismatched cell silently no-op the slippage stress.
+    metrics["slippage_pct"] = slippage_pct
+    metrics["fees_pct"] = fees_pct
     with open(os.path.join(out_dir, "metrics.json"), "w", encoding="utf-8") as f:
         # B4 (intentional): metrics.json may contain the literal `Infinity` token
         # (invalid strict JSON) for profit_factor/sortino_ratio when a strategy has
@@ -774,11 +780,21 @@ def _build_report_text(
         return f"{value:+.2f}"
 
     m = metrics
-    slippage_label = (
-        f"{slippage_pct:.3f}%"
-        if execution_mode == "compat_fixed_slippage"
-        else "N/A (native market matching)"
-    )
+    _native_hc = m.get("execution_haircut") if execution_mode == "nautilus_trade_fill" else None
+    if execution_mode == "compat_fixed_slippage":
+        slippage_label = f"{slippage_pct:.3f}%"
+    elif execution_mode == "nautilus_trade_fill" and _native_hc:
+        # WU1: native fills ignore --slippage-pct (SimulatedExchange matching, not a
+        # fixed-slippage model). Show the post-hoc fitness-only haircut instead of a
+        # bare "N/A" so the report never implies the stress had zero effect.
+        slippage_label = (
+            f"haircut {_native_hc['per_side_pct']:.3f}%/side "
+            f"({_native_hc['roundtrip_bps']:.1f} bps RT, fitness) -- "
+            f"cost ${_native_hc['cost_usdt']:,.2f} -> "
+            f"fitness PnL ${m.get('total_pnl_haircut', 0):+,.2f}"
+        )
+    else:
+        slippage_label = "N/A (native market matching)"
     # FIX #2: surface partial coverage in the report when days were missing.
     days_requested = m.get("days_requested")
     days_covered = m.get("days_covered")
@@ -1767,7 +1783,12 @@ def main() -> None:
         print(f"\n[Nautilus] Strategy:  {args.strategy}")
         print(f"[Nautilus] Period:    {args.date_from} -> {args.date_to} ({len(days)} day(s))")
         print(f"[Nautilus] Capital:   ${args.capital:,.2f} | Leverage: {args.leverage}x")
-        print(f"[Nautilus] Fees:      {args.fees_pct:.3f}% taker / {args.maker_fees_pct:.3f}% maker | Slippage: {args.slippage_pct:.3f}%")
+        _slip_suffix = (
+            " (post-hoc fitness haircut only -- native fills ignore --slippage-pct)"
+            if config.execution_mode == "nautilus_trade_fill"
+            else ""
+        )
+        print(f"[Nautilus] Fees:      {args.fees_pct:.3f}% taker / {args.maker_fees_pct:.3f}% maker | Slippage: {args.slippage_pct:.3f}%{_slip_suffix}")
         print(f"[Nautilus] Execution: {config.execution_mode}")
         if plan.unsupported:
             print(f"[Nautilus] Validation: {plan.validation_status} ({len(plan.unsupported)} unsupported)")
@@ -2248,6 +2269,26 @@ def main() -> None:
         "insert": args.insert_latency_ms,
         "cancel": args.cancel_latency_ms,
     }
+    # WU1 (C1/H4/H5/M1/M5): native (nautilus_trade_fill) mode ignores
+    # --slippage-pct entirely (fills come from the SimulatedExchange, not a fixed
+    # slippage model) — that made the slippage_5x robustness stress a NO-OP for
+    # native runs. Apply a metrics-layer post-hoc execution haircut so the fitness
+    # PnL used for ranking/WFO/scenarios actually moves with slippage_pct. The raw
+    # total_pnl/total_pnl_pct stay UNTOUCHED (venue-faithful, 3-way reconciliation
+    # unaffected) — only the new *_haircut keys carry the adjusted figures.
+    if config.execution_mode == "nautilus_trade_fill":
+        _hc = BacktestMetrics.execution_haircut(
+            metrics_input_trades, args.slippage_pct, args.capital
+        )
+        metrics["execution_haircut"] = _hc
+        metrics["total_pnl_haircut"] = metrics["total_pnl"] - _hc["cost_usdt"]
+        # Same percentage basis as total_pnl_pct (calculate()'s A8 guard: 0.0 on a
+        # non-positive capital base instead of dividing by zero).
+        metrics["total_pnl_pct_haircut"] = (
+            (metrics["total_pnl_haircut"] / args.capital * 100)
+            if args.capital > 0
+            else 0.0
+        )
     # Auditable: which exit-decision model produced these fills. "native_bracket"
     # only when bracket exits are on AND native fills are used; otherwise the
     # current 5m bar-close low->high->close heuristic.
@@ -2415,6 +2456,14 @@ def main() -> None:
     pnl = m.get("total_pnl", 0)
     pnl_pct = m.get("total_pnl_pct", 0)
     print(f"  PnL Net:       ${pnl:+,.2f}  ({pnl_pct:+.1f}%)")
+    _hc = m.get("execution_haircut") if config.execution_mode == "nautilus_trade_fill" else None
+    if _hc:
+        print(
+            f"  PnL (haircut): ${m.get('total_pnl_haircut', pnl):+,.2f}  "
+            f"({m.get('total_pnl_pct_haircut', pnl_pct):+.1f}%) -- "
+            f"{_hc['per_side_pct']:.3f}%/side ({_hc['roundtrip_bps']:.1f} bps RT) "
+            f"cost ${_hc['cost_usdt']:,.2f} [fitness/ranking only]"
+        )
     max_dd = m.get("max_drawdown_pct", 0)
     sharpe = m.get("sharpe_ratio", 0)
     print(f"  Max Drawdown:  {max_dd:.1f}%")

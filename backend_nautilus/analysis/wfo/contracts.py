@@ -104,6 +104,18 @@ class SegmentMetrics:
     # cual modelo produjo el PnL. "" cuando el artefacto no trae la key
     # (mismo patron tolerante que profit_factor/calmar_ratio arriba).
     exit_model: str = ""
+    # WU2 (C1/H4/H5/M1/M5 fidelity fix): en un run nautilus_trade_fill,
+    # total_pnl/total_pnl_pct de ARRIBA son el PnL AJUSTADO por el haircut
+    # post-hoc de ejecucion (metrics.json["total_pnl_haircut"/"total_pnl_pct_haircut"])
+    # — es el que ahora maneja fitness/ranking/decay, para que el stress
+    # slippage_5x deje de ser un no-op en modo native. Los valores RAW
+    # (venue-faithful, pre-haircut) se preservan aca para auditoria; 0.0 en
+    # un run compat/cache (sin haircut) o en un artefacto pre-WU1 (fallback
+    # tolerante de fold_runner.py). roundtrip_bps es el mismo valor
+    # informativo de metrics.json["execution_haircut"]["roundtrip_bps"].
+    total_pnl_raw: float = 0.0
+    total_pnl_pct_raw: float = 0.0
+    haircut_roundtrip_bps: float = 0.0
 
 
 @dataclass(frozen=True)

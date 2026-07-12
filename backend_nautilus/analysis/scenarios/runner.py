@@ -28,15 +28,18 @@ def _scoped_rmtree(path: str, allowed_root: str, *, context: str) -> None:
     `wfo/optimizer.py::_scoped_rmtree` — explicit `raise ScenarioError`,
     NEVER a bare assert.
 
-    Stale-artifact hardening (Fase 6C fix): the read-back guard inherited
-    from `run_segment` (fidelity guards #1/#2) cross-checks strategy/
-    date_from/date_to but NOT fees_pct/slippage_pct — `metrics.json` does
-    not carry those keys (see `scripts/run_backtest_nautilus.py::_save_outputs`),
-    so a stale `metrics.json` left over from a prior run with DIFFERENT
-    multipliers over the SAME (strategy, window) could otherwise be
-    silently accepted. Combined with the multiplier-aware directory naming
-    in `run_all_scenarios` (each multiplier gets its own dir), this
-    pre-run cleanup guarantees every replay writes into an empty dir.
+    Stale-artifact hardening (Fase 6C fix, superseded by WU2 fidelity guard #4):
+    the read-back guard inherited from `run_segment` (fidelity guards #1/#2)
+    cross-checks strategy/date_from/date_to. As of WU2 (`fix/fill-fidelity-prompt6`,
+    C1/H4/H5/M1/M5 execution-haircut fix), `metrics.json` ALSO carries
+    `slippage_pct`/`fees_pct` (see `scripts/run_backtest_nautilus.py::_save_outputs`)
+    and `run_segment` cross-checks them against the requested values (fidelity
+    guard #4) — a stale `metrics.json` from a prior run with DIFFERENT
+    multipliers over the SAME (strategy, window) now raises `WfoError` on its
+    own, independent of directory naming. This pre-run cleanup + the
+    multiplier-aware directory naming in `run_all_scenarios` (each multiplier
+    gets its own dir) remain in place as defense-in-depth (belt-and-suspenders),
+    not the only guard against a stale artifact anymore.
     """
     resolved_root = os.path.realpath(allowed_root)
     resolved_path = os.path.realpath(path)

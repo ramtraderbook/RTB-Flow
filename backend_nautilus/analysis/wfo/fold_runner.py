@@ -262,9 +262,54 @@ def run_segment(
             "— warn/blocked run must not feed a WFO verdict"
         )
 
+    # WU2 (C1/H4/H5/M1/M5 fidelity fix) — Guardrail de fidelidad #3: cada
+    # replay nautilus_trade_fill DEBE ahora traer el haircut post-hoc de
+    # ejecucion (WU1). Su ausencia significa un artefacto stale/pre-haircut
+    # (metrics.json de un run_backtest_nautilus.py viejo) — aceptarlo en
+    # silencio reintroduciria exactamente el bug que este fix cierra: el
+    # stress slippage_5x volveria a ser un no-op para modo native. FAIL
+    # CLOSED, sin fallback tolerante (a diferencia de profit_factor/
+    # calmar_ratio arriba, que SI son campos legitimamente opcionales).
+    _hc = m.get("execution_haircut")
+    _total_pnl_haircut = m.get("total_pnl_haircut")
+    if _hc is None or _total_pnl_haircut is None or "total_pnl_pct_haircut" not in m:
+        raise WfoError(
+            f"fold {fold_id} {segment_label}: execution_mode=nautilus_trade_fill "
+            "but metrics.json is missing execution_haircut/total_pnl_haircut/"
+            "total_pnl_pct_haircut — this artifact predates the WU1 execution-haircut "
+            "fix (or was produced by a stale script); a fresh replay always carries "
+            "these keys. Refusing to feed un-haircut PnL into a WFO verdict (would "
+            "silently make the slippage stress a no-op again)."
+        )
+
+    # Guardrail de fidelidad #4: cross-check que el metrics.json leido de vuelta
+    # fue efectivamente producido con el slippage/fees PEDIDOS para este segmento
+    # — cierra el escape hatch de un output_dir reusado/stale que pasara el check
+    # de strategy/date_from/date_to (arriba) pero llevara un slippage_pct distinto
+    # (p.ej. un cell cacheado de un run baseline reusado para el run stressed).
+    _FLOAT_TOL = 1e-9
+    metrics_slippage_pct = m.get("slippage_pct")
+    metrics_fees_pct = m.get("fees_pct")
+    if metrics_slippage_pct is None or abs(float(metrics_slippage_pct) - float(slippage_pct)) > _FLOAT_TOL:
+        raise WfoError(
+            f"fold {fold_id} {segment_label}: stale metrics.json mismatch in '{output_dir}' — "
+            f"requested slippage_pct={slippage_pct!r}, but read back "
+            f"slippage_pct={metrics_slippage_pct!r} — refusing a possibly-stale fresh "
+            "replay read-back (this would silently no-op the slippage stress)"
+        )
+    if metrics_fees_pct is None or abs(float(metrics_fees_pct) - float(fees_pct)) > _FLOAT_TOL:
+        raise WfoError(
+            f"fold {fold_id} {segment_label}: stale metrics.json mismatch in '{output_dir}' — "
+            f"requested fees_pct={fees_pct!r}, but read back "
+            f"fees_pct={metrics_fees_pct!r} — refusing a possibly-stale fresh replay read-back"
+        )
+
     return SegmentMetrics(
-        total_pnl_pct=float(m.get("total_pnl_pct", 0.0)),
-        total_pnl=float(m.get("total_pnl", 0.0)),
+        # WU2: total_pnl/total_pnl_pct now carry the HAIRCUT-ADJUSTED (fitness)
+        # PnL — this is what makes the slippage_5x stress actually bite for
+        # WFO/scenario verdicts. Raw (venue-faithful) values preserved below.
+        total_pnl_pct=float(m.get("total_pnl_pct_haircut", 0.0)),
+        total_pnl=float(_total_pnl_haircut),
         total_trades=int(m.get("total_trades", 0)),
         win_rate=float(m.get("win_rate", 0.0)),
         sharpe_ratio=float(m.get("sharpe_ratio", 0.0)),
@@ -282,6 +327,11 @@ def run_segment(
         # segment's PnL. run_backtest_nautilus.py already defaults to
         # native_bracket_exits=True; this just makes it auditable downstream.
         exit_model=str(m.get("exit_model", "")),
+        # WU2: raw (venue-faithful, pre-haircut) PnL preserved for audit/
+        # reconciliation — never fed into fitness/decay math.
+        total_pnl_raw=float(m.get("total_pnl", 0.0)),
+        total_pnl_pct_raw=float(m.get("total_pnl_pct", 0.0)),
+        haircut_roundtrip_bps=float(_hc.get("roundtrip_bps", 0.0)),
     )
 
 

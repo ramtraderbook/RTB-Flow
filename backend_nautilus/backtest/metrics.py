@@ -94,6 +94,85 @@ class BacktestMetrics:
         return metrics
 
     @staticmethod
+    def execution_haircut(
+        trades: List[dict[str, Any]],
+        slippage_pct: float,
+        initial_capital: float,
+    ) -> dict:
+        """Post-hoc execution-quality haircut for NATIVE (nautilus_trade_fill) runs.
+
+        WU1 (C1/H4/H5/M1/M5 fidelity audit): native mode fills via NautilusTrader's
+        `SimulatedExchange` and does NOT apply `--slippage-pct` to any order/fill
+        price (see `scripts/run_backtest_nautilus.py` — slippage is compat-only).
+        That made the `slippage_5x` robustness stress a NO-OP for native runs: the
+        stressed replay was byte-identical to the baseline, so the retention gate
+        always passed WITHOUT the shock ever biting.
+
+        This is a METRICS-LAYER cost model, not a fill-price mutation: it estimates
+        what a `slippage_pct`-per-side execution cost would have been, as a notional
+        haircut applied AFTER the fact to the venue-faithful PnL, for FITNESS/RANKING
+        purposes only. It never touches trades/fills/the ledger/equity curve — the
+        raw `total_pnl`/`total_pnl_pct` remain venue-faithful and the 3-way
+        reconciliation (`reconcile_three_way`) stays bit-identical.
+
+        Cost model (roundtrip, per scored trade):
+            cost_usdt = Sum( entry_price * quantity + exit_price * quantity ) * (slippage_pct / 100)
+
+        `quantity` is reconstructed per-row from that row's own
+        `position_size_usdt / entry_price` (each leg of a partial-TP position
+        carries its OWN `position_size_usdt`, computed from its own fill quantity —
+        see `YAMLSignalStrategy._native_position_size_usdt` / `native_trades_for_metrics`
+        — so partial legs are costed once each, never double-counted).
+
+        Scored rows MIRROR `calculate_from_event_ledger`'s filter exactly: drop the
+        end-of-data synthetic close (`exit_source == "native_end_of_data_synthetic"`)
+        and any row whose `pnl_net`/`realized_pnl` is None (an open/unrealized row).
+        A CLOSED, non-EOD row with no PnL is a data anomaly (same discipline as
+        `reconcile_three_way`) — it is EXCLUDED from the cost sum (no price/qty to
+        cost) and counted in `anomalous_rows` so it is never silently dropped.
+
+        Linear in `slippage_pct` by construction (no rounding/branching on its
+        value), so `execution_haircut(trades, 5*s, cap)["cost_usdt"] == 5 *
+        execution_haircut(trades, s, cap)["cost_usdt"]` for any fixed `trades`.
+        """
+        _EOD_SYNTHETIC_MARKER = "native_end_of_data_synthetic"
+        _sf = BacktestMetrics._safe_float
+        slip_frac = _sf(slippage_pct) / 100.0
+
+        anomalous_rows = 0
+        cost_usdt = 0.0
+        for t in trades:
+            pnl = t.get("pnl_net", t.get("realized_pnl"))
+            if t.get("exit_source") == _EOD_SYNTHETIC_MARKER:
+                continue
+            if pnl is None:
+                # A CLOSED, non-EOD row with no realized PnL is a data anomaly
+                # (mirrors reconcile_three_way's anomalous_rows discipline) — it
+                # carries no reliable price/quantity to cost, so it contributes
+                # $0 to the haircut but is surfaced, never silently dropped.
+                anomalous_rows += 1
+                continue
+
+            entry_price = _sf(t.get("entry_price"))
+            exit_price = _sf(t.get("exit_price"))
+            entry_notional = _sf(t.get("position_size_usdt"))
+            if entry_price != 0.0:
+                quantity = entry_notional / entry_price
+            else:
+                quantity = 0.0
+            exit_notional = quantity * exit_price
+            cost_usdt += (entry_notional + exit_notional) * slip_frac
+
+        return {
+            "per_side_pct": _sf(slippage_pct),
+            "roundtrip_bps": _sf(slippage_pct) * 2 * 100,
+            "cost_usdt": cost_usdt,
+            "model": "post_hoc_notional_bps",
+            "applies_to": "fitness_ranking",
+            "anomalous_rows": anomalous_rows,
+        }
+
+    @staticmethod
     def calculate(
         trades: List["SimulatedTrade"],
         initial_capital: float,

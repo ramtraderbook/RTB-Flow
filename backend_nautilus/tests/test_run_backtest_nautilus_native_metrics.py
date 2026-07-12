@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 
+from backend_nautilus.backtest.metrics import BacktestMetrics
 from scripts.run_backtest_nautilus import (
     RESULT_BLOCKED,
     RESULT_VALIDATED,
@@ -155,6 +156,60 @@ def test_production_compare_parity_metrics_tiny_n3_single_flip_fails() -> None:
         f"N=3 single flip (33.3pp) must FAIL the production gate under tiny-sample exact-match; "
         f"got {report['status']!r}. checks={report['checks']}"
     )
+
+
+def test_execution_haircut_keys_wired_into_native_metrics() -> None:
+    """WU1 (fix/fill-fidelity-prompt6): mirrors the exact wiring in
+    run_backtest_nautilus.py right after metrics["latency_model_ms"] is set —
+    metrics["execution_haircut"]/["total_pnl_haircut"]/["total_pnl_pct_haircut"]
+    must exist for a nautilus_trade_fill run and total_pnl_haircut must equal
+    total_pnl - execution_haircut["cost_usdt"] on this fixture.
+    """
+    capital = 1_000.0
+    trades = [
+        {
+            "entry_price": 100.0,
+            "exit_price": 110.0,
+            "position_size_usdt": 200.0,
+            "realized_pnl": 18.0,
+            "pnl_net": 18.0,
+            "entry_fee": 0.4,
+            "exit_fee": 0.44,
+            "status": "CLOSED",
+        },
+        {
+            "entry_price": 200.0,
+            "exit_price": 190.0,
+            "position_size_usdt": 400.0,
+            "realized_pnl": -20.0,
+            "pnl_net": -20.0,
+            "entry_fee": 0.8,
+            "exit_fee": 0.76,
+            "status": "CLOSED",
+        },
+    ]
+    equity_curve = [
+        {"timestamp": 1, "equity": 998.0, "peak": 1018.0, "drawdown_pct": -1.9646}
+    ]
+    slippage_pct = 0.05
+
+    metrics = BacktestMetrics.calculate_from_event_ledger(
+        trades=trades, initial_capital=capital, equity_curve=equity_curve
+    )
+    # Mirror scripts/run_backtest_nautilus.py's WU1 wiring exactly (native-mode-only).
+    hc = BacktestMetrics.execution_haircut(trades, slippage_pct, capital)
+    metrics["execution_haircut"] = hc
+    metrics["total_pnl_haircut"] = metrics["total_pnl"] - hc["cost_usdt"]
+    metrics["total_pnl_pct_haircut"] = (
+        (metrics["total_pnl_haircut"] / capital * 100) if capital > 0 else 0.0
+    )
+
+    assert "execution_haircut" in metrics
+    assert "total_pnl_haircut" in metrics
+    assert "total_pnl_pct_haircut" in metrics
+    assert metrics["total_pnl_haircut"] == metrics["total_pnl"] - metrics["execution_haircut"]["cost_usdt"]
+    assert metrics["execution_haircut"]["cost_usdt"] > 0.0
+    assert metrics["execution_haircut"]["anomalous_rows"] == 0
 
 
 def test_production_compare_parity_metrics_tiny_n3_identical_winrate_passes() -> None:
