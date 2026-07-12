@@ -456,6 +456,64 @@ class TestForeignPidLaunchClearsStaleRef:
         # El hijo NO debe ver el pid ajeno stale (su F1 gate rehusaría).
         assert state_at_spawn.get("supervisor_pid") is None
         assert state_at_spawn.get("supervisor_heartbeat_pid") is None
+        # A2-002: el latido FÓSIL debe PRESERVARSE — es la evidencia que el
+        # _boot_detect_and_stamp del hijo usa para detectar/loguear el gap
+        # (POSIBLE SUSPENSIÓN + last_detected_gap). El gate F1 del hijo solo
+        # lee supervisor_pid, así que borrarlo no aporta nada y ciega a H1.
+        assert state_at_spawn.get("supervisor_heartbeat_at") == "2026-01-01T00:00:00+00:00"
+
+    def test_clear_aborts_and_no_spawn_when_pid_changed_between_probe_and_clear(
+        self, monkeypatch, tmp_path,
+    ):
+        """A2-001 (TOCTOU): el ocupante ajeno muere justo tras la sonda y un
+        `start` humano stampea un pid NUEVO vivo — el clear debe abortarse
+        (no es nuestro pid para limpiar) y la pasada NO debe spawnear un
+        segundo supervisor (split-brain sobre el puerto 8000)."""
+        now = datetime.now(timezone.utc)
+        state_path = tmp_path / "supervisor_state.json"
+        state_path.write_text(json.dumps({
+            "supervisor_pid": 4242,  # el pid que la sonda va a ver como ajeno
+            "supervisor_heartbeat_pid": 4242,
+            "supervisor_heartbeat_at": "2026-01-01T00:00:00+00:00",
+        }), encoding="utf-8")
+        monkeypatch.setattr(wd, "LOGS_DIR", tmp_path)
+        monkeypatch.setattr(wd, "STATE_PATH", state_path)
+        monkeypatch.setattr(wd, "LAUNCH_LOCK_PATH", tmp_path / "watchdog_launch.lock")
+        monkeypatch.setattr(wd, "INDETERMINATE_COUNT_PATH", tmp_path / "watchdog_indeterminate.count")
+        monkeypatch.setattr(wd, "_pid_liveness_probe", _always((True, "chrome.exe")))
+
+        # Simular el race: entre decide() y el clear, un `supervisor.py start`
+        # humano pasa su gate F1 y stampea un pid FRESCO (77777). El punto de
+        # inyección es _acquire_launch_lock, que corre justo antes del clear.
+        human_state = {
+            "supervisor_pid": 77777,
+            "supervisor_heartbeat_pid": 77777,
+            "supervisor_heartbeat_at": now.isoformat(timespec="seconds"),
+        }
+        real_acquire = wd._acquire_launch_lock
+
+        def acquire_and_race():
+            state_path.write_text(json.dumps(human_state), encoding="utf-8")
+            return real_acquire()
+
+        monkeypatch.setattr(wd, "_acquire_launch_lock", acquire_and_race)
+
+        popen_calls = []
+        monkeypatch.setattr(
+            wd.subprocess, "Popen",
+            lambda *a, **k: popen_calls.append((a, k)) or None,
+        )
+        monkeypatch.setattr(wd.time, "sleep", lambda s: None)
+        wd._setup_logging()
+
+        decision = wd.run_once(dry_run=False)
+
+        assert decision == wd.LAUNCH_FOREIGN_PID
+        # NO se spawneó un segundo supervisor y el pid del humano quedó intacto.
+        assert popen_calls == []
+        assert json.loads(state_path.read_text(encoding="utf-8")) == human_state
+        # El lock quedó liberado (la pasada terminó limpia).
+        assert not (tmp_path / "watchdog_launch.lock").exists()
 
     def test_normal_launch_never_touches_state(self, monkeypatch, tmp_path):
         # El clear es EXCLUSIVO del caso foreign-probado: un LAUNCH normal

@@ -416,30 +416,61 @@ def _release_launch_lock() -> None:
         pass
 
 
-def _clear_foreign_supervisor_ref() -> bool:
-    """C2a: limpia la referencia ``supervisor_pid``/heartbeat cuando el PID fue
-    PROBADO ajeno (imagen no-python). Sin esto el relanzamiento sería un no-op:
-    el gate F1 del hijo (``cmd_start``) vería ese PID "vivo" con la sonda pelada
-    y rehusaría arrancar para siempre.
+# Resultados de _clear_foreign_supervisor_ref (A2-001)
+CLEAR_OK = "CLEAR_OK"                    # referencia ajena limpiada — seguir con el spawn
+CLEAR_PID_CHANGED = "CLEAR_PID_CHANGED"  # el pid del estado YA NO es el sondado — abortar el spawn
+CLEAR_FAILED = "CLEAR_FAILED"            # no se pudo escribir — el spawn igual se intenta (el hijo decide)
+
+
+def _clear_foreign_supervisor_ref(probed_pid: int) -> str:
+    """C2a: limpia la referencia ``supervisor_pid`` cuando el PID fue PROBADO
+    ajeno (imagen no-python). Sin esto el relanzamiento sería un no-op: el gate
+    F1 del hijo (``cmd_start``) vería ese PID "vivo" con la sonda pelada y
+    rehusaría arrancar para siempre.
+
+    A2-001 (TOCTOU): el clear se re-verifica contra ``probed_pid`` — el pid que
+    la sonda de ``decide()`` vio como ajeno. Si al re-leer el estado el
+    ``supervisor_pid`` actual YA NO es ese pid (el ocupante ajeno murió y un
+    ``start`` humano concurrente pasó su gate F1 y stampeó un pid fresco),
+    limpiar sería pisar un supervisor VIVO recién nacido → split-brain sobre el
+    puerto 8000 y los writer markers. En ese caso retorna ``CLEAR_PID_CHANGED``
+    y el caller ABORTA también el spawn (la próxima pasada re-evalúa en limpio).
+
+    A2-002: se limpian SOLO ``supervisor_pid`` y ``supervisor_heartbeat_pid``.
+    ``supervisor_heartbeat_at`` se PRESERVA a propósito: el gate F1 del hijo
+    solo lee ``supervisor_pid``, y ese latido fósil es exactamente la evidencia
+    que el ``_boot_detect_and_stamp`` del hijo necesita para detectar y loguear
+    el gap de suspensión/outage (H1) — borrarlo cegaría la detección justo en
+    el escenario (outage largo/reboot) que produce el PID reciclado.
 
     Excepción DELIBERADA y acotada al principio "el watchdog nunca escribe el
     state file" (race F6): acá está probado que NO hay supervisor vivo (el
     ocupante del PID no es python) y esta pasada tiene el launch lock — no hay
     boot-stamp de un hijo que pisar todavía. Escribe atómico (tmp + replace),
-    mismo convenio que ``_save_state`` del supervisor. Retorna False si no se
-    pudo (la pasada igual intenta el spawn; el hijo decidirá)."""
+    mismo convenio que ``_save_state`` del supervisor. Retorna ``CLEAR_FAILED``
+    si no se pudo escribir (la pasada igual intenta el spawn; el hijo decidirá)."""
     try:
         state = json.loads(STATE_PATH.read_text(encoding="utf-8"))
+        current_pid = _coerce_positive_int(state.get("supervisor_pid"))
+        if current_pid != probed_pid:
+            logger.warning(
+                "el supervisor_pid del estado cambió entre la sonda y el clear "
+                "(sondado=%s, actual=%s) — otro proceso (¿un `start` humano?) lo "
+                "re-stampeó; NO es nuestro para limpiar. Se aborta también el "
+                "lanzamiento de esta pasada (se re-evalúa en la próxima).",
+                probed_pid, current_pid,
+            )
+            return CLEAR_PID_CHANGED
         state["supervisor_pid"] = None
         state["supervisor_heartbeat_pid"] = None
-        state["supervisor_heartbeat_at"] = None
+        # A2-002: supervisor_heartbeat_at NO se toca (ver docstring).
         tmp_path = STATE_PATH.with_suffix(".json.tmp")
         tmp_path.write_text(json.dumps(state, indent=2), encoding="utf-8")
         os.replace(tmp_path, STATE_PATH)
-        return True
+        return CLEAR_OK
     except Exception as exc:
         logger.warning("no se pudo limpiar la referencia ajena del estado: %s", exc)
-        return False
+        return CLEAR_FAILED
 
 
 # ── Lanzamiento desacoplado ──────────────────────────────────────────────────
@@ -557,7 +588,10 @@ def run_once(dry_run: bool = False) -> str:
         if decision == LAUNCH_FOREIGN_PID:
             # C2a: limpiar la referencia ajena ANTES de spawnear — ver
             # _clear_foreign_supervisor_ref (si no, el F1 del hijo rehúsa).
-            _clear_foreign_supervisor_ref()
+            # A2-001: si el pid cambió entre la sonda y el clear (race con un
+            # `start` humano), NO spawnear — sería un segundo supervisor.
+            if _clear_foreign_supervisor_ref(tracked_pid) == CLEAR_PID_CHANGED:
+                return decision
         proc = _spawn_supervisor()
         logger.info("supervisor lanzado (PID subprocess=%d) — esperando %ds", proc.pid, POST_SPAWN_WAIT_S)
         time.sleep(POST_SPAWN_WAIT_S)
