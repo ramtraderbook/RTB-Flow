@@ -418,6 +418,32 @@ def test_empty_metrics_none_safe_on_malformed_curve():
     assert m["total_pnl"] == 0.0
 
 
+def test_f7_exact_zero_equity_is_flagged_liquidated():
+    """RONDA 5 F-7: a run landing at EXACTLY 0 equity (realized PnL == -capital) is
+    flagged liquidated (was missed by the old strict `< -eps`)."""
+    m = BacktestMetrics.calculate([_T(-1000.0)], 1000.0, _curve([(0.0, 1000.0)]))
+    assert m["liquidated"] is True
+    # A healthy losing run (equity far above 0) is NOT liquidated.
+    m2 = BacktestMetrics.calculate([_T(-50.0)], 1000.0, _curve([(950.0, 1000.0)]))
+    assert m2["liquidated"] is False
+
+
+def test_f5_avg_trade_uses_scored_sum_not_equity_total():
+    """RONDA 5 F-5: avg_trade is the mean of scored pnl_net, not equity-derived
+    total_pnl/n (which would mix in an EOD-open position's fee not in the count)."""
+    # 2 scored trades sum +10; equity ends at 1009.1 (an EOD fee of 0.9 in equity).
+    m = BacktestMetrics.calculate([_T(6.0), _T(4.0)], 1000.0, _curve([(1006.0, 1006.0), (1009.1, 1009.1)]))
+    assert abs(m["avg_trade"] - 5.0) < 1e-9        # scored: (6+4)/2
+    assert abs(m["avg_trade"] - m["total_pnl"] / 2) > 1e-3  # NOT total_pnl/n (9.1/2)
+
+
+def test_f9_calmar_is_inf_for_profitable_zero_drawdown():
+    """RONDA 5 F-9: a profitable run with no drawdown → Calmar inf (not 0)."""
+    m = BacktestMetrics.calculate([_T(10.0), _T(5.0)], 1000.0, _curve([(1010.0, 1010.0), (1015.0, 1015.0)]))
+    assert m["max_drawdown_pct"] == 0.0
+    assert m["calmar_ratio"] == float('inf')
+
+
 def test_f11_by_convergence_score_surfaces_cs_zero():
     """CS 0 (previously hidden by range(1,6)) now appears — a data-anomaly tell."""
     initial = 1000.0

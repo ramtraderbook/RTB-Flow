@@ -112,7 +112,16 @@ class BacktestMetrics:
             # total_fees>0. WR/ratios stay 0 (there is no completed trade).
             return BacktestMetrics._empty_metrics(initial_capital, equity_curve)
 
-        final_capital = equity_curve[-1]["equity"] if equity_curve else initial_capital
+        # F-8 (RONDA 5): None-safe access — a malformed curve point with an explicit
+        # "equity": None (external/replayed data) must fall back to initial_capital,
+        # not KeyError or become a bogus 0.0. The internal producer always writes
+        # floats, so this is defensive-only and byte-identical on real curves.
+        _last_eq = equity_curve[-1].get("equity") if equity_curve else None
+        final_capital = (
+            BacktestMetrics._safe_float(_last_eq)
+            if _last_eq is not None
+            else initial_capital
+        )
         total_pnl = final_capital - initial_capital
 
         # B4: equity-floor round-trip understatement. Producer/execution lanes floor
@@ -137,8 +146,13 @@ class BacktestMetrics:
         # (unfloored) figures. Normal runs have realized == equity-derived to the
         # last bit → the branch is skipped → byte-identical (determinism preserved).
         realized_final = initial_capital + total_realized_pnl
-        # `liquidated` keeps its STRICT meaning: the account truly went to <= 0.
-        liquidated = realized_final < -_LIQUIDATION_EPS
+        # `liquidated` means the account was DEPLETED: realized equity at or below
+        # zero. F-7 (RONDA 5): use `<= eps` (not the old strict `< -eps`) so a run
+        # that lands EXACTLY at 0 equity (e.g. capital 1000, realized PnL exactly
+        # -1000) is correctly flagged as wiped instead of slipping through the
+        # strict inequality. A normal run lands at realized_final ≈ capital (far
+        # above eps), so no healthy run is ever flagged.
+        liquidated = realized_final <= _LIQUIDATION_EPS
         # RONDA 2 hardening: only treat this as floor-masking if the equity curve
         # ACTUALLY hit the floor — a snapshot pinned to exactly 0.0 (the producer
         # floors via max(equity, 0.0), so a genuine floor event leaves an exact 0.0
@@ -184,7 +198,12 @@ class BacktestMetrics:
 
         avg_win = gross_profit / win_count if win_count > 0 else 0
         avg_loss = -gross_loss / loss_count if loss_count > 0 else 0
-        avg_trade = total_pnl / total_trades if total_trades > 0 else 0
+        # F-5 (RONDA 5): mean over the SAME scored rows the count uses, not the
+        # equity-derived total_pnl. In an EOD-open run total_pnl carries the open
+        # position's entry fee that total_trades does NOT count, so total_pnl/n mixed
+        # bases (headline ≠ mean of the rows). Use the scored realized sum → the two
+        # agree. Byte-identical on normal runs (total_pnl == total_realized_pnl there).
+        avg_trade = total_realized_pnl / total_trades if total_trades > 0 else 0
 
         win_rate_decimal = win_rate / 100
         expectancy = (win_rate_decimal * avg_win) + ((1 - win_rate_decimal) * avg_loss)
@@ -203,19 +222,26 @@ class BacktestMetrics:
         # point). Both are reported; neither replaces the other.
         max_drawdown_abs_peak = 0.0
         if equity_curve:
-            dd_points = [p for p in equity_curve if p["drawdown_pct"] < 0]
+            # F-8 (RONDA 5): None-safe access throughout — a malformed curve point
+            # (external/replayed data with a None field) must not KeyError/TypeError.
+            # _safe_float(None) -> 0.0, so a None drawdown_pct is treated as "no
+            # drawdown" rather than crashing the `< 0` comparison. Internal producer
+            # writes floats → byte-identical on real curves.
+            _sf = BacktestMetrics._safe_float
+            dd_points = [p for p in equity_curve if _sf(p.get("drawdown_pct")) < 0]
             if dd_points:
                 # Worst-% drawdown point. The $ drawdown must use the running peak
                 # AT that point (peak - equity), NOT the all-time-high peak —
                 # otherwise it overstates the figure when the worst % drawdown
                 # happened before the equity reached its high-water mark.
-                max_dd_point = max(dd_points, key=lambda p: abs(p["drawdown_pct"]))
-                max_drawdown_pct = abs(max_dd_point["drawdown_pct"])
-                max_drawdown_abs = max_dd_point["peak"] - max_dd_point["equity"]
+                max_dd_point = max(dd_points, key=lambda p: abs(_sf(p.get("drawdown_pct"))))
+                max_drawdown_pct = abs(_sf(max_dd_point.get("drawdown_pct")))
+                max_drawdown_abs = _sf(max_dd_point.get("peak")) - _sf(max_dd_point.get("equity"))
             # Running peak is monotone non-decreasing, so peak - equity >= 0 always;
             # the max over the whole curve is the deepest dollar dip.
             max_drawdown_abs_peak = max(
-                (p["peak"] - p["equity"] for p in equity_curve), default=0.0
+                (_sf(p.get("peak")) - _sf(p.get("equity")) for p in equity_curve),
+                default=0.0,
             )
             if max_drawdown_abs_peak < 0.0:
                 max_drawdown_abs_peak = 0.0
@@ -292,8 +318,15 @@ class BacktestMetrics:
         n = min(total_trades, 100)
         sqn = (avg_return / std_return) * math.sqrt(n) if std_return > 0 and n > 0 else 0
 
-        # Calmar
-        calmar = total_pnl_pct / max_drawdown_pct if max_drawdown_pct > 0 else 0
+        # Calmar. F-9 (RONDA 5): a profitable run with ZERO drawdown has an
+        # (infinitely) good risk-adjusted return — report inf, matching the
+        # profit_factor/sortino inf convention (Python json.load + the WFO
+        # degenerate-fitness guard handle it). 0 stays 0 for a non-profitable
+        # zero-drawdown run (flat/negative with no dip).
+        if max_drawdown_pct > 0:
+            calmar = total_pnl_pct / max_drawdown_pct
+        else:
+            calmar = float('inf') if total_pnl_pct > 0 else 0
 
         # Estancamiento — máximo de días sin un nuevo máximo de equity
         # Se mide desde el primer trade que cae del pico hasta el trade que hace nuevo máximo
