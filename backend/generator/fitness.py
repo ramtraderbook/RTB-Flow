@@ -8,7 +8,14 @@ Recibe el output de un backtest (metricas + equity curve + trades) y:
 4. Retorna un FitnessResult con todo consolidado
 
 Mapeo desde BacktestMetrics.calculate():
-  total_pnl              → net_profit
+  total_pnl_haircut (si presente) → net_profit; si no, total_pnl → net_profit
+      (NATIVE runs con execution haircut mergeado escriben total_pnl_haircut en
+      metrics.json — ver docs/ADR/ y backend_nautilus/backtest/metrics.py. Cribado
+      cache y compat NO tienen esa key → fallback a total_pnl, byte-idéntico al
+      comportamiento previo. Cuando se usa el haircut, avg_trade_pnl se recalcula
+      net_profit/total_trades para no quedar inconsistente con el avg_trade crudo
+      del dict. sharpe/sortino/profit_factor se mantienen RAW — el ajuste
+      per-trade completo de esas ratios queda diferido, ver WFO fold_runner.)
   profit_factor          → profit_factor
   max_drawdown_pct       → max_drawdown_pct (BacktestMetrics lo guarda POSITIVO → se niega)
   max_drawdown_abs       → usado internamente para ret_dd_ratio
@@ -95,6 +102,12 @@ class FitnessResult:
     # Sourced from the Nautilus metrics dict; surfaced in fitness_json so the UI
     # can flag a wiped-out run distinctly from a merely-bad drawdown. Default False.
     liquidated: bool = False
+    # ── Haircut ranking flag (fidelity fix H1) ────────────────────────────────
+    # True when net_profit (and avg_trade_pnl) were sourced from
+    # metrics["total_pnl_haircut"] instead of raw metrics["total_pnl"]. Only
+    # NATIVE (Replay Nautilus) runs emit total_pnl_haircut; Cribado cache/compat
+    # runs never set this. Default False for auditability.
+    haircut_applied: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         """Serializa a dict con floats redondeados a 4 decimales."""
@@ -136,7 +149,13 @@ class FitnessEvaluator:
             period_days:    Duracion del periodo de backtest en dias.
         """
         # ── Mapear metricas existentes ────────────────────────────────────────
-        net_profit = float(metrics.get("total_pnl", 0.0))
+        # H1 fidelity fix: preferir el PnL haircut-adjusted (NATIVE runs) sobre
+        # el raw. Cribado/compat no emiten total_pnl_haircut → fallback a
+        # total_pnl (byte-idéntico al comportamiento previo).
+        haircut_applied = "total_pnl_haircut" in metrics
+        net_profit = float(
+            metrics.get("total_pnl_haircut", metrics.get("total_pnl", 0.0))
+        )
         profit_factor = float(metrics.get("profit_factor", 0.0))
 
         # BacktestMetrics guarda max_drawdown_pct como POSITIVO → negarlo
@@ -146,8 +165,13 @@ class FitnessEvaluator:
         total_trades = int(metrics.get("total_trades", 0))
         win_rate = float(metrics.get("win_rate", 0.0))
 
-        # avg_trade es total_pnl / total_trades (ya calculado en BacktestMetrics)
-        avg_trade_pnl = float(metrics.get("avg_trade", 0.0))
+        # avg_trade es total_pnl / total_trades (ya calculado en BacktestMetrics).
+        # Si se uso el haircut, recalcular para no quedar inconsistente con
+        # net_profit (el avg_trade crudo del dict sigue siendo raw-PnL-based).
+        if haircut_applied and total_trades > 0:
+            avg_trade_pnl = net_profit / total_trades
+        else:
+            avg_trade_pnl = float(metrics.get("avg_trade", 0.0))
         max_consec_losses = int(metrics.get("max_consecutive_losses", 0))
 
         sharpe = float(metrics.get("sharpe_ratio", 0.0))
@@ -208,6 +232,7 @@ class FitnessEvaluator:
             # FIX B3: thread the wipeout flag from the metrics dict (default False
             # if the engine did not emit it) so it reaches fitness_json → the UI.
             liquidated=bool(metrics.get("liquidated", False)),
+            haircut_applied=haircut_applied,
         )
 
         passes, failures = self._check_filters(result)

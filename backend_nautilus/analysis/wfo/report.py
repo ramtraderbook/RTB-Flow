@@ -18,6 +18,14 @@ sourced from `metrics.json["total_pnl_pct_haircut"]`; raw values on
 (`sharpe_ratio`, `profit_factor`, `calmar_ratio`) are NOT — they are still computed
 from the raw (venue-faithful) trade ledger and do not reflect the haircut. Making
 the ratio metrics haircut-consistent too is a documented deferred follow-up.
+
+H2 fidelity fix (fix/fill-fidelity-r2): `fitness_metric` default flipped
+`"sharpe_ratio"` -> `"total_pnl_pct"` (haircut-aware, see optimizer.py's
+`_FITNESS_ATTRS`). `build_report` now also echoes
+`WfoReport.fitness_metric_haircut_aware` (True for total_pnl_pct/total_pnl,
+False for the execution-cost-blind ratio metrics) for auditability — it never
+blocks a run; an operator who explicitly opts back into a ratio metric gets a
+loud WARNING at CLI run start instead (see run_wfo_nautilus.py::main).
 """
 
 from __future__ import annotations
@@ -33,13 +41,15 @@ from backend_nautilus.analysis.wfo.contracts import (
     WfoRunIdentity,
 )
 
+_HAIRCUT_AWARE_FITNESS_METRICS = frozenset({"total_pnl_pct", "total_pnl"})
+
 
 def build_report(
     fold_results: list[FoldResult],
     *,
     identity: WfoRunIdentity,
     decay_metric: str = "total_pnl_pct",
-    fitness_metric: str = "sharpe_ratio",
+    fitness_metric: str = "total_pnl_pct",
 ) -> WfoReport:
     """Ensambla el `WfoReport` final desde los `FoldResult` de cada fold.
 
@@ -52,8 +62,9 @@ def build_report(
             en un spike de pocas trades OOS). Se mantiene independiente de
             `fitness_metric`, que solo dirige la eleccion IS del optimizer.
         fitness_metric: metrica que uso el optimizer para el IS (echoed en
-            `WfoReport.fitness_metric`; default "sharpe_ratio" para runs
-            fixed-param pre-6B).
+            `WfoReport.fitness_metric`; default "total_pnl_pct" — H2
+            fidelity fix, haircut-aware). `WfoReport.fitness_metric_haircut_aware`
+            tambien se deriva de esto (echo-only, nunca bloquea).
 
     Returns:
         `WfoReport` con `dsr` de doble proposito: `None` cuando ningun fold
@@ -159,4 +170,5 @@ def build_report(
         dsr=dsr,
         dsr_incomplete=dsr_incomplete,
         decay_incomplete=decay_incomplete,
+        fitness_metric_haircut_aware=fitness_metric in _HAIRCUT_AWARE_FITNESS_METRICS,
     )

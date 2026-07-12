@@ -120,7 +120,9 @@ def test_optimize_flags_parse_with_expected_defaults():
     )
     assert args.optimize is True
     assert args.n_trials == 30
-    assert args.fitness_metric == "sharpe_ratio"
+    # H2 fidelity fix (fix/fill-fidelity-r2): default flipped sharpe_ratio ->
+    # total_pnl_pct (haircut-aware).
+    assert args.fitness_metric == "total_pnl_pct"
     assert args.min_trades == 5
     assert args.seed == 42
 
@@ -209,10 +211,130 @@ def test_optimize_routes_through_optimize_fold(tmp_path, monkeypatch):
     with open(output_path, encoding="utf-8") as fh:
         report = json.load(fh)
     assert report["fitness_metric"] == "profit_factor"
+    # H2 fidelity fix (fix/fill-fidelity-r2): an explicitly-selected ratio
+    # metric (execution-cost-blind) must echo haircut_aware=False.
+    assert report["fitness_metric_haircut_aware"] is False
     # FIX 1 (judgment-day round 2 re-judge): with --optimize the echoed
     # n_trials/seed must reflect the real CLI values (Optuna actually ran).
     assert report["run"]["n_trials"] == 5
     assert report["run"]["seed"] == 7
+
+
+def test_explicit_ratio_fitness_metric_prints_warning(tmp_path, monkeypatch, capsys):
+    """H2 (c)-slice: explicitly opting into an execution-cost-blind ratio
+    fitness metric must print a loud WARNING at run start (never blocks)."""
+    cli = _load_cli_module()
+    monkeypatch.setattr(cli, "PROJECT_ROOT", str(tmp_path))
+    monkeypatch.setattr(cli, "_nautilus_trader_importable", lambda: True)
+
+    def fake_optimize_fold(spec, **kwargs):
+        from backend_nautilus.analysis.wfo.contracts import FoldResult, SegmentMetrics
+
+        seg = SegmentMetrics(
+            total_pnl_pct=1.0,
+            total_pnl=5.0,
+            total_trades=5,
+            win_rate=0.6,
+            sharpe_ratio=0.3,
+            execution_mode="nautilus_trade_fill",
+            validation_status="VALIDATED",
+            source_dir=str(tmp_path),
+        )
+        return FoldResult(
+            fold_id=spec.fold_id,
+            is_metrics=seg,
+            oos_metrics=seg,
+            decay_pct=0.0,
+            is_window=[spec.is_from, spec.is_to],
+            oos_window=[spec.oos_from, spec.oos_to],
+            gap_days=int(spec.gap_days),
+        )
+
+    monkeypatch.setattr(cli, "optimize_fold", fake_optimize_fold)
+
+    real_strategies_dir = os.path.join(
+        os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
+        "backend", "signals", "strategies",
+    )
+    output_path = str(tmp_path / "wfo.json")
+    cli.main(
+        [
+            "--strategy", "momentum_long",
+            "--from", "2026-02-13",
+            "--to", "2026-05-31",
+            "--k-folds", "1",
+            "--is-days", "10",
+            "--oos-days", "5",
+            "--strategies-dir", real_strategies_dir,
+            "--optimize",
+            "--n-trials", "5",
+            "--fitness-metric", "sharpe_ratio",
+            "--yes",
+            "--output", output_path,
+        ]
+    )
+    captured = capsys.readouterr()
+    assert "WARNING" in captured.err
+    assert "execution-cost-BLIND" in captured.err
+
+
+def test_default_fitness_metric_does_not_print_warning(tmp_path, monkeypatch, capsys):
+    """The haircut-aware default (total_pnl_pct) must NOT trigger the warning."""
+    cli = _load_cli_module()
+    monkeypatch.setattr(cli, "PROJECT_ROOT", str(tmp_path))
+    monkeypatch.setattr(cli, "_nautilus_trader_importable", lambda: True)
+
+    def fake_optimize_fold(spec, **kwargs):
+        from backend_nautilus.analysis.wfo.contracts import FoldResult, SegmentMetrics
+
+        seg = SegmentMetrics(
+            total_pnl_pct=1.0,
+            total_pnl=5.0,
+            total_trades=5,
+            win_rate=0.6,
+            sharpe_ratio=0.3,
+            execution_mode="nautilus_trade_fill",
+            validation_status="VALIDATED",
+            source_dir=str(tmp_path),
+        )
+        return FoldResult(
+            fold_id=spec.fold_id,
+            is_metrics=seg,
+            oos_metrics=seg,
+            decay_pct=0.0,
+            is_window=[spec.is_from, spec.is_to],
+            oos_window=[spec.oos_from, spec.oos_to],
+            gap_days=int(spec.gap_days),
+        )
+
+    monkeypatch.setattr(cli, "optimize_fold", fake_optimize_fold)
+
+    real_strategies_dir = os.path.join(
+        os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
+        "backend", "signals", "strategies",
+    )
+    output_path = str(tmp_path / "wfo.json")
+    cli.main(
+        [
+            "--strategy", "momentum_long",
+            "--from", "2026-02-13",
+            "--to", "2026-05-31",
+            "--k-folds", "1",
+            "--is-days", "10",
+            "--oos-days", "5",
+            "--strategies-dir", real_strategies_dir,
+            "--optimize",
+            "--n-trials", "5",
+            "--yes",
+            "--output", output_path,
+        ]
+    )
+    captured = capsys.readouterr()
+    assert "WARNING" not in captured.err
+    with open(output_path, encoding="utf-8") as fh:
+        report = json.load(fh)
+    assert report["fitness_metric"] == "total_pnl_pct"
+    assert report["fitness_metric_haircut_aware"] is True
 
 
 def test_fixed_param_run_echoes_zero_n_trials_and_seed(tmp_path, monkeypatch):

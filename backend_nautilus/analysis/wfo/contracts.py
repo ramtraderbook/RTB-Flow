@@ -190,7 +190,18 @@ class WfoReport:
     # cuando `--optimize` fue usado (ver report.py::build_report). NUNCA
     # renombrar a `min_dsr` — el spec ancla el nombre `dsr`.
     dsr: float | None
-    fitness_metric: str = "sharpe_ratio"  # driver del IS del optimizer; decay_metric queda separado
+    # H2 fidelity fix (fix/fill-fidelity-r2): default flipped sharpe_ratio ->
+    # total_pnl_pct — the haircut-aware option (see optimizer.py::_FITNESS_ATTRS,
+    # run_wfo_nautilus.py --fitness-metric). fitness_metric ya participa del
+    # run-id hash, asi que este cambio de default no colisiona con corridas
+    # previas: aterrizan en un nuevo results/wfo_<id>/ propio.
+    fitness_metric: str = "total_pnl_pct"  # driver del IS del optimizer; decay_metric queda separado
+    # H2 (c)-slice — auditabilidad sin bloquear: True cuando fitness_metric es
+    # haircut-aware (total_pnl_pct/total_pnl), False cuando es una ratio
+    # metric execution-cost-BLIND (sharpe_ratio/profit_factor/calmar_ratio).
+    # Echoed por report.py::build_report; nunca bloquea un run — el operador
+    # que elige explicitamente una ratio metric ya recibe el WARNING de CLI.
+    fitness_metric_haircut_aware: bool = True
     # G3 round-2 (judgment-day): True cuando AL MENOS un fold trae
     # `overfit_stats is not None` pero `overfit_stats.dsr is None` (best
     # trial demasiado degenerado para computar DSR, ej. `--min-trades 1|2`).
