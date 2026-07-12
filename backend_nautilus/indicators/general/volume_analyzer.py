@@ -403,63 +403,20 @@ class VolumeAnalyzer:
 
     def get_all_indicators(self, tf: str) -> dict[str, Any]:
         """Retorna todos los indicadores actuales para un TF (sin update).
-        
+
         Útil para consulta directa del estado sin cerrar barra.
+
+        B4 fix: this used to independently recompute avg/zscore/percentile/
+        atr/sma over a baseline window `history[-lookback:]` that INCLUDED
+        the current/last value itself — diverging from the actor path
+        (`_compute_indicators`, shared by `update_bar()`/`seed_from_klines()`),
+        which excludes it via `window[:-1]`. Delegating to
+        `_compute_indicators()` guarantees byte-identical parity between the
+        query-only path and the actor path for identical underlying state.
         """
         if tf not in TIMEFRAMES:
             return {}
 
-        lookback = LOOKBACK[tf]
-        min_entries = MIN_ENTRIES[tf]
-        history = list(self._history[tf])
-        n = len(history)
-
-        if n < min_entries:
-            return {
-                f"volume_{tf}": self._current[tf],
-                f"volume_{tf}_avg": None,
-                f"volume_{tf}_sma_short": None,
-                f"volume_{tf}_sma_long": None,
-                f"volume_{tf}_zscore": None,
-                f"volume_{tf}_percentile": None,
-                f"volume_{tf}_atr": None,
-                f"volume_{tf}_unusual": None,
-                f"volume_{tf}_increasing": None,
-                f"volume_{tf}_regime": None,
-            }
-
+        history = self._history[tf]
         last_volume = self._current[tf] if self._current[tf] > 0 else (history[-1] if history else 0.0)
-        window = history[-lookback:]
-
-        avg = _mean(window)
-        std = _stddev(window)
-
-        if std > 0:
-            zscore = (last_volume - avg) / std
-        else:
-            zscore = 0.0
-
-        sorted_window = sorted(window)
-        percentile = _percentile(sorted_window, last_volume)
-        atr = _atr(history, ATR_PERIOD)
-
-        all_vols = history + [self._current[tf]] if self._current[tf] > 0 else history
-        sma_short = _sma(all_vols, SMA_SHORT_PERIOD) if len(all_vols) >= SMA_SHORT_PERIOD else None
-        sma_long = _sma(all_vols, SMA_LONG_PERIOD) if len(all_vols) >= SMA_LONG_PERIOD else None
-
-        unusual = zscore > ZSCORE_THRESHOLD or percentile >= PERCENTILE_UNUSUAL
-        increasing = _increasing_str(sma_short or 0, sma_long or 0)
-        regime = _regime_str(percentile)
-
-        return {
-            f"volume_{tf}": round(last_volume, 4),
-            f"volume_{tf}_avg": round(avg, 4),
-            f"volume_{tf}_sma_short": round(sma_short, 4) if sma_short is not None else None,
-            f"volume_{tf}_sma_long": round(sma_long, 4) if sma_long is not None else None,
-            f"volume_{tf}_zscore": round(zscore, 2),
-            f"volume_{tf}_percentile": percentile,
-            f"volume_{tf}_atr": round(atr, 4),
-            f"volume_{tf}_unusual": unusual,
-            f"volume_{tf}_increasing": increasing,
-            f"volume_{tf}_regime": regime,
-        }
+        return self._compute_indicators(tf, last_volume)

@@ -243,7 +243,19 @@ class StackingActor(Actor):
         significant_events = [e for e in view if e.significant]
         stacking_significant_last: dict[str, Any] | None = None
         if significant_events:
-            last = max(significant_events, key=lambda e: e.ts_event_ns)
+            # C3: pick the LAST-appended event on a ts_event_ns tie (matches
+            # Legacy `_calculate_indicators` — backend/indicators/depth/
+            # stacking.py — which does `reversed(list(self._events))` and
+            # takes the first match, i.e. most-recently-appended). Plain
+            # `max(..., key=ts_event_ns)` returns the FIRST-appended event on
+            # a tie (Python's max keeps the first maximal element), which
+            # diverges from Legacy ordering whenever two events share a
+            # timestamp. Break ties by list index (secondary key) to prefer
+            # the later-appended event.
+            _, last = max(
+                enumerate(significant_events),
+                key=lambda pair: (pair[1].ts_event_ns, pair[0]),
+            )
             stacking_significant_last = {
                 "price": last.bucket_price,
                 "side": last.side,
@@ -277,6 +289,22 @@ class StackingActor(Actor):
         else:
             stacking_direction_signal = "NEUTRAL"
 
+        # C1 reconciliation note (coverage_matrix.py): sat_on_bid/sat_on_offer
+        # here are STACKING-volume-derived (near-mark-price aggregate of this
+        # actor's own bucket deltas), NOT the Legacy canonical meaning. Legacy
+        # publishes sat_on_bid/sat_on_offer TWICE per cycle in
+        # `_publish_indicators` (backend/indicators/depth/module.py): first
+        # from `StackingDetector.get_indicators()` (same stacking-volume
+        # semantics as below), then from
+        # `PassiveAbsorptionDetector.get_indicators()`, which OVERWRITES it
+        # with passive-absorption semantics (persistent resting liquidity
+        # that repeatedly absorbs aggressive flow without breaking, tracked
+        # separately from stacking deltas) — Legacy's registry therefore ends
+        # up holding the PassiveAbsorptionDetector value, not this one.
+        # `PassiveAbsorptionDetector` has NOT been ported to Nautilus, so
+        # this actor's sat_on_bid/sat_on_offer is the ONLY producer here and
+        # never carries the passive-absorption meaning. Do not conflate the
+        # two when reasoning about strategy YAMLs referencing these keys.
         sat_on_bid = has_mark_price and (
             sum(
                 e.qty_added

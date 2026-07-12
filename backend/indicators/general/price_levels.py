@@ -6,6 +6,21 @@ import math
 from datetime import datetime, timezone
 from enum import Enum
 
+
+class MissingSimTimeError(ValueError):
+    """Se lanza cuando initialize_from_klines()/update() necesitan sim-time
+    pero no lo reciben.
+
+    FIDELITY (B6): convierte un fallback silencioso a wall-clock
+    (datetime.now()) en un error explícito. En backtest, ts_ms llega siempre
+    desde el replay/klines históricos; en live, desde el WS de Binance —
+    alcanzar este punto sin sim-time indica un wiring bug en el caller,
+    nunca una condición de runtime válida. Duplicado deliberado del
+    equivalente en backend/indicators/general/vwap.py y
+    backend_nautilus/indicators/errors.py — no acoplar los motores/módulos.
+    """
+
+
 PERIODS = ["daily", "weekly", "monthly", "quarterly", "semiannual", "annual"]
 
 # Reference timeframes para confirmación de breakout por período
@@ -163,11 +178,21 @@ class PriceLevelTracker:
         self._high[period] = max(k["high"] for k in klines)
         self._low[period] = min(k["low"] for k in klines)
         last_ts = klines[-1].get("timestamp", 0)
-        ref_now = (
-            datetime.fromtimestamp(last_ts / 1000, tz=timezone.utc)
-            if last_ts
-            else datetime.now(timezone.utc)
-        )
+        # B6 fix: klines[-1]['timestamp'] must be a real, positive seed
+        # timestamp — falling back to datetime.now() (wall-clock) here would
+        # silently seed period_start from the CALLER's real-world clock
+        # instead of the historical seed data's own sim-time, breaking
+        # backtest determinism (CLAUDE.md Fidelity). A missing/zero
+        # timestamp indicates malformed seed data, not a valid runtime
+        # condition.
+        if not last_ts:
+            raise MissingSimTimeError(
+                "PriceLevelTracker.initialize_from_klines() requiere que "
+                "klines[-1]['timestamp'] sea > 0 — recibir 0/ausente indica "
+                "klines de seed malformadas, no una condición de runtime "
+                "válida."
+            )
+        ref_now = datetime.fromtimestamp(last_ts / 1000, tz=timezone.utc)
         self._period_start[period] = _current_period_start(period, ref_now)
 
     def update(self, price: float, ts_ms: float) -> dict:
@@ -176,12 +201,19 @@ class PriceLevelTracker:
         Detecta taps en niveles previous high/low y activa state machine de breakout.
         """
         self._current_price = price
-        now = (
-            datetime.fromtimestamp(ts_ms / 1000, tz=timezone.utc)
-            if ts_ms
-            else datetime.now(timezone.utc)
-        )
-        now_s = ts_ms / 1000.0 if ts_ms else 0.0
+        # B6 fix: ts_ms (sim-time) must always be provided by the caller
+        # (backtest replay / live WS) — falling back to datetime.now() here
+        # would silently mix wall-clock into period-boundary/breakout state
+        # that must be reproducible from data alone (CLAUDE.md Fidelity).
+        if not ts_ms:
+            raise MissingSimTimeError(
+                "PriceLevelTracker.update() requiere ts_ms (sim-time) > 0. "
+                "El caller siempre lo inyecta desde trade['timestamp'] (backtest) "
+                "o el WS de Binance (live) — recibir 0/None indica un wiring "
+                "bug, no una condición de runtime válida."
+            )
+        now = datetime.fromtimestamp(ts_ms / 1000, tz=timezone.utc)
+        now_s = ts_ms / 1000.0
 
         for period in PERIODS:
             # Verificar si el período cambió

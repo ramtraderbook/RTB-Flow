@@ -1158,3 +1158,62 @@ class TestAggressiveScalarCrossEngineParity:
                 f"Cross-engine SCALAR parity DIVERGED ({len(failures)} mismatches) "
                 f"— INVIOLABLE Legacy<->Nautilus byte-parity broken:\n{summary}"
             )
+
+
+# ---------------------------------------------------------------------------
+# Test 9: percentile self-exclusion (D2(b) audit fix — indicators-reaudit)
+# ---------------------------------------------------------------------------
+
+class TestAggressivePercentileSelfExclusion:
+    """D2(b) fix lock-in: aggressive_percentile_{tf} must rank the just-closed
+    bar's own activity against PRIOR history only (self-exclusion) — same
+    convention as cvd.get_cvd_percentile (`hist[:-1]`) and the VPIN fix in
+    aggtrade_extras.py.
+
+    The actor's `on_bar()` used to call `snapshot_rolling_window()` (which
+    appends this bar's own snapshot and rebuilds the sorted-array cache used
+    for ranking) BEFORE `get_all_indicators()` (which ranks this bar's own
+    live counts against that same cache) — so a bar always ranked against a
+    history set that already contained an entry identical to itself,
+    inflating the ranking denominator by one slot. The fix reorders the two
+    calls: rank first (against prior-only history), then append/rebuild for
+    future bars.
+    """
+
+    def test_5m_percentile_excludes_current_bar_from_denominator(self) -> None:
+        epoch_ns = 1_735_689_600_000_000_000
+        actor, registry, clock = _make_actor(initial_time_ns=epoch_ns)
+        _start_actor(actor)
+
+        tf = "5m"
+        bar_close_s = 300
+
+        # Bars 1-5: zero whale/large activity — five PRIOR closed windows,
+        # all with whale_buy_count == 0.
+        for i in range(5):
+            ts_close_ns = epoch_ns + (i + 1) * bar_close_s * 1_000_000_000
+            actor.on_bar(_make_bar(ts_close_ns, tf))
+
+        # Bar 6: exactly one whale-buy trade, then close.
+        ts_close_ns_6 = epoch_ns + 6 * bar_close_s * 1_000_000_000
+        tick_ts_ns = ts_close_ns_6 - 1_000_000_000  # 1s before close
+        actor.on_trade_tick(
+            _make_tick(tick_ts_ns, size=WHALE_THRESHOLD, aggressor=AggressorSide.BUYER, trade_id=1)
+        )
+        actor.on_bar(_make_bar(ts_close_ns_6, tf))
+
+        pct = registry.get("aggressive_percentile_5m")
+        assert pct is not None, "percentile dict must be populated after 5 prior closes"
+        assert pct["bars_history"] == 5, (
+            f"prior-only history must be exactly 5 (bars 1-5, NOT including bar 6 "
+            f"itself) — got {pct['bars_history']}. If this is 6, the self-exclusion "
+            f"ordering fix regressed (bar 6 got appended before ranking)."
+        )
+        # Self-exclusion: rank vs 5 PRIOR zero-activity closes only ->
+        # 5 zeros strictly-below the new whale_buy_count(=1) -> 5/5*100 == 100.0.
+        # The old (self-included) ordering would have appended bar 6's own
+        # count FIRST, making n=6 and whale_buy_pct == 5/6*100 ~= 83.3 instead.
+        assert pct["whale_buy_pct"] == pytest.approx(100.0), (
+            f"expected 100.0 (self-excluded, n=5) got {pct['whale_buy_pct']!r} — "
+            "if this is ~83.3, self-inclusion regressed (D2(b))"
+        )

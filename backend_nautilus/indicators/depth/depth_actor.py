@@ -83,8 +83,19 @@ def _build_dom_aggregate(
     `DOMProcessor` calcularía sobre los mismos bytes (base de la parity test,
     Group 6 / PR3).
     """
-    bids = dict(zip(bid_prices, bid_qtys))
-    asks = dict(zip(ask_prices, ask_qtys))
+    # C4: sum duplicate prices instead of last-wins (dict(zip(...)) semantics)
+    # — consistency with sibling actors (wall_actor.py/stacking_actor.py's
+    # _build_population), which SUM qty for repeated prices via a loop.
+    # Immaterial today (input prices are unique $100-bucket floors from
+    # BucketedDepthSnapshot) but latent: a duplicate-price input would
+    # silently drop volume under the old dict(zip(...)) idiom instead of
+    # aggregating it.
+    bids: dict[float, float] = {}
+    for price, qty in zip(bid_prices, bid_qtys):
+        bids[price] = bids.get(price, 0.0) + qty
+    asks: dict[float, float] = {}
+    for price, qty in zip(ask_prices, ask_qtys):
+        asks[price] = asks.get(price, 0.0) + qty
 
     # dom_best_ask — bucket-granular (design D2 asymmetry note): el precio es
     # el piso del bucket ask más cercano al mid (NO un best-ask crudo), la qty

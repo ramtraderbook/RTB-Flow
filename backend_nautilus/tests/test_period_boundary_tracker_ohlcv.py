@@ -220,26 +220,18 @@ class TestPeriodBoundaryTrackerRealOHLCV:
         assert not by_tf.get((4, BarAggregation.HOUR))
         assert not by_tf.get((1, BarAggregation.DAY))
 
-    def test_empty_period_emits_zero_volume_fallback(self) -> None:
-        """Pins `emit_bars`'s defensive `acc is None` fallback contract: a
-        closed TF with no accumulated trades degrades to a flat bar
-        (open=high=low=close=fallback_price, volume=0.0) instead of crashing
-        or emitting stale/garbage data.
-
-        This branch is NOT reachable through the normal feed()->emit_bars()
-        flow in practice (see `PeriodBoundaryTracker.feed()` docstring: the
-        boundary trade that triggers a close always re-seeds `_accum[tf]`
-        first, so it is never `None` by the time `emit_bars()` runs) — it
-        only fires if `emit_bars()` is called directly for a TF whose
-        `_closed_accum` was never populated, which is exercised here
-        directly to pin the graceful-degradation contract regardless.
-
-        Verdict (checked, not just asserted): a volume=0.0 bar reaching a
-        downstream consumer is SAFE, not a crash risk — both
-        VwapMultiperiodActor and VWAPActor's VWAP calculators
-        (`_calc_deque`/`_calc_deque_with_sd`) guard `total_v > 0` before
-        dividing, so a zero-volume bar degrades to vwap=None rather than a
-        ZeroDivisionError.
+    def test_empty_period_raises_instead_of_fabricating_flat_bar(self) -> None:
+        """B7 hardening: `emit_bars`'s defensive `acc is None` branch used to
+        degrade to a flat bar (open=high=low=close=hard-coded fallback_price
+        95000.0, volume=0.0) — silently fabricating a fake bar for every
+        downstream consumer (VWAP, TechnicalActor, PriceLevels, ...) instead
+        of surfacing the caller-misuse bug loudly. Per
+        `PeriodBoundaryTracker.feed()`'s docstring this branch is UNREACHABLE
+        through the normal feed()->emit_bars() flow (a boundary trade always
+        re-seeds `_accum[tf]` before a close is reported) — it only fires if
+        `emit_bars()` is called directly for a TF whose `_closed_accum` was
+        never populated, exercised here directly to pin that it now raises
+        instead of degrading.
         """
         capture = _BarCapture()
         last_price_ref = {"price": 12345.67}
@@ -251,18 +243,10 @@ class TestPeriodBoundaryTrackerRealOHLCV:
         # _closed_accum was never populated (the only way to actually reach
         # the "acc is None" branch, since feed()'s own bookkeeping makes it
         # unreachable via the normal flow).
-        tracker.emit_bars(["5m"], base_ms)
+        with pytest.raises(RuntimeError, match="no closed accumulator"):
+            tracker.emit_bars(["5m"], base_ms)
 
-        assert len(capture.bars) == 1
-        bar = capture.bars[0]
-        assert float(bar.open) == pytest.approx(12345.67)
-        assert float(bar.high) == pytest.approx(12345.67)
-        assert float(bar.low) == pytest.approx(12345.67)
-        assert float(bar.close) == pytest.approx(12345.67)
-        assert float(bar.volume) == pytest.approx(0.0), (
-            "empty-period fallback must emit volume=0.0, not a fabricated "
-            "volume=1.0 (the old flat-bar bug this fix replaced)"
-        )
+        assert capture.bars == [], "no fabricated bar should have been emitted"
 
     def test_parity_vs_bars_from_df_offline_groupby(self) -> None:
         """THE fidelity anchor: for a realistic synthetic trade stream, the
@@ -490,6 +474,58 @@ class TestPeriodBoundaryTrackerRealOHLCV:
             assert float(bar.volume) == pytest.approx(float(offline.volume)), (
                 f"{bar.bar_type} volume mismatch"
             )
+
+    def test_raising_actor_on_bar_propagates_not_swallowed(self) -> None:
+        """B1: a `except Exception: logger.debug(...)` swallow in
+        `emit_bars`/`flush_open_bars` used to hide a raising actor's on_bar
+        error — the run would "succeed" while that actor's bar-driven
+        indicators (VWAP, VwapMultiperiod, ...) silently froze for the rest
+        of the replay. `_dispatch_bar` must now re-raise (FAIL-LOUD) instead
+        of swallowing, both from the boundary-close path (emit_bars) and the
+        terminal-flush path (flush_open_bars) — and a healthy actor wired
+        alongside the broken one must still get a chance to run first."""
+
+        class _RaisingActor:
+            def __init__(self) -> None:
+                self.calls = 0
+
+            def on_bar(self, bar) -> None:
+                self.calls += 1
+                raise ValueError("boom")
+
+        healthy = _BarCapture()
+        broken = _RaisingActor()
+        last_price_ref = {"price": 95000.0}
+        tracker = PeriodBoundaryTracker([healthy, broken], INSTRUMENT_ID, last_price_ref)
+
+        base_ms = 1_735_689_600_000
+        five_min_ms = 300_000
+        tracker.initialize(base_ms)
+        tracker.feed(base_ms, 100.0, 1.0)
+        closed_tfs = tracker.feed(base_ms + five_min_ms, 105.0, 1.0)
+        assert "5m" in closed_tfs
+
+        with pytest.raises(RuntimeError, match="_RaisingActor"):
+            tracker.emit_bars(closed_tfs, base_ms + five_min_ms)
+
+        # The healthy actor still ran despite the broken one raising.
+        assert len(healthy.bars) == 1
+        assert broken.calls == 1
+
+        # Same fail-loud contract applies to the terminal flush path.
+        broken2 = _RaisingActor()
+        healthy2 = _BarCapture()
+        tracker2 = PeriodBoundaryTracker([healthy2, broken2], INSTRUMENT_ID, last_price_ref)
+        tracker2.initialize(base_ms)
+        tracker2.feed(base_ms, 100.0, 1.0)
+        with pytest.raises(RuntimeError, match="_RaisingActor"):
+            tracker2.flush_open_bars()
+        # flush_open_bars aborts the WHOLE flush (across all TFs) as soon as
+        # the first TF's dispatch raises — it does not swallow-and-continue
+        # to the next TF. The healthy actor still got the first TF's bar
+        # (proving dispatch-order-within-a-TF ran both actors) before the
+        # abort propagated.
+        assert len(healthy2.bars) == 1
 
     def test_feed_after_flush_raises(self) -> None:
         """H2 (Ronda-3 hardening): `flush_open_bars()` is a terminal operation.

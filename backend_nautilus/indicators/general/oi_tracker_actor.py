@@ -93,6 +93,32 @@ class OITrackerActor(Actor):
       pushes to all 3 deques, and re-computes + publishes all 12 indicators.
     - Parity: compare against OITracker fed with OILookup injection, NOT master backtester
       (whose _history_short is always empty in backtest = degenerate 0.0).
+
+    B5 — ACCEPTED RESIDUAL (documentation-only, NOT fixed here — see
+    `_compute_indicators`'s `oi_trend_1h` block below for the mechanics):
+    `SHORT_HISTORY_SIZE` (imported from `open_interest.py`, =60) was sized
+    for a 60s sampling cadence (60 samples -> 1h of coverage for
+    `oi_trend_1h`). In BACKTEST, `on_trade_tick()` only pushes a new
+    `_history_short` sample once per 5m `OILookup` boundary (the only
+    granularity the parquet data has) — so the 1h `_window_by_timestamp`
+    lookback in `_compute_indicators` sees ~12 samples, not 60, spread
+    identically across the same 1h span (fewer, evenly-spaced points, not a
+    shorter span). In LIVE, `inject_oi_live()` is driven by a 60s REST poll
+    (`OI_POLL_INTERVAL_S`/`_POLL_INTERVAL_S` = 60 in run_live_nautilus.py)
+    but shares the SAME `_current_period_ms` 5m-boundary gate with
+    `on_trade_tick()` (which also runs concurrently in live, subscribed to
+    the live trade-tick stream) — so live's actual `_history_short` push
+    cadence/timing is not a clean, deterministic 60s-vs-5m split; it can
+    additionally be starved or timing-jittered depending on which of the
+    two call sites (trade-tick-driven period advance vs REST-poll-driven
+    injection) wins the race to advance `_current_period_ms` for a given 5m
+    window. NET EFFECT: `oi_trend_1h`'s sample DENSITY (not the 1h WINDOW
+    itself, which is timestamp-based and correct in both modes) plausibly
+    differs between backtest and live. Aligning the two cadences was
+    deliberately NOT attempted here — it risks introducing a NEW, less
+    well-understood divergence (see CLAUDE.md Fidelity: only touch the
+    single shared code path, not per-mode branches) — this residual is
+    called out explicitly instead so it isn't mistaken for full fidelity.
     """
 
     def __init__(
@@ -360,7 +386,19 @@ class OITrackerActor(Actor):
         hist_short = list(self._oi_tracker._history_short)
         hist_long = list(self._oi_tracker._history_long)
 
-        # Trend 1h
+        # Trend 1h.
+        # B5 — ACCEPTED RESIDUAL (documentation-only, see class docstring
+        # for the full mechanics): the 1h WINDOW below is timestamp-based
+        # (correct in both modes), but the DENSITY of samples inside it is
+        # NOT bt<->live equal. `_history_short` is fed at ~5m cadence in
+        # backtest (OILookup's only granularity) vs a 60s REST-poll cadence
+        # in live that additionally races with `on_trade_tick()`'s shared
+        # `_current_period_ms` gate — so this window can hold materially
+        # fewer/more samples per call depending on mode. `_calc_trend()`'s
+        # linear-regression slope is therefore smoothed over a coarser (or
+        # racier) sample set in one mode vs the other. NOT aligned here —
+        # forcing identical cadence risks a new, harder-to-verify
+        # divergence; flagged so it's not mistaken for full fidelity.
         short_window = self._oi_tracker._window_by_timestamp(
             hist_short,
             ts_ms - 3_600_000,

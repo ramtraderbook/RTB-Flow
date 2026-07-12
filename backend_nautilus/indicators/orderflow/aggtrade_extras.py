@@ -230,10 +230,15 @@ class AggTradeOrderFlowExtrasCalculator:
 
         if self._bucket_count >= VPIN_ROLLING_WINDOW:
             self._vpin_value = sum(self._completed_bucket_imbalances) / VPIN_ROLLING_WINDOW
-            self._vpin_history.append(self._vpin_value)
         else:
             self._vpin_value = None
 
+        # D2(a) fix: rank the just-closed value against the PRIOR history only
+        # (self-exclusion), THEN append it — same convention as CVD's
+        # get_cvd_percentile (`hist[:-1]`). Appending before ranking would add
+        # the current value to its own denominator/reference set, inflating
+        # its own percentile by 1 slot. This changes VPIN percentile/toxicity
+        # values — rebuild the Cribado cache.
         if self._bucket_count >= VPIN_PERCENTILE_WARMUP_BUCKETS and self._vpin_value is not None:
             self._vpin_percentile = _percentile_rank(self._vpin_value, self._vpin_history)
             self._vpin_toxicity_level = _toxicity_level(self._vpin_percentile)
@@ -242,6 +247,9 @@ class AggTradeOrderFlowExtrasCalculator:
             self._vpin_percentile = None
             self._vpin_toxicity_level = None
             self._vpin_toxicity_active = None
+
+        if self._vpin_value is not None:
+            self._vpin_history.append(self._vpin_value)
 
         self._current_bucket.reset()
 

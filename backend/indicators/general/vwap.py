@@ -6,6 +6,20 @@ from collections import deque
 from datetime import datetime, timezone
 
 
+class MissingSimTimeError(ValueError):
+    """Se lanza cuando update_trade()/get_indicators() necesitan sim-time pero
+    no lo reciben.
+
+    FIDELITY: convierte un fallback silencioso a wall-clock (datetime.now())
+    en un error explícito. En backtest, trade["timestamp"] llega siempre desde
+    el replay de aggTrades; en live, desde el WS de Binance — alcanzar este
+    punto sin sim-time indica un wiring bug en el caller, nunca una condición
+    de runtime válida. Duplicado deliberado del equivalente en
+    backend_nautilus/indicators/errors.py — sigue la convención ya usada por
+    _VwapTapTracker/_ReclaimTracker en este archivo (no acoplar los motores).
+    """
+
+
 # ─── _VwapTapTracker ──────────────────────────────────────────────────────────
 
 _VWAP_TAP_TOLERANCE = 5.0  # $5 (0.5 * 10.0 tick size from VP)
@@ -154,8 +168,12 @@ class VWAPMultiPeriod:
         # Sesión intradiaria
         self._session_pv: float = 0.0
         self._session_v: float = 0.0
-        self._session_pv2: float = 0.0  # Sum of price² * qty for SD calculation
+        self._session_pv2: float = 0.0  # Sum of price² * qty for SD calculation (legacy, unused by _sd_session)
         self._session_start: datetime | None = None
+        # West's incremental weighted variance state (mean/M2). W == self._session_v
+        # (both track total qty since the last reset), so no separate W field.
+        self._session_mu: float = 0.0
+        self._session_M2: float = 0.0
 
         # Históricos en klines diarias
         self._klines_1m: deque[dict] = deque(maxlen=30)   # 30 días
@@ -222,20 +240,30 @@ class VWAPMultiPeriod:
         self._vwap_1y = calc(self._klines_1y)
 
     def _sd_session(self, vwap_session: float) -> float:
-        """Calcula desviación estándar de la sesión."""
+        """Calcula desviación estándar de la sesión.
+
+        Uses West's incremental weighted variance (self._session_M2 / W) instead
+        of the naive Σ(p²·v)/Σv − vwap² form. At BTC price magnitude (~$95,000)
+        both terms of the naive form are ~9e9 while the true variance is ~1e4 —
+        float64 loses ~6 digits of precision to catastrophic cancellation in
+        that subtraction, which is why the old `variance > 0 else 0.0` clamp
+        was frequently hit. West's algorithm never forms that subtraction.
+        """
         if self._session_v <= 0 or vwap_session <= 0:
             return 0.0
-        variance = (self._session_pv2 / self._session_v) - (vwap_session ** 2)
-        return variance ** 0.5 if variance > 0 else 0.0
+        variance = self._session_M2 / self._session_v
+        return variance ** 0.5 if variance > 0.0 else 0.0
 
     def update_trade(self, trade: dict) -> None:
         """Actualiza VWAP de sesión con un trade."""
         ts_ms = trade.get("timestamp", 0)
-        now = (
-            datetime.fromtimestamp(ts_ms / 1000, tz=timezone.utc)
-            if ts_ms
-            else datetime.now(timezone.utc)
-        )
+        if not ts_ms:
+            raise MissingSimTimeError(
+                "VWAPMultiPeriod.update_trade() requiere trade['timestamp'] "
+                "(sim-time). Recibir 0/None indica un wiring bug, no una "
+                "condición de runtime válida."
+            )
+        now = datetime.fromtimestamp(ts_ms / 1000, tz=timezone.utc)
         price = trade["price"]
         qty = trade["quantity"]
         self._current_price = price
@@ -245,10 +273,20 @@ class VWAPMultiPeriod:
             self._session_pv = 0.0
             self._session_v = 0.0
             self._session_pv2 = 0.0
+            self._session_mu = 0.0
+            self._session_M2 = 0.0
             self._session_start = now
             self._session_reclaim.reset()
             self._session_slope_buf.clear()
             self._session_slope_last_bucket = None
+
+        # West's incremental weighted variance step (must run BEFORE
+        # self._session_v is incremented below — W_new needs the pre-trade W).
+        w_new = self._session_v + qty
+        if w_new > 0:
+            delta = price - self._session_mu
+            self._session_mu += (qty / w_new) * delta
+            self._session_M2 += qty * delta * (price - self._session_mu)
 
         self._session_pv += price * qty
         self._session_v += qty
@@ -302,7 +340,12 @@ class VWAPMultiPeriod:
         vwap_session = self._session_pv / self._session_v if self._session_v > 0 else 0.0
         price = self._current_price
         # FIDELITY: usar sim-time del último trade en lugar de wall-clock.
-        now_s = self._last_ts_s if self._last_ts_s > 0 else datetime.now(timezone.utc).timestamp()
+        if self._last_ts_s <= 0:
+            raise MissingSimTimeError(
+                "VWAPMultiPeriod.get_indicators() requiere que update_trade() "
+                "haya sido llamado al menos una vez con sim-time válido."
+            )
+        now_s = self._last_ts_s
 
         def pct_diff(vwap: float) -> float:
             """Desviación porcentual del precio vs VWAP."""

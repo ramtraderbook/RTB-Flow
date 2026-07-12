@@ -164,6 +164,31 @@ def test_vpin_percentile_publishes_after_extended_warmup() -> None:
     assert snap["vpin_percentile"] > 95.0
 
 
+def test_vpin_percentile_excludes_current_value_from_its_own_ranking() -> None:
+    """D2(a) fix lock-in: the just-closed vpin_value must rank against the
+    PRIOR history only (self-exclusion), same convention as cvd.py's
+    get_cvd_percentile (`hist[:-1]`). Appending-then-ranking (the old bug)
+    would add the current value to its own denominator.
+
+    At this exact fixture (99 balanced buckets, all vpin_value=0.0, followed
+    by one fully one-sided bucket) the prior history has exactly 50 entries
+    (buckets 50..99, all 0.0 — VPIN only starts publishing once
+    bucket_count >= VPIN_ROLLING_WINDOW). Ranking the new value (> 0) against
+    those 50 prior zeros gives count_below=50 -> percentile == 50/50*100 ==
+    100.0 exactly. Self-inclusion would instead rank against 51 entries
+    (50 zeros + itself) -> 50/51*100 ~= 98.03, which is NOT 100.0 — this
+    assertion would fail under the old (buggy) ordering.
+    """
+    calc = AggTradeOrderFlowExtrasCalculator()
+
+    for _ in range(VPIN_PERCENTILE_WARMUP_BUCKETS - 1):
+        _add_bucket(calc, buy_volume=25.0, sell_volume=25.0)
+    _add_bucket(calc, buy_volume=VPIN_BUCKET_VOLUME, sell_volume=0.0)
+
+    snap = calc.get_vpin_snapshot()
+    assert snap["vpin_percentile"] == pytest.approx(100.0)
+
+
 def test_vpin_can_close_multiple_buckets_from_one_large_trade() -> None:
     calc = AggTradeOrderFlowExtrasCalculator()
 
@@ -197,7 +222,14 @@ def test_vpin_toxicity_gate_is_active_at_high_level() -> None:
     snap = calc.get_vpin_snapshot()
     assert snap["vpin_percentile"] > 95.0
     assert snap["vpin_toxicity_active"] is True
-    assert snap["vpin_toxicity_level"] == "HIGH"
+    # D2(a) fix (self-exclusion, consistent with cvd.get_cvd_percentile's
+    # hist[:-1]): ranking the just-closed value against the PRIOR history
+    # only (instead of a history that already contains itself) pushes this
+    # exact fixture from percentile ~98.03 (HIGH) to 100.0 (EXTREME) — one
+    # fewer slot in the denominator at the same rank. Both toxicity_active
+    # and the >95.0 percentile assertion above still hold; only the discrete
+    # HIGH/EXTREME threshold boundary flips for this specific bucket count.
+    assert snap["vpin_toxicity_level"] == "EXTREME"
 
 
 def test_vpin_toxicity_gate_reaches_extreme_level() -> None:
