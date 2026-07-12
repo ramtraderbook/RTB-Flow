@@ -349,7 +349,10 @@ del piso (`_STARTUP_WAIT_FLOOR_S=10`) se clampea al piso; cualquier clamp se sur
 - Frontend: `shell=True` necesario en Windows para que `npm` se encuentre en PATH.
 - Frontend logs en overwrite (`"w"`) — se sobreescriben en cada arranque del supervisor.
 - Backend logs en append (`"a"`) dentro de una sesión, con rotación por lanzamiento entre sesiones (ver "Archivos generados" — H3).
-- El supervisor NO necesita ser resiliente a sus propios crashes. Si muere, reiniciar manualmente.
+- El supervisor en sí NO implementa auto-resiliencia interna (no hay un hilo que se
+  supervise a sí mismo). El caso que SÍ importa — el host completo cayendo/suspendiéndose y
+  llevándose al supervisor con él — lo cubre el **watchdog externo** (fix H1, ver sección
+  "Watchdog externo + auto-arranque" más abajo), no el propio proceso.
 - Al arrancar con backend ya corriendo: detecta el PID vía `netstat`, no lo reinicia, solo asegura recorder y frontend.
 
 ### Detección y eliminación de orphan uvicorns
@@ -366,6 +369,125 @@ El supervisor solo mata el proceso LISTENING en puerto 8000, pero en ciertos esc
 2. **En cada `_restart_backend()`** — después del kill por puerto, caza orphans que sobrevivieron.
 
 **Síntoma visible cuando hay orphans no detectados**: la tabla de OB Changes en el frontend muestra patrones imposibles (todo rojo, valores enormes, o filas con qty negativas mayores al qty actual del DOM). Si lo notás, parar y arrancar el supervisor de nuevo limpia la situación.
+
+---
+
+## Watchdog externo + auto-arranque (fix H1)
+
+Hallazgo de la auditoría de 15h (H1): cuando el host Windows entra en **suspensión**,
+TODO el stack muere de golpe — backend, recorders Y el propio proceso supervisor. Nada
+lo relanza: se perdieron hasta **6.5h** de grabación de mercado irrecuperable esperando
+a que un humano notara la caída y corriera `start` a mano. El supervisor por sí solo NO
+puede resolver esto (si el proceso muere, no hay código corriendo que lo relance) — hace
+falta un "guardián del guardián" **externo** al proceso, y externo también al hecho de
+que el host haya estado suspendido.
+
+### Decisión: Scheduled Task, no un Service
+
+Se eligió un **Windows Scheduled Task** en vez de un Windows Service:
+- Tiene un trigger **nativo** para "el sistema acaba de despertar de Modern Standby"
+  (evento `Kernel-Power` 107/507 del Event Log) — un Service no tiene equivalente sin
+  polling propio.
+- No requiere `pywin32` ni un wrapper de service control (`ServiceFramework`).
+- El watchdog es **stateless** (una sola pasada de decisión por invocación) — no necesita
+  el lifecycle de un proceso residente que un Service sí exige.
+- Sobrevive la suspensión igual que cualquier otro Scheduled Task: Windows lo re-arma al
+  volver de sleep/hibernate.
+
+### Instalación
+
+```powershell
+# Consola de PowerShell ELEVADA (admin) — registrar triggers de arranque/evento lo exige
+.\scripts\install_watchdog.ps1
+
+# Python explícito (si no es el que resuelve `Get-Command python`)
+.\scripts\install_watchdog.ps1 -Python "C:\ruta\a\python.exe"
+
+# Desinstalar (NO detiene el supervisor si sigue corriendo — son procesos independientes)
+.\scripts\install_watchdog.ps1 -Uninstall
+```
+
+El script registra el Scheduled Task `RTBFlow-SupervisorWatchdog` desde un bloque XML
+(los triggers de evento no se pueden armar con `New-ScheduledTaskTrigger`). Es
+**idempotente**: si ya existe, lo desregistra y lo vuelve a registrar. La ruta de
+`python.exe` queda **bakeada** en el XML al momento de instalar — si cambiás de venv,
+hay que reinstalar.
+
+**Triggers registrados:**
+1. `AtStartup` con 1 minuto de retraso.
+2. Evento `Kernel-Power` **107** (resume de sleep clásico) **o** **507** (resume de
+   Modern/Connected Standby) del canal `System`, con ~30s de retraso.
+3. Repetición cada **3 minutos**, indefinidamente — respaldo para el caso de un crash sin
+   suspensión de por medio (ni el evento ni el `AtStartup` dispararían).
+
+**Settings:** `AllowStartIfOnBatteries`, `DontStopIfGoingOnBatteries`,
+`MultipleInstances=IgnoreNew` (nunca dos pasadas del watchdog en simultáneo),
+`ExecutionTimeLimit=5min`, `StartWhenAvailable` (corre en cuanto sea posible si el
+trigger se perdió por el sistema apagado), **wake-to-run OFF** (el watchdog no debe ser
+la RAZÓN de que la máquina despierte de suspensión — solo actúa cuando algo más ya la
+despertó).
+
+### Qué hace cada pasada (`scripts/supervisor_watchdog.py`)
+
+Standalone y stdlib-only a propósito (no puede importar `backend.*` — igual convención
+que `scripts/supervisor.py`). Cada invocación:
+
+1. Lee `logs/supervisor_state.json` (o el path redirigido por `RTB_SUPERVISOR_LOGS_DIR` —
+   ver más abajo).
+2. Decide con `decide()` (función **pura**, sin I/O):
+   - Sin estado / no parsea → `LAUNCH_NO_STATE` (primer arranque de siempre).
+   - PID rastreado **confirmado vivo** (misma sonda tri-estado `tasklist` que
+     `scripts/supervisor.py::_pid_liveness`) → `HEALTHY`, no hace nada — **incluso si el
+     heartbeat está viejo** (un loop vivo-pero-wedged no es cosa del watchdog matarlo).
+   - PID rastreado **confirmado muerto** → `LAUNCH`.
+   - Liveness **indeterminada** (glitch de `tasklist`) → `REFUSE_INDETERMINATE`, nunca
+     lanza a ciegas — mismo criterio fail-closed que el gate F1 de `cmd_start`.
+3. Si decide lanzar: toma un **launch lock** (`logs/watchdog_launch.lock`,
+   `O_CREAT|O_EXCL`, se rompe solo si tiene más de 5 min — protege contra una carrera con
+   otra pasada del watchdog o un `start` humano concurrente), spawnea
+   `python scripts/supervisor.py start` **desacoplado** (mismo recipe que
+   `start --daemon`: `DETACHED_PROCESS|CREATE_NEW_PROCESS_GROUP` — un hijo normal moriría
+   con el watchdog en cuanto el Scheduled Task termine su ejecución efímera), espera ~10s
+   y re-verifica que el estado muestre un `supervisor_pid` nuevo.
+4. **Nunca** escribe `supervisor_pid` — deja que el propio hijo lo selle en su
+   `_stamp_session_boot()` (evita el race F6 documentado en `cmd_start`).
+5. Loguea una línea por pasada en `logs/watchdog.log` (rota sola a ~5MB) y **siempre**
+   sale con código 0 (un Scheduled Task no debe marcarse "failed" por esto).
+
+Probar sin arriesgar un lanzamiento real:
+```bash
+python scripts/supervisor_watchdog.py --dry-run   # decide + loguea, nunca spawnea
+```
+
+### `RTB_SUPERVISOR_LOGS_DIR` también aplica acá
+
+El watchdog respeta la MISMA env var de redirección que `scripts/supervisor.py` (H4):
+si `RTB_SUPERVISOR_LOGS_DIR` está seteada, `logs/watchdog.log` y la lectura del
+`supervisor_state.json` se redirigen ahí. Es el mecanismo que usan los tests para nunca
+tocar `logs/` de producción — **nunca** la exportes en el entorno de un Scheduled Task
+real (mismo peligro de split-brain documentado arriba para el supervisor).
+
+### Qué significa el warning de gap de heartbeat
+
+Independientemente del watchdog, el supervisor **mismo** detecta y loguea (fix H1,
+`_detect_heartbeat_gap`) cuando su PROPIO heartbeat anterior quedó viejo antes de este
+boot — la señal de que el host estuvo suspendido/caído mientras el supervisor no
+corría. Si ves en `supervisor.log`:
+
+```
+⚠️ POSIBLE SUSPENSIÓN/CAÍDA DEL HOST DETECTADA — el supervisor no latió durante N min
+(HH:MM:SS+00:00 → HH:MM:SS+00:00 UTC). Posible pérdida de datos de mercado en esa ventana.
+```
+
+significa que hubo una ventana de **N minutos** sin ningún recorder grabando — revisar
+si coincide con un evento de suspensión/reinicio del host y si hace falta rellenar el
+hueco desde otra fuente. El gap queda persistido en `supervisor_state.json` bajo
+`last_detected_gap` y `python scripts/supervisor.py status` lo muestra como
+`Última interrupción detectada: N min (HH:MM → HH:MM UTC del DD-MM)`. Un gap
+**absurdamente grande** (>30 días) igual se reporta (nunca se suprime — un salto real de
+6.5h siempre tiene que verse) pero con el sufijo `[gap absurdo — posible timestamp
+corrupto]`, señal de que el timestamp persistido puede estar corrupto en vez de reflejar
+una caída real.
 
 ---
 
