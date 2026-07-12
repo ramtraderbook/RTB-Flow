@@ -233,9 +233,12 @@ def test_metrics_liquidation_halts_and_haircut_exemption():
     assert metrics["liquidated"] is False
 
     haircut = BacktestMetrics.execution_haircut(trades, slippage_pct=0.01, initial_capital=2_000.0)
-    # Only the take_profit row is costed; the liquidation row is EXEMPT
-    # (mirrors the END_OF_DATA synthetic-close exemption).
-    expected_cost = (
-        (1_000.0 + (1_000.0 / 50_000.0) * 50_100.0) * (0.01 / 100.0)
-    )
-    assert haircut["cost_usdt"] == pytest.approx(expected_cost)
+    # The take_profit row is fully costed (entry + exit slippage). The
+    # liquidation row's EXIT slippage is exempt (books at the computed liq
+    # price, mirroring the END_OF_DATA exemption), but — consistent with the
+    # fill-fidelity audit's L3 treatment of EOD closes — it still pays the
+    # real ONE-SIDED entry-side execution cost it incurred when it opened.
+    slip_frac = 0.01 / 100.0
+    tp_cost = (1_000.0 + (1_000.0 / 50_000.0) * 50_100.0) * slip_frac
+    liq_entry_cost = 50_000.0 * slip_frac
+    assert haircut["cost_usdt"] == pytest.approx(tp_cost + liq_entry_cost)
