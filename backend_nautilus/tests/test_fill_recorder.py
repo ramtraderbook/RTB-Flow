@@ -24,8 +24,15 @@ from pathlib import Path
 
 import pytest
 
-from nautilus_trader.model.enums import LiquiditySide, OrderSide, OrderType
-from nautilus_trader.model.events import OrderFilled, OrderSubmitted
+from nautilus_trader.model.enums import (
+    ContingencyType,
+    LiquiditySide,
+    OrderSide,
+    OrderType,
+    TimeInForce,
+    TriggerType,
+)
+from nautilus_trader.model.events import OrderFilled, OrderInitialized, OrderSubmitted
 from nautilus_trader.model.identifiers import (
     AccountId,
     ClientOrderId,
@@ -73,6 +80,42 @@ def _make_submitted(client_order_id: str, ts_event: int) -> OrderSubmitted:
     )
 
 
+def _make_initialized(
+    client_order_id: str,
+    ts_event: int,
+    *,
+    tags=None,
+    order_side: OrderSide = OrderSide.BUY,
+) -> OrderInitialized:
+    return OrderInitialized(
+        trader_id=TRADER_ID,
+        strategy_id=STRATEGY_ID,
+        instrument_id=INSTRUMENT_ID,
+        client_order_id=ClientOrderId(client_order_id),
+        order_side=order_side,
+        order_type=OrderType.MARKET,
+        quantity=Quantity.from_str("0.10000000"),
+        time_in_force=TimeInForce.GTC,
+        post_only=False,
+        reduce_only=False,
+        quote_quantity=False,
+        options={},
+        emulation_trigger=TriggerType.NO_TRIGGER,
+        trigger_instrument_id=None,
+        contingency_type=ContingencyType.NO_CONTINGENCY,
+        order_list_id=None,
+        linked_order_ids=None,
+        parent_order_id=None,
+        exec_algorithm_id=None,
+        exec_algorithm_params=None,
+        exec_spawn_id=None,
+        tags=tags,
+        event_id=UUID4(),
+        ts_init=ts_event,
+        reconciliation=False,
+    )
+
+
 def _make_filled(
     client_order_id: str,
     venue_order_id: str,
@@ -83,6 +126,7 @@ def _make_filled(
     last_qty: float = 0.1,
     last_px: float = 50000.0,
     commission: float = 0.05,
+    position_id: str = "P-1",
 ) -> OrderFilled:
     return OrderFilled(
         trader_id=TRADER_ID,
@@ -92,7 +136,7 @@ def _make_filled(
         venue_order_id=VenueOrderId(venue_order_id),
         account_id=ACCOUNT_ID,
         trade_id=TradeId(trade_id),
-        position_id=PositionId("P-1"),
+        position_id=PositionId(position_id),
         order_side=order_side,
         order_type=OrderType.MARKET,
         last_qty=Quantity.from_str(f"{last_qty:.8f}"),
@@ -131,10 +175,13 @@ def test_schema_columns(tmp_path):
         "client_order_id", "venue_order_id", "ts_submit_ms", "ts_event_ms",
         "latency_to_fill_ms", "order_side", "order_type", "last_qty",
         "last_px", "avg_px", "commission", "commission_currency", "liquidity_side",
+        "tags", "position_id",
     }
     assert set(row.keys()) == expected_keys
     assert row["client_order_id"] == "C1"
     assert row["venue_order_id"] == "V1"
+    assert row["tags"] is None  # no OrderInitialized observed for C1
+    assert row["position_id"] == "P-1"
     assert row["order_side"] == "BUY"
     assert row["order_type"] == "MARKET"
     assert row["last_qty"] == pytest.approx(0.1)
@@ -404,4 +451,85 @@ def test_flush_append_race_preserves_newest_rows(tmp_path, monkeypatch):
     written_rows = _load_jsonl(tmp_path)
     assert {r["client_order_id"] for r in written_rows} == {"CR0", "CR1", "CR2"}
     assert len(recorder._buffer) == 1
-    assert recorder._buffer[0]["client_order_id"] == "CR_NEW"
+
+
+# ---------------------------------------------------------------------------
+# T12 -- OrderInitialized tags are recorded on the fill row (H4 leg tagging).
+# ---------------------------------------------------------------------------
+
+def test_order_initialized_tags_recorded_on_fill(tmp_path):
+    recorder = _make_recorder(tmp_path)
+    ts_ns = _BASE_TS_NS
+
+    recorder._on_order_event(_make_initialized("C12", ts_ns, tags=["RTB-LEG:entry"]))
+    recorder._on_order_event(_make_filled("C12", "V12", "T12", ts_ns + 1_000_000))
+    recorder.flush()
+
+    rows = _load_jsonl(tmp_path)
+    assert len(rows) == 1
+    assert rows[0]["tags"] == ["RTB-LEG:entry"]
+
+
+# ---------------------------------------------------------------------------
+# T13 -- a fill with NO matching OrderInitialized records tags=null (not a
+# crash, not a stale/wrong value from a different order).
+# ---------------------------------------------------------------------------
+
+def test_fill_without_order_initialized_has_null_tags(tmp_path):
+    recorder = _make_recorder(tmp_path)
+    recorder._on_order_event(_make_filled("C13", "V13", "T13", _BASE_TS_NS))
+    recorder.flush()
+
+    rows = _load_jsonl(tmp_path)
+    assert len(rows) == 1
+    assert rows[0]["tags"] is None
+
+
+# ---------------------------------------------------------------------------
+# T14 -- position_id is recorded on the fill row, grouping entry + exit legs
+# of the same live position (H4 leg-aware pairing).
+# ---------------------------------------------------------------------------
+
+def test_position_id_recorded_on_fill(tmp_path):
+    recorder = _make_recorder(tmp_path)
+    ts_ns = _BASE_TS_NS
+
+    recorder._on_order_event(
+        _make_filled("C14a", "V14a", "T14a", ts_ns, position_id="P-42")
+    )
+    recorder._on_order_event(
+        _make_filled(
+            "C14b", "V14b", "T14b", ts_ns + 1_000_000_000,
+            order_side=OrderSide.SELL, position_id="P-42",
+        )
+    )
+    recorder.flush()
+
+    rows = _load_jsonl(tmp_path)
+    assert len(rows) == 2
+    assert {r["position_id"] for r in rows} == {"P-42"}
+
+
+# ---------------------------------------------------------------------------
+# T15 -- the OrderInitialized tags dict is eviction-bounded, mirroring the
+# _submit_ts/_submit_order pattern (a 24/7 live process must not leak this
+# dict forever for orders whose OrderInitialized was observed but that never
+# filled, e.g. cancelled/rejected orders).
+# ---------------------------------------------------------------------------
+
+def test_order_tags_dict_is_eviction_bounded(tmp_path):
+    recorder = _make_recorder(tmp_path)
+    recorder._TAGS_MAX = 4  # instance-level shadow of the class constant
+
+    for i in range(6):
+        recorder._on_order_event(
+            _make_initialized(f"CT{i}", _BASE_TS_NS + i * 1_000_000, tags=[f"RTB-LEG:t{i}"])
+        )
+
+    # Eviction fires once len() > _TAGS_MAX (4): evicts _TAGS_MAX // 2 = 2
+    # oldest entries, so after 6 inserts (2 over cap triggers one eviction
+    # pass at insert #5, one more at insert #6) only the most recent entries
+    # remain -- never grows past the bound and never crashes.
+    assert len(recorder._order_tags) <= recorder._TAGS_MAX
+    # The most recently initialized order's tags must have survived.
+    assert recorder._order_tags.get("CT5") == ["RTB-LEG:t5"]

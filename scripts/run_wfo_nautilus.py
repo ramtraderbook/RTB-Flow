@@ -138,9 +138,14 @@ Recommended example window (OI-safe, ~108d): 2026-02-13 -> 2026-05-31.
     parser.add_argument("--n-trials", type=int, default=30, help="Optuna trials per fold. Default: 30.")
     parser.add_argument(
         "--fitness-metric",
-        choices=["sharpe_ratio", "profit_factor", "calmar_ratio"],
-        default="sharpe_ratio",
-        help="Metric the optimizer maximizes on the IS window. Default: sharpe_ratio.",
+        choices=["total_pnl_pct", "sharpe_ratio", "profit_factor", "calmar_ratio"],
+        default="total_pnl_pct",
+        help="Metric the optimizer maximizes on the IS window. Default: total_pnl_pct "
+        "(haircut-aware — for a nautilus_trade_fill segment this is the post-hoc "
+        "execution-haircut-adjusted PnL%%, same basis the decay verdict already uses). "
+        "sharpe_ratio/profit_factor/calmar_ratio are execution-cost-BLIND ratio metrics "
+        "computed from the raw trade ledger — selecting one explicitly prints a WARNING "
+        "at run start.",
     )
     parser.add_argument(
         "--min-trades", type=int, default=5, help="Trials with fewer IS trades than this are pruned. Default: 5."
@@ -319,6 +324,10 @@ def _print_summary(report) -> None:
         # tell WARNING/BLOCKED replays apart from VALIDATED ones.
         print(f"  validation_status:   {first_is.validation_status}")
     print(f"  decay_metric:        {report.decay_metric}")
+    print(
+        f"  fitness_metric:      {report.fitness_metric} "
+        f"(haircut_aware={report.fitness_metric_haircut_aware})"
+    )
     for fold in report.folds:
         print(
             f"  fold {fold.fold_id}: IS pnl_pct={fold.is_metrics.total_pnl_pct:.4f} "
@@ -392,7 +401,32 @@ def main(argv: list[str] | None = None) -> int:
         return _EXIT_CODE_ABORT
 
 
+_RATIO_FITNESS_METRICS = frozenset({"sharpe_ratio", "profit_factor", "calmar_ratio"})
+
+
 def _run(args: argparse.Namespace) -> int:
+    # H2 (c)-slice fidelity fix (fix/fill-fidelity-r2): the CLI default is
+    # now "total_pnl_pct" (haircut-aware), so a ratio metric only reaches
+    # here when the operator EXPLICITLY opted back into it via --fitness-metric.
+    # Loud, non-blocking disclosure — the operator opted in, we just make the
+    # execution-cost-blindness impossible to miss.
+    if args.optimize and args.fitness_metric in _RATIO_FITNESS_METRICS:
+        print(
+            f"WARNING: fitness metric '{args.fitness_metric}' is execution-cost-BLIND "
+            "(computed from the raw, pre-execution-haircut trade ledger); "
+            "'total_pnl_pct' is haircut-aware and is the default.",
+            file=sys.stderr,
+        )
+    # L1 (fill-fidelity R2): --slippage-pct 0 disables the post-hoc execution
+    # haircut entirely (nautilus_trade_fill mode). Loud, non-blocking
+    # disclosure — the operator opted in, we just make the
+    # execution-cost-blindness impossible to miss.
+    if args.slippage_pct <= 0:
+        print(
+            "WARNING: execution haircut disabled (--slippage-pct 0) -- "
+            "VALIDATED verdicts will be execution-cost-blind.",
+            file=sys.stderr,
+        )
     try:
         folds = generate_folds(
             args.date_from,

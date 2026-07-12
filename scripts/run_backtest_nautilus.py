@@ -63,6 +63,34 @@ _EOD_SYNTHETIC_MARKER = "native_end_of_data_synthetic"
 
 logger = logging.getLogger(__name__)
 
+
+def _should_warn_zero_slippage_native(execution_mode: str, slippage_pct: float) -> bool:
+    """L1 (fill-fidelity R2): pure predicate — True when a native
+    (nautilus_trade_fill) run has its post-hoc execution haircut disabled via
+    --slippage-pct <= 0. Extracted as a standalone function so it is
+    unit-testable without exercising the full CLI (cache resolution, plan,
+    fidelity gates).
+
+    R3-004: unified to `<= 0` (matches run_wfo_nautilus.py's predicate) rather
+    than a strict `== 0` -- 0 is a legitimate compat value (cost-blind for
+    native, still worth a warning) and a NEGATIVE slippage_pct is rejected
+    outright at input validation (see `_validate_slippage_pct`), so this
+    predicate only ever sees 0 or positive values in practice, but stays
+    `<= 0` for defense-in-depth / consistency for direct callers."""
+    return execution_mode == "nautilus_trade_fill" and slippage_pct <= 0
+
+
+def _validate_slippage_pct(slippage_pct: float) -> None:
+    """R3-004: fail loud on a NEGATIVE --slippage-pct. A negative execution
+    cost is meaningless and silently INFLATES PnL (a negative haircut) with
+    no warning on the CLI/API surfaces -- unlike 0, which is a legitimate
+    (if cost-blind) compat value and only warrants a warning."""
+    if slippage_pct < 0:
+        raise ValueError(
+            f"--slippage-pct must be >= 0 (got {slippage_pct!r}) — a negative "
+            "execution cost is meaningless and would silently INFLATE PnL."
+        )
+
 # Insert PROJECT_ROOT first so backend_nautilus from RTB-Flow-v1.0 wins over any
 # backend_nautilus that might exist in the nautilus worktree (CWD = worktree adds
 # '' which resolves to the worktree dir). Insert both explicitly, PROJECT_ROOT first.
@@ -1630,6 +1658,15 @@ def main() -> None:
         )
         sys.exit(2)
 
+    # R3-004: --slippage-pct must never be negative -- a negative execution
+    # cost is meaningless and would silently INFLATE PnL (a negative
+    # haircut) with no warning. Fail loud, same pattern as --capital above.
+    try:
+        _validate_slippage_pct(args.slippage_pct)
+    except ValueError as exc:
+        print(f"Error: {exc}")
+        sys.exit(2)
+
     # ── Logging ───────────────────────────────────────────────────────────────
     log_level = logging.DEBUG if args.verbose else logging.WARNING
     logging.basicConfig(
@@ -1896,6 +1933,12 @@ def main() -> None:
         )
         print(f"[Nautilus] Fees:      {args.fees_pct:.3f}% taker / {args.maker_fees_pct:.3f}% maker | Slippage: {args.slippage_pct:.3f}%{_slip_suffix}")
         print(f"[Nautilus] Execution: {config.execution_mode}")
+        if _should_warn_zero_slippage_native(config.execution_mode, args.slippage_pct):
+            print(
+                "[Nautilus] WARNING: execution haircut disabled (--slippage-pct 0) "
+                "-- VALIDATED verdicts will be execution-cost-blind.",
+                file=sys.stderr,
+            )
         if plan.unsupported:
             print(f"[Nautilus] Validation: {plan.validation_status} ({len(plan.unsupported)} unsupported)")
         print()

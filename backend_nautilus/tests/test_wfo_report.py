@@ -165,14 +165,20 @@ def test_backward_compat_fixed_param_shape_unchanged_when_optimize_not_used():
     """Mandatory backward-compat regression: fixed-param folds (overfit_stats
     omitted, no fitness_metric passed) must produce byte-identical dsr=None
     and the same PASS/WARNING/FAIL/oos_profitable_count/median_decay_pct as
-    the pre-6B spike (mirrors test_verdict_pass exactly)."""
+    the pre-6B spike (mirrors test_verdict_pass exactly).
+
+    H2 fidelity fix (fix/fill-fidelity-r2): the `fitness_metric` DEFAULT
+    intentionally flipped from "sharpe_ratio" (execution-cost-blind) to
+    "total_pnl_pct" (haircut-aware) — everything else about the fixed-param
+    shape stays byte-identical."""
     folds = [_fold(0, 2.0, 1.5), _fold(1, 2.0, 1.6), _fold(2, 2.0, -0.5)]
     report = build_report(folds, identity=_identity())
     assert report.dsr is None
     assert report.oos_profitable_count == 2
     assert report.median_decay_pct == pytest.approx((1.5 - 2.0) / 2.0)
     assert report.verdict == "PASS"
-    assert report.fitness_metric == "sharpe_ratio"
+    assert report.fitness_metric == "total_pnl_pct"
+    assert report.fitness_metric_haircut_aware is True
 
 
 def test_top_level_dsr_is_fold_minimum():

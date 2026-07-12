@@ -87,6 +87,103 @@ def _load_dotenv(project_root: str) -> None:
                 os.environ[key] = val
 
 
+# ── M1 (fill-fidelity R2): paper-promotion latency-receipt gate ─────────────────
+
+class LatencyReceiptError(SystemExit):
+    """Raised (as a SystemExit subclass) when the paper lane is refused for
+    lacking a passing latency-stress receipt. Subclassing SystemExit keeps the
+    CLI's existing `sys.exit(N)`-style fail-closed contract while still being
+    a distinct, catchable/testable type."""
+
+    def __init__(self, message: str, code: int = 2) -> None:
+        super().__init__(code)
+        self.message = message
+
+
+def _check_latency_receipt(
+    strategy_name: str,
+    results_root: str = "results/latency_stress",
+    *,
+    allow_unvalidated: bool = False,
+    log: Optional[logging.Logger] = None,
+) -> None:
+    """M1 (fill-fidelity R2): fail-closed gate for the PAPER lane only.
+
+    A latency-stress sweep (`scripts/latency_stress_sweep.py`) writes
+    `results/latency_stress/<strategy>_<from>_<to>/summary.json` with a
+    `verdict.passes_latency_gate` bool. Before a paper session starts, at
+    least ONE such receipt must exist for `strategy_name` with
+    `passes_latency_gate == True` -- otherwise a strategy could be promoted
+    to paper having never been validated against realistic execution latency.
+
+    Refuses (raises `LatencyReceiptError`, a `SystemExit` subclass) when:
+    - the results root directory does not exist,
+    - no `{strategy}_*/summary.json` files are found,
+    - every found summary.json is malformed / unreadable,
+    - every found summary.json's `verdict.passes_latency_gate` is not `True`.
+
+    `allow_unvalidated=True` (--allow-latency-unvalidated) bypasses the gate
+    entirely for diagnostic paper sessions, loudly logging the bypass.
+    Testnet/mainnet lanes never call this function -- they have their own
+    gate chains (assert_mainnet_safe / testnet-exec gates), untouched here.
+    """
+    _log = log or logging.getLogger("live.main")
+    if allow_unvalidated:
+        _log.warning(
+            "--allow-latency-unvalidated: paper-lane latency-receipt gate BYPASSED "
+            "for strategy '%s'. This session's execution-latency robustness is "
+            "UNVALIDATED. Diagnostic use only.",
+            strategy_name,
+        )
+        return
+
+    _cmd = (
+        f"{sys.executable} "
+        f"scripts/latency_stress_sweep.py --strategy {strategy_name} "
+        f"--from <YYYY-MM-DD> --to <YYYY-MM-DD>"
+    )
+    _refusal = (
+        f"ERROR: no PASSING latency-stress receipt found for strategy "
+        f"'{strategy_name}' under '{results_root}'. Paper promotion REFUSED "
+        f"(fail-closed) -- a strategy must clear a latency-stress sweep before "
+        f"it advances to paper.\n"
+        f"Run:\n    {_cmd}\n"
+        f"Then re-run this paper session (or pass --allow-latency-unvalidated "
+        f"for a diagnostic-only session)."
+    )
+
+    root = Path(results_root)
+    if root.is_dir():
+        candidates = sorted(root.glob(f"{strategy_name}_*"))
+        for cand in candidates:
+            summary_path = cand / "summary.json"
+            if not summary_path.is_file():
+                continue
+            try:
+                data = json.loads(summary_path.read_text(encoding="utf-8"))
+            except (json.JSONDecodeError, OSError, UnicodeDecodeError):
+                continue
+            # The results-dir glob is only a cheap pre-filter -- directory names
+            # are `{strategy}_{from}_{to}[_bracket]`, so a strategy whose name is
+            # a PREFIX of another strategy's name (e.g. "squeeze_breakout" vs
+            # "squeeze_breakout_short") would otherwise match the OTHER
+            # strategy's receipt and silently bypass this fail-closed gate. The
+            # `meta.strategy` field written by latency_stress_sweep.py is the
+            # authority: require an EXACT match before trusting the verdict.
+            meta = data.get("meta")
+            if not isinstance(meta, dict) or meta.get("strategy") != strategy_name:
+                continue
+            verdict = data.get("verdict")
+            if isinstance(verdict, dict) and verdict.get("passes_latency_gate") is True:
+                _log.info(
+                    "Paper-lane latency-receipt gate: PASS (found %s).", summary_path
+                )
+                return
+
+    print(_refusal, file=sys.stderr)
+    raise LatencyReceiptError(_refusal)
+
+
 # ── CLI ────────────────────────────────────────────────────────────────────────
 
 def parse_args() -> argparse.Namespace:
@@ -177,6 +274,16 @@ NOTE: Must be run with .venv-nautilus Python:
             "Operator confirm token for mainnet arming. Must exactly match the "
             "MAINNET_CONFIRM_TOKEN env var, or the process hard-exits before "
             "building any TradingNode. Only relevant with --real/--mainnet-exec."
+        ),
+    )
+    parser.add_argument(
+        "--allow-latency-unvalidated", action="store_true", dest="allow_latency_unvalidated",
+        help=(
+            "M1 (fill-fidelity R2) escape hatch: skip the paper-lane latency-receipt gate "
+            "(scripts/latency_stress_sweep.py) that normally REFUSES to start a paper "
+            "session with no passing latency-stress sweep on record for this strategy. "
+            "Loudly logged when used. Diagnostic paper sessions ONLY -- does not affect "
+            "the testnet/mainnet gate chains."
         ),
     )
     parser.add_argument(
@@ -2524,6 +2631,17 @@ def main() -> None:
     # --testnet-exec implies --testnet (ADR-3)
     if getattr(args, "testnet_exec", False):
         args.testnet = True
+
+    # ── M1 (fill-fidelity R2): paper-lane latency-receipt gate ─────────────────
+    # Applies ONLY to the paper lane (neither --testnet-exec nor --real/
+    # --mainnet-exec). Those lanes have their own gate chains
+    # (assert_mainnet_safe / testnet-exec gates) and are untouched here.
+    if not getattr(args, "testnet_exec", False) and not getattr(args, "mainnet_exec", False):
+        _check_latency_receipt(
+            args.strategy,
+            results_root=os.path.join(PROJECT_ROOT, "results", "latency_stress"),
+            allow_unvalidated=getattr(args, "allow_latency_unvalidated", False),
+        )
 
     # ── Mainnet lane REQUIRES a dedicated --session-id (JD round-1 fix F6) ────
     # Without --session-id, `_resolve_session_paths` returns the legacy

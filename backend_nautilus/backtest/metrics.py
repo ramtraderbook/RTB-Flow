@@ -130,12 +130,24 @@ class BacktestMetrics:
         see `YAMLSignalStrategy._native_position_size_usdt` / `native_trades_for_metrics`
         — so partial legs are costed once each, never double-counted).
 
-        Scored rows MIRROR `calculate_from_event_ledger`'s filter exactly: drop the
-        end-of-data synthetic close (`exit_source == "native_end_of_data_synthetic"`)
-        and any row whose `pnl_net`/`realized_pnl` is None (an open/unrealized row).
-        A CLOSED, non-EOD row with no PnL is a data anomaly (same discipline as
-        `reconcile_three_way`) — it is EXCLUDED from the cost sum (no price/qty to
-        cost) and counted in `anomalous_rows` so it is never silently dropped.
+        Scored rows MIRROR `calculate_from_event_ledger`'s filter for CLOSED trades
+        (any row whose `pnl_net`/`realized_pnl` is None is an open/unrealized row
+        and is excluded from the roundtrip cost sum below). The ONE exception is
+        the end-of-data synthetic close (`exit_source ==
+        "native_end_of_data_synthetic"`): that position never exited, but it DID
+        pay a real entry-side execution cost when it was opened. L3 (fill-fidelity
+        R2): instead of skipping the row entirely (which under-costed a position
+        still open at EOD), charge a ONE-SIDED entry-only cost:
+
+            eod_cost_usdt = position_size_usdt * (slippage_pct / 100)
+
+        (no exit-side term — there is no exit price/notional for a position that
+        never closed). A CLOSED, non-EOD row with no PnL is a data anomaly (same
+        discipline as `reconcile_three_way`) — it is EXCLUDED from the cost sum
+        (no price/qty to cost) and counted in `anomalous_rows` so it is never
+        silently dropped. An EOD row with a missing/None/zero
+        `position_size_usdt` or `entry_price == 0` is likewise counted in
+        `anomalous_rows` (same fail-loud discipline as the normal path).
 
         Linear in `slippage_pct` by construction (no rounding/branching on its
         value), so `execution_haircut(trades, 5*s, cap)["cost_usdt"] == 5 *
@@ -148,6 +160,20 @@ class BacktestMetrics:
         is a plausible future refinement) rather than dropped, since there are
         ~15 call sites across scripts/ and backend_nautilus/tests/ today; not
         touching the public signature.
+
+        M4 (fill-fidelity R2, doc-only): the cost model above is FLAT per exit
+        leg -- `slip_frac` is applied uniformly regardless of `exit_reason`. A
+        market-triggered `stop_loss` (which chases price and is gap-through
+        prone in fast markets) is costed IDENTICALLY to a passive
+        `take_profit_1`/`take_profit_2` LIMIT touch (which, per the
+        execution_quality docstring above, already fills optimistically
+        100%-on-touch with no queue model). This under-costs SL-heavy
+        strategies relative to TP-heavy ones. TODO: replace the single flat
+        `slippage_pct` with a per-`exit_reason` bps table derived from the
+        measured adverse-p95 (grouped by leg/exit type — the harness now
+        reports per-leg adverse percentiles, see `execution_quality`), with
+        SL/stop-market expected to carry the worst (highest) bps of the
+        group. Not implemented here -- doc/TODO only, no multiplier invented.
         """
         _EOD_SYNTHETIC_MARKER = "native_end_of_data_synthetic"
         _sf = BacktestMetrics._safe_float
@@ -158,6 +184,20 @@ class BacktestMetrics:
         for t in trades:
             pnl = t.get("pnl_net", t.get("realized_pnl"))
             if t.get("exit_source") == _EOD_SYNTHETIC_MARKER:
+                # L3 (fill-fidelity R2): the position never exited, but it DID
+                # pay a real entry-side execution cost when opened. Charge the
+                # ONE-SIDED entry cost only (no exit notional exists).
+                entry_price = _sf(t.get("entry_price"))
+                raw_position_size = t.get("position_size_usdt")
+                if (
+                    raw_position_size is None
+                    or raw_position_size == 0.0
+                    or entry_price == 0.0
+                ):
+                    anomalous_rows += 1
+                    continue
+                entry_notional = _sf(raw_position_size)
+                cost_usdt += entry_notional * slip_frac
                 continue
             if pnl is None:
                 # A CLOSED, non-EOD row with no realized PnL is a data anomaly

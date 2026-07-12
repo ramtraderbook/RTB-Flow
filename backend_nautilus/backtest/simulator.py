@@ -348,7 +348,9 @@ class TradeSimulator:
 
         # B1: min_notional fail-closed (compat lane). Binance testnet/mainnet
         # REJECTS an order whose notional is below the instrument's min_notional
-        # (10 USDT for BTCUSDT-PERP), but this simulator (like the Sandbox
+        # (100 USDT for BTCUSDT-PERP, the enforced floor — see
+        # CANONICAL_BTCUSDT_MIN_NOTIONAL_USDT in
+        # backend_nautilus/data/catalog_helpers.py), but this simulator (like the Sandbox
         # SimulatedExchange) would happily fill it — a backtest/paper vs real
         # divergence. The simulator's `notional` is the order value in USDT
         # (qty * price = capital_used * leverage), so it is compared directly

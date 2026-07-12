@@ -65,7 +65,10 @@ def test_partial_tp1_split_costs_each_leg_once() -> None:
     assert result["anomalous_rows"] == 0
 
 
-def test_eod_synthetic_open_excluded_zero_cost_not_anomalous() -> None:
+def test_eod_synthetic_open_costs_entry_side_one_sided() -> None:
+    # L3 (fill-fidelity R2): an EOD-open position already paid a real
+    # entry-side execution cost. It never exited, so only the entry leg is
+    # costed: entry_notional * slip_frac = 100.0 * 0.01 = 1.0 (no exit term).
     trades = [
         {
             "entry_price": 100.0,
@@ -78,8 +81,44 @@ def test_eod_synthetic_open_excluded_zero_cost_not_anomalous() -> None:
     ]
     result = BacktestMetrics.execution_haircut(trades, slippage_pct=1.0, initial_capital=1000.0)
 
-    assert result["cost_usdt"] == 0.0
+    assert round(result["cost_usdt"], 6) == 1.0
     assert result["anomalous_rows"] == 0
+
+
+def test_eod_synthetic_open_missing_position_size_is_counted_anomalous() -> None:
+    # An EOD row with no reliable position_size_usdt can't be costed —
+    # fail-loud via anomalous_rows, same discipline as the closed-trade path.
+    trades = [
+        {
+            "entry_price": 100.0,
+            "exit_price": None,
+            "position_size_usdt": None,
+            "pnl_net": None,
+            "status": "OPEN",
+            "exit_source": "native_end_of_data_synthetic",
+        }
+    ]
+    result = BacktestMetrics.execution_haircut(trades, slippage_pct=1.0, initial_capital=1000.0)
+
+    assert result["cost_usdt"] == 0.0
+    assert result["anomalous_rows"] == 1
+
+
+def test_eod_synthetic_open_zero_entry_price_is_counted_anomalous() -> None:
+    trades = [
+        {
+            "entry_price": 0.0,
+            "exit_price": None,
+            "position_size_usdt": 100.0,
+            "pnl_net": None,
+            "status": "OPEN",
+            "exit_source": "native_end_of_data_synthetic",
+        }
+    ]
+    result = BacktestMetrics.execution_haircut(trades, slippage_pct=1.0, initial_capital=1000.0)
+
+    assert result["cost_usdt"] == 0.0
+    assert result["anomalous_rows"] == 1
 
 
 def test_zero_trades_zero_cost() -> None:
@@ -134,6 +173,16 @@ def test_linearity_5x_slippage_is_5x_cost() -> None:
             "position_size_usdt": 400.0,
             "pnl_net": -20.0,
             "status": "CLOSED",
+        },
+        # L3: include an EOD-open row in the linearity check — its one-sided
+        # entry cost must ALSO scale linearly with slippage_pct.
+        {
+            "entry_price": 150.0,
+            "exit_price": None,
+            "position_size_usdt": 300.0,
+            "pnl_net": None,
+            "status": "OPEN",
+            "exit_source": "native_end_of_data_synthetic",
         },
     ]
     base = BacktestMetrics.execution_haircut(trades, slippage_pct=0.03, initial_capital=1000.0)

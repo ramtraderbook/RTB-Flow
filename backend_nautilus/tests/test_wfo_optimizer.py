@@ -478,6 +478,30 @@ def test_all_output_isolated_under_tmp_path(tmp_path, monkeypatch):
         assert os.path.commonpath([d, str(tmp_path)]) == os.path.normpath(str(tmp_path))
 
 
+def test_fitness_value_total_pnl_pct_is_haircut_aware():
+    """H2 fidelity fix: '_fitness_value' with 'total_pnl_pct' reads
+    SegmentMetrics.total_pnl_pct, which for a nautilus_trade_fill segment is
+    the post-hoc haircut-adjusted figure (fold_runner.py::run_segment)."""
+    from backend_nautilus.analysis.wfo.contracts import SegmentMetrics
+    from backend_nautilus.analysis.wfo.optimizer import _fitness_value
+
+    seg = SegmentMetrics(
+        total_pnl_pct=1.23,
+        total_pnl=6.15,
+        total_trades=5,
+        win_rate=0.6,
+        sharpe_ratio=0.5,
+        execution_mode="nautilus_trade_fill",
+        validation_status="VALIDATED",
+        source_dir="/tmp/seg",
+        total_pnl_raw=1.5,
+        total_pnl_pct_raw=1.5,
+    )
+    assert _fitness_value(seg, "total_pnl_pct") == pytest.approx(1.23)
+    # Sanity: still differs from the raw (pre-haircut) value on this fixture.
+    assert _fitness_value(seg, "total_pnl_pct") != seg.total_pnl_pct_raw
+
+
 def test_fitness_metric_unrecognized_raises_value_error(tmp_path, monkeypatch):
     def fake_run(argv, capture_output, text, timeout, encoding=None, errors=None):
         _write_synthetic_for_argv(argv)
