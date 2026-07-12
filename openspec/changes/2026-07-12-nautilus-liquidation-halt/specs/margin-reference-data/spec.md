@@ -55,7 +55,11 @@ whose notional range contains that value.
 The system MUST compute the liquidation price for an open position using
 cross margin — i.e., against the account's rolling equity pool, not an
 isolated per-position margin balance — combined with the resolved MMR tier
-for that position's notional.
+for that position's notional. The wallet-balance term (`WB`) used in the
+formula MUST be the rolling equity pool MINUS the open trade's un-booked entry
+fee (unless a prior partial close already booked that entry fee into equity, in
+which case it MUST NOT be subtracted again), so the liquidation price is not
+made optimistic by an entry commission that has not yet been realized.
 
 #### Scenario: Liquidation price matches reference example
 
@@ -65,12 +69,47 @@ for that position's notional.
 - THEN the computed price MUST match the reference example within a
   documented, tested tolerance
 
+#### Scenario: Wallet balance excludes the un-booked entry fee
+
+- GIVEN an open position whose entry commission has not yet been rolled into
+  the rolling equity pool
+- WHEN the liquidation price is computed
+- THEN `WB` MUST equal the rolling equity minus that un-booked entry fee (and
+  MUST NOT subtract it a second time if a partial close already booked it)
+
 #### Scenario: Higher leverage moves liquidation price closer to entry
 
 - GIVEN two otherwise identical positions differing only in leverage
 - WHEN liquidation prices are computed for both
 - THEN the higher-leverage position's liquidation price MUST be closer to
   its entry price than the lower-leverage position's
+
+### Requirement: Tier Consistency With the Solved Liquidation Price
+
+Because the closed-form liquidation price is only valid when the maintenance
+tier `(mmr, ma)` matches the tier for the notional AT the solved liquidation
+price (not merely at entry), the system MUST resolve the tier via a bounded
+iterative search: solve the liquidation price with an assumed tier, verify the
+liquidation notional (`qty × liq`) falls within that tier's bracket, and
+re-solve with the corrected tier if it does not, up to a fixed maximum number of
+deterministic iterations.
+
+#### Scenario: Entry and liquidation notionals in the same bracket
+
+- GIVEN a position whose entry notional and liquidation notional fall in the
+  same tier bracket
+- WHEN the iterative search runs
+- THEN it MUST converge on the first check and return that tier's liquidation
+  price
+
+#### Scenario: Liquidation notional crosses into a different bracket
+
+- GIVEN a position whose entry notional is in one bracket but whose solved
+  liquidation notional falls in a different bracket
+- WHEN the iterative search runs
+- THEN the final liquidation price MUST be computed with the tier of the
+  liquidation-notional bracket (self-consistent), within the bounded iteration
+  limit, deterministically
 
 ### Requirement: Last-Price Proxy Documented as Default
 
