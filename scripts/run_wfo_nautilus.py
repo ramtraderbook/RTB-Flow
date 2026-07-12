@@ -35,6 +35,7 @@ import hashlib
 import importlib.util
 import json
 import logging
+import math
 import os
 import sys
 import traceback
@@ -385,7 +386,17 @@ def _validate_slippage_pct(slippage_pct: float) -> None:
     Rejecting this upfront at CLI arg-validation time (instead of letting it
     fail deep inside the per-fold `run_backtest_nautilus.py` subprocess,
     which exits 2 there) keeps the failure locus obvious to the operator --
-    before any fold subprocess is spawned."""
+    before any fold subprocess is spawned.
+
+    R3 round 2: also fail loud on a non-finite --slippage-pct (NaN/inf).
+    `nan < 0` is False in Python, so a NaN would otherwise pass this check
+    silently and poison the downstream haircut cost (NaN/inf PnL). Keep this
+    byte-identical to `run_backtest_nautilus.py::_validate_slippage_pct`."""
+    if not math.isfinite(slippage_pct):
+        raise ValueError(
+            f"--slippage-pct must be a finite number (got {slippage_pct!r}) — "
+            "NaN/inf would poison the execution haircut cost."
+        )
     if slippage_pct < 0:
         raise ValueError(
             f"--slippage-pct must be >= 0 (got {slippage_pct!r}) — a negative "

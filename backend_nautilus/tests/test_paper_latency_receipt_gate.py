@@ -259,6 +259,134 @@ def test_allow_latency_unvalidated_bypasses_expiry_too(tmp_path):
     )
 
 
+def test_generated_at_preferred_over_mtime(tmp_path):
+    """R3 round 2: when meta.generated_at is present, it is used as the
+    receipt's age source instead of file mtime -- a receipt whose mtime is
+    fresh but whose generated_at is old (e.g. copied file) must be treated
+    as EXPIRED."""
+    from datetime import datetime, timedelta, timezone
+
+    cli = _load_module()
+    run_dir = tmp_path / "momentum_long_2026-01-01_2026-01-31"
+    run_dir.mkdir(parents=True)
+    old_ts = datetime.now(timezone.utc) - timedelta(days=45)
+    summary = {
+        "meta": {"strategy": "momentum_long", "generated_at": old_ts.isoformat()},
+        "cells": [],
+        "degradation": {},
+        "verdict": {"passes_latency_gate": True, "note": "test fixture"},
+    }
+    (run_dir / "summary.json").write_text(json.dumps(summary), encoding="utf-8")
+    # File mtime is "now" (just written) -- but generated_at says 45 days old
+    # (> default 30-day max age), so this must be refused.
+
+    with pytest.raises(cli.LatencyReceiptError):
+        cli._check_latency_receipt("momentum_long", results_root=str(tmp_path))
+
+
+def test_generated_at_fresh_allows_start_even_if_mtime_manipulated(tmp_path):
+    """R3 round 2: a fresh generated_at allows start even though mtime alone
+    is not consulted when generated_at parses successfully."""
+    from datetime import datetime, timezone
+
+    cli = _load_module()
+    run_dir = tmp_path / "momentum_long_2026-01-01_2026-01-31"
+    run_dir.mkdir(parents=True)
+    fresh_ts = datetime.now(timezone.utc)
+    summary = {
+        "meta": {"strategy": "momentum_long", "generated_at": fresh_ts.isoformat()},
+        "cells": [],
+        "degradation": {},
+        "verdict": {"passes_latency_gate": True, "note": "test fixture"},
+    }
+    (run_dir / "summary.json").write_text(json.dumps(summary), encoding="utf-8")
+
+    cli._check_latency_receipt("momentum_long", results_root=str(tmp_path))
+
+
+def test_future_dated_generated_at_refuses_fail_closed(tmp_path):
+    """R3 round 2 (Judge A): a receipt whose generated_at is materially in
+    the future (clock skew, copied/touched file, deliberate future date)
+    must be REFUSED, not accepted -- a negative age must never pass the
+    freshness check."""
+    from datetime import datetime, timedelta, timezone
+
+    cli = _load_module()
+    run_dir = tmp_path / "momentum_long_2026-01-01_2026-01-31"
+    run_dir.mkdir(parents=True)
+    future_ts = datetime.now(timezone.utc) + timedelta(days=5)
+    summary = {
+        "meta": {"strategy": "momentum_long", "generated_at": future_ts.isoformat()},
+        "cells": [],
+        "degradation": {},
+        "verdict": {"passes_latency_gate": True, "note": "test fixture"},
+    }
+    (run_dir / "summary.json").write_text(json.dumps(summary), encoding="utf-8")
+
+    with pytest.raises(cli.LatencyReceiptError):
+        cli._check_latency_receipt("momentum_long", results_root=str(tmp_path))
+
+
+def test_future_mtime_refuses_fail_closed(tmp_path):
+    """R3 round 2 (Judge A): the future-reject guard also applies to the
+    mtime fallback path (no generated_at field -- old-style receipt)."""
+    cli = _load_module()
+    _write_summary(tmp_path, "momentum_long_2026-01-01_2026-01-31", passes=True)
+    summary_path = tmp_path / "momentum_long_2026-01-01_2026-01-31" / "summary.json"
+    mtime = os.path.getmtime(summary_path)
+
+    # `now` far BEFORE mtime -- from the gate's perspective, the receipt's
+    # mtime is in the future relative to `now`.
+    fake_now = mtime - (5 * 86400.0)
+
+    with pytest.raises(cli.LatencyReceiptError):
+        cli._check_latency_receipt(
+            "momentum_long", results_root=str(tmp_path), now=fake_now,
+        )
+
+
+def test_small_clock_skew_within_tolerance_still_allows_start(tmp_path):
+    """R3 round 2: a small future skew (well within the tolerance) must
+    still be accepted -- only material future-dating is rejected."""
+    from datetime import datetime, timedelta, timezone
+
+    cli = _load_module()
+    run_dir = tmp_path / "momentum_long_2026-01-01_2026-01-31"
+    run_dir.mkdir(parents=True)
+    slightly_future_ts = datetime.now(timezone.utc) + timedelta(seconds=5)
+    summary = {
+        "meta": {"strategy": "momentum_long", "generated_at": slightly_future_ts.isoformat()},
+        "cells": [],
+        "degradation": {},
+        "verdict": {"passes_latency_gate": True, "note": "test fixture"},
+    }
+    (run_dir / "summary.json").write_text(json.dumps(summary), encoding="utf-8")
+
+    cli._check_latency_receipt("momentum_long", results_root=str(tmp_path))
+
+
+@pytest.mark.parametrize("raw_value", ["abc", "0", "-5", ""])
+def test_resolve_max_age_days_env_edge_cases_fall_back_to_default(raw_value, monkeypatch, caplog):
+    """R3 round 2 coverage: `_resolve_latency_receipt_max_age_days` must
+    fall back to the 30-day default (fail-SAFE) for a non-numeric ("abc"),
+    zero ("0"), negative ("-5"), or empty ("") env value -- behavior was
+    already correct, this just adds direct test coverage for it."""
+    cli = _load_module()
+    if raw_value == "":
+        monkeypatch.delenv("LATENCY_RECEIPT_MAX_AGE_DAYS", raising=False)
+        # Empty-string env var: setenv("", ...) would set it to "", which
+        # os.getenv().strip() treats the same as unset (see the "not
+        # raw_age.strip()" branch) -- setenv explicitly to exercise that path.
+        monkeypatch.setenv("LATENCY_RECEIPT_MAX_AGE_DAYS", "")
+    else:
+        monkeypatch.setenv("LATENCY_RECEIPT_MAX_AGE_DAYS", raw_value)
+
+    with caplog.at_level(logging.WARNING):
+        resolved = cli._resolve_latency_receipt_max_age_days(None, logging.getLogger("test"))
+
+    assert resolved == cli._LATENCY_RECEIPT_MAX_AGE_DAYS_DEFAULT == 30.0
+
+
 def test_gate_wired_only_into_paper_lane_not_testnet_or_mainnet(tmp_path, monkeypatch):
     """main() must call _check_latency_receipt only when neither
     --testnet-exec nor --real/--mainnet-exec is set."""

@@ -102,6 +102,34 @@ class LatencyReceiptError(SystemExit):
 
 _LATENCY_RECEIPT_MAX_AGE_DAYS_ENV = "LATENCY_RECEIPT_MAX_AGE_DAYS"
 _LATENCY_RECEIPT_MAX_AGE_DAYS_DEFAULT = 30.0
+# Small tolerance for benign clock skew (e.g. NTP drift between the machine
+# that ran the sweep and this one) before a future-dated receipt timestamp is
+# rejected as invalid. 60s comfortably covers realistic clock skew while
+# still catching anything materially future (a copied/touched file, a
+# deliberately future-dated receipt, or a badly-drifted clock).
+_LATENCY_RECEIPT_FUTURE_SKEW_TOLERANCE_S = 60.0
+
+
+def _parse_receipt_generated_at(raw: object) -> Optional[float]:
+    """Parse `meta["generated_at"]` into an epoch-seconds float.
+
+    Fail-closed: returns `None` for anything that is not a well-formed
+    ISO-8601 string (missing, wrong type, malformed) -- callers must fall
+    back to file mtime in that case. A naive (tz-less) timestamp is assumed
+    UTC, mirroring `execution_gate.py::_parse_ended_at`.
+    """
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    text = raw.strip()
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.timestamp()
 
 
 def _resolve_latency_receipt_max_age_days(
@@ -160,16 +188,31 @@ def _check_latency_receipt(
     could be promoted to paper having never been validated against realistic
     execution latency, or validated so long ago that the finding is stale.
 
-    Receipt-age source (R3 hardening): `summary.json`'s `meta` dict written by
-    `latency_stress_sweep.py` carries NO timestamp field (only
-    strategy/date_from/date_to/latencies/execution_mode/exit_model/cache) --
-    confirmed by reading that script directly. Since there is no
-    artifact-internal timestamp to prefer, this gate falls back to the
-    `summary.json` file's mtime (`os.path.getmtime`) as the receipt's
-    "produced at" timestamp. This is acceptable here (unlike anywhere in the
-    backtest output path) because this is a live-startup gate evaluated once
-    at process start against the wall clock -- it never feeds indicators,
-    signals, or backtest metrics, so it carries no determinism risk.
+    Receipt-age source (R3 hardening, revised): `latency_stress_sweep.py`
+    now stamps `meta.generated_at` (an ISO-8601 UTC timestamp) into every
+    `summary.json` it writes. Preference order for a receipt's "produced at"
+    timestamp:
+      1. `summary["meta"]["generated_at"]`, parsed as an ISO-8601 datetime
+         (assumed UTC if naive) -- an internal, artifact-carried timestamp
+         that is NOT reset by `touch`/`git checkout`/copy the way file mtime
+         is.
+      2. The `summary.json` file's mtime (`os.path.getmtime`), used ONLY as
+         a fallback for OLD receipts written before this field existed, or
+         when `generated_at` is missing/malformed/unparseable.
+    This is acceptable here (unlike anywhere in the backtest output path)
+    because this is a live-startup gate evaluated once at process start
+    against the wall clock -- it never feeds indicators, signals, or
+    backtest metrics, so it carries no determinism risk.
+
+    Fail-closed on future timestamps (R3 round 2): a receipt whose resolved
+    "produced at" timestamp is in the future (beyond a small tolerance for
+    benign clock skew) is treated as EXPIRED/invalid and ignored, exactly
+    like the mainnet-evidence gate
+    (`execution_gate.py::validate_mainnet_evidence`) rejects a future
+    `ended_at`. Without this, a receipt with a future timestamp (clock skew,
+    a copied/touched file, or a deliberately future-dated file) would yield
+    a negative age that always passes the `age_s > max_age_s` freshness
+    check.
 
     Refuses (raises `LatencyReceiptError`, a `SystemExit` subclass) when:
     - the results root directory does not exist,
@@ -248,23 +291,41 @@ def _check_latency_receipt(
             if not (isinstance(verdict, dict) and verdict.get("passes_latency_gate") is True):
                 continue
 
-            # R3: expiry check. No timestamp field exists inside summary.json's
-            # meta (see docstring) -- fall back to file mtime. A receipt whose
+            # R3 (revised): expiry check. Prefer meta.generated_at (an
+            # artifact-internal timestamp -- see docstring); fall back to
+            # file mtime only when generated_at is absent/unparseable (old
+            # receipts written before this field existed). A receipt whose
             # mtime cannot be read (OSError) is treated conservatively as
             # EXPIRED (fail-closed), never accepted.
-            try:
-                mtime = os.path.getmtime(summary_path)
-            except OSError:
+            produced_ts = _parse_receipt_generated_at(meta.get("generated_at"))
+            if produced_ts is None:
+                try:
+                    produced_ts = os.path.getmtime(summary_path)
+                except OSError:
+                    _log.warning(
+                        "Paper-lane latency-receipt gate: could not stat mtime of "
+                        "%s -- treating as EXPIRED (fail-closed).", summary_path,
+                    )
+                    continue
+            age_s = now_ts - produced_ts
+            if age_s < -_LATENCY_RECEIPT_FUTURE_SKEW_TOLERANCE_S:
+                # R3 round 2: a receipt "produced" materially in the future
+                # (clock skew, a copied/touched file, or a deliberately
+                # future-dated file) is never trustworthy -- fail-closed,
+                # same treatment as an expired receipt. Mirrors
+                # execution_gate.py::validate_mainnet_evidence rejecting a
+                # future ended_at.
                 _log.warning(
-                    "Paper-lane latency-receipt gate: could not stat mtime of "
-                    "%s -- treating as EXPIRED (fail-closed).", summary_path,
+                    "Paper-lane latency-receipt gate: %s is a PASSING receipt but "
+                    "its timestamp is in the FUTURE (age=%.1fs, tolerance=%.0fs) "
+                    "-- treating as invalid (fail-closed), ignoring.",
+                    summary_path, age_s, _LATENCY_RECEIPT_FUTURE_SKEW_TOLERANCE_S,
                 )
                 continue
-            age_s = now_ts - mtime
             if age_s > max_age_s:
                 _log.warning(
                     "Paper-lane latency-receipt gate: %s is a PASSING receipt but "
-                    "EXPIRED (age=%.1fd > max_age=%.1fd) -- ignoring.",
+                    "EXPIRED (age=%.2fd > max_age=%.2fd) -- ignoring.",
                     summary_path, age_s / 86400.0, resolved_max_age_days,
                 )
                 continue
