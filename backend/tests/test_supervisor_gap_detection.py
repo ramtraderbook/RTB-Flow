@@ -9,6 +9,7 @@ un salto sospechoso — sin hacer I/O ni loggear (eso lo hace el caller).
 from __future__ import annotations
 
 import json
+import os
 from datetime import datetime, timedelta, timezone
 
 import scripts.supervisor as sup
@@ -129,12 +130,13 @@ class TestLastDetectedGapPersistence:
         assert state["last_detected_gap"] == gap_record
 
 
-class TestIntegrationOrdering:
-    def test_gap_is_computed_from_old_beat_before_stamp_overwrites_it(self, monkeypatch, tmp_path):
-        """Reproduce el orden EXACTO de `_run_supervisor_loop`: state = _load_state()
-        → _detect_heartbeat_gap(state, now) ANTES de _stamp_session_boot(state).
-        Si el orden se invirtiera, el gap se calcularía contra el heartbeat
-        recién sellado (age ~0) y jamás se detectaría nada."""
+class TestBootDetectAndStampHelper:
+    """W7 — el orden detect→stamp→report vive en el helper REAL
+    `_boot_detect_and_stamp` (el mismo que llama `_run_supervisor_loop`), no en
+    una re-implementación inline del test. Un reorder dentro del helper que
+    matara la detección se caza acá."""
+
+    def test_helper_detects_gap_from_old_beat_and_stamps_new(self, monkeypatch, tmp_path):
         p = tmp_path / "state.json"
         old_beat = datetime.now(timezone.utc) - timedelta(minutes=25)
         p.write_text(
@@ -144,13 +146,202 @@ class TestIntegrationOrdering:
 
         state = sup._load_state()
         now = datetime.now(timezone.utc)
-        gap_info = sup._detect_heartbeat_gap(state, now)
-        sup._stamp_session_boot(state)
+        gap_info = sup._boot_detect_and_stamp(state, now)
 
         assert gap_info is not None
         gap_last_beat, _, gap_s = gap_info
         assert abs((gap_last_beat - old_beat).total_seconds()) < 1
         assert gap_s > sup.GAP_DETECT_THRESHOLD_S
-        # Tras el stamp, el heartbeat de state SÍ cambió (confirma que el orden
-        # importaba: si hubiéramos detectado DESPUÉS del stamp, gap_info sería None).
+        # El stamp ocurrió (heartbeat nuevo) y el gap quedó persistido/reportado.
         assert state["supervisor_heartbeat_at"] != _iso(old_beat)
+        assert state["last_detected_gap"] is not None
+        assert abs(state["last_detected_gap"]["gap_s"] - gap_s) < 1
+
+    def test_helper_without_prior_beat_stamps_and_returns_none(self, monkeypatch, tmp_path):
+        monkeypatch.setattr(sup, "STATE_PATH", tmp_path / "state.json")
+        state = sup._load_state()
+        gap_info = sup._boot_detect_and_stamp(state, datetime.now(timezone.utc))
+        assert gap_info is None
+        assert state["supervisor_heartbeat_at"] is not None
+        assert state["last_detected_gap"] is None
+
+
+class TestRunningLoopGapDetection:
+    """C4 — el caso común de suspensión NO mata al supervisor: Windows lo
+    SUSPENDE y lo resume. El boot-check jamás corre (no hubo boot) — el gap
+    debe detectarse en el propio loop al despertar, comparando contra el
+    heartbeat PREVIO antes de re-sellarlo."""
+
+    def test_frozen_loop_fires_gap_once_and_restamps(self, monkeypatch, tmp_path, caplog):
+        import logging
+
+        monkeypatch.setattr(sup, "STATE_PATH", tmp_path / "state.json")
+        now = datetime.now(timezone.utc)
+        frozen_beat = now - timedelta(minutes=20)
+        state = sup._load_state()
+        state["supervisor_heartbeat_pid"] = 4242
+        state["supervisor_heartbeat_at"] = _iso(frozen_beat)
+
+        with caplog.at_level(logging.WARNING, logger="rtb-supervisor"):
+            gap_info = sup._beat_and_detect_loop_gap(state, now)
+
+        assert gap_info is not None
+        _, _, gap_s = gap_info
+        assert abs(gap_s - 1200) < 1
+        assert any("POSIBLE SUSPENSIÓN" in r.message for r in caplog.records)
+        assert state["last_detected_gap"] is not None
+        # El beat quedó re-sellado → la MISMA congelación no se reporta dos veces.
+        second = sup._beat_and_detect_loop_gap(state, datetime.now(timezone.utc))
+        assert second is None
+
+    def test_normal_30s_iteration_does_not_fire(self, monkeypatch, tmp_path, caplog):
+        import logging
+
+        monkeypatch.setattr(sup, "STATE_PATH", tmp_path / "state.json")
+        now = datetime.now(timezone.utc)
+        state = sup._load_state()
+        state["supervisor_heartbeat_pid"] = 4242
+        state["supervisor_heartbeat_at"] = _iso(now - timedelta(seconds=30))
+
+        with caplog.at_level(logging.WARNING, logger="rtb-supervisor"):
+            gap_info = sup._beat_and_detect_loop_gap(state, now)
+
+        assert gap_info is None
+        assert not any("POSIBLE SUSPENSIÓN" in r.message for r in caplog.records)
+        # El beat igual se refresca en cada iteración normal (age ~0 tras el sello).
+        assert state["supervisor_heartbeat_at"] != _iso(now - timedelta(seconds=30))
+        age = sup._supervisor_heartbeat_age_s(state, os.getpid())
+        assert age is not None and age < 5
+
+
+class TestIntentionalStopMarker:
+    """C1 — marker de clean-shutdown: un `stop` deliberado del operador queda
+    persistido para que el watchdog NO resucite el stack a los 3 minutos."""
+
+    def test_load_state_defaults_marker_false(self, monkeypatch, tmp_path):
+        p = tmp_path / "state.json"
+        p.write_text(json.dumps({"restart_count": 0}), encoding="utf-8")
+        monkeypatch.setattr(sup, "STATE_PATH", p)
+        state = sup._load_state()
+        assert state["supervisor_intentionally_stopped"] is False
+        assert state["stopped_at"] is None
+
+    def test_fresh_state_defaults_marker_false(self, monkeypatch, tmp_path):
+        monkeypatch.setattr(sup, "STATE_PATH", tmp_path / "state.json")
+        state = sup._load_state()
+        assert state["supervisor_intentionally_stopped"] is False
+        assert state["stopped_at"] is None
+
+    def test_stamp_session_boot_clears_marker(self, monkeypatch, tmp_path):
+        # Un start real significa que el operador lo quiere corriendo:
+        # el boot SIEMPRE limpia el marker.
+        monkeypatch.setattr(sup, "STATE_PATH", tmp_path / "state.json")
+        state = {
+            "supervisor_intentionally_stopped": True,
+            "stopped_at": "2026-07-12T10:00:00+00:00",
+        }
+        sup._stamp_session_boot(state)
+        assert state["supervisor_intentionally_stopped"] is False
+        assert state["stopped_at"] is None
+
+    def test_cmd_stop_sets_marker_on_clean_stop(self, monkeypatch, tmp_path):
+        p = tmp_path / "state.json"
+        p.write_text(json.dumps({"supervisor_pid": None}), encoding="utf-8")
+        monkeypatch.setattr(sup, "STATE_PATH", p)
+        monkeypatch.setattr(sup, "_is_port_8000_trusted", lambda: (True, None))
+        monkeypatch.setattr(sup, "_pid_alive", lambda pid: False)
+        monkeypatch.setattr(sup, "_get_pid_from_port", lambda port: None)
+        monkeypatch.setattr(sup, "_safe_kill_port_8000", lambda state: None)
+        monkeypatch.setattr(sup, "_kill_all_rtb_backends", lambda exclude_pid=None: 0)
+        monkeypatch.setattr(sup, "_find_rtb_backend_pids", lambda exclude_pid=None: [])
+
+        sup.cmd_stop(force=False)
+
+        saved = json.loads(p.read_text(encoding="utf-8"))
+        assert saved["supervisor_intentionally_stopped"] is True
+        assert saved["stopped_at"] is not None
+        assert saved["supervisor_pid"] is None
+
+
+class TestGracefulShutdownBookkeeping:
+    """C5 — Ctrl+C / SIGTERM deben hacer el MISMO bookkeeping de clean-shutdown
+    que `cmd_stop`: marker + limpiar supervisor_pid/heartbeat. Un crash que NO
+    corre `_graceful_shutdown` deja el estado sucio a propósito (eso SÍ es un
+    gap real y el watchdog SÍ debe relanzar)."""
+
+    def test_graceful_shutdown_sets_marker_and_clears_beat(self, monkeypatch, tmp_path):
+        p = tmp_path / "state.json"
+        monkeypatch.setattr(sup, "STATE_PATH", p)
+        monkeypatch.setattr(sup, "confirm_stop", lambda state, max_wait_s=30.0: True)
+        monkeypatch.setattr(sup, "_pid_alive", lambda pid: False)
+        monkeypatch.setattr(sup, "_get_pid_from_port", lambda port: None)
+        monkeypatch.setattr(sup, "_safe_kill_port_8000", lambda state: None)
+
+        state = {
+            "backend_pid": None,
+            "frontend_pid": None,
+            "supervisor_pid": 4242,
+            "supervisor_heartbeat_pid": 4242,
+            "supervisor_heartbeat_at": _iso(datetime.now(timezone.utc)),
+            "in_cooldown": False,
+            "cooldown_until": None,
+        }
+        sup._graceful_shutdown(state)
+
+        assert state["supervisor_intentionally_stopped"] is True
+        assert state["stopped_at"] is not None
+        assert state["supervisor_pid"] is None
+        assert state["supervisor_heartbeat_at"] is None
+        assert state["supervisor_heartbeat_pid"] is None
+
+    def test_aborted_teardown_does_not_set_marker(self, monkeypatch, tmp_path, caplog):
+        # confirm_stop no confirma → teardown abortado, el stack sigue arriba:
+        # NO es un clean shutdown, el watchdog SÍ debe poder relanzar/supervisar.
+        import logging
+
+        monkeypatch.setattr(sup, "STATE_PATH", tmp_path / "state.json")
+        monkeypatch.setattr(sup, "confirm_stop", lambda state, max_wait_s=30.0: False)
+
+        state = {"supervisor_pid": 4242, "supervisor_heartbeat_pid": 4242}
+        with caplog.at_level(logging.ERROR, logger="rtb-supervisor"):
+            sup._graceful_shutdown(state)
+
+        assert state.get("supervisor_intentionally_stopped") is not True
+        assert state["supervisor_pid"] == 4242
+
+
+class TestCmdStatusMalformedGap:
+    """W3 — `cmd_status` no debe crashear con un `last_detected_gap` malformado:
+    la convención del proyecto es tratar lo malformado como ausente."""
+
+    def _run_status(self, monkeypatch, tmp_path, last_gap):
+        p = tmp_path / "state.json"
+        p.write_text(json.dumps({"last_detected_gap": last_gap}), encoding="utf-8")
+        monkeypatch.setattr(sup, "STATE_PATH", p)
+        monkeypatch.setattr(sup, "_is_port_8000_trusted", lambda: (True, None))
+        monkeypatch.setattr(sup, "_pid_alive", lambda pid: False)
+        monkeypatch.setattr(sup, "_get_pid_from_port", lambda port: None)
+        monkeypatch.setattr(sup, "_trusted_get", lambda path, timeout=5: None)
+        sup.cmd_status()  # no debe lanzar
+
+    def test_string_gap_does_not_crash(self, monkeypatch, tmp_path, capsys):
+        self._run_status(monkeypatch, tmp_path, "garbage")
+        out = capsys.readouterr().out
+        assert "Última interrupción detectada" not in out
+
+    def test_list_gap_does_not_crash(self, monkeypatch, tmp_path):
+        self._run_status(monkeypatch, tmp_path, [1, 2, 3])
+
+    def test_non_numeric_gap_s_does_not_crash(self, monkeypatch, tmp_path, capsys):
+        self._run_status(monkeypatch, tmp_path, {"gap_s": "abc", "from": "x", "to": "y"})
+        out = capsys.readouterr().out
+        assert "Última interrupción detectada" not in out
+
+    def test_wellformed_gap_still_prints(self, monkeypatch, tmp_path, capsys):
+        self._run_status(monkeypatch, tmp_path, {
+            "gap_s": 1200.0,
+            "from": "2026-07-01T10:00:00+00:00",
+            "to": "2026-07-01T10:20:00+00:00",
+        })
+        out = capsys.readouterr().out
+        assert "Última interrupción detectada: 20 min" in out

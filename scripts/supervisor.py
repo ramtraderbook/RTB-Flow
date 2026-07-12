@@ -359,6 +359,12 @@ def _load_state() -> dict:
             # se resetea en _stamp_session_boot, solo lo escribe
             # _report_detected_gap cuando encuentra un gap real.
             state.setdefault("last_detected_gap", None)
+            # C1: marker de clean-shutdown. True = el operador detuvo el stack
+            # a propósito (cmd_stop confirmado o Ctrl+C/SIGTERM vía
+            # _graceful_shutdown) → el watchdog externo NO debe relanzar.
+            # Lo limpia SOLO un boot real (_stamp_session_boot).
+            state.setdefault("supervisor_intentionally_stopped", False)
+            state.setdefault("stopped_at", None)
             return state
         except Exception:
             pass
@@ -391,6 +397,8 @@ def _load_state() -> dict:
         "supervisor_heartbeat_at": None,
         "supervisor_heartbeat_pid": None,
         "last_detected_gap": None,
+        "supervisor_intentionally_stopped": False,
+        "stopped_at": None,
     }
 
 
@@ -1027,6 +1035,52 @@ def _report_detected_gap(state: dict, gap_info: tuple[datetime, datetime, float]
         "detected_at": _now_iso(),
     }
     _save_state(state)
+
+
+def _boot_detect_and_stamp(
+    state: dict, now: datetime,
+) -> tuple[datetime, datetime, float] | None:
+    """Secuencia canónica de boot (H1/W7): detectar el gap contra el heartbeat
+    PREVIO persistido → sellar la sesión nueva (``_stamp_session_boot`` pisa el
+    heartbeat) → reportar/persistir el gap si lo hubo.
+
+    El ORDEN es el invariante: si se sellara antes de detectar, el gap se
+    calcularía contra el latido recién escrito (age ~0) y jamás se detectaría
+    nada. Vive en un helper para que ``_run_supervisor_loop`` y los tests
+    ejecuten EXACTAMENTE la misma secuencia (un reorder acá se caza en
+    ``test_supervisor_gap_detection.py``)."""
+    gap_info = _detect_heartbeat_gap(state, now)
+    _stamp_session_boot(state)  # sella session-scoped fields + banner de boot
+    if gap_info:
+        _report_detected_gap(state, gap_info)  # WARNING + persiste last_detected_gap
+    return gap_info
+
+
+def _beat_and_detect_loop_gap(
+    state: dict, now: datetime,
+) -> tuple[datetime, datetime, float] | None:
+    """Latido del loop EN CALIENTE + detección de congelamiento (C4).
+
+    El boot-check de ``_boot_detect_and_stamp`` solo cubre el caso en que el
+    supervisor MURIÓ y volvió a arrancar. Pero la suspensión normal de Windows
+    SUSPENDE los procesos sin matarlos: el loop sobrevive al resume, el
+    watchdog lo ve HEALTHY, y sin este chequeo la ventana entera sin grabar
+    quedaba invisible (sin warning, sin ``last_detected_gap``).
+
+    En cada iteración: compara ``now`` contra el heartbeat PREVIO — si el
+    delta supera ``GAP_DETECT_THRESHOLD_S`` (190s por defecto; una iteración
+    normal es ~30s, así que el churn jamás dispara), el loop estuvo congelado
+    → mismo warning ``POSIBLE SUSPENSIÓN`` + persistencia que el boot-check.
+    Después re-sella el heartbeat, así el MISMO congelamiento no se reporta
+    dos veces (ni tampoco choca con el boot-check: el boot acaba de sellar un
+    latido fresco, la primera iteración ve age ~30s)."""
+    gap_info = _detect_heartbeat_gap(state, now)
+    state["supervisor_heartbeat_pid"] = os.getpid()
+    state["supervisor_heartbeat_at"] = _now_iso()
+    _save_state(state)
+    if gap_info:
+        _report_detected_gap(state, gap_info)
+    return gap_info
 
 
 def _find_rtb_backend_pids(exclude_pid: int | None = None) -> list[int]:
@@ -2905,6 +2959,20 @@ def _graceful_shutdown(state: dict) -> None:
     state["frontend_pid"] = None
     state["in_cooldown"] = False
     state["cooldown_until"] = None
+    # C5: mismo bookkeeping de clean-shutdown que cmd_stop — un Ctrl+C/SIGTERM
+    # deliberado NO debe dejar supervisor_pid/heartbeat vivos en el estado
+    # (el watchdog lo relanzaría a los ≤3 min y el próximo boot manual
+    # dispararía un falso "POSIBLE SUSPENSIÓN"). El marker C1 mantiene el
+    # stack abajo hasta un start real. Nota: un crash/kill que NO corre este
+    # teardown deja el estado sucio A PROPÓSITO — eso SÍ es un gap real y el
+    # watchdog SÍ debe relanzar. (El early-return de confirm_stop de arriba
+    # tampoco llega acá: teardown abortado = stack aún arriba = el watchdog
+    # debe poder seguir supervisando.)
+    state["supervisor_pid"] = None
+    state["supervisor_heartbeat_at"] = None
+    state["supervisor_heartbeat_pid"] = None
+    state["supervisor_intentionally_stopped"] = True
+    state["stopped_at"] = _now_iso()
     _save_state(state)
 
     # Cerrar file handles de logs de procesos hijos
@@ -3014,6 +3082,11 @@ def _stamp_session_boot(state: dict) -> None:
     # unavailable. Refreshed once per iteration of the loop.
     state["supervisor_heartbeat_pid"] = os.getpid()
     state["supervisor_heartbeat_at"] = _now_iso()
+    # C1: un start REAL significa que el operador lo quiere corriendo — el
+    # boot SIEMPRE limpia el marker de stop intencional (si no, el watchdog
+    # nunca volvería a supervisar tras un stop+start manual).
+    state["supervisor_intentionally_stopped"] = False
+    state["stopped_at"] = None
     # Session-scoped: never carry a confirm_stop abort streak across supervisor
     # boots (else one transient abort post-boot could jump straight to a forced
     # recycle without 3 real consecutive aborts of the CURRENT backend).
@@ -3061,14 +3134,10 @@ def _run_supervisor_loop() -> None:
         signal.signal(signal.SIGBREAK, _on_stop_signal)
 
     state = _load_state()
-    # H1: detectar el gap ANTES de sellar un heartbeat nuevo — _stamp_session_boot
-    # pisa supervisor_heartbeat_at/_pid, así que este es el único momento en que
-    # el heartbeat PREVIO (potencialmente de antes de una suspensión del host)
-    # sigue siendo legible.
-    gap_info = _detect_heartbeat_gap(state, datetime.now(timezone.utc))
-    _stamp_session_boot(state)  # sella session-scoped fields + banner de boot
-    if gap_info:
-        _report_detected_gap(state, gap_info)  # WARNING + persiste last_detected_gap
+    # H1/W7: detectar el gap ANTES de sellar un heartbeat nuevo — la secuencia
+    # detect→stamp→report vive en _boot_detect_and_stamp (helper testeado; el
+    # orden es el invariante crítico: sellar primero mataría la detección).
+    _boot_detect_and_stamp(state, datetime.now(timezone.utc))
 
     last_status_log_ts = time.time()
 
@@ -3198,9 +3267,10 @@ def _run_supervisor_loop() -> None:
         # (fixes E). The cooldown branch below `continue`s early — the heartbeat
         # must still be written on those cycles, otherwise a supervisor in
         # cooldown looks dead and `stop` could not prove ownership of it.
-        state["supervisor_heartbeat_pid"] = os.getpid()
-        state["supervisor_heartbeat_at"] = _now_iso()
-        _save_state(state)
+        # C4: el mismo helper detecta ANTES de re-sellar si el loop estuvo
+        # CONGELADO (suspensión de Windows sin kill — el boot-check jamás
+        # correría porque no hubo boot) y dispara el warning POSIBLE SUSPENSIÓN.
+        _beat_and_detect_loop_gap(state, datetime.now(timezone.utc))
 
         # Verificar / activar cooldown
         in_cooldown, remaining = _check_and_update_cooldown(state)
@@ -3532,6 +3602,11 @@ def cmd_start(daemon: bool) -> None:
         # H2 — guard del race F6: si este snapshot stale del padre pisa el
         # init del hijo, que al menos NO resucite el contador de sesión viejo.
         state["session_restart_count"] = 0
+        # C1 — mismo guard F6 para el marker: un start deliberado JAMÁS debe
+        # dejar vivo el marker de stop intencional (si este snapshot stale
+        # pisara el clear del hijo, el watchdog dejaría de supervisar).
+        state["supervisor_intentionally_stopped"] = False
+        state["stopped_at"] = None
         _save_state(state)
         print(f"Supervisor iniciado en background (PID {proc.pid})")
         print(f"Log:    {LOG_PATH}")
@@ -3599,9 +3674,16 @@ def cmd_status() -> None:
         print(" Supervisor:  ⚫ No iniciado")
 
     # H1: última suspensión/caída del host detectada por _detect_heartbeat_gap.
+    # W3: guard defensivo — un last_detected_gap malformado (no-dict, gap_s
+    # no numérico) se trata como AUSENTE, igual que el resto de los lectores
+    # del state file. `status` es EL comando que corre el operador cuando algo
+    # ya anda mal: jamás debe crashear por un campo corrupto.
     last_gap = state.get("last_detected_gap")
+    gap_s_raw = last_gap.get("gap_s") if isinstance(last_gap, dict) else None
+    if isinstance(gap_s_raw, bool) or not isinstance(gap_s_raw, (int, float)):
+        last_gap = None
     if last_gap:
-        gap_min = int(last_gap.get("gap_s", 0) / 60)
+        gap_min = int(gap_s_raw / 60)
         gap_from = (last_gap.get("from") or "—")
         gap_to = (last_gap.get("to") or "—")
         try:
@@ -4034,6 +4116,11 @@ def cmd_stop(force: bool = False) -> None:
         state["supervisor_pid"] = None
         state["supervisor_heartbeat_at"] = None
         state["supervisor_heartbeat_pid"] = None
+        # C1: stop deliberado y confirmado → marker de clean-shutdown. El
+        # watchdog externo lo lee como "el operador lo quiere ABAJO" y no
+        # relanza. Lo limpia el próximo start real (_stamp_session_boot).
+        state["supervisor_intentionally_stopped"] = True
+        state["stopped_at"] = _now_iso()
     _save_state(state)
 
     if supervisor_disowned:
