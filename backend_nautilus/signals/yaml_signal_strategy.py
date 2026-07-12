@@ -121,9 +121,10 @@ _REENTRY_DIAG_BAR_MS = _BAR_PERIOD_MS
 _DEFAULT_TAKER_FEE_RATE = 0.00055
 
 # Funding-settlement 8h UTC grid, in milliseconds (00:00/08:00/16:00 UTC).
-# Single source of truth for the accrual seam's boundary arithmetic (see
-# openspec/changes/2026-07-12-nautilus-funding-settlement/design.md).
-_FUNDING_GRID_MS = 28_800_000
+# Single source of truth is `funding_rates.FUNDING_GRID_MS` (R2-002) — imported
+# under this local alias so the accrual seam's boundary arithmetic below reads
+# unchanged (see openspec/changes/2026-07-12-nautilus-funding-settlement/design.md).
+_FUNDING_GRID_MS = funding_rates.FUNDING_GRID_MS
 
 # Número máximo de re-intentos de cierre tras rechazo/denegación de orden de salida.
 # Tras agotar este límite se emite CRITICAL y el flag se mantiene activo (la posición
@@ -1138,7 +1139,7 @@ class YAMLSignalStrategy(Strategy):
             _bt_cfg = getattr(self._config, "backtest_config", None)
             _halt_enabled = _bt_cfg is None or getattr(_bt_cfg, "liquidation_halt_enabled", True)
             self._liq_snapshot_bar_start = (
-                self._compute_liq_snapshot()
+                self._compute_liq_snapshot(count_funding_depleted=False)
                 if (self._pos_open_at_bar_start and _halt_enabled)
                 else None
             )
@@ -4385,7 +4386,20 @@ class YAMLSignalStrategy(Strategy):
             and not self._config.live_mode
         )
         table_ok = getattr(self, "_funding_table_error", None) is None
-        if not (funding_enabled and lane_ok and table_ok):
+        # JA-C-002/R1-002: a genuinely ABSENT table (fresh clone, owner never
+        # ran the downloader) must short-circuit here — NOT fall through and
+        # accumulate `funding_windows_missing` per crossed boundary as if this
+        # were a run with a real-but-gappy table. Without this, the runner
+        # correctly reports `funding_modeled=False` while the strategy-level
+        # counters simultaneously ship a large spurious "missing windows"
+        # count and log "funding_modeled stays True" — contradictory
+        # disclosure. Presence (not error) is table_meta() is not None.
+        table_present = funding_rates.table_meta() is not None
+        if not (funding_enabled and lane_ok and table_ok and table_present):
+            # JA-C-006: clear the intrabar-fill stamp here too — it is
+            # per-bar scoped (R2-004) and must never leak stale across a
+            # gate-fail return into a later bar's accrual call.
+            self._funding_intrabar_fill_entry_time_ns = None
             return
 
         # Integer 8h-grid boundaries strictly in (prev, close_ms] — no float
@@ -4464,8 +4478,15 @@ class YAMLSignalStrategy(Strategy):
             # window, a systematic overcharge).
             qty: Optional[float] = None
             remaining_qty = holder.get("remaining_quantity")
-            if remaining_qty is not None and self._native_float(remaining_qty) > 0.0:
-                qty = self._native_float(remaining_qty)
+            if remaining_qty is not None:
+                _remaining_qty_f = self._native_float(remaining_qty)
+                if _remaining_qty_f > 0.0:
+                    qty = _remaining_qty_f
+                # else (JA-C-007): remaining_quantity is explicitly <= 0 —
+                # the tracked position is (maybe) flat. Do NOT fall through
+                # to entry_quantity here: that would charge the FULL original
+                # size on a position that may hold nothing anymore.
+                # Defensive-only (skip below), never fabricate a charge.
             else:
                 entry_qty = holder.get("entry_quantity")
                 if entry_qty is not None and self._native_float(entry_qty) > 0.0:
@@ -4491,6 +4512,10 @@ class YAMLSignalStrategy(Strategy):
             if side not in ("LONG", "SHORT"):
                 continue
             side_sign = 1.0 if side == "LONG" else -1.0
+            # Binance sign convention (R2-001): rate > 0 => longs PAY funding,
+            # shorts RECEIVE it. LONG has side_sign=+1, so `cf` comes out
+            # negative (a debit) when rate > 0; SHORT (side_sign=-1) flips it
+            # to a credit. A negative rate reverses both directions.
             cf = -side_sign * qty * float(bar.close) * rate
             holder["accrued_funding"] = self._native_float(holder.get("accrued_funding")) + cf
             self.funding_windows_charged += 1
@@ -4525,13 +4550,21 @@ class YAMLSignalStrategy(Strategy):
                 reason,
             )
 
-    def _compute_liq_snapshot(self) -> Optional[dict]:
+    def _compute_liq_snapshot(self, *, count_funding_depleted: bool = True) -> Optional[dict]:
         """Compute the current cross-margin liquidation price for the open
         native position, or None if the gate/inputs are not eligible.
 
         Pure read — never mutates the ledger/equity. Used both by the
         bar-start snapshot (breach_but_escaped disclosure, R3-001) and by
         `_check_liquidation`'s post-exit-loop breach test.
+
+        ``count_funding_depleted`` (JA-C-001): the two call sites above run on
+        the SAME bar with the position typically still open in both, so
+        counting ``liq_guard_skips_funding_depleted`` unconditionally in this
+        method would double-increment it once per call. Only the
+        post-exit-loop `_check_liquidation` call (the one that actually
+        drives the breach/fire decision) counts the metric; the bar-start
+        snapshot call passes ``False``.
 
         Mirrors the EOD synthetic-close 5-condition gate (`_sim is None`,
         `execution_mode == "nautilus_trade_fill"`, `not live_mode`, open trade
@@ -4602,7 +4635,7 @@ class YAMLSignalStrategy(Strategy):
             # blind spot that must not be silent. Rate-limited WARNING (once
             # per run), surfaced beside `breach_but_escaped`. A funding
             # CREDIT can only raise WB, never trip this guard spuriously.
-            if _accrued_funding != 0.0:
+            if _accrued_funding != 0.0 and count_funding_depleted:
                 self.liq_guard_skips_funding_depleted = (
                     getattr(self, "liq_guard_skips_funding_depleted", 0) + 1
                 )

@@ -33,9 +33,16 @@ from typing import List, Optional, Tuple
 
 import httpx
 
+_SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+_PROJECT_ROOT = os.path.dirname(_SCRIPT_DIR)
+if _PROJECT_ROOT not in sys.path:
+    sys.path.insert(0, _PROJECT_ROOT)
+
+from backend_nautilus.backtest.funding_rates import FUNDING_GRID_MS  # noqa: E402
+
 logger = logging.getLogger("download_funding_history")
 
-_GRID_MS = 28_800_000  # 8h in milliseconds
+_GRID_MS = FUNDING_GRID_MS  # R2-002: single source of truth
 _SNAP_TOLERANCE_MS = 5_000  # reject any row whose snap distance exceeds this
 _SYMBOL = "BTCUSDT"
 _ENDPOINT = "https://fapi.binance.com/fapi/v1/fundingRate"
@@ -102,11 +109,27 @@ def snap_and_validate(raw_rows: List[dict]) -> Tuple[List[Tuple[int, float]], Li
     an error (raised), not silently deduped.
     """
     seen_raw: dict[Tuple[int, str], float] = {}
+    raw_rates_by_ms: dict[int, set] = {}
     for row in raw_rows:
         raw_ms = int(row["fundingTime"])
         rate = float(row["fundingRate"])
         # Idempotent merge: identical raw (time, rate) pairs collapse.
         seen_raw[(raw_ms, f"{rate:.10f}")] = rate
+        raw_rates_by_ms.setdefault(raw_ms, set()).add(f"{rate:.10f}")
+
+    # R4-004/JA-C-003: two raw rows with the IDENTICAL fundingTime but
+    # DIFFERENT fundingRate must be rejected loudly, not silently
+    # last-write-wins once they snap to the same grid point. Detected here
+    # (same raw_ms, not just same grid_ms) BEFORE the snap loop below —
+    # consistent with the cross-timestamp collision rejection further down.
+    for raw_ms, rates in raw_rates_by_ms.items():
+        if len(rates) > 1:
+            raise ValueError(
+                f"raw fundingTime={raw_ms} has {len(rates)} DIFFERENT "
+                f"fundingRate values in the fetched data: {sorted(rates)}. "
+                f"This indicates a corrupt/inconsistent Binance response — "
+                f"investigate before re-running."
+            )
 
     snapped: dict[int, Tuple[float, int]] = {}  # grid_ms -> (rate, raw_ms)
     rejected: List[dict] = []
@@ -202,8 +225,14 @@ def main() -> int:
         "retrieved_at_utc": datetime.now(timezone.utc).isoformat(),
         "rows": merged_rows,
     }
-    with open(args.out, "w", encoding="utf-8") as f:
+    # R4-003: write atomically (temp file + os.replace) so an interrupt
+    # (Ctrl-C, crash, power loss) mid-write never leaves a truncated/corrupt
+    # JSON on disk — a partial write would then fail-soft to "table absent"
+    # or raise FundingTableError with a confusing signal on the next run.
+    tmp_out = f"{args.out}.tmp-{os.getpid()}"
+    with open(tmp_out, "w", encoding="utf-8") as f:
         json.dump(table, f, indent=2)
+    os.replace(tmp_out, args.out)
 
     logger.info(
         "Wrote %d total rows (%d new, %d rejected) to %s. Coverage: %s .. %s",

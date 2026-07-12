@@ -37,7 +37,10 @@ from typing import Dict, List, Optional
 
 logger = logging.getLogger(__name__)
 
-_GRID_MS = 28_800_000  # 8h in milliseconds
+FUNDING_GRID_MS = 28_800_000  # 8h in milliseconds — single source of truth
+# (R2-002): imported by yaml_signal_strategy.py, download_funding_history.py,
+# and the funding test modules instead of each redeclaring the literal.
+_GRID_MS = FUNDING_GRID_MS  # module-local alias, kept for internal brevity
 _RATE_ABS_CAP = 0.0075  # Binance BTCUSDT-published funding-rate sanity cap
 
 _DATA_PATH = os.path.join(
@@ -80,6 +83,12 @@ class _FundingTable:
 
 _TABLE: Optional[_FundingTable] = None
 _TABLE_LOADED: bool = False  # distinguishes "never tried" from "tried, None"
+# JD-B-002: cached validation-FAILURE outcome. Previously only the "absent"
+# outcome was cached (`_TABLE_LOADED=True, _TABLE=None`) — a broken/corrupt
+# file re-raised `FundingTableError` on EVERY call, re-opening and
+# re-validating the file from scratch each time. Caching the error message
+# lets repeated calls short-circuit without touching disk again.
+_TABLE_ERROR: Optional[str] = None
 
 
 def _validate_rows(rows: List[list], path: str) -> Dict[int, float]:
@@ -138,9 +147,13 @@ def load_table(path: Optional[str] = None) -> Optional[_FundingTable]:
     without polluting the singleton — tests should reset the module-level
     cache via ``_reset_cache_for_tests`` when exercising multiple tables.
     """
-    global _TABLE, _TABLE_LOADED
+    global _TABLE, _TABLE_LOADED, _TABLE_ERROR
     resolved_path = path or _DATA_PATH
     if path is None and _TABLE_LOADED:
+        if _TABLE_ERROR is not None:
+            # JD-B-002: replay the cached failure instead of re-reading and
+            # re-validating a table already known to be broken.
+            raise FundingTableError(_TABLE_ERROR)
         return _TABLE
 
     if not os.path.exists(resolved_path):
@@ -166,17 +179,27 @@ def load_table(path: Optional[str] = None) -> Optional[_FundingTable]:
             source_url=str(raw.get("source_url", "")),
             retrieved_at_utc=str(raw.get("retrieved_at_utc", "")),
         )
-    except FundingTableError:
+    except FundingTableError as exc:
+        if path is None:
+            _TABLE = None
+            _TABLE_LOADED = True
+            _TABLE_ERROR = str(exc)
         raise
     except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
-        raise FundingTableError(
+        wrapped = FundingTableError(
             f"failed to load/parse funding table at {resolved_path!r}: "
             f"{type(exc).__name__}: {exc}"
-        ) from exc
+        )
+        if path is None:
+            _TABLE = None
+            _TABLE_LOADED = True
+            _TABLE_ERROR = str(wrapped)
+        raise wrapped from exc
 
     if path is None:
         _TABLE = table
         _TABLE_LOADED = True
+        _TABLE_ERROR = None
     return table
 
 
@@ -214,6 +237,7 @@ def table_meta() -> Optional[dict]:
 def _reset_cache_for_tests() -> None:
     """Test-only: clear the module-level singleton so a test can load a
     different synthetic table without cross-test pollution."""
-    global _TABLE, _TABLE_LOADED
+    global _TABLE, _TABLE_LOADED, _TABLE_ERROR
     _TABLE = None
     _TABLE_LOADED = False
+    _TABLE_ERROR = None

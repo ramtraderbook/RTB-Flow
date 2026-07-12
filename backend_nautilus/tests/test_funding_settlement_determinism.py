@@ -61,7 +61,7 @@ def test_funding_settlement_enabled_is_in_execution_only_blacklist():
 # ── Byte-identical-by-construction gates ─────────────────────────────────
 
 
-_GRID_MS = 28_800_000
+_GRID_MS = funding_rates.FUNDING_GRID_MS  # R2-002: single source of truth
 _NS_PER_MS = 1_000_000
 
 
@@ -131,6 +131,7 @@ def test_no_crossing_run_leaves_state_untouched(monkeypatch):
 
 def test_funding_active_run_deterministic_across_two_executions(monkeypatch):
     monkeypatch.setattr(funding_rates, "get_rate", lambda b: 0.0001)
+    monkeypatch.setattr(funding_rates, "table_meta", lambda: {"rows": 1})
 
     def _run():
         strat = _bare_strategy()
@@ -149,10 +150,18 @@ def test_funding_active_run_deterministic_across_two_executions(monkeypatch):
     r1 = _run()
     r2 = _run()
     assert r1 == r2
+    # Sanity (JA-C-002/R1-002 regression): must not be vacuously equal
+    # because the table-presence gate silently short-circuited all charging.
+    assert r1[0] > 0  # funding_windows_charged
 
 
 def test_missing_window_policy_skip_and_modeled_stays_true(monkeypatch):
     monkeypatch.setattr(funding_rates, "get_rate", lambda b: None)
+    # JA-C-002/R1-002: this test exercises a PRESENT-but-gappy table (a real
+    # boundary genuinely missing a rate), not the absent-table case — fake
+    # table_meta() as present so `_accrue_funding`'s table-presence gate
+    # doesn't short-circuit before reaching the per-window missing-rate path.
+    monkeypatch.setattr(funding_rates, "table_meta", lambda: {"rows": 1})
     strat = _bare_strategy()
     strat._native_open_trade = {
         "entry_time": 0, "entry_side": "BUY", "entry_quantity": 1.0,

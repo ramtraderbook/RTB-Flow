@@ -62,6 +62,12 @@ _GATE_STALENESS_DAYS = 7
 # the persisted trades.json and the metrics computation exclude the exact same row.
 _EOD_SYNTHETIC_MARKER = "native_end_of_data_synthetic"
 
+# R2-003: fraction of in-scope funding windows that must go uncharged before
+# the coverage banner downgrades from "full" to "partial". Named so both the
+# production banner and its test reference the same constant instead of a
+# bare 0.05 magic number.
+_FUNDING_PARTIAL_COVERAGE_THRESHOLD = 0.05
+
 logger = logging.getLogger(__name__)
 
 
@@ -949,6 +955,10 @@ def _build_report_text(
            f"total ${m.get('funding_total', 0):+,.2f} USDT"
            + (f", {m.get('funding_windows_missing', 0)} missing" if m.get('funding_windows_missing', 0) else "")
            + (f", {m.get('funding_windows_skipped_inflight', 0)} skipped in-flight" if m.get('funding_windows_skipped_inflight', 0) else "")
+           # R4-002: these three were computed but never surfaced in the
+           # human-readable report — the JSON key alone is not disclosure.
+           + (f", {m.get('funding_windows_skipped_no_qty', 0)} skipped no-qty" if m.get('funding_windows_skipped_no_qty', 0) else "")
+           + (f", {m.get('funding_ambiguous_charged', 0)} ambiguous-bracket charged" if m.get('funding_ambiguous_charged', 0) else "")
            + ")"]
           if m.get("funding_modeled") else
           ["Funding:        NOT MODELED (perp funding excluded -- PnL optimistic "
@@ -956,12 +966,23 @@ def _build_report_text(
            + (f" [{m.get('funding_table_error')}]" if m.get("funding_table_error") else "")]),
         # JA-011: loud partial-coverage banner, mirrors the OI under-seed
         # disclosure posture — a gap in the funding table biases PnL
-        # optimistic for holds in the uncovered ranges.
-        *([f"[FUNDING: PARTIAL COVERAGE] {m.get('funding_windows_missing', 0)} of "
-           f"{m.get('funding_windows_charged', 0) + m.get('funding_windows_missing', 0)} "
-           f"settlement window(s) missing from the funding table -- PnL optimistic "
-           f"for holds in uncovered ranges."]
+        # optimistic for holds in the uncovered ranges. Denominator mirrors
+        # the R4-001 fix: includes skipped-no-qty windows (genuinely
+        # in-scope, uncharged), excludes skipped-inflight (out of scope).
+        *([f"[FUNDING: PARTIAL COVERAGE] {m.get('funding_windows_missing', 0) + m.get('funding_windows_skipped_no_qty', 0)} of "
+           f"{m.get('funding_windows_charged', 0) + m.get('funding_windows_missing', 0) + m.get('funding_windows_skipped_no_qty', 0)} "
+           f"settlement window(s) uncharged (missing rate or no usable quantity) -- "
+           f"PnL optimistic for holds in uncovered ranges."]
           if m.get("funding_coverage") == "partial" else []),
+        # liq_guard_skips_funding_depleted (JA-008): documented as "a blind
+        # spot that must not be silent" — a funding-driven wb<=0 means the
+        # real account was likely liquidated while this backtest rides on.
+        # Needs human-readable visibility, not just a log line + JSON key.
+        *([f"[FUNDING-DRIVEN LIQ-GUARD SKIP] {m.get('liq_guard_skips_funding_depleted', 0)} "
+           f"bar(s) had wallet balance <= 0 (after accrued funding) but the "
+           f"liquidation-halt guard skipped the check -- the real account was "
+           f"likely already liquidated while this backtest rides on."]
+          if m.get("liq_guard_skips_funding_depleted", 0) > 0 else []),
         # F-3: no execution-layer liquidation model (equity floored at 0, no
         # maintenance-margin halt). Disclose per-run.
         *(["Liquidation:    NOT MODELED (equity floored at 0; no maintenance-margin "
@@ -1281,6 +1302,43 @@ def _annotate_native_execution_metrics(
     metrics["native_fills_count"] = len(getattr(ledger, "order_events", [])) if ledger else 0
     metrics["commission_events_total"] = len(getattr(ledger, "commission_events", [])) if ledger else 0
     metrics.setdefault("parity_warnings", [])
+
+
+def _compute_funding_coverage(
+    *,
+    funding_modeled: bool,
+    funding_windows_charged: int,
+    funding_windows_missing: int,
+    funding_windows_skipped_no_qty: int,
+) -> str:
+    """PURE helper (R4-001/R2-003, mutation-proof): the funding-coverage
+    tri-state banner input, mirrors the OI under-seed disclosure posture.
+
+    >``_FUNDING_PARTIAL_COVERAGE_THRESHOLD`` uncharged (of windows that were
+    IN SCOPE — a position was open at the boundary — but not charged, either
+    because the rate was missing OR because no usable quantity was found)
+    -> "partial" — PnL optimistic for holds in the uncovered ranges.
+
+    R4-001: the denominator previously excluded
+    `funding_windows_skipped_no_qty`, which could report "full" coverage on a
+    run that was mostly silently skipped for lack of a usable quantity.
+    `funding_windows_skipped_inflight` is intentionally EXCLUDED from both —
+    those windows were genuinely out of scope (the position drained intrabar
+    strictly before the settlement instant), not a coverage gap.
+
+    Factored out of `main()` (same rationale as `_augment_native_metrics`)
+    so `test_funding_coverage_banner.py` can call this directly instead of
+    re-implementing its math in the test body.
+    """
+    if not funding_modeled:
+        return "none"
+    uncharged = funding_windows_missing + funding_windows_skipped_no_qty
+    in_scope = funding_windows_charged + uncharged
+    if in_scope == 0 or uncharged == 0:
+        return "full"
+    if (uncharged / in_scope) > _FUNDING_PARTIAL_COVERAGE_THRESHOLD:
+        return "partial"
+    return "full"
 
 
 def _augment_native_metrics(
@@ -2657,18 +2715,12 @@ def main() -> None:
         getattr(strat, "liq_guard_skips_funding_depleted", 0) or 0
     )
     metrics["funding_table_error"] = _funding_table_error
-    # JA-011: coverage tri-state banner input, mirrors the OI under-seed
-    # disclosure posture. >5% missing (of in-scope charged+missing windows)
-    # ⇒ "partial" — PnL optimistic for holds in the uncovered ranges.
-    _funding_in_scope = metrics["funding_windows_charged"] + metrics["funding_windows_missing"]
-    if not metrics["funding_modeled"]:
-        metrics["funding_coverage"] = "none"
-    elif _funding_in_scope == 0 or metrics["funding_windows_missing"] == 0:
-        metrics["funding_coverage"] = "full"
-    elif (metrics["funding_windows_missing"] / _funding_in_scope) > 0.05:
-        metrics["funding_coverage"] = "partial"
-    else:
-        metrics["funding_coverage"] = "full"
+    metrics["funding_coverage"] = _compute_funding_coverage(
+        funding_modeled=metrics["funding_modeled"],
+        funding_windows_charged=metrics["funding_windows_charged"],
+        funding_windows_missing=metrics["funding_windows_missing"],
+        funding_windows_skipped_no_qty=metrics["funding_windows_skipped_no_qty"],
+    )
     # As of the bar-close liquidation halt (v1, native lane only — see
     # openspec/changes/2026-07-12-nautilus-liquidation-halt/design.md), the
     # venue DOES enforce a maintenance-margin breach check on every 5m bar
