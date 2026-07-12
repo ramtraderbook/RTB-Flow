@@ -107,6 +107,48 @@ def test_one_passing_among_multiple_receipts_allows_start(tmp_path):
     cli._check_latency_receipt("momentum_long", results_root=str(tmp_path))
 
 
+def test_prefix_collision_receipt_refuses_fail_closed(tmp_path):
+    """R2-001: a receipt dir whose name is glob-matched by a PREFIX strategy
+    name (e.g. 'squeeze_breakout' matching 'squeeze_breakout_short_*') must
+    NOT be trusted unless its meta.strategy field is an EXACT match. Without
+    this, the fail-closed paper gate silently passes an unvalidated strategy."""
+    cli = _load_module()
+    _write_summary(
+        tmp_path,
+        "squeeze_breakout_short_2026-01-01_2026-01-31",
+        passes=True,
+    )
+    # _write_summary hardcodes meta.strategy="momentum_long" -- overwrite it
+    # to reflect the real-world collision scenario (dir name prefix-matches
+    # "squeeze_breakout", but meta.strategy is the OTHER strategy).
+    run_dir = tmp_path / "squeeze_breakout_short_2026-01-01_2026-01-31"
+    summary = json.loads((run_dir / "summary.json").read_text(encoding="utf-8"))
+    summary["meta"]["strategy"] = "squeeze_breakout_short"
+    (run_dir / "summary.json").write_text(json.dumps(summary), encoding="utf-8")
+
+    with pytest.raises(cli.LatencyReceiptError):
+        cli._check_latency_receipt("squeeze_breakout", results_root=str(tmp_path))
+
+
+def test_glob_match_with_differing_meta_strategy_is_ignored(tmp_path):
+    """A receipt dir that matches the `{strategy}_*` glob pre-filter but whose
+    summary['meta']['strategy'] differs from the requested strategy_name must
+    be ignored -- the stored field is the authority, not the directory name."""
+    cli = _load_module()
+    run_dir = tmp_path / "momentum_long_2026-01-01_2026-01-31"
+    run_dir.mkdir(parents=True)
+    summary = {
+        "meta": {"strategy": "momentum_long_v2"},
+        "cells": [],
+        "degradation": {},
+        "verdict": {"passes_latency_gate": True, "note": "test fixture"},
+    }
+    (run_dir / "summary.json").write_text(json.dumps(summary), encoding="utf-8")
+
+    with pytest.raises(cli.LatencyReceiptError):
+        cli._check_latency_receipt("momentum_long", results_root=str(tmp_path))
+
+
 def test_allow_latency_unvalidated_bypasses_gate_with_warning(tmp_path, caplog):
     cli = _load_module()
     missing_root = tmp_path / "does_not_exist"

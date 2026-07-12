@@ -587,11 +587,16 @@ def _validate_yaml_content_static(yaml_content: str) -> dict:
 def _should_warn_zero_slippage_native(execution_mode: str, slippage_pct: float) -> bool:
     """L1 (fill-fidelity R2): pure predicate — True when a native
     (nautilus_trade_fill) request has its post-hoc execution haircut disabled
-    via slippage_pct == 0. Mirrors
+    via slippage_pct <= 0. Mirrors
     `scripts/run_backtest_nautilus.py::_should_warn_zero_slippage_native`
     (duplicated, not imported, since `scripts/` is not import-safe as a
-    package from the API process)."""
-    return execution_mode == "nautilus_trade_fill" and slippage_pct == 0
+    package from the API process).
+
+    R3-004: unified to `<= 0` for consistency with the CLI/WFO predicates.
+    `body.slippage_pct < 0` is already REJECTED with a 400 at the request
+    validation gate above (see the `math.isfinite(...) or ... < 0` check), so
+    in practice this only ever sees 0 or positive values here."""
+    return execution_mode == "nautilus_trade_fill" and slippage_pct <= 0
 
 
 # ── Cache request resolution ───────────────────────────────────────────────────

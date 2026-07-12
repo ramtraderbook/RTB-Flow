@@ -525,3 +525,73 @@ def test_leg_aware_pairing_falls_back_when_tags_absent():
     assert diffs == []
     assert len(unmatched) == 1
     assert unmatched[0]["reason"] == "partial_tp_session_unsupported"
+
+
+# ---------------------------------------------------------------------------
+# R2-002 / R2-003 -- a partial-TP position has ONE physical entry fill but N
+# exit legs. The entry-side fields (entry_adverse_bps, entry_latency_ms,
+# entry_commission_delta) must be emitted on only the FIRST matched leg, else
+# summarize()'s pooled/entry-only percentiles over-count the entry N times,
+# and remainder legs raise a spurious commission alarm (backtest attributes
+# the FULL entry fee to the first-closed leg and 0 to the remainder leg).
+# ---------------------------------------------------------------------------
+
+def test_partial_tp_entry_fields_emitted_once_not_per_leg():
+    real_fills = [
+        _fill(
+            "C1e", 1_000_000, "BUY", 50005.0, commission=0.5,
+            tags=["RTB-LEG:entry"], position_id="P-1",
+        ),
+        _fill(
+            "C1_tp1", 1_030_000, "SELL", 50105.0,
+            tags=["RTB-LEG:take_profit_1"], position_id="P-1",
+        ),
+        _fill(
+            "C1_sl", 1_090_000, "SELL", 49895.0,
+            tags=["RTB-LEG:stop_loss"], position_id="P-1",
+        ),
+    ]
+    trades = [
+        # Backtest conserves the entry fee: full fee on the first-closed leg
+        # (TP1), 0.0 on the remainder leg (SL) -- see yaml_signal_strategy.py
+        # ~2929-2943.
+        _trade(
+            1, "LONG", 1_000_000, 1_030_000, 50000.0, 50100.0,
+            entry_fee=0.5, exit_reason="take_profit_1", is_partial=True,
+        ),
+        _trade(
+            2, "LONG", 1_000_000, 1_090_000, 50000.0, 49900.0,
+            entry_fee=0.0, exit_reason="stop_loss", is_partial=True,
+        ),
+    ]
+
+    diffs, unmatched = pair_and_diff(real_fills, trades, tolerance_ms=1000)
+
+    assert unmatched == []
+    assert len(diffs) == 2
+    by_trade_id = {d["trade_id"]: d for d in diffs}
+
+    tp1_diff = by_trade_id[1]  # first-closed leg -- carries the entry fields
+    assert tp1_diff["entry_adverse_bps"] is not None
+    assert tp1_diff["entry_latency_ms"] is not None
+    # real entry commission (0.5) == backtest's full entry_fee (0.5) -> ~0 delta.
+    assert tp1_diff["entry_commission_delta"] == pytest.approx(0.0)
+
+    sl_diff = by_trade_id[2]  # remainder leg -- entry fields must be None
+    assert sl_diff["entry_adverse_bps"] is None
+    assert sl_diff["entry_latency_ms"] is None
+    assert sl_diff["entry_commission_delta"] is None
+    # exit-side fields stay per-leg (never None here -- each exit is a
+    # distinct physical fill).
+    assert sl_diff["exit_adverse_bps"] is not None
+    assert sl_diff["exit_commission_delta"] is not None
+
+    summary = summarize(diffs, unmatched_count=0)
+    # The single physical entry fill must be counted exactly ONCE in the
+    # entry-only and pooled percentile inputs (not once per exit leg).
+    entry_samples = [d["entry_adverse_bps"] for d in diffs if d["entry_adverse_bps"] is not None]
+    assert len(entry_samples) == 1
+    assert summary["entry_adverse_slippage_bps_median"] == pytest.approx(entry_samples[0])
+    # exit-only percentiles are unaffected (2 exit legs -> 2 exit samples).
+    exit_samples = [d["exit_adverse_bps"] for d in diffs]
+    assert len(exit_samples) == 2

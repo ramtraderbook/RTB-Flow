@@ -369,6 +369,15 @@ def _pair_and_diff_leg_aware(
             continue
 
         expected_exit_side = "SELL" if direction == "LONG" else "BUY"
+        # R2-002: a partial-TP position has ONE physical entry fill but N exit
+        # legs. Emitting entry_adverse_bps/entry_latency_ms on EVERY leg row
+        # would over-weight that single entry fill by N in summarize()'s
+        # pooled/entry-only percentiles (the calibration numbers this harness
+        # produces). Emit the entry-side fields on only the FIRST matched leg
+        # of this position; subsequent legs carry None for those fields
+        # (summarize() skips None). Exit-side fields stay per-leg (correct --
+        # each exit leg is a distinct physical fill).
+        entry_diff_emitted = False
         for exit_order, leg in exit_orders:
             if leg is None:
                 unmatched.append({
@@ -430,18 +439,35 @@ def _pair_and_diff_leg_aware(
             entry_commission = entry_order.get("commission")
             exit_commission = exit_order.get("commission")
 
+            # R2-002/R2-003: this position's single physical entry fill is
+            # paired against EVERY exit leg's Trade row (partial-TP1 sessions
+            # emit N leg rows sharing one entry). Only the FIRST leg carries
+            # the entry-side adverse/latency/commission fields -- otherwise
+            # they'd be counted N times in summarize()'s pooled/entry-only
+            # percentiles (R2-002), and the commission delta would compare
+            # the real order's FULL entry commission against a remainder
+            # leg's backtest entry_fee of 0 (the backtest attributes the full
+            # entry fee to the first-closed leg only, conserving Sigma across
+            # legs -- see yaml_signal_strategy.py ~2929-2943), producing a
+            # spurious ~full-entry-commission "alarm" on every remainder leg
+            # (R2-003). Subsequent legs report None for these three fields;
+            # summarize() skips None entries.
+            is_first_leg = not entry_diff_emitted
+            entry_diff_emitted = True
+
             diffs.append({
                 "trade_id": trade.id,
                 "direction": direction,
                 "leg": leg,
                 "entry_price_delta_bps": entry_price_delta_bps,
                 "exit_price_delta_bps": exit_price_delta_bps,
-                "entry_adverse_bps": entry_adverse_bps,
+                "entry_adverse_bps": entry_adverse_bps if is_first_leg else None,
                 "exit_adverse_bps": exit_adverse_bps,
-                "entry_latency_ms": entry_order.get("latency_to_fill_ms"),
+                "entry_latency_ms": (entry_order.get("latency_to_fill_ms") if is_first_leg else None),
                 "exit_latency_ms": exit_order.get("latency_to_fill_ms"),
                 "entry_commission_delta": (
-                    entry_commission - trade.entry_fee if entry_commission is not None else None
+                    (entry_commission - trade.entry_fee if entry_commission is not None else None)
+                    if is_first_leg else None
                 ),
                 "exit_commission_delta": (
                     exit_commission - trade.exit_fee if exit_commission is not None else None
@@ -706,11 +732,17 @@ def summarize(diffs: list[dict], unmatched_count: int) -> dict:
     The raw signed pooled fields are intentionally NOT recomputed here (kept
     per-diff-row only, for audit) since they are not a meaningful aggregate.
     """
-    adverse_pooled = sorted(
-        [d["entry_adverse_bps"] for d in diffs] + [d["exit_adverse_bps"] for d in diffs]
-    )
-    entry_adverse = sorted([d["entry_adverse_bps"] for d in diffs])
-    exit_adverse = sorted([d["exit_adverse_bps"] for d in diffs])
+    # R2-002: entry_adverse_bps is None on non-first legs of a partial-TP
+    # position (the single physical entry fill is only counted once -- see
+    # `_pair_and_diff_leg_aware`). Filter those out so a partial-TP entry
+    # doesn't get pooled/counted N times against the N exit legs it's paired
+    # with. exit_adverse_bps is always per-leg (each exit is a distinct fill)
+    # and is never None here.
+    entry_adverse_values = [d["entry_adverse_bps"] for d in diffs if d.get("entry_adverse_bps") is not None]
+    exit_adverse_values = [d["exit_adverse_bps"] for d in diffs if d.get("exit_adverse_bps") is not None]
+    adverse_pooled = sorted(entry_adverse_values + exit_adverse_values)
+    entry_adverse = sorted(entry_adverse_values)
+    exit_adverse = sorted(exit_adverse_values)
     latency_values = [
         v for d in diffs for v in (d.get("entry_latency_ms"), d.get("exit_latency_ms"))
         if v is not None

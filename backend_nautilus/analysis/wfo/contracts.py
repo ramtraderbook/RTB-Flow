@@ -45,6 +45,14 @@ from backend_nautilus.analysis.contracts import OverfitStats
 # shape-change precedent as the /2 bump above.
 SCHEMA_VERSION = "familia_b_wfo/4"
 
+# R4-005: canonical set of fitness metrics that are haircut-aware (their PnL
+# figure already reflects the post-hoc execution haircut on nautilus_trade_fill
+# segments — see SegmentMetrics docstring above). Lives here (not report.py) so
+# `WfoReport.__post_init__` can enforce the invariant on ANY construction path,
+# not just `build_report`. `report.py` imports this same frozenset instead of
+# duplicating it.
+_HAIRCUT_AWARE_FITNESS_METRICS = frozenset({"total_pnl_pct", "total_pnl"})
+
 
 class WfoError(Exception):
     """Error de fidelidad o de configuracion de folds del spike WFO.
@@ -221,3 +229,17 @@ class WfoReport:
     # when this is True (mirrors `dsr_incomplete`'s pattern): a run with a
     # degenerate-IS fold is not a clean PASS.
     decay_incomplete: bool = False
+
+    def __post_init__(self) -> None:
+        # R4-005: DERIVE (never trust the caller's/default's raw value) --
+        # a hand-constructed `WfoReport(fitness_metric="sharpe_ratio")` with
+        # `fitness_metric_haircut_aware` omitted would otherwise silently
+        # inherit the dataclass default of True, disagreeing with its own
+        # `fitness_metric`. `build_report` already computes this same
+        # derivation before constructing the report, so this is a no-op for
+        # that call site (frozen dataclass -> object.__setattr__ required).
+        object.__setattr__(
+            self,
+            "fitness_metric_haircut_aware",
+            self.fitness_metric in _HAIRCUT_AWARE_FITNESS_METRICS,
+        )

@@ -36,12 +36,11 @@ from dataclasses import replace
 
 from backend_nautilus.analysis.wfo.contracts import (
     SCHEMA_VERSION,
+    _HAIRCUT_AWARE_FITNESS_METRICS,
     FoldResult,
     WfoReport,
     WfoRunIdentity,
 )
-
-_HAIRCUT_AWARE_FITNESS_METRICS = frozenset({"total_pnl_pct", "total_pnl"})
 
 
 def build_report(

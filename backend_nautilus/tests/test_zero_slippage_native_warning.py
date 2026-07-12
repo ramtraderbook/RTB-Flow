@@ -54,6 +54,30 @@ def test_run_backtest_nautilus_predicate_silent_for_compat_mode():
     assert cli._should_warn_zero_slippage_native("compat_fixed_slippage", 0.0) is False
 
 
+# ── R3-004: unified <= 0 predicate + negative-slippage rejection ──────────────
+
+
+def test_run_backtest_nautilus_predicate_fires_for_native_negative_slippage():
+    """The predicate itself is `<= 0` (matches WFO), so it would also fire
+    for a negative value in isolation -- but a negative slippage_pct never
+    reaches this predicate in the real CLI flow because it's rejected at
+    input validation first (see test_run_backtest_nautilus_rejects_negative_slippage)."""
+    cli = _load_module("run_backtest_nautilus.py", "run_backtest_nautilus_under_test_l1_4")
+    assert cli._should_warn_zero_slippage_native("nautilus_trade_fill", -0.01) is True
+
+
+def test_run_backtest_nautilus_rejects_negative_slippage():
+    cli = _load_module("run_backtest_nautilus.py", "run_backtest_nautilus_under_test_l1_5")
+    with pytest.raises(ValueError, match="must be >= 0"):
+        cli._validate_slippage_pct(-0.01)
+
+
+def test_run_backtest_nautilus_accepts_zero_and_positive_slippage():
+    cli = _load_module("run_backtest_nautilus.py", "run_backtest_nautilus_under_test_l1_6")
+    cli._validate_slippage_pct(0.0)  # must not raise
+    cli._validate_slippage_pct(0.01)  # must not raise
+
+
 # ── backend_nautilus/api/backtest_routes.py::_should_warn_zero_slippage_native ─
 
 
@@ -73,6 +97,15 @@ def test_api_predicate_silent_for_compat_mode():
     from backend_nautilus.api.backtest_routes import _should_warn_zero_slippage_native
 
     assert _should_warn_zero_slippage_native("compat_fixed_slippage", 0.0) is False
+
+
+def test_api_predicate_fires_for_native_negative_slippage():
+    """R3-004: predicate unified to <= 0 (matches CLI/WFO). In practice a
+    negative slippage_pct never reaches here -- it's already rejected with a
+    400 at the RunBody validation gate (see test_api_backtest.py)."""
+    from backend_nautilus.api.backtest_routes import _should_warn_zero_slippage_native
+
+    assert _should_warn_zero_slippage_native("nautilus_trade_fill", -0.01) is True
 
 
 # ── run_wfo_nautilus.py::_run stderr WARNING ───────────────────────────────────

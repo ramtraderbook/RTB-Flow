@@ -138,7 +138,7 @@ def _check_latency_receipt(
         return
 
     _cmd = (
-        f"C:/Users/ramir/Desktop/RTB-Flow-v1.0/.venv-nautilus/Scripts/python.exe "
+        f"{sys.executable} "
         f"scripts/latency_stress_sweep.py --strategy {strategy_name} "
         f"--from <YYYY-MM-DD> --to <YYYY-MM-DD>"
     )
@@ -162,6 +162,16 @@ def _check_latency_receipt(
             try:
                 data = json.loads(summary_path.read_text(encoding="utf-8"))
             except (json.JSONDecodeError, OSError, UnicodeDecodeError):
+                continue
+            # The results-dir glob is only a cheap pre-filter -- directory names
+            # are `{strategy}_{from}_{to}[_bracket]`, so a strategy whose name is
+            # a PREFIX of another strategy's name (e.g. "squeeze_breakout" vs
+            # "squeeze_breakout_short") would otherwise match the OTHER
+            # strategy's receipt and silently bypass this fail-closed gate. The
+            # `meta.strategy` field written by latency_stress_sweep.py is the
+            # authority: require an EXACT match before trusting the verdict.
+            meta = data.get("meta")
+            if not isinstance(meta, dict) or meta.get("strategy") != strategy_name:
                 continue
             verdict = data.get("verdict")
             if isinstance(verdict, dict) and verdict.get("passes_latency_gate") is True:

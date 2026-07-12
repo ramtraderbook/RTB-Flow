@@ -309,6 +309,21 @@ def test_run_invalid_max_ticks_returns_400(client, max_ticks):
     assert "max_ticks" in resp.json()["detail"]
 
 
+def test_run_negative_slippage_pct_returns_400(client):
+    """R3-004: a negative slippage_pct is a negative execution cost -- meaningless
+    and would silently INFLATE PnL. Reject at the RunBody validation gate."""
+    import backend_nautilus.api.backtest_routes as routes_mod
+
+    with (
+        patch.object(routes_mod, "_strategy_exists", return_value=True),
+        patch.object(routes_mod, "_check_data_available", return_value=["2026-03-10"]),
+    ):
+        resp = client.post(f"{_BASE}/run", json=_valid_run_body(slippage_pct=-0.01))
+
+    assert resp.status_code == 400
+    assert "slippage_pct" in resp.json()["detail"]
+
+
 def test_run_allow_native_experimental_removed_but_compat_mode_accepted(client, tmp_path):
     """B1: allow_native_experimental field removed; compat mode still works."""
     import backend_nautilus.api.backtest_routes as routes_mod

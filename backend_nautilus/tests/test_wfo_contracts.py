@@ -211,6 +211,21 @@ def test_wfo_report_fitness_metric_defaults_total_pnl_pct():
     assert report.fitness_metric_haircut_aware is True
 
 
+def test_wfo_report_post_init_derives_haircut_aware_false_for_ratio_metric():
+    """R4-005: a hand-constructed WfoReport with `fitness_metric_haircut_aware`
+    OMITTED must not silently inherit the dataclass default of True when
+    `fitness_metric` is an execution-cost-blind ratio metric -- __post_init__
+    derives it from `fitness_metric` regardless of what (or whether) the
+    caller passed."""
+    report = _report(None, fitness_metric="sharpe_ratio")
+    assert report.fitness_metric_haircut_aware is False
+
+
+def test_wfo_report_post_init_derives_haircut_aware_true_for_pnl_metric():
+    report = _report(None, fitness_metric="total_pnl_pct")
+    assert report.fitness_metric_haircut_aware is True
+
+
 def test_json_round_trip_dsr_none():
     report = _report(None)
     d = dataclasses.asdict(report)
