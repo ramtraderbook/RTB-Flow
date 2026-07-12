@@ -37,7 +37,10 @@ class TestDecideMatrix:
         state = {"supervisor_pid": 4242}
         assert wd.decide(state, datetime.now(timezone.utc), _always(True)) == wd.HEALTHY
 
-    def test_pid_alive_returns_healthy_even_with_1h_old_beat(self):
+    def test_pid_alive_with_1h_old_beat_escalates_suspect_stale(self):
+        # C2: antes esto era HEALTHY para siempre (falso sano bajo PID reuse).
+        # Un latido de 1h (> margen de disown) con PID "vivo" ahora escala a
+        # SUSPECT_STALE — sigue sin lanzarse ni matarse nada (eso no cambia).
         now = datetime.now(timezone.utc)
         old_beat = now - timedelta(hours=1)
         state = {
@@ -45,8 +48,7 @@ class TestDecideMatrix:
             "supervisor_heartbeat_pid": 4242,
             "supervisor_heartbeat_at": old_beat.isoformat(timespec="seconds"),
         }
-        # Un loop vivo-pero-wedged NO es cosa del watchdog matarlo.
-        assert wd.decide(state, now, _always(True)) == wd.HEALTHY
+        assert wd.decide(state, now, _always(True)) == wd.SUSPECT_STALE
 
     def test_pid_dead_returns_launch(self):
         state = {"supervisor_pid": 4242}
@@ -239,7 +241,8 @@ class TestSpawnSupervisor:
         monkeypatch.setattr(wd, "LOGS_DIR", tmp_path)
         monkeypatch.setattr(wd, "STATE_PATH", state_path)
         monkeypatch.setattr(wd, "LAUNCH_LOCK_PATH", tmp_path / "watchdog_launch.lock")
-        monkeypatch.setattr(wd, "_pid_liveness", _always(True))
+        monkeypatch.setattr(wd, "INDETERMINATE_COUNT_PATH", tmp_path / "watchdog_indeterminate.count")
+        monkeypatch.setattr(wd, "_pid_liveness_probe", _always((True, "python.exe")))
 
         popen_calls = []
         monkeypatch.setattr(
@@ -259,7 +262,8 @@ class TestSpawnSupervisor:
         monkeypatch.setattr(wd, "LOGS_DIR", tmp_path)
         monkeypatch.setattr(wd, "STATE_PATH", state_path)
         monkeypatch.setattr(wd, "LAUNCH_LOCK_PATH", tmp_path / "watchdog_launch.lock")
-        monkeypatch.setattr(wd, "_pid_liveness", _always(None))
+        monkeypatch.setattr(wd, "INDETERMINATE_COUNT_PATH", tmp_path / "watchdog_indeterminate.count")
+        monkeypatch.setattr(wd, "_pid_liveness_probe", _always((None, None)))
 
         popen_calls = []
         monkeypatch.setattr(
@@ -271,6 +275,423 @@ class TestSpawnSupervisor:
         decision = wd.run_once(dry_run=False)
 
         assert decision == wd.REFUSE_INDETERMINATE
+        assert popen_calls == []
+
+
+class TestIntentionalStopMarker:
+    """C1 — un `stop` deliberado del operador NO debe ser auto-revertido por el
+    watchdog: el marker ``supervisor_intentionally_stopped`` lo mantiene abajo."""
+
+    def test_marker_with_no_pid_returns_stopped_intentionally(self):
+        state = {
+            "supervisor_pid": None,
+            "supervisor_intentionally_stopped": True,
+            "stopped_at": "2026-07-12T10:00:00+00:00",
+        }
+        assert wd.decide(state, datetime.now(timezone.utc), _always(True)) == wd.STOPPED_INTENTIONALLY
+
+    def test_marker_with_dead_pid_returns_stopped_intentionally(self):
+        state = {"supervisor_pid": 4242, "supervisor_intentionally_stopped": True}
+        assert wd.decide(state, datetime.now(timezone.utc), _always(False)) == wd.STOPPED_INTENTIONALLY
+
+    def test_marker_with_alive_pid_is_still_healthy(self):
+        # Un supervisor VIVO manda sobre el marker (el marker solo evita relanzar).
+        state = {"supervisor_pid": 4242, "supervisor_intentionally_stopped": True}
+        assert wd.decide(state, datetime.now(timezone.utc), _always(True)) == wd.HEALTHY
+
+    def test_dead_pid_without_marker_still_launches(self):
+        state = {"supervisor_pid": 4242, "supervisor_intentionally_stopped": False}
+        assert wd.decide(state, datetime.now(timezone.utc), _always(False)) == wd.LAUNCH
+
+    def test_missing_pid_without_marker_still_launch_no_state(self):
+        state = {"supervisor_pid": None}
+        assert wd.decide(state, datetime.now(timezone.utc), _always(True)) == wd.LAUNCH_NO_STATE
+
+    def test_run_once_stopped_intentionally_never_spawns(self, monkeypatch, tmp_path):
+        state_path = tmp_path / "supervisor_state.json"
+        state_path.write_text(
+            json.dumps({"supervisor_pid": None, "supervisor_intentionally_stopped": True}),
+            encoding="utf-8",
+        )
+        monkeypatch.setattr(wd, "LOGS_DIR", tmp_path)
+        monkeypatch.setattr(wd, "STATE_PATH", state_path)
+        monkeypatch.setattr(wd, "LAUNCH_LOCK_PATH", tmp_path / "watchdog_launch.lock")
+        monkeypatch.setattr(wd, "INDETERMINATE_COUNT_PATH", tmp_path / "watchdog_indeterminate.count")
+
+        popen_calls = []
+        monkeypatch.setattr(
+            wd.subprocess, "Popen",
+            lambda *a, **k: popen_calls.append((a, k)) or None,
+        )
+        wd._setup_logging()
+
+        decision = wd.run_once(dry_run=False)
+
+        assert decision == wd.STOPPED_INTENTIONALLY
+        assert popen_calls == []
+
+
+class TestPidIdentity:
+    """C2 — la liveness del watchdog debe confirmar que el PID es un supervisor
+    plausible (imagen python + heartbeat no-fósil), no solo "existe un proceso"."""
+
+    def test_alive_python_image_fresh_beat_is_healthy(self):
+        now = datetime.now(timezone.utc)
+        state = {
+            "supervisor_pid": 4242,
+            "supervisor_heartbeat_pid": 4242,
+            "supervisor_heartbeat_at": (now - timedelta(seconds=30)).isoformat(timespec="seconds"),
+        }
+        probe = _always((True, "python.exe"))
+        assert wd.decide(state, now, probe) == wd.HEALTHY
+
+    def test_alive_pythonw_image_is_also_python(self):
+        state = {"supervisor_pid": 4242}
+        assert wd.decide(state, datetime.now(timezone.utc), _always((True, "pythonw.exe"))) == wd.HEALTHY
+
+    def test_alive_non_python_image_is_foreign_and_launches(self):
+        # PID reusado por chrome.exe tras un reboot → probadamente NO es el
+        # supervisor → relanzar (nunca se mata nada; solo se deja de esperar).
+        state = {"supervisor_pid": 4242}
+        assert (
+            wd.decide(state, datetime.now(timezone.utc), _always((True, "chrome.exe")))
+            == wd.LAUNCH_FOREIGN_PID
+        )
+
+    def test_alive_python_but_beat_stale_beyond_disown_is_suspect(self):
+        # PID "vivo" con imagen python pero latido fósil (más viejo que la
+        # ventana de disown del supervisor): puede ser un python ajeno con el
+        # PID reciclado o un loop colgado — se escala fuerte, NUNCA se lanza
+        # a ciegas sobre un proceso python vivo no identificable.
+        now = datetime.now(timezone.utc)
+        stale = now - timedelta(seconds=wd.HEARTBEAT_DISOWN_STALE_S + 60)
+        state = {
+            "supervisor_pid": 4242,
+            "supervisor_heartbeat_pid": 4242,
+            "supervisor_heartbeat_at": stale.isoformat(timespec="seconds"),
+        }
+        assert wd.decide(state, now, _always((True, "python.exe"))) == wd.SUSPECT_STALE
+
+    def test_alive_python_beat_stale_but_within_disown_is_healthy(self):
+        now = datetime.now(timezone.utc)
+        oldish = now - timedelta(seconds=wd.HEARTBEAT_STALE_HINT_S + 30)
+        state = {
+            "supervisor_pid": 4242,
+            "supervisor_heartbeat_pid": 4242,
+            "supervisor_heartbeat_at": oldish.isoformat(timespec="seconds"),
+        }
+        # Viejo pero dentro del margen de disown → wedged/churn, no reuso probado.
+        assert wd.decide(state, now, _always((True, "python.exe"))) == wd.HEALTHY
+
+    def test_bare_bool_probe_stays_backward_compatible(self):
+        # Sonda legacy que retorna bool pelado (sin imagen) → sin evidencia de
+        # identidad, no se declara foreign.
+        state = {"supervisor_pid": 4242}
+        assert wd.decide(state, datetime.now(timezone.utc), _always(True)) == wd.HEALTHY
+
+    def test_suspect_stale_never_spawns(self, monkeypatch, tmp_path):
+        now = datetime.now(timezone.utc)
+        stale = now - timedelta(seconds=wd.HEARTBEAT_DISOWN_STALE_S + 60)
+        state_path = tmp_path / "supervisor_state.json"
+        state_path.write_text(json.dumps({
+            "supervisor_pid": 4242,
+            "supervisor_heartbeat_pid": 4242,
+            "supervisor_heartbeat_at": stale.isoformat(timespec="seconds"),
+        }), encoding="utf-8")
+        monkeypatch.setattr(wd, "LOGS_DIR", tmp_path)
+        monkeypatch.setattr(wd, "STATE_PATH", state_path)
+        monkeypatch.setattr(wd, "LAUNCH_LOCK_PATH", tmp_path / "watchdog_launch.lock")
+        monkeypatch.setattr(wd, "INDETERMINATE_COUNT_PATH", tmp_path / "watchdog_indeterminate.count")
+        monkeypatch.setattr(wd, "_pid_liveness_probe", _always((True, "python.exe")))
+
+        popen_calls = []
+        monkeypatch.setattr(
+            wd.subprocess, "Popen",
+            lambda *a, **k: popen_calls.append((a, k)) or None,
+        )
+        wd._setup_logging()
+
+        decision = wd.run_once(dry_run=False)
+
+        assert decision == wd.SUSPECT_STALE
+        assert popen_calls == []
+
+
+class TestForeignPidLaunchClearsStaleRef:
+    """C2a end-to-end: en LAUNCH_FOREIGN_PID el watchdog debe LIMPIAR la
+    referencia stale (supervisor_pid ajeno probado) ANTES de spawnear — si no,
+    el gate F1 del hijo (`cmd_start`) vería ese PID "vivo" y rehusaría
+    arrancar: el relanzamiento sería un no-op eterno."""
+
+    def test_foreign_pid_ref_cleared_then_spawns(self, monkeypatch, tmp_path):
+        state_path = tmp_path / "supervisor_state.json"
+        state_path.write_text(json.dumps({
+            "supervisor_pid": 4242,
+            "supervisor_heartbeat_pid": 4242,
+            "supervisor_heartbeat_at": "2026-01-01T00:00:00+00:00",
+        }), encoding="utf-8")
+        monkeypatch.setattr(wd, "LOGS_DIR", tmp_path)
+        monkeypatch.setattr(wd, "STATE_PATH", state_path)
+        monkeypatch.setattr(wd, "LAUNCH_LOCK_PATH", tmp_path / "watchdog_launch.lock")
+        monkeypatch.setattr(wd, "INDETERMINATE_COUNT_PATH", tmp_path / "watchdog_indeterminate.count")
+        monkeypatch.setattr(wd, "_pid_liveness_probe", _always((True, "chrome.exe")))
+
+        state_at_spawn = {}
+
+        class _FakeProc:
+            pid = 55555
+
+        def fake_popen(args, **kwargs):
+            # Capturar el estado que el HIJO va a leer en su gate F1.
+            state_at_spawn.update(json.loads(state_path.read_text(encoding="utf-8")))
+            return _FakeProc()
+
+        monkeypatch.setattr(wd.subprocess, "Popen", fake_popen)
+        monkeypatch.setattr(wd.time, "sleep", lambda s: None)
+        wd._setup_logging()
+
+        decision = wd.run_once(dry_run=False)
+
+        assert decision == wd.LAUNCH_FOREIGN_PID
+        # El hijo NO debe ver el pid ajeno stale (su F1 gate rehusaría).
+        assert state_at_spawn.get("supervisor_pid") is None
+        assert state_at_spawn.get("supervisor_heartbeat_pid") is None
+
+    def test_normal_launch_never_touches_state(self, monkeypatch, tmp_path):
+        # El clear es EXCLUSIVO del caso foreign-probado: un LAUNCH normal
+        # (pid confirmado muerto) sigue sin escribir el state file (race F6).
+        state_path = tmp_path / "supervisor_state.json"
+        original = {"supervisor_pid": 4242}
+        state_path.write_text(json.dumps(original), encoding="utf-8")
+        monkeypatch.setattr(wd, "LOGS_DIR", tmp_path)
+        monkeypatch.setattr(wd, "STATE_PATH", state_path)
+        monkeypatch.setattr(wd, "LAUNCH_LOCK_PATH", tmp_path / "watchdog_launch.lock")
+        monkeypatch.setattr(wd, "INDETERMINATE_COUNT_PATH", tmp_path / "watchdog_indeterminate.count")
+        monkeypatch.setattr(wd, "_pid_liveness_probe", _always((False, None)))
+
+        class _FakeProc:
+            pid = 55555
+
+        monkeypatch.setattr(wd.subprocess, "Popen", lambda *a, **k: _FakeProc())
+        monkeypatch.setattr(wd.time, "sleep", lambda s: None)
+        wd._setup_logging()
+
+        decision = wd.run_once(dry_run=False)
+
+        assert decision == wd.LAUNCH
+        assert json.loads(state_path.read_text(encoding="utf-8")) == original
+
+
+class TestPidLivenessProbeImage:
+    """C2 — `_pid_liveness_probe` parsea también la imagen del proceso desde la
+    MISMA fila CSV de tasklist (antes se descartaba)."""
+
+    def test_probe_returns_image_name(self, monkeypatch):
+        from types import SimpleNamespace
+
+        def run(*args, **kwargs):
+            return SimpleNamespace(
+                returncode=0,
+                stdout='"chrome.exe","4242","Console","1","1 K"\r\n',
+                stderr="",
+            )
+        monkeypatch.setattr(wd.subprocess, "run", run)
+        assert wd._pid_liveness_probe(4242) == (True, "chrome.exe")
+
+    def test_probe_dead_pid_has_no_image(self, monkeypatch):
+        from types import SimpleNamespace
+
+        def run(*args, **kwargs):
+            return SimpleNamespace(
+                returncode=0,
+                stdout="INFO: No tasks are running which match the specified criteria.\r\n",
+                stderr="",
+            )
+        monkeypatch.setattr(wd.subprocess, "run", run)
+        assert wd._pid_liveness_probe(4242) == (False, None)
+
+    def test_probe_indeterminate_has_no_image(self, monkeypatch):
+        def run(*args, **kwargs):
+            raise OSError("no tasklist")
+        monkeypatch.setattr(wd.subprocess, "run", run)
+        assert wd._pid_liveness_probe(4242) == (None, None)
+
+
+class TestPostSpawnReprobe:
+    """W2 — la re-sonda post-spawn debe exigir un supervisor_pid NUEVO y vivo,
+    no re-validar el pid VIEJO muerto que quedó en el estado."""
+
+    def _setup(self, monkeypatch, tmp_path, initial_state: dict, post_spawn_state, probe):
+        state_path = tmp_path / "supervisor_state.json"
+        state_path.write_text(json.dumps(initial_state), encoding="utf-8")
+        monkeypatch.setattr(wd, "LOGS_DIR", tmp_path)
+        monkeypatch.setattr(wd, "STATE_PATH", state_path)
+        monkeypatch.setattr(wd, "LAUNCH_LOCK_PATH", tmp_path / "watchdog_launch.lock")
+        monkeypatch.setattr(wd, "INDETERMINATE_COUNT_PATH", tmp_path / "watchdog_indeterminate.count")
+        monkeypatch.setattr(wd, "_pid_liveness_probe", probe)
+
+        class _FakeProc:
+            pid = 55555
+
+        def fake_popen(args, **kwargs):
+            # Simula lo que el hijo escribe (o no) en el estado tras el spawn.
+            if post_spawn_state is not None:
+                state_path.write_text(json.dumps(post_spawn_state), encoding="utf-8")
+            return _FakeProc()
+
+        monkeypatch.setattr(wd.subprocess, "Popen", fake_popen)
+        monkeypatch.setattr(wd.time, "sleep", lambda s: None)
+        wd._setup_logging()
+
+    def test_state_unchanged_after_spawn_logs_uncertain(self, monkeypatch, tmp_path, caplog):
+        import logging
+
+        # PID viejo 4242 muerto → LAUNCH; el hijo crashea y NO stampea nada:
+        # el estado sigue mostrando el pid VIEJO → NO puede loguearse éxito.
+        dead_probe = _always((False, None))
+        self._setup(
+            monkeypatch, tmp_path,
+            initial_state={"supervisor_pid": 4242},
+            post_spawn_state=None,
+            probe=dead_probe,
+        )
+        with caplog.at_level(logging.DEBUG, logger="rtb-watchdog"):
+            decision = wd.run_once(dry_run=False)
+
+        assert decision == wd.LAUNCH
+        assert not any("lanzamiento OK" in r.message for r in caplog.records)
+        assert any("incierto" in r.message or "fallido" in r.message for r in caplog.records)
+
+    def test_new_live_pid_logs_success(self, monkeypatch, tmp_path, caplog):
+        import logging
+
+        def probe(pid):
+            # 4242 (viejo) muerto; 77777 (nuevo, del hijo) vivo como python.
+            if pid == 77777:
+                return (True, "python.exe")
+            return (False, None)
+
+        self._setup(
+            monkeypatch, tmp_path,
+            initial_state={"supervisor_pid": 4242},
+            post_spawn_state={"supervisor_pid": 77777},
+            probe=probe,
+        )
+        with caplog.at_level(logging.DEBUG, logger="rtb-watchdog"):
+            decision = wd.run_once(dry_run=False)
+
+        assert decision == wd.LAUNCH
+        assert any("lanzamiento OK" in r.message for r in caplog.records)
+
+
+class TestIndeterminateEscalation:
+    """W4 — REFUSE_INDETERMINATE persistente debe escalar a ERROR tras N pasadas
+    consecutivas (no quedarse en WARNING enterrado para siempre)."""
+
+    def _setup(self, monkeypatch, tmp_path):
+        state_path = tmp_path / "supervisor_state.json"
+        state_path.write_text(json.dumps({"supervisor_pid": 4242}), encoding="utf-8")
+        monkeypatch.setattr(wd, "LOGS_DIR", tmp_path)
+        monkeypatch.setattr(wd, "STATE_PATH", state_path)
+        monkeypatch.setattr(wd, "LAUNCH_LOCK_PATH", tmp_path / "watchdog_launch.lock")
+        monkeypatch.setattr(wd, "INDETERMINATE_COUNT_PATH", tmp_path / "watchdog_indeterminate.count")
+        monkeypatch.setattr(wd, "_pid_liveness_probe", _always((None, None)))
+        wd._setup_logging()
+
+    def test_escalates_to_error_after_threshold(self, monkeypatch, tmp_path, caplog):
+        import logging
+
+        self._setup(monkeypatch, tmp_path)
+        with caplog.at_level(logging.DEBUG, logger="rtb-watchdog"):
+            for _ in range(wd.INDETERMINATE_ESCALATE_AFTER):
+                assert wd.run_once(dry_run=False) == wd.REFUSE_INDETERMINATE
+
+        errors = [r for r in caplog.records if r.levelno >= logging.ERROR]
+        assert any("no puede determinar" in r.message for r in errors)
+
+    def test_below_threshold_no_error(self, monkeypatch, tmp_path, caplog):
+        import logging
+
+        self._setup(monkeypatch, tmp_path)
+        with caplog.at_level(logging.DEBUG, logger="rtb-watchdog"):
+            for _ in range(wd.INDETERMINATE_ESCALATE_AFTER - 1):
+                wd.run_once(dry_run=False)
+
+        errors = [r for r in caplog.records if r.levelno >= logging.ERROR]
+        assert not any("no puede determinar" in r.message for r in errors)
+
+    def test_streak_resets_on_determinate_pass(self, monkeypatch, tmp_path, caplog):
+        import logging
+
+        self._setup(monkeypatch, tmp_path)
+        with caplog.at_level(logging.DEBUG, logger="rtb-watchdog"):
+            for _ in range(wd.INDETERMINATE_ESCALATE_AFTER - 1):
+                wd.run_once(dry_run=False)
+            # Una pasada determinada (HEALTHY) corta la racha.
+            monkeypatch.setattr(wd, "_pid_liveness_probe", _always((True, "python.exe")))
+            assert wd.run_once(dry_run=False) == wd.HEALTHY
+            monkeypatch.setattr(wd, "_pid_liveness_probe", _always((None, None)))
+            for _ in range(wd.INDETERMINATE_ESCALATE_AFTER - 1):
+                wd.run_once(dry_run=False)
+
+        errors = [r for r in caplog.records if r.levelno >= logging.ERROR]
+        assert not any("no puede determinar" in r.message for r in errors)
+
+
+class TestUnreadableState:
+    """W5 — archivo de estado AUSENTE ≠ ILEGIBLE: el primero es un primer
+    arranque genuino (LAUNCH_NO_STATE), el segundo es indeterminación
+    (REFUSE_INDETERMINATE — nunca lanzar a ciegas sobre un supervisor
+    posiblemente vivo)."""
+
+    def test_missing_file_is_launch_no_state(self, monkeypatch, tmp_path):
+        monkeypatch.setattr(wd, "STATE_PATH", tmp_path / "does_not_exist.json")
+        assert wd._load_state() is None
+        assert wd.decide(None, datetime.now(timezone.utc), _always(True)) == wd.LAUNCH_NO_STATE
+
+    def test_unreadable_file_is_refuse_indeterminate(self, monkeypatch, tmp_path):
+        state_path = tmp_path / "supervisor_state.json"
+        state_path.write_text("{}", encoding="utf-8")
+        monkeypatch.setattr(wd, "STATE_PATH", state_path)
+
+        real_read_text = type(state_path).read_text
+
+        def boom(self, *a, **k):
+            if self == state_path:
+                raise PermissionError("transient lock")
+            return real_read_text(self, *a, **k)
+
+        monkeypatch.setattr(type(state_path), "read_text", boom)
+        loaded = wd._load_state()
+        assert loaded is wd.STATE_UNREADABLE
+        assert wd.decide(loaded, datetime.now(timezone.utc), _always(True)) == wd.REFUSE_INDETERMINATE
+
+    def test_corrupt_json_is_refuse_indeterminate(self, monkeypatch, tmp_path):
+        # Fail-closed también para contenido no parseable: un supervisor vivo
+        # pudo haber escrito este archivo — lanzar a ciegas arriesga split-brain.
+        state_path = tmp_path / "supervisor_state.json"
+        state_path.write_text("{not json", encoding="utf-8")
+        monkeypatch.setattr(wd, "STATE_PATH", state_path)
+        loaded = wd._load_state()
+        assert loaded is wd.STATE_UNREADABLE
+        assert wd.decide(loaded, datetime.now(timezone.utc), _always(True)) == wd.REFUSE_INDETERMINATE
+
+    def test_unreadable_never_spawns(self, monkeypatch, tmp_path):
+        state_path = tmp_path / "supervisor_state.json"
+        state_path.write_text("{not json", encoding="utf-8")
+        monkeypatch.setattr(wd, "LOGS_DIR", tmp_path)
+        monkeypatch.setattr(wd, "STATE_PATH", state_path)
+        monkeypatch.setattr(wd, "LAUNCH_LOCK_PATH", tmp_path / "watchdog_launch.lock")
+        monkeypatch.setattr(wd, "INDETERMINATE_COUNT_PATH", tmp_path / "watchdog_indeterminate.count")
+
+        popen_calls = []
+        monkeypatch.setattr(
+            wd.subprocess, "Popen",
+            lambda *a, **k: popen_calls.append((a, k)) or None,
+        )
+        wd._setup_logging()
+
+        assert wd.run_once(dry_run=False) == wd.REFUSE_INDETERMINATE
         assert popen_calls == []
 
 

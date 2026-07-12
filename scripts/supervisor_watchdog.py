@@ -61,14 +61,46 @@ POST_SPAWN_WAIT_S = 10         # espera antes de re-probar que el hijo se stampe
 # secundario (nunca de decisión, ver decide()). Duplicado a propósito: este
 # script no puede importar scripts.supervisor (ver docstring del módulo).
 HEARTBEAT_STALE_HINT_S = 190
+# C2: espejo de SUPERVISOR_DISOWN_STALE_S (= SUPERVISOR_LOOP_HEARTBEAT_STALE_S*4)
+# de scripts/supervisor.py — misma duplicación deliberada que arriba. Un latido
+# más viejo que ESTE margen (mucho más ancho que el churn normal de un restart)
+# junto a un PID "vivo" es la firma de un PID reciclado por otro python o de un
+# loop colgado hace rato — ver decide().
+HEARTBEAT_DISOWN_STALE_S = HEARTBEAT_STALE_HINT_S * 4
+# C2: el supervisor SIEMPRE corre bajo python (spawneado vía sys.executable /
+# `python scripts/supervisor.py start`). Un PID rastreado cuya imagen tasklist
+# NO es python es probadamente OTRO proceso (reuso de PID tras reboot/outage).
+PYTHON_IMAGE_NAMES = ("python.exe", "pythonw.exe")
+# W4: tras N pasadas consecutivas REFUSE_INDETERMINATE se escala a ERROR
+# (~15 min con el tick de 3 min del Scheduled Task). Nunca se lanza a ciegas.
+INDETERMINATE_ESCALATE_AFTER = 5
+INDETERMINATE_COUNT_PATH = LOGS_DIR / "watchdog_indeterminate.count"
 DETACHED_PROCESS = 0x00000008  # mismo recipe que cmd_start --daemon
 CREATE_NEW_PROCESS_GROUP = 0x00000200
+
+# W5: sentinel para "el state file EXISTE pero no se pudo leer/parsear".
+# Distinto de None (= no existe → primer arranque genuino): un archivo presente
+# pero ilegible puede pertenecer a un supervisor VIVO → indeterminación, nunca
+# un lanzamiento ciego. (Cubre también el JSON corrupto: _save_state escribe
+# atómico vía os.replace, así que un archivo corrupto es anómalo — fail-closed.)
+STATE_UNREADABLE = object()
 
 # Decisiones de decide()
 LAUNCH_NO_STATE = "LAUNCH_NO_STATE"
 HEALTHY = "HEALTHY"
 LAUNCH = "LAUNCH"
 REFUSE_INDETERMINATE = "REFUSE_INDETERMINATE"
+# C1: el operador detuvo el stack a propósito (marker en el state file) y no
+# hay supervisor vivo → NO relanzar. Un `start` real limpia el marker.
+STOPPED_INTENTIONALLY = "STOPPED_INTENTIONALLY"
+# C2: el PID rastreado está vivo pero su imagen NO es python → probadamente
+# ajeno (reuso de PID) → relanzar (no se mata nada, solo se deja de esperar).
+LAUNCH_FOREIGN_PID = "LAUNCH_FOREIGN_PID"
+# C2: PID vivo con imagen python pero latido fósil (más allá del margen de
+# disown) — puede ser otro python con el PID reciclado o un loop colgado.
+# No se puede PROBAR que es ajeno → no se lanza (split-brain risk) pero se
+# escala fuerte (ERROR) para que un operador intervenga.
+SUSPECT_STALE = "SUSPECT_STALE"
 
 logger = logging.getLogger("rtb-watchdog")
 
@@ -107,31 +139,36 @@ def _coerce_positive_int(value: object) -> int | None:
 
 
 # ── Sonda tri-estado de liveness (mirror VERBATIM de scripts/supervisor.py) ──
-def _pid_liveness(pid: int) -> bool | None:
-    """Sonda tri-estado Windows-only vía ``tasklist``.
+def _pid_liveness_probe(pid: int) -> tuple[bool | None, str | None]:
+    """Sonda tri-estado Windows-only vía ``tasklist``, con identidad de imagen.
 
     Returns:
-        True  — el PID está presente (``tasklist`` lo listó).
-        False — el PID está CONFIRMADO ausente (``tasklist`` corrió limpio con
-                rc 0 y el PID no aparece en la salida).
-        None  — liveness INDETERMINADA: el subprocess lanzó/expiró, o
-                ``tasklist`` devolvió rc != 0. Colapsar esto en "muerto" haría
-                que un glitch transitorio de la herramienta se lea como
-                "proceso caído" y el watchdog lance un SEGUNDO supervisor
-                sobre uno que sigue vivo (split-brain sobre los writer
-                markers de los recorders — data de mercado irrecuperable).
+        (True, image)  — el PID está presente; ``image`` es el nombre de imagen
+                         (campo 0 de la MISMA fila CSV de tasklist — C2: antes
+                         se descartaba y un PID reciclado por otro proceso se
+                         leía como "supervisor sano" para siempre).
+        (False, None)  — el PID está CONFIRMADO ausente (``tasklist`` corrió
+                         limpio con rc 0 y el PID no aparece en la salida).
+        (None, None)   — liveness INDETERMINADA: el subprocess lanzó/expiró, o
+                         ``tasklist`` devolvió rc != 0. Colapsar esto en
+                         "muerto" haría que un glitch transitorio de la
+                         herramienta se lea como "proceso caído" y el watchdog
+                         lance un SEGUNDO supervisor sobre uno que sigue vivo
+                         (split-brain sobre los writer markers de los
+                         recorders — data de mercado irrecuperable).
 
     NOTA de duplicación deliberada (mismo convenio documentado en
     ``scripts/supervisor.py::_pid_liveness`` y en
     ``backend/utils/process_liveness.py``): este script es standalone y
     corre SIN el root del repo en ``sys.path``, así que mantiene su propia
     copia Windows-only en vez de importar ninguna de las otras dos. Semántica
-    ESPEJO: ``tasklist`` con ``/FO CSV`` + match EXACTO por campo PID (nunca
-    substring del stdout), y rc 0 con stdout VACÍO ⇒ None. Si cambiás la
-    semántica acá, revisá también LAS OTRAS DOS copias (y viceversa)."""
+    de liveness ESPEJO: ``tasklist`` con ``/FO CSV`` + match EXACTO por campo
+    PID (nunca substring del stdout), y rc 0 con stdout VACÍO ⇒ None. Si
+    cambiás la semántica acá, revisá también LAS OTRAS DOS copias (y
+    viceversa). La imagen es un EXTRA solo de esta copia (C2)."""
     if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
         logger.warning("_pid_liveness: PID inválido %r — liveness indeterminada", pid)
-        return None
+        return (None, None)
     try:
         result = subprocess.run(
             ["tasklist", "/FI", f"PID eq {pid}", "/NH", "/FO", "CSV"],
@@ -140,13 +177,13 @@ def _pid_liveness(pid: int) -> bool | None:
         )
     except Exception as exc:
         logger.warning("tasklist falló para PID %d: %s — liveness indeterminada", pid, exc)
-        return None
+        return (None, None)
     if result.returncode != 0:
         logger.warning(
             "tasklist devolvió rc=%s para PID %d — liveness indeterminada",
             result.returncode, pid,
         )
-        return None
+        return (None, None)
     target = str(pid)
     saw_any_line = False
     for line in (result.stdout or "").splitlines():
@@ -161,13 +198,20 @@ def _pid_liveness(pid: int) -> bool | None:
         except (StopIteration, csv.Error):
             continue
         if len(row) >= 2 and row[1].strip() == target:
-            return True
+            image = row[0].strip() or None
+            return (True, image)
     if not saw_any_line:
         logger.warning(
             "tasklist rc=0 con stdout vacío para PID %d — liveness indeterminada", pid
         )
-        return None
-    return False
+        return (None, None)
+    return (False, None)
+
+
+def _pid_liveness(pid: int) -> bool | None:
+    """Compat: solo la liveness tri-estado, sin la imagen (mirror del contrato
+    de ``scripts/supervisor.py::_pid_liveness``)."""
+    return _pid_liveness_probe(pid)[0]
 
 
 def _heartbeat_age_s(state: dict, now: datetime) -> float | None:
@@ -191,64 +235,143 @@ def _heartbeat_age_s(state: dict, now: datetime) -> float | None:
 
 
 # ── Decisión pura ────────────────────────────────────────────────────────────
-def decide(state: dict | None, now: datetime, pid_liveness) -> str:
+def decide(state, now: datetime, pid_liveness) -> str:
     """Decide la acción del watchdog. Pura: sin I/O, sin logging, sin spawnear
     nada — el caller (``run_once``) interpreta el resultado.
 
     Args:
-        state: el ``supervisor_state.json`` parseado, o None si no existe/no
-            se pudo parsear.
+        state: el ``supervisor_state.json`` parseado (dict), None si el archivo
+            no existe, o el sentinel ``STATE_UNREADABLE`` si existe pero no se
+            pudo leer/parsear (W5).
         now: instante actual (inyectable para tests).
-        pid_liveness: función ``int -> bool | None`` (inyectable para tests —
-            nunca invoca ``tasklist`` real en el harness de tests).
+        pid_liveness: sonda inyectable — puede retornar ``bool | None``
+            (contrato legacy, sin identidad) o la tupla
+            ``(bool | None, image | None)`` de ``_pid_liveness_probe`` (C2).
 
     Returns:
-        LAUNCH_NO_STATE      — no hay estado (o no parsea) → primer arranque
-                                de siempre, o estado corrupto. Lanzar.
-        HEALTHY               — el PID rastreado está confirmadamente vivo.
-                                 NO se actúa, aunque el heartbeat esté viejo
-                                 (un loop vivo-pero-atascado no es cosa del
-                                 watchdog matarlo — eso es del supervisor
-                                 mismo / de un operador).
+        LAUNCH_NO_STATE        — no hay estado → primer arranque de siempre.
+                                  Lanzar.
+        STOPPED_INTENTIONALLY  — no hay supervisor vivo PERO el operador lo
+                                  detuvo a propósito (marker C1 en el estado).
+                                  NO relanzar: un `stop` deliberado se queda
+                                  abajo hasta un `start` real (que limpia el
+                                  marker en ``_stamp_session_boot``).
+        HEALTHY                — el PID rastreado está confirmadamente vivo,
+                                  con imagen python (o sin identidad conocida)
+                                  y sin latido fósil. NO se actúa, aunque el
+                                  heartbeat esté algo viejo (un loop
+                                  vivo-pero-atascado no es cosa del watchdog
+                                  matarlo — eso es del supervisor mismo / de
+                                  un operador).
         LAUNCH                 — el PID rastreado está CONFIRMADAMENTE muerto.
-                                 Lanzar.
-        REFUSE_INDETERMINATE   — la liveness no se pudo determinar. Nunca
+                                  Lanzar.
+        LAUNCH_FOREIGN_PID     — el PID está "vivo" pero su imagen NO es
+                                  python → probadamente NO es el supervisor
+                                  (PID reciclado tras reboot/outage). Lanzar
+                                  (C2 — jamás se mata nada; solo se deja de
+                                  tratar al ocupante como nuestro loop).
+        SUSPECT_STALE          — PID vivo con imagen python pero latido más
+                                  viejo que el margen de disown: no se puede
+                                  PROBAR que es ajeno (podría ser un loop
+                                  colgado nuestro) → no lanzar, pero el caller
+                                  escala con ERROR (C2).
+        REFUSE_INDETERMINATE   — la liveness no se pudo determinar, o el state
+                                  file existe pero es ilegible (W5). Nunca
                                   lanzar a ciegas: mismo espíritu fail-closed
                                   que el gate F1 de ``cmd_start`` (un lanzamiento
                                   ciego podría duplicar el supervisor y pelear
-                                  por el puerto 8000 / los writer markers).
-
-    La frescura del heartbeat es un dato SECUNDARIO logueado por el caller —
-    la autoridad de lanzamiento es SIEMPRE la liveness del PID, nunca el
-    heartbeat por sí solo."""
+                                  por el puerto 8000 / los writer markers)."""
+    if state is STATE_UNREADABLE:
+        return REFUSE_INDETERMINATE
     if not state:
         return LAUNCH_NO_STATE
+    intentionally_stopped = bool(state.get("supervisor_intentionally_stopped"))
     sup_pid = _coerce_positive_int(state.get("supervisor_pid"))
     if sup_pid is None:
-        return LAUNCH_NO_STATE
-    liveness = pid_liveness(sup_pid)
+        return STOPPED_INTENTIONALLY if intentionally_stopped else LAUNCH_NO_STATE
+    probe_result = pid_liveness(sup_pid)
+    if isinstance(probe_result, tuple):
+        liveness, image = probe_result
+    else:
+        liveness, image = probe_result, None
     if liveness is True:
+        # C2a: imagen conocida y NO python → el PID fue reciclado por otro
+        # proceso; nuestro supervisor está muerto de verdad → relanzar.
+        if image is not None and image.lower() not in PYTHON_IMAGE_NAMES:
+            return LAUNCH_FOREIGN_PID
+        # C2b: python vivo pero latido fósil (más allá del margen de disown,
+        # ~4x la ventana churn-safe) → o el PID lo reciclo OTRO python, o el
+        # loop lleva colgado muchísimo. No probado ajeno → no lanzar, escalar.
+        beat_age = _heartbeat_age_s(state, now)
+        if beat_age is not None and beat_age > HEARTBEAT_DISOWN_STALE_S:
+            return SUSPECT_STALE
         return HEALTHY
     if liveness is None:
         return REFUSE_INDETERMINATE
-    return LAUNCH
+    return STOPPED_INTENTIONALLY if intentionally_stopped else LAUNCH
 
 
 # ── Estado ──────────────────────────────────────────────────────────────────
-def _load_state() -> dict | None:
+def _load_state():
+    """Tri-estado (W5): dict = estado leído · None = archivo AUSENTE (primer
+    arranque genuino) · STATE_UNREADABLE = archivo presente pero ilegible o
+    no parseable (PermissionError transitorio, decode error, JSON corrupto) —
+    indeterminación, nunca colapsarlo en "no hay estado" (eso lanzaría a
+    ciegas sobre un supervisor posiblemente vivo)."""
     if not STATE_PATH.exists():
         return None
     try:
         return json.loads(STATE_PATH.read_text(encoding="utf-8"))
+    except Exception as exc:
+        logger.warning(
+            "supervisor_state.json existe pero no se pudo leer/parsear (%s) — "
+            "estado ILEGIBLE, no ausente", exc,
+        )
+        return STATE_UNREADABLE
+
+
+# ── Racha de indeterminación (W4) ────────────────────────────────────────────
+def _read_indeterminate_streak() -> int:
+    """Lee el contador de pasadas REFUSE_INDETERMINATE consecutivas (sidecar
+    junto a watchdog.log). Malformado/ausente ⇒ 0."""
+    try:
+        return max(0, int(INDETERMINATE_COUNT_PATH.read_text(encoding="utf-8").strip()))
     except Exception:
-        return None
+        return 0
 
 
-# ── Launch lock (anti split-brain / anti concurrencia con un `start` humano) ─
+def _bump_indeterminate_streak() -> int:
+    """Incrementa y persiste la racha; retorna el valor nuevo. Nunca lanza."""
+    streak = _read_indeterminate_streak() + 1
+    try:
+        INDETERMINATE_COUNT_PATH.write_text(str(streak), encoding="utf-8")
+    except OSError:
+        pass
+    return streak
+
+
+def _reset_indeterminate_streak() -> None:
+    """Corta la racha en cualquier pasada con veredicto determinado."""
+    try:
+        if INDETERMINATE_COUNT_PATH.exists():
+            INDETERMINATE_COUNT_PATH.unlink()
+    except OSError:
+        pass
+
+
+# ── Launch lock (anti doble-lanzamiento ENTRE pasadas del watchdog) ──────────
 def _acquire_launch_lock() -> bool:
     """Adquiere ``watchdog_launch.lock`` vía ``O_CREAT|O_EXCL`` (atómico).
     Un lock más viejo que ``LOCK_STALE_S`` se considera huérfano (un watchdog
-    previo murió sin liberar) y se rompe UNA vez antes de reintentar."""
+    previo murió sin liberar) y se rompe UNA vez antes de reintentar.
+
+    W1 — alcance HONESTO del lock: protege SOLO contra otra pasada concurrente
+    del propio watchdog (p.ej. el trigger de evento y el tick de 3 min
+    disparando a la vez, si el ``MultipleInstances=IgnoreNew`` del Scheduled
+    Task no alcanzara). Un ``supervisor.py start`` humano NO toma este lock —
+    la protección real cross-process contra un doble supervisor es el gate F1
+    de ``cmd_start`` (liveness fail-closed del PID rastreado) más los writer
+    markers de los recorders."""
     LOGS_DIR.mkdir(parents=True, exist_ok=True)
     if _try_create_lock():
         return True
@@ -293,6 +416,32 @@ def _release_launch_lock() -> None:
         pass
 
 
+def _clear_foreign_supervisor_ref() -> bool:
+    """C2a: limpia la referencia ``supervisor_pid``/heartbeat cuando el PID fue
+    PROBADO ajeno (imagen no-python). Sin esto el relanzamiento sería un no-op:
+    el gate F1 del hijo (``cmd_start``) vería ese PID "vivo" con la sonda pelada
+    y rehusaría arrancar para siempre.
+
+    Excepción DELIBERADA y acotada al principio "el watchdog nunca escribe el
+    state file" (race F6): acá está probado que NO hay supervisor vivo (el
+    ocupante del PID no es python) y esta pasada tiene el launch lock — no hay
+    boot-stamp de un hijo que pisar todavía. Escribe atómico (tmp + replace),
+    mismo convenio que ``_save_state`` del supervisor. Retorna False si no se
+    pudo (la pasada igual intenta el spawn; el hijo decidirá)."""
+    try:
+        state = json.loads(STATE_PATH.read_text(encoding="utf-8"))
+        state["supervisor_pid"] = None
+        state["supervisor_heartbeat_pid"] = None
+        state["supervisor_heartbeat_at"] = None
+        tmp_path = STATE_PATH.with_suffix(".json.tmp")
+        tmp_path.write_text(json.dumps(state, indent=2), encoding="utf-8")
+        os.replace(tmp_path, STATE_PATH)
+        return True
+    except Exception as exc:
+        logger.warning("no se pudo limpiar la referencia ajena del estado: %s", exc)
+        return False
+
+
 # ── Lanzamiento desacoplado ──────────────────────────────────────────────────
 def _spawn_supervisor() -> subprocess.Popen:
     """Lanza ``supervisor.py start`` DESACOPLADO de este proceso — mismo
@@ -320,15 +469,55 @@ def run_once(dry_run: bool = False) -> str:
     excepción — cualquier fallo queda logueado y la pasada retorna igual."""
     state = _load_state()
     now = datetime.now(timezone.utc)
-    decision = decide(state, now, _pid_liveness)
+    decision = decide(state, now, _pid_liveness_probe)
 
-    beat_age = _heartbeat_age_s(state, now) if state else None
-    tracked_pid = _coerce_positive_int(state.get("supervisor_pid")) if state else None
+    is_dict_state = isinstance(state, dict)
+    beat_age = _heartbeat_age_s(state, now) if is_dict_state else None
+    tracked_pid = _coerce_positive_int(state.get("supervisor_pid")) if is_dict_state else None
     beat_age_str = f"{beat_age:.0f}" if beat_age is not None else "n/a"
     logger.info(
         "TS=%s decision=%s pid=%s beat_age_s=%s",
         now.isoformat(), decision, tracked_pid, beat_age_str,
     )
+
+    # W4: escalar una indeterminación PERSISTENTE (herramienta rota, estado
+    # ilegible sostenido) a ERROR fuerte — sin cambiar el fail-closed: jamás
+    # se lanza a ciegas por acumulación de pasadas.
+    if decision == REFUSE_INDETERMINATE:
+        streak = _bump_indeterminate_streak()
+        if streak >= INDETERMINATE_ESCALATE_AFTER:
+            logger.error(
+                "el watchdog no puede determinar el estado del supervisor hace %d "
+                "pasadas consecutivas (~%d min) — posible outage SIN recuperación "
+                "automática; revisar tasklist/permisos/estado a mano",
+                streak, streak * 3,
+            )
+        return decision
+    _reset_indeterminate_streak()
+
+    if decision == STOPPED_INTENTIONALLY:
+        # C1: stop deliberado del operador — el marker lo mantiene abajo hasta
+        # un `start` real (que lo limpia en _stamp_session_boot).
+        logger.info(
+            "supervisor detenido INTENCIONALMENTE por el operador (stopped_at=%s) "
+            "— no se relanza",
+            state.get("stopped_at") if is_dict_state else None,
+        )
+        return decision
+
+    if decision == SUSPECT_STALE:
+        # C2b: vivo como python pero con latido fósil — no probamos que sea
+        # ajeno (podría ser nuestro loop colgado: matar/lanzar a ciegas
+        # arriesga split-brain), pero tampoco lo tratamos como sano en
+        # silencio mientras los recorders no graban.
+        logger.error(
+            "PID %s figura vivo (imagen python) pero su heartbeat tiene %ss — "
+            "posible PID reciclado por otro python o loop colgado hace mucho. "
+            "El watchdog NO lanza sobre un python vivo no identificable: "
+            "intervención manual requerida (supervisor.py status / stop / start).",
+            tracked_pid, beat_age_str,
+        )
+        return decision
 
     if decision == HEALTHY and beat_age is not None and beat_age >= HEARTBEAT_STALE_HINT_S:
         # Dato secundario únicamente — NUNCA cambia la decisión (ver decide()):
@@ -340,8 +529,17 @@ def run_once(dry_run: bool = False) -> str:
             "(el watchdog NO actúa sobre un PID confirmadamente vivo)",
             tracked_pid, beat_age,
         )
-    if decision not in (LAUNCH_NO_STATE, LAUNCH):
+    if decision not in (LAUNCH_NO_STATE, LAUNCH, LAUNCH_FOREIGN_PID):
         return decision
+
+    if decision == LAUNCH_FOREIGN_PID:
+        # C2a: probadamente ajeno (imagen no-python) — nuestro supervisor está
+        # muerto aunque el PID "exista". Ruido fuerte + relanzamiento normal.
+        logger.error(
+            "PID rastreado %s está vivo pero NO es python (PID reciclado por otro "
+            "proceso) — el supervisor real está muerto; se relanza. Nada se mata.",
+            tracked_pid,
+        )
 
     if dry_run:
         logger.info("dry-run: NO se lanza (decision=%s)", decision)
@@ -349,24 +547,47 @@ def run_once(dry_run: bool = False) -> str:
 
     if not _acquire_launch_lock():
         logger.warning(
-            "launch lock ocupado (otro watchdog o un `start` humano en curso) — "
-            "se omite el lanzamiento esta pasada"
+            "launch lock ocupado (otra pasada del watchdog en curso) — "
+            "se omite el lanzamiento esta vez. OJO: este lock NO cubre un "
+            "`start` humano (eso lo cubre el gate F1 de cmd_start)."
         )
         return decision
 
     try:
+        if decision == LAUNCH_FOREIGN_PID:
+            # C2a: limpiar la referencia ajena ANTES de spawnear — ver
+            # _clear_foreign_supervisor_ref (si no, el F1 del hijo rehúsa).
+            _clear_foreign_supervisor_ref()
         proc = _spawn_supervisor()
         logger.info("supervisor lanzado (PID subprocess=%d) — esperando %ds", proc.pid, POST_SPAWN_WAIT_S)
         time.sleep(POST_SPAWN_WAIT_S)
         reloaded = _load_state()
-        new_sup_pid = _coerce_positive_int(reloaded.get("supervisor_pid")) if reloaded else None
-        if new_sup_pid:
-            logger.info("lanzamiento OK — supervisor_pid=%d confirmado en el estado", new_sup_pid)
+        new_sup_pid = (
+            _coerce_positive_int(reloaded.get("supervisor_pid"))
+            if isinstance(reloaded, dict) else None
+        )
+        # W2: el estado PRE-spawn todavía tiene el pid VIEJO muerto — un
+        # "éxito" solo puede declararse con un pid DISTINTO al pre-spawn Y
+        # confirmadamente vivo (sonda con identidad C2). Si el hijo crasheó
+        # al instante, el pid stale no debe leerse como confirmación.
+        new_liveness, new_image = (
+            _pid_liveness_probe(new_sup_pid) if new_sup_pid else (None, None)
+        )
+        is_new = new_sup_pid is not None and new_sup_pid != tracked_pid
+        is_alive_python = new_liveness is True and (
+            new_image is None or new_image.lower() in PYTHON_IMAGE_NAMES
+        )
+        if is_new and is_alive_python:
+            logger.info(
+                "lanzamiento OK — supervisor_pid=%d nuevo y vivo confirmado en el estado",
+                new_sup_pid,
+            )
         else:
             logger.warning(
-                "lanzamiento incierto — supervisor_pid no apareció en el estado "
-                "tras %ds (puede seguir arrancando; revisar en la próxima pasada)",
-                POST_SPAWN_WAIT_S,
+                "lanzamiento incierto/fallido — el estado no muestra un supervisor_pid "
+                "NUEVO y vivo tras %ds (pid=%s, pre-spawn=%s, liveness=%s). Puede seguir "
+                "arrancando; se re-evalúa en la próxima pasada.",
+                POST_SPAWN_WAIT_S, new_sup_pid, tracked_pid, new_liveness,
             )
     finally:
         _release_launch_lock()
