@@ -24,6 +24,7 @@ Notes:
 import argparse
 import json
 import logging
+import math
 import os
 import subprocess
 import sys
@@ -84,7 +85,17 @@ def _validate_slippage_pct(slippage_pct: float) -> None:
     """R3-004: fail loud on a NEGATIVE --slippage-pct. A negative execution
     cost is meaningless and silently INFLATES PnL (a negative haircut) with
     no warning on the CLI/API surfaces -- unlike 0, which is a legitimate
-    (if cost-blind) compat value and only warrants a warning."""
+    (if cost-blind) compat value and only warrants a warning.
+
+    R3 round 2: also fail loud on a non-finite --slippage-pct (NaN/inf).
+    `nan < 0` is False in Python, so a NaN would otherwise pass this check
+    silently and poison the downstream haircut cost (NaN/inf PnL). Keep this
+    byte-identical to `run_wfo_nautilus.py::_validate_slippage_pct`."""
+    if not math.isfinite(slippage_pct):
+        raise ValueError(
+            f"--slippage-pct must be a finite number (got {slippage_pct!r}) — "
+            "NaN/inf would poison the execution haircut cost."
+        )
     if slippage_pct < 0:
         raise ValueError(
             f"--slippage-pct must be >= 0 (got {slippage_pct!r}) — a negative "

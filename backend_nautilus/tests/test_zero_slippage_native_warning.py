@@ -167,6 +167,51 @@ def test_wfo_zero_slippage_prints_warning(tmp_path, monkeypatch, capsys):
     assert "execution haircut disabled" in captured.err
 
 
+def test_wfo_rejects_negative_slippage_upfront_via_validate_fn():
+    """R3: run_wfo_nautilus.py carries its own _validate_slippage_pct,
+    mirroring run_backtest_nautilus.py's."""
+    cli = _load_wfo_cli_module()
+    with pytest.raises(ValueError, match="must be >= 0"):
+        cli._validate_slippage_pct(-0.01)
+    cli._validate_slippage_pct(0.0)  # must not raise
+    cli._validate_slippage_pct(0.01)  # must not raise
+
+
+def test_wfo_negative_slippage_exits_before_any_fold_runs(tmp_path, monkeypatch, capsys):
+    """R3: a negative --slippage-pct on the WFO CLI must be rejected upfront
+    (non-zero exit) BEFORE any fold subprocess/run_fold call happens -- not
+    deep inside a per-fold subprocess."""
+    cli = _load_wfo_cli_module()
+    monkeypatch.setattr(cli, "PROJECT_ROOT", str(tmp_path))
+    monkeypatch.setattr(cli, "_nautilus_trader_importable", lambda: True)
+
+    fold_calls = []
+
+    def fake_run_fold(spec, **kwargs):
+        fold_calls.append(spec)
+        raise AssertionError("run_fold must never be called for a rejected CLI arg")
+
+    monkeypatch.setattr(cli, "run_fold", fake_run_fold)
+
+    output_path = str(tmp_path / "wfo.json")
+    with pytest.raises(SystemExit) as exc_info:
+        cli.main(
+            [
+                "--strategy", "momentum_long",
+                "--from", "2026-02-13",
+                "--to", "2026-05-31",
+                "--k-folds", "1",
+                "--slippage-pct", "-0.01",
+                "--yes",
+                "--output", output_path,
+            ]
+        )
+    assert exc_info.value.code == 2
+    assert fold_calls == []
+    captured = capsys.readouterr()
+    assert "must be >= 0" in captured.err
+
+
 def test_wfo_normal_slippage_does_not_print_zero_slippage_warning(tmp_path, monkeypatch, capsys):
     cli = _load_wfo_cli_module()
     monkeypatch.setattr(cli, "PROJECT_ROOT", str(tmp_path))

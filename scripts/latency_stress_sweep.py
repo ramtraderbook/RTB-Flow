@@ -35,6 +35,7 @@ import argparse
 import json
 import subprocess
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
 
@@ -472,6 +473,12 @@ def main() -> int:
         "execution_mode": "nautilus_trade_fill",
         "exit_model": "native_bracket" if args.native_bracket_exits else "bar_close_heuristic",
         "cache": "none",
+        # R3 hardening: wall-clock "receipt produced at" timestamp, consumed by
+        # run_live_nautilus.py::_check_latency_receipt for the paper-lane expiry
+        # gate (preferred over the file's mtime, which is trivially reset by
+        # touch/git checkout/copy). This is an analysis/receipt artifact, NOT a
+        # backtest golden -- a wall-clock value here carries no determinism risk.
+        "generated_at": datetime.now(timezone.utc).isoformat(),
     }
 
     cells: list[dict[str, Any]] = []

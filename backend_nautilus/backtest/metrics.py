@@ -193,6 +193,14 @@ class BacktestMetrics:
                 # force-closed at the exempt liquidation price (LIQ) — either way
                 # its EXIT slippage is exempt, but it DID pay a real entry-side
                 # execution cost when opened. Charge the ONE-SIDED entry cost only.
+                # R3 (fidelity-hardening review, false positive): `entry_price`
+                # below is NOT dead -- the cost math intentionally uses
+                # `entry_notional` (raw position_size_usdt) directly, never
+                # `entry_price`, but `entry_price` IS load-bearing for the
+                # `entry_price == 0.0` leg of the anomalous-row guard right
+                # below (a row with a valid position_size but a zero/missing
+                # entry_price is still an anomaly and must not silently cost
+                # $0 uncounted). Left in place, unchanged.
                 entry_price = _sf(t.get("entry_price"))
                 raw_position_size = t.get("position_size_usdt")
                 if (
