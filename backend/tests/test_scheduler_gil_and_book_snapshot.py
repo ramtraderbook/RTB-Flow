@@ -151,25 +151,6 @@ class TestBookSnapshotBitExact:
         assert raw["timestamp"] == proc._last_depth_timestamp
 
 
-def _normalize_snapshot(snap: dict) -> dict:
-    """Neutraliza el ÚNICO campo wall-clock conocido embebido en un value.
-
-    `pulling_significant_last["timestamp"]` es un sello wall-clock de display
-    del PullingDetector (Módulo 3.2 live-only, sin portar a Nautilus): dos
-    runs secuenciales del MISMO código jamás pueden coincidir en él porque
-    corren en instantes distintos — artefacto de correr código live dos
-    veces, no una divergencia old-path vs new-path. Todo lo demás se compara
-    bit-exact sin tocar.
-    """
-    import copy
-
-    out = copy.deepcopy(snap)
-    entry = out.get("depth", {}).get("pulling_significant_last")
-    if isinstance(entry, dict):
-        entry.pop("timestamp", None)
-    return out
-
-
 # ── Test 2 — B4: identidad de indicadores depth OLD path vs NEW path ────
 
 def _feed_depth_module(module: DepthModule, trades: list[dict], depth_seq: list[dict]) -> None:
@@ -223,7 +204,10 @@ class TestDepthIndicatorIdentity:
 
         snap_old = registry_old.get_snapshot()
         snap_new = registry_new.get_snapshot()
-        assert _normalize_snapshot(snap_new) == _normalize_snapshot(snap_old)
+        # Bit-exact SIN normalizar: pulling_significant_last["timestamp"] ya
+        # deriva del sim-time del evento de depth, no de time.time() (la
+        # exclusión que este test necesitaba era el smell de ese bug).
+        assert snap_new == snap_old
         # Sanity: el fixture efectivamente publicó keys del Módulo 3.2.
         assert any(k.startswith("dom_") for k in snap_old.get("depth", {}))
 
@@ -303,10 +287,10 @@ class TestYieldBudgetBitExact:
 
         assert sleep_calls["n"] > 0, "el path de yield nunca ejecutó — test sin valor"
         # Bit-exact: interleaving puro, ningún valor computado puede cambiar.
-        # (_normalize_snapshot neutraliza SOLO el sello wall-clock de display
-        # de pulling_significant_last — ver su docstring.)
-        assert _normalize_snapshot(reg_tiny) == _normalize_snapshot(reg_inf)
-        assert _normalize_snapshot(snap_tiny) == _normalize_snapshot(snap_inf)
+        # Sin normalizar: los sellos de pulling/stacking derivan del sim-time
+        # del evento de depth, no de time.time().
+        assert reg_tiny == reg_inf
+        assert snap_tiny == snap_inf
 
     def test_max_gil_hold_ms_exposed_and_reset_per_cycle(self) -> None:
         _, _, scheduler = _run_scheduler_cycle(budget_ms=float("inf"))

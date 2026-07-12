@@ -1,6 +1,5 @@
 """StackingDetector — detecta acumulación de liquidez en el orderbook."""
 from __future__ import annotations
-import time
 import math
 from collections import deque, defaultdict
 from typing import Optional
@@ -40,6 +39,10 @@ class StackingDetector:
         self._confirmed_refreshing: dict[str, dict] = {}  # "side:price" -> info
         self._indicators: dict = {}
         self._last_price_key_prune_ts: float = 0.0
+        # Reloj de eventos (sim-time, segundos época): avanza SOLO con el
+        # timestamp del BookChange que dispara el cálculo — wall-clock en
+        # live ≡ sim-clock en backtest (fidelidad CORE; nunca time.time()).
+        self._last_event_ts_s: float = 0.0
 
     def set_price(self, price: float) -> None:
         self._current_price = price
@@ -68,7 +71,12 @@ class StackingDetector:
                 del tracked[price]
 
     def on_book_changes(self, changes: list[BookChange], bids: dict, asks: dict) -> None:
-        now = time.time()
+        # Fuente de tiempo: BookChange.timestamp (ms época, evento de depth
+        # T/E de Binance en live ≡ sim-clock del replay en backtest). Sin
+        # cambios en el snapshot, el reloj de eventos no retrocede.
+        if changes:
+            self._last_event_ts_s = max(ch.timestamp for ch in changes) / 1000.0
+        now = self._last_event_ts_s
         self._prune_stale_price_keys(now)
 
         # Track executions y stacking para refreshing
@@ -211,5 +219,6 @@ class StackingDetector:
         return dict(self._indicators)
 
     def get_recent_significant(self, window_seconds: float = 10.0) -> list[StackingEvent]:
-        cutoff = time.time() - window_seconds
+        """Retorna eventos significativos recientes (ventana por sim-time)."""
+        cutoff = self._last_event_ts_s - window_seconds
         return [e for e in self._events if e.significant and e.timestamp >= cutoff]

@@ -12,29 +12,8 @@ Run:
 """
 from __future__ import annotations
 
-import copy
-
 from backend.indicators.base import IndicatorRegistry
 from backend.indicators.depth.module import DepthModule
-
-
-def _normalize_snapshot(snap: dict) -> dict:
-    """Neutraliza los campos wall-clock conocidos embebidos en un value.
-
-    Mismo espíritu que el helper de `test_scheduler_gil_and_book_snapshot.py`
-    (que solo cubre `pulling_significant_last`): acá además
-    `stacking_significant_last["timestamp"]` es otro sello wall-clock de
-    display (Módulo 3.2 live-only) — dos runs secuenciales del MISMO código
-    jamás coinciden en él porque corren en instantes distintos. Todo lo
-    demás se compara bit-exact sin tocar.
-    """
-    out = copy.deepcopy(snap)
-    depth = out.get("depth", {})
-    for key in ("pulling_significant_last", "stacking_significant_last"):
-        entry = depth.get(key)
-        if isinstance(entry, dict):
-            entry.pop("timestamp", None)
-    return out
 
 # Mismo orden que _DETECT_STEPS_32 en backend/indicators/depth/module.py —
 # la lista canónica de pasos de la cadena de detección.
@@ -125,9 +104,9 @@ class TestHookUnsetIsNoOp:
         assert module_b._gil_yield_hook is None
         _feed(module_b)
 
-        assert _normalize_snapshot(registry_a.get_snapshot()) == _normalize_snapshot(
-            registry_b.get_snapshot()
-        )
+        # Bit-exact SIN normalizar: los timestamps de pulling/stacking derivan
+        # del sim-time del evento de depth, no de time.time().
+        assert registry_a.get_snapshot() == registry_b.get_snapshot()
         assert sentinel_calls == [], "el sentinel nunca fue wireado — no debía invocarse"
 
 
@@ -157,9 +136,7 @@ class TestHookSetVsUnsetIdentity:
         _feed(module_set)
 
         assert calls_set == calls_unset == _DETECT_STEPS_32
-        assert _normalize_snapshot(registry_set.get_snapshot()) == _normalize_snapshot(
-            registry_unset.get_snapshot()
-        )
+        assert registry_set.get_snapshot() == registry_unset.get_snapshot()
         assert hook_calls["n"] > 0, "el hook set jamás se invocó — test sin valor"
 
 

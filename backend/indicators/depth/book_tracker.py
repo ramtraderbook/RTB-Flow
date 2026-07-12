@@ -40,6 +40,11 @@ class BookTracker:
             self.prev_asks = new_asks
             self._initialized = True
             self.trade_buffer.clear()
+            # Sellar el ts del snapshot semilla: sin esto, los BookChange del
+            # SEGUNDO snapshot caerían al fallback wall-clock de _compare_side
+            # (last_snapshot_time == 0) y ese time.time() terminaría publicado
+            # en pulling/stacking_significant_last (violación de fidelidad).
+            self.last_snapshot_time = depth.get("timestamp", time.time())
             return []
 
         trades_by_price = self._aggregate_trades_by_price()

@@ -1,6 +1,5 @@
 """PullingDetector — detecta retiro de liquidez del orderbook."""
 from __future__ import annotations
-import time
 import math
 from collections import deque
 from typing import Optional
@@ -31,12 +30,21 @@ class PullingDetector:
         self._events: deque[PullingEvent] = deque(maxlen=2000)
         self._current_price: float = 0.0
         self._indicators: dict = {}
+        # Reloj de eventos (sim-time, segundos época): avanza SOLO con el
+        # timestamp del BookChange que dispara el cálculo — wall-clock en
+        # live ≡ sim-clock en backtest (fidelidad CORE; nunca time.time()).
+        self._last_event_ts_s: float = 0.0
 
     def set_price(self, price: float) -> None:
         self._current_price = price
 
     def on_book_changes(self, changes: list[BookChange], bids: dict, asks: dict) -> None:
-        now = time.time()
+        # Fuente de tiempo: BookChange.timestamp (ms época, evento de depth
+        # T/E de Binance en live ≡ sim-clock del replay en backtest). Sin
+        # cambios en el snapshot, el reloj de eventos no retrocede.
+        if changes:
+            self._last_event_ts_s = max(ch.timestamp for ch in changes) / 1000.0
+        now = self._last_event_ts_s
         for ch in changes:
             if ch.change_type in ("PULLING", "REMOVED_LEVEL"):
                 qty_removed = abs(ch.qty_delta)
@@ -121,6 +129,6 @@ class PullingDetector:
         return dict(self._indicators)
 
     def get_recent_significant(self, window_seconds: float = 10.0) -> list[PullingEvent]:
-        """Retorna eventos significativos recientes."""
-        cutoff = time.time() - window_seconds
+        """Retorna eventos significativos recientes (ventana por sim-time)."""
+        cutoff = self._last_event_ts_s - window_seconds
         return [e for e in self._events if e.significant and e.timestamp >= cutoff]
