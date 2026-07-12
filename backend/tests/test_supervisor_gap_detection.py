@@ -425,3 +425,76 @@ class TestCmdStatusMalformedGap:
         })
         out = capsys.readouterr().out
         assert "Última interrupción detectada: 20 min" in out
+
+
+class TestCmdStatusIntentionalHold:
+    """R4b-002 — un stop deliberado (marker C1) debe DISTINGUIRSE en `status`
+    de un crash sin recuperación: sin esta línea el operador no puede saber
+    que el watchdog está manteniendo el stack abajo A PROPÓSITO."""
+
+    def _run_status(self, monkeypatch, tmp_path, state_dict):
+        p = tmp_path / "state.json"
+        p.write_text(json.dumps(state_dict), encoding="utf-8")
+        monkeypatch.setattr(sup, "STATE_PATH", p)
+        monkeypatch.setattr(sup, "_is_port_8000_trusted", lambda: (True, None))
+        monkeypatch.setattr(sup, "_pid_alive", lambda pid: False)
+        monkeypatch.setattr(sup, "_get_pid_from_port", lambda port: None)
+        monkeypatch.setattr(sup, "_trusted_get", lambda path, timeout=5: None)
+        sup.cmd_status()  # no debe lanzar
+
+    def test_marker_true_prints_deliberate_hold_line(self, monkeypatch, tmp_path, capsys):
+        self._run_status(monkeypatch, tmp_path, {
+            "supervisor_pid": None,
+            "supervisor_intentionally_stopped": True,
+            "stopped_at": "2026-07-12T10:00:00+00:00",
+        })
+        out = capsys.readouterr().out
+        assert "Detenido INTENCIONALMENTE" in out
+        assert "watchdog NO lo va a relanzar" in out
+        assert "2026-07-12 10:00:00+00:00" in out
+
+    def test_marker_true_with_dead_pid_also_prints(self, monkeypatch, tmp_path, capsys):
+        self._run_status(monkeypatch, tmp_path, {
+            "supervisor_pid": 4242,
+            "supervisor_intentionally_stopped": True,
+            "stopped_at": "2026-07-12T10:00:00+00:00",
+        })
+        out = capsys.readouterr().out
+        assert "Detenido INTENCIONALMENTE" in out
+
+    def test_marker_false_prints_nothing(self, monkeypatch, tmp_path, capsys):
+        self._run_status(monkeypatch, tmp_path, {
+            "supervisor_pid": None,
+            "supervisor_intentionally_stopped": False,
+        })
+        out = capsys.readouterr().out
+        assert "Detenido INTENCIONALMENTE" not in out
+
+    def test_marker_true_but_supervisor_alive_prints_nothing(self, monkeypatch, tmp_path, capsys):
+        # Con el loop VIVO el marker es residuo, no un hold-down real.
+        p = tmp_path / "state.json"
+        now = datetime.now(timezone.utc)
+        p.write_text(json.dumps({
+            "supervisor_pid": 4242,
+            "supervisor_heartbeat_pid": 4242,
+            "supervisor_heartbeat_at": _iso(now),
+            "supervisor_intentionally_stopped": True,
+        }), encoding="utf-8")
+        monkeypatch.setattr(sup, "STATE_PATH", p)
+        monkeypatch.setattr(sup, "_is_port_8000_trusted", lambda: (True, None))
+        monkeypatch.setattr(sup, "_pid_alive", lambda pid: True)
+        monkeypatch.setattr(sup, "_get_pid_from_port", lambda port: None)
+        monkeypatch.setattr(sup, "_trusted_get", lambda path, timeout=5: None)
+        sup.cmd_status()
+        out = capsys.readouterr().out
+        assert "Detenido INTENCIONALMENTE" not in out
+
+    def test_malformed_stopped_at_does_not_crash(self, monkeypatch, tmp_path, capsys):
+        self._run_status(monkeypatch, tmp_path, {
+            "supervisor_pid": None,
+            "supervisor_intentionally_stopped": True,
+            "stopped_at": {"weird": "dict"},
+        })
+        out = capsys.readouterr().out
+        assert "Detenido INTENCIONALMENTE" in out
+        assert "Desde: —" in out

@@ -3672,7 +3672,8 @@ def cmd_status() -> None:
     # Supervisor
     sup_pid = state.get("supervisor_pid")
     started_at = (state.get("started_at") or "—").replace("T", " ")
-    if sup_pid and _pid_alive(sup_pid):
+    sup_alive = bool(sup_pid) and _pid_alive(sup_pid)
+    if sup_alive:
         # A live PID alone is not proof the loop is running: the PID may have
         # been reused by a foreign process, or the loop may be wedged/zombie.
         # A fresh heartbeat (fixes E) is the positive proof it is beating.
@@ -3686,6 +3687,24 @@ def cmd_status() -> None:
         print(f" Supervisor:  🔴 PID {sup_pid} no encontrado (detenido)")
     else:
         print(" Supervisor:  ⚫ No iniciado")
+
+    # R4b-002: un stop DELIBERADO (marker C1) debe distinguirse de un crash
+    # sin recuperación — sin esta línea, "abajo a propósito" y "abajo porque
+    # nada lo relanza" se ven idénticos y el operador no puede saber que el
+    # watchdog está respetando el hold-down. Guard defensivo en stopped_at
+    # (mismo criterio isinstance que last_detected_gap más abajo).
+    if state.get("supervisor_intentionally_stopped") and not sup_alive:
+        stopped_at_raw = state.get("stopped_at")
+        stopped_at = (
+            stopped_at_raw.replace("T", " ")
+            if isinstance(stopped_at_raw, str) and stopped_at_raw
+            else "—"
+        )
+        print(
+            " ⏸️  Detenido INTENCIONALMENTE (stop manual) — el watchdog NO lo va a "
+            "relanzar."
+        )
+        print(f"     Corré `python scripts/supervisor.py start` para reactivar. Desde: {stopped_at}")
 
     # H1: última suspensión/caída del host detectada por _detect_heartbeat_gap.
     # W3: guard defensivo — un last_detected_gap malformado (no-dict, gap_s
