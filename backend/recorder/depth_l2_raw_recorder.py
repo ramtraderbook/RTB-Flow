@@ -1413,6 +1413,10 @@ class DepthL2RawRecorder:
         en el resultado). W3: los `tmp*.parquet` huérfanos (crash entre
         mkstemp y os.replace) con mtime > STALE_TMP_MAX_AGE_S se barren
         durante el scan; un tmp fresco (write en vuelo) nunca se toca.
+        H7: el barrido cubre TANTO los tmp huérfanos dentro de day-dirs
+        (shard layout) COMO los que quedaron en la RAÍZ de diff/checkpoint
+        (residuo del layout pre-shard) — antes solo se escaneaba dentro de
+        los day-dirs.
 
         Never deletes the ``min_keep_days`` newest days (the live day is always
         among them), so an over-budget spike can't wipe recent/active data; if the
@@ -1457,6 +1461,22 @@ class DepthL2RawRecorder:
                 if fname.endswith(".parquet"):
                     m = _DAY_PREFIX_RE.match(fname)
                     if not m:
+                        # H7: tmp huérfano en la RAÍZ de diff/checkpoint (residuo
+                        # del layout pre-shard) — el barrido de W3 de abajo solo
+                        # escanea DENTRO de day-dirs, así que este nunca se
+                        # tocaba. Mismo criterio de staleness: fresco (write en
+                        # vuelo) se ignora, viejo se barre.
+                        if fname.startswith("tmp"):
+                            try:
+                                if (now_s - os.path.getmtime(fpath)) > STALE_TMP_MAX_AGE_S:
+                                    os.remove(fpath)
+                                    stale_tmp_removed += 1
+                                    logger.warning(
+                                        "DepthL2RawRecorder: tmp huérfano barrido en "
+                                        "raíz (crash de un write previo): %s", fpath,
+                                    )
+                            except OSError:
+                                pass  # en vuelo/bloqueado → nunca forzar
                         continue
                     try:
                         size = os.path.getsize(fpath)

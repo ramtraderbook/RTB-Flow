@@ -487,6 +487,39 @@ def test_enforce_size_cap_sweeps_stale_tmp_files_in_day_dirs() -> None:
         assert os.path.exists(fresh_tmp), "un tmp fresco (write en vuelo) nunca se toca"
 
 
+def test_enforce_size_cap_sweeps_stale_tmp_files_in_root() -> None:
+    """H7: un tmp*.parquet huérfano en la RAÍZ de diff/ o checkpoint/ (residuo
+    del layout pre-shard) debe barrerse igual que uno dentro de un day-dir —
+    antes el scan solo miraba DENTRO de los day-dirs (`os.listdir(fpath)` con
+    `fpath` = day-dir) y un tmp suelto en la raíz nunca se tocaba, sin importar
+    su antigüedad. Un tmp fresco en la raíz (write en vuelo) nunca se toca, y
+    un tmp viejo dentro de un day-dir sigue barriéndose (no regression)."""
+    with tempfile.TemporaryDirectory() as tmpdir:
+        rec = DepthL2RawRecorder(data_dir=tmpdir, symbol="btcusdt")
+        os.makedirs(rec._diff_dir, exist_ok=True)
+        os.makedirs(rec._checkpoint_dir, exist_ok=True)
+        day_dir = os.path.join(rec._diff_dir, "2026-01-01")
+        os.makedirs(day_dir, exist_ok=True)
+
+        stale_root_tmp = os.path.join(rec._diff_dir, "tmp109ssw5k.parquet")
+        fresh_root_tmp = os.path.join(rec._checkpoint_dir, "tmpfreshroot.parquet")
+        stale_day_tmp = os.path.join(day_dir, "tmpdeadinside.parquet")
+        _write_bytes(stale_root_tmp, 0)  # el orfano real encontrado era 0 bytes
+        _write_bytes(fresh_root_tmp, 4096)
+        _write_bytes(stale_day_tmp, 4096)
+
+        two_days_ago = time.time() - 2 * 86400
+        os.utime(stale_root_tmp, (two_days_ago, two_days_ago))
+        os.utime(stale_day_tmp, (two_days_ago, two_days_ago))
+
+        result = rec.enforce_size_cap_gb(max_gb=90.0)  # under budget — sweep still runs
+
+        assert result["stale_tmp_removed"] == 2  # root + day-dir
+        assert not os.path.exists(stale_root_tmp), "el tmp huérfano de la raíz debe barrerse"
+        assert os.path.exists(fresh_root_tmp), "un tmp fresco en la raíz nunca se toca"
+        assert not os.path.exists(stale_day_tmp), "el sweep dentro de day-dirs sigue funcionando"
+
+
 def test_enforce_size_cap_purged_day_dir_removed_after_stale_tmp_sweep() -> None:
     """W3: tras el sweep, un day-dir purgado que solo retenía un tmp huérfano
     viejo debe poder eliminarse (antes persistía para siempre)."""
