@@ -9,6 +9,12 @@ Tests:
 """
 from __future__ import annotations
 
+from backend_nautilus.backtest.actor_planner import (
+    _DOM_ACTOR_KEYS,
+    _EXHAUSTION_ACTOR_KEYS,
+    _STACKING_ACTOR_KEYS,
+    _WALL_ACTOR_KEYS,
+)
 from backend_nautilus.backtest.coverage_matrix import (
     COVERAGE_ENTRIES,
     CoverageEntry,
@@ -174,6 +180,58 @@ class TestCoverageMatrixStructure:
             )
 
 
+class TestCoverageMatrixConsistencyWithActorPlanner:
+    """C1 regression guard: any key that `actor_planner.py` routes to a REAL
+    actor (DepthSnapshotActor/WallActor/StackingActor/ExhaustionActor) must
+    NEVER be listed under an `unsupported` family in COVERAGE_ENTRIES.
+
+    This is the exact class of bug found and fixed for `sat_on_bid`/
+    `sat_on_offer`: the planner routed them to StackingActor (real, ported)
+    while coverage_matrix.py still declared them `unsupported` ("Requiere
+    BookTracker Nautilus") — a contradiction between the two sources of
+    truth. This test walks every key actually published by the 4 depth
+    actors and asserts none of them matches an `unsupported`-status family
+    pattern here.
+    """
+
+    _ROUTED_ACTOR_KEYS: dict[str, frozenset[str]] = {
+        "DepthSnapshotActor": _DOM_ACTOR_KEYS,
+        "WallActor": _WALL_ACTOR_KEYS,
+        "StackingActor": _STACKING_ACTOR_KEYS,
+        "ExhaustionActor": _EXHAUSTION_ACTOR_KEYS,
+    }
+
+    def test_no_actor_routed_key_matches_an_unsupported_family(self):
+        unsupported_entries = [e for e in COVERAGE_ENTRIES if e.status == "unsupported"]
+        for actor_name, keys in self._ROUTED_ACTOR_KEYS.items():
+            for key in keys:
+                for entry in unsupported_entries:
+                    assert not _family_matches(entry.family, key), (
+                        f"'{key}' is routed by actor_planner.py to '{actor_name}' "
+                        f"(a real, ported actor) but coverage_matrix.py's "
+                        f"'{entry.family}' entry declares it 'unsupported' "
+                        f"({entry.notes!r}) — the two sources of truth "
+                        f"contradict each other (C1 class of bug)."
+                    )
+
+    def test_sat_on_bid_and_offer_are_partial_via_stacking_actor(self):
+        """Anchors the C1 fix directly: sat_on_bid/sat_on_offer must be
+        'partial' (SCREENING) with StackingActor, not 'unsupported'."""
+        entry = _find_entry("sat_on_bid, sat_on_offer")
+        assert entry is not None, "sat_on_bid, sat_on_offer entry missing from COVERAGE_ENTRIES"
+        assert entry.status == "partial"
+        assert entry.actor == "StackingActor"
+        assert entry.parity_test == "test_stacking_parity.py"
+
+    def test_passive_absorption_family_stays_unsupported(self):
+        """passive_absorption_* (PassiveAbsorptionDetector) is genuinely not
+        ported — must stay 'unsupported', unaffected by the sat_on_bid fix."""
+        entry = _find_entry("passive_absorption_*")
+        assert entry is not None, "passive_absorption_* entry missing from COVERAGE_ENTRIES"
+        assert entry.status == "unsupported"
+        assert entry.actor == "unsupported"
+
+
 # ── Helpers ──────────────────────────────────────────────────────────────────
 
 def _find_entry(family: str) -> CoverageEntry | None:
@@ -181,3 +239,18 @@ def _find_entry(family: str) -> CoverageEntry | None:
         if entry.family == family:
             return entry
     return None
+
+
+def _family_matches(family: str, key: str) -> bool:
+    """Expand a comma-separated, `*`-suffixed family string (as used in
+    COVERAGE_ENTRIES) and check whether `key` matches any token."""
+    for token in family.split(","):
+        token = token.strip()
+        if not token:
+            continue
+        if token.endswith("*"):
+            if key.startswith(token[:-1]):
+                return True
+        elif key == token:
+            return True
+    return False

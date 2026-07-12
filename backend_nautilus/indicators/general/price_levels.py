@@ -140,6 +140,20 @@ class PriceLevelTracker:
 
         self._current_price: float = 0.0
 
+        # B7 (perf, values bit-identical): `_current_period_start()` is only
+        # ever able to produce a DIFFERENT value across two ticks when the
+        # UTC calendar DAY changes — every period in PERIODS (daily/weekly/
+        # monthly/quarterly/semiannual/annual) rolls over exactly at a day
+        # boundary (00:00 UTC of some day), never mid-day. So recomputing +
+        # comparing `expected_start` for all 6 periods on EVERY tick is
+        # wasted work whenever the UTC date hasn't changed since the last
+        # tick — cache the last-checked UTC date and skip the whole
+        # boundary-check loop unless it advanced. This changes nothing
+        # about WHEN a period actually rolls (still exactly at the day
+        # boundary) or what values get computed — only how often the
+        # (redundant) check runs.
+        self._last_checked_date = None
+
         # Tap tracker con cooldown
         self._tap = _TapTracker()
         for period in PERIODS:
@@ -195,24 +209,29 @@ class PriceLevelTracker:
             )
         now = datetime.fromtimestamp(ts_ms / 1000, tz=timezone.utc)
         now_s = ts_ms / 1000.0
+        today = now.date()
+
+        if today != self._last_checked_date:
+            self._last_checked_date = today
+            for period in PERIODS:
+                # Verificar si el período cambió — only reachable when the
+                # UTC date advanced (see `_last_checked_date` comment above).
+                expected_start = _current_period_start(period, now)
+                if self._period_start.get(period) != expected_start:
+                    # Nuevo período: guardar el high/low actual como prev antes de reiniciar
+                    self._prev_high[period] = self._high[period]
+                    self._prev_low[period] = self._low[period]
+
+                    # Reiniciar high/low para el nuevo período
+                    self._high[period] = price
+                    self._low[period] = price
+                    self._period_start[period] = expected_start
+
+                    # Reset breakout state machine para este período
+                    self._breakout[f"{period}_high"].reset()
+                    self._breakout[f"{period}_low"].reset()
 
         for period in PERIODS:
-            # Verificar si el período cambió
-            expected_start = _current_period_start(period, now)
-            if self._period_start.get(period) != expected_start:
-                # Nuevo período: guardar el high/low actual como prev antes de reiniciar
-                self._prev_high[period] = self._high[period]
-                self._prev_low[period] = self._low[period]
-
-                # Reiniciar high/low para el nuevo período
-                self._high[period] = price
-                self._low[period] = price
-                self._period_start[period] = expected_start
-
-                # Reset breakout state machine para este período
-                self._breakout[f"{period}_high"].reset()
-                self._breakout[f"{period}_low"].reset()
-
             if price > self._high[period]:
                 self._high[period] = price
             if price < self._low[period]:

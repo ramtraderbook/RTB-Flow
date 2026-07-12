@@ -2,7 +2,7 @@
 
 Test suite:
 1. test_smoke_instantiate              — actor instantiates without error
-2. test_expected_keys_helper           — expected_keys() returns 26 keys per TF
+2. test_expected_keys_helper           — expected_keys() returns 30 keys per TF
 3. test_smoke_bar_update_publishes     — after N bars, expected keys appear in registry
 4. test_sanity_rsi_range              — RSI stays in [0, 100]
 5. test_sanity_bb_order               — BB upper > middle > lower
@@ -560,8 +560,11 @@ def test_registry_keys_all_tfs():
 
     # n=50: above atr/rsi's ADR-0012 converge threshold (42 fed bars), not
     # just their .initialized window (14 bars).
+    # Fixed per-TF seeds (not Python's salted str hash) so this test is
+    # deterministic across processes/PYTHONHASHSEED values.
+    _TF_SEEDS = {"5m": 1, "15m": 2, "1h": 3, "4h": 4, "1D": 5}
     for tf in ALL_TFS:
-        _feed_bars(actor, tf, 50, rng_seed=hash(tf) % 1000)
+        _feed_bars(actor, tf, 50, rng_seed=_TF_SEEDS[tf])
 
     # After 50 bars, at minimum atr, rsi should be converged for each TF
     for tf in ALL_TFS:

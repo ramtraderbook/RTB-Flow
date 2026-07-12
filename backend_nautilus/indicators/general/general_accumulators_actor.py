@@ -223,8 +223,24 @@ class GeneralAccumulatorsActor(BaseAccumulatorActor):
                 for r in rows
             ]
             if klines:
-                self._volume.seed_from_klines(tf, klines)
-                self._trades.seed_from_klines(tf, klines)
+                # B3 fix: the seed indicator dicts used to be DISCARDED —
+                # volume_{tf}_*/trades_{tf}_* published None for up to one
+                # full TF period after seeding despite seed history already
+                # existing (VolumeAnalyzer/TradeActivityAnalyzer both
+                # compute+return indicators from the LAST seeded bar). Mirror
+                # how on_bar() publishes: capture the returned dicts and set
+                # them into the registry immediately.
+                vol_seed_indicators = self._volume.seed_from_klines(tf, klines)
+                for key, val in vol_seed_indicators.items():
+                    self._registry.set(key, val)
+
+                volume_seed_percentile = vol_seed_indicators.get(f"volume_{tf}_percentile")
+                trades_seed_indicators = self._trades.seed_from_klines(
+                    tf, klines, volume_percentile=volume_seed_percentile
+                )
+                for key, val in trades_seed_indicators.items():
+                    self._registry.set(key, val)
+
                 logger.info(
                     "GeneralAccumulators warmup TF=%s: seeded %d bars (vol + trades)",
                     tf, len(klines),

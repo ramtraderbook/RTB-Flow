@@ -5,6 +5,8 @@ from datetime import datetime, timezone
 
 from backend.indicators.general.volume_profile import (
     VolumeProfileCalculator,
+    NakedVPOCTracker,
+    MAX_NAKED_VPOCS,
     _VPCalculator,
     _KlineVPCalculator,
 )
@@ -170,3 +172,59 @@ def test_vpoc_tie_at_profile_boundary_vah_val_ok() -> None:
     assert result["vah"] >= result["vpoc"], (
         f"VAH must be >= VPOC, got vah={result['vah']} vpoc={result['vpoc']}"
     )
+
+
+def test_4h_naked_vpocs_never_evict_1d_naked_vpoc() -> None:
+    """Ported from Nautilus (B2 fix): 4h naked VPOC churn must never evict a
+    1D naked VPOC — the two timeframes now have independent FIFOs instead of
+    sharing a single "daily" bucket."""
+    tracker = NakedVPOCTracker()
+
+    # Form the 1D naked VPOC FIRST.
+    tracker.add(
+        price=90_000.0,
+        timeframe="1D",
+        date_formed="2026-03-01T00:00:00+00:00",
+        volume=100.0,
+    )
+
+    # Now interleave many MORE 4h naked VPOCs than the "4h" cap — far more
+    # than would ever fit in a single shared FIFO(30) alongside the 1D
+    # entry above.
+    n_4h = MAX_NAKED_VPOCS["4h"] * 3
+    for i in range(n_4h):
+        tracker.add(
+            price=85_000.0 + i,
+            timeframe="4h",
+            date_formed=f"2026-03-02T{i % 24:02d}:00:00+00:00",
+            volume=10.0,
+        )
+
+    by_cat = tracker.get_all_by_category()
+
+    # The 1D naked VPOC must still be present — untouched by 4h eviction
+    # pressure — because it now lives in its OWN "daily" FIFO, independent
+    # from the "4h" FIFO.
+    daily_prices = [v["price"] for v in by_cat["daily"]]
+    assert 90_000.0 in daily_prices, (
+        "1D naked VPOC was evicted by 4h VPOC churn — storage is not "
+        "independent (B2 regression)"
+    )
+    assert len(by_cat["daily"]) == 1
+
+    # The "4h" FIFO itself respects its own cap independently.
+    assert len(by_cat["4h"]) == MAX_NAKED_VPOCS["4h"]
+
+    # Public "naked_vpocs_daily" output must still fold 4h+1D together
+    # (external contract unchanged) — verified via VolumeProfileCalculator.
+    calc = VolumeProfileCalculator()
+    calc._naked = tracker
+    calc._current_price = 90_000.0
+    calc._current_ts_ms = 1_773_100_800_000  # 2026-03-10 (>= all date_formed above)
+    result = calc.get_indicators()
+    merged_prices = {v["price"] for v in result["naked_vpocs_daily"]}
+    assert 90_000.0 in merged_prices, (
+        "naked_vpocs_daily public output must still include the 1D VPOC "
+        "even though storage is split internally"
+    )
+    assert len(result["naked_vpocs_daily"]) == 1 + MAX_NAKED_VPOCS["4h"]

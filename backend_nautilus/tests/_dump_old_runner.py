@@ -10,7 +10,7 @@ DAY        = '2026-03-10'
 STRAT_NAME = '05152026_diagnostic_vwap_tap_fidelity'
 STRAT_DIR  = os.path.join(MASTER_ROOT, "backend/signals/strategies")
 DATA_DIR   = os.path.join(MASTER_ROOT, "data")
-OUT_FILE   = 'C:\\Users\\ramir\\Desktop\\RTB-Flow-nautilus\\backend_nautilus\\tests\\_dump_old.json'
+OUT_FILE   = 'C:\\Users\\ramir\\Desktop\\RTB-Flow-v1.0\\.claude\\worktrees\\audit+indicators-reaudit\\backend_nautilus\\tests\\_dump_old.json'
 REPLAY_START_MS = 1773100800000
 MAX_CAPTURES = 5
 

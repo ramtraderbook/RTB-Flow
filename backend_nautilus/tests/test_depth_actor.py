@@ -320,6 +320,61 @@ class TestSimTimeThrottle:
         assert registry.get("dom_bid_total") != "SENTINEL"
 
 
+class TestDuplicatePriceSumsInsteadOfLastWins:
+    """C4: `_build_dom_aggregate` must SUM qty for duplicate prices in the
+    input arrays, matching the sibling actors' `_build_population`/loop idiom
+    (wall_actor.py/stacking_actor.py) — a plain `dict(zip(prices, qtys))`
+    would silently drop all but the LAST qty for a repeated price instead of
+    aggregating it. Immaterial today (bucketed $100 prices are unique per
+    snapshot) but latent — this locks the aggregation contract regardless."""
+
+    def test_duplicate_bid_price_sums_qty_not_last_wins(self):
+        registry = RegistryAdapter()
+        actor = DepthSnapshotActor(registry=registry)
+
+        snap = _snapshot(
+            1_768_000_000_000,
+            bid_prices=[70200.0, 70200.0, 70100.0],
+            bid_qtys=[1.0, 2.0, 0.5],
+            ask_prices=[70300.0],
+            ask_qtys=[2.0],
+            mark_price=70250.0,
+        )
+        actor.on_data(snap)
+
+        levels = registry.get("dom_levels")
+        level_70200 = next(lvl for lvl in levels if lvl["price"] == 70200.0)
+        assert level_70200["bid_qty"] == pytest.approx(3.0), (
+            "duplicate bid price 70200.0 (qtys 1.0 + 2.0) must SUM to 3.0, "
+            "not last-wins to 2.0"
+        )
+        assert registry.get("dom_bid_total") == pytest.approx(1.0 + 2.0 + 0.5)
+
+    def test_duplicate_ask_price_sums_qty_not_last_wins(self):
+        registry = RegistryAdapter()
+        actor = DepthSnapshotActor(registry=registry)
+
+        snap = _snapshot(
+            1_768_000_000_000,
+            bid_prices=[70200.0],
+            bid_qtys=[1.0],
+            ask_prices=[70300.0, 70300.0, 70400.0],
+            ask_qtys=[2.0, 1.5, 1.0],
+            mark_price=70250.0,
+        )
+        actor.on_data(snap)
+
+        levels = registry.get("dom_levels")
+        level_70300 = next(lvl for lvl in levels if lvl["price"] == 70300.0)
+        assert level_70300["ask_qty"] == pytest.approx(3.5), (
+            "duplicate ask price 70300.0 (qtys 2.0 + 1.5) must SUM to 3.5, "
+            "not last-wins to 1.5"
+        )
+        assert registry.get("dom_ask_total") == pytest.approx(2.0 + 1.5 + 1.0)
+        # dom_best_ask qty must reflect the SUMMED qty at the best ask price.
+        assert registry.get("dom_best_ask") == {"price": 70300.0, "qty": pytest.approx(3.5)}
+
+
 class TestNoWallClock:
     def test_no_wall_clock_calls_in_depth_actor_source(self):
         import backend_nautilus.indicators.depth.depth_actor as mod

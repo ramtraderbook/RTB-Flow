@@ -476,6 +476,60 @@ class TestUnderMinEntries:
 
 
 # ---------------------------------------------------------------------------
+# Test 12 — B4: get_all_indicators() baseline window parity vs actor path
+# ---------------------------------------------------------------------------
+
+class TestGetAllIndicatorsBaselineParity:
+    def test_get_all_indicators_percentile_matches_actor_path(self):
+        """B4: VolumeAnalyzer.get_all_indicators()'s percentile/zscore/avg
+        must match update_bar()'s (`_compute_indicators`'s) baseline window
+        EXACTLY for the same underlying history — both must exclude the
+        current/last value from the baseline (`window[:-1]`), not include
+        it. Before the fix, get_all_indicators() used `history[-lookback:]`
+        (last value INCLUDED in its own baseline), a latent parity trap
+        that would diverge from the actor path the moment this query-only
+        method got wired up to anything."""
+        tf = "5m"
+        min_entries = VOL_MIN_ENTRIES[tf]
+
+        rng = random.Random(2026)
+        volumes = [round(rng.uniform(0.5, 10.0), 4) for _ in range(min_entries + 20)]
+
+        analyzer = VolumeAnalyzer()
+        for v in volumes[:-1]:
+            analyzer.update_bar(tf, v)
+
+        # Actor-path indicators for the FINAL bar (mutates history via
+        # update_bar, baseline is everything BEFORE this last bar).
+        actor_path_ind = analyzer.update_bar(tf, volumes[-1])
+
+        # Now build an independent analyzer with the SAME full history
+        # already closed (including the last bar), and query it via
+        # get_all_indicators() WITHOUT calling update_bar() again — this
+        # exercises the query-only path over identical underlying state.
+        query_analyzer = VolumeAnalyzer()
+        for v in volumes:
+            query_analyzer._history[tf].append(v)
+        query_ind = query_analyzer.get_all_indicators(tf)
+
+        for key in (
+            f"volume_{tf}_percentile",
+            f"volume_{tf}_zscore",
+            f"volume_{tf}_avg",
+        ):
+            a_val = actor_path_ind[key]
+            q_val = query_ind[key]
+            assert a_val is not None and q_val is not None, (
+                f"{key}: expected both non-None, actor={a_val!r} query={q_val!r}"
+            )
+            assert abs(float(a_val) - float(q_val)) < 1e-9, (
+                f"{key} mismatch: actor_path={a_val} query_path={q_val} "
+                "(get_all_indicators baseline window diverges from the "
+                "actor path — B4 regression)"
+            )
+
+
+# ---------------------------------------------------------------------------
 # Test 11 — G-A-001: replay_start_ms lookahead guard
 # ---------------------------------------------------------------------------
 
@@ -544,6 +598,58 @@ class TestReplayStartMsLookaheadGuard:
         assert max(bounded_hist) <= max_allowed_volume + 1e-6, (
             f"Bounded seed leaked a kline at/after replay_start_ms: "
             f"max_bounded_bar={max(bounded_hist)} > max_allowed={max_allowed_volume}"
+        )
+
+    def test_seed_publishes_indicators_immediately_no_gap(self, tmp_path):
+        """B3: `seed_from_klines()` on both VolumeAnalyzer and
+        TradeActivityAnalyzer RETURNS a computed-indicators dict for the
+        last seeded bar — but `_seed_all()` used to DISCARD both return
+        values, so `volume_{tf}_*`/`trades_{tf}_*` published None (registry
+        never `.set()`) for up to one full TF period after seeding, despite
+        seed history already being present. After `_seed_all()` alone (no
+        live bar closed yet), the registry must already reflect the seeded
+        stats — mirroring how on_bar() publishes."""
+        n_rows = 11000  # -> 733 15m bars, > MIN_ENTRIES["15m"]=672
+        klines_dir = tmp_path / "btcusdt" / "klines_1m"
+        klines_dir.mkdir(parents=True)
+
+        open_times = [1_735_689_600_000 + i * 60_000 for i in range(n_rows)]
+        df = pd.DataFrame({
+            "open_time": open_times,
+            "open": [68000.0] * n_rows,
+            "high": [68100.0] * n_rows,
+            "low": [67900.0] * n_rows,
+            "close": [68050.0] * n_rows,
+            "volume": [5.0] * n_rows,
+            "close_time": [t + 59999 for t in open_times],
+            "quote_volume": [340000.0] * n_rows,
+            "trades": [100] * n_rows,
+            "taker_buy_volume": [2.5] * n_rows,
+            "taker_buy_quote_volume": [170000.0] * n_rows,
+        })
+        df.to_parquet(klines_dir / "seed.parquet", index=False)
+
+        actor, registry, clock = _make_actor(data_dir=str(tmp_path), trader_id="GEN-SEED-NO-GAP")
+        _start_actor_no_warmup(actor)  # bypass on_start()'s own seed call
+        actor._seed_all()  # seed from parquet — NO live bar closed after this
+
+        # Registry must already carry the seeded volume/trades stats for
+        # 15m, straight off _seed_all() — no need to wait for the first
+        # live bar close.
+        pct = registry.get("volume_15m_percentile")
+        assert pct is not None, (
+            "volume_15m_percentile is None immediately after _seed_all() — "
+            "the seed indicator dict was discarded instead of published "
+            "(B3 regression)"
+        )
+        raw_vol = registry.get("volume_15m")
+        assert raw_vol is not None, "volume_15m (raw) should be published immediately after seeding"
+
+        trades_raw = registry.get("trades_15m")
+        assert trades_raw is not None, (
+            "trades_15m is None immediately after _seed_all() — the "
+            "TradeActivityAnalyzer seed indicator dict was discarded "
+            "instead of published (B3 regression)"
         )
 
     def test_double_seed_is_idempotent(self, tmp_path):
