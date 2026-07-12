@@ -132,6 +132,59 @@ Check data availability:
 | `--cache-dir` | `data/nautilus_indicator_cache/btcusdt_precise` | Applies to `--use-nautilus-cache` |
 | `--use-catalog` | Off | Pre-converted catalog mode, if applicable |
 | `--catalog-dir` | `data/nautilus_catalog/btcusdt` | Applies to `--use-catalog` |
+| `--no-liquidation-halt` | Off (halt is on by default) | Disables the bar-close maintenance-margin liquidation halt (v1, `nautilus_trade_fill` only — see "Liquidation Halt" below). Rollback/debug escape hatch; no-op on non-liquidating runs either way. |
+
+### Liquidation Halt (bar-close v1, native lane only)
+
+`nautilus_trade_fill` runs enforce a **maintenance-margin liquidation halt**
+on every 5m bar: after the bar's normal SL/TP/condition exit loop runs, if a
+position remains open AND the bar's worst-case intrabar price (`bar.low` for
+LONG, `bar.high` for SHORT — a documented **last-price proxy**, no mark-price
+series exists in the backtester) breached the position's cross-margin
+liquidation price, the position is force-closed at that price
+(`exit_reason="liquidation"`).
+
+This is a **best-effort conservative bar-close model**, NOT a full intrabar
+`SimulatedExchange` liquidation-order rewrite (that is a deferred fast-follow
+— see `openspec/changes/2026-07-12-nautilus-liquidation-halt/design.md`). It
+reliably catches the case where the worst price breaches the liquidation
+price and the position survives the bar via no exit path. Two residual
+intrabar-ordering cases it cannot fully resolve — a TP filling right after a
+liquidation-level breach ("TP-escape"), and a same-bar entry dipping through
+and recovering — are disclosed via the `breach_but_escaped` counter in the
+run report, not silently dropped.
+
+Key report fields:
+
+- `liquidation_halts` (metrics.json) — count of forced liquidation closes
+  this run. This is the authoritative "a halt occurred" signal, NOT the
+  depletion `liquidated` flag (a cross liquidation leaves residual account
+  equity above zero, so `liquidated` can stay `False` even with
+  `liquidation_halts > 0`).
+- `breach_but_escaped` (metrics.json + printed report) — bars where the
+  worst price breached the liquidation price but the halt did not fire
+  (TP/SL/condition exit escaped it, an in-flight exit stood the check down,
+  or the entry-bar restriction declined). Metric-only, no ledger effect.
+- `liquidation_modeled` — `True` when the halt path was actually enabled for
+  a native run (was previously hardcoded `False`).
+
+The MMR tier table (`backend_nautilus/backtest/data/binance_btcusdt_usdtm_mmr.json`)
+is a versioned, auditable seed of Binance's published BTCUSDT USDT-M
+schedule — **verify it against the live Binance schedule before trusting
+results on high-leverage or large-notional runs** (the file is flagged
+`_verify_against_live_binance: true` until an owner confirms it). Scope:
+native lane (`nautilus_trade_fill`) only; the compat lane (`TradeSimulator`)
+has no halt yet (separate fast-follow, see the design's "Parity" section for
+the wide-excursion parity-fixture exclusion note — now enforced
+programmatically: a `--parity-report` run whose native lane fired a
+liquidation halt is EXCLUDED from strict trade_count/win_rate parity, not
+silently scored against it).
+
+**Liquidation exit-cost disclosure (v1):** the force-close fill's fee is
+modeled as the plain taker fee (same rate as a normal market exit) —
+Binance's separate, typically higher liquidation-clearance fee is NOT
+modeled, so residual post-halt equity is slightly optimistic. Modeling the
+real clearance fee is a follow-up.
 
 ---
 

@@ -86,3 +86,9 @@ class BacktestConfig:
     imbalance_warmup_enabled: bool = False
     imbalance_warmup_lookback_days: int = 0
     imbalance_warmup_trades: Optional[List[dict[str, Any]]] = None
+
+    # Bar-close maintenance-margin liquidation halt (native lane only, v1 —
+    # see openspec/changes/2026-07-12-nautilus-liquidation-halt/design.md).
+    # Default on: no-op on non-liquidating runs (bit-exact), so leaving it on
+    # is safe. CLI: `--no-liquidation-halt` flips this False for rollback/debug.
+    liquidation_halt_enabled: bool = True
