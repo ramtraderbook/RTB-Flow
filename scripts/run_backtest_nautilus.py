@@ -2199,7 +2199,7 @@ def main() -> None:
         __slots__ = (
             "pnl_net", "is_winner", "entry_fee", "exit_fee",
             "convergence_score", "market_mode", "exit_reason",
-            "duration_seconds",
+            "duration_seconds", "capital_at_entry",
         )
 
         def __init__(self, d: dict):
@@ -2211,6 +2211,9 @@ def main() -> None:
             self.market_mode = d.get("market_mode") or ""
             self.exit_reason = d.get("exit_reason") or ""
             self.duration_seconds = d.get("duration_seconds")
+            # follow-up #2: per-trade compounding base (None → metrics uses initial_capital)
+            _cae = d.get("capital_at_entry")
+            self.capital_at_entry = _safe_float(_cae) if _cae is not None else None
 
     metrics_input_trades = [t for t in all_trades if t.get("status") != "OPEN"]
     if config.execution_mode == "nautilus_trade_fill":

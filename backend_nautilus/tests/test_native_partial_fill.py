@@ -53,6 +53,46 @@ def test_strategy_owns_native_event_ledger_and_preserves_trade_history_alias() -
     assert strategy.native_position_events is strategy._native_ledger.position_events
 
 
+def test_followup2_entry_fill_records_capital_at_entry() -> None:
+    """Follow-up #2 (R3-001): drive the REAL entry-fill path and assert
+    capital_at_entry lands on the native trade dict as the rolling equity at entry."""
+    strategy = _build_strategy()
+    strategy._native_submitted_client_ids.add("CID-ENTRY")
+    strategy.on_order_filled(_fill_event(quantity=0.10, commission=0.02))
+
+    trade = strategy.native_trade_history[0]
+    # First trade opens at the initial capital (1000.0 from _build_strategy).
+    assert trade["capital_at_entry"] == 1_000.0
+    # And it survives into the metrics export.
+    exported = strategy.native_trades_for_metrics()[0]
+    assert exported["capital_at_entry"] == 1_000.0
+
+
+def test_followup2_partial_close_carries_capital_at_entry_to_remainder() -> None:
+    """R3-002: the remainder leg carries the SAME entry equity (not re-snapshotted)."""
+    strategy = _build_strategy()
+    strategy._native_submitted_client_ids.update({"CID-ENTRY", "CID-EXIT"})
+    strategy.on_order_filled(_fill_event(quantity=0.20, commission=0.04))
+    strategy._pending_native_exit_reason = "take_profit_1"
+    strategy._pending_native_exit = {
+        "intended_price": 83_700.0, "exit_price": 83_700.0,
+        "intended_time": 1_773_148_250_000_000_000, "close_pct": 50.0,
+    }
+    strategy.on_order_filled(
+        _fill_event(quantity=0.10, commission=0.02, order_side="SELL",
+                    client_order_id="CID-EXIT")
+    )
+    strategy.on_position_changed(
+        SimpleNamespace(ts_event=1_773_148_300_000_000_000, position_id="POS-1",
+                        signed_qty=0.10, avg_px_close=83_750.0, realized_pnl=6.25)
+    )
+    partial_trade = strategy.native_trade_history[0]
+    remaining_trade = strategy.native_trade_history[1]
+    # Both legs of one position normalize by the SAME entry equity (1000.0).
+    assert partial_trade["capital_at_entry"] == 1_000.0
+    assert remaining_trade["capital_at_entry"] == 1_000.0
+
+
 def test_entry_partial_fills_aggregate_into_one_native_trade_row() -> None:
     strategy = _build_strategy()
     strategy._native_submitted_client_ids.add("CID-ENTRY")
