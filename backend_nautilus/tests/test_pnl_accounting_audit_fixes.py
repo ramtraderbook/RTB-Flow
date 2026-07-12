@@ -444,6 +444,43 @@ def test_f9_calmar_is_inf_for_profitable_zero_drawdown():
     assert m["calmar_ratio"] == float('inf')
 
 
+def test_f2_mtm_drawdown_captures_intra_trade_excursion():
+    """RONDA 5 F-2: a LONG open position drawing down to bar.low mid-hold registers
+    an MTM drawdown the realized (closed-trade) curve is blind to."""
+    strat = _build_strategy()
+    strat._native_current_equity = 1000.0
+    strat._native_mtm_peak_equity = 1000.0
+    strat._native_max_mtm_drawdown_pct = 0.0
+    strat._native_max_mtm_drawdown_abs = 0.0
+    strat._native_open_trade = {
+        "entry_price": 100.0, "entry_quantity": 1.0, "entry_side": "BUY",
+    }
+    # Bar dips to 90 (worst) and peaks at 105 (best) while the position is open.
+    strat._update_mtm_drawdown(bar_low=90.0, bar_high=105.0)
+    # peak = 1000 + (105-100) = 1005; worst mtm = 1000 + (90-100) = 990; dd = 15.
+    assert abs(strat._native_max_mtm_drawdown_abs - 15.0) < 1e-9
+    assert abs(strat._native_max_mtm_drawdown_pct - (15.0 / 1005.0 * 100.0)) < 1e-9
+
+
+def test_f2_mtm_drawdown_short_direction_and_flat_noop():
+    strat = _build_strategy()
+    strat._native_current_equity = 1000.0
+    strat._native_mtm_peak_equity = 1000.0
+    strat._native_max_mtm_drawdown_pct = 0.0
+    strat._native_max_mtm_drawdown_abs = 0.0
+    # SHORT: worst is at bar.high. entry 100, high 108 → worst unreal -8.
+    strat._native_open_trade = {
+        "entry_price": 100.0, "entry_quantity": 1.0, "entry_side": "SELL",
+    }
+    strat._update_mtm_drawdown(bar_low=98.0, bar_high=108.0)
+    assert strat._native_max_mtm_drawdown_abs > 0.0  # SHORT DD registered
+    # Flat (no open trade) is a no-op.
+    strat._native_open_trade = None
+    before = strat._native_max_mtm_drawdown_abs
+    strat._update_mtm_drawdown(bar_low=1.0, bar_high=1e9)
+    assert strat._native_max_mtm_drawdown_abs == before
+
+
 def test_f11_by_convergence_score_surfaces_cs_zero():
     """CS 0 (previously hidden by range(1,6)) now appears — a data-anomaly tell."""
     initial = 1000.0

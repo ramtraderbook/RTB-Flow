@@ -330,6 +330,15 @@ class YAMLSignalStrategy(Strategy):
         # un-booked — an exact boolean instead of the measure-zero-fragile
         # `_native_last_realized_pnl == 0.0` float comparison.
         self._native_position_snapshot_fired: bool = False
+        # F-2 (RONDA 5): mark-to-market intra-trade drawdown, sampled at 5m-bar
+        # granularity while a position is OPEN (worst intra-bar unrealized equity via
+        # bar.low for LONG / bar.high for SHORT). SEPARATE from the realized equity
+        # curve — total_pnl and the realized drawdown are untouched — so it discloses
+        # the peak-to-trough risk the closed-trade curve is blind to, without changing
+        # any money metric. Deterministic (bar.low/high are sim data).
+        self._native_mtm_peak_equity: float = self._native_current_equity
+        self._native_max_mtm_drawdown_pct: float = 0.0
+        self._native_max_mtm_drawdown_abs: float = 0.0
         # Follow-up fix (nautilus/native-bracket-exits/multislice-pnl-inflation-bug,
         # mem #2471 re-review): tracks position_ids that already emitted the
         # "no typed cache lookup available, falling back to immediate finalize"
@@ -934,6 +943,11 @@ class YAMLSignalStrategy(Strategy):
             # first bar is skipped, the synthetic-close helper falls back safely.
             self._last_bar_close_price = float(bar.close)
             self._last_bar_close_ms = float(now_ms)
+
+            # F-2 (RONDA 5): sample the intra-trade MTM drawdown from this bar's
+            # low/high while a position is open (no-op when flat). Separate from the
+            # realized equity curve — pure risk disclosure, no money metric changes.
+            self._update_mtm_drawdown(float(bar.low), float(bar.high))
 
             # ── Exit loop (FR-EXIT-1): BEFORE _evaluate ─────────────────────
             # Check SL/TP/trailing with seg_low → seg_high → seg_close (LOW FIRST
@@ -3609,6 +3623,11 @@ class YAMLSignalStrategy(Strategy):
         # meaningless negative quantity and corrupt the sizing ledger.
         self._native_current_equity = max(self._native_current_equity, 0.0)
         self._native_peak_equity = max(self._native_peak_equity, self._native_current_equity)
+        # F-2: the MTM peak also tracks realized highs (flat periods contribute their
+        # realized equity as the running high-water mark for the intra-trade DD).
+        self._native_mtm_peak_equity = max(
+            self._native_mtm_peak_equity, self._native_current_equity
+        )
         # FIX 1: store drawdown_pct NEGATIVE to match simulator convention
         # (metrics.py filters p["drawdown_pct"] < 0 to find drawdown points).
         # 0.0 at peak, negative below peak.
@@ -3626,6 +3645,43 @@ class YAMLSignalStrategy(Strategy):
                 "drawdown_pct": drawdown_pct,
             }
         )
+
+    def _update_mtm_drawdown(self, bar_low: float, bar_high: float) -> None:
+        """F-2 (RONDA 5): update the mark-to-market intra-trade drawdown from a 5m
+        bar while a native position is OPEN.
+
+        The realized equity curve only snapshots at closes, so max_drawdown is blind
+        to a position that draws down mid-hold and recovers before the close. Here we
+        sample the WORST intra-bar unrealized equity (LONG → bar.low, SHORT → bar.high)
+        and the BEST (the opposite extreme) against the open position's entry, and
+        track the deepest peak-to-trough MTM dip. Backtest-only, deterministic
+        (bar extremes are sim data); does NOT touch realized equity/PnL.
+        """
+        ot = self._native_open_trade
+        if ot is None:
+            return
+        entry_price = self._native_float(ot.get("entry_price"))
+        qty = self._native_float(ot.get("entry_quantity"))
+        if entry_price <= 0.0 or qty <= 0.0:
+            return
+        direction = self._native_direction_from_side(ot.get("entry_side"))
+        if direction == "SHORT":
+            worst_unreal = (entry_price - bar_high) * qty
+            best_unreal = (entry_price - bar_low) * qty
+        else:  # LONG (default)
+            worst_unreal = (bar_low - entry_price) * qty
+            best_unreal = (bar_high - entry_price) * qty
+        realized = self._native_current_equity
+        mtm_high = realized + best_unreal
+        mtm_low = realized + worst_unreal
+        self._native_mtm_peak_equity = max(self._native_mtm_peak_equity, mtm_high)
+        if self._native_mtm_peak_equity > 0.0:
+            dd_abs = self._native_mtm_peak_equity - mtm_low
+            dd_pct = dd_abs / self._native_mtm_peak_equity * 100.0
+            if dd_abs > self._native_max_mtm_drawdown_abs:
+                self._native_max_mtm_drawdown_abs = dd_abs
+            if dd_pct > self._native_max_mtm_drawdown_pct:
+                self._native_max_mtm_drawdown_pct = dd_pct
 
     @staticmethod
     def _sum_native_values(left: Any, right: Any) -> Any:

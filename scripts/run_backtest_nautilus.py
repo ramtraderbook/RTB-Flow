@@ -848,6 +848,15 @@ def _build_report_text(
         *(["Funding:        NOT MODELED (perp funding excluded -- PnL optimistic "
            "on holds crossing 8h settlement)"]
           if m.get("funding_modeled") is False else []),
+        # F-3: no execution-layer liquidation model (equity floored at 0, no
+        # maintenance-margin halt). Disclose per-run.
+        *(["Liquidation:    NOT MODELED (equity floored at 0; no maintenance-margin "
+           "halt -- a margin breach mid-hold is not enforced)"]
+          if m.get("liquidation_modeled") is False else []),
+        *(["[MARGIN-BREACH] Intra-trade MTM drawdown >= initial capital: this run "
+           "likely could NOT have happened on the venue (real liquidation would "
+           "have closed the position). Treat PnL as fiction."]
+          if m.get("mtm_liquidation_breach") else []),
         "-" * 30 + " WIN/LOSS " + "-" * 20,
         f"Win Rate:       {m.get('win_rate', 0):.1f}%",
         f"Winners:        {m.get('winners', 0)} | Losers: {m.get('losers', 0)}",
@@ -861,11 +870,18 @@ def _build_report_text(
         # labels are the widest, so the shorter siblings pad up to that column
         # (labels are 20 chars + 1 space; value starts at col 22) instead of the
         # DD$ lines jutting past everything else. Purely cosmetic — no values change.
-        f"Max Drawdown:        {fmt_pct(-m.get('max_drawdown_pct', 0))}",
+        f"Max Drawdown:        {fmt_pct(-m.get('max_drawdown_pct', 0))} (realized/closed-trade)",
         # B2: max_drawdown_abs is the $ gap AT the worst-% point; max_drawdown_abs_peak
         # is the deepest $ dip anywhere on the curve (may be at a higher peak / smaller %).
         f"Max DD $ (@worst %): ${m.get('max_drawdown_abs', 0):,.2f}",
         f"Max DD $ (peak):     ${m.get('max_drawdown_abs_peak', 0):,.2f}",
+        # F-2: intra-trade MTM drawdown (5m granularity) — the true peak-to-trough
+        # risk the realized curve above is blind to. Shown only when the native lane
+        # computed it (present + non-zero). "Max Drawdown" above stays realized so
+        # historical comparisons are unchanged.
+        *([f"Max DD (MTM 5m):     {fmt_pct(-m.get('max_drawdown_pct_mtm', 0))} "
+           f"(-${m.get('max_drawdown_abs_mtm', 0):,.2f}) intra-trade"]
+          if m.get("max_drawdown_pct_mtm") else []),
         f"Max wins consec.:    {m.get('max_consecutive_wins', 0)}",
         f"Max loss consec.:    {m.get('max_consecutive_losses', 0)}",
         "-" * 30 + " RATIOS " + "-" * 22,
@@ -1049,6 +1065,16 @@ def _annotate_native_execution_metrics(
     metrics["native_total_trades_exported"] = len(all_trades)
     metrics["native_closed_trades_for_metrics"] = closed_trades_for_metrics
     metrics["native_open_trades"] = len(all_trades) - closed_trades_for_metrics
+    # F-2 (RONDA 5): intra-trade mark-to-market drawdown (5m-bar granularity), a
+    # RISK disclosure the realized/closed-trade max_drawdown is blind to. It is
+    # >= the realized max_drawdown whenever any position drew down mid-hold and
+    # recovered before its close. Separate figure — total_pnl untouched.
+    metrics["max_drawdown_pct_mtm"] = _safe_float(
+        getattr(strategy, "_native_max_mtm_drawdown_pct", 0.0)
+    )
+    metrics["max_drawdown_abs_mtm"] = _safe_float(
+        getattr(strategy, "_native_max_mtm_drawdown_abs", 0.0)
+    )
     # Fidelity diagnostic: how often SL and TP coexisted inside the same 5m bar
     # (the intrabar-exit ambiguity native bracket orders resolve). A high pct means
     # the bar-level exit heuristic is deciding many outcomes that real tick ordering
@@ -2212,6 +2238,19 @@ def main() -> None:
     # (documented spikes to 0.1-1%/8h). Modeling real funding settlement is a
     # separate follow-up; this is disclosure only.
     metrics["funding_modeled"] = False
+    # F-3 (RONDA 5, safe metrics-layer): the venue has NO liquidation model — equity
+    # is floored at 0 post-hoc and execution never halts at a maintenance-margin
+    # breach. Disclose it per-run (like funding). Additionally, leverage the F-2
+    # intra-trade MTM drawdown to flag when a position WOULD have been liquidated
+    # mid-hold: if the deepest MTM dip meets/exceeds the initial capital, the run is
+    # likely physically unreachable on the venue (the real position would have been
+    # liquidated before recovering). A full execution-layer maintenance-margin halt
+    # is a deferred SDD follow-up.
+    metrics["liquidation_modeled"] = False
+    _mtm_dd_abs = _safe_float(metrics.get("max_drawdown_abs_mtm"))
+    metrics["mtm_liquidation_breach"] = bool(
+        _mtm_dd_abs > 0.0 and _mtm_dd_abs >= float(args.capital)
+    )
     # F9: 3-way reconciliation control (WARN-ONLY). Recomputes final_capital from
     # the INDEPENDENT trade ledger and flags any silent divergence from the
     # equity-derived figure (the exact failure mode F1/F3 address). It does NOT

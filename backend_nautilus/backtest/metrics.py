@@ -353,16 +353,25 @@ class BacktestMetrics:
         # section, and reused here.)
         max_stagnation_days = 0.0
         stagnation_start_ts = None
+        _sf2 = BacktestMetrics._safe_float  # F-8: None-safe timestamp/dd access
         for point in equity_curve:
-            if point["drawdown_pct"] < 0:
+            ts = _sf2(point.get("timestamp"))
+            if _sf2(point.get("drawdown_pct")) < 0:
                 if stagnation_start_ts is None:
-                    stagnation_start_ts = point["timestamp"]
-                duration_days = (
-                    point["timestamp"] - stagnation_start_ts
-                ) / _per_day(point["timestamp"])
+                    stagnation_start_ts = ts
+                duration_days = (ts - stagnation_start_ts) / _per_day(ts)
                 if duration_days > max_stagnation_days:
                     max_stagnation_days = duration_days
             else:
+                # F-10 (RONDA 5): a sparse curve can jump from an underwater point
+                # straight to the recovery point (new high). Count the FULL time
+                # underwater — up to and INCLUDING this recovery point — before
+                # resetting, otherwise the tail (last DD → recovery) is dropped and
+                # a long stagnation reads as ~0 on a low-resolution curve.
+                if stagnation_start_ts is not None:
+                    duration_days = (ts - stagnation_start_ts) / _per_day(ts)
+                    if duration_days > max_stagnation_days:
+                        max_stagnation_days = duration_days
                 stagnation_start_ts = None
 
         # Comisiones
