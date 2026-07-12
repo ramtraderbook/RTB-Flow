@@ -354,6 +354,11 @@ def _load_state() -> dict:
             state.setdefault("rss_recycle_count", 0)
             state.setdefault("supervisor_heartbeat_at", None)
             state.setdefault("supervisor_heartbeat_pid", None)
+            # H1: última sospecha de suspensión/caída del host detectada por
+            # _detect_heartbeat_gap. Es HISTORIAL (no session-scoped): jamás
+            # se resetea en _stamp_session_boot, solo lo escribe
+            # _report_detected_gap cuando encuentra un gap real.
+            state.setdefault("last_detected_gap", None)
             return state
         except Exception:
             pass
@@ -385,6 +390,7 @@ def _load_state() -> dict:
         "rss_recycle_count": 0,
         "supervisor_heartbeat_at": None,
         "supervisor_heartbeat_pid": None,
+        "last_detected_gap": None,
     }
 
 
@@ -931,6 +937,96 @@ def _supervisor_heartbeat_beyond_disown(state: dict, pid: int) -> bool:
         return True
     # A future-skewed beat (age < 0) is by definition recent, not beyond.
     return age > SUPERVISOR_DISOWN_STALE_S
+
+
+# H1: sospecha de suspensión/caída del host. Reutiliza la MISMA ventana
+# churn-safe que la vouching de heartbeat de arriba (190s por defecto) — un
+# gap más chico que eso es indistinguible de un ciclo de health-check normal
+# o de un restart de backend en curso (C5 ya cubre ese caso).
+GAP_DETECT_THRESHOLD_S = SUPERVISOR_LOOP_HEARTBEAT_STALE_S
+
+# Un gap más ancho que esto es sospechoso de ser un timestamp corrupto (reloj
+# reseteado a epoch, o un valor basura) en vez de una suspensión real — se
+# REPORTA igual (nunca se silencia: un gap real de 6.5h tiene que verse) pero
+# el caller lo loguea con una advertencia adicional de "posible corrupción".
+GAP_ABSURD_S = 30 * 86400  # 30 días
+
+
+def _detect_heartbeat_gap(
+    state: dict, now: datetime,
+) -> tuple[datetime, datetime, float] | None:
+    """Detecta un salto sospechoso entre el heartbeat PREVIO persistido y ``now``
+    (fixes H1 — el supervisor no tenía forma de notar que él mismo dejó de latir,
+    p.ej. porque el host Windows entró en suspensión y todo el stack murió de golpe).
+
+    Debe llamarse ANTES de ``_stamp_session_boot(state)`` — ese sella un heartbeat
+    NUEVO y pisa el que esta función necesita leer. Ver la integración en
+    ``_run_supervisor_loop``.
+
+    No hace I/O ni logging — es pura para ser test-eable de forma directa; el
+    caller (``_report_detected_gap``) decide qué loguear y qué persistir.
+
+    Retorna ``(last_beat, now, gap_s)`` cuando el gap es sospechoso, o ``None``:
+      - sin heartbeat previo (primer arranque de siempre, o estado corrupto).
+      - heartbeat no parseable (mismo criterio que ``_supervisor_heartbeat_age_s``:
+        ``fromisoformat`` + coerción naive→UTC).
+      - ``gap_s < GAP_DETECT_THRESHOLD_S`` (churn normal, no una caída real).
+      - ``gap_s < 0`` (heartbeat en el futuro — reloj ajustado o estado corrupto;
+        NUNCA se reporta como gap real, solo advertencia de clock-jump).
+
+    Un gap absurdamente grande (``> GAP_ABSURD_S``) SÍ se retorna (nunca se
+    suprime) — el caller decide agregar el flag de "posible timestamp corrupto"
+    a partir de ``gap_s``, esta función no filtra por tamaño superior.
+    """
+    raw = state.get("supervisor_heartbeat_at")
+    if not raw:
+        return None
+    try:
+        last_beat = datetime.fromisoformat(raw)
+    except (ValueError, TypeError):
+        return None
+    if last_beat.tzinfo is None:
+        last_beat = last_beat.replace(tzinfo=timezone.utc)
+
+    gap_s = (now - last_beat).total_seconds()
+
+    if gap_s < 0:
+        logger.warning(
+            "heartbeat futuro — reloj ajustado o estado corrupto "
+            "(último latido %s, ahora %s)", last_beat.isoformat(), now.isoformat(),
+        )
+        return None
+    if gap_s < GAP_DETECT_THRESHOLD_S:
+        return None
+    return (last_beat, now, gap_s)
+
+
+def _report_detected_gap(state: dict, gap_info: tuple[datetime, datetime, float]) -> None:
+    """Loguea (WARNING, ancla grep-able) + persiste el gap detectado por
+    ``_detect_heartbeat_gap``. Llamar DESPUÉS de ``_stamp_session_boot`` (para
+    que el banner de boot salga primero en el log) pero con el ``gap_info`` ya
+    calculado ANTES del stamp — ver ``_run_supervisor_loop``.
+
+    Muta ``state["last_detected_gap"]`` y persiste (asume que el caller ya hizo
+    su propio ``_save_state`` en ``_stamp_session_boot``; esta función hace su
+    propio guardado adicional para no perder el campo si nada más lo persiste)."""
+    last_beat, now, gap_s = gap_info
+    gap_min = gap_s / 60.0
+    absurd = gap_s > GAP_ABSURD_S
+    logger.warning(
+        "⚠️ POSIBLE SUSPENSIÓN/CAÍDA DEL HOST DETECTADA — el supervisor no "
+        "latió durante %d min (%s → %s UTC). Posible pérdida de datos de "
+        "mercado en esa ventana.%s",
+        int(gap_min), last_beat.isoformat(), now.isoformat(),
+        " [gap absurdo — posible timestamp corrupto]" if absurd else "",
+    )
+    state["last_detected_gap"] = {
+        "gap_s": gap_s,
+        "from": last_beat.isoformat(),
+        "to": now.isoformat(),
+        "detected_at": _now_iso(),
+    }
+    _save_state(state)
 
 
 def _find_rtb_backend_pids(exclude_pid: int | None = None) -> list[int]:
@@ -2965,7 +3061,14 @@ def _run_supervisor_loop() -> None:
         signal.signal(signal.SIGBREAK, _on_stop_signal)
 
     state = _load_state()
+    # H1: detectar el gap ANTES de sellar un heartbeat nuevo — _stamp_session_boot
+    # pisa supervisor_heartbeat_at/_pid, así que este es el único momento en que
+    # el heartbeat PREVIO (potencialmente de antes de una suspensión del host)
+    # sigue siendo legible.
+    gap_info = _detect_heartbeat_gap(state, datetime.now(timezone.utc))
     _stamp_session_boot(state)  # sella session-scoped fields + banner de boot
+    if gap_info:
+        _report_detected_gap(state, gap_info)  # WARNING + persiste last_detected_gap
 
     last_status_log_ts = time.time()
 
@@ -3494,6 +3597,23 @@ def cmd_status() -> None:
         print(f" Supervisor:  🔴 PID {sup_pid} no encontrado (detenido)")
     else:
         print(" Supervisor:  ⚫ No iniciado")
+
+    # H1: última suspensión/caída del host detectada por _detect_heartbeat_gap.
+    last_gap = state.get("last_detected_gap")
+    if last_gap:
+        gap_min = int(last_gap.get("gap_s", 0) / 60)
+        gap_from = (last_gap.get("from") or "—")
+        gap_to = (last_gap.get("to") or "—")
+        try:
+            from_hhmm = datetime.fromisoformat(gap_from).strftime("%H:%M")
+            to_hhmm = datetime.fromisoformat(gap_to).strftime("%H:%M")
+            to_ddmm = datetime.fromisoformat(gap_to).strftime("%d-%m")
+            print(
+                f" Última interrupción detectada: {gap_min} min "
+                f"({from_hhmm} → {to_hhmm} UTC del {to_ddmm})"
+            )
+        except (ValueError, TypeError):
+            print(f" Última interrupción detectada: {gap_min} min ({gap_from} → {gap_to} UTC)")
 
     # Backend — en vez de asumir que responde /recorder/depth-hf/status,
     # verificamos ownership antes de consultar el recorder.
