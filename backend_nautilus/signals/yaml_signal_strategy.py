@@ -1598,7 +1598,9 @@ class YAMLSignalStrategy(Strategy):
 
         # B1: min_notional fail-closed, checked on the QUANTIZED qty. Binance
         # testnet/mainnet REJECTS an order whose notional (qty * price) is below
-        # the instrument's min_notional (10 USDT for BTCUSDT-PERP), but the
+        # the instrument's min_notional (the 100 USDT canonical floor enforced
+        # here via catalog_helpers.CANONICAL_BTCUSDT_MIN_NOTIONAL_USDT for
+        # BTCUSDT-PERP), but the
         # backtest/Sandbox SimulatedExchange would fill it — a backtest/paper vs
         # real divergence. Reject cleanly here (no order submitted, release the
         # locks, and — via the D1 move — do NOT consume the daily/cooldown

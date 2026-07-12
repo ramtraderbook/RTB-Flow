@@ -33,8 +33,8 @@ Nautilus is **ONE engine** (`BacktestEngine`) with **3 modes** you select via fl
 | Modo | What it does | How to invoke | Fidelity | Use for |
 |------|--------------|---------------|----------|---------|
 | **Cribado** (cache) | Filters fast from cached 5m snapshots. Only answers "does it generate signals?" — **NEVER trust PnL/WR** | `--use-nautilus-cache --execution-mode compat_fixed_slippage` | ❌ approximate, screening only | Narrowing thousands of candidates |
-| **Replay compat** | Ticks→indicators; fills via `TradeSimulator` | `--execution-mode compat_fixed_slippage` (no cache) | ⚠️ baseline/debug | Parity debugging / regression baseline |
-| **Replay Nautilus** | Ticks→indicators; fills from the `SimulatedExchange` | default (`--execution-mode nautilus_trade_fill`, no cache) | ✅ **faithful to paper/real** | Confirming PnL of finalists |
+| **Replay compat** | Ticks→indicators; fills via `TradeSimulator` | `--execution-mode compat_fixed_slippage` (no cache) | ⚠️ baseline/debug — see note below | Parity debugging / regression baseline |
+| **Replay Nautilus** | Ticks→indicators; fills from the `SimulatedExchange` | default (`--execution-mode nautilus_trade_fill`, no cache) | ✅ faithful to paper Sandbox · ⚠️ real-venue fidelity UNVALIDATED (no real-fill evidence yet — see `scripts/compare_fills_vs_backtest.py`) | Confirming PnL of finalists |
 
 **Ladder (always follow this):**
 
@@ -43,7 +43,7 @@ Cribado (filter candidates)  →  Replay Nautilus (validate finalist PnL)  →  
 ```
 
 - The **Cribado** PnL/WR is approximate by design (it evaluates at 5m-bar granularity, not tick-by-tick). Any cache-backed result is `SCREENING` — re-run finalists with a fresh **Replay Nautilus** (no cache flags) before claiming edge.
-- **Replay compat** exists only as a deterministic baseline for parity tests; it is not faithful to paper/real fills.
+- **Replay compat** exists only as a deterministic baseline for parity tests; it is not faithful to paper/real fills. It is a **fixed-slippage baseline, NOT a pessimistic floor**: `TradeSimulator` fills synchronously at the signal price with no next-tick drift, so it does not bound real execution from below — a live/real fill can still be worse than compat's number.
 
 > **Cribado cache warmup default: 14 → 60 days (ADR-0012).** `build_cache_nautilus.py --warmup-days` (and the mirrored defaults in `backend_nautilus/backtest/nautilus_cache.py` and `backend/api/cache_routes.py`) now default to **60**, not 14. Reason: `initialized ≠ converged` — recursive smoothers (EMA/Wilder RMA/MACD) stay cold-start-biased for ~3× their period, and in a chunk-built cache a 14d warmup let several medium-horizon keys (`atr_1D`, `rsi_1D`, `dmi_1D`, `sma_1D_50`, `ema_1D_20`, `keltner_1D_*`, `changepoint_*_4h`) publish chunk-boundary artifacts — `initialized == True` but the value's bias differed per chunk, a non-reproducible pseudo-signal. 60 days rescues those; it does NOT rescue the longest-lookback keys (`ema_4h_200`, `ema_1D_200`, `ema_1D_50`, `macd_1D`/`macd_signal_1D`/`macd_hist_1D`, `adx_1D`, `changepoint_prob_1D`/`changepoint_detected_1D`/`changepoint_run_length_1D` — these need 78–600d, explicitly out of scope), which stay MASKED and now honestly publish `None` in the cache instead of a biased value. Full per-key convergence table: `docs/ADR/ADR-0012-highTF-cache-convergence-mask.md`; masked-key list: `docs/BACKTEST_INDICATOR_TIERS.md`. **If you have an existing 14d-warmup cache, rebuild it** — the gate change bumps `code_hash`.
 
@@ -109,7 +109,7 @@ Check data availability:
 | `--capital N` | `500` | Initial capital in USDT |
 | `--leverage N` | `5` | Leverage multiplier |
 | `--slippage-pct N` | `0.01` | Slippage % per side |
-| `--fees-pct N` | `0.055` | Taker fee % (Binance futures default) |
+| `--fees-pct N` | `0.055` | Taker fee % (Binance futures default). `0.055`/`0.02` (maker, see `--maker-fees-pct` below) reflect Binance USDT-M **VIP0** tiers as of 2026-07 and are **NOT auto-synced** to the live fee schedule — verify against the account's real fee tier before promotion (the H3 comparison harness, `scripts/compare_fills_vs_backtest.py`, surfaces real commissions). |
 | `--symbol` | `btcusdt` | Symbol in lowercase |
 | `--data-dir PATH` | `data/` | Historical data root directory |
 | `--strategies-dir PATH` | `backend/signals/strategies/` | YAML strategies directory |

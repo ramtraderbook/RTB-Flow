@@ -858,6 +858,15 @@ under bracket mode; that is the exit-path stress the bar-close model cannot exer
 verify-report), `docs/NAUTILUS_BACKTESTER_USAGE.md` — "Latency Stress Sweep" and the
 `--native-bracket-exits` row.
 
+> **Promotion checklist item — do not skip:** before promoting a finalist,
+> read `metrics["exit_model"]` from its `metrics.json` (`"native_bracket"` vs
+> `"bar_close_heuristic"`). A `native_bracket` backtest PnL is NOT live-faithful
+> by itself — it is validated only up to criteria 1-3 above (paper structural
+> parity); criterion 4 (testnet fill-price fidelity) is what would make it
+> live-faithful, and per Default B that gate is still open. Do not treat a
+> `native_bracket` PnL as equivalent to what the LIVE path (which is pinned to
+> `bar_close_heuristic` regardless of the backtest flag) will actually produce.
+
 ---
 
 ## Anti-Patterns (Never Do These)

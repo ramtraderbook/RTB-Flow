@@ -734,6 +734,11 @@ class BacktestMetrics:
             if e_bps is not None and x_bps is not None:
                 roundtrip_bps.append(e_bps + x_bps)
         return {
+            # Additive, informational only: this whole block measures fill-price
+            # drift AFTER a signal already fired (intended decision price vs. the
+            # SimulatedExchange fill price) — it says nothing about signal timing,
+            # queue position on resting orders, or real-venue latency/rejects.
+            "scope": "post_signal_drift_only",
             "trades_total": total,
             "trades_with_slippage": len(entry_bps),
             "avg_entry_slippage_bps": BacktestMetrics._avg(entry_bps),

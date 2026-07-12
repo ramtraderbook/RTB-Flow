@@ -34,6 +34,17 @@ def make_instrument(taker_fee: float | Decimal | None = None, maker_fee: float |
     taker=0.000180. RTB CLI/backtests often use configurable fees (e.g. 0.00055),
     so native execution must be able to construct the same instrument with the
     configured fee rate for PnL parity.
+
+    WARNING (fee mismatch): when called with no args (both fees None), the
+    no-arg fallback below returns `TestInstrumentProvider.btcusdt_perp_binance()`
+    whose taker fee (0.018%) differs from the CLI's own default of 0.055%
+    (`--fees-pct`, see `docs/NAUTILUS_BACKTESTER_USAGE.md`). ANY fee-consuming
+    caller MUST pass explicit `taker_fee`/`maker_fee` — do not rely on this
+    fallback for PnL/fee accounting. Current no-arg callers
+    (`min_notional_usdt`, `bucketed_depth_from_df`) are fee-irrelevant (they
+    only read `min_notional`/instrument identity, never `taker_fee`/
+    `maker_fee`), so the mismatch is harmless there — but it is NOT safe to
+    add a new no-arg call site that touches fees.
     """
     if taker_fee is None and maker_fee is None:
         return TestInstrumentProvider.btcusdt_perp_binance()
@@ -66,11 +77,13 @@ def make_instrument(taker_fee: float | Decimal | None = None, maker_fee: float |
         # FOLLOW-UP (audit/entry-execution-fidelity): a fixed USD floor is only an
         # approximation — the TRUE, price-independent constraint is the minimum
         # QUANTITY (min_quantity = 0.001 BTC, the LOT_SIZE filter), which we already
-        # enforce via _safe_native_quantity/make_qty + the round-to-zero reject. As
-        # BTC rises the min order's USD notional scales with it (e.g. BTC > 100k →
-        # 0.001 BTC already > 100 USD), so this static 100 becomes redundant/stale.
-        # Deferred: drive the guard off min_quantity (0.001 BTC) rather than a fixed
-        # USD number, so it stays correct at any price. Not blocking — min_quantity
+        # enforce via _safe_native_quantity/make_qty + the round-to-zero reject. At
+        # today's BTC price (>100k), the 0.001 BTC min lot already clears 100 USDT
+        # by itself — the static 100 USD floor is REDUNDANT right now and only
+        # matters again if BTC falls below ~100k. Deferred: replace this fixed USD
+        # number with a min_quantity-driven guard (0.001 BTC, price-independent)
+        # once multi-symbol support lands, so it stays correct at any price/symbol
+        # without needing a per-symbol USD constant. Not blocking — min_quantity
         # is already enforced; this only tightens the secondary notional floor.
         min_notional=Money(100.00, USDT),
         max_price=Price.from_str("809484.0"),
@@ -170,8 +183,13 @@ def quotes_from_trade_ticks(ticks: list[TradeTick], instrument) -> list[QuoteTic
 
     Used ONLY when `native_bracket_exits` is enabled — never for compat or Cribado.
     The quote is degenerate (zero spread) on purpose: aggTrades carry no real
-    bid/ask, and a zero-spread quote at the trade price is the faithful,
-    assumption-free choice for trigger evaluation.
+    bid/ask, so a zero-spread quote at the trade price is the only feasible
+    choice for trigger evaluation from this data source — but it is an
+    OPTIMISTIC assumption, not a "faithful, assumption-free" one: a real book
+    always has some spread/queue depth in front of a resting order. The
+    economic cost of that optimism is covered separately by the always-on
+    execution haircut (see `BacktestMetrics.execution_haircut` /
+    `metrics["execution_haircut"]`), not by this quote construction itself.
     """
     quotes: list[QuoteTick] = []
     # FIX A3: use each tick's own size so TP LIMIT fills are not size-limited
