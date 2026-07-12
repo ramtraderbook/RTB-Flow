@@ -294,6 +294,79 @@ class TestBeatLevelGapDetection:
         sup._beat({})  # no debe lanzar
 
 
+class TestMixedCallSiteGapDedup:
+    """B3-001 — el mismo gap NO debe reportarse dos veces cuando se mezclan
+    representaciones de estado: `_restart_backend` retiene UN dict en memoria
+    durante todo el restart, pero sus esperas anidadas (`_wait_for_backend`,
+    `_wait_recorders_stop_settled`) llaman `_beat(None)`, que hace su PROPIO
+    round-trip de disco y re-sella el fósil SOLO en disco. El siguiente
+    `_beat(state)` del caller exterior comparaba contra su copia en memoria
+    (nunca recargada) → re-detectaba el MISMO gap → segundo WARNING idéntico."""
+
+    def test_nested_disk_beat_then_stale_dict_beat_reports_once(
+        self, monkeypatch, tmp_path, caplog,
+    ):
+        import logging
+
+        p = tmp_path / "state.json"
+        monkeypatch.setattr(sup, "STATE_PATH", p)
+        now = datetime.now(timezone.utc)
+        frozen_beat = now - timedelta(minutes=20)
+
+        # _restart_backend carga su dict UNA vez y lo retiene en memoria.
+        state = sup._load_state()
+        state["supervisor_heartbeat_pid"] = os.getpid()
+        state["supervisor_heartbeat_at"] = _iso(frozen_beat)
+        sup._save_state(state)  # el fósil pre-suspensión queda también en disco
+
+        with caplog.at_level(logging.WARNING, logger="rtb-supervisor"):
+            # 1) el _beat(None) anidado (dentro de _wait_for_backend) despierta
+            #    post-resume: detecta, reporta y re-sella el fósil EN DISCO.
+            sup._beat(None)
+            # 2) el _restart_backend exterior sigue con su dict VIEJO en memoria
+            #    (jamás recargó) → NO debe re-reportar la MISMA suspensión.
+            sup._beat(state)
+
+        warnings = [r for r in caplog.records if "POSIBLE SUSPENSIÓN" in r.message]
+        assert len(warnings) == 1, f"esperaba 1 WARNING, hubo {len(warnings)}"
+        # El registro persistido por el _beat(None) anidado NO debe ser
+        # clobbereado por el save del dict viejo del caller exterior.
+        saved = json.loads(p.read_text(encoding="utf-8"))
+        assert saved["last_detected_gap"] is not None
+        assert abs(saved["last_detected_gap"]["gap_s"] - 1200) < 5
+
+    def test_stale_dict_still_detects_gap_newer_than_disk_reseal(
+        self, monkeypatch, tmp_path, caplog,
+    ):
+        # Anti-sobre-supresión: si tras el re-sello en disco hubo OTRA
+        # suspensión (el fósil de disco quedó 20 min viejo), el _beat(state)
+        # con dict aún más viejo (40 min) debe reportar UNA vez el gap NUEVO
+        # (contra el fósil más fresco disponible), no tragárselo.
+        import logging
+
+        p = tmp_path / "state.json"
+        monkeypatch.setattr(sup, "STATE_PATH", p)
+        now = datetime.now(timezone.utc)
+        p.write_text(
+            json.dumps({
+                "supervisor_heartbeat_pid": os.getpid(),
+                "supervisor_heartbeat_at": _iso(now - timedelta(minutes=20)),
+                "last_detected_gap": None,
+            }),
+            encoding="utf-8",
+        )
+        state = sup._load_state()
+        state["supervisor_heartbeat_at"] = _iso(now - timedelta(minutes=40))
+
+        with caplog.at_level(logging.WARNING, logger="rtb-supervisor"):
+            sup._beat(state)
+
+        warnings = [r for r in caplog.records if "POSIBLE SUSPENSIÓN" in r.message]
+        assert len(warnings) == 1
+        # Se reporta contra el fósil MÁS FRESCO (20 min), no contra el stale (40).
+        assert abs(state["last_detected_gap"]["gap_s"] - 1200) < 5
+
+
 class TestIntentionalStopMarker:
     """C1 — marker de clean-shutdown: un `stop` deliberado del operador queda
     persistido para que el watchdog NO resucite el stack a los 3 minutos."""

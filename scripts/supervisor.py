@@ -466,17 +466,23 @@ def _beat(state: dict | None = None) -> None:
     la siguiente iteración del loop-top el fósil ya no existía. El re-sello
     inmediato mantiene la idempotencia (el mismo congelamiento no se reporta
     dos veces, ni choca con el boot-check ni con el loop-top — cada uno ve un
-    latido fresco tras el sello del anterior)."""
+    latido fresco tras el sello del anterior).
+
+    B3-001: cuando se recibe un ``state`` retenido en memoria, PRIMERO se
+    re-sincroniza el fósil contra el disco (``_resync_heartbeat_from_disk``).
+    Sin eso, un ``_beat(None)`` anidado (dentro de ``_wait_for_backend`` /
+    ``_wait_recorders_stop_settled``) que ya detectó+reportó+re-selló el gap
+    EN DISCO no actualizaba el dict del caller exterior — y el siguiente
+    ``_beat(state)`` re-detectaba el MISMO gap contra su copia stale →
+    segundo WARNING idéntico + clobber del registro persistido."""
     try:
         now_dt = datetime.now(timezone.utc)
-        pid = os.getpid()
-        target = state if state is not None else _load_state()
-        gap_info = _detect_heartbeat_gap(target, now_dt)
-        target["supervisor_heartbeat_pid"] = pid
-        target["supervisor_heartbeat_at"] = _now_iso()
-        _save_state(target)
-        if gap_info:
-            _report_detected_gap(target, gap_info)
+        if state is not None:
+            _resync_heartbeat_from_disk(state)
+            target = state
+        else:
+            target = _load_state()
+        _detect_stamp_and_report(target, now_dt)
     except Exception as exc:  # noqa: BLE001 — a heartbeat refresh must never break the loop
         logger.debug("_beat: no se pudo refrescar el heartbeat: %s", exc)
 
@@ -1051,6 +1057,73 @@ def _report_detected_gap(state: dict, gap_info: tuple[datetime, datetime, float]
     _save_state(state)
 
 
+def _parse_heartbeat_ts(raw: object) -> datetime | None:
+    """Parsea un ``supervisor_heartbeat_at`` persistido a datetime aware-UTC.
+
+    Mismo criterio que ``_detect_heartbeat_gap`` / ``_supervisor_heartbeat_age_s``:
+    ``fromisoformat`` + coerción naive→UTC; malformado/ausente → None."""
+    if not raw:
+        return None
+    try:
+        beat = datetime.fromisoformat(raw)  # type: ignore[arg-type]
+    except (ValueError, TypeError):
+        return None
+    if beat.tzinfo is None:
+        beat = beat.replace(tzinfo=timezone.utc)
+    return beat
+
+
+def _resync_heartbeat_from_disk(state: dict) -> None:
+    """Adopta en ``state`` el fósil re-sellado en disco por un ``_beat(None)``
+    anidado (B3-001 — dedup de gaps entre representaciones de estado).
+
+    El registro autoritativo de "este gap ya se reportó" es el estado
+    PERSISTIDO, no el dict en memoria del caller: ``_restart_backend`` retiene
+    UN dict durante todo el restart, pero sus esperas anidadas
+    (``_wait_for_backend`` / ``_wait_recorders_stop_settled``) laten vía
+    ``_beat(None)``, cuyo round-trip de disco jamás toca ese dict. Adoptar el
+    heartbeat más fresco del disco (junto con su ``last_detected_gap``) hace
+    que la detección posterior vea el re-sello del anidado → el MISMO gap no
+    se reporta dos veces, y el save del dict exterior no clobberea el registro.
+
+    Solo adopta cuando el heartbeat persistido (a) fue escrito por ESTE
+    proceso (mismo pid — un supervisor ajeno no debe suprimir nuestra
+    detección) y (b) es estrictamente MÁS NUEVO que el del dict en memoria.
+    Best-effort: nunca lanza (mismo contrato que ``_beat``)."""
+    try:
+        persisted = _load_state()
+        if _coerce_positive_int(persisted.get("supervisor_heartbeat_pid")) != os.getpid():
+            return
+        disk_beat = _parse_heartbeat_ts(persisted.get("supervisor_heartbeat_at"))
+        if disk_beat is None:
+            return
+        mem_beat = _parse_heartbeat_ts(state.get("supervisor_heartbeat_at"))
+        if mem_beat is not None and disk_beat <= mem_beat:
+            return
+        state["supervisor_heartbeat_at"] = persisted.get("supervisor_heartbeat_at")
+        state["last_detected_gap"] = persisted.get("last_detected_gap")
+    except Exception as exc:  # noqa: BLE001 — un fallo de resync no debe romper el latido
+        logger.debug("_resync_heartbeat_from_disk: %s", exc)
+
+
+def _detect_stamp_and_report(
+    state: dict, now: datetime,
+) -> tuple[datetime, datetime, float] | None:
+    """Secuencia compartida detect→stamp→report de un latido EN CALIENTE
+    (B3-002 — un solo lugar para ``_beat`` y ``_beat_and_detect_loop_gap``).
+
+    Compara ``now`` contra el fósil de ``state``, re-sella el heartbeat
+    (así el MISMO congelamiento no se reporta dos veces desde el mismo dict),
+    persiste, y reporta el gap si lo hubo. Retorna el ``gap_info`` crudo."""
+    gap_info = _detect_heartbeat_gap(state, now)
+    state["supervisor_heartbeat_pid"] = os.getpid()
+    state["supervisor_heartbeat_at"] = _now_iso()
+    _save_state(state)
+    if gap_info:
+        _report_detected_gap(state, gap_info)
+    return gap_info
+
+
 def _boot_detect_and_stamp(
     state: dict, now: datetime,
 ) -> tuple[datetime, datetime, float] | None:
@@ -1087,14 +1160,14 @@ def _beat_and_detect_loop_gap(
     → mismo warning ``POSIBLE SUSPENSIÓN`` + persistencia que el boot-check.
     Después re-sella el heartbeat, así el MISMO congelamiento no se reporta
     dos veces (ni tampoco choca con el boot-check: el boot acaba de sellar un
-    latido fresco, la primera iteración ve age ~30s)."""
-    gap_info = _detect_heartbeat_gap(state, now)
-    state["supervisor_heartbeat_pid"] = os.getpid()
-    state["supervisor_heartbeat_at"] = _now_iso()
-    _save_state(state)
-    if gap_info:
-        _report_detected_gap(state, gap_info)
-    return gap_info
+    latido fresco, la primera iteración ve age ~30s).
+
+    B3-001/B3-002: primero re-sincroniza el fósil contra el disco (un
+    ``_beat(None)`` anidado durante la iteración anterior pudo haberlo
+    re-sellado solo en disco) y delega en la misma secuencia compartida
+    detect→stamp→report que usa ``_beat``."""
+    _resync_heartbeat_from_disk(state)
+    return _detect_stamp_and_report(state, now)
 
 
 def _find_rtb_backend_pids(exclude_pid: int | None = None) -> list[int]:

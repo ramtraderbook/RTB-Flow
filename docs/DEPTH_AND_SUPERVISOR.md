@@ -582,6 +582,13 @@ momentos** (mismo helper puro, mismo umbral churn-safe de ~190s):
    también comparan contra el fósil antes de pisarlo. Sin eso, una suspensión que
    pegara mientras el loop estaba BLOQUEADO en un restart se tragaba en silencio: el
    `_beat` post-resume re-sellaba sin mirar y el loop-top ya no veía el fósil.
+   El single-fire vale **incluso entre representaciones de estado distintas** (B3-001):
+   `_restart_backend` retiene UN dict en memoria mientras sus esperas anidadas laten vía
+   `_beat(None)` (round-trip de disco propio). Antes de detectar, `_beat(state)` y
+   `_beat_and_detect_loop_gap` re-sincronizan el fósil contra el disco
+   (`_resync_heartbeat_from_disk` — solo adopta un heartbeat más fresco escrito por el
+   MISMO pid), así el gap ya reportado por el `_beat(None)` anidado no se re-reporta
+   contra la copia stale del caller, ni su registro persistido se pisa.
 
 **Canal de aviso = SOLO logs + `status` (decisión explícita, R4b-004).** No hay
 email/webhook/EventLog: este stack corre en una laptop/VPS de operador único y no
