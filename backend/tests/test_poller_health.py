@@ -129,6 +129,72 @@ def test_ob_depth_calculator_update_rest_depth_records_error_and_returns_false()
     assert "OB depth REST unreachable" in snap["last_error_msg"]
 
 
+class _EmptyRestClient:
+    async def get_order_book(self, *args: object, **kwargs: object) -> dict:
+        return {}
+
+
+def test_ob_depth_empty_rest_response_records_error_and_returns_false() -> None:
+    """C4: una respuesta REST falsy (`{}`/None — proxy degradado, body 200
+    vacío) es un poll que NO produjo datos usables. Antes no registraba NI
+    éxito NI error: freshness quedaba stale (correcto) pero el panel mostraba
+    `consecutive_failures=0` sin `last_error` — punto ciego para justo el
+    modo de falla que este feature diagnostica."""
+    calc = OBDepthCalculator(rest_client=_EmptyRestClient())
+
+    refreshed = asyncio.run(calc.update_rest_depth(calc.rest_client))
+
+    assert refreshed is False
+    snap = calc.health.snapshot()
+    assert snap["consecutive_failures"] == 1
+    assert snap["last_error_msg"] is not None
+    assert "empty" in snap["last_error_msg"].lower()
+
+
+def test_depth_module_empty_rest_response_does_not_touch_freshness() -> None:
+    """C4: con respuesta REST vacía, freshness `ob_depth` NO debe tocarse
+    (el dato NO se actualizó) — pero el health del poller SÍ registra el
+    fallo, así el panel muestra la degradación."""
+    from backend.indicators.base import IndicatorRegistry
+
+    registry = IndicatorRegistry()
+    module = DepthModule(registry=registry, rest_client=_EmptyRestClient())
+
+    touched: list[str] = []
+
+    class _FakeSignalEngine:
+        def touch_source(self, name: str, ts_ms: float) -> None:
+            touched.append(name)
+
+    module.set_signal_engine(_FakeSignalEngine())
+
+    async def run_one_cycle() -> None:
+        original_sleep = asyncio.sleep
+
+        async def _fast_sleep(_seconds: float) -> None:
+            # Cede el control una vez sin dormir de verdad (ver test análogo
+            # con _FailingRestClient para el detalle del busy-loop).
+            await original_sleep(0)
+
+        asyncio.sleep = _fast_sleep  # type: ignore[assignment]
+        try:
+            task = asyncio.create_task(module._periodic_ob_depth_refresh())
+            for _ in range(5):
+                await original_sleep(0)
+        finally:
+            asyncio.sleep = original_sleep  # type: ignore[assignment]
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+
+    asyncio.run(run_one_cycle())
+
+    assert touched == [], "freshness NO debe tocarse con respuesta REST vacía"
+    assert module.ob_depth.health.snapshot()["consecutive_failures"] >= 1
+
+
 def test_ob_depth_calculator_update_rest_depth_records_success_and_returns_true() -> None:
     calc = OBDepthCalculator(rest_client=_SucceedingRestClient())
 

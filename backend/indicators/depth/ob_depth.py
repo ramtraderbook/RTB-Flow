@@ -93,6 +93,12 @@ class OBDepthCalculator:
                 self._last_rest_update = time.time()
                 self.health.record_success()
                 return True
+            # C4: respuesta falsy (`{}`/None — proxy degradado, body 200
+            # vacío) = poll que NO produjo datos usables → cuenta como fallo
+            # del poller para que el panel muestre la degradación. Freshness
+            # NO se toca en este path (correctamente queda stale — el touch
+            # depende del return value en DepthModule).
+            self.health.record_error(RuntimeError("empty/None REST response"))
             return False
         except Exception as exc:
             self.health.record_error(exc)
