@@ -509,6 +509,52 @@ def test_r5_11_sum_native_values_salvages_money_string_operand():
     assert YAMLSignalStrategy._sum_native_values(2.5, None) == 2.5
 
 
+def test_followup2_compound_ratios_fall_back_to_fixed_base_without_capital_at_entry():
+    """Follow-up #2: with no capital_at_entry, the compound ratios equal the
+    fixed-base ratios (byte-identical fallback)."""
+    m = BacktestMetrics.calculate([_T(10.0), _T(-5.0), _T(7.0)], 1000.0,
+                                  _curve([(1010.0, 1010.0), (1005.0, 1010.0), (1012.0, 1012.0)]))
+    assert m["sharpe_ratio_compound"] == m["sharpe_ratio"]
+    assert m["sortino_ratio_compound"] == m["sortino_ratio"]
+    assert m["sqn_compound"] == m["sqn"]
+
+
+def test_followup2_compound_ratios_use_per_trade_capital_when_present():
+    """With capital_at_entry set per trade, the compound Sharpe differs from the
+    fixed-base one (per-trade ROE under compounding)."""
+    class _TC(_T):
+        def __init__(self, pnl, cae):
+            super().__init__(pnl)
+            self.capital_at_entry = cae
+    # Same PnL, but the rolling base grew (compounding): 1000 → 1010 → 1005.
+    trades = [_TC(10.0, 1000.0), _TC(-5.0, 1010.0), _TC(7.0, 1005.0)]
+    m = BacktestMetrics.calculate(trades, 1000.0,
+                                  _curve([(1010.0, 1010.0), (1005.0, 1010.0), (1012.0, 1012.0)]))
+    # Compound uses per-trade bases → different from the fixed 1000 base.
+    assert m["sharpe_ratio_compound"] != m["sharpe_ratio"]
+    # Both finite and same sign (small perturbation).
+    assert (m["sharpe_ratio_compound"] > 0) == (m["sharpe_ratio"] > 0)
+
+
+def test_followup2_compat_to_dict_exposes_capital_at_entry():
+    """R3-003: the compat SimulatedTrade carries capital_at_entry (rolling equity)
+    and now exposes it via to_dict, so metrics can compute the compound ratios."""
+    cfg = BacktestConfig(strategy_file="test")
+    cfg.initial_capital = 1000.0
+    cfg.leverage = 1
+    cfg.slippage_pct = 0.0
+    cfg.taker_fee = 0.00055
+    cfg.maker_fee = 0.0002
+    cfg.exit_fee_type = "taker"
+    cfg.verbose = False
+    sim = TradeSimulator(cfg)
+    sim.on_signal(_sig("LONG", 100.0), 100.0, 0.0)
+    closed = sim._close_position(110.0, 1_000.0, "take_profit_2")
+    d = closed.to_dict()
+    assert "capital_at_entry" in d
+    assert d["capital_at_entry"] == 1_000.0  # opened at initial capital
+
+
 def test_f11_by_convergence_score_surfaces_cs_zero():
     """CS 0 (previously hidden by range(1,6)) now appears — a data-anomaly tell."""
     initial = 1000.0

@@ -871,6 +871,10 @@ class YAMLSignalStrategy(Strategy):
                     "market_mode": trade.get("market_mode", ""),
                     "duration_seconds": duration,
                     "position_size_usdt": self._native_position_size_usdt(trade),
+                    # Follow-up #2: rolling equity at entry (per-trade compounding
+                    # base for Sharpe/Sortino). None on legacy rows → metrics falls
+                    # back to initial_capital for that trade.
+                    "capital_at_entry": trade.get("capital_at_entry"),
                     "status": trade.get("status"),
                     "is_partial": bool(trade.get("is_partial", False)),
                     "source": trade.get("source"),
@@ -2437,6 +2441,14 @@ class YAMLSignalStrategy(Strategy):
                 "entry_position_id": fill.get("position_id"),
                 "status": "OPEN",
                 "source": "nautilus_order_filled",
+                # Follow-up #2: rolling equity at this trade's entry (the compounding
+                # base sizing already uses). Lets metrics compute per-trade-capital
+                # Sharpe/Sortino under compounding, complementing the fixed
+                # initial_capital base. Snapshotted here since _native_current_equity
+                # rolls forward on later closes. getattr guard: kernel-free test
+                # harnesses build the strategy via __new__ (no __init__) → attribute
+                # absent → None, and metrics falls back to initial_capital for the row.
+                "capital_at_entry": getattr(self, "_native_current_equity", None),
             }
             # C1: seed the VWAP notional accumulator Σ(price·qty) from the FIRST
             # entry-fill slice. Additional slices fold into it in
@@ -2926,6 +2938,7 @@ class YAMLSignalStrategy(Strategy):
             "entry_side": open_trade.get("entry_side"),
             "convergence_score": open_trade.get("convergence_score", 0),
             "market_mode": open_trade.get("market_mode", ""),
+            "capital_at_entry": open_trade.get("capital_at_entry"),  # follow-up #2: per-trade base
             "entry_client_order_id": open_trade.get("entry_client_order_id"),
             "entry_order_id": open_trade.get("entry_order_id"),
             "entry_position_id": open_trade.get("entry_position_id"),
@@ -3118,6 +3131,7 @@ class YAMLSignalStrategy(Strategy):
             "entry_side": open_trade.get("entry_side"),
             "convergence_score": open_trade.get("convergence_score", 0),
             "market_mode": open_trade.get("market_mode", ""),
+            "capital_at_entry": open_trade.get("capital_at_entry"),  # follow-up #2: per-trade base
             "entry_client_order_id": open_trade.get("entry_client_order_id"),
             "entry_order_id": open_trade.get("entry_order_id"),
             "entry_position_id": open_trade.get("entry_position_id"),

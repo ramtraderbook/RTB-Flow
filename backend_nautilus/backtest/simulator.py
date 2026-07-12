@@ -125,6 +125,7 @@ class SimulatedTrade:
             "entry_fee": self.entry_fee,
             "exit_fee": self.exit_fee,
             "is_partial": self.is_partial,
+            "capital_at_entry": self.capital_at_entry,  # follow-up #2: per-trade base
         }
 
 
