@@ -3656,7 +3656,10 @@ class YAMLSignalStrategy(Strategy):
         track the deepest peak-to-trough MTM dip. Backtest-only, deterministic
         (bar extremes are sim data); does NOT touch realized equity/PnL.
         """
-        ot = self._native_open_trade
+        # getattr guard: on_bar can be driven by kernel-free test harnesses that
+        # build the strategy via __new__ (skipping __init__), so the attribute may
+        # be absent — degrade to a no-op, same as "no open position".
+        ot = getattr(self, "_native_open_trade", None)
         if ot is None:
             return
         entry_price = self._native_float(ot.get("entry_price"))
