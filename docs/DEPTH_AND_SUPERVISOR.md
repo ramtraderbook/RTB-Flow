@@ -411,7 +411,31 @@ El script registra el Scheduled Task `RTBFlow-SupervisorWatchdog` desde un bloqu
 (los triggers de evento no se pueden armar con `New-ScheduledTaskTrigger`). Es
 **idempotente**: si ya existe, lo desregistra y lo vuelve a registrar. La ruta de
 `python.exe` queda **bakeada** en el XML al momento de instalar — si cambiás de venv,
-hay que reinstalar.
+hay que reinstalar. El instalador **valida que el python bakeado ejecuta**
+(`& $Python --version`) y falla la instalación si no — el alias de WindowsApps que
+suele resolver `Get-Command python` puede ser un stub roto, y eso tiene que cazarse
+al instalar, no en silencio cuando el guardián nunca guarda. Todos los paths se
+**escapan XML** antes de interpolarse (un path con `&`/`<`/`>` rompería el
+`Register-ScheduledTask -Xml` DESPUÉS de desregistrar el task viejo, dejando la
+máquina sin watchdog).
+
+**Cuenta del task (C3): el usuario interactivo, NO SYSTEM.** El task se registra con
+el usuario que instala (`LogonType=InteractiveToken`, `RunLevel=LeastPrivilege`).
+Bajo SYSTEM (lo que había antes): (a) el python per-user es a menudo inaccesible bajo
+SYSTEM → el task falla ANTES de loguear y el guardián nunca guarda; (b) el supervisor
+spawneado perdería los overrides **env-de-proceso** del operador (`DEPTH_L2_RAW_*`,
+`BACKEND_STARTUP_WAIT_S`/`BACKEND_COLD_START_WAIT_S` — p.ej. el disk-cap volvería al
+default 90 GB); (c) un `supervisor.py stop` sin elevar no puede matar un proceso de
+SYSTEM → el operador pierde el control de stop. Con InteractiveToken el stack corre
+exactamente como un `supervisor.py start` manual. **Trade-off**: el task solo corre
+mientras ese usuario tiene **sesión iniciada** — aceptable para una laptop/VPS de
+operador con sesión abierta. Alternativa si se necesita "run whether logged on or
+not": registrar con `LogonType=S4U` (sin password guardada, token no interactivo) o
+`Password` (credenciales almacenadas) — caveats: S4U no tiene acceso a recursos de
+red con credenciales del usuario y algunos entornos lo deshabilitan por policy;
+credenciales guardadas caducan con los cambios de password. Si se cambia, revisar
+que las env vars de proceso del operador sigan aplicando (no vienen "gratis" fuera
+de la sesión interactiva).
 
 **Triggers registrados:**
 1. `AtStartup` con 1 minuto de retraso.
@@ -433,26 +457,64 @@ Standalone y stdlib-only a propósito (no puede importar `backend.*` — igual c
 que `scripts/supervisor.py`). Cada invocación:
 
 1. Lee `logs/supervisor_state.json` (o el path redirigido por `RTB_SUPERVISOR_LOGS_DIR` —
-   ver más abajo).
+   ver más abajo). Distingue **ausente** de **ilegible** (W5): archivo que no existe =
+   primer arranque genuino; archivo presente pero ilegible/no parseable = indeterminación
+   (podría pertenecer a un supervisor vivo) → nunca lanzar a ciegas.
 2. Decide con `decide()` (función **pura**, sin I/O):
-   - Sin estado / no parsea → `LAUNCH_NO_STATE` (primer arranque de siempre).
-   - PID rastreado **confirmado vivo** (misma sonda tri-estado `tasklist` que
-     `scripts/supervisor.py::_pid_liveness`) → `HEALTHY`, no hace nada — **incluso si el
-     heartbeat está viejo** (un loop vivo-pero-wedged no es cosa del watchdog matarlo).
-   - PID rastreado **confirmado muerto** → `LAUNCH`.
-   - Liveness **indeterminada** (glitch de `tasklist`) → `REFUSE_INDETERMINATE`, nunca
-     lanza a ciegas — mismo criterio fail-closed que el gate F1 de `cmd_start`.
+   - Sin estado (archivo AUSENTE) → `LAUNCH_NO_STATE` (primer arranque de siempre).
+   - **Marker de stop intencional** (C1): si `supervisor_intentionally_stopped` está
+     seteado y no hay supervisor vivo → `STOPPED_INTENTIONALLY`, **no relanza**. Un
+     `supervisor.py stop` (o Ctrl+C/SIGTERM del foreground) deja este marker; el próximo
+     `start` real lo limpia. Consecuencia práctica: **para mantener el stack ABAJO
+     (mantenimiento, mover `data/`, editar `.env`) alcanza con `stop` — ya no hace falta
+     desinstalar el Scheduled Task.**
+   - PID rastreado **confirmado vivo** con imagen `python.exe`/`pythonw.exe` y latido
+     no-fósil (misma sonda tri-estado `tasklist` que `scripts/supervisor.py::_pid_liveness`,
+     ahora leyendo también el **nombre de imagen** de la misma fila CSV — C2) → `HEALTHY`,
+     no hace nada — incluso si el heartbeat está algo viejo (un loop vivo-pero-wedged no
+     es cosa del watchdog matarlo; se loguea WARNING a partir de ~190s).
+   - PID "vivo" pero con imagen **NO python** → `LAUNCH_FOREIGN_PID` (C2): el PID fue
+     reciclado por otro proceso (reboot/outage largo) — el supervisor real está muerto.
+     Se loguea ERROR, se **limpia la referencia stale** del estado (excepción acotada y
+     documentada al principio "nunca escribe el state file": sin el clear, el gate F1 del
+     hijo vería ese PID vivo y rehusaría arrancar para siempre) y se relanza. Nada se mata.
+   - PID vivo como python pero **latido más viejo que el margen de disown** (~760s, espejo
+     de `SUPERVISOR_DISOWN_STALE_S`) → `SUSPECT_STALE` (C2): no se puede probar que es
+     ajeno (podría ser nuestro loop colgado) — **no lanza** (riesgo split-brain) pero
+     escala con **ERROR** cada pasada hasta que un operador intervenga
+     (`status`/`stop`/`start`).
+   - PID rastreado **confirmado muerto** (sin marker) → `LAUNCH`.
+   - Liveness **indeterminada** (glitch de `tasklist`) o estado **ilegible** →
+     `REFUSE_INDETERMINATE`, nunca lanza a ciegas — mismo criterio fail-closed que el
+     gate F1 de `cmd_start`. Si la indeterminación **persiste** (W4: 5 pasadas
+     consecutivas ≈ 15 min, contador sidecar `logs/watchdog_indeterminate.count`),
+     escala a **ERROR** ("no puede determinar el estado… posible outage sin
+     recuperación") — sigue sin lanzar a ciegas.
 3. Si decide lanzar: toma un **launch lock** (`logs/watchdog_launch.lock`,
-   `O_CREAT|O_EXCL`, se rompe solo si tiene más de 5 min — protege contra una carrera con
-   otra pasada del watchdog o un `start` humano concurrente), spawnea
-   `python scripts/supervisor.py start` **desacoplado** (mismo recipe que
-   `start --daemon`: `DETACHED_PROCESS|CREATE_NEW_PROCESS_GROUP` — un hijo normal moriría
-   con el watchdog en cuanto el Scheduled Task termine su ejecución efímera), espera ~10s
-   y re-verifica que el estado muestre un `supervisor_pid` nuevo.
+   `O_CREAT|O_EXCL`, se rompe solo si tiene más de 5 min). **Alcance honesto del lock
+   (W1)**: protege SOLO contra otra pasada concurrente del propio watchdog — un
+   `supervisor.py start` humano NO toma este lock; la protección real cross-process
+   contra un doble supervisor es el **gate F1 de `cmd_start`** (liveness fail-closed) más
+   los writer markers de los recorders. Después spawnea `python scripts/supervisor.py
+   start` **desacoplado** (mismo recipe que `start --daemon`:
+   `DETACHED_PROCESS|CREATE_NEW_PROCESS_GROUP` — un hijo normal moriría con el watchdog
+   en cuanto el Scheduled Task termine su ejecución efímera), espera ~10s y re-verifica
+   (W2) que el estado muestre un `supervisor_pid` **DISTINTO del pre-spawn Y vivo** —
+   el pid viejo stale nunca se lee como confirmación; si el hijo crasheó al instante se
+   loguea "lanzamiento incierto/fallido", no un falso OK.
 4. **Nunca** escribe `supervisor_pid` — deja que el propio hijo lo selle en su
-   `_stamp_session_boot()` (evita el race F6 documentado en `cmd_start`).
+   `_stamp_session_boot()` (evita el race F6 documentado en `cmd_start`). Única
+   excepción acotada: el **clear a `None`** de una referencia probadamente ajena en
+   `LAUNCH_FOREIGN_PID` (ver arriba) — jamás escribe un pid.
 5. Loguea una línea por pasada en `logs/watchdog.log` (rota sola a ~5MB) y **siempre**
    sale con código 0 (un Scheduled Task no debe marcarse "failed" por esto).
+
+**Ventana de recuperación worst-case (SLO honesto):** con el tick de respaldo de 3 min,
+un supervisor muerto puede tardar hasta ~3 min en ser notado + ~10s de re-verificación +
+el cold start del backend (`BACKEND_COLD_START_WAIT_S`, default 120s) — **~5-6 min sin
+grabar** en el peor caso (más si el primer intento falla y lo cubre la pasada
+siguiente). Los triggers de evento (resume 107/507, +30s) suelen recortarlo bastante
+por debajo de eso.
 
 Probar sin arriesgar un lanzamiento real:
 ```bash
@@ -470,9 +532,24 @@ real (mismo peligro de split-brain documentado arriba para el supervisor).
 ### Qué significa el warning de gap de heartbeat
 
 Independientemente del watchdog, el supervisor **mismo** detecta y loguea (fix H1,
-`_detect_heartbeat_gap`) cuando su PROPIO heartbeat anterior quedó viejo antes de este
-boot — la señal de que el host estuvo suspendido/caído mientras el supervisor no
-corría. Si ves en `supervisor.log`:
+`_detect_heartbeat_gap`) cuando su PROPIO heartbeat anterior quedó viejo — la señal de
+que el host estuvo suspendido/caído mientras nada grababa. La detección corre en **DOS
+momentos** (mismo helper puro, mismo umbral churn-safe de ~190s):
+
+1. **Al boot** (`_boot_detect_and_stamp`): compara contra el heartbeat persistido por la
+   sesión anterior ANTES de sellar el nuevo — cubre el caso "el host mató todo y algo
+   (watchdog u operador) relanzó".
+2. **En el loop corriendo** (`_beat_and_detect_loop_gap`, C4): en cada iteración compara
+   contra el latido PREVIO antes de re-sellarlo — cubre el caso **más común** de la
+   suspensión de Windows, que SUSPENDE los procesos sin matarlos: el supervisor
+   sobrevive al resume (el watchdog lo ve HEALTHY, no hay boot) pero los recorders no
+   grabaron nada durante toda la ventana. Una iteración normal (~30s) jamás dispara; el
+   mismo congelamiento no se reporta dos veces (el re-sello posterior corta la ventana).
+
+Un **stop deliberado** (cmd_stop confirmado, o Ctrl+C/SIGTERM que completa el teardown)
+limpia `supervisor_heartbeat_at` (C5) — el próximo boot manual NO grita "POSIBLE
+SUSPENSIÓN" por un stop legítimo. Un crash/kill que no corre el teardown deja el estado
+sucio a propósito: ese SÍ es un gap real y se reporta. Si ves en `supervisor.log`:
 
 ```
 ⚠️ POSIBLE SUSPENSIÓN/CAÍDA DEL HOST DETECTADA — el supervisor no latió durante N min
