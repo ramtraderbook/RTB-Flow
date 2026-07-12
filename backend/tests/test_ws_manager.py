@@ -147,16 +147,16 @@ def test_manager_accepts_split_futures_urls() -> None:
 
 
 def test_get_stats_tracks_reconnect_and_disconnect_counts(monkeypatch) -> None:
-    """H9.1: antes solo `reconnect_delay_s`/`connected` estaban expuestos —
-    no había forma de saber CUÁNTAS veces se reconectó/desconectó sin contar
-    líneas de log. `get_stats()` debe surfacear ambos contadores + timestamps."""
+    """H9.1 + C1: `reconnect_count` cuenta CICLOS LÓGICOS de reconexión
+    (drop→reconexión), consistente con `disconnect_count`. La conexión
+    inicial NO es una reconexión (un arranque fresco no es un reconnect)."""
 
     async def run() -> None:
         manager = BinanceWSManager("wss://example.test/stream", queue_maxsize=8)
         manager._running = True
         manager._ensure_workers()
 
-        # Primera conexión exitosa: reconnect_count pasa de 0 a 1.
+        # Conexión inicial exitosa: NO debe contar como reconexión.
         monkeypatch.setattr(
             ws_manager_module.websockets,
             "connect",
@@ -165,14 +165,13 @@ def test_get_stats_tracks_reconnect_and_disconnect_counts(monkeypatch) -> None:
         await manager._connect_and_listen()
 
         stats = manager.get_stats()
-        assert stats["reconnect_count"] == 1
+        assert stats["reconnect_count"] == 0, "la conexión inicial no es una reconexión"
         assert stats["disconnect_count"] == 0
-        assert stats["last_reconnect_ts"] is not None
+        assert stats["last_reconnect_ts"] is None
         assert stats["last_disconnect_ts"] is None
 
-        # Simular una desconexión limpia + reconexión vía _run_loop: el
-        # primer ciclo cierra el socket (StopAsyncIteration → "cerrado
-        # limpiamente"), el segundo se cancela antes de reconectar.
+        # Simular ciclos drop→reconexión vía _run_loop: cada ciclo cierra el
+        # socket (StopAsyncIteration → "cerrado limpiamente") y reconecta.
         connect_calls = {"n": 0}
 
         def fake_connect(*args: Any, **kwargs: Any) -> _FakeConnect:
@@ -184,8 +183,11 @@ def test_get_stats_tracks_reconnect_and_disconnect_counts(monkeypatch) -> None:
         manager._reconnect_delay = 0.01
 
         loop_task = asyncio.create_task(manager._run_loop())
-        deadline = asyncio.get_event_loop().time() + 1.0
-        while connect_calls["n"] < 2 and asyncio.get_event_loop().time() < deadline:
+        deadline = asyncio.get_event_loop().time() + 2.0
+        while (
+            manager.get_stats()["reconnect_count"] < 1
+            and asyncio.get_event_loop().time() < deadline
+        ):
             await asyncio.sleep(0.01)
 
         manager._running = False
@@ -198,8 +200,63 @@ def test_get_stats_tracks_reconnect_and_disconnect_counts(monkeypatch) -> None:
 
         stats = manager.get_stats()
         assert stats["disconnect_count"] >= 1, "cada ciclo del loop cerrado limpiamente debe contar"
-        assert stats["reconnect_count"] >= 2, "cada reconexión exitosa debe contar"
+        assert stats["reconnect_count"] >= 1, "cada ciclo lógico drop→reconexión debe contar"
+        assert stats["reconnect_count"] <= stats["disconnect_count"], (
+            "a lo sumo una reconexión lógica por desconexión"
+        )
         assert stats["last_disconnect_ts"] is not None
+        assert stats["last_reconnect_ts"] is not None
+
+    asyncio.run(run())
+
+
+def test_multi_url_reconnect_counts_one_per_logical_cycle(monkeypatch) -> None:
+    """C1: con dos URLs (public+market, el layout de producción), un único
+    ciclo lógico de drop→reconexión debe incrementar `reconnect_count` en 1 —
+    no una vez por socket. Antes, el `+= 1` vivía en `_connect_and_listen`
+    (por URL), así que un solo drop real inflaba el contador 2× y el operador
+    leía el doble de la tasa real de reconexión en /health/hot-path."""
+
+    async def run() -> None:
+        manager = BinanceWSManager(
+            ["wss://a.test/market/stream", "wss://b.test/public/stream"],
+            queue_maxsize=8,
+        )
+        manager._running = True
+        manager._ensure_workers()
+
+        def fake_connect(*args: Any, **kwargs: Any) -> _FakeConnect:
+            return _FakeConnect(_FakeWS([]))
+
+        monkeypatch.setattr(ws_manager_module, "WS_RECONNECT_DELAY", 0.01)
+        monkeypatch.setattr(ws_manager_module.websockets, "connect", fake_connect)
+        manager._reconnect_delay = 0.01
+
+        loop_task = asyncio.create_task(manager._run_loop())
+        # Esperar al menos 2 ciclos completos de desconexión para poder
+        # comparar tasas (con el bug viejo, reconnect ≈ 2× disconnect).
+        deadline = asyncio.get_event_loop().time() + 3.0
+        while (
+            manager.get_stats()["disconnect_count"] < 2
+            and asyncio.get_event_loop().time() < deadline
+        ):
+            await asyncio.sleep(0.01)
+
+        manager._running = False
+        loop_task.cancel()
+        try:
+            await loop_task
+        except asyncio.CancelledError:
+            pass
+        await manager._stop_workers()
+
+        stats = manager.get_stats()
+        assert stats["disconnect_count"] >= 2
+        assert stats["reconnect_count"] >= 1
+        assert stats["reconnect_count"] <= stats["disconnect_count"], (
+            f"reconnect_count={stats['reconnect_count']} debe ser 1 por ciclo "
+            f"lógico, no por socket (disconnect_count={stats['disconnect_count']})"
+        )
 
     asyncio.run(run())
 

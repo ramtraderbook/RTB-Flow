@@ -157,15 +157,20 @@ class BinanceWSManager:
 
         # H9.1: contadores de reconexión/desconexión — antes solo se podían
         # derivar contando líneas de log ("cerrado limpiamente"/"Error en
-        # WebSocket"/"conectado a Binance"). `reconnect_count` incluye la
-        # conexión inicial (documentado: es "N veces que se estableció
-        # conexión", no "N reconexiones tras la primera"). Timestamps en
+        # WebSocket"/"conectado a Binance"). C1: `reconnect_count` cuenta
+        # CICLOS LÓGICOS drop→reconexión (consistente con `disconnect_count`),
+        # NO conexiones de socket — en producción hay DOS URLs (public+market)
+        # y contar por socket duplicaba la tasa real. La conexión inicial no
+        # cuenta (un arranque fresco no es una reconexión). Timestamps en
         # wall-clock (`time.time()`) — telemetría pura para observabilidad,
         # nunca alimentan el pipeline de indicadores/señales.
         self._disconnect_count = 0
         self._reconnect_count = 0
         self._last_disconnect_ts: float | None = None
         self._last_reconnect_ts: float | None = None
+        # True tras una desconexión contada: el próximo socket que se
+        # establezca consume el flag y cuenta UNA reconexión lógica.
+        self._pending_reconnect = False
 
     @property
     def is_connected(self) -> bool:
@@ -278,6 +283,7 @@ class BinanceWSManager:
                     logger.warning("WebSocket cerrado limpiamente. Reconectando...")
                     self._disconnect_count += 1
                     self._last_disconnect_ts = time.time()
+                    self._pending_reconnect = True
             except asyncio.CancelledError:
                 break
             except Exception as exc:
@@ -286,6 +292,7 @@ class BinanceWSManager:
                 logger.error("Error en WebSocket: %s. Reconectando en %.0fs.", exc, self._reconnect_delay)
                 self._disconnect_count += 1
                 self._last_disconnect_ts = time.time()
+                self._pending_reconnect = True
 
             if self._running:
                 self._connected = False
@@ -332,8 +339,13 @@ class BinanceWSManager:
         ) as ws:
             self._connected = True
             self._reconnect_delay = float(WS_RECONNECT_DELAY)  # reset al conectar
-            self._reconnect_count += 1
-            self._last_reconnect_ts = time.time()
+            # C1: contar UNA reconexión lógica por ciclo drop→reconexión —
+            # el primer socket del grupo que reconecta consume el flag; los
+            # demás sockets del mismo ciclo (multi-URL) no vuelven a contar.
+            if self._pending_reconnect:
+                self._pending_reconnect = False
+                self._reconnect_count += 1
+                self._last_reconnect_ts = time.time()
             logger.info("WebSocket conectado a Binance Futures: %s", stream_url)
 
             async for raw_message in ws:
