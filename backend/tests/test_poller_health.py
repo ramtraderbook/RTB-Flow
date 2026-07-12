@@ -300,3 +300,62 @@ def test_health_pollers_endpoint_aggregates_all_three(monkeypatch) -> None:
     assert pollers["oi_tracker_general"]["last_success_ts"] is not None
     assert pollers["top_traders"]["consecutive_failures"] == 1
     assert pollers["ob_depth"]["last_success_ts"] is not None
+
+
+class _SucceedingOIClient:
+    async def get_open_interest(self) -> dict:
+        return {"oi": 1234.5, "timestamp": 1_700_000_000_000}
+
+
+async def _run_loop_briefly(coro) -> None:
+    task = asyncio.create_task(coro)
+    await asyncio.sleep(0.05)
+    task.cancel()
+    try:
+        await task
+    except asyncio.CancelledError:
+        pass
+
+
+def test_oi_tracker_downstream_callback_failure_is_not_a_poll_failure(monkeypatch) -> None:
+    """C6: si el REST poll fue exitoso pero el callback downstream
+    (`_on_update`) lanza, eso NO es un fallo del poller — el REST respondió
+    y freshness ya se tocó. Antes, `record_error` disparaba también en ese
+    caso, conflando salud REST con salud del consumidor."""
+    import backend.indicators.general.open_interest as oi_module
+
+    monkeypatch.setattr(oi_module, "OI_POLL_INTERVAL_S", 0.01)
+    tracker = OITracker(rest_client=_SucceedingOIClient())
+
+    async def boom(_indicators: dict) -> None:
+        raise RuntimeError("downstream consumer broke")
+
+    tracker.set_update_callback(boom)
+
+    asyncio.run(_run_loop_briefly(tracker._poll_loop()))
+
+    snap = tracker.health.snapshot()
+    assert snap["consecutive_failures"] == 0, (
+        "un callback downstream que lanza no debe inflar la racha de fallos del poller"
+    )
+    assert snap["last_success_ts"] is not None
+
+
+def test_net_tracker_downstream_callback_failure_is_not_a_poll_failure(monkeypatch) -> None:
+    """C6: mismo contrato para NetPositionTracker — `record_error` se escopea
+    al fallo REST/poll real, no al consumidor."""
+    import backend.indicators.general.net_positions as net_module
+
+    monkeypatch.setattr(net_module, "NET_POLL_INTERVAL_S", 0.01)
+    tracker = NetPositionTracker(rest_client=_SucceedingNetClient())
+
+    async def boom(_indicators: dict) -> None:
+        raise RuntimeError("downstream consumer broke")
+
+    tracker.set_update_callback(boom)
+
+    asyncio.run(_run_loop_briefly(tracker._poll_loop()))
+
+    snap = tracker.health.snapshot()
+    assert snap["consecutive_failures"] == 0
+    assert snap["last_success_ts"] is not None

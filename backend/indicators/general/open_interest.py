@@ -434,15 +434,21 @@ class OITracker:
 
         logger.info("OITracker: iniciando polling cada %ds", OI_POLL_INTERVAL_S)
         while True:
+            # C6: `record_error` se escopea al fallo REST/poll real — un
+            # callback downstream (`_on_update`) que lanza NO es un fallo del
+            # poller (el REST respondió); se loguea aparte sin inflar la racha.
             try:
                 indicators = await self.poll()
-                if self._on_update:
-                    await self._on_update(indicators)
             except Exception as exc:
                 logger.warning("OITracker poll error: %s", exc)
                 self.health.record_error(exc)
             else:
                 self.health.record_success()
+                if self._on_update:
+                    try:
+                        await self._on_update(indicators)
+                    except Exception as exc:
+                        logger.warning("OITracker callback downstream falló: %s", exc)
             await asyncio.sleep(OI_POLL_INTERVAL_S)
 
     def start_polling(self) -> asyncio.Task:
