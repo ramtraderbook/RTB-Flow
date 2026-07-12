@@ -282,6 +282,14 @@ NOTE: Must be run with .venv-nautilus Python:
              "Only affects nautilus_trade_fill. Never touches the Cribado cache.",
     )
     parser.add_argument(
+        "--no-liquidation-halt",
+        action="store_true",
+        help="Disable the bar-close maintenance-margin liquidation halt (native "
+             "lane, nautilus_trade_fill only; v1, on by default). Rollback/debug "
+             "escape hatch — see "
+             "openspec/changes/2026-07-12-nautilus-liquidation-halt/design.md.",
+    )
+    parser.add_argument(
         "--max-ticks",
         type=int,
         default=0,
@@ -925,6 +933,19 @@ def _build_report_text(
         *(["Liquidation:    NOT MODELED (equity floored at 0; no maintenance-margin "
            "halt -- a margin breach mid-hold is not enforced)"]
           if m.get("liquidation_modeled") is False else []),
+        # Event-based halt signal (D-003): liquidation_halts stays independent
+        # of the depletion `liquidated` flag (a cross liquidation leaves
+        # residual equity > 0). OR it into the halt disclosure without
+        # overwriting `liquidated`'s depletion meaning.
+        *([f"[LIQUIDATION HALT] {m.get('liquidation_halts', 0)} position(s) "
+           f"force-closed at the computed maintenance-margin liquidation price "
+           f"this run (bar-close v1, native lane)."]
+          if m.get("liquidation_halts", 0) > 0 else []),
+        *([f"[BREACH-BUT-ESCAPED] {m.get('breach_but_escaped', 0)} bar(s) breached "
+           f"the liquidation price but escaped via a non-liquidation path "
+           f"(TP/SL/condition exit, in-flight-exit stand-down, or entry-bar "
+           f"restriction) -- disclosed bar-close model blind spot, no ledger effect."]
+          if m.get("breach_but_escaped", 0) > 0 else []),
         *(["[MARGIN-BREACH] Intra-trade MTM drawdown >= initial capital: this run "
            "likely could NOT have happened on the venue (real liquidation would "
            "have closed the position). Treat PnL as fiction."]
@@ -1177,6 +1198,12 @@ def _annotate_native_execution_metrics(
     # trade-count divergence (backtest can produce MORE trades than live).
     # Behavior is unchanged; this only measures the gap.
     metrics["same_bar_reentries"] = int(getattr(strategy, "_same_bar_reentries", 0) or 0)
+    # R2-001b / R3-001: bars where the worst intrabar price breached the
+    # bar-start liquidation price but no halt fired (SL/TP/condition escape,
+    # in-flight-exit stand-down, or entry-bar restriction) — a transparency
+    # counter for the bar-close model's disclosed residual blind spots. Pure
+    # pass-through of strategy state; no derivation logic here (R2-001b).
+    metrics["breach_but_escaped"] = int(getattr(strategy, "breach_but_escaped", 0) or 0)
     ledger = getattr(strategy, "_native_ledger", None) if strategy is not None else None
     metrics["native_fills_count"] = len(getattr(ledger, "order_events", [])) if ledger else 0
     metrics["commission_events_total"] = len(getattr(ledger, "commission_events", [])) if ledger else 0
@@ -1303,6 +1330,17 @@ def _compare_parity_metrics(native_metrics: dict, compat_metrics: dict) -> dict:
         PnL values.  Native is the MORE faithful fill model.  Forcing PnL
         equality would degrade native to compat's crude slippage model, which
         is architecturally wrong.  PnL is logged for transparency only.
+
+    D-010 (liquidation halt, native lane only): on a wide-excursion fixture
+    where the native lane's bar-close maintenance-margin halt fires
+    (liquidation_halts > 0), native and compat trade_count/exit_reason
+    sequences WILL diverge by design -- the compat lane (TradeSimulator) has
+    no liquidation halt yet (deferred fast-follow mirror). This is an
+    EXPECTED, documented divergence, not a fidelity regression; any parity
+    fixture that intentionally exercises a liquidating excursion should be
+    excluded from strict trade_count/win_rate parity assertions pending that
+    fast-follow. See
+    openspec/changes/2026-07-12-nautilus-liquidation-halt/design.md "Parity".
     """
     native_trades = int(native_metrics.get("total_trades", 0) or 0)
     compat_trades = int(compat_metrics.get("total_trades", 0) or 0)
@@ -1868,6 +1906,7 @@ def main() -> None:
         mode=args.mode,
         execution_mode=args.execution_mode,
         native_bracket_exits=native_bracket_exits,
+        liquidation_halt_enabled=not args.no_liquidation_halt,
         initial_capital=args.capital,
         leverage=args.leverage,
         slippage_pct=args.slippage_pct,
@@ -2484,15 +2523,20 @@ def main() -> None:
     # (documented spikes to 0.1-1%/8h). Modeling real funding settlement is a
     # separate follow-up; this is disclosure only.
     metrics["funding_modeled"] = False
-    # F-3 (RONDA 5, safe metrics-layer): the venue has NO liquidation model — equity
-    # is floored at 0 post-hoc and execution never halts at a maintenance-margin
-    # breach. Disclose it per-run (like funding). Additionally, leverage the F-2
-    # intra-trade MTM drawdown to flag when a position WOULD have been liquidated
-    # mid-hold: if the deepest MTM dip meets/exceeds the initial capital, the run is
-    # likely physically unreachable on the venue (the real position would have been
-    # liquidated before recovering). A full execution-layer maintenance-margin halt
-    # is a deferred SDD follow-up.
-    metrics["liquidation_modeled"] = False
+    # As of the bar-close liquidation halt (v1, native lane only — see
+    # openspec/changes/2026-07-12-nautilus-liquidation-halt/design.md), the
+    # venue DOES enforce a maintenance-margin breach check on every 5m bar
+    # (position-still-open, AFTER SL/TP/condition exit processing). This is a
+    # best-effort CONSERVATIVE bar-close model, not a full intrabar
+    # SimulatedExchange liquidation-order rewrite (deferred fast-follow) — see
+    # `breach_but_escaped` below for the disclosed residual intrabar-ordering
+    # blind spots (TP-escape, entry-bar dip). liquidation_modeled reflects
+    # whether the halt path was actually enabled for this run, not merely
+    # whether the native lane was selected.
+    metrics["liquidation_modeled"] = (
+        config.execution_mode == "nautilus_trade_fill"
+        and bool(getattr(config, "liquidation_halt_enabled", True))
+    )
     # NOTE: mtm_liquidation_breach is computed AFTER _annotate_native_execution_metrics
     # below, which is what populates max_drawdown_abs_mtm (RONDA 2 fix RA-A-001/RA-B-001:
     # computing it here read the key before it existed → always False / dead banner).

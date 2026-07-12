@@ -55,6 +55,7 @@ from nautilus_trader.model.enums import BarAggregation, PriceType
 from nautilus_trader.model.identifiers import ClientOrderId, InstrumentId
 from nautilus_trader.trading.strategy import Strategy
 
+from backend_nautilus.backtest import margin_tiers
 from backend_nautilus.backtest.config import BacktestConfig
 from backend_nautilus.backtest.event_ledger import NativeEventLedger
 from backend_nautilus.backtest.simulator import TradeSimulator
@@ -371,6 +372,37 @@ class YAMLSignalStrategy(Strategy):
         # by `_cancel_bracket_orders`; consumed (discard-and-return) at the top
         # of `_handle_exit_rejection`.
         self._native_routine_cancel_ids: set = set()
+        # ── Bar-close maintenance-margin liquidation halt (native lane v1) ──
+        # See openspec/changes/2026-07-12-nautilus-liquidation-halt/design.md.
+        # True when a native position was open at the START of the current 5m
+        # bar (sampled BEFORE the exit loop, in on_bar) — v1's "no liquidation
+        # on the entry bar" restriction keys off this, not a live re-read.
+        self._pos_open_at_bar_start: bool = False
+        # Snapshot of (side, liq, entry, qty, wb, entry_fee_open, position_id)
+        # computed for the position open at bar START, BEFORE the exit loop
+        # runs. Used only for the breach_but_escaped disclosure metric (R3-001)
+        # — a position that escapes liquidation this bar (TP/SL/condition exit,
+        # or the in-flight-exit stand-down) may already be flat/closed by the
+        # time `_check_liquidation` runs, so the halt-eligible `liq` must be
+        # captured up front. Reset to None at the top of every 5m on_bar.
+        self._liq_snapshot_bar_start: Optional[dict] = None
+        # Position-id-scoped guard (D-008) for the ledger-neutral reduce-only
+        # flatten submitted by a fired liquidation halt. Set just before
+        # `submit_order` in `_fire_liquidation_halt`; matched (and cleared) in
+        # `on_position_closed`'s echo-of-our-own-flatten no-op branch. Cleared
+        # defensively at EOD/run-teardown (on_stop) if the flatten never fills
+        # (e.g. a last-bar liquidation with no further tick).
+        self._native_liquidated_position_id: Optional[str] = None
+        # Per-run transparency counter (R2-001b / spec "Best-Effort Disclosure
+        # of Residual Intrabar Cases"): bars where the worst intrabar price
+        # breached the bar-start liquidation price but no halt fired because
+        # the position exited/survived via a non-liquidation path. Metric-only
+        # — never affects the ledger, equity, or trade sequence.
+        self.breach_but_escaped: int = 0
+        # Set True for the remainder of a bar in which a liquidation halt just
+        # fired, so `on_bar` suppresses that bar's new-entry evaluation
+        # (Post-Halt Order Suppression). Reset at the top of every 5m on_bar.
+        self._liq_halt_fired_this_bar: bool = False
 
     # ── Lifecycle ─────────────────────────────────────────────────────────────
 
@@ -572,6 +604,13 @@ class YAMLSignalStrategy(Strategy):
         # parity.  The gate inside the helper enforces all safety conditions.
         if self._sim is None:
             self._force_close_native_end_of_data_if_backtest()
+            # D-008 timeout: a last-bar liquidation halt's reduce-only flatten
+            # may never fill (no further tick arrives before the replay ends).
+            # The synthetic row is already CLOSED in the ledger regardless, so
+            # a never-arriving flatten cannot strand an open row — just clear
+            # the guard so it cannot leak into a subsequent run reusing the
+            # same strategy instance.
+            self._native_liquidated_position_id = None
         logger.info(
             "YAMLSignalStrategy stopped — %d signals emitted, %d trades",
             len(self.signals),
@@ -948,6 +987,21 @@ class YAMLSignalStrategy(Strategy):
             self._last_bar_close_price = float(bar.close)
             self._last_bar_close_ms = float(now_ms)
 
+            # Liquidation halt (v1): sample bar-start position state + the
+            # breach_but_escaped snapshot BEFORE the exit loop runs (R3-001 —
+            # by the time `_check_liquidation` runs post-exit-loop, a
+            # TP/SL/condition escape may already have cleared
+            # `_native_open_trade`, so the halt-eligible liq must be captured
+            # up front). Reset the suppression flag for this fresh bar.
+            # getattr defaults mirror the file-wide defensive pattern (see
+            # _native_bracket_exits/_bracket_sl_id) so lightweight
+            # `__new__`-built unit harnesses that skip __init__ still work.
+            self._pos_open_at_bar_start = getattr(self, "_native_open_trade", None) is not None
+            self._liq_snapshot_bar_start = (
+                self._compute_liq_snapshot() if self._pos_open_at_bar_start else None
+            )
+            self._liq_halt_fired_this_bar = False
+
             # R5-2: sample the intra-trade MTM drawdown from this bar's
             # low/high while a position is open (no-op when flat). Separate from the
             # realized equity curve — pure risk disclosure, no money metric changes.
@@ -1059,7 +1113,16 @@ class YAMLSignalStrategy(Strategy):
                             if fully_closed:
                                 break
 
-            self._evaluate(now_ms)
+            # Liquidation halt (v1): AFTER the exit loop, BEFORE _evaluate — a
+            # position closed intrabar by SL/TP/condition exit is already flat
+            # here and the check no-ops; only a position that genuinely
+            # survives the bar reaches it. See design.md "Seam placement".
+            self._check_liquidation(float(bar.low), float(bar.high))
+
+            if not self._liq_halt_fired_this_bar:
+                self._evaluate(now_ms)
+            # else: Post-Halt Order Suppression — no new-entry evaluation on
+            # the bar a liquidation halt just fired.
 
         elif bar.bar_type == self._bar_type_4h:
             self._update_context(now_ms)
@@ -3202,6 +3265,21 @@ class YAMLSignalStrategy(Strategy):
         self._native_ledger.record_position_event(position)
 
         closing_pid = position.get("position_id")
+
+        # Liquidation-halt guard (D-008, position-id-scoped): this event is the
+        # echo of the reduce-only flatten `_fire_liquidation_halt` submitted —
+        # the synthetic row already finalized the close (price/PnL/equity), so
+        # this echo must NO-OP (never re-book) rather than fall into the
+        # normal-close path below.
+        liquidated_pid = getattr(self, "_native_liquidated_position_id", None)
+        if liquidated_pid is not None and str(closing_pid) == str(liquidated_pid):
+            self._native_liquidated_position_id = None
+            self._current_position = None
+            self._pending_native_exit = None
+            self._pending_native_exit_reason = None
+            self._native_exit_rejection_count = 0
+            return
+
         trade_to_close: Optional[dict] = None
         if self._native_open_trade is not None and self._position_event_matches_trade(
             closing_pid, self._native_open_trade
@@ -4032,6 +4110,286 @@ class YAMLSignalStrategy(Strategy):
         if price and isinstance(price, (int, float)) and price > 0:
             return float(price)
         return None
+
+    # ── Liquidation halt (native lane v1) ───────────────────────────────────
+    # See openspec/changes/2026-07-12-nautilus-liquidation-halt/design.md +
+    # specs/backtest-liquidation-halt/spec.md + specs/margin-reference-data/spec.md.
+
+    def _compute_liq_snapshot(self) -> Optional[dict]:
+        """Compute the current cross-margin liquidation price for the open
+        native position, or None if the gate/inputs are not eligible.
+
+        Pure read — never mutates the ledger/equity. Used both by the
+        bar-start snapshot (breach_but_escaped disclosure, R3-001) and by
+        `_check_liquidation`'s post-exit-loop breach test.
+
+        Mirrors the EOD synthetic-close 5-condition gate (`_sim is None`,
+        `execution_mode == "nautilus_trade_fill"`, `not live_mode`, open trade
+        present, status OPEN) — see design.md "Firing Gate".
+        """
+        if not (
+            self._sim is None
+            and self._config.execution_mode == "nautilus_trade_fill"
+            and not self._config.live_mode
+            and self._native_open_trade is not None
+            and self._native_open_trade.get("status") == "OPEN"
+        ):
+            return None
+        trade = self._native_open_trade
+        side = self._native_direction_from_side(trade.get("entry_side"))
+        if side not in ("LONG", "SHORT"):
+            return None
+        entry = self._native_float(trade.get("entry_price"))
+        qty = self._native_open_trade_quantity()
+        if entry <= 0.0 or qty <= 0.0:
+            return None
+        # WB basis (D-007): rolling equity minus the open trade's un-booked
+        # entry commission. If a prior partial close already booked the full
+        # entry fee into equity (`_native_position_snapshot_fired`), treat
+        # `entry_fee_open` as 0 — do NOT subtract it a second time.
+        entry_fee_open = (
+            0.0
+            if self._native_position_snapshot_fired
+            else self._native_float(trade.get("entry_fee"))
+        )
+        wb = self._native_current_equity - entry_fee_open
+        liq = margin_tiers.solve_liquidation_price(wb, entry, qty, side)
+        if liq <= 0.0:
+            # D-011 guard: no phantom liq at 0/negative.
+            return None
+        # Degenerate-Position Guard (R2-004) — never let a non-physical
+        # (wrong-side or wallet-depleted) liq computation reach the breach
+        # test, where it could fabricate a liquidation PROFIT.
+        if (wb - entry_fee_open) <= 0.0:
+            logger.debug(
+                "[native][liquidation] guard: WB-fee<=0, skipping "
+                "(entry=%s qty=%s wb=%s entry_fee_open=%s)",
+                entry, qty, wb, entry_fee_open,
+            )
+            return None
+        if side == "LONG" and liq >= entry:
+            logger.debug(
+                "[native][liquidation] guard: wrong-side LONG liq>=entry "
+                "(liq=%s entry=%s) — skipping", liq, entry,
+            )
+            return None
+        if side == "SHORT" and liq <= entry:
+            logger.debug(
+                "[native][liquidation] guard: wrong-side SHORT liq<=entry "
+                "(liq=%s entry=%s) — skipping", liq, entry,
+            )
+            return None
+        return {
+            "side": side,
+            "liq": liq,
+            "entry": entry,
+            "qty": qty,
+            "wb": wb,
+            "entry_fee_open": entry_fee_open,
+            "position_id": trade.get("position_id") or trade.get("entry_position_id"),
+        }
+
+    @staticmethod
+    def _liq_breached(side: str, liq: float, bar_low: float, bar_high: float) -> bool:
+        """Worst-case intrabar price test (last-price proxy, margin-reference-
+        data spec "Last-Price Proxy Documented as Default")."""
+        if side == "LONG":
+            return bar_low <= liq
+        return bar_high >= liq
+
+    def _check_liquidation(self, bar_low: float, bar_high: float) -> None:
+        """Bar-close maintenance-margin liquidation halt (v1, native lane only).
+
+        Runs AFTER the bar's normal SL/TP/condition exit loop. Fires a forced
+        close at the computed liquidation price ONLY when, after that exit
+        processing, the position remains open AND the bar's worst-case
+        intrabar price breached the liquidation price computed at bar-close.
+
+        This is a **best-effort conservative** guarantee over the ENUMERATED
+        caught case, NOT an absolute "never fabricates edge" claim — see
+        design.md "Owner Decision" table and spec "Conservative Interaction
+        With SL/TP". Residual intrabar-ordering cases (TP-escape, entry-bar
+        dip) are disclosed via `breach_but_escaped`, never silently dropped.
+        """
+        # getattr defaults mirror the file-wide defensive pattern so a
+        # lightweight `__new__`-built unit harness that skips __init__ (and
+        # never sets backtest_config/_pos_open_at_bar_start) still works.
+        bt_cfg = getattr(self._config, "backtest_config", None)
+        if bt_cfg is not None and not getattr(bt_cfg, "liquidation_halt_enabled", True):
+            return
+
+        halt_fired = False
+        # v1 breach preconditions: position was open at bar start (no
+        # entry-bar liquidation), and no native exit is in-flight this tick
+        # (R2-001a — the venue may already be mid-close on this position; see
+        # design.md "Event-ordering race").
+        can_fire = (
+            getattr(self, "_pos_open_at_bar_start", False)
+            and getattr(self, "_pending_native_exit", None) is None
+        )
+        if can_fire:
+            snapshot = self._compute_liq_snapshot()
+            if snapshot is not None and self._liq_breached(
+                snapshot["side"], snapshot["liq"], bar_low, bar_high
+            ):
+                self._fire_liquidation_halt(snapshot)
+                halt_fired = True
+
+        if not halt_fired:
+            # Best-Effort Disclosure of Residual Intrabar Cases (R2-001b /
+            # R3-001): key off the BAR-START snapshot — by now the position
+            # may already be flat (TP/SL/condition exit filled this bar) or
+            # the in-flight-exit gate may have stood the check down, either
+            # of which is exactly the "escaped via a non-liquidation path"
+            # case the spec requires disclosing. Metric-only: no ledger effect.
+            bar_start_snapshot = getattr(self, "_liq_snapshot_bar_start", None)
+            if bar_start_snapshot is not None and self._liq_breached(
+                bar_start_snapshot["side"],
+                bar_start_snapshot["liq"],
+                bar_low,
+                bar_high,
+            ):
+                self.breach_but_escaped = getattr(self, "breach_but_escaped", 0) + 1
+
+    def _fire_liquidation_halt(self, snapshot: dict) -> None:
+        """Force-close the open native position at its computed liquidation
+        price and submit a ledger-neutral reduce-only flatten.
+
+        Mirrors the trusted END_OF_DATA synthetic-close pattern: mutates the
+        existing `_native_open_trade` row in-place (no phantom second row),
+        books the loss via ONE cumulative equity snapshot (R2-002 — same
+        shape as a normal close, so F9 reconciliation closes exactly), then
+        routes the NT flatten through the existing `_native_compensating_close_ids`
+        ledger-neutral swallow (D-004) so its fill cannot fabricate an entry
+        row or double-book a fee.
+        """
+        trade = self._native_open_trade
+        if trade is None:
+            return  # defensive — gated by callers, never expected
+
+        side = snapshot["side"]
+        liq = snapshot["liq"]
+        entry = snapshot["entry"]
+        qty = snapshot["qty"]
+        entry_fee_open = snapshot["entry_fee_open"]
+
+        bt_cfg = self._config.backtest_config or BacktestConfig(strategy_file="")
+        taker_fee_rate = float(getattr(bt_cfg, "taker_fee", 0.00055) or 0.00055)
+        # Liquidation-Price Haircut Exemption (fidelity tradeoff, documented in
+        # spec): the fill books EXACTLY at `liq`, no slippage haircut, the same
+        # exemption END_OF_DATA synthetic closes get — the taker fee still
+        # applies (a liquidation is not a free close).
+        exit_fee = liq * qty * taker_fee_rate
+
+        exit_time_ms = self._last_bar_close_ms if self._last_bar_close_ms else self._last_eval_ms
+        exit_time = exit_time_ms * 1_000_000  # ms -> ns, consistent with entry_time (NED-5 pattern)
+
+        # Halt PnL (R2-002): ONE cumulative snapshot carries BOTH the gross
+        # liq loss (net of the taker exit fee) AND, if not already booked by a
+        # prior partial snapshot, the un-booked entry commission — mirrors a
+        # normal close exactly, so reconcile_three_way/F9 closes with no
+        # per-liquidation warning.
+        side_sign = 1.0 if side == "LONG" else -1.0
+        leg_pnl_component = side_sign * (liq - entry) * qty - exit_fee
+        delta = leg_pnl_component - entry_fee_open
+        cumulative_liq_realized = self._native_last_realized_pnl + delta
+
+        trade.update(
+            {
+                "exit_time": exit_time,
+                "exit_price": liq,
+                "exit_reason": "liquidation",
+                "exit_source": "native_liquidation_synthetic",
+                "status": "CLOSED",
+                "exit_fee": self._sum_native_values(trade.get("exit_fee"), exit_fee),
+                "exit_fill_quantity": self._sum_native_values(
+                    trade.get("exit_fill_quantity"), qty
+                ),
+                # Cumulative snapshot delta — identical in shape to a normal
+                # close's `realized_pnl` (R2-002), NOT the bare per-leg gross.
+                "realized_pnl": delta,
+                "position_id": trade.get("position_id") or snapshot.get("position_id"),
+                # Audit-only stamp (R2-002/R2-005): records WHICH path booked
+                # the entry fee for forensic tracing. `reconcile_three_way`
+                # does NOT consume it to add/subtract anything — the
+                # cumulative delta above already reconciles.
+                "liq_fee_booked_to_equity": bool(entry_fee_open),
+            }
+        )
+        self._record_native_equity_snapshot(
+            {"realized_pnl": cumulative_liq_realized, "ts_event": exit_time}
+        )
+
+        closing_position_id = trade.get("position_id") or snapshot.get("position_id")
+
+        # Cancel any still-working native protective orders before flattening
+        # (mirrors the on_stop / on_position_closed cleanup pattern).
+        if getattr(self, "_native_bracket_exits", False):
+            self._cancel_bracket_orders()
+
+        # Ledger-neutral reduce-only flatten to keep SimulatedExchange flat
+        # (D-004). The synthesized row above is the source of truth for PnL —
+        # this flatten's fill must never fabricate a phantom entry row.
+        from nautilus_trader.model.enums import OrderSide
+
+        close_side = OrderSide.SELL if side == "LONG" else OrderSide.BUY
+        qty_obj = self._safe_native_quantity(qty)
+        if qty_obj is None or self._instrument_id is None:
+            logger.critical(
+                "[native][liquidation] flatten skipped (qty rounds to zero or no "
+                "instrument): position ledger-closed at liq=%s but the "
+                "SimulatedExchange net position may remain non-flat.",
+                liq,
+            )
+        else:
+            try:
+                order = self.order_factory.market(
+                    instrument_id=self._instrument_id,
+                    order_side=close_side,
+                    quantity=qty_obj,
+                    reduce_only=True,
+                )
+            except Exception as exc:  # pragma: no cover - defensive
+                order = None
+                logger.critical(
+                    "[native][liquidation] flatten order build failed: %s: %s; "
+                    "position ledger-closed at liq=%s but net position may "
+                    "remain non-flat.",
+                    type(exc).__name__, exc, liq,
+                )
+            if order is not None:
+                cid = str(order.client_order_id)
+                # JD-B-R3-001 invariant: no concurrent compensating closes for
+                # the same swallow set — this cid must be fresh.
+                assert cid not in self._native_compensating_close_ids, (
+                    "[native][liquidation] invariant violated: client_order_id "
+                    "already in _native_compensating_close_ids"
+                )
+                self._native_liquidated_position_id = closing_position_id
+                self._native_compensating_close_ids.add(cid)
+                self._record_submitted_client_order_id(order)
+                try:
+                    self.submit_order(order)
+                except Exception as exc:  # pragma: no cover - defensive
+                    logger.critical(
+                        "[native][liquidation] flatten submit failed: %s: %s; "
+                        "position ledger-closed at liq=%s but net position may "
+                        "remain non-flat.",
+                        type(exc).__name__, exc, liq,
+                    )
+
+        # Reset tracking state (prevent duplicate close, matches EOD pattern).
+        self._native_open_trade = None
+        self._current_position = None
+        self._pending_native_exit = None
+        self._pending_native_exit_reason = None
+        self._liq_halt_fired_this_bar = True
+
+        logger.info(
+            "[native][liquidation] halt fired: side=%s entry=%s liq=%s qty=%s "
+            "pnl=%s position_id=%s",
+            side, entry, liq, qty, delta, closing_position_id,
+        )
 
     def _force_close_native_end_of_data_if_backtest(self) -> bool:
         """Synthetically close the native ledger OPEN row at replay end.

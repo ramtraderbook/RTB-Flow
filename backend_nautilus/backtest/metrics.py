@@ -176,6 +176,11 @@ class BacktestMetrics:
         group. Not implemented here -- doc/TODO only, no multiplier invented.
         """
         _EOD_SYNTHETIC_MARKER = "native_end_of_data_synthetic"
+        # Liquidation-Price Haircut Exemption (fidelity tradeoff, documented in
+        # specs/backtest-liquidation-halt/spec.md): the forced liquidation
+        # close books exactly at the computed liquidation price — no slippage
+        # haircut — the same exemption END_OF_DATA synthetic closes get.
+        _LIQ_SYNTHETIC_MARKER = "native_liquidation_synthetic"
         _sf = BacktestMetrics._safe_float
         slip_frac = _sf(slippage_pct) / 100.0
 
@@ -183,10 +188,11 @@ class BacktestMetrics:
         cost_usdt = 0.0
         for t in trades:
             pnl = t.get("pnl_net", t.get("realized_pnl"))
-            if t.get("exit_source") == _EOD_SYNTHETIC_MARKER:
-                # L3 (fill-fidelity R2): the position never exited, but it DID
-                # pay a real entry-side execution cost when opened. Charge the
-                # ONE-SIDED entry cost only (no exit notional exists).
+            if t.get("exit_source") in (_EOD_SYNTHETIC_MARKER, _LIQ_SYNTHETIC_MARKER):
+                # L3 (fill-fidelity R2): the position never exited (EOD) or was
+                # force-closed at the exempt liquidation price (LIQ) — either way
+                # its EXIT slippage is exempt, but it DID pay a real entry-side
+                # execution cost when opened. Charge the ONE-SIDED entry cost only.
                 entry_price = _sf(t.get("entry_price"))
                 raw_position_size = t.get("position_size_usdt")
                 if (
@@ -275,8 +281,17 @@ class BacktestMetrics:
         # of realized per-trade PnL and, only then, report the UNFLOORED figures so a
         # catastrophic loss is not hidden. Normal (non-clamped) runs keep the
         # equity-derived values EXACTLY as before → byte-identical (determinism).
-        # NOTE: halting execution AT liquidation is a deferred EXECUTION-layer
-        # follow-up (out of scope here); this is a metrics-layer honesty fix only.
+        # NOTE: as of the bar-close liquidation halt (v1, native lane only —
+        # see openspec/changes/2026-07-12-nautilus-liquidation-halt/design.md),
+        # a real maintenance-margin breach halt CAN fire during on_bar and is
+        # signalled by the event-based `liquidation_halts` metric below (count
+        # of exit_reason="liquidation" rows), NOT by this `liquidated` flag —
+        # `liquidated` stays DEPLETION-only (realized_final <= eps); a cross
+        # liquidation force-closes one position and leaves residual equity > 0,
+        # so `liquidated` correctly stays False on a halted-but-solvent run
+        # (D-003). `reconcile_three_way` does NOT consume the liquidation row's
+        # `liq_fee_booked_to_equity` audit stamp (R2-002) — the cumulative
+        # snapshot delta already reconciles.
         _LIQUIDATION_EPS = 1e-9
         total_realized_pnl = sum(t.pnl_net for t in trades)
         # F3 (generalizes B4): the producer floors rolling equity at 0. On a true
@@ -663,6 +678,12 @@ class BacktestMetrics:
             "by_convergence_score": by_cs,
             "by_exit_reason": by_exit,
             "by_market_mode": by_mode,
+            # Event-based halt signal (D-003): count of exit_reason="liquidation"
+            # rows, naturally available from the by_exit breakdown above. This —
+            # NOT the depletion `liquidated` flag — is the authoritative "a
+            # liquidation halt occurred" signal (a cross liquidation leaves
+            # residual equity > 0, so `liquidated` may stay False).
+            "liquidation_halts": by_exit.get("liquidation", {}).get("count", 0),
         }
 
     @staticmethod
@@ -982,4 +1003,5 @@ class BacktestMetrics:
             "by_convergence_score": {},
             "by_exit_reason": {},
             "by_market_mode": {},
+            "liquidation_halts": 0,
         }
