@@ -870,6 +870,15 @@ class YAMLSignalStrategy(Strategy):
                     # off the explicit "native_end_of_data_synthetic" marker on the
                     # PRODUCTION path (the filter runs on this export, not raw rows).
                     "exit_source": trade.get("exit_source"),
+                    # F-1 (RONDA 5): True only when the EOD synthetic close actually
+                    # booked THIS row's entry fee into equity as a separate -entry_fee
+                    # snapshot (never-partial case). In the partial-then-EOD case the
+                    # full entry fee is already inside a scored leg's pnl_net, so the
+                    # booking was skipped and this stays False — reconcile_three_way
+                    # must NOT subtract the fee again for such rows.
+                    "eod_fee_booked_to_equity": bool(
+                        trade.get("eod_fee_booked_to_equity", False)
+                    ),
                     "position_id": trade.get("position_id"),
                     "client_order_id": trade.get("entry_client_order_id"),
                 }
@@ -3998,10 +4007,18 @@ class YAMLSignalStrategy(Strategy):
         # share a SECOND time. Byte-identical to prior behavior when there is no
         # EOD-open position.
         _entry_fee = self._native_float(self._native_open_trade.get("entry_fee"))
-        if _entry_fee and not self._native_position_snapshot_fired:
+        _fee_booked = bool(_entry_fee and not self._native_position_snapshot_fired)
+        if _fee_booked:
             self._record_native_equity_snapshot(
                 {"realized_pnl": -_entry_fee, "ts_event": exit_time}
             )
+        # F-1 (RONDA 5): stamp whether the fee was booked SEPARATELY into equity so
+        # reconcile_three_way subtracts it only for these rows. In the partial case
+        # (_fee_booked False) the full entry fee is already inside a scored leg's
+        # pnl_net; subtracting it in reconcile would double-count → false-positive
+        # RECONCILIATION WARNING. Stamped on the in-place row (survives into the
+        # native_trades_for_metrics export).
+        self._native_open_trade["eod_fee_booked_to_equity"] = _fee_booked
 
         # ── Reset tracking state (prevent duplicate close) ─────────────────
         self._native_open_trade = None

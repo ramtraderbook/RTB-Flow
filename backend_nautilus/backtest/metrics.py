@@ -488,16 +488,22 @@ class BacktestMetrics:
             if pnl is not None:
                 sum_pnl += BacktestMetrics._safe_float(pnl)
                 continue
-            # No realized PnL on this row. Legit only for an open-at-EOD position
-            # (synthetic EOD marker or an explicit OPEN status); its real fees are
-            # in equity but not in Σscored, so subtract them.
-            fees = BacktestMetrics._safe_float(
-                t.get("entry_fee")
-            ) + BacktestMetrics._safe_float(t.get("exit_fee"))
-            unscored_open_fees += fees
-            if not (t.get("exit_source") == _EOD or t.get("status") == "OPEN"):
+            # No realized PnL on this row. Legit only for an open-at-EOD position.
+            is_eod_open = t.get("exit_source") == _EOD or t.get("status") == "OPEN"
+            if not is_eod_open:
                 # A CLOSED, non-EOD row with no PnL — data anomaly, flag it loud.
                 anomalous_rows += 1
+            # F-1 (RONDA 5): subtract this row's fees ONLY when the EOD close booked
+            # them SEPARATELY into equity (never-partial case → -entry_fee snapshot).
+            # In the partial-then-EOD case NT already netted the FULL entry fee into
+            # the scored TP1 leg's pnl_net and the booking was SKIPPED, so the fee is
+            # already inside Σscored — subtracting it here again double-counts and
+            # false-positives the RECONCILIATION WARNING. The producer stamps
+            # `eod_fee_booked_to_equity` to distinguish the two cases exactly.
+            if t.get("eod_fee_booked_to_equity"):
+                unscored_open_fees += BacktestMetrics._safe_float(
+                    t.get("entry_fee")
+                ) + BacktestMetrics._safe_float(t.get("exit_fee"))
         final_capital = BacktestMetrics._safe_float(metrics.get("final_capital"))
         floor_masked = bool(
             metrics.get("equity_floor_masked") or metrics.get("liquidated")

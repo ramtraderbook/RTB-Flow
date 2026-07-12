@@ -134,11 +134,13 @@ def test_f9_reconcile_ok_on_normal_run():
 
 
 def test_f9_reconcile_accounts_for_open_at_eod_fee():
-    """EOD-synthetic row: entry fee is a real cost in equity but not in sum_pnl."""
+    """EOD-synthetic row (never-partial): entry fee WAS booked separately into
+    equity (eod_fee_booked_to_equity True) but is not in sum_pnl → subtract it."""
     trades = [
         {"pnl_net": 10.0},
         {"pnl_net": None, "entry_fee": 0.90, "exit_fee": 0.0,
-         "exit_source": "native_end_of_data_synthetic"},
+         "exit_source": "native_end_of_data_synthetic",
+         "eod_fee_booked_to_equity": True},
     ]
     # equity-derived final = 1000 + 10 - 0.90 = 1009.10
     metrics = {"total_pnl": 9.10, "final_capital": 1009.10}
@@ -353,18 +355,37 @@ def test_f9_reconcile_flags_anomalous_non_eod_none_pnl_row():
     assert r["ok"] is False
 
 
-def test_f9_reconcile_partial_then_eod_invariant_holds():
-    """TP1 scored leg + an EOD-open remainder reconciles (fees accounted once)."""
-    # TP1 leg pnl_net already net of its proportional entry+exit fee.
+def test_f9_reconcile_partial_then_eod_does_NOT_false_positive():
+    """RONDA 5 A-001 fix: TP1 scored leg + an EOD-open remainder whose fee was NOT
+    booked separately (partial case) must reconcile ok — the fee is already inside
+    the TP1 leg's pnl_net (NT nets the FULL entry fee at the first realized event),
+    so reconcile must NOT subtract it again."""
     trades = [
-        {"pnl_net": 4.5},  # scored TP1 leg
+        {"pnl_net": 4.5},  # scored TP1 leg — pnl_net ALREADY nets the full entry fee
         {"pnl_net": None, "entry_fee": 1.0, "exit_fee": 0.0,
-         "exit_source": "native_end_of_data_synthetic"},
+         "exit_source": "native_end_of_data_synthetic",
+         "eod_fee_booked_to_equity": False},  # partial case → fee NOT re-booked
     ]
-    metrics = {"total_pnl": 3.5, "final_capital": 1003.5}  # 1000 + 4.5 - 1.0
+    # Real producer equity: 1000 + 4.5 (the remainder fee is inside the 4.5).
+    metrics = {"total_pnl": 4.5, "final_capital": 1004.5}
     r = BacktestMetrics.reconcile_three_way(metrics, trades, initial_capital=1000.0)
     assert r["ok"] is True
-    assert r["anomalous_rows"] == 0
+    assert r["unscored_open_fees"] == 0.0  # nothing subtracted for the partial EOD row
+
+
+def test_f9_reconcile_never_partial_eod_subtracts_booked_fee():
+    """Never-partial position open at EOD: F1 booked -entry_fee separately into
+    equity (eod_fee_booked_to_equity True), so reconcile SUBTRACTS it to reconcile
+    with the zero-scored-trade equity."""
+    trades = [
+        {"pnl_net": None, "entry_fee": 0.9, "exit_fee": 0.0,
+         "exit_source": "native_end_of_data_synthetic",
+         "eod_fee_booked_to_equity": True},  # never-partial → fee booked into equity
+    ]
+    metrics = {"total_pnl": -0.9, "final_capital": 999.1}  # 1000 - 0.9 (F1 booked it)
+    r = BacktestMetrics.reconcile_three_way(metrics, trades, initial_capital=1000.0)
+    assert r["ok"] is True
+    assert abs(r["unscored_open_fees"] - 0.9) < 1e-9
 
 
 def test_f3_floor_gate_no_false_positive_without_a_floored_point():
