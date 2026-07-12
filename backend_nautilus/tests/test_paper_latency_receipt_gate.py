@@ -167,6 +167,98 @@ def test_allow_latency_unvalidated_bypasses_gate_with_warning(tmp_path, caplog):
     )
 
 
+def test_fresh_passing_receipt_allows_start(tmp_path):
+    """R3: a fresh (just-written) passing receipt is well within the default
+    30-day max-age window -- must not raise."""
+    cli = _load_module()
+    _write_summary(tmp_path, "momentum_long_2026-01-01_2026-01-31", passes=True)
+
+    cli._check_latency_receipt("momentum_long", results_root=str(tmp_path))
+
+
+def test_expired_passing_receipt_refuses(tmp_path):
+    """R3: a passing receipt older than max_age_days is EXPIRED and must be
+    ignored -- the gate refuses exactly like the 'no receipt' case. `now` is
+    injected so this does not depend on wall-clock drift."""
+    cli = _load_module()
+    _write_summary(tmp_path, "momentum_long_2026-01-01_2026-01-31", passes=True)
+    summary_path = tmp_path / "momentum_long_2026-01-01_2026-01-31" / "summary.json"
+    mtime = os.path.getmtime(summary_path)
+
+    # Simulate "now" being 31 days after the receipt was written (default
+    # max_age_days=30) -- must refuse as expired.
+    fake_now = mtime + (31 * 86400.0)
+
+    with pytest.raises(cli.LatencyReceiptError):
+        cli._check_latency_receipt(
+            "momentum_long", results_root=str(tmp_path), now=fake_now,
+        )
+
+
+def test_receipt_within_max_age_still_allows_start(tmp_path):
+    """R3: a receipt within the max-age window (even close to the boundary)
+    must still be accepted."""
+    cli = _load_module()
+    _write_summary(tmp_path, "momentum_long_2026-01-01_2026-01-31", passes=True)
+    summary_path = tmp_path / "momentum_long_2026-01-01_2026-01-31" / "summary.json"
+    mtime = os.path.getmtime(summary_path)
+
+    fake_now = mtime + (29 * 86400.0)
+
+    cli._check_latency_receipt(
+        "momentum_long", results_root=str(tmp_path), now=fake_now,
+    )
+
+
+def test_custom_max_age_days_is_respected(tmp_path):
+    """R3: an injectable max_age_days overrides the default (30d) window."""
+    cli = _load_module()
+    _write_summary(tmp_path, "momentum_long_2026-01-01_2026-01-31", passes=True)
+    summary_path = tmp_path / "momentum_long_2026-01-01_2026-01-31" / "summary.json"
+    mtime = os.path.getmtime(summary_path)
+
+    fake_now = mtime + (2 * 86400.0)
+
+    # max_age_days=1 -- a 2-day-old receipt must now be expired.
+    with pytest.raises(cli.LatencyReceiptError):
+        cli._check_latency_receipt(
+            "momentum_long", results_root=str(tmp_path), now=fake_now, max_age_days=1.0,
+        )
+
+
+def test_env_var_max_age_days_is_respected(tmp_path, monkeypatch):
+    """R3: LATENCY_RECEIPT_MAX_AGE_DAYS env var overrides the default when
+    max_age_days is not explicitly passed."""
+    cli = _load_module()
+    _write_summary(tmp_path, "momentum_long_2026-01-01_2026-01-31", passes=True)
+    summary_path = tmp_path / "momentum_long_2026-01-01_2026-01-31" / "summary.json"
+    mtime = os.path.getmtime(summary_path)
+
+    fake_now = mtime + (2 * 86400.0)
+    monkeypatch.setenv("LATENCY_RECEIPT_MAX_AGE_DAYS", "1")
+
+    with pytest.raises(cli.LatencyReceiptError):
+        cli._check_latency_receipt("momentum_long", results_root=str(tmp_path), now=fake_now)
+
+
+def test_allow_latency_unvalidated_bypasses_expiry_too(tmp_path):
+    """R3: --allow-latency-unvalidated bypasses the gate entirely, including
+    the expiry check -- must not raise even with a far-future `now`."""
+    cli = _load_module()
+    _write_summary(tmp_path, "momentum_long_2026-01-01_2026-01-31", passes=True)
+    summary_path = tmp_path / "momentum_long_2026-01-01_2026-01-31" / "summary.json"
+    mtime = os.path.getmtime(summary_path)
+
+    fake_now = mtime + (365 * 86400.0)
+
+    cli._check_latency_receipt(
+        "momentum_long",
+        results_root=str(tmp_path),
+        allow_unvalidated=True,
+        now=fake_now,
+    )
+
+
 def test_gate_wired_only_into_paper_lane_not_testnet_or_mainnet(tmp_path, monkeypatch):
     """main() must call _check_latency_receipt only when neither
     --testnet-exec nor --real/--mainnet-exec is set."""

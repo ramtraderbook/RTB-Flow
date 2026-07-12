@@ -100,32 +100,99 @@ class LatencyReceiptError(SystemExit):
         self.message = message
 
 
+_LATENCY_RECEIPT_MAX_AGE_DAYS_ENV = "LATENCY_RECEIPT_MAX_AGE_DAYS"
+_LATENCY_RECEIPT_MAX_AGE_DAYS_DEFAULT = 30.0
+
+
+def _resolve_latency_receipt_max_age_days(
+    max_age_days: Optional[float], log: logging.Logger
+) -> float:
+    """Resolve the receipt max-age window, mirroring the
+    `MAINNET_EVIDENCE_MAX_AGE_DAYS` pattern in
+    `backend_nautilus/live/execution_gate.py::validate_mainnet_evidence`.
+
+    `max_age_days=None` (default) reads the `LATENCY_RECEIPT_MAX_AGE_DAYS`
+    env var, falling back to `_LATENCY_RECEIPT_MAX_AGE_DAYS_DEFAULT` (30
+    days) when unset/malformed/non-finite/<=0.
+    """
+    if max_age_days is None:
+        raw_age = os.getenv(_LATENCY_RECEIPT_MAX_AGE_DAYS_ENV)
+        if raw_age is None or not raw_age.strip():
+            max_age_days = _LATENCY_RECEIPT_MAX_AGE_DAYS_DEFAULT
+        else:
+            try:
+                max_age_days = float(raw_age)
+            except (TypeError, ValueError):
+                log.warning(
+                    "[gate] latency-receipt: %s=%r is not a valid number -- "
+                    "falling back to default of %.1f days.",
+                    _LATENCY_RECEIPT_MAX_AGE_DAYS_ENV, raw_age,
+                    _LATENCY_RECEIPT_MAX_AGE_DAYS_DEFAULT,
+                )
+                max_age_days = _LATENCY_RECEIPT_MAX_AGE_DAYS_DEFAULT
+
+    if not math.isfinite(max_age_days) or max_age_days <= 0:
+        log.warning(
+            "[gate] latency-receipt: max_age_days=%s is invalid (must be a "
+            "finite number > 0) -- falling back to default of %.1f days.",
+            max_age_days, _LATENCY_RECEIPT_MAX_AGE_DAYS_DEFAULT,
+        )
+        max_age_days = _LATENCY_RECEIPT_MAX_AGE_DAYS_DEFAULT
+    return max_age_days
+
+
 def _check_latency_receipt(
     strategy_name: str,
     results_root: str = "results/latency_stress",
     *,
     allow_unvalidated: bool = False,
+    max_age_days: Optional[float] = None,
+    now: Optional[float] = None,
     log: Optional[logging.Logger] = None,
 ) -> None:
-    """M1 (fill-fidelity R2): fail-closed gate for the PAPER lane only.
+    """M1 (fill-fidelity R2/R3): fail-closed gate for the PAPER lane only.
 
     A latency-stress sweep (`scripts/latency_stress_sweep.py`) writes
     `results/latency_stress/<strategy>_<from>_<to>/summary.json` with a
     `verdict.passes_latency_gate` bool. Before a paper session starts, at
     least ONE such receipt must exist for `strategy_name` with
-    `passes_latency_gate == True` -- otherwise a strategy could be promoted
-    to paper having never been validated against realistic execution latency.
+    `passes_latency_gate == True` AND not be expired -- otherwise a strategy
+    could be promoted to paper having never been validated against realistic
+    execution latency, or validated so long ago that the finding is stale.
+
+    Receipt-age source (R3 hardening): `summary.json`'s `meta` dict written by
+    `latency_stress_sweep.py` carries NO timestamp field (only
+    strategy/date_from/date_to/latencies/execution_mode/exit_model/cache) --
+    confirmed by reading that script directly. Since there is no
+    artifact-internal timestamp to prefer, this gate falls back to the
+    `summary.json` file's mtime (`os.path.getmtime`) as the receipt's
+    "produced at" timestamp. This is acceptable here (unlike anywhere in the
+    backtest output path) because this is a live-startup gate evaluated once
+    at process start against the wall clock -- it never feeds indicators,
+    signals, or backtest metrics, so it carries no determinism risk.
 
     Refuses (raises `LatencyReceiptError`, a `SystemExit` subclass) when:
     - the results root directory does not exist,
     - no `{strategy}_*/summary.json` files are found,
     - every found summary.json is malformed / unreadable,
-    - every found summary.json's `verdict.passes_latency_gate` is not `True`.
+    - every found summary.json's `verdict.passes_latency_gate` is not `True`,
+    - every otherwise-passing summary.json is EXPIRED (mtime older than
+      `max_age_days`, fail-closed -- same message path as "no receipt").
 
     `allow_unvalidated=True` (--allow-latency-unvalidated) bypasses the gate
-    entirely for diagnostic paper sessions, loudly logging the bypass.
-    Testnet/mainnet lanes never call this function -- they have their own
-    gate chains (assert_mainnet_safe / testnet-exec gates), untouched here.
+    (including expiry) entirely for diagnostic paper sessions, loudly logging
+    the bypass. Testnet/mainnet lanes never call this function -- they have
+    their own gate chains (assert_mainnet_safe / testnet-exec gates),
+    untouched here.
+
+    Args:
+        max_age_days: Recency window in days. `None` (default) reads the
+            `LATENCY_RECEIPT_MAX_AGE_DAYS` env var (default 30.0 when
+            unset/malformed/non-finite/<=0). Injectable for deterministic
+            tests.
+        now: Injectable "current time" (as a `time.time()`-style epoch
+            float) for deterministic testing. `None` (default) reads the
+            wall clock once at the call boundary.
     """
     _log = log or logging.getLogger("live.main")
     if allow_unvalidated:
@@ -137,16 +204,20 @@ def _check_latency_receipt(
         )
         return
 
+    resolved_max_age_days = _resolve_latency_receipt_max_age_days(max_age_days, _log)
+    now_ts = time.time() if now is None else now
+    max_age_s = resolved_max_age_days * 86400.0
+
     _cmd = (
         f"{sys.executable} "
         f"scripts/latency_stress_sweep.py --strategy {strategy_name} "
         f"--from <YYYY-MM-DD> --to <YYYY-MM-DD>"
     )
     _refusal = (
-        f"ERROR: no PASSING latency-stress receipt found for strategy "
+        f"ERROR: no PASSING (non-expired) latency-stress receipt found for strategy "
         f"'{strategy_name}' under '{results_root}'. Paper promotion REFUSED "
-        f"(fail-closed) -- a strategy must clear a latency-stress sweep before "
-        f"it advances to paper.\n"
+        f"(fail-closed) -- a strategy must clear a latency-stress sweep within "
+        f"the last {resolved_max_age_days:g} days before it advances to paper.\n"
         f"Run:\n    {_cmd}\n"
         f"Then re-run this paper session (or pass --allow-latency-unvalidated "
         f"for a diagnostic-only session)."
@@ -174,11 +245,35 @@ def _check_latency_receipt(
             if not isinstance(meta, dict) or meta.get("strategy") != strategy_name:
                 continue
             verdict = data.get("verdict")
-            if isinstance(verdict, dict) and verdict.get("passes_latency_gate") is True:
-                _log.info(
-                    "Paper-lane latency-receipt gate: PASS (found %s).", summary_path
+            if not (isinstance(verdict, dict) and verdict.get("passes_latency_gate") is True):
+                continue
+
+            # R3: expiry check. No timestamp field exists inside summary.json's
+            # meta (see docstring) -- fall back to file mtime. A receipt whose
+            # mtime cannot be read (OSError) is treated conservatively as
+            # EXPIRED (fail-closed), never accepted.
+            try:
+                mtime = os.path.getmtime(summary_path)
+            except OSError:
+                _log.warning(
+                    "Paper-lane latency-receipt gate: could not stat mtime of "
+                    "%s -- treating as EXPIRED (fail-closed).", summary_path,
                 )
-                return
+                continue
+            age_s = now_ts - mtime
+            if age_s > max_age_s:
+                _log.warning(
+                    "Paper-lane latency-receipt gate: %s is a PASSING receipt but "
+                    "EXPIRED (age=%.1fd > max_age=%.1fd) -- ignoring.",
+                    summary_path, age_s / 86400.0, resolved_max_age_days,
+                )
+                continue
+
+            _log.info(
+                "Paper-lane latency-receipt gate: PASS (found %s, age=%.1fd).",
+                summary_path, age_s / 86400.0,
+            )
+            return
 
     print(_refusal, file=sys.stderr)
     raise LatencyReceiptError(_refusal)
