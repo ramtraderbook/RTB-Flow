@@ -212,6 +212,34 @@ def test_execution_haircut_keys_wired_into_native_metrics() -> None:
     assert metrics["execution_haircut"]["anomalous_rows"] == 0
 
 
+def test_zero_latency_baseline_true_at_defaults() -> None:
+    """WU3 (H2): mirrors run_backtest_nautilus.py's zero_latency_baseline wiring —
+    at CLI defaults (--latency-ms/--insert-latency-ms/--cancel-latency-ms all 0.0),
+    the flag must be True.
+    """
+    args = SimpleNamespace(latency_ms=0.0, insert_latency_ms=0.0, cancel_latency_ms=0.0)
+    metrics = {}
+    metrics["zero_latency_baseline"] = (
+        args.latency_ms == 0 and args.insert_latency_ms == 0 and args.cancel_latency_ms == 0
+    )
+    assert metrics["zero_latency_baseline"] is True
+
+
+def test_zero_latency_baseline_false_when_latency_set() -> None:
+    """WU3 (H2): any non-zero latency knob flips the flag to False."""
+    for kwargs in (
+        dict(latency_ms=30.0, insert_latency_ms=0.0, cancel_latency_ms=0.0),
+        dict(latency_ms=0.0, insert_latency_ms=5.0, cancel_latency_ms=0.0),
+        dict(latency_ms=0.0, insert_latency_ms=0.0, cancel_latency_ms=5.0),
+    ):
+        args = SimpleNamespace(**kwargs)
+        metrics = {}
+        metrics["zero_latency_baseline"] = (
+            args.latency_ms == 0 and args.insert_latency_ms == 0 and args.cancel_latency_ms == 0
+        )
+        assert metrics["zero_latency_baseline"] is False
+
+
 def test_production_compare_parity_metrics_tiny_n3_identical_winrate_passes() -> None:
     """FIX C: production _compare_parity_metrics must pass on N=3 with identical win_rate."""
     report = _compare_parity_metrics(

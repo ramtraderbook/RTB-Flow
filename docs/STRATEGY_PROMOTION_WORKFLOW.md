@@ -49,6 +49,13 @@ the canonical Nautilus execution path.
 - Fidelity gates pass: determinism ×3, no wall-clock leak detected.
 - `gate_status=passed` in `metrics.json`.
 
+**H2 note (zero-latency baseline):** `--latency-ms` defaults to `0.0`, so a
+Step 1 `VALIDATED` run is normally produced at the zero-latency fidelity
+baseline (`metrics["zero_latency_baseline"]=true`) — optimistic, not a
+promotion credential by itself. The Step 2b latency-sweep tooling below
+should read this flag; it is MANDATORY before promotion, it is not being
+rebuilt here.
+
 **Run (fresh native replay — promotable):**
 ```bash
 C:/Users/ramir/Desktop/RTB-Flow-v1.0/.venv-nautilus/Scripts/python.exe \

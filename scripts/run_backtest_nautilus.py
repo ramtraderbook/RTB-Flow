@@ -208,6 +208,34 @@ NOTE: Must be run with .venv-nautilus Python:
         help="Extra latency (ms) added specifically to order cancellations, on top of --latency-ms. Default 0.0.",
     )
     parser.add_argument(
+        "--prob-fill-on-limit",
+        type=float,
+        default=None,
+        help="(WU4/H1, opt-in) Probability [0-1] that a resting LIMIT order "
+             "(native bracket TP1/TP2) fills when the market touches its price. "
+             "Nautilus default (no FillModel attached) is 1.0 -- certain fill, "
+             "no queue-position model, optimistic on the exit leg. Setting this "
+             "attaches a nautilus_trader FillModel to the replay venue. "
+             "Default None = unset, bit-identical to current behavior. "
+             "Stress-only diagnostic -- never a promotion credential.",
+    )
+    parser.add_argument(
+        "--prob-slippage",
+        type=float,
+        default=None,
+        help="(WU4/H1, opt-in) Probability [0-1] that a fill slips one tick "
+             "against the order, per the nautilus_trader FillModel. Default "
+             "None = unset (0.0 if only --prob-fill-on-limit is given).",
+    )
+    parser.add_argument(
+        "--fill-model-seed",
+        type=int,
+        default=42,
+        help="(WU4) Random seed for the opt-in FillModel (deterministic fills "
+             "per seed). Only used when --prob-fill-on-limit or --prob-slippage "
+             "is set. Default 42.",
+    )
+    parser.add_argument(
         "--native-bracket-exits",
         action="store_true",
         help="(Option A) Submit SL/TP as native reduce-only bracket orders "
@@ -873,6 +901,13 @@ def _build_report_text(
            "likely could NOT have happened on the venue (real liquidation would "
            "have closed the position). Treat PnL as fiction."]
           if m.get("mtm_liquidation_breach") else []),
+        # WU3 (H2): a VALIDATED result at zero-latency is a baseline, not a
+        # promotion credential -- the Step 2b latency sweep is mandatory before
+        # promoting past this run.
+        *(["[LATENCY] zero-latency baseline -- optimistic; the Step 2b latency "
+           "sweep (docs/STRATEGY_PROMOTION_WORKFLOW.md) is MANDATORY before "
+           "promotion."]
+          if execution_mode == "nautilus_trade_fill" and m.get("zero_latency_baseline") else []),
         "-" * 30 + " WIN/LOSS " + "-" * 20,
         f"Win Rate:       {m.get('win_rate', 0):.1f}%",
         f"Winners:        {m.get('winners', 0)} | Losers: {m.get('losers', 0)}",
@@ -1996,6 +2031,28 @@ def main() -> None:
                 f"[latency] base={args.latency_ms}ms insert={args.insert_latency_ms}ms "
                 f"cancel={args.cancel_latency_ms}ms applied to replay venue"
             )
+    # WU4 (H1): opt-in conservative FillModel for native bracket TP1/TP2 exits.
+    # Without a FillModel, the SimulatedExchange defaults to prob_fill_on_limit=1.0
+    # / prob_slippage=0.0 -- every resting LIMIT that is touched fills 100%, with no
+    # queue-position model (optimistic on the exit leg). Both flags unset (None) ->
+    # no fill_model kwarg is added at all -> bit-identical to today's behavior
+    # (goldens/determinism untouched). This is a stress-only diagnostic, never a
+    # promotion credential -- see docs/NAUTILUS_BACKTESTER_USAGE.md.
+    from backend_nautilus.backtest.fill_model import fill_model_kwargs_from_probs
+
+    _fill_model_kwargs = fill_model_kwargs_from_probs(
+        args.prob_fill_on_limit, args.prob_slippage, args.fill_model_seed
+    )
+    if _fill_model_kwargs is not None:
+        from nautilus_trader.backtest.models import FillModel
+
+        venue_kwargs["fill_model"] = FillModel(**_fill_model_kwargs)
+        if args.verbose:
+            print(
+                f"[fill_model] prob_fill_on_limit={_fill_model_kwargs['prob_fill_on_limit']} "
+                f"prob_slippage={_fill_model_kwargs['prob_slippage']} "
+                f"seed={_fill_model_kwargs['random_seed']} applied to replay venue"
+            )
     engine.add_venue(**venue_kwargs)
     engine.add_instrument(instrument)
 
@@ -2269,6 +2326,22 @@ def main() -> None:
         "insert": args.insert_latency_ms,
         "cancel": args.cancel_latency_ms,
     }
+    # WU3 (H2): machine-readable flag for the zero-latency fidelity baseline. This
+    # does NOT demote result_class (the WFO/scenario pipeline runs at latency 0 by
+    # design and fold_runner.py hard-requires validation_status=="VALIDATED") — it
+    # only annotates the run so the mandatory Step 2b latency-sweep promotion gate
+    # (docs/STRATEGY_PROMOTION_WORKFLOW.md) can be enforced/read downstream.
+    metrics["zero_latency_baseline"] = (
+        args.latency_ms == 0 and args.insert_latency_ms == 0 and args.cancel_latency_ms == 0
+    )
+    # WU4 (H1): record the opt-in FillModel decision for auditability. Default
+    # (both knobs unset) -> the literal "default_certain_fill" -- honest label for
+    # the current default (no queue-position model, 100% fill on touch).
+    from backend_nautilus.backtest.fill_model import fill_model_metrics
+
+    metrics["fill_model"] = fill_model_metrics(
+        args.prob_fill_on_limit, args.prob_slippage, args.fill_model_seed
+    )
     # WU1 (C1/H4/H5/M1/M5): native (nautilus_trade_fill) mode ignores
     # --slippage-pct entirely (fills come from the SimulatedExchange, not a fixed
     # slippage model) — that made the slippage_5x robustness stress a NO-OP for

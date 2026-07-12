@@ -679,10 +679,20 @@ class BacktestMetrics:
         comparando el precio de decisión pretendido contra el precio de fill real,
         más la tasa de salidas parciales (TP1).
 
-        Por qué bps direccional y no un "fill rate" literal: RTB-Flow cruza el
-        spread con market orders, así que una tasa de llenado pasiva sería ~100%
-        e inútil. Lo que de verdad diverge entre backtest y live/real es el
-        slippage realizado. La convención es signo-consciente por dirección:
+        Por qué bps direccional y no un "fill rate" literal: las ENTRADAS son
+        market orders que cruzan el spread, así que ahí una tasa de llenado
+        pasiva sería ~100% e inútil. PERO las SALIDAS TP1/TP2 en modo bracket
+        nativo (default, ADR-0009) SÍ son LIMIT orders reduce-only que reposan
+        en el venue y llenan al 100% al tocar el precio -- sin FillModel
+        adjunto el `SimulatedExchange` NO modela cola de posición
+        (prob_fill_on_limit=1.0/prob_slippage=0.0 por default de Nautilus),
+        lo cual es optimista en la pata de salida. Mitigaciones: el haircut de
+        ejecución (siempre activo, ver metrics["execution_haircut"]) más el
+        FillModel conservador opt-in (`--prob-fill-on-limit`/`--prob-slippage`,
+        solo diagnóstico de stress, nunca credencial de promoción -- ver
+        `backend_nautilus/backtest/fill_model.py`). Lo que de verdad diverge
+        entre backtest y live/real es el slippage realizado. La convención es
+        signo-consciente por dirección:
         un short que vende más barato de lo pretendido es ADVERSO (positivo),
         igual que un long que paga de más. El promedio crudo de deltas en USD
         (native_avg_entry_fill_delta) NO sirve porque mezcla signos de long/short.
