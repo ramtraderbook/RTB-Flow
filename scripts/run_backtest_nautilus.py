@@ -848,6 +848,15 @@ def _build_report_text(
         *(["Funding:        NOT MODELED (perp funding excluded -- PnL optimistic "
            "on holds crossing 8h settlement)"]
           if m.get("funding_modeled") is False else []),
+        # F-3: no execution-layer liquidation model (equity floored at 0, no
+        # maintenance-margin halt). Disclose per-run.
+        *(["Liquidation:    NOT MODELED (equity floored at 0; no maintenance-margin "
+           "halt -- a margin breach mid-hold is not enforced)"]
+          if m.get("liquidation_modeled") is False else []),
+        *(["[MARGIN-BREACH] Intra-trade MTM drawdown >= initial capital: this run "
+           "likely could NOT have happened on the venue (real liquidation would "
+           "have closed the position). Treat PnL as fiction."]
+          if m.get("mtm_liquidation_breach") else []),
         "-" * 30 + " WIN/LOSS " + "-" * 20,
         f"Win Rate:       {m.get('win_rate', 0):.1f}%",
         f"Winners:        {m.get('winners', 0)} | Losers: {m.get('losers', 0)}",
@@ -861,11 +870,21 @@ def _build_report_text(
         # labels are the widest, so the shorter siblings pad up to that column
         # (labels are 20 chars + 1 space; value starts at col 22) instead of the
         # DD$ lines jutting past everything else. Purely cosmetic — no values change.
-        f"Max Drawdown:        {fmt_pct(-m.get('max_drawdown_pct', 0))}",
+        f"Max Drawdown:        {fmt_pct(-m.get('max_drawdown_pct', 0))} (realized/closed-trade)",
         # B2: max_drawdown_abs is the $ gap AT the worst-% point; max_drawdown_abs_peak
         # is the deepest $ dip anywhere on the curve (may be at a higher peak / smaller %).
         f"Max DD $ (@worst %): ${m.get('max_drawdown_abs', 0):,.2f}",
         f"Max DD $ (peak):     ${m.get('max_drawdown_abs_peak', 0):,.2f}",
+        # R5-2: intra-trade MTM drawdown (5m granularity) — the unrealized excursion
+        # COMPONENT the realized (closed-trade) curve above cannot see. NOTE it is NOT
+        # a strict superset of the realized DD: it samples only intra-bar (bar.low/high)
+        # while a position is open and excludes exit fees, so on a run whose deepest
+        # dip comes from a SEQUENCE of small closed losses it can read LOWER than the
+        # realized DD. Read the two together, not one as a bound on the other. Shown
+        # only when the native lane computed it (present + non-zero).
+        *([f"Max DD (MTM 5m):     {fmt_pct(-m.get('max_drawdown_pct_mtm', 0))} "
+           f"(-${m.get('max_drawdown_abs_mtm', 0):,.2f}) intra-trade excursion"]
+          if m.get("max_drawdown_pct_mtm") else []),
         f"Max wins consec.:    {m.get('max_consecutive_wins', 0)}",
         f"Max loss consec.:    {m.get('max_consecutive_losses', 0)}",
         "-" * 30 + " RATIOS " + "-" * 22,
@@ -1049,6 +1068,18 @@ def _annotate_native_execution_metrics(
     metrics["native_total_trades_exported"] = len(all_trades)
     metrics["native_closed_trades_for_metrics"] = closed_trades_for_metrics
     metrics["native_open_trades"] = len(all_trades) - closed_trades_for_metrics
+    # R5-2: intra-trade mark-to-market drawdown (5m-bar granularity), a RISK
+    # disclosure the realized/closed-trade max_drawdown is blind to. It captures the
+    # unrealized excursion of an OPEN position, so it can exceed the realized DD when
+    # a position dips mid-hold and recovers — but it is NOT a strict superset: a run
+    # whose deepest dip comes from a sequence of small CLOSED losses can show a LOWER
+    # MTM DD than realized. Read the two together. Separate figure — total_pnl untouched.
+    metrics["max_drawdown_pct_mtm"] = _safe_float(
+        getattr(strategy, "_native_max_mtm_drawdown_pct", 0.0)
+    )
+    metrics["max_drawdown_abs_mtm"] = _safe_float(
+        getattr(strategy, "_native_max_mtm_drawdown_abs", 0.0)
+    )
     # Fidelity diagnostic: how often SL and TP coexisted inside the same 5m bar
     # (the intrabar-exit ambiguity native bracket orders resolve). A high pct means
     # the bar-level exit heuristic is deciding many outcomes that real tick ordering
@@ -1775,6 +1806,21 @@ def main() -> None:
         elapsed = _t.monotonic() - t_start
         all_equity = strategy._sim.equity_curve if strategy._sim is not None else []
 
+        # R5-6: wire the 3-way reconciliation control into the Cribado
+        # (cache/screening) lane too, so a PnL desync never ships silently on ANY
+        # lane. Screening PnL is approximate by design (5m bar-close), but the
+        # ledger→equity→report arithmetic should still reconcile internally.
+        _cache_trades = [t for t in all_trades if t.get("status") != "OPEN"]
+        metrics["reconciliation"] = BacktestMetrics.reconcile_three_way(
+            metrics, _cache_trades, args.capital
+        )
+        if not metrics["reconciliation"]["ok"]:
+            logger.warning(
+                "[RECONCILIATION][cribado] 3-way PnL mismatch (diff=%.8f): %s",
+                metrics["reconciliation"]["max_abs_diff"],
+                metrics["reconciliation"],
+            )
+
         # FIX #4: cache was always built with the full canonical actor plan.
         # Passing dependency_plan_active=False ensures runtime_plan="full_canonical"
         # in the audit metadata — which accurately reflects what the cache contains.
@@ -2174,7 +2220,17 @@ def main() -> None:
             equity_curve=all_equity,
         )
     else:
-        proxies = [_TProxy(t) for t in metrics_input_trades]
+        # R5-6: exclude EOD-synthetic rows here too (defensive parity with
+        # the native calculate_from_event_ledger path). A row with pnl_net=None would
+        # otherwise be coerced to a phantom $0 LOSING trade by _TProxy, contaminating
+        # WR/count/avg_loss. Harmless when there are none (compat/TradeSimulator never
+        # emits the native EOD marker), but keeps the two lanes consistent.
+        proxies = [
+            _TProxy(t)
+            for t in metrics_input_trades
+            if t.get("exit_source") != "native_end_of_data_synthetic"
+            and t.get("pnl_net", t.get("realized_pnl")) is not None
+        ]
         metrics = BacktestMetrics.calculate(
             trades=proxies,
             initial_capital=args.capital,
@@ -2212,6 +2268,18 @@ def main() -> None:
     # (documented spikes to 0.1-1%/8h). Modeling real funding settlement is a
     # separate follow-up; this is disclosure only.
     metrics["funding_modeled"] = False
+    # F-3 (RONDA 5, safe metrics-layer): the venue has NO liquidation model — equity
+    # is floored at 0 post-hoc and execution never halts at a maintenance-margin
+    # breach. Disclose it per-run (like funding). Additionally, leverage the F-2
+    # intra-trade MTM drawdown to flag when a position WOULD have been liquidated
+    # mid-hold: if the deepest MTM dip meets/exceeds the initial capital, the run is
+    # likely physically unreachable on the venue (the real position would have been
+    # liquidated before recovering). A full execution-layer maintenance-margin halt
+    # is a deferred SDD follow-up.
+    metrics["liquidation_modeled"] = False
+    # NOTE: mtm_liquidation_breach is computed AFTER _annotate_native_execution_metrics
+    # below, which is what populates max_drawdown_abs_mtm (RONDA 2 fix RA-A-001/RA-B-001:
+    # computing it here read the key before it existed → always False / dead banner).
     # F9: 3-way reconciliation control (WARN-ONLY). Recomputes final_capital from
     # the INDEPENDENT trade ledger and flags any silent divergence from the
     # equity-derived figure (the exact failure mode F1/F3 address). It does NOT
@@ -2235,6 +2303,17 @@ def main() -> None:
             closed_trades_for_metrics=len(metrics_input_trades),
             strategy=strat,
         )
+    # F-3 / RA-A-001: compute the MTM-liquidation breach flag HERE — after
+    # _annotate_native_execution_metrics populated max_drawdown_abs_mtm (F-2).
+    # COARSE heuristic (RA-B-004): compares the intra-trade MTM $ dip against the
+    # FULL initial capital, not the specific position's allocated margin, so it
+    # UNDER-detects breaches for strategies that risk a fraction of capital per
+    # trade. It is a conservative "this run is likely venue-unreachable" tell, not
+    # a precise per-position liquidation model (that is the deferred SDD follow-up).
+    _mtm_dd_abs = _safe_float(metrics.get("max_drawdown_abs_mtm"))
+    metrics["mtm_liquidation_breach"] = bool(
+        _mtm_dd_abs > 0.0 and _mtm_dd_abs >= float(args.capital)
+    )
     if args.parity_report and config.execution_mode == "nautilus_trade_fill":
         compat_metrics = _run_compat_baseline_for_parity(args)
         if "_parity_baseline_error" in compat_metrics:

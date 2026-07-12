@@ -134,11 +134,13 @@ def test_f9_reconcile_ok_on_normal_run():
 
 
 def test_f9_reconcile_accounts_for_open_at_eod_fee():
-    """EOD-synthetic row: entry fee is a real cost in equity but not in sum_pnl."""
+    """EOD-synthetic row (never-partial): entry fee WAS booked separately into
+    equity (eod_fee_booked_to_equity True) but is not in sum_pnl → subtract it."""
     trades = [
         {"pnl_net": 10.0},
         {"pnl_net": None, "entry_fee": 0.90, "exit_fee": 0.0,
-         "exit_source": "native_end_of_data_synthetic"},
+         "exit_source": "native_end_of_data_synthetic",
+         "eod_fee_booked_to_equity": True},
     ]
     # equity-derived final = 1000 + 10 - 0.90 = 1009.10
     metrics = {"total_pnl": 9.10, "final_capital": 1009.10}
@@ -353,18 +355,37 @@ def test_f9_reconcile_flags_anomalous_non_eod_none_pnl_row():
     assert r["ok"] is False
 
 
-def test_f9_reconcile_partial_then_eod_invariant_holds():
-    """TP1 scored leg + an EOD-open remainder reconciles (fees accounted once)."""
-    # TP1 leg pnl_net already net of its proportional entry+exit fee.
+def test_f9_reconcile_partial_then_eod_does_NOT_false_positive():
+    """RONDA 5 A-001 fix: TP1 scored leg + an EOD-open remainder whose fee was NOT
+    booked separately (partial case) must reconcile ok — the fee is already inside
+    the TP1 leg's pnl_net (NT nets the FULL entry fee at the first realized event),
+    so reconcile must NOT subtract it again."""
     trades = [
-        {"pnl_net": 4.5},  # scored TP1 leg
+        {"pnl_net": 4.5},  # scored TP1 leg — pnl_net ALREADY nets the full entry fee
         {"pnl_net": None, "entry_fee": 1.0, "exit_fee": 0.0,
-         "exit_source": "native_end_of_data_synthetic"},
+         "exit_source": "native_end_of_data_synthetic",
+         "eod_fee_booked_to_equity": False},  # partial case → fee NOT re-booked
     ]
-    metrics = {"total_pnl": 3.5, "final_capital": 1003.5}  # 1000 + 4.5 - 1.0
+    # Real producer equity: 1000 + 4.5 (the remainder fee is inside the 4.5).
+    metrics = {"total_pnl": 4.5, "final_capital": 1004.5}
     r = BacktestMetrics.reconcile_three_way(metrics, trades, initial_capital=1000.0)
     assert r["ok"] is True
-    assert r["anomalous_rows"] == 0
+    assert r["unscored_open_fees"] == 0.0  # nothing subtracted for the partial EOD row
+
+
+def test_f9_reconcile_never_partial_eod_subtracts_booked_fee():
+    """Never-partial position open at EOD: F1 booked -entry_fee separately into
+    equity (eod_fee_booked_to_equity True), so reconcile SUBTRACTS it to reconcile
+    with the zero-scored-trade equity."""
+    trades = [
+        {"pnl_net": None, "entry_fee": 0.9, "exit_fee": 0.0,
+         "exit_source": "native_end_of_data_synthetic",
+         "eod_fee_booked_to_equity": True},  # never-partial → fee booked into equity
+    ]
+    metrics = {"total_pnl": -0.9, "final_capital": 999.1}  # 1000 - 0.9 (F1 booked it)
+    r = BacktestMetrics.reconcile_three_way(metrics, trades, initial_capital=1000.0)
+    assert r["ok"] is True
+    assert abs(r["unscored_open_fees"] - 0.9) < 1e-9
 
 
 def test_f3_floor_gate_no_false_positive_without_a_floored_point():
@@ -395,6 +416,97 @@ def test_empty_metrics_none_safe_on_malformed_curve():
     # equity None → falls back to initial_capital (not a bogus 0.0 → -100%).
     assert m["final_capital"] == 500.0
     assert m["total_pnl"] == 0.0
+
+
+def test_f7_exact_zero_equity_is_flagged_liquidated():
+    """RONDA 5 F-7: a run landing at EXACTLY 0 equity (realized PnL == -capital) is
+    flagged liquidated (was missed by the old strict `< -eps`)."""
+    m = BacktestMetrics.calculate([_T(-1000.0)], 1000.0, _curve([(0.0, 1000.0)]))
+    assert m["liquidated"] is True
+    # A healthy losing run (equity far above 0) is NOT liquidated.
+    m2 = BacktestMetrics.calculate([_T(-50.0)], 1000.0, _curve([(950.0, 1000.0)]))
+    assert m2["liquidated"] is False
+
+
+def test_f5_avg_trade_uses_scored_sum_not_equity_total():
+    """RONDA 5 F-5: avg_trade is the mean of scored pnl_net, not equity-derived
+    total_pnl/n (which would mix in an EOD-open position's fee not in the count)."""
+    # 2 scored trades sum +10; equity ends at 1009.1 (an EOD fee of 0.9 in equity).
+    m = BacktestMetrics.calculate([_T(6.0), _T(4.0)], 1000.0, _curve([(1006.0, 1006.0), (1009.1, 1009.1)]))
+    assert abs(m["avg_trade"] - 5.0) < 1e-9        # scored: (6+4)/2
+    assert abs(m["avg_trade"] - m["total_pnl"] / 2) > 1e-3  # NOT total_pnl/n (9.1/2)
+
+
+def test_f9_calmar_is_inf_for_profitable_zero_drawdown():
+    """RONDA 5 F-9: a profitable run with no drawdown → Calmar inf (not 0)."""
+    m = BacktestMetrics.calculate([_T(10.0), _T(5.0)], 1000.0, _curve([(1010.0, 1010.0), (1015.0, 1015.0)]))
+    assert m["max_drawdown_pct"] == 0.0
+    assert m["calmar_ratio"] == float('inf')
+
+
+def test_f2_mtm_drawdown_captures_intra_trade_excursion():
+    """RONDA 5 F-2: a LONG open position drawing down to bar.low mid-hold registers
+    an MTM drawdown the realized (closed-trade) curve is blind to."""
+    strat = _build_strategy()
+    strat._native_current_equity = 1000.0
+    strat._native_mtm_peak_equity = 1000.0
+    strat._native_max_mtm_drawdown_pct = 0.0
+    strat._native_max_mtm_drawdown_abs = 0.0
+    strat._native_open_trade = {
+        "entry_price": 100.0, "entry_quantity": 1.0, "entry_side": "BUY",
+    }
+    # Bar dips to 90 (worst) and peaks at 105 (best) while the position is open.
+    strat._update_mtm_drawdown(bar_low=90.0, bar_high=105.0)
+    # peak = 1000 + (105-100) = 1005; worst mtm = 1000 + (90-100) = 990; dd = 15.
+    assert abs(strat._native_max_mtm_drawdown_abs - 15.0) < 1e-9
+    assert abs(strat._native_max_mtm_drawdown_pct - (15.0 / 1005.0 * 100.0)) < 1e-9
+
+
+def test_f2_mtm_drawdown_short_direction_and_flat_noop():
+    strat = _build_strategy()
+    strat._native_current_equity = 1000.0
+    strat._native_mtm_peak_equity = 1000.0
+    strat._native_max_mtm_drawdown_pct = 0.0
+    strat._native_max_mtm_drawdown_abs = 0.0
+    # SHORT: worst is at bar.high. entry 100, high 108 → worst unreal -8.
+    strat._native_open_trade = {
+        "entry_price": 100.0, "entry_quantity": 1.0, "entry_side": "SELL",
+    }
+    strat._update_mtm_drawdown(bar_low=98.0, bar_high=108.0)
+    assert strat._native_max_mtm_drawdown_abs > 0.0  # SHORT DD registered
+    # Flat (no open trade) is a no-op.
+    strat._native_open_trade = None
+    before = strat._native_max_mtm_drawdown_abs
+    strat._update_mtm_drawdown(bar_low=1.0, bar_high=1e9)
+    assert strat._native_max_mtm_drawdown_abs == before
+
+
+def test_f2_mtm_unknown_direction_is_skipped_not_assumed_long():
+    """RONDA 2 R4-001: a missing/unrecognized entry_side must NOT default to LONG
+    (which would fabricate a directionally-wrong MTM figure) — it skips."""
+    strat = _build_strategy()
+    strat._native_current_equity = 1000.0
+    strat._native_mtm_peak_equity = 1000.0
+    strat._native_max_mtm_drawdown_abs = 0.0
+    strat._native_max_mtm_drawdown_pct = 0.0
+    strat._native_open_trade = {
+        "entry_price": 100.0, "entry_quantity": 1.0, "entry_side": "???",
+    }
+    strat._update_mtm_drawdown(bar_low=50.0, bar_high=150.0)
+    # Unknown side → no sample taken (would have been a huge fake DD if assumed LONG).
+    assert strat._native_max_mtm_drawdown_abs == 0.0
+
+
+def test_r5_11_sum_native_values_salvages_money_string_operand():
+    """RONDA 2 R3-003: _sum_native_values must salvage a Money-string operand
+    (parse via _native_float) instead of dropping the accumulated left value."""
+    from backend_nautilus.signals.yaml_signal_strategy import YAMLSignalStrategy
+    # left is a plain float already accumulated, right is a Money string.
+    out = YAMLSignalStrategy._sum_native_values(0.90479532, "0.16517688 USDT")
+    assert abs(out - (0.90479532 + 0.16517688)) < 1e-9
+    # None passthrough unchanged.
+    assert YAMLSignalStrategy._sum_native_values(None, 1.5) == 1.5
+    assert YAMLSignalStrategy._sum_native_values(2.5, None) == 2.5
 
 
 def test_f11_by_convergence_score_surfaces_cs_zero():

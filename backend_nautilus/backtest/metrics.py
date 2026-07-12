@@ -112,7 +112,16 @@ class BacktestMetrics:
             # total_fees>0. WR/ratios stay 0 (there is no completed trade).
             return BacktestMetrics._empty_metrics(initial_capital, equity_curve)
 
-        final_capital = equity_curve[-1]["equity"] if equity_curve else initial_capital
+        # R5-8: None-safe access — a malformed curve point with an explicit
+        # "equity": None (external/replayed data) must fall back to initial_capital,
+        # not KeyError or become a bogus 0.0. The internal producer always writes
+        # floats, so this is defensive-only and byte-identical on real curves.
+        _last_eq = equity_curve[-1].get("equity") if equity_curve else None
+        final_capital = (
+            BacktestMetrics._safe_float(_last_eq)
+            if _last_eq is not None
+            else initial_capital
+        )
         total_pnl = final_capital - initial_capital
 
         # B4: equity-floor round-trip understatement. Producer/execution lanes floor
@@ -137,8 +146,13 @@ class BacktestMetrics:
         # (unfloored) figures. Normal runs have realized == equity-derived to the
         # last bit → the branch is skipped → byte-identical (determinism preserved).
         realized_final = initial_capital + total_realized_pnl
-        # `liquidated` keeps its STRICT meaning: the account truly went to <= 0.
-        liquidated = realized_final < -_LIQUIDATION_EPS
+        # `liquidated` means the account was DEPLETED: realized equity at or below
+        # zero. R5-7: use `<= eps` (not the old strict `< -eps`) so a run
+        # that lands EXACTLY at 0 equity (e.g. capital 1000, realized PnL exactly
+        # -1000) is correctly flagged as wiped instead of slipping through the
+        # strict inequality. A normal run lands at realized_final ≈ capital (far
+        # above eps), so no healthy run is ever flagged.
+        liquidated = realized_final <= _LIQUIDATION_EPS
         # RONDA 2 hardening: only treat this as floor-masking if the equity curve
         # ACTUALLY hit the floor — a snapshot pinned to exactly 0.0 (the producer
         # floors via max(equity, 0.0), so a genuine floor event leaves an exact 0.0
@@ -184,7 +198,12 @@ class BacktestMetrics:
 
         avg_win = gross_profit / win_count if win_count > 0 else 0
         avg_loss = -gross_loss / loss_count if loss_count > 0 else 0
-        avg_trade = total_pnl / total_trades if total_trades > 0 else 0
+        # R5-5: mean over the SAME scored rows the count uses, not the
+        # equity-derived total_pnl. In an EOD-open run total_pnl carries the open
+        # position's entry fee that total_trades does NOT count, so total_pnl/n mixed
+        # bases (headline ≠ mean of the rows). Use the scored realized sum → the two
+        # agree. Byte-identical on normal runs (total_pnl == total_realized_pnl there).
+        avg_trade = total_realized_pnl / total_trades if total_trades > 0 else 0
 
         win_rate_decimal = win_rate / 100
         expectancy = (win_rate_decimal * avg_win) + ((1 - win_rate_decimal) * avg_loss)
@@ -203,19 +222,26 @@ class BacktestMetrics:
         # point). Both are reported; neither replaces the other.
         max_drawdown_abs_peak = 0.0
         if equity_curve:
-            dd_points = [p for p in equity_curve if p["drawdown_pct"] < 0]
+            # R5-8: None-safe access throughout — a malformed curve point
+            # (external/replayed data with a None field) must not KeyError/TypeError.
+            # _safe_float(None) -> 0.0, so a None drawdown_pct is treated as "no
+            # drawdown" rather than crashing the `< 0` comparison. Internal producer
+            # writes floats → byte-identical on real curves.
+            _sf = BacktestMetrics._safe_float
+            dd_points = [p for p in equity_curve if _sf(p.get("drawdown_pct")) < 0]
             if dd_points:
                 # Worst-% drawdown point. The $ drawdown must use the running peak
                 # AT that point (peak - equity), NOT the all-time-high peak —
                 # otherwise it overstates the figure when the worst % drawdown
                 # happened before the equity reached its high-water mark.
-                max_dd_point = max(dd_points, key=lambda p: abs(p["drawdown_pct"]))
-                max_drawdown_pct = abs(max_dd_point["drawdown_pct"])
-                max_drawdown_abs = max_dd_point["peak"] - max_dd_point["equity"]
+                max_dd_point = max(dd_points, key=lambda p: abs(_sf(p.get("drawdown_pct"))))
+                max_drawdown_pct = abs(_sf(max_dd_point.get("drawdown_pct")))
+                max_drawdown_abs = _sf(max_dd_point.get("peak")) - _sf(max_dd_point.get("equity"))
             # Running peak is monotone non-decreasing, so peak - equity >= 0 always;
             # the max over the whole curve is the deepest dollar dip.
             max_drawdown_abs_peak = max(
-                (p["peak"] - p["equity"] for p in equity_curve), default=0.0
+                (_sf(p.get("peak")) - _sf(p.get("equity")) for p in equity_curve),
+                default=0.0,
             )
             if max_drawdown_abs_peak < 0.0:
                 max_drawdown_abs_peak = 0.0
@@ -240,6 +266,13 @@ class BacktestMetrics:
         # Ratios
         # A8: guard initial_capital <= 0 — a per-trade return over a non-positive base
         # is undefined; degrade to 0.0 returns instead of dividing by zero.
+        # R5-13 CONVENTION (intentional, not a bug): each trade's return is
+        # normalized by the FIXED initial_capital, not the rolling equity at that
+        # trade's entry. This keeps Sharpe/Sortino comparable across strategies and
+        # runs (a single stable base). Under compounding sizing the true per-trade
+        # ROE differs, but a rolling per-trade-capital base makes ratios drift with
+        # the equity path and lose cross-run comparability — a deliberate tradeoff.
+        # A per-trade-capital variant is a deferred analytics refinement.
         if initial_capital > 0:
             returns = [t.pnl_net / initial_capital for t in trades]
         else:
@@ -292,8 +325,15 @@ class BacktestMetrics:
         n = min(total_trades, 100)
         sqn = (avg_return / std_return) * math.sqrt(n) if std_return > 0 and n > 0 else 0
 
-        # Calmar
-        calmar = total_pnl_pct / max_drawdown_pct if max_drawdown_pct > 0 else 0
+        # Calmar. R5-9: a profitable run with ZERO drawdown has an
+        # (infinitely) good risk-adjusted return — report inf, matching the
+        # profit_factor/sortino inf convention (Python json.load + the WFO
+        # degenerate-fitness guard handle it). 0 stays 0 for a non-profitable
+        # zero-drawdown run (flat/negative with no dip).
+        if max_drawdown_pct > 0:
+            calmar = total_pnl_pct / max_drawdown_pct
+        else:
+            calmar = float('inf') if total_pnl_pct > 0 else 0
 
         # Estancamiento — máximo de días sin un nuevo máximo de equity
         # Se mide desde el primer trade que cae del pico hasta el trade que hace nuevo máximo
@@ -320,16 +360,25 @@ class BacktestMetrics:
         # section, and reused here.)
         max_stagnation_days = 0.0
         stagnation_start_ts = None
+        _sf2 = BacktestMetrics._safe_float  # F-8: None-safe timestamp/dd access
         for point in equity_curve:
-            if point["drawdown_pct"] < 0:
+            ts = _sf2(point.get("timestamp"))
+            if _sf2(point.get("drawdown_pct")) < 0:
                 if stagnation_start_ts is None:
-                    stagnation_start_ts = point["timestamp"]
-                duration_days = (
-                    point["timestamp"] - stagnation_start_ts
-                ) / _per_day(point["timestamp"])
+                    stagnation_start_ts = ts
+                duration_days = (ts - stagnation_start_ts) / _per_day(ts)
                 if duration_days > max_stagnation_days:
                     max_stagnation_days = duration_days
             else:
+                # R5-10: a sparse curve can jump from an underwater point
+                # straight to the recovery point (new high). Count the FULL time
+                # underwater — up to and INCLUDING this recovery point — before
+                # resetting, otherwise the tail (last DD → recovery) is dropped and
+                # a long stagnation reads as ~0 on a low-resolution curve.
+                if stagnation_start_ts is not None:
+                    duration_days = (ts - stagnation_start_ts) / _per_day(ts)
+                    if duration_days > max_stagnation_days:
+                        max_stagnation_days = duration_days
                 stagnation_start_ts = None
 
         # Comisiones
@@ -488,16 +537,22 @@ class BacktestMetrics:
             if pnl is not None:
                 sum_pnl += BacktestMetrics._safe_float(pnl)
                 continue
-            # No realized PnL on this row. Legit only for an open-at-EOD position
-            # (synthetic EOD marker or an explicit OPEN status); its real fees are
-            # in equity but not in Σscored, so subtract them.
-            fees = BacktestMetrics._safe_float(
-                t.get("entry_fee")
-            ) + BacktestMetrics._safe_float(t.get("exit_fee"))
-            unscored_open_fees += fees
-            if not (t.get("exit_source") == _EOD or t.get("status") == "OPEN"):
+            # No realized PnL on this row. Legit only for an open-at-EOD position.
+            is_eod_open = t.get("exit_source") == _EOD or t.get("status") == "OPEN"
+            if not is_eod_open:
                 # A CLOSED, non-EOD row with no PnL — data anomaly, flag it loud.
                 anomalous_rows += 1
+            # R5-1: subtract this row's fees ONLY when the EOD close booked
+            # them SEPARATELY into equity (never-partial case → -entry_fee snapshot).
+            # In the partial-then-EOD case NT already netted the FULL entry fee into
+            # the scored TP1 leg's pnl_net and the booking was SKIPPED, so the fee is
+            # already inside Σscored — subtracting it here again double-counts and
+            # false-positives the RECONCILIATION WARNING. The producer stamps
+            # `eod_fee_booked_to_equity` to distinguish the two cases exactly.
+            if t.get("eod_fee_booked_to_equity"):
+                unscored_open_fees += BacktestMetrics._safe_float(
+                    t.get("entry_fee")
+                ) + BacktestMetrics._safe_float(t.get("exit_fee"))
         final_capital = BacktestMetrics._safe_float(metrics.get("final_capital"))
         floor_masked = bool(
             metrics.get("equity_floor_masked") or metrics.get("liquidated")

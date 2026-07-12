@@ -330,6 +330,15 @@ class YAMLSignalStrategy(Strategy):
         # un-booked — an exact boolean instead of the measure-zero-fragile
         # `_native_last_realized_pnl == 0.0` float comparison.
         self._native_position_snapshot_fired: bool = False
+        # R5-2: mark-to-market intra-trade drawdown, sampled at 5m-bar
+        # granularity while a position is OPEN (worst intra-bar unrealized equity via
+        # bar.low for LONG / bar.high for SHORT). SEPARATE from the realized equity
+        # curve — total_pnl and the realized drawdown are untouched — so it discloses
+        # the peak-to-trough risk the closed-trade curve is blind to, without changing
+        # any money metric. Deterministic (bar.low/high are sim data).
+        self._native_mtm_peak_equity: float = self._native_current_equity
+        self._native_max_mtm_drawdown_pct: float = 0.0
+        self._native_max_mtm_drawdown_abs: float = 0.0
         # Follow-up fix (nautilus/native-bracket-exits/multislice-pnl-inflation-bug,
         # mem #2471 re-review): tracks position_ids that already emitted the
         # "no typed cache lookup available, falling back to immediate finalize"
@@ -870,6 +879,15 @@ class YAMLSignalStrategy(Strategy):
                     # off the explicit "native_end_of_data_synthetic" marker on the
                     # PRODUCTION path (the filter runs on this export, not raw rows).
                     "exit_source": trade.get("exit_source"),
+                    # R5-1: True only when the EOD synthetic close actually
+                    # booked THIS row's entry fee into equity as a separate -entry_fee
+                    # snapshot (never-partial case). In the partial-then-EOD case the
+                    # full entry fee is already inside a scored leg's pnl_net, so the
+                    # booking was skipped and this stays False — reconcile_three_way
+                    # must NOT subtract the fee again for such rows.
+                    "eod_fee_booked_to_equity": bool(
+                        trade.get("eod_fee_booked_to_equity", False)
+                    ),
                     "position_id": trade.get("position_id"),
                     "client_order_id": trade.get("entry_client_order_id"),
                 }
@@ -925,6 +943,11 @@ class YAMLSignalStrategy(Strategy):
             # first bar is skipped, the synthetic-close helper falls back safely.
             self._last_bar_close_price = float(bar.close)
             self._last_bar_close_ms = float(now_ms)
+
+            # R5-2: sample the intra-trade MTM drawdown from this bar's
+            # low/high while a position is open (no-op when flat). Separate from the
+            # realized equity curve — pure risk disclosure, no money metric changes.
+            self._update_mtm_drawdown(float(bar.low), float(bar.high))
 
             # ── Exit loop (FR-EXIT-1): BEFORE _evaluate ─────────────────────
             # Check SL/TP/trailing with seg_low → seg_high → seg_close (LOW FIRST
@@ -2868,11 +2891,23 @@ class YAMLSignalStrategy(Strategy):
         if remaining_qty <= 0.0:
             remaining_qty = max(original_entry_qty - closed_qty, 0.0)
 
-        closed_fraction = (
-            closed_qty / original_entry_qty if original_entry_qty > 0.0 else 0.0
-        )
-        partial_entry_fee = original_entry_fee * closed_fraction
-        remaining_entry_fee = max(original_entry_fee - partial_entry_fee, 0.0)
+        # R5-4 (RONDA 5): NT realizes the FULL entry commission at the position's
+        # FIRST close (Position.realized_pnl nets it there), so a leg's pnl_net
+        # already carries the full entry fee on the first-closed leg and none on
+        # later legs. Attribute the entry_fee FIELD the same way — full to the
+        # first-closed leg, 0 to the remainder — so pnl_gross = pnl_net + entry_fee
+        # + exit_fee reconstructs the true price gross per leg (the old proportional
+        # split understated the first leg's gross and overstated the remainder's).
+        # DISPLAY-ONLY: per-leg money (pnl_net) is the realized delta, independent
+        # of this field; Σ entry_fee across legs is conserved.
+        # EXACT first-close discriminator (RONDA 2 RA-B-002): `_partial_pnl_baseline`
+        # is ABSENT on the original entry row and always WRITTEN (even as 0.0) on a
+        # remainder leg, so key-presence is exact — a float-equality `== 0.0` would
+        # mis-classify a later leg as "first" if a prior breakeven partial netted to
+        # exactly 0.0 (the codebase already retired that anti-pattern for F-1).
+        _first_close = open_trade.get("_partial_pnl_baseline") is None
+        partial_entry_fee = original_entry_fee if _first_close else 0.0
+        remaining_entry_fee = 0.0
 
         # New OPEN leg for the surviving quantity (entry-side fields copied from the
         # original row before it is mutated into the closed leg below).
@@ -3053,11 +3088,13 @@ class YAMLSignalStrategy(Strategy):
         original_entry_fee = self._native_float(open_trade.get("entry_fee"))
         remaining_qty = max(original_entry_qty - closed_qty, 0.0)
 
-        closed_fraction = (
-            closed_qty / original_entry_qty if original_entry_qty > 0.0 else 0.0
-        )
-        partial_entry_fee = original_entry_fee * closed_fraction
-        remaining_entry_fee = max(original_entry_fee - partial_entry_fee, 0.0)
+        # R5-4 (RONDA 5): full entry fee to the first-closed leg, 0 to later legs —
+        # matches NT's full-entry-commission-at-first-close so pnl_gross reconstructs
+        # per leg. Display-only; see the twin note in _record_native_partial_close.
+        # EXACT first-close discriminator via key-presence (RA-B-002).
+        _first_close = open_trade.get("_partial_pnl_baseline") is None
+        partial_entry_fee = original_entry_fee if _first_close else 0.0
+        remaining_entry_fee = 0.0
 
         # Leg PnL from the strategy-tracked cumulative realized (pre-full-close),
         # NOT a live post-mutation Position read (mem #2471 reverted that mistake).
@@ -3585,6 +3622,11 @@ class YAMLSignalStrategy(Strategy):
         # meaningless negative quantity and corrupt the sizing ledger.
         self._native_current_equity = max(self._native_current_equity, 0.0)
         self._native_peak_equity = max(self._native_peak_equity, self._native_current_equity)
+        # F-2: the MTM peak also tracks realized highs (flat periods contribute their
+        # realized equity as the running high-water mark for the intra-trade DD).
+        self._native_mtm_peak_equity = max(
+            self._native_mtm_peak_equity, self._native_current_equity
+        )
         # FIX 1: store drawdown_pct NEGATIVE to match simulator convention
         # (metrics.py filters p["drawdown_pct"] < 0 to find drawdown points).
         # 0.0 at peak, negative below peak.
@@ -3603,6 +3645,52 @@ class YAMLSignalStrategy(Strategy):
             }
         )
 
+    def _update_mtm_drawdown(self, bar_low: float, bar_high: float) -> None:
+        """R5-2: update the mark-to-market intra-trade drawdown from a 5m
+        bar while a native position is OPEN.
+
+        The realized equity curve only snapshots at closes, so max_drawdown is blind
+        to a position that draws down mid-hold and recovers before the close. Here we
+        sample the WORST intra-bar unrealized equity (LONG → bar.low, SHORT → bar.high)
+        and the BEST (the opposite extreme) against the open position's entry, and
+        track the deepest peak-to-trough MTM dip. Backtest-only, deterministic
+        (bar extremes are sim data); does NOT touch realized equity/PnL.
+        """
+        ot = self._native_open_trade
+        if ot is None:
+            return
+        entry_price = self._native_float(ot.get("entry_price"))
+        qty = self._native_float(ot.get("entry_quantity"))
+        if entry_price <= 0.0 or qty <= 0.0:
+            return
+        direction = self._native_direction_from_side(ot.get("entry_side"))
+        if direction == "LONG":
+            worst_unreal = (bar_low - entry_price) * qty
+            best_unreal = (bar_high - entry_price) * qty
+        elif direction == "SHORT":
+            worst_unreal = (entry_price - bar_high) * qty
+            best_unreal = (entry_price - bar_low) * qty
+        else:
+            # R4-001 (RONDA 2): a missing/unrecognized entry_side must NOT silently
+            # assume LONG — that would fabricate a directionally-wrong MTM risk figure
+            # that feeds mtm_liquidation_breach. Skip (safe neutral) and warn.
+            logger.warning(
+                "[native][MTM] unknown entry_side=%r — skipping MTM drawdown sample",
+                ot.get("entry_side"),
+            )
+            return
+        realized = self._native_current_equity
+        mtm_high = realized + best_unreal
+        mtm_low = realized + worst_unreal
+        self._native_mtm_peak_equity = max(self._native_mtm_peak_equity, mtm_high)
+        if self._native_mtm_peak_equity > 0.0:
+            dd_abs = self._native_mtm_peak_equity - mtm_low
+            dd_pct = dd_abs / self._native_mtm_peak_equity * 100.0
+            if dd_abs > self._native_max_mtm_drawdown_abs:
+                self._native_max_mtm_drawdown_abs = dd_abs
+            if dd_pct > self._native_max_mtm_drawdown_pct:
+                self._native_max_mtm_drawdown_pct = dd_pct
+
     @staticmethod
     def _sum_native_values(left: Any, right: Any) -> Any:
         if left is None:
@@ -3612,7 +3700,20 @@ class YAMLSignalStrategy(Strategy):
         try:
             return float(left) + float(right)
         except (TypeError, ValueError):
-            return right
+            # R5-11: a non-plain-float side (e.g. a Money string
+            # "0.90 USDT") must NOT silently DROP the accumulated `left` — that
+            # would keep only the LAST slice's fee on a multi-slice exit. Salvage
+            # both sides via _native_float (which parses Money strings) so the sum
+            # is preserved; unparsable pieces degrade to 0.0 loudly.
+            salvaged = YAMLSignalStrategy._native_float(
+                left
+            ) + YAMLSignalStrategy._native_float(right)
+            logger.warning(
+                "[native] _sum_native_values non-float operand (left=%r right=%r) "
+                "→ salvaged sum %.8f",
+                left, right, salvaged,
+            )
+            return salvaged
 
     @staticmethod
     def _native_float(value: Any) -> float:
@@ -3945,6 +4046,20 @@ class YAMLSignalStrategy(Strategy):
             and self._native_open_trade is not None
             and self._native_open_trade.get("status") == "OPEN"
         ):
+            # R5-12: the EOD sweep only finalizes `_native_open_trade`. A row
+            # stranded in `_native_ledger_trade_pending_close` (inline close fill seen,
+            # PositionClosed never dispatched by end-of-data) is UNREACHABLE under NT's
+            # synchronous fill→PositionClosed cascade, and it already lives in
+            # native_trade_history (its fees are counted). Still, if one ever survives
+            # to EOD, make it OBSERVABLE rather than silent.
+            _stash = getattr(self, "_native_ledger_trade_pending_close", None)
+            if _stash is not None and _stash.get("status") == "OPEN" and self._sim is None:
+                logger.warning(
+                    "[native][EOD] pending-close stash survived to end-of-data "
+                    "(position_id=%s) — not force-closed; its fees remain counted via "
+                    "native_trade_history but no exit was synthesized.",
+                    _stash.get("position_id"),
+                )
             return False
 
         # ── Resolve exit price (NED-5: sim-derived, never wall-clock) ───────
@@ -3998,10 +4113,18 @@ class YAMLSignalStrategy(Strategy):
         # share a SECOND time. Byte-identical to prior behavior when there is no
         # EOD-open position.
         _entry_fee = self._native_float(self._native_open_trade.get("entry_fee"))
-        if _entry_fee and not self._native_position_snapshot_fired:
+        _fee_booked = bool(_entry_fee and not self._native_position_snapshot_fired)
+        if _fee_booked:
             self._record_native_equity_snapshot(
                 {"realized_pnl": -_entry_fee, "ts_event": exit_time}
             )
+        # R5-1: stamp whether the fee was booked SEPARATELY into equity so
+        # reconcile_three_way subtracts it only for these rows. In the partial case
+        # (_fee_booked False) the full entry fee is already inside a scored leg's
+        # pnl_net; subtracting it in reconcile would double-count → false-positive
+        # RECONCILIATION WARNING. Stamped on the in-place row (survives into the
+        # native_trades_for_metrics export).
+        self._native_open_trade["eod_fee_booked_to_equity"] = _fee_booked
 
         # ── Reset tracking state (prevent duplicate close) ─────────────────
         self._native_open_trade = None
