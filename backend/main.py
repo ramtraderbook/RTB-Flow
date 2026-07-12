@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import collections
+import json
 import logging
 import time
 from contextlib import asynccontextmanager, nullcontext
@@ -875,6 +876,23 @@ async def _periodic_db_flush() -> None:
 
 
 
+def _parse_depth_snapshot(raw: bytes) -> tuple[dict[float, float], dict[float, float]]:
+    """Parsea+filtra un snapshot REST del order book (H5, live-only).
+
+    Función pura de módulo — pensada para correr en `run_in_executor`, así
+    el `json.loads` + las comprehensions de conversión a float (~5-20ms de
+    CPU en snapshots de 1000 niveles) quedan FUERA del event loop durante un
+    resync de emergencia. Mismo contrato de filtrado que
+    `DOMProcessor.initialize_book` (descarta niveles con qty <= 0). Toca
+    solo locals — no muta estado compartido, seguro de invocar desde el
+    thread pool default de asyncio.
+    """
+    data = json.loads(raw)
+    bids = {float(p): float(q) for p, q in data.get("bids", []) if float(q) > 0}
+    asks = {float(p): float(q) for p, q in data.get("asks", []) if float(q) > 0}
+    return bids, asks
+
+
 async def _periodic_depth_rest_fetch() -> None:
     """Re-sincroniza el libro local con REST.
 
@@ -885,6 +903,11 @@ async def _periodic_depth_rest_fetch() -> None:
 
     El libro se mantiene principalmente via diffs del stream @depth@100ms;
     REST actúa como corrección periódica y de emergencia.
+
+    H5: el parseo JSON + build de los dicts finales corre en un worker
+    thread (`run_in_executor`) — el event loop solo espera el resultado y
+    hace un `swap_book()` O(1). El único trabajo síncrono en el loop es la
+    asignación de atributos, no la iteración de hasta 1000 niveles.
     """
     while True:
         try:
@@ -899,16 +922,19 @@ async def _periodic_depth_rest_fetch() -> None:
             continue
         try:
             with state._telemetry_span("runtime.periodic.depth_rest.total"):
-                depth = await state._telemetry_measure_async(
+                raw_bytes = await state._telemetry_measure_async(
                     "runtime.periodic.depth_rest.fetch",
-                    state.rest_client.get_depth(symbol=settings.symbol, limit=1000),
+                    state.rest_client.get_depth_raw(symbol=settings.symbol, limit=1000),
                     metadata={"symbol": settings.symbol, "limit": 1000},
                 )
+                with state._telemetry_span("runtime.periodic.depth_rest.parse"):
+                    loop = asyncio.get_running_loop()
+                    bids, asks = await loop.run_in_executor(None, _parse_depth_snapshot, raw_bytes)
                 with state._telemetry_span(
                     "runtime.periodic.depth_rest.apply",
-                    {"bids": len(depth.get("bids", [])), "asks": len(depth.get("asks", []))},
+                    {"bids": len(bids), "asks": len(asks)},
                 ):
-                    state.dom_processor.initialize_book(depth["bids"], depth["asks"])
+                    state.dom_processor.swap_book(bids, asks)
             logger.info(
                 "Libro DOM re-sincronizado desde REST (%s)",
                 "emergente por gap" if triggered_by_gap else "periódico 60s",
@@ -1528,6 +1554,12 @@ async def lifespan(app: FastAPI):
         indicator_registry=state.indicator_registry,
         main_loop=runtime_loop,
     )
+    # B3 (live-only): el batch de 15 detectores de _on_book_changes corre en
+    # el worker thread del scheduler bajo _compute_lock; el hook acota el
+    # peor caso de GIL-hold continuo reusando el mismo presupuesto ya usado
+    # entre fases/trades. Wiring EXCLUSIVO del carril live — no existe
+    # equivalente en ningún path de backtest.
+    depth_module.set_gil_yield_hook(state.indicator_scheduler._maybe_yield)
     await state.indicator_scheduler.start()
 
     # 4. WebSocket server para el frontend

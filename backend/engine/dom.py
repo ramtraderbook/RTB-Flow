@@ -65,15 +65,32 @@ class DOMProcessor:
         nuevo baseline (alineación pragmática — no buffer de eventos previo
         al snapshot, ver TODO en la cabecera del módulo).
         """
-        self._bids = {p: q for p, q in bids if q > 0}
-        self._asks = {p: q for p, q in asks if q > 0}
-        self._last_update_id = None
-        self._book_valid = True
-        self._initialized = True
+        filtered_bids = {p: q for p, q in bids if q > 0}
+        filtered_asks = {p: q for p, q in asks if q > 0}
+        self.swap_book(filtered_bids, filtered_asks)
         logger.info(
             "Libro DOM inicializado: %d bids, %d asks (esperando primer diff WS para fijar baseline)",
             len(self._bids), len(self._asks),
         )
+
+    def swap_book(self, bids: dict[float, float], asks: dict[float, float]) -> None:
+        """Reemplaza el libro local de forma atómica (H5, live-only).
+
+        Contrato de post-estado IDÉNTICO a `initialize_book`: mismo reset de
+        secuencia (`_last_update_id=None`, `_book_valid=True`,
+        `_initialized=True`) — el próximo diff WS fija el nuevo baseline.
+        A diferencia de `initialize_book`, recibe los dicts YA filtrados
+        (q > 0, construidos off-loop por `_parse_depth_snapshot` en
+        `backend.main`). Pura asignación de atributos O(1), sin iterar ni
+        loguear — segura de llamar sincrónicamente en el event loop tras un
+        parseo hecho en `run_in_executor`, atómica respecto al único thread
+        que muta el libro.
+        """
+        self._bids = bids
+        self._asks = asks
+        self._last_update_id = None
+        self._book_valid = True
+        self._initialized = True
 
     def is_book_valid(self) -> bool:
         """True si el libro está inicializado y la cadena de diffs no tiene gap."""

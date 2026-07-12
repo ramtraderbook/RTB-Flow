@@ -46,16 +46,20 @@ class BinanceRESTClient:
             await self._client.aclose()
             self._client = None
 
-    async def _request(self, method: str, path: str, **kwargs: Any) -> Any:
+    async def _request(self, method: str, path: str, *, raw: bool = False, **kwargs: Any) -> Any:
         """Ejecuta una request con retry y manejo de rate limits.
 
         Args:
             method: Método HTTP ('GET', 'POST', etc.).
             path: Ruta relativa al base_url.
+            raw: Si True, retorna los bytes crudos de la respuesta (`response.content`)
+                 en vez de parsear JSON — permite diferir el parseo fuera del event
+                 loop (H5, ver `get_depth_raw`). Default False preserva el contrato
+                 existente de todos los callers actuales.
             **kwargs: Parámetros adicionales para httpx.
 
         Returns:
-            JSON parseado de la respuesta.
+            JSON parseado de la respuesta, o bytes crudos si raw=True.
 
         Raises:
             httpx.HTTPStatusError: Si falla después de todos los reintentos.
@@ -86,7 +90,7 @@ class BinanceRESTClient:
                     continue
 
                 response.raise_for_status()
-                return response.json()
+                return response.content if raw else response.json()
 
             except httpx.HTTPStatusError as exc:
                 if exc.response.status_code >= 500 and attempt < MAX_RETRIES:
@@ -201,6 +205,29 @@ class BinanceRESTClient:
         bids = [[float(p), float(q)] for p, q in data.get("bids", [])]
         asks = [[float(p), float(q)] for p, q in data.get("asks", [])]
         return {"bids": bids, "asks": asks}
+
+    async def get_depth_raw(self, symbol: str = "BTCUSDT", limit: int = 500) -> bytes:
+        """Igual a `get_depth` pero retorna los BYTES crudos de la respuesta (H5).
+
+        Permite diferir el `json.loads` + conversión a float FUERA del event
+        loop (ver `backend.main._parse_depth_snapshot`), evitando bloquear el
+        loop con el parseo CPU-bound (~5-20ms) de un resync de emergencia del
+        libro DOM. Uso EXCLUSIVO del carril live (`_periodic_depth_rest_fetch`)
+        — no participa en ningún path de backtest/replay determinístico.
+
+        Args:
+            symbol: Par de trading.
+            limit: Profundidad (5, 10, 20, 50, 100, 500, 1000).
+
+        Returns:
+            Bytes crudos del body de la respuesta REST (JSON sin parsear).
+        """
+        return await self._request(
+            "GET",
+            "/fapi/v1/depth",
+            params={"symbol": symbol, "limit": limit},
+            raw=True,
+        )
 
     async def get_klines(
         self,
