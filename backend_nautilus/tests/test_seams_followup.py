@@ -184,6 +184,11 @@ def test_b1_non_positive_qty_refuse_resets_open_native_position_id():
     strat._current_position = "phantom"
     strat._open_native_position_id = YAMLSignalStrategy._TENTATIVE_POSITION_ID
     strat._native_current_equity = 0.0
+    # This __new__ harness skips __init__, so set _config the way the real
+    # constructor (line 196) and the sibling helper _native_strat_for_submit do —
+    # the qty<=0 refuse branch logs `self._config.backtest_config` leverage.
+    # backtest_config=None exercises the getattr(..., None) fallback (no crash).
+    strat._config = SimpleNamespace(execution_gate=None, backtest_config=None)
     # Non-positive quantity → the entry is refused.
     strat._native_entry_quantity = lambda sig, price: 0.0
 
