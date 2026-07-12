@@ -94,6 +94,104 @@ class BacktestMetrics:
         return metrics
 
     @staticmethod
+    def execution_haircut(
+        trades: List[dict[str, Any]],
+        slippage_pct: float,
+        initial_capital: float,
+    ) -> dict:
+        """Post-hoc execution-quality haircut for NATIVE (nautilus_trade_fill) runs.
+
+        WU1 (C1/H4/H5/M1/M5 fidelity audit): native mode fills via NautilusTrader's
+        `SimulatedExchange` and does NOT apply `--slippage-pct` to any order/fill
+        price (see `scripts/run_backtest_nautilus.py` — slippage is compat-only).
+        That made the `slippage_5x` robustness stress a NO-OP for native runs: the
+        stressed replay was byte-identical to the baseline, so the retention gate
+        always passed WITHOUT the shock ever biting.
+
+        This is a METRICS-LAYER cost model, not a fill-price mutation: it estimates
+        what a `slippage_pct`-per-side execution cost would have been, as a notional
+        haircut applied AFTER the fact to the venue-faithful PnL, for FITNESS/RANKING
+        purposes only. It never touches trades/fills/the ledger/equity curve — the
+        raw `total_pnl`/`total_pnl_pct` remain venue-faithful and the 3-way
+        reconciliation (`reconcile_three_way`) stays bit-identical.
+
+        Cost model (roundtrip, per scored trade):
+            cost_usdt = Sum( entry_price * quantity + exit_price * quantity ) * (slippage_pct / 100)
+
+        `quantity` is reconstructed per-row from that row's own
+        `position_size_usdt / entry_price` (each leg of a partial-TP position
+        carries its OWN `position_size_usdt`, computed from its own fill quantity —
+        see `YAMLSignalStrategy._native_position_size_usdt` / `native_trades_for_metrics`
+        — so partial legs are costed once each, never double-counted).
+
+        Scored rows MIRROR `calculate_from_event_ledger`'s filter exactly: drop the
+        end-of-data synthetic close (`exit_source == "native_end_of_data_synthetic"`)
+        and any row whose `pnl_net`/`realized_pnl` is None (an open/unrealized row).
+        A CLOSED, non-EOD row with no PnL is a data anomaly (same discipline as
+        `reconcile_three_way`) — it is EXCLUDED from the cost sum (no price/qty to
+        cost) and counted in `anomalous_rows` so it is never silently dropped.
+
+        Linear in `slippage_pct` by construction (no rounding/branching on its
+        value), so `execution_haircut(trades, 5*s, cap)["cost_usdt"] == 5 *
+        execution_haircut(trades, s, cap)["cost_usdt"]` for any fixed `trades`.
+
+        `initial_capital` (judgment-day round 1, FIX 6): intentionally UNUSED
+        in the cost model above -- the haircut is a per-trade notional cost
+        (entry/exit notional * slip_frac), not capital-relative. Kept in the
+        signature for forward-compat (a capital-relative cost cap/normalization
+        is a plausible future refinement) rather than dropped, since there are
+        ~15 call sites across scripts/ and backend_nautilus/tests/ today; not
+        touching the public signature.
+        """
+        _EOD_SYNTHETIC_MARKER = "native_end_of_data_synthetic"
+        _sf = BacktestMetrics._safe_float
+        slip_frac = _sf(slippage_pct) / 100.0
+
+        anomalous_rows = 0
+        cost_usdt = 0.0
+        for t in trades:
+            pnl = t.get("pnl_net", t.get("realized_pnl"))
+            if t.get("exit_source") == _EOD_SYNTHETIC_MARKER:
+                continue
+            if pnl is None:
+                # A CLOSED, non-EOD row with no realized PnL is a data anomaly
+                # (mirrors reconcile_three_way's anomalous_rows discipline) — it
+                # carries no reliable price/quantity to cost, so it contributes
+                # $0 to the haircut but is surfaced, never silently dropped.
+                anomalous_rows += 1
+                continue
+
+            entry_price = _sf(t.get("entry_price"))
+            exit_price = _sf(t.get("exit_price"))
+            raw_position_size = t.get("position_size_usdt")
+            if raw_position_size is None or raw_position_size == 0.0 or entry_price == 0.0:
+                # judgment-day round 1, FIX 5 (+ round 2 polish): a
+                # pnl-bearing, non-EOD row with a missing/None
+                # position_size_usdt, an EXPLICIT 0.0 position_size_usdt, or
+                # entry_price == 0 would otherwise silently contribute $0 to
+                # the haircut (undercosting this row) WITHOUT being counted
+                # in anomalous_rows -- fail-loud discipline (same as the
+                # pnl-None branch above) requires this to be surfaced too,
+                # since it under-costs execution risk. `== 0.0` only matches
+                # exactly zero, never a legitimately tiny-but-nonzero
+                # position (e.g. 0.01 USDT notional still costs a haircut).
+                anomalous_rows += 1
+                continue
+            entry_notional = _sf(raw_position_size)
+            quantity = entry_notional / entry_price
+            exit_notional = quantity * exit_price
+            cost_usdt += (entry_notional + exit_notional) * slip_frac
+
+        return {
+            "per_side_pct": _sf(slippage_pct),
+            "roundtrip_bps": _sf(slippage_pct) * 2 * 100,
+            "cost_usdt": cost_usdt,
+            "model": "post_hoc_notional_bps",
+            "applies_to": "fitness_ranking",
+            "anomalous_rows": anomalous_rows,
+        }
+
+    @staticmethod
     def calculate(
         trades: List["SimulatedTrade"],
         initial_capital: float,
@@ -600,10 +698,20 @@ class BacktestMetrics:
         comparando el precio de decisión pretendido contra el precio de fill real,
         más la tasa de salidas parciales (TP1).
 
-        Por qué bps direccional y no un "fill rate" literal: RTB-Flow cruza el
-        spread con market orders, así que una tasa de llenado pasiva sería ~100%
-        e inútil. Lo que de verdad diverge entre backtest y live/real es el
-        slippage realizado. La convención es signo-consciente por dirección:
+        Por qué bps direccional y no un "fill rate" literal: las ENTRADAS son
+        market orders que cruzan el spread, así que ahí una tasa de llenado
+        pasiva sería ~100% e inútil. PERO las SALIDAS TP1/TP2 en modo bracket
+        nativo (default, ADR-0009) SÍ son LIMIT orders reduce-only que reposan
+        en el venue y llenan al 100% al tocar el precio -- sin FillModel
+        adjunto el `SimulatedExchange` NO modela cola de posición
+        (prob_fill_on_limit=1.0/prob_slippage=0.0 por default de Nautilus),
+        lo cual es optimista en la pata de salida. Mitigaciones: el haircut de
+        ejecución (siempre activo, ver metrics["execution_haircut"]) más el
+        FillModel conservador opt-in (`--prob-fill-on-limit`/`--prob-slippage`,
+        solo diagnóstico de stress, nunca credencial de promoción -- ver
+        `backend_nautilus/backtest/fill_model.py`). Lo que de verdad diverge
+        entre backtest y live/real es el slippage realizado. La convención es
+        signo-consciente por dirección:
         un short que vende más barato de lo pretendido es ADVERSO (positivo),
         igual que un long que paga de más. El promedio crudo de deltas en USD
         (native_avg_entry_fill_delta) NO sirve porque mezcla signos de long/short.
@@ -645,6 +753,11 @@ class BacktestMetrics:
             if e_bps is not None and x_bps is not None:
                 roundtrip_bps.append(e_bps + x_bps)
         return {
+            # Additive, informational only: this whole block measures fill-price
+            # drift AFTER a signal already fired (intended decision price vs. the
+            # SimulatedExchange fill price) — it says nothing about signal timing,
+            # queue position on resting orders, or real-venue latency/rejects.
+            "scope": "post_signal_drift_only",
             "trades_total": total,
             "trades_with_slippage": len(entry_bps),
             "avg_entry_slippage_bps": BacktestMetrics._avg(entry_bps),

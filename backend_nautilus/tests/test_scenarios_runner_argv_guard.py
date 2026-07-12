@@ -15,6 +15,7 @@ import subprocess
 from backend_nautilus.analysis.scenarios.contracts import ScenarioRunIdentity, ScenarioSpec
 from backend_nautilus.analysis.scenarios.report import FEE_SHOCK_MULTIPLIER, SLIPPAGE_MULTIPLIER
 from backend_nautilus.analysis.scenarios.runner import _scenario_dir_name, run_all_scenarios
+from backend_nautilus.backtest.metrics import BacktestMetrics
 
 
 def _write_synthetic_outputs_matching_argv(argv, **overrides):
@@ -22,7 +23,13 @@ def _write_synthetic_outputs_matching_argv(argv, **overrides):
     strategy = argv[argv.index("--strategy") + 1]
     date_from = argv[argv.index("--from") + 1]
     date_to = argv[argv.index("--to") + 1]
+    # WU2 (fix/fill-fidelity-prompt6): read back the ACTUAL requested slippage/
+    # fees from argv so guard #4 passes by default.
+    slippage_pct = float(argv[argv.index("--slippage-pct") + 1])
+    fees_pct = float(argv[argv.index("--fees-pct") + 1])
     os.makedirs(output_dir, exist_ok=True)
+    total_pnl = 5.0
+    hc = BacktestMetrics.execution_haircut([], slippage_pct, 500.0)
     metrics = {
         "capital": 500.0,
         "strategy": strategy,
@@ -31,10 +38,15 @@ def _write_synthetic_outputs_matching_argv(argv, **overrides):
         "execution_mode": "nautilus_trade_fill",
         "validation_status": "VALIDATED",
         "total_pnl_pct": 1.0,
-        "total_pnl": 5.0,
+        "total_pnl": total_pnl,
         "total_trades": 3,
         "win_rate": 0.66,
         "sharpe_ratio": 0.4,
+        "slippage_pct": slippage_pct,
+        "fees_pct": fees_pct,
+        "execution_haircut": hc,
+        "total_pnl_haircut": total_pnl - hc["cost_usdt"],
+        "total_pnl_pct_haircut": (total_pnl - hc["cost_usdt"]) / 500.0 * 100,
     }
     metrics.update(overrides)
     with open(os.path.join(output_dir, "metrics.json"), "w", encoding="utf-8") as fh:

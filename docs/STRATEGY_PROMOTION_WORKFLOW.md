@@ -49,6 +49,13 @@ the canonical Nautilus execution path.
 - Fidelity gates pass: determinism ×3, no wall-clock leak detected.
 - `gate_status=passed` in `metrics.json`.
 
+**H2 note (zero-latency baseline):** `--latency-ms` defaults to `0.0`, so a
+Step 1 `VALIDATED` run is normally produced at the zero-latency fidelity
+baseline (`metrics["zero_latency_baseline"]=true`) — optimistic, not a
+promotion credential by itself. The Step 2b latency-sweep tooling below
+should read this flag; it is MANDATORY before promotion, it is not being
+rebuilt here.
+
 **Run (fresh native replay — promotable):**
 ```bash
 C:/Users/ramir/Desktop/RTB-Flow-v1.0/.venv-nautilus/Scripts/python.exe \
@@ -850,6 +857,15 @@ under bracket mode; that is the exit-path stress the bar-close model cannot exer
 **Reference:** `openspec/changes/archive/2026-07-07-native-intrabar-bracket-exits/` (tasks 6.1/6.3,
 verify-report), `docs/NAUTILUS_BACKTESTER_USAGE.md` — "Latency Stress Sweep" and the
 `--native-bracket-exits` row.
+
+> **Promotion checklist item — do not skip:** before promoting a finalist,
+> read `metrics["exit_model"]` from its `metrics.json` (`"native_bracket"` vs
+> `"bar_close_heuristic"`). A `native_bracket` backtest PnL is NOT live-faithful
+> by itself — it is validated only up to criteria 1-3 above (paper structural
+> parity); criterion 4 (testnet fill-price fidelity) is what would make it
+> live-faithful, and per Default B that gate is still open. Do not treat a
+> `native_bracket` PnL as equivalent to what the LIVE path (which is pinned to
+> `bar_close_heuristic` regardless of the backtest flag) will actually produce.
 
 ---
 

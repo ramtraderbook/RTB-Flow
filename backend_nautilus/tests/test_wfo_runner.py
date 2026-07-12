@@ -10,13 +10,21 @@ import pytest
 
 from backend_nautilus.analysis.wfo.contracts import FoldSpec, WfoError
 from backend_nautilus.analysis.wfo.fold_runner import _build_replay_argv, run_fold, run_segment
+from backend_nautilus.backtest.metrics import BacktestMetrics
 
 
 def _write_synthetic_outputs(output_dir: str, *, execution_mode="nautilus_trade_fill",
                               validation_status="VALIDATED", total_pnl_pct=1.23,
                               strategy="momentum_long", date_from="2026-02-13",
-                              date_to="2026-02-22", extra_metrics=None):
+                              date_to="2026-02-22", extra_metrics=None,
+                              slippage_pct=0.01, fees_pct=0.055):
     os.makedirs(output_dir, exist_ok=True)
+    total_pnl = total_pnl_pct * 5.0
+    # WU1 (fix/fill-fidelity-prompt6): default fixture carries the post-hoc
+    # execution haircut (empty trades -> cost 0.0) so this stub satisfies guard
+    # #3 by default in the nautilus_trade_fill path; `extra_metrics` can still
+    # override/omit them to exercise the missing-keys/mismatch guards.
+    hc = BacktestMetrics.execution_haircut([], slippage_pct, 500.0)
     metrics = {
         "capital": 500.0,
         "strategy": strategy,
@@ -25,10 +33,15 @@ def _write_synthetic_outputs(output_dir: str, *, execution_mode="nautilus_trade_
         "execution_mode": execution_mode,
         "validation_status": validation_status,
         "total_pnl_pct": total_pnl_pct,
-        "total_pnl": total_pnl_pct * 5.0,
+        "total_pnl": total_pnl,
         "total_trades": 3,
         "win_rate": 0.66,
         "sharpe_ratio": 0.4,
+        "slippage_pct": slippage_pct,
+        "fees_pct": fees_pct,
+        "execution_haircut": hc,
+        "total_pnl_haircut": total_pnl - hc["cost_usdt"],
+        "total_pnl_pct_haircut": (total_pnl - hc["cost_usdt"]) / 500.0 * 100,
     }
     if extra_metrics:
         metrics.update(extra_metrics)
@@ -47,6 +60,10 @@ def _write_synthetic_outputs_matching_argv(argv, **overrides):
     strategy = argv[argv.index("--strategy") + 1]
     date_from = argv[argv.index("--from") + 1]
     date_to = argv[argv.index("--to") + 1]
+    # WU2: read back the ACTUAL requested slippage/fees from argv by default so
+    # guard #4 passes, unless the caller overrides them explicitly.
+    overrides.setdefault("slippage_pct", float(argv[argv.index("--slippage-pct") + 1]))
+    overrides.setdefault("fees_pct", float(argv[argv.index("--fees-pct") + 1]))
     _write_synthetic_outputs(
         output_dir, strategy=strategy, date_from=date_from, date_to=date_to, **overrides
     )

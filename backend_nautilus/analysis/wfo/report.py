@@ -8,6 +8,16 @@ pre-6B, byte-compatible) o el fold-minimo de `overfit_stats.dsr` cuando
 (`dsr <= 0.6` -> downgrade PASS a WARNING) cuando `dsr is not None`; un run
 fixed-param nunca ve su veredicto afectado por DSR (nunca reclama la
 garantia de honestidad de `--optimize`).
+
+WU2 follow-up note (fix/fill-fidelity-prompt6, C1/H4/H5/M1/M5): `decay_metric`
+defaults to `"total_pnl_pct"`, which — for `nautilus_trade_fill` segments — is now
+the post-hoc EXECUTION-HAIRCUT-ADJUSTED figure (`SegmentMetrics.total_pnl_pct`,
+sourced from `metrics.json["total_pnl_pct_haircut"]`; raw values on
+`total_pnl_pct_raw`). So `median_decay_pct`/`fitness_metric` candidates that key off
+`total_pnl`/`total_pnl_pct` are haircut-adjusted, while ratio metrics
+(`sharpe_ratio`, `profit_factor`, `calmar_ratio`) are NOT — they are still computed
+from the raw (venue-faithful) trade ledger and do not reflect the haircut. Making
+the ratio metrics haircut-consistent too is a documented deferred follow-up.
 """
 
 from __future__ import annotations

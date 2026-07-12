@@ -208,6 +208,34 @@ NOTE: Must be run with .venv-nautilus Python:
         help="Extra latency (ms) added specifically to order cancellations, on top of --latency-ms. Default 0.0.",
     )
     parser.add_argument(
+        "--prob-fill-on-limit",
+        type=float,
+        default=None,
+        help="(WU4/H1, opt-in) Probability [0-1] that a resting LIMIT order "
+             "(native bracket TP1/TP2) fills when the market touches its price. "
+             "Nautilus default (no FillModel attached) is 1.0 -- certain fill, "
+             "no queue-position model, optimistic on the exit leg. Setting this "
+             "attaches a nautilus_trader FillModel to the replay venue. "
+             "Default None = unset, bit-identical to current behavior. "
+             "Stress-only diagnostic -- never a promotion credential.",
+    )
+    parser.add_argument(
+        "--prob-slippage",
+        type=float,
+        default=None,
+        help="(WU4/H1, opt-in) Probability [0-1] that a fill slips one tick "
+             "against the order, per the nautilus_trader FillModel. Default "
+             "None = unset (0.0 if only --prob-fill-on-limit is given).",
+    )
+    parser.add_argument(
+        "--fill-model-seed",
+        type=int,
+        default=42,
+        help="(WU4) Random seed for the opt-in FillModel (deterministic fills "
+             "per seed). Only used when --prob-fill-on-limit or --prob-slippage "
+             "is set. Default 42.",
+    )
+    parser.add_argument(
         "--native-bracket-exits",
         action="store_true",
         help="(Option A) Submit SL/TP as native reduce-only bracket orders "
@@ -688,6 +716,12 @@ def _save_outputs(
     metrics["leverage"] = leverage
     metrics["date_from"] = date_from
     metrics["date_to"] = date_to
+    # WU1/WU2 (C1/H4/H5/M1/M5): persist the requested slippage/fees so a WFO/scenario
+    # read-back of this metrics.json can cross-check the artifact was produced with
+    # the SAME cost assumptions the caller requested — closes the stale-artifact
+    # caveat that let a cached/mismatched cell silently no-op the slippage stress.
+    metrics["slippage_pct"] = slippage_pct
+    metrics["fees_pct"] = fees_pct
     with open(os.path.join(out_dir, "metrics.json"), "w", encoding="utf-8") as f:
         # B4 (intentional): metrics.json may contain the literal `Infinity` token
         # (invalid strict JSON) for profit_factor/sortino_ratio when a strategy has
@@ -774,11 +808,21 @@ def _build_report_text(
         return f"{value:+.2f}"
 
     m = metrics
-    slippage_label = (
-        f"{slippage_pct:.3f}%"
-        if execution_mode == "compat_fixed_slippage"
-        else "N/A (native market matching)"
-    )
+    _native_hc = m.get("execution_haircut") if execution_mode == "nautilus_trade_fill" else None
+    if execution_mode == "compat_fixed_slippage":
+        slippage_label = f"{slippage_pct:.3f}%"
+    elif execution_mode == "nautilus_trade_fill" and _native_hc:
+        # WU1: native fills ignore --slippage-pct (SimulatedExchange matching, not a
+        # fixed-slippage model). Show the post-hoc fitness-only haircut instead of a
+        # bare "N/A" so the report never implies the stress had zero effect.
+        slippage_label = (
+            f"haircut {_native_hc['per_side_pct']:.3f}%/side "
+            f"({_native_hc['roundtrip_bps']:.1f} bps RT, fitness) -- "
+            f"cost ${_native_hc['cost_usdt']:,.2f} -> "
+            f"fitness PnL ${m.get('total_pnl_haircut', 0):+,.2f}"
+        )
+    else:
+        slippage_label = "N/A (native market matching)"
     # FIX #2: surface partial coverage in the report when days were missing.
     days_requested = m.get("days_requested")
     days_covered = m.get("days_covered")
@@ -857,6 +901,13 @@ def _build_report_text(
            "likely could NOT have happened on the venue (real liquidation would "
            "have closed the position). Treat PnL as fiction."]
           if m.get("mtm_liquidation_breach") else []),
+        # WU3 (H2): a VALIDATED result at zero-latency is a baseline, not a
+        # promotion credential -- the Step 2b latency sweep is mandatory before
+        # promoting past this run.
+        *(["[LATENCY] zero-latency baseline -- optimistic; the Step 2b latency "
+           "sweep (docs/STRATEGY_PROMOTION_WORKFLOW.md) is MANDATORY before "
+           "promotion."]
+          if execution_mode == "nautilus_trade_fill" and m.get("zero_latency_baseline") else []),
         "-" * 30 + " WIN/LOSS " + "-" * 20,
         f"Win Rate:       {m.get('win_rate', 0):.1f}%",
         f"Winners:        {m.get('winners', 0)} | Losers: {m.get('losers', 0)}",
@@ -1102,6 +1153,77 @@ def _annotate_native_execution_metrics(
     metrics["native_fills_count"] = len(getattr(ledger, "order_events", [])) if ledger else 0
     metrics["commission_events_total"] = len(getattr(ledger, "commission_events", [])) if ledger else 0
     metrics.setdefault("parity_warnings", [])
+
+
+def _augment_native_metrics(
+    metrics: dict,
+    trades: list[dict],
+    args,
+    capital: float,
+    execution_mode: str,
+) -> None:
+    """PURE helper (judgment-day round 1, FIX 4) -- the exact WU3/WU4/WU1
+    native-metrics wiring, factored out of `main()` so it is mutation-proof:
+    `test_run_backtest_nautilus_native_metrics.py` calls THIS function
+    directly rather than re-implementing its math in the test body, so
+    deleting/breaking this wiring in `main()` trips the test.
+
+    Sets (mutates `metrics` in place):
+      zero_latency_baseline  -- always (any execution_mode)
+      fill_model              -- only for nautilus_trade_fill (FIX 8: recording
+                                  the FillModel knob on a compat run is a
+                                  zero-effect anti-pattern -- TradeSimulator
+                                  ignores it)
+      execution_haircut / total_pnl_haircut / total_pnl_pct_haircut
+                               -- only for nautilus_trade_fill (native mode
+                                  ignores --slippage-pct on fills entirely, so
+                                  this metrics-layer haircut is what makes the
+                                  slippage_5x stress actually move fitness PnL)
+
+    `capital` is passed explicitly (rather than reading `args.capital`) so
+    tests can exercise it independently of a full argparse Namespace.
+    """
+    # WU3 (H2): machine-readable flag for the zero-latency fidelity baseline. This
+    # does NOT demote result_class (the WFO/scenario pipeline runs at latency 0 by
+    # design and fold_runner.py hard-requires validation_status=="VALIDATED") — it
+    # only annotates the run so the mandatory Step 2b latency-sweep promotion gate
+    # (docs/STRATEGY_PROMOTION_WORKFLOW.md) can be enforced/read downstream.
+    metrics["zero_latency_baseline"] = (
+        args.latency_ms == 0 and args.insert_latency_ms == 0 and args.cancel_latency_ms == 0
+    )
+    # WU4 (H1): record the opt-in FillModel decision for auditability. Default
+    # (both knobs unset) -> the literal "default_certain_fill" -- honest label for
+    # the current default (no queue-position model, 100% fill on touch).
+    #
+    # judgment-day round 1, FIX 8: only record for nautilus_trade_fill --
+    # `compat_fixed_slippage` runs via TradeSimulator, which ignores the venue
+    # FillModel entirely, so recording it there is a knob with zero effect.
+    if execution_mode == "nautilus_trade_fill":
+        from backend_nautilus.backtest.fill_model import fill_model_metrics
+
+        metrics["fill_model"] = fill_model_metrics(
+            args.prob_fill_on_limit, args.prob_slippage, args.fill_model_seed
+        )
+    else:
+        metrics["fill_model"] = "n/a_compat_mode"
+    # WU1 (C1/H4/H5/M1/M5): native (nautilus_trade_fill) mode ignores
+    # --slippage-pct entirely (fills come from the SimulatedExchange, not a fixed
+    # slippage model) — that made the slippage_5x robustness stress a NO-OP for
+    # native runs. Apply a metrics-layer post-hoc execution haircut so the fitness
+    # PnL used for ranking/WFO/scenarios actually moves with slippage_pct. The raw
+    # total_pnl/total_pnl_pct stay UNTOUCHED (venue-faithful, 3-way reconciliation
+    # unaffected) — only the new *_haircut keys carry the adjusted figures.
+    if execution_mode == "nautilus_trade_fill":
+        from backend_nautilus.backtest.metrics import BacktestMetrics
+
+        _hc = BacktestMetrics.execution_haircut(trades, args.slippage_pct, capital)
+        metrics["execution_haircut"] = _hc
+        metrics["total_pnl_haircut"] = metrics["total_pnl"] - _hc["cost_usdt"]
+        # Same percentage basis as total_pnl_pct (calculate()'s A8 guard: 0.0 on a
+        # non-positive capital base instead of dividing by zero).
+        metrics["total_pnl_pct_haircut"] = (
+            (metrics["total_pnl_haircut"] / capital * 100) if capital > 0 else 0.0
+        )
 
 
 def _annotate_parity_report(metrics: dict, execution_mode: str, requested: bool) -> None:
@@ -1767,7 +1889,12 @@ def main() -> None:
         print(f"\n[Nautilus] Strategy:  {args.strategy}")
         print(f"[Nautilus] Period:    {args.date_from} -> {args.date_to} ({len(days)} day(s))")
         print(f"[Nautilus] Capital:   ${args.capital:,.2f} | Leverage: {args.leverage}x")
-        print(f"[Nautilus] Fees:      {args.fees_pct:.3f}% taker / {args.maker_fees_pct:.3f}% maker | Slippage: {args.slippage_pct:.3f}%")
+        _slip_suffix = (
+            " (post-hoc fitness haircut only -- native fills ignore --slippage-pct)"
+            if config.execution_mode == "nautilus_trade_fill"
+            else ""
+        )
+        print(f"[Nautilus] Fees:      {args.fees_pct:.3f}% taker / {args.maker_fees_pct:.3f}% maker | Slippage: {args.slippage_pct:.3f}%{_slip_suffix}")
         print(f"[Nautilus] Execution: {config.execution_mode}")
         if plan.unsupported:
             print(f"[Nautilus] Validation: {plan.validation_status} ({len(plan.unsupported)} unsupported)")
@@ -1974,6 +2101,38 @@ def main() -> None:
             print(
                 f"[latency] base={args.latency_ms}ms insert={args.insert_latency_ms}ms "
                 f"cancel={args.cancel_latency_ms}ms applied to replay venue"
+            )
+    # WU4 (H1): opt-in conservative FillModel for native bracket TP1/TP2 exits.
+    # Without a FillModel, the SimulatedExchange defaults to prob_fill_on_limit=1.0
+    # / prob_slippage=0.0 -- every resting LIMIT that is touched fills 100%, with no
+    # queue-position model (optimistic on the exit leg). Both flags unset (None) ->
+    # no fill_model kwarg is added at all -> bit-identical to today's behavior
+    # (goldens/determinism untouched). This is a stress-only diagnostic, never a
+    # promotion credential -- see docs/NAUTILUS_BACKTESTER_USAGE.md.
+    #
+    # judgment-day round 1, FIX 8: only attach on nautilus_trade_fill runs.
+    # `compat_fixed_slippage` fills via `TradeSimulator`, which IGNORES the
+    # venue's FillModel entirely -- attaching it there is a recorded knob with
+    # zero effect (the exact anti-pattern WU4 exists to prevent on the exit
+    # leg). See the matching metrics["fill_model"] gate below.
+    from backend_nautilus.backtest.fill_model import fill_model_kwargs_from_probs
+
+    _fill_model_kwargs = (
+        fill_model_kwargs_from_probs(
+            args.prob_fill_on_limit, args.prob_slippage, args.fill_model_seed
+        )
+        if config.execution_mode == "nautilus_trade_fill"
+        else None
+    )
+    if _fill_model_kwargs is not None:
+        from nautilus_trader.backtest.models import FillModel
+
+        venue_kwargs["fill_model"] = FillModel(**_fill_model_kwargs)
+        if args.verbose:
+            print(
+                f"[fill_model] prob_fill_on_limit={_fill_model_kwargs['prob_fill_on_limit']} "
+                f"prob_slippage={_fill_model_kwargs['prob_slippage']} "
+                f"seed={_fill_model_kwargs['random_seed']} applied to replay venue"
             )
     engine.add_venue(**venue_kwargs)
     engine.add_instrument(instrument)
@@ -2248,6 +2407,17 @@ def main() -> None:
         "insert": args.insert_latency_ms,
         "cancel": args.cancel_latency_ms,
     }
+    # WU3/WU4/WU1 native-metrics augmentation (execution_haircut,
+    # total_pnl_haircut, total_pnl_pct_haircut, zero_latency_baseline,
+    # fill_model) — factored into a PURE helper (judgment-day round 1, FIX 4)
+    # so the wiring is mutation-proof: `test_run_backtest_nautilus_native_metrics.py`
+    # calls THIS SAME function rather than re-implementing its math, so deleting
+    # the wiring here trips the test instead of silently losing the haircut on
+    # a plain CLI run (WFO/scenario paths are separately runtime-guarded, but a
+    # bare CLI run was not).
+    _augment_native_metrics(
+        metrics, metrics_input_trades, args, args.capital, config.execution_mode
+    )
     # Auditable: which exit-decision model produced these fills. "native_bracket"
     # only when bracket exits are on AND native fills are used; otherwise the
     # current 5m bar-close low->high->close heuristic.
@@ -2415,6 +2585,14 @@ def main() -> None:
     pnl = m.get("total_pnl", 0)
     pnl_pct = m.get("total_pnl_pct", 0)
     print(f"  PnL Net:       ${pnl:+,.2f}  ({pnl_pct:+.1f}%)")
+    _hc = m.get("execution_haircut") if config.execution_mode == "nautilus_trade_fill" else None
+    if _hc:
+        print(
+            f"  PnL (haircut): ${m.get('total_pnl_haircut', pnl):+,.2f}  "
+            f"({m.get('total_pnl_pct_haircut', pnl_pct):+.1f}%) -- "
+            f"{_hc['per_side_pct']:.3f}%/side ({_hc['roundtrip_bps']:.1f} bps RT) "
+            f"cost ${_hc['cost_usdt']:,.2f} [fitness/ranking only]"
+        )
     max_dd = m.get("max_drawdown_pct", 0)
     sharpe = m.get("sharpe_ratio", 0)
     print(f"  Max Drawdown:  {max_dd:.1f}%")

@@ -18,6 +18,7 @@ import pytest
 from backend_nautilus.analysis.wfo.contracts import FoldResult, FoldSpec, WfoError
 from backend_nautilus.analysis.wfo.optimizer import optimize_fold
 from backend_nautilus.analysis.wfo.search_space import ParamSpec
+from backend_nautilus.backtest.metrics import BacktestMetrics
 
 _STRATEGY = "test_strategy"
 
@@ -123,7 +124,17 @@ def _write_synthetic_for_argv(
     strategy = argv[argv.index("--strategy") + 1]
     date_from = argv[argv.index("--from") + 1]
     date_to = argv[argv.index("--to") + 1]
+    # WU2 (fix/fill-fidelity-prompt6): read back the ACTUAL requested slippage/fees
+    # from argv so guard #4 (metrics.json cross-check) passes by default.
+    slippage_pct = float(argv[argv.index("--slippage-pct") + 1])
+    fees_pct = float(argv[argv.index("--fees-pct") + 1])
     os.makedirs(output_dir, exist_ok=True)
+    total_pnl = total_pnl_pct * 5.0
+    trades = _trades(total_trades)
+    # WU1: default fixture carries the post-hoc execution haircut (computed from
+    # the SAME synthetic trades written to trades.json) so this stub satisfies
+    # guard #3 by default in the nautilus_trade_fill path.
+    hc = BacktestMetrics.execution_haircut(trades, slippage_pct, 500.0)
     metrics = {
         "capital": 500.0,
         "strategy": strategy,
@@ -132,13 +143,18 @@ def _write_synthetic_for_argv(
         "execution_mode": execution_mode,
         "validation_status": validation_status,
         "total_pnl_pct": total_pnl_pct,
-        "total_pnl": total_pnl_pct * 5.0,
+        "total_pnl": total_pnl,
         "total_trades": total_trades,
         "win_rate": 0.6,
         "sharpe_ratio": 0.5,
         "profit_factor": 1.5,
         "calmar_ratio": 0.8,
         "max_drawdown_pct": 0.1,
+        "slippage_pct": slippage_pct,
+        "fees_pct": fees_pct,
+        "execution_haircut": hc,
+        "total_pnl_haircut": total_pnl - hc["cost_usdt"],
+        "total_pnl_pct_haircut": (total_pnl - hc["cost_usdt"]) / 500.0 * 100,
     }
     with open(os.path.join(output_dir, "metrics.json"), "w", encoding="utf-8") as fh:
         json.dump(metrics, fh)
