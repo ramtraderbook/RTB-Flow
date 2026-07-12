@@ -63,6 +63,14 @@ _EOD_SYNTHETIC_MARKER = "native_end_of_data_synthetic"
 
 logger = logging.getLogger(__name__)
 
+
+def _should_warn_zero_slippage_native(execution_mode: str, slippage_pct: float) -> bool:
+    """L1 (fill-fidelity R2): pure predicate — True when a native
+    (nautilus_trade_fill) run has its post-hoc execution haircut disabled via
+    --slippage-pct 0. Extracted as a standalone function so it is unit-testable
+    without exercising the full CLI (cache resolution, plan, fidelity gates)."""
+    return execution_mode == "nautilus_trade_fill" and slippage_pct == 0
+
 # Insert PROJECT_ROOT first so backend_nautilus from RTB-Flow-v1.0 wins over any
 # backend_nautilus that might exist in the nautilus worktree (CWD = worktree adds
 # '' which resolves to the worktree dir). Insert both explicitly, PROJECT_ROOT first.
@@ -1896,6 +1904,12 @@ def main() -> None:
         )
         print(f"[Nautilus] Fees:      {args.fees_pct:.3f}% taker / {args.maker_fees_pct:.3f}% maker | Slippage: {args.slippage_pct:.3f}%{_slip_suffix}")
         print(f"[Nautilus] Execution: {config.execution_mode}")
+        if _should_warn_zero_slippage_native(config.execution_mode, args.slippage_pct):
+            print(
+                "[Nautilus] WARNING: execution haircut disabled (--slippage-pct 0) "
+                "-- VALIDATED verdicts will be execution-cost-blind.",
+                file=sys.stderr,
+            )
         if plan.unsupported:
             print(f"[Nautilus] Validation: {plan.validation_status} ({len(plan.unsupported)} unsupported)")
         print()

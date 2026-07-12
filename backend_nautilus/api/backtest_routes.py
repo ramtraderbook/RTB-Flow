@@ -584,6 +584,16 @@ def _validate_yaml_content_static(yaml_content: str) -> dict:
     }
 
 
+def _should_warn_zero_slippage_native(execution_mode: str, slippage_pct: float) -> bool:
+    """L1 (fill-fidelity R2): pure predicate — True when a native
+    (nautilus_trade_fill) request has its post-hoc execution haircut disabled
+    via slippage_pct == 0. Mirrors
+    `scripts/run_backtest_nautilus.py::_should_warn_zero_slippage_native`
+    (duplicated, not imported, since `scripts/` is not import-safe as a
+    package from the API process)."""
+    return execution_mode == "nautilus_trade_fill" and slippage_pct == 0
+
+
 # ── Cache request resolution ───────────────────────────────────────────────────
 
 _CACHE_MODES = {"none", "nautilus_native"}
@@ -822,6 +832,17 @@ async def run_backtest(body: RunBody, response: Response) -> dict:
     # Resolve cache request (may raise 400 on illegal combinations)
     resolved_cache_mode, resolved_cache_dir, cache_warnings = _resolve_cache_request(body)
 
+    # L1 (fill-fidelity R2): slippage_pct == 0 is legitimate for the compat
+    # lane (fixed-slippage model with slippage explicitly disabled) but
+    # silently disables the post-hoc execution haircut for nautilus_trade_fill
+    # -- keep accepting 0 (don't block), but surface it loudly.
+    extra_warnings: list[str] = []
+    if _should_warn_zero_slippage_native(body.execution_mode, body.slippage_pct):
+        extra_warnings.append(
+            "execution haircut disabled (slippage_pct=0) -- VALIDATED verdicts "
+            "will be execution-cost-blind"
+        )
+
     # Create run
     run_id = f"naut_{int(time.time())}_{uuid.uuid4().hex[:6]}"
     run = _BacktestRun(
@@ -970,12 +991,16 @@ async def run_backtest(body: RunBody, response: Response) -> dict:
         "Nautilus backtest run %s started: strategy=%s inline=%s %s→%s pid=%s",
         run_id, strategy_name, yaml_inline, body.date_from, body.date_to, proc.pid,
     )
+    for _w in extra_warnings:
+        logger.warning("Nautilus backtest run %s: %s", run_id, _w)
 
     status_dict = run.to_status_dict()
     status_dict["available_days"] = available_days
     if cache_warnings:
         status_dict["warnings"] = cache_warnings
         response.headers["Deprecation"] = "true"
+    if extra_warnings:
+        status_dict["warnings"] = status_dict.get("warnings", []) + extra_warnings
     return status_dict
 
 

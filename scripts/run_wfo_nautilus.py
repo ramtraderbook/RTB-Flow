@@ -417,6 +417,16 @@ def _run(args: argparse.Namespace) -> int:
             "'total_pnl_pct' is haircut-aware and is the default.",
             file=sys.stderr,
         )
+    # L1 (fill-fidelity R2): --slippage-pct 0 disables the post-hoc execution
+    # haircut entirely (nautilus_trade_fill mode). Loud, non-blocking
+    # disclosure — the operator opted in, we just make the
+    # execution-cost-blindness impossible to miss.
+    if args.slippage_pct <= 0:
+        print(
+            "WARNING: execution haircut disabled (--slippage-pct 0) -- "
+            "VALIDATED verdicts will be execution-cost-blind.",
+            file=sys.stderr,
+        )
     try:
         folds = generate_folds(
             args.date_from,
