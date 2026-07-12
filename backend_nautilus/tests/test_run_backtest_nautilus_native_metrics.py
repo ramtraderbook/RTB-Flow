@@ -11,6 +11,7 @@ from scripts.run_backtest_nautilus import (
     _annotate_native_execution_metrics,
     _annotate_parity_report,
     _apply_parity_report_override,
+    _augment_native_metrics,
     _compare_parity_metrics,
 )
 
@@ -158,9 +159,24 @@ def test_production_compare_parity_metrics_tiny_n3_single_flip_fails() -> None:
     )
 
 
+def _native_args(**overrides) -> SimpleNamespace:
+    defaults = dict(
+        latency_ms=0.0,
+        insert_latency_ms=0.0,
+        cancel_latency_ms=0.0,
+        prob_fill_on_limit=None,
+        prob_slippage=None,
+        fill_model_seed=42,
+        slippage_pct=0.05,
+    )
+    defaults.update(overrides)
+    return SimpleNamespace(**defaults)
+
+
 def test_execution_haircut_keys_wired_into_native_metrics() -> None:
-    """WU1 (fix/fill-fidelity-prompt6): mirrors the exact wiring in
-    run_backtest_nautilus.py right after metrics["latency_model_ms"] is set —
+    """WU1 (fix/fill-fidelity-prompt6), mutation-proofed at FIX 4 (judgment-day
+    round 1): calls the PRODUCTION `_augment_native_metrics` helper directly
+    (not a re-implementation of its math) --
     metrics["execution_haircut"]/["total_pnl_haircut"]/["total_pnl_pct_haircut"]
     must exist for a nautilus_trade_fill run and total_pnl_haircut must equal
     total_pnl - execution_haircut["cost_usdt"] on this fixture.
@@ -196,13 +212,8 @@ def test_execution_haircut_keys_wired_into_native_metrics() -> None:
     metrics = BacktestMetrics.calculate_from_event_ledger(
         trades=trades, initial_capital=capital, equity_curve=equity_curve
     )
-    # Mirror scripts/run_backtest_nautilus.py's WU1 wiring exactly (native-mode-only).
-    hc = BacktestMetrics.execution_haircut(trades, slippage_pct, capital)
-    metrics["execution_haircut"] = hc
-    metrics["total_pnl_haircut"] = metrics["total_pnl"] - hc["cost_usdt"]
-    metrics["total_pnl_pct_haircut"] = (
-        (metrics["total_pnl_haircut"] / capital * 100) if capital > 0 else 0.0
-    )
+    args = _native_args(slippage_pct=slippage_pct)
+    _augment_native_metrics(metrics, trades, args, capital, "nautilus_trade_fill")
 
     assert "execution_haircut" in metrics
     assert "total_pnl_haircut" in metrics
@@ -210,33 +221,51 @@ def test_execution_haircut_keys_wired_into_native_metrics() -> None:
     assert metrics["total_pnl_haircut"] == metrics["total_pnl"] - metrics["execution_haircut"]["cost_usdt"]
     assert metrics["execution_haircut"]["cost_usdt"] > 0.0
     assert metrics["execution_haircut"]["anomalous_rows"] == 0
+    # FIX 8: recorded (not "n/a_compat_mode") on a native run.
+    assert metrics["fill_model"] != "n/a_compat_mode"
+
+
+def test_augment_native_metrics_compat_mode_skips_haircut_and_fill_model() -> None:
+    """FIX 8 (judgment-day round 1): a compat_fixed_slippage run must NOT get
+    execution_haircut/*_haircut keys (native-only cost model) and must record
+    fill_model as the explicit "n/a_compat_mode" sentinel (TradeSimulator
+    ignores the venue FillModel entirely -- recording real probs there would
+    be a knob with zero effect)."""
+    metrics = {"total_pnl": 10.0}
+    args = _native_args(prob_fill_on_limit=0.8, prob_slippage=0.1)
+
+    _augment_native_metrics(metrics, [], args, 1000.0, "compat_fixed_slippage")
+
+    assert "execution_haircut" not in metrics
+    assert "total_pnl_haircut" not in metrics
+    assert "total_pnl_pct_haircut" not in metrics
+    assert metrics["fill_model"] == "n/a_compat_mode"
+    # zero_latency_baseline is unconditional (both modes).
+    assert metrics["zero_latency_baseline"] is True
 
 
 def test_zero_latency_baseline_true_at_defaults() -> None:
-    """WU3 (H2): mirrors run_backtest_nautilus.py's zero_latency_baseline wiring —
-    at CLI defaults (--latency-ms/--insert-latency-ms/--cancel-latency-ms all 0.0),
-    the flag must be True.
+    """WU3 (H2), mutation-proofed at FIX 4: calls the production helper --
+    at CLI defaults (--latency-ms/--insert-latency-ms/--cancel-latency-ms all
+    0.0), the flag must be True.
     """
-    args = SimpleNamespace(latency_ms=0.0, insert_latency_ms=0.0, cancel_latency_ms=0.0)
-    metrics = {}
-    metrics["zero_latency_baseline"] = (
-        args.latency_ms == 0 and args.insert_latency_ms == 0 and args.cancel_latency_ms == 0
-    )
+    metrics = {"total_pnl": 0.0}
+    args = _native_args()
+    _augment_native_metrics(metrics, [], args, 1000.0, "nautilus_trade_fill")
     assert metrics["zero_latency_baseline"] is True
 
 
 def test_zero_latency_baseline_false_when_latency_set() -> None:
-    """WU3 (H2): any non-zero latency knob flips the flag to False."""
-    for kwargs in (
+    """WU3 (H2), mutation-proofed at FIX 4: any non-zero latency knob flips
+    the flag to False, via the production helper."""
+    for overrides in (
         dict(latency_ms=30.0, insert_latency_ms=0.0, cancel_latency_ms=0.0),
         dict(latency_ms=0.0, insert_latency_ms=5.0, cancel_latency_ms=0.0),
         dict(latency_ms=0.0, insert_latency_ms=0.0, cancel_latency_ms=5.0),
     ):
-        args = SimpleNamespace(**kwargs)
-        metrics = {}
-        metrics["zero_latency_baseline"] = (
-            args.latency_ms == 0 and args.insert_latency_ms == 0 and args.cancel_latency_ms == 0
-        )
+        metrics = {"total_pnl": 0.0}
+        args = _native_args(**overrides)
+        _augment_native_metrics(metrics, [], args, 1000.0, "nautilus_trade_fill")
         assert metrics["zero_latency_baseline"] is False
 
 

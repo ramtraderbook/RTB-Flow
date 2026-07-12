@@ -143,7 +143,12 @@ def test_linearity_5x_slippage_is_5x_cost() -> None:
     assert stressed["roundtrip_bps"] == 5 * base["roundtrip_bps"]
 
 
-def test_zero_entry_price_row_degrades_to_zero_quantity_no_crash() -> None:
+def test_zero_entry_price_row_degrades_to_zero_cost_and_is_counted_anomalous() -> None:
+    # judgment-day round 1, FIX 5: a pnl-bearing, non-EOD row with
+    # entry_price == 0 previously contributed $0 silently WITHOUT being
+    # counted in anomalous_rows -- under-costing execution risk without
+    # surfacing it. It must now be counted (fail-loud, same discipline as
+    # the pnl-None branch).
     trades = [
         {
             "entry_price": 0.0,
@@ -156,4 +161,22 @@ def test_zero_entry_price_row_degrades_to_zero_quantity_no_crash() -> None:
     result = BacktestMetrics.execution_haircut(trades, slippage_pct=1.0, initial_capital=1000.0)
 
     assert result["cost_usdt"] == 0.0
-    assert result["anomalous_rows"] == 0
+    assert result["anomalous_rows"] == 1
+
+
+def test_missing_position_size_usdt_row_is_counted_anomalous() -> None:
+    # Same class of under-costing: position_size_usdt missing/None on a
+    # pnl-bearing, non-EOD row.
+    trades = [
+        {
+            "entry_price": 100.0,
+            "exit_price": 110.0,
+            "position_size_usdt": None,
+            "pnl_net": 5.0,
+            "status": "CLOSED",
+        }
+    ]
+    result = BacktestMetrics.execution_haircut(trades, slippage_pct=1.0, initial_capital=1000.0)
+
+    assert result["cost_usdt"] == 0.0
+    assert result["anomalous_rows"] == 1

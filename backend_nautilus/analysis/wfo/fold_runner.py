@@ -290,14 +290,41 @@ def run_segment(
     _FLOAT_TOL = 1e-9
     metrics_slippage_pct = m.get("slippage_pct")
     metrics_fees_pct = m.get("fees_pct")
-    if metrics_slippage_pct is None or abs(float(metrics_slippage_pct) - float(slippage_pct)) > _FLOAT_TOL:
+
+    # judgment-day round 1, FIX 7: a malformed artifact value (e.g. a
+    # non-numeric string smuggled into a corrupted/hand-edited metrics.json)
+    # must raise `WfoError` with a clear message, consistent with this file's
+    # fail-CLOSED discipline — not a raw ValueError/TypeError from a bare
+    # float() call that a caller might not expect/catch.
+    def _safe_float_or_raise(value, *, field: str):
+        try:
+            return float(value)
+        except (TypeError, ValueError) as exc:
+            raise WfoError(
+                f"fold {fold_id} {segment_label}: malformed '{field}' in "
+                f"'{output_dir}' metrics.json — expected a number, got {value!r}: {exc}"
+            ) from exc
+
+    if metrics_slippage_pct is None or (
+        abs(
+            _safe_float_or_raise(metrics_slippage_pct, field="slippage_pct")
+            - _safe_float_or_raise(slippage_pct, field="slippage_pct (requested)")
+        )
+        > _FLOAT_TOL
+    ):
         raise WfoError(
             f"fold {fold_id} {segment_label}: stale metrics.json mismatch in '{output_dir}' — "
             f"requested slippage_pct={slippage_pct!r}, but read back "
             f"slippage_pct={metrics_slippage_pct!r} — refusing a possibly-stale fresh "
             "replay read-back (this would silently no-op the slippage stress)"
         )
-    if metrics_fees_pct is None or abs(float(metrics_fees_pct) - float(fees_pct)) > _FLOAT_TOL:
+    if metrics_fees_pct is None or (
+        abs(
+            _safe_float_or_raise(metrics_fees_pct, field="fees_pct")
+            - _safe_float_or_raise(fees_pct, field="fees_pct (requested)")
+        )
+        > _FLOAT_TOL
+    ):
         raise WfoError(
             f"fold {fold_id} {segment_label}: stale metrics.json mismatch in '{output_dir}' — "
             f"requested fees_pct={fees_pct!r}, but read back "
@@ -308,8 +335,8 @@ def run_segment(
         # WU2: total_pnl/total_pnl_pct now carry the HAIRCUT-ADJUSTED (fitness)
         # PnL — this is what makes the slippage_5x stress actually bite for
         # WFO/scenario verdicts. Raw (venue-faithful) values preserved below.
-        total_pnl_pct=float(m.get("total_pnl_pct_haircut", 0.0)),
-        total_pnl=float(_total_pnl_haircut),
+        total_pnl_pct=_safe_float_or_raise(m.get("total_pnl_pct_haircut", 0.0), field="total_pnl_pct_haircut"),
+        total_pnl=_safe_float_or_raise(_total_pnl_haircut, field="total_pnl_haircut"),
         total_trades=int(m.get("total_trades", 0)),
         win_rate=float(m.get("win_rate", 0.0)),
         sharpe_ratio=float(m.get("sharpe_ratio", 0.0)),

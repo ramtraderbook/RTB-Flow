@@ -104,6 +104,12 @@ class LiveFillRecorder(Actor):
     _SUBMIT_MAX = 50_000
     # Max seen-fill dedup entries before oldest half is evicted.
     _DEDUP_MAX = 100_000
+    # Max in-memory buffered rows awaiting flush. On persistent flush
+    # failure (disk full, permissions, etc) in a 24/7 live process, an
+    # unbounded buffer would leak heap forever (this repo has heap-leak
+    # history -- see backend heap leak fix). Drop-oldest with a
+    # rate-limited warning instead of growing unbounded.
+    _BUFFER_MAX = 50_000
 
     def __init__(
         self,
@@ -118,8 +124,10 @@ class LiveFillRecorder(Actor):
         self._buffer_size = buffer_size
         self._periodic_flush_s = periodic_flush_s
 
-        # In-memory row buffer (appended in _on_order_event, drained in flush)
-        self._buffer: list[dict] = []
+        # In-memory row buffer (appended in _on_order_event, drained in
+        # flush). Bounded deque(maxlen=_BUFFER_MAX) -- drop-oldest on
+        # persistent flush failure instead of unbounded heap growth.
+        self._buffer: deque[dict] = deque(maxlen=self._BUFFER_MAX)
         # Shared lock: periodic flush and on_stop flush must never race on
         # the same JSONL file.
         self._flush_lock = threading.Lock()
@@ -139,6 +147,15 @@ class LiveFillRecorder(Actor):
         self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="lfr-flush")
         self._flush_pending = threading.Event()
         self._total_fills: int = 0
+        # Set True in on_stop() -- guards against submitting to a shut-down
+        # executor when a late event arrives after stop (RuntimeError belt;
+        # the outer try/except in _on_order_event is the suspenders).
+        self._stopped: bool = False
+        # Rate-limit the "dropping order event" error log so a storm of
+        # malformed events can't flood the log file.
+        self._last_error_log_wall: float = 0.0
+        # Rate-limit the "buffer at cap, dropping oldest rows" warning.
+        self._last_buffer_drop_warn_wall: float = 0.0
 
         logger.info(
             "LiveFillRecorder session=%s capture_dir=%s",
@@ -180,6 +197,7 @@ class LiveFillRecorder(Actor):
     def on_stop(self) -> None:
         """Final flush of the in-memory buffer. Called by TradingNode on shutdown."""
         self.flush()
+        self._stopped = True
         self._executor.shutdown(wait=True)
         logger.info(
             "LiveFillRecorder stopped -- session=%s total_fills=%d",
@@ -203,14 +221,32 @@ class LiveFillRecorder(Actor):
 
         Called directly as the msgbus handler (NOT via Actor.on_event), so
         this runs regardless of the actor's on_event override state.
+
+        CRITICAL: `MessageBus.publish_c` invokes subscriber handlers with NO
+        try/except of its own -- an uncaught exception here would propagate
+        into the ExecutionEngine's event dispatch loop and can abort delivery
+        to OTHER subscribers of the same topic (including the strategy's own
+        OrderFilled handler). This recorder is a pure observe-only side-car:
+        it must NEVER affect the live order path, so every exception is
+        caught, logged, and swallowed here -- never re-raised.
         """
-        if isinstance(event, OrderSubmitted):
-            self._on_order_submitted(event)
-        elif isinstance(event, OrderFilled):
-            self._on_order_filled(event)
-        # All other order event types (Accepted/Canceled/Rejected/...) are
-        # out of scope for the fill-fidelity comparison and intentionally
-        # ignored -- OBSERVE-ONLY, never re-published or acted upon.
+        try:
+            if isinstance(event, OrderSubmitted):
+                self._on_order_submitted(event)
+            elif isinstance(event, OrderFilled):
+                self._on_order_filled(event)
+            # All other order event types (Accepted/Canceled/Rejected/...) are
+            # out of scope for the fill-fidelity comparison and intentionally
+            # ignored -- OBSERVE-ONLY, never re-published or acted upon.
+        except Exception:
+            # Rate-limit to avoid flooding logs under a sustained error storm.
+            now = time.monotonic()
+            if (now - self._last_error_log_wall) >= 5.0:
+                self._last_error_log_wall = now
+                logger.exception(
+                    "LiveFillRecorder: dropping order event after error "
+                    "(observe-only, never affects the live order path)"
+                )
 
     def _on_order_submitted(self, event: OrderSubmitted) -> None:
         client_order_id = str(event.client_order_id)
@@ -253,12 +289,12 @@ class LiveFillRecorder(Actor):
                     old = self._seen_fills_deque.popleft()
                     self._seen_fills.discard(old)
 
+        # O(1) removal: pop from the dict only. `_submit_order` keeps the
+        # (possibly stale) FIFO insertion order purely for eviction -- the
+        # eviction loop below already tolerates stale entries via
+        # `_submit_ts.pop(old, None)`, so an eager `deque.remove()` here
+        # (O(n) per fill -- a 24/7 live process hot path) is unnecessary.
         ts_submit_ms = self._submit_ts.pop(client_order_id, None)
-        if ts_submit_ms is not None:
-            try:
-                self._submit_order.remove(client_order_id)
-            except ValueError:
-                pass
         latency_ms = (ts_event_ms - ts_submit_ms) if ts_submit_ms is not None else None
 
         commission = getattr(event, "commission", None)
@@ -284,19 +320,35 @@ class LiveFillRecorder(Actor):
             "commission_currency": commission_currency,
             "liquidity_side": getattr(liquidity_side, "name", None),
         }
-        self._buffer.append(row)
+        buffer_was_full = len(self._buffer) >= self._buffer.maxlen
+        self._buffer.append(row)  # deque(maxlen=...) silently drops oldest if full
+        if buffer_was_full:
+            now_wall = time.monotonic()
+            if (now_wall - self._last_buffer_drop_warn_wall) >= 5.0:
+                self._last_buffer_drop_warn_wall = now_wall
+                logger.warning(
+                    "LiveFillRecorder: in-memory buffer at cap (%d rows) -- "
+                    "dropping oldest unflushed fill rows (persistent flush "
+                    "failure?). Fill-fidelity evidence is being lost.",
+                    self._buffer.maxlen,
+                )
         self._total_fills += 1
 
         now = time.monotonic()
+        should_flush = False
         if (now - self._last_flush_wall) >= self._periodic_flush_s:
             self._last_flush_wall = now
-            if not self._flush_pending.is_set():
-                self._flush_pending.set()
-                self._executor.submit(self._flush_locked)
+            should_flush = True
         elif len(self._buffer) >= self._buffer_size:
-            if not self._flush_pending.is_set():
-                self._flush_pending.set()
-                self._executor.submit(self._flush_locked)
+            should_flush = True
+
+        # Guard: after on_stop() has shut the executor down, a late event
+        # must be dropped cleanly (not raise RuntimeError on submit()). The
+        # row is still buffered above and will be written by the final
+        # synchronous flush() in on_stop(), or dropped if it arrives after.
+        if should_flush and not self._stopped and not self._flush_pending.is_set():
+            self._flush_pending.set()
+            self._executor.submit(self._flush_locked)
 
     def _flush_locked(self) -> None:
         """Write-then-clear under flush lock (append-only JSONL write)."""
@@ -304,7 +356,7 @@ class LiveFillRecorder(Actor):
         with self._flush_lock:
             if not self._buffer:
                 return
-            rows = self._buffer.copy()
+            rows = list(self._buffer)
             written = len(rows)
             try:
                 self._write_jsonl(rows)
@@ -315,7 +367,13 @@ class LiveFillRecorder(Actor):
                     exc,
                 )
                 return
-            del self._buffer[:written]
+            # Remove exactly the rows just written from the front. New rows
+            # may have been appended concurrently by _on_order_event (no
+            # lock needed there -- append-only, single flush lock only
+            # serializes flush-vs-flush and flush-vs-on_stop).
+            for _ in range(written):
+                if self._buffer:
+                    self._buffer.popleft()
 
     def _write_jsonl(self, rows: list[dict]) -> None:
         os.makedirs(self._capture_dir, exist_ok=True)

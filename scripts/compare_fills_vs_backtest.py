@@ -14,14 +14,32 @@ closes that gap:
      pattern used by `backend_nautilus/analysis/wfo/fold_runner.py::run_segment`
      (guardrail #1: the execution mode is hard-coded, never parameterizable
      into cache mode).
-  3. Pairs each backtest trade's (entry_price, exit_price) against the
-     corresponding pair of real fills (entry fill, exit fill), IN ORDER, using
-     side + a timestamp tolerance as the matching key.
+  3. Aggregates real fills into per-order executions (grouped by
+     `client_order_id`: summed qty, VWAP price, summed commission), then
+     pairs each backtest trade's (entry_price, exit_price) against the
+     corresponding pair of real ORDER executions (entry order, exit order),
+     IN ORDER, using side + a timestamp tolerance as the matching key.
   4. Emits per-fill diffs (entry/exit price delta in bps, latency-to-fill,
      commission delta) and a SUMMARY.md with aggregate statistics.
 
 FAILS LOUD on any unmatched fill/trade -- unmatched pairs are never silently
 dropped; the script exits non-zero if `unmatched > 0`.
+
+KNOWN LIMITATION -- partial-TP sessions are NOT supported by the pairing
+logic below. RTB strategies commonly use a TP1 partial close, so a single
+live position can yield 1 entry order + 2 exit orders (3 orders total) while
+the backtest reports that position as 2 separate `Trade` rows (one per exit
+leg, both sharing the same conceptual entry). The strict
+"2 real orders <-> 1 backtest trade" pairing assumed here has no reliable way
+to attribute the single shared entry order fill to two different backtest
+trade legs without additional leg-identifying data that `LiveFillRecorder`
+does not record today (no TP-tier / leg marker on the fill row). Rather than
+silently cascade into a wall of confusing `side_mismatch`/`timestamp_tolerance`
+noise, this harness DETECTS the real-order-count vs backtest-trade-count
+asymmetry up front and reports a single explicit
+`partial_tp_session_unsupported` diagnostic (non-zero exit). Leg-aware pairing
+is a follow-up that needs a TP-tier tag threaded through the live order
+lifecycle first.
 
 Determinism: all diff/matching math operates ONLY on timestamps and prices
 already recorded in the captured data / backtest output -- no wall-clock ever
@@ -92,38 +110,114 @@ def load_real_fills(fills_path: str) -> list[dict]:
 # Matching + diff (pure, unit-testable -- no I/O, no wall-clock)
 # ---------------------------------------------------------------------------
 
+def aggregate_fills_by_order(real_fills: list[dict]) -> list[dict]:
+    """Aggregate raw fill rows into one execution per `client_order_id`.
+
+    A single order can receive multiple partial fills (e.g. a large market
+    order sweeping several book levels) -- these must be aggregated into ONE
+    order execution (summed qty, VWAP price, summed commission) BEFORE any
+    entry/exit pairing, otherwise a multi-fill order would be mis-paired as
+    if each partial fill were a separate order.
+
+    Input `real_fills` must already be sorted by ts_event_ms (see
+    `load_real_fills`) -- output preserves first-seen order per
+    `client_order_id`, which is what pairing relies on.
+    """
+    order_index: dict[str, int] = {}
+    orders: list[dict] = []
+    for fill in real_fills:
+        coid = fill.get("client_order_id")
+        qty = float(fill.get("last_qty") or 0.0)
+        px = float(fill.get("last_px") or 0.0)
+        commission = fill.get("commission")
+        if coid not in order_index:
+            order_index[coid] = len(orders)
+            orders.append({
+                "client_order_id": coid,
+                "order_side": fill.get("order_side"),
+                "_qty_sum": qty,
+                "_notional_sum": qty * px,
+                "commission": commission,
+                "ts_event_ms": fill.get("ts_event_ms"),
+                "latency_to_fill_ms": fill.get("latency_to_fill_ms"),
+            })
+        else:
+            order = orders[order_index[coid]]
+            order["_qty_sum"] += qty
+            order["_notional_sum"] += qty * px
+            if commission is not None:
+                order["commission"] = (order["commission"] or 0.0) + commission
+            # Use the LATEST fill's ts_event_ms as the order's execution time
+            # (last partial fill completes the order); latency stays keyed
+            # to the FIRST fill (submit-to-first-fill is the meaningful
+            # latency signal).
+            order["ts_event_ms"] = fill.get("ts_event_ms")
+
+    for order in orders:
+        qty_sum = order.pop("_qty_sum")
+        notional_sum = order.pop("_notional_sum")
+        order["last_qty"] = qty_sum
+        order["last_px"] = (notional_sum / qty_sum) if qty_sum else 0.0
+
+    return orders
+
+
 def pair_and_diff(
     real_fills: list[dict],
     trades: list[Trade],
     tolerance_ms: int = 60_000,
 ) -> tuple[list[dict], list[dict]]:
-    """Pair consecutive real fills (entry, exit) to backtest trades, in order.
+    """Pair real order executions (entry, exit) to backtest trades, in order.
+
+    Real fills are first aggregated per `client_order_id` (see
+    `aggregate_fills_by_order`) into one execution per real order, THEN
+    paired 2-orders-per-1-backtest-trade (entry order, exit order).
 
     Matching key: side consistency with the trade's `direction`
     (LONG -> entry BUY / exit SELL, SHORT -> entry SELL / exit BUY) plus a
-    timestamp tolerance between the real fill time and the backtest trade's
-    recorded entry_time/exit_time.
+    timestamp tolerance between the real order's execution time and the
+    backtest trade's recorded entry_time/exit_time.
+
+    KNOWN LIMITATION (see module docstring): partial-TP positions produce 3+
+    real orders (1 entry + 2+ exits) mapped to 2+ backtest Trade rows -- the
+    strict 2-orders-per-trade assumption below cannot pair those. Rather than
+    silently walking into a wall of `side_mismatch`/`timestamp_tolerance`
+    noise, that asymmetry is DETECTED up front and reported as a single
+    explicit `partial_tp_session_unsupported` diagnostic.
 
     Returns (diffs, unmatched). `unmatched` entries are NEVER silently
-    dropped -- each one documents exactly why a pairing failed (side
-    mismatch, timestamp outside tolerance, odd leftover fill, or count
-    mismatch between real pairs and backtest trades).
+    dropped -- each one documents exactly why a pairing failed.
     """
     diffs: list[dict] = []
     unmatched: list[dict] = []
 
+    real_orders = aggregate_fills_by_order(real_fills)
+    trades_sorted = sorted(trades, key=lambda t: (t.entry_time, t.id))
+
+    expected_order_count = 2 * len(trades_sorted)
+    if real_orders and len(real_orders) != expected_order_count:
+        # Partial-TP (or any other) fill-count/trade-count asymmetry --
+        # explicit diagnostic instead of a confusing pairing cascade.
+        return [], [{
+            "reason": "partial_tp_session_unsupported",
+            "real_order_count": len(real_orders),
+            "backtest_trade_count": len(trades_sorted),
+            "expected_real_order_count": expected_order_count,
+            "detail": (
+                "Real order count does not match 2x backtest trade count -- "
+                "likely a TP1 partial-close session (1 entry + 2 exit orders "
+                "per position) that this harness's strict entry/exit pairing "
+                "cannot attribute without a leg/TP-tier marker on fill rows. "
+                "See module docstring KNOWN LIMITATION."
+            ),
+        }]
+
     pairs: list[tuple[dict, dict]] = []
     i = 0
-    while i + 1 < len(real_fills):
-        pairs.append((real_fills[i], real_fills[i + 1]))
+    while i + 1 < len(real_orders):
+        pairs.append((real_orders[i], real_orders[i + 1]))
         i += 2
-    if len(real_fills) % 2 == 1:
-        unmatched.append({
-            "reason": "odd_real_fill_leftover",
-            "client_order_id": real_fills[-1].get("client_order_id"),
-        })
 
-    trades_sorted = sorted(trades, key=lambda t: (t.entry_time, t.id))
     n = min(len(pairs), len(trades_sorted))
 
     for idx in range(n):
@@ -271,11 +365,14 @@ def build_replay_argv(
         "--output", output_dir,
         "--execution-mode", "nautilus_trade_fill",
     ]
-    if "--use-nautilus-cache" in argv or "nautilus_trade_fill" not in argv:
-        raise FillComparisonError(
-            "build_replay_argv: fidelity guard violated -- cache flag present "
-            "or canonical execution mode missing from argv"
-        )
+    # Fidelity guardrail (same intent as fold_runner._build_replay_argv):
+    # this harness must NEVER compare real fills against a Cribado/compat
+    # run. The guard above is tautological to re-check here (`argv` is built
+    # from these exact literals two lines up, so it can never fire) -- kept
+    # only as a comment/contract, not a runtime check. If this function is
+    # ever refactored to build argv conditionally, RE-ADD a real assertion
+    # here (e.g. `assert "--use-nautilus-cache" not in argv` and
+    # `assert "nautilus_trade_fill" in argv`).
     return argv
 
 

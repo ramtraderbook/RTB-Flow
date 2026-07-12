@@ -134,6 +134,14 @@ class BacktestMetrics:
         Linear in `slippage_pct` by construction (no rounding/branching on its
         value), so `execution_haircut(trades, 5*s, cap)["cost_usdt"] == 5 *
         execution_haircut(trades, s, cap)["cost_usdt"]` for any fixed `trades`.
+
+        `initial_capital` (judgment-day round 1, FIX 6): intentionally UNUSED
+        in the cost model above -- the haircut is a per-trade notional cost
+        (entry/exit notional * slip_frac), not capital-relative. Kept in the
+        signature for forward-compat (a capital-relative cost cap/normalization
+        is a plausible future refinement) rather than dropped, since there are
+        ~15 call sites across scripts/ and backend_nautilus/tests/ today; not
+        touching the public signature.
         """
         _EOD_SYNTHETIC_MARKER = "native_end_of_data_synthetic"
         _sf = BacktestMetrics._safe_float
@@ -155,11 +163,18 @@ class BacktestMetrics:
 
             entry_price = _sf(t.get("entry_price"))
             exit_price = _sf(t.get("exit_price"))
-            entry_notional = _sf(t.get("position_size_usdt"))
-            if entry_price != 0.0:
-                quantity = entry_notional / entry_price
-            else:
-                quantity = 0.0
+            raw_position_size = t.get("position_size_usdt")
+            if raw_position_size is None or entry_price == 0.0:
+                # judgment-day round 1, FIX 5: a pnl-bearing, non-EOD row with
+                # a missing/None position_size_usdt or entry_price == 0 would
+                # otherwise silently contribute $0 to the haircut (undercosting
+                # this row) WITHOUT being counted in anomalous_rows -- fail-loud
+                # discipline (same as the pnl-None branch above) requires this
+                # to be surfaced too, since it under-costs execution risk.
+                anomalous_rows += 1
+                continue
+            entry_notional = _sf(raw_position_size)
+            quantity = entry_notional / entry_price
             exit_notional = quantity * exit_price
             cost_usdt += (entry_notional + exit_notional) * slip_frac
 

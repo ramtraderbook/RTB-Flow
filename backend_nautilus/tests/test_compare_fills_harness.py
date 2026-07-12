@@ -23,6 +23,7 @@ import pytest
 from backend_nautilus.analysis.contracts import Trade
 from scripts.compare_fills_vs_backtest import (
     FillComparisonError,
+    aggregate_fills_by_order,
     load_real_fills,
     pair_and_diff,
     summarize,
@@ -197,24 +198,32 @@ def test_timestamp_outside_tolerance_is_unmatched():
 
 
 # ---------------------------------------------------------------------------
-# T5 -- unmatched: odd leftover real fill, count mismatches
+# T5 -- unmatched: real-order-count vs backtest-trade-count asymmetry is
+# DETECTED UP FRONT as a single explicit diagnostic (never a confusing
+# cascade of side_mismatch/timestamp_tolerance/odd-leftover noise). This
+# covers both a leftover unpaired real order and a real/backtest count
+# mismatch -- same underlying asymmetry class (see FIX 2 / module docstring
+# KNOWN LIMITATION: partial-TP positions are the primary real-world cause).
 # ---------------------------------------------------------------------------
 
-def test_odd_leftover_fill_is_unmatched():
+def test_leftover_real_order_triggers_asymmetry_diagnostic():
     real_fills = [
         _fill("C1e", 1_000_000, "BUY", 50000.0),
         _fill("C1x", 1_060_000, "SELL", 50200.0),
-        _fill("C2e", 2_000_000, "BUY", 51000.0),  # leftover, no exit fill
+        _fill("C2e", 2_000_000, "BUY", 51000.0),  # leftover, no matching exit order
     ]
     trades = [_trade(1, "LONG", 1_000_000, 1_060_000, 50000.0, 50200.0)]
 
     diffs, unmatched = pair_and_diff(real_fills, trades, tolerance_ms=1000)
-    assert len(diffs) == 1
-    reasons = {u["reason"] for u in unmatched}
-    assert "odd_real_fill_leftover" in reasons
+    assert diffs == []
+    assert len(unmatched) == 1
+    assert unmatched[0]["reason"] == "partial_tp_session_unsupported"
+    assert unmatched[0]["real_order_count"] == 3
+    assert unmatched[0]["backtest_trade_count"] == 1
+    assert unmatched[0]["expected_real_order_count"] == 2
 
 
-def test_more_backtest_trades_than_real_pairs_is_unmatched():
+def test_more_backtest_trades_than_real_pairs_triggers_asymmetry_diagnostic():
     real_fills = [
         _fill("C1e", 1_000_000, "BUY", 50000.0),
         _fill("C1x", 1_060_000, "SELL", 50200.0),
@@ -225,8 +234,62 @@ def test_more_backtest_trades_than_real_pairs_is_unmatched():
     ]
 
     diffs, unmatched = pair_and_diff(real_fills, trades, tolerance_ms=1000)
-    assert len(diffs) == 1
-    assert any(u["reason"] == "unmatched_backtest_trade_no_real_pair" for u in unmatched)
+    assert diffs == []
+    assert len(unmatched) == 1
+    assert unmatched[0]["reason"] == "partial_tp_session_unsupported"
+    assert unmatched[0]["real_order_count"] == 2
+    assert unmatched[0]["backtest_trade_count"] == 2
+    assert unmatched[0]["expected_real_order_count"] == 4
+
+
+# ---------------------------------------------------------------------------
+# T7 -- aggregate_fills_by_order: multiple partial fills on the SAME
+# client_order_id collapse into one order execution (summed qty, VWAP
+# price, summed commission) -- this must happen BEFORE entry/exit pairing.
+# ---------------------------------------------------------------------------
+
+def test_aggregate_fills_by_order_vwap_and_sums():
+    real_fills = [
+        _fill("C1e", 1_000_000, "BUY", 50000.0, commission=0.2),
+        _fill("C1e", 1_000_100, "BUY", 50010.0, commission=0.2),  # 2nd partial fill, same order
+    ]
+    orders = aggregate_fills_by_order(real_fills)
+    assert len(orders) == 1
+    order = orders[0]
+    assert order["client_order_id"] == "C1e"
+    assert order["last_qty"] == pytest.approx(0.2)  # 0.1 + 0.1
+    # VWAP: (0.1*50000 + 0.1*50010) / 0.2 = 50005.0
+    assert order["last_px"] == pytest.approx(50005.0)
+    assert order["commission"] == pytest.approx(0.4)
+    # ts_event_ms takes the LATEST fill's timestamp (order completion time).
+    assert order["ts_event_ms"] == 1_000_100
+
+
+# ---------------------------------------------------------------------------
+# T8 -- partial-TP fill-count asymmetry: 3 real orders (1 entry + 2 partial
+# TP exits) vs 2 backtest Trade legs. Explicit diagnostic + non-zero-exit
+# posture (no diffs produced), never a silent/confusing pairing attempt.
+# ---------------------------------------------------------------------------
+
+def test_partial_tp_three_orders_vs_two_backtest_legs_is_unsupported():
+    real_fills = [
+        _fill("C1e", 1_000_000, "BUY", 50000.0),   # shared entry
+        _fill("C1x_tp1", 1_030_000, "SELL", 50100.0),  # TP1 partial exit
+        _fill("C1x_final", 1_060_000, "SELL", 50200.0),  # final exit
+    ]
+    trades = [
+        _trade(1, "LONG", 1_000_000, 1_030_000, 50000.0, 50100.0),  # leg 1 (TP1)
+        _trade(2, "LONG", 1_000_000, 1_060_000, 50000.0, 50200.0),  # leg 2 (final)
+    ]
+
+    diffs, unmatched = pair_and_diff(real_fills, trades, tolerance_ms=1000)
+    assert diffs == []
+    assert len(unmatched) == 1
+    diag = unmatched[0]
+    assert diag["reason"] == "partial_tp_session_unsupported"
+    assert diag["real_order_count"] == 3
+    assert diag["backtest_trade_count"] == 2
+    assert diag["expected_real_order_count"] == 4
 
 
 # ---------------------------------------------------------------------------

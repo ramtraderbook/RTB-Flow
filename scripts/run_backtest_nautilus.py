@@ -1155,6 +1155,77 @@ def _annotate_native_execution_metrics(
     metrics.setdefault("parity_warnings", [])
 
 
+def _augment_native_metrics(
+    metrics: dict,
+    trades: list[dict],
+    args,
+    capital: float,
+    execution_mode: str,
+) -> None:
+    """PURE helper (judgment-day round 1, FIX 4) -- the exact WU3/WU4/WU1
+    native-metrics wiring, factored out of `main()` so it is mutation-proof:
+    `test_run_backtest_nautilus_native_metrics.py` calls THIS function
+    directly rather than re-implementing its math in the test body, so
+    deleting/breaking this wiring in `main()` trips the test.
+
+    Sets (mutates `metrics` in place):
+      zero_latency_baseline  -- always (any execution_mode)
+      fill_model              -- only for nautilus_trade_fill (FIX 8: recording
+                                  the FillModel knob on a compat run is a
+                                  zero-effect anti-pattern -- TradeSimulator
+                                  ignores it)
+      execution_haircut / total_pnl_haircut / total_pnl_pct_haircut
+                               -- only for nautilus_trade_fill (native mode
+                                  ignores --slippage-pct on fills entirely, so
+                                  this metrics-layer haircut is what makes the
+                                  slippage_5x stress actually move fitness PnL)
+
+    `capital` is passed explicitly (rather than reading `args.capital`) so
+    tests can exercise it independently of a full argparse Namespace.
+    """
+    # WU3 (H2): machine-readable flag for the zero-latency fidelity baseline. This
+    # does NOT demote result_class (the WFO/scenario pipeline runs at latency 0 by
+    # design and fold_runner.py hard-requires validation_status=="VALIDATED") — it
+    # only annotates the run so the mandatory Step 2b latency-sweep promotion gate
+    # (docs/STRATEGY_PROMOTION_WORKFLOW.md) can be enforced/read downstream.
+    metrics["zero_latency_baseline"] = (
+        args.latency_ms == 0 and args.insert_latency_ms == 0 and args.cancel_latency_ms == 0
+    )
+    # WU4 (H1): record the opt-in FillModel decision for auditability. Default
+    # (both knobs unset) -> the literal "default_certain_fill" -- honest label for
+    # the current default (no queue-position model, 100% fill on touch).
+    #
+    # judgment-day round 1, FIX 8: only record for nautilus_trade_fill --
+    # `compat_fixed_slippage` runs via TradeSimulator, which ignores the venue
+    # FillModel entirely, so recording it there is a knob with zero effect.
+    if execution_mode == "nautilus_trade_fill":
+        from backend_nautilus.backtest.fill_model import fill_model_metrics
+
+        metrics["fill_model"] = fill_model_metrics(
+            args.prob_fill_on_limit, args.prob_slippage, args.fill_model_seed
+        )
+    else:
+        metrics["fill_model"] = "n/a_compat_mode"
+    # WU1 (C1/H4/H5/M1/M5): native (nautilus_trade_fill) mode ignores
+    # --slippage-pct entirely (fills come from the SimulatedExchange, not a fixed
+    # slippage model) — that made the slippage_5x robustness stress a NO-OP for
+    # native runs. Apply a metrics-layer post-hoc execution haircut so the fitness
+    # PnL used for ranking/WFO/scenarios actually moves with slippage_pct. The raw
+    # total_pnl/total_pnl_pct stay UNTOUCHED (venue-faithful, 3-way reconciliation
+    # unaffected) — only the new *_haircut keys carry the adjusted figures.
+    if execution_mode == "nautilus_trade_fill":
+        from backend_nautilus.backtest.metrics import BacktestMetrics
+
+        _hc = BacktestMetrics.execution_haircut(trades, args.slippage_pct, capital)
+        metrics["execution_haircut"] = _hc
+        metrics["total_pnl_haircut"] = metrics["total_pnl"] - _hc["cost_usdt"]
+        # Same percentage basis as total_pnl_pct (calculate()'s A8 guard: 0.0 on a
+        # non-positive capital base instead of dividing by zero).
+        metrics["total_pnl_pct_haircut"] = (
+            (metrics["total_pnl_haircut"] / capital * 100) if capital > 0 else 0.0
+        )
+
+
 def _annotate_parity_report(metrics: dict, execution_mode: str, requested: bool) -> None:
     """Record explicit parity-report status without silently claiming approval."""
     if not requested:
@@ -2038,10 +2109,20 @@ def main() -> None:
     # no fill_model kwarg is added at all -> bit-identical to today's behavior
     # (goldens/determinism untouched). This is a stress-only diagnostic, never a
     # promotion credential -- see docs/NAUTILUS_BACKTESTER_USAGE.md.
+    #
+    # judgment-day round 1, FIX 8: only attach on nautilus_trade_fill runs.
+    # `compat_fixed_slippage` fills via `TradeSimulator`, which IGNORES the
+    # venue's FillModel entirely -- attaching it there is a recorded knob with
+    # zero effect (the exact anti-pattern WU4 exists to prevent on the exit
+    # leg). See the matching metrics["fill_model"] gate below.
     from backend_nautilus.backtest.fill_model import fill_model_kwargs_from_probs
 
-    _fill_model_kwargs = fill_model_kwargs_from_probs(
-        args.prob_fill_on_limit, args.prob_slippage, args.fill_model_seed
+    _fill_model_kwargs = (
+        fill_model_kwargs_from_probs(
+            args.prob_fill_on_limit, args.prob_slippage, args.fill_model_seed
+        )
+        if config.execution_mode == "nautilus_trade_fill"
+        else None
     )
     if _fill_model_kwargs is not None:
         from nautilus_trader.backtest.models import FillModel
@@ -2326,42 +2407,17 @@ def main() -> None:
         "insert": args.insert_latency_ms,
         "cancel": args.cancel_latency_ms,
     }
-    # WU3 (H2): machine-readable flag for the zero-latency fidelity baseline. This
-    # does NOT demote result_class (the WFO/scenario pipeline runs at latency 0 by
-    # design and fold_runner.py hard-requires validation_status=="VALIDATED") — it
-    # only annotates the run so the mandatory Step 2b latency-sweep promotion gate
-    # (docs/STRATEGY_PROMOTION_WORKFLOW.md) can be enforced/read downstream.
-    metrics["zero_latency_baseline"] = (
-        args.latency_ms == 0 and args.insert_latency_ms == 0 and args.cancel_latency_ms == 0
+    # WU3/WU4/WU1 native-metrics augmentation (execution_haircut,
+    # total_pnl_haircut, total_pnl_pct_haircut, zero_latency_baseline,
+    # fill_model) — factored into a PURE helper (judgment-day round 1, FIX 4)
+    # so the wiring is mutation-proof: `test_run_backtest_nautilus_native_metrics.py`
+    # calls THIS SAME function rather than re-implementing its math, so deleting
+    # the wiring here trips the test instead of silently losing the haircut on
+    # a plain CLI run (WFO/scenario paths are separately runtime-guarded, but a
+    # bare CLI run was not).
+    _augment_native_metrics(
+        metrics, metrics_input_trades, args, args.capital, config.execution_mode
     )
-    # WU4 (H1): record the opt-in FillModel decision for auditability. Default
-    # (both knobs unset) -> the literal "default_certain_fill" -- honest label for
-    # the current default (no queue-position model, 100% fill on touch).
-    from backend_nautilus.backtest.fill_model import fill_model_metrics
-
-    metrics["fill_model"] = fill_model_metrics(
-        args.prob_fill_on_limit, args.prob_slippage, args.fill_model_seed
-    )
-    # WU1 (C1/H4/H5/M1/M5): native (nautilus_trade_fill) mode ignores
-    # --slippage-pct entirely (fills come from the SimulatedExchange, not a fixed
-    # slippage model) — that made the slippage_5x robustness stress a NO-OP for
-    # native runs. Apply a metrics-layer post-hoc execution haircut so the fitness
-    # PnL used for ranking/WFO/scenarios actually moves with slippage_pct. The raw
-    # total_pnl/total_pnl_pct stay UNTOUCHED (venue-faithful, 3-way reconciliation
-    # unaffected) — only the new *_haircut keys carry the adjusted figures.
-    if config.execution_mode == "nautilus_trade_fill":
-        _hc = BacktestMetrics.execution_haircut(
-            metrics_input_trades, args.slippage_pct, args.capital
-        )
-        metrics["execution_haircut"] = _hc
-        metrics["total_pnl_haircut"] = metrics["total_pnl"] - _hc["cost_usdt"]
-        # Same percentage basis as total_pnl_pct (calculate()'s A8 guard: 0.0 on a
-        # non-positive capital base instead of dividing by zero).
-        metrics["total_pnl_pct_haircut"] = (
-            (metrics["total_pnl_haircut"] / args.capital * 100)
-            if args.capital > 0
-            else 0.0
-        )
     # Auditable: which exit-decision model produced these fills. "native_bracket"
     # only when bracket exits are on AND native fills are used; otherwise the
     # current 5m bar-close low->high->close heuristic.

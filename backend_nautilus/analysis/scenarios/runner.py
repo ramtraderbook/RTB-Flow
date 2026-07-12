@@ -160,6 +160,23 @@ def run_scenario(
     """
     fees_pct = identity.baseline_fees_pct * spec.fees_multiplier
     slippage_pct = identity.baseline_slippage_pct * spec.slippage_multiplier
+
+    # Guard (judgment-day round 1, FIX 3): a slippage-multiplied stress is a
+    # bit-exact no-op when `baseline_slippage_pct == 0` -- the haircut model
+    # is linear in slippage_pct, so `0 * multiplier == 0` regardless of the
+    # multiplier requested. This is the EXACT class of bug fixed for C1
+    # (silent no-op stress reporting a false "robust" verdict) re-opened via
+    # a different entry point. Fail loud instead of silently producing a
+    # scenario report that never actually stressed anything.
+    if spec.slippage_multiplier != 1.0 and identity.baseline_slippage_pct == 0:
+        raise ScenarioError(
+            f"scenario '{spec.name}': slippage stress requested "
+            f"(slippage_multiplier={spec.slippage_multiplier!r}) but baseline "
+            "slippage is 0 -- the stress would be a bit-exact no-op "
+            "(haircut is linear in slippage_pct). Pass a non-zero "
+            "--slippage-pct to the baseline run."
+        )
+
     try:
         return run_segment(
             seg_from=identity.date_from,

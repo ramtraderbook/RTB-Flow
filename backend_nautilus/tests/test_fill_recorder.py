@@ -248,3 +248,96 @@ def test_two_flushes_append(tmp_path):
     rows = _load_jsonl(tmp_path)
     assert len(rows) == 2
     assert {r["client_order_id"] for r in rows} == {"C7a", "C7b"}
+
+
+# ---------------------------------------------------------------------------
+# T8 -- a malformed event (attribute access raises) must NEVER propagate.
+# `MessageBus.publish_c` has no try/except of its own -- an uncaught
+# exception here would abort delivery to OTHER subscribers of the same
+# topic (e.g. the strategy's own OrderFilled handler). Observe-only means
+# the recorder must fail silently-to-the-trading-path: log + drop the row.
+# ---------------------------------------------------------------------------
+
+def test_malformed_event_does_not_propagate(tmp_path, monkeypatch):
+    recorder = _make_recorder(tmp_path)
+    event = _make_filled("C8", "V8", "T8", _BASE_TS_NS)
+
+    # Force an exception deep inside the fill-buffering path, simulating a
+    # malformed/unexpected event shape (e.g. an attribute access raising)
+    # without needing to fight cython attribute descriptors on the real
+    # OrderFilled object. This exercises the SAME outer guard
+    # (`_on_order_event`'s try/except) regardless of where in the call
+    # chain the exception originates.
+    original_buffer_fill = recorder._buffer_fill
+
+    def _boom(_event):
+        raise AttributeError("simulated malformed event: attribute access failed")
+
+    monkeypatch.setattr(recorder, "_buffer_fill", _boom)
+
+    # Must not raise -- the exception is caught, logged, and dropped.
+    recorder._on_order_event(event)
+
+    # Buffer stays consistent: nothing was appended for the failed event.
+    assert len(recorder._buffer) == 0
+    assert recorder._total_fills == 0
+
+    # Restore the real method -- recorder remains usable afterwards for a
+    # well-formed event (proves the failure was isolated, not corrupting).
+    monkeypatch.setattr(recorder, "_buffer_fill", original_buffer_fill)
+    good_event = _make_filled("C8b", "V8b", "T8b", _BASE_TS_NS + 1_000_000_000)
+    recorder._on_order_event(good_event)
+    recorder.flush()
+    rows = _load_jsonl(tmp_path)
+    assert len(rows) == 1
+    assert rows[0]["client_order_id"] == "C8b"
+
+
+# ---------------------------------------------------------------------------
+# T9 -- an event delivered after on_stop() is dropped without raising
+# (executor is shut down; guarded by the `_stopped` flag before submit()).
+# ---------------------------------------------------------------------------
+
+def test_event_after_stop_is_dropped_without_raising(tmp_path):
+    recorder = _make_recorder(tmp_path)
+    # Simulate the on_stop() lifecycle without registering the actor on a
+    # live msgbus/trader (not needed for this unit test): final flush, mark
+    # stopped, shut the executor down -- same sequence on_stop() performs.
+    recorder.flush()
+    recorder._stopped = True
+    recorder._executor.shutdown(wait=True)
+    assert recorder._stopped is True
+
+    # A late fill arrives after shutdown -- must not raise RuntimeError from
+    # submitting to a shut-down ThreadPoolExecutor.
+    late_event = _make_filled("C9", "V9", "T9", _BASE_TS_NS)
+    recorder._on_order_event(late_event)
+
+    # The row is still buffered (appended before the flush-scheduling guard)
+    # but no background flush was scheduled -- calling flush() explicitly
+    # drains it, proving no crash occurred anywhere in the path.
+    recorder.flush()
+    rows = _load_jsonl(tmp_path)
+    assert len(rows) == 1
+    assert rows[0]["client_order_id"] == "C9"
+
+
+# ---------------------------------------------------------------------------
+# T10 -- in-memory buffer is bounded (drop-oldest), never grows unbounded on
+# persistent flush failure (24/7 live process heap-leak concern).
+# ---------------------------------------------------------------------------
+
+def test_buffer_is_bounded_drop_oldest(tmp_path):
+    recorder = _make_recorder(tmp_path)
+    recorder._BUFFER_MAX = 3  # instance-level shadow of the class constant
+    recorder._buffer = recorder._buffer.__class__(maxlen=3)
+
+    for i in range(5):
+        recorder._on_order_event(
+            _make_filled(f"CB{i}", f"VB{i}", f"TB{i}", _BASE_TS_NS + i * 1_000_000_000)
+        )
+
+    # Only the last 3 (maxlen) survive -- oldest 2 were dropped.
+    assert len(recorder._buffer) == 3
+    surviving_ids = {row["client_order_id"] for row in recorder._buffer}
+    assert surviving_ids == {"CB2", "CB3", "CB4"}
