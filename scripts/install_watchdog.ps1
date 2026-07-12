@@ -14,13 +14,17 @@
     pasada de decisión, sin proceso residente.
 
     Triggers registrados:
-      1. AtStartup, con 1 minuto de retraso (deja que el resto del boot de
-         Windows se asiente antes de competir por CPU/disco).
+      1. AtLogon del usuario que instala, con 1 minuto de retraso (deja que el
+         resto del arranque de la sesión se asiente antes de competir por
+         CPU/disco). A2-007: NO es un BootTrigger — con LogonType=
+         InteractiveToken un trigger de boot no puede lanzar (no hay sesión
+         interactiva en el boot todavía) y quedaba muerto/erroneando; el logon
+         del operador ES el momento más temprano en que este task puede correr.
       2. Evento del Event Log System, source "Microsoft-Windows-Kernel-Power",
          IDs 107 (resume de sleep clásico) Y 507 (resume de Modern
          Standby/Connected Standby) — con ~30s de retraso.
       3. Repetición cada 3 minutos, indefinidamente (respaldo — cubre el caso
-         de que ni el evento ni el AtStartup dispararan, p.ej. un crash sin
+         de que ni el evento ni el AtLogon dispararan, p.ej. un crash sin
          suspensión de por medio).
 
     Los triggers de evento no se pueden expresar con New-ScheduledTaskTrigger
@@ -147,10 +151,11 @@ $TaskXml = @"
     <Description>Relanza el supervisor de RTB-Flow tras una suspension/caida del host (fix H1). Watchdog stateless: una sola pasada de decision por invocacion.</Description>
   </RegistrationInfo>
   <Triggers>
-    <BootTrigger>
+    <LogonTrigger>
       <Enabled>true</Enabled>
       <Delay>PT1M</Delay>
-    </BootTrigger>
+      <UserId>$TaskUserXml</UserId>
+    </LogonTrigger>
     <EventTrigger>
       <Enabled>true</Enabled>
       <Delay>PT30S</Delay>
@@ -209,7 +214,7 @@ Write-Host "Scheduled Task '$TaskName' instalado." -ForegroundColor Green
 Write-Host "  Python:    $Python" -ForegroundColor Gray
 Write-Host "  Script:    $WatchdogScript" -ForegroundColor Gray
 Write-Host "  Cuenta:    $TaskUser (InteractiveToken — solo corre con sesión iniciada)" -ForegroundColor Gray
-Write-Host "  Triggers:  AtStartup (+1min) | Kernel-Power 107/507 resume (+30s) | cada 3min" -ForegroundColor Gray
+Write-Host "  Triggers:  AtLogon de $TaskUser (+1min) | Kernel-Power 107/507 resume (+30s) | cada 3min" -ForegroundColor Gray
 Write-Host ""
 Write-Host "Probá una pasada en seco antes de confiar en la instalación:" -ForegroundColor Cyan
 Write-Host "  python scripts\supervisor_watchdog.py --dry-run" -ForegroundColor Cyan
