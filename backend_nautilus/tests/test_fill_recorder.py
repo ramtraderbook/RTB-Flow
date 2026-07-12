@@ -8,6 +8,9 @@ Tests:
   5. test_dedup_by_composite_key      -- (client_order_id, venue_order_id, ts_event) dedup
   6. test_non_order_event_ignored     -- non-OrderSubmitted/OrderFilled events are dropped silently
   7. test_two_flushes_append          -- JSONL is append-only across flushes
+  10. test_buffer_is_bounded_drop_oldest        -- buffer drop-oldest at cap
+  11. test_flush_append_race_preserves_newest_rows -- flush-vs-append race
+      at buffer cap never loses newest rows
 
 Run (must use .venv-nautilus):
     C:/Users/ramir/Desktop/RTB-Flow-v1.0/.venv-nautilus/Scripts/python.exe \\
@@ -341,3 +344,64 @@ def test_buffer_is_bounded_drop_oldest(tmp_path):
     assert len(recorder._buffer) == 3
     surviving_ids = {row["client_order_id"] for row in recorder._buffer}
     assert surviving_ids == {"CB2", "CB3", "CB4"}
+
+
+# ---------------------------------------------------------------------------
+# T11 -- flush-vs-append race at buffer cap never drops rows that were never
+# written. `_flush_locked`'s snapshot+drain and `_buffer_fill`'s append both
+# hold `_flush_lock`, so a concurrent append can never interleave with a
+# flush in progress -- it either lands entirely before the snapshot (and
+# gets written) or entirely after the drain (and survives in the buffer).
+# Regression guard for: at-cap buffer + concurrent append during a slow
+# flush used to have `_flush_locked` blind-`popleft(written)` remove NEWEST
+# rows appended mid-flush instead of the intended oldest ones.
+# ---------------------------------------------------------------------------
+
+def test_flush_append_race_preserves_newest_rows(tmp_path, monkeypatch):
+    import threading
+    import time as _time
+
+    recorder = _make_recorder(tmp_path)
+    recorder._BUFFER_MAX = 3
+    recorder._buffer = recorder._buffer.__class__(maxlen=3)
+
+    # Fill the buffer to exactly maxlen (the at-cap precondition for the race).
+    for i in range(3):
+        recorder._on_order_event(
+            _make_filled(f"CR{i}", f"VR{i}", f"TR{i}", _BASE_TS_NS + i * 1_000_000_000)
+        )
+    assert len(recorder._buffer) == 3
+
+    # Make the write slow enough that a concurrent append is attempted while
+    # the flush thread is inside `with self._flush_lock:` doing the write.
+    real_write = recorder._write_jsonl
+    write_started = threading.Event()
+
+    def _slow_write(rows):
+        write_started.set()
+        _time.sleep(0.15)
+        real_write(rows)
+
+    monkeypatch.setattr(recorder, "_write_jsonl", _slow_write)
+
+    flush_thread = threading.Thread(target=recorder.flush)
+    flush_thread.start()
+    assert write_started.wait(timeout=2.0)
+
+    # This append happens WHILE the flush thread is mid-write, still holding
+    # the lock (write started ~0s ago, sleeps 0.15s). It must block on
+    # _flush_lock until the flush's snapshot+drain finishes, then land
+    # cleanly on the now-drained buffer -- never causing the drain to
+    # mistake it for one of the 3 already-written rows.
+    recorder._on_order_event(
+        _make_filled("CR_NEW", "VR_NEW", "TR_NEW", _BASE_TS_NS + 3 * 1_000_000_000)
+    )
+    flush_thread.join(timeout=2.0)
+    assert not flush_thread.is_alive()
+
+    # All 3 original rows were written (none lost), and the newest append
+    # survived in the buffer (not silently dropped by the drain).
+    written_rows = _load_jsonl(tmp_path)
+    assert {r["client_order_id"] for r in written_rows} == {"CR0", "CR1", "CR2"}
+    assert len(recorder._buffer) == 1
+    assert recorder._buffer[0]["client_order_id"] == "CR_NEW"

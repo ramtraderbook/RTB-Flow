@@ -164,13 +164,17 @@ class BacktestMetrics:
             entry_price = _sf(t.get("entry_price"))
             exit_price = _sf(t.get("exit_price"))
             raw_position_size = t.get("position_size_usdt")
-            if raw_position_size is None or entry_price == 0.0:
-                # judgment-day round 1, FIX 5: a pnl-bearing, non-EOD row with
-                # a missing/None position_size_usdt or entry_price == 0 would
-                # otherwise silently contribute $0 to the haircut (undercosting
-                # this row) WITHOUT being counted in anomalous_rows -- fail-loud
-                # discipline (same as the pnl-None branch above) requires this
-                # to be surfaced too, since it under-costs execution risk.
+            if raw_position_size is None or raw_position_size == 0.0 or entry_price == 0.0:
+                # judgment-day round 1, FIX 5 (+ round 2 polish): a
+                # pnl-bearing, non-EOD row with a missing/None
+                # position_size_usdt, an EXPLICIT 0.0 position_size_usdt, or
+                # entry_price == 0 would otherwise silently contribute $0 to
+                # the haircut (undercosting this row) WITHOUT being counted
+                # in anomalous_rows -- fail-loud discipline (same as the
+                # pnl-None branch above) requires this to be surfaced too,
+                # since it under-costs execution risk. `== 0.0` only matches
+                # exactly zero, never a legitimately tiny-but-nonzero
+                # position (e.g. 0.01 USDT notional still costs a haircut).
                 anomalous_rows += 1
                 continue
             entry_notional = _sf(raw_position_size)

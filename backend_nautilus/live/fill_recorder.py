@@ -320,8 +320,19 @@ class LiveFillRecorder(Actor):
             "commission_currency": commission_currency,
             "liquidity_side": getattr(liquidity_side, "name", None),
         }
-        buffer_was_full = len(self._buffer) >= self._buffer.maxlen
-        self._buffer.append(row)  # deque(maxlen=...) silently drops oldest if full
+        # Hold the same lock used by _flush_locked's snapshot+drain so an
+        # append can never interleave with a flush in progress. Without
+        # this, a flush that snapshots the buffer while it is AT maxlen can
+        # have concurrent appends evict FRONT rows already in the snapshot
+        # (harmless -- they get written anyway), but the flush's blind
+        # `popleft(written)` drain afterwards then removes that many
+        # NEWEST rows that were never written, silently losing the newest
+        # fills instead of the intended oldest ones. The critical section
+        # is a single deque append (O(1), uncontended in the common case)
+        # -- negligible latency added to the observe-only order-event path.
+        with self._flush_lock:
+            buffer_was_full = len(self._buffer) >= self._buffer.maxlen
+            self._buffer.append(row)  # deque(maxlen=...) silently drops oldest if full
         if buffer_was_full:
             now_wall = time.monotonic()
             if (now_wall - self._last_buffer_drop_warn_wall) >= 5.0:
@@ -367,10 +378,11 @@ class LiveFillRecorder(Actor):
                     exc,
                 )
                 return
-            # Remove exactly the rows just written from the front. New rows
-            # may have been appended concurrently by _on_order_event (no
-            # lock needed there -- append-only, single flush lock only
-            # serializes flush-vs-flush and flush-vs-on_stop).
+            # Remove exactly the rows just written from the front. Appends
+            # in _buffer_fill also hold _flush_lock (see there), so no
+            # append can interleave with this snapshot+drain -- popleft(N)
+            # always removes exactly the N rows that were just written,
+            # never a newer row appended mid-flush.
             for _ in range(written):
                 if self._buffer:
                     self._buffer.popleft()

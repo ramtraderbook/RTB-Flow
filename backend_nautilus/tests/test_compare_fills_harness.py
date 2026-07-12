@@ -265,6 +265,29 @@ def test_aggregate_fills_by_order_vwap_and_sums():
     assert order["ts_event_ms"] == 1_000_100
 
 
+def test_aggregate_fills_by_order_none_commission_leg_is_unknown():
+    """A multi-fill order with a None commission on ANY leg must aggregate to
+    an unknown (None) commission, never an understated partial sum --
+    regardless of whether the None leg is the first or a later fill."""
+    # None on the FIRST fill, real commission on the second.
+    real_fills_first_none = [
+        _fill("C2e", 1_000_000, "BUY", 50000.0, commission=None),
+        _fill("C2e", 1_000_100, "BUY", 50010.0, commission=0.2),
+    ]
+    order = aggregate_fills_by_order(real_fills_first_none)[0]
+    assert order["commission"] is None
+    assert order["last_qty"] == pytest.approx(0.2)
+
+    # None on a LATER fill, real commission on the first.
+    real_fills_later_none = [
+        _fill("C3e", 1_000_000, "BUY", 50000.0, commission=0.2),
+        _fill("C3e", 1_000_100, "BUY", 50010.0, commission=None),
+    ]
+    order = aggregate_fills_by_order(real_fills_later_none)[0]
+    assert order["commission"] is None
+    assert order["last_qty"] == pytest.approx(0.2)
+
+
 # ---------------------------------------------------------------------------
 # T8 -- partial-TP fill-count asymmetry: 3 real orders (1 entry + 2 partial
 # TP exits) vs 2 backtest Trade legs. Explicit diagnostic + non-zero-exit

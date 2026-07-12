@@ -164,6 +164,46 @@ def test_zero_entry_price_row_degrades_to_zero_cost_and_is_counted_anomalous() -
     assert result["anomalous_rows"] == 1
 
 
+def test_explicit_zero_position_size_with_nonzero_entry_price_is_counted_anomalous() -> None:
+    # judgment-day round 2 polish: an EXPLICIT position_size_usdt == 0.0 (NOT
+    # None) on a pnl-bearing, non-EOD row with a nonzero entry_price used to
+    # silently contribute $0 to the haircut WITHOUT being counted in
+    # anomalous_rows -- the round-1 fix only caught None and entry_price==0,
+    # not this residual explicit-0.0-with-real-entry-price case. Must now be
+    # fail-loud, same discipline as the other anomaly branches.
+    trades = [
+        {
+            "entry_price": 100.0,
+            "exit_price": 110.0,
+            "position_size_usdt": 0.0,
+            "pnl_net": 5.0,
+            "status": "CLOSED",
+        }
+    ]
+    result = BacktestMetrics.execution_haircut(trades, slippage_pct=1.0, initial_capital=1000.0)
+
+    assert result["cost_usdt"] == 0.0
+    assert result["anomalous_rows"] == 1
+
+
+def test_tiny_nonzero_position_size_is_not_falsely_counted_anomalous() -> None:
+    # Confirm the explicit-0.0 check can't false-count a legitimately
+    # tiny-but-nonzero position -- only exactly 0.0 (or None) is anomalous.
+    trades = [
+        {
+            "entry_price": 100.0,
+            "exit_price": 110.0,
+            "position_size_usdt": 0.01,
+            "pnl_net": 0.001,
+            "status": "CLOSED",
+        }
+    ]
+    result = BacktestMetrics.execution_haircut(trades, slippage_pct=1.0, initial_capital=1000.0)
+
+    assert result["anomalous_rows"] == 0
+    assert result["cost_usdt"] > 0.0
+
+
 def test_missing_position_size_usdt_row_is_counted_anomalous() -> None:
     # Same class of under-costing: position_size_usdt missing/None on a
     # pnl-bearing, non-EOD row.

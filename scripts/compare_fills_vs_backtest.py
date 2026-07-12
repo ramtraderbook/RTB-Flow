@@ -125,6 +125,11 @@ def aggregate_fills_by_order(real_fills: list[dict]) -> list[dict]:
     """
     order_index: dict[str, int] = {}
     orders: list[dict] = []
+    # commission is None whenever ANY fill in the aggregated order is
+    # missing a commission -- a partially-commission-less multi-fill order
+    # must report "unknown" (None), never an understated partial sum, so
+    # downstream commission-delta reporting doesn't silently mislead.
+    commission_unknown: dict[str, bool] = {}
     for fill in real_fills:
         coid = fill.get("client_order_id")
         qty = float(fill.get("last_qty") or 0.0)
@@ -132,6 +137,7 @@ def aggregate_fills_by_order(real_fills: list[dict]) -> list[dict]:
         commission = fill.get("commission")
         if coid not in order_index:
             order_index[coid] = len(orders)
+            commission_unknown[coid] = commission is None
             orders.append({
                 "client_order_id": coid,
                 "order_side": fill.get("order_side"),
@@ -145,7 +151,9 @@ def aggregate_fills_by_order(real_fills: list[dict]) -> list[dict]:
             order = orders[order_index[coid]]
             order["_qty_sum"] += qty
             order["_notional_sum"] += qty * px
-            if commission is not None:
+            if commission is None:
+                commission_unknown[coid] = True
+            elif not commission_unknown[coid]:
                 order["commission"] = (order["commission"] or 0.0) + commission
             # Use the LATEST fill's ts_event_ms as the order's execution time
             # (last partial fill completes the order); latency stays keyed
@@ -154,6 +162,8 @@ def aggregate_fills_by_order(real_fills: list[dict]) -> list[dict]:
             order["ts_event_ms"] = fill.get("ts_event_ms")
 
     for order in orders:
+        if commission_unknown.get(order["client_order_id"]):
+            order["commission"] = None
         qty_sum = order.pop("_qty_sum")
         notional_sum = order.pop("_notional_sum")
         order["last_qty"] = qty_sum
