@@ -2684,6 +2684,10 @@ def main() -> None:
         # LiveTradeRecorder: side-car actor that captures live TradeTicks to parquet
         # for post-session replay-parity verification (SDD-3 PR2).
         from backend_nautilus.live.live_recorder import LiveTradeRecorder
+        # LiveFillRecorder: side-car actor that captures the strategy's own
+        # OrderFilled events to JSONL, for backtest-vs-real fill fidelity
+        # verification (WU5, finding H3). OBSERVE-ONLY -- see module docstring.
+        from backend_nautilus.live.fill_recorder import LiveFillRecorder
     except ImportError as exc:
         print(f"Error: cannot import Nautilus dependencies: {exc}")
         print(
@@ -3237,6 +3241,16 @@ def main() -> None:
     node.trader.add_actor(recorder)
     log.info("LiveTradeRecorder registered — session=%s", recorder.session_id)
 
+    # ── LiveFillRecorder: side-car actor (WU5, H3) ─────────────────────────────
+    # Captures the strategy's own OrderFilled events to JSONL under the SAME
+    # session id as LiveTradeRecorder, so a single session dir carries both
+    # the tick data and the real fills needed by
+    # scripts/compare_fills_vs_backtest.py. OBSERVE-ONLY: never affects order
+    # routing or fills.
+    fill_recorder = LiveFillRecorder(capture_root=_capture_root, session_id=recorder.session_id)
+    node.trader.add_actor(fill_recorder)
+    log.info("LiveFillRecorder registered — session=%s", fill_recorder.session_id)
+
     # ── Heartbeat ──────────────────────────────────────────────────────────────
     heartbeat: Optional[_HeartbeatThread] = None
     if args.heartbeat > 0:
@@ -3452,6 +3466,13 @@ def main() -> None:
             recorder.flush()
         except Exception as _rec_exc:
             log.warning("LiveTradeRecorder flush error on shutdown: %s", _rec_exc)
+
+        # Flush LiveFillRecorder before dispose — same rationale as above;
+        # on_stop() also flushes, so double-flush is safe (idempotent).
+        try:
+            fill_recorder.flush()
+        except Exception as _fill_rec_exc:
+            log.warning("LiveFillRecorder flush error on shutdown: %s", _fill_rec_exc)
 
         # Dispose AFTER save — on Windows node.dispose() can hang (asyncio event-loop
         # bug, commit d6c4056).  State is already persisted above; a hang here cannot
