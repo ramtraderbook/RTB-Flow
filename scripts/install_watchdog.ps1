@@ -27,6 +27,13 @@
     (no soporta EventTrigger con subscription XML) — por eso el task se
     registra desde un bloque XML completo vía -Xml.
 
+    Cuenta (C3): el task corre como el USUARIO que instala (InteractiveToken),
+    NO como SYSTEM — así el supervisor spawneado usa el python, el entorno y
+    la propiedad de procesos del operador (idéntico a un `supervisor.py start`
+    manual). Consecuencia: solo corre mientras ese usuario tiene sesión
+    iniciada. Ver docs/DEPTH_AND_SUPERVISOR.md para la alternativa S4U
+    ("run whether logged on or not") y sus caveats.
+
 .PARAMETER Python
     Ruta al python.exe a usar para correr el watchdog. Por defecto, el que
     resuelva `Get-Command python` al momento de instalar (se BAKEA en el XML
@@ -78,6 +85,9 @@ if ($Uninstall) {
     }
     Write-Host "NOTA: esto NO detiene el supervisor si sigue corriendo — es un proceso" -ForegroundColor Yellow
     Write-Host "independiente. Usá 'python scripts/supervisor.py stop' para eso." -ForegroundColor Yellow
+    Write-Host "NOTA 2: para mantener el stack ABAJO no hace falta desinstalar el task:" -ForegroundColor Yellow
+    Write-Host "un 'supervisor.py stop' deja un marker de stop intencional que el" -ForegroundColor Yellow
+    Write-Host "watchdog respeta (no relanza) hasta el próximo 'start'." -ForegroundColor Yellow
     exit 0
 }
 
@@ -87,10 +97,45 @@ if (-not $Python -or -not (Test-Path $Python)) {
     exit 1
 }
 
+# ── C3: validar que el python bakeado REALMENTE corre ──
+# `Get-Command python` en una consola admin suele resolver el alias de
+# WindowsApps, que puede ser un stub roto o inaccesible para el contexto del
+# task. Un intérprete roto se caza ACÁ en la instalación, no en silencio a
+# las 3 AM cuando el guardián nunca guarda.
+try {
+    $pyVersion = & $Python --version 2>&1
+    if ($LASTEXITCODE -ne 0) { throw "exit code $LASTEXITCODE" }
+} catch {
+    Write-Host "ERROR: el python bakeado no ejecuta ($Python): $_" -ForegroundColor Red
+    Write-Host "Probablemente es el alias de WindowsApps u otro stub roto." -ForegroundColor Red
+    Write-Host "Pasá un intérprete real: .\scripts\install_watchdog.ps1 -Python 'C:\ruta\python.exe'" -ForegroundColor Red
+    exit 1
+}
+Write-Host "Python validado: $pyVersion ($Python)" -ForegroundColor Gray
+
 if (-not (Test-Path $WatchdogScript)) {
     Write-Host "ERROR: no se encontró $WatchdogScript" -ForegroundColor Red
     exit 1
 }
+
+# ── C3: el task corre como el USUARIO interactivo, NO como SYSTEM ──
+# Bajo SYSTEM (S-1-5-18): (a) el python per-user de WindowsApps es inaccesible
+# → el guardián muere antes de loguear; (b) el supervisor spawneado pierde
+# los overrides env-de-proceso del operador (DEPTH_L2_RAW_*, BACKEND_*_WAIT_S);
+# (c) un `stop` sin elevar no puede matar un supervisor propiedad de SYSTEM.
+# Con InteractiveToken el stack corre exactamente como un `supervisor.py start`
+# manual del operador. Trade-off documentado: el task solo corre mientras ese
+# usuario tiene sesión iniciada (ver docs/DEPTH_AND_SUPERVISOR.md — alternativa
+# S4U/"run whether logged on or not" y sus caveats).
+$TaskUser = "$env:USERDOMAIN\$env:USERNAME"
+
+# ── W6: escapar TODO lo interpolado en el XML ──
+# Un path con & < > " ' rompería Register-ScheduledTask -Xml DESPUÉS de haber
+# desregistrado el task viejo → máquina sin watchdog. Escapar siempre.
+$PythonXml = [System.Security.SecurityElement]::Escape($Python)
+$WatchdogScriptXml = [System.Security.SecurityElement]::Escape($WatchdogScript)
+$RootDirXml = [System.Security.SecurityElement]::Escape($RootDir)
+$TaskUserXml = [System.Security.SecurityElement]::Escape($TaskUser)
 
 # ── XML del task (los triggers de evento no se pueden armar con New-ScheduledTaskTrigger) ──
 # EventTrigger sobre el canal System, filtrado por Provider Kernel-Power e
@@ -122,8 +167,9 @@ $TaskXml = @"
     </TimeTrigger>
   </Triggers>
   <Principal id="Author">
-    <UserId>S-1-5-18</UserId>
-    <RunLevel>HighestAvailable</RunLevel>
+    <UserId>$TaskUserXml</UserId>
+    <LogonType>InteractiveToken</LogonType>
+    <RunLevel>LeastPrivilege</RunLevel>
   </Principal>
   <Settings>
     <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
@@ -142,9 +188,9 @@ $TaskXml = @"
   </Settings>
   <Actions Context="Author">
     <Exec>
-      <Command>$Python</Command>
-      <Arguments>"$WatchdogScript"</Arguments>
-      <WorkingDirectory>$RootDir</WorkingDirectory>
+      <Command>$PythonXml</Command>
+      <Arguments>&quot;$WatchdogScriptXml&quot;</Arguments>
+      <WorkingDirectory>$RootDirXml</WorkingDirectory>
     </Exec>
   </Actions>
 </Task>
@@ -162,6 +208,7 @@ Register-ScheduledTask -TaskName $TaskName -Xml $TaskXml | Out-Null
 Write-Host "Scheduled Task '$TaskName' instalado." -ForegroundColor Green
 Write-Host "  Python:    $Python" -ForegroundColor Gray
 Write-Host "  Script:    $WatchdogScript" -ForegroundColor Gray
+Write-Host "  Cuenta:    $TaskUser (InteractiveToken — solo corre con sesión iniciada)" -ForegroundColor Gray
 Write-Host "  Triggers:  AtStartup (+1min) | Kernel-Power 107/507 resume (+30s) | cada 3min" -ForegroundColor Gray
 Write-Host ""
 Write-Host "Probá una pasada en seco antes de confiar en la instalación:" -ForegroundColor Cyan
