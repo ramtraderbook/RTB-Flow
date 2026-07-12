@@ -112,7 +112,7 @@ class BacktestMetrics:
             # total_fees>0. WR/ratios stay 0 (there is no completed trade).
             return BacktestMetrics._empty_metrics(initial_capital, equity_curve)
 
-        # F-8 (RONDA 5): None-safe access — a malformed curve point with an explicit
+        # R5-8: None-safe access — a malformed curve point with an explicit
         # "equity": None (external/replayed data) must fall back to initial_capital,
         # not KeyError or become a bogus 0.0. The internal producer always writes
         # floats, so this is defensive-only and byte-identical on real curves.
@@ -147,7 +147,7 @@ class BacktestMetrics:
         # last bit → the branch is skipped → byte-identical (determinism preserved).
         realized_final = initial_capital + total_realized_pnl
         # `liquidated` means the account was DEPLETED: realized equity at or below
-        # zero. F-7 (RONDA 5): use `<= eps` (not the old strict `< -eps`) so a run
+        # zero. R5-7: use `<= eps` (not the old strict `< -eps`) so a run
         # that lands EXACTLY at 0 equity (e.g. capital 1000, realized PnL exactly
         # -1000) is correctly flagged as wiped instead of slipping through the
         # strict inequality. A normal run lands at realized_final ≈ capital (far
@@ -198,7 +198,7 @@ class BacktestMetrics:
 
         avg_win = gross_profit / win_count if win_count > 0 else 0
         avg_loss = -gross_loss / loss_count if loss_count > 0 else 0
-        # F-5 (RONDA 5): mean over the SAME scored rows the count uses, not the
+        # R5-5: mean over the SAME scored rows the count uses, not the
         # equity-derived total_pnl. In an EOD-open run total_pnl carries the open
         # position's entry fee that total_trades does NOT count, so total_pnl/n mixed
         # bases (headline ≠ mean of the rows). Use the scored realized sum → the two
@@ -222,7 +222,7 @@ class BacktestMetrics:
         # point). Both are reported; neither replaces the other.
         max_drawdown_abs_peak = 0.0
         if equity_curve:
-            # F-8 (RONDA 5): None-safe access throughout — a malformed curve point
+            # R5-8: None-safe access throughout — a malformed curve point
             # (external/replayed data with a None field) must not KeyError/TypeError.
             # _safe_float(None) -> 0.0, so a None drawdown_pct is treated as "no
             # drawdown" rather than crashing the `< 0` comparison. Internal producer
@@ -266,7 +266,7 @@ class BacktestMetrics:
         # Ratios
         # A8: guard initial_capital <= 0 — a per-trade return over a non-positive base
         # is undefined; degrade to 0.0 returns instead of dividing by zero.
-        # F-13 (RONDA 5) CONVENTION (intentional, not a bug): each trade's return is
+        # R5-13 CONVENTION (intentional, not a bug): each trade's return is
         # normalized by the FIXED initial_capital, not the rolling equity at that
         # trade's entry. This keeps Sharpe/Sortino comparable across strategies and
         # runs (a single stable base). Under compounding sizing the true per-trade
@@ -325,7 +325,7 @@ class BacktestMetrics:
         n = min(total_trades, 100)
         sqn = (avg_return / std_return) * math.sqrt(n) if std_return > 0 and n > 0 else 0
 
-        # Calmar. F-9 (RONDA 5): a profitable run with ZERO drawdown has an
+        # Calmar. R5-9: a profitable run with ZERO drawdown has an
         # (infinitely) good risk-adjusted return — report inf, matching the
         # profit_factor/sortino inf convention (Python json.load + the WFO
         # degenerate-fitness guard handle it). 0 stays 0 for a non-profitable
@@ -370,7 +370,7 @@ class BacktestMetrics:
                 if duration_days > max_stagnation_days:
                     max_stagnation_days = duration_days
             else:
-                # F-10 (RONDA 5): a sparse curve can jump from an underwater point
+                # R5-10: a sparse curve can jump from an underwater point
                 # straight to the recovery point (new high). Count the FULL time
                 # underwater — up to and INCLUDING this recovery point — before
                 # resetting, otherwise the tail (last DD → recovery) is dropped and
@@ -542,7 +542,7 @@ class BacktestMetrics:
             if not is_eod_open:
                 # A CLOSED, non-EOD row with no PnL — data anomaly, flag it loud.
                 anomalous_rows += 1
-            # F-1 (RONDA 5): subtract this row's fees ONLY when the EOD close booked
+            # R5-1: subtract this row's fees ONLY when the EOD close booked
             # them SEPARATELY into equity (never-partial case → -entry_fee snapshot).
             # In the partial-then-EOD case NT already netted the FULL entry fee into
             # the scored TP1 leg's pnl_net and the booking was SKIPPED, so the fee is

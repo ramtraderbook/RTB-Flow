@@ -481,6 +481,34 @@ def test_f2_mtm_drawdown_short_direction_and_flat_noop():
     assert strat._native_max_mtm_drawdown_abs == before
 
 
+def test_f2_mtm_unknown_direction_is_skipped_not_assumed_long():
+    """RONDA 2 R4-001: a missing/unrecognized entry_side must NOT default to LONG
+    (which would fabricate a directionally-wrong MTM figure) — it skips."""
+    strat = _build_strategy()
+    strat._native_current_equity = 1000.0
+    strat._native_mtm_peak_equity = 1000.0
+    strat._native_max_mtm_drawdown_abs = 0.0
+    strat._native_max_mtm_drawdown_pct = 0.0
+    strat._native_open_trade = {
+        "entry_price": 100.0, "entry_quantity": 1.0, "entry_side": "???",
+    }
+    strat._update_mtm_drawdown(bar_low=50.0, bar_high=150.0)
+    # Unknown side → no sample taken (would have been a huge fake DD if assumed LONG).
+    assert strat._native_max_mtm_drawdown_abs == 0.0
+
+
+def test_r5_11_sum_native_values_salvages_money_string_operand():
+    """RONDA 2 R3-003: _sum_native_values must salvage a Money-string operand
+    (parse via _native_float) instead of dropping the accumulated left value."""
+    from backend_nautilus.signals.yaml_signal_strategy import YAMLSignalStrategy
+    # left is a plain float already accumulated, right is a Money string.
+    out = YAMLSignalStrategy._sum_native_values(0.90479532, "0.16517688 USDT")
+    assert abs(out - (0.90479532 + 0.16517688)) < 1e-9
+    # None passthrough unchanged.
+    assert YAMLSignalStrategy._sum_native_values(None, 1.5) == 1.5
+    assert YAMLSignalStrategy._sum_native_values(2.5, None) == 2.5
+
+
 def test_f11_by_convergence_score_surfaces_cs_zero():
     """CS 0 (previously hidden by range(1,6)) now appears — a data-anomaly tell."""
     initial = 1000.0

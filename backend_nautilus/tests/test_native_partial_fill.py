@@ -189,7 +189,7 @@ def test_position_changed_partial_close_creates_closed_trade_and_preserves_remai
     assert partial_trade["is_partial"] is True
     assert partial_trade["exit_reason"] == "take_profit_1"
     assert partial_trade["entry_quantity"] == 0.10
-    # F-4 (RONDA 5): the FIRST-closed leg carries the FULL entry fee (0.04), matching
+    # R5-4: the FIRST-closed leg carries the FULL entry fee (0.04), matching
     # NT realizing the entire entry commission at the first close, so pnl_gross
     # reconstructs per leg. Money (realized_pnl/equity) is unchanged; only the
     # per-leg entry_fee attribution moved (Σ across legs still 0.04).
