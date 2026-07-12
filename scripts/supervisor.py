@@ -453,16 +453,30 @@ def _beat(state: dict | None = None) -> None:
     When ``state`` is provided it is mutated + saved in place. When it is None
     (call sites where the loop's state dict is not in scope, e.g. deep inside
     ``_wait_for_backend``), it does its OWN _load_state()/_save_state() round-trip
-    and touches ONLY the two heartbeat keys, so it can never clobber other fields.
+    and touches ONLY the heartbeat keys (plus ``last_detected_gap`` when a gap is
+    detected), so it can never clobber other fields.
     Must NEVER raise: a heartbeat refresh failure must not break the restart it is
-    protecting (logged at debug)."""
+    protecting (logged at debug).
+
+    A2-003: ANTES de pisar el latido previo, compara ``now`` contra ese fósil
+    (``_detect_heartbeat_gap``, umbral churn-safe de ~190s — la cadencia normal
+    de ~30s jamás dispara). Sin esto, una suspensión del host mientras el loop
+    estaba BLOQUEADO dentro de ``_wait_for_backend``/``_restart_backend`` se
+    tragaba en silencio: el ``_beat`` post-resume re-sellaba sin mirar, y para
+    la siguiente iteración del loop-top el fósil ya no existía. El re-sello
+    inmediato mantiene la idempotencia (el mismo congelamiento no se reporta
+    dos veces, ni choca con el boot-check ni con el loop-top — cada uno ve un
+    latido fresco tras el sello del anterior)."""
     try:
-        now = _now_iso()
+        now_dt = datetime.now(timezone.utc)
         pid = os.getpid()
         target = state if state is not None else _load_state()
+        gap_info = _detect_heartbeat_gap(target, now_dt)
         target["supervisor_heartbeat_pid"] = pid
-        target["supervisor_heartbeat_at"] = now
+        target["supervisor_heartbeat_at"] = _now_iso()
         _save_state(target)
+        if gap_info:
+            _report_detected_gap(target, gap_info)
     except Exception as exc:  # noqa: BLE001 — a heartbeat refresh must never break the loop
         logger.debug("_beat: no se pudo refrescar el heartbeat: %s", exc)
 

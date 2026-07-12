@@ -214,6 +214,86 @@ class TestRunningLoopGapDetection:
         assert age is not None and age < 5
 
 
+class TestBeatLevelGapDetection:
+    """A2-003 — la suspensión puede pegar mientras el loop está BLOQUEADO dentro
+    de `_wait_for_backend`/`_restart_backend` (que llaman `_beat()` durante sus
+    esperas). El `_beat()` post-resume re-sellaba sin detectar, y para cuando el
+    loop volvía al top el fósil ya no existía → suspensión tragada en silencio.
+    Ahora CUALQUIER `_beat()` compara contra el latido previo antes de pisarlo."""
+
+    def test_beat_with_20min_old_fossil_fires_gap_once(self, monkeypatch, tmp_path, caplog):
+        import logging
+
+        monkeypatch.setattr(sup, "STATE_PATH", tmp_path / "state.json")
+        now = datetime.now(timezone.utc)
+        state = sup._load_state()
+        state["supervisor_heartbeat_pid"] = os.getpid()
+        state["supervisor_heartbeat_at"] = _iso(now - timedelta(minutes=20))
+
+        with caplog.at_level(logging.WARNING, logger="rtb-supervisor"):
+            sup._beat(state)
+
+        assert any("POSIBLE SUSPENSIÓN" in r.message for r in caplog.records)
+        assert state["last_detected_gap"] is not None
+        assert abs(state["last_detected_gap"]["gap_s"] - 1200) < 5
+        # El beat quedó re-sellado → el MISMO congelamiento no dispara dos veces.
+        caplog.clear()
+        with caplog.at_level(logging.WARNING, logger="rtb-supervisor"):
+            sup._beat(state)
+        assert not any("POSIBLE SUSPENSIÓN" in r.message for r in caplog.records)
+
+    def test_beat_with_normal_30s_cadence_does_not_fire(self, monkeypatch, tmp_path, caplog):
+        import logging
+
+        monkeypatch.setattr(sup, "STATE_PATH", tmp_path / "state.json")
+        now = datetime.now(timezone.utc)
+        state = sup._load_state()
+        state["supervisor_heartbeat_pid"] = os.getpid()
+        state["supervisor_heartbeat_at"] = _iso(now - timedelta(seconds=30))
+
+        with caplog.at_level(logging.WARNING, logger="rtb-supervisor"):
+            sup._beat(state)
+
+        assert not any("POSIBLE SUSPENSIÓN" in r.message for r in caplog.records)
+        assert state.get("last_detected_gap") is None
+        # El beat igual se refresca (contrato original de _beat intacto).
+        age = sup._supervisor_heartbeat_age_s(state, os.getpid())
+        assert age is not None and age < 5
+
+    def test_beat_with_state_none_detects_from_disk(self, monkeypatch, tmp_path, caplog):
+        # El call site profundo de _wait_for_backend llama _beat() SIN state:
+        # la detección también debe correr en el round-trip de disco.
+        import logging
+
+        p = tmp_path / "state.json"
+        monkeypatch.setattr(sup, "STATE_PATH", p)
+        old_beat = datetime.now(timezone.utc) - timedelta(minutes=20)
+        p.write_text(
+            json.dumps({
+                "supervisor_heartbeat_pid": os.getpid(),
+                "supervisor_heartbeat_at": _iso(old_beat),
+            }),
+            encoding="utf-8",
+        )
+
+        with caplog.at_level(logging.WARNING, logger="rtb-supervisor"):
+            sup._beat(None)
+
+        assert any("POSIBLE SUSPENSIÓN" in r.message for r in caplog.records)
+        saved = json.loads(p.read_text(encoding="utf-8"))
+        assert saved["last_detected_gap"] is not None
+        assert saved["supervisor_heartbeat_at"] != _iso(old_beat)
+
+    def test_beat_never_raises_even_if_detection_breaks(self, monkeypatch, tmp_path):
+        # Contrato original: _beat jamás rompe el restart que protege.
+        monkeypatch.setattr(sup, "STATE_PATH", tmp_path / "state.json")
+        monkeypatch.setattr(
+            sup, "_detect_heartbeat_gap",
+            lambda *a, **k: (_ for _ in ()).throw(RuntimeError("boom")),
+        )
+        sup._beat({})  # no debe lanzar
+
+
 class TestIntentionalStopMarker:
     """C1 — marker de clean-shutdown: un `stop` deliberado del operador queda
     persistido para que el watchdog NO resucite el stack a los 3 minutos."""
