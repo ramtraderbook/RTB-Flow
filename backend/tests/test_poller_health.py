@@ -220,6 +220,17 @@ def test_health_pollers_endpoint_aggregates_all_three(monkeypatch) -> None:
         routes.set_app_state(None)
 
     pollers = payload["pollers"]
-    assert pollers["open_interest"]["last_success_ts"] is not None
+    # C3: la key es `oi_tracker_general` (el OITracker del GeneralModule, el
+    # instrumentado) — NO `open_interest`, que es el nombre de la fuente de
+    # freshness alimentada por OTRO tracker (el legacy `state.oi_tracker`,
+    # sin PollerHealth). Con la key vieja, si el legacy moría mientras el
+    # del GeneralModule seguía polleando, freshness `open_interest` quedaba
+    # stale pero el panel mostraba verde — engañoso en el escenario exacto
+    # que este feature diagnostica.
+    assert "open_interest" not in pollers, (
+        "la key `open_interest` sugiere el poller que alimenta esa fuente de "
+        "freshness — pero acá se mide el OITracker del GeneralModule"
+    )
+    assert pollers["oi_tracker_general"]["last_success_ts"] is not None
     assert pollers["top_traders"]["consecutive_failures"] == 1
     assert pollers["ob_depth"]["last_success_ts"] is not None

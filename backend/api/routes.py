@@ -233,7 +233,11 @@ async def get_hot_path_health() -> dict:
 async def get_poller_health() -> dict:
     """H9.2: salud por-poller REST (OI, top-traders, OB depth) — antes solo
     era inferible de la edad de freshness. Snapshot liviano, no cambia
-    cadencia ni lógica de ninguno de los pollers."""
+    cadencia ni lógica de ninguno de los pollers.
+
+    OJO (C3): `oi_tracker_general` mide el OITracker del GeneralModule; la
+    fuente de freshness `open_interest` la alimenta el tracker legacy
+    (`state.oi_tracker`), que NO está instrumentado acá."""
     if not _app_state:
         raise HTTPException(status_code=503, detail="App no inicializada")
 
@@ -242,7 +246,13 @@ async def get_poller_health() -> dict:
     general_module = getattr(_app_state, "general_module", None)
     oi_tracker = getattr(general_module, "oi", None) if general_module else None
     if oi_tracker and hasattr(oi_tracker, "health"):
-        pollers["open_interest"] = oi_tracker.health.snapshot()
+        # C3: la key refleja QUÉ poller se mide — el OITracker del
+        # GeneralModule (PollerHealth "oi_tracker_general"). NO llamarla
+        # `open_interest`: esa fuente de freshness la alimenta OTRO tracker
+        # (el legacy `state.oi_tracker`, `backend/engine/open_interest.py`,
+        # sin PollerHealth) — con la key vieja, si el legacy moría este panel
+        # mostraba verde mientras freshness `open_interest` iba a stale.
+        pollers["oi_tracker_general"] = oi_tracker.health.snapshot()
 
     net_tracker = getattr(general_module, "net_positions", None) if general_module else None
     if net_tracker and hasattr(net_tracker, "health"):
