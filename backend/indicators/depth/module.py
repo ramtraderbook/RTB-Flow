@@ -507,15 +507,17 @@ class DepthModule(BaseIndicatorModule):
         while True:
             await asyncio.sleep(30)
             if self.rest_client:
-                try:
-                    await self.ob_depth.update_rest_depth(self.rest_client)
-                except Exception:
-                    pass
-                else:
+                # H9.2: `update_rest_depth` ahora retorna True solo si el
+                # refresh REST realmente actualizó el deep book (su health
+                # queda registrada en `self.ob_depth.health`) — antes el
+                # `except Exception: pass` interno nunca dejaba escapar la
+                # excepción, así que un `try/except` acá SIEMPRE caía en su
+                # rama de éxito y tocaba freshness aunque el REST fallara.
+                refreshed = await self.ob_depth.update_rest_depth(self.rest_client)
+                if refreshed and self._signal_engine is not None:
                     # Freshness: sin este touch, condiciones `ob_depth_*` quedan
                     # stale permanentes y fallan silenciosamente en estrategias.
-                    if self._signal_engine is not None:
-                        self._signal_engine.touch_source("ob_depth", time.time() * 1000)
+                    self._signal_engine.touch_source("ob_depth", time.time() * 1000)
 
     def get_all_values(self) -> dict:
         """Retorna todos los indicadores del módulo."""

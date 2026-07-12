@@ -153,6 +153,11 @@ async def get_hot_path_health() -> dict:
             "reconnect_delay_s": stats.get("reconnect_delay_s"),
             "queue_maxsize": stats.get("queue_maxsize"),
             "totals": stats.get("totals"),
+            # H9.1: antes solo se podía derivar contando líneas de log.
+            "disconnect_count": stats.get("disconnect_count"),
+            "reconnect_count": stats.get("reconnect_count"),
+            "last_disconnect_ts": stats.get("last_disconnect_ts"),
+            "last_reconnect_ts": stats.get("last_reconnect_ts"),
         }
 
     issues: list[str] = []
@@ -211,6 +216,34 @@ async def get_hot_path_health() -> dict:
         "websocket": websocket_stats,
         "issues": issues,
     }
+
+
+@router.get("/health/pollers")
+async def get_poller_health() -> dict:
+    """H9.2: salud por-poller REST (OI, top-traders, OB depth) — antes solo
+    era inferible de la edad de freshness. Snapshot liviano, no cambia
+    cadencia ni lógica de ninguno de los pollers."""
+    if not _app_state:
+        raise HTTPException(status_code=503, detail="App no inicializada")
+
+    pollers: dict[str, Any] = {}
+
+    general_module = getattr(_app_state, "general_module", None)
+    oi_tracker = getattr(general_module, "oi", None) if general_module else None
+    if oi_tracker and hasattr(oi_tracker, "health"):
+        pollers["open_interest"] = oi_tracker.health.snapshot()
+
+    net_tracker = getattr(general_module, "net_positions", None) if general_module else None
+    if net_tracker and hasattr(net_tracker, "health"):
+        pollers["top_traders"] = net_tracker.health.snapshot()
+
+    depth_module = getattr(_app_state, "depth_module", None)
+    ob_depth_calc = getattr(depth_module, "ob_depth", None) if depth_module else None
+    ob_depth_health = getattr(ob_depth_calc, "health", None) if ob_depth_calc else None
+    if ob_depth_health:
+        pollers["ob_depth"] = ob_depth_health.snapshot()
+
+    return {"pollers": pollers}
 
 
 @router.get("/scheduler/stats")

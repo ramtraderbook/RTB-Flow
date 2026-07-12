@@ -194,6 +194,45 @@ class TestFreshnessTracker:
         assert "depth" in critical
         assert "aggTrade" not in critical
 
+    def test_force_order_generous_threshold_and_not_critical(self):
+        """H9.3: forceOrder (liquidaciones) era el único stream crítico sin
+        tracking de freshness. Debe existir con umbral generoso (esporádico
+        por naturaleza) y NUNCA marcarse crítico — su ausencia prolongada es
+        normal, no una falla del pipeline."""
+        tracker = FreshnessTracker()
+
+        # Nunca tocado → stale, pero NO crítico (no debe forzar has_critical_stale).
+        tracker.touch("aggTrade", _NOW_MS)
+        tracker.touch("depth", _NOW_MS)
+        has_problem, critical = tracker.has_critical_stale(_NOW_MS)
+        assert has_problem is False
+        assert "forceOrder" not in critical
+        assert "forceOrder" in tracker.get_stale_sources(_NOW_MS)
+
+        # Tocado hace 30min → sigue fresh (umbral generoso, no como aggTrade).
+        tracker.touch("forceOrder", _NOW_MS - 30 * 60 * 1000)
+        assert tracker.is_fresh("forceOrder", _NOW_MS) is True
+
+        # Tocado hace 2h → ahora sí stale, pero sigue sin ser crítico.
+        tracker.touch("forceOrder", _NOW_MS - 2 * 3600 * 1000)
+        assert tracker.is_fresh("forceOrder", _NOW_MS) is False
+        has_problem, critical = tracker.has_critical_stale(_NOW_MS)
+        assert has_problem is False
+        assert "forceOrder" not in critical
+
+    def test_force_order_appears_in_health_report_after_touch(self):
+        """forceOrder debe aparecer en el reporte de salud como cualquier
+        otro source, una vez tocado."""
+        tracker = FreshnessTracker()
+        tracker.touch("forceOrder", _NOW_MS - 5_000)
+
+        report = tracker.get_health_report(_NOW_MS)
+
+        assert "forceOrder" in report
+        entry = report["forceOrder"]
+        assert entry["is_fresh"] is True
+        assert entry["is_critical"] is False
+
     def test_no_critical_stale_when_only_oi_stale(self):
         """depth y aggTrade frescos, OI stale → has_critical_stale = (False, [])."""
         tracker = FreshnessTracker()

@@ -146,6 +146,64 @@ def test_manager_accepts_split_futures_urls() -> None:
     assert manager._urls == urls
 
 
+def test_get_stats_tracks_reconnect_and_disconnect_counts(monkeypatch) -> None:
+    """H9.1: antes solo `reconnect_delay_s`/`connected` estaban expuestos —
+    no había forma de saber CUÁNTAS veces se reconectó/desconectó sin contar
+    líneas de log. `get_stats()` debe surfacear ambos contadores + timestamps."""
+
+    async def run() -> None:
+        manager = BinanceWSManager("wss://example.test/stream", queue_maxsize=8)
+        manager._running = True
+        manager._ensure_workers()
+
+        # Primera conexión exitosa: reconnect_count pasa de 0 a 1.
+        monkeypatch.setattr(
+            ws_manager_module.websockets,
+            "connect",
+            lambda *args, **kwargs: _FakeConnect(_FakeWS([])),
+        )
+        await manager._connect_and_listen()
+
+        stats = manager.get_stats()
+        assert stats["reconnect_count"] == 1
+        assert stats["disconnect_count"] == 0
+        assert stats["last_reconnect_ts"] is not None
+        assert stats["last_disconnect_ts"] is None
+
+        # Simular una desconexión limpia + reconexión vía _run_loop: el
+        # primer ciclo cierra el socket (StopAsyncIteration → "cerrado
+        # limpiamente"), el segundo se cancela antes de reconectar.
+        connect_calls = {"n": 0}
+
+        def fake_connect(*args: Any, **kwargs: Any) -> _FakeConnect:
+            connect_calls["n"] += 1
+            return _FakeConnect(_FakeWS([]))
+
+        monkeypatch.setattr(ws_manager_module, "WS_RECONNECT_DELAY", 0.01)
+        monkeypatch.setattr(ws_manager_module.websockets, "connect", fake_connect)
+        manager._reconnect_delay = 0.01
+
+        loop_task = asyncio.create_task(manager._run_loop())
+        deadline = asyncio.get_event_loop().time() + 1.0
+        while connect_calls["n"] < 2 and asyncio.get_event_loop().time() < deadline:
+            await asyncio.sleep(0.01)
+
+        manager._running = False
+        loop_task.cancel()
+        try:
+            await loop_task
+        except asyncio.CancelledError:
+            pass
+        await manager._stop_workers()
+
+        stats = manager.get_stats()
+        assert stats["disconnect_count"] >= 1, "cada ciclo del loop cerrado limpiamente debe contar"
+        assert stats["reconnect_count"] >= 2, "cada reconexión exitosa debe contar"
+        assert stats["last_disconnect_ts"] is not None
+
+    asyncio.run(run())
+
+
 async def _wait_for_count(items: list[Any], expected: int) -> None:
     while len(items) < expected:
         await asyncio.sleep(0.01)

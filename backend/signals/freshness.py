@@ -22,6 +22,7 @@ _SOURCE_IMPACT: Dict[str, str] = {
     "open_interest": "Indicadores de OI desactualizados",
     "top_traders":   "Net positions desactualizadas",
     "ob_depth":      "OB Depth desactualizado",
+    "forceOrder":    "Sin liquidaciones recientes (stream forceOrder sin vigilancia previa)",
     "bar_close_5m":  "Indicadores de cierre 5m desactualizados",
     "bar_close_15m": "Indicadores de cierre 15m desactualizados",
     "bar_close_1h":  "Indicadores de cierre 1h desactualizados",
@@ -46,6 +47,16 @@ class FreshnessConfig:
         "open_interest": 180.0,  # poll cada 60s; stale si >180s (3 fallos consecutivos)
         "top_traders":   900.0,  # poll cada 5min; stale si >15min
         "ob_depth":       90.0,  # poll cada 30s; stale si >90s
+
+        # ── forceOrder (liquidaciones, WebSocket pero esporádico) ──────────
+        # H9.3: antes de esto, forceOrder era el único stream crítico sin
+        # tracking de freshness — se recibe por WS (baja latencia) pero las
+        # liquidaciones forzadas son esporádicas por naturaleza (pueden pasar
+        # horas sin una en baja volatilidad), así que un umbral corto tipo
+        # aggTrade generaría falsos "stale" constantes. 1h es generoso a
+        # propósito y NO se marca crítico (ver `critical_sources` abajo):
+        # su ausencia prolongada es normal, no una falla del pipeline.
+        "forceOrder":  3600.0,
 
         # ── Indicadores de cierre de vela ──────────────────────────────────
         "bar_close_5m":   330.0,    # 5min + 30s gracia

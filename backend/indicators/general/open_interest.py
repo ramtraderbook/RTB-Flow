@@ -7,6 +7,7 @@ from collections import deque
 from typing import TYPE_CHECKING, Any
 
 from backend.utils.logger import get_logger
+from backend.utils.poller_health import PollerHealth
 
 if TYPE_CHECKING:
     from backend.binance.rest_client import BinanceRESTClient
@@ -64,6 +65,9 @@ class OITracker:
         # Precio actual para diverge
         self._current_price: float = 0.0
         self._price_history_short: deque[dict] = deque(maxlen=SHORT_HISTORY_SIZE)
+        # H9.2: salud del poller (last_success/last_error/consecutive_failures) —
+        # no cambia cadencia ni lógica, solo observa cada intento.
+        self.health = PollerHealth("oi_tracker_general")
 
     def set_update_callback(self, callback: Any) -> None:
         self._on_update = callback
@@ -436,6 +440,9 @@ class OITracker:
                     await self._on_update(indicators)
             except Exception as exc:
                 logger.warning("OITracker poll error: %s", exc)
+                self.health.record_error(exc)
+            else:
+                self.health.record_success()
             await asyncio.sleep(OI_POLL_INTERVAL_S)
 
     def start_polling(self) -> asyncio.Task:

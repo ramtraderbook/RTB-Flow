@@ -142,6 +142,10 @@ class AppState:
 
         # Módulo 3.0 — indicadores generales
         self.indicator_registry: IndicatorRegistry | None = None
+        # H9.2: referencias para exponer poller health (GET /health/pollers)
+        # — no participan del pipeline, solo lectura de sus atributos `.health`.
+        self.general_module: Any | None = None
+        self.depth_module: Any | None = None
 
         # DepthRecorder 30s/SQLite (monitoreo live + AI Analysis)
         self.depth_recorder: DepthRecorder | None = None
@@ -722,6 +726,11 @@ async def _on_liquidation(liq: dict) -> None:
     # Grabar en Parquet para backtest (síncrono, no bloquea — solo append al buffer)
     if state.liquidation_recorder:
         state.liquidation_recorder.on_liquidation(liq)
+    # H9.3: forceOrder era el único stream crítico sin tracking de freshness.
+    # Timestamp del evento (Binance `T`/`E`), no wall-clock — mismo patrón
+    # que aggTrade/depth/markPrice más abajo.
+    if state.signal_engine:
+        state.signal_engine.touch_source("forceOrder", liq["timestamp"])
     state.enqueue_critical_event("liquidation", liq)
 
 
@@ -1431,6 +1440,7 @@ async def lifespan(app: FastAPI):
     # 3.0 — Módulo General de indicadores
     general_module = GeneralModule(state.rest_client)
     general_module.set_database(state.db)  # persistencia Volume Profile en SQLite
+    state.general_module = general_module  # H9.2: expuesto para GET /health/pollers
     state.indicator_registry = IndicatorRegistry()
     state.indicator_registry.set_telemetry(state.telemetry)
     state.indicator_registry.register_module(general_module)
@@ -1454,6 +1464,7 @@ async def lifespan(app: FastAPI):
         registry=state.indicator_registry,
         rest_client=state.rest_client,
     )
+    state.depth_module = depth_module  # H9.2: expuesto para GET /health/pollers
     depth_module.set_runtime_loop(runtime_loop)
     depth_module.set_alert_callback(_on_depth_alert)
     depth_module.set_passive_levels_callback(_on_passive_levels_update)

@@ -7,6 +7,7 @@ from collections import deque
 from typing import TYPE_CHECKING, Any
 
 from backend.utils.logger import get_logger
+from backend.utils.poller_health import PollerHealth
 
 if TYPE_CHECKING:
     from backend.binance.rest_client import BinanceRESTClient
@@ -42,6 +43,8 @@ class NetPositionTracker:
         self._last_week_feed_ts_ms: float = 0.0
         self._task: asyncio.Task | None = None
         self._on_update: Any | None = None
+        # H9.2: salud del poller — no cambia cadencia ni lógica.
+        self.health = PollerHealth("net_positions_top_traders")
         
         # Precio actual para divergencia
         self._current_price: float = 0.0
@@ -276,6 +279,9 @@ class NetPositionTracker:
                     await self._on_update(indicators)
             except Exception as exc:
                 logger.warning("NetPositionTracker error: %s", exc)
+                self.health.record_error(exc)
+            else:
+                self.health.record_success()
             await asyncio.sleep(NET_POLL_INTERVAL_S)
 
     def start_polling(self) -> asyncio.Task:
