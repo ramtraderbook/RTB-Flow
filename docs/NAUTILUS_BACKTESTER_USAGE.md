@@ -175,7 +175,16 @@ results on high-leverage or large-notional runs** (the file is flagged
 `_verify_against_live_binance: true` until an owner confirms it). Scope:
 native lane (`nautilus_trade_fill`) only; the compat lane (`TradeSimulator`)
 has no halt yet (separate fast-follow, see the design's "Parity" section for
-the wide-excursion parity-fixture exclusion note).
+the wide-excursion parity-fixture exclusion note — now enforced
+programmatically: a `--parity-report` run whose native lane fired a
+liquidation halt is EXCLUDED from strict trade_count/win_rate parity, not
+silently scored against it).
+
+**Liquidation exit-cost disclosure (v1):** the force-close fill's fee is
+modeled as the plain taker fee (same rate as a normal market exit) —
+Binance's separate, typically higher liquidation-clearance fee is NOT
+modeled, so residual post-halt equity is slightly optimistic. Modeling the
+real clearance fee is a follow-up.
 
 ---
 

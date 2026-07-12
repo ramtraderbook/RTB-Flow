@@ -96,7 +96,6 @@ def test_liquidating_long_fires_halt_at_liq_price():
         # Worst-case bar low crosses the liq price; high stays above it.
         strat._check_liquidation(bar_low=liq - 1.0, bar_high=50_100.0)
 
-    trade = strat.native_trade_history_row if hasattr(strat, "native_trade_history_row") else None
     assert strat._native_open_trade is None  # reset on fire
     assert strat._current_position is None
     assert strat._liq_halt_fired_this_bar is True

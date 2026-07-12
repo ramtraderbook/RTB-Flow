@@ -44,6 +44,23 @@ _DATA_PATH = os.path.join(
     os.path.dirname(__file__), "data", "binance_btcusdt_usdtm_mmr.json"
 )
 
+# Relative tolerance for the ma-continuity invariant check (A2). Allows for
+# float round-trip noise while still catching real data-entry errors like the
+# tier 8-10 bug this validation was added to prevent for good.
+_MA_CONTINUITY_RTOL = 1e-6
+
+
+class MarginTableError(Exception):
+    """Raised when the MMR tier table fails to load or validate.
+
+    Any I/O, JSON, schema, or sanity-check failure on the versioned MMR
+    table (`data/binance_btcusdt_usdtm_mmr.json`) raises this instead of
+    letting a malformed/corrupted table silently produce wrong liquidation
+    prices. Callers (see `yaml_signal_strategy._compute_liq_snapshot`) catch
+    this to disable the liquidation halt gracefully rather than crash the
+    backtest run.
+    """
+
 
 @dataclass(frozen=True)
 class MarginTier:
@@ -58,7 +75,8 @@ class MarginTierTable:
     """Loaded, sorted view of the versioned MMR tier table."""
 
     def __init__(self, brackets: List[MarginTier], version: str, source_url: str,
-                 retrieved_date: str, symbol: str):
+                 retrieved_date: str, symbol: str,
+                 verify_against_live_binance: bool = True):
         # Sorted ascending by max_notional — required for deterministic
         # first-match tier resolution and for the monotonicity precondition
         # to be checkable/assumed.
@@ -67,6 +85,10 @@ class MarginTierTable:
         self.source_url = source_url
         self.retrieved_date = retrieved_date
         self.symbol = symbol
+        # Provenance disclosure (A3): whether this table is still marked as
+        # unverified against the live Binance schedule. Defaults True (the
+        # conservative/disclosing default) when absent from the file.
+        self.verify_against_live_binance = verify_against_live_binance
 
     def maintenance_tier(self, notional: float) -> MarginTier:
         """Return the first bracket whose ``max_notional >= notional``.
@@ -89,23 +111,95 @@ _TABLE: Optional[MarginTierTable] = None
 
 
 def _load_table(path: str = _DATA_PATH) -> MarginTierTable:
-    with open(path, "r", encoding="utf-8") as f:
-        raw = json.load(f)
-    brackets = [
-        MarginTier(
-            max_notional=float(b["max_notional"]),
-            mmr=float(b["mmr"]),
-            ma=float(b["ma"]),
+    """Load + validate the MMR tier table. Raises `MarginTableError` on ANY
+    I/O, JSON, schema, or sanity-check failure (A2) — never returns a
+    partially-invalid table."""
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            raw = json.load(f)
+        brackets = [
+            MarginTier(
+                max_notional=float(b["max_notional"]),
+                mmr=float(b["mmr"]),
+                ma=float(b["ma"]),
+            )
+            for b in raw["brackets"]
+        ]
+        table = MarginTierTable(
+            brackets=brackets,
+            version=str(raw.get("version", "")),
+            source_url=str(raw.get("source_url", "")),
+            retrieved_date=str(raw.get("retrieved_date", "")),
+            symbol=str(raw.get("symbol", "")),
+            verify_against_live_binance=bool(
+                raw.get("_verify_against_live_binance", True)
+            ),
         )
-        for b in raw["brackets"]
-    ]
-    return MarginTierTable(
-        brackets=brackets,
-        version=str(raw.get("version", "")),
-        source_url=str(raw.get("source_url", "")),
-        retrieved_date=str(raw.get("retrieved_date", "")),
-        symbol=str(raw.get("symbol", "")),
-    )
+    except MarginTableError:
+        raise
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        raise MarginTableError(
+            f"failed to load/parse MMR tier table at {path!r}: "
+            f"{type(exc).__name__}: {exc}"
+        ) from exc
+    _validate_table(table, path)
+    return table
+
+
+def _validate_table(table: MarginTierTable, path: str) -> None:
+    """Schema + sanity validation (A2). Raises `MarginTableError` with a
+    precise, human-readable reason (which tier, expected vs found) on any
+    violation."""
+    if not table.brackets:
+        raise MarginTableError(f"MMR tier table at {path!r} has no brackets")
+
+    prev_notional: Optional[float] = None
+    prev_mmr: Optional[float] = None
+    prev_ma: Optional[float] = None
+    for i, tier in enumerate(table.brackets):
+        if tier.max_notional <= 0.0:
+            raise MarginTableError(
+                f"tier {i}: max_notional must be positive, found {tier.max_notional}"
+            )
+        if prev_notional is not None and tier.max_notional <= prev_notional:
+            raise MarginTableError(
+                f"tier {i}: max_notional must be strictly increasing "
+                f"(prev={prev_notional}, found={tier.max_notional})"
+            )
+        if not (0.0 < tier.mmr <= 1.0):
+            raise MarginTableError(
+                f"tier {i}: mmr must be in (0, 1], found {tier.mmr}"
+            )
+        if prev_mmr is not None and tier.mmr < prev_mmr:
+            raise MarginTableError(
+                f"tier {i}: mmr must be non-decreasing "
+                f"(prev={prev_mmr}, found={tier.mmr})"
+            )
+        if tier.ma < 0.0:
+            raise MarginTableError(
+                f"tier {i}: ma must be >= 0, found {tier.ma}"
+            )
+        if prev_ma is not None and tier.ma < prev_ma:
+            raise MarginTableError(
+                f"tier {i}: ma must be non-decreasing "
+                f"(prev={prev_ma}, found={tier.ma})"
+            )
+        # ma-continuity invariant (A1/A2):
+        #   ma_n = ma_{n-1} + (mmr_n - mmr_{n-1}) * max_notional_{n-1}
+        if i > 0:
+            prev_tier = table.brackets[i - 1]
+            expected_ma = prev_tier.ma + (tier.mmr - prev_tier.mmr) * prev_tier.max_notional
+            tolerance = _MA_CONTINUITY_RTOL * max(1.0, abs(expected_ma))
+            if abs(tier.ma - expected_ma) > tolerance:
+                raise MarginTableError(
+                    f"tier {i}: ma-continuity invariant violated — expected "
+                    f"ma={expected_ma!r} (from tier {i - 1}: ma={prev_tier.ma}, "
+                    f"mmr={prev_tier.mmr}, max_notional={prev_tier.max_notional}; "
+                    f"this tier mmr={tier.mmr}), found ma={tier.ma!r}"
+                )
+        prev_notional = tier.max_notional
+        prev_mmr = tier.mmr
+        prev_ma = tier.ma
 
 
 def get_table() -> MarginTierTable:
@@ -187,7 +281,18 @@ def solve_liquidation_price(
     # documented above is violated). Return the conservative candidate
     # (highest mmr = liq price closest to entry = earliest/most-pessimistic
     # liquidation) and log so the run stays auditable.
-    assert best is not None  # first iteration always populates `best` when liq > 0
+    if best is None:
+        # JD-B-002: explicit raise instead of a bare `assert` — asserts are
+        # stripped under `python -O`, which would let `best` be used
+        # unguarded below (NameError/AttributeError) instead of failing loud
+        # with a clear diagnostic. First iteration always populates `best`
+        # when liq > 0; reaching here means that invariant was violated.
+        raise RuntimeError(
+            "solve_liquidation_price: MAX_TIER_ITERS exhausted with `best` "
+            f"unset (entry={entry_price} qty={qty} side={side} "
+            f"wallet_balance={wallet_balance}) — the maintenance-margin "
+            "table's monotonicity precondition may be violated."
+        )
     logger.debug(
         "solve_liquidation_price: MAX_TIER_ITERS exhausted; returning conservative "
         "higher-mmr candidate mmr=%s liq=%s (entry=%s qty=%s side=%s wb=%s)",

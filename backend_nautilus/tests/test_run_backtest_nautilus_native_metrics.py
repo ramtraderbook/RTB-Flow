@@ -35,6 +35,39 @@ def test_native_execution_metrics_include_event_ledger_counts() -> None:
     assert metrics["parity_warnings"] == []
 
 
+def test_annotate_native_execution_metrics_downgrades_liquidation_modeled_on_table_error() -> None:
+    """JA2-002 / JD-B-001: when `_liq_table_error` is set on the strategy
+    (surviving to this read after the JA2-001 on_stop/on_start fix),
+    `liquidation_modeled` must be downgraded to False — the halt was NOT
+    actually enforced this run, even though it was initially computed True
+    from static nautilus_trade_fill + liquidation_halt_enabled flags."""
+    metrics = {"liquidation_modeled": True}
+
+    _annotate_native_execution_metrics(
+        metrics=metrics,
+        all_trades=[],
+        closed_trades_for_metrics=0,
+        strategy=SimpleNamespace(_liq_table_error="MarginTableError: bad table"),
+    )
+
+    assert metrics["liq_table_error"] == "MarginTableError: bad table"
+    assert metrics["liquidation_modeled"] is False
+
+
+def test_annotate_native_execution_metrics_keeps_liquidation_modeled_without_table_error() -> None:
+    metrics = {"liquidation_modeled": True}
+
+    _annotate_native_execution_metrics(
+        metrics=metrics,
+        all_trades=[],
+        closed_trades_for_metrics=0,
+        strategy=SimpleNamespace(_liq_table_error=None),
+    )
+
+    assert metrics["liq_table_error"] is None
+    assert metrics["liquidation_modeled"] is True
+
+
 def test_parity_report_records_warning_without_claiming_approval() -> None:
     metrics = {}
 

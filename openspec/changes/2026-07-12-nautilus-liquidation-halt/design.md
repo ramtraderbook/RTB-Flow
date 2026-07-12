@@ -235,19 +235,26 @@ liq-notional tier.
 ## Degenerate-Position Guard — Never Book a Liquidation PROFIT (R2-004)
 
 The `liq > 0.0` precondition (D-011) is necessary but not sufficient. If
-`WB − entry_fee_open ≤ 0` (the position is already underwater past its wallet
-balance at check time), or the tier arithmetic yields a **wrong-side** liq
-(`LONG: liq ≥ entry` / `SHORT: liq ≤ entry`), the closed form has produced a
-non-physical price whose forced-close PnL would be a **profit**. Booking a
-liquidation profit is strictly wrong. So, in addition to `liq > 0.0`,
-`_check_liquidation` MUST assert the side invariant before firing:
+`WB ≤ 0` (the position is already underwater past its wallet balance at
+check time — **`WB` here is ALREADY net of the un-booked entry commission**,
+i.e. `WB = equity − entry_fee_open`, see D-007), or the tier arithmetic
+yields a **wrong-side** liq (`LONG: liq ≥ entry` / `SHORT: liq ≤ entry`), the
+closed form has produced a non-physical price whose forced-close PnL would be
+a **profit**. Booking a liquidation profit is strictly wrong. So, in addition
+to `liq > 0.0`, `_check_liquidation` MUST assert the side invariant before
+firing:
 
 ```
-    if (WB - entry_fee_open) <= 0.0:               # depleted wallet → non-physical
-        logger.debug("liq guard: WB-fee<=0, skipping (entry=%s qty=%s)", ...); return
+    if WB <= 0.0:               # depleted wallet → non-physical
+        logger.debug("liq guard: WB<=0, skipping (entry=%s qty=%s)", ...); return
     if side == LONG  and liq >= entry: log + return    # LONG liq must sit BELOW entry
     if side == SHORT and liq <= entry: log + return    # SHORT liq must sit ABOVE entry
 ```
+
+**Fixed bug (JD-B-001/JA-002):** an earlier revision of this guard read
+`(WB - entry_fee_open) <= 0.0`, which double-subtracts the fee since `WB` is
+already net of it — effectively requiring `equity <= 2*entry_fee_open`
+instead of `equity <= entry_fee_open`. Corrected to `WB <= 0.0`.
 
 On any of these the check logs and **skips** (no halt, no forced close) rather
 than fabricating a profitable liquidation. These are expected only on degenerate
@@ -469,6 +476,25 @@ diverge (compat has no intrabar halt until the fast-follow mirror). Add a
 **skip/exclusion note** to the parity fixtures for wide-excursion / liquidating
 scenarios pending the compat fast-follow, so the parity gate does not flag an
 expected, documented divergence as a regression.
+
+**Made programmatic (I1 fix, JD-B-004/R3-010):** this was originally a
+docstring-only note on `_compare_parity_metrics`, not enforced in code — a
+run where the native lane fired a liquidation halt would still be scored
+against the STRICT structural gate (`trade_count`/`win_rate`/`fees`), and a
+by-design D-010 divergence could be misreported as a tolerance failure.
+`_compare_parity_metrics` now checks `native_metrics["liquidation_halts"] >
+0` FIRST and, if so, short-circuits to `{"status": "excluded", ...}`
+(logged) instead of running the strict comparison — `run_backtest_nautilus.py`
+surfaces this as an informational `parity_warnings` entry, not a tolerance
+failure.
+
+**Liquidation exit-cost disclosure (J4):** the liquidation force-close fee
+(`_fire_liquidation_halt`'s `exit_fee`) is modeled as the plain taker fee
+(`taker_fee_rate`, same rate as a normal market exit) — Binance's separate,
+typically HIGHER liquidation-clearance fee is **NOT modeled**. Residual
+post-halt equity is therefore slightly optimistic vs the real venue. This is
+a v1 disclosure posture, not a claimed exact-fidelity liquidation-fee model;
+modeling the real clearance fee schedule is a follow-up.
 
 ## Threat Matrix
 
