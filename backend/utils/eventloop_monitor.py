@@ -57,6 +57,25 @@ class EventLoopMonitor:
         """Limpia el record del lag máximo."""
         self._max_lag_ms = 0.0
 
+    def record_sample(self, lag_ms: float) -> None:
+        """Alimenta una muestra de lag externa (H6).
+
+        El probe propio de esta clase muestrea cada `interval_s` (default 2s):
+        un stall más corto que ese intervalo puede terminar ANTES de que se
+        cumpla el deadline del `asyncio.sleep`, así que el tiempo de bloqueo
+        queda absorbido dentro del slack de la ventana y nunca se refleja
+        como lag excedente — el monitor coarse literalmente no lo ve. El
+        watchdog `[LOOP-LAG]` de `backend/main.py` muestrea cada 100ms y sí
+        lo detecta. Este método deja que ese sampler más fino alimente el
+        mismo `_max_lag_ms`/`_lag_ms` que expone `stats()`, así el gate de
+        salud (`/health/hot-path`) ve el peor de los dos medidores en vez de
+        quedarse ciego a stalls que su propio muestreo coarse deja pasar.
+        """
+        lag_ms = max(0.0, lag_ms)
+        self._lag_ms = round(lag_ms, 3)
+        if self._lag_ms > self._max_lag_ms:
+            self._max_lag_ms = self._lag_ms
+
     def stats(self, *, reset_max: bool = False) -> dict[str, Any]:
         """Retorna métricas actuales y opcionalmente resetea el peak."""
         stats = {

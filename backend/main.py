@@ -1332,6 +1332,14 @@ async def _loop_lag_monitor_loop(
         _heartbeat["t"] = time.monotonic()
         lag_ms = (time.monotonic() - _t0 - _INTERVAL_S) * 1000.0
 
+        # H6: alimentar el mismo max/current que expone /health/hot-path con
+        # esta muestra de 100ms — el probe coarse de `state.eventloop_monitor`
+        # (2s) puede no ver stalls más cortos que su propio intervalo (el
+        # tiempo de bloqueo queda absorbido en el slack de la ventana antes
+        # de llegar al deadline del sleep). Con esto el health endpoint
+        # refleja el peor de ambos medidores, nunca solo el que subreporta.
+        state.eventloop_monitor.record_sample(lag_ms)
+
         # Bucket
         if lag_ms < 200:
             _counts["<200ms"] += 1

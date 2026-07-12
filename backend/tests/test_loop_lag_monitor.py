@@ -13,7 +13,7 @@ import sys
 import threading
 import time
 
-from backend.main import _loop_lag_monitor
+from backend.main import _loop_lag_monitor, state
 
 # NOTA sobre flakiness: estos tests dependen de sleeps de wall-clock reales
 # (el monitor ES un watchdog de wall-clock; no hay forma de fakear el tiempo
@@ -78,6 +78,38 @@ def test_lag_warning_samples_blocking_callback_and_drops_tie_ranking():
     assert "NO es un ranking" in msg
     # Singletons (count == 1) must not be listed as accumulating.
     assert "innocent-singleton" not in msg
+
+
+def test_stall_feeds_health_endpoint_lag_via_eventloop_monitor():
+    """H6: el stall que ve [LOOP-LAG] debe reflejarse en el mismo medidor que
+    consume `/api/health/hot-path` (`state.eventloop_monitor`), no solo en el
+    log del watchdog fino. Antes del fix, `EventLoopMonitor` (interval_s=2.0)
+    podía terminar su propia ventana de sleep ANTES del deadline y nunca
+    registrar el stall como lag excedente — el health endpoint quedaba ciego
+    a un stall real de >1s que sí aparecía en `[LOOP-LAG]`.
+    """
+    state.eventloop_monitor.reset_max()
+
+    async def scenario() -> None:
+        monitor = asyncio.create_task(_loop_lag_monitor(), name="loop-lag-monitor")
+        try:
+            await asyncio.sleep(0.5)  # dejar arrancar el sampler
+            _blocking_marker_sleep()  # stall >500ms del loop
+            await asyncio.sleep(0.3)  # dejar que el sampler de 100ms registre
+        finally:
+            monitor.cancel()
+            try:
+                await monitor
+            except asyncio.CancelledError:
+                pass
+
+    asyncio.run(scenario())
+
+    stats = state.eventloop_monitor.stats()
+    assert stats["max_lag_ms"] >= 500.0, (
+        f"el health endpoint debería ver el stall de {_BLOCK_S}s, vio "
+        f"max_lag_ms={stats['max_lag_ms']}"
+    )
 
 
 def _sampler_threads() -> list[threading.Thread]:
