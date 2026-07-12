@@ -4038,6 +4038,20 @@ class YAMLSignalStrategy(Strategy):
             and self._native_open_trade is not None
             and self._native_open_trade.get("status") == "OPEN"
         ):
+            # F-12 (RONDA 5): the EOD sweep only finalizes `_native_open_trade`. A row
+            # stranded in `_native_ledger_trade_pending_close` (inline close fill seen,
+            # PositionClosed never dispatched by end-of-data) is UNREACHABLE under NT's
+            # synchronous fill→PositionClosed cascade, and it already lives in
+            # native_trade_history (its fees are counted). Still, if one ever survives
+            # to EOD, make it OBSERVABLE rather than silent.
+            _stash = getattr(self, "_native_ledger_trade_pending_close", None)
+            if _stash is not None and _stash.get("status") == "OPEN" and self._sim is None:
+                logger.warning(
+                    "[native][EOD] pending-close stash survived to end-of-data "
+                    "(position_id=%s) — not force-closed; its fees remain counted via "
+                    "native_trade_history but no exit was synthesized.",
+                    _stash.get("position_id"),
+                )
             return False
 
         # ── Resolve exit price (NED-5: sim-derived, never wall-clock) ───────

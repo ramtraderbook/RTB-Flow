@@ -266,6 +266,13 @@ class BacktestMetrics:
         # Ratios
         # A8: guard initial_capital <= 0 — a per-trade return over a non-positive base
         # is undefined; degrade to 0.0 returns instead of dividing by zero.
+        # F-13 (RONDA 5) CONVENTION (intentional, not a bug): each trade's return is
+        # normalized by the FIXED initial_capital, not the rolling equity at that
+        # trade's entry. This keeps Sharpe/Sortino comparable across strategies and
+        # runs (a single stable base). Under compounding sizing the true per-trade
+        # ROE differs, but a rolling per-trade-capital base makes ratios drift with
+        # the equity path and lose cross-run comparability — a deliberate tradeoff.
+        # A per-trade-capital variant is a deferred analytics refinement.
         if initial_capital > 0:
             returns = [t.pnl_net / initial_capital for t in trades]
         else:

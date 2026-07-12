@@ -1801,6 +1801,21 @@ def main() -> None:
         elapsed = _t.monotonic() - t_start
         all_equity = strategy._sim.equity_curve if strategy._sim is not None else []
 
+        # F-6 (RONDA 5): wire the 3-way reconciliation control into the Cribado
+        # (cache/screening) lane too, so a PnL desync never ships silently on ANY
+        # lane. Screening PnL is approximate by design (5m bar-close), but the
+        # ledger→equity→report arithmetic should still reconcile internally.
+        _cache_trades = [t for t in all_trades if t.get("status") != "OPEN"]
+        metrics["reconciliation"] = BacktestMetrics.reconcile_three_way(
+            metrics, _cache_trades, args.capital
+        )
+        if not metrics["reconciliation"]["ok"]:
+            logger.warning(
+                "[RECONCILIATION][cribado] 3-way PnL mismatch (diff=%.8f): %s",
+                metrics["reconciliation"]["max_abs_diff"],
+                metrics["reconciliation"],
+            )
+
         # FIX #4: cache was always built with the full canonical actor plan.
         # Passing dependency_plan_active=False ensures runtime_plan="full_canonical"
         # in the audit metadata — which accurately reflects what the cache contains.
@@ -2200,7 +2215,17 @@ def main() -> None:
             equity_curve=all_equity,
         )
     else:
-        proxies = [_TProxy(t) for t in metrics_input_trades]
+        # F-6 (RONDA 5): exclude EOD-synthetic rows here too (defensive parity with
+        # the native calculate_from_event_ledger path). A row with pnl_net=None would
+        # otherwise be coerced to a phantom $0 LOSING trade by _TProxy, contaminating
+        # WR/count/avg_loss. Harmless when there are none (compat/TradeSimulator never
+        # emits the native EOD marker), but keeps the two lanes consistent.
+        proxies = [
+            _TProxy(t)
+            for t in metrics_input_trades
+            if t.get("exit_source") != "native_end_of_data_synthetic"
+            and t.get("pnl_net", t.get("realized_pnl")) is not None
+        ]
         metrics = BacktestMetrics.calculate(
             trades=proxies,
             initial_capital=args.capital,
