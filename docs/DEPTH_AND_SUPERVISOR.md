@@ -438,11 +438,17 @@ que las env vars de proceso del operador sigan aplicando (no vienen "gratis" fue
 de la sesión interactiva).
 
 **Triggers registrados:**
-1. `AtStartup` con 1 minuto de retraso.
+1. `AtLogon` del usuario que instala, con 1 minuto de retraso. **No es un
+   `AtStartup`** (A2-007): con `LogonType=InteractiveToken` un trigger de boot no
+   puede lanzar — en el boot todavía NO hay sesión interactiva, así que quedaba
+   muerto (error/skip silencioso del task). El logon del operador es el momento
+   más temprano en que este task puede correr de verdad; entre el boot y ese
+   logon la cobertura la da el tick de 3 min una vez iniciada la sesión (es parte
+   del trade-off InteractiveToken ya documentado arriba).
 2. Evento `Kernel-Power` **107** (resume de sleep clásico) **o** **507** (resume de
    Modern/Connected Standby) del canal `System`, con ~30s de retraso.
 3. Repetición cada **3 minutos**, indefinidamente — respaldo para el caso de un crash sin
-   suspensión de por medio (ni el evento ni el `AtStartup` dispararían).
+   suspensión de por medio (ni el evento ni el `AtLogon` dispararían).
 
 **Settings:** `AllowStartIfOnBatteries`, `DontStopIfGoingOnBatteries`,
 `MultipleInstances=IgnoreNew` (nunca dos pasadas del watchdog en simultáneo),
@@ -467,22 +473,48 @@ que `scripts/supervisor.py`). Cada invocación:
      `supervisor.py stop` (o Ctrl+C/SIGTERM del foreground) deja este marker; el próximo
      `start` real lo limpia. Consecuencia práctica: **para mantener el stack ABAJO
      (mantenimiento, mover `data/`, editar `.env`) alcanza con `stop` — ya no hace falta
-     desinstalar el Scheduled Task.**
+     desinstalar el Scheduled Task.** El marker es **pegajoso a propósito** (sin TTL:
+     un auto-relanzamiento por tiempo contradiría el intent del `stop`); la mitigación
+     de un "me olvidé de que estaba stopeado" es **visibilidad**, no auto-restart:
+     `python scripts/supervisor.py status` muestra `⏸️ Detenido INTENCIONALMENTE
+     (stop manual) — el watchdog NO lo va a relanzar` con el `stopped_at` (R4b-002).
    - PID rastreado **confirmado vivo** con imagen `python.exe`/`pythonw.exe` y latido
-     no-fósil (misma sonda tri-estado `tasklist` que `scripts/supervisor.py::_pid_liveness`,
-     ahora leyendo también el **nombre de imagen** de la misma fila CSV — C2) → `HEALTHY`,
-     no hace nada — incluso si el heartbeat está algo viejo (un loop vivo-pero-wedged no
-     es cosa del watchdog matarlo; se loguea WARNING a partir de ~190s).
+     **rastreable** no-fósil (misma sonda tri-estado `tasklist` que
+     `scripts/supervisor.py::_pid_liveness`, ahora leyendo también el **nombre de
+     imagen** de la misma fila CSV — C2) → `HEALTHY`, no hace nada — incluso si el
+     heartbeat está algo viejo (un loop vivo-pero-wedged no es cosa del watchdog
+     matarlo; se loguea WARNING a partir de ~190s).
    - PID "vivo" pero con imagen **NO python** → `LAUNCH_FOREIGN_PID` (C2): el PID fue
      reciclado por otro proceso (reboot/outage largo) — el supervisor real está muerto.
      Se loguea ERROR, se **limpia la referencia stale** del estado (excepción acotada y
      documentada al principio "nunca escribe el state file": sin el clear, el gate F1 del
      hijo vería ese PID vivo y rehusaría arrancar para siempre) y se relanza. Nada se mata.
-   - PID vivo como python pero **latido más viejo que el margen de disown** (~760s, espejo
-     de `SUPERVISOR_DISOWN_STALE_S`) → `SUSPECT_STALE` (C2): no se puede probar que es
-     ajeno (podría ser nuestro loop colgado) — **no lanza** (riesgo split-brain) pero
-     escala con **ERROR** cada pasada hasta que un operador intervenga
-     (`status`/`stop`/`start`).
+     El clear tiene dos guardas propias: **(A2-001)** re-verifica que el
+     `supervisor_pid` actual del estado siga siendo EL MISMO pid que la sonda vio como
+     ajeno — si cambió (el ocupante murió y un `start` humano concurrente ya stampeó un
+     pid fresco), el clear Y el lanzamiento de esa pasada se abortan (limpiar/spawnear
+     igual sería un segundo supervisor = split-brain); y **(A2-002)** solo nulifica
+     `supervisor_pid`/`supervisor_heartbeat_pid`, **preservando
+     `supervisor_heartbeat_at`**: ese latido fósil es la evidencia que el
+     `_boot_detect_and_stamp` del hijo relanzado usa para detectar y loguear el gap de
+     suspensión (H1) — borrarlo cegaría la detección justo en el escenario de
+     outage largo que produce el PID reciclado.
+   - PID vivo como python pero **latido más viejo que el margen de disown** (espejo de
+     `SUPERVISOR_DISOWN_STALE_S`; 760s con defaults — ver abajo el cálculo por env),
+     **o SIN latido rastreable** (keys ausentes, timestamp no parseable, o heartbeat de
+     otro pid — A2-006: un supervisor vivo SIEMPRE stampea/refresca su heartbeat, así
+     que "python vivo sin latido atribuible" es firma de PID reciclado por otro python
+     o de estado corrupto post-outage, nunca `HEALTHY`) → `SUSPECT_STALE` (C2): no se
+     puede probar que es ajeno (podría ser nuestro loop colgado) — **no lanza** (riesgo
+     split-brain) pero escala con **ERROR** cada pasada hasta que un operador intervenga
+     (`status`/`stop`/`start`). El umbral de disown **no está hardcodeado** (R4b-003):
+     el watchdog lo deriva con la MISMA fórmula que el supervisor —
+     `max(90, cold + 70) * 4` con `cold = max(BACKEND_COLD_START_WAIT_S,
+     BACKEND_STARTUP_WAIT_S)` leídos del env de PROCESO (mismos defaults 120/90, mismo
+     piso 10s, mismo clamp cold≥steady) — así un presupuesto de arranque ensanchado
+     para un host lento no convierte cada restart legítimo en un ERROR cry-wolf.
+     OJO: para que aplique, las env vars tienen que estar en el entorno del Scheduled
+     Task además del entorno que lanza el supervisor.
    - PID rastreado **confirmado muerto** (sin marker) → `LAUNCH`.
    - Liveness **indeterminada** (glitch de `tasklist`) o estado **ilegible** →
      `REFUSE_INDETERMINATE`, nunca lanza a ciegas — mismo criterio fail-closed que el
@@ -545,6 +577,22 @@ momentos** (mismo helper puro, mismo umbral churn-safe de ~190s):
    sobrevive al resume (el watchdog lo ve HEALTHY, no hay boot) pero los recorders no
    grabaron nada durante toda la ventana. Una iteración normal (~30s) jamás dispara; el
    mismo congelamiento no se reporta dos veces (el re-sello posterior corta la ventana).
+   Además (A2-003), la MISMA detección corre dentro de **`_beat()` mismo** — los beats
+   emitidos durante las esperas largas de `_wait_for_backend`/`_restart_backend`
+   también comparan contra el fósil antes de pisarlo. Sin eso, una suspensión que
+   pegara mientras el loop estaba BLOQUEADO en un restart se tragaba en silencio: el
+   `_beat` post-resume re-sellaba sin mirar y el loop-top ya no veía el fósil.
+
+**Canal de aviso = SOLO logs + `status` (decisión explícita, R4b-004).** No hay
+email/webhook/EventLog: este stack corre en una laptop/VPS de operador único y no
+existe infraestructura de notificaciones en el proyecto. Los ERROR del watchdog
+(`logs/watchdog.log`), los WARNING de gap del supervisor (`logs/supervisor.log`) y
+`python scripts/supervisor.py status` (que muestra hold-down intencional, última
+interrupción detectada y salud del loop) son la superficie completa de
+observabilidad — el hábito operativo es correr `status` al volver al equipo.
+Nota menor (A2-004, aceptado): justo tras un resume, la primera pasada del watchdog
+puede loguear un `SUSPECT_STALE` transitorio si dispara antes de que el loop
+re-selle su latido; se auto-corrige en la pasada siguiente (~3 min).
 
 Un **stop deliberado** (cmd_stop confirmado, o Ctrl+C/SIGTERM que completa el teardown)
 limpia `supervisor_heartbeat_at` (C5) — el próximo boot manual NO grita "POSIBLE
