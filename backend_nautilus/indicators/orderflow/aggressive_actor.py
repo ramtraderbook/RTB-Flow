@@ -197,11 +197,21 @@ class AggressiveOrderTrackerActor(Actor):
         # Sim-time injection for snapshot/burst/percentile (FR-AG-1)
         sim_ts_s = bar.ts_event / 1e9
 
-        # Take rolling window snapshot for this TF
-        self._agg_tracker.snapshot_rolling_window(tf, now_ts_s=sim_ts_s)
-
-        # Get full indicator state (pass sim-time to avoid any wall-clock fallback)
+        # D2(b) fix (self-exclusion, consistency with cvd/vpin percentile
+        # ranking): rank THIS bar's own activity against the PRIOR history
+        # BEFORE appending its own snapshot. snapshot_rolling_window() appends
+        # this window's own counts and rebuilds the sorted cache that
+        # get_percentile_stats() ranks against; calling it first (old order)
+        # made a bar rank against a history set that already contained an
+        # entry identical to itself, inflating the ranking denominator by
+        # one slot. Get the indicator snapshot FIRST (ranks vs prior-only
+        # history), THEN append/rebuild for future bars' ranking. This
+        # changes aggressive_percentile_{5m,15m,1h} values — rebuild the
+        # Cribado cache.
         all_ind = self._agg_tracker.get_all_indicators(now_ts_s=sim_ts_s)
+
+        # Take rolling window snapshot for this TF (for FUTURE bars' ranking)
+        self._agg_tracker.snapshot_rolling_window(tf, now_ts_s=sim_ts_s)
 
         # Publish flat keys to registry
         for key, val in all_ind.items():

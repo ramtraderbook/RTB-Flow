@@ -282,7 +282,10 @@ def test_naked_vpoc_lists() -> None:
     for t in trades:
         master.update_trade(t)
 
-    master_daily = master._naked.get_all_by_category()["daily"]
+    # B2 fix: 4h-formed naked VPOCs now land in their own independent "4h"
+    # storage category (previously shared/merged into "daily" with 1D) — the
+    # bar closed above is a 4h bar, so assert against "4h", not "daily".
+    master_daily = master._naked.get_all_by_category()["4h"]
 
     # --- Actor ---
     registry = RegistryAdapter()
@@ -300,16 +303,86 @@ def test_naked_vpoc_lists() -> None:
         actor.on_trade_tick(_make_trade_tick(t["price"], t["quantity"], t["is_buyer_maker"], ts_ns))
 
     # Get actor naked VPOCs via calc
-    actor_daily = actor._calc._naked.get_all_by_category()["daily"]
+    actor_daily = actor._calc._naked.get_all_by_category()["4h"]
 
     # Element-wise comparison
     assert len(master_daily) == len(actor_daily), (
         f"Naked VPOC count mismatch: master={len(master_daily)}, actor={len(actor_daily)}"
     )
+    assert len(master_daily) > 0, "test setup should have formed at least one 4h naked VPOC"
     for i, (mv, av) in enumerate(zip(master_daily, actor_daily)):
         assert mv["price"] == av["price"], f"naked_vpoc[{i}] price mismatch: {mv['price']} vs {av['price']}"
         assert mv["timeframe"] == av["timeframe"], f"naked_vpoc[{i}] tf mismatch"
         assert mv["date_formed"] == av["date_formed"], f"naked_vpoc[{i}] date mismatch"
+
+
+# ---------------------------------------------------------------------------
+# B2 — 4h and 1D naked VPOCs must have INDEPENDENT storage/caps: a burst of
+# 4h VPOCs must never evict a still-unvisited 1D naked VPOC (they used to
+# share one FIFO(30) under a single "daily" category — 4h closes 6x/day and
+# would `pop(0)` the 1D entry out from under it).
+# ---------------------------------------------------------------------------
+
+def test_4h_naked_vpocs_never_evict_1d_naked_vpoc() -> None:
+    from backend_nautilus.indicators.general.volume_profile import (
+        NakedVPOCTracker,
+        MAX_NAKED_VPOCS,
+    )
+
+    tracker = NakedVPOCTracker()
+
+    # Form the 1D naked VPOC FIRST.
+    tracker.add(
+        price=90_000.0,
+        timeframe="1D",
+        date_formed="2026-03-01T00:00:00+00:00",
+        volume=100.0,
+    )
+
+    # Now interleave many MORE 4h naked VPOCs than the "4h" cap — far more
+    # than would ever fit in a single shared FIFO(30) alongside the 1D
+    # entry above.
+    n_4h = MAX_NAKED_VPOCS["4h"] * 3
+    for i in range(n_4h):
+        tracker.add(
+            price=85_000.0 + i,
+            timeframe="4h",
+            date_formed=f"2026-03-02T{i % 24:02d}:00:00+00:00",
+            volume=10.0,
+        )
+
+    by_cat = tracker.get_all_by_category()
+
+    # The 1D naked VPOC must still be present — untouched by 4h eviction
+    # pressure — because it now lives in its OWN "daily" FIFO, independent
+    # from the "4h" FIFO.
+    daily_prices = [v["price"] for v in by_cat["daily"]]
+    assert 90_000.0 in daily_prices, (
+        "1D naked VPOC was evicted by 4h VPOC churn — storage is not "
+        "independent (B2 regression)"
+    )
+    assert len(by_cat["daily"]) == 1
+
+    # The "4h" FIFO itself respects its own cap independently.
+    assert len(by_cat["4h"]) == MAX_NAKED_VPOCS["4h"]
+
+    # Public "naked_vpocs_daily" output must still fold 4h+1D together
+    # (external contract unchanged) — verified via VolumeProfileCalculator.
+    from backend_nautilus.indicators.general.volume_profile import (
+        VolumeProfileCalculator,
+    )
+
+    calc = VolumeProfileCalculator()
+    calc._naked = tracker
+    calc._current_price = 90_000.0
+    calc._current_ts_ms = 1_773_100_800_000  # 2026-03-10 (>= all date_formed above)
+    result = calc.get_indicators()
+    merged_prices = {v["price"] for v in result["naked_vpocs_daily"]}
+    assert 90_000.0 in merged_prices, (
+        "naked_vpocs_daily public output must still include the 1D VPOC "
+        "even though storage is split internally"
+    )
+    assert len(result["naked_vpocs_daily"]) == 1 + MAX_NAKED_VPOCS["4h"]
 
 
 # ---------------------------------------------------------------------------

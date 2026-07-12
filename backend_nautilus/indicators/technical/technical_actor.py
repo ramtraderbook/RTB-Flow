@@ -334,7 +334,7 @@ class TechnicalIndicatorsActor(Actor):
     """NautilusTrader Actor for Módulo 3.3 — built-in technical indicators.
 
     Subscribes to Bar closes for all 5 timeframes. On each bar close,
-    updates the relevant indicators and publishes 26 keys per TF to
+    updates the relevant indicators and publishes 30 keys per TF to
     the shared RegistryAdapter.
 
     No klines seed: indicators warm up naturally during replay.

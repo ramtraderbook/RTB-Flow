@@ -1,0 +1,343 @@
+"""Unit tests for scripts/compare_fills_vs_backtest.py matcher (WU5, H3).
+
+Only tests the pure matching/diff/summary logic (no subprocess, no I/O beyond
+tmp_path fixtures for load_real_fills). No wall-clock enters any of this --
+timestamps come only from the fixtures.
+
+Run (must use .venv-nautilus):
+    C:/Users/ramir/Desktop/RTB-Flow-v1.0/.venv-nautilus/Scripts/python.exe \\
+        -m pytest backend_nautilus/tests/test_compare_fills_harness.py -v
+"""
+from __future__ import annotations
+
+import json
+import os
+import sys
+
+PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+if PROJECT_ROOT not in sys.path:
+    sys.path.insert(0, PROJECT_ROOT)
+
+import pytest
+
+from backend_nautilus.analysis.contracts import Trade
+from scripts.compare_fills_vs_backtest import (
+    FillComparisonError,
+    aggregate_fills_by_order,
+    load_real_fills,
+    pair_and_diff,
+    summarize,
+)
+
+
+def _fill(
+    client_order_id: str,
+    ts_event_ms: int,
+    order_side: str,
+    last_px: float,
+    *,
+    latency_ms=10,
+    commission=0.5,
+) -> dict:
+    return {
+        "client_order_id": client_order_id,
+        "venue_order_id": f"V-{client_order_id}",
+        "ts_submit_ms": ts_event_ms - (latency_ms or 0) if latency_ms is not None else None,
+        "ts_event_ms": ts_event_ms,
+        "latency_to_fill_ms": latency_ms,
+        "order_side": order_side,
+        "order_type": "MARKET",
+        "last_qty": 0.1,
+        "last_px": last_px,
+        "avg_px": None,
+        "commission": commission,
+        "commission_currency": "USDT",
+        "liquidity_side": "TAKER",
+    }
+
+
+def _trade(
+    trade_id: int,
+    direction: str,
+    entry_time: int,
+    exit_time: int,
+    entry_price: float,
+    exit_price: float,
+    *,
+    entry_fee: float = 0.4,
+    exit_fee: float = 0.4,
+) -> Trade:
+    return Trade(
+        id=trade_id,
+        strategy_name="test_strategy",
+        direction=direction,
+        entry_time=entry_time,
+        exit_time=exit_time,
+        entry_price=entry_price,
+        exit_price=exit_price,
+        exit_reason="TP1",
+        pnl_gross=1.0,
+        pnl_net=0.5,
+        pnl_pct=0.01,
+        duration_seconds=60.0,
+        max_favorable=0.0,
+        max_adverse=0.0,
+        convergence_score=2,
+        market_mode="TRENDING_BULLISH",
+        position_size_usdt=100.0,
+        leverage=5,
+        entry_fee=entry_fee,
+        exit_fee=exit_fee,
+        is_partial=False,
+    )
+
+
+# ---------------------------------------------------------------------------
+# T1 -- load_real_fills reads and sorts JSONL deterministically
+# ---------------------------------------------------------------------------
+
+def test_load_real_fills_sorted(tmp_path):
+    path = tmp_path / "fills.jsonl"
+    rows = [
+        _fill("C2", 2000, "SELL", 50100.0),
+        _fill("C1", 1000, "BUY", 50000.0),
+    ]
+    with open(path, "w", encoding="utf-8") as fh:
+        for r in rows:
+            fh.write(json.dumps(r) + "\n")
+
+    loaded = load_real_fills(str(path))
+    assert [r["client_order_id"] for r in loaded] == ["C1", "C2"]
+
+
+def test_load_real_fills_missing_file_raises(tmp_path):
+    with pytest.raises(FillComparisonError, match="not found"):
+        load_real_fills(str(tmp_path / "missing.jsonl"))
+
+
+def test_load_real_fills_malformed_line_raises(tmp_path):
+    path = tmp_path / "fills.jsonl"
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write("not json\n")
+    with pytest.raises(FillComparisonError, match="malformed"):
+        load_real_fills(str(path))
+
+
+# ---------------------------------------------------------------------------
+# T2 -- correct pairing + bps/latency computation for a clean 1:1 match
+# ---------------------------------------------------------------------------
+
+def test_correct_pairing_and_diff_computation():
+    real_fills = [
+        _fill("C1e", 1_000_000, "BUY", 50005.0, latency_ms=120),
+        _fill("C1x", 1_060_000, "SELL", 50205.0, latency_ms=80),
+    ]
+    trades = [_trade(1, "LONG", 1_000_000, 1_060_000, 50000.0, 50200.0)]
+
+    diffs, unmatched = pair_and_diff(real_fills, trades, tolerance_ms=1000)
+
+    assert unmatched == []
+    assert len(diffs) == 1
+    d = diffs[0]
+    assert d["trade_id"] == 1
+    # entry: (50005-50000)/50000 * 10000 = 1.0 bps
+    assert d["entry_price_delta_bps"] == pytest.approx(1.0)
+    # exit: (50205-50200)/50200 * 10000 ~= 0.9960 bps
+    assert d["exit_price_delta_bps"] == pytest.approx((50205.0 - 50200.0) / 50200.0 * 10_000)
+    assert d["entry_latency_ms"] == 120
+    assert d["exit_latency_ms"] == 80
+    assert d["entry_commission_delta"] == pytest.approx(0.5 - 0.4)
+    assert d["exit_commission_delta"] == pytest.approx(0.5 - 0.4)
+
+
+def test_short_direction_side_expectations():
+    real_fills = [
+        _fill("C1e", 1_000_000, "SELL", 50000.0),
+        _fill("C1x", 1_060_000, "BUY", 49800.0),
+    ]
+    trades = [_trade(1, "SHORT", 1_000_000, 1_060_000, 50000.0, 49800.0)]
+
+    diffs, unmatched = pair_and_diff(real_fills, trades, tolerance_ms=1000)
+    assert unmatched == []
+    assert len(diffs) == 1
+
+
+# ---------------------------------------------------------------------------
+# T3 -- unmatched: side mismatch never silently paired
+# ---------------------------------------------------------------------------
+
+def test_side_mismatch_is_unmatched_not_silently_paired():
+    real_fills = [
+        _fill("C1e", 1_000_000, "SELL", 50000.0),  # wrong side for a LONG entry
+        _fill("C1x", 1_060_000, "SELL", 50200.0),
+    ]
+    trades = [_trade(1, "LONG", 1_000_000, 1_060_000, 50000.0, 50200.0)]
+
+    diffs, unmatched = pair_and_diff(real_fills, trades, tolerance_ms=1000)
+    assert diffs == []
+    assert len(unmatched) == 1
+    assert unmatched[0]["reason"] == "side_mismatch"
+
+
+# ---------------------------------------------------------------------------
+# T4 -- unmatched: timestamp outside tolerance
+# ---------------------------------------------------------------------------
+
+def test_timestamp_outside_tolerance_is_unmatched():
+    real_fills = [
+        _fill("C1e", 1_000_000, "BUY", 50000.0),
+        _fill("C1x", 1_060_000, "SELL", 50200.0),
+    ]
+    # Backtest entry_time is 10 minutes away from the real fill -> outside a 1s tolerance
+    trades = [_trade(1, "LONG", 1_000_000 + 600_000, 1_060_000, 50000.0, 50200.0)]
+
+    diffs, unmatched = pair_and_diff(real_fills, trades, tolerance_ms=1000)
+    assert diffs == []
+    assert len(unmatched) == 1
+    assert unmatched[0]["reason"] == "timestamp_tolerance_exceeded"
+
+
+# ---------------------------------------------------------------------------
+# T5 -- unmatched: real-order-count vs backtest-trade-count asymmetry is
+# DETECTED UP FRONT as a single explicit diagnostic (never a confusing
+# cascade of side_mismatch/timestamp_tolerance/odd-leftover noise). This
+# covers both a leftover unpaired real order and a real/backtest count
+# mismatch -- same underlying asymmetry class (see FIX 2 / module docstring
+# KNOWN LIMITATION: partial-TP positions are the primary real-world cause).
+# ---------------------------------------------------------------------------
+
+def test_leftover_real_order_triggers_asymmetry_diagnostic():
+    real_fills = [
+        _fill("C1e", 1_000_000, "BUY", 50000.0),
+        _fill("C1x", 1_060_000, "SELL", 50200.0),
+        _fill("C2e", 2_000_000, "BUY", 51000.0),  # leftover, no matching exit order
+    ]
+    trades = [_trade(1, "LONG", 1_000_000, 1_060_000, 50000.0, 50200.0)]
+
+    diffs, unmatched = pair_and_diff(real_fills, trades, tolerance_ms=1000)
+    assert diffs == []
+    assert len(unmatched) == 1
+    assert unmatched[0]["reason"] == "partial_tp_session_unsupported"
+    assert unmatched[0]["real_order_count"] == 3
+    assert unmatched[0]["backtest_trade_count"] == 1
+    assert unmatched[0]["expected_real_order_count"] == 2
+
+
+def test_more_backtest_trades_than_real_pairs_triggers_asymmetry_diagnostic():
+    real_fills = [
+        _fill("C1e", 1_000_000, "BUY", 50000.0),
+        _fill("C1x", 1_060_000, "SELL", 50200.0),
+    ]
+    trades = [
+        _trade(1, "LONG", 1_000_000, 1_060_000, 50000.0, 50200.0),
+        _trade(2, "LONG", 2_000_000, 2_060_000, 51000.0, 51200.0),
+    ]
+
+    diffs, unmatched = pair_and_diff(real_fills, trades, tolerance_ms=1000)
+    assert diffs == []
+    assert len(unmatched) == 1
+    assert unmatched[0]["reason"] == "partial_tp_session_unsupported"
+    assert unmatched[0]["real_order_count"] == 2
+    assert unmatched[0]["backtest_trade_count"] == 2
+    assert unmatched[0]["expected_real_order_count"] == 4
+
+
+# ---------------------------------------------------------------------------
+# T7 -- aggregate_fills_by_order: multiple partial fills on the SAME
+# client_order_id collapse into one order execution (summed qty, VWAP
+# price, summed commission) -- this must happen BEFORE entry/exit pairing.
+# ---------------------------------------------------------------------------
+
+def test_aggregate_fills_by_order_vwap_and_sums():
+    real_fills = [
+        _fill("C1e", 1_000_000, "BUY", 50000.0, commission=0.2),
+        _fill("C1e", 1_000_100, "BUY", 50010.0, commission=0.2),  # 2nd partial fill, same order
+    ]
+    orders = aggregate_fills_by_order(real_fills)
+    assert len(orders) == 1
+    order = orders[0]
+    assert order["client_order_id"] == "C1e"
+    assert order["last_qty"] == pytest.approx(0.2)  # 0.1 + 0.1
+    # VWAP: (0.1*50000 + 0.1*50010) / 0.2 = 50005.0
+    assert order["last_px"] == pytest.approx(50005.0)
+    assert order["commission"] == pytest.approx(0.4)
+    # ts_event_ms takes the LATEST fill's timestamp (order completion time).
+    assert order["ts_event_ms"] == 1_000_100
+
+
+def test_aggregate_fills_by_order_none_commission_leg_is_unknown():
+    """A multi-fill order with a None commission on ANY leg must aggregate to
+    an unknown (None) commission, never an understated partial sum --
+    regardless of whether the None leg is the first or a later fill."""
+    # None on the FIRST fill, real commission on the second.
+    real_fills_first_none = [
+        _fill("C2e", 1_000_000, "BUY", 50000.0, commission=None),
+        _fill("C2e", 1_000_100, "BUY", 50010.0, commission=0.2),
+    ]
+    order = aggregate_fills_by_order(real_fills_first_none)[0]
+    assert order["commission"] is None
+    assert order["last_qty"] == pytest.approx(0.2)
+
+    # None on a LATER fill, real commission on the first.
+    real_fills_later_none = [
+        _fill("C3e", 1_000_000, "BUY", 50000.0, commission=0.2),
+        _fill("C3e", 1_000_100, "BUY", 50010.0, commission=None),
+    ]
+    order = aggregate_fills_by_order(real_fills_later_none)[0]
+    assert order["commission"] is None
+    assert order["last_qty"] == pytest.approx(0.2)
+
+
+# ---------------------------------------------------------------------------
+# T8 -- partial-TP fill-count asymmetry: 3 real orders (1 entry + 2 partial
+# TP exits) vs 2 backtest Trade legs. Explicit diagnostic + non-zero-exit
+# posture (no diffs produced), never a silent/confusing pairing attempt.
+# ---------------------------------------------------------------------------
+
+def test_partial_tp_three_orders_vs_two_backtest_legs_is_unsupported():
+    real_fills = [
+        _fill("C1e", 1_000_000, "BUY", 50000.0),   # shared entry
+        _fill("C1x_tp1", 1_030_000, "SELL", 50100.0),  # TP1 partial exit
+        _fill("C1x_final", 1_060_000, "SELL", 50200.0),  # final exit
+    ]
+    trades = [
+        _trade(1, "LONG", 1_000_000, 1_030_000, 50000.0, 50100.0),  # leg 1 (TP1)
+        _trade(2, "LONG", 1_000_000, 1_060_000, 50000.0, 50200.0),  # leg 2 (final)
+    ]
+
+    diffs, unmatched = pair_and_diff(real_fills, trades, tolerance_ms=1000)
+    assert diffs == []
+    assert len(unmatched) == 1
+    diag = unmatched[0]
+    assert diag["reason"] == "partial_tp_session_unsupported"
+    assert diag["real_order_count"] == 3
+    assert diag["backtest_trade_count"] == 2
+    assert diag["expected_real_order_count"] == 4
+
+
+# ---------------------------------------------------------------------------
+# T6 -- summarize() aggregates matched diffs only; unmatched_count is exposed
+# ---------------------------------------------------------------------------
+
+def test_summarize_aggregates_and_reports_unmatched():
+    real_fills = [
+        _fill("C1e", 1_000_000, "BUY", 50005.0, latency_ms=100),
+        _fill("C1x", 1_060_000, "SELL", 50210.0, latency_ms=50),
+    ]
+    trades = [_trade(1, "LONG", 1_000_000, 1_060_000, 50000.0, 50200.0)]
+
+    diffs, unmatched = pair_and_diff(real_fills, trades, tolerance_ms=1000)
+    summary = summarize(diffs, len(unmatched))
+
+    assert summary["matched_trade_count"] == 1
+    assert summary["unmatched_count"] == 0
+    assert summary["price_delta_bps_median"] is not None
+    assert summary["mean_latency_to_fill_ms"] == pytest.approx((100 + 50) / 2)
+
+
+def test_summarize_empty_diffs_reports_none_stats():
+    summary = summarize([], unmatched_count=3)
+    assert summary["matched_trade_count"] == 0
+    assert summary["unmatched_count"] == 3
+    assert summary["price_delta_bps_median"] is None
+    assert summary["mean_latency_to_fill_ms"] is None

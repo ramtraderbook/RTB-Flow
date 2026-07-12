@@ -20,14 +20,25 @@ import pytest
 
 from backend_nautilus.analysis.wfo.contracts import WfoError
 from backend_nautilus.analysis.wfo.fold_runner import run_segment
+from backend_nautilus.backtest.metrics import BacktestMetrics
 
 
-def _write_synthetic_outputs_matching_argv(argv, **overrides):
+def _write_synthetic_outputs_matching_argv(argv, omit=(), **overrides):
     output_dir = argv[argv.index("--output") + 1]
     strategy = argv[argv.index("--strategy") + 1]
     date_from = argv[argv.index("--from") + 1]
     date_to = argv[argv.index("--to") + 1]
+    # WU2 (fix/fill-fidelity-prompt6): read back the ACTUAL requested slippage/fees
+    # from argv so guard #4 (metrics.json cross-check) passes by default.
+    slippage_pct = float(argv[argv.index("--slippage-pct") + 1])
+    fees_pct = float(argv[argv.index("--fees-pct") + 1])
     os.makedirs(output_dir, exist_ok=True)
+    total_pnl = 5.0
+    # WU1: default fixture carries the post-hoc execution haircut so this stub
+    # satisfies guard #3 (execution_haircut/total_pnl_haircut/total_pnl_pct_haircut
+    # presence) by default. `**overrides` can drop/replace these to exercise the
+    # missing-keys guard explicitly.
+    hc = BacktestMetrics.execution_haircut([], slippage_pct, 500.0)
     metrics = {
         "capital": 500.0,
         "strategy": strategy,
@@ -36,12 +47,19 @@ def _write_synthetic_outputs_matching_argv(argv, **overrides):
         "execution_mode": "nautilus_trade_fill",
         "validation_status": "VALIDATED",
         "total_pnl_pct": 1.0,
-        "total_pnl": 5.0,
+        "total_pnl": total_pnl,
         "total_trades": 3,
         "win_rate": 0.66,
         "sharpe_ratio": 0.4,
+        "slippage_pct": slippage_pct,
+        "fees_pct": fees_pct,
+        "execution_haircut": hc,
+        "total_pnl_haircut": total_pnl - hc["cost_usdt"],
+        "total_pnl_pct_haircut": (total_pnl - hc["cost_usdt"]) / 500.0 * 100,
     }
     metrics.update(overrides)
+    for key in omit:
+        metrics.pop(key, None)
     with open(os.path.join(output_dir, "metrics.json"), "w", encoding="utf-8") as fh:
         json.dump(metrics, fh)
     with open(os.path.join(output_dir, "trades.json"), "w", encoding="utf-8") as fh:
@@ -122,3 +140,93 @@ def test_pre_clean_scoped_against_independent_out_root_raises_on_escape(tmp_path
 
     with pytest.raises(WfoError, match="escapes allowed root"):
         run_segment(**_run_segment_kwargs(output_dir, out_root=out_root))
+
+
+def test_missing_execution_haircut_raises_wfo_error(tmp_path, monkeypatch):
+    """WU2 fidelity guard #3 (fix/fill-fidelity-prompt6, C1/H4/H5/M1/M5): a
+    nautilus_trade_fill metrics.json WITHOUT total_pnl_haircut/execution_haircut
+    is a stale/pre-WU1 artifact — run_segment MUST refuse it (fail-closed) rather
+    than silently feeding un-haircut PnL into a WFO/scenario verdict, which would
+    reintroduce the exact bug this fix closes (slippage stress becomes a no-op).
+    """
+    output_dir = str(tmp_path / "fold_0_is")
+
+    def fake_run(argv, capture_output, text, timeout, encoding=None, errors=None):
+        _write_synthetic_outputs_matching_argv(
+            argv, omit=("execution_haircut", "total_pnl_haircut", "total_pnl_pct_haircut")
+        )
+        return subprocess.CompletedProcess(argv, returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr("backend_nautilus.analysis.wfo.fold_runner.subprocess.run", fake_run)
+
+    with pytest.raises(WfoError, match="execution_haircut|total_pnl_haircut"):
+        run_segment(**_run_segment_kwargs(output_dir))
+
+
+def test_slippage_pct_mismatch_raises_wfo_error(tmp_path, monkeypatch):
+    """WU2 fidelity guard #4: a metrics.json whose recorded slippage_pct does not
+    match the value that was actually REQUESTED for this segment is a stale/reused
+    artifact (e.g. a cell shared between a baseline and a stressed replay) — must
+    raise, never silently accepted.
+    """
+    output_dir = str(tmp_path / "fold_0_is")
+
+    def fake_run(argv, capture_output, text, timeout, encoding=None, errors=None):
+        # requested slippage_pct is 0.01 (see _run_segment_kwargs default); write
+        # back a mismatched value.
+        _write_synthetic_outputs_matching_argv(argv, slippage_pct=0.09)
+        return subprocess.CompletedProcess(argv, returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr("backend_nautilus.analysis.wfo.fold_runner.subprocess.run", fake_run)
+
+    with pytest.raises(WfoError, match="slippage_pct"):
+        run_segment(**_run_segment_kwargs(output_dir))
+
+
+def test_fees_pct_mismatch_raises_wfo_error(tmp_path, monkeypatch):
+    output_dir = str(tmp_path / "fold_0_is")
+
+    def fake_run(argv, capture_output, text, timeout, encoding=None, errors=None):
+        # requested fees_pct is 0.055 (see _run_segment_kwargs default).
+        _write_synthetic_outputs_matching_argv(argv, fees_pct=0.5)
+        return subprocess.CompletedProcess(argv, returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr("backend_nautilus.analysis.wfo.fold_runner.subprocess.run", fake_run)
+
+    with pytest.raises(WfoError, match="fees_pct"):
+        run_segment(**_run_segment_kwargs(output_dir))
+
+
+def test_run_segment_returns_haircut_adjusted_total_pnl(tmp_path, monkeypatch):
+    """WU2: SegmentMetrics.total_pnl/total_pnl_pct come from the haircut-adjusted
+    figures (metrics.json["total_pnl_haircut"/"total_pnl_pct_haircut"]), and the
+    raw pre-haircut values survive on total_pnl_raw/total_pnl_pct_raw."""
+    output_dir = str(tmp_path / "fold_0_is")
+
+    def fake_run(argv, capture_output, text, timeout, encoding=None, errors=None):
+        _write_synthetic_outputs_matching_argv(
+            argv,
+            total_pnl=100.0,
+            total_pnl_pct=20.0,
+            total_pnl_haircut=97.5,
+            total_pnl_pct_haircut=19.5,
+            execution_haircut={
+                "per_side_pct": 0.01,
+                "roundtrip_bps": 2.0,
+                "cost_usdt": 2.5,
+                "model": "post_hoc_notional_bps",
+                "applies_to": "fitness_ranking",
+                "anomalous_rows": 0,
+            },
+        )
+        return subprocess.CompletedProcess(argv, returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr("backend_nautilus.analysis.wfo.fold_runner.subprocess.run", fake_run)
+
+    seg = run_segment(**_run_segment_kwargs(output_dir))
+
+    assert seg.total_pnl == 97.5
+    assert seg.total_pnl_pct == 19.5
+    assert seg.total_pnl_raw == 100.0
+    assert seg.total_pnl_pct_raw == 20.0
+    assert seg.haircut_roundtrip_bps == 2.0

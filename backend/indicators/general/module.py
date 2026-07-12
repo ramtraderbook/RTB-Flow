@@ -755,9 +755,34 @@ class GeneralModule(BaseIndicatorModule):
         if self._signal_engine is not None:
             ts_ms = net_data.get("timestamp")
             if ts_ms is None:
-                import time as _time
-                ts_ms = _time.time() * 1000
-            self._signal_engine.touch_source("top_traders", ts_ms)
+                # B6 fix: pin to the last processed trade's sim-time
+                # (`_last_trade_ts_s`, seconds -> ms) instead of wall-clock
+                # `time.time()`. This is VALUE-affecting: it feeds
+                # `touch_source()`'s freshness timestamp for the
+                # `top_traders` source, which staleness-gates `net_*`
+                # conditions. `_last_trade_ts_s` is set from real trade
+                # timestamps in BOTH backtest (sim-time replay) and live
+                # (Binance WS) — using wall-clock here in backtest would
+                # touch freshness at the WALL time the backtest happens to
+                # run, not the sim-time being replayed (CLAUDE.md Fidelity:
+                # single source of time = sim-time of the exchange).
+                if self._last_trade_ts_s == 0:
+                    # Cold-start guard: the REST net-positions poller can
+                    # land BEFORE the first trade is processed (no sim-time
+                    # established yet). Calling touch_source() with epoch-0
+                    # here would register "top_traders" as MAXIMALLY stale
+                    # (worse than skipping the touch entirely) — the source
+                    # gets a correct touch on the very next poll cycle once
+                    # _last_trade_ts_s is valid, so skipping is safe.
+                    self.logger.debug(
+                        "[NET-POSITIONS] cold-start: skipping touch_source "
+                        "'top_traders' — no sim-time yet (_last_trade_ts_s == 0)"
+                    )
+                    ts_ms = None
+                else:
+                    ts_ms = self._last_trade_ts_s * 1000
+            if ts_ms is not None:
+                self._signal_engine.touch_source("top_traders", ts_ms)
         if self._on_update:
             await self._on_update({"source": "net_positions", "indicators": net_data})
 

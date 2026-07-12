@@ -16,11 +16,14 @@ Planner gate modes:
 """
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Iterable, Literal, Sequence
 
 from backend_nautilus.signals.models import SignalCondition, Strategy
+
+logger = logging.getLogger(__name__)
 
 
 class PlannerMode(str, Enum):
@@ -83,6 +86,29 @@ IMPLICIT_CONTEXT_ACTORS: frozenset[str] = frozenset({
 
 DEPTH_MODULE = "depth"
 TECHNICAL_MODULE = "technical"
+
+# C2: keys that are ALWAYS None regardless of input data — structurally
+# inert, not merely feed-window-dependent. `refreshing_levels/active/side`
+# are unrecoverable-by-design from a $100-bucket source (ADR-0011,
+# stacking_actor.py `_UNRECOVERABLE_KEYS`); `dom_best_bid/dom_spread/
+# dom_spread_ticks` are unrecoverable-by-design from bucketed DOM (design D2,
+# depth_actor.py `_UNRECOVERABLE_KEYS`). These 6 keys route cleanly to a real
+# actor (never `unsupported`) yet carry ZERO signal in backtest — a strategy
+# whose ONLY depth references are inert keys reports mapped/VALIDATED
+# coverage while having no real depth signal at all. Kept as a distinct,
+# named set here (single source of truth for the planner-side honesty check)
+# rather than re-deriving it from each actor's private `_UNRECOVERABLE_KEYS`
+# tuple, since the planner must not import actor internals.
+_INERT_KEYS: frozenset[str] = frozenset({
+    "refreshing_levels", "refreshing_active", "refreshing_side",
+    "dom_best_bid", "dom_spread", "dom_spread_ticks",
+})
+
+_INERT_ONLY_DEPTH_WARNING: str = (
+    "actor_planner: every depth-actor-mapped indicator ref in this plan is a "
+    "structurally-None key (%s) — the plan reports mapped/VALIDATED depth "
+    "coverage but carries ZERO real depth signal (C2 mapped-but-inert gap)."
+)
 
 # The 11 canonical DOM key names DepthSnapshotActor actually publishes (8
 # recoverable + 3 None-with-warning, design D2). ONLY these exact keys map to
@@ -275,6 +301,34 @@ class ActorPlan:
             return 100.0
         return round((len(self.indicator_refs) - len(self.unsupported)) / total * 100, 1)
 
+    @property
+    def mapped_but_inert(self) -> list[IndicatorRef]:
+        """C2: the subset of `indicator_refs` that resolve to a real actor
+        (never `unsupported`) but are structurally-None keys (`_INERT_KEYS`)
+        — mapped coverage with zero real depth signal. Computed lazily from
+        `indicator_refs` rather than stored, so it stays correct for both
+        construction paths (COMPAT and non-COMPAT) without needing every
+        `ActorPlan(...)` call site to populate it explicitly.
+        """
+        return [ref for ref in self.indicator_refs if ref.key in _INERT_KEYS]
+
+    @property
+    def inert_only_depth_signal(self) -> bool:
+        """C2: True when EVERY indicator ref that maps to a depth actor
+        (`DEPTH_ACTORS`) is a structurally-None key. A strategy referencing
+        only `refreshing_active` (or any other `_INERT_KEYS` member) reports
+        mapped/VALIDATED depth coverage while carrying zero real depth
+        signal — this flags that gap so report/CLI consumers do not mistake
+        it for a validated depth reference. Empty (no depth-mapped refs at
+        all) returns False — nothing to warn about."""
+        depth_mapped_refs = [
+            ref for ref in self.indicator_refs
+            if _actors_for_ref(ref) & DEPTH_ACTORS
+        ]
+        if not depth_mapped_refs:
+            return False
+        return all(ref.key in _INERT_KEYS for ref in depth_mapped_refs)
+
     def coverage_summary(self) -> dict:
         return {
             "total_required": len(self.indicator_refs),
@@ -287,6 +341,9 @@ class ActorPlan:
             "unsupported_indicators": [
                 ref.key for ref in self.unsupported
             ],
+            "mapped_but_inert": len(self.mapped_but_inert),
+            "mapped_but_inert_indicators": [ref.key for ref in self.mapped_but_inert],
+            "inert_only_depth_signal": self.inert_only_depth_signal,
         }
 
     def to_metadata(self) -> dict:
@@ -302,6 +359,8 @@ class ActorPlan:
             "coverage_pct": self.coverage_pct,
             "actor_trust_tiers": self.actor_trust_tiers,
             "depth_actor_trust_tiers": self.depth_actor_trust_tiers,
+            "mapped_but_inert": [ref.key for ref in self.mapped_but_inert],
+            "inert_only_depth_signal": self.inert_only_depth_signal,
         }
 
     def actor_dependencies(self) -> dict:
@@ -414,13 +473,13 @@ def plan_for_strategies(
             compat_actors.append("StackingActor")
         if any("ExhaustionActor" in _actors_for_ref(ref) for ref in refs):
             compat_actors.append("ExhaustionActor")
-        return ActorPlan(
+        return _finalize_plan(ActorPlan(
             actors=compat_actors,
             indicator_refs=refs,
             implicit_actors=[actor for actor in FULL_ACTOR_ORDER if actor in IMPLICIT_CONTEXT_ACTORS],
             unsupported=unsupported,
             planner_mode=planner_mode,
-        )
+        ))
 
     actor_set: set[str] = set(IMPLICIT_CONTEXT_ACTORS if include_context else ())
     for ref in refs:
@@ -443,13 +502,27 @@ def plan_for_strategies(
     if "ExhaustionActor" in actor_set:
         ordered_actors.append("ExhaustionActor")
 
-    return ActorPlan(
+    return _finalize_plan(ActorPlan(
         actors=ordered_actors,
         indicator_refs=refs,
         implicit_actors=[actor for actor in FULL_ACTOR_ORDER if actor in IMPLICIT_CONTEXT_ACTORS],
         unsupported=unsupported,
         planner_mode=planner_mode,
-    )
+    ))
+
+
+def _finalize_plan(plan: ActorPlan) -> ActorPlan:
+    """C2: emit a one-shot planner warning when every depth-actor-mapped ref
+    in the plan is a structurally-None key (`_INERT_KEYS`) — the plan reports
+    mapped/VALIDATED depth coverage but carries zero real depth signal. Kept
+    as a single choke point so both `plan_for_strategies` construction paths
+    (COMPAT and non-COMPAT) get the same check without duplicating it."""
+    if plan.inert_only_depth_signal:
+        logger.warning(
+            _INERT_ONLY_DEPTH_WARNING,
+            sorted(ref.key for ref in plan.mapped_but_inert),
+        )
+    return plan
 
 
 def full_actor_plan() -> ActorPlan:

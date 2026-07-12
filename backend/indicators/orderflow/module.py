@@ -432,6 +432,21 @@ class OrderFlowModule(BaseIndicatorModule):
         if timeframe in ("5m", "15m", "1h"):
             _t0 = time.perf_counter()
             now_ts_s = self._last_trade_ts_s or None
+            # D2(b) fix (ported from Nautilus AggressiveActor.on_bar, self-
+            # exclusion, consistency with cvd/vpin percentile ranking): rank
+            # THIS bar's own activity against the PRIOR history BEFORE
+            # appending its own snapshot. snapshot_rolling_window() appends
+            # this window's own counts and rebuilds the sorted cache that
+            # get_percentile_stats() ranks against; calling it first (old
+            # order) made a bar rank against a history set that already
+            # contained an entry identical to itself, inflating the ranking
+            # denominator by one slot. Get the indicator snapshot FIRST
+            # (ranks vs prior-only history), THEN append/rebuild for future
+            # bars' ranking — publish the freshly self-excluded values right
+            # away so this bar-close moment reflects the correct percentile.
+            agg_indicators = self.aggressive.get_all_indicators(now_ts_s=now_ts_s)
+            for k, v in agg_indicators.items():
+                self._set(k, v)
             self.aggressive.snapshot_rolling_window(timeframe, now_ts_s=now_ts_s)
             self.sweep.snapshot_window(timeframe, now_ts_s=now_ts_s)
             self.trapped.snapshot_window(timeframe, now_ts_s=now_ts_s)

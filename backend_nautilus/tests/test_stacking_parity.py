@@ -175,7 +175,16 @@ class _RefStackingState:
         significant = [e for e in view if e["significant"]]
         sig_last = None
         if significant:
-            last = max(significant, key=lambda e: e["ts_event_ns"])
+            # C3: break ts_event_ns ties by preferring the LAST-appended
+            # event (mirrors stacking_actor.py's fix + Legacy's
+            # `reversed(list(self._events))` tie-break — see
+            # stacking_actor.py's `_publish` comment for the full
+            # rationale). A plain `max(..., key=ts_event_ns)` would keep
+            # the FIRST-appended event on a tie, diverging from the actor.
+            _, last = max(
+                enumerate(significant),
+                key=lambda pair: (pair[1]["ts_event_ns"], pair[0]),
+            )
             sig_last = {
                 "price": last["bucket_price"], "side": last["side"],
                 "qty": last["qty_added"], "timestamp": last["ts_event_ns"],

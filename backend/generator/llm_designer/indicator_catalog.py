@@ -70,6 +70,38 @@ _SKIP_EXACT = {
     "bar_stats_4h_history",
 }
 
+# ─── D1 fix: TRAPPED snapshot gap (4h/1D) — dead-key gate ────────────────────
+#
+# TRAPPED snapshot history (OrderFlowModule) only accumulates {5m, 15m, 1h}.
+# The pct/severity family below is therefore PERMANENTLY None on {4h, 1D} —
+# it is correctly ABSENT from semantic_catalog.yaml, but without this gate
+# it still survives into the persisted catalog_snapshot["allowed_catalog"]
+# because _should_skip_key() only filters by type/suffix/substring and never
+# saw these keys as structurally invalid (they ARE floats, just always None).
+# Do NOT add trapped_longs_active_* / trapped_shorts_active_* here — those
+# are computed every bar on all TFs and are correctly live.
+_TRAPPED_SNAPSHOT_GAP_BASES: frozenset[str] = frozenset({
+    "trapped_longs_count_pct",
+    "trapped_shorts_count_pct",
+    "trapped_volume_pct",
+    "trapped_severity",
+})
+_TRAPPED_SNAPSHOT_GAP_TFS: frozenset[str] = frozenset({"4h", "1D"})
+
+
+def _is_trapped_snapshot_gap(key: str) -> bool:
+    """True si `key` es un TRAPPED pct/severity en un TF sin snapshot history.
+
+    TRAPPED snapshot history solo cubre {5m, 15m, 1h} — 4h/1D quedan None para
+    siempre. No confundir con las flags ACTIVE (trapped_longs_active_4h, etc.),
+    que sí se computan bar a bar en todos los TFs y NO deben pasar por este gate.
+    """
+    for tf in _TRAPPED_SNAPSHOT_GAP_TFS:
+        suffix = f"_{tf}"
+        if key.endswith(suffix) and key[: -len(suffix)] in _TRAPPED_SNAPSHOT_GAP_BASES:
+            return True
+    return False
+
 # Backtest modes disponibles por módulo
 _MODULE_MODES: dict[str, list[str]] = {
     "general": ["fast", "precise", "full"],
@@ -438,7 +470,16 @@ def _is_computable_in_mode(
     Filtro indicador-level: usa `check_indicators_available` como única fuente
     de verdad. Garantiza que el Generator (manual/auto/LLM) NUNCA ofrezca un
     indicador que el gate del backtest después va a rechazar.
+
+    D1 fix: además, un pre-check local (`_is_trapped_snapshot_gap`) cierra el
+    gap de disponibilidad de trapped_*_pct_*/trapped_severity_* en {4h, 1D} —
+    ver comentario junto a `_TRAPPED_SNAPSHOT_GAP_BASES` arriba. Ese gap es
+    específico del catálogo del LLM Generator, no del gate genérico de
+    backtest, así que se resuelve acá en vez de en indicator_availability.py.
     """
+    if module == "orderflow" and _is_trapped_snapshot_gap(key):
+        return False
+
     from backend.backtest.indicator_availability import check_indicators_available
 
     trade_aware = backtest_mode in ("precise", "full")

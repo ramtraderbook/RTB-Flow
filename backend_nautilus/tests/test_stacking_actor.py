@@ -11,6 +11,8 @@ from __future__ import annotations
 import logging
 import re
 
+import pytest
+
 from backend_nautilus.data.depth_data import BucketedDepthSnapshot
 from backend_nautilus.indicators.depth.stacking_actor import (
     DEPTH_INDICATOR_THROTTLE_S,
@@ -79,6 +81,59 @@ def _snap_b(ts_ms: int) -> BucketedDepthSnapshot:
         ask_qtys=[3.0, 1.0, 1.0],
         mark_price=70250.0,
     )
+
+
+class TestSignificantLastTieBreak:
+    """C3: on a ts_event_ns tie (both events come from the SAME snapshot
+    publish), `stacking_significant_last` must resolve to the LAST-appended
+    event, matching Legacy `_calculate_indicators`
+    (backend/indicators/depth/stacking.py, `reversed(list(self._events))`,
+    first match = most-recently-appended). `BucketDeltaTracker._diff_side`
+    appends bid deltas before ask deltas (see bucket_delta_tracker.py), so a
+    snapshot with one significant delta on EACH side always ties on
+    ts_event_ns with the bid event appended first and the ask event
+    appended last.
+    """
+
+    def test_ask_event_wins_tie_when_appended_last(self):
+        registry = RegistryAdapter()
+        actor = StackingActor(registry=registry)
+
+        base_ts = 1_768_000_000_000
+        # Seed baseline — single bucket per side, below any significance floor.
+        actor.on_data(
+            _snapshot(
+                base_ts,
+                bid_prices=[70000.0], bid_qtys=[1.0],
+                ask_prices=[70300.0], ask_qtys=[1.0],
+                mark_price=70250.0,
+            )
+        )
+
+        # Second snapshot: bid delta=0.6, ask delta=0.7 — both >= SIG_FLOOR_BTC
+        # (0.5) via the len(side_deltas)<MIN_POPULATION fallback (1 delta per
+        # side), so BOTH are significant and share the same ts_event_ns.
+        # Insertion order (BucketDeltaTracker.update: bid side, then ask
+        # side) makes the ask event the LAST-appended.
+        throttle_ms = int(DEPTH_INDICATOR_THROTTLE_S * 1000) + 1
+        actor.on_data(
+            _snapshot(
+                base_ts + throttle_ms,
+                bid_prices=[70000.0], bid_qtys=[1.6],
+                ask_prices=[70300.0], ask_qtys=[1.7],
+                mark_price=70250.0,
+            )
+        )
+
+        last = registry.get("stacking_significant_last")
+        assert last is not None
+        assert last["side"] == "ask", (
+            f"Expected the LAST-appended (ask) event to win the ts tie, got "
+            f"side={last['side']!r} — this is the C3 first-vs-last max() bug "
+            f"if it fails."
+        )
+        assert last["price"] == 70300.0
+        assert last["qty"] == pytest.approx(0.7)
 
 
 class TestSeedThenDeltaPublishesElevenKeys:

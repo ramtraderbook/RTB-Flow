@@ -3,6 +3,16 @@
 Sin I/O, sin subprocess. Ver design.md Key Decision 3 (verdict math) y
 tasks.md Phase 2. Metric axis = net `total_pnl` (mirrors Step 2b's
 `_degradation` en `scripts/latency_stress_sweep.py`).
+
+WU2 update (fix/fill-fidelity-prompt6, C1/H4/H5/M1/M5): for a `nautilus_trade_fill`
+(native) run, `SegmentMetrics.total_pnl` read back by `fold_runner.run_segment` is
+now the post-hoc EXECUTION-HAIRCUT-ADJUSTED (fitness) PnL —
+`metrics.json["total_pnl_haircut"]` — not the raw venue-faithful figure. This is
+what makes the `slippage_5x` scenario multiplier (which previously had ZERO effect
+on native fills — `SimulatedExchange` ignores `--slippage-pct`) actually degrade
+`retention_pct`/`degradation_pct` below. The math in this module is UNCHANGED; only
+the meaning of the `total_pnl` values it consumes shifted. Raw pre-haircut PnL is
+still available on each `SegmentMetrics.total_pnl_raw` for audit, never used here.
 """
 
 from __future__ import annotations

@@ -16,6 +16,22 @@ logger = logging.getLogger(__name__)
 _RETRY_COUNT = 3
 _RETRY_DELAY = 2.0
 
+
+class MissingSimTimeError(ValueError):
+    """Se lanza cuando update_with_trade()/get_indicators() necesitan sim-time
+    pero no lo reciben.
+
+    FIDELITY: convierte un fallback silencioso a wall-clock (datetime.now())
+    en un error explícito. En backtest el sim-time llega siempre desde el
+    replay de aggTrades; en live, desde el WS de Binance — alcanzar este punto
+    sin sim-time indica un wiring bug en el caller, nunca una condición de
+    runtime válida. Duplicado deliberado del equivalente en
+    backend_nautilus/indicators/errors.py y en vwap.py de este mismo paquete —
+    sigue la convención ya usada por _VwapTapTracker/_ReclaimTracker en este
+    archivo (no acoplar los motores).
+    """
+
+
 # ─── _VwapTapTracker ──────────────────────────────────────────────────────────
 
 _VWAP_TAP_TOLERANCE = 5.0  # $5 (0.5 * 10.0 tick size from VP)
@@ -172,14 +188,30 @@ class MultiPeriodVWAPCalculator:
         # Acumulados VWAP semanal (actualizado por trade)
         self._cum_pv_weekly: float = 0.0
         self._cum_v_weekly: float = 0.0
+        # Legacy naive accumulator (Sigma p^2*v), kept ONLY for one-shot
+        # bootstrap compat (see _bootstrap_trade_M2). It keeps being
+        # incremented on every trade in update_with_trade() forever, but is
+        # dead weight post-bootstrap — only the West mu/M2 state above is
+        # actually consumed by _calc_trade_sd from that point on.
         self._cum_pv2_weekly: float = 0.0
         self._weekly_start: datetime | None = None
+        # West's incremental weighted variance state for the weekly period.
+        # W == self._cum_v_weekly (both track total qty since the last reset).
+        self._weekly_mu: float = 0.0
+        self._weekly_M2: float = 0.0
 
         # Acumulados VWAP mensual (actualizado por trade)
         self._cum_pv_monthly: float = 0.0
         self._cum_v_monthly: float = 0.0
+        # Legacy naive accumulator (Sigma p^2*v), kept ONLY for one-shot
+        # bootstrap compat (see _bootstrap_trade_M2) — dead weight after
+        # bootstrap, same as _cum_pv2_weekly above.
         self._cum_pv2_monthly: float = 0.0
         self._monthly_start: datetime | None = None
+        # West's incremental weighted variance state for the monthly period.
+        # W == self._cum_v_monthly (both track total qty since the last reset).
+        self._monthly_mu: float = 0.0
+        self._monthly_M2: float = 0.0
 
         # Deques para ventana deslizante de klines diarios
         self._klines_semiannual: deque[dict] = deque(maxlen=180)
@@ -271,6 +303,8 @@ class MultiPeriodVWAPCalculator:
         self._cum_pv_weekly = 0.0
         self._cum_v_weekly = 0.0
         self._cum_pv2_weekly = 0.0
+        self._weekly_mu = 0.0
+        self._weekly_M2 = 0.0
         self.vwap_weekly = None
         self._weekly_start = self._week_start(dt)
         self._weekly_period = self._week_key(dt)
@@ -283,6 +317,8 @@ class MultiPeriodVWAPCalculator:
         self._cum_pv_monthly = 0.0
         self._cum_v_monthly = 0.0
         self._cum_pv2_monthly = 0.0
+        self._monthly_mu = 0.0
+        self._monthly_M2 = 0.0
         self.vwap_monthly = None
         self._monthly_start = self._month_start(dt)
         self._monthly_period = self._month_key(dt)
@@ -454,18 +490,59 @@ class MultiPeriodVWAPCalculator:
     def _calc_deque_with_sd(d: deque) -> tuple[float | None, float]:
         """Calcula VWAP y desviación estándar ponderada por volumen desde un deque.
 
+        Uses West's one-pass incremental weighted variance instead of the
+        naive Σ(tp²·v)/Σv − vwap² form. At BTC price magnitude (~$95,000)
+        both terms of the naive form are ~9e9 while the true variance is
+        ~1e4 — float64 loses ~6 digits of precision to catastrophic
+        cancellation in that subtraction (the tell was the `variance > 0
+        else 0.0` clamp being hit routinely).
+
         Returns:
             Tupla (vwap, sd). sd es 0 si no hay suficiente datos o varianza <= 0.
         """
-        total_pv = sum(k["tp"] * k["volume"] for k in d)
-        total_v = sum(k["volume"] for k in d)
+        total_pv = 0.0
+        total_v = 0.0
+        mu = 0.0
+        M2 = 0.0
+        W = 0.0
+        for k in d:
+            v = k["volume"]
+            if v <= 0:
+                continue
+            tp = k["tp"]
+            total_pv += tp * v
+            total_v += v
+            w_new = W + v
+            delta = tp - mu
+            mu += (v / w_new) * delta
+            M2 += v * delta * (tp - mu)
+            W = w_new
         if total_v <= 0:
             return None, 0.0
         vwap = round(total_pv / total_v, 2)
-        total_tp_sq_v = sum(k["tp_sq_v"] for k in d)
-        variance = (total_tp_sq_v / total_v) - (vwap ** 2)
-        sd = round(variance ** 0.5, 2) if variance > 0 else 0.0
+        variance = M2 / W if W > 0 else 0.0
+        sd = round(variance ** 0.5, 2) if variance > 0.0 else 0.0
         return vwap, sd
+
+    @staticmethod
+    def _bootstrap_trade_M2(cum_pv2: float, cum_v: float, vwap: float) -> float:
+        """One-time bootstrap of M2 from an externally-seeded Σ(p²·v)/Σv accumulator.
+
+        Seed paths (initialize(), load_from_cached_klines()) set
+        _cum_pv2_weekly/_cum_pv2_monthly directly from a bounded batch of
+        klines, bypassing update_with_trade()'s incremental West update
+        entirely. This reconstructs M2 ONCE from that batch — a single-shot
+        two-pass calc over ~168-720 klines, NOT accumulated over thousands of
+        live trades (the actual source of the catastrophic cancellation this
+        fix targets). From the next trade onward, M2 accrues purely via
+        West's algorithm, so error never compounds beyond this one bootstrap
+        term. The `max(0.0, ...)` guard is now just a float-noise guard, not
+        a mask for systematic cancellation bias.
+        """
+        if cum_v <= 0:
+            return 0.0
+        variance = (cum_pv2 / cum_v) - (vwap ** 2)
+        return max(0.0, variance) * cum_v
 
     def _check_sd_band_taps(
         self,
@@ -494,15 +571,21 @@ class MultiPeriodVWAPCalculator:
             trade_timestamp_ms: Timestamp en milisegundos (para tap tracking).
         """
         self._current_price = trade_price
-        # En backtest los trades siempre vienen con timestamp del exchange.
-        # Si por algun motivo no llega, usamos el último visto (sim-time);
-        # en último caso fallback a wall-clock para no romper en live.
+        # En backtest los trades siempre vienen con timestamp del exchange
+        # (replay de aggTrades); en live, desde el WS de Binance. Si no llega
+        # y tampoco hay sim-time previo, es un wiring bug — fail loud en lugar
+        # de filtrar wall-clock al pipeline (rompería fidelity backtest↔live).
         if trade_timestamp_ms:
             now_s = trade_timestamp_ms / 1000
         elif self._last_ts_s > 0:
             now_s = self._last_ts_s
         else:
-            now_s = datetime.now(timezone.utc).timestamp()
+            raise MissingSimTimeError(
+                "MultiPeriodVWAPCalculator.update_with_trade() requiere "
+                "trade_timestamp_ms (sim-time) o un _last_ts_s previo. "
+                "Recibir 0/None en el primer trade indica un wiring bug, no "
+                "una condición de runtime válida."
+            )
         self._last_ts_s = now_s
         now_ms = int(now_s * 1000)
         last_taps = self._tap._last_tap_time
@@ -514,6 +597,32 @@ class MultiPeriodVWAPCalculator:
 
         # Weekly
         if self._weekly_start is not None:
+            # Bootstrap M2 once if this period's accumulators were seeded
+            # externally (initialize()/load_from_cached_klines()) before any
+            # trade went through this incremental West path.
+            if self._weekly_mu == 0.0 and self._weekly_M2 == 0.0 and self._cum_v_weekly > 0.0:
+                self._weekly_mu = self._cum_pv_weekly / self._cum_v_weekly
+                # Use the EXACT mean (self._weekly_mu, just computed above),
+                # NOT the published self.vwap_weekly (rounded to 2 decimals).
+                # At BTC magnitude (~$95k) the ±0.005 rounding error can
+                # introduce up to ±950 absolute error into the seeded
+                # variance (able to clamp it to 0 via the max(0.0, ...)
+                # guard in _bootstrap_trade_M2). This also removes the
+                # silent-wrong `or 0.0` fallback: if it ever fired with
+                # cum_v > 0 (shouldn't happen), it would publish SD≈$95000.
+                self._weekly_M2 = self._bootstrap_trade_M2(
+                    self._cum_pv2_weekly, self._cum_v_weekly, self._weekly_mu
+                )
+
+            # West's incremental weighted variance step (must run BEFORE
+            # self._cum_v_weekly is incremented below — W_new needs the
+            # pre-trade W).
+            w_new = self._cum_v_weekly + trade_qty
+            if w_new > 0:
+                delta_w = trade_price - self._weekly_mu
+                self._weekly_mu += (trade_qty / w_new) * delta_w
+                self._weekly_M2 += trade_qty * delta_w * (trade_price - self._weekly_mu)
+
             self._cum_pv_weekly += trade_price * trade_qty
             self._cum_v_weekly += trade_qty
             self._cum_pv2_weekly += trade_price * trade_price * trade_qty
@@ -524,8 +633,8 @@ class MultiPeriodVWAPCalculator:
                 last = last_taps.get("vwap_weekly", 0.0)
                 if abs(diff_w) <= _VWAP_TAP_TOLERANCE and (now_s - last) >= tap_cooldown:
                     last_taps["vwap_weekly"] = now_s
-                variance_w = (self._cum_pv2_weekly / self._cum_v_weekly) - (self.vwap_weekly ** 2)
-                sd_w = round(variance_w ** 0.5, 2) if variance_w > 0 else 0.0
+                variance_w = self._weekly_M2 / self._cum_v_weekly if self._cum_v_weekly > 0 else 0.0
+                sd_w = round(variance_w ** 0.5, 2) if variance_w > 0.0 else 0.0
                 if sd_w > 0:
                     diff_w_1 = abs(diff_w - sd_w)
                     if diff_w_1 <= _VWAP_TAP_TOLERANCE and (now_s - last_taps.get("vwap_weekly_1sd_upper", 0.0)) >= tap_cooldown:
@@ -549,6 +658,26 @@ class MultiPeriodVWAPCalculator:
 
         # Monthly
         if self._monthly_start is not None:
+            # Bootstrap M2 once if this period's accumulators were seeded
+            # externally (initialize()/load_from_cached_klines()) before any
+            # trade went through this incremental West path.
+            if self._monthly_mu == 0.0 and self._monthly_M2 == 0.0 and self._cum_v_monthly > 0.0:
+                self._monthly_mu = self._cum_pv_monthly / self._cum_v_monthly
+                # Exact mean, not the rounded published vwap_monthly — see
+                # weekly branch above for the rationale.
+                self._monthly_M2 = self._bootstrap_trade_M2(
+                    self._cum_pv2_monthly, self._cum_v_monthly, self._monthly_mu
+                )
+
+            # West's incremental weighted variance step (must run BEFORE
+            # self._cum_v_monthly is incremented below — W_new needs the
+            # pre-trade W).
+            w_new_m = self._cum_v_monthly + trade_qty
+            if w_new_m > 0:
+                delta_m0 = trade_price - self._monthly_mu
+                self._monthly_mu += (trade_qty / w_new_m) * delta_m0
+                self._monthly_M2 += trade_qty * delta_m0 * (trade_price - self._monthly_mu)
+
             self._cum_pv_monthly += trade_price * trade_qty
             self._cum_v_monthly += trade_qty
             self._cum_pv2_monthly += trade_price * trade_price * trade_qty
@@ -559,8 +688,8 @@ class MultiPeriodVWAPCalculator:
                 last = last_taps.get("vwap_monthly", 0.0)
                 if abs(diff_m) <= _VWAP_TAP_TOLERANCE and (now_s - last) >= tap_cooldown:
                     last_taps["vwap_monthly"] = now_s
-                variance_m = (self._cum_pv2_monthly / self._cum_v_monthly) - (self.vwap_monthly ** 2)
-                sd_m = round(variance_m ** 0.5, 2) if variance_m > 0 else 0.0
+                variance_m = self._monthly_M2 / self._cum_v_monthly if self._cum_v_monthly > 0 else 0.0
+                sd_m = round(variance_m ** 0.5, 2) if variance_m > 0.0 else 0.0
                 if sd_m > 0:
                     diff_m_1 = abs(diff_m - sd_m)
                     if diff_m_1 <= _VWAP_TAP_TOLERANCE and (now_s - last_taps.get("vwap_monthly_1sd_upper", 0.0)) >= tap_cooldown:
@@ -627,12 +756,16 @@ class MultiPeriodVWAPCalculator:
             logger.warning("Error actualizando VWAPs diarios: %s", exc)
 
     @staticmethod
-    def _calc_trade_sd(vwap: float | None, cum_pv2: float, cum_v: float) -> float:
-        """Calcula SD para períodos basados en trades."""
-        if vwap is None or cum_v <= 0:
+    def _calc_trade_sd(M2: float, W: float) -> float:
+        """Calcula SD para períodos basados en trades (West's incremental weighted variance).
+
+        Replaces the old naive Σ(p²·v)/Σv − vwap² form (see _bootstrap_trade_M2
+        for why that formula is only ever used once, at seed time).
+        """
+        if W <= 0:
             return 0.0
-        variance = (cum_pv2 / cum_v) - (vwap ** 2)
-        return round(variance ** 0.5, 2) if variance > 0 else 0.0
+        variance = M2 / W
+        return round(variance ** 0.5, 2) if variance > 0.0 else 0.0
 
     def get_indicators(self, current_price: float | None = None) -> dict:
         """Retorna todos los indicadores con desviaciones y posiciones.
@@ -647,7 +780,13 @@ class MultiPeriodVWAPCalculator:
         # vs is_active leído en wall-time, dando taps "siempre activos" o
         # "nunca activos" en backtest. Bug crítico para strategies que usen
         # vwap_*_tap como condition.
-        now_s = self._last_ts_s if self._last_ts_s > 0 else datetime.now(timezone.utc).timestamp()
+        if self._last_ts_s <= 0:
+            raise MissingSimTimeError(
+                "MultiPeriodVWAPCalculator.get_indicators() requiere que "
+                "update_with_trade() haya sido llamado al menos una vez con "
+                "sim-time válido."
+            )
+        now_s = self._last_ts_s
 
         def _deviation(vwap: float | None) -> tuple[float | None, str | None]:
             if vwap is None or vwap == 0 or price == 0:
@@ -657,8 +796,8 @@ class MultiPeriodVWAPCalculator:
             return dev, pos
 
         # Calcular SD para períodos basados en trades
-        sd_weekly = self._calc_trade_sd(self.vwap_weekly, self._cum_pv2_weekly, self._cum_v_weekly)
-        sd_monthly = self._calc_trade_sd(self.vwap_monthly, self._cum_pv2_monthly, self._cum_v_monthly)
+        sd_weekly = self._calc_trade_sd(self._weekly_M2, self._cum_v_weekly)
+        sd_monthly = self._calc_trade_sd(self._monthly_M2, self._cum_v_monthly)
 
         dev_w, pos_w = _deviation(self.vwap_weekly)
         dev_m, pos_m = _deviation(self.vwap_monthly)

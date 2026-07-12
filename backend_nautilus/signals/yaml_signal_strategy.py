@@ -871,6 +871,10 @@ class YAMLSignalStrategy(Strategy):
                     "market_mode": trade.get("market_mode", ""),
                     "duration_seconds": duration,
                     "position_size_usdt": self._native_position_size_usdt(trade),
+                    # Follow-up #2: rolling equity at entry (per-trade compounding
+                    # base for Sharpe/Sortino). None on legacy rows → metrics falls
+                    # back to initial_capital for that trade.
+                    "capital_at_entry": trade.get("capital_at_entry"),
                     "status": trade.get("status"),
                     "is_partial": bool(trade.get("is_partial", False)),
                     "source": trade.get("source"),
@@ -1598,7 +1602,9 @@ class YAMLSignalStrategy(Strategy):
 
         # B1: min_notional fail-closed, checked on the QUANTIZED qty. Binance
         # testnet/mainnet REJECTS an order whose notional (qty * price) is below
-        # the instrument's min_notional (10 USDT for BTCUSDT-PERP), but the
+        # the instrument's min_notional (the 100 USDT canonical floor enforced
+        # here via catalog_helpers.CANONICAL_BTCUSDT_MIN_NOTIONAL_USDT for
+        # BTCUSDT-PERP), but the
         # backtest/Sandbox SimulatedExchange would fill it — a backtest/paper vs
         # real divergence. Reject cleanly here (no order submitted, release the
         # locks, and — via the D1 move — do NOT consume the daily/cooldown
@@ -2435,6 +2441,14 @@ class YAMLSignalStrategy(Strategy):
                 "entry_position_id": fill.get("position_id"),
                 "status": "OPEN",
                 "source": "nautilus_order_filled",
+                # Follow-up #2: rolling equity at this trade's entry (the compounding
+                # base sizing already uses). Lets metrics compute per-trade-capital
+                # Sharpe/Sortino under compounding, complementing the fixed
+                # initial_capital base. Snapshotted here since _native_current_equity
+                # rolls forward on later closes. getattr guard: kernel-free test
+                # harnesses build the strategy via __new__ (no __init__) → attribute
+                # absent → None, and metrics falls back to initial_capital for the row.
+                "capital_at_entry": getattr(self, "_native_current_equity", None),
             }
             # C1: seed the VWAP notional accumulator Σ(price·qty) from the FIRST
             # entry-fill slice. Additional slices fold into it in
@@ -2924,6 +2938,7 @@ class YAMLSignalStrategy(Strategy):
             "entry_side": open_trade.get("entry_side"),
             "convergence_score": open_trade.get("convergence_score", 0),
             "market_mode": open_trade.get("market_mode", ""),
+            "capital_at_entry": open_trade.get("capital_at_entry"),  # follow-up #2: per-trade base
             "entry_client_order_id": open_trade.get("entry_client_order_id"),
             "entry_order_id": open_trade.get("entry_order_id"),
             "entry_position_id": open_trade.get("entry_position_id"),
@@ -3116,6 +3131,7 @@ class YAMLSignalStrategy(Strategy):
             "entry_side": open_trade.get("entry_side"),
             "convergence_score": open_trade.get("convergence_score", 0),
             "market_mode": open_trade.get("market_mode", ""),
+            "capital_at_entry": open_trade.get("capital_at_entry"),  # follow-up #2: per-trade base
             "entry_client_order_id": open_trade.get("entry_client_order_id"),
             "entry_order_id": open_trade.get("entry_order_id"),
             "entry_position_id": open_trade.get("entry_position_id"),
@@ -3656,7 +3672,10 @@ class YAMLSignalStrategy(Strategy):
         track the deepest peak-to-trough MTM dip. Backtest-only, deterministic
         (bar extremes are sim data); does NOT touch realized equity/PnL.
         """
-        ot = self._native_open_trade
+        # getattr guard: on_bar can be driven by kernel-free test harnesses that
+        # build the strategy via __new__ (skipping __init__), so the attribute may
+        # be absent — degrade to a no-op, same as "no open position".
+        ot = getattr(self, "_native_open_trade", None)
         if ot is None:
             return
         entry_price = self._native_float(ot.get("entry_price"))

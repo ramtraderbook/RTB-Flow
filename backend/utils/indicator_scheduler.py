@@ -30,6 +30,25 @@ _GIL_YIELD_CHECK_EVERY_TRADES = 64
 # [SCHED-TIMING] — log per-phase breakdown every N cycles (~2 min at 2s interval)
 _SCHED_TIMING_LOG_INTERVAL_CYCLES = 60
 
+# FIX 5 (indicators re-audit): minimum gap (wall-clock, diagnostic/logging
+# only — never a computed/published value, same exemption category as the
+# other scheduling probes in this file) between two consecutive
+# MissingSimTimeError observability logs, so a pathological trade stream
+# that raises on every single trade can't flood the log.
+_MISSING_SIM_TIME_LOG_INTERVAL_S = 30.0
+
+
+def _is_missing_sim_time_error(exc: BaseException) -> bool:
+    """Duck-types `MissingSimTimeError` by class name.
+
+    The Legacy engine deliberately duplicates this exception class per
+    sub-module (price_levels.py/volume_profile.py/vwap.py/
+    vwap_multiperiod.py — "no acoplar los engines", see their docstrings)
+    instead of sharing one import, so there is no single class to
+    `isinstance()` against here without importing every duplicate.
+    """
+    return type(exc).__name__ == "MissingSimTimeError"
+
 
 class IndicatorScheduler:
     """Acumula datos crudos en el event loop y computa fuera de él."""
@@ -100,6 +119,10 @@ class IndicatorScheduler:
         self._cycle_max_gil_hold_ms: float = 0.0  # máximo del ciclo en curso
         self._last_max_gil_hold_ms: float = 0.0   # máximo del ÚLTIMO ciclo (stats)
         self._window_max_gil_hold_ms: float = 0.0  # máximo de la ventana [SCHED-TIMING]
+
+        # FIX 5 (indicators re-audit): observability for MissingSimTimeError
+        # dropped trades (rate-limited log timestamp — diagnostic only).
+        self._missing_sim_time_last_log_ts: float = 0.0
 
     def push_depth(self, depth_data: dict) -> None:
         """Almacena solo el snapshot más reciente de depth."""
@@ -329,23 +352,69 @@ class IndicatorScheduler:
             # ── [SCHED-TIMING] Phase 1: Module 3.0 (General) ───────────────
             _p0 = time.perf_counter()
 
+            _missing_sim_time_dropped = 0
+
             if trades and self._depth_module and hasattr(self._depth_module, "process_trade_sync"):
                 for _i, trade in enumerate(trades):
-                    self._depth_module.process_trade_sync(trade)
+                    try:
+                        self._depth_module.process_trade_sync(trade)
+                    except Exception as exc:
+                        if not _is_missing_sim_time_error(exc):
+                            raise
+                        _missing_sim_time_dropped += 1
                     if _i % _GIL_YIELD_CHECK_EVERY_TRADES == 0:
                         self._maybe_yield()
 
             if trades and self._orderflow_module and hasattr(self._orderflow_module, "process_trade_sync"):
                 for _i, trade in enumerate(trades):
-                    self._orderflow_module.process_trade_sync(trade)
+                    try:
+                        self._orderflow_module.process_trade_sync(trade)
+                    except Exception as exc:
+                        if not _is_missing_sim_time_error(exc):
+                            raise
+                        _missing_sim_time_dropped += 1
                     if _i % _GIL_YIELD_CHECK_EVERY_TRADES == 0:
                         self._maybe_yield()
 
             if trades and self._general_module and hasattr(self._general_module, "process_trade_sync"):
                 for _i, trade in enumerate(trades):
-                    self._general_module.process_trade_sync(trade)
+                    try:
+                        self._general_module.process_trade_sync(trade)
+                    except Exception as exc:
+                        if not _is_missing_sim_time_error(exc):
+                            raise
+                        _missing_sim_time_dropped += 1
                     if _i % _GIL_YIELD_CHECK_EVERY_TRADES == 0:
                         self._maybe_yield()
+
+            # FIX 5 (indicators re-audit): MissingSimTimeError is now
+            # fail-loud from several value paths (see backend/indicators/
+            # general/{price_levels,volume_profile,vwap,vwap_multiperiod}.py).
+            # A mid-cycle raise from process_trade_sync() used to silently
+            # drop the REST of that trade batch for the affected module,
+            # surfacing only as one generic "IndicatorScheduler compute
+            # error" log at the _timer_loop level (no indication of WHICH
+            # trades were lost, or that it's a wiring bug rather than a
+            # transient runtime condition). Per-trade isolation here keeps
+            # the fail-loud CONTRACT (the underlying bug still needs fixing
+            # — this does NOT swallow it silently) while preventing one bad
+            # trade from taking down the rest of the batch, and makes the
+            # data loss observable via a rate-limited ERROR log naming it
+            # explicitly as a wiring bug. Any OTHER exception type still
+            # propagates unchanged (re-raised above) to _timer_loop's
+            # existing generic handler — this fix does not touch that path.
+            if _missing_sim_time_dropped > 0:
+                now_mono = time.monotonic()
+                if now_mono - self._missing_sim_time_last_log_ts >= _MISSING_SIM_TIME_LOG_INTERVAL_S:
+                    self._missing_sim_time_last_log_ts = now_mono
+                    logger.error(
+                        "[INDICATOR-SCHEDULER-WIRING-BUG] MissingSimTimeError dropped "
+                        "%d trade(s) this cycle across depth/orderflow/general modules "
+                        "— this is a WIRING BUG (a value path received a trade without "
+                        "valid sim-time), not a transient runtime condition. Rest of "
+                        "the batch was still processed (per-trade isolation).",
+                        _missing_sim_time_dropped,
+                    )
 
             if mark_price and self._general_module and hasattr(self._general_module, "process_mark_price_sync"):
                 self._general_module.process_mark_price_sync(mark_price)

@@ -676,8 +676,6 @@ class PeriodBoundaryTracker:
             "4h":  (4,  BarAggregation.HOUR),
             "1D":  (1,  BarAggregation.DAY),
         }
-        fallback_price = self._last_price.get("price", 95000.0)
-
         for tf in closed_tfs:
             # `self._period_start[tf]` already holds the NEW period's start
             # here, not the just-closed one's — `feed()` mutates it forward
@@ -696,13 +694,22 @@ class PeriodBoundaryTracker:
 
             acc = self._closed_accum.pop(tf, None)
             if acc is None:
-                # Should not happen in practice (a boundary only fires after
-                # at least one trade seeded the period) — degrade to a flat
-                # bar at the fallback price rather than crash.
-                o = h = l = c = fallback_price
-                v = 0.0
-            else:
-                o, h, l, c, v = acc["open"], acc["high"], acc["low"], acc["close"], acc["volume"]
+                # Per feed()'s docstring, this is UNREACHABLE through the
+                # normal feed()->emit_bars() flow: a boundary trade always
+                # re-seeds `_accum[tf]` before a close is reported, so
+                # `_closed_accum[tf]` is always populated by the time
+                # emit_bars() runs. Minting a flat bar at a hard-coded
+                # fallback price here would silently fabricate a fake
+                # $95k-ish bar for every downstream consumer (VWAP,
+                # TechnicalActor, PriceLevels, ...) instead of surfacing the
+                # caller-misuse bug loudly.
+                raise RuntimeError(
+                    f"emit_bars(tf={tf!r}) called with no closed accumulator "
+                    "(_closed_accum[tf] missing) — this should be unreachable "
+                    "via the normal feed()->emit_bars() flow; see "
+                    "PeriodBoundaryTracker.feed()'s docstring."
+                )
+            o, h, l, c, v = acc["open"], acc["high"], acc["low"], acc["close"], acc["volume"]
 
             bar = Bar(
                 bar_type=bar_type,
@@ -714,11 +721,31 @@ class PeriodBoundaryTracker:
                 ts_event=bar_ts_ns,
                 ts_init=bar_ts_ns,
             )
-            for actor in self._actors:
-                try:
-                    actor.on_bar(bar)
-                except Exception as exc:
-                    logger.debug("on_bar(%s, %s) error: %s", actor.__class__.__name__, tf, exc)
+            self._dispatch_bar(bar, tf)
+
+    def _dispatch_bar(self, bar: Any, tf: str) -> None:
+        """Fan `bar` out to every wired actor's `on_bar`, FAIL-LOUD.
+
+        Previously a raising actor was swallowed here (`except Exception:
+        logger.debug(...)`) — the run would "succeed" while that actor's
+        bar-driven indicators (VWAP, VwapMultiperiod, etc.) silently froze
+        for the rest of the replay. All actors still get a chance to run
+        (so one broken actor doesn't hide errors in the others), but any
+        failure(s) are collected and re-raised after the loop with the
+        offending actor class + TF attached, so a broken actor aborts the
+        run instead of producing corrupted-looking-clean output.
+        """
+        errors: List[tuple] = []
+        for actor in self._actors:
+            try:
+                actor.on_bar(bar)
+            except Exception as exc:
+                errors.append((actor.__class__.__name__, exc))
+        if errors:
+            details = "; ".join(f"{name}: {exc!r}" for name, exc in errors)
+            raise RuntimeError(
+                f"on_bar(tf={tf}) failed for {len(errors)} actor(s): {details}"
+            ) from errors[0][1]
 
     def flush_open_bars(self) -> None:
         """Emit a terminal bar for every TF with a still-open (never
@@ -784,11 +811,7 @@ class PeriodBoundaryTracker:
                 ts_event=bar_ts_ns,
                 ts_init=bar_ts_ns,
             )
-            for actor in self._actors:
-                try:
-                    actor.on_bar(bar)
-                except Exception as exc:
-                    logger.debug("on_bar(%s, %s) error: %s", actor.__class__.__name__, tf, exc)
+            self._dispatch_bar(bar, tf)
 
             # Consumed — guards against a defensive double-call re-emitting
             # the same terminal bar (this method is meant to run once, at

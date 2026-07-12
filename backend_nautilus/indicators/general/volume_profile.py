@@ -55,7 +55,16 @@ TIMEFRAMES_VP: dict[str, tuple[int, Literal["trade", "kline_1h", "kline_1d"], in
 }
 
 # Naked VPOC: máximo almacenado por timeframe
+# B2 fix: "4h" and "daily" (1D) are now INDEPENDENT storage categories (each
+# with its own FIFO + cap) — 4h closes 6x/day and was previously sharing one
+# FIFO(30) with 1D under a single "daily" bucket, so a burst of 4h VPOCs
+# would `pop(0)` out still-unvisited 1D naked VPOCs (fidelity bug: a 1D VPOC
+# should only be evicted by cap pressure from OTHER 1D VPOCs, never by a
+# faster-forming 4h one). The "naked_vpocs_daily" / "naked_vpoc_daily_tap"
+# PUBLIC output keys still fold 4h+daily together (unchanged external
+# contract) — only the internal storage/eviction is split.
 MAX_NAKED_VPOCS: dict[str, int] = {
+    "4h":      30,
     "daily":   30,
     "weekly":  12,
     "monthly":  6,
@@ -562,9 +571,14 @@ class NakedVPOCTracker:
 
     Cada VPOC tiene: price, timeframe, date_formed, age_days.
     Se limita el almacenamiento por timeframe:
-    - daily: max 30
+    - 4h: max 30 (FIFO independiente de "daily", ver B2 fix / MAX_NAKED_VPOCS)
+    - daily (1D): max 30 (FIFO independiente de "4h")
     - weekly: max 12
     - monthly: max 6
+
+    NOTA: el output público "naked_vpocs_daily" mergea las categorías
+    internas "4h" + "daily" (cada una con su propio cap de 30) — por lo
+    tanto ese output puede contener hasta 60 entradas, NO 30.
     """
 
     _TOLERANCE_BY_TF: dict[str, float] = {
@@ -578,6 +592,7 @@ class NakedVPOCTracker:
 
     def __init__(self) -> None:
         self._vpocs: dict[str, list[dict]] = {
+            "4h": [],
             "daily": [],
             "weekly": [],
             "monthly": [],
@@ -601,9 +616,11 @@ class NakedVPOCTracker:
             date_formed: Fecha de formación ISO.
             volume: Volumen total del perfil.
         """
-        # Clasificar por categoría para el límite
+        # Clasificar por categoría para el límite. B2 fix: "4h" and "1D" now
+        # get INDEPENDENT FIFOs (see MAX_NAKED_VPOCS comment) — a 4h VPOC
+        # can never evict a 1D one anymore, and vice versa.
         if timeframe in ("4h",):
-            category = "daily"  # 4h se agrupa con daily para storage
+            category = "4h"
         elif timeframe in ("1D",):
             category = "daily"
         elif timeframe in ("1W",):
@@ -663,8 +680,8 @@ class NakedVPOCTracker:
         Args:
             current_price: precio actual.
             now_ts_s: sim-time del momento del query (en segundos, epoch).
-                En backtest debe pasarse para que age_days sea sim-time.
-                Si None, cae a wall-clock (ok en live).
+                Requerido (>0) — el Actor siempre lo inyecta. Si es None/0
+                se lanza MissingSimTimeError (ya NO cae a wall-clock).
 
         Returns:
             Dict con price, timeframe, date_formed, distance_usd, age_days
@@ -1093,9 +1110,19 @@ class VolumeProfileCalculator:
 
         # ── Naked VPOCs ───────────────────────────────────────────────────────
         naked_by_cat = self._naked.get_all_by_category()
+        # B2 fix: internal storage splits "4h" and "daily" (1D) into
+        # independent FIFOs (each with its own cap, so one TF's eviction
+        # pressure never touches the other's naked VPOCs) — but the
+        # PUBLIC "naked_vpocs_daily" output key is unchanged and still
+        # folds both together, sorted chronologically by date_formed to
+        # match the pre-fix single-FIFO ordering.
+        _daily_merged = sorted(
+            naked_by_cat.get("daily", []) + naked_by_cat.get("4h", []),
+            key=lambda v: v["date_formed"],
+        )
         result["naked_vpocs_daily"] = [
             {**v, "age_days": self._calc_age_days(v["date_formed"])}
-            for v in naked_by_cat.get("daily", [])
+            for v in _daily_merged
         ]
         result["naked_vpocs_weekly"] = [
             {**v, "age_days": self._calc_age_days(v["date_formed"])}

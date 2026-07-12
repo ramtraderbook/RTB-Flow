@@ -18,6 +18,25 @@ from backend.utils.logger import get_logger
 
 logger = get_logger(__name__)
 
+
+class MissingSimTimeError(ValueError):
+    """Se lanza cuando get_nearest()/_calc_age_days() necesitan sim-time
+    para calcular age_days de un naked VPOC real, pero no lo reciben.
+
+    FIDELITY (B6): convierte el fallback silencioso a wall-clock
+    (datetime.now()) en un error explícito — SOLO cuando hay al menos un
+    naked VPOC real cuyo age_days sería VALUE-AFFECTING. `_current_ts_ms`
+    se setea siempre en la primera línea de `update_trade()`, así que en
+    operación normal (al menos 1 trade procesado) esto nunca dispara; solo
+    es alcanzable en un cold-start genuino (naked VPOCs restaurados de
+    SQLite via load_history() pero cero trades procesados aún en esta
+    sesión) — un wiring/timing bug del caller, no una condición de runtime
+    válida. Duplicado deliberado del equivalente en
+    backend/indicators/general/vwap.py, backend/indicators/general/
+    price_levels.py y backend_nautilus/indicators/errors.py — no acoplar
+    los motores/módulos.
+    """
+
 # ─── Constantes ───────────────────────────────────────────────────────────────
 TICK_SIZE = 10.0         # Bin de $10
 VALUE_AREA_PCT = 0.70    # 70% del volumen para VAH/VAL
@@ -54,7 +73,17 @@ TIMEFRAMES_VP: dict[str, tuple[int, Literal["trade", "kline_1h", "kline_1d"], in
 }
 
 # Naked VPOC: máximo almacenado por timeframe
+# B2 fix (ported from Nautilus): "4h" and "daily" (1D) are INDEPENDENT
+# storage categories (each with its own FIFO + cap) — 4h closes 6x/day and
+# used to share one FIFO(30) with 1D under a single "daily" bucket, so a
+# burst of 4h VPOCs would `pop(0)` out still-unvisited 1D naked VPOCs
+# (fidelity bug: a 1D VPOC should only be evicted by cap pressure from
+# OTHER 1D VPOCs, never by a faster-forming 4h one). The "naked_vpocs_daily"
+# PUBLIC output key still folds 4h+daily together (unchanged external
+# contract) — only the internal storage/eviction is split, so that merged
+# output can now hold up to 60 entries (30+30), not 30.
 MAX_NAKED_VPOCS: dict[str, int] = {
+    "4h":      30,
     "daily":   30,
     "weekly":  12,
     "monthly":  6,
@@ -556,9 +585,14 @@ class NakedVPOCTracker:
 
     Cada VPOC tiene: price, timeframe, date_formed, age_days.
     Se limita el almacenamiento por timeframe:
-    - daily: max 30
+    - 4h: max 30 (FIFO independiente de "daily", ver B2 fix / MAX_NAKED_VPOCS)
+    - daily (1D): max 30 (FIFO independiente de "4h")
     - weekly: max 12
     - monthly: max 6
+
+    NOTA: el output público "naked_vpocs_daily" mergea las categorías
+    internas "4h" + "daily" (cada una con su propio cap de 30) — por lo
+    tanto ese output puede contener hasta 60 entradas, NO 30.
     """
 
     _TOLERANCE_BY_TF: dict[str, float] = {
@@ -572,6 +606,7 @@ class NakedVPOCTracker:
 
     def __init__(self) -> None:
         self._vpocs: dict[str, list[dict]] = {
+            "4h": [],
             "daily": [],
             "weekly": [],
             "monthly": [],
@@ -595,9 +630,11 @@ class NakedVPOCTracker:
             date_formed: Fecha de formación ISO.
             volume: Volumen total del perfil.
         """
-        # Clasificar por categoría para el límite
+        # Clasificar por categoría para el límite. B2 fix (ported from
+        # Nautilus): "4h" and "1D" get INDEPENDENT FIFOs (see MAX_NAKED_VPOCS
+        # comment) — a 4h VPOC can never evict a 1D one anymore, and vice versa.
         if timeframe in ("4h",):
-            category = "daily"  # 4h se agrupa con daily para storage
+            category = "4h"
         elif timeframe in ("1D",):
             category = "daily"
         elif timeframe in ("1W",):
@@ -657,8 +694,9 @@ class NakedVPOCTracker:
         Args:
             current_price: precio actual.
             now_ts_s: sim-time del momento del query (en segundos, epoch).
-                En backtest debe pasarse para que age_days sea sim-time.
-                Si None, cae a wall-clock (ok en live).
+                Requerido (>0) cuando hay al menos un naked VPOC — el
+                caller siempre lo inyecta. Si es None/0 se lanza
+                MissingSimTimeError (ya NO cae a wall-clock).
 
         Returns:
             Dict con price, timeframe, date_formed, distance_usd, age_days
@@ -671,13 +709,24 @@ class NakedVPOCTracker:
         nearest = min(all_vpocs, key=lambda v: abs(current_price - v["price"]))
         distance = abs(current_price - nearest["price"])
 
-        # FIDELITY: usar now_ts_s (sim-time) si lo provee el caller.
+        # B6 fix: FIDELITY requiere now_ts_s (sim-time) — hay un naked VPOC
+        # real acá, así que age_days es VALUE-AFFECTING. Un fallback
+        # silencioso a datetime.now() acá reproduciría exactamente el bug
+        # que este mismo módulo ya documentó y arregló para _calc_age_days
+        # (age_days absurdo en backtest si el caller no lo inyecta).
+        if now_ts_s is None or now_ts_s <= 0:
+            raise MissingSimTimeError(
+                "VolumeProfileCalculator.get_nearest() requiere now_ts_s "
+                "(sim-time) > 0 cuando hay al menos un naked VPOC — el "
+                "caller siempre lo inyecta desde current_ts_ms/1000 tras el "
+                "primer trade procesado; recibir None/0 con VPOCs presentes "
+                "indica un wiring bug (cold-start antes del primer trade "
+                "con VPOCs restaurados de SQLite), no una condición de "
+                "runtime válida."
+            )
         try:
             formed = datetime.fromisoformat(nearest["date_formed"].replace("Z", "+00:00"))
-            if now_ts_s is not None and now_ts_s > 0:
-                now_dt = datetime.fromtimestamp(now_ts_s, tz=timezone.utc)
-            else:
-                now_dt = datetime.now(timezone.utc)
+            now_dt = datetime.fromtimestamp(now_ts_s, tz=timezone.utc)
             age_days = (now_dt - formed).days
         except (ValueError, TypeError):
             age_days = 0
@@ -1084,9 +1133,19 @@ class VolumeProfileCalculator:
 
         # ── Naked VPOCs ───────────────────────────────────────────────────────
         naked_by_cat = self._naked.get_all_by_category()
+        # B2 fix (ported from Nautilus): internal storage splits "4h" and
+        # "daily" (1D) into independent FIFOs (each with its own cap, so
+        # one TF's eviction pressure never touches the other's naked
+        # VPOCs) — but the PUBLIC "naked_vpocs_daily" output key is
+        # unchanged and still folds both together, sorted chronologically
+        # by date_formed to match the pre-fix single-FIFO ordering.
+        _daily_merged = sorted(
+            naked_by_cat.get("daily", []) + naked_by_cat.get("4h", []),
+            key=lambda v: v["date_formed"],
+        )
         result["naked_vpocs_daily"] = [
             {**v, "age_days": self._calc_age_days(v["date_formed"])}
-            for v in naked_by_cat.get("daily", [])
+            for v in _daily_merged
         ]
         result["naked_vpocs_weekly"] = [
             {**v, "age_days": self._calc_age_days(v["date_formed"])}
@@ -1151,13 +1210,29 @@ class VolumeProfileCalculator:
         sim-time del backtest, dando edades absurdas (ej: VPOC formado
         en sim 2025-01-01, leído en sim 2025-03-15, daba 500 días si el
         backtest se corría en wall 2026-05).
+
+        B6 fix: this method is only ever called from a naked-VPOC list
+        comprehension in get_indicators() (i.e. only when a REAL naked VPOC
+        exists), so age_days here is always VALUE-AFFECTING — silently
+        falling back to datetime.now() would reintroduce exactly the bug
+        this docstring already describes. `self._current_ts_ms` is always
+        set on the first line of update_trade(), so this only raises in a
+        genuine cold-start (VPOCs restored from SQLite before any trade has
+        been processed this session) — a wiring/timing bug, not a valid
+        runtime condition.
         """
+        if self._current_ts_ms <= 0:
+            raise MissingSimTimeError(
+                "VolumeProfileCalculator._calc_age_days() requiere "
+                "self._current_ts_ms > 0 (seteado por update_trade() en su "
+                "primera línea) cuando hay un naked VPOC real a reportar — "
+                "recibir 0 indica cold-start antes del primer trade "
+                "procesado con VPOCs ya restaurados de SQLite, no una "
+                "condición de runtime válida."
+            )
         try:
             formed = datetime.fromisoformat(date_formed.replace("Z", "+00:00"))
-            if self._current_ts_ms > 0:
-                now_dt = datetime.fromtimestamp(self._current_ts_ms / 1000, tz=timezone.utc)
-            else:
-                now_dt = datetime.now(timezone.utc)
+            now_dt = datetime.fromtimestamp(self._current_ts_ms / 1000, tz=timezone.utc)
             return (now_dt - formed).days
         except (ValueError, TypeError):
             return 0

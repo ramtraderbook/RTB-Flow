@@ -37,6 +37,16 @@ _FITNESS_ATTRS = {
     "profit_factor": "profit_factor",
     "calmar_ratio": "calmar_ratio",
 }
+# WU2 note (fix/fill-fidelity-prompt6, C1/H4/H5/M1/M5): none of the three
+# candidate fitness metrics above are total_pnl-based — they are ratio metrics
+# computed by BacktestMetrics.calculate from the raw (venue-faithful) trade
+# ledger and are NOT adjusted by the WU1 post-hoc execution haircut (unlike
+# `SegmentMetrics.total_pnl`/`total_pnl_pct`, which ARE haircut-adjusted for a
+# `nautilus_trade_fill` segment — see fold_runner.py::run_segment). So a
+# `--fitness-metric sharpe_ratio|profit_factor|calmar_ratio` Optuna study today
+# optimizes on execution-cost-blind ratios while `report.py`'s decay math (which
+# defaults to `total_pnl_pct`) IS execution-cost-aware. Making the ratio metrics
+# haircut-consistent too is a documented deferred follow-up.
 
 
 def _fitness_value(seg: SegmentMetrics, fitness_metric: str) -> float:
