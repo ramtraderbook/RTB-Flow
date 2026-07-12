@@ -2880,8 +2880,19 @@ class YAMLSignalStrategy(Strategy):
         closed_fraction = (
             closed_qty / original_entry_qty if original_entry_qty > 0.0 else 0.0
         )
-        partial_entry_fee = original_entry_fee * closed_fraction
-        remaining_entry_fee = max(original_entry_fee - partial_entry_fee, 0.0)
+        # F-4 (RONDA 5): NT realizes the FULL entry commission at the position's
+        # FIRST close (Position.realized_pnl nets it there), so a leg's pnl_net
+        # already carries the full entry fee on the first-closed leg and none on
+        # later legs. Attribute the entry_fee FIELD the same way — full to the
+        # first-closed leg, 0 to the remainder — so pnl_gross = pnl_net + entry_fee
+        # + exit_fee reconstructs the true price gross per leg (the old proportional
+        # split understated the first leg's gross and overstated the remainder's).
+        # DISPLAY-ONLY: per-leg money (pnl_net) is the realized delta, independent
+        # of this field; Σ entry_fee across legs is conserved either way. First
+        # close ⇔ this leg's baseline is 0.0 (open_trade never had a prior partial).
+        _first_close = self._native_float(open_trade.get("_partial_pnl_baseline")) == 0.0
+        partial_entry_fee = original_entry_fee if _first_close else 0.0
+        remaining_entry_fee = 0.0
 
         # New OPEN leg for the surviving quantity (entry-side fields copied from the
         # original row before it is mutated into the closed leg below).
@@ -3065,8 +3076,12 @@ class YAMLSignalStrategy(Strategy):
         closed_fraction = (
             closed_qty / original_entry_qty if original_entry_qty > 0.0 else 0.0
         )
-        partial_entry_fee = original_entry_fee * closed_fraction
-        remaining_entry_fee = max(original_entry_fee - partial_entry_fee, 0.0)
+        # F-4 (RONDA 5): full entry fee to the first-closed leg, 0 to later legs —
+        # matches NT's full-entry-commission-at-first-close so pnl_gross reconstructs
+        # per leg. Display-only; see the twin note in _record_native_partial_close.
+        _first_close = self._native_float(open_trade.get("_partial_pnl_baseline")) == 0.0
+        partial_entry_fee = original_entry_fee if _first_close else 0.0
+        remaining_entry_fee = 0.0
 
         # Leg PnL from the strategy-tracked cumulative realized (pre-full-close),
         # NOT a live post-mutation Position read (mem #2471 reverted that mistake).
@@ -3621,7 +3636,20 @@ class YAMLSignalStrategy(Strategy):
         try:
             return float(left) + float(right)
         except (TypeError, ValueError):
-            return right
+            # F-11 (RONDA 5): a non-plain-float side (e.g. a Money string
+            # "0.90 USDT") must NOT silently DROP the accumulated `left` — that
+            # would keep only the LAST slice's fee on a multi-slice exit. Salvage
+            # both sides via _native_float (which parses Money strings) so the sum
+            # is preserved; unparsable pieces degrade to 0.0 loudly.
+            salvaged = YAMLSignalStrategy._native_float(
+                left
+            ) + YAMLSignalStrategy._native_float(right)
+            logger.warning(
+                "[native] _sum_native_values non-float operand (left=%r right=%r) "
+                "→ salvaged sum %.8f",
+                left, right, salvaged,
+            )
+            return salvaged
 
     @staticmethod
     def _native_float(value: Any) -> float:
