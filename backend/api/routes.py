@@ -161,10 +161,21 @@ async def get_hot_path_health() -> dict:
         }
 
     issues: list[str] = []
+    # C2: gatear sobre el peak RECIENTE (ventana con decay), no solo el
+    # instantáneo — el sampler de 100ms sobreescribe `current_lag_ms` con
+    # casi-0 ~100ms después de terminar un stall, así que un stall real de
+    # ≥5s que terminó 150ms antes del poll era invisible para el gate.
+    lag_signal_ms = max(
+        float(event_loop.get("current_lag_ms", 0.0) or 0.0),
+        float(event_loop.get("recent_max_lag_ms", 0.0) or 0.0),
+    )
     if not event_loop.get("running", True):
         issues.append("Event loop lag probe inactivo")
-    elif event_loop.get("current_lag_ms", 0.0) > 5000.0:
-        issues.append(f"Event loop lag: {event_loop['current_lag_ms']}ms")
+    elif lag_signal_ms > 5000.0:
+        issues.append(
+            f"Event loop lag: {lag_signal_ms}ms (peak reciente, "
+            f"ventana {event_loop.get('recent_window_s', '?')}s)"
+        )
 
     if scheduler_stats and scheduler_last_cycle_age_s is not None and scheduler_last_cycle_age_s > 10.0:
         issues.append(f"Scheduler stale: {scheduler_last_cycle_age_s}s")
