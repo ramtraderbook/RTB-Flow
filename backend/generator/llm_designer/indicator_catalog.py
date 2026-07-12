@@ -110,6 +110,13 @@ _NAUTILUS_ONLY_BRIDGE_NAMES: dict[str, str] = {
     "trade_velocity_rate": "orderflow",
     "trade_velocity_z": "orderflow",
     "trade_velocity_bucket_count": "orderflow",
+    # ADR-0013 (sweep-follow-through) — SweepDetector.on_bar_close_ft(), motor
+    # Nautilus-only (backend_nautilus/indicators/orderflow/sweep.py). El
+    # SweepDetector legacy no implementa follow-through — sin este bridge
+    # nunca aparecería en el menú del LLM aunque use_nautilus=True lo compute.
+    "sweep_follow_through_5m": "orderflow",
+    "sweep_follow_through_15m": "orderflow",
+    "sweep_follow_through_1h": "orderflow",
     # change: module-33-technical-audit-hardening (finding #10) — Módulo 3.3
     # TechnicalIndicatorsActor. 129 claves Nautilus-only en total: 26 keys x 5
     # TFs = 130 (incluye adx/macd_signal/macd_hist agregadas por

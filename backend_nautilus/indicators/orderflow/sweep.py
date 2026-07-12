@@ -1,9 +1,12 @@
 """SweepDetector — Detecta barridas agresivas de liquidez en el orderbook."""
 from __future__ import annotations
+import logging
 from collections import deque
 import time  # noqa: F401 — referenced by wall-clock-leak parity tests via monkeypatch
 
 from backend_nautilus.indicators.errors import MissingSimTimeError
+
+logger = logging.getLogger(__name__)
 
 # ── Parámetros de detección ────────────────────────────────────────────────────
 SWEEP_WINDOW_MS  = 100    # ms — ventana de agrupación de trades
@@ -28,6 +31,15 @@ SWEEP_SNAPSHOT_HISTORY = {
 }
 
 SWEEP_ACTIVE_WINDOW_MS = 30_000  # un sweep permanece "activo" en indicadores 30 segundos
+
+# ── Follow-through (ADR-0013) ──────────────────────────────────────────────────
+# sweep_follow_through_{tf} = sign · (close[T+K] − close[T]) / close[T] · 100
+# K=3 cerradas velas fijo cross-TF (ver ADR-0013 §1). LAGGING por diseño: el
+# valor publicado en la vela T describe un sweep cuya ventana K ya cerró
+# (origin bar <= T-K) — nunca la vela de origen ni ninguna vela dentro de su
+# ventana llevan el precio futuro. Mecanismo de causalidad en §2 del ADR.
+SWEEP_FT_K = 3
+SWEEP_FT_TFS = ("5m", "15m", "1h")
 
 # ── Techos de memoria fail-safe de las ventanas deslizantes de sweeps ─────────
 # NO son el bound real: el cutoff temporal (_clean_windows) poda por timestamp en
@@ -103,6 +115,20 @@ class SweepDetector:
         }
         self._last_snap_ts: dict[str, float] = {tf: 0.0 for tf in SWEEP_SNAPSHOT_HISTORY}
 
+        # ── Follow-through state (ADR-0013) ──────────────────────────────────
+        # _ft_candidate[tf]: best-score sweep registrado desde el último cierre
+        #   de barra de ese TF (se limpia en cada on_bar_close_ft).
+        # _ft_pending[tf]: deque de sweeps enrolados esperando su cierre T+K
+        #   (maxlen=K — nunca puede haber más de K pendientes concurrentes,
+        #   ver ADR-0013 §3 "New sweep before previous resolved").
+        # _ft_last[tf]: último valor RESUELTO (hold-last, None hasta la
+        #   primera resolución o tras un restart — sin seed, sin decay).
+        self._ft_candidate: dict[str, dict | None] = {tf: None for tf in SWEEP_FT_TFS}
+        self._ft_pending: dict[str, deque] = {
+            tf: deque(maxlen=SWEEP_FT_K) for tf in SWEEP_FT_TFS
+        }
+        self._ft_last: dict[str, float | None] = {tf: None for tf in SWEEP_FT_TFS}
+
     # ── Detección en tiempo real ───────────────────────────────────────────────
 
     def add_trade(self, trade: dict) -> dict | None:
@@ -155,6 +181,15 @@ class SweepDetector:
         self._window_1h.append(entry)
         self._last_sweep = sweep
         self._last_sweep_ts = ts_ms
+
+        # Follow-through candidate capture (ADR-0013 §2, O(1)): best-score
+        # sweep since the last bar close, per TF. Cleared/enrolled at the
+        # next on_bar_close_ft(tf, ...) call — NOT here (causality: the
+        # sweep only becomes a pending window at ITS origin bar's close).
+        for tf in SWEEP_FT_TFS:
+            cand = self._ft_candidate[tf]
+            if cand is None or sweep["score"] > cand["score"]:
+                self._ft_candidate[tf] = {"direction": sweep["direction"], "score": sweep["score"]}
 
     def _clean_windows(self, ts_ms: float) -> None:
         """Limpia entradas antiguas de las ventanas deslizantes."""
@@ -266,6 +301,87 @@ class SweepDetector:
             "avg_score":  sum(scores) / len(scores) if scores else 0.0,
         })
         self._last_snap_ts[window] = now_ts
+
+    # ── Follow-through: resolve-then-enroll (ADR-0013 §2) ─────────────────────
+
+    def on_bar_close_ft(self, tf: str, close_price: float, now_ts_s: float | None) -> None:
+        """Resuelve pendings + enrola el candidato de follow-through al cierre de barra `tf`.
+
+        Debe llamarse desde on_bar del Actor ANTES de get_all_indicators()/publish,
+        para cada TF en SWEEP_FT_TFS, con el close de ESA barra. Orden estricto
+        (ADR-0013 §2): 1) resolve — decrementa bars_remaining de cada pending,
+        cualquiera que llegue a 0 resuelve con el close de ESTA barra; 2) enroll —
+        si hay candidato, lo empuja a pending con ref_close=close_price (el close
+        de la barra de origen) y limpia el candidato.
+
+        Causalidad: un pending recién enrolado con bars_remaining=K NUNCA puede
+        resolver en esta misma llamada (K>=1) — solo pendings YA existentes
+        (decrementados desde llamadas anteriores) pueden alcanzar 0 acá. El
+        valor publicado en la vela T por lo tanto siempre describe un sweep de
+        origen <= T-K, nunca la vela T misma.
+        """
+        if now_ts_s is None:
+            raise MissingSimTimeError(
+                "SweepDetector.on_bar_close_ft() requiere now_ts_s (sim-time). "
+                "El Actor siempre lo inyecta desde bar.ts_event — recibir "
+                "None indica un wiring bug, no una condición de runtime válida."
+            )
+        if tf not in SWEEP_FT_TFS:
+            return
+
+        # 1) Resolve — decrementar bars_remaining; recolectar resueltos en
+        #    orden FIFO (orden de iteración del deque = orden de enrolamiento).
+        pending = self._ft_pending[tf]
+        still_pending: deque = deque(maxlen=SWEEP_FT_K)
+        resolved: list[dict] = []
+        for pend in pending:
+            pend["bars_remaining"] -= 1
+            if pend["bars_remaining"] <= 0:
+                resolved.append(pend)
+            else:
+                still_pending.append(pend)
+        self._ft_pending[tf] = still_pending
+
+        for pend in resolved:
+            sign = 1.0 if pend["direction"] == "BUY" else -1.0
+            ref_close = pend["ref_close"]
+            if ref_close <= 0:
+                # Defensivo: un close real de BTC nunca es <= 0 — esto es
+                # inalcanzable en producción, pero evita división por cero
+                # si algún día llega un ref_close corrupto (convención del
+                # repo: manejar división por cero gracefully). Se salta la
+                # resolución (mantiene hold-last del valor previo).
+                continue
+            value = sign * (close_price - ref_close) / ref_close * 100.0
+            # Última resolución en orden FIFO gana la publicación de esta barra.
+            self._ft_last[tf] = value
+
+        # 2) Enroll — el candidato capturado desde el último cierre (si hay)
+        #    entra a pending con ref_close = ESTE close (la vela de origen).
+        cand = self._ft_candidate[tf]
+        if cand is not None:
+            pending_q = self._ft_pending[tf]
+            if len(pending_q) >= SWEEP_FT_K:
+                # El invariante "a lo sumo 1 enroll por cierre de barra"
+                # garantiza que este deque(maxlen=K) nunca debería llenarse
+                # antes de un append (ver ADR-0013 §3). Si esto dispara, hay
+                # una regresión de wiring en on_bar_close_ft() que llamaría
+                # más de una vez por cierre — fail-loud en vez de dejar que
+                # el maxlen descarte un sweep pendiente en silencio.
+                logger.warning(
+                    "SweepDetector._ft_pending[%s] ya está lleno (K=%d) al "
+                    "enrolar un nuevo candidato — posible violación del "
+                    "invariante 'una llamada por cierre de barra' (ADR-0013 "
+                    "§3); el deque(maxlen=K) va a descartar el pending más "
+                    "viejo en silencio.",
+                    tf, SWEEP_FT_K,
+                )
+            pending_q.append({
+                "direction": cand["direction"],
+                "ref_close": close_price,
+                "bars_remaining": SWEEP_FT_K,
+            })
+            self._ft_candidate[tf] = None
 
     # ── Análisis por ventana ───────────────────────────────────────────────────
 
@@ -391,4 +507,9 @@ class SweepDetector:
             "sweep_percentile_5m":  pct_5m,
             "sweep_percentile_15m": pct_15m,
             "sweep_percentile_1h":  pct_1h,
+
+            # Follow-through (ADR-0013): lagging, causal, hold-last-resolved.
+            "sweep_follow_through_5m":  self._ft_last["5m"],
+            "sweep_follow_through_15m": self._ft_last["15m"],
+            "sweep_follow_through_1h":  self._ft_last["1h"],
         }

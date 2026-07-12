@@ -97,6 +97,12 @@ _ORDERFLOW_TRADE_ONLY_PREFIXES: frozenset[str] = frozenset({
     # Cuando hay datos, el replay inyecta eventos via process_liquidation() y
     # los indicadores se computan normalmente. Ver check_indicators_available().
     "liq_",
+    # sweep_follow_through_{tf} (ADR-0013) — SOLO existe en el motor Nautilus
+    # (backend_nautilus/indicators/orderflow/sweep.py on_bar_close_ft()). El
+    # SweepDetector legacy (este módulo) NO implementa follow-through — no
+    # se agrega a _ORDERFLOW_TRADE_AWARE_UNLOCKED: debe permanecer bloqueado
+    # incluso en modo trade-aware, porque este engine nunca lo produce.
+    "sweep_follow_through_",
 })
 
 # En modo trade-aware, estos indicadores de orderflow dejan de ser trade-only
