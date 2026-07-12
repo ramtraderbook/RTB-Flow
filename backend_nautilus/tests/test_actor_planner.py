@@ -1129,3 +1129,85 @@ def test_coverage_summary_and_metadata_expose_inert_fields():
     assert summary["inert_only_depth_signal"] is True
     assert meta["mapped_but_inert"] == ["refreshing_active"]
     assert meta["inert_only_depth_signal"] is True
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# FU-4 — sat_on_bid/sat_on_offer semantic-drift warning (Legacy PassiveAbsorption
+# vs Nautilus StackingActor stacking-volume). Both map cleanly to StackingActor
+# (never `unsupported`) so a naive consumer of validation_status/coverage_pct
+# alone would see no signal that the underlying VALUES diverge between engines.
+# ══════════════════════════════════════════════════════════════════════════════
+
+def test_sat_on_bid_strategy_emits_semantic_drift_warning(caplog):
+    """A strategy referencing sat_on_bid must trigger the Legacy/Nautilus
+    semantic-drift WARNING at plan-finalization time."""
+    import logging
+
+    strat = _strategy(_cond("depth", "sat_on_bid"))
+    with caplog.at_level(logging.WARNING, logger="backend_nautilus.backtest.actor_planner"):
+        plan_for_strategies([strat], mode="precise", planner_mode=PlannerMode.WARN)
+
+    warnings = [r for r in caplog.records if "semantics DIFFER" in r.getMessage()]
+    assert len(warnings) == 1, f"Expected exactly one semantic-drift warning, got {caplog.records}"
+    assert "sat_on_bid" in warnings[0].getMessage()
+
+
+def test_sat_on_offer_strategy_emits_semantic_drift_warning(caplog):
+    """Same warning fires for sat_on_offer (the other half of the pair)."""
+    import logging
+
+    strat = _strategy(_cond("depth", "sat_on_offer"))
+    with caplog.at_level(logging.WARNING, logger="backend_nautilus.backtest.actor_planner"):
+        plan_for_strategies([strat], mode="precise", planner_mode=PlannerMode.WARN)
+
+    warnings = [r for r in caplog.records if "semantics DIFFER" in r.getMessage()]
+    assert len(warnings) == 1
+    assert "sat_on_offer" in warnings[0].getMessage()
+
+
+def test_sat_on_bid_and_offer_together_emit_single_combined_warning(caplog):
+    """Referencing both keys in one plan must emit exactly ONE warning that
+    names both keys, not one per key."""
+    import logging
+
+    strat = _strategy(
+        _cond("depth", "sat_on_bid"),
+        _cond("depth", "sat_on_offer"),
+    )
+    with caplog.at_level(logging.WARNING, logger="backend_nautilus.backtest.actor_planner"):
+        plan_for_strategies([strat], mode="precise", planner_mode=PlannerMode.WARN)
+
+    warnings = [r for r in caplog.records if "semantics DIFFER" in r.getMessage()]
+    assert len(warnings) == 1
+    msg = warnings[0].getMessage()
+    assert "sat_on_bid" in msg
+    assert "sat_on_offer" in msg
+
+
+def test_plan_without_sat_keys_does_not_emit_semantic_drift_warning(caplog):
+    """A plan that never references sat_on_bid/sat_on_offer must stay
+    silent — no false positives on the common stacking-only case."""
+    import logging
+
+    strat = _strategy(_cond("depth", "stacking_bid_volume_5m"))
+    with caplog.at_level(logging.WARNING, logger="backend_nautilus.backtest.actor_planner"):
+        plan_for_strategies([strat], mode="precise", planner_mode=PlannerMode.WARN)
+
+    warnings = [r for r in caplog.records if "semantics DIFFER" in r.getMessage()]
+    assert warnings == []
+
+
+def test_sat_on_bid_warning_does_not_change_routing_or_promotability():
+    """The warning is observability-only: actor routing, coverage, and
+    promotability for a sat_on_bid/sat_on_offer plan must be identical to
+    before this fix (StackingActor mapped, VALIDATED coverage, not
+    promotable due to SCREENING tier — same as any other StackingActor key)."""
+    strat = _strategy(_cond("depth", "sat_on_bid"), _cond("depth", "sat_on_offer"))
+    plan = plan_for_strategies([strat], mode="precise", planner_mode=PlannerMode.WARN)
+
+    assert "StackingActor" in plan.actors
+    assert plan.unsupported == []
+    assert plan.validation_status == "VALIDATED"
+    assert plan.coverage_pct == 100.0
+    assert plan.is_promotable is False  # StackingActor is SCREENING-tier
+    assert plan.inert_only_depth_signal is False  # sat_on_bid/offer are NOT inert keys

@@ -6,19 +6,9 @@ import math
 from datetime import datetime, timezone
 from enum import Enum
 
+from backend.indicators.errors import MissingSimTimeError
 
-class MissingSimTimeError(ValueError):
-    """Se lanza cuando initialize_from_klines()/update() necesitan sim-time
-    pero no lo reciben.
-
-    FIDELITY (B6): convierte un fallback silencioso a wall-clock
-    (datetime.now()) en un error explícito. En backtest, ts_ms llega siempre
-    desde el replay/klines históricos; en live, desde el WS de Binance —
-    alcanzar este punto sin sim-time indica un wiring bug en el caller,
-    nunca una condición de runtime válida. Duplicado deliberado del
-    equivalente en backend/indicators/general/vwap.py y
-    backend_nautilus/indicators/errors.py — no acoplar los motores/módulos.
-    """
+__all__ = ["MissingSimTimeError", "PriceLevelTracker"]
 
 
 PERIODS = ["daily", "weekly", "monthly", "quarterly", "semiannual", "annual"]
