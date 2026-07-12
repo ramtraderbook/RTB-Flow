@@ -1665,6 +1665,7 @@ class YAMLSignalStrategy(Strategy):
                 instrument_id=self._instrument_id,
                 order_side=side,
                 quantity=qty,
+                tags=["RTB-LEG:entry"],
             )
             self._record_submitted_client_order_id(order)
             self.submit_order(order)
@@ -1841,6 +1842,7 @@ class YAMLSignalStrategy(Strategy):
                     instrument_id=self._instrument_id, order_side=exit_side,
                     quantity=sl_qty, trigger_price=inst.make_price(float(sl_level)),
                     trigger_type=TriggerType.LAST_PRICE, reduce_only=True,
+                    tags=["RTB-LEG:stop_loss"],
                 )
                 try:
                     self.submit_order(sl)
@@ -1868,6 +1870,7 @@ class YAMLSignalStrategy(Strategy):
                     instrument_id=self._instrument_id, order_side=exit_side,
                     quantity=tp1_qty, price=inst.make_price(float(tp1_level)),
                     reduce_only=True,
+                    tags=["RTB-LEG:take_profit_1"],
                 )
                 try:
                     self.submit_order(tp1)
@@ -1892,6 +1895,7 @@ class YAMLSignalStrategy(Strategy):
                         instrument_id=self._instrument_id, order_side=exit_side,
                         quantity=tp2_qty, price=inst.make_price(float(tp2_level)),
                         reduce_only=True,
+                        tags=["RTB-LEG:take_profit_2"],
                     )
                     try:
                         self.submit_order(tp2)
@@ -2251,6 +2255,7 @@ class YAMLSignalStrategy(Strategy):
                 order_side=side,
                 quantity=qty,
                 reduce_only=True,
+                tags=[f"RTB-LEG:exit:{exit_signal.reason}"],
             )
             self._record_submitted_client_order_id(order)
             self.submit_order(order)
@@ -2721,6 +2726,7 @@ class YAMLSignalStrategy(Strategy):
                 order_side=close_side,
                 quantity=qty,
                 reduce_only=True,
+                tags=["RTB-LEG:flatten_overfill"],
             )
         except Exception as exc:  # pragma: no cover - defensive
             logger.critical(
@@ -3545,6 +3551,7 @@ class YAMLSignalStrategy(Strategy):
                 order_side=side,
                 quantity=qty,
                 reduce_only=True,
+                tags=[f"RTB-LEG:exit:{pending.get('reason')}"],
             )
             self._record_submitted_client_order_id(order)
             self.submit_order(order)
