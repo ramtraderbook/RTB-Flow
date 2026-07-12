@@ -26,6 +26,17 @@ def _always(value):
     return fn
 
 
+def _fresh_beat(pid: int, age_s: int = 30) -> dict:
+    """Keys de heartbeat frescas para ``pid`` — desde A2-006 un PID python vivo
+    SIN latido parseable ya no es HEALTHY (es SUSPECT_STALE), así que los tests
+    de caminos sanos deben proveer un latido plausible."""
+    beat = datetime.now(timezone.utc) - timedelta(seconds=age_s)
+    return {
+        "supervisor_heartbeat_pid": pid,
+        "supervisor_heartbeat_at": beat.isoformat(timespec="seconds"),
+    }
+
+
 class TestDecideMatrix:
     def test_no_state_returns_launch_no_state(self):
         assert wd.decide(None, datetime.now(timezone.utc), _always(True)) == wd.LAUNCH_NO_STATE
@@ -34,7 +45,7 @@ class TestDecideMatrix:
         assert wd.decide({}, datetime.now(timezone.utc), _always(True)) == wd.LAUNCH_NO_STATE
 
     def test_pid_alive_returns_healthy(self):
-        state = {"supervisor_pid": 4242}
+        state = {"supervisor_pid": 4242, **_fresh_beat(4242)}
         assert wd.decide(state, datetime.now(timezone.utc), _always(True)) == wd.HEALTHY
 
     def test_pid_alive_with_1h_old_beat_escalates_suspect_stale(self):
@@ -69,7 +80,7 @@ class TestDecideMatrix:
         # supervisor.py::_coerce_positive_int NO tiene guard especial para bool
         # (int(True) == 1, positivo) — el watchdog mantiene la MISMA semántica
         # a propósito (mirror exacto, no una regla más estricta inventada acá).
-        state = {"supervisor_pid": True}
+        state = {"supervisor_pid": True, **_fresh_beat(1)}  # int(True) == 1
         assert wd.decide(state, datetime.now(timezone.utc), _always(True)) == wd.HEALTHY
 
 
@@ -237,7 +248,9 @@ class TestSpawnSupervisor:
 
     def test_healthy_never_spawns(self, monkeypatch, tmp_path):
         state_path = tmp_path / "supervisor_state.json"
-        state_path.write_text(json.dumps({"supervisor_pid": 4242}), encoding="utf-8")
+        state_path.write_text(
+            json.dumps({"supervisor_pid": 4242, **_fresh_beat(4242)}), encoding="utf-8",
+        )
         monkeypatch.setattr(wd, "LOGS_DIR", tmp_path)
         monkeypatch.setattr(wd, "STATE_PATH", state_path)
         monkeypatch.setattr(wd, "LAUNCH_LOCK_PATH", tmp_path / "watchdog_launch.lock")
@@ -296,7 +309,11 @@ class TestIntentionalStopMarker:
 
     def test_marker_with_alive_pid_is_still_healthy(self):
         # Un supervisor VIVO manda sobre el marker (el marker solo evita relanzar).
-        state = {"supervisor_pid": 4242, "supervisor_intentionally_stopped": True}
+        state = {
+            "supervisor_pid": 4242,
+            "supervisor_intentionally_stopped": True,
+            **_fresh_beat(4242),
+        }
         assert wd.decide(state, datetime.now(timezone.utc), _always(True)) == wd.HEALTHY
 
     def test_dead_pid_without_marker_still_launches(self):
@@ -346,7 +363,7 @@ class TestPidIdentity:
         assert wd.decide(state, now, probe) == wd.HEALTHY
 
     def test_alive_pythonw_image_is_also_python(self):
-        state = {"supervisor_pid": 4242}
+        state = {"supervisor_pid": 4242, **_fresh_beat(4242)}
         assert wd.decide(state, datetime.now(timezone.utc), _always((True, "pythonw.exe"))) == wd.HEALTHY
 
     def test_alive_non_python_image_is_foreign_and_launches(self):
@@ -386,8 +403,44 @@ class TestPidIdentity:
     def test_bare_bool_probe_stays_backward_compatible(self):
         # Sonda legacy que retorna bool pelado (sin imagen) → sin evidencia de
         # identidad, no se declara foreign.
-        state = {"supervisor_pid": 4242}
+        state = {"supervisor_pid": 4242, **_fresh_beat(4242)}
         assert wd.decide(state, datetime.now(timezone.utc), _always(True)) == wd.HEALTHY
+
+    def test_alive_python_with_no_beat_is_suspect_stale(self):
+        # A2-006: vivo + imagen python pero SIN heartbeat rastreable — no se
+        # puede probar que es nuestro (un supervisor vivo SIEMPRE stampea su
+        # latido en _stamp_session_boot) ni que es ajeno → SUSPECT_STALE, jamás
+        # HEALTHY para siempre (el falso-sano original de C2 sobrevivía acá).
+        state = {"supervisor_pid": 4242}
+        assert (
+            wd.decide(state, datetime.now(timezone.utc), _always((True, "python.exe")))
+            == wd.SUSPECT_STALE
+        )
+
+    def test_alive_python_with_corrupt_beat_is_suspect_stale(self):
+        # A2-006: un timestamp no parseable es justamente un artefacto
+        # post-outage — debe escalar, no leerse como sano.
+        state = {
+            "supervisor_pid": 4242,
+            "supervisor_heartbeat_pid": 4242,
+            "supervisor_heartbeat_at": "garbage-not-a-timestamp",
+        }
+        assert (
+            wd.decide(state, datetime.now(timezone.utc), _always((True, "python.exe")))
+            == wd.SUSPECT_STALE
+        )
+
+    def test_alive_python_with_mismatched_beat_pid_is_suspect_stale(self):
+        # A2-006: heartbeat de OTRO pid — no hay latido atribuible al rastreado.
+        state = {
+            "supervisor_pid": 4242,
+            "supervisor_heartbeat_pid": 9999,
+            "supervisor_heartbeat_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        }
+        assert (
+            wd.decide(state, datetime.now(timezone.utc), _always((True, "python.exe")))
+            == wd.SUSPECT_STALE
+        )
 
     def test_suspect_stale_never_spawns(self, monkeypatch, tmp_path):
         now = datetime.now(timezone.utc)
@@ -685,7 +738,13 @@ class TestIndeterminateEscalation:
         with caplog.at_level(logging.DEBUG, logger="rtb-watchdog"):
             for _ in range(wd.INDETERMINATE_ESCALATE_AFTER - 1):
                 wd.run_once(dry_run=False)
-            # Una pasada determinada (HEALTHY) corta la racha.
+            # Una pasada determinada (HEALTHY) corta la racha. Desde A2-006 un
+            # HEALTHY exige latido fresco parseable → escribirlo en el estado.
+            state_path = wd.STATE_PATH
+            state_path.write_text(
+                json.dumps({"supervisor_pid": 4242, **_fresh_beat(4242)}),
+                encoding="utf-8",
+            )
             monkeypatch.setattr(wd, "_pid_liveness_probe", _always((True, "python.exe")))
             assert wd.run_once(dry_run=False) == wd.HEALTHY
             monkeypatch.setattr(wd, "_pid_liveness_probe", _always((None, None)))

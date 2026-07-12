@@ -258,7 +258,9 @@ def decide(state, now: datetime, pid_liveness) -> str:
                                   marker en ``_stamp_session_boot``).
         HEALTHY                — el PID rastreado está confirmadamente vivo,
                                   con imagen python (o sin identidad conocida)
-                                  y sin latido fósil. NO se actúa, aunque el
+                                  y con un latido rastreable no-fósil (A2-006:
+                                  sin latido parseable NO hay HEALTHY — eso es
+                                  SUSPECT_STALE). NO se actúa, aunque el
                                   heartbeat esté algo viejo (un loop
                                   vivo-pero-atascado no es cosa del watchdog
                                   matarlo — eso es del supervisor mismo / de
@@ -271,10 +273,11 @@ def decide(state, now: datetime, pid_liveness) -> str:
                                   (C2 — jamás se mata nada; solo se deja de
                                   tratar al ocupante como nuestro loop).
         SUSPECT_STALE          — PID vivo con imagen python pero latido más
-                                  viejo que el margen de disown: no se puede
-                                  PROBAR que es ajeno (podría ser un loop
-                                  colgado nuestro) → no lanzar, pero el caller
-                                  escala con ERROR (C2).
+                                  viejo que el margen de disown, O sin latido
+                                  atribuible (ausente/no parseable/de otro pid
+                                  — A2-006): no se puede PROBAR que es ajeno
+                                  (podría ser un loop colgado nuestro) → no
+                                  lanzar, pero el caller escala con ERROR (C2).
         REFUSE_INDETERMINATE   — la liveness no se pudo determinar, o el state
                                   file existe pero es ilegible (W5). Nunca
                                   lanzar a ciegas: mismo espíritu fail-closed
@@ -302,8 +305,14 @@ def decide(state, now: datetime, pid_liveness) -> str:
         # C2b: python vivo pero latido fósil (más allá del margen de disown,
         # ~4x la ventana churn-safe) → o el PID lo reciclo OTRO python, o el
         # loop lleva colgado muchísimo. No probado ajeno → no lanzar, escalar.
+        # A2-006: un latido AUSENTE/no parseable/de otro pid (beat_age None)
+        # tampoco es HEALTHY — un supervisor vivo SIEMPRE stampea su heartbeat
+        # en _stamp_session_boot y lo refresca cada iteración, así que "python
+        # vivo sin latido atribuible" es la firma de un PID reciclado por otro
+        # python o de un estado corrupto post-outage. No se puede probar ajeno
+        # (no lanzar) ni nuestro (no callar) → SUSPECT_STALE (ERROR fuerte).
         beat_age = _heartbeat_age_s(state, now)
-        if beat_age is not None and beat_age > HEARTBEAT_DISOWN_STALE_S:
+        if beat_age is None or beat_age > HEARTBEAT_DISOWN_STALE_S:
             return SUSPECT_STALE
         return HEALTHY
     if liveness is None:
@@ -542,10 +551,12 @@ def run_once(dry_run: bool = False) -> str:
         # arriesga split-brain), pero tampoco lo tratamos como sano en
         # silencio mientras los recorders no graban.
         logger.error(
-            "PID %s figura vivo (imagen python) pero su heartbeat tiene %ss — "
-            "posible PID reciclado por otro python o loop colgado hace mucho. "
-            "El watchdog NO lanza sobre un python vivo no identificable: "
-            "intervención manual requerida (supervisor.py status / stop / start).",
+            "PID %s figura vivo (imagen python) pero su heartbeat tiene %ss "
+            "(n/a = ausente/no parseable/de otro pid — A2-006) — posible PID "
+            "reciclado por otro python, loop colgado hace rato o estado corrupto "
+            "post-outage. El watchdog NO lanza sobre un python vivo no "
+            "identificable: intervención manual requerida "
+            "(supervisor.py status / stop / start).",
             tracked_pid, beat_age_str,
         )
         return decision
