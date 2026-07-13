@@ -2600,7 +2600,9 @@ class StrategyIterator:
                         # dicts never carry the *_haircut keys → identical to
                         # the raw value, unchanged behavior.
                         "profit_factor": _m.get("profit_factor_haircut", _m.get("profit_factor")),
-                        "win_rate": _m.get("win_rate"),
+                        # fill-fidelity R4 fix: same prefer-with-fallback pattern
+                        # as profit_factor/net_profit/sharpe above.
+                        "win_rate": _m.get("win_rate_haircut", _m.get("win_rate")),
                         "max_drawdown_pct": _m.get("max_drawdown_pct"),
                         "total_trades": _m.get("total_trades"),
                         "net_profit": _m.get("total_pnl_haircut", _m.get("total_pnl")),

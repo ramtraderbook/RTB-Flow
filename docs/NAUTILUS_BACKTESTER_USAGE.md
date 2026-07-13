@@ -331,13 +331,26 @@ in `metrics.json`:
   (`returns.adjusted_pnl_net`), so bootstrap CIs, Monte Carlo ruin probability, and DSR/PBO are
   now haircut-aware too.
 
-**DECLARED RESIDUAL (both consumers, intentional, conservative-by-construction):** any term
-derived from the **equity curve** itself — drawdown, stagnation score, and the Calmar-ratio
-denominator in the Generator's composite fitness score (45%+ of that composite's weight) —
-stays computed on the RAW (non-haircut) equity curve. Synthesizing a haircut-adjusted equity
-curve is out of scope for this round. This is conservative, not optimistic: since the haircut
-only ever LOWERS PnL, using the raw equity curve for drawdown/stagnation/Calmar never overstates
-robustness relative to using a (hypothetical) haircut-adjusted curve.
+**DECLARED RESIDUAL (both consumers, intentional, bounded but OPTIMISTIC — corrected fill-fidelity R4):**
+any term derived from the **equity curve** itself — drawdown, stagnation score, and the
+Calmar-ratio denominator in the Generator's composite fitness score (45%+ of that composite's
+weight) — stays computed on the RAW (non-haircut) equity curve. Synthesizing a haircut-adjusted
+equity curve was re-evaluated in fill-fidelity R4 and not implemented (the per-trade haircut cost
+and the native ledger's equity snapshots don't align cleanly — a single trade with a TP1 partial
+can produce more than one equity snapshot — without risking a wrong drawdown figure), so it
+remains out of scope.
+
+Earlier revisions of this note claimed this residual was "conservative, not optimistic." That
+claim was mathematically wrong and has been corrected: with a non-decreasing cumulative haircut
+cost `c(t)`, the true haircut-adjusted drawdown satisfies `DD_adj(t) >= DD_raw(t)` for every
+prefix — i.e. the raw drawdown **understates** the true post-haircut drawdown, it never overstates
+it. So the RAW-equity-curve terms (dd_score/stag_score/the ret_dd_ratio denominator) are
+**optimistic**, not conservative, relative to a fully haircut-adjusted computation. They ARE
+smaller than the pre-R4 numbers (the numerators became haircut-aware in WU2), which is
+"conservative vs. the prior status quo" — but that is a different claim from "conservative in
+absolute terms," and the residual optimism against the true haircut-adjusted curve is real,
+bounded (haircut cost is small relative to notional in typical runs), and currently undisclosed
+per-run (no `max_drawdown_pct_haircut` key is emitted).
 
 > The legacy `native_avg_entry_fill_delta` / `native_avg_exit_fill_delta` (raw USD price deltas) are kept for back-compat but are sign-naive — they mix long/short adversity and cancel it out. Prefer the direction-aware bps block. These metrics do **not** apply to Cribado/screening (`SCREENING`) reports, which never claim execution fidelity.
 

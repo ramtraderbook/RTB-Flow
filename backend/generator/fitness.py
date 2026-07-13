@@ -23,7 +23,11 @@ Mapeo desde BacktestMetrics.calculate():
   max_drawdown_pct       → max_drawdown_pct (BacktestMetrics lo guarda POSITIVO → se niega)
   max_drawdown_abs       → usado internamente para ret_dd_ratio
   total_trades           → total_trades
-  win_rate               → win_rate
+  win_rate_haircut (si presente) → win_rate; si no, win_rate → win_rate
+      (fill-fidelity R4 fix: prefer-with-fallback, mismo patron que
+      net_profit/profit_factor. win_rate alimenta el reporte Y el filtro
+      eliminatorio min_win_rate -- haircut puede convertir ganadores chicos
+      en perdedores, asi que el filtro debe ser haircut-aware en runs NATIVE.)
   avg_trade              → avg_trade_pnl
   max_consecutive_losses → max_consecutive_losses
   avg_win / avg_loss     → payout_ratio (avg_loss es negativo en BacktestMetrics)
@@ -32,16 +36,32 @@ Mapeo desde BacktestMetrics.calculate():
   sortino_ratio_haircut (si presente) → sortino; si no, sortino_ratio → sortino (idem, solo display)
   avg_duration_seconds   → avg_duration_minutes (÷60)
 
-  DEUDA DECLARADA (residual honesto, WU2): ret_dd_ratio (30% del fitness_score,
-  vía rdr_score) usa net_profit (YA haircut-aware) pero divide por
-  max_dd_abs — que sigue RAW — y stag_score/dd_score (45% combinado del peso:
-  25% anti-stagnation + 20% anti-drawdown) derivan de max_dd_pct/equity_curve,
-  también RAW. Ajustarlos requeriría sintetizar una equity curve
-  haircut-adjusted (reescribir contabilidad ya auditada) — fuera de scope de
-  WU2. Como el haircut SOLO reduce PnL, un drawdown crudo es conservador/
-  neutral, nunca optimista, así que dejar esos términos RAW no infla el score.
-  Cribado/compat runs no tienen ninguna key *_haircut → comportamiento
-  byte-idéntico al previo a WU1/WU2 (misma garantía de siempre).
+  DEUDA DECLARADA (residual honesto, WU2, corregido fill-fidelity R4): ret_dd_ratio
+  (30% del fitness_score, vía rdr_score) usa net_profit (YA haircut-aware) pero
+  divide por max_dd_abs — que sigue RAW — y stag_score/dd_score (45% combinado
+  del peso: 25% anti-stagnation + 20% anti-drawdown) derivan de
+  max_dd_pct/equity_curve, también RAW.
+
+  CORRECCIÓN (R4 — la formulación previa era matemáticamente FALSA): con un
+  costo de haircut acumulado c(t) NO decreciente, el drawdown verdadero
+  haircut-adjusted DD_adj(t) >= DD_raw(t) para CUALQUIER prefijo (el drawdown
+  crudo SUBESTIMA el drawdown real post-haircut, nunca lo sobreestima). Por lo
+  tanto dd_score/stag_score/el denominador de ret_dd_ratio, que usan la equity
+  curve RAW, son OPTIMISTAS respecto de un cálculo completamente
+  haircut-adjusted — NO "conservadores/nunca optimistas" como decía esta nota
+  antes. SÍ son más bajos que pre-R4 (los numeradores ahora son
+  haircut-aware), pero eso es "conservador vs. el status quo anterior", no
+  "conservador en términos absolutos". El residual queda ACOTADO (el costo de
+  haircut es chico relativo al notional en la mayoría de los casos) pero es
+  real y no se cierra acá: sintetizar una equity curve haircut-adjusted
+  requeriría alinear el costo por-trade (`execution_haircut_per_trade`, una
+  fila por TRADE) contra los equity snapshots del ledger nativo
+  (`_native_ledger.equity_snapshots`, potencialmente varios snapshots por
+  trade en un TP1 parcial) sin tocar la contabilidad ya auditada — evaluado
+  en fill-fidelity R4 y NO implementado por no quedar limpiamente aditivo;
+  ver docs/NAUTILUS_BACKTESTER_USAGE.md para el detalle. Cribado/compat runs
+  no tienen ninguna key *_haircut → comportamiento byte-idéntico al previo a
+  WU1/WU2 (misma garantía de siempre).
 """
 
 from __future__ import annotations
@@ -122,11 +142,16 @@ class FitnessResult:
     # metrics["total_pnl_haircut"] instead of raw metrics["total_pnl"]. Only
     # NATIVE (Replay Nautilus) runs emit total_pnl_haircut; Cribado cache/compat
     # runs never set this. Default False for auditability.
-    # WU2 (H-a/H-b): profit_factor/sharpe/sortino now ALSO prefer their
-    # *_haircut counterparts when present (same "total_pnl_haircut in metrics"
-    # gate — all *_haircut keys are emitted together by the same native-mode
-    # merge in scripts/run_backtest_nautilus.py, so this single flag stays a
-    # faithful summary of "was ANY ranking metric haircut-adjusted this run").
+    # WU2 (H-a/H-b): profit_factor/sharpe/sortino/win_rate now ALSO prefer
+    # their *_haircut counterparts when present, but the gating is NOT
+    # identical to total_pnl_haircut's: in scripts/run_backtest_nautilus.py's
+    # native-mode merge, total_pnl_haircut/total_pnl_pct_haircut are emitted
+    # unconditionally (even at --slippage-pct 0), while profit_factor_haircut/
+    # win_rate_haircut/sharpe_ratio_haircut/sortino_ratio_haircut are gated on
+    # BOTH slippage_pct>0 AND a non-empty scored-row list. At slippage 0 the
+    # two bases are numerically equal anyway (haircut cost is 0), so this
+    # flag stays a faithful (if not byte-literal) summary of "was ANY ranking
+    # metric haircut-adjusted this run".
     # ret_dd_ratio/stag_score/dd_score stay RAW by design — see module docstring
     # "DEUDA DECLARADA" for the honest residual.
     haircut_applied: bool = False
@@ -191,7 +216,14 @@ class FitnessEvaluator:
         max_dd_abs = float(metrics.get("max_drawdown_abs", 0.0))
 
         total_trades = int(metrics.get("total_trades", 0))
-        win_rate = float(metrics.get("win_rate", 0.0))
+        # fill-fidelity R4 fix (JD Judge A, WARNING): prefer-with-fallback,
+        # same pattern as net_profit/profit_factor above. win_rate feeds BOTH
+        # the reported win_rate AND the eliminatory min_win_rate filter below
+        # -- without this, a native strategy that flips small winners to
+        # losers under haircut could pass min_win_rate on the optimistic raw
+        # WR. Cribado/compat lack win_rate_haircut -> falls back to raw
+        # win_rate, unchanged.
+        win_rate = float(metrics.get("win_rate_haircut", metrics.get("win_rate", 0.0)))
 
         # avg_trade es total_pnl / total_trades (ya calculado en BacktestMetrics).
         # Si se uso el haircut, recalcular para no quedar inconsistente con

@@ -54,6 +54,50 @@ def test_haircut_present_drives_net_profit_and_avg_trade():
     assert result.avg_trade_pnl == 30.0 / 50
 
 
+def test_win_rate_haircut_present_drives_reported_win_rate_and_min_win_rate_filter():
+    """fill-fidelity R4 fix (JD Judge A, WARNING): win_rate must prefer
+    win_rate_haircut when present, and that haircut-aware value must feed the
+    eliminatory min_win_rate filter -- a native strategy whose win rate drops
+    below min_win_rate under haircut must now be ELIMINATED, even though it
+    would have passed on the optimistic raw win_rate."""
+    from backend.generator.fitness import FitnessFilters
+
+    metrics = _base_metrics(
+        total_pnl_haircut=30.0,
+        win_rate=55.0,          # raw -- passes default min_win_rate=40.0
+        win_rate_haircut=35.0,  # haircut -- below default min_win_rate=40.0
+    )
+
+    result = FitnessEvaluator(filters=FitnessFilters(min_win_rate=40.0)).evaluate(
+        strategy_name="native_run_haircut_wr",
+        metrics=metrics,
+        equity_curve=_flat_equity(),
+        trades=[],
+        backtest_mode="precise",
+        period_days=10,
+    )
+
+    assert result.win_rate == 35.0
+    assert result.passes_filters is False
+    assert any("WR" in f for f in result.filter_failures)
+
+
+def test_win_rate_haircut_absent_falls_back_to_raw_win_rate():
+    """Cribado/compat metrics (no win_rate_haircut key) stay byte-identical to raw."""
+    metrics = _base_metrics()  # no win_rate_haircut key, raw win_rate=55.0
+
+    result = FitnessEvaluator().evaluate(
+        strategy_name="cribado_run_wr",
+        metrics=metrics,
+        equity_curve=_flat_equity(),
+        trades=[],
+        backtest_mode="precise",
+        period_days=10,
+    )
+
+    assert result.win_rate == 55.0
+
+
 def test_haircut_absent_falls_back_to_raw_total_pnl():
     """Cribado/compat metrics (no total_pnl_haircut key) stay byte-identical to raw."""
     metrics = _base_metrics()  # no total_pnl_haircut key
@@ -193,13 +237,17 @@ def test_sharpe_sortino_haircut_absent_falls_back_to_raw():
 
 # ─── WU2 DEBT-FREEZE: composite fitness_score basis pinned (L-test-iii) ──────
 #
-# INTENTIONAL by design (see fitness.py module docstring "DEUDA DECLARADA"):
-# ret_dd_ratio/profit_factor feed fitness_score from the HAIRCUT basis (when
-# present), but stag_score/dd_score (equity-curve-derived, 45% combined
-# weight) stay RAW — synthesizing a haircut-adjusted equity curve is out of
-# scope (would rewrite already-audited accounting), and since the haircut
-# only ever LOWERS PnL, a raw drawdown/stagnation reading is conservative,
-# never optimistic. This test pins the expected composite so a silent basis
+# INTENTIONAL by design (see fitness.py module docstring "DEUDA DECLARADA",
+# corrected fill-fidelity R4): ret_dd_ratio/profit_factor feed fitness_score
+# from the HAIRCUT basis (when present), but stag_score/dd_score
+# (equity-curve-derived, 45% combined weight) stay RAW — synthesizing a
+# haircut-adjusted equity curve is out of scope (would need to align the
+# per-trade haircut cost against the native ledger's equity snapshots, which
+# don't map 1:1 to trades on a TP1 partial, without rewriting already-audited
+# accounting). NOTE: a raw drawdown/stagnation reading here is OPTIMISTIC, not
+# conservative — since cumulative haircut cost is non-decreasing, the true
+# haircut-adjusted drawdown is always >= the raw drawdown, so RAW
+# UNDERSTATES it. This test pins the expected composite so a silent basis
 # drift (e.g. someone quietly making dd_score haircut-aware, or reverting the
 # profit_factor preference) trips a concrete number instead of passing mute.
 

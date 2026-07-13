@@ -189,7 +189,16 @@ class BacktestMetrics:
         real paper/testnet fill sessions to compare against.
         """
         per_trade = BacktestMetrics.execution_haircut_per_trade(trades, slippage_pct)
-        cost_usdt = sum(r["cost_usdt"] for r in per_trade)
+        # fill-fidelity R4 fix (JD Judge A, CRITICAL): NOT `sum()` -- Python's
+        # built-in `sum()` uses Neumaier compensated summation since 3.12,
+        # which differs from naive left-to-right `+=` by ~1 ULP on a subset
+        # of float inputs. The pre-R4 code accumulated with a plain `+=` loop
+        # in list order; this reproduces that EXACT arithmetic (byte-identity
+        # requirement for the WU1 "pure refactor") and also guarantees a
+        # float (not int) `0.0` on an empty `per_trade` list.
+        cost_usdt = 0.0
+        for r in per_trade:
+            cost_usdt += r["cost_usdt"]
         anomalous_rows = sum(1 for r in per_trade if r["anomalous"])
 
         return {

@@ -393,3 +393,64 @@ def test_missing_position_size_usdt_row_is_counted_anomalous() -> None:
 
     assert result["cost_usdt"] == 0.0
     assert result["anomalous_rows"] == 1
+
+
+def test_execution_haircut_cost_uses_left_to_right_accumulation_not_sum() -> None:
+    """fill-fidelity R4 fix (JD Judge A, CRITICAL): `execution_haircut`'s
+    `cost_usdt` MUST reproduce the pre-R4 accumulator semantics -- a plain
+    left-to-right `total = 0.0; for r in rows: total += r["cost_usdt"]` loop
+    -- NOT Python's built-in `sum()`. Since Python 3.12, `sum()` uses Neumaier
+    compensated summation, which differs from naive left-to-right `+=` by
+    ~1 ULP whenever the running total swings between very large and very
+    small magnitudes (exactly the shape below: alternating ~1e16 and ~0.1
+    notionals). This fixture is chosen so the two accumulation strategies
+    provably diverge -- if `execution_haircut` ever regresses back to
+    `sum()`, this test catches it via a real numeric mismatch, not just a
+    same-vs-same round-trip check (see
+    test_per_trade_sum_equals_execution_haircut_cost_exactly, which is blind
+    to this because it compares new-vs-new)."""
+    # slippage_pct=100.0 -> slip_frac=1.0, entry_price == exit_price == 1.0
+    # -> quantity = position_size_usdt, exit_notional == entry_notional ->
+    # cost_usdt == 2 * position_size_usdt exactly (no extra rounding noise
+    # from the entry/exit ratio math), so the sizes below map 1:1 onto the
+    # known sum()-vs-+= divergence.
+    sizes = [0.05, 0.1, 0.15, 5e15, 0.5, -5e15, 0.05, 0.1]
+    trades = [
+        {
+            "entry_price": 1.0,
+            "exit_price": 1.0,
+            "position_size_usdt": size,
+            "pnl_net": 1.0,
+            "status": "CLOSED",
+        }
+        for size in sizes
+    ]
+
+    per_trade = BacktestMetrics.execution_haircut_per_trade(trades, slippage_pct=100.0)
+    costs = [r["cost_usdt"] for r in per_trade]
+
+    sum_builtin = sum(costs)
+    left_to_right = 0.0
+    for c in costs:
+        left_to_right += c
+
+    # Sanity: the fixture must actually provoke a real divergence between the
+    # two accumulation strategies, else this test would be a no-op.
+    assert sum_builtin != left_to_right
+
+    result = BacktestMetrics.execution_haircut(trades, slippage_pct=100.0, initial_capital=1000.0)
+
+    assert result["cost_usdt"] == left_to_right
+    assert result["cost_usdt"] != sum_builtin
+
+
+def test_execution_haircut_cost_usdt_is_float_zero_on_empty_trades() -> None:
+    """The left-to-right accumulator must start at float 0.0, not int 0 --
+    `execution_haircut([], ...)["cost_usdt"]` must be a float, matching the
+    pre-R4 `cost_usdt = 0.0` accumulator init (an int 0 would silently pass
+    `== 0.0` equality checks but fail `type(...) is float` / JSON-schema-style
+    consumers expecting a float)."""
+    result = BacktestMetrics.execution_haircut([], slippage_pct=1.0, initial_capital=1000.0)
+
+    assert result["cost_usdt"] == 0.0
+    assert type(result["cost_usdt"]) is float
