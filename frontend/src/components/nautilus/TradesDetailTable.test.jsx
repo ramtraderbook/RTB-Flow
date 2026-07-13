@@ -15,7 +15,22 @@
 import { describe, it, expect } from 'vitest'
 import { render, screen, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
-import TradesDetailTable from './TradesDetailTable'
+import TradesDetailTable, { reasonColor } from './TradesDetailTable'
+
+// FIX 5: a trailing_stop must read DISTINCT from a hard stop_loss (was identical
+// red because .includes('stop') matched trailing_stop before the trail branch).
+describe('reasonColor', () => {
+  it('paints trailing_stop a different color than a hard stop_loss', () => {
+    expect(reasonColor('trailing_stop')).not.toBe(reasonColor('stop_loss'))
+  })
+  it('keeps hard stop_loss / loss red', () => {
+    expect(reasonColor('stop_loss')).toBe('#f43f5e')
+    expect(reasonColor('context_loss')).toBe('#f43f5e')
+  })
+  it('take_profit stays green', () => {
+    expect(reasonColor('take_profit_1')).toBe('#22c55e')
+  })
+})
 
 vi.mock('@tanstack/react-virtual', () => ({
   useVirtualizer: () => ({

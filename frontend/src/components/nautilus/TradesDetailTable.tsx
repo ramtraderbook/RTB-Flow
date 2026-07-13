@@ -27,11 +27,15 @@ const pnlColor = (v) => {
   return v > 0 ? '#22c55e' : v < 0 ? '#f43f5e' : '#94a3b8'
 }
 
-const reasonColor = (r) => {
+export const reasonColor = (r) => {
   if (!r) return '#94a3b8'
   if (r.includes('take_profit')) return '#22c55e'
+  // FIX 5: a trailing_stop is a terminal SL close, but it must read DISTINCT from a
+  // hard stop_loss so the operator can tell a trailing stop-out from a hard SL.
+  // Checked BEFORE the stop/loss branch (which would otherwise swallow 'trailing_stop'
+  // via .includes('stop') and paint it red). Orange ≠ hard-SL red ≠ context amber.
+  if (r.includes('trail')) return '#fb923c'
   if (r.includes('stop') || r.includes('loss')) return '#f43f5e'
-  if (r.includes('trail')) return '#22d3ee'
   if (r.includes('context') || r.includes('exhaustion') || r.includes('max_hold')) return '#f59e0b'
   if (r.includes('breakeven')) return '#94a3b8'
   return '#a78bfa'
