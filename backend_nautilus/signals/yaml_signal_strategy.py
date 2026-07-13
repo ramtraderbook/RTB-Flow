@@ -357,6 +357,13 @@ class YAMLSignalStrategy(Strategy):
         # Guard against re-entrant flatten submissions while one is already in-flight
         # for the same overfill (defense against a multi-slice reverse).
         self._native_overfill_flatten_in_flight: bool = False
+        # FIX E: fail-CLOSED halt. Set True if the defensive overfill-flatten in
+        # `_guard_bracket_overfill_flip` cannot be built/submitted, leaving a naked
+        # reverse position open. While True, NO new entry is submitted (a fresh
+        # entry on top of an unrecovered naked reverse would compound a fabricated
+        # PnL). Deterministic (no wall-clock) — this path is only reachable in
+        # backtest under a LatencyModel; real Binance caps reduce-only (no flip).
+        self._native_overfill_unrecovered: bool = False
         # Regression fix (judgment-day r2, post-02118e1f): client_order_ids of
         # bracket SL/TP1/TP2 legs that WE cancel ourselves (via
         # `_cancel_bracket_orders`, called from `_submit_native_exit` and
@@ -1562,6 +1569,21 @@ class YAMLSignalStrategy(Strategy):
         from nautilus_trader.model.enums import OrderSide, OrderStatus
         from nautilus_trader.model.objects import Quantity
 
+        # FIX E: fail-CLOSED — refuse any new entry while a naked reverse position
+        # from an unrecovered overfill-flatten failure is still open (see
+        # `_guard_bracket_overfill_flip`). Opening a fresh position on top of it
+        # would compound a fabricated PnL and break backtest↔real fidelity.
+        if getattr(self, "_native_overfill_unrecovered", False):
+            logger.critical(
+                "[native][%s] Entry REFUSED: unrecovered naked-reverse overfill — "
+                "strategy halted (fail-closed). Manual intervention required.",
+                sig.strategy_name,
+            )
+            self._current_position = None       # release FR-POS-1 lock
+            self._pending_native_entry = None
+            self._open_native_position_id = None
+            return False
+
         side = OrderSide.BUY if sig.type == SignalType.LONG else OrderSide.SELL
         self._pending_native_entry = {
             "strategy_name": sig.strategy_name,
@@ -2749,9 +2771,13 @@ class YAMLSignalStrategy(Strategy):
                 reduce_only=True,
             )
         except Exception as exc:  # pragma: no cover - defensive
+            # FIX E: fail-CLOSED — the naked reverse could not be flattened. Halt
+            # new entries so a fresh position cannot be opened on top of it.
+            self._native_overfill_unrecovered = True
             logger.critical(
                 "[native][bracket] overfill-flatten order build failed: %s: %s; "
-                "naked reverse position (net=%s) LEFT OPEN",
+                "naked reverse position (net=%s) LEFT OPEN — new entries HALTED "
+                "(fail-closed).",
                 type(exc).__name__, exc, net,
             )
             return
@@ -2762,9 +2788,13 @@ class YAMLSignalStrategy(Strategy):
             self.submit_order(order)
         except Exception as exc:  # pragma: no cover - defensive
             self._native_overfill_flatten_in_flight = False
+            # FIX E: fail-CLOSED — flatten submission failed, naked reverse left
+            # open. Halt new entries (see build-fail branch above).
+            self._native_overfill_unrecovered = True
             logger.critical(
                 "[native][bracket] overfill-flatten submit failed: %s: %s; naked "
-                "reverse position (net=%s) LEFT OPEN",
+                "reverse position (net=%s) LEFT OPEN — new entries HALTED "
+                "(fail-closed).",
                 type(exc).__name__, exc, net,
             )
             return
