@@ -3078,7 +3078,22 @@ class YAMLSignalStrategy(Strategy):
             return
         try:
             net = float(portfolio.net_position(instrument_id))
-        except Exception:
+        except Exception as exc:
+            # FIX (JD r3): fail-CLOSED and NON-silent, symmetric with the flatten
+            # build/submit failures below (~L3109/L3125) and the async-reject read
+            # (fix7). This guard runs after every bracket exit fill; if the net read
+            # throws we CANNOT confirm the position is flat after the exit, so a
+            # naked reverse may be open. Halt new entries (do not open a fresh
+            # position on top of a possibly-naked reverse) instead of returning
+            # fail-open. net_position does NOT throw in a healthy Nautilus kernel —
+            # this is a defensive path. Deterministic: no wall-clock/random.
+            self._native_overfill_unrecovered = True
+            logger.critical(
+                "[native][bracket] net_position read FAILED during overfill guard "
+                "(%s: %s) — cannot confirm flat after exit fill; net state UNKNOWN, "
+                "failing CLOSED (new entries HALTED).",
+                type(exc).__name__, exc,
+            )
             return
 
         # The just-filled leg is a bracket EXIT; its side is the opposite of the
