@@ -594,19 +594,62 @@ def test_yaml_hash_match_accepts_receipt(tmp_path):
     )
 
 
-def test_yaml_hash_absent_accepted_back_compat(tmp_path):
-    """R-05: a pre-R4 receipt (no strategy_yaml_sha256 field at all) is
-    accepted without content-binding -- back-compat with old receipts."""
+def test_yaml_hash_absent_rejected_no_grandfathering(tmp_path, monkeypatch):
+    """R-05 hardening (no grandfathering, mirrors Gate 6C): a receipt
+    lacking strategy_yaml_sha256 entirely must be REJECTED when
+    strategy_yaml_path is given -- there is no back-compat path for old
+    (pre-R4) receipts anymore."""
     cli = _load_module()
+    # Env isolation: an ambient LATENCY_RECEIPT_REQUIRE_GENERATED_AT / MAX_AGE
+    # could reject the receipt on the expiry path and mask a reverted fail-open,
+    # weakening the mutation-proof guarantee. Pin defaults so the rejection can
+    # only come from the no-grandfathering content-bind under test.
+    monkeypatch.delenv("LATENCY_RECEIPT_REQUIRE_GENERATED_AT", raising=False)
+    monkeypatch.delenv("LATENCY_RECEIPT_MAX_AGE_DAYS", raising=False)
     yaml_path = tmp_path / "momentum_long.yaml"
     yaml_path.write_text("entry: original\n", encoding="utf-8")
 
     # _write_summary (no yaml hash field) mirrors a pre-R4 receipt.
     _write_summary(tmp_path, "momentum_long_2026-01-01_2026-01-31", passes=True)
 
-    cli._check_latency_receipt(
-        "momentum_long", results_root=str(tmp_path), strategy_yaml_path=str(yaml_path),
+    with pytest.raises(cli.LatencyReceiptError):
+        cli._check_latency_receipt(
+            "momentum_long", results_root=str(tmp_path), strategy_yaml_path=str(yaml_path),
+        )
+
+
+def test_yaml_hash_compute_failure_rejects_receipt_fail_closed(tmp_path, monkeypatch):
+    """FIX (fail-open regression): if `strategy_yaml_path` is given but the
+    CURRENT sha256 cannot be computed (e.g. Windows file lock / permission
+    error -- `_sha256_file` returns None), the gate must NOT silently skip
+    the content-bind and let an otherwise-valid, correctly-hash-matching
+    receipt through. It must treat this as invalid and refuse (fail-closed).
+
+    This test FAILS if the fix is reverted to
+    `if current_yaml_hash is not None and stored_yaml_hash != current_yaml_hash:`
+    (the old fail-open form), since that would silently accept the receipt
+    when the current hash is unavailable.
+    """
+    cli = _load_module()
+    # Pin defaults so the test proves exactly this fix, isolated from expiry.
+    monkeypatch.delenv("LATENCY_RECEIPT_MAX_AGE_DAYS", raising=False)
+    monkeypatch.delenv("LATENCY_RECEIPT_REQUIRE_GENERATED_AT", raising=False)
+    yaml_path = tmp_path / "momentum_long.yaml"
+    yaml_path.write_text("entry: original\n", encoding="utf-8")
+    stored_hash = cli._sha256_file(str(yaml_path))
+    assert stored_hash is not None
+
+    _write_summary_with_yaml_hash(
+        tmp_path, "momentum_long_2026-01-01_2026-01-31",
+        passes=True, yaml_sha256=stored_hash,
     )
+
+    monkeypatch.setattr(cli, "_sha256_file", lambda path: None)
+
+    with pytest.raises(cli.LatencyReceiptError):
+        cli._check_latency_receipt(
+            "momentum_long", results_root=str(tmp_path), strategy_yaml_path=str(yaml_path),
+        )
 
 
 def test_yaml_hash_check_skipped_when_no_strategy_yaml_path_given(tmp_path):
