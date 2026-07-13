@@ -3765,12 +3765,37 @@ class YAMLSignalStrategy(Strategy):
             if _cid_str in _comp_ids:
                 _comp_ids.discard(_cid_str)
                 self._native_overfill_flatten_in_flight = False
+                # FIX 3 (Finding A r3 gap — FIX E consistency): the SYNC build/submit
+                # failure paths in `_guard_bracket_overfill_flip` set
+                # `_native_overfill_unrecovered` (fail-closed, halt new entries) when
+                # the naked reverse cannot be flattened. An ASYNC reject of that same
+                # compensating flatten must be consistent: if the net position is STILL
+                # non-flat (the reverse remains open), fail-closed too — otherwise a new
+                # entry would pile onto a naked reverse (fabricated PnL, fidelity break).
+                # If the net is already flat (the common benign case: the reverse was
+                # unwound by a concurrent condition-exit and the reduce_only rejected on
+                # a now-flat position), re-arm only — no false halt. Deterministic:
+                # reads the exchange-confirmed `portfolio.net_position`, no wall-clock.
+                _still_reverse = False
+                _instrument_id = getattr(self, "_instrument_id", None)
+                _portfolio = getattr(self, "portfolio", None)
+                if _instrument_id is not None and _portfolio is not None:
+                    try:
+                        _net = float(_portfolio.net_position(_instrument_id))
+                    except Exception:
+                        _net = 0.0
+                    if abs(_net) > 1e-9:
+                        _still_reverse = True
+                if _still_reverse:
+                    self._native_overfill_unrecovered = True
                 logger.critical(
                     "[native][bracket] compensating overfill-flatten %s (reason=%s) "
-                    "— naked reverse may REMAIN OPEN; overfill guard RE-ARMED so a "
-                    "subsequent overfill is caught. Manual intervention may be required.",
+                    "— naked reverse %s; overfill guard RE-ARMED so a subsequent "
+                    "overfill is caught. Manual intervention may be required.",
                     rejection_type,
                     reason,
+                    "STILL OPEN → new entries HALTED (fail-closed)"
+                    if _still_reverse else "already flat",
                 )
                 return
 
