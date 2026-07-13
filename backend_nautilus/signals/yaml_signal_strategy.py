@@ -2396,23 +2396,31 @@ class YAMLSignalStrategy(Strategy):
         if gate is not None and not gate.allow_exit(symbol=INSTRUMENT_ID_STR):
             return False
 
-        # Bracket mode: a condition exit (max_hold/context) closes via market — cancel
-        # the still-working native SL/TP first so they don't orphan onto the next
-        # position (OCO only auto-cancels on a bracket-leg fill, not on this close).
-        if getattr(self, "_native_bracket_exits", False) and self._sim is None:
-            self._cancel_bracket_orders()
-
         # FIX I: a MISSING (None) close_pct defaults to a full close, but a genuine
         # 0.0 must NOT be silently promoted to 100% (the old `close_pct or 100.0`
         # treated 0.0 as falsy → an accidental full close). A 0% (or negative) close
         # is a no-op: skip the exit cleanly instead of dispatching a full close or a
         # zero-qty partial order.
+        #
+        # FIX I R2 (ordering): this no-op check runs BEFORE `_cancel_bracket_orders`
+        # below. The old ordering cancelled the working native SL/TP FIRST, so a
+        # genuine 0.0-close signal in native-bracket mode stripped the position's
+        # protection and only THEN no-op'd — leaving the position OPEN and NAKED (the
+        # exact class FIX J closed for the gate). A <=0 close must return False
+        # without cancelling brackets or mutating any pending/ledger state.
         if exit_signal.close_pct is None:
             close_pct = 100.0
         else:
             close_pct = float(exit_signal.close_pct)
             if close_pct <= 0.0:
                 return False
+
+        # Bracket mode: a condition exit (max_hold/context) closes via market — cancel
+        # the still-working native SL/TP first so they don't orphan onto the next
+        # position (OCO only auto-cancels on a bracket-leg fill, not on this close).
+        if getattr(self, "_native_bracket_exits", False) and self._sim is None:
+            self._cancel_bracket_orders()
+
         if close_pct >= 100.0:
             # If a PARTIAL bracket TP1 leg (tp1_close_pct < 100) was still deferred
             # mid-fill when this FULL condition close (max_hold / context_invalidation

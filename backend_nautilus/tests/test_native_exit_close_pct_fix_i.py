@@ -58,6 +58,40 @@ def test_zero_close_pct_is_noop_not_full_close():
     assert result is False, "a 0% close is a no-op → returns False"
 
 
+def test_zero_close_pct_in_bracket_mode_does_not_cancel_brackets():
+    """FIX I R2 (ordering): in DEFAULT native-bracket mode a genuine 0.0 close must
+    NOT cancel the protective SL/TP before no-op'ing. The old ordering ran
+    `_cancel_bracket_orders` BEFORE the <=0 check, stripping the position's
+    protection and leaving it OPEN and NAKED (same class FIX J closed for the gate).
+    """
+    strategy = _build_strategy()
+    strategy._instrument_id = InstrumentId.from_str("BTCUSDT-PERP.BINANCE")
+    strategy._current_position = _open_position()
+    # DEFAULT native-bracket execution: brackets owned by the SimulatedExchange.
+    strategy._native_bracket_exits = True
+    strategy._sim = None
+
+    cancel_calls: list = []
+    strategy._cancel_bracket_orders = lambda *a, **k: cancel_calls.append((a, k))
+    close_all_calls: list = []
+    strategy.close_all_positions = lambda iid: close_all_calls.append(iid)
+
+    result = strategy._submit_native_exit(
+        ExitSignal(reason="take_profit_1", exit_price=110.0, close_pct=0.0),
+        price=110.0,
+        now_ms=1_000.0,
+    )
+
+    assert result is False, "a 0% close is a no-op → returns False"
+    assert cancel_calls == [], (
+        "a 0% close must NOT cancel the protective brackets (would strand the "
+        "position naked)"
+    )
+    assert close_all_calls == [], "a 0% close must NOT trigger a full close_all_positions"
+    assert strategy._pending_native_exit is None, "no pending exit state may be set"
+    assert strategy._pending_native_exit_reason is None
+
+
 def test_none_close_pct_defaults_to_full_close():
     """A missing (None) close_pct still defaults to a full 100% close."""
     strategy = _build_strategy()
