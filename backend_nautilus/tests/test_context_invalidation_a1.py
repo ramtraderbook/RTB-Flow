@@ -90,8 +90,14 @@ def _make_short_position(allowed_market_modes) -> OpenPosition:
 
 
 def _ctx(mode: str) -> ContextState:
+    # A REAL evaluated context always carries evaluated_at/valid_until (see
+    # context_evaluator.evaluate). Set them so the FIX F trust guard sees a
+    # FRESH + VALID regime — otherwise a bare ContextState (valid_until=0) is
+    # treated as untrustworthy and context_invalidation fails-safe to None.
     ctx = ContextState()
     ctx.market_mode = mode
+    ctx.evaluated_at = _NOW_MS
+    ctx.valid_until = _NOW_MS + 4 * 3600 * 1000
     return ctx
 
 
