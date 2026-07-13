@@ -109,8 +109,12 @@ Zero impact on Cribado (screening) — cache screening only answers "does it sig
   and LIVE stays legacy until Default B validation. **Do not treat a Replay Nautilus PnL as
   bit-for-bit predictive of live PnL until the native brackets are paper-validated (Default B).**
   Per-reason WR breakdowns are now label-consistent across the two lanes for a trailing-raised stop
-  (both book `trailing_stop`; see the FIX G step-1 label alignment in `exit_manager.py`), but
-  label parity is not fill parity — the price/time gap above still stands until Default B.
+  (both book `trailing_stop`): FIX G aligns the bar-close/live lane in `ExitManager.check_exit`
+  step 1 (`exit_manager.py`) AND the DEFAULT native on-fill lane in `on_order_filled`
+  (`yaml_signal_strategy.py`, via the `_bracket_sl_trailing_raised` flag — the trailing modify
+  reuses the same SL client_order_id, so the flag is what distinguishes a raised SL from the
+  initial one). But label parity is not fill parity — the price/time (and thus PnL) gap above
+  still stands until Default B.
 
 - **Bar-cadence trailing recompute is optimistic on a same-bar breach — GATED, not open code debt.**
   `_recompute_bracket_trailing` (in `backend_nautilus/signals/yaml_signal_strategy.py`)
