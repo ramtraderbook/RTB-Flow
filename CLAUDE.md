@@ -408,7 +408,7 @@ cd frontend && npm run test:watch # watch mode (re-corre al cambiar)
 
 **OJO:** `pytest.ini` tiene `testpaths = backend/tests`. La carpeta `tests/` raíz contiene tests del LLM Generator y NO se ejecuta con `pytest` solo — hay que pasarle el path explícito (`pytest tests`). Si modificás algo del LLM Generator, correr ambos.
 
-**Tests del frontend:** archivos `*.test.jsx`/`*.test.js`/`*.test.ts`/`*.test.tsx` junto a sus componentes en `frontend/src/`. Setup global en `frontend/src/test/setup.js`. Hoy hay **68 archivos de test (~675 tests)** cubriendo components, hooks, stores, utils, config y pages (el `CachePanel` por sí solo tiene 16); agregar nuevos siguiendo el mismo patrón cuando se toque UI compleja.
+**Tests del frontend:** archivos `*.test.jsx`/`*.test.js`/`*.test.ts`/`*.test.tsx` junto a sus componentes en `frontend/src/`. Setup global en `frontend/src/test/setup.js`. Hoy hay **~72 archivos de test** cubriendo components, hooks, stores, utils, config y pages; agregar nuevos siguiendo el mismo patrón cuando se toque UI compleja.
 
 ---
 
