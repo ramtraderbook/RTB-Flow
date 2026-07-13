@@ -1751,6 +1751,19 @@ class YAMLSignalStrategy(Strategy):
 
         if exit_signal.close_pct >= 100.0:
             self._current_position = None
+            # FIX 4 (Finding H gap): snapshot the exit-level audit fields from the
+            # pending gate BEFORE nulling it. The legacy/market-close (condition-exit)
+            # path clears _pending_native_exit here, but the close fill can reach
+            # on_order_filled AFTER this clear (stash-close branch), where it reads
+            # exit_price from _pending_native_exit — by then None → exit_signal_price
+            # exported NULL. Carrying the level on the stashed trade record lets that
+            # branch recover it. Audit/display-only; never feeds realized_pnl.
+            _pending = self._pending_native_exit or {}
+            _exit_audit = {
+                "exit_intended_price": _pending.get("intended_price"),
+                "exit_signal_price": _pending.get("exit_price"),
+                "exit_intended_time": _pending.get("intended_time"),
+            }
             # Clear the gate flag so the mode-agnostic check
             #   _current_position OR _pending_native_exit
             # does not wedge same-bar re-entry in backtest.
@@ -1764,6 +1777,9 @@ class YAMLSignalStrategy(Strategy):
                 and self._sim is None
                 and self._native_open_trade is not None
             ):
+                # FIX 4: carry the preserved exit level on the stash so the
+                # stash-close branch in on_order_filled can export it.
+                self._native_open_trade.update(_exit_audit)
                 self._native_ledger_trade_pending_close = self._native_open_trade
                 self._native_open_trade = None
         else:
@@ -2711,9 +2727,21 @@ class YAMLSignalStrategy(Strategy):
                         "exit_fill_quantity": self._sum_native_values(
                             stash.get("exit_fill_quantity"), fill.get("quantity")
                         ),
-                        "exit_intended_price": (self._pending_native_exit or {}).get("intended_price"),
-                        "exit_signal_price": (self._pending_native_exit or {}).get("exit_price"),
-                        "exit_intended_time": (self._pending_native_exit or {}).get("intended_time"),
+                        # FIX 4 (Finding H gap): _process_exit_inline clears
+                        # _pending_native_exit before this stashed close fill arrives,
+                        # so prefer the live pending value but fall back to the level
+                        # preserved onto the stash record (audit/display-only). `.get`
+                        # with a default fires the fallback only when the pending key is
+                        # ABSENT (pending is None → {}), never masking a live value.
+                        "exit_intended_price": (self._pending_native_exit or {}).get(
+                            "intended_price", stash.get("exit_intended_price")
+                        ),
+                        "exit_signal_price": (self._pending_native_exit or {}).get(
+                            "exit_price", stash.get("exit_signal_price")
+                        ),
+                        "exit_intended_time": (self._pending_native_exit or {}).get(
+                            "intended_time", stash.get("exit_intended_time")
+                        ),
                     }
                 )
                 return
