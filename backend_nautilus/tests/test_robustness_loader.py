@@ -162,6 +162,21 @@ def test_trade_returns_equals_pnl_net_over_initial_capital():
     np.testing.assert_array_equal(returns, known_expected)
 
 
+def test_trade_returns_nets_out_haircut_cost_usdt(tmp_path):
+    """WU3 (H-c): trade_returns must be (pnl_net - haircut_cost_usdt) / capital,
+    strictly LESS than the raw pnl_net/capital basis when haircut > 0."""
+    _write_run_with_trade(tmp_path, {"pnl_net": 10.0, "haircut_cost_usdt": 2.0})
+
+    inputs = load_run(str(tmp_path))
+    returns = trade_returns(inputs.trades, inputs.initial_capital)
+
+    raw_return = 10.0 / inputs.initial_capital
+    expected_adjusted_return = (10.0 - 2.0) / inputs.initial_capital
+
+    assert returns[0] == pytest.approx(expected_adjusted_return)
+    assert returns[0] < raw_return
+
+
 def test_sharpe_uses_ddof1_and_sqrt365_scaling():
     inputs = load_run(FIXTURE_DIR)
     returns = trade_returns(inputs.trades, inputs.initial_capital)
@@ -474,6 +489,63 @@ def test_writer_excludes_only_eod_synthetic_row():
 
     persisted = _persistable_trades([_normal_trade(id=1), _eod_synthetic_row(id=2)])
     assert [t["id"] for t in persisted] == [1]
+
+
+# ── WU3 (H-c) — haircut_cost_usdt: back-compat default, fail-loud validation ─
+
+
+def test_missing_haircut_cost_usdt_defaults_to_zero(tmp_path):
+    """Compat/legacy fixtures that predate WU1/WU3 don't carry the field at
+    all — the loader must default it to 0.0, not raise."""
+    _write_run_with_trade(tmp_path, {})  # base trade has no haircut_cost_usdt key
+
+    inputs = load_run(str(tmp_path))
+
+    assert inputs.trades[0].haircut_cost_usdt == 0.0
+
+
+def test_haircut_cost_usdt_parsed_when_present(tmp_path):
+    _write_run_with_trade(tmp_path, {"haircut_cost_usdt": 1.25})
+
+    inputs = load_run(str(tmp_path))
+
+    assert inputs.trades[0].haircut_cost_usdt == 1.25
+
+
+def test_negative_haircut_cost_usdt_raises(tmp_path):
+    _write_run_with_trade(tmp_path, {"haircut_cost_usdt": -0.5})
+
+    with pytest.raises(RobustnessInputError, match="haircut_cost_usdt"):
+        load_run(str(tmp_path))
+
+
+def test_nan_haircut_cost_usdt_raises(tmp_path):
+    _write_run_with_trade(tmp_path, {"haircut_cost_usdt": float("nan")})
+
+    with pytest.raises(RobustnessInputError, match="haircut_cost_usdt"):
+        load_run(str(tmp_path))
+
+
+def test_infinite_haircut_cost_usdt_raises(tmp_path):
+    _write_run_with_trade(tmp_path, {"haircut_cost_usdt": float("inf")})
+
+    with pytest.raises(RobustnessInputError, match="haircut_cost_usdt"):
+        load_run(str(tmp_path))
+
+
+def test_non_numeric_haircut_cost_usdt_raises(tmp_path):
+    _write_run_with_trade(tmp_path, {"haircut_cost_usdt": "not-a-number"})
+
+    with pytest.raises(RobustnessInputError, match="haircut_cost_usdt"):
+        load_run(str(tmp_path))
+
+
+def test_zero_haircut_cost_usdt_is_accepted(tmp_path):
+    _write_run_with_trade(tmp_path, {"haircut_cost_usdt": 0.0})
+
+    inputs = load_run(str(tmp_path))
+
+    assert inputs.trades[0].haircut_cost_usdt == 0.0
 
 
 def test_writer_persists_non_eod_null_pnl_row_and_loader_raises(tmp_path):

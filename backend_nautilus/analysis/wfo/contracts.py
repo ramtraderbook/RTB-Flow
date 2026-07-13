@@ -45,6 +45,14 @@ from backend_nautilus.analysis.contracts import OverfitStats
 # shape-change precedent as the /2 bump above.
 SCHEMA_VERSION = "familia_b_wfo/4"
 
+# R4-005: canonical set of fitness metrics that are haircut-aware (their PnL
+# figure already reflects the post-hoc execution haircut on nautilus_trade_fill
+# segments — see SegmentMetrics docstring above). Lives here (not report.py) so
+# `WfoReport.__post_init__` can enforce the invariant on ANY construction path,
+# not just `build_report`. `report.py` imports this same frozenset instead of
+# duplicating it.
+_HAIRCUT_AWARE_FITNESS_METRICS = frozenset({"total_pnl_pct", "total_pnl"})
+
 
 class WfoError(Exception):
     """Error de fidelidad o de configuracion de folds del spike WFO.
@@ -190,7 +198,18 @@ class WfoReport:
     # cuando `--optimize` fue usado (ver report.py::build_report). NUNCA
     # renombrar a `min_dsr` — el spec ancla el nombre `dsr`.
     dsr: float | None
-    fitness_metric: str = "sharpe_ratio"  # driver del IS del optimizer; decay_metric queda separado
+    # H2 fidelity fix (fix/fill-fidelity-r2): default flipped sharpe_ratio ->
+    # total_pnl_pct — the haircut-aware option (see optimizer.py::_FITNESS_ATTRS,
+    # run_wfo_nautilus.py --fitness-metric). fitness_metric ya participa del
+    # run-id hash, asi que este cambio de default no colisiona con corridas
+    # previas: aterrizan en un nuevo results/wfo_<id>/ propio.
+    fitness_metric: str = "total_pnl_pct"  # driver del IS del optimizer; decay_metric queda separado
+    # H2 (c)-slice — auditabilidad sin bloquear: True cuando fitness_metric es
+    # haircut-aware (total_pnl_pct/total_pnl), False cuando es una ratio
+    # metric execution-cost-BLIND (sharpe_ratio/profit_factor/calmar_ratio).
+    # Echoed por report.py::build_report; nunca bloquea un run — el operador
+    # que elige explicitamente una ratio metric ya recibe el WARNING de CLI.
+    fitness_metric_haircut_aware: bool = True
     # G3 round-2 (judgment-day): True cuando AL MENOS un fold trae
     # `overfit_stats is not None` pero `overfit_stats.dsr is None` (best
     # trial demasiado degenerado para computar DSR, ej. `--min-trades 1|2`).
@@ -210,3 +229,17 @@ class WfoReport:
     # when this is True (mirrors `dsr_incomplete`'s pattern): a run with a
     # degenerate-IS fold is not a clean PASS.
     decay_incomplete: bool = False
+
+    def __post_init__(self) -> None:
+        # R4-005: DERIVE (never trust the caller's/default's raw value) --
+        # a hand-constructed `WfoReport(fitness_metric="sharpe_ratio")` with
+        # `fitness_metric_haircut_aware` omitted would otherwise silently
+        # inherit the dataclass default of True, disagreeing with its own
+        # `fitness_metric`. `build_report` already computes this same
+        # derivation before constructing the report, so this is a no-op for
+        # that call site (frozen dataclass -> object.__setattr__ required).
+        object.__setattr__(
+            self,
+            "fitness_metric_haircut_aware",
+            self.fitness_metric in _HAIRCUT_AWARE_FITNESS_METRICS,
+        )

@@ -28,6 +28,11 @@ data/
 !backend_nautilus/data/
 !backend_nautilus/tests/fixtures/data/
 !backend_nautilus/tests/fixtures/data/**
+# Versioned reference-data seed (MMR margin-tier table for the liquidation
+# halt). Committed source, NOT built data — re-include it and any future
+# code-side seed under backend_nautilus/backtest/data/.
+!backend_nautilus/backtest/data/
+!backend_nautilus/backtest/data/**
 *.csv
 
 # Built backtester cache / catalog (built locally via UI o CMD — NUNCA se commitea).

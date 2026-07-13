@@ -533,6 +533,34 @@ class GeneralModule(BaseIndicatorModule):
             self._m30_sum_ms[k] = 0.0
         self._m30_cycles = 0
 
+    def _log_future_exception(self, future: Any, name: str) -> None:
+        """Done-callback: loggea la excepción de un fire-and-forget disparado
+        via create_task() o asyncio.run_coroutine_threadsafe().
+
+        Sin este callback, una excepción de un follow-up async (ej.
+        MissingSimTimeError fail-loud dentro de get_indicators()/
+        _calc_age_days()) queda silenciada por completo hasta que el GC del
+        Future emite el warning genérico "exception was never retrieved" —
+        eso derrota el propósito de hacer el chequeo fail-loud en primer
+        lugar. Esto NO cambia la naturaleza fire-and-forget (no bloquea al
+        caller); solo hace la falla observable.
+        """
+        try:
+            exc = future.exception()
+        except BaseException:
+            # Future/Task cancelado o la excepción no pudo recuperarse — no hay
+            # nada útil que loggear. `except BaseException` cubre AMBOS tipos de
+            # cancelación que pueden llegar acá: un asyncio.Task (via create_task)
+            # lanza asyncio.CancelledError (subclase de BaseException desde 3.8),
+            # y un concurrent.futures.Future (via run_coroutine_threadsafe) lanza
+            # concurrent.futures.CancelledError (subclase de Exception).
+            return
+        if exc is not None:
+            self.logger.error(
+                "[FOLLOWUP-ERROR] %s falló de forma fire-and-forget: %s",
+                name, exc, exc_info=exc,
+            )
+
     def _schedule_vp_persist(self, vp_result: dict) -> None:
         """Lanza tasks async para persistir barras cerradas y naked VPOCs."""
         closed_bars = vp_result.get("closed_bars", [])
@@ -542,10 +570,16 @@ class GeneralModule(BaseIndicatorModule):
         if closed_bars or new_naked or removed:
             coroutine = self._persist_vp(closed_bars, new_naked, removed)
             try:
-                asyncio.get_running_loop().create_task(coroutine, name="vp-persist")
+                task = asyncio.get_running_loop().create_task(coroutine, name="vp-persist")
+                task.add_done_callback(
+                    lambda t: self._log_future_exception(t, "vp-persist")
+                )
             except RuntimeError:
                 if self._runtime_loop and not self._runtime_loop.is_closed():
-                    asyncio.run_coroutine_threadsafe(coroutine, self._runtime_loop)
+                    future = asyncio.run_coroutine_threadsafe(coroutine, self._runtime_loop)
+                    future.add_done_callback(
+                        lambda f: self._log_future_exception(f, "vp-persist")
+                    )
 
     async def _persist_vp(
         self,
@@ -596,9 +630,12 @@ class GeneralModule(BaseIndicatorModule):
 
         if timeframe == "1D":
             if self._runtime_loop and not self._runtime_loop.is_closed():
-                asyncio.run_coroutine_threadsafe(
+                future = asyncio.run_coroutine_threadsafe(
                     self._run_daily_close_followups(data, period_start),
                     self._runtime_loop,
+                )
+                future.add_done_callback(
+                    lambda f: self._log_future_exception(f, "daily-close-followups")
                 )
 
         if need_bar_stats:

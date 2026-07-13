@@ -2428,11 +2428,17 @@ class StrategyIterator:
             "period_to": self._run.date_to,
             "backtest_mode": self._run.backtest_mode,
             "result_class": result_class,
-            "pf": float(metrics.get("profit_factor", 0.0)),
-            "win_rate": float(metrics.get("win_rate", 0.0)),
+            # fill-fidelity R2 polish: same prefer-with-fallback pattern as
+            # _persist_iteration (~:2602-2610) so the winners memory archive
+            # never surfaces an optimistic raw WR/PF/net_profit/sharpe for
+            # NATIVE (Replay Nautilus) runs. Cribado cache/compat metrics
+            # dicts never carry the *_haircut keys → identical to the raw
+            # value, unchanged behavior.
+            "pf": float(metrics.get("profit_factor_haircut", metrics.get("profit_factor", 0.0)) or 0.0),
+            "win_rate": float(metrics.get("win_rate_haircut", metrics.get("win_rate", 0.0)) or 0.0),
             "total_trades": int(metrics.get("total_trades", 0)),
             "avg_trade": float(metrics.get("avg_trade", 0.0)),
-            "sharpe": float(metrics.get("sharpe_ratio", 0.0)),
+            "sharpe": float(metrics.get("sharpe_ratio_haircut", metrics.get("sharpe_ratio", 0.0)) or 0.0),
             "max_drawdown_pct": float(metrics.get("max_drawdown_pct", 0.0)),
         }
         # Capturar el arquetipo activo en la iteración ganadora para
@@ -2535,8 +2541,12 @@ class StrategyIterator:
             rejection_layer=rejection_layer,
             fitness_score=float(result.fitness_score or 0.0),
             metrics={
-                "pf": float(metrics.get("profit_factor", 0.0)),
-                "win_rate": float(metrics.get("win_rate", 0.0)),
+                # fill-fidelity R2 polish: prefer-with-fallback to the
+                # haircut-adjusted keys, same pattern as _persist_winner_to_memory
+                # and _persist_iteration — the near-miss archive should not
+                # surface an optimistic raw WR/PF for NATIVE runs either.
+                "pf": float(metrics.get("profit_factor_haircut", metrics.get("profit_factor", 0.0)) or 0.0),
+                "win_rate": float(metrics.get("win_rate_haircut", metrics.get("win_rate", 0.0)) or 0.0),
                 "total_trades": int(metrics.get("total_trades", 0)),
                 "max_drawdown_pct": float(metrics.get("max_drawdown_pct", 0.0)),
             },
@@ -2593,13 +2603,21 @@ class StrategyIterator:
                         "passes_filters": getattr(fitness_result, "passes_filters", result.passed),
                         "filter_failures": getattr(fitness_result, "filter_failures", result.filter_failures),
                         "direction": getattr(fitness_result, "direction", ""),
-                        "profit_factor": _m.get("profit_factor"),
-                        "win_rate": _m.get("win_rate"),
+                        # WU2 fidelity fix H-a/H-b: prefer-with-fallback to the
+                        # haircut-adjusted keys emitted by NATIVE (Replay
+                        # Nautilus) runs (backend/generator/fitness.py has the
+                        # full mapping docstring). Cribado cache/compat metrics
+                        # dicts never carry the *_haircut keys → identical to
+                        # the raw value, unchanged behavior.
+                        "profit_factor": _m.get("profit_factor_haircut", _m.get("profit_factor")),
+                        # fill-fidelity R4 fix: same prefer-with-fallback pattern
+                        # as profit_factor/net_profit/sharpe above.
+                        "win_rate": _m.get("win_rate_haircut", _m.get("win_rate")),
                         "max_drawdown_pct": _m.get("max_drawdown_pct"),
                         "total_trades": _m.get("total_trades"),
-                        "net_profit": _m.get("total_pnl"),
+                        "net_profit": _m.get("total_pnl_haircut", _m.get("total_pnl")),
                         "max_consecutive_losses": _m.get("max_consecutive_losses"),
-                        "sharpe": _m.get("sharpe_ratio"),
+                        "sharpe": _m.get("sharpe_ratio_haircut", _m.get("sharpe_ratio")),
                         "avg_duration_minutes": (_m.get("avg_duration_seconds") or 0.0) / 60.0,
                     })
 

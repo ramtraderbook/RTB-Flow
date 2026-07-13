@@ -135,6 +135,35 @@ def test_run_negative_fees_pct_returns_422(client):
     assert resp.status_code == 422
 
 
+# ── L-inf-api: +inf/NaN must be rejected at the API boundary (422) ─────────
+# Standard JSON has no Infinity/NaN token, but pydantic coerces a numeric
+# field from a STRING like "Infinity"/"NaN" -- this is exactly the shape a
+# malformed body can smuggle a non-finite value through the strict-JSON
+# wire format. `Field(ge=0)` alone lets both through (+inf/NaN satisfy
+# `ge=0` under IEEE-754); the added `_validate_finite_nonneg_pct` closes it.
+
+def test_run_infinite_slippage_pct_returns_422(client):
+    body = {
+        "strategy": "momentum_long",
+        "from": "2026-02-13",
+        "to": "2026-05-31",
+        "slippage_pct": "Infinity",
+    }
+    resp = client.post(f"{_BASE}/run", json=body)
+    assert resp.status_code == 422
+
+
+def test_run_nan_fees_pct_returns_422(client):
+    body = {
+        "strategy": "momentum_long",
+        "from": "2026-02-13",
+        "to": "2026-05-31",
+        "fees_pct": "NaN",
+    }
+    resp = client.post(f"{_BASE}/run", json=body)
+    assert resp.status_code == 422
+
+
 # ── Launch with mocked subprocess ────────────────────────────────────────────
 
 def _valid_body(**overrides) -> dict:

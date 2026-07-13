@@ -110,6 +110,24 @@ _INERT_ONLY_DEPTH_WARNING: str = (
     "coverage but carries ZERO real depth signal (C2 mapped-but-inert gap)."
 )
 
+# FU-4: sat_on_bid/sat_on_offer are DOCUMENTED SEMANTIC DRIFT between engines
+# (C1 reconciliation note, stacking_actor.py). Nautilus's StackingActor
+# publishes them as stacking-volume-near-mark-price (this actor's own bucket
+# deltas within SAT_ON_RANGE of mark_price). Legacy's registry ends up
+# holding PassiveAbsorptionDetector's value instead (persistent resting
+# liquidity that repeatedly absorbs aggressive flow) — PassiveAbsorptionDetector
+# has NOT been ported to Nautilus, so a strategy referencing these keys gets a
+# DIFFERENT signal under each engine even though both map cleanly (never
+# `unsupported`). Warning-only: routing/coverage/promotability are unaffected.
+_SAT_DIVERGENCE_KEYS: frozenset[str] = frozenset({"sat_on_bid", "sat_on_offer"})
+
+_SAT_SEMANTIC_DRIFT_WARNING: str = (
+    "actor_planner: strategy references %s — semantics DIFFER between engines. "
+    "Nautilus StackingActor publishes stacking-volume-near-mark-price; Legacy "
+    "publishes PassiveAbsorptionDetector's passive-absorption value instead "
+    "(not ported to Nautilus). Values will NOT match Legacy for this key."
+)
+
 # The 11 canonical DOM key names DepthSnapshotActor actually publishes (8
 # recoverable + 3 None-with-warning, design D2). ONLY these exact keys map to
 # DepthSnapshotActor — other "dom_*"-prefixed-looking or other depth-module
@@ -522,6 +540,11 @@ def _finalize_plan(plan: ActorPlan) -> ActorPlan:
             _INERT_ONLY_DEPTH_WARNING,
             sorted(ref.key for ref in plan.mapped_but_inert),
         )
+    sat_refs = sorted({
+        ref.key for ref in plan.indicator_refs if ref.key in _SAT_DIVERGENCE_KEYS
+    })
+    if sat_refs:
+        logger.warning(_SAT_SEMANTIC_DRIFT_WARNING, sat_refs)
     return plan
 
 

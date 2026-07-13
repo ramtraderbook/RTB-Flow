@@ -96,6 +96,12 @@ class BacktestMetrics:
             + BacktestMetrics._safe_float(t.get("exit_fee"))
             for t in trades
         )
+        # Funding-settlement modeling (v1): Σ row accrued_funding across ALL
+        # rows (scored + EOD-open) — a cross-check against the strategy's own
+        # `funding_total` counter (run_backtest_nautilus.py disclosure).
+        metrics["total_funding"] = sum(
+            BacktestMetrics._safe_float(t.get("accrued_funding")) for t in trades
+        )
         metrics["_source"] = "event_ledger"
         return metrics
 
@@ -130,12 +136,24 @@ class BacktestMetrics:
         see `YAMLSignalStrategy._native_position_size_usdt` / `native_trades_for_metrics`
         — so partial legs are costed once each, never double-counted).
 
-        Scored rows MIRROR `calculate_from_event_ledger`'s filter exactly: drop the
-        end-of-data synthetic close (`exit_source == "native_end_of_data_synthetic"`)
-        and any row whose `pnl_net`/`realized_pnl` is None (an open/unrealized row).
-        A CLOSED, non-EOD row with no PnL is a data anomaly (same discipline as
-        `reconcile_three_way`) — it is EXCLUDED from the cost sum (no price/qty to
-        cost) and counted in `anomalous_rows` so it is never silently dropped.
+        Scored rows MIRROR `calculate_from_event_ledger`'s filter for CLOSED trades
+        (any row whose `pnl_net`/`realized_pnl` is None is an open/unrealized row
+        and is excluded from the roundtrip cost sum below). The ONE exception is
+        the end-of-data synthetic close (`exit_source ==
+        "native_end_of_data_synthetic"`): that position never exited, but it DID
+        pay a real entry-side execution cost when it was opened. L3 (fill-fidelity
+        R2): instead of skipping the row entirely (which under-costed a position
+        still open at EOD), charge a ONE-SIDED entry-only cost:
+
+            eod_cost_usdt = position_size_usdt * (slippage_pct / 100)
+
+        (no exit-side term — there is no exit price/notional for a position that
+        never closed). A CLOSED, non-EOD row with no PnL is a data anomaly (same
+        discipline as `reconcile_three_way`) — it is EXCLUDED from the cost sum
+        (no price/qty to cost) and counted in `anomalous_rows` so it is never
+        silently dropped. An EOD row with a missing/None/zero
+        `position_size_usdt` or `entry_price == 0` is likewise counted in
+        `anomalous_rows` (same fail-loud discipline as the normal path).
 
         Linear in `slippage_pct` by construction (no rounding/branching on its
         value), so `execution_haircut(trades, 5*s, cap)["cost_usdt"] == 5 *
@@ -148,23 +166,128 @@ class BacktestMetrics:
         is a plausible future refinement) rather than dropped, since there are
         ~15 call sites across scripts/ and backend_nautilus/tests/ today; not
         touching the public signature.
+
+        M4 (fill-fidelity R2, doc-only): the cost model above is FLAT per exit
+        leg -- `slip_frac` is applied uniformly regardless of `exit_reason`. A
+        market-triggered `stop_loss` (which chases price and is gap-through
+        prone in fast markets) is costed IDENTICALLY to a passive
+        `take_profit_1`/`take_profit_2` LIMIT touch (which, per the
+        execution_quality docstring above, already fills optimistically
+        100%-on-touch with no queue model). This under-costs SL-heavy
+        strategies relative to TP-heavy ones. TODO: replace the single flat
+        `slippage_pct` with a per-`exit_reason` bps table derived from the
+        measured adverse-p95 (grouped by leg/exit type — the harness now
+        reports per-leg adverse percentiles, see `execution_quality`), with
+        SL/stop-market expected to carry the worst (highest) bps of the
+        group. Not implemented here -- doc/TODO only, no multiplier invented.
+
+        fill-fidelity R4 (doc-only): both this per-`exit_reason` table AND the
+        flat `--slippage-pct` default itself (2 bps roundtrip, see the CLI
+        help in scripts/run_backtest_nautilus.py) are BLOCKED ON REAL FILL
+        DATA (N=0) -- no numbers are invented here. Calibrate from the
+        measured adverse-p95 once `scripts/compare_fills_vs_backtest.py` has
+        real paper/testnet fill sessions to compare against.
+        """
+        per_trade = BacktestMetrics.execution_haircut_per_trade(trades, slippage_pct)
+        # fill-fidelity R4 fix (JD Judge A, CRITICAL): NOT `sum()` -- Python's
+        # built-in `sum()` uses Neumaier compensated summation since 3.12,
+        # which differs from naive left-to-right `+=` by ~1 ULP on a subset
+        # of float inputs. The pre-R4 code accumulated with a plain `+=` loop
+        # in list order; this reproduces that EXACT arithmetic (byte-identity
+        # requirement for the WU1 "pure refactor") and also guarantees a
+        # float (not int) `0.0` on an empty `per_trade` list.
+        cost_usdt = 0.0
+        for r in per_trade:
+            cost_usdt += r["cost_usdt"]
+        anomalous_rows = sum(1 for r in per_trade if r["anomalous"])
+
+        return {
+            "per_side_pct": BacktestMetrics._safe_float(slippage_pct),
+            "roundtrip_bps": BacktestMetrics._safe_float(slippage_pct) * 2 * 100,
+            "cost_usdt": cost_usdt,
+            "model": "post_hoc_notional_bps",
+            "applies_to": "fitness_ranking",
+            "anomalous_rows": anomalous_rows,
+        }
+
+    @staticmethod
+    def execution_haircut_per_trade(
+        trades: List[dict[str, Any]],
+        slippage_pct: float,
+    ) -> List[dict]:
+        """Per-row execution-haircut cost breakdown (WU1, foundation for
+        haircut-aware ranking/consumers).
+
+        PURE REFACTOR of `execution_haircut`'s inner loop (byte-identical
+        arithmetic, iteration order, filters and exemptions -- see that
+        method's docstring for the full cost-model rationale). Returns ONE
+        dict per input row, IN THE SAME ORDER, so callers can build adjusted
+        per-trade series (e.g. haircut-adjusted PnL for profit_factor/Sharpe/
+        Sortino) without re-deriving the cost math:
+
+            {"cost_usdt": float, "anomalous": bool,
+             "sided": "roundtrip" | "entry_only" | "none"}
+
+        - Closed, scored rows (real pnl, not EOD/LIQ synthetic) -> "roundtrip",
+          cost = (entry_notional + exit_notional) * slip_frac.
+        - EOD-synthetic / liquidation-synthetic rows -> "entry_only",
+          cost = entry_notional * slip_frac (exit leg exempt -- see
+          `execution_haircut` docstring, Liquidation-Price Haircut Exemption).
+        - Anomalous rows (missing/None pnl on a non-EOD/LIQ row, or a
+          missing/zero position_size_usdt / entry_price==0 on either
+          branch) -> cost 0.0, anomalous=True, sided="none".
         """
         _EOD_SYNTHETIC_MARKER = "native_end_of_data_synthetic"
+        # Liquidation-Price Haircut Exemption (fidelity tradeoff, documented in
+        # specs/backtest-liquidation-halt/spec.md): the forced liquidation
+        # close books exactly at the computed liquidation price — no slippage
+        # haircut — the same exemption END_OF_DATA synthetic closes get.
+        _LIQ_SYNTHETIC_MARKER = "native_liquidation_synthetic"
         _sf = BacktestMetrics._safe_float
         slip_frac = _sf(slippage_pct) / 100.0
 
-        anomalous_rows = 0
-        cost_usdt = 0.0
+        results: List[dict] = []
         for t in trades:
             pnl = t.get("pnl_net", t.get("realized_pnl"))
-            if t.get("exit_source") == _EOD_SYNTHETIC_MARKER:
+            if t.get("exit_source") in (_EOD_SYNTHETIC_MARKER, _LIQ_SYNTHETIC_MARKER):
+                # L3 (fill-fidelity R2): the position never exited (EOD) or was
+                # force-closed at the exempt liquidation price (LIQ) — either way
+                # its EXIT slippage is exempt, but it DID pay a real entry-side
+                # execution cost when opened. Charge the ONE-SIDED entry cost only.
+                # R3 (fidelity-hardening review, false positive): `entry_price`
+                # below is NOT dead -- the cost math intentionally uses
+                # `entry_notional` (raw position_size_usdt) directly, never
+                # `entry_price`, but `entry_price` IS load-bearing for the
+                # `entry_price == 0.0` leg of the anomalous-row guard right
+                # below (a row with a valid position_size but a zero/missing
+                # entry_price is still an anomaly and must not silently cost
+                # $0 uncounted). Left in place, unchanged.
+                entry_price = _sf(t.get("entry_price"))
+                raw_position_size = t.get("position_size_usdt")
+                if (
+                    raw_position_size is None
+                    or raw_position_size == 0.0
+                    or entry_price == 0.0
+                ):
+                    results.append(
+                        {"cost_usdt": 0.0, "anomalous": True, "sided": "none"}
+                    )
+                    continue
+                entry_notional = _sf(raw_position_size)
+                results.append(
+                    {
+                        "cost_usdt": entry_notional * slip_frac,
+                        "anomalous": False,
+                        "sided": "entry_only",
+                    }
+                )
                 continue
             if pnl is None:
                 # A CLOSED, non-EOD row with no realized PnL is a data anomaly
                 # (mirrors reconcile_three_way's anomalous_rows discipline) — it
                 # carries no reliable price/quantity to cost, so it contributes
                 # $0 to the haircut but is surfaced, never silently dropped.
-                anomalous_rows += 1
+                results.append({"cost_usdt": 0.0, "anomalous": True, "sided": "none"})
                 continue
 
             entry_price = _sf(t.get("entry_price"))
@@ -181,21 +304,20 @@ class BacktestMetrics:
                 # since it under-costs execution risk. `== 0.0` only matches
                 # exactly zero, never a legitimately tiny-but-nonzero
                 # position (e.g. 0.01 USDT notional still costs a haircut).
-                anomalous_rows += 1
+                results.append({"cost_usdt": 0.0, "anomalous": True, "sided": "none"})
                 continue
             entry_notional = _sf(raw_position_size)
             quantity = entry_notional / entry_price
             exit_notional = quantity * exit_price
-            cost_usdt += (entry_notional + exit_notional) * slip_frac
+            results.append(
+                {
+                    "cost_usdt": (entry_notional + exit_notional) * slip_frac,
+                    "anomalous": False,
+                    "sided": "roundtrip",
+                }
+            )
 
-        return {
-            "per_side_pct": _sf(slippage_pct),
-            "roundtrip_bps": _sf(slippage_pct) * 2 * 100,
-            "cost_usdt": cost_usdt,
-            "model": "post_hoc_notional_bps",
-            "applies_to": "fitness_ranking",
-            "anomalous_rows": anomalous_rows,
-        }
+        return results
 
     @staticmethod
     def calculate(
@@ -235,8 +357,17 @@ class BacktestMetrics:
         # of realized per-trade PnL and, only then, report the UNFLOORED figures so a
         # catastrophic loss is not hidden. Normal (non-clamped) runs keep the
         # equity-derived values EXACTLY as before → byte-identical (determinism).
-        # NOTE: halting execution AT liquidation is a deferred EXECUTION-layer
-        # follow-up (out of scope here); this is a metrics-layer honesty fix only.
+        # NOTE: as of the bar-close liquidation halt (v1, native lane only —
+        # see openspec/changes/2026-07-12-nautilus-liquidation-halt/design.md),
+        # a real maintenance-margin breach halt CAN fire during on_bar and is
+        # signalled by the event-based `liquidation_halts` metric below (count
+        # of exit_reason="liquidation" rows), NOT by this `liquidated` flag —
+        # `liquidated` stays DEPLETION-only (realized_final <= eps); a cross
+        # liquidation force-closes one position and leaves residual equity > 0,
+        # so `liquidated` correctly stays False on a halted-but-solvent run
+        # (D-003). `reconcile_three_way` does NOT consume the liquidation row's
+        # `liq_fee_booked_to_equity` audit stamp (R2-002) — the cumulative
+        # snapshot delta already reconciles.
         _LIQUIDATION_EPS = 1e-9
         total_realized_pnl = sum(t.pnl_net for t in trades)
         # F3 (generalizes B4): the producer floors rolling equity at 0. On a true
@@ -623,6 +754,12 @@ class BacktestMetrics:
             "by_convergence_score": by_cs,
             "by_exit_reason": by_exit,
             "by_market_mode": by_mode,
+            # Event-based halt signal (D-003): count of exit_reason="liquidation"
+            # rows, naturally available from the by_exit breakdown above. This —
+            # NOT the depletion `liquidated` flag — is the authoritative "a
+            # liquidation halt occurred" signal (a cross liquidation leaves
+            # residual equity > 0, so `liquidated` may stay False).
+            "liquidation_halts": by_exit.get("liquidation", {}).get("count", 0),
         }
 
     @staticmethod
@@ -678,6 +815,7 @@ class BacktestMetrics:
         _EOD = "native_end_of_data_synthetic"
         sum_pnl = 0.0
         unscored_open_fees = 0.0
+        unscored_open_funding = 0.0
         anomalous_rows = 0
         for t in trades:
             pnl = t.get("pnl_net", t.get("realized_pnl"))
@@ -700,6 +838,16 @@ class BacktestMetrics:
                 unscored_open_fees += BacktestMetrics._safe_float(
                     t.get("entry_fee")
                 ) + BacktestMetrics._safe_float(t.get("exit_fee"))
+            # Funding-settlement modeling (v1): signed symmetric term to
+            # `unscored_open_fees` — an EOD-open row's accrued funding was
+            # booked into equity but never scored into Σpnl (its realized_pnl
+            # stays None). Summed ONLY from rows stamping
+            # `eod_funding_booked_to_equity` (a SCORED close already carries
+            # its funding inside pnl_net, counted via `sum_pnl` above).
+            if t.get("eod_funding_booked_to_equity"):
+                unscored_open_funding += BacktestMetrics._safe_float(
+                    t.get("accrued_funding")
+                )
         final_capital = BacktestMetrics._safe_float(metrics.get("final_capital"))
         floor_masked = bool(
             metrics.get("equity_floor_masked") or metrics.get("liquidated")
@@ -707,7 +855,9 @@ class BacktestMetrics:
         if floor_masked:
             expected_final = initial_capital + sum_pnl
         else:
-            expected_final = initial_capital + sum_pnl - unscored_open_fees
+            expected_final = (
+                initial_capital + sum_pnl - unscored_open_fees + unscored_open_funding
+            )
         diff = abs(final_capital - expected_final)
         return {
             "ok": diff <= tol and anomalous_rows == 0,
@@ -715,6 +865,7 @@ class BacktestMetrics:
             "expected_final_from_trades": expected_final,
             "sum_trade_pnl": sum_pnl,
             "unscored_open_fees": unscored_open_fees,
+            "unscored_open_funding": unscored_open_funding,
             "anomalous_rows": anomalous_rows,
             "total_pnl": BacktestMetrics._safe_float(metrics.get("total_pnl")),
             "max_abs_diff": diff,
@@ -942,4 +1093,5 @@ class BacktestMetrics:
             "by_convergence_score": {},
             "by_exit_reason": {},
             "by_market_mode": {},
+            "liquidation_halts": 0,
         }

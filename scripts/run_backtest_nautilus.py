@@ -24,6 +24,7 @@ Notes:
 import argparse
 import json
 import logging
+import math
 import os
 import subprocess
 import sys
@@ -61,7 +62,51 @@ _GATE_STALENESS_DAYS = 7
 # the persisted trades.json and the metrics computation exclude the exact same row.
 _EOD_SYNTHETIC_MARKER = "native_end_of_data_synthetic"
 
+# R2-003: fraction of in-scope funding windows that must go uncharged before
+# the coverage banner downgrades from "full" to "partial". Named so both the
+# production banner and its test reference the same constant instead of a
+# bare 0.05 magic number.
+_FUNDING_PARTIAL_COVERAGE_THRESHOLD = 0.05
+
 logger = logging.getLogger(__name__)
+
+
+def _should_warn_zero_slippage_native(execution_mode: str, slippage_pct: float) -> bool:
+    """L1 (fill-fidelity R2): pure predicate — True when a native
+    (nautilus_trade_fill) run has its post-hoc execution haircut disabled via
+    --slippage-pct <= 0. Extracted as a standalone function so it is
+    unit-testable without exercising the full CLI (cache resolution, plan,
+    fidelity gates).
+
+    R3-004: unified to `<= 0` (matches run_wfo_nautilus.py's predicate) rather
+    than a strict `== 0` -- 0 is a legitimate compat value (cost-blind for
+    native, still worth a warning) and a NEGATIVE slippage_pct is rejected
+    outright at input validation (see `_validate_slippage_pct`), so this
+    predicate only ever sees 0 or positive values in practice, but stays
+    `<= 0` for defense-in-depth / consistency for direct callers."""
+    return execution_mode == "nautilus_trade_fill" and slippage_pct <= 0
+
+
+def _validate_slippage_pct(slippage_pct: float) -> None:
+    """R3-004: fail loud on a NEGATIVE --slippage-pct. A negative execution
+    cost is meaningless and silently INFLATES PnL (a negative haircut) with
+    no warning on the CLI/API surfaces -- unlike 0, which is a legitimate
+    (if cost-blind) compat value and only warrants a warning.
+
+    R3 round 2: also fail loud on a non-finite --slippage-pct (NaN/inf).
+    `nan < 0` is False in Python, so a NaN would otherwise pass this check
+    silently and poison the downstream haircut cost (NaN/inf PnL). Keep this
+    byte-identical to `run_wfo_nautilus.py::_validate_slippage_pct`."""
+    if not math.isfinite(slippage_pct):
+        raise ValueError(
+            f"--slippage-pct must be a finite number (got {slippage_pct!r}) — "
+            "NaN/inf would poison the execution haircut cost."
+        )
+    if slippage_pct < 0:
+        raise ValueError(
+            f"--slippage-pct must be >= 0 (got {slippage_pct!r}) — a negative "
+            "execution cost is meaningless and would silently INFLATE PnL."
+        )
 
 # Insert PROJECT_ROOT first so backend_nautilus from RTB-Flow-v1.0 wins over any
 # backend_nautilus that might exist in the nautilus worktree (CWD = worktree adds
@@ -252,6 +297,23 @@ NOTE: Must be run with .venv-nautilus Python:
              "SL/TP heuristic (low->high->close) instead. Escape hatch for the "
              "ADR-0009 default flip (deprecated, one-release removal window). "
              "Only affects nautilus_trade_fill. Never touches the Cribado cache.",
+    )
+    parser.add_argument(
+        "--no-liquidation-halt",
+        action="store_true",
+        help="Disable the bar-close maintenance-margin liquidation halt (native "
+             "lane, nautilus_trade_fill only; v1, on by default). Rollback/debug "
+             "escape hatch — see "
+             "openspec/changes/2026-07-12-nautilus-liquidation-halt/design.md.",
+    )
+    parser.add_argument(
+        "--no-funding-settlement",
+        action="store_true",
+        help="Disable real funding-settlement modeling (native lane, "
+             "nautilus_trade_fill only; v1 bar-close accrual, on by default "
+             "when a funding table is provisioned). Rollback/debug escape "
+             "hatch — see "
+             "openspec/changes/2026-07-12-nautilus-funding-settlement/design.md.",
     )
     parser.add_argument(
         "--max-ticks",
@@ -887,16 +949,77 @@ def _build_report_text(
         f"PnL Total:      ${m.get('total_pnl', 0):+,.2f}  ({fmt_pct(m.get('total_pnl_pct', 0), sign=True)})",
         f"Total trades:   {m.get('total_trades', 0)}",
         f"Total fees:     ${m.get('total_fees', 0):,.2f}",
-        # F2: perp funding is not modeled — disclose per-run (optimistic on holds
-        # that cross an 8h settlement boundary). Immaterial for short scalps.
-        *(["Funding:        NOT MODELED (perp funding excluded -- PnL optimistic "
-           "on holds crossing 8h settlement)"]
-          if m.get("funding_modeled") is False else []),
+        # Real funding-settlement modeling (v1, native lane only): disclose
+        # per-run whether funding was actually modeled, and how many windows.
+        *([f"Funding:        MODELED ({m.get('funding_windows_charged', 0)} window(s), "
+           f"total ${m.get('funding_total', 0):+,.2f} USDT"
+           + (f", {m.get('funding_windows_missing', 0)} missing" if m.get('funding_windows_missing', 0) else "")
+           + (f", {m.get('funding_windows_skipped_inflight', 0)} skipped in-flight" if m.get('funding_windows_skipped_inflight', 0) else "")
+           # R4-002: these three were computed but never surfaced in the
+           # human-readable report — the JSON key alone is not disclosure.
+           + (f", {m.get('funding_windows_skipped_no_qty', 0)} skipped no-qty" if m.get('funding_windows_skipped_no_qty', 0) else "")
+           + (f", {m.get('funding_ambiguous_charged', 0)} ambiguous-bracket charged" if m.get('funding_ambiguous_charged', 0) else "")
+           + ")"]
+          if m.get("funding_modeled") else
+          ["Funding:        NOT MODELED (perp funding excluded -- PnL optimistic "
+           "on holds crossing 8h settlement)"
+           + (f" [{m.get('funding_table_error')}]" if m.get("funding_table_error") else "")]),
+        # JA-011: loud partial-coverage banner, mirrors the OI under-seed
+        # disclosure posture — a gap in the funding table biases PnL
+        # optimistic for holds in the uncovered ranges. Denominator mirrors
+        # the R4-001 fix: includes skipped-no-qty windows (genuinely
+        # in-scope, uncharged), excludes skipped-inflight (out of scope).
+        *([f"[FUNDING: PARTIAL COVERAGE] {m.get('funding_windows_missing', 0) + m.get('funding_windows_skipped_no_qty', 0)} of "
+           f"{m.get('funding_windows_charged', 0) + m.get('funding_windows_missing', 0) + m.get('funding_windows_skipped_no_qty', 0)} "
+           f"settlement window(s) uncharged (missing rate or no usable quantity) -- "
+           f"PnL optimistic for holds in uncovered ranges."]
+          if m.get("funding_coverage") == "partial" else []),
+        # liq_guard_skips_funding_depleted (JA-008): documented as "a blind
+        # spot that must not be silent" — a funding-driven wb<=0 means the
+        # real account was likely liquidated while this backtest rides on.
+        # Needs human-readable visibility, not just a log line + JSON key.
+        *([f"[FUNDING-DRIVEN LIQ-GUARD SKIP] {m.get('liq_guard_skips_funding_depleted', 0)} "
+           f"bar(s) had wallet balance <= 0 (after accrued funding) but the "
+           f"liquidation-halt guard skipped the check -- the real account was "
+           f"likely already liquidated while this backtest rides on."]
+          if m.get("liq_guard_skips_funding_depleted", 0) > 0 else []),
         # F-3: no execution-layer liquidation model (equity floored at 0, no
         # maintenance-margin halt). Disclose per-run.
         *(["Liquidation:    NOT MODELED (equity floored at 0; no maintenance-margin "
            "halt -- a margin breach mid-hold is not enforced)"]
           if m.get("liquidation_modeled") is False else []),
+        # Event-based halt signal (D-003): liquidation_halts stays independent
+        # of the depletion `liquidated` flag (a cross liquidation leaves
+        # residual equity > 0). OR it into the halt disclosure without
+        # overwriting `liquidated`'s depletion meaning.
+        *([f"[LIQUIDATION HALT] {m.get('liquidation_halts', 0)} position(s) "
+           f"force-closed at the computed maintenance-margin liquidation price "
+           f"this run (bar-close v1, native lane)."]
+          if m.get("liquidation_halts", 0) > 0 else []),
+        *([f"[BREACH-BUT-ESCAPED] {m.get('breach_but_escaped', 0)} bar(s) breached "
+           f"the liquidation price but escaped via a non-liquidation path "
+           f"(TP/SL/condition exit, in-flight-exit stand-down, or entry-bar "
+           f"restriction) -- disclosed bar-close model blind spot, no ledger effect."]
+          if m.get("breach_but_escaped", 0) > 0 else []),
+        # H3 (R1-001/R4-004): MMR table provenance disclosure whenever the
+        # halt was modeled this run.
+        *([f"[LIQUIDATION MMR] table version={m.get('mmr_table_version')} -- "
+           f"{'UNVERIFIED' if m.get('mmr_table_unverified') else 'verified'} "
+           f"against the live Binance schedule."]
+          if m.get("liquidation_modeled") and m.get("mmr_table_version") is not None
+          else []),
+        # H1 (R4-003): a non-flat SimulatedExchange after a liquidation halt
+        # is a hard signal, not a footnote -- surface it prominently.
+        *([f"[LIQUIDATION FLATTEN FAILED] {m.get('liquidation_flatten_failed', 0)} "
+           f"reduce-only flatten(s) failed to build/submit after a liquidation "
+           f"halt -- the ledger row was closed but the SimulatedExchange net "
+           f"position may remain NON-FLAT. Audit before trusting this run."]
+          if m.get("liquidation_flatten_failed", 0) > 0 else []),
+        # A4/H3: the halt was disabled gracefully because the MMR table
+        # failed to load/validate this run.
+        *([f"[LIQUIDATION HALT DISABLED] MMR table invalid -- halt disabled "
+           f"for this run: {m.get('liq_table_error')}"]
+          if m.get("liq_table_error") else []),
         *(["[MARGIN-BREACH] Intra-trade MTM drawdown >= initial capital: this run "
            "likely could NOT have happened on the venue (real liquidation would "
            "have closed the position). Treat PnL as fiction."]
@@ -1149,10 +1272,73 @@ def _annotate_native_execution_metrics(
     # trade-count divergence (backtest can produce MORE trades than live).
     # Behavior is unchanged; this only measures the gap.
     metrics["same_bar_reentries"] = int(getattr(strategy, "_same_bar_reentries", 0) or 0)
+    # R2-001b / R3-001: bars where the worst intrabar price breached the
+    # bar-start liquidation price but no halt fired (SL/TP/condition escape,
+    # in-flight-exit stand-down, or entry-bar restriction) — a transparency
+    # counter for the bar-close model's disclosed residual blind spots. Pure
+    # pass-through of strategy state; no derivation logic here (R2-001b).
+    metrics["breach_but_escaped"] = int(getattr(strategy, "breach_but_escaped", 0) or 0)
+    # H1 (R4-003): pass through the flatten-failure counter so a non-flat
+    # SimulatedExchange after a liquidation halt is visible in the report,
+    # not silent.
+    metrics["liquidation_flatten_failed"] = int(
+        getattr(strategy, "liquidation_flatten_failed", 0) or 0
+    )
+    # H3 (R1-001/R4-004): disclose whether the MMR table failed to
+    # load/validate this run (A4) — the halt is disabled gracefully in that
+    # case, and the report must say so rather than silently show zero halts.
+    metrics["liq_table_error"] = getattr(strategy, "_liq_table_error", None)
+    # JA2-002 / JD-B-001: `liquidation_modeled` was computed BEFORE this
+    # function runs (it only knows nautilus_trade_fill + liquidation_halt_
+    # enabled at that point — `_liq_table_error` isn't populated until here,
+    # since it is read from strategy state). A table load/validation failure
+    # means the halt was NOT actually enforced this run even though those two
+    # flags were true — downgrade the metric so the report doesn't claim
+    # liquidation was modeled when it silently disabled itself. The
+    # `liq_table_error` string + banner already explain why.
+    if metrics["liq_table_error"] and metrics.get("liquidation_modeled"):
+        metrics["liquidation_modeled"] = False
     ledger = getattr(strategy, "_native_ledger", None) if strategy is not None else None
     metrics["native_fills_count"] = len(getattr(ledger, "order_events", [])) if ledger else 0
     metrics["commission_events_total"] = len(getattr(ledger, "commission_events", [])) if ledger else 0
     metrics.setdefault("parity_warnings", [])
+
+
+def _compute_funding_coverage(
+    *,
+    funding_modeled: bool,
+    funding_windows_charged: int,
+    funding_windows_missing: int,
+    funding_windows_skipped_no_qty: int,
+) -> str:
+    """PURE helper (R4-001/R2-003, mutation-proof): the funding-coverage
+    tri-state banner input, mirrors the OI under-seed disclosure posture.
+
+    >``_FUNDING_PARTIAL_COVERAGE_THRESHOLD`` uncharged (of windows that were
+    IN SCOPE — a position was open at the boundary — but not charged, either
+    because the rate was missing OR because no usable quantity was found)
+    -> "partial" — PnL optimistic for holds in the uncovered ranges.
+
+    R4-001: the denominator previously excluded
+    `funding_windows_skipped_no_qty`, which could report "full" coverage on a
+    run that was mostly silently skipped for lack of a usable quantity.
+    `funding_windows_skipped_inflight` is intentionally EXCLUDED from both —
+    those windows were genuinely out of scope (the position drained intrabar
+    strictly before the settlement instant), not a coverage gap.
+
+    Factored out of `main()` (same rationale as `_augment_native_metrics`)
+    so `test_funding_coverage_banner.py` can call this directly instead of
+    re-implementing its math in the test body.
+    """
+    if not funding_modeled:
+        return "none"
+    uncharged = funding_windows_missing + funding_windows_skipped_no_qty
+    in_scope = funding_windows_charged + uncharged
+    if in_scope == 0 or uncharged == 0:
+        return "full"
+    if (uncharged / in_scope) > _FUNDING_PARTIAL_COVERAGE_THRESHOLD:
+        return "partial"
+    return "full"
 
 
 def _augment_native_metrics(
@@ -1225,6 +1411,89 @@ def _augment_native_metrics(
             (metrics["total_pnl_haircut"] / capital * 100) if capital > 0 else 0.0
         )
 
+        # WU1 fill-fidelity-r4: per-trade haircut cost annotation + ADDITIVE
+        # haircut-adjusted ratio metrics (profit_factor_haircut/win_rate_haircut/
+        # sharpe_ratio_haircut/sortino_ratio_haircut). Foundation for haircut-aware
+        # ranking consumers landing later -- this round only EMITS the keys, never
+        # mutates pnl_net/total_pnl/equity/any existing key.
+        _per_trade = BacktestMetrics.execution_haircut_per_trade(trades, args.slippage_pct)
+        # Annotate EVERY input row in place with its own cost (additive key,
+        # dicts are the SAME objects later persisted by `_save_outputs` ->
+        # `_persistable_trades`; only the EOD-synthetic row is dropped there).
+        for _row, _pt in zip(trades, _per_trade):
+            _row["haircut_cost_usdt"] = _pt["cost_usdt"]
+
+        if args.slippage_pct > 0:
+            # Mirror calculate_from_event_ledger's scored-row filter exactly
+            # (metrics.py ~line 81-85): excludes the EOD-synthetic close (no
+            # realized PnL) and any row with a None pnl. LIQ-synthetic rows DO
+            # have a real pnl (booked at the liquidation price) so they stay
+            # scored here, same as in calculate_from_event_ledger.
+            _scored_idx = [
+                i
+                for i, t in enumerate(trades)
+                if t.get("exit_source") != _EOD_SYNTHETIC_MARKER
+                and t.get("pnl_net", t.get("realized_pnl")) is not None
+            ]
+            _sf = BacktestMetrics._safe_float
+            adj_pnls = [
+                _sf(trades[i].get("pnl_net", trades[i].get("realized_pnl")))
+                - _per_trade[i]["cost_usdt"]
+                for i in _scored_idx
+            ]
+
+            if adj_pnls:
+                _wins = [p for p in adj_pnls if p > 0]
+                _losses = [p for p in adj_pnls if p <= 0]
+                _gross_profit = sum(_wins) if _wins else 0.0
+                _gross_loss = abs(sum(_losses)) if _losses else 0.0
+                # Same zero-guard/inf convention as BacktestMetrics.calculate's
+                # profit_factor (metrics.py ~line 370).
+                metrics["profit_factor_haircut"] = (
+                    _gross_profit / _gross_loss
+                    if _gross_loss > 0
+                    else (float("inf") if _gross_profit > 0 else 0)
+                )
+                _n = len(adj_pnls)
+                _win_count = len(_wins)
+                metrics["win_rate_haircut"] = (
+                    _win_count / _n * 100 if _n > 0 else 0
+                )
+
+                if capital > 0:
+                    _returns = [p / capital for p in adj_pnls]
+                else:
+                    _returns = [0.0 for _ in adj_pnls]
+                _avg_return = sum(_returns) / len(_returns) if _returns else 0
+                if len(_returns) > 1:
+                    _variance = sum((r - _avg_return) ** 2 for r in _returns) / (
+                        len(_returns) - 1
+                    )
+                    _std_return = math.sqrt(_variance)
+                else:
+                    _std_return = 0
+                _annual_factor = math.sqrt(365)
+                metrics["sharpe_ratio_haircut"] = (
+                    (_avg_return / _std_return) * _annual_factor
+                    if _std_return > 0
+                    else 0
+                )
+                _negative_returns = [r for r in _returns if r < 0]
+                if _negative_returns:
+                    _downside_variance = sum(r ** 2 for r in _negative_returns) / len(
+                        _returns
+                    )
+                    _downside_std = math.sqrt(_downside_variance)
+                    metrics["sortino_ratio_haircut"] = (
+                        (_avg_return / _downside_std) * _annual_factor
+                        if _downside_std > 0
+                        else 0
+                    )
+                else:
+                    metrics["sortino_ratio_haircut"] = (
+                        float("inf") if _avg_return > 0 else 0
+                    )
+
 
 def _annotate_parity_report(metrics: dict, execution_mode: str, requested: bool) -> None:
     """Record explicit parity-report status without silently claiming approval."""
@@ -1275,7 +1544,44 @@ def _compare_parity_metrics(native_metrics: dict, compat_metrics: dict) -> dict:
         PnL values.  Native is the MORE faithful fill model.  Forcing PnL
         equality would degrade native to compat's crude slippage model, which
         is architecturally wrong.  PnL is logged for transparency only.
+
+    D-010 (liquidation halt, native lane only): on a wide-excursion fixture
+    where the native lane's bar-close maintenance-margin halt fires
+    (liquidation_halts > 0), native and compat trade_count/exit_reason
+    sequences WILL diverge by design -- the compat lane (TradeSimulator) has
+    no liquidation halt yet (deferred fast-follow mirror). This is an
+    EXPECTED, documented divergence, not a fidelity regression; any parity
+    fixture that intentionally exercises a liquidating excursion should be
+    excluded from strict trade_count/win_rate parity assertions pending that
+    fast-follow. See
+    openspec/changes/2026-07-12-nautilus-liquidation-halt/design.md "Parity".
     """
+    # I1 fix (JD-B-004/R3-010): make the D-010 exclusion PROGRAMMATIC, not
+    # just a docstring note. When the native-lane run reports
+    # liquidation_halts > 0, the compat lane (no halt yet) is EXPECTED to
+    # diverge on trade_count/win_rate by design -- exclude this comparison
+    # from the STRICT structural gate and log why, rather than silently (or
+    # falsely) failing/passing a by-design divergence.
+    native_liquidation_halts = int(native_metrics.get("liquidation_halts", 0) or 0)
+    if native_liquidation_halts > 0:
+        logger.info(
+            "[parity] native lane fired %d liquidation halt(s) this run -- "
+            "excluding trade_count/win_rate/exit_reason from strict parity "
+            "(compat lane has no liquidation halt yet, D-010 by-design "
+            "divergence).",
+            native_liquidation_halts,
+        )
+        return {
+            "status": "excluded",
+            "excluded_reason": (
+                f"native lane fired {native_liquidation_halts} liquidation "
+                "halt(s) -- compat lane has no halt (D-010 by-design "
+                "divergence); strict trade_count/win_rate/exit_reason parity "
+                "not applicable this run."
+            ),
+            "checks": {},
+        }
+
     native_trades = int(native_metrics.get("total_trades", 0) or 0)
     compat_trades = int(compat_metrics.get("total_trades", 0) or 0)
     native_pnl = _safe_float(native_metrics.get("total_pnl"))
@@ -1630,6 +1936,15 @@ def main() -> None:
         )
         sys.exit(2)
 
+    # R3-004: --slippage-pct must never be negative -- a negative execution
+    # cost is meaningless and would silently INFLATE PnL (a negative
+    # haircut) with no warning. Fail loud, same pattern as --capital above.
+    try:
+        _validate_slippage_pct(args.slippage_pct)
+    except ValueError as exc:
+        print(f"Error: {exc}")
+        sys.exit(2)
+
     # ── Logging ───────────────────────────────────────────────────────────────
     log_level = logging.DEBUG if args.verbose else logging.WARNING
     logging.basicConfig(
@@ -1831,6 +2146,8 @@ def main() -> None:
         mode=args.mode,
         execution_mode=args.execution_mode,
         native_bracket_exits=native_bracket_exits,
+        liquidation_halt_enabled=not args.no_liquidation_halt,
+        funding_settlement_enabled=not args.no_funding_settlement,
         initial_capital=args.capital,
         leverage=args.leverage,
         slippage_pct=args.slippage_pct,
@@ -1896,6 +2213,12 @@ def main() -> None:
         )
         print(f"[Nautilus] Fees:      {args.fees_pct:.3f}% taker / {args.maker_fees_pct:.3f}% maker | Slippage: {args.slippage_pct:.3f}%{_slip_suffix}")
         print(f"[Nautilus] Execution: {config.execution_mode}")
+        if _should_warn_zero_slippage_native(config.execution_mode, args.slippage_pct):
+            print(
+                "[Nautilus] WARNING: execution haircut disabled (--slippage-pct 0) "
+                "-- VALIDATED verdicts will be execution-cost-blind.",
+                file=sys.stderr,
+            )
         if plan.unsupported:
             print(f"[Nautilus] Validation: {plan.validation_status} ({len(plan.unsupported)} unsupported)")
         print()
@@ -2432,24 +2755,85 @@ def main() -> None:
     # 5.1: record both fee rates. In bracket mode a resting TP LIMIT fills MAKER
     # (charged this rate by Nautilus per the fill's liquidity side); SL/market = taker.
     metrics["maker_fees_pct"] = args.maker_fees_pct
-    # F2: perpetual funding is NOT modeled in the PnL/equity chain (FundingActor
-    # is an indicator input only; SimulatedExchange charges no funding). Disclose
-    # it per-run so a reader of a multi-day/overnight backtest sees the optimistic
-    # bias explicitly instead of only finding it buried in the roadmap docs. On
-    # BTCUSDT perp at ~0.01%/8h this is immaterial for short scalps (holds that
-    # never cross a 00:00/08:00/16:00 UTC boundary) but material for long holds
-    # (documented spikes to 0.1-1%/8h). Modeling real funding settlement is a
-    # separate follow-up; this is disclosure only.
-    metrics["funding_modeled"] = False
-    # F-3 (RONDA 5, safe metrics-layer): the venue has NO liquidation model — equity
-    # is floored at 0 post-hoc and execution never halts at a maintenance-margin
-    # breach. Disclose it per-run (like funding). Additionally, leverage the F-2
-    # intra-trade MTM drawdown to flag when a position WOULD have been liquidated
-    # mid-hold: if the deepest MTM dip meets/exceeds the initial capital, the run is
-    # likely physically unreachable on the venue (the real position would have been
-    # liquidated before recovering). A full execution-layer maintenance-margin halt
-    # is a deferred SDD follow-up.
-    metrics["liquidation_modeled"] = False
+    # Real funding-settlement modeling (v1, native lane only — see
+    # openspec/changes/2026-07-12-nautilus-funding-settlement/design.md).
+    # `funding_modeled` is a POST-RUN re-check (JA2-002 pattern, mirrors
+    # `liquidation_modeled`'s downgrade below): the flag/lane must be
+    # enabled AND a funding table must have actually loaded AND no
+    # FundingTableError must have been observed during the run. Absent flag,
+    # absent table, or a table failure ⇒ False (same disclosure line as
+    # before — PnL optimistic on holds crossing an 8h settlement boundary).
+    _funding_enabled_cfg = bool(getattr(config, "funding_settlement_enabled", True))
+    _funding_lane_ok = config.execution_mode == "nautilus_trade_fill"
+    _funding_table_meta = None
+    if _funding_enabled_cfg and _funding_lane_ok:
+        try:
+            from backend_nautilus.backtest import funding_rates as _funding_rates
+
+            _funding_table_meta = _funding_rates.table_meta()
+        except Exception:
+            _funding_table_meta = None
+    _funding_table_error = getattr(strat, "_funding_table_error", None)
+    metrics["funding_modeled"] = bool(
+        _funding_enabled_cfg
+        and _funding_lane_ok
+        and _funding_table_meta is not None
+        and _funding_table_error is None
+    )
+    if metrics["funding_modeled"]:
+        metrics["funding_table_retrieved_at"] = _funding_table_meta.get("retrieved_at_utc")
+    metrics["funding_windows_charged"] = int(getattr(strat, "funding_windows_charged", 0) or 0)
+    metrics["funding_windows_missing"] = int(getattr(strat, "funding_windows_missing", 0) or 0)
+    metrics["funding_windows_skipped_inflight"] = int(
+        getattr(strat, "funding_windows_skipped_inflight", 0) or 0
+    )
+    metrics["funding_windows_skipped_no_qty"] = int(
+        getattr(strat, "funding_windows_skipped_no_qty", 0) or 0
+    )
+    metrics["funding_ambiguous_charged"] = int(
+        getattr(strat, "funding_ambiguous_charged", 0) or 0
+    )
+    metrics["funding_total"] = _safe_float(getattr(strat, "funding_total", 0.0))
+    metrics["liq_guard_skips_funding_depleted"] = int(
+        getattr(strat, "liq_guard_skips_funding_depleted", 0) or 0
+    )
+    metrics["funding_table_error"] = _funding_table_error
+    metrics["funding_coverage"] = _compute_funding_coverage(
+        funding_modeled=metrics["funding_modeled"],
+        funding_windows_charged=metrics["funding_windows_charged"],
+        funding_windows_missing=metrics["funding_windows_missing"],
+        funding_windows_skipped_no_qty=metrics["funding_windows_skipped_no_qty"],
+    )
+    # As of the bar-close liquidation halt (v1, native lane only — see
+    # openspec/changes/2026-07-12-nautilus-liquidation-halt/design.md), the
+    # venue DOES enforce a maintenance-margin breach check on every 5m bar
+    # (position-still-open, AFTER SL/TP/condition exit processing). This is a
+    # best-effort CONSERVATIVE bar-close model, not a full intrabar
+    # SimulatedExchange liquidation-order rewrite (deferred fast-follow) — see
+    # `breach_but_escaped` below for the disclosed residual intrabar-ordering
+    # blind spots (TP-escape, entry-bar dip). liquidation_modeled reflects
+    # whether the halt path was actually enabled for this run, not merely
+    # whether the native lane was selected.
+    metrics["liquidation_modeled"] = (
+        config.execution_mode == "nautilus_trade_fill"
+        and bool(getattr(config, "liquidation_halt_enabled", True))
+    )
+    # H3 (R1-001/R4-004): disclose the MMR table's provenance whenever the
+    # halt is modeled — the seed table is still UNVERIFIED against the live
+    # Binance schedule (A3). Best-effort: never let a table-load failure at
+    # this point crash the report itself.
+    if metrics["liquidation_modeled"]:
+        try:
+            from backend_nautilus.backtest import margin_tiers as _margin_tiers
+
+            _table = _margin_tiers.get_table()
+            metrics["mmr_table_version"] = _table.version
+            # True = still UNVERIFIED against the live Binance schedule
+            # (the disclosing default — see A3/A1).
+            metrics["mmr_table_unverified"] = bool(_table.verify_against_live_binance)
+        except Exception:
+            metrics["mmr_table_version"] = None
+            metrics["mmr_table_unverified"] = None
     # NOTE: mtm_liquidation_breach is computed AFTER _annotate_native_execution_metrics
     # below, which is what populates max_drawdown_abs_mtm (RONDA 2 fix RA-A-001/RA-B-001:
     # computing it here read the key before it existed → always False / dead banner).
@@ -2470,6 +2854,11 @@ def main() -> None:
             metrics["reconciliation"],
         )
     if config.execution_mode == "nautilus_trade_fill":
+        # JA2-002 / JD-B-001: _annotate_native_execution_metrics downgrades
+        # metrics["liquidation_modeled"] to False when it finds a
+        # strategy._liq_table_error, since liq_table_error is only known
+        # once this call reads strategy state (after liquidation_modeled
+        # was first computed above from static config flags).
         _annotate_native_execution_metrics(
             metrics=metrics,
             all_trades=all_trades,
@@ -2503,7 +2892,13 @@ def main() -> None:
             report["requested"] = True
             report["baseline_execution_mode"] = "compat_fixed_slippage"
             metrics["parity_report"] = report
-            if report["status"] != "pass":
+            if report["status"] == "excluded":
+                # I1: D-010 by-design divergence (native liquidation halt
+                # fired) -- not a tolerance failure, do not warn as one.
+                metrics.setdefault("parity_warnings", []).append(
+                    report.get("excluded_reason", "Parity excluded (liquidation halt fired).")
+                )
+            elif report["status"] != "pass":
                 metrics.setdefault("parity_warnings", []).append(
                     "Compat-vs-native parity comparison exceeded tolerance."
                 )

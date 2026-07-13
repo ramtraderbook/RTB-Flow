@@ -209,11 +209,20 @@ en `backend/main.py`): `POST /api/robustness/run` (lanza el análisis), `GET
 ## 8. Contrato del report JSON (artifact-first, estilo kiploks)
 
 > **Corrección (implementación real):** NO existe un único `report.json` unificado como el de
-> abajo. `RobustnessReport` (`analysis/contracts.py`, `schema_version: "familia_a/4"`) es
-> **solo Familia A** — contiene `bootstrap` + `montecarlo` + `overfit_stats` + `whatif`, sin
-> bloques `wfo` ni `scenarios`. El WFO y los escenarios de estrés emiten **reports separados**
-> (contratos en `wfo/contracts.py` y `scenarios/contracts.py`). El JSON de abajo es el diseño
-> aspiracional original, no el artefacto emitido hoy.
+> abajo. `RobustnessReport` (`analysis/contracts.py`, `schema_version: "familia_a/7"` as of
+> fill-fidelity R4) es **solo Familia A** — contiene `bootstrap` + `montecarlo` + `overfit_stats`
+> + `whatif`, sin bloques `wfo` ni `scenarios`. El WFO y los escenarios de estrés emiten **reports
+> separados** (contratos en `wfo/contracts.py` y `scenarios/contracts.py`). El JSON de abajo es el
+> diseño aspiracional original, no el artefacto emitido hoy.
+>
+> **Haircut-aware returns (fill-fidelity R4, `familia_a/7`):** Familia A (bootstrap CIs, Monte
+> Carlo ruin probability, DSR/PBO) now computes per-trade returns net of the WU1 execution-haircut
+> cost — `RunIdentity.returns_basis: "pnl_net_minus_haircut"` — instead of raw `pnl_net`. Backward
+> compatible: older/legacy artifacts (and Cribado/compat trade rows, which never populate the
+> haircut cost) carry `Trade.haircut_cost_usdt = 0.0`, so their returns basis is byte-identical to
+> the pre-R4 raw math. See `docs/NAUTILUS_BACKTESTER_USAGE.md` "Haircut-adjusted ranking metrics"
+> for the full picture (this is the SAME haircut that now also drives the LLM Generator's fitness
+> ranking).
 
 ```json
 {

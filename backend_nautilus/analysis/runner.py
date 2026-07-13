@@ -32,6 +32,7 @@ from backend_nautilus.analysis.contracts import (
     RunIdentity,
     RunInputs,
 )
+from backend_nautilus.analysis.returns import RETURNS_BASIS, adjusted_pnl_net
 from backend_nautilus.analysis.returns import sharpe as sharpe_of
 from backend_nautilus.analysis.returns import trade_returns
 from backend_nautilus.analysis.stats.bootstrap import run_bootstrap
@@ -66,7 +67,15 @@ from backend_nautilus.analysis.stats.whatif import run_whatif
 # consolidated into /5) because the two changes shipped as separate commits and
 # each commit's tests pin their own version string — the doctrine is one bump
 # per published-contract change, whether value-semantics or shape.
-SCHEMA_VERSION = "familia_a/6"
+# Bumped to /7 (WU3, finding H-c — `openspec/changes/2026-07-12-fill-fidelity-r4/`):
+# every PnL-derived stat (bootstrap pnl/sharpe CIs, montecarlo drawdown,
+# DSR/PBO via returns, whatif, RunIdentity.observed_pnl_net/observed_sharpe)
+# now nets out `Trade.haircut_cost_usdt` (WU1) before computing — a VALUE
+# change under a NEW schema string (not a silent /6 value-semantics bump,
+# unlike /3-/5, because this one also adds `RunIdentity.returns_basis` as an
+# explicit disclosure field). Compat/legacy artifacts with no haircut field
+# parse as 0.0 (loader.py) and are numerically unaffected.
+SCHEMA_VERSION = "familia_a/7"
 
 # Canonical, order-stable list of the five Familia A analyses. Also fixes the
 # RNG substream index of each stochastic analysis (see `run`): bootstrap and
@@ -223,8 +232,10 @@ def run(
 
     # RunIdentity: observed_sharpe/observed_pnl_net RECOMPUTADOS via
     # returns.py, NUNCA leidos de vuelta de metrics.json (design.md §2b).
+    # WU3 (H-c): observed_pnl_net es AHORA neto de haircut de ejecucion
+    # (adjusted_pnl_net) — la misma base que `returns` (trade_returns) ya usa.
     observed_sharpe = sharpe_of(returns)
-    observed_pnl_net = float(sum(t.pnl_net for t in trades))
+    observed_pnl_net = float(sum(adjusted_pnl_net(t) for t in trades))
 
     run_identity = RunIdentity(
         strategy=inputs.strategy,
@@ -242,6 +253,8 @@ def run(
         execution_mode=str(inputs.metrics.get("execution_mode", "")),
         validation_status=str(inputs.metrics.get("validation_status", "")),
         exit_model=str(inputs.metrics.get("exit_model", "")),
+        # WU3 (H-c) — disclosure of the returns convention this report used.
+        returns_basis=RETURNS_BASIS,
     )
 
     # generated_at es SOLO metadata — jamas se usa en ningun calculo de

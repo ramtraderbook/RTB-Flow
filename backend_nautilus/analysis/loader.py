@@ -24,8 +24,9 @@ _METRICS_FILE = "metrics.json"
 _EQUITY_FILE = "equity.json"
 
 # Keys del dataclass Trade — el set completo de 21 campos que exige
-# spec.md (Artifact Loader). Parseo tolerante via `.get(...)`: cualquier
-# key extra del JSON que no este declarada aca se ignora.
+# spec.md (Artifact Loader) + el 22° campo aditivo `haircut_cost_usdt`
+# (WU3/H-c, default 0.0 para back-compat). Parseo tolerante via `.get(...)`:
+# cualquier key extra del JSON que no este declarada aca se ignora.
 _TRADE_FIELDS = (
     "id",
     "strategy_name",
@@ -48,6 +49,9 @@ _TRADE_FIELDS = (
     "entry_fee",
     "exit_fee",
     "is_partial",
+    # WU3 (H-c) — 22° campo, aditivo. Parseado tolerante via `.get(...)` con
+    # default 0.0 aplicado abajo (back-compat: artefactos viejos no lo traen).
+    "haircut_cost_usdt",
 )
 
 _EQUITY_FIELDS = ("trade_id", "timestamp", "equity", "peak", "drawdown_pct", "pnl_net")
@@ -124,6 +128,33 @@ def _parse_trade(raw: dict) -> Trade | None:
             f"'{_TRADES_FILE}' malformado: trade id={trade_id!r} no trae 'entry_time' "
             "— requerido para el orden canonico (entry_time, id)."
         )
+    # WU3 (H-c): `haircut_cost_usdt` es un campo ADITIVO opcional (0.0 por
+    # default en artefactos viejos que no lo escriben todavia). Cuando SI
+    # esta presente, se valida fail-loud igual que pnl_net: debe ser un
+    # numero finito y no-negativo (un costo de ejecucion negativo es
+    # matematicamente incoherente y envenenaria en silencio los returns
+    # netos de haircut corriente abajo).
+    haircut_cost = kwargs.get("haircut_cost_usdt")
+    if haircut_cost is None:
+        kwargs["haircut_cost_usdt"] = 0.0
+    else:
+        haircut_invalid = isinstance(haircut_cost, bool) or not isinstance(
+            haircut_cost, (int, float)
+        )
+        if not haircut_invalid:
+            try:
+                haircut_invalid = not math.isfinite(float(haircut_cost)) or float(
+                    haircut_cost
+                ) < 0.0
+            except OverflowError:
+                haircut_invalid = True
+        if haircut_invalid:
+            raise RobustnessInputError(
+                f"'{_TRADES_FILE}' malformado: trade id={trade_id!r} tiene "
+                f"haircut_cost_usdt={haircut_cost!r} (esperado: numero finito >= 0) "
+                "— no se puede computar returns netos de haircut con un costo invalido."
+            )
+        kwargs["haircut_cost_usdt"] = float(haircut_cost)
     return Trade(**kwargs)
 
 

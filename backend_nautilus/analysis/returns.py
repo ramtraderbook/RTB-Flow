@@ -1,12 +1,26 @@
 """La UNICA convencion de returns de la Familia A.
 
 Espeja `backend_nautilus/backtest/metrics.py` (mirror of
-`BacktestMetrics.calculate()` Sharpe/Sortino annualization) exactamente:
-returns por trade = `pnl_net / initial_capital`, desvio estandar con
-`ddof=1`, Sharpe anualizado con `* sqrt(365)` (365-day 24/7 crypto
-calendar). Ningun otro modulo de `backend_nautilus/analysis/` puede definir
-una serie de returns alternativa (spec.md, requerimiento "Shared Returns
-Convention").
+`BacktestMetrics.calculate()` Sharpe/Sortino annualization) casi exactamente:
+returns por trade = `(pnl_net - haircut_cost_usdt) / initial_capital`
+(WU3, finding H-c), desvio estandar con `ddof=1`, Sharpe anualizado con
+`* sqrt(365)` (365-day 24/7 crypto calendar). Ningun otro modulo de
+`backend_nautilus/analysis/` puede definir una serie de returns alternativa
+(spec.md, requerimiento "Shared Returns Convention").
+
+BASIS — net-of-execution-haircut (WU3, `openspec/changes/2026-07-12-fill-fidelity-r4/`):
+Familia A antes rankeaba estrategias ciega al costo de ejecucion post-hoc
+(slippage/latencia) que `BacktestMetrics.execution_haircut_per_trade` (WU1)
+ya calcula por trade y persiste como `Trade.haircut_cost_usdt` (campo
+ADITIVO, ver contracts.py). Cada stat de Familia A (bootstrap/montecarlo/
+DSR/PBO/whatif) que consume PnL directa o indirectamente (via esta funcion o
+via `adjusted_pnl_net`) usa el PnL YA neto de ese costo — nunca el
+`pnl_net` crudo. Artefactos compat/legacy (`trades.json` sin el campo, o
+carriles compat que no calculan haircut) traen `haircut_cost_usdt=0.0` por
+default del loader — su comportamiento es bit-idéntico al de antes de WU3
+(el slippage de esos carriles ya viene "price-baked" en `pnl_net`, no hay
+doble descuento). `pnl_net` en si NUNCA se muta — el ajuste es siempre
+aditivo/no-destructivo en el punto de consumo.
 """
 
 from __future__ import annotations
@@ -17,9 +31,26 @@ import numpy as np
 
 from backend_nautilus.analysis.contracts import Trade
 
+# Echoed en RunIdentity.returns_basis (contracts.py) — ver docstring de
+# arriba. Constante unica para que el string nunca diverja entre el reporte
+# y este modulo.
+RETURNS_BASIS = "pnl_net_minus_haircut"
+
+
+def adjusted_pnl_net(trade: Trade) -> float:
+    """PnL neto de UN trade, ADEMAS neto del haircut de ejecucion post-hoc.
+
+    `= trade.pnl_net - trade.haircut_cost_usdt`. NUNCA muta `trade.pnl_net`
+    (el dataclass es frozen) — este es el UNICO accesor que toda la Familia A
+    debe usar cuando necesita el PnL de un trade individual. `haircut_cost_usdt`
+    es `0.0` en artefactos compat/legacy (ver docstring del modulo), asi que
+    esta funcion es un no-op aritmetico sobre esos runs.
+    """
+    return trade.pnl_net - trade.haircut_cost_usdt
+
 
 def trade_returns(trades: list[Trade], initial_capital: float) -> np.ndarray:
-    """Calcula la serie de returns por trade = pnl_net / initial_capital.
+    """Calcula la serie de returns por trade = adjusted_pnl_net(t) / initial_capital.
 
     Args:
         trades: lista de trades cerrados (orden canonico ya aplicado por el loader).
@@ -28,7 +59,7 @@ def trade_returns(trades: list[Trade], initial_capital: float) -> np.ndarray:
     Returns:
         Array numpy de dtype float con un valor por trade. Vacio si no hay trades.
     """
-    return np.array([t.pnl_net / initial_capital for t in trades], dtype=float)
+    return np.array([adjusted_pnl_net(t) / initial_capital for t in trades], dtype=float)
 
 
 def sharpe(returns: np.ndarray) -> float:

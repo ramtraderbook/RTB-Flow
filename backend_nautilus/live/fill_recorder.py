@@ -58,6 +58,20 @@ Schema (one JSON object per line, one line per OrderFilled):
   commission        float | null
   commission_currency str | null
   liquidity_side    str | null
+  tags              list[str] | null  best-effort, looked up by client_order_id from
+                                   the OrderInitialized event (H4 leg tagging --
+                                   RTB-LEG:entry/stop_loss/take_profit_1/
+                                   take_profit_2/exit:{reason}/flatten_overfill,
+                                   see yaml_signal_strategy.py). Null for
+                                   pre-H4 recordings or orders whose
+                                   OrderInitialized was never observed (bounded
+                                   dict eviction, or a live process attach after
+                                   the order was already initialized).
+  position_id       str | null   OrderFilled.position_id (str), null if the
+                                   event carries no position_id. Groups every
+                                   fill belonging to the same live position
+                                   (1 entry + N exit legs) for leg-aware
+                                   backtest pairing.
 
 Flush pattern mirrors `backend_nautilus/live/live_recorder.py`:
   - write-then-clear under _flush_lock (periodic + on_stop never race)
@@ -78,7 +92,7 @@ from datetime import datetime, timezone
 from typing import Optional
 
 from nautilus_trader.common.actor import Actor
-from nautilus_trader.model.events import OrderFilled, OrderSubmitted
+from nautilus_trader.model.events import OrderFilled, OrderInitialized, OrderSubmitted
 
 logger = logging.getLogger(__name__)
 
@@ -102,6 +116,10 @@ class LiveFillRecorder(Actor):
     # Max pending-submit entries before oldest half is evicted (orders that
     # never fill would otherwise leak this dict forever).
     _SUBMIT_MAX = 50_000
+    # Max pending-tags entries before oldest half is evicted (same rationale
+    # as _SUBMIT_MAX -- an order that is initialized but never fills would
+    # otherwise leak this dict forever in a 24/7 live process).
+    _TAGS_MAX = 50_000
     # Max seen-fill dedup entries before oldest half is evicted.
     _DEDUP_MAX = 100_000
     # Max in-memory buffered rows awaiting flush. On persistent flush
@@ -135,6 +153,12 @@ class LiveFillRecorder(Actor):
         # client_order_id -> OrderSubmitted.ts_event (ms), for latency-to-fill.
         self._submit_ts: dict[str, int] = {}
         self._submit_order: deque[str] = deque()
+
+        # client_order_id -> OrderInitialized.tags (list[str] | None), for
+        # H4 leg tagging (RTB-LEG:...). Same bounded FIFO eviction pattern
+        # as _submit_ts/_submit_order.
+        self._order_tags: dict[str, Optional[list]] = {}
+        self._order_tags_order: deque[str] = deque()
 
         # Dedup by (client_order_id, venue_order_id, ts_event) -- bounded
         # set + FIFO deque, same pattern as LiveTradeRecorder's trade_id dedup.
@@ -231,7 +255,9 @@ class LiveFillRecorder(Actor):
         caught, logged, and swallowed here -- never re-raised.
         """
         try:
-            if isinstance(event, OrderSubmitted):
+            if isinstance(event, OrderInitialized):
+                self._on_order_initialized(event)
+            elif isinstance(event, OrderSubmitted):
                 self._on_order_submitted(event)
             elif isinstance(event, OrderFilled):
                 self._on_order_filled(event)
@@ -264,6 +290,28 @@ class LiveFillRecorder(Actor):
                 if self._submit_order:
                     old = self._submit_order.popleft()
                     self._submit_ts.pop(old, None)
+
+    def _on_order_initialized(self, event: OrderInitialized) -> None:
+        """Record leg tags (RTB-LEG:...) for this client_order_id (H4).
+
+        OBSERVE-ONLY: tags are pure metadata already attached at order
+        construction by the strategy (see yaml_signal_strategy.py) -- this
+        recorder never mutates them, only mirrors them for later lookup by
+        `_buffer_fill`.
+        """
+        client_order_id = str(event.client_order_id)
+        tags = getattr(event, "tags", None)
+
+        if client_order_id not in self._order_tags:
+            self._order_tags_order.append(client_order_id)
+        self._order_tags[client_order_id] = list(tags) if tags else None
+
+        if len(self._order_tags) > self._TAGS_MAX:
+            evict_count = self._TAGS_MAX // 2
+            for _ in range(evict_count):
+                if self._order_tags_order:
+                    old = self._order_tags_order.popleft()
+                    self._order_tags.pop(old, None)
 
     def _on_order_filled(self, event: OrderFilled) -> None:
         self._buffer_fill(event)
@@ -302,6 +350,13 @@ class LiveFillRecorder(Actor):
         commission_currency = str(commission.currency) if commission is not None else None
         liquidity_side = getattr(event, "liquidity_side", None)
 
+        # H4: best-effort leg tags looked up by client_order_id, recorded by
+        # _on_order_initialized. Kept in the dict (NOT popped) since a single
+        # order can receive multiple partial fills, each needing the same
+        # tag lookup.
+        tags = self._order_tags.get(client_order_id)
+        position_id = getattr(event, "position_id", None)
+
         row = {
             "client_order_id": client_order_id,
             "venue_order_id": venue_order_id or None,
@@ -319,6 +374,8 @@ class LiveFillRecorder(Actor):
             "commission": commission_value,
             "commission_currency": commission_currency,
             "liquidity_side": getattr(liquidity_side, "name", None),
+            "tags": tags,
+            "position_id": str(position_id) if position_id is not None else None,
         }
         # Hold the same lock used by _flush_locked's snapshot+drain so an
         # append can never interleave with a flush in progress. Without

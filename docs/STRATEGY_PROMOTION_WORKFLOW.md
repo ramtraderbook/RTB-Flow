@@ -229,7 +229,15 @@ a fragile exit path so the gate is proven to discriminate, not just to pass):
 The gate discriminates cleanly, and the split is by **exit model**, not by entry
 thesis:
 
-- **`bar_close_heuristic` (default) → latency-robust.** SL/TP are decided at the 5m
+- **`bar_close_heuristic` → latency-robust.** This exit model is the
+  unconditional default on the LIVE path (paper/testnet/real, pinned
+  regardless of any backtest flag). In the BACKTEST it is NOT the default —
+  the backtest default is native bracket exits
+  (`native_bracket_exits=True`, `backend_nautilus/backtest/config.py:43`,
+  ADR-0009); the two 15m examples above ran with `bar_close_heuristic` in
+  the backtest (via `--legacy-bar-exits` or a pre-ADR-0009 run), which is
+  precisely why they are useful as the latency-robust calibration case here.
+  SL/TP are decided at the 5m
   bar close, so latency cannot make a fill miss a fleeting intrabar touch. Entries
   are market orders whose fill price barely moves in 80 ms on a liquid instrument;
   trade count is identical across latencies. Both 15m strategies keep ≈ 100 % of PnL
@@ -250,6 +258,25 @@ one — the discrimination the gate exists to provide.
 **Reference:** `docs/NAUTILUS_BACKTESTER_USAGE.md` — "Latency Stress Sweep".
 Helper: `scripts/latency_stress_sweep.py`. Latency isolation: `backend_nautilus/backtest/latency.py`.
 
+**Receipt content-binding (R4 hardening — R-05):** every `summary.json` this
+sweep writes now stamps `meta.strategy_yaml_sha256` (sha256 of the strategy
+YAML's exact bytes at sweep time, resolved from `backend/signals/strategies/
+<strategy>.yaml`/`.yml`). `run_live_nautilus.py::_check_latency_receipt`
+(consumed by Step 3 and Step 4 below) compares this against the CURRENT
+strategy YAML's hash at gate time and rejects a receipt whose strategy config
+was edited after the sweep ran — a receipt earned against an old YAML no
+longer silently validates a new one. Receipts written before this field
+existed (no `strategy_yaml_sha256`) are accepted without content-binding
+(back-compat).
+
+**Receipt freshness strictness (R4 hardening — L-mtime):** a receipt's
+"produced at" timestamp prefers `meta.generated_at`; only OLD receipts
+lacking that field fall back to the `summary.json` file's mtime (a weaker,
+`touch`/`git checkout`/copy-renewable timestamp) — and doing so now ALWAYS
+logs a loud warning. Set `LATENCY_RECEIPT_REQUIRE_GENERATED_AT=1` to reject
+such generated_at-less receipts outright instead of trusting mtime at all
+(default OFF, back-compat).
+
 ---
 
 ## Step 2c — Stress Scenarios (Finalists Only)
@@ -267,6 +294,13 @@ this gate). It is a manual promotion instrument, same category as Step 2b.
 scope as Step 2b. Reuses the WFO guarded seam (`wfo/fold_runner.run_segment`)
 verbatim — every scenario is a fresh `nautilus_trade_fill` replay, never
 Cribado cache.
+
+**Calibration note:** the fitness/ranking `execution_haircut` (native runs
+only — see `docs/NAUTILUS_BACKTESTER_USAGE.md`) defaults to `--slippage-pct
+0.01` (2 bps roundtrip). This is a **provisional, uncalibrated floor**, not a
+measured venue statistic — it should be replaced by the measured ADVERSE-p95
+from `scripts/compare_fills_vs_backtest.py` once real paper/testnet fill
+sessions exist to calibrate against.
 
 **Run (baseline + fee-shock + slippage-×5, all fresh native replays):**
 ```bash
@@ -576,6 +610,17 @@ synthetic dry_run reachability + emission check.
    TESTNET_EXEC_DRY_RUN=false
    ```
    > NEVER use mainnet keys for these variables.
+3. A passing, non-expired Step 2b latency-stress receipt for this strategy
+   under `results/latency_stress/` (R4 hardening — M-latency-0). This is now
+   an **ENFORCED prerequisite**, not paper-only: `run_live_nautilus.py`'s
+   `_check_latency_receipt` gate runs for `--testnet-exec` exactly as it does
+   for the paper lane, and REFUSES to start (fail-closed, `sys.exit(2)`) with
+   no passing receipt on record. The receipt is content-bound to the strategy
+   YAML's exact bytes (`meta.strategy_yaml_sha256`) — a receipt earned before
+   a post-sweep YAML edit is rejected, forcing a fresh Step 2b run. Diagnostic
+   sessions may bypass with `--allow-latency-unvalidated` (loudly logged,
+   never used for a promotion-grade testnet run). See Step 2b above for the
+   `LATENCY_RECEIPT_REQUIRE_GENERATED_AT` strict flag.
 
 **Run:**
 ```bash

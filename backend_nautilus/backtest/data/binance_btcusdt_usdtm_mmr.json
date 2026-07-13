@@ -1,0 +1,21 @@
+{
+  "_comment": "BTCUSDT USDT-M Maintenance Margin Rate (MMR) tier table. Seeded from Binance's PUBLICLY PUBLISHED USDT-M futures leverage/margin bracket schedule (standard tier shape used across Binance USDT-M BTCUSDT documentation and mirrored by third-party venue-parity references). THIS FILE MUST BE MANUALLY VERIFIED AGAINST THE LIVE BINANCE BTCUSDT USDT-M SCHEDULE (https://www.binance.com/en/futures/trading-rules/perpetual/leverage-margin) BEFORE THIS CHANGE IS MERGED — Binance revises tiers periodically and this agent cannot reach a live network endpoint to confirm the exact current brackets/amounts. Do not treat retrieved_date below as a live-verified timestamp; it is the date this seed file was authored. Tiers 8-10 `ma` were corrected in version 2 to satisfy the internal tier-continuity invariant (ma_n = ma_{n-1} + (mmr_n - mmr_{n-1}) * max_notional_{n-1}); they are still UNVERIFIED against live Binance.",
+  "_verify_against_live_binance": true,
+  "_source_date": "2026-07-12",
+  "version": "2",
+  "source_url": "https://www.binance.com/en/futures/trading-rules/perpetual/leverage-margin",
+  "retrieved_date": "2026-07-12",
+  "symbol": "BTCUSDT",
+  "brackets": [
+    { "max_notional": 50000, "mmr": 0.004, "ma": 0 },
+    { "max_notional": 600000, "mmr": 0.005, "ma": 50 },
+    { "max_notional": 3000000, "mmr": 0.010, "ma": 3050 },
+    { "max_notional": 12000000, "mmr": 0.025, "ma": 48050 },
+    { "max_notional": 70000000, "mmr": 0.050, "ma": 348050 },
+    { "max_notional": 100000000, "mmr": 0.100, "ma": 3848050 },
+    { "max_notional": 230000000, "mmr": 0.125, "ma": 6348050 },
+    { "max_notional": 480000000, "mmr": 0.150, "ma": 12098050 },
+    { "max_notional": 600000000, "mmr": 0.250, "ma": 60098050 },
+    { "max_notional": 800000000, "mmr": 0.500, "ma": 210098050 }
+  ]
+}

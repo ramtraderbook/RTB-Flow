@@ -8,18 +8,60 @@ Recibe el output de un backtest (metricas + equity curve + trades) y:
 4. Retorna un FitnessResult con todo consolidado
 
 Mapeo desde BacktestMetrics.calculate():
-  total_pnl              → net_profit
-  profit_factor          → profit_factor
+  total_pnl_haircut (si presente) → net_profit; si no, total_pnl → net_profit
+      (NATIVE runs con execution haircut mergeado escriben total_pnl_haircut en
+      metrics.json — ver docs/ADR/ y backend_nautilus/backtest/metrics.py. Cribado
+      cache y compat NO tienen esa key → fallback a total_pnl, byte-idéntico al
+      comportamiento previo. Cuando se usa el haircut, avg_trade_pnl se recalcula
+      net_profit/total_trades para no quedar inconsistente con el avg_trade crudo
+      del dict.)
+  profit_factor_haircut (si presente) → profit_factor; si no, profit_factor → profit_factor
+      (WU2 fidelity fix H-a: mismo patrón prefer-with-fallback que net_profit.
+      profit_factor alimenta DOS consumidores — el término pf_score del
+      fitness_score compuesto ~25% del peso, y el filtro eliminatorio
+      min_profit_factor — así que ambos quedan haircut-aware en runs NATIVE.)
   max_drawdown_pct       → max_drawdown_pct (BacktestMetrics lo guarda POSITIVO → se niega)
   max_drawdown_abs       → usado internamente para ret_dd_ratio
   total_trades           → total_trades
-  win_rate               → win_rate
+  win_rate_haircut (si presente) → win_rate; si no, win_rate → win_rate
+      (fill-fidelity R4 fix: prefer-with-fallback, mismo patron que
+      net_profit/profit_factor. win_rate alimenta el reporte Y el filtro
+      eliminatorio min_win_rate -- haircut puede convertir ganadores chicos
+      en perdedores, asi que el filtro debe ser haircut-aware en runs NATIVE.)
   avg_trade              → avg_trade_pnl
   max_consecutive_losses → max_consecutive_losses
   avg_win / avg_loss     → payout_ratio (avg_loss es negativo en BacktestMetrics)
-  sharpe_ratio           → sharpe
-  sortino_ratio          → sortino
+  sharpe_ratio_haircut (si presente) → sharpe; si no, sharpe_ratio → sharpe (solo
+      display/report, no entra al fitness_score compuesto ni a ningún filtro)
+  sortino_ratio_haircut (si presente) → sortino; si no, sortino_ratio → sortino (idem, solo display)
   avg_duration_seconds   → avg_duration_minutes (÷60)
+
+  DEUDA DECLARADA (residual honesto, WU2, corregido fill-fidelity R4): ret_dd_ratio
+  (30% del fitness_score, vía rdr_score) usa net_profit (YA haircut-aware) pero
+  divide por max_dd_abs — que sigue RAW — y stag_score/dd_score (45% combinado
+  del peso: 25% anti-stagnation + 20% anti-drawdown) derivan de
+  max_dd_pct/equity_curve, también RAW.
+
+  CORRECCIÓN (R4 — la formulación previa era matemáticamente FALSA): con un
+  costo de haircut acumulado c(t) NO decreciente, el drawdown verdadero
+  haircut-adjusted DD_adj(t) >= DD_raw(t) para CUALQUIER prefijo (el drawdown
+  crudo SUBESTIMA el drawdown real post-haircut, nunca lo sobreestima). Por lo
+  tanto dd_score/stag_score/el denominador de ret_dd_ratio, que usan la equity
+  curve RAW, son OPTIMISTAS respecto de un cálculo completamente
+  haircut-adjusted — NO "conservadores/nunca optimistas" como decía esta nota
+  antes. SÍ son más bajos que pre-R4 (los numeradores ahora son
+  haircut-aware), pero eso es "conservador vs. el status quo anterior", no
+  "conservador en términos absolutos". El residual queda ACOTADO (el costo de
+  haircut es chico relativo al notional en la mayoría de los casos) pero es
+  real y no se cierra acá: sintetizar una equity curve haircut-adjusted
+  requeriría alinear el costo por-trade (`execution_haircut_per_trade`, una
+  fila por TRADE) contra los equity snapshots del ledger nativo
+  (`_native_ledger.equity_snapshots`, potencialmente varios snapshots por
+  trade en un TP1 parcial) sin tocar la contabilidad ya auditada — evaluado
+  en fill-fidelity R4 y NO implementado por no quedar limpiamente aditivo;
+  ver docs/NAUTILUS_BACKTESTER_USAGE.md para el detalle. Cribado/compat runs
+  no tienen ninguna key *_haircut → comportamiento byte-idéntico al previo a
+  WU1/WU2 (misma garantía de siempre).
 """
 
 from __future__ import annotations
@@ -95,6 +137,24 @@ class FitnessResult:
     # Sourced from the Nautilus metrics dict; surfaced in fitness_json so the UI
     # can flag a wiped-out run distinctly from a merely-bad drawdown. Default False.
     liquidated: bool = False
+    # ── Haircut ranking flag (fidelity fix H1/H2/WU2) ─────────────────────────
+    # True when net_profit (and avg_trade_pnl) were sourced from
+    # metrics["total_pnl_haircut"] instead of raw metrics["total_pnl"]. Only
+    # NATIVE (Replay Nautilus) runs emit total_pnl_haircut; Cribado cache/compat
+    # runs never set this. Default False for auditability.
+    # WU2 (H-a/H-b): profit_factor/sharpe/sortino/win_rate now ALSO prefer
+    # their *_haircut counterparts when present, but the gating is NOT
+    # identical to total_pnl_haircut's: in scripts/run_backtest_nautilus.py's
+    # native-mode merge, total_pnl_haircut/total_pnl_pct_haircut are emitted
+    # unconditionally (even at --slippage-pct 0), while profit_factor_haircut/
+    # win_rate_haircut/sharpe_ratio_haircut/sortino_ratio_haircut are gated on
+    # BOTH slippage_pct>0 AND a non-empty scored-row list. At slippage 0 the
+    # two bases are numerically equal anyway (haircut cost is 0), so this
+    # flag stays a faithful (if not byte-literal) summary of "was ANY ranking
+    # metric haircut-adjusted this run".
+    # ret_dd_ratio/stag_score/dd_score stay RAW by design — see module docstring
+    # "DEUDA DECLARADA" for the honest residual.
+    haircut_applied: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         """Serializa a dict con floats redondeados a 4 decimales."""
@@ -136,22 +196,52 @@ class FitnessEvaluator:
             period_days:    Duracion del periodo de backtest en dias.
         """
         # ── Mapear metricas existentes ────────────────────────────────────────
-        net_profit = float(metrics.get("total_pnl", 0.0))
-        profit_factor = float(metrics.get("profit_factor", 0.0))
+        # H1 fidelity fix: preferir el PnL haircut-adjusted (NATIVE runs) sobre
+        # el raw. Cribado/compat no emiten total_pnl_haircut → fallback a
+        # total_pnl (byte-idéntico al comportamiento previo).
+        haircut_applied = "total_pnl_haircut" in metrics
+        net_profit = float(
+            metrics.get("total_pnl_haircut", metrics.get("total_pnl", 0.0))
+        )
+        # WU2 fidelity fix H-a: prefer-with-fallback, same pattern as net_profit
+        # above. Drives BOTH the pf_score term of fitness_score AND the
+        # min_profit_factor eliminatory filter. Cribado/compat lack
+        # profit_factor_haircut → falls back to raw profit_factor, unchanged.
+        profit_factor = float(
+            metrics.get("profit_factor_haircut", metrics.get("profit_factor", 0.0))
+        )
 
         # BacktestMetrics guarda max_drawdown_pct como POSITIVO → negarlo
         max_dd_pct = -abs(float(metrics.get("max_drawdown_pct", 0.0)))
         max_dd_abs = float(metrics.get("max_drawdown_abs", 0.0))
 
         total_trades = int(metrics.get("total_trades", 0))
-        win_rate = float(metrics.get("win_rate", 0.0))
+        # fill-fidelity R4 fix (JD Judge A, WARNING): prefer-with-fallback,
+        # same pattern as net_profit/profit_factor above. win_rate feeds BOTH
+        # the reported win_rate AND the eliminatory min_win_rate filter below
+        # -- without this, a native strategy that flips small winners to
+        # losers under haircut could pass min_win_rate on the optimistic raw
+        # WR. Cribado/compat lack win_rate_haircut -> falls back to raw
+        # win_rate, unchanged.
+        win_rate = float(metrics.get("win_rate_haircut", metrics.get("win_rate", 0.0)))
 
-        # avg_trade es total_pnl / total_trades (ya calculado en BacktestMetrics)
-        avg_trade_pnl = float(metrics.get("avg_trade", 0.0))
+        # avg_trade es total_pnl / total_trades (ya calculado en BacktestMetrics).
+        # Si se uso el haircut, recalcular para no quedar inconsistente con
+        # net_profit (el avg_trade crudo del dict sigue siendo raw-PnL-based).
+        if haircut_applied and total_trades > 0:
+            avg_trade_pnl = net_profit / total_trades
+        else:
+            avg_trade_pnl = float(metrics.get("avg_trade", 0.0))
         max_consec_losses = int(metrics.get("max_consecutive_losses", 0))
 
-        sharpe = float(metrics.get("sharpe_ratio", 0.0))
-        sortino = float(metrics.get("sortino_ratio", 0.0))
+        # WU2 fidelity fix H-b: report-only display fields, prefer-with-fallback.
+        # Neither feeds fitness_score nor any eliminatory filter today.
+        sharpe = float(
+            metrics.get("sharpe_ratio_haircut", metrics.get("sharpe_ratio", 0.0))
+        )
+        sortino = float(
+            metrics.get("sortino_ratio_haircut", metrics.get("sortino_ratio", 0.0))
+        )
 
         avg_dur_min = float(metrics.get("avg_duration_seconds", 0.0)) / 60.0
 
@@ -208,6 +298,7 @@ class FitnessEvaluator:
             # FIX B3: thread the wipeout flag from the metrics dict (default False
             # if the engine did not emit it) so it reaches fitness_json → the UI.
             liquidated=bool(metrics.get("liquidated", False)),
+            haircut_applied=haircut_applied,
         )
 
         passes, failures = self._check_filters(result)
