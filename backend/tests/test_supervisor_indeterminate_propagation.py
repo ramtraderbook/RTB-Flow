@@ -118,14 +118,24 @@ class TestTrustedCallIndeterminateTolerance:
 
     def test_trusted_post_allow_flag_requires_health_confirmation(self, monkeypatch):
         """The mutating POST is only tolerated when a read-only health GET
-        confirms OUR reachable healthy backend on loopback."""
+        confirms OUR reachable healthy backend on loopback — proven by the
+        instance token this supervisor injected at launch, not by a bare
+        healthy-200 (see TestSiblingInstanceIdentityGate)."""
         import scripts.supervisor as sup
 
         self._wire_indeterminate(monkeypatch)
         posted: list[str] = []
         monkeypatch.setattr(
+            "scripts.supervisor._load_state",
+            lambda: {"backend_instance_token": "tok-ours"},
+        )
+        monkeypatch.setattr(
             "scripts.supervisor._get",
-            lambda path, timeout=5: {"healthy": True} if path == "/health/hot-path" else None,
+            lambda path, timeout=5: (
+                {"healthy": True, "instance_token": "tok-ours"}
+                if path == "/health/hot-path"
+                else None
+            ),
         )
         monkeypatch.setattr(
             "scripts.supervisor._post",
@@ -166,7 +176,14 @@ class TestCmdStopIndeterminate:
 
         flush_posts: list[str] = []
         kills: list[int] = []
-        state = {"backend_pid": 4321, "frontend_pid": None, "supervisor_pid": None}
+        # El escenario "our backend answers" incluye el token de instancia que
+        # este supervisor habría inyectado al lanzarlo (identity gate).
+        state = {
+            "backend_pid": 4321,
+            "frontend_pid": None,
+            "supervisor_pid": None,
+            "backend_instance_token": "tok-ours",
+        }
 
         monkeypatch.setattr("scripts.supervisor._print_startup_clamp_warnings", lambda: None)
         monkeypatch.setattr("scripts.supervisor._load_state", lambda: state)
@@ -177,7 +194,9 @@ class TestCmdStopIndeterminate:
         monkeypatch.setattr(
             "scripts.supervisor._get",
             lambda path, timeout=5: (
-                {"healthy": health_healthy} if path == "/health/hot-path" else None
+                {"healthy": health_healthy, "instance_token": "tok-ours"}
+                if path == "/health/hot-path"
+                else None
             ),
         )
         monkeypatch.setattr(
@@ -452,6 +471,241 @@ class TestDeferredStartupOrphanSweep:
             "a real orphan must be cleaned once the probe recovers — not left forever"
         )
         assert 9999 not in kill_calls, "the untrusted listener must never be killed"
+
+
+class TestSiblingInstanceIdentityGate:
+    """JD r2 convergente: /health/hot-path es código genérico compartido por
+    CUALQUIER clone de este repo — un 200 healthy NO prueba que el que responde
+    sea NUESTRO backend. Con probe indeterminado (identidad indemostrable via
+    netstat), un POST mutante solo puede dispararse cuando el token de
+    instancia devuelto por el health GET coincide con el que ESTE supervisor
+    inyectó al lanzar su uvicorn. Cierra también A2-002 (F6a detectaba un
+    ocupante ajeno pero seguía POSTeando)."""
+
+    OUR_TOKEN = "aaaa1111bbbb2222cccc3333dddd4444"
+    SIBLING_TOKEN = "ffff9999eeee8888dddd7777cccc6666"
+
+    def _wire(self, monkeypatch, *, state_token, response_token, healthy=True):
+        import scripts.supervisor as sup
+        from scripts.supervisor import BackendTrust
+
+        posted: list[str] = []
+        monkeypatch.setattr(
+            "scripts.supervisor._get_backend_trust",
+            lambda: BackendTrust(status="indeterminate", pid=None, reason="x"),
+        )
+        state = {"backend_instance_token": state_token} if state_token else {}
+        monkeypatch.setattr("scripts.supervisor._load_state", lambda: state)
+
+        health: dict = {"healthy": healthy}
+        if response_token is not None:
+            health["instance_token"] = response_token
+
+        monkeypatch.setattr(
+            "scripts.supervisor._get",
+            lambda path, timeout=5: health if path == "/health/hot-path" else None,
+        )
+        monkeypatch.setattr(
+            "scripts.supervisor._post",
+            lambda path, timeout=15.0: posted.append(path) or (200, {"status": "stopped"}),
+        )
+        return sup, posted
+
+    def test_sibling_healthy_200_with_token_mismatch_never_gets_the_post(self, monkeypatch):
+        """EL test que faltaba: blackout de netstat + un sibling/clone RTB
+        (mismo código, responde healthy 200) ocupando el 8000 → el POST
+        mutante de control de recorder NO se emite."""
+        import scripts.supervisor as sup_mod
+        from scripts.supervisor import POST_SKIPPED_UNTRUSTED
+
+        sup, posted = self._wire(
+            monkeypatch,
+            state_token=self.OUR_TOKEN,
+            response_token=self.SIBLING_TOKEN,
+        )
+        code, _body = sup._trusted_post(
+            "/recorder/depth-hf/stop", allow_indeterminate_healthy=True
+        )
+        assert code == POST_SKIPPED_UNTRUSTED
+        assert posted == [], (
+            "a healthy-200 answerer with a FOREIGN instance token is not our "
+            "backend — the mutating POST must never be issued"
+        )
+
+    def test_matching_token_allows_the_post(self, monkeypatch):
+        sup, posted = self._wire(
+            monkeypatch,
+            state_token=self.OUR_TOKEN,
+            response_token=self.OUR_TOKEN,
+        )
+        code, _body = sup._trusted_post(
+            "/recorder/depth-hf/stop", allow_indeterminate_healthy=True
+        )
+        assert code == 200
+        assert posted == ["/recorder/depth-hf/stop"]
+
+    def test_token_absent_in_response_skips_the_post(self, monkeypatch):
+        """Backend viejo (pre-token) o proceso ajeno sin env var → identidad
+        no demostrable → fail-closed."""
+        from scripts.supervisor import POST_SKIPPED_UNTRUSTED
+
+        sup, posted = self._wire(
+            monkeypatch, state_token=self.OUR_TOKEN, response_token=None
+        )
+        code, _body = sup._trusted_post(
+            "/recorder/depth-hf/stop", allow_indeterminate_healthy=True
+        )
+        assert code == POST_SKIPPED_UNTRUSTED
+        assert posted == []
+
+    def test_no_registered_token_skips_even_if_response_echoes_one(self, monkeypatch):
+        """Supervisor sin token registrado (backend adoptado, no lanzado por
+        él) → no hay identidad que probar → fail-closed."""
+        from scripts.supervisor import POST_SKIPPED_UNTRUSTED
+
+        sup, posted = self._wire(
+            monkeypatch, state_token=None, response_token=self.SIBLING_TOKEN
+        )
+        code, _body = sup._trusted_post(
+            "/recorder/depth-hf/stop", allow_indeterminate_healthy=True
+        )
+        assert code == POST_SKIPPED_UNTRUSTED
+        assert posted == []
+
+    def test_ensure_recorder_restart_post_not_issued_to_sibling(self, monkeypatch):
+        """A2-002: el watchdog detecta el recorder caído (GET read-only sigue
+        corriendo) pero el POST /start NO se emite contra un ocupante de
+        identidad no probada — se saltea acotado hasta que netstat se recupere
+        o la identidad pruebe."""
+        import scripts.supervisor as sup
+        from scripts.supervisor import BackendTrust
+
+        posted: list[str] = []
+        status_gets: list[str] = []
+
+        monkeypatch.setattr(
+            "scripts.supervisor._is_port_8000_trusted", lambda: (False, None)
+        )
+        monkeypatch.setattr(
+            "scripts.supervisor._get_backend_trust",
+            lambda: BackendTrust(status="indeterminate", pid=None, reason="x"),
+        )
+        monkeypatch.setattr(
+            "scripts.supervisor._load_state",
+            lambda: {"backend_instance_token": self.OUR_TOKEN},
+        )
+
+        def fake_get(path, timeout=5):
+            if path == "/health/hot-path":
+                return {"healthy": True, "instance_token": self.SIBLING_TOKEN}
+            status_gets.append(path)
+            return {"running": False}
+
+        monkeypatch.setattr("scripts.supervisor._get", fake_get)
+        monkeypatch.setattr(
+            "scripts.supervisor._post",
+            lambda path, timeout=15.0: posted.append(path) or (200, {}),
+        )
+        monkeypatch.setattr("scripts.supervisor.time.sleep", lambda s: None)
+
+        result = sup._ensure_recorder({}, allow_indeterminate_healthy=True)
+
+        assert result is False
+        assert "/recorder/depth-hf/status" in status_gets, (
+            "read-only STATUS monitoring must keep running on indeterminate"
+        )
+        assert posted == [], "the restart POST must not reach an unproven occupant"
+
+    def test_start_uvicorn_injects_matching_token_into_env_and_state(
+        self, monkeypatch, tmp_path
+    ):
+        """Round-trip productor: el token que _start_uvicorn persiste en el
+        state es EXACTAMENTE el que inyecta por env al uvicorn hijo — es lo
+        que /health/hot-path devuelve y el gate compara."""
+        from types import SimpleNamespace
+        import scripts.supervisor as sup
+
+        monkeypatch.setattr(sup, "LOGS_DIR", tmp_path)
+        monkeypatch.setattr(sup, "BACKEND_LOG_PATH", tmp_path / "backend.log")
+        popen_kwargs: dict = {}
+
+        def fake_popen(*a, **k):
+            popen_kwargs.update(k)
+            return SimpleNamespace(pid=1234)
+
+        monkeypatch.setattr(sup.subprocess, "Popen", fake_popen)
+
+        state: dict = {}
+        try:
+            sup._start_uvicorn(reason="boot", session_restart_count=0, state=state)
+        finally:
+            if sup._backend_log_handle is not None:
+                sup._backend_log_handle.close()
+                sup._backend_log_handle = None
+
+        token = state.get("backend_instance_token")
+        assert token, "the launch must register an instance token in state"
+        env = popen_kwargs.get("env")
+        assert env is not None, "the child env must be provided"
+        assert env.get("RTB_BACKEND_INSTANCE_TOKEN") == token
+
+    def test_cmd_stop_sibling_takes_the_loud_no_flush_path(self, monkeypatch, capsys):
+        """cmd_stop con sibling healthy-200 pero token ajeno → NO POSTea el
+        flush a la instancia ajena y avisa FUERTE (nunca silencioso)."""
+        import scripts.supervisor as sup
+
+        flush_posts: list[str] = []
+        state = {
+            "backend_pid": 4321,
+            "frontend_pid": None,
+            "supervisor_pid": None,
+            "backend_instance_token": self.OUR_TOKEN,
+        }
+
+        monkeypatch.setattr("scripts.supervisor._print_startup_clamp_warnings", lambda: None)
+        monkeypatch.setattr("scripts.supervisor._load_state", lambda: state)
+        monkeypatch.setattr("scripts.supervisor._save_state", lambda s: None)
+        monkeypatch.setattr(
+            "scripts.supervisor._is_port_8000_trusted", lambda: (False, None)
+        )
+        monkeypatch.setattr(
+            "scripts.supervisor._get",
+            lambda path, timeout=5: (
+                {"healthy": True, "instance_token": self.SIBLING_TOKEN}
+                if path == "/health/hot-path"
+                else None
+            ),
+        )
+        monkeypatch.setattr(
+            "scripts.supervisor._trusted_post",
+            lambda path, timeout=15.0, **kw: flush_posts.append(path)
+            or (200, {"status": "stopped", "session_snapshots": 1}),
+        )
+        monkeypatch.setattr(
+            "scripts.supervisor._wait_for_recorder_stopped",
+            lambda s, max_wait_s=30, **kw: True,
+        )
+        monkeypatch.setattr(
+            "scripts.supervisor._wait_for_l2_raw_recorder_stopped",
+            lambda s, max_wait_s=30, **kw: True,
+        )
+        monkeypatch.setattr("scripts.supervisor._pid_alive", lambda pid: pid == 4321)
+        monkeypatch.setattr("scripts.supervisor._pid_liveness", lambda pid: False)
+        monkeypatch.setattr("scripts.supervisor._is_pid_trusted_backend", lambda pid: True)
+        monkeypatch.setattr("scripts.supervisor._kill_pid", lambda pid, tree=False: None)
+        monkeypatch.setattr("scripts.supervisor._safe_kill_port_8000", lambda s: None)
+        monkeypatch.setattr("scripts.supervisor._get_pid_from_port", lambda port: None)
+        monkeypatch.setattr("scripts.supervisor._kill_all_rtb_backends", lambda exclude_pid=None: 0)
+        monkeypatch.setattr("scripts.supervisor._sweep_stale_depthhf_marker", lambda s: 0)
+        monkeypatch.setattr("scripts.supervisor.time.sleep", lambda s: None)
+
+        sup.cmd_stop()
+
+        out = capsys.readouterr().out
+        assert flush_posts == [], (
+            "cmd_stop must never POST-flush a foreign same-code instance"
+        )
+        assert "indeterminado" in out.lower(), out
 
 
 class TestIndeterminateStreakWarningRateLimit:

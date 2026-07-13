@@ -142,6 +142,31 @@ class TestProbePortTriState:
         assert probe.state == "occupied"
         assert probe.pid == 4242
 
+    def test_sock_close_oserror_does_not_break_the_probe(self, monkeypatch):
+        """F9 (A-004): un OSError en sock.close() tras un connect exitoso no
+        debe propagar (mataría el supervisor 24/7 sin guard top-level) ni
+        alterar el resultado — el socket ya probó 'ocupado'."""
+        import scripts.supervisor as sup
+
+        class _ExplodingCloseSocket:
+            def close(self):
+                raise OSError("close failed")
+
+        netstat_stdout = (
+            "  Proto  Local Address          Foreign Address        State           PID\n"
+            "  TCP    0.0.0.0:8000           0.0.0.0:0              LISTENING       4242\n"
+        )
+        monkeypatch.setattr(
+            "scripts.supervisor.socket.create_connection",
+            lambda addr, timeout=None: _ExplodingCloseSocket(),
+        )
+        monkeypatch.setattr("scripts.supervisor.subprocess.run", self._fake_netstat_run(0, netstat_stdout))
+
+        probe = sup._probe_port(8000)
+
+        assert probe.state == "occupied"
+        assert probe.pid == 4242
+
     def test_clean_netstat_no_match_after_tcp_occupied_returns_indeterminate(self, monkeypatch):
         """TCP proved occupied but netstat's clean run found no LISTENING
         match for the port (listener died between the two probes) — a
@@ -320,8 +345,11 @@ def _wire_loop(monkeypatch, state, *, probe_after_startup, get_after_startup, re
     monkeypatch.setattr("scripts.supervisor._get", fake_get)
     monkeypatch.setattr("scripts.supervisor._restart_backend", restart_fn or default_restart_fn)
     monkeypatch.setattr("scripts.supervisor._ensure_frontend", mark_post_startup)
-    monkeypatch.setattr("scripts.supervisor._ensure_recorder", lambda current: True)
-    monkeypatch.setattr("scripts.supervisor._ensure_l2_raw_recorder", lambda current: True)
+    # **kw: los _ensure_* reales aceptan allow_indeterminate_healthy — un
+    # mock posicional-only rompería con TypeError cualquier path futuro que
+    # los invoque con el kwarg durante un ciclo indeterminate.
+    monkeypatch.setattr("scripts.supervisor._ensure_recorder", lambda current, **kw: True)
+    monkeypatch.setattr("scripts.supervisor._ensure_l2_raw_recorder", lambda current, **kw: True)
     monkeypatch.setattr("scripts.supervisor._graceful_shutdown", lambda current: None)
     monkeypatch.setattr("scripts.supervisor.HEALTH_INTERVAL_S", 1)
     monkeypatch.setattr("scripts.supervisor.time.sleep", lambda seconds: None)
@@ -468,6 +496,39 @@ class TestFreePortImmediateReconfirmation:
 
         assert restart_calls == [(False, "dead")], (
             "both probes free (genuine crash) must restart within ONE cycle"
+        )
+
+    def test_spurious_free_then_indeterminate_reprobe_skips_the_cycle(self, monkeypatch):
+        """F4 residual: primera sonda 'free' pero la re-confirmación inmediata
+        resuelve 'indeterminate' — NO es una muerte confirmada; el ciclo se
+        saltea sin restart (el próximo ciclo re-evalúa)."""
+        import scripts.supervisor as sup
+        from scripts.supervisor import PortProbe
+
+        state = _base_state()
+        probe_states = iter(["free", "indeterminate"])
+
+        def probe_after_startup(port):
+            st = next(probe_states, "indeterminate")
+            if st == "free":
+                return PortProbe(state="free", pid=None, reason="TCP connect refused")
+            return PortProbe(state="indeterminate", pid=None, reason="netstat down")
+
+        def get_after_startup(path, timeout):
+            return None
+
+        restart_calls = _wire_loop(
+            monkeypatch, state,
+            probe_after_startup=probe_after_startup,
+            get_after_startup=get_after_startup,
+            max_post_startup_cycles=2,
+        )
+
+        sup._stop_flag = False
+        sup._run_supervisor_loop()
+
+        assert restart_calls == [], (
+            "free re-probed as indeterminate is NOT a confirmed death — no restart"
         )
 
     def test_spurious_free_then_occupied_does_not_restart(self, monkeypatch):

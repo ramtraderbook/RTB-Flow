@@ -99,3 +99,25 @@ def test_record_sample_increments_sample_count() -> None:
     monitor.record_sample(2.0)
 
     assert monitor.stats()["sample_count"] == before + 2
+
+
+def test_hot_path_health_exposes_instance_identity(monkeypatch) -> None:
+    """Identity gate del supervisor: el endpoint debe devolver el token de
+    instancia inyectado por env al lanzar ESTE uvicorn (+ el pid del proceso)
+    para que un probe indeterminado pueda probar identidad sin netstat."""
+    import os
+
+    monkeypatch.setenv("RTB_BACKEND_INSTANCE_TOKEN", "tok-test-1234")
+    payload = _health_after_samples([0.8])
+
+    assert payload["instance_token"] == "tok-test-1234"
+    assert payload["pid"] == os.getpid()
+
+
+def test_hot_path_health_instance_token_none_without_env(monkeypatch) -> None:
+    """Backend lanzado a mano (sin supervisor): el campo existe y es None —
+    el gate del supervisor lo trata como identidad no demostrable."""
+    monkeypatch.delenv("RTB_BACKEND_INSTANCE_TOKEN", raising=False)
+    payload = _health_after_samples([0.8])
+
+    assert payload["instance_token"] is None
