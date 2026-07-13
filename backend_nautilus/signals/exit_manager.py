@@ -338,17 +338,30 @@ class ExitManager:
         if (not price_levels_owned_externally and position.current_sl
                 and self._is_sl_hit(position, current_price)):
             pnl = self._calc_pnl_pct(position, position.current_sl)
+            # FIX G (exit-reason label parity): un SL que el trailing DESPLAZÓ, al ser
+            # tocado, es económicamente un trailing_stop — no el SL original. El step 4
+            # (y el carril nativo de breach) ya lo etiquetan "trailing_stop"; este step 1
+            # corre PRIMERO, así que sin esto un SL trailing-raised bookeaba "stop_loss"
+            # y los breakdowns de WR por-razón divergían backtest↔live. Solo label —
+            # exit_price/close_pct/pnl no cambian.
+            _sl_was_trailing_raised = (
+                position.trailing_activated
+                and position.current_sl != position.initial_sl
+            )
+            reason = "trailing_stop" if _sl_was_trailing_raised else "stop_loss"
             self._info(
-                "[%s] SL hit — dir=%s price=%.2f sl=%.2f pnl=%.2f%%",
-                position.strategy_name, position.direction,
+                "[%s] %s hit — dir=%s price=%.2f sl=%.2f pnl=%.2f%%",
+                position.strategy_name,
+                "Trailing SL" if _sl_was_trailing_raised else "SL",
+                position.direction,
                 current_price, position.current_sl, pnl,
             )
             return ExitSignal(
-                reason="stop_loss",
+                reason=reason,
                 exit_price=position.current_sl,
                 close_pct=100.0,
                 pnl_pct=pnl,
-                details=f"SL hit at {position.current_sl:.2f}",
+                details=f"{'Trailing SL' if _sl_was_trailing_raised else 'SL'} hit at {position.current_sl:.2f}",
             )
 
         # ── 2. TAKE PROFIT 1 ──────────────────────────────────────────────────
