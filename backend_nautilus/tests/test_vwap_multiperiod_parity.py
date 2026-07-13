@@ -29,7 +29,10 @@ from nautilus_trader.model.identifiers import InstrumentId, TraderId, TradeId
 from nautilus_trader.model.objects import Price, Quantity
 from nautilus_trader.test_kit.stubs.component import TestComponentStubs
 
-from backend_nautilus.indicators.general.vwap_multiperiod import MultiPeriodVWAPCalculator
+from backend_nautilus.indicators.general.vwap_multiperiod import (
+    MultiPeriodVWAPCalculator,
+    _ReclaimTracker,
+)
 from backend_nautilus.indicators.general.vwap_multiperiod_actor import (
     VwapMultiperiodActor,
     VWAP_MULTI_PUBLISH_THROTTLE_MS,
@@ -1094,4 +1097,208 @@ def test_semiannual_annual_reclaim_no_phantom_fire_without_prior_trade() -> None
     assert ind_final["vwap_annual_reclaim"] is None, (
         f"PHANTOM reclaim fired from a fabricated price=0.0 seed: "
         f"{ind_final['vwap_annual_reclaim']!r}"
+    )
+
+
+# ---------------------------------------------------------------------------
+# fix/vwap-daily-reclaim-cooldown: semiannual/annual reclaim must stay visible
+# for ~24h (their own update cadence), not just 300s like the per-trade
+# weekly/monthly reclaim.
+# ---------------------------------------------------------------------------
+
+def test_semiannual_annual_reclaim_visible_for_a_day_not_300s() -> None:
+    """Mutation-proof pin for `_RECLAIM_COOLDOWN_DAILY_S`.
+
+    Semiannual/annual reclaim trackers only get a NEW `.update()` call once
+    per closed 1D bar (on_daily_close), unlike weekly/monthly which update
+    per-trade. Using the per-trade 300s cooldown made the fired signal
+    visible for only ~5min out of each ~24h day. This pins the fix: the
+    signal must (a) stay visible for hours after the firing close (well past
+    the old 300s window) and (b) still revert to None once a full day has
+    passed without a new daily close.
+
+    This test pins ONLY the 2 `.get()`-site cooldown constants (semiannual +
+    annual, both read inside `get_indicators()`) — both of this test's fires
+    happen with `fire_s == -inf`, so reverting the 4 `.update()`-site
+    constants (2 in on_daily_close, 2 in update_daily) back to
+    `_RECLAIM_COOLDOWN_S` (300s) leaves every assertion here green
+    regardless. The `.update()` re-fire sites are pinned elsewhere: the exact
+    `>=` boundary by `test_on_daily_close_refires_at_exact_86400s_boundary`,
+    and the constant magnitude by the direct `_ReclaimTracker` unit test
+    `test_reclaim_tracker_86400s_cooldown_boundary_and_invalidation`.
+    """
+    from datetime import timedelta
+
+    calc = MultiPeriodVWAPCalculator()
+    base_dt = datetime(2026, 1, 1, tzinfo=timezone.utc)
+
+    def _close(session_day: datetime, price: float) -> int:
+        ts_ms = int((session_day + timedelta(days=1)).timestamp() * 1000)
+        # Real trade tick just before the close sets _current_price (reclaim
+        # keys off self._current_price, same as the rest of on_daily_close).
+        calc.update_with_trade(price, 0.001, ts_ms - 1_000)
+        kline = {"high": price, "low": price, "close": price, "volume": 10.0}
+        calc.on_daily_close(kline, ts_ms)
+        return ts_ms
+
+    # Day 0: establishes the tracker's first observation (last_side), no fire.
+    _close(base_dt, 100.0)
+    # Day 1: price far above the (now much higher) blended vwap -> crosses
+    # side -> fires LONG_RECLAIM at this close's sim-time.
+    fire_ts_ms = _close(base_dt + timedelta(days=1), 5_000.0)
+
+    ind_immediately = calc.get_indicators()
+    assert ind_immediately["vwap_semiannual_reclaim"] == "LONG_RECLAIM"
+    assert ind_immediately["vwap_annual_reclaim"] == "LONG_RECLAIM"
+
+    # +6h since the firing close (no new daily close) — past the OLD 300s
+    # cooldown, well within the new 86400s one. Advance sim-time via a plain
+    # trade tick (does not touch the semiannual/annual trackers directly).
+    later_ts_ms = fire_ts_ms + 6 * 3_600 * 1_000
+    calc.update_with_trade(4_900.0, 0.001, later_ts_ms)
+    ind_6h_later = calc.get_indicators()
+    assert ind_6h_later["vwap_semiannual_reclaim"] == "LONG_RECLAIM", (
+        "reclaim expired after only 6h — cooldown regressed to the old 300s "
+        "per-trade window"
+    )
+    assert ind_6h_later["vwap_annual_reclaim"] == "LONG_RECLAIM", (
+        "reclaim expired after only 6h — cooldown regressed to the old 300s "
+        "per-trade window"
+    )
+
+    # +25h since the firing close — past the 1-day cooldown; must revert to
+    # None (no phantom permanent signal).
+    expired_ts_ms = fire_ts_ms + 25 * 3_600 * 1_000
+    calc.update_with_trade(4_900.0, 0.001, expired_ts_ms)
+    ind_after_25h = calc.get_indicators()
+    assert ind_after_25h["vwap_semiannual_reclaim"] is None, (
+        "reclaim must expire once the 1-day cooldown has fully elapsed"
+    )
+    assert ind_after_25h["vwap_annual_reclaim"] is None, (
+        "reclaim must expire once the 1-day cooldown has fully elapsed"
+    )
+
+
+def test_on_daily_close_refires_at_exact_86400s_boundary() -> None:
+    """Pins the UPDATE-site cooldown constant + the `>=` re-fire boundary on
+    the CANONICAL `on_daily_close` path (bar-close cadence, the only one with
+    a production caller).
+
+    `on_daily_close`'s `now_s` is derived straight from the bar's close-stamp
+    (`ts_ms / 1000`, see its FIDELITY NOTE), so consecutive daily closes fed
+    at exact `PeriodBoundaryTracker` cadence are always exactly 86400s apart
+    — unlike `update_daily()`'s jittery `_last_ts_s` (see the dormant-path
+    caveat at its `.update()` call sites). This drives two OPPOSITE
+    crossings exactly 86400s apart and asserts the second one RE-FIRES
+    (`_ReclaimTracker.update`'s `now_s - fire_s >= cooldown_s` boundary),
+    instead of falling into the within-cooldown invalidation branch that
+    would suppress the new fire and clear the previous one.
+
+    Unlike `test_semiannual_annual_reclaim_visible_for_a_day_not_300s`
+    (whose `.update()` calls fire once each with `fire_s == -inf`, so ANY
+    cooldown length passes trivially), this test's second `.update()` call
+    lands EXACTLY on the 86400s boundary — reverting the on_daily_close
+    update-site constant back to `_RECLAIM_COOLDOWN_S` (300s) makes the
+    boundary check trivially true regardless (300s cooldown is far smaller
+    than the 86400s gap), so it does NOT catch that particular regression;
+    it instead pins the `>=` boundary behavior itself, which is the actual
+    risk surfaced by the daily-cooldown change: if that comparison in
+    `_ReclaimTracker.update` were narrowed from `now_s - fire_s >= cooldown_s`
+    to `> cooldown_s`, an exact-86400s gap would no longer satisfy it, so the
+    Day-2 opposite cross below would fall into the within-cooldown
+    invalidation branch (clearing `fire_side` to `None`) instead of
+    re-firing — making the `SHORT_RECLAIM` assertions below fail.
+    """
+    from datetime import timedelta
+
+    calc = MultiPeriodVWAPCalculator()
+    base_dt = datetime(2026, 1, 1, tzinfo=timezone.utc)
+
+    def _close(session_day: datetime, price: float) -> int:
+        ts_ms = int((session_day + timedelta(days=1)).timestamp() * 1000)
+        # Real trade tick just before the close sets _current_price (reclaim
+        # keys off self._current_price, same as the rest of on_daily_close) —
+        # 1s earlier so it never lands on the exact 86400s boundary itself.
+        calc.update_with_trade(price, 0.001, ts_ms - 1_000)
+        kline = {"high": price, "low": price, "close": price, "volume": 10.0}
+        calc.on_daily_close(kline, ts_ms)
+        return ts_ms
+
+    # Day 0: first observation, no fire.
+    _close(base_dt, 100.0)
+    # Day 1: crosses ABOVE -> fires LONG_RECLAIM at this close's exact
+    # sim-time (fire_s == ts_ms / 1000).
+    fire_ts_ms = _close(base_dt + timedelta(days=1), 5_000.0)
+
+    ind_after_fire = calc.get_indicators()
+    assert ind_after_fire["vwap_semiannual_reclaim"] == "LONG_RECLAIM"
+    assert ind_after_fire["vwap_annual_reclaim"] == "LONG_RECLAIM"
+
+    # Day 2: EXACTLY 86400s after the Day-1 close (PeriodBoundaryTracker's
+    # own bar-boundary cadence — no jitter). Crosses back BELOW.
+    day2_ts_ms = _close(base_dt + timedelta(days=2), 100.0)
+    assert day2_ts_ms - fire_ts_ms == 86_400_000, (
+        "test setup invariant broken: consecutive daily closes must be "
+        "exactly 86400s apart"
+    )
+
+    ind_after_day2 = calc.get_indicators()
+    assert ind_after_day2["vwap_semiannual_reclaim"] == "SHORT_RECLAIM", (
+        "opposite cross exactly 86400s after the prior fire must RE-FIRE "
+        f"(>= boundary), not fall into the invalidation branch: "
+        f"{ind_after_day2['vwap_semiannual_reclaim']!r}"
+    )
+    assert ind_after_day2["vwap_annual_reclaim"] == "SHORT_RECLAIM", (
+        "opposite cross exactly 86400s after the prior fire must RE-FIRE "
+        f"(>= boundary), not fall into the invalidation branch: "
+        f"{ind_after_day2['vwap_annual_reclaim']!r}"
+    )
+
+
+def test_reclaim_tracker_86400s_cooldown_boundary_and_invalidation() -> None:
+    """Direct `_ReclaimTracker` unit test — pins the UPDATE-site cooldown
+    magnitude (86400s), independent of the dormant `update_daily()` path and
+    of `on_daily_close`'s always-exact-86400s cadence.
+
+    Drives `_ReclaimTracker.update()` directly with explicit `now_s` values
+    and `cooldown_s=86400`, sim-time-style (no actor/bar machinery needed).
+
+    Case A (invalidation, gap = 86399s < cooldown): fires a reclaim, then
+    feeds an OPPOSITE cross 86399s later. Under an 86400s cooldown this lands
+    just inside the window, so it must NOT re-fire — it must hit the
+    within-cooldown invalidation branch and clear `fire_side` to `None`.
+    If the tracker were instead driven with the OLD per-trade cooldown
+    (`_RECLAIM_COOLDOWN_S` = 300s), this same 86399s gap would satisfy
+    `86399 >= 300` and RE-FIRE (`SHORT_RECLAIM`) instead of invalidating —
+    so this case fails under a 300s cooldown, pinning the 86400s magnitude.
+
+    Case B (re-fire, gap = 86400s == cooldown): fires a reclaim, then feeds
+    an OPPOSITE cross exactly 86400s later — must RE-FIRE (pins the `>=`
+    boundary itself, independently of `on_daily_close`'s bar-close cadence).
+    """
+    # -- Case A: gap = 86399s (just under cooldown) -> invalidation, no fire.
+    tracker_a = _ReclaimTracker()
+    cooldown_s = 86_400
+    tracker_a.update(price=50.0, vwap=100.0, now_s=0, cooldown_s=cooldown_s)  # BELOW, seeds last_side
+    tracker_a.update(price=100.0, vwap=50.0, now_s=10, cooldown_s=cooldown_s)  # ABOVE -> fires LONG_RECLAIM @ fire_s=10
+    assert tracker_a.get(10, cooldown_s) == "LONG_RECLAIM"
+
+    gap_a_now_s = 10 + 86_399  # 86399s after the fire — just under the 86400s cooldown
+    tracker_a.update(price=50.0, vwap=100.0, now_s=gap_a_now_s, cooldown_s=cooldown_s)  # opposite cross
+    assert tracker_a.get(gap_a_now_s, cooldown_s) is None, (
+        "an opposite cross 86399s after the fire (within the 86400s cooldown) "
+        "must invalidate the prior signal, not re-fire"
+    )
+
+    # -- Case B: gap = 86400s (exact boundary) -> RE-FIRE.
+    tracker_b = _ReclaimTracker()
+    tracker_b.update(price=50.0, vwap=100.0, now_s=0, cooldown_s=cooldown_s)  # BELOW, seeds last_side
+    tracker_b.update(price=100.0, vwap=50.0, now_s=10, cooldown_s=cooldown_s)  # ABOVE -> fires LONG_RECLAIM @ fire_s=10
+    assert tracker_b.get(10, cooldown_s) == "LONG_RECLAIM"
+
+    gap_b_now_s = 10 + 86_400  # exactly 86400s after the fire
+    tracker_b.update(price=50.0, vwap=100.0, now_s=gap_b_now_s, cooldown_s=cooldown_s)  # opposite cross
+    assert tracker_b.get(gap_b_now_s, cooldown_s) == "SHORT_RECLAIM", (
+        "an opposite cross exactly 86400s after the fire must RE-FIRE "
+        "(>= boundary), not fall into the invalidation branch"
     )

@@ -74,6 +74,14 @@ _SLOPE_N = 3
 _SLOPE_INTERVAL_S = 3600
 _SLOPE_FLAT_DEADZONE_BPS = 2.0
 _RECLAIM_COOLDOWN_S = 300
+# Semiannual/annual reclaim trackers only get a NEW `.update()` call once per
+# closed 1D bar (on_daily_close / update_daily), not per-trade like weekly/
+# monthly. With the 300s per-trade cooldown, `_ReclaimTracker.get()` returns
+# fire_side only for ~5min after that single daily update, then None for the
+# remaining ~23h55m — the signal is effectively invisible almost all day.
+# Use a 1-day cooldown instead so the reclaim stays visible continuously from
+# the triggering daily close until the next one (~24h).
+_RECLAIM_COOLDOWN_DAILY_S = 86_400
 # Semiannual/annual VWAPs only advance once per closed 1D bar (on_daily_close /
 # update_daily), never per-trade like weekly/monthly — so their slope buckets
 # use a 1-day unit (matching their own update cadence) instead of the 1h unit
@@ -844,14 +852,14 @@ class MultiPeriodVWAPCalculator:
         has_real_price = price > 0
         if self.vwap_semiannual is not None:
             if has_real_price:
-                self._semiannual_reclaim.update(price, self.vwap_semiannual, now_s, _RECLAIM_COOLDOWN_S)
+                self._semiannual_reclaim.update(price, self.vwap_semiannual, now_s, _RECLAIM_COOLDOWN_DAILY_S)
             bucket_sa = int(now_s // _DAILY_SLOPE_INTERVAL_S)
             if bucket_sa != self._semiannual_slope_last_bucket:
                 self._semiannual_slope_buf.append((bucket_sa, self.vwap_semiannual))
                 self._semiannual_slope_last_bucket = bucket_sa
         if self.vwap_annual is not None:
             if has_real_price:
-                self._annual_reclaim.update(price, self.vwap_annual, now_s, _RECLAIM_COOLDOWN_S)
+                self._annual_reclaim.update(price, self.vwap_annual, now_s, _RECLAIM_COOLDOWN_DAILY_S)
             bucket_a = int(now_s // _DAILY_SLOPE_INTERVAL_S)
             if bucket_a != self._annual_slope_last_bucket:
                 self._annual_slope_buf.append((bucket_a, self.vwap_annual))
@@ -917,17 +925,32 @@ class MultiPeriodVWAPCalculator:
                 # _DAILY_SLOPE_INTERVAL_S above).
                 # NOTE (forensic-audit fix): same fabricated-price-at-warmup guard
                 # as on_daily_close() — see the NOTE there.
+                # DORMANT-PATH CAVEAT (judgment-day WARNING, not fixed — see
+                # _ReclaimTracker.update): unlike on_daily_close (fed by exact
+                # bar-close boundaries, so consecutive daily gaps are always
+                # exactly 86400s), this REST path stamps `now_s` from the
+                # jittery `self._last_ts_s` (last trade sim-time). A gap
+                # slightly under 86400s here would route a legitimate
+                # next-day opposite cross into update()'s within-cooldown
+                # invalidation branch (suppresses the new fire AND clears the
+                # previous fire_side) instead of re-firing via the `>=`
+                # check. Currently harmless: `update_daily()` has no
+                # production caller in backend_nautilus (only tests call it;
+                # the live/backtest actor uses on_daily_close exclusively).
+                # MUST be revisited before wiring update_daily() into any
+                # live path — e.g. decouple re-fire gating from the
+                # visibility cooldown in _ReclaimTracker.
                 has_real_price = price > 0
                 if self.vwap_semiannual is not None:
                     if has_real_price:
-                        self._semiannual_reclaim.update(price, self.vwap_semiannual, now_s, _RECLAIM_COOLDOWN_S)
+                        self._semiannual_reclaim.update(price, self.vwap_semiannual, now_s, _RECLAIM_COOLDOWN_DAILY_S)
                     bucket_sa = int(now_s // _DAILY_SLOPE_INTERVAL_S)
                     if bucket_sa != self._semiannual_slope_last_bucket:
                         self._semiannual_slope_buf.append((bucket_sa, self.vwap_semiannual))
                         self._semiannual_slope_last_bucket = bucket_sa
                 if self.vwap_annual is not None:
                     if has_real_price:
-                        self._annual_reclaim.update(price, self.vwap_annual, now_s, _RECLAIM_COOLDOWN_S)
+                        self._annual_reclaim.update(price, self.vwap_annual, now_s, _RECLAIM_COOLDOWN_DAILY_S)
                     bucket_a = int(now_s // _DAILY_SLOPE_INTERVAL_S)
                     if bucket_a != self._annual_slope_last_bucket:
                         self._annual_slope_buf.append((bucket_a, self.vwap_annual))
@@ -1072,10 +1095,10 @@ class MultiPeriodVWAPCalculator:
             "vwap_monthly_reclaim": self._monthly_reclaim.get(now_s, _RECLAIM_COOLDOWN_S),
             "vwap_monthly_stretch": _stretch(price, self.vwap_monthly, sd_monthly),
             "vwap_monthly_slope": _slope_trend(self._monthly_slope_buf, _SLOPE_N, _SLOPE_FLAT_DEADZONE_BPS),
-            "vwap_semiannual_reclaim": self._semiannual_reclaim.get(now_s, _RECLAIM_COOLDOWN_S),
+            "vwap_semiannual_reclaim": self._semiannual_reclaim.get(now_s, _RECLAIM_COOLDOWN_DAILY_S),
             "vwap_semiannual_stretch": _stretch(price, self.vwap_semiannual, self._sd_semiannual),
             "vwap_semiannual_slope": _slope_trend(self._semiannual_slope_buf, _SLOPE_N, _SLOPE_FLAT_DEADZONE_BPS),
-            "vwap_annual_reclaim": self._annual_reclaim.get(now_s, _RECLAIM_COOLDOWN_S),
+            "vwap_annual_reclaim": self._annual_reclaim.get(now_s, _RECLAIM_COOLDOWN_DAILY_S),
             "vwap_annual_stretch": _stretch(price, self.vwap_annual, self._sd_annual),
             "vwap_annual_slope": _slope_trend(self._annual_slope_buf, _SLOPE_N, _SLOPE_FLAT_DEADZONE_BPS),
         }
