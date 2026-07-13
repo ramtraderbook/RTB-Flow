@@ -2593,13 +2593,19 @@ class StrategyIterator:
                         "passes_filters": getattr(fitness_result, "passes_filters", result.passed),
                         "filter_failures": getattr(fitness_result, "filter_failures", result.filter_failures),
                         "direction": getattr(fitness_result, "direction", ""),
-                        "profit_factor": _m.get("profit_factor"),
+                        # WU2 fidelity fix H-a/H-b: prefer-with-fallback to the
+                        # haircut-adjusted keys emitted by NATIVE (Replay
+                        # Nautilus) runs (backend/generator/fitness.py has the
+                        # full mapping docstring). Cribado cache/compat metrics
+                        # dicts never carry the *_haircut keys → identical to
+                        # the raw value, unchanged behavior.
+                        "profit_factor": _m.get("profit_factor_haircut", _m.get("profit_factor")),
                         "win_rate": _m.get("win_rate"),
                         "max_drawdown_pct": _m.get("max_drawdown_pct"),
                         "total_trades": _m.get("total_trades"),
-                        "net_profit": _m.get("total_pnl"),
+                        "net_profit": _m.get("total_pnl_haircut", _m.get("total_pnl")),
                         "max_consecutive_losses": _m.get("max_consecutive_losses"),
-                        "sharpe": _m.get("sharpe_ratio"),
+                        "sharpe": _m.get("sharpe_ratio_haircut", _m.get("sharpe_ratio")),
                         "avg_duration_minutes": (_m.get("avg_duration_seconds") or 0.0) / 60.0,
                     })
 

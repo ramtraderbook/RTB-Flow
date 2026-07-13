@@ -104,3 +104,140 @@ def test_to_dict_includes_haircut_applied():
     d = result.to_dict()
     assert "haircut_applied" in d
     assert d["haircut_applied"] is True
+
+
+# ─── WU2: profit_factor / sharpe / sortino prefer-with-fallback (H-a/H-b) ─────
+
+
+def test_profit_factor_haircut_present_drives_pf_and_filter():
+    """profit_factor_haircut (lower than raw) is what evaluate() surfaces AND
+    what the min_profit_factor eliminatory filter checks against."""
+    metrics = _base_metrics(
+        total_pnl_haircut=30.0,
+        profit_factor=1.5,          # raw, would pass a 1.2 filter
+        profit_factor_haircut=1.1,  # haircut, would FAIL a 1.2 filter
+    )
+
+    from backend.generator.fitness import FitnessFilters
+
+    result = FitnessEvaluator(filters=FitnessFilters(min_profit_factor=1.2)).evaluate(
+        strategy_name="native_run",
+        metrics=metrics,
+        equity_curve=_flat_equity(),
+        trades=[],
+        backtest_mode="precise",
+        period_days=10,
+    )
+
+    assert result.profit_factor == 1.1
+    assert not result.passes_filters
+    assert any("PF" in f for f in result.filter_failures)
+
+
+def test_profit_factor_haircut_absent_falls_back_to_raw():
+    """No profit_factor_haircut key (Cribado/compat) -> raw profit_factor,
+    byte-identical to pre-WU2 behavior."""
+    metrics = _base_metrics()  # profit_factor=1.5, no *_haircut keys at all
+
+    result = FitnessEvaluator().evaluate(
+        strategy_name="cribado_run",
+        metrics=metrics,
+        equity_curve=_flat_equity(),
+        trades=[],
+        backtest_mode="precise",
+        period_days=10,
+    )
+
+    assert result.profit_factor == 1.5
+
+
+def test_sharpe_sortino_haircut_present_preferred_report_only():
+    """sharpe/sortino prefer their *_haircut counterparts (H-b, display-only —
+    neither feeds fitness_score nor a filter)."""
+    metrics = _base_metrics(
+        total_pnl_haircut=30.0,
+        sharpe_ratio=1.2,
+        sharpe_ratio_haircut=0.8,
+        sortino_ratio=1.8,
+        sortino_ratio_haircut=1.1,
+    )
+
+    result = FitnessEvaluator().evaluate(
+        strategy_name="native_run",
+        metrics=metrics,
+        equity_curve=_flat_equity(),
+        trades=[],
+        backtest_mode="precise",
+        period_days=10,
+    )
+
+    assert result.sharpe == 0.8
+    assert result.sortino == 1.1
+
+
+def test_sharpe_sortino_haircut_absent_falls_back_to_raw():
+    metrics = _base_metrics()  # sharpe_ratio=1.2, sortino_ratio=1.8, no haircut keys
+
+    result = FitnessEvaluator().evaluate(
+        strategy_name="cribado_run",
+        metrics=metrics,
+        equity_curve=_flat_equity(),
+        trades=[],
+        backtest_mode="precise",
+        period_days=10,
+    )
+
+    assert result.sharpe == 1.2
+    assert result.sortino == 1.8
+
+
+# ─── WU2 DEBT-FREEZE: composite fitness_score basis pinned (L-test-iii) ──────
+#
+# INTENTIONAL by design (see fitness.py module docstring "DEUDA DECLARADA"):
+# ret_dd_ratio/profit_factor feed fitness_score from the HAIRCUT basis (when
+# present), but stag_score/dd_score (equity-curve-derived, 45% combined
+# weight) stay RAW — synthesizing a haircut-adjusted equity curve is out of
+# scope (would rewrite already-audited accounting), and since the haircut
+# only ever LOWERS PnL, a raw drawdown/stagnation reading is conservative,
+# never optimistic. This test pins the expected composite so a silent basis
+# drift (e.g. someone quietly making dd_score haircut-aware, or reverting the
+# profit_factor preference) trips a concrete number instead of passing mute.
+
+
+def test_fitness_score_debt_freeze_haircut_pf_raw_equity_curve():
+    # net_profit (haircut) = 30.0, max_drawdown_abs (RAW) = 40.0
+    # -> ret_dd_ratio = 30.0 / 40.0 = 0.75 -> rdr_score = 0.75/10 = 0.075
+    # profit_factor_haircut = 1.1 -> pf_score = 1.1/5 = 0.22
+    # equity curve: flat/rising 10 points -> stagnation_pct = 0.0 -> stag_score = 1.0
+    # max_drawdown_pct RAW = 8.0 (positive in metrics) -> max_dd_pct = -8.0
+    #   -> dd_score = 1 - 8/50 = 0.84
+    metrics = _base_metrics(
+        total_pnl_haircut=30.0,
+        profit_factor_haircut=1.1,
+        max_drawdown_pct=8.0,
+        max_drawdown_abs=40.0,
+    )
+
+    result = FitnessEvaluator().evaluate(
+        strategy_name="debt_freeze",
+        metrics=metrics,
+        equity_curve=_flat_equity(n=10),  # strictly rising -> 0% stagnation
+        trades=[],
+        backtest_mode="precise",
+        period_days=10,
+    )
+
+    assert result.net_profit == 30.0
+    assert result.profit_factor == 1.1
+    assert result.ret_dd_ratio == 0.75
+    assert result.stagnation_pct == 0.0
+    assert result.max_drawdown_pct == -8.0
+
+    expected_fitness = round(
+        (0.75 / 10.0) * 0.30
+        + (1.1 / 5.0) * 0.25
+        + (1.0 - 0.0 / 100.0) * 0.25
+        + (1.0 - 8.0 / 50.0) * 0.20,
+        4,
+    )
+    assert result.fitness_score == expected_fitness
