@@ -71,7 +71,7 @@ El dashboard usa un layout de **5 columnas** (ver `docs/FRONTEND_STYLE_GUIDE.md`
 
 | Columna | Componente | Ancho aprox. |
 |---------|------------|--------------|
-| 1 | AggressiveOrders (Órdenes Agresivas) | 300px fijo |
+| 1 | AggressiveOrders (Órdenes Agresivas) | 340px fijo |
 | 2 | DomTable + OB Depth | 380-440px |
 | 3 | Live Footprint | 320-420px |
 | 4 | Histórico de Señales + Volume Analysis + Trade Activity | 480-540px |

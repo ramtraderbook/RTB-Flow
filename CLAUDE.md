@@ -117,7 +117,7 @@ MOTOR DE SEÑALES — Modo Mercado + Convergencia de Indicadores (agnóstico al 
     │      └─ Replay Nautilus      → fills SimulatedExchange (FIEL a paper/real) ← default
     │             └──→ Live paper / testnet / real (en progreso)
     │
-    └──→ MOTOR LEGACY — backend/, supervisor 24/7 + FastAPI + AI Engine + Generator routes (default Cribado vía Nautilus; legacy solo con `use_nautilus=false`)
+    └──→ MOTOR LEGACY — backend/, supervisor 24/7 + FastAPI + AI Engine + Generator routes (screening SIEMPRE Cribado vía Nautilus; el opt-out legacy `use_nautilus=false` está RETIRADO ⇒ HTTP 400)
            Backtester fast/precise/full — en retiro, NO para estrategias nuevas
 ```
 
@@ -227,7 +227,7 @@ RTB-Flow-v1.0/
 | DepthRecorders | 30s/SQLite + 1s/Parquet | ✅ |
 | Supervisor | 24/7 (backend + HFRecorder + frontend) | ✅ |
 | LLM Generator | Pipeline v2 — arquetipos semánticos, validación R01-R08+RA01, subprocess worker | ✅ |
-| **Nautilus backtester** | **backend_nautilus/ — BacktestEngine + actores 3.0/3.1/3.3; `nautilus_trade_fill` default; Cribado cache + Generator default (`use_nautilus=True`, `ed2ed5b`); gates CI. Ver `docs/NAUTILUS_STATUS.md`.** | **✅ (pendiente: B3 PR4 paralelo, benchmark targets, retiro legacy opt-out, Phase 5 L2/depth)** |
+| **Nautilus backtester** | **backend_nautilus/ — BacktestEngine + actores 3.0/3.1/3.3; `nautilus_trade_fill` default; Cribado cache + Generator default (`use_nautilus=True`, `ed2ed5b`); gates CI. Ver `docs/NAUTILUS_STATUS.md`.** | **✅ (pendiente: B3 PR4 paralelo, benchmark targets, Phase 5 L2/depth. Opt-out legacy retirado: `use_nautilus=false` ⇒ HTTP 400)** |
 | **Nautilus live** | **TradingNode + FreshnessTracker + OI REST polling; paper `nautilus_trade_fill` nativo (Phase 4 ✅); testnet automation B4 ✅; carril mainnet construido y gateado OFF (Paso 8). Ver `docs/NAUTILUS_STATUS.md` §4.3.** | **✅ paper + testnet · ✅ mainnet lane built (gated) · ⛔ B5 validación empírica capital real** |
 | Paso 6 | Sensibilidad y Robustez — Familia A (bootstrap/MC/DSR/PBO/what-if) + Familia B (WFO purged folds + Optuna) + Fase C (stress scenarios) MERGEADAS a master; frontend `/robustness` (RobustnessPanel) mergeado. Ver `docs/PASO6_ROBUSTNESS_PLAN.md`. | **✅ (pendiente: visual QA manual de `/robustness`)** |
 | Paso 7 | Crear y probar estrategias | ⏳ |
@@ -591,7 +591,7 @@ Para todo lo demás (cambiar YAMLs, capital, leverage, fees, reiniciar superviso
 
 ### Documentación completa
 
-Detalles de arquitectura, APIs Python (Capa 1/2/3), tests de fidelity y troubleshooting en [`docs/INDICATOR_CACHE.md`](docs/INDICATOR_CACHE.md).
+Detalles de arquitectura, APIs Python (Capa 1/2/3), tests de fidelity y troubleshooting en [`docs/archive/INDICATOR_CACHE.md`](docs/archive/INDICATOR_CACHE.md) (ARCHIVADO — legacy).
 
 ---
 
@@ -648,11 +648,10 @@ Documentación más corta y específica, orientada a tareas puntuales.
 | [`docs/DEPTH_AND_SUPERVISOR.md`](docs/DEPTH_AND_SUPERVISOR.md) | DepthRecorders, Supervisor 24/7, CLI, endpoints, **detección de orphan uvicorn**, **Invariantes (test-backed) del Data Safety Contract (I-1..I-11)** |
 | [`docs/SIGNAL_ENGINE.md`](docs/SIGNAL_ENGINE.md) | FreshnessTracker, ExitManager, flujo `evaluate()`, integración backtesting |
 | [`docs/BACKTEST_INDICATOR_TIERS.md`](docs/BACKTEST_INDICATOR_TIERS.md) | **Qué indicadores podés usar en YAMLs HOY**: `liq_*` está portado a Nautilus (145 keys) pero depende de forceOrder grabado; sin data publica `None`; `dom_*`/WALLS/STACKING/EXHAUSTION (Depth 3.2) portados pero SCREENING-only; resto de 3.2 (pulling/spoofing/layering) sigue como deuda técnica. Cómo regenerar la cobertura empírica |
-| [`docs/INDICATOR_CACHE.md`](docs/INDICATOR_CACHE.md) | **(LEGACY)** Indicator Stream Cache del motor `backend/` (Capa 1/2/3). El cache canónico para hunt de edge es el **Cribado Nautilus** → ver `docs/NAUTILUS_BACKTESTER_USAGE.md` |
+| [`docs/archive/INDICATOR_CACHE.md`](docs/archive/INDICATOR_CACHE.md) | **(ARCHIVADO — legacy)** Indicator Stream Cache del motor `backend/` (Capa 1/2/3). El cache canónico para hunt de edge es el **Cribado Nautilus** → ver `docs/NAUTILUS_BACKTESTER_USAGE.md` |
 | [`docs/PLAYWRIGHT_VISUAL_TESTING.md`](docs/PLAYWRIGHT_VISUAL_TESTING.md) | Testing visual del frontend Nautilus con Playwright |
 | [`docs/AI_MODULE.md`](docs/AI_MODULE.md) | AI Analysis Engine: arquitectura, endpoints, protocolo de 5 pasos |
 | [`docs/LLM_GENERATOR.md`](docs/LLM_GENERATOR.md) | LLM Generator v2: pipeline semántico, arquetipos, catálogos, validación R01-R08+RA01, CLI |
-| [`docs/SEMANTIC_CATALOG.md`](docs/SEMANTIC_CATALOG.md) | Catálogo semántico del LLM Generator |
 | [`docs/LLM_MAINTENANCE.md`](docs/LLM_MAINTENANCE.md) | Mantenimiento del LLM Generator |
 | [`docs/ORDER_FLOW_SNAPSHOT.md`](docs/ORDER_FLOW_SNAPSHOT.md) | Panel ORDER FLOW SNAPSHOT: fuentes por fila, registry keys, flujo de datos, badge de freshness |
 | [`docs/SIGNAL_HISTORY.md`](docs/SIGNAL_HISTORY.md) | Panel HISTÓRICO DE SEÑALES: flujo, signalsCatalog (~170 detectores), signalsStore, componente removido SignalHistoryTable |
@@ -665,7 +664,7 @@ Documentación más corta y específica, orientada a tareas puntuales.
 - ¿Vas a tocar el **motor de señales**? → `manual/ENTRY_DESIGN.md` + `docs/SIGNAL_ENGINE.md`
 - ¿Vas a escribir/depurar un **YAML**? → `manual/MANUAL_YAML.md`
 - ¿Vas a **backtestear / operar el motor Nautilus (canónico)**? → `docs/NAUTILUS_BACKTESTER_USAGE.md` (+ `docs/NAUTILUS_STATUS.md` para estado)
-- ¿Vas a **hunt de edge a escala**? → Cribado Nautilus (`docs/NAUTILUS_BACKTESTER_USAGE.md`). El `docs/INDICATOR_CACHE.md` es del motor legacy
+- ¿Vas a **hunt de edge a escala**? → Cribado Nautilus (`docs/NAUTILUS_BACKTESTER_USAGE.md`). El `docs/archive/INDICATOR_CACHE.md` (archivado) es del motor legacy
 - ¿Vas a tocar el **frontend**? → `docs/FRONTEND_STYLE_GUIDE.md` + `docs/DOM_FOOTPRINT.md`
 - ¿Vas a tocar **ORDER FLOW SNAPSHOT**? → `docs/ORDER_FLOW_SNAPSHOT.md`
 - ¿Vas a tocar el **LLM Generator**? → `manual/GENERATOR.md` + `docs/LLM_GENERATOR.md`

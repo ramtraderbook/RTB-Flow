@@ -32,7 +32,7 @@ modo del `GeneratorEngine`, junto a `auto` (combinatorio) y `manual` (YAML direc
 │            ├── ContextManager (historial multi-turno)               │
 │            ├── Validator chain (sintáctico → semántico → RA01)      │
 │            ├── Fire-rate / anti-overfitting guard                   │
-│            ├── BacktestReplay (modo fast / precise / full)          │
+│            ├── Screening = Cribado Nautilus (cache) SIEMPRE default  │
 │            ├── FitnessEvaluator (filtros configurables)             │
 │            └── GeneratorStorage (persiste cada iteración en SQLite) │
 └─────────────────────────────────────────────────────────────────────┘
@@ -1071,3 +1071,138 @@ Si se detecta truncamiento:
 - Usar un modelo con mayor ventana de contexto (ej: `claude-sonnet-4-6` vs haiku)
 - El `PromptBuilder` ya instruye al LLM a emitir YAML compacto; el feedback de truncamiento
   refuerza esa instrucción en el próximo turno
+
+---
+
+## Apéndice — Referencia del catálogo semántico (`semantic_catalog.yaml`)
+
+> Unificado desde el antiguo `docs/SEMANTIC_CATALOG.md` (archivado). Referencia línea-por-línea
+> de la capa de metadata de trading que complementa al catálogo runtime (`IndicatorRegistry`).
+> El runtime dice **qué puede correr**; el semántico dice **qué tiene sentido combinar**. Ver la
+> sección "Dos catálogos" arriba para la distinción de alto nivel.
+
+### Estructura de una entrada
+
+```yaml
+orderflow:
+  - name: "delta_accum_24bars_5m"       # Nombre exacto del indicador runtime
+    horizon: scalping                   # CERRADO: scalping|intraday|intraday_long|macro_context|macro
+    family: orderflow_momentum          # CERRADO: ver lista completa abajo
+    role_hint: either                   # CERRADO: trigger|filter|context|either
+    data_type: float                    # float|bool|str|int|dict|list
+    semantic_description: >
+      Delta acumulado de las últimas N barras cerradas en 5m (ventana ~8h).
+    typical_thresholds:                 # Opcional — valores orientativos para el LLM
+      bullish: "> 0"
+      strongly_bullish: "> 500"
+    interpretation: >                   # Opcional
+      Positivo creciente = acumulación sostenida. Negativo decreciente = distribución.
+    incompatible_with: [cvd_5m]         # Opcional — indicadores que NO deben combinarse
+    requires_context: [delta_ratio_5m]  # Opcional — indicadores que añaden contexto necesario
+```
+
+**Campos obligatorios:** `name`, `horizon`, `family`, `role_hint`, `data_type`, `semantic_description`.
+**Campos opcionales:** `typical_thresholds`, `interpretation`, `incompatible_with`, `requires_context`.
+
+### Horizonte (`horizon`) — valores cerrados
+
+| Valor | Timeframes | Rol en el sistema |
+|-------|-----------|-------------------|
+| `scalping` | 5m, 15m | Señales de entry/exit de corta duración |
+| `intraday` | 15m, 1h | Sesgo para el día operativo |
+| `intraday_long` | 1h | Intradía con más contexto (día completo) |
+| `macro_context` | 4h | Filtro de contexto semanal |
+| `macro` | 1D | Contexto mensual — solo para AI Analysis Engine |
+
+R03 exige que al menos una `required_condition` tenga `horizon` scalping o intraday; R07 avisa
+cuando todos los required conocidos son macro/macro_context/intraday_long.
+
+### Familias semánticas (`family`) — valores cerrados
+
+| Familia | Módulo(s) | Indicadores representativos |
+|---------|-----------|------------------------------|
+| `orderflow_momentum` | orderflow | `delta_5m`, `delta_accum_24bars_5m`, `delta_ratio_5m`, `cvd_5m`, `cvd_change_5m` |
+| `orderflow_reversal` | orderflow | `absorption_buy_detected_5m`, `absorption_sell_detected_5m`, `trapped_longs_active_5m`, `trapped_shorts_active_5m` |
+| `orderflow_event` | orderflow | `oi_longs_exiting_5m`, `oi_shorts_entering_5m`, `sweep_buy_detected_5m`, `imbalance_buy_5m` |
+| `volume_regime` | general | `volume_5m_regime`, `volume_5m_unusual`, `volume_5m_increasing`, `volume_5m_percentile` |
+| `trade_activity` | general | `trades_5m_regime`, `trades_5m_vol_divergence`, `trades_5m_unusual` |
+| `vwap_position` | general | `price_above_vwap_session`, `price_above_vwap_daily`, `vwap_distance_pct` |
+| `price_level` | general | `price_high_daily_breakout`, `price_low_weekly_tap`, `price_prev_high_daily`, `price_high_weekly_breakout_false` |
+| `volume_profile` | general | `vpoc`, `vah`, `val`, `price_above_vpoc`, `poc_distance_pct` |
+| `positioning` | general | `net_ls_ratio`, `net_trend_1h`, `net_trend_4h`, `net_divergence`, `net_percentile_7d` |
+| `open_interest` | general | `oi_change_1h_pct`, `oi_change_4h_pct`, `oi_trend_1h`, `oi_divergence`, `oi_flush` |
+| `depth_liquidity` | depth | `bid_ask_ratio`, `dom_imbalance`, `wall_bid_size`, `wall_ask_size`, `ltht_ratio` |
+| `depth_manipulation` | depth | `spoofing_detected`, `layering_detected`, `pulling_bids_detected`, `stacking_asks_detected` |
+| `market_structure` | general | `market_mode`, `bar_stats_4h_*` |
+
+### `role_hint` — valores cerrados
+
+| Valor | Significado | Uso en YAML |
+|-------|-------------|-------------|
+| `trigger` | Señal de entrada accionable — evento puntual | `optional_conditions` (o mono-trigger como sola required) |
+| `filter` | Confirma/descarta el trigger — estado sostenido | `required_conditions` para filtros de sesgo |
+| `context` | Información macro — no activa por sí solo | Solo `optional_conditions` de soporte (R06: nunca required) |
+| `either` | Puede usarse como trigger O filtro según el arquetipo | Flexible — el LLM elige según el diseño |
+
+### Familias requeridas por arquetipo (RA01)
+
+`RA01` (`backend/generator/llm_designer/archetypes.py`) verifica que el YAML cumpla con las
+`required_families` del arquetipo activo. Si no se satisface, la iteración se rechaza con
+`fail_semantic` y el LLM recibe feedback.
+
+| Arquetipo | `required_families` (en required_conditions) | `forbidden_families` |
+|-----------|----------------------------------------------|----------------------|
+| `momentum_continuation` | `orderflow_momentum` (scalping/intraday) + `volume_regime` | `orderflow_reversal`, `depth_manipulation` |
+| `mean_reversion_rejection` | `orderflow_reversal` (scalping/intraday) + `vwap_position` | `market_structure` |
+| `breakout_confirmation` | `price_level` (scalping) + `orderflow_event` | `orderflow_reversal`, `depth_manipulation` |
+| `positioning_squeeze_continuation` | `positioning` + `orderflow_reversal` | `market_structure` |
+
+### Disponibilidad de `depth` en el catálogo semántico
+
+> **⚠️ Nota de motor (corregida al unificar).** El catálogo semántico incluye la sección `depth`
+> (families `depth_liquidity` / `depth_manipulation`), pero su disponibilidad real depende del
+> motor:
+> - **Motor Legacy (`backend/`):** los indicadores de `depth` requieren el `DepthHFRecorder` (modo
+>   `full`); en `fast`/`precise` no están disponibles.
+> - **Motor Nautilus (canónico):** solo **DOM / WALLS / STACKING / EXHAUSTION** están portados, y
+>   **SCREENING-only** (Cribado; nunca VALIDATED/paper/real hasta P1.3 fills book-aware). El resto
+>   de 3.2 — pulling/spoofing/layering/flipping (family `depth_manipulation`) — **NO está portado**
+>   (deuda técnica). Ver `docs/BACKTEST_INDICATOR_TIERS.md` para la cobertura empírica vigente.
+>
+> Los indicadores de `orderflow` y `general` sí están disponibles en todos los modos.
+
+### Distribución de entradas por familia (orientativo)
+
+| Familia | Entradas | Familia | Entradas |
+|---------|----------|---------|----------|
+| `orderflow_momentum` | ~236 | `vwap_position` | ~70 |
+| `orderflow_reversal` | ~183 | `price_level` | ~69 |
+| `orderflow_event` | ~179 | `depth_liquidity` | ~66 |
+| `volume_profile` | ~169 | `positioning` | ~51 |
+| `market_structure` | ~75 | `volume_regime` | ~50 |
+| `trade_activity` | ~40 | `depth_manipulation` | ~38 |
+| `open_interest` | ~12 | | |
+
+Total: ~1.238 entradas · Runtime usable en fast/precise (Legacy): ~743.
+
+### Cómo agregar o actualizar un indicador en el catálogo semántico
+
+1. Implementar el indicador en el módulo Python correspondiente (`general/`, `orderflow/`, `depth/`).
+2. Registrarlo en el `IndicatorRegistry` (lo agrega al catálogo runtime).
+3. Agregar la entrada en `backend/llm/semantic_catalog.yaml` bajo la sección correcta, con el
+   `name` **exacto** de la clave del registry.
+4. Validar que el `name` coincida — si el LLM genera una estrategia con un indicador que solo está
+   en el semántico pero no en el runtime, falla `validate_strategy_dict_strict`.
+
+**Reglas que no se pueden violar:** no inventar indicadores (cobertura 1:1 con el runtime); no
+cambiar los enums cerrados de `family`/`horizon` sin actualizar `archetypes.py`.
+
+### Archivos relacionados
+
+| Archivo | Rol |
+|---------|-----|
+| `backend/llm/semantic_catalog.yaml` | Catálogo semántico — fuente de verdad |
+| `backend/generator/llm_designer/archetypes.py` | Specs de arquetipos + validador RA01 |
+| `backend/signals/semantic_validator.py` | Reglas R01-R08 standalone |
+| `backend/generator/llm_designer/indicator_catalog.py` | Convierte registry runtime → formato para el prompt |
+| `backend/generator/llm_designer/prompt_builder.py` | Construye el prompt con catálogo filtrado |

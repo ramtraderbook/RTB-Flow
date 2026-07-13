@@ -199,7 +199,7 @@ del motor Nautilus** (`backend_nautilus/`). Toca el path de ejecución nativo
 mismo territorio y **ya está mergeado** (`native_bracket_exits: bool = True` es el default de
 **backtest** en `backend_nautilus/backtest/config.py:43`; en live sigue pineado `False` hasta
 validación del owner). Su openspec change vive en
-`openspec/changes/native-intrabar-bracket-exits/` (**aún no archivado** al momento de este
+`openspec/changes/archive/2026-07-07-native-intrabar-bracket-exits/` (**archivado** al momento de este
 spike) — es infraestructura ya en el default que un implementador de P1.3 debe **reusar**
 (§4.3, §4.4), no
 negociar. El riesgo de colisión real es más genérico: cualquier otro trabajo concurrente sobre
@@ -290,7 +290,7 @@ de `yaml_signal_strategy.py:358` por el routing real, **sin fallback silencioso*
   la resolución intrabar por orden de tick se vuelve además book-aware, gratis. Ese change
   explícitamente dejó "Module 3.2 depth / L2 queue-position fills (`nautilus_l2_fill` stays
   separate)" como non-goal
-  (`openspec/changes/native-intrabar-bracket-exits/proposal.md`) — así que **este spike
+  (`openspec/changes/archive/2026-07-07-native-intrabar-bracket-exits/proposal.md`) — así que **este spike
   es su continuación natural sobre infraestructura terminada, no un duplicado ni una
   coordinación con trabajo en vuelo**.
 - **Feed de depth para fills ≠ feed de depth para indicadores.** Los actores SCREENING
@@ -608,7 +608,7 @@ tuning fino.
 - `backend_nautilus/backtest/latency.py` — helper `latency_nanos_from_ms` (opt-in, default
   cero); el `LatencyModel` en sí es de `nautilus_trader.backtest.models`.
 - `backend_nautilus/backtest/event_ledger.py` / `metrics.py` — ledger/métricas a reusar.
-- `openspec/changes/native-intrabar-bracket-exits/` — **mergeado** (aún no archivado;
+- `openspec/changes/archive/2026-07-07-native-intrabar-bracket-exits/` — **mergeado y archivado** (
   `native_bracket_exits: bool = True` es el default de backtest en
   `backend_nautilus/backtest/config.py:43`; en live sigue `False`). Su non-goal
   "`nautilus_l2_fill` stays separate" (`proposal.md:67`) es el punto de contacto que este

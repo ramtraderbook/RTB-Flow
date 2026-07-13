@@ -4,11 +4,12 @@
 > Familia B (WFO + Optuna) y Fase C (escenarios de estrés) están completas en
 > `backend_nautilus/analysis/`.
 >
-> **Estado (frontend) — HONESTO:** solo **Familia A** tiene UI. Existen 4 componentes en
-> `frontend/src/components/robustness/`: `RobustnessPanel`, `VerdictBadge`, `MonteCarloFanChart`
-> y `OverfitStatsCard`. Los componentes `WfoFoldsTable`, `SensitivityHeatmap` y
-> `ScenarioStressTable` **NO existen** — la UI de WFO/escenarios está **pendiente**. También está
-> pendiente la integración 6C del `promotion_gate` en el ladder de promoción (Step 1 → paper).
+> **Estado (frontend) — HONESTO:** la UI de robustez (Familia A + WFO + escenarios) está
+> **implementada y mergeada** en `frontend/src/components/robustness/`: `RobustnessPanel`,
+> `VerdictBadge`, `MonteCarloFanChart`, `OverfitStatsCard`, `WfoFoldsTable.tsx`,
+> `SensitivityHeatmap.tsx` y `ScenarioStressTable.tsx` (todos con su `.test.jsx`). Lo que **sí
+> sigue pendiente** es la integración 6C del `promotion_gate` en el ladder de promoción
+> (Step 1 → paper): NO está cableado en `generator_routes.py`.
 >
 > Este documento se conserva como el plan/handoff original y fuente de verdad del diseño; las
 > secciones que abajo hablan en futuro ("se construye", "pendiente", "NO está instalado") describen
@@ -209,8 +210,8 @@ en `backend/main.py`): `POST /api/robustness/run` (lanza el análisis), `GET
 ## 8. Contrato del report JSON (artifact-first, estilo kiploks)
 
 > **Corrección (implementación real):** NO existe un único `report.json` unificado como el de
-> abajo. `RobustnessReport` (`analysis/contracts.py`, `schema_version: "familia_a/7"` as of
-> fill-fidelity R4) es **solo Familia A** — contiene `bootstrap` + `montecarlo` + `overfit_stats`
+> abajo. `RobustnessReport` (`analysis/contracts.py`, `schema_version: "familia_a/8"` as of
+> the G1/G2 judgment-day fixes) es **solo Familia A** — contiene `bootstrap` + `montecarlo` + `overfit_stats`
 > + `whatif`, sin bloques `wfo` ni `scenarios`. El WFO y los escenarios de estrés emiten **reports
 > separados** (contratos en `wfo/contracts.py` y `scenarios/contracts.py`). El JSON de abajo es el
 > diseño aspiracional original, no el artefacto emitido hoy.
@@ -281,19 +282,19 @@ con veredicto preliminar. Tests verdes. Cero replays nuevos.
    YAML), `wfo/report.py` (WFVReport).
 3. `scripts/run_wfo_nautilus.py` que orqueste replays frescos por fold/trial.
 4. Resolver el asterisco del MCPT (§ 5) como decisión de design explícita.
-5. UI: `WfoFoldsTable` + `SensitivityHeatmap`. **⛔ NO IMPLEMENTADO — estos componentes no existen.**
+5. UI: `WfoFoldsTable` + `SensitivityHeatmap`. **✅ IMPLEMENTADO Y MERGEADO** (`WfoFoldsTable.tsx`, `SensitivityHeatmap.tsx`).
 6. Tests de determinismo de folds (mismo split → mismos boundaries) + fidelidad (WFO usa
    `nautilus_trade_fill`, nunca Cribado para PnL).
 
 **Criterio de aceptación 6B:** `run_wfo_nautilus.py --strategy X` produce un report con
 bloque `wfo` completo (folds + veredicto + candidate_params) usando replays fieles. **Backend OK;
-el "y la UI lo renderiza" queda PENDIENTE** — no hay componente de folds/heatmap.
+la UI también (`WfoFoldsTable.tsx` + `SensitivityHeatmap.tsx` mergeados).**
 Presupuesto de cómputo documentado (folds × trials × tiempo/replay).
 
-### Fase 6C — Scenarios / stress + integración ladder (⛔ UI + gate PENDIENTES)
+### Fase 6C — Scenarios / stress + integración ladder (✅ UI mergeada · ⛔ gate PENDIENTE)
 1. `scenarios/runner.py` (rerun con multipliers fee/slip/vol/entry-drift). ✅ backend.
 2. Integrar `promotion_gate` en el ladder entre Step 1 y paper. **⛔ PENDIENTE.**
-3. UI: `ScenarioStressTable`. **⛔ NO IMPLEMENTADO — el componente no existe.**
+3. UI: `ScenarioStressTable`. **✅ IMPLEMENTADO Y MERGEADO** (`ScenarioStressTable.tsx`).
 
 ---
 
