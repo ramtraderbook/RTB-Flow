@@ -180,7 +180,9 @@ def validate_combinator_config(
                 f"No hay indicadores required disponibles para {direction} con timeframes=[{timeframe_str}] "
                 f"en modo {config.backtest_mode} con módulos={config.modules}. "
                 f"Timeframes recomendados: ['5m', '15m']. "
-                f"O si usas depth, cambia backtest_mode a 'full'"
+                f"(Si usás depth, solo las familias porteadas a Cribado "
+                f"dom/walls/stacking/exhaustion están disponibles; backtest_mode='full' "
+                f"legacy está RETIRADO.)"
             )
 
     return ValidationResult(is_valid=len(errors) == 0, errors=errors)
@@ -318,20 +320,20 @@ class StrategyCombinator:
         for ind in self._catalog:
             if ind["module"] not in config.modules:
                 continue
-            # Verificar disponibilidad según backtest_mode
-            if config.backtest_mode not in ind["available_in"]:
-                # Depth pedido explícito: incluir SOLO las familias porteadas a
-                # Cribado (dom/walls/stacking/exhaustion). Las no porteadas publican
-                # None — antes se colaban por la premisa stale de Legacy. Misma
-                # fuente de verdad que el gate de Cribado (is_cribado_supported).
-                if (
-                    "depth" == ind["module"]
-                    and "depth" in config.modules
-                    and is_cribado_supported(ind["module"], ind["name"])
-                ):
-                    pass
-                else:
+            # Depth: gatear SIEMPRE por-key contra el soporte de Cribado, con
+            # independencia de available_in. Solo las familias porteadas
+            # (dom/walls/stacking/exhaustion, menos las keys always-None) pasan; las
+            # no porteadas publican None. Antes el gate estaba DENTRO de la rama
+            # `backtest_mode not in available_in`, correcto hoy solo por coincidencia
+            # (todas las entradas depth son available_in=["full"] y 'full' se rechaza
+            # upstream) — frágil: una entrada depth con available_in=[precise] habría
+            # bypasseado el gate. Ahora es incondicional, igual que _is_required_available.
+            if ind["module"] == "depth":
+                if not is_cribado_supported(ind["module"], ind["name"]):
                     continue
+            # Verificar disponibilidad según backtest_mode (no-depth)
+            elif config.backtest_mode not in ind["available_in"]:
+                continue
             # Verificar que algún timeframe del indicador esté en los permitidos
             ind_tfs = ind.get("timeframes", [None])
             if ind_tfs == [None]:

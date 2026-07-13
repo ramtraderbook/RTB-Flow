@@ -58,6 +58,27 @@ _DEAD_INDICATOR_PREFIXES: tuple[str, ...] = (
     "pay_movement_", "refreshing_", "funding_", "next_funding_",
 )
 
+# Keys that live INSIDE an otherwise-PORTED depth family but are always-None in
+# Cribado (the Nautilus actor publishes None, or does not publish them at all).
+# Without these, the broad ported-family allowlist below (dom_/sat_on/"wall")
+# would wrongly ADMIT them, re-opening the silent-dead footgun. Blocked
+# module-agnostically (a dead key mislabeled module="general" is still caught).
+#   - dom_best_bid/dom_spread/dom_spread_ticks: DepthSnapshotActor _UNRECOVERABLE_KEYS
+#     (raw top-of-book not recoverable from $100 buckets) — depth_actor.py:43.
+#     NOTE: dom_best_ask/dom_mid_price are only CONDITIONALLY None (empty book /
+#     no mark tick) and generally live, so they are NOT blocked.
+#   - sat_on_bid_price/sat_on_offer_price: StackingActor publishes only the boolean
+#     sat_on_bid/sat_on_offer, never the *_price legacy variants — stacking_actor.py:335.
+#   - persistent_*_walls_count: legacy wall-persistence keys, no Nautilus producer.
+_ALWAYS_NONE_DEPTH_EXACT: frozenset[str] = frozenset({
+    "dom_best_bid",
+    "sat_on_bid_price",
+    "sat_on_offer_price",
+    "persistent_bid_walls_count",
+    "persistent_ask_walls_count",
+})
+_ALWAYS_NONE_DEPTH_PREFIXES: tuple[str, ...] = ("dom_spread",)  # dom_spread, dom_spread_ticks
+
 
 def _is_ported_depth(indicator: str) -> bool:
     """True when a depth-family indicator is one of the ported SCREENING families."""
@@ -80,6 +101,13 @@ def _is_unsupported(module: str, indicator: str) -> bool:
 
     # 1. Known-dead families: block by NAME regardless of the declared module.
     if any(ind.startswith(p) for p in _DEAD_INDICATOR_PREFIXES):
+        return True
+
+    # 1b. Always-None keys INSIDE a ported depth family (must be checked before the
+    # ported-family allowlist, and module-agnostically to catch mislabels).
+    if ind in _ALWAYS_NONE_DEPTH_EXACT or any(
+        ind.startswith(p) for p in _ALWAYS_NONE_DEPTH_PREFIXES
+    ):
         return True
 
     # 2. Depth module: allow the ported families, fail-closed on any other depth key.

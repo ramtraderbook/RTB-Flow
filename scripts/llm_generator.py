@@ -1173,7 +1173,10 @@ async def cmd_submit(args: argparse.Namespace) -> int:
             )
             return 1
     except Exception as _gate_exc:
-        _err(f"(no se pudo correr el gate de indicadores: {_gate_exc})")
+        # FAIL-CLOSED: el gate es duro. Si no se puede evaluar (import/parse falla),
+        # abortar en vez de degradarlo silenciosamente a no-op.
+        _err(f"No se pudo correr el gate de indicadores Cribado: {_gate_exc}. Abortado.")
+        return 1
     try:
         from backend.signals.semantic_validator import validate_strategy_semantics
         _sem = validate_strategy_semantics(yaml_data)

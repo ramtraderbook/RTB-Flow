@@ -798,8 +798,11 @@ async def start_run(body: RunBody) -> dict:
             try:
                 _yaml_txt = yaml.dump(_s, allow_unicode=True, default_flow_style=False)
             except Exception:
-                _yaml_txt = ""
-            if _yaml_txt and find_unsupported_nautilus_indicators(_yaml_txt):
+                # FAIL-CLOSED: a strategy that can't even be serialized can't be
+                # gate-checked — drop it rather than dispatch it un-validated.
+                _dropped_gate += 1
+                continue
+            if find_unsupported_nautilus_indicators(_yaml_txt):
                 _dropped_gate += 1
                 continue
             try:

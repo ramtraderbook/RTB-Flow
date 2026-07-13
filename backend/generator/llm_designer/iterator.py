@@ -1625,6 +1625,15 @@ class StrategyIterator:
                 f"{_gate_msg}"
             )
             result.outcome = IterationOutcome.FAIL_BACKTEST
+            # Steer the LLM away from repeating these unsupported indicators (same
+            # blacklist the fire-rate guard feeds into the "ya probaste esto" prompt).
+            try:
+                for _cond in (yaml_dict.get("required_conditions") or []):
+                    _ind = str(_cond.get("indicator", "")).strip()
+                    if _ind:
+                        self._validation_blacklist.setdefault(_ind, []).append(iteration)
+            except Exception:
+                pass
             await self._persist_iteration(result, iteration)
             return result
 
@@ -2072,9 +2081,19 @@ class StrategyIterator:
             )
             result.error_msg = (
                 "SEMANTIC_CATALOG_UNAVAILABLE: no se pudo cargar el catálogo semántico; "
-                "la validación R01-R08 no puede aplicarse. Run abortado fail-closed."
+                "la validación R01-R08 no puede aplicarse (iteración rechazada fail-closed)."
             )
             result.outcome = IterationOutcome.FAIL_VALIDATE
+            # Persistir la iteración como toda otra rama FAIL_VALIDATE — sin esto el
+            # rechazo desaparecía del historial DB/UI. (El run igual se detiene solo
+            # al acumular max_consecutive_failures si el catálogo sigue sin cargar.)
+            try:
+                await self._persist_iteration(result, iteration)
+            except Exception as _persist_exc:
+                logger.warning(
+                    "[StrategyIterator] no se pudo persistir la iteración fail-closed "
+                    "iter=%d: %s", iteration, _persist_exc,
+                )
             return yaml_dict, result, True
 
         archetype = self._prompt_builder.current_archetype

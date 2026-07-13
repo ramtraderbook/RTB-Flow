@@ -35,18 +35,25 @@ def _make_dummy_snapshot(tf: str) -> CVDSnapshot:
     )
 
 
+# Constructor params that are NOT per-tf CVD data (identity / NautilusData plumbing).
+# Everything else in __new__ is a data field that set_snapshot MUST explode — counting
+# only cvd*-named params would miss a future data field with a different name.
+_NON_DATA_PARAMS = {"cls", "instrument_id", "timeframe", "ts_event", "ts_init"}
+
+
 def test_cvd_snapshot_and_set_snapshot_stay_in_lockstep() -> None:
-    # Count the cvd-data parameters declared by the snapshot constructor.
+    # Count ALL data parameters declared by the snapshot constructor (not just cvd*),
+    # so a future non-cvd-named data field is also caught.
     params = list(inspect.signature(CVDSnapshot.__new__).parameters)
-    cvd_fields = [p for p in params if p.startswith("cvd")]
+    data_fields = [p for p in params if p not in _NON_DATA_PARAMS]
 
     # Count the keys set_snapshot actually explodes for one timeframe.
     adapter = RegistryAdapter()
     adapter.set_snapshot("5m", _make_dummy_snapshot("5m"))
-    exploded = [k for k in adapter._store if k.startswith("cvd") and "5m" in k]
+    exploded = [k for k in adapter._store if "5m" in k]
 
-    assert len(exploded) == len(cvd_fields), (
-        f"CVDSnapshot declares {len(cvd_fields)} cvd fields ({cvd_fields}) but "
+    assert len(exploded) == len(data_fields), (
+        f"CVDSnapshot declares {len(data_fields)} data fields ({data_fields}) but "
         f"RegistryAdapter.set_snapshot exploded {len(exploded)} keys ({sorted(exploded)}). "
         "They must stay in lockstep — update set_snapshot when adding/removing a CVD field, "
         "or the new key is silently dropped from the Nautilus registry."

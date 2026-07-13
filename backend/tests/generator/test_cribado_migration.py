@@ -239,6 +239,25 @@ class TestNautilusIndicatorGate:
             f"spoofing_detected mislabeled module=general must still be flagged; got: {result}"
         )
 
+    def test_always_none_keys_inside_ported_families_are_blocked(self):
+        """Keys that are always-None inside an otherwise-ported depth family must be
+        flagged even though dom_/sat_on/wall families are allowed — module-agnostic."""
+        from backend.generator.nautilus_indicator_gate import is_cribado_supported
+        # depth-module dead-within-family keys
+        assert is_cribado_supported("depth", "dom_best_bid") is False
+        assert is_cribado_supported("depth", "dom_spread") is False
+        assert is_cribado_supported("depth", "dom_spread_ticks") is False
+        assert is_cribado_supported("depth", "sat_on_bid_price") is False
+        assert is_cribado_supported("depth", "sat_on_offer_price") is False
+        assert is_cribado_supported("depth", "persistent_bid_walls_count") is False
+        # mislabeled as general: still caught
+        assert is_cribado_supported("general", "dom_best_bid") is False
+        # genuinely live ported keys must STILL pass
+        assert is_cribado_supported("depth", "dom_imbalance_pct") is True
+        assert is_cribado_supported("depth", "sat_on_bid") is True
+        assert is_cribado_supported("depth", "dom_best_ask") is True  # conditionally-None, not always-dead
+        assert is_cribado_supported("depth", "nearest_bid_wall") is True
+
     def test_liq_in_required_conditions_is_now_supported(self):
         """liq_cascade_active is now supported (LiquidationActor ported) — returns empty."""
         result = find_unsupported_nautilus_indicators(_YAML_WITH_LIQ)
