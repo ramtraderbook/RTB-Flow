@@ -1404,8 +1404,9 @@ def _kill_all_rtb_backends(exclude_pid: int | None = None) -> int:
 def _netstat_pid_for_port(port: int) -> int | None:
     """Parsea ``netstat -ano`` buscando el PID en LISTENING del puerto dado.
 
-    Identity-only helper — se usa SOLO como capa secundaria de ``_probe_port``
-    una vez que la capa TCP primaria ya probó que el puerto está ocupado.
+    Helper secundario de ``_probe_port``: identidad (PID) cuando la capa TCP
+    ya probó ocupado, o resolución positiva del estado cuando la capa TCP
+    falló (timeout/OSError — hosts con RST de loopback lento).
     Retorna ``None`` tanto si netstat corrió limpio y no matcheó (contradicción
     — ver ``_probe_port``) como si falló/timeouteó (el caller distingue por
     ``result.returncode``, no por este valor solo).
@@ -1432,6 +1433,17 @@ def _netstat_pid_for_port(port: int) -> int | None:
     return None
 
 
+# Timeout del connect TCP de _probe_port. NO bajar de ~5s: algunos hosts
+# (medido en este host Windows, 6/6 trials) retrasan el RST de loopback ~2.05s
+# — un connect a un puerto GENUINAMENTE libre recién recibe el
+# ConnectionRefusedError después de ~2s. El timeout debe SUPERAR esa latencia
+# con margen (5s ≈ 2.4x) para que un puerto libre se reconozca como libre
+# (refused) y no se confunda con indeterminate (timeout). Con el viejo
+# timeout=2 el connect timeouteaba ~40ms antes del refusal → indeterminate
+# perpetuo → confirm_stop abortaba → el backend nunca arrancaba.
+PORT_PROBE_TCP_TIMEOUT_S = 5.0
+
+
 # F10 (R4-003): rate limit de los WARNINGs del probe — durante un blackout de
 # netstat el probe corre cada ~30s (y varias veces por ciclo con los GETs
 # tolerados); sin límite, cientos de líneas entierran el ERROR periódico del
@@ -1456,29 +1468,57 @@ def _probe_port(port: int) -> PortProbe:
     """Sonda tri-state de ocupación de un puerto TCP local.
 
     Capa PRIMARIA: conexión TCP directa (``socket.create_connection``).
-    ``ConnectionRefusedError`` prueba el puerto libre en <1ms, inmune a la
-    carga de netstat/subprocess — NO se corre netstat en ese caso. Una
+    ``ConnectionRefusedError`` prueba el puerto libre sin tocar netstat —
+    inmune a la carga de netstat/subprocess. OJO: en hosts con RST de
+    loopback lento el refusal puede tardar ~2s (medido), por eso el timeout
+    es ``PORT_PROBE_TCP_TIMEOUT_S`` (con margen sobre esa latencia). Una
     conexión exitosa prueba ocupado y pasa a la capa SECUNDARIA (netstat)
-    solo para identidad (PID). Timeout/otro OSError de la capa TCP ⇒
-    indeterminado (nunca "libre" — ese colapso es el bug que este helper
-    arregla, mismo patrón tri-state que ``_pid_liveness``).
+    solo para identidad (PID). Timeout/otro OSError no-refused de la capa
+    TCP ⇒ fallback a netstat para resolver POSITIVAMENTE el estado:
+    netstat limpio sin LISTENING = libre confirmado; netstat limpio con
+    LISTENING = ocupado (+PID); netstat falla/timeoutea = indeterminado
+    (AMBAS señales fallaron — el único indeterminate verdadero). Un fallo
+    de netstat solo NUNCA produce "libre" (ese colapso es el bug que este
+    helper arregla, mismo patrón tri-state que ``_pid_liveness``).
 
     Returns:
-        PortProbe(state="free", pid=None, ...) — TCP refused, puerto libre confirmado.
-        PortProbe(state="occupied", pid=N, ...) — TCP conectó y netstat confirmó el PID LISTENING.
+        PortProbe(state="free", pid=None, ...) — TCP refused, o TCP-timeout + netstat limpio sin listener.
+        PortProbe(state="occupied", pid=N, ...) — netstat confirmó el PID LISTENING.
         PortProbe(state="indeterminate", pid=None, ...) — la sonda no pudo determinar el estado.
     """
     try:
-        sock = socket.create_connection(("127.0.0.1", port), timeout=2)
+        sock = socket.create_connection(("127.0.0.1", port), timeout=PORT_PROBE_TCP_TIMEOUT_S)
     except ConnectionRefusedError:
         return PortProbe(state="free", pid=None, reason=f"TCP connect refused on port {port}")
     except OSError as exc:
-        _probe_warn_rate_limited(
-            f"tcp:{port}",
-            "Puerto %d: probe TCP indeterminado (%s) — netstat NO se ejecuta, nunca se asume libre",
-            port, exc,
+        # Fallback: la capa TCP no pudo decidir (timeout/OSError transitorio)
+        # — se le pide a netstat una resolución POSITIVA del estado. Solo si
+        # netstat TAMBIÉN falla el resultado es indeterminate.
+        try:
+            pid = _netstat_pid_for_port(port)
+        except Exception as ns_exc:
+            _probe_warn_rate_limited(
+                f"tcp:{port}",
+                "Puerto %d: probe TCP falló (%s) y netstat también (%s) — "
+                "estado indeterminado, nunca se asume libre",
+                port, exc, ns_exc,
+            )
+            return PortProbe(
+                state="indeterminate", pid=None,
+                reason=f"TCP probe failed ({exc}) and netstat fallback failed ({ns_exc})",
+            )
+        if pid is not None:
+            return PortProbe(
+                state="occupied", pid=pid,
+                reason=f"TCP probe failed ({exc}) but netstat found LISTENING pid={pid}",
+            )
+        # netstat corrió LIMPIO y no vio ningún LISTENING en el puerto:
+        # confirmación positiva de libre (no es el colapso except→free —
+        # acá netstat SÍ respondió).
+        return PortProbe(
+            state="free", pid=None,
+            reason=f"TCP probe failed ({exc}) but clean netstat saw no LISTENING on port {port}",
         )
-        return PortProbe(state="indeterminate", pid=None, reason=f"TCP probe failed: {exc}")
     else:
         # F9 (A-004): un OSError en el close NO debe propagar — subiría por
         # _get_backend_trust hasta el while principal (sin guard top-level) y
