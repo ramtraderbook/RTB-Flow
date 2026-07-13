@@ -92,6 +92,30 @@ Zero impact on Cribado (screening) — cache screening only answers "does it sig
 
 ## Known limitations (deferred)
 
+- **Replay Nautilus (native brackets) is NOT bit-identical to LIVE (legacy bar-close MARKET) — honesty caveat.**
+  The backtest default (native intrabar bracket exits, `nautilus_trade_fill`) and the LIVE path
+  (paper/testnet/real, pinned to the legacy bar-close MARKET heuristic via Default B) resolve exits
+  through **different models**. They are therefore NOT bit-identical for the same signal. Measured
+  per-trade exit gap (audit run over the committed 50k aggTrades fixture, comparing the native-bracket
+  fill vs. what the legacy bar-close heuristic would book):
+    - **Normal conditions** (SL/TP not straddled inside a single fast bar): small — cents to low
+      single-digit USDT per trade, and tens of seconds of exit-time difference. Immaterial for
+      scalping aggregate PnL.
+    - **Fast SL events** (price sweeps through the stop mid-bar): larger — the native bracket fills
+      **intrabar at the real tick that crossed the level**, while the legacy heuristic books at the
+      5m bar's `low→high→close` resolution, so on a violent wick the two can diverge by a
+      materially larger amount (and the native fill is the more realistic of the two).
+  This gap is **by design and already accepted**: it is exactly why native brackets are BACKTEST-only
+  and LIVE stays legacy until Default B validation. **Do not treat a Replay Nautilus PnL as
+  bit-for-bit predictive of live PnL until the native brackets are paper-validated (Default B).**
+  Per-reason WR breakdowns are now label-consistent across the two lanes for a trailing-raised stop
+  (both book `trailing_stop`): FIX G aligns the bar-close/live lane in `ExitManager.check_exit`
+  step 1 (`exit_manager.py`) AND the DEFAULT native on-fill lane in `on_order_filled`
+  (`yaml_signal_strategy.py`, via the `_bracket_sl_trailing_raised` flag — the trailing modify
+  reuses the same SL client_order_id, so the flag is what distinguishes a raised SL from the
+  initial one). But label parity is not fill parity — the price/time (and thus PnL) gap above
+  still stands until Default B.
+
 - **Bar-cadence trailing recompute is optimistic on a same-bar breach — GATED, not open code debt.**
   `_recompute_bracket_trailing` (in `backend_nautilus/signals/yaml_signal_strategy.py`)
   recomputes the trailing SL at bar close off the bar's FAVORABLE extreme, then checks

@@ -326,7 +326,7 @@ class ExitManager:
             # sim-time source (now_ms) — no wall-clock introduced.
             if config.exit_on_context_invalidation:
                 ctx_exit = self._check_context_invalidation(
-                    position, current_price, context, config
+                    position, current_price, context, config, now_ms
                 )
                 if ctx_exit:
                     return ctx_exit
@@ -338,17 +338,30 @@ class ExitManager:
         if (not price_levels_owned_externally and position.current_sl
                 and self._is_sl_hit(position, current_price)):
             pnl = self._calc_pnl_pct(position, position.current_sl)
+            # FIX G (exit-reason label parity): un SL que el trailing DESPLAZÓ, al ser
+            # tocado, es económicamente un trailing_stop — no el SL original. El step 4
+            # (y el carril nativo de breach) ya lo etiquetan "trailing_stop"; este step 1
+            # corre PRIMERO, así que sin esto un SL trailing-raised bookeaba "stop_loss"
+            # y los breakdowns de WR por-razón divergían backtest↔live. Solo label —
+            # exit_price/close_pct/pnl no cambian.
+            _sl_was_trailing_raised = (
+                position.trailing_activated
+                and position.current_sl != position.initial_sl
+            )
+            reason = "trailing_stop" if _sl_was_trailing_raised else "stop_loss"
             self._info(
-                "[%s] SL hit — dir=%s price=%.2f sl=%.2f pnl=%.2f%%",
-                position.strategy_name, position.direction,
+                "[%s] %s hit — dir=%s price=%.2f sl=%.2f pnl=%.2f%%",
+                position.strategy_name,
+                "Trailing SL" if _sl_was_trailing_raised else "SL",
+                position.direction,
                 current_price, position.current_sl, pnl,
             )
             return ExitSignal(
-                reason="stop_loss",
+                reason=reason,
                 exit_price=position.current_sl,
                 close_pct=100.0,
                 pnl_pct=pnl,
-                details=f"SL hit at {position.current_sl:.2f}",
+                details=f"{'Trailing SL' if _sl_was_trailing_raised else 'SL'} hit at {position.current_sl:.2f}",
             )
 
         # ── 2. TAKE PROFIT 1 ──────────────────────────────────────────────────
@@ -415,7 +428,7 @@ class ExitManager:
         # passes so a state-triggered exit books at seg_close, not the bar extreme.
         if not skip_condition_exits and config.exit_on_context_invalidation:
             ctx_exit = self._check_context_invalidation(
-                position, current_price, context, config
+                position, current_price, context, config, now_ms
             )
             if ctx_exit:
                 return ctx_exit
@@ -546,6 +559,7 @@ class ExitManager:
         current_price: float,
         context: "ContextState",
         config: ExitConfig,
+        now_ms: float,
     ) -> Optional[ExitSignal]:
         """Cerrar si el régimen macro 4H ya no permite la dirección de esta posición.
 
@@ -583,6 +597,16 @@ class ExitManager:
         if not allowed:
             # Sin restricción persistida → nada contra qué invalidar (preserva el
             # comportamiento previo para estrategias sin restricción de modo).
+            return None
+
+        # FIX F (context stale/invalid trust guard): fail-SAFE. Nunca cerrar una
+        # posición sobre un régimen 4H NO CONFIABLE — si el ContextState está stale
+        # (evaluated_at antiguo) o inválido (valid_until vencido/nunca seteado), el
+        # modo cacheado puede estar desactualizado. Un context_invalidation basado en
+        # un régimen viejo cerraría una posición por un modo que ya no es real →
+        # devolver None y dejar que SL/TP/max_hold protejan. Un context recién
+        # evaluado (context_evaluator.evaluate) siempre trae ambos timestamps.
+        if context.is_stale(now_ms) or not context.is_valid(now_ms):
             return None
 
         mode = context.market_mode

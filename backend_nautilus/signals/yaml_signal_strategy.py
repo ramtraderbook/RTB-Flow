@@ -333,6 +333,14 @@ class YAMLSignalStrategy(Strategy):
         self._bracket_sl_id = None
         self._bracket_tp1_id = None
         self._bracket_tp2_id = None
+        # FIX G R2 (on-fill lane label parity): True once the trailing logic has
+        # RAISED the native SL trigger away from its initial placement (toward
+        # profit). Consumed in `on_order_filled`: a bracket-SL fill is booked as
+        # "trailing_stop" (not "stop_loss") when this is set, mirroring
+        # ExitManager.check_exit step-1's rule (trailing_activated AND
+        # current_sl != initial_sl). Deterministic sim-time flag; reset on every
+        # new bracket arming. Label-only — never touches fill price/qty/pnl.
+        self._bracket_sl_trailing_raised: bool = False
         # Position-identity guard (FIX A1): tracks which Nautilus position_id is
         # currently open so on_position_closed does not wipe _current_position for
         # a brand-new position opened on the same bar as a just-closed one.
@@ -378,6 +386,13 @@ class YAMLSignalStrategy(Strategy):
         # Guard against re-entrant flatten submissions while one is already in-flight
         # for the same overfill (defense against a multi-slice reverse).
         self._native_overfill_flatten_in_flight: bool = False
+        # FIX E: fail-CLOSED halt. Set True if the defensive overfill-flatten in
+        # `_guard_bracket_overfill_flip` cannot be built/submitted, leaving a naked
+        # reverse position open. While True, NO new entry is submitted (a fresh
+        # entry on top of an unrecovered naked reverse would compound a fabricated
+        # PnL). Deterministic (no wall-clock) — this path is only reachable in
+        # backtest under a LatencyModel; real Binance caps reduce-only (no flip).
+        self._native_overfill_unrecovered: bool = False
         # Regression fix (judgment-day r2, post-02118e1f): client_order_ids of
         # bracket SL/TP1/TP2 legs that WE cancel ourselves (via
         # `_cancel_bracket_orders`, called from `_submit_native_exit` and
@@ -1005,6 +1020,18 @@ class YAMLSignalStrategy(Strategy):
                     "exit_fill_delta": self._native_price_delta(
                         trade.get("exit_fill_price") or trade.get("exit_price"),
                         trade.get("exit_intended_price"),
+                    ),
+                    # FIX H (audit honesty): also surface the true SIGNAL LEVEL
+                    # (SL/TP/exit price) and the fill-vs-LEVEL delta, so slippage
+                    # audit compares the fill against the intended level — not only
+                    # against the poll price (which for a bar-close MARKET exit ~=
+                    # the fill, hiding the real gap). Display/audit ONLY: these do
+                    # NOT feed realized_pnl (pnl_net/pnl_gross come from Nautilus
+                    # Position.realized_pnl above, untouched).
+                    "exit_signal_price": trade.get("exit_signal_price"),
+                    "exit_signal_fill_delta": self._native_price_delta(
+                        trade.get("exit_fill_price") or trade.get("exit_price"),
+                        trade.get("exit_signal_price"),
                     ),
                     "exit_reason": trade.get("exit_reason") or trade.get("exit_source"),
                     # CONTRACT: NautilusTrader Position.realized_pnl is NET of commissions
@@ -1764,6 +1791,21 @@ class YAMLSignalStrategy(Strategy):
         from nautilus_trader.model.enums import OrderSide, OrderStatus
         from nautilus_trader.model.objects import Quantity
 
+        # FIX E: fail-CLOSED — refuse any new entry while a naked reverse position
+        # from an unrecovered overfill-flatten failure is still open (see
+        # `_guard_bracket_overfill_flip`). Opening a fresh position on top of it
+        # would compound a fabricated PnL and break backtest↔real fidelity.
+        if getattr(self, "_native_overfill_unrecovered", False):
+            logger.critical(
+                "[native][%s] Entry REFUSED: unrecovered naked-reverse overfill — "
+                "strategy halted (fail-closed). Manual intervention required.",
+                sig.strategy_name,
+            )
+            self._current_position = None       # release FR-POS-1 lock
+            self._pending_native_entry = None
+            self._open_native_position_id = None
+            return False
+
         side = OrderSide.BUY if sig.type == SignalType.LONG else OrderSide.SELL
         self._pending_native_entry = {
             "strategy_name": sig.strategy_name,
@@ -1986,6 +2028,7 @@ class YAMLSignalStrategy(Strategy):
         self._bracket_sl_id = None
         self._bracket_tp1_id = None
         self._bracket_tp2_id = None
+        self._bracket_sl_trailing_raised = False
 
     def _submit_protective_orders(self, entry_fill: dict, intended_qty: Optional[float] = None) -> None:
         """Option A (Phase 3.3): on entry-fill, submit native reduce-only protective
@@ -2044,6 +2087,10 @@ class YAMLSignalStrategy(Strategy):
         self._bracket_sl_id = None
         self._bracket_tp1_id = None
         self._bracket_tp2_id = None
+        # New bracket armed for a fresh entry → the SL sits at its INITIAL level;
+        # any prior trailing-raise flag must not leak into this position's on-fill
+        # labeling (FIX G R2).
+        self._bracket_sl_trailing_raised = False
 
         # SL — submitted at FULL qty (protects the whole position pre-TP1). It is
         # RESIZED down to the confirmed remainder after a TP1 partial close
@@ -2165,6 +2212,12 @@ class YAMLSignalStrategy(Strategy):
         self._exit_manager.update_trailing_level(pos, float(extreme), float(ts_last))
         if pos.current_sl == old_sl:
             return
+        # FIX G R2: trailing just RAISED the SL toward profit (update_trailing_level
+        # never retreats). Mark it so a later intrabar fill of the in-place-modified
+        # native SL order books as "trailing_stop" in on_order_filled — parity with
+        # ExitManager step-1. Covers BOTH branches below (in-place modify AND the
+        # same-bar breach exit, which already labels trailing_stop directly).
+        self._bracket_sl_trailing_raised = True
         # NOTE: the trailing level is computed off the bar's EXTREME, so it can
         # land between seg_close and the extreme — meaning the price already came back
         # THROUGH the new SL within this bar. The non-bracket poll catches that at its
@@ -2345,12 +2398,10 @@ class YAMLSignalStrategy(Strategy):
 
     def _submit_native_exit(self, exit_signal: ExitSignal, price: float, now_ms: float) -> bool:
         """Submit a native reduce-only exit order for the current position."""
-        # Bracket mode: a condition exit (max_hold/context) closes via market — cancel
-        # the still-working native SL/TP first so they don't orphan onto the next
-        # position (OCO only auto-cancels on a bracket-leg fill, not on this close).
-        if getattr(self, "_native_bracket_exits", False) and self._sim is None:
-            self._cancel_bracket_orders()
-        # ExecutionGate check (WU 4.5): top of exit, before close_all_positions or submit.
+        # ExecutionGate check (WU 4.5): FIRST — before cancelling brackets or any
+        # submit. FIX J: the bracket cancel used to run BEFORE this check, so a
+        # gate that refused the exit would leave the position with its SL/TP already
+        # cancelled and NO exit dispatched (unprotected). Gate first = fail-closed.
         # None default → backtest/paper paths unchanged.
         #
         # Stale-position safety analysis:
@@ -2364,7 +2415,31 @@ class YAMLSignalStrategy(Strategy):
         if gate is not None and not gate.allow_exit(symbol=INSTRUMENT_ID_STR):
             return False
 
-        close_pct = float(exit_signal.close_pct or 100.0)
+        # FIX I: a MISSING (None) close_pct defaults to a full close, but a genuine
+        # 0.0 must NOT be silently promoted to 100% (the old `close_pct or 100.0`
+        # treated 0.0 as falsy → an accidental full close). A 0% (or negative) close
+        # is a no-op: skip the exit cleanly instead of dispatching a full close or a
+        # zero-qty partial order.
+        #
+        # FIX I R2 (ordering): this no-op check runs BEFORE `_cancel_bracket_orders`
+        # below. The old ordering cancelled the working native SL/TP FIRST, so a
+        # genuine 0.0-close signal in native-bracket mode stripped the position's
+        # protection and only THEN no-op'd — leaving the position OPEN and NAKED (the
+        # exact class FIX J closed for the gate). A <=0 close must return False
+        # without cancelling brackets or mutating any pending/ledger state.
+        if exit_signal.close_pct is None:
+            close_pct = 100.0
+        else:
+            close_pct = float(exit_signal.close_pct)
+            if close_pct <= 0.0:
+                return False
+
+        # Bracket mode: a condition exit (max_hold/context) closes via market — cancel
+        # the still-working native SL/TP first so they don't orphan onto the next
+        # position (OCO only auto-cancels on a bracket-leg fill, not on this close).
+        if getattr(self, "_native_bracket_exits", False) and self._sim is None:
+            self._cancel_bracket_orders()
+
         if close_pct >= 100.0:
             # If a PARTIAL bracket TP1 leg (tp1_close_pct < 100) was still deferred
             # mid-fill when this FULL condition close (max_hold / context_invalidation
@@ -2721,7 +2796,18 @@ class YAMLSignalStrategy(Strategy):
                 _cid = fill.get("client_order_id")
                 _bracket_reason = None
                 if _cid is not None and str(_cid) == str(getattr(self, "_bracket_sl_id", None)):
-                    _bracket_reason = "stop_loss"
+                    # FIX G R2: a trailing-RAISED SL that fills intrabar is
+                    # economically a trailing_stop, not the initial stop_loss. The
+                    # trailing modify reuses the SAME _bracket_sl_id (in-place trigger
+                    # move), so without this flag every trailing-raised SL fill was
+                    # mislabeled "stop_loss" here — the exact per-reason WR divergence
+                    # FIX G closed in ExitManager step 1, but left open in the DEFAULT
+                    # native-bracket lane. Label-only; fill price/qty/pnl unchanged.
+                    _bracket_reason = (
+                        "trailing_stop"
+                        if getattr(self, "_bracket_sl_trailing_raised", False)
+                        else "stop_loss"
+                    )
                 elif _cid is not None and str(_cid) == str(getattr(self, "_bracket_tp1_id", None)):
                     _bracket_reason = "take_profit_1"
                 elif _cid is not None and str(_cid) == str(getattr(self, "_bracket_tp2_id", None)):
@@ -2961,9 +3047,13 @@ class YAMLSignalStrategy(Strategy):
                 tags=["RTB-LEG:flatten_overfill"],
             )
         except Exception as exc:  # pragma: no cover - defensive
+            # FIX E: fail-CLOSED — the naked reverse could not be flattened. Halt
+            # new entries so a fresh position cannot be opened on top of it.
+            self._native_overfill_unrecovered = True
             logger.critical(
                 "[native][bracket] overfill-flatten order build failed: %s: %s; "
-                "naked reverse position (net=%s) LEFT OPEN",
+                "naked reverse position (net=%s) LEFT OPEN — new entries HALTED "
+                "(fail-closed).",
                 type(exc).__name__, exc, net,
             )
             return
@@ -2974,9 +3064,13 @@ class YAMLSignalStrategy(Strategy):
             self.submit_order(order)
         except Exception as exc:  # pragma: no cover - defensive
             self._native_overfill_flatten_in_flight = False
+            # FIX E: fail-CLOSED — flatten submission failed, naked reverse left
+            # open. Halt new entries (see build-fail branch above).
+            self._native_overfill_unrecovered = True
             logger.critical(
                 "[native][bracket] overfill-flatten submit failed: %s: %s; naked "
-                "reverse position (net=%s) LEFT OPEN",
+                "reverse position (net=%s) LEFT OPEN — new entries HALTED "
+                "(fail-closed).",
                 type(exc).__name__, exc, net,
             )
             return
