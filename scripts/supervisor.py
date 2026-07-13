@@ -27,6 +27,7 @@ import logging
 import logging.handlers
 import os
 import signal
+import socket
 import subprocess
 import sys
 import time
@@ -263,6 +264,25 @@ _frontend_log_handle: "io.TextIOWrapper | None" = None
 # ── Trust model ───────────────────────────────────────────────────────────
 
 @dataclass(frozen=True)
+class PortProbe:
+    """Tri-state result of probing a TCP port for occupancy.
+
+    TCP connect (``socket.create_connection``) is the PRIMARY signal — a
+    ``ConnectionRefusedError`` proves the port free in microseconds, immune
+    to netstat/subprocess load. netstat is used ONLY as a secondary,
+    identity-only step (to recover the LISTENING pid) once the TCP layer has
+    already proven the port occupied. This mirrors the tri-state pattern of
+    ``_pid_liveness``: a probe failure must never collapse into "free" (that
+    collapse is exactly the bug this dataclass fixes — see
+    ``docs/ADR`` netstat tri-state notes / mem `sdd/supervisor-netstat-tristate`).
+    """
+
+    state: Literal["free", "occupied", "indeterminate"]
+    pid: int | None
+    reason: str
+
+
+@dataclass(frozen=True)
 class BackendTrust:
     """Trust status of the port-8000 backend occupant.
 
@@ -271,7 +291,7 @@ class BackendTrust:
     through this model before acting on the port-8000 occupant.
     """
 
-    status: Literal["free", "trusted", "untrusted"]
+    status: Literal["free", "trusted", "untrusted", "indeterminate"]
     pid: int | None
     reason: str
 
@@ -585,6 +605,8 @@ def _trusted_get(
     if trust.status != "trusted" or trust.pid is None:
         if trust.status == "free":
             logger.debug("Skipping GET %s because port 8000 is free", path)
+        elif trust.status == "indeterminate":
+            logger.debug("Skipping GET %s — estado de puerto 8000 indeterminado (probe falló)", path)
         return None
     if expected_pid is not None and trust.pid != expected_pid:
         logger.debug(
@@ -613,6 +635,8 @@ def _trusted_post(
     if trust.status != "trusted" or trust.pid is None:
         if trust.status == "free":
             logger.debug("Skipping POST %s because port 8000 is free", path)
+        elif trust.status == "indeterminate":
+            logger.debug("Skipping POST %s — estado de puerto 8000 indeterminado (probe falló)", path)
         return POST_SKIPPED_UNTRUSTED, None
     if expected_pid is not None and trust.pid != expected_pid:
         logger.debug(
@@ -1282,29 +1306,105 @@ def _kill_all_rtb_backends(exclude_pid: int | None = None) -> int:
     return len(pids)
 
 
-def _get_pid_from_port(port: int) -> int | None:
-    """Obtiene el PID del proceso en LISTENING en el puerto dado (sin matarlo)."""
-    try:
-        result = subprocess.run(
-            ["netstat", "-ano"],
-            capture_output=True, text=True, timeout=10,
-        )
-        for line in result.stdout.splitlines():
-            if "LISTENING" in line:
-                parts = line.split()
-                if len(parts) >= 5:
-                    local_addr = parts[1]
-                    try:
-                        local_port = int(local_addr.rsplit(":", 1)[-1])
-                        if local_port == port:
-                            pid = int(parts[-1])
-                            if pid > 4:
-                                return pid
-                    except (ValueError, IndexError):
-                        pass
-    except Exception as exc:
-        logger.debug("netstat falló buscando puerto %d: %s", port, exc)
+def _netstat_pid_for_port(port: int) -> int | None:
+    """Parsea ``netstat -ano`` buscando el PID en LISTENING del puerto dado.
+
+    Identity-only helper — se usa SOLO como capa secundaria de ``_probe_port``
+    una vez que la capa TCP primaria ya probó que el puerto está ocupado.
+    Retorna ``None`` tanto si netstat corrió limpio y no matcheó (contradicción
+    — ver ``_probe_port``) como si falló/timeouteó (el caller distingue por
+    ``result.returncode``, no por este valor solo).
+    """
+    result = subprocess.run(
+        ["netstat", "-ano"],
+        capture_output=True, text=True, timeout=15,
+    )
+    if result.returncode != 0:
+        raise RuntimeError(f"netstat rc={result.returncode}: {result.stderr.strip()[:200]}")
+    for line in result.stdout.splitlines():
+        if "LISTENING" in line:
+            parts = line.split()
+            if len(parts) >= 5:
+                local_addr = parts[1]
+                try:
+                    local_port = int(local_addr.rsplit(":", 1)[-1])
+                    if local_port == port:
+                        pid = int(parts[-1])
+                        if pid > 4:
+                            return pid
+                except (ValueError, IndexError):
+                    pass
     return None
+
+
+def _probe_port(port: int) -> PortProbe:
+    """Sonda tri-state de ocupación de un puerto TCP local.
+
+    Capa PRIMARIA: conexión TCP directa (``socket.create_connection``).
+    ``ConnectionRefusedError`` prueba el puerto libre en <1ms, inmune a la
+    carga de netstat/subprocess — NO se corre netstat en ese caso. Una
+    conexión exitosa prueba ocupado y pasa a la capa SECUNDARIA (netstat)
+    solo para identidad (PID). Timeout/otro OSError de la capa TCP ⇒
+    indeterminado (nunca "libre" — ese colapso es el bug que este helper
+    arregla, mismo patrón tri-state que ``_pid_liveness``).
+
+    Returns:
+        PortProbe(state="free", pid=None, ...) — TCP refused, puerto libre confirmado.
+        PortProbe(state="occupied", pid=N, ...) — TCP conectó y netstat confirmó el PID LISTENING.
+        PortProbe(state="indeterminate", pid=None, ...) — la sonda no pudo determinar el estado.
+    """
+    try:
+        sock = socket.create_connection(("127.0.0.1", port), timeout=2)
+    except ConnectionRefusedError:
+        return PortProbe(state="free", pid=None, reason=f"TCP connect refused on port {port}")
+    except OSError as exc:
+        logger.warning(
+            "Puerto %d: probe TCP indeterminado (%s) — netstat NO se ejecuta, nunca se asume libre",
+            port, exc,
+        )
+        return PortProbe(state="indeterminate", pid=None, reason=f"TCP probe failed: {exc}")
+    else:
+        sock.close()
+
+    # TCP connect succeeded — the port IS occupied. netstat is identity-only
+    # from here: it can find the LISTENING pid, but its failure must NEVER
+    # downgrade this "occupied" back to "free".
+    try:
+        pid = _netstat_pid_for_port(port)
+    except Exception as exc:
+        logger.warning(
+            "Puerto %d: TCP ocupado pero netstat falló identificando el PID (%s) — "
+            "estado indeterminado (NUNCA se declara libre con un socket ocupado)",
+            port, exc,
+        )
+        return PortProbe(state="indeterminate", pid=None, reason=f"netstat identity failed: {exc}")
+
+    if pid is None:
+        # Clean netstat run, no LISTENING match — the listener died between
+        # the two probes (race). A contradiction, NOT proof of "free": the
+        # TCP layer already proved occupied a moment ago.
+        logger.warning(
+            "Puerto %d: TCP conectó pero netstat no encontró el LISTENING match "
+            "(listener puede haber muerto entre sondas) — estado indeterminado",
+            port,
+        )
+        return PortProbe(state="indeterminate", pid=None, reason="netstat found no LISTENING match after TCP connect")
+
+    return PortProbe(state="occupied", pid=pid, reason=f"TCP connected + netstat LISTENING pid={pid}")
+
+
+def _get_pid_from_port(port: int) -> int | None:
+    """Wrapper legacy: PID si el puerto está ocupado (confirmado), si no None.
+
+    Preserva el contrato histórico para los call sites informativos/never-kill
+    (``_kill_port``, chequeos del puerto 5173 del frontend, warnings de
+    shutdown) — ninguno de ellos debe cambiar de comportamiento. Los paths de
+    lifecycle del backend (``_get_backend_trust``, arranque, loop principal)
+    usan ``_probe_port`` directamente para distinguir "libre" de
+    "indeterminado".
+    """
+    probe = _probe_port(port)
+    return probe.pid if probe.state == "occupied" else None
 
 
 def _kill_port(port: int) -> int | None:
@@ -1326,11 +1426,18 @@ def _is_port_8000_trusted() -> tuple[bool, int | None]:
         (True, None) if port is free (no untrusted occupant).
         (True, pid) if port is occupied by a trusted backend.
         (False, pid) if port is occupied by an untrusted process.
+        (False, None) if the probe is indeterminate — an honest "do not
+        trust, do not query" answer. Collapsing an indeterminate probe into
+        (True, None) ("free") would be the same tri-state collapse bug fixed
+        for ``_get_backend_trust``/``_probe_port``.
     """
-    port_pid = _get_pid_from_port(8000)
-    if port_pid is None:
+    probe = _probe_port(8000)
+    if probe.state == "free":
         return True, None
-    if _is_pid_trusted_backend(port_pid):
+    if probe.state == "indeterminate":
+        return False, None
+    port_pid = probe.pid
+    if port_pid is not None and _is_pid_trusted_backend(port_pid):
         return True, port_pid
     return False, port_pid
 
@@ -1363,14 +1470,23 @@ def _get_backend_trust() -> BackendTrust:
     via ``_is_pid_trusted_backend()``.
 
     Returns:
-        BackendTrust(status="free") — port is unoccupied.
+        BackendTrust(status="free") — port is unoccupied (TCP connect refused, confirmed).
         BackendTrust(status="trusted") — port occupied by project-owned backend.
         BackendTrust(status="untrusted") — port occupied by a non-project process.
+        BackendTrust(status="indeterminate") — the port probe itself failed
+        (TCP timeout, or TCP occupied but netstat could not resolve the pid).
+        NEVER collapsed into "free" — that collapse was the netstat tri-state
+        bug (3 false backend restarts in a 10h prod monitor, see
+        mem `sdd/supervisor-netstat-tristate`). Callers MUST route this
+        status to the no-response backoff path, never an immediate restart.
     """
-    port_pid = _get_pid_from_port(8000)
-    if port_pid is None:
+    probe = _probe_port(8000)
+    if probe.state == "free":
         return BackendTrust(status="free", pid=None, reason="port 8000 is free")
-    if _is_pid_trusted_backend(port_pid):
+    if probe.state == "indeterminate":
+        return BackendTrust(status="indeterminate", pid=None, reason=probe.reason)
+    port_pid = probe.pid
+    if port_pid is not None and _is_pid_trusted_backend(port_pid):
         return BackendTrust(
             status="trusted",
             pid=port_pid,
@@ -1382,7 +1498,7 @@ def _get_backend_trust() -> BackendTrust:
         reason="port 8000 occupied by a process that is not project-owned",
     )
     logger.error(
-        "Trust gate blocked: reason=untrusted_occupant pid=%d detail=%s — waiting for operator; no control-plane action will be taken.",
+        "Trust gate blocked: reason=untrusted_occupant pid=%s detail=%s — waiting for operator; no control-plane action will be taken.",
         port_pid,
         trust.reason,
     )
@@ -1719,8 +1835,18 @@ def _wait_for_backend(max_wait_s: float = BACKEND_STARTUP_WAIT_S, backend_pid: i
 
 
 def _get_hot_path_if_trusted(timeout: float = HEALTH_TIMEOUT_S) -> tuple[BackendTrust, dict | None]:
-    """Trust-gate the hot-path query so untrusted occupants receive no HTTP calls."""
+    """Trust-gate the hot-path query so untrusted occupants receive no HTTP calls.
+
+    Exception: ``indeterminate`` still performs the READ-ONLY loopback health
+    GET. A netstat probe failure says nothing about whether a healthy backend
+    is actually listening on 8000 — a harmless GET is the only way a genuinely
+    healthy backend survives a netstat blackout without a false restart.
+    Mutating calls (POST /start /stop /flatten, recorder control) stay gated
+    on ``trusted`` only, never on ``indeterminate``.
+    """
     trust = _get_backend_trust()
+    if trust.status == "indeterminate":
+        return trust, _get("/health/hot-path", timeout=timeout)
     if trust.status != "trusted" or trust.pid is None:
         return trust, None
     return trust, _get("/health/hot-path", timeout=timeout)
