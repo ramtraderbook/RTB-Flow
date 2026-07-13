@@ -258,6 +258,25 @@ one — the discrimination the gate exists to provide.
 **Reference:** `docs/NAUTILUS_BACKTESTER_USAGE.md` — "Latency Stress Sweep".
 Helper: `scripts/latency_stress_sweep.py`. Latency isolation: `backend_nautilus/backtest/latency.py`.
 
+**Receipt content-binding (R4 hardening — R-05):** every `summary.json` this
+sweep writes now stamps `meta.strategy_yaml_sha256` (sha256 of the strategy
+YAML's exact bytes at sweep time, resolved from `backend/signals/strategies/
+<strategy>.yaml`/`.yml`). `run_live_nautilus.py::_check_latency_receipt`
+(consumed by Step 3 and Step 4 below) compares this against the CURRENT
+strategy YAML's hash at gate time and rejects a receipt whose strategy config
+was edited after the sweep ran — a receipt earned against an old YAML no
+longer silently validates a new one. Receipts written before this field
+existed (no `strategy_yaml_sha256`) are accepted without content-binding
+(back-compat).
+
+**Receipt freshness strictness (R4 hardening — L-mtime):** a receipt's
+"produced at" timestamp prefers `meta.generated_at`; only OLD receipts
+lacking that field fall back to the `summary.json` file's mtime (a weaker,
+`touch`/`git checkout`/copy-renewable timestamp) — and doing so now ALWAYS
+logs a loud warning. Set `LATENCY_RECEIPT_REQUIRE_GENERATED_AT=1` to reject
+such generated_at-less receipts outright instead of trusting mtime at all
+(default OFF, back-compat).
+
 ---
 
 ## Step 2c — Stress Scenarios (Finalists Only)
@@ -591,6 +610,17 @@ synthetic dry_run reachability + emission check.
    TESTNET_EXEC_DRY_RUN=false
    ```
    > NEVER use mainnet keys for these variables.
+3. A passing, non-expired Step 2b latency-stress receipt for this strategy
+   under `results/latency_stress/` (R4 hardening — M-latency-0). This is now
+   an **ENFORCED prerequisite**, not paper-only: `run_live_nautilus.py`'s
+   `_check_latency_receipt` gate runs for `--testnet-exec` exactly as it does
+   for the paper lane, and REFUSES to start (fail-closed, `sys.exit(2)`) with
+   no passing receipt on record. The receipt is content-bound to the strategy
+   YAML's exact bytes (`meta.strategy_yaml_sha256`) — a receipt earned before
+   a post-sweep YAML edit is rejected, forcing a fresh Step 2b run. Diagnostic
+   sessions may bypass with `--allow-latency-unvalidated` (loudly logged,
+   never used for a promotion-grade testnet run). See Step 2b above for the
+   `LATENCY_RECEIPT_REQUIRE_GENERATED_AT` strict flag.
 
 **Run:**
 ```bash

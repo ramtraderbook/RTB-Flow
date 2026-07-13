@@ -32,6 +32,7 @@ Output (under --output-base, default results/latency_stress/<strategy>_<from>_<t
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import subprocess
 import sys
@@ -43,6 +44,33 @@ from typing import Any, Optional
 ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_PYTHON = ROOT / ".venv-nautilus" / "Scripts" / "python.exe"
 RUNNER = ROOT / "scripts" / "run_backtest_nautilus.py"
+# Default strategies dir -- mirrors run_live_nautilus.py's `--strategies-dir`
+# default (backend/signals/strategies/). This sweep does not accept a custom
+# strategies dir itself (it always runs the default-resolved YAML via
+# run_backtest_nautilus.py's own default), so resolving here for the R-05
+# content-bind hash uses the SAME default path.
+DEFAULT_STRATEGIES_DIR = ROOT / "backend" / "signals" / "strategies"
+
+
+def _resolve_strategy_yaml_path(strategy_name: str) -> Optional[Path]:
+    """Return the strategy YAML path for `strategy_name`, or `None` if absent.
+
+    Checks `.yaml` then `.yml` under `DEFAULT_STRATEGIES_DIR`, mirroring
+    `run_live_nautilus.py::_find_strategy_file`'s extension-preference order.
+    """
+    for ext in (".yaml", ".yml"):
+        candidate = DEFAULT_STRATEGIES_DIR / f"{strategy_name}{ext}"
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def _sha256_file(path: Path) -> Optional[str]:
+    """Return the hex sha256 digest of `path`'s bytes, or `None` if unreadable."""
+    try:
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+    except OSError:
+        return None
 
 # Promotion policy (calibrated against empirical sweeps; see docs/STRATEGY_PROMOTION_WORKFLOW.md).
 # A finalist FAILS the latency gate when, at the conservative latency tier, any of:
@@ -465,6 +493,7 @@ def main() -> int:
     )
     base_dir.mkdir(parents=True, exist_ok=True)
 
+    _strategy_yaml_path = _resolve_strategy_yaml_path(args.strategy)
     meta = {
         "strategy": args.strategy,
         "date_from": args.date_from,
@@ -479,6 +508,14 @@ def main() -> int:
         # touch/git checkout/copy). This is an analysis/receipt artifact, NOT a
         # backtest golden -- a wall-clock value here carries no determinism risk.
         "generated_at": datetime.now(timezone.utc).isoformat(),
+        # R4 hardening (R-05): content-binds this receipt to the EXACT strategy
+        # YAML bytes it was run against, consumed by
+        # run_live_nautilus.py::_check_latency_receipt to reject a receipt whose
+        # strategy was edited after the sweep ran (post-sweep YAML edits used to
+        # silently keep validating under the OLD, unedited config). `None` when
+        # the YAML could not be found/read at sweep time -- the gate treats a
+        # missing hash the same as a pre-R4 receipt (back-compat, no rejection).
+        "strategy_yaml_sha256": _sha256_file(_strategy_yaml_path) if _strategy_yaml_path else None,
     }
 
     cells: list[dict[str, Any]] = []

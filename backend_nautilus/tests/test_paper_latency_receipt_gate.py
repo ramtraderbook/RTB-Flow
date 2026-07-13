@@ -1,12 +1,15 @@
-"""Tests for M1 (fill-fidelity R2): the paper-promotion latency-receipt gate.
+"""Tests for M1 (fill-fidelity R2/R4): the paper + testnet-exec
+latency-receipt gate.
 
 `scripts/run_live_nautilus.py::_check_latency_receipt` is a fail-closed gate
-that refuses to start a PAPER live session unless at least one passing
-latency-stress sweep receipt (`scripts/latency_stress_sweep.py`'s
-`results/latency_stress/<strategy>_*/summary.json`) exists for the strategy.
-`--allow-latency-unvalidated` is an explicit, loudly-logged escape hatch for
-diagnostic sessions. Testnet/mainnet lanes are untouched (they have their own
-gate chains) -- this gate is wired ONLY into the paper-lane branch of main().
+that refuses to start a PAPER or --testnet-exec live session unless at least
+one passing latency-stress sweep receipt
+(`scripts/latency_stress_sweep.py`'s `results/latency_stress/<strategy>_*/
+summary.json`) exists for the strategy (R4 -- M-latency-0: extended from
+paper-only). `--allow-latency-unvalidated` is an explicit, loudly-logged
+escape hatch for diagnostic sessions on either gated lane. MAINNET is
+untouched (it has its own gate chain) -- this gate is wired into main() for
+every lane except --real/--mainnet-exec.
 """
 
 from __future__ import annotations
@@ -15,6 +18,7 @@ import importlib.util
 import json
 import logging
 import os
+from datetime import datetime, timezone
 
 import pytest
 
@@ -387,9 +391,11 @@ def test_resolve_max_age_days_env_edge_cases_fall_back_to_default(raw_value, mon
     assert resolved == cli._LATENCY_RECEIPT_MAX_AGE_DAYS_DEFAULT == 30.0
 
 
-def test_gate_wired_only_into_paper_lane_not_testnet_or_mainnet(tmp_path, monkeypatch):
-    """main() must call _check_latency_receipt only when neither
-    --testnet-exec nor --real/--mainnet-exec is set."""
+def test_gate_wired_into_paper_and_testnet_but_not_mainnet(tmp_path, monkeypatch):
+    """R4 (M-latency-0): main() must call _check_latency_receipt for BOTH the
+    paper lane AND --testnet-exec, but NEVER for --real/--mainnet-exec
+    (mirrors the `if not getattr(args, "mainnet_exec", False):` guard added
+    to main())."""
     cli = _load_module()
 
     calls = []
@@ -399,7 +405,7 @@ def test_gate_wired_only_into_paper_lane_not_testnet_or_mainnet(tmp_path, monkey
 
     monkeypatch.setattr(cli, "_check_latency_receipt", fake_check)
 
-    # Simulate the paper-lane branch condition directly (mirrors main()'s guard).
+    # Simulate the gate's guard condition directly (mirrors main()'s guard).
     class _Args:
         testnet_exec = False
         mainnet_exec = False
@@ -407,7 +413,7 @@ def test_gate_wired_only_into_paper_lane_not_testnet_or_mainnet(tmp_path, monkey
         allow_latency_unvalidated = False
 
     args = _Args()
-    if not getattr(args, "testnet_exec", False) and not getattr(args, "mainnet_exec", False):
+    if not getattr(args, "mainnet_exec", False):
         cli._check_latency_receipt(args.strategy, allow_unvalidated=args.allow_latency_unvalidated)
     assert len(calls) == 1
 
@@ -417,14 +423,218 @@ def test_gate_wired_only_into_paper_lane_not_testnet_or_mainnet(tmp_path, monkey
         testnet_exec = True
 
     args2 = _TestnetArgs()
-    if not getattr(args2, "testnet_exec", False) and not getattr(args2, "mainnet_exec", False):
+    if not getattr(args2, "mainnet_exec", False):
         cli._check_latency_receipt(args2.strategy, allow_unvalidated=args2.allow_latency_unvalidated)
-    assert len(calls) == 0
+    # R4: --testnet-exec is now ALSO gated -- must have been called.
+    assert len(calls) == 1
+
+    calls.clear()
 
     class _MainnetArgs(_Args):
         mainnet_exec = True
 
     args3 = _MainnetArgs()
-    if not getattr(args3, "testnet_exec", False) and not getattr(args3, "mainnet_exec", False):
+    if not getattr(args3, "mainnet_exec", False):
         cli._check_latency_receipt(args3.strategy, allow_unvalidated=args3.allow_latency_unvalidated)
     assert len(calls) == 0
+
+
+# ── R4 hardening: testnet-exec lane wiring ──────────────────────────────────
+
+def test_testnet_exec_lane_refuses_without_receipt(tmp_path):
+    """R4 (M-latency-0): the testnet-exec lane refuses to start with no
+    passing receipt on record, mirroring the paper-lane behavior."""
+    cli = _load_module()
+    missing_root = tmp_path / "does_not_exist"
+
+    with pytest.raises(cli.LatencyReceiptError):
+        cli._check_latency_receipt(
+            "momentum_long", results_root=str(missing_root), lane="testnet-exec",
+        )
+
+
+def test_testnet_exec_lane_passes_with_valid_receipt(tmp_path):
+    """R4 (M-latency-0): the testnet-exec lane accepts a fresh passing
+    receipt, exactly like the paper lane."""
+    cli = _load_module()
+    _write_summary(tmp_path, "momentum_long_2026-01-01_2026-01-31", passes=True)
+
+    cli._check_latency_receipt(
+        "momentum_long", results_root=str(tmp_path), lane="testnet-exec",
+    )
+
+
+def test_lane_name_appears_in_refusal_and_bypass_messages(tmp_path, caplog):
+    """The lane name is surfaced in both the refusal message and the
+    --allow-latency-unvalidated bypass warning."""
+    cli = _load_module()
+    missing_root = tmp_path / "does_not_exist"
+
+    with pytest.raises(cli.LatencyReceiptError) as excinfo:
+        cli._check_latency_receipt(
+            "momentum_long", results_root=str(missing_root), lane="testnet-exec",
+        )
+    assert "testnet-exec" in str(excinfo.value.message)
+
+    with caplog.at_level(logging.WARNING):
+        cli._check_latency_receipt(
+            "momentum_long",
+            results_root=str(missing_root),
+            lane="testnet-exec",
+            allow_unvalidated=True,
+        )
+    assert any("testnet-exec" in record.message for record in caplog.records)
+
+
+# ── R4 hardening: mtime-fallback warning + strict LATENCY_RECEIPT_REQUIRE_GENERATED_AT ──
+
+def test_mtime_fallback_emits_warning(tmp_path, caplog):
+    """L-mtime hardening: falling back to file mtime (no parseable
+    meta.generated_at) must now loudly warn instead of silently accepting."""
+    cli = _load_module()
+    _write_summary(tmp_path, "momentum_long_2026-01-01_2026-01-31", passes=True)
+
+    with caplog.at_level(logging.WARNING):
+        cli._check_latency_receipt("momentum_long", results_root=str(tmp_path))
+
+    assert any(
+        "mtime" in record.message.lower() and "generated_at" in record.message
+        for record in caplog.records
+    )
+
+
+def test_require_generated_at_env_expires_receipt_without_generated_at(tmp_path, monkeypatch):
+    """L-mtime hardening: LATENCY_RECEIPT_REQUIRE_GENERATED_AT=1 rejects a
+    receipt lacking a parseable meta.generated_at instead of falling back to
+    mtime -- fail-closed, same path as an expired receipt."""
+    cli = _load_module()
+    _write_summary(tmp_path, "momentum_long_2026-01-01_2026-01-31", passes=True)
+    monkeypatch.setenv("LATENCY_RECEIPT_REQUIRE_GENERATED_AT", "1")
+
+    with pytest.raises(cli.LatencyReceiptError):
+        cli._check_latency_receipt("momentum_long", results_root=str(tmp_path))
+
+
+def test_require_generated_at_injectable_flag_expires_receipt(tmp_path):
+    """Same as above but via the injectable `require_generated_at=True` kwarg
+    instead of the env var (deterministic, no monkeypatch needed)."""
+    cli = _load_module()
+    _write_summary(tmp_path, "momentum_long_2026-01-01_2026-01-31", passes=True)
+
+    with pytest.raises(cli.LatencyReceiptError):
+        cli._check_latency_receipt(
+            "momentum_long", results_root=str(tmp_path), require_generated_at=True,
+        )
+
+
+def test_require_generated_at_default_off_still_falls_back(tmp_path):
+    """Back-compat: with the strict flag unset/False, a receipt without
+    generated_at still falls back to mtime and passes (just with the new
+    warning, covered separately)."""
+    cli = _load_module()
+    _write_summary(tmp_path, "momentum_long_2026-01-01_2026-01-31", passes=True)
+
+    cli._check_latency_receipt(
+        "momentum_long", results_root=str(tmp_path), require_generated_at=False,
+    )
+
+
+# ── R4 hardening (R-05): strategy-YAML content-binding ──────────────────────
+
+def _write_summary_with_yaml_hash(base_dir, name, *, passes, yaml_sha256):
+    run_dir = base_dir / name
+    run_dir.mkdir(parents=True, exist_ok=True)
+    summary = {
+        "meta": {
+            "strategy": "momentum_long",
+            "generated_at": datetime.now(timezone.utc).isoformat(),
+            "strategy_yaml_sha256": yaml_sha256,
+        },
+        "cells": [],
+        "degradation": {},
+        "verdict": {"passes_latency_gate": passes, "note": "test fixture"},
+    }
+    (run_dir / "summary.json").write_text(json.dumps(summary), encoding="utf-8")
+
+
+def test_yaml_hash_mismatch_rejects_receipt(tmp_path):
+    """R-05: a receipt whose strategy_yaml_sha256 does NOT match the current
+    strategy YAML's hash must be rejected -- the strategy was edited after
+    the sweep ran."""
+    cli = _load_module()
+    yaml_path = tmp_path / "momentum_long.yaml"
+    yaml_path.write_text("entry: original\n", encoding="utf-8")
+
+    _write_summary_with_yaml_hash(
+        tmp_path, "momentum_long_2026-01-01_2026-01-31",
+        passes=True, yaml_sha256="deadbeef" * 8,
+    )
+
+    with pytest.raises(cli.LatencyReceiptError):
+        cli._check_latency_receipt(
+            "momentum_long", results_root=str(tmp_path), strategy_yaml_path=str(yaml_path),
+        )
+
+
+def test_yaml_hash_match_accepts_receipt(tmp_path):
+    """R-05: a receipt whose strategy_yaml_sha256 matches the CURRENT YAML's
+    hash is accepted."""
+    cli = _load_module()
+    yaml_path = tmp_path / "momentum_long.yaml"
+    yaml_path.write_text("entry: original\n", encoding="utf-8")
+    current_hash = cli._sha256_file(str(yaml_path))
+
+    _write_summary_with_yaml_hash(
+        tmp_path, "momentum_long_2026-01-01_2026-01-31",
+        passes=True, yaml_sha256=current_hash,
+    )
+
+    cli._check_latency_receipt(
+        "momentum_long", results_root=str(tmp_path), strategy_yaml_path=str(yaml_path),
+    )
+
+
+def test_yaml_hash_absent_accepted_back_compat(tmp_path):
+    """R-05: a pre-R4 receipt (no strategy_yaml_sha256 field at all) is
+    accepted without content-binding -- back-compat with old receipts."""
+    cli = _load_module()
+    yaml_path = tmp_path / "momentum_long.yaml"
+    yaml_path.write_text("entry: original\n", encoding="utf-8")
+
+    # _write_summary (no yaml hash field) mirrors a pre-R4 receipt.
+    _write_summary(tmp_path, "momentum_long_2026-01-01_2026-01-31", passes=True)
+
+    cli._check_latency_receipt(
+        "momentum_long", results_root=str(tmp_path), strategy_yaml_path=str(yaml_path),
+    )
+
+
+def test_yaml_hash_check_skipped_when_no_strategy_yaml_path_given(tmp_path):
+    """When the caller doesn't pass strategy_yaml_path at all (e.g. an older
+    call site), the YAML content-bind check is skipped entirely -- a stored
+    hash present in the receipt does not cause a spurious rejection."""
+    cli = _load_module()
+
+    _write_summary_with_yaml_hash(
+        tmp_path, "momentum_long_2026-01-01_2026-01-31",
+        passes=True, yaml_sha256="deadbeef" * 8,
+    )
+
+    # No strategy_yaml_path kwarg -- must not raise.
+    cli._check_latency_receipt("momentum_long", results_root=str(tmp_path))
+
+
+def test_allow_latency_unvalidated_bypasses_yaml_hash_check_too(tmp_path):
+    """--allow-latency-unvalidated bypasses the YAML content-bind check too
+    (it bypasses the entire gate)."""
+    cli = _load_module()
+    yaml_path = tmp_path / "momentum_long.yaml"
+    yaml_path.write_text("entry: original\n", encoding="utf-8")
+    missing_root = tmp_path / "does_not_exist"
+
+    cli._check_latency_receipt(
+        "momentum_long",
+        results_root=str(missing_root),
+        strategy_yaml_path=str(yaml_path),
+        allow_unvalidated=True,
+    )
