@@ -56,6 +56,12 @@ _DEAD_INDICATOR_PREFIXES: tuple[str, ...] = (
     "pulling_", "spoofing_", "layering_", "flipping_", "channeling_",
     "lthttf_", "ob_depth_", "passive_absorption_", "pay_up", "pay_down",
     "pay_movement_", "refreshing_", "funding_", "next_funding_",
+    # Legacy wall-persistence keys: NO Nautilus producer (backend/indicators/depth/
+    # module.py publishes persistent_*/nearest_persistent_*; no backend_nautilus
+    # counterpart). Blocked module-agnostically so a mislabel="general" can't slip
+    # them past. Safe as global prefixes — no live key starts with either (the live
+    # wall keys are nearest_bid_wall/nearest_ask_wall, which don't match).
+    "persistent_", "nearest_persistent",
 )
 
 # Keys that live INSIDE an otherwise-PORTED depth family but are always-None in
@@ -69,13 +75,11 @@ _DEAD_INDICATOR_PREFIXES: tuple[str, ...] = (
 #     no mark tick) and generally live, so they are NOT blocked.
 #   - sat_on_bid_price/sat_on_offer_price: StackingActor publishes only the boolean
 #     sat_on_bid/sat_on_offer, never the *_price legacy variants — stacking_actor.py:335.
-#   - persistent_*_walls_count: legacy wall-persistence keys, no Nautilus producer.
+# (persistent_*_walls_count are handled by the "persistent_" dead prefix above.)
 _ALWAYS_NONE_DEPTH_EXACT: frozenset[str] = frozenset({
     "dom_best_bid",
     "sat_on_bid_price",
     "sat_on_offer_price",
-    "persistent_bid_walls_count",
-    "persistent_ask_walls_count",
 })
 _ALWAYS_NONE_DEPTH_PREFIXES: tuple[str, ...] = ("dom_spread",)  # dom_spread, dom_spread_ticks
 

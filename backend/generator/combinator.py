@@ -85,7 +85,10 @@ def _is_required_available(
 
     Mirrors _filter_catalog logic:
     - Module must be in config.modules
-    - If module is depth, it's included even if available_in doesn't match
+    - If module is depth, available_in is bypassed BUT the entry is still gated
+      per-key via is_cribado_supported: only ported Cribado families
+      (dom/walls/stacking/exhaustion, minus always-None keys) pass; unported
+      depth families are dropped.
     - Otherwise, available_in must include backtest_mode
     - Timeframe must match (None = always passes)
     """
