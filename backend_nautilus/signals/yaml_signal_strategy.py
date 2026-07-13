@@ -2166,12 +2166,20 @@ class YAMLSignalStrategy(Strategy):
                         exc,
                     )
                     self._bracket_tp1_id = None
-            # NOTE: only submit TP2 if TP1 actually submitted (else a TP1 that
-            # rounded to zero would leave TP2 covering ~full qty at the TP2 price).
-            # NOTE: size TP2 from the QUANTIZED TP1 qty so TP1+TP2 == position
-            # (not the unrounded float, which overshoots by up to one min-lot).
-            if tp1_qty is not None and partial and tp2_level is not None:
-                tp2_qty = self._safe_native_quantity(max(full_qty - float(tp1_qty), 0.0))
+            # TP2 (remainder) whenever TP1 is partial and a tp2 level exists —
+            # DECOUPLED from whether the TP1 LEG actually submitted (JD r2 LOW fix).
+            # A 0% TP1 (tp1_close_pct=0, a deliberate no-op leg) or a TP1 that
+            # rounded to zero qty closes NOTHING, so TP2 must still cover the WHOLE
+            # remainder (= the full position, since TP1 took none) — the old
+            # `tp1_qty is not None` gate suppressed TP2 too, leaving the position
+            # riding SL-only. When TP1 DID submit a partial, TP2 covers the leftover.
+            # NOTE: size TP2 from the QUANTIZED TP1 qty (0 when TP1 skipped) so
+            # TP1+TP2 == position (not the unrounded float, which overshoots by up
+            # to one min-lot). SL is submitted independently above, so this never
+            # introduces a naked/unprotected state.
+            if partial and tp2_level is not None:
+                _tp1_submitted_qty = float(tp1_qty) if tp1_qty is not None else 0.0
+                tp2_qty = self._safe_native_quantity(max(full_qty - _tp1_submitted_qty, 0.0))
                 if tp2_qty is not None:
                     tp2 = self.order_factory.limit(
                         instrument_id=self._instrument_id, order_side=exit_side,

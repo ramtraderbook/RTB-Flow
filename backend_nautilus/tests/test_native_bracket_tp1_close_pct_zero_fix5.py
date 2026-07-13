@@ -81,8 +81,12 @@ def _run_protect(strat, intended_qty=None) -> None:
 
 def test_tp1_close_pct_zero_does_not_submit_full_close_tp1():
     """tp1_close_pct=0.0 → the TP1 leg is a 0% no-op (rounds to zero qty, skipped),
-    NOT a full-qty close. Only the SL should be submitted."""
-    strat, submitted = _bare_protect_strategy("LONG", 49_000.0, 51_000.0, 52_000.0, 0.0)
+    NOT a full-qty close. With NO tp2 level, only the SL should be submitted.
+
+    NOTE: tp2 is None here to isolate the FIX 5 concern (TP1-coercion) from the
+    FIX 8 concern (a 0% TP1 WITH a tp2 level must still submit TP2) — that
+    interaction is owned by test_native_bracket_tp1_zero_still_submits_tp2_fix8.py."""
+    strat, submitted = _bare_protect_strategy("LONG", 49_000.0, 51_000.0, None, 0.0)
     strat._test_qty = 0.010
     _run_protect(strat)
 
