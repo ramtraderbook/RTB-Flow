@@ -204,6 +204,13 @@ async def get_hot_path_health() -> dict:
 
     return {
         "healthy": healthy,
+        # Identidad de instancia: token inyectado por env por el supervisor al
+        # lanzar ESTE uvicorn (+ pid del proceso). Le permiten al supervisor
+        # probar que quien responde es SU backend cuando netstat no resuelve
+        # identidad (probe indeterminado) — un clone del mismo código en el
+        # puerto 8000 devuelve otro token (o ninguno). Campos aditivos.
+        "instance_token": os.environ.get("RTB_BACKEND_INSTANCE_TOKEN"),
+        "pid": os.getpid(),
         "status": "healthy" if healthy else "degraded",
         "reason": "scheduler_stale"
         if scheduler_stats and scheduler_last_cycle_age_s is not None and scheduler_last_cycle_age_s > 10.0

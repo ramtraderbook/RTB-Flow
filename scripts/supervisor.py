@@ -26,6 +26,7 @@ import json
 import logging
 import logging.handlers
 import os
+import secrets
 import signal
 import socket
 import subprocess
@@ -1774,7 +1775,9 @@ def _start_uvicorn(
             ``backend.first-crash.log`` y sella el marcador
             ``backend_first_crash_captured`` (el caller persiste el state).
             Una sesión previa sana resetea el marcador. Sin state (None), la
-            rotación es la legacy pura (sin captura).
+            rotación es la legacy pura (sin captura). Si se pasa, también
+            registra ``backend_instance_token`` (identidad de instancia, ver
+            abajo) para que ``_indeterminate_health_ok`` pueda verificarlo.
     """
     global _backend_log_handle
     LOGS_DIR.mkdir(parents=True, exist_ok=True)
@@ -1816,6 +1819,17 @@ def _start_uvicorn(
     # detectar de forma inequívoca los backends que pertenecen a ESTE proyecto,
     # incluso cuando el python.exe del sistema tiene ExecutablePath fuera de
     # ROOT_DIR.  uvicorn >=0.19.0 lo soporta; requerimos >=0.27.0.
+    #
+    # Token de identidad de instancia: aleatorio POR LANZAMIENTO, inyectado
+    # por env al hijo y persistido en el state. /health/hot-path lo devuelve
+    # (backend/api/routes.py) y ``_indeterminate_health_ok`` lo compara para
+    # probar SIN netstat que quien responde en el 8000 es ESTE uvicorn y no
+    # un sibling/clone del mismo código (probe indeterminado).
+    instance_token = secrets.token_hex(16)
+    if state is not None:
+        state["backend_instance_token"] = instance_token
+    child_env = os.environ.copy()
+    child_env["RTB_BACKEND_INSTANCE_TOKEN"] = instance_token
     proc = subprocess.Popen(
         [
             sys.executable, "-m", "uvicorn", "backend.main:app",
@@ -1825,6 +1839,7 @@ def _start_uvicorn(
         cwd=str(ROOT_DIR),
         stdout=_backend_log_handle,
         stderr=_backend_log_handle,
+        env=child_env,
     )
     return proc
 
@@ -3712,6 +3727,12 @@ def _run_supervisor_loop() -> None:
                 # we don't know when this pre-existing backend actually started, so
                 # give it a fresh grace window (conservative — never less grace).
                 state["backend_started_at"] = _now_iso()
+                # Backend adoptado (NO lanzado por este supervisor): un token
+                # de una sesión previa no prueba NADA sobre este proceso —
+                # limpiarlo. Consecuencia honesta: durante un blackout de
+                # netstat los POSTs mutantes quedan bloqueados hasta el
+                # próximo lanzamiento propio (fail-closed, acotado).
+                state["backend_instance_token"] = None
                 _save_state(state)
                 logger.info("Backend ya corriendo (PID %d) — no se necesita reinicio", listening_pid)
                 _ensure_recorder(state)
