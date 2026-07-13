@@ -333,6 +333,14 @@ class YAMLSignalStrategy(Strategy):
         self._bracket_sl_id = None
         self._bracket_tp1_id = None
         self._bracket_tp2_id = None
+        # FIX G R2 (on-fill lane label parity): True once the trailing logic has
+        # RAISED the native SL trigger away from its initial placement (toward
+        # profit). Consumed in `on_order_filled`: a bracket-SL fill is booked as
+        # "trailing_stop" (not "stop_loss") when this is set, mirroring
+        # ExitManager.check_exit step-1's rule (trailing_activated AND
+        # current_sl != initial_sl). Deterministic sim-time flag; reset on every
+        # new bracket arming. Label-only — never touches fill price/qty/pnl.
+        self._bracket_sl_trailing_raised: bool = False
         # Position-identity guard (FIX A1): tracks which Nautilus position_id is
         # currently open so on_position_closed does not wipe _current_position for
         # a brand-new position opened on the same bar as a just-closed one.
@@ -2020,6 +2028,7 @@ class YAMLSignalStrategy(Strategy):
         self._bracket_sl_id = None
         self._bracket_tp1_id = None
         self._bracket_tp2_id = None
+        self._bracket_sl_trailing_raised = False
 
     def _submit_protective_orders(self, entry_fill: dict, intended_qty: Optional[float] = None) -> None:
         """Option A (Phase 3.3): on entry-fill, submit native reduce-only protective
@@ -2078,6 +2087,10 @@ class YAMLSignalStrategy(Strategy):
         self._bracket_sl_id = None
         self._bracket_tp1_id = None
         self._bracket_tp2_id = None
+        # New bracket armed for a fresh entry → the SL sits at its INITIAL level;
+        # any prior trailing-raise flag must not leak into this position's on-fill
+        # labeling (FIX G R2).
+        self._bracket_sl_trailing_raised = False
 
         # SL — submitted at FULL qty (protects the whole position pre-TP1). It is
         # RESIZED down to the confirmed remainder after a TP1 partial close
@@ -2199,6 +2212,12 @@ class YAMLSignalStrategy(Strategy):
         self._exit_manager.update_trailing_level(pos, float(extreme), float(ts_last))
         if pos.current_sl == old_sl:
             return
+        # FIX G R2: trailing just RAISED the SL toward profit (update_trailing_level
+        # never retreats). Mark it so a later intrabar fill of the in-place-modified
+        # native SL order books as "trailing_stop" in on_order_filled — parity with
+        # ExitManager step-1. Covers BOTH branches below (in-place modify AND the
+        # same-bar breach exit, which already labels trailing_stop directly).
+        self._bracket_sl_trailing_raised = True
         # NOTE: the trailing level is computed off the bar's EXTREME, so it can
         # land between seg_close and the extreme — meaning the price already came back
         # THROUGH the new SL within this bar. The non-bracket poll catches that at its
@@ -2777,7 +2796,18 @@ class YAMLSignalStrategy(Strategy):
                 _cid = fill.get("client_order_id")
                 _bracket_reason = None
                 if _cid is not None and str(_cid) == str(getattr(self, "_bracket_sl_id", None)):
-                    _bracket_reason = "stop_loss"
+                    # FIX G R2: a trailing-RAISED SL that fills intrabar is
+                    # economically a trailing_stop, not the initial stop_loss. The
+                    # trailing modify reuses the SAME _bracket_sl_id (in-place trigger
+                    # move), so without this flag every trailing-raised SL fill was
+                    # mislabeled "stop_loss" here — the exact per-reason WR divergence
+                    # FIX G closed in ExitManager step 1, but left open in the DEFAULT
+                    # native-bracket lane. Label-only; fill price/qty/pnl unchanged.
+                    _bracket_reason = (
+                        "trailing_stop"
+                        if getattr(self, "_bracket_sl_trailing_raised", False)
+                        else "stop_loss"
+                    )
                 elif _cid is not None and str(_cid) == str(getattr(self, "_bracket_tp1_id", None)):
                     _bracket_reason = "take_profit_1"
                 elif _cid is not None and str(_cid) == str(getattr(self, "_bracket_tp2_id", None)):
