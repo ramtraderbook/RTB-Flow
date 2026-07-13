@@ -2834,7 +2834,15 @@ class YAMLSignalStrategy(Strategy):
                     # so its is_partial row + tp1_hit survive, BEFORE this
                     # full-close fill claims the ledger row. No-op unless a genuine
                     # deferred partial exists (see the guards in the helper).
-                    if _bracket_reason in ("stop_loss", "take_profit_2"):
+                    if _bracket_reason in ("stop_loss", "trailing_stop", "take_profit_2"):
+                        # FIX 1 (PR #225 FIX G regression): a trailing-RAISED SL now
+                        # labels "trailing_stop" (not "stop_loss"), but it is the SAME
+                        # terminal full-close and must finalize a deferred partial TP1
+                        # leg identically — otherwise the deferred TP1 + trailing SL
+                        # merge into one mislabeled ledger row (wrong per-leg PnL/reason
+                        # attribution). closing_reason=_bracket_reason ("trailing_stop")
+                        # still DIFFERS from the deferred take_profit_1 partial_reason,
+                        # so the sibling-close split fires correctly.
                         # allow_terminal_full_qty_leg: on this SL/TP2 full-close path
                         # a full-qty TERMINAL leg that only partially filled must book
                         # its own portion as its own attributed leg (per-reason
