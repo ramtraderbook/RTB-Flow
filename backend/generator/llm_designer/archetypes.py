@@ -496,7 +496,7 @@ _ARCHETYPE_POSITIONING_SQUEEZE_CONTINUATION = StrategyArchetype(
     ],
     forbidden_families=["market_structure"],
     example_required_indicators=[
-        {"module": "general", "indicator": "oi_alignment_5m",
+        {"module": "orderflow", "indicator": "oi_alignment_5m",
          "operator": "==", "value": "BULLISH",
          "description": "OI alineado con side alcista (LONG setup)"},
         {"module": "orderflow", "indicator": "absorption_buy_cluster_5m",

@@ -54,16 +54,25 @@ def test_unported_families_blocked_regardless_of_module():
 
 # ── M-3: combinator sweep emits both conditions ──────────────────────────────
 
-def test_condition_from_ind_emits_primary_and_paired():
+def test_condition_from_ind_emits_directional_not_redundant_prereq():
+    """M-3 (JD R2): sweep_direction emits the DIRECTIONAL condition (fixes LONG==SHORT)
+    and NOT the sweep_detected prerequisite — it is redundant (sweep_direction is None
+    unless a sweep is active) and, being a trigger, a 2nd required would break R01/R02."""
     from backend.generator.combinator import StrategyCombinator
     combinator = StrategyCombinator()
     sweep = next(e for e in combinator._catalog if e["name"] == "sweep_direction")
     conds = combinator._condition_from_ind(sweep, "LONG")
     inds = {c["indicator"]: c for c in conds}
     assert "sweep_direction" in inds, "primary directional condition must be emitted"
-    assert "sweep_detected" in inds, "paired prerequisite must be emitted"
-    # LONG resolves the direction to UP
-    assert inds["sweep_direction"]["value"] == "UP"
+    assert "sweep_detected" not in inds, "redundant trigger prerequisite must NOT be emitted"
+    assert inds["sweep_direction"]["value"] == "UP"  # LONG resolves to UP
+    # and the whole thing must be R01/R02-valid as a sole required (filter, no trigger)
+    from backend.signals.semantic_validator import validate_strategy_semantics
+    strat = {"name": "t", "direction": "LONG", "required_conditions": conds,
+             "exit_config": {"stop_loss": {"type": "pct_from_entry", "value": 0.5}}}
+    res = validate_strategy_semantics(strat)
+    assert not any(i.rule_id in ("R01", "R02") and getattr(i.severity, "value", "") == "ERROR"
+                   for i in res.issues), f"sweep_direction sole-required must not trip R01/R02: {res.issues}"
 
 
 def test_condition_from_ind_plain_indicator_returns_single():

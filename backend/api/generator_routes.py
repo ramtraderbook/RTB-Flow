@@ -501,8 +501,26 @@ def _warn_data_dependent_unprovisioned(yaml_content: str) -> list[str]:
     silencio. Devuelve la lista de familias sin data provista.
     """
     try:
-        low = (yaml_content or "").lower()
-        referenced = [pfx for pfx in _DATA_DEPENDENT_FAMILIES if pfx in low]
+        # Parsear y mirar los NOMBRES de indicadores (no substring crudo del texto):
+        # un raw `"oi_" in yaml` daba falso-positivo con keys poi_* (poi_buy_count) y
+        # con descripciones. Se chequea el prefijo contra el nombre del indicador.
+        _yd = yaml.safe_load(yaml_content) or {}
+        _names: list[str] = []
+        if isinstance(_yd, dict):
+            _blocks = list(_yd.get("required_conditions") or [])
+            _opt = _yd.get("optional_conditions") or {}
+            if isinstance(_opt, dict):
+                _blocks += list(_opt.get("conditions") or [])
+            _blocks += list(_yd.get("exit_conditions") or [])
+            for _b in _blocks:
+                if isinstance(_b, dict):
+                    _ind = str(_b.get("indicator", "")).strip().lower()
+                    if _ind:
+                        _names.append(_ind)
+        referenced = [
+            pfx for pfx in _DATA_DEPENDENT_FAMILIES
+            if any(n.startswith(pfx) for n in _names)
+        ]
         if not referenced:
             return []
         from pathlib import Path
@@ -548,31 +566,23 @@ def _validate_manual_yaml_or_raise(yaml_content: str) -> dict[str, Any]:
     if errors:
         raise HTTPException(status_code=400, detail="; ".join(errors))
 
-    # H-2: hard-block semantic ERRORS (R01-R08) on the manual/validate-yaml paths,
-    # matching the LLM path — the audit criterion is "admit ONLY valid strategies".
-    # Before this, manual/validate-yaml only SURFACED semantic issues (non-blocking),
-    # so a semantically-invalid YAML (e.g. two triggers in required → R01) reached
-    # Cribado. WARNINGs (R05/R07/R08) are informational and do NOT block.
+    # NOTA (JD R2): R01-R08 se SURFACEAN pero NO bloquean el path humano/manual.
+    # Un hard-block acá rechazaba las propias estrategias committeadas del repo
+    # (ej. sweep_continuation_long.yaml mezcla sweep_detected+aggressive_burst_detected,
+    # ambos triggers → R01/R02) que son válidas y funcionales: R01-R08 son guardrails
+    # PARA EL LLM, no leyes universales. El humano decide. Las issues se exponen en
+    # la respuesta de /validate-yaml (semantic_issues) y se loguean acá — no silencioso.
     try:
         _sem = validate_strategy_semantics(yaml_dict, catalog=catalog)
+        if _sem is not None and not _sem.is_valid:
+            _errs = [f"{i.rule_id}: {i.message}" for i in _sem.issues
+                     if getattr(i.severity, "value", str(i.severity)) == "ERROR"]
+            logger.info(
+                "YAML manual con issues semánticas R01-R08 (no bloqueante, humano decide): %s",
+                _errs,
+            )
     except Exception as _sem_exc:  # una falla del validador no debe romper el request
         logger.warning("validación semántica manual falló (no fatal): %s", _sem_exc)
-        _sem = None
-    if _sem is not None and not _sem.is_valid:
-        _sem_errors = [
-            f"{i.rule_id}: {i.message}"
-            for i in _sem.issues
-            if getattr(i.severity, "value", str(i.severity)) == "ERROR"
-        ]
-        raise HTTPException(
-            status_code=422,
-            detail={
-                "error": "SEMANTIC_VALIDATION_FAILED",
-                "message": "La estrategia viola reglas semánticas R01-R08 (errores duros).",
-                "semantic_errors": _sem_errors,
-                "fix": "Corregí las condiciones señaladas antes de screenear.",
-            },
-        )
 
     # Nautilus Cribado gate — shared by /validate-yaml AND /run-manual so BOTH
     # reject unsupported-indicator strategies identically (before this, /validate
@@ -858,20 +868,22 @@ async def start_run(body: RunBody) -> dict:
     # available_in bypass) injected unported-depth strategies straight into
     # Cribado, wasting screening compute on permanently-dead conditions.
     #   - Cribado gate → DROP (unsupported indicators can never screen).
-    #   - Semantic R01-R08 → DROP (H-2): the audit criterion is "admit ONLY valid
-    #     strategies", so a combinator strategy that violates a hard rule (R01/R02/
-    #     R03/R04/R06) is dropped, not dispatched. 422 if everything drops.
+    #   - Semantic R01-R08 → LOG only (JD R2): el combinator genera por diseño
+    #     estrategias que violan reglas heurísticas (single required non-fast-horizon
+    #     → R03; prerequisitos trigger → R01) pero son funcionales. Dropearlas vacía
+    #     familias enteras (sweep, breakouts largos). R01-R08 son guardrails del LLM,
+    #     no leyes del combinator curado — se loguean, no se dropean.
     if config.mode == "auto" and strategies:
         _catalog = load_semantic_catalog()
         _kept: list = []
         _dropped_gate = 0
-        _dropped_sem = 0
+        _sem_violations = 0
         for _s in strategies:
             try:
                 _yaml_txt = yaml.dump(_s, allow_unicode=True, default_flow_style=False)
             except Exception:
-                # FAIL-CLOSED: a strategy that can't even be serialized can't be
-                # gate-checked — drop it rather than dispatch it un-validated.
+                # FAIL-CLOSED (gate técnico): una estrategia que no serializa no se
+                # puede gate-checkear — se dropea (no llega a Cribado sin validar).
                 _dropped_gate += 1
                 continue
             if find_unsupported_nautilus_indicators(_yaml_txt):
@@ -879,18 +891,16 @@ async def start_run(body: RunBody) -> dict:
                 continue
             try:
                 if not validate_strategy_semantics(_s, catalog=_catalog).is_valid:
-                    _dropped_sem += 1
-                    continue  # H-2: DROP semantically-invalid AUTO strategies
+                    _sem_violations += 1
             except Exception:
-                # Un fallo del validador NO debe dejar pasar la estrategia: fail-closed.
-                _dropped_sem += 1
-                continue
+                pass
             _kept.append(_s)
-        if _dropped_gate or _dropped_sem:
+        if _dropped_gate or _sem_violations:
             logger.warning(
-                "AUTO run %s: dropped %d by Cribado gate (unsupported indicators) + "
-                "%d by semantic R01-R08. Total generated=%d, dispatched=%d.",
-                anticipated_run_id, _dropped_gate, _dropped_sem, total, len(_kept),
+                "AUTO run %s: %d dropped by Cribado gate (unsupported indicators); "
+                "%d kept strategies have semantic R01-R08 violations (logged, not "
+                "dropped — combinator-curated). Total generated=%d, dispatched=%d.",
+                anticipated_run_id, _dropped_gate, _sem_violations, total, len(_kept),
             )
         strategies = _kept
         total = len(strategies)

@@ -585,20 +585,15 @@ class StrategyCombinator:
         if tf is not None:
             primary["timeframe"] = tf
 
-        conds: list[dict[str, Any]] = [primary]
-
-        # Prerequisitos emparejados (ej. sweep_detected == True junto a
-        # sweep_direction == UP/DOWN). Se AGREGAN, no reemplazan a la primaria.
-        for paired in ind.get("paired_conditions", []) or []:
-            conds.append({
-                "module": ind["module"],
-                "indicator": paired["indicator"],
-                "operator": paired["operator"],
-                "value": paired["value"],
-                "description": f"{paired['indicator']}_requerido",
-            })
-
-        return conds
+        # Solo la condición PRIMARIA direccional. El bug original (M-3) emitía SOLO
+        # el prerequisito emparejado (sweep_detected==True) y descartaba la dirección
+        # → LONG/SHORT idénticos. Ahora se emite la dirección (sweep_direction==UP/DOWN).
+        # El prerequisito NO se re-emite: para sweep_direction es REDUNDANTE
+        # (backend_nautilus/.../sweep.py: `sweep_direction = direction if active else None`
+        # → sweep_direction=="UP" YA implica un sweep activo) y además sweep_detected
+        # es role_hint=trigger: agregarlo como 2ª required_condition violaría R01
+        # (trigger mezclado) y R02 (misma family/horizon), rompiendo la estrategia.
+        return [primary]
 
     # ── Naming ────────────────────────────────────────────────────────────────
 

@@ -1184,18 +1184,15 @@ async def cmd_submit(args: argparse.Namespace) -> int:
             i for i in _sem.issues
             if (getattr(i.severity, "value", str(i.severity)) == "ERROR")
         ]
-    except Exception as _sem_exc:
-        # H-2 fail-closed: si no se puede validar semánticamente, abortar.
-        _err(f"No se pudo validar semánticamente (R01-R08): {_sem_exc}. Abortado.")
-        return 1
-    if _sem_errors:
-        # H-2: los errores R01-R08 ahora BLOQUEAN (antes eran solo advertencia).
-        _err(
-            "Violaciones semánticas R01-R08 (errores duros): "
-            + "; ".join(i.message for i in _sem_errors)
-            + ". Abortado."
-        )
-        return 1
+        if _sem_errors:
+            # Se SURFACEA (no bloquea): R01-R08 son guardrails del LLM, no leyes del
+            # submit manual/dev — el usuario decide (mismo criterio que el path manual).
+            _err(
+                "ADVERTENCIA — violaciones semánticas R01-R08 (no bloquean, revisar): "
+                + "; ".join(i.message for i in _sem_errors)
+            )
+    except Exception:
+        pass
 
     # 3. Reconstruir config completa desde la DB via LLMRunConfig
     db = Database(args.db)
