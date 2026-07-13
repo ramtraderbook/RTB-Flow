@@ -25,7 +25,10 @@ from fastapi.responses import PlainTextResponse
 from pydantic import BaseModel, Field
 import yaml
 
-from backend.signals.semantic_validator import load_semantic_catalog
+from backend.signals.semantic_validator import (
+    load_semantic_catalog,
+    validate_strategy_semantics,
+)
 from backend.signals.strategy_validator import validate_strategy_dict_with_catalog
 from backend.utils.logger import get_logger
 from backend.generator.llm_designer.indicator_catalog import build_allowed_catalog_from_registry
@@ -503,6 +506,24 @@ def _validate_manual_yaml_or_raise(yaml_content: str) -> dict[str, Any]:
     if errors:
         raise HTTPException(status_code=400, detail="; ".join(errors))
 
+    # Nautilus Cribado gate — shared by /validate-yaml AND /run-manual so BOTH
+    # reject unsupported-indicator strategies identically (before this, /validate
+    # -yaml had NO gate at all — a strategy that would die in Cribado validated OK).
+    # NEVER silently fall back to Legacy.
+    _unsupported = find_unsupported_nautilus_indicators(yaml_content)
+    if _unsupported:
+        raise HTTPException(
+            status_code=422,
+            detail={
+                "error": "NAUTILUS_UNSUPPORTED_INDICATORS",
+                "message": build_unsupported_error_message(_unsupported),
+                "unsupported_indicators": _unsupported,
+                "result_class": "SCREENING",
+                "no_fallback": True,
+                "fix": "Remove the unsupported depth/dead conditions from the strategy.",
+            },
+        )
+
     return yaml_dict
 
 
@@ -673,12 +694,36 @@ def _ensure_nautilus_cache_coverage_or_400(
 
 @router.post("/validate-yaml")
 async def validate_manual_yaml(body: ValidateYamlBody) -> dict[str, Any]:
-    """Valida un YAML manual con las mismas reglas que /run-manual."""
+    """Valida un YAML manual con las mismas reglas que /run-manual.
+
+    Hard errors (catálogo desconocido, indicadores no soportados por Cribado)
+    ya se rechazan dentro de `_validate_manual_yaml_or_raise` (400/422). Las
+    reglas semánticas R01-R08 se SURFACEAN como advertencias no bloqueantes: un
+    YAML escrito a mano puede violar una regla a propósito (el humano decide),
+    pero antes se dropeaban en silencio — ahora se reportan.
+    """
     yaml_dict = _validate_manual_yaml_or_raise(body.yaml_content)
+
+    semantic_issues: list[dict[str, Any]] = []
+    try:
+        _sem = validate_strategy_semantics(yaml_dict, catalog=load_semantic_catalog())
+        semantic_issues = [
+            {
+                "rule_id": i.rule_id,
+                "severity": i.severity.value if hasattr(i.severity, "value") else str(i.severity),
+                "message": i.message,
+                "indicators": list(i.offending_indicators or []),
+            }
+            for i in _sem.issues
+        ]
+    except Exception as exc:  # nunca romper la validación por un fallo semántico
+        logger.warning("validate-yaml: validación semántica falló (no fatal): %s", exc)
+
     return {
         "valid": True,
         "strategy_name": yaml_dict.get("name"),
         "message": "OK — YAML valido para run manual",
+        "semantic_issues": semantic_issues,
     }
 
 
@@ -735,6 +780,58 @@ async def start_run(body: RunBody) -> dict:
         logger.exception("Error inesperado en generate_auto: %s", exc)
         _current_run_id = None
         raise HTTPException(status_code=500, detail=str(exc))
+
+    # G1: apply the SAME validation frontier the LLM/manual paths use to AUTO
+    # combinator output. Previously combinator strategies were dispatched with NO
+    # Cribado gate and NO R01-R08 — the depth-family force-include (combinator's
+    # available_in bypass) injected unported-depth strategies straight into
+    # Cribado, wasting screening compute on permanently-dead conditions.
+    #   - Cribado gate → DROP (unsupported indicators can never screen).
+    #   - Semantic R01-R08 → LOG only (combinator output is curated; dropping risks
+    #     emptying a run, so violations are surfaced, not silently dispatched).
+    if config.mode == "auto" and strategies:
+        _catalog = load_semantic_catalog()
+        _kept: list = []
+        _dropped_gate = 0
+        _sem_violations = 0
+        for _s in strategies:
+            try:
+                _yaml_txt = yaml.dump(_s, allow_unicode=True, default_flow_style=False)
+            except Exception:
+                _yaml_txt = ""
+            if _yaml_txt and find_unsupported_nautilus_indicators(_yaml_txt):
+                _dropped_gate += 1
+                continue
+            try:
+                if not validate_strategy_semantics(_s, catalog=_catalog).is_valid:
+                    _sem_violations += 1
+            except Exception:
+                pass
+            _kept.append(_s)
+        if _dropped_gate or _sem_violations:
+            logger.warning(
+                "AUTO run %s: %d strategies dropped by Cribado gate (unsupported "
+                "indicators); %d kept strategies have semantic (R01-R08) violations "
+                "(logged, not dropped). Total generated=%d, dispatched=%d.",
+                anticipated_run_id, _dropped_gate, _sem_violations, total, len(_kept),
+            )
+        strategies = _kept
+        total = len(strategies)
+        if not strategies:
+            _current_run_id = None
+            raise HTTPException(
+                status_code=422,
+                detail={
+                    "error": "NO_SCREENABLE_STRATEGIES",
+                    "message": (
+                        "Every generated strategy referenced indicators unsupported "
+                        "by Nautilus Cribado (all dropped by the gate). Adjust the "
+                        "combinator modules/indicators."
+                    ),
+                    "result_class": "SCREENING",
+                    "no_fallback": True,
+                },
+            )
 
     # ── Nautilus dispatch (legacy engine retired — always Nautilus, see engine_policy.py) ──
     import dataclasses as _dc
@@ -932,23 +1029,10 @@ async def run_manual(body: RunManualBody) -> dict:
         imbalance_warmup_days=body.imbalance_warmup_days,
     )
 
-    # Change 2: Depth/liq pre-flight gate — block MANUAL strategies with unsupported indicators
-    # before writing to DB or spawning any subprocess. NEVER silently fall back to Legacy.
-    _unsupported = find_unsupported_nautilus_indicators(body.yaml_content)
-    if _unsupported:
-        raise HTTPException(
-            status_code=422,
-            detail={
-                "error": "NAUTILUS_UNSUPPORTED_INDICATORS",
-                "message": build_unsupported_error_message(_unsupported),
-                "unsupported_indicators": _unsupported,
-                "result_class": "SCREENING",
-                "no_fallback": True,
-                "fix": (
-                    "Remove the unsupported depth/liq_* conditions from the strategy."
-                ),
-            },
-        )
+    # NOTE: the Nautilus Cribado unsupported-indicator gate already ran inside
+    # _validate_manual_yaml_or_raise() above (shared with /validate-yaml), so a
+    # strategy with unsupported indicators has already been rejected (HTTP 422)
+    # before reaching this point — no separate gate needed here.
 
     # Serializar la config completa como JSON para persistir en DB.
     # El worker subprocess la leerá desde config_json y reconstruirá GeneratorConfig.
