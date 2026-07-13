@@ -36,7 +36,7 @@ import logging
 import os
 import sys
 import traceback
-from datetime import date
+from datetime import date, datetime, timezone
 
 # -- Path setup ---------------------------------------------------------------
 _SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -312,6 +312,51 @@ def _nautilus_trader_importable() -> bool:
         return False
 
 
+# ── Gate 6C: receipt meta stamp (CLI layer only — contracts.py/report.py untouched) ──
+
+
+def _resolve_strategy_yaml_path(strategies_dir: str, name: str) -> str | None:
+    """Return the path to `name`'s YAML under `strategies_dir` (.yaml or .yml),
+    or `None` if neither exists. CLI-layer helper only -- mirrors
+    `run_live_nautilus.py::_find_strategy_file` without its sys.exit side
+    effect (by the time this runs, `run_all_scenarios` already resolved and
+    used the same file; a `None` here just means the receipt meta block will
+    be stamped without a content-bind hash rather than aborting a completed
+    run)."""
+    for ext in (".yaml", ".yml"):
+        candidate = os.path.join(strategies_dir, f"{name}{ext}")
+        if os.path.isfile(candidate):
+            return candidate
+    return None
+
+
+def _sha256_file(path: str) -> str | None:
+    """Return the hex sha256 digest of `path`'s bytes, or `None` if unreadable."""
+    try:
+        with open(path, "rb") as fh:
+            return hashlib.sha256(fh.read()).hexdigest()
+    except OSError:
+        return None
+
+
+def _build_receipt_meta(args: argparse.Namespace) -> dict:
+    """Gate 6C: CLI-layer `meta` block stamped into `scenarios.json`, exact
+    mirror of the `meta` block `latency_stress_sweep.py` writes for the M1
+    latency-receipt gate. Content-binds this receipt to the strategy name and
+    the CURRENT strategy YAML's sha256 (edited-after-run detection), and
+    records a UTC `generated_at` timestamp used for receipt-age/expiry
+    purposes by `run_live_nautilus.py::_check_robustness_receipt`. This is
+    write-time metadata only -- no report math, no dataclass schema change
+    (contracts.py/report.py untouched)."""
+    yaml_path = _resolve_strategy_yaml_path(args.strategies_dir, args.strategy)
+    yaml_sha256 = _sha256_file(yaml_path) if yaml_path else None
+    return {
+        "strategy": args.strategy,
+        "strategy_yaml_sha256": yaml_sha256,
+        "generated_at": datetime.now(timezone.utc).isoformat(),
+    }
+
+
 def main(argv: list[str] | None = None) -> int:
     args = _parse_args(argv)
 
@@ -425,6 +470,11 @@ def _run(args: argparse.Namespace) -> int:
 
     output_path = args.output or os.path.join(out_root, "scenarios.json")
     report_dict = dataclasses.asdict(report)
+    # Gate 6C: stamp a CLI-layer meta block (strategy, content-bind hash,
+    # generated_at) -- see docs/ROBUSTNESS_PROMOTION_GATE_6C_DESIGN.md decision
+    # #2. Additive envelope key, NOT a ScenarioReport dataclass field --
+    # contracts.py/report.py are untouched, no SCHEMA_VERSION bump.
+    report_dict["meta"] = _build_receipt_meta(args)
     with open(output_path, "w", encoding="utf-8") as fh:
         json.dump(report_dict, fh, indent=2, sort_keys=True, default=str)
 

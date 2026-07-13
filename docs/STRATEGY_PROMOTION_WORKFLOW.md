@@ -285,10 +285,17 @@ such generated_at-less receipts outright instead of trusting mtime at all
 execution-cost conditions — a fee-shock (taker `--fees-pct` ×2, e.g. a
 funding/tier regime shift) and a slippage stress (`--slippage-pct` ×5,
 Step-2b-class adverse move) — and compares each stressed replay against the
-clean baseline. This is a **documented pre-paper check, NOT server-enforced**
-(no change to `generator_routes.py` — `_classify_result`,
-`save_strategy_to_production`, `record_fresh_promotion` are untouched by
-this gate). It is a manual promotion instrument, same category as Step 2b.
+clean baseline. **Gate 6C (implemented): the verdict IS now launch-enforced.**
+`scripts/run_live_nautilus.py` refuses to start a PAPER or `--testnet-exec`
+session unless an acceptable, non-expired, content-bound Fase C receipt
+(`promotion_gate=ROBUST`, or `CAUTION` with `ROBUSTNESS_GATE_ACCEPT_CAUTION=1`)
+exists for the strategy — see `_check_robustness_receipt` and
+`docs/ROBUSTNESS_PROMOTION_GATE_6C_DESIGN.md`. This is still NOT wired into
+`generator_routes.py` (`_classify_result`, `save_strategy_to_production`,
+`record_fresh_promotion` are untouched — owned by a parallel workstream);
+Step 2c remains a manual instrument for producing the receipt, same category
+as Step 2b, but the receipt it produces is no longer advisory once you reach
+the live launcher.
 
 **Applies to:** finalists with a `VALIDATED` fresh replay (Step 1), same
 scope as Step 2b. Reuses the WFO guarded seam (`wfo/fold_runner.run_segment`)

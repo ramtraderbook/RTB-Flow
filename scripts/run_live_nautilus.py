@@ -450,6 +450,299 @@ def _check_latency_receipt(
     raise LatencyReceiptError(_refusal)
 
 
+# ── Gate 6C: paper + testnet-exec robustness (Fase C stress-scenario) receipt gate ──
+
+
+class RobustnessReceiptError(SystemExit):
+    """Raised (as a SystemExit subclass) when the paper/testnet-exec lane is
+    refused for lacking an acceptable, non-expired, content-bound Fase C
+    stress-scenario receipt. Mirrors `LatencyReceiptError` exactly (distinct
+    catchable type, same fail-closed CLI contract)."""
+
+    def __init__(self, message: str, code: int = 2) -> None:
+        super().__init__(code)
+        self.message = message
+
+
+_ROBUSTNESS_RECEIPT_MAX_AGE_DAYS_ENV = "ROBUSTNESS_RECEIPT_MAX_AGE_DAYS"
+_ROBUSTNESS_RECEIPT_MAX_AGE_DAYS_DEFAULT = 30.0
+# CAUTION means the edge bleeds 20-50% under stressed costs -- blocked by
+# default (fail-closed), same posture as REJECT/INCONCLUSIVE. Opt-in
+# acceptance requires an explicit, loudly-logged env var (owner-confirmed
+# policy, docs/ROBUSTNESS_PROMOTION_GATE_6C_DESIGN.md).
+_ROBUSTNESS_GATE_ACCEPT_CAUTION_ENV = "ROBUSTNESS_GATE_ACCEPT_CAUTION"
+_ROBUSTNESS_ACCEPTABLE_VERDICTS_DEFAULT = frozenset({"ROBUST"})
+_ROBUSTNESS_ACCEPTABLE_VERDICTS_WITH_CAUTION = frozenset({"ROBUST", "CAUTION"})
+# Same tolerance as the latency-receipt gate -- benign clock skew between the
+# machine that ran the scenarios sweep and this one.
+_ROBUSTNESS_RECEIPT_FUTURE_SKEW_TOLERANCE_S = 60.0
+
+
+def _resolve_robustness_receipt_max_age_days(
+    max_age_days: Optional[float], log: logging.Logger
+) -> float:
+    """Resolve the robustness-receipt max-age window. Mirrors
+    `_resolve_latency_receipt_max_age_days` exactly but reads the
+    independent `ROBUSTNESS_RECEIPT_MAX_AGE_DAYS` env var (default 30 days)."""
+    if max_age_days is None:
+        raw_age = os.getenv(_ROBUSTNESS_RECEIPT_MAX_AGE_DAYS_ENV)
+        if raw_age is None or not raw_age.strip():
+            max_age_days = _ROBUSTNESS_RECEIPT_MAX_AGE_DAYS_DEFAULT
+        else:
+            try:
+                max_age_days = float(raw_age)
+            except (TypeError, ValueError):
+                log.warning(
+                    "[gate] robustness-receipt: %s=%r is not a valid number -- "
+                    "falling back to default of %.1f days.",
+                    _ROBUSTNESS_RECEIPT_MAX_AGE_DAYS_ENV, raw_age,
+                    _ROBUSTNESS_RECEIPT_MAX_AGE_DAYS_DEFAULT,
+                )
+                max_age_days = _ROBUSTNESS_RECEIPT_MAX_AGE_DAYS_DEFAULT
+
+    if not math.isfinite(max_age_days) or max_age_days <= 0:
+        log.warning(
+            "[gate] robustness-receipt: max_age_days=%s is invalid (must be a "
+            "finite number > 0) -- falling back to default of %.1f days.",
+            max_age_days, _ROBUSTNESS_RECEIPT_MAX_AGE_DAYS_DEFAULT,
+        )
+        max_age_days = _ROBUSTNESS_RECEIPT_MAX_AGE_DAYS_DEFAULT
+    return max_age_days
+
+
+def _resolve_robustness_accept_caution(accept_caution: Optional[bool]) -> bool:
+    """Resolve the CAUTION opt-in flag. `accept_caution=None` (default) reads
+    `ROBUSTNESS_GATE_ACCEPT_CAUTION` (truthy strings: 1/true/yes/on,
+    case-insensitive); unset/anything else -> False (CAUTION blocked).
+    Injectable for deterministic tests."""
+    if accept_caution is not None:
+        return bool(accept_caution)
+    raw = os.getenv(_ROBUSTNESS_GATE_ACCEPT_CAUTION_ENV)
+    if raw is None:
+        return False
+    return raw.strip().lower() in _ENV_TRUTHY_VALUES
+
+
+def _check_robustness_receipt(
+    strategy_name: str,
+    results_root: str = "results",
+    *,
+    allow_unvalidated: bool = False,
+    max_age_days: Optional[float] = None,
+    accept_caution: Optional[bool] = None,
+    now: Optional[float] = None,
+    log: Optional[logging.Logger] = None,
+    lane: str = "paper",
+    strategy_yaml_path: Optional[str] = None,
+) -> None:
+    """Gate 6C: fail-closed gate for the PAPER and --testnet-exec lanes,
+    architecturally identical to `_check_latency_receipt` (M1). See
+    `docs/ROBUSTNESS_PROMOTION_GATE_6C_DESIGN.md`.
+
+    A Fase C stress-scenarios sweep (`scripts/run_scenarios_nautilus.py`)
+    writes `results/scenarios_<run_id>/scenarios.json` with a
+    `promotion_gate` verdict (ROBUST / CAUTION / REJECT / INCONCLUSIVE) and a
+    CLI-layer `meta` block (`strategy`, `strategy_yaml_sha256`,
+    `generated_at`). Before a paper/testnet-exec session starts, at least ONE
+    such receipt must exist for `strategy_name` with an ACCEPTABLE verdict
+    and must not be expired or content-mismatched -- otherwise a strategy
+    could be promoted to paper/testnet having never cleared Fase C stress
+    scenarios, or having cleared them so long ago (or against an edited
+    YAML) that the finding is stale/untrustworthy.
+
+    Verdict policy (owner-confirmed, no grandfathering):
+    - ROBUST -> PASS.
+    - REJECT / INCONCLUSIVE -> BLOCK (fail-closed; no evidence is not a pass).
+    - CAUTION -> BLOCK by default; PASSES (with a loud warning) only when
+      `ROBUSTNESS_GATE_ACCEPT_CAUTION` is truthy (or `accept_caution=True`).
+    - A receipt lacking the `meta` block entirely (pre-stamp artifact) is
+      REFUSED outright -- there is no grandfathering path (unlike the
+      latency gate's back-compat mtime/no-hash fallbacks): without `meta`
+      there is no content-bind hash and no `generated_at`, so the receipt
+      cannot be trusted at all.
+
+    Discovery mirrors the latency gate's prefix-collision guard: candidates
+    are globbed via `results/scenarios_{strategy_name}_*/scenarios.json`, but
+    authority is the receipt's `meta.strategy` EXACT match -- never the
+    directory name (a strategy whose name is a prefix of another's, e.g.
+    "momentum_long" vs "momentum_long_v2", must not cross-match).
+
+    Expiry mirrors the latency gate: `meta.generated_at` (ISO-8601, assumed
+    UTC if naive) is the ONLY age source (no mtime fallback -- `meta` is
+    mandatory here, see above), rejected if unparseable, in the future
+    beyond a small clock-skew tolerance, or older than `max_age_days`
+    (`ROBUSTNESS_RECEIPT_MAX_AGE_DAYS` env, default 30).
+
+    Content-bind: `meta.strategy_yaml_sha256` vs the CURRENT sha256 of the
+    resolved strategy YAML (`strategy_yaml_path`) -- mismatch means the YAML
+    was edited after the sweep ran; treated as invalid/expired (fail-closed).
+    Unlike the latency gate, a MISSING hash is also invalid here (no
+    grandfathering) -- but `strategy_yaml_path=None` (caller didn't pass one)
+    skips the check entirely, same as the latency gate.
+
+    `allow_unvalidated=True` (--allow-robustness-unvalidated) bypasses the
+    gate (including expiry/content-bind) entirely for diagnostic sessions on
+    either gated lane, loudly logging the bypass. MAINNET never calls this
+    function -- its own gate chain (assert_mainnet_safe / call-site gates)
+    is untouched here.
+
+    Fidelity: evaluated once at live-process start against the wall clock;
+    never feeds indicators, signals, or backtest metrics -- same argument
+    already accepted for M1's `_check_latency_receipt` (no determinism risk;
+    this is a live-startup promotion gate, not a backtest-path timestamp).
+    """
+    _log = log or logging.getLogger("live.main")
+    if allow_unvalidated:
+        _log.warning(
+            "--allow-robustness-unvalidated: %s-lane robustness-receipt gate BYPASSED "
+            "for strategy '%s'. This session's Fase C stress-scenario robustness is "
+            "UNVALIDATED. Diagnostic use only.",
+            lane, strategy_name,
+        )
+        return
+
+    resolved_max_age_days = _resolve_robustness_receipt_max_age_days(max_age_days, _log)
+    resolved_accept_caution = _resolve_robustness_accept_caution(accept_caution)
+    acceptable_verdicts = (
+        _ROBUSTNESS_ACCEPTABLE_VERDICTS_WITH_CAUTION
+        if resolved_accept_caution
+        else _ROBUSTNESS_ACCEPTABLE_VERDICTS_DEFAULT
+    )
+    now_ts = time.time() if now is None else now
+    max_age_s = resolved_max_age_days * 86400.0
+    current_yaml_hash = _sha256_file(strategy_yaml_path) if strategy_yaml_path else None
+
+    _cmd = (
+        f"{sys.executable} "
+        f"scripts/run_scenarios_nautilus.py --strategy {strategy_name} "
+        f"--from <YYYY-MM-DD> --to <YYYY-MM-DD> --yes"
+    )
+
+    def _refusal(best_verdict: Optional[str]) -> str:
+        verdict_note = (
+            f" (best verdict found: {best_verdict} -- rerun after fixing the strategy)"
+            if best_verdict else ""
+        )
+        return (
+            f"ERROR: no ACCEPTABLE (non-expired, content-bound) Fase C stress-scenario "
+            f"receipt found for strategy '{strategy_name}' under '{results_root}'"
+            f"{verdict_note}. {lane.capitalize()} promotion REFUSED (fail-closed) -- a "
+            f"strategy must clear the Fase C stress-scenarios gate (promotion_gate="
+            f"ROBUST, or CAUTION with ROBUSTNESS_GATE_ACCEPT_CAUTION=1) within the last "
+            f"{resolved_max_age_days:g} days before it advances to {lane}.\n"
+            f"Run:\n    {_cmd}\n"
+            f"Then re-run this {lane} session (or pass --allow-robustness-unvalidated "
+            f"for a diagnostic-only session)."
+        )
+
+    root = Path(results_root)
+    best_verdict_seen: Optional[str] = None
+    if root.is_dir():
+        candidates = sorted(root.glob(f"scenarios_{strategy_name}_*"))
+        for cand in candidates:
+            receipt_path = cand / "scenarios.json"
+            if not receipt_path.is_file():
+                continue
+            try:
+                data = json.loads(receipt_path.read_text(encoding="utf-8"))
+            except (json.JSONDecodeError, OSError, UnicodeDecodeError):
+                continue
+
+            # Prefix-collision guard, exact mirror of the latency gate: the
+            # glob is only a cheap pre-filter -- `meta.strategy` is the
+            # authority.
+            meta = data.get("meta")
+            if not isinstance(meta, dict) or meta.get("strategy") != strategy_name:
+                continue
+
+            # No grandfathering: a receipt without `meta` cannot exist past
+            # the check above (meta is mandatory), but guard explicitly for
+            # clarity/defence-in-depth.
+            verdict = data.get("promotion_gate")
+            if isinstance(verdict, str) and verdict:
+                best_verdict_seen = best_verdict_seen or verdict
+
+            # Content-bind (no grandfathering -- a missing hash is also
+            # invalid here, unlike the latency gate's back-compat path).
+            stored_yaml_hash = meta.get("strategy_yaml_sha256")
+            if strategy_yaml_path is not None:
+                if not isinstance(stored_yaml_hash, str) or not stored_yaml_hash:
+                    _log.warning(
+                        "%s-lane robustness-receipt gate: %s has no "
+                        "strategy_yaml_sha256 -- treating as EXPIRED/invalid "
+                        "(fail-closed, no grandfathering), ignoring.",
+                        lane.capitalize(), receipt_path,
+                    )
+                    continue
+                if current_yaml_hash is not None and stored_yaml_hash != current_yaml_hash:
+                    _log.warning(
+                        "%s-lane robustness-receipt gate: %s strategy_yaml_sha256 mismatch "
+                        "(receipt=%s, current=%s) -- the strategy YAML was edited after "
+                        "the scenarios run; treating as EXPIRED (fail-closed), ignoring.",
+                        lane.capitalize(), receipt_path, stored_yaml_hash[:12],
+                        (current_yaml_hash[:12] if current_yaml_hash else "unknown"),
+                    )
+                    continue
+
+            # Expiry: meta.generated_at is the ONLY age source (mandatory,
+            # no mtime fallback -- see docstring).
+            produced_ts = _parse_receipt_generated_at(meta.get("generated_at"))
+            if produced_ts is None:
+                _log.warning(
+                    "%s-lane robustness-receipt gate: %s lacks a parseable "
+                    "meta.generated_at -- treating as EXPIRED/invalid "
+                    "(fail-closed, no mtime fallback), ignoring.",
+                    lane.capitalize(), receipt_path,
+                )
+                continue
+            age_s = now_ts - produced_ts
+            if age_s < -_ROBUSTNESS_RECEIPT_FUTURE_SKEW_TOLERANCE_S:
+                _log.warning(
+                    "%s-lane robustness-receipt gate: %s has a future-dated "
+                    "timestamp (age=%.1fs, tolerance=%.0fs) -- treating as "
+                    "invalid (fail-closed), ignoring.",
+                    lane.capitalize(), receipt_path, age_s,
+                    _ROBUSTNESS_RECEIPT_FUTURE_SKEW_TOLERANCE_S,
+                )
+                continue
+            if age_s > max_age_s:
+                _log.warning(
+                    "%s-lane robustness-receipt gate: %s is EXPIRED "
+                    "(age=%.2fd > max_age=%.2fd) -- ignoring.",
+                    lane.capitalize(), receipt_path, age_s / 86400.0, resolved_max_age_days,
+                )
+                continue
+
+            # Verdict policy.
+            if verdict not in acceptable_verdicts:
+                _log.warning(
+                    "%s-lane robustness-receipt gate: %s promotion_gate=%s is not "
+                    "acceptable (acceptable=%s) -- ignoring.",
+                    lane.capitalize(), receipt_path, verdict, sorted(acceptable_verdicts),
+                )
+                continue
+
+            if verdict == "CAUTION":
+                _log.warning(
+                    "%s-lane robustness-receipt gate: ACCEPTING a CAUTION receipt "
+                    "(%s, age=%.1fd) because ROBUSTNESS_GATE_ACCEPT_CAUTION is set. "
+                    "The edge may bleed 20-50%% under stressed costs -- proceed "
+                    "deliberately.",
+                    lane.capitalize(), receipt_path, age_s / 86400.0,
+                )
+            else:
+                _log.info(
+                    "%s-lane robustness-receipt gate: PASS (found %s, verdict=%s, "
+                    "age=%.1fd).",
+                    lane.capitalize(), receipt_path, verdict, age_s / 86400.0,
+                )
+            return
+
+    _refusal_msg = _refusal(best_verdict_seen)
+    print(_refusal_msg, file=sys.stderr)
+    raise RobustnessReceiptError(_refusal_msg)
+
+
 # ── CLI ────────────────────────────────────────────────────────────────────────
 
 def parse_args() -> argparse.Namespace:
@@ -550,6 +843,17 @@ NOTE: Must be run with .venv-nautilus Python:
             "session with no passing latency-stress sweep on record for this strategy. "
             "Loudly logged when used. Diagnostic paper sessions ONLY -- does not affect "
             "the testnet/mainnet gate chains."
+        ),
+    )
+    parser.add_argument(
+        "--allow-robustness-unvalidated", action="store_true", dest="allow_robustness_unvalidated",
+        help=(
+            "Gate 6C escape hatch: skip the paper/testnet-exec robustness-receipt gate "
+            "(scripts/run_scenarios_nautilus.py Fase C stress scenarios) that normally "
+            "REFUSES to start a session with no acceptable (ROBUST, or CAUTION with "
+            "ROBUSTNESS_GATE_ACCEPT_CAUTION=1) promotion_gate verdict on record for this "
+            "strategy. Loudly logged when used. Diagnostic sessions ONLY -- does not "
+            "affect the mainnet gate chain."
         ),
     )
     parser.add_argument(
@@ -2910,6 +3214,15 @@ def main() -> None:
             args.strategy,
             results_root=os.path.join(PROJECT_ROOT, "results", "latency_stress"),
             allow_unvalidated=getattr(args, "allow_latency_unvalidated", False),
+            lane=_lane,
+            strategy_yaml_path=_strategy_yaml_path,
+        )
+
+        # ── Gate 6C: paper + testnet-exec robustness (Fase C stress-scenario) gate ──
+        _check_robustness_receipt(
+            args.strategy,
+            results_root=os.path.join(PROJECT_ROOT, "results"),
+            allow_unvalidated=getattr(args, "allow_robustness_unvalidated", False),
             lane=_lane,
             strategy_yaml_path=_strategy_yaml_path,
         )
