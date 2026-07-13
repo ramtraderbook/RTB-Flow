@@ -173,7 +173,10 @@ def test_valid_yaml_passes(registry_with_indicators: IndicatorRegistry) -> None:
             "max_hold_seconds": 900,
         },
         "position_size": {
-            "mode": "convergence",
+            # Campo canónico del schema (StrategyConfig.position_size.sizing_mode).
+            # El test usaba "mode" (stale) y el validador — correctamente — exige
+            # "sizing_mode", igual que los YAML reales (ej: momentum_long.yaml).
+            "sizing_mode": "convergence",
             "base_pct": 1.0,
             "max_pct": 2.5,
         },

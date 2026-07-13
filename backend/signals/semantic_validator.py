@@ -8,7 +8,8 @@ pipeline del generador. Puede importarse y ejecutarse de forma independiente.
 
 Reglas implementadas
 --------------------
-R01  No usar role_hint=trigger en required_conditions.
+R01  No MEZCLAR role_hint=trigger con otras required_conditions. Excepción
+     mono-trigger: un único trigger como SOLA required está permitido (es la tesis).
 R02  No 2+ required_conditions con la misma combinación (family, horizon).
 R03  Al menos 1 required_condition con horizon en {scalping, intraday}.
 R04  Conflictos incompatible_with: indicadores incompatibles no pueden coexistir
