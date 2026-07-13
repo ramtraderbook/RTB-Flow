@@ -7,13 +7,25 @@
 > **Estado (frontend) — HONESTO:** la UI de robustez (Familia A + WFO + escenarios) está
 > **implementada y mergeada** en `frontend/src/components/robustness/`: `RobustnessPanel`,
 > `VerdictBadge`, `MonteCarloFanChart`, `OverfitStatsCard`, `WfoFoldsTable.tsx`,
-> `SensitivityHeatmap.tsx` y `ScenarioStressTable.tsx` (todos con su `.test.jsx`). Lo que **sí
-> sigue pendiente** es la integración 6C del `promotion_gate` en el ladder de promoción
-> (Step 1 → paper): NO está cableado en `generator_routes.py`.
+> `SensitivityHeatmap.tsx` y `ScenarioStressTable.tsx` (todos con su `.test.jsx`).
+>
+> **Gate 6C — IMPLEMENTADO (launch-enforced, rama `feat/robustness-promotion-gate-6c`):**
+> el `promotion_gate` de Fase C ahora es un hard-gate fail-closed al arrancar `scripts/
+> run_live_nautilus.py` (paper + `--testnet-exec`, mainnet intacto) — ver
+> `_check_robustness_receipt` y `docs/ROBUSTNESS_PROMOTION_GATE_6C_DESIGN.md`. Política:
+> ROBUST pasa; REJECT/INCONCLUSIVE bloquean; CAUTION bloquea por defecto (opt-in vía
+> `ROBUSTNESS_GATE_ACCEPT_CAUTION=1`); sin grandfathering de recibos sin bloque `meta`;
+> escape hatch `--allow-robustness-unvalidated` (diagnóstico). `scripts/run_scenarios_nautilus.py`
+> estampa el `meta{strategy, strategy_yaml_sha256, generated_at}` en `scenarios.json` (capa CLI,
+> `contracts.py`/`report.py` intactos). Lo que **sigue sin cablear** es el enforcement dentro de
+> `generator_routes.py` (`_classify_result`/`save_strategy_to_production`/`record_fresh_promotion`)
+> — ese surface pertenece a un workstream paralelo (LLM Generator); el gate 6C de arriba cubre el
+> choke point real del ladder (live launcher), no la capa de rutas del Generator.
 >
 > Este documento se conserva como el plan/handoff original y fuente de verdad del diseño; las
 > secciones que abajo hablan en futuro ("se construye", "pendiente", "NO está instalado") describen
-> el estado ANTES del merge — el backend ya las resolvió (la UI WFO/escenarios + gate 6C, no).
+> el estado ANTES del merge — el backend ya las resolvió (la UI WFO/escenarios + gate 6C YA
+> implementado en el live launcher).
 >
 > **Regla madre del proyecto:** FIDELITY backtest ↔ live/paper/real es INVIOLABLE
 > (ver `CLAUDE.md` § Fidelity). Todo lo de este documento la respeta o marca explícitamente
