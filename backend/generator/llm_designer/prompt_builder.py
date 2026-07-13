@@ -726,9 +726,17 @@ class PromptBuilder:
             # Re-estructurar como {module: [entry_dict, ...]} para serialize_catalog_for_prompt
             # Pero solo incluir indicadores que también están en el full_catalog permitido
             allowed_names: set[str] = set()
-            for entries in full_catalog.values():
+            # name -> module tomado del full_catalog (allowed_catalog del registry),
+            # que SÍ trae el módulo correcto por entry. Las entradas del catálogo
+            # semántico (filtered_flat) NO tienen campo 'module', así que sin este
+            # mapa todo caía a "general" (M6): un indicador orderflow/depth se
+            # coacheaba con module=general y luego el strict validator (module-aware)
+            # lo rechazaba → churn de iteraciones.
+            _name_to_module: dict[str, str] = {}
+            for _mod, entries in full_catalog.items():
                 for e in entries:
                     allowed_names.add(e["name"])
+                    _name_to_module[e["name"]] = e.get("module", _mod)
 
             # Precargar ejemplos del arquetipo para priorizar su aparición en el catálogo
             _arch_example_names: set[str] = set()
@@ -753,7 +761,8 @@ class PromptBuilder:
                     continue  # no está en el catálogo runtime, omitir
                 if entry.get("role_hint") == "trigger":
                     continue  # Fix A: triggers out — LLM can't violate R01 with what it can't see
-                mod = entry.get("module", "general")
+                # M6: usar el módulo REAL del allowed_catalog, no el default "general".
+                mod = _name_to_module.get(ind_name) or entry.get("module", "general")
                 result.setdefault(mod, []).append({
                     "name": ind_name,
                     "module": mod,

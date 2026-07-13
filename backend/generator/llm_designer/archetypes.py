@@ -885,12 +885,18 @@ def validate_strategy_for_archetype(
         if count < spec.min_count:
             # Contar candidatos disponibles en el catálogo para el slot faltante
             _slot_key = f"{spec.family}:{','.join(spec.horizons)}"
+            # Solo roles genuinamente usables como required_condition JUNTO a otras:
+            # 'context' lo rechaza R06 en required, y 'trigger' solo vale como mono-
+            # trigger (única required) — contar ambos como candidatos para un slot
+            # FALTANTE (que se agrega a un set de requireds ya existente) es cobertura
+            # optimista: guiaría al LLM a picks que fallan R01/R06 en la misma pasada.
+            _USABLE_AS_EXTRA_REQUIRED = {"filter", "either"}
             _candidates_count = sum(
                 1
                 for _e in catalog.values()
                 if _e.get("family") == spec.family
                 and _e.get("horizon") in spec.horizons
-                and _e.get("role_hint") in {"filter", "either", "trigger", "context"}
+                and _e.get("role_hint") in _USABLE_AS_EXTRA_REQUIRED
             )
             _available_candidates: dict[str, int] = {_slot_key: _candidates_count}
 
