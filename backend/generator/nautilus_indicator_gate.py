@@ -62,6 +62,10 @@ _DEAD_INDICATOR_PREFIXES: tuple[str, ...] = (
     # them past. Safe as global prefixes — no live key starts with either (the live
     # wall keys are nearest_bid_wall/nearest_ask_wall, which don't match).
     "persistent_", "nearest_persistent",
+    # Módulo 3.2 sin actor Nautilus (coverage_matrix.py "unsupported"). Faltaban en
+    # el dead-list: bajo module=="depth" ya caían fail-closed, pero un mislabel
+    # module="general" (ej. heatmap_data) los bypasseaba (L-2).
+    "heatmap_", "passive_levels_",
 )
 
 # Keys that live INSIDE an otherwise-PORTED depth family but are always-None in
@@ -82,6 +86,20 @@ _ALWAYS_NONE_DEPTH_EXACT: frozenset[str] = frozenset({
     "sat_on_offer_price",
 })
 _ALWAYS_NONE_DEPTH_PREFIXES: tuple[str, ...] = ("dom_spread",)  # dom_spread, dom_spread_ticks
+
+# Módulo 3.3 Technical: high-TF recursive keys MASKED por el gate de convergencia
+# ADR-0012 — always-None en el cache Cribado de 60d (ema_200=600 barras=100d@4h,
+# ema_50=150=150d@1D, macd/adx=78-87 barras@1D exceden el warmup). coverage_matrix.py
+# las lista MASKED; una estrategia que las use valida pero muere signal-dead. Se
+# bloquean acá para el path manual/AUTO además de sacarlas del bridge del LLM (H-1).
+# NOTA: en minúscula — _is_unsupported hace .lower() sobre el indicador, y el
+# sufijo TF "1D" pasa a "1d". (Comparado con _ADR0012_MASKED_KEYS de
+# indicator_catalog.py, que matchea las keys del bridge SIN lowercasear → allá van
+# en mayúscula "1D".)
+_ALWAYS_NONE_TECHNICAL_EXACT: frozenset[str] = frozenset({
+    "ema_4h_200", "ema_1d_50", "ema_1d_200", "macd_1d",
+    "macd_signal_1d", "macd_hist_1d", "adx_1d",
+})
 
 
 def _is_ported_depth(indicator: str) -> bool:
@@ -112,6 +130,10 @@ def _is_unsupported(module: str, indicator: str) -> bool:
     if ind in _ALWAYS_NONE_DEPTH_EXACT or any(
         ind.startswith(p) for p in _ALWAYS_NONE_DEPTH_PREFIXES
     ):
+        return True
+
+    # 1c. Módulo 3.3 technical keys MASKED por ADR-0012 (always-None en cache 60d).
+    if ind in _ALWAYS_NONE_TECHNICAL_EXACT:
         return True
 
     # 2. Depth module: allow the ported families, fail-closed on any other depth key.
@@ -160,15 +182,17 @@ def _iter_condition_refs(yaml_dict: dict) -> list[tuple[str, str]]:
         if isinstance(cond, dict):
             _add(cond)
 
-    # stop_loss (single dict with optional module+indicator)
+    # stop_loss (single dict with optional module+indicator). L-4: gatear también
+    # cuando trae 'indicator' sin 'module' — los checks dead-prefix son
+    # name-based, así que un exit con indicador muerto sin module ya no bypassea.
     sl = yaml_dict.get("stop_loss")
-    if isinstance(sl, dict) and sl.get("module"):
+    if isinstance(sl, dict) and (sl.get("module") or sl.get("indicator")):
         _add(sl)
 
     # take_profit / take_profit_2 (single dicts, rarely have module+indicator but check anyway)
     for tp_key in ("take_profit", "take_profit_2"):
         tp = yaml_dict.get(tp_key)
-        if isinstance(tp, dict) and tp.get("module"):
+        if isinstance(tp, dict) and (tp.get("module") or tp.get("indicator")):
             _add(tp)
 
     return refs

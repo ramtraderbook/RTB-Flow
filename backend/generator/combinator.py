@@ -514,7 +514,11 @@ class StrategyCombinator:
             "exit_config": {
                 "trailing": trailing,
                 "tp1_close_pct": 50,
-                "exit_on_context_invalidation": True,
+                # L-1: la key correcta que lee strategy_loader es
+                # 'context_invalidation' (antes emitía 'exit_on_context_invalidation',
+                # que el loader NUNCA lee → knob muerto; el comportamiento coincidía
+                # por el default True, pero el combinator no controlaba nada).
+                "context_invalidation": True,
                 "max_hold_seconds": max_hold,
                 "exit_on_exhaustion": False,
             },
@@ -533,39 +537,38 @@ class StrategyCombinator:
         Returns (required_conditions, optional_conditions).
         No incluye weight ni layer en ningún condition dict.
         """
+        # _condition_from_ind ahora devuelve una LISTA (condición primaria +
+        # prerequisitos emparejados). Se aplanan acá.
         required_conds = self._condition_from_ind(required_ind, direction, config_tframes)
-        optional_conds = [
-            self._condition_from_ind(ind, direction, config_tframes) for ind in optional_inds
-        ]
-        return ([required_conds], optional_conds) if required_conds else ([], optional_conds)
+        optional_conds: list[dict[str, Any]] = []
+        for ind in optional_inds:
+            optional_conds.extend(self._condition_from_ind(ind, direction, config_tframes))
+        return (required_conds, optional_conds)
 
     def _condition_from_ind(
         self,
         ind: IndicatorEntry,
         direction: str,
         config_tframes: list[str] | None = None,
-    ) -> dict[str, Any]:
-        """Construye un dict de condición desde un indicador del catálogo.
+    ) -> list[dict[str, Any]]:
+        """Construye la condición desde un indicador del catálogo.
 
-        No añade weight ni layer — those fields are gone in the new model.
-        Si config_tframes se provee, selecciona el primer TF del indicador
-        que coincida con los timeframes del config del usuario.
+        Devuelve una LISTA de UN solo elemento: la condición PRIMARIA del
+        indicador (con su valor direccional). El bug original (M-3) devolvía
+        SOLO el prerequisito emparejado y descartaba la dirección — p.ej.
+        `sweep_direction` emitía solo `sweep_detected == True` y nunca
+        `sweep_direction == UP/DOWN`, dejando LONG y SHORT idénticos.
+
+        `paired_conditions` YA NO se honra: el único caso (sweep_direction) tiene
+        un prerequisito REDUNDANTE (sweep_direction es None sin sweep activo → su
+        valor UP/DOWN ya implica el sweep) que además es un trigger cuya inclusión
+        como 2ª required rompería R01/R02. Devuelve lista por si un futuro
+        indicador necesita emitir varias condiciones sin prerequisitos-trigger.
+
+        No añade weight ni layer. Si config_tframes se provee, selecciona el
+        primer TF del indicador que coincida con los timeframes del config.
         """
-        # Si el indicador requiere condiciones previas (ej. sweep_detected)
-        paired_conditions = ind.get("paired_conditions", [])
-        if paired_conditions:
-            # Return the first paired condition as the primary condition
-            # (the paired ones are prerequisites that are always true in practice)
-            paired = paired_conditions[0]
-            return {
-                "module": ind["module"],
-                "indicator": paired["indicator"],
-                "operator": paired["operator"],
-                "value": paired["value"],
-                "description": f"{paired['indicator']}_requerido",
-            }
-
-        # Determinar operador y threshold según dirección
+        # Determinar operador y threshold según dirección (condición PRIMARIA)
         op = ind.get("operator_per_direction", {}).get(direction, ind["operator"])
         thresholds = ind["thresholds"].get(direction) or ind["thresholds"].get("BOTH", [])
         value = thresholds[0] if thresholds else None
@@ -577,7 +580,7 @@ class StrategyCombinator:
         else:
             tf = tfs[0]  # None = realtime (no se añade al YAML)
 
-        cond: dict[str, Any] = {
+        primary: dict[str, Any] = {
             "module": ind["module"],
             "indicator": ind["name"],
             "operator": op,
@@ -585,9 +588,17 @@ class StrategyCombinator:
             "description": ind.get("description_template", ind["name"]),
         }
         if tf is not None:
-            cond["timeframe"] = tf
+            primary["timeframe"] = tf
 
-        return cond
+        # Solo la condición PRIMARIA direccional. El bug original (M-3) emitía SOLO
+        # el prerequisito emparejado (sweep_detected==True) y descartaba la dirección
+        # → LONG/SHORT idénticos. Ahora se emite la dirección (sweep_direction==UP/DOWN).
+        # El prerequisito NO se re-emite: para sweep_direction es REDUNDANTE
+        # (backend_nautilus/.../sweep.py: `sweep_direction = direction if active else None`
+        # → sweep_direction=="UP" YA implica un sweep activo) y además sweep_detected
+        # es role_hint=trigger: agregarlo como 2ª required_condition violaría R01
+        # (trigger mezclado) y R02 (misma family/horizon), rompiendo la estrategia.
+        return [primary]
 
     # ── Naming ────────────────────────────────────────────────────────────────
 
@@ -836,7 +847,8 @@ class StrategyCombinator:
           family             — grupo para evitar redundancia intra-estrategia
           direction          — LONG / SHORT / BOTH
           description_template— texto para el campo 'description' en el YAML
-          paired_conditions  — condiciones adicionales requeridas junto a esta (opcional)
+          (nota: `paired_conditions` fue RETIRADO — _condition_from_ind ya no lo
+          honra; ver su docstring para el porqué.)
         """
         catalog: list[IndicatorEntry] = []
 
@@ -945,9 +957,9 @@ class StrategyCombinator:
             "family": "sweep",
             "direction": "BOTH",
             "description_template": "sweep_direccion_alineada",
-            "paired_conditions": [
-                {"indicator": "sweep_detected", "operator": "==", "value": True}
-            ],
+            # (Ya NO se usa `paired_conditions`: sweep_direction es None sin sweep
+            # activo — sweep_direction=="UP" ya implica sweep_detected — y agregarlo
+            # como 2ª required rompería R01/R02. Ver _condition_from_ind.)
         })
 
         # Required-F · Burst agresivo súbito (tape event)

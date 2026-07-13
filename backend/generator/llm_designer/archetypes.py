@@ -496,8 +496,8 @@ _ARCHETYPE_POSITIONING_SQUEEZE_CONTINUATION = StrategyArchetype(
     ],
     forbidden_families=["market_structure"],
     example_required_indicators=[
-        {"module": "general", "indicator": "oi_alignment_5m",
-         "operator": "==", "value": "ALIGNED_LONG",
+        {"module": "orderflow", "indicator": "oi_alignment_5m",
+         "operator": "==", "value": "BULLISH",
          "description": "OI alineado con side alcista (LONG setup)"},
         {"module": "orderflow", "indicator": "absorption_buy_cluster_5m",
          "operator": "==", "value": True,
@@ -507,9 +507,9 @@ _ARCHETYPE_POSITIONING_SQUEEZE_CONTINUATION = StrategyArchetype(
         {"module": "general", "indicator": "oi_trend_4h",
          "operator": "==", "value": "falling",
          "description": "OI bajando = squeeze activo (shorts liquidándose)"},
-        {"module": "depth", "indicator": "pulling_dominant",
-         "operator": "==", "value": "ASK",
-         "description": "Asks retirándose = señal de squeeze al alza"},
+        {"module": "depth", "indicator": "stacking_direction_signal",
+         "operator": "==", "value": "BULLISH",
+         "description": "Stacking de bids dominante = presión compradora en el squeeze"},
         {"module": "general", "indicator": "net_percentile_7d",
          "operator": ">=", "value": 90,
          "description": "Ratio L/S de Top Traders en extremo — positioning institucional sesgado"},
@@ -891,12 +891,18 @@ def validate_strategy_for_archetype(
             # FALTANTE (que se agrega a un set de requireds ya existente) es cobertura
             # optimista: guiaría al LLM a picks que fallan R01/R06 en la misma pasada.
             _USABLE_AS_EXTRA_REQUIRED = {"filter", "either"}
+            # M-5: además del rol, excluir keys que están DEAD en Cribado
+            # (funding_/refreshing_/técnicas ADR-0012/familias depth no porteadas).
+            # is_cribado_supported hace los checks name-based module-agnósticos, así
+            # que el módulo best-effort del entry alcanza para detectar las muertas.
+            from backend.generator.nautilus_indicator_gate import is_cribado_supported
             _candidates_count = sum(
                 1
-                for _e in catalog.values()
+                for _name, _e in catalog.items()
                 if _e.get("family") == spec.family
                 and _e.get("horizon") in spec.horizons
                 and _e.get("role_hint") in _USABLE_AS_EXTRA_REQUIRED
+                and is_cribado_supported(_e.get("module") or "", _name)
             )
             _available_candidates: dict[str, int] = {_slot_key: _candidates_count}
 

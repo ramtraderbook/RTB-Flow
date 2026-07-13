@@ -355,6 +355,20 @@ _NAUTILUS_ONLY_BRIDGE_NAMES: dict[str, str] = {
     "macd_hist_1D": "technical",
 }
 
+# ─── ADR-0012 convergence mask: keys always-None en el cache Cribado de 60d ────
+# El gate de convergencia ADR-0012 (technical_actor._CONVERGE_BARS) exige ~3x el
+# período de los smoothers recursivos high-TF: ema_200=600 barras (100d@4h /
+# 600d@1D), ema_50=150 (150d@1D), macd=78, macd_signal=87, adx=84 barras @1D.
+# Con el warmup RECOMENDADO de 60 días esas keys quedan MASKED (None de punta a
+# punta) — ver coverage_matrix.py y docs/ADR/ADR-0012. Aunque están en el bridge
+# (son Nautilus-only y podrían usarse en un backtest con warmup enorme), NO se
+# ofrecen al LLM ni pasan el gate de Cribado del Generator: una estrategia que
+# las use valida y muere signal-dead en el screening estándar. ema_1D_200 ya
+# estaba fuera del bridge; estas 6 son el resto de la lista MASKED.
+_ADR0012_MASKED_KEYS: frozenset[str] = frozenset({
+    "ema_4h_200", "ema_1D_50", "macd_1D", "macd_signal_1D", "macd_hist_1D", "adx_1D",
+})
+
 
 def _merge_nautilus_only_bridge_entries(
     result: dict[str, list[dict]],
@@ -393,6 +407,8 @@ def _merge_nautilus_only_bridge_entries(
     for name, mod_name in sorted(_NAUTILUS_ONLY_BRIDGE_NAMES.items()):
         if mod_name not in modules:
             continue
+        if name in _ADR0012_MASKED_KEYS:
+            continue  # always-None en el cache de 60d — no ofrecer al LLM (H-1)
         allowed_modes = _MODULE_MODES.get(mod_name, ["fast", "precise", "full"])
         if backtest_mode not in allowed_modes:
             continue

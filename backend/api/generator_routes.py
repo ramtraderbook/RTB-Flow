@@ -484,6 +484,66 @@ def _manual_body_to_generator_config(body: RunManualBody):
     return _body_to_generator_config(run_body)
 
 
+# M-1: familias de indicadores DATA-DEPENDENT — no son always-dead (funcionan CON
+# su parquet), pero publican None si la data no está provista. Mapeo prefijo→dir.
+_DATA_DEPENDENT_FAMILIES: dict[str, str] = {
+    "net_": "net_positions",
+    "liq_": "liquidations",
+    "oi_": "oi_history",
+}
+
+
+def _warn_data_dependent_unprovisioned(yaml_content: str) -> list[str]:
+    """Best-effort: detecta keys net_/liq_/oi_ cuya data no está en disco y avisa.
+
+    NO bloquea (esas keys son válidas con data; el owner puede estar re-descargando)
+    — solo loguea para que un run que las use sin data no aparezca signal-dead en
+    silencio. Devuelve la lista de familias sin data provista.
+    """
+    try:
+        # Parsear y mirar los NOMBRES de indicadores (no substring crudo del texto):
+        # un raw `"oi_" in yaml` daba falso-positivo con keys poi_* (poi_buy_count) y
+        # con descripciones. Se chequea el prefijo contra el nombre del indicador.
+        _yd = yaml.safe_load(yaml_content) or {}
+        _names: list[str] = []
+        if isinstance(_yd, dict):
+            _blocks = list(_yd.get("required_conditions") or [])
+            _opt = _yd.get("optional_conditions") or {}
+            if isinstance(_opt, dict):
+                _blocks += list(_opt.get("conditions") or [])
+            _blocks += list(_yd.get("exit_conditions") or [])
+            for _b in _blocks:
+                if isinstance(_b, dict):
+                    _ind = str(_b.get("indicator", "")).strip().lower()
+                    if _ind:
+                        _names.append(_ind)
+        referenced = [
+            pfx for pfx in _DATA_DEPENDENT_FAMILIES
+            if any(n.startswith(pfx) for n in _names)
+        ]
+        if not referenced:
+            return []
+        from pathlib import Path
+        base = Path(os.environ.get("RTB_DATA_DIR", "data")) / "btcusdt"
+        missing: list[str] = []
+        for pfx in referenced:
+            d = base / _DATA_DEPENDENT_FAMILIES[pfx]
+            has_data = d.is_dir() and any(d.glob("*.parquet"))
+            if not has_data:
+                missing.append(pfx.rstrip("_"))
+        if missing:
+            logger.warning(
+                "Estrategia referencia familias data-dependent %s pero su data no "
+                "está provista (data/btcusdt/{net_positions,liquidations,oi_history} "
+                "vacío) — esas condiciones publicarán None en Cribado (signal-dead "
+                "hasta descargar la data). No bloquea.", missing,
+            )
+        return missing
+    except Exception as exc:  # nunca romper el request por el chequeo de data
+        logger.debug("chequeo data-dependent falló (no fatal): %s", exc)
+        return []
+
+
 def _validate_manual_yaml_or_raise(yaml_content: str) -> dict[str, Any]:
     """Valida el YAML manual contra el catálogo antes de lanzar el backtest."""
     try:
@@ -506,6 +566,24 @@ def _validate_manual_yaml_or_raise(yaml_content: str) -> dict[str, Any]:
     if errors:
         raise HTTPException(status_code=400, detail="; ".join(errors))
 
+    # NOTA (JD R2): R01-R08 se SURFACEAN pero NO bloquean el path humano/manual.
+    # Un hard-block acá rechazaba las propias estrategias committeadas del repo
+    # (ej. sweep_continuation_long.yaml mezcla sweep_detected+aggressive_burst_detected,
+    # ambos triggers → R01/R02) que son válidas y funcionales: R01-R08 son guardrails
+    # PARA EL LLM, no leyes universales. El humano decide. Las issues se exponen en
+    # la respuesta de /validate-yaml (semantic_issues) y se loguean acá — no silencioso.
+    try:
+        _sem = validate_strategy_semantics(yaml_dict, catalog=catalog)
+        if _sem is not None and not _sem.is_valid:
+            _errs = [f"{i.rule_id}: {i.message}" for i in _sem.issues
+                     if getattr(i.severity, "value", str(i.severity)) == "ERROR"]
+            logger.info(
+                "YAML manual con issues semánticas R01-R08 (no bloqueante, humano decide): %s",
+                _errs,
+            )
+    except Exception as _sem_exc:  # una falla del validador no debe romper el request
+        logger.warning("validación semántica manual falló (no fatal): %s", _sem_exc)
+
     # Nautilus Cribado gate — shared by /validate-yaml AND /run-manual so BOTH
     # reject unsupported-indicator strategies identically (before this, /validate
     # -yaml had NO gate at all — a strategy that would die in Cribado validated OK).
@@ -523,6 +601,9 @@ def _validate_manual_yaml_or_raise(yaml_content: str) -> dict[str, Any]:
                 "fix": "Remove the unsupported depth/dead conditions from the strategy.",
             },
         )
+
+    # M-1: aviso no-bloqueante si referencia net_/liq_/oi_ sin data provista.
+    _warn_data_dependent_unprovisioned(yaml_content)
 
     return yaml_dict
 
@@ -787,8 +868,12 @@ async def start_run(body: RunBody) -> dict:
     # available_in bypass) injected unported-depth strategies straight into
     # Cribado, wasting screening compute on permanently-dead conditions.
     #   - Cribado gate → DROP (unsupported indicators can never screen).
-    #   - Semantic R01-R08 → LOG only (combinator output is curated; dropping risks
-    #     emptying a run, so violations are surfaced, not silently dispatched).
+    #   - Semantic R01-R08 → LOG only (JD R2): el combinator genera por diseño
+    #     estrategias que violan reglas heurísticas (single required non-fast-horizon
+    #     → R03; prerequisitos trigger → R01) pero son funcionales. Dropearlas vacía
+    #     familias enteras (sweep, breakouts largos). R01-R08 son guardrails del LLM,
+    #     no leyes del combinator curado — se loguean, no se dropean.
+    _auto_sem_violations = 0  # expuesto en la respuesta (F2: no solo en logs)
     if config.mode == "auto" and strategies:
         _catalog = load_semantic_catalog()
         _kept: list = []
@@ -798,8 +883,8 @@ async def start_run(body: RunBody) -> dict:
             try:
                 _yaml_txt = yaml.dump(_s, allow_unicode=True, default_flow_style=False)
             except Exception:
-                # FAIL-CLOSED: a strategy that can't even be serialized can't be
-                # gate-checked — drop it rather than dispatch it un-validated.
+                # FAIL-CLOSED (gate técnico): una estrategia que no serializa no se
+                # puede gate-checkear — se dropea (no llega a Cribado sin validar).
                 _dropped_gate += 1
                 continue
             if find_unsupported_nautilus_indicators(_yaml_txt):
@@ -808,16 +893,20 @@ async def start_run(body: RunBody) -> dict:
             try:
                 if not validate_strategy_semantics(_s, catalog=_catalog).is_valid:
                     _sem_violations += 1
-            except Exception:
-                pass
+            except Exception as _sem_exc:
+                logger.warning(
+                    "AUTO: validación semántica de una estrategia falló (no fatal): %s",
+                    _sem_exc,
+                )
             _kept.append(_s)
         if _dropped_gate or _sem_violations:
             logger.warning(
-                "AUTO run %s: %d strategies dropped by Cribado gate (unsupported "
-                "indicators); %d kept strategies have semantic (R01-R08) violations "
-                "(logged, not dropped). Total generated=%d, dispatched=%d.",
+                "AUTO run %s: %d dropped by Cribado gate (unsupported indicators); "
+                "%d kept strategies have semantic R01-R08 violations (logged, not "
+                "dropped — combinator-curated). Total generated=%d, dispatched=%d.",
                 anticipated_run_id, _dropped_gate, _sem_violations, total, len(_kept),
             )
+        _auto_sem_violations = _sem_violations
         strategies = _kept
         total = len(strategies)
         if not strategies:
@@ -978,6 +1067,8 @@ async def start_run(body: RunBody) -> dict:
         "mode": "nautilus_auto",
         "subprocess_pid": n_proc.pid,
         "total_strategies": total,
+        # F2: exponer el conteo de violaciones R01-R08 (antes solo iba a logs).
+        "semantic_violations": _auto_sem_violations,
     }
 
 
@@ -1955,6 +2046,9 @@ async def start_llm_run(body: LLMRunBody) -> dict:
             "provider": designer_config.provider,
             "model": designer_config.model,
             "temperature": designer_config.temperature,
+            # M-4: sin esto el override manual de temperatura se perdía en el
+            # subprocess (el worker reconstruía DesignerConfig con el default).
+            "temperature_override": designer_config.temperature_override,
             "max_tokens": designer_config.max_tokens,
             "response_format": designer_config.response_format,
             "target_passed": designer_config.target_passed,
