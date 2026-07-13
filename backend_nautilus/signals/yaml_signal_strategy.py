@@ -4386,19 +4386,32 @@ class YAMLSignalStrategy(Strategy):
             and not self._config.live_mode
         )
         table_ok = getattr(self, "_funding_table_error", None) is None
-        # JA-C-002/R1-002: a genuinely ABSENT table (fresh clone, owner never
-        # ran the downloader) must short-circuit here — NOT fall through and
-        # accumulate `funding_windows_missing` per crossed boundary as if this
-        # were a run with a real-but-gappy table. Without this, the runner
-        # correctly reports `funding_modeled=False` while the strategy-level
-        # counters simultaneously ship a large spurious "missing windows"
-        # count and log "funding_modeled stays True" — contradictory
-        # disclosure. Presence (not error) is table_meta() is not None.
-        table_present = funding_rates.table_meta() is not None
-        if not (funding_enabled and lane_ok and table_ok and table_present):
+        if not (funding_enabled and lane_ok and table_ok):
             # JA-C-006: clear the intrabar-fill stamp here too — it is
             # per-bar scoped (R2-004) and must never leak stale across a
             # gate-fail return into a later bar's accrual call.
+            self._funding_intrabar_fill_entry_time_ns = None
+            return
+
+        # JA-C-002/R1-002: a genuinely ABSENT table (fresh clone, owner never
+        # ran the downloader) must short-circuit — NOT fall through and
+        # accumulate `funding_windows_missing` per crossed boundary as if this
+        # were a run with a real-but-gappy table (contradictory disclosure vs
+        # the runner's `funding_modeled=False`). Presence (not error) is
+        # table_meta() is not None.
+        # JD3-A-001/002: this is the FIRST loader touch, so it MUST run (a) only
+        # AFTER the cheap gate passes — so a flag-off/compat/live run makes ZERO
+        # loader calls (R4-002) — and (b) inside try/except: `table_meta()` calls
+        # `load_table()`, which RAISES `FundingTableError` on a broken/corrupt
+        # table on disk. Without the guard that raise propagates out of on_bar
+        # and CRASHES the backtest instead of fail-soft disabling accrual.
+        try:
+            table_present = funding_rates.table_meta() is not None
+        except funding_rates.FundingTableError as exc:
+            self._record_funding_table_error(str(exc))
+            self._funding_intrabar_fill_entry_time_ns = None
+            return
+        if not table_present:
             self._funding_intrabar_fill_entry_time_ns = None
             return
 

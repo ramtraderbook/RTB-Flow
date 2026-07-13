@@ -131,6 +131,42 @@ def test_first_bar_seeds_cursor_charges_nothing():
     assert strat.funding_windows_charged == 0
 
 
+def test_broken_table_at_gate_fail_softs_not_crashes(monkeypatch):
+    """JD3-A-001 regression guard: a BROKEN/corrupt table on disk makes the
+    gate's `table_meta()` presence probe raise `FundingTableError` (the loader's
+    first touch). `_accrue_funding` must catch it, disable accrual for the run
+    (`_funding_table_error` set), and NEVER let the raise propagate out into
+    `on_bar` and crash the backtest."""
+    def _raises():
+        raise funding_rates.FundingTableError("corrupt table: row off 8h grid")
+
+    monkeypatch.setattr(funding_rates, "table_meta", _raises)
+    strat = _bare_funding_strategy()
+    strat._accrue_funding(_bar(_GRID_MS - 300_000, 60_000.0))  # seed (returns pre-gate)
+    # Second bar reaches the gate → table_meta() raises → must fail-soft, not raise.
+    strat._accrue_funding(_bar(_GRID_MS, 60_000.0))  # settlement bar
+    assert strat._funding_table_error is not None
+    assert strat.funding_windows_missing == 0  # disabled, not spuriously counted
+
+
+def test_flag_off_makes_zero_loader_calls_even_with_broken_table(monkeypatch):
+    """JD3-A-002: a flag-OFF (or compat/live) run must make ZERO loader calls,
+    so even a broken table on disk cannot crash it — the lane/flag gate is
+    checked BEFORE the `table_meta()` probe."""
+    calls = {"n": 0}
+
+    def _counting_raises():
+        calls["n"] += 1
+        raise funding_rates.FundingTableError("should never be reached")
+
+    monkeypatch.setattr(funding_rates, "table_meta", _counting_raises)
+    strat = _bare_funding_strategy(funding_settlement_enabled=False)
+    strat._accrue_funding(_bar(_GRID_MS - 300_000, 60_000.0))  # seed
+    strat._accrue_funding(_bar(_GRID_MS, 60_000.0))  # would cross a boundary
+    assert calls["n"] == 0
+    assert strat._funding_table_error is None
+
+
 def test_flat_no_holder_no_charge_no_bucket():
     strat = _bare_funding_strategy()
     strat._accrue_funding(_bar(_GRID_MS - 300_000, 60_000.0))  # seed
