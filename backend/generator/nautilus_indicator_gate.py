@@ -182,15 +182,17 @@ def _iter_condition_refs(yaml_dict: dict) -> list[tuple[str, str]]:
         if isinstance(cond, dict):
             _add(cond)
 
-    # stop_loss (single dict with optional module+indicator)
+    # stop_loss (single dict with optional module+indicator). L-4: gatear también
+    # cuando trae 'indicator' sin 'module' — los checks dead-prefix son
+    # name-based, así que un exit con indicador muerto sin module ya no bypassea.
     sl = yaml_dict.get("stop_loss")
-    if isinstance(sl, dict) and sl.get("module"):
+    if isinstance(sl, dict) and (sl.get("module") or sl.get("indicator")):
         _add(sl)
 
     # take_profit / take_profit_2 (single dicts, rarely have module+indicator but check anyway)
     for tp_key in ("take_profit", "take_profit_2"):
         tp = yaml_dict.get(tp_key)
-        if isinstance(tp, dict) and tp.get("module"):
+        if isinstance(tp, dict) and (tp.get("module") or tp.get("indicator")):
             _add(tp)
 
     return refs

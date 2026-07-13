@@ -484,6 +484,48 @@ def _manual_body_to_generator_config(body: RunManualBody):
     return _body_to_generator_config(run_body)
 
 
+# M-1: familias de indicadores DATA-DEPENDENT — no son always-dead (funcionan CON
+# su parquet), pero publican None si la data no está provista. Mapeo prefijo→dir.
+_DATA_DEPENDENT_FAMILIES: dict[str, str] = {
+    "net_": "net_positions",
+    "liq_": "liquidations",
+    "oi_": "oi_history",
+}
+
+
+def _warn_data_dependent_unprovisioned(yaml_content: str) -> list[str]:
+    """Best-effort: detecta keys net_/liq_/oi_ cuya data no está en disco y avisa.
+
+    NO bloquea (esas keys son válidas con data; el owner puede estar re-descargando)
+    — solo loguea para que un run que las use sin data no aparezca signal-dead en
+    silencio. Devuelve la lista de familias sin data provista.
+    """
+    try:
+        low = (yaml_content or "").lower()
+        referenced = [pfx for pfx in _DATA_DEPENDENT_FAMILIES if pfx in low]
+        if not referenced:
+            return []
+        from pathlib import Path
+        base = Path(os.environ.get("RTB_DATA_DIR", "data")) / "btcusdt"
+        missing: list[str] = []
+        for pfx in referenced:
+            d = base / _DATA_DEPENDENT_FAMILIES[pfx]
+            has_data = d.is_dir() and any(d.glob("*.parquet"))
+            if not has_data:
+                missing.append(pfx.rstrip("_"))
+        if missing:
+            logger.warning(
+                "Estrategia referencia familias data-dependent %s pero su data no "
+                "está provista (data/btcusdt/{net_positions,liquidations,oi_history} "
+                "vacío) — esas condiciones publicarán None en Cribado (signal-dead "
+                "hasta descargar la data). No bloquea.", missing,
+            )
+        return missing
+    except Exception as exc:  # nunca romper el request por el chequeo de data
+        logger.debug("chequeo data-dependent falló (no fatal): %s", exc)
+        return []
+
+
 def _validate_manual_yaml_or_raise(yaml_content: str) -> dict[str, Any]:
     """Valida el YAML manual contra el catálogo antes de lanzar el backtest."""
     try:
@@ -549,6 +591,9 @@ def _validate_manual_yaml_or_raise(yaml_content: str) -> dict[str, Any]:
                 "fix": "Remove the unsupported depth/dead conditions from the strategy.",
             },
         )
+
+    # M-1: aviso no-bloqueante si referencia net_/liq_/oi_ sin data provista.
+    _warn_data_dependent_unprovisioned(yaml_content)
 
     return yaml_dict
 
@@ -1984,6 +2029,9 @@ async def start_llm_run(body: LLMRunBody) -> dict:
             "provider": designer_config.provider,
             "model": designer_config.model,
             "temperature": designer_config.temperature,
+            # M-4: sin esto el override manual de temperatura se perdía en el
+            # subprocess (el worker reconstruía DesignerConfig con el default).
+            "temperature_override": designer_config.temperature_override,
             "max_tokens": designer_config.max_tokens,
             "response_format": designer_config.response_format,
             "target_passed": designer_config.target_passed,

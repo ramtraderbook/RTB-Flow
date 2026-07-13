@@ -177,6 +177,8 @@ async def _run(run_id: str, db_path: str, data_dir: str) -> None:
             provider=designer_payload.get("provider", "anthropic"),
             model=designer_payload.get("model"),
             temperature=float(designer_payload.get("temperature", 0.7)),
+            # M-4: reconstruir el override manual de temperatura (antes se ignoraba).
+            temperature_override=bool(designer_payload.get("temperature_override", False)),
             max_tokens=int(designer_payload.get("max_tokens", 4096)),
             response_format=designer_payload.get("response_format", "yaml_strategy"),
             target_passed=int(designer_payload.get("target_passed", 1)),
