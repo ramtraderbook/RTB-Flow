@@ -23,6 +23,7 @@ import pytest
 from backend_nautilus.analysis.contracts import Trade
 from scripts.compare_fills_vs_backtest import (
     FillComparisonError,
+    _leg_matches,
     adverse_slippage_bps,
     aggregate_fills_by_order,
     load_real_fills,
@@ -517,6 +518,68 @@ def test_leg_aware_pairing_partial_tp_session_fully_pairs():
     assert sl_diff["exit_price_delta_bps"] == pytest.approx(
         (49895.0 - 49900.0) / 49900.0 * 10_000
     )
+
+
+# ---------------------------------------------------------------------------
+# FIX 2 (ronda-3) -- a trailing-RAISED SL exit carries the STATIC RTB-LEG:stop_loss
+# tag (never rewritten on the trailing modify) but the backtest exit_reason is
+# "trailing_stop". The leg matcher must treat stop_loss <-> trailing_stop as
+# equivalent so this real exit still pairs with its backtest leg (no spurious
+# unmatched_real_exit_no_backtest_leg in this FAIL-LOUD tool).
+# ---------------------------------------------------------------------------
+
+def test_leg_matches_stop_loss_tag_matches_trailing_stop():
+    """The static stop_loss leg tag matches BOTH terminal-SL exit_reasons."""
+    assert _leg_matches("stop_loss", "stop_loss") is True
+    assert _leg_matches("stop_loss", "trailing_stop") is True
+
+
+def test_leg_matches_non_sl_legs_are_exact():
+    """Every non-SL leg matches its exit_reason exactly (no widening)."""
+    assert _leg_matches("take_profit_1", "take_profit_1") is True
+    assert _leg_matches("take_profit_2", "take_profit_2") is True
+    assert _leg_matches("take_profit_1", "trailing_stop") is False
+    # A TP tag must NOT match a stop_loss exit_reason.
+    assert _leg_matches("take_profit_2", "stop_loss") is False
+
+
+def test_leg_aware_pairing_trailing_raised_sl_pairs():
+    """End-to-end: a real SL-tagged exit whose backtest leg reports
+    exit_reason="trailing_stop" (a trailing-raised SL) now PAIRS — no unmatched."""
+    real_fills = [
+        _fill(
+            "C1e", 1_000_000, "BUY", 50005.0,
+            tags=["RTB-LEG:entry"], position_id="P-1",
+        ),
+        _fill(
+            "C1_tp1", 1_030_000, "SELL", 50105.0,
+            tags=["RTB-LEG:take_profit_1"], position_id="P-1",
+        ),
+        _fill(
+            # STATIC stop_loss tag even though the SL was trailing-raised.
+            "C1_sl", 1_090_000, "SELL", 50205.0,
+            tags=["RTB-LEG:stop_loss"], position_id="P-1",
+        ),
+    ]
+    trades = [
+        _trade(
+            1, "LONG", 1_000_000, 1_030_000, 50000.0, 50100.0,
+            exit_reason="take_profit_1", is_partial=True,
+        ),
+        _trade(
+            # Backtest labels the trailing-raised SL "trailing_stop".
+            2, "LONG", 1_000_000, 1_090_000, 50000.0, 50200.0,
+            exit_reason="trailing_stop", is_partial=True,
+        ),
+    ]
+
+    diffs, unmatched = pair_and_diff(real_fills, trades, tolerance_ms=1000)
+
+    assert unmatched == []
+    assert len(diffs) == 2
+    by_trade_id = {d["trade_id"]: d for d in diffs}
+    # The trailing-SL leg paired against the stop_loss-tagged real order.
+    assert by_trade_id[2]["leg"] == "stop_loss"
 
 
 # ---------------------------------------------------------------------------

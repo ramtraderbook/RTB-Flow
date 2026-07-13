@@ -301,6 +301,29 @@ def _group_trades_by_entry(trades_sorted: list[Trade]) -> dict[tuple, list[Trade
     return groups
 
 
+# Terminal-SL exit reasons that a static ``RTB-LEG:stop_loss`` order tag may map to.
+# ROOT CAUSE (see mem audit/exit-execution-fidelity): the order tag is written ONCE
+# at submission (``RTB-LEG:stop_loss``) and is NOT rewritten when the SL is
+# trailing-raised (the modify_order reuses the same order). So a trailing-raised SL
+# EXIT carries the static leg tag ``stop_loss`` but the backtest ``Trade.exit_reason``
+# is ``trailing_stop`` — both are terminal SL closes. Mirror of
+# ``_SL_TERMINAL_REASONS`` in ``backend_nautilus/signals/yaml_signal_strategy.py``.
+_SL_LEG_EXIT_REASONS = ("stop_loss", "trailing_stop")
+
+
+def _leg_matches(leg: str, exit_reason: str) -> bool:
+    """True if a backtest ``exit_reason`` corresponds to the real order ``leg`` tag.
+
+    A ``leg == "stop_loss"`` (from the static ``RTB-LEG:stop_loss`` tag, never
+    rewritten on a trailing raise) must ALSO match ``exit_reason == "trailing_stop"``
+    — a trailing-raised SL is still a terminal SL close sharing the static tag.
+    Every other leg matches its exit_reason exactly.
+    """
+    if leg == "stop_loss":
+        return exit_reason in _SL_LEG_EXIT_REASONS
+    return exit_reason == leg
+
+
 def _pair_and_diff_leg_aware(
     real_orders: list[dict],
     trades_sorted: list[Trade],
@@ -407,7 +430,7 @@ def _pair_and_diff_leg_aware(
                 })
                 continue
 
-            candidates = [t for t in remaining_trades if t.exit_reason == leg]
+            candidates = [t for t in remaining_trades if _leg_matches(leg, t.exit_reason)]
             if not candidates:
                 unmatched.append({
                     "reason": "unmatched_real_exit_no_backtest_leg",
