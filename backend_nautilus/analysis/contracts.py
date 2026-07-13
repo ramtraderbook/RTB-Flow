@@ -39,11 +39,18 @@ class RobustnessInputError(Exception):
 class Trade:
     """Un trade cerrado, tal como lo escribe `_save_outputs()` en trades.json.
 
-    Espeja el set completo de 21 campos que exige el contrato del Artifact
-    Loader en `openspec/changes/paso6-robustness-familia-a/specs/
+    Espeja el set completo de 21 campos originales que exige el contrato del
+    Artifact Loader en `openspec/changes/paso6-robustness-familia-a/specs/
     robustness-analysis/spec.md` — spec.md es la fuente autoritativa sobre
     el contrato de `Trade`. `loader.py` lee cada key declarada aca via
-    `.get(...)`.
+    `.get(...)`. WU3 (H-c, `openspec/changes/2026-07-12-fill-fidelity-r4/`)
+    agrega un campo 22° ADITIVO, `haircut_cost_usdt`, con default `0.0` para
+    back-compat con artefactos viejos que no lo escriben (WU1 lo agrega a
+    `trades.json` de forma aditiva, ver `scripts/run_backtest_nautilus.py`).
+    Este campo NO se importa desde `backend_nautilus/backtest/` — llega como
+    dato ya calculado en la fila del trade, respetando la regla de
+    dependencias hacia adentro de este paquete (design.md §0): `analysis/`
+    nunca importa `backend_nautilus/backtest/`.
     """
 
     id: int
@@ -55,7 +62,7 @@ class Trade:
     exit_price: float
     exit_reason: str
     pnl_gross: float
-    pnl_net: float  # ← campo base de la serie de returns (returns.py)
+    pnl_net: float  # ← campo base RAW (pre-haircut); ver returns.py para la convencion neta
     pnl_pct: float
     duration_seconds: float | None
     max_favorable: float | None
@@ -67,6 +74,12 @@ class Trade:
     entry_fee: float
     exit_fee: float
     is_partial: bool
+    # WU3 (H-c) — campo aditivo 22°. Costo del haircut de ejecucion post-hoc
+    # asignado a ESTE trade (`BacktestMetrics.execution_haircut_per_trade`,
+    # WU1). `0.0` en artefactos viejos/compat que no lo escriben. Nunca se usa
+    # para MUTAR `pnl_net` — `returns.py::adjusted_pnl_net` resta este campo
+    # de forma no-destructiva al construir la serie de returns.
+    haircut_cost_usdt: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -117,6 +130,13 @@ class RunIdentity:
     # metrics.json["exit_model"] ("native_bracket" | "bar_close_heuristic").
     # "" when the source metrics.json predates this field.
     exit_model: str
+    # WU3 (H-c) — echoes the returns convention used to compute every stat in
+    # this report (returns.py::RETURNS_BASIS). Always
+    # "pnl_net_minus_haircut" for reports produced by this schema version —
+    # exists so an old ("familia_a/6" or earlier) and a new report can never
+    # be confused when compared side by side, even without checking
+    # `schema_version`.
+    returns_basis: str = "pnl_net_minus_haircut"
 
 
 @dataclass(frozen=True)
@@ -201,7 +221,7 @@ class RobustnessReport:
     ordenada y determinista de que corrio, para auditabilidad.
     """
 
-    schema_version: str  # "familia_a/6"
+    schema_version: str  # "familia_a/7"
     seed: int  # ECHOED
     generated_at: str  # ISO8601 — solo metadata, NUNCA usado en un calculo
     run: RunIdentity

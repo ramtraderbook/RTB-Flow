@@ -29,10 +29,11 @@ Notas de implementacion:
 """
 from __future__ import annotations
 
+import math
 from typing import Literal
 
 from fastapi import APIRouter
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from backend_nautilus.api._subprocess_job import PROJECT_ROOT, JobManager
 
@@ -87,6 +88,21 @@ class RunBody(BaseModel):
     fitness_metric: Literal["sharpe_ratio", "profit_factor", "calmar_ratio"] = "sharpe_ratio"
     min_trades: int = Field(default=5, ge=1)
     seed: int = 42
+
+    # L-inf-api: `Field(ge=0)` alone lets `+inf`/`NaN` through the schema
+    # (both satisfy `ge=0` under IEEE-754). Defense-in-depth at the API
+    # boundary -- the subprocess (`run_wfo_nautilus.py::_validate_slippage_pct`)
+    # already re-validates with the same `math.isfinite` guard, but a
+    # malformed body should be rejected here (422) rather than reaching the
+    # subprocess at all.
+    @field_validator("slippage_pct", "fees_pct")
+    @classmethod
+    def _validate_finite_nonneg_pct(cls, v: float) -> float:
+        if not math.isfinite(v):
+            raise ValueError("must be a finite number (not NaN or inf)")
+        if v < 0:
+            raise ValueError("must be >= 0")
+        return v
 
 
 def _build_cmd_args(body: RunBody) -> list[str]:

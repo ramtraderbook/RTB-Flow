@@ -32,8 +32,10 @@ Notas de implementacion:
 """
 from __future__ import annotations
 
+import math
+
 from fastapi import APIRouter
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from backend_nautilus.api._subprocess_job import PROJECT_ROOT, JobManager
 
@@ -75,6 +77,21 @@ class RunBody(BaseModel):
     fees_pct: float = Field(default=0.055, ge=0)
     fee_multiplier: float = Field(default=2.0, gt=0)
     slippage_multiplier: float = Field(default=5.0, gt=0)
+
+    # L-inf-api: `Field(ge=0)`/`Field(gt=0)` alone let `+inf` through the
+    # schema (satisfies both bounds under IEEE-754; `NaN` satisfies neither
+    # bound comparison but pydantic's numeric constraints don't reject it
+    # either). `run_scenarios_nautilus.py` has NO equivalent isfinite guard
+    # of its own (unlike `run_wfo_nautilus.py`/`run_backtest_nautilus.py`),
+    # so this API-boundary validator is the ONLY finite-value guard in this
+    # path -- reject here (422) rather than letting Infinity/NaN reach the
+    # subprocess and corrupt a scenario's PnL math.
+    @field_validator("slippage_pct", "fees_pct", "fee_multiplier", "slippage_multiplier")
+    @classmethod
+    def _validate_finite(cls, v: float) -> float:
+        if not math.isfinite(v):
+            raise ValueError("must be a finite number (not NaN or inf)")
+        return v
 
 
 def _build_cmd_args(body: RunBody) -> list[str]:

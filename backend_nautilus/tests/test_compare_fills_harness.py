@@ -295,6 +295,29 @@ def test_aggregate_fills_by_order_none_commission_leg_is_unknown():
     assert order["last_qty"] == pytest.approx(0.2)
 
 
+def test_aggregate_fills_by_order_none_coid_rows_never_merge(capsys):
+    """L-agg-None: two fill rows with a missing/empty client_order_id must
+    NOT be merged into a single phantom order -- they must be excluded from
+    aggregation entirely (fail-loud via stderr warning), never silently
+    collapsed under a shared None/"" key."""
+    real_fills = [
+        _fill("C4e", 1_000_000, "BUY", 50000.0, commission=0.2),
+        _fill(None, 1_000_050, "BUY", 60000.0, commission=0.3),
+        _fill("", 1_000_075, "SELL", 70000.0, commission=0.1),
+    ]
+    orders = aggregate_fills_by_order(real_fills)
+    # Only the well-formed C4e row survives -- the two coid-less rows are
+    # dropped, never merged into a single None-keyed "order".
+    assert len(orders) == 1
+    assert orders[0]["client_order_id"] == "C4e"
+    assert orders[0]["last_qty"] == pytest.approx(0.1)
+    assert orders[0]["last_px"] == pytest.approx(50000.0)
+
+    captured = capsys.readouterr()
+    assert "WARNING" in captured.err
+    assert "excluded 2 fill row" in captured.err
+
+
 # ---------------------------------------------------------------------------
 # T8 -- partial-TP fill-count asymmetry: 3 real orders (1 entry + 2 partial
 # TP exits) vs 2 backtest Trade legs. Explicit diagnostic + non-zero-exit

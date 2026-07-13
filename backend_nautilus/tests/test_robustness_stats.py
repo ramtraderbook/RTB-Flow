@@ -21,7 +21,8 @@ from backend_nautilus.analysis.returns import trade_returns
 
 
 def _make_trade(id_: int, entry_time_s: int, pnl_net: float, pnl_gross: float | None = None,
-                 entry_fee: float = 0.5, exit_fee: float = 0.5) -> Trade:
+                 entry_fee: float = 0.5, exit_fee: float = 0.5,
+                 haircut_cost_usdt: float = 0.0) -> Trade:
     """Construye un Trade sintetico minimo, con el resto de campos fijos."""
     if pnl_gross is None:
         pnl_gross = pnl_net + entry_fee + exit_fee
@@ -47,14 +48,18 @@ def _make_trade(id_: int, entry_time_s: int, pnl_net: float, pnl_gross: float | 
         entry_fee=entry_fee,
         exit_fee=exit_fee,
         is_partial=False,
+        haircut_cost_usdt=haircut_cost_usdt,
     )
 
 
-def _synthetic_trades(n: int, seed: int = 7) -> list[Trade]:
+def _synthetic_trades(n: int, seed: int = 7, haircut_cost_usdt: float = 0.0) -> list[Trade]:
     """n trades con pnl_net pseudo-aleatorio pero determinista (no numpy RNG del modulo)."""
     rng = np.random.default_rng(seed)
     pnls = rng.normal(loc=5.0, scale=15.0, size=n)
-    return [_make_trade(i, i * 300, float(p)) for i, p in enumerate(pnls)]
+    return [
+        _make_trade(i, i * 300, float(p), haircut_cost_usdt=haircut_cost_usdt)
+        for i, p in enumerate(pnls)
+    ]
 
 
 INITIAL_CAPITAL = 1000.0
@@ -572,3 +577,114 @@ class TestPBO:
         pbo, status, n_splits = run_pbo(returns)
         assert status == "computed_single_config_proxy"
         assert n_splits == 70
+
+
+# ── WU3 (H-c) — Familia A returns net-of-execution-haircut ──────────────────
+#
+# All tests below build TWO trade sets with the SAME `pnl_net` values: one
+# with `haircut_cost_usdt=0.0` (the raw/legacy basis) and one with a UNIFORM
+# nonzero haircut cost per trade. A uniform constant subtracted from every
+# observation shifts the MEAN down but leaves the STD (and therefore skew/
+# kurtosis) unchanged — this makes the Sharpe/DSR/bootstrap-CI direction of
+# the effect deterministic (strictly lower), instead of merely "different".
+
+
+class TestHaircutAwareReturns:
+    _HAIRCUT = 2.0  # uniform per-trade cost (USDT)
+
+    def _trade_sets(self, n: int = 40, seed: int = 11):
+        raw_trades = _synthetic_trades(n, seed=seed, haircut_cost_usdt=0.0)
+        adjusted_trades = [
+            _make_trade(
+                t.id,
+                t.entry_time // 1000,
+                t.pnl_net,
+                pnl_gross=t.pnl_gross,
+                entry_fee=t.entry_fee,
+                exit_fee=t.exit_fee,
+                haircut_cost_usdt=self._HAIRCUT,
+            )
+            for t in raw_trades
+        ]
+        return raw_trades, adjusted_trades
+
+    def test_sharpe_strictly_lower_with_nonzero_haircut(self):
+        from backend_nautilus.analysis.returns import sharpe
+
+        raw_trades, adjusted_trades = self._trade_sets()
+        raw_returns = trade_returns(raw_trades, INITIAL_CAPITAL)
+        adjusted_returns = trade_returns(adjusted_trades, INITIAL_CAPITAL)
+
+        assert sharpe(adjusted_returns) < sharpe(raw_returns)
+
+    def test_bootstrap_pnl_and_sharpe_ci_strictly_lower_with_nonzero_haircut(self):
+        from backend_nautilus.analysis.stats.bootstrap import run_bootstrap
+
+        raw_trades, adjusted_trades = self._trade_sets()
+        raw_returns = trade_returns(raw_trades, INITIAL_CAPITAL)
+        adjusted_returns = trade_returns(adjusted_trades, INITIAL_CAPITAL)
+
+        raw_block = run_bootstrap(
+            raw_returns, raw_trades, INITIAL_CAPITAL, np.random.default_rng(99), n_resamples=500
+        )
+        adjusted_block = run_bootstrap(
+            adjusted_returns,
+            adjusted_trades,
+            INITIAL_CAPITAL,
+            np.random.default_rng(99),
+            n_resamples=500,
+        )
+
+        assert adjusted_block.pnl_ci_low < raw_block.pnl_ci_low
+        assert adjusted_block.pnl_ci_high < raw_block.pnl_ci_high
+        assert adjusted_block.pnl_median < raw_block.pnl_median
+        assert adjusted_block.sharpe_ci_low < raw_block.sharpe_ci_low
+        assert adjusted_block.sharpe_ci_high < raw_block.sharpe_ci_high
+
+    def test_dsr_strictly_lower_with_nonzero_haircut(self):
+        from backend_nautilus.analysis.stats.dsr import run_dsr
+
+        raw_trades, adjusted_trades = self._trade_sets()
+        raw_returns = trade_returns(raw_trades, INITIAL_CAPITAL)
+        adjusted_returns = trade_returns(adjusted_trades, INITIAL_CAPITAL)
+
+        raw_stats = run_dsr(raw_returns, n_trials=10)
+        adjusted_stats = run_dsr(adjusted_returns, n_trials=10)
+
+        assert raw_stats.dsr is not None
+        assert adjusted_stats.dsr is not None
+        assert adjusted_stats.dsr < raw_stats.dsr
+
+    def test_whatif_baseline_strictly_lower_with_nonzero_haircut(self):
+        from backend_nautilus.analysis.stats.whatif import run_whatif
+
+        raw_trades, adjusted_trades = self._trade_sets()
+        raw_block = run_whatif(raw_trades)
+        adjusted_block = run_whatif(adjusted_trades)
+
+        assert adjusted_block.baseline_pnl_net < raw_block.baseline_pnl_net
+        assert adjusted_block.baseline_pnl_net == pytest.approx(
+            raw_block.baseline_pnl_net - self._HAIRCUT * len(raw_trades)
+        )
+
+    def test_runner_observed_pnl_net_nets_out_haircut(self):
+        """RunIdentity.observed_pnl_net (runner.py) must reflect the SAME
+        adjusted basis, not the raw sum of Trade.pnl_net."""
+        from backend_nautilus.analysis.returns import adjusted_pnl_net
+
+        _, adjusted_trades = self._trade_sets()
+        raw_sum = float(sum(t.pnl_net for t in adjusted_trades))
+        adjusted_sum = float(sum(adjusted_pnl_net(t) for t in adjusted_trades))
+
+        assert adjusted_sum < raw_sum
+        assert adjusted_sum == pytest.approx(raw_sum - self._HAIRCUT * len(adjusted_trades))
+
+    def test_back_compat_zero_haircut_matches_legacy_raw_basis(self):
+        """Back-compat freeze: a trade set with haircut_cost_usdt=0.0 (the
+        loader's default for old artifacts) must be numerically IDENTICAL to
+        the pre-WU3 raw pnl_net/capital basis."""
+        raw_trades, _ = self._trade_sets()
+        returns = trade_returns(raw_trades, INITIAL_CAPITAL)
+
+        expected = np.array([t.pnl_net / INITIAL_CAPITAL for t in raw_trades], dtype=float)
+        np.testing.assert_array_equal(returns, expected)

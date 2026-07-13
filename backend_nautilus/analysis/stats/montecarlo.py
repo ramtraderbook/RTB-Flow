@@ -25,6 +25,7 @@ from __future__ import annotations
 import numpy as np
 
 from backend_nautilus.analysis.contracts import MonteCarloBlock, Trade
+from backend_nautilus.analysis.returns import adjusted_pnl_net
 from backend_nautilus.analysis.returns import sharpe as sharpe_of
 
 
@@ -59,7 +60,9 @@ def run_montecarlo(
         n_permutations: cantidad de reordenamientos.
     """
     n = len(trades)
-    pnl_net = np.array([t.pnl_net for t in trades], dtype=float)
+    # WU3 (H-c): PnL neto de haircut de ejecucion — 0.0 en artefactos
+    # compat/legacy (ver returns.py). Nunca `t.pnl_net` crudo.
+    pnl_net = np.array([adjusted_pnl_net(t) for t in trades], dtype=float)
 
     observed_sharpe = sharpe_of(returns)
     observed_maxdd = _max_drawdown_pct(pnl_net, initial_capital) if n > 0 else 0.0

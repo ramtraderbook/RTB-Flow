@@ -1411,6 +1411,89 @@ def _augment_native_metrics(
             (metrics["total_pnl_haircut"] / capital * 100) if capital > 0 else 0.0
         )
 
+        # WU1 fill-fidelity-r4: per-trade haircut cost annotation + ADDITIVE
+        # haircut-adjusted ratio metrics (profit_factor_haircut/win_rate_haircut/
+        # sharpe_ratio_haircut/sortino_ratio_haircut). Foundation for haircut-aware
+        # ranking consumers landing later -- this round only EMITS the keys, never
+        # mutates pnl_net/total_pnl/equity/any existing key.
+        _per_trade = BacktestMetrics.execution_haircut_per_trade(trades, args.slippage_pct)
+        # Annotate EVERY input row in place with its own cost (additive key,
+        # dicts are the SAME objects later persisted by `_save_outputs` ->
+        # `_persistable_trades`; only the EOD-synthetic row is dropped there).
+        for _row, _pt in zip(trades, _per_trade):
+            _row["haircut_cost_usdt"] = _pt["cost_usdt"]
+
+        if args.slippage_pct > 0:
+            # Mirror calculate_from_event_ledger's scored-row filter exactly
+            # (metrics.py ~line 81-85): excludes the EOD-synthetic close (no
+            # realized PnL) and any row with a None pnl. LIQ-synthetic rows DO
+            # have a real pnl (booked at the liquidation price) so they stay
+            # scored here, same as in calculate_from_event_ledger.
+            _scored_idx = [
+                i
+                for i, t in enumerate(trades)
+                if t.get("exit_source") != _EOD_SYNTHETIC_MARKER
+                and t.get("pnl_net", t.get("realized_pnl")) is not None
+            ]
+            _sf = BacktestMetrics._safe_float
+            adj_pnls = [
+                _sf(trades[i].get("pnl_net", trades[i].get("realized_pnl")))
+                - _per_trade[i]["cost_usdt"]
+                for i in _scored_idx
+            ]
+
+            if adj_pnls:
+                _wins = [p for p in adj_pnls if p > 0]
+                _losses = [p for p in adj_pnls if p <= 0]
+                _gross_profit = sum(_wins) if _wins else 0.0
+                _gross_loss = abs(sum(_losses)) if _losses else 0.0
+                # Same zero-guard/inf convention as BacktestMetrics.calculate's
+                # profit_factor (metrics.py ~line 370).
+                metrics["profit_factor_haircut"] = (
+                    _gross_profit / _gross_loss
+                    if _gross_loss > 0
+                    else (float("inf") if _gross_profit > 0 else 0)
+                )
+                _n = len(adj_pnls)
+                _win_count = len(_wins)
+                metrics["win_rate_haircut"] = (
+                    _win_count / _n * 100 if _n > 0 else 0
+                )
+
+                if capital > 0:
+                    _returns = [p / capital for p in adj_pnls]
+                else:
+                    _returns = [0.0 for _ in adj_pnls]
+                _avg_return = sum(_returns) / len(_returns) if _returns else 0
+                if len(_returns) > 1:
+                    _variance = sum((r - _avg_return) ** 2 for r in _returns) / (
+                        len(_returns) - 1
+                    )
+                    _std_return = math.sqrt(_variance)
+                else:
+                    _std_return = 0
+                _annual_factor = math.sqrt(365)
+                metrics["sharpe_ratio_haircut"] = (
+                    (_avg_return / _std_return) * _annual_factor
+                    if _std_return > 0
+                    else 0
+                )
+                _negative_returns = [r for r in _returns if r < 0]
+                if _negative_returns:
+                    _downside_variance = sum(r ** 2 for r in _negative_returns) / len(
+                        _returns
+                    )
+                    _downside_std = math.sqrt(_downside_variance)
+                    metrics["sortino_ratio_haircut"] = (
+                        (_avg_return / _downside_std) * _annual_factor
+                        if _downside_std > 0
+                        else 0
+                    )
+                else:
+                    metrics["sortino_ratio_haircut"] = (
+                        float("inf") if _avg_return > 0 else 0
+                    )
+
 
 def _annotate_parity_report(metrics: dict, execution_mode: str, requested: bool) -> None:
     """Record explicit parity-report status without silently claiming approval."""

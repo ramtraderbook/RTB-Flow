@@ -139,6 +139,14 @@ def aggregate_fills_by_order(real_fills: list[dict]) -> list[dict]:
     partial fill of the same order) so the leg-aware pairing branch in
     `pair_and_diff` can consume them. Absent in pre-H4 recordings (both keys
     then hold `None`, same as any other missing field).
+
+    L-agg-None: a fill row with a missing/empty `client_order_id` is EXCLUDED
+    from aggregation, never merged under a shared `None`/`""` key -- without
+    this guard, every coid-less row across the whole session would collapse
+    into a single phantom "order" (summed qty/notional from unrelated fills),
+    silently corrupting VWAP price and downstream pairing. Excluded rows are
+    counted and reported via a loud stderr warning (never silent) so a
+    coid-less capture is visible instead of masquerading as a clean run.
     """
     order_index: dict[str, int] = {}
     orders: list[dict] = []
@@ -147,8 +155,12 @@ def aggregate_fills_by_order(real_fills: list[dict]) -> list[dict]:
     # must report "unknown" (None), never an understated partial sum, so
     # downstream commission-delta reporting doesn't silently mislead.
     commission_unknown: dict[str, bool] = {}
+    excluded_no_coid = 0
     for fill in real_fills:
         coid = fill.get("client_order_id")
+        if not coid:
+            excluded_no_coid += 1
+            continue
         qty = float(fill.get("last_qty") or 0.0)
         px = float(fill.get("last_px") or 0.0)
         commission = fill.get("commission")
@@ -187,6 +199,15 @@ def aggregate_fills_by_order(real_fills: list[dict]) -> list[dict]:
         notional_sum = order.pop("_notional_sum")
         order["last_qty"] = qty_sum
         order["last_px"] = (notional_sum / qty_sum) if qty_sum else 0.0
+
+    if excluded_no_coid:
+        print(
+            f"WARNING: aggregate_fills_by_order excluded {excluded_no_coid} fill row(s) "
+            "with a missing/empty client_order_id -- these are NOT merged into any "
+            "order and are dropped from pairing entirely (fail-loud, never a silent "
+            "phantom-order merge).",
+            file=sys.stderr,
+        )
 
     return orders
 
