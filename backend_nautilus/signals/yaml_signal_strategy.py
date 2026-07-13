@@ -3248,7 +3248,20 @@ class YAMLSignalStrategy(Strategy):
         # to skip when the SL itself is the exit reducing the position (a full
         # 100% close fires PositionClosed, not Changed; the guard is defensive).
         # No-op in default (non-bracket) mode where `_bracket_sl_id` is None.
-        if self._pending_native_exit_reason != "stop_loss":
+        #
+        # BLOCKER FIX (JD r2, 3rd stale consumer of PR #225 FIX G): a
+        # trailing-RAISED SL now labels its exit reason "trailing_stop" (not
+        # "stop_loss"). A multi-slice trailing-SL fill fires one PositionChanged
+        # per slice; if this guard only skipped "stop_loss", each intermediate
+        # slice would call `_resize_bracket_sl_to_remaining` — a modify_order on
+        # the SAME SL order that is MID-FILL — shrinking it to the not-yet-final
+        # remainder and UNDER-closing, stranding a residual with NO stop that
+        # rides to max_hold/EOD (same fidelity-break class as the overfill bug).
+        # The SL-is-the-exit skip must therefore treat BOTH terminal-SL labels
+        # identically. NOTE: the reason-label has now proven fragile 3 separate
+        # times (finalize tuple, intended_price, this guard); any FUTURE
+        # SL-terminal exit reason MUST be added to this tuple too.
+        if self._pending_native_exit_reason not in ("stop_loss", "trailing_stop"):
             self._resize_bracket_sl_to_remaining(position.get("quantity"))
 
         exit_cid = open_trade.get("exit_client_order_id")
