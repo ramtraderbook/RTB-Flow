@@ -1,9 +1,11 @@
 """VwapMultiperiodActor — NautilusTrader Actor for MultiPeriodVWAPCalculator.
 
 Wall-clock discipline:
-- vwap_multiperiod.py:327 has datetime.now() fallback in update_with_trade() for now_s.
-  Dead path in Actor: always passes trade_timestamp_ms > 0.
-- vwap_multiperiod.py:471 has datetime.now() fallback in get_indicators() for now_s.
+- update_with_trade() (vwap_multiperiod.py) raises MissingSimTimeError instead of
+  falling back to a wall-clock now_s when trade_timestamp_ms is missing/zero and no
+  prior sim-time exists. Dead path in Actor: always passes trade_timestamp_ms > 0.
+- get_indicators() (vwap_multiperiod.py) raises MissingSimTimeError instead of
+  falling back to a wall-clock now_s when _last_ts_s <= 0.
   Dead path in Actor: _last_ts_s always set after first trade or 1D bar close.
 - initialize() and update_daily() (async, REST-based) are NEVER called in Actor.
   CRITICAL: _weekly_start and _monthly_start must be set to NON-NULL UTC datetimes in the
@@ -32,13 +34,16 @@ Weekly/monthly rollover:
 - Resets: semiannual at Jan-1 / Jul-1 UTC (halfyear key change), annual at Jan-1 UTC
   (year key change) — mirrors VWAPActor's 1D-bar-driven 1m/6m/1y update pattern.
 
-Published keys (48):
+Published keys (60):
 - Values (4): vwap_weekly, vwap_monthly, vwap_semiannual, vwap_annual
 - Deviations (4): vwap_{p}_dev
 - Positions (4): vwap_{p}_position
 - SD bands (16): vwap_{p}_{1,2}sd_{upper,lower}
 - Taps (4): vwap_{p}_tap
 - Band taps (16): vwap_{p}_{1,2}sd_{upper,lower}_tap
+- p1b-vwap-events reclaim/stretch/slope (12 — 3 keys x 4 periods, 9 of which
+  are new in this change): vwap_{p}_{reclaim,stretch,slope} for p in
+  {weekly, monthly, semiannual, annual}
 """
 from __future__ import annotations
 
