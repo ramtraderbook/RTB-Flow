@@ -1,5 +1,7 @@
 # Indicator Stream Cache
 
+> **⚠️ ARCHIVADO — motor LEGACY.** Este doc describe el Indicator Stream Cache del motor `backend/` (en retiro). El cache canónico para hunt de edge es el Cribado Nautilus → ver `docs/NAUTILUS_BACKTESTER_USAGE.md`. Se conserva solo como referencia histórica.
+
 Sistema de cacheo del stream de indicadores para evaluar miles de strategies sin recomputar todo desde cero en cada una.
 
 ## Para qué sirve

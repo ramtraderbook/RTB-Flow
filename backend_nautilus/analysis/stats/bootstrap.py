@@ -9,6 +9,32 @@ Determinismo (design.md §5): esta funcion NUNCA instancia su propio
 `numpy.random.Generator` — consume el que le pasa el caller (`runner.py`,
 que crea UN solo `default_rng(seed)` y lo hila secuencialmente por
 bootstrap -> montecarlo). Esto es un requisito duro para A7.
+
+G3 (MEDIUM, judgment-day) — LIMITACIONES ESTADISTICAS EXPLICITAS de este
+metodo (mismo estandar de honestidad que `stats/pbo.py`):
+
+1. **i.i.d. resampling destruye autocorrelacion**: el resample con
+   reemplazo (`rng.integers(0, n, size=n)`) trata cada trade como
+   independiente e identicamente distribuido. Si los returns reales tienen
+   correlacion serial (clustering de regimen, rachas de wins/losses), este
+   supuesto es FALSO, y los intervalos de confianza resultantes son
+   ANTI-CONSERVADORES — mas angostos de lo que deberian ser, subestimando
+   la incertidumbre real.
+2. **`maxdd_ci_*` es un estimando DISTINTO al `observed_maxdd`**: cada
+   resample REORDENA los trades al azar (pierde el orden temporal real),
+   asi que el drawdown maximo de cada path resampleado mide algo diferente
+   del drawdown maximo de la secuencia REAL observada (que es un unico
+   camino, no reordenable). El CI de maxdd es sobre una distribucion de
+   *paths sinteticos reordenados*, no una re-estimacion del mismo camino
+   secuencial que ya se observo.
+3. **Metodo percentil simple (sin BCa/correccion de sesgo)**: los limites
+   `[2.5, 97.5]` de `numpy.percentile` no aplican ninguna correccion de
+   sesgo ni de aceleracion (BCa) — pueden estar desplazados cuando la
+   distribucion bootstrap es asimetrica.
+
+Un block-bootstrap (que preserva bloques contiguos de trades para retener
+algo de la autocorrelacion) es un follow-up DIFERIDO y documentado, no
+implementado en este modulo.
 """
 
 from __future__ import annotations

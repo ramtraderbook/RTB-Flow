@@ -22,7 +22,7 @@ import math
 
 import numpy as np
 
-from backend_nautilus.analysis.contracts import OverfitStats
+from backend_nautilus.analysis.contracts import OverfitStats, RobustnessInputError
 
 _EULER_MASCHERONI = 0.5772156649015329
 
@@ -110,13 +110,25 @@ def run_dsr(returns: np.ndarray, n_trials: int) -> OverfitStats:
         n_trials: cantidad DECLARADA de trials/configs probados — REQUERIDO,
             sin default (ver docstring del modulo). Se ecoa sin modificar.
     """
+    # G11 (defensive) — a NaN/Inf in returns would silently poison
+    # mean/std/skew/kurtosis and the DSR formula downstream. Fail loud here,
+    # before any statistic is computed (mirrors stats/pbo.py's same guard).
+    if not np.all(np.isfinite(returns)):
+        raise RobustnessInputError(
+            "run_dsr: returns must be all finite (no NaN/Inf) — a non-finite "
+            "value would silently poison mean/std/skew/kurtosis and DSR."
+        )
+
     n = int(returns.size)
 
     if n < 3:
         # Guard: skew/kurtosis y el termino de degradacion necesitan n>=3.
+        # G9 (LOW): sharpe_per_obs must be None here, NOT the raw mean —
+        # `dsr` is already None in this branch; reporting a bare mean under
+        # the "sharpe_per_obs" name would mislabel it as a Sharpe ratio.
         return OverfitStats(
             n_trials=int(n_trials),
-            sharpe=float(np.mean(returns)) if n > 0 else 0.0,
+            sharpe_per_obs=None,
             skew=0.0,
             kurtosis=0.0,
             dsr=None,
@@ -141,7 +153,15 @@ def run_dsr(returns: np.ndarray, n_trials: int) -> OverfitStats:
     m4 = float(np.mean(central**4))
 
     skew = m3 / (m2**1.5) if m2 > 0 else 0.0
-    kurtosis = m4 / (m2**2) if m2 > 0 else 0.0  # Fisher: excess = kurtosis - 3
+    # G7 (LOW, regression trap): `kurtosis` here is RAW (Pearson) kurtosis;
+    # normal == 3.0. The DSR denominator below uses `(kurtosis - 1) / 4 =
+    # Var(y^2)` — do NOT "fix" this to `(kurtosis - 3) / 4` (Fisher excess);
+    # that is the WRONG term here and inflates DSR (verified by Monte-Carlo
+    # of Var(SR_hat)). This comment previously read "Fisher: excess =
+    # kurtosis - 3" right next to this RAW assignment, which reads as an
+    # instruction to subtract 3 — it never was; the denominator term below
+    # is correct as written.
+    kurtosis = m4 / (m2**2) if m2 > 0 else 0.0
 
     # G4 (judgment-day round 1) — honest floor: n_trials in {0, 1} makes
     # z_a/z_b saturate to -inf, which saturates dsr to 1.0 regardless of the
@@ -151,7 +171,7 @@ def run_dsr(returns: np.ndarray, n_trials: int) -> OverfitStats:
     if n_trials < 2:
         return OverfitStats(
             n_trials=int(n_trials),
-            sharpe=float(sr),
+            sharpe_per_obs=float(sr),
             skew=float(skew),
             kurtosis=float(kurtosis),
             dsr=None,
@@ -162,8 +182,15 @@ def run_dsr(returns: np.ndarray, n_trials: int) -> OverfitStats:
         )
 
     # SR* (psr_benchmark): Sharpe maximo esperado bajo la nula, dado n_trials
-    # trials independientes (Bailey-LdP). Var_SR aproximado analiticamente
-    # (design.md §4c) — unico track observado, no dispersion empirica de trials.
+    # trials independientes (Bailey-LdP), en la MISMA escala per-observation
+    # que `sr`/`sharpe_per_obs` (NUNCA anualizada — ver OverfitStats
+    # docstring, G2). G6 (MEDIUM->LOW): `var_sr` es la varianza de muestreo
+    # ANALITICA de un solo track bajo la nula (aproximacion conservadora de
+    # Bailey-LdP), NO la dispersion EMPIRICA del Sharpe observada a traves
+    # de los trials reales del optimizador (eso requeriria la matriz de
+    # trials — insumo de Familia B, ver stats/pbo.py). Bajo Sharpes de
+    # trials dispersos, esta aproximacion puede SUB-deflacionar (DSR
+    # levemente optimista) respecto de usar la dispersion empirica real.
     var_sr = 1.0 / (n - 1) if n > 1 else 0.0
     z_a = _norm_ppf(1.0 - 1.0 / n_trials) if n_trials > 0 else -math.inf
     z_b = _norm_ppf(1.0 - 1.0 / (n_trials * math.e)) if n_trials > 0 else -math.inf
@@ -183,7 +210,7 @@ def run_dsr(returns: np.ndarray, n_trials: int) -> OverfitStats:
 
     return OverfitStats(
         n_trials=int(n_trials),
-        sharpe=float(sr),
+        sharpe_per_obs=float(sr),
         skew=float(skew),
         kurtosis=float(kurtosis),
         dsr=float(dsr_value),

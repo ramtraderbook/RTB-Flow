@@ -162,6 +162,52 @@ def test_trade_returns_equals_pnl_net_over_initial_capital():
     np.testing.assert_array_equal(returns, known_expected)
 
 
+# ── G8 (LOW, judgment-day) — initial_capital must be guarded > 0 ───────────
+
+
+def _write_fixture_with_capital(tmp_path, capital) -> str:
+    trades_path = tmp_path / "trades.json"
+    metrics_path = tmp_path / "metrics.json"
+    equity_path = tmp_path / "equity.json"
+
+    trades_path.write_text("[]", encoding="utf-8")
+    metrics_path.write_text(
+        json.dumps(
+            {
+                "strategy": "bad_capital_run",
+                "capital": capital,
+                "execution_mode": "nautilus_trade_fill",
+                "validation_status": "VALIDATED",
+            }
+        ),
+        encoding="utf-8",
+    )
+    equity_path.write_text("[]", encoding="utf-8")
+    return str(tmp_path)
+
+
+def test_loader_rejects_zero_capital(tmp_path):
+    source_dir = _write_fixture_with_capital(tmp_path, 0.0)
+    with pytest.raises(RobustnessInputError):
+        load_run(source_dir)
+
+
+def test_loader_rejects_negative_capital(tmp_path):
+    source_dir = _write_fixture_with_capital(tmp_path, -100.0)
+    with pytest.raises(RobustnessInputError):
+        load_run(source_dir)
+
+
+def test_trade_returns_rejects_non_positive_capital():
+    """G8 defensive guard: trade_returns must fail loud (RobustnessInputError),
+    never silently sign-flip or raise a raw ZeroDivisionError."""
+    inputs = load_run(FIXTURE_DIR)
+    with pytest.raises(RobustnessInputError):
+        trade_returns(inputs.trades, 0.0)
+    with pytest.raises(RobustnessInputError):
+        trade_returns(inputs.trades, -50.0)
+
+
 def test_trade_returns_nets_out_haircut_cost_usdt(tmp_path):
     """WU3 (H-c): trade_returns must be (pnl_net - haircut_cost_usdt) / capital,
     strictly LESS than the raw pnl_net/capital basis when haircut > 0."""

@@ -91,13 +91,13 @@ Estos no son indicadores "simples" (como VWAP). Son **señales derivadas**: perc
 Indicadores técnicos built-in de NautilusTrader (`TechnicalIndicatorsActor`,
 `backend_nautilus/indicators/technical/`). **Net-new en Nautilus, sin counterpart
 legacy** → la parity cross-engine es N/A. Se computan sobre bar closes de los 5 TFs
-(solo aggTrades/bars; **cero setup**, Tier 1). Publican 26 keys × 5 TFs = 130 registry
+(solo aggTrades/bars; **cero setup**, Tier 1). Publican 30 keys × 5 TFs = 150 registry
 entries (incluye `adx_{tf}`, `macd_signal_{tf}`, `macd_hist_{tf}` — ver Módulo 3.3.1
 más abajo). Advertidos en `backend/llm/semantic_catalog.yaml` bajo la sección top-level
 `technical:` con familias **type-specific** `technical_momentum` / `technical_volatility`
 / `technical_trend` (NO la family orderflow `market_structure`), **excepto la única
 key que nunca inicializa en ventanas realistas** (`ema_1D_200`, ver más abajo), que
-está OMITIDA del catálogo → 129 keys advertidas de las 130.
+está OMITIDA del catálogo → 149 keys advertidas de las 150.
 
 **Familias (reemplazar `{tf}` con 5m/15m/1h/4h/1D):**
 

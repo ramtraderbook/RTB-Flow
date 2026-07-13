@@ -42,6 +42,15 @@ from backend_nautilus.analysis.wfo.contracts import (
     WfoRunIdentity,
 )
 
+# G10 (LOW/policy, judgment-day) — the pre-existing `dsr <= 0.6` gate could
+# only ever DOWNGRADE a verdict (PASS -> WARNING), never FAIL it outright —
+# an asymmetry that let a catastrophically low DSR (strong overfit evidence)
+# coexist with a clean decay-based PASS/WARNING. Policy: dsr <= 0.2 implies
+# >=80% chance the observed edge is noise under Bailey-LdP's deflation — a
+# hard-fail floor, applied AFTER computing dsr and gated on `dsr is not
+# None` so fixed-param runs (dsr always None) are never affected.
+DSR_HARD_FAIL_MAX = 0.2
+
 
 def build_report(
     fold_results: list[FoldResult],
@@ -155,6 +164,13 @@ def build_report(
     # verdict that would otherwise be PASS is not a clean PASS.
     if decay_incomplete and verdict == "PASS":
         verdict = "WARNING"
+
+    # G10 (LOW/policy, judgment-day) — hard-fail floor: a catastrophically
+    # low DSR (<= DSR_HARD_FAIL_MAX) OVERRIDES whatever PASS/WARNING the
+    # decay math produced above. Gated on `dsr is not None` so a fixed-param
+    # run (dsr always None) is never affected by this policy.
+    if dsr is not None and dsr <= DSR_HARD_FAIL_MAX:
+        verdict = "FAIL"
 
     return WfoReport(
         schema_version=SCHEMA_VERSION,

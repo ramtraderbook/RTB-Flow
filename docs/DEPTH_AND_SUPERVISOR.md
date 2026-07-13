@@ -882,3 +882,55 @@ python -m pytest backend/tests/test_supervisor_reliability.py -v   # todos los c
 python -m pytest backend/tests/test_data_downloader.py -v          # regresión targeted
 python -m pytest backend/tests/test_depth_hf_recorder.py -v
 ```
+
+---
+
+## Pendientes abiertos de supervisor (rescatados de auditorías 15H)
+
+> Rescatados del Addendum de `docs/archive/SUPERVISOR_15H_CONNECTION_AUDIT.md` antes de
+> archivarlo. Son los residuales que quedaron **abiertos** tras el ciclo de higiene (H2/H3/H4
+> ya mergeados y validados en producción). Ninguno bloquea operar; endurecen observabilidad y
+> robustez para que la próxima anomalía real sea legible.
+
+- **H5 — El resync periódico del DOM (cada 60 s) puede congelar el event loop.** El único stall
+  real de la corrida estable (**1.268 ms**) coincidió exacto con `Libro DOM re-sincronizado desde
+  REST (periódico 60s)`: el `get_depth(limit=1000)` de httpx + reprocesamiento del book corren en
+  el loop. Es 1 de ~330 resyncs (raro), pero es una operación de rutina cada minuto que toca el
+  loop y puede, bajo latencia de red, freezarlo >1 s. **Solución:** mover el `get_depth` REST y el
+  rebuild del book fuera del event loop (a un executor), igual que el fix B3/B4 hizo con el
+  snapshot.
+
+- **H6 — El endpoint de salud subreporta stalls (`eventloop_monitor` vs `[LOOP-LAG]`).**
+  `/api/health/hot-path.eventloop.max_lag_ms` reportó **155 ms** en la misma ventana en que el
+  `[LOOP-LAG]` capturó **1.268 ms** — los dos medidores discrepan por casi 10×. Si el gate de
+  degradación (`healthy=False` a >5 s) se apoya en el monitor que no ve estos picos, un stall real
+  podría no disparar la alarma. **Solución:** reconciliar ambos medidores o alimentar el gate con
+  el mismo muestreo que `[LOOP-LAG]`; documentar qué mide cada uno.
+
+- **H7 — El barrido de tmp huérfanos (fix W3) tiene un punto ciego.**
+  `backend/recorder/depth_l2_raw_recorder.py` hace `os.listdir(fpath)` donde `fpath` es siempre un
+  **day-dir** (`diff/2026-07-07/`). Un tmp huérfano en la **raíz** de `diff/` (residuo del layout
+  pre-shard) nunca se barre. Se encontró uno real: `diff/tmp109ssw5k.parquet`, 0 bytes, de hace 3
+  días, por encima del umbral de 1 día que debería haberlo eliminado. Benigno (0 B), pero es
+  exactamente el residuo que W3 pretendía limpiar (sigue presente en la 2.ª corrida). **Solución:**
+  el barrido debe escanear también la raíz de `diff/`/`checkpoint/`, no solo los day-dirs.
+
+- **H8 — Ruido de log: la desconexión normal de un cliente frontend imprime traceback crudo.**
+  Cada vez que un cliente frontend (navegador) cierra su WS, `websockets` imprime un traceback de
+  ~25 líneas al `backend.log`, seguido de `Cliente WS desconectado`. Es un evento rutinario que
+  parece un error e infla el conteo de `grep Traceback`. **Solución:** capturar el cierre limpio
+  del cliente y loguear una sola línea, no el stack.
+
+- **H9 — Puntos ciegos de instrumentación.** (a) **No existe contador de reconexiones/desconexiones
+  WS** en ningún endpoint; solo `reconnect_delay_s` y `connected` — hoy solo se puede derivar
+  contando líneas de log. (b) **No hay `last_success`/`last_error` por poller REST** (OI 60 s,
+  top-traders 5 min, OB depth 30 s); su salud solo se infiere de la edad de freshness. (c)
+  **`forceOrder` (liquidaciones) no tiene tracking de freshness** — es el único stream crítico sin
+  vigilancia de staleness. **Solución:** exponer contadores de reconexión y `last_success`/
+  `last_error` por poller en `/health/hot-path`, y sumar `forceOrder` al `FreshnessTracker`.
+
+> **Contexto de fondo (H1, no es follow-up de código):** la prioridad estructural #1 sigue siendo
+> mover la operativa 24/7 fuera de una laptop con sleep (un VPS/servidor sin suspensión, o prohibir
+> el sleep + watchdog externo con auto-arranque on-wake). Una suspensión del host tumba todo el
+> stack, incluido el propio supervisor. Se mitigó desactivando la suspensión automática durante las
+> auditorías, pero la solución de fondo es de infraestructura, no de este repo.

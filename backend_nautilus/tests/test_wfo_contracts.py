@@ -122,7 +122,7 @@ def test_fold_result_defaults_omitted_fields():
 def test_fold_result_optimize_shape_populated():
     stats = OverfitStats(
         n_trials=12,
-        sharpe=0.4,
+        sharpe_per_obs=0.4,
         skew=0.1,
         kurtosis=3.0,
         dsr=0.71,

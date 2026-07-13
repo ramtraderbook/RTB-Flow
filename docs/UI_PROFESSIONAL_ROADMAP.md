@@ -261,4 +261,4 @@ para todo lo nuevo (Legacy solo mantenimiento); retención inteligente del L2 ra
   [TapeFlow](https://github.com/ianfigueroa/TapeFlow),
   [order-book-heatmap](https://github.com/Elenchev/order-book-heatmap).
 - Guía de estilo interna: `docs/FRONTEND_STYLE_GUIDE.md` (paleta semántica por TF — OBLIGATORIA).
-- Layout actual: `frontend/src/pages/TradingPage.jsx` (grid de 5 columnas).
+- Layout actual: `frontend/src/pages/TradingPage.tsx` (grid de 5 columnas).

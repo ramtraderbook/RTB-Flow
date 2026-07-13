@@ -705,80 +705,19 @@ but every default keeps it inert.
 | Mainnet execution client wired and smoke-tested (CI, no network) | ✅ Implemented — `backend_nautilus/tests/test_mainnet_execution_gate.py`, `test_reconcile_real_state.py` |
 | Explicit operator enable (separate from testnet enable) | ✅ Implemented — `MAINNET_EXEC_ENABLED`/`MAINNET_EXEC_DRY_RUN`, strictly separate from `TESTNET_*` |
 
-### Arming path (CLI-only — HTTP can never arm mainnet)
+### Arming mechanism (fuente única: `docs/NAUTILUS_STATUS.md` §4.3)
 
-Mainnet execution is reached exclusively via a local CLI invocation of
-`scripts/run_live_nautilus.py` combined with operator-set environment variables.
-No FastAPI endpoint accepts a parameter that arms mainnet mode: `POST
-/api/nautilus/live/start` only accepts `mode: "paper"` (default, no flag appended)
-or `mode: "testnet"` (`--testnet-exec` appended); any other `mode` value
-(`"real"`, `"mainnet"`, etc.) is refused with HTTP 400/422 before any subprocess
-is spawned.
+> El detalle completo de los **5 gates fail-closed** (3 dentro de `assert_mainnet_safe`,
+> 2 en el call site de `run_live_nautilus.py`), las **env vars `MAINNET_*`** (defaults,
+> separación estricta MAINNET_*/TESTNET_*), los **CLI flags** (`--real`/`--mainnet-exec`,
+> `--confirm-mainnet`, `--session-id` requerido), el requisito **CLI-only** (HTTP nunca puede
+> armar mainnet) y la **reconciliación fail-closed** vive en `docs/NAUTILUS_STATUS.md` §4.3
+> (fuente única). No duplicar acá para evitar drift.
 
-**CLI flags** (`scripts/run_live_nautilus.py`):
-- `--real` / `--mainnet-exec` — aliases, both set `dest=mainnet_exec`. Mutually
-  exclusive with `--testnet-exec` (`parser.error` if both are set).
-- `--confirm-mainnet <token>` — must match `MAINNET_CONFIRM_TOKEN` env var, or the
-  process hard-exits with code 2 before building any `TradingNode`.
-- `--session-id <id>` — **REQUIRED** for the mainnet lane. Without it the runner
-  refuses to start: `_resolve_session_paths` falls back to the legacy singleton
-  files (shared with the default paper session) when `--session-id` is absent,
-  and mainnet state/snapshot/kill-switch files must never collide with paper's.
-  Paper/testnet may still omit it (backward-compat).
-
-**Env vars** (`backend_nautilus/live/config.py` + `run_live_nautilus.py`):
-- `MAINNET_EXEC_ENABLED` (default `false`) — master off-switch.
-- `MAINNET_EXEC_DRY_RUN` (default `true`) — logs intent only; `false` is required
-  for actual submission.
-- `MAINNET_MAX_POSITION_USDT` (default `100`, vs testnet's `500`).
-- `MAINNET_MAX_DAILY_LOSS_USDT` (default `25`, vs testnet's `50`).
-- `MAINNET_MAX_LEVERAGE` (default `3`, vs testnet's `20`).
-- `MAINNET_USE_REDUCE_ONLY` (default `true`).
-- `MAINNET_EVIDENCE_PATH` (default `logs/mainnet_evidence.json`).
-- `MAINNET_MIN_TESTNET_SESSIONS` (default `20` — operator-set; the gate never
-  pins this number in code, it only reads whatever the operator configures).
-- `MAINNET_CONFIRM_TOKEN` — no default; operator must set it explicitly.
-- Real keys: `BINANCE_API_KEY` / `BINANCE_API_SECRET` (read only in the mainnet
-  branch, never falling back to `BINANCE_FUTURES_TESTNET_*`). A startup
-  mis-provisioning guard aborts if any `BINANCE_FUTURES_TESTNET_*` value equals
-  the resolved mainnet key/secret.
-
-### Canonical 5-gate fail-closed chain (3 inside `assert_mainnet_safe`, 2 at the call site)
-
-This is the canonical framing for this project — other docs/code comments saying
-"4 gates", or describing the confirm-token check as living inside
-`assert_mainnet_safe`, are describing an earlier/inconsistent wording; the
-`execution_gate.py` module docstring is the code-level source of truth.
-
-**Gates 1-3 — pure config checks INSIDE `assert_mainnet_safe(environment,
-evidence_path, min_sessions)`** (`backend_nautilus/live/execution_gate.py`), called
-immediately before `TradingNode` build in the mainnet branch:
-
-1. `environment` resolves to `LIVE`/mainnet (not `TESTNET`, not `None`) — else `sys.exit(2)`.
-2. `MAINNET_EXEC_ENABLED == "true"` — else `sys.exit(2)`.
-3. `validate_mainnet_evidence(evidence_path, min_sessions)` returns `True` — reads the
-   JSON evidence artifact at `MAINNET_EVIDENCE_PATH` (schema:
-   `{"sessions": [{"net_pnl_usdt": float, "ended_at": str, "mode": "testnet"}, ...]}`).
-   Only sessions with `"mode": "testnet"` are counted (a `"mainnet"`/`"backtest"`/missing
-   `mode` entry is rejected outright — this gate accepts sustained TESTNET track record
-   only). Requires `net_positive_count >= max(MAINNET_MIN_TESTNET_SESSIONS, 1)`.
-   `MAINNET_MIN_TESTNET_SESSIONS <= 0` is treated as a mis-configuration and NEVER
-   auto-passes. Missing file, malformed JSON, wrong `mode`, or insufficient sessions →
-   `sys.exit(2)`.
-
-**Gates 4-5 — enforced at the runner call site (`scripts/run_live_nautilus.py`), NOT
-inside `assert_mainnet_safe`, strictly after gates 1-3 pass:**
-
-4. `check_mainnet_confirm_token(args.confirm_mainnet, MAINNET_CONFIRM_TOKEN)` — a
-   constant-time comparison (`hmac.compare_digest`) that returns `False` (never `True`)
-   if either value is missing/empty. Mismatch or missing token → `sys.exit(2)` before
-   any client is built.
-5. `MAINNET_EXEC_DRY_RUN` handling: unless explicitly `"false"`, the gate stays
-   `dry_run=True` (zero orders) — a safe pass-through, not an exit. Only
-   `MAINNET_EXEC_DRY_RUN=false` arms real order submission.
-
-No gate failure ever logs `BINANCE_API_KEY`/`BINANCE_API_SECRET` values — only
-which gate failed.
+Lo que importa para el **ladder de promoción** en este paso: mainnet solo se alcanza vía CLI
+local con env vars del operador (ningún endpoint HTTP arma mainnet), y armar el carril requiere,
+además de todos los defaults invertidos, evidencia sostenida de testnet más un enable manual
+multi-paso. Ver el runbook secuencial abajo.
 
 ### Operator runbook (once genuinely ready)
 
@@ -793,24 +732,12 @@ which gate failed.
 4. Run `run_live_nautilus.py --real --confirm-mainnet <token> --session-id <unique-id> ...`
    (or `--mainnet-exec`, same flag). `--session-id` is REQUIRED for mainnet — the
    process refuses to start without it (see CLI flags above).
-5. **Restart reconciliation is FAIL-CLOSED, not resume.** On a mainnet restart,
-   `_reconcile_real_state` attempts a portfolio read BEFORE `node.run()` — at that
-   point Nautilus has not yet run venue/account reconciliation, so the read is not
-   a trustworthy signal of the true exchange state. Consequently:
-   - **Any persisted open position on restart** (mid-trade restart) makes the
-     runner **refuse to arm**: it raises `RealReconciliationRefusedError`, logs a
-     CRITICAL, writes a best-effort diagnostic snapshot
-     (`status: "reconciliation_refused"`, `reason`, `persisted_position`,
-     `portfolio` state) to the session's snapshot file, and hard-exits with
-     `sys.exit(2)` — all strictly before `node.run()`.
-   - The same anomaly (no persisted position but the unreliable pre-run read
-     reports OPEN) also refuses to arm.
-   - The ONLY case that arms automatically is a genuinely clean fresh start (no
-     persisted position, pre-run read flat).
-   - The operator must manually flatten/verify the real position on the exchange
-     (or start a fresh session) before the node may arm again.
-   - **Real mid-trade resume** (a trustworthy post-`node.run()` venue
-     reconciliation) is a documented **Step-5 follow-up**, not implemented today.
+5. **Restart reconciliation is FAIL-CLOSED, not resume.** On a mainnet restart the
+   runner **refuses to arm** if any position is persisted (or the unreliable pre-`node.run()`
+   read reports OPEN); only a genuinely clean fresh start arms. The operator must manually
+   flatten/verify on the exchange (or start a fresh session) first. Full mechanism (why the
+   pre-run read is untrustworthy, `RealReconciliationRefusedError`, diagnostic snapshot,
+   `sys.exit(2)`, and the deferred mid-trade resume follow-up) → `docs/NAUTILUS_STATUS.md` §4.3.
 
 **Fidelity note:** this lane is a no-op in backtest — never imported/instantiated
 during `BacktestEngine` runs, same category as the testnet exit-rejection
@@ -823,36 +750,14 @@ above) remain mandatory gates outside of what code alone can enforce.
 
 ### Known limitations — read before you arm real capital
 
-None of these block the gated-off module from shipping — they are honest gaps to
-close/review before flipping `MAINNET_EXEC_ENABLED=true` with real money:
-
-- **`account_status.connected` is kernel liveness, not per-socket venue health.**
-  The publisher reads `node.is_running` (Nautilus kernel liveness) as the
-  `connected` signal — it is NOT a per-socket check of the Binance venue
-  connection. During a WS reconnect window the snapshot can report `connected`
-  while the underlying market/exec data is stale. Cross-check with the
-  snapshot's own freshness/heartbeat fields, don't trust `connected` alone.
-- **`balance`/`equity` and the daily-loss kill-switch baseline are the
-  strategy's INTERNAL ledger, not a real-account query.** They come from the
-  strategy's own accounting (native trade ledger / paper capital tracking), not
-  from a live Binance account-balance API call. Fees, funding payments, and
-  partial-fill slippage on the real exchange can diverge from this internal
-  number over time. Querying the real account balance directly is a Step-5
-  follow-up, not implemented today.
-- **The FastAPI live API has NO authentication and must never be bound beyond
-  loopback.** `mode=testnet` over HTTP can still spawn a real testnet-market-data
-  session (see `_ALLOWED_START_MODES` in `live_routes.py`); only mainnet arming
-  is HTTP-unreachable (CLI + `--confirm-mainnet` only). Exposing this API beyond
-  `127.0.0.1` would let an unauthenticated caller start/stop/flatten sessions.
-- **`logs/mainnet_evidence.json` is operator-curated, not independently
-  verified.** `validate_mainnet_evidence` only validates shape/`mode`/count — it
-  has no cryptographic tie to real recorded testnet sessions. An operator (or a
-  bug) could hand-edit the file to satisfy the gate. Deriving it programmatically
-  from `logs/sessions/*/snapshot.json` is a recommended hardening, not implemented
-  today.
-- **Real mid-trade restart reconciliation is refuse-to-arm, not resume** (see the
-  runbook step above) — any real position open when the process crashes/restarts
-  requires manual operator intervention before the node can arm again.
+> Las limitaciones conocidas (`account_status.connected` = liveness del kernel y no salud
+> del socket del venue; `balance`/`equity` y el baseline del kill-switch = ledger INTERNO de
+> la estrategia, no consulta real de cuenta; la API FastAPI de live SIN autenticación —
+> nunca exponer más allá de loopback; `logs/mainnet_evidence.json` operator-curated sin atadura
+> criptográfica; reconciliación real mid-trade = refuse-to-arm, no resume) están documentadas
+> en detalle en `docs/NAUTILUS_STATUS.md` §4.3 (fuente única). Todas son gaps honestos a revisar
+> antes de flipear `MAINNET_EXEC_ENABLED=true` con capital real; ninguna bloquea el merge del
+> módulo gateado. No duplicar acá para evitar drift.
 
 **Reference:** `docs/NAUTILUS_STATUS.md` §4.3. Spec:
 `openspec/changes/paso8-real-execution-cockpit/specs/mainnet-execution-safety/spec.md`.

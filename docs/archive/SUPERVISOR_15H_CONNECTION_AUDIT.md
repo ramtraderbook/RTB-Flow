@@ -175,3 +175,75 @@ aguja no están en el código del trading, sino en dos frentes:
 
 Nada de esto bloquea operar. Todo esto hace que, cuando algo falle de verdad, el operador lo vea
 a tiempo y con la causa correcta.
+
+---
+
+# Addendum — Segunda auditoría de 15 h (post-fix, corrida COMPLETA)
+
+**Ventana:** 2026-07-11 17:43 → 2026-07-12 04:49 UTC. **15 h completas** (16,1 h de uptime del
+backend, sin un solo reinicio). A diferencia de la primera corrida (cortada a las ~9,6 h por la
+suspensión del host, ver H1), esta **completó las 15 h** — el operador desactivó la suspensión
+automática, validando en vivo la mitigación de H1.
+
+Esta corrida arrancó desde el `master` con los fixes de higiene (H2/H3/H4) mergeados, así que es a
+la vez (a) una segunda auditoría de estabilidad y (b) la **validación en producción de esos fixes**.
+
+## Resultado — validación completa, sin caídas
+
+| Métrica (963 muestras, 15 h) | Resultado |
+|---|---|
+| Salud | **961/963 = 99,8 % `healthy`** (los 2 restantes = la ventana de 6 s de una desconexión WS) |
+| Reinicios del backend | **0** en 16,1 h de uptime |
+| Conexión Binance | 1 desconexión, recuperada limpia (ver abajo); reconnect_delay siempre 5 s |
+| Integridad del book (DOM) | **cero gaps, cero invalidaciones** de `pu→last_u` en 15 h |
+| Recorder L2 | **567.597 diffs, cero drops, cero errores de tap** |
+| Data en disco | 1.220 shards, 721.908 filas — **cero corruptos** |
+| RSS | plano **226–302 MB** en 16 h (fuga de heap confirmada muerta bajo carga sostenida) |
+| Stalls del loop (≥500 ms) | **1** (710 ms, I/O SQLite, aislado) |
+| Recycles / aborts / forced / cooldowns | **0 / 0 / 0 / 0** |
+
+## Los tres fixes de higiene, validados en producción
+
+- **H2 (contador por sesión):** el `status` mostró **`Reinicios: 0 en esta sesión (histórico: 20)`**
+  durante toda la corrida; el state confirma `session_restart_count=0`. El display dejó de mentir.
+- **H3 (rotación real):** al arrancar, `backend.log` rotó (la mezcla de 2 días previos quedó en
+  `.log.1`); el archivo activo abarcó **una sola sesión** (17:43 → 04:49) en vez de acumular
+  historia. `supervisor.log` rotó al boot con el banner `NUEVA SESIÓN DEL SUPERVISOR` grep-able.
+- **H4 (aislamiento de tests):** sin líneas sintéticas de emergencia en el log de producción
+  durante toda la corrida (la contaminación de la sesión 1 no reapareció).
+
+## Evento de conexión — desconexión de Binance manejada de manual
+
+A las **20:03:38** Binance cerró el socket sin frame de cierre (`no close frame received`). Cadena
+de recuperación, íntegra:
+1. Detección inmediata → reconexión programada a 5 s.
+2. Durante los ~6 s de caída, el `FreshnessTracker` marcó `aggTrade` stale y el `ExitManager`
+   degradó a **solo `context_invalidation`** — el sistema **no tomó ni una decisión con precio no
+   confiable**.
+3. **20:03:44** reconectado a ambos streams; sin gap de secuencia del book (cero `DOM INVALIDATED`).
+4. Recuperación completa: freshness restaurada, backoff reset a 5 s.
+
+Es el comportamiento ideal ante la desconexión periódica de Binance, y valida la cadena de freshness
+del proyecto bajo un evento real.
+
+## Observaciones menores (sin impacto operativo)
+
+- **`sched_max` creció y se estabilizó en ~1,8 s** (un ciclo pesado del `IndicatorScheduler`), pero
+  **nunca produjo un stall del event loop** (`lag_events` se mantuvo en 1, el stall SQLite no
+  relacionado). Es exactamente el comportamiento que predijo el fix B3: el ciclo del worker puede
+  alargarse sin starvear el loop. La cota dura del ciclo atómico sigue siendo el follow-up
+  `yield_hook` per-detector que se difirió (cruza a `backend/indicators/**`).
+- **1 stall del loop de 710 ms** (`blocked_at=read(core.py:1552)`, I/O SQLite — probablemente
+  `wall-persistence`), con `busy_thread=n/a` (el punto ciego del sampler cerca del umbral, ya
+  documentado). Aislado, único en 15 h.
+- **1 `tmp` huérfano de 0 bytes** persiste (hallazgo H7 del informe original — el barrido no cubre
+  la raíz de `diff/`; sigue pendiente, no se tocó en el ciclo de higiene).
+
+## Conclusión
+
+La primera auditoría dejó la hipótesis de que el pipeline era sólido pero no pudo probarlo por la
+caída del host. **Esta segunda corrida lo prueba: 15 h continuas, 99,8 % sano, cero pérdida de data,
+cero degradación de la conexión que no se recuperara sola.** Los tres fixes de higiene funcionan en
+producción y el sistema toleró una desconexión real de Binance sin comprometer la integridad ni
+tomar decisiones con data stale. La prioridad de fondo (mover el host fuera de una laptop con sleep,
+H1) sigue siendo la única mejora estructural pendiente; el resto es pulido.

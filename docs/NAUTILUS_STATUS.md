@@ -58,7 +58,7 @@ Decisión firme: continuar con Nautilus como backbone, **NO reescribir desde cer
 | Componente | Estado | Notas |
 |------------|--------|-------|
 | BacktestEngine / streaming | ✅ DONE | Kernel, clock y dispatch de Nautilus |
-| 27 actores canónicos (3.0/3.1/3.3) | ✅ DONE | Paridad byte-exact; incluye Liquidation/Funding/NetPositions; `TechnicalIndicatorsActor` = 130 keys en 5 TFs. Incluye `ChangepointActor` (Módulo 3.1, SCREENING-tier) y `FlowConfluenceActor` (el 27.º, Módulo 3.1, agregado por p3-flow-context-score) — ambos parte del plan canónico (`FULL_ACTOR_ORDER`). |
+| 27 actores canónicos (3.0/3.1/3.3) | ✅ DONE | Paridad byte-exact; incluye Liquidation/Funding/NetPositions; `TechnicalIndicatorsActor` = 150 keys en 5 TFs. Incluye `ChangepointActor` (Módulo 3.1, SCREENING-tier) y `FlowConfluenceActor` (el 27.º, Módulo 3.1, agregado por p3-flow-context-score) — ambos parte del plan canónico (`FULL_ACTOR_ORDER`). |
 | Actores 3.2 Depth (DOM/WALLS/STACKING/EXHAUSTION) | ✅ DONE (SCREENING-only) | Hasta 4 actores depth se agregan cuando la estrategia los referencia. **SCREENING/Cribado únicamente** — nunca VALIDATED/paper/real hasta fills book-aware "P1.3". Pulling/Spoofing/Layering/Flipping siguen SIN portar (deuda). |
 | `YAMLSignalStrategy` dentro de Nautilus | ✅ DONE | Evalúa señales y emite órdenes Nautilus |
 | Ejecución `nautilus_trade_fill` (NATIVA) | ✅ DONE (default, canónico) | Fills/PnL del `SimulatedExchange` + event ledger; parity CI gate activo (B1 promovido 2026-06-11) |
@@ -213,8 +213,8 @@ importa ni instancia durante `BacktestEngine` runs. Mismo patrón que el mecanis
 rechazo de exits en testnet. `pytest backend/tests/test_backtest_determinism.py` no se ve
 afectado (sin cambios en indicadores/señales/replay).
 
-**Limitaciones conocidas antes de armar capital real** (detalle completo en
-`docs/STRATEGY_PROMOTION_WORKFLOW.md` Step 5 "Known limitations"): `account_status.connected`
+**Limitaciones conocidas antes de armar capital real** (esta sección es la fuente única;
+`docs/STRATEGY_PROMOTION_WORKFLOW.md` Step 5 apunta acá): `account_status.connected`
 refleja liveness del kernel Nautilus (`node.is_running`), no salud del socket del venue;
 `balance`/`equity` y el baseline del kill-switch son el ledger INTERNO de la estrategia, no
 una consulta real de cuenta; la API FastAPI de live NO tiene autenticación (nunca exponer
@@ -289,7 +289,7 @@ Esquema del reporte de characterization (`results/parity_characterization/<run-d
 |-----------|------|-----------|
 | Uso operativo (CLI/API/UI, cache, benchmark) | `docs/NAUTILUS_BACKTESTER_USAGE.md` | Contrato de operación actual |
 | Ladder de promoción | `docs/STRATEGY_PROMOTION_WORKFLOW.md` | backtest → screening → paper → testnet → real |
-| Módulo 3.3 técnico | `docs/MODULO_3_3_TECHNICAL_INDICATORS.md` | 130 indicadores técnicos nativos (26 keys × 5 TFs) |
+| Módulo 3.3 técnico | `docs/MODULO_3_3_TECHNICAL_INDICATORS.md` | 150 indicadores técnicos nativos (30 keys × 5 TFs) |
 | Contexto histórico de migración | `docs/archive/MIGRACION_NAUTILUS.md` | Narrativa original (superseded) |
 | Actor planner | `backend_nautilus/backtest/actor_planner.py` | Selección de actores dependency-aware |
 | YAML Strategy | `backend_nautilus/signals/yaml_signal_strategy.py` | Intérprete de estrategias |

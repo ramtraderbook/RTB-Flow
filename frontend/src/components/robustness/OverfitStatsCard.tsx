@@ -9,7 +9,7 @@
  * data" (selected but degenerate) and never mistaken for a failure.
  */
 import { formatNumber } from '../../utils/formatNumber'
-import { DSR_MIN, PBO_MAX } from '../../utils/robustnessVerdict'
+import { DSR_MIN, PBO_DEGRADATION_MAX } from '../../utils/robustnessVerdict'
 import {
   BORDER,
   TEXT_MUTED,
@@ -21,6 +21,16 @@ import {
 
 interface OverfitStats {
   n_trials?: number | null
+  // G2 (HIGH, judgment-day): renamed from `sharpe` — this is a
+  // PER-OBSERVATION Sharpe (no sqrt(365) annualization), the scale the DSR
+  // formula requires internally. It is NOT comparable to an annualized
+  // Sharpe shown elsewhere in the UI (a ~19.1x scale difference on the
+  // same data) — labeled explicitly below to avoid confusion.
+  sharpe_per_obs?: number | null
+  // Legacy key (pre-G2, schema familia_a/7 robustness.json artifacts on disk):
+  // carried the SAME per-observation Sharpe value under the old name `sharpe`.
+  // Read as a fallback below so older artifacts don't render a blank Sharpe —
+  // mirrors the legacy pbo_status handling in this file.
   sharpe?: number | null
   skew?: number | null
   kurtosis?: number | null
@@ -32,8 +42,17 @@ interface OverfitStats {
   // already on disk (pre G11) can still carry it, and narrowing this type
   // without a corresponding runtime fallback would silently mis-render
   // those older artifacts.
+  // G1 (judgment-day, CRITICAL): 'computed_single_config_proxy' was itself
+  // renamed to 'is_oos_degradation_proxy' (pbo.py no longer claims to be a
+  // Bailey CSCV PBO probability) — both legacy strings are kept in the
+  // union and rendered identically to the new one below.
   // 'not_selected' (this reform): PBO was not part of the requested analyses.
-  pbo_status?: 'computed' | 'computed_single_config_proxy' | 'insufficient_data' | 'not_selected'
+  pbo_status?:
+    | 'computed'
+    | 'computed_single_config_proxy'
+    | 'is_oos_degradation_proxy'
+    | 'insufficient_data'
+    | 'not_selected'
   pbo_n_splits?: number | null
 }
 
@@ -90,17 +109,28 @@ function dsrInterpretation(dsr?: number | null): string {
 }
 
 function pboInterpretation(pbo: number | null | undefined, pboStatus?: string): string {
+  // R2-1 (judgment-day round 2, completes G1's honesty rename): this metric
+  // is NO LONGER a probability of overfitting — it is an IS->OOS degradation
+  // frequency (~0.5 = null center, no systematic degradation). "Low/high
+  // overfitting probability" language was the exact Bailey-PBO conflation
+  // G1 renamed the status string to avoid; rewritten to degradation
+  // language, keyed off the SAME threshold the verdict downgrade uses.
   if (pboStatus === 'insufficient_data') return 'splits insuficientes'
   if (pbo == null || Number.isNaN(pbo)) return 'splits insuficientes'
-  if (pbo < PBO_MAX) return 'probabilidad de sobreajuste baja'
-  return 'probabilidad de sobreajuste alta'
+  if (pbo < PBO_DEGRADATION_MAX) return 'sin degradación IS→OOS sistemática'
+  return 'degradación IS→OOS sistemática (posible sobreajuste)'
 }
 
 export default function OverfitStatsCard({ overfitStats, analysesRun }: OverfitStatsCardProps) {
   const {
-    n_trials, sharpe, skew, kurtosis,
+    n_trials, skew, kurtosis,
     dsr, psr_benchmark, pbo, pbo_status, pbo_n_splits,
   } = overfitStats || {}
+  // Round-2 re-judge fix: read the per-observation Sharpe from the new
+  // `sharpe_per_obs` key, falling back to the legacy `sharpe` key so pre-G2
+  // (schema familia_a/7) robustness.json artifacts still render the same
+  // value instead of a blank — mirrors the legacy pbo_status handling below.
+  const sharpe_per_obs = overfitStats?.sharpe_per_obs ?? overfitStats?.sharpe
 
   // A metric counts as "not selected" only when we have an explicit
   // analyses_run list that omits it (or the backend flagged pbo_status).
@@ -120,8 +150,11 @@ export default function OverfitStatsCard({ overfitStats, analysesRun }: OverfitS
         <span style={styles.value}>{n_trials == null ? '—' : formatNumber(n_trials, 0)}</span>
       </div>
       <div style={styles.row}>
-        <span style={styles.label}>Sharpe</span>
-        <span style={styles.value}>{formatNumber(sharpe)}</span>
+        {/* G2 (HIGH, judgment-day): labeled explicitly as per-trade/
+            unannualized — this is a DIFFERENT scale than any annualized
+            Sharpe shown elsewhere (x sqrt(365) ~= 19.1x on the same data). */}
+        <span style={styles.label}>Sharpe (por trade, sin anualizar)</span>
+        <span style={styles.value}>{formatNumber(sharpe_per_obs)}</span>
       </div>
       <div style={styles.row}>
         <span style={styles.label}>Asimetría</span>
@@ -175,21 +208,28 @@ export default function OverfitStatsCard({ overfitStats, analysesRun }: OverfitS
       ) : (
         <>
           <div style={styles.interpretation}>{pboInterpretation(pbo, pbo_status)}</div>
-          <div style={styles.thresholds}>Sobreajuste bajo cuando PBO &lt; {formatNumber(PBO_MAX, 1)}.</div>
+          <div style={styles.thresholds}>Sin degradación sistemática cuando PBO &lt; {formatNumber(PBO_DEGRADATION_MAX, 2)} (0,5 = centro nulo).</div>
         </>
       )}
-      {pboSelected && (pbo_status === 'computed_single_config_proxy' || pbo_status === 'computed') && (
-        // G11 (judgment-day round 1): this PBO is a single-config
-        // auto-consistency proxy, NOT a full multi-config CSCV — must not
-        // be mistaken for one.
-        //
-        // Round-3 fix (FIX B, judgment-day): legacy `robustness.json` files
-        // (pre G11) can carry `pbo_status: 'computed'` — the same
-        // single-config-proxy semantics under the old status name. Treat it
-        // identically to `computed_single_config_proxy` so legacy artifacts
-        // don't silently lose the disclaimer.
-        <div style={styles.interpretation}>proxy de configuración única, no un PBO multi-config completo</div>
-      )}
+      {pboSelected &&
+        (pbo_status === 'is_oos_degradation_proxy' ||
+          pbo_status === 'computed_single_config_proxy' ||
+          pbo_status === 'computed') && (
+          // G11 (judgment-day round 1): this PBO is a single-config
+          // auto-consistency proxy, NOT a full multi-config CSCV — must not
+          // be mistaken for one.
+          //
+          // Round-3 fix (FIX B, judgment-day): legacy `robustness.json` files
+          // (pre G11) can carry `pbo_status: 'computed'` — the same
+          // single-config-proxy semantics under the old status name. Treat it
+          // identically to `computed_single_config_proxy` so legacy artifacts
+          // don't silently lose the disclaimer.
+          //
+          // G1 (judgment-day, CRITICAL): the current status string is now
+          // 'is_oos_degradation_proxy' — both older strings are legacy
+          // aliases of the exact same semantics and render the same caveat.
+          <div style={styles.interpretation}>proxy de configuración única, no un PBO multi-config completo</div>
+        )}
 
       <div style={styles.row}>
         <span style={styles.label}>PBO n splits</span>

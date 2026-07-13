@@ -1,5 +1,12 @@
 # Motor de Señales — Referencia Técnica de Implementación
 
+> **⚠️ Carril LEGACY (en retiro).** Este doc cubre el motor de señales del carril
+> **Legacy** (`backend/signals/`, modos `fast`/`precise`/`full`). El motor **canónico**
+> es **Nautilus** (`backend_nautilus/signals/`), con su propio `FreshnessTracker`/
+> `ExitManager` y la ejecución vía `SimulatedExchange`. Todo desarrollo nuevo va al carril
+> Nautilus. Para el estado real y la operación del backtester canónico, ver
+> `docs/NAUTILUS_STATUS.md` y `docs/NAUTILUS_BACKTESTER_USAGE.md`.
+>
 > Referencia para desarrolladores que trabajan en el código del motor.
 > Para diseñar estrategias YAML, ver `manual/ENTRY_DESIGN.md`.
 > Para la visión general del sistema, ver `CLAUDE.md`.

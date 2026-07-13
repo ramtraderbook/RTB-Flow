@@ -1,5 +1,7 @@
 # Catálogo Semántico — RTB-Flow v1.0
 
+> **⚠️ ARCHIVADO — unificado en `docs/LLM_GENERATOR.md`.** Se conserva por historia.
+
 Referencia completa del catálogo semántico de indicadores usado por el LLM Generator.
 
 ---

@@ -172,3 +172,27 @@ def test_retention_exactly_at_robust_band_yields_robust():
     report = build_report(_identity(), _seg(10.0), [(FEE_SPEC, _seg(8.0))])
     assert report.scenarios[0].retention_pct == pytest.approx(0.8)
     assert report.promotion_gate == "ROBUST"
+
+
+# ── G5 (MEDIUM, judgment-day) — trivially-positive baseline floor ──────────
+
+
+def test_trivial_baseline_below_min_floor_is_inconclusive():
+    """A 1-cent baseline (positive but economically meaningless) must not be
+    stress-graded as CAUTION/ROBUST when the caller supplies a positive
+    `min_baseline_pnl` floor for promotion decisions."""
+    report = build_report(
+        _identity(), _seg(0.01), [(FEE_SPEC, _seg(0.008))], min_baseline_pnl=0.10
+    )
+    assert report.inconclusive is True
+    assert report.promotion_gate == "INCONCLUSIVE"
+    assert report.scenarios == []
+
+
+def test_default_min_baseline_pnl_preserves_existing_behavior():
+    """Default min_baseline_pnl=0.0 must be back-compat: a small-but-above-zero
+    baseline keeps behaving exactly as before this fix (no INCONCLUSIVE just
+    because it's small)."""
+    report = build_report(_identity(), _seg(0.01), [(FEE_SPEC, _seg(0.008))])
+    assert report.inconclusive is False
+    assert report.promotion_gate != "INCONCLUSIVE"
