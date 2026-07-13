@@ -439,17 +439,20 @@ class TestMainLoopFreePortStillRestartsWhenGenuinelyDead:
         assert restart_calls == [(False, "dead")]
 
 
-class TestFreePortHealthPriorityGuard:
-    """A backend that answered healthy <2*HEALTH_INTERVAL_S ago requires TWO
-    consecutive confirmed-free cycles before a restart is triggered."""
+class TestFreePortImmediateReconfirmation:
+    """F4 (R4-005/R4-004): a confirmed-free reading triggers ONE immediate
+    in-cycle re-probe (~1s) before restarting. A genuine crash (both probes
+    free) restarts within the SAME cycle — no multi-cycle wall-clock tax; a
+    single spurious free reading followed by occupied does NOT restart."""
 
-    def test_recently_healthy_free_port_waits_for_second_confirmation(self, monkeypatch):
+    def test_genuine_crash_restarts_within_one_cycle_even_if_recently_healthy(self, monkeypatch):
         import scripts.supervisor as sup
         from scripts.supervisor import PortProbe
         from datetime import datetime, timezone
 
-        # backend_last_healthy_at sealed "just now" — simulates a backend
-        # that answered healthy on the previous poll before going silent.
+        # backend_last_healthy_at sealed "just now" — a backend that just
+        # crashed was BY DEFINITION recently healthy; the old 2-cycle guard
+        # taxed exactly this common case with +30-60s of downtime.
         state = _base_state(backend_last_healthy_at=datetime.now(timezone.utc).isoformat())
 
         def probe_after_startup(port):
@@ -463,31 +466,39 @@ class TestFreePortHealthPriorityGuard:
         sup._stop_flag = False
         sup._run_supervisor_loop()
 
-        assert restart_calls == [], "must not restart on the FIRST confirmed-free cycle when recently healthy"
-        assert state["port_free_confirm_count"] == 1
-
-    def test_second_consecutive_confirmed_free_cycle_restarts(self, monkeypatch):
-        import scripts.supervisor as sup
-        from scripts.supervisor import PortProbe
-        from datetime import datetime, timezone
-
-        state = _base_state(
-            backend_last_healthy_at=datetime.now(timezone.utc).isoformat(),
-            port_free_confirm_count=1,  # already confirmed once
+        assert restart_calls == [(False, "dead")], (
+            "both probes free (genuine crash) must restart within ONE cycle"
         )
 
+    def test_spurious_free_then_occupied_does_not_restart(self, monkeypatch):
+        import scripts.supervisor as sup
+        from scripts.supervisor import PortProbe
+
+        state = _base_state()
+        probe_states = iter(["free", "occupied"])
+
         def probe_after_startup(port):
+            st = next(probe_states, "occupied")
+            if st == "occupied":
+                return PortProbe(state="occupied", pid=1234, reason="listener back")
             return PortProbe(state="free", pid=None, reason="TCP connect refused")
 
         def get_after_startup(path, timeout):
             return None
 
-        restart_calls = _wire_loop(monkeypatch, state, probe_after_startup=probe_after_startup, get_after_startup=get_after_startup)
+        restart_calls = _wire_loop(
+            monkeypatch, state,
+            probe_after_startup=probe_after_startup,
+            get_after_startup=get_after_startup,
+            max_post_startup_cycles=2,
+        )
 
         sup._stop_flag = False
         sup._run_supervisor_loop()
 
-        assert restart_calls == [(False, "dead")], "the SECOND consecutive confirmed-free cycle must restart"
+        assert restart_calls == [], (
+            "a one-off spurious free reading re-confirmed as occupied must NOT restart"
+        )
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
