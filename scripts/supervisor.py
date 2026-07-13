@@ -583,16 +583,50 @@ def _ind_kw(allow_indeterminate_healthy: bool) -> dict:
     return {"allow_indeterminate_healthy": True} if allow_indeterminate_healthy else {}
 
 
-def _indeterminate_health_ok(timeout: float = HEALTH_TIMEOUT_S) -> bool:
-    """Con probe indeterminado, el GET read-only de health es la única evidencia.
+def _indeterminate_health_ok(
+    timeout: float = HEALTH_TIMEOUT_S, *, state: dict | None = None
+) -> bool:
+    """Gate de identidad PROBADA para POSTs mutantes con probe indeterminado.
 
-    Un 200 healthy en loopback prueba que NUESTRO backend está arriba aunque
-    netstat no pueda demostrar la identidad del puerto (mismo criterio que
-    ``_get_hot_path_if_trusted``). Se usa para gatear los POST tolerados en
-    indeterminate — nunca reemplaza al trust gate para ocupantes untrusted.
+    Un 200 healthy en loopback NO alcanza: /health/hot-path es código genérico
+    compartido por cualquier instancia de este repo — un sibling/clone RTB en
+    el 8000 también respondería healthy. ``indeterminate`` significa "identidad
+    indemostrable vía netstat", así que la prueba debe venir de otro lado: el
+    token de instancia que ESTE supervisor inyectó por env al lanzar SU uvicorn
+    (``_start_uvicorn``) y que el endpoint devuelve (``instance_token``).
+
+    True solo cuando el health responde healthy Y el token coincide con el
+    registrado en el state. Sin token registrado, token ausente o mismatch ⇒
+    False (fail-closed: nunca un POST mutante a un ocupante no probado).
+    Nunca reemplaza al trust gate para ocupantes untrusted.
+
+    Args:
+        state: state del supervisor si el caller ya lo tiene cargado; con
+            None se lee el persistido de disco (``_load_state``).
     """
     data = _get("/health/hot-path", timeout=timeout)
-    return data is not None and bool(data.get("healthy", False))
+    if data is None or not bool(data.get("healthy", False)):
+        return False
+    expected = (state if state is not None else _load_state()).get(
+        "backend_instance_token"
+    )
+    if not expected:
+        _probe_warn_rate_limited(
+            "identity:no-token",
+            "Puerto 8000 indeterminado: backend healthy pero este supervisor no tiene "
+            "token de instancia registrado (¿backend adoptado/pre-token?) — identidad "
+            "no demostrable, POSTs mutantes bloqueados hasta que el probe se recupere",
+        )
+        return False
+    if data.get("instance_token") != expected:
+        _probe_warn_rate_limited(
+            "identity:mismatch",
+            "Puerto 8000 indeterminado: el que responde healthy NO devuelve nuestro "
+            "token de instancia (¿sibling/clone RTB en el 8000?) — POSTs mutantes "
+            "bloqueados: jamás control-plane contra un proceso no probado como propio",
+        )
+        return False
+    return True
 
 
 def _trusted_get_with_status(
@@ -674,19 +708,23 @@ def _trusted_post(
 
     ``allow_indeterminate_healthy``: opt-in para POSTs de control de recorder
     sobre un probe indeterminado, SOLO si el health GET read-only confirma un
-    backend healthy en loopback (nuestro backend, alcanzable). Sin esa
-    confirmación el POST se saltea igual que siempre. Nunca tolera untrusted.
+    backend healthy Y de identidad PROBADA (token de instancia coincidente —
+    ver ``_indeterminate_health_ok``; un healthy-200 a secas puede ser un
+    sibling/clone del mismo código). Sin esa prueba el POST se saltea igual
+    que siempre. Nunca tolera untrusted.
     """
     trust = _get_backend_trust()
     if trust.status == "indeterminate" and allow_indeterminate_healthy:
         if _indeterminate_health_ok():
             logger.info(
-                "POST %s tolerado con probe indeterminado — health GET confirmó backend healthy",
+                "POST %s tolerado con probe indeterminado — health GET confirmó backend "
+                "healthy con identidad de instancia probada (token match)",
                 path,
             )
             return _post(path, timeout=timeout)
         logger.debug(
-            "Skipping POST %s — probe indeterminado y health no confirmó backend healthy", path
+            "Skipping POST %s — probe indeterminado y health no confirmó un backend "
+            "healthy de identidad probada (token de instancia)", path
         )
         return POST_SKIPPED_UNTRUSTED, None
     if trust.status != "trusted" or trust.pid is None:
@@ -1953,8 +1991,11 @@ def _get_hot_path_if_trusted(timeout: float = HEALTH_TIMEOUT_S) -> tuple[Backend
     GET. A netstat probe failure says nothing about whether a healthy backend
     is actually listening on 8000 — a harmless GET is the only way a genuinely
     healthy backend survives a netstat blackout without a false restart.
-    Mutating calls (POST /start /stop /flatten, recorder control) stay gated
-    on ``trusted`` only, never on ``indeterminate``.
+    Mutating calls (POST /start /stop /flatten, recorder control) require
+    PROVEN instance identity: on ``indeterminate`` they fire only when the
+    health response's ``instance_token`` matches the token this supervisor
+    injected at launch (``_indeterminate_health_ok``) — a bare health-200 is
+    NEVER enough (a same-code sibling/clone would also answer healthy).
     """
     trust = _get_backend_trust()
     if trust.status == "indeterminate":
@@ -4602,10 +4643,14 @@ def cmd_stop(force: bool = False) -> None:
     indeterminate_probe = (not trusted) and (occupant is None)
     indeterminate_healthy = False
     if indeterminate_probe:
-        indeterminate_healthy = _indeterminate_health_ok()
+        # Identity-gated: healthy-200 solo cuenta si el token de instancia
+        # coincide con el que ESTE supervisor inyectó al lanzar su uvicorn —
+        # jamás flush-POSTs a un sibling/clone del mismo código.
+        indeterminate_healthy = _indeterminate_health_ok(state=state)
         if indeterminate_healthy:
             print("  ⚠️  Probe del puerto 8000 indeterminado (netstat degradado), pero el backend")
-            print("     respondió healthy — se flushean los recorders igual antes de matar nada.")
+            print("     respondió healthy con identidad de instancia probada (token match) —")
+            print("     se flushean los recorders igual antes de matar nada.")
 
     # G9: an untrusted occupant on port 8000 (a foreign/non-project PID) means
     # this run has ZERO flush confidence for the whole project — not just for
@@ -4701,7 +4746,8 @@ def cmd_stop(force: bool = False) -> None:
             # F2: NUNCA silencioso — el operador tiene que saber que los
             # buffers en memoria de los recorders NO se flushearon.
             print("  ⚠️  Probe del puerto 8000 indeterminado (netstat degradado) y el backend")
-            print("     NO respondió healthy — NO se pudo flushear los recorders.")
+            print("     NO respondió healthy con identidad probada (sin respuesta, degradado,")
+            print("     o token de instancia ausente/ajeno) — NO se pudo flushear los recorders.")
             print("     Los buffers en memoria (HF/L2, capture-or-lose-forever) pueden perderse")
             print("     al matar el backend. Si el backend está vivo, reintentá 'stop' cuando")
             print("     el probe se recupere.")
