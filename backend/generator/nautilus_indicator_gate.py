@@ -90,6 +90,17 @@ def _is_unsupported(module: str, indicator: str) -> bool:
     return False
 
 
+def is_cribado_supported(module: str, indicator: str) -> bool:
+    """Public helper: True when (module, indicator) IS supported by Nautilus Cribado.
+
+    Inverse of the internal `_is_unsupported`. Single source of truth so callers
+    (e.g. the combinator pool filter) decide depth availability the SAME way the
+    YAML gate does — ported dom/walls/stacking/exhaustion are supported; unported
+    depth families and always-None keys are not.
+    """
+    return not _is_unsupported(module, indicator)
+
+
 def _iter_condition_refs(yaml_dict: dict) -> list[tuple[str, str]]:
     """Yield (module, indicator) pairs from all condition blocks in a strategy dict."""
     refs: list[tuple[str, str]] = []

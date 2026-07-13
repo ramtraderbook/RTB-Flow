@@ -17,6 +17,7 @@ from typing import Any
 import yaml
 
 from backend.generator.models import CombinatorConfig, ValidationResult
+from backend.generator.nautilus_indicator_gate import is_cribado_supported
 
 
 # ─── Tipo alias ──────────────────────────────────────────────────────────────
@@ -92,7 +93,13 @@ def _is_required_available(
         return False
 
     if entry["module"] == "depth" and "depth" in config.modules:
-        pass
+        # Depth se pide explícito, PERO solo las familias porteadas a Cribado
+        # (dom/walls/stacking/exhaustion) están realmente disponibles — las no
+        # porteadas (pulling/spoofing/layering/flipping/...) publican None y eran
+        # inyectadas igual por la premisa stale de Legacy ("retornan True"). Se
+        # gatea por-key con la MISMA fuente de verdad que el gate de Cribado.
+        if not is_cribado_supported(entry["module"], entry["name"]):
+            return False
     elif config.backtest_mode not in entry["available_in"]:
         return False
 
@@ -313,10 +320,15 @@ class StrategyCombinator:
                 continue
             # Verificar disponibilidad según backtest_mode
             if config.backtest_mode not in ind["available_in"]:
-                # En fast/precise los indicadores depth retornan permisivo (True)
-                # pero el usuario debe haber solicitado depth explícitamente
-                if "depth" == ind["module"] and "depth" in config.modules:
-                    # Incluir igual — retornan True cuando el módulo está inactivo
+                # Depth pedido explícito: incluir SOLO las familias porteadas a
+                # Cribado (dom/walls/stacking/exhaustion). Las no porteadas publican
+                # None — antes se colaban por la premisa stale de Legacy. Misma
+                # fuente de verdad que el gate de Cribado (is_cribado_supported).
+                if (
+                    "depth" == ind["module"]
+                    and "depth" in config.modules
+                    and is_cribado_supported(ind["module"], ind["name"])
+                ):
                     pass
                 else:
                     continue

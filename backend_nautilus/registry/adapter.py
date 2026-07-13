@@ -20,6 +20,11 @@ class RegistryAdapter:
     def set_snapshot(self, tf: str, snapshot) -> None:
         """Explode a CVDSnapshot into 11 flat keys for the given timeframe.
 
+        LOCKSTEP: this explosion MUST match CVDSnapshot's field set 1:1. Adding a
+        field to CVDSnapshot without exploding it here silently drops the key from
+        the Nautilus registry. Guarded by test_cvd_snapshot_lockstep.py.
+
+
         Key format matches master's get_all_indicators():
           cvd_{tf}, cvd_percentile_{tf}, cvd_change_{tf}, cvd_direction_{tf},
           cvd_divergence_{tf}, cvd_divergence_{tf}_bars_ago,

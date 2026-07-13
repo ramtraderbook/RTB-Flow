@@ -1504,8 +1504,16 @@ async def save_strategy_to_production(strategy_id: int) -> dict:
         )
 
     if row is not None:
-        result_class = (row.get("result_class") or "LEGACY").upper()
-        if result_class == "SCREENING":
+        # FAIL-CLOSED on an absent/unknown result_class. Before, a NULL stamp fell
+        # back to "LEGACY" and BYPASSED the fresh-replay gate — but every new result
+        # in this architecture is SCREENING (legacy engine retired), so a missing
+        # stamp is almost certainly an un-stamped SCREENING, and letting it through
+        # would push an approximate/unvalidated PnL to production. Only an EXPLICIT
+        # 'LEGACY' (v11-migrated genuine old row) or 'VALIDATED' bypasses the gate;
+        # SCREENING and anything unknown/absent are gated.
+        result_class = (row.get("result_class") or "").upper()
+        _gate_applies = result_class not in ("LEGACY", "VALIDATED")
+        if _gate_applies:
             fitness_json_raw = row.get("fitness_json") or "{}"
             try:
                 fitness_json = json.loads(fitness_json_raw)
@@ -1518,14 +1526,14 @@ async def save_strategy_to_production(strategy_id: int) -> dict:
                     detail={
                         "error": "SCREENING_PRODUCTION_GATE",
                         "message": (
-                            "Cannot save a SCREENING result to production without a validated "
-                            "fresh Nautilus replay. SCREENING results are approximate; their "
-                            "PnL/WR cannot be trusted for production.\n\n"
+                            "Cannot save this result to production without a validated "
+                            "fresh Nautilus replay. SCREENING (and un-stamped) results are "
+                            "approximate; their PnL/WR cannot be trusted for production.\n\n"
                             "Required action: click 'Validate fresh' on this strategy row to "
                             "launch a fresh Nautilus replay (cache_mode=none). Once the replay "
                             "completes and promotion is recorded, saving to production is allowed."
                         ),
-                        "result_class": "SCREENING",
+                        "result_class": result_class or "UNKNOWN",
                         "strategy_id": strategy_id,
                         "action_required": "Run fresh Nautilus replay via 'Validate fresh', then save.",
                     },
