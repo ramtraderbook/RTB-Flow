@@ -288,7 +288,7 @@ Riesgo fidelidad cero, deps ya instaladas, sobre artefactos que ya existen hoy.
 un `report.json` válido con bloques `montecarlo` + `overfit_stats` + `whatif`, y la UI lo renderiza
 con veredicto preliminar. Tests verdes. Cero replays nuevos.
 
-### Fase 6B — WFO + Optuna ✅ BACKEND IMPLEMENTADO (mergeado a master; Optuna instalado en `.venv-nautilus`) · ⛔ UI PENDIENTE
+### Fase 6B — WFO + Optuna ✅ BACKEND IMPLEMENTADO (mergeado a master; Optuna instalado en `.venv-nautilus`) · ✅ UI MERGEADA (`WfoFoldsTable.tsx` + `SensitivityHeatmap.tsx`)
 1. `pip install optuna` en `.venv-nautilus`; documentar en requirements.
 2. `wfo/purged_folds.py` (purge + embargo), `wfo/optimizer.py` (Optuna TPE, search space desde
    YAML), `wfo/report.py` (WFVReport).
@@ -303,9 +303,9 @@ bloque `wfo` completo (folds + veredicto + candidate_params) usando replays fiel
 la UI también (`WfoFoldsTable.tsx` + `SensitivityHeatmap.tsx` mergeados).**
 Presupuesto de cómputo documentado (folds × trials × tiempo/replay).
 
-### Fase 6C — Scenarios / stress + integración ladder (✅ UI mergeada · ⛔ gate PENDIENTE)
+### Fase 6C — Scenarios / stress + integración ladder (✅ UI mergeada · ✅ gate CABLEADO)
 1. `scenarios/runner.py` (rerun con multipliers fee/slip/vol/entry-drift). ✅ backend.
-2. Integrar `promotion_gate` en el ladder entre Step 1 y paper. **⛔ PENDIENTE.**
+2. Integrar `promotion_gate` en el ladder entre Step 1 y paper. **✅ HECHO** — `_check_robustness_receipt` en `scripts/run_live_nautilus.py`: hard-gate fail-closed que rehúsa arrancar paper/testnet-exec (NO mainnet) sin receipt de robustez válido (content-bound al sha del YAML, con expiry). Política: ROBUST pasa; REJECT/INCONCLUSIVE bloquean; CAUTION bloquea salvo `ROBUSTNESS_GATE_ACCEPT_CAUTION=1`; escape hatch `--allow-robustness-unvalidated`. Wiring en `generator_routes.py` DIFERIDO (zona LLM Generator). Ver `docs/ROBUSTNESS_PROMOTION_GATE_6C_DESIGN.md`.
 3. UI: `ScenarioStressTable`. **✅ IMPLEMENTADO Y MERGEADO** (`ScenarioStressTable.tsx`).
 
 ---
