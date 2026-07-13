@@ -253,6 +253,130 @@ def test_tiny_nonzero_position_size_is_not_falsely_counted_anomalous() -> None:
     assert result["cost_usdt"] > 0.0
 
 
+def test_per_trade_sum_equals_execution_haircut_cost_exactly() -> None:
+    """WU1 (fix/fill-fidelity-r4): execution_haircut_per_trade is a PURE
+    per-row refactor of execution_haircut's inner loop -- summing its
+    cost_usdt across rows must equal execution_haircut's cost_usdt EXACTLY
+    (not merely rounded), and anomalous_rows must match too, over a fixture
+    that mixes closed, EOD-synthetic, LIQ-synthetic and anomalous rows."""
+    trades = [
+        # closed, scored -> roundtrip
+        {
+            "entry_price": 100.0,
+            "exit_price": 110.0,
+            "position_size_usdt": 200.0,
+            "pnl_net": 18.0,
+            "status": "CLOSED",
+        },
+        # EOD-synthetic -> entry_only
+        {
+            "entry_price": 150.0,
+            "exit_price": None,
+            "position_size_usdt": 300.0,
+            "pnl_net": None,
+            "status": "OPEN",
+            "exit_source": "native_end_of_data_synthetic",
+        },
+        # LIQ-synthetic -> entry_only
+        {
+            "entry_price": 200.0,
+            "exit_price": 180.0,
+            "position_size_usdt": 400.0,
+            "pnl_net": -40.0,
+            "status": "CLOSED",
+            "exit_source": "native_liquidation_synthetic",
+        },
+        # anomalous: closed, non-EOD, pnl None
+        {
+            "entry_price": 100.0,
+            "exit_price": 110.0,
+            "position_size_usdt": 100.0,
+            "pnl_net": None,
+            "status": "CLOSED",
+            "exit_source": "nautilus_position_closed",
+        },
+        # anomalous: EOD-synthetic missing position_size_usdt
+        {
+            "entry_price": 100.0,
+            "exit_price": None,
+            "position_size_usdt": None,
+            "pnl_net": None,
+            "status": "OPEN",
+            "exit_source": "native_end_of_data_synthetic",
+        },
+    ]
+    slippage_pct = 0.75
+
+    per_trade = BacktestMetrics.execution_haircut_per_trade(trades, slippage_pct)
+    aggregate = BacktestMetrics.execution_haircut(trades, slippage_pct, initial_capital=1000.0)
+
+    assert len(per_trade) == len(trades)
+    assert sum(r["cost_usdt"] for r in per_trade) == aggregate["cost_usdt"]
+    assert sum(1 for r in per_trade if r["anomalous"]) == aggregate["anomalous_rows"]
+    assert aggregate["anomalous_rows"] == 2
+
+
+def test_per_trade_sidedness_liq_and_eod_are_entry_only_closed_is_roundtrip() -> None:
+    trades = [
+        {
+            "entry_price": 100.0,
+            "exit_price": 110.0,
+            "position_size_usdt": 200.0,
+            "pnl_net": 18.0,
+            "status": "CLOSED",
+        },
+        {
+            "entry_price": 150.0,
+            "exit_price": None,
+            "position_size_usdt": 300.0,
+            "pnl_net": None,
+            "status": "OPEN",
+            "exit_source": "native_end_of_data_synthetic",
+        },
+        {
+            "entry_price": 200.0,
+            "exit_price": 180.0,
+            "position_size_usdt": 400.0,
+            "pnl_net": -40.0,
+            "status": "CLOSED",
+            "exit_source": "native_liquidation_synthetic",
+        },
+    ]
+    slip_frac = 0.5 / 100.0
+
+    per_trade = BacktestMetrics.execution_haircut_per_trade(trades, slippage_pct=0.5)
+
+    assert per_trade[0]["sided"] == "roundtrip"
+    quantity0 = 200.0 / 100.0
+    exit_notional0 = quantity0 * 110.0
+    assert per_trade[0]["cost_usdt"] == (200.0 + exit_notional0) * slip_frac
+    assert per_trade[0]["anomalous"] is False
+
+    assert per_trade[1]["sided"] == "entry_only"
+    assert per_trade[1]["cost_usdt"] == 300.0 * slip_frac
+    assert per_trade[1]["anomalous"] is False
+
+    assert per_trade[2]["sided"] == "entry_only"
+    assert per_trade[2]["cost_usdt"] == 400.0 * slip_frac
+    assert per_trade[2]["anomalous"] is False
+
+
+def test_per_trade_anomalous_row_is_zero_cost_and_sided_none() -> None:
+    trades = [
+        {
+            "entry_price": 100.0,
+            "exit_price": 110.0,
+            "position_size_usdt": 100.0,
+            "pnl_net": None,
+            "status": "CLOSED",
+            "exit_source": "nautilus_position_closed",
+        }
+    ]
+    per_trade = BacktestMetrics.execution_haircut_per_trade(trades, slippage_pct=1.0)
+
+    assert per_trade[0] == {"cost_usdt": 0.0, "anomalous": True, "sided": "none"}
+
+
 def test_missing_position_size_usdt_row_is_counted_anomalous() -> None:
     # Same class of under-costing: position_size_usdt missing/None on a
     # pnl-bearing, non-EOD row.

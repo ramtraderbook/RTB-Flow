@@ -313,3 +313,115 @@ def test_production_compare_parity_metrics_tiny_n3_identical_winrate_passes() ->
         f"N=3 with identical win_rate must PASS the production gate; "
         f"got {report['status']!r}. checks={report['checks']}"
     )
+
+
+# ── WU1 (fix/fill-fidelity-r4): haircut-adjusted ratio metrics ──────────────
+
+def _haircut_fixture_trades() -> list:
+    return [
+        {
+            "entry_price": 100.0,
+            "exit_price": 110.0,
+            "position_size_usdt": 200.0,
+            "realized_pnl": 18.0,
+            "pnl_net": 18.0,
+            "entry_fee": 0.4,
+            "exit_fee": 0.44,
+            "status": "CLOSED",
+        },
+        {
+            "entry_price": 200.0,
+            "exit_price": 190.0,
+            "position_size_usdt": 400.0,
+            "realized_pnl": -20.0,
+            "pnl_net": -20.0,
+            "entry_fee": 0.8,
+            "exit_fee": 0.76,
+            "status": "CLOSED",
+        },
+    ]
+
+
+def test_profit_factor_haircut_lower_than_raw_profit_factor() -> None:
+    """A positive-cost fixture with wins and losses must have
+    profit_factor_haircut < profit_factor (the haircut shrinks wins and/or
+    deepens losses, never improves the ratio)."""
+    capital = 1_000.0
+    trades = _haircut_fixture_trades()
+    equity_curve = [
+        {"timestamp": 1, "equity": 998.0, "peak": 1018.0, "drawdown_pct": -1.9646}
+    ]
+    metrics = BacktestMetrics.calculate_from_event_ledger(
+        trades=trades, initial_capital=capital, equity_curve=equity_curve
+    )
+    args = _native_args(slippage_pct=0.05)
+    _augment_native_metrics(metrics, trades, args, capital, "nautilus_trade_fill")
+
+    assert "profit_factor_haircut" in metrics
+    assert "win_rate_haircut" in metrics
+    assert "sharpe_ratio_haircut" in metrics
+    assert "sortino_ratio_haircut" in metrics
+    assert metrics["profit_factor_haircut"] < metrics["profit_factor"]
+
+
+def test_haircut_ratio_keys_not_emitted_at_zero_slippage() -> None:
+    """Gate: slippage_pct == 0 must NOT emit the *_haircut ratio keys, same
+    gating discipline as total_pnl_haircut."""
+    capital = 1_000.0
+    trades = _haircut_fixture_trades()
+    equity_curve = [
+        {"timestamp": 1, "equity": 998.0, "peak": 1018.0, "drawdown_pct": -1.9646}
+    ]
+    metrics = BacktestMetrics.calculate_from_event_ledger(
+        trades=trades, initial_capital=capital, equity_curve=equity_curve
+    )
+    args = _native_args(slippage_pct=0.0)
+    _augment_native_metrics(metrics, trades, args, capital, "nautilus_trade_fill")
+
+    # total_pnl_haircut and execution_haircut are still emitted (native mode) --
+    # only the ratio keys are gated on slippage_pct > 0.
+    assert "execution_haircut" in metrics
+    assert "profit_factor_haircut" not in metrics
+    assert "win_rate_haircut" not in metrics
+    assert "sharpe_ratio_haircut" not in metrics
+    assert "sortino_ratio_haircut" not in metrics
+
+
+def test_haircut_ratio_keys_not_emitted_on_compat_mode() -> None:
+    metrics = {"total_pnl": 10.0}
+    trades = _haircut_fixture_trades()
+    args = _native_args(slippage_pct=0.05)
+    _augment_native_metrics(metrics, trades, args, 1000.0, "compat_fixed_slippage")
+
+    assert "profit_factor_haircut" not in metrics
+    assert "win_rate_haircut" not in metrics
+
+
+def test_trades_gain_haircut_cost_usdt_annotation_summing_to_execution_haircut_cost() -> None:
+    """Every input trade dict gains an additive haircut_cost_usdt key (mutated
+    in place); the sum of ALL row costs equals execution_haircut's cost_usdt
+    exactly (the EOD-synthetic row, if any, is annotated too even though it is
+    later dropped from trades.json persistence by `_persistable_trades`)."""
+    capital = 1_000.0
+    trades = _haircut_fixture_trades()
+    trades.append(
+        {
+            "entry_price": 150.0,
+            "exit_price": None,
+            "position_size_usdt": 300.0,
+            "pnl_net": None,
+            "status": "OPEN",
+            "exit_source": "native_end_of_data_synthetic",
+        }
+    )
+    equity_curve = [
+        {"timestamp": 1, "equity": 998.0, "peak": 1018.0, "drawdown_pct": -1.9646}
+    ]
+    metrics = BacktestMetrics.calculate_from_event_ledger(
+        trades=trades, initial_capital=capital, equity_curve=equity_curve
+    )
+    args = _native_args(slippage_pct=0.05)
+    _augment_native_metrics(metrics, trades, args, capital, "nautilus_trade_fill")
+
+    assert all("haircut_cost_usdt" in t for t in trades)
+    assert sum(t["haircut_cost_usdt"] for t in trades) == metrics["execution_haircut"]["cost_usdt"]

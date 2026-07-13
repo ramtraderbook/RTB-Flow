@@ -181,6 +181,46 @@ class BacktestMetrics:
         SL/stop-market expected to carry the worst (highest) bps of the
         group. Not implemented here -- doc/TODO only, no multiplier invented.
         """
+        per_trade = BacktestMetrics.execution_haircut_per_trade(trades, slippage_pct)
+        cost_usdt = sum(r["cost_usdt"] for r in per_trade)
+        anomalous_rows = sum(1 for r in per_trade if r["anomalous"])
+
+        return {
+            "per_side_pct": BacktestMetrics._safe_float(slippage_pct),
+            "roundtrip_bps": BacktestMetrics._safe_float(slippage_pct) * 2 * 100,
+            "cost_usdt": cost_usdt,
+            "model": "post_hoc_notional_bps",
+            "applies_to": "fitness_ranking",
+            "anomalous_rows": anomalous_rows,
+        }
+
+    @staticmethod
+    def execution_haircut_per_trade(
+        trades: List[dict[str, Any]],
+        slippage_pct: float,
+    ) -> List[dict]:
+        """Per-row execution-haircut cost breakdown (WU1, foundation for
+        haircut-aware ranking/consumers).
+
+        PURE REFACTOR of `execution_haircut`'s inner loop (byte-identical
+        arithmetic, iteration order, filters and exemptions -- see that
+        method's docstring for the full cost-model rationale). Returns ONE
+        dict per input row, IN THE SAME ORDER, so callers can build adjusted
+        per-trade series (e.g. haircut-adjusted PnL for profit_factor/Sharpe/
+        Sortino) without re-deriving the cost math:
+
+            {"cost_usdt": float, "anomalous": bool,
+             "sided": "roundtrip" | "entry_only" | "none"}
+
+        - Closed, scored rows (real pnl, not EOD/LIQ synthetic) -> "roundtrip",
+          cost = (entry_notional + exit_notional) * slip_frac.
+        - EOD-synthetic / liquidation-synthetic rows -> "entry_only",
+          cost = entry_notional * slip_frac (exit leg exempt -- see
+          `execution_haircut` docstring, Liquidation-Price Haircut Exemption).
+        - Anomalous rows (missing/None pnl on a non-EOD/LIQ row, or a
+          missing/zero position_size_usdt / entry_price==0 on either
+          branch) -> cost 0.0, anomalous=True, sided="none".
+        """
         _EOD_SYNTHETIC_MARKER = "native_end_of_data_synthetic"
         # Liquidation-Price Haircut Exemption (fidelity tradeoff, documented in
         # specs/backtest-liquidation-halt/spec.md): the forced liquidation
@@ -190,8 +230,7 @@ class BacktestMetrics:
         _sf = BacktestMetrics._safe_float
         slip_frac = _sf(slippage_pct) / 100.0
 
-        anomalous_rows = 0
-        cost_usdt = 0.0
+        results: List[dict] = []
         for t in trades:
             pnl = t.get("pnl_net", t.get("realized_pnl"))
             if t.get("exit_source") in (_EOD_SYNTHETIC_MARKER, _LIQ_SYNTHETIC_MARKER):
@@ -214,17 +253,25 @@ class BacktestMetrics:
                     or raw_position_size == 0.0
                     or entry_price == 0.0
                 ):
-                    anomalous_rows += 1
+                    results.append(
+                        {"cost_usdt": 0.0, "anomalous": True, "sided": "none"}
+                    )
                     continue
                 entry_notional = _sf(raw_position_size)
-                cost_usdt += entry_notional * slip_frac
+                results.append(
+                    {
+                        "cost_usdt": entry_notional * slip_frac,
+                        "anomalous": False,
+                        "sided": "entry_only",
+                    }
+                )
                 continue
             if pnl is None:
                 # A CLOSED, non-EOD row with no realized PnL is a data anomaly
                 # (mirrors reconcile_three_way's anomalous_rows discipline) — it
                 # carries no reliable price/quantity to cost, so it contributes
                 # $0 to the haircut but is surfaced, never silently dropped.
-                anomalous_rows += 1
+                results.append({"cost_usdt": 0.0, "anomalous": True, "sided": "none"})
                 continue
 
             entry_price = _sf(t.get("entry_price"))
@@ -241,21 +288,20 @@ class BacktestMetrics:
                 # since it under-costs execution risk. `== 0.0` only matches
                 # exactly zero, never a legitimately tiny-but-nonzero
                 # position (e.g. 0.01 USDT notional still costs a haircut).
-                anomalous_rows += 1
+                results.append({"cost_usdt": 0.0, "anomalous": True, "sided": "none"})
                 continue
             entry_notional = _sf(raw_position_size)
             quantity = entry_notional / entry_price
             exit_notional = quantity * exit_price
-            cost_usdt += (entry_notional + exit_notional) * slip_frac
+            results.append(
+                {
+                    "cost_usdt": (entry_notional + exit_notional) * slip_frac,
+                    "anomalous": False,
+                    "sided": "roundtrip",
+                }
+            )
 
-        return {
-            "per_side_pct": _sf(slippage_pct),
-            "roundtrip_bps": _sf(slippage_pct) * 2 * 100,
-            "cost_usdt": cost_usdt,
-            "model": "post_hoc_notional_bps",
-            "applies_to": "fitness_ranking",
-            "anomalous_rows": anomalous_rows,
-        }
+        return results
 
     @staticmethod
     def calculate(
