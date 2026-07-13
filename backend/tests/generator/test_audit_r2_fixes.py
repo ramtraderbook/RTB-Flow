@@ -3,8 +3,9 @@
 Covers:
   H-1  ADR-0012 masked technical keys are silent-dead (blocked + off the LLM menu)
   L-2  heatmap_/passive_levels_ blocked module-agnostically
-  M-3  combinator sweep_direction emits BOTH the directional condition AND its
-       sweep_detected prerequisite (was dropping the direction)
+  M-3  combinator sweep_direction emits ONLY the directional condition (was
+       dropping the direction and emitting only the redundant sweep_detected
+       prerequisite, which is also a trigger that would break R01/R02)
   M-2  positioning_squeeze_continuation archetype no longer coaches dead-by-value
        (ALIGNED_LONG) nor a gate-blocked key (pulling_dominant)
 """

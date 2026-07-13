@@ -873,6 +873,7 @@ async def start_run(body: RunBody) -> dict:
     #     → R03; prerequisitos trigger → R01) pero son funcionales. Dropearlas vacía
     #     familias enteras (sweep, breakouts largos). R01-R08 son guardrails del LLM,
     #     no leyes del combinator curado — se loguean, no se dropean.
+    _auto_sem_violations = 0  # expuesto en la respuesta (F2: no solo en logs)
     if config.mode == "auto" and strategies:
         _catalog = load_semantic_catalog()
         _kept: list = []
@@ -892,8 +893,11 @@ async def start_run(body: RunBody) -> dict:
             try:
                 if not validate_strategy_semantics(_s, catalog=_catalog).is_valid:
                     _sem_violations += 1
-            except Exception:
-                pass
+            except Exception as _sem_exc:
+                logger.warning(
+                    "AUTO: validación semántica de una estrategia falló (no fatal): %s",
+                    _sem_exc,
+                )
             _kept.append(_s)
         if _dropped_gate or _sem_violations:
             logger.warning(
@@ -902,6 +906,7 @@ async def start_run(body: RunBody) -> dict:
                 "dropped — combinator-curated). Total generated=%d, dispatched=%d.",
                 anticipated_run_id, _dropped_gate, _sem_violations, total, len(_kept),
             )
+        _auto_sem_violations = _sem_violations
         strategies = _kept
         total = len(strategies)
         if not strategies:
@@ -1062,6 +1067,8 @@ async def start_run(body: RunBody) -> dict:
         "mode": "nautilus_auto",
         "subprocess_pid": n_proc.pid,
         "total_strategies": total,
+        # F2: exponer el conteo de violaciones R01-R08 (antes solo iba a logs).
+        "semantic_violations": _auto_sem_violations,
     }
 
 

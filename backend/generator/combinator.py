@@ -551,14 +551,19 @@ class StrategyCombinator:
         direction: str,
         config_tframes: list[str] | None = None,
     ) -> list[dict[str, Any]]:
-        """Construye las condiciones desde un indicador del catálogo.
+        """Construye la condición desde un indicador del catálogo.
 
-        Devuelve una LISTA: la condición PRIMARIA del indicador (con su valor
-        direccional) MÁS cualquier `paired_conditions` (prerequisitos). Antes
-        (M-3 bug) devolvía SOLO el prerequisito y descartaba la condición
-        direccional primaria — p.ej. `sweep_direction` emitía solo
-        `sweep_detected == True` y nunca `sweep_direction == UP/DOWN`, dejando
-        LONG y SHORT idénticos y agnósticos a dirección.
+        Devuelve una LISTA de UN solo elemento: la condición PRIMARIA del
+        indicador (con su valor direccional). El bug original (M-3) devolvía
+        SOLO el prerequisito emparejado y descartaba la dirección — p.ej.
+        `sweep_direction` emitía solo `sweep_detected == True` y nunca
+        `sweep_direction == UP/DOWN`, dejando LONG y SHORT idénticos.
+
+        `paired_conditions` YA NO se honra: el único caso (sweep_direction) tiene
+        un prerequisito REDUNDANTE (sweep_direction es None sin sweep activo → su
+        valor UP/DOWN ya implica el sweep) que además es un trigger cuya inclusión
+        como 2ª required rompería R01/R02. Devuelve lista por si un futuro
+        indicador necesita emitir varias condiciones sin prerequisitos-trigger.
 
         No añade weight ni layer. Si config_tframes se provee, selecciona el
         primer TF del indicador que coincida con los timeframes del config.
@@ -842,7 +847,8 @@ class StrategyCombinator:
           family             — grupo para evitar redundancia intra-estrategia
           direction          — LONG / SHORT / BOTH
           description_template— texto para el campo 'description' en el YAML
-          paired_conditions  — condiciones adicionales requeridas junto a esta (opcional)
+          (nota: `paired_conditions` fue RETIRADO — _condition_from_ind ya no lo
+          honra; ver su docstring para el porqué.)
         """
         catalog: list[IndicatorEntry] = []
 
@@ -951,9 +957,9 @@ class StrategyCombinator:
             "family": "sweep",
             "direction": "BOTH",
             "description_template": "sweep_direccion_alineada",
-            "paired_conditions": [
-                {"indicator": "sweep_detected", "operator": "==", "value": True}
-            ],
+            # (Ya NO se usa `paired_conditions`: sweep_direction es None sin sweep
+            # activo — sweep_direction=="UP" ya implica sweep_detected — y agregarlo
+            # como 2ª required rompería R01/R02. Ver _condition_from_ind.)
         })
 
         # Required-F · Burst agresivo súbito (tape event)
