@@ -273,9 +273,10 @@ def test_synthetic_byte_exact() -> None:
             mismatches.append(f"{key}: master={mv!r}, actor={av!r}")
 
     assert not mismatches, f"Byte-exact parity failed:\n" + "\n".join(mismatches)
-    # 48 pre-existing keys + 3 new p1b-vwap-events keys (vwap_weekly_reclaim/
-    # stretch/slope — session/weekly scope only, monthly/semiannual/annual deferred).
-    assert len(master_ind) == 51, f"Expected 51 keys, got {len(master_ind)}"
+    # 48 pre-existing keys + 3 weekly p1b-vwap-events keys (already shipped) +
+    # 9 new p1b-vwap-events keys this change adds (vwap_{monthly,semiannual,
+    # annual}_{reclaim,stretch,slope}) = 60.
+    assert len(master_ind) == 60, f"Expected 60 keys, got {len(master_ind)}"
 
 
 # ---------------------------------------------------------------------------
@@ -908,3 +909,101 @@ def test_seed_zero_volume_anchor_week_no_crash(_zero_volume_anchor_klines) -> No
         f"vwap_monthly must stay None for a zero-volume anchor month (never "
         f"validly seeded), got {actor._calc.vwap_monthly!r}"
     )
+
+
+# ---------------------------------------------------------------------------
+# p1b-vwap-events extension: monthly/semiannual/annual reclaim/stretch/slope
+# ---------------------------------------------------------------------------
+
+def test_p1b_events_monthly_semiannual_annual() -> None:
+    """p1b-vwap-events extension (this change): monthly/semiannual/annual
+    reclaim/stretch/slope must (1) appear in get_indicators(), (2) stay None
+    during warmup — never a fabricated 0.0, and (3) be fully deterministic —
+    same inputs replayed on a fresh calculator produce a byte-identical dict.
+
+    Mirrors the pre-existing weekly-only pattern (see
+    test_vwap_cross_engine_parity.py::test_vwap_weekly_p1b_reclaim_stretch_slope_byte_identical),
+    scoped to the 9 new keys this change adds.
+    """
+    from datetime import timedelta
+
+    def _run() -> tuple[dict, dict, dict]:
+        calc = MultiPeriodVWAPCalculator()
+        base_dt = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        calc._reset_weekly(base_dt)
+        calc._reset_monthly(base_dt)
+
+        ts0 = int(base_dt.timestamp() * 1000)
+        calc.update_with_trade(100.0, 1.0, ts0)
+        warmup_ind = calc.get_indicators()
+
+        # Oscillating price, 1min spacing over 5h → forces monthly reclaim
+        # crossings and fills the monthly hourly-bucket slope buffer (n=3 → 4
+        # samples needed, well within a 5h span).
+        trades = []
+        for i in range(300):
+            minute = i // 5
+            swing = 400.0 if minute % 4 < 2 else -400.0
+            price = 68_000.0 + swing + (i % 5) * 10.0
+            ts_ms = ts0 + i * 60_000
+            trades.append((price, 0.1, ts_ms))
+        for price, qty, ts_ms in trades:
+            calc.update_with_trade(price, qty, ts_ms)
+        monthly_ind = calc.get_indicators()
+
+        # 5 consecutive daily bar closes (session days 2026-01-01..05, each
+        # stamped next-midnight per production convention) with a swinging
+        # price → forces semiannual/annual reclaim crossings and fills their
+        # daily-bucket slope buffers (maxlen n+1=4).
+        prices = [100.0, 300.0, 500.0, 5_000.0, 100.0]
+        for i, p in enumerate(prices):
+            session_day = base_dt + timedelta(days=i)
+            ts_ms = int((session_day + timedelta(days=1)).timestamp() * 1000)
+            # A trade tick just before the bar close sets _current_price —
+            # semiannual/annual reclaim/stretch key off self._current_price
+            # (same as the pre-existing tap-check code they sit beside), NOT
+            # off the kline close directly.
+            calc.update_with_trade(p, 0.001, ts_ms - 1_000)
+            kline = {"high": p, "low": p, "close": p, "volume": 10.0}
+            calc.on_daily_close(kline, ts_ms)
+        daily_ind = calc.get_indicators()
+
+        return warmup_ind, monthly_ind, daily_ind
+
+    warmup_ind, monthly_ind, daily_ind = _run()
+
+    # (2) None on warmup — never a fabricated 0.0.
+    for key in (
+        "vwap_monthly_reclaim", "vwap_monthly_stretch", "vwap_monthly_slope",
+        "vwap_semiannual_reclaim", "vwap_semiannual_stretch", "vwap_semiannual_slope",
+        "vwap_annual_reclaim", "vwap_annual_stretch", "vwap_annual_slope",
+    ):
+        assert key in warmup_ind, f"{key} missing from get_indicators() output"
+        assert warmup_ind[key] is None, f"{key} should be None on warmup, got {warmup_ind[key]!r}"
+
+    # (1) Appear + become non-None once each period has enough history.
+    assert monthly_ind["vwap_monthly_slope"] is not None, (
+        "monthly slope buffer should be full after 5h of 1min-spaced trades"
+    )
+    assert monthly_ind["vwap_monthly_stretch"] is not None, (
+        "monthly stretch should classify once sd_monthly > 0"
+    )
+    assert daily_ind["vwap_semiannual_slope"] is not None, (
+        "semiannual slope buffer should be full after 5 daily bar closes"
+    )
+    assert daily_ind["vwap_annual_slope"] is not None, (
+        "annual slope buffer should be full after 5 daily bar closes"
+    )
+    assert daily_ind["vwap_semiannual_reclaim"] is not None, (
+        "semiannual reclaim should have fired given the oscillating daily closes"
+    )
+    assert daily_ind["vwap_annual_reclaim"] is not None, (
+        "annual reclaim should have fired given the oscillating daily closes"
+    )
+
+    # (3) Determinism: replay the exact same sequence on a fresh calculator —
+    # output must be byte-identical (dict equality covers floats + Nones).
+    warmup_ind2, monthly_ind2, daily_ind2 = _run()
+    assert warmup_ind == warmup_ind2, "determinism violated at warmup snapshot"
+    assert monthly_ind == monthly_ind2, "determinism violated at monthly snapshot"
+    assert daily_ind == daily_ind2, "determinism violated at daily snapshot"

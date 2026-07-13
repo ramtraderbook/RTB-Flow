@@ -32,13 +32,15 @@ Weekly/monthly rollover:
 - Resets: semiannual at Jan-1 / Jul-1 UTC (halfyear key change), annual at Jan-1 UTC
   (year key change) — mirrors VWAPActor's 1D-bar-driven 1m/6m/1y update pattern.
 
-Published keys (48):
+Published keys (60):
 - Values (4): vwap_weekly, vwap_monthly, vwap_semiannual, vwap_annual
 - Deviations (4): vwap_{p}_dev
 - Positions (4): vwap_{p}_position
 - SD bands (16): vwap_{p}_{1,2}sd_{upper,lower}
 - Taps (4): vwap_{p}_tap
 - Band taps (16): vwap_{p}_{1,2}sd_{upper,lower}_tap
+- p1b-vwap-events reclaim/stretch/slope (9): vwap_{p}_{reclaim,stretch,slope}
+  for p in {weekly, monthly, semiannual, annual}
 """
 from __future__ import annotations
 

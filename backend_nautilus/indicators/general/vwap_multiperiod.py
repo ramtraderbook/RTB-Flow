@@ -64,7 +64,8 @@ class _VwapTapTracker:
         return (now_s - last) < cooldown and last > 0
 
 
-# ─── p1b-vwap-events: reclaim / stretch / slope (weekly) ──────────────────────
+# ─── p1b-vwap-events: reclaim / stretch / slope (weekly, monthly, semiannual,
+# annual) ───────────────────────────────────────────────────────────────────
 # NOTA: duplicado deliberado del bloque equivalente en vwap.py (session) — sigue
 # la convención existente de _VwapTapTracker de este mismo archivo (duplicado,
 # no importado), para no acoplar los módulos session/weekly.
@@ -73,6 +74,13 @@ _SLOPE_N = 3
 _SLOPE_INTERVAL_S = 3600
 _SLOPE_FLAT_DEADZONE_BPS = 2.0
 _RECLAIM_COOLDOWN_S = 300
+# Semiannual/annual VWAPs only advance once per closed 1D bar (on_daily_close /
+# update_daily), never per-trade like weekly/monthly — so their slope buckets
+# use a 1-day unit (matching their own update cadence) instead of the 1h unit
+# used by weekly/monthly. Using the 1h unit here would make _slope_trend's
+# contiguous-bucket check (newest - oldest == n) permanently unsatisfiable,
+# since consecutive daily samples would land ~24 hourly-buckets apart.
+_DAILY_SLOPE_INTERVAL_S = 86_400
 
 
 class _ReclaimTracker:
@@ -262,10 +270,23 @@ class MultiPeriodVWAPCalculator:
         self._tap.register_cooldown("vwap_annual_2sd_upper", 300)
         self._tap.register_cooldown("vwap_annual_2sd_lower", 300)
 
-        # p1b-vwap-events: reclaim / slope state (weekly only; sim-time only)
+        # p1b-vwap-events: reclaim / slope state (weekly + monthly/semiannual/
+        # annual; sim-time only)
         self._weekly_reclaim = _ReclaimTracker()
         self._weekly_slope_buf: deque = deque(maxlen=_SLOPE_N + 1)
         self._weekly_slope_last_bucket: int | None = None
+
+        self._monthly_reclaim = _ReclaimTracker()
+        self._monthly_slope_buf: deque = deque(maxlen=_SLOPE_N + 1)
+        self._monthly_slope_last_bucket: int | None = None
+
+        self._semiannual_reclaim = _ReclaimTracker()
+        self._semiannual_slope_buf: deque = deque(maxlen=_SLOPE_N + 1)
+        self._semiannual_slope_last_bucket: int | None = None
+
+        self._annual_reclaim = _ReclaimTracker()
+        self._annual_slope_buf: deque = deque(maxlen=_SLOPE_N + 1)
+        self._annual_slope_last_bucket: int | None = None
 
     @staticmethod
     def _week_key(dt: datetime) -> tuple[int, int]:
@@ -317,6 +338,9 @@ class MultiPeriodVWAPCalculator:
         else:
             next_month = self._monthly_start.replace(month=self._monthly_start.month + 1)
         self._next_monthly_reset_ms = int(next_month.timestamp() * 1000)
+        self._monthly_reclaim.reset()
+        self._monthly_slope_buf.clear()
+        self._monthly_slope_last_bucket = None
 
     async def initialize(self, rest_client) -> None:
         """Carga datos históricos y calcula VWAPs iniciales.
@@ -715,6 +739,13 @@ class MultiPeriodVWAPCalculator:
                     if diff_m_2 <= _VWAP_TAP_TOLERANCE and (now_s - last_taps.get("vwap_monthly_2sd_lower", 0.0)) >= tap_cooldown:
                         last_taps["vwap_monthly_2sd_lower"] = now_s
 
+                # p1b-vwap-events: reclaim + slope sampling (sim-time only)
+                self._monthly_reclaim.update(trade_price, self.vwap_monthly, now_s, _RECLAIM_COOLDOWN_S)
+                bucket_m = int(now_s // _SLOPE_INTERVAL_S)
+                if bucket_m != self._monthly_slope_last_bucket:
+                    self._monthly_slope_buf.append((bucket_m, self.vwap_monthly))
+                    self._monthly_slope_last_bucket = bucket_m
+
     def on_daily_close(self, kline: dict, ts_ms: int) -> None:
         """Actualiza vwap_semiannual/vwap_annual al cierre de una vela 1D (sim-time, sync).
 
@@ -764,9 +795,15 @@ class MultiPeriodVWAPCalculator:
         if self._annual_period != annual_key:
             self._klines_annual.clear()
             self._annual_period = annual_key
+            self._annual_reclaim.reset()
+            self._annual_slope_buf.clear()
+            self._annual_slope_last_bucket = None
         if self._semiannual_period != halfyear_key:
             self._klines_semiannual.clear()
             self._semiannual_period = halfyear_key
+            self._semiannual_reclaim.reset()
+            self._semiannual_slope_buf.clear()
+            self._semiannual_slope_last_bucket = None
 
         self._klines_annual.append(item)
         self._klines_semiannual.append(item)
@@ -785,6 +822,22 @@ class MultiPeriodVWAPCalculator:
         if self.vwap_annual is not None and old_annual is not None:
             self._tap.check_tap("vwap_annual", price, self.vwap_annual, _VWAP_TAP_TOLERANCE, now_s)
             self._check_sd_band_taps(self.vwap_annual, self._sd_annual, "vwap_annual", price, now_s)
+
+        # p1b-vwap-events: reclaim + slope sampling for semiannual/annual
+        # (sim-time only, sampled at 1D bar-close cadence — daily bucket unit,
+        # see _DAILY_SLOPE_INTERVAL_S above).
+        if self.vwap_semiannual is not None:
+            self._semiannual_reclaim.update(price, self.vwap_semiannual, now_s, _RECLAIM_COOLDOWN_S)
+            bucket_sa = int(now_s // _DAILY_SLOPE_INTERVAL_S)
+            if bucket_sa != self._semiannual_slope_last_bucket:
+                self._semiannual_slope_buf.append((bucket_sa, self.vwap_semiannual))
+                self._semiannual_slope_last_bucket = bucket_sa
+        if self.vwap_annual is not None:
+            self._annual_reclaim.update(price, self.vwap_annual, now_s, _RECLAIM_COOLDOWN_S)
+            bucket_a = int(now_s // _DAILY_SLOPE_INTERVAL_S)
+            if bucket_a != self._annual_slope_last_bucket:
+                self._annual_slope_buf.append((bucket_a, self.vwap_annual))
+                self._annual_slope_last_bucket = bucket_a
 
     async def update_daily(self, rest_client) -> None:
         """Actualiza VWAPs al cierre de cada vela 1D (00:00 UTC).
@@ -814,9 +867,15 @@ class MultiPeriodVWAPCalculator:
                 if self._annual_period != annual_key:
                     self._klines_annual.clear()
                     self._annual_period = annual_key
+                    self._annual_reclaim.reset()
+                    self._annual_slope_buf.clear()
+                    self._annual_slope_last_bucket = None
                 if self._semiannual_period != halfyear_key:
                     self._klines_semiannual.clear()
                     self._semiannual_period = halfyear_key
+                    self._semiannual_reclaim.reset()
+                    self._semiannual_slope_buf.clear()
+                    self._semiannual_slope_last_bucket = None
                 self._klines_annual.append(kline)
                 self._klines_semiannual.append(kline)
 
@@ -834,6 +893,22 @@ class MultiPeriodVWAPCalculator:
                 if self.vwap_annual is not None and old_annual is not None:
                     self._tap.check_tap("vwap_annual", price, self.vwap_annual, _VWAP_TAP_TOLERANCE, now_s)
                     self._check_sd_band_taps(self.vwap_annual, self._sd_annual, "vwap_annual", price, now_s)
+
+                # p1b-vwap-events: reclaim + slope sampling for semiannual/annual
+                # (same daily-bucket cadence as on_daily_close — see
+                # _DAILY_SLOPE_INTERVAL_S above).
+                if self.vwap_semiannual is not None:
+                    self._semiannual_reclaim.update(price, self.vwap_semiannual, now_s, _RECLAIM_COOLDOWN_S)
+                    bucket_sa = int(now_s // _DAILY_SLOPE_INTERVAL_S)
+                    if bucket_sa != self._semiannual_slope_last_bucket:
+                        self._semiannual_slope_buf.append((bucket_sa, self.vwap_semiannual))
+                        self._semiannual_slope_last_bucket = bucket_sa
+                if self.vwap_annual is not None:
+                    self._annual_reclaim.update(price, self.vwap_annual, now_s, _RECLAIM_COOLDOWN_S)
+                    bucket_a = int(now_s // _DAILY_SLOPE_INTERVAL_S)
+                    if bucket_a != self._annual_slope_last_bucket:
+                        self._annual_slope_buf.append((bucket_a, self.vwap_annual))
+                        self._annual_slope_last_bucket = bucket_a
         except Exception as exc:
             logger.warning("Error actualizando VWAPs diarios: %s", exc)
 
@@ -966,9 +1041,18 @@ class MultiPeriodVWAPCalculator:
             "vwap_annual_1sd_lower_tap": self._tap.is_active("vwap_annual_1sd_lower", now_s),
             "vwap_annual_2sd_upper_tap": self._tap.is_active("vwap_annual_2sd_upper", now_s),
             "vwap_annual_2sd_lower_tap": self._tap.is_active("vwap_annual_2sd_lower", now_s),
-            # p1b-vwap-events: reclaim / stretch / slope, weekly only (None on
-            # warmup — never 0.0). Monthly/semiannual/annual deferred.
+            # p1b-vwap-events: reclaim / stretch / slope — weekly, monthly,
+            # semiannual and annual (None on warmup — never 0.0).
             "vwap_weekly_reclaim": self._weekly_reclaim.get(now_s, _RECLAIM_COOLDOWN_S),
             "vwap_weekly_stretch": _stretch(price, self.vwap_weekly, sd_weekly),
             "vwap_weekly_slope": _slope_trend(self._weekly_slope_buf, _SLOPE_N, _SLOPE_FLAT_DEADZONE_BPS),
+            "vwap_monthly_reclaim": self._monthly_reclaim.get(now_s, _RECLAIM_COOLDOWN_S),
+            "vwap_monthly_stretch": _stretch(price, self.vwap_monthly, sd_monthly),
+            "vwap_monthly_slope": _slope_trend(self._monthly_slope_buf, _SLOPE_N, _SLOPE_FLAT_DEADZONE_BPS),
+            "vwap_semiannual_reclaim": self._semiannual_reclaim.get(now_s, _RECLAIM_COOLDOWN_S),
+            "vwap_semiannual_stretch": _stretch(price, self.vwap_semiannual, self._sd_semiannual),
+            "vwap_semiannual_slope": _slope_trend(self._semiannual_slope_buf, _SLOPE_N, _SLOPE_FLAT_DEADZONE_BPS),
+            "vwap_annual_reclaim": self._annual_reclaim.get(now_s, _RECLAIM_COOLDOWN_S),
+            "vwap_annual_stretch": _stretch(price, self.vwap_annual, self._sd_annual),
+            "vwap_annual_slope": _slope_trend(self._annual_slope_buf, _SLOPE_N, _SLOPE_FLAT_DEADZONE_BPS),
         }
