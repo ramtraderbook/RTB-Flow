@@ -86,7 +86,33 @@ from backend_nautilus.analysis.stats.whatif import run_whatif
 # (per-observation, unannualized) renamed to `sharpe_per_obs` — disclosure
 # fix so it is never confused with `RunIdentity.observed_sharpe`
 # (annualized, x sqrt(365), a ~19.1x different scale on the same data).
-SCHEMA_VERSION = "familia_a/8"
+# Bumped to /9 (fix R2 - maxDD + DSR honesty fixes): VALUE + SHAPE change.
+# H1 (HIGH): `_max_drawdown_pct` (bootstrap.py AND montecarlo.py, both
+# copies) now includes `initial_capital` as the t=0 equity/peak point -
+# the old formula never considered it a running_peak candidate, so any
+# drawdown before equity first exceeded initial_capital was silently
+# understated (e.g. path=[-30,-10,50]/capital=100: real maxDD=40%, old
+# formula gave ~14.28%). This changes every published `maxdd_ci_*`/
+# `maxdd_p95`/`maxdd_p99` value. M1 (MEDIUM): a zero-variance sample
+# (`std_r<=0.0`, e.g. a constant winner) no longer fabricates `sr=0.0` (which
+# forced a near-worst DSR on the single BEST possible track record) - it now
+# returns the honest degenerate shell (`dsr=None`). M4 (MEDIUM): a
+# `denom_inner<=0` (pathological skew/kurtosis, defense-in-depth - genuinely
+# unreachable with well-formed real data per Pearson's inequality) no longer
+# clamps `dsr` to a false-certainty 0.0/1.0 - it returns `dsr=None`. LOW/doc:
+# the n<3 shell now publishes `skew=None, kurtosis=None` (kurtosis=0.0 is
+# impossible for real data) instead of a fabricated 0.0. H4 (HIGH, root
+# fix): `stats/pbo.py`'s `pbo_status` renamed "is_oos_degradation_proxy" ->
+# "single_config_diagnostic" - no enumeration scheme rescues a single-config
+# PBO (proven empirically this session); the frontend verdict no longer uses
+# it as a gate at all, DSR alone decides ROBUST/CAUTION/REJECT. M5
+# (MEDIUM/LOW): `stats/pbo.py`'s block partition remainder is now
+# distributed round-robin across the first blocks instead of dumped entirely
+# onto the last one (tail-imbalance fix, does not change `pbo`'s value
+# semantics on its own but changes which trades land in which block). M7
+# (MEDIUM): `BootstrapBlock` gained two additive disclosure fields
+# (`method="iid_percentile"`, `assumes_iid=True`) - a shape change.
+SCHEMA_VERSION = "familia_a/9"
 
 # Canonical, order-stable list of the five Familia A analyses. Also fixes the
 # RNG substream index of each stochastic analysis (see `run`): bootstrap and
@@ -210,8 +236,11 @@ def run(
             dsr_sharpe = (
                 float(dsr_stats.sharpe_per_obs) if dsr_stats.sharpe_per_obs is not None else None
             )
-            dsr_skew = float(dsr_stats.skew)
-            dsr_kurtosis = float(dsr_stats.kurtosis)
+            # LOW/doc + M1/M4 (fix R2): `skew`/`kurtosis` can now be `None`
+            # (n<3 shell, or a std_r<=0.0 degenerate sample) — cast only when
+            # present, never crash on the honest-None degenerate shells.
+            dsr_skew = float(dsr_stats.skew) if dsr_stats.skew is not None else None
+            dsr_kurtosis = float(dsr_stats.kurtosis) if dsr_stats.kurtosis is not None else None
             dsr_value = float(dsr_stats.dsr) if dsr_stats.dsr is not None else None
             psr_benchmark = (
                 float(dsr_stats.psr_benchmark) if dsr_stats.psr_benchmark is not None else None

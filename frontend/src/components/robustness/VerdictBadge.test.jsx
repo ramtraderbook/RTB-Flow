@@ -9,9 +9,9 @@ describe('VerdictBadge', () => {
     expect(screen.getByText(/estimación local/i)).toBeInTheDocument()
   })
 
-  it('dsr=0.5, pbo=0.4 -> renders CAUTION', () => {
+  it('dsr=0.5 -> renders REJECT (H4, judgment-day R2: DSR is the sole client-side gate; dsr<=DSR_MIN fails it regardless of pbo, which is now a display-only single-config diagnostic and never affects the verdict)', () => {
     render(<VerdictBadge dsr={0.5} pbo={0.4} />)
-    expect(screen.getByText('CAUTION')).toBeInTheDocument()
+    expect(screen.getByText('REJECT')).toBeInTheDocument()
     expect(screen.getByText(/estimación local/i)).toBeInTheDocument()
   })
 

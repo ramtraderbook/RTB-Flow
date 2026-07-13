@@ -163,6 +163,47 @@ class TestBootstrap:
         assert math.isfinite(dd)
         assert 0.0 <= dd <= 100.0
 
+    # ── H1 (HIGH) — maxDD must count initial_capital as the t=0 peak ────────
+
+    def test_max_drawdown_counts_initial_capital_as_starting_peak(self):
+        """H1: the OLD `equity = initial_capital + np.cumsum(pnl_path)` never
+        includes `initial_capital` itself as a running_peak candidate, so a
+        drawdown that happens BEFORE equity first exceeds initial_capital is
+        missed. path=[-30,-10,50], capital=100: equity visits
+        [100, 70, 60, 110] (t=0 included) -> true maxDD is 100->60 = 40%. The
+        old formula (peak from cumsum only, [70,60,110], peak=110) computed
+        (110-60)/110 ~= 14.28%, understating the real drawdown."""
+        from backend_nautilus.analysis.stats.bootstrap import _max_drawdown_pct
+
+        dd = _max_drawdown_pct(np.array([-30.0, -10.0, 50.0]), initial_capital=100.0)
+        assert dd == pytest.approx(40.0)
+
+    def test_max_drawdown_simple_two_step_path(self):
+        from backend_nautilus.analysis.stats.bootstrap import _max_drawdown_pct
+
+        dd = _max_drawdown_pct(np.array([-10.0, 5.0]), initial_capital=100.0)
+        assert dd == pytest.approx(10.0)
+
+    def test_max_drawdown_empty_path_returns_zero_without_crash(self):
+        from backend_nautilus.analysis.stats.bootstrap import _max_drawdown_pct
+
+        dd = _max_drawdown_pct(np.array([], dtype=float), initial_capital=100.0)
+        assert dd == pytest.approx(0.0)
+
+    # ── M7 (MEDIUM) — BootstrapBlock must carry a method-disclosure field ────
+
+    def test_bootstrap_block_carries_method_disclosure_field(self):
+        """M7: the published artifact (not just source comments) must signal
+        the iid/anti-conservative limitation of this bootstrap method."""
+        from backend_nautilus.analysis.stats.bootstrap import run_bootstrap
+
+        trades = _synthetic_trades(10)
+        returns = trade_returns(trades, INITIAL_CAPITAL)
+        rng = np.random.default_rng(1)
+        block = run_bootstrap(returns, trades, INITIAL_CAPITAL, rng, n_resamples=50)
+        assert block.method == "iid_percentile"
+        assert block.assumes_iid is True
+
 
 # ── A3 — montecarlo ──────────────────────────────────────────────────────────
 
@@ -242,6 +283,48 @@ class TestMonteCarlo:
         dd = _max_drawdown_pct(pnl_path, initial_capital=10.0)
         assert math.isfinite(dd)
         assert 0.0 <= dd <= 100.0
+
+    # ── H1 (HIGH) — mirror of bootstrap.py's guard, montecarlo.py has its OWN copy ──
+
+    def test_max_drawdown_counts_initial_capital_as_starting_peak(self):
+        from backend_nautilus.analysis.stats.montecarlo import _max_drawdown_pct
+
+        dd = _max_drawdown_pct(np.array([-30.0, -10.0, 50.0]), initial_capital=100.0)
+        assert dd == pytest.approx(40.0)
+
+    def test_max_drawdown_simple_two_step_path(self):
+        from backend_nautilus.analysis.stats.montecarlo import _max_drawdown_pct
+
+        dd = _max_drawdown_pct(np.array([-10.0, 5.0]), initial_capital=100.0)
+        assert dd == pytest.approx(10.0)
+
+    def test_max_drawdown_empty_path_returns_zero_without_crash(self):
+        from backend_nautilus.analysis.stats.montecarlo import _max_drawdown_pct
+
+        dd = _max_drawdown_pct(np.array([], dtype=float), initial_capital=100.0)
+        assert dd == pytest.approx(0.0)
+
+    # ── M6 (MEDIUM) — n_permutations must be >= 2 ────────────────────────────
+
+    def test_n_permutations_below_2_raises_robustness_input_error(self):
+        from backend_nautilus.analysis.contracts import RobustnessInputError
+        from backend_nautilus.analysis.stats.montecarlo import run_montecarlo
+
+        trades = _synthetic_trades(10)
+        returns = trade_returns(trades, INITIAL_CAPITAL)
+        rng = np.random.default_rng(1)
+        with pytest.raises(RobustnessInputError):
+            run_montecarlo(returns, trades, INITIAL_CAPITAL, rng, n_permutations=1)
+
+    def test_n_permutations_zero_raises_robustness_input_error(self):
+        from backend_nautilus.analysis.contracts import RobustnessInputError
+        from backend_nautilus.analysis.stats.montecarlo import run_montecarlo
+
+        trades = _synthetic_trades(10)
+        returns = trade_returns(trades, INITIAL_CAPITAL)
+        rng = np.random.default_rng(1)
+        with pytest.raises(RobustnessInputError):
+            run_montecarlo(returns, trades, INITIAL_CAPITAL, rng, n_permutations=0)
 
     # ── GROUP C (judgment-day round 3) — p_value semantics reconciliation ──
 
@@ -505,6 +588,75 @@ class TestDSR:
         annualized = annualized_sharpe(returns)
         assert annualized == pytest.approx(stats.sharpe_per_obs * math.sqrt(365), rel=1e-9)
 
+    # ── M1 (MEDIUM) — std==0 exact must NOT fabricate a fake sr=0 DSR ────────
+
+    def test_zero_variance_positive_mean_returns_none_dsr_not_fake_zero(self):
+        """A constant positive-return series has zero variance and a TRUE
+        Sharpe of +inf (best possible outcome) — the old code special-cased
+        `std_r<=0.0` to `sr=0.0`, producing dsr~=0.0577 and, under
+        wfo/report.py's DSR_HARD_FAIL_MAX=0.2 gate, a forced FAIL on the best
+        possible track record. Must be an honest `dsr=None` instead."""
+        from backend_nautilus.analysis.stats.dsr import run_dsr
+
+        returns = np.full(10, 5.0)
+        stats = run_dsr(returns, n_trials=10)
+        assert stats.dsr is None
+        assert stats.sharpe_per_obs is None
+
+    def test_all_zero_returns_also_returns_none_dsr(self):
+        from backend_nautilus.analysis.stats.dsr import run_dsr
+
+        returns = np.zeros(10)
+        stats = run_dsr(returns, n_trials=10)
+        assert stats.dsr is None
+
+    # ── M4 (MEDIUM) — denom_inner<=0 must return dsr=None, not a 0/1 clamp ──
+
+    def test_denom_inner_non_positive_returns_none_not_clamped(self, monkeypatch):
+        """M4: denom_inner<=0 (pathological skew/kurtosis) must yield
+        dsr=None, not the old 0/1 clamp by the sign of (sr - sr_star), which
+        emitted false certainty. Per the module's own comment, real data
+        satisfies Pearson's inequality (kurtosis >= skew**2 + 1) so
+        denom_inner is never negative in practice — this is a targeted
+        defense-in-depth test that forces the branch via monkeypatched
+        intermediate moments (m2/m3/m4), crafting a skew/kurtosis
+        combination that could never arise from a real finite sample."""
+        from backend_nautilus.analysis.stats import dsr as dsr_mod
+
+        real_mean = dsr_mod.np.mean
+        call_count = {"n": 0}
+
+        def fake_mean(arr, *args, **kwargs):
+            call_count["n"] += 1
+            if call_count["n"] == 1:
+                return real_mean(arr, *args, **kwargs)  # mean_r, unpatched
+            if call_count["n"] == 2:
+                return 1.0  # m2
+            if call_count["n"] == 3:
+                return 10.0  # m3 -> skew = 10.0 / 1.0**1.5 = 10.0 (huge)
+            return 1.0  # m4 -> kurtosis = 1.0 / 1.0**2 = 1.0 (Pearson-violating)
+
+        monkeypatch.setattr(dsr_mod.np, "mean", fake_mean)
+
+        returns = np.array([1.0, 2.0, 3.0, 4.0, 5.0])
+        stats = dsr_mod.run_dsr(returns, n_trials=10)
+        assert stats.dsr is None
+
+    # ── LOW/doc — n<3 branch must publish skew/kurtosis=None, not 0.0 ────────
+
+    def test_degenerate_n_less_than_3_skew_kurtosis_are_none_not_zero(self):
+        """kurtosis=0.0 is impossible for real data (normal==3.0) — the old
+        n<3 shell fabricated skew=0.0/kurtosis=0.0 alongside the already-None
+        dsr/sharpe_per_obs, which reads as real (if unremarkable) statistics
+        rather than 'not computable'."""
+        from backend_nautilus.analysis.stats.dsr import run_dsr
+
+        trades = _synthetic_trades(2)
+        returns = trade_returns(trades, INITIAL_CAPITAL)
+        stats = run_dsr(returns, n_trials=5)
+        assert stats.skew is None
+        assert stats.kurtosis is None
+
     def test_n_trials_never_defaults_source_grep(self):
         """Honesty guard: inspect dsr.py source, confirm run_dsr's signature has
         no default for n_trials (grep-level check, cheap and explicit)."""
@@ -589,7 +741,7 @@ class TestPBO:
         # and its status string must no longer claim to be a "computed"
         # generic value — it is an IS->OOS degradation proxy, not a PBO
         # probability.
-        assert status == "is_oos_degradation_proxy"
+        assert status == "single_config_diagnostic"
         assert n_splits == 35
 
     def test_insufficient_history_returns_none_status(self):
@@ -627,7 +779,7 @@ class TestPBO:
         trades = _synthetic_trades(MIN_TRADES_FOR_PBO)
         returns = trade_returns(trades, INITIAL_CAPITAL)
         pbo, status, n_splits = run_pbo(returns)
-        assert status == "is_oos_degradation_proxy"
+        assert status == "single_config_diagnostic"
         assert n_splits == 35
 
     # ── G1 (CRITICAL) — de-tautologize: pbo must NOT be algebraically ──────
@@ -656,8 +808,8 @@ class TestPBO:
         pbo_stationary, status_stationary, _ = run_pbo(stationary_returns)
         pbo_monotone, status_monotone, _ = run_pbo(monotone_returns)
 
-        assert status_stationary == "is_oos_degradation_proxy"
-        assert status_monotone == "is_oos_degradation_proxy"
+        assert status_stationary == "single_config_diagnostic"
+        assert status_monotone == "single_config_diagnostic"
         assert pbo_stationary != pbo_monotone
         assert pbo_stationary == pytest.approx(0.0)
         assert pbo_monotone > 0.5
@@ -708,6 +860,49 @@ class TestPBO:
         returns[3] = np.nan
         with pytest.raises(RobustnessInputError):
             run_pbo(returns)
+
+    # ── H4 — pbo_status renamed to single_config_diagnostic ──────────────────
+
+    def test_status_string_is_single_config_diagnostic(self):
+        """H4 root fix: no enumeration rescues a single-config PBO (proven
+        empirically this session — averaging over anchor blocks re-pins it at
+        0.5, temporal walk-forward has even higher variance). The status
+        string must declare this is a diagnostic, never claim to be a
+        computed/reliable overfit measure."""
+        from backend_nautilus.analysis.stats.pbo import run_pbo
+
+        trades = _synthetic_trades(50)
+        returns = trade_returns(trades, INITIAL_CAPITAL)
+        _, status, _ = run_pbo(returns)
+        assert status == "single_config_diagnostic"
+
+    # ── M5 (MEDIUM/LOW) — remainder blocks distributed round-robin, not tail ──
+
+    def test_remainder_blocks_distributed_round_robin_not_all_to_last(self):
+        """M5: n not evenly divisible by n_splits used to dump the ENTIRE
+        remainder onto the LAST block (tail imbalance up to n_splits-1 extra
+        elements). Round-robin distribution across the first `n % n_splits`
+        blocks keeps every block's size within 1 of every other."""
+        from backend_nautilus.analysis.stats.pbo import _partition_into_blocks
+
+        # 50 trades / 8 splits = block_size 6, remainder 2 -> two blocks of 7,
+        # six blocks of 6 (max-min == 1), NOT one block of 6+2=8 vs seven of 6
+        # (which would be max-min == 2).
+        returns = np.arange(50, dtype=float)
+        blocks = _partition_into_blocks(returns, n_splits=8)
+        sizes = [b.size for b in blocks]
+        assert sum(sizes) == 50
+        assert max(sizes) - min(sizes) <= 1
+
+    def test_remainder_blocks_preserve_canonical_order(self):
+        """Round-robin distribution must not reorder elements — block i still
+        starts where block i-1 ended, in original sequence order."""
+        from backend_nautilus.analysis.stats.pbo import _partition_into_blocks
+
+        returns = np.arange(50, dtype=float)
+        blocks = _partition_into_blocks(returns, n_splits=8)
+        reconstructed = np.concatenate(blocks)
+        np.testing.assert_array_equal(reconstructed, returns)
 
 
 # ── WU3 (H-c) — Familia A returns net-of-execution-haircut ──────────────────

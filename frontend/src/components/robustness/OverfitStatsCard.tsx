@@ -9,7 +9,7 @@
  * data" (selected but degenerate) and never mistaken for a failure.
  */
 import { formatNumber } from '../../utils/formatNumber'
-import { DSR_MIN, PBO_DEGRADATION_MAX } from '../../utils/robustnessVerdict'
+import { DSR_MIN } from '../../utils/robustnessVerdict'
 import {
   BORDER,
   TEXT_MUTED,
@@ -44,13 +44,17 @@ interface OverfitStats {
   // those older artifacts.
   // G1 (judgment-day, CRITICAL): 'computed_single_config_proxy' was itself
   // renamed to 'is_oos_degradation_proxy' (pbo.py no longer claims to be a
-  // Bailey CSCV PBO probability) — both legacy strings are kept in the
-  // union and rendered identically to the new one below.
+  // Bailey CSCV PBO probability). H4 (HIGH, fix R2, root fix): renamed
+  // AGAIN to 'single_config_diagnostic' — no enumeration scheme rescues a
+  // single-config PBO (proven empirically this session); it is a
+  // HIGH-VARIANCE diagnostic only, never a gate. All THREE legacy strings
+  // are kept in the union and rendered identically to the current one below.
   // 'not_selected' (this reform): PBO was not part of the requested analyses.
   pbo_status?:
     | 'computed'
     | 'computed_single_config_proxy'
     | 'is_oos_degradation_proxy'
+    | 'single_config_diagnostic'
     | 'insufficient_data'
     | 'not_selected'
   pbo_n_splits?: number | null
@@ -109,16 +113,18 @@ function dsrInterpretation(dsr?: number | null): string {
 }
 
 function pboInterpretation(pbo: number | null | undefined, pboStatus?: string): string {
-  // R2-1 (judgment-day round 2, completes G1's honesty rename): this metric
-  // is NO LONGER a probability of overfitting — it is an IS->OOS degradation
-  // frequency (~0.5 = null center, no systematic degradation). "Low/high
-  // overfitting probability" language was the exact Bailey-PBO conflation
-  // G1 renamed the status string to avoid; rewritten to degradation
-  // language, keyed off the SAME threshold the verdict downgrade uses.
+  // H4 (HIGH, fix R2, root fix): this metric is a HIGH-VARIANCE diagnostic
+  // on a SINGLE configuration, never a reliable overfit measure — no
+  // enumeration scheme rescues it (proven empirically this session:
+  // averaging over all anchor blocks re-pins it at 0.5, temporal
+  // walk-forward has even higher variance std~0.34, the block-0 anchor used
+  // here has std~0.16 and swings 0->1 depending on which block is
+  // anchored). It is NOT part of the promotion verdict (DSR is the sole
+  // gate, see robustnessVerdict.ts) — no threshold-based "systematic
+  // degradation" claim is made here anymore.
   if (pboStatus === 'insufficient_data') return 'splits insuficientes'
   if (pbo == null || Number.isNaN(pbo)) return 'splits insuficientes'
-  if (pbo < PBO_DEGRADATION_MAX) return 'sin degradación IS→OOS sistemática'
-  return 'degradación IS→OOS sistemática (posible sobreajuste)'
+  return 'diagnóstico de alta varianza — no apto para gating'
 }
 
 export default function OverfitStatsCard({ overfitStats, analysesRun }: OverfitStatsCardProps) {
@@ -208,11 +214,19 @@ export default function OverfitStatsCard({ overfitStats, analysesRun }: OverfitS
       ) : (
         <>
           <div style={styles.interpretation}>{pboInterpretation(pbo, pbo_status)}</div>
-          <div style={styles.thresholds}>Sin degradación sistemática cuando PBO &lt; {formatNumber(PBO_DEGRADATION_MAX, 2)} (0,5 = centro nulo).</div>
+          {/* H4 (HIGH, fix R2, root fix): NO threshold-based "systematic
+              degradation" claim anymore — PBO is not part of the promotion
+              verdict (DSR is the sole gate, robustnessVerdict.ts). This line
+              points to Familia B rather than repeating the diagnostic
+              disclaimer above verbatim. */}
+          <div style={styles.thresholds}>
+            Un PBO multi-config confiable requiere la matriz de trials del optimizador (Familia B).
+          </div>
         </>
       )}
       {pboSelected &&
-        (pbo_status === 'is_oos_degradation_proxy' ||
+        (pbo_status === 'single_config_diagnostic' ||
+          pbo_status === 'is_oos_degradation_proxy' ||
           pbo_status === 'computed_single_config_proxy' ||
           pbo_status === 'computed') && (
           // G11 (judgment-day round 1): this PBO is a single-config
@@ -225,8 +239,8 @@ export default function OverfitStatsCard({ overfitStats, analysesRun }: OverfitS
           // identically to `computed_single_config_proxy` so legacy artifacts
           // don't silently lose the disclaimer.
           //
-          // G1 (judgment-day, CRITICAL): the current status string is now
-          // 'is_oos_degradation_proxy' — both older strings are legacy
+          // H4 (HIGH, fix R2, root fix): the current status string is now
+          // 'single_config_diagnostic' — all THREE older strings are legacy
           // aliases of the exact same semantics and render the same caveat.
           <div style={styles.interpretation}>proxy de configuración única, no un PBO multi-config completo</div>
         )}

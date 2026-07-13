@@ -126,11 +126,16 @@ def run_dsr(returns: np.ndarray, n_trials: int) -> OverfitStats:
         # G9 (LOW): sharpe_per_obs must be None here, NOT the raw mean —
         # `dsr` is already None in this branch; reporting a bare mean under
         # the "sharpe_per_obs" name would mislabel it as a Sharpe ratio.
+        # LOW/doc (fix R2): skew/kurtosis must ALSO be None here, not a
+        # fabricated 0.0 — kurtosis=0.0 is impossible for real data (normal
+        # kurtosis is 3.0), so publishing it alongside the already-None
+        # dsr/sharpe_per_obs reads as a real (if unremarkable) statistic
+        # rather than "not computable".
         return OverfitStats(
             n_trials=int(n_trials),
             sharpe_per_obs=None,
-            skew=0.0,
-            kurtosis=0.0,
+            skew=None,
+            kurtosis=None,
             dsr=None,
             psr_benchmark=None,
             pbo=None,
@@ -142,10 +147,28 @@ def run_dsr(returns: np.ndarray, n_trials: int) -> OverfitStats:
     std_r = float(np.std(returns, ddof=1))
 
     if std_r <= 0.0:
-        sr = 0.0
-    else:
-        # Sharpe per-observation (NO anualizado) — es el que usa la formula DSR.
-        sr = mean_r / std_r
+        # M1 (MEDIUM, fix R2): a zero-variance sample has NO finite Sharpe to
+        # deflate — it is degenerate, not "Sharpe==0". The old code forced
+        # `sr=0.0` here, which for a CONSTANT POSITIVE-MEAN series (the best
+        # possible outcome — true Sharpe is +inf) fabricated a near-zero DSR
+        # (~0.0577) and, under wfo/report.py's DSR_HARD_FAIL_MAX=0.2 hard-fail
+        # floor, could FORCE-FAIL the single best possible track record.
+        # Return the honest degenerate shell instead (mirrors the n<3 branch
+        # above; mean==0 AND std==0 is also degenerate and falls here too).
+        return OverfitStats(
+            n_trials=int(n_trials),
+            sharpe_per_obs=None,
+            skew=None,
+            kurtosis=None,
+            dsr=None,
+            psr_benchmark=None,
+            pbo=None,
+            pbo_status="insufficient_data",
+            pbo_n_splits=None,
+        )
+
+    # Sharpe per-observation (NO anualizado) — es el que usa la formula DSR.
+    sr = mean_r / std_r
 
     central = returns - mean_r
     m2 = float(np.mean(central**2))
@@ -200,20 +223,26 @@ def run_dsr(returns: np.ndarray, n_trials: int) -> OverfitStats:
 
     denom_inner = 1.0 - skew * sr + ((kurtosis - 1.0) / 4.0) * sr**2
     if denom_inner <= 0.0:
-        # Degradacion numerica extrema (skew/kurt patologicos): no crashear,
-        # DSR queda en el extremo correspondiente segun el signo del numerador.
-        dsr_value = 1.0 if (sr - sr_star) > 0 else 0.0
+        # M4 (MEDIUM, fix R2): degradacion numerica extrema (skew/kurt
+        # patologicos, matematicamente inalcanzable con datos reales bien
+        # formados por la desigualdad de Pearson kurtosis>=skew**2+1, pero
+        # defense-in-depth de todos modos) — el clamp viejo (dsr=1.0/0.0
+        # segun el signo de sr-sr_star) emitia una certeza FALSA (100% o 0%
+        # de confianza) sobre un caso ya degenerado numericamente. Honesto:
+        # "no computable", igual que los otros shells degenerados de esta
+        # funcion.
+        dsr_value = None
     else:
         numerator = (sr - sr_star) * math.sqrt(n - 1)
         denominator = math.sqrt(denom_inner)
-        dsr_value = _norm_cdf(numerator / denominator)
+        dsr_value = float(_norm_cdf(numerator / denominator))
 
     return OverfitStats(
         n_trials=int(n_trials),
         sharpe_per_obs=float(sr),
         skew=float(skew),
         kurtosis=float(kurtosis),
-        dsr=float(dsr_value),
+        dsr=dsr_value,
         psr_benchmark=float(sr_star) if math.isfinite(sr_star) else None,
         pbo=None,
         pbo_status="insufficient_data",

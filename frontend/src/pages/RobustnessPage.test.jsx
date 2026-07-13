@@ -35,7 +35,7 @@ function _resultPayload(overrides = {}) {
       dsr: 0.72,
       psr_benchmark: 0.55,
       pbo: 0.31,
-      pbo_status: 'is_oos_degradation_proxy',
+      pbo_status: 'single_config_diagnostic',
       pbo_n_splits: 10,
     },
     whatif: {

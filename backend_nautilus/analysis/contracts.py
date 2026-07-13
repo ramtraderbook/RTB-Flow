@@ -149,6 +149,15 @@ class BootstrapBlock:
     pnl_median: float
     sharpe_ci_low: float
     sharpe_ci_high: float
+    # M7 (MEDIUM, fix R2) — disclosure fields (not just source comments) so a
+    # published `robustness.json` artifact itself signals the iid/
+    # anti-conservative limitation of this method (see bootstrap.py's module
+    # docstring, G3): i.i.d. resampling with replacement destroys serial
+    # correlation, so a real-data confidence interval computed this way tends
+    # to be ANTI-CONSERVATIVE (narrower than it should be). No change to the
+    # CI math itself — additive disclosure only.
+    method: str = "iid_percentile"
+    assumes_iid: bool = True
 
 
 @dataclass(frozen=True)
@@ -209,15 +218,20 @@ class OverfitStats:
     dsr: float | None  # Deflated Sharpe Ratio (probabilidad, 0..1); None si n<3 o DSR no seleccionado
     psr_benchmark: float | None  # umbral SR* usado
     pbo: float | None  # None cuando hay datos insuficientes o PBO no seleccionado
-    # G1 (judgment-day, CRITICAL): "is_oos_degradation_proxy" (renamed from
+    # H4 (HIGH, fix R2, judgment-day root fix): "single_config_diagnostic"
+    # (renamed from "is_oos_degradation_proxy", itself renamed from
     # "computed_single_config_proxy") — this is NOT a Bailey CSCV PBO
-    # probability, it is the fraction of block-0-anchored IS/OOS
-    # sub-samplings where the Sharpe OOS degrades vs IS (see stats/pbo.py
-    # module docstring). Legacy robustness.json artifacts written before
-    # this rename may still carry "computed" or "computed_single_config_proxy"
-    # — frontend consumers must treat all three historical strings the same
-    # way as the current "is_oos_degradation_proxy".
-    pbo_status: str  # "is_oos_degradation_proxy" | "insufficient_data" | "not_selected"
+    # probability and is NOT suitable for any promotion gating decision: it
+    # is a HIGH-VARIANCE diagnostic on a single configuration (empirically
+    # std~0.16 on a stationary null, dominated by the anchor block choice —
+    # no enumeration scheme rescues it, see stats/pbo.py module docstring).
+    # A real multi-config PBO requires the optimizer's trial matrix (Familia
+    # B / Bailey CSCV). Legacy robustness.json artifacts written before this
+    # latest rename may still carry "is_oos_degradation_proxy",
+    # "computed_single_config_proxy", or "computed" — frontend consumers
+    # must treat all historical strings the same way as the current
+    # "single_config_diagnostic" (same disclaimer, never used for gating).
+    pbo_status: str  # "single_config_diagnostic" | "insufficient_data" | "not_selected"
     pbo_n_splits: int | None
 
 
@@ -243,7 +257,7 @@ class RobustnessReport:
     ordenada y determinista de que corrio, para auditabilidad.
     """
 
-    schema_version: str  # "familia_a/8"
+    schema_version: str  # "familia_a/9"
     seed: int  # ECHOED
     generated_at: str  # ISO8601 — solo metadata, NUNCA usado en un calculo
     run: RunIdentity

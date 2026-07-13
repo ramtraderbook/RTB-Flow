@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest'
-import { verdict, DSR_MIN, PBO_DEGRADATION_MAX, VERDICT_COLORS } from './robustnessVerdict'
+import { verdict, DSR_MIN, VERDICT_COLORS } from './robustnessVerdict'
 
 describe('robustnessVerdict — INSUFFICIENT vs REJECT (C2, judgment-day round 2)', () => {
   it('exports an INSUFFICIENT color distinct from REJECT (neutral, not red)', () => {
@@ -26,28 +26,21 @@ describe('robustnessVerdict — INSUFFICIENT vs REJECT (C2, judgment-day round 2
   })
 })
 
-// ── G1 (CRITICAL, judgment-day) — PBO is no longer a required ROBUST gate ──
+// ── H4 (HIGH, fix R2, root fix) — PBO removed from verdict() entirely ──────
 //
-// pbo.py's "PBO" is a single-config IS->OOS Sharpe degradation proxy, not a
-// Bailey CSCV probability (see stats/pbo.py docstring). DSR is the real
-// promotion gate; a systematic degradation signal (pbo >= PBO_DEGRADATION_MAX)
-// can only DOWNGRADE a DSR-pass to CAUTION — it can never force REJECT on its
-// own, and it is never required for ROBUST. INSUFFICIENT now keys on dsr alone.
-//
-// R2-2 (judgment-day round 2, miscalibrated threshold fix): 0.5 is the NULL
-// CENTER of the block-0-anchored statistic (no systematic degradation), NOT
-// a "half of splits degraded = caution" cutoff. `PBO_MAX=0.5` used to CAUTION
-// ~half of statistically-neutral, DSR-passing strategies on coin-flip noise
-// (smallest reachable trigger 18/35≈0.514). `PBO_DEGRADATION_MAX=0.65` sits
-// clearly above the null center — only a value clearly indicating systematic
-// degradation downgrades ROBUST->CAUTION.
-describe('robustnessVerdict — G1: PBO downgrade-only semantics', () => {
-  it('exports the exact threshold constants', () => {
+// No enumeration scheme rescues a single-config PBO (proven empirically this
+// session — averaging over all anchor blocks re-pins it at 0.5, closed under
+// complement again; temporal walk-forward has even higher variance
+// std~0.34; the block-0 anchor used by stats/pbo.py has std~0.16 and swings
+// 0->1 depending on which block is anchored). DSR is now the SOLE gate:
+// INSUFFICIENT if dsr is null/NaN, REJECT if dsr <= DSR_MIN, else ROBUST.
+// The `pbo` argument is accepted (ignored) for call-site compatibility.
+describe('robustnessVerdict — H4: DSR is the sole gate, PBO is never consulted', () => {
+  it('exports the exact threshold constant', () => {
     expect(DSR_MIN).toBe(0.6)
-    expect(PBO_DEGRADATION_MAX).toBe(0.65)
   })
 
-  it('exports VERDICT_COLORS for all three verdicts, each with fg !== bg', () => {
+  it('exports VERDICT_COLORS for ROBUST/CAUTION/REJECT, each with fg !== bg', () => {
     expect(VERDICT_COLORS.ROBUST).toEqual({ bg: '#16a34a', fg: '#f0fdf4' })
     expect(VERDICT_COLORS.CAUTION).toEqual({ bg: '#fbbf24', fg: '#1c1400' })
     expect(VERDICT_COLORS.REJECT).toEqual({ bg: '#dc2626', fg: '#fef2f2' })
@@ -70,37 +63,27 @@ describe('robustnessVerdict — G1: PBO downgrade-only semantics', () => {
     expect(verdict(0.1, null)).toBe('REJECT')
   })
 
-  it('dsr passes + pbo null -> ROBUST (pbo is advisory, never required)', () => {
+  it('dsr passes -> ROBUST regardless of pbo (pbo is never consulted)', () => {
     expect(verdict(0.9, null)).toBe('ROBUST')
-  })
-
-  it('dsr passes + pbo below PBO_DEGRADATION_MAX -> ROBUST', () => {
     expect(verdict(0.9, 0.1)).toBe('ROBUST')
-  })
-
-  it('dsr passes + pbo at the null center (0.5) -> ROBUST, NOT CAUTION (R2-2)', () => {
-    // 0.5 is the null center of the anchored statistic (no systematic
-    // degradation) — it must never trigger a downgrade on its own.
     expect(verdict(0.9, 0.5)).toBe('ROBUST')
-  })
-
-  it('dsr passes + pbo in [0.5, 0.65) (near-null noise) -> ROBUST, NOT CAUTION (R2-2)', () => {
-    expect(verdict(0.7, 0.5)).toBe('ROBUST')
-    expect(verdict(0.7, 0.55)).toBe('ROBUST')
-    expect(verdict(0.7, 0.6499)).toBe('ROBUST')
-  })
-
-  it('dsr passes + pbo >= PBO_DEGRADATION_MAX -> CAUTION (downgrade, never REJECT)', () => {
-    expect(verdict(0.9, 0.65)).toBe('CAUTION')
-    expect(verdict(0.9, 0.9)).toBe('CAUTION')
+    // Even a pbo that would have been "clearly degrading" under the old
+    // downgrade-only logic no longer demotes the verdict at all.
+    expect(verdict(0.9, 0.9)).toBe('ROBUST')
   })
 
   it('dsr boundary exactly DSR_MIN -> REJECT (not strictly greater)', () => {
     expect(verdict(0.6, 0.1)).toBe('REJECT')
   })
 
-  it('improving dsr just past the boundary flips REJECT to ROBUST/CAUTION (monotonicity)', () => {
+  it('improving dsr just past the boundary flips REJECT to ROBUST (monotonicity)', () => {
     expect(verdict(0.6, 0.1)).toBe('REJECT')
     expect(verdict(0.601, 0.1)).toBe('ROBUST')
+  })
+
+  it('verdict() works with no pbo argument at all (backward-compatible call sites)', () => {
+    expect(verdict(0.9)).toBe('ROBUST')
+    expect(verdict(0.1)).toBe('REJECT')
+    expect(verdict(null)).toBe('INSUFFICIENT')
   })
 })

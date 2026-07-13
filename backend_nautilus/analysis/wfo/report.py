@@ -31,6 +31,7 @@ loud WARNING at CLI run start instead (see run_wfo_nautilus.py::main).
 from __future__ import annotations
 
 import datetime
+import math
 import statistics
 from dataclasses import replace
 
@@ -45,10 +46,15 @@ from backend_nautilus.analysis.wfo.contracts import (
 # G10 (LOW/policy, judgment-day) — the pre-existing `dsr <= 0.6` gate could
 # only ever DOWNGRADE a verdict (PASS -> WARNING), never FAIL it outright —
 # an asymmetry that let a catastrophically low DSR (strong overfit evidence)
-# coexist with a clean decay-based PASS/WARNING. Policy: dsr <= 0.2 implies
-# >=80% chance the observed edge is noise under Bailey-LdP's deflation — a
-# hard-fail floor, applied AFTER computing dsr and gated on `dsr is not
-# None` so fixed-param runs (dsr always None) are never affected.
+# coexist with a clean decay-based PASS/WARNING. Policy: DSR is a CONFIDENCE
+# LEVEL — norm_cdf of the Bailey-LdP deflation statistic — NOT directly
+# "P(the observed edge is noise)"; reading `dsr <= 0.2` as a literal ">=80%
+# chance of noise" overstates the calibration this stdlib-only formula
+# actually provides (LOW/doc, fix R2). `DSR_HARD_FAIL_MAX = 0.2` is an
+# UNCALIBRATED policy floor the operator should validate against their own
+# risk tolerance, not a certified probability threshold — applied AFTER
+# computing dsr and gated on `dsr is not None` so fixed-param runs (dsr
+# always None) are never affected.
 DSR_HARD_FAIL_MAX = 0.2
 
 
@@ -92,22 +98,49 @@ def build_report(
     # yields a "good" decay), silently biasing `median_decay_pct` toward
     # PASS. Such folds are tracked separately (never included in the
     # median) and surfaced via `decay_incomplete`.
+    #
+    # H2 (HIGH, fix R2): a fold whose IS OR OOS metric is NaN/Inf used to
+    # silently drop out of BOTH guards above — `is_v <= 0` is False for NaN
+    # (so `degenerate_is_fold_count` was never incremented) even though
+    # `decay_scoreable = is_v > 0` is ALSO False for NaN (so the fold was
+    # already excluded from `scoreable_decays`, just without ever being
+    # flagged). A non-finite OOS similarly slipped through `oos_v > 0`
+    # (False for NaN/Inf, so never counted "profitable" — but also never
+    # flagged as incomplete). Net effect: `decay_incomplete` could stay
+    # False while the verdict math ran on invalid evidence (empirically:
+    # folds (1,1),(1,1),(NaN,1) -> verdict=PASS, decay_incomplete=False,
+    # oos_profitable_count=3). Any non-finite is_v/oos_v now marks the fold
+    # DEGENERATE/incomplete explicitly (`non_finite`), forcing
+    # `decay_incomplete=True` — the existing downgrade below then makes it
+    # fail-closed.
     degenerate_is_fold_count = 0
+    non_finite_fold_count = 0
     for fold in fold_results:
         is_v = float(getattr(fold.is_metrics, decay_metric))
         oos_v = float(getattr(fold.oos_metrics, decay_metric))
-        decay_pct = (oos_v - is_v) / abs(is_v) if is_v != 0 else 0.0
-        decay_scoreable = is_v > 0
+        non_finite = not (math.isfinite(is_v) and math.isfinite(oos_v))
+        # A non-finite fold is excluded from scoring (decay_scoreable=False)
+        # AND publishes a JSON-safe decay_pct=0.0 instead of NaN/Inf, so the
+        # serialized report never emits non-strict 'NaN' tokens that break a
+        # strict JSON consumer. Its non-finite-ness is still surfaced via the
+        # decay_incomplete flag below.
+        decay_pct = 0.0 if non_finite else ((oos_v - is_v) / abs(is_v) if is_v != 0 else 0.0)
+        decay_scoreable = is_v > 0 and not non_finite
         recomputed.append(
             replace(fold, decay_pct=float(decay_pct), decay_scoreable=decay_scoreable)
         )
-        if is_v <= 0:
+        if non_finite:
+            non_finite_fold_count += 1
+        elif is_v <= 0:
             degenerate_is_fold_count += 1
 
-    decay_incomplete = degenerate_is_fold_count > 0
+    decay_incomplete = degenerate_is_fold_count > 0 or non_finite_fold_count > 0
 
     oos_profitable_count = sum(
-        1 for f in recomputed if float(getattr(f.oos_metrics, decay_metric)) > 0
+        1
+        for f in recomputed
+        if math.isfinite(float(getattr(f.oos_metrics, decay_metric)))
+        and float(getattr(f.oos_metrics, decay_metric)) > 0
     )
     scoreable_decays = [f.decay_pct for f in recomputed if f.decay_scoreable]
     if scoreable_decays:
@@ -119,6 +152,12 @@ def build_report(
         # PASS-downgrade below still applies if it would otherwise PASS.
         median_decay_pct = 0.0
 
+    # LOW/doc (fix R2): PASS requires `oos_profitable_count >= 2` — this is
+    # an IMPLICIT floor of at least 2 folds with a profitable OOS
+    # decay-metric. A `k_folds=1` run (or any run where at most 1 fold is
+    # OOS-profitable) can therefore NEVER reach PASS, regardless of how
+    # strong that single fold's decay looks — no behavior change, just
+    # making the floor explicit here.
     if oos_profitable_count >= 2 and median_decay_pct > -0.40:
         verdict = "PASS"
     elif oos_profitable_count >= 1 and median_decay_pct > -0.60:

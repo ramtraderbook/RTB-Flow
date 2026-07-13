@@ -18,7 +18,9 @@ still available on each `SegmentMetrics.total_pnl_raw` for audit, never used her
 from __future__ import annotations
 
 import datetime
+import math
 
+from backend_nautilus.analysis.contracts import RobustnessInputError
 from backend_nautilus.analysis.scenarios.contracts import (
     SCHEMA_VERSION,
     ScenarioReport,
@@ -81,18 +83,57 @@ def build_report(
             camino CAUTION/ROBUST que un baseline saludable. El OPERADOR
             deberia fijar un piso positivo (ej. un `total_pnl` minimo
             economicamente relevante) antes de usar este reporte para una
-            decision de promocion.
+            decision de promocion. M2 (MEDIUM, fix R2): DEBE ser >= 0 — un
+            piso NEGATIVO deja pasar un baseline tambien negativo (sin edge
+            real) por el mismo camino CAUTION/ROBUST que uno saludable
+            (empiricamente: baseline=-5/stressed=-20 -> ROBUST,
+            retention=4.0). Un piso negativo levanta `RobustnessInputError`.
 
     Returns:
         `ScenarioReport` con `promotion_gate` fail-closed:
         - baseline 0 trades o `total_pnl <= min_baseline_pnl` -> INCONCLUSIVE
           (no edge meaningful to stress)
+        - `baseline_pnl` o algun `stressed_pnl` no finito (NaN/Inf) ->
+          INCONCLUSIVE — H3 (HIGH, fix R2): sin esta guardia, un
+          `stressed_pnl=+Inf` daba `retention=inf, passed=True ->
+          ROBUST` (evidencia de estres invalida disfrazada de "robusto"), y
+          un `stressed_pnl=NaN` caia en el fallthrough CAUTION (todas las
+          comparaciones `>=` con NaN son False). Ningun veredicto puede
+          basarse en evidencia no finita.
         - cualquier `sign_flipped` o `retention < RETENTION_FLOOR` -> REJECT
         - todos `retention >= RETENTION_ROBUST` (sin flip) -> ROBUST
         - de lo contrario (todos >= floor, al menos uno en [0.50,0.80)) -> CAUTION
+
+    Raises:
+        RobustnessInputError: `min_baseline_pnl < 0` (M2).
     """
+    # `not (>= 0)` (NOT `< 0`) so a NaN floor also fails closed — NaN < 0 is
+    # False, which would silently let a NaN floor through and turn the
+    # baseline gate below into a no-op (baseline_pnl <= NaN is always False).
+    if not (min_baseline_pnl >= 0):
+        raise RobustnessInputError(
+            f"build_report: min_baseline_pnl must be a finite value >= 0, got "
+            f"{min_baseline_pnl!r} — a negative or NaN floor would let a negative "
+            "(no-edge) baseline through as CAUTION/ROBUST."
+        )
+
     baseline_pnl = float(baseline_metrics.total_pnl)
     baseline_trades = int(baseline_metrics.total_trades)
+
+    # H3 (HIGH, fix R2): a non-finite baseline_pnl can't honestly drive ANY
+    # verdict — treat it the same as the degenerate 0-trades/below-floor path.
+    if not math.isfinite(baseline_pnl):
+        return ScenarioReport(
+            schema_version=SCHEMA_VERSION,
+            generated_at=datetime.datetime.now(datetime.timezone.utc).isoformat(),
+            run=identity,
+            scenarios=[],
+            passed_count=0,
+            failed_count=0,
+            promotion_gate="INCONCLUSIVE",
+            inconclusive=True,
+            baseline_metrics=baseline_metrics,
+        )
 
     if baseline_trades == 0 or baseline_pnl <= min_baseline_pnl:
         return ScenarioReport(
@@ -116,6 +157,24 @@ def build_report(
     # no stress evidence whatsoever. Treat "no scenarios ran" the same as
     # "nothing to conclude" (INCONCLUSIVE), never a clean pass.
     if not scenario_results_raw:
+        return ScenarioReport(
+            schema_version=SCHEMA_VERSION,
+            generated_at=datetime.datetime.now(datetime.timezone.utc).isoformat(),
+            run=identity,
+            scenarios=[],
+            passed_count=0,
+            failed_count=0,
+            promotion_gate="INCONCLUSIVE",
+            inconclusive=True,
+            baseline_metrics=baseline_metrics,
+        )
+
+    # H3 (HIGH, fix R2): a non-finite stressed_pnl in ANY scenario poisons
+    # the whole report — retention/degradation math on NaN/Inf can silently
+    # masquerade as ROBUST (retention=inf, all comparisons "pass") or as
+    # CAUTION (NaN fails every `>=` check, landing in the fallthrough).
+    # Neither is honest; the whole report degrades to INCONCLUSIVE.
+    if any(not math.isfinite(float(sm.total_pnl)) for _, sm in scenario_results_raw):
         return ScenarioReport(
             schema_version=SCHEMA_VERSION,
             generated_at=datetime.datetime.now(datetime.timezone.utc).isoformat(),

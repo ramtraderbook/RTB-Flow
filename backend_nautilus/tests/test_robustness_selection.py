@@ -141,7 +141,7 @@ def test_pbo_only_marks_dsr_absent_via_none_n_trials():
     assert ov.psr_benchmark is None
     # PBO si corrio (50 trades >= MIN_TRADES_FOR_PBO).
     assert ov.pbo is not None
-    assert ov.pbo_status == "is_oos_degradation_proxy"
+    assert ov.pbo_status == "single_config_diagnostic"
 
 
 def test_neither_dsr_nor_pbo_selected_overfit_is_none():

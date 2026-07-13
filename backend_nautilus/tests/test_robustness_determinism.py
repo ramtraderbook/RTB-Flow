@@ -170,7 +170,7 @@ def test_golden_fixture_known_values(tmp_path):
     known_std = statistics.stdev(known_returns)
     known_sharpe = (known_mean / known_std) * math.sqrt(365)
 
-    assert data["schema_version"] == "familia_a/8"
+    assert data["schema_version"] == "familia_a/9"
     assert data["seed"] == 123
     assert data["run"]["strategy"] == "robustness_fixture_min"
     assert data["run"]["n_trades"] == 6

@@ -24,7 +24,7 @@ from __future__ import annotations
 
 import numpy as np
 
-from backend_nautilus.analysis.contracts import MonteCarloBlock, Trade
+from backend_nautilus.analysis.contracts import MonteCarloBlock, RobustnessInputError, Trade
 from backend_nautilus.analysis.returns import adjusted_pnl_net
 from backend_nautilus.analysis.returns import sharpe as sharpe_of
 
@@ -33,8 +33,18 @@ def _max_drawdown_pct(pnl_path: np.ndarray, initial_capital: float) -> float:
     """Drawdown maximo (%). E1 (judgment-day round 2) — mirror del guardrail
     en `bootstrap.py::_max_drawdown_pct`: `running_peak <= 0` se trata como
     drawdown=100% en vez de dividir sin guardia (evita inf/nan), y el
-    resultado final se clampea a [0, 1] antes de escalar a porcentaje."""
-    equity = initial_capital + np.cumsum(pnl_path)
+    resultado final se clampea a [0, 1] antes de escalar a porcentaje.
+
+    H1 (HIGH, fix R2) — mirror EXACTO del fix de `bootstrap.py`: `equity`
+    debe incluir `initial_capital` como su primer punto (t=0), no arrancar
+    ya en t=1 (post-primer-trade) via `initial_capital + np.cumsum(...)`
+    solo, o cualquier drawdown anterior al primer nuevo maximo queda oculto
+    del `running_peak`. Ver docstring de `bootstrap.py::_max_drawdown_pct`
+    para el ejemplo numerico completo (path=[-30,-10,50], capital=100:
+    real maxDD=40%, formula vieja daba ~14.28%)."""
+    if pnl_path.size == 0:
+        return 0.0
+    equity = np.concatenate(([float(initial_capital)], initial_capital + np.cumsum(pnl_path)))
     running_peak = np.maximum.accumulate(equity)
     with np.errstate(divide="ignore", invalid="ignore"):
         drawdown = np.where(running_peak > 0, (running_peak - equity) / running_peak, 1.0)
@@ -58,7 +68,18 @@ def run_montecarlo(
         rng: generador ya sembrado, hilado desde runner.py (mismo objeto
             que consumio bootstrap) — NUNCA se crea aca.
         n_permutations: cantidad de reordenamientos.
+
+    Raises:
+        RobustnessInputError: `n_permutations < 2` — M6 (MEDIUM): with a
+            single permutation, `np.std(sharpe_dist, ddof=1)` divides by
+            `(1-1)=0`, emitting a RuntimeWarning and a NaN `null_sharpe_std`
+            downstream. Mirrors the `n_splits` guard in `stats/pbo.py`.
     """
+    if n_permutations < 2:
+        raise RobustnessInputError(
+            f"run_montecarlo: n_permutations must be >= 2, got {n_permutations!r} — "
+            "a single permutation makes np.std(ddof=1) divide by zero (RuntimeWarning/NaN)."
+        )
     n = len(trades)
     # WU3 (H-c): PnL neto de haircut de ejecucion — 0.0 en artefactos
     # compat/legacy (ver returns.py). Nunca `t.pnl_net` crudo.

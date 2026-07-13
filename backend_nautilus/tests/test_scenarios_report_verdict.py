@@ -196,3 +196,54 @@ def test_default_min_baseline_pnl_preserves_existing_behavior():
     report = build_report(_identity(), _seg(0.01), [(FEE_SPEC, _seg(0.008))])
     assert report.inconclusive is False
     assert report.promotion_gate != "INCONCLUSIVE"
+
+
+# ── H3 (HIGH) — non-finite baseline/stressed PnL must be INCONCLUSIVE ───────
+
+
+def test_infinite_stressed_pnl_is_inconclusive_not_robust():
+    """H3: baseline=100/stressed=+Inf used to yield retention=inf,
+    passed=True -> promotion_gate=ROBUST. A non-finite stressed PnL is
+    invalid stress evidence, never a clean pass."""
+    report = build_report(_identity(), _seg(100.0), [(FEE_SPEC, _seg(float("inf")))])
+    assert report.promotion_gate == "INCONCLUSIVE"
+    assert report.promotion_gate != "ROBUST"
+    assert report.inconclusive is True
+
+
+def test_nan_stressed_pnl_is_inconclusive_not_caution():
+    """H3: baseline=100/stressed=NaN used to yield promotion_gate=CAUTION
+    (retention_pct NaN fails every `>=` comparison, landing in the CAUTION
+    fallthrough). Must be INCONCLUSIVE — can't conclude on NaN evidence."""
+    report = build_report(_identity(), _seg(100.0), [(FEE_SPEC, _seg(float("nan")))])
+    assert report.promotion_gate == "INCONCLUSIVE"
+    assert report.promotion_gate != "CAUTION"
+
+
+def test_infinite_baseline_pnl_is_inconclusive():
+    report = build_report(_identity(), _seg(float("inf")), [(FEE_SPEC, _seg(8.0))])
+    assert report.promotion_gate == "INCONCLUSIVE"
+    assert report.inconclusive is True
+
+
+def test_one_non_finite_scenario_among_healthy_ones_is_inconclusive_for_whole_report():
+    """A single non-finite scenario poisons the WHOLE report — can't
+    conclude ROBUST/CAUTION/REJECT when even one scenario's stress evidence
+    is invalid."""
+    report = build_report(
+        _identity(), _seg(10.0), [(FEE_SPEC, _seg(9.0)), (SLIP_SPEC, _seg(float("nan")))]
+    )
+    assert report.promotion_gate == "INCONCLUSIVE"
+
+
+# ── M2 (MEDIUM) — min_baseline_pnl must be guarded >= 0 ─────────────────────
+
+
+def test_negative_min_baseline_pnl_raises():
+    """M2: a negative floor would let a negative baseline through as
+    ROBUST/CAUTION (empirically -5 baseline / -20 stressed -> ROBUST,
+    retention=4.0) — must fail loud instead."""
+    from backend_nautilus.analysis.contracts import RobustnessInputError
+
+    with pytest.raises(RobustnessInputError):
+        build_report(_identity(), _seg(-5.0), [(FEE_SPEC, _seg(-20.0))], min_baseline_pnl=-10.0)

@@ -55,7 +55,7 @@ def _make_report(exit_model="native_bracket"):
     )
     overfit = OverfitStats(
         n_trials=10, sharpe_per_obs=0.4, skew=0.1, kurtosis=3.0, dsr=0.71, psr_benchmark=0.2,
-        pbo=0.3, pbo_status="is_oos_degradation_proxy", pbo_n_splits=5,
+        pbo=0.3, pbo_status="single_config_diagnostic", pbo_n_splits=5,
     )
     whatif = WhatIfBlock(
         baseline_pnl_net=10.0, ex_worst_trade_pnl=8.0, ex_best_trade_pnl=6.0,
