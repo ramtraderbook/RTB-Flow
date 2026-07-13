@@ -11783,11 +11783,18 @@ depth:
 # Modulo 3.3 — Indicadores tecnicos (motor Nautilus, TechnicalIndicatorsActor).
 # Net-new en Nautilus (sin counterpart legacy). Convencion Wilder (TradingView):
 #   ATR/RSI + ATR interno de Keltner usan Wilder RMA; dmi_plus/minus son DI%
-#   canonicos en [0,100]; wma es una WMA lineal real. Solo ema_1D_200 (~200
-#   barras diarias) esta OMITIDA (no se inicializa en ventanas realistas). Las
-#   MA de periodo largo con warmup grande pero alcanzable (ema_4h_200 ~33d,
-#   sma_1D_50 / ema_1D_50 ~50d) SI se advierten, con caveat de warmup en su
-#   description (ver docs/MODULO_3_3_TECHNICAL_INDICATORS.md y BACKTEST_INDICATOR_TIERS.md).
+#   canonicos en [0,100]; wma es una WMA lineal real.
+#   ADR-0012 CONVERGENCE MASK (corregido): el gate de convergencia exige ~3x el
+#   periodo del smoother, NO la ventana `.initialized`. Con el warmup RECOMENDADO
+#   de 60 dias quedan MASKED (always-None en el cache Cribado): ema_4h_200 (600
+#   barras=100d), ema_1D_200 (600d), ema_1D_50 (150d), macd_1D (78d),
+#   macd_signal_1D / macd_hist_1D (87d), adx_1D (84d). El comentario viejo decia
+#   "ema_4h_200 ~33d ... alcanzable" — era la ventana `.initialized` pre-ADR-0012,
+#   subestimaba el dead-window 3x. Esas 7 keys estan FUERA del bridge del LLM y
+#   bloqueadas por el gate de Cribado del Generator (ver indicator_catalog.py
+#   _ADR0012_MASKED_KEYS y nautilus_indicator_gate.py _ALWAYS_NONE_TECHNICAL_EXACT).
+#   Siguen en este catalogo porque son validas en un backtest con warmup enorme.
+#   Ver docs/ADR/ADR-0012, MODULO_3_3_TECHNICAL_INDICATORS.md, BACKTEST_INDICATOR_TIERS.md.
 # ══════════════════════════════════════════════════════════════════
 technical:
 

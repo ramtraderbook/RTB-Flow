@@ -1184,13 +1184,18 @@ async def cmd_submit(args: argparse.Namespace) -> int:
             i for i in _sem.issues
             if (getattr(i.severity, "value", str(i.severity)) == "ERROR")
         ]
-        if _sem_errors:
-            _err(
-                "ADVERTENCIA — violaciones semánticas R01-R08 (no bloquean el CLI): "
-                + "; ".join(i.message for i in _sem_errors)
-            )
-    except Exception:
-        pass
+    except Exception as _sem_exc:
+        # H-2 fail-closed: si no se puede validar semánticamente, abortar.
+        _err(f"No se pudo validar semánticamente (R01-R08): {_sem_exc}. Abortado.")
+        return 1
+    if _sem_errors:
+        # H-2: los errores R01-R08 ahora BLOQUEAN (antes eran solo advertencia).
+        _err(
+            "Violaciones semánticas R01-R08 (errores duros): "
+            + "; ".join(i.message for i in _sem_errors)
+            + ". Abortado."
+        )
+        return 1
 
     # 3. Reconstruir config completa desde la DB via LLMRunConfig
     db = Database(args.db)

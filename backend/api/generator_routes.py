@@ -506,6 +506,32 @@ def _validate_manual_yaml_or_raise(yaml_content: str) -> dict[str, Any]:
     if errors:
         raise HTTPException(status_code=400, detail="; ".join(errors))
 
+    # H-2: hard-block semantic ERRORS (R01-R08) on the manual/validate-yaml paths,
+    # matching the LLM path — the audit criterion is "admit ONLY valid strategies".
+    # Before this, manual/validate-yaml only SURFACED semantic issues (non-blocking),
+    # so a semantically-invalid YAML (e.g. two triggers in required → R01) reached
+    # Cribado. WARNINGs (R05/R07/R08) are informational and do NOT block.
+    try:
+        _sem = validate_strategy_semantics(yaml_dict, catalog=catalog)
+    except Exception as _sem_exc:  # una falla del validador no debe romper el request
+        logger.warning("validación semántica manual falló (no fatal): %s", _sem_exc)
+        _sem = None
+    if _sem is not None and not _sem.is_valid:
+        _sem_errors = [
+            f"{i.rule_id}: {i.message}"
+            for i in _sem.issues
+            if getattr(i.severity, "value", str(i.severity)) == "ERROR"
+        ]
+        raise HTTPException(
+            status_code=422,
+            detail={
+                "error": "SEMANTIC_VALIDATION_FAILED",
+                "message": "La estrategia viola reglas semánticas R01-R08 (errores duros).",
+                "semantic_errors": _sem_errors,
+                "fix": "Corregí las condiciones señaladas antes de screenear.",
+            },
+        )
+
     # Nautilus Cribado gate — shared by /validate-yaml AND /run-manual so BOTH
     # reject unsupported-indicator strategies identically (before this, /validate
     # -yaml had NO gate at all — a strategy that would die in Cribado validated OK).
@@ -787,13 +813,14 @@ async def start_run(body: RunBody) -> dict:
     # available_in bypass) injected unported-depth strategies straight into
     # Cribado, wasting screening compute on permanently-dead conditions.
     #   - Cribado gate → DROP (unsupported indicators can never screen).
-    #   - Semantic R01-R08 → LOG only (combinator output is curated; dropping risks
-    #     emptying a run, so violations are surfaced, not silently dispatched).
+    #   - Semantic R01-R08 → DROP (H-2): the audit criterion is "admit ONLY valid
+    #     strategies", so a combinator strategy that violates a hard rule (R01/R02/
+    #     R03/R04/R06) is dropped, not dispatched. 422 if everything drops.
     if config.mode == "auto" and strategies:
         _catalog = load_semantic_catalog()
         _kept: list = []
         _dropped_gate = 0
-        _sem_violations = 0
+        _dropped_sem = 0
         for _s in strategies:
             try:
                 _yaml_txt = yaml.dump(_s, allow_unicode=True, default_flow_style=False)
@@ -807,16 +834,18 @@ async def start_run(body: RunBody) -> dict:
                 continue
             try:
                 if not validate_strategy_semantics(_s, catalog=_catalog).is_valid:
-                    _sem_violations += 1
+                    _dropped_sem += 1
+                    continue  # H-2: DROP semantically-invalid AUTO strategies
             except Exception:
-                pass
+                # Un fallo del validador NO debe dejar pasar la estrategia: fail-closed.
+                _dropped_sem += 1
+                continue
             _kept.append(_s)
-        if _dropped_gate or _sem_violations:
+        if _dropped_gate or _dropped_sem:
             logger.warning(
-                "AUTO run %s: %d strategies dropped by Cribado gate (unsupported "
-                "indicators); %d kept strategies have semantic (R01-R08) violations "
-                "(logged, not dropped). Total generated=%d, dispatched=%d.",
-                anticipated_run_id, _dropped_gate, _sem_violations, total, len(_kept),
+                "AUTO run %s: dropped %d by Cribado gate (unsupported indicators) + "
+                "%d by semantic R01-R08. Total generated=%d, dispatched=%d.",
+                anticipated_run_id, _dropped_gate, _dropped_sem, total, len(_kept),
             )
         strategies = _kept
         total = len(strategies)
