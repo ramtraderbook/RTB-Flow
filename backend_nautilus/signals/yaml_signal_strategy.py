@@ -2150,7 +2150,17 @@ class YAMLSignalStrategy(Strategy):
         if getattr(self, "_native_bracket_exits", False) and self._sim is None:
             self._cancel_bracket_orders()
 
-        close_pct = float(exit_signal.close_pct or 100.0)
+        # FIX I: a MISSING (None) close_pct defaults to a full close, but a genuine
+        # 0.0 must NOT be silently promoted to 100% (the old `close_pct or 100.0`
+        # treated 0.0 as falsy → an accidental full close). A 0% (or negative) close
+        # is a no-op: skip the exit cleanly instead of dispatching a full close or a
+        # zero-qty partial order.
+        if exit_signal.close_pct is None:
+            close_pct = 100.0
+        else:
+            close_pct = float(exit_signal.close_pct)
+            if close_pct <= 0.0:
+                return False
         if close_pct >= 100.0:
             # If a PARTIAL bracket TP1 leg (tp1_close_pct < 100) was still deferred
             # mid-fill when this FULL condition close (max_hold / context_invalidation
