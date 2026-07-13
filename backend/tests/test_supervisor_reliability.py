@@ -10,6 +10,27 @@ from __future__ import annotations
 
 import os
 
+from scripts.supervisor import PortProbe
+
+
+def _probe_port_from_pid_fn(pid_fn):
+    """Adapt a legacy ``pid_fn(port) -> int | None`` test fake into an
+    equivalent ``_probe_port(port) -> PortProbe`` fake.
+
+    ``_get_backend_trust``/``_is_port_8000_trusted``/the main loop's startup
+    orphan sweep now consult ``_probe_port`` directly (tri-state probe)
+    instead of the legacy ``_get_pid_from_port`` wrapper — this adapter lets
+    existing end-to-end ``_run_supervisor_loop`` tests keep expressing their
+    scenarios as a simple pid-per-call function while exercising the real
+    tri-state call path.
+    """
+    def _probe(port):
+        pid = pid_fn(port)
+        if pid is None:
+            return PortProbe(state="free", pid=None, reason="TCP connect refused (test fake)")
+        return PortProbe(state="occupied", pid=pid, reason="TCP connected + netstat LISTENING (test fake)")
+    return _probe
+
 
 # ═══════════════════════════════════════════════════════════════════════════════
 # Phase 1 Tests — Foundation
@@ -69,11 +90,18 @@ class TestGetBackendTrustHelper:
     """_get_backend_trust() returns BackendTrust for port 8000."""
 
     def test_port_free_returns_free(self, monkeypatch):
-        """When port 8000 is free, returns BackendTrust(status='free')."""
-        from scripts.supervisor import _get_backend_trust
+        """When port 8000 is free, returns BackendTrust(status='free').
+
+        Retargeted to mock ``_probe_port`` (tri-state port probe) — the
+        legacy ``_get_pid_from_port`` collapse of "free"/"indeterminate"
+        into a single None is exactly the bug fixed by the tri-state probe,
+        so ``_get_backend_trust`` now consults ``_probe_port`` directly.
+        """
+        from scripts.supervisor import PortProbe, _get_backend_trust
 
         monkeypatch.setattr(
-            "scripts.supervisor._get_pid_from_port", lambda port: None
+            "scripts.supervisor._probe_port",
+            lambda port: PortProbe(state="free", pid=None, reason="TCP connect refused on port 8000"),
         )
         result = _get_backend_trust()
         assert result.status == "free"
@@ -82,11 +110,12 @@ class TestGetBackendTrustHelper:
 
     def test_port_trusted_returns_trusted(self, monkeypatch):
         """When port 8000 is project-owned, returns BackendTrust(status='trusted')."""
-        from scripts.supervisor import _get_backend_trust
+        from scripts.supervisor import PortProbe, _get_backend_trust
 
         trusted_pid = 12345
         monkeypatch.setattr(
-            "scripts.supervisor._get_pid_from_port", lambda port: trusted_pid
+            "scripts.supervisor._probe_port",
+            lambda port: PortProbe(state="occupied", pid=trusted_pid, reason="occupied"),
         )
         monkeypatch.setattr(
             "scripts.supervisor._is_pid_trusted_backend",
@@ -98,11 +127,12 @@ class TestGetBackendTrustHelper:
 
     def test_port_untrusted_returns_untrusted(self, monkeypatch):
         """When port 8000 is NOT project-owned, returns BackendTrust(status='untrusted')."""
-        from scripts.supervisor import _get_backend_trust
+        from scripts.supervisor import PortProbe, _get_backend_trust
 
         untrusted_pid = 99999
         monkeypatch.setattr(
-            "scripts.supervisor._get_pid_from_port", lambda port: untrusted_pid
+            "scripts.supervisor._probe_port",
+            lambda port: PortProbe(state="occupied", pid=untrusted_pid, reason="occupied"),
         )
         monkeypatch.setattr(
             "scripts.supervisor._is_pid_trusted_backend",
@@ -1191,7 +1221,8 @@ class TestTrustEscalation:
         from scripts.supervisor import _get_backend_trust
 
         monkeypatch.setattr(
-            "scripts.supervisor._get_pid_from_port", lambda port: 65432
+            "scripts.supervisor._probe_port",
+            lambda port: PortProbe(state="occupied", pid=65432, reason="occupied"),
         )
         monkeypatch.setattr(
             "scripts.supervisor._is_pid_trusted_backend",
@@ -1213,7 +1244,8 @@ class TestTrustEscalation:
         from scripts.supervisor import _get_backend_trust
 
         monkeypatch.setattr(
-            "scripts.supervisor._get_pid_from_port", lambda port: 11111
+            "scripts.supervisor._probe_port",
+            lambda port: PortProbe(state="occupied", pid=11111, reason="occupied"),
         )
         monkeypatch.setattr(
             "scripts.supervisor._is_pid_trusted_backend", lambda pid: False,
@@ -1286,6 +1318,7 @@ class TestNoResponseBackoff:
         monkeypatch.setattr("scripts.supervisor._sweep_stale_depthhf_marker", lambda current: 0)
         monkeypatch.setattr("scripts.supervisor._find_rtb_backend_pids", lambda exclude_pid=None: [])
         monkeypatch.setattr("scripts.supervisor._get_pid_from_port", lambda port: 9999 if port == 8000 else None)
+        monkeypatch.setattr("scripts.supervisor._probe_port", _probe_port_from_pid_fn(lambda port: 9999 if port == 8000 else None))
         monkeypatch.setattr("scripts.supervisor._is_pid_trusted_backend", lambda pid: False)
         monkeypatch.setattr("scripts.supervisor._get", lambda path, timeout=5: None)
         monkeypatch.setattr(
@@ -1358,6 +1391,7 @@ class TestNoResponseBackoff:
         monkeypatch.setattr("scripts.supervisor._sweep_stale_depthhf_marker", lambda current: 0)
         monkeypatch.setattr("scripts.supervisor._find_rtb_backend_pids", lambda exclude_pid=None: [])
         monkeypatch.setattr("scripts.supervisor._get_pid_from_port", fake_port_pid)
+        monkeypatch.setattr("scripts.supervisor._probe_port", _probe_port_from_pid_fn(fake_port_pid))
         monkeypatch.setattr("scripts.supervisor._is_pid_trusted_backend", lambda pid: pid == 1234)
         monkeypatch.setattr("scripts.supervisor._get", fake_get)
         monkeypatch.setattr(
@@ -1433,6 +1467,10 @@ class TestNoResponseBackoff:
         monkeypatch.setattr("scripts.supervisor._sweep_stale_depthhf_marker", lambda current: 0)
         monkeypatch.setattr("scripts.supervisor._find_rtb_backend_pids", lambda exclude_pid=None: [])
         monkeypatch.setattr("scripts.supervisor._get_pid_from_port", lambda port: 1234 if port == 8000 and health_calls[0] == 0 else None)
+        monkeypatch.setattr(
+            "scripts.supervisor._probe_port",
+            _probe_port_from_pid_fn(lambda port: 1234 if port == 8000 and health_calls[0] == 0 else None),
+        )
         monkeypatch.setattr("scripts.supervisor._is_pid_trusted_backend", lambda pid: pid == 1234)
         monkeypatch.setattr("scripts.supervisor._get", fake_get)
         monkeypatch.setattr("scripts.supervisor._restart_backend", fake_restart)
@@ -1502,6 +1540,10 @@ class TestNoResponseBackoff:
         monkeypatch.setattr("scripts.supervisor._sweep_stale_depthhf_marker", lambda current: 0)
         monkeypatch.setattr("scripts.supervisor._find_rtb_backend_pids", lambda exclude_pid=None: [])
         monkeypatch.setattr("scripts.supervisor._get_pid_from_port", lambda port: 1234 if port == 8000 and health_calls[0] == 0 else None)
+        monkeypatch.setattr(
+            "scripts.supervisor._probe_port",
+            _probe_port_from_pid_fn(lambda port: 1234 if port == 8000 and health_calls[0] == 0 else None),
+        )
         monkeypatch.setattr("scripts.supervisor._is_pid_trusted_backend", lambda pid: pid == 1234)
         monkeypatch.setattr("scripts.supervisor._get", fake_get)
         monkeypatch.setattr("scripts.supervisor._restart_backend", fake_restart)
@@ -1566,6 +1608,7 @@ class TestNoResponseBackoff:
         monkeypatch.setattr("scripts.supervisor._sweep_stale_depthhf_marker", lambda current: 0)
         monkeypatch.setattr("scripts.supervisor._find_rtb_backend_pids", lambda exclude_pid=None: [])
         monkeypatch.setattr("scripts.supervisor._get_pid_from_port", lambda port: 1234 if port == 8000 else None)
+        monkeypatch.setattr("scripts.supervisor._probe_port", _probe_port_from_pid_fn(lambda port: 1234 if port == 8000 else None))
         monkeypatch.setattr("scripts.supervisor._is_pid_trusted_backend", lambda pid: pid == 1234)
         monkeypatch.setattr("scripts.supervisor._get", fake_get)
         monkeypatch.setattr("scripts.supervisor._restart_backend", fake_restart)
@@ -1629,6 +1672,7 @@ class TestNoResponseBackoff:
         monkeypatch.setattr("scripts.supervisor._sweep_stale_depthhf_marker", lambda current: 0)
         monkeypatch.setattr("scripts.supervisor._find_rtb_backend_pids", lambda exclude_pid=None: [])
         monkeypatch.setattr("scripts.supervisor._get_pid_from_port", lambda port: 1234 if port == 8000 else None)
+        monkeypatch.setattr("scripts.supervisor._probe_port", _probe_port_from_pid_fn(lambda port: 1234 if port == 8000 else None))
         monkeypatch.setattr("scripts.supervisor._is_pid_trusted_backend", lambda pid: pid == 1234)
         monkeypatch.setattr("scripts.supervisor._get", fake_get)
         monkeypatch.setattr("scripts.supervisor._restart_backend", fake_restart)
@@ -2044,6 +2088,7 @@ class TestL2RawRecorderWarmupAutoStart:
         monkeypatch.setattr("scripts.supervisor._sweep_stale_depthhf_marker", lambda current: 0)
         monkeypatch.setattr("scripts.supervisor._find_rtb_backend_pids", lambda exclude_pid=None: [])
         monkeypatch.setattr("scripts.supervisor._get_pid_from_port", lambda port: 1234 if port == 8000 else None)
+        monkeypatch.setattr("scripts.supervisor._probe_port", _probe_port_from_pid_fn(lambda port: 1234 if port == 8000 else None))
         monkeypatch.setattr("scripts.supervisor._is_pid_trusted_backend", lambda pid: pid == 1234)
         monkeypatch.setattr("scripts.supervisor._get", fake_get)
         monkeypatch.setattr("scripts.supervisor._ensure_recorder", lambda current: calls.append("hf") or True)
@@ -2132,6 +2177,7 @@ class TestL2RawRecorderRestartOnDeath:
         monkeypatch.setattr("scripts.supervisor._sweep_stale_depthhf_marker", lambda current: 0)
         monkeypatch.setattr("scripts.supervisor._find_rtb_backend_pids", lambda exclude_pid=None: [])
         monkeypatch.setattr("scripts.supervisor._get_pid_from_port", lambda port: 1234 if port == 8000 else None)
+        monkeypatch.setattr("scripts.supervisor._probe_port", _probe_port_from_pid_fn(lambda port: 1234 if port == 8000 else None))
         monkeypatch.setattr("scripts.supervisor._is_pid_trusted_backend", lambda pid: pid == 1234)
         monkeypatch.setattr("scripts.supervisor._get", fake_get)
         monkeypatch.setattr("scripts.supervisor._ensure_recorder", fake_ensure_hf)
@@ -2190,6 +2236,7 @@ class TestL2RawRecorderRestartOnDeath:
         monkeypatch.setattr("scripts.supervisor._sweep_stale_depthhf_marker", lambda current: 0)
         monkeypatch.setattr("scripts.supervisor._find_rtb_backend_pids", lambda exclude_pid=None: [])
         monkeypatch.setattr("scripts.supervisor._get_pid_from_port", lambda port: 1234 if port == 8000 else None)
+        monkeypatch.setattr("scripts.supervisor._probe_port", _probe_port_from_pid_fn(lambda port: 1234 if port == 8000 else None))
         monkeypatch.setattr("scripts.supervisor._is_pid_trusted_backend", lambda pid: pid == 1234)
         monkeypatch.setattr("scripts.supervisor._get", fake_get)
         monkeypatch.setattr("scripts.supervisor._ensure_recorder", lambda current: True)
@@ -3220,6 +3267,7 @@ class TestTrustBeforeHealthQuery:
         monkeypatch.setattr("scripts.supervisor._sweep_stale_depthhf_marker", lambda current: 0)
         monkeypatch.setattr("scripts.supervisor._find_rtb_backend_pids", lambda exclude_pid=None: [])
         monkeypatch.setattr("scripts.supervisor._get_pid_from_port", lambda port: 9999 if port == 8000 else None)
+        monkeypatch.setattr("scripts.supervisor._probe_port", _probe_port_from_pid_fn(lambda port: 9999 if port == 8000 else None))
         monkeypatch.setattr("scripts.supervisor._is_pid_trusted_backend", lambda pid: False)
         monkeypatch.setattr("scripts.supervisor._get", forbidden_get)
         monkeypatch.setattr("scripts.supervisor._restart_backend", lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("must not restart")))
@@ -3277,6 +3325,7 @@ class TestTrustBeforeHealthQuery:
         monkeypatch.setattr("scripts.supervisor._sweep_stale_depthhf_marker", lambda current: 0)
         monkeypatch.setattr("scripts.supervisor._find_rtb_backend_pids", lambda exclude_pid=None: [])
         monkeypatch.setattr("scripts.supervisor._get_pid_from_port", fake_port_pid)
+        monkeypatch.setattr("scripts.supervisor._probe_port", _probe_port_from_pid_fn(fake_port_pid))
         monkeypatch.setattr("scripts.supervisor._is_pid_trusted_backend", lambda pid: pid == 1234)
         monkeypatch.setattr("scripts.supervisor._get", forbidden_get)
         monkeypatch.setattr("scripts.supervisor._restart_backend", lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("must not restart")))
