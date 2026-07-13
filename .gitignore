@@ -103,3 +103,27 @@ _invoke_*
 
 # Nautilus venv (local environment — never commit)
 .venv-nautilus/
+
+# ── Judgment-day / audit / agent-tooling scratch (local session noise) ──
+# JD judge outputs, prompts and audit run dirs
+.jd_*
+_jd_*
+.tmp_jd_*
+jd-r*
+audit_exit_*
+.tmp_audit_*
+# Throwaway git worktrees created by JD/audit sessions
+.worktrees/
+# Agent/harness runtime state (regenerated per session)
+.pi-subagents/
+.commandcode/
+mcps/
+terminals/
+# Local screenshots and test/lint capture dumps (scratch only — real assets not matched)
+stage2-*.png
+r3-*.png
+smoke_*.png
+test_output.txt
+frontend_test_output.txt
+lint_full.txt
+tmp_*.log
