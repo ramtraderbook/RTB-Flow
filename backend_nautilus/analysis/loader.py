@@ -215,6 +215,17 @@ def load_run(
             "y no se paso --capital de override."
         )
 
+    # G8 (LOW, judgment-day): initial_capital<=0 (from either metrics.json's
+    # "capital" or --capital override) is not a valid basis for a returns
+    # series — zero divides, negative silently sign-flips every return. Fail
+    # loud here, before it reaches trade_returns downstream.
+    if float(initial_capital) <= 0:
+        raise RobustnessInputError(
+            f"initial_capital debe ser > 0, recibido {initial_capital!r} "
+            f"('{_METRICS_FILE}'['capital'] o --capital override) — no se puede "
+            "computar una serie de returns con un capital inicial no positivo."
+        )
+
     if require_fidelity:
         execution_mode = raw_metrics.get("execution_mode")
         if execution_mode != "nautilus_trade_fill":

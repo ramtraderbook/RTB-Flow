@@ -75,6 +75,19 @@ def generate_folds(
     Raises:
         WfoError: si el purge/embargo invariant se viola en algun fold, o si
             la ventana total [date_from, date_to] no alcanza para `k_folds`.
+
+    G4 (MEDIUM, judgment-day) — CAVEAT: `purge_days`/`embargo_days` son
+    conteos de DIAS CALENDARIO, sin ningun vinculo con la duracion real de
+    holding de los trades de la estrategia. Esta funcion es PURA geometria
+    de fechas — no tiene (ni puede tener) acceso a `duration_seconds` de
+    ningun trade real. Un trade que ABRE dentro de la ventana IS y CIERRA
+    despues de terminado el embargo sigue "leakeando" informacion hacia OOS
+    (su entrada fue influenciada por datos que tecnicamente son post-purge)
+    salvo que el CALLER fije `embargo_days >= max holding esperado` de la
+    estrategia bajo prueba. Aceptar `purge_days=0`/`embargo_days=0` es
+    geometricamente VALIDO (no viola el invariante purge/embargo de fechas)
+    pero NO es leak-proof a nivel de overlap de trades — esa garantia es
+    responsabilidad del CALLER, no de esta funcion pura.
     """
     # Guardrail de fidelidad #0 (explicit raise, NUNCA bare assert): input
     # validation ANTES de cualquier aritmetica de fechas. El chequeo

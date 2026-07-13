@@ -447,6 +447,30 @@ class TestDSR:
         stats = run_dsr(returns, n_trials=5)
         assert stats.dsr is None
 
+    def test_degenerate_n_less_than_3_sharpe_per_obs_is_none_not_mean(self):
+        """G9 (LOW) — the n<3 branch used to report `sharpe=mean(returns)`,
+        mislabeling a raw mean as a Sharpe ratio. dsr is already None there;
+        sharpe_per_obs must ALSO be None (not a fabricated number), never
+        the plain mean."""
+        from backend_nautilus.analysis.stats.dsr import run_dsr
+
+        trades = _synthetic_trades(2)
+        returns = trade_returns(trades, INITIAL_CAPITAL)
+        stats = run_dsr(returns, n_trials=5)
+        assert stats.sharpe_per_obs is None
+
+    def test_non_finite_returns_raises(self):
+        """G11 — a NaN/Inf in returns must not silently poison skew/kurtosis/
+        DSR; run_dsr must fail loud with RobustnessInputError."""
+        from backend_nautilus.analysis.contracts import RobustnessInputError
+        from backend_nautilus.analysis.stats.dsr import run_dsr
+
+        trades = _synthetic_trades(30)
+        returns = trade_returns(trades, INITIAL_CAPITAL)
+        returns[5] = np.nan
+        with pytest.raises(RobustnessInputError):
+            run_dsr(returns, n_trials=10)
+
     def test_cast_rule_bare_python_floats(self):
         from backend_nautilus.analysis.stats.dsr import run_dsr
 
@@ -456,6 +480,30 @@ class TestDSR:
         for value in dataclasses.asdict(stats).values():
             if isinstance(value, float):
                 assert type(value) is float
+
+    def test_sharpe_field_is_renamed_sharpe_per_obs_and_unannualized(self):
+        """G2 (HIGH) — OverfitStats.sharpe (per-observation, no sqrt(365)) and
+        RunIdentity.observed_sharpe (annualized, x sqrt(365)) are two
+        INCOMPATIBLE scales. The fix is disclosure via rename: the field is
+        now `sharpe_per_obs`, and it must differ from the annualized
+        returns.sharpe() by ~sqrt(365) on the same return series."""
+        from backend_nautilus.analysis.returns import sharpe as annualized_sharpe
+        from backend_nautilus.analysis.stats.dsr import run_dsr
+
+        trades = _synthetic_trades(30)
+        returns = trade_returns(trades, INITIAL_CAPITAL)
+        stats = run_dsr(returns, n_trials=10)
+
+        assert hasattr(stats, "sharpe_per_obs")
+        assert not hasattr(stats, "sharpe")
+
+        mean_r = float(np.mean(returns))
+        std_r = float(np.std(returns, ddof=1))
+        expected_per_obs = mean_r / std_r
+        assert stats.sharpe_per_obs == pytest.approx(expected_per_obs)
+
+        annualized = annualized_sharpe(returns)
+        assert annualized == pytest.approx(stats.sharpe_per_obs * math.sqrt(365), rel=1e-9)
 
     def test_n_trials_never_defaults_source_grep(self):
         """Honesty guard: inspect dsr.py source, confirm run_dsr's signature has
@@ -526,7 +574,7 @@ class TestWhatIf:
 
 
 class TestPBO:
-    def test_sufficient_history_returns_numeric_and_70_splits(self):
+    def test_sufficient_history_returns_numeric_and_35_splits(self):
         from backend_nautilus.analysis.stats.pbo import run_pbo
 
         trades = _synthetic_trades(50)
@@ -534,11 +582,15 @@ class TestPBO:
         pbo, status, n_splits = run_pbo(returns)
         assert pbo is not None
         assert 0.0 <= pbo <= 1.0
-        # G11 (judgment-day round 1): "computed" was indistinguishable from a
-        # full multi-config CSCV PBO. This single-config auto-consistency
-        # proxy must say so explicitly in its own status string.
-        assert status == "computed_single_config_proxy"
-        assert n_splits == 70
+        # G1 (judgment-day, CRITICAL): the former all-C(8,4) enumeration was
+        # closed under complement (every split paired with its own
+        # complement), which pinned pbo at exactly 0.5 regardless of the
+        # data. The block-0-anchored enumeration below breaks that symmetry
+        # and its status string must no longer claim to be a "computed"
+        # generic value — it is an IS->OOS degradation proxy, not a PBO
+        # probability.
+        assert status == "is_oos_degradation_proxy"
+        assert n_splits == 35
 
     def test_insufficient_history_returns_none_status(self):
         from backend_nautilus.analysis.stats.pbo import run_pbo
@@ -575,8 +627,87 @@ class TestPBO:
         trades = _synthetic_trades(MIN_TRADES_FOR_PBO)
         returns = trade_returns(trades, INITIAL_CAPITAL)
         pbo, status, n_splits = run_pbo(returns)
-        assert status == "computed_single_config_proxy"
-        assert n_splits == 70
+        assert status == "is_oos_degradation_proxy"
+        assert n_splits == 35
+
+    # ── G1 (CRITICAL) — de-tautologize: pbo must NOT be algebraically ──────
+    # pinned at ~0.5 regardless of the data (root cause: the old enumeration
+    # was C(S, S/2) closed under complement — every split paired with its
+    # own complement, so exactly one of each pair satisfied
+    # `oos_sharpe < is_sharpe`, structurally fixing degraded_count at
+    # len(splits)/2).
+
+    def test_stationary_vs_monotone_degrading_produce_different_pbo(self):
+        from backend_nautilus.analysis.stats.pbo import run_pbo
+
+        n = 40
+        # Stationary: identical value on every trade -> zero variance in
+        # every sub-block -> sharpe_of(...) == 0.0 for both IS and OOS on
+        # every split (guarded by returns.py's std<=0 branch) -> oos never
+        # strictly < is -> pbo == 0.0.
+        stationary_returns = np.full(n, 1.0 / INITIAL_CAPITAL)
+
+        # Monotone-degrading: strictly decreasing PnL over time, so block 0
+        # (always anchored into IS) is always the single best block. A
+        # systematic IS->OOS degradation is expected -> pbo far from 0.0.
+        pnls = np.linspace(100.0, -100.0, n)
+        monotone_returns = pnls / INITIAL_CAPITAL
+
+        pbo_stationary, status_stationary, _ = run_pbo(stationary_returns)
+        pbo_monotone, status_monotone, _ = run_pbo(monotone_returns)
+
+        assert status_stationary == "is_oos_degradation_proxy"
+        assert status_monotone == "is_oos_degradation_proxy"
+        assert pbo_stationary != pbo_monotone
+        assert pbo_stationary == pytest.approx(0.0)
+        assert pbo_monotone > 0.5
+
+    def test_split_count_is_c_n_minus_1_choose_half_minus_1(self):
+        import math
+
+        from backend_nautilus.analysis.stats.pbo import run_pbo
+
+        trades = _synthetic_trades(50)
+        returns = trade_returns(trades, INITIAL_CAPITAL)
+        _, _, n_splits = run_pbo(returns, n_splits=8)
+        assert n_splits == math.comb(7, 3) == 35
+
+    def test_n_splits_zero_raises(self):
+        from backend_nautilus.analysis.contracts import RobustnessInputError
+        from backend_nautilus.analysis.stats.pbo import run_pbo
+
+        trades = _synthetic_trades(50)
+        returns = trade_returns(trades, INITIAL_CAPITAL)
+        with pytest.raises(RobustnessInputError):
+            run_pbo(returns, n_splits=0)
+
+    def test_n_splits_one_raises(self):
+        from backend_nautilus.analysis.contracts import RobustnessInputError
+        from backend_nautilus.analysis.stats.pbo import run_pbo
+
+        trades = _synthetic_trades(50)
+        returns = trade_returns(trades, INITIAL_CAPITAL)
+        with pytest.raises(RobustnessInputError):
+            run_pbo(returns, n_splits=1)
+
+    def test_n_splits_odd_raises(self):
+        from backend_nautilus.analysis.contracts import RobustnessInputError
+        from backend_nautilus.analysis.stats.pbo import run_pbo
+
+        trades = _synthetic_trades(50)
+        returns = trade_returns(trades, INITIAL_CAPITAL)
+        with pytest.raises(RobustnessInputError):
+            run_pbo(returns, n_splits=3)
+
+    def test_non_finite_returns_raises(self):
+        from backend_nautilus.analysis.contracts import RobustnessInputError
+        from backend_nautilus.analysis.stats.pbo import run_pbo
+
+        trades = _synthetic_trades(50)
+        returns = trade_returns(trades, INITIAL_CAPITAL)
+        returns[3] = np.nan
+        with pytest.raises(RobustnessInputError):
+            run_pbo(returns)
 
 
 # ── WU3 (H-c) — Familia A returns net-of-execution-haircut ──────────────────

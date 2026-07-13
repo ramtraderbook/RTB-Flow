@@ -145,7 +145,7 @@ def test_verdict_boundary_median_decay_exactly_minus_040_is_not_pass():
 def _overfit_stats(dsr: float) -> OverfitStats:
     return OverfitStats(
         n_trials=12,
-        sharpe=0.4,
+        sharpe_per_obs=0.4,
         skew=0.1,
         kurtosis=3.0,
         dsr=dsr,
@@ -236,7 +236,7 @@ def _overfit_stats_no_dsr() -> OverfitStats:
     """
     return OverfitStats(
         n_trials=2,
-        sharpe=0.1,
+        sharpe_per_obs=0.1,
         skew=0.0,
         kurtosis=0.0,
         dsr=None,
@@ -356,6 +356,50 @@ def test_degenerate_is_fold_marked_not_decay_scoreable():
     degenerate = next(f for f in report.folds if f.fold_id == 1)
     assert healthy.decay_scoreable is True
     assert degenerate.decay_scoreable is False
+
+
+# ── G10 (LOW/policy, judgment-day) — DSR hard-fail floor ────────────────────
+
+
+def test_catastrophic_dsr_forces_fail_even_when_decay_would_pass():
+    """A fold set that satisfies every PASS/WARNING decay condition but whose
+    minimum dsr is catastrophically low (<= DSR_HARD_FAIL_MAX) must FAIL
+    outright — the old code could only ever DOWNGRADE (PASS->WARNING via the
+    dsr<=0.6 gate), never FAIL, no matter how strong the overfit evidence."""
+    from backend_nautilus.analysis.wfo.report import DSR_HARD_FAIL_MAX
+
+    folds = [
+        _fold_with_dsr(0, 2.0, 1.5, 0.1),
+        _fold_with_dsr(1, 2.0, 1.6, 0.71),
+        _fold_with_dsr(2, 2.0, 1.4, 0.80),
+    ]
+    report = build_report(folds, identity=_identity(), fitness_metric="sharpe_ratio")
+    assert report.dsr == pytest.approx(0.1)
+    assert report.dsr <= DSR_HARD_FAIL_MAX
+    assert report.verdict == "FAIL"
+
+
+def test_dsr_above_hard_fail_floor_keeps_existing_downgrade_only_semantics():
+    """dsr just above the hard-fail floor (but still <= 0.6) must still only
+    downgrade to WARNING, not FAIL — the new floor must not swallow the
+    pre-existing 0.6 downgrade gate."""
+    folds = [
+        _fold_with_dsr(0, 2.0, 1.5, 0.55),
+        _fold_with_dsr(1, 2.0, 1.6, 0.71),
+        _fold_with_dsr(2, 2.0, 1.4, 0.80),
+    ]
+    report = build_report(folds, identity=_identity(), fitness_metric="sharpe_ratio")
+    assert report.dsr == pytest.approx(0.55)
+    assert report.verdict == "WARNING"
+
+
+def test_fixed_param_run_unaffected_by_hard_fail_floor():
+    """A fixed-param run (dsr=None throughout) must never be affected by the
+    hard-fail floor — it is gated on `dsr is not None`."""
+    folds = [_fold(0, 2.0, 1.5), _fold(1, 2.0, 1.6), _fold(2, 2.0, -0.5)]
+    report = build_report(folds, identity=_identity())
+    assert report.dsr is None
+    assert report.verdict == "PASS"
 
 
 def test_degenerate_is_fold_cannot_manufacture_silent_pass():

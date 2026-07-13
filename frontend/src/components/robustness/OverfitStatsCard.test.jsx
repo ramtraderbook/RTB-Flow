@@ -5,13 +5,13 @@ import OverfitStatsCard from './OverfitStatsCard'
 function fullStats(overrides = {}) {
   return {
     n_trials: 42,
-    sharpe: 1.2345,
+    sharpe_per_obs: 1.2345,
     skew: -0.5,
     kurtosis: 3.1,
     dsr: 0.72,
     psr_benchmark: 0.55,
     pbo: 0.31,
-    pbo_status: 'computed_single_config_proxy',
+    pbo_status: 'is_oos_degradation_proxy',
     pbo_n_splits: 10,
     ...overrides,
   }
@@ -71,7 +71,7 @@ describe('OverfitStatsCard', () => {
     expect(screen.getByText('débil tras la deflación')).toBeInTheDocument()
   })
 
-  it('G11 — pbo_status=computed_single_config_proxy is surfaced, distinct from a full multi-config PBO', () => {
+  it('G1/G11 — pbo_status=is_oos_degradation_proxy is surfaced, distinct from a full multi-config PBO', () => {
     render(<OverfitStatsCard overfitStats={fullStats()} />)
     expect(screen.getByText(/configuración única/i)).toBeInTheDocument()
   })
@@ -82,5 +82,29 @@ describe('OverfitStatsCard', () => {
     // no runtime handling, silently dropping the disclaimer for those files.
     render(<OverfitStatsCard overfitStats={fullStats({ pbo_status: 'computed' })} />)
     expect(screen.getByText(/configuración única/i)).toBeInTheDocument()
+  })
+
+  it('G1 — legacy pbo_status=computed_single_config_proxy also renders the single-config proxy caveat', () => {
+    // The rename (G1) supersedes "computed_single_config_proxy" with
+    // "is_oos_degradation_proxy" — existing robustness.json files on disk
+    // written under the old name must still show the disclaimer.
+    render(
+      <OverfitStatsCard
+        overfitStats={fullStats({ pbo_status: 'computed_single_config_proxy' })}
+      />
+    )
+    expect(screen.getByText(/configuración única/i)).toBeInTheDocument()
+  })
+
+  it('test_legacy_sharpe_key_renders_via_fallback — G2 re-judge fix: legacy pre-G2 (familia_a/7) artifact with only `sharpe` (no `sharpe_per_obs`) still renders the Sharpe value, not blank', () => {
+    // Legacy robustness.json artifacts written before the G2 rename carried
+    // the per-observation Sharpe under the OLD key `sharpe`. Without the
+    // `sharpe_per_obs ?? sharpe` fallback in OverfitStatsCard, this object
+    // (sharpe_per_obs undefined) would render the '—' placeholder here
+    // instead of the real value.
+    const legacyStats = fullStats({ sharpe_per_obs: undefined, sharpe: 1.2345 })
+    delete legacyStats.sharpe_per_obs
+    render(<OverfitStatsCard overfitStats={legacyStats} />)
+    expect(screen.getByText('1,23')).toBeInTheDocument()
   })
 })

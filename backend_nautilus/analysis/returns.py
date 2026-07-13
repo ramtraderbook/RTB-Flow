@@ -29,7 +29,7 @@ import math
 
 import numpy as np
 
-from backend_nautilus.analysis.contracts import Trade
+from backend_nautilus.analysis.contracts import RobustnessInputError, Trade
 
 # Echoed en RunIdentity.returns_basis (contracts.py) — ver docstring de
 # arriba. Constante unica para que el string nunca diverja entre el reporte
@@ -58,7 +58,18 @@ def trade_returns(trades: list[Trade], initial_capital: float) -> np.ndarray:
 
     Returns:
         Array numpy de dtype float con un valor por trade. Vacio si no hay trades.
+
+    Raises:
+        RobustnessInputError: `initial_capital <= 0` — G8 (LOW, judgment-day)
+            defensive guard: `loader.py` already rejects this at load time,
+            but this is the last line of defense against a silent sign-flip
+            (negative capital) or a raw `ZeroDivisionError` (zero capital)
+            for any caller that builds `RunInputs` by hand.
     """
+    if initial_capital <= 0:
+        raise RobustnessInputError(
+            f"trade_returns: initial_capital debe ser > 0, recibido {initial_capital!r}."
+        )
     return np.array([adjusted_pnl_net(t) / initial_capital for t in trades], dtype=float)
 
 

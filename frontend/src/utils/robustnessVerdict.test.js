@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest'
-import { verdict, DSR_MIN, PBO_MAX, VERDICT_COLORS } from './robustnessVerdict'
+import { verdict, DSR_MIN, PBO_DEGRADATION_MAX, VERDICT_COLORS } from './robustnessVerdict'
 
 describe('robustnessVerdict — INSUFFICIENT vs REJECT (C2, judgment-day round 2)', () => {
   it('exports an INSUFFICIENT color distinct from REJECT (neutral, not red)', () => {
@@ -13,32 +13,38 @@ describe('robustnessVerdict — INSUFFICIENT vs REJECT (C2, judgment-day round 2
     expect(verdict(null, 0.4)).not.toBe('REJECT')
   })
 
-  it('null pbo -> INSUFFICIENT, never REJECT', () => {
-    expect(verdict(0.7, null)).toBe('INSUFFICIENT')
-    expect(verdict(0.7, null)).not.toBe('REJECT')
-  })
-
   it('NaN dsr -> INSUFFICIENT, never REJECT', () => {
     expect(verdict(NaN, 0.4)).toBe('INSUFFICIENT')
-  })
-
-  it('NaN pbo -> INSUFFICIENT, never REJECT', () => {
-    expect(verdict(0.7, NaN)).toBe('INSUFFICIENT')
   })
 
   it('both null -> INSUFFICIENT', () => {
     expect(verdict(null, null)).toBe('INSUFFICIENT')
   })
 
-  it('a real REJECT (both conditions genuinely fail) still returns REJECT, not INSUFFICIENT', () => {
+  it('a real REJECT (dsr genuinely fails) still returns REJECT, not INSUFFICIENT', () => {
     expect(verdict(0.3, 0.9)).toBe('REJECT')
   })
 })
 
-describe('robustnessVerdict', () => {
+// ── G1 (CRITICAL, judgment-day) — PBO is no longer a required ROBUST gate ──
+//
+// pbo.py's "PBO" is a single-config IS->OOS Sharpe degradation proxy, not a
+// Bailey CSCV probability (see stats/pbo.py docstring). DSR is the real
+// promotion gate; a systematic degradation signal (pbo >= PBO_DEGRADATION_MAX)
+// can only DOWNGRADE a DSR-pass to CAUTION — it can never force REJECT on its
+// own, and it is never required for ROBUST. INSUFFICIENT now keys on dsr alone.
+//
+// R2-2 (judgment-day round 2, miscalibrated threshold fix): 0.5 is the NULL
+// CENTER of the block-0-anchored statistic (no systematic degradation), NOT
+// a "half of splits degraded = caution" cutoff. `PBO_MAX=0.5` used to CAUTION
+// ~half of statistically-neutral, DSR-passing strategies on coin-flip noise
+// (smallest reachable trigger 18/35≈0.514). `PBO_DEGRADATION_MAX=0.65` sits
+// clearly above the null center — only a value clearly indicating systematic
+// degradation downgrades ROBUST->CAUTION.
+describe('robustnessVerdict — G1: PBO downgrade-only semantics', () => {
   it('exports the exact threshold constants', () => {
     expect(DSR_MIN).toBe(0.6)
-    expect(PBO_MAX).toBe(0.5)
+    expect(PBO_DEGRADATION_MAX).toBe(0.65)
   })
 
   it('exports VERDICT_COLORS for all three verdicts, each with fg !== bg', () => {
@@ -50,52 +56,51 @@ describe('robustnessVerdict', () => {
     }
   })
 
-  it('dsr boundary exactly 0.6 -> not ROBUST (not strictly greater)', () => {
-    expect(verdict(0.6, 0.4)).not.toBe('ROBUST')
-  })
-
-  it('dsr boundary exactly 0.6 with pbo otherwise passing -> CAUTION (monotonic, not a REJECT escalation)', () => {
-    expect(verdict(0.6, 0.1)).toBe('CAUTION')
-  })
-
-  it('pbo boundary exactly 0.5 -> not ROBUST (not strictly less)', () => {
-    expect(verdict(0.7, 0.5)).not.toBe('ROBUST')
-  })
-
-  it('pbo boundary exactly 0.5 with dsr otherwise passing -> CAUTION', () => {
-    expect(verdict(0.9, 0.5)).toBe('CAUTION')
-  })
-
-  it('both boundaries simultaneously (dsr=0.6, pbo=0.5) -> REJECT (neither condition holds)', () => {
-    expect(verdict(0.6, 0.5)).toBe('REJECT')
-  })
-
-  it('improving dsr just past the boundary flips CAUTION to ROBUST (monotonicity)', () => {
-    expect(verdict(0.6, 0.1)).toBe('CAUTION')
-    expect(verdict(0.601, 0.1)).toBe('ROBUST')
-  })
-
-  it('both thresholds pass -> ROBUST', () => {
-    expect(verdict(0.7, 0.4)).toBe('ROBUST')
-  })
-
-  it('only dsr ok -> CAUTION', () => {
-    expect(verdict(0.7, 0.6)).toBe('CAUTION')
-  })
-
-  it('only pbo ok -> CAUTION', () => {
-    expect(verdict(0.5, 0.4)).toBe('CAUTION')
-  })
-
-  it('null dsr -> INSUFFICIENT, not REJECT (C2 — insufficient data is not a failed test)', () => {
+  it('dsr null -> INSUFFICIENT regardless of pbo', () => {
     expect(verdict(null, 0.4)).toBe('INSUFFICIENT')
+    expect(verdict(null, null)).toBe('INSUFFICIENT')
   })
 
-  it('null pbo -> INSUFFICIENT, not REJECT', () => {
-    expect(verdict(0.7, null)).toBe('INSUFFICIENT')
+  it('dsr NaN -> INSUFFICIENT regardless of pbo', () => {
+    expect(verdict(NaN, 0.1)).toBe('INSUFFICIENT')
   })
 
-  it('NaN dsr -> INSUFFICIENT, not REJECT', () => {
-    expect(verdict(NaN, 0.4)).toBe('INSUFFICIENT')
+  it('dsr fails -> REJECT regardless of pbo (even a great pbo cannot rescue it)', () => {
+    expect(verdict(0.1, 0.01)).toBe('REJECT')
+    expect(verdict(0.1, null)).toBe('REJECT')
+  })
+
+  it('dsr passes + pbo null -> ROBUST (pbo is advisory, never required)', () => {
+    expect(verdict(0.9, null)).toBe('ROBUST')
+  })
+
+  it('dsr passes + pbo below PBO_DEGRADATION_MAX -> ROBUST', () => {
+    expect(verdict(0.9, 0.1)).toBe('ROBUST')
+  })
+
+  it('dsr passes + pbo at the null center (0.5) -> ROBUST, NOT CAUTION (R2-2)', () => {
+    // 0.5 is the null center of the anchored statistic (no systematic
+    // degradation) — it must never trigger a downgrade on its own.
+    expect(verdict(0.9, 0.5)).toBe('ROBUST')
+  })
+
+  it('dsr passes + pbo in [0.5, 0.65) (near-null noise) -> ROBUST, NOT CAUTION (R2-2)', () => {
+    expect(verdict(0.7, 0.5)).toBe('ROBUST')
+    expect(verdict(0.7, 0.55)).toBe('ROBUST')
+    expect(verdict(0.7, 0.6499)).toBe('ROBUST')
+  })
+
+  it('dsr passes + pbo >= PBO_DEGRADATION_MAX -> CAUTION (downgrade, never REJECT)', () => {
+    expect(verdict(0.9, 0.65)).toBe('CAUTION')
+    expect(verdict(0.9, 0.9)).toBe('CAUTION')
+  })
+
+  it('dsr boundary exactly DSR_MIN -> REJECT (not strictly greater)', () => {
+    expect(verdict(0.6, 0.1)).toBe('REJECT')
+  })
+
+  it('improving dsr just past the boundary flips REJECT to ROBUST/CAUTION (monotonicity)', () => {
+    expect(verdict(0.6, 0.1)).toBe('REJECT')
+    expect(verdict(0.601, 0.1)).toBe('ROBUST')
   })
 })

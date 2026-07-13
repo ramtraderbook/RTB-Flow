@@ -60,6 +60,7 @@ def build_report(
     identity: ScenarioRunIdentity,
     baseline_metrics: SegmentMetrics,
     scenario_results_raw: list[tuple[ScenarioSpec, SegmentMetrics]],
+    min_baseline_pnl: float = 0.0,
 ) -> ScenarioReport:
     """Ensambla el `ScenarioReport` final desde metricas baseline + stressed.
 
@@ -72,10 +73,20 @@ def build_report(
             garantiza que solo llegan aca celdas que pasaron el read-back
             guard; una celda fail-closed nunca llega a este punto, ver
             design.md Key Decision 2 — el run entero aborta antes).
+        min_baseline_pnl: piso de PnL baseline para considerar que hay un
+            edge economicamente significativo que estresar (default 0.0 —
+            comportamiento previo, back-compat). G5 (MEDIUM, judgment-day):
+            un baseline "positivo" de 1 centavo NO tiene edge real que
+            estresar — sin un piso configurado, ese caso caia al mismo
+            camino CAUTION/ROBUST que un baseline saludable. El OPERADOR
+            deberia fijar un piso positivo (ej. un `total_pnl` minimo
+            economicamente relevante) antes de usar este reporte para una
+            decision de promocion.
 
     Returns:
         `ScenarioReport` con `promotion_gate` fail-closed:
-        - baseline 0 trades o `total_pnl <= 0` -> INCONCLUSIVE (no edge to stress)
+        - baseline 0 trades o `total_pnl <= min_baseline_pnl` -> INCONCLUSIVE
+          (no edge meaningful to stress)
         - cualquier `sign_flipped` o `retention < RETENTION_FLOOR` -> REJECT
         - todos `retention >= RETENTION_ROBUST` (sin flip) -> ROBUST
         - de lo contrario (todos >= floor, al menos uno en [0.50,0.80)) -> CAUTION
@@ -83,7 +94,7 @@ def build_report(
     baseline_pnl = float(baseline_metrics.total_pnl)
     baseline_trades = int(baseline_metrics.total_trades)
 
-    if baseline_trades == 0 or baseline_pnl <= 0:
+    if baseline_trades == 0 or baseline_pnl <= min_baseline_pnl:
         return ScenarioReport(
             schema_version=SCHEMA_VERSION,
             generated_at=datetime.datetime.now(datetime.timezone.utc).isoformat(),

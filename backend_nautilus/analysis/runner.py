@@ -75,7 +75,18 @@ from backend_nautilus.analysis.stats.whatif import run_whatif
 # unlike /3-/5, because this one also adds `RunIdentity.returns_basis` as an
 # explicit disclosure field). Compat/legacy artifacts with no haircut field
 # parse as 0.0 (loader.py) and are numerically unaffected.
-SCHEMA_VERSION = "familia_a/7"
+# Bumped to /8 (judgment-day, G1/G2 fixes): SHAPE + VALUE change under a new
+# schema string. G1 (CRITICAL): `stats/pbo.py`'s enumeration was closed
+# under complement (C(S,S/2) splits, every split paired with its own
+# complement), which pinned `overfit_stats.pbo` at exactly 0.5 REGARDLESS OF
+# THE DATA — fixed by anchoring block 0 to IS (C(S-1, S/2-1) splits, no
+# longer closed under complement); `pbo_status` string renamed
+# "computed_single_config_proxy" -> "is_oos_degradation_proxy" (this was
+# never a Bailey CSCV probability). G2 (HIGH): `OverfitStats.sharpe`
+# (per-observation, unannualized) renamed to `sharpe_per_obs` — disclosure
+# fix so it is never confused with `RunIdentity.observed_sharpe`
+# (annualized, x sqrt(365), a ~19.1x different scale on the same data).
+SCHEMA_VERSION = "familia_a/8"
 
 # Canonical, order-stable list of the five Familia A analyses. Also fixes the
 # RNG substream index of each stochastic analysis (see `run`): bootstrap and
@@ -196,7 +207,9 @@ def run(
         if dsr_selected:
             dsr_stats = run_dsr(returns=returns, n_trials=n_trials)
             dsr_n_trials: int | None = int(n_trials)
-            dsr_sharpe = float(dsr_stats.sharpe)
+            dsr_sharpe = (
+                float(dsr_stats.sharpe_per_obs) if dsr_stats.sharpe_per_obs is not None else None
+            )
             dsr_skew = float(dsr_stats.skew)
             dsr_kurtosis = float(dsr_stats.kurtosis)
             dsr_value = float(dsr_stats.dsr) if dsr_stats.dsr is not None else None
@@ -218,7 +231,7 @@ def run(
 
         overfit_stats = OverfitStats(
             n_trials=dsr_n_trials,
-            sharpe=dsr_sharpe,
+            sharpe_per_obs=dsr_sharpe,
             skew=dsr_skew,
             kurtosis=dsr_kurtosis,
             dsr=dsr_value,

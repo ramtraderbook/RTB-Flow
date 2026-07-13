@@ -134,14 +134,14 @@ def test_pbo_only_marks_dsr_absent_via_none_n_trials():
     ov = report.overfit_stats
     assert ov is not None
     assert ov.n_trials is None
-    assert ov.sharpe is None
+    assert ov.sharpe_per_obs is None
     assert ov.skew is None
     assert ov.kurtosis is None
     assert ov.dsr is None
     assert ov.psr_benchmark is None
     # PBO si corrio (50 trades >= MIN_TRADES_FOR_PBO).
     assert ov.pbo is not None
-    assert ov.pbo_status == "computed_single_config_proxy"
+    assert ov.pbo_status == "is_oos_degradation_proxy"
 
 
 def test_neither_dsr_nor_pbo_selected_overfit_is_none():
