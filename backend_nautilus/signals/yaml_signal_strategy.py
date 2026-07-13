@@ -1751,6 +1751,19 @@ class YAMLSignalStrategy(Strategy):
 
         if exit_signal.close_pct >= 100.0:
             self._current_position = None
+            # FIX 4 (Finding H gap): snapshot the exit-level audit fields from the
+            # pending gate BEFORE nulling it. The legacy/market-close (condition-exit)
+            # path clears _pending_native_exit here, but the close fill can reach
+            # on_order_filled AFTER this clear (stash-close branch), where it reads
+            # exit_price from _pending_native_exit — by then None → exit_signal_price
+            # exported NULL. Carrying the level on the stashed trade record lets that
+            # branch recover it. Audit/display-only; never feeds realized_pnl.
+            _pending = self._pending_native_exit or {}
+            _exit_audit = {
+                "exit_intended_price": _pending.get("intended_price"),
+                "exit_signal_price": _pending.get("exit_price"),
+                "exit_intended_time": _pending.get("intended_time"),
+            }
             # Clear the gate flag so the mode-agnostic check
             #   _current_position OR _pending_native_exit
             # does not wedge same-bar re-entry in backtest.
@@ -1764,6 +1777,9 @@ class YAMLSignalStrategy(Strategy):
                 and self._sim is None
                 and self._native_open_trade is not None
             ):
+                # FIX 4: carry the preserved exit level on the stash so the
+                # stash-close branch in on_order_filled can export it.
+                self._native_open_trade.update(_exit_audit)
                 self._native_ledger_trade_pending_close = self._native_open_trade
                 self._native_open_trade = None
         else:
@@ -2078,7 +2094,12 @@ class YAMLSignalStrategy(Strategy):
         fill_qty = self._native_float(entry_fill.get("quantity"))
         full_qty = intended_qty if (intended_qty is not None and intended_qty > 0) else fill_qty
         exit_cfg = getattr(pos, "exit_config", None)
-        tp1_close_pct = float(getattr(exit_cfg, "tp1_close_pct", 100.0) or 100.0)
+        # FIX 5: None-only coercion — a MISSING tp1_close_pct defaults to a full
+        # close, but a genuine 0.0 (a 0% no-op TP1 leg) must NOT be promoted to 100%.
+        # The old `or 100.0` treated 0.0 as falsy → a full-qty TP1. A 0% leg rounds to
+        # zero qty below and is skipped cleanly (consistent with FIX I).
+        _tp1_pct_cfg = getattr(exit_cfg, "tp1_close_pct", 100.0)
+        tp1_close_pct = float(_tp1_pct_cfg if _tp1_pct_cfg is not None else 100.0)
         sl_level = getattr(pos, "current_sl", None)
         tp1_level = getattr(pos, "tp1_price", None)
         tp2_level = getattr(pos, "tp2_price", None)
@@ -2145,12 +2166,20 @@ class YAMLSignalStrategy(Strategy):
                         exc,
                     )
                     self._bracket_tp1_id = None
-            # NOTE: only submit TP2 if TP1 actually submitted (else a TP1 that
-            # rounded to zero would leave TP2 covering ~full qty at the TP2 price).
-            # NOTE: size TP2 from the QUANTIZED TP1 qty so TP1+TP2 == position
-            # (not the unrounded float, which overshoots by up to one min-lot).
-            if tp1_qty is not None and partial and tp2_level is not None:
-                tp2_qty = self._safe_native_quantity(max(full_qty - float(tp1_qty), 0.0))
+            # TP2 (remainder) whenever TP1 is partial and a tp2 level exists —
+            # DECOUPLED from whether the TP1 LEG actually submitted (JD r2 LOW fix).
+            # A 0% TP1 (tp1_close_pct=0, a deliberate no-op leg) or a TP1 that
+            # rounded to zero qty closes NOTHING, so TP2 must still cover the WHOLE
+            # remainder (= the full position, since TP1 took none) — the old
+            # `tp1_qty is not None` gate suppressed TP2 too, leaving the position
+            # riding SL-only. When TP1 DID submit a partial, TP2 covers the leftover.
+            # NOTE: size TP2 from the QUANTIZED TP1 qty (0 when TP1 skipped) so
+            # TP1+TP2 == position (not the unrounded float, which overshoots by up
+            # to one min-lot). SL is submitted independently above, so this never
+            # introduces a naked/unprotected state.
+            if partial and tp2_level is not None:
+                _tp1_submitted_qty = float(tp1_qty) if tp1_qty is not None else 0.0
+                tp2_qty = self._safe_native_quantity(max(full_qty - _tp1_submitted_qty, 0.0))
                 if tp2_qty is not None:
                     tp2 = self.order_factory.limit(
                         instrument_id=self._instrument_id, order_side=exit_side,
@@ -2711,9 +2740,21 @@ class YAMLSignalStrategy(Strategy):
                         "exit_fill_quantity": self._sum_native_values(
                             stash.get("exit_fill_quantity"), fill.get("quantity")
                         ),
-                        "exit_intended_price": (self._pending_native_exit or {}).get("intended_price"),
-                        "exit_signal_price": (self._pending_native_exit or {}).get("exit_price"),
-                        "exit_intended_time": (self._pending_native_exit or {}).get("intended_time"),
+                        # FIX 4 (Finding H gap): _process_exit_inline clears
+                        # _pending_native_exit before this stashed close fill arrives,
+                        # so prefer the live pending value but fall back to the level
+                        # preserved onto the stash record (audit/display-only). `.get`
+                        # with a default fires the fallback only when the pending key is
+                        # ABSENT (pending is None → {}), never masking a live value.
+                        "exit_intended_price": (self._pending_native_exit or {}).get(
+                            "intended_price", stash.get("exit_intended_price")
+                        ),
+                        "exit_signal_price": (self._pending_native_exit or {}).get(
+                            "exit_price", stash.get("exit_signal_price")
+                        ),
+                        "exit_intended_time": (self._pending_native_exit or {}).get(
+                            "intended_time", stash.get("exit_intended_time")
+                        ),
                     }
                 )
                 return
@@ -2834,7 +2875,15 @@ class YAMLSignalStrategy(Strategy):
                     # so its is_partial row + tp1_hit survive, BEFORE this
                     # full-close fill claims the ledger row. No-op unless a genuine
                     # deferred partial exists (see the guards in the helper).
-                    if _bracket_reason in ("stop_loss", "take_profit_2"):
+                    if _bracket_reason in ("stop_loss", "trailing_stop", "take_profit_2"):
+                        # FIX 1 (PR #225 FIX G regression): a trailing-RAISED SL now
+                        # labels "trailing_stop" (not "stop_loss"), but it is the SAME
+                        # terminal full-close and must finalize a deferred partial TP1
+                        # leg identically — otherwise the deferred TP1 + trailing SL
+                        # merge into one mislabeled ledger row (wrong per-leg PnL/reason
+                        # attribution). closing_reason=_bracket_reason ("trailing_stop")
+                        # still DIFFERS from the deferred take_profit_1 partial_reason,
+                        # so the sibling-close split fires correctly.
                         # allow_terminal_full_qty_leg: on this SL/TP2 full-close path
                         # a full-qty TERMINAL leg that only partially filled must book
                         # its own portion as its own attributed leg (per-reason
@@ -2864,8 +2913,13 @@ class YAMLSignalStrategy(Strategy):
                         _bracket_close_pct = 100.0
                         if _bracket_reason == "take_profit_1":
                             _ec = getattr(self._current_position, "exit_config", None)
+                            # FIX 5: None-only coercion — a genuine 0.0 stays 0.0 (a 0%
+                            # TP1 is a no-op leg, never submitted, so this on-fill path
+                            # is not normally reached for it; kept consistent with the
+                            # bracket-construction site and FIX I).
+                            _tp1_pct = getattr(_ec, "tp1_close_pct", 100.0)
                             _bracket_close_pct = float(
-                                getattr(_ec, "tp1_close_pct", 100.0) or 100.0
+                                _tp1_pct if _tp1_pct is not None else 100.0
                             )
                         # FIX B4: populate intended_price / exit_price from the
                         # matching position level so execution_quality can measure
@@ -2873,7 +2927,11 @@ class YAMLSignalStrategy(Strategy):
                         _pos_for_price = self._current_position
                         _bracket_intended = None
                         if _pos_for_price is not None:
-                            if _bracket_reason == "stop_loss":
+                            # FIX 2 (PR #225 FIX G regression): a trailing_stop fills at
+                            # the (trailing-raised) SL level, so its intended_price is
+                            # current_sl — same as a stop_loss. Audit/display-only;
+                            # never feeds realized_pnl.
+                            if _bracket_reason in ("stop_loss", "trailing_stop"):
                                 _bracket_intended = getattr(_pos_for_price, "current_sl", None)
                             elif _bracket_reason == "take_profit_1":
                                 _bracket_intended = getattr(_pos_for_price, "tp1_price", None)
@@ -2928,7 +2986,9 @@ class YAMLSignalStrategy(Strategy):
                         _pos_for_price = self._current_position
                         _bracket_intended = None
                         if _pos_for_price is not None:
-                            if _bracket_reason == "stop_loss":
+                            # FIX 2 (PR #225 FIX G regression): trailing_stop → current_sl,
+                            # same as stop_loss (audit/display-only, never feeds PnL).
+                            if _bracket_reason in ("stop_loss", "trailing_stop"):
                                 _bracket_intended = getattr(_pos_for_price, "current_sl", None)
                             elif _bracket_reason == "take_profit_1":
                                 _bracket_intended = getattr(_pos_for_price, "tp1_price", None)
@@ -3196,7 +3256,20 @@ class YAMLSignalStrategy(Strategy):
         # to skip when the SL itself is the exit reducing the position (a full
         # 100% close fires PositionClosed, not Changed; the guard is defensive).
         # No-op in default (non-bracket) mode where `_bracket_sl_id` is None.
-        if self._pending_native_exit_reason != "stop_loss":
+        #
+        # BLOCKER FIX (JD r2, 3rd stale consumer of PR #225 FIX G): a
+        # trailing-RAISED SL now labels its exit reason "trailing_stop" (not
+        # "stop_loss"). A multi-slice trailing-SL fill fires one PositionChanged
+        # per slice; if this guard only skipped "stop_loss", each intermediate
+        # slice would call `_resize_bracket_sl_to_remaining` — a modify_order on
+        # the SAME SL order that is MID-FILL — shrinking it to the not-yet-final
+        # remainder and UNDER-closing, stranding a residual with NO stop that
+        # rides to max_hold/EOD (same fidelity-break class as the overfill bug).
+        # The SL-is-the-exit skip must therefore treat BOTH terminal-SL labels
+        # identically. NOTE: the reason-label has now proven fragile 3 separate
+        # times (finalize tuple, intended_price, this guard); any FUTURE
+        # SL-terminal exit reason MUST be added to this tuple too.
+        if self._pending_native_exit_reason not in ("stop_loss", "trailing_stop"):
             self._resize_bracket_sl_to_remaining(position.get("quantity"))
 
         exit_cid = open_trade.get("exit_client_order_id")
@@ -3389,8 +3462,9 @@ class YAMLSignalStrategy(Strategy):
         # finalized. A deferred partial to finalize is a take_profit_1 leg (standard
         # partial-close intent) OR a terminal take_profit_2 leg (TP2 always closes
         # 100% of the remainder and can partial-fill across thin slices); a SL leg's
-        # own later slices carry partial_reason == stop_loss and must never be split
-        # here. The closing_reason guard below ensures a deferred TP2 is not split by
+        # own later slices carry partial_reason == stop_loss (or "trailing_stop" for a
+        # trailing-raised SL — see the reason-label fragility note at the SL-resize
+        # guard) and must never be split here. The closing_reason guard below ensures a deferred TP2 is not split by
         # its OWN slice. Missing/None close_pct defaults to terminal (100),
         # matching _pending_native_exit_blocks_conditions.
         #
@@ -3751,12 +3825,51 @@ class YAMLSignalStrategy(Strategy):
             if _cid_str in _comp_ids:
                 _comp_ids.discard(_cid_str)
                 self._native_overfill_flatten_in_flight = False
+                # FIX 3 (Finding A r3 gap — FIX E consistency): the SYNC build/submit
+                # failure paths in `_guard_bracket_overfill_flip` set
+                # `_native_overfill_unrecovered` (fail-closed, halt new entries) when
+                # the naked reverse cannot be flattened. An ASYNC reject of that same
+                # compensating flatten must be consistent: if the net position is STILL
+                # non-flat (the reverse remains open), fail-closed too — otherwise a new
+                # entry would pile onto a naked reverse (fabricated PnL, fidelity break).
+                # If the net is already flat (the common benign case: the reverse was
+                # unwound by a concurrent condition-exit and the reduce_only rejected on
+                # a now-flat position), re-arm only — no false halt. Deterministic:
+                # reads the exchange-confirmed `portfolio.net_position`, no wall-clock.
+                _still_reverse = False
+                _instrument_id = getattr(self, "_instrument_id", None)
+                _portfolio = getattr(self, "portfolio", None)
+                if _instrument_id is not None and _portfolio is not None:
+                    try:
+                        _net = float(_portfolio.net_position(_instrument_id))
+                    except Exception as _net_exc:
+                        # FIX (JD r2 LOW): a net_position READ FAILURE must NOT
+                        # resolve to "flat" (fail-OPEN) — that contradicts the
+                        # fail-closed intent of this halt and would let a new entry
+                        # pile onto a possibly still-open naked reverse (fabricated
+                        # PnL, fidelity break). An unreadable net is UNKNOWN, so
+                        # fail-CLOSED: halt new entries exactly as a confirmed
+                        # still-open reverse does. Deterministic (no wall-clock).
+                        _still_reverse = True
+                        logger.critical(
+                            "[native][bracket] net_position read FAILED during "
+                            "compensating overfill-flatten reject (%s: %s) — net "
+                            "state UNKNOWN, failing CLOSED (new entries HALTED).",
+                            type(_net_exc).__name__, _net_exc,
+                        )
+                    else:
+                        if abs(_net) > 1e-9:
+                            _still_reverse = True
+                if _still_reverse:
+                    self._native_overfill_unrecovered = True
                 logger.critical(
                     "[native][bracket] compensating overfill-flatten %s (reason=%s) "
-                    "— naked reverse may REMAIN OPEN; overfill guard RE-ARMED so a "
-                    "subsequent overfill is caught. Manual intervention may be required.",
+                    "— naked reverse %s; overfill guard RE-ARMED so a subsequent "
+                    "overfill is caught. Manual intervention may be required.",
                     rejection_type,
                     reason,
+                    "STILL OPEN → new entries HALTED (fail-closed)"
+                    if _still_reverse else "already flat",
                 )
                 return
 
