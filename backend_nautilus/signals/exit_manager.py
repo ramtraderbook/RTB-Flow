@@ -326,7 +326,7 @@ class ExitManager:
             # sim-time source (now_ms) — no wall-clock introduced.
             if config.exit_on_context_invalidation:
                 ctx_exit = self._check_context_invalidation(
-                    position, current_price, context, config
+                    position, current_price, context, config, now_ms
                 )
                 if ctx_exit:
                     return ctx_exit
@@ -428,7 +428,7 @@ class ExitManager:
         # passes so a state-triggered exit books at seg_close, not the bar extreme.
         if not skip_condition_exits and config.exit_on_context_invalidation:
             ctx_exit = self._check_context_invalidation(
-                position, current_price, context, config
+                position, current_price, context, config, now_ms
             )
             if ctx_exit:
                 return ctx_exit
@@ -559,6 +559,7 @@ class ExitManager:
         current_price: float,
         context: "ContextState",
         config: ExitConfig,
+        now_ms: float,
     ) -> Optional[ExitSignal]:
         """Cerrar si el régimen macro 4H ya no permite la dirección de esta posición.
 
@@ -596,6 +597,16 @@ class ExitManager:
         if not allowed:
             # Sin restricción persistida → nada contra qué invalidar (preserva el
             # comportamiento previo para estrategias sin restricción de modo).
+            return None
+
+        # FIX F (context stale/invalid trust guard): fail-SAFE. Nunca cerrar una
+        # posición sobre un régimen 4H NO CONFIABLE — si el ContextState está stale
+        # (evaluated_at antiguo) o inválido (valid_until vencido/nunca seteado), el
+        # modo cacheado puede estar desactualizado. Un context_invalidation basado en
+        # un régimen viejo cerraría una posición por un modo que ya no es real →
+        # devolver None y dejar que SL/TP/max_hold protejan. Un context recién
+        # evaluado (context_evaluator.evaluate) siempre trae ambos timestamps.
+        if context.is_stale(now_ms) or not context.is_valid(now_ms):
             return None
 
         mode = context.market_mode
