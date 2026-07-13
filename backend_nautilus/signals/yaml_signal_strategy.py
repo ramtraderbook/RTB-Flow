@@ -86,6 +86,16 @@ logger = get_logger("signals.yaml_signal_strategy")
 # Not used for throttling anymore — evaluation cadence is driven by on_bar(5min).
 _EVAL_THROTTLE_MS: float = 5_000.0
 
+# SINGLE SOURCE OF TRUTH for the exit-reason labels that denote a TERMINAL
+# stop-loss close. A trailing-raised SL fills at its (trailing-moved) trigger and
+# is labelled "trailing_stop", yet it is still a terminal SL close and must be
+# treated identically to the initial "stop_loss" by EVERY consumer that keys on
+# the SL label (deferred-partial finalize gate, intended_price population, and the
+# SL-resize skip guard). The reason label proved fragile 3 separate times across
+# those consumers when the tuple was hand-maintained per site; keeping it here
+# means a FUTURE SL-terminal reason (e.g. "breakeven_stop") is added in ONE place.
+_SL_TERMINAL_REASONS = ("stop_loss", "trailing_stop")
+
 # One-time warning guard for the A3 naked-SL downgrade (keyed by strategy name),
 # mirroring trigger_evaluator._ORDERING_TYPE_WARNED. Without it, a strategy that
 # structurally cannot compute a stop would log a WARNING on EVERY 5m bar in live
@@ -2875,7 +2885,7 @@ class YAMLSignalStrategy(Strategy):
                     # so its is_partial row + tp1_hit survive, BEFORE this
                     # full-close fill claims the ledger row. No-op unless a genuine
                     # deferred partial exists (see the guards in the helper).
-                    if _bracket_reason in ("stop_loss", "trailing_stop", "take_profit_2"):
+                    if _bracket_reason in (*_SL_TERMINAL_REASONS, "take_profit_2"):
                         # FIX 1 (PR #225 FIX G regression): a trailing-RAISED SL now
                         # labels "trailing_stop" (not "stop_loss"), but it is the SAME
                         # terminal full-close and must finalize a deferred partial TP1
@@ -2931,7 +2941,7 @@ class YAMLSignalStrategy(Strategy):
                             # the (trailing-raised) SL level, so its intended_price is
                             # current_sl — same as a stop_loss. Audit/display-only;
                             # never feeds realized_pnl.
-                            if _bracket_reason in ("stop_loss", "trailing_stop"):
+                            if _bracket_reason in _SL_TERMINAL_REASONS:
                                 _bracket_intended = getattr(_pos_for_price, "current_sl", None)
                             elif _bracket_reason == "take_profit_1":
                                 _bracket_intended = getattr(_pos_for_price, "tp1_price", None)
@@ -2988,7 +2998,7 @@ class YAMLSignalStrategy(Strategy):
                         if _pos_for_price is not None:
                             # FIX 2 (PR #225 FIX G regression): trailing_stop → current_sl,
                             # same as stop_loss (audit/display-only, never feeds PnL).
-                            if _bracket_reason in ("stop_loss", "trailing_stop"):
+                            if _bracket_reason in _SL_TERMINAL_REASONS:
                                 _bracket_intended = getattr(_pos_for_price, "current_sl", None)
                             elif _bracket_reason == "take_profit_1":
                                 _bracket_intended = getattr(_pos_for_price, "tp1_price", None)
@@ -3266,10 +3276,11 @@ class YAMLSignalStrategy(Strategy):
         # remainder and UNDER-closing, stranding a residual with NO stop that
         # rides to max_hold/EOD (same fidelity-break class as the overfill bug).
         # The SL-is-the-exit skip must therefore treat BOTH terminal-SL labels
-        # identically. NOTE: the reason-label has now proven fragile 3 separate
-        # times (finalize tuple, intended_price, this guard); any FUTURE
-        # SL-terminal exit reason MUST be added to this tuple too.
-        if self._pending_native_exit_reason not in ("stop_loss", "trailing_stop"):
+        # identically. NOTE: the reason-label proved fragile 3 separate times
+        # (finalize tuple, intended_price, this guard), so the terminal-SL set is
+        # now the module-level `_SL_TERMINAL_REASONS` (single source of truth) —
+        # any FUTURE SL-terminal exit reason is added there ONCE, not per site.
+        if self._pending_native_exit_reason not in _SL_TERMINAL_REASONS:
             self._resize_bracket_sl_to_remaining(position.get("quantity"))
 
         exit_cid = open_trade.get("exit_client_order_id")
@@ -3463,8 +3474,9 @@ class YAMLSignalStrategy(Strategy):
         # partial-close intent) OR a terminal take_profit_2 leg (TP2 always closes
         # 100% of the remainder and can partial-fill across thin slices); a SL leg's
         # own later slices carry partial_reason == stop_loss (or "trailing_stop" for a
-        # trailing-raised SL — see the reason-label fragility note at the SL-resize
-        # guard) and must never be split here. The closing_reason guard below ensures a deferred TP2 is not split by
+        # trailing-raised SL — both live in the module-level `_SL_TERMINAL_REASONS`
+        # single source of truth; see the note at the SL-resize guard) and must
+        # never be split here. The closing_reason guard below ensures a deferred TP2 is not split by
         # its OWN slice. Missing/None close_pct defaults to terminal (100),
         # matching _pending_native_exit_blocks_conditions.
         #
