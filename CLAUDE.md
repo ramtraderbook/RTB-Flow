@@ -216,6 +216,8 @@ RTB-Flow-v1.0/
 
 ## Estado del Proyecto
 
+> **Leyenda de estado (pasos operativos 8-10).** Se distingue el **CARRIL** (infraestructura construida y funcional) del **MILESTONE** (una estrategia validada realmente operando). Un carril puede estar ✅/🟡 mientras su milestone sigue ⏳/⛔ — no es contradicción. `✅` hecho · `🟡` carril listo, milestone pendiente · `⏳` no empezado / pendiente · `⛔` bloqueado.
+
 | Paso | Descripción | Estado |
 |------|-------------|--------|
 | Paso 1 | Conexión Binance + Motor de Datos | ✅ |
@@ -230,11 +232,11 @@ RTB-Flow-v1.0/
 | **Nautilus backtester** | **backend_nautilus/ — BacktestEngine + actores 3.0/3.1/3.3; `nautilus_trade_fill` default; Cribado cache + Generator default (`use_nautilus=True`, `ed2ed5b`); gates CI. Ver `docs/NAUTILUS_STATUS.md`.** | **✅ (pendiente: B3 PR4 paralelo, benchmark targets, Phase 5 L2/depth. Opt-out legacy retirado: `use_nautilus=false` ⇒ HTTP 400)** |
 | **Nautilus live** | **TradingNode + FreshnessTracker + OI REST polling; paper `nautilus_trade_fill` nativo (Phase 4 ✅); testnet automation B4 ✅; carril mainnet construido y gateado OFF (Paso 8). Ver `docs/NAUTILUS_STATUS.md` §4.3.** | **✅ paper + testnet · ✅ mainnet lane built (gated) · ⛔ B5 validación empírica capital real** |
 | Paso 6 | Sensibilidad y Robustez — Familia A (bootstrap/MC/DSR/PBO/what-if) + Familia B (WFO purged folds + Optuna) + Fase C (stress scenarios) MERGEADAS a master; frontend `/robustness` (RobustnessPanel) mergeado. Ver `docs/PASO6_ROBUSTNESS_PLAN.md`. | **✅ (pendiente: visual QA manual de `/robustness`)** |
-| Paso 7 | Crear y probar estrategias | ⏳ |
+| Paso 7 | Crear y probar estrategias | ⏳ (existen ~20 arquetipos YAML escritos a mano + ~7 fixtures reference/diagnostic; **ninguno validado con edge sostenido** vía Replay Nautilus — es lo que bloquea Paso 9/10) |
 | Paso 8 | Motor de Ejecución (trading real) — carril `--real`/`--mainnet-exec` construido y **gateado OFF por defecto** (cadena de 5 gates fail-closed: 3 dentro de `assert_mainnet_safe` + 2 en el call site — confirm-token, dry_run; HTTP nunca arma mainnet). Reconciliación al reiniciar es **fail-closed**: cualquier posición persistida/ambigua al reiniciar mainnet ⇒ el carril **rehúsa armarse** (resume real mid-trade es follow-up de Paso 5). Requiere evidencia sostenida de testnet + arming manual del operador antes de operar con capital real. | **✅ construido, gateado** |
-| Paso 9 | Paper Trading | ⏳ |
-| Paso 10 | Producción capital real | ⏳ |
-| Paso 11 | Dashboard avanzado + multi-bot | ⏳ |
+| Paso 9 | Paper Trading | 🟡 **carril** nativo construido (Phase 4 ✅, `nautilus_trade_fill`) · **milestone** ⏳ (sin estrategia validada que promover — depende de Paso 7) |
+| Paso 10 | Producción capital real | 🟡 **carril** mainnet construido y hard-gated OFF (5 gates fail-closed, Paso 8) · **milestone** ⛔ BLOCKED por B5 (validación empírica testnet + arming manual) |
+| Paso 11 | Dashboard avanzado + multi-bot | ⏳ (no empezado — "multi-bot" hoy solo vive en docs, cero código) |
 
 **Datos descargados:** ~516 días aggTrades contiguos (**2025-01-01 – 2026-05-31**, verificado en disco) + OI histórico **feb 13 – jun 21 2026**.
 
@@ -346,9 +348,9 @@ RTB_LIVE_API_TOKEN=
 
 ```python
 TIMEFRAMES = {"5m": 300, "15m": 900, "1h": 3600, "4h": 14400, "1D": 86400}
-DOM_GROUP_SIZE = 100              # Agrupación DOM cada $100
-AGGRESSIVE_THRESHOLD_LARGE = 0.1   # BTC (whale)
-AGGRESSIVE_THRESHOLD_MEDIUM = 0.01 # BTC (large)
+DOM_GROUP_SIZE = 250              # Default de agrupación DOM cada $250 (el frontend puede cambiarla)
+AGGRESSIVE_THRESHOLD_WHALE = 0.1   # BTC (whale)
+AGGRESSIVE_THRESHOLD_LARGE = 0.01  # BTC (large)
 OI_POLL_INTERVAL = 60
 MAX_AGGRESSIVE_ORDERS = 500
 WS_RECONNECT_DELAY = 5
@@ -358,7 +360,7 @@ DEPTH_INDICATOR_THROTTLE_S = 0.5
 DELTA_ACCUM_BARS_BY_TF = {"5m": 96, "15m": 64, "1h": 24, "4h": 42, "1D": 30}
 DELTA_ACCUM_LABEL_BY_TF = {"5m": "8h", "15m": "16h", "1h": "1d", "4h": "7d", "1D": "1m"}
 
-INDICATOR_SCHEDULER_INTERVAL_S = 2  # ciclo de cómputo del IndicatorScheduler
+INDICATOR_SCHEDULER_INTERVAL_S = 2.0  # ciclo de cómputo del IndicatorScheduler
 ```
 
 Para el **mapa de horizonte unificado** y la regla de diseño (CVD, Delta, futuros indicadores acumulativos), ver [`manual/INDICATOR_MODULES_3X.md`](manual/INDICATOR_MODULES_3X.md).
