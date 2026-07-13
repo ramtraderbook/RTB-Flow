@@ -3462,8 +3462,9 @@ class YAMLSignalStrategy(Strategy):
         # finalized. A deferred partial to finalize is a take_profit_1 leg (standard
         # partial-close intent) OR a terminal take_profit_2 leg (TP2 always closes
         # 100% of the remainder and can partial-fill across thin slices); a SL leg's
-        # own later slices carry partial_reason == stop_loss and must never be split
-        # here. The closing_reason guard below ensures a deferred TP2 is not split by
+        # own later slices carry partial_reason == stop_loss (or "trailing_stop" for a
+        # trailing-raised SL — see the reason-label fragility note at the SL-resize
+        # guard) and must never be split here. The closing_reason guard below ensures a deferred TP2 is not split by
         # its OWN slice. Missing/None close_pct defaults to terminal (100),
         # matching _pending_native_exit_blocks_conditions.
         #
