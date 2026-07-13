@@ -266,7 +266,17 @@ def optimize_fold(
     # data, not a fresh entry point.
     run_inputs = load_run(best_is_seg.source_dir, capital_override=capital, require_fidelity=False)
     returns = trade_returns(run_inputs.trades, capital)
-    overfit_stats = run_dsr(returns, n_trials=n_completed)
+    # M3 (MEDIUM, fix R2): DSR deflation must reflect how many configs were
+    # TRIED (the REQUESTED `n_trials`), not how many survived pruning
+    # (`n_completed`). Aggressive pruning means n_completed < n_trials, and
+    # feeding the smaller completed-count under-deflates the DSR (a config
+    # that got pruned away was still a trial the optimizer explored — Bailey
+    # LdP's deflation needs the true trial count, not the survivor count).
+    # The requested count is already available at this call site, so this is
+    # the least-risky honest fix: no disclosure flag needed, since we are not
+    # silently under-deflating — we use the more conservative (>= n_completed)
+    # figure.
+    overfit_stats = run_dsr(returns, n_trials=n_trials)
 
     candidate_params = [
         t.user_attrs["params"] for t in study.trials if t.state == optuna.trial.TrialState.COMPLETE

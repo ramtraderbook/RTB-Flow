@@ -11,7 +11,7 @@ function fullStats(overrides = {}) {
     dsr: 0.72,
     psr_benchmark: 0.55,
     pbo: 0.31,
-    pbo_status: 'is_oos_degradation_proxy',
+    pbo_status: 'single_config_diagnostic',
     pbo_n_splits: 10,
     ...overrides,
   }
@@ -71,9 +71,18 @@ describe('OverfitStatsCard', () => {
     expect(screen.getByText('débil tras la deflación')).toBeInTheDocument()
   })
 
-  it('G1/G11 — pbo_status=is_oos_degradation_proxy is surfaced, distinct from a full multi-config PBO', () => {
+  it('H4 — pbo_status=single_config_diagnostic is surfaced, distinct from a full multi-config PBO', () => {
     render(<OverfitStatsCard overfitStats={fullStats()} />)
     expect(screen.getByText(/configuración única/i)).toBeInTheDocument()
+  })
+
+  it('H4 — PBO interpretation no longer makes a threshold-based "systematic degradation" claim', () => {
+    // Root fix: PBO is a high-variance single-config diagnostic, never part
+    // of the promotion verdict — the old "sin degradación sistemática
+    // cuando PBO < X" threshold copy must be gone.
+    render(<OverfitStatsCard overfitStats={fullStats()} />)
+    expect(screen.getByText(/diagnóstico de alta varianza/i)).toBeInTheDocument()
+    expect(screen.queryByText(/degradación sistemática/i)).not.toBeInTheDocument()
   })
 
   it('round-3 FIX B — legacy pbo_status=computed also renders the single-config proxy caveat', () => {
@@ -92,6 +101,16 @@ describe('OverfitStatsCard', () => {
       <OverfitStatsCard
         overfitStats={fullStats({ pbo_status: 'computed_single_config_proxy' })}
       />
+    )
+    expect(screen.getByText(/configuración única/i)).toBeInTheDocument()
+  })
+
+  it('H4 — legacy pbo_status=is_oos_degradation_proxy also renders the single-config proxy caveat', () => {
+    // The latest rename (H4) supersedes "is_oos_degradation_proxy" with
+    // "single_config_diagnostic" — existing robustness.json files on disk
+    // written under the previous name must still show the disclaimer.
+    render(
+      <OverfitStatsCard overfitStats={fullStats({ pbo_status: 'is_oos_degradation_proxy' })} />
     )
     expect(screen.getByText(/configuración única/i)).toBeInTheDocument()
   })

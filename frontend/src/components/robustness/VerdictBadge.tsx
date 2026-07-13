@@ -2,10 +2,12 @@
  * VerdictBadge — client-side ROBUST/CAUTION/REJECT heuristic badge.
  *
  * IMPORTANT: this is a UI-side estimate only. `RobustnessReport` has no
- * `verdict`/`promotion_gate` field — the badge computes its label purely
- * from `overfit_stats.dsr`/`overfit_stats.pbo` via `robustnessVerdict.js`.
- * The disclaimer below is ALWAYS rendered in the DOM (not a hover-only
- * tooltip) so it can never be missed.
+ * `verdict`/`promotion_gate` field — the badge computes its label from
+ * `overfit_stats.dsr` ONLY (via `robustnessVerdict.js`). PBO is NOT used:
+ * since H4 (judgment-day R2) the single-config PBO is a high-variance
+ * display-only diagnostic and never affects the verdict. The disclaimer
+ * below is ALWAYS rendered in the DOM (not a hover-only tooltip) so it can
+ * never be missed.
  */
 import { verdict, VERDICT_COLORS } from '../../utils/robustnessVerdict'
 

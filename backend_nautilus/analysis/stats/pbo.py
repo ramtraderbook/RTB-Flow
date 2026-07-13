@@ -9,14 +9,29 @@ matriz de trials del optimizador (eso es insumo de Familia B). Este modulo
 NO es eso, y NO devuelve una probabilidad: es la fraccion de sub-muestreos
 IS/OOS (con IS anclado a un bloque fijo, ver ROOT CAUSE abajo) donde el
 Sharpe OOS de la MISMA estrategia degrada respecto al Sharpe IS.
-`pbo_status` lo declara explicitamente en el output ("is_oos_degradation_proxy"),
-nunca se disfraza de PBO completo.
+`pbo_status` lo declara explicitamente en el output ("single_config_diagnostic",
+renombrado en H4 desde "is_oos_degradation_proxy" — ver mas abajo), nunca se
+disfraza de PBO completo.
 
 Interpretacion: ~0.5 => sin degradacion sistematica IS->OOS bajo este
 sub-muestreo (comportamiento estable a traves de bloques). >0.5 => el
 Sharpe OOS degrada sistematicamente frente al IS anclado — señal de
 sobreajuste/inestabilidad, pero NO una probabilidad Bailey CSCV. Un PBO
 multi-config real necesita la matriz de trials del optimizador (Familia B).
+
+H4 (HIGH, fix R2) — ROOT FIX: ningun esquema de enumeracion salva un PBO de
+config-unica. Se probo empiricamente esta sesion: promediar sobre TODOS los
+bloques ancla re-pinea la fraccion en 0.5 (cerrado bajo complemento otra
+vez); walk-forward temporal tiene VARIANZA AUN MAYOR (std~0.34); el anclaje
+al bloque 0 (el de arriba) tiene std~0.16 y oscila 0->1 solo por cambiar el
+bloque ancla. Un PBO confiable requiere fundamentalmente la matriz de
+trials del optimizador (Familia B / Bailey CSCV). El fix honesto es dejar
+de permitir que este numero influya en CUALQUIER decision de promocion: el
+status pasa de `"is_oos_degradation_proxy"` a `"single_config_diagnostic"`
+— este valor es un DIAGNOSTICO de alta varianza sobre una configuracion
+unica (NO una probabilidad Bailey CSCV, NO apto para gating). El frontend
+(`robustnessVerdict.ts::verdict()`) ya NO lo usa como gate ni downgrade —
+DSR es el UNICO gate de promocion.
 
 ROOT CAUSE (G1, JD CRITICAL) — por que el enumerado viejo estaba pinneado:
 `itertools.combinations(range(n_splits), half)` enumera los C(8,4)=70
@@ -72,6 +87,32 @@ from backend_nautilus.analysis.returns import sharpe as sharpe_of
 MIN_TRADES_FOR_PBO = 40
 
 
+def _partition_into_blocks(returns: np.ndarray, n_splits: int) -> list[np.ndarray]:
+    """Particiona `returns` en `n_splits` sub-bloques contiguos, preservando
+    el orden canonico.
+
+    M5 (MEDIUM/LOW, fix R2): cuando `n` no es divisible exactamente por
+    `n_splits`, el remanente `n % n_splits` se distribuye ROUND-ROBIN entre
+    los primeros `n % n_splits` bloques (cada uno de esos recibe
+    `block_size + 1` elementos) en vez de volcarse ENTERO al ULTIMO bloque
+    (el esquema viejo desbalanceaba la cola hasta `n_splits - 1` elementos
+    de diferencia). Con esta distribucion, el tamaño de cualquier bloque
+    difiere del de cualquier otro en, a lo sumo, 1 elemento.
+    """
+    n = int(returns.size)
+    block_size = n // n_splits
+    remainder = n % n_splits
+
+    blocks: list[np.ndarray] = []
+    start = 0
+    for i in range(n_splits):
+        size = block_size + 1 if i < remainder else block_size
+        end = start + size
+        blocks.append(returns[start:end])
+        start = end
+    return blocks
+
+
 def run_pbo(
     returns: np.ndarray,
     min_trades: int = MIN_TRADES_FOR_PBO,
@@ -94,11 +135,14 @@ def run_pbo(
         `(pbo, pbo_status, pbo_n_splits)`:
         - Datos insuficientes (`n < min_trades` o algun sub-bloque vacio):
           `(None, "insufficient_data", None)` — nunca un numero enganoso.
-        - Datos suficientes: `(fraccion_en [0,1], "is_oos_degradation_proxy",
+        - Datos suficientes: `(fraccion_en [0,1], "single_config_diagnostic",
           C(n_splits-1, n_splits/2-1))` — la fraccion de splits (bloque 0
           anclado en IS) donde el Sharpe OOS degrada estrictamente respecto
-          al Sharpe IS. NO es una probabilidad Bailey CSCV (ver docstring
-          del modulo) — el status lo declara explicitamente.
+          al Sharpe IS. H4 (fix R2): esto es un DIAGNOSTICO de alta
+          varianza sobre una configuracion unica, NO una probabilidad
+          Bailey CSCV (ver docstring del modulo) — el status lo declara
+          explicitamente y NINGUN consumidor (frontend/CLI) debe usarlo
+          para gating.
 
     Raises:
         RobustnessInputError: `n_splits` no es un int >= 2 par, o `returns`
@@ -124,17 +168,7 @@ def run_pbo(
     if block_size < 1:
         return None, "insufficient_data", None
 
-    # Particion en n_splits sub-bloques contiguos. Los ultimos `n % n_splits`
-    # elementos sobrantes se agregan al ultimo bloque (evita bloques vacios
-    # por division no exacta, manteniendo orden canonico).
-    blocks: list[np.ndarray] = []
-    start = 0
-    for i in range(n_splits):
-        end = start + block_size
-        if i == n_splits - 1:
-            end = n
-        blocks.append(returns[start:end])
-        start = end
+    blocks = _partition_into_blocks(returns, n_splits)
 
     if any(block.size == 0 for block in blocks):
         return None, "insufficient_data", None
@@ -164,4 +198,4 @@ def run_pbo(
             degraded_count += 1
 
     pbo = degraded_count / len(splits)
-    return float(pbo), "is_oos_degradation_proxy", int(len(splits))
+    return float(pbo), "single_config_diagnostic", int(len(splits))

@@ -4,22 +4,20 @@
  * `RobustnessReport` has no `verdict`/`promotion_gate` field. Single source
  * of truth for the thresholds and colors used by VerdictBadge — no
  * duplicate magic numbers elsewhere.
+ *
+ * H4 (HIGH, fix R2, root fix) — PBO removed from the verdict entirely: no
+ * enumeration scheme rescues a single-config PBO (proven empirically —
+ * averaging over all anchor blocks re-pins it at 0.5, temporal walk-forward
+ * has even higher variance std~0.34, the block-0 anchor used by
+ * `stats/pbo.py` has std~0.16 and swings 0->1 depending on which block is
+ * anchored). A trustworthy PBO fundamentally requires the optimizer's
+ * multi-config trial matrix (Familia B / Bailey CSCV). DSR is now the SOLE
+ * gate — PBO (`pbo_status: "single_config_diagnostic"`, see stats/pbo.py) is
+ * displayed elsewhere (OverfitStatsCard) as a high-variance diagnostic only,
+ * never consulted here.
  */
 
 export const DSR_MIN = 0.6
-
-// R2-2 (judgment-day round 2, miscalibrated threshold fix): 0.5 is the NULL
-// CENTER of `stats/pbo.py`'s block-0-anchored IS->OOS degradation statistic
-// (no systematic degradation) — it is NOT itself a "caution" cutoff. The
-// previous `PBO_MAX = 0.5` downgraded ROBUST->CAUTION for ~half of
-// statistically-neutral, DSR-passing strategies on pure coin-flip noise
-// (smallest reachable trigger with 35 splits is 18/35 ≈ 0.514, barely above
-// the null center). Empirically: a clearly-degrading series gives pbo≈0.69,
-// a neutral/stationary one gives pbo≈0.51 — 0.65 sits clearly above the null
-// center and separates the two. Only a value clearly indicating SYSTEMATIC
-// degradation (pbo >= PBO_DEGRADATION_MAX) downgrades ROBUST->CAUTION; this
-// remains downgrade-only and never forces REJECT on its own (see verdict()).
-export const PBO_DEGRADATION_MAX = 0.65
 
 export interface VerdictColor {
   bg: string
@@ -54,35 +52,31 @@ export const VERDICT_COLORS: Record<string, VerdictColor> = {
 }
 
 /**
- * verdict(dsr, pbo) → 'ROBUST' | 'CAUTION' | 'REJECT' | 'INSUFFICIENT'
+ * verdict(dsr) → 'ROBUST' | 'REJECT' | 'INSUFFICIENT'
  *
- * G1 (CRITICAL, judgment-day) — DSR is the gate, PBO downgrades only:
- * `pbo.py`'s "PBO" is a single-config IS->OOS Sharpe degradation proxy, NOT
- * a Bailey CSCV probability (see stats/pbo.py docstring) — it must never be
- * a REQUIRED condition for ROBUST, and it must never force REJECT on its
- * own. DSR (a real deflated-Sharpe significance test) is the only gate:
+ * H4 (HIGH, fix R2, root fix) — DSR is the SOLE gate; PBO is never
+ * consulted here. `pbo.py`'s "PBO" is a single-config, HIGH-VARIANCE
+ * diagnostic (`pbo_status: "single_config_diagnostic"`), not a Bailey CSCV
+ * probability — no enumeration scheme makes it trustworthy enough to
+ * influence a promotion decision (proven empirically this session, see
+ * stats/pbo.py module docstring). It is displayed elsewhere
+ * (OverfitStatsCard) purely as a diagnostic, never as a gate/downgrade
+ * input.
  *
  * INSUFFICIENT: dsr is null/NaN (degenerate — e.g. n_trades<3) — this is
- * "we can't tell", never a REJECT. pbo being null/NaN no longer forces
- * INSUFFICIENT: DSR alone is the real signal.
- * REJECT: dsr <= DSR_MIN (fails the real gate), regardless of pbo.
- * CAUTION: dsr > DSR_MIN (passes the gate) but pbo indicates systematic
- * IS->OOS degradation (pbo >= PBO_DEGRADATION_MAX, clearly above the 0.5
- * null center — see the constant's doc comment) — a downgrade, never an
- * escalation to REJECT.
- * ROBUST: dsr > DSR_MIN AND (pbo is null/NaN OR pbo < PBO_DEGRADATION_MAX).
+ * "we can't tell", never a REJECT.
+ * REJECT: dsr <= DSR_MIN (fails the real gate).
+ * ROBUST: dsr > DSR_MIN.
  *
- * Deliberately monotonic: improving dsr past the boundary never makes the
- * verdict worse; a degrading pbo can only demote ROBUST to CAUTION, never
- * force REJECT.
+ * The `pbo` parameter is accepted (and ignored) for call-site backward
+ * compatibility — callers do not need to strip it out.
  */
-export function verdict(dsr: number | null | undefined, pbo: number | null | undefined): Verdict {
+export function verdict(
+  dsr: number | null | undefined,
+  _pbo?: number | null | undefined
+): Verdict {
   if (dsr == null || Number.isNaN(dsr)) {
     return 'INSUFFICIENT'
   }
-  const dsrOk = dsr > DSR_MIN
-  if (!dsrOk) return 'REJECT'
-  const degraded = pbo != null && !Number.isNaN(pbo) && pbo >= PBO_DEGRADATION_MAX
-  if (degraded) return 'CAUTION'
-  return 'ROBUST'
+  return dsr > DSR_MIN ? 'ROBUST' : 'REJECT'
 }

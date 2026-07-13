@@ -210,8 +210,8 @@ en `backend/main.py`): `POST /api/robustness/run` (lanza el análisis), `GET
 ## 8. Contrato del report JSON (artifact-first, estilo kiploks)
 
 > **Corrección (implementación real):** NO existe un único `report.json` unificado como el de
-> abajo. `RobustnessReport` (`analysis/contracts.py`, `schema_version: "familia_a/8"` as of
-> the G1/G2 judgment-day fixes) es **solo Familia A** — contiene `bootstrap` + `montecarlo` + `overfit_stats`
+> abajo. `RobustnessReport` (`analysis/contracts.py`, `schema_version: "familia_a/9"` as of
+> the maxDD/DSR honesty fixes, fix R2) es **solo Familia A** — contiene `bootstrap` + `montecarlo` + `overfit_stats`
 > + `whatif`, sin bloques `wfo` ni `scenarios`. El WFO y los escenarios de estrés emiten **reports
 > separados** (contratos en `wfo/contracts.py` y `scenarios/contracts.py`). El JSON de abajo es el
 > diseño aspiracional original, no el artefacto emitido hoy.

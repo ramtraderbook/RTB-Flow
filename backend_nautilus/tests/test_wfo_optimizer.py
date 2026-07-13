@@ -303,7 +303,7 @@ def test_wfo_error_from_fidelity_guard_aborts_run_not_pruned(tmp_path, monkeypat
     assert not any("trial_4_is" in d for d in called_dirs)
 
 
-def test_pruning_excludes_low_trade_trials_and_run_dsr_gets_completed_count(tmp_path, monkeypatch):
+def test_pruning_excludes_low_trade_trials_and_run_dsr_gets_requested_count(tmp_path, monkeypatch):
     def fake_run(argv, capture_output, text, timeout, encoding=None, errors=None):
         output_dir = argv[argv.index("--output") + 1]
         if "trial_1_is" in output_dir or "trial_3_is" in output_dir:
@@ -342,7 +342,11 @@ def test_pruning_excludes_low_trade_trials_and_run_dsr_gets_completed_count(tmp_
 
     assert result.n_completed_trials == 3  # trials 0,2,4 (1 and 3 pruned)
     assert len(result.candidate_params) == 3
-    assert captured_n_trials["n_trials"] == 3
+    # M3 (MEDIUM, fix R2): run_dsr must receive the REQUESTED n_trials (5),
+    # not the completed count (3) — aggressive pruning must not silently
+    # under-deflate the DSR. This assertion FLIPS the pre-fix behavior
+    # (which fed n_completed=3 here) on purpose.
+    assert captured_n_trials["n_trials"] == 5
 
 
 def test_trial_scoped_output_dirs_are_all_unique(tmp_path, monkeypatch):

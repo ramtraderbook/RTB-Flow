@@ -56,8 +56,22 @@ def _max_drawdown_pct(pnl_path: np.ndarray, initial_capital: float) -> float:
     drawdown = 100% (liquidation semantics) y se clampea el resultado final
     a [0, 1] antes de escalar a porcentaje — un equity muy negativo vs un
     peak positivo puede dar una razon > 1 (>100%), que tambien se clampea.
+
+    H1 (HIGH, fix R2): `initial_capital` es el equity/peak en t=0 y DEBE ser
+    el primer punto del path — la version vieja (`equity = initial_capital +
+    np.cumsum(pnl_path)`) arrancaba la serie de equity YA en t=1 (post-primer-
+    trade), asi que `running_peak` nunca consideraba el capital inicial como
+    un maximo candidato. Cualquier drawdown que ocurriera ANTES de que el
+    equity superase el capital inicial por primera vez quedaba oculto —
+    ejemplo: path=[-30,-10,50], capital=100 visita [100,70,60,110] (con t=0);
+    el maxDD real es 100->60 = 40%, pero la formula vieja (peak solo del
+    cumsum, [70,60,110], peak=110) daba (110-60)/110 ~= 14.28%, subestimando
+    el drawdown real. Se prepende `initial_capital` como el primer punto de
+    equity antes de acumular el running_peak.
     """
-    equity = initial_capital + np.cumsum(pnl_path)
+    if pnl_path.size == 0:
+        return 0.0
+    equity = np.concatenate(([float(initial_capital)], initial_capital + np.cumsum(pnl_path)))
     running_peak = np.maximum.accumulate(equity)
     with np.errstate(divide="ignore", invalid="ignore"):
         drawdown = np.where(running_peak > 0, (running_peak - equity) / running_peak, 1.0)

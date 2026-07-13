@@ -402,6 +402,49 @@ def test_fixed_param_run_unaffected_by_hard_fail_floor():
     assert report.verdict == "PASS"
 
 
+# ── H2 (HIGH) — non-finite fold IS/OOS metrics must fail closed ─────────────
+
+
+def test_non_finite_is_fold_forces_decay_incomplete_and_not_pass():
+    """H2: a fold whose IS metric is NaN used to silently drop out — the old
+    GROUP F guard was `is_v <= 0` (NaN<=0 is False, so degenerate_is_fold_count
+    was never incremented) even though `decay_scoreable = is_v > 0` (also
+    False for NaN) already excluded it from scoreable_decays. Net effect:
+    excluded from the median but NOT flagged, and (since oos=1 is finite and
+    >0) still counted profitable — verdict could PASS on invalid evidence.
+    Empirically: folds (1,1),(1,1),(NaN,1) -> verdict must NOT be PASS and
+    decay_incomplete must be True (pre-fix: PASS, decay_incomplete=False,
+    oos_profitable_count=3)."""
+    folds = [_fold(0, 1.0, 1.0), _fold(1, 1.0, 1.0), _fold(2, float("nan"), 1.0)]
+    report = build_report(folds, identity=_identity())
+    assert report.verdict != "PASS"
+    assert report.decay_incomplete is True
+
+
+def test_non_finite_oos_fold_not_counted_profitable_and_flags_incomplete():
+    """A non-finite OOS is not 'profitable' — must be excluded from
+    oos_profitable_count (NaN/Inf comparisons are already False, but this
+    pins the invariant explicitly) AND must set decay_incomplete=True.
+    Empirically: folds (1,1),(1,Inf) -> decay_incomplete=True, only 1
+    fold counted profitable (not 2)."""
+    folds = [_fold(0, 1.0, 1.0), _fold(1, 1.0, float("inf"))]
+    report = build_report(folds, identity=_identity(k_folds=2))
+    assert report.oos_profitable_count == 1
+    assert report.decay_incomplete is True
+
+
+def test_non_finite_fold_excluded_from_scoreable_decays():
+    """A non-finite fold must not silently contribute a garbage value to
+    median_decay_pct — it must be excluded (decay_scoreable=False), same as
+    the GROUP F degenerate-IS handling."""
+    fold_healthy = _fold(0, is_pnl=2.0, oos_pnl=1.5)
+    fold_nonfinite = _fold(1, is_pnl=2.0, oos_pnl=float("nan"))
+    report = build_report([fold_healthy, fold_nonfinite], identity=_identity(k_folds=2))
+    nonfinite_result = next(f for f in report.folds if f.fold_id == 1)
+    assert nonfinite_result.decay_scoreable is False
+    assert report.median_decay_pct == pytest.approx(fold_healthy.decay_pct)
+
+
 def test_degenerate_is_fold_cannot_manufacture_silent_pass():
     """Two healthy folds independently satisfy PASS conditions
     (oos_profitable_count>=2, median_decay>-0.40 among the healthy folds),
