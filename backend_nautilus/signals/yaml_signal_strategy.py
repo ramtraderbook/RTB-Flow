@@ -2094,7 +2094,12 @@ class YAMLSignalStrategy(Strategy):
         fill_qty = self._native_float(entry_fill.get("quantity"))
         full_qty = intended_qty if (intended_qty is not None and intended_qty > 0) else fill_qty
         exit_cfg = getattr(pos, "exit_config", None)
-        tp1_close_pct = float(getattr(exit_cfg, "tp1_close_pct", 100.0) or 100.0)
+        # FIX 5: None-only coercion — a MISSING tp1_close_pct defaults to a full
+        # close, but a genuine 0.0 (a 0% no-op TP1 leg) must NOT be promoted to 100%.
+        # The old `or 100.0` treated 0.0 as falsy → a full-qty TP1. A 0% leg rounds to
+        # zero qty below and is skipped cleanly (consistent with FIX I).
+        _tp1_pct_cfg = getattr(exit_cfg, "tp1_close_pct", 100.0)
+        tp1_close_pct = float(_tp1_pct_cfg if _tp1_pct_cfg is not None else 100.0)
         sl_level = getattr(pos, "current_sl", None)
         tp1_level = getattr(pos, "tp1_price", None)
         tp2_level = getattr(pos, "tp2_price", None)
@@ -2900,8 +2905,13 @@ class YAMLSignalStrategy(Strategy):
                         _bracket_close_pct = 100.0
                         if _bracket_reason == "take_profit_1":
                             _ec = getattr(self._current_position, "exit_config", None)
+                            # FIX 5: None-only coercion — a genuine 0.0 stays 0.0 (a 0%
+                            # TP1 is a no-op leg, never submitted, so this on-fill path
+                            # is not normally reached for it; kept consistent with the
+                            # bracket-construction site and FIX I).
+                            _tp1_pct = getattr(_ec, "tp1_close_pct", 100.0)
                             _bracket_close_pct = float(
-                                getattr(_ec, "tp1_close_pct", 100.0) or 100.0
+                                _tp1_pct if _tp1_pct is not None else 100.0
                             )
                         # FIX B4: populate intended_price / exit_price from the
                         # matching position level so execution_quality can measure
