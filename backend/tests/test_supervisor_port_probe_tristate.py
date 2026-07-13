@@ -57,17 +57,18 @@ class TestProbePortTriState:
         assert probe.pid is None
         assert netstat_calls == []
 
-    def test_tcp_timeout_returns_indeterminate_never_free(self, monkeypatch):
-        """A TCP-layer timeout (or any other OSError) must resolve to
-        'indeterminate', never collapse into 'free' — netstat is skipped
-        entirely (there is nothing to identify if TCP itself can't tell)."""
+    def test_tcp_timeout_with_both_signals_failed_returns_indeterminate(self, monkeypatch):
+        """A TCP-layer timeout followed by a netstat that ALSO fails must
+        resolve to 'indeterminate', never collapse into 'free' — this is the
+        ONLY true indeterminate (both signals failed)."""
+        import subprocess
         import scripts.supervisor as sup
 
         def fake_connect(addr, timeout=None):
             raise TimeoutError("connect timed out")
 
         def fake_run(*a, **k):
-            raise AssertionError("netstat must not run on a TCP-layer failure")
+            raise subprocess.TimeoutExpired(cmd="netstat", timeout=15)
 
         monkeypatch.setattr("scripts.supervisor.socket.create_connection", fake_connect)
         monkeypatch.setattr("scripts.supervisor.subprocess.run", fake_run)
@@ -188,6 +189,157 @@ class TestProbePortTriState:
 
         assert probe.state == "indeterminate"
         assert probe.pid is None
+
+
+class TestSlowRstNetstatFallback:
+    """Regression: hosts que retrasan el RST de loopback ~2s (medido 2.05s en
+    este host, 6/6 trials). Con el timeout TCP viejo de 2s, el connect a un
+    puerto GENUINAMENTE LIBRE timeouteaba ~40ms ANTES de que llegara el
+    refusal → 'indeterminate' perpetuo → confirm_stop abortaba el arranque →
+    supervisor brickeado. Fix: timeout TCP con margen (PORT_PROBE_TCP_TIMEOUT_S
+    > latencia RST) + fallback a netstat en TCP-timeout para resolver el
+    estado POSITIVAMENTE (netstat limpio sin listener = libre confirmado)."""
+
+    def _fake_netstat_run(self, returncode, stdout):
+        return lambda *a, **k: SimpleNamespace(returncode=returncode, stdout=stdout, stderr="")
+
+    NETSTAT_NO_LISTENER_8000 = (
+        "  Proto  Local Address          Foreign Address        State           PID\n"
+        "  TCP    0.0.0.0:9999           0.0.0.0:0              LISTENING       111\n"
+    )
+    NETSTAT_LISTENER_8000 = (
+        "  Proto  Local Address          Foreign Address        State           PID\n"
+        "  TCP    0.0.0.0:8000           0.0.0.0:0              LISTENING       4242\n"
+    )
+
+    def test_tcp_timeout_with_clean_netstat_no_listener_returns_free(self, monkeypatch):
+        """THE regression pin: TCP timeout (RST lento) + netstat corre limpio
+        y NO ve listener en 8000 → 'free' (confirmación positiva), NO
+        'indeterminate'. Antes del fix esto retornaba indeterminate y
+        brickeaba el supervisor en hosts con RST lento."""
+        import socket
+        import scripts.supervisor as sup
+
+        def fake_connect(addr, timeout=None):
+            raise socket.timeout("timed out")
+
+        monkeypatch.setattr("scripts.supervisor.socket.create_connection", fake_connect)
+        monkeypatch.setattr("scripts.supervisor.subprocess.run", self._fake_netstat_run(0, self.NETSTAT_NO_LISTENER_8000))
+
+        probe = sup._probe_port(8000)
+
+        assert probe.state == "free"
+        assert probe.pid is None
+
+    def test_tcp_timeout_with_clean_netstat_listener_returns_occupied_with_pid(self, monkeypatch):
+        """TCP timeout + netstat limpio CON listener en 8000 → occupied + pid."""
+        import socket
+        import scripts.supervisor as sup
+
+        def fake_connect(addr, timeout=None):
+            raise socket.timeout("timed out")
+
+        monkeypatch.setattr("scripts.supervisor.socket.create_connection", fake_connect)
+        monkeypatch.setattr("scripts.supervisor.subprocess.run", self._fake_netstat_run(0, self.NETSTAT_LISTENER_8000))
+
+        probe = sup._probe_port(8000)
+
+        assert probe.state == "occupied"
+        assert probe.pid == 4242
+
+    def test_tcp_timeout_with_netstat_timeout_returns_indeterminate(self, monkeypatch):
+        """TCP timeout + netstat TAMBIÉN timeoutea → indeterminate (ambas
+        señales fallaron — el único indeterminate verdadero)."""
+        import socket
+        import subprocess
+        import scripts.supervisor as sup
+
+        def fake_connect(addr, timeout=None):
+            raise socket.timeout("timed out")
+
+        def fake_run(*a, **k):
+            raise subprocess.TimeoutExpired(cmd="netstat", timeout=15)
+
+        monkeypatch.setattr("scripts.supervisor.socket.create_connection", fake_connect)
+        monkeypatch.setattr("scripts.supervisor.subprocess.run", fake_run)
+
+        probe = sup._probe_port(8000)
+
+        assert probe.state == "indeterminate"
+        assert probe.pid is None
+
+    def test_tcp_timeout_with_netstat_nonzero_rc_returns_indeterminate(self, monkeypatch):
+        """TCP timeout + netstat rc!=0 → indeterminate, nunca free."""
+        import socket
+        import scripts.supervisor as sup
+
+        def fake_connect(addr, timeout=None):
+            raise socket.timeout("timed out")
+
+        monkeypatch.setattr("scripts.supervisor.socket.create_connection", fake_connect)
+        monkeypatch.setattr("scripts.supervisor.subprocess.run", self._fake_netstat_run(1, ""))
+
+        probe = sup._probe_port(8000)
+
+        assert probe.state == "indeterminate"
+        assert probe.pid is None
+
+    def test_non_refused_oserror_also_falls_back_to_netstat(self, monkeypatch):
+        """Un OSError no-refused (p.ej. EADDRNOTAVAIL) también resuelve vía
+        netstat en vez de ir directo a indeterminate."""
+        import scripts.supervisor as sup
+
+        def fake_connect(addr, timeout=None):
+            raise OSError("weird transient error")
+
+        monkeypatch.setattr("scripts.supervisor.socket.create_connection", fake_connect)
+        monkeypatch.setattr("scripts.supervisor.subprocess.run", self._fake_netstat_run(0, self.NETSTAT_NO_LISTENER_8000))
+
+        probe = sup._probe_port(8000)
+
+        assert probe.state == "free"
+
+    def test_probe_timeout_constant_exceeds_observed_rst_latency(self):
+        """Garantía del margen: el timeout TCP nombrado debe superar con
+        margen la latencia de refusal observada (~2.05s en este host)."""
+        import scripts.supervisor as sup
+
+        assert sup.PORT_PROBE_TCP_TIMEOUT_S >= 4.0
+
+    def test_netstat_timeout_alone_never_yields_free_on_any_tcp_outcome(self, monkeypatch):
+        """Garantía anti-colapso: un netstat que falla/timeoutea NUNCA produce
+        'free', sea cual sea el resultado TCP que llevó a consultarlo (timeout
+        u occupied). El colapso except→None→'free' no debe reintroducirse."""
+        import socket
+        import subprocess
+        import scripts.supervisor as sup
+
+        def netstat_timeout_run(*a, **k):
+            raise subprocess.TimeoutExpired(cmd="netstat", timeout=15)
+
+        monkeypatch.setattr("scripts.supervisor.subprocess.run", netstat_timeout_run)
+
+        # Caso 1: TCP timeout → netstat timeoutea → indeterminate.
+        monkeypatch.setattr(
+            "scripts.supervisor.socket.create_connection",
+            lambda addr, timeout=None: (_ for _ in ()).throw(socket.timeout("timed out")),
+        )
+        probe = sup._probe_port(8000)
+        assert probe.state != "free"
+        assert probe.state == "indeterminate"
+
+        # Caso 2: TCP conectó (occupied) → netstat timeoutea → indeterminate.
+        class _FakeSocket:
+            def close(self):
+                pass
+
+        monkeypatch.setattr(
+            "scripts.supervisor.socket.create_connection",
+            lambda addr, timeout=None: _FakeSocket(),
+        )
+        probe = sup._probe_port(8000)
+        assert probe.state != "free"
+        assert probe.state == "indeterminate"
 
 
 class TestGetPidFromPortLegacyWrapper:
