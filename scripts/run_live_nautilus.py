@@ -674,13 +674,22 @@ def _check_robustness_receipt(
                         lane.capitalize(), receipt_path,
                     )
                     continue
-                if current_yaml_hash is not None and stored_yaml_hash != current_yaml_hash:
+                if current_yaml_hash is None:
+                    _log.warning(
+                        "%s-lane robustness-receipt gate: could not compute the current "
+                        "sha256 of %s (read/permission error) -- treating %s as "
+                        "EXPIRED/invalid (fail-closed, cannot verify content-bind), "
+                        "ignoring.",
+                        lane.capitalize(), strategy_yaml_path, receipt_path,
+                    )
+                    continue
+                if stored_yaml_hash != current_yaml_hash:
                     _log.warning(
                         "%s-lane robustness-receipt gate: %s strategy_yaml_sha256 mismatch "
                         "(receipt=%s, current=%s) -- the strategy YAML was edited after "
                         "the scenarios run; treating as EXPIRED (fail-closed), ignoring.",
                         lane.capitalize(), receipt_path, stored_yaml_hash[:12],
-                        (current_yaml_hash[:12] if current_yaml_hash else "unknown"),
+                        current_yaml_hash[:12],
                     )
                     continue
 

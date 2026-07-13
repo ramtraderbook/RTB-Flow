@@ -115,7 +115,9 @@ def test_expired_receipt_refuses(tmp_path):
         cli._check_robustness_receipt("momentum_long", results_root=str(tmp_path))
 
 
-def test_fresh_receipt_within_max_age_passes(tmp_path):
+def test_fresh_receipt_within_max_age_passes(tmp_path, monkeypatch):
+    monkeypatch.delenv("ROBUSTNESS_RECEIPT_MAX_AGE_DAYS", raising=False)
+    monkeypatch.delenv("ROBUSTNESS_GATE_ACCEPT_CAUTION", raising=False)
     cli = _load_module()
     _write_receipt(tmp_path, "scenarios_momentum_long_2026-01-01_2026-01-31")
 
@@ -155,7 +157,9 @@ def test_env_var_max_age_days_is_respected(tmp_path, monkeypatch):
 # ── Verdict policy ────────────────────────────────────────────────────────
 
 
-def test_robust_verdict_passes(tmp_path):
+def test_robust_verdict_passes(tmp_path, monkeypatch):
+    monkeypatch.delenv("ROBUSTNESS_RECEIPT_MAX_AGE_DAYS", raising=False)
+    monkeypatch.delenv("ROBUSTNESS_GATE_ACCEPT_CAUTION", raising=False)
     cli = _load_module()
     _write_receipt(tmp_path, "scenarios_momentum_long_2026-01-01_2026-01-31", verdict="ROBUST")
 
@@ -171,9 +175,28 @@ def test_reject_and_inconclusive_verdicts_block(tmp_path, verdict):
         cli._check_robustness_receipt("momentum_long", results_root=str(tmp_path))
 
 
-def test_caution_blocks_by_default(tmp_path):
+def test_caution_blocks_by_default(tmp_path, monkeypatch):
+    monkeypatch.delenv("ROBUSTNESS_GATE_ACCEPT_CAUTION", raising=False)
     cli = _load_module()
     _write_receipt(tmp_path, "scenarios_momentum_long_2026-01-01_2026-01-31", verdict="CAUTION")
+
+    with pytest.raises(cli.RobustnessReceiptError):
+        cli._check_robustness_receipt("momentum_long", results_root=str(tmp_path))
+
+
+@pytest.mark.parametrize("falsy_raw", ["0", "false", "no", ""])
+def test_caution_blocks_for_falsy_env_values_not_just_unset(tmp_path, monkeypatch, falsy_raw):
+    """FIX 2 (mutation-proofing): pin the owner policy that
+    ROBUSTNESS_GATE_ACCEPT_CAUTION accepts ONLY the truthy-string allowlist
+    ({'1','true','yes','on'}, case-insensitive) -- everything else, INCLUDING
+    an explicitly-set '0'/'false'/'no'/'' , must still BLOCK CAUTION. This
+    test would NOT catch a `bool(raw)` mutation if it only tested the unset
+    case (unset also resolves False today) -- it explicitly SETS the env var
+    to a falsy string so a `bool(raw)` mutation (which would return True for
+    any non-empty string, and even '' is falsy only by accident) is exposed."""
+    cli = _load_module()
+    _write_receipt(tmp_path, "scenarios_momentum_long_2026-01-01_2026-01-31", verdict="CAUTION")
+    monkeypatch.setenv("ROBUSTNESS_GATE_ACCEPT_CAUTION", falsy_raw)
 
     with pytest.raises(cli.RobustnessReceiptError):
         cli._check_robustness_receipt("momentum_long", results_root=str(tmp_path))
@@ -302,6 +325,43 @@ def test_yaml_hash_absent_rejects_when_yaml_path_given_no_grandfathering(tmp_pat
     yaml_path.write_text("entry: original\n", encoding="utf-8")
 
     _write_receipt(tmp_path, "scenarios_momentum_long_2026-01-01_2026-01-31")  # no yaml_sha256
+
+    with pytest.raises(cli.RobustnessReceiptError):
+        cli._check_robustness_receipt(
+            "momentum_long", results_root=str(tmp_path), strategy_yaml_path=str(yaml_path),
+        )
+
+
+def test_yaml_hash_compute_failure_rejects_receipt_fail_closed(tmp_path, monkeypatch):
+    """FIX 1 (fail-open regression): if `strategy_yaml_path` is given but the
+    CURRENT sha256 cannot be computed (e.g. Windows file lock / permission
+    error -- `_sha256_file` returns None), the gate must NOT silently skip
+    the content-bind and let an otherwise-valid, correctly-hash-matching
+    receipt through. It must treat this as invalid and refuse (fail-closed).
+
+    This test FAILS if the fix is reverted to
+    `if current_yaml_hash is not None and stored_yaml_hash != current_yaml_hash:`
+    because in that case `current_yaml_hash is None` short-circuits the
+    condition to False, no `continue` fires, and the (stale/unverifiable)
+    receipt is accepted."""
+    cli = _load_module()
+    # Env isolation: a polluted ambient max-age could make the fresh receipt
+    # expire and raise for the WRONG reason, weakening the mutation-proof
+    # guarantee (the receipt must be refused for the hash-compute failure, not
+    # expiry). Pin defaults so the test proves exactly FIX 1.
+    monkeypatch.delenv("ROBUSTNESS_RECEIPT_MAX_AGE_DAYS", raising=False)
+    monkeypatch.delenv("ROBUSTNESS_GATE_ACCEPT_CAUTION", raising=False)
+    yaml_path = tmp_path / "momentum_long.yaml"
+    yaml_path.write_text("entry: original\n", encoding="utf-8")
+    stored_hash = cli._sha256_file(str(yaml_path))
+    assert stored_hash is not None
+
+    _write_receipt(
+        tmp_path, "scenarios_momentum_long_2026-01-01_2026-01-31",
+        verdict="ROBUST", yaml_sha256=stored_hash,
+    )
+
+    monkeypatch.setattr(cli, "_sha256_file", lambda path: None)
 
     with pytest.raises(cli.RobustnessReceiptError):
         cli._check_robustness_receipt(
