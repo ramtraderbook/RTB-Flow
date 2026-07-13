@@ -2127,12 +2127,10 @@ class YAMLSignalStrategy(Strategy):
 
     def _submit_native_exit(self, exit_signal: ExitSignal, price: float, now_ms: float) -> bool:
         """Submit a native reduce-only exit order for the current position."""
-        # Bracket mode: a condition exit (max_hold/context) closes via market — cancel
-        # the still-working native SL/TP first so they don't orphan onto the next
-        # position (OCO only auto-cancels on a bracket-leg fill, not on this close).
-        if getattr(self, "_native_bracket_exits", False) and self._sim is None:
-            self._cancel_bracket_orders()
-        # ExecutionGate check (WU 4.5): top of exit, before close_all_positions or submit.
+        # ExecutionGate check (WU 4.5): FIRST — before cancelling brackets or any
+        # submit. FIX J: the bracket cancel used to run BEFORE this check, so a
+        # gate that refused the exit would leave the position with its SL/TP already
+        # cancelled and NO exit dispatched (unprotected). Gate first = fail-closed.
         # None default → backtest/paper paths unchanged.
         #
         # Stale-position safety analysis:
@@ -2145,6 +2143,12 @@ class YAMLSignalStrategy(Strategy):
         gate = getattr(self._config, "execution_gate", None)
         if gate is not None and not gate.allow_exit(symbol=INSTRUMENT_ID_STR):
             return False
+
+        # Bracket mode: a condition exit (max_hold/context) closes via market — cancel
+        # the still-working native SL/TP first so they don't orphan onto the next
+        # position (OCO only auto-cancels on a bracket-leg fill, not on this close).
+        if getattr(self, "_native_bracket_exits", False) and self._sim is None:
+            self._cancel_bracket_orders()
 
         close_pct = float(exit_signal.close_pct or 100.0)
         if close_pct >= 100.0:
