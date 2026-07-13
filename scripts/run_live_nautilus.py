@@ -272,15 +272,16 @@ def _check_latency_receipt(
     MAINNET never calls this function -- it has its own gate chain
     (assert_mainnet_safe / call-site gates), untouched here.
 
-    Content-bind to the strategy YAML (R4 -- R-05 hardening): a receipt is
-    only as trustworthy as the strategy config it was earned against. If
-    `strategy_yaml_path` is given and BOTH the receipt's
-    `meta.strategy_yaml_sha256` (written by `latency_stress_sweep.py`) and the
-    CURRENT sha256 of that file are available, a mismatch means the strategy
-    YAML was edited after the sweep ran -- the receipt is treated as
-    EXPIRED/invalid (fail-closed), same as an age-expired receipt. A receipt
-    written before this field existed (no `strategy_yaml_sha256`) is accepted
-    without content-binding (back-compat), logged at info.
+    Content-bind to the strategy YAML (R4 -- R-05 hardening, no
+    grandfathering -- mirrors Gate 6C's `_check_robustness_receipt` exactly):
+    a receipt is only as trustworthy as the strategy config it was earned
+    against. If `strategy_yaml_path` is given, the receipt's
+    `meta.strategy_yaml_sha256` (written by `latency_stress_sweep.py`) MUST be
+    present and MUST match the CURRENT sha256 of that file -- a missing hash,
+    an uncomputable current hash (e.g. Windows file lock/permission error), or
+    a mismatch are ALL treated as EXPIRED/invalid (fail-closed), same as an
+    age-expired receipt. `strategy_yaml_path=None` (caller didn't pass one)
+    skips the check entirely, same as the robustness gate.
 
     mtime-fallback strictness (R4 -- L-mtime hardening): falling back to file
     mtime for a receipt lacking a parseable `meta.generated_at` now ALWAYS
@@ -362,14 +363,31 @@ def _check_latency_receipt(
             if not (isinstance(verdict, dict) and verdict.get("passes_latency_gate") is True):
                 continue
 
-            # R4 (R-05): content-bind the receipt to the CURRENT strategy YAML.
-            # Only rejects when BOTH hashes are known and DIFFER -- a receipt
-            # without the field (pre-R4) or a YAML we couldn't hash is
-            # accepted without content-binding (back-compat / fail-open on
-            # this specific check only, never on the rest of the gate).
+            # R4 (R-05, hardened): content-bind the receipt to the CURRENT
+            # strategy YAML, fail-closed with NO grandfathering -- mirrors
+            # `_check_robustness_receipt`'s Gate 6C content-bind exactly. A
+            # receipt without the field, a YAML sha256 we couldn't compute,
+            # or a hash mismatch are ALL treated as EXPIRED/invalid.
             stored_yaml_hash = meta.get("strategy_yaml_sha256")
-            if isinstance(stored_yaml_hash, str) and stored_yaml_hash:
-                if current_yaml_hash is not None and stored_yaml_hash != current_yaml_hash:
+            if strategy_yaml_path is not None:
+                if not isinstance(stored_yaml_hash, str) or not stored_yaml_hash:
+                    _log.warning(
+                        "%s-lane latency-receipt gate: %s has no "
+                        "strategy_yaml_sha256 -- treating as EXPIRED/invalid "
+                        "(fail-closed, no grandfathering), ignoring.",
+                        lane.capitalize(), summary_path,
+                    )
+                    continue
+                if current_yaml_hash is None:
+                    _log.warning(
+                        "%s-lane latency-receipt gate: could not compute the current "
+                        "sha256 of %s (read/permission error) -- treating %s as "
+                        "EXPIRED/invalid (fail-closed, cannot verify content-bind), "
+                        "ignoring.",
+                        lane.capitalize(), strategy_yaml_path, summary_path,
+                    )
+                    continue
+                if stored_yaml_hash != current_yaml_hash:
                     _log.warning(
                         "%s-lane latency-receipt gate: %s strategy_yaml_sha256 mismatch "
                         "(receipt=%s, current=%s) -- the strategy YAML was edited after "
@@ -377,12 +395,6 @@ def _check_latency_receipt(
                         lane.capitalize(), summary_path, stored_yaml_hash[:12], current_yaml_hash[:12],
                     )
                     continue
-            else:
-                _log.info(
-                    "%s-lane latency-receipt gate: %s has no strategy_yaml_sha256 "
-                    "(pre-R4 receipt) -- accepted without YAML content-binding "
-                    "(back-compat).", lane.capitalize(), summary_path,
-                )
 
             # R3 (revised): expiry check. Prefer meta.generated_at (an
             # artifact-internal timestamp -- see docstring); fall back to
@@ -556,10 +568,12 @@ def _check_robustness_receipt(
     - CAUTION -> BLOCK by default; PASSES (with a loud warning) only when
       `ROBUSTNESS_GATE_ACCEPT_CAUTION` is truthy (or `accept_caution=True`).
     - A receipt lacking the `meta` block entirely (pre-stamp artifact) is
-      REFUSED outright -- there is no grandfathering path (unlike the
-      latency gate's back-compat mtime/no-hash fallbacks): without `meta`
+      REFUSED outright -- there is no grandfathering path: without `meta`
       there is no content-bind hash and no `generated_at`, so the receipt
-      cannot be trusted at all.
+      cannot be trusted at all. (The latency gate now shares this
+      no-hash-grandfathering policy; the only remaining divergence is that
+      the latency gate still retains an mtime fallback for a missing
+      `generated_at`, whereas here `meta.generated_at` is mandatory.)
 
     Discovery mirrors the latency gate's prefix-collision guard: candidates
     are globbed via `results/scenarios_{strategy_name}_*/scenarios.json`, but
@@ -576,9 +590,9 @@ def _check_robustness_receipt(
     Content-bind: `meta.strategy_yaml_sha256` vs the CURRENT sha256 of the
     resolved strategy YAML (`strategy_yaml_path`) -- mismatch means the YAML
     was edited after the sweep ran; treated as invalid/expired (fail-closed).
-    Unlike the latency gate, a MISSING hash is also invalid here (no
-    grandfathering) -- but `strategy_yaml_path=None` (caller didn't pass one)
-    skips the check entirely, same as the latency gate.
+    A MISSING or uncomputable hash is also invalid here (no grandfathering);
+    the latency gate now enforces the same policy. `strategy_yaml_path=None`
+    (caller didn't pass one) skips the check entirely, same as the latency gate.
 
     `allow_unvalidated=True` (--allow-robustness-unvalidated) bypasses the
     gate (including expiry/content-bind) entirely for diagnostic sessions on
@@ -663,7 +677,7 @@ def _check_robustness_receipt(
                 best_verdict_seen = best_verdict_seen or verdict
 
             # Content-bind (no grandfathering -- a missing hash is also
-            # invalid here, unlike the latency gate's back-compat path).
+            # invalid here; the latency gate now enforces the same policy).
             stored_yaml_hash = meta.get("strategy_yaml_sha256")
             if strategy_yaml_path is not None:
                 if not isinstance(stored_yaml_hash, str) or not stored_yaml_hash:

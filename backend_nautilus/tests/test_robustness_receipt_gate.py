@@ -317,9 +317,9 @@ def test_yaml_hash_match_accepts_receipt(tmp_path):
 
 
 def test_yaml_hash_absent_rejects_when_yaml_path_given_no_grandfathering(tmp_path):
-    """Gate 6C: unlike the latency gate's back-compat, a receipt missing
-    strategy_yaml_sha256 (but WITH a meta block) is still rejected when the
-    caller passes strategy_yaml_path -- no grandfathering."""
+    """Gate 6C: a receipt missing strategy_yaml_sha256 (but WITH a meta
+    block) is still rejected when the caller passes strategy_yaml_path --
+    no grandfathering (the latency gate now enforces the same policy)."""
     cli = _load_module()
     yaml_path = tmp_path / "momentum_long.yaml"
     yaml_path.write_text("entry: original\n", encoding="utf-8")
