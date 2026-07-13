@@ -237,7 +237,11 @@ def compute_per_strategy_metrics(trades_csv: str) -> pd.DataFrame:
             "avg_win": round(wins.pnl_net.mean(), 4) if len(wins) else 0.0,
             "avg_loss": round(losses.pnl_net.mean(), 4) if len(losses) else 0.0,
             "tp_hits": int((d.exit_reason == "take_profit_1").sum()),
-            "sl_hits": int((d.exit_reason == "stop_loss").sum()),
+            # FIX 4 (ronda-3): a trailing-raised SL is bucketed "trailing_stop", not
+            # "stop_loss", but it IS a stop-out. Count both terminal-SL labels so
+            # sl_hits does not undercount if a trailing config is used (mirror of
+            # _SL_TERMINAL_REASONS in yaml_signal_strategy.py).
+            "sl_hits": int(d.exit_reason.isin(["stop_loss", "trailing_stop"]).sum()),
             "timeouts": int((d.exit_reason == "max_hold_time").sum()),
         })
     return pd.DataFrame(rows).sort_values("profit_factor", ascending=False).reset_index(drop=True)

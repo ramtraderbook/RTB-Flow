@@ -1402,7 +1402,11 @@ class PromptBuilder:
                 d = by_exit.get(reason_key)
                 return int(d.get("count", 0)) if isinstance(d, dict) else 0
 
-            sl_count = _count("stop_loss")
+            # FIX 3 (ronda-3): a trailing-raised SL is bucketed "trailing_stop", not
+            # "stop_loss" — but it IS a stop-out for this SL>>TP / SL_ONLY diagnostic.
+            # Counting only "stop_loss" under-reports stop-outs. Both terminal-SL
+            # labels count (mirror of _SL_TERMINAL_REASONS in yaml_signal_strategy.py).
+            sl_count = _count("stop_loss") + _count("trailing_stop")
             tp1_count = _count("take_profit_1")
             tp2_count = _count("take_profit_2")
             tp_count = tp1_count + tp2_count
@@ -1416,7 +1420,7 @@ class PromptBuilder:
             # CASO 1: SL >> TP — el SL es demasiado ajustado o los triggers son ruido
             if sl_count >= 3 and tp_count > 0 and sl_count >= tp_count * 2:
                 diagnostics.append(
-                    f"⚠️ **SL>>TP**: {sl_count} stop_loss vs {tp_count} take_profit "
+                    f"⚠️ **SL>>TP**: {sl_count} stop-outs (incl. trailing) vs {tp_count} take_profit "
                     f"(ratio {sl_count/max(tp_count,1):.1f}×). "
                     "El SL se gatilla mucho antes que el TP — está demasiado ajustado para "
                     "la volatilidad del trigger TF. Acciones: SUBIR `stop_loss.value` (ej: 0.4→0.7%) "
@@ -1425,7 +1429,7 @@ class PromptBuilder:
                 )
             elif sl_count >= 5 and tp_count == 0:
                 diagnostics.append(
-                    f"⚠️ **SL_ONLY**: {sl_count} stop_loss y 0 take_profit. "
+                    f"⚠️ **SL_ONLY**: {sl_count} stop-outs (incl. trailing) y 0 take_profit. "
                     "Los triggers entran sistemáticamente contra el movimiento. Replantear "
                     "`required_conditions` con indicadores con momentum direccional confirmado."
                 )
