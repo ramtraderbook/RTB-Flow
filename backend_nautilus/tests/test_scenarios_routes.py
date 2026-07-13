@@ -126,6 +126,30 @@ def test_run_negative_fees_pct_returns_422(client):
     assert resp.status_code == 422
 
 
+# ── L-inf-api: +inf/NaN must be rejected at the API boundary (422) ─────────
+# Standard JSON has no Infinity/NaN token, but pydantic coerces a numeric
+# field from a STRING like "Infinity"/"NaN" -- this is exactly the shape a
+# malformed body can smuggle a non-finite value through the strict-JSON
+# wire format. `Field(ge=0)`/`Field(gt=0)` alone let both through (+inf/NaN
+# satisfy IEEE-754 comparisons); the added `_validate_finite` closes it.
+# `run_scenarios_nautilus.py` has no isfinite guard of its own, so this is
+# the ONLY finite-value guard in this path.
+
+def test_run_infinite_slippage_pct_returns_422(client):
+    resp = client.post(f"{_BASE}/run", json=_valid_body(slippage_pct="Infinity"))
+    assert resp.status_code == 422
+
+
+def test_run_nan_fees_pct_returns_422(client):
+    resp = client.post(f"{_BASE}/run", json=_valid_body(fees_pct="NaN"))
+    assert resp.status_code == 422
+
+
+def test_run_infinite_fee_multiplier_returns_422(client):
+    resp = client.post(f"{_BASE}/run", json=_valid_body(fee_multiplier="Infinity"))
+    assert resp.status_code == 422
+
+
 # ── Launch with mocked subprocess ────────────────────────────────────────────
 
 def test_run_launches_subprocess_and_returns_job_id(client):

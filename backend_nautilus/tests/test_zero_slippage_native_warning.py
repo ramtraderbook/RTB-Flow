@@ -78,6 +78,33 @@ def test_run_backtest_nautilus_accepts_zero_and_positive_slippage():
     cli._validate_slippage_pct(0.01)  # must not raise
 
 
+# ── L-test-ii: NaN/inf --slippage-pct rejection, byte-identical twins ──────
+# Coverage-only: `_validate_slippage_pct` already guards `math.isfinite` in
+# both `run_backtest_nautilus.py` and `run_wfo_nautilus.py` (their docstrings
+# claim they're kept byte-identical) -- these tests freeze that claim so a
+# future edit to one without the other regresses loudly.
+
+_NONFINITE_FIXTURE = (float("nan"), float("inf"), float("-inf"))
+
+
+@pytest.mark.parametrize("bad_value", _NONFINITE_FIXTURE)
+def test_run_backtest_nautilus_rejects_nonfinite_slippage(bad_value):
+    cli = _load_module(
+        "run_backtest_nautilus.py", f"run_backtest_nautilus_under_test_l1_nonfinite_{bad_value}"
+    )
+    with pytest.raises(ValueError, match="finite number"):
+        cli._validate_slippage_pct(bad_value)
+
+
+@pytest.mark.parametrize("bad_value", _NONFINITE_FIXTURE)
+def test_run_wfo_nautilus_rejects_nonfinite_slippage(bad_value):
+    cli = _load_module(
+        "run_wfo_nautilus.py", f"run_wfo_nautilus_under_test_l1_nonfinite_{bad_value}"
+    )
+    with pytest.raises(ValueError, match="finite number"):
+        cli._validate_slippage_pct(bad_value)
+
+
 # ── backend_nautilus/api/backtest_routes.py::_should_warn_zero_slippage_native ─
 
 

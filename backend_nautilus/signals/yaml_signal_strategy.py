@@ -4946,6 +4946,7 @@ class YAMLSignalStrategy(Strategy):
                     order_side=close_side,
                     quantity=qty_obj,
                     reduce_only=True,
+                    tags=["RTB-LEG:liquidation_flatten"],
                 )
             except Exception as exc:  # pragma: no cover - defensive
                 order = None
