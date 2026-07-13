@@ -17,8 +17,36 @@ split: net_ present, funding_/next_funding_ still absent.
 from __future__ import annotations
 
 from backend.signals.semantic_validator import load_semantic_catalog
+from backend.generator.llm_designer.indicator_catalog import _should_skip_key
 
 _FUNDING_DEAD_PREFIXES = ("funding_", "next_funding_")
+
+
+def test_runtime_catalog_builder_skips_silent_dead_keys() -> None:
+    """The LLM prompt catalog is built from the LEGACY runtime registry, which DOES
+    publish funding_*/refreshing_*. Removing them from semantic_catalog.yaml is not
+    enough — they must be filtered by the runtime builder (_should_skip_key) or they
+    re-enter the LLM prompt, pass strict validation (registry membership), and die in
+    Cribado (None). This locks the runtime-side gate.
+    """
+    silent_dead = [
+        "funding_rate_current",
+        "funding_direction",
+        "next_funding_countdown_s",
+        "refreshing_active",
+        "refreshing_levels",
+        "refreshing_side",
+    ]
+    for key in silent_dead:
+        assert _should_skip_key(key, 0.0), (
+            f"{key} is always-None in Nautilus Cribado and must be skipped by the "
+            f"runtime catalog builder, not offered to the LLM."
+        )
+    # Sanity: a genuinely live key must NOT be skipped.
+    for live_key in ("delta_current", "cvd_current", "vwap_session"):
+        assert not _should_skip_key(live_key, 0.0), (
+            f"{live_key} is a live indicator and must NOT be filtered."
+        )
 
 
 def test_funding_keys_absent_from_catalog() -> None:

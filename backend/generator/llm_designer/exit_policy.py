@@ -180,16 +180,30 @@ def apply_exit_policy(
     """
     exit_config = yaml_dict.get("exit_config")
     if not isinstance(exit_config, dict):
-        if any(
-            _ENFORCED_VALUE.get(policy.get(key, FALLBACK_POLICY)) is not None
-            for key in POLICY_KEYS
-        ):
+        active_enforced = [
+            key for key in POLICY_KEYS
+            if _ENFORCED_VALUE.get(policy.get(key, FALLBACK_POLICY)) is not None
+        ]
+        if active_enforced:
+            # Antes esto solo warneaba y devolvía [] — un YAML sin exit_config (dict)
+            # bajo política deny/allow evadía por completo el enforcement, y el
+            # strategy_loader defaulteaba context_invalidation=True (la red macro
+            # ENCENDIDA), lo OPUESTO a 'deny'. Ahora se devuelve un ERROR: el path
+            # LLM lo trata como violación y reintenta emitiendo exit_config con las
+            # keys explícitas (el schema legacy `exit_conditions`-lista no es
+            # enforceable — hay que usar exit_config dict bajo una política activa).
             logger.warning(
-                "[exit_policy] 'exit_config' ausente o no es un dict — la política "
-                "tri-state (deny/allow) NO puede enforcearse sobre este YAML (bypass). "
-                "Aplica al schema legacy `exit_conditions` (lista); ver docstring de "
-                "`apply_exit_policy`.",
+                "[exit_policy] 'exit_config' ausente o no es un dict bajo política "
+                "activa %s — no enforceable; se devuelve error para forzar exit_config.",
+                [(k, policy.get(k)) for k in active_enforced],
             )
+            errors = [
+                "EXIT_POLICY: falta 'exit_config' (dict) para enforcear la política "
+                f"{[(k, policy.get(k)) for k in active_enforced]}. Emití 'exit_config' "
+                "con esas keys explícitas — el schema legacy 'exit_conditions' (lista) "
+                "no puede enforcearse bajo una política deny/allow activa."
+            ]
+            return yaml_dict, errors
         return yaml_dict, []
 
     errors = exit_policy_violations(exit_config, policy)

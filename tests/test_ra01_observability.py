@@ -64,7 +64,13 @@ def strategy_missing_required_family() -> dict:
 
 
 def _make_inmemory_storage_conn():
-    """Helper: crea la DDL mínima para llm_iterations (v7) en memoria."""
+    """Helper: crea la DDL mínima para llm_iterations en memoria.
+
+    Incluye llm_audit_json (columna v9) porque save_rejected_strategy la
+    INSERTA — sin ella el INSERT fallaba con OperationalError y el rechazo se
+    perdía (el broad-except lo tragaba). El fixture debe reflejar el schema
+    real que produce initialize() en producción, no el v7 histórico.
+    """
     CREATE_TABLE = """
     CREATE TABLE IF NOT EXISTS llm_iterations (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -94,6 +100,7 @@ def _make_inmemory_storage_conn():
         rejection_layer TEXT,
         rejection_details TEXT,
         accepted INTEGER DEFAULT 1,
+        llm_audit_json TEXT DEFAULT '',
         UNIQUE(run_id, iteration)
     );
     """

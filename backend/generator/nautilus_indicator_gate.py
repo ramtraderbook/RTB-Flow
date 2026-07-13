@@ -1,14 +1,29 @@
 """
 Gate: detect indicators unsupported by Nautilus Cribado (screening cache).
 
-Nautilus Cribado runs 22 actors covering Module 3.0 (General) + 3.1 (OrderFlow)
-+ 3.3 (Technical). It does NOT include:
-  - Module 3.2 Depth indicators (dom_*, pulling_*, stacking_*, walls_*, lthttf_*,
-    spoofing_*, layering_*, flipping_*, etc.)
+Nautilus Cribado runs the Module 3.0 (General) + 3.1 (OrderFlow) + 3.3 (Technical)
+actors, PLUS a PARTIAL port of Module 3.2 Depth: DOM / WALLS / STACKING /
+EXHAUSTION are ported SCREENING-only (Cribado) and ARE usable in screening
+(coverage_matrix.py: "partial"). The rest of 3.2 stays unported and dead:
+pulling_/spoofing_/layering_/flipping_/channeling_/lthttf_/ob_depth_/
+passive_absorption_/pay_movement_ ("Requiere BookTracker Nautilus").
 
-  - liq_* liquidation indicators are now fed via a sim-time as-of cursor
-    (`LiquidationActor._drain_up_to()`, drained on every `on_trade_tick` before
-    publish — no lookahead) and are SUPPORTED in Nautilus screening.
+This gate historically blocked the ENTIRE module=="depth" namespace, which was
+both TOO STRICT (rejected the ported dom/walls/stacking/exhaustion families) and
+TOO LOOSE (a dead depth key mislabeled module="general" slipped past). It is now
+KEY-NAME based so it:
+  1. blocks the KNOWN-DEAD families by indicator name REGARDLESS of the declared
+     module (closes the module-mislabel bypass), and
+  2. allows the PORTED depth families through even under module=="depth".
+
+Also blocked (always-None even though their actor is ported):
+  - refreshing_*  (ADR-0011: StackingActor publishes these as None forever)
+  - funding_* / next_funding_*  (FundingActor seed seam never called in Cribado;
+    module=="general" so a module-only gate never caught them — the silent-dead
+    footgun that re-entered via the runtime catalog).
+
+liq_* stays SUPPORTED (LiquidationActor feeds recorded forceOrder via a sim-time
+as-of cursor — no longer always-None).
 
 Strategies referencing unsupported indicators would produce empty/zero signals
 silently and mislead the user. This gate names them explicitly.
@@ -24,25 +39,98 @@ from __future__ import annotations
 
 import yaml as _yaml
 
-# Module 3.2 Depth: not published by any Nautilus Cribado actor (Tier 3 — deuda técnica).
-# All conditions with module="depth" are blocked.
-_UNSUPPORTED_MODULE: str = "depth"
+# Module 3.2 Depth: the base module is only PARTIALLY ported. A bare
+# module=="depth" is no longer a blanket block — support is decided per key below.
+_DEPTH_MODULE: str = "depth"
 
-# liq_* un-gated: LiquidationActor now feeds recorded forceOrder events via a
-# sim-time as-of cursor (see liquidations_actor.py::_drain_up_to) — no longer
-# always-None in Nautilus screening.
-_UNSUPPORTED_INDICATOR_PREFIXES: tuple[str, ...] = ()
+# Depth families PORTED to Nautilus Cribado (SCREENING-only). Allowed through the
+# gate even when module=="depth". Source of truth: coverage_matrix.py "partial".
+# NOTE: wall keys are bid_walls/ask_walls/bid_wall_count/nearest_*_wall — matched
+# by the substring "wall", not a prefix.
+_PORTED_DEPTH_PREFIXES: tuple[str, ...] = ("dom_", "stacking_", "sat_on", "exhaustion_")
+
+# Indicator-name prefixes that are ALWAYS unsupported/dead in Cribado, blocked
+# REGARDLESS of the declared module (closes the module-mislabel bypass). Covers
+# the unported 3.2 families + always-None keys (refreshing_/funding_).
+_DEAD_INDICATOR_PREFIXES: tuple[str, ...] = (
+    "pulling_", "spoofing_", "layering_", "flipping_", "channeling_",
+    "lthttf_", "ob_depth_", "passive_absorption_", "pay_up", "pay_down",
+    "pay_movement_", "refreshing_", "funding_", "next_funding_",
+    # Legacy wall-persistence keys: NO Nautilus producer (backend/indicators/depth/
+    # module.py publishes persistent_*/nearest_persistent_*; no backend_nautilus
+    # counterpart). Blocked module-agnostically so a mislabel="general" can't slip
+    # them past. Safe as global prefixes — no live key starts with either (the live
+    # wall keys are nearest_bid_wall/nearest_ask_wall, which don't match).
+    "persistent_", "nearest_persistent",
+)
+
+# Keys that live INSIDE an otherwise-PORTED depth family but are always-None in
+# Cribado (the Nautilus actor publishes None, or does not publish them at all).
+# Without these, the broad ported-family allowlist below (dom_/sat_on/"wall")
+# would wrongly ADMIT them, re-opening the silent-dead footgun. Blocked
+# module-agnostically (a dead key mislabeled module="general" is still caught).
+#   - dom_best_bid/dom_spread/dom_spread_ticks: DepthSnapshotActor _UNRECOVERABLE_KEYS
+#     (raw top-of-book not recoverable from $100 buckets) — depth_actor.py:43.
+#     NOTE: dom_best_ask/dom_mid_price are only CONDITIONALLY None (empty book /
+#     no mark tick) and generally live, so they are NOT blocked.
+#   - sat_on_bid_price/sat_on_offer_price: StackingActor publishes only the boolean
+#     sat_on_bid/sat_on_offer, never the *_price legacy variants — stacking_actor.py:335.
+# (persistent_*_walls_count are handled by the "persistent_" dead prefix above.)
+_ALWAYS_NONE_DEPTH_EXACT: frozenset[str] = frozenset({
+    "dom_best_bid",
+    "sat_on_bid_price",
+    "sat_on_offer_price",
+})
+_ALWAYS_NONE_DEPTH_PREFIXES: tuple[str, ...] = ("dom_spread",)  # dom_spread, dom_spread_ticks
+
+
+def _is_ported_depth(indicator: str) -> bool:
+    """True when a depth-family indicator is one of the ported SCREENING families."""
+    ind = (indicator or "").strip().lower()
+    if any(ind.startswith(p) for p in _PORTED_DEPTH_PREFIXES):
+        return True
+    # Wall family: bid_walls / ask_walls / bid_wall_count / nearest_bid_wall / walls_*
+    if "wall" in ind:
+        return True
+    return False
 
 
 def _is_unsupported(module: str, indicator: str) -> bool:
-    """Return True when module+indicator is not supported by Nautilus Cribado actors."""
-    module_lower = (module or "").strip().lower()
-    if module_lower == _UNSUPPORTED_MODULE:
+    """Return True when module+indicator is not supported by Nautilus Cribado actors.
+
+    Key-name based (not module-only) so a dead depth key mislabeled module="general"
+    is still caught, and a ported depth key under module="depth" is still allowed.
+    """
+    ind = (indicator or "").strip().lower()
+
+    # 1. Known-dead families: block by NAME regardless of the declared module.
+    if any(ind.startswith(p) for p in _DEAD_INDICATOR_PREFIXES):
         return True
-    for prefix in _UNSUPPORTED_INDICATOR_PREFIXES:
-        if (indicator or "").startswith(prefix):
-            return True
+
+    # 1b. Always-None keys INSIDE a ported depth family (must be checked before the
+    # ported-family allowlist, and module-agnostically to catch mislabels).
+    if ind in _ALWAYS_NONE_DEPTH_EXACT or any(
+        ind.startswith(p) for p in _ALWAYS_NONE_DEPTH_PREFIXES
+    ):
+        return True
+
+    # 2. Depth module: allow the ported families, fail-closed on any other depth key.
+    module_lower = (module or "").strip().lower()
+    if module_lower == _DEPTH_MODULE:
+        return not _is_ported_depth(indicator)
+
     return False
+
+
+def is_cribado_supported(module: str, indicator: str) -> bool:
+    """Public helper: True when (module, indicator) IS supported by Nautilus Cribado.
+
+    Inverse of the internal `_is_unsupported`. Single source of truth so callers
+    (e.g. the combinator pool filter) decide depth availability the SAME way the
+    YAML gate does — ported dom/walls/stacking/exhaustion are supported; unported
+    depth families and always-None keys are not.
+    """
+    return not _is_unsupported(module, indicator)
 
 
 def _iter_condition_refs(yaml_dict: dict) -> list[tuple[str, str]]:
@@ -130,8 +218,11 @@ def build_unsupported_error_message(unsupported: list[str]) -> str:
     return (
         "This strategy references indicators not supported by Nautilus Cribado (screening cache):\n"
         f"{indicator_lines}\n"
-        "Depth indicators (Tier 3) are not published by the Nautilus Cribado actors.\n"
-        "Results would be empty/misleading.\n"
+        "These are unported Module 3.2 depth families (pulling/spoofing/layering/"
+        "flipping/channeling/ob_depth/passive_absorption/pay_movement) or always-None "
+        "keys (refreshing_*, funding_*) — no Cribado actor publishes them, so results "
+        "would be empty/misleading. NOTE: dom_*/walls_*/stacking_*/exhaustion_* ARE "
+        "supported (SCREENING-only) and are allowed.\n"
         "Remove the unsupported conditions from the strategy.\n"
         "See docs/BACKTEST_INDICATOR_TIERS.md for the full tier list."
     )

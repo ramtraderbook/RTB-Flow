@@ -70,6 +70,25 @@ _SKIP_EXACT = {
     "bar_stats_4h_history",
 }
 
+# ─── Silent-dead gate: keys que el registry LEGACY publica pero que en el motor
+# canónico Nautilus Cribado son SIEMPRE None (no hay actor que las publique) ────
+#
+# CRÍTICO: este catálogo se construye desde el IndicatorRegistry LEGACY en runtime
+# (build_allowed_catalog_from_registry). El motor Legacy SÍ publica estas claves,
+# así que sin este filtro se ofrecen en el prompt del LLM, pasan la validación
+# strict (existen en el registry) y la semántica (no están en semantic_catalog →
+# se saltean), y recién mueren en Cribado publicando None → estrategia muerta que
+# "pasó todo". Removerlas de semantic_catalog.yaml/combinator.py NO alcanza: esta
+# es la fuente que arma el menú del LLM.
+#   - funding_* / next_funding_*: FundingActor Nautilus nunca llama su seed seam
+#     (coverage_matrix.py: "publishes None always"). El motor Legacy las publica
+#     vía GeneralModule.process_mark_price_sync.
+#   - refreshing_*: StackingActor las publica como None por diseño (ADR-0011,
+#     _UNRECOVERABLE_KEYS).
+_ALWAYS_DEAD_PREFIXES: tuple[str, ...] = (
+    "funding_", "next_funding_", "refreshing_",
+)
+
 # ─── D1 fix: TRAPPED snapshot gap (4h/1D) — dead-key gate ────────────────────
 #
 # TRAPPED snapshot history (OrderFlowModule) only accumulates {5m, 15m, 1h}.
@@ -418,6 +437,9 @@ def _should_skip_key(key: str, value: object) -> bool:
     """Retorna True si la clave debe excluirse del catálogo para el LLM."""
     if key in _SKIP_EXACT:
         return True
+    for prefix in _ALWAYS_DEAD_PREFIXES:
+        if key.startswith(prefix):
+            return True
     for suffix in _SKIP_SUFFIXES:
         if key.endswith(suffix):
             return True

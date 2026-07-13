@@ -8,7 +8,8 @@ pipeline del generador. Puede importarse y ejecutarse de forma independiente.
 
 Reglas implementadas
 --------------------
-R01  No usar role_hint=trigger en required_conditions.
+R01  No MEZCLAR role_hint=trigger con otras required_conditions. Excepción
+     mono-trigger: un único trigger como SOLA required está permitido (es la tesis).
 R02  No 2+ required_conditions con la misma combinación (family, horizon).
 R03  Al menos 1 required_condition con horizon en {scalping, intraday}.
 R04  Conflictos incompatible_with: indicadores incompatibles no pueden coexistir
@@ -16,8 +17,9 @@ R04  Conflictos incompatible_with: indicadores incompatibles no pueden coexistir
 R05  requires_context: si un indicador requiere contexto, al menos uno de los
      indicadores de contexto listados debe estar presente en la estrategia.
 R06  Ningún indicador de role_hint=context puede usarse como required_condition.
-R07  Advertencia cuando required_conditions usan solo horizons macro/macro_context
-     (sin ninguno de intraday_long tampoco — señal de que la estrategia es demasiado lenta).
+R07  Advertencia cuando TODOS los horizons conocidos de required_conditions están
+     en {macro, macro_context, intraday_long} — es decir, ninguno es scalping/
+     intraday (la estrategia es demasiado lenta para el timing de entrada).
 R08  Advertencia cuando la misma family aparece >2 veces en required_conditions
      (posible redundancia semántica fuerte).
 """
@@ -510,7 +512,24 @@ def validate_strategy_semantics(
                 )
 
     # ── R05: requires_context satisfecho ─────────────────────────────────────
-    for ind_name, entry, ctx in resolved:
+    # Se evalúa sobre required Y optional: un indicador optional que declara
+    # requires_context y no lo tiene también produce una señal ambigua. Antes R05
+    # solo miraba required (cobertura parcial).
+    _r05_scan: list[tuple[str, dict[str, Any] | None, str]] = list(resolved)
+    if isinstance(opt_section, dict):
+        _opt_conds = opt_section.get("conditions", [])
+        if isinstance(_opt_conds, list):
+            for _i, _cond in enumerate(_opt_conds):
+                if not isinstance(_cond, dict):
+                    continue
+                _ind = _cond.get("indicator", "")
+                _tf = _cond.get("timeframe")
+                if not isinstance(_ind, str) or not _ind.strip():
+                    continue
+                _ind = _ind.strip()
+                _r05_scan.append((_ind, _lookup_entry(catalog, _ind, _tf), f"optional_conditions[{_i}]"))
+
+    for ind_name, entry, ctx in _r05_scan:
         if entry is None:
             continue
         req_ctx = entry.get("requires_context") or []

@@ -372,7 +372,14 @@ class GeneratorStorage:
                 await conn.execute(
                     f"ALTER TABLE llm_iterations ADD COLUMN {col_name} {col_ddl};"
                 )
-        await conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION};")
+        # BUGFIX: sellar la versión de ESTA migración (7), NO SCHEMA_VERSION.
+        # Antes esto marcaba user_version=SCHEMA_VERSION(=11) al terminar v7: si
+        # initialize() se interrumpía entre v7 y v11, la DB quedaba sellada como
+        # "al día" SIN las columnas de v8-v11 (pause_requested, llm_audit_json,
+        # generator_trades, result_class) — y en el próximo arranque las
+        # migraciones v8-v11 se salteaban (user_version ya era 11) dejando la DB
+        # corrupta en silencio. Cada _migrate_to_vN sella su propio N (ver v8-v11).
+        await conn.execute("PRAGMA user_version = 7;")
 
     async def _migrate_to_v8(self, conn: Any) -> None:
         """Migración v7->v8: columna pause_requested para pausa cooperativa subprocess."""
@@ -515,8 +522,16 @@ class GeneratorStorage:
             )
             await conn.commit()
         except Exception as exc:
-            logger.warning(
-                "save_rejected_strategy: no se pudo persistir rechazo run=%s iter=%d layer=%s: %s",
+            # Antes esto era logger.warning — un rechazo perdido por drift de
+            # schema (ej: falta la columna llm_audit_json) desaparecía en
+            # silencio y RA01 perdía observabilidad sin señal visible. Se
+            # escala a ERROR con marcador explícito: la pérdida de un rechazo
+            # es pérdida de datos, no una advertencia menor. NO se re-lanza a
+            # propósito (no debe abortar el run del LLM), pero ahora es ruidoso.
+            logger.error(
+                "save_rejected_strategy: PÉRDIDA DE OBSERVABILIDAD RA01 — no se "
+                "pudo persistir rechazo run=%s iter=%d layer=%s: %s (¿drift de "
+                "schema? correr initialize() para aplicar migraciones pendientes)",
                 run_id, iteration_number, rejection_layer, exc,
             )
 

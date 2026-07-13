@@ -1147,6 +1147,51 @@ async def cmd_submit(args: argparse.Namespace) -> int:
         _err("El YAML debe ser un documento YAML de tipo dict/mapping")
         return 1
 
+    # 2b. Guardrails (antes NO validaba nada y corría el motor LEGACY sin avisar):
+    #  - Aviso fuerte: 'submit' usa BacktestReplay (motor Legacy RETIRADO). Sus
+    #    resultados NO son canónicos ni fieles a Cribado/paper/real y NO deben
+    #    usarse para promover estrategias — usar la API /run-manual o
+    #    scripts/run_backtest_nautilus.py para screening real.
+    #  - Gate de indicadores no soportados por Cribado: HARD (aborta).
+    #  - Reglas semánticas R01-R08: se SURFACEAN (no bloquean — mismo criterio
+    #    que el path manual: es una herramienta de dev).
+    _err(
+        "AVISO: 'submit' corre el motor LEGACY (BacktestReplay), RETIRADO para "
+        "estrategias nuevas. Resultados NO canónicos (no fieles a Cribado/paper/"
+        "real) — NO promover en base a esto. Usá la API /run-manual o "
+        "scripts/run_backtest_nautilus.py para screening real."
+    )
+    try:
+        from backend.generator.nautilus_indicator_gate import (
+            find_unsupported_nautilus_indicators,
+        )
+        _unsupported = find_unsupported_nautilus_indicators(raw_yaml)
+        if _unsupported:
+            _err(
+                "Indicadores no soportados por Nautilus Cribado: "
+                f"{_unsupported}. Abortado (no se backtestea una estrategia muerta)."
+            )
+            return 1
+    except Exception as _gate_exc:
+        # FAIL-CLOSED: el gate es duro. Si no se puede evaluar (import/parse falla),
+        # abortar en vez de degradarlo silenciosamente a no-op.
+        _err(f"No se pudo correr el gate de indicadores Cribado: {_gate_exc}. Abortado.")
+        return 1
+    try:
+        from backend.signals.semantic_validator import validate_strategy_semantics
+        _sem = validate_strategy_semantics(yaml_data)
+        _sem_errors = [
+            i for i in _sem.issues
+            if (getattr(i.severity, "value", str(i.severity)) == "ERROR")
+        ]
+        if _sem_errors:
+            _err(
+                "ADVERTENCIA — violaciones semánticas R01-R08 (no bloquean el CLI): "
+                + "; ".join(i.message for i in _sem_errors)
+            )
+    except Exception:
+        pass
+
     # 3. Reconstruir config completa desde la DB via LLMRunConfig
     db = Database(args.db)
     try:

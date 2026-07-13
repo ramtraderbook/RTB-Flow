@@ -92,13 +92,30 @@ class TestR01TriggerInRequired:
             f"delta_accum_24bars_5m (role=either) no debe fallar R01. Issues: {result.issues}"
         )
 
-    def test_trigger_in_required_fails(self, catalog: dict) -> None:
-        """delta_5m tiene role_hint=trigger → debe fallar R01 en required."""
-        # delta_5m es trigger — NO puede ser required
+    def test_mono_trigger_sole_required_is_allowed(self, catalog: dict) -> None:
+        """CONTRATO: un único trigger como ÚNICA required_condition está PERMITIDO.
+
+        Excepción mono-trigger (semantic_validator.py R01): cuando el trigger es
+        la única required, ES la tesis — no se está diluyendo con filtros. R01
+        solo prohíbe MEZCLAR un trigger con otras required_conditions.
+        """
         strategy = _minimal_strategy([_cond("delta_5m", tf="5m")])
         result = validate_strategy_semantics(strategy, catalog=catalog)
+        assert not _has_error(result, "R01"), (
+            "delta_5m (role_hint=trigger) como ÚNICA required es mono-trigger válido, "
+            f"no debe producir R01. Issues: {result.issues}"
+        )
+
+    def test_trigger_mixed_with_other_required_fails(self, catalog: dict) -> None:
+        """Un trigger MEZCLADO con otra required_condition sí debe fallar R01."""
+        # delta_5m (trigger) + delta_accum_24bars_5m (either) → 2 requireds → R01
+        strategy = _minimal_strategy([
+            _cond("delta_5m", tf="5m"),
+            _cond("delta_accum_24bars_5m", tf="5m"),
+        ])
+        result = validate_strategy_semantics(strategy, catalog=catalog)
         assert _has_error(result, "R01"), (
-            "delta_5m (role_hint=trigger) debe producir error R01 en required_conditions."
+            "delta_5m (trigger) mezclado con otra required debe producir error R01."
         )
         # El mensaje debe mencionar el indicador
         r01_issues = [i for i in result.issues if i.rule_id == "R01"]
@@ -509,8 +526,12 @@ class TestSemanticValidationResult:
 
     def test_is_valid_false_when_has_error(self, catalog: dict) -> None:
         """is_valid debe ser False cuando hay al menos un ERROR."""
-        # delta_5m en required → R01 ERROR
-        strategy = _minimal_strategy([_cond("delta_5m", tf="5m")])
+        # Dos triggers en required → R01 ERROR (mezclar triggers está prohibido;
+        # el caso mono-trigger es el único permitido, ver TestR01TriggerInRequired).
+        strategy = _minimal_strategy([
+            _cond("delta_5m", tf="5m"),
+            _cond("delta_4h", tf="4h"),
+        ])
         result = validate_strategy_semantics(strategy, catalog=catalog)
         assert not result.is_valid
 

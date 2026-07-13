@@ -43,8 +43,28 @@ optional_conditions:
       value: true
 """
 
+# Unported depth family (pulling_* — "Requiere BookTracker Nautilus",
+# coverage_matrix.py). dom_/walls_/stacking_/exhaustion_ ARE ported now, so an
+# unported family is needed to test that unsupported depth is still detected.
 _YAML_WITH_DEPTH = """\
 name: depth_strategy
+version: "2.0"
+direction: LONG
+required_conditions:
+  - module: depth
+    indicator: pulling_dominant
+    operator: "=="
+    value: true
+  - module: orderflow
+    indicator: delta_current
+    timeframe: 5m
+    operator: ">"
+    value: 100
+"""
+
+# Ported depth families (dom_/walls_) — SCREENING-only, MUST pass the gate now.
+_YAML_WITH_PORTED_DEPTH = """\
+name: ported_depth_strategy
 version: "2.0"
 direction: LONG
 required_conditions:
@@ -52,11 +72,28 @@ required_conditions:
     indicator: dom_imbalance_pct
     operator: ">"
     value: 40
+  - module: depth
+    indicator: walls_bid_nearest
+    operator: ">"
+    value: 0
   - module: orderflow
     indicator: delta_current
     timeframe: 5m
     operator: ">"
     value: 100
+"""
+
+# Module-mislabel bypass: an unported depth key tagged module="general" must
+# STILL be caught (the gate is key-name based, not module-only).
+_YAML_MISLABELED_DEPTH = """\
+name: mislabeled_strategy
+version: "2.0"
+direction: LONG
+required_conditions:
+  - module: general
+    indicator: spoofing_detected
+    operator: "=="
+    value: true
 """
 
 _YAML_WITH_LIQ = """\
@@ -81,9 +118,9 @@ version: "2.0"
 direction: LONG
 required_conditions:
   - module: depth
-    indicator: walls_bid_nearest
-    operator: ">"
-    value: 0
+    indicator: spoofing_detected
+    operator: "=="
+    value: true
   - module: orderflow
     indicator: liq_signal_5m
     operator: "=="
@@ -108,7 +145,7 @@ required_conditions:
 stop_loss:
   type: below_indicator
   module: depth
-  indicator: nearest_bid_wall
+  indicator: pulling_near_price
   value: 0.1
   offset_pct: 0.1
 """
@@ -182,10 +219,44 @@ class TestNautilusIndicatorGate:
         assert result == [], f"Expected no unsupported indicators, got: {result}"
 
     def test_depth_in_required_conditions_is_detected(self):
+        """Unported depth family (pulling_*) must still be flagged unsupported."""
         result = find_unsupported_nautilus_indicators(_YAML_WITH_DEPTH)
-        assert any("depth" in r for r in result), (
-            f"depth.dom_imbalance_pct should be detected; got: {result}"
+        assert any("pulling_dominant" in r for r in result), (
+            f"depth.pulling_dominant (unported) should be detected; got: {result}"
         )
+
+    def test_ported_depth_families_are_supported(self):
+        """dom_*/walls_* are ported SCREENING-only — the gate must NOT flag them."""
+        result = find_unsupported_nautilus_indicators(_YAML_WITH_PORTED_DEPTH)
+        assert result == [], (
+            f"Ported depth (dom_imbalance_pct, walls_bid_nearest) must pass; got: {result}"
+        )
+
+    def test_mislabeled_dead_depth_key_still_caught(self):
+        """A dead depth key tagged module='general' must STILL be caught (key-name gate)."""
+        result = find_unsupported_nautilus_indicators(_YAML_MISLABELED_DEPTH)
+        assert any("spoofing_detected" in r for r in result), (
+            f"spoofing_detected mislabeled module=general must still be flagged; got: {result}"
+        )
+
+    def test_always_none_keys_inside_ported_families_are_blocked(self):
+        """Keys that are always-None inside an otherwise-ported depth family must be
+        flagged even though dom_/sat_on/wall families are allowed — module-agnostic."""
+        from backend.generator.nautilus_indicator_gate import is_cribado_supported
+        # depth-module dead-within-family keys
+        assert is_cribado_supported("depth", "dom_best_bid") is False
+        assert is_cribado_supported("depth", "dom_spread") is False
+        assert is_cribado_supported("depth", "dom_spread_ticks") is False
+        assert is_cribado_supported("depth", "sat_on_bid_price") is False
+        assert is_cribado_supported("depth", "sat_on_offer_price") is False
+        assert is_cribado_supported("depth", "persistent_bid_walls_count") is False
+        # mislabeled as general: still caught
+        assert is_cribado_supported("general", "dom_best_bid") is False
+        # genuinely live ported keys must STILL pass
+        assert is_cribado_supported("depth", "dom_imbalance_pct") is True
+        assert is_cribado_supported("depth", "sat_on_bid") is True
+        assert is_cribado_supported("depth", "dom_best_ask") is True  # conditionally-None, not always-dead
+        assert is_cribado_supported("depth", "nearest_bid_wall") is True
 
     def test_liq_in_required_conditions_is_now_supported(self):
         """liq_cascade_active is now supported (LiquidationActor ported) — returns empty."""

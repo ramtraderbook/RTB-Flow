@@ -1602,6 +1602,41 @@ class StrategyIterator:
                 pass
             return result
 
+        # ── 4a-gate. Nautilus Cribado gate — ANTES del early-return de dry_run ──
+        # Fail the iteration loud if the strategy references indicators unsupported
+        # by Nautilus Cribado (unported depth / always-None keys). Va ANTES del
+        # dry_run para que un PREVIEW también reporte el problema (antes dry_run
+        # salteaba el gate y mostraba un YAML que en un run real sería rechazado).
+        # Se gatea sobre yaml_dict (los indicadores no cambian con el position-size).
+        _yaml_for_gate = yaml.dump(
+            yaml_dict, allow_unicode=True, default_flow_style=False,
+            sort_keys=False, width=120,
+        )
+        _unsupported_cribado = find_unsupported_nautilus_indicators(_yaml_for_gate)
+        if _unsupported_cribado:
+            _gate_msg = build_unsupported_error_message(_unsupported_cribado)
+            logger.warning(
+                "[StrategyIterator] Nautilus Cribado gate rejected iter=%d — "
+                "unsupported indicators: %s",
+                iteration, _unsupported_cribado,
+            )
+            result.error_msg = (
+                f"NAUTILUS_UNSUPPORTED_INDICATORS: {', '.join(_unsupported_cribado)}\n"
+                f"{_gate_msg}"
+            )
+            result.outcome = IterationOutcome.FAIL_BACKTEST
+            # Steer the LLM away from repeating these unsupported indicators (same
+            # blacklist the fire-rate guard feeds into the "ya probaste esto" prompt).
+            try:
+                for _cond in (yaml_dict.get("required_conditions") or []):
+                    _ind = str(_cond.get("indicator", "")).strip()
+                    if _ind:
+                        self._validation_blacklist.setdefault(_ind, []).append(iteration)
+            except Exception:
+                pass
+            await self._persist_iteration(result, iteration)
+            return result
+
         # ── 4b. Dry-run: ahora sí saltar el backtest pesado ──────────────────
         if _dry_run_active:
             result.outcome = IterationOutcome.SKIPPED
@@ -1618,33 +1653,10 @@ class StrategyIterator:
         # ── 4c. Nautilus path: batch-de-1 micro-run vía subprocess ──────────
         # NOTE: legacy BacktestReplay fallback (use_nautilus=False) removed —
         # unreachable dead code after `retire-legacy-use-nautilus-flag` (D2 cleanup).
+        # (El gate de indicadores no soportados YA corrió antes del early-return
+        # de dry_run — ver bloque 4a-gate arriba — así que acá la estrategia ya
+        # tiene indicadores válidos para Cribado.)
         yaml_dict_local_n = _apply_position_size_override(yaml_dict, self._run)
-
-        # Change 2d: Depth/liq gate — fail the iteration loud if the LLM generated
-        # a strategy with unsupported Nautilus Cribado indicators (depth Tier 3 or
-        # liq_* Tier 2). NEVER silently produce empty/misleading Cribado results.
-        _yaml_for_gate = yaml.dump(
-            yaml_dict_local_n,
-            allow_unicode=True,
-            default_flow_style=False,
-            sort_keys=False,
-            width=120,
-        )
-        _unsupported_cribado = find_unsupported_nautilus_indicators(_yaml_for_gate)
-        if _unsupported_cribado:
-            _gate_msg = build_unsupported_error_message(_unsupported_cribado)
-            logger.warning(
-                "[StrategyIterator] Nautilus Cribado gate rejected iter=%d — "
-                "unsupported indicators: %s",
-                iteration, _unsupported_cribado,
-            )
-            result.error_msg = (
-                f"NAUTILUS_UNSUPPORTED_INDICATORS: {', '.join(_unsupported_cribado)}\n"
-                f"{_gate_msg}"
-            )
-            result.outcome = IterationOutcome.FAIL_BACKTEST
-            await self._persist_iteration(result, iteration)
-            return result
 
         await self._emit_activity(
             run_id, iteration, "backtesting",
@@ -2056,8 +2068,33 @@ class StrategyIterator:
         """
         catalog = self._get_semantic_catalog()
         if not catalog:
-            # Sin catálogo, no podemos validar: pasar directamente
-            return yaml_dict, result, False
+            # FAIL-CLOSED: antes esto pasaba de largo (early_return=False) y
+            # backtesteaba la estrategia SIN aplicar R01-R08+RA01 — un catálogo
+            # que no carga (archivo corrupto/faltante/encoding) apagaba TODA la
+            # validación semántica en silencio. No se puede generar estrategias
+            # sin la validación disponible: se marca FAIL_VALIDATE ruidoso.
+            logger.error(
+                "[StrategyIterator] semantic_catalog VACÍO/no cargable — validación "
+                "semántica IMPOSIBLE. Rechazando iter=%d fail-closed (no se backtestea "
+                "sin R01-R08). Revisar backend/llm/semantic_catalog.yaml.",
+                iteration,
+            )
+            result.error_msg = (
+                "SEMANTIC_CATALOG_UNAVAILABLE: no se pudo cargar el catálogo semántico; "
+                "la validación R01-R08 no puede aplicarse (iteración rechazada fail-closed)."
+            )
+            result.outcome = IterationOutcome.FAIL_VALIDATE
+            # Persistir la iteración como toda otra rama FAIL_VALIDATE — sin esto el
+            # rechazo desaparecía del historial DB/UI. (El run igual se detiene solo
+            # al acumular max_consecutive_failures si el catálogo sigue sin cargar.)
+            try:
+                await self._persist_iteration(result, iteration)
+            except Exception as _persist_exc:
+                logger.warning(
+                    "[StrategyIterator] no se pudo persistir la iteración fail-closed "
+                    "iter=%d: %s", iteration, _persist_exc,
+                )
+            return yaml_dict, result, True
 
         archetype = self._prompt_builder.current_archetype
 
