@@ -130,8 +130,15 @@ class _ReclaimTracker:
 
 
 def _stretch(price: float, vwap: float | None, sd: float | None) -> str | None:
-    """Categoriza la posición del precio respecto a las bandas SD de VWAP."""
-    if not vwap or sd is None or sd <= 0:
+    """Categoriza la posición del precio respecto a las bandas SD de VWAP.
+
+    price <= 0 means no genuine trade tick has been observed yet (see
+    MultiPeriodVWAPCalculator._current_price's 0.0 warmup sentinel) — never
+    classify a fabricated price against the bands. Same intent as _deviation()'s
+    warmup guard in get_indicators() (which uses `price == 0`); this uses the
+    slightly broader `price <= 0` since a negative price is never a real tick.
+    """
+    if price <= 0 or not vwap or sd is None or sd <= 0:
         return None
     if price > vwap + 2 * sd:
         return "STRETCHED_ABOVE_2SD"
@@ -826,14 +833,25 @@ class MultiPeriodVWAPCalculator:
         # p1b-vwap-events: reclaim + slope sampling for semiannual/annual
         # (sim-time only, sampled at 1D bar-close cadence — daily bucket unit,
         # see _DAILY_SLOPE_INTERVAL_S above).
+        # NOTE (forensic-audit fix): `price` here is `self._current_price`, which
+        # defaults to the 0.0 sentinel until the FIRST real trade tick arrives
+        # (set only in update_with_trade()). A fresh backtest/live session where
+        # a 1D bar closes before any trade tick would otherwise feed a fabricated
+        # price=0.0 into the reclaim tracker, seeding a phantom "BELOW" side that
+        # later fires a fake reclaim on the first real (above-VWAP) price. Skip
+        # the sample entirely when no genuine trade has been observed yet — never
+        # fabricate a value (see the project's None-on-warmup rule).
+        has_real_price = price > 0
         if self.vwap_semiannual is not None:
-            self._semiannual_reclaim.update(price, self.vwap_semiannual, now_s, _RECLAIM_COOLDOWN_S)
+            if has_real_price:
+                self._semiannual_reclaim.update(price, self.vwap_semiannual, now_s, _RECLAIM_COOLDOWN_S)
             bucket_sa = int(now_s // _DAILY_SLOPE_INTERVAL_S)
             if bucket_sa != self._semiannual_slope_last_bucket:
                 self._semiannual_slope_buf.append((bucket_sa, self.vwap_semiannual))
                 self._semiannual_slope_last_bucket = bucket_sa
         if self.vwap_annual is not None:
-            self._annual_reclaim.update(price, self.vwap_annual, now_s, _RECLAIM_COOLDOWN_S)
+            if has_real_price:
+                self._annual_reclaim.update(price, self.vwap_annual, now_s, _RECLAIM_COOLDOWN_S)
             bucket_a = int(now_s // _DAILY_SLOPE_INTERVAL_S)
             if bucket_a != self._annual_slope_last_bucket:
                 self._annual_slope_buf.append((bucket_a, self.vwap_annual))
@@ -897,14 +915,19 @@ class MultiPeriodVWAPCalculator:
                 # p1b-vwap-events: reclaim + slope sampling for semiannual/annual
                 # (same daily-bucket cadence as on_daily_close — see
                 # _DAILY_SLOPE_INTERVAL_S above).
+                # NOTE (forensic-audit fix): same fabricated-price-at-warmup guard
+                # as on_daily_close() — see the NOTE there.
+                has_real_price = price > 0
                 if self.vwap_semiannual is not None:
-                    self._semiannual_reclaim.update(price, self.vwap_semiannual, now_s, _RECLAIM_COOLDOWN_S)
+                    if has_real_price:
+                        self._semiannual_reclaim.update(price, self.vwap_semiannual, now_s, _RECLAIM_COOLDOWN_S)
                     bucket_sa = int(now_s // _DAILY_SLOPE_INTERVAL_S)
                     if bucket_sa != self._semiannual_slope_last_bucket:
                         self._semiannual_slope_buf.append((bucket_sa, self.vwap_semiannual))
                         self._semiannual_slope_last_bucket = bucket_sa
                 if self.vwap_annual is not None:
-                    self._annual_reclaim.update(price, self.vwap_annual, now_s, _RECLAIM_COOLDOWN_S)
+                    if has_real_price:
+                        self._annual_reclaim.update(price, self.vwap_annual, now_s, _RECLAIM_COOLDOWN_S)
                     bucket_a = int(now_s // _DAILY_SLOPE_INTERVAL_S)
                     if bucket_a != self._annual_slope_last_bucket:
                         self._annual_slope_buf.append((bucket_a, self.vwap_annual))

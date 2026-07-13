@@ -949,6 +949,18 @@ def test_p1b_events_monthly_semiannual_annual() -> None:
             trades.append((price, 0.1, ts_ms))
         for price, qty, ts_ms in trades:
             calc.update_with_trade(price, qty, ts_ms)
+
+        # Force two more definite, far-apart crossings right before the
+        # snapshot so the reclaim key is still inside its 300s cooldown
+        # window when queried below (any fire from the oscillation above
+        # decays out of the cooldown by the end of a 5h replay, which is fine
+        # for slope/stretch but would make the reclaim assertion below
+        # flaky). The two trades are 400s apart (> the 300s cooldown) so the
+        # second crossing fires cleanly instead of invalidating the first.
+        last_ts_ms = trades[-1][2]
+        calc.update_with_trade(50_000.0, 0.1, last_ts_ms + 400_000)   # forces BELOW
+        calc.update_with_trade(95_000.0, 0.1, last_ts_ms + 800_000)   # forces ABOVE (fresh cross)
+
         monthly_ind = calc.get_indicators()
 
         # 5 consecutive daily bar closes (session days 2026-01-01..05, each
@@ -1001,9 +1013,85 @@ def test_p1b_events_monthly_semiannual_annual() -> None:
         "annual reclaim should have fired given the oscillating daily closes"
     )
 
+    assert monthly_ind["vwap_monthly_reclaim"] is not None, (
+        "monthly reclaim should have fired given the oscillating price"
+    )
+
     # (3) Determinism: replay the exact same sequence on a fresh calculator —
     # output must be byte-identical (dict equality covers floats + Nones).
     warmup_ind2, monthly_ind2, daily_ind2 = _run()
     assert warmup_ind == warmup_ind2, "determinism violated at warmup snapshot"
     assert monthly_ind == monthly_ind2, "determinism violated at monthly snapshot"
     assert daily_ind == daily_ind2, "determinism violated at daily snapshot"
+
+
+# ---------------------------------------------------------------------------
+# Forensic-audit fix: no fabricated price=0.0 seeding the semiannual/annual
+# reclaim tracker when a 1D bar closes before any real trade tick.
+# ---------------------------------------------------------------------------
+
+def test_semiannual_annual_reclaim_no_phantom_fire_without_prior_trade() -> None:
+    """Mutation-proof regression pin for the forensic-audit CORE finding.
+
+    `self._current_price` defaults to the 0.0 sentinel and is only ever set by
+    a REAL trade tick (`update_with_trade`). If `on_daily_close()` runs before
+    any trade tick exists (first-session data gap), feeding that fabricated
+    0.0 into `_ReclaimTracker.update()` seeds a phantom `last_side="BELOW"`
+    from a price that never actually traded. The FIRST later close that gets a
+    genuine trade price ABOVE vwap then looks like a "reclaim" crossing and
+    fires a fake `LONG_RECLAIM` — even though the tracker never legitimately
+    observed a BELOW state.
+
+    Without the fix (skip `.update()` while `self._current_price <= 0`), this
+    exact sequence fires `vwap_semiannual_reclaim == "LONG_RECLAIM"` on the
+    third daily close below. With the fix, `last_side` stays unseeded until
+    the first genuine trade price is fed to the tracker, so the third close
+    is correctly treated as `_ReclaimTracker`'s FIRST observation (no
+    crossing, no fire) and both reclaim keys stay None.
+    """
+    from datetime import timedelta
+
+    calc = MultiPeriodVWAPCalculator()
+    base_dt = datetime(2026, 1, 1, tzinfo=timezone.utc)
+
+    def _close(session_day: datetime, price: float) -> None:
+        ts_ms = int((session_day + timedelta(days=1)).timestamp() * 1000)
+        kline = {"high": price, "low": price, "close": price, "volume": 10.0}
+        calc.on_daily_close(kline, ts_ms)
+
+    # Day 0 and Day 1: on_daily_close only — NO trade tick has EVER been fed,
+    # so self._current_price is still the 0.0 sentinel.
+    _close(base_dt, 100.0)
+    _close(base_dt + timedelta(days=1), 5000.0)
+    assert calc._current_price <= 0, (
+        "test setup invariant broken: no trade tick should have been fed yet"
+    )
+
+    ind_after_two_closes = calc.get_indicators()
+    assert ind_after_two_closes["vwap_semiannual_reclaim"] is None
+    assert ind_after_two_closes["vwap_annual_reclaim"] is None
+    assert ind_after_two_closes["vwap_semiannual_stretch"] is None, (
+        "stretch must stay None while price is the fabricated 0.0 sentinel"
+    )
+    assert ind_after_two_closes["vwap_annual_stretch"] is None
+
+    # NOW the first genuine trade arrives, ABOVE the current vwap (~1766.67
+    # after day 0+1). This sets self._current_price for the first time.
+    real_trade_ts_ms = int((base_dt + timedelta(days=2)).timestamp() * 1000) - 1_000
+    calc.update_with_trade(3000.0, 0.5, real_trade_ts_ms)
+
+    # Day 2: third daily close. With the bug, the tracker's phantom
+    # last_side="BELOW" (seeded from the fabricated 0.0 on Day 0) would flip
+    # to "ABOVE" here and fire a fake LONG_RECLAIM. With the fix, this is the
+    # tracker's genuine FIRST observation — no crossing, no fire.
+    _close(base_dt + timedelta(days=2), 200.0)
+
+    ind_final = calc.get_indicators()
+    assert ind_final["vwap_semiannual_reclaim"] is None, (
+        f"PHANTOM reclaim fired from a fabricated price=0.0 seed: "
+        f"{ind_final['vwap_semiannual_reclaim']!r}"
+    )
+    assert ind_final["vwap_annual_reclaim"] is None, (
+        f"PHANTOM reclaim fired from a fabricated price=0.0 seed: "
+        f"{ind_final['vwap_annual_reclaim']!r}"
+    )
