@@ -250,6 +250,33 @@ Binance's separate, typically higher liquidation-clearance fee is NOT
 modeled, so residual post-halt equity is slightly optimistic. Modeling the
 real clearance fee is a follow-up.
 
+**Liquidation fill-price disclosure (fill-fidelity R4, KNOWN OPTIMISM):** the
+liquidation-synthetic close books the exit at EXACTLY the computed `liq`
+price (`backend_nautilus/backtest/margin_tiers.py`), and that exit leg is
+also **EXEMPT from the post-hoc execution haircut** (`execution_haircut`/
+`execution_haircut_per_trade` in `backend_nautilus/backtest/metrics.py`
+charge only the entry-side cost for a `native_liquidation_synthetic` row —
+same treatment as an EOD-synthetic row, see "Liquidation-Price Haircut
+Exemption" in that module's docstring). A real forced liquidation on Binance
+fills WORSE than the computed `liq` price (queue/impact through the book
+during a cascade) and Binance charges a separate, typically higher
+liquidation-clearance fee (see the fee disclosure just above) — so both the
+fill price AND the cost model are optimistic on a liquidation exit, compounding
+in the same direction. Stacks with the MMR-table caveat below: an unverified
+`liq` price feeding an exempt, best-case fill is a double source of
+optimism for any run where `liquidation_halts > 0`.
+
+**OWNER-TASK checklist before trusting liquidation-influenced results at
+high leverage / large notional:**
+
+- [ ] Verify `backend_nautilus/backtest/data/binance_btcusdt_usdtm_mmr.json`
+  against the live Binance USDT-M maintenance-margin tier schedule and flip
+  `_verify_against_live_binance` to `false` once confirmed (constructor param
+  `MarginTiers(verify_against_live_binance=...)`).
+- [ ] Do not promote a strategy off a run with `liquidation_halts > 0` until
+  the MMR table is verified — an unverified `liq` price directly drives the
+  force-close price used above.
+
 ---
 
 ## Output Files
@@ -272,7 +299,45 @@ Beyond the classic PnL/WR/Sharpe block, native (`nautilus_trade_fill`) runs add 
   - `avg_entry_slippage_bps` / `avg_exit_slippage_bps` / `avg_roundtrip_slippage_bps` — **direction-aware adverse slippage** in basis points (positive = worse for the trade). This is the honest taker-side analogue of "fill rate" for ENTRIES: entries are market orders that cross the spread, so a literal passive fill rate there is ~100% and uninformative — realized slippage is what diverges between backtest and live. **This is NOT true of TP1/TP2 exits** (finding H1): under the default native bracket exits (ADR-0009), TP1/TP2 rest as reduce-only **LIMIT** orders that fill 100% on touch with **no queue-position model** (Nautilus default `prob_fill_on_limit=1.0`/`prob_slippage=0.0` when no `FillModel` is attached) — optimistic on the exit leg. This touch-fill optimism COMPOUNDS with the maker-fee model below (`--maker-fees-pct`): the same resting TP LIMIT that is assumed to fill 100% on touch (no queue, no chase) is *also* charged the cheaper MAKER fee — a real fill might instead not occur at all (queue position lost) or occur as a taker chase at a worse price with the taker fee, so the double optimism on TP legs is directional, not just additive. Mitigations: the `execution_haircut` block (`metrics.json`) — which applies ONLY to native (`nautilus_trade_fill`) runs, ONLY to the fitness/ranking keys `total_pnl_haircut`/`total_pnl_pct_haircut` (never the venue-faithful headline `total_pnl`), and is fully disabled when `--slippage-pct 0` — and the opt-in conservative FillModel (`--prob-fill-on-limit`/`--prob-slippage`, deterministic per `--fill-model-seed`; recorded in `metrics["fill_model"]`, `"default_certain_fill"` when unset) — stress-only diagnostics, never a promotion credential.
   - `worst_entry_slippage_bps` / `worst_exit_slippage_bps` — tail of the distribution.
   - `partial_exit_rate_pct` — share of trades that hit a partial (TP1) close.
-- **`execution_haircut`** block (`metrics.json`, `BacktestMetrics.execution_haircut`) is **FLAT per exit leg** — the same `slippage_pct` bps cost is charged regardless of `exit_reason`. A market-triggered `stop_loss` (gap-through prone in fast markets) is costed IDENTICALLY to a passive `take_profit_1`/`take_profit_2` LIMIT touch, so SL-heavy strategies are under-costed relative to TP-heavy ones. TODO: replace the flat bps with a per-`exit_reason` bps table derived from the measured adverse-p95 (grouped by leg/exit type, now that the harness reports per-leg adverse percentiles above), with SL/stop-market expected to carry the worst (highest) bps of the group.
+- **`execution_haircut`** block (`metrics.json`, `BacktestMetrics.execution_haircut`) is **FLAT per exit leg** — the same `slippage_pct` bps cost is charged regardless of `exit_reason`. A market-triggered `stop_loss` (gap-through prone in fast markets) is costed IDENTICALLY to a passive `take_profit_1`/`take_profit_2` LIMIT touch, so SL-heavy strategies are under-costed relative to TP-heavy ones. TODO: replace the flat bps with a per-`exit_reason` bps table derived from the measured adverse-p95 (grouped by leg/exit type, now that the harness reports per-leg adverse percentiles above), with SL/stop-market expected to carry the worst (highest) bps of the group. **BLOCKED ON REAL FILL DATA (N=0):** neither the flat 2 bps default (`--slippage-pct`) nor a future per-`exit_reason` table can be calibrated to real numbers yet — `scripts/compare_fills_vs_backtest.py` has not been run against real paper/testnet fills. Do not invent bps values; wait for the measured adverse-p95.
+
+#### Haircut-adjusted ranking metrics (fill-fidelity R4, native runs, `--slippage-pct > 0` only)
+
+On top of the `execution_haircut` cost block above, native (`nautilus_trade_fill`) runs with
+`--slippage-pct > 0` additively emit haircut-ADJUSTED analogues of the classic ratio metrics
+in `metrics.json`:
+
+- `profit_factor_haircut`, `win_rate_haircut`, `sharpe_ratio_haircut`, `sortino_ratio_haircut`
+  — computed over the same scored-trade filter as the raw `profit_factor`/`win_rate`/
+  `sharpe_ratio`/`sortino_ratio` (excludes EOD-synthetic + `pnl=None` rows; LIQ-synthetic rows
+  stay scored), but with each trade's PnL reduced by its `haircut_cost_usdt` first.
+- `total_pnl_haircut` / `total_pnl_pct_haircut` (pre-existing, R2) — same treatment applied to
+  the headline PnL. The venue-faithful `total_pnl` / `total_pnl_pct` are NEVER mutated; the
+  `_haircut` keys are additive, ranking-only.
+- Each row in `trades.json` gets an additive `haircut_cost_usdt` field (the per-trade notional
+  cost `BacktestMetrics.execution_haircut_per_trade` computed for that row).
+
+**Who consumes the haircut-adjusted keys today:**
+
+- The **LLM Generator**'s fitness scoring (`backend/generator/fitness.py`) and iterator
+  persistence (`backend/generator/llm_designer/iterator.py`) now prefer
+  `profit_factor_haircut`/`sharpe_ratio_haircut`/`sortino_ratio_haircut`/`total_pnl_haircut`
+  over their raw counterparts, with automatic fallback to raw when the `_haircut` keys are
+  absent (Cribado/compat runs never emit them). This closes the previous "Generator ranking is
+  partly cost-blind" gap for the PF/net-profit/sharpe/sortino terms of the composite fitness
+  score.
+- **Familia A robustness** (bootstrap/Monte Carlo/DSR/PBO/what-if — see "Familia A" below)
+  consumes every trade's PnL net of `haircut_cost_usdt` via a single accessor
+  (`returns.adjusted_pnl_net`), so bootstrap CIs, Monte Carlo ruin probability, and DSR/PBO are
+  now haircut-aware too.
+
+**DECLARED RESIDUAL (both consumers, intentional, conservative-by-construction):** any term
+derived from the **equity curve** itself — drawdown, stagnation score, and the Calmar-ratio
+denominator in the Generator's composite fitness score (45%+ of that composite's weight) —
+stays computed on the RAW (non-haircut) equity curve. Synthesizing a haircut-adjusted equity
+curve is out of scope for this round. This is conservative, not optimistic: since the haircut
+only ever LOWERS PnL, using the raw equity curve for drawdown/stagnation/Calmar never overstates
+robustness relative to using a (hypothetical) haircut-adjusted curve.
 
 > The legacy `native_avg_entry_fill_delta` / `native_avg_exit_fill_delta` (raw USD price deltas) are kept for back-compat but are sign-naive — they mix long/short adversity and cancel it out. Prefer the direction-aware bps block. These metrics do **not** apply to Cribado/screening (`SCREENING`) reports, which never claim execution fidelity.
 
@@ -1109,7 +1174,7 @@ Purge/embargo rolling walk-forward over fresh Replay Nautilus segments
 |------|---------|---------|
 | `--optimize` | off | Route each fold through `optimizer.optimize_fold` (Optuna TPE) instead of the fixed-param `run_fold`. |
 | `--n-trials N` | 30 | Optuna trials per fold. Each trial is one fresh IS replay — cost scales linearly. |
-| `--fitness-metric` | `sharpe_ratio` | `sharpe_ratio` \| `profit_factor` \| `calmar_ratio` — metric the optimizer maximizes on IS. Independent from `decay_metric` (`total_pnl_pct`), which always drives the OOS decay/verdict math. |
+| `--fitness-metric` | `total_pnl_pct` | `total_pnl_pct` \| `sharpe_ratio` \| `profit_factor` \| `calmar_ratio` — metric the optimizer maximizes on IS. `total_pnl_pct` is **haircut-aware** (for a `nautilus_trade_fill` segment it is the post-hoc execution-haircut-adjusted PnL%, the same basis `decay_metric` already uses). The three ratio metrics (`sharpe_ratio`/`profit_factor`/`calmar_ratio`) are **execution-cost-BLIND** — computed from the raw trade ledger, with no haircut applied; selecting one of them explicitly prints a `WARNING` at run start and the fold report sets `fitness_metric_haircut_aware=false`. Independent from `decay_metric` (`total_pnl_pct`), which always drives the OOS decay/verdict math regardless of `--fitness-metric`. |
 | `--min-trades M` | 5 | Trials whose IS replay produces fewer than `M` trades are pruned (`optuna.TrialPruned`) — excluded from the fold's completed-trial count and from DSR. |
 | `--seed S` | 42 | Optuna TPE sampler seed — deterministic trial sequence for a given seed. |
 
@@ -1118,7 +1183,7 @@ Example:
     C:/Users/ramir/Desktop/RTB-Flow-v1.0/.venv-nautilus/Scripts/python.exe \
         scripts/run_wfo_nautilus.py \
         --strategy momentum_long --from 2026-02-13 --to 2026-05-31 \
-        --k-folds 3 --optimize --n-trials 30 --fitness-metric sharpe_ratio \
+        --k-folds 3 --optimize --n-trials 30 --fitness-metric total_pnl_pct \
         --min-trades 5 --seed 42 --dry-run
 
 `--dry-run` with `--optimize` prints a trial-inclusive wall-time estimate
@@ -1135,6 +1200,10 @@ are a deferred, manual, multi-hour/day one-off gated behind the existing
   runs, byte-compatible with the pre-6B spike).
 - `fitness_metric`: echoes the `--fitness-metric` used; `decay_metric` stays
   `total_pnl_pct` regardless — the two may diverge by design.
+- `fitness_metric_haircut_aware`: `True` when `fitness_metric` is `total_pnl_pct`
+  (the default), `False` when the operator explicitly opted into one of the
+  execution-cost-blind ratio metrics (`sharpe_ratio`/`profit_factor`/
+  `calmar_ratio`) — see the `--fitness-metric` row in "CLI Arguments" above.
 - Verdict: same PASS/WARNING/FAIL rule as the fixed-param spike
   (`oos_profitable_count >= 2 and median_decay_pct > -0.40` → PASS), downgraded
   from PASS to WARNING when `dsr` is not `None` and `dsr <= 0.6`. A fixed-param

@@ -110,6 +110,19 @@ Por cada iteración:
 12. _emit_activity(step, ...)                   → eventos WS por paso
 ```
 
+> **Haircut-aware ranking (fill-fidelity R4):** `FitnessEvaluator.evaluate()`
+> (`backend/generator/fitness.py`) and the iterator's persisted metrics
+> (`backend/generator/llm_designer/iterator.py`) now prefer the
+> haircut-adjusted keys `profit_factor_haircut`/`sharpe_ratio_haircut`/
+> `sortino_ratio_haircut`/`total_pnl_haircut` over their raw counterparts,
+> falling back to raw when the `_haircut` keys are absent (Cribado/compat
+> runs never emit them — only a native `nautilus_trade_fill` run with
+> `--slippage-pct > 0` does). DECLARED RESIDUAL: the equity-curve-derived
+> terms of the composite fitness score (drawdown/stagnation/Calmar
+> denominator) stay on the RAW equity curve — conservative, since the
+> haircut only lowers PnL. See `docs/NAUTILUS_BACKTESTER_USAGE.md`
+> "Haircut-adjusted ranking metrics" for the full metrics.json contract.
+
 ### Contrato de respuesta v2 y `audit_blob`
 
 El LLM responde con un JSON estructurado que tiene dos claves obligatorias:

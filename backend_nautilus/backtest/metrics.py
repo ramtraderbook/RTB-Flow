@@ -180,6 +180,13 @@ class BacktestMetrics:
         reports per-leg adverse percentiles, see `execution_quality`), with
         SL/stop-market expected to carry the worst (highest) bps of the
         group. Not implemented here -- doc/TODO only, no multiplier invented.
+
+        fill-fidelity R4 (doc-only): both this per-`exit_reason` table AND the
+        flat `--slippage-pct` default itself (2 bps roundtrip, see the CLI
+        help in scripts/run_backtest_nautilus.py) are BLOCKED ON REAL FILL
+        DATA (N=0) -- no numbers are invented here. Calibrate from the
+        measured adverse-p95 once `scripts/compare_fills_vs_backtest.py` has
+        real paper/testnet fill sessions to compare against.
         """
         per_trade = BacktestMetrics.execution_haircut_per_trade(trades, slippage_pct)
         cost_usdt = sum(r["cost_usdt"] for r in per_trade)
