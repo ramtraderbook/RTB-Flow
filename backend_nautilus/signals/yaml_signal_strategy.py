@@ -844,6 +844,18 @@ class YAMLSignalStrategy(Strategy):
                         trade.get("exit_fill_price") or trade.get("exit_price"),
                         trade.get("exit_intended_price"),
                     ),
+                    # FIX H (audit honesty): also surface the true SIGNAL LEVEL
+                    # (SL/TP/exit price) and the fill-vs-LEVEL delta, so slippage
+                    # audit compares the fill against the intended level — not only
+                    # against the poll price (which for a bar-close MARKET exit ~=
+                    # the fill, hiding the real gap). Display/audit ONLY: these do
+                    # NOT feed realized_pnl (pnl_net/pnl_gross come from Nautilus
+                    # Position.realized_pnl above, untouched).
+                    "exit_signal_price": trade.get("exit_signal_price"),
+                    "exit_signal_fill_delta": self._native_price_delta(
+                        trade.get("exit_fill_price") or trade.get("exit_price"),
+                        trade.get("exit_signal_price"),
+                    ),
                     "exit_reason": trade.get("exit_reason") or trade.get("exit_source"),
                     # CONTRACT: NautilusTrader Position.realized_pnl is NET of commissions
                     # ("including commissions", NT 1.227).  pnl_net = realized_pnl.
