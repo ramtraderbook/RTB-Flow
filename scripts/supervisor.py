@@ -573,7 +573,33 @@ def _post(path: str, timeout: float = 15.0) -> tuple[int, dict | None]:
 GET_NO_ANSWER = 0
 
 
-def _trusted_get_with_status(path: str, timeout: float = HEALTH_TIMEOUT_S) -> tuple[int, dict | None]:
+def _ind_kw(allow_indeterminate_healthy: bool) -> dict:
+    """Kwargs del opt-in indeterminate — solo se pasa cuando es True.
+
+    No pasar el kw en el caso False preserva la firma legacy de los call
+    sites (y los mocks de tests existentes que la espejan).
+    """
+    return {"allow_indeterminate_healthy": True} if allow_indeterminate_healthy else {}
+
+
+def _indeterminate_health_ok(timeout: float = HEALTH_TIMEOUT_S) -> bool:
+    """Con probe indeterminado, el GET read-only de health es la única evidencia.
+
+    Un 200 healthy en loopback prueba que NUESTRO backend está arriba aunque
+    netstat no pueda demostrar la identidad del puerto (mismo criterio que
+    ``_get_hot_path_if_trusted``). Se usa para gatear los POST tolerados en
+    indeterminate — nunca reemplaza al trust gate para ocupantes untrusted.
+    """
+    data = _get("/health/hot-path", timeout=timeout)
+    return data is not None and bool(data.get("healthy", False))
+
+
+def _trusted_get_with_status(
+    path: str,
+    timeout: float = HEALTH_TIMEOUT_S,
+    *,
+    allow_indeterminate_healthy: bool = False,
+) -> tuple[int, dict | None]:
     """GET trusted que PRESERVA el código HTTP (W6).
 
     `_trusted_get` colapsa todo no-200 en None — indistinguible de "backend
@@ -582,10 +608,15 @@ def _trusted_get_with_status(path: str, timeout: float = HEALTH_TIMEOUT_S) -> tu
     ese caso, a diferencia del L2 que devuelve 200 + not_initialized) de una
     genuina falta de respuesta. Retorna (status_code, json|None);
     GET_NO_ANSWER cuando no hubo respuesta HTTP.
+
+    ``allow_indeterminate_healthy``: tolera un probe indeterminado para GETs
+    read-only (misma razón que el health GET — un fallo de netstat no dice
+    nada sobre quién escucha; el GET es inofensivo). Nunca aplica a untrusted.
     """
     trust = _get_backend_trust()
     if trust.status != "trusted" or trust.pid is None:
-        return GET_NO_ANSWER, None
+        if not (trust.status == "indeterminate" and allow_indeterminate_healthy):
+            return GET_NO_ANSWER, None
     try:
         r = requests.get(f"{BASE_URL}{path}", timeout=timeout)
         body = r.json() if r.content else {}
@@ -599,9 +630,17 @@ def _trusted_get(
     timeout: float = HEALTH_TIMEOUT_S,
     *,
     expected_pid: int | None = None,
+    allow_indeterminate_healthy: bool = False,
 ) -> dict | None:
-    """GET only when port 8000 is currently owned by a trusted backend PID."""
+    """GET only when port 8000 is currently owned by a trusted backend PID.
+
+    ``allow_indeterminate_healthy``: opt-in que tolera un probe indeterminado
+    para GETs read-only (status de recorders, scheduler) — misma razón que el
+    health GET de ``_get_hot_path_if_trusted``. Nunca tolera untrusted.
+    """
     trust = _get_backend_trust()
+    if trust.status == "indeterminate" and allow_indeterminate_healthy:
+        return _get(path, timeout=timeout)
     if trust.status != "trusted" or trust.pid is None:
         if trust.status == "free":
             logger.debug("Skipping GET %s because port 8000 is free", path)
@@ -624,14 +663,31 @@ def _trusted_post(
     timeout: float = 15.0,
     *,
     expected_pid: int | None = None,
+    allow_indeterminate_healthy: bool = False,
 ) -> tuple[int, dict | None]:
     """POST only when port 8000 is currently owned by a trusted backend PID.
 
     F3a: a trust-gate refusal returns POST_SKIPPED_UNTRUSTED (no HTTP request
     was made) — never the same code as a connection failure, so callers can
     log each truthfully.
+
+    ``allow_indeterminate_healthy``: opt-in para POSTs de control de recorder
+    sobre un probe indeterminado, SOLO si el health GET read-only confirma un
+    backend healthy en loopback (nuestro backend, alcanzable). Sin esa
+    confirmación el POST se saltea igual que siempre. Nunca tolera untrusted.
     """
     trust = _get_backend_trust()
+    if trust.status == "indeterminate" and allow_indeterminate_healthy:
+        if _indeterminate_health_ok():
+            logger.info(
+                "POST %s tolerado con probe indeterminado — health GET confirmó backend healthy",
+                path,
+            )
+            return _post(path, timeout=timeout)
+        logger.debug(
+            "Skipping POST %s — probe indeterminado y health no confirmó backend healthy", path
+        )
+        return POST_SKIPPED_UNTRUSTED, None
     if trust.status != "trusted" or trust.pid is None:
         if trust.status == "free":
             logger.debug("Skipping POST %s because port 8000 is free", path)
@@ -1337,6 +1393,26 @@ def _netstat_pid_for_port(port: int) -> int | None:
     return None
 
 
+# F10 (R4-003): rate limit de los WARNINGs del probe — durante un blackout de
+# netstat el probe corre cada ~30s (y varias veces por ciclo con los GETs
+# tolerados); sin límite, cientos de líneas entierran el ERROR periódico del
+# streak. Primera ocurrencia por categoría = WARNING; repeticiones dentro de
+# la ventana = DEBUG. Wall-clock OK: código de supervisión, no de indicadores.
+_PROBE_WARN_INTERVAL_S = 300.0
+_probe_warn_last_ts: dict[str, float] = {}
+
+
+def _probe_warn_rate_limited(key: str, msg: str, *args) -> None:
+    """WARNING la primera vez (y cada _PROBE_WARN_INTERVAL_S); DEBUG entremedio."""
+    now = time.monotonic()
+    last = _probe_warn_last_ts.get(key)
+    if last is None or (now - last) >= _PROBE_WARN_INTERVAL_S:
+        _probe_warn_last_ts[key] = now
+        logger.warning(msg, *args)
+    else:
+        logger.debug(msg, *args)
+
+
 def _probe_port(port: int) -> PortProbe:
     """Sonda tri-state de ocupación de un puerto TCP local.
 
@@ -1358,13 +1434,21 @@ def _probe_port(port: int) -> PortProbe:
     except ConnectionRefusedError:
         return PortProbe(state="free", pid=None, reason=f"TCP connect refused on port {port}")
     except OSError as exc:
-        logger.warning(
+        _probe_warn_rate_limited(
+            f"tcp:{port}",
             "Puerto %d: probe TCP indeterminado (%s) — netstat NO se ejecuta, nunca se asume libre",
             port, exc,
         )
         return PortProbe(state="indeterminate", pid=None, reason=f"TCP probe failed: {exc}")
     else:
-        sock.close()
+        # F9 (A-004): un OSError en el close NO debe propagar — subiría por
+        # _get_backend_trust hasta el while principal (sin guard top-level) y
+        # mataría el supervisor 24/7. El socket ya cumplió su función (probar
+        # ocupado); un close fallido es irrelevante para el resultado.
+        try:
+            sock.close()
+        except OSError:
+            logger.debug("Puerto %d: sock.close() falló tras probe exitoso — ignorado", port)
 
     # TCP connect succeeded — the port IS occupied. netstat is identity-only
     # from here: it can find the LISTENING pid, but its failure must NEVER
@@ -1372,7 +1456,8 @@ def _probe_port(port: int) -> PortProbe:
     try:
         pid = _netstat_pid_for_port(port)
     except Exception as exc:
-        logger.warning(
+        _probe_warn_rate_limited(
+            f"netstat:{port}",
             "Puerto %d: TCP ocupado pero netstat falló identificando el PID (%s) — "
             "estado indeterminado (NUNCA se declara libre con un socket ocupado)",
             port, exc,
@@ -1383,7 +1468,8 @@ def _probe_port(port: int) -> PortProbe:
         # Clean netstat run, no LISTENING match — the listener died between
         # the two probes (race). A contradiction, NOT proof of "free": the
         # TCP layer already proved occupied a moment ago.
-        logger.warning(
+        _probe_warn_rate_limited(
+            f"nomatch:{port}",
             "Puerto %d: TCP conectó pero netstat no encontró el LISTENING match "
             "(listener puede haber muerto entre sondas) — estado indeterminado",
             port,
@@ -1824,7 +1910,18 @@ def _wait_for_backend(max_wait_s: float = BACKEND_STARTUP_WAIT_S, backend_pid: i
             return False
         if backend_pid is not None:
             trust = _get_backend_trust()
-            if trust.status != "trusted" or trust.pid != backend_pid:
+            # F1 (A-001): tolerar `indeterminate` con el MISMO criterio que
+            # _get_hot_path_if_trusted — durante un blackout de netstat el
+            # uvicorn recién lanzado sondea indeterminado (TCP conecta pero
+            # netstat no resuelve identidad); gatear el poll en "trusted"
+            # hacía que el wait jamás consultara health, expirara el budget y
+            # el caller matara un backend SANO (churn start/kill durante todo
+            # el blackout). El GET read-only de abajo decide: un 200 healthy
+            # en loopback prueba que nuestro backend está arriba aunque la
+            # identidad del puerto sea indemostrable.
+            if trust.status != "indeterminate" and (
+                trust.status != "trusted" or trust.pid != backend_pid
+            ):
                 time.sleep(2)
                 continue
         data = _get("/health/hot-path")
@@ -1852,24 +1949,34 @@ def _get_hot_path_if_trusted(timeout: float = HEALTH_TIMEOUT_S) -> tuple[Backend
     return trust, _get("/health/hot-path", timeout=timeout)
 
 
-def _ensure_recorder(state: dict) -> bool:
+def _ensure_recorder(state: dict, *, allow_indeterminate_healthy: bool = False) -> bool:
     """Inicia el HFRecorder si no está corriendo. Reintenta hasta RECORDER_RETRY_COUNT veces.
 
     Gated behind _is_port_8000_trusted(): never starts or polls a recorder
     on an untrusted sibling/clone backend occupying port 8000.
+
+    ``allow_indeterminate_healthy`` (F3/R4-001): con probe indeterminado pero
+    backend confirmado healthy vía GET read-only, el monitoreo del recorder
+    NO se pausa — el status GET se tolera y el POST /start queda gateado por
+    la confirmación de health dentro de _trusted_post. Nunca aplica a untrusted.
     """
     trusted, occupant = _is_port_8000_trusted()
     if not _should_query_trusted_backend(trusted, occupant):
-        if occupant is not None:
-            logger.warning(
-                "HFRecorder: puerto 8000 ocupado por PID %d que NO pertenece a este "
-                "proyecto (%s). Omitiendo inicio/control del recorder.",
-                occupant, ROOT_DIR,
-            )
-        return False
+        indeterminate = (not trusted) and (occupant is None)
+        if not (indeterminate and allow_indeterminate_healthy):
+            if occupant is not None:
+                logger.warning(
+                    "HFRecorder: puerto 8000 ocupado por PID %d que NO pertenece a este "
+                    "proyecto (%s). Omitiendo inicio/control del recorder.",
+                    occupant, ROOT_DIR,
+                )
+            return False
 
     for attempt in range(1, RECORDER_RETRY_COUNT + 1):
-        data = _trusted_get("/recorder/depth-hf/status")
+        data = _trusted_get(
+            "/recorder/depth-hf/status",
+            **_ind_kw(allow_indeterminate_healthy),
+        )
         if data is None:
             logger.warning(
                 "HFRecorder: backend no disponible (intento %d/%d)", attempt, RECORDER_RETRY_COUNT
@@ -1883,7 +1990,10 @@ def _ensure_recorder(state: dict) -> bool:
                 logger.info("HFRecorder: ya está grabando")
             return True
 
-        code, _ = _trusted_post("/recorder/depth-hf/start")
+        code, _ = _trusted_post(
+            "/recorder/depth-hf/start",
+            **_ind_kw(allow_indeterminate_healthy),
+        )
         if code == 200:
             logger.info("HFRecorder: iniciado exitosamente")
             return True
@@ -1902,7 +2012,7 @@ def _ensure_recorder(state: dict) -> bool:
     return False
 
 
-def _ensure_l2_raw_recorder(state: dict) -> bool:
+def _ensure_l2_raw_recorder(state: dict, *, allow_indeterminate_healthy: bool = False) -> bool:
     """Inicia el DepthL2RawRecorder si no está corriendo. Reintenta hasta RECORDER_RETRY_COUNT veces.
 
     Mirror de ``_ensure_recorder`` (HFRecorder) para el L2RawRecorder. Este
@@ -1913,19 +2023,27 @@ def _ensure_l2_raw_recorder(state: dict) -> bool:
 
     Gated behind _is_port_8000_trusted(): never starts or polls a recorder
     on an untrusted sibling/clone backend occupying port 8000.
+
+    ``allow_indeterminate_healthy`` (F3/R4-001): mismo opt-in que
+    ``_ensure_recorder`` — ver docstring ahí.
     """
     trusted, occupant = _is_port_8000_trusted()
     if not _should_query_trusted_backend(trusted, occupant):
-        if occupant is not None:
-            logger.warning(
-                "L2RawRecorder: puerto 8000 ocupado por PID %d que NO pertenece a este "
-                "proyecto (%s). Omitiendo inicio/control del recorder.",
-                occupant, ROOT_DIR,
-            )
-        return False
+        indeterminate = (not trusted) and (occupant is None)
+        if not (indeterminate and allow_indeterminate_healthy):
+            if occupant is not None:
+                logger.warning(
+                    "L2RawRecorder: puerto 8000 ocupado por PID %d que NO pertenece a este "
+                    "proyecto (%s). Omitiendo inicio/control del recorder.",
+                    occupant, ROOT_DIR,
+                )
+            return False
 
     for attempt in range(1, RECORDER_RETRY_COUNT + 1):
-        data = _trusted_get("/recorder/depth-l2-raw/status")
+        data = _trusted_get(
+            "/recorder/depth-l2-raw/status",
+            **_ind_kw(allow_indeterminate_healthy),
+        )
         if data is None:
             logger.warning(
                 "L2RawRecorder: backend no disponible (intento %d/%d)", attempt, RECORDER_RETRY_COUNT
@@ -1939,7 +2057,10 @@ def _ensure_l2_raw_recorder(state: dict) -> bool:
                 logger.info("L2RawRecorder: ya está grabando")
             return True
 
-        code, _ = _trusted_post("/recorder/depth-l2-raw/start")
+        code, _ = _trusted_post(
+            "/recorder/depth-l2-raw/start",
+            **_ind_kw(allow_indeterminate_healthy),
+        )
         if code == 200:
             logger.info("L2RawRecorder: iniciado exitosamente")
             return True
@@ -1956,6 +2077,118 @@ def _ensure_l2_raw_recorder(state: dict) -> bool:
 
     logger.error("L2RawRecorder: no se pudo iniciar después de %d intentos", RECORDER_RETRY_COUNT)
     return False
+
+
+def _monitor_recorders(state: dict, *, allow_indeterminate_healthy: bool = False) -> None:
+    """Watchdog de liveness de AMBOS recorders (HF + L2) con debounce.
+
+    Extraído del branch healthy del loop principal para poder correr TAMBIÉN
+    durante un streak indeterminate-but-healthy (F3/R4-001): los recorders son
+    capture-or-lose-forever y su monitoreo no debe pausarse solo porque netstat
+    no pueda probar la identidad del puerto — el backend ya respondió healthy
+    200, así que sus endpoints de status son alcanzables read-only. Lo único
+    que se suspende en ese estado es el lifecycle DESTRUCTIVO del backend
+    (restart/RSS-recycle/degraded-strikes), nunca este watchdog.
+    """
+    rec_data = _trusted_get(
+        "/recorder/depth-hf/status", timeout=3,
+        **_ind_kw(allow_indeterminate_healthy),
+    )
+    if rec_data is not None and rec_data.get("running"):
+        # Recorder confirma que está grabando — resetear todos los contadores
+        if state.get("recorder_not_running_count", 0) > 0:
+            state["recorder_not_running_count"] = 0
+            _save_state(state)
+        if state.get("recorder_status_timeout_count", 0) > 0:
+            state["recorder_status_timeout_count"] = 0
+            _save_state(state)
+    elif rec_data is None:
+        # Timeout del endpoint — backend busy (LLM run, backtest, lag de event loop)
+        # Track separately from running=false to distinguish load from crash.
+        fails = state.get("recorder_status_timeout_count", 0) + 1
+        state["recorder_status_timeout_count"] = fails
+        _save_state(state)
+        logger.debug(
+            "HFRecorder: timeout en status check (%d/%d) — backend ocupado, no se reinicia",
+            fails, RECORDER_RESTART_CONSECUTIVE_FAILS,
+        )
+        if fails >= RECORDER_RESTART_CONSECUTIVE_FAILS:
+            logger.warning(
+                "HFRecorder: timeout en %d ciclos consecutivos — reiniciando recorder",
+                fails,
+            )
+            state["recorder_status_timeout_count"] = 0
+            _save_state(state)
+            _ensure_recorder(state, **_ind_kw(allow_indeterminate_healthy))
+    else:
+        # rec_data disponible pero running=False — recorder realmente detenido
+        fails = state.get("recorder_not_running_count", 0) + 1
+        state["recorder_not_running_count"] = fails
+        _save_state(state)
+        if fails >= RECORDER_RESTART_CONSECUTIVE_FAILS:
+            logger.warning(
+                "HFRecorder detenido (%d ciclos consecutivos) — reiniciando...",
+                fails,
+            )
+            state["recorder_not_running_count"] = 0
+            _save_state(state)
+            _ensure_recorder(state, **_ind_kw(allow_indeterminate_healthy))
+        else:
+            logger.info(
+                "HFRecorder: running=false (ciclo %d/%d) — esperando confirmación antes de reiniciar",
+                fails, RECORDER_RESTART_CONSECUTIVE_FAILS,
+            )
+
+    # ── L2RawRecorder monitor (independent debounce, mirrors HFRecorder above) ──
+    l2_rec_data = _trusted_get(
+        "/recorder/depth-l2-raw/status", timeout=3,
+        **_ind_kw(allow_indeterminate_healthy),
+    )
+    if l2_rec_data is not None and l2_rec_data.get("running"):
+        # Recorder confirma que está grabando — resetear todos los contadores
+        if state.get("l2_recorder_not_running_count", 0) > 0:
+            state["l2_recorder_not_running_count"] = 0
+            _save_state(state)
+        if state.get("l2_recorder_status_timeout_count", 0) > 0:
+            state["l2_recorder_status_timeout_count"] = 0
+            _save_state(state)
+    elif l2_rec_data is None:
+        # Timeout del endpoint — backend busy (LLM run, backtest, lag de event loop)
+        fails = state.get("l2_recorder_status_timeout_count", 0) + 1
+        state["l2_recorder_status_timeout_count"] = fails
+        _save_state(state)
+        logger.debug(
+            "L2RawRecorder: timeout en status check (%d/%d) — backend ocupado, no se reinicia",
+            fails, L2_RECORDER_RESTART_CONSECUTIVE_FAILS,
+        )
+        if fails >= L2_RECORDER_RESTART_CONSECUTIVE_FAILS:
+            logger.warning(
+                "L2RawRecorder: timeout en %d ciclos consecutivos — reiniciando recorder",
+                fails,
+            )
+            state["l2_recorder_status_timeout_count"] = 0
+            _save_state(state)
+            _ensure_l2_raw_recorder(state, **_ind_kw(allow_indeterminate_healthy))
+    else:
+        # l2_rec_data disponible pero running=False — recorder realmente detenido.
+        # Silent death = pérdida permanente del stream (capture-or-lose-forever),
+        # por eso el mismo debounce/relanzamiento que el HFRecorder.
+        fails = state.get("l2_recorder_not_running_count", 0) + 1
+        state["l2_recorder_not_running_count"] = fails
+        _save_state(state)
+        if fails >= L2_RECORDER_RESTART_CONSECUTIVE_FAILS:
+            logger.warning(
+                "L2RawRecorder detenido (%d ciclos consecutivos) — reiniciando...",
+                fails,
+            )
+            state["l2_recorder_not_running_count"] = 0
+            _save_state(state)
+            _ensure_l2_raw_recorder(state, **_ind_kw(allow_indeterminate_healthy))
+        else:
+            logger.info(
+                "L2RawRecorder: running=false (ciclo %d/%d) — esperando confirmación antes de reiniciar",
+                fails, L2_RECORDER_RESTART_CONSECUTIVE_FAILS,
+            )
 
 
 def _ensure_frontend(state: dict) -> None:
@@ -2110,10 +2343,18 @@ def _restart_backend(state: dict, initial_startup: bool = False, reason: str | N
                     # puede estar en vuelo detrás de un ocupante ajeno del
                     # puerto. Re-asegurar de inmediato, como antes: los
                     # _ensure_* son idempotentes y trust-gated por sí mismos.
-                    if (state.get("confirm_stop_last_abort") == "untrusted"
-                            or _wait_recorders_stop_settled()):
-                        _ensure_recorder(state)
-                        _ensure_l2_raw_recorder(state)
+                    # F8 (B-003): 'indeterminate' NO es 'untrusted' — la
+                    # premisa "un ajeno posee el puerto" no está probada y un
+                    # stop() nuestro SÍ pudo quedar en vuelo. El settle-wait
+                    # corre con los GETs read-only tolerados para que los
+                    # polls informen en vez de quemar el presupuesto.
+                    last_abort = state.get("confirm_stop_last_abort")
+                    allow_ind = last_abort == "indeterminate"
+                    if (last_abort == "untrusted"
+                            or _wait_recorders_stop_settled(
+                                **_ind_kw(allow_ind))):
+                        _ensure_recorder(state, **_ind_kw(allow_ind))
+                        _ensure_l2_raw_recorder(state, **_ind_kw(allow_ind))
                     else:
                         logger.warning(
                             "confirm_stop abortó: los recorders no asentaron su "
@@ -2275,30 +2516,57 @@ def _check_and_update_cooldown(state: dict) -> tuple[bool, float]:
     return False, 0.0
 
 
-def _log_periodic_status(state: dict) -> None:
+def _log_periodic_status(state: dict, *, indeterminate_healthy: bool = False) -> None:
     """Log de estado compacto cada STATUS_LOG_INTERVAL_S segundos.
 
     Recorder status poll is gated behind _is_port_8000_trusted() to avoid
     querying a recorder on an untrusted sibling/clone backend.
+
+    ``indeterminate_healthy`` (F7/B-001): el ciclo actual del loop YA confirmó
+    /health/hot-path healthy con probe indeterminado — el status NO debe
+    contradecirlo con "Backend no disponible" por re-sondear por su cuenta.
+    Los GETs read-only se toleran y la línea declara el estado honesto.
     """
     trusted, occupant = _is_port_8000_trusted()
     if not _should_query_trusted_backend(trusted, occupant):
-        if occupant is not None:
+        indeterminate = (not trusted) and (occupant is None)
+        if indeterminate and indeterminate_healthy:
+            logger.info(
+                "[STATUS] Backend sano (identidad de puerto 8000 indeterminada — "
+                "netstat degradado)"
+            )
+            # seguir: los GETs read-only de abajo se toleran con el flag
+        elif occupant is not None:
             logger.info(
                 "[STATUS] Backend no disponible — puerto 8000 ocupado por PID %d "
                 "que NO pertenece al proyecto", occupant,
+            )
+            return
+        else:
+            logger.info("[STATUS] Backend no disponible")
+            return
+
+    data = _trusted_get(
+        "/recorder/depth-hf/status", timeout=10,
+        **_ind_kw(indeterminate_healthy),
+    )
+    if data is None:
+        if indeterminate_healthy:
+            logger.info(
+                "[STATUS] Backend sano (probe indeterminado) — status del recorder sin respuesta"
             )
         else:
             logger.info("[STATUS] Backend no disponible")
         return
 
-    data = _trusted_get("/recorder/depth-hf/status", timeout=10)
-    if data is None:
-        logger.info("[STATUS] Backend no disponible")
-        return
-
-    l2_data = _trusted_get("/recorder/depth-l2-raw/status", timeout=10)
-    scheduler_data = _trusted_get("/scheduler/stats", timeout=5)
+    l2_data = _trusted_get(
+        "/recorder/depth-l2-raw/status", timeout=10,
+        **_ind_kw(indeterminate_healthy),
+    )
+    scheduler_data = _trusted_get(
+        "/scheduler/stats", timeout=5,
+        **_ind_kw(indeterminate_healthy),
+    )
 
     running = data.get("running", False)
     if running:
@@ -2396,6 +2664,19 @@ def confirm_stop(state: dict, max_wait_s: float = 15.0) -> bool:
     """
     trusted, occupant = _is_port_8000_trusted()
     if not _should_query_trusted_backend(trusted, occupant):
+        # F8 (B-003): distinguir indeterminate ((False, None)) de untrusted —
+        # con probe indeterminado NADIE probó que un ajeno posea el puerto;
+        # nuestro propio backend podría estar mid-stop. _restart_backend lee
+        # este reason para decidir el settle-wait: "untrusted" lo saltea bajo
+        # la premisa "un ajeno tiene el puerto", que acá sería falsa.
+        if (not trusted) and occupant is None:
+            logger.warning(
+                "confirm_stop: probe del puerto 8000 indeterminado — no se puede "
+                "confirmar la identidad del ocupante; abortando flush SIN asumir "
+                "ocupante ajeno."
+            )
+            state["confirm_stop_last_abort"] = "indeterminate"
+            return False
         if occupant is not None:
             logger.warning(
                 "confirm_stop: puerto 8000 ocupado por PID %d que NO pertenece al "
@@ -2619,7 +2900,11 @@ def _recorder_stop_settled(data: dict | None) -> bool:
     return not bool(data.get("writer_lock"))
 
 
-def _wait_recorders_stop_settled(max_wait_s: float = RECORDER_STOP_SETTLE_WAIT_S) -> bool:
+def _wait_recorders_stop_settled(
+    max_wait_s: float = RECORDER_STOP_SETTLE_WAIT_S,
+    *,
+    allow_indeterminate_healthy: bool = False,
+) -> bool:
     """F3c: poll both recorders' /status until any in-flight stop() settles.
 
     Used by the aborted-restart path when the abort may have left a server-side
@@ -2646,8 +2931,14 @@ def _wait_recorders_stop_settled(max_wait_s: float = RECORDER_STOP_SETTLE_WAIT_S
     deadline = time.time() + max_wait_s
     while time.time() < deadline:
         _beat()  # W13: el loop principal está bloqueado en este wait
-        hf_code, hf = _trusted_get_with_status("/recorder/depth-hf/status", timeout=3)
-        l2_code, l2 = _trusted_get_with_status("/recorder/depth-l2-raw/status", timeout=3)
+        hf_code, hf = _trusted_get_with_status(
+            "/recorder/depth-hf/status", timeout=3,
+            **_ind_kw(allow_indeterminate_healthy),
+        )
+        l2_code, l2 = _trusted_get_with_status(
+            "/recorder/depth-l2-raw/status", timeout=3,
+            **_ind_kw(allow_indeterminate_healthy),
+        )
         if _settled(hf_code, hf) and _settled(l2_code, l2):
             return True
         time.sleep(1.5)
@@ -3039,7 +3330,9 @@ def _on_stop_signal(signum: int, frame: object) -> None:
     _stop_flag = True
 
 
-def _wait_for_recorder_stopped(state: dict, max_wait_s: float = 30) -> bool:
+def _wait_for_recorder_stopped(
+    state: dict, max_wait_s: float = 30, *, allow_indeterminate_healthy: bool = False
+) -> bool:
     """Polling hasta confirmar que el HFRecorder dejó de grabar o se agota el tiempo.
 
     Evita el sleep fijo de 5s que no garantiza que el flush completó.
@@ -3052,7 +3345,10 @@ def _wait_for_recorder_stopped(state: dict, max_wait_s: float = 30) -> bool:
         if backend_pid and not _pid_alive(backend_pid):
             logger.info("El proceso backend (PID %d) ya no está corriendo — omitiendo espera", backend_pid)
             return False
-        data = _trusted_get("/recorder/depth-hf/status", timeout=5)
+        data = _trusted_get(
+            "/recorder/depth-hf/status", timeout=5,
+            **_ind_kw(allow_indeterminate_healthy),
+        )
         if _is_safe_recorder_stopped_status(data):
             logger.info("HFRecorder confirmó estado detenido")
             return True
@@ -3073,7 +3369,9 @@ def _wait_for_recorder_stopped(state: dict, max_wait_s: float = 30) -> bool:
     return False
 
 
-def _wait_for_l2_raw_recorder_stopped(state: dict, max_wait_s: float = 30) -> bool:
+def _wait_for_l2_raw_recorder_stopped(
+    state: dict, max_wait_s: float = 30, *, allow_indeterminate_healthy: bool = False
+) -> bool:
     """Polling hasta confirmar que el L2RawRecorder dejó de grabar o se agota el tiempo.
 
     Mirror de _wait_for_recorder_stopped() para el L2RawRecorder — usado por
@@ -3085,7 +3383,10 @@ def _wait_for_l2_raw_recorder_stopped(state: dict, max_wait_s: float = 30) -> bo
         if backend_pid and not _pid_alive(backend_pid):
             logger.info("El proceso backend (PID %d) ya no está corriendo — omitiendo espera", backend_pid)
             return False
-        data = _trusted_get("/recorder/depth-l2-raw/status", timeout=5)
+        data = _trusted_get(
+            "/recorder/depth-l2-raw/status", timeout=5,
+            **_ind_kw(allow_indeterminate_healthy),
+        )
         if _is_safe_l2_recorder_stopped_status(data):
             logger.info("L2RawRecorder confirmó estado detenido")
             return True
@@ -3381,6 +3682,12 @@ def _run_supervisor_loop() -> None:
             "huérfanos esta pasada (nunca se clasifica un PID posiblemente-en-uso como huérfano)",
             startup_probe.reason,
         )
+        # F5 (A-002): el skip NO puede dejar un huérfano real (doble-writer)
+        # vivo indefinidamente — marcar el barrido como pendiente; el loop
+        # principal lo completa apenas el probe se resuelva (nunca en
+        # indeterminate). El reintento acotado es el propio ciclo de 30s.
+        state["startup_orphan_sweep_pending"] = True
+        _save_state(state)
         listening_pid = None
     else:
         listening_pid = startup_probe.pid
@@ -3569,15 +3876,75 @@ def _run_supervisor_loop() -> None:
             streak = state.get("port_probe_indeterminate_streak", 0) + 1
             state["port_probe_indeterminate_streak"] = streak
             _save_state(state)
+            # F6a (A-003): durante el streak, forzar periódicamente un intento
+            # DIRECTO de identidad via netstat (bypass del probe compuesto).
+            # Cubre el modo "TCP falla" donde el probe normal ni corre netstat:
+            # apenas netstat se recupere, la identidad del ocupante se resuelve
+            # y un ajeno respondiendo 200 en el 8000 deja de pasar inadvertido.
+            if streak % 10 == 0:
+                try:
+                    identity_pid = _netstat_pid_for_port(8000)
+                except Exception:
+                    identity_pid = None
+                if identity_pid is not None:
+                    if _is_pid_trusted_backend(identity_pid):
+                        logger.info(
+                            "Puerto 8000: netstat recuperó identidad durante el streak "
+                            "indeterminado — PID %d es de este proyecto",
+                            identity_pid,
+                        )
+                    else:
+                        logger.error(
+                            "Puerto 8000: netstat recuperó identidad durante el streak "
+                            "indeterminado y el PID %d NO pertenece al proyecto — un "
+                            "proceso ajeno puede estar respondiendo healthy en el 8000. "
+                            "Intervención del operador requerida.",
+                            identity_pid,
+                        )
             if streak % 20 == 0:
+                # F6b (R4-002): texto honesto — tras F3, el monitoreo de los
+                # recorders SIGUE corriendo (GETs read-only tolerados); lo que
+                # está suspendido es el lifecycle destructivo del backend.
                 logger.error(
                     "Puerto 8000: %d ciclos consecutivos (~%d min) con probe indeterminado — "
-                    "netstat parece estar fallando crónicamente. El monitoreo del recorder está "
-                    "en pausa durante este streak.",
+                    "netstat parece estar fallando crónicamente. Suspendido: lifecycle "
+                    "destructivo del backend (restart/RSS-recycle/degraded-strikes). "
+                    "Sigue corriendo: health check y monitoreo de recorders (read-only). "
+                    "La identidad del ocupante del 8000 es INDEMOSTRABLE hasta que netstat "
+                    "se recupere.",
                     streak, streak * HEALTH_INTERVAL_S // 60,
                 )
         elif state.get("port_probe_indeterminate_streak", 0) != 0:
             state["port_probe_indeterminate_streak"] = 0
+            _save_state(state)
+
+        # ── F5 (A-002): barrido de huérfanos diferido del arranque ────────
+        # Si el sweep inicial se salteó por probe indeterminado, re-intentarlo
+        # apenas el probe se resuelva (occupied o free) — un huérfano real
+        # (doble-writer) no puede quedar vivo indefinidamente. Se excluye el
+        # listener actual Y el backend rastreado (pudo arrancarse DESPUÉS del
+        # skip inicial y aún no estar en LISTENING). Nunca se barre en
+        # indeterminate (mismo principio: no matar sin identidad probada).
+        if (
+            state.get("startup_orphan_sweep_pending")
+            and backend_trust.status != "indeterminate"
+        ):
+            listening_pid = backend_trust.pid  # None si el puerto está libre
+            tracked_pid = state.get("backend_pid")
+            deferred_orphans = [
+                pid
+                for pid in _find_rtb_backend_pids(exclude_pid=os.getpid())
+                if pid != listening_pid and pid != tracked_pid
+            ]
+            if deferred_orphans:
+                logger.warning(
+                    "Probe del puerto 8000 resuelto (%s) — completando el barrido de "
+                    "huérfanos diferido del arranque: %s",
+                    backend_trust.status, deferred_orphans,
+                )
+                for pid in deferred_orphans:
+                    _kill_pid(pid)
+            state["startup_orphan_sweep_pending"] = False
             _save_state(state)
 
         # ── Indeterminate port-8000 probe: NEVER treat as "free" ─────────
@@ -3590,17 +3957,30 @@ def _run_supervisor_loop() -> None:
         if backend_trust.status == "indeterminate":
             if data is not None and data.get("healthy", False):
                 state["backend_no_response_count"] = 0
-                state["port_free_confirm_count"] = 0
                 _save_state(state)
-                logger.warning(
+                # F10 (R4-003): WARNING solo en la PRIMERA ocurrencia del
+                # streak y luego cada 10 ciclos (el ERROR de escalación cada
+                # 20 sigue aparte) — sin esto, un blackout largo entierra el
+                # ERROR periódico bajo cientos de WARNINGs idénticos.
+                streak_now = state.get("port_probe_indeterminate_streak", 0)
+                skip_msg = (
                     "Puerto 8000 en estado indeterminado (probe falló) pero /health/hot-path "
-                    "respondió healthy — omitiendo lifecycle este ciclo"
+                    "respondió healthy — omitiendo lifecycle destructivo este ciclo "
+                    "(el monitoreo de recorders sigue corriendo)"
                 )
+                if streak_now <= 1 or streak_now % 10 == 0:
+                    logger.warning(skip_msg)
+                else:
+                    logger.debug(skip_msg)
                 # Deliberately NOT sealing backend_last_healthy_at here: probe
                 # identity is unproven, so this poll cannot anchor the
                 # "healthy session" recency window used elsewhere.
+                # F3 (R4-001): el backend respondió healthy 200 — sus endpoints
+                # de recorder son alcanzables read-only. El watchdog de los
+                # recorders NO se pausa; solo el lifecycle destructivo.
+                _monitor_recorders(state, allow_indeterminate_healthy=True)
                 if now - last_status_log_ts >= STATUS_LOG_INTERVAL_S:
-                    _log_periodic_status(state)
+                    _log_periodic_status(state, indeterminate_healthy=True)
                     last_status_log_ts = now
                 continue
 
@@ -3608,7 +3988,6 @@ def _run_supervisor_loop() -> None:
             # exponential-backoff path used for a fully unresponsive trusted
             # backend. Never an immediate restart; only the backoff ceiling
             # (~3 min) may declare it dead.
-            state["port_free_confirm_count"] = 0
             no_resp = state.get("backend_no_response_count", 0) + 1
             state["backend_no_response_count"] = no_resp
             state["recorder_status_timeout_count"] = 0
@@ -3674,7 +4053,6 @@ def _run_supervisor_loop() -> None:
             if healthy:
                 state["hot_path_degraded_count"] = 0
                 state["backend_no_response_count"] = 0  # reset — we got a response
-                state["port_free_confirm_count"] = 0  # reset — port is demonstrably occupied
                 # C3: sellar el último poll healthy de ESTA sesión del backend.
                 # (last_healthy - started) >= umbral define "sesión sana" para
                 # la retención first-crash — robusto a pausas de cooldown.
@@ -3707,99 +4085,7 @@ def _run_supervisor_loop() -> None:
                         last_status_log_ts = now
                     continue
 
-                rec_data = _trusted_get("/recorder/depth-hf/status", timeout=3)
-                if rec_data is not None and rec_data.get("running"):
-                    # Recorder confirma que está grabando — resetear todos los contadores
-                    if state.get("recorder_not_running_count", 0) > 0:
-                        state["recorder_not_running_count"] = 0
-                        _save_state(state)
-                    if state.get("recorder_status_timeout_count", 0) > 0:
-                        state["recorder_status_timeout_count"] = 0
-                        _save_state(state)
-                elif rec_data is None:
-                    # Timeout del endpoint — backend busy (LLM run, backtest, lag de event loop)
-                    # Track separately from running=false to distinguish load from crash.
-                    fails = state.get("recorder_status_timeout_count", 0) + 1
-                    state["recorder_status_timeout_count"] = fails
-                    _save_state(state)
-                    logger.debug(
-                        "HFRecorder: timeout en status check (%d/%d) — backend ocupado, no se reinicia",
-                        fails, RECORDER_RESTART_CONSECUTIVE_FAILS,
-                    )
-                    if fails >= RECORDER_RESTART_CONSECUTIVE_FAILS:
-                        logger.warning(
-                            "HFRecorder: timeout en %d ciclos consecutivos — reiniciando recorder",
-                            fails,
-                        )
-                        state["recorder_status_timeout_count"] = 0
-                        _save_state(state)
-                        _ensure_recorder(state)
-                else:
-                    # rec_data disponible pero running=False — recorder realmente detenido
-                    fails = state.get("recorder_not_running_count", 0) + 1
-                    state["recorder_not_running_count"] = fails
-                    _save_state(state)
-                    if fails >= RECORDER_RESTART_CONSECUTIVE_FAILS:
-                        logger.warning(
-                            "HFRecorder detenido (%d ciclos consecutivos) — reiniciando...",
-                            fails,
-                        )
-                        state["recorder_not_running_count"] = 0
-                        _save_state(state)
-                        _ensure_recorder(state)
-                    else:
-                        logger.info(
-                            "HFRecorder: running=false (ciclo %d/%d) — esperando confirmación antes de reiniciar",
-                            fails, RECORDER_RESTART_CONSECUTIVE_FAILS,
-                        )
-
-                # ── L2RawRecorder monitor (independent debounce, mirrors HFRecorder above) ──
-                l2_rec_data = _trusted_get("/recorder/depth-l2-raw/status", timeout=3)
-                if l2_rec_data is not None and l2_rec_data.get("running"):
-                    # Recorder confirma que está grabando — resetear todos los contadores
-                    if state.get("l2_recorder_not_running_count", 0) > 0:
-                        state["l2_recorder_not_running_count"] = 0
-                        _save_state(state)
-                    if state.get("l2_recorder_status_timeout_count", 0) > 0:
-                        state["l2_recorder_status_timeout_count"] = 0
-                        _save_state(state)
-                elif l2_rec_data is None:
-                    # Timeout del endpoint — backend busy (LLM run, backtest, lag de event loop)
-                    fails = state.get("l2_recorder_status_timeout_count", 0) + 1
-                    state["l2_recorder_status_timeout_count"] = fails
-                    _save_state(state)
-                    logger.debug(
-                        "L2RawRecorder: timeout en status check (%d/%d) — backend ocupado, no se reinicia",
-                        fails, L2_RECORDER_RESTART_CONSECUTIVE_FAILS,
-                    )
-                    if fails >= L2_RECORDER_RESTART_CONSECUTIVE_FAILS:
-                        logger.warning(
-                            "L2RawRecorder: timeout en %d ciclos consecutivos — reiniciando recorder",
-                            fails,
-                        )
-                        state["l2_recorder_status_timeout_count"] = 0
-                        _save_state(state)
-                        _ensure_l2_raw_recorder(state)
-                else:
-                    # l2_rec_data disponible pero running=False — recorder realmente detenido.
-                    # Silent death = pérdida permanente del stream (capture-or-lose-forever),
-                    # por eso el mismo debounce/relanzamiento que el HFRecorder.
-                    fails = state.get("l2_recorder_not_running_count", 0) + 1
-                    state["l2_recorder_not_running_count"] = fails
-                    _save_state(state)
-                    if fails >= L2_RECORDER_RESTART_CONSECUTIVE_FAILS:
-                        logger.warning(
-                            "L2RawRecorder detenido (%d ciclos consecutivos) — reiniciando...",
-                            fails,
-                        )
-                        state["l2_recorder_not_running_count"] = 0
-                        _save_state(state)
-                        _ensure_l2_raw_recorder(state)
-                    else:
-                        logger.info(
-                            "L2RawRecorder: running=false (ciclo %d/%d) — esperando confirmación antes de reiniciar",
-                            fails, L2_RECORDER_RESTART_CONSECUTIVE_FAILS,
-                        )
+                _monitor_recorders(state)
 
                 if now - last_status_log_ts >= STATUS_LOG_INTERVAL_S:
                     _log_periodic_status(state)
@@ -3810,7 +4096,6 @@ def _run_supervisor_loop() -> None:
                 degraded = state.get("hot_path_degraded_count", 0) + 1
                 state["hot_path_degraded_count"] = degraded
                 state["backend_no_response_count"] = 0  # got a response, reset no-response
-                state["port_free_confirm_count"] = 0  # got a response, port is occupied
                 _save_state(state)
                 logger.warning(
                     "Hot path degradado (%d/3) — %s",
@@ -3847,38 +4132,28 @@ def _run_supervisor_loop() -> None:
                 continue
 
             if backend_trust.status == "free":
-                # Health-priority guard: this branch is now ONLY reachable on
-                # a CONFIRMED-free TCP refusal (never an indeterminate probe —
-                # that is intercepted above). Still, a backend that answered
-                # 200 very recently deserves a second confirmed-free reading
-                # before being killed — a single TCP refusal racing a restart
-                # window (or an extremely narrow crash-then-respawn gap)
-                # should not cost the operator a clean, still-healthy session.
-                last_healthy_iso = state.get("backend_last_healthy_at")
-                recently_healthy = False
-                if last_healthy_iso:
-                    try:
-                        last_healthy_dt = datetime.fromisoformat(last_healthy_iso)
-                        recently_healthy = (
-                            datetime.now(timezone.utc) - last_healthy_dt
-                        ).total_seconds() < (2 * HEALTH_INTERVAL_S)
-                    except (TypeError, ValueError):
-                        recently_healthy = False
+                # F4 (R4-005/R4-004): "free" acá es SIEMPRE un TCP refusal
+                # confirmado (indeterminate se intercepta arriba) — evidencia
+                # fuerte de muerte. El guard anterior de 2 ciclos wall-clock
+                # (solo si "recently healthy") le cobraba +30-60s a CADA crash
+                # real (un backend que acaba de crashear estuvo healthy por
+                # definición) y además expiraba en silencio tras un streak
+                # indeterminado >60s (backend_last_healthy_at no se sella ahí)
+                # — inconsistente. Reemplazo: re-confirmación INMEDIATA en el
+                # mismo ciclo (~1s), INCONDICIONAL: protege el race puntual de
+                # un TCP refusal espurio (ventana de restart estrechísima) con
+                # un costo de ~1s por crash genuino, y aplica igual venga o no
+                # de un streak (no depende del sello de last_healthy).
+                time.sleep(1)
+                reprobe = _probe_port(8000)
+                if reprobe.state != "free":
+                    logger.warning(
+                        "Puerto 8000 libre (TCP refused) en la primera sonda pero '%s' en la "
+                        "re-confirmación inmediata — lectura espuria; omitiendo restart este ciclo",
+                        reprobe.state,
+                    )
+                    continue
 
-                if recently_healthy:
-                    confirm_count = state.get("port_free_confirm_count", 0) + 1
-                    state["port_free_confirm_count"] = confirm_count
-                    _save_state(state)
-                    if confirm_count < 2:
-                        logger.warning(
-                            "Puerto 8000 libre (TCP refused) pero el backend respondió healthy hace "
-                            "<%ds — esperando una segunda lectura confirmada antes de reiniciar "
-                            "(confirmación %d/2)",
-                            2 * HEALTH_INTERVAL_S, confirm_count,
-                        )
-                        continue
-
-                state["port_free_confirm_count"] = 0
                 logger.error(
                     "Backend esperado ausente y puerto 8000 libre — declarado caído, reiniciando inmediatamente"
                 )
@@ -3907,7 +4182,6 @@ def _run_supervisor_loop() -> None:
             # from dead (crash).  Do NOT restart within the backoff window.
             no_resp = state.get("backend_no_response_count", 0) + 1
             state["backend_no_response_count"] = no_resp
-            state["port_free_confirm_count"] = 0  # non-free cycle — reset the confirm streak
             # Reset recorder counters: we can't reach the recorder if the
             # backend is down — stale counts would trigger false restarts.
             # Applies equally to L2 (independent counters, same reasoning).
@@ -4297,6 +4571,21 @@ def cmd_stop(force: bool = False) -> None:
     # Flush recorder — only if port 8000 is trusted
     trusted, occupant = _is_port_8000_trusted()
 
+    # F2 (B-002): (False, None) = probe INDETERMINADO, NO "libre". Un blip de
+    # netstat durante un stop manual no puede descartar en silencio los
+    # buffers capture-or-lose-forever de los recorders. El health GET
+    # read-only decide: healthy en loopback ⇒ nuestro backend está alcanzable
+    # ⇒ se flushea como siempre (cada POST re-verifica health dentro de
+    # _trusted_post). Si NI el health responde, el skip se anuncia FUERTE —
+    # jamás silencioso.
+    indeterminate_probe = (not trusted) and (occupant is None)
+    indeterminate_healthy = False
+    if indeterminate_probe:
+        indeterminate_healthy = _indeterminate_health_ok()
+        if indeterminate_healthy:
+            print("  ⚠️  Probe del puerto 8000 indeterminado (netstat degradado), pero el backend")
+            print("     respondió healthy — se flushean los recorders igual antes de matar nada.")
+
     # G9: an untrusted occupant on port 8000 (a foreign/non-project PID) means
     # this run has ZERO flush confidence for the whole project — not just for
     # that PID. `_kill_all_rtb_backends()` at the end of this function sweeps
@@ -4306,11 +4595,18 @@ def cmd_stop(force: bool = False) -> None:
     # behind this flag (or an explicit `--force`). A FREE port (occupant is
     # None) is not this case — there's simply nothing on 8000 to flush, same
     # as historical behavior, so the orphan sweep still runs.
-    skip_orphan_kill_unflushed = (not trusted) and (occupant is not None)
+    # F2: un probe indeterminado SIN flush confirmable tampoco da confianza de
+    # flush — mismo tratamiento que el ocupante untrusted para el sweep.
+    skip_orphan_kill_unflushed = ((not trusted) and (occupant is not None)) or (
+        indeterminate_probe and not indeterminate_healthy
+    )
 
-    if _should_query_trusted_backend(trusted, occupant):
+    if _should_query_trusted_backend(trusted, occupant) or indeterminate_healthy:
         print("  Flusheando HFRecorder (puede tardar hasta 30s)...")
-        code, body = _trusted_post("/recorder/depth-hf/stop", timeout=35)
+        code, body = _trusted_post(
+            "/recorder/depth-hf/stop", timeout=35,
+            **_ind_kw(indeterminate_healthy),
+        )
         should_confirm_stop = True
         if code == 200:
             snaps = (body or {}).get("session_snapshots", 0)
@@ -4329,14 +4625,20 @@ def cmd_stop(force: bool = False) -> None:
 
         # Polling hasta confirmar parada del recorder (máx 30s)
         if should_confirm_stop:
-            stopped_safely = _wait_for_recorder_stopped(state, max_wait_s=30)
+            stopped_safely = _wait_for_recorder_stopped(
+                state, max_wait_s=30,
+                **_ind_kw(indeterminate_healthy),
+            )
             if not stopped_safely:
                 print("  ⚠️  HFRecorder quedó en estado inseguro o no confirmó parada limpia.")
                 print("     Abortando shutdown manual antes de terminar backend/frontend/supervisor.")
                 return
 
         print("  Flusheando L2RawRecorder (puede tardar hasta 30s)...")
-        l2_code, l2_body = _trusted_post("/recorder/depth-l2-raw/stop", timeout=35)
+        l2_code, l2_body = _trusted_post(
+            "/recorder/depth-l2-raw/stop", timeout=35,
+            **_ind_kw(indeterminate_healthy),
+        )
         should_confirm_l2_stop = True
         l2_status = (l2_body or {}).get("status")
         # D3: gatear el mensaje de éxito en el body real (`status`), no solo
@@ -4362,7 +4664,10 @@ def cmd_stop(force: bool = False) -> None:
 
         # Polling hasta confirmar parada del L2RawRecorder (máx 30s)
         if should_confirm_l2_stop:
-            l2_stopped_safely = _wait_for_l2_raw_recorder_stopped(state, max_wait_s=30)
+            l2_stopped_safely = _wait_for_l2_raw_recorder_stopped(
+                state, max_wait_s=30,
+                **_ind_kw(indeterminate_healthy),
+            )
             if not l2_stopped_safely:
                 print("  ⚠️  L2RawRecorder quedó en estado inseguro o no confirmó parada limpia.")
                 print("     Abortando shutdown manual antes de terminar backend/frontend/supervisor.")
@@ -4371,6 +4676,14 @@ def cmd_stop(force: bool = False) -> None:
         if occupant is not None:
             print(f"  ⚠️  Puerto 8000 ocupado por PID {occupant} que NO pertenece al proyecto.")
             print("     Omitiendo flush del recorder (no se controlan procesos no confiables).")
+        elif indeterminate_probe:
+            # F2: NUNCA silencioso — el operador tiene que saber que los
+            # buffers en memoria de los recorders NO se flushearon.
+            print("  ⚠️  Probe del puerto 8000 indeterminado (netstat degradado) y el backend")
+            print("     NO respondió healthy — NO se pudo flushear los recorders.")
+            print("     Los buffers en memoria (HF/L2, capture-or-lose-forever) pueden perderse")
+            print("     al matar el backend. Si el backend está vivo, reintentá 'stop' cuando")
+            print("     el probe se recupere.")
 
     # Kill frontend
     fe_pid = state.get("frontend_pid")
