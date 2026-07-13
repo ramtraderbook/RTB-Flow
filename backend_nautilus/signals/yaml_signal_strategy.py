@@ -2881,7 +2881,11 @@ class YAMLSignalStrategy(Strategy):
                         _pos_for_price = self._current_position
                         _bracket_intended = None
                         if _pos_for_price is not None:
-                            if _bracket_reason == "stop_loss":
+                            # FIX 2 (PR #225 FIX G regression): a trailing_stop fills at
+                            # the (trailing-raised) SL level, so its intended_price is
+                            # current_sl — same as a stop_loss. Audit/display-only;
+                            # never feeds realized_pnl.
+                            if _bracket_reason in ("stop_loss", "trailing_stop"):
                                 _bracket_intended = getattr(_pos_for_price, "current_sl", None)
                             elif _bracket_reason == "take_profit_1":
                                 _bracket_intended = getattr(_pos_for_price, "tp1_price", None)
@@ -2936,7 +2940,9 @@ class YAMLSignalStrategy(Strategy):
                         _pos_for_price = self._current_position
                         _bracket_intended = None
                         if _pos_for_price is not None:
-                            if _bracket_reason == "stop_loss":
+                            # FIX 2 (PR #225 FIX G regression): trailing_stop → current_sl,
+                            # same as stop_loss (audit/display-only, never feeds PnL).
+                            if _bracket_reason in ("stop_loss", "trailing_stop"):
                                 _bracket_intended = getattr(_pos_for_price, "current_sl", None)
                             elif _bracket_reason == "take_profit_1":
                                 _bracket_intended = getattr(_pos_for_price, "tp1_price", None)
