@@ -3833,10 +3833,24 @@ class YAMLSignalStrategy(Strategy):
                 if _instrument_id is not None and _portfolio is not None:
                     try:
                         _net = float(_portfolio.net_position(_instrument_id))
-                    except Exception:
-                        _net = 0.0
-                    if abs(_net) > 1e-9:
+                    except Exception as _net_exc:
+                        # FIX (JD r2 LOW): a net_position READ FAILURE must NOT
+                        # resolve to "flat" (fail-OPEN) — that contradicts the
+                        # fail-closed intent of this halt and would let a new entry
+                        # pile onto a possibly still-open naked reverse (fabricated
+                        # PnL, fidelity break). An unreadable net is UNKNOWN, so
+                        # fail-CLOSED: halt new entries exactly as a confirmed
+                        # still-open reverse does. Deterministic (no wall-clock).
                         _still_reverse = True
+                        logger.critical(
+                            "[native][bracket] net_position read FAILED during "
+                            "compensating overfill-flatten reject (%s: %s) — net "
+                            "state UNKNOWN, failing CLOSED (new entries HALTED).",
+                            type(_net_exc).__name__, _net_exc,
+                        )
+                    else:
+                        if abs(_net) > 1e-9:
+                            _still_reverse = True
                 if _still_reverse:
                     self._native_overfill_unrecovered = True
                 logger.critical(
