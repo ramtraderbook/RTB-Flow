@@ -3367,19 +3367,35 @@ def _run_supervisor_loop() -> None:
     # Antes que nada: cazar uvicorn huérfanos. Si hay backends ya corriendo
     # de sesiones previas no rastreadas (o un manual `python -m uvicorn`),
     # los matamos para evitar el "doble backend" que corrompe la DB.
-    listening_pid = _get_pid_from_port(8000)
-    all_backend_pids = _find_rtb_backend_pids(exclude_pid=os.getpid())
-    orphans = [pid for pid in all_backend_pids if pid != listening_pid]
-    if orphans:
+    #
+    # SECOND netstat tri-state hazard: si la sonda del puerto 8000 es
+    # indeterminada, NO podemos saber cuál PID (si alguno) está en LISTENING
+    # ahí — `listening_pid=None` haría que un backend sano y ya rastreado se
+    # clasifique como "huérfano" y se mate. Mismo colapso que el bug de
+    # restart inmediato, pero del lado del kill: se salta el sweep ENTERO
+    # para esta pasada en vez de arriesgar un kill de un proceso legítimo.
+    startup_probe = _probe_port(8000)
+    if startup_probe.state == "indeterminate":
         logger.warning(
-            "Detectados %d backend(s) uvicorn huérfanos al arranque: %s — matando",
-            len(orphans), orphans,
+            "Puerto 8000: probe indeterminado al arranque (%s) — salteando el barrido de "
+            "huérfanos esta pasada (nunca se clasifica un PID posiblemente-en-uso como huérfano)",
+            startup_probe.reason,
         )
-        for pid in orphans:
-            _kill_pid(pid)
-        time.sleep(PORT_KILL_WAIT_S)
-        # Tras matar los huérfanos, re-verificar el estado del backend válido
-        listening_pid = _get_pid_from_port(8000)
+        listening_pid = None
+    else:
+        listening_pid = startup_probe.pid
+        all_backend_pids = _find_rtb_backend_pids(exclude_pid=os.getpid())
+        orphans = [pid for pid in all_backend_pids if pid != listening_pid]
+        if orphans:
+            logger.warning(
+                "Detectados %d backend(s) uvicorn huérfanos al arranque: %s — matando",
+                len(orphans), orphans,
+            )
+            for pid in orphans:
+                _kill_pid(pid)
+            time.sleep(PORT_KILL_WAIT_S)
+            # Tras matar los huérfanos, re-verificar el estado del backend válido
+            listening_pid = _get_pid_from_port(8000)
 
     backend_trust, data = _get_hot_path_if_trusted()
     if data is not None and data.get("healthy", False):
@@ -3426,27 +3442,76 @@ def _run_supervisor_loop() -> None:
             )
         else:
             issues = data.get("issues") or ["sin detalles"]
-            logger.warning(
-                "Backend responde pero hot path está degradado al inicio — reiniciando (%s)",
-                "; ".join(issues),
-            )
-            state["last_restart_reason"] = "degraded"
-            _save_state(state)
-            if _restart_backend(state, reason="degraded"):
-                state["last_restart"] = _now_iso()
-                _save_state(state)
-                _ensure_recorder(state)
-                _ensure_l2_raw_recorder(state)
-            else:
-                logger.error(
-                    "No se pudo reiniciar el backend degradado en el arranque — se reintentará en el próximo ciclo"
+            if backend_trust.status == "indeterminate":
+                logger.warning(
+                    "Puerto 8000: probe indeterminado con hot-path degradado al arranque (%s) — "
+                    "omitiendo reinicio esta pasada, el loop principal lo maneja vía backoff",
+                    "; ".join(issues),
                 )
+            else:
+                logger.warning(
+                    "Backend responde pero hot path está degradado al inicio — reiniciando (%s)",
+                    "; ".join(issues),
+                )
+                state["last_restart_reason"] = "degraded"
+                _save_state(state)
+                if _restart_backend(state, reason="degraded"):
+                    state["last_restart"] = _now_iso()
+                    _save_state(state)
+                    _ensure_recorder(state)
+                    _ensure_l2_raw_recorder(state)
+                else:
+                    logger.error(
+                        "No se pudo reiniciar el backend degradado en el arranque — se reintentará en el próximo ciclo"
+                    )
     else:
         if backend_trust.status == "untrusted":
             logger.error(
                 "Startup blocked: reason=untrusted_occupant pid=%d holds port 8000 without a health response — omitiendo arranque/reinicio y esperando operador.",
                 backend_trust.pid if backend_trust.pid is not None else -1,
             )
+        elif backend_trust.status == "indeterminate":
+            # SECOND netstat tri-state hazard (start branch): a single
+            # indeterminate probe at startup must not blind-start a second
+            # uvicorn on top of a possibly-healthy one. Retry the probe a
+            # few times before deciding.
+            resolved_trust = backend_trust
+            resolved_data = data
+            for attempt in range(1, 4):
+                logger.warning(
+                    "Puerto 8000: probe indeterminado al arranque (intento %d/3, %s) — "
+                    "reintentando antes de decidir arrancar",
+                    attempt, resolved_trust.reason,
+                )
+                time.sleep(2)
+                resolved_trust, resolved_data = _get_hot_path_if_trusted()
+                if resolved_trust.status != "indeterminate":
+                    break
+            if resolved_trust.status == "indeterminate" and resolved_data is not None and resolved_data.get("healthy", False):
+                logger.warning(
+                    "Puerto 8000 sigue indeterminado tras reintentos pero /health/hot-path respondió "
+                    "healthy — NO se arranca un segundo uvicorn; esperando que el probe se resuelva."
+                )
+            elif resolved_trust.status == "indeterminate":
+                logger.warning(
+                    "Puerto 8000 sigue indeterminado tras reintentos y sin respuesta healthy — "
+                    "arrancando backend (mismo criterio que 'no disponible')"
+                )
+                if _restart_backend(state, initial_startup=True):
+                    state["last_restart"] = _now_iso()
+                    _save_state(state)
+                    _ensure_recorder(state)
+                    _ensure_l2_raw_recorder(state)
+                else:
+                    logger.error("No se pudo iniciar el backend en el arranque — se reintentará en el próximo ciclo")
+            else:
+                # The probe resolved during the retry loop — re-evaluate is
+                # out of scope for this startup pass; the main loop's next
+                # cycle will pick up the now-determinate state cleanly.
+                logger.info(
+                    "Puerto 8000: probe resuelto tras reintento (%s) — se deja al próximo ciclo del loop principal",
+                    resolved_trust.status,
+                )
         else:
             logger.info("Backend no disponible — arrancando...")
             # El arranque inicial NO cuenta como restart para el cooldown:
@@ -3495,6 +3560,93 @@ def _run_supervisor_loop() -> None:
         backend_trust, data = _get_hot_path_if_trusted()
         now = time.time()
 
+        # ── Chronic-probe-failure telemetry ──────────────────────────────
+        # Track consecutive indeterminate port-8000 probes independently of
+        # the lifecycle branches below — an operator needs to know netstat is
+        # chronically failing even on cycles where a healthy-response skip
+        # keeps everything else quiet.
+        if backend_trust.status == "indeterminate":
+            streak = state.get("port_probe_indeterminate_streak", 0) + 1
+            state["port_probe_indeterminate_streak"] = streak
+            _save_state(state)
+            if streak % 20 == 0:
+                logger.error(
+                    "Puerto 8000: %d ciclos consecutivos (~%d min) con probe indeterminado — "
+                    "netstat parece estar fallando crónicamente. El monitoreo del recorder está "
+                    "en pausa durante este streak.",
+                    streak, streak * HEALTH_INTERVAL_S // 60,
+                )
+        elif state.get("port_probe_indeterminate_streak", 0) != 0:
+            state["port_probe_indeterminate_streak"] = 0
+            _save_state(state)
+
+        # ── Indeterminate port-8000 probe: NEVER treat as "free" ─────────
+        # The 16:59/20:00/01:04 UTC false-restart bug was exactly this
+        # collapse (indeterminate → "free" → immediate destructive restart
+        # of a backend that was answering HTTP 200). A read-only health GET
+        # is still allowed through the trust gate (see
+        # `_get_hot_path_if_trusted`) — that is the ONLY signal that can
+        # rescue a genuinely healthy backend from a netstat blackout.
+        if backend_trust.status == "indeterminate":
+            if data is not None and data.get("healthy", False):
+                state["backend_no_response_count"] = 0
+                state["port_free_confirm_count"] = 0
+                _save_state(state)
+                logger.warning(
+                    "Puerto 8000 en estado indeterminado (probe falló) pero /health/hot-path "
+                    "respondió healthy — omitiendo lifecycle este ciclo"
+                )
+                # Deliberately NOT sealing backend_last_healthy_at here: probe
+                # identity is unproven, so this poll cannot anchor the
+                # "healthy session" recency window used elsewhere.
+                if now - last_status_log_ts >= STATUS_LOG_INTERVAL_S:
+                    _log_periodic_status(state)
+                    last_status_log_ts = now
+                continue
+
+            # Health degraded or absent — fall through to the SAME
+            # exponential-backoff path used for a fully unresponsive trusted
+            # backend. Never an immediate restart; only the backoff ceiling
+            # (~3 min) may declare it dead.
+            state["port_free_confirm_count"] = 0
+            no_resp = state.get("backend_no_response_count", 0) + 1
+            state["backend_no_response_count"] = no_resp
+            state["recorder_status_timeout_count"] = 0
+            state["recorder_not_running_count"] = 0
+            state["l2_recorder_status_timeout_count"] = 0
+            state["l2_recorder_not_running_count"] = 0
+            _save_state(state)
+
+            backoff_s = _compute_no_response_backoff(no_resp)
+            if backoff_s < NO_RESPONSE_BACKOFF_CEILING_S:
+                logger.warning(
+                    "Puerto 8000 indeterminado y sin respuesta healthy (%d ciclo(s) consecutivos, "
+                    "backoff %.0fs) — esperando",
+                    no_resp, backoff_s,
+                )
+                continue
+
+            logger.error(
+                "Puerto 8000 indeterminado y sin respuesta healthy tras %d ciclos (~%ds de backoff) "
+                "— declarado muerto, reiniciando",
+                no_resp, int(backoff_s),
+            )
+            state["backend_no_response_count"] = 0
+            state["last_restart_reason"] = "dead"
+            _save_state(state)
+            if _restart_backend(state, reason="dead"):
+                logger.info(
+                    "Backend reiniciado exitosamente (reinicio #%d de esta sesión, "
+                    "histórico #%d)",
+                    state.get("session_restart_count", 0), state["restart_count"]
+                )
+                _ensure_recorder(state)
+                _ensure_l2_raw_recorder(state)
+            else:
+                logger.error("Reinicio del backend fallido — se reintentará en el siguiente ciclo")
+                _save_state(state)
+            continue
+
         if data is not None:
             # ── Trust gate (TOP-LEVEL): verify port 8000 occupant is project-owned
             # BEFORE applying any healthy/degraded lifecycle logic.  An untrusted
@@ -3522,6 +3674,7 @@ def _run_supervisor_loop() -> None:
             if healthy:
                 state["hot_path_degraded_count"] = 0
                 state["backend_no_response_count"] = 0  # reset — we got a response
+                state["port_free_confirm_count"] = 0  # reset — port is demonstrably occupied
                 # C3: sellar el último poll healthy de ESTA sesión del backend.
                 # (last_healthy - started) >= umbral define "sesión sana" para
                 # la retención first-crash — robusto a pausas de cooldown.
@@ -3657,6 +3810,7 @@ def _run_supervisor_loop() -> None:
                 degraded = state.get("hot_path_degraded_count", 0) + 1
                 state["hot_path_degraded_count"] = degraded
                 state["backend_no_response_count"] = 0  # got a response, reset no-response
+                state["port_free_confirm_count"] = 0  # got a response, port is occupied
                 _save_state(state)
                 logger.warning(
                     "Hot path degradado (%d/3) — %s",
@@ -3693,6 +3847,38 @@ def _run_supervisor_loop() -> None:
                 continue
 
             if backend_trust.status == "free":
+                # Health-priority guard: this branch is now ONLY reachable on
+                # a CONFIRMED-free TCP refusal (never an indeterminate probe —
+                # that is intercepted above). Still, a backend that answered
+                # 200 very recently deserves a second confirmed-free reading
+                # before being killed — a single TCP refusal racing a restart
+                # window (or an extremely narrow crash-then-respawn gap)
+                # should not cost the operator a clean, still-healthy session.
+                last_healthy_iso = state.get("backend_last_healthy_at")
+                recently_healthy = False
+                if last_healthy_iso:
+                    try:
+                        last_healthy_dt = datetime.fromisoformat(last_healthy_iso)
+                        recently_healthy = (
+                            datetime.now(timezone.utc) - last_healthy_dt
+                        ).total_seconds() < (2 * HEALTH_INTERVAL_S)
+                    except (TypeError, ValueError):
+                        recently_healthy = False
+
+                if recently_healthy:
+                    confirm_count = state.get("port_free_confirm_count", 0) + 1
+                    state["port_free_confirm_count"] = confirm_count
+                    _save_state(state)
+                    if confirm_count < 2:
+                        logger.warning(
+                            "Puerto 8000 libre (TCP refused) pero el backend respondió healthy hace "
+                            "<%ds — esperando una segunda lectura confirmada antes de reiniciar "
+                            "(confirmación %d/2)",
+                            2 * HEALTH_INTERVAL_S, confirm_count,
+                        )
+                        continue
+
+                state["port_free_confirm_count"] = 0
                 logger.error(
                     "Backend esperado ausente y puerto 8000 libre — declarado caído, reiniciando inmediatamente"
                 )
@@ -3721,6 +3907,7 @@ def _run_supervisor_loop() -> None:
             # from dead (crash).  Do NOT restart within the backoff window.
             no_resp = state.get("backend_no_response_count", 0) + 1
             state["backend_no_response_count"] = no_resp
+            state["port_free_confirm_count"] = 0  # non-free cycle — reset the confirm streak
             # Reset recorder counters: we can't reach the recorder if the
             # backend is down — stale counts would trigger false restarts.
             # Applies equally to L2 (independent counters, same reasoning).
