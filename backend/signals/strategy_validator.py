@@ -557,6 +557,7 @@ def validate_strategy_dict_with_catalog(
                 context=ctx,
                 indicator=indicator,
                 timeframe=timeframe,
+                operator=cond.get("operator"),
             )
             if type_error:
                 errors.append(type_error)
@@ -570,9 +571,18 @@ def _validate_catalog_value_type(
     context: str,
     indicator: str,
     timeframe: str | None,
+    operator: str | None = None,
 ) -> str | None:
     """Valida que `value` respete el data_type declarado en el catálogo."""
     if not isinstance(data_type, str):
+        return None
+
+    # `value: null` con operador ==/!= es un chequeo de EXISTENCIA válido para
+    # CUALQUIER tipo (ej. `nearest_bid_wall != null` = "el wall existe"). El
+    # productor publica None cuando no hay valor, así que comparar contra null es
+    # legítimo — no un error de tipo. (Antes rechazaba las propias estrategias
+    # committeadas del repo, sweep_continuation_*.yaml, con un falso 400.)
+    if value is None and (operator or "").strip() in ("==", "!="):
         return None
 
     tf_hint = f" (timeframe={timeframe})" if timeframe else ""

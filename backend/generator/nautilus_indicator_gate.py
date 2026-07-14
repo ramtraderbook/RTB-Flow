@@ -101,6 +101,16 @@ _ALWAYS_NONE_TECHNICAL_EXACT: frozenset[str] = frozenset({
     "macd_signal_1d", "macd_hist_1d", "adx_1d",
 })
 
+# ChangepointActor (BOCPD): las keys se gatean a None hasta CHANGEPOINT_CONVERGE_BARS
+# (=250) barras del TF (changepoint.py). En 1D eso es 250 días — muy por encima del
+# warmup de 60d del cache Cribado → changepoint_*_1D quedan MASKED (always-None). Los
+# TFs bajos convergen dentro del cache (4h≈42d < 60d), así que solo se bloquean las 1D.
+# Están en semantic_catalog (alcanzables por manual) pero NO en el bridge del LLM, así
+# que este gate cubre el path manual/AUTO/CLI. Minúscula (el gate hace .lower()).
+_ALWAYS_NONE_CHANGEPOINT_EXACT: frozenset[str] = frozenset({
+    "changepoint_prob_1d", "changepoint_detected_1d", "changepoint_run_length_1d",
+})
+
 
 def _is_ported_depth(indicator: str) -> bool:
     """True when a depth-family indicator is one of the ported SCREENING families."""
@@ -134,6 +144,10 @@ def _is_unsupported(module: str, indicator: str) -> bool:
 
     # 1c. Módulo 3.3 technical keys MASKED por ADR-0012 (always-None en cache 60d).
     if ind in _ALWAYS_NONE_TECHNICAL_EXACT:
+        return True
+
+    # 1d. ChangepointActor 1D MASKED por convergencia BOCPD (250 barras=250d@1D > 60d).
+    if ind in _ALWAYS_NONE_CHANGEPOINT_EXACT:
         return True
 
     # 2. Depth module: allow the ported families, fail-closed on any other depth key.

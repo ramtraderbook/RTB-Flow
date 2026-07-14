@@ -171,12 +171,12 @@ def apply_exit_policy(
       falta, aplica el default del `strategy_loader` (`context_invalidation=True`,
       la red de seguridad macro). El prompt igual le pide emitirlo explícito.
 
-    LIMITACIÓN CONOCIDA: `strategy_validator.py` acepta un schema alternativo con
-    `exit_conditions` (lista) en vez de `exit_config` (dict) — legado. Un YAML que
-    use ese schema NO tiene `exit_config` como dict, así que esta función no puede
-    enforcear nada sobre él (silenciosamente lo deja pasar, con un warning si había
-    una política `deny`/`allow` activa). No se convierte en error a propósito: eso
-    rompería estrategias legítimas del schema legacy.
+    SCHEMA LEGACY `exit_conditions` (lista) en vez de `exit_config` (dict): un YAML
+    que use ese schema NO tiene `exit_config` como dict, así que esta función no puede
+    coercionar nada sobre él. Comportamiento ACTUAL (corregido — antes lo dejaba pasar
+    en silencio): bajo una política `deny`/`allow` ACTIVA devuelve un ERROR (el path
+    LLM reintenta emitiendo `exit_config`); bajo `optional` pasa sin error. Esto cierra
+    el bypass donde el loader defaulteaba `context_invalidation=True` (lo opuesto a deny).
     """
     exit_config = yaml_dict.get("exit_config")
     if not isinstance(exit_config, dict):

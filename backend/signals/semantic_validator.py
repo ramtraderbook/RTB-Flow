@@ -351,6 +351,26 @@ def validate_strategy_semantics(
     # Resolver indicadores requeridos con entradas del catálogo
     resolved = _resolve_strategy_indicators(yaml_dict, catalog)
 
+    # L-4: hacer VISIBLE que las reglas R01-R08 saltan indicadores desconocidos
+    # (`if entry is None: continue`). En los caminos canónicos strict/catálogo ya
+    # rechazan los nombres inventados ANTES de esto, así que esto es defense-in-depth:
+    # si algún path llegara acá sin pre-validar nombres, el WARNING lo delata en vez
+    # de un "clean" silencioso (R03 incluso se auto-desactiva si TODOS son unknown).
+    _unresolved = [ind for ind, entry, _ in resolved if entry is None]
+    if _unresolved:
+        issues.append(
+            SemanticIssue(
+                rule_id="R00",
+                message=(
+                    "Indicadores no presentes en el catálogo semántico — las reglas "
+                    f"R01-R08 no pueden evaluarlos: {_unresolved}. (Se asume que el "
+                    "validador strict/catálogo ya los filtró en el path canónico.)"
+                ),
+                offending_indicators=list(_unresolved),
+                severity=Severity.WARNING,
+            )
+        )
+
     # Conjunto plano de TODOS los indicadores en la estrategia (req + opt)
     # Contiene los nombres RAW del YAML (ej: "delta", "absorption_sell_cluster")
     all_names = _collect_all_indicator_names(yaml_dict)

@@ -800,11 +800,17 @@ async def validate_manual_yaml(body: ValidateYamlBody) -> dict[str, Any]:
     except Exception as exc:  # nunca romper la validación por un fallo semántico
         logger.warning("validate-yaml: validación semántica falló (no fatal): %s", exc)
 
+    # L-2: surfacear el aviso data-dependent (net_/liq_/oi_ sin parquet) en la
+    # respuesta HTTP, no solo en el log — no-bloqueante (esas keys son válidas con
+    # data; el operador ve el caveat en vez de un 'valid: true' sin contexto).
+    data_dependent_missing = _warn_data_dependent_unprovisioned(body.yaml_content)
+
     return {
         "valid": True,
         "strategy_name": yaml_dict.get("name"),
         "message": "OK — YAML valido para run manual",
         "semantic_issues": semantic_issues,
+        "data_dependent_missing": data_dependent_missing,
     }
 
 
@@ -1778,10 +1784,11 @@ async def record_fresh_promotion(strategy_id: int, body: PromoteFreshBody) -> di
     # fresh run's window against the screening run's config window (exact string match,
     # robust — the legit UI flow launches the fresh run with the screening run's own
     # dates). FAIL CLOSED if either window is missing.
-    # SCOPE: only the date window is bound here. capital/leverage/fees/slippage are NOT
-    # bound — the UI fresh-launch falls back to silent defaults for those and fees carry
-    # a fraction-vs-percent units mismatch, so binding them risks false-negatives that
-    # would re-block legitimate promotions. Tracked as follow-up hardening.
+    # SCOPE (M-4): se bindean date window + capital + leverage — los que más
+    # distorsionan PnL/DD. fees/slippage siguen SIN bindear a propósito: la UI
+    # fresh-launch cae a defaults silenciosos y fees tiene un mismatch de unidades
+    # fraction-vs-percent que haría falsos-negativos; bindearlas requiere arreglar
+    # ese units mismatch primero (follow-up). FAIL CLOSED si falta cualquier campo.
     run_from = state.get("date_from")
     run_to = state.get("date_to")
     screen_cfg = await storage.get_run_config_dict(strat_row.get("run_id") or "") if strat_row else {}
@@ -1803,6 +1810,36 @@ async def record_fresh_promotion(strategy_id: int, body: PromoteFreshBody) -> di
                 "nautilus_run_id": body.nautilus_run_id,
                 "run_window": [run_from, run_to],
                 "screening_window": [screen_from, screen_to],
+            },
+        )
+
+    # M-4: economics gate — capital + leverage deben coincidir entre el fresh replay
+    # VALIDATED y el screening (un replay con 1x/otro capital valida algo distinto en
+    # PnL/DD). Comparación tolerante para capital (float), exacta para leverage.
+    def _num(v):
+        try:
+            return float(v)
+        except (TypeError, ValueError):
+            return None
+    _run_cap, _scr_cap = _num(state.get("initial_capital")), _num(screen_cfg.get("initial_capital"))
+    _run_lev, _scr_lev = _num(state.get("leverage")), _num(screen_cfg.get("leverage"))
+    _cap_mismatch = (_run_cap is None or _scr_cap is None or abs(_run_cap - _scr_cap) > 1e-6)
+    _lev_mismatch = (_run_lev is None or _scr_lev is None or _run_lev != _scr_lev)
+    if _cap_mismatch or _lev_mismatch:
+        raise HTTPException(
+            status_code=422,
+            detail={
+                "error": "PROMOTION_ECONOMICS_MISMATCH",
+                "message": (
+                    f"Run '{body.nautilus_run_id}' validated THIS strategy over the right window "
+                    f"but with different economics — capital {_run_cap} vs screened {_scr_cap}, "
+                    f"leverage {_run_lev} vs screened {_scr_lev}. PnL/DD are not comparable. "
+                    "Re-run 'Validate fresh' with the screening capital/leverage."
+                ),
+                "strategy_id": strategy_id,
+                "nautilus_run_id": body.nautilus_run_id,
+                "run_economics": {"capital": _run_cap, "leverage": _run_lev},
+                "screening_economics": {"capital": _scr_cap, "leverage": _scr_lev},
             },
         )
 

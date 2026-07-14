@@ -1627,14 +1627,39 @@ class StrategyIterator:
             result.outcome = IterationOutcome.FAIL_BACKTEST
             # Steer the LLM away from repeating these unsupported indicators (same
             # blacklist the fire-rate guard feeds into the "ya probaste esto" prompt).
+            # L-3: cosechar nombres de required + optional + exit (el gate escanea los
+            # tres; antes el blacklist solo miraba required y el LLM podía repetir un
+            # indicador no soportado puesto en optional/exit).
             try:
-                for _cond in (yaml_dict.get("required_conditions") or []):
-                    _ind = str(_cond.get("indicator", "")).strip()
-                    if _ind:
-                        self._validation_blacklist.setdefault(_ind, []).append(iteration)
+                _blk_conds = list(yaml_dict.get("required_conditions") or [])
+                _opt = yaml_dict.get("optional_conditions") or {}
+                if isinstance(_opt, dict):
+                    _blk_conds += list(_opt.get("conditions") or [])
+                _blk_conds += list(yaml_dict.get("exit_conditions") or [])
+                for _cond in _blk_conds:
+                    if isinstance(_cond, dict):
+                        _ind = str(_cond.get("indicator", "")).strip()
+                        if _ind:
+                            self._validation_blacklist.setdefault(_ind, []).append(iteration)
             except Exception:
                 pass
             await self._persist_iteration(result, iteration)
+            # M-3: registrar el rechazo en el audit trail estructurado (rejection_layer),
+            # igual que parse/syntactic/fire_rate/provider — antes solo iba a
+            # _persist_iteration y no aparecía en el breakdown de rechazos.
+            try:
+                await self._persist_rejected(
+                    result=result,
+                    iteration_number=iteration,
+                    rejection_layer="cribado_gate",
+                    rejection_details=result.error_msg,
+                    rejection_payload={"unsupported_indicators": _unsupported_cribado},
+                )
+            except Exception as _pr_exc:
+                logger.warning(
+                    "[StrategyIterator] no se pudo persistir el rechazo del gate "
+                    "iter=%d: %s", iteration, _pr_exc,
+                )
             return result
 
         # ── 4b. Dry-run: ahora sí saltar el backtest pesado ──────────────────
