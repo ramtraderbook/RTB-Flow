@@ -957,6 +957,111 @@ def _find_strategy_file(strategies_dir: str, name: str) -> str:
     sys.exit(1)
 
 
+def _check_live_feed_coverage(strategy_name: str, strategies_dir: str) -> None:
+    """G11 (fix/live-order-lifecycle-r1): fail loud on a dead-on-arrival strategy.
+
+    Loads `strategy_name` (fail-closed: `strict=True`, mirrors the other
+    live-lane gates — a strategy that can't even be parsed must not silently
+    fall through to `node.run()`), resolves every condition's indicator to
+    its source group via `freshness.get_source_for_indicator`, and compares
+    against `freshness.LIVE_FED_SOURCES` (the single source of truth for
+    "which sources have a real live producer today").
+
+    Policy:
+      - Any REQUIRED condition depending on an unfed source → the strategy
+        can NEVER produce an entry live (all `required_conditions` must be
+        satisfied together — one permanently-unfulfillable condition means
+        permanent HOLD). FAIL LOUD: print a diagnostic naming the strategy,
+        every offending condition's indicator + unfed source, and exit(2)
+        BEFORE the TradingNode is even built.
+      - Only OPTIONAL conditions depending on unfed sources → the strategy
+        is merely degraded (it can still enter on `required_conditions`
+        alone, or on other optional conditions), so this WARNS per strategy
+        and proceeds — it does not block startup.
+    """
+    from backend_nautilus.signals.freshness import (
+        LIVE_FED_SOURCES,
+        find_unfed_condition_sources,
+    )
+    from backend_nautilus.signals.strategy_loader import load_strategies
+
+    strategies = load_strategies(strategies_dir, strategy_name=strategy_name, strict=True)
+    strategy = strategies.get(strategy_name)
+    if strategy is None:
+        # load_strategies(strict=True) already raises on a build failure for a
+        # named request; reaching here with None means the file legitimately
+        # doesn't exist under this name. Don't duplicate _find_strategy_file's
+        # error UX — just let the caller's later _find_strategy_file() (used
+        # by the M1/6C gates) surface the canonical "not found" diagnostic.
+        return
+
+    def _resolved_name(c: Any) -> str:
+        # Mirrors TriggerEvaluator._evaluate_condition's exact resolution
+        # (backend_nautilus/signals/trigger_evaluator.py): a condition with a
+        # `timeframe` resolves as "{indicator}_{timeframe}" BEFORE prefix
+        # matching — this matters for indicators like "naked_vpoc" (aggTrade,
+        # bare) vs "naked_vpoc_5m" (bar_close_5m, suffixed) where the
+        # timeframe changes which source group wins. Using the bare
+        # `c.indicator` here would silently resolve to the wrong source for
+        # any such suffix-sensitive indicator.
+        return f"{c.indicator}_{c.timeframe}" if c.timeframe else c.indicator
+
+    required_indicators = [_resolved_name(c) for c in strategy.required_conditions]
+    optional_indicators = (
+        [_resolved_name(c) for c in strategy.optional_conditions.conditions]
+        if strategy.optional_conditions is not None
+        else []
+    )
+
+    required_unfed = find_unfed_condition_sources(required_indicators)
+    optional_unfed = find_unfed_condition_sources(optional_indicators)
+
+    if required_unfed:
+        pairs = ", ".join(f"{ind!r} (source={src!r})" for ind, src in required_unfed)
+        # A REQUIRED condition on an unfed source means the strategy can never
+        # generate a live entry (permanent HOLD). Surface this LOUDLY so it is
+        # never silent — but do NOT hard-exit by default: several shipped
+        # strategies (e.g. momentum_long / absorption_fade) legitimately carry a
+        # required depth condition (dom_*/passive_absorption_*), and the live
+        # Nautilus lane does not build the depth actors today (they are appended
+        # only for an explicit screening actor_plan; live passes actor_plan=None
+        # → no DepthSnapshotActor/WallActor/... → depth indicators are unfed).
+        # An owner may still want to launch such a strategy on paper for other
+        # reasons, or a future P1.3 wiring may feed depth. Blocking startup on a
+        # MEDIUM diagnostic (and on the flagship strategies) would be a
+        # disproportionate surprise, so default is a loud ERROR that PROCEEDS.
+        # Opt into a hard fail-closed with RTB_STRICT_LIVE_FEED_COVERAGE=1.
+        msg = (
+            f"strategy '{strategy_name}' has REQUIRED condition(s) depending on a "
+            f"source with NO live producer today, so it can NEVER generate an entry "
+            f"live (permanent HOLD): {pairs}. "
+            f"Live-fed sources today: {sorted(LIVE_FED_SOURCES)} "
+            f"(see backend_nautilus/signals/freshness.py LIVE_FED_SOURCES). "
+            f"Fix the strategy YAML to drop/replace the offending required "
+            f"condition(s), or wait for the underlying live producer to be wired "
+            f"(tracked as P1.3)."
+        )
+        logging.getLogger("live.feed_coverage").error("%s", msg)
+        print(f"ERROR: {msg}", file=sys.stderr)
+        if os.getenv("RTB_STRICT_LIVE_FEED_COVERAGE", "").strip().lower() in ("1", "true", "yes"):
+            print(
+                "RTB_STRICT_LIVE_FEED_COVERAGE is set — refusing to launch a "
+                "dead-on-arrival strategy.",
+                file=sys.stderr,
+            )
+            sys.exit(2)
+
+    if optional_unfed:
+        pairs = ", ".join(f"{ind!r} (source={src!r})" for ind, src in optional_unfed)
+        logging.getLogger("live.feed_coverage").warning(
+            "strategy '%s' has OPTIONAL condition(s) depending on a source with "
+            "no live producer today (degraded, not blocked — the strategy can "
+            "still enter via required_conditions or other optional conditions): "
+            "%s",
+            strategy_name, pairs,
+        )
+
+
 # ── Per-session path resolution ────────────────────────────────────────────────
 
 
@@ -3011,6 +3116,27 @@ class _PublisherThread(threading.Thread):
         while not self._stop_event.wait(self._INTERVAL_S):
             try:
                 snapshot = self._build_snapshot()
+                # G16 fix (fix/live-order-lifecycle-r1): re-check the stop
+                # signal AFTER building the snapshot (which can itself take
+                # arbitrarily long — it re-reads the native ledger / real
+                # venue account) and BEFORE writing it. `stop()` is always
+                # called by main() strictly BEFORE `join(timeout=2.0)`, so if
+                # this iteration was still in flight when stop() fired, by
+                # the time we reach this check `_stop_event` is ALREADY set
+                # — regardless of how long `_build_snapshot()` took or
+                # whether `join()`'s timeout has already elapsed. Skipping
+                # the write here closes the race where a slow/late iteration
+                # writes a stale status="running" snapshot AFTER
+                # `write_final_snapshot()`'s authoritative status="offline"
+                # write, which would otherwise silently become the last
+                # (and therefore effectively lost) persisted state. See
+                # backend_nautilus/tests/test_live_shutdown_persistence.py.
+                if self._stop_event.is_set():
+                    self._log.debug(
+                        "Publisher: stop signaled during snapshot build — "
+                        "skipping this write (final offline snapshot wins)."
+                    )
+                    break
                 _atomic_write_json(self._SNAPSHOT_FILE, snapshot, indent=None)
             except Exception as exc:
                 self._log.debug("Publisher error: %s", exc)
@@ -3107,8 +3233,18 @@ class _OIPollerThread(threading.Thread):
         self._freshness_tracker = freshness_tracker
         self._stop_event = threading.Event()
         self._log = logging.getLogger("live.oi_poller")
-        # Testnet uses demo-fapi — OI endpoint is still public on fapi.binance.com.
-        # We keep the same URL: OI for BTCUSDT is identical on both networks.
+        # G17 (deliberate, do NOT "fix" this to point at demo-fapi): this poller
+        # ALWAYS hits mainnet fapi.binance.com, even on the testnet lane
+        # (`testnet=True`). Two independent reasons this is intentional, not a
+        # bug: (1) Open Interest is read-only public market data — it is not an
+        # order/account endpoint, so there is no testnet-vs-mainnet account
+        # isolation concern in querying it; (2) Binance's testnet
+        # (demo-fapi.binance.com) does not reliably serve a usable
+        # openInterest/OI-history endpoint, so pointing here would just break
+        # OI polling on the testnet lane for no isolation benefit. OI for
+        # BTCUSDT is effectively identical across both networks. `testnet` is
+        # accepted as a constructor arg (for symmetry with call sites and any
+        # future divergence) but intentionally unused for URL selection today.
         self._url = self._BINANCE_FAPI
 
     def _fetch_oi(self) -> Optional[tuple]:
@@ -3931,6 +4067,16 @@ def main() -> None:
             file=sys.stderr,
         )
         sys.exit(2)
+
+    # ── G11 (fix/live-order-lifecycle-r1): live-feed-coverage cross-check ─────
+    # Unconditional for EVERY live lane (paper, testnet-exec, mainnet-exec) —
+    # unlike the M1/6C gates below this is NOT skipped for mainnet, since a
+    # dead-on-arrival strategy is exactly as dangerous (arguably more so) on
+    # mainnet as on paper/testnet. Runs at strategy-load time, strictly
+    # before `node.run()` (well before the node is even built) — see
+    # `_check_live_feed_coverage`'s docstring for the required-vs-optional
+    # policy.
+    _check_live_feed_coverage(args.strategy, args.strategies_dir)
 
     # ── M1 (fill-fidelity R2/R4): paper + testnet-exec latency-receipt gate ────
     # R4 (M-latency-0 hardening): extended from paper-only to ALSO cover

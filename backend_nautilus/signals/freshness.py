@@ -40,6 +40,19 @@ class FreshnessConfig:
         # "ob_depth" remain INERT for now: their REST pollers are not yet wired to
         # touch(), so — with was_touched() as the fail-safe — their conditions can
         # never be gated until those pollers land (deferred to P1.3).
+        #
+        # G11 (documentation, fix/live-order-lifecycle-r1): "markPrice" is ALSO
+        # INERT today — nothing in the live lane ever calls touch("markPrice")
+        # (verified: grep for touch("markPrice"/touch('markPrice' across the
+        # repo only turns up test fixtures, never a production call site).
+        # funding_*/mark_price conditions resolve to this source and are
+        # therefore never staleness-gated in live either, same fail-safe
+        # rationale as top_traders/ob_depth above (was_touched() keeps them
+        # from being wrongly blocked, but staleness can never fire).  See
+        # `LIVE_FED_SOURCES` below and `scripts/run_live_nautilus.py`'s
+        # startup live-feed-coverage cross-check, which now fails loud at
+        # startup if a REQUIRED condition depends on markPrice/top_traders/
+        # ob_depth/depth (deferred to P1.3 for the underlying wiring).
         "open_interest": 180.0,
         "top_traders":   900.0,
         "ob_depth":       90.0,
@@ -87,11 +100,20 @@ class FreshnessConfig:
 class FreshnessTracker:
     """Tracks last-update timestamp per source group.
 
-    Thread-safe for READ (is_fresh / has_critical_stale) — touch() is called
-    from the Nautilus actor thread and reads happen from the strategy thread.
-    Because CPython dict writes are GIL-protected for individual key updates,
-    this is safe in practice. If this ever moves to a multi-process model,
-    add an explicit lock around touch().
+    Thread-safe for READ (is_fresh / has_critical_stale) — G17 (accuracy fix,
+    fix/live-order-lifecycle-r1): touch() is actually called from TWO distinct
+    threads in the live lane today, not one. touch("aggTrade") fires from
+    YAMLSignalStrategy.on_trade_tick, which runs on the Nautilus kernel's
+    event-loop thread (the same thread that drives strategy evaluation/reads).
+    touch("open_interest") fires from `_OIPollerThread`
+    (scripts/run_live_nautilus.py) — a plain background `threading.Thread`
+    entirely separate from the kernel loop thread — so that write IS a real
+    cross-thread write against the kernel-thread reads. Because CPython dict
+    writes are GIL-protected for individual key updates, this remains safe in
+    practice (no torn writes, no lock needed) for the current write pattern
+    (single key set per touch() call, no read-modify-write). If this ever
+    moves to a multi-process model, or touch() ever needs to update more than
+    one dict entry atomically, add an explicit lock around touch().
     """
 
     def __init__(self, config: FreshnessConfig | None = None) -> None:
@@ -303,3 +325,72 @@ def get_source_for_indicator(indicator_name: str) -> str:
             best_match = source
             best_len = len(prefix)
     return best_match
+
+
+# ── G11: live-startup feed-coverage cross-check ──────────────────────────────
+# fix/live-order-lifecycle-r1. Single source of truth for "which source
+# groups are actually fed by a live producer today" — used by
+# scripts/run_live_nautilus.py to fail loud at startup when a loaded
+# strategy's REQUIRED conditions can never fire live (dead-on-arrival), and
+# to warn when only OPTIONAL conditions are affected (degraded but usable).
+#
+# Derived from the REAL touch() call sites (grepped, not guessed):
+#   - "aggTrade"       ← YAMLSignalStrategy.on_trade_tick (kernel loop thread)
+#   - "open_interest"  ← _OIPollerThread (scripts/run_live_nautilus.py, its
+#                        own background thread)
+# No other source has a production touch() call site today (top_traders,
+# ob_depth, depth, markPrice are all INERT — see the NOTE blocks above).
+#
+# Additionally includes the "bar_close_*" groups: their VALUES *are*
+# genuinely produced live (BarStatsActor/OHLCVActor/etc. receive real Bar
+# objects built by Nautilus's own bar aggregator from the same live tick
+# feed as aggTrade — on_bar fires with real data), even though nothing calls
+# touch("bar_close_5m") etc. specifically — that is a separate, narrower gap
+# (the STALENESS gate for bar-close sources is inert, same class of issue as
+# top_traders/ob_depth) tracked independently of G11, which is about
+# indicators that can NEVER produce a real value live, not about a missing
+# staleness gate on an otherwise-live indicator. Do NOT add "depth",
+# "top_traders", "ob_depth", or "markPrice" here without first wiring a real
+# live producer for them (P1.3).
+#
+# "default" (the fallback for indicator names matching no known prefix) is
+# ALSO treated as fed here, conservatively: an unmapped indicator name is
+# ambiguous, not KNOWN-unfed, so it must not trip a fail-loud startup gate.
+# If a genuinely dead indicator sneaks in as "default", it degrades to the
+# UNGATED behavior it already has today (was_touched() fail-safe) — no
+# worse than before this cross-check existed.
+#
+# Update this set when a new live producer/poller lands (e.g. P1.3 depth-live
+# wiring, a top_traders/ob_depth poller, or a markPrice feed) — otherwise the
+# G11 startup cross-check will keep flagging strategies that now work fine.
+LIVE_FED_SOURCES: frozenset[str] = frozenset({
+    "aggTrade",
+    "open_interest",
+    "bar_close_5m",
+    "bar_close_15m",
+    "bar_close_1h",
+    "bar_close_4h",
+    "default",
+})
+
+
+def find_unfed_condition_sources(
+    indicator_names: "List[str] | Tuple[str, ...]",
+) -> List[Tuple[str, str]]:
+    """Resolve each indicator's source group and flag the ones not live-fed.
+
+    Returns a list of (indicator_name, source) pairs for every indicator
+    whose resolved source group is NOT in `LIVE_FED_SOURCES` — i.e. an
+    indicator that can never receive a live update via any wired producer.
+    Preserves input order; does not de-duplicate (callers may want per-
+    condition detail, and duplicate indicator names across conditions are
+    rare in practice).
+
+    Empty input → empty output (no-op, never raises).
+    """
+    unfed: List[Tuple[str, str]] = []
+    for name in indicator_names:
+        source = get_source_for_indicator(name)
+        if source not in LIVE_FED_SOURCES:
+            unfed.append((name, source))
+    return unfed

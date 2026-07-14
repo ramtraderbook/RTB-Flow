@@ -380,3 +380,294 @@ class TestWarmupCooldown:
     _make_strategy = TestTriggerEvaluatorFreshness._make_strategy
     _make_context = TestTriggerEvaluatorFreshness._make_context
     _make_registry = TestTriggerEvaluatorFreshness._make_registry
+
+
+# ── G11 (fix/live-order-lifecycle-r1) — live-feed-coverage cross-check ─────
+#
+# LIVE_FED_SOURCES is the single source of truth for "which source groups
+# have a real live producer today", derived from the actual touch() call
+# sites. find_unfed_condition_sources() is the resolver
+# scripts/run_live_nautilus.py's startup gate uses to decide whether a
+# strategy is dead-on-arrival (required) or merely degraded (optional).
+
+
+class TestLiveFedSources:
+    """LIVE_FED_SOURCES constant sanity checks."""
+
+    def test_aggtrade_and_open_interest_are_fed(self):
+        from backend_nautilus.signals.freshness import LIVE_FED_SOURCES
+
+        assert "aggTrade" in LIVE_FED_SOURCES
+        assert "open_interest" in LIVE_FED_SOURCES
+
+    def test_bar_close_groups_are_fed(self):
+        """bar_close_* indicators DO receive real live values (Nautilus's own
+        bar aggregator from the same tick feed as aggTrade), even though no
+        touch("bar_close_*") call site exists — must not false-positive."""
+        from backend_nautilus.signals.freshness import LIVE_FED_SOURCES
+
+        for tf in ("5m", "15m", "1h", "4h"):
+            assert f"bar_close_{tf}" in LIVE_FED_SOURCES
+
+    def test_default_is_treated_as_fed(self):
+        """An indicator with no known prefix mapping resolves to 'default' —
+        must NOT be flagged as a known-unfed source (avoid false positives
+        on unmapped/future indicators)."""
+        from backend_nautilus.signals.freshness import LIVE_FED_SOURCES
+
+        assert "default" in LIVE_FED_SOURCES
+
+    def test_known_inert_sources_are_not_fed(self):
+        """The 4 documented INERT sources must stay OUT of LIVE_FED_SOURCES —
+        this is the whole point of the G11 gate."""
+        from backend_nautilus.signals.freshness import LIVE_FED_SOURCES
+
+        for source in ("top_traders", "ob_depth", "depth", "markPrice"):
+            assert source not in LIVE_FED_SOURCES
+
+
+class TestFindUnfedConditionSources:
+    """find_unfed_condition_sources() resolution + filtering."""
+
+    def test_empty_input_returns_empty(self):
+        from backend_nautilus.signals.freshness import find_unfed_condition_sources
+
+        assert find_unfed_condition_sources([]) == []
+
+    def test_fed_indicators_produce_no_unfed_entries(self):
+        from backend_nautilus.signals.freshness import find_unfed_condition_sources
+
+        fed_indicators = [
+            "vwap_session", "delta_net_5m", "cvd_5m", "oi_current",
+            "trapped_longs_active_4h", "price_above_vwap",
+            "bar_stats_5m_range", "volume_15m_percentile",
+        ]
+        assert find_unfed_condition_sources(fed_indicators) == []
+
+    def test_unfed_indicators_are_flagged_with_their_source(self):
+        from backend_nautilus.signals.freshness import find_unfed_condition_sources
+
+        unfed = find_unfed_condition_sources(
+            ["dom_imbalance_pct", "net_long_short_ratio", "ob_depth_bid_5pct", "funding_rate"]
+        )
+        resolved = dict(unfed)
+        assert resolved["dom_imbalance_pct"] == "depth"
+        assert resolved["net_long_short_ratio"] == "top_traders"
+        assert resolved["ob_depth_bid_5pct"] == "ob_depth"
+        assert resolved["funding_rate"] == "markPrice"
+
+    def test_mixed_input_preserves_order_and_only_flags_unfed(self):
+        from backend_nautilus.signals.freshness import find_unfed_condition_sources
+
+        indicators = ["vwap_session", "wall_bid_strength", "cvd_5m"]
+        unfed = find_unfed_condition_sources(indicators)
+        assert unfed == [("wall_bid_strength", "depth")]
+
+
+class TestLiveFeedCoverageGate:
+    """End-to-end: run_live_nautilus._check_live_feed_coverage() against real
+    Strategy objects built via load_strategies (no YAML fixtures needed —
+    constructs Strategy/SignalCondition objects directly)."""
+
+    def _load_gate(self):
+        """Import scripts/run_live_nautilus.py's _check_live_feed_coverage
+        the same way test_live_shutdown_persistence.py does."""
+        import importlib
+        import sys as _sys
+        from pathlib import Path as _Path
+
+        repo_root = _Path(__file__).resolve().parents[2]
+        scripts_dir = repo_root / "scripts"
+        added = []
+        for p in (str(repo_root), str(scripts_dir)):
+            if p not in _sys.path:
+                _sys.path.insert(0, p)
+                added.append(p)
+        try:
+            mod = importlib.import_module("run_live_nautilus")
+        finally:
+            for p in added:
+                _sys.path.remove(p)
+        return mod._check_live_feed_coverage
+
+    def _write_strategy_yaml(self, tmp_path, filename: str, body: str):
+        (tmp_path / filename).write_text(body, encoding="utf-8")
+
+    def test_normal_aggtrade_oi_strategy_passes_clean(self, tmp_path, caplog):
+        """A strategy whose conditions all resolve to fed sources must pass
+        with no exit and no warning."""
+        check = self._load_gate()
+        self._write_strategy_yaml(
+            tmp_path,
+            "clean_strategy.yaml",
+            """
+name: clean_strategy
+required_conditions:
+  - module: general
+    indicator: price_above_vwap
+    operator: "=="
+    value: true
+    description: "price above vwap"
+  - module: general
+    indicator: oi_current
+    operator: ">"
+    value: 0
+    description: "oi positive"
+optional_conditions:
+  min_required: 1
+  conditions:
+    - module: orderflow
+      indicator: cvd_5m
+      operator: ">"
+      value: 0
+      description: "cvd positive"
+exit_conditions:
+  - module: general
+    indicator: ohlcv_close
+    operator: "<"
+    value: 0
+    description: "never"
+direction: "LONG"
+stop_loss:
+  type: "fixed_pct"
+  value: 0.5
+""",
+        )
+        # Must not raise SystemExit.
+        check("clean_strategy", str(tmp_path))
+
+    _DEAD_STRATEGY_YAML = """
+name: dead_strategy
+required_conditions:
+  - module: general
+    indicator: price_above_vwap
+    operator: "=="
+    value: true
+    description: "price above vwap"
+  - module: depth
+    indicator: dom_imbalance_pct
+    operator: ">"
+    value: 0.5
+    description: "dom imbalance (depth — no live producer)"
+exit_conditions:
+  - module: general
+    indicator: ohlcv_close
+    operator: "<"
+    value: 0
+    description: "never"
+direction: "LONG"
+stop_loss:
+  type: "fixed_pct"
+  value: 0.5
+"""
+
+    def test_required_condition_on_unfed_source_errors_but_proceeds_by_default(
+        self, tmp_path, caplog, monkeypatch
+    ):
+        """A REQUIRED condition on a depth-only indicator (no live producer) is
+        dead-on-arrival, but by DEFAULT the gate logs a loud ERROR and PROCEEDS
+        (does not block launch — several shipped strategies legitimately carry a
+        required depth condition, and blocking the flagship on a MEDIUM
+        diagnostic would be a disproportionate surprise)."""
+        import logging as _logging
+
+        monkeypatch.delenv("RTB_STRICT_LIVE_FEED_COVERAGE", raising=False)
+        check = self._load_gate()
+        self._write_strategy_yaml(tmp_path, "dead_strategy.yaml", self._DEAD_STRATEGY_YAML)
+        with caplog.at_level(_logging.ERROR, logger="live.feed_coverage"):
+            # Must NOT raise — default proceeds with a loud error.
+            check("dead_strategy", str(tmp_path))
+        assert any(
+            "dom_imbalance_pct" in r.getMessage() and "NEVER generate" in r.getMessage()
+            for r in caplog.records
+        ), "required-unfed must emit a loud ERROR naming the offending indicator"
+
+    def test_required_condition_on_unfed_source_exits_in_strict_mode(
+        self, tmp_path, monkeypatch
+    ):
+        """With RTB_STRICT_LIVE_FEED_COVERAGE=1 the gate hard-fails (exit 2) on a
+        dead-on-arrival strategy — the opt-in fail-closed posture."""
+        monkeypatch.setenv("RTB_STRICT_LIVE_FEED_COVERAGE", "1")
+        check = self._load_gate()
+        self._write_strategy_yaml(tmp_path, "dead_strategy.yaml", self._DEAD_STRATEGY_YAML)
+        with pytest.raises(SystemExit) as exc_info:
+            check("dead_strategy", str(tmp_path))
+        assert exc_info.value.code == 2
+
+    def test_optional_condition_on_unfed_source_warns_but_proceeds(self, tmp_path, caplog):
+        """A strategy with only an OPTIONAL condition on an unfed source must
+        NOT exit — it should warn and let startup proceed."""
+        import logging as _logging
+
+        check = self._load_gate()
+        self._write_strategy_yaml(
+            tmp_path,
+            "degraded_strategy.yaml",
+            """
+name: degraded_strategy
+required_conditions:
+  - module: general
+    indicator: price_above_vwap
+    operator: "=="
+    value: true
+    description: "price above vwap"
+optional_conditions:
+  min_required: 1
+  conditions:
+    - module: depth
+      indicator: wall_bid_strength
+      operator: ">"
+      value: 0.5
+      description: "wall strength (depth — no live producer)"
+exit_conditions:
+  - module: general
+    indicator: ohlcv_close
+    operator: "<"
+    value: 0
+    description: "never"
+direction: "LONG"
+stop_loss:
+  type: "fixed_pct"
+  value: 0.5
+""",
+        )
+        with caplog.at_level(_logging.WARNING, logger="live.feed_coverage"):
+            # Must NOT raise SystemExit — only warns.
+            check("degraded_strategy", str(tmp_path))
+        assert any(
+            "wall_bid_strength" in rec.message and "degraded_strategy" in rec.message
+            for rec in caplog.records
+        )
+
+    def test_timeframe_suffix_resolution_matches_trigger_evaluator(self, tmp_path):
+        """A condition with a timeframe field must resolve
+        '{indicator}_{timeframe}' exactly like TriggerEvaluator does — proven
+        via naked_vpoc (bare -> aggTrade) vs naked_vpoc + timeframe='5m'
+        (-> bar_close_5m, still fed, must NOT exit)."""
+        check = self._load_gate()
+        self._write_strategy_yaml(
+            tmp_path,
+            "tf_strategy.yaml",
+            """
+name: tf_strategy
+required_conditions:
+  - module: general
+    indicator: naked_vpoc
+    timeframe: "5m"
+    operator: ">"
+    value: 0
+    description: "naked vpoc bar-close variant"
+exit_conditions:
+  - module: general
+    indicator: ohlcv_close
+    operator: "<"
+    value: 0
+    description: "never"
+direction: "LONG"
+stop_loss:
+  type: "fixed_pct"
+  value: 0.5
+""",
+        )
+        # Must not raise — bar_close_5m is in LIVE_FED_SOURCES.
+        check("tf_strategy", str(tmp_path))

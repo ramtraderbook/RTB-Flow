@@ -77,6 +77,25 @@ class ExecutionGate:
         max_leverage:         Maximum leverage allowed per order.
         session_start_equity: Equity at session start (for daily-loss calculation).
         _tripped:             Internal kill-switch latch (set to True on daily-loss breach).
+
+    G17 (documentation-only, do NOT collapse this to a single flag): `enabled`
+    and `_tripped` are BOTH intentionally maintained, even though a trip
+    always sets `enabled=False` alongside `_tripped=True`. This is
+    defense-in-depth, not redundancy:
+      - `allow_entry` blocks on EITHER flag (step 1 checks `enabled`, step 2
+        checks `_tripped`) — so a gate that starts disabled (`enabled=False`,
+        `_tripped=False`, e.g. before manual arming) is blocked for the SAME
+        reason path as a post-trip gate, without needing a trip to have
+        occurred.
+      - `allow_exit` needs to tell the two apart: after a trip, `enabled` is
+        deliberately forced False (to hard-block new entries), but exits must
+        still be allowed so a losing position can be flattened — so
+        `allow_exit` checks `_tripped` FIRST and treats it as an override that
+        re-allows exit despite `enabled=False`, while `enabled=False` with
+        `_tripped` still False (a plain disabled/not-yet-armed gate) blocks
+        exit too. Deleting `_tripped` and inferring "was this a trip" purely
+        from `enabled` would make that exit-vs-disabled distinction
+        unrecoverable.
     """
 
     enabled: bool = False

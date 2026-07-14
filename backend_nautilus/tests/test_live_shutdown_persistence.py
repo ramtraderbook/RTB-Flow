@@ -307,6 +307,81 @@ def test_flush_live_snapshot_now_noop_when_callback_none():
     yss.YAMLSignalStrategy._flush_live_snapshot_now(fake_self)
 
 
+# ── G16 (fix/live-order-lifecycle-r1) — late publisher iteration cannot
+# overwrite the final offline snapshot ─────────────────────────────────────
+#
+# Pre-fix: main()'s shutdown does publisher.stop(); publisher.join(timeout=2.0)
+# then write_final_snapshot(). If a run()-loop iteration is still inside
+# _build_snapshot() when stop() fires and takes longer than the 2s join
+# timeout, join() returns anyway (timed out, not joined), write_final_snapshot()
+# persists status="offline" FIRST, and the still-running publisher iteration
+# then finishes and writes its own (stale) status="running" snapshot LAST —
+# silently discarding the authoritative final marker. The fix: run()'s loop
+# re-checks `_stop_event` right after building the snapshot (which can be
+# slow) and right before writing it, and skips the write if stop() already
+# fired — regardless of how long the build took or whether join() already
+# timed out.
+
+
+def test_late_publisher_iteration_does_not_overwrite_final_snapshot(rln, tmp_path):
+    """Simulates the exact G16 race: a publisher run()-loop iteration is deep
+    inside a slow _build_snapshot() when stop() is called and the join()
+    times out. Once the slow build finally completes, the loop's own write
+    must be skipped (stop was signaled), so a subsequently-written final
+    offline snapshot is never clobbered by a stale 'running' write that
+    lands after it."""
+    snapshot_path = tmp_path / "snapshot.json"
+    ledger = [{"id": 1, "pnl_net": 10.0, "duration_seconds": 60}]
+    publisher = _make_publisher(rln, snapshot_path, ledger)
+
+    import threading as _threading
+
+    build_started = _threading.Event()
+    release_build = _threading.Event()
+    real_build_snapshot = publisher._build_snapshot
+
+    def _slow_build_snapshot():
+        build_started.set()
+        # Block here until the test explicitly releases it — simulates a
+        # _build_snapshot() call that outlives the 2s join() timeout.
+        release_build.wait(timeout=5.0)
+        return real_build_snapshot()
+
+    publisher._build_snapshot = _slow_build_snapshot
+
+    publisher.start()
+    assert build_started.wait(timeout=2.0), "publisher never entered _build_snapshot()"
+
+    # main()'s shutdown sequence: stop() first, then a join() that (in the
+    # real race) times out because the build is still blocked.
+    publisher.stop()
+    publisher.join(timeout=0.2)
+    assert publisher.is_alive(), "test setup: publisher must still be blocked in the slow build"
+
+    # main()'s finally block proceeds anyway and persists the authoritative
+    # final snapshot — this is the "join() timed out" branch of the race.
+    ledger.append({"id": 2, "pnl_net": -12.5, "duration_seconds": 300})
+    publisher.write_final_snapshot()
+
+    data = json.loads(snapshot_path.read_text(encoding="utf-8"))
+    assert data["status"] == "offline"
+    assert [t["id"] for t in data["trade_history"]] == [1, 2]
+
+    # NOW let the slow, stale, in-flight run()-loop iteration finish. Before
+    # the G16 fix this would _atomic_write_json a status="running" snapshot,
+    # clobbering the offline one written above.
+    release_build.set()
+    publisher.join(timeout=5.0)
+    assert not publisher.is_alive(), "publisher thread must have exited"
+
+    final_data = json.loads(snapshot_path.read_text(encoding="utf-8"))
+    assert final_data["status"] == "offline", (
+        "a late/slow publisher iteration overwrote the authoritative final "
+        "offline snapshot with a stale 'running' one — G16 regression"
+    )
+    assert [t["id"] for t in final_data["trade_history"]] == [1, 2]
+
+
 def test_flush_live_snapshot_now_swallows_callback_exception():
     import importlib
     from types import SimpleNamespace
