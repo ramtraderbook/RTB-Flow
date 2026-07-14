@@ -468,6 +468,95 @@ class TestExecutionGateLeverage:
         )
 
 
+class TestPartialCloseTripsKillSwitch:
+    """F-B2 (RONDA 2): a large realized loss booked entirely on a partial
+    close (TP1/TP2 leg) must trip the kill-switch promptly via
+    `_record_native_partial_close`, not wait for the next `allow_entry`."""
+
+    def test_partial_close_loss_past_max_daily_loss_trips_gate(self) -> None:
+        from types import SimpleNamespace
+        from backend_nautilus.live.execution_gate import ExecutionGate
+        from backend_nautilus.backtest.config import BacktestConfig
+        from backend_nautilus.registry.adapter import RegistryAdapter
+        from backend_nautilus.signals.yaml_signal_strategy import (
+            YAMLSignalStrategy,
+            YAMLSignalStrategyConfig,
+        )
+
+        gate = ExecutionGate(
+            enabled=True,
+            dry_run=False,
+            max_position_usdt=500.0,
+            max_daily_loss_usdt=50.0,
+            session_start_equity=1_000.0,
+        )
+        cfg = BacktestConfig(strategy_file="", initial_capital=1_000.0, leverage=5)
+        strategy = YAMLSignalStrategy(
+            YAMLSignalStrategyConfig(
+                strategies_dir=_STRATEGIES_DIR,
+                registry=RegistryAdapter(),
+                backtest_config=cfg,
+                execution_mode="nautilus_trade_fill",
+                execution_gate=gate,
+            )
+        )
+        strategy._native_submitted_client_ids.update({"CID-ENTRY", "CID-EXIT"})
+
+        # Open a position (entry equity stays at 1000.0 until a close books PnL).
+        strategy.on_order_filled(
+            SimpleNamespace(
+                ts_event=1_773_148_200_000_000_000,
+                client_order_id="CID-ENTRY",
+                order_id="OID-1",
+                position_id="POS-1",
+                order_side="BUY",
+                last_px=50_000.0,
+                last_qty=0.20,
+                commission=0.04,
+            )
+        )
+        assert gate._tripped is False
+
+        # TP1 partial fill, then PositionChanged confirms a losing partial
+        # close of -60 USDT — past max_daily_loss_usdt=50 relative to the
+        # 1000.0 session_start_equity baseline.
+        strategy._pending_native_exit_reason = "take_profit_1"
+        strategy._pending_native_exit = {
+            "intended_price": 49_700.0,
+            "exit_price": 49_700.0,
+            "intended_time": 1_773_148_250_000_000_000,
+            "close_pct": 50.0,
+        }
+        strategy.on_order_filled(
+            SimpleNamespace(
+                ts_event=1_773_148_250_000_000_000,
+                client_order_id="CID-EXIT",
+                order_id="OID-2",
+                position_id="POS-1",
+                order_side="SELL",
+                last_px=49_700.0,
+                last_qty=0.10,
+                commission=0.02,
+            )
+        )
+        strategy.on_position_changed(
+            SimpleNamespace(
+                ts_event=1_773_148_300_000_000_000,
+                position_id="POS-1",
+                signed_qty=0.10,
+                avg_px_close=49_700.0,
+                realized_pnl=-60.0,
+            )
+        )
+
+        assert strategy._native_current_equity == 940.0
+        assert gate._tripped is True, (
+            "kill-switch must trip immediately after a losing partial close, "
+            "not wait for the next allow_entry() call"
+        )
+        assert gate.enabled is False
+
+
 class TestAssertTestnetSafe:
 
     def test_assert_testnet_safe_passes_testnet(self) -> None:

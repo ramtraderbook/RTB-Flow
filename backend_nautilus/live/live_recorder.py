@@ -38,17 +38,22 @@ G8 hardening — append-only shards (bounded per-flush cost):
   session later rolls past that date's UTC midnight.
 
 Reconnect dedup: bounded (set + FIFO deque) — drops exact trade_id repeats within
-the eviction window. Additionally hardened (G13) with a monotonic high-watermark:
-Binance aggTrade IDs are strictly increasing 64-bit integers per symbol (contract
-of the exchange API), so any incoming trade_id <= the highest integer trade_id
-ever seen this session can never be a genuinely NEW trade — it can only be a
-replayed OLD id that has scrolled outside the bounded set/deque window. That
-watermark check is skipped (falls back to set-only dedup, i.e. today's behavior)
-whenever trade_id does not parse as an int — which is always true for synthetic
-test fixtures using string ids like "T0", so it never affects test/backtest paths
-and only activates on the real live feed. Intentionally preserves ticks with
-identical (ts, price, qty, side) but different trade_ids: legitimate same-value
-trades occur in live streams.
+the eviction window. Intentionally preserves ticks with identical (ts, price,
+qty, side) but different trade_ids: legitimate same-value trades occur in live
+streams.
+
+F-B1 (RONDA 2, post-Judgment-Day): a prior monotonic high-watermark hardening
+(G13 — dropping any incoming trade_id <= the highest integer trade_id ever
+seen this session) was REMOVED. It assumed Binance aggTrade IDs are strictly
+increasing 64-bit integers with no reordering, but a real WS reconnect can
+redeliver a genuinely NEW tick slightly out of order relative to the running
+max — the watermark would then silently and PERMANENTLY drop a real, never-
+before-seen trade, indistinguishable from a benign dedup hit. That failure
+mode (losing real capture data) is strictly worse than the residual problem
+the watermark tried to solve: an occasional duplicate ROW surviving after a
+tick scrolls outside the bounded set/deque eviction window (LOW severity,
+acceptable — a rare duplicate row in the replay-parity capture, not lost
+data). Dedup is exact-trade_id-set only again; it never drops a distinct id.
 
 ADR-006: subscribe TradeTick inside TradingNode → same tick objects indicators consume
 ADR-007: non-blocking periodic flush + on_stop flush via ThreadPoolExecutor
@@ -137,11 +142,6 @@ class LiveTradeRecorder(Actor):
         # Bounded reconnect-dedup structures: O(1) lookup + FIFO eviction
         self._seen_ids_set: set[str] = set()
         self._seen_ids_deque: deque[str] = deque()
-        # G13: monotonic high-watermark hardening — highest integer trade_id seen
-        # this session. None until the first numeric trade_id arrives (real live
-        # feed); stays None for synthetic non-numeric ids (tests/backtest), which
-        # is the correct no-op fallback to today's set-only dedup.
-        self._max_trade_id_seen: Optional[int] = None
         # G8: append-only shard bookkeeping — per-date next shard sequence number
         # and the set of dates with shard(s) not yet merged into the canonical
         # DataLoader-readable {date}.parquet file.
@@ -281,36 +281,8 @@ class LiveTradeRecorder(Actor):
         if trade_id in self._seen_ids_set:
             return
 
-        # G13: monotonic high-watermark hardening. Binance aggTrade ids are
-        # strictly increasing per symbol, so a genuinely NEW trade always has
-        # trade_id > every id seen so far. If trade_id_int <= the highest id
-        # ever seen, this cannot be new — it is a replayed OLD id that already
-        # scrolled outside the bounded set/deque eviction window below. Falls
-        # back to a no-op (None) for non-numeric ids, which never drops a real
-        # tick and matches today's behavior for synthetic test/backtest ids.
-        try:
-            trade_id_int: Optional[int] = int(trade_id)
-        except (TypeError, ValueError):
-            trade_id_int = None
-
-        if (
-            trade_id_int is not None
-            and self._max_trade_id_seen is not None
-            and trade_id_int <= self._max_trade_id_seen
-        ):
-            logger.debug(
-                "LiveTradeRecorder: dropping stale replayed trade_id=%s "
-                "(max seen=%s, outside dedup eviction window)",
-                trade_id, self._max_trade_id_seen,
-            )
-            return
-
         self._seen_ids_set.add(trade_id)
         self._seen_ids_deque.append(trade_id)
-        if trade_id_int is not None and (
-            self._max_trade_id_seen is None or trade_id_int > self._max_trade_id_seen
-        ):
-            self._max_trade_id_seen = trade_id_int
 
         # Evict oldest half when the bounded set overflows
         if len(self._seen_ids_set) > self._DEDUP_MAX:
@@ -372,6 +344,12 @@ class LiveTradeRecorder(Actor):
 
         orphan_dates: set[str] = set()
         for fname in os.listdir(self._capture_dir):
+            # F-A3: `fname.endswith(".parquet")` also naturally excludes any
+            # `{date}.partNNNN.parquet.merged` marker left by a prior merge's
+            # commit-point rename (see `_merge_day_shards`) — those shards
+            # were already durably folded into their canonical file and must
+            # NEVER be picked up here again, or their rows would be
+            # duplicated in the canonical file.
             if ".part" not in fname or not fname.endswith(".parquet"):
                 continue
             date_str = fname.split(".part", 1)[0]
@@ -515,12 +493,33 @@ class LiveTradeRecorder(Actor):
         same rows, same mergesort-stable ascending timestamp order.
 
         SAFETY: atomic tmp+os.replace publish of the merged canonical file.
-        Shards are only deleted AFTER the canonical file is durably published,
-        and only cleared from _pending_shard_dates after that same point — if
-        this raises partway through, shards remain on disk and this date stays
-        in _pending_shard_dates so the NEXT finalize retries the merge from
-        scratch (idempotent: no row is ever double-counted, since a shard is
-        never deleted before its rows are durably in the canonical file).
+        Shards are only cleared from _pending_shard_dates AFTER the canonical
+        file is durably published — if this raises partway through, shards
+        remain on disk (unrenamed) and this date stays in _pending_shard_dates
+        so the NEXT finalize retries the merge from scratch.
+
+        F-A3 (RONDA 2, post-Judgment-Day) crash-safety fix: consumption of a
+        shard is now a two-step commit, not a single best-effort delete.
+          1. COMMIT POINT (must be crash-safe): each shard already folded into
+             the just-published canonical file is atomically RENAMED to
+             `{shard_path}.merged` via `os.replace`. A `.merged` suffix is
+             NEVER matched by the orphan-shard glob (`_recover_orphan_shards`)
+             nor by this method's own `shard_paths` glob below — both require
+             an exact `.parquet` suffix — so once the rename succeeds, that
+             shard can NEVER be re-folded into the canonical file again, even
+             if the process crashes immediately afterward (before the sweep
+             below ever runs).
+          2. Best-effort cosmetic sweep: the now-harmless `.merged` file is
+             deleted. Its rows are already durably committed via step 1, so a
+             failure here (Windows AV/indexer file locks are realistic) is
+             cosmetic only — a stray `.merged` file can never cause duplicate
+             rows on a future load or merge.
+        Invariant: a shard already folded into the canonical file can never be
+        re-merged, even across a crash (or a locked-file delete failure)
+        between canonical publish and shard cleanup — unlike the prior
+        best-effort `os.remove(shard_path)`, which left the shard under its
+        ORIGINAL `.parquet` name (still matched by both globs) on any
+        interruption, risking silent row duplication on the next merge.
         """
         shard_paths = sorted(
             os.path.join(self._capture_dir, fname)
@@ -576,13 +575,35 @@ class LiveTradeRecorder(Actor):
         os.replace(tmp_path, canonical_path)  # atomic publish of the canonical file
 
         for shard_path in shard_paths:
+            merged_marker = shard_path + ".merged"
             try:
-                os.remove(shard_path)
+                # F-A3 commit point: rename FIRST (never delete-then-rename).
+                # Once this succeeds, the shard is permanently immune to
+                # reprocessing by any future merge/orphan-recovery pass.
+                os.replace(shard_path, merged_marker)
+            except OSError as exc:
+                # Rename itself failed (e.g. locked file) — the shard's rows
+                # are already durably in the canonical file above, but the
+                # shard is STILL under its original ".parquet" name and could
+                # be reprocessed by a future merge. Not silently swallowed:
+                # log loudly so this residual risk is visible/investigable.
+                logger.error(
+                    "LiveTradeRecorder: failed to mark shard %s as merged "
+                    "after its rows were durably committed to %s — shard "
+                    "left under its original name and may be reprocessed "
+                    "on a future merge: %s",
+                    shard_path, canonical_path, exc,
+                )
+                continue
+            # Best-effort cosmetic cleanup of the now-harmless `.merged`
+            # marker. Its rows are already committed via the rename above,
+            # so a delete failure here (AV/indexer lock) is purely cosmetic —
+            # it is never matched by the canonical "{date}.parquet" name nor
+            # by any shard-glob (both require an exact ".parquet" suffix), so
+            # it can never cause duplicate rows on a future load or merge.
+            try:
+                os.remove(merged_marker)
             except OSError:
-                # Best-effort cleanup: a stray shard file is harmless — its
-                # rows are already durably in the canonical file above, and it
-                # is never matched by the exact "{date}.parquet" name DataLoader
-                # reads, so it cannot cause duplicate rows on the next load.
                 pass
 
         self._pending_shard_dates.discard(date_str)

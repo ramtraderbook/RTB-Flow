@@ -1051,13 +1051,47 @@ def _check_live_feed_coverage(strategy_name: str, strategies_dir: str) -> None:
             )
             sys.exit(2)
 
-    if optional_unfed:
+    # JD RONDA 2 (F-A5): an N-of-M optional block is ALSO dead-on-arrival when
+    # fewer than `min_required` of its conditions can ever be fed live — the
+    # N-of-M gate can then never be satisfied, which (with the required block)
+    # means permanent HOLD, exactly like a required-unfed condition. Route that
+    # case through the SAME loud-ERROR/strict-exit path, not the softer "degraded"
+    # warning (whose "can still enter via other optional conditions" claim is
+    # false here).
+    opt_block = getattr(strategy, "optional_conditions", None)
+    min_required = int(getattr(opt_block, "min_required", 0) or 0) if opt_block is not None else 0
+    fed_optional_count = len(optional_indicators) - len(optional_unfed)
+    optional_block_unsatisfiable = (
+        min_required > 0
+        and len(optional_indicators) > 0
+        and fed_optional_count < min_required
+    )
+
+    if optional_block_unsatisfiable:
+        pairs = ", ".join(f"{ind!r} (source={src!r})" for ind, src in optional_unfed)
+        msg = (
+            f"strategy '{strategy_name}' requires {min_required} of "
+            f"{len(optional_indicators)} OPTIONAL conditions, but only "
+            f"{fed_optional_count} of them can be fed live — the N-of-M optional "
+            f"gate can NEVER reach {min_required}, so the strategy can NEVER "
+            f"generate an entry live (permanent HOLD). Unfed optional(s): {pairs}. "
+            f"Live-fed sources today: {sorted(LIVE_FED_SOURCES)}."
+        )
+        logging.getLogger("live.feed_coverage").error("%s", msg)
+        print(f"ERROR: {msg}", file=sys.stderr)
+        if os.getenv("RTB_STRICT_LIVE_FEED_COVERAGE", "").strip().lower() in ("1", "true", "yes"):
+            print(
+                "RTB_STRICT_LIVE_FEED_COVERAGE is set — refusing to launch a "
+                "dead-on-arrival strategy.",
+                file=sys.stderr,
+            )
+            sys.exit(2)
+    elif optional_unfed:
         pairs = ", ".join(f"{ind!r} (source={src!r})" for ind, src in optional_unfed)
         logging.getLogger("live.feed_coverage").warning(
             "strategy '%s' has OPTIONAL condition(s) depending on a source with "
-            "no live producer today (degraded, not blocked — the strategy can "
-            "still enter via required_conditions or other optional conditions): "
-            "%s",
+            "no live producer today (degraded, not blocked — enough OTHER optional "
+            "conditions remain fed to still reach min_required): %s",
             strategy_name, pairs,
         )
 
@@ -2947,23 +2981,24 @@ class _PublisherThread(threading.Thread):
         # failure (or no node reference) silently no-ops and the
         # operator-capital baseline stays in effect (fail-safe — this can
         # only ever make the baseline MORE accurate, never regress it).
-        if (
-            _is_real_lane
-            and real_account is not None
-            and not self._kill_switch_reanchor_attempted
-            and self._node is not None
-        ):
-            self._kill_switch_reanchor_attempted = True
-            try:
-                self._node.kernel.loop.call_soon_threadsafe(
-                    self._reanchor_kill_switch_baseline,
-                )
-            except Exception as exc:
-                self._log.warning(
-                    "Could not schedule kill-switch baseline re-anchor: %s "
-                    "— keeping the operator-capital baseline (fail-safe).",
-                    exc,
-                )
+        # DISABLED (JD RONDA 2, fix/live-order-lifecycle-r1): the venue-equity
+        # re-anchor is a FRAME-MIXING hazard and is intentionally NOT wired.
+        # `reanchor_session_start_equity` would set `session_start_equity` to the
+        # VENUE-frame equity, but the daily-loss comparison subtracts
+        # `_native_current_equity` — the strategy's INTERNAL ledger seeded from
+        # `--capital`, never re-seeded from the venue. Mixing the two frames
+        # breaks the switch in BOTH directions: with a typical testnet faucet
+        # balance (venue >> --capital) `session_loss = venue - internal` clears
+        # `max_daily_loss` on the first check → INSTANT spurious trip (sticky
+        # across restarts, bricks the lane); with venue < --capital, protection
+        # is silently LOWERED. Correctly anchoring to venue equity requires
+        # re-seeding BOTH sides of the subtraction into the venue frame AND
+        # validating against a real testnet session (Default-B) — a deferred
+        # follow-up. Until then the operator-capital baseline (internally
+        # consistent with `_native_current_equity`) is the fail-safe default.
+        # The G6-a post-close trip (execution_gate.check_daily_loss_and_maybe_trip)
+        # is unaffected — it is same-frame and remains active.
+        self._kill_switch_reanchor_attempted = True  # never schedule the re-anchor
 
         if real_account is not None:
             account_status = {
@@ -3794,6 +3829,7 @@ class _StalePositionWatchdogThread(threading.Thread):
         self._log = logging.getLogger("live.stale_position_watchdog")
         # Observability, mirroring the flatten watcher's counters.
         self.fired_count: int = 0
+        self.flatten_error_count: int = 0
         self.last_result: Optional[str] = None
         self.last_error: Optional[str] = None
         self.last_stale_age_s: Optional[float] = None
@@ -3824,10 +3860,23 @@ class _StalePositionWatchdogThread(threading.Thread):
             self.last_result = "ok"
             self.last_error = None
         except Exception as exc:
+            # JD RONDA 2 fix (fix/live-order-lifecycle-r1): a raised
+            # close_all_positions() means the position may STILL be OPEN — and
+            # this is precisely the scenario that made aggTrade stale (a
+            # connectivity incident). If we left `_flatten_in_flight` armed
+            # (it is only otherwise cleared when the position is observed FLAT),
+            # `check_once` would early-return on every subsequent poll and the
+            # position would run UNMANAGED forever — the exact failure mode this
+            # watchdog exists to prevent. Clear the guard so the watchdog RETRIES
+            # on the next poll tick (bounded by the poll interval) while the
+            # position stays open and stale.
+            self._flatten_in_flight = False
+            self.flatten_error_count += 1
             self._log.error(
                 "close_all_positions() raised during stale-position "
-                "force-flatten — position may still be OPEN: %s",
-                exc, exc_info=True,
+                "force-flatten — position may still be OPEN; clearing the "
+                "in-flight guard to RETRY on the next poll tick (failures=%d): %s",
+                self.flatten_error_count, exc, exc_info=True,
             )
             self.last_result = "error"
             self.last_error = str(exc)
@@ -3873,8 +3922,15 @@ class _StalePositionWatchdogThread(threading.Thread):
             # tick while the position stays open (async fill takes time).
             return False
 
-        now_ms = time.time() * 1000.0
-        age_s = freshness_tracker.get_age_seconds("aggTrade", now_ms)
+        # JD RONDA 2 (fix/live-order-lifecycle-r1): measure staleness age
+        # LOCAL-vs-LOCAL via the freshness tracker's wall-clock receive stamp,
+        # NOT `wall_now - exchange_ts`. The prior `get_age_seconds("aggTrade",
+        # time.time()*1000)` subtracted an EXCHANGE-embedded ts from a local
+        # wall-clock, so a local-clock offset (broken NTP / VM drift) biased the
+        # age directly and could spuriously force-flatten a healthy position.
+        # get_agg_wall_age_seconds() stamps and reads in the same local clock,
+        # so any constant offset cancels.
+        age_s = freshness_tracker.get_agg_wall_age_seconds()
         if age_s is None:
             # Never touched yet (should not happen once ticks have flowed at
             # least once) — nothing to compare against, no-op.

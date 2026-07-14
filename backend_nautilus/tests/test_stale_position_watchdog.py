@@ -58,7 +58,7 @@ class TestFiresOnlyWhenLiveStaleAndOpen:
     def test_fires_when_position_open_and_critically_stale(self):
         ft = FreshnessTracker()
         t0_ms = 1_000_000_000.0
-        ft.touch("aggTrade", t0_ms)
+        ft._last_agg_touch_wall_ms = t0_ms  # JD R2: wall-clock receive stamp the watchdog reads
 
         strategy = _make_strategy(live_mode=True, has_position=True, freshness_tracker=ft)
         node = _make_node()
@@ -82,7 +82,7 @@ class TestFiresOnlyWhenLiveStaleAndOpen:
     def test_does_not_fire_before_threshold(self):
         ft = FreshnessTracker()
         t0_ms = 1_000_000_000.0
-        ft.touch("aggTrade", t0_ms)
+        ft._last_agg_touch_wall_ms = t0_ms  # JD R2: wall-clock receive stamp the watchdog reads
 
         strategy = _make_strategy(live_mode=True, has_position=True, freshness_tracker=ft)
         node = _make_node()
@@ -138,7 +138,7 @@ class TestIdempotent:
     def test_does_not_refire_while_still_stale_and_in_flight(self):
         ft = FreshnessTracker()
         t0_ms = 1_000_000_000.0
-        ft.touch("aggTrade", t0_ms)
+        ft._last_agg_touch_wall_ms = t0_ms  # JD R2: wall-clock receive stamp the watchdog reads
 
         strategy = _make_strategy(live_mode=True, has_position=True, freshness_tracker=ft)
         node = _make_node()
@@ -167,7 +167,7 @@ class TestIdempotent:
         trigger a fresh defensive flatten."""
         ft = FreshnessTracker()
         t0_ms = 1_000_000_000.0
-        ft.touch("aggTrade", t0_ms)
+        ft._last_agg_touch_wall_ms = t0_ms  # JD R2: wall-clock receive stamp the watchdog reads
 
         strategy = _make_strategy(live_mode=True, has_position=True, freshness_tracker=ft)
         node = _make_node()
@@ -197,11 +197,79 @@ class TestIdempotent:
         assert watchdog.fired_count == 2
 
 
+class TestClockSkewImmunity:
+    def test_uses_wall_receive_age_not_exchange_ts(self):
+        """JD R2 (F-A4): the watchdog measures staleness LOCAL-vs-LOCAL via the
+        wall-clock receive stamp, NOT wall_now minus the EXCHANGE-embedded ts.
+        A FRESH wall stamp with a wildly-OLD exchange ts touch must NOT fire —
+        proving a local-clock offset vs exchange time can't spuriously
+        force-flatten a healthy position."""
+        ft = FreshnessTracker()
+        # Exchange-ts touch is ancient (would look ~1000s stale under the old
+        # wall_now - exchange_ts math), but the LOCAL receive stamp is fresh.
+        ft.touch("aggTrade", 1_000_000_000.0)
+        import time as _time
+        now_ms = _time.time() * 1000.0
+        ft._last_agg_touch_wall_ms = now_ms - 5_000.0  # only 5s ago, well under 120s
+
+        strategy = _make_strategy(live_mode=True, has_position=True, freshness_tracker=ft)
+        node = _make_node()
+        watchdog = runner._StalePositionWatchdogThread(
+            node, strategy, instrument_id="BTCUSDT-PERP.BINANCE", stale_threshold_s=120.0,
+        )
+        assert watchdog.check_once() is False
+        assert watchdog.fired_count == 0
+
+
+class TestRetryOnFlattenError:
+    def test_flatten_exception_clears_in_flight_guard_for_retry(self):
+        """JD R2 (F-A2): if close_all_positions() RAISES (plausible during the
+        very connectivity incident that made aggTrade stale), the position may
+        still be OPEN — _run_flatten_and_capture must clear the in-flight guard
+        so the watchdog RETRIES on the next poll instead of latching disarmed
+        forever (which would leave the position unmanaged, the exact failure
+        this watchdog exists to prevent).
+
+        NOTE: in production `call_soon_threadsafe` dispatches
+        `_run_flatten_and_capture` ASYNCHRONOUSLY — it runs AFTER check_once has
+        already set `_flatten_in_flight=True` — so the guard-clear here is the
+        durable post-condition. We exercise `_run_flatten_and_capture` directly
+        (rather than through the synchronous test node) to model that ordering
+        faithfully."""
+        strategy = _make_strategy(live_mode=True, has_position=True)
+
+        def _boom(*_a, **_k):
+            raise RuntimeError("venue unreachable")
+        strategy.close_all_positions = _boom  # type: ignore[assignment]
+        node = _make_node()
+        watchdog = runner._StalePositionWatchdogThread(
+            node, strategy, instrument_id="BTCUSDT-PERP.BINANCE", stale_threshold_s=120.0,
+        )
+
+        # Simulate the post-schedule state check_once leaves behind.
+        watchdog._flatten_in_flight = True
+        watchdog._run_flatten_and_capture("BTCUSDT-PERP.BINANCE")
+
+        assert watchdog.last_result == "error"
+        assert watchdog.last_error is not None
+        assert watchdog.flatten_error_count == 1
+        # The guard is cleared → the next poll can retry while still stale+open.
+        assert watchdog._flatten_in_flight is False
+
+        # A successful retry does NOT clear the guard (that only happens when the
+        # position is later observed flat) — it stays armed to avoid spamming.
+        strategy.close_all_positions = lambda *_a, **_k: None  # type: ignore[assignment]
+        watchdog._flatten_in_flight = True
+        watchdog._run_flatten_and_capture("BTCUSDT-PERP.BINANCE")
+        assert watchdog.last_result == "ok"
+        assert watchdog._flatten_in_flight is True
+
+
 class TestInertInBacktest:
     def test_live_mode_false_never_fires(self):
         ft = FreshnessTracker()
         t0_ms = 1_000_000_000.0
-        ft.touch("aggTrade", t0_ms)
+        ft._last_agg_touch_wall_ms = t0_ms  # JD R2: wall-clock receive stamp the watchdog reads
 
         strategy = _make_strategy(live_mode=False, has_position=True, freshness_tracker=ft)
         node = _make_node()
@@ -258,7 +326,7 @@ class TestObservability:
     def test_last_stale_age_s_recorded(self):
         ft = FreshnessTracker()
         t0_ms = 1_000_000_000.0
-        ft.touch("aggTrade", t0_ms)
+        ft._last_agg_touch_wall_ms = t0_ms  # JD R2: wall-clock receive stamp the watchdog reads
 
         strategy = _make_strategy(live_mode=True, has_position=True, freshness_tracker=ft)
         node = _make_node()
@@ -279,7 +347,7 @@ class TestObservability:
     def test_scheduling_failure_is_fail_closed_and_retryable(self):
         ft = FreshnessTracker()
         t0_ms = 1_000_000_000.0
-        ft.touch("aggTrade", t0_ms)
+        ft._last_agg_touch_wall_ms = t0_ms  # JD R2: wall-clock receive stamp the watchdog reads
 
         strategy = _make_strategy(live_mode=True, has_position=True, freshness_tracker=ft)
         node = MagicMock()

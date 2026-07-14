@@ -595,8 +595,11 @@ stop_loss:
         assert exc_info.value.code == 2
 
     def test_optional_condition_on_unfed_source_warns_but_proceeds(self, tmp_path, caplog):
-        """A strategy with only an OPTIONAL condition on an unfed source must
-        NOT exit — it should warn and let startup proceed."""
+        """A strategy whose optional block is STILL SATISFIABLE (enough OTHER
+        optional conditions are fed to reach min_required) but has an unfed
+        optional must NOT exit — it warns and proceeds. Here min_required=1 with
+        one FED optional (delta_positive → aggTrade) + one UNFED optional
+        (wall_bid_strength → depth): the gate can still reach 1 via the fed one."""
         import logging as _logging
 
         check = self._load_gate()
@@ -614,6 +617,11 @@ required_conditions:
 optional_conditions:
   min_required: 1
   conditions:
+    - module: orderflow
+      indicator: delta_positive
+      operator: "=="
+      value: true
+      description: "delta positive (aggTrade — fed)"
     - module: depth
       indicator: wall_bid_strength
       operator: ">"
@@ -632,12 +640,112 @@ stop_loss:
 """,
         )
         with caplog.at_level(_logging.WARNING, logger="live.feed_coverage"):
-            # Must NOT raise SystemExit — only warns.
+            # Must NOT raise SystemExit — only warns (still satisfiable).
             check("degraded_strategy", str(tmp_path))
         assert any(
             "wall_bid_strength" in rec.message and "degraded_strategy" in rec.message
+            and rec.levelname == "WARNING"
             for rec in caplog.records
         )
+
+    def test_unsatisfiable_optional_block_errors_but_proceeds_by_default(
+        self, tmp_path, caplog, monkeypatch
+    ):
+        """JD R2 (F-A5): when min_required exceeds the number of LIVE-FED optional
+        conditions, the N-of-M gate can NEVER be met → the strategy is
+        dead-on-arrival, exactly like a required-unfed condition. It must emit a
+        loud ERROR (not the softer 'degraded' WARNING) and, by default, PROCEED;
+        strict mode exits(2)."""
+        import logging as _logging
+
+        monkeypatch.delenv("RTB_STRICT_LIVE_FEED_COVERAGE", raising=False)
+        check = self._load_gate()
+        self._write_strategy_yaml(
+            tmp_path,
+            "dead_optional_strategy.yaml",
+            """
+name: dead_optional_strategy
+required_conditions:
+  - module: general
+    indicator: price_above_vwap
+    operator: "=="
+    value: true
+    description: "price above vwap"
+optional_conditions:
+  min_required: 2
+  conditions:
+    - module: orderflow
+      indicator: delta_positive
+      operator: "=="
+      value: true
+      description: "delta positive (aggTrade — fed)"
+    - module: depth
+      indicator: wall_bid_strength
+      operator: ">"
+      value: 0.5
+      description: "wall strength (depth — unfed)"
+exit_conditions:
+  - module: general
+    indicator: ohlcv_close
+    operator: "<"
+    value: 0
+    description: "never"
+direction: "LONG"
+stop_loss:
+  type: "fixed_pct"
+  value: 0.5
+""",
+        )
+        with caplog.at_level(_logging.ERROR, logger="live.feed_coverage"):
+            check("dead_optional_strategy", str(tmp_path))  # must NOT raise by default
+        assert any(
+            "can NEVER reach" in rec.getMessage() and rec.levelname == "ERROR"
+            for rec in caplog.records
+        ), "an unsatisfiable optional block must emit a loud ERROR"
+
+    def test_unsatisfiable_optional_block_exits_in_strict_mode(self, tmp_path, monkeypatch):
+        """Strict mode hard-fails (exit 2) on an unsatisfiable optional block."""
+        monkeypatch.setenv("RTB_STRICT_LIVE_FEED_COVERAGE", "1")
+        check = self._load_gate()
+        self._write_strategy_yaml(
+            tmp_path,
+            "dead_optional_strategy2.yaml",
+            """
+name: dead_optional_strategy2
+required_conditions:
+  - module: general
+    indicator: price_above_vwap
+    operator: "=="
+    value: true
+    description: "price above vwap"
+optional_conditions:
+  min_required: 2
+  conditions:
+    - module: orderflow
+      indicator: delta_positive
+      operator: "=="
+      value: true
+      description: "delta positive (aggTrade — fed)"
+    - module: depth
+      indicator: wall_bid_strength
+      operator: ">"
+      value: 0.5
+      description: "wall strength (depth — unfed)"
+exit_conditions:
+  - module: general
+    indicator: ohlcv_close
+    operator: "<"
+    value: 0
+    description: "never"
+direction: "LONG"
+stop_loss:
+  type: "fixed_pct"
+  value: 0.5
+""",
+        )
+        with pytest.raises(SystemExit) as exc_info:
+            check("dead_optional_strategy2", str(tmp_path))
+        assert exc_info.value.code == 2
 
     def test_timeframe_suffix_resolution_matches_trigger_evaluator(self, tmp_path):
         """A condition with a timeframe field must resolve

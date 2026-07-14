@@ -3365,6 +3365,10 @@ class YAMLSignalStrategy(Strategy):
             # but defer finalizing/splitting the ledger row until the order is
             # fully filled (avoids one bogus CLOSED row per slice).
             self._record_native_equity_snapshot(position)
+            # F-B2: an intermediate slice already booked its share of realized
+            # PnL into equity above — check the kill-switch now, don't wait
+            # for this leg's own finalize (which may be several slices away).
+            self._maybe_trip_gate_on_daily_loss()
             if position.get("quantity") is not None:
                 open_trade["remaining_quantity"] = position.get("quantity")
             return
@@ -3460,6 +3464,10 @@ class YAMLSignalStrategy(Strategy):
             }
         )
         self._record_native_equity_snapshot(position)
+        # F-B2/G6-a: a large realized loss booked entirely on this partial
+        # leg (e.g. a TP1/TP2 fill) must trip the kill-switch promptly here,
+        # not wait for the next entry's `allow_entry` check.
+        self._maybe_trip_gate_on_daily_loss()
 
         self._native_ledger.record_trade(remaining_trade)
         self._native_open_trade = remaining_trade
@@ -3756,22 +3764,8 @@ class YAMLSignalStrategy(Strategy):
             # losing CLOSE latches `_native_current_equity`, instead of
             # waiting for the NEXT entry attempt (`allow_entry`'s own
             # step-4 check is untouched — this is an ADDITIONAL, earlier
-            # trip trigger). `execution_gate` is only constructed on the
-            # live/testnet/mainnet lanes, so this is a no-op in backtest.
-            # Wrapped defensively: this must never crash the strategy's
-            # event-handling thread (fail-safe — an unexpected error here
-            # degrades to "did not trip early", not a live-strategy crash).
-            _gate = getattr(self._config, "execution_gate", None)
-            if _gate is not None:
-                try:
-                    _gate.check_daily_loss_and_maybe_trip(self._native_current_equity)
-                except Exception:
-                    logger.warning(
-                        "[gate] post-close daily-loss check raised — "
-                        "ignoring (fail-safe: never crash the strategy "
-                        "event thread)",
-                        exc_info=True,
-                    )
+            # trip trigger).
+            self._maybe_trip_gate_on_daily_loss()
             if trade_to_close is self._native_open_trade:
                 self._native_open_trade = None
             if trade_to_close is self._native_ledger_trade_pending_close:
@@ -4250,6 +4244,35 @@ class YAMLSignalStrategy(Strategy):
                 "drawdown_pct": drawdown_pct,
             }
         )
+
+    def _maybe_trip_gate_on_daily_loss(self) -> None:
+        """G6-a / F-B2: evaluate the daily-loss kill-switch immediately after
+        ANY event that has just booked realized PnL into
+        `_native_current_equity` — a full close (`on_position_closed`) OR a
+        partial close (`_record_native_partial_close`). A large realized loss
+        booked entirely on a TP1/TP2 partial leg must trip the switch here
+        instead of falling back to the NEXT entry's `allow_entry` check
+        (`allow_entry`'s own step-4 check is untouched — this is an
+        ADDITIONAL, earlier trip trigger for both close paths).
+
+        `execution_gate` is only constructed on the live/testnet/mainnet
+        lanes, so this is a no-op in backtest (gate is None). Wrapped
+        defensively: this must never crash the strategy's event-handling
+        thread (fail-safe — an unexpected error here degrades to "did not
+        trip early", not a live-strategy crash).
+        """
+        _gate = getattr(self._config, "execution_gate", None)
+        if _gate is None:
+            return
+        try:
+            _gate.check_daily_loss_and_maybe_trip(self._native_current_equity)
+        except Exception:
+            logger.warning(
+                "[gate] post-close daily-loss check raised — "
+                "ignoring (fail-safe: never crash the strategy "
+                "event thread)",
+                exc_info=True,
+            )
 
     def _update_mtm_drawdown(self, bar_low: float, bar_high: float) -> None:
         """R5-2: update the mark-to-market intra-trade drawdown from a 5m

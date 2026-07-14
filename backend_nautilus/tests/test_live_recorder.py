@@ -14,15 +14,22 @@ G8 (append-only shard hardening):
   8. test_finalize_merge_content_equivalence_to_full_buffer — merged canonical file after
      finalize() == sorted concatenation of everything buffered across periodic flushes.
 
-G13 (dedup high-watermark hardening):
-  9. test_dedup_watermark_rejects_stale_id_after_eviction_window — a numeric trade_id
-     evicted from the bounded set/deque window is still rejected on replay; a genuinely
-     new (higher) trade_id is still accepted.
+F-B1 (RONDA 2 — G13 high-watermark REMOVED, set-dedup-only reinstated):
+  9. test_set_dedup_never_drops_a_genuinely_new_out_of_order_id — a numeric
+     trade_id lower than one already seen (out-of-order redelivery after a
+     reconnect) is still ACCEPTED as long as it is not an exact repeat — the
+     watermark that used to drop it is gone.
 
 G8 (orphan-shard crash recovery):
   10. test_orphan_shard_recovery_on_init — shards left by a crashed prior session
       (no finalize ever ran) are merged into the canonical {date}.parquet by a new
       recorder instance constructed against the same capture dir.
+
+F-A3 (RONDA 2 — crash-safe shard consumption):
+  11. test_orphan_recovery_does_not_duplicate_rows_when_shards_survive_delete —
+      simulates a crash/AV-lock between canonical publish and shard deletion
+      (shards left on disk after a successful merge); a second orphan-recovery
+      pass must NOT re-fold those already-merged shards into the canonical file.
 
 Run (must use .venv-nautilus):
     C:/Users/ramir/Desktop/RTB-Flow-v1.0/.venv-nautilus/Scripts/python.exe \\
@@ -588,51 +595,48 @@ def test_finalize_merge_content_equivalence_to_full_buffer(tmp_path):
 
 
 # ---------------------------------------------------------------------------
-# G13 — dedup high-watermark rejects a stale replay after eviction
+# F-B1 — set-dedup-only: never drops a genuinely new out-of-order id
 # ---------------------------------------------------------------------------
 
-def test_dedup_watermark_rejects_stale_id_after_eviction_window(tmp_path):
-    """A numeric trade_id that has scrolled outside the bounded set/deque
-    eviction window is still rejected on replay via the monotonic
-    high-watermark (G13). A genuinely NEW (higher) trade_id must still be
-    accepted regardless of watermark state.
+def test_set_dedup_never_drops_a_genuinely_new_out_of_order_id(tmp_path):
+    """RONDA 2 fix: the G13 monotonic high-watermark was removed because it
+    could permanently drop a genuinely NEW tick delivered out of order across
+    a WS reconnect (its trade_id <= the running max, but never seen before).
+
+    Dedup must be exact-trade_id-set-only: an EXACT repeat of an id already
+    in the bounded window is dropped, but a DISTINCT id — even one numerically
+    lower than ids already seen — is always accepted.
     """
-    recorder = _make_recorder(tmp_path, session_id="test_watermark")
-    recorder._DEDUP_MAX = 4  # tiny window to force eviction quickly
+    recorder = _make_recorder(tmp_path, session_id="test_set_dedup_only")
 
     ts_base = _BASE_TS_NS
-    # 6 distinct numeric ids: triggers one eviction round (drops the 2 oldest).
-    for i, tid in enumerate(["100", "101", "102", "103", "104", "105"]):
+    # Higher ids arrive first (as if a later batch was delivered before an
+    # earlier one after a reconnect), then a genuinely new LOWER id arrives.
+    for i, tid in enumerate(["200", "201", "202"]):
         recorder._buffer_tick(
             _make_tick(ts_base + i * 1_000_000_000, 50000.0 + i, 0.1, AggressorSide.BUYER, tid)
         )
+    assert len(recorder._buffer) == 3
 
-    assert len(recorder._buffer) == 6, "all 6 distinct ids should have been buffered"
-    assert "100" not in recorder._seen_ids_set, (
-        "trade_id '100' must have scrolled outside the tiny eviction window"
-    )
-
-    # Replay of the evicted-but-already-seen id "100" — the watermark (max
-    # seen = 105) must reject it even though the set/deque no longer hold it.
-    replay_ts = ts_base + 6_000_000_000
+    # Distinct id "150" (< max seen 202) must be ACCEPTED — no watermark exists
+    # anymore to wrongly treat it as a stale replay.
     recorder._buffer_tick(
-        _make_tick(replay_ts, 50000.0, 0.1, AggressorSide.BUYER, "100")
+        _make_tick(ts_base + 3_000_000_000, 50003.0, 0.1, AggressorSide.BUYER, "150")
     )
-    assert len(recorder._buffer) == 6, (
-        "replayed stale trade_id (below watermark) must be dropped, "
-        "no duplicate row should be buffered"
+    assert len(recorder._buffer) == 4, (
+        "a distinct out-of-order trade_id must be accepted — the watermark "
+        "hardening was removed (F-B1) because it could drop real new ticks"
     )
 
-    # A genuinely NEW (higher than any seen) trade_id must still be accepted.
-    new_ts = ts_base + 7_000_000_000
+    # An EXACT repeat of an already-seen id must still be dropped.
     recorder._buffer_tick(
-        _make_tick(new_ts, 50007.0, 0.1, AggressorSide.BUYER, "106")
+        _make_tick(ts_base + 4_000_000_000, 50004.0, 0.1, AggressorSide.BUYER, "202")
     )
-    assert len(recorder._buffer) == 7, "genuinely new trade_id must still be accepted"
+    assert len(recorder._buffer) == 4, "exact trade_id repeat must still be dropped"
 
     recorder.flush()
-    df = _load_capture(tmp_path, "test_watermark", "2026-06-10")
-    assert len(df) == 7, "no duplicate row from the replayed stale id must reach parquet"
+    df = _load_capture(tmp_path, "test_set_dedup_only", "2026-06-10")
+    assert len(df) == 4, "all 4 distinct ticks must reach parquet, exact dup excluded"
 
 
 # ---------------------------------------------------------------------------
@@ -700,3 +704,105 @@ def test_orphan_shard_recovery_on_init(tmp_path):
     recovered.flush()
     df_after = _load_capture(tmp_path, session_id, "2026-06-10")
     assert len(df_after) == 7, "recorder must remain fully functional after orphan recovery"
+
+
+# ---------------------------------------------------------------------------
+# F-A3 — crash-safe shard consumption: a shard already folded into the
+# canonical file must NEVER be re-merged, even if it survives on disk past
+# the merge that consumed it (crash / locked-file delete failure).
+# ---------------------------------------------------------------------------
+
+def test_orphan_recovery_does_not_duplicate_rows_when_shards_survive_delete(tmp_path):
+    """Simulates a crash (or a Windows AV/indexer-locked delete) that leaves a
+    successfully-merged shard's `.merged` marker on disk instead of being
+    swept away. A second orphan-recovery pass (a brand-new recorder instance
+    against the same capture dir) must NOT re-fold that already-merged
+    shard's rows into the canonical file — the canonical row count must stay
+    exactly what the first merge produced, never doubled.
+    """
+    session_id = "test_merge_survives_delete"
+    ts_base = _BASE_TS_NS
+
+    # "Crashed" session: one periodic (shard-only) flush cycle, then a
+    # finalize (the merge that publishes the canonical file + consumes the
+    # shard via the F-A3 rename-then-sweep commit).
+    first = _make_recorder(tmp_path, session_id=session_id)
+    expected_ts_ms: list[int] = []
+    for i in range(3):
+        ts_ns = ts_base + i * 1_000_000_000
+        expected_ts_ms.append(ts_ns // 1_000_000)
+        first._buffer_tick(
+            _make_tick(ts_ns, 50000.0 + i, 0.1, AggressorSide.BUYER, f"M{i}")
+        )
+
+    capture_dir = str(tmp_path / "live_capture" / session_id / "btcusdt" / "aggTrades")
+    canonical_path = os.path.join(capture_dir, "2026-06-10.parquet")
+
+    # Simulate the delete-sweep failing (AV/indexer lock): os.remove raises
+    # for the ".merged" marker specifically, leaving it stranded on disk —
+    # while letting every OTHER os.remove call (e.g. the ".tmp" rename inside
+    # to_parquet's internals, none used here) behave normally.
+    orig_remove = os.remove
+
+    def _flaky_remove(path, *a, **kw):
+        if str(path).endswith(".merged"):
+            raise OSError("simulated AV/indexer lock: cannot delete .merged marker")
+        return orig_remove(path, *a, **kw)
+
+    import backend_nautilus.live.live_recorder as ltr_mod
+    ltr_mod.os.remove = _flaky_remove
+    try:
+        first.flush()  # finalize: merge shard → canonical + rename-commit (delete-sweep fails)
+    finally:
+        ltr_mod.os.remove = orig_remove
+
+    assert os.path.exists(canonical_path), "canonical file must exist after the first merge"
+    df_first = _load_capture(tmp_path, session_id, "2026-06-10")
+    assert len(df_first) == 3, f"expected 3 rows after the first merge, got {len(df_first)}"
+
+    # The ".merged" marker must have survived the (simulated-failed) sweep —
+    # this is the "shard left on disk" crash scenario from the finding.
+    merged_markers = [f for f in os.listdir(capture_dir) if f.endswith(".merged")]
+    assert len(merged_markers) == 1, (
+        f"expected exactly 1 stranded .merged marker (simulated delete failure), "
+        f"got {merged_markers}"
+    )
+    # Crucially, NO un-merged ".parquet" shard remains — the commit (rename)
+    # itself succeeded; only the cosmetic delete-sweep failed.
+    live_shards = [
+        f for f in os.listdir(capture_dir)
+        if ".part" in f and f.endswith(".parquet")
+    ]
+    assert live_shards == [], (
+        f"the rename commit must have consumed the shard's original .parquet "
+        f"name even though the delete-sweep failed, found {live_shards}"
+    )
+
+    # "Restart": a NEW recorder instance targets the SAME capture dir. Its
+    # __init__ orphan-shard sweep must IGNORE the stranded ".merged" marker
+    # (it never matches the ".part...parquet" glob) and must NOT re-merge it.
+    recovered = _make_recorder(tmp_path, session_id=session_id)
+
+    df_after_recovery = _load_capture(tmp_path, session_id, "2026-06-10")
+    assert len(df_after_recovery) == 3, (
+        f"orphan recovery must NOT duplicate rows from an already-merged shard "
+        f"that survived on disk as a stranded .merged marker; expected 3 rows, "
+        f"got {len(df_after_recovery)}"
+    )
+    assert list(df_after_recovery["timestamp"]) == sorted(expected_ts_ms)
+
+    # The stranded .merged marker is untouched (recovery doesn't touch it —
+    # it simply never matches the glob); still harmless either way.
+    merged_markers_after = [f for f in os.listdir(capture_dir) if f.endswith(".merged")]
+    assert merged_markers_after == merged_markers, (
+        "orphan recovery must not touch a stranded .merged marker at all"
+    )
+
+    # The recovered instance must remain fully functional afterwards.
+    extra_ts_ns = ts_base + 4_000_000_000
+    recovered._buffer_tick(
+        _make_tick(extra_ts_ns, 50004.0, 0.1, AggressorSide.BUYER, "M-EXTRA")
+    )
+    recovered.flush()
+    df_final = _load_capture(tmp_path, session_id, "2026-06-10")
+    assert len(df_final) == 4, "recorder must remain fully functional after the near-miss recovery"
