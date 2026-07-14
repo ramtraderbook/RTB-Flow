@@ -1,0 +1,70 @@
+name: "cribado_parallel_fixture_delta_convergence_long"
+version: "1.0"
+description: "TEST FIXTURE (Cribado batch-parallel equivalence gate, perf/cribado-batch-parallel): LONG entries/exits on delta_15m sign flips, with an optional condition and convergence sizing (sizing_mode=convergence) to exercise the convergence-score arithmetic path — used ONLY by test_cribado_batch_parallel_equivalence.py. Not for production use."
+direction: "LONG"
+enabled: true
+primary_timeframe: "15m"
+cooldown_seconds: 900
+max_daily_trades: 20
+
+allowed_market_modes:
+  - RANGE
+  - TRENDING_BULLISH
+  - TRENDING_BEARISH
+  - TRANSITION
+
+required_conditions:
+  - module: "orderflow"
+    indicator: "delta"
+    timeframe: "15m"
+    operator: ">"
+    value: 0
+    description: "Fixture entry: delta 15m positivo"
+
+optional_conditions:
+  min_required: 1
+  conditions:
+    - module: "general"
+      indicator: "price_above_vwap_session"
+      operator: "=="
+      value: true
+      description: "Fixture optional: precio sobre VWAP de sesion"
+
+exit_conditions:
+  - module: "orderflow"
+    indicator: "delta"
+    timeframe: "15m"
+    operator: "<"
+    value: 0
+    description: "Fixture exit: delta 15m gira negativo"
+
+stop_loss:
+  type: "fixed_pct"
+  value: 1.0
+
+take_profit:
+  type: "rr_ratio"
+  value: 0.6
+
+take_profit_2:
+  type: "rr_ratio"
+  value: 1.2
+
+position_size:
+  sizing_mode: convergence
+  base_pct: 5.0
+  per_extra_optional: 2.0
+  max_pct: 10.0
+
+exit_config:
+  trailing:
+    enabled: false
+  tp1_close_pct: 50
+  context_invalidation: false
+  max_hold_seconds: 3600
+  exit_on_exhaustion: false
+
+tags:
+  - test
+  - fixture
+  - cribado-parallel

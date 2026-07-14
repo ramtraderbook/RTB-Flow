@@ -31,6 +31,12 @@ BASE_GATE_ARGS = [
     "backend_nautilus/tests/test_latency_model.py",
     "backend_nautilus/tests/test_ohlcv_calculator_edge_cases.py",
     "backend_nautilus/tests/test_level_rejection_parity.py",
+    # Cribado batch-parallel bit-exactness (Capa 3 / B3 PR4): nautilus_batch_worker.py
+    # defaults to batch_evaluate_parallel (no opt-in) for any batch >= ~16 strategies,
+    # so the parallel lane is production-default and needs an EXECUTED gate, not just
+    # a test file that only runs if invoked by hand. ~11s wall — cheap enough for the
+    # fast PR gate, no nightly-only deferral needed.
+    "backend_nautilus/tests/test_cribado_batch_parallel_equivalence.py",
 ]
 # Task 2.1 slice: nightly widens only to the existing import-safe characterization skeleton.
 NIGHTLY_EXTRA_ARGS = [
@@ -85,6 +91,7 @@ GATE_BY_PATTERN = {
     "test_native_exit_rejection.py": "bracket_regression",
     "test_execution_quality_metrics.py": "bracket_regression",
     "test_latency_model.py": "bracket_regression",
+    "test_cribado_batch_parallel_equivalence.py": "cribado_parallel_fidelity",
 }
 
 

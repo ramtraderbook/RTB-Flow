@@ -485,6 +485,32 @@ C:/Users/ramir/Desktop/RTB-Flow-v1.0/.venv-nautilus/Scripts/python.exe \
   scripts/benchmark_nautilus_cache.py --json-out results/benchmark.json
 ```
 
+#### Cribado batch parallelism (`workers` / `cribado_workers` / `CRIBADO_BATCH_WORKERS`)
+
+The Cribado batch evaluator (`backend_nautilus/backtest/nautilus_cache_evaluator.py::batch_evaluate_from_nautilus_cache`)
+has a strategy-partitioned parallel wrapper, `backend_nautilus/backtest/nautilus_cache_parallel.py::batch_evaluate_parallel`
+(design: `docs/CRIBADO_BATCH_PARALLEL_DESIGN.md`). It fans `strategy_names` out across a
+`multiprocessing.Pool`, each worker running the unchanged serial function on a contiguous
+sublist, then reassembles results in the original input order — **bit-identical** to the
+serial function by construction, guarded by
+`backend_nautilus/tests/test_cribado_batch_parallel_equivalence.py` (wired into
+`scripts/run_fidelity_gates.py` as the `cribado_parallel_fidelity` gate, so it runs on every
+PR, not just on demand).
+
+`backend_nautilus/generator/nautilus_batch_worker.py` (the Generator's screening worker)
+switches to `batch_evaluate_parallel` for any batch (no opt-in — this is the production
+default). Its process count resolves in this order:
+
+1. `config_json["cribado_workers"]` (per-run override from the Generator API/UI).
+2. `CRIBADO_BATCH_WORKERS` env var (process-level default, same convention as the other
+   `DEPTH_L2_RAW_*`/`BACKEND_*_WAIT_S` process env vars documented in `CLAUDE.md` — **not**
+   read from `.env`).
+3. `batch_evaluate_parallel`'s own default: `min(8, os.cpu_count() or 4)`.
+
+`workers=1`, or a batch smaller than the serial-fallback threshold (default `2 * workers`),
+always takes the serial fast-path — no `Pool` is spawned, and no parallelism-related
+divergence risk exists for small batches.
+
 ### 1. Fidelity gates
 
 ```bash

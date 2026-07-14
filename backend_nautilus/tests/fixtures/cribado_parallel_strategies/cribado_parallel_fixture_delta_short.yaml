@@ -1,0 +1,59 @@
+name: "cribado_parallel_fixture_delta_short"
+version: "1.0"
+description: "TEST FIXTURE (Cribado batch-parallel equivalence gate, perf/cribado-batch-parallel): SHORT entries/exits on delta_current_5m sign flips — used ONLY by test_cribado_batch_parallel_equivalence.py to force real trades through the stateful evaluation path (orderflow module, numeric operator), so the serial-vs-parallel bit-exactness assert is non-vacuous. Not for production use."
+direction: "SHORT"
+enabled: true
+primary_timeframe: "5m"
+cooldown_seconds: 300
+max_daily_trades: 50
+
+allowed_market_modes:
+  - RANGE
+  - TRENDING_BULLISH
+  - TRENDING_BEARISH
+  - TRANSITION
+
+required_conditions:
+  - module: "orderflow"
+    indicator: "delta_current"
+    timeframe: "5m"
+    operator: "<"
+    value: 0
+    description: "Fixture entry: delta 5m negativo"
+
+optional_conditions:
+  min_required: 0
+  conditions: []
+
+exit_conditions:
+  - module: "orderflow"
+    indicator: "delta_current"
+    timeframe: "5m"
+    operator: ">"
+    value: 0
+    description: "Fixture exit: delta 5m gira positivo"
+
+stop_loss:
+  type: "fixed_pct"
+  value: 0.3
+
+take_profit:
+  type: "rr_ratio"
+  value: 1.0
+
+position_size:
+  sizing_mode: "fixed_usd"
+  fixed_usd_amount: 333.33
+
+exit_config:
+  trailing:
+    enabled: false
+  tp1_close_pct: 100
+  context_invalidation: false
+  max_hold_seconds: 1800
+  exit_on_exhaustion: false
+
+tags:
+  - test
+  - fixture
+  - cribado-parallel
