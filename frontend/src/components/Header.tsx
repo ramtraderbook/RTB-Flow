@@ -238,6 +238,23 @@ export default function Header() {
           >
             ROBUSTNESS
           </NavLink>
+          <NavLink
+            to="/fleet"
+            style={({ isActive }) => ({
+              color: isActive ? '#fb923c' : '#6b7280',
+              fontWeight: isActive ? '700' : '400',
+              textDecoration: 'none',
+              fontSize: '11px',
+              letterSpacing: '0.08em',
+              padding: '3px 8px',
+              borderRadius: '4px',
+              background: isActive ? 'rgba(251,146,60,0.08)' : 'transparent',
+              border: isActive ? '1px solid rgba(251,146,60,0.2)' : '1px solid transparent',
+              fontFamily: 'monospace',
+            })}
+          >
+            FLEET
+          </NavLink>
         </div>
       </div>
 
