@@ -1103,7 +1103,9 @@ Exit codes:
     p.add_argument("--iteration", type=int, default=None,
                    help="Número de iteración (si se omite, se auto-incrementa)")
     p.add_argument("--skip-catalog-check", action="store_true",
-                   help="No validar indicadores contra el catálogo filtrado")
+                   help="Relaja el filtro de modo/familia/dirección (valida existencia "
+                        "contra el catálogo COMPLETO). NO desactiva la validación de "
+                        "nombres: un indicador inventado sigue siendo rechazado.")
     p.add_argument("--db", default=DB_PATH, help=f"Ruta a la DB SQLite. Default: {DB_PATH}")
     p.add_argument("--data-dir", default="data", help="Directorio de datos históricos. Default: data")
     p.add_argument("--output-dir", default="results", help="Directorio de reportes. Default: results")
@@ -1311,25 +1313,34 @@ async def cmd_submit(args: argparse.Namespace) -> int:
         return 1
 
     # 7. Validación de catálogo / disponibilidad de indicadores — FATAL
-    if not args.skip_catalog_check:
-        # Usar catalog_snapshot si está disponible (garantiza reproducibilidad)
+    # L-1: el check de EXISTENCIA de nombres corre SIEMPRE (un indicador inventado
+    # nunca debe llegar al backtest legacy). --skip-catalog-check solo relaja el
+    # FILTRO de modo/familia/dirección (usa el catálogo COMPLETO como set disponible),
+    # no desactiva la validación de existencia. Antes el flag saltaba todo el bloque.
+    if True:
+        # Usar catalog_snapshot si está disponible (garantiza reproducibilidad), salvo
+        # que se pida skip del filtro — ahí se usa el catálogo completo (existencia).
         snapshot = llm_cfg.catalog_snapshot
-        if snapshot and snapshot.get("required_indicators") is not None:
+        if (not args.skip_catalog_check) and snapshot and snapshot.get("required_indicators") is not None:
             available_names = {
                 e["name"]
                 for e in (snapshot.get("required_indicators", []) + snapshot.get("optional_indicators", []))
             }
         else:
             catalog = _get_catalog()
-            filtered = _filter_catalog(
-                catalog,
-                llm_cfg.modules,
-                yaml_data.get("direction", llm_cfg.direction),
-                llm_cfg.backtest_mode,
-                llm_cfg.families,
-                llm_cfg.excludes,
-            )
-            available_names = {e["name"] for e in filtered}
+            if args.skip_catalog_check:
+                # Solo existencia: catálogo completo, sin filtrar por modo/familia.
+                available_names = {e["name"] for e in catalog}
+            else:
+                filtered = _filter_catalog(
+                    catalog,
+                    llm_cfg.modules,
+                    yaml_data.get("direction", llm_cfg.direction),
+                    llm_cfg.backtest_mode,
+                    llm_cfg.families,
+                    llm_cfg.excludes,
+                )
+                available_names = {e["name"] for e in filtered}
 
         catalog_errors: list[str] = []
 
@@ -1337,11 +1348,11 @@ async def cmd_submit(args: argparse.Namespace) -> int:
             for cond in conditions:
                 ind = cond.get("indicator", "")
                 if ind not in available_names:
-                    catalog_errors.append(
-                        f"indicator '{ind}' not available in backtest mode "
-                        f"'{llm_cfg.backtest_mode}' for modules={llm_cfg.modules}, "
-                        f"direction={llm_cfg.direction}, families={llm_cfg.families or 'ALL'}"
-                    )
+                    _scope = ("no existe en el catálogo" if args.skip_catalog_check
+                              else f"not available in backtest mode "
+                                   f"'{llm_cfg.backtest_mode}' for modules={llm_cfg.modules}, "
+                                   f"direction={llm_cfg.direction}, families={llm_cfg.families or 'ALL'}")
+                    catalog_errors.append(f"indicator '{ind}' {_scope}")
 
         req = yaml_data.get("required_conditions") or yaml_data.get("entry_conditions", [])
         _check_inds(req, "required")

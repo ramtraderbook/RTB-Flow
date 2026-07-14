@@ -800,11 +800,17 @@ async def validate_manual_yaml(body: ValidateYamlBody) -> dict[str, Any]:
     except Exception as exc:  # nunca romper la validación por un fallo semántico
         logger.warning("validate-yaml: validación semántica falló (no fatal): %s", exc)
 
+    # L-2: surfacear el aviso data-dependent (net_/liq_/oi_ sin parquet) en la
+    # respuesta HTTP, no solo en el log — no-bloqueante (esas keys son válidas con
+    # data; el operador ve el caveat en vez de un 'valid: true' sin contexto).
+    data_dependent_missing = _warn_data_dependent_unprovisioned(body.yaml_content)
+
     return {
         "valid": True,
         "strategy_name": yaml_dict.get("name"),
         "message": "OK — YAML valido para run manual",
         "semantic_issues": semantic_issues,
+        "data_dependent_missing": data_dependent_missing,
     }
 
 
@@ -1779,9 +1785,12 @@ async def record_fresh_promotion(strategy_id: int, body: PromoteFreshBody) -> di
     # robust — the legit UI flow launches the fresh run with the screening run's own
     # dates). FAIL CLOSED if either window is missing.
     # SCOPE: only the date window is bound here. capital/leverage/fees/slippage are NOT
-    # bound — the UI fresh-launch falls back to silent defaults for those and fees carry
-    # a fraction-vs-percent units mismatch, so binding them risks false-negatives that
-    # would re-block legitimate promotions. Tracked as follow-up hardening.
+    # bound. INTENTO M-4 REVERTIDO (JD BLOCKER): get_run_validation_state() NO expone
+    # initial_capital/leverage (solo status/cache_mode/execution_mode/result_class/
+    # strategy/yaml_fingerprint/date_from/date_to), así que leerlos daba siempre None →
+    # 422 en TODA promoción. Bindear economics requiere primero plumbear capital/leverage
+    # por get_run_validation_state (backend_nautilus, fuera de scope) + arreglar el units
+    # mismatch fraction-vs-percent de fees. Tracked as follow-up hardening.
     run_from = state.get("date_from")
     run_to = state.get("date_to")
     screen_cfg = await storage.get_run_config_dict(strat_row.get("run_id") or "") if strat_row else {}

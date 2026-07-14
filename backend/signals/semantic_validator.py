@@ -351,6 +351,52 @@ def validate_strategy_semantics(
     # Resolver indicadores requeridos con entradas del catálogo
     resolved = _resolve_strategy_indicators(yaml_dict, catalog)
 
+    # L-4: hacer VISIBLE que las reglas R01-R08 saltan indicadores desconocidos
+    # (`if entry is None: continue`). En los caminos canónicos strict/catálogo ya
+    # rechazan los nombres inventados ANTES de esto, así que esto es defense-in-depth:
+    # si algún path llegara acá sin pre-validar nombres, el WARNING lo delata en vez
+    # de un "clean" silencioso (R03 incluso se auto-desactiva si TODOS son unknown).
+    # dedup: _resolve_strategy_indicators puede repetir un nombre; mantener orden.
+    _unresolved: list[str] = []
+    for ind, entry, _ in resolved:
+        if entry is None and ind not in _unresolved:
+            _unresolved.append(ind)
+    # Además de required (arriba), escanear optional + exit — un indicador
+    # inventado en esos bloques también salta R01-R08 sin dejar rastro. GUARD
+    # isinstance(list): un `exit_conditions: true`/`1` (escalar truthy no-iterable)
+    # con `list += ...` lanzaría TypeError y abortaría el run entero.
+    _extra_blocks: list = []
+    _opt = yaml_dict.get("optional_conditions")
+    if isinstance(_opt, dict):
+        _opt_conds = _opt.get("conditions")
+        if isinstance(_opt_conds, list):
+            _extra_blocks += _opt_conds
+    _exit_conds = yaml_dict.get("exit_conditions")
+    if isinstance(_exit_conds, list):
+        _extra_blocks += _exit_conds
+    for _c in _extra_blocks:
+        if not isinstance(_c, dict):
+            continue
+        _ci = _c.get("indicator")
+        if not isinstance(_ci, str) or not _ci.strip():
+            continue
+        _ci = _ci.strip()
+        if _lookup_entry(catalog, _ci, _c.get("timeframe")) is None and _ci not in _unresolved:
+            _unresolved.append(_ci)
+    if _unresolved:
+        issues.append(
+            SemanticIssue(
+                rule_id="R00",
+                message=(
+                    "Indicadores no presentes en el catálogo semántico — las reglas "
+                    f"R01-R08 no pueden evaluarlos: {_unresolved}. (Se asume que el "
+                    "validador strict/catálogo ya los filtró en el path canónico.)"
+                ),
+                offending_indicators=list(_unresolved),
+                severity=Severity.WARNING,
+            )
+        )
+
     # Conjunto plano de TODOS los indicadores en la estrategia (req + opt)
     # Contiene los nombres RAW del YAML (ej: "delta", "absorption_sell_cluster")
     all_names = _collect_all_indicator_names(yaml_dict)
