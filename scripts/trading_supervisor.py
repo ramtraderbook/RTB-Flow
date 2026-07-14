@@ -116,7 +116,15 @@ def _atomic_write_json(path: str, payload: dict, *, indent: int | None = 2) -> N
         fh.write("\n")
         fh.flush()
         os.fsync(fh.fileno())
-    os.replace(tmp, target)
+    try:
+        os.replace(tmp, target)
+    except PermissionError:
+        # Windows: os.replace can transiently fail with PermissionError if a
+        # reader (e.g. the fleet API) has the target open at the exact same
+        # instant. A single short retry avoids a spurious skipped write that
+        # would otherwise age heartbeat_ts into a false "offline" reading.
+        time.sleep(0.05)
+        os.replace(tmp, target)
 
 # ── Project root ──────────────────────────────────────────────────────────────
 _SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -212,6 +220,10 @@ class NodeSupervisor:
         self._snapshot_file = os.path.join(self._session_dir, "snapshot.json")
         self._stop_file = os.path.join(self._session_dir, "stop.request")
         self._gaveup_file = os.path.join(self._session_dir, "gaveup.json")
+        # Fleet control (D3): request file the API writes to respawn a
+        # STOPPED/HALTED node. Content-ignored — the respawn always uses the
+        # declared NodeSpec only, never anything read from this file.
+        self._start_file = os.path.join(self._session_dir, "start.request")
 
         # Process handle
         self._process: Optional[Any] = None
@@ -418,6 +430,103 @@ class NodeSupervisor:
         with open(self._stop_file, "w", encoding="utf-8") as fh:
             fh.write("stop\n")
 
+    # ── Fleet control: start.request (D3) ─────────────────────────────────────
+
+    def to_fleet_dict(self) -> dict:
+        """Serializable per-node entry for the fleet state file (D2).
+
+        Read-only telemetry for the fleet API — never mutated by anything
+        other than this supervisor process.
+        """
+        return {
+            "name": self.spec.name,
+            "strategy": self.spec.strategy,
+            "session_id": self.spec.session_id,
+            "state": self._state.value,
+            "restarts_in_window": len(self._crash_timestamps),
+            "backoff_index": self._backoff_index,
+            "restart_due_at": self._restart_due_at,
+            "last_exit_code": (
+                self._crash_exit_codes[-1] if self._crash_exit_codes else None
+            ),
+        }
+
+    def _discard_stale_start_request(self) -> None:
+        """Unlink a ``start.request`` observed while the node is non-terminal.
+
+        See the call site in ``tick()`` for the time-bomb rationale: a
+        start.request is only meaningful (fresh operator intent) when the
+        node is terminal AT THE TICK it is observed. Discarding it here is
+        the supervisor-side half of the defense-in-depth fix (paired with
+        the fleet API's 409 on a non-terminal node).
+        """
+        if not os.path.exists(self._start_file):
+            return
+        self._log.info(
+            "[%s] discarding stale start.request observed while node is %s "
+            "(non-terminal) — only honored when the node is terminal at the "
+            "tick it is observed",
+            self.spec.name,
+            self._state.value,
+        )
+        try:
+            os.unlink(self._start_file)
+        except Exception as exc:
+            self._log.warning(
+                "[%s] could not remove stale start.request: %s",
+                self.spec.name,
+                exc,
+            )
+
+    def _handle_start_request(self, now: float) -> None:
+        """Consume a ``start.request`` for a STOPPED/HALTED node (design D3).
+
+        Content-ignored file: presence alone triggers a respawn using ONLY
+        the declared ``NodeSpec`` — the request file can never inject flags
+        or escalate to a different strategy/mode.
+
+        Stop-wins precedence (fail-safe): if ``stop.request`` also exists,
+        the start request is discarded and the node remains in its terminal
+        state. An explicit operator restart (no coexisting stop.request)
+        clears the crash ceiling — this is an accepted, conscious override
+        of the halt (see design D3 / D5 risk notes).
+        """
+        if not os.path.exists(self._start_file):
+            return
+
+        if self._stop_file_exists():
+            self._log.info(
+                "[%s] start.request present but stop.request also present — "
+                "stop wins; discarding start.request",
+                self.spec.name,
+            )
+            try:
+                os.unlink(self._start_file)
+            except Exception as exc:
+                self._log.warning(
+                    "[%s] could not remove start.request: %s", self.spec.name, exc
+                )
+            return
+
+        self._log.info(
+            "[%s] start.request detected on %s node — respawning declared "
+            "spec (operator override clears crash ceiling)",
+            self.spec.name,
+            self._state.value,
+        )
+        try:
+            os.unlink(self._start_file)
+        except Exception as exc:
+            self._log.warning(
+                "[%s] could not remove start.request: %s", self.spec.name, exc
+            )
+        # Explicit operator start/restart clears the ceiling — fresh window.
+        self._crash_timestamps = []
+        self._crash_exit_codes = []
+        self._backoff_index = 0
+        self._restart_due_at = None
+        self.start(now)
+
     # ── Crash / halt handling ─────────────────────────────────────────────────
 
     def _on_crash(self, now: float, exit_code: Optional[int] = None) -> None:
@@ -532,9 +641,23 @@ class NodeSupervisor:
             Current wall-clock time (seconds since epoch).  Accepting ``now``
             as a parameter makes this testable without injecting ``time.time``.
         """
-        # ── Terminal states — nothing to do ──────────────────────────────────
+        # ── Terminal states — check for an operator start.request (D3) ──────
         if self._state in (NodeState.HALTED, NodeState.STOPPED):
+            self._handle_start_request(now)
             return
+
+        # ── Stale start.request while non-terminal (time-bomb guard) ────────
+        # A start.request is ONLY honored when observed while the node is
+        # terminal (branch above). If it is seen here — while the node is
+        # STARTING/RUNNING/RESTARTING/STOPPING — it is stale evidence of a
+        # prior double-click / retried POST /start (the fleet API already
+        # rejects a fresh POST /start against a non-terminal node with 409,
+        # but this defends the supervisor even if that guard is bypassed or
+        # the file was dropped some other way). Discarding it here prevents
+        # it from surviving into a LATER terminal transition (e.g. a crash
+        # ceiling HALT), where it would otherwise auto-respawn the node and
+        # silently clear the halt with no fresh operator intent.
+        self._discard_stale_start_request()
 
         # ── Intentional stop-file ─────────────────────────────────────────────
         if self._stop_file_exists():
@@ -771,6 +894,7 @@ class TradingSupervisor:
                     type(exc).__name__,
                     exc,
                 )
+        self.write_fleet_state(now)
 
     def all_terminal(self) -> bool:
         """Return True when all nodes are STOPPED or HALTED."""
@@ -778,6 +902,42 @@ class TradingSupervisor:
             ns.state in (NodeState.HALTED, NodeState.STOPPED)
             for ns in self._supervisors
         )
+
+    def _loop_should_continue(self, hold: bool) -> bool:
+        """Main-loop continuation predicate (design D4).
+
+        ``hold=False`` (default) is byte-identical to the pre-fleet-control
+        behaviour: the loop exits once all nodes are terminal. ``hold=True``
+        keeps the supervisor idle-ticking so a ``start.request`` (D3) can
+        still reach a STOPPED/HALTED node — otherwise the process would have
+        already exited before fleet control could restart anything.
+        """
+        return hold or not self.all_terminal()
+
+    # ── Fleet state publisher (D2) ────────────────────────────────────────────
+
+    def _fleet_state_path(self) -> str:
+        """Resolve ``logs/fleet/supervisor_state.json`` under this fleet's project root."""
+        root = self._supervisors[0]._project_root if self._supervisors else PROJECT_ROOT
+        return os.path.join(root, "logs", "fleet", "supervisor_state.json")
+
+    def write_fleet_state(self, now: float) -> None:
+        """Publish fleet-wide state to disk (design D2).
+
+        Written via the shared ``_atomic_write_json`` helper so the fleet API
+        (a stateless file-bus reader) can discover declared nodes and their
+        state without ever talking to this process directly. Best-effort: a
+        write failure is logged, never raised (must not crash supervision).
+        """
+        payload = {
+            "supervisor_pid": os.getpid(),
+            "heartbeat_ts": now,
+            "nodes": [ns.to_fleet_dict() for ns in self._supervisors],
+        }
+        try:
+            _atomic_write_json(self._fleet_state_path(), payload)
+        except Exception as exc:
+            self._log.warning("could not write fleet state: %s", exc)
 
     def request_stop_all(self) -> None:
         """Write stop.request for every live supervised node."""
@@ -816,22 +976,34 @@ class TradingSupervisor:
 
     # ── Main blocking loop ────────────────────────────────────────────────────
 
-    def run(self) -> None:
+    def run(self, *, hold: bool = False) -> None:
         """Block until all nodes are terminal (STOPPED or HALTED).
 
         Sets up file + stdout logging, starts all nodes, then ticks every
         ``TICK_INTERVAL_S`` seconds.  Handles ``KeyboardInterrupt`` gracefully.
+
+        Parameters
+        ----------
+        hold:
+            Design D4. Default ``False`` preserves the exact historical
+            behaviour: the loop exits once every node is terminal. ``True``
+            keeps the supervisor idle-ticking after all nodes go terminal so
+            fleet control can still respawn a STOPPED/HALTED node via
+            ``start.request`` (D3) — without this the process would have
+            already exited.
         """
         _setup_logging(PROJECT_ROOT)
         now = time.time()
         self._log.info(
-            "Trading supervisor starting — %d node(s): %s",
+            "Trading supervisor starting — %d node(s): %s%s",
             len(self._supervisors),
             ", ".join(ns.name for ns in self._supervisors),
+            " (--hold: idling for fleet control after all-terminal)" if hold else "",
         )
         self.start_all(now)
+        self.write_fleet_state(now)
         try:
-            while not self.all_terminal():
+            while self._loop_should_continue(hold):
                 time.sleep(TICK_INTERVAL_S)
                 now = time.time()
                 self.tick_all(now)
@@ -1028,8 +1200,8 @@ def _load_config(config_path: str) -> list[NodeSpec]:
 
 # ── Entrypoint ────────────────────────────────────────────────────────────────
 
-def main() -> None:
-    """CLI entrypoint."""
+def _build_arg_parser() -> argparse.ArgumentParser:
+    """Build the CLI argument parser (extracted for direct test coverage)."""
     parser = argparse.ArgumentParser(
         description="RTB-Flow generic multi-node trading supervisor.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -1052,6 +1224,24 @@ def main() -> None:
         metavar="PATH",
         help="Path to a YAML or JSON file with a 'nodes' list.",
     )
+    parser.add_argument(
+        "--hold",
+        action="store_true",
+        default=False,
+        help=(
+            "Keep the supervisor process alive (idle-ticking) after ALL nodes "
+            "go terminal, instead of exiting. Required for fleet control's "
+            "start.request to be able to respawn a stopped/halted node — "
+            "without it, the process would already have exited. Default OFF "
+            "preserves the historical exit-on-all-terminal behaviour exactly."
+        ),
+    )
+    return parser
+
+
+def main() -> None:
+    """CLI entrypoint."""
+    parser = _build_arg_parser()
     args = parser.parse_args()
 
     specs: list[NodeSpec] = []
@@ -1066,7 +1256,7 @@ def main() -> None:
         )
 
     supervisor = TradingSupervisor.create(specs, PROJECT_ROOT)
-    supervisor.run()
+    supervisor.run(hold=args.hold)
 
 
 if __name__ == "__main__":

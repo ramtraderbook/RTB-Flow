@@ -1571,3 +1571,366 @@ class TestStopRequestDuringNormalLoop:
 
         assert node.state == NodeState.STOPPED
         assert len(spawn_calls) == 1
+
+
+# ── Fleet control: D2 (state publisher) ────────────────────────────────────────
+
+
+class TestFleetStatePublisher:
+    """docs/MULTIBOT_FLEET_DASHBOARD_DESIGN.md D2."""
+
+    def test_to_fleet_dict_schema(self, tmp_path: Any) -> None:
+        """Per-node fleet entry carries the exact fields the design specifies."""
+        spec = _make_spec(name="node_a", strategy="momentum_long", session_id="sid_a")
+        node, _ = _make_node(spec, project_root=str(tmp_path))
+
+        entry = node.to_fleet_dict()
+
+        assert entry == {
+            "name": "node_a",
+            "strategy": "momentum_long",
+            "session_id": "sid_a",
+            "state": NodeState.STARTING.value,
+            "restarts_in_window": 0,
+            "backoff_index": 0,
+            "restart_due_at": None,
+            "last_exit_code": None,
+        }
+
+    def test_to_fleet_dict_reflects_crash_history(self, tmp_path: Any) -> None:
+        spec = _make_spec(session_id="sid_a")
+        node, _ = _make_node(spec, project_root=str(tmp_path))
+        node._crash_timestamps = [1.0, 2.0]
+        node._crash_exit_codes = [1, 137]
+        node._backoff_index = 2
+        node._restart_due_at = 42.0
+        node._state = NodeState.RESTARTING
+
+        entry = node.to_fleet_dict()
+
+        assert entry["state"] == "RESTARTING"
+        assert entry["restarts_in_window"] == 2
+        assert entry["backoff_index"] == 2
+        assert entry["restart_due_at"] == 42.0
+        assert entry["last_exit_code"] == 137
+
+    def test_write_fleet_state_creates_expected_file(self, tmp_path: Any) -> None:
+        spec_a = _make_spec(name="a", session_id="sid_a")
+        spec_b = _make_spec(name="b", session_id="sid_b")
+        node_a, _ = _make_node(spec_a, project_root=str(tmp_path))
+        node_b, _ = _make_node(spec_b, project_root=str(tmp_path))
+        sup = TradingSupervisor([node_a, node_b])
+
+        sup.write_fleet_state(now=123.0)
+
+        fleet_file = tmp_path / "logs" / "fleet" / "supervisor_state.json"
+        assert fleet_file.exists()
+        data = json.loads(fleet_file.read_text(encoding="utf-8"))
+        assert data["heartbeat_ts"] == 123.0
+        assert "supervisor_pid" in data
+        assert {n["session_id"] for n in data["nodes"]} == {"sid_a", "sid_b"}
+
+    def test_tick_all_publishes_fleet_state(self, tmp_path: Any) -> None:
+        """Fleet state is written every tick, not only via an explicit call."""
+        spec = _make_spec(session_id="sid_a")
+        node, _ = _make_node(spec, heartbeat_ts=1000.0, project_root=str(tmp_path))
+        sup = TradingSupervisor([node])
+
+        sup.tick_all(now=1.0)
+
+        fleet_file = tmp_path / "logs" / "fleet" / "supervisor_state.json"
+        assert fleet_file.exists()
+
+    def test_write_fleet_state_failure_does_not_raise(self, tmp_path: Any, monkeypatch: Any) -> None:
+        """A best-effort write: an I/O error must not crash supervision."""
+        spec = _make_spec(session_id="sid_a")
+        node, _ = _make_node(spec, project_root=str(tmp_path))
+        sup = TradingSupervisor([node])
+
+        def boom(path: str, payload: dict) -> None:
+            raise OSError("disk full")
+
+        monkeypatch.setattr(ts, "_atomic_write_json", boom)
+
+        sup.write_fleet_state(now=1.0)  # must not raise
+
+
+# ── Fleet control: D3 (start.request) ──────────────────────────────────────────
+
+
+class TestStartRequest:
+    """docs/MULTIBOT_FLEET_DASHBOARD_DESIGN.md D3."""
+
+    def _drive_to_stopped(self, node: NodeSupervisor, now: float) -> None:
+        """Helper: request_stop + tick with an exited process → STOPPED."""
+        node._process = _make_proc(poll_return=0)
+        node.request_stop()
+        node.tick(now)
+        assert node.state == NodeState.STOPPED
+
+    def test_start_request_respawns_stopped_node(self, tmp_path: Any) -> None:
+        spawn_calls: list[list[str]] = []
+
+        def spawn(cmd: list[str]) -> MagicMock:
+            spawn_calls.append(cmd)
+            return _make_proc(poll_return=None)
+
+        spec = _make_spec(name="node_a", session_id="sid_a")
+        node, _ = _make_node(spec, project_root=str(tmp_path), spawn_fn=spawn)
+        node.start(now=0.0)
+        assert len(spawn_calls) == 1
+
+        self._drive_to_stopped(node, now=1.0)
+        # A prior stop.request is stale evidence, not an active intentional
+        # stop — mirrors what the fleet API's /start endpoint does before
+        # writing start.request (clears stop-wins from a PRIOR stop, per D3).
+        os.unlink(node._stop_file)
+
+        # Operator writes start.request (content is ignored by design).
+        with open(node._start_file, "w", encoding="utf-8") as fh:
+            fh.write("anything, ignored")
+
+        node.tick(now=2.0)
+
+        assert node.state == NodeState.STARTING
+        assert len(spawn_calls) == 2
+        assert not os.path.exists(node._start_file), "start.request must be consumed"
+
+    def test_start_request_respawns_halted_node_and_clears_ceiling(self, tmp_path: Any) -> None:
+        """A start.request on a HALTED node is an explicit operator override (D3/D5)."""
+        session_id = "halt_and_restart"
+        spec = _make_spec(session_id=session_id)
+        node, _ = _make_node(spec, heartbeat_ts=None, project_root=str(tmp_path))
+
+        def spawn(cmd: list[str]) -> MagicMock:
+            return _make_proc(poll_return=None)
+
+        node._spawn_fn = spawn
+        base = 0.0
+        node.start(now=base)
+
+        t = base + STARTUP_GRACE_S + 1.0
+        for i in range(MAX_RESTARTS):
+            node._process = _make_proc(poll_return=1)
+            node.tick(now=t)
+            if i < MAX_RESTARTS - 1:
+                t = node._restart_due_at + 0.1  # type: ignore[operator]
+                node.tick(now=t)
+                t += 0.1
+
+        assert node.state == NodeState.HALTED
+        gaveup_path = tmp_path / "logs" / "sessions" / session_id / "gaveup.json"
+        assert gaveup_path.exists()
+
+        with open(node._start_file, "w", encoding="utf-8") as fh:
+            fh.write("start")
+
+        node.tick(now=t + 10.0)
+
+        assert node.state == NodeState.STARTING
+        assert node._backoff_index == 0
+        assert node._crash_timestamps == []
+        assert not gaveup_path.exists(), "gaveup.json must be cleared on respawn"
+
+    def test_start_request_stop_wins_precedence(self, tmp_path: Any) -> None:
+        """If stop.request coexists, start.request is discarded; node stays STOPPED."""
+        spawn_calls: list[list[str]] = []
+
+        def spawn(cmd: list[str]) -> MagicMock:
+            spawn_calls.append(cmd)
+            return _make_proc(poll_return=None)
+
+        spec = _make_spec(session_id="sid_race")
+        node, _ = _make_node(spec, project_root=str(tmp_path), spawn_fn=spawn)
+        node.start(now=0.0)
+        self._drive_to_stopped(node, now=1.0)
+        assert len(spawn_calls) == 1
+
+        # Both files coexist — stop.request already present from request_stop().
+        with open(node._start_file, "w", encoding="utf-8") as fh:
+            fh.write("start")
+        assert os.path.exists(node._stop_file)
+
+        node.tick(now=2.0)
+
+        assert node.state == NodeState.STOPPED, "stop must win over start"
+        assert len(spawn_calls) == 1, "must NOT respawn"
+        assert not os.path.exists(node._start_file), "start.request is discarded"
+        assert os.path.exists(node._stop_file), "stop.request must survive stop-wins"
+
+    def test_start_request_content_ignored_uses_declared_spec_only(self, tmp_path: Any) -> None:
+        """The respawn command reflects ONLY the declared NodeSpec, never file content."""
+        spawn_calls: list[list[str]] = []
+
+        def spawn(cmd: list[str]) -> MagicMock:
+            spawn_calls.append(cmd)
+            return _make_proc(poll_return=None)
+
+        spec = _make_spec(
+            name="node_a", strategy="momentum_long", session_id="sid_a",
+            venv_python=DEFAULT_VENV_PYTHON,
+        )
+        node, _ = _make_node(spec, project_root=str(tmp_path), spawn_fn=spawn)
+        node.start(now=0.0)
+        self._drive_to_stopped(node, now=1.0)
+        os.unlink(node._stop_file)
+
+        # Payload contains a would-be argv-injection attempt — must be ignored.
+        with open(node._start_file, "w", encoding="utf-8") as fh:
+            fh.write("--real --mainnet-exec --confirm-mainnet FAKE_TOKEN")
+
+        node.tick(now=2.0)
+
+        assert len(spawn_calls) == 2
+        respawn_cmd = spawn_calls[-1]
+        assert "--real" not in respawn_cmd
+        assert "--mainnet-exec" not in respawn_cmd
+        assert "--confirm-mainnet" not in respawn_cmd
+        assert respawn_cmd == [
+            DEFAULT_VENV_PYTHON,
+            os.path.join(str(tmp_path), "scripts", "run_live_nautilus.py"),
+            "--strategy", "momentum_long",
+            "--session-id", "sid_a",
+        ]
+
+    def test_start_request_no_effect_while_running(self, tmp_path: Any) -> None:
+        """A start.request sitting next to a RUNNING node's session dir is a no-op
+        (only consumed from the STOPPED/HALTED branch of tick()) AND is
+        actively discarded — it must not be allowed to survive into a LATER
+        terminal transition (time-bomb guard, see TestStaleStartRequestTimeBomb)."""
+        spec = _make_spec(session_id="sid_running")
+        node, _ = _make_node(spec, heartbeat_ts=1000.0, project_root=str(tmp_path))
+        node.start(now=0.0)
+        node._process = _make_proc(poll_return=None)
+        node.tick(now=1.0)
+        assert node.state == NodeState.RUNNING
+
+        os.makedirs(node._session_dir, exist_ok=True)
+        with open(node._start_file, "w", encoding="utf-8") as fh:
+            fh.write("start")
+
+        node.tick(now=2.0)
+
+        assert node.state == NodeState.RUNNING
+        assert not os.path.exists(node._start_file), (
+            "stale start.request observed while non-terminal must be discarded, "
+            "not left to survive into a later terminal transition"
+        )
+
+
+class TestStaleStartRequestTimeBomb:
+    """Regression for the CRITICAL time-bomb: a start.request deposited while
+    a node is NOT terminal must never be auto-consumed after the node LATER
+    reaches HALTED via the crash ceiling — that would clear the ceiling and
+    respawn the node with no fresh operator intent, defeating the halt
+    fail-safe. Mutation-proof: fails if either defense-in-depth half
+    (supervisor discard while non-terminal, OR API 409 on non-terminal) is
+    removed — this test targets the supervisor half directly.
+    """
+
+    def test_stale_start_request_discarded_before_later_halt(self, tmp_path: Any) -> None:
+        session_id = "time_bomb_node"
+        spec = _make_spec(session_id=session_id)
+        node, _ = _make_node(
+            spec, heartbeat_ts=1000.0, project_root=str(tmp_path)
+        )
+
+        def spawn(cmd: list[str]) -> MagicMock:
+            return _make_proc(poll_return=None)
+
+        node._spawn_fn = spawn
+        base = 0.0
+        node.start(now=base)
+
+        # Node is RUNNING (non-terminal) when the stale start.request lands —
+        # simulates a double-click / retried POST /start against a live node.
+        node._process = _make_proc(poll_return=None)
+        node.tick(now=base + 1.0)
+        assert node.state == NodeState.RUNNING
+        os.makedirs(node._session_dir, exist_ok=True)
+        with open(node._start_file, "w", encoding="utf-8") as fh:
+            fh.write("stale — deposited while node was RUNNING")
+
+        # The very next tick (still RUNNING) must discard it immediately —
+        # it must NOT survive to be reinterpreted later.
+        node.tick(now=base + 2.0)
+        assert node.state == NodeState.RUNNING
+        assert not os.path.exists(node._start_file), (
+            "stale start.request must be discarded while non-terminal, "
+            "before any later terminal transition can consume it"
+        )
+
+        # From here on the injected snapshot (fixed heartbeat_ts=1000.0)
+        # goes stale relative to advancing `now`, which the hard-crash loop
+        # below overrides directly via poll_return anyway.
+
+        # Now drive the node to HALTED via the crash ceiling (MAX_RESTARTS
+        # crashes within CEILING_WINDOW_S) — a real safety gate that by
+        # design requires explicit operator action to override.
+        t = base + STARTUP_GRACE_S + 3.0
+        for i in range(MAX_RESTARTS):
+            node._process = _make_proc(poll_return=1)
+            node.tick(now=t)
+            if i < MAX_RESTARTS - 1:
+                t = node._restart_due_at + 0.1  # type: ignore[operator]
+                node.tick(now=t)
+                t += 0.1
+
+        assert node.state == NodeState.HALTED
+        gaveup_path = tmp_path / "logs" / "sessions" / session_id / "gaveup.json"
+        assert gaveup_path.exists(), "crash ceiling must still halt normally"
+
+        # The stale start.request (discarded long ago) must NOT have been
+        # sitting around to auto-consume on this HALT transition. One more
+        # tick in the HALTED state must NOT respawn the node or clear the
+        # ceiling — because there is no start.request left to consume.
+        node.tick(now=t + 10.0)
+        assert node.state == NodeState.HALTED, (
+            "the halt fail-safe must not be silently defeated by a stale "
+            "start.request that predates the halt"
+        )
+        assert gaveup_path.exists(), "gaveup.json / crash ceiling must remain intact"
+
+
+# ── Fleet control: D4 (--hold) ──────────────────────────────────────────────────
+
+
+class TestHoldFlag:
+    """docs/MULTIBOT_FLEET_DASHBOARD_DESIGN.md D4."""
+
+    def test_default_hold_false_matches_historical_exit_behavior(self, tmp_path: Any) -> None:
+        spec = _make_spec(session_id="sid_a")
+        node, _ = _make_node(spec, project_root=str(tmp_path))
+        node._state = NodeState.STOPPED
+        sup = TradingSupervisor([node])
+
+        assert sup.all_terminal() is True
+        assert sup._loop_should_continue(hold=False) is False
+
+    def test_hold_true_keeps_looping_when_all_terminal(self, tmp_path: Any) -> None:
+        spec = _make_spec(session_id="sid_a")
+        node, _ = _make_node(spec, project_root=str(tmp_path))
+        node._state = NodeState.STOPPED
+        sup = TradingSupervisor([node])
+
+        assert sup.all_terminal() is True
+        assert sup._loop_should_continue(hold=True) is True
+
+    def test_hold_true_still_continues_while_running(self, tmp_path: Any) -> None:
+        spec = _make_spec(session_id="sid_a")
+        node, _ = _make_node(spec, project_root=str(tmp_path))
+        node._state = NodeState.RUNNING
+        sup = TradingSupervisor([node])
+
+        assert sup._loop_should_continue(hold=True) is True
+        assert sup._loop_should_continue(hold=False) is True
+
+    def test_cli_hold_flag_parsed(self) -> None:
+        """--hold is parsed as a boolean flag by the REAL CLI parser, default False."""
+        parser = ts._build_arg_parser()
+
+        args_default = parser.parse_args(["--node", "strategy=x"])
+        assert args_default.hold is False
+
+        args_hold = parser.parse_args(["--node", "strategy=x", "--hold"])
+        assert args_hold.hold is True

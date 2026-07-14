@@ -61,6 +61,15 @@ except ImportError:
     _NAUTILUS_LIVE_AVAILABLE = False
     nautilus_live_router = None
 
+# Multi-bot fleet control API (Paso 11 MVP backend, docs/MULTIBOT_FLEET_DASHBOARD_DESIGN.md).
+# Optional: if backend_nautilus is unavailable, FastAPI starts without fleet routes.
+try:
+    from backend_nautilus.api.fleet_routes import router as nautilus_fleet_router
+    _NAUTILUS_FLEET_AVAILABLE = True
+except ImportError:
+    _NAUTILUS_FLEET_AVAILABLE = False
+    nautilus_fleet_router = None
+
 # Familia A robustness analysis API — contract-only (frontend deferred, see
 # openspec/changes/paso6-robustness-familia-a/proposal.md §3). Registered
 # alongside the other backend_nautilus routers so it shares the same
@@ -1857,6 +1866,8 @@ if _NAUTILUS_API_AVAILABLE and nautilus_backtest_router is not None:
     app.include_router(nautilus_backtest_router)
 if _NAUTILUS_LIVE_AVAILABLE and nautilus_live_router is not None:
     app.include_router(nautilus_live_router)
+if _NAUTILUS_FLEET_AVAILABLE and nautilus_fleet_router is not None:
+    app.include_router(nautilus_fleet_router)
 if _NAUTILUS_ROBUSTNESS_AVAILABLE and nautilus_robustness_router is not None:
     app.include_router(nautilus_robustness_router)
 if _NAUTILUS_WFO_AVAILABLE and nautilus_wfo_router is not None:
