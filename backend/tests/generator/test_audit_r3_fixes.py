@@ -71,3 +71,41 @@ def test_semantic_validator_warns_on_unknown_indicators():
     r00 = [i for i in res.issues if i.rule_id == "R00" and i.severity == Severity.WARNING]
     assert r00, "unknown indicator must surface an R00 WARNING (defense-in-depth)"
     assert "totally_invented_indicator_xyz" in r00[0].message
+
+
+def test_semantic_validator_warns_on_unknown_in_optional_and_exit():
+    """The R00 WARNING must also cover optional_conditions and exit_conditions."""
+    from backend.signals.semantic_validator import validate_strategy_semantics, Severity, load_semantic_catalog
+    cat = load_semantic_catalog()
+    strat = {
+        "name": "t", "direction": "LONG",
+        "required_conditions": [{"module": "orderflow", "indicator": "delta_5m",
+                                 "timeframe": "5m", "operator": ">", "value": 0}],
+        "optional_conditions": {"min_required": 1, "conditions": [
+            {"module": "orderflow", "indicator": "invented_optional_key", "operator": ">", "value": 0}]},
+        "exit_conditions": [
+            {"module": "orderflow", "indicator": "invented_exit_key", "operator": "==", "value": True}],
+        "exit_config": {"stop_loss": {"type": "pct_from_entry", "value": 0.5}},
+    }
+    res = validate_strategy_semantics(strat, catalog=cat)
+    r00 = [i for i in res.issues if i.rule_id == "R00" and i.severity == Severity.WARNING]
+    assert r00, "unknown indicators in optional/exit must surface an R00 WARNING"
+    msg = r00[0].message
+    assert "invented_optional_key" in msg and "invented_exit_key" in msg
+
+
+def test_semantic_validator_no_crash_on_scalar_exit_conditions():
+    """A malformed `exit_conditions: true` (truthy non-iterable) must not raise
+    (the L-4 extra-block scan uses list += ...; a scalar would TypeError)."""
+    from backend.signals.semantic_validator import validate_strategy_semantics, load_semantic_catalog
+    cat = load_semantic_catalog()
+    for bad in (True, 1, "oops"):
+        strat = {
+            "name": "t", "direction": "LONG",
+            "required_conditions": [{"module": "orderflow", "indicator": "delta_5m",
+                                     "timeframe": "5m", "operator": ">", "value": 0}],
+            "exit_conditions": bad,
+            "exit_config": {"stop_loss": {"type": "pct_from_entry", "value": 0.5}},
+        }
+        # Must not raise — malformed exit_conditions is skipped, not fatal.
+        validate_strategy_semantics(strat, catalog=cat)

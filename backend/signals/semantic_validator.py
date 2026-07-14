@@ -356,14 +356,24 @@ def validate_strategy_semantics(
     # rechazan los nombres inventados ANTES de esto, así que esto es defense-in-depth:
     # si algún path llegara acá sin pre-validar nombres, el WARNING lo delata en vez
     # de un "clean" silencioso (R03 incluso se auto-desactiva si TODOS son unknown).
-    _unresolved: list[str] = [ind for ind, entry, _ in resolved if entry is None]
+    # dedup: _resolve_strategy_indicators puede repetir un nombre; mantener orden.
+    _unresolved: list[str] = []
+    for ind, entry, _ in resolved:
+        if entry is None and ind not in _unresolved:
+            _unresolved.append(ind)
     # Además de required (arriba), escanear optional + exit — un indicador
-    # inventado en esos bloques también salta R01-R08 sin dejar rastro.
+    # inventado en esos bloques también salta R01-R08 sin dejar rastro. GUARD
+    # isinstance(list): un `exit_conditions: true`/`1` (escalar truthy no-iterable)
+    # con `list += ...` lanzaría TypeError y abortaría el run entero.
     _extra_blocks: list = []
     _opt = yaml_dict.get("optional_conditions")
     if isinstance(_opt, dict):
-        _extra_blocks += _opt.get("conditions", []) or []
-    _extra_blocks += yaml_dict.get("exit_conditions", []) or []
+        _opt_conds = _opt.get("conditions")
+        if isinstance(_opt_conds, list):
+            _extra_blocks += _opt_conds
+    _exit_conds = yaml_dict.get("exit_conditions")
+    if isinstance(_exit_conds, list):
+        _extra_blocks += _exit_conds
     for _c in _extra_blocks:
         if not isinstance(_c, dict):
             continue
