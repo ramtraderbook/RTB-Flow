@@ -16,9 +16,39 @@ Flush pattern mirrors backend/recorder/depth_hf_recorder.py:
   - parquet write offloaded to single-worker ThreadPoolExecutor (off engine thread)
   - on_stop() calls flush() synchronously to drain the buffer before node.dispose()
 
-Reconnect dedup: bounded (set + FIFO deque) — drops only exact trade_id repeats.
-Intentionally preserves ticks with identical (ts, price, qty, side) but different
-trade_ids: legitimate same-value trades occur in live streams.
+G8 hardening — append-only shards (bounded per-flush cost):
+  Periodic / buffer-full flushes (the hot path over a 24h+ live session) write a
+  small APPEND-ONLY shard file (`{date}.partNNNNNNNN.parquet`) containing ONLY the
+  new batch — O(new rows), never a read of the day's accumulated data. The single
+  DataLoader-readable canonical file `{date}.parquet` is (re)built by merging all
+  pending shards ONLY at "finalize" time — i.e. inside the public flush() (called
+  by on_stop() and by the shutdown path in run_live_nautilus.py). This confines the
+  O(day-size) read+sort+rewrite to a single occurrence per session instead of once
+  per periodic flush, which is what let flush cost grow unbounded with session
+  length. Content of the final merged file is byte-for-byte row-equivalent (same
+  rows, same mergesort-stable timestamp order) to what the old whole-day rewrite
+  produced on every flush — only the WHEN of the expensive merge changed.
+  Trade-off: if the process crashes hard before a finalize ever runs, session data
+  survives as valid individual shard parquet files (never corrupted, never lost)
+  but is NOT yet visible to DataLoader (`{date}.parquet` won't exist or will be
+  stale) until a finalize (flush()/on_stop()) merges them. Crash recovery: a NEW
+  LiveTradeRecorder constructed against the SAME capture_dir sweeps and merges any
+  pre-existing orphan shards at __init__ time (`_recover_orphan_shards`), so data
+  from a prior crashed process is never permanently stranded even if the live
+  session later rolls past that date's UTC midnight.
+
+Reconnect dedup: bounded (set + FIFO deque) — drops exact trade_id repeats within
+the eviction window. Additionally hardened (G13) with a monotonic high-watermark:
+Binance aggTrade IDs are strictly increasing 64-bit integers per symbol (contract
+of the exchange API), so any incoming trade_id <= the highest integer trade_id
+ever seen this session can never be a genuinely NEW trade — it can only be a
+replayed OLD id that has scrolled outside the bounded set/deque window. That
+watermark check is skipped (falls back to set-only dedup, i.e. today's behavior)
+whenever trade_id does not parse as an int — which is always true for synthetic
+test fixtures using string ids like "T0", so it never affects test/backtest paths
+and only activates on the real live feed. Intentionally preserves ticks with
+identical (ts, price, qty, side) but different trade_ids: legitimate same-value
+trades occur in live streams.
 
 ADR-006: subscribe TradeTick inside TradingNode → same tick objects indicators consume
 ADR-007: non-blocking periodic flush + on_stop flush via ThreadPoolExecutor
@@ -74,7 +104,11 @@ class LiveTradeRecorder(Actor):
         recorder = LiveTradeRecorder(capture_root="data/live_capture")
         node.trader.add_actor(recorder)
         # In shutdown finally block (before node.dispose()):
-        recorder.flush()
+        recorder.flush()  # finalizing flush: merges pending shards → canonical file
+
+    Periodic/buffer-full auto-flushes during the session write append-only
+    shards only (bounded cost, see module docstring "G8 hardening"); only
+    flush()/on_stop() merge shards into the DataLoader-readable file.
     """
 
     # Max seen-trade_id entries before oldest half is evicted
@@ -103,6 +137,16 @@ class LiveTradeRecorder(Actor):
         # Bounded reconnect-dedup structures: O(1) lookup + FIFO eviction
         self._seen_ids_set: set[str] = set()
         self._seen_ids_deque: deque[str] = deque()
+        # G13: monotonic high-watermark hardening — highest integer trade_id seen
+        # this session. None until the first numeric trade_id arrives (real live
+        # feed); stays None for synthetic non-numeric ids (tests/backtest), which
+        # is the correct no-op fallback to today's set-only dedup.
+        self._max_trade_id_seen: Optional[int] = None
+        # G8: append-only shard bookkeeping — per-date next shard sequence number
+        # and the set of dates with shard(s) not yet merged into the canonical
+        # DataLoader-readable {date}.parquet file.
+        self._shard_seq: dict[str, int] = defaultdict(int)
+        self._pending_shard_dates: set[str] = set()
         # Wall-clock reference for periodic flush scheduling (I/O timing only — not sim-time)
         self._last_flush_wall: float = time.monotonic()
         # Single-worker executor offloads parquet writes off the engine bus thread
@@ -143,6 +187,14 @@ class LiveTradeRecorder(Actor):
                 f"aggTrades directory {_canonical!r}. "
                 "This would clobber real trading history. Set a distinct capture_root / session_id."
             )
+
+        # G8 crash-recovery: fold any orphan shards left by a prior process
+        # that used this exact capture_dir (e.g. crashed before finalize ever
+        # ran) into their canonical {date}.parquet file(s). Runs exactly once,
+        # here, before this instance has written anything of its own — so
+        # every shard found is unambiguously an orphan, never a date this
+        # instance is actively writing.
+        self._recover_orphan_shards()
 
         logger.info(
             "LiveTradeRecorder session=%s capture_dir=%s",
@@ -197,14 +249,20 @@ class LiveTradeRecorder(Actor):
     # ── Public API ────────────────────────────────────────────────────────────
 
     def flush(self) -> None:
-        """Synchronous flush of the in-memory buffer to parquet.
+        """Synchronous FINALIZING flush of the in-memory buffer to parquet.
 
         Safe to call from any thread. Blocks until the current flush completes.
         Called by on_stop() and also by run_live_nautilus.py in the shutdown
         finally block (before node.dispose()) to drain any remaining buffer
         even on SIGINT paths.
+
+        Unlike the periodic/buffer-full auto-flush (shard-only, O(new rows)),
+        this finalizing flush also MERGES all pending append-only shards for
+        every touched date into the single canonical `{date}.parquet` file
+        DataLoader reads (see module docstring, "G8 hardening"). Idempotent:
+        calling it again with no new data/pending shards is a cheap no-op.
         """
-        self._flush_locked()
+        self._flush_locked(finalize=True)
 
     # ── Internal ─────────────────────────────────────────────────────────────
 
@@ -223,8 +281,36 @@ class LiveTradeRecorder(Actor):
         if trade_id in self._seen_ids_set:
             return
 
+        # G13: monotonic high-watermark hardening. Binance aggTrade ids are
+        # strictly increasing per symbol, so a genuinely NEW trade always has
+        # trade_id > every id seen so far. If trade_id_int <= the highest id
+        # ever seen, this cannot be new — it is a replayed OLD id that already
+        # scrolled outside the bounded set/deque eviction window below. Falls
+        # back to a no-op (None) for non-numeric ids, which never drops a real
+        # tick and matches today's behavior for synthetic test/backtest ids.
+        try:
+            trade_id_int: Optional[int] = int(trade_id)
+        except (TypeError, ValueError):
+            trade_id_int = None
+
+        if (
+            trade_id_int is not None
+            and self._max_trade_id_seen is not None
+            and trade_id_int <= self._max_trade_id_seen
+        ):
+            logger.debug(
+                "LiveTradeRecorder: dropping stale replayed trade_id=%s "
+                "(max seen=%s, outside dedup eviction window)",
+                trade_id, self._max_trade_id_seen,
+            )
+            return
+
         self._seen_ids_set.add(trade_id)
         self._seen_ids_deque.append(trade_id)
+        if trade_id_int is not None and (
+            self._max_trade_id_seen is None or trade_id_int > self._max_trade_id_seen
+        ):
+            self._max_trade_id_seen = trade_id_int
 
         # Evict oldest half when the bounded set overflows
         if len(self._seen_ids_set) > self._DEDUP_MAX:
@@ -258,48 +344,126 @@ class LiveTradeRecorder(Actor):
                 self._flush_pending.set()
                 self._executor.submit(self._flush_locked)
 
-    def _flush_locked(self) -> None:
-        """Write-then-clear under flush lock.
+    def _recover_orphan_shards(self) -> None:
+        """Fold pre-existing orphan shard files into their canonical files.
+
+        G8 crash-recovery: if a prior process using this exact _capture_dir
+        crashed (or was killed) before a finalizing flush ever ran, its
+        append-only shards (`{date}.partNNNNNNNN.parquet`) survive intact on
+        disk but are invisible to DataLoader, which only reads the exact
+        `{date}.parquet` name. Without this sweep, that captured data would
+        stay stranded forever once the live session rolls to a new UTC date
+        (nothing would ever trigger a merge for the old date again).
+
+        Called ONCE, at construction, before this instance has written any
+        shard of its own — every date found here is unambiguously an orphan
+        from an earlier process, never a date the current instance is
+        actively writing (idempotency/safety by construction: no shard can
+        exist yet that this instance itself produced).
+
+        No-op if _capture_dir does not exist yet (first-ever session for this
+        capture_root/session_id). Reuses `_merge_day_shards`, so it inherits
+        the exact same mergesort-stable ordering, atomic tmp+os.replace
+        publish, and FIX-4 recovery-file behavior on a corrupted canonical
+        file.
+        """
+        if not os.path.isdir(self._capture_dir):
+            return
+
+        orphan_dates: set[str] = set()
+        for fname in os.listdir(self._capture_dir):
+            if ".part" not in fname or not fname.endswith(".parquet"):
+                continue
+            date_str = fname.split(".part", 1)[0]
+            orphan_dates.add(date_str)
+
+        for date_str in sorted(orphan_dates):
+            self._pending_shard_dates.add(date_str)
+            try:
+                self._merge_day_shards(date_str)
+            except Exception as exc:
+                logger.error(
+                    "LiveTradeRecorder: orphan shard recovery failed for %s "
+                    "(shards left in place, retried on next finalize): %s",
+                    date_str,
+                    exc,
+                )
+
+    def _flush_locked(self, finalize: bool = False) -> None:
+        """Write-then-clear under flush lock, optionally finalizing (merging).
 
         Pattern from depth_hf_recorder.py:
           1. Snapshot the buffer (copy, do not clear yet).
-          2. Attempt parquet write.
+          2. Attempt an append-only shard write (O(new rows) — never reads the
+             day's accumulated data).
           3. On SUCCESS: discard only the rows that were written, preserving any
              rows that arrived during the write.
           4. On FAILURE: leave buffer intact for the next flush attempt.
 
-        Protected by _flush_lock: periodic executor flush and on_stop flush
-        never run concurrently on the same parquet file.
+        Protected by _flush_lock: periodic executor flush and on_stop/finalize
+        flush never run concurrently on the same shard/parquet files.
 
         FIX 1: _flush_pending is cleared at the very start so new ticks can
         trigger a new submit as soon as this flush begins executing.
+
+        Args:
+            finalize: when True (public flush(), on_stop()), also merges every
+                pending shard (this call's + any left over from prior periodic
+                flushes) into the single canonical `{date}.parquet` file. When
+                False (periodic/buffer-full auto-flush), only the cheap shard
+                write happens — this is what keeps per-flush cost bounded over
+                a long-running session (G8).
         """
         # FIX 1: clear the pending flag BEFORE acquiring the write lock so new
         # buffer-full ticks can schedule the next flush while this one runs.
         self._flush_pending.clear()
         with self._flush_lock:
-            if not self._buffer:
-                return
-            rows = self._buffer.copy()
-            written = len(rows)
-            try:
-                self._write_parquet(rows)
-            except Exception as exc:
-                logger.error(
-                    "LiveTradeRecorder flush error (%d rows pending): %s",
-                    len(self._buffer),
-                    exc,
-                )
-                return
-            # Discard exactly the rows we wrote; preserve rows added during the write
-            del self._buffer[:written]
+            touched_dates: set[str] = set()
+            if self._buffer:
+                rows = self._buffer.copy()
+                written = len(rows)
+                try:
+                    touched_dates = self._write_shards(rows)
+                except Exception as exc:
+                    logger.error(
+                        "LiveTradeRecorder flush error (%d rows pending): %s",
+                        len(self._buffer),
+                        exc,
+                    )
+                    return
+                # Discard exactly the rows we wrote; preserve rows added during the write
+                del self._buffer[:written]
 
-    def _write_parquet(self, rows: list[dict]) -> None:
-        """Write rows to day-bucketed parquet files keyed by UTC date of embedded ts.
+            if not finalize:
+                return
 
-        Appends to existing files (read-merge-write). Sorts by timestamp ascending.
-        SAFETY: all writes go to _capture_dir which is under {capture_root}/{session_id}.
-        This path can never equal data/btcusdt/aggTrades/ (different hierarchy).
+            merge_dates = self._pending_shard_dates | touched_dates
+            for date_str in sorted(merge_dates):
+                try:
+                    self._merge_day_shards(date_str)
+                except Exception as exc:
+                    logger.error(
+                        "LiveTradeRecorder: merge error for %s (shards preserved "
+                        "for retry on next finalize): %s",
+                        date_str,
+                        exc,
+                    )
+
+    def _write_shards(self, rows: list[dict]) -> set[str]:
+        """Write an append-only shard file per UTC date touched by this batch.
+
+        O(len(rows)) — never reads any other shard or the existing canonical
+        `{date}.parquet` file. This is the hot path invoked on every periodic
+        and buffer-full auto-flush; keeping it append-only is what bounds
+        per-flush cost independent of how much data has accumulated so far
+        this session (G8).
+
+        SAFETY: all writes go to _capture_dir which is under
+        {capture_root}/{session_id}. This path can never equal
+        data/btcusdt/aggTrades/ (different hierarchy, guarded in __init__).
+
+        Returns:
+            Set of UTC date strings ("YYYY-MM-DD") that received a new shard.
         """
         # Ensure capture directory exists (on_start may not have run in tests)
         os.makedirs(self._capture_dir, exist_ok=True)
@@ -312,42 +476,120 @@ class LiveTradeRecorder(Actor):
             ).strftime("%Y-%m-%d")
             by_date[date_str].append(row)
 
+        touched: set[str] = set()
         for date_str, date_rows in by_date.items():
-            path = os.path.join(self._capture_dir, f"{date_str}.parquet")
-            new_df = pd.DataFrame(date_rows, columns=_COLUMNS).astype(_DTYPES)
-
-            if os.path.exists(path):
-                try:
-                    existing = pd.read_parquet(path)
-                    combined = pd.concat([existing, new_df], ignore_index=True)
-                    combined.sort_values("timestamp", kind="mergesort", inplace=True)
-                    combined.reset_index(drop=True, inplace=True)
-                except Exception as exc:
-                    # FIX 4: do NOT silently overwrite — that would discard all
-                    # previously-flushed ticks.  Write the new batch to a recovery
-                    # file so the original intact parquet is preserved.
-                    recovery_path = os.path.join(
-                        self._capture_dir,
-                        f"{date_str}.parquet.recovery.{int(time.time() * 1000)}",
-                    )
-                    logger.error(
-                        "LiveTradeRecorder: error reading %s: %s — "
-                        "writing new batch to %s to preserve prior data",
-                        path,
-                        exc,
-                        recovery_path,
-                    )
-                    new_df.sort_values("timestamp", kind="mergesort").reset_index(drop=True).to_parquet(
-                        recovery_path, compression="snappy", index=False
-                    )
-                    continue  # CRITICAL: skip overwriting the intact original
-            else:
-                combined = new_df.sort_values("timestamp", kind="mergesort").reset_index(drop=True)
-
-            combined.to_parquet(path, compression="snappy", index=False)
-            logger.debug(
-                "LiveTradeRecorder: %d rows → %s/%s.parquet",
-                len(combined),
-                self._symbol,
-                date_str,
+            seq = self._shard_seq[date_str]
+            self._shard_seq[date_str] = seq + 1
+            shard_path = os.path.join(
+                self._capture_dir, f"{date_str}.part{seq:08d}.parquet"
             )
+            tmp_path = shard_path + ".tmp"
+
+            df = pd.DataFrame(date_rows, columns=_COLUMNS).astype(_DTYPES)
+            # Batch-local stable sort: rows within one flush are already
+            # near-time-ordered from the live stream; this only orders the
+            # NEW rows, never touches any other shard or the canonical file.
+            df.sort_values("timestamp", kind="mergesort", inplace=True)
+            df.reset_index(drop=True, inplace=True)
+            df.to_parquet(tmp_path, compression="snappy", index=False)
+            os.replace(tmp_path, shard_path)  # atomic publish of the shard
+
+            self._pending_shard_dates.add(date_str)
+            touched.add(date_str)
+            logger.debug(
+                "LiveTradeRecorder: %d rows → shard %s",
+                len(df),
+                os.path.basename(shard_path),
+            )
+        return touched
+
+    def _merge_day_shards(self, date_str: str) -> None:
+        """Consolidate all pending shards for date_str into the canonical file.
+
+        Runs ONLY at finalize time (public flush() / on_stop()) — never on the
+        periodic/buffer-full hot path. This is the single place per date, per
+        session, that reads the day's accumulated data — bounding the
+        O(day-size) read+sort+rewrite cost to (at most) one occurrence instead
+        of once per periodic flush (G8). Resulting canonical file content is
+        row-equivalent to what the old whole-day-rewrite-per-flush produced:
+        same rows, same mergesort-stable ascending timestamp order.
+
+        SAFETY: atomic tmp+os.replace publish of the merged canonical file.
+        Shards are only deleted AFTER the canonical file is durably published,
+        and only cleared from _pending_shard_dates after that same point — if
+        this raises partway through, shards remain on disk and this date stays
+        in _pending_shard_dates so the NEXT finalize retries the merge from
+        scratch (idempotent: no row is ever double-counted, since a shard is
+        never deleted before its rows are durably in the canonical file).
+        """
+        shard_paths = sorted(
+            os.path.join(self._capture_dir, fname)
+            for fname in os.listdir(self._capture_dir)
+            if fname.startswith(f"{date_str}.part") and fname.endswith(".parquet")
+        )
+        if not shard_paths:
+            self._pending_shard_dates.discard(date_str)
+            return
+
+        canonical_path = os.path.join(self._capture_dir, f"{date_str}.parquet")
+        frames: list[pd.DataFrame] = []
+
+        if os.path.exists(canonical_path):
+            try:
+                frames.append(pd.read_parquet(canonical_path))
+            except Exception as exc:
+                # FIX 4: do NOT silently overwrite — that would discard all
+                # previously-merged ticks. Write the pending shards' rows to a
+                # recovery file so the original intact canonical file is
+                # preserved. Shards are intentionally NOT deleted here so a
+                # future manual/automated recovery can still reach them.
+                recovery_path = os.path.join(
+                    self._capture_dir,
+                    f"{date_str}.parquet.recovery.{int(time.time() * 1000)}",
+                )
+                logger.error(
+                    "LiveTradeRecorder: error reading canonical %s during merge: "
+                    "%s — writing pending shards to %s to preserve prior data",
+                    canonical_path,
+                    exc,
+                    recovery_path,
+                )
+                shard_frames = [pd.read_parquet(p) for p in shard_paths]
+                merged_new = pd.concat(shard_frames, ignore_index=True)
+                merged_new.sort_values("timestamp", kind="mergesort", inplace=True)
+                merged_new.reset_index(drop=True, inplace=True)
+                tmp_recovery = recovery_path + ".tmp"
+                merged_new.to_parquet(tmp_recovery, compression="snappy", index=False)
+                os.replace(tmp_recovery, recovery_path)
+                return  # CRITICAL: skip overwriting/deleting; preserve for retry
+
+        for shard_path in shard_paths:
+            frames.append(pd.read_parquet(shard_path))
+
+        combined = pd.concat(frames, ignore_index=True)
+        combined.sort_values("timestamp", kind="mergesort", inplace=True)
+        combined.reset_index(drop=True, inplace=True)
+        combined = combined.astype(_DTYPES)
+
+        tmp_path = canonical_path + ".tmp"
+        combined.to_parquet(tmp_path, compression="snappy", index=False)
+        os.replace(tmp_path, canonical_path)  # atomic publish of the canonical file
+
+        for shard_path in shard_paths:
+            try:
+                os.remove(shard_path)
+            except OSError:
+                # Best-effort cleanup: a stray shard file is harmless — its
+                # rows are already durably in the canonical file above, and it
+                # is never matched by the exact "{date}.parquet" name DataLoader
+                # reads, so it cannot cause duplicate rows on the next load.
+                pass
+
+        self._pending_shard_dates.discard(date_str)
+        logger.debug(
+            "LiveTradeRecorder: merged %d shard(s) → %d rows → %s/%s.parquet",
+            len(shard_paths),
+            len(combined),
+            self._symbol,
+            date_str,
+        )

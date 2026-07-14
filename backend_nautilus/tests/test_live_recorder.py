@@ -8,6 +8,22 @@ Tests:
   5. test_append_safety                   — two flushes → combined rows, monotone timestamp
   6. test_reconnect_dup_dropped_by_trade_id — same trade_id → one row; same values diff id → two rows
 
+G8 (append-only shard hardening):
+  7. test_periodic_flush_is_shard_only_no_day_read — periodic/non-finalizing flush never
+     calls pd.read_parquet and never creates the canonical file; only finalize() merges.
+  8. test_finalize_merge_content_equivalence_to_full_buffer — merged canonical file after
+     finalize() == sorted concatenation of everything buffered across periodic flushes.
+
+G13 (dedup high-watermark hardening):
+  9. test_dedup_watermark_rejects_stale_id_after_eviction_window — a numeric trade_id
+     evicted from the bounded set/deque window is still rejected on replay; a genuinely
+     new (higher) trade_id is still accepted.
+
+G8 (orphan-shard crash recovery):
+  10. test_orphan_shard_recovery_on_init — shards left by a crashed prior session
+      (no finalize ever ran) are merged into the canonical {date}.parquet by a new
+      recorder instance constructed against the same capture dir.
+
 Run (must use .venv-nautilus):
     C:/Users/ramir/Desktop/RTB-Flow-v1.0/.venv-nautilus/Scripts/python.exe \\
         -m pytest backend_nautilus/tests/test_live_recorder.py -v
@@ -473,3 +489,214 @@ def test_canonical_guard_case_insensitive_on_windows(tmp_path, monkeypatch):
             symbol="btcusdt",
             session_id="test_case",
         )
+
+
+# ---------------------------------------------------------------------------
+# G8.1 — periodic/non-finalizing flush is shard-only (no whole-day read)
+# ---------------------------------------------------------------------------
+
+def test_periodic_flush_is_shard_only_no_day_read(tmp_path, monkeypatch):
+    """Periodic (non-finalizing) flushes never read the accumulated canonical
+    file — only a finalizing flush (public flush()/on_stop()) does. This
+    bounds per-flush I/O cost independent of how much data has already
+    accumulated this session, instead of growing with session length.
+    """
+    recorder = _make_recorder(tmp_path, session_id="test_shard_only")
+
+    ts_base = _BASE_TS_NS
+    read_calls: list = []
+    orig_read_parquet = pd.read_parquet
+
+    def spy_read_parquet(*args, **kwargs):
+        read_calls.append(args[0] if args else kwargs.get("path"))
+        return orig_read_parquet(*args, **kwargs)
+
+    monkeypatch.setattr(pd, "read_parquet", spy_read_parquet)
+
+    # Simulate 10 periodic (non-finalizing) flush cycles, as would happen
+    # repeatedly over a long-running live session.
+    for cycle in range(10):
+        for i in range(5):
+            idx = cycle * 5 + i
+            recorder._buffer_tick(
+                _make_tick(
+                    ts_base + idx * 1_000_000_000, 50000.0 + idx, 0.1,
+                    AggressorSide.BUYER, f"S{idx}",
+                )
+            )
+        recorder._flush_locked(finalize=False)  # periodic/buffer-full hot path
+
+    assert read_calls == [], (
+        "periodic/shard-only flush must never call pd.read_parquet "
+        f"(bounded-cost invariant), got {len(read_calls)} call(s)"
+    )
+
+    capture_dir = str(tmp_path / "live_capture" / "test_shard_only" / "btcusdt" / "aggTrades")
+    shard_files = [f for f in os.listdir(capture_dir) if ".part" in f]
+    assert len(shard_files) == 10, (
+        f"expected 10 shard files (one per periodic flush cycle), got {len(shard_files)}"
+    )
+
+    canonical_path = os.path.join(capture_dir, "2026-06-10.parquet")
+    assert not os.path.exists(canonical_path), (
+        "canonical DataLoader-readable file must not exist yet — "
+        "only a finalizing flush merges shards into it"
+    )
+
+    # The ONE finalizing flush is allowed to read/merge the accumulated shards.
+    recorder.flush()
+    assert len(read_calls) >= 1, "finalize() must merge pending shards"
+    assert os.path.exists(canonical_path)
+    assert not [f for f in os.listdir(capture_dir) if ".part" in f], (
+        "shard files must be cleaned up after a successful merge"
+    )
+
+
+# ---------------------------------------------------------------------------
+# G8.2 — finalize merge is content-equivalent to the old whole-day rewrite
+# ---------------------------------------------------------------------------
+
+def test_finalize_merge_content_equivalence_to_full_buffer(tmp_path):
+    """The merged canonical file produced by finalize() contains exactly the
+    rows buffered across all periodic flushes, sorted by timestamp ascending
+    — row-equivalent to what a single whole-day rewrite of the same buffered
+    rows would have produced under the old read-concat-rewrite-every-flush
+    design.
+    """
+    recorder = _make_recorder(tmp_path, session_id="test_merge_equiv")
+    ts_base = _BASE_TS_NS
+
+    expected_timestamps_ms: list[int] = []
+    for cycle in range(4):
+        for i in range(5):
+            idx = cycle * 5 + i
+            ts_ns = ts_base + idx * 1_000_000_000
+            expected_timestamps_ms.append(ts_ns // 1_000_000)
+            recorder._buffer_tick(
+                _make_tick(ts_ns, 50000.0 + idx, 0.1, AggressorSide.BUYER, f"E{idx}")
+            )
+        recorder._flush_locked(finalize=False)  # periodic hot path: shard-only
+
+    recorder.flush()  # finalize: merges all 4 pending shards into one file
+
+    df = _load_capture(tmp_path, "test_merge_equiv", "2026-06-10")
+    assert len(df) == 20, f"expected all 20 buffered rows to survive the merge, got {len(df)}"
+    assert list(df["timestamp"]) == sorted(expected_timestamps_ms), (
+        "merged canonical file must contain every buffered row in ascending "
+        "timestamp order, identical to the old whole-day-rewrite output"
+    )
+
+
+# ---------------------------------------------------------------------------
+# G13 — dedup high-watermark rejects a stale replay after eviction
+# ---------------------------------------------------------------------------
+
+def test_dedup_watermark_rejects_stale_id_after_eviction_window(tmp_path):
+    """A numeric trade_id that has scrolled outside the bounded set/deque
+    eviction window is still rejected on replay via the monotonic
+    high-watermark (G13). A genuinely NEW (higher) trade_id must still be
+    accepted regardless of watermark state.
+    """
+    recorder = _make_recorder(tmp_path, session_id="test_watermark")
+    recorder._DEDUP_MAX = 4  # tiny window to force eviction quickly
+
+    ts_base = _BASE_TS_NS
+    # 6 distinct numeric ids: triggers one eviction round (drops the 2 oldest).
+    for i, tid in enumerate(["100", "101", "102", "103", "104", "105"]):
+        recorder._buffer_tick(
+            _make_tick(ts_base + i * 1_000_000_000, 50000.0 + i, 0.1, AggressorSide.BUYER, tid)
+        )
+
+    assert len(recorder._buffer) == 6, "all 6 distinct ids should have been buffered"
+    assert "100" not in recorder._seen_ids_set, (
+        "trade_id '100' must have scrolled outside the tiny eviction window"
+    )
+
+    # Replay of the evicted-but-already-seen id "100" — the watermark (max
+    # seen = 105) must reject it even though the set/deque no longer hold it.
+    replay_ts = ts_base + 6_000_000_000
+    recorder._buffer_tick(
+        _make_tick(replay_ts, 50000.0, 0.1, AggressorSide.BUYER, "100")
+    )
+    assert len(recorder._buffer) == 6, (
+        "replayed stale trade_id (below watermark) must be dropped, "
+        "no duplicate row should be buffered"
+    )
+
+    # A genuinely NEW (higher than any seen) trade_id must still be accepted.
+    new_ts = ts_base + 7_000_000_000
+    recorder._buffer_tick(
+        _make_tick(new_ts, 50007.0, 0.1, AggressorSide.BUYER, "106")
+    )
+    assert len(recorder._buffer) == 7, "genuinely new trade_id must still be accepted"
+
+    recorder.flush()
+    df = _load_capture(tmp_path, "test_watermark", "2026-06-10")
+    assert len(df) == 7, "no duplicate row from the replayed stale id must reach parquet"
+
+
+# ---------------------------------------------------------------------------
+# G8.3 — orphan-shard crash recovery on init
+# ---------------------------------------------------------------------------
+
+def test_orphan_shard_recovery_on_init(tmp_path):
+    """Shards left behind by a crashed prior session (no finalize ever ran)
+    are folded into the canonical {date}.parquet by a NEW recorder instance
+    constructed against the same capture dir — no captured data is stranded,
+    even if the live session later rolls past that date's UTC midnight.
+    """
+    session_id = "test_crash_recovery"
+    ts_base = _BASE_TS_NS
+
+    # "Crashed" session: two periodic (shard-only) flush cycles, then the
+    # process dies — on_stop()/flush() (the finalizing/merging path) NEVER runs.
+    crashed = _make_recorder(tmp_path, session_id=session_id)
+    expected_ts_ms: list[int] = []
+    for cycle in range(2):
+        for i in range(3):
+            idx = cycle * 3 + i
+            ts_ns = ts_base + idx * 1_000_000_000
+            expected_ts_ms.append(ts_ns // 1_000_000)
+            crashed._buffer_tick(
+                _make_tick(ts_ns, 50000.0 + idx, 0.1, AggressorSide.BUYER, f"C{idx}")
+            )
+        crashed._flush_locked(finalize=False)  # periodic hot path only — no finalize
+
+    capture_dir = str(tmp_path / "live_capture" / session_id / "btcusdt" / "aggTrades")
+    canonical_path = os.path.join(capture_dir, "2026-06-10.parquet")
+
+    shard_files_before = [f for f in os.listdir(capture_dir) if ".part" in f]
+    assert len(shard_files_before) == 2, (
+        f"expected 2 orphan shards from the crashed session, got {shard_files_before}"
+    )
+    assert not os.path.exists(canonical_path), (
+        "no finalize ever ran — canonical file must not exist before recovery"
+    )
+
+    # "Restart": a NEW recorder instance targets the SAME capture dir. Its
+    # __init__ must sweep and merge the orphan shards left by `crashed`.
+    recovered = _make_recorder(tmp_path, session_id=session_id)
+
+    assert os.path.exists(canonical_path), (
+        "orphan shard recovery must run at construction and produce the canonical file"
+    )
+    shard_files_after = [f for f in os.listdir(capture_dir) if ".part" in f]
+    assert shard_files_after == [], (
+        f"orphan shards must be consumed (merged + deleted) by recovery, found {shard_files_after}"
+    )
+
+    df = _load_capture(tmp_path, session_id, "2026-06-10")
+    assert len(df) == 6, f"expected all 6 rows from the crashed session's shards, got {len(df)}"
+    assert list(df["timestamp"]) == sorted(expected_ts_ms), (
+        "recovered canonical file must contain every orphaned row in ascending timestamp order"
+    )
+
+    # The recovered instance must be able to continue writing normally
+    # afterwards (recovery must not leave it in a broken state).
+    extra_ts_ns = ts_base + 6_000_000_000
+    recovered._buffer_tick(
+        _make_tick(extra_ts_ns, 50006.0, 0.1, AggressorSide.BUYER, "C-EXTRA")
+    )
+    recovered.flush()
+    df_after = _load_capture(tmp_path, session_id, "2026-06-10")
+    assert len(df_after) == 7, "recorder must remain fully functional after orphan recovery"
