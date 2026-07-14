@@ -80,9 +80,25 @@ def _make_em(freshness_tracker) -> ExitManager:
     return ExitManager(registry=bridge, freshness_tracker=freshness_tracker)
 
 
-def _ctx(market_mode: str = "RANGE") -> ContextState:
+def _ctx(market_mode: str = "RANGE", *, now_ms: Optional[float] = None) -> ContextState:
+    """Build a ContextState double.
+
+    When ``now_ms`` is supplied the state is stamped as a FRESHLY-EVALUATED,
+    still-VALID 4H context (evaluated_at=now_ms, valid_until in the future) —
+    exactly what ``context_evaluator.evaluate`` always produces in live. This is
+    required to exercise ``exit_on_context_invalidation``: the ExitManager FIX F
+    trust guard (``is_stale``/``is_valid``) deliberately refuses to close a
+    position on an UNVERIFIABLE regime, so a bare, never-evaluated ContextState
+    (evaluated_at=0, valid_until=0) is treated as untrustworthy and never
+    invalidates — that is a capital-safety feature, not a bug. Callers that only
+    need the mode (and rely on the "allowed" / empty-restriction short-circuit)
+    may omit ``now_ms``.
+    """
     c = ContextState()
     c.market_mode = market_mode
+    if now_ms is not None:
+        c.evaluated_at = now_ms
+        c.valid_until = now_ms + 24 * 3600 * 1000.0
     return c
 
 
@@ -119,7 +135,8 @@ def test_context_invalidation_takes_priority_over_max_hold_under_stale():
     now_ms = entry + 120_000.0  # also past max_hold
 
     exit_sig = em.check_exit(
-        pos, current_price=100_000.0, context=_ctx("TRENDING_BEARISH"), now_ms=now_ms
+        pos, current_price=100_000.0,
+        context=_ctx("TRENDING_BEARISH", now_ms=now_ms), now_ms=now_ms
     )
 
     assert exit_sig is not None

@@ -69,9 +69,22 @@ def _position_payload() -> dict:
     }
 
 
-def _ctx(mode: str) -> ContextState:
+def _ctx(mode: str, *, now_ms: float | None = None) -> ContextState:
+    """Build a ContextState double.
+
+    When ``now_ms`` is supplied the state is a FRESHLY-EVALUATED, still-VALID 4H
+    context (as ``context_evaluator.evaluate`` always produces in live). The
+    ExitManager FIX F trust guard refuses to close a position on an unverifiable
+    regime, so a bare ContextState (evaluated_at=0/valid_until=0) never
+    invalidates — a capital-safety feature. Pass ``now_ms`` to exercise
+    context_invalidation; omit it when the mode is inside the allowed set (the
+    result is None either way).
+    """
     ctx = ContextState()
     ctx.market_mode = mode
+    if now_ms is not None:
+        ctx.evaluated_at = now_ms
+        ctx.valid_until = now_ms + 24 * 3600 * 1000.0
     return ctx
 
 
@@ -97,7 +110,7 @@ def test_resumed_position_closes_on_disallowed_mode():
     result = em.check_exit(
         position=strat._current_position,
         current_price=100_500.0,
-        context=_ctx("TRENDING_BEARISH"),  # outside allowed set
+        context=_ctx("TRENDING_BEARISH", now_ms=_NOW_MS),  # outside allowed set
         now_ms=_NOW_MS,
     )
     assert result is not None and result.reason == "context_invalidation"
