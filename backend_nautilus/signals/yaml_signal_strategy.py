@@ -3752,6 +3752,26 @@ class YAMLSignalStrategy(Strategy):
                 self._record_native_equity_snapshot(_snapshot_position)
             else:
                 self._record_native_equity_snapshot(position)
+            # G6-a: evaluate the daily-loss kill-switch immediately after a
+            # losing CLOSE latches `_native_current_equity`, instead of
+            # waiting for the NEXT entry attempt (`allow_entry`'s own
+            # step-4 check is untouched — this is an ADDITIONAL, earlier
+            # trip trigger). `execution_gate` is only constructed on the
+            # live/testnet/mainnet lanes, so this is a no-op in backtest.
+            # Wrapped defensively: this must never crash the strategy's
+            # event-handling thread (fail-safe — an unexpected error here
+            # degrades to "did not trip early", not a live-strategy crash).
+            _gate = getattr(self._config, "execution_gate", None)
+            if _gate is not None:
+                try:
+                    _gate.check_daily_loss_and_maybe_trip(self._native_current_equity)
+                except Exception:
+                    logger.warning(
+                        "[gate] post-close daily-loss check raised — "
+                        "ignoring (fail-safe: never crash the strategy "
+                        "event thread)",
+                        exc_info=True,
+                    )
             if trade_to_close is self._native_open_trade:
                 self._native_open_trade = None
             if trade_to_close is self._native_ledger_trade_pending_close:

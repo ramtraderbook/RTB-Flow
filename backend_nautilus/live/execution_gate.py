@@ -34,6 +34,36 @@ _log = logging.getLogger("live.execution_gate")
 _DEFAULT_ALLOWED_SYMBOLS: FrozenSet[str] = frozenset({"BTCUSDT-PERP.BINANCE"})
 
 
+def resolve_kill_switch_baseline(
+    fallback_baseline: float,
+    venue_equity: Optional[float],
+) -> float:
+    """Fail-safe daily-loss kill-switch baseline resolution (G6-b).
+
+    Returns `venue_equity` when it is a genuinely finite number; otherwise
+    returns `fallback_baseline` UNCHANGED. This is the single pure seam used
+    both to seed the baseline (operator-capital as fallback) and to
+    re-anchor it later against a real venue equity reading (the existing
+    baseline as fallback) — in both roles, an unavailable, non-finite, or
+    unreadable venue reading NEVER weakens the kill-switch by producing an
+    unpredictable baseline; it simply preserves whatever baseline was
+    already in effect.
+
+    Handles `venue_equity` being `None`, NaN, +/-inf, or a non-numeric type
+    (defensive — a caller could pass an unexpected type from an external
+    read) identically: fall back. Never raises.
+    """
+    if venue_equity is None:
+        return fallback_baseline
+    try:
+        candidate = float(venue_equity)
+    except (TypeError, ValueError):
+        return fallback_baseline
+    if not math.isfinite(candidate):
+        return fallback_baseline
+    return candidate
+
+
 @dataclass
 class ExecutionGate:
     """Business-rules guard placed before every order submission site.
@@ -166,6 +196,93 @@ class ExecutionGate:
 
         # 9. All checks passed — allow
         return True
+
+    def check_daily_loss_and_maybe_trip(self, current_equity: float) -> bool:
+        """Evaluate the daily-loss kill-switch OUTSIDE the entry path (G6-a).
+
+        `allow_entry`'s step-4 check only fires when a NEW entry is
+        attempted — a position that bleeds past `max_daily_loss_usdt` while
+        it stays OPEN would otherwise not trip the switch until the NEXT
+        entry attempt (which may be much later, or never, if no further
+        entry signal fires). Call this immediately after `current_equity`
+        is updated on a position CLOSE so a losing close latches the trip
+        PROMPTLY instead of waiting for the next entry attempt.
+
+        Mirrors `allow_entry`'s step-3 (finiteness guard) and step-4
+        (kill-switch) checks EXACTLY — same fail-closed non-finite guard,
+        same `>=` threshold comparison, same latch (`enabled=False`,
+        `_tripped=True`). This is an ADDITIONAL, earlier trip trigger — it
+        does NOT replace or weaken `allow_entry`'s own check, which keeps
+        running independently at the next entry attempt regardless of
+        whether this method has already run.
+
+        Returns True iff the kill switch was tripped BY THIS CALL. Returns
+        False when: not enabled, already tripped, any non-finite money
+        input, or the loss has not (yet) breached the cap.
+
+        NEVER raises and NEVER un-trips — callers on the strategy's event
+        thread (e.g. `on_position_closed`) must be able to call this
+        unconditionally without risking a crash.
+        """
+        if not self.enabled:
+            return False
+        if self._tripped:
+            # Already tripped — latch is one-way, and we never re-log a
+            # duplicate trip event for an already-tripped gate.
+            return False
+        if not (
+            math.isfinite(current_equity)
+            and math.isfinite(self.session_start_equity)
+            and math.isfinite(self.max_daily_loss_usdt)
+        ):
+            _log.warning(
+                "[gate] Daily-loss check (post-close) skipped — "
+                "reason=non_finite_input",
+            )
+            return False
+
+        session_loss = self.session_start_equity - current_equity
+        if session_loss >= self.max_daily_loss_usdt:
+            self.enabled = False
+            self._tripped = True
+            _log.warning(
+                "[gate] Kill switch TRIPPED (post-close) — "
+                "reason=kill_switch_triggered session_loss=%.2f "
+                "max_daily_loss_usdt=%.2f",
+                session_loss, self.max_daily_loss_usdt,
+            )
+            return True
+        return False
+
+    def reanchor_session_start_equity(self, venue_equity: Optional[float]) -> None:
+        """Fail-safe re-anchor of the kill-switch baseline to a REAL venue
+        equity reading, once available post-connect (mainnet/testnet
+        hardening, G6-b).
+
+        WIRED DEFENSIVELY; empirical validation pending a real testnet
+        session (owner Default-B category) — this re-anchor path has not
+        yet been validated against real fills.
+
+        Fail-safe contract: a `None`/NaN/inf/unreadable `venue_equity` is a
+        no-op — the existing baseline (the operator-capital seed, or a
+        prior successful re-anchor) is preserved UNCHANGED. This can never
+        make the kill-switch less protective by producing an unpredictable
+        baseline from a bad reading.
+
+        NEVER raises. NEVER un-trips the kill switch and never touches
+        `enabled`/`_tripped` — this only affects the reference point used
+        by FUTURE daily-loss comparisons (both `allow_entry`'s step-4 check
+        and `check_daily_loss_and_maybe_trip`).
+        """
+        new_baseline = resolve_kill_switch_baseline(self.session_start_equity, venue_equity)
+        if new_baseline == self.session_start_equity:
+            return
+        _log.info(
+            "[gate] kill-switch baseline re-anchored to REAL venue equity: "
+            "session_start_equity %.4f -> %.4f",
+            self.session_start_equity, new_baseline,
+        )
+        self.session_start_equity = new_baseline
 
     def allow_exit(self, *, symbol: str) -> bool:
         """Evaluate whether an exit order may be submitted.

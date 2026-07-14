@@ -198,6 +198,185 @@ class TestExecutionGateKillSwitch:
         assert result is True
 
 
+class TestCheckDailyLossAndMaybeTrip:
+    """G6-a: the daily-loss kill-switch can also latch on a losing CLOSE,
+    without waiting for the next `allow_entry` call."""
+
+    def test_losing_close_trips_immediately(self) -> None:
+        from backend_nautilus.live.execution_gate import ExecutionGate
+        gate = ExecutionGate(
+            enabled=True,
+            dry_run=False,
+            max_position_usdt=500.0,
+            max_daily_loss_usdt=50.0,
+            session_start_equity=500.0,
+        )
+        tripped = gate.check_daily_loss_and_maybe_trip(449.0)  # loss 51 >= 50
+        assert tripped is True
+        assert gate.enabled is False
+        assert gate._tripped is True
+        # A subsequent allow_entry is blocked by the freshly-latched trip.
+        result = gate.allow_entry(
+            symbol="BTCUSDT-PERP.BINANCE",
+            notional_usdt=100.0,
+            leverage=5,
+            current_equity=449.0,
+        )
+        assert result is False
+
+    def test_close_within_limit_does_not_trip(self) -> None:
+        from backend_nautilus.live.execution_gate import ExecutionGate
+        gate = ExecutionGate(
+            enabled=True,
+            dry_run=False,
+            max_position_usdt=500.0,
+            max_daily_loss_usdt=50.0,
+            session_start_equity=500.0,
+        )
+        tripped = gate.check_daily_loss_and_maybe_trip(470.0)  # loss 30 < 50
+        assert tripped is False
+        assert gate.enabled is True
+        assert gate._tripped is False
+
+    def test_non_finite_equity_does_not_trip_or_crash(self) -> None:
+        from backend_nautilus.live.execution_gate import ExecutionGate
+        gate = ExecutionGate(
+            enabled=True,
+            dry_run=False,
+            max_position_usdt=500.0,
+            max_daily_loss_usdt=50.0,
+            session_start_equity=500.0,
+        )
+        tripped = gate.check_daily_loss_and_maybe_trip(float("nan"))
+        assert tripped is False
+        assert gate.enabled is True
+        assert gate._tripped is False
+
+        tripped_inf = gate.check_daily_loss_and_maybe_trip(float("-inf"))
+        assert tripped_inf is False
+        assert gate.enabled is True
+        assert gate._tripped is False
+
+    def test_already_tripped_stays_tripped_and_returns_false(self) -> None:
+        from backend_nautilus.live.execution_gate import ExecutionGate
+        gate = ExecutionGate(
+            enabled=True,
+            dry_run=False,
+            max_position_usdt=500.0,
+            max_daily_loss_usdt=50.0,
+            session_start_equity=500.0,
+        )
+        first = gate.check_daily_loss_and_maybe_trip(400.0)  # loss 100 >= 50
+        assert first is True
+        assert gate._tripped is True
+        # Calling again (even with a "recovered" equity) never un-trips and
+        # never reports a second trip.
+        second = gate.check_daily_loss_and_maybe_trip(600.0)
+        assert second is False
+        assert gate._tripped is True
+        assert gate.enabled is False
+
+    def test_disabled_gate_never_trips_via_close_check(self) -> None:
+        from backend_nautilus.live.execution_gate import ExecutionGate
+        gate = ExecutionGate(
+            enabled=False,
+            dry_run=False,
+            max_position_usdt=500.0,
+            max_daily_loss_usdt=50.0,
+            session_start_equity=500.0,
+        )
+        tripped = gate.check_daily_loss_and_maybe_trip(0.0)  # huge "loss"
+        assert tripped is False
+        assert gate._tripped is False
+
+
+class TestResolveKillSwitchBaseline:
+    """G6-b: pure fail-safe baseline resolution helper."""
+
+    def test_returns_venue_equity_when_finite(self) -> None:
+        from backend_nautilus.live.execution_gate import resolve_kill_switch_baseline
+        assert resolve_kill_switch_baseline(1000.0, 950.5) == 950.5
+
+    def test_falls_back_when_venue_equity_is_none(self) -> None:
+        from backend_nautilus.live.execution_gate import resolve_kill_switch_baseline
+        assert resolve_kill_switch_baseline(1000.0, None) == 1000.0
+
+    def test_falls_back_when_venue_equity_is_nan(self) -> None:
+        from backend_nautilus.live.execution_gate import resolve_kill_switch_baseline
+        assert resolve_kill_switch_baseline(1000.0, float("nan")) == 1000.0
+
+    def test_falls_back_when_venue_equity_is_inf(self) -> None:
+        from backend_nautilus.live.execution_gate import resolve_kill_switch_baseline
+        assert resolve_kill_switch_baseline(1000.0, float("inf")) == 1000.0
+        assert resolve_kill_switch_baseline(1000.0, float("-inf")) == 1000.0
+
+    def test_falls_back_on_non_numeric_type(self) -> None:
+        from backend_nautilus.live.execution_gate import resolve_kill_switch_baseline
+        assert resolve_kill_switch_baseline(1000.0, "not-a-number") == 1000.0  # type: ignore[arg-type]
+
+
+class TestExecutionGateReanchorSessionStartEquity:
+    """G6-b: ExecutionGate.reanchor_session_start_equity — fail-safe
+    re-anchoring of the kill-switch baseline. Invariant under test: a bad
+    or unavailable reading NEVER makes the gate less protective (it simply
+    leaves the existing baseline untouched)."""
+
+    def test_reanchors_to_finite_venue_equity(self) -> None:
+        from backend_nautilus.live.execution_gate import ExecutionGate
+        gate = ExecutionGate(session_start_equity=1000.0)
+        gate.reanchor_session_start_equity(880.0)
+        assert gate.session_start_equity == 880.0
+
+    def test_none_reading_never_changes_baseline(self) -> None:
+        from backend_nautilus.live.execution_gate import ExecutionGate
+        gate = ExecutionGate(session_start_equity=1000.0)
+        gate.reanchor_session_start_equity(None)
+        assert gate.session_start_equity == 1000.0
+
+    def test_nan_reading_never_changes_baseline(self) -> None:
+        from backend_nautilus.live.execution_gate import ExecutionGate
+        gate = ExecutionGate(session_start_equity=1000.0)
+        gate.reanchor_session_start_equity(float("nan"))
+        assert gate.session_start_equity == 1000.0
+
+    def test_inf_reading_never_changes_baseline(self) -> None:
+        from backend_nautilus.live.execution_gate import ExecutionGate
+        gate = ExecutionGate(session_start_equity=1000.0)
+        gate.reanchor_session_start_equity(float("inf"))
+        assert gate.session_start_equity == 1000.0
+
+    def test_reanchor_never_untrips_or_touches_enabled(self) -> None:
+        from backend_nautilus.live.execution_gate import ExecutionGate
+        gate = ExecutionGate(
+            enabled=True,
+            dry_run=False,
+            max_daily_loss_usdt=50.0,
+            session_start_equity=500.0,
+        )
+        gate.check_daily_loss_and_maybe_trip(400.0)
+        assert gate._tripped is True
+        assert gate.enabled is False
+        gate.reanchor_session_start_equity(1200.0)
+        assert gate.session_start_equity == 1200.0
+        # A tripped/disabled gate must stay tripped/disabled — re-anchoring
+        # the baseline is not a reset mechanism.
+        assert gate._tripped is True
+        assert gate.enabled is False
+
+    def test_reanchor_can_only_reflect_reality_never_fabricate(self) -> None:
+        """Invariant: repeated no-op readings (bad data) never drift the
+        baseline away from the last KNOWN-GOOD value — only a genuinely
+        finite reading ever moves it."""
+        from backend_nautilus.live.execution_gate import ExecutionGate
+        gate = ExecutionGate(session_start_equity=1000.0)
+        gate.reanchor_session_start_equity(900.0)
+        assert gate.session_start_equity == 900.0
+        gate.reanchor_session_start_equity(float("nan"))
+        assert gate.session_start_equity == 900.0
+        gate.reanchor_session_start_equity(None)
+        assert gate.session_start_equity == 900.0
+
+
 class TestExecutionGateWhitelist:
 
     def test_symbol_not_in_whitelist_blocks(self) -> None:

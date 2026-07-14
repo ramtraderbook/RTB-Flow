@@ -1863,15 +1863,23 @@ def _resolve_session_start_equity(
     in `main()` unchanged and to preserve this function's role as the single
     documented seam for the deferred follow-up below.
 
-    DEFERRED FOLLOW-UP (intentionally not built here): a real-equity-anchored
-    kill-switch needs (1) a post-`node.run()` re-seed of
-    `session_start_equity` once the venue AccountState has actually been
-    reconciled, AND (2) routing `allow_entry`'s `current_equity` through a
-    live real-venue read instead of `_native_current_equity`. Both pieces can
-    only be validated empirically against real testnet/mainnet fills — not by
-    unit tests alone — so this is tracked as a follow-up rather than built
-    speculatively now. `lane` is kept for the log message
-    ("TESTNET-EXEC" | "MAINNET").
+    UPDATE (G6-b): part (1) of the deferred follow-up below is now WIRED —
+    `_PublisherThread._reanchor_kill_switch_baseline` performs a one-shot,
+    post-connect, fail-safe re-anchor of `ExecutionGate.session_start_equity`
+    via `ExecutionGate.reanchor_session_start_equity` once a REAL venue
+    account read succeeds. It cannot run HERE (this function still runs
+    pre-`node.run()`, unchanged) — see `_PublisherThread._build_snapshot`
+    for the call site. That re-anchor is wired DEFENSIVELY; empirical
+    validation against real testnet fills is still pending (owner Default-B
+    category).
+
+    DEFERRED FOLLOW-UP (still not built): part (2) — routing `allow_entry`'s
+    `current_equity` argument through a live real-venue read instead of
+    `_native_current_equity` — remains a follow-up. That would require
+    re-architecting the entry-time read path itself (not just the baseline)
+    onto the engine thread, and can only be validated empirically against
+    real testnet/mainnet fills — not by unit tests alone. `lane` is kept for
+    the log message ("TESTNET-EXEC" | "MAINNET").
     """
     log = logging.getLogger(__name__)
     log.info(
@@ -2420,6 +2428,16 @@ class _PublisherThread(threading.Thread):
         # Reconciliation outcome (position-reconciliation spec § "Snapshot field").
         # Surfaced once in every snapshot write following startup reconciliation.
         self._reconciliation: Optional[dict] = reconciliation
+        # G6-b (kill-switch venue-equity re-anchoring — WIRED DEFENSIVELY,
+        # empirical validation pending a real testnet session, owner
+        # Default-B category): one-shot latch so the baseline re-anchor is
+        # only ATTEMPTED once per session, the first time a real venue
+        # account read succeeds post-connect. Never reset — a failed
+        # attempt (scheduling error) is intentionally NOT retried every
+        # 500ms; the operator-capital baseline stays in effect for the rest
+        # of the session in that case (fail-safe, not a regression: this
+        # mirrors today's behavior of never re-anchoring at all).
+        self._kill_switch_reanchor_attempted: bool = False
 
     @staticmethod
     def _rolling_metrics(trade_history: list) -> dict:
@@ -2803,6 +2821,45 @@ class _PublisherThread(threading.Thread):
         if _is_real_lane and self._instrument_id is not None:
             real_account = _read_real_account_status(self._strategy, self._instrument_id)
 
+        # G6-b: once, after the FIRST successful REAL venue account read on
+        # a real lane, best-effort re-anchor ExecutionGate.session_start_equity
+        # to venue reality instead of leaving it pinned to the operator
+        # --capital baseline for the whole session. WIRED DEFENSIVELY;
+        # empirical validation pending a real testnet session (owner
+        # Default-B category).
+        #
+        # THREAD-SAFETY: mutating `session_start_equity` from THIS thread
+        # would repeat the exact anti-pattern this module already documents
+        # above as unsafe for safety-critical state (`real_account` here is
+        # a best-effort DISPLAY-ONLY read). Instead, only the ALREADY-READ
+        # (immutable) float value is handed off; the actual re-anchor call
+        # (re-reading the account fresh AND mutating the gate) runs on the
+        # engine's own event-loop thread via `call_soon_threadsafe` — the
+        # same dispatch pattern already used by `_FlattenFileWatcherThread`
+        # for its own safety-critical order submission.
+        #
+        # Never blocks this publish tick and never raises: scheduling
+        # failure (or no node reference) silently no-ops and the
+        # operator-capital baseline stays in effect (fail-safe — this can
+        # only ever make the baseline MORE accurate, never regress it).
+        if (
+            _is_real_lane
+            and real_account is not None
+            and not self._kill_switch_reanchor_attempted
+            and self._node is not None
+        ):
+            self._kill_switch_reanchor_attempted = True
+            try:
+                self._node.kernel.loop.call_soon_threadsafe(
+                    self._reanchor_kill_switch_baseline,
+                )
+            except Exception as exc:
+                self._log.warning(
+                    "Could not schedule kill-switch baseline re-anchor: %s "
+                    "— keeping the operator-capital baseline (fail-safe).",
+                    exc,
+                )
+
         if real_account is not None:
             account_status = {
                 "balance": round(real_account["balance"], 4),
@@ -2909,6 +2966,45 @@ class _PublisherThread(threading.Thread):
         # _atomic_write_json uses allow_nan=False as final defense; this
         # sanitizer prevents NaN/Infinity/-Infinity from reaching it.
         return _sanitize_finite(snapshot)
+
+    def _reanchor_kill_switch_baseline(self) -> None:
+        """Runs on the event-loop thread (scheduled via call_soon_threadsafe).
+
+        G6-b (kill-switch venue-equity re-anchoring): re-reads the REAL
+        venue account FRESH on the engine's own thread (never trusts a
+        value captured on `_PublisherThread`'s daemon thread — see the
+        thread-safety note at the `real_account` read in `_build_snapshot`)
+        and, only when that read succeeds with a finite equity, re-anchors
+        `ExecutionGate.session_start_equity` via
+        `ExecutionGate.reanchor_session_start_equity` (itself fail-safe: a
+        bad/unavailable reading is a no-op there too).
+
+        WIRED DEFENSIVELY; empirical validation pending a real testnet
+        session (owner Default-B category).
+
+        Never raises — any failure here must not crash the strategy's
+        event loop; it degrades to "baseline unchanged", which is the
+        SAME behavior as before this fix existed (fail-safe, not a
+        regression).
+        """
+        try:
+            gate = getattr(getattr(self._strategy, "_config", None), "execution_gate", None)
+            if gate is None or self._instrument_id is None:
+                return
+            real_account = _read_real_account_status(self._strategy, self._instrument_id)
+            if real_account is None:
+                self._log.warning(
+                    "Kill-switch baseline re-anchor: REAL venue account not "
+                    "(yet) readable — keeping the operator-capital baseline."
+                )
+                return
+            gate.reanchor_session_start_equity(real_account.get("equity"))
+        except Exception as exc:
+            self._log.warning(
+                "Kill-switch baseline re-anchor failed on engine thread: %s "
+                "— keeping the existing baseline (fail-safe).",
+                exc,
+            )
 
     def run(self) -> None:
         os.makedirs(os.path.dirname(self._SNAPSHOT_FILE), exist_ok=True)
