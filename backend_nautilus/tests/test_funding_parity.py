@@ -26,21 +26,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from backend.indicators.general.funding import FundingTracker
 
-# FundingCalculator will be created in RED→GREEN—import will fail until created
-try:
-    from backend_nautilus.indicators.general.funding import FundingCalculator
-    _FUNDING_CALC_IMPORTED = True
-except ImportError:
-    _FUNDING_CALC_IMPORTED = False
-    FundingCalculator = None  # type: ignore[assignment]
-
-# FundingActor will be created in RED→GREEN—import will fail until created
-try:
-    from backend_nautilus.indicators.general.funding_actor import FundingActor
-    _FUNDING_ACTOR_IMPORTED = True
-except ImportError:
-    _FUNDING_ACTOR_IMPORTED = False
-    FundingActor = None  # type: ignore[assignment]
+from backend_nautilus.indicators.general.funding import FundingCalculator
+from backend_nautilus.indicators.general.funding_actor import FundingActor
 
 # ── Constants matching legacy ────────────────────────────────────────────
 
@@ -151,9 +138,6 @@ class TestFundingCalculatorParity:
 
     def test_synthetic_parity(self):
         """All 10 funding keys match byte-exact on synthetic events (seed=42)."""
-        if FundingCalculator is None:
-            pytest.skip("FundingCalculator not yet created (RED phase)")
-
         rng = random.Random(42)
         events = _gen_synthetic_mark_events(n=30_000, rng=rng)
 
@@ -172,9 +156,6 @@ class TestFundingCalculatorParity:
 
     def test_absent_data_none(self):
         """get_none_snapshot() publishes None for ALL 10 funding keys."""
-        if FundingCalculator is None:
-            pytest.skip("FundingCalculator not yet created (RED phase)")
-
         calc = FundingCalculator()
         none_snap = calc.get_none_snapshot()
 
@@ -190,9 +171,6 @@ class TestFundingCalculatorParity:
 
     def test_no_wall_clock_leak(self):
         """FundingCalculator source code contains zero wall-clock calls."""
-        if FundingCalculator is None:
-            pytest.skip("FundingCalculator not yet created (RED phase)")
-
         import inspect
         source_path = Path(inspect.getfile(FundingCalculator))
 
@@ -213,9 +191,6 @@ class TestFundingCalculatorParity:
 
     def test_empty_history_baseline(self):
         """Empty history (no events) produces valid baseline defaults."""
-        if FundingCalculator is None:
-            pytest.skip("FundingCalculator not yet created (RED phase)")
-
         calc = FundingCalculator()
         result = calc.get_all_indicators()
 
@@ -231,9 +206,6 @@ class TestFundingCalculatorParity:
 
     def test_direction_and_trend(self):
         """Direction/tracked keys respond correctly to rate changes."""
-        if FundingCalculator is None:
-            pytest.skip("FundingCalculator not yet created (RED phase)")
-
         rng = random.Random(7)
         # Generate events with clearly positive rates only
         events_pos = _gen_synthetic_mark_events(
@@ -260,9 +232,6 @@ class TestFundingCalculatorParity:
 
     def test_countdown_computed(self):
         """Countdown is computed from next_funding_time and event timestamp."""
-        if FundingCalculator is None:
-            pytest.skip("FundingCalculator not yet created (RED phase)")
-
         calc = FundingCalculator()
         # Feed one event with known timestamp and next_funding_time
         ev = {
@@ -284,9 +253,6 @@ class TestFundingActor:
 
     def test_actor_absent_data_none(self):
         """Actor publishes None for all 10 funding keys when no data loaded."""
-        if FundingActor is None:
-            pytest.skip("FundingActor not yet created (RED phase)")
-
         from backend_nautilus.registry.adapter import RegistryAdapter
 
         registry = RegistryAdapter()
@@ -304,9 +270,6 @@ class TestFundingActor:
 
     def test_actor_no_wall_clock_imports(self):
         """FundingActor source has zero wall-clock calls."""
-        if FundingActor is None:
-            pytest.skip("FundingActor not yet created (RED phase)")
-
         import inspect
         source_path = Path(inspect.getfile(FundingActor))
 
@@ -326,9 +289,6 @@ class TestFundingActor:
 
     def test_actor_with_data(self):
         """Actor publishes computed values when mark events are seeded."""
-        if FundingActor is None:
-            pytest.skip("FundingActor not yet created (RED phase)")
-
         from backend_nautilus.registry.adapter import RegistryAdapter
 
         rng = random.Random(42)
@@ -367,9 +327,6 @@ class TestFundingActor:
 
     def test_actor_empty_seed_publishes_none(self):
         """Empty seed keeps funding actor in absent-data mode and publishes None."""
-        if FundingActor is None:
-            pytest.skip("FundingActor not yet created (RED phase)")
-
         from backend_nautilus.registry.adapter import RegistryAdapter
 
         registry = RegistryAdapter()
@@ -387,17 +344,12 @@ class TestFundingActor:
 
     def test_actor_registry_publication_after_seed(self):
         """After seeding, registry holds computed values matching calculator."""
-        if FundingActor is None:
-            pytest.skip("FundingActor not yet created (RED phase)")
-
         from backend_nautilus.registry.adapter import RegistryAdapter
 
         rng = random.Random(42)
         events = _gen_synthetic_mark_events(n=15_000, rng=rng)
 
         # Run through calculator directly
-        if FundingCalculator is None:
-            pytest.skip("FundingCalculator not yet created (RED phase)")
         calc = FundingCalculator()
         calc_result = _feed_calculator(calc, events)
 
