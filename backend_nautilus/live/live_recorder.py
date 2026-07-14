@@ -514,12 +514,26 @@ class LiveTradeRecorder(Actor):
              failure here (Windows AV/indexer file locks are realistic) is
              cosmetic only — a stray `.merged` file can never cause duplicate
              rows on a future load or merge.
-        Invariant: a shard already folded into the canonical file can never be
-        re-merged, even across a crash (or a locked-file delete failure)
-        between canonical publish and shard cleanup — unlike the prior
-        best-effort `os.remove(shard_path)`, which left the shard under its
-        ORIGINAL `.parquet` name (still matched by both globs) on any
-        interruption, risking silent row duplication on the next merge.
+        Invariant (once a shard's rename has executed): a shard renamed to
+        `.merged` can never be re-merged — both globs require an exact
+        `.parquet` suffix, so `.merged` files are ignored on every future merge
+        and orphan-recovery. This fully closes the common failure the prior
+        best-effort `os.remove(shard_path)` left open: a *locked-file DELETE
+        failure* (Windows AV/indexer) used to leave the shard under its ORIGINAL
+        `.parquet` name and get it re-folded on the next merge — now the rename
+        is the durable commit point, so a delete/rename failure is cosmetic.
+
+        RESIDUAL (narrow, capture-data only, never order execution): the
+        canonical `os.replace` (publish) happens BEFORE the per-shard rename
+        loop, one shard at a time. A hard process crash landing strictly between
+        the canonical publish and a given shard's own rename leaves that shard
+        as `.parquet` with its rows already durably in the canonical file, so
+        orphan-recovery would re-fold it → duplicate rows for that shard. This
+        window is microseconds-wide (vs the whole publish→delete interval
+        before) and belongs to the capture/replay-parity files only. Full
+        closure would require carrying `trade_id` into the shard schema and a
+        merge-time `drop_duplicates` — deferred as disproportionate for a
+        best-effort capture recorder.
         """
         shard_paths = sorted(
             os.path.join(self._capture_dir, fname)

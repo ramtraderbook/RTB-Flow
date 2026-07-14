@@ -2002,15 +2002,21 @@ def _resolve_session_start_equity(
     in `main()` unchanged and to preserve this function's role as the single
     documented seam for the deferred follow-up below.
 
-    UPDATE (G6-b): part (1) of the deferred follow-up below is now WIRED —
-    `_PublisherThread._reanchor_kill_switch_baseline` performs a one-shot,
-    post-connect, fail-safe re-anchor of `ExecutionGate.session_start_equity`
-    via `ExecutionGate.reanchor_session_start_equity` once a REAL venue
-    account read succeeds. It cannot run HERE (this function still runs
-    pre-`node.run()`, unchanged) — see `_PublisherThread._build_snapshot`
-    for the call site. That re-anchor is wired DEFENSIVELY; empirical
-    validation against real testnet fills is still pending (owner Default-B
-    category).
+    UPDATE (G6-b, then DISABLED in JD RONDA 2): a venue-equity re-anchor of
+    `ExecutionGate.session_start_equity` was briefly wired via
+    `_PublisherThread._reanchor_kill_switch_baseline`. It is now DISABLED and
+    NOT scheduled — it was a frame-mixing hazard: it moved
+    `session_start_equity` into the VENUE frame while the daily-loss check still
+    subtracts `_native_current_equity` (the internal `--capital`-frame ledger),
+    so a testnet faucet balance (venue >> capital) tripped the switch instantly
+    and stickily, and venue < capital lowered protection. The scheduling in
+    `_PublisherThread._build_snapshot` is neutered (`_kill_switch_reanchor_attempted`
+    is forced True) and `_reanchor_kill_switch_baseline` /
+    `ExecutionGate.reanchor_session_start_equity` are retained only as DORMANT,
+    UNCALLED code documenting the deferred design — do NOT re-wire them without
+    also re-seeding `current_equity` into the venue frame AND validating against
+    a real testnet session. The operator-`initial_capital` baseline (frame-
+    consistent with `_native_current_equity`) is the fail-safe default.
 
     DEFERRED FOLLOW-UP (still not built): part (2) — routing `allow_entry`'s
     `current_equity` argument through a live real-venue read instead of
@@ -3108,24 +3114,22 @@ class _PublisherThread(threading.Thread):
         return _sanitize_finite(snapshot)
 
     def _reanchor_kill_switch_baseline(self) -> None:
-        """Runs on the event-loop thread (scheduled via call_soon_threadsafe).
+        """DORMANT / NOT CALLED (disabled in JD RONDA 2 — see
+        `_resolve_session_start_equity`'s docstring and the DISABLED block in
+        `_build_snapshot`). Retained only to document the deferred venue-equity
+        re-anchor design; there are NO call sites. Do NOT re-wire it without
+        also re-seeding `current_equity` into the venue frame AND validating
+        against a real testnet session — as written it re-anchors
+        `session_start_equity` into the VENUE frame while the daily-loss check
+        subtracts the internal `--capital`-frame `_native_current_equity`, a
+        frame mismatch that trips the kill-switch spuriously (venue >> capital)
+        or lowers its protection (venue < capital).
 
-        G6-b (kill-switch venue-equity re-anchoring): re-reads the REAL
-        venue account FRESH on the engine's own thread (never trusts a
-        value captured on `_PublisherThread`'s daemon thread — see the
-        thread-safety note at the `real_account` read in `_build_snapshot`)
-        and, only when that read succeeds with a finite equity, re-anchors
-        `ExecutionGate.session_start_equity` via
-        `ExecutionGate.reanchor_session_start_equity` (itself fail-safe: a
-        bad/unavailable reading is a no-op there too).
-
-        WIRED DEFENSIVELY; empirical validation pending a real testnet
-        session (owner Default-B category).
-
-        Never raises — any failure here must not crash the strategy's
-        event loop; it degrades to "baseline unchanged", which is the
-        SAME behavior as before this fix existed (fail-safe, not a
-        regression).
+        G6-b (design, if ever correctly re-enabled): would re-read the REAL
+        venue account FRESH on the engine's own thread and, only on a finite
+        equity, re-anchor `ExecutionGate.session_start_equity` via
+        `ExecutionGate.reanchor_session_start_equity` (itself fail-safe on a
+        bad/unavailable reading). Never raises.
         """
         try:
             gate = getattr(getattr(self._strategy, "_config", None), "execution_gate", None)
