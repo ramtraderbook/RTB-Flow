@@ -95,7 +95,13 @@ def test_paper_with_compat_fixed_slippage_is_still_rejected(monkeypatch):
 
 def test_testnet_exec_with_default_exec_mode_passes_the_compat_guard(monkeypatch):
     """--testnet-exec alone (default nautilus_trade_fill) must NOT be rejected
-    by the compat-exec-mode guard — it should proceed past it."""
+    by the compat-exec-mode guard — it should proceed past it.
+
+    --session-id is supplied because --testnet-exec now hard-requires a
+    dedicated session id (G7 defensive fix, fix/live-order-lifecycle-r1) to
+    avoid singleton-path cross-lane contamination with the paper lane; it is
+    orthogonal to what this test asserts (that the COMPAT-exec-mode guard lets
+    a default-exec-mode testnet run proceed)."""
     monkeypatch.setattr(
         sys,
         "argv",
@@ -103,6 +109,7 @@ def test_testnet_exec_with_default_exec_mode_passes_the_compat_guard(monkeypatch
             "run_live_nautilus.py",
             "--strategy", "momentum_long",
             "--testnet-exec",
+            "--session-id", "compat-guard-passthrough-test",
         ],
     )
     _patch_find_strategy_file(monkeypatch)

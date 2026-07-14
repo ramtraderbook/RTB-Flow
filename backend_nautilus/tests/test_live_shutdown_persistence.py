@@ -171,3 +171,151 @@ def test_write_final_snapshot_never_raises_on_broken_strategy(rln, tmp_path):
     assert snapshot_path.exists()
     data = json.loads(snapshot_path.read_text(encoding="utf-8"))
     assert data["status"] == "offline"
+
+
+# ── G9 (fix/live-order-lifecycle-r1) — synchronous flush-on-event ──────────
+#
+# Closes the "opened-but-not-yet-snapshotted" crash race: a crash in the
+# up-to-500ms gap right after a position opens/closes must not leave
+# persisted_position=None on restart (which would silently defeat the
+# testnet-exec G1/G2 and mainnet F1 fail-closed reconcile guards).
+
+
+def test_flush_now_writes_a_snapshot_synchronously(rln, tmp_path):
+    """publisher.flush_now() must write a snapshot immediately — it does NOT
+    wait for the 500ms timer loop (the loop thread is never started here)."""
+    snapshot_path = tmp_path / "snapshot.json"
+    ledger = [{"id": 1, "pnl_net": 5.0, "duration_seconds": 30}]
+    publisher = _make_publisher(rln, snapshot_path, ledger)
+
+    assert not snapshot_path.exists()
+    publisher.flush_now()
+    assert snapshot_path.exists()
+
+    data = json.loads(snapshot_path.read_text(encoding="utf-8"))
+    trade_ids = [t["id"] for t in data["trade_history"]]
+    assert trade_ids == [1]
+
+
+def test_flush_now_reflects_a_position_opened_after_construction(rln, tmp_path):
+    """The whole point of G9: a position that becomes visible on the strategy
+    AFTER the publisher was constructed (mirrors on_position_opened firing
+    mid-session) must be captured by a flush_now() call made right after —
+    proving the synchronous hook closes the crash-window gap."""
+    snapshot_path = tmp_path / "snapshot.json"
+    ledger: list = []
+    publisher = _make_publisher(rln, snapshot_path, ledger)
+
+    # Simulate on_position_opened setting _current_position on the strategy.
+    publisher._strategy._current_position = {
+        "side": "LONG", "entry_price": 50000.0, "quantity": 0.01,
+    }
+    publisher.flush_now()
+
+    assert snapshot_path.exists()
+    data = json.loads(snapshot_path.read_text(encoding="utf-8"))
+    assert data["position"] is not None
+
+
+def test_flush_now_never_raises_on_broken_strategy(rln, tmp_path):
+    """Best-effort: a snapshot-build failure inside flush_now() must never
+    propagate — it is called synchronously on the strategy event thread and
+    must never affect order/position handling."""
+    snapshot_path = tmp_path / "snapshot.json"
+
+    class _BrokenStrategy:
+        _sim = None
+
+        def native_trades_for_metrics(self):
+            raise RuntimeError("boom")
+
+    args = argparse.Namespace(strategy="momentum_long", testnet=True, session_id="test_session")
+    publisher = rln._PublisherThread(
+        strategy=_BrokenStrategy(),
+        registry=_FakeRegistry(),
+        args=args,
+        start_ts=time.time(),
+        initial_capital=1000.0,
+        snapshot_file=str(snapshot_path),
+        snapshot_file_tmp=str(snapshot_path) + ".tmp",
+        reconciliation=None,
+    )
+
+    # Must not raise.
+    publisher.flush_now()
+
+
+def test_strategy_config_flush_callback_wired_by_main(rln):
+    """Static guard: main() must wire strategy_inst._config.live_snapshot_flush_callback
+    to publisher.flush_now, right after publisher.start(), before node.run()."""
+    import inspect
+
+    source = inspect.getsource(rln.main)
+    publisher_start_pos = source.index("publisher.start()")
+    wiring_pos = source.index(
+        "strategy_inst._config.live_snapshot_flush_callback = publisher.flush_now"
+    )
+    # The ACTUAL node.run() call (not one of the many docstring/comment
+    # mentions of "node.run()" elsewhere in the function) is preceded by this
+    # comment immediately above it.
+    node_run_pos = source.index("# node.run() blocks until shutdown\n        node.run()")
+    assert publisher_start_pos < wiring_pos < node_run_pos
+
+
+def test_on_position_opened_calls_flush_hook():
+    """Static guard: on_position_opened must call the G9 flush hook."""
+    import importlib
+
+    yss = importlib.import_module("backend_nautilus.signals.yaml_signal_strategy")
+    src = __import__("inspect").getsource(yss.YAMLSignalStrategy.on_position_opened)
+    assert "self._flush_live_snapshot_now()" in src
+
+
+def test_on_position_closed_calls_flush_hook_on_both_return_paths():
+    """Static guard: on_position_closed must call the G9 flush hook on the
+    normal-close return path AND the liquidation-halt early-return path
+    (which returns before reaching the end of the function)."""
+    import importlib
+
+    yss = importlib.import_module("backend_nautilus.signals.yaml_signal_strategy")
+    src = __import__("inspect").getsource(yss.YAMLSignalStrategy.on_position_closed)
+    assert src.count("self._flush_live_snapshot_now()") >= 2
+
+
+def test_flush_live_snapshot_now_calls_callback_when_set():
+    """`YAMLSignalStrategy._flush_live_snapshot_now` only reads self._config —
+    exercise it directly with a minimal stand-in (no full strategy needed)."""
+    import importlib
+    from types import SimpleNamespace
+
+    yss = importlib.import_module("backend_nautilus.signals.yaml_signal_strategy")
+    calls = []
+    fake_self = SimpleNamespace(
+        _config=SimpleNamespace(live_snapshot_flush_callback=lambda: calls.append(1))
+    )
+    yss.YAMLSignalStrategy._flush_live_snapshot_now(fake_self)
+    assert calls == [1]
+
+
+def test_flush_live_snapshot_now_noop_when_callback_none():
+    import importlib
+    from types import SimpleNamespace
+
+    yss = importlib.import_module("backend_nautilus.signals.yaml_signal_strategy")
+    fake_self = SimpleNamespace(_config=SimpleNamespace(live_snapshot_flush_callback=None))
+    # Must not raise.
+    yss.YAMLSignalStrategy._flush_live_snapshot_now(fake_self)
+
+
+def test_flush_live_snapshot_now_swallows_callback_exception():
+    import importlib
+    from types import SimpleNamespace
+
+    yss = importlib.import_module("backend_nautilus.signals.yaml_signal_strategy")
+
+    def _boom():
+        raise RuntimeError("boom")
+
+    fake_self = SimpleNamespace(_config=SimpleNamespace(live_snapshot_flush_callback=_boom))
+    # Must not raise — best-effort, never affects order/position handling.
+    yss.YAMLSignalStrategy._flush_live_snapshot_now(fake_self)

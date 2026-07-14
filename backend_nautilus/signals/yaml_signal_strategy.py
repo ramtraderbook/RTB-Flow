@@ -47,7 +47,7 @@ import logging
 import math
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 from nautilus_trader.common.actor import Actor
 from nautilus_trader.model.data import Bar, BarSpecification, BarType, TradeTick
@@ -197,6 +197,16 @@ class YAMLSignalStrategyConfig:
     strategy_name: Optional[str] = None
     execution_mode: str = "compat_fixed_slippage"
     execution_gate: Optional[ExecutionGate] = None
+    # G9 defensive fix (live-order-lifecycle-r1): optional hook set by the live
+    # runner (scripts/run_live_nautilus.py, all 3 live lanes — paper/testnet-exec/
+    # mainnet) to a synchronous, event-driven snapshot-flush function. Called by
+    # on_position_opened/on_position_closed in addition to the normal 500ms
+    # publisher timer, so a crash in the up-to-500ms gap right after a position
+    # opens/closes still leaves persisted_position reflecting that just-opened/
+    # closed state on restart — closing the "opened-but-not-yet-snapshotted"
+    # reconcile race. None in backtest/Cribado (never set there) — a no-op,
+    # zero behavior change.
+    live_snapshot_flush_callback: Optional[Callable[[], None]] = None
 
 
 class YAMLSignalStrategy(Strategy):
@@ -3189,6 +3199,27 @@ class YAMLSignalStrategy(Strategy):
             net, qty,
         )
 
+    def _flush_live_snapshot_now(self) -> None:
+        """Best-effort synchronous snapshot-flush hook (G9 defensive fix).
+
+        Invokes `self._config.live_snapshot_flush_callback` when the live
+        runner has wired one (paper/testnet-exec/mainnet — see that field's
+        docstring). `None` in backtest/Cribado and in any test/harness that
+        builds a config without it — a no-op. NEVER raises: a snapshot write
+        failure on the calling (strategy event) thread must never affect
+        order/position handling.
+        """
+        callback = getattr(self._config, "live_snapshot_flush_callback", None)
+        if callback is None:
+            return
+        try:
+            callback()
+        except Exception:
+            logger.debug(
+                "Live snapshot flush-on-event callback failed (non-fatal)",
+                exc_info=True,
+            )
+
     def on_position_opened(self, event: Any) -> None:
         """Record Nautilus PositionOpened events for native execution."""
         position = self._native_event_dict(event, "position_opened")
@@ -3204,6 +3235,9 @@ class YAMLSignalStrategy(Strategy):
         self._native_last_realized_pnl = 0.0
         # RONDA 3: new position ⇒ no snapshot has booked its entry fee yet.
         self._native_position_snapshot_fired = False
+        # G9 defensive fix: synchronous flush so a crash before the next 500ms
+        # publisher tick still leaves this open position persisted on disk.
+        self._flush_live_snapshot_now()
 
     def on_position_changed(self, event: Any) -> None:
         """Record Nautilus PositionChanged events for native execution.
@@ -3657,6 +3691,10 @@ class YAMLSignalStrategy(Strategy):
             self._pending_native_exit = None
             self._pending_native_exit_reason = None
             self._native_exit_rejection_count = 0
+            # G9 defensive fix: this is a genuine terminal close (liquidation
+            # echo) — flush here too, this path returns before the flush at
+            # the end of the function.
+            self._flush_live_snapshot_now()
             return
 
         trade_to_close: Optional[dict] = None
@@ -3739,6 +3777,10 @@ class YAMLSignalStrategy(Strategy):
             self._pending_native_exit_reason = None
             self._pending_native_exit = None
             self._native_exit_rejection_count = 0
+
+        # G9 defensive fix: synchronous flush so a crash before the next 500ms
+        # publisher tick still leaves this closed-flat state persisted on disk.
+        self._flush_live_snapshot_now()
 
     # ── Native exit order rejection / denial (ADR-A') ────────────────────────
 

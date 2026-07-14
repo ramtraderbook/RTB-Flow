@@ -106,6 +106,12 @@ def test_testnet_smoke_automated() -> None:
         "--strategy",
         SMOKE_STRAT,
         "--testnet-exec",
+        # G7 defensive fix (fix/live-order-lifecycle-r1): --testnet-exec now
+        # hard-requires --session-id (mirrors mainnet's F6 guard) — without
+        # it the runner exits(2) before ever reaching the gate-injection log
+        # this test asserts on.
+        "--session-id",
+        "testnet-smoke-automated",
         "--capital",
         "100",
         "--leverage",

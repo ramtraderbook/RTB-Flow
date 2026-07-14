@@ -1027,18 +1027,22 @@ def _finite_float_or_default(value: Any, default: float) -> float:
 
 
 def _parse_finite_money_cap_env(env_name: str, raw: str) -> float:
-    """Parse a MAINNET_* money-cap env var, hard-exiting(2) on anything
-    non-numeric or non-finite (F2, forensic audit fix).
+    """Parse a MAINNET_*/TESTNET_* money-cap env var, hard-exiting(2) on
+    anything non-numeric or non-finite (F2, forensic audit fix; reused for
+    TESTNET_MAX_*_USDT by the G14 defensive fix, fix/live-order-lifecycle-r1).
 
     Unlike `_finite_float_or_default` (used for PERSISTED capital, where a
     malformed value degrades to a safe default so a crash-recovery read
     never crashes), a money CAP fed into `ExecutionGate` is a startup
-    CONFIGURATION value: a malformed/non-finite `MAINNET_MAX_POSITION_USDT`
-    or `MAINNET_MAX_DAILY_LOSS_USDT` means the operator's env is
-    mis-provisioned, and this must never silently fall back to a default or
-    (worse) arm the mainnet lane with a NaN/Infinity cap that
-    `ExecutionGate.allow_entry`'s finiteness guard would then have to catch
-    downstream on every single entry. Fail loud, at startup, instead.
+    CONFIGURATION value: a malformed/non-finite `MAINNET_MAX_POSITION_USDT`/
+    `TESTNET_MAX_POSITION_USDT` or `MAINNET_MAX_DAILY_LOSS_USDT`/
+    `TESTNET_MAX_DAILY_LOSS_USDT` means the operator's env is
+    mis-provisioned. This is a consistency/robustness fix, not a bypass fix:
+    `ExecutionGate.allow_entry`'s finiteness guard (step 3) already blocks
+    EVERY entry outright on a NaN/Infinity input, so the un-guarded raw
+    `float()` this replaces was already fail-closed in effect — just via a
+    cryptic "everything silently blocked" symptom instead of a clear startup
+    diagnostic. Fail loud, at startup, instead.
 
     Returns the parsed finite float on success. Logs a `STARTUP ERROR` and
     calls `sys.exit(2)` (never returns) on a non-numeric or non-finite value.
@@ -1063,6 +1067,50 @@ def _parse_finite_money_cap_env(env_name: str, raw: str) -> float:
         sys.exit(2)
         raise AssertionError("unreachable")  # pragma: no cover — guards mocked sys.exit in tests
     return parsed
+
+
+def _build_paper_pass_through_gate(initial_capital: float, leverage: int) -> Any:
+    """Build a PASS-THROUGH `ExecutionGate` for the paper (Sandbox) lane (G15
+    defensive fix, fix/live-order-lifecycle-r1).
+
+    Purpose: the paper lane never had an `ExecutionGate` injected, so the
+    entry/exit gate plumbing (position cap, daily-loss kill-switch,
+    allowed-symbols, dry_run) was never exercised end-to-end before a
+    strategy is promoted straight to `--testnet-exec` — only unit-tested in
+    isolation. This closes that coverage gap WITHOUT changing paper fill
+    behavior: unlike testnet/mainnet (enabled/dry_run/caps come from
+    operator-configured env vars — a REAL risk control), paper deliberately
+    hardcodes `enabled=True, dry_run=False` with GENEROUS caps derived from
+    `(initial_capital, leverage)` so `ExecutionGate.allow_entry`'s full
+    9-step check order (ADR-1) is exercised on every paper order and step 9
+    ("allow") is always reached for any notional a paper session with this
+    capital/leverage can plausibly submit — `max_position_usdt` and
+    `max_daily_loss_usdt` are both floored at a large fixed constant AND
+    scaled off capital/leverage, so even a tiny `--capital` still gets a cap
+    far above anything the session's own leverage-bounded orders could ever
+    reach. `max_leverage` is floored at 125 (Binance USDT-M's own ceiling) so
+    `--leverage` can never exceed it. This is observability/plumbing
+    coverage ONLY — it must never become the paper lane's actual risk
+    control (that stays testnet/mainnet-only).
+
+    Pure and independently unit-testable — `backend_nautilus.live.
+    execution_gate` has zero Nautilus dependency (stdlib only), so this
+    function never needs a running kernel or network to test.
+    """
+    from backend_nautilus.live.execution_gate import ExecutionGate
+
+    _capital = (
+        initial_capital if math.isfinite(initial_capital) and initial_capital > 0 else 1000.0
+    )
+    _leverage = leverage if isinstance(leverage, (int, float)) and leverage > 0 else 1
+    return ExecutionGate(
+        enabled=True,
+        dry_run=False,
+        max_position_usdt=max(_capital * _leverage * 100.0, 1_000_000.0),
+        max_daily_loss_usdt=max(_capital * 100.0, 1_000_000.0),
+        max_leverage=max(int(_leverage), 125),
+        session_start_equity=_capital,
+    )
 
 
 def _check_mainnet_testnet_key_collision(
@@ -2067,6 +2115,211 @@ def _handle_mainnet_reconciliation(
         sys.exit(2)
 
 
+class TestnetReconciliationRefusedError(RuntimeError):
+    """Raised by `_reconcile_testnet_state` (G1/G2 defensive fix,
+    fix/live-order-lifecycle-r1) whenever startup state on the --testnet-exec
+    lane cannot be safely resolved automatically.
+
+    RATIONALE (G1): --testnet-exec routes through `BinanceLiveExecClientFactory`
+    against a REAL venue (Binance testnet) — unlike the paper lane's Sandbox
+    `SimulatedExchange`, which always boots flat by construction (ADR-C), a
+    testnet position may still be genuinely OPEN on restart. Silently
+    flat-restarting a persisted open position (the paper lane's Case-3 policy)
+    would abandon it on the real testnet venue with no exit order ever
+    submitted. This mirrors `RealReconciliationRefusedError`'s mainnet
+    posture — same leading guards (recovery_status, kill_switch_tripped),
+    same Case-1-only-auto-arms policy, same Case-4-anomaly refusal — but is a
+    distinct exception/function pair (not a mainnet-lane reuse) so the
+    testnet-exec lane's refuse-to-arm posture is never accidentally coupled to
+    (or mistaken for) the mainnet gate chain."""
+
+
+def _reconcile_testnet_state(
+    strategy: Any,
+    persisted_state: dict,
+    portfolio_position: Optional[dict] = None,
+) -> dict:
+    """Reconcile persisted state for the --testnet-exec lane (G1/G2 defensive
+    fix). Mirrors `_reconcile_real_state`'s fail-closed policy, scoped to
+    testnet:
+
+      - Leading guards (G2): `recovery_status in {"refused", "ambiguous"}` or
+        `kill_switch_tripped is True` REFUSE TO ARM unconditionally, before
+        even looking at `position` — a kill-switch trip in a PRIOR run of
+        this session must never be silently forgotten on restart (a fresh
+        daily-loss budget must not be silently re-seeded), and a prior
+        un-acknowledged refusal (or an unreadable/corrupt crash-recovery
+        file) must stay refused across restarts.
+      - Case 1 (no persisted position, portfolio read reports flat): fresh
+        start — the only case considered safe to proceed automatically.
+      - Case 2/3 (G1 — any persisted open position, regardless of what the
+        pre-run portfolio read reports): REFUSE TO ARM rather than silently
+        flat-restart (abandons a possibly-still-open real testnet position)
+        or resume from an unverifiable pre-run read (same documented
+        limitation as `_read_real_portfolio_position` — see that function's
+        docstring; it is best-effort here for observability only, it never
+        decides the outcome by itself).
+      - Case 4 (no persisted position, pre-run portfolio read reports OPEN):
+        anomaly — never silently adopted as authoritative. REFUSE TO ARM.
+
+    Never used by the paper (Sandbox) or mainnet paths — only the testnet-exec
+    branch in `main()`'s reconciliation dispatch calls this function; paper
+    keeps `_reconcile_paper_state` untouched (Sandbox always boots flat,
+    ADR-C) and mainnet keeps `_reconcile_real_state` untouched.
+    """
+    log = logging.getLogger(__name__)
+
+    recovery_status = persisted_state.get("recovery_status")
+    if recovery_status in ("refused", "ambiguous"):
+        log.warning(
+            "testnet-exec reconciliation: REFUSING TO ARM — recovery_status=%s "
+            "(sticky prior refusal or unverifiable recovery state); an "
+            "operator must verify the testnet venue state and clear the "
+            "diagnostic snapshot / start a fresh session before this node "
+            "may arm.",
+            recovery_status,
+        )
+        raise TestnetReconciliationRefusedError(
+            f"testnet-exec recovery_status={recovery_status!r}: cannot "
+            "positively confirm a clean slate (sticky prior refusal or "
+            "corrupt/unreadable crash-recovery state) — refusing to arm."
+        )
+
+    if persisted_state.get("kill_switch_tripped"):
+        log.warning(
+            "testnet-exec reconciliation: REFUSING TO ARM — kill switch was "
+            "tripped in a prior run of this session; a restart must not "
+            "silently re-seed the daily-loss budget. A fresh session or "
+            "explicit operator reset is required."
+        )
+        raise TestnetReconciliationRefusedError(
+            "testnet-exec kill-switch sticky: kill switch tripped in a prior "
+            "session run; a fresh session or explicit operator reset is "
+            "required — refusing to arm."
+        )
+
+    persisted_position = persisted_state.get("position")
+    persisted_capital = persisted_state.get("capital")
+    portfolio_state = "FLAT" if portfolio_position is None else "OPEN"
+
+    if persisted_position is None and portfolio_position is None:
+        # Case 1: genuinely fresh start — no-op, safe to arm.
+        log.info("testnet-exec reconciliation: fresh start — no prior state")
+        strategy.reconcile_flat_restart(persisted_capital=persisted_capital)
+        outcome_name = "fresh_start"
+    elif persisted_position is not None:
+        # Cases 2/3 collapsed (G1): ANY persisted open position on a
+        # testnet-exec restart may still be genuinely open on the real
+        # testnet venue. Refuse rather than silently flat-restart (abandons
+        # it) or resume from an unverifiable pre-run read.
+        log.warning(
+            "testnet-exec reconciliation: REFUSING TO ARM — persisted open "
+            "position=%s found on restart; the testnet venue position cannot "
+            "be safely reconciled before node.run() (pre-run portfolio "
+            "read=%s). Flatten/verify the position manually on the testnet "
+            "venue or start a fresh session.",
+            persisted_position, portfolio_state,
+        )
+        raise TestnetReconciliationRefusedError(
+            "testnet-exec mid-trade restart: testnet venue position cannot "
+            "be safely reconciled before node.run(); refusing to arm — "
+            "flatten/verify the position manually or start a fresh session."
+        )
+    else:
+        # Case 4: no persisted state, but the pre-run portfolio read reports
+        # an open position — an anomaly given that read's documented pre-run
+        # limitation. Never silently adopt it as authoritative.
+        log.warning(
+            "testnet-exec reconciliation: REFUSING TO ARM — ANOMALY: no "
+            "persisted state, but the pre-run portfolio read reports OPEN "
+            "position=%s.",
+            portfolio_position,
+        )
+        raise TestnetReconciliationRefusedError(
+            "testnet-exec anomaly: no persisted state but the pre-run "
+            "portfolio read reports an open position — refusing to arm "
+            "until an operator verifies the testnet venue state."
+        )
+
+    outcome = {
+        "outcome": outcome_name,
+        "persisted_position": persisted_position,
+        "portfolio": portfolio_state,
+    }
+
+    # A+C invariant backstop (mirrors the paper/mainnet siblings): only
+    # "fresh_start" ever reaches this point — both refuse-to-arm branches
+    # above raise before falling through — so the strategy MUST be flat.
+    violations: list[str] = []
+    if strategy._pending_native_exit is not None:
+        violations.append("_pending_native_exit is not None")
+    if strategy._pending_native_exit_reason is not None:
+        violations.append("_pending_native_exit_reason is not None")
+    if strategy._current_position is not None:
+        violations.append("_current_position is not None")
+    if strategy._native_open_trade is not None:
+        violations.append("_native_open_trade is not None")
+    if violations:
+        raise RuntimeError(
+            f"A+C reconciliation invariant violated for outcome={outcome_name!r}: "
+            f"{'; '.join(violations)}"
+        )
+
+    log.info(
+        "testnet-exec reconciliation decision: outcome=%s persisted=%s portfolio=%s",
+        outcome["outcome"], outcome["persisted_position"], outcome["portfolio"],
+    )
+    return outcome
+
+
+def _handle_testnet_reconciliation(
+    node: Any,
+    strategy_inst: Any,
+    paper_state: dict,
+    instrument_id: Any,
+    args: argparse.Namespace,
+    snapshot_file: str,
+) -> dict:
+    """Run testnet-exec reconciliation (G1/G2 defensive fix); on refusal,
+    persist a best-effort diagnostic snapshot and hard-exit(2) — BEFORE
+    `node.run()` is ever called. Mirrors `_handle_mainnet_reconciliation`'s
+    structure exactly, scoped to `TestnetReconciliationRefusedError` /
+    `_reconcile_testnet_state`.
+    """
+    log = logging.getLogger(__name__)
+    portfolio_position = _read_real_portfolio_position(node, instrument_id)
+    try:
+        return _reconcile_testnet_state(
+            strategy_inst, paper_state, portfolio_position=portfolio_position,
+        )
+    except TestnetReconciliationRefusedError as exc:
+        log.critical(
+            "TESTNET-EXEC ARM REFUSED — reconciliation could not safely proceed: %s", exc
+        )
+        try:
+            diagnostic = _sanitize_finite({
+                "status": "reconciliation_refused",
+                "strategy": getattr(args, "strategy", None),
+                "symbol": "BTCUSDT-PERP",
+                "mode": "testnet",
+                "reason": str(exc),
+                "position": paper_state.get("position"),
+                "persisted_position": paper_state.get("position"),
+                "portfolio": "OPEN" if portfolio_position is not None else "FLAT",
+                "heartbeat_ts": int(time.time() * 1000),
+                "pid": os.getpid(),
+                "session_id": getattr(args, "session_id", None),
+            })
+            os.makedirs(os.path.dirname(snapshot_file), exist_ok=True)
+            _atomic_write_json(snapshot_file, diagnostic, indent=None)
+        except Exception as snap_exc:
+            log.warning(
+                "Could not persist reconciliation-refused diagnostic snapshot: %s",
+                snap_exc,
+            )
+        sys.exit(2)
+
+
 def _save_state(state_file: str, strategy: str, capital: float, position: Any) -> None:
     """Persist paper state to disk (best-effort)."""
     # Phase 6: round and sanitize capital. round(math.nan, 4) is still NaN,
@@ -2666,6 +2919,34 @@ class _PublisherThread(threading.Thread):
             except Exception as exc:
                 self._log.debug("Publisher error: %s", exc)
 
+    def flush_now(self) -> None:
+        """Synchronous, event-driven snapshot flush (G9 defensive fix).
+
+        Wired to `strategy._config.live_snapshot_flush_callback` in `main()`
+        (all 3 live lanes) and called by `YAMLSignalStrategy.on_position_opened`/
+        `on_position_closed` immediately on the strategy event thread, IN
+        ADDITION to the normal 500ms timer loop below. Closes the
+        "opened-but-not-yet-snapshotted" crash race: without this, a crash in
+        the up-to-500ms gap right after a position opens/closes leaves
+        `persisted_position=None` on restart, so the fail-closed reconcile
+        refuse-to-arm guards (testnet-exec G1/G2, mainnet F1) never fire even
+        though a real position may still be open.
+
+        Safe to call concurrently with the timer loop: `_atomic_write_json`
+        writes to a unique `tempfile.NamedTemporaryFile` per call (never the
+        fixed `snapshot_file_tmp` path) then `os.replace`s atomically, so two
+        concurrent writers never collide on the same temp file — the file
+        just ends up with whichever snapshot wrote last, both are valid.
+
+        Best-effort: never raises — a snapshot write failure must never
+        affect order/position handling on the calling (strategy event) thread.
+        """
+        try:
+            snapshot = self._build_snapshot()
+            _atomic_write_json(self._SNAPSHOT_FILE, snapshot, indent=None)
+        except Exception as exc:
+            self._log.debug("Synchronous flush-on-event snapshot error: %s", exc)
+
     def stop(self) -> None:
         """Signal the 500ms publisher loop to stop. Does NOT write a snapshot.
 
@@ -3225,6 +3506,65 @@ def main() -> None:
     if getattr(args, "testnet_exec", False):
         args.testnet = True
 
+    # ── Mainnet lane REQUIRES a dedicated --session-id (JD round-1 fix F6) ────
+    # Without --session-id, `_resolve_session_paths` returns the legacy
+    # singleton paths (logs/live_paper_state.json, logs/live_state_snapshot.json)
+    # — the SAME files the paper/testnet lane's API-launched singleton session
+    # reads/writes. A mainnet run sharing those paths would seed its
+    # kill-switch `session_start_equity` from paper capital and feed real
+    # reconciliation from the paper lane's persisted position — silent
+    # cross-lane contamination of real-money state. Refusing to arm here is
+    # simpler and safer than introducing a parallel lane-specific singleton
+    # path scheme, and is multi-session-friendly by construction.
+    #
+    # Checked BEFORE the M1/6C receipt gates below (cheap CLI-only check
+    # first, fail fast) — these session-id guards used to sit after those
+    # gates; moved up as part of the G7 defensive fix, fix/live-order-
+    # lifecycle-r1, so a missing --session-id never has to wait on a
+    # filesystem-dependent gate to fail.
+    if getattr(args, "mainnet_exec", False) and not getattr(args, "session_id", None):
+        print(
+            "ERROR: --real/--mainnet-exec requires --session-id (a dedicated, "
+            "unique session identifier). Without it, mainnet state files would "
+            "collide with the paper/testnet lane's legacy singleton paths "
+            "(logs/live_paper_state.json, logs/live_state_snapshot.json), "
+            "letting paper capital/position leak into mainnet's kill-switch "
+            "and real reconciliation. Pass --session-id <unique-id>.",
+            file=sys.stderr,
+        )
+        sys.exit(2)
+
+    # ── Testnet-exec lane ALSO REQUIRES a dedicated --session-id (G7 defensive
+    # fix, fix/live-order-lifecycle-r1 — hardens the mainnet F6 guard above to
+    # cover testnet too) ────────────────────────────────────────────────────
+    # Same rationale as F6: without --session-id, `_resolve_session_paths`
+    # returns the legacy singleton paths — the SAME files the paper lane's
+    # API-launched singleton session reads/writes. A testnet-exec run sharing
+    # those paths would seed its kill-switch `session_start_equity` from
+    # paper capital and feed testnet reconciliation from the paper lane's
+    # persisted position — silent cross-lane contamination of state whose
+    # G1/G2 refuse-to-arm guards exist specifically to protect. This used to
+    # be a warn-and-continue (JD round-2 W-N1) because a singleton-path
+    # testnet session was merely INVISIBLE to
+    # scripts/derive_mainnet_evidence.py (not counted toward
+    # MAINNET_MIN_TESTNET_SESSIONS) — that observability gap still exists,
+    # but the G1/G2 cross-lane-contamination risk this closes is a strictly
+    # stronger reason to require it, mirroring mainnet's posture exactly.
+    if getattr(args, "testnet_exec", False) and not getattr(args, "session_id", None):
+        print(
+            "ERROR: --testnet-exec requires --session-id (a dedicated, unique "
+            "session identifier). Without it, testnet-exec state files would "
+            "collide with the paper lane's legacy singleton paths "
+            "(logs/live_paper_state.json, logs/live_state_snapshot.json), "
+            "letting paper capital/position leak into testnet-exec's "
+            "kill-switch and reconciliation state, AND this session would be "
+            "invisible to scripts/derive_mainnet_evidence.py (which only "
+            "scans logs/sessions/*/snapshot.json) — it would never count "
+            "toward MAINNET_MIN_TESTNET_SESSIONS. Pass --session-id <unique-id>.",
+            file=sys.stderr,
+        )
+        sys.exit(2)
+
     # ── M1 (fill-fidelity R2/R4): paper + testnet-exec latency-receipt gate ────
     # R4 (M-latency-0 hardening): extended from paper-only to ALSO cover
     # --testnet-exec -- a strategy promoted straight to testnet previously
@@ -3250,28 +3590,6 @@ def main() -> None:
             strategy_yaml_path=_strategy_yaml_path,
         )
 
-    # ── Mainnet lane REQUIRES a dedicated --session-id (JD round-1 fix F6) ────
-    # Without --session-id, `_resolve_session_paths` returns the legacy
-    # singleton paths (logs/live_paper_state.json, logs/live_state_snapshot.json)
-    # — the SAME files the paper/testnet lane's API-launched singleton session
-    # reads/writes. A mainnet run sharing those paths would seed its
-    # kill-switch `session_start_equity` from paper capital and feed real
-    # reconciliation from the paper lane's persisted position — silent
-    # cross-lane contamination of real-money state. Refusing to arm here is
-    # simpler and safer than introducing a parallel lane-specific singleton
-    # path scheme, and is multi-session-friendly by construction.
-    if getattr(args, "mainnet_exec", False) and not getattr(args, "session_id", None):
-        print(
-            "ERROR: --real/--mainnet-exec requires --session-id (a dedicated, "
-            "unique session identifier). Without it, mainnet state files would "
-            "collide with the paper/testnet lane's legacy singleton paths "
-            "(logs/live_paper_state.json, logs/live_state_snapshot.json), "
-            "letting paper capital/position leak into mainnet's kill-switch "
-            "and real reconciliation. Pass --session-id <unique-id>.",
-            file=sys.stderr,
-        )
-        sys.exit(2)
-
     # ── Logging setup ──────────────────────────────────────────────────────────
     log_level = logging.DEBUG if args.verbose else logging.INFO
     logging.basicConfig(
@@ -3286,23 +3604,10 @@ def main() -> None:
 
     log = logging.getLogger("live.main")
 
-    # ── testnet-exec WITHOUT --session-id: warn, don't block (JD round-2 W-N1) ─
-    # A --testnet-exec run without --session-id still works (backward-compat) but
-    # writes to the legacy singleton snapshot (logs/live_state_snapshot.json)
-    # instead of a per-session file under logs/sessions/<id>/snapshot.json.
-    # scripts/derive_mainnet_evidence.py only scans logs/sessions/*/snapshot.json,
-    # so a singleton-path testnet session is invisible to it and will NOT count
-    # toward MAINNET_MIN_TESTNET_SESSIONS — the operator could run 20 real
-    # testnet sessions this way and still have zero mainnet evidence.
-    if getattr(args, "testnet_exec", False) and not getattr(args, "session_id", None):
-        log.warning(
-            "--testnet-exec without --session-id: this session will write to the "
-            "legacy singleton snapshot (logs/live_state_snapshot.json), which "
-            "scripts/derive_mainnet_evidence.py does NOT scan (it only reads "
-            "logs/sessions/*/snapshot.json). This session will NOT count toward "
-            "mainnet evidence. Pass --session-id <unique-id> if this run is meant "
-            "to count toward MAINNET_MIN_TESTNET_SESSIONS."
-        )
+    # (G7 defensive fix supersedes the old warn-only JD round-2 W-N1 block that
+    # used to live here: --testnet-exec without --session-id is now a hard
+    # exit(2) above, before logging setup — see the guard next to the mainnet
+    # F6 guard.)
 
     # ── Validate strategy ──────────────────────────────────────────────────────
     strategy_path = _find_strategy_file(args.strategies_dir, args.strategy)
@@ -3514,8 +3819,20 @@ def main() -> None:
         live_config.testnet_exec = True
         live_config.exec_enabled = os.getenv("TESTNET_EXEC_ENABLED", "false").lower() == "true"
         live_config.exec_dry_run = os.getenv("TESTNET_EXEC_DRY_RUN", "true").lower() != "false"
-        live_config.max_position_usdt = float(os.getenv("TESTNET_MAX_POSITION_USDT", "500"))
-        live_config.max_daily_loss_usdt = float(os.getenv("TESTNET_MAX_DAILY_LOSS_USDT", "50"))
+        # G14 (defensive/consistency fix, fix/live-order-lifecycle-r1): use the
+        # SAME finite-guarded parser mainnet uses instead of a raw float() —
+        # a non-finite TESTNET_MAX_*_USDT is ALREADY fail-closed downstream at
+        # ExecutionGate.allow_entry step 3 (its finiteness guard blocks EVERY
+        # entry outright when any input is NaN/Infinity), so this is not a
+        # bypass fix. The goal is a clear STARTUP ERROR diagnostic instead of
+        # a cryptic "every entry silently blocked" symptom the operator would
+        # otherwise have to debug from the gate logs alone.
+        live_config.max_position_usdt = _parse_finite_money_cap_env(
+            "TESTNET_MAX_POSITION_USDT", os.getenv("TESTNET_MAX_POSITION_USDT", "500"),
+        )
+        live_config.max_daily_loss_usdt = _parse_finite_money_cap_env(
+            "TESTNET_MAX_DAILY_LOSS_USDT", os.getenv("TESTNET_MAX_DAILY_LOSS_USDT", "50"),
+        )
         live_config.use_reduce_only = os.getenv("TESTNET_USE_REDUCE_ONLY", "true").lower() != "false"
         live_config.max_leverage = int(os.getenv("TESTNET_MAX_LEVERAGE", "20"))
 
@@ -3917,6 +4234,23 @@ def main() -> None:
             float(str(_paper_instrument.maker_fee)),
         )
 
+        # G15 defensive fix (fix/live-order-lifecycle-r1): inject a
+        # pass-through/observability ExecutionGate — see
+        # `_build_paper_pass_through_gate`'s docstring for why this never
+        # blocks a plausible paper order (paper fill behavior is unchanged).
+        exec_gate = _build_paper_pass_through_gate(initial_capital, args.leverage)
+        strategy_inst._config.execution_gate = exec_gate
+        log.info(
+            "ExecutionGate injected (PAPER, pass-through/observability — "
+            "never blocks a plausible paper order): enabled=%s dry_run=%s "
+            "max_position_usdt=%.0f max_daily_loss_usdt=%.0f max_leverage=%d",
+            exec_gate.enabled,
+            exec_gate.dry_run,
+            exec_gate.max_position_usdt,
+            exec_gate.max_daily_loss_usdt,
+            exec_gate.max_leverage,
+        )
+
     # ── Register actors and strategy with the trader ───────────────────────────
     log.info("Registering %d actors + strategy...", len(actors_all))
     for actor in actors_all:
@@ -3933,11 +4267,14 @@ def main() -> None:
     # Mainnet lane (WU3): uses the `_reconcile_real_state` sibling with a REAL
     # portfolio read (node.portfolio) instead of the paper/Sandbox always-flat
     # assumption — a stale/mismatched real position must never be silently
-    # adopted (refuse-to-arm policy). Paper and testnet-exec paths are
-    # UNTOUCHED — they keep calling `_reconcile_paper_state` with
-    # portfolio_position=None exactly as before (Sandbox always boots flat,
-    # ADR-C; testnet-exec has no portfolio read implemented and preserves its
-    # pre-existing behavior).
+    # adopted (refuse-to-arm policy). Testnet-exec (G1/G2 defensive fix,
+    # fix/live-order-lifecycle-r1) now mirrors the SAME fail-closed posture via
+    # its own `_reconcile_testnet_state` sibling — it is also a real venue
+    # (BinanceLiveExecClientFactory against Binance testnet), so a persisted
+    # open position must never be silently flat-restarted (that policy stays
+    # correct ONLY for the paper Sandbox, which always boots flat by
+    # construction, ADR-C). Paper is the ONLY lane still calling
+    # `_reconcile_paper_state` with portfolio_position=None.
     if getattr(args, "mainnet_exec", False):
         # (F1 item 4) Mainnet-only: re-read crash-recovery state via the
         # mainnet reader so `recovery_status`/`kill_switch_tripped` are
@@ -3952,6 +4289,24 @@ def main() -> None:
         # NEVER returns in that case, so node.run() (below) is unreachable.
         reconciliation_result = _handle_mainnet_reconciliation(
             node, strategy_inst, _mainnet_paper_state, INSTRUMENT_ID, args, _snapshot_file,
+        )
+    elif getattr(args, "testnet_exec", False):
+        # (G2) Testnet-exec: re-read crash-recovery state via the SAME reader
+        # used by mainnet — its body is lane-agnostic (no mainnet-specific
+        # logic; it just surfaces recovery_status/kill_switch_tripped from
+        # whatever snapshot/state files this lane's own `_resolve_session_paths`
+        # already resolved above) — so `_reconcile_testnet_state`'s leading
+        # guards see the same sticky signals mainnet does. Paper is UNTOUCHED
+        # — it keeps using the `paper_state` built earlier via the plain
+        # `_read_crash_recovery_state`.
+        _testnet_paper_state = _read_crash_recovery_state_mainnet(
+            _state_file, _snapshot_file, args.capital,
+        )
+        # _handle_testnet_reconciliation catches TestnetReconciliationRefusedError,
+        # persists a best-effort diagnostic snapshot, and hard-exits(2) — it
+        # NEVER returns in that case, so node.run() (below) is unreachable.
+        reconciliation_result = _handle_testnet_reconciliation(
+            node, strategy_inst, _testnet_paper_state, INSTRUMENT_ID, args, _snapshot_file,
         )
     else:
         reconciliation_result = _reconcile_paper_state(
@@ -4081,6 +4436,14 @@ def main() -> None:
         instrument_id=INSTRUMENT_ID,
     )
     publisher.start()
+
+    # G9 defensive fix: wire the synchronous snapshot-flush hook (all 3 live
+    # lanes — paper/testnet-exec/mainnet) so a crash in the up-to-500ms gap
+    # right after a position opens/closes still leaves persisted_position
+    # reflecting that just-opened/closed state on restart. See
+    # `_PublisherThread.flush_now` and `YAMLSignalStrategyConfig.
+    # live_snapshot_flush_callback` docstrings.
+    strategy_inst._config.live_snapshot_flush_callback = publisher.flush_now
 
     # ── Signal handler for graceful shutdown ───────────────────────────────────
     _handle_signal = _build_signal_handler(node, _shutdown_requested, log)
