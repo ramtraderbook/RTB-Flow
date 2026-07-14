@@ -1784,11 +1784,13 @@ async def record_fresh_promotion(strategy_id: int, body: PromoteFreshBody) -> di
     # fresh run's window against the screening run's config window (exact string match,
     # robust — the legit UI flow launches the fresh run with the screening run's own
     # dates). FAIL CLOSED if either window is missing.
-    # SCOPE (M-4): se bindean date window + capital + leverage — los que más
-    # distorsionan PnL/DD. fees/slippage siguen SIN bindear a propósito: la UI
-    # fresh-launch cae a defaults silenciosos y fees tiene un mismatch de unidades
-    # fraction-vs-percent que haría falsos-negativos; bindearlas requiere arreglar
-    # ese units mismatch primero (follow-up). FAIL CLOSED si falta cualquier campo.
+    # SCOPE: only the date window is bound here. capital/leverage/fees/slippage are NOT
+    # bound. INTENTO M-4 REVERTIDO (JD BLOCKER): get_run_validation_state() NO expone
+    # initial_capital/leverage (solo status/cache_mode/execution_mode/result_class/
+    # strategy/yaml_fingerprint/date_from/date_to), así que leerlos daba siempre None →
+    # 422 en TODA promoción. Bindear economics requiere primero plumbear capital/leverage
+    # por get_run_validation_state (backend_nautilus, fuera de scope) + arreglar el units
+    # mismatch fraction-vs-percent de fees. Tracked as follow-up hardening.
     run_from = state.get("date_from")
     run_to = state.get("date_to")
     screen_cfg = await storage.get_run_config_dict(strat_row.get("run_id") or "") if strat_row else {}
@@ -1810,36 +1812,6 @@ async def record_fresh_promotion(strategy_id: int, body: PromoteFreshBody) -> di
                 "nautilus_run_id": body.nautilus_run_id,
                 "run_window": [run_from, run_to],
                 "screening_window": [screen_from, screen_to],
-            },
-        )
-
-    # M-4: economics gate — capital + leverage deben coincidir entre el fresh replay
-    # VALIDATED y el screening (un replay con 1x/otro capital valida algo distinto en
-    # PnL/DD). Comparación tolerante para capital (float), exacta para leverage.
-    def _num(v):
-        try:
-            return float(v)
-        except (TypeError, ValueError):
-            return None
-    _run_cap, _scr_cap = _num(state.get("initial_capital")), _num(screen_cfg.get("initial_capital"))
-    _run_lev, _scr_lev = _num(state.get("leverage")), _num(screen_cfg.get("leverage"))
-    _cap_mismatch = (_run_cap is None or _scr_cap is None or abs(_run_cap - _scr_cap) > 1e-6)
-    _lev_mismatch = (_run_lev is None or _scr_lev is None or _run_lev != _scr_lev)
-    if _cap_mismatch or _lev_mismatch:
-        raise HTTPException(
-            status_code=422,
-            detail={
-                "error": "PROMOTION_ECONOMICS_MISMATCH",
-                "message": (
-                    f"Run '{body.nautilus_run_id}' validated THIS strategy over the right window "
-                    f"but with different economics — capital {_run_cap} vs screened {_scr_cap}, "
-                    f"leverage {_run_lev} vs screened {_scr_lev}. PnL/DD are not comparable. "
-                    "Re-run 'Validate fresh' with the screening capital/leverage."
-                ),
-                "strategy_id": strategy_id,
-                "nautilus_run_id": body.nautilus_run_id,
-                "run_economics": {"capital": _run_cap, "leverage": _run_lev},
-                "screening_economics": {"capital": _scr_cap, "leverage": _scr_lev},
             },
         )
 

@@ -42,9 +42,14 @@ def test_repo_sweep_strategies_pass_catalog_validation():
     import glob, yaml
     from backend.signals.semantic_validator import load_semantic_catalog
     from backend.signals.strategy_validator import validate_strategy_dict_with_catalog
+    import os
     cat = load_semantic_catalog()
     names = set(cat.keys())
-    for path in glob.glob("backend/signals/strategies/sweep_continuation_*.yaml"):
+    # cwd-independent glob rooted at the repo (this test file is 3 levels under root)
+    _root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", ".."))
+    paths = glob.glob(os.path.join(_root, "backend", "signals", "strategies", "sweep_continuation_*.yaml"))
+    assert paths, "expected at least one sweep_continuation_*.yaml fixture (test must not vacuously pass)"
+    for path in paths:
         yd = yaml.safe_load(open(path, encoding="utf-8").read())
         errs = validate_strategy_dict_with_catalog(yd, allowed_names=names, catalog=cat)
         assert errs == [], f"{path} should validate now (existence-check null allowed): {errs}"

@@ -2404,7 +2404,7 @@ class StrategyIterator:
         Args:
             result:             IterationResult con los datos de la iteración.
             iteration_number:   Número de iteración (1-based).
-            rejection_layer:    'parse' | 'syntactic' | 'archetype' | 'fire_rate' | 'provider'.
+            rejection_layer:    'parse' | 'syntactic' | 'archetype' | 'fire_rate' | 'provider' | 'cribado_gate'.
             rejection_details:  Resumen humano del rechazo.
             rejection_payload:  Payload estructurado opcional (RA01 dict, lista de errores, etc.).
         """

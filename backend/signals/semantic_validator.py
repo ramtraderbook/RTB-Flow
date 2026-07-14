@@ -356,7 +356,23 @@ def validate_strategy_semantics(
     # rechazan los nombres inventados ANTES de esto, así que esto es defense-in-depth:
     # si algún path llegara acá sin pre-validar nombres, el WARNING lo delata en vez
     # de un "clean" silencioso (R03 incluso se auto-desactiva si TODOS son unknown).
-    _unresolved = [ind for ind, entry, _ in resolved if entry is None]
+    _unresolved: list[str] = [ind for ind, entry, _ in resolved if entry is None]
+    # Además de required (arriba), escanear optional + exit — un indicador
+    # inventado en esos bloques también salta R01-R08 sin dejar rastro.
+    _extra_blocks: list = []
+    _opt = yaml_dict.get("optional_conditions")
+    if isinstance(_opt, dict):
+        _extra_blocks += _opt.get("conditions", []) or []
+    _extra_blocks += yaml_dict.get("exit_conditions", []) or []
+    for _c in _extra_blocks:
+        if not isinstance(_c, dict):
+            continue
+        _ci = _c.get("indicator")
+        if not isinstance(_ci, str) or not _ci.strip():
+            continue
+        _ci = _ci.strip()
+        if _lookup_entry(catalog, _ci, _c.get("timeframe")) is None and _ci not in _unresolved:
+            _unresolved.append(_ci)
     if _unresolved:
         issues.append(
             SemanticIssue(
