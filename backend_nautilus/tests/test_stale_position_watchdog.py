@@ -6,8 +6,17 @@ Audit context: in live, native venue-resting SL/TP brackets are disabled
 inside on_bar (5m). TradeTicks and 5m bars ride the SAME market-data WS, so
 a full WS gap stops bar events too — on_bar never re-evaluates SL/max_hold,
 and an open position runs unmanaged for the gap's duration. This watchdog
-periodically checks aggTrade staleness (via FreshnessTracker) and force-
-flattens the position if it stays open past a threshold.
+periodically checks aggTrade staleness and force-flattens the position if it
+stays open past a threshold.
+
+Staleness age (JD R2, F-A4): measured in the WATCHDOG's OWN wall-clock domain
+(this script is off the fidelity no-wall-clock scan path), never
+`wall_now − exchange_ts`. The watchdog reads the exchange ts of the last
+aggTrade touch (freshness.last_touch_ms, wall-clock-free) and, whenever it
+ADVANCES, stamps the current wall time; the age is `wall_now − that stamp`, so
+a local-clock offset cancels. Tests prime that wall reference via
+`_primed_watchdog` (the feed last advanced to `agg_ts_ms` at wall
+`agg_ts_ms/1000`), then mock `time.time()` forward to age it.
 
 Mirrors the mocking style of test_flatten_request_watcher.py — no real
 threads/sleeps, no Nautilus TradingNode construction.
@@ -54,17 +63,33 @@ def _make_node():
     return node
 
 
+def _watchdog(node, strategy, *, threshold=120.0):
+    return runner._StalePositionWatchdogThread(
+        node, strategy, instrument_id="BTCUSDT-PERP.BINANCE", stale_threshold_s=threshold,
+    )
+
+
+def _primed_watchdog(node, strategy, ft, agg_ts_ms, *, threshold=120.0):
+    """Construct the watchdog and PRIME its wall-advance reference: the aggTrade
+    feed last ADVANCED to `agg_ts_ms` at wall time `agg_ts_ms/1000`. A later
+    `check_once()` with `time.time()` mocked to `agg_ts_ms/1000 + delta` then
+    measures a staleness age of exactly `delta` seconds (the feed has not
+    advanced since). Requires a real touch so `last_touch_ms('aggTrade')` is
+    non-None (else the watchdog no-ops)."""
+    ft.touch("aggTrade", agg_ts_ms)
+    wd = _watchdog(node, strategy, threshold=threshold)
+    wd._last_seen_agg_ts = agg_ts_ms
+    wd._last_agg_advance_wall_ms = agg_ts_ms
+    return wd
+
+
 class TestFiresOnlyWhenLiveStaleAndOpen:
     def test_fires_when_position_open_and_critically_stale(self):
         ft = FreshnessTracker()
         t0_ms = 1_000_000_000.0
-        ft._last_agg_touch_wall_ms = t0_ms  # JD R2: wall-clock receive stamp the watchdog reads
-
         strategy = _make_strategy(live_mode=True, has_position=True, freshness_tracker=ft)
         node = _make_node()
-        watchdog = runner._StalePositionWatchdogThread(
-            node, strategy, instrument_id="BTCUSDT-PERP.BINANCE", stale_threshold_s=120.0,
-        )
+        watchdog = _primed_watchdog(node, strategy, ft, t0_ms)
 
         import time as _time
         _orig_time = _time.time
@@ -82,13 +107,9 @@ class TestFiresOnlyWhenLiveStaleAndOpen:
     def test_does_not_fire_before_threshold(self):
         ft = FreshnessTracker()
         t0_ms = 1_000_000_000.0
-        ft._last_agg_touch_wall_ms = t0_ms  # JD R2: wall-clock receive stamp the watchdog reads
-
         strategy = _make_strategy(live_mode=True, has_position=True, freshness_tracker=ft)
         node = _make_node()
-        watchdog = runner._StalePositionWatchdogThread(
-            node, strategy, instrument_id="BTCUSDT-PERP.BINANCE", stale_threshold_s=120.0,
-        )
+        watchdog = _primed_watchdog(node, strategy, ft, t0_ms)
 
         import time as _time
         _orig_time = _time.time
@@ -103,15 +124,38 @@ class TestFiresOnlyWhenLiveStaleAndOpen:
         assert triggered is False
         assert strategy._calls["close_all_positions"] == []
 
-    def test_no_op_when_flat(self):
+    def test_fresh_feed_advance_resets_the_age(self):
+        """The staleness age is measured since the feed LAST ADVANCED. A new
+        aggTrade tick (exchange ts advances) between polls resets the age → a
+        healthy, actively-updating feed never force-flattens."""
         ft = FreshnessTracker()
         t0_ms = 1_000_000_000.0
-        # No touch at all — critically stale, but no position to protect.
+        strategy = _make_strategy(live_mode=True, has_position=True, freshness_tracker=ft)
+        node = _make_node()
+        watchdog = _primed_watchdog(node, strategy, ft, t0_ms)
+
+        import time as _time
+        _orig_time = _time.time
+        try:
+            # 121s later BUT a fresh tick just arrived (exchange ts advanced) →
+            # the watchdog observes the advance this poll and resets the age to 0.
+            ft.touch("aggTrade", t0_ms + 121_000.0)
+            _time.time = lambda: (t0_ms / 1000.0) + 121.0
+            triggered = watchdog.check_once()
+        finally:
+            _time.time = _orig_time
+
+        assert triggered is False
+        assert watchdog.last_stale_age_s == pytest.approx(0.0, abs=0.5)
+        assert strategy._calls["close_all_positions"] == []
+
+    def test_no_op_when_flat(self):
+        ft = FreshnessTracker()
+        # A tick exists but there is no position to protect.
+        ft.touch("aggTrade", 1_000_000_000.0)
         strategy = _make_strategy(live_mode=True, has_position=False, freshness_tracker=ft)
         node = _make_node()
-        watchdog = runner._StalePositionWatchdogThread(
-            node, strategy, instrument_id="BTCUSDT-PERP.BINANCE", stale_threshold_s=120.0,
-        )
+        watchdog = _watchdog(node, strategy)
 
         triggered = watchdog.check_once()
 
@@ -119,14 +163,12 @@ class TestFiresOnlyWhenLiveStaleAndOpen:
         assert strategy._calls["close_all_positions"] == []
 
     def test_no_op_when_never_touched_even_with_open_position(self):
-        """Never-touched aggTrade (age None) must not fire — no signal to
-        compare against yet (e.g. right at boot before the first tick)."""
+        """Never-touched aggTrade (last_touch_ms None) must not fire — no signal
+        to compare against yet (e.g. right at boot before the first tick)."""
         ft = FreshnessTracker()
         strategy = _make_strategy(live_mode=True, has_position=True, freshness_tracker=ft)
         node = _make_node()
-        watchdog = runner._StalePositionWatchdogThread(
-            node, strategy, instrument_id="BTCUSDT-PERP.BINANCE", stale_threshold_s=120.0,
-        )
+        watchdog = _watchdog(node, strategy)
 
         triggered = watchdog.check_once()
 
@@ -138,13 +180,9 @@ class TestIdempotent:
     def test_does_not_refire_while_still_stale_and_in_flight(self):
         ft = FreshnessTracker()
         t0_ms = 1_000_000_000.0
-        ft._last_agg_touch_wall_ms = t0_ms  # JD R2: wall-clock receive stamp the watchdog reads
-
         strategy = _make_strategy(live_mode=True, has_position=True, freshness_tracker=ft)
         node = _make_node()
-        watchdog = runner._StalePositionWatchdogThread(
-            node, strategy, instrument_id="BTCUSDT-PERP.BINANCE", stale_threshold_s=120.0,
-        )
+        watchdog = _primed_watchdog(node, strategy, ft, t0_ms)
 
         import time as _time
         _orig_time = _time.time
@@ -167,13 +205,9 @@ class TestIdempotent:
         trigger a fresh defensive flatten."""
         ft = FreshnessTracker()
         t0_ms = 1_000_000_000.0
-        ft._last_agg_touch_wall_ms = t0_ms  # JD R2: wall-clock receive stamp the watchdog reads
-
         strategy = _make_strategy(live_mode=True, has_position=True, freshness_tracker=ft)
         node = _make_node()
-        watchdog = runner._StalePositionWatchdogThread(
-            node, strategy, instrument_id="BTCUSDT-PERP.BINANCE", stale_threshold_s=120.0,
-        )
+        watchdog = _primed_watchdog(node, strategy, ft, t0_ms)
 
         import time as _time
         _orig_time = _time.time
@@ -187,7 +221,7 @@ class TestIdempotent:
             flat_check = watchdog.check_once()
             assert flat_check is False
 
-            # A brand-new position opens and also goes stale.
+            # A brand-new position opens and also goes stale (feed still frozen).
             strategy._current_position = object()
             second = watchdog.check_once()
         finally:
@@ -198,25 +232,27 @@ class TestIdempotent:
 
 
 class TestClockSkewImmunity:
-    def test_uses_wall_receive_age_not_exchange_ts(self):
-        """JD R2 (F-A4): the watchdog measures staleness LOCAL-vs-LOCAL via the
-        wall-clock receive stamp, NOT wall_now minus the EXCHANGE-embedded ts.
-        A FRESH wall stamp with a wildly-OLD exchange ts touch must NOT fire —
-        proving a local-clock offset vs exchange time can't spuriously
-        force-flatten a healthy position."""
+    def test_age_is_wall_vs_wall_not_exchange_ts(self):
+        """JD R2 (F-A4): the age is measured in the watchdog's wall-clock domain
+        (wall_now − wall-of-last-advance), NOT `wall_now − exchange_ts`. A wildly
+        OLD exchange ts on the last touch, while the feed advanced only moments
+        ago in wall time, must NOT fire — proving a local-clock offset vs
+        exchange time can't spuriously force-flatten a healthy position."""
         ft = FreshnessTracker()
-        # Exchange-ts touch is ancient (would look ~1000s stale under the old
-        # wall_now - exchange_ts math), but the LOCAL receive stamp is fresh.
-        ft.touch("aggTrade", 1_000_000_000.0)
-        import time as _time
-        now_ms = _time.time() * 1000.0
-        ft._last_agg_touch_wall_ms = now_ms - 5_000.0  # only 5s ago, well under 120s
-
         strategy = _make_strategy(live_mode=True, has_position=True, freshness_tracker=ft)
         node = _make_node()
-        watchdog = runner._StalePositionWatchdogThread(
-            node, strategy, instrument_id="BTCUSDT-PERP.BINANCE", stale_threshold_s=120.0,
-        )
+
+        import time as _time
+        now_ms = _time.time() * 1000.0
+        # Exchange ts of the last touch is ancient (would look ~1000s stale under
+        # the old wall_now − exchange_ts math)...
+        ancient_exchange_ts = now_ms - 1_000_000.0
+        ft.touch("aggTrade", ancient_exchange_ts)
+        watchdog = _watchdog(node, strategy)
+        # ...but in the WALL domain the feed last advanced only 5s ago.
+        watchdog._last_seen_agg_ts = ancient_exchange_ts
+        watchdog._last_agg_advance_wall_ms = now_ms - 5_000.0
+
         assert watchdog.check_once() is False
         assert watchdog.fired_count == 0
 
@@ -242,9 +278,7 @@ class TestRetryOnFlattenError:
             raise RuntimeError("venue unreachable")
         strategy.close_all_positions = _boom  # type: ignore[assignment]
         node = _make_node()
-        watchdog = runner._StalePositionWatchdogThread(
-            node, strategy, instrument_id="BTCUSDT-PERP.BINANCE", stale_threshold_s=120.0,
-        )
+        watchdog = _watchdog(node, strategy)
 
         # Simulate the post-schedule state check_once leaves behind.
         watchdog._flatten_in_flight = True
@@ -269,13 +303,9 @@ class TestInertInBacktest:
     def test_live_mode_false_never_fires(self):
         ft = FreshnessTracker()
         t0_ms = 1_000_000_000.0
-        ft._last_agg_touch_wall_ms = t0_ms  # JD R2: wall-clock receive stamp the watchdog reads
-
         strategy = _make_strategy(live_mode=False, has_position=True, freshness_tracker=ft)
         node = _make_node()
-        watchdog = runner._StalePositionWatchdogThread(
-            node, strategy, instrument_id="BTCUSDT-PERP.BINANCE", stale_threshold_s=120.0,
-        )
+        watchdog = _primed_watchdog(node, strategy, ft, t0_ms)
 
         import time as _time
         _orig_time = _time.time
@@ -295,9 +325,7 @@ class TestInertInBacktest:
         must never fire even if somehow constructed with live_mode=True."""
         strategy = _make_strategy(live_mode=True, has_position=True, freshness_tracker=None)
         node = _make_node()
-        watchdog = runner._StalePositionWatchdogThread(
-            node, strategy, instrument_id="BTCUSDT-PERP.BINANCE", stale_threshold_s=120.0,
-        )
+        watchdog = _watchdog(node, strategy)
 
         triggered = watchdog.check_once()
 
@@ -313,9 +341,7 @@ class TestInertInBacktest:
             ),
         )
         node = _make_node()
-        watchdog = runner._StalePositionWatchdogThread(
-            node, strategy, instrument_id="BTCUSDT-PERP.BINANCE", stale_threshold_s=120.0,
-        )
+        watchdog = _watchdog(node, strategy)
 
         triggered = watchdog.check_once()
 
@@ -326,13 +352,9 @@ class TestObservability:
     def test_last_stale_age_s_recorded(self):
         ft = FreshnessTracker()
         t0_ms = 1_000_000_000.0
-        ft._last_agg_touch_wall_ms = t0_ms  # JD R2: wall-clock receive stamp the watchdog reads
-
         strategy = _make_strategy(live_mode=True, has_position=True, freshness_tracker=ft)
         node = _make_node()
-        watchdog = runner._StalePositionWatchdogThread(
-            node, strategy, instrument_id="BTCUSDT-PERP.BINANCE", stale_threshold_s=120.0,
-        )
+        watchdog = _primed_watchdog(node, strategy, ft, t0_ms)
 
         import time as _time
         _orig_time = _time.time
@@ -347,14 +369,10 @@ class TestObservability:
     def test_scheduling_failure_is_fail_closed_and_retryable(self):
         ft = FreshnessTracker()
         t0_ms = 1_000_000_000.0
-        ft._last_agg_touch_wall_ms = t0_ms  # JD R2: wall-clock receive stamp the watchdog reads
-
         strategy = _make_strategy(live_mode=True, has_position=True, freshness_tracker=ft)
         node = MagicMock()
         node.kernel.loop.call_soon_threadsafe.side_effect = RuntimeError("loop closed")
-        watchdog = runner._StalePositionWatchdogThread(
-            node, strategy, instrument_id="BTCUSDT-PERP.BINANCE", stale_threshold_s=120.0,
-        )
+        watchdog = _primed_watchdog(node, strategy, ft, t0_ms)
 
         import time as _time
         _orig_time = _time.time

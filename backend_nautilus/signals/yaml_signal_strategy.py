@@ -4261,10 +4261,14 @@ class YAMLSignalStrategy(Strategy):
         thread (fail-safe — an unexpected error here degrades to "did not
         trip early", not a live-strategy crash).
         """
-        _gate = getattr(self._config, "execution_gate", None)
-        if _gate is None:
-            return
+        # Defensive on BOTH levels: `_config` itself may be absent on a bare
+        # strategy stub (and must never crash on_position_changed /
+        # _record_native_partial_close). The whole helper is a no-op unless a
+        # real ExecutionGate is present (live lanes only; None in backtest).
         try:
+            _gate = getattr(getattr(self, "_config", None), "execution_gate", None)
+            if _gate is None:
+                return
             _gate.check_daily_loss_and_maybe_trip(self._native_current_equity)
         except Exception:
             logger.warning(

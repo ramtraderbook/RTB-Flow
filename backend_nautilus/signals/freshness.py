@@ -13,7 +13,6 @@ Critical sources:
 from __future__ import annotations
 
 import logging
-import time
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Tuple
 
@@ -125,19 +124,6 @@ class FreshnessTracker:
         # `self._freshness_tracker = FreshnessTracker() if cfg.live_mode else None`).
         self._warmup_until_ms: Optional[float] = None
         self._warmup_cooldown_was_active: bool = False
-        # JD RONDA 2 (fix/live-order-lifecycle-r1): a LOCAL wall-clock stamp of
-        # the last aggTrade touch, used ONLY by the live stale-position watchdog.
-        # The watchdog must not derive staleness age from `now - last_touch`
-        # where `last_touch` is the EXCHANGE-embedded ts (tick.ts_event) and
-        # `now` is local wall-clock — a local-clock offset (broken NTP / VM
-        # drift) would bias that age directly and could spuriously force-flatten
-        # a healthy position (clock ahead) or delay the defensive flatten (clock
-        # behind). Stamping the RECEIVE time in the same local clock and reading
-        # the age local-vs-local makes any constant offset cancel out. Live-only
-        # (only set from touch_agg_trade_with_gap_detection, which the backtest
-        # never calls — freshness_tracker is None there), so no wall-clock enters
-        # any backtest path.
-        self._last_agg_touch_wall_ms: Optional[float] = None
 
     # ── Mutations ──────────────────────────────────────────────────────────
 
@@ -173,22 +159,17 @@ class FreshnessTracker:
                     self._warmup_until_ms, self.config.warmup_cooldown_s,
                 )
         self.touch("aggTrade", now_ms)
-        # Stamp the LOCAL receive time for the watchdog's clock-skew-immune age
-        # (see _last_agg_touch_wall_ms). Live-only path.
-        self._last_agg_touch_wall_ms = time.time() * 1000.0
 
-    def get_agg_wall_age_seconds(self) -> Optional[float]:
-        """Seconds since the last aggTrade touch, measured LOCAL-vs-LOCAL.
+    def last_touch_ms(self, source: str) -> Optional[float]:
+        """The EXCHANGE-embedded ts (ms) of the last touch for `source`, or None.
 
-        Returns None if no aggTrade has been touched yet. Both endpoints use
-        the same local wall-clock, so a constant local-clock offset cancels
-        out — unlike `get_age_seconds("aggTrade", wall_now)`, which subtracts an
-        exchange-stamped ts from a local `now`. Used ONLY by the live
-        stale-position watchdog (see JD RONDA 2 note in __init__).
+        Wall-clock-free (a pure read of the recorded touch ts) so this module
+        stays fidelity-clean and backtest-reachable. The live stale-position
+        watchdog uses this to detect when the aggTrade feed last ADVANCED and
+        derives its clock-skew-immune staleness age entirely in its own
+        (unscanned) wall-clock domain — see _StalePositionWatchdogThread.
         """
-        if self._last_agg_touch_wall_ms is None:
-            return None
-        return (time.time() * 1000.0 - self._last_agg_touch_wall_ms) / 1000.0
+        return self._last_updated.get(source)
 
     def is_in_warmup_cooldown(self, now_ms: float) -> bool:
         """True if a B4 warm-up cool-down (post-gap) is currently active.
@@ -212,7 +193,6 @@ class FreshnessTracker:
         self._last_updated.clear()
         self._warmup_until_ms = None
         self._warmup_cooldown_was_active = False
-        self._last_agg_touch_wall_ms = None
 
     # ── Queries ────────────────────────────────────────────────────────────
 

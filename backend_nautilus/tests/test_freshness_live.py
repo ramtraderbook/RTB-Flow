@@ -269,35 +269,30 @@ class TestWarmupCooldown:
         ft.touch_agg_trade_with_gap_detection(1_000_000_000.0)
         assert ft.is_in_warmup_cooldown(1_000_000_000.0) is False
 
-    def test_touch_sets_wall_stamp_and_reset_clears_it(self):
-        """JD R2 (F-A4 producer-side coverage): the live stale-position watchdog
-        derives its clock-skew-immune age from `get_agg_wall_age_seconds()`,
-        which depends on `touch_agg_trade_with_gap_detection` stamping
-        `_last_agg_touch_wall_ms`. If that stamp were ever silently dropped the
-        watchdog would go permanently inert (age None → no-op) with no other
-        test failing — lock the producer-side wiring here."""
-        import time as _time
-
+    def test_last_touch_ms_exposes_exchange_ts_and_reset_clears_it(self):
+        """JD R2 (F-A4): the live stale-position watchdog derives its
+        clock-skew-immune age in its OWN wall-clock domain, but depends on
+        `last_touch_ms('aggTrade')` to detect when the feed last ADVANCED. It is
+        wall-clock-free (a pure read of the recorded exchange ts) so freshness.py
+        stays fidelity-clean. Lock: it returns None before any touch, the exact
+        exchange ts after a touch, advances with a newer touch, and reset()
+        clears it. If this getter regressed to None the watchdog would go
+        permanently inert (no-op on None) with no other test failing."""
         ft = FreshnessTracker()
-        # Before any touch: no wall stamp, so the watchdog age is None (inert).
-        assert ft.get_agg_wall_age_seconds() is None
+        assert ft.last_touch_ms("aggTrade") is None
 
-        before = _time.time() * 1000.0
-        ft.touch_agg_trade_with_gap_detection(1_000_000_000.0)  # exchange ts is arbitrary
-        after = _time.time() * 1000.0
+        ft.touch_agg_trade_with_gap_detection(1_000_000_000.0)
+        assert ft.last_touch_ms("aggTrade") == 1_000_000_000.0
 
-        # The stamp is a LOCAL wall-clock value (not the exchange ts argument).
-        assert ft._last_agg_touch_wall_ms is not None
-        assert before <= ft._last_agg_touch_wall_ms <= after
-        assert ft._last_agg_touch_wall_ms != 1_000_000_000.0
-        # A fresh touch → tiny wall age.
-        age = ft.get_agg_wall_age_seconds()
-        assert age is not None and age >= 0.0 and age < 5.0
+        # A newer tick advances the reported exchange ts.
+        ft.touch_agg_trade_with_gap_detection(1_000_005_000.0)
+        assert ft.last_touch_ms("aggTrade") == 1_000_005_000.0
 
-        # reset() (called between backtest runs) must clear it.
+        # Plain touch() also updates it; an unfed source stays None.
+        assert ft.last_touch_ms("open_interest") is None
+
         ft.reset()
-        assert ft._last_agg_touch_wall_ms is None
-        assert ft.get_agg_wall_age_seconds() is None
+        assert ft.last_touch_ms("aggTrade") is None
 
     def test_small_gap_does_not_arm_cooldown(self):
         """A gap under the threshold (30s default) must not arm the cool-down."""

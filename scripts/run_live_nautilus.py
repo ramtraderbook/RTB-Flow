@@ -3841,6 +3841,14 @@ class _StalePositionWatchdogThread(threading.Thread):
         # defensive flatten has been SCHEDULED for the current stale episode
         # until the position is observed flat again.
         self._flatten_in_flight: bool = False
+        # JD RONDA 2 (F-A4): staleness age is measured in the WATCHDOG's own
+        # wall-clock domain (this script is not on the fidelity no-wall-clock
+        # scan path), never `wall_now - exchange_ts`. We track the EXCHANGE ts of
+        # the last aggTrade touch and the WALL time at which it last ADVANCED;
+        # the age is wall_now − that wall time, so a local-clock offset cancels
+        # (freshness.py stays wall-clock-free — it only exposes last_touch_ms).
+        self._last_seen_agg_ts: Optional[float] = None
+        self._last_agg_advance_wall_ms: Optional[float] = None
 
     def run(self) -> None:
         self._log.debug(
@@ -3926,19 +3934,23 @@ class _StalePositionWatchdogThread(threading.Thread):
             # tick while the position stays open (async fill takes time).
             return False
 
-        # JD RONDA 2 (fix/live-order-lifecycle-r1): measure staleness age
-        # LOCAL-vs-LOCAL via the freshness tracker's wall-clock receive stamp,
-        # NOT `wall_now - exchange_ts`. The prior `get_age_seconds("aggTrade",
-        # time.time()*1000)` subtracted an EXCHANGE-embedded ts from a local
-        # wall-clock, so a local-clock offset (broken NTP / VM drift) biased the
-        # age directly and could spuriously force-flatten a healthy position.
-        # get_agg_wall_age_seconds() stamps and reads in the same local clock,
-        # so any constant offset cancels.
-        age_s = freshness_tracker.get_agg_wall_age_seconds()
-        if age_s is None:
-            # Never touched yet (should not happen once ticks have flowed at
-            # least once) — nothing to compare against, no-op.
+        # JD RONDA 2 (F-A4): measure staleness age in the watchdog's OWN
+        # wall-clock domain, never `wall_now - exchange_ts` (a local-clock offset
+        # vs exchange time would bias that age and could spuriously force-flatten
+        # a healthy position). Read the exchange ts of the last aggTrade touch
+        # (wall-clock-free) and, whenever it ADVANCES, stamp the current wall
+        # time; the age is wall_now − that stamp, so any constant local-clock
+        # offset cancels.
+        cur_agg_ts = freshness_tracker.last_touch_ms("aggTrade")
+        if cur_agg_ts is None:
+            # No aggTrade tick observed yet — nothing to compare against, no-op.
             return False
+        now_wall_ms = time.time() * 1000.0
+        if cur_agg_ts != self._last_seen_agg_ts:
+            # The feed advanced since the last poll — reset the wall reference.
+            self._last_seen_agg_ts = cur_agg_ts
+            self._last_agg_advance_wall_ms = now_wall_ms
+        age_s = (now_wall_ms - self._last_agg_advance_wall_ms) / 1000.0
         self.last_stale_age_s = age_s
 
         if age_s <= self.stale_threshold_s:
