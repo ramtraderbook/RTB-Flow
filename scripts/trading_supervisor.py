@@ -437,6 +437,16 @@ class NodeSupervisor:
 
         Read-only telemetry for the fleet API — never mutated by anything
         other than this supervisor process.
+
+        ``heartbeat_ts`` is the per-NODE heartbeat (seconds, via
+        ``_get_heartbeat_ts()`` reading this node's ``snapshot.json``) — NOT
+        to be confused with the supervisor-level ``heartbeat_ts`` published
+        at the top of the fleet state payload. Without a per-node value the
+        fleet UI's AGE column has no data to render (it cannot use the
+        supervisor-level heartbeat, which reflects the supervisor's own tick
+        loop, not any individual child process). ``None`` when no snapshot
+        has been written yet (e.g. STARTING before first heartbeat, or
+        STOPPED/HALTED with no session ever recorded).
         """
         return {
             "name": self.spec.name,
@@ -449,6 +459,7 @@ class NodeSupervisor:
             "last_exit_code": (
                 self._crash_exit_codes[-1] if self._crash_exit_codes else None
             ),
+            "heartbeat_ts": self._get_heartbeat_ts(),
         }
 
     def _discard_stale_start_request(self) -> None:

@@ -13,9 +13,15 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { renderHook, act, waitFor } from '@testing-library/react'
 import useFleetState from './useFleetState'
 
+// FIX 4 (Fable, cheap): the real backend response (see
+// TradingSupervisor.write_fleet_state / fleet_routes.py) never sends a
+// top-level `status`/`pid` field when online — `status: 'online'` is a
+// *derived* client-side value (useFleetState maps the absence of the
+// offline sentinel to 'online') and `supervisor_pid` (not `pid`) is the
+// actual field name. Keeping a fictional `status`/`pid` in this fixture
+// would let a real contract drift go undetected.
 const ONLINE_STATE = {
-  status: 'online',
-  pid: 1234,
+  supervisor_pid: 1234,
   heartbeat_ts: Date.now() / 1000,
   nodes: [
     {
@@ -27,6 +33,7 @@ const ONLINE_STATE = {
       backoff_index: 0,
       restart_due_at: null,
       last_exit_code: null,
+      heartbeat_ts: Date.now() / 1000,
     },
     {
       name: 'node-b',
@@ -37,6 +44,7 @@ const ONLINE_STATE = {
       backoff_index: 1,
       restart_due_at: null,
       last_exit_code: 0,
+      heartbeat_ts: null,
     },
   ],
 }

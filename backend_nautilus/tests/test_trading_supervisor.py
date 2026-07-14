@@ -1595,7 +1595,34 @@ class TestFleetStatePublisher:
             "backoff_index": 0,
             "restart_due_at": None,
             "last_exit_code": None,
+            "heartbeat_ts": None,
         }
+
+    def test_to_fleet_dict_carries_per_node_heartbeat_ts(self, tmp_path: Any) -> None:
+        """FIX 1 (JD): the fleet dict must carry a per-NODE heartbeat, distinct
+        from the supervisor-level heartbeat_ts published at the top of the
+        fleet state payload — otherwise the fleet UI's AGE column has no
+        field to read and renders '—' forever.
+
+        The snapshot stores heartbeat_ts in MILLISECONDS (publisher format);
+        to_fleet_dict must expose it converted to SECONDS via
+        _get_heartbeat_ts(), matching the unit used elsewhere in this module.
+        """
+        spec = _make_spec(name="node_a", strategy="momentum_long", session_id="sid_a")
+        node, _ = _make_node(spec, heartbeat_ts=1_700_000_000_000.0, project_root=str(tmp_path))
+
+        entry = node.to_fleet_dict()
+
+        assert entry["heartbeat_ts"] == 1_700_000_000.0
+
+    def test_to_fleet_dict_heartbeat_ts_none_when_no_snapshot(self, tmp_path: Any) -> None:
+        """No snapshot written yet (e.g. fresh STARTING node) -> None, not KeyError/crash."""
+        spec = _make_spec(name="node_a", strategy="momentum_long", session_id="sid_a")
+        node, _ = _make_node(spec, heartbeat_ts=None, project_root=str(tmp_path))
+
+        entry = node.to_fleet_dict()
+
+        assert entry["heartbeat_ts"] is None
 
     def test_to_fleet_dict_reflects_crash_history(self, tmp_path: Any) -> None:
         spec = _make_spec(session_id="sid_a")

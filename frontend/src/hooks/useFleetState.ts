@@ -39,6 +39,10 @@ export interface FleetNode {
   backoff_index?: number
   restart_due_at?: number | null
   last_exit_code?: number | null
+  /** Per-node heartbeat (seconds since epoch), from NodeSupervisor.to_fleet_dict().
+   * null/absent when no snapshot has been written yet (e.g. STARTING). NOT the
+   * same field as the supervisor-level heartbeat_ts at the payload top level. */
+  heartbeat_ts?: number | null
   [key: string]: unknown
 }
 

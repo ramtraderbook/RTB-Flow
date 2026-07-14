@@ -247,6 +247,85 @@ describe('FleetPage', () => {
     expect(screen.getByText(/retry \/start once stopped/i)).toBeInTheDocument()
   })
 
+  it('renders a real AGE value for a node with a fresh heartbeat_ts (FIX 1)', () => {
+    const freshNode = { ...RUNNING_NODE, heartbeat_ts: Date.now() / 1000 - 5 }
+    vi.mocked(useFleetState).mockReturnValue(baseHookReturn({ status: 'online', nodes: [freshNode] }))
+    render(<FleetPage />)
+    // Assert the AGE cell SPECIFICALLY (not row textContent — the BACKOFF cell
+    // also renders '—', which would mask an AGE regression).
+    const age = screen.getByTestId('fleet-age-cell')
+    // ~5s old -> renders "5s" (or "4s"/"6s" depending on exact tick); must NOT be '—'.
+    expect(age.textContent).toMatch(/\d+s/)
+  })
+
+  it('renders "—" for AGE when heartbeat_ts is absent (FIX 1 regression guard)', () => {
+    const noHeartbeatNode = { ...RUNNING_NODE, heartbeat_ts: null }
+    vi.mocked(useFleetState).mockReturnValue(baseHookReturn({ status: 'online', nodes: [noHeartbeatNode] }))
+    render(<FleetPage />)
+    // Target the AGE cell directly — a null heartbeat must render '—' HERE,
+    // independent of the BACKOFF cell (which also shows '—' for a RUNNING node).
+    const age = screen.getByTestId('fleet-age-cell')
+    expect(age.textContent).toBe('—')
+  })
+
+  it('renders "skew?" for AGE when heartbeat_ts is meaningfully in the future (clock skew)', () => {
+    const skewedNode = { ...RUNNING_NODE, heartbeat_ts: Date.now() / 1000 + 120 }
+    vi.mocked(useFleetState).mockReturnValue(baseHookReturn({ status: 'online', nodes: [skewedNode] }))
+    render(<FleetPage />)
+    expect(screen.getByTestId('fleet-age-cell').textContent).toBe('skew?')
+  })
+
+  it('renders retry countdown for a RESTARTING node (FIX 2)', () => {
+    const restartingNode = {
+      ...RUNNING_NODE,
+      state: 'RESTARTING',
+      restart_due_at: Date.now() / 1000 + 30,
+    }
+    vi.mocked(useFleetState).mockReturnValue(baseHookReturn({ status: 'online', nodes: [restartingNode] }))
+    render(<FleetPage />)
+    const row = screen.getByTestId('fleet-node-row')
+    expect(row.textContent).toMatch(/retry \d+s/)
+  })
+
+  it('renders backoff index for a HALTED node (FIX 2)', () => {
+    const haltedNode = { ...HALTED_NODE, backoff_index: 3 }
+    vi.mocked(useFleetState).mockReturnValue(baseHookReturn({ status: 'online', nodes: [haltedNode] }))
+    render(<FleetPage />)
+    const row = screen.getByTestId('fleet-node-row')
+    expect(row.textContent).toContain('backoff #3')
+  })
+
+  it('shows the backend stop-wins detail on a 503 from /start, not a hardcoded string (FIX 3)', () => {
+    vi.mocked(useFleetState).mockReturnValue(
+      baseHookReturn({
+        status: 'online',
+        nodes: [STOPPED_NODE],
+        actionState: {
+          absorption_fade_20260714: {
+            pending: false,
+            lastResult: {
+              ok: false,
+              httpStatus: 503,
+              detail: "start would be discarded by stop-wins — retry",
+            },
+          },
+        },
+      }),
+    )
+    render(<FleetPage />)
+    expect(screen.getByText(/discarded by stop-wins/i)).toBeInTheDocument()
+    expect(screen.queryByText(/^supervisor offline$/i)).not.toBeInTheDocument()
+  })
+
+  it('keeps showing the last-known table alongside the error banner on a transient poll error (FIX 4)', () => {
+    vi.mocked(useFleetState).mockReturnValue(
+      baseHookReturn({ status: 'online', nodes: [RUNNING_NODE], error: 'HTTP 500' }),
+    )
+    render(<FleetPage />)
+    expect(screen.getByText(/error polling fleet state/i)).toBeInTheDocument()
+    expect(screen.getByTestId('fleet-node-row')).toBeInTheDocument()
+  })
+
   it('shows pending indicator and disables buttons while an action is in flight', () => {
     vi.mocked(useFleetState).mockReturnValue(
       baseHookReturn({

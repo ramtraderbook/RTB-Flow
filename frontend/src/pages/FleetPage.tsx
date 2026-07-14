@@ -91,12 +91,33 @@ function StatusBadge({ state }: { state: string | undefined }) {
 
 // ── Numeric / age helpers ────────────────────────────────────────────────────
 
-function fmtAge(ms: number | null | undefined): string {
-  if (!Number.isFinite(ms as number)) return '—'
-  const val = ms as number
-  if (val < 1000) return '<1s'
-  if (val < 60000) return `${Math.floor(val / 1000)}s`
-  return `${Math.floor(val / 60000)}m`
+// Consumes the same unit the backend emits for heartbeat_ts: SECONDS since
+// epoch (NodeSupervisor._get_heartbeat_ts() / to_fleet_dict()). ageSeconds is
+// the caller-computed delta (now_seconds - heartbeat_ts), NOT milliseconds.
+function fmtAge(ageSeconds: number | null | undefined): string {
+  if (!Number.isFinite(ageSeconds as number)) return '—'
+  const val = ageSeconds as number
+  // A meaningfully-negative age means heartbeat_ts is in the FUTURE (backend↔
+  // browser clock skew). Surface it instead of silently showing a fresh '<1s'
+  // forever (a large skew would otherwise mask a stale/dead node as healthy).
+  if (val < -2) return 'skew?'
+  if (val < 1) return '<1s'
+  if (val < 60) return `${Math.floor(val)}s`
+  return `${Math.floor(val / 60)}m`
+}
+
+// FIX 2 (Sonnet WARNING): surface backoff/next-restart visibility for
+// HALTED/RESTARTING nodes — otherwise the operator has no idea when (or with
+// what backoff index) a node will retry.
+function backoffInfo(node: FleetNode): string {
+  if (node.state === 'RESTARTING' && typeof node.restart_due_at === 'number') {
+    const secs = node.restart_due_at - Date.now() / 1000
+    return `retry ${secs > 0 ? Math.ceil(secs) + 's' : 'now'}`
+  }
+  if (node.state === 'HALTED' && typeof node.backoff_index === 'number') {
+    return `backoff #${node.backoff_index}`
+  }
+  return '—'
 }
 
 // ── Action button ─────────────────────────────────────────────────────────────
@@ -159,7 +180,12 @@ function feedbackFor(result: { ok: boolean; httpStatus: number; detail?: string 
     return { color: '#f59e0b', text: 'not in a startable state' }
   }
   if (result.httpStatus === 503) {
-    return { color: '#ef4444', text: 'supervisor offline' }
+    // 503 has two distinct meanings from the backend: supervisor offline, OR
+    // (start endpoint only) "start would be discarded by stop-wins — retry"
+    // while the supervisor IS online. Surface the backend's own detail text
+    // instead of a hardcoded string so the operator sees the correct
+    // actionable message either way.
+    return { color: '#ef4444', text: result.detail ?? 'supervisor offline' }
   }
   if (result.httpStatus === 404) {
     return { color: '#ef4444', text: 'not declared' }
@@ -232,8 +258,12 @@ function FleetNodeRow({
         {typeof node.restarts_in_window === 'number' ? node.restarts_in_window : '—'}
       </span>
 
-      <span style={{ fontFamily: 'monospace', fontSize: 11, color: '#64748b', minWidth: 44, textAlign: 'right' }}>
-        {fmtAge((node as any).heartbeat_age_ms)}
+      <span data-testid="fleet-age-cell" style={{ fontFamily: 'monospace', fontSize: 11, color: '#64748b', minWidth: 44, textAlign: 'right' }}>
+        {fmtAge(node.heartbeat_ts != null ? Date.now() / 1000 - node.heartbeat_ts : null)}
+      </span>
+
+      <span style={{ fontFamily: 'monospace', fontSize: 10, color: '#64748b', minWidth: 70, textAlign: 'right' }}>
+        {backoffInfo(node)}
       </span>
 
       <div style={{ display: 'flex', gap: 6, minWidth: 190, justifyContent: 'flex-end', alignItems: 'center' }}>
@@ -304,9 +334,15 @@ export default function FleetPage() {
         </div>
       )}
 
+      {/* FIX 4 (Fable, cheap): a transient poll error no longer hides the
+          last-known table — useFleetState keeps `nodes` populated on error,
+          so show that stale data with an error banner instead of blanking
+          the whole page on every hiccup. The table-hiding empty-table-only
+          error card below only fires when there is no last-known data. */}
       {!isLoading && error && (
         <div style={{ ...CARD, fontFamily: 'monospace', fontSize: 12, color: '#ef4444', border: '1px solid #ef444455' }}>
           Error polling fleet state: {error}
+          {nodes.length > 0 ? ' — showing last known state' : ''}
         </div>
       )}
 
@@ -324,7 +360,7 @@ export default function FleetPage() {
         </div>
       )}
 
-      {!isLoading && !error && status === 'online' && nodes.length > 0 && (
+      {!isLoading && nodes.length > 0 && (
         <div className="border border-border" style={CARD}>
           <div
             className="border-b border-border"
@@ -335,6 +371,7 @@ export default function FleetPage() {
             <span style={{ ...LABEL, minWidth: 74, textAlign: 'right' }}>STATE</span>
             <span style={{ ...LABEL, minWidth: 40, textAlign: 'right' }}>RST</span>
             <span style={{ ...LABEL, minWidth: 44, textAlign: 'right' }}>AGE</span>
+            <span style={{ ...LABEL, minWidth: 70, textAlign: 'right' }}>BACKOFF</span>
             <span style={{ ...LABEL, minWidth: 190, textAlign: 'right' }}>ACTIONS</span>
           </div>
 
