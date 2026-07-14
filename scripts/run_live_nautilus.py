@@ -3232,8 +3232,22 @@ class _FlattenFileWatcherThread(threading.Thread):
         # the publisher into the snapshot (flatten_last_result/flatten_last_error)
         # so a failure inside close_all_positions() is never silently swallowed
         # (JD round-1 fix F9). None until a flatten has actually been scheduled.
+        #
+        # G10 (terminal confirmation): "ok" on mere SUBMISSION is a lie — a
+        # submitted close_all_positions() call is NOT a confirmed flat
+        # position (the venue fill is async). last_result now goes through
+        # "pending" -> "ok" (confirmed flat, i.e. `_current_position is None`
+        # observed on a LATER poll tick) or "unconfirmed" (no flat observed
+        # within `confirm_timeout_s`). A synchronous scheduling/submission
+        # EXCEPTION still reports "error" immediately (that failure IS known
+        # at submission time, unlike a genuine fill).
         self.last_result: Optional[str] = None
         self.last_error: Optional[str] = None
+        # G10: confirmation deadline (seconds) for a pending flatten to observe
+        # `_current_position is None` before being marked "unconfirmed".
+        self.confirm_timeout_s: float = 30.0
+        self._pending_confirmation: bool = False
+        self._pending_since: Optional[float] = None
         # Richer "flatten stuck" signal (mainnet hardening Item 5): distinguishes
         # a single failed schedule attempt from a run of consecutive failures
         # (e.g. the event loop stays closed for minutes). Increments on every
@@ -3285,8 +3299,15 @@ class _FlattenFileWatcherThread(threading.Thread):
         """
         try:
             self._strategy.close_all_positions(instrument_id)
-            self.last_result = "ok"
+            # G10: submission succeeding is NOT a confirmed flat — the venue
+            # fill is async. Report "pending" and arm the confirmation poll;
+            # `_check_pending_confirmation` (called every poll tick from
+            # `check_once`) flips this to "ok" once `_current_position is
+            # None` is actually observed, or to "unconfirmed" on timeout.
+            self.last_result = "pending"
             self.last_error = None
+            self._pending_confirmation = True
+            self._pending_since = time.time()
             # Successful execution — reset the consecutive-execution-failure
             # counter (mirrors the scheduling-side flatten_retry_count reset).
             self.flatten_execution_failure_count = 0
@@ -3299,6 +3320,46 @@ class _FlattenFileWatcherThread(threading.Thread):
             self.last_result = "error"
             self.last_error = str(exc)
             self.flatten_execution_failure_count += 1
+            self._pending_confirmation = False
+            self._pending_since = None
+
+    def _check_pending_confirmation(self) -> None:
+        """G10: poll for terminal confirmation of a PENDING flatten.
+
+        Called on EVERY `check_once()` tick (independent of whether a new
+        flatten-file is present) so a flatten scheduled on a previous tick
+        keeps getting checked until it resolves. Confirmation source: a
+        genuine flat position observed via `strategy._current_position is
+        None` — the same field the rest of this module already treats as the
+        authoritative "is a position open" signal (see `has_position` in
+        `check_once` and the watchdog below). This is a best-effort read from
+        the watcher's own polling thread (not marshalled through the event
+        loop — a plain attribute read is safe; only the actual order submit
+        needs `call_soon_threadsafe`). Not a genuine `PositionClosed` event
+        subscription: wiring that would require a new strategy-side callback
+        seam, which is a larger change — this poll-based confirmation is the
+        minimal fix that stops reporting false "ok" on mere submission.
+        """
+        if not self._pending_confirmation:
+            return
+        is_flat = getattr(self._strategy, "_current_position", None) is None
+        if is_flat:
+            self.last_result = "ok"
+            self.last_error = None
+            self._pending_confirmation = False
+            self._pending_since = None
+            self._log.info("Flatten confirmed — position is now flat.")
+            return
+        since = self._pending_since or time.time()
+        if time.time() - since > self.confirm_timeout_s:
+            self.last_result = "unconfirmed"
+            self._pending_confirmation = False
+            self._pending_since = None
+            self._log.warning(
+                "Flatten submitted but NOT confirmed flat within %.0fs — "
+                "position may still be OPEN. Manual verification required.",
+                self.confirm_timeout_s,
+            )
 
     def check_once(self) -> bool:
         """Check the flatten-file once; if present, trigger flatten-all and consume it.
@@ -3317,6 +3378,12 @@ class _FlattenFileWatcherThread(threading.Thread):
         close_all_positions() itself later succeeds or fails — that later
         outcome is captured separately in last_result/last_error.
         """
+        # G10: poll for terminal confirmation of any PENDING flatten FIRST,
+        # independent of whether a new flatten-file exists this tick — a
+        # flatten scheduled on a previous tick must keep resolving even if
+        # the operator never requests another one.
+        self._check_pending_confirmation()
+
         if not os.path.exists(self._flatten_file):
             self._removal_stuck = False
             return False
@@ -3409,6 +3476,210 @@ class _FlattenFileWatcherThread(threading.Thread):
 
     def stop(self) -> None:
         """Signal the watcher to exit its poll loop (does NOT touch positions)."""
+        self._watcher_stop.set()
+
+
+# Default staleness threshold (seconds) for the G3/G5 defensive flatten
+# watchdog below — comfortably above the aggTrade critical-staleness
+# threshold (30s, FreshnessConfig) used by the on_bar HOLD-degrade gate, so a
+# brief/normal WS blip never force-closes a healthy position; only a gap long
+# enough to have ALSO stopped bar events (which ride the same market-data WS
+# as ticks — see module docstring / audit context) reaches this. Overridable
+# via RTB_STALE_POSITION_FLATTEN_S for operators who want a tighter/looser
+# leash without a code change.
+_DEFAULT_STALE_POSITION_FLATTEN_S = 120.0
+
+
+def _resolve_stale_position_flatten_s() -> float:
+    """Resolve the G3/G5 watchdog threshold from env, falling back to the
+    documented default on missing/invalid input (fail-safe, never crashes
+    session boot over a malformed override)."""
+    raw = os.environ.get("RTB_STALE_POSITION_FLATTEN_S")
+    if not raw:
+        return _DEFAULT_STALE_POSITION_FLATTEN_S
+    try:
+        value = float(raw)
+        if value <= 0:
+            return _DEFAULT_STALE_POSITION_FLATTEN_S
+        return value
+    except ValueError:
+        return _DEFAULT_STALE_POSITION_FLATTEN_S
+
+
+class _StalePositionWatchdogThread(threading.Thread):
+    """G3/G5 — defensive catastrophe-close for an unmanaged stale position.
+
+    Context (audit finding): in live, native venue-resting SL/TP brackets are
+    deliberately DISABLED (`_native_bracket_exits` pinned False when
+    `config.live_mode` — Default B); ALL exits are strategy-side, evaluated
+    only inside `on_bar` (5m bar close). Both TradeTicks and 5m bars ride the
+    SAME Binance market-data WS, so a full WS gap stops bar events too —
+    `on_bar` never runs, so SL/max_hold are never (re-)evaluated, and an open
+    position runs completely unmanaged for the gap's duration.
+
+    This watchdog is a background, WALL-CLOCK, real-time monitor (mirrors
+    `_FlattenFileWatcherThread`/`_OIPollerThread`) — it is NOT part of the
+    deterministic strategy event path and never runs during backtest (guarded
+    by `config.live_mode` AND a non-None `_freshness_tracker`, exactly the
+    same double-guard pattern the rest of this module uses for live-only
+    mechanisms). It periodically checks: if a position is open AND aggTrade
+    is critically stale beyond a configurable threshold (default 120s, well
+    past the 30s HOLD-degrade threshold so brief gaps are never force-closed)
+    THEN it flattens defensively via the SAME native-close path the flatten
+    watcher uses — `strategy.close_all_positions()`, scheduled on the event
+    loop's own thread via `call_soon_threadsafe`. It does NOT submit a
+    venue-resting bracket/stop order (that would cross the Default-B
+    guardrail) — it is a one-shot reduce-only MARKET flatten, identical in
+    kind to the panic-button flatten.
+
+    Idempotent: mirrors the flatten watcher's own fire-once-per-condition
+    discipline via `_flatten_in_flight` — once a defensive flatten has been
+    scheduled for the CURRENT stale episode, it does not re-fire on every
+    poll tick while still stale; it re-arms only after the position is
+    observed flat again (a new position can trigger a fresh defensive
+    flatten later).
+    """
+
+    def __init__(
+        self,
+        node: Any,
+        strategy: Any,
+        instrument_id: Any,
+        stale_threshold_s: Optional[float] = None,
+        poll_interval: float = 5.0,
+    ) -> None:
+        super().__init__(daemon=True, name="StalePositionWatchdog")
+        self._node = node
+        self._strategy = strategy
+        self._instrument_id = instrument_id
+        self.stale_threshold_s = (
+            stale_threshold_s
+            if stale_threshold_s is not None
+            else _resolve_stale_position_flatten_s()
+        )
+        self._poll_interval = poll_interval
+        self._watcher_stop = threading.Event()
+        self._log = logging.getLogger("live.stale_position_watchdog")
+        # Observability, mirroring the flatten watcher's counters.
+        self.fired_count: int = 0
+        self.last_result: Optional[str] = None
+        self.last_error: Optional[str] = None
+        self.last_stale_age_s: Optional[float] = None
+        # Fire-once-per-episode guard (idempotency): True from the moment a
+        # defensive flatten has been SCHEDULED for the current stale episode
+        # until the position is observed flat again.
+        self._flatten_in_flight: bool = False
+
+    def run(self) -> None:
+        self._log.debug(
+            "Stale-position watchdog started — polling every %.1fs "
+            "(force-flatten threshold=%.0fs).",
+            self._poll_interval, self.stale_threshold_s,
+        )
+        while not self._watcher_stop.wait(self._poll_interval):
+            self.check_once()
+
+    def _run_flatten_and_capture(self, instrument_id: Any) -> None:
+        """Runs on the event-loop thread (scheduled via call_soon_threadsafe).
+
+        Mirrors `_FlattenFileWatcherThread._run_flatten_and_capture` — wraps
+        `strategy.close_all_positions()` so a raised exception is captured
+        into last_result/last_error instead of being swallowed by the event
+        loop's default exception handler.
+        """
+        try:
+            self._strategy.close_all_positions(instrument_id)
+            self.last_result = "ok"
+            self.last_error = None
+        except Exception as exc:
+            self._log.error(
+                "close_all_positions() raised during stale-position "
+                "force-flatten — position may still be OPEN: %s",
+                exc, exc_info=True,
+            )
+            self.last_result = "error"
+            self.last_error = str(exc)
+
+    def check_once(self) -> bool:
+        """Check staleness once; if a position is open and critically stale
+        beyond the threshold, schedule a defensive flatten.
+
+        Returns True iff a defensive flatten was actually SCHEDULED this
+        call (used by tests). Fail-closed on scheduling failure (mirrors the
+        flatten watcher): the in-flight guard is only armed AFTER scheduling
+        succeeds, so a `call_soon_threadsafe` failure leaves the watchdog
+        free to retry on the next poll tick.
+        """
+        # Live-only double-guard (defense-in-depth): this watchdog is only
+        # ever constructed/started from this live-only runner's main(), but
+        # mirror the flatten watcher's own belt-and-suspenders guard so the
+        # invariant is unit-testable and survives any future refactor of the
+        # call site.
+        cfg = getattr(self._strategy, "_config", None)
+        if not getattr(cfg, "live_mode", False):
+            return False
+
+        freshness_tracker = getattr(self._strategy, "_freshness_tracker", None)
+        if freshness_tracker is None:
+            # No live freshness signal available (should not happen once
+            # live_mode is True — FreshnessTracker() is always constructed
+            # in on_start when cfg.live_mode; None here means on_start has
+            # not run yet, or a non-standard harness). Inert by design.
+            return False
+
+        has_position = getattr(self._strategy, "_current_position", None) is not None
+        if not has_position:
+            # Flat — nothing to protect. Re-arm the idempotency guard so a
+            # FUTURE position that goes stale can trigger a fresh flatten.
+            self._flatten_in_flight = False
+            self.last_stale_age_s = None
+            return False
+
+        if self._flatten_in_flight:
+            # A defensive flatten is already scheduled/in-flight for this
+            # stale episode — do not spam close_all_positions() every poll
+            # tick while the position stays open (async fill takes time).
+            return False
+
+        now_ms = time.time() * 1000.0
+        age_s = freshness_tracker.get_age_seconds("aggTrade", now_ms)
+        if age_s is None:
+            # Never touched yet (should not happen once ticks have flowed at
+            # least once) — nothing to compare against, no-op.
+            return False
+        self.last_stale_age_s = age_s
+
+        if age_s <= self.stale_threshold_s:
+            return False
+
+        self._log.critical(
+            "STALE POSITION FORCE-FLATTENED after %.0fs of critical aggTrade "
+            "staleness (threshold=%.0fs) — the WS gap also stopped on_bar, so "
+            "this position was running unmanaged. Submitting defensive "
+            "reduce-only MARKET close now.",
+            age_s, self.stale_threshold_s,
+        )
+
+        try:
+            self._node.kernel.loop.call_soon_threadsafe(
+                self._run_flatten_and_capture, self._instrument_id
+            )
+        except Exception as exc:
+            self._log.warning(
+                "Scheduling defensive stale-position flatten failed: %s — "
+                "will retry on the next poll tick (fail-closed).",
+                exc,
+            )
+            self.last_result = "schedule_failed"
+            self.last_error = str(exc)
+            return False
+
+        self._flatten_in_flight = True
+        self.fired_count += 1
+        return True
+
+    def stop(self) -> None:
+        """Signal the watchdog to exit its poll loop (does NOT touch positions)."""
         self._watcher_stop.set()
 
 
@@ -4422,6 +4693,16 @@ def main() -> None:
     flatten_watcher = _FlattenFileWatcherThread(node, strategy_inst, INSTRUMENT_ID, _flatten_file)
     flatten_watcher.start()
 
+    # ── Stale-position defensive flatten watchdog (G3/G5) ──────────────────────
+    # Catastrophe close: if aggTrade goes critically stale (WS gap) while a
+    # position is open, on_bar never runs (bars ride the same WS as ticks) so
+    # SL/max_hold are never re-evaluated — this watchdog force-flattens the
+    # position after `stale_threshold_s` (default 120s) instead of letting it
+    # run unmanaged for the gap's duration. See _StalePositionWatchdogThread
+    # docstring for the full audit context and idempotency/guard details.
+    stale_position_watchdog = _StalePositionWatchdogThread(node, strategy_inst, INSTRUMENT_ID)
+    stale_position_watchdog.start()
+
     # ── Publisher (live snapshot for FastAPI/frontend) ─────────────────────────
     # Started AFTER stale-stop cleanup so the node never advertises as stoppable
     # while a stale stop-file from a prior run is still on disk.
@@ -4487,6 +4768,9 @@ def main() -> None:
                 log.info("Flatten-file removed on graceful exit.")
         except Exception as _exc:
             log.warning("Could not remove flatten-file on exit: %s", _exc)
+
+        # Stop the G3/G5 stale-position watchdog (does not touch positions itself).
+        stale_position_watchdog.stop()
 
         if heartbeat is not None:
             heartbeat.stop()

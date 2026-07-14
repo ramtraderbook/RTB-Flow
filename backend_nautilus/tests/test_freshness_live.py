@@ -256,3 +256,127 @@ class TestTriggerEvaluatorFreshness:
         # Even with no ticks (aggTrade never touched), must NOT return critical_stale
         result = evaluator.evaluate_strategy(strategy, context, t0_ms)
         assert result.reason != "critical_stale"
+
+
+# ── B4: post-reconnect warm-up cool-down ───────────────────────────────────────
+
+class TestWarmupCooldown:
+    """Unit tests for FreshnessTracker's B4 gap-detection + warm-up cool-down."""
+
+    def test_first_tick_never_arms_cooldown(self):
+        """No prior touch to diff against — must not fabricate a gap at boot."""
+        ft = FreshnessTracker()
+        ft.touch_agg_trade_with_gap_detection(1_000_000_000.0)
+        assert ft.is_in_warmup_cooldown(1_000_000_000.0) is False
+
+    def test_small_gap_does_not_arm_cooldown(self):
+        """A gap under the threshold (30s default) must not arm the cool-down."""
+        ft = FreshnessTracker()
+        t0_ms = 1_000_000_000.0
+        ft.touch_agg_trade_with_gap_detection(t0_ms)
+        # 5s gap — well under 30s threshold
+        ft.touch_agg_trade_with_gap_detection(t0_ms + 5_000)
+        assert ft.is_in_warmup_cooldown(t0_ms + 5_000) is False
+
+    def test_large_gap_arms_cooldown(self):
+        """A gap over the threshold arms the cool-down window."""
+        ft = FreshnessTracker()
+        t0_ms = 1_000_000_000.0
+        ft.touch_agg_trade_with_gap_detection(t0_ms)
+        gap_end_ms = t0_ms + 45_000  # 45s gap > 30s threshold
+        ft.touch_agg_trade_with_gap_detection(gap_end_ms)
+
+        assert ft.is_in_warmup_cooldown(gap_end_ms) is True
+
+    def test_cooldown_clears_after_warmup_window(self):
+        """After warmup_cooldown_s elapses past the gap-ending tick, cool-down clears."""
+        ft = FreshnessTracker()
+        t0_ms = 1_000_000_000.0
+        ft.touch_agg_trade_with_gap_detection(t0_ms)
+        gap_end_ms = t0_ms + 45_000
+        ft.touch_agg_trade_with_gap_detection(gap_end_ms)
+        warmup_s = ft.config.warmup_cooldown_s  # 60s default
+
+        # Still inside warmup window
+        assert ft.is_in_warmup_cooldown(gap_end_ms + (warmup_s - 1) * 1000) is True
+        # Past the warmup window
+        assert ft.is_in_warmup_cooldown(gap_end_ms + (warmup_s + 1) * 1000) is False
+
+    def test_trigger_evaluator_blocks_entries_during_cooldown(self):
+        """evaluate_strategy degrades to HOLD (warmup_cooldown_after_gap) while
+        the B4 cool-down is active, even though aggTrade is otherwise fresh."""
+        from backend_nautilus.signals.trigger_evaluator import TriggerEvaluator
+
+        ft = FreshnessTracker()
+        registry = self._make_registry()
+        evaluator = TriggerEvaluator(registry, freshness_tracker=ft)
+        evaluator._backtest_mode = False
+
+        strategy = self._make_strategy()
+        t0_ms = 1_000_000_000.0
+        ft.touch_agg_trade_with_gap_detection(t0_ms)
+        gap_end_ms = t0_ms + 45_000
+        ft.touch_agg_trade_with_gap_detection(gap_end_ms)  # arms cool-down
+
+        context = self._make_context(gap_end_ms)
+        result = evaluator.evaluate_strategy(strategy, context, gap_end_ms)
+
+        assert result.signal == "HOLD"
+        assert "warmup_cooldown_after_gap" in result.reason
+
+    def test_trigger_evaluator_resumes_after_cooldown_clears(self):
+        """Once the warm-up window has elapsed, evaluate_strategy no longer
+        forces HOLD for the warmup reason."""
+        from backend_nautilus.signals.trigger_evaluator import TriggerEvaluator
+
+        ft = FreshnessTracker()
+        registry = self._make_registry()
+        evaluator = TriggerEvaluator(registry, freshness_tracker=ft)
+        evaluator._backtest_mode = False
+
+        strategy = self._make_strategy()
+        t0_ms = 1_000_000_000.0
+        ft.touch_agg_trade_with_gap_detection(t0_ms)
+        gap_end_ms = t0_ms + 45_000
+        ft.touch_agg_trade_with_gap_detection(gap_end_ms)  # arms cool-down
+
+        warmup_s = ft.config.warmup_cooldown_s
+        after_ms = gap_end_ms + (warmup_s + 1) * 1000
+        ft.touch_agg_trade_with_gap_detection(after_ms)  # keep aggTrade fresh
+
+        context = self._make_context(after_ms)
+        result = evaluator.evaluate_strategy(strategy, context, after_ms)
+
+        assert result.reason != "warmup_cooldown_after_gap"
+
+    def test_backtest_mode_never_gates_on_warmup(self):
+        """freshness_tracker=None (backtest) never evaluates the B4 gate —
+        must not exist / be reachable at all in that path."""
+        from backend_nautilus.signals.trigger_evaluator import TriggerEvaluator
+
+        registry = self._make_registry()
+        evaluator = TriggerEvaluator(registry, freshness_tracker=None)
+        evaluator._backtest_mode = True
+
+        strategy = self._make_strategy()
+        t0_ms = 1_000_000_000.0
+        context = self._make_context(t0_ms)
+
+        result = evaluator.evaluate_strategy(strategy, context, t0_ms)
+        assert result.reason != "warmup_cooldown_after_gap"
+
+    def test_reset_clears_warmup_state(self):
+        ft = FreshnessTracker()
+        t0_ms = 1_000_000_000.0
+        ft.touch_agg_trade_with_gap_detection(t0_ms)
+        gap_end_ms = t0_ms + 45_000
+        ft.touch_agg_trade_with_gap_detection(gap_end_ms)
+        assert ft.is_in_warmup_cooldown(gap_end_ms) is True
+
+        ft.reset()
+        assert ft.is_in_warmup_cooldown(gap_end_ms) is False
+
+    # Reuse the same strategy/context/registry builders as TestTriggerEvaluatorFreshness.
+    _make_strategy = TestTriggerEvaluatorFreshness._make_strategy
+    _make_context = TestTriggerEvaluatorFreshness._make_context
+    _make_registry = TestTriggerEvaluatorFreshness._make_registry

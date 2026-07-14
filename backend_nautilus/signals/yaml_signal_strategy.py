@@ -1131,7 +1131,13 @@ class YAMLSignalStrategy(Strategy):
         """
         now_ms: float = tick.ts_event // 1_000_000
         if self._freshness_tracker is not None:
-            self._freshness_tracker.touch("aggTrade", now_ms)
+            # B4 (live-only): touch + detect a reconnect/data gap (jump > 30s
+            # since the previous aggTrade tick) and arm a warm-up cool-down
+            # that blocks NEW ENTRIES for a bit while the order-flow
+            # accumulators (CVD/delta/absorption/trapped/sweep) rebuild real
+            # observations. Backtest never reaches this branch
+            # (freshness_tracker is None there) — see freshness.py docstring.
+            self._freshness_tracker.touch_agg_trade_with_gap_detection(now_ms)
         self._maybe_daily_reset(now_ms)
 
     def on_bar(self, bar: Bar) -> None:

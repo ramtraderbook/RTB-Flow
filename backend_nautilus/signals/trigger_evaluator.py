@@ -136,6 +136,21 @@ class TriggerEvaluator:
                 )
                 return self._make_hold(strategy, context, now_ms, "critical_stale")
 
+            # B4 (live-only): post-reconnect warm-up cool-down. A detected
+            # aggTrade gap (see FreshnessTracker.touch_agg_trade_with_gap_
+            # detection) arms a window during which NEW ENTRIES are blocked —
+            # this method is only ever used to produce entry signals (exits
+            # run through ExitManager/on_bar's exit loop, untouched by this).
+            # freshness_tracker is None in backtest, so this branch never
+            # executes there (byte-identical backtest output preserved).
+            if self._freshness_tracker.is_in_warmup_cooldown(now_ms):
+                logger.info(
+                    "[%s] Warm-up cool-down active after a detected data gap "
+                    "— degrading to HOLD (entries blocked).",
+                    strategy.name,
+                )
+                return self._make_hold(strategy, context, now_ms, "warmup_cooldown_after_gap")
+
         # ── 4. Evaluar required_conditions (ALL must be True) ──────────
         required_conds = strategy.required_conditions
         required_met: Dict[str, bool] = {}

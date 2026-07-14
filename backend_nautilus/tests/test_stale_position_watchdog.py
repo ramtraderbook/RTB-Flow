@@ -1,0 +1,320 @@
+"""Unit tests — stale-position defensive flatten watchdog (G3/G5,
+`_StalePositionWatchdogThread`).
+
+Audit context: in live, native venue-resting SL/TP brackets are disabled
+(_native_bracket_exits pinned False when live_mode). All exits run only
+inside on_bar (5m). TradeTicks and 5m bars ride the SAME market-data WS, so
+a full WS gap stops bar events too — on_bar never re-evaluates SL/max_hold,
+and an open position runs unmanaged for the gap's duration. This watchdog
+periodically checks aggTrade staleness (via FreshnessTracker) and force-
+flattens the position if it stays open past a threshold.
+
+Mirrors the mocking style of test_flatten_request_watcher.py — no real
+threads/sleeps, no Nautilus TradingNode construction.
+"""
+from __future__ import annotations
+
+from types import SimpleNamespace
+from unittest.mock import MagicMock
+
+import pytest
+
+import scripts.run_live_nautilus as runner
+from backend_nautilus.signals.freshness import FreshnessTracker
+
+
+def _make_strategy(
+    live_mode: bool = True,
+    has_position: bool = False,
+    freshness_tracker=None,
+):
+    calls = {"close_all_positions": []}
+
+    def close_all_positions(instrument_id):
+        calls["close_all_positions"].append(instrument_id)
+
+    strategy = SimpleNamespace(
+        _config=SimpleNamespace(live_mode=live_mode),
+        _current_position=(object() if has_position else None),
+        _freshness_tracker=freshness_tracker,
+        close_all_positions=close_all_positions,
+        _calls=calls,
+    )
+    return strategy
+
+
+def _make_node():
+    """kernel.loop.call_soon_threadsafe(fn, *args) runs fn synchronously."""
+    node = MagicMock()
+
+    def call_soon_threadsafe(fn, *args):
+        fn(*args)
+
+    node.kernel.loop.call_soon_threadsafe.side_effect = call_soon_threadsafe
+    return node
+
+
+class TestFiresOnlyWhenLiveStaleAndOpen:
+    def test_fires_when_position_open_and_critically_stale(self):
+        ft = FreshnessTracker()
+        t0_ms = 1_000_000_000.0
+        ft.touch("aggTrade", t0_ms)
+
+        strategy = _make_strategy(live_mode=True, has_position=True, freshness_tracker=ft)
+        node = _make_node()
+        watchdog = runner._StalePositionWatchdogThread(
+            node, strategy, instrument_id="BTCUSDT-PERP.BINANCE", stale_threshold_s=120.0,
+        )
+
+        import time as _time
+        _orig_time = _time.time
+        try:
+            _time.time = lambda: (t0_ms / 1000.0) + 121.0  # 121s later, wall-clock
+            triggered = watchdog.check_once()
+        finally:
+            _time.time = _orig_time
+
+        assert triggered is True
+        assert strategy._calls["close_all_positions"] == ["BTCUSDT-PERP.BINANCE"]
+        assert watchdog.fired_count == 1
+        assert watchdog.last_result == "ok"
+
+    def test_does_not_fire_before_threshold(self):
+        ft = FreshnessTracker()
+        t0_ms = 1_000_000_000.0
+        ft.touch("aggTrade", t0_ms)
+
+        strategy = _make_strategy(live_mode=True, has_position=True, freshness_tracker=ft)
+        node = _make_node()
+        watchdog = runner._StalePositionWatchdogThread(
+            node, strategy, instrument_id="BTCUSDT-PERP.BINANCE", stale_threshold_s=120.0,
+        )
+
+        import time as _time
+        _orig_time = _time.time
+        try:
+            # 60s later — stale enough to already trip the 30s HOLD gate but
+            # well under the 120s force-flatten threshold (brief gap).
+            _time.time = lambda: (t0_ms / 1000.0) + 60.0
+            triggered = watchdog.check_once()
+        finally:
+            _time.time = _orig_time
+
+        assert triggered is False
+        assert strategy._calls["close_all_positions"] == []
+
+    def test_no_op_when_flat(self):
+        ft = FreshnessTracker()
+        t0_ms = 1_000_000_000.0
+        # No touch at all — critically stale, but no position to protect.
+        strategy = _make_strategy(live_mode=True, has_position=False, freshness_tracker=ft)
+        node = _make_node()
+        watchdog = runner._StalePositionWatchdogThread(
+            node, strategy, instrument_id="BTCUSDT-PERP.BINANCE", stale_threshold_s=120.0,
+        )
+
+        triggered = watchdog.check_once()
+
+        assert triggered is False
+        assert strategy._calls["close_all_positions"] == []
+
+    def test_no_op_when_never_touched_even_with_open_position(self):
+        """Never-touched aggTrade (age None) must not fire — no signal to
+        compare against yet (e.g. right at boot before the first tick)."""
+        ft = FreshnessTracker()
+        strategy = _make_strategy(live_mode=True, has_position=True, freshness_tracker=ft)
+        node = _make_node()
+        watchdog = runner._StalePositionWatchdogThread(
+            node, strategy, instrument_id="BTCUSDT-PERP.BINANCE", stale_threshold_s=120.0,
+        )
+
+        triggered = watchdog.check_once()
+
+        assert triggered is False
+        assert strategy._calls["close_all_positions"] == []
+
+
+class TestIdempotent:
+    def test_does_not_refire_while_still_stale_and_in_flight(self):
+        ft = FreshnessTracker()
+        t0_ms = 1_000_000_000.0
+        ft.touch("aggTrade", t0_ms)
+
+        strategy = _make_strategy(live_mode=True, has_position=True, freshness_tracker=ft)
+        node = _make_node()
+        watchdog = runner._StalePositionWatchdogThread(
+            node, strategy, instrument_id="BTCUSDT-PERP.BINANCE", stale_threshold_s=120.0,
+        )
+
+        import time as _time
+        _orig_time = _time.time
+        try:
+            _time.time = lambda: (t0_ms / 1000.0) + 121.0
+            first = watchdog.check_once()
+            second = watchdog.check_once()
+            third = watchdog.check_once()
+        finally:
+            _time.time = _orig_time
+
+        assert first is True
+        assert second is False
+        assert third is False
+        assert watchdog.fired_count == 1
+        assert strategy._calls["close_all_positions"] == ["BTCUSDT-PERP.BINANCE"]
+
+    def test_rearms_after_position_goes_flat(self):
+        """Once the position is observed flat, a NEW stale position later can
+        trigger a fresh defensive flatten."""
+        ft = FreshnessTracker()
+        t0_ms = 1_000_000_000.0
+        ft.touch("aggTrade", t0_ms)
+
+        strategy = _make_strategy(live_mode=True, has_position=True, freshness_tracker=ft)
+        node = _make_node()
+        watchdog = runner._StalePositionWatchdogThread(
+            node, strategy, instrument_id="BTCUSDT-PERP.BINANCE", stale_threshold_s=120.0,
+        )
+
+        import time as _time
+        _orig_time = _time.time
+        try:
+            _time.time = lambda: (t0_ms / 1000.0) + 121.0
+            first = watchdog.check_once()
+            assert first is True
+
+            # Position confirmed flat.
+            strategy._current_position = None
+            flat_check = watchdog.check_once()
+            assert flat_check is False
+
+            # A brand-new position opens and also goes stale.
+            strategy._current_position = object()
+            second = watchdog.check_once()
+        finally:
+            _time.time = _orig_time
+
+        assert second is True
+        assert watchdog.fired_count == 2
+
+
+class TestInertInBacktest:
+    def test_live_mode_false_never_fires(self):
+        ft = FreshnessTracker()
+        t0_ms = 1_000_000_000.0
+        ft.touch("aggTrade", t0_ms)
+
+        strategy = _make_strategy(live_mode=False, has_position=True, freshness_tracker=ft)
+        node = _make_node()
+        watchdog = runner._StalePositionWatchdogThread(
+            node, strategy, instrument_id="BTCUSDT-PERP.BINANCE", stale_threshold_s=120.0,
+        )
+
+        import time as _time
+        _orig_time = _time.time
+        try:
+            _time.time = lambda: (t0_ms / 1000.0) + 999.0
+            triggered = watchdog.check_once()
+        finally:
+            _time.time = _orig_time
+
+        assert triggered is False
+        assert strategy._calls["close_all_positions"] == []
+        node.kernel.loop.call_soon_threadsafe.assert_not_called()
+
+    def test_no_freshness_tracker_never_fires(self):
+        """A backtest-style strategy stand-in (freshness_tracker=None, matching
+        the real invariant `freshness_tracker=None` whenever live_mode=False)
+        must never fire even if somehow constructed with live_mode=True."""
+        strategy = _make_strategy(live_mode=True, has_position=True, freshness_tracker=None)
+        node = _make_node()
+        watchdog = runner._StalePositionWatchdogThread(
+            node, strategy, instrument_id="BTCUSDT-PERP.BINANCE", stale_threshold_s=120.0,
+        )
+
+        triggered = watchdog.check_once()
+
+        assert triggered is False
+        assert strategy._calls["close_all_positions"] == []
+
+    def test_missing_config_attribute_is_also_treated_as_non_live(self):
+        strategy = SimpleNamespace(
+            _current_position=object(),
+            _freshness_tracker=FreshnessTracker(),
+            close_all_positions=lambda instrument_id: (_ for _ in ()).throw(
+                AssertionError("close_all_positions must not be called")
+            ),
+        )
+        node = _make_node()
+        watchdog = runner._StalePositionWatchdogThread(
+            node, strategy, instrument_id="BTCUSDT-PERP.BINANCE", stale_threshold_s=120.0,
+        )
+
+        triggered = watchdog.check_once()
+
+        assert triggered is False
+
+
+class TestObservability:
+    def test_last_stale_age_s_recorded(self):
+        ft = FreshnessTracker()
+        t0_ms = 1_000_000_000.0
+        ft.touch("aggTrade", t0_ms)
+
+        strategy = _make_strategy(live_mode=True, has_position=True, freshness_tracker=ft)
+        node = _make_node()
+        watchdog = runner._StalePositionWatchdogThread(
+            node, strategy, instrument_id="BTCUSDT-PERP.BINANCE", stale_threshold_s=120.0,
+        )
+
+        import time as _time
+        _orig_time = _time.time
+        try:
+            _time.time = lambda: (t0_ms / 1000.0) + 45.0
+            watchdog.check_once()
+        finally:
+            _time.time = _orig_time
+
+        assert watchdog.last_stale_age_s == pytest.approx(45.0, abs=0.5)
+
+    def test_scheduling_failure_is_fail_closed_and_retryable(self):
+        ft = FreshnessTracker()
+        t0_ms = 1_000_000_000.0
+        ft.touch("aggTrade", t0_ms)
+
+        strategy = _make_strategy(live_mode=True, has_position=True, freshness_tracker=ft)
+        node = MagicMock()
+        node.kernel.loop.call_soon_threadsafe.side_effect = RuntimeError("loop closed")
+        watchdog = runner._StalePositionWatchdogThread(
+            node, strategy, instrument_id="BTCUSDT-PERP.BINANCE", stale_threshold_s=120.0,
+        )
+
+        import time as _time
+        _orig_time = _time.time
+        try:
+            _time.time = lambda: (t0_ms / 1000.0) + 121.0
+            triggered = watchdog.check_once()
+        finally:
+            _time.time = _orig_time
+
+        assert triggered is False
+        assert watchdog.fired_count == 0
+        assert watchdog.last_result == "schedule_failed"
+        assert watchdog._flatten_in_flight is False, "must remain retryable, not stuck in-flight"
+
+
+class TestEnvOverride:
+    def test_default_threshold_used_when_no_override(self, monkeypatch):
+        monkeypatch.delenv("RTB_STALE_POSITION_FLATTEN_S", raising=False)
+        assert runner._resolve_stale_position_flatten_s() == runner._DEFAULT_STALE_POSITION_FLATTEN_S
+
+    def test_env_override_applied(self, monkeypatch):
+        monkeypatch.setenv("RTB_STALE_POSITION_FLATTEN_S", "45.0")
+        assert runner._resolve_stale_position_flatten_s() == 45.0
+
+    def test_invalid_env_override_falls_back_to_default(self, monkeypatch):
+        monkeypatch.setenv("RTB_STALE_POSITION_FLATTEN_S", "not-a-number")
+        assert runner._resolve_stale_position_flatten_s() == runner._DEFAULT_STALE_POSITION_FLATTEN_S
+
+    def test_non_positive_env_override_falls_back_to_default(self, monkeypatch):
+        monkeypatch.setenv("RTB_STALE_POSITION_FLATTEN_S", "0")
+        assert runner._resolve_stale_position_flatten_s() == runner._DEFAULT_STALE_POSITION_FLATTEN_S

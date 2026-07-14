@@ -12,8 +12,11 @@ Critical sources:
 """
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass, field
-from typing import Dict, List, Tuple
+from typing import Dict, List, Optional, Tuple
+
+logger = logging.getLogger("signals.freshness")
 
 
 # ── Config ─────────────────────────────────────────────────────────────────────
@@ -50,6 +53,20 @@ class FreshnessConfig:
         "default": 30.0,
     })
 
+    # B4 (live-only): post-reconnect warm-up cool-down knobs.
+    # A gap is DETECTED when two consecutive aggTrade touches are farther apart
+    # than `gap_detect_threshold_s` — mirrors the aggTrade critical-staleness
+    # threshold above (30s) so a gap large enough to already blind the HOLD
+    # gate is exactly what arms the cool-down; short/normal inter-tick spacing
+    # never triggers it. Once armed, NEW ENTRIES are blocked (existing exits are
+    # NOT gated by this — see TriggerEvaluator.evaluate_strategy, which is only
+    # ever used to produce entry signals) for `warmup_cooldown_s` seconds after
+    # the gap-ending tick, giving the order-flow accumulators (CVD, delta
+    # windows, absorption, trapped, sweep) time to rebuild real observations
+    # instead of trading on state that silently missed the gap's trades.
+    gap_detect_threshold_s: float = 30.0
+    warmup_cooldown_s: float = 60.0
+
     # Sources whose staleness should degrade the engine to HOLD.
     # NOTE: unlike the retired legacy engine (backend/signals/freshness.py),
     # "depth" is intentionally NOT listed here. Depth (M3.2) in the Nautilus
@@ -80,6 +97,11 @@ class FreshnessTracker:
     def __init__(self, config: FreshnessConfig | None = None) -> None:
         self.config = config or FreshnessConfig()
         self._last_updated: Dict[str, float] = {}
+        # B4 warm-up cool-down state (live-only — this class is only ever
+        # instantiated when config.live_mode is True; see yaml_signal_strategy.py
+        # `self._freshness_tracker = FreshnessTracker() if cfg.live_mode else None`).
+        self._warmup_until_ms: Optional[float] = None
+        self._warmup_cooldown_was_active: bool = False
 
     # ── Mutations ──────────────────────────────────────────────────────────
 
@@ -87,9 +109,57 @@ class FreshnessTracker:
         """Record that 'source' delivered fresh data at now_ms."""
         self._last_updated[source] = now_ms
 
+    def touch_agg_trade_with_gap_detection(self, now_ms: float) -> None:
+        """B4: touch("aggTrade") AND detect a reconnect/data gap.
+
+        If the elapsed time since the PREVIOUS aggTrade touch exceeds
+        `config.gap_detect_threshold_s`, arms a warm-up cool-down window
+        `[now_ms, now_ms + config.warmup_cooldown_s * 1000)` during which
+        `is_in_warmup_cooldown()` returns True. Callers (TriggerEvaluator)
+        use that to block NEW ENTRIES only — exits are never gated by this.
+
+        No-op gap detection on the very first tick (nothing to diff against —
+        matches the existing "starts stale" semantics, never fabricates a gap
+        at boot). Idempotent: calling this every tick is the intended usage
+        (mirrors on_trade_tick's existing touch("aggTrade", now_ms) call).
+        """
+        prev = self._last_updated.get("aggTrade")
+        if prev is not None:
+            gap_ms = now_ms - prev
+            threshold_ms = self.config.gap_detect_threshold_s * 1000
+            if gap_ms > threshold_ms:
+                self._warmup_until_ms = now_ms + self.config.warmup_cooldown_s * 1000
+                logger.info(
+                    "[freshness] aggTrade gap detected (%.1fs > %.1fs threshold) — "
+                    "arming warm-up cool-down: new entries blocked until %.0fms "
+                    "(%.1fs from now).",
+                    gap_ms / 1000.0, self.config.gap_detect_threshold_s,
+                    self._warmup_until_ms, self.config.warmup_cooldown_s,
+                )
+        self.touch("aggTrade", now_ms)
+
+    def is_in_warmup_cooldown(self, now_ms: float) -> bool:
+        """True if a B4 warm-up cool-down (post-gap) is currently active.
+
+        Logs (INFO) exactly once on the False transition ("cleared") — the
+        True transition is already logged loudly at arm-time in
+        `touch_agg_trade_with_gap_detection`. Safe to call multiple times per
+        bar (e.g. once per YAML strategy in the evaluation loop): the log only
+        fires on the actual state transition, never repeats while unchanged.
+        """
+        active = self._warmup_until_ms is not None and now_ms < self._warmup_until_ms
+        if not active and self._warmup_cooldown_was_active:
+            logger.info(
+                "[freshness] warm-up cool-down cleared — new entries re-enabled."
+            )
+        self._warmup_cooldown_was_active = active
+        return active
+
     def reset(self) -> None:
         """Clear all timestamps. Call between backtest runs."""
         self._last_updated.clear()
+        self._warmup_until_ms = None
+        self._warmup_cooldown_was_active = False
 
     # ── Queries ────────────────────────────────────────────────────────────
 

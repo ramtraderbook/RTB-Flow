@@ -11,6 +11,7 @@ used in `test_stop_file_cleanup.py`.
 """
 from __future__ import annotations
 
+import time
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -293,7 +294,10 @@ class TestFailClosedSchedulingAndObservability:
         assert watcher.last_result == "error"
         assert "exchange rejected reduce-only order" in watcher.last_error
 
-    def test_close_all_positions_success_is_captured(self, tmp_path):
+    def test_close_all_positions_success_is_pending_until_confirmed(self, tmp_path):
+        """G10: a successfully SCHEDULED close is "pending" (submission is not
+        confirmation) — it only flips to "ok" once _current_position is
+        actually observed as None on a later poll tick."""
         strategy = _make_strategy(live_mode=True, has_position=True)
         node = _make_node()
         flatten_file = tmp_path / "flatten.request"
@@ -304,8 +308,14 @@ class TestFailClosedSchedulingAndObservability:
         )
         watcher.check_once()
 
-        assert watcher.last_result == "ok"
+        assert watcher.last_result == "pending"
         assert watcher.last_error is None
+
+        # Venue fill confirmed on a later poll tick — strategy goes flat.
+        strategy._current_position = None
+        watcher.check_once()
+
+        assert watcher.last_result == "ok"
 
     def test_success_after_failure_clears_last_error_and_failure_count(self, tmp_path):
         """NEW-5 (cockpit follow-up): a SUCCESSFUL flatten after a prior failure
@@ -342,13 +352,20 @@ class TestFailClosedSchedulingAndObservability:
         flatten_file.write_text("flatten")
         watcher.check_once()
 
-        assert watcher.last_result == "ok"
+        assert watcher.last_result == "pending", (
+            "G10: a scheduled close is pending until flat is actually observed"
+        )
         assert watcher.last_error is None, (
             "flatten_last_error must be cleared by a subsequent successful flatten"
         )
         assert watcher.flatten_execution_failure_count == 0, (
             "flatten_execution_failure_count must reset to 0 on a successful flatten"
         )
+
+        # Confirm the flatten on the next poll tick.
+        strategy._current_position = None
+        watcher.check_once()
+        assert watcher.last_result == "ok"
 
     def test_flatten_file_reappearing_fires_again(self, tmp_path):
         strategy = _make_strategy(live_mode=True, has_position=True)
@@ -372,3 +389,89 @@ class TestFailClosedSchedulingAndObservability:
         assert strategy._calls["close_all_positions"] == [
             "BTCUSDT-PERP.BINANCE", "BTCUSDT-PERP.BINANCE",
         ]
+
+
+class TestG10TerminalConfirmation:
+    """G10: last_result must go through pending -> ok (confirmed flat) or
+    pending -> unconfirmed (timeout), never fabricate "ok" on mere submission."""
+
+    def test_pending_confirmed_ok_on_later_tick(self, tmp_path):
+        strategy = _make_strategy(live_mode=True, has_position=True)
+        node = _make_node()
+        flatten_file = tmp_path / "flatten.request"
+        flatten_file.write_text("flatten")
+
+        watcher = runner._FlattenFileWatcherThread(
+            node, strategy, instrument_id="BTCUSDT-PERP.BINANCE", flatten_file=str(flatten_file),
+        )
+        watcher.check_once()
+        assert watcher.last_result == "pending"
+        assert watcher._pending_confirmation is True
+
+        # No flatten-file this tick, but the pending confirmation must still
+        # be polled (check_once must not require a fresh flatten-file to
+        # resolve a previously-scheduled pending flatten).
+        strategy._current_position = None
+        triggered = watcher.check_once()
+
+        assert triggered is False  # no NEW flatten was scheduled this tick
+        assert watcher.last_result == "ok"
+        assert watcher._pending_confirmation is False
+
+    def test_pending_times_out_to_unconfirmed(self, tmp_path, monkeypatch):
+        strategy = _make_strategy(live_mode=True, has_position=True)
+        node = _make_node()
+        flatten_file = tmp_path / "flatten.request"
+        flatten_file.write_text("flatten")
+
+        watcher = runner._FlattenFileWatcherThread(
+            node, strategy, instrument_id="BTCUSDT-PERP.BINANCE", flatten_file=str(flatten_file),
+        )
+        watcher.confirm_timeout_s = 5.0
+        watcher.check_once()
+        assert watcher.last_result == "pending"
+
+        # Simulate the confirmation deadline having passed without the
+        # position ever going flat (strategy._current_position stays set).
+        watcher._pending_since = time.time() - 6.0
+        watcher.check_once()
+
+        assert watcher.last_result == "unconfirmed"
+        assert watcher._pending_confirmation is False
+
+    def test_scheduling_failure_never_enters_pending_state(self, tmp_path):
+        """A synchronous scheduling failure is known immediately — it must
+        report "error" directly, never "pending"."""
+        strategy = _make_strategy(live_mode=True, has_position=True)
+        node = MagicMock()
+        node.kernel.loop.call_soon_threadsafe.side_effect = RuntimeError("loop closed")
+        flatten_file = tmp_path / "flatten.request"
+        flatten_file.write_text("flatten")
+
+        watcher = runner._FlattenFileWatcherThread(
+            node, strategy, instrument_id="BTCUSDT-PERP.BINANCE", flatten_file=str(flatten_file),
+        )
+        watcher.check_once()
+
+        assert watcher.last_result == "schedule_failed"
+        assert watcher._pending_confirmation is False
+
+    def test_close_all_positions_exception_reports_error_not_pending(self, tmp_path):
+        """A synchronous exception from close_all_positions() is known at
+        submission time — it must report "error" directly, never "pending"."""
+        def _raising_close(instrument_id):
+            raise RuntimeError("exchange rejected reduce-only order")
+
+        strategy = _make_strategy(live_mode=True, has_position=True)
+        strategy.close_all_positions = _raising_close
+        node = _make_node()
+        flatten_file = tmp_path / "flatten.request"
+        flatten_file.write_text("flatten")
+
+        watcher = runner._FlattenFileWatcherThread(
+            node, strategy, instrument_id="BTCUSDT-PERP.BINANCE", flatten_file=str(flatten_file),
+        )
+        watcher.check_once()
+
+        assert watcher.last_result == "error"
+        assert watcher._pending_confirmation is False
