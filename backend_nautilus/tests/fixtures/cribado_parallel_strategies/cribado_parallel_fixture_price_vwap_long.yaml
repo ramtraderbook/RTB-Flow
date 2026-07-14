@@ -1,0 +1,57 @@
+name: "cribado_parallel_fixture_price_vwap_long"
+version: "1.0"
+description: "TEST FIXTURE (Cribado batch-parallel equivalence gate, perf/cribado-batch-parallel): entries/exits on price_above_vwap_session toggling true/false — used ONLY by test_cribado_batch_parallel_equivalence.py to force real trades (open/close cycles) through the stateful evaluation path, so the serial-vs-parallel bit-exactness assert is non-vacuous. Not for production use."
+direction: "LONG"
+enabled: true
+primary_timeframe: "5m"
+cooldown_seconds: 300
+max_daily_trades: 50
+
+allowed_market_modes:
+  - RANGE
+  - TRENDING_BULLISH
+  - TRENDING_BEARISH
+  - TRANSITION
+
+required_conditions:
+  - module: "general"
+    indicator: "price_above_vwap_session"
+    operator: "=="
+    value: true
+    description: "Fixture entry: precio sobre VWAP de sesion"
+
+optional_conditions:
+  min_required: 0
+  conditions: []
+
+exit_conditions:
+  - module: "general"
+    indicator: "price_above_vwap_session"
+    operator: "=="
+    value: false
+    description: "Fixture exit: precio pierde VWAP de sesion"
+
+stop_loss:
+  type: "fixed_pct"
+  value: 0.3
+
+take_profit:
+  type: "rr_ratio"
+  value: 1.0
+
+position_size:
+  sizing_mode: "fixed_usd"
+  fixed_usd_amount: 333.33
+
+exit_config:
+  trailing:
+    enabled: false
+  tp1_close_pct: 100
+  context_invalidation: false
+  max_hold_seconds: 1800
+  exit_on_exhaustion: false
+
+tags:
+  - test
+  - fixture
+  - cribado-parallel

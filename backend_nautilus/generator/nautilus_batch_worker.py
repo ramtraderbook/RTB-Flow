@@ -395,6 +395,16 @@ def _run(run_id: str, db_path: str, cache_dir: str) -> None:
         imbalance_warmup_days: int = int(config.get("imbalance_warmup_days") or 0)
         generated_strategies: list[dict] = config.get("generated_strategies") or []
 
+        # Cribado batch parallelism (Capa 3 / B3 PR4, docs/CRIBADO_BATCH_PARALLEL_DESIGN.md).
+        # Config key wins over the env override; both default to None, which
+        # lets batch_evaluate_parallel apply its own default
+        # (min(8, cpu_count)) and its own serial-fallback threshold. workers=1
+        # or a small N always take the byte-identical serial fast-path.
+        _workers_raw = config.get("cribado_workers")
+        if _workers_raw is None:
+            _workers_raw = os.environ.get("CRIBADO_BATCH_WORKERS")
+        cribado_workers: int | None = int(_workers_raw) if _workers_raw not in (None, "") else None
+
         if not date_from or not date_to:
             _mark_run_failed(conn, run_id, "missing date_from or date_to in config_json")
             sys.exit(1)
@@ -504,8 +514,8 @@ def _run(run_id: str, db_path: str, cache_dir: str) -> None:
         _mark_run_in_progress(conn, run_id)
 
         # ── 3. Import Nautilus evaluator (lazy — requires .venv-nautilus) ─────
-        from backend_nautilus.backtest.nautilus_cache_evaluator import (
-            batch_evaluate_from_nautilus_cache,
+        from backend_nautilus.backtest.nautilus_cache_parallel import (
+            batch_evaluate_parallel,
         )
         from backend_nautilus.backtest.cache import CacheMissError, CacheStaleError
 
@@ -518,7 +528,13 @@ def _run(run_id: str, db_path: str, cache_dir: str) -> None:
 
             if strategy_names:
                 try:
-                    batch_result = batch_evaluate_from_nautilus_cache(
+                    # batch_evaluate_parallel is bit-identical to the serial
+                    # batch_evaluate_from_nautilus_cache for the same inputs
+                    # (docs/CRIBADO_BATCH_PARALLEL_DESIGN.md, guarded by
+                    # test_cribado_batch_parallel_equivalence.py). Its own
+                    # serial-fallback threshold already bypasses the Pool
+                    # entirely for small N.
+                    batch_result = batch_evaluate_parallel(
                         strategy_names=strategy_names,
                         date_from=date_from,
                         date_to=date_to,
@@ -531,6 +547,7 @@ def _run(run_id: str, db_path: str, cache_dir: str) -> None:
                         execution_mode="compat_fixed_slippage",
                         imbalance_warmup_enabled=imbalance_warmup_days > 0,
                         imbalance_warmup_lookback_days=imbalance_warmup_days,
+                        workers=cribado_workers,
                     )
                 except (CacheMissError, CacheStaleError) as exc:
                     error_msg = f"NAUTILUS_CACHE_MISSING: {exc}"
