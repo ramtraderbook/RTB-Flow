@@ -31,21 +31,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from backend.indicators.general.net_positions import NetPositionTracker
 
-# NetPositionsCalculator will be created in RED→GREEN — import will fail until created
-try:
-    from backend_nautilus.indicators.general.net_positions import NetPositionsCalculator
-    _NET_CALC_IMPORTED = True
-except ImportError:
-    _NET_CALC_IMPORTED = False
-    NetPositionsCalculator = None  # type: ignore[assignment]
-
-# NetPositionsActor will be created in RED→GREEN — import will fail until created
-try:
-    from backend_nautilus.indicators.general.net_positions_actor import NetPositionsActor
-    _NET_ACTOR_IMPORTED = True
-except ImportError:
-    _NET_ACTOR_IMPORTED = False
-    NetPositionsActor = None  # type: ignore[assignment]
+from backend_nautilus.indicators.general.net_positions import NetPositionsCalculator
+from backend_nautilus.indicators.general.net_positions_actor import NetPositionsActor
 
 # ── Constants matching legacy ────────────────────────────────────────────
 
@@ -232,9 +219,6 @@ class TestNetPositionsCalculatorParity:
 
     def test_synthetic_parity(self):
         """All 8 net_* keys match byte-exact on synthetic events."""
-        if NetPositionsCalculator is None:
-            pytest.skip("NetPositionsCalculator not yet created (RED phase)")
-
         events = _gen_synthetic_net_ratio_events(n=200)
 
         legacy = NetPositionTracker.__new__(NetPositionTracker)
@@ -259,9 +243,6 @@ class TestNetPositionsCalculatorParity:
 
     def test_absent_data_none(self):
         """get_none_snapshot() publishes None for ALL net_* keys."""
-        if NetPositionsCalculator is None:
-            pytest.skip("NetPositionsCalculator not yet created (RED phase)")
-
         calc = NetPositionsCalculator()
         none_snap = calc.get_none_snapshot()
 
@@ -277,9 +258,6 @@ class TestNetPositionsCalculatorParity:
 
     def test_no_wall_clock_leak(self):
         """NetPositionsCalculator source code contains zero wall-clock calls."""
-        if NetPositionsCalculator is None:
-            pytest.skip("NetPositionsCalculator not yet created (RED phase)")
-
         import inspect
         source_path = Path(inspect.getfile(NetPositionsCalculator))
 
@@ -299,9 +277,6 @@ class TestNetPositionsCalculatorParity:
 
     def test_empty_history_baseline(self):
         """Empty history (no events) produces valid baseline defaults."""
-        if NetPositionsCalculator is None:
-            pytest.skip("NetPositionsCalculator not yet created (RED phase)")
-
         calc = NetPositionsCalculator()
         result = calc.get_all_indicators()
 
@@ -319,9 +294,6 @@ class TestNetPositionsCalculatorParity:
 
     def test_trend_calculation(self):
         """Trend 1h/4h calculation responds correctly to ratio changes."""
-        if NetPositionsCalculator is None:
-            pytest.skip("NetPositionsCalculator not yet created (RED phase)")
-
         # Generate events with consistently rising ratio
         n_rising = 60
         events_rising = []
@@ -368,9 +340,6 @@ class TestNetPositionsCalculatorParity:
 
     def test_percentile_calculation(self):
         """Percentile computed from week history with sufficient data."""
-        if NetPositionsCalculator is None:
-            pytest.skip("NetPositionsCalculator not yet created (RED phase)")
-
         # Generate enough events to build week history (need 168 hour intervals)
         # We'll generate shorter events but with week history pre-seeded
         calc = NetPositionsCalculator()
@@ -388,9 +357,6 @@ class TestNetPositionsCalculatorParity:
 
     def test_divergence_types(self):
         """Verify all 5 divergence type/signal combinations can be produced."""
-        if NetPositionsCalculator is None:
-            pytest.skip("NetPositionsCalculator not yet created (RED phase)")
-
         calc = NetPositionsCalculator()
 
         # Feed enough events with rising ratio + falling price → BULLISH_DIVERGENCE
@@ -426,9 +392,6 @@ class TestNetPositionsCalculatorParity:
 
     def test_current_is_last_snap(self):
         """get_current() returns the last fed event snapshot."""
-        if NetPositionsCalculator is None:
-            pytest.skip("NetPositionsCalculator not yet created (RED phase)")
-
         calc = NetPositionsCalculator()
 
         # Feed first event
@@ -468,9 +431,6 @@ class TestNetPositionsActor:
 
     def test_actor_absent_data_none(self):
         """Actor publishes None for all net_* keys when no data loaded."""
-        if NetPositionsActor is None:
-            pytest.skip("NetPositionsActor not yet created (RED phase)")
-
         from backend_nautilus.registry.adapter import RegistryAdapter
 
         registry = RegistryAdapter()
@@ -488,9 +448,6 @@ class TestNetPositionsActor:
 
     def test_actor_no_wall_clock_imports(self):
         """NetPositionsActor source has zero wall-clock calls."""
-        if NetPositionsActor is None:
-            pytest.skip("NetPositionsActor not yet created (RED phase)")
-
         import inspect
         source_path = Path(inspect.getfile(NetPositionsActor))
 
@@ -510,9 +467,6 @@ class TestNetPositionsActor:
 
     def test_actor_with_data(self):
         """Actor publishes computed values when net position events are seeded."""
-        if NetPositionsActor is None:
-            pytest.skip("NetPositionsActor not yet created (RED phase)")
-
         from backend_nautilus.registry.adapter import RegistryAdapter
 
         events = _gen_synthetic_net_ratio_events(n=100)
@@ -548,9 +502,6 @@ class TestNetPositionsActor:
 
     def test_actor_empty_seed_publishes_none(self):
         """Empty seed keeps net positions actor in absent-data mode and publishes None."""
-        if NetPositionsActor is None:
-            pytest.skip("NetPositionsActor not yet created (RED phase)")
-
         from backend_nautilus.registry.adapter import RegistryAdapter
 
         registry = RegistryAdapter()
@@ -568,11 +519,6 @@ class TestNetPositionsActor:
 
     def test_actor_registry_publication_after_seed(self):
         """After seeding, registry holds computed values matching calculator."""
-        if NetPositionsActor is None:
-            pytest.skip("NetPositionsActor not yet created (RED phase)")
-        if NetPositionsCalculator is None:
-            pytest.skip("NetPositionsCalculator not yet created (RED phase)")
-
         from backend_nautilus.registry.adapter import RegistryAdapter
 
         events = _gen_synthetic_net_ratio_events(n=100)
