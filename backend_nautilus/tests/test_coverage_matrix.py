@@ -41,12 +41,28 @@ class TestCoverageMatrixPortedActors:
             "liq_* must have a parity test file"
         )
 
-    def test_funding_family_is_ready(self):
-        """funding_* entry has status 'ready' with FundingActor."""
+    def test_funding_family_is_partial_not_ready(self):
+        """COVERAGE-HONESTY (meta-audit): funding_* must NOT be 'ready'.
+
+        The FundingActor is ported and parity-tested, but its markPrice feed
+        is NOT wired (seed_mark_events never called) so it publishes None
+        always — counting it 'ready' inflated coverage_pct for a permanently
+        silent-dead family. Status is 'partial' (ported-but-unusable), which
+        excludes it from get_ready_families()/coverage_pct while keeping the
+        real actor + parity-test references. This test locks in the HONEST
+        state so a future edit cannot silently promote it back to 'ready'
+        without wiring the feed first.
+        """
         entry = _find_entry("funding_*")
         assert entry is not None, "funding_* entry missing from COVERAGE_ENTRIES"
-        assert entry.status == "ready", (
-            f"funding_* expected 'ready', got '{entry.status}'"
+        assert entry.status == "partial", (
+            f"funding_* expected 'partial' (feed unwired, publishes None), "
+            f"got '{entry.status}' — do NOT promote to 'ready' until the "
+            f"markPrice feed is wired"
+        )
+        assert entry.family not in get_ready_families(), (
+            "funding_* must NOT appear in get_ready_families() while its feed "
+            "is unwired (coverage-honesty invariant)"
         )
         assert entry.actor == "FundingActor", (
             f"funding_* actor expected 'FundingActor', got '{entry.actor}'"

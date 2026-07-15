@@ -38,7 +38,7 @@ COVERAGE_ENTRIES: list[CoverageEntry] = [
     CoverageEntry("oi_current, oi_trend_*, oi_change_*, oi_percentile_*, oi_divergence, oi_flush", "3.0", "OITrackerActor", "test_oi_tracker_parity.py", "ready"),
     CoverageEntry("vpoc_{tf}, vah_{tf}, val_{tf}, naked_vpoc*", "3.0", "VolumeProfileActor", "test_volume_profile_parity.py", "ready"),
     CoverageEntry("price_high_*, price_low_*, price_range_*, price_daily_*, price_weekly_*", "3.0", "PriceLevelsActor", "test_price_levels_parity.py", "ready"),
-    CoverageEntry("funding_*", "3.0", "FundingActor", "test_funding_parity.py", "ready", "Actor+calc ported/parity-tested (PR2) BUT the markPrice feed is NOT wired in Nautilus (seed_mark_events never called) -> publishes None always. NOT usable until feed wired w/ sim-time as-of lookup (Module 3.0 audit). Removed from catalog."),
+    CoverageEntry("funding_*", "3.0", "FundingActor", "test_funding_parity.py", "partial", "COVERAGE-HONESTY (meta-audit): status is 'partial', NOT 'ready' — counting it ready inflated coverage_pct for a permanently-silent family. Actor+calc ported/parity-tested (PR2) BUT the markPrice feed is NOT wired in Nautilus (seed_mark_events never called) -> publishes None always. NOT usable until feed wired w/ sim-time as-of lookup (Module 3.0 audit). Removed from catalog; blocked by backend/generator/nautilus_indicator_gate.py denylist."),
     CoverageEntry("net_ls_ratio, net_*", "3.0", "NetPositionsActor", "test_net_positions_parity.py", "ready", "feed wired, sim-time as-of cursor, replay_start_ms-scoped"),
 
     # ── Módulo 3.1 — Order Flow ──
