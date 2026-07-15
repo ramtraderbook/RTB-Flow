@@ -242,6 +242,22 @@ class ExecutionGate:
         NEVER raises and NEVER un-trips — callers on the strategy's event
         thread (e.g. `on_position_closed`) must be able to call this
         unconditionally without risking a crash.
+
+        "DAILY" SEMANTICS (JD RONDA 2 re-audit, deliberate): this switch is a
+        PER-SESSION-RUN LATCHING cap, NOT a per-UTC-day auto-refreshing budget.
+        Once tripped it stays tripped for the life of the process; there is no
+        UTC-midnight reset that re-anchors `session_start_equity` or clears
+        `_tripped`. The `MAINNET/TESTNET_MAX_DAILY_LOSS_USDT` env names describe
+        the intended SIZING (a per-day loss budget), but enforcement latches by
+        design: after hitting the loss limit, trading must NOT auto-resume just
+        because the clock rolled to a new UTC day — resuming requires an operator
+        to review and start a fresh session (a fresh session re-seeds the
+        baseline from `--capital`). Auto-un-tripping a safety switch on a day
+        boundary would silently re-enable a strategy that already blew its risk
+        budget, which is more dangerous than the current mild name/behaviour
+        mismatch. True per-UTC-day auto-refresh is therefore a deliberate
+        NON-feature; if ever wanted it must be an explicit, operator-opt-in
+        change, not the default.
         """
         if not self.enabled:
             return False

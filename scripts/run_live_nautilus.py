@@ -1935,6 +1935,189 @@ def _read_real_account_status(strategy: Any, instrument_id: Any) -> Optional[dic
         return None
 
 
+def _decide_post_connect_position_check(
+    reconciliation: Optional[dict],
+    current_position: Any,
+    venue_position: Optional[dict],
+    read_error: bool = False,
+) -> dict:
+    """Pure decision function for the G2 post-connect venue-position
+    verification (RONDA 2 re-audit — LIVE-ONLY, testnet-exec/mainnet-exec).
+
+    CLOSES THE CASE-1 FAIL-OPEN: `_reconcile_real_state`/`_reconcile_testnet_state`
+    arm "fresh_start" whenever BOTH `persisted_state["position"]` is None AND the
+    PRE-`node.run()` portfolio read is None — but that pre-run read is
+    documented as unreliable (Nautilus has not yet connected/reconciled the
+    venue at that call site, see `_read_real_portfolio_position`). If the
+    process crashed before a just-opened position was ever snapshotted (or the
+    snapshot was lost, or a position was opened out-of-band), `persisted=None`
+    while a real venue position is genuinely open — Case-1 arms fresh and a
+    NEW entry can stack on top of it. This function is the decision half of
+    the fix: it is fed a POST-`node.run()` (i.e. actually reliable) venue read
+    and decides whether the fresh_start arm must now be walked back.
+
+    Args:
+        reconciliation: the dict returned by `_reconcile_real_state`/
+            `_reconcile_testnet_state` (has an `"outcome"` key). None-safe.
+        current_position: `strategy._current_position` at check time — when
+            not None, the strategy IS already tracking a position (e.g. it
+            opened one itself after arming), so there is nothing "untracked"
+            to react to regardless of what the venue read shows.
+        venue_position: the POST-connect `_read_real_portfolio_position(...)`
+            result — None (flat) or {"side", "qty", "avg_price"} (open).
+        read_error: True when the post-connect venue read itself failed/was
+            unavailable (NOT the same as `venue_position is None`, which is a
+            successful "confirmed flat" read).
+
+    Returns a dict with at least `"action"` in {"noop", "warn", "block"}:
+      - "noop"/"not_fresh_start": reconciliation outcome was not "fresh_start"
+        (mid-trade resume/refuse-to-arm paths already handle their own state
+        correctly; this check only exists to close the fresh_start blind spot).
+      - "noop"/"position_tracked": the strategy already tracks a position —
+        nothing untracked to block.
+      - "warn"/"venue_read_unavailable": the post-connect read itself failed.
+        Best-effort: a read failure ALONE must never block a running node —
+        only a POSITIVELY CONFIRMED untracked open position may block.
+      - "noop"/"confirmed_flat": the post-connect read positively confirms the
+        venue is flat — Case-1 was correct, nothing to do.
+      - "block"/"untracked_open_position": the post-connect read positively
+        confirms an OPEN venue position while the strategy tracks none —
+        THE fail-open this function exists to close. `venue_position` is
+        included in the returned dict for the caller's CRITICAL log/gate trip.
+
+    Deliberately conservative in the opposite direction too: this function
+    never recommends auto-flattening the untracked position (same principle
+    as the mainnet refuse-to-arm policy — never silently act on an ambiguous
+    real position). It only recommends blocking NEW entries; a human operator
+    must reconcile/flatten manually.
+    """
+    if reconciliation is None or reconciliation.get("outcome") != "fresh_start":
+        return {"action": "noop", "reason": "not_fresh_start"}
+    if current_position is not None:
+        return {"action": "noop", "reason": "position_tracked"}
+    if read_error:
+        return {"action": "warn", "reason": "venue_read_unavailable"}
+    if venue_position is None:
+        return {"action": "noop", "reason": "confirmed_flat"}
+    return {
+        "action": "block",
+        "reason": "untracked_open_position",
+        "venue_position": venue_position,
+    }
+
+
+def _run_post_connect_position_check(
+    node: Any,
+    strategy: Any,
+    instrument_id: Any,
+    reconciliation: Optional[dict],
+) -> None:
+    """One-shot, POST-`node.run()` venue-position verification (G2, RONDA 2
+    re-audit — LIVE-ONLY: testnet-exec/mainnet-exec). Closes the Case-1
+    fail-open documented on `_decide_post_connect_position_check` above.
+
+    THREAD-SAFETY (mandatory): this function reads `node.portfolio` (owned by
+    the Nautilus kernel's event loop) and, on a confirmed untracked open
+    position, MUTATES `ExecutionGate.enabled`/`_tripped` — both must happen on
+    the engine's OWN event-loop thread. Callers MUST schedule this via
+    `node.kernel.loop.call_soon_threadsafe(...)`, never call it directly from
+    `_PublisherThread` (the same discipline already documented on
+    `_PublisherThread._reanchor_kill_switch_baseline` and used by
+    `_FlattenFileWatcherThread`). It is intentionally a bare module-level
+    function (not a bound method) so it stays trivially unit-testable without
+    constructing a real event loop.
+
+    Best-effort / never raises to the caller: every internal step is
+    try/except-isolated so a failure here can never crash the running node.
+    The resulting decision dict is written to `strategy._post_connect_position_alert`
+    (best-effort attribute set) so `_PublisherThread` can surface it read-only
+    in the next snapshot for the operator/cockpit — this function does not
+    write the snapshot itself.
+
+    FAIL-CLOSED on "block": disables new entries by tripping the
+    `ExecutionGate` exactly like `check_daily_loss_and_maybe_trip` does
+    (`enabled = False`, `_tripped = True`) — `allow_exit` still permits a
+    manual flatten despite `_tripped` (see `ExecutionGate.allow_exit`'s
+    docstring), so this does NOT block the operator's panic-button flatten
+    path; it only blocks NEW entries. Never auto-flattens the untracked
+    position itself (see `_decide_post_connect_position_check`'s docstring).
+
+    NEEDS-LIVE-EVIDENCE: the caller schedules this the first time it observes
+    `node.is_running` True on a real lane (see `_PublisherThread._build_snapshot`)
+    — the best available proxy at this call site for "Nautilus has finished
+    venue reconciliation". The exact timing of when Nautilus's real venue
+    reconciliation completes relative to `is_running` flipping True has not
+    been independently verified against a live venue; if reconciliation
+    genuinely lags `is_running`, this one-shot check could still read a
+    stale/pre-reconcile portfolio and wrongly report "confirmed_flat". That
+    residual timing gap is NOT closed here and needs empirical validation
+    against a real testnet session (same category as the other Default-B
+    deferred items documented across this module).
+    """
+    log = logging.getLogger(__name__)
+
+    read_error = False
+    try:
+        venue_position = _read_real_portfolio_position(node, instrument_id)
+    except Exception as exc:
+        log.warning("Post-connect venue-position check: venue read failed: %s", exc)
+        venue_position = None
+        read_error = True
+
+    try:
+        current_position = getattr(strategy, "_current_position", None)
+        decision = _decide_post_connect_position_check(
+            reconciliation, current_position, venue_position, read_error=read_error,
+        )
+    except Exception as exc:
+        log.warning("Post-connect venue-position check: decision step failed: %s", exc)
+        decision = {"action": "warn", "reason": "decision_error"}
+
+    action = decision.get("action")
+    if action == "block":
+        try:
+            gate = getattr(getattr(strategy, "_config", None), "execution_gate", None)
+            if gate is not None:
+                gate.enabled = False
+                gate._tripped = True
+                log.critical(
+                    "POST-CONNECT VENUE CHECK: node armed as fresh_start but an "
+                    "OPEN, UNTRACKED real venue position was found AFTER connect "
+                    "(strategy._current_position is None): %s. Execution gate "
+                    "BLOCKED (enabled=False, tripped=True) — refusing new "
+                    "entries. This is NOT auto-flattened — manual operator "
+                    "reconciliation of the real venue position is required.",
+                    decision.get("venue_position"),
+                )
+            else:
+                log.critical(
+                    "POST-CONNECT VENUE CHECK: node armed as fresh_start but an "
+                    "OPEN, UNTRACKED real venue position was found AFTER connect: "
+                    "%s — but this strategy has NO execution_gate configured, so "
+                    "no automatic new-entry block could be applied. IMMEDIATE "
+                    "manual operator reconciliation of the real venue position "
+                    "is required.",
+                    decision.get("venue_position"),
+                )
+        except Exception as exc:
+            log.warning(
+                "Post-connect venue-position check: failed to block the "
+                "execution gate after detecting an untracked open position: %s",
+                exc,
+            )
+    elif action == "warn" and decision.get("reason") == "venue_read_unavailable":
+        log.warning(
+            "Post-connect venue-position check: the post-connect real venue "
+            "read was not (yet) available — a read failure alone never blocks "
+            "the fresh_start arm decision."
+        )
+
+    try:
+        strategy._post_connect_position_alert = decision
+    except Exception:
+        pass
+
+
 def _derive_connection_status(
     node: Any, freshness_tracker: Any, now_ms: float
 ) -> tuple[bool, bool, Optional[float]]:
@@ -2583,6 +2766,15 @@ class _PublisherThread(threading.Thread):
         # of the session in that case (fail-safe, not a regression: this
         # mirrors today's behavior of never re-anchoring at all).
         self._kill_switch_reanchor_attempted: bool = False
+        # G2 (RONDA 2 defensive fix): one-shot latch for the post-connect
+        # venue-position verification (`_run_post_connect_position_check`).
+        # Scheduled AT MOST ONCE per session, on the engine's own event-loop
+        # thread, the first publish tick that observes `node.is_running` True
+        # on a real (testnet-exec/mainnet-exec) lane. Never reset — this is a
+        # startup-only check, not a recurring poll. Paper/backtest never set
+        # this True (the scheduling site is gated on `_is_real_lane`, see
+        # `_build_snapshot`).
+        self._post_connect_check_scheduled: bool = False
 
     @staticmethod
     def _rolling_metrics(trade_history: list) -> dict:
@@ -2938,6 +3130,49 @@ class _PublisherThread(threading.Thread):
             self._node, getattr(self._strategy, "_freshness_tracker", None), now_ms,
         )
 
+        # ── G2 (RONDA 2 defensive fix): schedule the one-shot post-connect ──
+        # venue-position verification. LIVE-ONLY (testnet-exec/mainnet-exec —
+        # `_is_real_lane` below is computed a few lines down for
+        # `account_status`, but is needed here first, so it is derived once
+        # here and reused there too). Paper (Sandbox always boots flat,
+        # ADR-C) and backtest never reach this branch. Scheduled AT MOST ONCE
+        # per session (`_post_connect_check_scheduled` latch, set BEFORE
+        # scheduling so a slow/failed schedule attempt is never retried every
+        # 500ms), the first tick that observes `node.is_running` True — the
+        # best available proxy at this call site for "Nautilus has finished
+        # connecting/reconciling the venue" (see
+        # `_run_post_connect_position_check`'s NEEDS-LIVE-EVIDENCE note).
+        # Runs the actual check on the engine's own event-loop thread via
+        # `call_soon_threadsafe` — same thread-safety pattern already used by
+        # `_FlattenFileWatcherThread` and documented on
+        # `_reanchor_kill_switch_baseline` — never on this 500ms display
+        # thread, since a positive detection MUTATES the ExecutionGate.
+        _is_real_lane = bool(
+            getattr(self._args, "mainnet_exec", False)
+            or getattr(self._args, "testnet_exec", False)
+        )
+        if (
+            _is_real_lane
+            and not self._post_connect_check_scheduled
+            and self._node is not None
+            and self._reconciliation is not None
+            and bool(getattr(self._node, "is_running", False))
+        ):
+            self._post_connect_check_scheduled = True  # one-shot: latch BEFORE scheduling
+            try:
+                loop = self._node.kernel.loop
+                loop.call_soon_threadsafe(
+                    _run_post_connect_position_check,
+                    self._node, self._strategy, self._instrument_id, self._reconciliation,
+                )
+            except Exception as exc:
+                self._log.warning(
+                    "Could not schedule the post-connect venue-position check: %s "
+                    "— proceeding without it (fresh_start arm decision stands "
+                    "unchecked for this session).",
+                    exc,
+                )
+
         # Real venue account read (mainnet hardening Item 2): only attempted on
         # the testnet-exec/mainnet-exec lanes (the paper Sandbox lane has no
         # external venue account to query — the internal ledger IS the paper
@@ -2958,10 +3193,7 @@ class _PublisherThread(threading.Thread):
         # this display field. Do NOT wire this into safety-critical logic
         # without first re-architecting it through `call_soon_threadsafe` (or
         # equivalent) to read on the engine's own thread.
-        _is_real_lane = bool(
-            getattr(self._args, "mainnet_exec", False)
-            or getattr(self._args, "testnet_exec", False)
-        )
+        # (`_is_real_lane` already computed above, for the G2 scheduling gate.)
         real_account: Optional[dict] = None
         if _is_real_lane and self._instrument_id is not None:
             real_account = _read_real_account_status(self._strategy, self._instrument_id)
@@ -3100,6 +3332,14 @@ class _PublisherThread(threading.Thread):
             "pid": os.getpid(),  # for orphan detection after backend restart
             "session_id": getattr(self._args, "session_id", None),
             "reconciliation": self._reconciliation,
+            # G2 (RONDA 2 defensive fix): read-only surface for the one-shot
+            # post-connect venue-position check's decision dict (None until
+            # the check has run, e.g. non-real lanes or before node.run() has
+            # connected). See `_run_post_connect_position_check`/
+            # `_decide_post_connect_position_check`.
+            "post_connect_position_alert": getattr(
+                self._strategy, "_post_connect_position_alert", None
+            ),
             "gate_status": gate_status,
             "account_status": account_status,
             "flatten_last_result": flatten_last_result,
