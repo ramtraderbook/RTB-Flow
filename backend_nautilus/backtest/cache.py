@@ -22,6 +22,25 @@ from typing import Any
 _log = logging.getLogger(__name__)
 
 
+
+# Bump-discipline convention (WU2, cribado-cache-hardening): bump
+# CACHE_SCHEMA_VERSION when you change snapshot SERIALIZATION,
+# container-isolation semantics (snapshot_copy / isolate_containers), or the
+# DayCache metadata schema (the fields assembled in save()/build_cache_nautilus.py).
+# Do NOT bump for pure indicator-value changes — those are already covered by
+# the hashed indicators/{general,orderflow,technical} directories (and the
+# specific-file list below). This constant is folded into
+# _compute_hash_for_backend_nautilus() so a bump forces a full Cribado
+# rebuild, exactly like an indicator source change does.
+#
+# Surfaces that JUSTIFY a bump (none are covered by a hashed indicator file):
+#   - snapshot_copy / isolate_containers (write-path defensive-copy semantics)
+#   - CacheStorage.save serialization (the `data` dict shape, tuple arity,
+#     metadata.setdefault(...) keys, schema_version/source fields)
+#   - DayCache metadata assembly (the metadata block written in save() and
+#     the warmup_days*/chunk_start_day/actor_plan keys build_cache_nautilus.py
+#     assembles)
+#   - _validate_snapshot_payload_structure's accepted payload shape
 CACHE_SCHEMA_VERSION = 1
 CACHE_SOURCE_NAUTILUS_NATIVE = "nautilus_native"
 CACHE_DIR_DEFAULT = Path("data/nautilus_indicator_cache/btcusdt_precise")
@@ -327,6 +346,18 @@ def _compute_hash_for_backend_nautilus() -> str:
     non-indicator files (ADR-4: add specific files, not whole dirs). simulator.py
     and metrics.py stay excluded — they act on post-evaluation fills/PnL, not on
     the registry/Tick/Bar stream that the cache snapshots.
+
+    Also includes indicators/errors.py (WU2, cribado-cache-hardening) and the
+    CACHE_SCHEMA_VERSION constant. errors.py sits at the top level of
+    indicators/ — same blind-spot class as base_accumulator_actor.py — and
+    defines the error/sentinel value shapes actors emit. CACHE_SCHEMA_VERSION
+    is the human-controlled lever for schema-shaping changes INSIDE cache.py
+    itself (snapshot_copy/isolate_containers, CacheStorage.save
+    serialization, DayCache metadata assembly) that no hashed file covers —
+    see its docstring above for the bump-discipline convention. nautilus_cache.py
+    stays deliberately EXCLUDED (ADR-4 orchestration exclusion, negative test
+    test_code_hash_coverage.py:112-133) — this WU adds a lever and one file,
+    it does not widen the specific-file/wholesale-dir boundary.
     """
     project_root = Path(__file__).resolve().parent.parent.parent
     hasher = hashlib.md5()
@@ -358,6 +389,13 @@ def _compute_hash_for_backend_nautilus() -> str:
         project_root / "backend_nautilus" / "data" / "oi_lookup.py",
         project_root / "backend_nautilus" / "backtest" / "cache_build_core.py",
         project_root / "backend_nautilus" / "backtest" / "data_loader.py",
+        # WU2 (cribado-cache-hardening): indicators/errors.py sits at the top
+        # level of indicators/ (sibling of the rglob'd general/orderflow/
+        # technical subdirs — never reached by the directory walk above,
+        # same blind-spot class as base_accumulator_actor.py). It defines the
+        # error/sentinel value SHAPES actors emit; a change there can reshape
+        # published values without touching any hashed indicator file.
+        project_root / "backend_nautilus" / "indicators" / "errors.py",
     ]:
         if specific_file.exists():
             hasher.update(specific_file.read_bytes())
@@ -366,6 +404,14 @@ def _compute_hash_for_backend_nautilus() -> str:
     # _config_cache_relevant_source docstring above _code_hash).
     config_path = project_root / "backend_nautilus" / "backtest" / "config.py"
     hasher.update(_config_cache_relevant_source(config_path))
+
+    # WU2 (cribado-cache-hardening): fold the human-controlled
+    # CACHE_SCHEMA_VERSION lever into the hash (see its docstring above) —
+    # this is the sanctioned way to invalidate the cache for a
+    # snapshot-serialization/metadata-schema change in cache.py itself,
+    # which is NOT hashed wholesale (ADR-4 specific-file discipline; hashing
+    # cache.py churnily would defeat the purpose of the specific-file list).
+    hasher.update(str(CACHE_SCHEMA_VERSION).encode("utf-8"))
 
     return hasher.hexdigest()[:16]
 

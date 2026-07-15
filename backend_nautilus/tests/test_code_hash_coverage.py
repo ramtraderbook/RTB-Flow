@@ -85,6 +85,38 @@ def test_cache_build_core_included_in_code_hash(project_root: Path) -> None:
     )
 
 
+# ── WU2 (cribado-cache-hardening): code_hash covers schema_version + errors.py ─
+
+
+def test_errors_py_included_in_code_hash(project_root: Path) -> None:
+    """indicators/errors.py defines the error/sentinel shapes actors emit —
+    sits at the top level of indicators/ (sibling of the rglob'd
+    general/orderflow/technical subdirs), same blind-spot class as
+    base_accumulator_actor.py. A change there can reshape published values
+    and must invalidate the cache."""
+    _assert_mutation_changes_hash(
+        project_root / "backend_nautilus" / "indicators" / "errors.py"
+    )
+
+
+def test_cache_schema_version_bump_changes_hash(monkeypatch) -> None:
+    """Bumping CACHE_SCHEMA_VERSION (the human-controlled serialization-shape
+    lever) must change the code_hash, exactly like an indicator source edit."""
+    import backend_nautilus.backtest.cache as cache_module
+
+    h_before = cache_module._compute_hash_for_backend_nautilus()
+
+    monkeypatch.setattr(cache_module, "CACHE_SCHEMA_VERSION", cache_module.CACHE_SCHEMA_VERSION + 1)
+    h_after = cache_module._compute_hash_for_backend_nautilus()
+
+    assert h_before != h_after, (
+        "Bumping CACHE_SCHEMA_VERSION did not change the code_hash — the "
+        "schema-version lever must be folded into "
+        "_compute_hash_for_backend_nautilus() so a bump forces a full "
+        f"Cribado rebuild. h_before={h_before} h_after={h_after}"
+    )
+
+
 # ── Determinism: same bytes -> same hash, across two independent calls ────────
 
 
