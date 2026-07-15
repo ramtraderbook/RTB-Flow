@@ -28,7 +28,7 @@ _MS_PER_DAY = 86_400_000
 class CacheBuildPlanError(RuntimeError):
     """Se lanza cuando un builder de cache recibe un plan de actores no-canonico.
 
-    El cache de indicadores Nautilus es FULL-CANONICAL only (los 19 actores
+    El cache de indicadores Nautilus es FULL-CANONICAL only (los 27 actores
     de FULL_ACTOR_ORDER, en ese orden). Conectar un plan reducido por
     dependencias requiere un code_hash bump deliberado + full rebuild.
     Este error expone esa wiring incorrecto antes de que se escriba o sirva

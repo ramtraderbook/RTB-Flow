@@ -303,6 +303,21 @@ def _snapshot_timestamp_ms(snap: RegistrySnapshot | dict, day_dt: datetime) -> i
     ts_capture = snap.get("ts_capture")
     if ts_capture is not None:
         return int(ts_capture * 1000)
+    # WU1 hardening: reaching here means the snapshot dict carries NONE of
+    # ts_event_ms/timestamp_ms/ts_capture — this fallback fabricates a
+    # synthetic "day_dt + 1 day" timestamp so the caller never crashes, but
+    # doing so SILENTLY previously gave zero operator signal that a snapshot
+    # was missing its real timestamp entirely (a wiring bug upstream, not a
+    # legitimate runtime state). Log loudly so this path is never silent —
+    # the fabricated value itself is unchanged (no behavior break for any
+    # existing caller that may rely on it).
+    _log.warning(
+        "_snapshot_timestamp_ms: snapshot has no ts_event_ms/timestamp_ms/"
+        "ts_capture — falling back to synthetic day_dt+1day timestamp. "
+        "day_dt=%s snapshot_keys=%s",
+        day_dt.isoformat(),
+        sorted(snap.keys()) if isinstance(snap, dict) else "n/a",
+    )
     return int((day_dt + timedelta(days=1)).timestamp() * 1000)
 
 

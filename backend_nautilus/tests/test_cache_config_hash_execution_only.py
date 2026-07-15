@@ -164,9 +164,9 @@ def test_renamed_whitelisted_field_falls_back_to_whole_file_hash():
     """Partial whitelist match (a field renamed without updating the whitelist)
     must trigger the whole-file fallback, not silently drop the renamed field.
 
-    If a future edit renames `mode` to `data_mode` without updating
-    ``_CACHE_RELEVANT_CONFIG_FIELDS``, the AST walk still matches the other 7
-    whitelisted names, so a naive implementation never falls back — the
+    If a future edit renames `mode` to `data_mode` without updating the
+    (now-retired) cache-relevant whitelist, the AST walk still matches the
+    other 7 whitelisted names, so a naive implementation never falls back — the
     renamed (cache-relevant) field silently drops out of the hash and a value
     change on it goes undetected, producing a stale Cribado cache. The
     integrity check must catch the partial match and fall back to hashing the
@@ -197,7 +197,7 @@ def test_renamed_whitelisted_field_falls_back_to_whole_file_hash():
 
     assert h_renamed != h_renamed_and_changed, (
         "A whitelisted field renamed (mode -> data_mode) without updating "
-        "_CACHE_RELEVANT_CONFIG_FIELDS caused a partial whitelist match. The "
+        "the cache-relevant whitelist caused a partial whitelist match. The "
         "hash must fall back to whole-file hashing in this case, so a value "
         "change on the renamed field still perturbs the hash. Instead the "
         "renamed field was silently dropped and the value change went "
@@ -208,13 +208,13 @@ def test_renamed_whitelisted_field_falls_back_to_whole_file_hash():
 def test_new_unclassified_field_fails_closed_and_still_changes_hash():
     """A NEW BacktestConfig field that nobody classified must fail CLOSED.
 
-    Judgment-day gap: _CACHE_RELEVANT_CONFIG_FIELDS is a whitelist. Today it
-    only guards against a whitelisted field disappearing (whole-file
-    fallback) or being renamed (partial-match fallback, hardened above). But
-    it is fail-OPEN to a brand-new field: if a future BacktestConfig field is
-    added that DOES shape the cached indicator stream, and nobody remembers
-    to add it to _CACHE_RELEVANT_CONFIG_FIELDS, the field is invisible to the
-    AST walk (it only ever looks for names inside the whitelist) — the field
+    Judgment-day gap: the (now-retired) cache-relevant whitelist constant was
+    a whitelist. It only guarded against a whitelisted field disappearing
+    (whole-file fallback) or being renamed (partial-match fallback, hardened
+    above). But it was fail-OPEN to a brand-new field: if a future
+    BacktestConfig field is added that DOES shape the cached indicator
+    stream, and nobody remembers to classify it, the field is invisible to
+    the AST walk (it only ever looks for names inside the whitelist) — the field
     silently never enters the hash. A cache that should invalidate on that
     field's value changing stays stale — the worst failure class (stale
     cache serves wrong indicator data for edge screening) is silently masked

@@ -152,19 +152,6 @@ def _engine_order_hash() -> str:
     return hashlib.sha256(payload).hexdigest()[:16]
 
 
-_CACHE_RELEVANT_CONFIG_FIELDS = frozenset(
-    {
-        "mode",
-        "symbol",
-        "data_dir",
-        "timeframes",
-        "indicator_update_interval",
-        "imbalance_warmup_enabled",
-        "imbalance_warmup_lookback_days",
-        "imbalance_warmup_trades",
-    }
-)
-
 # Fields that are known, by inspection, to only affect Replay Nautilus
 # fills/PnL/bookkeeping and NEVER the cached INDICATOR stream that Cribado
 # snapshots (execution mode, exit mechanics, fees, slippage, sizing,
@@ -178,10 +165,11 @@ _CACHE_RELEVANT_CONFIG_FIELDS = frozenset(
 # added without a matching whitelist entry would never enter the hash and
 # the Cribado cache would silently stay stale for that field's changes.
 #
-# IMPORTANT: this set is exactly the complement of _CACHE_RELEVANT_CONFIG_FIELDS
-# among BacktestConfig's current fields, so today's hash is byte-identical
-# to the pre-inversion whitelist hash (no needless invalidation of existing
-# cache artifacts from this change alone).
+# IMPORTANT: this set is exactly the complement of the pre-inversion whitelist
+# (the retired `_CACHE_RELEVANT_CONFIG_FIELDS` constant) among BacktestConfig's
+# current fields, so today's hash is byte-identical to the pre-inversion
+# whitelist hash (no needless invalidation of existing cache artifacts from
+# this change alone).
 _CACHE_EXECUTION_ONLY_CONFIG_FIELDS = frozenset(
     {
         "strategy_file",
@@ -326,7 +314,7 @@ def _compute_hash_for_backend_nautilus() -> str:
     of these directly shape cached or warmup-seeded published values.
 
     config.py is NOT hashed wholesale: only the cache-relevant
-    BacktestConfig fields (see _CACHE_RELEVANT_CONFIG_FIELDS /
+    BacktestConfig fields (see _CACHE_EXECUTION_ONLY_CONFIG_FIELDS /
     _config_cache_relevant_source) participate. Pure execution/fill fields
     (execution_mode, native_bracket_exits, maker_fee, taker_fee,
     slippage_pct, leverage, sizing_mode_override, ...) shape Replay Nautilus
@@ -581,9 +569,6 @@ class CacheStorage:
     def __init__(self, cache_dir: Path = CACHE_DIR_DEFAULT):
         self.cache_dir = Path(cache_dir)
         self.cache_dir.mkdir(parents=True, exist_ok=True)
-
-    def _legacy_path_for(self, date: str) -> Path:
-        return self.cache_dir / f"{date}.pkl.gz"
 
     def _path_for(self, key: CacheKey) -> Path:
         return self.cache_dir / key.file_name()

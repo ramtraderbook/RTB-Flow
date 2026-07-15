@@ -35,7 +35,10 @@ _log = logging.getLogger(__name__)
 
 _SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 PROJECT_ROOT = os.path.dirname(_SCRIPT_DIR)
-NAUTILUS_ROOT = "C:/Users/ramir/Desktop/RTB-Flow-v1.0"
+# Derived from the repo root (not hardcoded to a single developer's clone
+# path) — NAUTILUS_ROOT and PROJECT_ROOT are the same checkout here; kept as
+# a separate name for parity with other entrypoints' sys.path wiring.
+NAUTILUS_ROOT = PROJECT_ROOT
 
 for _p in [NAUTILUS_ROOT, PROJECT_ROOT]:
     if _p in sys.path:
@@ -695,12 +698,24 @@ def _build_chunk_worker(
     propagating it, the parallel path silently dropped those errors — a build
     whose only failure was a broken shutdown would report a clean ``Done.`` and
     exit 0, hiding the problem (the sequential path already collected them).
+
+    WU1 hardening: the destructuring unpack (``chunk_days_list, save_from_day,
+    args = args_tuple``) used to happen BEFORE the ``try/except`` — a
+    malformed ``args_tuple`` (wrong arity, or a non-tuple entirely, e.g. a
+    future refactor of the ``worker_args`` construction that drifts out of
+    sync with this signature) would raise an unpacking exception straight out
+    of the ``multiprocessing.Pool`` worker, with no chunk label/context and no
+    graceful per-chunk error reporting — a single malformed entry could crash
+    the whole pool. The unpack now lives INSIDE the try/except, so any
+    unpack failure is reported as an ordinary per-chunk failure tuple (clear
+    message, zero counts) instead of propagating raw.
     """
     import time as _time
-    chunk_days_list, save_from_day, args = args_tuple
-    label = f"{chunk_days_list[0][0]} -> {chunk_days_list[-1][0]} (save from {save_from_day})"
     t0 = _time.monotonic()
+    label = "<unresolved-chunk>"
     try:
+        chunk_days_list, save_from_day, args = args_tuple
+        label = f"{chunk_days_list[0][0]} -> {chunk_days_list[-1][0]} (save from {save_from_day})"
         result = _build_chunk(chunk_days_list, save_from_day, args)
         return (
             label, _time.monotonic() - t0, None,
