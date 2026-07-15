@@ -37,6 +37,26 @@ BASE_GATE_ARGS = [
     # a test file that only runs if invoked by hand. ~11s wall — cheap enough for the
     # fast PR gate, no nightly-only deferral needed.
     "backend_nautilus/tests/test_cribado_batch_parallel_equivalence.py",
+    # Fail-loud sim-time guard: pure unit tests (no data/replay), ~1.2s wall. Was a
+    # DEAD GATE — the file existed and passed locally forever but was never in this
+    # list, so it never ran in CI.
+    "backend_nautilus/tests/test_missing_sim_time_fail_loud.py",
+    # G2 signal-parity cache regression guard (compare_entry_times / cache_verify.py
+    # "THE REAL GUARD for evaluator-lane/parity bugs (like G1)"). The module's primary
+    # test (test_g1_stale_none_would_diverge_cache_signal_from_fresh_replay) is fully
+    # data-free — it drives _build_strategy_context/_feed_snapshot with two synthetic
+    # in-memory snapshots, no aggTrades/fixture data required, ~1.6s wall. Was a DEAD
+    # GATE for the same reason as above. The file's second test class
+    # (TestRealDataSignalParity) is a best-effort REAL-data companion check that skips
+    # when the (currently machine-local, non-portable) canary strategy path is absent
+    # — deselected from PR scope below via PR_EXTRA_DESELECT so it cannot skip-poison
+    # this gate (same failure class documented for the depth-activation cell). It still
+    # runs in nightly scope (no deselect applied there) wherever real/fixture data is
+    # available.
+    "backend_nautilus/tests/test_cache_signal_parity.py",
+    # Meta-guard against this exact "dead gate" regression class recurring: asserts
+    # every fidelity-critical test file is wired into BASE_GATE_ARGS/NIGHTLY_EXTRA_ARGS.
+    "backend_nautilus/tests/test_fidelity_gate_wiring.py",
 ]
 # Task 2.1 slice: nightly widens only to the existing import-safe characterization skeleton.
 NIGHTLY_EXTRA_ARGS = [
@@ -64,6 +84,15 @@ NIGHTLY_ONLY_REPLAY_FILES = (
 PR_EXTRA_DESELECT = [
     "--deselect",
     "backend_nautilus/tests/test_native_parity.py::test_compat_vs_native_parity_full_day",
+    # test_cache_signal_parity.py's TestRealDataSignalParity companion depends on a
+    # hardcoded, machine-local strategies_dir (not portable across checkouts) and
+    # falls back to pytest.skip when it's absent — a skip here would poison the
+    # data-free signal_parity_cache gate under the conservative "any skip => untested"
+    # rule in _per_gate_status. The module's primary (non-vacuous) G2 guard test is
+    # unaffected by this deselect and always runs in PR scope.
+    "--deselect",
+    "backend_nautilus/tests/test_cache_signal_parity.py::TestRealDataSignalParity::"
+    "test_cache_vs_fresh_replay_entry_times_match_for_a_real_canary_strategy",
 ]
 # Static safety net: used only if dynamic collection fails (e.g. a collect-only import
 # error). Dynamic discovery below is the source of truth on the happy path, so a newly
@@ -92,6 +121,9 @@ GATE_BY_PATTERN = {
     "test_execution_quality_metrics.py": "bracket_regression",
     "test_latency_model.py": "bracket_regression",
     "test_cribado_batch_parallel_equivalence.py": "cribado_parallel_fidelity",
+    "test_missing_sim_time_fail_loud.py": "sim_time_fail_loud",
+    "test_cache_signal_parity.py": "signal_parity_cache",
+    "test_fidelity_gate_wiring.py": "gate_wiring_meta",
 }
 
 
@@ -220,6 +252,14 @@ def _per_gate_status(output: str, gates: list[str]) -> dict[str, str]:
     the gate's filename pattern).  The conservative rule: if *any* test in a
     gate's file was SKIPPED, the gate is 'skipped' (untested), not 'passed'.
     This ensures a partially-run gate is never promoted to VALIDATED.
+
+    xfail-blindness fix: XPASS (an ``@xfail`` test that unexpectedly passed) and
+    XFAIL lines are treated the SAME as SKIPPED — never as a clean PASSED. An
+    XPASS can mask a regression that silently made a "known-broken" assertion
+    start passing for the wrong reason, and neither XFAIL nor XPASS should be
+    able to promote a gate to VALIDATED on their own. Checked BEFORE the PASSED
+    branch so a gate with genuine passes alongside an XFAIL/XPASS line still
+    gets flagged, matching how SKIPPED is already handled.
     """
     result: dict[str, str] = {}
     for pattern, gate in GATE_BY_PATTERN.items():
@@ -228,13 +268,15 @@ def _per_gate_status(output: str, gates: list[str]) -> dict[str, str]:
         lines = [line for line in output.splitlines() if pattern in line]
         if any(" FAILED" in line or " ERROR" in line for line in lines):
             result[gate] = "failed"
-        elif any(" PASSED" in line for line in lines) and not any(
-            " SKIPPED" in line for line in lines
+        elif any(
+            " SKIPPED" in line or " XFAIL" in line or " XPASS" in line
+            for line in lines
         ):
-            result[gate] = "passed"
-        elif any(" SKIPPED" in line for line in lines):
-            # Any skip present (even alongside passes) → gate partially untested
+            # Any skip/xfail/xpass present (even alongside passes) → gate
+            # partially untested/flagged, never silently promoted to passed.
             result[gate] = "skipped"
+        elif any(" PASSED" in line for line in lines):
+            result[gate] = "passed"
         else:
             # No output lines for this gate — not collected, treat as untested
             result[gate] = "skipped"
@@ -276,7 +318,18 @@ def _environment_metadata() -> dict:
 
 
 def _has_pytest_skips(output: str) -> bool:
-    """Return True if pytest output summary indicates any tests were skipped."""
+    """Return True if pytest output summary indicates any tests were skipped.
+
+    Coarse, whole-output complement to the per-line detection in
+    ``_per_gate_status``. Used as a safety net in ``_gate_result`` for skips
+    that per-line parsing can't attribute to a mapped gate (e.g. a file that
+    landed in ``pytest_args`` without a matching ``GATE_BY_PATTERN`` entry, or
+    output emitted outside a per-test result line). It intentionally does NOT
+    distinguish which gate produced the skip, so callers must only use it once
+    every mapped-gate skip has already been explained by ``_per_gate_status``
+    (see ``_gate_result``'s ``explained_skip`` guard) — otherwise it would
+    double-report already-handled cases like the testnet_smoke R03 override.
+    """
     return "skipped" in output.lower()
 
 
@@ -295,6 +348,13 @@ def _gate_result(returncode: int, output: str, gates: list[str]) -> tuple[int, d
         classification.
     """
     per_gate = _per_gate_status(output, gates)
+    # Whether any MAPPED gate already surfaced a skip (SKIPPED/XFAIL/XPASS) via
+    # per-line detection, before the testnet_smoke R03 override below rewrites
+    # it to "passed". Used to gate the coarse _has_pytest_skips fallback so it
+    # only fires for skips that per-line detection could NOT attribute to a
+    # mapped gate — it must never re-flag a case _per_gate_status already
+    # explained (e.g. testnet_smoke's accepted skip-is-green contract).
+    explained_skip = any(status == "skipped" for status in per_gate.values())
 
     # R03 + spec: for the testnet_smoke gate, "skipped" (keys absent in this CI run) is
     # explicitly green/passed per contract ("green means either skipped or passed").
@@ -326,6 +386,17 @@ def _gate_result(returncode: int, output: str, gates: list[str]) -> tuple[int, d
             "gate_status": "failed",
             "failed_gates": [],
             "untested_gates": untested_gates,
+        }
+    if not explained_skip and _has_pytest_skips(output):
+        # Coarse whole-output safety net: the pytest run reported a skip
+        # somewhere but no mapped gate's per-line output attributed it (e.g. a
+        # file included in pytest_args without a GATE_BY_PATTERN entry).
+        # Conservative: never silently promote to passed when a skip occurred
+        # anywhere in the run and per-line detection couldn't explain it.
+        return 1, {
+            "gate_status": "failed",
+            "failed_gates": [],
+            "untested_gates": list(gates) or ["unmapped_skip"],
         }
     return 0, {
         "gate_status": "passed",
