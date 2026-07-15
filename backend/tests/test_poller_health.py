@@ -105,13 +105,15 @@ def test_net_position_tracker_poll_loop_records_success(monkeypatch) -> None:
 
 
 class _FailingRestClient:
-    async def get_order_book(self, *args: object, **kwargs: object) -> dict:
+    async def get_depth(self, *args: object, **kwargs: object) -> dict:
         raise RuntimeError("OB depth REST unreachable")
 
 
 class _SucceedingRestClient:
-    async def get_order_book(self, *args: object, **kwargs: object) -> dict:
-        return {"bids": [["100.0", "1.0"]], "asks": [["101.0", "1.0"]]}
+    async def get_depth(self, *args: object, **kwargs: object) -> dict:
+        # Mismo shape que `BinanceRESTClient.get_depth`: listas [precio, qty]
+        # ya convertidas a float por el cliente real.
+        return {"bids": [[100.0, 1.0]], "asks": [[101.0, 1.0]]}
 
 
 def test_ob_depth_calculator_update_rest_depth_records_error_and_returns_false() -> None:
@@ -130,7 +132,7 @@ def test_ob_depth_calculator_update_rest_depth_records_error_and_returns_false()
 
 
 class _EmptyRestClient:
-    async def get_order_book(self, *args: object, **kwargs: object) -> dict:
+    async def get_depth(self, *args: object, **kwargs: object) -> dict:
         return {}
 
 
@@ -204,6 +206,55 @@ def test_ob_depth_calculator_update_rest_depth_records_success_and_returns_true(
     snap = calc.health.snapshot()
     assert snap["last_success_ts"] is not None
     assert snap["consecutive_failures"] == 0
+    # El deep book se parseó desde el shape real de `get_depth`.
+    assert calc._deep_bids == {100.0: 1.0}
+    assert calc._deep_asks == {101.0: 1.0}
+
+
+def test_ob_depth_update_rest_depth_calls_get_depth_not_a_phantom_method() -> None:
+    """Red de seguridad del bug `get_order_book` (guard CALLER-SIDE).
+
+    El poller `ob_depth` estuvo 100% roto durante ~28h en el VPS
+    (consecutive_failures=3434, last_success_ts=null) porque
+    `update_rest_depth` llamaba a `rest_client.get_order_book(...)` — un
+    método que NUNCA existió en `BinanceRESTClient`. Los mocks de los otros
+    tests usaban ese mismo nombre fantasma, así que el bug quedó MUDO:
+    pasaban en verde mientras producción fallaba en cada poll.
+
+    Este mock ESTRICTO expone SOLO `get_depth` (la interfaz real del
+    cliente) y hace explotar cualquier otro acceso a atributo. Prueba QUÉ
+    método invoca `update_rest_depth`, no qué expone la clase del cliente
+    (eso sería una tautología: `get_depth` ya existía y `get_order_book`
+    nunca existió — ambas afirmaciones eran ciertas ANTES del fix). Con el
+    código viejo, `update_rest_depth` tocaría `get_order_book` → el
+    `__getattr__` de abajo lanza AttributeError → el `except` lo captura →
+    `refreshed` sería False y la aserción falla. Falla en CI, no tras horas
+    de polls silenciosos en producción.
+    """
+
+    class _StrictRestClient:
+        """Solo `get_depth` existe; cualquier método fantasma explota."""
+
+        def __init__(self) -> None:
+            self.called: list[str] = []
+
+        async def get_depth(self, *args: object, **kwargs: object) -> dict:
+            self.called.append("get_depth")
+            return {"bids": [[100.0, 1.0]], "asks": [[101.0, 1.0]]}
+
+        def __getattr__(self, name: str) -> object:
+            raise AttributeError(
+                f"BinanceRESTClient no tiene '{name}' — método fantasma "
+                "(el bug original llamaba a get_order_book, inexistente)"
+            )
+
+    client = _StrictRestClient()
+    refreshed = asyncio.run(OBDepthCalculator(rest_client=client).update_rest_depth(client))
+
+    assert refreshed is True
+    assert client.called == ["get_depth"], (
+        "update_rest_depth debe invocar exactamente get_depth, no un método fantasma"
+    )
 
 
 def test_depth_module_periodic_refresh_only_touches_freshness_on_real_success() -> None:

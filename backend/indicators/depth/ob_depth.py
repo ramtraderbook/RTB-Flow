@@ -86,7 +86,7 @@ class OBDepthCalculator:
         actualizó).
         """
         try:
-            data = await rest_client.get_order_book(limit=1000)
+            data = await rest_client.get_depth(limit=1000)
             if data:
                 self._deep_bids = {float(b[0]): float(b[1]) for b in data.get("bids", [])}
                 self._deep_asks = {float(a[0]): float(a[1]) for a in data.get("asks", [])}
