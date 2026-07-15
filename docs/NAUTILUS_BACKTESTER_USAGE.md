@@ -562,7 +562,7 @@ Expected:
 
 The build produces valid `nautilus_native` cache entries consumable by `--use-nautilus-cache` (or the pre-flight gate in Generator dispatch). Always validate finalists with fresh replay (no cache flags).
 
-**Optional post-build parity canary (`--verify-parity`, JD-A-R5 M1b):** the build above (and the range/UI drivers) only run the BLIND `spot_check` gate (snapshot-vs-snapshot — blind to evaluator-lane bugs, see `cache_verify.py`'s module docstring). To also certify the build against the REAL signal-parity gate (`compare_entry_times`, which drives a genuine fresh `BacktestEngine` replay per canary strategy and compares actual booked entries), pass `--verify-parity`:
+**Optional post-build parity canary (`--verify-parity`, JD-A-R5 M1b):** by default the build above runs NO fidelity verification at all (a loud `[WARNING]` prints at build start when this flag is absent). The BLIND `spot_check` gate (snapshot-vs-snapshot — blind to evaluator-lane bugs, see `cache_verify.py`'s module docstring) is NOT always-on either — it is a separate opt-in `--spot-check` flag on `scripts/build_cache_range_driver.py` only, itself default OFF, and the range driver never forwards `--verify-parity` to its child build. To certify a build against the REAL signal-parity gate (`compare_entry_times`, which drives a genuine fresh `BacktestEngine` replay per canary strategy and compares actual booked entries), pass `--verify-parity`:
 
 ```bash
 C:/Users/ramir/Desktop/RTB-Flow-v1.0/.venv-nautilus/Scripts/python.exe \

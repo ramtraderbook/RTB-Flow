@@ -636,6 +636,22 @@ def main() -> None:
     print(f"  Workers:     {args.workers} (per child build)")
     if args.spot_check:
         print(f"  Spot-check:  ON (one sample day per range after build)")
+    else:
+        # FIX-9 (meta-audit): this driver's child build_cache_nautilus.py
+        # subprocess is never launched with --verify-parity (see
+        # _run_child_build below) -- so with --spot-check also OFF (default),
+        # a range built through this driver carries NEITHER the blind
+        # snapshot-vs-snapshot spot-check NOR the real G2 signal-parity gate.
+        # Loud warning instead of a silent default flip (see the equivalent
+        # note in scripts/build_cache_nautilus.py's main()).
+        print(
+            "\n[WARNING] NO FIDELITY VERIFICATION for this range build: "
+            "--spot-check is OFF (default), and the build_cache_nautilus.py "
+            "child this driver launches is never passed --verify-parity "
+            "either. Pass --spot-check for the (blind, snapshot-vs-snapshot) "
+            "fidelity check, or run scripts/build_cache_nautilus.py directly "
+            "with --verify-parity for the real signal-parity (G2) gate."
+        )
 
     t0 = time.monotonic()
     summary = run_driver(

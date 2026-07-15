@@ -137,10 +137,15 @@ def parse_args() -> argparse.Namespace:
             "requested day has an artifact at all), and FAIL the build "
             "(non-zero exit) if any canary's entry timestamps diverge between "
             "the cache-eval path and a fresh compat replay. Default OFF -- "
-            "unlike the always-on spot_check (snapshot-vs-snapshot, blind to "
-            "evaluator-lane bugs), compare_entry_times drives a real fresh "
-            "engine replay per canary strategy and is comparatively slow, so "
-            "this is opt-in, not run on every build. See "
+            "and this script runs NO other verification by default either (a "
+            "loud warning prints at build start when this flag is absent). "
+            "spot_check_day_against_fresh (snapshot-vs-snapshot, itself blind "
+            "to evaluator-lane bugs -- see cache_verify.py's module "
+            "docstring) is NOT always-on anywhere: it is a SEPARATE opt-in "
+            "--spot-check flag on scripts/build_cache_range_driver.py, also "
+            "default OFF. compare_entry_times drives a real fresh engine "
+            "replay per canary strategy and is comparatively slow, so this "
+            "stays opt-in rather than on-by-default. See "
             "docs/NAUTILUS_BACKTESTER_USAGE.md."
         ),
     )
@@ -180,10 +185,13 @@ def _run_parity_canary(
     entry timestamps diverge between the cache-eval path and a fresh compat
     replay.
 
-    Unlike ``spot_check`` (blind to evaluator-lane bugs — see
-    ``cache_verify.py``'s module docstring), ``compare_entry_times`` drives a
-    real fresh ``BacktestEngine`` replay per canary strategy, so this is
-    deliberately opt-in (``--verify-parity``), never run on every build.
+    ``spot_check`` (snapshot-vs-snapshot, blind to evaluator-lane bugs — see
+    ``cache_verify.py``'s module docstring) is a SEPARATE opt-in flag
+    (``--spot-check`` on ``scripts/build_cache_range_driver.py``, default
+    OFF) — it is NOT always-on anywhere, and this function has no relation
+    to it. ``compare_entry_times`` drives a real fresh ``BacktestEngine``
+    replay per canary strategy, so this is deliberately opt-in
+    (``--verify-parity``), never run on every build.
     """
     from backend_nautilus.backtest.cache_verify import SignalParityError, compare_entry_times
 
@@ -824,6 +832,28 @@ def main() -> None:
         print(f"  Imbalance warmup: aggTrades {args.imbalance_warmup_days}d, boundary timestamp<replay_start_ms")
     if args.strategy:
         print(f"  Strategy hint: {args.strategy} (metadata only; cache remains full canonical)")
+
+    # FIX-9 (meta-audit): the documented default invocation of this script
+    # (CLAUDE.md, docs/NAUTILUS_BACKTESTER_USAGE.md §3) builds a cache with NO
+    # structural spot-check (that lives in scripts/build_cache_range_driver.py's
+    # --spot-check, only reachable via the range driver) AND no G2 signal-parity
+    # verification (--verify-parity, this script, default OFF). Silently shipping
+    # an unverified cache is worse than a slow one -- make the gap impossible to
+    # miss instead of flipping either default (both existing opt-in flags were
+    # deliberately kept default-OFF by prior fixes to keep ordinary builds fast --
+    # see test_cache_r5_m1b_verify_parity_flag.py's own docstring -- so a loud
+    # warning is the lower-risk fix here, not a silent default change).
+    if not args.verify_parity:
+        print(
+            "\n[WARNING] NO FIDELITY VERIFICATION for this build: --verify-parity "
+            "is OFF (default). This cache will be written with no real signal-"
+            "parity check (compare_entry_times, the G2 evaluator-lane guard). "
+            "This script also does not run any snapshot-vs-snapshot spot-check "
+            "on its own -- that is a separate opt-in --spot-check flag on "
+            "scripts/build_cache_range_driver.py, also OFF by default there. "
+            "Pass --verify-parity to certify this build against the real "
+            "signal-parity gate before trusting it for screening."
+        )
 
     chunks, chunk_warmup_counts = _chunk_days(
         days,
