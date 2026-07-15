@@ -26,11 +26,21 @@ FIDELITY_CRITICAL_FILES = (
     "backend_nautilus/tests/test_determinism_nautilus_fill.py",
     "backend_nautilus/tests/test_cache_signal_parity.py",
     "backend_nautilus/tests/test_fidelity_gate_wiring.py",
+    "backend_nautilus/tests/test_backtest_determinism.py",
 )
 
 
 def test_all_fidelity_critical_files_are_wired_into_a_gate_scope():
-    missing = [f for f in FIDELITY_CRITICAL_FILES if f not in _WIRED]
+    # Membership is filename-substring-based, not exact-string, so a specific
+    # ``path::Class::test_method`` node id (e.g. wiring only the data-free
+    # test in test_cache_signal_parity.py, or the two bounded determinism
+    # node ids in test_backtest_determinism.py) still satisfies this check —
+    # only the bare filename needs to appear as a substring of some wired
+    # arg, not the exact file path as a standalone list entry.
+    missing = [
+        f for f in FIDELITY_CRITICAL_FILES
+        if not any(f in wired for wired in _WIRED)
+    ]
     assert not missing, (
         "Fidelity-critical test file(s) exist but are NOT wired into "
         "BASE_GATE_ARGS or NIGHTLY_EXTRA_ARGS in scripts/run_fidelity_gates.py "

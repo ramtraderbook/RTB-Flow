@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import ast
 import datetime as _dt
+import io
 import sys
 import time
+import tokenize
 from pathlib import Path
 
 import pandas as pd
@@ -139,10 +141,29 @@ def _call_name(node: ast.Call, alias_map: dict[str, str] | None = None) -> str |
     return _resolve_call(node, alias_map or {})
 
 
-def _line_has_marker(lines: list[str], lineno: int | None) -> bool:
-    if not lineno or lineno < 1 or lineno > len(lines):
+def _real_comment_text_by_line(source: str) -> dict[int, str]:
+    """Map 1-based line number -> concatenated REAL comment text on that
+    line, using ``tokenize`` so a ``#``/marker substring living inside a
+    string literal is never mistaken for an actual trailing comment (a bare
+    ``_INLINE_MARKER in line_text`` substring check cannot tell the two
+    apart). Falls back to an empty map on a tokenize error — callers then
+    simply find no marker, which is the conservative (flag-it) direction.
+    """
+    comments: dict[int, str] = {}
+    try:
+        for tok in tokenize.generate_tokens(io.StringIO(source).readline):
+            if tok.type == tokenize.COMMENT:
+                line_no = tok.start[0]
+                comments[line_no] = comments.get(line_no, "") + tok.string
+    except (tokenize.TokenError, IndentationError, SyntaxError):
+        return {}
+    return comments
+
+
+def _line_has_marker(comment_lines: dict[int, str], lineno: int | None) -> bool:
+    if not lineno:
         return False
-    return _INLINE_MARKER in lines[lineno - 1]
+    return _INLINE_MARKER in comment_lines.get(lineno, "")
 
 
 class ASTBannedCallsScanner:
@@ -216,11 +237,22 @@ def scan_source_for_violations(
 
 def scan_text_for_violations(source: str, rel: str, banned: set[str]) -> list[str]:
     """Scan raw Python source text (used directly by fixture-based tests, so
-    they exercise the real scanner logic without touching the filesystem)."""
-    violations: list[str] = []
-    lines = source.splitlines()
+    they exercise the real scanner logic without touching the filesystem).
+
+    Marker-exemption rules (JD fix round 1, FIX-4):
+      1. ``# wall-clock-ok`` only exempts as a REAL comment (via tokenize),
+         never as a bare substring of the physical line — a string literal
+         that happens to contain the marker text does not count.
+      2. A marked line exempts its banned call ONLY when that call is the
+         SOLE banned call attributed to the line. If 2+ banned calls share
+         one marked line, none are exempted — all are flagged, forcing
+         separate lines / individual justification per call.
+    """
     tree = ast.parse(source, filename=rel)
     alias_map = _build_alias_map(tree)
+    comment_lines = _real_comment_text_by_line(source)
+
+    banned_calls: list[tuple[str, int | None, int | None]] = []
     for node in ast.walk(tree):
         if not isinstance(node, ast.Call):
             continue
@@ -229,7 +261,27 @@ def scan_text_for_violations(source: str, rel: str, banned: set[str]) -> list[st
             continue
         lineno = getattr(node, "lineno", None)
         end_lineno = getattr(node, "end_lineno", lineno)
-        if _line_has_marker(lines, lineno) or _line_has_marker(lines, end_lineno):
+        banned_calls.append((call, lineno, end_lineno))
+
+    # For each banned call, the line (start or end — wrapped multi-line calls
+    # are covered) that carries its marker comment, if any.
+    marked_line_by_call: list[int | None] = []
+    for _call, lineno, end_lineno in banned_calls:
+        if _line_has_marker(comment_lines, lineno):
+            marked_line_by_call.append(lineno)
+        elif _line_has_marker(comment_lines, end_lineno):
+            marked_line_by_call.append(end_lineno)
+        else:
+            marked_line_by_call.append(None)
+
+    marked_line_counts: dict[int, int] = {}
+    for line in marked_line_by_call:
+        if line is not None:
+            marked_line_counts[line] = marked_line_counts.get(line, 0) + 1
+
+    violations: list[str] = []
+    for (call, lineno, _end_lineno), marked_line in zip(banned_calls, marked_line_by_call):
+        if marked_line is not None and marked_line_counts[marked_line] == 1:
             continue
         violations.append(f"{rel}:{lineno or '?'} -> {call}()")
     return violations
@@ -373,6 +425,55 @@ def test_inline_marker_exempts_only_its_own_call_site():
     # unmarked one (line 11, inside decide_b) must not.
     assert ":6 ->" not in violations[0]
     assert ":11 ->" in violations[0]
+
+
+_TWO_CALLS_ONE_MARKED_LINE_FIXTURE_SOURCE = '''
+import time
+
+
+def decide(sim_time_ms):
+    a, b = time.time(), time.monotonic()  # wall-clock-ok: shared justification
+    return a, b
+'''
+
+
+def test_marker_does_not_exempt_when_two_banned_calls_share_one_marked_line():
+    # FIX-4 (JD fix round 1): a single marker on a line hosting 2+ banned
+    # calls must NOT exempt any of them — each banned call needs its own
+    # line / individual justification, not a shared blanket marker.
+    violations = scan_text_for_violations(
+        _TWO_CALLS_ONE_MARKED_LINE_FIXTURE_SOURCE,
+        "fixture/two_calls_one_line.py",
+        ASTBannedCallsScanner.banned,
+    )
+
+    assert len(violations) == 2, violations
+    flagged_calls = {v.split(" -> ")[1] for v in violations}
+    assert flagged_calls == {"time.time()", "time.monotonic()"}
+
+
+_STRING_LITERAL_MARKER_FIXTURE_SOURCE = '''
+import time
+
+
+def decide(sim_time_ms):
+    leaked = time.time(); reason = "wall-clock-ok"
+    return leaked, reason
+'''
+
+
+def test_marker_inside_string_literal_is_not_a_real_comment_and_does_not_exempt():
+    # FIX-4 (JD fix round 1): the marker text living inside a string literal
+    # (not after a real "#" comment) must NOT exempt the banned call on that
+    # line — only an actual trailing comment counts.
+    violations = scan_text_for_violations(
+        _STRING_LITERAL_MARKER_FIXTURE_SOURCE,
+        "fixture/string_literal_marker.py",
+        ASTBannedCallsScanner.banned,
+    )
+
+    assert len(violations) == 1, violations
+    assert violations[0].endswith("time.time()")
 
 
 class TimeLeakError(AssertionError):

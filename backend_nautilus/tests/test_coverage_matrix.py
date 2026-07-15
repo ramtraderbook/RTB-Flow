@@ -2,7 +2,8 @@
 
 Tests:
   1. liq_* family is "ready" after LiquidationActor port (PR1).
-  2. funding_* family is "ready" after FundingActor port (PR2).
+  2. funding_* family is "partial" (FundingActor ported but its feed is
+     unwired, so it publishes None) — NOT "ready" (COVERAGE-HONESTY).
   3. net_* family is "ready" after NetPositionsActor port (PR3).
   4. Coverage summary count is internally consistent.
   5. Duplicate/redundant entries are not present.

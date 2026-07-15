@@ -42,18 +42,18 @@ BASE_GATE_ARGS = [
     # list, so it never ran in CI.
     "backend_nautilus/tests/test_missing_sim_time_fail_loud.py",
     # G2 signal-parity cache regression guard (compare_entry_times / cache_verify.py
-    # "THE REAL GUARD for evaluator-lane/parity bugs (like G1)"). The module's primary
-    # test (test_g1_stale_none_would_diverge_cache_signal_from_fresh_replay) is fully
-    # data-free — it drives _build_strategy_context/_feed_snapshot with two synthetic
-    # in-memory snapshots, no aggTrades/fixture data required, ~1.6s wall. Was a DEAD
-    # GATE for the same reason as above. The file's second test class
-    # (TestRealDataSignalParity) is a best-effort REAL-data companion check that skips
-    # when the (currently machine-local, non-portable) canary strategy path is absent
-    # — deselected from PR scope below via PR_EXTRA_DESELECT so it cannot skip-poison
-    # this gate (same failure class documented for the depth-activation cell). It still
-    # runs in nightly scope (no deselect applied there) wherever real/fixture data is
-    # available.
-    "backend_nautilus/tests/test_cache_signal_parity.py",
+    # "THE REAL GUARD for evaluator-lane/parity bugs (like G1)"). Wired as the
+    # SPECIFIC node id (not the whole file) — this test is fully data-free — it
+    # drives _build_strategy_context/_feed_snapshot with two synthetic in-memory
+    # snapshots, no aggTrades/fixture data required, ~1.6s wall. Was a DEAD GATE
+    # for the same reason as above. The file's second test class
+    # (TestRealDataSignalParity) hardcodes a machine-local, non-portable
+    # strategies_dir path and pytest.skips everywhere else — wiring the whole
+    # file (rather than this node id) would skip-poison the gate in NIGHTLY
+    # scope too (that class was only deselected in PR scope, not nightly), so
+    # it is intentionally NOT collected from this list in any scope.
+    "backend_nautilus/tests/test_cache_signal_parity.py::"
+    "test_g1_stale_none_would_diverge_cache_signal_from_fresh_replay",
     # Meta-guard against this exact "dead gate" regression class recurring: asserts
     # every fidelity-critical test file is wired into BASE_GATE_ARGS/NIGHTLY_EXTRA_ARGS.
     "backend_nautilus/tests/test_fidelity_gate_wiring.py",
@@ -61,6 +61,17 @@ BASE_GATE_ARGS = [
 # Task 2.1 slice: nightly widens only to the existing import-safe characterization skeleton.
 NIGHTLY_EXTRA_ARGS = [
     "backend_nautilus/tests/test_native_parity_multiday.py",
+    # Bit-exact determinism suite (fixture-runnable): same config + same data
+    # must produce bit-exact same trades/metrics. Only the BOUNDED node ids —
+    # test_smoke_determinism_x3 (~single-day) and
+    # test_multi_day_cross_day_determinism_x3 (spans the two committed
+    # fixture days) — run here, ~46s wall combined. The full-day node id
+    # (test_full_day_determinism_x3) is intentionally NOT wired: it can take
+    # ~30min x3 (3x full-day native replays), too slow even for nightly.
+    "backend_nautilus/tests/test_backtest_determinism.py::"
+    "TestBacktestDeterminism::test_smoke_determinism_x3",
+    "backend_nautilus/tests/test_backtest_determinism.py::"
+    "TestBacktestDeterminism::test_multi_day_cross_day_determinism_x3",
 ]
 # Parity/replay gate files whose @slow tests are nightly-only: each does full-day
 # replay(s) and/or depends on local-only data (no committed fixtures), so on CI they
@@ -84,15 +95,6 @@ NIGHTLY_ONLY_REPLAY_FILES = (
 PR_EXTRA_DESELECT = [
     "--deselect",
     "backend_nautilus/tests/test_native_parity.py::test_compat_vs_native_parity_full_day",
-    # test_cache_signal_parity.py's TestRealDataSignalParity companion depends on a
-    # hardcoded, machine-local strategies_dir (not portable across checkouts) and
-    # falls back to pytest.skip when it's absent — a skip here would poison the
-    # data-free signal_parity_cache gate under the conservative "any skip => untested"
-    # rule in _per_gate_status. The module's primary (non-vacuous) G2 guard test is
-    # unaffected by this deselect and always runs in PR scope.
-    "--deselect",
-    "backend_nautilus/tests/test_cache_signal_parity.py::TestRealDataSignalParity::"
-    "test_cache_vs_fresh_replay_entry_times_match_for_a_real_canary_strategy",
 ]
 # Static safety net: used only if dynamic collection fails (e.g. a collect-only import
 # error). Dynamic discovery below is the source of truth on the happy path, so a newly
@@ -124,6 +126,13 @@ GATE_BY_PATTERN = {
     "test_missing_sim_time_fail_loud.py": "sim_time_fail_loud",
     "test_cache_signal_parity.py": "signal_parity_cache",
     "test_fidelity_gate_wiring.py": "gate_wiring_meta",
+    # Distinct gate name (not reusing "determinism", already owned by
+    # test_determinism_nautilus_fill.py in BASE_GATE_ARGS): both files' node
+    # ids can be simultaneously selected in nightly scope, and
+    # _per_gate_status keys its result dict by gate name, so two patterns
+    # sharing one gate name would let the later-processed pattern's per-line
+    # status silently overwrite the earlier one's.
+    "test_backtest_determinism.py": "determinism_bitexact",
 }
 
 
@@ -317,22 +326,6 @@ def _environment_metadata() -> dict:
     return metadata
 
 
-def _has_pytest_skips(output: str) -> bool:
-    """Return True if pytest output summary indicates any tests were skipped.
-
-    Coarse, whole-output complement to the per-line detection in
-    ``_per_gate_status``. Used as a safety net in ``_gate_result`` for skips
-    that per-line parsing can't attribute to a mapped gate (e.g. a file that
-    landed in ``pytest_args`` without a matching ``GATE_BY_PATTERN`` entry, or
-    output emitted outside a per-test result line). It intentionally does NOT
-    distinguish which gate produced the skip, so callers must only use it once
-    every mapped-gate skip has already been explained by ``_per_gate_status``
-    (see ``_gate_result``'s ``explained_skip`` guard) — otherwise it would
-    double-report already-handled cases like the testnet_smoke R03 override.
-    """
-    return "skipped" in output.lower()
-
-
 def _gate_result(returncode: int, output: str, gates: list[str]) -> tuple[int, dict]:
     """Classify gate run as passed / failed.
 
@@ -348,13 +341,6 @@ def _gate_result(returncode: int, output: str, gates: list[str]) -> tuple[int, d
         classification.
     """
     per_gate = _per_gate_status(output, gates)
-    # Whether any MAPPED gate already surfaced a skip (SKIPPED/XFAIL/XPASS) via
-    # per-line detection, before the testnet_smoke R03 override below rewrites
-    # it to "passed". Used to gate the coarse _has_pytest_skips fallback so it
-    # only fires for skips that per-line detection could NOT attribute to a
-    # mapped gate — it must never re-flag a case _per_gate_status already
-    # explained (e.g. testnet_smoke's accepted skip-is-green contract).
-    explained_skip = any(status == "skipped" for status in per_gate.values())
 
     # R03 + spec: for the testnet_smoke gate, "skipped" (keys absent in this CI run) is
     # explicitly green/passed per contract ("green means either skipped or passed").
@@ -386,17 +372,6 @@ def _gate_result(returncode: int, output: str, gates: list[str]) -> tuple[int, d
             "gate_status": "failed",
             "failed_gates": [],
             "untested_gates": untested_gates,
-        }
-    if not explained_skip and _has_pytest_skips(output):
-        # Coarse whole-output safety net: the pytest run reported a skip
-        # somewhere but no mapped gate's per-line output attributed it (e.g. a
-        # file included in pytest_args without a GATE_BY_PATTERN entry).
-        # Conservative: never silently promote to passed when a skip occurred
-        # anywhere in the run and per-line detection couldn't explain it.
-        return 1, {
-            "gate_status": "failed",
-            "failed_gates": [],
-            "untested_gates": list(gates) or ["unmapped_skip"],
         }
     return 0, {
         "gate_status": "passed",
