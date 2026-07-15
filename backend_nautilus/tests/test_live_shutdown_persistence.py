@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import argparse
 import importlib
+import inspect
 import json
 import sys
 import time
@@ -27,6 +28,8 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+
+import scripts.run_live_nautilus as runner
 
 
 def _load_module():
@@ -394,3 +397,149 @@ def test_flush_live_snapshot_now_swallows_callback_exception():
     fake_self = SimpleNamespace(_config=SimpleNamespace(live_snapshot_flush_callback=_boom))
     # Must not raise — best-effort, never affects order/position handling.
     yss.YAMLSignalStrategy._flush_live_snapshot_now(fake_self)
+
+
+# ── G7 (JD RONDA 2 re-audit) — shutdown must not persist a FALSE "flat" while
+# an exit order is still pending/unconfirmed ────────────────────────────────
+#
+# Context: `on_stop()` may deliberately SKIP re-submitting a force-close when a
+# condition exit was already in flight ("preserving existing pending native
+# exit" branch), or an async exit submitted by `on_stop()` itself may not be
+# CONFIRMED before `main()`'s shutdown `finally` block reads state. The fix:
+# right before `_save_state`, if `_pending_native_exit is not None`, (a)
+# attempt one bounded best-effort `close_all_positions()` re-assertion, then
+# (b) re-read state and NEVER let `position_data` collapse to `None` while
+# `_pending_native_exit` is still non-None — persist an honest, minimal
+# non-flat marker instead so a restart's reconcile_* function sees a non-None
+# `position` and applies its existing safe policy (flat_restart /
+# refuse-to-arm) instead of arming fresh over a possibly-still-open venue
+# position.
+#
+# The G7 logic lives inline in `main()`'s shutdown `finally` block (not
+# independently callable without a full TradingNode), so it is exercised two
+# ways: (1) a static source-order guard proving the re-assertion + honest
+# marker precede `_save_state`, mirroring this file's existing
+# `test_strategy_config_flush_callback_wired_by_main` pattern; and (2) direct
+# tests of the reconcile_* consumers proving the synthesized minimal dict (not
+# a full `_serialize_open_position` payload) is sufficient to trip their
+# existing non-None-position safe path — the actual contract this fix
+# depends on.
+
+
+def test_g7_shutdown_reasserts_close_and_persists_honestly_before_save_state(rln):
+    """Static guard: main()'s shutdown finally block must (in this order)
+    read `_pending_native_exit`, attempt a re-assertion `close_all_positions`
+    call gated on it being non-None, synthesize the honest `unconfirmed_exit`
+    marker when `_current_position` is still None afterward, and only THEN
+    call `_save_state` — never persisting a bare `None` position while an
+    exit is still pending."""
+    source = inspect.getsource(rln.main)
+
+    pending_exit_read_pos = source.index(
+        'pending_exit = getattr(strategy_inst, "_pending_native_exit", None)'
+    )
+    reassert_pos = source.index(
+        "strategy_inst.close_all_positions(strategy_inst._instrument_id)"
+    )
+    marker_pos = source.index('"unconfirmed_exit": True,')
+    save_state_pos = source.index(
+        "_save_state(_state_file, args.strategy, final_capital, position_data)"
+    )
+
+    assert pending_exit_read_pos < reassert_pos < marker_pos < save_state_pos
+
+
+def test_g7_persisted_unconfirmed_exit_marker_trips_paper_flat_restart():
+    """The minimal `{"unconfirmed_exit": True, ...}` marker (NOT a full
+    `_serialize_open_position` payload) must still be treated as a non-None
+    persisted position by `_reconcile_paper_state` — Sandbox always boots
+    FLAT, so this trips the existing safe Case-3 flat_restart policy
+    (discarding the phantom rather than resuming/arming over it)."""
+    strategy = SimpleNamespace(
+        _pending_native_exit=None,
+        _pending_native_exit_reason=None,
+        _current_position=None,
+        _native_open_trade=None,
+    )
+    calls = {"flat_restart": []}
+    strategy.reconcile_flat_restart = lambda persisted_capital=None: calls[
+        "flat_restart"
+    ].append(persisted_capital)
+    strategy.reconcile_resume = lambda portfolio_position: (_ for _ in ()).throw(
+        AssertionError("must not resume an unconfirmed-exit marker")
+    )
+
+    persisted_state = {
+        "position": {
+            "unconfirmed_exit": True,
+            "exit_reason": "max_hold",
+            "intended_price": 50_000.0,
+            "intended_time_ms": 1_000.0,
+        },
+        "capital": 987.65,
+    }
+
+    outcome = runner._reconcile_paper_state(strategy, persisted_state, portfolio_position=None)
+
+    assert outcome["outcome"] == "flat_restart"
+    assert calls["flat_restart"] == [987.65]
+
+
+def test_g7_persisted_unconfirmed_exit_marker_refuses_to_arm_mainnet():
+    """Same minimal marker on the mainnet lane must trip
+    `_reconcile_real_state`'s fail-closed refuse-to-arm policy (ANY persisted
+    open position on restart) rather than silently arming fresh."""
+    strategy = SimpleNamespace(
+        _pending_native_exit=None,
+        _pending_native_exit_reason=None,
+        _current_position=None,
+        _native_open_trade=None,
+    )
+    strategy.reconcile_flat_restart = lambda persisted_capital=None: (_ for _ in ()).throw(
+        AssertionError("must not silently flat_restart a mainnet mid-trade restart")
+    )
+    strategy.reconcile_resume = lambda portfolio_position: (_ for _ in ()).throw(
+        AssertionError("must not resume an unconfirmed-exit marker on mainnet")
+    )
+
+    persisted_state = {
+        "position": {
+            "unconfirmed_exit": True,
+            "exit_reason": "end_of_data_force_close",
+            "intended_price": 50_000.0,
+            "intended_time_ms": 1_000.0,
+        },
+        "capital": 987.65,
+    }
+
+    with pytest.raises(runner.RealReconciliationRefusedError):
+        runner._reconcile_real_state(strategy, persisted_state, portfolio_position=None)
+
+
+def test_g7_persisted_unconfirmed_exit_marker_refuses_to_arm_testnet():
+    """Same guard on the testnet-exec lane."""
+    strategy = SimpleNamespace(
+        _pending_native_exit=None,
+        _pending_native_exit_reason=None,
+        _current_position=None,
+        _native_open_trade=None,
+    )
+    strategy.reconcile_flat_restart = lambda persisted_capital=None: (_ for _ in ()).throw(
+        AssertionError("must not silently flat_restart a testnet mid-trade restart")
+    )
+    strategy.reconcile_resume = lambda portfolio_position: (_ for _ in ()).throw(
+        AssertionError("must not resume an unconfirmed-exit marker on testnet")
+    )
+
+    persisted_state = {
+        "position": {
+            "unconfirmed_exit": True,
+            "exit_reason": "take_profit_1",
+            "intended_price": 50_000.0,
+            "intended_time_ms": 1_000.0,
+        },
+        "capital": 987.65,
+    }
+
+    with pytest.raises(runner.TestnetReconciliationRefusedError):
+        runner._reconcile_testnet_state(strategy, persisted_state, portfolio_position=None)

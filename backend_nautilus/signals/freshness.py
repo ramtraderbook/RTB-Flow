@@ -50,9 +50,13 @@ class FreshnessConfig:
         # rationale as top_traders/ob_depth above (was_touched() keeps them
         # from being wrongly blocked, but staleness can never fire).  See
         # `LIVE_FED_SOURCES` below and `scripts/run_live_nautilus.py`'s
-        # startup live-feed-coverage cross-check, which now fails loud at
-        # startup if a REQUIRED condition depends on markPrice/top_traders/
-        # ob_depth/depth (deferred to P1.3 for the underlying wiring).
+        # startup live-feed-coverage cross-check. That check logs a loud ERROR
+        # (and, only under RTB_STRICT_LIVE_FEED_COVERAGE, exit(2)s) when a
+        # REQUIRED condition depends on markPrice/top_traders/ob_depth/depth —
+        # by default it PROCEEDS so shipped depth-dependent strategies aren't
+        # blocked (deferred to P1.3 for the underlying wiring). NOT a hard fail
+        # by default — see _check_live_feed_coverage's docstring for the
+        # required-vs-optional / strict-mode policy.
         "open_interest": 180.0,
         "top_traders":   900.0,
         "ob_depth":       90.0,

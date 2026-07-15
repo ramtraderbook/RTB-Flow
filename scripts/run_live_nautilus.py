@@ -3847,6 +3847,14 @@ class _StalePositionWatchdogThread(threading.Thread):
         # defensive flatten has been SCHEDULED for the current stale episode
         # until the position is observed flat again.
         self._flatten_in_flight: bool = False
+        # G4 (JD RONDA 2 re-audit): sibling idempotency guard for the
+        # in-flight-ENTRY-cancel branch (see `_check_entry_staleness`) — mirrors
+        # `_flatten_in_flight`'s fire-once-per-episode discipline but for a
+        # still-in-flight (not yet confirmed filled) native entry order rather
+        # than an already-open position. Cleared whenever the strategy no
+        # longer reports a pending entry (resolved via fill/rollback).
+        self._entry_cancel_in_flight: bool = False
+        self.entry_cancel_fired_count: int = 0
         # G1 (JD RONDA 2 re-audit): mirror the flatten watcher's G10
         # pending→confirm→timeout so a SUBMITTED-but-not-confirmed flatten is
         # not treated as done. Unlike the operator-driven flatten watcher, on
@@ -3963,13 +3971,19 @@ class _StalePositionWatchdogThread(threading.Thread):
 
     def check_once(self) -> bool:
         """Check staleness once; if a position is open and critically stale
-        beyond the threshold, schedule a defensive flatten.
+        beyond the threshold, schedule a defensive flatten. G4 (JD RONDA 2
+        re-audit): if instead there is only a still-in-flight (unconfirmed)
+        ENTRY order and no confirmed position yet, schedule a defensive cancel
+        of that order instead — see the branch below for why these two cases
+        must be told apart (flattening a phantom, never-filled entry would be
+        a phantom close on an order that never opened a position).
 
-        Returns True iff a defensive flatten was actually SCHEDULED this
-        call (used by tests). Fail-closed on scheduling failure (mirrors the
-        flatten watcher): the in-flight guard is only armed AFTER scheduling
-        succeeds, so a `call_soon_threadsafe` failure leaves the watchdog
-        free to retry on the next poll tick.
+        Returns True iff a defensive action (flatten OR entry-cancel) was
+        actually SCHEDULED this call (used by tests). Fail-closed on
+        scheduling failure (mirrors the flatten watcher): the relevant
+        in-flight guard is only armed AFTER scheduling succeeds, so a
+        `call_soon_threadsafe` failure leaves the watchdog free to retry on
+        the next poll tick.
         """
         # Live-only double-guard (defense-in-depth): this watchdog is only
         # ever constructed/started from this live-only runner's main(), but
@@ -3992,18 +4006,44 @@ class _StalePositionWatchdogThread(threading.Thread):
         # time out and re-arm for retry) BEFORE re-evaluating staleness.
         self._check_pending_confirmation()
 
-        has_position = getattr(self._strategy, "_current_position", None) is not None
-        if not has_position:
-            # Flat — nothing to protect. Re-arm the idempotency guard so a
-            # FUTURE position that goes stale can trigger a fresh flatten.
+        # G4: `_current_position` is set OPTIMISTICALLY the moment an entry
+        # order is submitted (before fill confirmation) — see
+        # `YAMLSignalStrategy._evaluate` / `on_stop`'s own G2 branch, which
+        # documents the identical discriminator. So `_current_position is not
+        # None` alone cannot tell a genuinely OPEN (fill-confirmed) position
+        # apart from a still-in-flight, never-yet-filled entry order. The
+        # unambiguous discriminator for "still in flight" is
+        # `_pending_native_entry is not None` (nulled the instant a fill OR a
+        # terminal rejection/cancel/expiry resolves it) — check that FIRST.
+        has_pending_entry = (
+            getattr(self._strategy, "_pending_native_entry", None) is not None
+        )
+        has_confirmed_position = (
+            not has_pending_entry
+            and getattr(self._strategy, "_current_position", None) is not None
+        )
+
+        if not has_pending_entry:
+            # No entry in flight — re-arm the entry-cancel idempotency guard so
+            # a FUTURE stuck entry can trigger a fresh defensive cancel.
+            self._entry_cancel_in_flight = False
+
+        if not has_confirmed_position and not has_pending_entry:
+            # Flat, nothing pending — nothing to protect. Re-arm the flatten
+            # idempotency guard so a FUTURE position that goes stale can
+            # trigger a fresh flatten.
             self._flatten_in_flight = False
             self.last_stale_age_s = None
             return False
 
-        if self._flatten_in_flight:
+        if has_confirmed_position and self._flatten_in_flight:
             # A defensive flatten is already scheduled/in-flight for this
             # stale episode — do not spam close_all_positions() every poll
             # tick while the position stays open (async fill takes time).
+            return False
+        if has_pending_entry and self._entry_cancel_in_flight:
+            # A defensive entry-cancel is already scheduled/in-flight for this
+            # stale episode — do not spam cancel_order() every poll tick.
             return False
 
         # JD RONDA 2 (F-A4): measure staleness age in the watchdog's OWN
@@ -4012,7 +4052,9 @@ class _StalePositionWatchdogThread(threading.Thread):
         # a healthy position). Read the exchange ts of the last aggTrade touch
         # (wall-clock-free) and, whenever it ADVANCES, stamp the current wall
         # time; the age is wall_now − that stamp, so any constant local-clock
-        # offset cancels.
+        # offset cancels. Shared between the flatten and entry-cancel branches
+        # — it is the same underlying staleness signal, just gating two
+        # different defensive actions depending on which state is observed.
         cur_agg_ts = freshness_tracker.last_touch_ms("aggTrade")
         if cur_agg_ts is None:
             # No aggTrade tick observed yet — nothing to compare against, no-op.
@@ -4027,6 +4069,41 @@ class _StalePositionWatchdogThread(threading.Thread):
 
         if age_s <= self.stale_threshold_s:
             return False
+
+        if has_pending_entry:
+            # G4: no confirmed fill yet — cancel the still-working entry order
+            # instead of flattening a phantom position. Scheduled on the event
+            # loop's own thread (same call_soon_threadsafe pattern as the
+            # flatten branch below); the strategy-side rollback/refund runs
+            # asynchronously off the resulting OrderCanceled/OrderRejected/
+            # OrderExpired event (see `cancel_pending_native_entry`'s docstring
+            # for the full routing). NEEDS-LIVE-EVIDENCE: whether the exec/
+            # user-data channel is independently reachable during this same
+            # staleness gap has not been validated — this is best-effort.
+            self._log.critical(
+                "STALE PENDING ENTRY — defensively CANCELLING after %.0fs of "
+                "critical aggTrade staleness (threshold=%.0fs); an entry order "
+                "submitted before/during the gap could otherwise fill BLIND "
+                "into an unmanaged position (on_bar is not running either).",
+                age_s, self.stale_threshold_s,
+            )
+            try:
+                self._node.kernel.loop.call_soon_threadsafe(
+                    self._strategy.cancel_pending_native_entry
+                )
+            except Exception as exc:
+                self._log.warning(
+                    "Scheduling defensive pending-entry cancel failed: %s — "
+                    "will retry on the next poll tick (fail-closed).",
+                    exc,
+                )
+                self.last_result = "schedule_failed"
+                self.last_error = str(exc)
+                return False
+
+            self._entry_cancel_in_flight = True
+            self.entry_cancel_fired_count += 1
+            return True
 
         self._log.critical(
             "STALE POSITION FORCE-FLATTENED after %.0fs of critical aggTrade "
@@ -5202,10 +5279,79 @@ def main() -> None:
             else:
                 # compat path: read from TradeSimulator
                 final_capital = strategy_inst._sim.capital
-            position_data = None
+
             pos = getattr(strategy_inst, "_current_position", None)
+            pending_exit = getattr(strategy_inst, "_pending_native_exit", None)
+
+            # G7 (JD RONDA 2 re-audit): `on_stop()` may have deliberately
+            # SKIPPED re-submitting a force-close when a condition exit
+            # (max_hold/trailing/context_invalidation) was already in flight
+            # at shutdown time — see `on_stop`'s "preserving existing pending
+            # native exit" branch, which logs a warning and leaves the exit's
+            # confirmation to arrive later via `on_position_closed`. Whether
+            # `on_stop` submitted its own end-of-data close or preserved an
+            # existing one, `pending_exit is not None` here means the exit is
+            # genuinely UNCONFIRMED at this point in shutdown — attempt ONE
+            # more bounded, best-effort re-assertion of `close_all_positions()`
+            # before persisting state, rather than trusting the earlier
+            # attempt blindly. This never blocks: `close_all_positions()` only
+            # SUBMITS the close, it does not wait for the venue fill.
+            if (
+                pending_exit is not None
+                and getattr(strategy_inst, "_instrument_id", None) is not None
+            ):
+                log.warning(
+                    "[shutdown] pending native exit still unconfirmed at "
+                    "shutdown (reason=%s) — re-asserting close_all_positions "
+                    "before persisting state.",
+                    pending_exit.get("reason"),
+                )
+                try:
+                    strategy_inst.close_all_positions(strategy_inst._instrument_id)
+                except Exception as _close_exc:
+                    log.warning(
+                        "[shutdown] final defensive close_all_positions "
+                        "failed: %s: %s — state will still be persisted "
+                        "honestly as non-flat below.",
+                        type(_close_exc).__name__, _close_exc,
+                    )
+                # Re-read: the close above may (rarely) resolve synchronously
+                # depending on the execution client, or an already-queued
+                # on_position_closed callback may have landed by now.
+                pos = getattr(strategy_inst, "_current_position", None)
+                pending_exit = getattr(strategy_inst, "_pending_native_exit", None)
+
             if pos is not None:
                 position_data = _serialize_open_position(pos)
+            elif pending_exit is not None:
+                # G7: an exit is still pending/unconfirmed even though
+                # `_current_position` has ALREADY been cleared by some other
+                # path (a genuinely anomalous race, e.g. a compensating-close
+                # retry) — persisting `None` here would be a FALSE "flat" and
+                # let a restart arm fresh over a possibly-still-open venue
+                # position. Persist an honest, minimal NON-FLAT marker instead.
+                # Every reconcile_* consumer (`_reconcile_paper_state`,
+                # `_reconcile_real_state`, `_reconcile_testnet_state`) only
+                # checks `persisted_position is not None` before applying its
+                # safe policy (flat-restart / refuse-to-arm) — it never
+                # requires the full `_serialize_open_position` schema, so this
+                # reduced payload is sufficient to trip that safe path.
+                position_data = {
+                    "unconfirmed_exit": True,
+                    "exit_reason": pending_exit.get("reason"),
+                    "intended_price": pending_exit.get("intended_price"),
+                    "intended_time_ms": pending_exit.get("intended_time"),
+                }
+                log.critical(
+                    "[shutdown] Persisting NON-FLAT state: an exit was still "
+                    "pending/unconfirmed at shutdown even though "
+                    "_current_position was already clear (reason=%s). Manual "
+                    "verification against the venue is required before the "
+                    "next arm — see docs NEEDS-LIVE-EVIDENCE note.",
+                    pending_exit.get("reason"),
+                )
+            else:
+                position_data = None
         except Exception:
             final_capital = initial_capital
             position_data = None

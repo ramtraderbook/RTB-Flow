@@ -36,17 +36,24 @@ def _make_strategy(
     live_mode: bool = True,
     has_position: bool = False,
     freshness_tracker=None,
+    pending_entry=None,
 ):
-    calls = {"close_all_positions": []}
+    calls = {"close_all_positions": [], "cancel_pending_native_entry": 0}
 
     def close_all_positions(instrument_id):
         calls["close_all_positions"].append(instrument_id)
 
+    def cancel_pending_native_entry():
+        calls["cancel_pending_native_entry"] += 1
+        return True
+
     strategy = SimpleNamespace(
         _config=SimpleNamespace(live_mode=live_mode),
         _current_position=(object() if has_position else None),
+        _pending_native_entry=pending_entry,
         _freshness_tracker=freshness_tracker,
         close_all_positions=close_all_positions,
+        cancel_pending_native_entry=cancel_pending_native_entry,
         _calls=calls,
     )
     return strategy
@@ -479,3 +486,185 @@ class TestEnvOverride:
     def test_non_positive_env_override_falls_back_to_default(self, monkeypatch):
         monkeypatch.setenv("RTB_STALE_POSITION_FLATTEN_S", "0")
         assert runner._resolve_stale_position_flatten_s() == runner._DEFAULT_STALE_POSITION_FLATTEN_S
+
+
+class TestG4StalePendingEntryCancel:
+    """G4 (JD RONDA 2 re-audit): a stuck in-flight ENTRY order (submitted just
+    before/during a WS gap, not yet confirmed filled) is defensively CANCELLED
+    when aggTrade goes critically stale — rather than flattening a phantom
+    position (there is no confirmed fill yet) or letting the order fill blind.
+
+    `_pending_native_entry is not None` is the discriminator (NOT
+    `_current_position`, which the real strategy sets optimistically at submit
+    time — see `check_once`'s comment) so these tests set `has_position=False`
+    and `pending_entry={...}` to model "order submitted, no confirmed fill yet"
+    the same way a lightweight test double would."""
+
+    def test_cancels_stuck_pending_entry_when_stale_and_no_position(self):
+        ft = FreshnessTracker()
+        t0_ms = 1_000_000_000.0
+        strategy = _make_strategy(
+            live_mode=True,
+            has_position=False,
+            freshness_tracker=ft,
+            pending_entry={"strategy_name": "momentum_long", "client_order_id": "O-1"},
+        )
+        node = _make_node()
+        watchdog = _primed_watchdog(node, strategy, ft, t0_ms)
+
+        import time as _time
+        _orig_time = _time.time
+        try:
+            _time.time = lambda: (t0_ms / 1000.0) + 121.0
+            triggered = watchdog.check_once()
+        finally:
+            _time.time = _orig_time
+
+        assert triggered is True
+        assert strategy._calls["cancel_pending_native_entry"] == 1
+        assert strategy._calls["close_all_positions"] == [], (
+            "must cancel the in-flight entry, never flatten a phantom position"
+        )
+        assert watchdog.entry_cancel_fired_count == 1
+        assert watchdog._entry_cancel_in_flight is True
+
+    def test_does_not_fire_before_threshold(self):
+        ft = FreshnessTracker()
+        t0_ms = 1_000_000_000.0
+        strategy = _make_strategy(
+            live_mode=True, has_position=False, freshness_tracker=ft,
+            pending_entry={"client_order_id": "O-1"},
+        )
+        node = _make_node()
+        watchdog = _primed_watchdog(node, strategy, ft, t0_ms)
+
+        import time as _time
+        _orig_time = _time.time
+        try:
+            _time.time = lambda: (t0_ms / 1000.0) + 60.0
+            triggered = watchdog.check_once()
+        finally:
+            _time.time = _orig_time
+
+        assert triggered is False
+        assert strategy._calls["cancel_pending_native_entry"] == 0
+
+    def test_idempotent_does_not_spam_cancel(self):
+        ft = FreshnessTracker()
+        t0_ms = 1_000_000_000.0
+        strategy = _make_strategy(
+            live_mode=True, has_position=False, freshness_tracker=ft,
+            pending_entry={"client_order_id": "O-1"},
+        )
+        node = _make_node()
+        watchdog = _primed_watchdog(node, strategy, ft, t0_ms)
+
+        import time as _time
+        _orig_time = _time.time
+        try:
+            _time.time = lambda: (t0_ms / 1000.0) + 121.0
+            first = watchdog.check_once()
+            second = watchdog.check_once()
+            third = watchdog.check_once()
+        finally:
+            _time.time = _orig_time
+
+        assert first is True
+        assert second is False
+        assert third is False
+        assert strategy._calls["cancel_pending_native_entry"] == 1
+
+    def test_rearms_once_pending_entry_resolves(self):
+        """Once the entry resolves (fill/rollback → _pending_native_entry
+        cleared), a NEW stuck entry later can trigger a fresh defensive
+        cancel."""
+        ft = FreshnessTracker()
+        t0_ms = 1_000_000_000.0
+        strategy = _make_strategy(
+            live_mode=True, has_position=False, freshness_tracker=ft,
+            pending_entry={"client_order_id": "O-1"},
+        )
+        node = _make_node()
+        watchdog = _primed_watchdog(node, strategy, ft, t0_ms)
+
+        import time as _time
+        _orig_time = _time.time
+        try:
+            _time.time = lambda: (t0_ms / 1000.0) + 121.0
+            first = watchdog.check_once()
+            assert first is True
+
+            # Entry resolved (rollback/fill cleared the pending dict).
+            strategy._pending_native_entry = None
+            flat_check = watchdog.check_once()
+            assert flat_check is False
+
+            # A brand-new entry is submitted and also goes stale (feed frozen).
+            strategy._pending_native_entry = {"client_order_id": "O-2"}
+            second = watchdog.check_once()
+        finally:
+            _time.time = _orig_time
+
+        assert second is True
+        assert watchdog.entry_cancel_fired_count == 2
+
+    def test_inert_in_backtest_no_live_mode(self):
+        ft = FreshnessTracker()
+        t0_ms = 1_000_000_000.0
+        strategy = _make_strategy(
+            live_mode=False, has_position=False, freshness_tracker=ft,
+            pending_entry={"client_order_id": "O-1"},
+        )
+        node = _make_node()
+        watchdog = _primed_watchdog(node, strategy, ft, t0_ms)
+
+        import time as _time
+        _orig_time = _time.time
+        try:
+            _time.time = lambda: (t0_ms / 1000.0) + 999.0
+            triggered = watchdog.check_once()
+        finally:
+            _time.time = _orig_time
+
+        assert triggered is False
+        assert strategy._calls["cancel_pending_native_entry"] == 0
+
+    def test_inert_when_no_freshness_tracker(self):
+        """Backtest-style strategy stand-in: freshness_tracker=None (matching
+        the real invariant whenever live_mode=False) must never fire even if
+        somehow constructed with live_mode=True."""
+        strategy = _make_strategy(
+            live_mode=True, has_position=False, freshness_tracker=None,
+            pending_entry={"client_order_id": "O-1"},
+        )
+        node = _make_node()
+        watchdog = _watchdog(node, strategy)
+
+        triggered = watchdog.check_once()
+
+        assert triggered is False
+        assert strategy._calls["cancel_pending_native_entry"] == 0
+
+    def test_scheduling_failure_is_fail_closed_and_retryable(self):
+        ft = FreshnessTracker()
+        t0_ms = 1_000_000_000.0
+        strategy = _make_strategy(
+            live_mode=True, has_position=False, freshness_tracker=ft,
+            pending_entry={"client_order_id": "O-1"},
+        )
+        node = MagicMock()
+        node.kernel.loop.call_soon_threadsafe.side_effect = RuntimeError("loop closed")
+        watchdog = _primed_watchdog(node, strategy, ft, t0_ms)
+
+        import time as _time
+        _orig_time = _time.time
+        try:
+            _time.time = lambda: (t0_ms / 1000.0) + 121.0
+            triggered = watchdog.check_once()
+        finally:
+            _time.time = _orig_time
+
+        assert triggered is False
+        assert watchdog.entry_cancel_fired_count == 0
+        assert watchdog.last_result == "schedule_failed"
+        assert watchdog._entry_cancel_in_flight is False, "must remain retryable"

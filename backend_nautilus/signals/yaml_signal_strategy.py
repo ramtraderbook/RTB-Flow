@@ -427,6 +427,16 @@ class YAMLSignalStrategy(Strategy):
         # by `_cancel_bracket_orders`; consumed (discard-and-return) at the top
         # of `_handle_exit_rejection`.
         self._native_routine_cancel_ids: set = set()
+        # G4 (JD RONDA 2 re-audit, live-only): guards `cancel_pending_native_entry`
+        # against re-entrant/spammy cancels while a defensive cancel of a stuck
+        # in-flight ENTRY order is already submitted (mirrors
+        # `_native_overfill_flatten_in_flight`'s idempotency pattern). Cleared on
+        # entry resolution (fill, rollback, or rejection/cancel/expiry) — see
+        # `_rollback_tentative_native_entry` and the fill site in
+        # `on_order_filled`. Only ever set True from the LIVE-ONLY watchdog path
+        # (`cancel_pending_native_entry`); inert in backtest because that helper
+        # itself is gated on `_config.live_mode`.
+        self._pending_entry_cancel_in_flight: bool = False
         # ── Bar-close maintenance-margin liquidation halt (native lane v1) ──
         # See openspec/changes/2026-07-12-nautilus-liquidation-halt/design.md.
         # True when a native position was open at the START of the current 5m
@@ -1977,6 +1987,18 @@ class YAMLSignalStrategy(Strategy):
             self._rollback_tentative_native_entry()
             return False
 
+        # G4 (JD RONDA 2 re-audit): remember THIS entry order's own
+        # client_order_id on the pending-entry dict so a live-only watchdog can
+        # look it up in `self.cache` and defensively cancel it if the order is
+        # still working (not yet filled/rejected/canceled) when aggTrade goes
+        # critically stale beyond the watchdog's threshold. Harmless bookkeeping
+        # in backtest (never read there — the watchdog itself is live_mode-gated).
+        _entry_cid = getattr(order, "client_order_id", None)
+        if _entry_cid is not None:
+            if hasattr(_entry_cid, "value"):
+                _entry_cid = _entry_cid.value
+            self._pending_native_entry["client_order_id"] = str(_entry_cid)
+
         # Group 1a fix: Nautilus can dispatch OrderDenied/OrderRejected
         # SYNCHRONOUSLY inside submit_order() (e.g. qty > instrument.max_quantity
         # denies inline, before submit_order() returns). When that happens the
@@ -2064,6 +2086,9 @@ class YAMLSignalStrategy(Strategy):
         self._current_position = None
         self._pending_native_entry = None
         self._open_native_position_id = None  # B1: TENTATIVE must not survive a refused entry
+        # G4: any in-flight defensive cancel this pending entry may have had is
+        # now moot — the entry is already resolved (rejected/canceled/expired).
+        self._pending_entry_cancel_in_flight = False
 
         # NOTE: keep the invariant "bracket ids only refer to live
         # orders" — a failed submit leaves ids pointing at unsubmitted orders.
@@ -2071,6 +2096,89 @@ class YAMLSignalStrategy(Strategy):
         self._bracket_tp1_id = None
         self._bracket_tp2_id = None
         self._bracket_sl_trailing_raised = False
+
+    def cancel_pending_native_entry(self) -> bool:
+        """G4 (JD RONDA 2 re-audit) — LIVE-ONLY defensive cancel of a still
+        in-flight (not yet filled/rejected/canceled) native entry order.
+
+        Called by the live stale-position watchdog (`scripts/run_live_nautilus.py
+        ::_StalePositionWatchdogThread`) when aggTrade has been critically stale
+        beyond its threshold AND `self._pending_native_entry` is still set (the
+        entry order was submitted just before/during the WS gap and could fill
+        BLIND into an unmanaged position while on_bar is not running to manage
+        it). This is a best-effort defensive CANCEL, not a close: at this point
+        no confirmed fill/position exists yet (`_pending_native_entry is not
+        None` means the fill callback has not run), so there is nothing to
+        flatten — cancelling the still-working order is the correct action
+        (mirrors the "no real venue position to close" reasoning already in
+        `on_stop`'s G2 branch).
+
+        Gated on `self._config.live_mode` — a NO-OP in backtest/Cribado by
+        construction, independent of any watchdog wiring (defense-in-depth: the
+        watchdog itself is also live_mode-gated, so this is belt-and-suspenders).
+        Idempotent via `_pending_entry_cancel_in_flight` so a slow-polling
+        watchdog does not resubmit `cancel_order` on every poll tick while the
+        cancel is still working its way through the venue.
+
+        The resulting async OrderCanceled/OrderExpired/OrderRejected/OrderDenied
+        event is NOT added to `_native_routine_cancel_ids` (this is a genuine
+        entry cancel, not a routine bracket-leg cleanup) — it falls through to
+        the existing `_handle_exit_rejection` branch that already handles "an
+        ENTRY order was rejected/denied/canceled/expired" by refunding the D1
+        counters and rolling back the tentative state (see that method's
+        docstring, case "(2) a genuine in-flight ENTRY cancel"). No new
+        rollback logic is needed here — this method only SUBMITS the cancel.
+
+        NEEDS-LIVE-EVIDENCE: whether the exec/user-data WS channel remains
+        independently reachable during an aggTrade market-data staleness gap
+        (so this cancel actually reaches the venue instead of also being
+        blocked) has not been validated against a real gap — this call is
+        best-effort, not a guarantee the order is actually cancelled before it
+        could fill.
+
+        Returns True iff a cancel was actually submitted this call (used by
+        tests/observability); False on any no-op/guard/failure.
+        """
+        if not getattr(self._config, "live_mode", False):
+            return False
+        if self._pending_native_entry is None:
+            return False
+        if self._pending_entry_cancel_in_flight:
+            return False
+        cid = self._pending_native_entry.get("client_order_id")
+        if cid is None:
+            # No cid was recorded (e.g. a lightweight test double that skips
+            # `_record_submitted_client_order_id`'s sibling bookkeeping) —
+            # nothing to look up/cancel.
+            return False
+        try:
+            order = self.cache.order(cid)
+        except Exception:
+            order = None
+        if order is None or getattr(order, "is_closed", False):
+            # Already resolved (filled/rejected/canceled/expired) — the entry
+            # fill/rollback path already cleared or will clear
+            # `_pending_native_entry`; nothing left to cancel.
+            return False
+        self._pending_entry_cancel_in_flight = True
+        try:
+            self.cancel_order(order)
+        except Exception as exc:
+            self._pending_entry_cancel_in_flight = False
+            logger.warning(
+                "[native][watchdog] cancel_pending_native_entry: cancel_order "
+                "failed for %s (%s: %s) — will retry on next watchdog poll.",
+                cid, type(exc).__name__, exc,
+            )
+            return False
+        logger.critical(
+            "[native][watchdog] Defensively CANCELLING stuck pending entry %s — "
+            "aggTrade critically stale with an unconfirmed entry order still "
+            "working. NEEDS-LIVE-EVIDENCE: cancel reachability during the gap "
+            "is best-effort, not guaranteed.",
+            cid,
+        )
+        return True
 
     def _submit_protective_orders(self, entry_fill: dict, intended_qty: Optional[float] = None) -> None:
         """Option A (Phase 3.3): on entry-fill, submit native reduce-only protective
@@ -2832,6 +2940,11 @@ class YAMLSignalStrategy(Strategy):
             # rather than the (potentially partial) first fill slice.
             _intended_qty = (self._pending_native_entry or {}).get("intended_quantity")
             self._pending_native_entry = None
+            # G4: the entry resolved via a genuine FILL — any in-flight
+            # defensive cancel race (watchdog fired just before the fill event
+            # was processed) is moot now; clear so a future pending entry is
+            # not blocked by a stale in-flight guard.
+            self._pending_entry_cancel_in_flight = False
             # FIX D1/JD-005: the entry FILLED — the D1 consumption is final, so
             # discard the refund snapshot (a later exit rejection must never undo
             # an accepted entry's counters).
