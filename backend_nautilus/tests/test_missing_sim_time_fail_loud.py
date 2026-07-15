@@ -10,6 +10,8 @@ no behavior change when sim-time IS present).
 """
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 
 from backend_nautilus.indicators.errors import MissingSimTimeError
@@ -219,3 +221,119 @@ class _FakeRegistry:
 
     def get(self, category: str, key: str, default=None):
         return self._state.get((category, key), default)
+
+
+# ---------------------------------------------------------------------------
+# FIX-15 (meta-audit) — E2E seam proof, the COMPLEMENT of the RED unit tests
+# above.
+#
+# Every test above calls a calculator method DIRECTLY with sim-time absent
+# (now_ts_s=None, timestamp=0, ...) and asserts MissingSimTimeError raises.
+# Per this file's own module docstring, that guard is "dead code in both
+# modes today" on the real path — the actor seam (on_bar/on_trade_tick ->
+# calculator) always injects sim-time. None of the tests above prove that
+# claim; they only prove the guard fires when the seam is bypassed by hand.
+#
+# This test drives a REAL actor through a bounded fixture replay — the SAME
+# BarSnapshotActor / _build_parity_engine / replay_one_day machinery
+# test_indicator_liveness.py and cache_verify.py's
+# spot_check_day_against_fresh already use — and asserts the run completes
+# WITHOUT raising MissingSimTimeError. That is the complement this file was
+# missing: "raises when absent" (above) + "present on the real path" (below).
+# ---------------------------------------------------------------------------
+
+from backend_nautilus.tests.fixtures.fixture_data import resolve_data_dir as _resolve_data_dir
+
+_PROJECT_ROOT = Path(__file__).resolve().parents[2]
+_STRATEGIES_DIR = _PROJECT_ROOT / "backend" / "signals" / "strategies"
+_FIXTURE_DAY = "2026-03-10"
+_REQUIRED_DATA_FILES = (f"btcusdt/aggTrades/{_FIXTURE_DAY}.parquet",)
+try:
+    _SEAM_DATA_DIR = _resolve_data_dir(_REQUIRED_DATA_FILES)
+    _SEAM_DATA_AVAILABLE = True
+except FileNotFoundError:
+    _SEAM_DATA_DIR = _PROJECT_ROOT / "data"  # placeholder — never accessed when unavailable
+    _SEAM_DATA_AVAILABLE = False
+_SEAM_SKIP_REASON = (
+    "aggTrades fixture data absent — no local data/ and no committed fixture found"
+)
+# Matches TestBacktestDeterminism.test_smoke_determinism_x3 / test_indicator_liveness.py's
+# MAX_TICKS bound — keeps this proof fast/bounded even if a larger local data/ file exists.
+_SEAM_MAX_TICKS = 50000
+
+
+@pytest.mark.skipif(not _SEAM_DATA_AVAILABLE, reason=_SEAM_SKIP_REASON)
+def test_actor_seam_injects_sim_time_end_to_end_without_raising():
+    """Drive the canonical actor plan through a bounded fixture replay and
+    assert it completes WITHOUT MissingSimTimeError.
+
+    Reuses cache_verify.py's ``_build_parity_engine`` (the SAME
+    engine/venue/actor-plan wiring ``spot_check_day_against_fresh`` and
+    ``test_indicator_liveness.py`` use) plus ``BarSnapshotActor`` and
+    ``cache_build_core.replay_one_day`` — no new engine setup invented here.
+    ``strategy_name=""`` matches no strategy (empty strategies dict per
+    ``load_strategies``'s exact-filename contract), so this measures the
+    CANONICAL ACTOR PLAN end-to-end, independent of any one YAML.
+
+    ``replay_one_day`` catches ALL exceptions internally and reports them via
+    ``outcome.ok``/``outcome.error`` rather than letting them propagate — so
+    proving the seam works means asserting ``outcome.ok`` is True (not merely
+    that no exception escaped this test function), and explicitly checking
+    the failure is NOT a swallowed ``MissingSimTimeError`` when it isn't.
+    """
+    import pandas as pd
+
+    from backend_nautilus.backtest.bar_snapshot_actor import BarSnapshotActor
+    from backend_nautilus.backtest.cache_build_core import finalize_engine, replay_one_day
+    from backend_nautilus.backtest.cache_verify import _build_parity_engine, _unique_trader_id
+    from backend_nautilus.data.catalog_helpers import bars_from_df, trade_ticks_from_df
+
+    engine, registry, instrument, strat, instrument_id, extra_actors = _build_parity_engine(
+        strategy_file=str(_STRATEGIES_DIR),
+        strategy_name="",
+        date_from=_FIXTURE_DAY,
+        date_to=_FIXTURE_DAY,
+        data_dir=_SEAM_DATA_DIR,
+        trader_id=_unique_trader_id("RTB-SIMTIME-SEAM"),
+        initial_capital=500.0,
+        leverage=5,
+        slippage_pct=0.01,
+        taker_fee=0.00055,
+        replay_start_ms=int(pd.Timestamp(f"{_FIXTURE_DAY}T00:00:00Z").timestamp() * 1000),
+        extra_actor_factory=lambda reg, iid: [BarSnapshotActor(reg, iid)],
+    )
+    snapper = extra_actors[0]
+    try:
+        agg_path = Path(_SEAM_DATA_DIR) / "btcusdt" / "aggTrades" / f"{_FIXTURE_DAY}.parquet"
+        df = pd.read_parquet(str(agg_path))
+        df = df.sort_values("timestamp", kind="mergesort").reset_index(drop=True)
+        df = df.head(_SEAM_MAX_TICKS).copy()
+
+        outcome = replay_one_day(
+            engine=engine,
+            snapper=snapper,
+            instrument=instrument,
+            df=df,
+            trade_ticks_from_df=trade_ticks_from_df,
+            bars_from_df=bars_from_df,
+        )
+    finally:
+        try:
+            finalize_engine(engine)
+        finally:
+            engine.dispose()
+
+    if not outcome.ok:
+        is_sim_time_error = isinstance(outcome.error, MissingSimTimeError)
+        raise AssertionError(
+            "Real actor-seam replay raised during a bounded fixture run -- "
+            f"MissingSimTimeError={is_sim_time_error}: {outcome.error!r}. "
+            "If MissingSimTimeError=True, the actor seam has regressed and "
+            "is no longer injecting sim-time before calculators need it — "
+            "exactly the class of bug this file's RED unit tests assume is "
+            "unreachable on the real path."
+        )
+    assert len(snapper.snapshots) >= 1, (
+        "fixture replay produced 0 bar-close snapshots -- this seam proof "
+        "would be vacuous (no calculator code ever ran on the real path)."
+    )

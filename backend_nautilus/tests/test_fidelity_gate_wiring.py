@@ -27,6 +27,8 @@ FIDELITY_CRITICAL_FILES = (
     "backend_nautilus/tests/test_cache_signal_parity.py",
     "backend_nautilus/tests/test_fidelity_gate_wiring.py",
     "backend_nautilus/tests/test_backtest_determinism.py",
+    "backend_nautilus/tests/test_coverage_matrix.py",
+    "backend_nautilus/tests/test_indicator_liveness.py",
 )
 
 

@@ -37,9 +37,11 @@ BASE_GATE_ARGS = [
     # a test file that only runs if invoked by hand. ~11s wall — cheap enough for the
     # fast PR gate, no nightly-only deferral needed.
     "backend_nautilus/tests/test_cribado_batch_parallel_equivalence.py",
-    # Fail-loud sim-time guard: pure unit tests (no data/replay), ~1.2s wall. Was a
-    # DEAD GATE — the file existed and passed locally forever but was never in this
-    # list, so it never ran in CI.
+    # Fail-loud sim-time guard: unit tests (raise-when-absent) PLUS a fixture-backed
+    # E2E seam test (real replay proving sim-time IS injected on the production path,
+    # ~30s, skipif-guarded on the committed fixture). Was a DEAD GATE — the file
+    # existed and passed locally forever but was never in this list, so it never ran
+    # in CI.
     "backend_nautilus/tests/test_missing_sim_time_fail_loud.py",
     # G2 signal-parity cache regression guard (compare_entry_times / cache_verify.py
     # "THE REAL GUARD for evaluator-lane/parity bugs (like G1)"). Wired as the
@@ -57,19 +59,58 @@ BASE_GATE_ARGS = [
     # Meta-guard against this exact "dead gate" regression class recurring: asserts
     # every fidelity-critical test file is wired into BASE_GATE_ARGS/NIGHTLY_EXTRA_ARGS.
     "backend_nautilus/tests/test_fidelity_gate_wiring.py",
+    # Bit-exact determinism smoke gate (FIX-6, JD Ronda 2): same config + same
+    # data must produce bit-exact same trades/metrics on EVERY PR, not just
+    # nightly. This bounded node id (single day, max_ticks=50000, fixture
+    # 2026-03-10) runs 3 real backtests in ~44s wall, fully fixture-backed —
+    # verified locally with 0 skipped before wiring (class-level skipif in
+    # test_backtest_determinism.py only fires when NEITHER local data/ NOR
+    # the committed fixture is present; the fixture ships in the repo). The
+    # bit-exact determinism gate was previously nightly-ONLY, and nothing
+    # triggered nightly (no schedule anywhere) — it never ran in CI. Wired as
+    # the SPECIFIC node id, not the whole file: the file's other tests
+    # (test_full_day_determinism_x3, test_native_smoke_determinism_x3, etc.)
+    # are @slow and either too slow for PR (~30min full-day x3) or exercise
+    # native-fill paths already covered by other gates — wiring the whole
+    # file would drag those into the fast PR gate. Distinct gate name
+    # "determinism_bitexact" (see GATE_BY_PATTERN) avoids a dict-key
+    # collision with "determinism" (owned by test_determinism_nautilus_fill.py).
+    "backend_nautilus/tests/test_backtest_determinism.py::"
+    "TestBacktestDeterminism::test_smoke_determinism_x3",
+    # Coverage-honesty gate (FIX-7, JD Ronda 2): pure unit tests (no data/
+    # replay dependency), 18 tests in ~1s wall — locks in that funding_*/
+    # oi_*/liq_* stay 'partial' (never silently promoted to 'ready') and that
+    # actor_planner.py routing stays consistent with coverage_matrix.py. Was
+    # a DEAD GATE for the same reason as the others above: it existed,
+    # passed locally, but was never wired into BASE_GATE_ARGS/
+    # NIGHTLY_EXTRA_ARGS, so it never ran in CI. Verified locally: 18
+    # passed, 0 skipped, 1.08s before wiring.
+    "backend_nautilus/tests/test_coverage_matrix.py",
+    # SILENT-DEAD-KEY liveness gate (Phase 3b, direct-apply fix, 2026-07-14):
+    # closes the structural blind spot confirmed by 4 independent audits + an
+    # empirical mutation — no existing gate (validation_status/coverage_pct,
+    # the determinism gates, or spot_check_day_against_fresh) catches an
+    # indicator actor that regresses to publishing None deterministically for
+    # a key a strategy uses. Fixture-backed (committed 2026-03-10 aggTrades,
+    # same fixture as the determinism smoke gate), ~29s wall, 5 tests (1 real
+    # fixture replay + 4 fast data-free mutation self-tests proving the gate
+    # is not vacuous) — verified locally with 0 skipped before wiring.
+    "backend_nautilus/tests/test_indicator_liveness.py",
 ]
 # Task 2.1 slice: nightly widens only to the existing import-safe characterization skeleton.
 NIGHTLY_EXTRA_ARGS = [
     "backend_nautilus/tests/test_native_parity_multiday.py",
     # Bit-exact determinism suite (fixture-runnable): same config + same data
-    # must produce bit-exact same trades/metrics. Only the BOUNDED node ids —
-    # test_smoke_determinism_x3 (~single-day) and
-    # test_multi_day_cross_day_determinism_x3 (spans the two committed
-    # fixture days) — run here, ~46s wall combined. The full-day node id
-    # (test_full_day_determinism_x3) is intentionally NOT wired: it can take
-    # ~30min x3 (3x full-day native replays), too slow even for nightly.
-    "backend_nautilus/tests/test_backtest_determinism.py::"
-    "TestBacktestDeterminism::test_smoke_determinism_x3",
+    # must produce bit-exact same trades/metrics. test_smoke_determinism_x3 is
+    # now wired directly into BASE_GATE_ARGS above (FIX-6) — nightly scope is
+    # BASE_GATE_ARGS + NIGHTLY_EXTRA_ARGS, so it is NOT duplicated here (that
+    # would run the same bounded backtest twice in the nightly job for no
+    # benefit). Only the node id NOT already covered by BASE_GATE_ARGS runs
+    # here: test_multi_day_cross_day_determinism_x3 (spans the two committed
+    # fixture days, ~single-digit-seconds extra over the smoke test). The
+    # full-day node id (test_full_day_determinism_x3) is intentionally NOT
+    # wired: it can take ~30min x3 (3x full-day native replays), too slow
+    # even for nightly.
     "backend_nautilus/tests/test_backtest_determinism.py::"
     "TestBacktestDeterminism::test_multi_day_cross_day_determinism_x3",
 ]
@@ -108,6 +149,41 @@ PR_DESELECT_FALLBACK = [
     "backend_nautilus/tests/test_actor_planner_parity.py::test_momentum_long_depth_activation_runs_deterministically",
     *PR_EXTRA_DESELECT,
 ]
+# FIX-5 (JD Ronda 2 — nightly trigger): nightly scope runs the FULL content of
+# NIGHTLY_ONLY_REPLAY_FILES (BASE_GATE_ARGS wires the whole file with no
+# deselect for gate_scope=="nightly" — see _pytest_args_for_scope below). Most
+# of those @slow cells are fixture-backed (committed 2026-03-04/2026-03-10
+# aggTrades) and genuinely run on a data-free CI runner. Exactly ONE cell is
+# NOT: test_momentum_long_depth_activation_runs_deterministically requires
+# btcusdt/aggTrades/2026-03-19.parquet, which is NOT committed (only its
+# depth_snapshots sibling is — see backend_nautilus/tests/fixtures/data/).
+# On a data-free CI runner this SKIPs via its own skipif, and because it is
+# mapped to the "signal_parity" gate (GATE_BY_PATTERN), the conservative
+# any-skip-in-a-gate's-file => untested => fail rule in _per_gate_status would
+# permanently red the nightly job — the exact "false-red gate" failure mode
+# this whole exercise is guarding against, just relocated from PR to nightly.
+#
+# CHOSEN MITIGATION (deliberately the lower-risk option): deselect this ONE
+# explicit, by-name node id from nightly's CI invocation, rather than teach
+# _per_gate_status/_gate_result a new per-node-id "skip is green" exception
+# for the signal_parity gate. A per-node-id skip-allow inside that shared
+# classifier would also apply to PR scope (same function, same gate name) and
+# risks quietly widening what counts as "passed" for signal_parity everywhere
+# — exactly the failure class Ronda 1 already caused once. A static
+# --deselect changes nothing about gate semantics: the cell is simply not
+# claimed as "run" by the automated data-free nightly job. It is genuine,
+# disclosed technical debt (see docs/BACKTEST_INDICATOR_TIERS.md-style
+# honesty) — this specific depth-activation determinism cell is NOT covered
+# by ANY currently-automated CI job (PR: dynamically deselected as @slow;
+# nightly: deselected here for missing data) until someone runs it manually
+# or a future data-provisioned runner adds 2026-03-19 aggTrades and removes
+# this entry. See .github/workflows/fidelity-gates-nightly.yml for the
+# CI-vs-deferred breakdown.
+NIGHTLY_CI_DESELECT = [
+    "--deselect",
+    "backend_nautilus/tests/test_actor_planner_parity.py::"
+    "test_momentum_long_depth_activation_runs_deterministically",
+]
 PYTEST_OUTPUT_ARGS = ["-v", "--tb=short"]
 GATE_BY_PATTERN = {
     "test_no_wall_clock_backtest_paths.py": "wall_clock",
@@ -133,6 +209,11 @@ GATE_BY_PATTERN = {
     # sharing one gate name would let the later-processed pattern's per-line
     # status silently overwrite the earlier one's.
     "test_backtest_determinism.py": "determinism_bitexact",
+    # Coverage-honesty gate (FIX-7): distinct name, own file, no collision risk.
+    "test_coverage_matrix.py": "coverage_honesty",
+    # SILENT-DEAD-KEY liveness gate (Phase 3b): distinct name, own file, no
+    # collision risk with any existing gate name above.
+    "test_indicator_liveness.py": "indicator_liveness",
 }
 
 
@@ -203,6 +284,10 @@ def _pytest_args_for_scope(gate_scope: str) -> list[str]:
     pytest_args = list(BASE_GATE_ARGS)
     if gate_scope == "nightly":
         pytest_args.extend(NIGHTLY_EXTRA_ARGS)
+        # See NIGHTLY_CI_DESELECT: one specific node id needs non-committed
+        # 2026-03-19 aggTrades data and would otherwise skip-poison the
+        # signal_parity gate on a data-free CI runner.
+        pytest_args.extend(NIGHTLY_CI_DESELECT)
     else:
         pytest_args.extend(_discover_pr_deselect_args())
     pytest_args.extend(PYTEST_OUTPUT_ARGS)

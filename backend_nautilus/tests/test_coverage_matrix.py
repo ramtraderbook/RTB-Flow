@@ -1,12 +1,19 @@
 """Unit tests for coverage_matrix.py — validates ported actor entries.
 
 Tests:
-  1. liq_* family is "ready" after LiquidationActor port (PR1).
+  1. liq_* family is "partial" (LiquidationActor ported, PR1, but publishes
+     None whenever no forceOrder Parquet exists for the range — and there is
+     currently no historical forceOrder data) — NOT "ready" (COVERAGE-HONESTY,
+     meta-audit R2).
   2. funding_* family is "partial" (FundingActor ported but its feed is
      unwired, so it publishes None) — NOT "ready" (COVERAGE-HONESTY).
-  3. net_* family is "ready" after NetPositionsActor port (PR3).
-  4. Coverage summary count is internally consistent.
-  5. Duplicate/redundant entries are not present.
+  3. oi_squeeze_*/oi_alignment_*/oi_longs_*/oi_shorts_* family is "partial"
+     (OISignalsActor ported, but keys are ABSENT before feb-13-2026/in poll
+     gaps, and oi_*_entering/exiting emit directional False with no
+     all-zero guard) — NOT "ready" (COVERAGE-HONESTY, meta-audit R2).
+  4. net_* family is "ready" after NetPositionsActor port (PR3).
+  5. Coverage summary count is internally consistent.
+  6. Duplicate/redundant entries are not present.
 """
 from __future__ import annotations
 
@@ -28,18 +35,66 @@ from backend_nautilus.backtest.coverage_matrix import (
 class TestCoverageMatrixPortedActors:
     """Validate entries for PR1-3 ported actors are now 'ready'."""
 
-    def test_liq_family_is_ready(self):
-        """liq_* entry has status 'ready' with LiquidationActor."""
+    def test_liq_family_is_partial_not_ready(self):
+        """COVERAGE-HONESTY (meta-audit R2): liq_* must NOT be 'ready'.
+
+        The LiquidationActor is ported and parity-tested (PR1, 145-key), but
+        it publishes None whenever no forceOrder Parquet exists for the
+        range — and there is currently no historical forceOrder data
+        recorded, so it is unusable today. Status is 'partial' (ported-but-
+        feed-dependent), which excludes it from get_ready_families()/
+        coverage_pct while keeping the real actor + parity-test references.
+        This test locks in the HONEST state (mirrors the funding_* lock-in
+        test) so a future edit cannot silently promote it back to 'ready'
+        without the forceOrder feed guaranteed.
+        """
         entry = _find_entry("liq_*")
         assert entry is not None, "liq_* entry missing from COVERAGE_ENTRIES"
-        assert entry.status == "ready", (
-            f"liq_* expected 'ready', got '{entry.status}'"
+        assert entry.status == "partial", (
+            f"liq_* expected 'partial' (publishes None without forceOrder "
+            f"data), got '{entry.status}' — do NOT promote to 'ready' until "
+            f"the forceOrder feed is guaranteed"
+        )
+        assert entry.family not in get_ready_families(), (
+            "liq_* must NOT appear in get_ready_families() while the "
+            "forceOrder feed is not guaranteed (coverage-honesty invariant)"
         )
         assert entry.actor == "LiquidationActor", (
             f"liq_* actor expected 'LiquidationActor', got '{entry.actor}'"
         )
         assert entry.parity_test != "none", (
             "liq_* must have a parity test file"
+        )
+
+    def test_oi_signals_family_is_partial_not_ready(self):
+        """COVERAGE-HONESTY (meta-audit R2): oi_squeeze_*/... must NOT be 'ready'.
+
+        The OISignalsActor is ported and parity-tested, but oi_* keys are
+        ABSENT before feb-13-2026/during poll gaps, and oi_*_entering/exiting
+        (position_flow) have no all-zero guard and may still emit directional
+        False. Status is 'partial' (ported-but-feed-window-dependent), which
+        excludes it from get_ready_families()/coverage_pct. This test locks
+        in the HONEST state (mirrors the funding_*/liq_* lock-in tests) so a
+        future edit cannot silently promote it back to 'ready' without the
+        OI feed guaranteed across the full backtest window.
+        """
+        entry = _find_entry("oi_squeeze_*, oi_alignment_*, oi_longs_*, oi_shorts_*")
+        assert entry is not None, "oi_squeeze_* entry missing from COVERAGE_ENTRIES"
+        assert entry.status == "partial", (
+            f"oi_squeeze_* expected 'partial' (feed-window-dependent, "
+            f"publishes None/degraded outside feb-13-2026+), got "
+            f"'{entry.status}' — do NOT promote to 'ready' until the OI "
+            f"feed is guaranteed"
+        )
+        assert entry.family not in get_ready_families(), (
+            "oi_squeeze_* must NOT appear in get_ready_families() while the "
+            "OI feed is window-dependent (coverage-honesty invariant)"
+        )
+        assert entry.actor == "OISignalsActor", (
+            f"oi_squeeze_* actor expected 'OISignalsActor', got '{entry.actor}'"
+        )
+        assert entry.parity_test != "none", (
+            "oi_squeeze_* must have a parity test file"
         )
 
     def test_funding_family_is_partial_not_ready(self):

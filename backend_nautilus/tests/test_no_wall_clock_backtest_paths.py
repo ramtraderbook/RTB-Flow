@@ -42,6 +42,23 @@ BACKTEST_PATHS = (
     PROJECT_ROOT / "backend_nautilus" / "signals",
     PROJECT_ROOT / "backend_nautilus" / "indicators",
     PROJECT_ROOT / "backend_nautilus" / "backtest",
+    # JD Phase 3a (2026-07-15, FIX-C): registry/ and utils/ are value-seam
+    # directories every indicator crosses (registry publishes indicator
+    # values; utils is shared low-level helpers) — both are CLEAN of
+    # wall-clock today; adding them here is a guard against future
+    # regressions, not a fix for an existing leak.
+    PROJECT_ROOT / "backend_nautilus" / "registry",
+    PROJECT_ROOT / "backend_nautilus" / "utils",
+    # generator/ DOES have wall-clock (nautilus_batch_worker.py) but every
+    # call site there is DB run-status bookkeeping / outer-subprocess elapsed-
+    # time telemetry (updated_at column, elapsed_seconds column) — never an
+    # indicator value or a strategy decision input (the actual replay called
+    # from within this worker runs on its own sim-time-bound engine). Chose to
+    # SCAN generator/ with call-site-granular `# wall-clock-ok:` markers
+    # (verified by reading nautilus_batch_worker.py in full) rather than
+    # leaving it unscanned, so any FUTURE wall-clock call added to this
+    # directory still gets caught unless explicitly justified inline.
+    PROJECT_ROOT / "backend_nautilus" / "generator",
 )
 
 # Whole-file allowlist is INTENTIONALLY EMPTY. A mutation test (2026-07-14)
@@ -62,41 +79,19 @@ ALLOWLIST: dict[str, str] = {}
 _INLINE_MARKER = "wall-clock-ok"
 
 
-def _build_alias_map(tree: ast.Module) -> dict[str, str]:
-    """Map every local name bound by `import`/`from ... import` (incl. `as`
-    aliases) to its canonical dotted path, e.g.:
-      import time as _time            -> {"_time": "time"}
-      from time import monotonic as m -> {"m": "time.monotonic"}
-      from datetime import datetime   -> {"datetime": "datetime.datetime"}
-      import pandas as pd             -> {"pd": "pandas"}
-    This lets the resolver below canonicalize ANY import style (bare, dotted,
-    aliased) to the same dotted target before checking the banned set.
-    """
-    alias_map: dict[str, str] = {}
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            for alias in node.names:
-                local = alias.asname or alias.name.split(".")[0]
-                alias_map[local] = alias.name
-        elif isinstance(node, ast.ImportFrom):
-            module = node.module or ""
-            for alias in node.names:
-                local = alias.asname or alias.name
-                alias_map[local] = f"{module}.{alias.name}" if module else alias.name
-    return alias_map
-
-
-def _dotted_chain(func: ast.expr) -> list[str] | None:
+def _dotted_chain(expr: ast.expr) -> list[str] | None:
     """Walk a (possibly nested) attribute chain down to its base Name.
 
     `datetime.datetime.now` -> ["datetime", "datetime", "now"]
     `pd.Timestamp.now`      -> ["pd", "Timestamp", "now"]
     `time.time`             -> ["time", "time"]
     Anything not rooted in a plain Name (e.g. a call result, subscript,
-    f-string, etc.) returns None — not resolvable, not flagged.
+    f-string, etc.) returns None — not resolvable, not flagged. Works for
+    ANY expression position, not just a Call target — it's reused for
+    assignment RHS values (FIX-B4) and `getattr()` arguments (FIX-B2).
     """
     parts: list[str] = []
-    cur = func
+    cur = expr
     while isinstance(cur, ast.Attribute):
         parts.append(cur.attr)
         cur = cur.value
@@ -107,21 +102,19 @@ def _dotted_chain(func: ast.expr) -> list[str] | None:
     return None
 
 
-def _resolve_call(node: ast.Call, alias_map: dict[str, str]) -> str | None:
-    """Resolve a Call node to a canonical dotted target, following import
-    aliases so the banned-set comparison is style-independent. Handles:
-      (a) flat attribute:      time.perf_counter(), datetime.utcnow()
-      (b) nested-attribute:    datetime.datetime.now(), dt.datetime.now(),
-                                pd.Timestamp.now()
-      (c) bare/aliased import: `from time import monotonic; monotonic()`,
-                                `from time import monotonic as m; m()`
+def _resolve_expr(expr: ast.expr, alias_map: dict[str, str]) -> str | None:
+    """Resolve ANY expression (Call target, assignment RHS, getattr() arg)
+    to a canonical dotted target using `alias_map`, following import aliases
+    and same-scope rebinds. A bare Name is resolvable ONLY if it is bound in
+    `alias_map` (no identity fallback — an unrelated local variable that
+    happens to be named e.g. `time` must never resolve to the `time`
+    module). An attribute chain's BASE defaults to itself when unresolved
+    (so plain `time.time()` still resolves even in files that use module-
+    level `import time` picked up by the caller's alias map).
     """
-    func = node.func
-    if isinstance(func, ast.Name):
-        # Bare call — only resolvable if bound by a `from X import Y [as Z]`.
-        return alias_map.get(func.id)
-
-    chain = _dotted_chain(func)
+    if isinstance(expr, ast.Name):
+        return alias_map.get(expr.id)
+    chain = _dotted_chain(expr)
     if not chain:
         return None
     base, *rest = chain
@@ -131,14 +124,106 @@ def _resolve_call(node: ast.Call, alias_map: dict[str, str]) -> str | None:
     return ".".join([canonical_base, *rest])
 
 
-def _call_name(node: ast.Call, alias_map: dict[str, str] | None = None) -> str | None:
-    """Backward-compatible thin wrapper around _resolve_call.
+def _resolve_call(node: ast.Call, alias_map: dict[str, str]) -> str | None:
+    """Resolve a Call node's target to a canonical dotted target."""
+    return _resolve_expr(node.func, alias_map)
 
-    `alias_map` defaults to empty so a caller that doesn't build one still
-    gets flat-attribute resolution (e.g. `time.time()`), just without
-    import-alias canonicalization.
+
+def _resolve_getattr_dispatch(inner_call: ast.Call, alias_map: dict[str, str]) -> str | None:
+    """FIX-B2: detect `getattr(<module-or-alias>, '<attr>')` used as a
+    dynamic-dispatch call target, e.g. `getattr(time, 'time')()` or
+    `getattr(datetime, 'now')()`, and resolve it to the SAME canonical
+    dotted form a direct attribute access would produce (`time.time`,
+    `datetime.now`) so it hits the same banned-set check.
     """
-    return _resolve_call(node, alias_map or {})
+    func = inner_call.func
+    if not (isinstance(func, ast.Name) and func.id == "getattr"):
+        return None
+    if len(inner_call.args) < 2:
+        return None
+    module_arg, attr_arg = inner_call.args[0], inner_call.args[1]
+    if not (isinstance(attr_arg, ast.Constant) and isinstance(attr_arg.value, str)):
+        return None
+    base = _resolve_expr(module_arg, alias_map)
+    if base is None:
+        return None
+    return f"{base}.{attr_arg.value}"
+
+
+def _collect_scope_bindings(stmts: list[ast.stmt]) -> dict[str, str]:
+    """Collect import- and simple-rebind bindings LEXICALLY visible at this
+    exact scope level (module body, or one function's body) — this is the
+    scope-aware replacement for the old flat `_build_alias_map(tree)`.
+
+    FIX-A (regression the alias-map introduced, JD Phase 3a 2026-07-15): the
+    old resolver walked the WHOLE module via `ast.walk`, so a FUNCTION-LOCAL
+    `import X as time` anywhere in the file overwrote the alias used to
+    resolve a genuine MODULE-LEVEL `time.time()` elsewhere in the same file.
+    Here, statements are collected ONLY from `stmts` (this scope's direct
+    body), recursing into simple control-flow compounds (If/Try/With/For/
+    While) so a conditionally-guarded import/rebind is still seen, but NEVER
+    descending into a nested FunctionDef/AsyncFunctionDef/ClassDef body —
+    those introduce their OWN scope and are collected separately by the
+    caller (`_walk_and_check`) when it descends into them, then LAYERED on
+    top of (not merged into) the enclosing scope's map. A local shadow
+    inside one function can therefore never leak sideways to a sibling
+    scope or back up to its module-level caller.
+
+    Also collects FIX-B4 (`Name = <dotted target>` rebind) bindings: a
+    second pass resolves each candidate `ast.Assign`'s RHS using the import
+    bindings already collected in THIS SAME scope, so `clock =
+    time.perf_counter` makes `clock` resolve to `time.perf_counter` for any
+    later bare `clock()` call in the same (or a nested) scope. This is
+    intentionally single-hop only (`a = time.perf_counter; b = a; b()` is
+    NOT chased) — good enough for the direct-rebind idiom, not a general
+    alias-flow analysis.
+    """
+    bindings: dict[str, str] = {}
+    assign_candidates: list[tuple[str, ast.expr]] = []
+
+    def walk(block: list[ast.stmt]) -> None:
+        for stmt in block:
+            if isinstance(stmt, ast.Import):
+                for alias in stmt.names:
+                    local = alias.asname or alias.name.split(".")[0]
+                    bindings[local] = alias.name
+            elif isinstance(stmt, ast.ImportFrom):
+                module = stmt.module or ""
+                for alias in stmt.names:
+                    local = alias.asname or alias.name
+                    bindings[local] = f"{module}.{alias.name}" if module else alias.name
+            elif isinstance(stmt, ast.Assign):
+                if len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name):
+                    assign_candidates.append((stmt.targets[0].id, stmt.value))
+            elif isinstance(stmt, ast.If):
+                walk(stmt.body)
+                walk(stmt.orelse)
+            elif isinstance(stmt, ast.Try):
+                walk(stmt.body)
+                for handler in stmt.handlers:
+                    walk(handler.body)
+                walk(stmt.orelse)
+                walk(stmt.finalbody)
+            elif isinstance(stmt, (ast.With, ast.AsyncWith)):
+                walk(stmt.body)
+            elif isinstance(stmt, (ast.For, ast.AsyncFor)):
+                walk(stmt.body)
+                walk(stmt.orelse)
+            elif isinstance(stmt, ast.While):
+                walk(stmt.body)
+                walk(stmt.orelse)
+            # FunctionDef / AsyncFunctionDef / ClassDef: separate scope — the
+            # caller (_walk_and_check) handles descending into these with its
+            # own layered map. Never recurse into them here.
+
+    walk(stmts)
+
+    for name, value_expr in assign_candidates:
+        resolved = _resolve_expr(value_expr, bindings)
+        if resolved is not None:
+            bindings[name] = resolved
+
+    return bindings
 
 
 def _real_comment_text_by_line(source: str) -> dict[int, str]:
@@ -169,15 +254,17 @@ def _line_has_marker(comment_lines: dict[int, str], lineno: int | None) -> bool:
 class ASTBannedCallsScanner:
     """Find forbidden wall-clock calls in configured backtest decision paths."""
 
-    # ALL wall-clock APIs banned in decision paths: time module (incl.
-    # perf_counter/monotonic_ns/time_ns/process_time variants), datetime.now/
-    # utcnow/today (both the bare form reachable when a file has no import
-    # statement resolving the base name, and the canonical
+    # ALL wall-clock APIs UNCONDITIONALLY banned in decision paths: time
+    # module (incl. perf_counter/monotonic_ns/time_ns/process_time variants),
+    # datetime.now/utcnow/today (both the bare form and the canonical
     # `datetime.datetime.*`/`datetime.date.*` form produced by the alias
-    # resolver for real imports), and pandas Timestamp.now/utcnow. The
-    # `_time.*` entries are kept for explicitness/back-compat with the
-    # pre-refactor allowlist, though the alias resolver now normalizes
-    # `import time as _time; _time.monotonic()` straight to `time.monotonic`.
+    # resolver), pandas Timestamp.now/utcnow, and (JD Phase 3a, FIX-B3) the
+    # no-arg current-time reads gmtime/localtime/ctime/asctime/strftime.
+    # NOTE: the last 5 are ARG-COUNT GATED at the call site (see
+    # _ARG_GATED_ZERO_ARG / _ARG_GATED_STRFTIME below + `_check_call`) —
+    # `time.ctime(epoch_seconds)` / `time.strftime(fmt, struct)` are
+    # legitimate offline formatting of an EXPLICITLY GIVEN time value, not a
+    # wall-clock read, and must NOT be flagged.
     banned = {
         "time.time",
         "time.monotonic",
@@ -187,6 +274,11 @@ class ASTBannedCallsScanner:
         "time.time_ns",
         "time.process_time",
         "time.process_time_ns",
+        "time.gmtime",
+        "time.localtime",
+        "time.ctime",
+        "time.asctime",
+        "time.strftime",
         "datetime.now",
         "datetime.utcnow",
         "datetime.today",
@@ -223,6 +315,102 @@ class ASTBannedCallsScanner:
         )
 
 
+# FIX-B3 (JD Phase 3a, 2026-07-15): these banned-set members read the CURRENT
+# wall-clock ONLY when called with no explicit time value — flag them only
+# when the call carries no time-tuple/epoch-seconds argument.
+_ARG_GATED_ZERO_ARG = {"time.gmtime", "time.localtime", "time.ctime", "time.asctime"}
+_ARG_GATED_STRFTIME = {"time.strftime"}
+
+# FIX-B1 (JD Phase 3a, 2026-07-15): these constructors are legitimate for any
+# REAL timestamp value (`pd.Timestamp(sim_time_ms, unit="ms")` is used all
+# over the fidelity-critical code) — only the magic-string "now"/"today" idiom
+# reads the wall clock, so these are NOT in the unconditional `banned` set.
+# Detected instead by inspecting the first positional argument at the call
+# site (see `_check_call`).
+_MAGIC_STRING_CONSTRUCTORS = {"pandas.Timestamp", "numpy.datetime64"}
+_MAGIC_STRING_VALUES = {"now", "today"}
+
+
+def _record(
+    out: list[tuple[str, int | None, int | None]], node: ast.Call, display: str
+) -> None:
+    lineno = getattr(node, "lineno", None)
+    end_lineno = getattr(node, "end_lineno", lineno)
+    out.append((display, lineno, end_lineno))
+
+
+def _check_call(
+    node: ast.Call,
+    alias_map: dict[str, str],
+    banned: set[str],
+    out: list[tuple[str, int | None, int | None]],
+) -> None:
+    """Resolve one Call node and record a violation if it's a wall-clock
+    leak, in ANY of the forms this scanner detects: direct/aliased/nested
+    attribute access, bare aliased import, assignment rebind (all via
+    `alias_map`), `getattr()` dynamic dispatch (FIX-B2), a magic-string
+    Timestamp/datetime64 constructor (FIX-B1), or an arg-count-gated no-arg
+    current-time read (FIX-B3).
+    """
+    resolved = _resolve_call(node, alias_map)
+
+    dispatch_resolved: str | None = None
+    if resolved is None and isinstance(node.func, ast.Call):
+        dispatch_resolved = _resolve_getattr_dispatch(node.func, alias_map)
+
+    effective = resolved if resolved is not None else dispatch_resolved
+
+    if effective in banned:
+        if effective in _ARG_GATED_ZERO_ARG and len(node.args) != 0:
+            return
+        if effective in _ARG_GATED_STRFTIME and len(node.args) > 1:
+            return
+        _record(out, node, f"{effective}()")
+        return
+
+    if resolved in _MAGIC_STRING_CONSTRUCTORS and node.args:
+        first = node.args[0]
+        if (
+            isinstance(first, ast.Constant)
+            and isinstance(first.value, str)
+            and first.value.strip().lower() in _MAGIC_STRING_VALUES
+        ):
+            _record(out, node, f"{resolved}({first.value!r})")
+
+
+def _walk_and_check(
+    node: ast.AST,
+    alias_map: dict[str, str],
+    banned: set[str],
+    out: list[tuple[str, int | None, int | None]],
+) -> None:
+    """Scope-aware AST walk (FIX-A). Unlike the old flat `ast.walk`, a
+    FunctionDef/AsyncFunctionDef LAYERS its own local import/rebind bindings
+    on top of (never replacing) the map it inherited from its enclosing
+    scope, and that layered map is used ONLY for nodes inside that
+    function's body — sibling scopes and the enclosing scope keep resolving
+    against their own (unshadowed) map.
+    """
+    if isinstance(node, ast.Call):
+        _check_call(node, alias_map, banned, out)
+
+    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        # Decorators and default-value expressions are evaluated in the
+        # ENCLOSING scope, not the function's own local scope.
+        for deco in node.decorator_list:
+            _walk_and_check(deco, alias_map, banned, out)
+        for default in (*node.args.defaults, *node.args.kw_defaults):
+            if default is not None:
+                _walk_and_check(default, alias_map, banned, out)
+        inner_map = {**alias_map, **_collect_scope_bindings(node.body)}
+        for stmt in node.body:
+            _walk_and_check(stmt, inner_map, banned, out)
+        return
+
+    for child in ast.iter_child_nodes(node):
+        _walk_and_check(child, alias_map, banned, out)
+
+
 def scan_source_for_violations(
     files: list[tuple[Path, str]],
     banned: set[str],
@@ -249,24 +437,16 @@ def scan_text_for_violations(source: str, rel: str, banned: set[str]) -> list[st
          separate lines / individual justification per call.
     """
     tree = ast.parse(source, filename=rel)
-    alias_map = _build_alias_map(tree)
+    module_map = _collect_scope_bindings(tree.body)
     comment_lines = _real_comment_text_by_line(source)
 
     banned_calls: list[tuple[str, int | None, int | None]] = []
-    for node in ast.walk(tree):
-        if not isinstance(node, ast.Call):
-            continue
-        call = _resolve_call(node, alias_map)
-        if call not in banned:
-            continue
-        lineno = getattr(node, "lineno", None)
-        end_lineno = getattr(node, "end_lineno", lineno)
-        banned_calls.append((call, lineno, end_lineno))
+    _walk_and_check(tree, module_map, banned, banned_calls)
 
     # For each banned call, the line (start or end — wrapped multi-line calls
     # are covered) that carries its marker comment, if any.
     marked_line_by_call: list[int | None] = []
-    for _call, lineno, end_lineno in banned_calls:
+    for _display, lineno, end_lineno in banned_calls:
         if _line_has_marker(comment_lines, lineno):
             marked_line_by_call.append(lineno)
         elif _line_has_marker(comment_lines, end_lineno):
@@ -280,10 +460,10 @@ def scan_text_for_violations(source: str, rel: str, banned: set[str]) -> list[st
             marked_line_counts[line] = marked_line_counts.get(line, 0) + 1
 
     violations: list[str] = []
-    for (call, lineno, _end_lineno), marked_line in zip(banned_calls, marked_line_by_call):
+    for (display, lineno, _end_lineno), marked_line in zip(banned_calls, marked_line_by_call):
         if marked_line is not None and marked_line_counts[marked_line] == 1:
             continue
-        violations.append(f"{rel}:{lineno or '?'} -> {call}()")
+        violations.append(f"{rel}:{lineno or '?'} -> {display}")
     return violations
 
 
@@ -313,6 +493,18 @@ def test_ast_scan_covers_signal_paths():
     # Tier 2a removed market_mode.py's wall-clock fallback (now fail-loud via
     # MissingSimTimeError), so it must NOT be in the allowlist anymore.
     assert "backend_nautilus/signals/market_mode.py" not in ALLOWLIST
+
+
+def test_ast_scan_covers_registry_utils_and_generator():
+    """FIX-C: registry/, utils/, generator/ must be part of the scanned tree."""
+    scanned = {
+        file.relative_to(PROJECT_ROOT).as_posix()
+        for file in ASTBannedCallsScanner(BACKTEST_PATHS, ALLOWLIST).iter_files()
+    }
+    assert "backend_nautilus/registry/adapter.py" in scanned
+    assert "backend_nautilus/registry/bridge.py" in scanned
+    assert "backend_nautilus/utils/logger.py" in scanned
+    assert "backend_nautilus/generator/nautilus_batch_worker.py" in scanned
 
 
 # Depth screening slice (PR3 Task 6.3) — depth_actor.py is already covered by
@@ -348,7 +540,7 @@ def test_no_wall_clock_calls_in_depth_actor_and_depth_data():
 # datetime.datetime.now() (nested attribute), a bare aliased monotonic()
 # import, and pd.Timestamp.now(). The fixture below embeds all 8 forms and
 # asserts the scanner now flags every one of them. If _resolve_call/
-# _dotted_chain/_build_alias_map are reverted to the old flat
+# _dotted_chain/_collect_scope_bindings are reverted to the old flat
 # `Name.attr(...)`-only `_call_name`, this test fails (perf_counter/utcnow are
 # still flat-attribute so they'd still pass — but datetime.datetime.now(),
 # the bare aliased monotonic(), and pd.Timestamp.now() would silently drop
@@ -476,6 +668,169 @@ def test_marker_inside_string_literal_is_not_a_real_comment_and_does_not_exempt(
     assert violations[0].endswith("time.time()")
 
 
+# ─── JD Phase 3a (2026-07-15) — FIX-A regression test ────────────────────────
+# The alias-map introduced by the 2026-07-14 fix walked the WHOLE module flat
+# via ast.walk, so a FUNCTION-LOCAL `import X as time` anywhere in a file
+# overwrote the alias used to resolve a genuine MODULE-LEVEL `time.time()`
+# elsewhere in the SAME file. Reproduced below: a nested, textually-unrelated
+# `def f(): import my_mod as time` must NOT affect the module-level
+# `time.time()` call — it must still resolve via the module-level import and
+# be flagged. If `_collect_scope_bindings`/`_walk_and_check` are reverted to
+# a flat whole-module `ast.walk` alias map, this test fails (the nested
+# import overwrites 'time' -> 'my_mod' globally and the module-level call
+# silently resolves to `my_mod.time`, escaping detection).
+_SCOPE_SHADOW_FIXTURE_SOURCE = '''
+import time
+
+
+def f():
+    import my_mod as time
+    return time.something()
+
+
+def decide(sim_time_ms):
+    return time.time()
+'''
+
+
+def test_module_level_call_not_shadowed_by_nested_function_local_import():
+    violations = scan_text_for_violations(
+        _SCOPE_SHADOW_FIXTURE_SOURCE,
+        "fixture/scope_shadow.py",
+        ASTBannedCallsScanner.banned,
+    )
+    flagged_calls = {v.split(" -> ")[1] for v in violations}
+
+    assert flagged_calls == {"time.time()"}, (
+        "module-level time.time() must be flagged even though a nested "
+        "function-local `import my_mod as time` shadows the name INSIDE f() "
+        "— the module-level call must resolve via the module-level scope's "
+        f"own alias map, not the last-seen alias anywhere in the file. Got: {violations}"
+    )
+    # the shadowed `time.something()` inside f() must NOT be flagged — 'time'
+    # inside f() resolves to my_mod, an unrelated (non-banned) module.
+    assert len(violations) == 1, violations
+
+
+# ─── JD Phase 3a (2026-07-15) — FIX-B1: magic-string Timestamp/datetime64 ────
+_MAGIC_STRING_FIXTURE_SOURCE = '''
+import pandas as pd
+import numpy as np
+
+
+def decide(sim_time_ms):
+    a = pd.Timestamp("now")
+    b = pd.Timestamp("today")
+    c = np.datetime64("now")
+    d = pd.Timestamp(sim_time_ms, unit="ms")  # legitimate — real value, NOT a wall-clock read
+    return a, b, c, d
+'''
+
+
+def test_scanner_detects_pandas_timestamp_and_datetime64_magic_strings():
+    violations = scan_text_for_violations(
+        _MAGIC_STRING_FIXTURE_SOURCE,
+        "fixture/magic_string_timestamp.py",
+        ASTBannedCallsScanner.banned,
+    )
+    flagged = {v.split(" -> ")[1] for v in violations}
+
+    assert flagged == {
+        "pandas.Timestamp('now')",
+        "pandas.Timestamp('today')",
+        "numpy.datetime64('now')",
+    }
+    # pd.Timestamp(sim_time_ms, unit="ms") must NOT be flagged — proves the
+    # detector inspects the argument, not just the call target.
+    assert len(violations) == 3, violations
+
+
+# ─── JD Phase 3a (2026-07-15) — FIX-B2: getattr() dynamic dispatch ───────────
+_GETATTR_DISPATCH_FIXTURE_SOURCE = '''
+import time
+import datetime
+
+
+def decide(sim_time_ms):
+    a = getattr(time, "time")()
+    b = getattr(datetime, "now")()
+    return a, b
+'''
+
+
+def test_scanner_detects_getattr_dynamic_dispatch_wall_clock():
+    violations = scan_text_for_violations(
+        _GETATTR_DISPATCH_FIXTURE_SOURCE,
+        "fixture/getattr_dispatch.py",
+        ASTBannedCallsScanner.banned,
+    )
+    flagged = {v.split(" -> ")[1] for v in violations}
+
+    assert flagged == {"time.time()", "datetime.now()"}
+    assert len(violations) == 2, violations
+
+
+# ─── JD Phase 3a (2026-07-15) — FIX-B3: no-arg current-time reads ────────────
+_NOARG_TIME_READ_FIXTURE_SOURCE = '''
+import time
+
+
+def decide(sim_time_ms):
+    a = time.gmtime()
+    b = time.localtime()
+    c = time.ctime()
+    d = time.asctime()
+    e = time.strftime("%Y-%m-%d")
+    f = time.strftime("%Y-%m-%d", time.gmtime(sim_time_ms))  # legitimate — struct given
+    g = time.ctime(sim_time_ms)  # legitimate — explicit epoch seconds given
+    return a, b, c, d, e, f, g
+'''
+
+
+def test_scanner_detects_noarg_current_time_reads_but_not_explicit_struct_forms():
+    violations = scan_text_for_violations(
+        _NOARG_TIME_READ_FIXTURE_SOURCE,
+        "fixture/noarg_time_reads.py",
+        ASTBannedCallsScanner.banned,
+    )
+    flagged = {v.split(" -> ")[1] for v in violations}
+
+    assert flagged == {
+        "time.gmtime()",
+        "time.localtime()",
+        "time.ctime()",
+        "time.asctime()",
+        "time.strftime()",
+    }
+    # time.gmtime(sim_time_ms) (nested, 1 arg) and time.strftime(fmt, struct)
+    # (2 args) and time.ctime(sim_time_ms) (1 arg) must NOT be flagged.
+    assert len(violations) == 5, violations
+
+
+# ─── JD Phase 3a (2026-07-15) — FIX-B4: assignment-rebind alias ─────────────
+_REBIND_FIXTURE_SOURCE = '''
+import time
+
+clock = time.perf_counter
+
+
+def decide(sim_time_ms):
+    return clock()
+'''
+
+
+def test_scanner_detects_assignment_rebind_alias_to_banned_target():
+    violations = scan_text_for_violations(
+        _REBIND_FIXTURE_SOURCE,
+        "fixture/rebind_alias.py",
+        ASTBannedCallsScanner.banned,
+    )
+    flagged = {v.split(" -> ")[1] for v in violations}
+
+    assert flagged == {"time.perf_counter()"}
+    assert len(violations) == 1, violations
+
+
 class TimeLeakError(AssertionError):
     """Raised when a replay decision path touches wall-clock time."""
 
@@ -489,13 +844,22 @@ class _NoNowDateTime(_dt.datetime):
     def now(cls, *_args, **_kwargs):
         raise TimeLeakError("datetime.now() access in bounded Nautilus replay")
 
+    @classmethod
+    def utcnow(cls, *_args, **_kwargs):
+        raise TimeLeakError("datetime.utcnow() access in bounded Nautilus replay")
+
+    @classmethod
+    def today(cls, *_args, **_kwargs):
+        raise TimeLeakError("datetime.today() access in bounded Nautilus replay")
+
 
 def _patch_loaded_datetime_now(monkeypatch: pytest.MonkeyPatch) -> None:
     """Patch backend modules that imported `datetime` as the datetime class.
 
     Static AST scanning remains the authoritative cross-tree detector. This
     runtime patch catches loaded modules that would still route through a
-    module-level `datetime.now()` during the bounded replay.
+    module-level `datetime.now()`/`utcnow()`/`today()` during the bounded
+    replay.
     """
     for module_name, module in list(sys.modules.items()):
         if not module_name.startswith("backend_nautilus."):
@@ -532,6 +896,21 @@ def test_wall_clock_monkeypatch_bounded_replay(monkeypatch):
 
     monkeypatch.setattr(time, "time", _raise_time_leak)
     monkeypatch.setattr(time, "monotonic", _raise_time_leak)
+    # JD Phase 3a (FIX-D): extend the runtime guard to the newly-covered
+    # wall-clock APIs (best-effort — static AST scanning above remains the
+    # authoritative detector; these just add defense-in-depth for whatever
+    # module is actually loaded during this real replay). NOTE: `time.time_ns`
+    # is deliberately NOT patched here — Python's own stdlib `logging` module
+    # calls `time.time_ns()` internally on every `LogRecord` construction
+    # (logging/__init__.py), completely unrelated to the decision path this
+    # guard targets, and `strategy.on_stop()` logs during this same replay.
+    # Patching it turns an unrelated stdlib call into a hard failure, which is
+    # not a genuine wall-clock leak in OUR code — infeasible here, consistent
+    # with "best-effort ... where feasible".
+    monkeypatch.setattr(time, "perf_counter", _raise_time_leak)
+    monkeypatch.setattr(time, "monotonic_ns", _raise_time_leak)
+    monkeypatch.setattr(time, "gmtime", _raise_time_leak)
+    monkeypatch.setattr(time, "localtime", _raise_time_leak)
     _patch_loaded_datetime_now(monkeypatch)
 
     result = run_replay_loop(

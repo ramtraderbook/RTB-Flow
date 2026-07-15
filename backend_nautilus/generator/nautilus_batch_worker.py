@@ -66,7 +66,7 @@ def _fetch_run_row(conn: sqlite3.Connection, run_id: str) -> dict | None:
 
 
 def _mark_run_in_progress(conn: sqlite3.Connection, run_id: str) -> None:
-    now = datetime.now(timezone.utc).isoformat()
+    now = datetime.now(timezone.utc).isoformat()  # wall-clock-ok: DB run-status timestamp, not a decision/indicator value
     conn.execute(
         "UPDATE generator_runs SET status = 'in_progress', updated_at = ? WHERE run_id = ?",
         (now, run_id),
@@ -75,7 +75,7 @@ def _mark_run_in_progress(conn: sqlite3.Connection, run_id: str) -> None:
 
 
 def _mark_run_failed(conn: sqlite3.Connection, run_id: str, error_msg: str) -> None:
-    now = datetime.now(timezone.utc).isoformat()
+    now = datetime.now(timezone.utc).isoformat()  # wall-clock-ok: DB run-status timestamp, not a decision/indicator value
     try:
         conn.execute(
             """
@@ -99,7 +99,7 @@ def _save_results(
     fitness_results: list,
     elapsed_seconds: float,
 ) -> None:
-    now = datetime.now(timezone.utc).isoformat()
+    now = datetime.now(timezone.utc).isoformat()  # wall-clock-ok: DB run-status timestamp, not a decision/indicator value
     total_passed = sum(1 for r in fitness_results if r.passes_filters)
     total_failed = len(fitness_results) - total_passed
 
@@ -372,7 +372,7 @@ def _run(run_id: str, db_path: str, cache_dir: str) -> None:
     )
 
     conn = _open_db(db_path)
-    t0 = time.monotonic()
+    t0 = time.monotonic()  # wall-clock-ok: outer subprocess elapsed-time telemetry, not a decision/indicator value
 
     try:
         # ── 1. Read run config ────────────────────────────────────────────────
@@ -616,7 +616,7 @@ def _run(run_id: str, db_path: str, cache_dir: str) -> None:
         # a clear failure reason — never silently omitted.
         fitness_results.extend(skipped_fitness_results)
 
-        elapsed = time.monotonic() - t0
+        elapsed = time.monotonic() - t0  # wall-clock-ok: outer subprocess elapsed-time telemetry, not a decision/indicator value
 
         # ── 6. Persist to DB ──────────────────────────────────────────────────
         _save_results(conn, run_id, fitness_results, elapsed)

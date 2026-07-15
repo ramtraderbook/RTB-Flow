@@ -3,6 +3,10 @@ import sys
 import types
 
 from scripts.run_fidelity_gates import (
+    BASE_GATE_ARGS,
+    GATE_BY_PATTERN,
+    NIGHTLY_CI_DESELECT,
+    NIGHTLY_EXTRA_ARGS,
     PROJECT_ROOT,
     _apply_characterization_gate,
     _ensure_project_root_on_sys_path,
@@ -10,6 +14,7 @@ from scripts.run_fidelity_gates import (
     _gate_result,
     _pytest_args_for_scope,
     _run_nightly_characterization,
+    _selected_gates,
     _summarize_characterization,
 )
 
@@ -63,8 +68,111 @@ def test_pytest_args_for_scope_adds_nightly_characterization_skeleton_only():
     assert "backend_nautilus/tests/test_parity_ci_gate.py" in args
     assert "backend_nautilus/tests/test_native_parity_multiday.py" in args
     assert "backend_nautilus/tests/test_native_parity_second_strategy.py" not in args
-    # Nightly runs the planner-parity matrix — it must NOT be deselected.
-    assert "--deselect" not in args
+    # Nightly still runs the (fixture-backed) planner-parity matrix and
+    # engine-path-dependency cells — those must NOT be deselected.
+    assert not any("::test_planner_parity_matrix" in a for a in args)
+    assert not any("::test_engine_path_dependency_vs_full_parity" in a for a in args)
+
+
+def test_nightly_scope_deselects_only_the_missing_2026_03_19_data_cell():
+    # FIX-5 (JD Ronda 2 — nightly trigger mitigation): nightly wires the FULL
+    # test_actor_planner_parity.py file (BASE_GATE_ARGS, no dynamic deselect
+    # outside "pr" scope) — every cell except this one has committed fixture
+    # data (2026-03-04/2026-03-10) and genuinely runs on a data-free CI
+    # runner. Only the depth-activation determinism cell (needs non-committed
+    # 2026-03-19 aggTrades) is excluded, and ONLY that one — a broader
+    # deselect would silently widen untested surface.
+    args = _pytest_args_for_scope("nightly")
+
+    assert (
+        "backend_nautilus/tests/test_actor_planner_parity.py::"
+        "test_momentum_long_depth_activation_runs_deterministically"
+        in NIGHTLY_CI_DESELECT
+    )
+    deselected = {
+        args[i + 1] for i, a in enumerate(args) if a == "--deselect" and i + 1 < len(args)
+    }
+    assert (
+        "backend_nautilus/tests/test_actor_planner_parity.py::"
+        "test_momentum_long_depth_activation_runs_deterministically"
+        in deselected
+    )
+    # Exactly one deselect in nightly scope — no broader exclusion crept in.
+    assert len(deselected) == 1
+
+
+def test_pr_scope_wires_bounded_bitexact_determinism_smoke_gate():
+    # FIX-6 (JD Ronda 2): the fixture-backed, bounded bit-exact determinism
+    # node id must run on every PR, not just nightly — it was previously
+    # nightly-only and nothing ever triggered nightly, so it never ran in CI.
+    args = _pytest_args_for_scope("pr")
+
+    assert any(
+        "test_backtest_determinism.py::"
+        "TestBacktestDeterminism::test_smoke_determinism_x3" in a
+        for a in args
+    )
+    # The slower/unbounded node ids in the same file must stay out of PR scope.
+    assert not any("test_full_day_determinism_x3" in a for a in args)
+    assert not any("test_multi_day_cross_day_determinism_x3" in a for a in args)
+
+
+def test_nightly_scope_does_not_duplicate_the_pr_bitexact_smoke_node_id():
+    # test_smoke_determinism_x3 now lives in BASE_GATE_ARGS (included in both
+    # scopes) — NIGHTLY_EXTRA_ARGS must not re-list it, or nightly would run
+    # the same bounded backtest twice for no benefit.
+    smoke_node_id = (
+        "backend_nautilus/tests/test_backtest_determinism.py::"
+        "TestBacktestDeterminism::test_smoke_determinism_x3"
+    )
+    assert smoke_node_id in BASE_GATE_ARGS
+    assert smoke_node_id not in NIGHTLY_EXTRA_ARGS
+    # The cross-day node id stays nightly-only (not fast enough to duplicate
+    # into every PR run, and not required for the PR-time bit-exact guarantee).
+    cross_day_node_id = (
+        "backend_nautilus/tests/test_backtest_determinism.py::"
+        "TestBacktestDeterminism::test_multi_day_cross_day_determinism_x3"
+    )
+    assert cross_day_node_id in NIGHTLY_EXTRA_ARGS
+    assert cross_day_node_id not in BASE_GATE_ARGS
+
+
+def test_pr_scope_wires_coverage_matrix_gate():
+    # FIX-7 (JD Ronda 2): coverage_matrix.py is pure-unit/data-free (~1s, 18
+    # tests) and was a dead gate — present on disk, never wired into either
+    # scope, so it never ran in CI and the funding_*/oi_*/liq_* partial
+    # lock-in it guards was never actually enforced.
+    args = _pytest_args_for_scope("pr")
+
+    assert "backend_nautilus/tests/test_coverage_matrix.py" in args
+
+
+def test_determinism_bitexact_and_coverage_honesty_gate_names_are_distinct():
+    # Guards the exact dict-key-collision failure mode called out in the
+    # GATE_BY_PATTERN comments: two DIFFERENT test files must never map to
+    # the SAME gate name, or _per_gate_status would let one file's per-line
+    # status silently overwrite the other's in the result dict.
+    assert GATE_BY_PATTERN["test_backtest_determinism.py"] == "determinism_bitexact"
+    assert GATE_BY_PATTERN["test_coverage_matrix.py"] == "coverage_honesty"
+    assert GATE_BY_PATTERN["test_determinism_nautilus_fill.py"] == "determinism"
+    # All three gate names distinct from each other.
+    names = {
+        GATE_BY_PATTERN["test_backtest_determinism.py"],
+        GATE_BY_PATTERN["test_coverage_matrix.py"],
+        GATE_BY_PATTERN["test_determinism_nautilus_fill.py"],
+    }
+    assert len(names) == 3
+
+
+def test_selected_gates_for_pr_scope_include_new_gate_names():
+    args = _pytest_args_for_scope("pr")
+    gates = _selected_gates(args)
+
+    assert "determinism_bitexact" in gates
+    assert "coverage_honesty" in gates
+    # Existing "determinism" gate (test_determinism_nautilus_fill.py) still
+    # selected too — the two coexist without collapsing into one key.
+    assert "determinism" in gates
 
 
 def test_summarize_characterization_keeps_untested_non_blocking():
