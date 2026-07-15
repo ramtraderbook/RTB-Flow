@@ -350,7 +350,7 @@ def build_nautilus_cache(
         actor_plan=actor_plan_metadata,
     )
     total_cached, total_ticks = 0, 0
-    t0 = _time.monotonic()
+    t0 = _time.monotonic()  # wall-clock-ok: perf telemetry, not a decision-path timestamp
     report = CacheBuildReport(days_attempted=len(all_days))
 
     for chunk_idx, chunk in enumerate(chunks):
@@ -582,7 +582,7 @@ def build_nautilus_cache(
                 ),
             )
 
-    elapsed = _time.monotonic() - t0
+    elapsed = _time.monotonic() - t0  # wall-clock-ok: perf telemetry, not a decision-path timestamp
     report.elapsed_seconds = elapsed
     if verbose:
         print(f"\nDone. {total_cached} day(s) in {elapsed:.1f}s | {total_ticks:,} ticks")

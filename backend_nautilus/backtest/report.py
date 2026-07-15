@@ -36,7 +36,7 @@ class ReportGenerator:
         """Genera reporte completo y guarda archivos. Retorna path del directorio."""
 
         # Crear directorio de resultados
-        ts = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+        ts = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")  # wall-clock-ok: filesystem/report naming timestamp, not decision path
         safe_name = strategy_name.replace(" ", "_").lower()
         result_dir = os.path.join(
             self.config.output_dir,
