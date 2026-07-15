@@ -327,6 +327,49 @@ class BuildChunkResult:
         )
 
 
+def _chunk_fully_cached_with_matching_warmup(
+    storage: "CacheStorage",  # noqa: F821 — imported lazily inside _build_chunk
+    cached_keys: list,
+    *,
+    expected_warmup_days: int,
+    expected_chunk_start_day: str,
+) -> bool:
+    """WU3 (cribado-cache-hardening) chunk-level skip-guard predicate.
+
+    Returns True only when EVERY key in *cached_keys* exists, is readable
+    (not corrupt), AND its stored build-provenance metadata
+    (``warmup_days``/``chunk_start_day``) matches the CURRENTLY REQUESTED
+    chunk's values.
+
+    Warmup is a build-provenance property, not part of ``CacheKey``'s
+    filename identity (``code_hash``/``actor_plan_hash``/``execution_mode``/
+    ``engine_order_hash`` only — see design.md Decision 2, option (b)). Two
+    builds of the same day/code_hash/actor_plan_hash but DIFFERENT
+    ``--warmup-days`` must therefore NOT be silently treated as
+    interchangeable by the skip-guard (cache-key-integrity spec, "Warmup
+    Days Are Part of Cache Artifact Identity").
+
+    A legacy artifact that predates this metadata (missing ``warmup_days``/
+    ``chunk_start_day`` keys entirely) also fails the comparison —
+    fail-closed: rebuild rather than silently trust an unlabeled artifact.
+
+    Pure function, no Nautilus engine import — this is deliberately called
+    from ``_build_chunk`` BEFORE any heavy engine import, so the whole
+    skip-guard decision stays sys-py testable.
+    """
+    for key in cached_keys:
+        if not storage.exists(key) or storage._is_corrupt(storage._path_for(key)):
+            return False
+        metadata = storage.load_metadata_only(key)
+        if metadata is None:
+            return False
+        if metadata.get("warmup_days") != expected_warmup_days:
+            return False
+        if metadata.get("chunk_start_day") != expected_chunk_start_day:
+            return False
+    return True
+
+
 def _build_chunk(
     chunk_days: list[tuple[str, int]],
     save_from_day: str,
@@ -411,13 +454,21 @@ def _build_chunk(
         # silently mistaken for complete coverage. This reuses the same
         # readability primitive as check_integrity() (DRY) and does NOT impose
         # any warmup/schema minimum — readability only.
-        all_cached = all(
-            storage.exists(k) and not storage._is_corrupt(storage._path_for(k))
-            for k in cached_keys
+        #
+        # WU3 (cribado-cache-hardening): readability alone is not enough —
+        # the stored artifact's warmup_days/chunk_start_day metadata must
+        # also match THIS chunk's requested values, or a differently-warmed
+        # artifact (e.g. an operator re-running with --warmup-days 30
+        # without any code change) would be silently reused as "current".
+        all_cached = _chunk_fully_cached_with_matching_warmup(
+            storage,
+            cached_keys,
+            expected_warmup_days=chunk_warmup_count,
+            expected_chunk_start_day=chunk_days[0][0],
         )
         if all_cached:
             if args.verbose:
-                print(f"  [skip] All {len(save_dates)} save-day(s) already cached — skipping engine build")
+                print(f"  [skip] All {len(save_dates)} save-day(s) already cached (matching warmup) — skipping engine build")
             return BuildChunkResult()
     # ── end skip guard ────────────────────────────────────────────────────────
 

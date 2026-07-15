@@ -823,6 +823,33 @@ class CacheStorage:
             metadata=dict(data.get("metadata") or {}),
         )
 
+    def load_metadata_only(self, key: CacheKey) -> dict[str, Any] | None:
+        """Read only the stored ``metadata`` dict for *key*, without unpacking snapshots.
+
+        WU3 (cribado-cache-hardening): a cheap, read-only alternative to
+        ``load()``/``load_strict()`` for skip-guards that only need to
+        compare build-provenance metadata (e.g. ``warmup_days``/
+        ``chunk_start_day``) before deciding whether an existing artifact is
+        safe to treat as "already cached" — see the chunk-level warmup
+        skip-guard in ``scripts/build_cache_nautilus.py``. Deliberately
+        read-only: it does not reconstruct ``RegistrySnapshot`` objects and
+        therefore does not touch ``CACHE_SCHEMA_VERSION`` or any write path.
+
+        Returns ``None`` for missing/stale/corrupt artifacts — same
+        no-hard-reject contract as ``load()``.
+        """
+        path = self._path_for(key)
+        if not path.exists():
+            return None
+        try:
+            data = self._read_raw(path)
+            stored_key = self._raw_key(data, key)
+        except Exception:
+            return None
+        if self._stale_fields(key, stored_key):
+            return None
+        return dict(data.get("metadata") or {})
+
     def load(self, key: CacheKey) -> DayCache | None:
         """Load a canonical artifact, returning None for missing/stale/corrupt cache.
 
