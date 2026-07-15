@@ -1620,8 +1620,15 @@ def _resolve_warmup_gating(
 
     Returns one of:
       - ``_WARMUP_GATE_NO_METADATA``: ``chunk_start_day`` is ``None`` (legacy
-        cache or a cache miss under the resolved context) — caller must fail
-        closed (``WarmupMismatchError``) unless explicitly overridden.
+        cache or a cache miss under the resolved context), **or**
+        ``chunk_start_day > date_from`` (FIX 4, JD round-1, both judges:
+        IMPOSSIBLE for a valid cache — a chunk can't start after one of its
+        own member days, so this can only be corrupt/tampered metadata;
+        folding it into the legit-cold-start branch below was inconsistent
+        with ``spot_check_day_against_fresh``, which raises ``SpotCheckError``
+        for the same condition — fail-closed here instead, non-crashing) —
+        caller must fail closed (``WarmupMismatchError``) unless explicitly
+        overridden.
       - ``_WARMUP_GATE_NO_PRECEDING_WARMUP``: ``chunk_start_day == date_from``
         (chunk 0 / cold start) — no mismatch, proceed without a warmup-matched
         replay.
@@ -1631,7 +1638,9 @@ def _resolve_warmup_gating(
     """
     if chunk_start_day is None:
         return _WARMUP_GATE_NO_METADATA
-    if chunk_start_day >= date_from:
+    if chunk_start_day > date_from:
+        return _WARMUP_GATE_NO_METADATA
+    if chunk_start_day == date_from:
         return _WARMUP_GATE_NO_PRECEDING_WARMUP
     return _WARMUP_GATE_WARMUP_MATCHED_REPLAY
 
@@ -1741,6 +1750,13 @@ def compare_entry_times(
     data_dir = Path(data_dir)
 
     # ── Cache-eval path (compat, hard-restricted — see docstring) ──────────
+    # FIX 3 (JD round-1, Judge A, confirmed): symbol/imbalance_warmup_* must
+    # be threaded through here too — without them the evaluator resolves its
+    # OWN default CacheContext (symbol="btcusdt", imbalance_warmup_enabled=
+    # False), which mismatches an imbalance-built cache's actor_plan_hash and
+    # CacheKey lookup MISSES cleanly before the threaded resolution below
+    # (_resolve_chunk_start_day / _assert_single_chunk_range, which already
+    # received these params) even matters.
     _, cached_metrics, cached_strategy = evaluate_from_nautilus_cache(
         strategy_name=strategy_name,
         date_from=date_from,
@@ -1751,6 +1767,9 @@ def compare_entry_times(
         slippage_pct=slippage_pct,
         strategies_dir=strategies_dir,
         cache_dir=cache_dir,
+        symbol=symbol,
+        imbalance_warmup_enabled=imbalance_warmup_enabled,
+        imbalance_warmup_lookback_days=imbalance_warmup_lookback_days,
         verbose=False,
     )
     cache_entry_times = _entry_times_from_strategy(cached_strategy)
@@ -1833,6 +1852,30 @@ def compare_entry_times(
     warmup_mismatch = _warmup_gate != _WARMUP_GATE_NO_PRECEDING_WARMUP
     _warmup_metadata_missing = _warmup_gate == _WARMUP_GATE_NO_METADATA
 
+    # FIX 2 (JD round-1, Judge A, confirmed): the multi-chunk hazard is
+    # ORTHOGONAL to warmup_mismatch — a chunk-0-anchored day gives
+    # chunk_start_day == date_from, so _WARMUP_GATE_NO_PRECEDING_WARMUP /
+    # warmup_mismatch=False, which used to skip this guard entirely (it lived
+    # ONLY inside `if warmup_mismatch and fresh_lane == "engine":` below). A
+    # multi-chunk range starting at a chunk-0 day would then silently certify
+    # parity against a wrong continuous-replay baseline for the later days
+    # (base code caught this via the old any-warmup>0 trigger, which the new
+    # boundary-based trigger no longer trips on chunk 0). Hoisted here so it
+    # runs whenever the requested range spans more than one day
+    # (date_from != date_to) on the engine fresh lane, INDEPENDENT of
+    # warmup_mismatch. Single-day ranges (date_from == date_to — the shipped
+    # --verify-parity canary) are unaffected: this is a no-op for them, same
+    # as before.
+    if fresh_lane == "engine" and date_from != date_to:
+        _assert_single_chunk_range(
+            cache_dir=cache_dir,
+            symbol=symbol,
+            date_from=date_from,
+            date_to=date_to,
+            imbalance_warmup_enabled=imbalance_warmup_enabled,
+            imbalance_warmup_lookback_days=imbalance_warmup_lookback_days,
+        )
+
     # JD-R3-002 FIX 2: before failing closed, try to give the fresh lane a
     # WARMUP-MATCHED replay instead — replay the resolved ``chunk_start_day``
     # window through the fresh engine lane first. This makes the comparison
@@ -1843,20 +1886,6 @@ def compare_entry_times(
     # no warmup-replay parameter and keeps the old fail-closed behavior.
     warmup_start_date: str | None = None
     if warmup_mismatch and fresh_lane == "engine":
-        # JD-A-004: fail-closed BEFORE trusting a warmup-matched replay if the
-        # requested range spans more than one build-time cache chunk — see
-        # MultiChunkRangeError docstring. Must run first: a multi-chunk range
-        # would otherwise silently pass the single-chunk warmup match below
-        # and get reported as a trusted result for days it does not actually
-        # cover.
-        _assert_single_chunk_range(
-            cache_dir=cache_dir,
-            symbol=symbol,
-            date_from=date_from,
-            date_to=date_to,
-            imbalance_warmup_enabled=imbalance_warmup_enabled,
-            imbalance_warmup_lookback_days=imbalance_warmup_lookback_days,
-        )
         if _warmup_gate == _WARMUP_GATE_WARMUP_MATCHED_REPLAY:
             warmup_start_date = chunk_start_day
             _log.info(

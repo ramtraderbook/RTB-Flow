@@ -45,7 +45,11 @@ from typing import Any
 
 _SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 PROJECT_ROOT = os.path.dirname(_SCRIPT_DIR)
-NAUTILUS_ROOT = "C:/Users/ramir/Desktop/RTB-Flow-v1.0"
+# FIX 7 (JD round-1, SUGGESTION, Judge A, confirmed): derived from the repo
+# root (not hardcoded to a single developer's clone path) — same fix WU1
+# already applied to build_cache_nautilus.py's sibling NAUTILUS_ROOT, applied
+# here for consistency. NAUTILUS_ROOT and PROJECT_ROOT are the same checkout.
+NAUTILUS_ROOT = PROJECT_ROOT
 
 for _p in [NAUTILUS_ROOT, PROJECT_ROOT]:
     if _p in sys.path:

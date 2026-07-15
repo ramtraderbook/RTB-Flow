@@ -71,10 +71,28 @@ def test_decision_ignores_warmup_days_flag() -> None:
 
 
 def test_chunk_start_after_date_from_is_not_a_preceding_warmup() -> None:
-    """Defensive: chunk_start_day > date_from cannot happen for a valid
-    cache (a chunk can't start after one of its own member days), but the
-    pure decision function must still resolve it the same as == (>=
-    comparison) rather than crash or mis-flag it as a warmup-matched-replay
-    case (that would try to replay a NEGATIVE-length window)."""
+    """FIX 4 (JD round-1, both judges, confirmed): chunk_start_day > date_from
+    cannot happen for a valid cache (a chunk can't start after one of its own
+    member days) — it can only be corrupt/tampered metadata. The old `>=`
+    comparison folded this into _WARMUP_GATE_NO_PRECEDING_WARMUP (treated as
+    a legit cold start), inconsistent with spot_check_day_against_fresh,
+    which raises SpotCheckError for the same condition. The pure decision
+    function must now fail closed (_WARMUP_GATE_NO_METADATA — forces the
+    WarmupMismatchError/allow_warmup_mismatch path) instead of silently
+    treating it as a legit cold start or crashing."""
     decision = _resolve_warmup_gating(chunk_start_day="2026-03-15", date_from="2026-03-10")
+    assert decision == _WARMUP_GATE_NO_METADATA
+
+
+def test_chunk_start_equals_date_from_is_still_no_preceding_warmup() -> None:
+    """chunk_start_day == date_from (chunk 0 / genuine cold start) must stay
+    _WARMUP_GATE_NO_PRECEDING_WARMUP — only the strict > case changed."""
+    decision = _resolve_warmup_gating(chunk_start_day="2026-03-10", date_from="2026-03-10")
     assert decision == _WARMUP_GATE_NO_PRECEDING_WARMUP
+
+
+def test_chunk_start_before_date_from_is_still_warmup_matched_replay() -> None:
+    """chunk_start_day < date_from must stay _WARMUP_GATE_WARMUP_MATCHED_REPLAY
+    — only the > case changed."""
+    decision = _resolve_warmup_gating(chunk_start_day="2026-02-24", date_from="2026-03-10")
+    assert decision == _WARMUP_GATE_WARMUP_MATCHED_REPLAY

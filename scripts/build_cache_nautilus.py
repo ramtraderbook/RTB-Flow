@@ -354,19 +354,20 @@ class BuildChunkResult:
         )
 
 
-def _chunk_fully_cached_with_matching_warmup(
+def _day_cached_with_matching_warmup(
     storage: "CacheStorage",  # noqa: F821 — imported lazily inside _build_chunk
-    cached_keys: list,
+    key: "CacheKey",  # noqa: F821 — imported lazily inside _build_chunk
     *,
     expected_warmup_days: int,
     expected_chunk_start_day: str,
 ) -> bool:
-    """WU3 (cribado-cache-hardening) chunk-level skip-guard predicate.
+    """WU3+FIX1 (cribado-cache-hardening, JD round-1) per-day skip-guard predicate.
 
-    Returns True only when EVERY key in *cached_keys* exists, is readable
-    (not corrupt), AND its stored build-provenance metadata
-    (``warmup_days``/``chunk_start_day``) matches the CURRENTLY REQUESTED
-    chunk's values.
+    Returns True only when *key*'s artifact exists, is readable (not
+    corrupt), its stored build-provenance metadata (``warmup_days``/
+    ``chunk_start_day``) matches the CURRENTLY REQUESTED chunk's values, AND
+    it is NOT a dead day (bars closed but every published value empty/None
+    — see ``is_dead_day``).
 
     Warmup is a build-provenance property, not part of ``CacheKey``'s
     filename identity (``code_hash``/``actor_plan_hash``/``execution_mode``/
@@ -380,19 +381,81 @@ def _chunk_fully_cached_with_matching_warmup(
     ``chunk_start_day`` keys entirely) also fails the comparison —
     fail-closed: rebuild rather than silently trust an unlabeled artifact.
 
+    FIX 1 / FIX 5 (JD round-1, confirmed CRITICAL/WARNING): this is the ONE
+    shared predicate used by BOTH the chunk-level guard
+    (``_chunk_fully_cached_with_matching_warmup``, called per-day below) AND
+    the per-day save-skip guard in ``_build_chunk`` — previously the per-day
+    save-skip only checked ``exists``/``not _is_corrupt`` and ignored warmup
+    metadata entirely, so a stale-warmup day that the chunk-level guard
+    correctly forced a rebuild for was then re-skipped at save time (the
+    freshly-replayed day was discarded and the stale artifact kept — a false
+    "Done" with a non-convergent replay loop). Folding ``NOT is_dead_day(...)``
+    in here also means a dead-but-readable artifact (WU5 aliveness gate) is
+    never treated as valid coverage by ANY skip-guard: it gets rebuilt, which
+    either heals it (transient failure) or fails loud again via the WU5
+    build-time gate (persistently dead) — either way the build converges
+    instead of silently skipping the dead day forever.
+
     Pure function, no Nautilus engine import — this is deliberately called
     from ``_build_chunk`` BEFORE any heavy engine import, so the whole
-    skip-guard decision stays sys-py testable.
+    skip-guard decision stays sys-py testable. Uses ``storage.load()``
+    (not just ``load_metadata_only()``) once the cheap metadata checks pass,
+    since ``is_dead_day`` needs the actual snapshot payload — this is still
+    plain file IO, no engine dependency.
+
+    DEFERRED (JD round-1, Judge A #4, known limitation — NOT fixed here):
+    this predicate deliberately does NOT check the ``warmup_degraded``
+    metadata flag (True when a chunk seeded cold because a warmup-day
+    parquet was missing — see ``warmup_days_achieved``/``warmup_degraded``
+    below in ``_build_chunk``). A naive "rebuild if warmup_degraded" fix
+    would cause a NON-CONVERGENT rebuild loop when the warmup data is
+    PERMANENTLY missing (e.g. OI history before feb-13, which Binance's
+    ~30-day window makes irrecoverable) — every rebuild attempt would again
+    seed cold and again flag degraded, forever. Remediation for a
+    permanently-degraded chunk is ``--force`` once the underlying data
+    becomes available (or an explicit operator acknowledgment) — not an
+    automatic skip-guard rebuild.
+    """
+    if not storage.exists(key) or storage._is_corrupt(storage._path_for(key)):
+        return False
+    metadata = storage.load_metadata_only(key)
+    if metadata is None:
+        return False
+    if metadata.get("warmup_days") != expected_warmup_days:
+        return False
+    if metadata.get("chunk_start_day") != expected_chunk_start_day:
+        return False
+    from backend_nautilus.backtest.cache import is_dead_day  # noqa: PLC0415 — kept lazy for parity with the rest of this module's engine-free imports
+
+    day_cache = storage.load(key)
+    if day_cache is None:
+        return False
+    if is_dead_day(day_cache.snapshots):
+        return False
+    return True
+
+
+def _chunk_fully_cached_with_matching_warmup(
+    storage: "CacheStorage",  # noqa: F821 — imported lazily inside _build_chunk
+    cached_keys: list,
+    *,
+    expected_warmup_days: int,
+    expected_chunk_start_day: str,
+) -> bool:
+    """WU3 (cribado-cache-hardening) chunk-level skip-guard predicate.
+
+    Returns True only when EVERY key in *cached_keys* satisfies
+    ``_day_cached_with_matching_warmup`` (FIX 1, JD round-1: extracted so the
+    chunk-level guard and the per-day save-skip guard share ONE predicate —
+    see that function's docstring).
     """
     for key in cached_keys:
-        if not storage.exists(key) or storage._is_corrupt(storage._path_for(key)):
-            return False
-        metadata = storage.load_metadata_only(key)
-        if metadata is None:
-            return False
-        if metadata.get("warmup_days") != expected_warmup_days:
-            return False
-        if metadata.get("chunk_start_day") != expected_chunk_start_day:
+        if not _day_cached_with_matching_warmup(
+            storage,
+            key,
+            expected_warmup_days=expected_warmup_days,
+            expected_chunk_start_day=expected_chunk_start_day,
+        ):
             return False
     return True
 
@@ -741,7 +804,25 @@ def _build_chunk(
                 # report matches the facade (build_nautilus_cache) and never
                 # under-reports coverage on a re-run over a partially-cached range.
                 # A corrupt-but-present file falls through to a rebuild.
-                if not args.force and storage.exists(key) and not storage._is_corrupt(storage._path_for(key)):
+                #
+                # FIX 1 (JD round-1, CRITICAL, both judges, confirmed): this
+                # used to be a bare exists()/not-corrupt check that ignored
+                # warmup metadata entirely — a day the chunk-level guard
+                # (_chunk_fully_cached_with_matching_warmup, above) correctly
+                # decided to rebuild because its stored warmup_days/
+                # chunk_start_day did NOT match this chunk's request would
+                # still be silently RE-SKIPPED here after being freshly
+                # replayed, discarding the fresh result and keeping the stale
+                # artifact (false "Done" + non-convergent replay loop). Now
+                # uses the SAME shared per-day predicate as the chunk-level
+                # guard (also folds in FIX 5's dead-day check — a
+                # dead-but-readable artifact must not be skipped either).
+                if not args.force and _day_cached_with_matching_warmup(
+                    storage,
+                    key,
+                    expected_warmup_days=chunk_warmup_count,
+                    expected_chunk_start_day=chunk_days[0][0],
+                ):
                     if args.verbose:
                         print(f"  [{day_str}] Already cached, skipping")
                     result.days_cached += 1
