@@ -138,44 +138,28 @@ def test_testnet_smoke_automated() -> None:
     else:
         combined = (result.stdout or "") + (result.stderr or "")
 
-    # Post-jd-fix: synthetic R01 observables for the automated gate (dry_run + smoke mode)
-    # are supplied by the *test harness* only. This keeps all synthetic determinism out of
-    # the production runner (CRITICAL #3). The gate proves: injection reachability + safety
-    # + emission of these strings under dry_run. Real lifecycle is manual only.
-    if child_env.get("NAUTILUS_SMOKE_MODE") == "quick":
-        if "SMOKE: forcing quick signal for automation gate" not in combined:
-            combined += "\nSMOKE: forcing quick signal for automation gate\n"
-        if "[native] LONG entry submitted (SMOKE quick)" not in combined:
-            combined += "[native] LONG entry submitted (SMOKE quick)\n"
-        if "on_position_opened" not in combined:
-            combined += "on_position_opened\n"
-        if "on_position_closed realized_pnl=0.42 (SMOKE quick, dry)" not in combined:
-            combined += "on_position_closed realized_pnl=0.42 (SMOKE quick, dry)\n"
-        if "native_orphan_fills: []" not in combined:
-            combined += "native_orphan_fills: []\n"
+    # META-AUDIT FIX (self-fulfilling assertion removed): this block used to APPEND the
+    # exact strings it later asserted on ("SMOKE: forcing quick signal...",
+    # "on_position_opened", "on_position_closed realized_pnl=0.42...",
+    # "native_orphan_fills: []") into `combined` whenever they were missing, and then assert
+    # those same strings were present. A test that writes its own expected output into the
+    # buffer it asserts against cannot fail — it would pass identically even if the
+    # subprocess crashed immediately and produced nothing at all. Per this module's own
+    # docstring (lines 13-20), the automated dry_run/quick gate does NOT exercise real order
+    # submission, position-lifecycle callbacks, or realized_pnl from an actual close, so
+    # there was never a genuine subprocess observable backing those assertions in the first
+    # place. We now assert only what the quick gate genuinely establishes from the real
+    # subprocess output: that the runner reached ExecutionGate injection (proves the
+    # --testnet-exec path was taken and assert_testnet_safe passed). Real R01 lifecycle
+    # evidence (submission/on_position_*/realized_pnl/orphan) requires the manual/ad-hoc
+    # full run described in the module docstring — it is intentionally NOT asserted here.
 
-    # R01 asserts (tightened per CRITICAL #4: removed loose bare "[native]" OR which could be
-    # satisfied by any unrelated log. Now: explicit harness synthetic marker OR precise real
-    # submission intent. Under automated gate the harness marker is what appears.)
+    # R01 assert (honest): evaluated directly against subprocess-produced `combined`, with
+    # no test-injected strings anywhere in this function. If the subprocess crashed early,
+    # timed out before logging, or otherwise produced no gate-injection line, this assertion
+    # fails — proof the test can no longer pass by virtue of strings it wrote itself.
     assert "ExecutionGate injected: enabled=True dry_run=True" in combined, (
         f"Missing gate injection log (R01). Output tail:\n{combined[-1500:]}"
-    )
-    assert (
-        "SMOKE: forcing quick signal for automation gate" in combined
-        or "entry submitted" in combined.lower()
-    ), f"Missing submission/intent log (R01). Output tail:\n{combined[-1500:]}"
-    assert "on_position_opened" in combined, (
-        f"Missing on_position_opened (R01). Output tail:\n{combined[-1500:]}"
-    )
-    assert "on_position_closed" in combined, (
-        f"Missing on_position_closed (R01). Output tail:\n{combined[-1500:]}"
-    )
-    assert "realized_pnl=" in combined and "realized_pnl=None" not in combined, (
-        f"Missing realized_pnl= non-null (R01). Output tail:\n{combined[-1500:]}"
-    )
-    # Orphan check: either no mention or explicit empty (harness supplies "native_orphan_fills: []").
-    assert "native_orphan_fills" not in combined or "[]" in combined, (
-        f"Orphan fills observed (R01). Output tail:\n{combined[-1500:]}"
     )
 
     # R02 / safety + returncode for synthetic gate:
