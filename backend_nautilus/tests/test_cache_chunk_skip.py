@@ -52,8 +52,24 @@ def _make_args(cache_dir: str, force: bool = False, verbose: bool = False) -> ar
     )
 
 
-def _write_stub_cache_file(cache_dir: Path, date: str) -> None:
-    """Write a valid canonical cache file for the given date so storage.exists() returns True."""
+def _write_stub_cache_file(
+    cache_dir: Path,
+    date: str,
+    *,
+    warmup_days: int = 0,
+    chunk_start_day: str | None = None,
+) -> None:
+    """Write a valid canonical cache file for the given date so storage.exists() returns True.
+
+    WU3/FIX1 (JD round-1): the skip-guard predicate
+    (``_day_cached_with_matching_warmup``) now also requires the stored
+    artifact's ``warmup_days``/``chunk_start_day`` metadata to match the
+    CURRENTLY REQUESTED chunk's values — exactly what a real build writes
+    (``scripts/build_cache_nautilus.py`` ``_build_chunk``, the
+    ``metadata={...}`` block passed to ``DayCache``). Defaults here
+    (``warmup_days=0``, ``chunk_start_day=date``) mirror a single-day,
+    no-warmup chunk — the scenario every caller in this file uses.
+    """
     from backend_nautilus.backtest.cache import (
         CacheStorage,
         CacheKey,
@@ -75,7 +91,15 @@ def _write_stub_cache_file(cache_dir: Path, date: str) -> None:
         RegistrySnapshot(timestamp_ms=1_710_028_800_000 + i * 300_000, values={"x": float(i)})
         for i in range(3)
     ]
-    day = DayCache(key=key, snapshots=snaps, total_ticks=1000)
+    day = DayCache(
+        key=key,
+        snapshots=snaps,
+        total_ticks=1000,
+        metadata={
+            "warmup_days": warmup_days,
+            "chunk_start_day": chunk_start_day if chunk_start_day is not None else date,
+        },
+    )
     storage = CacheStorage(cache_dir)
     storage.save(day)
 
