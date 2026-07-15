@@ -447,7 +447,7 @@ class MultiPeriodVWAPCalculator:
         if any(v is not None for v in [
             self.vwap_weekly, self.vwap_monthly, self.vwap_semiannual, self.vwap_annual,
         ]):
-            self._initialized_at = datetime.now(timezone.utc)
+            self._initialized_at = datetime.now(timezone.utc)  # wall-clock-ok: legacy/live REST init helper (initialize), out of Tier 2a scope
             logger.info(
                 "VWAP multiperiodo inicializado: semanal=%.2f, mensual=%.2f, "
                 "semestral=%.2f, anual=%.2f",
@@ -486,7 +486,7 @@ class MultiPeriodVWAPCalculator:
         self.vwap_semiannual, self._sd_semiannual = self._calc_deque_with_sd(self._klines_semiannual)
         self.vwap_annual, self._sd_annual = self._calc_deque_with_sd(self._klines_annual)
         if any(v is not None for v in [self.vwap_semiannual, self.vwap_annual]):
-            self._initialized_at = datetime.now(timezone.utc)
+            self._initialized_at = datetime.now(timezone.utc)  # wall-clock-ok: legacy/live REST cache-load helper (load_from_cached_klines), out of Tier 2a scope
             logger.info(
                 "VWAP multiperiodo cargado desde caché SQLite: semestral=%.2f, anual=%.2f",
                 self.vwap_semiannual or 0,

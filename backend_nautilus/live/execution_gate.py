@@ -121,6 +121,7 @@ class ExecutionGate:
           1. not enabled           → block "disabled"
           2. _tripped              → block "kill_switch_triggered"
           3. non-finite money input → block "non_finite_input" (fail-closed)
+          3b. non-positive notional/leverage → block "non_positive_input" (fail-closed)
           4. kill-switch check     → latch + block "kill_switch_triggered"
           5. symbol not in whitelist → block "symbol_not_allowed"
           6. leverage > max        → block "leverage_exceeded"
@@ -161,6 +162,20 @@ class ExecutionGate:
         ):
             _log.warning(
                 "[gate] Entry blocked — reason=non_finite_input symbol=%s",
+                symbol,
+            )
+            return False
+
+        # 3b. Sign guard — the upper-bound cap checks below (steps 6-7) only
+        # compare with `>`, so a NEGATIVE (or zero) notional_usdt/leverage
+        # would sail past both caps (e.g. notional_usdt=-1e9 is never
+        # "> max_position_usdt") and reach order submission. A zero/negative
+        # order size or a non-positive leverage is never a legitimate risk
+        # input — reject it outright, fail-closed, mirroring the finiteness
+        # guard's style. Never log the actual values here either.
+        if notional_usdt <= 0 or leverage <= 0:
+            _log.warning(
+                "[gate] Entry blocked — reason=non_positive_input symbol=%s",
                 symbol,
             )
             return False

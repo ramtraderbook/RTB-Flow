@@ -8,7 +8,6 @@ from scripts.run_fidelity_gates import (
     _ensure_project_root_on_sys_path,
     _environment_metadata,
     _gate_result,
-    _has_pytest_skips,
     _pytest_args_for_scope,
     _run_nightly_characterization,
     _summarize_characterization,
@@ -146,9 +145,96 @@ def test_gate_result_fails_on_pytest_error():
     assert summary["untested_gates"] == []
 
 
-def test_has_pytest_skips_detects_summary_only():
-    assert _has_pytest_skips("7 passed in 10s") is False
-    assert _has_pytest_skips("6 passed, 1 skipped in 10s") is True
+def test_gate_result_flags_xpass_as_untested_not_passed():
+    # xfail-blindness regression guard: an XPASS line (an @xfail test that
+    # unexpectedly passed) must never silently promote a gate to "passed",
+    # even alongside genuine PASSED lines in the same file.
+    output = (
+        "backend_nautilus/tests/test_no_wall_clock_backtest_paths.py::test_a PASSED [ 50%]\n"
+        "backend_nautilus/tests/test_no_wall_clock_backtest_paths.py::test_b XPASS [100%]\n"
+        "\n"
+        "====== 1 passed, 1 xpassed in 5.0s ======\n"
+    )
+    exit_code, summary = _gate_result(0, output, ["wall_clock"])
+
+    assert exit_code == 1
+    assert summary["gate_status"] == "failed"
+    assert summary["failed_gates"] == []
+    assert summary["untested_gates"] == ["wall_clock"]
+
+
+def test_gate_result_flags_xfail_as_untested_not_passed():
+    # A lingering XFAIL on a gate file is also flagged, not treated as a clean
+    # pass — same conservative rule as SKIPPED.
+    output = (
+        "backend_nautilus/tests/test_determinism_nautilus_fill.py::test_a PASSED [ 50%]\n"
+        "backend_nautilus/tests/test_determinism_nautilus_fill.py::test_b XFAIL [100%]\n"
+        "\n"
+        "====== 1 passed, 1 xfailed in 5.0s ======\n"
+    )
+    exit_code, summary = _gate_result(0, output, ["determinism"])
+
+    assert exit_code == 1
+    assert summary["gate_status"] == "failed"
+    assert summary["failed_gates"] == []
+    assert summary["untested_gates"] == ["determinism"]
+
+
+def test_gate_result_still_fails_a_real_failure_alongside_xpass():
+    # FAILED/ERROR must still take priority over XFAIL/XPASS classification.
+    output = (
+        "backend_nautilus/tests/test_no_wall_clock_backtest_paths.py::test_a FAILED [ 50%]\n"
+        "backend_nautilus/tests/test_no_wall_clock_backtest_paths.py::test_b XPASS [100%]\n"
+        "\n"
+        "====== 1 failed, 1 xpassed in 5.0s ======\n"
+    )
+    exit_code, summary = _gate_result(1, output, ["wall_clock"])
+
+    assert exit_code == 1
+    assert summary["gate_status"] == "failed"
+    assert summary["failed_gates"] == ["wall_clock"]
+
+
+def test_gate_result_ignores_unmapped_file_skip():
+    # An UNMAPPED file (in pytest_args but with no GATE_BY_PATTERN entry, e.g.
+    # test_level_rejection_parity.py) that pytest.skips must NOT fail the
+    # gate — its skip line doesn't match any selected gate's pattern, so
+    # _per_gate_status never sees it, and there is no coarse whole-output
+    # fallback anymore. A PASSED mapped gate alongside it must still be
+    # reported clean (exit 0 / gate_status=passed). This is the exact CI
+    # false-red this test guards against (JD fix round 1, FIX-1).
+    output = (
+        "backend_nautilus/tests/test_no_wall_clock_backtest_paths.py::test_a PASSED [ 50%]\n"
+        "backend_nautilus/tests/test_some_unmapped_file.py::test_z SKIPPED [100%]\n"
+        "\n"
+        "====== 1 passed, 1 skipped in 5.0s ======\n"
+    )
+    exit_code, summary = _gate_result(0, output, ["wall_clock"])
+
+    assert exit_code == 0
+    assert summary == {
+        "gate_status": "passed",
+        "failed_gates": [],
+        "untested_gates": [],
+    }
+
+
+def test_gate_result_testnet_smoke_skip_is_green():
+    # R03 contract: for the testnet_smoke gate, "skipped" (keys absent in
+    # this CI run) is explicitly green/passed.
+    output = (
+        "backend_nautilus/tests/test_testnet_smoke.py::test_a SKIPPED [100%]\n"
+        "\n"
+        "====== 1 skipped in 1.0s ======\n"
+    )
+    exit_code, summary = _gate_result(0, output, ["testnet_smoke"])
+
+    assert exit_code == 0
+    assert summary == {
+        "gate_status": "passed",
+        "failed_gates": [],
+        "untested_gates": [],
+    }
 
 
 def test_apply_characterization_gate_fails_when_structural_cell_fails():

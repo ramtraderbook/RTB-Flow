@@ -468,6 +468,100 @@ class TestExecutionGateLeverage:
         )
 
 
+class TestExecutionGateSignGuard:
+    """Fail-closed sign guard (step 3b): the upper-bound cap checks (steps
+    6-7) only use `>`, so a NEGATIVE notional_usdt/leverage would otherwise
+    sail past both caps and reach order submission. Regression coverage for
+    that defense-in-depth gap."""
+
+    def test_negative_notional_blocks_entry(self) -> None:
+        from backend_nautilus.live.execution_gate import ExecutionGate
+        gate = ExecutionGate(
+            enabled=True,
+            dry_run=False,
+            max_position_usdt=500.0,
+            max_daily_loss_usdt=50.0,
+            session_start_equity=500.0,
+        )
+        result = gate.allow_entry(
+            symbol="BTCUSDT-PERP.BINANCE",
+            notional_usdt=-100.0,
+            leverage=5,
+            current_equity=500.0,
+        )
+        assert result is False
+
+    def test_zero_notional_blocks_entry(self) -> None:
+        from backend_nautilus.live.execution_gate import ExecutionGate
+        gate = ExecutionGate(
+            enabled=True,
+            dry_run=False,
+            max_position_usdt=500.0,
+            max_daily_loss_usdt=50.0,
+            session_start_equity=500.0,
+        )
+        result = gate.allow_entry(
+            symbol="BTCUSDT-PERP.BINANCE",
+            notional_usdt=0.0,
+            leverage=5,
+            current_equity=500.0,
+        )
+        assert result is False
+
+    def test_negative_leverage_blocks_entry(self) -> None:
+        from backend_nautilus.live.execution_gate import ExecutionGate
+        gate = ExecutionGate(
+            enabled=True,
+            dry_run=False,
+            max_position_usdt=500.0,
+            max_daily_loss_usdt=50.0,
+            session_start_equity=500.0,
+        )
+        result = gate.allow_entry(
+            symbol="BTCUSDT-PERP.BINANCE",
+            notional_usdt=100.0,
+            leverage=-5,
+            current_equity=500.0,
+        )
+        assert result is False
+
+    def test_zero_leverage_blocks_entry(self) -> None:
+        from backend_nautilus.live.execution_gate import ExecutionGate
+        gate = ExecutionGate(
+            enabled=True,
+            dry_run=False,
+            max_position_usdt=500.0,
+            max_daily_loss_usdt=50.0,
+            session_start_equity=500.0,
+        )
+        result = gate.allow_entry(
+            symbol="BTCUSDT-PERP.BINANCE",
+            notional_usdt=100.0,
+            leverage=0,
+            current_equity=500.0,
+        )
+        assert result is False
+
+    def test_positive_notional_and_leverage_still_allows_entry(self) -> None:
+        """No regression: a legitimate positive case still passes all gates."""
+        from backend_nautilus.live.execution_gate import ExecutionGate
+        gate = ExecutionGate(
+            enabled=True,
+            dry_run=False,
+            max_position_usdt=500.0,
+            max_daily_loss_usdt=50.0,
+            session_start_equity=500.0,
+            max_leverage=10,
+        )
+        result = gate.allow_entry(
+            symbol="BTCUSDT-PERP.BINANCE",
+            notional_usdt=100.0,
+            leverage=5,
+            current_equity=500.0,
+        )
+        assert result is True
+
+
 class TestPartialCloseTripsKillSwitch:
     """F-B2 (RONDA 2): a large realized loss booked entirely on a partial
     close (TP1/TP2 leg) must trip the kill-switch promptly via

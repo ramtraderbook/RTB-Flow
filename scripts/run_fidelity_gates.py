@@ -37,10 +37,41 @@ BASE_GATE_ARGS = [
     # a test file that only runs if invoked by hand. ~11s wall — cheap enough for the
     # fast PR gate, no nightly-only deferral needed.
     "backend_nautilus/tests/test_cribado_batch_parallel_equivalence.py",
+    # Fail-loud sim-time guard: pure unit tests (no data/replay), ~1.2s wall. Was a
+    # DEAD GATE — the file existed and passed locally forever but was never in this
+    # list, so it never ran in CI.
+    "backend_nautilus/tests/test_missing_sim_time_fail_loud.py",
+    # G2 signal-parity cache regression guard (compare_entry_times / cache_verify.py
+    # "THE REAL GUARD for evaluator-lane/parity bugs (like G1)"). Wired as the
+    # SPECIFIC node id (not the whole file) — this test is fully data-free — it
+    # drives _build_strategy_context/_feed_snapshot with two synthetic in-memory
+    # snapshots, no aggTrades/fixture data required, ~1.6s wall. Was a DEAD GATE
+    # for the same reason as above. The file's second test class
+    # (TestRealDataSignalParity) hardcodes a machine-local, non-portable
+    # strategies_dir path and pytest.skips everywhere else — wiring the whole
+    # file (rather than this node id) would skip-poison the gate in NIGHTLY
+    # scope too (that class was only deselected in PR scope, not nightly), so
+    # it is intentionally NOT collected from this list in any scope.
+    "backend_nautilus/tests/test_cache_signal_parity.py::"
+    "test_g1_stale_none_would_diverge_cache_signal_from_fresh_replay",
+    # Meta-guard against this exact "dead gate" regression class recurring: asserts
+    # every fidelity-critical test file is wired into BASE_GATE_ARGS/NIGHTLY_EXTRA_ARGS.
+    "backend_nautilus/tests/test_fidelity_gate_wiring.py",
 ]
 # Task 2.1 slice: nightly widens only to the existing import-safe characterization skeleton.
 NIGHTLY_EXTRA_ARGS = [
     "backend_nautilus/tests/test_native_parity_multiday.py",
+    # Bit-exact determinism suite (fixture-runnable): same config + same data
+    # must produce bit-exact same trades/metrics. Only the BOUNDED node ids —
+    # test_smoke_determinism_x3 (~single-day) and
+    # test_multi_day_cross_day_determinism_x3 (spans the two committed
+    # fixture days) — run here, ~46s wall combined. The full-day node id
+    # (test_full_day_determinism_x3) is intentionally NOT wired: it can take
+    # ~30min x3 (3x full-day native replays), too slow even for nightly.
+    "backend_nautilus/tests/test_backtest_determinism.py::"
+    "TestBacktestDeterminism::test_smoke_determinism_x3",
+    "backend_nautilus/tests/test_backtest_determinism.py::"
+    "TestBacktestDeterminism::test_multi_day_cross_day_determinism_x3",
 ]
 # Parity/replay gate files whose @slow tests are nightly-only: each does full-day
 # replay(s) and/or depends on local-only data (no committed fixtures), so on CI they
@@ -92,6 +123,16 @@ GATE_BY_PATTERN = {
     "test_execution_quality_metrics.py": "bracket_regression",
     "test_latency_model.py": "bracket_regression",
     "test_cribado_batch_parallel_equivalence.py": "cribado_parallel_fidelity",
+    "test_missing_sim_time_fail_loud.py": "sim_time_fail_loud",
+    "test_cache_signal_parity.py": "signal_parity_cache",
+    "test_fidelity_gate_wiring.py": "gate_wiring_meta",
+    # Distinct gate name (not reusing "determinism", already owned by
+    # test_determinism_nautilus_fill.py in BASE_GATE_ARGS): both files' node
+    # ids can be simultaneously selected in nightly scope, and
+    # _per_gate_status keys its result dict by gate name, so two patterns
+    # sharing one gate name would let the later-processed pattern's per-line
+    # status silently overwrite the earlier one's.
+    "test_backtest_determinism.py": "determinism_bitexact",
 }
 
 
@@ -220,6 +261,14 @@ def _per_gate_status(output: str, gates: list[str]) -> dict[str, str]:
     the gate's filename pattern).  The conservative rule: if *any* test in a
     gate's file was SKIPPED, the gate is 'skipped' (untested), not 'passed'.
     This ensures a partially-run gate is never promoted to VALIDATED.
+
+    xfail-blindness fix: XPASS (an ``@xfail`` test that unexpectedly passed) and
+    XFAIL lines are treated the SAME as SKIPPED — never as a clean PASSED. An
+    XPASS can mask a regression that silently made a "known-broken" assertion
+    start passing for the wrong reason, and neither XFAIL nor XPASS should be
+    able to promote a gate to VALIDATED on their own. Checked BEFORE the PASSED
+    branch so a gate with genuine passes alongside an XFAIL/XPASS line still
+    gets flagged, matching how SKIPPED is already handled.
     """
     result: dict[str, str] = {}
     for pattern, gate in GATE_BY_PATTERN.items():
@@ -228,13 +277,15 @@ def _per_gate_status(output: str, gates: list[str]) -> dict[str, str]:
         lines = [line for line in output.splitlines() if pattern in line]
         if any(" FAILED" in line or " ERROR" in line for line in lines):
             result[gate] = "failed"
-        elif any(" PASSED" in line for line in lines) and not any(
-            " SKIPPED" in line for line in lines
+        elif any(
+            " SKIPPED" in line or " XFAIL" in line or " XPASS" in line
+            for line in lines
         ):
-            result[gate] = "passed"
-        elif any(" SKIPPED" in line for line in lines):
-            # Any skip present (even alongside passes) → gate partially untested
+            # Any skip/xfail/xpass present (even alongside passes) → gate
+            # partially untested/flagged, never silently promoted to passed.
             result[gate] = "skipped"
+        elif any(" PASSED" in line for line in lines):
+            result[gate] = "passed"
         else:
             # No output lines for this gate — not collected, treat as untested
             result[gate] = "skipped"
@@ -273,11 +324,6 @@ def _environment_metadata() -> dict:
     if version:
         metadata["nautilus_trader_version"] = str(version)
     return metadata
-
-
-def _has_pytest_skips(output: str) -> bool:
-    """Return True if pytest output summary indicates any tests were skipped."""
-    return "skipped" in output.lower()
 
 
 def _gate_result(returncode: int, output: str, gates: list[str]) -> tuple[int, dict]:
