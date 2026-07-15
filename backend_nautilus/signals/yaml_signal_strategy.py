@@ -1993,8 +1993,14 @@ class YAMLSignalStrategy(Strategy):
         # still working (not yet filled/rejected/canceled) when aggTrade goes
         # critically stale beyond the watchdog's threshold. Harmless bookkeeping
         # in backtest (never read there — the watchdog itself is live_mode-gated).
+        # NOTE: submit_order() above can dispatch OrderDenied/OrderRejected
+        # SYNCHRONOUSLY (see the block below), whose callback already ran
+        # _rollback_tentative_native_entry and set `_pending_native_entry=None`.
+        # Guard the stash on `_pending_native_entry is not None` so a
+        # sync-denied/rejected entry does not raise "NoneType does not support
+        # item assignment" here (regression fix).
         _entry_cid = getattr(order, "client_order_id", None)
-        if _entry_cid is not None:
+        if _entry_cid is not None and self._pending_native_entry is not None:
             if hasattr(_entry_cid, "value"):
                 _entry_cid = _entry_cid.value
             self._pending_native_entry["client_order_id"] = str(_entry_cid)
