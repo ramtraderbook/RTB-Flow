@@ -256,25 +256,44 @@ def _strip_nondeterministic(obj):
     return obj
 
 
+def _canonical_json(obj) -> str:
+    """Serialize a JSON-decoded object to its canonical bit-exact text form.
+
+    Comparing DECODED Python objects with `==`/`!=` is NOT bit-exact: Python
+    equality collapses `0.0 == -0.0` (True), `1 == 1.0` (True), etc. — so a
+    signed-zero or int/float-type divergence would silently pass. Comparing
+    the CANONICAL serialized form instead distinguishes them: `json.dumps`
+    round-trips floats via `repr()`, so `json.dumps(0.0)` == "0.0" while
+    `json.dumps(-0.0)` == "-0.0", and `json.dumps(1)` == "1" while
+    `json.dumps(1.0)` == "1.0". `sort_keys=True` makes dict key order
+    irrelevant to the comparison (two dicts with the same content but
+    different insertion order must still compare equal).
+    """
+    return json.dumps(obj, sort_keys=True, ensure_ascii=False)
+
+
 def _assert_bit_exact(run_a: dict, run_b: dict, label: str) -> None:
     """Bit-exact equality across metrics.json + trades.json + equity.json.
 
-    NOT rounded. The project's fidelity law is bit-exact determinism (same
-    code + same data + same config -> bit-exact metrics) — round(x, 6) would
-    silently pass a sub-1e-6 float divergence, and comparing only aggregate
+    NOT rounded, and NOT decoded-object `==` (see `_canonical_json`). The
+    project's fidelity law is bit-exact determinism (same code + same data +
+    same config -> bit-exact metrics) — round(x, 6) would silently pass a
+    sub-1e-6 float divergence, decoded-object `==` would silently pass a
+    0.0-vs-(-0.0) or 1-vs-1.0 divergence, and comparing only aggregate
     metrics would silently pass a per-trade reordering/price-shift that nets
     to the same aggregate. Two genuinely identical runs of the SAME code+
-    data+config produce bit-identical JSON floats (Python's json module
-    round-trips floats via `repr()`, so any bit-level difference changes the
-    serialized text); if they don't, that IS the determinism bug this gate
-    exists to catch — do not weaken this assertion to make a real divergence
-    pass.
+    data+config produce bit-identical canonical JSON text; if they don't,
+    that IS the determinism bug this gate exists to catch — do not weaken
+    this assertion to make a real divergence pass.
     """
     metrics_a = _strip_nondeterministic(run_a["metrics"])
     metrics_b = _strip_nondeterministic(run_b["metrics"])
-    if metrics_a != metrics_b:
+    metrics_a_json = _canonical_json(metrics_a)
+    metrics_b_json = _canonical_json(metrics_b)
+    if metrics_a_json != metrics_b_json:
         diverging = sorted(
-            k for k in metrics_a.keys() & metrics_b.keys() if metrics_a[k] != metrics_b[k]
+            k for k in metrics_a.keys() & metrics_b.keys()
+            if _canonical_json(metrics_a[k]) != _canonical_json(metrics_b[k])
         )
         raise AssertionError(
             f"Determinism violation ({label}): metrics.json differs\n"
@@ -285,7 +304,7 @@ def _assert_bit_exact(run_a: dict, run_b: dict, label: str) -> None:
         )
 
     trades_a, trades_b = run_a["trades"], run_b["trades"]
-    assert trades_a == trades_b, (
+    assert _canonical_json(trades_a) == _canonical_json(trades_b), (
         f"Determinism violation ({label}): trades.json (per-trade sequence) differs — "
         f"a reordering or price/time shift that nets to the same aggregate metrics "
         f"was caught by the full per-trade bit-exact comparison.\n"
@@ -293,9 +312,35 @@ def _assert_bit_exact(run_a: dict, run_b: dict, label: str) -> None:
     )
 
     equity_a, equity_b = run_a["equity"], run_b["equity"]
-    assert equity_a == equity_b, (
+    assert _canonical_json(equity_a) == _canonical_json(equity_b), (
         f"Determinism violation ({label}): equity.json (equity curve) differs bit-exact."
     )
+
+
+def _deterministic_keys(metrics: dict) -> dict:
+    """Extract the trade-determining SUBSET from a flat metrics.json dict.
+
+    NOT the bit-exact determinism gate (see `_assert_bit_exact` above, which
+    compares the FULL metrics+trades+equity bundle with no rounding). This
+    helper exists for the dependency-plan-vs-full-plan PARITY tests in
+    test_actor_planner_parity.py, where two DIFFERENT actor plans (dependency
+    subset vs full canonical) must agree on the trades they'd produce — a
+    rounded subset of the trade-determining keys is the correct comparison
+    there, since the two plans may compute intermediate indicator values via
+    different code paths with negligible float noise while still being
+    considered equivalent for promotion purposes. Do not use this to check
+    same-code/same-data/same-config determinism — use `_assert_bit_exact`.
+    """
+    return {
+        "total_trades": metrics["total_trades"],
+        "total_pnl": round(metrics["total_pnl"], 6),
+        "total_pnl_pct": round(metrics["total_pnl_pct"], 6),
+        "winners": metrics["winners"],
+        "losers": metrics["losers"],
+        "win_rate": round(metrics["win_rate"], 6),
+        "final_capital": round(metrics["final_capital"], 6),
+        "total_fees": round(metrics.get("total_fees", 0), 6),
+    }
 
 
 class TestBacktestDeterminism:
@@ -320,6 +365,16 @@ class TestBacktestDeterminism:
         _assert_bit_exact(run1, run2, "run1 vs run2")
         _assert_bit_exact(run2, run3, "run2 vs run3")
         assert run1["metrics"]["validation_status"] == "VALIDATED"
+        # Non-vacuity guard: a 0-trade run would make the bit-exact comparison
+        # above trivially pass (three empty trade lists are "identical" but
+        # prove nothing about determinism of the actual trading logic). The
+        # diagnostic strategy on 2026-03-10 is known to trade (see
+        # test_native_event_lifecycle, which asserts the same >= 1 on the
+        # same strategy/day/max_ticks).
+        assert run1["metrics"]["total_trades"] >= 1, (
+            "Determinism smoke test ran 0 trades — comparison is vacuous, "
+            "not a real determinism proof"
+        )
 
     @pytest.mark.slow
     def test_full_day_determinism_x3(self):
@@ -445,3 +500,45 @@ class TestBacktestDeterminism:
         assert "Loaded" not in stdout, (
             "Without --verbose, stdout must not contain 'Loaded ... trades'"
         )
+
+
+class TestAssertBitExactCanonicalSerialization:
+    """Unit tests proving `_assert_bit_exact` is truly bit-exact (FIX-4).
+
+    Fast, no subprocess/backtest run — exercises the comparator directly on
+    synthetic run bundles (the {"metrics", "trades", "equity"} shape produced
+    by `_run_backtest_full`). Decoded-object `==` collapses `0.0 == -0.0` and
+    `1 == 1.0`; canonical-JSON comparison must NOT.
+    """
+
+    @staticmethod
+    def _bundle(metrics: dict) -> dict:
+        return {"metrics": metrics, "trades": [], "equity": []}
+
+    def test_signed_zero_divergence_fails(self):
+        """metrics differing only by 0.0 vs -0.0 must FAIL (decoded `==` would pass)."""
+        run_a = self._bundle({"total_pnl": 0.0})
+        run_b = self._bundle({"total_pnl": -0.0})
+        assert 0.0 == -0.0  # sanity: decoded Python equality collapses this
+        with pytest.raises(AssertionError):
+            _assert_bit_exact(run_a, run_b, "signed-zero")
+
+    def test_int_vs_float_divergence_fails(self):
+        """metrics differing only by 1 (int) vs 1.0 (float) must FAIL (decoded `==` would pass)."""
+        run_a = self._bundle({"winners": 1})
+        run_b = self._bundle({"winners": 1.0})
+        assert 1 == 1.0  # sanity: decoded Python equality collapses this
+        with pytest.raises(AssertionError):
+            _assert_bit_exact(run_a, run_b, "int-vs-float")
+
+    def test_identical_bundles_pass(self):
+        """Two genuinely identical bundles must PASS."""
+        metrics = {
+            "total_trades": 3,
+            "total_pnl": 12.345678,
+            "winners": 2,
+            "losers": 1,
+        }
+        run_a = self._bundle(dict(metrics))
+        run_b = self._bundle(dict(metrics))
+        _assert_bit_exact(run_a, run_b, "identical")  # must not raise
