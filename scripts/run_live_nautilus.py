@@ -1840,8 +1840,18 @@ class RealReconciliationRefusedError(RuntimeError):
     best-effort diagnostic snapshot, and hard-exit instead."""
 
 
-def _read_real_portfolio_position(node: Any, instrument_id: Any) -> Optional[dict]:
+def _read_real_portfolio_position(
+    node: Any, instrument_id: Any, *, raise_on_error: bool = False
+) -> Optional[dict]:
     """Best-effort read of the real venue portfolio position for `instrument_id`.
+
+    `raise_on_error` (WU-F fix, G2): by default this function NEVER raises (a
+    read error returns None, so a boot-time reconcile can apply its policy
+    without crashing). But the POST-connect Case-1 check must distinguish a
+    genuine "confirmed flat" from a "read failed" — a swallowed error reported
+    as flat is a FALSE ASSURANCE to the operator. When `raise_on_error=True`
+    the read propagates the underlying exception so the caller can classify it
+    as a read failure (warn, do not claim flat) rather than a positive flat.
 
     IMPORTANT LIMITATION (root cause behind the mainnet refuse-to-arm policy):
     this is called BEFORE `node.run()`, and Nautilus's venue/account
@@ -1879,6 +1889,10 @@ def _read_real_portfolio_position(node: Any, instrument_id: Any) -> Optional[dic
             return None
         return {"side": side, "qty": qty, "avg_price": avg_price}
     except Exception as exc:
+        if raise_on_error:
+            # G2 post-connect path: propagate so the caller can report a READ
+            # FAILURE (warn) instead of misclassifying it as a confirmed flat.
+            raise
         log.warning("Could not read real portfolio position: %s — treating as unknown/flat", exc)
         return None
 
@@ -2058,7 +2072,15 @@ def _run_post_connect_position_check(
 
     read_error = False
     try:
-        venue_position = _read_real_portfolio_position(node, instrument_id)
+        # raise_on_error=True (G2 WU-F fix): _read_real_portfolio_position
+        # otherwise swallows EVERY read error into None, which the decision
+        # function classifies as "confirmed_flat" — a FALSE ASSURANCE from a
+        # check whose whole job is catching an untracked open position. Propagate
+        # so a genuine read failure is reported as read_error (warn, never claim
+        # flat, never block).
+        venue_position = _read_real_portfolio_position(
+            node, instrument_id, raise_on_error=True
+        )
     except Exception as exc:
         log.warning("Post-connect venue-position check: venue read failed: %s", exc)
         venue_position = None
@@ -4095,6 +4117,11 @@ class _StalePositionWatchdogThread(threading.Thread):
         # longer reports a pending entry (resolved via fill/rollback).
         self._entry_cancel_in_flight: bool = False
         self.entry_cancel_fired_count: int = 0
+        self.entry_cancel_error_count: int = 0
+        # WU-F fix: wall time the current entry-cancel was scheduled, for the
+        # confirm-timeout re-arm (mirror of the flatten branch) so a cancel that
+        # was submitted but never resolved the pending entry retries.
+        self._entry_cancel_since_wall_s: Optional[float] = None
         # G1 (JD RONDA 2 re-audit): mirror the flatten watcher's G10
         # pending→confirm→timeout so a SUBMITTED-but-not-confirmed flatten is
         # not treated as done. Unlike the operator-driven flatten watcher, on
@@ -4167,6 +4194,38 @@ class _StalePositionWatchdogThread(threading.Thread):
             )
             self.last_result = "error"
             self.last_error = str(exc)
+
+    def _run_entry_cancel_and_capture(self) -> None:
+        """Runs on the event-loop thread (scheduled via call_soon_threadsafe).
+
+        WU-F fix (JD RONDA 2 re-audit): retry parity with the flatten branch for
+        the G4 defensive entry-cancel. `cancel_pending_native_entry()` returns
+        True only when a cancel was actually SUBMITTED; it returns False (and the
+        strategy-side helper clears its OWN guard) when `cancel_order()` raised
+        or the entry already resolved. Without this wrapper, a raised
+        `cancel_order()` left the WATCHDOG's `_entry_cancel_in_flight` latched
+        True with the entry still pending — no retry ever, the exact hole G4
+        claims to close. Here: on False (or a raise), release the watchdog guard
+        so the next poll re-fires while the entry is still pending+stale."""
+        try:
+            submitted = bool(self._strategy.cancel_pending_native_entry())
+        except Exception as exc:
+            submitted = False
+            self.entry_cancel_error_count += 1
+            self._log.error(
+                "cancel_pending_native_entry() raised during defensive "
+                "entry-cancel — clearing the in-flight guard to RETRY on the "
+                "next poll (errors=%d): %s",
+                self.entry_cancel_error_count, exc, exc_info=True,
+            )
+        if submitted:
+            self.last_result = "entry_cancel_pending"
+            self.last_error = None
+        else:
+            # Not submitted → the watchdog guard must not stay latched.
+            self._entry_cancel_in_flight = False
+            self._entry_cancel_since_wall_s = None
+            self.last_result = "entry_cancel_noop"
 
     def _check_pending_confirmation(self) -> None:
         """G1: poll for terminal confirmation of a PENDING defensive flatten.
@@ -4267,6 +4326,7 @@ class _StalePositionWatchdogThread(threading.Thread):
             # No entry in flight — re-arm the entry-cancel idempotency guard so
             # a FUTURE stuck entry can trigger a fresh defensive cancel.
             self._entry_cancel_in_flight = False
+            self._entry_cancel_since_wall_s = None
 
         if not has_confirmed_position and not has_pending_entry:
             # Flat, nothing pending — nothing to protect. Re-arm the flatten
@@ -4282,9 +4342,25 @@ class _StalePositionWatchdogThread(threading.Thread):
             # tick while the position stays open (async fill takes time).
             return False
         if has_pending_entry and self._entry_cancel_in_flight:
-            # A defensive entry-cancel is already scheduled/in-flight for this
-            # stale episode — do not spam cancel_order() every poll tick.
-            return False
+            # WU-F fix: confirm-timeout re-arm (mirror of the flatten branch). A
+            # cancel that was SUBMITTED but never resolved the pending entry
+            # (e.g. the venue rejected the cancel async) would otherwise latch
+            # the watchdog off. If the entry is STILL pending confirm_timeout_s
+            # after the cancel was scheduled, release the guard so we re-fire.
+            since = self._entry_cancel_since_wall_s
+            if since is not None and (time.time() - since) > self.confirm_timeout_s:
+                self._entry_cancel_in_flight = False
+                self._entry_cancel_since_wall_s = None
+                self._log.warning(
+                    "Defensive pending-entry cancel unconfirmed after %.0fs — "
+                    "entry still pending; RETRYING on this poll.",
+                    self.confirm_timeout_s,
+                )
+                # fall through to re-fire below (age re-checked next)
+            else:
+                # A defensive entry-cancel is already scheduled/in-flight for
+                # this stale episode — do not spam cancel_order() every poll.
+                return False
 
         # JD RONDA 2 (F-A4): measure staleness age in the watchdog's OWN
         # wall-clock domain, never `wall_now - exchange_ts` (a local-clock offset
@@ -4329,7 +4405,7 @@ class _StalePositionWatchdogThread(threading.Thread):
             )
             try:
                 self._node.kernel.loop.call_soon_threadsafe(
-                    self._strategy.cancel_pending_native_entry
+                    self._run_entry_cancel_and_capture
                 )
             except Exception as exc:
                 self._log.warning(
@@ -4342,6 +4418,7 @@ class _StalePositionWatchdogThread(threading.Thread):
                 return False
 
             self._entry_cancel_in_flight = True
+            self._entry_cancel_since_wall_s = time.time()
             self.entry_cancel_fired_count += 1
             return True
 

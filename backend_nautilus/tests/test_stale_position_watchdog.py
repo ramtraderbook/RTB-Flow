@@ -668,3 +668,41 @@ class TestG4StalePendingEntryCancel:
         assert watchdog.entry_cancel_fired_count == 0
         assert watchdog.last_result == "schedule_failed"
         assert watchdog._entry_cancel_in_flight is False, "must remain retryable"
+
+
+class TestG4EntryCancelRetry:
+    """WU-F fix (JD RONDA 2 re-audit): the entry-cancel branch must retry when
+    the cancel did not actually submit (cancel_pending_native_entry() returned
+    False, e.g. cancel_order() raised) — mirroring the flatten branch's
+    exception-retry. Exercised via _run_entry_cancel_and_capture DIRECTLY to
+    model the async dispatch ordering (the wrapper runs AFTER check_once has
+    already set _entry_cancel_in_flight=True)."""
+
+    def test_noop_return_clears_guard_for_retry(self):
+        strategy = _make_strategy(live_mode=True, pending_entry={"client_order_id": "O-1"})
+        strategy.cancel_pending_native_entry = lambda: False  # did not submit
+        watchdog = _watchdog(_make_node(), strategy)
+        watchdog._entry_cancel_in_flight = True  # post-schedule state
+        watchdog._run_entry_cancel_and_capture()
+        assert watchdog._entry_cancel_in_flight is False  # re-armed → retry
+        assert watchdog.last_result == "entry_cancel_noop"
+
+    def test_submitted_keeps_guard_armed(self):
+        strategy = _make_strategy(live_mode=True, pending_entry={"client_order_id": "O-1"})
+        strategy.cancel_pending_native_entry = lambda: True  # submitted
+        watchdog = _watchdog(_make_node(), strategy)
+        watchdog._entry_cancel_in_flight = True
+        watchdog._run_entry_cancel_and_capture()
+        assert watchdog._entry_cancel_in_flight is True  # awaiting confirmation
+        assert watchdog.last_result == "entry_cancel_pending"
+
+    def test_raise_clears_guard_and_counts(self):
+        strategy = _make_strategy(live_mode=True, pending_entry={"client_order_id": "O-1"})
+        def _boom():
+            raise RuntimeError("venue unreachable")
+        strategy.cancel_pending_native_entry = _boom
+        watchdog = _watchdog(_make_node(), strategy)
+        watchdog._entry_cancel_in_flight = True
+        watchdog._run_entry_cancel_and_capture()
+        assert watchdog._entry_cancel_in_flight is False  # re-armed → retry
+        assert watchdog.entry_cancel_error_count == 1

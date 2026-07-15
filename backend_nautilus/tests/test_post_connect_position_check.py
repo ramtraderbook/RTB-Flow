@@ -106,7 +106,7 @@ def test_run_check_blocks_gate_on_confirmed_untracked_open_position(monkeypatch,
     strategy = _make_strategy(gate=gate)
     node = MagicMock()
 
-    monkeypatch.setattr(runner, "_read_real_portfolio_position", lambda n, iid: OPEN_POS)
+    monkeypatch.setattr(runner, "_read_real_portfolio_position", lambda n, iid, **kw: OPEN_POS)
 
     with caplog.at_level(logging.CRITICAL):
         runner._run_post_connect_position_check(node, strategy, "BTCUSDT-PERP.BINANCE", FRESH_START)
@@ -122,7 +122,7 @@ def test_run_check_flat_venue_is_noop_gate_untouched(monkeypatch):
     strategy = _make_strategy(gate=gate)
     node = MagicMock()
 
-    monkeypatch.setattr(runner, "_read_real_portfolio_position", lambda n, iid: None)
+    monkeypatch.setattr(runner, "_read_real_portfolio_position", lambda n, iid, **kw: None)
 
     runner._run_post_connect_position_check(node, strategy, "BTCUSDT-PERP.BINANCE", FRESH_START)
 
@@ -156,7 +156,7 @@ def test_run_check_never_raises_when_no_gate_configured(monkeypatch, caplog):
     strategy = _make_strategy(gate=None)
     node = MagicMock()
 
-    monkeypatch.setattr(runner, "_read_real_portfolio_position", lambda n, iid: OPEN_POS)
+    monkeypatch.setattr(runner, "_read_real_portfolio_position", lambda n, iid, **kw: OPEN_POS)
 
     with caplog.at_level(logging.CRITICAL):
         runner._run_post_connect_position_check(node, strategy, "BTCUSDT-PERP.BINANCE", FRESH_START)
@@ -170,7 +170,7 @@ def test_run_check_tracked_position_is_noop_gate_untouched(monkeypatch):
     strategy = _make_strategy(gate=gate, current_position={"side": "LONG"})
     node = MagicMock()
 
-    monkeypatch.setattr(runner, "_read_real_portfolio_position", lambda n, iid: OPEN_POS)
+    monkeypatch.setattr(runner, "_read_real_portfolio_position", lambda n, iid, **kw: OPEN_POS)
 
     runner._run_post_connect_position_check(node, strategy, "BTCUSDT-PERP.BINANCE", FRESH_START)
 
