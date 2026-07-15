@@ -405,11 +405,13 @@ def _build_chunk(
     unconditionally.
     """
     from backend_nautilus.backtest.cache import (
+        CacheDeadDayError,
         CacheStorage,
         CacheKey,
         DayCache,
         RegistrySnapshot,
         actor_plan_with_imbalance_warmup,
+        is_dead_day,
         resolve_nautilus_cache_context,
     )
     from backend_nautilus.backtest.actor_planner import full_actor_plan
@@ -731,6 +733,22 @@ def _build_chunk(
                         print(f"  [{day_str}] Already cached, skipping")
                     result.days_cached += 1
                 else:
+                    # WU5 (CR-7): semantic non-emptiness / aliveness gate —
+                    # BEFORE persisting, reject a day whose bars closed but
+                    # every published value is empty/None (total actor
+                    # failure or wiring bug). Mirrors CacheStorage.load_strict's
+                    # symmetric load-time gate (shared is_dead_day predicate,
+                    # DRY, no drift). Raising here aborts the chunk the same
+                    # way a replay failure does — the artifact is never
+                    # written, days already saved before this stay valid.
+                    if is_dead_day(day_cache.snapshots):
+                        raise CacheDeadDayError(
+                            "Dead nautilus_native cache day detected at build "
+                            f"time: date={day_str} cache_dir={args.cache_dir} "
+                            f"snapshot_count={len(day_cache.snapshots)} — bars "
+                            "closed but every published value is empty/None. "
+                            "Build aborted for this chunk; artifact NOT persisted."
+                        )
                     storage.save(day_cache)
                     result.days_cached += 1
 

@@ -134,6 +134,25 @@ class CacheActorOrderError(CacheContractError):
     """
 
 
+class CacheDeadDayError(CacheContractError):
+    """A cached day has bars but every published value is empty/None.
+
+    WU5 (cribado-cache-hardening, CR-7 — semantic non-emptiness / aliveness
+    gate). Raised when ``is_dead_day()`` returns True: the day has ONE OR
+    MORE snapshots (bars DID close) but every snapshot's ``values`` is
+    ``{}``/``None``-only — i.e. the replay ran but nothing usable was ever
+    published (a total actor failure or wiring bug), as opposed to a
+    genuinely empty day (zero snapshots — no bars closed, e.g. a real
+    data-gap day, which is NOT dead — see ``is_dead_day()``'s docstring).
+
+    Raised at BUILD time (``scripts/build_cache_nautilus.py``, before
+    ``storage.save(...)`` — the artifact is never persisted) and at LOAD
+    time (``CacheStorage.load_strict()``, so cache-mode evaluation never
+    silently trusts a dead artifact that predates this gate or slipped
+    through a build that didn't yet check it).
+    """
+
+
 @dataclass(frozen=True)
 class CacheContext:
     """Resolved key context shared by builder and evaluator."""
@@ -526,6 +545,48 @@ class DayCache:
     total_ticks: int = 0
     timeframes: list[str] = field(default_factory=lambda: ["5m", "15m", "1h", "4h", "1D"])
     metadata: dict[str, Any] = field(default_factory=dict)
+
+
+def _snapshot_values_for_aliveness(snap: "RegistrySnapshot | dict[str, Any]") -> dict[str, Any] | None:
+    """Extract the ``values`` payload from either a ``RegistrySnapshot`` or a
+    raw dict-shaped snapshot (e.g. the ``{"values": ...}`` shape read back
+    from a stored artifact before ``_build_day_cache`` reconstructs it)."""
+    if isinstance(snap, RegistrySnapshot):
+        return snap.values
+    if isinstance(snap, dict):
+        return snap.get("values")
+    return None
+
+
+def is_dead_day(snapshots: "list[RegistrySnapshot] | list[dict[str, Any]]") -> bool:
+    """WU5 (cribado-cache-hardening, CR-7) — semantic non-emptiness predicate.
+
+    A day is DEAD (fail-loud) iff it has ONE OR MORE snapshots (bars DID
+    close that day) but EVERY snapshot's ``values`` is empty (``{}``/``None``)
+    or every individual value inside every snapshot's ``values`` dict is
+    ``None``.
+
+    A day with ZERO snapshots is LEGITIMATELY empty (no 5m bar closes — e.g.
+    a genuine data-gap day) and is NOT dead; this exactly matches
+    ``_validate_snapshot_payload_structure``'s existing contract that an
+    empty snapshot list is valid (``cache.py`` docstring, "An EMPTY list is
+    valid"). The discriminator is snapshot COUNT, not value-presence alone —
+    do NOT collapse this to a bare ``not any(...)`` over an empty list
+    (that would incorrectly flag a legit zero-snapshot day as dead).
+
+    Deliberately count-based (not canonical-key presence) per design.md
+    Decision 3 — coupling to the actor catalog would be brittle across
+    ADR-0012's legitimate high-TF key masking.
+    """
+    if len(snapshots) == 0:
+        return False
+    for snap in snapshots:
+        values = _snapshot_values_for_aliveness(snap)
+        if not values:
+            continue
+        if any(v is not None for v in values.values()):
+            return False
+    return True
 
 
 def isolate_containers(value: Any) -> Any:
@@ -949,6 +1010,20 @@ class CacheStorage:
         self._validate_snapshot_payload_structure(data)
         day = self._build_day_cache(data, stored_key)
         self._validate_snapshots(day)
+        # WU5 (CR-7): semantic non-emptiness / aliveness gate — a day with
+        # bars but every published value empty/None must never be silently
+        # trusted as valid cache coverage. Deliberately NOT folded into
+        # _is_corrupt() (readability-only, no minimums — cache.py:678-682
+        # docstring) or _validate_snapshots() (structural, not semantic) —
+        # this is its own named contract error.
+        if is_dead_day(day.snapshots):
+            raise CacheDeadDayError(
+                "Dead nautilus_native cache day rejected: "
+                f"date={day.key.date} cache_dir={self.cache_dir} "
+                f"snapshot_count={len(day.snapshots)} — bars closed but every "
+                "published value is empty/None (total actor failure or wiring "
+                "bug, not a legitimate data gap)."
+            )
         return day
 
     def _validate_snapshots(self, day: DayCache) -> None:
