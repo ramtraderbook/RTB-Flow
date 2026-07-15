@@ -13,13 +13,33 @@ from unittest.mock import patch
 
 import pytest
 
+from backend_nautilus.tests.fixtures.fixture_data import resolve_data_dir
+
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 NAUTILUS_ROOT = Path(
     os.environ.get("RTB_NAUTILUS_ROOT", str(PROJECT_ROOT.parent / "RTB-Flow-nautilus"))
 )
-DATA_DIR = PROJECT_ROOT / "data"
 STRATEGIES_DIR = PROJECT_ROOT / "backend" / "signals" / "strategies"
+
+# Both committed fixture days are required so the cross-day determinism test
+# (which spans 2026-03-04 .. 2026-03-10) can run on a data-free checkout, not
+# just the single-day tests. resolve_data_dir() prefers local data/ and falls
+# back to the committed fixture under tests/fixtures/data/ (see sibling file
+# test_no_wall_clock_backtest_paths.py for the same pattern). It raises
+# FileNotFoundError only when NEITHER candidate has all required files —
+# guard that into a clean skip instead of a collection/run error.
+REQUIRED_DATA_FILES = (
+    "btcusdt/aggTrades/2026-03-10.parquet",
+    "btcusdt/aggTrades/2026-03-04.parquet",
+)
+try:
+    DATA_DIR = resolve_data_dir(REQUIRED_DATA_FILES)
+    _DATA_AVAILABLE = True
+except FileNotFoundError:
+    DATA_DIR = PROJECT_ROOT / "data"  # placeholder — never accessed when _DATA_AVAILABLE=False
+    _DATA_AVAILABLE = False
+_SKIP_REASON = "aggTrades fixture data absent — no local data/ and no committed fixture found"
 
 DIAGNOSTIC_STRATEGY = "05152026_diagnostic_vwap_tap_fidelity"
 
@@ -35,6 +55,7 @@ _FULL_DAY_RUN_TIMEOUT_S = 1800
 def _run_backtest_with_stdout(
     strategy: str,
     date: str,
+    date_to: str | None = None,
     *,
     max_ticks: int = 0,
     execution_mode: str = "compat_fixed_slippage",
@@ -45,8 +66,9 @@ def _run_backtest_with_stdout(
     args = [
         "--strategy", strategy,
         "--from", date,
-        "--to", date,
+        "--to", date_to or date,
         "--planner-mode", "warn",
+        "--data-dir", str(DATA_DIR),
     ]
     if max_ticks > 0:
         args.extend(["--max-ticks", str(max_ticks)])
@@ -85,6 +107,7 @@ def _run_backtest_with_stdout(
 def _run_backtest(
     strategy: str,
     date: str,
+    date_to: str | None = None,
     *,
     max_ticks: int = 0,
     execution_mode: str = "compat_fixed_slippage",
@@ -95,8 +118,9 @@ def _run_backtest(
     args = [
         "--strategy", strategy,
         "--from", date,
-        "--to", date,
+        "--to", date_to or date,
         "--planner-mode", "warn",
+        "--data-dir", str(DATA_DIR),
     ]
     if max_ticks > 0:
         args.extend(["--max-ticks", str(max_ticks)])
@@ -132,43 +156,170 @@ def _run_backtest(
         return json.loads(metrics_path.read_text())
 
 
-def _deterministic_keys(metrics: dict) -> dict:
-    """Extract trade-determining keys from metrics dict."""
-    return {
-        "total_trades": metrics["total_trades"],
-        "total_pnl": round(metrics["total_pnl"], 6),
-        "total_pnl_pct": round(metrics["total_pnl_pct"], 6),
-        "winners": metrics["winners"],
-        "losers": metrics["losers"],
-        "win_rate": round(metrics["win_rate"], 6),
-        "final_capital": round(metrics["final_capital"], 6),
-        "total_fees": round(metrics.get("total_fees", 0), 6),
-    }
+def _run_backtest_full(
+    strategy: str,
+    date: str,
+    date_to: str | None = None,
+    *,
+    max_ticks: int = 0,
+    execution_mode: str = "compat_fixed_slippage",
+    extra_args: list[str] | None = None,
+    timeout_s: int = _BOUNDED_RUN_TIMEOUT_S,
+) -> dict:
+    """Run a single backtest and return the FULL artifact bundle.
+
+    Unlike `_run_backtest` (metrics.json only, used by the non-determinism
+    tests in this file), this reads every artifact `_save_outputs()` writes
+    (scripts/run_backtest_nautilus.py) that can carry trade-determining
+    detail: metrics.json, trades.json (per-trade sequence) and equity.json
+    (equity curve). The determinism gates need the full bundle to catch a
+    per-trade reordering/price-shift that nets to the same aggregate metrics
+    — see `_assert_bit_exact`.
+    """
+    args = [
+        "--strategy", strategy,
+        "--from", date,
+        "--to", date_to or date,
+        "--planner-mode", "warn",
+        "--data-dir", str(DATA_DIR),
+    ]
+    if max_ticks > 0:
+        args.extend(["--max-ticks", str(max_ticks)])
+    if execution_mode != "compat_fixed_slippage":
+        args.extend(["--execution-mode", execution_mode])
+    if extra_args:
+        args.extend(extra_args)
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        args.extend(["--output", tmpdir])
+        env = os.environ.copy()
+        env["PYTHONPATH"] = os.pathsep.join([str(NAUTILUS_ROOT), str(PROJECT_ROOT)])
+        import subprocess
+        import sys
+
+        result = subprocess.run(
+            [sys.executable, str(PROJECT_ROOT / "scripts" / "run_backtest_nautilus.py")] + args,
+            capture_output=True,
+            text=True,
+            timeout=timeout_s,
+            env=env,
+            cwd=str(PROJECT_ROOT),
+        )
+        if result.returncode != 0:
+            raise RuntimeError(
+                f"Backtest failed with exit code {result.returncode}\n"
+                f"STDERR: {result.stderr[:2000]}"
+            )
+
+        out_dir = Path(tmpdir)
+        metrics_path = out_dir / "metrics.json"
+        if not metrics_path.exists():
+            raise RuntimeError(f"metrics.json not found in {tmpdir}. STDOUT: {result.stdout[:2000]}")
+        trades_path = out_dir / "trades.json"
+        equity_path = out_dir / "equity.json"
+        return {
+            "metrics": json.loads(metrics_path.read_text()),
+            "trades": json.loads(trades_path.read_text()) if trades_path.exists() else None,
+            "equity": json.loads(equity_path.read_text()) if equity_path.exists() else None,
+        }
+
+
+# Fields that are genuinely wall-clock-of-THIS-PROCESS-RUN metadata, not part
+# of the trade-determining pipeline — excluded from the bit-exact comparison
+# on purpose (never rounded, never dropped silently: each has a named,
+# investigated reason). Stripped recursively wherever they appear (nested
+# dicts too), since some are echoed into nested metadata blocks.
+_NONDETERMINISTIC_KEYS = {
+    # scripts/run_backtest_nautilus.py: metrics["funding_table_retrieved_at"] =
+    # _funding_table_meta.get("retrieved_at_utc") — the wall-clock instant the
+    # funding-rate table was read off disk during THIS process invocation, not
+    # a value derived from sim-time or trade data.
+    "funding_table_retrieved_at",
+    # A wall-clock stamp on an external promotion-gate receipt artifact
+    # (metrics["gate_metadata"], when a receipt is present) — metadata ABOUT
+    # when that receipt file was generated, not a value the backtest pipeline
+    # itself computed from the replay.
+    "generated_at_utc",
+}
+
+
+def _strip_nondeterministic(obj):
+    """Recursively drop `_NONDETERMINISTIC_KEYS` from a JSON-decoded object."""
+    if isinstance(obj, dict):
+        return {
+            key: _strip_nondeterministic(value)
+            for key, value in obj.items()
+            if key not in _NONDETERMINISTIC_KEYS
+        }
+    if isinstance(obj, list):
+        return [_strip_nondeterministic(item) for item in obj]
+    return obj
+
+
+def _assert_bit_exact(run_a: dict, run_b: dict, label: str) -> None:
+    """Bit-exact equality across metrics.json + trades.json + equity.json.
+
+    NOT rounded. The project's fidelity law is bit-exact determinism (same
+    code + same data + same config -> bit-exact metrics) — round(x, 6) would
+    silently pass a sub-1e-6 float divergence, and comparing only aggregate
+    metrics would silently pass a per-trade reordering/price-shift that nets
+    to the same aggregate. Two genuinely identical runs of the SAME code+
+    data+config produce bit-identical JSON floats (Python's json module
+    round-trips floats via `repr()`, so any bit-level difference changes the
+    serialized text); if they don't, that IS the determinism bug this gate
+    exists to catch — do not weaken this assertion to make a real divergence
+    pass.
+    """
+    metrics_a = _strip_nondeterministic(run_a["metrics"])
+    metrics_b = _strip_nondeterministic(run_b["metrics"])
+    if metrics_a != metrics_b:
+        diverging = sorted(
+            k for k in metrics_a.keys() & metrics_b.keys() if metrics_a[k] != metrics_b[k]
+        )
+        raise AssertionError(
+            f"Determinism violation ({label}): metrics.json differs\n"
+            f"Diverging keys: {diverging}\n"
+            f"Only in A: {sorted(metrics_a.keys() - metrics_b.keys())}\n"
+            f"Only in B: {sorted(metrics_b.keys() - metrics_a.keys())}\n"
+            + "\n".join(f"  {k}: A={metrics_a[k]!r} B={metrics_b[k]!r}" for k in diverging)
+        )
+
+    trades_a, trades_b = run_a["trades"], run_b["trades"]
+    assert trades_a == trades_b, (
+        f"Determinism violation ({label}): trades.json (per-trade sequence) differs — "
+        f"a reordering or price/time shift that nets to the same aggregate metrics "
+        f"was caught by the full per-trade bit-exact comparison.\n"
+        f"Run A trades: {trades_a}\nRun B trades: {trades_b}"
+    )
+
+    equity_a, equity_b = run_a["equity"], run_b["equity"]
+    assert equity_a == equity_b, (
+        f"Determinism violation ({label}): equity.json (equity curve) differs bit-exact."
+    )
 
 
 class TestBacktestDeterminism:
     """End-to-end determinism gates for the Nautilus backtester."""
 
+    # Runnability fix (gap 2): skip cleanly on a data-free checkout instead of
+    # ERRORing — resolve_data_dir() already prefers local data/ and falls back
+    # to the committed fixture, so this only fires when BOTH are absent.
+    pytestmark = pytest.mark.skipif(not _DATA_AVAILABLE, reason=_SKIP_REASON)
+
     @pytest.mark.slow
     def test_smoke_determinism_x3(self):
-        """3 identical runs on bounded data produce identical trade metrics."""
-        run1 = _run_backtest(DIAGNOSTIC_STRATEGY, "2026-03-10", max_ticks=50000)
-        run2 = _run_backtest(DIAGNOSTIC_STRATEGY, "2026-03-10", max_ticks=50000)
-        run3 = _run_backtest(DIAGNOSTIC_STRATEGY, "2026-03-10", max_ticks=50000)
+        """3 identical runs on bounded data produce bit-exact identical results.
 
-        keys1 = _deterministic_keys(run1)
-        keys2 = _deterministic_keys(run2)
-        keys3 = _deterministic_keys(run3)
+        Compares the FULL metrics.json + trades.json + equity.json bundle
+        exactly (no rounding) — see `_assert_bit_exact`.
+        """
+        run1 = _run_backtest_full(DIAGNOSTIC_STRATEGY, "2026-03-10", max_ticks=50000)
+        run2 = _run_backtest_full(DIAGNOSTIC_STRATEGY, "2026-03-10", max_ticks=50000)
+        run3 = _run_backtest_full(DIAGNOSTIC_STRATEGY, "2026-03-10", max_ticks=50000)
 
-        assert keys1 == keys2, (
-            f"Determinism violation: run1 != run2\n"
-            f"Run1: {keys1}\nRun2: {keys2}"
-        )
-        assert keys2 == keys3, (
-            f"Determinism violation: run2 != run3\n"
-            f"Run2: {keys2}\nRun3: {keys3}"
-        )
-        assert run1["validation_status"] == "VALIDATED"
+        _assert_bit_exact(run1, run2, "run1 vs run2")
+        _assert_bit_exact(run2, run3, "run2 vs run3")
+        assert run1["metrics"]["validation_status"] == "VALIDATED"
 
     @pytest.mark.slow
     def test_full_day_determinism_x3(self):
@@ -180,18 +331,39 @@ class TestBacktestDeterminism:
         each run gets a generous subprocess budget so a long-but-correct replay
         is never misread as a determinism failure. Determinism itself is also
         covered fast by test_smoke_determinism_x3 (bounded) + the wall-clock-leak
-        gate; this adds full-day coverage.
+        gate; this adds full-day coverage. Bit-exact (no rounding) — see
+        `_assert_bit_exact`.
         """
-        run1 = _run_backtest(DIAGNOSTIC_STRATEGY, "2026-03-10", timeout_s=_FULL_DAY_RUN_TIMEOUT_S)
-        run2 = _run_backtest(DIAGNOSTIC_STRATEGY, "2026-03-10", timeout_s=_FULL_DAY_RUN_TIMEOUT_S)
-        run3 = _run_backtest(DIAGNOSTIC_STRATEGY, "2026-03-10", timeout_s=_FULL_DAY_RUN_TIMEOUT_S)
+        run1 = _run_backtest_full(DIAGNOSTIC_STRATEGY, "2026-03-10", timeout_s=_FULL_DAY_RUN_TIMEOUT_S)
+        run2 = _run_backtest_full(DIAGNOSTIC_STRATEGY, "2026-03-10", timeout_s=_FULL_DAY_RUN_TIMEOUT_S)
+        run3 = _run_backtest_full(DIAGNOSTIC_STRATEGY, "2026-03-10", timeout_s=_FULL_DAY_RUN_TIMEOUT_S)
 
-        keys1 = _deterministic_keys(run1)
-        keys2 = _deterministic_keys(run2)
-        keys3 = _deterministic_keys(run3)
+        _assert_bit_exact(run1, run2, "full-day run1 vs run2")
+        _assert_bit_exact(run2, run3, "full-day run2 vs run3")
 
-        assert keys1 == keys2, f"Determinism violation: run1 != run2"
-        assert keys2 == keys3, f"Determinism violation: run2 != run3"
+    @pytest.mark.slow
+    def test_multi_day_cross_day_determinism_x3(self):
+        """3 identical cross-day runs over BOTH fixture days are bit-exact.
+
+        test_smoke_determinism_x3/test_full_day_determinism_x3 only replay a
+        SINGLE day, so they cannot excite cross-day accumulators (weekly
+        VWAP, delta_accum, OI history, ...) that carry state across a day
+        boundary. This window (2026-03-04 .. 2026-03-10) forces a continuous
+        multi-day engine run using BOTH committed fixture aggTrades files —
+        the days in between are absent from the fixture and are skipped by
+        the runner's own "missing day" handling (scripts/run_backtest_nautilus.py
+        `_check_data_available` filters to `available_days`, it does not
+        abort), so this still exercises a real two-day continuous replay.
+        Bounded with max_ticks per-day (applied inside the runner's per-day
+        loop, not globally) to stay fast. Bit-exact (no rounding) — see
+        `_assert_bit_exact`.
+        """
+        run1 = _run_backtest_full(DIAGNOSTIC_STRATEGY, "2026-03-04", "2026-03-10", max_ticks=50000)
+        run2 = _run_backtest_full(DIAGNOSTIC_STRATEGY, "2026-03-04", "2026-03-10", max_ticks=50000)
+        run3 = _run_backtest_full(DIAGNOSTIC_STRATEGY, "2026-03-04", "2026-03-10", max_ticks=50000)
+
+        _assert_bit_exact(run1, run2, "multi-day run1 vs run2")
+        _assert_bit_exact(run2, run3, "multi-day run2 vs run3")
 
     @pytest.mark.slow
     def test_coverage_is_validated_for_clean_strategy(self):
@@ -215,34 +387,30 @@ class TestBacktestDeterminism:
 
     @pytest.mark.slow
     def test_native_smoke_determinism_x3(self):
-        """3 identical bounded native runs produce identical trade metrics."""
+        """3 identical bounded native runs produce bit-exact identical results."""
         extra = ["--fees-pct", "0.055"]
 
-        run1 = _run_backtest(
+        run1 = _run_backtest_full(
             DIAGNOSTIC_STRATEGY, "2026-03-10",
             max_ticks=50000,
             execution_mode="nautilus_trade_fill",
             extra_args=extra,
         )
-        run2 = _run_backtest(
+        run2 = _run_backtest_full(
             DIAGNOSTIC_STRATEGY, "2026-03-10",
             max_ticks=50000,
             execution_mode="nautilus_trade_fill",
             extra_args=extra,
         )
-        run3 = _run_backtest(
+        run3 = _run_backtest_full(
             DIAGNOSTIC_STRATEGY, "2026-03-10",
             max_ticks=50000,
             execution_mode="nautilus_trade_fill",
             extra_args=extra,
         )
 
-        keys1 = _deterministic_keys(run1)
-        keys2 = _deterministic_keys(run2)
-        keys3 = _deterministic_keys(run3)
-
-        assert keys1 == keys2, f"Native determinism violation: run1 != run2"
-        assert keys2 == keys3, f"Native determinism violation: run2 != run3"
+        _assert_bit_exact(run1, run2, "native run1 vs run2")
+        _assert_bit_exact(run2, run3, "native run2 vs run3")
 
     @pytest.mark.slow
     def test_native_event_lifecycle(self):
