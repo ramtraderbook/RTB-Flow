@@ -936,6 +936,21 @@ NOTE: Must be run with .venv-nautilus Python:
     # of relying on downstream gate-1 string matching (assert_mainnet_safe env checks).
     if getattr(args, "testnet", False) and getattr(args, "mainnet_exec", False):
         parser.error("--testnet and --real/--mainnet-exec are mutually exclusive.")
+    # Lower-bound validation (defense-in-depth companion to the ExecutionGate
+    # sign guard in backend_nautilus/live/execution_gate.py): a negative or
+    # zero --leverage/--capital is an operator typo, not a legitimate value.
+    # Without this check the bad value would silently reach ExecutionGate,
+    # which only enforces UPPER bounds (leverage > max_leverage,
+    # notional_usdt > max_position_usdt) — a negative leverage/notional
+    # would pass both cap checks. Fail fast at startup instead.
+    if not math.isfinite(args.leverage) or args.leverage <= 0:
+        parser.error(
+            f"--leverage must be a finite number > 0 (got {args.leverage!r})."
+        )
+    if not math.isfinite(args.capital) or args.capital <= 0:
+        parser.error(
+            f"--capital must be a finite number > 0 (got {args.capital!r})."
+        )
     return args
 
 
