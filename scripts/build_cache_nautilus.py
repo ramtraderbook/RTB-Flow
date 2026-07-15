@@ -295,11 +295,25 @@ class BuildChunkResult:
     days_skipped_missing_parquet: int = 0
     days_failed: int = 0
     errors: list[str] = field(default_factory=list)
+    # WU4 (cribado-cache-hardening, CR-8): dates INSIDE this chunk's WARMUP
+    # window (not requested save days) whose aggTrades parquet was missing.
+    # Same "family" as days_skipped_missing_parquet (structured disclosure,
+    # not silently dropped) but deliberately a SEPARATE field — warmup-day
+    # gaps must not inflate days_skipped_missing_parquet/is_partial/exit-code
+    # (those only count REQUESTED days, per the R4 fix above), yet a
+    # discontinuous warmup window is still a real fidelity-relevant fact that
+    # must be disclosed on the build result rather than console-log-only.
+    warmup_days_missing_parquet: list[str] = field(default_factory=list)
 
     @property
     def days_skipped_missing_data(self) -> int:
         """Back-compat read-only alias for ``days_skipped_missing_parquet`` (PR2 rename)."""
         return self.days_skipped_missing_parquet
+
+    @property
+    def warmup_days_skipped_missing_parquet(self) -> int:
+        """Count form of ``warmup_days_missing_parquet`` (CR-8 counter family)."""
+        return len(self.warmup_days_missing_parquet)
 
     @property
     def is_complete(self) -> bool:
@@ -573,6 +587,12 @@ def _build_chunk(
                 # backend_nautilus/backtest/nautilus_cache.py:403-419. Only days
                 # the operator actually requested count toward is_partial/exit code.
                 if is_warmup_day:
+                    # WU4 (CR-8): structured disclosure — this used to be
+                    # console-log/print-only (no signal on the returned
+                    # result object), so a caller inspecting only
+                    # BuildChunkResult had no way to know the warmup window
+                    # was discontinuous for this chunk.
+                    result.warmup_days_missing_parquet.append(day_str)
                     _log.warning(
                         "[%s] No aggTrades parquet at %s — warmup day skipped, "
                         "NOT counted in report (outside requested range).",
@@ -729,7 +749,7 @@ def _build_chunk(
 
 def _build_chunk_worker(
     args_tuple: tuple,
-) -> tuple[str, float, str | None, int, int, int, int, list[str]]:
+) -> tuple[str, float, str | None, int, int, int, int, list[str], list[str]]:
     """Top-level worker for multiprocessing.Pool — Windows spawn-safe.
 
     Must be a module-level function so that ``multiprocessing`` (spawn mode on
@@ -742,7 +762,13 @@ def _build_chunk_worker(
 
     Returns:
         (label, elapsed_seconds, error_or_None, days_cached, total_ticks,
-         days_skipped_missing_parquet, days_failed, chunk_errors)
+         days_skipped_missing_parquet, days_failed, chunk_errors,
+         warmup_days_missing_parquet)
+
+    ``warmup_days_missing_parquet`` (WU4/CR-8) is ``result.warmup_days_missing_parquet``
+    — dates inside this chunk's warmup window whose aggTrades parquet was
+    missing (structured discontinuous-warmup disclosure; distinct from
+    ``days_skipped_missing_parquet``, which only counts REQUESTED days).
 
     ``chunk_errors`` is ``result.errors`` (per-day replay failures AND
     engine.end() shutdown failures recorded via ``finalize_engine``). Without
@@ -773,10 +799,11 @@ def _build_chunk_worker(
             result.days_cached, result.total_ticks,
             result.days_skipped_missing_parquet, result.days_failed,
             list(result.errors),
+            list(result.warmup_days_missing_parquet),
         )
     except Exception as exc:
         import traceback as _tb
-        return (label, _time.monotonic() - t0, f"{exc}\n{_tb.format_exc()}", 0, 0, 0, 0, [])
+        return (label, _time.monotonic() - t0, f"{exc}\n{_tb.format_exc()}", 0, 0, 0, 0, [], [])
 
 
 def _get_registry_keys(registry: Any) -> list[str]:
@@ -799,6 +826,7 @@ def _write_build_report(
     total_ticks: int,
     elapsed_seconds: float,
     errors: list,
+    warmup_days_missing_parquet: list | None = None,
 ) -> None:
     """Write cache_build_report.json atomically to <cache_dir>.
 
@@ -809,7 +837,8 @@ def _write_build_report(
     Written ONLY by CLI main().  The test-only facade build_nautilus_cache()
     must never call this function (R2 spec invariant: no FS writes in facade).
 
-    Schema v1:
+    Schema v1 (WU4/CR-8 adds ``warmup_days_missing_parquet`` — additive,
+    backward-compatible; readers that ignore unknown keys are unaffected):
         {
           "schema_version": 1,
           "generated_at": "<ISO-8601 UTC>",
@@ -820,12 +849,15 @@ def _write_build_report(
               "days_cached": N,
               "days_skipped_missing_parquet": N,
               "days_failed": N,
-              "total_ticks": N
+              "total_ticks": N,
+              "warmup_days_skipped_missing_parquet": N
           },
+          "warmup_days_missing_parquet": ["YYYY-MM-DD", ...],
           "elapsed_seconds": 0.0,
           "errors": []
         }
     """
+    warmup_days_missing_parquet = warmup_days_missing_parquet or []
     report = {
         "schema_version": 1,
         "generated_at": datetime.now(timezone.utc).isoformat(),
@@ -837,7 +869,12 @@ def _write_build_report(
             "days_skipped_missing_parquet": days_skipped_missing_parquet,
             "days_failed": days_failed,
             "total_ticks": total_ticks,
+            # WU4 (CR-8): counter-family sibling of days_skipped_missing_parquet,
+            # deliberately SEPARATE — warmup-window gaps never inflate the
+            # requested-day counters/exit-code honesty above.
+            "warmup_days_skipped_missing_parquet": len(warmup_days_missing_parquet),
         },
+        "warmup_days_missing_parquet": list(warmup_days_missing_parquet),
         "elapsed_seconds": round(elapsed_seconds, 3),
         "errors": errors,
     }
@@ -948,6 +985,11 @@ def main() -> None:
     total_skipped_missing = 0
     total_failed_days = 0
     all_errors: list[str] = []
+    # WU4 (CR-8): dates inside ANY chunk's warmup window whose aggTrades
+    # parquet was missing — aggregated across sequential/parallel chunks so
+    # the build report/CLI summary discloses discontinuous warmup instead of
+    # console-log-only visibility.
+    all_warmup_days_missing_parquet: list[str] = []
     t0 = time.monotonic()
 
     # Build a list of (chunk_days, save_from_day) tuples for dispatch — uses the
@@ -975,11 +1017,18 @@ def main() -> None:
                 total_skipped_missing += result.days_skipped_missing_parquet
                 total_failed_days += result.days_failed
                 all_errors.extend(result.errors)
+                all_warmup_days_missing_parquet.extend(result.warmup_days_missing_parquet)
                 print(f"  Cached: {result.days_cached}d | Ticks: {result.total_ticks:,}")
                 if not result.is_complete:
                     print(
                         f"  [PARTIAL] skipped(missing-data)={result.days_skipped_missing_parquet} "
                         f"failed={result.days_failed}"
+                    )
+                if result.warmup_days_missing_parquet:
+                    print(
+                        f"  [WARMUP-GAP] discontinuous warmup window — "
+                        f"{len(result.warmup_days_missing_parquet)} day(s) missing parquet: "
+                        f"{result.warmup_days_missing_parquet}"
                     )
             except Exception as exc:
                 chunk_failed = True
@@ -1000,9 +1049,10 @@ def main() -> None:
 
         print(f"\n[Parallel] Dispatching {n_total} chunks to {workers} worker(s)...")
         with _mp.Pool(processes=workers) as pool:
-            for label, elapsed, err, cached, ticks, skipped_missing, failed_days, chunk_errors in pool.imap_unordered(
-                _build_chunk_worker, worker_args
-            ):
+            for (
+                label, elapsed, err, cached, ticks, skipped_missing, failed_days,
+                chunk_errors, warmup_missing,
+            ) in pool.imap_unordered(_build_chunk_worker, worker_args):
                 completed += 1
                 progress = f"[{completed}/{n_total}]"
                 if err:
@@ -1021,12 +1071,16 @@ def main() -> None:
                     # shutdown failures) so the durable report and the exit code
                     # reflect them — previously dropped in the parallel path.
                     all_errors.extend(chunk_errors)
+                    # WU4 (CR-8): same disclosure as the sequential path above.
+                    all_warmup_days_missing_parquet.extend(warmup_missing)
                     partial_note = ""
                     if skipped_missing or failed_days or chunk_errors:
                         partial_note = (
                             f" [PARTIAL skipped={skipped_missing} failed={failed_days}"
                             f" errors={len(chunk_errors)}]"
                         )
+                    if warmup_missing:
+                        partial_note += f" [WARMUP-GAP missing={len(warmup_missing)}]"
                     print(f"  {progress} {label} ok ({elapsed:.1f}s) cached={cached}d ticks={ticks:,}{partial_note}")
 
         if failed:
@@ -1049,6 +1103,7 @@ def main() -> None:
         total_ticks=total_ticks,
         elapsed_seconds=elapsed,
         errors=all_errors,
+        warmup_days_missing_parquet=all_warmup_days_missing_parquet,
     )
 
     # WS-B.4: exit 1 on any chunk failure (sequential or parallel) so CI

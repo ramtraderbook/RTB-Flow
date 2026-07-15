@@ -70,20 +70,23 @@ def test_build_chunk_worker_malformed_args_tuple_does_not_raise():
     """A wrong-arity args_tuple must return a graceful per-chunk failure
     tuple, never propagate a raw unpacking exception out of the worker."""
     result = _build_chunk_worker((1, 2))  # missing the 3rd element
-    label, elapsed, err, days_cached, total_ticks, skipped, failed, chunk_errors = result
+    (label, elapsed, err, days_cached, total_ticks, skipped, failed,
+     chunk_errors, warmup_missing) = result
     assert err is not None
     assert days_cached == 0
     assert total_ticks == 0
     assert skipped == 0
     assert failed == 0
     assert chunk_errors == []
+    assert warmup_missing == []
 
 
 def test_build_chunk_worker_non_tuple_args_does_not_raise():
     """A completely wrong-shaped args_tuple (e.g. None) must not crash the
     worker either."""
     result = _build_chunk_worker(None)
-    label, elapsed, err, days_cached, total_ticks, skipped, failed, chunk_errors = result
+    (label, elapsed, err, days_cached, total_ticks, skipped, failed,
+     chunk_errors, warmup_missing) = result
     assert err is not None
     assert days_cached == 0
 

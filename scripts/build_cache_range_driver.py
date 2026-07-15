@@ -74,6 +74,18 @@ _STATUS_SCHEMA_VERSION = 2
 _MARKER_SCHEMA_VERSION = 1
 
 
+class RangeUnalignedError(RuntimeError):
+    """WU4 (cribado-cache-hardening, CR-6) — the requested range-days/chunk-days
+    combination is not evenly divisible.
+
+    Raised by ``_validate_range_alignment()`` in ``main()`` BEFORE any chunk
+    build starts, unless ``--allow-unaligned`` is passed. Previously this
+    only warned (see the R2-001 note in main()) and produced a subtly
+    non-bit-identical cache (sub-range boundaries seed warm but not
+    byte-identical to a direct contiguous build) — a silent fidelity drift.
+    """
+
+
 # ── arg parsing ───────────────────────────────────────────────────────────────
 
 
@@ -132,6 +144,17 @@ def parse_args() -> argparse.Namespace:
         ),
     )
     p.add_argument("--force", action="store_true", help="Ignore existing done-markers and rebuild.")
+    p.add_argument(
+        "--allow-unaligned",
+        action="store_true",
+        help=(
+            "WU4 (cribado-cache-hardening, CR-6): allow range_days %% chunk_days "
+            "!= 0 to proceed (downgraded to a warning, sub-range boundaries seed "
+            "warm but NOT byte-identical to a direct contiguous build). Default: "
+            "OFF — an unaligned combination fails loudly before any chunk build "
+            "starts."
+        ),
+    )
     p.add_argument("--verbose", "-v", action="store_true")
     return p.parse_args()
 
@@ -161,6 +184,46 @@ def _split_into_ranges(
     return ranges
 
 
+def _validate_range_alignment(
+    *, range_days: int, chunk_days: int, allow_unaligned: bool
+) -> None:
+    """WU4 (cribado-cache-hardening, CR-6) — range/chunk alignment gate.
+
+    R2-001 note (preserved rationale): the continuation-warmup fix makes every
+    non-first sub-range's chunk 0 seed WARM, so it is never cold-poisoned.
+    That warm window is byte-for-byte identical to a single direct
+    contiguous CLI build ONLY when sub-range boundaries fall on direct-build
+    chunk boundaries — i.e. ``range_days`` is a multiple of ``chunk_days``.
+    With a non-aligned config the boundary days are still warm (a strict
+    improvement over the pre-fix cold seed) but seeded from a
+    different-length history window, so they are not bit-identical to a
+    direct build.
+
+    Fails loudly by default (``RangeUnalignedError``) BEFORE any chunk build
+    starts. ``allow_unaligned=True`` downgrades to the pre-WU4 warn-and-continue
+    behavior. ``chunk_days <= 0`` degrades gracefully (no divide-by-zero) — the
+    CLI's own downstream defaults already coerce a non-positive chunk_days
+    elsewhere; this gate does not raise for it.
+    """
+    if chunk_days <= 0:
+        return
+    if range_days % chunk_days == 0:
+        return
+    message = (
+        f"range_days={range_days} is not a multiple of chunk_days={chunk_days}: "
+        "sub-range boundaries will seed WARM but NOT byte-identical to a direct "
+        "contiguous CLI build. Use range_days %% chunk_days == 0 (e.g. the "
+        "default 30/30) for exact parity."
+    )
+    if allow_unaligned:
+        _log.warning(message)
+        return
+    raise RangeUnalignedError(
+        message + " Pass --allow-unaligned to proceed anyway with the "
+        "(necessarily uneven) final chunk."
+    )
+
+
 # ── done-marker helpers ───────────────────────────────────────────────────────
 
 
@@ -179,15 +242,59 @@ def _read_marker(marker_path: Path) -> dict[str, Any] | None:
         return None
 
 
-def _marker_is_valid(marker: dict[str, Any] | None, context: Any) -> bool:
-    """Return True when *marker* exists and all three hashes match *context*."""
+def _marker_is_valid(
+    marker: dict[str, Any] | None,
+    context: Any,
+    *,
+    cache_dir: Path | None = None,
+    range_from: str | None = None,
+    range_to: str | None = None,
+) -> bool:
+    """Return True when *marker* exists, all three hashes match *context*, AND
+    (WU4, cribado-cache-hardening, CR-2 MODIFIED) every day artifact the
+    marker's range references still exists in storage and is readable.
+
+    Previously, marker validity was based SOLELY on the three hashes — a
+    marker could be "valid" while the actual per-day ``.pkl.gz`` artifacts it
+    references had been deleted or corrupted since, silently SKIPPING the
+    range on relaunch and leaving a hole. This is safe to check unconditionally
+    for every day in ``[range_from, range_to]`` because ``run_driver()`` only
+    ever WRITES a marker after ``_run_verify_gate``'s Stage 1
+    (``check_nautilus_cache_coverage``) already confirmed full day-by-day
+    coverage — so a marker's implicit invariant is "every day in this range
+    had a valid cached artifact at write time"; this re-checks that the
+    invariant still holds on relaunch.
+
+    ``cache_dir``/``range_from``/``range_to`` are optional (keyword-only) for
+    back-compat with any other caller that only wants the hash-only check —
+    when any of the three is omitted, the day-artifact coverage check is
+    skipped entirely and behavior is identical to the pre-WU4 function.
+    """
     if marker is None:
         return False
-    return (
+    hashes_match = (
         marker.get("code_hash") == context.code_hash
         and marker.get("actor_plan_hash") == context.actor_plan_hash
         and marker.get("engine_order_hash") == context.engine_order_hash
     )
+    if not hashes_match:
+        return False
+    if cache_dir is None or range_from is None or range_to is None:
+        return True
+
+    from backend_nautilus.backtest.cache import CacheKey, CacheStorage
+
+    storage = CacheStorage(Path(cache_dir))
+    start = datetime.strptime(range_from, "%Y-%m-%d").replace(tzinfo=timezone.utc)
+    end = datetime.strptime(range_to, "%Y-%m-%d").replace(tzinfo=timezone.utc)
+    current = start
+    while current <= end:
+        key = CacheKey.from_context(context, date=current.strftime("%Y-%m-%d"))
+        path = storage._path_for(key)
+        if not storage.exists(key) or storage._is_corrupt(path):
+            return False
+        current += timedelta(days=1)
+    return True
 
 
 def _write_marker_atomic(marker_path: Path, data: dict[str, Any]) -> None:
@@ -427,12 +534,22 @@ def run_driver(
     force: bool = False,
     verbose: bool = False,
     strategies_dir: str | None = None,
+    allow_unaligned: bool = False,
 ) -> dict[str, Any]:
     """Programmatic entry point for the range driver (used by tests + main()).
 
     Returns a summary dict with keys:
         ranges_total, ranges_skipped, ranges_built, ranges_failed
+
+    Raises:
+        RangeUnalignedError: WU4 (CR-6) — when range_days is not evenly
+            divisible by chunk_days and allow_unaligned is False. Validated
+            HERE (not only in main()) so any direct programmatic caller gets
+            the same fail-loud guarantee before any chunk build starts.
     """
+    _validate_range_alignment(
+        range_days=range_days, chunk_days=chunk_days, allow_unaligned=allow_unaligned
+    )
     cache_dir = Path(cache_dir)
     data_dir = Path(data_dir)
     cache_dir.mkdir(parents=True, exist_ok=True)
@@ -498,7 +615,13 @@ def run_driver(
         mpath = _marker_path(cache_dir, range_from, range_to)
         if not force:
             marker = _read_marker(mpath)
-            if _marker_is_valid(marker, context):
+            # WU4 (CR-2 MODIFIED): also verify the day artifacts the marker
+            # references still exist and are readable — a marker alone is
+            # not sufficient (see _marker_is_valid's docstring).
+            if _marker_is_valid(
+                marker, context,
+                cache_dir=cache_dir, range_from=range_from, range_to=range_to,
+            ):
                 _log.info("[skip] %s — valid done-marker", range_label)
                 if verbose:
                     print(f"\n[Range {i+1}/{len(ranges)}] {range_label} — SKIPPED (done-marker valid)")
@@ -608,24 +731,18 @@ def main() -> None:
     )
     ranges = _split_into_ranges(args.date_from, args.date_to, args.range_days)
 
-    # R2-001: the continuation-warmup fix (R1-001) makes every non-first
-    # sub-range's chunk 0 seed WARM, so it is never cold-poisoned. That warm
-    # window is byte-for-byte identical to a single direct contiguous CLI build
-    # ONLY when sub-range boundaries fall on direct-build chunk boundaries —
-    # i.e. range_days is a multiple of chunk_days. With a non-aligned config the
-    # boundary days are still warm (a strict improvement over the pre-fix cold
-    # seed) but seeded from a different-length history window, so they are not
-    # bit-identical to a direct build. Warn loudly rather than silently produce
-    # a subtly different cache.
-    if args.chunk_days > 0 and args.range_days % args.chunk_days != 0:
-        logging.warning(
-            "range_days=%d is not a multiple of chunk_days=%d: sub-range "
-            "boundaries will seed WARM but NOT byte-identical to a direct "
-            "contiguous CLI build. Use range_days %% chunk_days == 0 (e.g. the "
-            "default 30/30) for exact parity.",
-            args.range_days,
-            args.chunk_days,
-        )
+    # WU4 (cribado-cache-hardening, CR-6): fails loudly (RangeUnalignedError)
+    # BEFORE any chunk build starts unless --allow-unaligned is passed.
+    # Validated EARLY here too (in addition to run_driver's own internal
+    # validation) purely for CLI UX — so the operator sees the alignment
+    # error before any of the range-summary printout below, not buried
+    # after it. See _validate_range_alignment's docstring for the R2-001
+    # fidelity rationale this preserves (previously this only warned).
+    _validate_range_alignment(
+        range_days=args.range_days,
+        chunk_days=args.chunk_days,
+        allow_unaligned=args.allow_unaligned,
+    )
 
     print(f"\nIndicator Cache Range Driver — Nautilus")
     print(f"  Total range: {args.date_from} → {args.date_to}")
@@ -668,6 +785,7 @@ def main() -> None:
         force=args.force,
         verbose=args.verbose,
         strategies_dir=args.strategies_dir,
+        allow_unaligned=args.allow_unaligned,
     )
     elapsed = time.monotonic() - t0
 
