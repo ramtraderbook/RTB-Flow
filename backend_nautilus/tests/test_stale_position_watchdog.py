@@ -102,7 +102,11 @@ class TestFiresOnlyWhenLiveStaleAndOpen:
         assert triggered is True
         assert strategy._calls["close_all_positions"] == ["BTCUSDT-PERP.BINANCE"]
         assert watchdog.fired_count == 1
-        assert watchdog.last_result == "ok"
+        # G1: a successful SUBMISSION is "pending", not "ok" — the position is
+        # still open (the sync test node ran close_all_positions but the stub
+        # never flips _current_position), so confirmation is still outstanding.
+        assert watchdog.last_result == "pending"
+        assert watchdog._flatten_in_flight is True
 
     def test_does_not_fire_before_threshold(self):
         ft = FreshnessTracker()
@@ -290,13 +294,84 @@ class TestRetryOnFlattenError:
         # The guard is cleared → the next poll can retry while still stale+open.
         assert watchdog._flatten_in_flight is False
 
-        # A successful retry does NOT clear the guard (that only happens when the
-        # position is later observed flat) — it stays armed to avoid spamming.
+        # A successful SUBMISSION is now "pending" (G1) and does NOT clear the
+        # guard — it stays armed to avoid spamming while confirmation is
+        # outstanding; the guard is released only when the position is observed
+        # flat (→ "ok") or the confirmation times out (→ "unconfirmed", re-arm).
         strategy.close_all_positions = lambda *_a, **_k: None  # type: ignore[assignment]
         watchdog._flatten_in_flight = True
         watchdog._run_flatten_and_capture("BTCUSDT-PERP.BINANCE")
-        assert watchdog.last_result == "ok"
+        assert watchdog.last_result == "pending"
         assert watchdog._flatten_in_flight is True
+        assert watchdog._pending_confirmation is True
+
+
+class TestConfirmTimeout:
+    def test_pending_confirmed_ok_when_position_goes_flat(self):
+        """G1: a PENDING flatten flips to 'ok' and releases the guard once the
+        position is observed flat on a later poll."""
+        ft = FreshnessTracker()
+        t0_ms = 1_000_000_000.0
+        strategy = _make_strategy(live_mode=True, has_position=True, freshness_tracker=ft)
+        node = _make_node()
+        watchdog = _primed_watchdog(node, strategy, ft, t0_ms)
+
+        import time as _time
+        _orig_time = _time.time
+        try:
+            _time.time = lambda: (t0_ms / 1000.0) + 121.0
+            assert watchdog.check_once() is True          # fires → pending
+            assert watchdog.last_result == "pending"
+            # Position becomes flat → next poll confirms.
+            strategy._current_position = None
+            assert watchdog.check_once() is False
+            assert watchdog.last_result == "ok"
+            assert watchdog._flatten_in_flight is False
+            assert watchdog._pending_confirmation is False
+        finally:
+            _time.time = _orig_time
+
+    def test_pending_times_out_and_re_fires(self):
+        """G1: if a submitted flatten is never confirmed flat within
+        confirm_timeout_s, the watchdog marks it 'unconfirmed', re-arms, and
+        RE-FIRES the defensive close on the next poll (position still open+stale)."""
+        ft = FreshnessTracker()
+        t0_ms = 1_000_000_000.0
+        strategy = _make_strategy(live_mode=True, has_position=True, freshness_tracker=ft)
+        node = _make_node()
+        watchdog = _primed_watchdog(node, strategy, ft, t0_ms)
+        watchdog.confirm_timeout_s = 30.0
+
+        import time as _time
+        _orig_time = _time.time
+        try:
+            # t0+121s: fires → pending (submission "succeeds" but position never
+            # goes flat — the exec channel is dead in the same outage).
+            _time.time = lambda: (t0_ms / 1000.0) + 121.0
+            assert watchdog.check_once() is True
+            assert watchdog.last_result == "pending"
+            assert watchdog.fired_count == 1
+            # t0+121+31s: past the 30s confirm timeout, still open → unconfirmed,
+            # guard cleared, and this same poll re-fires (age still > threshold).
+            _time.time = lambda: (t0_ms / 1000.0) + 121.0 + 31.0
+            assert watchdog.check_once() is True
+            assert watchdog.flatten_unconfirmed_count == 1
+            assert watchdog.fired_count == 2   # RE-FIRED, not latched off
+        finally:
+            _time.time = _orig_time
+
+
+class TestNonFiniteThresholdGuard:
+    def test_inf_and_nan_env_fall_back_to_default(self, monkeypatch):
+        """G9: a non-finite RTB_STALE_POSITION_FLATTEN_S must not silently
+        DISABLE the watchdog (inf → age>inf always False; nan → all comparisons
+        False). Both fall back to the documented default."""
+        for bad in ("inf", "-inf", "nan", "Infinity"):
+            monkeypatch.setenv("RTB_STALE_POSITION_FLATTEN_S", bad)
+            assert (
+                runner._resolve_stale_position_flatten_s()
+                == runner._DEFAULT_STALE_POSITION_FLATTEN_S
+            ), f"{bad!r} must fall back to the default, not disable the watchdog"
 
 
 class TestInertInBacktest:

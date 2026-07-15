@@ -3770,10 +3770,15 @@ def _resolve_stale_position_flatten_s() -> float:
         return _DEFAULT_STALE_POSITION_FLATTEN_S
     try:
         value = float(raw)
-        if value <= 0:
+        # G9 (JD RONDA 2 re-audit): a non-finite override silently DISABLES the
+        # safety watchdog — inf makes `age > threshold` forever False (never
+        # fires), and nan makes every comparison False too. Guard both, like the
+        # rest of the runner's env parsing (`_finite_float_or_default`), so a
+        # malformed override fails safe to the documented default.
+        if not math.isfinite(value) or value <= 0:
             return _DEFAULT_STALE_POSITION_FLATTEN_S
         return value
-    except ValueError:
+    except (ValueError, TypeError):
         return _DEFAULT_STALE_POSITION_FLATTEN_S
 
 
@@ -3818,6 +3823,7 @@ class _StalePositionWatchdogThread(threading.Thread):
         instrument_id: Any,
         stale_threshold_s: Optional[float] = None,
         poll_interval: float = 5.0,
+        confirm_timeout_s: float = 30.0,
     ) -> None:
         super().__init__(daemon=True, name="StalePositionWatchdog")
         self._node = node
@@ -3841,6 +3847,15 @@ class _StalePositionWatchdogThread(threading.Thread):
         # defensive flatten has been SCHEDULED for the current stale episode
         # until the position is observed flat again.
         self._flatten_in_flight: bool = False
+        # G1 (JD RONDA 2 re-audit): mirror the flatten watcher's G10
+        # pending→confirm→timeout so a SUBMITTED-but-not-confirmed flatten is
+        # not treated as done. Unlike the operator-driven flatten watcher, on
+        # timeout this watchdog RE-ARMS (`_flatten_in_flight=False`) so the next
+        # poll RETRIES the defensive close while the position is still open+stale.
+        self.confirm_timeout_s: float = confirm_timeout_s
+        self._pending_confirmation: bool = False
+        self._pending_since_wall_s: Optional[float] = None
+        self.flatten_unconfirmed_count: int = 0
         # JD RONDA 2 (F-A4): staleness age is measured in the WATCHDOG's own
         # wall-clock domain (this script is not on the fidelity no-wall-clock
         # scan path), never `wall_now - exchange_ts`. We track the EXCHANGE ts of
@@ -3869,8 +3884,18 @@ class _StalePositionWatchdogThread(threading.Thread):
         """
         try:
             self._strategy.close_all_positions(instrument_id)
-            self.last_result = "ok"
+            # G1 (JD RONDA 2 re-audit): a successful SUBMISSION is NOT a
+            # confirmed flat — the venue fill is async, and during the exact
+            # connectivity incident that made aggTrade stale the exec channel
+            # can accept-then-reject (or never fill) with no synchronous raise.
+            # Report "pending" and arm the confirmation poll; on timeout
+            # `_check_pending_confirmation` RE-ARMS so the next poll RETRIES.
+            # (The pre-fix "ok"-on-submission left the position unmanaged forever
+            # if the close never actually filled.)
+            self.last_result = "pending"
             self.last_error = None
+            self._pending_confirmation = True
+            self._pending_since_wall_s = time.time()
         except Exception as exc:
             # JD RONDA 2 fix (fix/live-order-lifecycle-r1): a raised
             # close_all_positions() means the position may STILL be OPEN — and
@@ -3883,6 +3908,8 @@ class _StalePositionWatchdogThread(threading.Thread):
             # on the next poll tick (bounded by the poll interval) while the
             # position stays open and stale.
             self._flatten_in_flight = False
+            self._pending_confirmation = False
+            self._pending_since_wall_s = None
             self.flatten_error_count += 1
             self._log.error(
                 "close_all_positions() raised during stale-position "
@@ -3892,6 +3919,47 @@ class _StalePositionWatchdogThread(threading.Thread):
             )
             self.last_result = "error"
             self.last_error = str(exc)
+
+    def _check_pending_confirmation(self) -> None:
+        """G1: poll for terminal confirmation of a PENDING defensive flatten.
+
+        Called on every `check_once` tick. Confirmation source: a genuine flat
+        position observed via `strategy._current_position is None` (the same
+        authoritative field the flatten watcher and this watchdog already use).
+        If confirmed flat → "ok" and clear the in-flight guard. If NOT confirmed
+        within `confirm_timeout_s` → mark "unconfirmed" and CLEAR the in-flight
+        guard so the next poll RE-FIRES the defensive close (the watchdog is
+        automatic — unlike the operator-driven flatten watcher, which waits for a
+        human to re-request — so it must retry on its own while the position is
+        still open and stale)."""
+        if not self._pending_confirmation:
+            return
+        is_flat = getattr(self._strategy, "_current_position", None) is None
+        if is_flat:
+            self.last_result = "ok"
+            self.last_error = None
+            self._pending_confirmation = False
+            self._pending_since_wall_s = None
+            self._flatten_in_flight = False
+            self._log.info(
+                "Defensive stale-position flatten confirmed — position is flat."
+            )
+            return
+        since = self._pending_since_wall_s or time.time()
+        if time.time() - since > self.confirm_timeout_s:
+            self.flatten_unconfirmed_count += 1
+            self.last_result = "unconfirmed"
+            self._pending_confirmation = False
+            self._pending_since_wall_s = None
+            # Auto-retry: clear the guard so the next poll re-fires while the
+            # position is still open and stale.
+            self._flatten_in_flight = False
+            self._log.warning(
+                "Defensive stale-position flatten submitted but NOT confirmed "
+                "flat within %.0fs (unconfirmed=%d) — position may still be "
+                "OPEN; RETRYING on the next poll tick.",
+                self.confirm_timeout_s, self.flatten_unconfirmed_count,
+            )
 
     def check_once(self) -> bool:
         """Check staleness once; if a position is open and critically stale
@@ -3919,6 +3987,10 @@ class _StalePositionWatchdogThread(threading.Thread):
             # in on_start when cfg.live_mode; None here means on_start has
             # not run yet, or a non-standard harness). Inert by design.
             return False
+
+        # G1: resolve any PENDING defensive flatten first (confirm flat, or
+        # time out and re-arm for retry) BEFORE re-evaluating staleness.
+        self._check_pending_confirmation()
 
         has_position = getattr(self._strategy, "_current_position", None) is not None
         if not has_position:
