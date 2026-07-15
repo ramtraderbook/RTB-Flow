@@ -1443,6 +1443,8 @@ def _resolve_chunk_start_day(
     cache_dir: Path,
     symbol: str,
     date_from: str,
+    imbalance_warmup_enabled: bool = False,
+    imbalance_warmup_lookback_days: int = 0,
 ) -> str | None:
     """Resolve the build-time ``chunk_start_day`` metadata for *date_from*'s
     cached day (JD-R3-002 FIX 2).
@@ -1453,13 +1455,17 @@ def _resolve_chunk_start_day(
     ``compare_entry_times``, since a warmup-matched replay cannot be built
     without knowing where the build's warmup window started.
 
-    Uses the DEFAULT actor plan / no imbalance-warmup override to resolve the
-    ``CacheContext`` — this matches what ``evaluate_from_nautilus_cache``
-    resolves internally for the ``compat_fixed_slippage`` cache lane
-    ``compare_entry_times`` always uses. If the cache was built with a
-    non-default imbalance-warmup config, the ``CacheKey`` here would miss
-    (day_cache is None) and this simply returns ``None``, falling back safely
-    to the legacy path rather than resolving a wrong day.
+    WU6 (cribado-cache-hardening, JD-A-R5 SUSPECT follow-up): *imbalance_warmup_enabled*
+    / *imbalance_warmup_lookback_days* MUST match the real build configuration under
+    test (threaded here by ``compare_entry_times``'s own caller) — resolving the
+    ``CacheContext`` with a hardcoded ``imbalance_warmup_enabled=False`` when the
+    cache was actually built WITH imbalance warmup makes ``actor_plan_hash`` (and
+    therefore ``CacheKey``) never match the on-disk artifact: ``storage.load(key)``
+    cleanly MISSES (returns ``None``) rather than resolving a wrong day — fail-safe,
+    but a missed optimization (the caller then falls back to the legacy fail-closed
+    path unnecessarily; see ``test_cache_r5_suspect_imbalance_warmup_hardcode.py``).
+    Defaults (``False``/``0``) preserve the old hardcoded behavior for callers that
+    don't know the build's imbalance-warmup config.
     """
     from backend_nautilus.backtest.cache import CacheKey, CacheStorage
     from backend_nautilus.backtest.nautilus_cache_evaluator import _resolve_cache_context
@@ -1467,8 +1473,8 @@ def _resolve_chunk_start_day(
     context = _resolve_cache_context(
         symbol=symbol,
         execution_mode="compat_fixed_slippage",
-        imbalance_warmup_enabled=False,
-        imbalance_warmup_lookback_days=0,
+        imbalance_warmup_enabled=imbalance_warmup_enabled,
+        imbalance_warmup_lookback_days=imbalance_warmup_lookback_days,
     )
     storage = CacheStorage(Path(cache_dir))
     key = CacheKey(
@@ -1509,6 +1515,8 @@ def _assert_single_chunk_range(
     date_from: str,
     date_to: str,
     execution_mode: str = "compat_fixed_slippage",
+    imbalance_warmup_enabled: bool = False,
+    imbalance_warmup_lookback_days: int = 0,
 ) -> None:
     """JD-A-004: fail-closed if the requested range spans more than one
     build-time cache chunk.
@@ -1525,6 +1533,10 @@ def _assert_single_chunk_range(
     ``build_cache_incremental``-style call covering the whole requested
     window) is unaffected: every requested day shares the same
     ``chunk_start_day`` and this is a no-op.
+
+    WU6 (cribado-cache-hardening): *imbalance_warmup_enabled* /
+    *imbalance_warmup_lookback_days* thread the real build config through, same
+    rationale as ``_resolve_chunk_start_day`` (defaults preserve old behavior).
     """
     from backend_nautilus.backtest.cache import CacheKey, CacheStorage
     from backend_nautilus.backtest.nautilus_cache_evaluator import (
@@ -1535,8 +1547,8 @@ def _assert_single_chunk_range(
     context = _resolve_cache_context(
         symbol=symbol,
         execution_mode=execution_mode,
-        imbalance_warmup_enabled=False,
-        imbalance_warmup_lookback_days=0,
+        imbalance_warmup_enabled=imbalance_warmup_enabled,
+        imbalance_warmup_lookback_days=imbalance_warmup_lookback_days,
     )
     storage = CacheStorage(Path(cache_dir))
 
@@ -1575,6 +1587,55 @@ def _assert_single_chunk_range(
             )
 
 
+# Sentinel values returned by ``_resolve_warmup_gating`` (WU6,
+# cribado-cache-hardening, Decision 4). Kept as string constants (not an Enum)
+# so the pure-logic test can assert on them without importing this module's
+# nautilus-heavy neighbors — this function itself has zero engine dependency.
+_WARMUP_GATE_NO_METADATA = "no_metadata"
+_WARMUP_GATE_NO_PRECEDING_WARMUP = "no_preceding_warmup"
+_WARMUP_GATE_WARMUP_MATCHED_REPLAY = "warmup_matched_replay"
+
+
+def _resolve_warmup_gating(
+    *,
+    chunk_start_day: str | None,
+    date_from: str,
+) -> str:
+    """Pure decision function (WU6, Decision 4): whether ``compare_entry_times``
+    should treat the cache as having a preceding warmup chunk that the fresh lane
+    must replay before comparing.
+
+    Replaces the OLD trigger (``any(int(d) > 0 for d in cache_warmup_days)`` —
+    tripped on EVERY production cache, since a build always has warmup > 0 by
+    default now) with the actual question that matters: does the cached day's
+    build window start BEFORE ``date_from``? That is precisely
+    ``chunk_start_day < date_from`` — a genuinely cold-started first day
+    (``chunk_start_day == date_from``) has NO warmup prefix and is NOT a
+    mismatch, regardless of how large ``warmup_days`` was configured.
+
+    Deliberately ignores ``warmup_days`` — the decision is boundary-based, not
+    flag-based (see nautilus-cache-contract spec, "Verify-Canary Warmup Gating
+    Correctness"). No I/O, no engine import — pure string comparison over
+    ``YYYY-MM-DD`` dates (lexicographic == chronological for this format).
+
+    Returns one of:
+      - ``_WARMUP_GATE_NO_METADATA``: ``chunk_start_day`` is ``None`` (legacy
+        cache or a cache miss under the resolved context) — caller must fail
+        closed (``WarmupMismatchError``) unless explicitly overridden.
+      - ``_WARMUP_GATE_NO_PRECEDING_WARMUP``: ``chunk_start_day == date_from``
+        (chunk 0 / cold start) — no mismatch, proceed without a warmup-matched
+        replay.
+      - ``_WARMUP_GATE_WARMUP_MATCHED_REPLAY``: ``chunk_start_day < date_from``
+        — a real warmup prefix exists; the caller must run a warmup-matched
+        fresh replay (or fail closed if it cannot, e.g. ``fresh_lane="harness"``).
+    """
+    if chunk_start_day is None:
+        return _WARMUP_GATE_NO_METADATA
+    if chunk_start_day >= date_from:
+        return _WARMUP_GATE_NO_PRECEDING_WARMUP
+    return _WARMUP_GATE_WARMUP_MATCHED_REPLAY
+
+
 def compare_entry_times(
     strategy_name: str,
     *,
@@ -1591,6 +1652,8 @@ def compare_entry_times(
     fresh_lane: str = "engine",
     allow_warmup_mismatch: bool = False,
     allow_unreliable_eval: bool = False,
+    imbalance_warmup_enabled: bool = False,
+    imbalance_warmup_lookback_days: int = 0,
 ) -> EntryTimesParityResult:
     """Signal-level parity guard (G2): drive ONE strategy through BOTH the
     cache-eval path (``evaluate_from_nautilus_cache``) AND a fresh replay,
@@ -1652,6 +1715,20 @@ def compare_entry_times(
             downgrade back to a warning and get a best-effort
             ``EntryTimesParityResult`` with
             ``.warmup_mismatch=True``.
+        imbalance_warmup_enabled / imbalance_warmup_lookback_days: WU6
+            (cribado-cache-hardening, JD-A-R5 SUSPECT follow-up). MUST match the
+            real build configuration of the cache under test when it was built
+            with ``--imbalance-warmup-days > 0`` — threaded into the
+            ``chunk_start_day`` resolution (``_resolve_chunk_start_day`` /
+            ``_assert_single_chunk_range``) so the ``CacheContext`` this function
+            resolves internally for those two helpers actually matches the
+            on-disk artifact's ``CacheKey``. Defaults (``False``/``0``) preserve
+            the old hardcoded-default behavior; a mismatched (or default, for a
+            cache that was actually built WITH imbalance warmup) value here does
+            NOT silently resolve a wrong artifact — ``CacheKey`` lookups always
+            miss cleanly (``None``) on a context mismatch, so the worst case is
+            an unnecessary fail-closed ``WarmupMismatchError``, never a wrong
+            comparison (see ``test_cache_r5_suspect_imbalance_warmup_hardcode.py``).
 
     Returns an ``EntryTimesParityResult``; callers decide whether to assert
     on ``.matches`` or raise ``SignalParityError`` themselves.
@@ -1719,60 +1796,69 @@ def compare_entry_times(
         )
         parity_unreliable = True
 
-    # FIX 4 (Round-2 JD, was JD-A-004 warn-only): the fresh lane below ALWAYS
-    # cold-starts at date_from with NO warmup-tick replay (true for both
-    # "engine" and "harness"), while the cache-eval lane consumes indicator
-    # state seeded by the cache builder's warmup replay. Comparing entry
-    # times across that warmup-state mismatch can report spurious
-    # divergences that are an artifact of this function's cold-start fresh
-    # lane, not an evaluator bug. Previously this only logged a WARNING and
-    # let the caller trust `.matches` regardless. Fail-closed by default: a
-    # caller must explicitly opt in via allow_warmup_mismatch=True to get a
-    # best-effort result instead of an exception.
-    # JD-A-005: the previous ``... or []`` fallback treated a cache_stats dict
-    # that is MISSING the "warmup_days" key the exact same way as one that
-    # explicitly reports "warmup_days": [] — a fail-OPEN hole that let a cache
-    # whose metrics simply lack this metadata silently bypass FIX 4's
-    # fail-closed gate. A sentinel distinguishes "explicitly zero/empty"
-    # (genuinely no warmup, gate correctly stays closed-but-passing) from
-    # "unknown" (the metadata is absent, so warmup state can't be verified at
-    # all — must be treated as a mismatch requiring the same explicit
-    # allow_warmup_mismatch=True opt-in as a genuine warmup_days > 0).
-    _MISSING_WARMUP_METADATA = object()
+    # WU6 (cribado-cache-hardening, Decision 4): the TRIGGER for "does the
+    # fresh lane need a warmup-matched replay before comparing?" used to be
+    # ``any(int(d) > 0 for d in cache_warmup_days)`` — which trips on EVERY
+    # production cache, since a build always has warmup > 0 by default now,
+    # and only ever passed via the warmup-matched-replay branch below or
+    # ``allow_warmup_mismatch=True`` (untrusted result). The real question is
+    # whether the cached day's build window starts BEFORE ``date_from`` —
+    # ``chunk_start_day < date_from`` — resolved via ``_resolve_warmup_gating``
+    # (pure decision fn, sys-py testable) over ``_resolve_chunk_start_day``'s
+    # metadata read. ``cache_warmup_days``/``_cache_stats`` are kept below
+    # purely for the informational log/error text, no longer for gating.
+    #
+    # FIX 4 (Round-2 JD, was JD-A-004 warn-only) / JD-A-005 (fail-closed on
+    # missing metadata, not fail-open) are PRESERVED under the new trigger:
+    # ``chunk_start_day is None`` (legacy cache, missing metadata, or a
+    # ``CacheKey`` miss under a mismatched ``imbalance_warmup_enabled`` — see
+    # ``_resolve_chunk_start_day`` docstring) still routes to the fail-closed
+    # ``WarmupMismatchError`` path unless ``allow_warmup_mismatch=True``.
     _cache_stats = cached_metrics.get("cache_stats") or {}
+    _MISSING_WARMUP_METADATA = object()
     _raw_warmup_days = _cache_stats.get("warmup_days", _MISSING_WARMUP_METADATA)
-    if _raw_warmup_days is _MISSING_WARMUP_METADATA or _raw_warmup_days is None:
-        cache_warmup_days: list = []
-        warmup_mismatch = True
-        _warmup_metadata_missing = True
-    else:
-        cache_warmup_days = _raw_warmup_days
-        warmup_mismatch = any(int(d) > 0 for d in cache_warmup_days)
-        _warmup_metadata_missing = False
+    cache_warmup_days: list = (
+        [] if _raw_warmup_days is _MISSING_WARMUP_METADATA or _raw_warmup_days is None
+        else _raw_warmup_days
+    )
+
+    chunk_start_day = _resolve_chunk_start_day(
+        cache_dir=cache_dir,
+        symbol=symbol,
+        date_from=date_from,
+        imbalance_warmup_enabled=imbalance_warmup_enabled,
+        imbalance_warmup_lookback_days=imbalance_warmup_lookback_days,
+    )
+    _warmup_gate = _resolve_warmup_gating(chunk_start_day=chunk_start_day, date_from=date_from)
+    warmup_mismatch = _warmup_gate != _WARMUP_GATE_NO_PRECEDING_WARMUP
+    _warmup_metadata_missing = _warmup_gate == _WARMUP_GATE_NO_METADATA
+
     # JD-R3-002 FIX 2: before failing closed, try to give the fresh lane a
-    # WARMUP-MATCHED replay instead — resolve the cache's build-time
-    # ``chunk_start_day`` for date_from and replay that same warmup window
-    # through the fresh engine lane first. This makes the comparison apples-
-    # to-apples for a correctly-built production cache (warmup_days > 0),
-    # letting the gate PASS it instead of only ever being usable with
-    # ``allow_warmup_mismatch=True`` (which reports an untrusted result).
-    # Only supported for fresh_lane="engine" — the harness lane has no
-    # warmup-replay parameter and keeps the old fail-closed behavior.
+    # WARMUP-MATCHED replay instead — replay the resolved ``chunk_start_day``
+    # window through the fresh engine lane first. This makes the comparison
+    # apples-to-apples for a correctly-built production cache with a real
+    # warmup prefix, letting the gate PASS it instead of only ever being
+    # usable with ``allow_warmup_mismatch=True`` (which reports an untrusted
+    # result). Only supported for fresh_lane="engine" — the harness lane has
+    # no warmup-replay parameter and keeps the old fail-closed behavior.
     warmup_start_date: str | None = None
     if warmup_mismatch and fresh_lane == "engine":
-        # JD-A-004: fail-closed BEFORE building a warmup-matched replay if the
+        # JD-A-004: fail-closed BEFORE trusting a warmup-matched replay if the
         # requested range spans more than one build-time cache chunk — see
         # MultiChunkRangeError docstring. Must run first: a multi-chunk range
         # would otherwise silently pass the single-chunk warmup match below
         # and get reported as a trusted result for days it does not actually
         # cover.
         _assert_single_chunk_range(
-            cache_dir=cache_dir, symbol=symbol, date_from=date_from, date_to=date_to,
+            cache_dir=cache_dir,
+            symbol=symbol,
+            date_from=date_from,
+            date_to=date_to,
+            imbalance_warmup_enabled=imbalance_warmup_enabled,
+            imbalance_warmup_lookback_days=imbalance_warmup_lookback_days,
         )
-        warmup_start_date = _resolve_chunk_start_day(
-            cache_dir=cache_dir, symbol=symbol, date_from=date_from
-        )
-        if warmup_start_date is not None and warmup_start_date < date_from:
+        if _warmup_gate == _WARMUP_GATE_WARMUP_MATCHED_REPLAY:
+            warmup_start_date = chunk_start_day
             _log.info(
                 "compare_entry_times(%s): cache warmup detected — running a "
                 "WARMUP-MATCHED fresh replay from chunk_start_day=%s through "

@@ -182,6 +182,8 @@ def _run_parity_canary(
     data_dir: str,
     strategies_dir: str,
     symbol: str = "btcusdt",
+    imbalance_warmup_enabled: bool = False,
+    imbalance_warmup_lookback_days: int = 0,
 ) -> None:
     """Run the REAL signal-parity gate (JD-A-R5 M1b) on each canary strategy
     over a single built day, raising ``SignalParityError`` if ANY canary's
@@ -195,6 +197,15 @@ def _run_parity_canary(
     to it. ``compare_entry_times`` drives a real fresh ``BacktestEngine``
     replay per canary strategy, so this is deliberately opt-in
     (``--verify-parity``), never run on every build.
+
+    WU6 (cribado-cache-hardening): *imbalance_warmup_enabled* /
+    *imbalance_warmup_lookback_days* MUST mirror THIS build's own
+    ``--imbalance-warmup-days`` config (see ``main()``'s call site) — otherwise
+    ``compare_entry_times``'s internal ``chunk_start_day`` resolution resolves
+    a ``CacheContext`` that never matches the artifact this build just wrote,
+    and the canary spuriously falls back to the legacy fail-closed path (see
+    ``cache_verify.py::_resolve_chunk_start_day`` docstring and
+    ``test_cache_r5_suspect_imbalance_warmup_hardcode.py``).
     """
     from backend_nautilus.backtest.cache_verify import SignalParityError, compare_entry_times
 
@@ -208,6 +219,8 @@ def _run_parity_canary(
             data_dir=Path(data_dir),
             strategies_dir=strategies_dir,
             symbol=symbol,
+            imbalance_warmup_enabled=imbalance_warmup_enabled,
+            imbalance_warmup_lookback_days=imbalance_warmup_lookback_days,
         )
         if not result.matches:
             # JD-A-004: only_in_cache/only_in_fresh are TIMESTAMP diffs — a
@@ -1199,6 +1212,8 @@ def main() -> None:
                     data_dir=args.data_dir,
                     strategies_dir=args.strategies_dir,
                     symbol=args.symbol,
+                    imbalance_warmup_enabled=args.imbalance_warmup_days > 0,
+                    imbalance_warmup_lookback_days=args.imbalance_warmup_days,
                 )
             except Exception as exc:
                 print(f"\n[FAILED] --verify-parity: {exc}")
