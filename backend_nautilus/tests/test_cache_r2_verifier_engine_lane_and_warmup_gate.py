@@ -17,6 +17,16 @@ runners to keep them fast and deterministic — no aggTrades fixture data or a
 real cache build is required (the real end-to-end path is already exercised
 by ``test_cache_signal_parity.py``'s real-data companion test, which now
 implicitly runs through the engine-based fresh lane by default).
+
+WU6 (cribado-cache-hardening, Decision 4) note: the "no mismatch" trigger is
+now boundary-based (``chunk_start_day < date_from``, resolved via
+``_resolve_chunk_start_day`` against the on-disk cache) rather than
+``warmup_days > 0`` alone. These tests use ``cache_dir="unused"`` with no real
+on-disk artifact, so ``_resolve_chunk_start_day`` would otherwise always miss
+(return ``None``) and fail closed regardless of the stubbed ``warmup_days`` —
+tests asserting the "no preceding warmup" (chunk 0 / cold start) path now
+ALSO stub ``_resolve_chunk_start_day`` directly (via ``_stub_no_preceding_warmup``)
+to simulate ``chunk_start_day == date_from`` without needing a real cache dir.
 """
 from __future__ import annotations
 
@@ -60,6 +70,17 @@ def _stub_cache_eval(monkeypatch, *, warmup_days: list[int], cache_entries: list
     )
 
 
+def _stub_no_preceding_warmup(monkeypatch, *, date_from: str):
+    """WU6: patch ``_resolve_chunk_start_day`` to simulate a cold-started
+    chunk 0 (``chunk_start_day == date_from``) without a real on-disk cache
+    artifact — this is now the trigger the "no mismatch" tests need, since
+    the gate is boundary-based rather than ``warmup_days``-flag-based."""
+
+    monkeypatch.setattr(
+        cache_verify, "_resolve_chunk_start_day", lambda **kwargs: date_from
+    )
+
+
 def _stub_cache_eval_missing_warmup_metadata(monkeypatch, *, cache_entries: list[float], cache_stats: dict | None = None):
     """Like ``_stub_cache_eval`` but the cache_stats dict has NO ``warmup_days``
     key at all (JD-A-005: distinguishes "unknown" from "explicitly zero")."""
@@ -95,6 +116,7 @@ class TestFix3EngineIsDefaultFreshLane:
         """Selecting the legacy harness dispatcher must be loud — a caller
         must not silently get a non-production-faithful comparison."""
         _stub_cache_eval(monkeypatch, warmup_days=[0], cache_entries=[])
+        _stub_no_preceding_warmup(monkeypatch, date_from="2026-03-10")
         monkeypatch.setattr(
             cache_verify,
             "_run_fresh_replay_via_harness",
@@ -122,6 +144,7 @@ class TestFix3EngineIsDefaultFreshLane:
         """fresh_lane='engine' (default) must route through
         _run_fresh_replay_via_engine, not the harness."""
         _stub_cache_eval(monkeypatch, warmup_days=[0], cache_entries=[])
+        _stub_no_preceding_warmup(monkeypatch, date_from="2026-03-10")
         calls: list[str] = []
         monkeypatch.setattr(
             cache_verify,
@@ -183,7 +206,15 @@ class TestFix4WarmupMismatchFailClosed:
         assert result.matches  # both lanes stubbed with entries=[1.0]
 
     def test_no_mismatch_when_warmup_days_all_zero(self, monkeypatch):
+        """WU6: renamed intent — the OLD trigger read this as "warmup_days
+        all zero -> no mismatch"; the NEW boundary-based trigger reads it as
+        "chunk_start_day == date_from (cold start / chunk 0) -> no
+        mismatch", which is what ``_stub_no_preceding_warmup`` simulates.
+        ``warmup_days=[0]`` is kept in the cache_stats stub only because it's
+        realistic (a genuinely zero-warmup build), not because it drives the
+        gate anymore."""
         _stub_cache_eval(monkeypatch, warmup_days=[0], cache_entries=[])
+        _stub_no_preceding_warmup(monkeypatch, date_from="2026-03-10")
         monkeypatch.setattr(
             cache_verify, "_run_fresh_replay_via_engine", lambda *a, **kw: _FakeStrategy([])
         )
@@ -198,6 +229,46 @@ class TestFix4WarmupMismatchFailClosed:
         )
 
         assert result.warmup_mismatch is False
+
+    def test_no_mismatch_when_chunk_start_day_before_date_from_but_replay_succeeds(self, monkeypatch):
+        """WU6 (Decision 4, new scenario): chunk_start_day < date_from -> a
+        real warmup prefix exists -> the warmup-matched-replay branch runs
+        and (on success) the result is reported as NOT a mismatch, same as
+        the pre-WU6 JD-R3-002 FIX 2 behavior for warmup_days > 0 -- this
+        locks in that the boundary-based trigger still reaches the existing
+        matched-replay path, not just the new cold-start no-op case."""
+        from datetime import datetime, timezone
+
+        date_from = "2026-03-10"
+        # Entry AT date_from's own timestamp -- the post-matched-replay
+        # filter in compare_entry_times keeps only fresh entries with
+        # ``t >= date_from_ms``, discarding warmup-period bookings.
+        entry_ms = datetime.strptime(date_from, "%Y-%m-%d").replace(
+            tzinfo=timezone.utc
+        ).timestamp() * 1000
+
+        _stub_cache_eval(monkeypatch, warmup_days=[60], cache_entries=[entry_ms])
+        monkeypatch.setattr(
+            cache_verify, "_resolve_chunk_start_day", lambda **kwargs: "2026-01-15"
+        )
+        monkeypatch.setattr(
+            cache_verify, "_assert_single_chunk_range", lambda **kwargs: None
+        )
+        monkeypatch.setattr(
+            cache_verify, "_run_fresh_replay_via_engine", lambda *a, **kw: _FakeStrategy([entry_ms])
+        )
+
+        result = compare_entry_times(
+            "whatever",
+            date_from=date_from,
+            date_to=date_from,
+            cache_dir="unused",
+            data_dir="unused",
+            strategies_dir="unused",
+        )
+
+        assert result.warmup_mismatch is False
+        assert result.matches
 
     def test_missing_warmup_metadata_raises_by_default(self, monkeypatch):
         """JD-A-005: a cache_stats dict with NO 'warmup_days' key at all must

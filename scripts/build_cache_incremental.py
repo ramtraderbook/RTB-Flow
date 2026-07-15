@@ -433,7 +433,31 @@ async def main_async(args) -> int:
     return 0
 
 
+_DEPRECATION_BANNER = """
+################################################################################
+# DEPRECATED (motor LEGACY, backend/) — build_cache_incremental.py
+#
+# Este script construye el Indicator Stream Cache del motor Legacy
+# (backend/backtest/, backend/backtest/indicator_cache.py). Está EN RETIRO.
+#
+# El cache canonico para hunt de edge a escala es el CRIBADO NAUTILUS:
+#     python scripts/build_cache_nautilus.py --from <YYYY-MM-DD> --to <YYYY-MM-DD>
+#
+# Ver docs/NAUTILUS_BACKTESTER_USAGE.md y docs/archive/INDICATOR_CACHE.md
+# (este último ya archivado como referencia del motor legacy).
+################################################################################
+"""
+
+
 def main():
+    # Banner-only deprecation notice (no rewrite of the build logic below) —
+    # WU1 cosmetics, cribado-cache-hardening. Motor Legacy en retiro; el
+    # cache canonico es build_cache_nautilus.py (motor Nautilus).
+    print(_DEPRECATION_BANNER, file=sys.stderr)
+    logger.warning(
+        "build_cache_incremental.py is DEPRECATED (motor Legacy, en retiro). "
+        "Use scripts/build_cache_nautilus.py (Cribado Nautilus, canonico) instead."
+    )
     args = parse_args()
     sys.exit(asyncio.run(main_async(args)))
 

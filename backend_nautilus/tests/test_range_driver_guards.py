@@ -1,0 +1,279 @@
+"""WU4 (cribado-cache-hardening) — done-marker coverage + range alignment.
+
+Covers cache-resilience spec CR-2 (MODIFIED, done-marker artifact-verified
+validity) and CR-6 (ADDED, range alignment validation) against
+scripts/build_cache_range_driver.py. Both are sys-py pure-logic — no
+Nautilus engine import needed.
+"""
+from __future__ import annotations
+
+import subprocess
+import sys
+from datetime import timedelta
+from pathlib import Path
+
+import pytest
+
+from backend_nautilus.backtest.cache import CacheKey, CacheStorage, DayCache
+from scripts.build_cache_range_driver import (
+    RangeUnalignedError,
+    _marker_is_valid,
+    _split_into_ranges,
+    _validate_range_alignment,
+)
+
+
+class _FakeContext:
+    def __init__(self, code_hash="ch1", actor_plan_hash="ap1", engine_order_hash="eo1"):
+        self.code_hash = code_hash
+        self.actor_plan_hash = actor_plan_hash
+        self.engine_order_hash = engine_order_hash
+        self.symbol = "BTCUSDT"
+        self.execution_mode = "compat_fixed_slippage"
+
+
+def _valid_marker(context: _FakeContext) -> dict:
+    return {
+        "schema_version": 1,
+        "code_hash": context.code_hash,
+        "actor_plan_hash": context.actor_plan_hash,
+        "engine_order_hash": context.engine_order_hash,
+        "date_from": "2026-03-01",
+        "date_to": "2026-03-02",
+    }
+
+
+def _save_day(storage: CacheStorage, context: _FakeContext, date: str) -> CacheKey:
+    key = CacheKey(
+        date=date,
+        symbol=context.symbol,
+        code_hash=context.code_hash,
+        actor_plan_hash=context.actor_plan_hash,
+        execution_mode=context.execution_mode,
+        engine_order_hash=context.engine_order_hash,
+    )
+    storage.save(DayCache(key=key, snapshots=[], total_ticks=0, metadata={}))
+    return key
+
+
+# ── 4.1 — done-marker coverage: missing day artifact invalidates the marker ─
+
+
+def test_marker_valid_when_hashes_match_and_no_coverage_args_given():
+    """Back-compat: omitting cache_dir/range_from/range_to keeps the old
+    hash-only behavior (callers that don't opt into the coverage check)."""
+    context = _FakeContext()
+    marker = _valid_marker(context)
+    assert _marker_is_valid(marker, context) is True
+
+
+def test_marker_invalid_when_referenced_day_artifact_missing(tmp_path: Path):
+    context = _FakeContext()
+    storage = CacheStorage(tmp_path)
+    _save_day(storage, context, "2026-03-01")
+    # 2026-03-02 deliberately NOT saved — simulates a deleted/never-completed
+    # day artifact after the marker was written.
+    marker = _valid_marker(context)
+
+    valid = _marker_is_valid(
+        marker, context,
+        cache_dir=tmp_path, range_from="2026-03-01", range_to="2026-03-02",
+    )
+    assert valid is False, (
+        "A marker whose hashes match but whose referenced day artifact is "
+        "missing must be treated as INVALID — the range must not be skipped."
+    )
+
+
+def test_marker_valid_when_all_referenced_days_present(tmp_path: Path):
+    context = _FakeContext()
+    storage = CacheStorage(tmp_path)
+    _save_day(storage, context, "2026-03-01")
+    _save_day(storage, context, "2026-03-02")
+    marker = _valid_marker(context)
+
+    valid = _marker_is_valid(
+        marker, context,
+        cache_dir=tmp_path, range_from="2026-03-01", range_to="2026-03-02",
+    )
+    assert valid is True
+
+
+def test_marker_invalid_when_day_artifact_corrupt(tmp_path: Path):
+    context = _FakeContext()
+    storage = CacheStorage(tmp_path)
+    key1 = _save_day(storage, context, "2026-03-01")
+    _save_day(storage, context, "2026-03-02")
+
+    # Corrupt day 1's artifact in place.
+    path = storage._path_for(key1)
+    path.write_bytes(b"not a valid gzip pickle")
+
+    marker = _valid_marker(context)
+    valid = _marker_is_valid(
+        marker, context,
+        cache_dir=tmp_path, range_from="2026-03-01", range_to="2026-03-02",
+    )
+    assert valid is False
+
+
+def test_marker_invalid_when_hashes_mismatch_even_with_full_coverage(tmp_path: Path):
+    """Hash mismatch must still win — coverage alone never overrides a stale
+    code_hash/actor_plan_hash/engine_order_hash."""
+    context = _FakeContext()
+    storage = CacheStorage(tmp_path)
+    _save_day(storage, context, "2026-03-01")
+    _save_day(storage, context, "2026-03-02")
+
+    stale_marker = _valid_marker(context)
+    stale_marker["code_hash"] = "some-other-hash"
+
+    valid = _marker_is_valid(
+        stale_marker, context,
+        cache_dir=tmp_path, range_from="2026-03-01", range_to="2026-03-02",
+    )
+    assert valid is False
+
+
+def test_marker_none_is_invalid():
+    context = _FakeContext()
+    assert _marker_is_valid(None, context) is False
+
+
+# ── 4.2/4.3 — range alignment validation (CR-6) ────────────────────────────
+
+
+def test_unaligned_range_raises_by_default():
+    """range_days=100, chunk_days=30 is not evenly divisible — must fail
+    loudly before any chunk build starts, unless --allow-unaligned."""
+    with pytest.raises(RangeUnalignedError):
+        _validate_range_alignment(range_days=100, chunk_days=30, allow_unaligned=False)
+
+
+def test_aligned_range_does_not_raise():
+    _validate_range_alignment(range_days=30, chunk_days=30, allow_unaligned=False)
+    _validate_range_alignment(range_days=90, chunk_days=30, allow_unaligned=False)
+
+
+def test_unaligned_range_allowed_with_explicit_opt_out(caplog):
+    """--allow-unaligned downgrades the fail-loud error back to a warning and
+    lets the driver proceed with the (necessarily uneven) final chunk."""
+    import logging
+
+    with caplog.at_level(logging.WARNING, logger="scripts.build_cache_range_driver"):
+        _validate_range_alignment(range_days=100, chunk_days=30, allow_unaligned=True)
+    # Must not raise, and a signal must still be emitted (not fully silent).
+    warnings = [r for r in caplog.records if "not a multiple" in r.message or "unaligned" in r.message.lower()]
+    assert len(warnings) >= 1
+
+
+def test_zero_chunk_days_does_not_crash_alignment_check():
+    """chunk_days<=0 must not divide-by-zero — degrade gracefully (the CLI's
+    own default guard already coerces <=0 chunk_days elsewhere; the
+    alignment check must not crash regardless)."""
+    _validate_range_alignment(range_days=100, chunk_days=0, allow_unaligned=False)
+
+
+# ── CLI wiring smoke: --allow-unaligned flag exists ────────────────────────
+
+
+def test_cli_help_lists_allow_unaligned_flag():
+    result = subprocess.run(
+        [sys.executable, "scripts/build_cache_range_driver.py", "--help"],
+        capture_output=True, text=True, timeout=30,
+    )
+    assert "--allow-unaligned" in result.stdout
+
+
+# ── 4.4 — CR-8: parquet-missing warmup continuity disclosure ──────────────
+
+
+def test_build_chunk_result_warmup_missing_field_defaults_empty():
+    from scripts.build_cache_nautilus import BuildChunkResult
+
+    result = BuildChunkResult()
+    assert result.warmup_days_missing_parquet == []
+    assert result.warmup_days_skipped_missing_parquet == 0
+
+
+def test_build_chunk_result_warmup_missing_field_disclosed():
+    """A chunk/build result with warmup-window gaps must expose them as a
+    structured field (list of dates) AND a counter-family sibling of
+    days_skipped_missing_parquet — not console-log-only."""
+    from scripts.build_cache_nautilus import BuildChunkResult
+
+    result = BuildChunkResult(warmup_days_missing_parquet=["2026-01-05", "2026-01-06"])
+    assert result.warmup_days_missing_parquet == ["2026-01-05", "2026-01-06"]
+    assert result.warmup_days_skipped_missing_parquet == 2
+    # Warmup-window gaps must NOT count toward days_skipped_missing_parquet
+    # (that counter only tracks REQUESTED days, per the pre-existing R4 fix)
+    # nor flip is_complete for a chunk whose requested days all succeeded.
+    assert result.days_skipped_missing_parquet == 0
+    assert result.is_complete
+
+
+def test_write_build_report_includes_warmup_gap_disclosure(tmp_path: Path):
+    """The persisted cache_build_report.json must record the warmup-window
+    discontinuity as a structured field, not rely on console output alone."""
+    import json
+
+    from scripts.build_cache_nautilus import _write_build_report
+
+    _write_build_report(
+        cache_dir=str(tmp_path),
+        date_from="2026-01-01",
+        date_to="2026-01-10",
+        symbol="btcusdt",
+        days_attempted=10,
+        days_cached=10,
+        days_skipped_missing_parquet=0,
+        days_failed=0,
+        total_ticks=12345,
+        elapsed_seconds=1.5,
+        errors=[],
+        warmup_days_missing_parquet=["2025-12-20", "2025-12-21"],
+    )
+
+    report_path = tmp_path / "cache_build_report.json"
+    assert report_path.exists()
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+    assert report["warmup_days_missing_parquet"] == ["2025-12-20", "2025-12-21"]
+    assert report["counters"]["warmup_days_skipped_missing_parquet"] == 2
+
+
+def test_write_build_report_defaults_warmup_gap_to_empty(tmp_path: Path):
+    """Back-compat: omitting warmup_days_missing_parquet must not crash and
+    must default to an empty disclosure (no false discontinuity signal)."""
+    import json
+
+    from scripts.build_cache_nautilus import _write_build_report
+
+    _write_build_report(
+        cache_dir=str(tmp_path),
+        date_from="2026-01-01",
+        date_to="2026-01-10",
+        symbol="btcusdt",
+        days_attempted=10,
+        days_cached=10,
+        days_skipped_missing_parquet=0,
+        days_failed=0,
+        total_ticks=12345,
+        elapsed_seconds=1.5,
+        errors=[],
+    )
+
+    report = json.loads((tmp_path / "cache_build_report.json").read_text(encoding="utf-8"))
+    assert report["warmup_days_missing_parquet"] == []
+    assert report["counters"]["warmup_days_skipped_missing_parquet"] == 0
+
+
+def test_build_chunk_worker_tuple_includes_warmup_missing_on_error_path():
+    """The worker's malformed-args_tuple error path must still return the
+    full 9-element shape (including the new warmup-missing slot) so the
+    parallel-path unpack in main() never breaks on a malformed entry."""
+    from scripts.build_cache_nautilus import _build_chunk_worker
+
+    result = _build_chunk_worker(("only", "two"))
+    assert len(result) == 9
+    assert result[-1] == []
+

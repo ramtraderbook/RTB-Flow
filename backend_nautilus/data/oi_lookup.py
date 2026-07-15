@@ -32,6 +32,17 @@ import pandas as pd
 
 logger = logging.getLogger(__name__)
 
+# WU1 hardening: OILookup is instantiated once per actor per engine run
+# (OITrackerActor, BarStatsActor, OISignalsActor — up to 3x per chunk build),
+# and a multi-chunk Cribado build spins a fresh engine (and therefore fresh
+# OILookup instances) per chunk. Without dedup, a build over a range with no
+# OI data on disk would emit the same "OI dir absent" warning dozens/hundreds
+# of times — real signal drowned in repeat-spam. This process-lifetime set
+# ensures each distinct missing oi_dir path is warned about exactly ONCE per
+# process (each multiprocessing worker process gets its own set, which is
+# the correct granularity — still no per-instantiation spam within a worker).
+_warned_missing_oi_dirs: set[str] = set()
+
 
 class OILookup:
     """OI history lookup: 5m-snapped map construction, graceful-degradation get().
@@ -78,6 +89,20 @@ class OILookup:
     def __init__(self, data_dir: str | Path, symbol: str = "btcusdt") -> None:
         self.map: dict[int, float] = {}
         oi_dir = os.path.join(str(data_dir), symbol.lower(), "oi_history")
+        if not os.path.isdir(oi_dir):
+            # WU1 hardening: previously silent — a missing OI dir degraded
+            # every OI-dependent indicator to None with zero operator signal.
+            # One-shot per distinct path per process (see _warned_missing_oi_dirs
+            # docstring above) to avoid repeat-spam across chunk builds.
+            if oi_dir not in _warned_missing_oi_dirs:
+                _warned_missing_oi_dirs.add(oi_dir)
+                logger.warning(
+                    "OILookup: OI directory absent — OI-dependent indicators "
+                    "will degrade to None for this build. oi_dir=%s "
+                    "(re-download with scripts/download_history.py or accept "
+                    "the None-degradation per CLAUDE.md OI limitations).",
+                    oi_dir,
+                )
         if os.path.isdir(oi_dir):
             for fname in sorted(os.listdir(oi_dir)):
                 if fname.endswith(".parquet"):

@@ -35,7 +35,10 @@ _log = logging.getLogger(__name__)
 
 _SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 PROJECT_ROOT = os.path.dirname(_SCRIPT_DIR)
-NAUTILUS_ROOT = "C:/Users/ramir/Desktop/RTB-Flow-v1.0"
+# Derived from the repo root (not hardcoded to a single developer's clone
+# path) — NAUTILUS_ROOT and PROJECT_ROOT are the same checkout here; kept as
+# a separate name for parity with other entrypoints' sys.path wiring.
+NAUTILUS_ROOT = PROJECT_ROOT
 
 for _p in [NAUTILUS_ROOT, PROJECT_ROOT]:
     if _p in sys.path:
@@ -179,6 +182,8 @@ def _run_parity_canary(
     data_dir: str,
     strategies_dir: str,
     symbol: str = "btcusdt",
+    imbalance_warmup_enabled: bool = False,
+    imbalance_warmup_lookback_days: int = 0,
 ) -> None:
     """Run the REAL signal-parity gate (JD-A-R5 M1b) on each canary strategy
     over a single built day, raising ``SignalParityError`` if ANY canary's
@@ -192,6 +197,15 @@ def _run_parity_canary(
     to it. ``compare_entry_times`` drives a real fresh ``BacktestEngine``
     replay per canary strategy, so this is deliberately opt-in
     (``--verify-parity``), never run on every build.
+
+    WU6 (cribado-cache-hardening): *imbalance_warmup_enabled* /
+    *imbalance_warmup_lookback_days* MUST mirror THIS build's own
+    ``--imbalance-warmup-days`` config (see ``main()``'s call site) — otherwise
+    ``compare_entry_times``'s internal ``chunk_start_day`` resolution resolves
+    a ``CacheContext`` that never matches the artifact this build just wrote,
+    and the canary spuriously falls back to the legacy fail-closed path (see
+    ``cache_verify.py::_resolve_chunk_start_day`` docstring and
+    ``test_cache_r5_suspect_imbalance_warmup_hardcode.py``).
     """
     from backend_nautilus.backtest.cache_verify import SignalParityError, compare_entry_times
 
@@ -205,6 +219,8 @@ def _run_parity_canary(
             data_dir=Path(data_dir),
             strategies_dir=strategies_dir,
             symbol=symbol,
+            imbalance_warmup_enabled=imbalance_warmup_enabled,
+            imbalance_warmup_lookback_days=imbalance_warmup_lookback_days,
         )
         if not result.matches:
             # JD-A-004: only_in_cache/only_in_fresh are TIMESTAMP diffs — a
@@ -292,11 +308,25 @@ class BuildChunkResult:
     days_skipped_missing_parquet: int = 0
     days_failed: int = 0
     errors: list[str] = field(default_factory=list)
+    # WU4 (cribado-cache-hardening, CR-8): dates INSIDE this chunk's WARMUP
+    # window (not requested save days) whose aggTrades parquet was missing.
+    # Same "family" as days_skipped_missing_parquet (structured disclosure,
+    # not silently dropped) but deliberately a SEPARATE field — warmup-day
+    # gaps must not inflate days_skipped_missing_parquet/is_partial/exit-code
+    # (those only count REQUESTED days, per the R4 fix above), yet a
+    # discontinuous warmup window is still a real fidelity-relevant fact that
+    # must be disclosed on the build result rather than console-log-only.
+    warmup_days_missing_parquet: list[str] = field(default_factory=list)
 
     @property
     def days_skipped_missing_data(self) -> int:
         """Back-compat read-only alias for ``days_skipped_missing_parquet`` (PR2 rename)."""
         return self.days_skipped_missing_parquet
+
+    @property
+    def warmup_days_skipped_missing_parquet(self) -> int:
+        """Count form of ``warmup_days_missing_parquet`` (CR-8 counter family)."""
+        return len(self.warmup_days_missing_parquet)
 
     @property
     def is_complete(self) -> bool:
@@ -324,6 +354,112 @@ class BuildChunkResult:
         )
 
 
+def _day_cached_with_matching_warmup(
+    storage: "CacheStorage",  # noqa: F821 — imported lazily inside _build_chunk
+    key: "CacheKey",  # noqa: F821 — imported lazily inside _build_chunk
+    *,
+    expected_warmup_days: int,
+    expected_chunk_start_day: str,
+) -> bool:
+    """WU3+FIX1 (cribado-cache-hardening, JD round-1) per-day skip-guard predicate.
+
+    Returns True only when *key*'s artifact exists, is readable (not
+    corrupt), its stored build-provenance metadata (``warmup_days``/
+    ``chunk_start_day``) matches the CURRENTLY REQUESTED chunk's values, AND
+    it is NOT a dead day (bars closed but every published value empty/None
+    — see ``is_dead_day``).
+
+    Warmup is a build-provenance property, not part of ``CacheKey``'s
+    filename identity (``code_hash``/``actor_plan_hash``/``execution_mode``/
+    ``engine_order_hash`` only — see design.md Decision 2, option (b)). Two
+    builds of the same day/code_hash/actor_plan_hash but DIFFERENT
+    ``--warmup-days`` must therefore NOT be silently treated as
+    interchangeable by the skip-guard (cache-key-integrity spec, "Warmup
+    Days Are Part of Cache Artifact Identity").
+
+    A legacy artifact that predates this metadata (missing ``warmup_days``/
+    ``chunk_start_day`` keys entirely) also fails the comparison —
+    fail-closed: rebuild rather than silently trust an unlabeled artifact.
+
+    FIX 1 / FIX 5 (JD round-1, confirmed CRITICAL/WARNING): this is the ONE
+    shared predicate used by BOTH the chunk-level guard
+    (``_chunk_fully_cached_with_matching_warmup``, called per-day below) AND
+    the per-day save-skip guard in ``_build_chunk`` — previously the per-day
+    save-skip only checked ``exists``/``not _is_corrupt`` and ignored warmup
+    metadata entirely, so a stale-warmup day that the chunk-level guard
+    correctly forced a rebuild for was then re-skipped at save time (the
+    freshly-replayed day was discarded and the stale artifact kept — a false
+    "Done" with a non-convergent replay loop). Folding ``NOT is_dead_day(...)``
+    in here also means a dead-but-readable artifact (WU5 aliveness gate) is
+    never treated as valid coverage by ANY skip-guard: it gets rebuilt, which
+    either heals it (transient failure) or fails loud again via the WU5
+    build-time gate (persistently dead) — either way the build converges
+    instead of silently skipping the dead day forever.
+
+    Pure function, no Nautilus engine import — this is deliberately called
+    from ``_build_chunk`` BEFORE any heavy engine import, so the whole
+    skip-guard decision stays sys-py testable. Uses ``storage.load()``
+    (not just ``load_metadata_only()``) once the cheap metadata checks pass,
+    since ``is_dead_day`` needs the actual snapshot payload — this is still
+    plain file IO, no engine dependency.
+
+    DEFERRED (JD round-1, Judge A #4, known limitation — NOT fixed here):
+    this predicate deliberately does NOT check the ``warmup_degraded``
+    metadata flag (True when a chunk seeded cold because a warmup-day
+    parquet was missing — see ``warmup_days_achieved``/``warmup_degraded``
+    below in ``_build_chunk``). A naive "rebuild if warmup_degraded" fix
+    would cause a NON-CONVERGENT rebuild loop when the warmup data is
+    PERMANENTLY missing (e.g. OI history before feb-13, which Binance's
+    ~30-day window makes irrecoverable) — every rebuild attempt would again
+    seed cold and again flag degraded, forever. Remediation for a
+    permanently-degraded chunk is ``--force`` once the underlying data
+    becomes available (or an explicit operator acknowledgment) — not an
+    automatic skip-guard rebuild.
+    """
+    if not storage.exists(key) or storage._is_corrupt(storage._path_for(key)):
+        return False
+    metadata = storage.load_metadata_only(key)
+    if metadata is None:
+        return False
+    if metadata.get("warmup_days") != expected_warmup_days:
+        return False
+    if metadata.get("chunk_start_day") != expected_chunk_start_day:
+        return False
+    from backend_nautilus.backtest.cache import is_dead_day  # noqa: PLC0415 — kept lazy for parity with the rest of this module's engine-free imports
+
+    day_cache = storage.load(key)
+    if day_cache is None:
+        return False
+    if is_dead_day(day_cache.snapshots):
+        return False
+    return True
+
+
+def _chunk_fully_cached_with_matching_warmup(
+    storage: "CacheStorage",  # noqa: F821 — imported lazily inside _build_chunk
+    cached_keys: list,
+    *,
+    expected_warmup_days: int,
+    expected_chunk_start_day: str,
+) -> bool:
+    """WU3 (cribado-cache-hardening) chunk-level skip-guard predicate.
+
+    Returns True only when EVERY key in *cached_keys* satisfies
+    ``_day_cached_with_matching_warmup`` (FIX 1, JD round-1: extracted so the
+    chunk-level guard and the per-day save-skip guard share ONE predicate —
+    see that function's docstring).
+    """
+    for key in cached_keys:
+        if not _day_cached_with_matching_warmup(
+            storage,
+            key,
+            expected_warmup_days=expected_warmup_days,
+            expected_chunk_start_day=expected_chunk_start_day,
+        ):
+            return False
+    return True
+
+
 def _build_chunk(
     chunk_days: list[tuple[str, int]],
     save_from_day: str,
@@ -345,11 +481,13 @@ def _build_chunk(
     unconditionally.
     """
     from backend_nautilus.backtest.cache import (
+        CacheDeadDayError,
         CacheStorage,
         CacheKey,
         DayCache,
         RegistrySnapshot,
         actor_plan_with_imbalance_warmup,
+        is_dead_day,
         resolve_nautilus_cache_context,
     )
     from backend_nautilus.backtest.actor_planner import full_actor_plan
@@ -408,13 +546,21 @@ def _build_chunk(
         # silently mistaken for complete coverage. This reuses the same
         # readability primitive as check_integrity() (DRY) and does NOT impose
         # any warmup/schema minimum — readability only.
-        all_cached = all(
-            storage.exists(k) and not storage._is_corrupt(storage._path_for(k))
-            for k in cached_keys
+        #
+        # WU3 (cribado-cache-hardening): readability alone is not enough —
+        # the stored artifact's warmup_days/chunk_start_day metadata must
+        # also match THIS chunk's requested values, or a differently-warmed
+        # artifact (e.g. an operator re-running with --warmup-days 30
+        # without any code change) would be silently reused as "current".
+        all_cached = _chunk_fully_cached_with_matching_warmup(
+            storage,
+            cached_keys,
+            expected_warmup_days=chunk_warmup_count,
+            expected_chunk_start_day=chunk_days[0][0],
         )
         if all_cached:
             if args.verbose:
-                print(f"  [skip] All {len(save_dates)} save-day(s) already cached — skipping engine build")
+                print(f"  [skip] All {len(save_dates)} save-day(s) already cached (matching warmup) — skipping engine build")
             return BuildChunkResult()
     # ── end skip guard ────────────────────────────────────────────────────────
 
@@ -519,6 +665,12 @@ def _build_chunk(
                 # backend_nautilus/backtest/nautilus_cache.py:403-419. Only days
                 # the operator actually requested count toward is_partial/exit code.
                 if is_warmup_day:
+                    # WU4 (CR-8): structured disclosure — this used to be
+                    # console-log/print-only (no signal on the returned
+                    # result object), so a caller inspecting only
+                    # BuildChunkResult had no way to know the warmup window
+                    # was discontinuous for this chunk.
+                    result.warmup_days_missing_parquet.append(day_str)
                     _log.warning(
                         "[%s] No aggTrades parquet at %s — warmup day skipped, "
                         "NOT counted in report (outside requested range).",
@@ -652,11 +804,45 @@ def _build_chunk(
                 # report matches the facade (build_nautilus_cache) and never
                 # under-reports coverage on a re-run over a partially-cached range.
                 # A corrupt-but-present file falls through to a rebuild.
-                if not args.force and storage.exists(key) and not storage._is_corrupt(storage._path_for(key)):
+                #
+                # FIX 1 (JD round-1, CRITICAL, both judges, confirmed): this
+                # used to be a bare exists()/not-corrupt check that ignored
+                # warmup metadata entirely — a day the chunk-level guard
+                # (_chunk_fully_cached_with_matching_warmup, above) correctly
+                # decided to rebuild because its stored warmup_days/
+                # chunk_start_day did NOT match this chunk's request would
+                # still be silently RE-SKIPPED here after being freshly
+                # replayed, discarding the fresh result and keeping the stale
+                # artifact (false "Done" + non-convergent replay loop). Now
+                # uses the SAME shared per-day predicate as the chunk-level
+                # guard (also folds in FIX 5's dead-day check — a
+                # dead-but-readable artifact must not be skipped either).
+                if not args.force and _day_cached_with_matching_warmup(
+                    storage,
+                    key,
+                    expected_warmup_days=chunk_warmup_count,
+                    expected_chunk_start_day=chunk_days[0][0],
+                ):
                     if args.verbose:
                         print(f"  [{day_str}] Already cached, skipping")
                     result.days_cached += 1
                 else:
+                    # WU5 (CR-7): semantic non-emptiness / aliveness gate —
+                    # BEFORE persisting, reject a day whose bars closed but
+                    # every published value is empty/None (total actor
+                    # failure or wiring bug). Mirrors CacheStorage.load_strict's
+                    # symmetric load-time gate (shared is_dead_day predicate,
+                    # DRY, no drift). Raising here aborts the chunk the same
+                    # way a replay failure does — the artifact is never
+                    # written, days already saved before this stay valid.
+                    if is_dead_day(day_cache.snapshots):
+                        raise CacheDeadDayError(
+                            "Dead nautilus_native cache day detected at build "
+                            f"time: date={day_str} cache_dir={args.cache_dir} "
+                            f"snapshot_count={len(day_cache.snapshots)} — bars "
+                            "closed but every published value is empty/None. "
+                            "Build aborted for this chunk; artifact NOT persisted."
+                        )
                     storage.save(day_cache)
                     result.days_cached += 1
 
@@ -675,7 +861,7 @@ def _build_chunk(
 
 def _build_chunk_worker(
     args_tuple: tuple,
-) -> tuple[str, float, str | None, int, int, int, int, list[str]]:
+) -> tuple[str, float, str | None, int, int, int, int, list[str], list[str]]:
     """Top-level worker for multiprocessing.Pool — Windows spawn-safe.
 
     Must be a module-level function so that ``multiprocessing`` (spawn mode on
@@ -688,29 +874,48 @@ def _build_chunk_worker(
 
     Returns:
         (label, elapsed_seconds, error_or_None, days_cached, total_ticks,
-         days_skipped_missing_parquet, days_failed, chunk_errors)
+         days_skipped_missing_parquet, days_failed, chunk_errors,
+         warmup_days_missing_parquet)
+
+    ``warmup_days_missing_parquet`` (WU4/CR-8) is ``result.warmup_days_missing_parquet``
+    — dates inside this chunk's warmup window whose aggTrades parquet was
+    missing (structured discontinuous-warmup disclosure; distinct from
+    ``days_skipped_missing_parquet``, which only counts REQUESTED days).
 
     ``chunk_errors`` is ``result.errors`` (per-day replay failures AND
     engine.end() shutdown failures recorded via ``finalize_engine``). Without
     propagating it, the parallel path silently dropped those errors — a build
     whose only failure was a broken shutdown would report a clean ``Done.`` and
     exit 0, hiding the problem (the sequential path already collected them).
+
+    WU1 hardening: the destructuring unpack (``chunk_days_list, save_from_day,
+    args = args_tuple``) used to happen BEFORE the ``try/except`` — a
+    malformed ``args_tuple`` (wrong arity, or a non-tuple entirely, e.g. a
+    future refactor of the ``worker_args`` construction that drifts out of
+    sync with this signature) would raise an unpacking exception straight out
+    of the ``multiprocessing.Pool`` worker, with no chunk label/context and no
+    graceful per-chunk error reporting — a single malformed entry could crash
+    the whole pool. The unpack now lives INSIDE the try/except, so any
+    unpack failure is reported as an ordinary per-chunk failure tuple (clear
+    message, zero counts) instead of propagating raw.
     """
     import time as _time
-    chunk_days_list, save_from_day, args = args_tuple
-    label = f"{chunk_days_list[0][0]} -> {chunk_days_list[-1][0]} (save from {save_from_day})"
     t0 = _time.monotonic()
+    label = "<unresolved-chunk>"
     try:
+        chunk_days_list, save_from_day, args = args_tuple
+        label = f"{chunk_days_list[0][0]} -> {chunk_days_list[-1][0]} (save from {save_from_day})"
         result = _build_chunk(chunk_days_list, save_from_day, args)
         return (
             label, _time.monotonic() - t0, None,
             result.days_cached, result.total_ticks,
             result.days_skipped_missing_parquet, result.days_failed,
             list(result.errors),
+            list(result.warmup_days_missing_parquet),
         )
     except Exception as exc:
         import traceback as _tb
-        return (label, _time.monotonic() - t0, f"{exc}\n{_tb.format_exc()}", 0, 0, 0, 0, [])
+        return (label, _time.monotonic() - t0, f"{exc}\n{_tb.format_exc()}", 0, 0, 0, 0, [], [])
 
 
 def _get_registry_keys(registry: Any) -> list[str]:
@@ -733,6 +938,7 @@ def _write_build_report(
     total_ticks: int,
     elapsed_seconds: float,
     errors: list,
+    warmup_days_missing_parquet: list | None = None,
 ) -> None:
     """Write cache_build_report.json atomically to <cache_dir>.
 
@@ -743,7 +949,8 @@ def _write_build_report(
     Written ONLY by CLI main().  The test-only facade build_nautilus_cache()
     must never call this function (R2 spec invariant: no FS writes in facade).
 
-    Schema v1:
+    Schema v1 (WU4/CR-8 adds ``warmup_days_missing_parquet`` — additive,
+    backward-compatible; readers that ignore unknown keys are unaffected):
         {
           "schema_version": 1,
           "generated_at": "<ISO-8601 UTC>",
@@ -754,12 +961,15 @@ def _write_build_report(
               "days_cached": N,
               "days_skipped_missing_parquet": N,
               "days_failed": N,
-              "total_ticks": N
+              "total_ticks": N,
+              "warmup_days_skipped_missing_parquet": N
           },
+          "warmup_days_missing_parquet": ["YYYY-MM-DD", ...],
           "elapsed_seconds": 0.0,
           "errors": []
         }
     """
+    warmup_days_missing_parquet = warmup_days_missing_parquet or []
     report = {
         "schema_version": 1,
         "generated_at": datetime.now(timezone.utc).isoformat(),
@@ -771,7 +981,12 @@ def _write_build_report(
             "days_skipped_missing_parquet": days_skipped_missing_parquet,
             "days_failed": days_failed,
             "total_ticks": total_ticks,
+            # WU4 (CR-8): counter-family sibling of days_skipped_missing_parquet,
+            # deliberately SEPARATE — warmup-window gaps never inflate the
+            # requested-day counters/exit-code honesty above.
+            "warmup_days_skipped_missing_parquet": len(warmup_days_missing_parquet),
         },
+        "warmup_days_missing_parquet": list(warmup_days_missing_parquet),
         "elapsed_seconds": round(elapsed_seconds, 3),
         "errors": errors,
     }
@@ -882,6 +1097,11 @@ def main() -> None:
     total_skipped_missing = 0
     total_failed_days = 0
     all_errors: list[str] = []
+    # WU4 (CR-8): dates inside ANY chunk's warmup window whose aggTrades
+    # parquet was missing — aggregated across sequential/parallel chunks so
+    # the build report/CLI summary discloses discontinuous warmup instead of
+    # console-log-only visibility.
+    all_warmup_days_missing_parquet: list[str] = []
     t0 = time.monotonic()
 
     # Build a list of (chunk_days, save_from_day) tuples for dispatch — uses the
@@ -909,11 +1129,18 @@ def main() -> None:
                 total_skipped_missing += result.days_skipped_missing_parquet
                 total_failed_days += result.days_failed
                 all_errors.extend(result.errors)
+                all_warmup_days_missing_parquet.extend(result.warmup_days_missing_parquet)
                 print(f"  Cached: {result.days_cached}d | Ticks: {result.total_ticks:,}")
                 if not result.is_complete:
                     print(
                         f"  [PARTIAL] skipped(missing-data)={result.days_skipped_missing_parquet} "
                         f"failed={result.days_failed}"
+                    )
+                if result.warmup_days_missing_parquet:
+                    print(
+                        f"  [WARMUP-GAP] discontinuous warmup window — "
+                        f"{len(result.warmup_days_missing_parquet)} day(s) missing parquet: "
+                        f"{result.warmup_days_missing_parquet}"
                     )
             except Exception as exc:
                 chunk_failed = True
@@ -934,9 +1161,10 @@ def main() -> None:
 
         print(f"\n[Parallel] Dispatching {n_total} chunks to {workers} worker(s)...")
         with _mp.Pool(processes=workers) as pool:
-            for label, elapsed, err, cached, ticks, skipped_missing, failed_days, chunk_errors in pool.imap_unordered(
-                _build_chunk_worker, worker_args
-            ):
+            for (
+                label, elapsed, err, cached, ticks, skipped_missing, failed_days,
+                chunk_errors, warmup_missing,
+            ) in pool.imap_unordered(_build_chunk_worker, worker_args):
                 completed += 1
                 progress = f"[{completed}/{n_total}]"
                 if err:
@@ -955,12 +1183,16 @@ def main() -> None:
                     # shutdown failures) so the durable report and the exit code
                     # reflect them — previously dropped in the parallel path.
                     all_errors.extend(chunk_errors)
+                    # WU4 (CR-8): same disclosure as the sequential path above.
+                    all_warmup_days_missing_parquet.extend(warmup_missing)
                     partial_note = ""
                     if skipped_missing or failed_days or chunk_errors:
                         partial_note = (
                             f" [PARTIAL skipped={skipped_missing} failed={failed_days}"
                             f" errors={len(chunk_errors)}]"
                         )
+                    if warmup_missing:
+                        partial_note += f" [WARMUP-GAP missing={len(warmup_missing)}]"
                     print(f"  {progress} {label} ok ({elapsed:.1f}s) cached={cached}d ticks={ticks:,}{partial_note}")
 
         if failed:
@@ -983,6 +1215,7 @@ def main() -> None:
         total_ticks=total_ticks,
         elapsed_seconds=elapsed,
         errors=all_errors,
+        warmup_days_missing_parquet=all_warmup_days_missing_parquet,
     )
 
     # WS-B.4: exit 1 on any chunk failure (sequential or parallel) so CI
@@ -1060,6 +1293,8 @@ def main() -> None:
                     data_dir=args.data_dir,
                     strategies_dir=args.strategies_dir,
                     symbol=args.symbol,
+                    imbalance_warmup_enabled=args.imbalance_warmup_days > 0,
+                    imbalance_warmup_lookback_days=args.imbalance_warmup_days,
                 )
             except Exception as exc:
                 print(f"\n[FAILED] --verify-parity: {exc}")

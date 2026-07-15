@@ -9,14 +9,30 @@ Comparison strategy
 -------------------
 The .pkl.gz files embed ``metadata.cache_dir`` (which differs between the two tmp
 dirs) so we cannot compare raw or gzip-decompressed bytes directly.  Instead we
-compare the *meaningful* fields: key identity, total_ticks, timeframes, and the
-full list of (timestamp_ms, indicator-values) snapshots.  This is a stricter
-check than raw bytes because it validates the actual indicator data.
+compare the *meaningful* fields: key identity (``code_hash``/``actor_plan_hash``/
+etc.), warmup provenance metadata, total_ticks, timeframes, and the full list of
+(timestamp_ms, indicator-values, per-snapshot metadata incl. ``values_post_htf``)
+snapshots.  This is a stricter check than raw bytes because it validates the
+actual indicator data.
+
+WU7 (cribado-cache-hardening, cache-resilience CR-9):
+  - The build subprocess now launches via ``sys.executable`` instead of a
+    hardcoded machine-specific interpreter path — this test is portable to any
+    host where the invoking Python process itself has ``nautilus_trader``
+    importable (e.g. run under ``.venv-nautilus/Scripts/python.exe -m pytest``).
+  - The per-snapshot fingerprint now ALSO compares ``values_post_htf`` (the
+    JD-R3 FIX A boundary overlay attached to per-snapshot ``metadata``, not
+    ``values``) — a parallel-vs-sequential divergence limited to that overlay
+    would previously go undetected by the old ``(ts, values)``-only fingerprint.
+  - A second scenario (``test_parallel_produces_same_snapshot_content_with_warmup``)
+    covers ``warmup_days > 0`` explicitly — the original scenario used
+    ``warmup_days=0`` only, which cannot exercise any warmup-provenance
+    divergence between the two lanes.
 
 Marks
 -----
 ``@pytest.mark.slow`` — skipped in fast CI; requires real aggTrades data and
-the .venv-nautilus Python interpreter.
+a Python interpreter with ``nautilus_trader`` importable (``.venv-nautilus``).
 """
 from __future__ import annotations
 
@@ -31,22 +47,48 @@ import pytest
 
 # ── Config ────────────────────────────────────────────────────────────────────
 
-VENV_PYTHON = Path(
-    "C:/Users/ramir/Desktop/RTB-Flow-v1.0/.venv-nautilus/Scripts/python.exe"
-)
+# WU7: no more hardcoded machine-specific interpreter path — the subprocess is
+# launched with THIS process's own interpreter (sys.executable), so the test is
+# portable to any host. See CR-9 spec scenario "Test is host-portable (sys-py)".
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = str(PROJECT_ROOT / "scripts" / "build_cache_nautilus.py")
 DATA_DIR = str(PROJECT_ROOT / "data")
 
-# Minimal 2-day range; warmup=0; chunk-days=1 → two independent chunks → exercises
-# real parallelism with the fewest possible day-replays. The seq-vs-parallel EQUALITY
-# does not depend on warmup (both paths use the same warmup), so warmup=0 keeps the
-# test as fast as a real tick replay allows.
+try:
+    import nautilus_trader  # noqa: F401
+
+    _NAUTILUS_AVAILABLE = True
+except ImportError:
+    _NAUTILUS_AVAILABLE = False
+
+# Minimal 2-day range; chunk-days=1 → two independent chunks → exercises real
+# parallelism with the fewest possible day-replays.
 TEST_FROM = "2026-03-10"
 TEST_TO = "2026-03-11"
-TEST_WARMUP = 0
 TEST_CHUNK_DAYS = 1
 TEST_WORKERS_PAR = 2
+
+# The seq-vs-parallel EQUALITY does not depend on warmup (both lanes use the
+# same warmup) — warmup=0 keeps the base scenario as fast as a real tick
+# replay allows.
+TEST_WARMUP = 0
+
+# WU7 (CR-9): a second, explicit warmup>0 scenario — proves seq-vs-parallel
+# parity also holds for the warmup-provenance metadata (warmup_days,
+# chunk_start_day) and the values these produce, not just the warmup=0 case.
+TEST_WARMUP_NONZERO = 1
+
+# DayCache-level metadata keys asserted equal between the two lanes (WU7,
+# CR-9: "cache metadata (code_hash, actor_plan_hash, warmup)"). code_hash/
+# actor_plan_hash live on ``raw["key"]`` (already compared as a whole dict);
+# these are the warmup-provenance keys living on ``raw["metadata"]``.
+_WARMUP_METADATA_KEYS = (
+    "warmup_days",
+    "warmup_days_achieved",
+    "warmup_days_requested",
+    "warmup_degraded",
+    "chunk_start_day",
+)
 
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
@@ -66,15 +108,15 @@ def _any_data_in_range() -> bool:
     return False
 
 
-def _run_build(tmp_dir: Path, workers: int) -> None:
+def _run_build(tmp_dir: Path, workers: int, *, warmup_days: int = TEST_WARMUP) -> None:
     cmd = [
-        str(VENV_PYTHON),
+        sys.executable,
         SCRIPT,
         "--from", TEST_FROM,
         "--to", TEST_TO,
         "--cache-dir", str(tmp_dir),
         "--data-dir", DATA_DIR,
-        "--warmup-days", str(TEST_WARMUP),
+        "--warmup-days", str(warmup_days),
         "--chunk-days", str(TEST_CHUNK_DAYS),
         "--workers", str(workers),
     ]
@@ -85,7 +127,7 @@ def _run_build(tmp_dir: Path, workers: int) -> None:
     )
     if result.returncode != 0:
         pytest.fail(
-            f"Cache build failed (workers={workers}):\n"
+            f"Cache build failed (workers={workers}, warmup_days={warmup_days}):\n"
             f"STDOUT:\n{result.stdout}\nSTDERR:\n{result.stderr}"
         )
 
@@ -95,12 +137,91 @@ def _load_raw(path: Path) -> dict:
         return pickle.load(fh)
 
 
-def _snapshot_fingerprint(raw: dict) -> list[tuple[int, dict]]:
-    """Extract (timestamp_ms, values) from the stored snapshot list."""
+def _snapshot_fingerprint(raw: dict) -> list[tuple[int, dict, dict]]:
+    """Extract (timestamp_ms, values, per-snapshot metadata) from the stored
+    snapshot list.
+
+    WU7 (cribado-cache-hardening, CR-9): extended from a bare ``(ts, values)``
+    pair to also carry the per-snapshot ``metadata`` dict, whose
+    ``values_post_htf`` key (JD-R3 FIX A boundary overlay, see
+    ``bar_snapshot_actor.py``) is populated by a SEPARATE code path from
+    ``values`` — a parallel-vs-sequential divergence confined to that overlay
+    would previously go undetected.
+    """
     return [
-        (int(ts), dict(vals or {}))
-        for ts, vals, _meta in raw.get("snapshots", [])
+        (int(ts), dict(vals or {}), dict(meta or {}))
+        for ts, vals, meta in raw.get("snapshots", [])
     ]
+
+
+def _assert_builds_match(dir_seq: Path, dir_par: Path, *, label: str) -> None:
+    """Shared comparison used by both the warmup=0 and warmup>0 scenarios."""
+    seq_files = sorted(f.name for f in dir_seq.glob("*.pkl.gz"))
+    par_files = sorted(f.name for f in dir_par.glob("*.pkl.gz"))
+
+    assert len(seq_files) > 0, (
+        f"[{label}] Sequential build produced no cache files in {dir_seq}. "
+        "Verify aggTrades data exists for the test range."
+    )
+    assert seq_files == par_files, (
+        f"[{label}] File sets differ between sequential and parallel builds.\n"
+        f"Sequential: {seq_files}\n"
+        f"Parallel:   {par_files}"
+    )
+
+    for fname in seq_files:
+        raw_seq = _load_raw(dir_seq / fname)
+        raw_par = _load_raw(dir_par / fname)
+
+        # Key fields must be identical (same date, code_hash, actor_plan_hash,
+        # execution_mode, engine_order_hash).
+        assert raw_seq.get("key") == raw_par.get("key"), (
+            f"[{label}] Key mismatch in {fname}:\n"
+            f"  seq={raw_seq.get('key')}\n  par={raw_par.get('key')}"
+        )
+        assert raw_seq.get("total_ticks") == raw_par.get("total_ticks"), (
+            f"[{label}] total_ticks mismatch in {fname}: "
+            f"seq={raw_seq.get('total_ticks')} par={raw_par.get('total_ticks')}"
+        )
+        assert raw_seq.get("timeframes") == raw_par.get("timeframes"), (
+            f"[{label}] timeframes mismatch in {fname}"
+        )
+
+        # WU7 (CR-9): warmup-provenance metadata must also match — a chunk
+        # built in parallel must record the SAME chunk_start_day/warmup_days*
+        # as the sequential build of the identical range/config.
+        meta_seq = raw_seq.get("metadata") or {}
+        meta_par = raw_par.get("metadata") or {}
+        for key in _WARMUP_METADATA_KEYS:
+            assert meta_seq.get(key) == meta_par.get(key), (
+                f"[{label}] metadata[{key!r}] mismatch in {fname}: "
+                f"seq={meta_seq.get(key)!r} par={meta_par.get(key)!r}"
+            )
+
+        # Indicator snapshots — the critical fidelity assertion
+        snaps_seq = _snapshot_fingerprint(raw_seq)
+        snaps_par = _snapshot_fingerprint(raw_par)
+
+        assert len(snaps_seq) == len(snaps_par), (
+            f"[{label}] Snapshot count differs in {fname}: "
+            f"seq={len(snaps_seq)} par={len(snaps_par)}"
+        )
+        for i, (s, p) in enumerate(zip(snaps_seq, snaps_par)):
+            ts_s, vals_s, meta_s = s
+            ts_p, vals_p, meta_p = p
+            assert ts_s == ts_p, (
+                f"[{label}] {fname} snapshot[{i}] timestamp mismatch: ts_s={ts_s} ts_p={ts_p}"
+            )
+            assert vals_s == vals_p, (
+                f"[{label}] {fname} snapshot[{i}] indicator values differ at ts={ts_s}. "
+                f"Differing keys: {set(k for k in vals_s if vals_s.get(k) != vals_p.get(k))}"
+            )
+            post_htf_s = meta_s.get("values_post_htf") or {}
+            post_htf_p = meta_p.get("values_post_htf") or {}
+            assert post_htf_s == post_htf_p, (
+                f"[{label}] {fname} snapshot[{i}] values_post_htf differs at ts={ts_s}. "
+                f"seq={post_htf_s} par={post_htf_p}"
+            )
 
 
 # ── Fixtures ──────────────────────────────────────────────────────────────────
@@ -108,8 +229,12 @@ def _snapshot_fingerprint(raw: dict) -> list[tuple[int, dict]]:
 
 @pytest.fixture(scope="module", autouse=False)
 def skip_if_no_data():
-    if not VENV_PYTHON.exists():
-        pytest.skip(f".venv-nautilus not found at {VENV_PYTHON}")
+    if not _NAUTILUS_AVAILABLE:
+        pytest.skip(
+            "nautilus_trader not importable in this interpreter — run under "
+            ".venv-nautilus (this test launches its build subprocess via "
+            "sys.executable, so the invoking interpreter must have it too)."
+        )
     if not _any_data_in_range():
         pytest.skip(f"No aggTrades data in range {TEST_FROM}..{TEST_TO}")
 
@@ -121,58 +246,36 @@ def skip_if_no_data():
 def test_parallel_produces_same_snapshot_content_as_sequential(
     tmp_path, skip_if_no_data
 ):
-    """--workers 4 must produce byte-identical indicator snapshots to --workers 1."""
+    """--workers N must produce byte-identical indicator snapshots to --workers 1
+    (warmup_days=0 baseline)."""
     dir_seq = tmp_path / "seq"
     dir_par = tmp_path / "par"
     dir_seq.mkdir()
     dir_par.mkdir()
 
-    _run_build(dir_seq, workers=1)
-    _run_build(dir_par, workers=TEST_WORKERS_PAR)
+    _run_build(dir_seq, workers=1, warmup_days=TEST_WARMUP)
+    _run_build(dir_par, workers=TEST_WORKERS_PAR, warmup_days=TEST_WARMUP)
 
-    seq_files = sorted(f.name for f in dir_seq.glob("*.pkl.gz"))
-    par_files = sorted(f.name for f in dir_par.glob("*.pkl.gz"))
+    _assert_builds_match(dir_seq, dir_par, label=f"warmup={TEST_WARMUP}")
 
-    assert len(seq_files) > 0, (
-        f"Sequential build produced no cache files in {dir_seq}. "
-        "Verify aggTrades data exists for the test range."
-    )
-    assert seq_files == par_files, (
-        f"File sets differ between sequential and parallel builds.\n"
-        f"Sequential: {seq_files}\n"
-        f"Parallel:   {par_files}"
-    )
 
-    for fname in seq_files:
-        raw_seq = _load_raw(dir_seq / fname)
-        raw_par = _load_raw(dir_par / fname)
+@pytest.mark.slow
+def test_parallel_produces_same_snapshot_content_with_warmup(
+    tmp_path, skip_if_no_data
+):
+    """WU7 (cribado-cache-hardening, CR-9): the seq-vs-parallel scenario MUST
+    also be exercised with warmup_days > 0 — each chunk carries its OWN
+    warmup replay (chunk_days=1 here means each of the two save-days is its
+    own independent chunk with a distinct chunk_start_day), which is exactly
+    where a parallel-worker-specific warmup bug (e.g. state leaking across
+    worker processes, or a warmup-window off-by-one only visible when the
+    window is non-empty) would surface but a warmup=0 run cannot."""
+    dir_seq = tmp_path / "seq_warmup"
+    dir_par = tmp_path / "par_warmup"
+    dir_seq.mkdir()
+    dir_par.mkdir()
 
-        # Key fields must be identical (same date, code_hash, etc.)
-        assert raw_seq.get("key") == raw_par.get("key"), (
-            f"Key mismatch in {fname}:\n  seq={raw_seq.get('key')}\n  par={raw_par.get('key')}"
-        )
-        assert raw_seq.get("total_ticks") == raw_par.get("total_ticks"), (
-            f"total_ticks mismatch in {fname}: "
-            f"seq={raw_seq.get('total_ticks')} par={raw_par.get('total_ticks')}"
-        )
-        assert raw_seq.get("timeframes") == raw_par.get("timeframes"), (
-            f"timeframes mismatch in {fname}"
-        )
+    _run_build(dir_seq, workers=1, warmup_days=TEST_WARMUP_NONZERO)
+    _run_build(dir_par, workers=TEST_WORKERS_PAR, warmup_days=TEST_WARMUP_NONZERO)
 
-        # Indicator snapshots — the critical fidelity assertion
-        snaps_seq = _snapshot_fingerprint(raw_seq)
-        snaps_par = _snapshot_fingerprint(raw_par)
-
-        assert len(snaps_seq) == len(snaps_par), (
-            f"Snapshot count differs in {fname}: seq={len(snaps_seq)} par={len(snaps_par)}"
-        )
-        for i, (s, p) in enumerate(zip(snaps_seq, snaps_par)):
-            ts_s, vals_s = s
-            ts_p, vals_p = p
-            assert ts_s == ts_p, (
-                f"{fname} snapshot[{i}] timestamp mismatch: seq={ts_s} par={ts_p}"
-            )
-            assert vals_s == vals_p, (
-                f"{fname} snapshot[{i}] indicator values differ at ts={ts_s}. "
-                f"Differing keys: {set(k for k in vals_s if vals_s.get(k) != vals_p.get(k))}"
-            )
+    _assert_builds_match(dir_seq, dir_par, label=f"warmup={TEST_WARMUP_NONZERO}")

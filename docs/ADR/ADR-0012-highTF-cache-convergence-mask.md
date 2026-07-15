@@ -1,6 +1,11 @@
 # ADR-0012 — High-TF Convergence Mask: emit None until converged (cache + everywhere)
 
-**Status:** PROPOSED (design; no code yet)
+**Status:** ACCEPTED / IMPLEMENTED (cribado-cache-hardening WU8, 2026-07-15 — actor-level gate,
+warmup-default verification, and doc updates were already shipped in `b42913f` "feat(indicators):
+high-TF convergence mask + Stochastic/ROC decisions + order-flow improvements"; this WU's own
+contribution was the missing `test_chunk_warmup_boundary.py` chunk-boundary regression extension
+(§4 checklist item, VENV-GATED) plus this status flip. See §4 for the per-item implementation
+status.)
 **Date:** 2026-07-11
 **Owner decision:** mask non-convergent high-TF keys to `None` in the Cribado cache + moderate warmup bump (~50–60 days, NOT 90–200).
 
@@ -57,24 +62,24 @@ Bars/day: 5m = 288 · 15m = 96 · 1h = 24 · 4h = 6 · 1D = 1. Verdicts assume t
 
 ## 4. Implementation checklist (for sdd-apply)
 
-| # | File | Change |
-|---|---|---|
-| 1 | `backend_nautilus/indicators/technical/technical_actor.py` | Add `_CONVERGE_BARS` table + per-(indicator, tf) fed-counters; gate `_publish()` and `get_indicators()` on `initialized AND converged`; update module docstring |
-| 2 | `backend_nautilus/indicators/orderflow/changepoint.py` | Add `CHANGEPOINT_CONVERGE_BARS = 250`; gate `get_all_indicators()` (all 3 keys incl. `run_length`) on `n_obs >= CHANGEPOINT_CONVERGE_BARS`; update docstring |
-| 3 | `backend_nautilus/indicators/orderflow/changepoint_actor.py` | No logic change expected (gate lives in the detector) — verify only |
-| 4 | `scripts/build_cache_nautilus.py` | `--warmup-days` default 14 → 60 (help text + chunk-alignment warning text) |
-| 5 | `backend_nautilus/backtest/nautilus_cache.py` (≈L261) | `warmup_days: int = 14` → 60 |
-| 6 | `backend/api/cache_routes.py` (≈L400/L593) | Nautilus build endpoint default `warmup_days 14 → 60` (validation cap 90 unchanged); align the frontend CachePanel Nautilus-lane warmup default if hardcoded |
-| 7 | `docs/MODULO_3_3_TECHNICAL_INDICATORS.md` | Rewrite "Warmup natural" section: converge≠init table, masked-key list, new 60d cache default |
-| 8 | `docs/BACKTEST_INDICATOR_TIERS.md` | List the 10 newly-always-None-in-cache keys (§5) + which keys need windows ≥ their converge-days in fresh Replay |
-| 9 | `docs/NAUTILUS_BACKTESTER_USAGE.md` | New warmup default + rebuild note |
+| # | File | Change | Status |
+|---|---|---|---|
+| 1 | `backend_nautilus/indicators/technical/technical_actor.py` | Add `_CONVERGE_BARS` table + per-(indicator, tf) fed-counters; gate `_publish()` and `get_indicators()` on `initialized AND converged`; update module docstring | DONE (`b42913f`) |
+| 2 | `backend_nautilus/indicators/orderflow/changepoint.py` | Add `CHANGEPOINT_CONVERGE_BARS = 250`; gate `get_all_indicators()` (all 3 keys incl. `run_length`) on `n_obs >= CHANGEPOINT_CONVERGE_BARS`; update docstring | DONE (`b42913f`) |
+| 3 | `backend_nautilus/indicators/orderflow/changepoint_actor.py` | No logic change expected (gate lives in the detector) — verify only | VERIFIED, no-op (gate lives entirely in `changepoint.py`) |
+| 4 | `scripts/build_cache_nautilus.py` | `--warmup-days` default 14 → 60 (help text + chunk-alignment warning text) | DONE (`b42913f`, confirmed still 60 as of cribado-cache-hardening WU8) |
+| 5 | `backend_nautilus/backtest/nautilus_cache.py` (≈L261) | `warmup_days: int = 14` → 60 | DONE (`b42913f`, confirmed) |
+| 6 | `backend/api/cache_routes.py` (≈L400/L593) | Nautilus build endpoint default `warmup_days 14 → 60` (validation cap 90 unchanged); align the frontend CachePanel Nautilus-lane warmup default if hardcoded | DONE — L593 (Nautilus `/build-nautilus`, `NautilusBuildBody`) = 60; L400/L54 (LEGACY `/build`, `BuildBody`) intentionally left at 14, out of ADR-0012 scope; frontend `CachePanel.tsx` `warmupDays` state already defaults to 60 with an explicit ADR-0012 comment |
+| 7 | `docs/MODULO_3_3_TECHNICAL_INDICATORS.md` | Rewrite "Warmup natural" section: converge≠init table, masked-key list, new 60d cache default | DONE (`b42913f`) |
+| 8 | `docs/BACKTEST_INDICATOR_TIERS.md` | List the 10 newly-always-None-in-cache keys (§5) + which keys need windows ≥ their converge-days in fresh Replay | DONE (`b42913f`) |
+| 9 | `docs/NAUTILUS_BACKTESTER_USAGE.md` | New warmup default + rebuild note | DONE (`b42913f`) |
 
-**Regression tests to add** (`backend_nautilus/tests/`):
-- `test_technical_convergence_gate.py`: feed synthetic bars — key absent (registry None) at bar `converge−1`, published at bar `converge`; finite-window keys unchanged vs today (gate no-op); two identical runs bit-exact.
-- `test_changepoint_convergence_gate.py`: `changepoint_prob/detected/run_length_{tf}` all None until obs 250, values from obs 250 onward.
-- Extend `test_chunk_warmup_boundary.py` (or sibling): with warmup=60/chunk=30 synthetic build, at the FIRST save-window snapshot `ema_1D_200`, `ema_1D_50`, `macd_1D`, `adx_1D`, `changepoint_prob_1D` are None; a converged low-TF key (e.g. `ema_5m_20`) is present.
-- Cache-vs-fresh spot_check parity stays green by construction (gate is shared by both lanes) — assert it in the boundary test.
-- **Mandatory follow-through:** this changes published values → `code_hash` bump → **rebuild the Cribado cache** after merge.
+**Regression tests** (`backend_nautilus/tests/`):
+- `test_technical_convergence_gate.py`: feed synthetic bars — key absent (registry None) at bar `converge−1`, published at bar `converge`; finite-window keys unchanged vs today (gate no-op); two identical runs bit-exact. **DONE** (pre-existing, VENV-GATED — needs `nautilus_trader`).
+- `test_changepoint_convergence_gate.py`: `changepoint_prob/detected/run_length_{tf}` all None until obs 250, values from obs 250 onward. **DONE** (pre-existing, sys-py — no engine dependency, `ChangepointDetector` is pure Python).
+- Extend `test_chunk_warmup_boundary.py` (or sibling): with warmup=60/chunk=30 synthetic build, at the FIRST save-window snapshot `ema_1D_200`, `ema_1D_50`, `macd_1D`, `adx_1D`, `changepoint_prob_1D` are None; a converged low-TF key (e.g. `ema_5m_20`) is present. **DONE** (cribado-cache-hardening WU8 — `TestWarmup60Chunk30ConvergenceBoundary`, VENV-GATED; this was the one genuinely missing item this WU closed). Note: drives the actor/detector directly at the exact fed-bar counts a real 60-day-warmup chunk boundary produces per TF, rather than a full engine `_build_chunk` replay (out of reach for a fast unit test) — see the test file's scope-note docstring.
+- Cache-vs-fresh spot_check parity stays green by construction (gate is shared by both lanes) — asserted in the boundary test via two independent actor instances fed the identical bar sequence (bit-exact proxy for cache-vs-fresh, since both lanes are literally the same code path per §3's design).
+- **Mandatory follow-through:** this changes published values → `code_hash` bump → **rebuild the Cribado cache** after merge (already accounted for by cribado-cache-hardening WU2's `CACHE_SCHEMA_VERSION`/hash-coverage work landing in the SAME branch).
 
 ## 5. Blast radius / non-goals
 

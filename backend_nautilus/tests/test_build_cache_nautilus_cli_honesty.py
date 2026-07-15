@@ -152,7 +152,19 @@ def test_build_chunk_clean_result_has_no_skips_or_failures(tmp_path):
     )
     snaps = [RegistrySnapshot(timestamp_ms=1_710_028_800_000, values={"x": 1.0})]
     storage = CacheStorage(cache_dir)
-    storage.save(DayCache(key=key, snapshots=snaps, total_ticks=10))
+    # WU3/FIX1 (JD round-1): the skip-guard predicate also requires the
+    # stored artifact's warmup_days/chunk_start_day metadata to match the
+    # requested chunk's values (chunk=[(date, ts)], save_from_day=date →
+    # chunk_warmup_count=0, chunk_start_day=date) — see
+    # scripts/build_cache_nautilus.py `_build_chunk`'s metadata block.
+    storage.save(
+        DayCache(
+            key=key,
+            snapshots=snaps,
+            total_ticks=10,
+            metadata={"warmup_days": 0, "chunk_start_day": date},
+        )
+    )
 
     args = _make_args(cache_dir=str(cache_dir), data_dir=str(data_dir), force=False)
     chunk = [(date, 1_710_028_800_000)]

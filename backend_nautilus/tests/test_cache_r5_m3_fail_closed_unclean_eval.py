@@ -177,6 +177,13 @@ class TestCompareEntryTimesFailsClosedOnUncleanEval:
             return fake_strategy
 
         monkeypatch.setattr(cv, "_run_fresh_replay_via_engine", _fake_fresh_replay)
+        # WU6 (cribado-cache-hardening, Decision 4): the warmup-mismatch
+        # gate is now boundary-based (chunk_start_day vs date_from), resolved
+        # via an on-disk cache read that this test's nonexistent cache_dir
+        # cannot satisfy. Stub a cold-started chunk 0 (no preceding warmup)
+        # so this test still exercises ONLY the unclean-eval downgrade path
+        # it's named for, not an incidental warmup-mismatch fail-closed.
+        monkeypatch.setattr(cv, "_resolve_chunk_start_day", lambda **kwargs: "2026-03-10")
 
         result = cv.compare_entry_times(
             "fake_strategy",

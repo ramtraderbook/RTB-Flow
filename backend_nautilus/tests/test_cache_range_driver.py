@@ -50,6 +50,33 @@ def _resolve_context():
     return resolve_nautilus_cache_context(symbol="btcusdt", execution_mode="compat_fixed_slippage")
 
 
+def _write_day_artifacts_for_range(cache_dir: Path, context, range_from: str, range_to: str) -> None:
+    """Write a minimal readable per-day cache artifact for every day in
+    [range_from, range_to] under *context*.
+
+    WU4 (JD round-1, CR-2 MODIFIED): ``_marker_is_valid`` no longer trusts a
+    done-marker's hashes alone — it also re-checks that every day artifact
+    the marker's range references still exists in storage and is readable
+    (``build_cache_range_driver.py`` ``_marker_is_valid`` docstring). A test
+    that wants a marker to be treated as VALID (and the range SKIPPED) must
+    therefore also populate real per-day artifacts, not just the marker file.
+    """
+    from datetime import datetime, timedelta, timezone as _tz
+
+    from backend_nautilus.backtest.cache import CacheKey, CacheStorage, DayCache, RegistrySnapshot
+
+    storage = CacheStorage(cache_dir)
+    start = datetime.strptime(range_from, "%Y-%m-%d").replace(tzinfo=_tz.utc)
+    end = datetime.strptime(range_to, "%Y-%m-%d").replace(tzinfo=_tz.utc)
+    current = start
+    while current <= end:
+        date_str = current.strftime("%Y-%m-%d")
+        key = CacheKey.from_context(context, date=date_str)
+        snaps = [RegistrySnapshot(timestamp_ms=int(current.timestamp() * 1000), values={"x": 1.0})]
+        storage.save(DayCache(key=key, snapshots=snaps, total_ticks=10))
+        current += timedelta(days=1)
+
+
 def _write_valid_marker(markers_dir: Path, range_from: str, range_to: str, context) -> Path:
     """Write a done-marker that matches *context* (will be treated as valid/current)."""
     markers_dir.mkdir(parents=True, exist_ok=True)
@@ -127,6 +154,10 @@ def test_driver_skips_range_when_valid_marker_exists(tmp_path):
     range_from = "2026-01-01"
     range_to = "2026-01-31"
     _write_valid_marker(markers_dir, range_from, range_to, context)
+    # WU4 (JD round-1, CR-2 MODIFIED): _marker_is_valid also re-checks that
+    # every day artifact in the marker's range still exists and is
+    # readable — a marker file alone is no longer sufficient.
+    _write_day_artifacts_for_range(cache_dir, context, range_from, range_to)
 
     child_build_calls: list[dict] = []
 
@@ -141,6 +172,11 @@ def test_driver_skips_range_when_valid_marker_exists(tmp_path):
             cache_dir=cache_dir,
             data_dir=tmp_path / "data",
             range_days=31,
+            # WU4 (JD round-1): range_days=31 vs default chunk_days=30 is
+            # deliberately unaligned here — this test exercises the
+            # marker-skip logic, not alignment (that's
+            # test_range_driver_guards.py's job).
+            allow_unaligned=True,
         )
 
     assert child_build_calls == [], (
@@ -182,6 +218,10 @@ def test_driver_builds_and_writes_marker_when_no_marker(tmp_path):
             cache_dir=cache_dir,
             data_dir=tmp_path / "data",
             range_days=31,
+            # WU4 (JD round-1): unaligned vs default chunk_days=30 is
+            # incidental here — this test exercises marker-write + build,
+            # not alignment.
+            allow_unaligned=True,
         )
 
     # Done-marker must have been written
@@ -239,6 +279,10 @@ def test_driver_does_not_write_marker_when_verify_gate_fails(tmp_path):
             cache_dir=cache_dir,
             data_dir=tmp_path / "data",
             range_days=28,
+            # WU4 (JD round-1): unaligned vs default chunk_days=30 is
+            # incidental here — this test exercises the verify-gate-failure
+            # path, not alignment.
+            allow_unaligned=True,
         )
 
     marker_path = cache_dir / "_range_markers" / f"{range_from}__{range_to}.done.json"
@@ -296,6 +340,10 @@ def test_driver_ignores_stale_marker_and_rebuilds(tmp_path):
             cache_dir=cache_dir,
             data_dir=tmp_path / "data",
             range_days=31,
+            # WU4 (JD round-1): unaligned vs default chunk_days=30 is
+            # incidental here — this test exercises the stale-marker
+            # rebuild path, not alignment.
+            allow_unaligned=True,
         )
 
     assert len(child_build_calls) >= 1, (
@@ -434,6 +482,10 @@ def test_driver_aggregates_honesty_counters_from_chunk_reports(tmp_path):
             cache_dir=cache_dir,
             data_dir=tmp_path / "data",
             range_days=31,
+            # WU4 (JD round-1): unaligned vs default chunk_days=30 is
+            # incidental here — this test exercises honesty-counter
+            # aggregation across chunk reports, not alignment.
+            allow_unaligned=True,
         )
 
     status_path = cache_dir / "cache_status.json"
@@ -510,6 +562,10 @@ def test_driver_graceful_degradation_on_missing_and_corrupt_reports(tmp_path):
             cache_dir=cache_dir,
             data_dir=tmp_path / "data",
             range_days=31,
+            # WU4 (JD round-1): unaligned vs default chunk_days=30 is
+            # incidental here — this test exercises graceful degradation on
+            # missing/corrupt chunk reports, not alignment.
+            allow_unaligned=True,
         )
 
     # Driver must not have marked any range as failed due to the missing reports
@@ -637,6 +693,10 @@ def test_run_driver_marks_only_first_range_as_non_continuation(tmp_path):
             cache_dir=cache_dir,
             data_dir=tmp_path / "data",
             range_days=31,
+            # WU4 (JD round-1): unaligned vs default chunk_days=30 is
+            # incidental here — this test exercises is_continuation
+            # sequencing across sub-ranges, not alignment.
+            allow_unaligned=True,
         )
 
     assert len(calls) == 3, f"Expected 3 sub-range builds, got {len(calls)}: {calls}"

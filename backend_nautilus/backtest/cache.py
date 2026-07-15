@@ -22,6 +22,25 @@ from typing import Any
 _log = logging.getLogger(__name__)
 
 
+
+# Bump-discipline convention (WU2, cribado-cache-hardening): bump
+# CACHE_SCHEMA_VERSION when you change snapshot SERIALIZATION,
+# container-isolation semantics (snapshot_copy / isolate_containers), or the
+# DayCache metadata schema (the fields assembled in save()/build_cache_nautilus.py).
+# Do NOT bump for pure indicator-value changes — those are already covered by
+# the hashed indicators/{general,orderflow,technical} directories (and the
+# specific-file list below). This constant is folded into
+# _compute_hash_for_backend_nautilus() so a bump forces a full Cribado
+# rebuild, exactly like an indicator source change does.
+#
+# Surfaces that JUSTIFY a bump (none are covered by a hashed indicator file):
+#   - snapshot_copy / isolate_containers (write-path defensive-copy semantics)
+#   - CacheStorage.save serialization (the `data` dict shape, tuple arity,
+#     metadata.setdefault(...) keys, schema_version/source fields)
+#   - DayCache metadata assembly (the metadata block written in save() and
+#     the warmup_days*/chunk_start_day/actor_plan keys build_cache_nautilus.py
+#     assembles)
+#   - _validate_snapshot_payload_structure's accepted payload shape
 CACHE_SCHEMA_VERSION = 1
 CACHE_SOURCE_NAUTILUS_NATIVE = "nautilus_native"
 CACHE_DIR_DEFAULT = Path("data/nautilus_indicator_cache/btcusdt_precise")
@@ -115,6 +134,25 @@ class CacheActorOrderError(CacheContractError):
     """
 
 
+class CacheDeadDayError(CacheContractError):
+    """A cached day has bars but every published value is empty/None.
+
+    WU5 (cribado-cache-hardening, CR-7 — semantic non-emptiness / aliveness
+    gate). Raised when ``is_dead_day()`` returns True: the day has ONE OR
+    MORE snapshots (bars DID close) but every snapshot's ``values`` is
+    ``{}``/``None``-only — i.e. the replay ran but nothing usable was ever
+    published (a total actor failure or wiring bug), as opposed to a
+    genuinely empty day (zero snapshots — no bars closed, e.g. a real
+    data-gap day, which is NOT dead — see ``is_dead_day()``'s docstring).
+
+    Raised at BUILD time (``scripts/build_cache_nautilus.py``, before
+    ``storage.save(...)`` — the artifact is never persisted) and at LOAD
+    time (``CacheStorage.load_strict()``, so cache-mode evaluation never
+    silently trusts a dead artifact that predates this gate or slipped
+    through a build that didn't yet check it).
+    """
+
+
 @dataclass(frozen=True)
 class CacheContext:
     """Resolved key context shared by builder and evaluator."""
@@ -152,19 +190,6 @@ def _engine_order_hash() -> str:
     return hashlib.sha256(payload).hexdigest()[:16]
 
 
-_CACHE_RELEVANT_CONFIG_FIELDS = frozenset(
-    {
-        "mode",
-        "symbol",
-        "data_dir",
-        "timeframes",
-        "indicator_update_interval",
-        "imbalance_warmup_enabled",
-        "imbalance_warmup_lookback_days",
-        "imbalance_warmup_trades",
-    }
-)
-
 # Fields that are known, by inspection, to only affect Replay Nautilus
 # fills/PnL/bookkeeping and NEVER the cached INDICATOR stream that Cribado
 # snapshots (execution mode, exit mechanics, fees, slippage, sizing,
@@ -178,10 +203,11 @@ _CACHE_RELEVANT_CONFIG_FIELDS = frozenset(
 # added without a matching whitelist entry would never enter the hash and
 # the Cribado cache would silently stay stale for that field's changes.
 #
-# IMPORTANT: this set is exactly the complement of _CACHE_RELEVANT_CONFIG_FIELDS
-# among BacktestConfig's current fields, so today's hash is byte-identical
-# to the pre-inversion whitelist hash (no needless invalidation of existing
-# cache artifacts from this change alone).
+# IMPORTANT: this set is exactly the complement of the pre-inversion whitelist
+# (the retired `_CACHE_RELEVANT_CONFIG_FIELDS` constant) among BacktestConfig's
+# current fields, so today's hash is byte-identical to the pre-inversion
+# whitelist hash (no needless invalidation of existing cache artifacts from
+# this change alone).
 _CACHE_EXECUTION_ONLY_CONFIG_FIELDS = frozenset(
     {
         "strategy_file",
@@ -326,7 +352,7 @@ def _compute_hash_for_backend_nautilus() -> str:
     of these directly shape cached or warmup-seeded published values.
 
     config.py is NOT hashed wholesale: only the cache-relevant
-    BacktestConfig fields (see _CACHE_RELEVANT_CONFIG_FIELDS /
+    BacktestConfig fields (see _CACHE_EXECUTION_ONLY_CONFIG_FIELDS /
     _config_cache_relevant_source) participate. Pure execution/fill fields
     (execution_mode, native_bracket_exits, maker_fee, taker_fee,
     slippage_pct, leverage, sizing_mode_override, ...) shape Replay Nautilus
@@ -339,6 +365,18 @@ def _compute_hash_for_backend_nautilus() -> str:
     non-indicator files (ADR-4: add specific files, not whole dirs). simulator.py
     and metrics.py stay excluded — they act on post-evaluation fills/PnL, not on
     the registry/Tick/Bar stream that the cache snapshots.
+
+    Also includes indicators/errors.py (WU2, cribado-cache-hardening) and the
+    CACHE_SCHEMA_VERSION constant. errors.py sits at the top level of
+    indicators/ — same blind-spot class as base_accumulator_actor.py — and
+    defines the error/sentinel value shapes actors emit. CACHE_SCHEMA_VERSION
+    is the human-controlled lever for schema-shaping changes INSIDE cache.py
+    itself (snapshot_copy/isolate_containers, CacheStorage.save
+    serialization, DayCache metadata assembly) that no hashed file covers —
+    see its docstring above for the bump-discipline convention. nautilus_cache.py
+    stays deliberately EXCLUDED (ADR-4 orchestration exclusion, negative test
+    test_code_hash_coverage.py:112-133) — this WU adds a lever and one file,
+    it does not widen the specific-file/wholesale-dir boundary.
     """
     project_root = Path(__file__).resolve().parent.parent.parent
     hasher = hashlib.md5()
@@ -370,6 +408,13 @@ def _compute_hash_for_backend_nautilus() -> str:
         project_root / "backend_nautilus" / "data" / "oi_lookup.py",
         project_root / "backend_nautilus" / "backtest" / "cache_build_core.py",
         project_root / "backend_nautilus" / "backtest" / "data_loader.py",
+        # WU2 (cribado-cache-hardening): indicators/errors.py sits at the top
+        # level of indicators/ (sibling of the rglob'd general/orderflow/
+        # technical subdirs — never reached by the directory walk above,
+        # same blind-spot class as base_accumulator_actor.py). It defines the
+        # error/sentinel value SHAPES actors emit; a change there can reshape
+        # published values without touching any hashed indicator file.
+        project_root / "backend_nautilus" / "indicators" / "errors.py",
     ]:
         if specific_file.exists():
             hasher.update(specific_file.read_bytes())
@@ -378,6 +423,14 @@ def _compute_hash_for_backend_nautilus() -> str:
     # _config_cache_relevant_source docstring above _code_hash).
     config_path = project_root / "backend_nautilus" / "backtest" / "config.py"
     hasher.update(_config_cache_relevant_source(config_path))
+
+    # WU2 (cribado-cache-hardening): fold the human-controlled
+    # CACHE_SCHEMA_VERSION lever into the hash (see its docstring above) —
+    # this is the sanctioned way to invalidate the cache for a
+    # snapshot-serialization/metadata-schema change in cache.py itself,
+    # which is NOT hashed wholesale (ADR-4 specific-file discipline; hashing
+    # cache.py churnily would defeat the purpose of the specific-file list).
+    hasher.update(str(CACHE_SCHEMA_VERSION).encode("utf-8"))
 
     return hasher.hexdigest()[:16]
 
@@ -494,6 +547,48 @@ class DayCache:
     metadata: dict[str, Any] = field(default_factory=dict)
 
 
+def _snapshot_values_for_aliveness(snap: "RegistrySnapshot | dict[str, Any]") -> dict[str, Any] | None:
+    """Extract the ``values`` payload from either a ``RegistrySnapshot`` or a
+    raw dict-shaped snapshot (e.g. the ``{"values": ...}`` shape read back
+    from a stored artifact before ``_build_day_cache`` reconstructs it)."""
+    if isinstance(snap, RegistrySnapshot):
+        return snap.values
+    if isinstance(snap, dict):
+        return snap.get("values")
+    return None
+
+
+def is_dead_day(snapshots: "list[RegistrySnapshot] | list[dict[str, Any]]") -> bool:
+    """WU5 (cribado-cache-hardening, CR-7) — semantic non-emptiness predicate.
+
+    A day is DEAD (fail-loud) iff it has ONE OR MORE snapshots (bars DID
+    close that day) but EVERY snapshot's ``values`` is empty (``{}``/``None``)
+    or every individual value inside every snapshot's ``values`` dict is
+    ``None``.
+
+    A day with ZERO snapshots is LEGITIMATELY empty (no 5m bar closes — e.g.
+    a genuine data-gap day) and is NOT dead; this exactly matches
+    ``_validate_snapshot_payload_structure``'s existing contract that an
+    empty snapshot list is valid (``cache.py`` docstring, "An EMPTY list is
+    valid"). The discriminator is snapshot COUNT, not value-presence alone —
+    do NOT collapse this to a bare ``not any(...)`` over an empty list
+    (that would incorrectly flag a legit zero-snapshot day as dead).
+
+    Deliberately count-based (not canonical-key presence) per design.md
+    Decision 3 — coupling to the actor catalog would be brittle across
+    ADR-0012's legitimate high-TF key masking.
+    """
+    if len(snapshots) == 0:
+        return False
+    for snap in snapshots:
+        values = _snapshot_values_for_aliveness(snap)
+        if not values:
+            continue
+        if any(v is not None for v in values.values()):
+            return False
+    return True
+
+
 def isolate_containers(value: Any) -> Any:
     """Copia recursiva de aislamiento para contenedores mutables del registry.
 
@@ -581,9 +676,6 @@ class CacheStorage:
     def __init__(self, cache_dir: Path = CACHE_DIR_DEFAULT):
         self.cache_dir = Path(cache_dir)
         self.cache_dir.mkdir(parents=True, exist_ok=True)
-
-    def _legacy_path_for(self, date: str) -> Path:
-        return self.cache_dir / f"{date}.pkl.gz"
 
     def _path_for(self, key: CacheKey) -> Path:
         return self.cache_dir / key.file_name()
@@ -792,6 +884,33 @@ class CacheStorage:
             metadata=dict(data.get("metadata") or {}),
         )
 
+    def load_metadata_only(self, key: CacheKey) -> dict[str, Any] | None:
+        """Read only the stored ``metadata`` dict for *key*, without unpacking snapshots.
+
+        WU3 (cribado-cache-hardening): a cheap, read-only alternative to
+        ``load()``/``load_strict()`` for skip-guards that only need to
+        compare build-provenance metadata (e.g. ``warmup_days``/
+        ``chunk_start_day``) before deciding whether an existing artifact is
+        safe to treat as "already cached" — see the chunk-level warmup
+        skip-guard in ``scripts/build_cache_nautilus.py``. Deliberately
+        read-only: it does not reconstruct ``RegistrySnapshot`` objects and
+        therefore does not touch ``CACHE_SCHEMA_VERSION`` or any write path.
+
+        Returns ``None`` for missing/stale/corrupt artifacts — same
+        no-hard-reject contract as ``load()``.
+        """
+        path = self._path_for(key)
+        if not path.exists():
+            return None
+        try:
+            data = self._read_raw(path)
+            stored_key = self._raw_key(data, key)
+        except Exception:
+            return None
+        if self._stale_fields(key, stored_key):
+            return None
+        return dict(data.get("metadata") or {})
+
     def load(self, key: CacheKey) -> DayCache | None:
         """Load a canonical artifact, returning None for missing/stale/corrupt cache.
 
@@ -891,6 +1010,20 @@ class CacheStorage:
         self._validate_snapshot_payload_structure(data)
         day = self._build_day_cache(data, stored_key)
         self._validate_snapshots(day)
+        # WU5 (CR-7): semantic non-emptiness / aliveness gate — a day with
+        # bars but every published value empty/None must never be silently
+        # trusted as valid cache coverage. Deliberately NOT folded into
+        # _is_corrupt() (readability-only, no minimums — cache.py:678-682
+        # docstring) or _validate_snapshots() (structural, not semantic) —
+        # this is its own named contract error.
+        if is_dead_day(day.snapshots):
+            raise CacheDeadDayError(
+                "Dead nautilus_native cache day rejected: "
+                f"date={day.key.date} cache_dir={self.cache_dir} "
+                f"snapshot_count={len(day.snapshots)} — bars closed but every "
+                "published value is empty/None (total actor failure or wiring "
+                "bug, not a legitimate data gap)."
+            )
         return day
 
     def _validate_snapshots(self, day: DayCache) -> None:
