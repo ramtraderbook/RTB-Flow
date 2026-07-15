@@ -84,6 +84,16 @@ BASE_GATE_ARGS = [
     # NIGHTLY_EXTRA_ARGS, so it never ran in CI. Verified locally: 18
     # passed, 0 skipped, 1.08s before wiring.
     "backend_nautilus/tests/test_coverage_matrix.py",
+    # SILENT-DEAD-KEY liveness gate (Phase 3b, direct-apply fix, 2026-07-14):
+    # closes the structural blind spot confirmed by 4 independent audits + an
+    # empirical mutation — no existing gate (validation_status/coverage_pct,
+    # the determinism gates, or spot_check_day_against_fresh) catches an
+    # indicator actor that regresses to publishing None deterministically for
+    # a key a strategy uses. Fixture-backed (committed 2026-03-10 aggTrades,
+    # same fixture as the determinism smoke gate), ~29s wall, 5 tests (1 real
+    # fixture replay + 4 fast data-free mutation self-tests proving the gate
+    # is not vacuous) — verified locally with 0 skipped before wiring.
+    "backend_nautilus/tests/test_indicator_liveness.py",
 ]
 # Task 2.1 slice: nightly widens only to the existing import-safe characterization skeleton.
 NIGHTLY_EXTRA_ARGS = [
@@ -199,6 +209,9 @@ GATE_BY_PATTERN = {
     "test_backtest_determinism.py": "determinism_bitexact",
     # Coverage-honesty gate (FIX-7): distinct name, own file, no collision risk.
     "test_coverage_matrix.py": "coverage_honesty",
+    # SILENT-DEAD-KEY liveness gate (Phase 3b): distinct name, own file, no
+    # collision risk with any existing gate name above.
+    "test_indicator_liveness.py": "indicator_liveness",
 }
 
 
