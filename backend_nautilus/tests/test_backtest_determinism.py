@@ -395,6 +395,12 @@ class TestBacktestDeterminism:
 
         _assert_bit_exact(run1, run2, "full-day run1 vs run2")
         _assert_bit_exact(run2, run3, "full-day run2 vs run3")
+        # Non-vacuity guard (same rationale as test_smoke_determinism_x3): a
+        # 0-trade run makes the bit-exact comparison trivially pass without
+        # proving anything about the trading logic's determinism.
+        assert run1["metrics"]["total_trades"] >= 1, (
+            "Full-day determinism ran 0 trades — comparison is vacuous"
+        )
 
     @pytest.mark.slow
     def test_multi_day_cross_day_determinism_x3(self):
@@ -419,6 +425,12 @@ class TestBacktestDeterminism:
 
         _assert_bit_exact(run1, run2, "multi-day run1 vs run2")
         _assert_bit_exact(run2, run3, "multi-day run2 vs run3")
+        # Non-vacuity guard (this test runs in the nightly CI job): a 0-trade
+        # cross-day window makes the bit-exact comparison trivially pass. The
+        # 2026-03-04..2026-03-10 window is known to book >= 1 trade.
+        assert run1["metrics"]["total_trades"] >= 1, (
+            "Cross-day determinism ran 0 trades — comparison is vacuous"
+        )
 
     @pytest.mark.slow
     def test_coverage_is_validated_for_clean_strategy(self):

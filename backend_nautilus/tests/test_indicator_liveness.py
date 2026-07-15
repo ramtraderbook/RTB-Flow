@@ -59,8 +59,11 @@ was classified as:
 
 CORE_LIVENESS_KEYS below is a hand-curated SUBSET of the 561 "ALWAYS
 non-None" keys — one or a few representative keys per producing
-module/actor (Module 3.0 General, Module 3.1 Order Flow, Module 3.2 Depth
-SCREENING-tier), NOT the full 561. Extending coverage to the full alive set
+module/actor — Module 3.0 General and Module 3.1 Order Flow ONLY. NO Module
+3.2 Depth key is in the CORE set: depth is SCREENING-only and its keys are
+legitimately absent/None on this bounded single-fixture-day window, so they
+are NOT liveness-guarded here (documented residual). NOT the full 561.
+Extending coverage to the full alive set
 (or to every registry key with per-key expected-liveness metadata) is a
 DOCUMENTED RESIDUAL — see the module-level note at the bottom of this file.
 
@@ -322,9 +325,10 @@ class TestAssertCoreKeysAliveNonVacuous:
 # ---------------------------------------------------------------------------
 # DOCUMENTED RESIDUAL
 # ---------------------------------------------------------------------------
-# This gate covers ONLY CORE_LIVENESS_KEYS (~60 hand-curated keys spanning
-# every producing module: 3.0 General, 3.1 Order Flow, 3.2 Depth
-# SCREENING-tier) — NOT every registry key the canonical actor plan
+# This gate covers ONLY CORE_LIVENESS_KEYS (~60 hand-curated keys from
+# Module 3.0 General + Module 3.1 Order Flow ONLY; NO Module 3.2 Depth keys
+# — depth is SCREENING-only and legitimately None on this bounded window, so
+# it is NOT liveness-guarded here) — NOT every registry key the canonical plan
 # publishes (~1036 measured on the fixture). Extending coverage to the full
 # alive set requires per-key expected-liveness metadata (which keys are
 # legitimately warmup/feed-dependent — OI-window, funding, liq_* without

@@ -37,9 +37,11 @@ BASE_GATE_ARGS = [
     # a test file that only runs if invoked by hand. ~11s wall — cheap enough for the
     # fast PR gate, no nightly-only deferral needed.
     "backend_nautilus/tests/test_cribado_batch_parallel_equivalence.py",
-    # Fail-loud sim-time guard: pure unit tests (no data/replay), ~1.2s wall. Was a
-    # DEAD GATE — the file existed and passed locally forever but was never in this
-    # list, so it never ran in CI.
+    # Fail-loud sim-time guard: unit tests (raise-when-absent) PLUS a fixture-backed
+    # E2E seam test (real replay proving sim-time IS injected on the production path,
+    # ~30s, skipif-guarded on the committed fixture). Was a DEAD GATE — the file
+    # existed and passed locally forever but was never in this list, so it never ran
+    # in CI.
     "backend_nautilus/tests/test_missing_sim_time_fail_loud.py",
     # G2 signal-parity cache regression guard (compare_entry_times / cache_verify.py
     # "THE REAL GUARD for evaluator-lane/parity bugs (like G1)"). Wired as the
