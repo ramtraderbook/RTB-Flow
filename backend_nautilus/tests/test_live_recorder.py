@@ -806,3 +806,124 @@ def test_orphan_recovery_does_not_duplicate_rows_when_shards_survive_delete(tmp_
     recovered.flush()
     df_final = _load_capture(tmp_path, session_id, "2026-06-10")
     assert len(df_final) == 4, "recorder must remain fully functional after the near-miss recovery"
+
+
+# ---------------------------------------------------------------------------
+# G6 (RONDA 2) — restarted recorder must never overwrite a surviving orphan
+# shard when orphan recovery could not fold it (per-date exception path).
+# ---------------------------------------------------------------------------
+
+def test_restart_never_overwrites_surviving_orphan_shard(tmp_path):
+    """A prior process's orphan shard(s) that recovery FAILED to fold must
+    never be clobbered by a freshly restarted recorder writing new shards
+    for the same UTC date. Before the G6 fix, `_shard_seq` reset to 0 in the
+    new process, so its very first shard for that date would recompute
+    `{date}.part00000000.parquet` and silently os.replace over the orphan.
+    """
+    session_id = "test_g6_no_overwrite"
+    ts_base = _BASE_TS_NS
+
+    # "Crashed" prior process: one periodic (shard-only) flush → orphan
+    # shard {date}.part00000000.parquet with a distinguishable price.
+    crashed = _make_recorder(tmp_path, session_id=session_id)
+    crashed._buffer_tick(_make_tick(ts_base, 12345.0, 0.1, AggressorSide.BUYER, "ORPHAN0"))
+    crashed._flush_locked(finalize=False)
+
+    capture_dir = str(tmp_path / "live_capture" / session_id / "btcusdt" / "aggTrades")
+    orphan_shard_path = os.path.join(capture_dir, "2026-06-10.part00000000.parquet")
+    assert os.path.exists(orphan_shard_path)
+    orphan_mtime_before = os.path.getmtime(orphan_shard_path)
+    orphan_df_before = pd.read_parquet(orphan_shard_path)
+    assert list(orphan_df_before["price"]) == [12345.0]
+
+    # Simulate orphan recovery FAILING for this date (e.g. a corrupted shard
+    # read, per the "plain-exception path leaves shards in place" scenario):
+    # patch pd.read_parquet to raise ONLY while reading shard files (paths
+    # containing ".part"), restoring immediately after construction so the
+    # new recorder's own subsequent I/O is unaffected.
+    orig_read_parquet = pd.read_parquet
+
+    def _flaky_read_parquet(path, *a, **kw):
+        if ".part" in str(path):
+            raise OSError("simulated corrupted/locked orphan shard read")
+        return orig_read_parquet(path, *a, **kw)
+
+    import backend_nautilus.live.live_recorder as ltr_mod
+    ltr_mod.pd.read_parquet = _flaky_read_parquet
+    try:
+        # "Restart": new recorder instance, same capture dir. Its __init__
+        # orphan-shard sweep must fail for this date and leave the shard
+        # untouched (existing behavior — asserted here as the precondition
+        # for the G6 regression this test guards).
+        restarted = _make_recorder(tmp_path, session_id=session_id)
+    finally:
+        ltr_mod.pd.read_parquet = orig_read_parquet
+
+    # Precondition: recovery indeed failed to fold the orphan — it must
+    # still exist, byte-identical (same mtime — never rewritten).
+    assert os.path.exists(orphan_shard_path), "orphan shard must survive a failed recovery attempt"
+    assert os.path.getmtime(orphan_shard_path) == orphan_mtime_before, (
+        "orphan shard must not have been touched/rewritten by the failed recovery attempt"
+    )
+    canonical_path = os.path.join(capture_dir, "2026-06-10.parquet")
+    assert not os.path.exists(canonical_path), "no successful merge happened yet"
+
+    # The restarted recorder now writes NEW ticks for the SAME UTC date.
+    # G6 invariant under test: this must NEVER produce a shard filename that
+    # collides with (and os.replace's over) the surviving orphan.
+    restarted._buffer_tick(
+        _make_tick(ts_base + 1_000_000_000, 99999.0, 0.1, AggressorSide.SELLER, "NEWTICK0")
+    )
+    restarted._flush_locked(finalize=False)
+
+    shard_files_after_write = sorted(
+        f for f in os.listdir(capture_dir) if ".part" in f and f.endswith(".parquet")
+    )
+    assert orphan_shard_path.split(os.sep)[-1] in shard_files_after_write, (
+        "orphan shard filename must still be present (not overwritten)"
+    )
+    assert len(shard_files_after_write) == 2, (
+        f"expected the surviving orphan shard PLUS one new distinctly-named "
+        f"shard, got {shard_files_after_write}"
+    )
+    # Orphan content must be byte-identical to before the restarted write.
+    orphan_df_after_write = pd.read_parquet(orphan_shard_path)
+    assert list(orphan_df_after_write["price"]) == [12345.0], (
+        "G6 regression: the orphan shard's rows were overwritten by the restarted recorder"
+    )
+
+    # A finalize now must merge BOTH the orphan's row and the new row —
+    # no data lost, none duplicated.
+    restarted.flush()
+    df = _load_capture(tmp_path, session_id, "2026-06-10")
+    assert len(df) == 2, f"expected orphan row + new row to both survive to canonical, got {len(df)}"
+    assert sorted(df["price"].tolist()) == [12345.0, 99999.0], (
+        "both the orphan's and the restarted recorder's rows must be present, "
+        f"got prices={sorted(df['price'].tolist())}"
+    )
+
+
+# ---------------------------------------------------------------------------
+# G12a (RONDA 2) — dedup window size is env-overridable, fail-safe fallback
+# ---------------------------------------------------------------------------
+
+def test_dedup_max_env_override(tmp_path, monkeypatch):
+    """RTB_RECORDER_DEDUP_MAX overrides the default dedup window size."""
+    monkeypatch.setenv("RTB_RECORDER_DEDUP_MAX", "10")
+    recorder = _make_recorder(tmp_path, session_id="test_dedup_env_override")
+    assert recorder._dedup_max == 10
+
+
+@pytest.mark.parametrize("bad_value", ["not_a_number", "0", "-5", ""])
+def test_dedup_max_env_override_fail_safe_fallback(tmp_path, monkeypatch, bad_value):
+    """A malformed/non-positive RTB_RECORDER_DEDUP_MAX falls back to the default."""
+    monkeypatch.setenv("RTB_RECORDER_DEDUP_MAX", bad_value)
+    recorder = _make_recorder(tmp_path, session_id=f"test_dedup_env_bad_{abs(hash(bad_value))}")
+    assert recorder._dedup_max == LiveTradeRecorder._DEDUP_MAX
+
+
+def test_dedup_max_no_env_var_uses_default(tmp_path, monkeypatch):
+    """No env var set → default 100_000 window size is used."""
+    monkeypatch.delenv("RTB_RECORDER_DEDUP_MAX", raising=False)
+    recorder = _make_recorder(tmp_path, session_id="test_dedup_no_env")
+    assert recorder._dedup_max == LiveTradeRecorder._DEDUP_MAX == 100_000

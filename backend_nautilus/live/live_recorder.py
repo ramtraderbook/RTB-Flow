@@ -42,6 +42,37 @@ the eviction window. Intentionally preserves ticks with identical (ts, price,
 qty, side) but different trade_ids: legitimate same-value trades occur in live
 streams.
 
+G12a (RONDA 2): the dedup window size (default 100_000) is overridable via the
+env var RTB_RECORDER_DEDUP_MAX so an operator can widen it for long/high-volume
+sessions. Fail-safe parse: missing/non-numeric/<=0 falls back to the 100_000
+default. RESIDUAL (accepted, capture-data only): at BTCUSDT peak volume even a
+widened window can be exhausted in minutes; a trade_id re-delivered after it
+has scrolled outside the window is re-admitted as a duplicate ROW in the
+capture file. This never drops a distinct trade_id and never touches order
+execution — it is strictly a capture-file dedup best-effort (see F-B1 above
+for why a stricter watermark was rejected).
+
+G6 (RONDA 2) — shard sequence numbers survive a restart against the same
+capture_dir. `_shard_seq` used to reset to 0 in every new process. If a prior
+process crashed leaving orphan shards for a date, and orphan recovery could
+not fold them (per-date exception path, or the FIX-4 corrupted-canonical
+path — both intentionally "leave shards in place" so no data is discarded),
+those shards remain on disk under their original `{date}.partNNNNNNNN.parquet`
+names. A freshly restarted recorder used to start counting `_shard_seq` at 0
+again, so its very first `_write_shards` call for that date would recompute
+`{date}.part00000000.parquet` and `os.replace` it directly over the surviving
+orphan shard — a silent, permanent loss of that orphan's rows (they exist
+nowhere else; the canonical file never received them).
+Fix: on the FIRST write for a given date in a process's lifetime, `_next_shard_seq`
+scans the capture directory for any existing `{date}.part<NNNNNNNN>.parquet`
+files (regardless of which process wrote them) and seeds the in-memory counter
+to `max(existing seq) + 1` before handing out a sequence number. Invariant:
+a restarted recorder can NEVER produce a shard filename that collides with
+(and therefore can never `os.replace` over) a shard written by a prior
+process. The orphan-recovery glob and the merge glob both match
+`{date}.part*.parquet` unconditionally, so they keep picking up every shard
+for a date regardless of which process's sequence produced it.
+
 F-B1 (RONDA 2, post-Judgment-Day): a prior monotonic high-watermark hardening
 (G13 — dropping any incoming trade_id <= the highest integer trade_id ever
 seen this session) was REMOVED. It assumed Binance aggTrade IDs are strictly
@@ -96,6 +127,36 @@ _DTYPES: dict[str, str] = {
     "is_buyer_maker": "bool",
 }
 
+# G12a: env override for the reconnect-dedup window size (see class docstring
+# "Reconnect dedup"). Read once here rather than per-tick.
+_DEDUP_MAX_ENV_VAR = "RTB_RECORDER_DEDUP_MAX"
+
+
+def _resolve_dedup_max(default: int) -> int:
+    """Resolve the dedup window size from RTB_RECORDER_DEDUP_MAX, fail-safe.
+
+    Missing var, non-numeric value, or a value <= 0 all fall back to `default`
+    (never raises — a malformed env var must never crash the recorder).
+    """
+    raw = os.environ.get(_DEDUP_MAX_ENV_VAR)
+    if raw is None:
+        return default
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        logger.warning(
+            "LiveTradeRecorder: %s=%r is not a valid integer, falling back to default %d",
+            _DEDUP_MAX_ENV_VAR, raw, default,
+        )
+        return default
+    if value <= 0:
+        logger.warning(
+            "LiveTradeRecorder: %s=%d must be > 0, falling back to default %d",
+            _DEDUP_MAX_ENV_VAR, value, default,
+        )
+        return default
+    return value
+
 
 class LiveTradeRecorder(Actor):
     """Records live TradeTick objects to day-bucketed parquet for replay-parity verification.
@@ -147,6 +208,12 @@ class LiveTradeRecorder(Actor):
         # DataLoader-readable {date}.parquet file.
         self._shard_seq: dict[str, int] = defaultdict(int)
         self._pending_shard_dates: set[str] = set()
+        # G6: dates whose _shard_seq counter has already been seeded from disk
+        # this process — seeding happens once, lazily, on first write per date
+        # (see _next_shard_seq).
+        self._shard_seq_seeded: set[str] = set()
+        # G12a: resolved once at construction (env override, fail-safe fallback)
+        self._dedup_max: int = _resolve_dedup_max(self._DEDUP_MAX)
         # Wall-clock reference for periodic flush scheduling (I/O timing only — not sim-time)
         self._last_flush_wall: float = time.monotonic()
         # Single-worker executor offloads parquet writes off the engine bus thread
@@ -284,9 +351,10 @@ class LiveTradeRecorder(Actor):
         self._seen_ids_set.add(trade_id)
         self._seen_ids_deque.append(trade_id)
 
-        # Evict oldest half when the bounded set overflows
-        if len(self._seen_ids_set) > self._DEDUP_MAX:
-            evict_count = self._DEDUP_MAX // 2
+        # Evict oldest half when the bounded set overflows (G12a: window size
+        # is env-overridable, resolved once at construction into _dedup_max)
+        if len(self._seen_ids_set) > self._dedup_max:
+            evict_count = self._dedup_max // 2
             for _ in range(evict_count):
                 if self._seen_ids_deque:
                     old = self._seen_ids_deque.popleft()
@@ -427,6 +495,45 @@ class LiveTradeRecorder(Actor):
                         exc,
                     )
 
+    def _next_shard_seq(self, date_str: str) -> int:
+        """Return the next shard sequence number for date_str.
+
+        G6 fix: on the FIRST call for a given date in this process's
+        lifetime, seeds `_shard_seq[date_str]` from any existing
+        `{date}.part<NNNNNNNN>.parquet` files already on disk (left by a
+        prior process — e.g. orphan shards that recovery could not fold, see
+        module docstring "G6"), so this process's next sequence number is
+        strictly greater than any shard name already present. This guarantees
+        the invariant: a restarted recorder can never `os.replace` over a
+        shard written by a prior process, because it never reuses a seq
+        number that already exists on disk for that date.
+
+        Seeding runs at most once per date per process (subsequent calls hit
+        the in-memory counter directly) — cheap `os.listdir` scan, not a
+        parquet read.
+        """
+        if date_str not in self._shard_seq_seeded:
+            self._shard_seq_seeded.add(date_str)
+            prefix = f"{date_str}.part"
+            max_existing = -1
+            try:
+                existing = os.listdir(self._capture_dir)
+            except FileNotFoundError:
+                existing = []
+            for fname in existing:
+                if not fname.startswith(prefix):
+                    continue
+                # Extract the digit run right after the prefix, ignoring any
+                # further suffix (".parquet", ".parquet.merged", ".parquet.tmp").
+                rest = fname[len(prefix):]
+                seq_str = rest.split(".", 1)[0]
+                if seq_str.isdigit():
+                    max_existing = max(max_existing, int(seq_str))
+            self._shard_seq[date_str] = max_existing + 1
+        seq = self._shard_seq[date_str]
+        self._shard_seq[date_str] = seq + 1
+        return seq
+
     def _write_shards(self, rows: list[dict]) -> set[str]:
         """Write an append-only shard file per UTC date touched by this batch.
 
@@ -456,8 +563,7 @@ class LiveTradeRecorder(Actor):
 
         touched: set[str] = set()
         for date_str, date_rows in by_date.items():
-            seq = self._shard_seq[date_str]
-            self._shard_seq[date_str] = seq + 1
+            seq = self._next_shard_seq(date_str)
             shard_path = os.path.join(
                 self._capture_dir, f"{date_str}.part{seq:08d}.parquet"
             )
