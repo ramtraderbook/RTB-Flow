@@ -300,7 +300,16 @@ class TradeSimulator:
         if config_override == "fixed_usd":
             # Override desde BacktestConfig (lanzado desde UI)
             fixed_usd = float(getattr(self.config, "fixed_usd_amount_override", 100.0))
-            capital_used = min(fixed_usd, self.capital)
+            # JD PROMPT B F6: clamp fixed_usd by max_position_size_pct for
+            # parity with the native lane (_apply_max_pct_cap_to_fixed_usd).
+            # Without this, compat opens a larger notional than native for the
+            # same config when max_position_size_pct < 100. No-op at the 100%
+            # default (min term == capital).
+            capital_used = min(
+                fixed_usd,
+                self.capital,
+                self.capital * (self.config.max_position_size_pct / 100.0),
+            )
             notional = capital_used * self.config.leverage
             size_pct = (capital_used / self.capital * 100) if self.capital > 0 else 0.0
         elif config_override == "convergence":
@@ -317,7 +326,13 @@ class TradeSimulator:
             if sizing_mode == "fixed_usd":
                 fixed_usd = getattr(signal, "fixed_usd_amount", None) or 100.0
                 # fixed_usd es el capital comprometido; el notional es fixed_usd × leverage
-                capital_used = min(float(fixed_usd), self.capital)
+                # JD PROMPT B F6: clamp by max_position_size_pct for native
+                # parity (see the config-override branch above). No-op at 100%.
+                capital_used = min(
+                    float(fixed_usd),
+                    self.capital,
+                    self.capital * (self.config.max_position_size_pct / 100.0),
+                )
                 notional = capital_used * self.config.leverage
                 # Calculamos el size_pct equivalente solo para registro
                 size_pct = (capital_used / self.capital * 100) if self.capital > 0 else 0.0

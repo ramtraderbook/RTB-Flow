@@ -304,6 +304,16 @@ def _assert_bit_exact(run_a: dict, run_b: dict, label: str) -> None:
         )
 
     trades_a, trades_b = run_a["trades"], run_b["trades"]
+    # JD PROMPT B F3: refuse a vacuous pass. If trades.json is absent from a
+    # run, `run_a["trades"]` is None and `_canonical_json(None)` == "null" on
+    # both sides — the gate would silently degrade to a metrics-only
+    # comparison, losing the per-trade determinism evidence this assertion
+    # exists to catch. Fail loudly instead.
+    assert trades_a is not None and trades_b is not None, (
+        f"Determinism gate ({label}): trades.json missing from a run "
+        f"(A_present={trades_a is not None}, B_present={trades_b is not None}) "
+        f"— refusing a vacuous metrics-only pass; the runner must emit trades.json."
+    )
     assert _canonical_json(trades_a) == _canonical_json(trades_b), (
         f"Determinism violation ({label}): trades.json (per-trade sequence) differs — "
         f"a reordering or price/time shift that nets to the same aggregate metrics "
@@ -312,6 +322,12 @@ def _assert_bit_exact(run_a: dict, run_b: dict, label: str) -> None:
     )
 
     equity_a, equity_b = run_a["equity"], run_b["equity"]
+    # JD PROMPT B F3: same non-vacuity guard for the equity curve.
+    assert equity_a is not None and equity_b is not None, (
+        f"Determinism gate ({label}): equity.json missing from a run "
+        f"(A_present={equity_a is not None}, B_present={equity_b is not None}) "
+        f"— refusing a vacuous metrics-only pass; the runner must emit equity.json."
+    )
     assert _canonical_json(equity_a) == _canonical_json(equity_b), (
         f"Determinism violation ({label}): equity.json (equity curve) differs bit-exact."
     )
@@ -478,6 +494,14 @@ class TestBacktestDeterminism:
 
         _assert_bit_exact(run1, run2, "native run1 vs run2")
         _assert_bit_exact(run2, run3, "native run2 vs run3")
+        # JD PROMPT B F7: non-vacuity guard (mirrors test_full_day_determinism_x3
+        # and test_multi_day_cross_day_determinism_x3, which already have it). A
+        # 0-trade native run makes the bit-exact comparison trivially pass
+        # without proving the trading logic is deterministic. Same params as
+        # test_native_event_lifecycle, which asserts >= 1 trade on this fixture.
+        assert run1["metrics"]["total_trades"] >= 1, (
+            "Native smoke determinism ran 0 trades — comparison is vacuous"
+        )
 
     @pytest.mark.slow
     def test_native_event_lifecycle(self):

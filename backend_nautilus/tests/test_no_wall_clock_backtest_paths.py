@@ -49,6 +49,11 @@ BACKTEST_PATHS = (
     # regressions, not a fix for an existing leak.
     PROJECT_ROOT / "backend_nautilus" / "registry",
     PROJECT_ROOT / "backend_nautilus" / "utils",
+    # JD PROMPT B F5: data/ (catalog_helpers.py, klines*.py, oi_lookup.py,
+    # depth_data.py) is loaded directly by the replay/backtest path and was
+    # previously UNSCANNED — a future wall-clock read there would have
+    # escaped the gate. Clean today; added as a forward guard.
+    PROJECT_ROOT / "backend_nautilus" / "data",
     # generator/ DOES have wall-clock (nautilus_batch_worker.py) but every
     # call site there is DB run-status bookkeeping / outer-subprocess elapsed-
     # time telemetry (updated_at column, elapsed_seconds column) — never an
@@ -274,6 +279,13 @@ class ASTBannedCallsScanner:
         "time.time_ns",
         "time.process_time",
         "time.process_time_ns",
+        # JD PROMPT B F5: thread-CPU and POSIX-clock reads are wall-clock-class
+        # nondeterminism just like process_time/monotonic — no legitimate
+        # offline use, so they are UNCONDITIONALLY banned.
+        "time.thread_time",
+        "time.thread_time_ns",
+        "time.clock_gettime",
+        "time.clock_gettime_ns",
         "time.gmtime",
         "time.localtime",
         "time.ctime",
@@ -289,8 +301,13 @@ class ASTBannedCallsScanner:
         "date.today",
         "pandas.Timestamp.now",
         "pandas.Timestamp.utcnow",
+        # JD PROMPT B F5: the `.today()` classmethod reads the wall clock just
+        # like `.now()`/`.utcnow()` (the magic-string `Timestamp('today')`
+        # idiom is already caught separately by _MAGIC_STRING_CONSTRUCTORS).
+        "pandas.Timestamp.today",
         "Timestamp.now",
         "Timestamp.utcnow",
+        "Timestamp.today",
         "_time.time",
         "_time.monotonic",
     }
@@ -407,6 +424,15 @@ def _walk_and_check(
             _walk_and_check(stmt, inner_map, banned, out)
         return
 
+    # NOTE (JD PROMPT B F5, RONDA 2): a ClassDef is deliberately NOT special-
+    # cased. Class-body name bindings are NOT lexically visible inside methods
+    # defined in that class (CPython LEGB skips class scope for nested function
+    # bodies), so layering class-body bindings into method scopes would VIOLATE
+    # the FIX-A isolation invariant above and could mis-resolve a genuine
+    # module-level `time.time()` in a method to a class-body shadow — a
+    # false-negative the scanner exists to prevent. The generic child-walk
+    # below resolves class-body statements against the enclosing map, and each
+    # method's own FunctionDef branch layers only ITS locals on the module map.
     for child in ast.iter_child_nodes(node):
         _walk_and_check(child, alias_map, banned, out)
 
@@ -505,6 +531,13 @@ def test_ast_scan_covers_registry_utils_and_generator():
     assert "backend_nautilus/registry/bridge.py" in scanned
     assert "backend_nautilus/utils/logger.py" in scanned
     assert "backend_nautilus/generator/nautilus_batch_worker.py" in scanned
+    # JD PROMPT B F5: the backend_nautilus/data/ loaders are on the replay
+    # data-in path and must be scanned as a whole directory (previously only
+    # depth_data.py was pulled in explicitly, leaving catalog_helpers.py /
+    # klines*.py / oi_lookup.py unscanned).
+    assert "backend_nautilus/data/catalog_helpers.py" in scanned
+    assert "backend_nautilus/data/oi_lookup.py" in scanned
+    assert "backend_nautilus/data/klines.py" in scanned
 
 
 # Depth screening slice (PR3 Task 6.3) — depth_actor.py is already covered by
