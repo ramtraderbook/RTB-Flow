@@ -14,6 +14,7 @@ from typing import Any
 
 from backend_nautilus.backtest.cache import (
     CACHE_DIR_DEFAULT,
+    CacheDeadDayError,
     CacheKey,
     CacheStorage,
     DayCache,
@@ -22,6 +23,7 @@ from backend_nautilus.backtest.cache import (
     _engine_order_hash,
     actor_plan_with_imbalance_warmup,
     day_cached_with_matching_warmup,
+    is_dead_day,
     resolve_nautilus_cache_context,
 )
 from backend_nautilus.backtest.cache_build_core import (
@@ -547,6 +549,26 @@ def build_nautilus_cache(
                     )
                     for snap in snapper.snapshots
                 ]
+                # WU16 (cribado-r2-sibling-paths, JD-R2 FIX 1): mirror the
+                # CLI's WU5 build-time aliveness gate (_build_chunk,
+                # scripts/build_cache_nautilus.py) — before persisting a
+                # FRESHLY-replayed day, reject it if bars closed but every
+                # published value is empty/None (total actor failure or
+                # wiring bug). The facade previously only shared the
+                # skip-guard predicate (WU11, day_cached_with_matching_warmup)
+                # but had no pre-save check of its own, so a freshly-built
+                # dead day silently reached storage.save() below. is_dead_day
+                # returns False for a legit zero-snapshot day (no bar closes
+                # that day is NOT dead — see is_dead_day's docstring), so this
+                # cannot false-trip a genuinely empty day.
+                if is_dead_day(snapshots):
+                    raise CacheDeadDayError(
+                        "Dead nautilus_native cache day detected at build "
+                        f"time: date={day_str} cache_dir={cache_path} "
+                        f"snapshot_count={len(snapshots)} — bars closed but "
+                        "every published value is empty/None. Build aborted "
+                        "for this chunk; artifact NOT persisted."
+                    )
                 storage.save(DayCache(
                     key=key,
                     snapshots=snapshots,

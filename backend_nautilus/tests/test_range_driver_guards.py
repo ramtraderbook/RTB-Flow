@@ -504,6 +504,117 @@ def test_cli_help_lists_verify_parity_flag():
     assert "--verify-parity" in result.stdout
 
 
+# ── JD-R2 FIX 3 (cribado-r2-sibling-paths): driver --allow-vacuous pass-through ─
+# Without this, --verify-parity multiplies the C1 vacuous-canary problem per
+# sub-range (one child build per range) with no way for the operator to
+# acknowledge it.
+
+
+def test_allow_vacuous_flag_forwarded_to_child_alongside_verify_parity():
+    from scripts.build_cache_range_driver import _run_child_build
+
+    args = argparse.Namespace(
+        cache_dir="C:/fake/cache",
+        data_dir="C:/fake/data",
+        symbol="btcusdt",
+        chunk_days=30,
+        warmup_days=0,
+        workers=4,
+        force=False,
+        verbose=False,
+        verify_parity=True,
+        verify_parity_strategies=None,
+        allow_vacuous=True,
+    )
+
+    captured_cmds: list[list[str]] = []
+
+    def _fake_run(cmd, **_kwargs):
+        captured_cmds.append(cmd)
+        return MagicMock(returncode=0)
+
+    with patch("subprocess.run", side_effect=_fake_run):
+        _run_child_build("2026-01-01", "2026-01-30", args, is_continuation=False)
+
+    cmd = captured_cmds[0]
+    assert "--verify-parity" in cmd, f"--verify-parity not forwarded: {cmd}"
+    assert "--allow-vacuous" in cmd, f"--allow-vacuous not forwarded: {cmd}"
+
+
+def test_allow_vacuous_default_off_not_forwarded():
+    """Default (no --allow-vacuous) must not add the token, even with
+    --verify-parity ON."""
+    from scripts.build_cache_range_driver import _run_child_build
+
+    args = argparse.Namespace(
+        cache_dir="C:/fake/cache",
+        data_dir="C:/fake/data",
+        symbol="btcusdt",
+        chunk_days=30,
+        warmup_days=0,
+        workers=4,
+        force=False,
+        verbose=False,
+        verify_parity=True,
+        verify_parity_strategies=None,
+        allow_vacuous=False,
+    )
+
+    captured_cmds: list[list[str]] = []
+
+    def _fake_run(cmd, **_kwargs):
+        captured_cmds.append(cmd)
+        return MagicMock(returncode=0)
+
+    with patch("subprocess.run", side_effect=_fake_run):
+        _run_child_build("2026-01-01", "2026-01-30", args, is_continuation=False)
+
+    cmd = captured_cmds[0]
+    assert "--verify-parity" in cmd
+    assert "--allow-vacuous" not in cmd
+
+
+def test_allow_vacuous_not_forwarded_without_verify_parity():
+    """--allow-vacuous is meaningless without --verify-parity — must not be
+    forwarded when verify_parity is False, even if allow_vacuous is True."""
+    from scripts.build_cache_range_driver import _run_child_build
+
+    args = argparse.Namespace(
+        cache_dir="C:/fake/cache",
+        data_dir="C:/fake/data",
+        symbol="btcusdt",
+        chunk_days=30,
+        warmup_days=0,
+        workers=4,
+        force=False,
+        verbose=False,
+        verify_parity=False,
+        verify_parity_strategies=None,
+        allow_vacuous=True,
+    )
+
+    captured_cmds: list[list[str]] = []
+
+    def _fake_run(cmd, **_kwargs):
+        captured_cmds.append(cmd)
+        return MagicMock(returncode=0)
+
+    with patch("subprocess.run", side_effect=_fake_run):
+        _run_child_build("2026-01-01", "2026-01-30", args, is_continuation=False)
+
+    cmd = captured_cmds[0]
+    assert "--verify-parity" not in cmd
+    assert "--allow-vacuous" not in cmd
+
+
+def test_cli_help_lists_allow_vacuous_flag():
+    result = subprocess.run(
+        [sys.executable, "scripts/build_cache_range_driver.py", "--help"],
+        capture_output=True, text=True, timeout=30,
+    )
+    assert "--allow-vacuous" in result.stdout
+
+
 # ── D3 (cribado-r2-sibling-paths, WU3): range-guard the honesty fold ───────
 
 

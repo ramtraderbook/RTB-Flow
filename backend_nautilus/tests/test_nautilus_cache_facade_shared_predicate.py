@@ -27,6 +27,7 @@ nautilus_trader = pytest.importorskip("nautilus_trader")
 
 from backend_nautilus.backtest.actor_planner import full_actor_plan
 from backend_nautilus.backtest.cache import (
+    CacheDeadDayError,
     CacheKey,
     CacheStorage,
     DayCache,
@@ -121,6 +122,61 @@ def test_facade_rebuilds_day_cached_with_mismatched_warmup(tmp_path):
     assert not any(
         "stale_marker" in (snap.values or {}) for snap in rebuilt.snapshots
     ), "stale artifact's sentinel value must not survive the rebuild"
+
+
+# ── JD-R2 FIX 1 — facade pre-save aliveness gate (WU16) ─────────────────────
+# Before this fix, the facade (build_nautilus_cache) routed the per-day SKIP
+# guard through the shared predicate (WU11) but had NO pre-save
+# is_dead_day() check of its own before storage.save() — a freshly-replayed
+# dead day (bars closed, every published value empty/None) would be silently
+# persisted, unlike the CLI's _build_chunk (WU5), which raises
+# CacheDeadDayError BEFORE saving. This mirrors that gate in the facade.
+
+
+def test_facade_rejects_freshly_built_dead_day_before_save(tmp_path, monkeypatch):
+    """A freshly-replayed day that is_dead_day() flags as dead must raise
+    CacheDeadDayError from build_nautilus_cache and must NOT be persisted —
+    mirroring the CLI's WU5 build-time gate. Uses a monkeypatched
+    ``is_dead_day`` (real synthetic aggTrades always produce genuinely alive
+    values via the actor pipeline, so the deterministic way to exercise the
+    "freshly built AND dead" branch is to force the predicate's answer, the
+    same technique used to prove the branch is reached and wired correctly)."""
+    day = "2026-03-14"
+    day_ms = _day_start_ms(day)
+    data_dir = tmp_path / "data"
+    cache_dir = tmp_path / "cache"
+    _write_synthetic_aggtrades(data_dir / "btcusdt" / "aggTrades" / f"{day}.parquet", day_ms)
+
+    key = _canonical_key(day)
+    storage = CacheStorage(cache_dir)
+
+    import backend_nautilus.backtest.nautilus_cache as nautilus_cache_mod
+
+    monkeypatch.setattr(nautilus_cache_mod, "is_dead_day", lambda snapshots: True)
+
+    with pytest.raises(CacheDeadDayError):
+        build_nautilus_cache(
+            date_from=day,
+            date_to=day,
+            data_dir=str(data_dir),
+            cache_dir=str(cache_dir),
+            chunk_days=30,
+            warmup_days=0,
+            force=False,
+        )
+
+    assert storage.load(key) is None, (
+        "A freshly-built day flagged dead by is_dead_day() must NOT be "
+        "persisted — the pre-save gate must run BEFORE storage.save()."
+    )
+
+
+def test_facade_does_not_false_trip_legit_empty_day(tmp_path):
+    """Sanity guard: is_dead_day([]) is False by design (zero snapshots is a
+    legit data-gap day, not dead) — the new pre-save gate must not
+    false-trip a genuinely empty day. Direct predicate check (no engine
+    needed) locks the contract this fix depends on not being broken."""
+    assert is_dead_day([]) is False
 
 
 def test_facade_rebuilds_dead_but_readable_day(tmp_path):

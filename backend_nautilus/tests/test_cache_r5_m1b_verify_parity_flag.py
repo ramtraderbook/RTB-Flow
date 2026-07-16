@@ -306,3 +306,43 @@ class TestCliFlagWiring:
             sys.argv = old_argv
 
         assert args.verify_parity is True
+
+    # ── JD-R2 FIX 3 (cribado-r2-sibling-paths): --allow-vacuous CLI flag ──
+
+    def test_allow_vacuous_flag_exists_and_defaults_off(self):
+        """The C1 escape hatch (allow_vacuous param on _run_parity_canary)
+        was previously UNREACHABLE from the CLI — main()'s call site
+        hardcoded it, and no argparse flag existed. --allow-vacuous must now
+        be present in parse_args and default False."""
+        from scripts.build_cache_nautilus import parse_args
+        import sys
+
+        old_argv = sys.argv
+        try:
+            sys.argv = [
+                "build_cache_nautilus.py",
+                "--from", "2026-03-10", "--to", "2026-03-10",
+            ]
+            args = parse_args()
+        finally:
+            sys.argv = old_argv
+
+        assert hasattr(args, "allow_vacuous")
+        assert args.allow_vacuous is False
+
+    def test_allow_vacuous_flag_can_be_enabled(self):
+        from scripts.build_cache_nautilus import parse_args
+        import sys
+
+        old_argv = sys.argv
+        try:
+            sys.argv = [
+                "build_cache_nautilus.py",
+                "--from", "2026-03-10", "--to", "2026-03-10",
+                "--verify-parity", "--allow-vacuous",
+            ]
+            args = parse_args()
+        finally:
+            sys.argv = old_argv
+
+        assert args.allow_vacuous is True

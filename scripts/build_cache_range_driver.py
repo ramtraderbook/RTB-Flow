@@ -186,6 +186,20 @@ def parse_args() -> argparse.Namespace:
             "verbatim to each child build."
         ),
     )
+    p.add_argument(
+        "--allow-vacuous",
+        action="store_true",
+        help=(
+            "JD-R2 FIX 3 (cribado-r2-sibling-paths): forward --allow-vacuous "
+            "to each child build_cache_nautilus.py invocation (acknowledges a "
+            "--verify-parity canary that books ZERO entries in both lanes). "
+            "Without this, a driver run with --verify-parity over a canary "
+            "day/strategy(ies) that legitimately book no trades has NO way "
+            "to proceed -- and this multiplies per sub-range since the "
+            "driver runs one child build per sub-range. Only meaningful when "
+            "--verify-parity is also passed. Default OFF."
+        ),
+    )
     p.add_argument("--verbose", "-v", action="store_true")
     return p.parse_args()
 
@@ -356,15 +370,30 @@ def _marker_is_valid(
     current = start
     while current <= end:
         key = CacheKey.from_context(context, date=current.strftime("%Y-%m-%d"))
-        path = storage._path_for(key)
-        if not storage.exists(key) or storage._is_corrupt(path):
-            return False
         # D2 (cribado-r2-sibling-paths): a marker whose referenced day went
         # DEAD on disk since it was written (bars closed but every published
         # value empty/None) must also invalidate on relaunch — mirrors
         # check_nautilus_cache_coverage's D2 gate above so a relaunch and a
         # fresh coverage pre-flight can never disagree about a dead day's
         # status.
+        #
+        # WU-R2-FIX4 (JD-R2, both judges, SUGGESTION): collapsed from a
+        # separate exists()+_is_corrupt() pre-check (a full gzip read via
+        # _read_raw) followed by a SECOND full gzip read via load() into
+        # this single load() call. storage.load() catches every
+        # corrupt/unreadable/malformed condition _is_corrupt() detects — it
+        # runs the SAME _read_raw()/_raw_key()/_validate_snapshot_payload_
+        # structure() calls internally, just wrapped in its own try/except
+        # (verified: every exception path that makes _is_corrupt() return
+        # True also makes load() return None, since both derive from the
+        # identical parse of the identical file). load() ALSO independently
+        # handles the missing-file case (its own path.exists() check +
+        # candidate-path fallback with a stale-key warning), so dropping the
+        # separate exists() check is safe too. Pure perf collapse — no
+        # behavior change: a day invalid for EITHER prior reason (missing,
+        # corrupt, OR now also stale-key-mismatch, which load() already
+        # checked here before this fix and _is_corrupt() never covered)
+        # still returns False.
         day = storage.load(key)
         if day is None or is_dead_day(day.snapshots):
             return False
@@ -548,6 +577,13 @@ def _run_child_build(
         cmd.append("--verify-parity")
         for strategy_name in getattr(args, "verify_parity_strategies", None) or []:
             cmd.extend(["--verify-parity-strategy", strategy_name])
+        # JD-R2 FIX 3 (cribado-r2-sibling-paths): forward --allow-vacuous
+        # alongside --verify-parity — a driver run with --verify-parity
+        # --allow-vacuous over a canary day/strategy(ies) that legitimately
+        # book zero trades must forward the acknowledgement to EVERY child
+        # sub-range build, not just the top-level invocation.
+        if getattr(args, "allow_vacuous", False):
+            cmd.append("--allow-vacuous")
 
     import subprocess
     result = subprocess.run(cmd, text=True)
@@ -648,6 +684,7 @@ def run_driver(
     allow_unaligned: bool = False,
     verify_parity: bool = False,
     verify_parity_strategies: list[str] | None = None,
+    allow_vacuous: bool = False,
 ) -> dict[str, Any]:
     """Programmatic entry point for the range driver (used by tests + main()).
 
@@ -684,6 +721,7 @@ def run_driver(
         verbose=verbose,
         verify_parity=verify_parity,
         verify_parity_strategies=verify_parity_strategies,
+        allow_vacuous=allow_vacuous,
     )
 
     context = resolve_nautilus_cache_context(
@@ -929,6 +967,7 @@ def main() -> None:
         allow_unaligned=args.allow_unaligned,
         verify_parity=args.verify_parity,
         verify_parity_strategies=args.verify_parity_strategies,
+        allow_vacuous=args.allow_vacuous,
     )
     elapsed = time.monotonic() - t0
 

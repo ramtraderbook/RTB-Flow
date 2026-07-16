@@ -163,6 +163,21 @@ def parse_args() -> argparse.Namespace:
             "this flag."
         ),
     )
+    p.add_argument(
+        "--allow-vacuous",
+        action="store_true",
+        help=(
+            "C1 (cribado-r2-sibling-paths): acknowledge a --verify-parity "
+            "canary that books ZERO entries in BOTH lanes (cache-eval and "
+            "fresh compat replay) on the selected canary day/strategy(ies) "
+            "-- an empty-vs-empty comparison is trivially 'matching' but "
+            "certifies nothing. Default OFF, so a genuinely vacuous canary "
+            "day still fails loud (SignalParityError) unless the operator "
+            "explicitly passes this flag to proceed (e.g. a deliberately "
+            "quiet canary day where no other day is available). No effect "
+            "without --verify-parity."
+        ),
+    )
     return p.parse_args()
 
 
@@ -1288,6 +1303,7 @@ def main() -> None:
                     symbol=args.symbol,
                     imbalance_warmup_enabled=args.imbalance_warmup_days > 0,
                     imbalance_warmup_lookback_days=args.imbalance_warmup_days,
+                    allow_vacuous=args.allow_vacuous,
                 )
             except Exception as exc:
                 print(f"\n[FAILED] --verify-parity: {exc}")
