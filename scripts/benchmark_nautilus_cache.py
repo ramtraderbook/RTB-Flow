@@ -85,14 +85,33 @@ def _discover_cache_dates(cache_dir: Path) -> list[str]:
     they cannot be validated without a code_hash match.
     """
     try:
-        from backend_nautilus.backtest.cache import CacheStorage, resolve_nautilus_cache_context
+        from backend_nautilus.backtest.cache import (
+            CacheKey,
+            CacheStorage,
+            is_dead_day,
+            resolve_nautilus_cache_context,
+        )
         ctx = resolve_nautilus_cache_context(
             symbol="btcusdt", execution_mode="compat_fixed_slippage"
         )
         storage = CacheStorage(cache_dir)
         valid, _stale, _corrupt = storage.check_integrity(ctx.code_hash)
         if valid:
-            return sorted(valid)
+            # B2 (cribado-r3-residual-seams): a date can be hash-VALID (its
+            # filename's code/plan/engine-order hashes match) yet DEAD (bars
+            # closed but every published value is empty/None) — cheap to
+            # filter here since it only loads dates ALREADY confirmed valid
+            # by check_integrity, not the whole directory. A benchmark that
+            # reports throughput/parity numbers over a dead-but-readable day
+            # would be reporting on empty data.
+            healthy: list[str] = []
+            for date in valid:
+                key = CacheKey.from_context(ctx, date=date)
+                day = storage.load(key)
+                if day is None or is_dead_day(day.snapshots):
+                    continue
+                healthy.append(date)
+            return sorted(healthy)
         # No hash-keyed files with current code found.
         # Fall back to plain filename discovery (test stubs or legacy-only cache).
     except Exception:

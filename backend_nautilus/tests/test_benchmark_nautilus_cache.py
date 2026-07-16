@@ -163,3 +163,61 @@ def test_benchmark_determinism_stub_passes(tmp_path):
     det = report.get("determinism")
     assert det is not None, "determinism block must be present"
     assert det.get("passed") is True, f"determinism must pass with stub: {det}"
+
+
+# ---------------------------------------------------------------------------
+# B2 (cribado-r3-residual-seams) — _discover_cache_dates drops dead-but-
+# readable days that are otherwise hash-valid.
+# ---------------------------------------------------------------------------
+
+
+def _save_real_day(cache_dir: Path, date: str, *, dead: bool):
+    """Save a hash-VALID (real code_hash/actor_plan_hash/engine_order_hash)
+    day artifact via the canonical CacheStorage — either genuinely alive
+    (one real value) or dead-but-readable (bars closed, every value empty)."""
+    from backend_nautilus.backtest.cache import (
+        CacheKey,
+        CacheStorage,
+        DayCache,
+        RegistrySnapshot,
+        resolve_nautilus_cache_context,
+    )
+
+    ctx = resolve_nautilus_cache_context(symbol="btcusdt", execution_mode="compat_fixed_slippage")
+    key = CacheKey.from_context(ctx, date=date)
+    storage = CacheStorage(cache_dir)
+    if dead:
+        snapshots = [
+            RegistrySnapshot(timestamp_ms=1000, values={}, metadata={}),
+            RegistrySnapshot(timestamp_ms=2000, values={"vwap_daily": None}, metadata={}),
+        ]
+    else:
+        snapshots = [
+            RegistrySnapshot(timestamp_ms=1000, values={"vwap_daily": 95000.0}, metadata={}),
+        ]
+    storage.save(DayCache(key=key, snapshots=snapshots, total_ticks=10))
+    return storage, ctx
+
+
+def test_discover_cache_dates_excludes_dead_but_readable_day(tmp_path):
+    cache_dir = tmp_path / "cache"
+    cache_dir.mkdir()
+    _save_real_day(cache_dir, "2026-05-01", dead=False)
+    _save_real_day(cache_dir, "2026-05-02", dead=True)
+
+    dates = bm._discover_cache_dates(cache_dir)
+
+    assert dates == ["2026-05-01"], (
+        f"Dead-but-readable day 2026-05-02 must be excluded from discovery, got: {dates}"
+    )
+
+
+def test_discover_cache_dates_includes_healthy_day(tmp_path):
+    """Regression: a genuinely alive, hash-valid day must still be discovered."""
+    cache_dir = tmp_path / "cache"
+    cache_dir.mkdir()
+    _save_real_day(cache_dir, "2026-05-03", dead=False)
+
+    dates = bm._discover_cache_dates(cache_dir)
+
+    assert dates == ["2026-05-03"]
