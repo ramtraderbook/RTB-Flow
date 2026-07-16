@@ -102,7 +102,11 @@ class VWAPActor(Actor):
     def __init__(
         self,
         registry: RegistryAdapter,
-        data_dir: str | Path = "C:/Users/ramir/Desktop/RTB-Flow-v1.0/data",
+        # G1 (cribado-r2-sibling-paths): derivado de la raiz del repo (no
+        # hardcodeado al clon de un desarrollador especifico) — general ->
+        # indicators -> backend_nautilus -> repo. Siempre sobreescrito por
+        # los callers reales.
+        data_dir: str | Path = str(Path(__file__).resolve().parents[3] / "data"),
         replay_start_ms: int = 0,
     ) -> None:
         super().__init__()
