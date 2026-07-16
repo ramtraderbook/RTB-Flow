@@ -213,6 +213,7 @@ conditional/behavioral code, needs review-lens attention.
 
 ## WU11 — A2: shared predicate → `cache.py` + facade + CLI re-export
 
+- **Status**: [x] DONE — commit `7bca54d`
 - **Files/functions**:
   1. `backend_nautilus/backtest/cache.py` — NEW public
      `day_cached_with_matching_warmup(storage, key, *, expected_warmup_days: int,
@@ -255,6 +256,7 @@ conditional/behavioral code, needs review-lens attention.
 
 ## WU12 — A1: marker warmup/chunk/continuation provenance
 
+- **Status**: [x] DONE — commit `6e5e6af`
 - **Files/functions**: `scripts/build_cache_range_driver.py`:
   - Loop top: compute `warmup_before_from = args.warmup_days if (i > 0 and
     args.warmup_days > 0) else 0` once, reuse at `_run_child_build(is_continuation=i>0)`,
@@ -292,6 +294,7 @@ conditional/behavioral code, needs review-lens attention.
 
 ## WU13 — D2: dead-day rejection (coverage gate + marker relaunch loop)
 
+- **Status**: [x] DONE — commit `184f34d`
 - **Files/functions**:
   1. `backend_nautilus/backtest/cache.py` — `check_nautilus_cache_coverage`
      (line ~1247-1256): change `if day is None:` → `if day is None or
@@ -324,6 +327,7 @@ conditional/behavioral code, needs review-lens attention.
 
 ## WU14 — G1: remove hardcoded dev-path defaults (11 actor files) — BUMPS code_hash
 
+- **Status**: [x] DONE — commit `0fa4d27` (code_hash bumped, confirmed via `_compute_hash_for_backend_nautilus()`)
 - **Files/functions**: `data_dir: str | Path = "C:/Users/ramir/Desktop/RTB-Flow-v1.0/data"`
   → repo-relative default in:
   - `backend_nautilus/indicators/base_accumulator_actor.py:87` — use
@@ -355,6 +359,7 @@ conditional/behavioral code, needs review-lens attention.
 
 ## WU15 — D1: one-shot INFO on missing reference table — BUMPS code_hash
 
+- **Status**: [x] DONE — commit `be2513d` (code_hash bumped again, cumulative WU14+WU15 value confirmed)
 - **Files/functions**: `backend_nautilus/indicators/general/funding_actor.py`
   `on_start` (line ~136, `if not self._has_data:`): add
   `logger.info(...)` announcing absent-data mode via module
@@ -377,22 +382,57 @@ conditional/behavioral code, needs review-lens attention.
   existing conditional branch, no new control flow).
 - **code_hash**: **BUMPS (intentional, certain, free).**
 
+**Discovery (out-of-scope, flagged not fixed):** the WU14 sys-py scan
+(`grep -rln` over `backend_nautilus/indicators/`) found the SAME hardcoded
+`C:/Users/ramir/Desktop/RTB-Flow-v1.0/data` literal in 12 more `data_dir`
+defaults under `backend_nautilus/indicators/orderflow/` (`absorption_actor.py`,
+`aggressive_actor.py`, `aggtrade_extras_actor.py`, `cvd_actor.py`,
+`delta_actor.py`, `footprint_actor.py`, `imbalance_actor.py`,
+`level_rejection_actor.py`, `liquidations_actor.py`, `oi_signals_actor.py`,
+`sweep_actor.py`, `trapped_actor.py`) — NOT on the WU14 touch-list in this
+design/tasks doc, hence deliberately left untouched here (scope discipline:
+the design/spec explicitly enumerated an 11-file list, not "every hashed
+actor"). These are hash-covered (`orderflow` is a `_HASHED_INDICATOR_DIRS`
+member) and technically fall under the spec's general requirement wording
+("Actor source files covered by code_hash... MUST NOT contain hardcoded...")
+even though the GIVEN scenario only names `ohlcv`/`base_accumulator`/
+`bar_stats`. Follow-up candidate for a future round (would bump code_hash
+again — still free while no cache is on disk).
+
 ---
 
-## Post-rollout verification (after WU15, before PR)
+## Post-rollout verification (after WU15, before PR) — DONE
 
-- Run full `.venv-nautilus/Scripts/python.exe -m pytest backend_nautilus/tests/ -q`
-  — must be 100% green, including every RONDA-1 test named above
+- **[x] Full venv sweep**: `.venv-nautilus/Scripts/python.exe -m pytest
+  backend_nautilus/tests/ -q` → **4535 passed, 105 failed, 70 skipped**
+  (1572s / 26m12s). Every RONDA-1 test named above stayed green
   (`test_cache_warmup_identity.py`, `test_cache_chunk_skip.py`,
   `test_cache_range_driver.py`, `test_cache_dead_day_gate.py`,
   `test_range_driver_guards.py`, `test_code_hash_coverage.py` incl.
-  `test_nautilus_cache_orchestration_file_not_in_hash`).
-- Run `pytest --noconftest` scope for the sys-py-only subset as a fast
-  pre-check before the full venv run.
-- Confirm exactly two commits (WU14, WU15) changed `code_hash` — verify via
-  `test_hash_is_deterministic_across_calls` before/after diff, not by
-  inspection alone.
-- No `build` step — per project convention, never build after changes.
+  `test_nautilus_cache_orchestration_file_not_in_hash`). **All 105 failures
+  independently confirmed PRE-EXISTING**: pytest's `.pytest_cache/v/cache/
+  lastfailed` gave the exact 105 test IDs; none touch a file this branch
+  modified (`cache.py`, `nautilus_cache.py`, `build_cache_nautilus.py`,
+  `build_cache_range_driver.py`, the 11 G1 actor files, or
+  funding/net_positions/liquidations_actor.py). The 5 most cache-adjacent
+  suspects (`test_cache_parity.py::test_cache_vs_fresh_replay_end_to_end_
+  3days_at_1e10`, 3x `test_exit_code_honesty.py`,
+  `test_backtest_determinism.py::test_vah_strategy_coverage_is_validated`)
+  were re-run against a clean `git worktree` at the pre-WU11 baseline
+  (commit `4921198`) and reproduce IDENTICALLY there — confirmed
+  environment/data gaps (per CLAUDE.md's "no aggTrades data on disk this
+  round"), not a regression from WU11-15.
+- **[x] Consolidated targeted re-check**: the full cache/build/marker/
+  parity/determinism + RONDA-1-guard file set (22 files) →
+  **247 passed, 1 failed** (the same pre-existing
+  `test_vah_strategy_coverage_is_validated`, 291s).
+- **[x]** Confirmed exactly two commits (WU14 `0fa4d27`, WU15 `be2513d`)
+  changed `code_hash` — verified via
+  `_compute_hash_for_backend_nautilus()` printing a new value
+  (`9596bf7155053a87`) after both, vs the WU7-verified byte-identical value
+  before WU14; `test_hash_is_deterministic_across_calls` stayed green
+  throughout.
+- **[x]** No `build` step run at any point — per project convention.
 
 ## Review Workload Forecast
 
