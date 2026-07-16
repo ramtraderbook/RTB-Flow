@@ -138,6 +138,15 @@ class FundingActor(Actor):
 
         # Publish None immediately when no data is loaded — absent-data contract
         if not self._has_data:
+            # D1 (cribado-r2-sibling-paths): one-shot INFO — on_start() runs
+            # exactly once per build/session, so this is inherently one-shot
+            # (never per-bar spam). Lets an operator SEE why every funding_*
+            # key degrades to None instead of silently wondering.
+            logger.info(
+                "FundingActor: no funding reference table loaded — all "
+                "funding_* keys will degrade to None for this run (see "
+                "seed_mark_events)."
+            )
             self._publish_none()
 
     # ------------------------------------------------------------------

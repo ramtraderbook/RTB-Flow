@@ -202,6 +202,14 @@ class LiquidationActor(Actor):
 
         # Publish None immediately when no data is loaded
         if not self._has_data:
+            # D1 (cribado-r2-sibling-paths): one-shot INFO — on_start() runs
+            # exactly once per build/session (never per-bar spam). Lets an
+            # operator SEE why every liq_* key degrades to None instead of
+            # silently wondering.
+            logger.info(
+                "LiquidationsActor: no forceOrder/liquidation reference data "
+                "loaded — all liq_* keys will degrade to None for this run."
+            )
             self._publish_none()
 
     # ------------------------------------------------------------------

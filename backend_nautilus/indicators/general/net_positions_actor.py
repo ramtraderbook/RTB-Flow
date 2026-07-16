@@ -228,6 +228,14 @@ class NetPositionsActor(Actor):
 
         # Publish None immediately when no data is loaded — absent-data contract
         if not self._has_data:
+            # D1 (cribado-r2-sibling-paths): one-shot INFO — on_start() runs
+            # exactly once per build/session (never per-bar spam). Lets an
+            # operator SEE why every net_* key degrades to None instead of
+            # silently wondering.
+            logger.info(
+                "NetPositionsActor: no net long/short reference table "
+                "loaded — all net_* keys will degrade to None for this run."
+            )
             self._publish_none()
 
     # ------------------------------------------------------------------
