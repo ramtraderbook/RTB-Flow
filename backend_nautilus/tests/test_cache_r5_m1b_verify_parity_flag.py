@@ -24,6 +24,8 @@ class _FakeMatchResult:
         direction_mismatches: list | None = None,
         price_mismatches: list | None = None,
         count_mismatches: list | None = None,
+        cache_entry_records: list | None = None,
+        fresh_entry_records: list | None = None,
     ):
         self.matches = matches
         self.strategy_name = strategy_name
@@ -32,6 +34,17 @@ class _FakeMatchResult:
         self.direction_mismatches = direction_mismatches or []
         self.price_mismatches = price_mismatches or []
         self.count_mismatches = count_mismatches or []
+        # WU6 (cribado-r2-sibling-paths, C1): default to a non-empty entry so
+        # pre-existing tests (written before the non-vacuity guard existed)
+        # keep exercising a REAL parity pass/fail, not an accidental vacuous
+        # short-circuit. Tests that specifically want to exercise C1 pass an
+        # explicit empty list.
+        self.cache_entry_records = (
+            [(1000.0, "LONG", 80000.0)] if cache_entry_records is None else cache_entry_records
+        )
+        self.fresh_entry_records = (
+            [(1000.0, "LONG", 80000.0)] if fresh_entry_records is None else fresh_entry_records
+        )
 
 
 class TestRunParityCanary:
@@ -156,6 +169,107 @@ class TestRunParityCanary:
                 strategies_dir="/unused",
                 symbol="btcusdt",
             )
+
+    # ── C1 (cribado-r2-sibling-paths, WU6): non-vacuous parity canary ──────
+
+    def test_raises_vacuous_on_zero_entries_both_lanes(self, monkeypatch):
+        """A canary strategy that matches (trivially, [] == []) but books
+        ZERO entries in EITHER lane must fail loud by default — empty-vs-
+        empty is not a real parity pass."""
+        from backend_nautilus.backtest import cache_verify as cv
+
+        def _fake_compare(strategy_name, **kwargs):
+            return _FakeMatchResult(
+                matches=True,
+                strategy_name=strategy_name,
+                cache_entry_records=[],
+                fresh_entry_records=[],
+            )
+
+        monkeypatch.setattr(cv, "compare_entry_times", _fake_compare)
+
+        with pytest.raises(cv.SignalParityError, match="VACUOUS"):
+            _run_parity_canary(
+                canary_strategies=["quiet_strategy"],
+                date="2026-03-10",
+                cache_dir="/unused",
+                data_dir="/unused",
+                strategies_dir="/unused",
+                symbol="btcusdt",
+            )
+
+    def test_vacuous_check_passes_when_allow_vacuous_true(self, monkeypatch):
+        """allow_vacuous=True acknowledges a deliberately-quiet canary day and
+        must not raise even with zero entries in both lanes."""
+        from backend_nautilus.backtest import cache_verify as cv
+
+        def _fake_compare(strategy_name, **kwargs):
+            return _FakeMatchResult(
+                matches=True,
+                strategy_name=strategy_name,
+                cache_entry_records=[],
+                fresh_entry_records=[],
+            )
+
+        monkeypatch.setattr(cv, "compare_entry_times", _fake_compare)
+
+        # Must not raise.
+        _run_parity_canary(
+            canary_strategies=["quiet_strategy"],
+            date="2026-03-10",
+            cache_dir="/unused",
+            data_dir="/unused",
+            strategies_dir="/unused",
+            symbol="btcusdt",
+            allow_vacuous=True,
+        )
+
+    def test_non_vacuous_pass_with_default_allow_vacuous_off(self, monkeypatch):
+        """Sanity: a canary with real entries in both lanes still passes with
+        the default allow_vacuous=False — the guard must not over-trigger."""
+        from backend_nautilus.backtest import cache_verify as cv
+
+        def _fake_compare(strategy_name, **kwargs):
+            return _FakeMatchResult(matches=True, strategy_name=strategy_name)
+
+        monkeypatch.setattr(cv, "compare_entry_times", _fake_compare)
+
+        # Must not raise — default _FakeMatchResult carries non-empty records.
+        _run_parity_canary(
+            canary_strategies=["normal_strategy"],
+            date="2026-03-10",
+            cache_dir="/unused",
+            data_dir="/unused",
+            strategies_dir="/unused",
+            symbol="btcusdt",
+        )
+
+    def test_vacuous_check_only_trips_when_all_canaries_are_empty(self, monkeypatch):
+        """When ONE of several canaries books real entries, total_entries > 0
+        across the whole run — the vacuity guard must not trip."""
+        from backend_nautilus.backtest import cache_verify as cv
+
+        def _fake_compare(strategy_name, **kwargs):
+            if strategy_name == "quiet_one":
+                return _FakeMatchResult(
+                    matches=True,
+                    strategy_name=strategy_name,
+                    cache_entry_records=[],
+                    fresh_entry_records=[],
+                )
+            return _FakeMatchResult(matches=True, strategy_name=strategy_name)
+
+        monkeypatch.setattr(cv, "compare_entry_times", _fake_compare)
+
+        # Must not raise.
+        _run_parity_canary(
+            canary_strategies=["quiet_one", "active_one"],
+            date="2026-03-10",
+            cache_dir="/unused",
+            data_dir="/unused",
+            strategies_dir="/unused",
+            symbol="btcusdt",
+        )
 
 
 class TestCliFlagWiring:

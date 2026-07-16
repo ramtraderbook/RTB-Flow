@@ -184,6 +184,7 @@ def _run_parity_canary(
     symbol: str = "btcusdt",
     imbalance_warmup_enabled: bool = False,
     imbalance_warmup_lookback_days: int = 0,
+    allow_vacuous: bool = False,
 ) -> None:
     """Run the REAL signal-parity gate (JD-A-R5 M1b) on each canary strategy
     over a single built day, raising ``SignalParityError`` if ANY canary's
@@ -206,10 +207,20 @@ def _run_parity_canary(
     and the canary spuriously falls back to the legacy fail-closed path (see
     ``cache_verify.py::_resolve_chunk_start_day`` docstring and
     ``test_cache_r5_suspect_imbalance_warmup_hardcode.py``).
+
+    C1 (cribado-r2-sibling-paths): a canary day/strategy combo that books
+    ZERO entries in BOTH lanes makes ``EntryTimesParityResult.matches``
+    trivially ``True`` (``[] == []``) — the gate "passes" while comparing
+    nothing. After the per-canary mismatch check, this also fails loudly
+    (``allow_vacuous=False`` default) when EVERY canary produced zero entries
+    across BOTH lanes on *date* — an empty-vs-empty certification is not a
+    real parity pass. Pass ``allow_vacuous=True`` to acknowledge and proceed
+    anyway (e.g. a deliberately quiet canary day).
     """
     from backend_nautilus.backtest.cache_verify import SignalParityError, compare_entry_times
 
     mismatches: list[str] = []
+    total_entries = 0
     for strategy_name in canary_strategies:
         result = compare_entry_times(
             strategy_name,
@@ -222,6 +233,7 @@ def _run_parity_canary(
             imbalance_warmup_enabled=imbalance_warmup_enabled,
             imbalance_warmup_lookback_days=imbalance_warmup_lookback_days,
         )
+        total_entries += len(result.cache_entry_records) + len(result.fresh_entry_records)
         if not result.matches:
             # JD-A-004: only_in_cache/only_in_fresh are TIMESTAMP diffs — a
             # same-ts direction (LONG<->SHORT) or entry_price swap (exactly
@@ -253,6 +265,16 @@ def _run_parity_canary(
             "JD-A-R5 M1b --verify-parity: signal-parity gate FAILED for "
             f"{len(mismatches)}/{len(canary_strategies)} canary strategy/ies "
             f"on {date}:\n  " + "\n  ".join(mismatches)
+        )
+
+    # C1 (cribado-r2-sibling-paths): 0 entries in BOTH lanes across EVERY
+    # canary is not a real parity pass — [] == [] certifies nothing.
+    if total_entries == 0 and not allow_vacuous:
+        raise SignalParityError(
+            "parity canary VACUOUS: 0 entries in both lanes across all "
+            f"{len(canary_strategies)} canary strategy/ies on {date} — "
+            "empty-vs-empty is not a parity pass. Pick a canary that books "
+            "trades on this day, or pass allow_vacuous=True to acknowledge."
         )
 
 
