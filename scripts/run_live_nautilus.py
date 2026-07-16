@@ -3009,11 +3009,34 @@ class _PublisherThread(threading.Thread):
                         direction = 1.0 if side.upper() == "LONG" else -1.0
                         # PR2: prefer native open-trade entry_quantity (authoritative
                         # for nautilus_trade_fill path) over absent size_usdt.
+                        # G4 (JD PROMPT B R2 follow-up): prefer the LIVE remaining
+                        # exposure (`_native_live_open_quantity`) over the legacy
+                        # `_native_open_trade_quantity` helper — the legacy helper
+                        # returns the ORIGINAL (stale) entry_quantity during a
+                        # deferred multi-slice partial-close window, overstating
+                        # this cockpit display's unrealized PnL. Display-only
+                        # telemetry: never touches orders, PnL, or promotion
+                        # metrics. Same defensive getattr/try-except posture as
+                        # before, with the same fallback to 0.0 (and a further
+                        # fallback to the legacy helper if the live-basis method
+                        # is unavailable, e.g. an older/mocked strategy stub).
                         native_qty = 0.0
                         try:
-                            native_qty = float(
-                                getattr(self._strategy, "_native_open_trade_quantity", lambda: 0.0)()
+                            live_qty_fn = getattr(
+                                self._strategy, "_native_live_open_quantity", None
                             )
+                            if live_qty_fn is not None:
+                                _native_trade_for_qty = getattr(
+                                    self._strategy, "_native_open_trade", None
+                                )
+                                _live_qty = live_qty_fn(_native_trade_for_qty)
+                                native_qty = float(_live_qty) if _live_qty is not None else 0.0
+                            else:
+                                native_qty = float(
+                                    getattr(
+                                        self._strategy, "_native_open_trade_quantity", lambda: 0.0
+                                    )()
+                                )
                         except Exception:
                             native_qty = 0.0
                         if native_qty > 0:

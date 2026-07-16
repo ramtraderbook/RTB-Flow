@@ -433,6 +433,31 @@ def _walk_and_check(
     # false-negative the scanner exists to prevent. The generic child-walk
     # below resolves class-body statements against the enclosing map, and each
     # method's own FunctionDef branch layers only ITS locals on the module map.
+    #
+    # ACCEPTED RESIDUAL (G7, JD PROMPT B R2 follow-up): the flip side of the
+    # above is a known, deliberately-accepted gap — a wall-clock call made
+    # DIRECTLY in a class BODY (not inside a method) via a class-body-level
+    # import alias is NOT detected, even though the module-level equivalent
+    # IS:
+    #
+    #   class X:
+    #       import time as t
+    #       stamp = t.clock_gettime(1)   # class-body-level alias — evades the scanner
+    #
+    # This residual is accepted, not merely overlooked, because:
+    #   (a) restoring the ClassDef branch (layering class-body bindings into
+    #       descendant scopes) caused a STRICTLY WORSE false-negative: a
+    #       class-body `Name = <dotted>` rebind shadowing a real module name
+    #       would hide a genuine `time.time()` call inside a METHOD — the
+    #       dangerous, common shape this scanner exists to catch;
+    #   (b) class-scope names are not visible inside methods in CPython (LEGB
+    #       skips class scope for nested function bodies), so the shape that
+    #       would make this residual dangerous — a class-body alias "leaking"
+    #       into a method's wall-clock call — is not valid Python in the
+    #       first place; the residual is confined to code that runs once, at
+    #       class-definition time, directly in the class body; and
+    #   (c) no such idiom (a wall-clock call at class-body statement level)
+    #       exists anywhere in the scanned tree today.
     for child in ast.iter_child_nodes(node):
         _walk_and_check(child, alias_map, banned, out)
 

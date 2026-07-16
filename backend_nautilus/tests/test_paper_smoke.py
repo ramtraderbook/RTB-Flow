@@ -563,6 +563,95 @@ class TestPR2SnapshotFidelity:
             f"Expected 0.0 with no native trade, got {pos_data.get('unrealized_pnl')}"
         )
 
+    # ── G4 (JD PROMPT B R2 follow-up): live-remaining basis, not stale ──────
+
+    def test_unrealized_pnl_uses_live_remaining_quantity_not_stale_entry_quantity(
+        self,
+    ) -> None:
+        """G4: during a deferred multi-slice partial-close window,
+        `_native_open_trade_quantity()` (the legacy helper) still returns the
+        ORIGINAL (stale) `entry_quantity`. The cockpit must prefer
+        `_native_live_open_quantity(_native_open_trade)` — the LIVE remaining
+        exposure — so the displayed unrealized PnL is not overstated.
+
+        Input: original entry_quantity=1.0 BTC, LIVE remaining=0.3 BTC,
+        entry=100_000, mark=101_000, LONG. Using the stale 1.0 would yield
+        +1000.0; the correct live-remaining figure is +300.0.
+        """
+        native_open_trade = {
+            "entry_price": 100_000.0,
+            "entry_quantity": 1.0,  # STALE original size
+            "remaining_quantity": 0.3,  # LIVE remaining exposure
+            "entry_side": "BUY",
+            "status": "OPEN",
+        }
+        pos = SimpleNamespace(
+            direction="LONG", entry_price=100_000.0, side="LONG",
+            strategy_name="test_paper",
+        )
+        strategy = self._make_mock_strategy_with_native_trade(
+            native_open_trade=native_open_trade,
+            current_position=pos,
+            native_equity=10_300.0,
+        )
+        # Bind the REAL implementation (not a hand-rolled stub) so the test
+        # exercises the actual remaining-first / present-but-<=0 semantics.
+        import types
+
+        from backend_nautilus.signals.yaml_signal_strategy import YAMLSignalStrategy
+
+        strategy._native_float = YAMLSignalStrategy._native_float
+        strategy._native_live_open_quantity = types.MethodType(
+            YAMLSignalStrategy._native_live_open_quantity, strategy
+        )
+        publisher = self._make_publisher(strategy)
+        publisher._registry.get = lambda *_a, **_kw: 101_000.0
+
+        snapshot = publisher._build_snapshot()
+
+        pos_data = snapshot["position"]
+        assert pos_data is not None
+        assert pos_data["unrealized_pnl"] == pytest.approx(300.0, rel=0.01), (
+            f"Expected ≈300.0 (live remaining 0.3), got {pos_data.get('unrealized_pnl')}"
+        )
+        # Prove we are NOT reading the stale-quantity figure.
+        assert pos_data["unrealized_pnl"] != pytest.approx(1_000.0, rel=0.01)
+
+    def test_unrealized_pnl_falls_back_to_legacy_helper_when_live_basis_missing(
+        self,
+    ) -> None:
+        """G4 fallback: an older/mocked strategy stub without
+        `_native_live_open_quantity` (e.g. the plain `_make_mock_strategy_with_
+        native_trade` shape used throughout this suite) must still work via the
+        legacy `_native_open_trade_quantity()` helper — same defensive posture
+        as before this fix, byte-identical to the pre-fix behavior."""
+        native_open_trade = {
+            "entry_price": 100_000.0,
+            "entry_quantity": 0.05,
+            "entry_side": "BUY",
+            "status": "OPEN",
+        }
+        pos = SimpleNamespace(
+            direction="LONG", entry_price=100_000.0, side="LONG",
+            strategy_name="test_paper",
+        )
+        strategy = self._make_mock_strategy_with_native_trade(
+            native_open_trade=native_open_trade,
+            current_position=pos,
+            native_equity=10_300.0,
+        )
+        assert not hasattr(strategy, "_native_live_open_quantity")  # sanity
+        publisher = self._make_publisher(strategy)
+        publisher._registry.get = lambda *_a, **_kw: 101_000.0
+
+        snapshot = publisher._build_snapshot()
+
+        pos_data = snapshot["position"]
+        assert pos_data is not None
+        assert pos_data["unrealized_pnl"] == pytest.approx(50.0, rel=0.01), (
+            f"Expected ≈50.0 (legacy fallback), got {pos_data.get('unrealized_pnl')}"
+        )
+
     # ── Task 2.2: exit_wedged status in snapshot ────────────────────────────
 
     def test_exit_wedged_status_in_snapshot(self) -> None:
