@@ -330,6 +330,45 @@ def test_classify_raises_generic_exception_returns_degraded(rich_env, monkeypatc
     assert "cached_days_list" in out  # rich fields still present, never raises
 
 
+# ── B4 (cribado-r3-residual-seams) — coverage_method honesty label ─────────
+# Label-only: every response branch must carry "coverage_method":
+# "filename_estimate" — an explicit honesty flag (zero behavior/perf change)
+# so callers can never mistake this filename-only classification for
+# content-verified coverage.
+
+
+def test_nautilus_status_payload_carries_coverage_method_label(rich_env):
+    """Success branch."""
+    out = _call(symbol="btcusdt", date_from="2026-01-01", date_to="2026-01-03")
+    assert out["coverage_method"] == "filename_estimate"
+
+
+def test_nautilus_status_coverage_method_present_on_import_error_branch(rich_env, monkeypatch):
+    def _boom_import(cache_dir, symbol):
+        raise ImportError("simulated nautilus_trader unavailable")
+
+    monkeypatch.setattr(cache_routes, "_classify_nautilus_cache", _boom_import)
+
+    out = _call(symbol="btcusdt", date_from="2026-01-01", date_to="2026-01-03")
+    assert out["nautilus_available"] is False
+    assert out["coverage_method"] == "filename_estimate"
+
+
+def test_nautilus_status_coverage_method_present_on_generic_exception_branch(rich_env, monkeypatch):
+    def _boom(cache_dir, symbol):
+        raise OSError("simulated unwritable NAUTILUS_CACHE_DIR")
+
+    monkeypatch.setattr(cache_routes, "_classify_nautilus_cache", _boom)
+
+    out = _call(symbol="btcusdt", date_from="2026-01-01", date_to="2026-01-03")
+    assert out["coverage_method"] == "filename_estimate"
+
+
+def test_nautilus_status_coverage_method_present_on_bad_date_range_branch(rich_env):
+    out = _call(symbol="btcusdt", date_from="not-a-date", date_to="2026-04-01")
+    assert out["coverage_method"] == "filename_estimate"
+
+
 # ── FIX A: uncovered_dates/build_command now filename-derived (no storage.load) ──
 
 
