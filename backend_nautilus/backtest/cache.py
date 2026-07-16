@@ -615,6 +615,75 @@ def is_dead_day(snapshots: "list[RegistrySnapshot] | list[dict[str, Any]]") -> b
     return True
 
 
+def day_cached_with_matching_warmup(
+    storage: "CacheStorage",
+    key: "CacheKey",
+    *,
+    expected_warmup_days: int,
+    expected_chunk_start_day: str,
+) -> bool:
+    """WU11 (cribado-r2-sibling-paths, A2) — predicado compartido de skip-guard.
+
+    Devuelve ``True`` únicamente cuando el artefacto de *key* existe, es
+    legible (no corrupto), su metadata de PROVENANCE de build almacenada
+    (``warmup_days``/``chunk_start_day``) coincide con los valores del chunk
+    ACTUALMENTE solicitado, Y no es un día muerto (velas cerraron pero cada
+    valor publicado es vacío/``None`` — ver ``is_dead_day``).
+
+    Este es el HOME CANÓNICO ÚNICO del predicado (design.md Decisión 1, A2):
+    antes vivía solo en ``scripts/build_cache_nautilus.py`` como
+    ``_day_cached_with_matching_warmup`` y el CLI, el facade
+    (``nautilus_cache.py``) y (indirectamente) el marker del range-driver
+    podían divergir sobre "¿este día cacheado sigue siendo válido?". Mover el
+    cuerpo acá (``cache.py``, NO hasheado — ver ``_HASHED_INDICATOR_DIRS`` /
+    ``_HASHED_SPECIFIC_FILES``) da un único punto de verdad sin imports
+    circulares (``cache.py`` ya define ``is_dead_day``/``CacheStorage``/
+    ``CacheKey``). El CLI mantiene un re-export delgado bajo el mismo nombre
+    de módulo para no romper los imports de los tests de RONDA-1.
+
+    Warmup es una propiedad de PROVENANCE de build, no parte de la identidad
+    de archivo de ``CacheKey`` (``code_hash``/``actor_plan_hash``/
+    ``execution_mode``/``engine_order_hash`` únicamente). Dos builds del mismo
+    día/code_hash/actor_plan_hash pero con ``--warmup-days`` DISTINTO no deben
+    tratarse como intercambiables por el skip-guard (spec cache-key-integrity,
+    "Warmup Days Are Part of Cache Artifact Identity").
+
+    Un artefacto legacy que antecede esta metadata (sin las keys
+    ``warmup_days``/``chunk_start_day``) también falla la comparación —
+    fail-closed: reconstruir en vez de confiar silenciosamente en un
+    artefacto sin etiquetar.
+
+    Plegar ``NOT is_dead_day(...)`` acá también significa que un artefacto
+    muerto-pero-legible (WU5 aliveness gate) nunca es tratado como cobertura
+    válida por NINGÚN skip-guard: se reconstruye, lo que o bien lo sana
+    (falla transitoria) o vuelve a fallar ruidoso vía el build-time gate
+    (muerto persistente) — de cualquier forma el build converge en vez de
+    saltarse el día muerto para siempre.
+
+    Función pura, sin import del engine de Nautilus — deliberadamente
+    llamable ANTES de cualquier import pesado del engine, así la decisión de
+    skip-guard entera se mantiene testeable en sys-py. Usa ``storage.load()``
+    (no solo ``load_metadata_only()``) una vez que pasan los checks baratos de
+    metadata, ya que ``is_dead_day`` necesita el payload real de snapshots —
+    sigue siendo IO de archivo plano, sin dependencia del engine.
+    """
+    if not storage.exists(key) or storage._is_corrupt(storage._path_for(key)):
+        return False
+    metadata = storage.load_metadata_only(key)
+    if metadata is None:
+        return False
+    if metadata.get("warmup_days") != expected_warmup_days:
+        return False
+    if metadata.get("chunk_start_day") != expected_chunk_start_day:
+        return False
+    day_cache = storage.load(key)
+    if day_cache is None:
+        return False
+    if is_dead_day(day_cache.snapshots):
+        return False
+    return True
+
+
 def isolate_containers(value: Any) -> Any:
     """Copia recursiva de aislamiento para contenedores mutables del registry.
 
