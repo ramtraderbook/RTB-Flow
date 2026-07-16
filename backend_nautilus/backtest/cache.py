@@ -606,8 +606,22 @@ def isolate_containers(value: Any) -> Any:
         return {k: isolate_containers(v) for k, v in value.items()}
     if isinstance(value, list):
         return [isolate_containers(v) for v in value]
-    if isinstance(value, set):
-        return {isolate_containers(v) for v in value}
+    if isinstance(value, (set, frozenset)):
+        # G2 (cribado-r2-sibling-paths): un set/frozenset en un valor de
+        # snapshot del registry es una VIOLACIÓN DE CONTRATO — la
+        # PRECONDICIÓN de esta función es que los valores tienen forma de
+        # JSON (ver docstring), y JSON no tiene sets. Antes esto se
+        # normalizaba silenciosamente reconstruyendo un set nuevo (mismo
+        # orden de iteración no determinístico entre runs — bytes NO
+        # reproducibles). Falla ruidoso en vez de esconder un bug de
+        # determinismo upstream: si este path se dispara, hay un actor
+        # publicando algo que nunca debió llegar acá.
+        raise CacheContractError(
+            f"isolate_containers: set/frozenset en un valor de snapshot del "
+            f"registry ({value!r}) — orden de bytes no determinístico, "
+            "prohibido. Los valores del registry deben tener forma de JSON "
+            "(dict/list/tuple/scalar)."
+        )
     if isinstance(value, tuple):
         return tuple(isolate_containers(v) for v in value)
     # Scalar inmutable (int, float, str, bool, None) — seguro compartir.

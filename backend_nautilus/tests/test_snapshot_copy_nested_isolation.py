@@ -11,7 +11,7 @@ import copy
 
 import pytest
 
-from backend_nautilus.backtest.cache import snapshot_copy
+from backend_nautilus.backtest.cache import CacheContractError, snapshot_copy
 
 
 # ---------------------------------------------------------------------------
@@ -129,7 +129,6 @@ class TestBBitexact:
             ],
             "bar_stats_1h_current": {"close": 50000.0, "vol": 1234.5},
             "labels": ("open", "high", "low", "close"),
-            "counts": {5, 10, 15},
             "nested_set_in_list": [{"a": 1}, {"b": 2}],
         }
 
@@ -204,3 +203,47 @@ class TestBBitexact:
         assert registry["bar_stats_4h_history"][0]["close"] == 200.0, (
             "_feed_snapshot no aisló el inner dict del contexto"
         )
+
+
+# ---------------------------------------------------------------------------
+# G2 (cribado-r2-sibling-paths): set/frozenset -> fail-loud, no normalización silenciosa
+# ---------------------------------------------------------------------------
+
+
+class TestG2SetFailLoud:
+    """Un set/frozenset en un valor de snapshot es una violación de contrato
+    (precondición 'forma de JSON') — debe fallar ruidoso, NO normalizarse
+    silenciosamente reconstruyendo un set nuevo (orden de bytes no
+    determinístico)."""
+
+    def test_top_level_set_raises_contract_error(self):
+        from backend_nautilus.backtest.cache import isolate_containers
+
+        with pytest.raises(CacheContractError):
+            isolate_containers({5, 10, 15})
+
+    def test_nested_set_in_dict_raises_contract_error(self):
+        from backend_nautilus.backtest.cache import isolate_containers
+
+        store = {"price": 50000.0, "counts": {5, 10, 15}}
+        with pytest.raises(CacheContractError):
+            isolate_containers(store)
+
+    def test_nested_set_in_tuple_raises_contract_error(self):
+        from backend_nautilus.backtest.cache import isolate_containers
+
+        with pytest.raises(CacheContractError):
+            isolate_containers((1, {5, 10}))
+
+    def test_frozenset_also_raises_contract_error(self):
+        from backend_nautilus.backtest.cache import isolate_containers
+
+        with pytest.raises(CacheContractError):
+            isolate_containers(frozenset({1, 2, 3}))
+
+    def test_snapshot_copy_propagates_the_raise(self):
+        """snapshot_copy (write path) applies isolate_containers to every
+        top-level value — a set anywhere must surface the same raise, not be
+        silently written to disk with non-deterministic byte order."""
+        with pytest.raises(CacheContractError):
+            snapshot_copy({"weird_field": {1, 2, 3}})
