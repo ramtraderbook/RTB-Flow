@@ -1361,7 +1361,18 @@ def check_nautilus_cache_coverage(
         # coverage preflight in lockstep with the builder/evaluator key assembly.
         key = CacheKey.from_context(context, date=d)
         day = storage.load(key)
-        if day is None:
+        # D2 (cribado-r2-sibling-paths): a dead-but-readable day (bars closed
+        # but every published value empty/None — see is_dead_day) must count
+        # as UNCOVERED, not silently pass this pre-flight. Without this, the
+        # verify gate (_run_verify_gate Stage 1) would write a done-marker
+        # over a dead day and no relaunch would ever detect/heal it. A
+        # legitimately empty day (day is present but has ZERO snapshots — no
+        # 5m bar closed, e.g. a genuine data-gap day) is NOT dead —
+        # is_dead_day's own count-based discriminator returns False for a
+        # zero-snapshot list, so a genuine gap day stays correctly COVERED
+        # here and is never mis-flagged as "dead" (false-trip safety, see
+        # is_dead_day's docstring).
+        if day is None or is_dead_day(day.snapshots):
             uncovered.append(d)
 
     # Build the exact CLI command for the missing range

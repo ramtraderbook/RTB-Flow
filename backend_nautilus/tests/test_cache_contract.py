@@ -502,3 +502,68 @@ def test_check_coverage_stale_key_treated_as_uncovered(tmp_path):
     )
     assert report.uncovered_dates == ["2026-03-10"]
     assert "build_cache_nautilus.py" in report.build_command
+
+
+# ── D2 (cribado-r2-sibling-paths, WU13) — dead-day coverage rejection ──────
+
+
+def test_check_coverage_dead_but_readable_day_counted_as_uncovered(tmp_path):
+    """A day whose artifact is readable (correct hashes, not corrupt) but is
+    DEAD (bars closed, every published value empty/None) must count as
+    UNCOVERED — the verify gate must never write a done-marker over a dead
+    day, and a coverage pre-flight must never claim it as satisfied."""
+    from backend_nautilus.backtest.cache import RegistrySnapshot
+
+    storage = CacheStorage(tmp_path)
+    key = CacheKey(
+        date="2026-03-10", symbol=_CTX.symbol, code_hash=_CTX.code_hash,
+        actor_plan_hash=_CTX.actor_plan_hash, execution_mode=_CTX.execution_mode,
+    )
+    dead_day = DayCache(
+        key=key,
+        snapshots=[
+            RegistrySnapshot(timestamp_ms=1710028800000, values={"ohlcv_close": None}, metadata={}),
+            RegistrySnapshot(timestamp_ms=1710029100000, values={}, metadata={}),
+        ],
+        total_ticks=100,
+        metadata={"warmup_days": 0, "chunk_days": 1},
+    )
+    storage.save(dead_day)
+
+    report = check_nautilus_cache_coverage(
+        date_from="2026-03-10", date_to="2026-03-10",
+        symbol="btcusdt", cache_dir=tmp_path,
+    )
+    assert report.uncovered_dates == ["2026-03-10"], (
+        "A dead-but-readable day must be reported as UNCOVERED, not silently "
+        "accepted as satisfying coverage."
+    )
+
+
+def test_check_coverage_genuine_zero_snapshot_day_not_flagged_as_dead(tmp_path):
+    """False-trip safety (design.md Decision 5): a day that legitimately has
+    ZERO snapshots (no 5m bar closed — e.g. a genuine data-gap day) but WAS
+    cached (present artifact, not missing) must NOT be flagged as dead by
+    this gate — is_dead_day's count-based discriminator returns False for a
+    zero-snapshot list."""
+    storage = CacheStorage(tmp_path)
+    key = CacheKey(
+        date="2026-03-10", symbol=_CTX.symbol, code_hash=_CTX.code_hash,
+        actor_plan_hash=_CTX.actor_plan_hash, execution_mode=_CTX.execution_mode,
+    )
+    empty_but_legit_day = DayCache(
+        key=key,
+        snapshots=[],
+        total_ticks=0,
+        metadata={"warmup_days": 0, "chunk_days": 1},
+    )
+    storage.save(empty_but_legit_day)
+
+    report = check_nautilus_cache_coverage(
+        date_from="2026-03-10", date_to="2026-03-10",
+        symbol="btcusdt", cache_dir=tmp_path,
+    )
+    assert report.uncovered_dates == [], (
+        "A legitimately empty (zero-snapshot) day must NOT be mis-flagged as "
+        f"dead/uncovered — got uncovered_dates={report.uncovered_dates}"
+    )

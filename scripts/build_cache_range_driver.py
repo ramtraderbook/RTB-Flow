@@ -348,7 +348,7 @@ def _marker_is_valid(
     if cache_dir is None or range_from is None or range_to is None:
         return True
 
-    from backend_nautilus.backtest.cache import CacheKey, CacheStorage
+    from backend_nautilus.backtest.cache import CacheKey, CacheStorage, is_dead_day
 
     storage = CacheStorage(Path(cache_dir))
     start = datetime.strptime(range_from, "%Y-%m-%d").replace(tzinfo=timezone.utc)
@@ -358,6 +358,15 @@ def _marker_is_valid(
         key = CacheKey.from_context(context, date=current.strftime("%Y-%m-%d"))
         path = storage._path_for(key)
         if not storage.exists(key) or storage._is_corrupt(path):
+            return False
+        # D2 (cribado-r2-sibling-paths): a marker whose referenced day went
+        # DEAD on disk since it was written (bars closed but every published
+        # value empty/None) must also invalidate on relaunch — mirrors
+        # check_nautilus_cache_coverage's D2 gate above so a relaunch and a
+        # fresh coverage pre-flight can never disagree about a dead day's
+        # status.
+        day = storage.load(key)
+        if day is None or is_dead_day(day.snapshots):
             return False
         current += timedelta(days=1)
     return True

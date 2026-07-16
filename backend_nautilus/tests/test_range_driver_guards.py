@@ -144,6 +144,67 @@ def test_marker_invalid_when_day_artifact_corrupt(tmp_path: Path):
     assert valid is False
 
 
+def test_marker_invalid_when_referenced_day_is_dead_but_readable(tmp_path: Path):
+    """D2 (cribado-r2-sibling-paths, WU13) — a marker whose referenced day
+    went DEAD on disk since it was written (bars closed, every published
+    value empty/None) must invalidate on relaunch, same as a missing/corrupt
+    day — mirrors check_nautilus_cache_coverage's D2 gate at the marker
+    level."""
+    from backend_nautilus.backtest.cache import RegistrySnapshot
+
+    context = _FakeContext()
+    storage = CacheStorage(tmp_path)
+    _save_day(storage, context, "2026-03-01")
+    dead_key = CacheKey(
+        date="2026-03-02", symbol=context.symbol, code_hash=context.code_hash,
+        actor_plan_hash=context.actor_plan_hash, execution_mode=context.execution_mode,
+        engine_order_hash=context.engine_order_hash,
+    )
+    storage.save(
+        DayCache(
+            key=dead_key,
+            snapshots=[
+                RegistrySnapshot(timestamp_ms=1, values={"vwap_5m": None}, metadata={}),
+                RegistrySnapshot(timestamp_ms=2, values={}, metadata={}),
+            ],
+            total_ticks=0,
+            metadata={},
+        )
+    )
+
+    marker = _valid_marker(context)
+    valid = _marker_is_valid(
+        marker, context,
+        cache_dir=tmp_path, range_from="2026-03-01", range_to="2026-03-02",
+    )
+    assert valid is False, (
+        "A marker referencing a dead-but-readable day must be treated as "
+        "INVALID — the range must not be silently skipped on relaunch."
+    )
+
+
+def test_marker_valid_when_referenced_day_is_legit_zero_snapshot(tmp_path: Path):
+    """False-trip safety: a referenced day that is present but legitimately
+    has ZERO snapshots (no 5m bar closed) must NOT be flagged dead by the
+    marker day-loop — matches check_nautilus_cache_coverage's discriminator."""
+    context = _FakeContext()
+    storage = CacheStorage(tmp_path)
+    _save_day(storage, context, "2026-03-01")
+    empty_key = CacheKey(
+        date="2026-03-02", symbol=context.symbol, code_hash=context.code_hash,
+        actor_plan_hash=context.actor_plan_hash, execution_mode=context.execution_mode,
+        engine_order_hash=context.engine_order_hash,
+    )
+    storage.save(DayCache(key=empty_key, snapshots=[], total_ticks=0, metadata={}))
+
+    marker = _valid_marker(context)
+    valid = _marker_is_valid(
+        marker, context,
+        cache_dir=tmp_path, range_from="2026-03-01", range_to="2026-03-02",
+    )
+    assert valid is True
+
+
 def test_marker_invalid_when_hashes_mismatch_even_with_full_coverage(tmp_path: Path):
     """Hash mismatch must still win — coverage alone never overrides a stale
     code_hash/actor_plan_hash/engine_order_hash."""
