@@ -303,6 +303,144 @@ def test_marker_provenance_check_skipped_when_not_opted_in():
     assert _marker_is_valid(marker, context) is True
 
 
+# ── A1 (cribado-r3-residual-seams) — per-artifact warmup/chunk provenance ──
+
+
+def _stamp_days_matching_provenance(
+    storage: CacheStorage,
+    context: _FakeContext,
+    *,
+    range_from: str,
+    range_to: str,
+    expected_warmup_days: int,
+    expected_chunk_days: int,
+    expected_warmup_before_from: int,
+) -> list[tuple[str, int, str]]:
+    """Save every save-day artifact stamped with metadata that EXACTLY
+    matches the recomputed chunk provenance — mirrors what
+    build_cache_nautilus.py stamps at save time (warmup_days=chunk_warmup_count,
+    chunk_start_day=chunk_days[0][0]). Returns [(day_str, wcount, chunk_start), ...]
+    for every save-day, in build order, so callers can pick one to corrupt."""
+    from backend_nautilus.backtest.cache_build_core import chunk_with_warmup, enumerate_days
+
+    days = enumerate_days(range_from, range_to)
+    chunks, wcounts = chunk_with_warmup(
+        days,
+        chunk_size=expected_chunk_days,
+        warmup=expected_warmup_days,
+        warmup_before_first=expected_warmup_before_from,
+        return_warmup_counts=True,
+    )
+    stamped: list[tuple[str, int, str]] = []
+    for chunk, wcount in zip(chunks, wcounts):
+        chunk_start = chunk[0][0]
+        for day_str, _ms in chunk[wcount:]:
+            key = CacheKey(
+                date=day_str, symbol=context.symbol, code_hash=context.code_hash,
+                actor_plan_hash=context.actor_plan_hash, execution_mode=context.execution_mode,
+                engine_order_hash=context.engine_order_hash,
+            )
+            storage.save(
+                DayCache(
+                    key=key, snapshots=[], total_ticks=0,
+                    metadata={"warmup_days": wcount, "chunk_start_day": chunk_start},
+                )
+            )
+            stamped.append((day_str, wcount, chunk_start))
+    return stamped
+
+
+def test_marker_invalid_when_one_artifact_warmup_provenance_overwritten(tmp_path: Path):
+    """A1: a marker whose top-level warmup_days/chunk_days/warmup_before_from
+    knobs match the request, but whose per-SAVE-DAY artifact metadata
+    (warmup_days/chunk_start_day) diverges from the recomputed chunk math for
+    even ONE day, must invalidate — simulates an out-of-band rebuild of a
+    single day under a different --warmup-days (CacheKey excludes warmup, so
+    the filename alone can't catch this)."""
+    context = _FakeContext()
+    storage = CacheStorage(tmp_path)
+    range_from, range_to = "2026-03-01", "2026-03-02"
+    expected_warmup_days = 60
+    expected_chunk_days = 2
+    expected_warmup_before_from = 60  # continuation sub-range: chunk 0 also warm
+
+    stamped = _stamp_days_matching_provenance(
+        storage, context,
+        range_from=range_from, range_to=range_to,
+        expected_warmup_days=expected_warmup_days,
+        expected_chunk_days=expected_chunk_days,
+        expected_warmup_before_from=expected_warmup_before_from,
+    )
+    assert stamped, "fixture setup produced zero save-days — test is vacuous"
+
+    # Overwrite ONE save-day artifact with mismatched warmup_days=0 —
+    # simulating an out-of-band single-day rebuild under a different warmup.
+    bad_day, _wcount, chunk_start = stamped[-1]
+    bad_key = CacheKey(
+        date=bad_day, symbol=context.symbol, code_hash=context.code_hash,
+        actor_plan_hash=context.actor_plan_hash, execution_mode=context.execution_mode,
+        engine_order_hash=context.engine_order_hash,
+    )
+    storage.save(
+        DayCache(
+            key=bad_key, snapshots=[], total_ticks=0,
+            metadata={"warmup_days": 0, "chunk_start_day": chunk_start},
+        )
+    )
+
+    marker = _valid_marker_v2(
+        context, warmup_days=expected_warmup_days, chunk_days=expected_chunk_days,
+        warmup_before_from=expected_warmup_before_from,
+    )
+    valid = _marker_is_valid(
+        marker, context,
+        cache_dir=tmp_path, range_from=range_from, range_to=range_to,
+        expected_warmup_days=expected_warmup_days,
+        expected_chunk_days=expected_chunk_days,
+        expected_warmup_before_from=expected_warmup_before_from,
+    )
+    assert valid is False, (
+        "A marker whose top-level knobs match but whose per-artifact "
+        "warmup provenance diverges for even one save-day must invalidate — "
+        "an out-of-band per-day overwrite must not be silently trusted."
+    )
+
+
+def test_marker_valid_when_all_artifacts_match_provenance(tmp_path: Path):
+    """A1 happy-path / no-false-invalidate guard: every save-day artifact's
+    stored warmup_days/chunk_start_day matches the recomputed chunk values —
+    must stay valid (the new per-artifact check must not spuriously
+    invalidate a correctly-built marker)."""
+    context = _FakeContext()
+    storage = CacheStorage(tmp_path)
+    range_from, range_to = "2026-03-01", "2026-03-02"
+    expected_warmup_days = 60
+    expected_chunk_days = 2
+    expected_warmup_before_from = 60
+
+    stamped = _stamp_days_matching_provenance(
+        storage, context,
+        range_from=range_from, range_to=range_to,
+        expected_warmup_days=expected_warmup_days,
+        expected_chunk_days=expected_chunk_days,
+        expected_warmup_before_from=expected_warmup_before_from,
+    )
+    assert stamped, "fixture setup produced zero save-days — test is vacuous"
+
+    marker = _valid_marker_v2(
+        context, warmup_days=expected_warmup_days, chunk_days=expected_chunk_days,
+        warmup_before_from=expected_warmup_before_from,
+    )
+    valid = _marker_is_valid(
+        marker, context,
+        cache_dir=tmp_path, range_from=range_from, range_to=range_to,
+        expected_warmup_days=expected_warmup_days,
+        expected_chunk_days=expected_chunk_days,
+        expected_warmup_before_from=expected_warmup_before_from,
+    )
+    assert valid is True
+
+
 # ── 4.2/4.3 — range alignment validation (CR-6) ────────────────────────────
 
 
