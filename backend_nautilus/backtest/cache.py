@@ -1284,6 +1284,17 @@ def dates_missing_in_cache(
 
     A corrupt-but-present artifact is treated as missing (not cached) so an
     incremental build rebuilds it instead of leaving it silently broken forever.
+
+    B3 (cribado-r3-residual-seams): this WIDENS the prior lenient
+    existence/corruption-only semantics — a PRESENT-BUT-DEAD day (bars
+    closed that day, but every published value is empty/None, per
+    ``is_dead_day``) is now ALSO treated as missing and will be rebuilt by
+    an idempotent incremental build, exactly like a corrupt-but-present
+    artifact. No production caller currently depends on the old lenient
+    behavior (only test callers exist today — ``test_incremental_build.py``
+    and ``test_cache_corrupt_detection.py``); a legit day with ZERO
+    snapshots (a genuine data-gap day) is NOT dead (``is_dead_day``'s own
+    count-based discriminator) and stays correctly excluded from "missing".
     """
     missing: list[str] = []
     for date in dates:
@@ -1295,6 +1306,10 @@ def dates_missing_in_cache(
             execution_mode=execution_mode,
         )
         if not storage.exists(key) or storage._is_corrupt(storage._path_for(key)):
+            missing.append(date)
+            continue
+        day = storage.load(key)
+        if day is not None and is_dead_day(day.snapshots):
             missing.append(date)
     return missing
 
