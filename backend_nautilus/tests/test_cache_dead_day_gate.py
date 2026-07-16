@@ -180,3 +180,133 @@ def test_is_corrupt_stays_readability_only(tmp_path: Path):
         "_is_corrupt() must stay readability-only (no aliveness minimum) — "
         "see cache.py:678-682 docstring; aliveness lives ONLY in load_strict()."
     )
+
+
+# ── D2 (cribado-r2-sibling-paths, WU13) — rebuild convergence ──────────────
+# A dead-but-readable artifact discovered by the coverage gate / marker
+# relaunch loop MUST converge on a rebuild: either heal to a genuinely alive
+# day (real replay produces non-empty values) or fail loud via the CLI's
+# WU5 build-time gate (CacheDeadDayError) — never silently re-persist a
+# still-dead day forever.
+
+pytest.importorskip("nautilus_trader")
+
+
+def _write_synthetic_aggtrades_dead_day(path: Path, base_ms: int) -> None:
+    import pandas as pd
+
+    rows = [
+        {"timestamp": base_ms + 15, "price": 90000.0, "quantity": 0.01, "is_buyer_maker": False},
+        {"timestamp": base_ms + 3_600_000, "price": 90010.0, "quantity": 0.02, "is_buyer_maker": True},
+        {"timestamp": base_ms + 43_200_000, "price": 90020.0, "quantity": 0.03, "is_buyer_maker": False},
+    ]
+    df = pd.DataFrame(rows)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    df.to_parquet(path)
+
+
+def test_rebuild_of_dead_but_readable_day_converges(tmp_path: Path) -> None:
+    """A dead-but-readable artifact (matching warmup metadata, so the shared
+    skip-guard predicate — A2 — forces a rebuild) must converge: a fresh CLI
+    replay over real synthetic aggTrades either produces a genuinely alive
+    day (healed) or raises CacheDeadDayError (WU5's build-time gate) — this
+    test asserts the CONVERGENT outcome (heal), proving the rebuild loop
+    terminates rather than silently re-persisting the same dead artifact."""
+    import argparse
+    from datetime import datetime, timezone as _tz
+
+    from backend_nautilus.backtest.cache import is_dead_day
+    from scripts.build_cache_nautilus import _build_chunk
+
+    day = "2026-03-13"
+    day_dt = datetime.strptime(day, "%Y-%m-%d").replace(tzinfo=_tz.utc)
+    day_ms = int(day_dt.timestamp() * 1000)
+
+    project_root = Path(__file__).resolve().parents[2]
+    data_dir = tmp_path / "data"
+    cache_dir = tmp_path / "cache"
+    _write_synthetic_aggtrades_dead_day(data_dir / "btcusdt" / "aggTrades" / f"{day}.parquet", day_ms)
+
+    # The planted artifact MUST live under the SAME CacheKey _build_chunk
+    # will itself resolve (real code_hash/actor_plan_hash/engine_order_hash
+    # via resolve_nautilus_cache_context) — a hardcoded fake key (like
+    # _make_key() above) would plant under a DIFFERENT filename, so the real
+    # rebuild would save to a different path entirely and this test would
+    # spuriously "pass" by reading back the untouched planted stub instead of
+    # exercising the actual skip-guard/rebuild path.
+    from backend_nautilus.backtest.actor_planner import full_actor_plan
+    from backend_nautilus.backtest.cache import (
+        CacheKey,
+        actor_plan_with_imbalance_warmup,
+        resolve_nautilus_cache_context,
+    )
+
+    plan = full_actor_plan()
+    actor_plan_metadata = actor_plan_with_imbalance_warmup(
+        {
+            "runtime_plan": "full_canonical",
+            "plan_source": "actor_planner.full_actor_plan",
+            "plan": plan.to_metadata(),
+        },
+        enabled=False,
+        lookback_days=0,
+    )
+    context = resolve_nautilus_cache_context(
+        symbol="btcusdt", execution_mode="compat_fixed_slippage", actor_plan=actor_plan_metadata,
+    )
+    key = CacheKey.from_context(context, date=day)
+
+    storage = CacheStorage(cache_dir)
+    # Plant a dead-but-readable artifact with matching warmup provenance —
+    # the exact scenario A2's shared predicate (day_cached_with_matching_warmup)
+    # must force a rebuild for.
+    storage.save(
+        DayCache(
+            key=key,
+            snapshots=[
+                RegistrySnapshot(timestamp_ms=day_ms, values={"vwap_5m": None}, metadata={}),
+                RegistrySnapshot(timestamp_ms=day_ms + 300_000, values={}, metadata={}),
+            ],
+            total_ticks=1,
+            metadata={"warmup_days": 0, "chunk_start_day": day},
+        )
+    )
+    assert is_dead_day(storage.load(key).snapshots), "test fixture sanity: planted day must be dead"
+
+    args = argparse.Namespace(
+        date_from=day,
+        date_to=day,
+        strategy=None,
+        symbol="btcusdt",
+        data_dir=str(data_dir),
+        strategies_dir=str(project_root / "backend" / "signals" / "strategies"),
+        cache_dir=str(cache_dir),
+        chunk_days=30,
+        warmup_days=0,
+        imbalance_warmup_days=0,
+        workers=1,
+        verbose=False,
+        dry_run=False,
+        force=False,
+    )
+
+    try:
+        result = _build_chunk([(day, day_ms)], day, args)
+    except Exception as exc:  # noqa: BLE001 — CacheDeadDayError is an acceptable convergent outcome
+        from backend_nautilus.backtest.cache import CacheDeadDayError
+
+        assert isinstance(exc, CacheDeadDayError), (
+            f"Rebuild of a dead day raised an UNEXPECTED exception (not the "
+            f"WU5 build-time gate): {type(exc).__name__}({exc})"
+        )
+        return  # fail-loud convergent outcome — acceptable, no infinite loop
+
+    # Convergent (heal) outcome: the day was rebuilt and is no longer dead.
+    assert result.days_cached == 1, f"Expected the day to be rebuilt: {result.errors}"
+    rebuilt = storage.load(key)
+    assert rebuilt is not None
+    assert not is_dead_day(rebuilt.snapshots), (
+        "Rebuild of a dead-but-readable day must converge to a genuinely "
+        "alive artifact — a real replay of real synthetic data must "
+        "produce live values, not re-persist the same dead payload."
+    )

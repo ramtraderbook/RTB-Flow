@@ -327,7 +327,38 @@ def _code_hash(indicator_dirs: list[Path]) -> str:
     return hasher.hexdigest()[:16]
 
 
-def _compute_hash_for_backend_nautilus() -> str:
+# WU7 (cribado-r2-sibling-paths, prereq 3b) — hashed-input constants extracted
+# from the previously-inline lists inside _compute_hash_for_backend_nautilus,
+# so B1 (test_full_actor_order_hash_coverage.py) and F2 (temp-copy hash test
+# isolation) have a SINGLE source of truth instead of re-declaring the same
+# paths. HASH-NEUTRAL: this is a pure extraction — the values are byte-for-byte
+# identical to the previous inline lists, so _compute_hash_for_backend_nautilus()
+# output is unchanged (verified by test_hash_is_deterministic_across_calls and
+# the ADR-4 negative test immediately after this WU).
+_HASHED_INDICATOR_DIRS: tuple[str, ...] = ("general", "orderflow", "technical")
+"""Subdirectories of ``backend_nautilus/indicators/`` walked (``rglob('*.py')``)
+by ``_compute_hash_for_backend_nautilus()``."""
+
+_HASHED_SPECIFIC_FILES: tuple[str, ...] = (
+    "backend_nautilus/backtest/bar_snapshot_actor.py",
+    "backend_nautilus/backtest/engine_runner.py",
+    "backend_nautilus/registry/adapter.py",
+    "backend_nautilus/data/catalog_helpers.py",
+    "backend_nautilus/backtest/actor_planner.py",
+    "backend_nautilus/indicators/base_accumulator_actor.py",
+    "backend_nautilus/data/klines.py",
+    "backend_nautilus/data/klines_1d.py",
+    "backend_nautilus/data/oi_lookup.py",
+    "backend_nautilus/backtest/cache_build_core.py",
+    "backend_nautilus/backtest/data_loader.py",
+    "backend_nautilus/indicators/errors.py",
+)
+"""Repo-relative POSIX paths (relative to the project root) of individual
+files hashed in addition to ``_HASHED_INDICATOR_DIRS`` — see the docstring of
+``_compute_hash_for_backend_nautilus`` for why each one is here."""
+
+
+def _compute_hash_for_backend_nautilus(project_root: "Path | None" = None) -> str:
     """Compute code hash from cache-relevant Nautilus indicator actors and backtest core.
 
     Includes specific backtest-core files in addition to the indicator
@@ -377,16 +408,24 @@ def _compute_hash_for_backend_nautilus() -> str:
     stays deliberately EXCLUDED (ADR-4 orchestration exclusion, negative test
     test_code_hash_coverage.py:112-133) — this WU adds a lever and one file,
     it does not widen the specific-file/wholesale-dir boundary.
+
+    WU7 (cribado-r2-sibling-paths, prereq 3b): *project_root* is an optional
+    override, defaulting to the real repo root (``Path(__file__).resolve()
+    .parent.parent.parent``) — byte-identical behavior to before this param
+    existed. Used by F2's hash-coverage test to hash a TEMPORARY COPY of the
+    hashed inputs instead of mutating the real source tree in place. The set
+    of directories/files walked is now the module-level
+    ``_HASHED_INDICATOR_DIRS`` / ``_HASHED_SPECIFIC_FILES`` constants (single
+    source of truth, also consumed by B1's actor-coverage test) instead of an
+    inline list — a pure extraction, the hash output is unchanged.
     """
-    project_root = Path(__file__).resolve().parent.parent.parent
+    if project_root is None:
+        project_root = Path(__file__).resolve().parent.parent.parent
     hasher = hashlib.md5()
 
     # Hash indicator directories (original coverage)
-    for directory in [
-        project_root / "backend_nautilus" / "indicators" / "general",
-        project_root / "backend_nautilus" / "indicators" / "orderflow",
-        project_root / "backend_nautilus" / "indicators" / "technical",
-    ]:
+    for subdir in _HASHED_INDICATOR_DIRS:
+        directory = project_root / "backend_nautilus" / "indicators" / subdir
         if not directory.exists():
             continue
         for py_file in sorted(directory.rglob("*.py")):
@@ -395,27 +434,14 @@ def _compute_hash_for_backend_nautilus() -> str:
     # Hash specific backtest-core files (WS-B.5 expansion + PR1/A catalog_helpers
     # + A1 actor_planner). actor_planner.py SELECTS which value-producing actors
     # run for a build, so it shapes the cached registry stream and belongs in the
-    # key — same logic as bar_snapshot_actor.py.
-    for specific_file in [
-        project_root / "backend_nautilus" / "backtest" / "bar_snapshot_actor.py",
-        project_root / "backend_nautilus" / "backtest" / "engine_runner.py",
-        project_root / "backend_nautilus" / "registry" / "adapter.py",
-        project_root / "backend_nautilus" / "data" / "catalog_helpers.py",
-        project_root / "backend_nautilus" / "backtest" / "actor_planner.py",
-        project_root / "backend_nautilus" / "indicators" / "base_accumulator_actor.py",
-        project_root / "backend_nautilus" / "data" / "klines.py",
-        project_root / "backend_nautilus" / "data" / "klines_1d.py",
-        project_root / "backend_nautilus" / "data" / "oi_lookup.py",
-        project_root / "backend_nautilus" / "backtest" / "cache_build_core.py",
-        project_root / "backend_nautilus" / "backtest" / "data_loader.py",
-        # WU2 (cribado-cache-hardening): indicators/errors.py sits at the top
-        # level of indicators/ (sibling of the rglob'd general/orderflow/
-        # technical subdirs — never reached by the directory walk above,
-        # same blind-spot class as base_accumulator_actor.py). It defines the
-        # error/sentinel value SHAPES actors emit; a change there can reshape
-        # published values without touching any hashed indicator file.
-        project_root / "backend_nautilus" / "indicators" / "errors.py",
-    ]:
+    # key — same logic as bar_snapshot_actor.py. WU2 (cribado-cache-hardening):
+    # indicators/errors.py sits at the top level of indicators/ (sibling of the
+    # rglob'd general/orderflow/technical subdirs — never reached by the
+    # directory walk above, same blind-spot class as base_accumulator_actor.py).
+    # It defines the error/sentinel value SHAPES actors emit; a change there can
+    # reshape published values without touching any hashed indicator file.
+    for relative_path in _HASHED_SPECIFIC_FILES:
+        specific_file = project_root / relative_path
         if specific_file.exists():
             hasher.update(specific_file.read_bytes())
 
@@ -589,6 +615,75 @@ def is_dead_day(snapshots: "list[RegistrySnapshot] | list[dict[str, Any]]") -> b
     return True
 
 
+def day_cached_with_matching_warmup(
+    storage: "CacheStorage",
+    key: "CacheKey",
+    *,
+    expected_warmup_days: int,
+    expected_chunk_start_day: str,
+) -> bool:
+    """WU11 (cribado-r2-sibling-paths, A2) — predicado compartido de skip-guard.
+
+    Devuelve ``True`` únicamente cuando el artefacto de *key* existe, es
+    legible (no corrupto), su metadata de PROVENANCE de build almacenada
+    (``warmup_days``/``chunk_start_day``) coincide con los valores del chunk
+    ACTUALMENTE solicitado, Y no es un día muerto (velas cerraron pero cada
+    valor publicado es vacío/``None`` — ver ``is_dead_day``).
+
+    Este es el HOME CANÓNICO ÚNICO del predicado (design.md Decisión 1, A2):
+    antes vivía solo en ``scripts/build_cache_nautilus.py`` como
+    ``_day_cached_with_matching_warmup`` y el CLI, el facade
+    (``nautilus_cache.py``) y (indirectamente) el marker del range-driver
+    podían divergir sobre "¿este día cacheado sigue siendo válido?". Mover el
+    cuerpo acá (``cache.py``, NO hasheado — ver ``_HASHED_INDICATOR_DIRS`` /
+    ``_HASHED_SPECIFIC_FILES``) da un único punto de verdad sin imports
+    circulares (``cache.py`` ya define ``is_dead_day``/``CacheStorage``/
+    ``CacheKey``). El CLI mantiene un re-export delgado bajo el mismo nombre
+    de módulo para no romper los imports de los tests de RONDA-1.
+
+    Warmup es una propiedad de PROVENANCE de build, no parte de la identidad
+    de archivo de ``CacheKey`` (``code_hash``/``actor_plan_hash``/
+    ``execution_mode``/``engine_order_hash`` únicamente). Dos builds del mismo
+    día/code_hash/actor_plan_hash pero con ``--warmup-days`` DISTINTO no deben
+    tratarse como intercambiables por el skip-guard (spec cache-key-integrity,
+    "Warmup Days Are Part of Cache Artifact Identity").
+
+    Un artefacto legacy que antecede esta metadata (sin las keys
+    ``warmup_days``/``chunk_start_day``) también falla la comparación —
+    fail-closed: reconstruir en vez de confiar silenciosamente en un
+    artefacto sin etiquetar.
+
+    Plegar ``NOT is_dead_day(...)`` acá también significa que un artefacto
+    muerto-pero-legible (WU5 aliveness gate) nunca es tratado como cobertura
+    válida por NINGÚN skip-guard: se reconstruye, lo que o bien lo sana
+    (falla transitoria) o vuelve a fallar ruidoso vía el build-time gate
+    (muerto persistente) — de cualquier forma el build converge en vez de
+    saltarse el día muerto para siempre.
+
+    Función pura, sin import del engine de Nautilus — deliberadamente
+    llamable ANTES de cualquier import pesado del engine, así la decisión de
+    skip-guard entera se mantiene testeable en sys-py. Usa ``storage.load()``
+    (no solo ``load_metadata_only()``) una vez que pasan los checks baratos de
+    metadata, ya que ``is_dead_day`` necesita el payload real de snapshots —
+    sigue siendo IO de archivo plano, sin dependencia del engine.
+    """
+    if not storage.exists(key) or storage._is_corrupt(storage._path_for(key)):
+        return False
+    metadata = storage.load_metadata_only(key)
+    if metadata is None:
+        return False
+    if metadata.get("warmup_days") != expected_warmup_days:
+        return False
+    if metadata.get("chunk_start_day") != expected_chunk_start_day:
+        return False
+    day_cache = storage.load(key)
+    if day_cache is None:
+        return False
+    if is_dead_day(day_cache.snapshots):
+        return False
+    return True
+
+
 def isolate_containers(value: Any) -> Any:
     """Copia recursiva de aislamiento para contenedores mutables del registry.
 
@@ -606,8 +701,22 @@ def isolate_containers(value: Any) -> Any:
         return {k: isolate_containers(v) for k, v in value.items()}
     if isinstance(value, list):
         return [isolate_containers(v) for v in value]
-    if isinstance(value, set):
-        return {isolate_containers(v) for v in value}
+    if isinstance(value, (set, frozenset)):
+        # G2 (cribado-r2-sibling-paths): un set/frozenset en un valor de
+        # snapshot del registry es una VIOLACIÓN DE CONTRATO — la
+        # PRECONDICIÓN de esta función es que los valores tienen forma de
+        # JSON (ver docstring), y JSON no tiene sets. Antes esto se
+        # normalizaba silenciosamente reconstruyendo un set nuevo (mismo
+        # orden de iteración no determinístico entre runs — bytes NO
+        # reproducibles). Falla ruidoso en vez de esconder un bug de
+        # determinismo upstream: si este path se dispara, hay un actor
+        # publicando algo que nunca debió llegar acá.
+        raise CacheContractError(
+            f"isolate_containers: set/frozenset en un valor de snapshot del "
+            f"registry ({value!r}) — orden de bytes no determinístico, "
+            "prohibido. Los valores del registry deben tener forma de JSON "
+            "(dict/list/tuple/scalar)."
+        )
     if isinstance(value, tuple):
         return tuple(isolate_containers(v) for v in value)
     # Scalar inmutable (int, float, str, bool, None) — seguro compartir.
@@ -1252,7 +1361,18 @@ def check_nautilus_cache_coverage(
         # coverage preflight in lockstep with the builder/evaluator key assembly.
         key = CacheKey.from_context(context, date=d)
         day = storage.load(key)
-        if day is None:
+        # D2 (cribado-r2-sibling-paths): a dead-but-readable day (bars closed
+        # but every published value empty/None — see is_dead_day) must count
+        # as UNCOVERED, not silently pass this pre-flight. Without this, the
+        # verify gate (_run_verify_gate Stage 1) would write a done-marker
+        # over a dead day and no relaunch would ever detect/heal it. A
+        # legitimately empty day (day is present but has ZERO snapshots — no
+        # 5m bar closed, e.g. a genuine data-gap day) is NOT dead —
+        # is_dead_day's own count-based discriminator returns False for a
+        # zero-snapshot list, so a genuine gap day stays correctly COVERED
+        # here and is never mis-flagged as "dead" (false-trip safety, see
+        # is_dead_day's docstring).
+        if day is None or is_dead_day(day.snapshots):
             uncovered.append(d)
 
     # Build the exact CLI command for the missing range

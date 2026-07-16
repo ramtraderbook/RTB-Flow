@@ -84,7 +84,12 @@ class BaseAccumulatorActor(Actor):
     def __init__(
         self,
         registry: Any,
-        data_dir: str | Path = "C:/Users/ramir/Desktop/RTB-Flow-v1.0/data",
+        # G1 (cribado-r2-sibling-paths): derivado de la raiz del repo (no
+        # hardcodeado al clon de un desarrollador especifico) — indicators ->
+        # backend_nautilus -> repo. Siempre sobreescrito por los callers
+        # reales; este default solo importa para construccion standalone
+        # (tests, scripts ad-hoc).
+        data_dir: str | Path = str(Path(__file__).resolve().parents[2] / "data"),
         strict_warmup: bool = False,
         tfs: list[str] | None = None,
         enable_daily_reset: bool = False,

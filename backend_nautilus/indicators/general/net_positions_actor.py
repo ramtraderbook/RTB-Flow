@@ -124,7 +124,11 @@ class NetPositionsActor(Actor):
     def __init__(
         self,
         registry: RegistryAdapter,
-        data_dir: str | Path = "C:/Users/ramir/Desktop/RTB-Flow-v1.0/data",
+        # G1 (cribado-r2-sibling-paths): derivado de la raiz del repo (no
+        # hardcodeado al clon de un desarrollador especifico) — general ->
+        # indicators -> backend_nautilus -> repo. Siempre sobreescrito por
+        # los callers reales.
+        data_dir: str | Path = str(Path(__file__).resolve().parents[3] / "data"),
         symbol: str = "btcusdt",
         replay_start_ms: int | None = None,
     ) -> None:
@@ -224,6 +228,14 @@ class NetPositionsActor(Actor):
 
         # Publish None immediately when no data is loaded — absent-data contract
         if not self._has_data:
+            # D1 (cribado-r2-sibling-paths): one-shot INFO — on_start() runs
+            # exactly once per build/session (never per-bar spam). Lets an
+            # operator SEE why every net_* key degrades to None instead of
+            # silently wondering.
+            logger.info(
+                "NetPositionsActor: no net long/short reference table "
+                "loaded — all net_* keys will degrade to None for this run."
+            )
             self._publish_none()
 
     # ------------------------------------------------------------------

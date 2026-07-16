@@ -1031,6 +1031,7 @@ def evaluate_from_nautilus_cache(
     initial_capital: float = 500.0,
     leverage: int = 5,
     fees_pct: float = 0.055,
+    taker_fee: float | None = None,
     slippage_pct: float = 0.01,
     strategies_dir: str = "",
     cache_dir: str | Path = "",
@@ -1040,7 +1041,14 @@ def evaluate_from_nautilus_cache(
     imbalance_warmup_lookback_days: int = 0,
     verbose: bool = False,
 ) -> tuple[list[dict], dict, Any]:
-    """Run a SCREENING backtest from strict Nautilus-native cache artifacts."""
+    """Run a SCREENING backtest from strict Nautilus-native cache artifacts.
+
+    G3 (cribado-r2-sibling-paths): ``taker_fee`` es un override opcional —
+    cuando se provee, se usa DIRECTO (sin el round-trip ``fees_pct * 100 //
+    100.0``) para que ambos carriles de una comparación de paridad lean el
+    MISMO float exacto. ``fees_pct`` se mantiene por compatibilidad hacia
+    atrás cuando ``taker_fee`` es ``None``.
+    """
     if execution_mode != "compat_fixed_slippage":
         raise ValueError(
             "Nautilus-native cache screening supports execution_mode="
@@ -1087,7 +1095,7 @@ def evaluate_from_nautilus_cache(
         initial_capital=initial_capital,
         leverage=leverage,
         slippage_pct=slippage_pct,
-        taker_fee=fees_pct / 100.0,
+        taker_fee=taker_fee if taker_fee is not None else fees_pct / 100.0,
         execution_mode=execution_mode,
     )
 
@@ -1141,6 +1149,7 @@ def batch_evaluate_from_nautilus_cache(
     initial_capital: float = 500.0,
     leverage: int = 5,
     fees_pct: float = 0.055,
+    taker_fee: float | None = None,
     slippage_pct: float = 0.01,
     strategies_dir: str = "",
     cache_dir: str | Path = "",
@@ -1151,6 +1160,9 @@ def batch_evaluate_from_nautilus_cache(
     verbose: bool = False,
 ) -> dict[str, tuple[list[dict], dict, Any]]:
     """Run SCREENING backtests for N strategies sharing one DayCache load.
+
+    G3 (cribado-r2-sibling-paths): ``taker_fee`` opcional — ver docstring de
+    ``evaluate_from_nautilus_cache`` para el razonamiento del override directo.
 
     Each strategy gets its own isolated (RegistryAdapter, RegistryBridge,
     YAMLSignalStrategy, TradeSimulator) tuple — no shared mutable state.
@@ -1214,7 +1226,7 @@ def batch_evaluate_from_nautilus_cache(
     day_caches = storage.load_range_strict(keys)
     validated_dates = [day.key.date for day in day_caches]
 
-    taker_fee = fees_pct / 100.0
+    taker_fee = taker_fee if taker_fee is not None else fees_pct / 100.0
     ctx_map: dict[str, StrategyContext] = {
         name: _build_strategy_context(
             name,

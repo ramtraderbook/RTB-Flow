@@ -75,7 +75,12 @@ _log = logging.getLogger(__name__)
 # v2: adds honesty_counters (R3 aggregation from per-chunk cache_build_report.json).
 _STATUS_SCHEMA_VERSION = 2
 # Done-marker schema version.
-_MARKER_SCHEMA_VERSION = 1
+# v2 (WU12, cribado-r2-sibling-paths, A1): adds warmup_days/chunk_days/
+# warmup_before_from provenance fields to marker_data. Bumped so every v1
+# marker (written before this WU) auto-invalidates on relaunch — fail-safe:
+# a marker whose warmup provenance we cannot confirm is rebuilt, never
+# silently trusted.
+_MARKER_SCHEMA_VERSION = 2
 
 
 class RangeUnalignedError(RuntimeError):
@@ -157,6 +162,42 @@ def parse_args() -> argparse.Namespace:
             "warm but NOT byte-identical to a direct contiguous build). Default: "
             "OFF — an unaligned combination fails loudly before any chunk build "
             "starts."
+        ),
+    )
+    p.add_argument(
+        "--verify-parity",
+        action="store_true",
+        help=(
+            "C2 (cribado-r2-sibling-paths): forward --verify-parity to each "
+            "child build_cache_nautilus.py invocation (the REAL signal-parity "
+            "gate, compare_entry_times, on a small canary strategy set over "
+            "one built day per range). Default OFF — opt-in, preserves "
+            "current behavior exactly."
+        ),
+    )
+    p.add_argument(
+        "--verify-parity-strategy",
+        dest="verify_parity_strategies",
+        action="append",
+        default=None,
+        help=(
+            "C2: canary strategy name for --verify-parity (repeatable). Only "
+            "meaningful when --verify-parity is also passed. Forwarded "
+            "verbatim to each child build."
+        ),
+    )
+    p.add_argument(
+        "--allow-vacuous",
+        action="store_true",
+        help=(
+            "JD-R2 FIX 3 (cribado-r2-sibling-paths): forward --allow-vacuous "
+            "to each child build_cache_nautilus.py invocation (acknowledges a "
+            "--verify-parity canary that books ZERO entries in both lanes). "
+            "Without this, a driver run with --verify-parity over a canary "
+            "day/strategy(ies) that legitimately book no trades has NO way "
+            "to proceed -- and this multiplies per sub-range since the "
+            "driver runs one child build per sub-range. Only meaningful when "
+            "--verify-parity is also passed. Default OFF."
         ),
     )
     p.add_argument("--verbose", "-v", action="store_true")
@@ -253,10 +294,17 @@ def _marker_is_valid(
     cache_dir: Path | None = None,
     range_from: str | None = None,
     range_to: str | None = None,
+    expected_warmup_days: int | None = None,
+    expected_chunk_days: int | None = None,
+    expected_warmup_before_from: int | None = None,
 ) -> bool:
     """Return True when *marker* exists, all three hashes match *context*, AND
     (WU4, cribado-cache-hardening, CR-2 MODIFIED) every day artifact the
-    marker's range references still exists in storage and is readable.
+    marker's range references still exists in storage and is readable, AND
+    (WU12, cribado-r2-sibling-paths, A1) — when opted into via
+    ``expected_warmup_days`` — the marker's stored ``schema_version``/
+    ``warmup_days``/``chunk_days``/``warmup_before_from`` provenance fields
+    match the CURRENTLY REQUESTED driver knobs.
 
     Previously, marker validity was based SOLELY on the three hashes — a
     marker could be "valid" while the actual per-day ``.pkl.gz`` artifacts it
@@ -273,6 +321,23 @@ def _marker_is_valid(
     back-compat with any other caller that only wants the hash-only check —
     when any of the three is omitted, the day-artifact coverage check is
     skipped entirely and behavior is identical to the pre-WU4 function.
+
+    WU12 (A1) — warmup/chunk/continuation provenance: a sub-range's marker is
+    written by a SINGLE child invocation with ONE ``--warmup-days``/
+    ``--chunk-days`` (and, for a continuation sub-range,
+    ``--warmup-before-from``). Two driver runs over the SAME date range but
+    DIFFERENT ``--warmup-days`` must NOT treat each other's markers as valid
+    — the cached artifacts they reference were built with different warmup
+    provenance (mirrors cache-key-integrity's "Warmup Days Are Part of Cache
+    Artifact Identity", already enforced per-day by A2's shared predicate;
+    this is the range-marker-level counterpart). ``expected_warmup_days`` is
+    the opt-in switch (mirrors the ``cache_dir``/``range_from``/``range_to``
+    pattern above): when it is ``None``, this whole provenance check is
+    skipped and behavior is identical to the pre-A1 function — any caller
+    that only wants the hash(+coverage)-only check is unaffected. When
+    provided, an old ``schema_version==1`` marker (written before this WU,
+    lacking these fields entirely) ALWAYS fails — fail-safe: a marker whose
+    warmup provenance we cannot confirm is rebuilt, never silently trusted.
     """
     if marker is None:
         return False
@@ -283,10 +348,21 @@ def _marker_is_valid(
     )
     if not hashes_match:
         return False
+
+    if expected_warmup_days is not None:
+        if marker.get("schema_version") != _MARKER_SCHEMA_VERSION:
+            return False  # v1 (or unversioned) markers → rebuild (fail-safe)
+        if marker.get("warmup_days") != expected_warmup_days:
+            return False
+        if marker.get("chunk_days") != expected_chunk_days:
+            return False
+        if marker.get("warmup_before_from") != expected_warmup_before_from:
+            return False
+
     if cache_dir is None or range_from is None or range_to is None:
         return True
 
-    from backend_nautilus.backtest.cache import CacheKey, CacheStorage
+    from backend_nautilus.backtest.cache import CacheKey, CacheStorage, is_dead_day
 
     storage = CacheStorage(Path(cache_dir))
     start = datetime.strptime(range_from, "%Y-%m-%d").replace(tzinfo=timezone.utc)
@@ -294,8 +370,32 @@ def _marker_is_valid(
     current = start
     while current <= end:
         key = CacheKey.from_context(context, date=current.strftime("%Y-%m-%d"))
-        path = storage._path_for(key)
-        if not storage.exists(key) or storage._is_corrupt(path):
+        # D2 (cribado-r2-sibling-paths): a marker whose referenced day went
+        # DEAD on disk since it was written (bars closed but every published
+        # value empty/None) must also invalidate on relaunch — mirrors
+        # check_nautilus_cache_coverage's D2 gate above so a relaunch and a
+        # fresh coverage pre-flight can never disagree about a dead day's
+        # status.
+        #
+        # WU-R2-FIX4 (JD-R2, both judges, SUGGESTION): collapsed from a
+        # separate exists()+_is_corrupt() pre-check (a full gzip read via
+        # _read_raw) followed by a SECOND full gzip read via load() into
+        # this single load() call. storage.load() catches every
+        # corrupt/unreadable/malformed condition _is_corrupt() detects — it
+        # runs the SAME _read_raw()/_raw_key()/_validate_snapshot_payload_
+        # structure() calls internally, just wrapped in its own try/except
+        # (verified: every exception path that makes _is_corrupt() return
+        # True also makes load() return None, since both derive from the
+        # identical parse of the identical file). load() ALSO independently
+        # handles the missing-file case (its own path.exists() check +
+        # candidate-path fallback with a stale-key warning), so dropping the
+        # separate exists() check is safe too. Pure perf collapse — no
+        # behavior change: a day invalid for EITHER prior reason (missing,
+        # corrupt, OR now also stale-key-mismatch, which load() already
+        # checked here before this fix and _is_corrupt() never covered)
+        # still returns False.
+        day = storage.load(key)
+        if day is None or is_dead_day(day.snapshots):
             return False
         current += timedelta(days=1)
     return True
@@ -356,11 +456,27 @@ def _read_chunk_report(cache_dir: Path) -> dict[str, Any] | None:
         return None
 
 
-def _fold_chunk_report(status: dict[str, Any], report: dict[str, Any] | None) -> None:
+def _fold_chunk_report(
+    status: dict[str, Any],
+    report: dict[str, Any] | None,
+    *,
+    expected_range: tuple[str, str] | None = None,
+) -> None:
     """Fold one chunk's honesty report into the running aggregate in *status*.
 
     Mutates ``status["honesty_counters"]`` in place.  If *report* is None (file
     was absent or corrupt), increments ``reports_missing`` only — never raises.
+
+    D3 (cribado-r2-sibling-paths): when *expected_range* is provided, the
+    report's own ``range.from``/``range.to`` must match it before folding.
+    ``cache_build_report.json`` is written by the CLI child at a FIXED path
+    inside ``cache_dir`` (not range-namespaced) — if a child process crashes
+    or is skipped WITHOUT writing a fresh report for THIS range, a STALE
+    report left over from a prior/different range would otherwise be folded
+    in as if it belonged to the current one, silently double-counting or
+    misattributing honesty counters. A range mismatch is treated the same as
+    a missing report (``reports_missing`` incremented, folding skipped) —
+    never partially folded.
     """
     h: dict[str, Any] = status.setdefault(
         "honesty_counters",
@@ -381,6 +497,20 @@ def _fold_chunk_report(status: dict[str, Any], report: dict[str, Any] | None) ->
             "honesty counters will be incomplete for this chunk."
         )
         return
+
+    if expected_range is not None:
+        report_range = report.get("range") or {}
+        actual_range = (report_range.get("from"), report_range.get("to"))
+        if actual_range != expected_range:
+            h["reports_missing"] = h.get("reports_missing", 0) + 1
+            _log.warning(
+                "cache_build_report.json range %s does not match the "
+                "expected range %s for this chunk — treating as a STALE "
+                "report (left over from a prior/skipped range) and NOT "
+                "folding it. reports_missing incremented instead.",
+                actual_range, expected_range,
+            )
+            return
 
     c = report.get("counters", {})
     h["days_attempted"] = h.get("days_attempted", 0) + c.get("days_attempted", 0)
@@ -441,6 +571,19 @@ def _run_child_build(
         cmd.append("--force")
     if getattr(args, "verbose", False):
         cmd.append("--verbose")
+    # C2 (cribado-r2-sibling-paths): opt-in pass-through, default OFF —
+    # preserves the pre-C2 invocation exactly when --verify-parity is absent.
+    if getattr(args, "verify_parity", False):
+        cmd.append("--verify-parity")
+        for strategy_name in getattr(args, "verify_parity_strategies", None) or []:
+            cmd.extend(["--verify-parity-strategy", strategy_name])
+        # JD-R2 FIX 3 (cribado-r2-sibling-paths): forward --allow-vacuous
+        # alongside --verify-parity — a driver run with --verify-parity
+        # --allow-vacuous over a canary day/strategy(ies) that legitimately
+        # book zero trades must forward the acknowledgement to EVERY child
+        # sub-range build, not just the top-level invocation.
+        if getattr(args, "allow_vacuous", False):
+            cmd.append("--allow-vacuous")
 
     import subprocess
     result = subprocess.run(cmd, text=True)
@@ -539,6 +682,9 @@ def run_driver(
     verbose: bool = False,
     strategies_dir: str | None = None,
     allow_unaligned: bool = False,
+    verify_parity: bool = False,
+    verify_parity_strategies: list[str] | None = None,
+    allow_vacuous: bool = False,
 ) -> dict[str, Any]:
     """Programmatic entry point for the range driver (used by tests + main()).
 
@@ -573,6 +719,9 @@ def run_driver(
         spot_check=spot_check,
         force=force,
         verbose=verbose,
+        verify_parity=verify_parity,
+        verify_parity_strategies=verify_parity_strategies,
+        allow_vacuous=allow_vacuous,
     )
 
     context = resolve_nautilus_cache_context(
@@ -615,16 +764,29 @@ def run_driver(
         range_label = f"{range_from} -> {range_to}"
         status["current_range"] = range_label
 
+        # WU12 (A1): the ACTUAL --warmup-before-from this driver would pass to
+        # the child for THIS sub-range (mirrors _run_child_build's own
+        # is_continuation/warmup_days > 0 policy) — computed once and reused
+        # by the skip-check AND the marker write below so they can never
+        # disagree on what provenance this sub-range was (or will be) built
+        # under.
+        warmup_before_from = args.warmup_days if (i > 0 and args.warmup_days > 0) else 0
+
         # ── Skip check ────────────────────────────────────────────────────────
         mpath = _marker_path(cache_dir, range_from, range_to)
         if not force:
             marker = _read_marker(mpath)
             # WU4 (CR-2 MODIFIED): also verify the day artifacts the marker
             # references still exist and are readable — a marker alone is
-            # not sufficient (see _marker_is_valid's docstring).
+            # not sufficient (see _marker_is_valid's docstring). WU12 (A1):
+            # also verify the marker's warmup/chunk/continuation provenance
+            # matches the CURRENTLY REQUESTED driver knobs.
             if _marker_is_valid(
                 marker, context,
                 cache_dir=cache_dir, range_from=range_from, range_to=range_to,
+                expected_warmup_days=args.warmup_days,
+                expected_chunk_days=args.chunk_days,
+                expected_warmup_before_from=warmup_before_from,
             ):
                 _log.info("[skip] %s — valid done-marker", range_label)
                 if verbose:
@@ -647,8 +809,13 @@ def run_driver(
 
         # R3: read and fold per-chunk honesty report regardless of exit code.
         # If the file is absent or corrupt, _fold_chunk_report increments
-        # reports_missing and logs a warning — it never raises.
-        _fold_chunk_report(status, _read_chunk_report(cache_dir))
+        # reports_missing and logs a warning — it never raises. D3: pass this
+        # range's own (range_from, range_to) so a STALE report left over from
+        # a prior/skipped range is detected and NOT folded in.
+        _fold_chunk_report(
+            status, _read_chunk_report(cache_dir),
+            expected_range=(range_from, range_to),
+        )
 
         if returncode != 0:
             err = f"Child build failed for {range_label} (exit code {returncode})"
@@ -689,6 +856,13 @@ def run_driver(
             "days_cached": (
                 (datetime.strptime(range_to, "%Y-%m-%d") - datetime.strptime(range_from, "%Y-%m-%d")).days + 1
             ),
+            # WU12 (A1): warmup/chunk/continuation provenance — the driver
+            # knobs that determined THIS sub-range's build, so a relaunch
+            # under different --warmup-days/--chunk-days invalidates this
+            # marker instead of silently trusting a mismatched build.
+            "warmup_days": args.warmup_days,
+            "chunk_days": args.chunk_days,
+            "warmup_before_from": warmup_before_from,
         }
         _write_marker_atomic(mpath, marker_data)
         _log.info("Done-marker written for %s", range_label)
@@ -757,21 +931,22 @@ def main() -> None:
     print(f"  Workers:     {args.workers} (per child build)")
     if args.spot_check:
         print(f"  Spot-check:  ON (one sample day per range after build)")
-    else:
-        # FIX-9 (meta-audit): this driver's child build_cache_nautilus.py
-        # subprocess is never launched with --verify-parity (see
-        # _run_child_build below) -- so with --spot-check also OFF (default),
-        # a range built through this driver carries NEITHER the blind
-        # snapshot-vs-snapshot spot-check NOR the real G2 signal-parity gate.
-        # Loud warning instead of a silent default flip (see the equivalent
-        # note in scripts/build_cache_nautilus.py's main()).
+    if args.verify_parity:
+        print(f"  Verify-parity: ON (forwarded to each child build)")
+    if not args.spot_check and not args.verify_parity:
+        # FIX-9 (meta-audit) / C2 (cribado-r2-sibling-paths): --verify-parity
+        # is now forwardable (see _run_child_build), but stays default OFF —
+        # so with BOTH flags off (still the default), a range built through
+        # this driver carries NEITHER the blind snapshot-vs-snapshot
+        # spot-check NOR the real G2 signal-parity gate. Loud warning instead
+        # of a silent default flip (see the equivalent note in
+        # scripts/build_cache_nautilus.py's main()).
         print(
             "\n[WARNING] NO FIDELITY VERIFICATION for this range build: "
-            "--spot-check is OFF (default), and the build_cache_nautilus.py "
-            "child this driver launches is never passed --verify-parity "
-            "either. Pass --spot-check for the (blind, snapshot-vs-snapshot) "
-            "fidelity check, or run scripts/build_cache_nautilus.py directly "
-            "with --verify-parity for the real signal-parity (G2) gate."
+            "both --spot-check and --verify-parity are OFF (default). Pass "
+            "--spot-check for the (blind, snapshot-vs-snapshot) fidelity "
+            "check, or --verify-parity for the real signal-parity (G2) gate "
+            "forwarded to each child build_cache_nautilus.py invocation."
         )
 
     t0 = time.monotonic()
@@ -790,6 +965,9 @@ def main() -> None:
         verbose=args.verbose,
         strategies_dir=args.strategies_dir,
         allow_unaligned=args.allow_unaligned,
+        verify_parity=args.verify_parity,
+        verify_parity_strategies=args.verify_parity_strategies,
+        allow_vacuous=args.allow_vacuous,
     )
     elapsed = time.monotonic() - t0
 

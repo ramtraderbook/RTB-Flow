@@ -14,6 +14,7 @@ from typing import Any
 
 from backend_nautilus.backtest.cache import (
     CACHE_DIR_DEFAULT,
+    CacheDeadDayError,
     CacheKey,
     CacheStorage,
     DayCache,
@@ -21,6 +22,8 @@ from backend_nautilus.backtest.cache import (
     _compute_hash_for_backend_nautilus,
     _engine_order_hash,
     actor_plan_with_imbalance_warmup,
+    day_cached_with_matching_warmup,
+    is_dead_day,
     resolve_nautilus_cache_context,
 )
 from backend_nautilus.backtest.cache_build_core import (
@@ -509,11 +512,20 @@ def build_nautilus_cache(
                     warmup_days_achieved += 1
                     continue
                 key = CacheKey.from_context(context, date=day_str)
-                # A corrupt-but-present artifact must NOT be mistaken for "already
-                # cached" — fall through to a rebuild instead. Mirrors the CLI skip
-                # guard (build_cache_nautilus.py) and dates_missing_in_cache(), which
-                # already pair exists() with _is_corrupt() (R3 readability primitive).
-                if not force and storage.exists(key) and not storage._is_corrupt(storage._path_for(key)):
+                # WU11 (cribado-r2-sibling-paths, A2): comparte el predicado
+                # canónico con el CLI en vez de solo exists()+not _is_corrupt()
+                # — un artefacto de warmup DISTINTO al chunk actual, o
+                # muerto-pero-legible (is_dead_day), ya NO se confunde con
+                # "ya cacheado" y cae a un rebuild fresco. El facade ya escribe
+                # warmup_days=chunk_warmup_counts[chunk_idx] (abajo) y
+                # chunk_start_day=chunk[0][0] (abajo), así que el gate es
+                # auto-consistente con la metadata que este mismo build persiste.
+                if not force and day_cached_with_matching_warmup(
+                    storage,
+                    key,
+                    expected_warmup_days=chunk_warmup_counts[chunk_idx],
+                    expected_chunk_start_day=chunk[0][0],
+                ):
                     if verbose:
                         print(f"  [{day_str}] Already cached, skipping")
                     report.days_cached += 1
@@ -537,6 +549,26 @@ def build_nautilus_cache(
                     )
                     for snap in snapper.snapshots
                 ]
+                # WU16 (cribado-r2-sibling-paths, JD-R2 FIX 1): mirror the
+                # CLI's WU5 build-time aliveness gate (_build_chunk,
+                # scripts/build_cache_nautilus.py) — before persisting a
+                # FRESHLY-replayed day, reject it if bars closed but every
+                # published value is empty/None (total actor failure or
+                # wiring bug). The facade previously only shared the
+                # skip-guard predicate (WU11, day_cached_with_matching_warmup)
+                # but had no pre-save check of its own, so a freshly-built
+                # dead day silently reached storage.save() below. is_dead_day
+                # returns False for a legit zero-snapshot day (no bar closes
+                # that day is NOT dead — see is_dead_day's docstring), so this
+                # cannot false-trip a genuinely empty day.
+                if is_dead_day(snapshots):
+                    raise CacheDeadDayError(
+                        "Dead nautilus_native cache day detected at build "
+                        f"time: date={day_str} cache_dir={cache_path} "
+                        f"snapshot_count={len(snapshots)} — bars closed but "
+                        "every published value is empty/None. Build aborted "
+                        "for this chunk; artifact NOT persisted."
+                    )
                 storage.save(DayCache(
                     key=key,
                     snapshots=snapshots,

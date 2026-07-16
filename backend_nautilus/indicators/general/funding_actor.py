@@ -105,7 +105,11 @@ class FundingActor(Actor):
     def __init__(
         self,
         registry: RegistryAdapter,
-        data_dir: str | Path = "C:/Users/ramir/Desktop/RTB-Flow-v1.0/data",
+        # G1 (cribado-r2-sibling-paths): derivado de la raiz del repo (no
+        # hardcodeado al clon de un desarrollador especifico) — general ->
+        # indicators -> backend_nautilus -> repo. Siempre sobreescrito por
+        # los callers reales.
+        data_dir: str | Path = str(Path(__file__).resolve().parents[3] / "data"),
     ) -> None:
         super().__init__()
         self._registry = registry
@@ -134,6 +138,15 @@ class FundingActor(Actor):
 
         # Publish None immediately when no data is loaded — absent-data contract
         if not self._has_data:
+            # D1 (cribado-r2-sibling-paths): one-shot INFO — on_start() runs
+            # exactly once per build/session, so this is inherently one-shot
+            # (never per-bar spam). Lets an operator SEE why every funding_*
+            # key degrades to None instead of silently wondering.
+            logger.info(
+                "FundingActor: no funding reference table loaded — all "
+                "funding_* keys will degrade to None for this run (see "
+                "seed_mark_events)."
+            )
             self._publish_none()
 
     # ------------------------------------------------------------------

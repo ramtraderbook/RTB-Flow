@@ -77,13 +77,32 @@ def _write_day_artifacts_for_range(cache_dir: Path, context, range_from: str, ra
         current += timedelta(days=1)
 
 
-def _write_valid_marker(markers_dir: Path, range_from: str, range_to: str, context) -> Path:
-    """Write a done-marker that matches *context* (will be treated as valid/current)."""
+def _write_valid_marker(
+    markers_dir: Path,
+    range_from: str,
+    range_to: str,
+    context,
+    *,
+    warmup_days: int = 60,
+    chunk_days: int = 30,
+    warmup_before_from: int = 0,
+) -> Path:
+    """Write a done-marker that matches *context* (will be treated as valid/current).
+
+    WU12 (cribado-r2-sibling-paths, A1): schema_version bumped to 2 and
+    warmup/chunk/continuation provenance fields added — ``run_driver()``'s
+    skip-check now always passes ``expected_warmup_days`` (opting into A1's
+    provenance comparison), so a v1-shaped marker (missing these fields) is
+    unconditionally invalid. Defaults here (``warmup_days=60``,
+    ``chunk_days=30``, ``warmup_before_from=0``) match ``run_driver()``'s own
+    defaults for a first (``i == 0``) sub-range — the only scenario this
+    helper is used for in this file.
+    """
     markers_dir.mkdir(parents=True, exist_ok=True)
     marker_name = f"{range_from}__{range_to}.done.json"
     marker_path = markers_dir / marker_name
     data = {
-        "schema_version": 1,
+        "schema_version": 2,
         "code_hash": context.code_hash,
         "actor_plan_hash": context.actor_plan_hash,
         "engine_order_hash": context.engine_order_hash,
@@ -91,6 +110,9 @@ def _write_valid_marker(markers_dir: Path, range_from: str, range_to: str, conte
         "date_to": range_to,
         "built_at_utc": "2026-06-16T10:00:00Z",
         "days_cached": 31,
+        "warmup_days": warmup_days,
+        "chunk_days": chunk_days,
+        "warmup_before_from": warmup_before_from,
     }
     marker_path.write_text(json.dumps(data))
     return marker_path
@@ -408,12 +430,23 @@ def _make_chunk_report(
     days_failed: int,
     total_ticks: int,
     errors: list[str] | None = None,
+    *,
+    range_from: str = "2026-01-01",
+    range_to: str = "2026-01-31",
 ) -> dict:
-    """Build a minimal cache_build_report.json payload matching schema_version:1."""
+    """Build a minimal cache_build_report.json payload matching schema_version:1.
+
+    D3 (cribado-r2-sibling-paths, WU3): ``range_from``/``range_to`` default to
+    the historical hardcoded values for back-compat, but callers simulating a
+    MULTI-chunk aggregation must pass the REAL sub-range each report
+    represents — the driver's range-guard (``_fold_chunk_report``) now
+    rejects a report whose ``range`` does not match the chunk it was folded
+    for, treating it as a stale/mismatched report instead.
+    """
     return {
         "schema_version": 1,
         "generated_at": "2026-06-19T00:00:00+00:00",
-        "range": {"from": "2026-01-01", "to": "2026-01-31"},
+        "range": {"from": range_from, "to": range_to},
         "symbol": "btcusdt",
         "counters": {
             "days_attempted": days_attempted,
@@ -450,6 +483,8 @@ def test_driver_aggregates_honesty_counters_from_chunk_reports(tmp_path):
         days_failed=0,
         total_ticks=100_000,
         errors=[],
+        range_from="2026-01-01",
+        range_to="2026-01-31",
     )
     report_b = _make_chunk_report(
         days_attempted=28,
@@ -458,6 +493,8 @@ def test_driver_aggregates_honesty_counters_from_chunk_reports(tmp_path):
         days_failed=0,
         total_ticks=90_000,
         errors=["some_warning"],
+        range_from="2026-02-01",
+        range_to="2026-02-28",
     )
     chunk_reports = [report_a, report_b]
     call_count: list[int] = [0]
@@ -538,13 +575,16 @@ def test_driver_graceful_degradation_on_missing_and_corrupt_reports(tmp_path):
             # Chunk 1: writes a corrupt (unparseable) report
             report_path.write_text("{{not: valid: json", encoding="utf-8")
         else:
-            # Chunk 2: valid report
+            # Chunk 2: valid report — range MUST match this chunk's actual
+            # (range_from, range_to), or WU3's range-guard treats it as stale.
             valid = _make_chunk_report(
                 days_attempted=28,
                 days_cached=28,
                 days_skipped_missing_parquet=0,
                 days_failed=0,
                 total_ticks=50_000,
+                range_from=range_from,
+                range_to=range_to,
             )
             report_path.write_text(json.dumps(valid), encoding="utf-8")
         return 0
@@ -703,3 +743,107 @@ def test_run_driver_marks_only_first_range_as_non_continuation(tmp_path):
     assert calls[0]["is_continuation"] is False, f"First sub-range must be non-continuation: {calls[0]}"
     assert calls[1]["is_continuation"] is True, f"Second sub-range must be continuation: {calls[1]}"
     assert calls[2]["is_continuation"] is True, f"Third sub-range must be continuation: {calls[2]}"
+
+
+# ── WU12 (cribado-r2-sibling-paths, A1) — marker warmup/chunk/continuation
+# ── provenance, exercised end-to-end via run_driver() ──────────────────────
+
+
+def test_marker_data_persists_warmup_chunk_continuation_fields(tmp_path):
+    """After a successful build, the written done-marker JSON must carry the
+    warmup_days/chunk_days/warmup_before_from provenance fields that
+    determined THIS sub-range's build — not just the three hashes."""
+    from scripts.build_cache_range_driver import run_driver  # noqa: PLC0415
+
+    cache_dir = tmp_path / "cache"
+    cache_dir.mkdir()
+    range_from = "2026-01-01"
+    range_to = "2026-01-31"
+
+    coverage_report = _make_mock_coverage_ok(range_from, range_to)
+
+    with (
+        patch("scripts.build_cache_range_driver._run_child_build", return_value=0),
+        patch("scripts.build_cache_range_driver.check_nautilus_cache_coverage", return_value=coverage_report),
+    ):
+        run_driver(
+            date_from=range_from,
+            date_to=range_to,
+            cache_dir=cache_dir,
+            data_dir=tmp_path / "data",
+            range_days=31,
+            chunk_days=30,
+            warmup_days=14,
+            allow_unaligned=True,
+        )
+
+    marker_path = cache_dir / "_range_markers" / f"{range_from}__{range_to}.done.json"
+    assert marker_path.exists()
+    marker_data = json.loads(marker_path.read_text())
+    assert marker_data["schema_version"] == 2
+    assert marker_data["warmup_days"] == 14
+    assert marker_data["chunk_days"] == 30
+    # i == 0 (only/first sub-range) -> never a continuation -> 0 regardless
+    # of warmup_days.
+    assert marker_data["warmup_before_from"] == 0
+
+
+def test_driver_does_not_skip_relaunch_with_different_warmup_days(tmp_path):
+    """WU12 (A1) — two driver runs over the SAME range but DIFFERENT
+    --warmup-days: the second run must NOT skip via the first run's marker —
+    it was built under different warmup provenance. This is the exact
+    regression A1 closes: previously the marker was hash-only, so a
+    warmup_days change alone was silently invisible to the skip-check."""
+    from scripts.build_cache_range_driver import run_driver  # noqa: PLC0415
+
+    cache_dir = tmp_path / "cache"
+    cache_dir.mkdir()
+    range_from = "2026-01-01"
+    range_to = "2026-01-31"
+
+    coverage_report = _make_mock_coverage_ok(range_from, range_to)
+    child_build_calls: list[dict] = []
+
+    def fake_child_build(range_f, range_t, args, **_kwargs):
+        child_build_calls.append({"from": range_f, "to": range_t})
+        return 0
+
+    with (
+        patch("scripts.build_cache_range_driver._run_child_build", side_effect=fake_child_build),
+        patch("scripts.build_cache_range_driver.check_nautilus_cache_coverage", return_value=coverage_report),
+    ):
+        # First run: warmup_days=14.
+        run_driver(
+            date_from=range_from,
+            date_to=range_to,
+            cache_dir=cache_dir,
+            data_dir=tmp_path / "data",
+            range_days=31,
+            chunk_days=30,
+            warmup_days=14,
+            allow_unaligned=True,
+        )
+        assert len(child_build_calls) == 1, "First run must build (no marker yet)"
+
+        # Second run: SAME range, DIFFERENT warmup_days=60 — must NOT skip.
+        result = run_driver(
+            date_from=range_from,
+            date_to=range_to,
+            cache_dir=cache_dir,
+            data_dir=tmp_path / "data",
+            range_days=31,
+            chunk_days=30,
+            warmup_days=60,
+            allow_unaligned=True,
+        )
+
+    assert len(child_build_calls) == 2, (
+        f"Second run with different --warmup-days must NOT skip via the "
+        f"first run's marker — expected 2 total child-build calls, got "
+        f"{len(child_build_calls)}: {child_build_calls}"
+    )
+    assert result["ranges_skipped"] == 0, (
+        f"Second run must report 0 skipped ranges (warmup provenance "
+        f"mismatch forces a rebuild), got: {result}"
+    )
+    assert result["ranges_built"] == 1

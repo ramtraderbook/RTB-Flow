@@ -7,16 +7,19 @@ Nautilus engine import needed.
 """
 from __future__ import annotations
 
+import argparse
 import subprocess
 import sys
 from datetime import timedelta
 from pathlib import Path
+from unittest.mock import MagicMock, patch
 
 import pytest
 
 from backend_nautilus.backtest.cache import CacheKey, CacheStorage, DayCache
 from scripts.build_cache_range_driver import (
     RangeUnalignedError,
+    _fold_chunk_report,
     _marker_is_valid,
     _split_into_ranges,
     _validate_range_alignment,
@@ -40,6 +43,30 @@ def _valid_marker(context: _FakeContext) -> dict:
         "engine_order_hash": context.engine_order_hash,
         "date_from": "2026-03-01",
         "date_to": "2026-03-02",
+    }
+
+
+def _valid_marker_v2(
+    context: _FakeContext,
+    *,
+    warmup_days: int = 60,
+    chunk_days: int = 30,
+    warmup_before_from: int = 0,
+) -> dict:
+    """WU12 (cribado-r2-sibling-paths, A1) — a marker carrying the full v2
+    provenance schema (schema_version + warmup_days/chunk_days/
+    warmup_before_from), used by tests that opt INTO the provenance check
+    via ``expected_warmup_days=``."""
+    return {
+        "schema_version": 2,
+        "code_hash": context.code_hash,
+        "actor_plan_hash": context.actor_plan_hash,
+        "engine_order_hash": context.engine_order_hash,
+        "date_from": "2026-03-01",
+        "date_to": "2026-03-02",
+        "warmup_days": warmup_days,
+        "chunk_days": chunk_days,
+        "warmup_before_from": warmup_before_from,
     }
 
 
@@ -117,6 +144,67 @@ def test_marker_invalid_when_day_artifact_corrupt(tmp_path: Path):
     assert valid is False
 
 
+def test_marker_invalid_when_referenced_day_is_dead_but_readable(tmp_path: Path):
+    """D2 (cribado-r2-sibling-paths, WU13) — a marker whose referenced day
+    went DEAD on disk since it was written (bars closed, every published
+    value empty/None) must invalidate on relaunch, same as a missing/corrupt
+    day — mirrors check_nautilus_cache_coverage's D2 gate at the marker
+    level."""
+    from backend_nautilus.backtest.cache import RegistrySnapshot
+
+    context = _FakeContext()
+    storage = CacheStorage(tmp_path)
+    _save_day(storage, context, "2026-03-01")
+    dead_key = CacheKey(
+        date="2026-03-02", symbol=context.symbol, code_hash=context.code_hash,
+        actor_plan_hash=context.actor_plan_hash, execution_mode=context.execution_mode,
+        engine_order_hash=context.engine_order_hash,
+    )
+    storage.save(
+        DayCache(
+            key=dead_key,
+            snapshots=[
+                RegistrySnapshot(timestamp_ms=1, values={"vwap_5m": None}, metadata={}),
+                RegistrySnapshot(timestamp_ms=2, values={}, metadata={}),
+            ],
+            total_ticks=0,
+            metadata={},
+        )
+    )
+
+    marker = _valid_marker(context)
+    valid = _marker_is_valid(
+        marker, context,
+        cache_dir=tmp_path, range_from="2026-03-01", range_to="2026-03-02",
+    )
+    assert valid is False, (
+        "A marker referencing a dead-but-readable day must be treated as "
+        "INVALID — the range must not be silently skipped on relaunch."
+    )
+
+
+def test_marker_valid_when_referenced_day_is_legit_zero_snapshot(tmp_path: Path):
+    """False-trip safety: a referenced day that is present but legitimately
+    has ZERO snapshots (no 5m bar closed) must NOT be flagged dead by the
+    marker day-loop — matches check_nautilus_cache_coverage's discriminator."""
+    context = _FakeContext()
+    storage = CacheStorage(tmp_path)
+    _save_day(storage, context, "2026-03-01")
+    empty_key = CacheKey(
+        date="2026-03-02", symbol=context.symbol, code_hash=context.code_hash,
+        actor_plan_hash=context.actor_plan_hash, execution_mode=context.execution_mode,
+        engine_order_hash=context.engine_order_hash,
+    )
+    storage.save(DayCache(key=empty_key, snapshots=[], total_ticks=0, metadata={}))
+
+    marker = _valid_marker(context)
+    valid = _marker_is_valid(
+        marker, context,
+        cache_dir=tmp_path, range_from="2026-03-01", range_to="2026-03-02",
+    )
+    assert valid is True
+
+
 def test_marker_invalid_when_hashes_mismatch_even_with_full_coverage(tmp_path: Path):
     """Hash mismatch must still win — coverage alone never overrides a stale
     code_hash/actor_plan_hash/engine_order_hash."""
@@ -138,6 +226,81 @@ def test_marker_invalid_when_hashes_mismatch_even_with_full_coverage(tmp_path: P
 def test_marker_none_is_invalid():
     context = _FakeContext()
     assert _marker_is_valid(None, context) is False
+
+
+# ── WU12 (cribado-r2-sibling-paths, A1) — marker warmup/chunk/continuation
+# ── provenance ──────────────────────────────────────────────────────────────
+
+
+def test_marker_valid_v2_when_provenance_matches():
+    """Sanity: a v2 marker whose provenance matches the request is valid —
+    the positive path of the new opt-in check must not regress into
+    always-rebuilding."""
+    context = _FakeContext()
+    marker = _valid_marker_v2(context, warmup_days=60, chunk_days=30, warmup_before_from=0)
+    valid = _marker_is_valid(
+        marker, context,
+        expected_warmup_days=60, expected_chunk_days=30, expected_warmup_before_from=0,
+    )
+    assert valid is True
+
+
+def test_marker_invalid_when_warmup_days_mismatch():
+    """A marker built under warmup_days=14 must NOT satisfy a relaunch
+    requesting warmup_days=60 — same artifact-identity guarantee A2 already
+    gives per-day, at the range-marker level."""
+    context = _FakeContext()
+    marker = _valid_marker_v2(context, warmup_days=14, chunk_days=30, warmup_before_from=0)
+    valid = _marker_is_valid(
+        marker, context,
+        expected_warmup_days=60, expected_chunk_days=30, expected_warmup_before_from=0,
+    )
+    assert valid is False
+
+
+def test_marker_invalid_when_chunk_days_mismatch():
+    context = _FakeContext()
+    marker = _valid_marker_v2(context, warmup_days=60, chunk_days=15, warmup_before_from=0)
+    valid = _marker_is_valid(
+        marker, context,
+        expected_warmup_days=60, expected_chunk_days=30, expected_warmup_before_from=0,
+    )
+    assert valid is False
+
+
+def test_marker_invalid_when_warmup_before_from_mismatch():
+    """A continuation sub-range's marker must record the ACTUAL
+    --warmup-before-from the driver passed — a relaunch that would compute a
+    different value (e.g. a different --warmup-days) must not skip it."""
+    context = _FakeContext()
+    marker = _valid_marker_v2(context, warmup_days=60, chunk_days=30, warmup_before_from=60)
+    valid = _marker_is_valid(
+        marker, context,
+        expected_warmup_days=60, expected_chunk_days=30, expected_warmup_before_from=0,
+    )
+    assert valid is False
+
+
+def test_marker_invalid_when_schema_version_is_v1():
+    """An OLD v1 marker (written before WU12, missing all provenance fields)
+    must ALWAYS fail the opt-in provenance check — fail-safe: a marker whose
+    warmup provenance we cannot confirm is rebuilt, never silently trusted."""
+    context = _FakeContext()
+    marker = _valid_marker(context)  # schema_version: 1, no warmup/chunk fields
+    valid = _marker_is_valid(
+        marker, context,
+        expected_warmup_days=60, expected_chunk_days=30, expected_warmup_before_from=0,
+    )
+    assert valid is False
+
+
+def test_marker_provenance_check_skipped_when_not_opted_in():
+    """Back-compat: omitting expected_warmup_days (and its siblings) skips
+    the provenance check entirely — an old v1 marker (hash-only) is still
+    valid for a caller that never opts into A1."""
+    context = _FakeContext()
+    marker = _valid_marker(context)
+    assert _marker_is_valid(marker, context) is True
 
 
 # ── 4.2/4.3 — range alignment validation (CR-6) ────────────────────────────
@@ -265,6 +428,265 @@ def test_write_build_report_defaults_warmup_gap_to_empty(tmp_path: Path):
     report = json.loads((tmp_path / "cache_build_report.json").read_text(encoding="utf-8"))
     assert report["warmup_days_missing_parquet"] == []
     assert report["counters"]["warmup_days_skipped_missing_parquet"] == 0
+
+
+# ── C2 (cribado-r2-sibling-paths, WU4): driver --verify-parity pass-through ─
+
+
+def test_verify_parity_flag_forwarded_to_child():
+    from scripts.build_cache_range_driver import _run_child_build
+
+    args = argparse.Namespace(
+        cache_dir="C:/fake/cache",
+        data_dir="C:/fake/data",
+        symbol="btcusdt",
+        chunk_days=30,
+        warmup_days=0,
+        workers=4,
+        force=False,
+        verbose=False,
+        verify_parity=True,
+        verify_parity_strategies=["canary_a", "canary_b"],
+    )
+
+    captured_cmds: list[list[str]] = []
+
+    def _fake_run(cmd, **_kwargs):
+        captured_cmds.append(cmd)
+        return MagicMock(returncode=0)
+
+    with patch("subprocess.run", side_effect=_fake_run):
+        _run_child_build("2026-01-01", "2026-01-30", args, is_continuation=False)
+
+    cmd = captured_cmds[0]
+    assert "--verify-parity" in cmd, f"--verify-parity not forwarded: {cmd}"
+    strategy_positions = [i for i, tok in enumerate(cmd) if tok == "--verify-parity-strategy"]
+    assert len(strategy_positions) == 2, f"expected 2 --verify-parity-strategy flags: {cmd}"
+    forwarded = [cmd[i + 1] for i in strategy_positions]
+    assert forwarded == ["canary_a", "canary_b"], f"strategies not forwarded correctly: {cmd}"
+
+
+def test_verify_parity_default_off_unchanged_invocation():
+    """Default (no --verify-parity) must produce the exact pre-C2 invocation
+    — no --verify-parity or --verify-parity-strategy tokens present."""
+    from scripts.build_cache_range_driver import _run_child_build
+
+    args = argparse.Namespace(
+        cache_dir="C:/fake/cache",
+        data_dir="C:/fake/data",
+        symbol="btcusdt",
+        chunk_days=30,
+        warmup_days=0,
+        workers=4,
+        force=False,
+        verbose=False,
+    )
+
+    captured_cmds: list[list[str]] = []
+
+    def _fake_run(cmd, **_kwargs):
+        captured_cmds.append(cmd)
+        return MagicMock(returncode=0)
+
+    with patch("subprocess.run", side_effect=_fake_run):
+        _run_child_build("2026-01-01", "2026-01-30", args, is_continuation=False)
+
+    cmd = captured_cmds[0]
+    assert "--verify-parity" not in cmd
+    assert "--verify-parity-strategy" not in cmd
+
+
+def test_cli_help_lists_verify_parity_flag():
+    result = subprocess.run(
+        [sys.executable, "scripts/build_cache_range_driver.py", "--help"],
+        capture_output=True, text=True, timeout=30,
+    )
+    assert "--verify-parity" in result.stdout
+
+
+# ── JD-R2 FIX 3 (cribado-r2-sibling-paths): driver --allow-vacuous pass-through ─
+# Without this, --verify-parity multiplies the C1 vacuous-canary problem per
+# sub-range (one child build per range) with no way for the operator to
+# acknowledge it.
+
+
+def test_allow_vacuous_flag_forwarded_to_child_alongside_verify_parity():
+    from scripts.build_cache_range_driver import _run_child_build
+
+    args = argparse.Namespace(
+        cache_dir="C:/fake/cache",
+        data_dir="C:/fake/data",
+        symbol="btcusdt",
+        chunk_days=30,
+        warmup_days=0,
+        workers=4,
+        force=False,
+        verbose=False,
+        verify_parity=True,
+        verify_parity_strategies=None,
+        allow_vacuous=True,
+    )
+
+    captured_cmds: list[list[str]] = []
+
+    def _fake_run(cmd, **_kwargs):
+        captured_cmds.append(cmd)
+        return MagicMock(returncode=0)
+
+    with patch("subprocess.run", side_effect=_fake_run):
+        _run_child_build("2026-01-01", "2026-01-30", args, is_continuation=False)
+
+    cmd = captured_cmds[0]
+    assert "--verify-parity" in cmd, f"--verify-parity not forwarded: {cmd}"
+    assert "--allow-vacuous" in cmd, f"--allow-vacuous not forwarded: {cmd}"
+
+
+def test_allow_vacuous_default_off_not_forwarded():
+    """Default (no --allow-vacuous) must not add the token, even with
+    --verify-parity ON."""
+    from scripts.build_cache_range_driver import _run_child_build
+
+    args = argparse.Namespace(
+        cache_dir="C:/fake/cache",
+        data_dir="C:/fake/data",
+        symbol="btcusdt",
+        chunk_days=30,
+        warmup_days=0,
+        workers=4,
+        force=False,
+        verbose=False,
+        verify_parity=True,
+        verify_parity_strategies=None,
+        allow_vacuous=False,
+    )
+
+    captured_cmds: list[list[str]] = []
+
+    def _fake_run(cmd, **_kwargs):
+        captured_cmds.append(cmd)
+        return MagicMock(returncode=0)
+
+    with patch("subprocess.run", side_effect=_fake_run):
+        _run_child_build("2026-01-01", "2026-01-30", args, is_continuation=False)
+
+    cmd = captured_cmds[0]
+    assert "--verify-parity" in cmd
+    assert "--allow-vacuous" not in cmd
+
+
+def test_allow_vacuous_not_forwarded_without_verify_parity():
+    """--allow-vacuous is meaningless without --verify-parity — must not be
+    forwarded when verify_parity is False, even if allow_vacuous is True."""
+    from scripts.build_cache_range_driver import _run_child_build
+
+    args = argparse.Namespace(
+        cache_dir="C:/fake/cache",
+        data_dir="C:/fake/data",
+        symbol="btcusdt",
+        chunk_days=30,
+        warmup_days=0,
+        workers=4,
+        force=False,
+        verbose=False,
+        verify_parity=False,
+        verify_parity_strategies=None,
+        allow_vacuous=True,
+    )
+
+    captured_cmds: list[list[str]] = []
+
+    def _fake_run(cmd, **_kwargs):
+        captured_cmds.append(cmd)
+        return MagicMock(returncode=0)
+
+    with patch("subprocess.run", side_effect=_fake_run):
+        _run_child_build("2026-01-01", "2026-01-30", args, is_continuation=False)
+
+    cmd = captured_cmds[0]
+    assert "--verify-parity" not in cmd
+    assert "--allow-vacuous" not in cmd
+
+
+def test_cli_help_lists_allow_vacuous_flag():
+    result = subprocess.run(
+        [sys.executable, "scripts/build_cache_range_driver.py", "--help"],
+        capture_output=True, text=True, timeout=30,
+    )
+    assert "--allow-vacuous" in result.stdout
+
+
+# ── D3 (cribado-r2-sibling-paths, WU3): range-guard the honesty fold ───────
+
+
+def _report(range_from: str, range_to: str, *, total_ticks: int = 1000) -> dict:
+    return {
+        "schema_version": 1,
+        "generated_at": "2026-06-19T00:00:00+00:00",
+        "range": {"from": range_from, "to": range_to},
+        "symbol": "btcusdt",
+        "counters": {
+            "days_attempted": 1,
+            "days_cached": 1,
+            "days_skipped_missing_parquet": 0,
+            "days_failed": 0,
+            "total_ticks": total_ticks,
+        },
+        "elapsed_seconds": 1.0,
+        "errors": [],
+    }
+
+
+def test_fold_chunk_report_matching_range_folds_normally():
+    status: dict = {}
+    report = _report("2026-03-01", "2026-03-31", total_ticks=5000)
+
+    _fold_chunk_report(status, report, expected_range=("2026-03-01", "2026-03-31"))
+
+    h = status["honesty_counters"]
+    assert h["total_ticks"] == 5000
+    assert h["days_cached"] == 1
+    assert h.get("reports_missing", 0) == 0
+
+
+def test_fold_chunk_report_mismatched_range_counted_as_missing():
+    """A cache_build_report.json left over from a DIFFERENT (prior/skipped)
+    range must NOT be folded into this chunk's aggregate — it is treated as
+    missing (stale), not partially trusted."""
+    status: dict = {}
+    stale_report = _report("2026-01-01", "2026-01-31", total_ticks=99999)
+
+    _fold_chunk_report(status, stale_report, expected_range=("2026-03-01", "2026-03-31"))
+
+    h = status["honesty_counters"]
+    assert h["total_ticks"] == 0, (
+        f"Stale-range report must NOT be folded: total_ticks={h['total_ticks']}"
+    )
+    assert h["days_cached"] == 0
+    assert h.get("reports_missing", 0) == 1
+
+
+def test_fold_chunk_report_no_expected_range_folds_unconditionally():
+    """Back-compat: omitting expected_range keeps the pre-WU3 behavior — the
+    report folds regardless of its own range field."""
+    status: dict = {}
+    report = _report("2026-01-01", "2026-01-31", total_ticks=42)
+
+    _fold_chunk_report(status, report)
+
+    h = status["honesty_counters"]
+    assert h["total_ticks"] == 42
+    assert h.get("reports_missing", 0) == 0
+
+
+def test_fold_chunk_report_none_report_still_counts_missing_with_expected_range():
+    """A None report (absent/corrupt file) must still increment
+    reports_missing exactly once even when expected_range is passed."""
+    status: dict = {}
+    _fold_chunk_report(status, None, expected_range=("2026-03-01", "2026-03-31"))
+
+    h = status["honesty_counters"]
+    assert h.get("reports_missing", 0) == 1
+    assert h["total_ticks"] == 0
 
 
 def test_build_chunk_worker_tuple_includes_warmup_missing_on_error_path():
