@@ -78,6 +78,16 @@ TEST_WARMUP = 0
 # chunk_start_day) and the values these produce, not just the warmup=0 case.
 TEST_WARMUP_NONZERO = 1
 
+# F1 (cribado-r2-sibling-paths, WU10): PRODUCTION geometry — the actual
+# defaults scripts/build_cache_nautilus.py / build_cache_range_driver.py ship
+# with (ADR-0012: warmup_days=60, chunk_days=30 — see CLAUDE.md "Constantes
+# Clave"). The two smaller scenarios above use warmup_days<=1 and chunk_days=1,
+# which cannot exercise a bug specific to the LARGER warmup window/chunk size
+# actually used in production (e.g. a warmup-window boundary miscount that
+# only manifests once the injected warmup prefix is dozens of days long).
+TEST_PRODUCTION_WARMUP_DAYS = 60
+TEST_PRODUCTION_CHUNK_DAYS = 30
+
 # DayCache-level metadata keys asserted equal between the two lanes (WU7,
 # CR-9: "cache metadata (code_hash, actor_plan_hash, warmup)"). code_hash/
 # actor_plan_hash live on ``raw["key"]`` (already compared as a whole dict);
@@ -108,7 +118,13 @@ def _any_data_in_range() -> bool:
     return False
 
 
-def _run_build(tmp_dir: Path, workers: int, *, warmup_days: int = TEST_WARMUP) -> None:
+def _run_build(
+    tmp_dir: Path,
+    workers: int,
+    *,
+    warmup_days: int = TEST_WARMUP,
+    chunk_days: int = TEST_CHUNK_DAYS,
+) -> None:
     cmd = [
         sys.executable,
         SCRIPT,
@@ -117,7 +133,7 @@ def _run_build(tmp_dir: Path, workers: int, *, warmup_days: int = TEST_WARMUP) -
         "--cache-dir", str(tmp_dir),
         "--data-dir", DATA_DIR,
         "--warmup-days", str(warmup_days),
-        "--chunk-days", str(TEST_CHUNK_DAYS),
+        "--chunk-days", str(chunk_days),
         "--workers", str(workers),
     ]
     # Generous timeout: a real tick-by-tick day replay is slow single-threaded
@@ -279,3 +295,31 @@ def test_parallel_produces_same_snapshot_content_with_warmup(
     _run_build(dir_par, workers=TEST_WORKERS_PAR, warmup_days=TEST_WARMUP_NONZERO)
 
     _assert_builds_match(dir_seq, dir_par, label=f"warmup={TEST_WARMUP_NONZERO}")
+
+
+@pytest.mark.slow
+def test_parallel_produces_same_snapshot_content_at_production_geometry(
+    tmp_path, skip_if_no_data
+):
+    """F1 (cribado-r2-sibling-paths, WU10): seq-vs-parallel parity at the
+    ACTUAL production defaults (warmup_days=60, chunk_days=30 — ADR-0012).
+    The smaller warmup=0/warmup=1 scenarios above cannot exercise a bug
+    specific to a much larger warmup-window/chunk-size boundary (e.g. an
+    off-by-one only visible once the injected warmup prefix spans dozens of
+    days) — this is the geometry the 516-day production build will actually
+    run under."""
+    dir_seq = tmp_path / "seq_prod"
+    dir_par = tmp_path / "par_prod"
+    dir_seq.mkdir()
+    dir_par.mkdir()
+
+    _run_build(
+        dir_seq, workers=1,
+        warmup_days=TEST_PRODUCTION_WARMUP_DAYS, chunk_days=TEST_PRODUCTION_CHUNK_DAYS,
+    )
+    _run_build(
+        dir_par, workers=TEST_WORKERS_PAR,
+        warmup_days=TEST_PRODUCTION_WARMUP_DAYS, chunk_days=TEST_PRODUCTION_CHUNK_DAYS,
+    )
+
+    _assert_builds_match(dir_seq, dir_par, label=f"warmup={TEST_PRODUCTION_WARMUP_DAYS}(production)")
