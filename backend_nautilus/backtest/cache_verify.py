@@ -1757,13 +1757,18 @@ def compare_entry_times(
     # CacheKey lookup MISSES cleanly before the threaded resolution below
     # (_resolve_chunk_start_day / _assert_single_chunk_range, which already
     # received these params) even matters.
+    # G3 (cribado-r2-sibling-paths): pasar taker_fee DIRECTO (no fees_pct=
+    # taker_fee*100) — mata el round-trip taker_fee*100 -> /100.0 que podia
+    # divergir en el ultimo bit de precision float entre este carril
+    # (cache-eval) y el carril fresco de abajo, que ya recibe el mismo
+    # taker_fee sin conversion.
     _, cached_metrics, cached_strategy = evaluate_from_nautilus_cache(
         strategy_name=strategy_name,
         date_from=date_from,
         date_to=date_to,
         initial_capital=initial_capital,
         leverage=leverage,
-        fees_pct=taker_fee * 100,
+        taker_fee=taker_fee,
         slippage_pct=slippage_pct,
         strategies_dir=strategies_dir,
         cache_dir=cache_dir,
