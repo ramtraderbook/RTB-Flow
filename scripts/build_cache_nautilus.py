@@ -258,19 +258,37 @@ def _run_parity_canary(
 
 def _select_canary_date(days: list[tuple[str, int]], cache_dir: str, cache_context) -> str | None:
     """Return the last (by requested order) day among ``days`` that actually
-    has a cached artifact for ``cache_context``, or ``None`` if none do.
+    has a cached, READABLE, and ALIVE artifact for ``cache_context``, or
+    ``None`` if none do.
 
     JD-A-R5/JD-B-R5 M1b fix: replaces the old ``days[-1][0]`` (last REQUESTED
     day, which may be unbuilt under ``--allow-partial``) — see the call site
     in ``main()`` for the full rationale.
+
+    G4 (cribado-r2-sibling-paths): a candidate day must ALSO pass readability
+    (``not storage._is_corrupt(...)``) and aliveness (``not
+    is_dead_day(day.snapshots)``) — a corrupt-but-present or dead-but-
+    readable artifact was previously selected as the parity canary target,
+    producing either a confusing load failure or a trivially-vacuous
+    comparison instead of a real fidelity signal. Reuses the same aliveness
+    predicate the skip-guard already relies on (``is_dead_day``), no drift.
     """
-    from backend_nautilus.backtest.cache import CacheKey, CacheStorage
+    from backend_nautilus.backtest.cache import CacheKey, CacheStorage, is_dead_day
 
     storage = CacheStorage(Path(cache_dir))
     for day_str, _ in reversed(days):
         key = CacheKey.from_context(cache_context, date=day_str)
-        if storage.exists(key):
-            return day_str
+        if not storage.exists(key):
+            continue
+        path = storage._path_for(key)
+        if storage._is_corrupt(path):
+            continue
+        day = storage.load(key)
+        if day is None:
+            continue
+        if is_dead_day(day.snapshots):
+            continue
+        return day_str
     return None
 
 
