@@ -366,6 +366,8 @@ def _build_parity_engine(
     taker_fee: float,
     replay_start_ms: int,
     extra_actor_factory=None,
+    imbalance_warmup_enabled: bool = False,
+    imbalance_warmup_lookback_days: int = 0,
 ):
     """Shared engine/venue/actor-plan setup for the two parity fresh-replay
     lanes (``spot_check_day_against_fresh`` and ``_run_fresh_replay_via_engine``).
@@ -385,6 +387,15 @@ def _build_parity_engine(
             instance. The instantiated extra actors are returned to the caller
             (3rd element of the returned tuple) so it can read state off them
             after the replay (e.g. ``snapper.snapshots``).
+        imbalance_warmup_enabled / imbalance_warmup_lookback_days: C1
+            (cribado-r3-residual-seams) — threaded straight into this
+            engine's ``BacktestConfig`` (field names match
+            ``config.py``'s own ``imbalance_warmup_enabled``/
+            ``imbalance_warmup_lookback_days``), so a fresh parity replay
+            seeds ``ImbalanceActor`` exactly like the build lane does when
+            the cache under verification was built with
+            ``--imbalance-warmup-days > 0``. Default ``False``/``0`` — no
+            behavior change for existing callers that don't opt in.
 
     Returns:
         ``(engine, registry, instrument, strategy, instrument_id, extra_actors)``.
@@ -426,6 +437,8 @@ def _build_parity_engine(
         slippage_pct=slippage_pct,
         taker_fee=taker_fee,
         data_dir=str(data_dir),
+        imbalance_warmup_enabled=imbalance_warmup_enabled,
+        imbalance_warmup_lookback_days=imbalance_warmup_lookback_days,
     )
 
     actors, strat = build_raw_actors_and_strategy(
@@ -491,6 +504,8 @@ def spot_check_day_against_fresh(
     strategies_dir: str | None = None,
     tolerance: float = 0.0,
     allow_vacuous: bool = False,
+    imbalance_warmup_enabled: bool = False,
+    imbalance_warmup_lookback_days: int = 0,
 ) -> None:
     """Compare cached indicator values for one day against a fresh Nautilus replay.
 
@@ -551,6 +566,14 @@ def spot_check_day_against_fresh(
             empty-gap day and proceed. Mirrors the canary's non-vacuity gate
             (``build_cache_nautilus.py`` ``_run_parity_canary``: ``if
             total_entries == 0 and not allow_vacuous: raise ...``).
+        imbalance_warmup_enabled / imbalance_warmup_lookback_days: C1
+            (cribado-r3-residual-seams). Threaded straight into
+            ``_build_parity_engine``'s ``BacktestConfig`` — pass matching
+            the cache-under-test's own build-time
+            ``--imbalance-warmup-days`` flag so this fresh replay lane
+            seeds ``ImbalanceActor`` symmetrically with the build lane.
+            Default ``False``/``0`` — no behavior change for existing
+            callers.
 
     Raises:
         SpotCheckError: When the cached and fresh snapshots differ in count, timestamp,
@@ -649,6 +672,8 @@ def spot_check_day_against_fresh(
         taker_fee=0.00055,
         replay_start_ms=replay_start_ms,
         extra_actor_factory=lambda reg, iid: [BarSnapshotActor(reg, iid)],
+        imbalance_warmup_enabled=imbalance_warmup_enabled,
+        imbalance_warmup_lookback_days=imbalance_warmup_lookback_days,
     )
     snapper = extra_actors[0]
 
@@ -1285,6 +1310,8 @@ def _run_fresh_replay_via_engine(
     slippage_pct: float = 0.01,
     taker_fee: float = 0.00055,
     warmup_start_date: str | None = None,
+    imbalance_warmup_enabled: bool = False,
+    imbalance_warmup_lookback_days: int = 0,
 ) -> Any:
     """Run ONE strategy over ``[date_from, date_to]`` through the PRODUCTION
     ``nautilus_trader.backtest.engine.BacktestEngine`` (compat execution mode)
@@ -1317,6 +1344,11 @@ def _run_fresh_replay_via_engine(
     (same as the cache build's throwaway build-time strategy) — the caller
     (``compare_entry_times``) filters those out of the returned entry times,
     keeping only entries at/after *date_from*.
+
+    imbalance_warmup_enabled / imbalance_warmup_lookback_days: C1
+        (cribado-r3-residual-seams). Threaded straight into
+        ``_build_parity_engine``'s ``BacktestConfig``. Default ``False``/``0``
+        — no behavior change for existing callers.
     """
     from datetime import datetime, timedelta, timezone
 
@@ -1370,6 +1402,8 @@ def _run_fresh_replay_via_engine(
         slippage_pct=slippage_pct,
         taker_fee=taker_fee,
         replay_start_ms=replay_start_ms,
+        imbalance_warmup_enabled=imbalance_warmup_enabled,
+        imbalance_warmup_lookback_days=imbalance_warmup_lookback_days,
     )
 
     class _NoopSnapper:
@@ -1764,6 +1798,17 @@ def compare_entry_times(
             miss cleanly (``None``) on a context mismatch, so the worst case is
             an unnecessary fail-closed ``WarmupMismatchError``, never a wrong
             comparison (see ``test_cache_r5_suspect_imbalance_warmup_hardcode.py``).
+            C1 (cribado-r3-residual-seams): these two params were already
+            threaded into ``evaluate_from_nautilus_cache`` (the cache-eval
+            lane) and the ``chunk_start_day`` resolution helpers above, but
+            the ``fresh_lane="engine"`` call site to
+            ``_run_fresh_replay_via_engine`` did NOT forward them — so the
+            fresh replay's own ``ImbalanceActor`` never actually got seeded
+            even when the caller correctly passed ``imbalance_warmup_enabled
+            =True``, making ``--verify-parity`` fail FALSE (a real
+            divergence between lanes, not a bug in the strategy) on any
+            imbalance-warmup cache. Now forwarded — the fresh lane is
+            symmetric with the build lane.
 
     Returns an ``EntryTimesParityResult``; callers decide whether to assert
     on ``.matches`` or raise ``SignalParityError`` themselves.
@@ -2012,6 +2057,8 @@ def compare_entry_times(
             slippage_pct=slippage_pct,
             taker_fee=taker_fee,
             warmup_start_date=warmup_start_date,
+            imbalance_warmup_enabled=imbalance_warmup_enabled,
+            imbalance_warmup_lookback_days=imbalance_warmup_lookback_days,
         )
     fresh_entry_times = _entry_times_from_strategy(fresh_strategy)
     fresh_entry_records = _entry_records_from_strategy(fresh_strategy)
