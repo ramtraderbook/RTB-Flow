@@ -17,6 +17,7 @@ import pytest
 from backend_nautilus.backtest.cache import CacheKey, CacheStorage, DayCache
 from scripts.build_cache_range_driver import (
     RangeUnalignedError,
+    _fold_chunk_report,
     _marker_is_valid,
     _split_into_ranges,
     _validate_range_alignment,
@@ -265,6 +266,80 @@ def test_write_build_report_defaults_warmup_gap_to_empty(tmp_path: Path):
     report = json.loads((tmp_path / "cache_build_report.json").read_text(encoding="utf-8"))
     assert report["warmup_days_missing_parquet"] == []
     assert report["counters"]["warmup_days_skipped_missing_parquet"] == 0
+
+
+# ── D3 (cribado-r2-sibling-paths, WU3): range-guard the honesty fold ───────
+
+
+def _report(range_from: str, range_to: str, *, total_ticks: int = 1000) -> dict:
+    return {
+        "schema_version": 1,
+        "generated_at": "2026-06-19T00:00:00+00:00",
+        "range": {"from": range_from, "to": range_to},
+        "symbol": "btcusdt",
+        "counters": {
+            "days_attempted": 1,
+            "days_cached": 1,
+            "days_skipped_missing_parquet": 0,
+            "days_failed": 0,
+            "total_ticks": total_ticks,
+        },
+        "elapsed_seconds": 1.0,
+        "errors": [],
+    }
+
+
+def test_fold_chunk_report_matching_range_folds_normally():
+    status: dict = {}
+    report = _report("2026-03-01", "2026-03-31", total_ticks=5000)
+
+    _fold_chunk_report(status, report, expected_range=("2026-03-01", "2026-03-31"))
+
+    h = status["honesty_counters"]
+    assert h["total_ticks"] == 5000
+    assert h["days_cached"] == 1
+    assert h.get("reports_missing", 0) == 0
+
+
+def test_fold_chunk_report_mismatched_range_counted_as_missing():
+    """A cache_build_report.json left over from a DIFFERENT (prior/skipped)
+    range must NOT be folded into this chunk's aggregate — it is treated as
+    missing (stale), not partially trusted."""
+    status: dict = {}
+    stale_report = _report("2026-01-01", "2026-01-31", total_ticks=99999)
+
+    _fold_chunk_report(status, stale_report, expected_range=("2026-03-01", "2026-03-31"))
+
+    h = status["honesty_counters"]
+    assert h["total_ticks"] == 0, (
+        f"Stale-range report must NOT be folded: total_ticks={h['total_ticks']}"
+    )
+    assert h["days_cached"] == 0
+    assert h.get("reports_missing", 0) == 1
+
+
+def test_fold_chunk_report_no_expected_range_folds_unconditionally():
+    """Back-compat: omitting expected_range keeps the pre-WU3 behavior — the
+    report folds regardless of its own range field."""
+    status: dict = {}
+    report = _report("2026-01-01", "2026-01-31", total_ticks=42)
+
+    _fold_chunk_report(status, report)
+
+    h = status["honesty_counters"]
+    assert h["total_ticks"] == 42
+    assert h.get("reports_missing", 0) == 0
+
+
+def test_fold_chunk_report_none_report_still_counts_missing_with_expected_range():
+    """A None report (absent/corrupt file) must still increment
+    reports_missing exactly once even when expected_range is passed."""
+    status: dict = {}
+    _fold_chunk_report(status, None, expected_range=("2026-03-01", "2026-03-31"))
+
+    h = status["honesty_counters"]
+    assert h.get("reports_missing", 0) == 1
+    assert h["total_ticks"] == 0
 
 
 def test_build_chunk_worker_tuple_includes_warmup_missing_on_error_path():

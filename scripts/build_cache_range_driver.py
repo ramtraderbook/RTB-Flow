@@ -356,11 +356,27 @@ def _read_chunk_report(cache_dir: Path) -> dict[str, Any] | None:
         return None
 
 
-def _fold_chunk_report(status: dict[str, Any], report: dict[str, Any] | None) -> None:
+def _fold_chunk_report(
+    status: dict[str, Any],
+    report: dict[str, Any] | None,
+    *,
+    expected_range: tuple[str, str] | None = None,
+) -> None:
     """Fold one chunk's honesty report into the running aggregate in *status*.
 
     Mutates ``status["honesty_counters"]`` in place.  If *report* is None (file
     was absent or corrupt), increments ``reports_missing`` only — never raises.
+
+    D3 (cribado-r2-sibling-paths): when *expected_range* is provided, the
+    report's own ``range.from``/``range.to`` must match it before folding.
+    ``cache_build_report.json`` is written by the CLI child at a FIXED path
+    inside ``cache_dir`` (not range-namespaced) — if a child process crashes
+    or is skipped WITHOUT writing a fresh report for THIS range, a STALE
+    report left over from a prior/different range would otherwise be folded
+    in as if it belonged to the current one, silently double-counting or
+    misattributing honesty counters. A range mismatch is treated the same as
+    a missing report (``reports_missing`` incremented, folding skipped) —
+    never partially folded.
     """
     h: dict[str, Any] = status.setdefault(
         "honesty_counters",
@@ -381,6 +397,20 @@ def _fold_chunk_report(status: dict[str, Any], report: dict[str, Any] | None) ->
             "honesty counters will be incomplete for this chunk."
         )
         return
+
+    if expected_range is not None:
+        report_range = report.get("range") or {}
+        actual_range = (report_range.get("from"), report_range.get("to"))
+        if actual_range != expected_range:
+            h["reports_missing"] = h.get("reports_missing", 0) + 1
+            _log.warning(
+                "cache_build_report.json range %s does not match the "
+                "expected range %s for this chunk — treating as a STALE "
+                "report (left over from a prior/skipped range) and NOT "
+                "folding it. reports_missing incremented instead.",
+                actual_range, expected_range,
+            )
+            return
 
     c = report.get("counters", {})
     h["days_attempted"] = h.get("days_attempted", 0) + c.get("days_attempted", 0)
@@ -647,8 +677,13 @@ def run_driver(
 
         # R3: read and fold per-chunk honesty report regardless of exit code.
         # If the file is absent or corrupt, _fold_chunk_report increments
-        # reports_missing and logs a warning — it never raises.
-        _fold_chunk_report(status, _read_chunk_report(cache_dir))
+        # reports_missing and logs a warning — it never raises. D3: pass this
+        # range's own (range_from, range_to) so a STALE report left over from
+        # a prior/skipped range is detected and NOT folded in.
+        _fold_chunk_report(
+            status, _read_chunk_report(cache_dir),
+            expected_range=(range_from, range_to),
+        )
 
         if returncode != 0:
             err = f"Child build failed for {range_label} (exit code {returncode})"

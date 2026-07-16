@@ -408,12 +408,23 @@ def _make_chunk_report(
     days_failed: int,
     total_ticks: int,
     errors: list[str] | None = None,
+    *,
+    range_from: str = "2026-01-01",
+    range_to: str = "2026-01-31",
 ) -> dict:
-    """Build a minimal cache_build_report.json payload matching schema_version:1."""
+    """Build a minimal cache_build_report.json payload matching schema_version:1.
+
+    D3 (cribado-r2-sibling-paths, WU3): ``range_from``/``range_to`` default to
+    the historical hardcoded values for back-compat, but callers simulating a
+    MULTI-chunk aggregation must pass the REAL sub-range each report
+    represents — the driver's range-guard (``_fold_chunk_report``) now
+    rejects a report whose ``range`` does not match the chunk it was folded
+    for, treating it as a stale/mismatched report instead.
+    """
     return {
         "schema_version": 1,
         "generated_at": "2026-06-19T00:00:00+00:00",
-        "range": {"from": "2026-01-01", "to": "2026-01-31"},
+        "range": {"from": range_from, "to": range_to},
         "symbol": "btcusdt",
         "counters": {
             "days_attempted": days_attempted,
@@ -450,6 +461,8 @@ def test_driver_aggregates_honesty_counters_from_chunk_reports(tmp_path):
         days_failed=0,
         total_ticks=100_000,
         errors=[],
+        range_from="2026-01-01",
+        range_to="2026-01-31",
     )
     report_b = _make_chunk_report(
         days_attempted=28,
@@ -458,6 +471,8 @@ def test_driver_aggregates_honesty_counters_from_chunk_reports(tmp_path):
         days_failed=0,
         total_ticks=90_000,
         errors=["some_warning"],
+        range_from="2026-02-01",
+        range_to="2026-02-28",
     )
     chunk_reports = [report_a, report_b]
     call_count: list[int] = [0]
@@ -538,13 +553,16 @@ def test_driver_graceful_degradation_on_missing_and_corrupt_reports(tmp_path):
             # Chunk 1: writes a corrupt (unparseable) report
             report_path.write_text("{{not: valid: json", encoding="utf-8")
         else:
-            # Chunk 2: valid report
+            # Chunk 2: valid report — range MUST match this chunk's actual
+            # (range_from, range_to), or WU3's range-guard treats it as stale.
             valid = _make_chunk_report(
                 days_attempted=28,
                 days_cached=28,
                 days_skipped_missing_parquet=0,
                 days_failed=0,
                 total_ticks=50_000,
+                range_from=range_from,
+                range_to=range_to,
             )
             report_path.write_text(json.dumps(valid), encoding="utf-8")
         return 0
