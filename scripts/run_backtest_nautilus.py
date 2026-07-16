@@ -2794,6 +2794,38 @@ def main() -> None:
         getattr(strat, "funding_ambiguous_charged", 0) or 0
     )
     metrics["funding_total"] = _safe_float(getattr(strat, "funding_total", 0.0))
+    # JD PROMPT B F8: automatic reconciliation of the TWO independent funding
+    # tallies — the strategy's per-window counter (`funding_total`) vs the
+    # ledger sum of per-row `accrued_funding` (`total_funding`, computed in
+    # BacktestMetrics.calculate). Every accrued window lands on exactly one
+    # live row (partials carry it to the remainder leg), so these must agree up
+    # to float re-association noise. A larger gap means funding was lost or
+    # double-counted between the counter and the ledger — surface it instead of
+    # silently trusting either number. Deterministic (pure function of the two
+    # tallies), so it stays bit-exact across identical runs.
+    # RONDA 2 (JD PROMPT B F8): reconcile against the sum over ALL rows,
+    # including any still-OPEN row. `metrics["total_funding"]` sums only the
+    # OPEN-filtered `metrics_input_trades`, but the counter accrues on the live
+    # (open) holder too — so if a position is stuck OPEN at end of data (no EOD
+    # synthetic close), comparing against the filtered sum would flag a
+    # spurious mismatch. Summing over `all_trades` matches the counter's basis
+    # exactly; in the normal case (position closed/synthesized at EOD) it
+    # equals `total_funding`, so this is a no-op there.
+    _funding_counter = metrics["funding_total"]
+    _funding_ledger = sum(_safe_float(t.get("accrued_funding")) for t in all_trades)
+    _funding_recon_delta = _funding_counter - _funding_ledger
+    _funding_recon_tol = 1e-6 + 1e-6 * abs(_funding_counter)
+    metrics["funding_recon_delta"] = _funding_recon_delta
+    metrics["funding_reconciled"] = abs(_funding_recon_delta) <= _funding_recon_tol
+    if metrics["funding_modeled"] and not metrics["funding_reconciled"]:
+        logger.warning(
+            "[funding][reconcile] counter funding_total=%.8f vs ledger "
+            "total_funding=%.8f diverge by %.8f (> tol %.2e) — funding may be "
+            "lost/double-counted between the strategy counter and the trade "
+            "ledger; investigate before trusting this run's PnL.",
+            _funding_counter, _funding_ledger, _funding_recon_delta,
+            _funding_recon_tol,
+        )
     metrics["liq_guard_skips_funding_depleted"] = int(
         getattr(strat, "liq_guard_skips_funding_depleted", 0) or 0
     )
