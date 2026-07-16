@@ -303,6 +303,144 @@ def test_marker_provenance_check_skipped_when_not_opted_in():
     assert _marker_is_valid(marker, context) is True
 
 
+# ── A1 (cribado-r3-residual-seams) — per-artifact warmup/chunk provenance ──
+
+
+def _stamp_days_matching_provenance(
+    storage: CacheStorage,
+    context: _FakeContext,
+    *,
+    range_from: str,
+    range_to: str,
+    expected_warmup_days: int,
+    expected_chunk_days: int,
+    expected_warmup_before_from: int,
+) -> list[tuple[str, int, str]]:
+    """Save every save-day artifact stamped with metadata that EXACTLY
+    matches the recomputed chunk provenance — mirrors what
+    build_cache_nautilus.py stamps at save time (warmup_days=chunk_warmup_count,
+    chunk_start_day=chunk_days[0][0]). Returns [(day_str, wcount, chunk_start), ...]
+    for every save-day, in build order, so callers can pick one to corrupt."""
+    from backend_nautilus.backtest.cache_build_core import chunk_with_warmup, enumerate_days
+
+    days = enumerate_days(range_from, range_to)
+    chunks, wcounts = chunk_with_warmup(
+        days,
+        chunk_size=expected_chunk_days,
+        warmup=expected_warmup_days,
+        warmup_before_first=expected_warmup_before_from,
+        return_warmup_counts=True,
+    )
+    stamped: list[tuple[str, int, str]] = []
+    for chunk, wcount in zip(chunks, wcounts):
+        chunk_start = chunk[0][0]
+        for day_str, _ms in chunk[wcount:]:
+            key = CacheKey(
+                date=day_str, symbol=context.symbol, code_hash=context.code_hash,
+                actor_plan_hash=context.actor_plan_hash, execution_mode=context.execution_mode,
+                engine_order_hash=context.engine_order_hash,
+            )
+            storage.save(
+                DayCache(
+                    key=key, snapshots=[], total_ticks=0,
+                    metadata={"warmup_days": wcount, "chunk_start_day": chunk_start},
+                )
+            )
+            stamped.append((day_str, wcount, chunk_start))
+    return stamped
+
+
+def test_marker_invalid_when_one_artifact_warmup_provenance_overwritten(tmp_path: Path):
+    """A1: a marker whose top-level warmup_days/chunk_days/warmup_before_from
+    knobs match the request, but whose per-SAVE-DAY artifact metadata
+    (warmup_days/chunk_start_day) diverges from the recomputed chunk math for
+    even ONE day, must invalidate — simulates an out-of-band rebuild of a
+    single day under a different --warmup-days (CacheKey excludes warmup, so
+    the filename alone can't catch this)."""
+    context = _FakeContext()
+    storage = CacheStorage(tmp_path)
+    range_from, range_to = "2026-03-01", "2026-03-02"
+    expected_warmup_days = 60
+    expected_chunk_days = 2
+    expected_warmup_before_from = 60  # continuation sub-range: chunk 0 also warm
+
+    stamped = _stamp_days_matching_provenance(
+        storage, context,
+        range_from=range_from, range_to=range_to,
+        expected_warmup_days=expected_warmup_days,
+        expected_chunk_days=expected_chunk_days,
+        expected_warmup_before_from=expected_warmup_before_from,
+    )
+    assert stamped, "fixture setup produced zero save-days — test is vacuous"
+
+    # Overwrite ONE save-day artifact with mismatched warmup_days=0 —
+    # simulating an out-of-band single-day rebuild under a different warmup.
+    bad_day, _wcount, chunk_start = stamped[-1]
+    bad_key = CacheKey(
+        date=bad_day, symbol=context.symbol, code_hash=context.code_hash,
+        actor_plan_hash=context.actor_plan_hash, execution_mode=context.execution_mode,
+        engine_order_hash=context.engine_order_hash,
+    )
+    storage.save(
+        DayCache(
+            key=bad_key, snapshots=[], total_ticks=0,
+            metadata={"warmup_days": 0, "chunk_start_day": chunk_start},
+        )
+    )
+
+    marker = _valid_marker_v2(
+        context, warmup_days=expected_warmup_days, chunk_days=expected_chunk_days,
+        warmup_before_from=expected_warmup_before_from,
+    )
+    valid = _marker_is_valid(
+        marker, context,
+        cache_dir=tmp_path, range_from=range_from, range_to=range_to,
+        expected_warmup_days=expected_warmup_days,
+        expected_chunk_days=expected_chunk_days,
+        expected_warmup_before_from=expected_warmup_before_from,
+    )
+    assert valid is False, (
+        "A marker whose top-level knobs match but whose per-artifact "
+        "warmup provenance diverges for even one save-day must invalidate — "
+        "an out-of-band per-day overwrite must not be silently trusted."
+    )
+
+
+def test_marker_valid_when_all_artifacts_match_provenance(tmp_path: Path):
+    """A1 happy-path / no-false-invalidate guard: every save-day artifact's
+    stored warmup_days/chunk_start_day matches the recomputed chunk values —
+    must stay valid (the new per-artifact check must not spuriously
+    invalidate a correctly-built marker)."""
+    context = _FakeContext()
+    storage = CacheStorage(tmp_path)
+    range_from, range_to = "2026-03-01", "2026-03-02"
+    expected_warmup_days = 60
+    expected_chunk_days = 2
+    expected_warmup_before_from = 60
+
+    stamped = _stamp_days_matching_provenance(
+        storage, context,
+        range_from=range_from, range_to=range_to,
+        expected_warmup_days=expected_warmup_days,
+        expected_chunk_days=expected_chunk_days,
+        expected_warmup_before_from=expected_warmup_before_from,
+    )
+    assert stamped, "fixture setup produced zero save-days — test is vacuous"
+
+    marker = _valid_marker_v2(
+        context, warmup_days=expected_warmup_days, chunk_days=expected_chunk_days,
+        warmup_before_from=expected_warmup_before_from,
+    )
+    valid = _marker_is_valid(
+        marker, context,
+        cache_dir=tmp_path, range_from=range_from, range_to=range_to,
+        expected_warmup_days=expected_warmup_days,
+        expected_chunk_days=expected_chunk_days,
+        expected_warmup_before_from=expected_warmup_before_from,
+    )
+    assert valid is True
+
+
 # ── 4.2/4.3 — range alignment validation (CR-6) ────────────────────────────
 
 
@@ -613,6 +751,103 @@ def test_cli_help_lists_allow_vacuous_flag():
         capture_output=True, text=True, timeout=30,
     )
     assert "--allow-vacuous" in result.stdout
+
+
+# ── JD-R3 FIX 1 (cribado-r3-residual-seams): --allow-vacuous forwarded to
+# ── the driver's OWN --spot-check stage, not just to the child build ───────
+# WU6/B5 added a non-vacuity guard inside spot_check_day_against_fresh
+# (cache_verify.py SpotCheckError when both lanes are empty). Without
+# forwarding allow_vacuous from args into that call, a legit data-gap sample
+# day permanently hard-fails --spot-check with no escape hatch.
+
+
+def test_run_verify_gate_forwards_allow_vacuous_true_to_spot_check(monkeypatch):
+    from scripts.build_cache_range_driver import _run_verify_gate
+
+    captured_kwargs: dict = {}
+
+    def _fake_check_coverage(**_kwargs):
+        result = MagicMock()
+        result.uncovered_dates = []
+        return result
+
+    def _fake_spot_check(**kwargs):
+        captured_kwargs.update(kwargs)
+        # Simulate the real 0-vs-0 vacuous case: with allow_vacuous=True this
+        # must NOT raise.
+
+    monkeypatch.setattr(
+        "scripts.build_cache_range_driver.check_nautilus_cache_coverage",
+        _fake_check_coverage,
+    )
+    monkeypatch.setattr(
+        "backend_nautilus.backtest.cache_verify.spot_check_day_against_fresh",
+        _fake_spot_check,
+    )
+
+    args = argparse.Namespace(
+        symbol="btcusdt",
+        spot_check=True,
+        data_dir="C:/fake/data",
+        allow_vacuous=True,
+    )
+
+    ok, err = _run_verify_gate(
+        cache_dir=Path("C:/fake/cache"),
+        range_from="2026-03-01",
+        range_to="2026-03-05",
+        context=MagicMock(),
+        args=args,
+    )
+
+    assert ok is True, f"expected success with allow_vacuous forwarded, got err={err}"
+    assert captured_kwargs.get("allow_vacuous") is True, (
+        f"_run_verify_gate did not forward allow_vacuous=True to "
+        f"spot_check_day_against_fresh: {captured_kwargs}"
+    )
+
+
+def test_run_verify_gate_defaults_allow_vacuous_false_when_absent(monkeypatch):
+    """Back-compat: an args namespace without allow_vacuous (e.g. an older
+    programmatic caller) must forward False, not crash with AttributeError."""
+    from scripts.build_cache_range_driver import _run_verify_gate
+
+    captured_kwargs: dict = {}
+
+    def _fake_check_coverage(**_kwargs):
+        result = MagicMock()
+        result.uncovered_dates = []
+        return result
+
+    def _fake_spot_check(**kwargs):
+        captured_kwargs.update(kwargs)
+
+    monkeypatch.setattr(
+        "scripts.build_cache_range_driver.check_nautilus_cache_coverage",
+        _fake_check_coverage,
+    )
+    monkeypatch.setattr(
+        "backend_nautilus.backtest.cache_verify.spot_check_day_against_fresh",
+        _fake_spot_check,
+    )
+
+    args = argparse.Namespace(
+        symbol="btcusdt",
+        spot_check=True,
+        data_dir="C:/fake/data",
+        # allow_vacuous deliberately omitted
+    )
+
+    ok, err = _run_verify_gate(
+        cache_dir=Path("C:/fake/cache"),
+        range_from="2026-03-01",
+        range_to="2026-03-05",
+        context=MagicMock(),
+        args=args,
+    )
+
+    assert ok is True
+    assert captured_kwargs.get("allow_vacuous") is False
 
 
 # ── D3 (cribado-r2-sibling-paths, WU3): range-guard the honesty fold ───────

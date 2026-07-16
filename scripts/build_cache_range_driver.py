@@ -197,7 +197,12 @@ def parse_args() -> argparse.Namespace:
             "day/strategy(ies) that legitimately book no trades has NO way "
             "to proceed -- and this multiplies per sub-range since the "
             "driver runs one child build per sub-range. Only meaningful when "
-            "--verify-parity is also passed. Default OFF."
+            "--verify-parity is also passed. ALSO (JD-R3 FIX 1, "
+            "cribado-r3-residual-seams): acknowledges a vacuous --spot-check "
+            "sample day (0 snapshots in both the fresh and cached lane) at "
+            "the driver's own verify-gate stage -- without this, a legit "
+            "data-gap sample day permanently hard-fails --spot-check with no "
+            "escape hatch. Default OFF."
         ),
     )
     p.add_argument("--verbose", "-v", action="store_true")
@@ -365,6 +370,57 @@ def _marker_is_valid(
     from backend_nautilus.backtest.cache import CacheKey, CacheStorage, is_dead_day
 
     storage = CacheStorage(Path(cache_dir))
+
+    # A1 (cribado-r3-residual-seams): when the caller opted into the warmup
+    # provenance check (expected_warmup_days is not None — same opt-in switch
+    # as the marker-level knob compare above), recompute the SAME chunking
+    # the child build used (chunk_with_warmup/enumerate_days, imported from
+    # cache_build_core — never edited, only imported) and, for every
+    # SAVE-day, compare its stored artifact metadata (warmup_days,
+    # chunk_start_day) against the recomputed per-chunk expected values —
+    # inline, off the SAME single storage.load() this function already does
+    # (no second read introduced; day_cached_with_matching_warmup is
+    # deliberately NOT called here — it does exists()+_is_corrupt()+
+    # load_metadata_only()+load(), reintroducing the double/triple read
+    # WU-R2-FIX4 (below) already collapsed into one).
+    #
+    # Correctness: the union of chunk[wcount:] across all chunks equals
+    # every day in [range_from, range_to] — chunk i>=1's warmup prefix is
+    # made of SAVE-days from chunk i-1 (already covered when that earlier
+    # chunk's own chunk[wcount:] slice was walked), and chunk 0's
+    # warmup_before_first prefix (continuation sub-ranges only) is dated
+    # BEFORE range_from and was never saved by this range's build. So this
+    # loop covers exactly the same day set as the flat calendar loop below,
+    # with a single load per save-day, plus per-artifact provenance.
+    if expected_warmup_days is not None:
+        from backend_nautilus.backtest.cache_build_core import (
+            chunk_with_warmup,
+            enumerate_days,
+        )
+
+        days = enumerate_days(range_from, range_to)
+        chunks, wcounts = chunk_with_warmup(
+            days,
+            chunk_size=expected_chunk_days,
+            warmup=expected_warmup_days,
+            warmup_before_first=(expected_warmup_before_from or 0),
+            return_warmup_counts=True,
+        )
+        for chunk, wcount in zip(chunks, wcounts):
+            chunk_start = chunk[0][0]
+            for day_str, _ms in chunk[wcount:]:  # save-days only
+                key = CacheKey.from_context(context, date=day_str)
+                day = storage.load(key)  # ONE read (WU-R2-FIX4 perf preserved)
+                if day is None or is_dead_day(day.snapshots):
+                    return False
+                if day.metadata.get("warmup_days") != wcount:
+                    return False
+                if day.metadata.get("chunk_start_day") != chunk_start:
+                    return False
+        return True
+
+    # expected_warmup_days is None: hash(+coverage-only) back-compat caller —
+    # keep the CURRENT flat calendar loop UNCHANGED.
     start = datetime.strptime(range_from, "%Y-%m-%d").replace(tzinfo=timezone.utc)
     end = datetime.strptime(range_to, "%Y-%m-%d").replace(tzinfo=timezone.utc)
     current = start
@@ -648,12 +704,20 @@ def _run_verify_gate(
 
         data_dir = Path(getattr(args, "data_dir", PROJECT_ROOT + "/data"))
         try:
+            # JD-R3 FIX 1 (cribado-r3-residual-seams): forward allow_vacuous
+            # to the driver's OWN --spot-check sample day, not only to the
+            # child build's --verify-parity canary (see the --allow-vacuous
+            # cmd forwarding above in _run_child_build). Without this, WU6's
+            # non-vacuity SpotCheckError (cache_verify.py) fires on a legit
+            # data-gap sample day with NO way to acknowledge it — every
+            # relaunch would re-fail the range permanently.
             spot_check_day_against_fresh(
                 cache_dir=cache_dir,
                 day=sample_day,
                 context=context,
                 data_dir=data_dir,
                 symbol=getattr(args, "symbol", "btcusdt"),
+                allow_vacuous=getattr(args, "allow_vacuous", False),
             )
         except SpotCheckError as exc:
             return (False, f"Spot-check failed for {sample_day}: {exc}")

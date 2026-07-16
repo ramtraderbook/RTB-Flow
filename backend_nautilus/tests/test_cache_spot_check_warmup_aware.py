@@ -364,6 +364,128 @@ class TestSpotCheckMetadataReading:
             )
 
 
+# ── B5 (cribado-r3-residual-seams) — spot-check non-vacuity guard ─────────────
+
+
+class TestSpotCheckNonVacuityGuard:
+    """Mirrors the canary's C1 fail-loud/explicit-opt-out pattern
+    (build_cache_nautilus.py::_run_parity_canary): an empty-vs-empty spot-
+    check comparison always trivially "passes" _compare_snapshots_or_raise —
+    that is NOT a real fidelity proof, it just means neither lane produced
+    anything.
+
+    Requires a REAL fresh Nautilus replay (via _build_parity_engine) so the
+    guard-placement proof runs AFTER fresh_snaps is actually populated by
+    the engine — trade ticks are real and non-empty (so
+    ``BacktestEngine.run()`` has real data to process, avoiding an unrelated
+    "'data' collection was empty" error), but ``bars_from_df`` is
+    monkeypatched to return zero bars for this call only, so
+    ``BarSnapshotActor.on_bar`` never fires and ``fresh_snaps`` stays
+    genuinely empty — simulating a day whose ticks exist but never cross a
+    5m bar boundary (a real, if rare, data-gap shape)."""
+
+    @staticmethod
+    def _write_real_aggtrades(path: Path) -> None:
+        import pandas as pd
+
+        rows = [
+            {"timestamp": 1_000, "price": 68000.0, "quantity": 0.01, "is_buyer_maker": False},
+            {"timestamp": 2_000, "price": 68005.0, "quantity": 0.02, "is_buyer_maker": True},
+        ]
+        path.parent.mkdir(parents=True, exist_ok=True)
+        pd.DataFrame(rows).to_parquet(path)
+
+    @staticmethod
+    def _fake_bars_15m_only(df, instrument):
+        """Feed exactly ONE bar of a bar_type BarSnapshotActor never
+        subscribes to (it only subscribes to 5m/4h/1D — see
+        bar_snapshot_actor.py::on_start). engine.add_data() rejects an
+        empty list outright ("'data' collection was empty"), so this must
+        stay non-empty; a 15m-only bar satisfies that while guaranteeing
+        on_bar() never fires for this actor — fresh_snaps stays genuinely
+        empty via a REAL engine.run(), not a faked return value."""
+        from nautilus_trader.model.data import Bar, BarSpecification, BarType
+        from nautilus_trader.model.enums import BarAggregation, PriceType
+
+        bar_type = BarType(instrument.id, BarSpecification(15, BarAggregation.MINUTE, PriceType.LAST))
+        bar = Bar(
+            bar_type=bar_type,
+            open=instrument.make_price(68000.0),
+            high=instrument.make_price(68005.0),
+            low=instrument.make_price(68000.0),
+            close=instrument.make_price(68005.0),
+            volume=instrument.make_qty(0.03),
+            ts_event=900_000_000_000,
+            ts_init=900_000_000_000,
+        )
+        return [bar]
+
+    def _setup_vacuous_day(self, tmp_path, monkeypatch):
+        from backend_nautilus.backtest.cache import CacheContext, CacheKey, CacheStorage, DayCache
+
+        # A bar exists (satisfies engine.add_data's non-empty requirement)
+        # but of a bar_type BarSnapshotActor never subscribes to — so
+        # on_bar() never fires and fresh_snaps stays genuinely empty via a
+        # REAL engine.run(), while trade ticks stay real/non-empty too.
+        monkeypatch.setattr(
+            "backend_nautilus.data.catalog_helpers.bars_from_df",
+            self._fake_bars_15m_only,
+        )
+
+        day = "2026-03-20"
+        ctx = CacheContext(
+            symbol="btcusdt",
+            code_hash="aaa",
+            actor_plan_hash="bbb",
+            execution_mode="compat_fixed_slippage",
+            engine_order_hash="ccc",
+            actor_plan=None,
+        )
+        cache_dir = tmp_path / "cache"
+        data_dir = tmp_path / "data"
+        self._write_real_aggtrades(data_dir / "btcusdt" / "aggTrades" / f"{day}.parquet")
+
+        storage = CacheStorage(cache_dir)
+        key = CacheKey(
+            date=day,
+            symbol=ctx.symbol,
+            code_hash=ctx.code_hash,
+            actor_plan_hash=ctx.actor_plan_hash,
+            execution_mode=ctx.execution_mode,
+            engine_order_hash=ctx.engine_order_hash,
+        )
+        # Legit-empty cached artifact (0 snapshots — a genuine data-gap day,
+        # NOT dead per is_dead_day's own count-based discriminator).
+        storage.save(
+            DayCache(
+                key=key, snapshots=[], total_ticks=0,
+                metadata={"warmup_days": 0, "chunk_start_day": day},
+            )
+        )
+        return day, ctx, cache_dir, data_dir
+
+    def test_spot_check_raises_vacuous_when_both_lanes_zero_snapshots(self, tmp_path, monkeypatch) -> None:
+        from backend_nautilus.backtest.cache_verify import SpotCheckError, spot_check_day_against_fresh
+
+        day, ctx, cache_dir, data_dir = self._setup_vacuous_day(tmp_path, monkeypatch)
+
+        with pytest.raises(SpotCheckError, match="VACUOUS"):
+            spot_check_day_against_fresh(
+                cache_dir=cache_dir, day=day, context=ctx, data_dir=data_dir,
+            )
+
+    def test_spot_check_allow_vacuous_true_permits_empty_day(self, tmp_path, monkeypatch) -> None:
+        from backend_nautilus.backtest.cache_verify import spot_check_day_against_fresh
+
+        day, ctx, cache_dir, data_dir = self._setup_vacuous_day(tmp_path, monkeypatch)
+
+        # Must NOT raise.
+        spot_check_day_against_fresh(
+            cache_dir=cache_dir, day=day, context=ctx, data_dir=data_dir,
+            allow_vacuous=True,
+        )
+
+
 # ── group 4: driver wiring ────────────────────────────────────────────────────
 
 class TestDriverVerifyGateWiring:

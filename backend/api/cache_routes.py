@@ -731,6 +731,12 @@ async def nautilus_cache_status(
 
     Safe to call from system Python (classification does not require
     nautilus_trader at runtime).
+
+    B4 (cribado-r3-residual-seams): every response branch carries
+    ``"coverage_method": "filename_estimate"`` — an explicit honesty label
+    (no behavior/perf change) so a caller can never mistake this
+    filename-only classification for the content-verified coverage that
+    ``check_nautilus_cache_coverage`` provides.
     """
     cache_dir = _nautilus_cache_dir()
 
@@ -750,6 +756,7 @@ async def nautilus_cache_status(
             "uncovered_dates": [],
             "build_command": "",
             "has_full_coverage": False,
+            "coverage_method": "filename_estimate",
             **rich,
         }
     except Exception as exc:
@@ -767,6 +774,7 @@ async def nautilus_cache_status(
             "uncovered_dates": [],
             "build_command": "",
             "has_full_coverage": False,
+            "coverage_method": "filename_estimate",
             **rich,
         }
 
@@ -785,6 +793,7 @@ async def nautilus_cache_status(
             "uncovered_dates": [],
             "build_command": "",
             "has_full_coverage": False,
+            "coverage_method": "filename_estimate",
             **rich,
         }
 
@@ -822,5 +831,6 @@ async def nautilus_cache_status(
             "execution_mode": context.execution_mode,
         },
         "nautilus_available": True,
+        "coverage_method": "filename_estimate",
         **rich,
     }

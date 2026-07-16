@@ -163,3 +163,117 @@ def test_benchmark_determinism_stub_passes(tmp_path):
     det = report.get("determinism")
     assert det is not None, "determinism block must be present"
     assert det.get("passed") is True, f"determinism must pass with stub: {det}"
+
+
+# ---------------------------------------------------------------------------
+# B2 (cribado-r3-residual-seams) — _discover_cache_dates drops dead-but-
+# readable days that are otherwise hash-valid.
+# ---------------------------------------------------------------------------
+
+
+def _save_real_day(cache_dir: Path, date: str, *, dead: bool):
+    """Save a hash-VALID (real code_hash/actor_plan_hash/engine_order_hash)
+    day artifact via the canonical CacheStorage — either genuinely alive
+    (one real value) or dead-but-readable (bars closed, every value empty)."""
+    from backend_nautilus.backtest.cache import (
+        CacheKey,
+        CacheStorage,
+        DayCache,
+        RegistrySnapshot,
+        resolve_nautilus_cache_context,
+    )
+
+    ctx = resolve_nautilus_cache_context(symbol="btcusdt", execution_mode="compat_fixed_slippage")
+    key = CacheKey.from_context(ctx, date=date)
+    storage = CacheStorage(cache_dir)
+    if dead:
+        snapshots = [
+            RegistrySnapshot(timestamp_ms=1000, values={}, metadata={}),
+            RegistrySnapshot(timestamp_ms=2000, values={"vwap_daily": None}, metadata={}),
+        ]
+    else:
+        snapshots = [
+            RegistrySnapshot(timestamp_ms=1000, values={"vwap_daily": 95000.0}, metadata={}),
+        ]
+    storage.save(DayCache(key=key, snapshots=snapshots, total_ticks=10))
+    return storage, ctx
+
+
+def test_discover_cache_dates_excludes_dead_but_readable_day(tmp_path):
+    cache_dir = tmp_path / "cache"
+    cache_dir.mkdir()
+    _save_real_day(cache_dir, "2026-05-01", dead=False)
+    _save_real_day(cache_dir, "2026-05-02", dead=True)
+
+    dates = bm._discover_cache_dates(cache_dir)
+
+    assert dates == ["2026-05-01"], (
+        f"Dead-but-readable day 2026-05-02 must be excluded from discovery, got: {dates}"
+    )
+
+
+def test_discover_cache_dates_includes_healthy_day(tmp_path):
+    """Regression: a genuinely alive, hash-valid day must still be discovered."""
+    cache_dir = tmp_path / "cache"
+    cache_dir.mkdir()
+    _save_real_day(cache_dir, "2026-05-03", dead=False)
+
+    dates = bm._discover_cache_dates(cache_dir)
+
+    assert dates == ["2026-05-03"]
+
+
+# ---------------------------------------------------------------------------
+# JD-R3 FIX 2 (cribado-r3-residual-seams) — the B2 dead-day filter must NOT
+# be silently bypassed by the broad except: Exception: pass around it. A
+# load()/is_dead_day() error on one date must drop only that date, never
+# fall through to the dead-including filename-glob fallback.
+# ---------------------------------------------------------------------------
+
+
+def test_discover_cache_dates_load_error_drops_date_without_dead_fallback(tmp_path, monkeypatch):
+    """If storage.load() raises for one hash-valid date, that date must be
+    DROPPED — not silently re-included (along with unrelated fallback-only
+    filenames) via the dead-including filename-glob fallback path."""
+    cache_dir = tmp_path / "cache"
+    cache_dir.mkdir()
+    _save_real_day(cache_dir, "2026-05-01", dead=False)
+    _save_real_day(cache_dir, "2026-05-02", dead=False)
+    # Fallback trap: a plain-filename artifact that only the glob fallback
+    # would surface. If the broad except silently swallows the load() error
+    # below and falls through to the glob, this date leaks back in.
+    (cache_dir / "2026-05-09.pkl.gz").write_bytes(b"fallback-trap-not-hash-keyed")
+
+    from backend_nautilus.backtest.cache import CacheStorage
+
+    orig_load = CacheStorage.load
+
+    def _flaky_load(self, key):
+        if key.date == "2026-05-02":
+            raise RuntimeError("simulated corrupt read")
+        return orig_load(self, key)
+
+    monkeypatch.setattr(CacheStorage, "load", _flaky_load)
+
+    dates = bm._discover_cache_dates(cache_dir)
+
+    assert dates == ["2026-05-01"], (
+        f"A load() error on one date must drop only that date, not fall "
+        f"back to the dead-including filename-glob path: {dates}"
+    )
+
+
+def test_discover_cache_dates_all_dead_returns_empty_not_fallback(tmp_path):
+    """When every hash-valid date is dead, discovery must return [] — NOT
+    fall through to the plain filename-glob fallback (which would silently
+    re-include the dead dates the B2 gate exists to exclude, plus any
+    unrelated fallback-only filenames)."""
+    cache_dir = tmp_path / "cache"
+    cache_dir.mkdir()
+    _save_real_day(cache_dir, "2026-05-01", dead=True)
+    _save_real_day(cache_dir, "2026-05-02", dead=True)
+    (cache_dir / "2026-05-09.pkl.gz").write_bytes(b"fallback-trap-not-hash-keyed")
+
+    dates = bm._discover_cache_dates(cache_dir)
+
+    assert dates == [], f"all-dead case must return [] not fallback: {dates}"

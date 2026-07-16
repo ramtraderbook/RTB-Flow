@@ -50,9 +50,21 @@ def _resolve_context():
     return resolve_nautilus_cache_context(symbol="btcusdt", execution_mode="compat_fixed_slippage")
 
 
-def _write_day_artifacts_for_range(cache_dir: Path, context, range_from: str, range_to: str) -> None:
-    """Write a minimal readable per-day cache artifact for every day in
-    [range_from, range_to] under *context*.
+def _write_day_artifacts_for_range(
+    cache_dir: Path,
+    context,
+    range_from: str,
+    range_to: str,
+    *,
+    warmup_days: int = 60,
+    chunk_days: int = 30,
+    warmup_before_from: int = 0,
+) -> None:
+    """Write a minimal readable per-day cache artifact for every SAVE-day in
+    [range_from, range_to] under *context*, stamped with the SAME
+    warmup_days/chunk_start_day provenance metadata a real build_cache_nautilus.py
+    run would stamp for these driver knobs (mirrors chunk_warmup_count /
+    chunk_days[0][0] there).
 
     WU4 (JD round-1, CR-2 MODIFIED): ``_marker_is_valid`` no longer trusts a
     done-marker's hashes alone — it also re-checks that every day artifact
@@ -60,21 +72,37 @@ def _write_day_artifacts_for_range(cache_dir: Path, context, range_from: str, ra
     (``build_cache_range_driver.py`` ``_marker_is_valid`` docstring). A test
     that wants a marker to be treated as VALID (and the range SKIPPED) must
     therefore also populate real per-day artifacts, not just the marker file.
-    """
-    from datetime import datetime, timedelta, timezone as _tz
 
+    A1 (cribado-r3-residual-seams): ``run_driver()``'s skip-check always
+    opts into the per-artifact provenance check (``expected_warmup_days``
+    is never None there), so a fixture that wants the marker to stay VALID
+    must ALSO stamp each save-day artifact's metadata to match the
+    recomputed chunk provenance — an artifact with no/mismatched metadata
+    now correctly fails the (stricter, fail-safe) check.
+    """
     from backend_nautilus.backtest.cache import CacheKey, CacheStorage, DayCache, RegistrySnapshot
+    from backend_nautilus.backtest.cache_build_core import chunk_with_warmup, enumerate_days
 
     storage = CacheStorage(cache_dir)
-    start = datetime.strptime(range_from, "%Y-%m-%d").replace(tzinfo=_tz.utc)
-    end = datetime.strptime(range_to, "%Y-%m-%d").replace(tzinfo=_tz.utc)
-    current = start
-    while current <= end:
-        date_str = current.strftime("%Y-%m-%d")
-        key = CacheKey.from_context(context, date=date_str)
-        snaps = [RegistrySnapshot(timestamp_ms=int(current.timestamp() * 1000), values={"x": 1.0})]
-        storage.save(DayCache(key=key, snapshots=snaps, total_ticks=10))
-        current += timedelta(days=1)
+    days = enumerate_days(range_from, range_to)
+    chunks, wcounts = chunk_with_warmup(
+        days,
+        chunk_size=chunk_days,
+        warmup=warmup_days,
+        warmup_before_first=warmup_before_from,
+        return_warmup_counts=True,
+    )
+    for chunk, wcount in zip(chunks, wcounts):
+        chunk_start = chunk[0][0]
+        for day_str, ms in chunk[wcount:]:  # save-days only
+            key = CacheKey.from_context(context, date=day_str)
+            snaps = [RegistrySnapshot(timestamp_ms=ms, values={"x": 1.0})]
+            storage.save(
+                DayCache(
+                    key=key, snapshots=snaps, total_ticks=10,
+                    metadata={"warmup_days": wcount, "chunk_start_day": chunk_start},
+                )
+            )
 
 
 def _write_valid_marker(
