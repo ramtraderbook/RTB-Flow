@@ -490,6 +490,7 @@ def spot_check_day_against_fresh(
     symbol: str = "btcusdt",
     strategies_dir: str | None = None,
     tolerance: float = 0.0,
+    allow_vacuous: bool = False,
 ) -> None:
     """Compare cached indicator values for one day against a fresh Nautilus replay.
 
@@ -540,10 +541,21 @@ def spot_check_day_against_fresh(
         tolerance: Float comparison tolerance.  Default ``0.0`` enforces bit-equality
             (same float representation).  Use a small positive value only for tests
             that cannot achieve true bit-equality.
+        allow_vacuous: B5 (cribado-r3-residual-seams). When both the fresh
+            replay AND the cached artifact produce ZERO snapshots, this is
+            ambiguous: it could be a legit data-gap day (no 5m bar closed —
+            both lanes correctly agree on nothing) OR a silently broken
+            replay/cache path that trivially "passes" by comparing empty to
+            empty. Default ``False`` fails loud (``SpotCheckError``) on this
+            vacuous case; pass ``True`` to explicitly acknowledge a genuine
+            empty-gap day and proceed. Mirrors the canary's non-vacuity gate
+            (``build_cache_nautilus.py`` ``_run_parity_canary``: ``if
+            total_entries == 0 and not allow_vacuous: raise ...``).
 
     Raises:
         SpotCheckError: When the cached and fresh snapshots differ in count, timestamp,
-            or any indicator value; also raised for missing cache or missing parquet.
+            or any indicator value; also raised for missing cache or missing parquet,
+            or (unless ``allow_vacuous=True``) for a vacuous 0-vs-0 comparison.
     """
     import pandas as pd
 
@@ -705,6 +717,20 @@ def spot_check_day_against_fresh(
 
         fresh_snaps: list[dict] = snapper.snapshots
         cached_snaps = day_cache.snapshots
+
+        # ── Non-vacuity guard (B5, cribado-r3-residual-seams) ──────────────────
+        # Mirrors the canary's C1 fail-loud/explicit-opt-out pattern
+        # (build_cache_nautilus.py::_run_parity_canary). An empty-vs-empty
+        # comparison always "passes" _compare_snapshots_or_raise trivially —
+        # that is NOT a real spot-check pass, it just means neither lane
+        # produced anything.
+        if not fresh_snaps and not cached_snaps and not allow_vacuous:
+            raise SpotCheckError(
+                f"spot-check VACUOUS: 0 snapshots both lanes for {day} — "
+                "empty-vs-empty is not a spot-check pass. Pick a day with bars, "
+                "or pass allow_vacuous=True to acknowledge a legit data-gap day.",
+                day=day,
+            )
 
         # ── Comparison ───────────────────────────────────────────────────────
         _compare_snapshots_or_raise(fresh_snaps, cached_snaps, day=day, tolerance=tolerance)
