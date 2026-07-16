@@ -46,6 +46,30 @@ def _valid_marker(context: _FakeContext) -> dict:
     }
 
 
+def _valid_marker_v2(
+    context: _FakeContext,
+    *,
+    warmup_days: int = 60,
+    chunk_days: int = 30,
+    warmup_before_from: int = 0,
+) -> dict:
+    """WU12 (cribado-r2-sibling-paths, A1) — a marker carrying the full v2
+    provenance schema (schema_version + warmup_days/chunk_days/
+    warmup_before_from), used by tests that opt INTO the provenance check
+    via ``expected_warmup_days=``."""
+    return {
+        "schema_version": 2,
+        "code_hash": context.code_hash,
+        "actor_plan_hash": context.actor_plan_hash,
+        "engine_order_hash": context.engine_order_hash,
+        "date_from": "2026-03-01",
+        "date_to": "2026-03-02",
+        "warmup_days": warmup_days,
+        "chunk_days": chunk_days,
+        "warmup_before_from": warmup_before_from,
+    }
+
+
 def _save_day(storage: CacheStorage, context: _FakeContext, date: str) -> CacheKey:
     key = CacheKey(
         date=date,
@@ -141,6 +165,81 @@ def test_marker_invalid_when_hashes_mismatch_even_with_full_coverage(tmp_path: P
 def test_marker_none_is_invalid():
     context = _FakeContext()
     assert _marker_is_valid(None, context) is False
+
+
+# ── WU12 (cribado-r2-sibling-paths, A1) — marker warmup/chunk/continuation
+# ── provenance ──────────────────────────────────────────────────────────────
+
+
+def test_marker_valid_v2_when_provenance_matches():
+    """Sanity: a v2 marker whose provenance matches the request is valid —
+    the positive path of the new opt-in check must not regress into
+    always-rebuilding."""
+    context = _FakeContext()
+    marker = _valid_marker_v2(context, warmup_days=60, chunk_days=30, warmup_before_from=0)
+    valid = _marker_is_valid(
+        marker, context,
+        expected_warmup_days=60, expected_chunk_days=30, expected_warmup_before_from=0,
+    )
+    assert valid is True
+
+
+def test_marker_invalid_when_warmup_days_mismatch():
+    """A marker built under warmup_days=14 must NOT satisfy a relaunch
+    requesting warmup_days=60 — same artifact-identity guarantee A2 already
+    gives per-day, at the range-marker level."""
+    context = _FakeContext()
+    marker = _valid_marker_v2(context, warmup_days=14, chunk_days=30, warmup_before_from=0)
+    valid = _marker_is_valid(
+        marker, context,
+        expected_warmup_days=60, expected_chunk_days=30, expected_warmup_before_from=0,
+    )
+    assert valid is False
+
+
+def test_marker_invalid_when_chunk_days_mismatch():
+    context = _FakeContext()
+    marker = _valid_marker_v2(context, warmup_days=60, chunk_days=15, warmup_before_from=0)
+    valid = _marker_is_valid(
+        marker, context,
+        expected_warmup_days=60, expected_chunk_days=30, expected_warmup_before_from=0,
+    )
+    assert valid is False
+
+
+def test_marker_invalid_when_warmup_before_from_mismatch():
+    """A continuation sub-range's marker must record the ACTUAL
+    --warmup-before-from the driver passed — a relaunch that would compute a
+    different value (e.g. a different --warmup-days) must not skip it."""
+    context = _FakeContext()
+    marker = _valid_marker_v2(context, warmup_days=60, chunk_days=30, warmup_before_from=60)
+    valid = _marker_is_valid(
+        marker, context,
+        expected_warmup_days=60, expected_chunk_days=30, expected_warmup_before_from=0,
+    )
+    assert valid is False
+
+
+def test_marker_invalid_when_schema_version_is_v1():
+    """An OLD v1 marker (written before WU12, missing all provenance fields)
+    must ALWAYS fail the opt-in provenance check — fail-safe: a marker whose
+    warmup provenance we cannot confirm is rebuilt, never silently trusted."""
+    context = _FakeContext()
+    marker = _valid_marker(context)  # schema_version: 1, no warmup/chunk fields
+    valid = _marker_is_valid(
+        marker, context,
+        expected_warmup_days=60, expected_chunk_days=30, expected_warmup_before_from=0,
+    )
+    assert valid is False
+
+
+def test_marker_provenance_check_skipped_when_not_opted_in():
+    """Back-compat: omitting expected_warmup_days (and its siblings) skips
+    the provenance check entirely — an old v1 marker (hash-only) is still
+    valid for a caller that never opts into A1."""
+    context = _FakeContext()
+    marker = _valid_marker(context)
+    assert _marker_is_valid(marker, context) is True
 
 
 # ── 4.2/4.3 — range alignment validation (CR-6) ────────────────────────────

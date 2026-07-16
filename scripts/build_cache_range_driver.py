@@ -75,7 +75,12 @@ _log = logging.getLogger(__name__)
 # v2: adds honesty_counters (R3 aggregation from per-chunk cache_build_report.json).
 _STATUS_SCHEMA_VERSION = 2
 # Done-marker schema version.
-_MARKER_SCHEMA_VERSION = 1
+# v2 (WU12, cribado-r2-sibling-paths, A1): adds warmup_days/chunk_days/
+# warmup_before_from provenance fields to marker_data. Bumped so every v1
+# marker (written before this WU) auto-invalidates on relaunch — fail-safe:
+# a marker whose warmup provenance we cannot confirm is rebuilt, never
+# silently trusted.
+_MARKER_SCHEMA_VERSION = 2
 
 
 class RangeUnalignedError(RuntimeError):
@@ -275,10 +280,17 @@ def _marker_is_valid(
     cache_dir: Path | None = None,
     range_from: str | None = None,
     range_to: str | None = None,
+    expected_warmup_days: int | None = None,
+    expected_chunk_days: int | None = None,
+    expected_warmup_before_from: int | None = None,
 ) -> bool:
     """Return True when *marker* exists, all three hashes match *context*, AND
     (WU4, cribado-cache-hardening, CR-2 MODIFIED) every day artifact the
-    marker's range references still exists in storage and is readable.
+    marker's range references still exists in storage and is readable, AND
+    (WU12, cribado-r2-sibling-paths, A1) — when opted into via
+    ``expected_warmup_days`` — the marker's stored ``schema_version``/
+    ``warmup_days``/``chunk_days``/``warmup_before_from`` provenance fields
+    match the CURRENTLY REQUESTED driver knobs.
 
     Previously, marker validity was based SOLELY on the three hashes — a
     marker could be "valid" while the actual per-day ``.pkl.gz`` artifacts it
@@ -295,6 +307,23 @@ def _marker_is_valid(
     back-compat with any other caller that only wants the hash-only check —
     when any of the three is omitted, the day-artifact coverage check is
     skipped entirely and behavior is identical to the pre-WU4 function.
+
+    WU12 (A1) — warmup/chunk/continuation provenance: a sub-range's marker is
+    written by a SINGLE child invocation with ONE ``--warmup-days``/
+    ``--chunk-days`` (and, for a continuation sub-range,
+    ``--warmup-before-from``). Two driver runs over the SAME date range but
+    DIFFERENT ``--warmup-days`` must NOT treat each other's markers as valid
+    — the cached artifacts they reference were built with different warmup
+    provenance (mirrors cache-key-integrity's "Warmup Days Are Part of Cache
+    Artifact Identity", already enforced per-day by A2's shared predicate;
+    this is the range-marker-level counterpart). ``expected_warmup_days`` is
+    the opt-in switch (mirrors the ``cache_dir``/``range_from``/``range_to``
+    pattern above): when it is ``None``, this whole provenance check is
+    skipped and behavior is identical to the pre-A1 function — any caller
+    that only wants the hash(+coverage)-only check is unaffected. When
+    provided, an old ``schema_version==1`` marker (written before this WU,
+    lacking these fields entirely) ALWAYS fails — fail-safe: a marker whose
+    warmup provenance we cannot confirm is rebuilt, never silently trusted.
     """
     if marker is None:
         return False
@@ -305,6 +334,17 @@ def _marker_is_valid(
     )
     if not hashes_match:
         return False
+
+    if expected_warmup_days is not None:
+        if marker.get("schema_version") != _MARKER_SCHEMA_VERSION:
+            return False  # v1 (or unversioned) markers → rebuild (fail-safe)
+        if marker.get("warmup_days") != expected_warmup_days:
+            return False
+        if marker.get("chunk_days") != expected_chunk_days:
+            return False
+        if marker.get("warmup_before_from") != expected_warmup_before_from:
+            return False
+
     if cache_dir is None or range_from is None or range_to is None:
         return True
 
@@ -677,16 +717,29 @@ def run_driver(
         range_label = f"{range_from} -> {range_to}"
         status["current_range"] = range_label
 
+        # WU12 (A1): the ACTUAL --warmup-before-from this driver would pass to
+        # the child for THIS sub-range (mirrors _run_child_build's own
+        # is_continuation/warmup_days > 0 policy) — computed once and reused
+        # by the skip-check AND the marker write below so they can never
+        # disagree on what provenance this sub-range was (or will be) built
+        # under.
+        warmup_before_from = args.warmup_days if (i > 0 and args.warmup_days > 0) else 0
+
         # ── Skip check ────────────────────────────────────────────────────────
         mpath = _marker_path(cache_dir, range_from, range_to)
         if not force:
             marker = _read_marker(mpath)
             # WU4 (CR-2 MODIFIED): also verify the day artifacts the marker
             # references still exist and are readable — a marker alone is
-            # not sufficient (see _marker_is_valid's docstring).
+            # not sufficient (see _marker_is_valid's docstring). WU12 (A1):
+            # also verify the marker's warmup/chunk/continuation provenance
+            # matches the CURRENTLY REQUESTED driver knobs.
             if _marker_is_valid(
                 marker, context,
                 cache_dir=cache_dir, range_from=range_from, range_to=range_to,
+                expected_warmup_days=args.warmup_days,
+                expected_chunk_days=args.chunk_days,
+                expected_warmup_before_from=warmup_before_from,
             ):
                 _log.info("[skip] %s — valid done-marker", range_label)
                 if verbose:
@@ -756,6 +809,13 @@ def run_driver(
             "days_cached": (
                 (datetime.strptime(range_to, "%Y-%m-%d") - datetime.strptime(range_from, "%Y-%m-%d")).days + 1
             ),
+            # WU12 (A1): warmup/chunk/continuation provenance — the driver
+            # knobs that determined THIS sub-range's build, so a relaunch
+            # under different --warmup-days/--chunk-days invalidates this
+            # marker instead of silently trusting a mismatched build.
+            "warmup_days": args.warmup_days,
+            "chunk_days": args.chunk_days,
+            "warmup_before_from": warmup_before_from,
         }
         _write_marker_atomic(mpath, marker_data)
         _log.info("Done-marker written for %s", range_label)
