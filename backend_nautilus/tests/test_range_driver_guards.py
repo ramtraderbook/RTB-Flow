@@ -7,10 +7,12 @@ Nautilus engine import needed.
 """
 from __future__ import annotations
 
+import argparse
 import subprocess
 import sys
 from datetime import timedelta
 from pathlib import Path
+from unittest.mock import MagicMock, patch
 
 import pytest
 
@@ -266,6 +268,80 @@ def test_write_build_report_defaults_warmup_gap_to_empty(tmp_path: Path):
     report = json.loads((tmp_path / "cache_build_report.json").read_text(encoding="utf-8"))
     assert report["warmup_days_missing_parquet"] == []
     assert report["counters"]["warmup_days_skipped_missing_parquet"] == 0
+
+
+# ── C2 (cribado-r2-sibling-paths, WU4): driver --verify-parity pass-through ─
+
+
+def test_verify_parity_flag_forwarded_to_child():
+    from scripts.build_cache_range_driver import _run_child_build
+
+    args = argparse.Namespace(
+        cache_dir="C:/fake/cache",
+        data_dir="C:/fake/data",
+        symbol="btcusdt",
+        chunk_days=30,
+        warmup_days=0,
+        workers=4,
+        force=False,
+        verbose=False,
+        verify_parity=True,
+        verify_parity_strategies=["canary_a", "canary_b"],
+    )
+
+    captured_cmds: list[list[str]] = []
+
+    def _fake_run(cmd, **_kwargs):
+        captured_cmds.append(cmd)
+        return MagicMock(returncode=0)
+
+    with patch("subprocess.run", side_effect=_fake_run):
+        _run_child_build("2026-01-01", "2026-01-30", args, is_continuation=False)
+
+    cmd = captured_cmds[0]
+    assert "--verify-parity" in cmd, f"--verify-parity not forwarded: {cmd}"
+    strategy_positions = [i for i, tok in enumerate(cmd) if tok == "--verify-parity-strategy"]
+    assert len(strategy_positions) == 2, f"expected 2 --verify-parity-strategy flags: {cmd}"
+    forwarded = [cmd[i + 1] for i in strategy_positions]
+    assert forwarded == ["canary_a", "canary_b"], f"strategies not forwarded correctly: {cmd}"
+
+
+def test_verify_parity_default_off_unchanged_invocation():
+    """Default (no --verify-parity) must produce the exact pre-C2 invocation
+    — no --verify-parity or --verify-parity-strategy tokens present."""
+    from scripts.build_cache_range_driver import _run_child_build
+
+    args = argparse.Namespace(
+        cache_dir="C:/fake/cache",
+        data_dir="C:/fake/data",
+        symbol="btcusdt",
+        chunk_days=30,
+        warmup_days=0,
+        workers=4,
+        force=False,
+        verbose=False,
+    )
+
+    captured_cmds: list[list[str]] = []
+
+    def _fake_run(cmd, **_kwargs):
+        captured_cmds.append(cmd)
+        return MagicMock(returncode=0)
+
+    with patch("subprocess.run", side_effect=_fake_run):
+        _run_child_build("2026-01-01", "2026-01-30", args, is_continuation=False)
+
+    cmd = captured_cmds[0]
+    assert "--verify-parity" not in cmd
+    assert "--verify-parity-strategy" not in cmd
+
+
+def test_cli_help_lists_verify_parity_flag():
+    result = subprocess.run(
+        [sys.executable, "scripts/build_cache_range_driver.py", "--help"],
+        capture_output=True, text=True, timeout=30,
+    )
+    assert "--verify-parity" in result.stdout
 
 
 # ── D3 (cribado-r2-sibling-paths, WU3): range-guard the honesty fold ───────

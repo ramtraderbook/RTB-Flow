@@ -159,6 +159,28 @@ def parse_args() -> argparse.Namespace:
             "starts."
         ),
     )
+    p.add_argument(
+        "--verify-parity",
+        action="store_true",
+        help=(
+            "C2 (cribado-r2-sibling-paths): forward --verify-parity to each "
+            "child build_cache_nautilus.py invocation (the REAL signal-parity "
+            "gate, compare_entry_times, on a small canary strategy set over "
+            "one built day per range). Default OFF — opt-in, preserves "
+            "current behavior exactly."
+        ),
+    )
+    p.add_argument(
+        "--verify-parity-strategy",
+        dest="verify_parity_strategies",
+        action="append",
+        default=None,
+        help=(
+            "C2: canary strategy name for --verify-parity (repeatable). Only "
+            "meaningful when --verify-parity is also passed. Forwarded "
+            "verbatim to each child build."
+        ),
+    )
     p.add_argument("--verbose", "-v", action="store_true")
     return p.parse_args()
 
@@ -471,6 +493,12 @@ def _run_child_build(
         cmd.append("--force")
     if getattr(args, "verbose", False):
         cmd.append("--verbose")
+    # C2 (cribado-r2-sibling-paths): opt-in pass-through, default OFF —
+    # preserves the pre-C2 invocation exactly when --verify-parity is absent.
+    if getattr(args, "verify_parity", False):
+        cmd.append("--verify-parity")
+        for strategy_name in getattr(args, "verify_parity_strategies", None) or []:
+            cmd.extend(["--verify-parity-strategy", strategy_name])
 
     import subprocess
     result = subprocess.run(cmd, text=True)
@@ -569,6 +597,8 @@ def run_driver(
     verbose: bool = False,
     strategies_dir: str | None = None,
     allow_unaligned: bool = False,
+    verify_parity: bool = False,
+    verify_parity_strategies: list[str] | None = None,
 ) -> dict[str, Any]:
     """Programmatic entry point for the range driver (used by tests + main()).
 
@@ -603,6 +633,8 @@ def run_driver(
         spot_check=spot_check,
         force=force,
         verbose=verbose,
+        verify_parity=verify_parity,
+        verify_parity_strategies=verify_parity_strategies,
     )
 
     context = resolve_nautilus_cache_context(
@@ -792,21 +824,22 @@ def main() -> None:
     print(f"  Workers:     {args.workers} (per child build)")
     if args.spot_check:
         print(f"  Spot-check:  ON (one sample day per range after build)")
-    else:
-        # FIX-9 (meta-audit): this driver's child build_cache_nautilus.py
-        # subprocess is never launched with --verify-parity (see
-        # _run_child_build below) -- so with --spot-check also OFF (default),
-        # a range built through this driver carries NEITHER the blind
-        # snapshot-vs-snapshot spot-check NOR the real G2 signal-parity gate.
-        # Loud warning instead of a silent default flip (see the equivalent
-        # note in scripts/build_cache_nautilus.py's main()).
+    if args.verify_parity:
+        print(f"  Verify-parity: ON (forwarded to each child build)")
+    if not args.spot_check and not args.verify_parity:
+        # FIX-9 (meta-audit) / C2 (cribado-r2-sibling-paths): --verify-parity
+        # is now forwardable (see _run_child_build), but stays default OFF —
+        # so with BOTH flags off (still the default), a range built through
+        # this driver carries NEITHER the blind snapshot-vs-snapshot
+        # spot-check NOR the real G2 signal-parity gate. Loud warning instead
+        # of a silent default flip (see the equivalent note in
+        # scripts/build_cache_nautilus.py's main()).
         print(
             "\n[WARNING] NO FIDELITY VERIFICATION for this range build: "
-            "--spot-check is OFF (default), and the build_cache_nautilus.py "
-            "child this driver launches is never passed --verify-parity "
-            "either. Pass --spot-check for the (blind, snapshot-vs-snapshot) "
-            "fidelity check, or run scripts/build_cache_nautilus.py directly "
-            "with --verify-parity for the real signal-parity (G2) gate."
+            "both --spot-check and --verify-parity are OFF (default). Pass "
+            "--spot-check for the (blind, snapshot-vs-snapshot) fidelity "
+            "check, or --verify-parity for the real signal-parity (G2) gate "
+            "forwarded to each child build_cache_nautilus.py invocation."
         )
 
     t0 = time.monotonic()
@@ -825,6 +858,8 @@ def main() -> None:
         verbose=args.verbose,
         strategies_dir=args.strategies_dir,
         allow_unaligned=args.allow_unaligned,
+        verify_parity=args.verify_parity,
+        verify_parity_strategies=args.verify_parity_strategies,
     )
     elapsed = time.monotonic() - t0
 
