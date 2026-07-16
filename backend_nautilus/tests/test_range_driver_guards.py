@@ -753,6 +753,103 @@ def test_cli_help_lists_allow_vacuous_flag():
     assert "--allow-vacuous" in result.stdout
 
 
+# ── JD-R3 FIX 1 (cribado-r3-residual-seams): --allow-vacuous forwarded to
+# ── the driver's OWN --spot-check stage, not just to the child build ───────
+# WU6/B5 added a non-vacuity guard inside spot_check_day_against_fresh
+# (cache_verify.py SpotCheckError when both lanes are empty). Without
+# forwarding allow_vacuous from args into that call, a legit data-gap sample
+# day permanently hard-fails --spot-check with no escape hatch.
+
+
+def test_run_verify_gate_forwards_allow_vacuous_true_to_spot_check(monkeypatch):
+    from scripts.build_cache_range_driver import _run_verify_gate
+
+    captured_kwargs: dict = {}
+
+    def _fake_check_coverage(**_kwargs):
+        result = MagicMock()
+        result.uncovered_dates = []
+        return result
+
+    def _fake_spot_check(**kwargs):
+        captured_kwargs.update(kwargs)
+        # Simulate the real 0-vs-0 vacuous case: with allow_vacuous=True this
+        # must NOT raise.
+
+    monkeypatch.setattr(
+        "scripts.build_cache_range_driver.check_nautilus_cache_coverage",
+        _fake_check_coverage,
+    )
+    monkeypatch.setattr(
+        "backend_nautilus.backtest.cache_verify.spot_check_day_against_fresh",
+        _fake_spot_check,
+    )
+
+    args = argparse.Namespace(
+        symbol="btcusdt",
+        spot_check=True,
+        data_dir="C:/fake/data",
+        allow_vacuous=True,
+    )
+
+    ok, err = _run_verify_gate(
+        cache_dir=Path("C:/fake/cache"),
+        range_from="2026-03-01",
+        range_to="2026-03-05",
+        context=MagicMock(),
+        args=args,
+    )
+
+    assert ok is True, f"expected success with allow_vacuous forwarded, got err={err}"
+    assert captured_kwargs.get("allow_vacuous") is True, (
+        f"_run_verify_gate did not forward allow_vacuous=True to "
+        f"spot_check_day_against_fresh: {captured_kwargs}"
+    )
+
+
+def test_run_verify_gate_defaults_allow_vacuous_false_when_absent(monkeypatch):
+    """Back-compat: an args namespace without allow_vacuous (e.g. an older
+    programmatic caller) must forward False, not crash with AttributeError."""
+    from scripts.build_cache_range_driver import _run_verify_gate
+
+    captured_kwargs: dict = {}
+
+    def _fake_check_coverage(**_kwargs):
+        result = MagicMock()
+        result.uncovered_dates = []
+        return result
+
+    def _fake_spot_check(**kwargs):
+        captured_kwargs.update(kwargs)
+
+    monkeypatch.setattr(
+        "scripts.build_cache_range_driver.check_nautilus_cache_coverage",
+        _fake_check_coverage,
+    )
+    monkeypatch.setattr(
+        "backend_nautilus.backtest.cache_verify.spot_check_day_against_fresh",
+        _fake_spot_check,
+    )
+
+    args = argparse.Namespace(
+        symbol="btcusdt",
+        spot_check=True,
+        data_dir="C:/fake/data",
+        # allow_vacuous deliberately omitted
+    )
+
+    ok, err = _run_verify_gate(
+        cache_dir=Path("C:/fake/cache"),
+        range_from="2026-03-01",
+        range_to="2026-03-05",
+        context=MagicMock(),
+        args=args,
+    )
+
+    assert ok is True
+    assert captured_kwargs.get("allow_vacuous") is False
+
+
 # ── D3 (cribado-r2-sibling-paths, WU3): range-guard the honesty fold ───────
 
 

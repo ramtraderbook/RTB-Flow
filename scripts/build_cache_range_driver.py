@@ -197,7 +197,12 @@ def parse_args() -> argparse.Namespace:
             "day/strategy(ies) that legitimately book no trades has NO way "
             "to proceed -- and this multiplies per sub-range since the "
             "driver runs one child build per sub-range. Only meaningful when "
-            "--verify-parity is also passed. Default OFF."
+            "--verify-parity is also passed. ALSO (JD-R3 FIX 1, "
+            "cribado-r3-residual-seams): acknowledges a vacuous --spot-check "
+            "sample day (0 snapshots in both the fresh and cached lane) at "
+            "the driver's own verify-gate stage -- without this, a legit "
+            "data-gap sample day permanently hard-fails --spot-check with no "
+            "escape hatch. Default OFF."
         ),
     )
     p.add_argument("--verbose", "-v", action="store_true")
@@ -699,12 +704,20 @@ def _run_verify_gate(
 
         data_dir = Path(getattr(args, "data_dir", PROJECT_ROOT + "/data"))
         try:
+            # JD-R3 FIX 1 (cribado-r3-residual-seams): forward allow_vacuous
+            # to the driver's OWN --spot-check sample day, not only to the
+            # child build's --verify-parity canary (see the --allow-vacuous
+            # cmd forwarding above in _run_child_build). Without this, WU6's
+            # non-vacuity SpotCheckError (cache_verify.py) fires on a legit
+            # data-gap sample day with NO way to acknowledge it — every
+            # relaunch would re-fail the range permanently.
             spot_check_day_against_fresh(
                 cache_dir=cache_dir,
                 day=sample_day,
                 context=context,
                 data_dir=data_dir,
                 symbol=getattr(args, "symbol", "btcusdt"),
+                allow_vacuous=getattr(args, "allow_vacuous", False),
             )
         except SpotCheckError as exc:
             return (False, f"Spot-check failed for {sample_day}: {exc}")

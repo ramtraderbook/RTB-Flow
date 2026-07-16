@@ -84,6 +84,18 @@ def _discover_cache_dates(cache_dir: Path) -> list[str]:
     the current code_hash.  Legacy files (YYYY-MM-DD.pkl.gz) are ignored since
     they cannot be validated without a code_hash match.
     """
+    # JD-R3 FIX 2 (cribado-r3-residual-seams): the check_integrity() call is
+    # the ONLY thing wrapped in the broad except below (preserves the
+    # pre-existing "test stubs or legacy-only cache" fallback for import/
+    # integrity-check failures). The per-date B2 dead-day filter loop lives
+    # OUTSIDE that broad except — it runs on `valid`, which is already the
+    # safe/parsed date list from check_integrity(). A load()/is_dead_day()
+    # error on one date is caught locally (narrow) and just drops that date;
+    # it must NEVER fall through to the plain filename-glob fallback below,
+    # which would silently RE-INCLUDE the dead/stale/corrupt dates this gate
+    # exists to exclude.
+    valid: list[str] | None = None
+    ctx = storage = CacheKey = is_dead_day = None
     try:
         from backend_nautilus.backtest.cache import (
             CacheKey,
@@ -96,27 +108,38 @@ def _discover_cache_dates(cache_dir: Path) -> list[str]:
         )
         storage = CacheStorage(cache_dir)
         valid, _stale, _corrupt = storage.check_integrity(ctx.code_hash)
-        if valid:
-            # B2 (cribado-r3-residual-seams): a date can be hash-VALID (its
-            # filename's code/plan/engine-order hashes match) yet DEAD (bars
-            # closed but every published value is empty/None) — cheap to
-            # filter here since it only loads dates ALREADY confirmed valid
-            # by check_integrity, not the whole directory. A benchmark that
-            # reports throughput/parity numbers over a dead-but-readable day
-            # would be reporting on empty data.
-            healthy: list[str] = []
-            for date in valid:
+    except Exception:
+        valid = None
+
+    if valid:
+        # B2 (cribado-r3-residual-seams): a date can be hash-VALID (its
+        # filename's code/plan/engine-order hashes match) yet DEAD (bars
+        # closed but every published value is empty/None) — cheap to
+        # filter here since it only loads dates ALREADY confirmed valid
+        # by check_integrity, not the whole directory. A benchmark that
+        # reports throughput/parity numbers over a dead-but-readable day
+        # would be reporting on empty data.
+        healthy: list[str] = []
+        for date in valid:
+            try:
                 key = CacheKey.from_context(ctx, date=date)
                 day = storage.load(key)
-                if day is None or is_dead_day(day.snapshots):
-                    continue
-                healthy.append(date)
-            return sorted(healthy)
-        # No hash-keyed files with current code found.
-        # Fall back to plain filename discovery (test stubs or legacy-only cache).
-    except Exception:
-        pass
-    # Plain filename discovery fallback
+            except Exception as exc:
+                print(
+                    f"[benchmark] WARNING: could not verify cache date "
+                    f"{date!r} for dead-day filter, dropping it "
+                    f"(un-verifiable, never re-included via fallback): {exc}",
+                    file=sys.stderr,
+                )
+                continue
+            if day is None or is_dead_day(day.snapshots):
+                continue
+            healthy.append(date)
+        return sorted(healthy)
+
+    # No hash-keyed files with current code found (valid empty), OR the
+    # check_integrity()/import step itself raised (test stubs or
+    # legacy-only cache). Fall back to plain filename discovery.
     dates = []
     for f in cache_dir.glob("*.pkl.gz"):
         date_str = f.name.split("__", 1)[0].replace(".pkl.gz", "")
