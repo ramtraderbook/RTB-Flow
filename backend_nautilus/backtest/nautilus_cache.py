@@ -101,6 +101,16 @@ class NautilusCacheStorage:
             )
             for snap in day.snapshots
         ]
+        # B1 (cribado-r3-residual-seams): mirror the canonical CacheStorage/
+        # CLI dead-day gate on this sibling facade save path — a day whose
+        # bars closed (one or more snapshots exist) but every published
+        # value is empty/None must never be persisted through EITHER entry
+        # point. is_dead_day/CacheDeadDayError are already imported above.
+        if is_dead_day(snapshots):
+            raise CacheDeadDayError(
+                f"Refusing to save dead day {day.date}: bars closed but every "
+                f"published value is empty/None (code_hash={day.code_hash!r})."
+            )
         self._storage.save(DayCache(
             key=key,
             snapshots=snapshots,

@@ -159,6 +159,50 @@ def test_load_lenient_also_returns_none_for_dead_artifact(tmp_path: Path):
     )
 
 
+# ── B1 (cribado-r3-residual-seams) — facade save()-time dead-day gate ─────
+# NautilusCacheStorage.save() (backend_nautilus/backtest/nautilus_cache.py)
+# is a SEPARATE save path from CacheStorage.save() above — the CLI writes
+# through CacheStorage directly, but other callers (e.g. facade-mode
+# builds) go through NautilusCacheStorage. WU5's gate above only covers the
+# canonical CacheStorage path; this closes the sibling facade path so a
+# dead day can never be persisted through EITHER entry point.
+
+
+def test_nautilus_cache_storage_save_raises_on_dead_day(tmp_path: Path) -> None:
+    from backend_nautilus.backtest.nautilus_cache import NautilusCacheStorage, NautilusDayCache
+
+    storage = NautilusCacheStorage(cache_dir=tmp_path)
+    day = NautilusDayCache(
+        date="2026-03-10",
+        snapshots=[
+            {"ts_event_ms": 1000, "values": {}},
+            {"ts_event_ms": 2000, "values": {"vwap_daily": None}},
+        ],
+        code_hash="deadbeef00000000",
+        total_ticks=5,
+    )
+
+    with pytest.raises(CacheDeadDayError):
+        storage.save(day)
+
+
+def test_nautilus_cache_storage_save_persists_legit_empty_day(tmp_path: Path) -> None:
+    from backend_nautilus.backtest.nautilus_cache import NautilusCacheStorage, NautilusDayCache
+
+    storage = NautilusCacheStorage(cache_dir=tmp_path)
+    day = NautilusDayCache(
+        date="2026-03-11",
+        snapshots=[],
+        total_ticks=0,
+    )
+
+    storage.save(day)  # must NOT raise
+
+    loaded = storage.load("2026-03-11")
+    assert loaded is not None
+    assert loaded.snapshots == []
+
+
 # ── 5.8 — _is_corrupt() must NOT be touched by the aliveness gate ─────────
 
 
