@@ -12,6 +12,7 @@ Pure sys-py source-scan — no Nautilus engine import needed.
 """
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 _PROJECT_ROOT = Path(__file__).resolve().parents[2]
@@ -110,3 +111,46 @@ def test_hashed_indicator_subdirs_scan_is_non_empty():
         f"Expected the general/orderflow/technical scan to find more than "
         f"10 .py files, found {len(files)} — the walk may be misconfigured."
     )
+
+
+# ── D1 (cribado-r3-residual-seams) — username-agnostic dev-path pattern ────
+# The literal-based scans above (_DEV_PATH_LITERAL) only catch the exact
+# 'ramir' clone path. A fresh clone under a DIFFERENT Windows username (e.g.
+# CI, another dev machine, this very sandbox at
+# C:/Users/Administrator/orca/workspaces/...) would still hardcode ITS OWN
+# machine-specific Users/<name>/Desktop path and slip past a literal-only
+# check. This regex scan generalizes to ANY Windows user-home/Desktop dev
+# path, added ALONGSIDE the existing literal tests (ADR-4 negative-test
+# precedent — never weakened, never replaced).
+
+_DEV_PATH_PATTERN = re.compile(r"[A-Za-z]:[\\/]Users[\\/][^\\/\s\"']+[\\/]Desktop")
+
+
+def test_no_hardcoded_dev_path_pattern_in_any_hash_covered_actor_dir():
+    """Username-agnostic scan: catches ANY Windows user-home/Desktop dev
+    path (not just the literal 'ramir' one) in a hash-covered actor file."""
+    offenders = []
+    for path in _iter_hashed_actor_py_files():
+        source = path.read_text(encoding="utf-8")
+        if _DEV_PATH_PATTERN.search(source):
+            offenders.append(str(path.relative_to(_PROJECT_ROOT)))
+    assert offenders == [], (
+        f"Machine-specific dev-path pattern still present in hash-covered "
+        f"actor file(s): {offenders}"
+    )
+
+
+def test_dev_path_pattern_matches_a_different_username_fixture():
+    """Positive-match proof (self-verifying, does NOT depend on repo state):
+    the compiled regex must actually match a synthetic path under a
+    DIFFERENT username than the literal 'ramir' one — proving the pattern
+    generalizes, not just re-detects the same literal."""
+    assert _DEV_PATH_PATTERN.search(
+        "C:/Users/someoneelse/Desktop/RTB-Flow-v1.0/data"
+    ), "Pattern must match a different-username Windows dev path."
+    assert _DEV_PATH_PATTERN.search(
+        r"C:\Users\ci-runner\Desktop\RTB-Flow-v1.0\data"
+    ), "Pattern must match backslash-separated paths too."
+    assert not _DEV_PATH_PATTERN.search(
+        "data/nautilus_indicator_cache/btcusdt_precise"
+    ), "Pattern must NOT match an ordinary repo-relative path (false positive)."
