@@ -2670,7 +2670,11 @@ class YAMLSignalStrategy(Strategy):
             return False
 
         side = OrderSide.SELL if pos.direction == "LONG" else OrderSide.BUY
-        base_qty = self._native_open_trade_quantity()
+        # JD PROMPT B F4: size the partial against the LIVE remaining exposure,
+        # not the original `entry_quantity` — a strategy partial firing during
+        # a deferred multi-slice TP1 window would otherwise close close_pct of
+        # the ORIGINAL size and overshoot the true remainder.
+        base_qty = self._native_live_open_quantity(self._native_open_trade) or 0.0
         if base_qty <= 0:
             logger.critical(
                 "[native] partial exit requested without quantity basis; "
@@ -4137,6 +4141,14 @@ class YAMLSignalStrategy(Strategy):
                 _cid_str = str(client_order_id)
                 _sl_id = getattr(self, "_bracket_sl_id", None)
                 if _sl_id is not None and str(_sl_id) == _cid_str:
+                    # JD PROMPT B F2: the venue killed the SL — clear the id so
+                    # the "id is non-None iff a working SL order exists"
+                    # invariant holds. `_liq_bracket_sl_stands_down` gates on
+                    # `_bracket_sl_id is None`; leaving a STALE id here would
+                    # let the stand-down defer to a dead order and SUPPRESS a
+                    # real liquidation halt on an unprotected position (JA2-003
+                    # / JD-B-004 intent, previously unmet on the terminal path).
+                    self._bracket_sl_id = None
                     logger.critical(
                         "[native][bracket] SL order %s (reason=%s) — "
                         "position is UNPROTECTED; manual intervention required.",
@@ -4150,6 +4162,9 @@ class YAMLSignalStrategy(Strategy):
                 ):
                     _tp_id = getattr(self, _tp_attr, None)
                     if _tp_id is not None and str(_tp_id) == _cid_str:
+                        # JD PROMPT B F2: same invariant for TP legs — a dead
+                        # TP order must not leave a stale working id behind.
+                        setattr(self, _tp_attr, None)
                         logger.warning(
                             "[native][bracket] %s order %s (reason=%s).",
                             _tp_label,
@@ -4218,7 +4233,8 @@ class YAMLSignalStrategy(Strategy):
         qty_value = self._native_float(pending.get("quantity"))
         if qty_value <= 0.0:
             close_pct = float(pending.get("close_pct") or 100.0)
-            base_qty = self._native_open_trade_quantity()
+            # JD PROMPT B F4: LIVE remaining basis (see `_submit_native_exit`).
+            base_qty = self._native_live_open_quantity(self._native_open_trade) or 0.0
             qty_value = max(base_qty * (close_pct / 100.0), 0.0)
             pending["quantity"] = qty_value
         if qty_value <= 0.0:
@@ -4708,6 +4724,36 @@ class YAMLSignalStrategy(Strategy):
                 continue
         return 0.0
 
+    def _native_live_open_quantity(self, trade: Optional[dict]) -> Optional[float]:
+        """LIVE remaining exposure of the open native position, or None if
+        not resolvable.
+
+        Mirrors the funding path (JA-002, `_accrue_funding`): prefer the LIVE
+        `remaining_quantity`, else `entry_quantity`. Crucially, when
+        `remaining_quantity` is PRESENT but <= 0 it does NOT fall back to
+        `entry_quantity` (JA-C-007: the position is flat/closing — the
+        original size would overstate exposure).
+
+        This is the size-correct basis during a deferred multi-slice partial
+        close, where `entry_quantity` still holds the ORIGINAL (overstated)
+        size until the leg finalizes. Use THIS — never
+        `_native_open_trade_quantity()`, which returns the original qty in
+        that window — for any size-sensitive computation on the open position
+        (liquidation sizing, partial-exit sizing). See JD PROMPT B F1/F4.
+        """
+        if not trade:
+            return None
+        remaining = trade.get("remaining_quantity")
+        if remaining is not None:
+            remaining_f = self._native_float(remaining)
+            return remaining_f if remaining_f > 0.0 else None
+        entry_qty = trade.get("entry_quantity")
+        if entry_qty is not None:
+            entry_f = self._native_float(entry_qty)
+            if entry_f > 0.0:
+                return entry_f
+        return None
+
     def _record_submitted_client_order_id(self, order: Any) -> None:
         for attr in ("client_order_id", "client_order_id_str"):
             value = getattr(order, attr, None)
@@ -5044,8 +5090,15 @@ class YAMLSignalStrategy(Strategy):
         if side not in ("LONG", "SHORT"):
             return None
         entry = self._native_float(trade.get("entry_price"))
-        qty = self._native_open_trade_quantity()
-        if entry <= 0.0 or qty <= 0.0:
+        # JD PROMPT B F1: size the liquidation against the LIVE remaining
+        # exposure, NOT the original `entry_quantity` that
+        # `_native_open_trade_quantity()` returns during a deferred
+        # multi-slice partial-close window (which would solve `liq` against an
+        # overstated size — fabricating a phantom halt or masking a real one,
+        # and booking/flattening the wrong quantity in `_fire_liquidation_halt`).
+        # Same remaining-first basis the funding path already uses (JA-002).
+        qty = self._native_live_open_quantity(trade)
+        if entry <= 0.0 or qty is None or qty <= 0.0:
             return None
         # WB basis (D-007): rolling equity minus the open trade's un-booked
         # entry commission. If a prior partial close already booked the full
