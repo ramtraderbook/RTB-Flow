@@ -497,6 +497,70 @@ def test_f2_mtm_unknown_direction_is_skipped_not_assumed_long():
     assert strat._native_max_mtm_drawdown_abs == 0.0
 
 
+def test_g2_mtm_drawdown_uses_live_remaining_not_stale_entry_quantity():
+    """G2 (JD PROMPT B R2 follow-up): during a deferred multi-slice partial-close
+    window, `entry_quantity` still holds the ORIGINAL (stale, overstated) size —
+    the MTM sample must use the LIVE remaining exposure (`remaining_quantity`)
+    instead, or it overstates the unrealized extremes / `mtm_liquidation_breach`
+    metric. Metric-only: never touches realized equity/PnL."""
+    strat = _build_strategy()
+    strat._native_current_equity = 1000.0
+    strat._native_mtm_peak_equity = 1000.0
+    strat._native_max_mtm_drawdown_pct = 0.0
+    strat._native_max_mtm_drawdown_abs = 0.0
+    equity_before = strat._native_current_equity
+    # Original entry was 1.0 BTC; a TP1 partial already closed 0.5 BTC (deferred
+    # window), leaving 0.5 BTC LIVE — entry_quantity is STALE at 1.0.
+    strat._native_open_trade = {
+        "entry_price": 100.0, "entry_quantity": 1.0, "entry_side": "BUY",
+        "remaining_quantity": 0.5,
+    }
+    strat._update_mtm_drawdown(bar_low=90.0, bar_high=105.0)
+    # peak = 1000 + (105-100)*0.5 = 1002.5; worst mtm = 1000 + (90-100)*0.5 = 995; dd = 7.5
+    assert abs(strat._native_max_mtm_drawdown_abs - 7.5) < 1e-9
+    assert abs(strat._native_max_mtm_drawdown_pct - (7.5 / 1002.5 * 100.0)) < 1e-9
+    # Using the STALE 1.0 qty (F2 golden's fixture shape) would have produced
+    # dd_abs == 15.0 — prove we are NOT overstating with that number.
+    assert abs(strat._native_max_mtm_drawdown_abs - 15.0) > 1e-6
+    # Metric-only: realized equity/PnL must be untouched.
+    assert strat._native_current_equity == equity_before
+
+
+def test_g2_mtm_drawdown_flat_remaining_quantity_is_noop():
+    """`_native_live_open_quantity` returns None (does NOT fall back to
+    entry_quantity) when remaining_quantity is present but <= 0 (flat/closing) —
+    the MTM sampler must skip cleanly instead of sampling on the stale original
+    size."""
+    strat = _build_strategy()
+    strat._native_current_equity = 1000.0
+    strat._native_mtm_peak_equity = 1000.0
+    strat._native_max_mtm_drawdown_pct = 0.0
+    strat._native_max_mtm_drawdown_abs = 0.0
+    strat._native_open_trade = {
+        "entry_price": 100.0, "entry_quantity": 1.0, "entry_side": "BUY",
+        "remaining_quantity": 0.0,
+    }
+    strat._update_mtm_drawdown(bar_low=1.0, bar_high=1_000_000.0)
+    assert strat._native_max_mtm_drawdown_abs == 0.0
+
+
+def test_g3_position_size_usdt_uses_entry_quantity_not_live_remaining():
+    """G3 (JD PROMPT B R2 follow-up — INVESTIGATED, unchanged by design):
+    `_native_position_size_usdt` reports ENTRY notional (position size AT
+    ENTRY of THIS row/leg), so it must keep using `entry_quantity` even when a
+    LIVE `remaining_quantity` is present on the row (e.g. a still-open row read
+    mid-flight by the live cockpit during a deferred partial-close window) —
+    switching to the live-remaining basis would break the entry-notional
+    contract `execution_haircut`/promotion metrics rely on (see the golden
+    partial-split test)."""
+    trade = {
+        "entry_price": 100.0, "entry_quantity": 1.0,
+        "remaining_quantity": 0.5,  # LIVE remaining differs from entry_quantity
+    }
+    size = YAMLSignalStrategy._native_position_size_usdt(trade)
+    assert size == 100.0  # entry_price * entry_quantity (1.0), NOT * 0.5
+
+
 def test_r5_11_sum_native_values_salvages_money_string_operand():
     """RONDA 2 R3-003: _sum_native_values must salvage a Money-string operand
     (parse via _native_float) instead of dropping the accumulated left value."""
