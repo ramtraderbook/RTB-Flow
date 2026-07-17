@@ -19,6 +19,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock, PropertyMock, patch
 
 from nautilus_trader.model.enums import OrderStatus
+from nautilus_trader.model.identifiers import ClientOrderId
 
 from backend_nautilus.backtest.config import BacktestConfig
 from backend_nautilus.registry.adapter import RegistryAdapter
@@ -401,8 +402,19 @@ def test_cancel_bracket_orders_tracks_cancelled_leg_ids() -> None:
     open_order = SimpleNamespace(is_closed=False)
     strat.cancel_order = Mock()  # type: ignore[method-assign]
 
+    def _strict_order(cid):
+        # Enforces the REAL Cache.order() contract (Cython-typed
+        # `cpdef Order order(self, ClientOrderId client_order_id)`,
+        # cache.pyx:4632) — a bare str MUST raise TypeError there, so this
+        # fake must never be more permissive than the real dependency.
+        if not isinstance(cid, ClientOrderId):
+            raise TypeError(
+                f"Cache.order() requires a ClientOrderId, got {type(cid).__name__} ({cid!r})"
+            )
+        return open_order
+
     with patch.object(YAMLSignalStrategy, "cache", new_callable=PropertyMock) as c:
-        c.return_value = SimpleNamespace(order=lambda cid: open_order)
+        c.return_value = SimpleNamespace(order=_strict_order)
         strat._cancel_bracket_orders()
 
     strat.cancel_order.assert_called()

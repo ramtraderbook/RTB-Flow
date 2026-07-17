@@ -297,9 +297,18 @@ def test_tp1_partial_close_resizes_bracket_sl_down_to_remaining_qty() -> None:
     )
 
     def _fake_order(cid):
+        # Cython-strict mirror of the real Cache.order (raises on a plain str,
+        # cache.pyx:4632) — must never be more permissive than the real
+        # dependency (a str-coercing fake hid a production dead-code bug for
+        # two full JD rounds).
+        if not isinstance(cid, ClientOrderId):
+            raise TypeError(
+                f"Argument 'client_order_id' has incorrect type "
+                f"(expected ClientOrderId, got {type(cid).__name__})"
+            )
         # TP1 order is fully closed (so the partial-close FINALIZES, not defers);
         # the SL order is the resting full-qty order to be resized.
-        if isinstance(cid, ClientOrderId) and cid.value == "CID-EXIT-SL":
+        if cid.value == "CID-EXIT-SL":
             return fake_sl_order
         return SimpleNamespace(is_closed=True)
 

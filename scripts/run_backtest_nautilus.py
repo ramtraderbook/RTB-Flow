@@ -1341,6 +1341,48 @@ def _compute_funding_coverage(
     return "full"
 
 
+def _reconcile_funding_tallies(
+    funding_counter: float, all_trades: list[dict],
+) -> tuple[float, float, float, bool]:
+    """PURE helper (F8 extraction, JD PROMPT B R3 follow-up): reconciles the
+    TWO independent funding tallies — the strategy's per-window counter
+    (``funding_counter`` == ``metrics["funding_total"]``) vs the ledger sum of
+    per-row ``accrued_funding`` over ALL trades (open + closed).
+
+    Every accrued window lands on exactly one live row (partials carry it to
+    the remainder leg), so these must agree up to float re-association noise.
+    A larger gap means funding was lost or double-counted between the
+    counter and the ledger — surface it instead of silently trusting either
+    number. Deterministic (pure function of its inputs), so it stays
+    bit-exact across identical runs.
+
+    RONDA 2 (JD PROMPT B F8): reconciles against the sum over ALL rows,
+    including any still-OPEN row. ``metrics["total_funding"]`` sums only the
+    OPEN-filtered ``metrics_input_trades``, but the counter accrues on the
+    live (open) holder too — so if a position is stuck OPEN at end of data
+    (no EOD synthetic close), comparing against the filtered sum would flag
+    a spurious mismatch. Summing over ``all_trades`` matches the counter's
+    basis exactly; in the normal case (position closed/synthesized at EOD)
+    it equals ``total_funding``, so this is a no-op there.
+
+    Factored out of ``main()`` (same rationale as ``_compute_funding_coverage``
+    / ``_augment_native_metrics``) so a behavioral unit test can drive this
+    directly instead of pinning `main()`'s source text (the prior F8 lock was
+    a source-substring assertion — brittle to any cosmetic refactor of
+    `main()`, and not actually exercising the formula).
+
+    Returns ``(funding_ledger, funding_recon_delta, funding_recon_tol,
+    funding_reconciled)``. Metric keys and the WARNING log message at the
+    call site are UNCHANGED — this extraction is purely a relocation of the
+    arithmetic, byte-identical output.
+    """
+    funding_ledger = sum(_safe_float(t.get("accrued_funding")) for t in all_trades)
+    funding_recon_delta = funding_counter - funding_ledger
+    funding_recon_tol = 1e-6 + 1e-6 * abs(funding_counter)
+    funding_reconciled = abs(funding_recon_delta) <= funding_recon_tol
+    return funding_ledger, funding_recon_delta, funding_recon_tol, funding_reconciled
+
+
 def _augment_native_metrics(
     metrics: dict,
     trades: list[dict],
@@ -2804,19 +2846,16 @@ def main() -> None:
     # silently trusting either number. Deterministic (pure function of the two
     # tallies), so it stays bit-exact across identical runs.
     # RONDA 2 (JD PROMPT B F8): reconcile against the sum over ALL rows,
-    # including any still-OPEN row. `metrics["total_funding"]` sums only the
-    # OPEN-filtered `metrics_input_trades`, but the counter accrues on the live
-    # (open) holder too — so if a position is stuck OPEN at end of data (no EOD
-    # synthetic close), comparing against the filtered sum would flag a
-    # spurious mismatch. Summing over `all_trades` matches the counter's basis
-    # exactly; in the normal case (position closed/synthesized at EOD) it
-    # equals `total_funding`, so this is a no-op there.
+    # including any still-OPEN row — see `_reconcile_funding_tallies`'s
+    # docstring for the full rationale. Extracted into that PURE helper (JD
+    # PROMPT B R3) so the reconciliation formula is unit-testable directly
+    # instead of pinned via a source-substring lock on `main()`.
     _funding_counter = metrics["funding_total"]
-    _funding_ledger = sum(_safe_float(t.get("accrued_funding")) for t in all_trades)
-    _funding_recon_delta = _funding_counter - _funding_ledger
-    _funding_recon_tol = 1e-6 + 1e-6 * abs(_funding_counter)
+    _funding_ledger, _funding_recon_delta, _funding_recon_tol, _funding_reconciled = (
+        _reconcile_funding_tallies(_funding_counter, all_trades)
+    )
     metrics["funding_recon_delta"] = _funding_recon_delta
-    metrics["funding_reconciled"] = abs(_funding_recon_delta) <= _funding_recon_tol
+    metrics["funding_reconciled"] = _funding_reconciled
     if metrics["funding_modeled"] and not metrics["funding_reconciled"]:
         logger.warning(
             "[funding][reconcile] counter funding_total=%.8f vs ledger "
