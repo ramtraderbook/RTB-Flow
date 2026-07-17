@@ -6,13 +6,14 @@ but its contract is exercised through the actor's injection method.
 """
 from __future__ import annotations
 
+from pathlib import Path
 import pytest
 
 from backend_nautilus.registry.adapter import RegistryAdapter
 from backend_nautilus.indicators.general.oi_tracker_actor import OITrackerActor
 
 
-def _make_actor(data_dir: str = "C:/Users/ramir/Desktop/RTB-Flow-v1.0/data") -> OITrackerActor:
+def _make_actor(data_dir: str = str(Path(__file__).resolve().parents[2] / "data")) -> OITrackerActor:
     """Create an OITrackerActor without requiring Nautilus kernel (no on_start)."""
     registry = RegistryAdapter()
     actor = OITrackerActor(registry=registry, data_dir=data_dir, date_from_ms=0)

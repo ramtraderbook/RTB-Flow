@@ -17,8 +17,22 @@ import pandas as pd
 import pytest
 
 from backend_nautilus.data.klines_1d import aggregate_klines_1d
+from backend_nautilus.tests.fixtures.fixture_data import resolve_data_dir
 
-MASTER_DATA = Path("C:/Users/ramir/Desktop/RTB-Flow-v1.0/data")
+# test_real_data_structure needs a REAL klines_1m parquet file, not just an
+# existing `data/` directory — MASTER_DATA.is_dir() alone is a false-positive
+# on a checkout where data/ exists but is empty of historical data (see
+# CLAUDE.md "Datos descargados"). resolve_data_dir() prefers local data/ and
+# falls back to the committed CI fixture (single day: 2026-03-09), raising
+# only when neither candidate has the required file — guard that into a
+# clean skip instead of a false "master data available" pass.
+_REQUIRED_KLINES_FILES = ("btcusdt/klines_1m/2026-03-09.parquet",)
+try:
+    MASTER_DATA = resolve_data_dir(_REQUIRED_KLINES_FILES)
+    _MASTER_DATA_AVAILABLE = True
+except FileNotFoundError:
+    MASTER_DATA = Path(str(Path(__file__).resolve().parents[2] / "data"))
+    _MASTER_DATA_AVAILABLE = False
 
 
 # ---------------------------------------------------------------------------
@@ -158,7 +172,7 @@ def test_sort_order(tmp_path: Path) -> None:
 # A.2 — real data: expected keys and non-empty
 # ---------------------------------------------------------------------------
 
-@pytest.mark.skipif(not MASTER_DATA.is_dir(), reason="Master data not available")
+@pytest.mark.skipif(not _MASTER_DATA_AVAILABLE, reason="Master klines data not available (no local data/ and no committed fixture)")
 def test_real_data_structure() -> None:
     """Real data_dir: first rows have all expected keys, volumes > 0."""
     # replay_start_ms = a recent date — use all historical data

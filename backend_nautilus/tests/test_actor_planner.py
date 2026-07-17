@@ -23,7 +23,7 @@ from backend_nautilus.signals.models import SignalCondition, Strategy
 from backend_nautilus.signals.strategy_loader import load_strategies
 
 
-REAL_STRATS_DIR = Path("C:/Users/ramir/Desktop/RTB-Flow-v1.0/backend/signals/strategies")
+REAL_STRATS_DIR = Path(str(Path(__file__).resolve().parents[2] / "backend" / "signals" / "strategies"))
 
 
 # ══════════════════════════════════════════════════════════════════════════════

@@ -49,7 +49,7 @@ from backend_nautilus.signals.yaml_signal_strategy import (
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
 
-MASTER_DIR = "C:/Users/ramir/Desktop/RTB-Flow-v1.0/backend/signals/strategies"
+MASTER_DIR = str(Path(__file__).resolve().parents[2] / "backend" / "signals" / "strategies")
 
 
 def _make_wired_strategy(

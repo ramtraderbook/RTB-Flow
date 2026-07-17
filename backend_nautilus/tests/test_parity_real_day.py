@@ -35,12 +35,14 @@ from backend_nautilus.signals.yaml_signal_strategy import (
     YAMLSignalStrategy,
     YAMLSignalStrategyConfig,
 )
+from backend_nautilus.backtest.config import BacktestConfig
+from backend_nautilus.backtest.simulator import TradeSimulator
 
-MASTER_STRATEGIES_DIR = "C:/Users/ramir/Desktop/RTB-Flow-v1.0/backend/signals/strategies"
+MASTER_STRATEGIES_DIR = str(Path(__file__).resolve().parents[2] / "backend" / "signals" / "strategies")
 DIAGNOSTIC_YAML = "05152026_diagnostic_vwap_tap_fidelity"
 
-WORKTREE_ROOT = Path("C:/Users/ramir/Desktop/RTB-Flow-v1.0")
-MASTER_ROOT = Path("C:/Users/ramir/Desktop/RTB-Flow-v1.0")
+WORKTREE_ROOT = Path(str(Path(__file__).resolve().parents[2]))
+MASTER_ROOT = Path(str(Path(__file__).resolve().parents[2]))
 
 
 # ── NFR-NM-1: Zero master diff ────────────────────────────────────────────────
@@ -114,6 +116,18 @@ def test_diagnostic_vwap_tap_signal_production():
 
     Uses synthetic registry data — no full BacktestReplay needed.
     This verifies the signal path: condition → evaluate → signal appended.
+
+    Path-hardening note: `_evaluate()` takes the compat (`self._sim`) branch
+    when a `TradeSimulator` is wired, or the NATIVE (`nautilus_trade_fill`,
+    the default since ADR-0009) branch otherwise — the native branch submits
+    a real Nautilus order via `self.order_factory`, which requires full
+    Strategy/Trader registration this synthetic harness intentionally never
+    does (see module docstring: "no full BacktestReplay needed"). Without a
+    `TradeSimulator`, the entry is refused (`order_factory` is None →
+    AttributeError, caught + rolled back) and `strat.signals` stays empty —
+    not a signal-path bug, just an incomplete test double for the native
+    lane. Wiring `TradeSimulator` routes the entry through the already
+    signal-path-only compat lane, matching this test's stated intent.
     """
     adapter = RegistryAdapter()
     bridge = RegistryBridge(adapter, mode="precise")
@@ -125,6 +139,7 @@ def test_diagnostic_vwap_tap_signal_production():
     )
     strat = YAMLSignalStrategy(config)
     strat._bridge = bridge
+    strat._sim = TradeSimulator(BacktestConfig(strategy_file=MASTER_STRATEGIES_DIR))
 
     mm = MarketModeClassifier(bridge)
     mm._backtest_mode = True

@@ -44,7 +44,7 @@ import pandas as pd
 import pytest
 
 _PROJECT_ROOT = str(Path(__file__).resolve().parents[2])
-_NAUTILUS_ROOT = "C:/Users/ramir/Desktop/RTB-Flow-v1.0"
+_NAUTILUS_ROOT = str(Path(__file__).resolve().parents[2])
 for _p in [_NAUTILUS_ROOT, _PROJECT_ROOT]:
     if _p not in sys.path:
         sys.path.insert(0, _p)

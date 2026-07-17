@@ -68,7 +68,7 @@ def test_load_filtered_by_name_yml_extension(temp_strategies_dir):
 
 def test_load_filtered_from_real_dir():
     """Smoke: filter from real strategies directory works."""
-    real_dir = "C:/Users/ramir/Desktop/RTB-Flow-v1.0/backend/signals/strategies"
+    real_dir = str(Path(__file__).resolve().parents[2] / "backend" / "signals" / "strategies")
     all_strats = load_strategies(real_dir)
     filtered = load_strategies(real_dir, strategy_name="momentum_long")
     assert len(filtered) == 1, f"Expected 1, got {len(filtered)}: {list(filtered.keys())}"

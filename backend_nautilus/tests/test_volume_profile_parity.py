@@ -33,10 +33,24 @@ from backend_nautilus.indicators.general.volume_profile_actor import (
 from backend_nautilus.data.klines import aggregate_klines_1h, aggregate_klines_5m
 from backend_nautilus.data.klines_1d import aggregate_klines_1d
 from backend_nautilus.registry.adapter import RegistryAdapter
+from backend_nautilus.tests.fixtures.fixture_data import resolve_data_dir
 
-MASTER_DATA = Path("C:/Users/ramir/Desktop/RTB-Flow-v1.0/data")
+MASTER_DATA = Path(str(Path(__file__).resolve().parents[2] / "data"))
 AGG_TRADES_DIR = MASTER_DATA / "btcusdt" / "aggTrades"
 INSTRUMENT_ID = InstrumentId.from_str("BTCUSDT-PERP.BINANCE")
+
+# test_5source_seed_correct needs REAL klines_1m data to build 1d/1h/5m
+# aggregates — MASTER_DATA.is_dir() alone is a false-positive on a checkout
+# where data/ exists but is empty of historical data (see CLAUDE.md "Datos
+# descargados"). resolve_data_dir() prefers local data/ and falls back to
+# the committed CI fixture (single day: 2026-03-09).
+_REQUIRED_KLINES_FILES = ("btcusdt/klines_1m/2026-03-09.parquet",)
+try:
+    _KLINES_DATA_DIR = resolve_data_dir(_REQUIRED_KLINES_FILES)
+    _KLINES_DATA_AVAILABLE = True
+except FileNotFoundError:
+    _KLINES_DATA_DIR = MASTER_DATA
+    _KLINES_DATA_AVAILABLE = False
 
 # 2026-03-10 00:00:00 UTC
 REAL_DAY_MS = 1_773_100_800_000
@@ -188,14 +202,14 @@ def test_synthetic_byte_exact() -> None:
 # C.3 — 5-source seed correct
 # ---------------------------------------------------------------------------
 
-@pytest.mark.skipif(not MASTER_DATA.is_dir(), reason="Master data not available")
+@pytest.mark.skipif(not _KLINES_DATA_AVAILABLE, reason="Master klines data not available (no local data/ and no committed fixture)")
 def test_5source_seed_correct() -> None:
     """Each of the 5 seed sources produces a non-empty profile."""
     replay_start_ms = REAL_DAY_MS
 
-    k1d = aggregate_klines_1d(MASTER_DATA, replay_start_ms)
-    k1h = aggregate_klines_1h(MASTER_DATA, replay_start_ms)
-    k5m = aggregate_klines_5m(MASTER_DATA, replay_start_ms)
+    k1d = aggregate_klines_1d(_KLINES_DATA_DIR, replay_start_ms)
+    k1h = aggregate_klines_1h(_KLINES_DATA_DIR, replay_start_ms)
+    k5m = aggregate_klines_5m(_KLINES_DATA_DIR, replay_start_ms)
 
     assert len(k1d) > 0, "No 1d klines for seeding"
     assert len(k1h) > 0, "No 1h klines for seeding"
@@ -203,7 +217,7 @@ def test_5source_seed_correct() -> None:
 
     # Actor
     registry = RegistryAdapter()
-    actor = _make_actor(registry, replay_start_ms=replay_start_ms)
+    actor = _make_actor(registry, replay_start_ms=replay_start_ms, data_dir=_KLINES_DATA_DIR)
 
     calc = actor._calc
 

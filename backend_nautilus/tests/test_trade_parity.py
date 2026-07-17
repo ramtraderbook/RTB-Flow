@@ -30,8 +30,8 @@ logging.basicConfig(level=logging.WARNING)
 logging.getLogger("backend_nautilus.indicators").setLevel(logging.CRITICAL)
 logging.getLogger("signals").setLevel(logging.CRITICAL)
 
-NAUTILUS_ROOT = "C:/Users/ramir/Desktop/RTB-Flow-v1.0"
-MASTER_ROOT   = "C:/Users/ramir/Desktop/RTB-Flow-v1.0"
+NAUTILUS_ROOT = str(Path(__file__).resolve().parents[2])
+MASTER_ROOT   = str(Path(__file__).resolve().parents[2])
 sys.path.insert(0, NAUTILUS_ROOT)
 
 DAY             = "2026-03-10"

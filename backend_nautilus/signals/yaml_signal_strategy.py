@@ -4108,6 +4108,29 @@ class YAMLSignalStrategy(Strategy):
         client_order_id = getattr(event, "client_order_id", None)
         self._handle_exit_rejection("expired", reason, client_order_id=client_order_id)
 
+    def _pending_exit_is_this_terminal_leg(self, cid_str: str) -> bool:
+        """JD PROMPT B r3 round-2 (W1 helper): True only when the currently
+        pending native exit's OWN order IS the bracket leg identified by
+        ``cid_str`` — i.e. the leg that just died (rejected/canceled/
+        expired) is not merely an unrelated bracket leg with a stale
+        tracked id, but the position's actual pending full-close intent.
+
+        Mirrors the EXACT fields/condition the retry path a few lines below
+        already keys off (``exit_client_order_id`` for identity,
+        ``close_pct >= 100`` for "this is a full-close call to
+        ``close_all_positions``, not a partial resubmit") — see the
+        ``elif self._instrument_id is not None: self.close_all_positions(...)``
+        branch at the bottom of ``_handle_exit_rejection``.
+        """
+        pending = self._pending_native_exit
+        if pending is None:
+            return False
+        _pending_cid = pending.get("exit_client_order_id")
+        if _pending_cid is None or str(_pending_cid) != cid_str:
+            return False
+        _close_pct = float(pending.get("close_pct") or 100.0)
+        return _close_pct >= 100.0
+
     def _handle_exit_rejection(
         self, rejection_type: str, reason: Any, *, client_order_id: Any = None
     ) -> None:
@@ -4232,8 +4255,23 @@ class YAMLSignalStrategy(Strategy):
         # real liquidation halt on an unprotected position) and instead fell
         # through into the pending-exit retry/resubmit machinery, burning
         # that UNRELATED exit's retry budget (N2).
+        #
+        # JD PROMPT B r3 round-2 fix (W1): clearing the id and returning
+        # UNCONDITIONALLY (as N1 originally did) is correct for an UNRELATED
+        # bracket leg, but drops a real consequence when the leg that just
+        # died IS ALSO the pending exit's own order (a `source=="bracket_
+        # fill"` pending stamps `exit_client_order_id` to that same leg's
+        # cid — see `on_order_filled`'s bracket-fill branch, ~line 3190).
+        # The OLD (pre-N1) code, for that exact related case, fell through
+        # into the retry/ceiling machinery below and — for a terminal
+        # full-close leg (`close_pct >= 100`) — re-asserted
+        # `close_all_positions`. `_pending_exit_is_this_terminal_leg` below
+        # detects precisely that related case (and ONLY that case — an
+        # unrelated leg, or one whose pending's own cid is absent/differs,
+        # still returns immediately exactly as before, preserving N2).
         if client_order_id is not None:
             _cid_str = str(client_order_id)
+            _matched_bracket_leg = False
             _sl_id = getattr(self, "_bracket_sl_id", None)
             if _sl_id is not None and str(_sl_id) == _cid_str:
                 # JD PROMPT B F2: the venue killed the SL — clear the id so
@@ -4250,23 +4288,35 @@ class YAMLSignalStrategy(Strategy):
                     rejection_type.upper(),
                     reason,
                 )
-                return
-            for _tp_attr, _tp_label in (
-                ("_bracket_tp1_id", "TP1"),
-                ("_bracket_tp2_id", "TP2"),
-            ):
-                _tp_id = getattr(self, _tp_attr, None)
-                if _tp_id is not None and str(_tp_id) == _cid_str:
-                    # JD PROMPT B F2: same invariant for TP legs — a dead
-                    # TP order must not leave a stale working id behind.
-                    setattr(self, _tp_attr, None)
-                    logger.warning(
-                        "[native][bracket] %s order %s (reason=%s).",
-                        _tp_label,
-                        rejection_type.upper(),
-                        reason,
-                    )
+                _matched_bracket_leg = True
+            else:
+                for _tp_attr, _tp_label in (
+                    ("_bracket_tp1_id", "TP1"),
+                    ("_bracket_tp2_id", "TP2"),
+                ):
+                    _tp_id = getattr(self, _tp_attr, None)
+                    if _tp_id is not None and str(_tp_id) == _cid_str:
+                        # JD PROMPT B F2: same invariant for TP legs — a dead
+                        # TP order must not leave a stale working id behind.
+                        setattr(self, _tp_attr, None)
+                        logger.warning(
+                            "[native][bracket] %s order %s (reason=%s).",
+                            _tp_label,
+                            rejection_type.upper(),
+                            reason,
+                        )
+                        _matched_bracket_leg = True
+                        break
+            if _matched_bracket_leg:
+                if not self._pending_exit_is_this_terminal_leg(_cid_str):
                     return
+                # W1: this leg's terminal event IS the pending exit's own
+                # death (not an unrelated bracket leg) — fall through into
+                # the shared retry/ceiling logic below exactly like the OLD
+                # code did, restoring the lost close re-assert while
+                # keeping the id cleared (liquidation stays correctly
+                # armed). `self._pending_native_exit` is guaranteed
+                # non-None here (checked inside the helper above).
 
         if self._pending_native_exit is None:
             if self._pending_native_entry is not None:
@@ -4294,6 +4344,53 @@ class YAMLSignalStrategy(Strategy):
                 reason,
             )
             return
+
+        # JD PROMPT B r3 round-2 fix (W3): a terminal event whose cid does
+        # NOT correspond to ANY tracked order — not the compensating
+        # flatten, not a routine cancel, not a bracket leg (both checked
+        # above), and not the pending exit's OWN order (checked here) —
+        # must not consume that pending exit's retry budget. Before this
+        # fix, ANY known-but-unmatched cid (e.g. a bracket id already
+        # cleared by an earlier terminal event, or a genuinely
+        # unknown/stray order) fell straight into the retry counter below,
+        # silently burning a retry that belongs to an exit the venue never
+        # actually rejected.
+        #
+        # Deliberately conservative on AMBIGUITY, not on a clean mismatch:
+        #   - `client_order_id is None` (cannot attribute AT ALL) — the
+        #     guard below does not fire (its own `is not None` check), so
+        #     this case falls through UNCHANGED into the retry path. This
+        #     is intentional fail-closed behavior and is PRESERVED as-is:
+        #     an un-attributable terminal event MIGHT be our own pending
+        #     exit whose event lost its cid somewhere in the adapter, and
+        #     erring toward "assume it's ours, keep trying to close" is
+        #     safer for a live position than erring toward "assume it's
+        #     unrelated, stop retrying" — a position must never silently
+        #     give up its retry budget just because attribution failed.
+        #   - `pending["exit_client_order_id"] is None` (not yet
+        #     P3-stamped — the window between `submit_order()` being
+        #     called and it returning) is equally ambiguous and, for the
+        #     same reason, is NOT treated as "provably unrelated" — the
+        #     guard below only fires on a PROVEN mismatch (both ids
+        #     present and different).
+        #   - a KNOWN cid that provably differs from the pending exit's
+        #     own cid is an unambiguous mismatch: log it (never silently
+        #     swallow — see FIX D precedent above) and return WITHOUT
+        #     touching the retry budget.
+        if client_order_id is not None:
+            _pending_own_cid = self._pending_native_exit.get("exit_client_order_id")
+            if _pending_own_cid is not None and str(_pending_own_cid) != str(client_order_id):
+                logger.warning(
+                    "[native] on_order_%s (reason=%s) for cid=%s does not "
+                    "match the in-flight pending exit's own order (cid=%s) "
+                    "— unrelated/stray terminal event, ignoring without "
+                    "consuming retry budget.",
+                    rejection_type,
+                    reason,
+                    client_order_id,
+                    _pending_own_cid,
+                )
+                return
 
         self._native_exit_rejection_count += 1
 
@@ -4331,6 +4428,33 @@ class YAMLSignalStrategy(Strategy):
                     type(exc).__name__,
                     exc,
                 )
+            else:
+                # JD PROMPT B r3 round-3 (dual-judge CRITICAL, W1+W3 wedge):
+                # `close_all_positions()` is `cpdef void` — verified against
+                # `.venv-nautilus/Lib/site-packages/nautilus_trader/trading/
+                # strategy.pyx` line 1418 — it never returns the
+                # newly-submitted close order(s)/cid, so (unlike
+                # `_resubmit_pending_partial_exit`, which re-stamps
+                # `exit_client_order_id` to its OWN retry's cid after
+                # submit) this full-close retry has no new cid to re-stamp
+                # with. Leaving the STALE cid (the original, now-dead
+                # bracket leg's own id, or a prior retry's) in place would
+                # let the W3 mismatch guard above wrongly REFUSE the next
+                # terminal event for THIS close attempt (its cid will
+                # legitimately differ from that dead id), permanently
+                # swallowing that event — burning no retry budget and never
+                # reaching the ceiling + CRITICAL escalation. Clear the
+                # stamp instead: this makes the pending exit's own cid
+                # ambiguous again (not "provably unrelated" — W3 only fires
+                # when BOTH ids are present and differ), so the existing
+                # fail-closed default for that ambiguity (treat an
+                # unattributable terminal event as possibly ours, keep
+                # retrying) takes back over, restoring pre-diff safety.
+                # `close_pct >= 100` never routes through
+                # `_resubmit_pending_partial_exit`'s cache lookup (that
+                # method only runs for `close_pct < 100`), so this clear
+                # cannot affect that unrelated re-stamp pattern.
+                self._pending_native_exit["exit_client_order_id"] = None
 
     def _resubmit_pending_partial_exit(self, rejection_type: str, reason: Any) -> None:
         """Retry the same bounded reduce-only partial exit intent."""

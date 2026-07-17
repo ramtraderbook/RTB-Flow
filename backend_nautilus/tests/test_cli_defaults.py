@@ -1,6 +1,8 @@
 """TDD: CLI default is nautilus_trade_fill and --allow-native-experimental is removed (B1)."""
 import sys
 import os
+from pathlib import Path
+
 import pytest
 
 # Ensure script path is importable
@@ -8,7 +10,7 @@ _PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(
 _SCRIPTS_DIR = os.path.join(_PROJECT_ROOT, "scripts")
 if _SCRIPTS_DIR not in sys.path:
     sys.path.insert(0, _SCRIPTS_DIR)
-_NAUTILUS_ROOT = "C:/Users/ramir/Desktop/RTB-Flow-v1.0"
+_NAUTILUS_ROOT = str(Path(__file__).resolve().parents[2])
 if _NAUTILUS_ROOT not in sys.path:
     sys.path.insert(0, _NAUTILUS_ROOT)
 
@@ -148,7 +150,6 @@ import json
 import tempfile
 import time
 from datetime import datetime, timezone, timedelta
-from pathlib import Path
 
 
 def _write_gate_summary(path: Path, gate_status: str = "passed", age_days: float = 0) -> None:

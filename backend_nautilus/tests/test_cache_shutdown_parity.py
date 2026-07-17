@@ -169,7 +169,7 @@ class TestCliShutdownEndToEnd:
         import pandas as pd
 
         project_root = Path(__file__).resolve().parent.parent.parent
-        nautilus_root = "C:/Users/ramir/Desktop/RTB-Flow-v1.0"
+        nautilus_root = str(Path(__file__).resolve().parents[2])
         for p in [str(nautilus_root), str(project_root)]:
             if p not in sys.path:
                 sys.path.insert(0, p)

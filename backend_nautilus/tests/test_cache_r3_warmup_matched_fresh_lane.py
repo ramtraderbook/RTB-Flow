@@ -174,7 +174,7 @@ def _resolve_repo_data_dir() -> Path:
 
 _REPO_DATA_DIR = _resolve_repo_data_dir()
 _FIXTURE_DAY = "2026-03-10"
-_STRATEGIES_DIR = Path("C:/Users/ramir/Desktop/RTB-Flow-v1.0/backend/signals/strategies")
+_STRATEGIES_DIR = Path(str(Path(__file__).resolve().parents[2] / "backend" / "signals" / "strategies"))
 _STRATEGY_NAME = "05152026_diagnostic_vwap_tap_fidelity"
 
 

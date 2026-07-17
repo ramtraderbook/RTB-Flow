@@ -239,3 +239,248 @@ class TestF2StillHoldsWithPendingExitNone:
         YAMLSignalStrategy.on_order_rejected(strat, _CidRejectedEvent("SL-CID-5"))
 
         assert strat._bracket_sl_id is None
+
+
+# ═══════════════════════════════════════════════════════════════════════
+# W1 (JD PROMPT B r3, round-2 blind judge) — a bracket leg that is ALSO the
+# pending exit's OWN order must, after the id-clear above, still re-assert
+# close_all_positions when its close_pct >= 100 (mirrors the retry path's
+# exact decision at the bottom of `_handle_exit_rejection`). The N1 fix
+# correctly restored the liquidation-arming id clear but, by returning
+# unconditionally, dropped the close re-assert the OLD (pre-N1) code used
+# to perform via fallthrough into the retry/ceiling machinery for this
+# exact related case. This must NOT regress the N2 fix: an UNRELATED
+# bracket leg (pending's own exit_client_order_id differs from the
+# terminal cid, or is absent) must still return immediately with no
+# re-assert and no retry-count increment — see TestN2 above, unchanged.
+# ═══════════════════════════════════════════════════════════════════════
+
+
+def _pending_full_close_exit_for_leg(cid: str, close_pct: float = 100.0) -> dict:
+    """Shape a `_pending_native_exit` dict as set by a bracket SL/TP2
+    terminal-close fill (source="bracket_fill") whose OWN order is the
+    exact leg identified by `cid` — the precise W1 seam."""
+    return {
+        "reason": "stop_loss",
+        "intended_price": 100.0,
+        "close_pct": close_pct,
+        "direction": "LONG",
+        "quantity": 1.0,
+        "source": "bracket_fill",
+        "exit_client_order_id": cid,
+    }
+
+
+class TestW1CloseReassertedWhenTerminalLegIsThePendingExitItself:
+    def test_sl_rejected_full_close_pending_reasserts_close(self) -> None:
+        """RED against current code: even though the SL leg IS the pending
+        exit's own order (close_pct=100), the current code returns right
+        after the id-clear and NEVER calls close_all_positions."""
+        strat = _bare_liquidation_strategy(side="LONG")
+        strat._pending_native_entry = None
+        strat._bracket_sl_id = "SL-CID-W1"
+        strat._pending_native_exit = _pending_full_close_exit_for_leg("SL-CID-W1")
+        strat._native_exit_rejection_count = 0
+        strat._instrument_id = "BTCUSDT-PERP.BINANCE"
+
+        close_calls: list = []
+        strat.close_all_positions = lambda iid: close_calls.append(iid)
+
+        YAMLSignalStrategy.on_order_rejected(strat, _CidRejectedEvent("SL-CID-W1"))
+
+        assert strat._bracket_sl_id is None, "id must still be cleared (N1 must not regress)"
+        assert close_calls == ["BTCUSDT-PERP.BINANCE"], (
+            "a terminal full-close leg that IS the pending exit's own order "
+            "must still re-assert close_all_positions"
+        )
+
+    def test_sl_rejected_full_close_pending_leaves_liq_standdown_disarmed(self) -> None:
+        """End-to-end: the id clear must still correctly disarm
+        `_liq_bracket_sl_stands_down`, exactly like the N1 test above, even
+        though this case ALSO re-asserts the close."""
+        strat = _bare_liquidation_strategy(
+            side="LONG", entry_price=50_000.0, entry_quantity=1.0,
+            entry_fee=20.0, equity=2_000.0,
+        )
+        strat._pending_native_entry = None
+        strat._native_bracket_exits = True
+        snapshot = strat._compute_liq_snapshot()
+        liq = snapshot["liq"]
+        sl = liq + 500.0
+        strat._current_position = SimpleNamespace(current_sl=sl, tp1_price=None)
+        strat._bracket_sl_id = "SL-CID-W1B"
+
+        assert strat._liq_bracket_sl_stands_down(
+            snapshot, bar_low=liq - 1.0, bar_high=50_100.0
+        ) is True
+
+        strat._pending_native_exit = _pending_full_close_exit_for_leg("SL-CID-W1B")
+        strat._native_exit_rejection_count = 0
+        strat.close_all_positions = lambda iid: None
+
+        YAMLSignalStrategy.on_order_rejected(strat, _CidRejectedEvent("SL-CID-W1B"))
+
+        assert strat._bracket_sl_id is None
+        assert strat._liq_bracket_sl_stands_down(
+            snapshot, bar_low=liq - 1.0, bar_high=50_100.0
+        ) is False
+
+    def test_tp2_canceled_full_close_pending_reasserts_close(self) -> None:
+        """Same fix, TP2 leg (also a full-close leg by design)."""
+        strat = _bare_liquidation_strategy(side="LONG")
+        strat._pending_native_entry = None
+        strat._bracket_tp2_id = "TP2-CID-W1"
+        strat._pending_native_exit = _pending_full_close_exit_for_leg("TP2-CID-W1")
+        strat._native_exit_rejection_count = 0
+        strat._instrument_id = "BTCUSDT-PERP.BINANCE"
+
+        close_calls: list = []
+        strat.close_all_positions = lambda iid: close_calls.append(iid)
+
+        YAMLSignalStrategy.on_order_canceled(strat, _CidRejectedEvent("TP2-CID-W1"))
+
+        assert strat._bracket_tp2_id is None
+        assert close_calls == ["BTCUSDT-PERP.BINANCE"]
+
+    def test_partial_leg_close_pct_below_100_does_not_reassert_close(self) -> None:
+        """The candidate condition explicitly requires close_pct >= 100 — a
+        TP1 partial leg that is also (unusually) the pending exit's own cid
+        but with close_pct < 100 must NOT trigger this close re-assert path
+        (out of W1's scope; must behave exactly as before: clear + return)."""
+        strat = _bare_liquidation_strategy(side="LONG")
+        strat._pending_native_entry = None
+        strat._bracket_tp1_id = "TP1-CID-W1"
+        strat._pending_native_exit = _pending_full_close_exit_for_leg(
+            "TP1-CID-W1", close_pct=50.0
+        )
+        strat._native_exit_rejection_count = 0
+        strat._instrument_id = "BTCUSDT-PERP.BINANCE"
+
+        close_calls: list = []
+        strat.close_all_positions = lambda iid: close_calls.append(iid)
+        resubmit_calls: list = []
+        strat._resubmit_pending_partial_exit = (
+            lambda *a, **k: resubmit_calls.append((a, k))
+        )
+
+        YAMLSignalStrategy.on_order_rejected(strat, _CidRejectedEvent("TP1-CID-W1"))
+
+        assert strat._bracket_tp1_id is None
+        assert close_calls == []
+        assert resubmit_calls == []
+
+
+# ═══════════════════════════════════════════════════════════════════════
+# W3 (JD PROMPT B r3, round-2 blind judge) — a terminal event whose cid
+# matches NOTHING we track (not comp-flatten, not routine-cancel, not any
+# bracket leg id, and NOT the pending exit's own order) must not burn the
+# UNRELATED pending exit's retry budget nor trigger a resubmit/re-assert
+# for an exit the venue never actually rejected.
+# ═══════════════════════════════════════════════════════════════════════
+
+
+def _pending_plain_exit(cid: str = "REAL-EXIT-CID") -> dict:
+    """Shape a `_pending_native_exit` dict as set by a genuine (non-bracket)
+    exit order submitted via `_submit_native_exit`, already P3-stamped with
+    its OWN client_order_id."""
+    return {
+        "reason": "condition_exit",
+        "intended_price": 100.0,
+        "close_pct": 100.0,
+        "direction": "LONG",
+        "quantity": 1.0,
+        "exit_client_order_id": cid,
+    }
+
+
+class TestW3UnmatchedCidDoesNotBurnUnrelatedPendingExitRetryBudget:
+    def test_unknown_cid_with_active_pending_exit_does_not_increment_retry_count(
+        self,
+    ) -> None:
+        """RED against current code: an unrelated stray cid (matches no
+        bracket id, no comp-flatten id, no routine-cancel id, and is NOT the
+        pending exit's own cid) still falls straight into
+        `self._native_exit_rejection_count += 1` and re-asserts
+        close_all_positions for an exit the venue never rejected."""
+        strat = _bare_liquidation_strategy(side="LONG")
+        strat._pending_native_entry = None
+        strat._pending_native_exit = _pending_plain_exit("REAL-EXIT-CID")
+        strat._native_exit_rejection_count = 0
+        strat._instrument_id = "BTCUSDT-PERP.BINANCE"
+
+        close_calls: list = []
+        strat.close_all_positions = lambda iid: close_calls.append(iid)
+        resubmit_calls: list = []
+        strat._resubmit_pending_partial_exit = (
+            lambda *a, **k: resubmit_calls.append((a, k))
+        )
+
+        YAMLSignalStrategy.on_order_rejected(strat, _CidRejectedEvent("STRAY-UNKNOWN-CID"))
+
+        assert strat._native_exit_rejection_count == 0, (
+            "an unmatched cid must not consume the unrelated pending exit's "
+            "retry budget"
+        )
+        assert close_calls == []
+        assert resubmit_calls == []
+
+    def test_stale_already_cleared_bracket_id_does_not_burn_retry_budget(self) -> None:
+        """Same guard: a cid that USED TO be a bracket leg id but was already
+        cleared by an earlier terminal event (so it matches nothing tracked
+        NOW) must not burn an unrelated pending exit's retry either."""
+        strat = _bare_liquidation_strategy(side="LONG")
+        strat._pending_native_entry = None
+        strat._bracket_sl_id = None  # already cleared earlier
+        strat._pending_native_exit = _pending_plain_exit("REAL-EXIT-CID")
+        strat._native_exit_rejection_count = 0
+        strat._instrument_id = "BTCUSDT-PERP.BINANCE"
+
+        close_calls: list = []
+        strat.close_all_positions = lambda iid: close_calls.append(iid)
+
+        YAMLSignalStrategy.on_order_expired(strat, _CidRejectedEvent("SL-CID-ALREADY-DEAD"))
+
+        assert strat._native_exit_rejection_count == 0
+        assert close_calls == []
+
+    def test_matching_cid_still_retries_normally(self) -> None:
+        """Sanity/non-regression: when the terminal event's cid DOES match
+        the pending exit's own order, the normal retry path must still
+        fire exactly as before (this is the legitimate case W3 must not
+        break)."""
+        strat = _bare_liquidation_strategy(side="LONG")
+        strat._pending_native_entry = None
+        strat._pending_native_exit = _pending_plain_exit("REAL-EXIT-CID")
+        strat._native_exit_rejection_count = 0
+        strat._instrument_id = "BTCUSDT-PERP.BINANCE"
+
+        close_calls: list = []
+        strat.close_all_positions = lambda iid: close_calls.append(iid)
+
+        YAMLSignalStrategy.on_order_rejected(strat, _CidRejectedEvent("REAL-EXIT-CID"))
+
+        assert strat._native_exit_rejection_count == 1
+        assert close_calls == ["BTCUSDT-PERP.BINANCE"]
+
+    def test_missing_client_order_id_stays_fail_closed_unchanged(self) -> None:
+        """Deliberate NON-fix: an event with NO client_order_id at all
+        cannot be attributed either way, so the existing fail-closed
+        behavior (treat as possibly-ours, keep retrying) must be preserved
+        UNCHANGED — this is the pre-existing `_FakeRejectedEvent` path
+        already covered extensively in test_native_exit_rejection.py,
+        re-asserted here for locality with the other W3 cases."""
+        from backend_nautilus.tests.test_native_exit_rejection import _FakeRejectedEvent
+
+        strat = _bare_liquidation_strategy(side="LONG")
+        strat._pending_native_entry = None
+        strat._pending_native_exit = _pending_plain_exit("REAL-EXIT-CID")
+        strat._native_exit_rejection_count = 0
+        strat._instrument_id = "BTCUSDT-PERP.BINANCE"
+
+        close_calls: list = []
+        strat.close_all_positions = lambda iid: close_calls.append(iid)
+
+        YAMLSignalStrategy.on_order_rejected(strat, _FakeRejectedEvent("SOME_REASON"))
+
+        assert strat._native_exit_rejection_count == 1
+        assert close_calls == ["BTCUSDT-PERP.BINANCE"]
