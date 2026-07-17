@@ -32,6 +32,8 @@ for _p in [_NAUTILUS_ROOT, _PROJECT_ROOT]:
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
+from nautilus_trader.model.identifiers import ClientOrderId  # noqa: E402
+
 from backend_nautilus.signals.yaml_signal_strategy import YAMLSignalStrategy  # noqa: E402
 
 
@@ -43,10 +45,20 @@ class _FakeOrder:
 
 
 class _FakeCache:
+    """Enforces the REAL Cache.order() contract (Cython-typed
+    `cpdef Order order(self, ClientOrderId client_order_id)`, cache.pyx:4632) —
+    a bare str MUST raise TypeError there, so this fake must never be more
+    permissive than the real dependency (a str-coercing fake hid a production
+    dead-code bug for two full JD rounds)."""
+
     def __init__(self, orders: dict[str, _FakeOrder]) -> None:
         self._orders = orders
 
     def order(self, cid):
+        if not isinstance(cid, ClientOrderId):
+            raise TypeError(
+                f"Cache.order() requires a ClientOrderId, got {type(cid).__name__} ({cid!r})"
+            )
         return self._orders.get(str(cid))
 
 

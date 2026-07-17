@@ -27,7 +27,7 @@ from __future__ import annotations
 
 import pytest
 
-from nautilus_trader.model.identifiers import InstrumentId
+from nautilus_trader.model.identifiers import ClientOrderId, InstrumentId
 
 from backend_nautilus.backtest.config import BacktestConfig
 from backend_nautilus.registry.adapter import RegistryAdapter
@@ -44,10 +44,22 @@ class _FakeOrder:
 
 
 class _FakeCache:
+    """Enforces the REAL ``Cache.order()`` contract (Cython-typed
+    ``cpdef Order order(self, ClientOrderId client_order_id)``,
+    ``cache.pyx:4632`` — a bare ``str`` raises ``TypeError`` there). MUST
+    NEVER be more permissive than the real dependency (mem #2679: a
+    str-coercing fake hid a production dead-code bug for two full JD
+    rounds; the exact same class of bug independently existed in
+    ``cancel_pending_native_entry`` — this fake used to hide it too)."""
+
     def __init__(self, orders: dict) -> None:
         self._orders = orders
 
     def order(self, cid):
+        if not isinstance(cid, ClientOrderId):
+            raise TypeError(
+                f"Cache.order() requires a ClientOrderId, got {type(cid).__name__} ({cid!r})"
+            )
         return self._orders.get(str(cid))
 
 

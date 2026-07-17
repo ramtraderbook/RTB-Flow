@@ -352,50 +352,134 @@ class TestF6CompatFixedUsdClampedByMaxPct:
 # F8 — `scripts/run_backtest_nautilus.py` funding reconciliation
 # (funding_reconciled / funding_recon_delta).
 #
-# NOT directly unit-testable at a smaller seam: unlike F5's
-# `_compute_funding_coverage` (a standalone, importable, pure function —
-# see test_funding_coverage_banner.py), the F8 reconciliation block lives
-# INLINE inside `main()` (scripts/run_backtest_nautilus.py, immediately
-# after `metrics["funding_total"]` is set), inter-leaved with heavy CLI/
-# cache/catalog plumbing. Extracting it into a standalone helper would be a
-# production-logic change, out of scope for this TEST/DOC-ONLY pass.
-# Driving it via a full `main()` invocation would require real on-disk
-# aggTrades/cache data this sandboxed environment does not have — the
-# existing `test_run_backtest_nautilus.py` already attempts exactly that
-# and is flagged as a known pre-existing environmental failure in this
-# repo for that reason.
-#
-# What follows is therefore a SOURCE-LEVEL regression lock (not an
-# executed unit test — disclosed explicitly per the G6 instructions): it
-# pins the exact reconciliation formula so a revert of the fix (dropping
-# the tolerance check, or reverting the RONDA-2 follow-up that sums over
-# `all_trades` instead of the OPEN-filtered `metrics_input_trades`) fails
-# this test immediately.
+# JD PROMPT B R3 follow-up: the reconciliation arithmetic used to live
+# INLINE inside `main()`, so the prior test in this class was a
+# SOURCE-LEVEL regression lock (`inspect.getsource(main)` substring
+# assertions) — brittle to any cosmetic refactor of `main()` and never
+# actually EXECUTED the formula. It has been extracted into the PURE,
+# standalone `_reconcile_funding_tallies` helper (mirrors `_compute_
+# funding_coverage`'s existing extraction — see its docstring), so this is
+# now a real BEHAVIORAL unit test that drives the formula directly:
+# matching tallies, diverging tallies, and the tolerance boundary.
+# `main()`'s call site and the WARNING log message are unchanged (byte-
+# identical output) — only the arithmetic moved.
 # ═══════════════════════════════════════════════════════════════════════
 
 
-class TestF8FundingReconciliationSourceLock:
-    def test_reconciliation_formula_is_present_in_main(self) -> None:
+class TestF8FundingReconciliationBehavioral:
+    def test_matching_tallies_reconcile(self) -> None:
+        """Counter matches the sum over ALL trades (open + closed) exactly ->
+        zero delta, reconciled True."""
+        import scripts.run_backtest_nautilus as run_mod
+
+        all_trades = [{"accrued_funding": 1.5}, {"accrued_funding": -0.5}]
+        ledger, delta, tol, reconciled = run_mod._reconcile_funding_tallies(1.0, all_trades)
+
+        assert ledger == pytest.approx(1.0)
+        assert delta == pytest.approx(0.0)
+        assert reconciled is True
+        assert tol > 0.0
+
+    def test_still_open_trade_row_counts_toward_the_ledger_sum(self) -> None:
+        """RONDA 2 (F8 R2): the ledger sum must iterate ALL_TRADES (open +
+        closed), not an OPEN-filtered subset — a position still OPEN at
+        end-of-data (no EOD synthetic close) still carries accrued_funding
+        on its row and must be counted, or a genuinely-reconciled run would
+        wrongly flag a mismatch."""
+        import scripts.run_backtest_nautilus as run_mod
+
+        all_trades = [
+            {"accrued_funding": 2.0, "status": "CLOSED"},
+            {"accrued_funding": 0.75, "status": "OPEN"},  # still-open row
+        ]
+        ledger, delta, _tol, reconciled = run_mod._reconcile_funding_tallies(2.75, all_trades)
+
+        assert ledger == pytest.approx(2.75), (
+            "the still-OPEN row's accrued_funding must be included in the "
+            "ledger sum"
+        )
+        assert reconciled is True
+        assert delta == pytest.approx(0.0)
+
+    def test_diverging_tallies_do_not_reconcile(self) -> None:
+        """A material gap between the counter and the ledger sum (funding
+        lost/double-counted) must NOT reconcile."""
+        import scripts.run_backtest_nautilus as run_mod
+
+        all_trades = [{"accrued_funding": 1.0}]
+        ledger, delta, tol, reconciled = run_mod._reconcile_funding_tallies(5.0, all_trades)
+
+        assert ledger == pytest.approx(1.0)
+        assert delta == pytest.approx(4.0)
+        assert abs(delta) > tol
+        assert reconciled is False
+
+    def test_missing_accrued_funding_field_treated_as_zero(self) -> None:
+        """A trade row with no `accrued_funding` key at all (e.g. a non-
+        funding-modeled run) must be treated as 0.0 via `_safe_float`, not
+        raise."""
+        import scripts.run_backtest_nautilus as run_mod
+
+        all_trades = [{"status": "CLOSED"}, {"accrued_funding": None}]
+        ledger, delta, _tol, reconciled = run_mod._reconcile_funding_tallies(0.0, all_trades)
+
+        assert ledger == pytest.approx(0.0)
+        assert delta == pytest.approx(0.0)
+        assert reconciled is True
+
+    def test_tolerance_combines_absolute_and_relative_epsilon(self) -> None:
+        """The tolerance must grow with the magnitude of the counter (a
+        relative component) on top of a fixed absolute floor — pins the
+        `1e-6 + 1e-6 * abs(funding_counter)` formula behaviorally instead of
+        via source-substring."""
+        import scripts.run_backtest_nautilus as run_mod
+
+        _ledger_small, _delta_small, tol_small, _rec_small = (
+            run_mod._reconcile_funding_tallies(0.0, [])
+        )
+        _ledger_large, _delta_large, tol_large, _rec_large = (
+            run_mod._reconcile_funding_tallies(1_000_000.0, [])
+        )
+
+        assert tol_small == pytest.approx(1e-6)
+        assert tol_large > tol_small, (
+            "tolerance must scale with the counter magnitude (relative "
+            "epsilon component), not stay pinned at the absolute floor"
+        )
+
+    def test_delta_exactly_at_tolerance_boundary_reconciles(self) -> None:
+        """Boundary case: a delta EXACTLY equal to the tolerance must still
+        reconcile (`<=`, not `<`). funding_counter=0.0 keeps every value
+        bit-exact (no float re-association noise from a subtraction
+        identity), isolating the `<=` vs `<` behavior itself."""
+        import scripts.run_backtest_nautilus as run_mod
+
+        all_trades = [{"accrued_funding": -1e-6}]
+        ledger, delta, tol, reconciled = run_mod._reconcile_funding_tallies(0.0, all_trades)
+
+        assert tol == 1e-6
+        assert delta == tol
+        assert reconciled is True
+
+    def test_delta_just_past_tolerance_boundary_does_not_reconcile(self) -> None:
+        """Boundary case: a delta a hair PAST the tolerance must not
+        reconcile."""
+        import scripts.run_backtest_nautilus as run_mod
+
+        all_trades = [{"accrued_funding": -(1e-6 + 1e-9)}]
+        _ledger, delta, tol, reconciled = run_mod._reconcile_funding_tallies(0.0, all_trades)
+
+        assert abs(delta) > tol
+        assert reconciled is False
+
+    def test_main_call_site_uses_the_extracted_helper(self) -> None:
+        """Wiring guard: `main()` must call the extracted helper (not
+        reintroduce the inline formula) and assign its outputs to the same
+        metrics keys — byte-identical output, relocation only."""
         import scripts.run_backtest_nautilus as run_mod
 
         source = inspect.getsource(run_mod.main)
 
-        assert (
-            '_funding_ledger = sum(_safe_float(t.get("accrued_funding")) '
-            "for t in all_trades)"
-        ) in source, (
-            "F8 R2: the ledger sum must iterate ALL_TRADES (open+closed), not "
-            "the OPEN-filtered metrics_input_trades — else a position still "
-            "OPEN at end-of-data (no EOD synthetic close) flags a spurious "
-            "mismatch."
-        )
-        assert (
-            'metrics["funding_recon_delta"] = _funding_recon_delta' in source
-        )
-        assert (
-            'metrics["funding_reconciled"] = abs(_funding_recon_delta) '
-            "<= _funding_recon_tol"
-        ) in source
-        assert (
-            "_funding_recon_tol = 1e-6 + 1e-6 * abs(_funding_counter)" in source
-        ), "reconciliation tolerance must combine an absolute + relative epsilon"
+        assert "_reconcile_funding_tallies(_funding_counter, all_trades)" in source
+        assert 'metrics["funding_recon_delta"] = _funding_recon_delta' in source
+        assert 'metrics["funding_reconciled"] = _funding_reconciled' in source

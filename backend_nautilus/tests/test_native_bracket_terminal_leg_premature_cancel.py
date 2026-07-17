@@ -52,13 +52,20 @@ class _FakeOrder:
 
 
 class _FakeCache:
-    """Minimal cache.order(cid) lookup keyed by str(cid). Accepts both a raw str
-    and a ClientOrderId (str() unwraps its .value)."""
+    """Enforces the REAL Cache.order() contract (Cython-typed
+    `cpdef Order order(self, ClientOrderId client_order_id)`, cache.pyx:4632) —
+    a bare str MUST raise TypeError there, so this fake must never be more
+    permissive than the real dependency (a str-coercing fake hid a production
+    dead-code bug for two full JD rounds)."""
 
     def __init__(self, orders: dict[str, _FakeOrder]) -> None:
         self._orders = orders
 
     def order(self, cid):
+        if not isinstance(cid, ClientOrderId):
+            raise TypeError(
+                f"Cache.order() requires a ClientOrderId, got {type(cid).__name__} ({cid!r})"
+            )
         return self._orders.get(str(cid))
 
 

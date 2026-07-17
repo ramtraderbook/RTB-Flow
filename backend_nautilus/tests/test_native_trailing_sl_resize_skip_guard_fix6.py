@@ -34,6 +34,8 @@ for _p in [_NAUTILUS_ROOT, _PROJECT_ROOT]:
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
+from nautilus_trader.model.identifiers import ClientOrderId  # noqa: E402
+
 from backend_nautilus.signals.yaml_signal_strategy import YAMLSignalStrategy  # noqa: E402
 
 
@@ -69,11 +71,28 @@ def _bare_partial_close_strategy(reason: str, sl_order_closed: bool = False):
     return strat
 
 
+def _strict_order_lookup(strat):
+    """Enforces the REAL Cache.order() contract (Cython-typed
+    `cpdef Order order(self, ClientOrderId client_order_id)`, cache.pyx:4632) —
+    a bare str MUST raise TypeError there, so this fake must never be more
+    permissive than the real dependency (a str-coercing fake hid a production
+    dead-code bug for two full JD rounds)."""
+
+    def _order(cid):
+        if not isinstance(cid, ClientOrderId):
+            raise TypeError(
+                f"Cache.order() requires a ClientOrderId, got {type(cid).__name__} ({cid!r})"
+            )
+        return strat._exit_order
+
+    return _order
+
+
 @contextmanager
 def _patched_cache(strat):
     """`cache` is a read-only property on the Actor base — patch it (as FIX5 does)."""
     with patch.object(YAMLSignalStrategy, "cache", new_callable=PropertyMock) as c:
-        c.return_value = SimpleNamespace(order=lambda _cid: strat._exit_order)
+        c.return_value = SimpleNamespace(order=_strict_order_lookup(strat))
         yield
 
 
