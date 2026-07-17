@@ -549,6 +549,24 @@ def test_engine_path_dependency_vs_full_parity(cell: ParityCell):
             f"here; covered by the in-process matrix (NOT a pass)"
         )
 
+    # Depth-dependent strategies cannot run the `full` (compat) leg AT ALL: depth
+    # actors are opt-in ONLY via the dependency plan, so `--planner-mode compat`
+    # makes the runner refuse the run fail-closed ("this strategy requires depth
+    # actor(s), but the run would not build them"). A dependency-vs-full
+    # comparison is therefore structurally unexercisable for these — the compat
+    # leg has no plan to compare against, by design. Same shape as the
+    # VALIDATED-guard skip above. Uses the runner's OWN predicate
+    # (`plan.depth_actor_trust_tiers`, see `run_backtest_nautilus.py`) so this
+    # skip condition can never drift from the refusal it is anticipating.
+    if plan.depth_actor_trust_tiers:
+        pytest.skip(
+            f"{cell.strategy} requires depth actor(s) "
+            f"({', '.join(sorted(plan.depth_actor_trust_tiers))}) — depth actors are opt-in "
+            f"ONLY via the dependency plan, so the `--planner-mode compat` leg is refused "
+            f"fail-closed by the runner and dependency-vs-full is not exercisable here "
+            f"(NOT a pass)"
+        )
+
     dep = _run_backtest(cell.strategy, cell.day, timeout_s=_FULL_DAY_RUN_TIMEOUT_S)
     full = _run_backtest(
         cell.strategy,
