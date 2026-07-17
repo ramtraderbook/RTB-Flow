@@ -1,13 +1,15 @@
 """TDD: _build_report_text omits native experimental labels (B1 promotion)."""
 import sys
 import os
+from pathlib import Path
+
 import pytest
 
 _PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 _SCRIPTS_DIR = os.path.join(_PROJECT_ROOT, "scripts")
 if _SCRIPTS_DIR not in sys.path:
     sys.path.insert(0, _SCRIPTS_DIR)
-_NAUTILUS_ROOT = "C:/Users/ramir/Desktop/RTB-Flow-v1.0"
+_NAUTILUS_ROOT = str(Path(__file__).resolve().parents[2])
 if _NAUTILUS_ROOT not in sys.path:
     sys.path.insert(0, _NAUTILUS_ROOT)
 

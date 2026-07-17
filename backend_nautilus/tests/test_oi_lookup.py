@@ -19,7 +19,7 @@ import pytest
 
 from backend_nautilus.data.oi_lookup import OILookup
 
-DATA_DIR = Path("C:/Users/ramir/Desktop/RTB-Flow-v1.0/data")
+DATA_DIR = Path(str(Path(__file__).resolve().parents[2] / "data"))
 SYMBOL = "btcusdt"
 
 

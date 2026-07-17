@@ -176,7 +176,7 @@ class TestRealDataSignalParity:
             pytest.skip(f"No real or fixture aggTrades data for 2026-03-10: {ex}")
 
         strategy_name = "05152026_diagnostic_vwap_tap_fidelity"
-        strategies_dir = Path("C:/Users/ramir/Desktop/RTB-Flow-v1.0/backend/signals/strategies")
+        strategies_dir = Path(str(Path(__file__).resolve().parents[2] / "backend" / "signals" / "strategies"))
         if not (strategies_dir / f"{strategy_name}.yaml").exists():
             pytest.skip(f"Canary strategy file not found: {strategy_name}.yaml")
 

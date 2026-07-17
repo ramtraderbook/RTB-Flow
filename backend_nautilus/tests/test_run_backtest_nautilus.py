@@ -26,8 +26,8 @@ import pytest
 from contextlib import contextmanager
 
 # ── Paths ─────────────────────────────────────────────────────────────────────
-MASTER_ROOT   = Path("C:/Users/ramir/Desktop/RTB-Flow-v1.0")
-NAUTILUS_ROOT = Path("C:/Users/ramir/Desktop/RTB-Flow-v1.0")
+MASTER_ROOT   = Path(str(Path(__file__).resolve().parents[2]))
+NAUTILUS_ROOT = Path(str(Path(__file__).resolve().parents[2]))
 CLI_SCRIPT    = MASTER_ROOT / "scripts" / "run_backtest_nautilus.py"
 DATA_DIR      = MASTER_ROOT / "data"
 STRAT_DIR     = MASTER_ROOT / "backend" / "signals" / "strategies"
@@ -1051,6 +1051,14 @@ def test_parse_args_accepts_nautilus_cache_dir_override(monkeypatch):
 
 def test_cli_rejects_native_execution_with_nautilus_cache_before_writing_outputs(tmp_path):
     """Slice A cache screening only supports compat_fixed_slippage execution mode."""
+    # Same real-data gate as this file's other subprocess CLI tests (e.g.
+    # test_cli_execution_mode_nautilus_trade_fill_warns_and_runs above): the
+    # CLI's own "no aggTrades data available" check runs before this guard
+    # can be observed, so on a data-free checkout the subprocess exits for a
+    # DIFFERENT (also legitimate) reason than the one this test asserts on.
+    if not AGG_TRADES.exists():
+        pytest.skip(f"aggTrades not found: {AGG_TRADES}")
+
     out = tmp_path / "native_cache_rejected"
     result = subprocess.run(
         [PYTHON, str(CLI_SCRIPT),

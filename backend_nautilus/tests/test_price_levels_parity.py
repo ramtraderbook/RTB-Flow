@@ -35,9 +35,23 @@ from backend_nautilus.indicators.general.price_levels_actor import (
 )
 from backend_nautilus.data.klines_1d import aggregate_klines_1d
 from backend_nautilus.registry.adapter import RegistryAdapter
+from backend_nautilus.tests.fixtures.fixture_data import resolve_data_dir
 
-MASTER_DATA = Path("C:/Users/ramir/Desktop/RTB-Flow-v1.0/data")
+MASTER_DATA = Path(str(Path(__file__).resolve().parents[2] / "data"))
 AGG_TRADES_DIR = MASTER_DATA / "btcusdt" / "aggTrades"
+
+# test_seed_quarterly_daily_excluded needs REAL klines_1m data to seed the
+# annual/semiannual/monthly/weekly periods — MASTER_DATA.is_dir() alone is a
+# false-positive on a checkout where data/ exists but is empty of historical
+# data (see CLAUDE.md "Datos descargados"). resolve_data_dir() prefers local
+# data/ and falls back to the committed CI fixture (single day: 2026-03-09).
+_REQUIRED_KLINES_FILES = ("btcusdt/klines_1m/2026-03-09.parquet",)
+try:
+    _KLINES_DATA_DIR = resolve_data_dir(_REQUIRED_KLINES_FILES)
+    _KLINES_DATA_AVAILABLE = True
+except FileNotFoundError:
+    _KLINES_DATA_DIR = MASTER_DATA
+    _KLINES_DATA_AVAILABLE = False
 INSTRUMENT_ID = InstrumentId.from_str("BTCUSDT-PERP.BINANCE")
 
 
@@ -207,13 +221,13 @@ def test_real_day_parity() -> None:
 # C.3 — quarterly/daily NOT seeded (master parity I-E)
 # ---------------------------------------------------------------------------
 
-@pytest.mark.skipif(not MASTER_DATA.is_dir(), reason="Master data not available")
+@pytest.mark.skipif(not _KLINES_DATA_AVAILABLE, reason="Master klines data not available (no local data/ and no committed fixture)")
 def test_seed_quarterly_daily_excluded() -> None:
     """quarterly and daily periods must NOT be initialized from klines (I-E)."""
     replay_start_ms = 1_773_100_800_000  # 2026-03-10 00:00:00 UTC
 
     registry = RegistryAdapter()
-    actor = _make_actor(registry, replay_start_ms=replay_start_ms)
+    actor = _make_actor(registry, replay_start_ms=replay_start_ms, data_dir=_KLINES_DATA_DIR)
 
     # After on_start() seeding, quarterly and daily _high/_low/_period_start
     # should remain at initial values (0.0 and math.inf respectively)
@@ -296,12 +310,12 @@ def test_breakout_signal_is_consumed_after_read() -> None:
 # C.5 — I-8 + period seed bounds
 # ---------------------------------------------------------------------------
 
-@pytest.mark.skipif(not MASTER_DATA.is_dir(), reason="Master data not available")
+@pytest.mark.skipif(not _KLINES_DATA_AVAILABLE, reason="Master klines data not available (no local data/ and no committed fixture)")
 def test_seed_i8_periods() -> None:
     """I-8 satisfied for all 4 seeded periods: klines used close before replay_start_ms."""
     replay_start_ms = 1_773_100_800_000
 
-    klines_1d = aggregate_klines_1d(MASTER_DATA, replay_start_ms)
+    klines_1d = aggregate_klines_1d(_KLINES_DATA_DIR, replay_start_ms)
     if not klines_1d:
         pytest.skip("No 1D klines available")
 

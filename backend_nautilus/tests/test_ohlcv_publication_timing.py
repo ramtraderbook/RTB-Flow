@@ -53,7 +53,7 @@ from backend_nautilus.indicators.base_accumulator_actor import TIMEFRAMES, _make
 from backend_nautilus.indicators.general.ohlcv_actor import OHLCVActor
 from backend_nautilus.registry.adapter import RegistryAdapter
 
-MASTER_DATA = Path("C:/Users/ramir/Desktop/RTB-Flow-v1.0/data")
+MASTER_DATA = Path(str(Path(__file__).resolve().parents[2] / "data"))
 INSTRUMENT_ID = InstrumentId.from_str("BTCUSDT-PERP.BINANCE")
 
 # 5m duration in ms

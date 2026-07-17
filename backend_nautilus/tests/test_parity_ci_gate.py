@@ -26,6 +26,7 @@ This test runs in CI via the committed fixture dataset under
 backend_nautilus/tests/fixtures/data/. It prefers local data/ when available.
 """
 
+from pathlib import Path
 import importlib.util
 import json
 import os
@@ -41,7 +42,7 @@ from backend_nautilus.tests.fixtures.fixture_data import resolve_data_dir
 PROJECT_ROOT = os.path.dirname(
     os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 )
-NAUTILUS_ROOT = "C:/Users/ramir/Desktop/RTB-Flow-v1.0"
+NAUTILUS_ROOT = str(Path(__file__).resolve().parents[2])
 CLI_SCRIPT = os.path.join(PROJECT_ROOT, "scripts", "run_backtest_nautilus.py")
 
 

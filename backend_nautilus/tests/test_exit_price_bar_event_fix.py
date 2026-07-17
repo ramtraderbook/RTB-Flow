@@ -37,7 +37,7 @@ from decimal import Decimal
 from pathlib import Path
 
 _PROJECT_ROOT = str(Path(__file__).resolve().parents[2])
-_NAUTILUS_ROOT = "C:/Users/ramir/Desktop/RTB-Flow-v1.0"
+_NAUTILUS_ROOT = str(Path(__file__).resolve().parents[2])
 for _p in [_NAUTILUS_ROOT, _PROJECT_ROOT]:
     if _p not in sys.path:
         sys.path.insert(0, _p)
@@ -153,7 +153,7 @@ def _build_engine(
     engine.add_instrument(instrument)
 
     registry = RegistryAdapter()
-    ohlcv_actor = OHLCVActor(registry=registry, data_dir=Path("C:/Users/ramir/Desktop/RTB-Flow-v1.0/data"))
+    ohlcv_actor = OHLCVActor(registry=registry, data_dir=Path(str(Path(__file__).resolve().parents[2] / "data")))
     probe = _OnBarExitPriceProbe(registry=registry)
     snapshot_actor = BarSnapshotActor(registry=registry, instrument_id=INSTRUMENT_ID)
 

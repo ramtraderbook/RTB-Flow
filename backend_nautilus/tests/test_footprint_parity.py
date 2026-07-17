@@ -35,7 +35,7 @@ from backend_nautilus.indicators.orderflow.footprint_actor import (
 )
 from backend_nautilus.registry.adapter import RegistryAdapter
 
-MASTER_DATA = Path("C:/Users/ramir/Desktop/RTB-Flow-v1.0/data")
+MASTER_DATA = Path(str(Path(__file__).resolve().parents[2] / "data"))
 AGG_TRADES_DIR = MASTER_DATA / "btcusdt" / "aggTrades"
 INSTRUMENT_ID = InstrumentId.from_str("BTCUSDT-PERP.BINANCE")
 

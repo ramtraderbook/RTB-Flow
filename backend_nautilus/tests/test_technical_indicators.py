@@ -51,7 +51,7 @@ from backend_nautilus.indicators.technical.technical_actor import (
 from backend_nautilus.registry.adapter import RegistryAdapter
 
 INSTRUMENT_ID = InstrumentId.from_str(INSTRUMENT_ID_STR)
-DATA_DIR = Path("C:/Users/ramir/Desktop/RTB-Flow-v1.0/data")
+DATA_DIR = Path(str(Path(__file__).resolve().parents[2] / "data"))
 
 # ---------------------------------------------------------------------------
 # Helpers
