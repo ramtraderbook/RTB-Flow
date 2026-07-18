@@ -99,6 +99,7 @@ from backend.probability.features.flow_volatility import (
     delta_zscore,
     read_volume_z,
 )
+from backend.probability.outcomes.conditional_labels import resolve_two_extreme_conditional
 from backend.probability.outcomes.labels import (
     OutcomeLabels,
     label_day_event,
@@ -107,6 +108,12 @@ from backend.probability.outcomes.labels import (
     label_overnight_event,
 )
 from backend.probability.stats.aggregation import AggregationRecord, aggregate_boolean_cells
+from backend.probability.stats.conditional import (
+    ConditionalRecord,
+    UnconditionalRecord,
+    aggregate_conditional_cells,
+    aggregate_unconditional_same_outcome,
+)
 from backend.probability.stats.descriptives import describe
 from backend.probability.stats.proportion import wilson_interval
 import backend.probability.studies  # noqa: F401  (side effect: registers all shipped studies)
@@ -144,6 +151,11 @@ _FLOW_VOL_FILE = _PKG_DIR / "features" / "flow_volatility.py"
 _SESSION_STRUCTURE_FILE = _PKG_DIR / "features" / "session_structure.py"
 _SNAPSHOT_UTILS_FILE = _PKG_DIR / "snapshot_utils.py"
 _KLINES_SPINE_FILE = _PKG_DIR / "features" / "klines_spine.py"  # Batch 8 pivot
+# spe-dynamic-conditional-probabilities — the shared conditional (sequential
+# probability) resolver + aggregator, hashed into every study that mines
+# conditional cells (A, B, C) so a change there bumps their `code_hash` too.
+_CONDITIONAL_LABELS_FILE = _PKG_DIR / "outcomes" / "conditional_labels.py"
+_CONDITIONAL_STATS_FILE = _PKG_DIR / "stats" / "conditional.py"
 
 # Per-study hashed module files (design.md Decision D) — deliberately
 # per-study (not one shared giant list) so a code change confined to, say,
@@ -152,16 +164,19 @@ _STUDY_HASHED_FILES: dict[str, tuple[Path, ...]] = {
     "B": (
         _RUNNER_FILE, _DETECTOR_FILE, _SPECS_FILE, _LABELS_FILE, _VP_FEATURE_FILE,
         _FLOW_VOL_FILE, _KLINES_SPINE_FILE, _PKG_DIR / "studies" / "vp_prior_day.py",
+        _CONDITIONAL_LABELS_FILE, _CONDITIONAL_STATS_FILE,
     ),
     "A": (
         _RUNNER_FILE, _DETECTOR_FILE, _SPECS_FILE, _LABELS_FILE, _SESSION_STRUCTURE_FILE,
         _SNAPSHOT_UTILS_FILE, _AGGREGATION_FILE, _KLINES_SPINE_FILE,
         _PKG_DIR / "studies" / "overnight.py",
+        _CONDITIONAL_LABELS_FILE, _CONDITIONAL_STATS_FILE,
     ),
     "C": (
         _RUNNER_FILE, _DETECTOR_FILE, _SPECS_FILE, _LABELS_FILE, _SESSION_STRUCTURE_FILE,
         _SNAPSHOT_UTILS_FILE, _AGGREGATION_FILE, _KLINES_SPINE_FILE,
         _PKG_DIR / "studies" / "initial_balance.py",
+        _CONDITIONAL_LABELS_FILE, _CONDITIONAL_STATS_FILE,
     ),
     "D": (
         _RUNNER_FILE, _DETECTOR_FILE, _SPECS_FILE, _LABELS_FILE, _SESSION_STRUCTURE_FILE,
@@ -171,6 +186,16 @@ _STUDY_HASHED_FILES: dict[str, tuple[Path, ...]] = {
         _RUNNER_FILE, _DETECTOR_FILE, _SPECS_FILE, _LABELS_FILE, _SESSION_STRUCTURE_FILE,
         _SNAPSHOT_UTILS_FILE, _AGGREGATION_FILE, _KLINES_SPINE_FILE,
         _PKG_DIR / "studies" / "volatility_regime.py",
+        # JD C3 WARNING (spe-dynamic-conditional-probabilities) — Study E
+        # reuses `_mine_study_c`/`_mine_study_d` DIRECTLY (`_mine_study_e`
+        # docstring), so its own registration modules AND the shared
+        # conditional (sequential) machinery must be hashed here too —
+        # matches how A/B/C already include `_CONDITIONAL_LABELS_FILE`/
+        # `_CONDITIONAL_STATS_FILE`. Without this, a change to either
+        # study's own module (or the conditional resolver/aggregator) never
+        # bumps E's `code_hash`/`book_id`, silently staling its cache.
+        _PKG_DIR / "studies" / "initial_balance.py", _PKG_DIR / "studies" / "gap.py",
+        _CONDITIONAL_LABELS_FILE, _CONDITIONAL_STATS_FILE,
     ),
     "F": (
         _RUNNER_FILE, _SPECS_FILE, _AGGREGATION_FILE, _PKG_DIR / "studies" / "seasonal.py",
@@ -560,6 +585,18 @@ def _mine_study_b(
     # `event is None` here is ALWAYS true missing/degenerate data.
     missing_data_days: list[str] = []
     no_event_days: list[str] = []
+    # spe-dynamic-conditional-probabilities — "given the FIRST VA extreme
+    # broken was VAH, P(then also breaks VAL / walks VA end-to-end);
+    # symmetric for VAL-first" (reuses `event.break_vah_ts_ms`/
+    # `break_val_ts_ms`, already captured no-look-ahead by the detector —
+    # no new event field needed).
+    conditional_records: list[ConditionalRecord] = []
+    # JD C1 CRITICAL FIX — the SAME (context, outcome_key) as above, but
+    # recorded for EVERY valid day regardless of whether either VA extreme
+    # fired first (a strict superset population) — the honest base for the
+    # conditional cell's "dynamic shift" (see `stats/conditional.py`
+    # `aggregate_unconditional_same_outcome` docstring).
+    unconditional_records: list[UnconditionalRecord] = []
 
     for date_str in dates:
         event, d_snapshots = _build_day_event(
@@ -572,9 +609,52 @@ def _mine_study_b(
         confirmation = _resolve_confirmation(event, d_snapshots)
         events_and_labels.append((event, labels, confirmation))
 
-    cells = aggregate_cells(
+        unconditional_records.append((
+            specs_phase1.CONDITIONAL_CONTEXT_VA, specs_phase1.OUTCOME_BREAK_VAH,
+            event.break_vah_ts_ms is not None,
+        ))
+        unconditional_records.append((
+            specs_phase1.CONDITIONAL_CONTEXT_VA, specs_phase1.OUTCOME_BREAK_VAL,
+            event.break_val_ts_ms is not None,
+        ))
+        unconditional_records.append((
+            specs_phase1.CONDITIONAL_CONTEXT_VA, specs_phase1.OUTCOME_WALKS_END_TO_END,
+            labels.walks_va_end_to_end,
+        ))
+
+        touch = resolve_two_extreme_conditional(
+            ts_a=event.break_val_ts_ms,
+            ts_b=event.break_vah_ts_ms,
+            precondition_a_first=specs_phase1.PRECONDITION_VAL_FIRST,
+            precondition_b_first=specs_phase1.PRECONDITION_VAH_FIRST,
+            outcome_touch_b=specs_phase1.OUTCOME_BREAK_VAH,
+            outcome_touch_a=specs_phase1.OUTCOME_BREAK_VAL,
+        )
+        if touch is not None:
+            conditional_records.append((
+                specs_phase1.CONDITIONAL_CONTEXT_VA, touch.precondition, touch.outcome_key,
+                touch.success, touch.time_to_touch_min,
+            ))
+            # "walks VA end-to-end" — trivially False when the OTHER extreme
+            # never broke too (`label_day_event`'s own tie/no-break handling
+            # already covers that), so it is always safe to record given the
+            # precondition fired.
+            conditional_records.append((
+                specs_phase1.CONDITIONAL_CONTEXT_VA, touch.precondition,
+                specs_phase1.OUTCOME_WALKS_END_TO_END, labels.walks_va_end_to_end, None,
+            ))
+
+    base_cells = aggregate_cells(
         events_and_labels, min_n=min_n, coverage_ok=_coverage_ok(missing_data_days, dates)
     )
+    unconditional_by_key = aggregate_unconditional_same_outcome(
+        unconditional_records, min_n=min_n, coverage_ok=_coverage_ok(missing_data_days, dates),
+    )
+    conditional_cells = aggregate_conditional_cells(
+        conditional_records, min_n=min_n, coverage_ok=_coverage_ok(missing_data_days, dates),
+        unconditional=unconditional_by_key,
+    )
+    cells = base_cells + conditional_cells
     return cells, missing_data_days, no_event_days, dates
 
 
@@ -614,6 +694,18 @@ def _mine_study_a(
     # missing/degenerate data.
     missing_data_days: list[str] = []
     no_event_days: list[str] = []
+    # spe-dynamic-conditional-probabilities — "among days whose FIRST
+    # touched ON extreme was ONL, P(ONH also touched later the same day);
+    # symmetric for ONH-first" (reuses `event.break_onh_ts_ms`/
+    # `break_onl_ts_ms`, already captured no-look-ahead by the detector —
+    # no new event field needed).
+    conditional_records: list[ConditionalRecord] = []
+    # JD C1 CRITICAL FIX — the SAME (context, outcome_key) as above, but
+    # recorded for EVERY valid day regardless of whether either ON extreme
+    # fired first (a strict superset population) — the honest base for the
+    # conditional cell's "dynamic shift" (see `stats/conditional.py`
+    # `aggregate_unconditional_same_outcome` docstring).
+    unconditional_records: list[UnconditionalRecord] = []
 
     for date_str in dates:
         event, d_snapshots = _build_overnight_event(
@@ -631,10 +723,41 @@ def _mine_study_a(
             {},
         ))
 
-    cells = aggregate_boolean_cells(
+        unconditional_records.append((
+            specs_phase1.CONDITIONAL_CONTEXT_ON, specs_phase1.OUTCOME_TOUCH_ONH,
+            event.break_onh_ts_ms is not None,
+        ))
+        unconditional_records.append((
+            specs_phase1.CONDITIONAL_CONTEXT_ON, specs_phase1.OUTCOME_TOUCH_ONL,
+            event.break_onl_ts_ms is not None,
+        ))
+
+        touch = resolve_two_extreme_conditional(
+            ts_a=event.break_onl_ts_ms,
+            ts_b=event.break_onh_ts_ms,
+            precondition_a_first=specs_phase1.PRECONDITION_ONL_FIRST,
+            precondition_b_first=specs_phase1.PRECONDITION_ONH_FIRST,
+            outcome_touch_b=specs_phase1.OUTCOME_TOUCH_ONH,
+            outcome_touch_a=specs_phase1.OUTCOME_TOUCH_ONL,
+        )
+        if touch is not None:
+            conditional_records.append((
+                specs_phase1.CONDITIONAL_CONTEXT_ON, touch.precondition, touch.outcome_key,
+                touch.success, touch.time_to_touch_min,
+            ))
+
+    base_cells = aggregate_boolean_cells(
         records, outcome_keys=specs_phase1.OVERNIGHT_OUTCOME_KEYS, min_n=min_n,
         coverage_ok=_coverage_ok(missing_data_days, dates),
     )
+    unconditional_by_key = aggregate_unconditional_same_outcome(
+        unconditional_records, min_n=min_n, coverage_ok=_coverage_ok(missing_data_days, dates),
+    )
+    conditional_cells = aggregate_conditional_cells(
+        conditional_records, min_n=min_n, coverage_ok=_coverage_ok(missing_data_days, dates),
+        unconditional=unconditional_by_key,
+    )
+    cells = base_cells + conditional_cells
     return cells, missing_data_days, no_event_days, dates
 
 
@@ -671,11 +794,27 @@ def _mine_study_e(
     *, date_from: str, date_to: str, symbol: str, cache_dir: Path | None, data_dir: str,
     min_n: int, config: CalendarConfig, source: str,
 ) -> _MinerResult:
+    """Study E's `vol_regime` confirmation filter, applied to THREE
+    components: Study A's overnight-break pipeline (original Batch 5 scope)
+    PLUS Study C's Initial Balance extension pipeline and Study D's gap
+    pipeline (spe-dynamic-conditional-probabilities task 3 — "Study E
+    stratifies C and D too"). Components C/D reuse `_mine_study_c`/
+    `_mine_study_d` DIRECTLY via `extra_strata` so Study E's own
+    stratification can never silently drift from Study C/D's own
+    unconditional pipeline (one code path, not a parallel copy)."""
     dates = _date_range(date_from, date_to)
-    records: list[AggregationRecord] = []
+
+    def _vol_regime_strata(date_str: str) -> dict[str, str | None]:
+        return {
+            "vol_regime": _resolve_vol_regime_bucket(
+                date_str, symbol=symbol, cache_dir=cache_dir, data_dir=data_dir, source=source,
+            )
+        }
+
+    # ── Component A — overnight-break pipeline (original Study E scope) ──
+    records_a: list[AggregationRecord] = []
     # R2-1: same overnight builder as Study A — no "no event" filter.
-    missing_data_days: list[str] = []
-    no_event_days: list[str] = []
+    missing_a: list[str] = []
 
     for date_str in dates:
         event, d_snapshots = _build_overnight_event(
@@ -683,23 +822,45 @@ def _mine_study_e(
             source=source,
         )
         if event is None:
-            missing_data_days.append(date_str)
+            missing_a.append(date_str)
             continue
         labels = label_overnight_event(event, d_snapshots)
-        vol_bucket = _resolve_vol_regime_bucket(
-            date_str, symbol=symbol, cache_dir=cache_dir, data_dir=data_dir, source=source
-        )
-        records.append((
+        records_a.append((
             {"opening_vs_on": event.opening_vs_on},
             {k: getattr(labels, k) for k in specs_phase1.OVERNIGHT_OUTCOME_KEYS},
             {"mfe": labels.mfe_bps, "mae": labels.mae_bps, "ttt": labels.time_to_first_touch_min},
-            {"vol_regime": vol_bucket},
+            _vol_regime_strata(date_str),
         ))
 
-    cells = aggregate_boolean_cells(
-        records, outcome_keys=specs_phase1.OVERNIGHT_OUTCOME_KEYS, min_n=min_n,
-        coverage_ok=_coverage_ok(missing_data_days, dates),
+    cells_a = aggregate_boolean_cells(
+        records_a, outcome_keys=specs_phase1.OVERNIGHT_OUTCOME_KEYS, min_n=min_n,
+        coverage_ok=_coverage_ok(missing_a, dates),
     )
+
+    # ── Component C — Initial Balance extension, vol_regime-stratified ──
+    cells_c_raw, missing_c, no_event_c, _ = _mine_study_c(
+        date_from=date_from, date_to=date_to, symbol=symbol, cache_dir=cache_dir,
+        data_dir=data_dir, min_n=min_n, config=config, source=source,
+        extra_strata=_vol_regime_strata,
+    )
+    # `_mine_study_c` ALSO mines Study C's own precondition-conditional
+    # cells (spe-dynamic-conditional-probabilities task 1) — those are
+    # `vol_regime`-independent (unaffected by `extra_strata`) and byte-
+    # identical to what Study C's OWN book already carries, so Study E only
+    # merges in the vol_regime-stratified (or unstratified) BASE cells,
+    # never a redundant duplicate of Study C's own conditional cells.
+    cells_c = [c for c in cells_c_raw if not c.filters.get("conditional")]
+
+    # ── Component D — gap/half-gap, vol_regime-stratified ──
+    cells_d, missing_d, no_event_d, _ = _mine_study_d(
+        date_from=date_from, date_to=date_to, symbol=symbol, cache_dir=cache_dir,
+        data_dir=data_dir, min_n=min_n, config=config, source=source,
+        extra_strata=_vol_regime_strata,
+    )
+
+    cells = sorted(cells_a + cells_c + cells_d, key=lambda c: c.cell_key)
+    missing_data_days = sorted(set(missing_a) | set(missing_c) | set(missing_d))
+    no_event_days = sorted(set(no_event_c) | set(no_event_d))
     return cells, missing_data_days, no_event_days, dates
 
 
@@ -722,7 +883,14 @@ def _build_ib_event(
 def _mine_study_c(
     *, date_from: str, date_to: str, symbol: str, cache_dir: Path | None, data_dir: str,
     min_n: int, config: CalendarConfig, source: str,
+    extra_strata: Callable[[str], dict[str, str | None]] | None = None,
 ) -> _MinerResult:
+    """``extra_strata`` (optional, keyword-only) — Study E (tasks.md batch:
+    spe-dynamic-conditional-probabilities) reuses THIS SAME miner to
+    stratify Study C's own pipeline by `vol_regime`, passing a callback that
+    resolves the extra stratum for a given `date_str`. `_STUDY_MINERS["C"]`
+    (Study C's own book) never passes it — defaults to `None`, unchanged
+    behavior for every existing caller."""
     dates = _date_range(date_from, date_to)
     records: list[AggregationRecord] = []
     # R2-1: Study C has no "no event" filter — `ib_high <= ib_low` on real
@@ -730,6 +898,22 @@ def _mine_study_c(
     # legitimate business filter, so `event is None` stays missing_data.
     missing_data_days: list[str] = []
     no_event_days: list[str] = []
+    # spe-dynamic-conditional-probabilities — "given IB broke UP first,
+    # P(extend 0.5x/1x/1.5x/2x UP); symmetric for DOWN-first". Study C's
+    # `direction` (already computed by `label_initial_balance_event`, itself
+    # direction-gated no-look-ahead) IS the precondition — no new resolver/
+    # event field needed.
+    conditional_records: list[ConditionalRecord] = []
+    # JD C1 CRITICAL FIX — the SAME (context, outcome_key) as above, but
+    # recorded for EVERY valid day regardless of `direction` (a strict
+    # superset population) — the honest base for the conditional cell's
+    # "dynamic shift" (see `stats/conditional.py`
+    # `aggregate_unconditional_same_outcome` docstring). Note this happens
+    # to equal Study C's own unstratified base cell (`extend_*x` with no
+    # `direction` stratum) — recorded separately here anyway so every study
+    # goes through the SAME attach mechanism (uniform, not a fragile
+    # cell-key lookup into `base_cells`).
+    unconditional_records: list[UnconditionalRecord] = []
 
     for date_str in dates:
         event, d_snapshots = _build_ib_event(
@@ -740,6 +924,9 @@ def _mine_study_c(
             missing_data_days.append(date_str)
             continue
         labels = label_initial_balance_event(event, d_snapshots)
+        strata: dict[str, str | None] = {"direction": labels.direction}
+        if extra_strata is not None:
+            strata.update(extra_strata(date_str))
         records.append((
             {},
             {
@@ -750,13 +937,52 @@ def _mine_study_c(
                 "extend_2_0x": labels.extend_2_0x,
             },
             {"mfe": labels.mfe_bps, "mae": labels.mae_bps, "ttt": labels.time_to_first_touch_min},
-            {"direction": labels.direction},
+            strata,
         ))
 
-    cells = aggregate_boolean_cells(
+        for outcome_key in specs_phase1.INITIAL_BALANCE_EXTEND_OUTCOME_KEYS:
+            unconditional_records.append((
+                specs_phase1.CONDITIONAL_CONTEXT_IB, outcome_key,
+                bool(getattr(labels, outcome_key)),
+            ))
+
+        precondition: str | None = None
+        break_ts: int | None = None
+        if labels.direction == "up":
+            precondition = specs_phase1.PRECONDITION_IB_UP_FIRST
+            break_ts = event.break_up_ts_ms
+        elif labels.direction == "down":
+            precondition = specs_phase1.PRECONDITION_IB_DOWN_FIRST
+            break_ts = event.break_down_ts_ms
+        if precondition is not None:
+            for outcome_key in specs_phase1.INITIAL_BALANCE_EXTEND_OUTCOME_KEYS:
+                # JD C6 SUGGESTION — populate time_to_touch_min from the
+                # extension's own first-touch ts (now retained on
+                # `labels.extension_touch_ts_ms`) instead of hardcoding
+                # `None`, consistent with Studies A/B.
+                touch_ts = labels.extension_touch_ts_ms.get(outcome_key)
+                ttt = (
+                    (touch_ts - break_ts) / 60_000.0
+                    if touch_ts is not None and break_ts is not None
+                    else None
+                )
+                conditional_records.append((
+                    specs_phase1.CONDITIONAL_CONTEXT_IB, precondition, outcome_key,
+                    bool(getattr(labels, outcome_key)), ttt,
+                ))
+
+    base_cells = aggregate_boolean_cells(
         records, outcome_keys=specs_phase1.INITIAL_BALANCE_OUTCOME_KEYS, min_n=min_n,
         coverage_ok=_coverage_ok(missing_data_days, dates),
     )
+    unconditional_by_key = aggregate_unconditional_same_outcome(
+        unconditional_records, min_n=min_n, coverage_ok=_coverage_ok(missing_data_days, dates),
+    )
+    conditional_cells = aggregate_conditional_cells(
+        conditional_records, min_n=min_n, coverage_ok=_coverage_ok(missing_data_days, dates),
+        unconditional=unconditional_by_key,
+    )
+    cells = base_cells + conditional_cells
     return cells, missing_data_days, no_event_days, dates
 
 
@@ -796,7 +1022,12 @@ def _build_gap_event(
 def _mine_study_d(
     *, date_from: str, date_to: str, symbol: str, cache_dir: Path | None, data_dir: str,
     min_n: int, config: CalendarConfig, source: str,
+    extra_strata: Callable[[str], dict[str, str | None]] | None = None,
 ) -> _MinerResult:
+    """``extra_strata`` (optional, keyword-only) — Study E reuses THIS SAME
+    miner to stratify Study D's own pipeline by `vol_regime` (see
+    `_mine_study_c`'s matching docstring). `_STUDY_MINERS["D"]` never passes
+    it — defaults to `None`, unchanged behavior for every existing caller."""
     dates = _date_range(date_from, date_to)
     records: list[AggregationRecord] = []
     # R2-1 (CRITICAL): a NO_GAP day (complete data, gap epsilon didn't
@@ -817,11 +1048,14 @@ def _mine_study_d(
                 missing_data_days.append(date_str)
             continue
         labels = label_gap_event(event, d_snapshots)
+        strata: dict[str, str | None] = {}
+        if extra_strata is not None:
+            strata.update(extra_strata(date_str))
         records.append((
             {"opening_type": event.opening_type},
             {"touch_gap": labels.touch_gap, "touch_half_gap": labels.touch_half_gap},
             {"mfe": labels.mfe_bps, "mae": labels.mae_bps, "ttt": labels.time_to_first_touch_min},
-            {},
+            strata,
         ))
 
     cells = aggregate_boolean_cells(

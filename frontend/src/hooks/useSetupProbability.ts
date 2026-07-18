@@ -62,7 +62,14 @@ export interface NormalizedCell {
   ci_method: string | null
   status: CellStatus
   descriptives?: CellDescriptives | null
-  confirmation?: 'confirmed' | 'confirmation-pending' | string | null
+  confirmation?: 'confirmed' | 'confirmation-pending' | 'conditional-only' | string | null
+  /** spe-dynamic-conditional-probabilities — populated (from `filters`) only
+   * when this IS a conditional (dynamic/sequential) cell, i.e. its
+   * `cell_key` contains the `f"{context}|{precondition}::{outcome_key}"`
+   * literal `|` convention (`stats/conditional.py`). `null` for a base
+   * (unconditional) cell — never fabricated. */
+  precondition?: string | null
+  outcome_key?: string | null
 }
 
 /** Unifies the book-cell (`outcomes{...}`) and cell-detail/scenario
@@ -82,6 +89,83 @@ export function normalizeCell(raw: any): NormalizedCell {
     status: raw?.status ?? 'INSUFFICIENT_DATA',
     descriptives: raw?.descriptives ?? null,
     confirmation: raw?.confirmation ?? null,
+    precondition: raw?.filters?.precondition ?? null,
+    outcome_key: raw?.filters?.outcome_key ?? null,
+  }
+}
+
+/** JD C1 CRITICAL FIX (spe-dynamic-conditional-probabilities) — the
+ * SAME-outcome UNCONDITIONAL counterpart attached to a conditional cell
+ * (`stats/conditional.py::aggregate_unconditional_same_outcome`,
+ * `live_context._cell_summary()`'s `unconditional` field): same family +
+ * SAME outcome_key, ALL qualifying days, no precondition filter — the ONLY
+ * honest base for a "dynamic shift" display. `null` when the backend never
+ * computed one (never fabricated client-side). */
+export interface UnconditionalCounterpart {
+  p_hat: number | null
+  n: number
+  ci_low: number | null
+  ci_high: number | null
+  ci_method: string | null
+  status: CellStatus
+}
+
+function normalizeUnconditionalCounterpart(raw: any): UnconditionalCounterpart | null {
+  if (raw == null) return null
+  const ci = raw?.ci
+  return {
+    p_hat: raw?.p_hat ?? null,
+    n: raw?.n ?? 0,
+    ci_low: ci?.low ?? null,
+    ci_high: ci?.high ?? null,
+    ci_method: ci?.method ?? null,
+    status: raw?.status ?? 'INSUFFICIENT_DATA',
+  }
+}
+
+/** spe-dynamic-conditional-probabilities — a single conditional (dynamic/
+ * sequential) cell as emitted by `live_context._cell_summary()`:
+ * `{cell_key, precondition, outcome_key, n, p_hat, ci:{low,high,method},
+ * status, unconditional, precondition_basis}` (no `filters`/`outcomes`
+ * wrapper — a DIFFERENT wire shape than `NormalizedCell`'s sources, so it
+ * gets its own normalizer below). */
+export interface ConditionalCell {
+  cell_key: string
+  precondition: string | null
+  outcome_key: string | null
+  n: number
+  p_hat: number | null
+  ci_low: number | null
+  ci_high: number | null
+  ci_method: string | null
+  status: CellStatus
+  /** JD C1 CRITICAL FIX — the honest same-outcome base for the "dynamic
+   * shift" (see `UnconditionalCounterpart`). `null` -> render this cell
+   * standalone, NEVER pair it against a different-outcome base scenario. */
+  unconditional: UnconditionalCounterpart | null
+  /** JD C2 WARNING — discloses when the LIVE precondition detection basis
+   * diverges from the mined cell's own window (e.g. `on`'s live detection
+   * uses the prior FULL UTC day, a superset of the miner's configurable
+   * overnight window). `null` when there is no known divergence (e.g. `va`,
+   * detected against the book's own `live_prior_day_vp`). */
+  precondition_basis: string | null
+}
+
+/** Never fabricates a value: an absent/`null` field stays `null`. */
+export function normalizeConditionalCell(raw: any): ConditionalCell {
+  const ci = raw?.ci
+  return {
+    cell_key: raw?.cell_key ?? '',
+    precondition: raw?.precondition ?? null,
+    outcome_key: raw?.outcome_key ?? null,
+    n: raw?.n ?? 0,
+    p_hat: raw?.p_hat ?? null,
+    ci_low: ci?.low ?? null,
+    ci_high: ci?.high ?? null,
+    ci_method: ci?.method ?? null,
+    status: raw?.status ?? 'INSUFFICIENT_DATA',
+    unconditional: normalizeUnconditionalCounterpart(raw?.unconditional),
+    precondition_basis: raw?.precondition_basis ?? null,
   }
 }
 
@@ -97,6 +181,14 @@ export interface LiveContext {
   prior_vpoc: number | null
   volume_z_bucket: string | null
   delta_z_bucket: string | null
+  // spe-dynamic-conditional-probabilities — TODAY's already-realized
+  // ON/VA precondition (see `live_context._resolve_precondition`); `null`
+  // when degraded, the reference levels aren't published yet, or NEITHER/
+  // BOTH extremes have fired so far (honest XOR-only degrade, never a
+  // guess). Study C (`ib`) has no live precondition field — Phase 1 has no
+  // live Initial Balance tracker.
+  on_precondition: string | null
+  va_precondition: string | null
 }
 
 export interface LiveScenarioEntry extends NormalizedCell {
@@ -104,6 +196,15 @@ export interface LiveScenarioEntry extends NormalizedCell {
   study_version: string
   data_range: string
   book_id: string
+  /** spe-dynamic-conditional-probabilities — this SAME book's dynamic/
+   * sequential cell(s) matching TODAY's realized precondition, resolved by
+   * the backend and attached to every scenario the book produces. `[]`
+   * (never fabricated) when no precondition has fired, the book has no
+   * conditional family, or no matching cell exists. When
+   * `confirmation === 'conditional-only'`, this entry's own `p_hat`/`ci`/
+   * `status` above ARE the conditional cell's own values (Study A/C books
+   * have no independent unconditional match) — never a separate "base". */
+  conditional: ConditionalCell[]
 }
 
 export interface StudyDefinition {
@@ -239,7 +340,23 @@ export function useLiveScenarios(): UseLiveScenariosResult {
         // plus study_id/study_version/data_range/book_id — normalizeCell()
         // unifies it with the book-cell (`outcomes{...}`) shape so every
         // component reads one flat {p_hat, ci_low, ci_high, ci_method} shape.
-        setScenarios((res.data.scenarios || []).map((raw) => ({ ...normalizeCell(raw), ...raw } as LiveScenarioEntry)))
+        // `conditional` (spe-dynamic-conditional-probabilities) is spread
+        // from `raw` LAST so its own array wins over normalizeCell()'s
+        // absent default, then immediately overwritten with the NORMALIZED
+        // array — `raw.conditional` entries use `_cell_summary()`'s shape
+        // (top-level `precondition`/`ci{...}`), never `normalizeCell()`'s.
+        setScenarios(
+          (res.data.scenarios || []).map(
+            (raw) =>
+              ({
+                ...normalizeCell(raw),
+                ...raw,
+                conditional: Array.isArray(raw?.conditional)
+                  ? raw.conditional.map(normalizeConditionalCell)
+                  : [],
+              }) as LiveScenarioEntry,
+          ),
+        )
         setDisclaimer(res.data.disclaimer || null)
       } else {
         setIsStale(true)

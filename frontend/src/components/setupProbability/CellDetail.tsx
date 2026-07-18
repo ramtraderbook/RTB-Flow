@@ -10,11 +10,20 @@
  * `status: 'INSUFFICIENT_DATA'` NEVER renders a fabricated P̂ — it renders
  * `InsufficientDataBadge` instead (spec.md "INSUFFICIENT_DATA cell renders
  * honestly").
+ *
+ * spe-dynamic-conditional-probabilities — a cell whose `cell_key` contains
+ * the `f"{context}|{precondition}::{outcome_key}"` literal `|` is a
+ * dynamic/sequential (conditional) cell (`stats/conditional.py`). It is
+ * rendered with an extra "condicional" line spelling out the precondition
+ * that must have already fired + the outcome this cell measures, so the
+ * cell_key's compact `on|onl_first::touch_onh` shorthand is legible without
+ * requiring the operator to decode the convention by eye.
  */
 import { formatNumber } from '../../utils/format'
 import InsufficientDataBadge, { StatusPill, DegradedNote } from './InsufficientDataBadge'
+import { isConditionalCellKey, outcomeLabel, preconditionLabel } from './conditionalLabels'
 import type { NormalizedCell } from '../../hooks/useSetupProbability'
-import { TEXT_MUTED, TEXT_SECONDARY, TEXT_PRIMARY, BORDER, MONO } from './setupProbabilityTheme'
+import { TEXT_MUTED, TEXT_SECONDARY, TEXT_PRIMARY, BORDER, MONO, ACCENT } from './setupProbabilityTheme'
 
 const styles = {
   card: { border: `1px solid ${BORDER}`, borderRadius: 8, padding: 12 },
@@ -46,6 +55,27 @@ const styles = {
     fontSize: 10,
   },
   empty: { color: TEXT_MUTED, fontSize: 11, padding: 8 },
+  // spe-dynamic-conditional-probabilities
+  conditionalNote: {
+    marginBottom: 10,
+    padding: '6px 10px',
+    border: `1px solid ${ACCENT}`,
+    borderRadius: 6,
+    fontSize: 10,
+    color: TEXT_SECONDARY,
+  },
+  conditionalBadge: {
+    display: 'inline-flex',
+    alignItems: 'center' as const,
+    padding: '2px 8px',
+    borderRadius: 4,
+    fontWeight: 'bold' as const,
+    color: 'white',
+    background: ACCENT,
+    fontSize: 9,
+    letterSpacing: '0.04em',
+    marginRight: 6,
+  },
 }
 
 function formatProbability(p: number | null | undefined): string {
@@ -131,10 +161,19 @@ export default function CellDetail({ cell, studyId, studyFamily, loading, error 
 
   const isInsufficient = cell.status === 'INSUFFICIENT_DATA'
   const isSeasonal = studyFamily === 'seasonal' || studyId === 'F'
+  const isConditional = isConditionalCellKey(cell.cell_key) || cell.filters?.conditional === true
 
   return (
     <div className="bg-panel" style={styles.card} data-testid="cell-detail">
       <div style={styles.title}>Detalle de celda</div>
+
+      {isConditional && (
+        <div style={styles.conditionalNote} data-testid="cell-detail-conditional-note">
+          <span style={styles.conditionalBadge}>CONDICIONAL</span>
+          Precondición: <strong>{preconditionLabel(cell.precondition)}</strong> · Resultado medido:{' '}
+          <strong>{outcomeLabel(cell.outcome_key)}</strong>
+        </div>
+      )}
 
       <div style={styles.headerRow}>
         <span style={styles.pHat}>{isInsufficient ? '—' : formatProbability(cell.p_hat)}</span>

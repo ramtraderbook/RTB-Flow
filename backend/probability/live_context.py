@@ -77,11 +77,12 @@ frontend badges left as "pending" can populate):
 from __future__ import annotations
 
 import time as _time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any
 
 from backend.probability.calendar import DAY_MS, utc_day_start_ms
+from backend.probability.events import specs_phase1
 from backend.probability.events.detector import (
     classify_open_vs_overnight_range,
     classify_opening_context,
@@ -91,7 +92,7 @@ from backend.probability.features.flow_volatility import (
     delta_zscore,
     read_volume_z,
 )
-from backend.probability.types import ProbabilityBook
+from backend.probability.types import Cell, ProbabilityBook
 
 ON_BASIS_PRIOR_FULL_UTC_DAY = "prior_full_utc_day"
 IB_BASIS_UNAVAILABLE_LIVE = "unavailable_live"
@@ -153,6 +154,14 @@ class LiveContext:
     gap_price: float | None
     half_gap_price: float | None
     opening_type: str | None
+    # spe-dynamic-conditional-probabilities — TODAY's realized "dynamic/
+    # sequential" precondition (if any), derived from the running daily
+    # high/low vs the ON/VA reference levels (see `_resolve_precondition`
+    # docstring). `None` when degraded, the reference levels aren't
+    # published, or NEITHER/BOTH extremes have been touched so far (honest
+    # degrade — never a guess).
+    on_precondition: str | None
+    va_precondition: str | None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -179,6 +188,8 @@ class LiveContext:
             "gap_price": self.gap_price,
             "half_gap_price": self.half_gap_price,
             "opening_type": self.opening_type,
+            "on_precondition": self.on_precondition,
+            "va_precondition": self.va_precondition,
         }
 
 
@@ -207,7 +218,28 @@ def _degraded(symbol: str, reason: str) -> LiveContext:
         gap_price=None,
         half_gap_price=None,
         opening_type=None,
+        on_precondition=None,
+        va_precondition=None,
     )
+
+
+def _resolve_precondition(
+    *, extreme_a_touched: bool, extreme_b_touched: bool, label_a: str, label_b: str,
+) -> str | None:
+    """XOR-only resolution: TODAY's running high/low (`price_high_daily`/
+    `price_low_daily`) tells us WHETHER an extreme has been touched so far,
+    but not WHEN — so "which fired first" is only unambiguous when EXACTLY
+    ONE of the two has fired so far (the other hasn't happened yet, so the
+    fired one is trivially "first"). Both fired (already past the point a
+    forward-looking conditional is useful) or neither fired (no precondition
+    yet) return `None` — never a guess (spe-dynamic-conditional-
+    probabilities, honest-degrade convention already established throughout
+    this module)."""
+    if extreme_a_touched and not extreme_b_touched:
+        return label_a
+    if extreme_b_touched and not extreme_a_touched:
+        return label_b
+    return None
 
 
 def _expected_prior_day_str(now_ms: int) -> str:
@@ -296,6 +328,31 @@ def classify_live_context(
         onh = None
         onl = None
 
+    # ── spe-dynamic-conditional-probabilities: TODAY's realized precondition
+    # for the ON/VA "dynamic/sequential" conditional cells (Study A/B),
+    # derived from the ALREADY-PUBLISHED running daily high/low
+    # (`price_high_daily`/`price_low_daily` — the same live proxy documented
+    # in the module docstring's "Batch 5 extension"). XOR-only: order is
+    # only unambiguous when exactly one extreme has been touched so far
+    # (see `_resolve_precondition`).
+    today_high = _safe_float(general_values.get("price_high_daily"))
+    today_low = _safe_float(general_values.get("price_low_daily"))
+
+    va_precondition = _resolve_precondition(
+        extreme_a_touched=today_high is not None and today_high >= prior_vah,
+        extreme_b_touched=today_low is not None and today_low <= prior_val,
+        label_a=specs_phase1.PRECONDITION_VAH_FIRST,
+        label_b=specs_phase1.PRECONDITION_VAL_FIRST,
+    )
+    on_precondition: str | None = None
+    if onh is not None and onl is not None:
+        on_precondition = _resolve_precondition(
+            extreme_a_touched=today_high is not None and today_high >= onh,
+            extreme_b_touched=today_low is not None and today_low <= onl,
+            label_a=specs_phase1.PRECONDITION_ONH_FIRST,
+            label_b=specs_phase1.PRECONDITION_ONL_FIRST,
+        )
+
     return LiveContext(
         symbol=symbol,
         degraded=False,
@@ -324,6 +381,8 @@ def classify_live_context(
         gap_price=None,
         half_gap_price=None,
         opening_type=None,
+        on_precondition=on_precondition,
+        va_precondition=va_precondition,
     )
 
 
@@ -331,7 +390,16 @@ def classify_live_context(
 class MatchedScenario:
     """A book cell matched against the live opening context, tagged
     `confirmed`/`confirmation-pending` (spec.md "Study B — Prior-Day Value
-    Area", "Confirmation stratum narrows the cell")."""
+    Area", "Confirmation stratum narrows the cell").
+
+    `conditional` (spe-dynamic-conditional-probabilities) — the SAME book's
+    dynamic/sequential cell(s) matching TODAY's ALREADY-REALIZED precondition
+    for this book's study family (see `match_conditional_scenarios`),
+    exposing the base P̂ (this scenario's own `p_hat`) and the conditional
+    (updated) P̂ side by side. Always `[]` (never fabricated) when no
+    precondition has fired yet, the book has no matching conditional cell,
+    or the matching cell is itself `INSUFFICIENT_DATA` (still surfaced, just
+    honestly labeled via its own `status`)."""
 
     cell_key: str
     filters: dict[str, Any]
@@ -342,6 +410,7 @@ class MatchedScenario:
     method: str | None
     status: str
     confirmation: str
+    conditional: list[dict[str, Any]] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -352,7 +421,114 @@ class MatchedScenario:
             "ci": {"low": self.ci_low, "high": self.ci_high, "method": self.method},
             "status": self.status,
             "confirmation": self.confirmation,
+            "conditional": self.conditional,
         }
+
+
+# spe-dynamic-conditional-probabilities — which conditional "family" each
+# study's book carries, keyed by `book.study_id` (mirrors `runner.py`'s
+# `specs_phase1.CONDITIONAL_CONTEXT_*` constants). Study D/E/F books never
+# carry conditional cells (this change's scope is A/B/C) — absent from this
+# map, `_match_conditional_cells` degrades to `[]` for them.
+_STUDY_ID_TO_CONDITIONAL_FAMILY: dict[str, str] = {
+    "A": specs_phase1.CONDITIONAL_CONTEXT_ON,
+    "B": specs_phase1.CONDITIONAL_CONTEXT_VA,
+    "C": specs_phase1.CONDITIONAL_CONTEXT_IB,
+}
+
+
+# JD C2 WARNING (spe-dynamic-conditional-probabilities) — the live "on"
+# precondition is detected against the PRIOR FULL UTC DAY high/low
+# (`on_basis` = `ON_BASIS_PRIOR_FULL_UTC_DAY`, see module docstring "Batch 5
+# extension"), a strict SUPERSET of the mined `on|<precondition>::...`
+# cells' configurable overnight window (default last 8h of D-1, Phase 1 has
+# no live registry key isolating that exact window — see `_resolve_vol_
+# regime_bucket`-style honest-unavailability notes elsewhere in this
+# package). Alignment (recomputing the live precondition against the SAME
+# window) is preferred but not available in Phase 1, so this discloses the
+# basis divergence on every "on"-family conditional entry instead of
+# silently pairing a full-day-derived badge with an 8h-window-mined P̂ —
+# spec.md "The system MUST NEVER invent numbers" extends to never implying
+# two mismatched windows are the same one.
+ON_PRECONDITION_BASIS_DIVERGES_FROM_MINED_WINDOW = ON_BASIS_PRIOR_FULL_UTC_DAY
+
+
+def _cell_summary(cell: Cell, *, precondition_basis: str | None = None) -> dict[str, Any]:
+    return {
+        "cell_key": cell.cell_key,
+        "precondition": cell.filters.get("precondition"),
+        "outcome_key": cell.filters.get("outcome_key"),
+        "n": cell.n,
+        "p_hat": cell.outcomes.p_hat,
+        "ci": {
+            "low": cell.outcomes.ci_low,
+            "high": cell.outcomes.ci_high,
+            "method": cell.outcomes.method,
+        },
+        "status": cell.status,
+        "unconditional": cell.filters.get("unconditional"),
+        "precondition_basis": precondition_basis,
+    }
+
+
+def _match_conditional_cells(context: LiveContext, book: ProbabilityBook) -> list[dict[str, Any]]:
+    """The book's conditional cells matching TODAY's realized precondition
+    for `book`'s own study family. `[]` (never a guess) when: the context is
+    degraded, the book's `study_id` has no conditional family (D/E/F, or
+    Study C's `ib` family — Phase 1 has no live IB tracker, see module
+    docstring "Batch 5 extension"), no precondition has fired yet for that
+    family, or the book simply has no cell for the fired precondition."""
+    if context.degraded:
+        return []
+    family = _STUDY_ID_TO_CONDITIONAL_FAMILY.get(book.study_id)
+    if family is None:
+        return []
+    precondition = {
+        specs_phase1.CONDITIONAL_CONTEXT_ON: context.on_precondition,
+        specs_phase1.CONDITIONAL_CONTEXT_VA: context.va_precondition,
+        # Phase 1: no live IB tracker publishes a first-N-minutes-only
+        # high/low, so `context` has no `ib_precondition` field — this
+        # family always degrades to `[]` today (forward-compatible: it
+        # slots in unchanged once a live IB tracker exists).
+        specs_phase1.CONDITIONAL_CONTEXT_IB: None,
+    }.get(family)
+    if precondition is None:
+        return []
+
+    # JD C2 — only the "on" family's live detection diverges from the
+    # miner's window (see the constant docstring above); "va" is detected
+    # against the book's OWN `live_prior_day_vp` (the exact VA the miner
+    # used, JD Round 1 FIX 1) and "ib" never reaches here (Phase 1 has no
+    # live IB tracker at all).
+    precondition_basis = (
+        ON_PRECONDITION_BASIS_DIVERGES_FROM_MINED_WINDOW
+        if family == specs_phase1.CONDITIONAL_CONTEXT_ON
+        else None
+    )
+
+    matches = [
+        _cell_summary(cell, precondition_basis=precondition_basis)
+        for cell in book.cells
+        if cell.filters.get("conditional") is True
+        and cell.filters.get("context") == family
+        and cell.filters.get("precondition") == precondition
+    ]
+    return sorted(matches, key=lambda d: d["cell_key"])
+
+
+def match_conditional_scenarios(
+    context: LiveContext, book: ProbabilityBook
+) -> list[dict[str, Any]]:
+    """Public entry point (spe-dynamic-conditional-probabilities) — the
+    live-consumption hook for a book's dynamic/sequential cells, usable
+    standalone for books whose base `match_scenarios` never matches anything
+    (e.g. Study A/C books, whose base cell filter key isn't
+    `opening_context` — see `match_scenarios`'s own docstring). Thin wrapper
+    around `_match_conditional_cells`, kept as a distinct public name so a
+    caller (e.g. `research_routes.py`) can request "just the conditional
+    layer" for ANY book without re-deriving family/precondition resolution
+    itself."""
+    return _match_conditional_cells(context, book)
 
 
 def match_scenarios(context: LiveContext, book: ProbabilityBook) -> list[MatchedScenario]:
@@ -366,12 +542,22 @@ def match_scenarios(context: LiveContext, book: ProbabilityBook) -> list[Matched
     DIFFERENT bucket is silently excluded (it is simply not the live
     scenario — not a data-absence case). Returns `[]` when the context is
     degraded or unclassifiable — never guesses (spec.md "Stale registry
-    degrades honestly")."""
+    degrades honestly").
+
+    Every returned scenario also carries `conditional` (spe-dynamic-
+    conditional-probabilities) — this SAME book's dynamic/sequential cell(s)
+    for TODAY's already-realized precondition (see
+    `match_conditional_scenarios`), resolved ONCE per call and attached to
+    every scenario this book produces."""
     if context.degraded or context.opening_context is None:
         return []
 
+    conditional_cells = _match_conditional_cells(context, book)
+
     out: list[MatchedScenario] = []
     for cell in book.cells:
+        if cell.filters.get("conditional") is True:
+            continue  # conditional cells are surfaced via `conditional`, never as a base match
         if cell.filters.get("opening_context") != context.opening_context:
             continue
 
@@ -394,6 +580,7 @@ def match_scenarios(context: LiveContext, book: ProbabilityBook) -> list[Matched
                 method=cell.outcomes.method,
                 status=cell.status,
                 confirmation=confirmation,
+                conditional=conditional_cells,
             )
         )
     return out

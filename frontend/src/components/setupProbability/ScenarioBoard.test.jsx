@@ -151,4 +151,327 @@ describe('ScenarioBoard', () => {
     expect(screen.getByText(/registry snapshot is stale/)).toBeInTheDocument()
     expect(screen.getByTestId('scenario-board-empty')).toHaveTextContent(/contexto en vivo está degradado/)
   })
+
+  // spe-dynamic-conditional-probabilities — JD C1 CRITICAL FIX
+  // (architecture/spe-dynamic-conditional-jd): the dynamic/sequential
+  // (conditional) cell renders in its OWN "Probabilidad dinámica" section,
+  // and the ONLY valid "shift" is `unconditional.p_hat -> cond.p_hat` (the
+  // SAME outcome) — NEVER the base scenario card's `p_hat` (a DIFFERENT
+  // outcome/population). Precondition/outcome vocabulary matches
+  // `specs_phase1.py`: `va` context preconditions are `vah_first`/
+  // `val_first` ONLY (never `onl_first`/`onh_first`, which belong to the
+  // `on` context) — JD C6 SUGGESTION fixed-fixture note.
+  it('renders the SAME-outcome unconditional -> conditional shift in the dedicated section, never the base p_hat', async () => {
+    global.fetch = _mockFetch({
+      '/api/research/live/scenarios': {
+        body: {
+          context: { ...FRESH_CONTEXT, on_precondition: null, va_precondition: 'val_first' },
+          scenarios: [
+            {
+              cell_key: 'above_prior_vah__volume_z_high',
+              filters: { opening_context: 'ABOVE_PRIOR_VAH', volume_z_bucket: 'high' },
+              n: 120,
+              p_hat: 0.936,
+              ci: { low: 0.89, high: 0.97, method: 'wilson' },
+              status: 'OK',
+              confirmation: 'confirmed',
+              conditional: [
+                {
+                  cell_key: 'va|val_first::break_vah',
+                  precondition: 'val_first',
+                  outcome_key: 'break_vah',
+                  n: 80,
+                  p_hat: 0.5,
+                  ci: { low: 0.39, high: 0.61, method: 'wilson' },
+                  status: 'OK',
+                  unconditional: {
+                    p_hat: 0.3,
+                    n: 200,
+                    ci: { low: 0.25, high: 0.35, method: 'wilson' },
+                    status: 'OK',
+                  },
+                  precondition_basis: null,
+                },
+              ],
+              study_id: 'B',
+              study_version: 'v1',
+              data_range: '2025-01-01_2026-06-30',
+              book_id: 'B__2025-01-01_2026-06-30__abcd1234',
+            },
+          ],
+          disclaimer: 'read-only research tool',
+        },
+      },
+    })
+
+    render(<ScenarioBoard />)
+
+    // Base scenario headline P̂ still renders, exactly once — it is NEVER
+    // reused as the "shift" base anymore (JD C1 fix removed that pairing).
+    expect(await screen.findByText('93,6%')).toBeInTheDocument()
+
+    const dynamicSection = screen.getByTestId('dynamic-probability-section')
+    const dynamicCard = screen.getByTestId('conditional-shift-va|val_first::break_vah')
+    expect(dynamicSection).toContainElement(dynamicCard)
+
+    // The shift's "Sin condicionar" (unconditional) half is the SAME-outcome
+    // counterpart (30,0%) — NEVER the base scenario's p_hat (93,6%).
+    expect(dynamicCard).toHaveTextContent('30,0%')
+    expect(dynamicCard).toHaveTextContent('50,0%')
+    expect(dynamicCard).not.toHaveTextContent('93,6%')
+    expect(dynamicCard).toHaveTextContent('romper VAH') // outcome label
+    expect(dynamicCard).toHaveTextContent(/Dado que ya rompió VAL/)
+    expect(screen.getByTestId('precondition-badge')).toHaveTextContent('VAL YA ROTO')
+  })
+
+  it('renders the InsufficientDataBadge for a conditional cell with a valid unconditional base', async () => {
+    global.fetch = _mockFetch({
+      '/api/research/live/scenarios': {
+        body: {
+          context: { ...FRESH_CONTEXT, on_precondition: null, va_precondition: 'vah_first' },
+          scenarios: [
+            {
+              cell_key: 'above_prior_vah__volume_z_high',
+              filters: { opening_context: 'ABOVE_PRIOR_VAH', volume_z_bucket: 'high' },
+              n: 120,
+              p_hat: 0.936,
+              ci: { low: 0.89, high: 0.97, method: 'wilson' },
+              status: 'OK',
+              confirmation: 'confirmed',
+              conditional: [
+                {
+                  cell_key: 'va|vah_first::break_val',
+                  precondition: 'vah_first',
+                  outcome_key: 'break_val',
+                  n: 4,
+                  p_hat: null,
+                  ci: { low: null, high: null, method: null },
+                  status: 'INSUFFICIENT_DATA',
+                  unconditional: {
+                    p_hat: 0.4,
+                    n: 150,
+                    ci: { low: 0.35, high: 0.45, method: 'wilson' },
+                    status: 'OK',
+                  },
+                  precondition_basis: null,
+                },
+              ],
+              study_id: 'B',
+              study_version: 'v1',
+              data_range: '2025-01-01_2026-06-30',
+              book_id: 'B__2025-01-01_2026-06-30__abcd1234',
+            },
+          ],
+          disclaimer: 'read-only research tool',
+        },
+      },
+    })
+
+    render(<ScenarioBoard />)
+
+    // Base P̂ headline is untouched.
+    expect(await screen.findByText('93,6%')).toBeInTheDocument()
+    // Conditional half degrades honestly instead of a fabricated P̂ — the
+    // InsufficientDataBadge renders inside the dynamic-probability card.
+    expect(screen.getByTestId('conditional-shift-va|vah_first::break_val')).toHaveTextContent(
+      'Datos insuficientes',
+    )
+    expect(screen.getByTestId('precondition-badge')).toHaveTextContent('VAH YA ROTO')
+  })
+
+  it('renders a conditional cell standalone (no arrow) when no unconditional counterpart exists', async () => {
+    global.fetch = _mockFetch({
+      '/api/research/live/scenarios': {
+        body: {
+          context: { ...FRESH_CONTEXT, on_precondition: 'onl_first', va_precondition: null },
+          scenarios: [
+            {
+              cell_key: 'above_prior_vah__volume_z_high',
+              filters: { opening_context: 'ABOVE_PRIOR_VAH', volume_z_bucket: 'high' },
+              n: 120,
+              p_hat: 0.62,
+              ci: { low: 0.55, high: 0.68, method: 'wilson' },
+              status: 'OK',
+              confirmation: 'confirmed',
+              conditional: [
+                {
+                  cell_key: 'on|onl_first::touch_onh',
+                  precondition: 'onl_first',
+                  outcome_key: 'touch_onh',
+                  n: 30,
+                  p_hat: 0.45,
+                  ci: { low: 0.28, high: 0.63, method: 'wilson' },
+                  status: 'OK',
+                  // No `unconditional` key at all — the backend never
+                  // computed one (or it isn't in the wire payload).
+                  precondition_basis: 'prior_full_utc_day',
+                },
+              ],
+              study_id: 'B',
+              study_version: 'v1',
+              data_range: '2025-01-01_2026-06-30',
+              book_id: 'B__2025-01-01_2026-06-30__abcd1234',
+            },
+          ],
+          disclaimer: 'read-only research tool',
+        },
+      },
+    })
+
+    render(<ScenarioBoard />)
+
+    const dynamicCard = await screen.findByTestId('conditional-shift-on|onl_first::touch_onh')
+    // Standalone: own P̂/N/CI + precondition + outcome, no "Sin condicionar"
+    // arrow line at all (never fabricating a base that doesn't exist).
+    expect(dynamicCard).toHaveTextContent('45,0%')
+    expect(dynamicCard).not.toHaveTextContent('Sin condicionar')
+    expect(dynamicCard.textContent).not.toMatch(/→/)
+    expect(dynamicCard).toHaveTextContent('tocar ONH')
+    expect(screen.getByTestId('precondition-badge')).toHaveTextContent('ONL YA TOCADO')
+    // JD C2 WARNING — the divergent live-detection basis is disclosed.
+    expect(screen.getByTestId('precondition-basis-note')).toBeInTheDocument()
+  })
+
+  it('NEVER produces a cross-outcome arrow: base p_hat is not reused as the conditional shift base', async () => {
+    // Deliberately craft base p_hat == conditional p_hat so a bug that
+    // reintroduces the (base -> conditional) pairing would render a
+    // "NEUTRAL" (equal) shift here, masking itself — this test instead
+    // asserts the ACTUAL rendered "Sin condicionar" number equals the
+    // attached unconditional counterpart (0.1), which is nowhere near
+    // either the base (0.5) or the conditional (0.5) — a cross-outcome bug
+    // would never produce this specific number.
+    global.fetch = _mockFetch({
+      '/api/research/live/scenarios': {
+        body: {
+          context: { ...FRESH_CONTEXT, on_precondition: null, va_precondition: 'vah_first' },
+          scenarios: [
+            {
+              cell_key: 'above_prior_vah__volume_z_high',
+              filters: { opening_context: 'ABOVE_PRIOR_VAH', volume_z_bucket: 'high' },
+              n: 120,
+              p_hat: 0.5,
+              ci: { low: 0.4, high: 0.6, method: 'wilson' },
+              status: 'OK',
+              confirmation: 'confirmed',
+              conditional: [
+                {
+                  cell_key: 'va|vah_first::break_val',
+                  precondition: 'vah_first',
+                  outcome_key: 'break_val',
+                  n: 80,
+                  p_hat: 0.5,
+                  ci: { low: 0.39, high: 0.61, method: 'wilson' },
+                  status: 'OK',
+                  unconditional: {
+                    p_hat: 0.1,
+                    n: 300,
+                    ci: { low: 0.08, high: 0.12, method: 'wilson' },
+                    status: 'OK',
+                  },
+                  precondition_basis: null,
+                },
+              ],
+              study_id: 'B',
+              study_version: 'v1',
+              data_range: '2025-01-01_2026-06-30',
+              book_id: 'B__2025-01-01_2026-06-30__abcd1234',
+            },
+          ],
+          disclaimer: 'read-only research tool',
+        },
+      },
+    })
+
+    render(<ScenarioBoard />)
+
+    const dynamicCard = await screen.findByTestId('conditional-shift-va|vah_first::break_val')
+    expect(dynamicCard).toHaveTextContent('10,0%') // the honest unconditional counterpart
+    expect(dynamicCard).not.toHaveTextContent('50,0%→50,0%')
+  })
+
+  it('renders base P̂ only when no conditional block is present (backward-compatible)', async () => {
+    global.fetch = _mockFetch({
+      '/api/research/live/scenarios': {
+        body: {
+          context: FRESH_CONTEXT,
+          scenarios: [
+            {
+              cell_key: 'above_prior_vah__volume_z_high',
+              filters: { opening_context: 'ABOVE_PRIOR_VAH', volume_z_bucket: 'high' },
+              n: 120,
+              p_hat: 0.62,
+              ci: { low: 0.55, high: 0.68, method: 'wilson' },
+              status: 'OK',
+              confirmation: 'confirmed',
+              study_id: 'B',
+              study_version: 'v1',
+              data_range: '2025-01-01_2026-06-30',
+              book_id: 'B__2025-01-01_2026-06-30__abcd1234',
+            },
+          ],
+          disclaimer: 'read-only research tool',
+        },
+      },
+    })
+
+    render(<ScenarioBoard />)
+
+    expect(await screen.findByText('62,0%')).toBeInTheDocument()
+    expect(screen.queryByTestId('precondition-badge')).not.toBeInTheDocument()
+    expect(screen.queryByTestId('dynamic-probability-section')).not.toBeInTheDocument()
+    expect(screen.queryByText(/Dado que/)).not.toBeInTheDocument()
+  })
+
+  it('never renders the ConfirmationMeter on a conditional-only entry (JD C4 SUGGESTION)', async () => {
+    global.fetch = _mockFetch({
+      '/api/research/live/scenarios': {
+        body: {
+          context: { ...FRESH_CONTEXT, on_precondition: 'onl_first', va_precondition: null },
+          scenarios: [
+            {
+              cell_key: 'on|onl_first::touch_onh',
+              filters: {},
+              n: 30,
+              p_hat: 0.45,
+              ci: { low: 0.28, high: 0.63, method: 'wilson' },
+              status: 'OK',
+              confirmation: 'conditional-only',
+              conditional: [
+                {
+                  cell_key: 'on|onl_first::touch_onh',
+                  precondition: 'onl_first',
+                  outcome_key: 'touch_onh',
+                  n: 30,
+                  p_hat: 0.45,
+                  ci: { low: 0.28, high: 0.63, method: 'wilson' },
+                  status: 'OK',
+                  unconditional: {
+                    p_hat: 0.75,
+                    n: 400,
+                    ci: { low: 0.7, high: 0.79, method: 'wilson' },
+                    status: 'OK',
+                  },
+                  precondition_basis: 'prior_full_utc_day',
+                },
+              ],
+              study_id: 'A',
+              study_version: 'v1',
+              data_range: '2025-01-01_2026-06-30',
+              book_id: 'A__2025-01-01_2026-06-30__abcd1234',
+            },
+          ],
+          disclaimer: 'read-only research tool',
+        },
+      },
+    })
+
+    render(<ScenarioBoard />)
+
+    // Only rendered once, inside the dynamic-probability section — never
+    // duplicated as a base-scenario card too.
+    expect(await screen.findByTestId('conditional-shift-on|onl_first::touch_onh')).toBeInTheDocument()
+    expect(screen.queryByTestId('scenario-card-on|onl_first::touch_onh')).not.toBeInTheDocument()
+    expect(screen.queryByText(/pendiente de confirmación/)).not.toBeInTheDocument()
+    expect(screen.queryByText(/confirmado \(filtro/)).not.toBeInTheDocument()
+  })
 })
