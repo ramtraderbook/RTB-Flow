@@ -31,6 +31,22 @@ if TYPE_CHECKING:
 
 logger = get_logger(__name__)
 
+
+def production_yaml_stem(strategy_name: str) -> str:
+    """Sanitize a Generator strategy name into the filename stem used when it
+    is saved to the production strategies directory (only alphanumerics,
+    hyphens, and underscores; anything else becomes an underscore).
+
+    This is the SAME sanitization `save_strategy_to_production` applies to
+    build `<stem>.yaml`, extracted so callers that need to know the on-disk
+    filename stem BEFORE (or without) a save -- e.g. the Gate 6C robustness
+    receipt lookup, whose `meta.strategy` field is this sanitized stem, not
+    the raw `strategy_name` -- can compute it identically without
+    duplicating the sanitization rule.
+    """
+    return "".join(c if c.isalnum() or c in "-_" else "_" for c in strategy_name)
+
+
 # ─── Schema versioning ────────────────────────────────────────────────────────
 
 SCHEMA_VERSION = 11
@@ -1806,8 +1822,7 @@ class GeneratorStorage:
 
         os.makedirs(strategies_dir, exist_ok=True)
 
-        # Sanitizar nombre: solo alfanuméricos, guiones y guiones bajos
-        safe_name = "".join(c if c.isalnum() or c in "-_" else "_" for c in strategy_name)
+        safe_name = production_yaml_stem(strategy_name)
         filename = f"{safe_name}.yaml"
         path = os.path.join(strategies_dir, filename)
 

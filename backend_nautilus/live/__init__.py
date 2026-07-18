@@ -7,6 +7,10 @@ from backend_nautilus.live.execution_gate import (
     check_mainnet_confirm_token,
     validate_mainnet_evidence,
 )
+from backend_nautilus.live.robustness_gate import (
+    RobustnessReceiptRejected,
+    check_robustness_receipt,
+)
 
 __all__ = [
     "ExecutionGate",
@@ -14,4 +18,6 @@ __all__ = [
     "assert_mainnet_safe",
     "validate_mainnet_evidence",
     "check_mainnet_confirm_token",
+    "check_robustness_receipt",
+    "RobustnessReceiptRejected",
 ]

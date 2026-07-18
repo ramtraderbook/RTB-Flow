@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import hashlib
 import json
 import math
 import os
@@ -18,6 +19,7 @@ import subprocess
 import sys
 import time
 import uuid
+from pathlib import Path
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Query
@@ -44,6 +46,13 @@ from backend.generator.engine_policy import (
 logger = get_logger(__name__)
 
 router = APIRouter(prefix="/api/generator", tags=["generator"])
+
+# RTB-Flow-v1.0/ — same depth pattern as backend_nautilus/api/backtest_routes.py's
+# _PROJECT_ROOT (backend/api/generator_routes.py -> backend/api -> backend -> root).
+# Used ONLY by the Gate 6C robustness-receipt wiring below to resolve the shared
+# `results/` directory the scenarios sweep writes into.
+_PROJECT_ROOT = Path(__file__).parent.parent.parent
+_RESULTS_DIR = _PROJECT_ROOT / "results"
 
 # Run states that stop_run treats as already-terminal (no-op stop). A run marked
 # with any OTHER status (e.g. the legacy 'failed' — see FIX #5) would be seen as
@@ -1639,6 +1648,93 @@ async def save_strategy_to_production(strategy_id: int) -> dict:
                     },
                 )
 
+    # Gate 6C (belt-and-braces, strict-on-evidence / defer-on-absence): before
+    # writing the YAML to the production strategies dir, check for a FRESH,
+    # content-bound Fase C stress-scenario receipt for THIS exact strategy.
+    #
+    # Ladder-ordering fact (see design.md): run_scenarios_nautilus.py resolves
+    # the YAML from backend/signals/strategies (its default --strategies-dir),
+    # which for a Generator strategy only exists AFTER this very save — so a
+    # receipt CANNOT exist yet on a strategy's first save. A strict
+    # fail-closed-on-absence gate here would deadlock the documented ladder
+    # (promote -> save -> Fase C sweep -> paper). We therefore hard-block ONLY
+    # when CURRENT, content-bound evidence says this exact YAML already failed
+    # Fase C; absence/staleness/hash-mismatch defers to the launcher (still the
+    # fail-closed authority for the paper/testnet-exec lanes) and the save
+    # proceeds with a warning. No server-side escape hatch — see design.md
+    # Decision #8 (ROBUSTNESS_GATE_ACCEPT_CAUTION is a verdict-policy knob
+    # honored via the shared resolver, not a bypass).
+    robustness_status = "unvalidated"
+    if row is not None:
+        yaml_content_for_gate = row.get("yaml_content") or ""
+        strategy_name_for_gate = row.get("strategy_name") or ""
+        try:
+            from backend.generator.storage import production_yaml_stem
+            from backend_nautilus.live.robustness_gate import (
+                RobustnessReceiptRejected,
+                check_robustness_receipt,
+            )
+        except ImportError:
+            logger.warning(
+                "Gate 6C robustness-receipt check unavailable (backend_nautilus not "
+                "importable) for strategy %d — proceeding with robustness='unvalidated'.",
+                strategy_id,
+            )
+        else:
+            receipt_stem = production_yaml_stem(strategy_name_for_gate)
+            # save_strategy_to_production writes yaml_content in TEXT MODE
+            # ("w"), which translates "\n" -> os.linesep and leaves any
+            # existing "\r" UNTOUCHED (Python text-mode write does NOT
+            # pre-collapse "\r\n" first) -- CRLF-in-DB content becomes
+            # "\r\r\n" on disk on Windows. The sweep hashes the ON-DISK
+            # bytes, so we must replicate the text-mode translation EXACTLY
+            # (translate "\n" only) rather than normalizing to a single CRLF
+            # first, or CRLF-in-DB content silently fails to bind. Bind
+            # against BOTH the raw DB content and its os.linesep-translated
+            # form.
+            _lf_hash = hashlib.sha256(yaml_content_for_gate.encode("utf-8")).hexdigest()
+            _disk_form = yaml_content_for_gate.replace("\n", os.linesep)
+            _crlf_hash = hashlib.sha256(_disk_form.encode("utf-8")).hexdigest()
+            try:
+                check_robustness_receipt(
+                    receipt_stem,
+                    results_root=str(_RESULTS_DIR),
+                    lane="production-save",
+                    strategy_yaml_sha256s=frozenset({_lf_hash, _crlf_hash}),
+                )
+            except RobustnessReceiptRejected as exc:
+                if exc.bound_fresh_verdicts:
+                    # Current, content-bound evidence says THIS YAML already
+                    # failed Fase C stress scenarios — known-bad evidence must
+                    # never reach the production dir.
+                    raise HTTPException(
+                        status_code=422,
+                        detail={
+                            "error": "PROMOTION_ROBUSTNESS_REJECTED",
+                            "message": exc.message,
+                            "strategy_id": strategy_id,
+                            "best_verdict": exc.best_verdict,
+                            "bound_verdicts": list(exc.bound_fresh_verdicts),
+                            "action_required": (
+                                f"Run {exc.rerun_cmd} until promotion_gate=ROBUST "
+                                "(or CAUTION with ROBUSTNESS_GATE_ACCEPT_CAUTION=1), "
+                                "then retry saving to production."
+                            ),
+                        },
+                    )
+                # Absence / stale / hash-mismatch-only — the normal pre-sweep
+                # state. The launcher remains the fail-closed authority for
+                # paper/testnet-exec; defer here rather than deadlocking the
+                # documented promote -> save -> sweep -> paper ladder.
+                logger.warning(
+                    "Gate 6C: no current, acceptable Fase C stress-scenario receipt "
+                    "found for strategy %d ('%s') — proceeding with "
+                    "robustness='unvalidated'. %s",
+                    strategy_id, receipt_stem, exc.message,
+                )
+            else:
+                robustness_status = "validated"
+
     try:
         path = await storage.save_strategy_to_production(
             strategy_id, engine.strategies_dir
@@ -1652,6 +1748,7 @@ async def save_strategy_to_production(strategy_id: int) -> dict:
         "strategy_id": strategy_id,
         "path": path,
         "status": "saved",
+        "robustness": robustness_status,
     }
 
 
