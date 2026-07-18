@@ -94,11 +94,41 @@ export function normalizeCell(raw: any): NormalizedCell {
   }
 }
 
+/** JD C1 CRITICAL FIX (spe-dynamic-conditional-probabilities) — the
+ * SAME-outcome UNCONDITIONAL counterpart attached to a conditional cell
+ * (`stats/conditional.py::aggregate_unconditional_same_outcome`,
+ * `live_context._cell_summary()`'s `unconditional` field): same family +
+ * SAME outcome_key, ALL qualifying days, no precondition filter — the ONLY
+ * honest base for a "dynamic shift" display. `null` when the backend never
+ * computed one (never fabricated client-side). */
+export interface UnconditionalCounterpart {
+  p_hat: number | null
+  n: number
+  ci_low: number | null
+  ci_high: number | null
+  ci_method: string | null
+  status: CellStatus
+}
+
+function normalizeUnconditionalCounterpart(raw: any): UnconditionalCounterpart | null {
+  if (raw == null) return null
+  const ci = raw?.ci
+  return {
+    p_hat: raw?.p_hat ?? null,
+    n: raw?.n ?? 0,
+    ci_low: ci?.low ?? null,
+    ci_high: ci?.high ?? null,
+    ci_method: ci?.method ?? null,
+    status: raw?.status ?? 'INSUFFICIENT_DATA',
+  }
+}
+
 /** spe-dynamic-conditional-probabilities — a single conditional (dynamic/
  * sequential) cell as emitted by `live_context._cell_summary()`:
  * `{cell_key, precondition, outcome_key, n, p_hat, ci:{low,high,method},
- * status}` (no `filters`/`outcomes` wrapper — a DIFFERENT wire shape than
- * `NormalizedCell`'s sources, so it gets its own normalizer below). */
+ * status, unconditional, precondition_basis}` (no `filters`/`outcomes`
+ * wrapper — a DIFFERENT wire shape than `NormalizedCell`'s sources, so it
+ * gets its own normalizer below). */
 export interface ConditionalCell {
   cell_key: string
   precondition: string | null
@@ -109,6 +139,16 @@ export interface ConditionalCell {
   ci_high: number | null
   ci_method: string | null
   status: CellStatus
+  /** JD C1 CRITICAL FIX — the honest same-outcome base for the "dynamic
+   * shift" (see `UnconditionalCounterpart`). `null` -> render this cell
+   * standalone, NEVER pair it against a different-outcome base scenario. */
+  unconditional: UnconditionalCounterpart | null
+  /** JD C2 WARNING — discloses when the LIVE precondition detection basis
+   * diverges from the mined cell's own window (e.g. `on`'s live detection
+   * uses the prior FULL UTC day, a superset of the miner's configurable
+   * overnight window). `null` when there is no known divergence (e.g. `va`,
+   * detected against the book's own `live_prior_day_vp`). */
+  precondition_basis: string | null
 }
 
 /** Never fabricates a value: an absent/`null` field stays `null`. */
@@ -124,6 +164,8 @@ export function normalizeConditionalCell(raw: any): ConditionalCell {
     ci_high: ci?.high ?? null,
     ci_method: ci?.method ?? null,
     status: raw?.status ?? 'INSUFFICIENT_DATA',
+    unconditional: normalizeUnconditionalCounterpart(raw?.unconditional),
+    precondition_basis: raw?.precondition_basis ?? null,
   }
 }
 

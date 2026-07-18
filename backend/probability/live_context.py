@@ -437,7 +437,23 @@ _STUDY_ID_TO_CONDITIONAL_FAMILY: dict[str, str] = {
 }
 
 
-def _cell_summary(cell: Cell) -> dict[str, Any]:
+# JD C2 WARNING (spe-dynamic-conditional-probabilities) — the live "on"
+# precondition is detected against the PRIOR FULL UTC DAY high/low
+# (`on_basis` = `ON_BASIS_PRIOR_FULL_UTC_DAY`, see module docstring "Batch 5
+# extension"), a strict SUPERSET of the mined `on|<precondition>::...`
+# cells' configurable overnight window (default last 8h of D-1, Phase 1 has
+# no live registry key isolating that exact window — see `_resolve_vol_
+# regime_bucket`-style honest-unavailability notes elsewhere in this
+# package). Alignment (recomputing the live precondition against the SAME
+# window) is preferred but not available in Phase 1, so this discloses the
+# basis divergence on every "on"-family conditional entry instead of
+# silently pairing a full-day-derived badge with an 8h-window-mined P̂ —
+# spec.md "The system MUST NEVER invent numbers" extends to never implying
+# two mismatched windows are the same one.
+ON_PRECONDITION_BASIS_DIVERGES_FROM_MINED_WINDOW = ON_BASIS_PRIOR_FULL_UTC_DAY
+
+
+def _cell_summary(cell: Cell, *, precondition_basis: str | None = None) -> dict[str, Any]:
     return {
         "cell_key": cell.cell_key,
         "precondition": cell.filters.get("precondition"),
@@ -450,6 +466,8 @@ def _cell_summary(cell: Cell) -> dict[str, Any]:
             "method": cell.outcomes.method,
         },
         "status": cell.status,
+        "unconditional": cell.filters.get("unconditional"),
+        "precondition_basis": precondition_basis,
     }
 
 
@@ -477,8 +495,19 @@ def _match_conditional_cells(context: LiveContext, book: ProbabilityBook) -> lis
     if precondition is None:
         return []
 
+    # JD C2 — only the "on" family's live detection diverges from the
+    # miner's window (see the constant docstring above); "va" is detected
+    # against the book's OWN `live_prior_day_vp` (the exact VA the miner
+    # used, JD Round 1 FIX 1) and "ib" never reaches here (Phase 1 has no
+    # live IB tracker at all).
+    precondition_basis = (
+        ON_PRECONDITION_BASIS_DIVERGES_FROM_MINED_WINDOW
+        if family == specs_phase1.CONDITIONAL_CONTEXT_ON
+        else None
+    )
+
     matches = [
-        _cell_summary(cell)
+        _cell_summary(cell, precondition_basis=precondition_basis)
         for cell in book.cells
         if cell.filters.get("conditional") is True
         and cell.filters.get("context") == family

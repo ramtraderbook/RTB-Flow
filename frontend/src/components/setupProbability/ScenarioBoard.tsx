@@ -13,35 +13,32 @@
  *     verbatim (`confirmed` | `confirmation-pending`) — it is never
  *     recomputed client-side.
  *
- * ONH/ONL/IB/gap badges are NOT rendered here: the live `LiveContext`
- * payload (Batch 3) only carries Study B's opening-context fields
- * (opening_context, prior VAH/VAL/VPOC, volume_z/delta_z buckets) — Studies
- * A/C/D (overnight/IB/gap) land in Batch 5. Showing those badges today
- * would mean fabricating data that doesn't exist on the wire yet, which the
- * project's honesty contract forbids; an explicit note says so instead.
- *
- * spe-dynamic-conditional-probabilities — a scenario's `conditional` array
- * (see `useSetupProbability.ts`'s `ConditionalCell`) carries the SAME
- * book's dynamic/sequential cell(s) for TODAY's already-realized
- * precondition (ONL/ONH touched first, VAH/VAL broken first). When present,
- * the card renders the base P̂ (this scenario's own, computed at the OPEN)
- * ALONGSIDE the updated conditional P̂ — never one overwriting the other,
- * so the intraday shift stays visible instead of silently replacing the
- * number the operator already saw. `confirmation === 'conditional-only'`
- * is a DIFFERENT case: Study A/C books have no independent unconditional
- * match (their base filter key isn't `opening_context` — see
- * `live_context.match_scenarios`'s own docstring), so this scenario's own
- * `p_hat`/`ci`/`status` ARE already the conditional cell's values — no
- * separate "base" exists to show side-by-side, only the active-precondition
- * badge.
+ * spe-dynamic-conditional-probabilities, JD C1 CRITICAL FIX
+ * (architecture/spe-dynamic-conditional-jd) — a book's dynamic/sequential
+ * (conditional) cells are NEVER paired against a base scenario card:
+ * base.p_hat and a conditional cell's p_hat can measure DIFFERENT outcomes
+ * over DIFFERENT populations (base is opening-context-conditioned; the
+ * conditional aggregates ALL days matching its own precondition, regardless
+ * of opening context), so pairing them as "Base X% -> Y%" is a meaningless/
+ * misleading shift. The ONLY honest "dynamic shift" base is the SAME
+ * conditional cell's attached `unconditional` counterpart (same family, SAME
+ * outcome, ALL qualifying days, no precondition filter —
+ * `stats/conditional.py::aggregate_unconditional_same_outcome`). Every
+ * dynamic/sequential cell (from every scenario's `conditional[]`, including
+ * `confirmation === 'conditional-only'` entries whose own top-level p_hat
+ * literally IS the conditional cell's value) is rendered ONCE, deduplicated
+ * by `cell_key`, in its own clearly-labeled "Probabilidad dinámica" section
+ * — never inside a base scenario card. When `unconditional` is missing or
+ * itself `INSUFFICIENT_DATA`, the cell renders standalone (its own P̂/N/CI +
+ * precondition + outcome label), with NO arrow — never inventing a base.
  */
 import { formatNumber } from '../../utils/format'
 import InsufficientDataBadge, { StatusPill } from './InsufficientDataBadge'
-import { preconditionBadgeLabel, preconditionLabel } from './conditionalLabels'
+import { outcomeLabel, preconditionBadgeLabel, preconditionLabel } from './conditionalLabels'
 import {
   useLiveScenarios,
-  type LiveScenarioEntry,
   type ConditionalCell,
+  type LiveScenarioEntry,
 } from '../../hooks/useSetupProbability'
 import {
   TEXT_MUTED,
@@ -101,16 +98,23 @@ const styles = {
   dot: (color: string) => ({ width: 8, height: 8, borderRadius: '50%', background: color, display: 'inline-block' }),
   empty: { color: TEXT_MUTED, fontSize: 11, padding: 12 },
   loading: { color: TEXT_MUTED, fontSize: 11, padding: 12 },
-  // spe-dynamic-conditional-probabilities
-  conditionalOnlyBadgeRow: { marginTop: 6 },
-  conditionalBlock: {
-    marginTop: 8,
-    padding: '8px 10px',
+  // spe-dynamic-conditional-probabilities — the dedicated "Probabilidad
+  // dinámica" section (JD C1 CRITICAL FIX): its own header + grid, entirely
+  // separate from the base-scenario grid above.
+  sectionHeader: { display: 'flex', alignItems: 'center' as const, gap: 8, marginTop: 4 },
+  sectionTitle: { color: TEXT_PRIMARY, fontSize: 12, fontWeight: 'bold' as const },
+  sectionSubtitle: { color: TEXT_MUTED, fontSize: 9, fontStyle: 'italic' as const },
+  dynamicGrid: { display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(280px, 1fr))', gap: 10 },
+  dynamicCard: {
     border: `1px solid ${ACCENT}`,
-    borderRadius: 6,
+    borderRadius: 8,
+    padding: 12,
     background: 'rgba(167,139,250,0.10)',
   },
-  conditionalBadgeRow: { display: 'flex', marginBottom: 6 },
+  conditionalOnlyBadgeRow: { marginTop: 6 },
+  conditionalBadgeRow: { display: 'flex', alignItems: 'center' as const, gap: 6, marginBottom: 6, flexWrap: 'wrap' as const },
+  conditionalOutcomeLabel: { color: TEXT_PRIMARY, fontSize: 11, fontWeight: 'bold' as const, marginBottom: 4 },
+  basisNote: { color: TEXT_MUTED, fontSize: 9, fontStyle: 'italic' as const },
   conditionalShiftLine: { fontSize: 11, lineHeight: 1.7 },
   conditionalArrow: (color: string) => ({ color, fontWeight: 'bold' as const, margin: '0 4px' }),
   conditionalUpdatedValue: (color: string) => ({
@@ -149,48 +153,88 @@ function ConfirmationMeter({ confirmation }: { confirmation?: string | null }) {
   )
 }
 
+interface DynamicProbabilityItem {
+  studyId: string
+  studyVersion: string
+  dataRange: string
+  cond: ConditionalCell
+}
+
 /**
- * ConditionalShift — the "dynamic/sequential" (conditional) probability
- * block: base P̂ (already rendered above by `ScenarioCard`) alongside the
- * UPDATED conditional P̂ for TODAY's already-realized precondition. Colors
- * the shift green when the conditional P̂ rose vs base, red when it fell —
- * `NEUTRAL` when either side is unavailable (never a guessed direction).
- * `status: 'INSUFFICIENT_DATA'` on the CONDITIONAL cell renders
- * `InsufficientDataBadge` for just that half — the base P̂ above is left
- * untouched (spec: "Never present the base as if it were the live-updated
- * number when a precondition is active").
+ * DynamicProbabilityCard — JD C1 CRITICAL FIX: one dynamic/sequential
+ * (conditional) cell, entirely self-contained. The ONLY valid "shift" is
+ * `unconditional.p_hat -> cond.p_hat` — the SAME outcome, never a base
+ * scenario card of a DIFFERENT outcome. Colors the arrow green/red by that
+ * same-outcome comparison only; `NEUTRAL` when either side is unavailable
+ * (never a guessed direction). Missing/insufficient `unconditional` renders
+ * standalone (own P̂/N/CI + precondition + outcome label), no arrow.
  */
-function ConditionalShift({ base, cond }: { base: LiveScenarioEntry; cond: ConditionalCell }) {
+function DynamicProbabilityCard({ item }: { item: DynamicProbabilityItem }) {
+  const { cond, studyId, studyVersion, dataRange } = item
   const insufficientCond = cond.status === 'INSUFFICIENT_DATA'
+  const unconditional = cond.unconditional
+  const hasHonestBase = unconditional != null && unconditional.p_hat != null
+
   const shiftColor =
-    insufficientCond || base.p_hat == null || cond.p_hat == null
+    !hasHonestBase || insufficientCond || cond.p_hat == null
       ? NEUTRAL
-      : cond.p_hat > base.p_hat
+      : cond.p_hat > (unconditional as NonNullable<typeof unconditional>).p_hat!
         ? POSITIVE
-        : cond.p_hat < base.p_hat
+        : cond.p_hat < (unconditional as NonNullable<typeof unconditional>).p_hat!
           ? NEGATIVE
           : NEUTRAL
 
   return (
-    <div style={styles.conditionalBlock} data-testid={`conditional-shift-${cond.cell_key}`}>
+    <div
+      className="bg-panel"
+      style={styles.dynamicCard}
+      data-testid={`conditional-shift-${cond.cell_key}`}
+    >
       <div style={styles.conditionalBadgeRow}>
         <span style={styles.badge(ACCENT)} data-testid="precondition-badge">
           {preconditionBadgeLabel(cond.precondition)}
         </span>
-      </div>
-      <div style={styles.conditionalShiftLine}>
-        <span style={{ color: TEXT_SECONDARY }}>Base: </span>
-        <span style={{ fontFamily: MONO, color: TEXT_PRIMARY }}>{formatProbability(base.p_hat)}</span>
-        <span style={styles.conditionalArrow(shiftColor)}>→</span>
-        <span style={{ color: TEXT_SECONDARY }}>Dado que {preconditionLabel(cond.precondition)}: </span>
-        {insufficientCond ? (
-          <InsufficientDataBadge n={cond.n} />
-        ) : (
-          <span style={styles.conditionalUpdatedValue(shiftColor)}>
-            {formatProbability(cond.p_hat)} (N = {formatNumber(cond.n, 0)}, CI [
-            {formatProbability(cond.ci_low)} – {formatProbability(cond.ci_high)}])
+        {cond.precondition_basis && (
+          <span style={styles.basisNote} data-testid="precondition-basis-note">
+            base de detección en vivo distinta a la ventana minada
           </span>
         )}
+      </div>
+      <div style={styles.conditionalOutcomeLabel}>{outcomeLabel(cond.outcome_key)}</div>
+
+      {hasHonestBase ? (
+        <div style={styles.conditionalShiftLine}>
+          <span style={{ color: TEXT_SECONDARY }}>Sin condicionar: </span>
+          <span style={{ fontFamily: MONO, color: TEXT_PRIMARY }}>
+            {formatProbability((unconditional as NonNullable<typeof unconditional>).p_hat)}
+          </span>
+          <span style={styles.conditionalArrow(shiftColor)}>→</span>
+          <span style={{ color: TEXT_SECONDARY }}>Dado que {preconditionLabel(cond.precondition)}: </span>
+          {insufficientCond ? (
+            <InsufficientDataBadge n={cond.n} />
+          ) : (
+            <span style={styles.conditionalUpdatedValue(shiftColor)}>
+              {formatProbability(cond.p_hat)} (N = {formatNumber(cond.n, 0)}, CI [
+              {formatProbability(cond.ci_low)} – {formatProbability(cond.ci_high)}])
+            </span>
+          )}
+        </div>
+      ) : (
+        <div style={styles.conditionalShiftLine}>
+          <span style={{ color: TEXT_SECONDARY }}>Dado que {preconditionLabel(cond.precondition)}: </span>
+          {insufficientCond ? (
+            <InsufficientDataBadge n={cond.n} />
+          ) : (
+            <span style={styles.conditionalUpdatedValue(NEUTRAL)}>
+              {formatProbability(cond.p_hat)} (N = {formatNumber(cond.n, 0)}, CI [
+              {formatProbability(cond.ci_low)} – {formatProbability(cond.ci_high)}])
+            </span>
+          )}
+        </div>
+      )}
+
+      <div style={styles.meta}>
+        {studyId} · {studyVersion} · {dataRange}
       </div>
     </div>
   )
@@ -198,12 +242,6 @@ function ConditionalShift({ base, cond }: { base: LiveScenarioEntry; cond: Condi
 
 function ScenarioCard({ entry }: { entry: LiveScenarioEntry }) {
   const insufficient = entry.status === 'INSUFFICIENT_DATA'
-  const conditionalEntries = entry.conditional ?? []
-  // `confirmation === 'conditional-only'` (research_routes.py) means THIS
-  // scenario's own p_hat/ci/status ARE the conditional cell's own values —
-  // Study A/C books have no independent unconditional match, so there is
-  // no separate "base" to show side-by-side (see module docstring).
-  const isConditionalOnly = entry.confirmation === 'conditional-only'
 
   return (
     <div className="bg-panel" style={styles.card(insufficient)} data-testid={`scenario-card-${entry.cell_key}`}>
@@ -211,14 +249,6 @@ function ScenarioCard({ entry }: { entry: LiveScenarioEntry }) {
         <span style={styles.setupText}>{setupTextFor(entry)}</span>
         <StatusPill status={entry.status} />
       </div>
-
-      {isConditionalOnly && (
-        <div style={styles.conditionalOnlyBadgeRow}>
-          <span style={styles.badge(ACCENT)} data-testid="precondition-badge">
-            {preconditionBadgeLabel(conditionalEntries[0]?.precondition)}
-          </span>
-        </div>
-      )}
 
       {insufficient ? (
         <div style={{ marginTop: 8 }}>
@@ -235,13 +265,11 @@ function ScenarioCard({ entry }: { entry: LiveScenarioEntry }) {
         </>
       )}
 
+      {/* JD C4 SUGGESTION: the confirmation meter (volume/delta filter) is a
+          base-scenario concept — `conditional-only` entries never reach this
+          component (they're rendered exclusively via `DynamicProbabilityCard`
+          in the dedicated section below), so it is always applicable here. */}
       <ConfirmationMeter confirmation={entry.confirmation} />
-
-      {/* A genuine base match (not conditional-only) WITH a fired
-          precondition — render the base above unchanged AND the updated
-          conditional P̂ side by side, never overwriting one with the other. */}
-      {!isConditionalOnly &&
-        conditionalEntries.map((cond) => <ConditionalShift key={cond.cell_key} base={entry} cond={cond} />)}
 
       <div style={styles.meta}>
         {entry.study_id} · {entry.study_version} · {entry.data_range}
@@ -250,8 +278,39 @@ function ScenarioCard({ entry }: { entry: LiveScenarioEntry }) {
   )
 }
 
+/** Collects every scenario's `conditional[]` entries (base scenarios AND
+ * `conditional-only` scenarios alike) into ONE deduplicated-by-`cell_key`
+ * list — a book resolves its conditional cell(s) ONCE and attaches the SAME
+ * array to every scenario it produces, so naive concatenation would render
+ * duplicates. */
+function collectDynamicProbabilityItems(scenarios: LiveScenarioEntry[]): DynamicProbabilityItem[] {
+  const byCellKey = new Map<string, DynamicProbabilityItem>()
+  for (const entry of scenarios) {
+    for (const cond of entry.conditional ?? []) {
+      if (!cond?.cell_key || byCellKey.has(cond.cell_key)) continue
+      byCellKey.set(cond.cell_key, {
+        studyId: entry.study_id,
+        studyVersion: entry.study_version,
+        dataRange: entry.data_range,
+        cond,
+      })
+    }
+  }
+  return Array.from(byCellKey.values())
+}
+
 export default function ScenarioBoard() {
   const { context, scenarios, loading, isStale, error } = useLiveScenarios()
+
+  // JD C1 CRITICAL FIX — `conditional-only` scenarios (Study A/C books) have
+  // no independent unconditional match; their own top-level p_hat/ci/status
+  // literally ARE their sole conditional cell's values (see
+  // `live_context.match_scenarios` docstring), so they never belong in the
+  // base-scenario grid — only in the dedicated dynamic-probability section
+  // below (reached via `collectDynamicProbabilityItems`, which reads every
+  // scenario's `conditional[]` regardless of this filter).
+  const baseScenarios = scenarios.filter((s) => s.confirmation !== 'conditional-only')
+  const dynamicItems = collectDynamicProbabilityItems(scenarios)
 
   return (
     <div style={styles.wrap}>
@@ -295,9 +354,17 @@ export default function ScenarioBoard() {
           <span style={styles.contextItem}>{loading ? 'Cargando contexto…' : 'Sin contexto disponible'}</span>
         )}
       </div>
+      {/* JD C5 SUGGESTION: this note used to claim ONH/ONL/IB/gap were
+          entirely absent (pre-Study-A-conditional copy) — Study A's
+          conditional cells (ONL/ONH preconditions) already render below via
+          the "Probabilidad dinámica" section, so the note now only
+          disclaims what's STILL absent: IB/gap live badges (Phase 1 has no
+          live tracker for either — see `live_context.py` module docstring
+          "Batch 5 extension"). */}
       <div style={styles.scopeNote}>
-        ONH/ONL, IB y gap se incorporan con los Estudios A/C/D (pendientes) — no se muestran acá para
-        no fabricar datos que el backend todavía no publica.
+        IB y gap todavía no tienen tracker en vivo (Fase 1) — no se muestran acá para no fabricar datos
+        que el backend todavía no publica. ONH/ONL SÍ se incorporan vía la sección "Probabilidad dinámica"
+        cuando su precondición ya ocurrió hoy.
       </div>
 
       {error && !context && (
@@ -308,18 +375,38 @@ export default function ScenarioBoard() {
 
       {loading && scenarios.length === 0 ? (
         <div style={styles.loading}>Cargando escenarios…</div>
-      ) : scenarios.length === 0 ? (
+      ) : baseScenarios.length === 0 && dynamicItems.length === 0 ? (
         <div style={styles.empty} data-testid="scenario-board-empty">
           {context?.degraded
             ? 'Sin escenarios: el contexto en vivo está degradado (ver arriba).'
             : 'Sin escenarios activos para el contexto actual — puede que aún no haya Probability Books construidos, o que ninguna celda coincida con la apertura de hoy.'}
         </div>
       ) : (
-        <div style={styles.grid}>
-          {scenarios.map((s) => (
-            <ScenarioCard key={`${s.study_id}:${s.cell_key}`} entry={s} />
-          ))}
-        </div>
+        <>
+          {baseScenarios.length > 0 && (
+            <div style={styles.grid}>
+              {baseScenarios.map((s) => (
+                <ScenarioCard key={`${s.study_id}:${s.cell_key}`} entry={s} />
+              ))}
+            </div>
+          )}
+
+          {dynamicItems.length > 0 && (
+            <>
+              <div style={styles.sectionHeader}>
+                <span style={styles.sectionTitle}>Probabilidad dinámica</span>
+                <span style={styles.sectionSubtitle}>
+                  — dado que ya ocurrió la precondición marcada hoy, la probabilidad se actualiza
+                </span>
+              </div>
+              <div style={styles.dynamicGrid} data-testid="dynamic-probability-section">
+                {dynamicItems.map((item) => (
+                  <DynamicProbabilityCard key={item.cond.cell_key} item={item} />
+                ))}
+              </div>
+            </>
+          )}
+        </>
       )}
     </div>
   )

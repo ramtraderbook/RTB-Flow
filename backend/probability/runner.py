@@ -108,7 +108,12 @@ from backend.probability.outcomes.labels import (
     label_overnight_event,
 )
 from backend.probability.stats.aggregation import AggregationRecord, aggregate_boolean_cells
-from backend.probability.stats.conditional import ConditionalRecord, aggregate_conditional_cells
+from backend.probability.stats.conditional import (
+    ConditionalRecord,
+    UnconditionalRecord,
+    aggregate_conditional_cells,
+    aggregate_unconditional_same_outcome,
+)
 from backend.probability.stats.descriptives import describe
 from backend.probability.stats.proportion import wilson_interval
 import backend.probability.studies  # noqa: F401  (side effect: registers all shipped studies)
@@ -181,6 +186,16 @@ _STUDY_HASHED_FILES: dict[str, tuple[Path, ...]] = {
         _RUNNER_FILE, _DETECTOR_FILE, _SPECS_FILE, _LABELS_FILE, _SESSION_STRUCTURE_FILE,
         _SNAPSHOT_UTILS_FILE, _AGGREGATION_FILE, _KLINES_SPINE_FILE,
         _PKG_DIR / "studies" / "volatility_regime.py",
+        # JD C3 WARNING (spe-dynamic-conditional-probabilities) — Study E
+        # reuses `_mine_study_c`/`_mine_study_d` DIRECTLY (`_mine_study_e`
+        # docstring), so its own registration modules AND the shared
+        # conditional (sequential) machinery must be hashed here too —
+        # matches how A/B/C already include `_CONDITIONAL_LABELS_FILE`/
+        # `_CONDITIONAL_STATS_FILE`. Without this, a change to either
+        # study's own module (or the conditional resolver/aggregator) never
+        # bumps E's `code_hash`/`book_id`, silently staling its cache.
+        _PKG_DIR / "studies" / "initial_balance.py", _PKG_DIR / "studies" / "gap.py",
+        _CONDITIONAL_LABELS_FILE, _CONDITIONAL_STATS_FILE,
     ),
     "F": (
         _RUNNER_FILE, _SPECS_FILE, _AGGREGATION_FILE, _PKG_DIR / "studies" / "seasonal.py",
@@ -576,6 +591,12 @@ def _mine_study_b(
     # `break_val_ts_ms`, already captured no-look-ahead by the detector —
     # no new event field needed).
     conditional_records: list[ConditionalRecord] = []
+    # JD C1 CRITICAL FIX — the SAME (context, outcome_key) as above, but
+    # recorded for EVERY valid day regardless of whether either VA extreme
+    # fired first (a strict superset population) — the honest base for the
+    # conditional cell's "dynamic shift" (see `stats/conditional.py`
+    # `aggregate_unconditional_same_outcome` docstring).
+    unconditional_records: list[UnconditionalRecord] = []
 
     for date_str in dates:
         event, d_snapshots = _build_day_event(
@@ -587,6 +608,19 @@ def _mine_study_b(
         labels = label_day_event(event, d_snapshots)
         confirmation = _resolve_confirmation(event, d_snapshots)
         events_and_labels.append((event, labels, confirmation))
+
+        unconditional_records.append((
+            specs_phase1.CONDITIONAL_CONTEXT_VA, specs_phase1.OUTCOME_BREAK_VAH,
+            event.break_vah_ts_ms is not None,
+        ))
+        unconditional_records.append((
+            specs_phase1.CONDITIONAL_CONTEXT_VA, specs_phase1.OUTCOME_BREAK_VAL,
+            event.break_val_ts_ms is not None,
+        ))
+        unconditional_records.append((
+            specs_phase1.CONDITIONAL_CONTEXT_VA, specs_phase1.OUTCOME_WALKS_END_TO_END,
+            labels.walks_va_end_to_end,
+        ))
 
         touch = resolve_two_extreme_conditional(
             ts_a=event.break_val_ts_ms,
@@ -613,8 +647,12 @@ def _mine_study_b(
     base_cells = aggregate_cells(
         events_and_labels, min_n=min_n, coverage_ok=_coverage_ok(missing_data_days, dates)
     )
+    unconditional_by_key = aggregate_unconditional_same_outcome(
+        unconditional_records, min_n=min_n, coverage_ok=_coverage_ok(missing_data_days, dates),
+    )
     conditional_cells = aggregate_conditional_cells(
-        conditional_records, min_n=min_n, coverage_ok=_coverage_ok(missing_data_days, dates)
+        conditional_records, min_n=min_n, coverage_ok=_coverage_ok(missing_data_days, dates),
+        unconditional=unconditional_by_key,
     )
     cells = base_cells + conditional_cells
     return cells, missing_data_days, no_event_days, dates
@@ -662,6 +700,12 @@ def _mine_study_a(
     # `break_onl_ts_ms`, already captured no-look-ahead by the detector —
     # no new event field needed).
     conditional_records: list[ConditionalRecord] = []
+    # JD C1 CRITICAL FIX — the SAME (context, outcome_key) as above, but
+    # recorded for EVERY valid day regardless of whether either ON extreme
+    # fired first (a strict superset population) — the honest base for the
+    # conditional cell's "dynamic shift" (see `stats/conditional.py`
+    # `aggregate_unconditional_same_outcome` docstring).
+    unconditional_records: list[UnconditionalRecord] = []
 
     for date_str in dates:
         event, d_snapshots = _build_overnight_event(
@@ -677,6 +721,15 @@ def _mine_study_a(
             {k: getattr(labels, k) for k in specs_phase1.OVERNIGHT_OUTCOME_KEYS},
             {"mfe": labels.mfe_bps, "mae": labels.mae_bps, "ttt": labels.time_to_first_touch_min},
             {},
+        ))
+
+        unconditional_records.append((
+            specs_phase1.CONDITIONAL_CONTEXT_ON, specs_phase1.OUTCOME_TOUCH_ONH,
+            event.break_onh_ts_ms is not None,
+        ))
+        unconditional_records.append((
+            specs_phase1.CONDITIONAL_CONTEXT_ON, specs_phase1.OUTCOME_TOUCH_ONL,
+            event.break_onl_ts_ms is not None,
         ))
 
         touch = resolve_two_extreme_conditional(
@@ -697,8 +750,12 @@ def _mine_study_a(
         records, outcome_keys=specs_phase1.OVERNIGHT_OUTCOME_KEYS, min_n=min_n,
         coverage_ok=_coverage_ok(missing_data_days, dates),
     )
+    unconditional_by_key = aggregate_unconditional_same_outcome(
+        unconditional_records, min_n=min_n, coverage_ok=_coverage_ok(missing_data_days, dates),
+    )
     conditional_cells = aggregate_conditional_cells(
         conditional_records, min_n=min_n, coverage_ok=_coverage_ok(missing_data_days, dates),
+        unconditional=unconditional_by_key,
     )
     cells = base_cells + conditional_cells
     return cells, missing_data_days, no_event_days, dates
@@ -847,6 +904,16 @@ def _mine_study_c(
     # direction-gated no-look-ahead) IS the precondition — no new resolver/
     # event field needed.
     conditional_records: list[ConditionalRecord] = []
+    # JD C1 CRITICAL FIX — the SAME (context, outcome_key) as above, but
+    # recorded for EVERY valid day regardless of `direction` (a strict
+    # superset population) — the honest base for the conditional cell's
+    # "dynamic shift" (see `stats/conditional.py`
+    # `aggregate_unconditional_same_outcome` docstring). Note this happens
+    # to equal Study C's own unstratified base cell (`extend_*x` with no
+    # `direction` stratum) — recorded separately here anyway so every study
+    # goes through the SAME attach mechanism (uniform, not a fragile
+    # cell-key lookup into `base_cells`).
+    unconditional_records: list[UnconditionalRecord] = []
 
     for date_str in dates:
         event, d_snapshots = _build_ib_event(
@@ -873,24 +940,47 @@ def _mine_study_c(
             strata,
         ))
 
+        for outcome_key in specs_phase1.INITIAL_BALANCE_EXTEND_OUTCOME_KEYS:
+            unconditional_records.append((
+                specs_phase1.CONDITIONAL_CONTEXT_IB, outcome_key,
+                bool(getattr(labels, outcome_key)),
+            ))
+
         precondition: str | None = None
+        break_ts: int | None = None
         if labels.direction == "up":
             precondition = specs_phase1.PRECONDITION_IB_UP_FIRST
+            break_ts = event.break_up_ts_ms
         elif labels.direction == "down":
             precondition = specs_phase1.PRECONDITION_IB_DOWN_FIRST
+            break_ts = event.break_down_ts_ms
         if precondition is not None:
             for outcome_key in specs_phase1.INITIAL_BALANCE_EXTEND_OUTCOME_KEYS:
+                # JD C6 SUGGESTION — populate time_to_touch_min from the
+                # extension's own first-touch ts (now retained on
+                # `labels.extension_touch_ts_ms`) instead of hardcoding
+                # `None`, consistent with Studies A/B.
+                touch_ts = labels.extension_touch_ts_ms.get(outcome_key)
+                ttt = (
+                    (touch_ts - break_ts) / 60_000.0
+                    if touch_ts is not None and break_ts is not None
+                    else None
+                )
                 conditional_records.append((
                     specs_phase1.CONDITIONAL_CONTEXT_IB, precondition, outcome_key,
-                    bool(getattr(labels, outcome_key)), None,
+                    bool(getattr(labels, outcome_key)), ttt,
                 ))
 
     base_cells = aggregate_boolean_cells(
         records, outcome_keys=specs_phase1.INITIAL_BALANCE_OUTCOME_KEYS, min_n=min_n,
         coverage_ok=_coverage_ok(missing_data_days, dates),
     )
+    unconditional_by_key = aggregate_unconditional_same_outcome(
+        unconditional_records, min_n=min_n, coverage_ok=_coverage_ok(missing_data_days, dates),
+    )
     conditional_cells = aggregate_conditional_cells(
         conditional_records, min_n=min_n, coverage_ok=_coverage_ok(missing_data_days, dates),
+        unconditional=unconditional_by_key,
     )
     cells = base_cells + conditional_cells
     return cells, missing_data_days, no_event_days, dates

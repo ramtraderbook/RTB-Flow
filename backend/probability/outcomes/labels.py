@@ -16,7 +16,7 @@ Pure stdlib — MUST NEVER import ``nautilus_trader`` (design.md §3).
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from backend.probability.events.detector import (
     DayEvent,
@@ -257,6 +257,13 @@ class InitialBalanceOutcomeLabels:
     mfe_bps: float | None
     mae_bps: float | None
     time_to_first_touch_min: float | None
+    # JD C6 SUGGESTION (spe-dynamic-conditional-probabilities) — each
+    # extension outcome's own first-touch ts (``None`` when never touched or
+    # ``direction is None``), so a caller (``runner.py``'s Study C
+    # conditional-cell wiring) can compute `time_to_touch_min` (precondition
+    # -> outcome) instead of hardcoding `None`, consistent with Studies A/B.
+    # Keyed by the SAME outcome_key as the boolean `extend_*` fields above.
+    extension_touch_ts_ms: dict[str, int | None] = field(default_factory=dict)
 
 
 def label_initial_balance_event(
@@ -289,26 +296,21 @@ def label_initial_balance_event(
         break_ts = None
 
     extensions: dict[str, bool] = {}
+    extension_touch_ts_ms: dict[str, int | None] = {}
     for multiple, key in _IB_EXTENSION_MULTIPLES:
+        touch_ts: int | None = None
         if direction == "up":
             level = event.ib_high + multiple * event.ib_range
-            touched = (
-                _first_touch_of_level(
-                    d_snapshots, after_ts_ms=break_ts, level=level, direction=1
-                )
-                is not None
+            touch_ts = _first_touch_of_level(
+                d_snapshots, after_ts_ms=break_ts, level=level, direction=1
             )
         elif direction == "down":
             level = event.ib_low - multiple * event.ib_range
-            touched = (
-                _first_touch_of_level(
-                    d_snapshots, after_ts_ms=break_ts, level=level, direction=-1
-                )
-                is not None
+            touch_ts = _first_touch_of_level(
+                d_snapshots, after_ts_ms=break_ts, level=level, direction=-1
             )
-        else:
-            touched = False
-        extensions[key] = touched
+        extensions[key] = touch_ts is not None
+        extension_touch_ts_ms[key] = touch_ts
 
     mfe_bps: float | None = None
     mae_bps: float | None = None
@@ -334,6 +336,7 @@ def label_initial_balance_event(
         mfe_bps=mfe_bps,
         mae_bps=mae_bps,
         time_to_first_touch_min=time_to_touch,
+        extension_touch_ts_ms=extension_touch_ts_ms,
         **extensions,
     )
 

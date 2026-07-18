@@ -52,7 +52,68 @@ from backend.probability.types import (
 #                                       `None` if the outcome never occurred
 ConditionalRecord = tuple[str, str, str, bool, float | None]
 
+# JD C1 CRITICAL FIX (spe-dynamic-conditional-probabilities) — one
+# UNCONDITIONAL same-outcome record: the SAME (context, outcome_key) as a
+# conditional cell, but emitted for EVERY qualifying day regardless of
+# whether ANY precondition fired (a strict superset population of any single
+# conditional cell). This is the ONLY honest base for the "dynamic shift" —
+# comparing a conditional cell's `p_hat` against a DIFFERENT outcome's base
+# scenario (e.g. `opening_context::break_both`) mixes two different outcomes
+# AND two different populations, which is what made the frontend's original
+# "Base X% -> Dado que ...: Y%" pairing misleading (see
+# `architecture/spe-dynamic-conditional-jd`).
+#   context:     str  — e.g. "on" / "va" / "ib"
+#   outcome_key: str  — e.g. "touch_onh" / "break_val" / "extend_1_0x"
+#   success:     bool
+UnconditionalRecord = tuple[str, str, bool]
+
 _GroupKey = tuple[str, str, str]
+_UnconditionalKey = tuple[str, str]
+
+
+def aggregate_unconditional_same_outcome(
+    records: list[UnconditionalRecord],
+    *,
+    min_n: int,
+    coverage_ok: bool = True,
+) -> dict[_UnconditionalKey, dict[str, Any]]:
+    """Aggregate the UNCONDITIONAL same-outcome rate for each ``(context,
+    outcome_key)`` pair (JD C1 CRITICAL FIX) — the honest counterpart a
+    conditional cell's "dynamic shift" must be measured against: same
+    family, same outcome, ALL qualifying days, NO precondition filter.
+
+    Returns a plain summary dict per key (never a standalone `Cell` — this
+    is metadata a caller attaches onto a conditional `Cell.filters`, never a
+    new top-level book cell), shaped exactly like the `unconditional` field
+    documented on `aggregate_conditional_cells`: ``{p_hat, n, ci:{low, high,
+    method}, status}``. Below ``min_n`` -> ``INSUFFICIENT_DATA`` with
+    ``p_hat=None`` (never fabricated), same convention as every other
+    aggregator in this package.
+    """
+    groups: dict[_UnconditionalKey, list[bool]] = defaultdict(list)
+    for context, outcome_key, success in records:
+        groups[(context, outcome_key)].append(bool(success))
+
+    out: dict[_UnconditionalKey, dict[str, Any]] = {}
+    for key, successes in groups.items():
+        n = len(successes)
+        n_success = sum(1 for v in successes if v)
+        if n >= min_n:
+            wilson = wilson_interval(n_success, n)
+            out[key] = {
+                "p_hat": wilson.p_hat,
+                "n": n,
+                "ci": {"low": wilson.ci_low, "high": wilson.ci_high, "method": wilson.method},
+                "status": CELL_STATUS_OK if coverage_ok else CELL_STATUS_DEGRADED,
+            }
+        else:
+            out[key] = {
+                "p_hat": None,
+                "n": n,
+                "ci": {"low": None, "high": None, "method": None},
+                "status": CELL_STATUS_INSUFFICIENT_DATA,
+            }
+    return out
 
 
 def aggregate_conditional_cells(
@@ -60,6 +121,7 @@ def aggregate_conditional_cells(
     *,
     min_n: int,
     coverage_ok: bool = True,
+    unconditional: dict[_UnconditionalKey, dict[str, Any]] | None = None,
 ) -> list[Cell]:
     """Aggregate ``records`` into Wilson-CI conditional cells.
 
@@ -81,6 +143,16 @@ def aggregate_conditional_cells(
     every otherwise-OK conditional cell to ``DEGRADED`` too — the caller
     (``runner.py``'s per-study miners) passes the SAME `coverage_ok` it
     already computes for that study's base cells.
+
+    ``unconditional`` (JD C1 CRITICAL FIX, optional) — the output of
+    ``aggregate_unconditional_same_outcome`` for this SAME mining pass. When
+    a ``(context, outcome_key)`` key is present, its summary is attached
+    onto the resulting cell's ``filters["unconditional"]`` — the ONLY
+    honest base a consumer (frontend `ScenarioBoard.tsx`, presenter
+    `live_context.py`) may pair this conditional cell's `p_hat` against for
+    a "dynamic shift". Absent (``None``/missing key) means no unconditional
+    counterpart was computed — a consumer MUST render the conditional cell
+    standalone in that case, never inventing a base.
     """
     groups: dict[_GroupKey, list[bool]] = defaultdict(list)
     ttt: dict[_GroupKey, list[float]] = defaultdict(list)
@@ -105,6 +177,10 @@ def aggregate_conditional_cells(
             "outcome_key": outcome_key,
             "conditional": True,
         }
+        if unconditional is not None:
+            counterpart = unconditional.get((context, outcome_key))
+            if counterpart is not None:
+                filters["unconditional"] = counterpart
 
         if n >= min_n:
             wilson = wilson_interval(n_success, n)
