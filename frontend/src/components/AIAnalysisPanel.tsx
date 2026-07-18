@@ -983,31 +983,44 @@ export default function AIAnalysisPanel() {
                 </select>
               </div>
 
-              {/* Temperatura */}
-              <div className="flex flex-col gap-1" style={{ minWidth: '120px' }}>
-                <div className="flex items-center justify-between">
+              {/* Temperatura — oculta para modelos de razonamiento que la descartan */}
+              {models.find((m) => m.id === selectedModel)?.supports_temperature === false ? (
+                <div className="flex flex-col gap-1" style={{ minWidth: '120px' }}>
                   <label className="text-xs" style={{ color: '#334155' }}>Temp</label>
                   <span
                     className="text-xs font-mono text-fg-muted"
-                    title={models.find((m) => m.id === selectedModel)?.temp_note || ''}
+                    style={{ paddingTop: '4px' }}
+                    title="Este modelo de razonamiento no acepta el parámetro temperature; el backend lo omite."
                   >
-                    {selectedTemperature?.toFixed(1) ?? '–'}
-                    {models.find((m) => m.id === selectedModel)?.temp_recommended === selectedTemperature && (
-                      <span style={{ color: '#22c55e', marginLeft: '3px' }} title="Temperatura recomendada para este modelo">★</span>
-                    )}
+                    N/A · fija
                   </span>
                 </div>
-                <input
-                  type="range"
-                  min="0"
-                  max="1"
-                  step="0.1"
-                  value={selectedTemperature ?? 0.5}
-                  onChange={(e) => setSelectedTemperature(parseFloat(e.target.value))}
-                  style={{ accentColor: '#3b82f6', width: '100%', cursor: 'pointer' }}
-                  title={models.find((m) => m.id === selectedModel)?.temp_note || ''}
-                />
-              </div>
+              ) : (
+                <div className="flex flex-col gap-1" style={{ minWidth: '120px' }}>
+                  <div className="flex items-center justify-between">
+                    <label className="text-xs" style={{ color: '#334155' }}>Temp</label>
+                    <span
+                      className="text-xs font-mono text-fg-muted"
+                      title={models.find((m) => m.id === selectedModel)?.temp_note || ''}
+                    >
+                      {selectedTemperature?.toFixed(1) ?? '–'}
+                      {models.find((m) => m.id === selectedModel)?.temp_recommended === selectedTemperature && (
+                        <span style={{ color: '#22c55e', marginLeft: '3px' }} title="Temperatura recomendada para este modelo">★</span>
+                      )}
+                    </span>
+                  </div>
+                  <input
+                    type="range"
+                    min="0"
+                    max="1"
+                    step="0.1"
+                    value={selectedTemperature ?? 0.5}
+                    onChange={(e) => setSelectedTemperature(parseFloat(e.target.value))}
+                    style={{ accentColor: '#3b82f6', width: '100%', cursor: 'pointer' }}
+                    title={models.find((m) => m.id === selectedModel)?.temp_note || ''}
+                  />
+                </div>
+              )}
             </div>
           )}
 

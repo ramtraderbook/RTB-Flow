@@ -24,8 +24,8 @@ def _make_analysis(direction: str = "LARGOS", overall: str = "MEDIA") -> dict:
             "overall": overall,
         },
         "llm_usage": {
-            "model": "claude-sonnet-4-6",
-            "provider": "anthropic",
+            "model": "claude-sonnet-5",
+            "provider": "opencode_zen",
             "input_tokens": 5000,
             "output_tokens": 2000,
             "total_tokens": 7000,

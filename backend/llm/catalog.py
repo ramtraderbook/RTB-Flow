@@ -32,6 +32,11 @@ class ModelInfo:
     capabilities: tuple[str, ...] = field(default_factory=tuple)
     notes: str = ""
     deprecated: bool = False
+    # Algunos modelos de razonamiento (Zen: claude-sonnet-5/opus-4-8, gpt-5.6-*)
+    # RECHAZAN el campo `temperature` con HTTP 400 "Upstream request failed".
+    # Verificado empíricamente 2026-07-17. Cuando es False, el provider omite
+    # temperature del body. Default True (comportamiento histórico).
+    supports_temperature: bool = True
 
 
 @dataclass(frozen=True)
@@ -81,6 +86,7 @@ def load_catalog() -> dict[str, ProviderInfo]:
                 capabilities=tuple(caps) if caps else (),
                 notes=str(m.get("notes", "")),
                 deprecated=bool(m.get("deprecated", False)),
+                supports_temperature=bool(m.get("supports_temperature", True)),
             )
             models[model.id] = model
 

@@ -39,7 +39,7 @@ class Settings(BaseSettings):
     opencode_zen_base_url: str = "https://opencode.ai/zen/v1"
     # ── AI Analysis Engine — API key y modelo dedicados ───────────────────────
     ai_analysis_zen_api_key: str = ""
-    ai_analysis_default_model: str = "claude-sonnet-4-6"
+    ai_analysis_default_model: str = "claude-sonnet-5"
     ai_analysis_dump_raw: bool = False
     ai_analysis_throttle_seconds: int = 60
     # ── Configuracion global LLM ───────────────────────────────────────────────

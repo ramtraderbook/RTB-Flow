@@ -13,6 +13,9 @@ export interface ModelOption {
   context_window?: number
   temp_recommended?: number
   temp_note?: string
+  // false = modelo de razonamiento que descarta `temperature` (el backend la
+  // omite del request). La UI oculta el slider en ese caso.
+  supports_temperature?: boolean
   [key: string]: any
 }
 

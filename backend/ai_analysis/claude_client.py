@@ -21,10 +21,17 @@ logger = logging.getLogger(__name__)
 # temp_recommended: temperatura sugerida para análisis técnico de mercado.
 # temp_note: tooltip/hint para mostrar en la UI sin ser invasivo.
 
+# Catálogo verificado empíricamente contra OpenCode Zen el 2026-07-17: solo se
+# listan modelos que respondieron 200 a un generate real. Los IDs de la
+# generación previa (claude-sonnet-4-6, claude-haiku-4-5, gpt-5.4-mini,
+# gemini-3-flash, etc.) devuelven 401 "Model is disabled" y quedan FUERA del
+# selector. Si Zen habilita otro modelo, agregarlo acá + en backend/llm/catalog.yaml
+# (el provider lee familia/endpoint de ahí). Costos = estimación (Zen no publica
+# tarifas por API); se usan solo para el estimado de costo en la UI, no facturan.
 AI_ANALYSIS_MODELS: list[dict[str, Any]] = [
     {
-        "id": "claude-sonnet-4-6",
-        "label": "Claude Sonnet 4.6",
+        "id": "claude-sonnet-5",
+        "label": "Claude Sonnet 5",
         "family": "claude",
         "provider": "opencode_zen",
         "input_cost": 3.00,
@@ -34,15 +41,37 @@ AI_ANALYSIS_MODELS: list[dict[str, Any]] = [
         "temp_note": "Balance calidad/costo. Default del módulo AI",
     },
     {
-        "id": "claude-haiku-4-5",
-        "label": "Claude Haiku 4.5",
+        "id": "claude-opus-4-8",
+        "label": "Claude Opus 4.8",
         "family": "claude",
         "provider": "opencode_zen",
-        "input_cost": 1.00,
-        "output_cost": 5.00,
+        "input_cost": 5.00,
+        "output_cost": 25.00,
         "context_window": 200000,
         "temp_recommended": 0.5,
-        "temp_note": "Rápido y económico. Análisis menos detallado pero suficiente para contexto rápido",
+        "temp_note": "Máxima calidad de razonamiento. El más caro — usar para lecturas profundas",
+    },
+    {
+        "id": "gpt-5.6-sol",
+        "label": "GPT 5.6 Sol",
+        "family": "gpt",
+        "provider": "opencode_zen",
+        "input_cost": 2.00,
+        "output_cost": 12.00,
+        "context_window": 400000,
+        "temp_recommended": 0.5,
+        "temp_note": "Frontera GPT 5.6. Buen análisis, ventana de 400K",
+    },
+    {
+        "id": "gpt-5.6-terra",
+        "label": "GPT 5.6 Terra",
+        "family": "gpt",
+        "provider": "opencode_zen",
+        "input_cost": 2.00,
+        "output_cost": 12.00,
+        "context_window": 400000,
+        "temp_recommended": 0.5,
+        "temp_note": "Variante GPT 5.6. Alternativa a Sol para contraste de lectura",
     },
     {
         "id": "gemini-3.1-pro",
@@ -56,26 +85,37 @@ AI_ANALYSIS_MODELS: list[dict[str, Any]] = [
         "temp_note": "Ventana de 1M tokens. Útil si el snapshot es muy grande",
     },
     {
-        "id": "gemini-3-flash",
-        "label": "Gemini 3 Flash",
+        "id": "gemini-3.5-flash",
+        "label": "Gemini 3.5 Flash",
         "family": "gemini",
         "provider": "opencode_zen",
         "input_cost": 0.50,
         "output_cost": 3.00,
         "context_window": 1000000,
         "temp_recommended": 0.6,
-        "temp_note": "Muy económico. Velocidad alta, calidad de análisis media",
+        "temp_note": "Rápido y económico, ventana de 1M. Bueno para contexto rápido",
     },
     {
-        "id": "gpt-5.4-mini",
-        "label": "GPT-5.4 Mini",
-        "family": "gpt",
+        "id": "deepseek-v4-pro",
+        "label": "DeepSeek V4 Pro",
+        "family": "oss",
         "provider": "opencode_zen",
-        "input_cost": 0.00,
-        "output_cost": 0.00,
-        "context_window": 400000,
+        "input_cost": 0.50,
+        "output_cost": 2.00,
+        "context_window": 131072,
         "temp_recommended": 0.6,
-        "temp_note": "Económico y rápido. Bueno para análisis de contexto rápido",
+        "temp_note": "Económico y capaz. Bueno para contexto rápido",
+    },
+    {
+        "id": "glm-5.2",
+        "label": "GLM 5.2",
+        "family": "oss",
+        "provider": "opencode_zen",
+        "input_cost": 1.50,
+        "output_cost": 4.50,
+        "context_window": 128000,
+        "temp_recommended": 0.6,
+        "temp_note": "Alternativa OSS de costo medio",
     },
 ]
 
@@ -89,7 +129,7 @@ def get_model_config(model_id: str) -> dict[str, Any] | None:
 
 
 def get_default_model_id() -> str:
-    """Retorna el model_id default desde settings (o claude-sonnet-4-6 como fallback)."""
+    """Retorna el model_id default desde settings (o claude-sonnet-5 como fallback)."""
     try:
         from backend.config import settings
         m = settings.ai_analysis_default_model
@@ -97,7 +137,7 @@ def get_default_model_id() -> str:
             return m
     except Exception:
         pass
-    return "claude-sonnet-4-6"
+    return "claude-sonnet-5"
 
 
 # ── Excepción ─────────────────────────────────────────────────────────────────
@@ -139,7 +179,9 @@ class AnalysisResult:
     total_tokens: int
     estimated_cost_usd: float
     latency_ms: float
-    temperature: float = 0.0
+    # None cuando el modelo descarta temperature (supports_temperature=false):
+    # no reportar/persistir un valor que nunca se envió al modelo.
+    temperature: float | None = 0.0
 
 
 class LLMAnalysisClient:
@@ -224,6 +266,17 @@ class LLMAnalysisClient:
         effective_temp = temperature if temperature is not None else model_cfg["temp_recommended"]
         effective_temp = max(0.0, min(1.0, effective_temp))  # clamp 0-1
 
+        # Honestidad: los modelos de razonamiento marcados supports_temperature=false
+        # en el catálogo descartan `temperature` (el provider la omite del body). En
+        # ese caso NO reportamos un valor que nunca se envió — se persiste None.
+        supports_temp = True
+        try:
+            from backend.llm.catalog import get_model_info
+            supports_temp = get_model_info("opencode_zen", effective_model).supports_temperature
+        except Exception:
+            supports_temp = True
+        reported_temp = effective_temp if supports_temp else None
+
         provider = self._get_provider()
 
         request = LLMRequest(
@@ -279,7 +332,7 @@ class LLMAnalysisClient:
             total_tokens=response.usage.total_tokens,
             estimated_cost_usd=response.usage.estimated_cost_usd,
             latency_ms=response.latency_ms,
-            temperature=effective_temp,
+            temperature=reported_temp,
         )
 
 

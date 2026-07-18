@@ -10,7 +10,7 @@ AI gateway con 4 endpoints distintos segun la familia del modelo:
 
 Auth: Bearer <OPENCODE_ZEN_API_KEY>
 Docs: https://opencode.ai/docs/es/zen
-Catalog actualizado: 2026-04-16
+Catalog actualizado: 2026-07-17
 """
 
 from __future__ import annotations
@@ -134,18 +134,23 @@ class OpenCodeZenProvider(LLMProvider):
         catalog_base = self._catalog_info.base_url.rstrip("/")
         endpoint = self.base_url + catalog_endpoint[len(catalog_base):]
 
+        # Algunos modelos de razonamiento (claude-sonnet-5, claude-opus-4-8,
+        # gpt-5.6-*) rechazan `temperature` con HTTP 400. El catálogo lo marca
+        # via supports_temperature=false y acá omitimos el campo del body.
+        supports_temp = getattr(model_info, "supports_temperature", True)
+
         # Dispatch por familia
         if family == "gpt":
-            body = self._build_openai_responses_body(request, model_id)
+            body = self._build_openai_responses_body(request, model_id, supports_temp)
             parser = self._parse_openai_responses
         elif family == "claude":
-            body = self._build_anthropic_body(request, model_id)
+            body = self._build_anthropic_body(request, model_id, supports_temp)
             parser = self._parse_anthropic
         elif family == "gemini":
-            body = self._build_gemini_body(request, model_id)
+            body = self._build_gemini_body(request, model_id, supports_temp)
             parser = self._parse_gemini
         elif family == "oss":
-            body = self._build_openai_chat_body(request, model_id)
+            body = self._build_openai_chat_body(request, model_id, supports_temp)
             parser = self._parse_openai_chat
         else:
             raise LLMConfigError(f"Familia '{family}' no soportada en opencode_zen")
@@ -222,37 +227,39 @@ class OpenCodeZenProvider(LLMProvider):
 
     # ── Builders por familia ──────────────────────────────────────────────────
 
-    def _build_openai_responses_body(self, req: LLMRequest, model: str) -> dict:
+    def _build_openai_responses_body(self, req: LLMRequest, model: str, supports_temperature: bool = True) -> dict:
         """POST /responses — OpenAI Responses API. Usa 'input' en lugar de 'messages'."""
         messages = self._messages_to_openai_format(req)
         body: dict = {
             "model": model,
             "input": messages,
             "max_output_tokens": req.max_tokens,
-            "temperature": req.temperature,
         }
+        if supports_temperature:
+            body["temperature"] = req.temperature
         if req.response_format == ResponseFormat.JSON:
             body["response_format"] = {"type": "json_object"}
         if req.stop_sequences:
             body["stop"] = req.stop_sequences
         return body
 
-    def _build_openai_chat_body(self, req: LLMRequest, model: str) -> dict:
+    def _build_openai_chat_body(self, req: LLMRequest, model: str, supports_temperature: bool = True) -> dict:
         """POST /chat/completions — OpenAI Chat Completions (OSS models)."""
         messages = self._messages_to_openai_format(req)
         body: dict = {
             "model": model,
             "messages": messages,
             "max_tokens": req.max_tokens,
-            "temperature": req.temperature,
         }
+        if supports_temperature:
+            body["temperature"] = req.temperature
         if req.response_format == ResponseFormat.JSON:
             body["response_format"] = {"type": "json_object"}
         if req.stop_sequences:
             body["stop"] = req.stop_sequences
         return body
 
-    def _build_anthropic_body(self, req: LLMRequest, model: str) -> dict:
+    def _build_anthropic_body(self, req: LLMRequest, model: str, supports_temperature: bool = True) -> dict:
         """POST /messages — formato Anthropic Messages API."""
         messages = []
         for m in req.messages:
@@ -268,8 +275,9 @@ class OpenCodeZenProvider(LLMProvider):
             "model": model,
             "messages": messages,
             "max_tokens": req.max_tokens,
-            "temperature": req.temperature,
         }
+        if supports_temperature:
+            body["temperature"] = req.temperature
 
         system_text = req.system_prompt
         if not system_text:
@@ -289,7 +297,7 @@ class OpenCodeZenProvider(LLMProvider):
 
         return body
 
-    def _build_gemini_body(self, req: LLMRequest, model: str) -> dict:
+    def _build_gemini_body(self, req: LLMRequest, model: str, supports_temperature: bool = True) -> dict:
         """POST /models/{id} — formato Google Gemini."""
         contents = []
         for m in req.messages:
@@ -301,12 +309,12 @@ class OpenCodeZenProvider(LLMProvider):
         if not contents:
             contents = [{"role": "user", "parts": [{"text": req.system_prompt or "ping"}]}]
 
+        gen_config: dict = {"maxOutputTokens": req.max_tokens}
+        if supports_temperature:
+            gen_config["temperature"] = req.temperature
         body: dict = {
             "contents": contents,
-            "generationConfig": {
-                "maxOutputTokens": req.max_tokens,
-                "temperature": req.temperature,
-            },
+            "generationConfig": gen_config,
         }
 
         system_text = req.system_prompt
@@ -440,6 +448,13 @@ class OpenCodeZenProvider(LLMProvider):
             msg = resp.text[:500]
 
         if resp.status_code == 401:
+            # Zen devuelve 401 tanto para key inválida como para "Model is disabled"
+            # (modelo apagado en la cuenta, key OK). Diagnóstico honesto según el body.
+            if msg and "disabled" in msg.lower():
+                raise LLMConfigError(
+                    f"opencode_zen: modelo deshabilitado en OpenCode Zen "
+                    f"(habilitalo en el dashboard o elegí otro modelo). {msg}"
+                )
             raise LLMConfigError(f"opencode_zen: API key invalida. {msg}")
         if resp.status_code == 429:
             retry_after = resp.headers.get("Retry-After")
