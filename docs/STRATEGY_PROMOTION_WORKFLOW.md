@@ -285,17 +285,41 @@ such generated_at-less receipts outright instead of trusting mtime at all
 execution-cost conditions — a fee-shock (taker `--fees-pct` ×2, e.g. a
 funding/tier regime shift) and a slippage stress (`--slippage-pct` ×5,
 Step-2b-class adverse move) — and compares each stressed replay against the
-clean baseline. **Gate 6C (implemented): the verdict IS now launch-enforced.**
+clean baseline. **Gate 6C (implemented): the verdict IS launch-enforced.**
 `scripts/run_live_nautilus.py` refuses to start a PAPER or `--testnet-exec`
 session unless an acceptable, non-expired, content-bound Fase C receipt
 (`promotion_gate=ROBUST`, or `CAUTION` with `ROBUSTNESS_GATE_ACCEPT_CAUTION=1`)
 exists for the strategy — see `_check_robustness_receipt` and
-`docs/ROBUSTNESS_PROMOTION_GATE_6C_DESIGN.md`. This is still NOT wired into
-`generator_routes.py` (`_classify_result`, `save_strategy_to_production`,
-`record_fresh_promotion` are untouched — owned by a parallel workstream);
+`docs/ROBUSTNESS_PROMOTION_GATE_6C_DESIGN.md`.
+
+**Server-side belt-and-braces (Generator route, since
+`2026-07-17-robustness-gate-6c-generator-wiring`):** the receipt-checking
+logic was extracted into a shared, stdlib-only module
+(`backend_nautilus/live/robustness_gate.py::check_robustness_receipt`) and
+wired into `POST /strategies/{id}/save`
+(`generator_routes.py::save_strategy_to_production`), inserted immediately
+after the existing Change-3 `SCREENING_PRODUCTION_GATE` and before the YAML
+write. Policy is **strict-on-evidence, defer-on-absence** — NOT a full
+fail-closed mirror of the launcher, because Step 2c's own sweep resolves the
+strategy YAML from `backend/signals/strategies` (its default
+`--strategies-dir`), which for a Generator strategy only exists AFTER this
+very save; a strict fail-closed-on-absence route gate would deadlock the
+promote → save → sweep 2b/2c → paper ladder:
+- A FRESH, content-bound receipt whose verdict fails the policy (REJECT/
+  INCONCLUSIVE always; CAUTION unless `ROBUSTNESS_GATE_ACCEPT_CAUTION=1`) →
+  the save is HARD-BLOCKED with `422 PROMOTION_ROBUSTNESS_REJECTED`.
+- Absence, staleness, or a hash-mismatched receipt (the NORMAL pre-sweep
+  state) → the save proceeds; the response carries `"robustness":
+  "unvalidated"` and a warning is logged. `record_fresh_promotion` and
+  `_classify_result` remain untouched.
+- An acceptable (ROBUST, or accepted CAUTION) receipt → the save proceeds
+  with `"robustness": "validated"`.
+- No server-side escape hatch. `scripts/run_live_nautilus.py` remains the
+  sole fail-closed authority for the paper/testnet-exec lanes — this route
+  wiring is defense-in-depth, not a replacement.
 Step 2c remains a manual instrument for producing the receipt, same category
-as Step 2b, but the receipt it produces is no longer advisory once you reach
-the live launcher.
+as Step 2b, but the receipt it produces is no longer advisory at EITHER the
+live launcher OR (for known-bad, current evidence) the Generator save route.
 
 **Applies to:** finalists with a `VALIDATED` fresh replay (Step 1), same
 scope as Step 2b. Reuses the WFO guarded seam (`wfo/fold_runner.run_segment`)
