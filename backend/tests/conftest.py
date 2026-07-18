@@ -225,3 +225,22 @@ def _supervisor_log_hygiene(_h4_tripwire_active):
     # falsos positivos — ver docstring del módulo.
     if snapshot_before is not None:
         _assert_prod_files_unchanged(snapshot_before)
+
+
+@pytest.fixture(autouse=True)
+def _clear_probability_klines_memo():
+    """JD Round 2 FIX R2-5 — `backend/probability/features/klines_spine.py`
+    memoizes resolved klines day-snapshots/dataframes in module-level dicts
+    for the duration of ONE `runner.build_book()` call (cleared
+    automatically there). Tests that call `klines_spine.*`/`runner.
+    _resolve_*` DIRECTLY (bypassing `build_book`) — or reuse the SAME
+    `(date, symbol, data_dir)` key across different tests with DIFFERENT
+    monkeypatched loaders — would otherwise leak a stale cached result
+    across tests. Clearing before AND after every test (session-wide, cheap
+    — two small dict clears) keeps the memo test-isolated regardless of
+    which test file/order touches it."""
+    from backend.probability.features import klines_spine
+
+    klines_spine.clear_memo()
+    yield
+    klines_spine.clear_memo()

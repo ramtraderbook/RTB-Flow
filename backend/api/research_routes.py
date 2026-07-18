@@ -1,0 +1,713 @@
+"""Research API — Setup Probability Engine (SPE) presenter path.
+
+Prefix: /api/research
+
+Endpoints:
+  GET  /studies                       -> registered StudyDefinitions
+  GET  /books?study_id=                -> book index (DB, filesystem fallback)
+  GET  /books/{book_id}?page&page_size -> full/paginated book
+  GET  /books/latest?study_id=         -> most recent book for a study
+  POST /books/build                    -> LONG-RUNNING build job (subprocess
+                                           on .venv-nautilus)
+  GET  /jobs, /jobs/{job_id}, POST /jobs/{job_id}/cancel -> build-job polling
+  GET  /live/context                   -> today's opening context
+  GET  /live/scenarios                 -> matched cells + P_hat for the
+                                           current live context
+  GET  /cells/{study_id}/{cell_key}    -> single-cell full disclosure
+
+Requirement "Signal Engine Isolation" (Merge-Blocking, spec.md): this module
+and everything it imports MUST NOT transitively import `nautilus_trader` —
+enforced by `backend/tests/test_research_routes_import_guard.py`, which
+imports this module and asserts no `nautilus_trader*` key lands in
+`sys.modules`. The ONLY Nautilus contact anywhere in SPE is
+`.venv-nautilus`-side, inside `scripts/build_probability_book.py`, spawned
+here as a SUBPROCESS (never imported in-process) — design.md Decision G.
+
+Requirement "Research API Contract" (spec.md): every probability-bearing
+response carries `p_hat, n, ci, status, study_version, data_range,
+disclaimer` (cell-level: `/cells/{study_id}/{cell_key}` and each entry of
+`/live/scenarios`); every response from this router carries a top-level
+`disclaimer` regardless (SPE never feeds the Signal Engine/bots/AI->signals
+— the disclaimer is a standing reminder, not just a per-cell field).
+"""
+from __future__ import annotations
+
+import asyncio
+import logging
+import os
+import re
+import subprocess
+import time
+import uuid
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+from fastapi import APIRouter, HTTPException
+from pydantic import BaseModel
+
+import backend.config as backend_config
+from backend.probability import book_store
+from backend.probability.live_context import classify_live_context, match_scenarios
+from backend.probability.studies import registry as studies_registry
+from backend.probability.types import ProbabilityBook
+
+logger = logging.getLogger(__name__)
+
+router = APIRouter(prefix="/api/research", tags=["research"])
+
+DISCLAIMER = (
+    "Setup Probability Engine (SPE) output is a read-only historical-frequency "
+    "research tool. It never feeds the Signal Engine, bots, or AI-to-signals, "
+    "and MUST NOT be treated as a trading recommendation."
+)
+
+# JD Round 1 FIX 2 — path traversal: `book_id`/`study_id`/`cell_key` are
+# interpolated into filesystem paths (`book_store.book_path`). This backend
+# has no auth by default (see CLAUDE.md RTB_LIVE_API_TOKEN — opt-in, unset by
+# default) and MUST stay bound to loopback in that mode, but path params are
+# still attacker-reachable from anything that can hit the loopback port. A
+# strict allowlist BEFORE any Path is built closes both `../..` traversal and
+# absolute-path/`\\`-drive-letter escapes on Windows.
+_SAFE_ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+
+
+def _reject_unsafe_id(value: str, *, param_name: str) -> None:
+    if not value or not _SAFE_ID_RE.match(value) or ".." in value or "/" in value or "\\" in value:
+        raise HTTPException(
+            status_code=400,
+            detail=f"{param_name}={value!r} contains characters outside the allowed "
+            "[A-Za-z0-9._-] set (path traversal guard)",
+        )
+
+
+# ── Singleton reference (injected from main.py) ─────────────────────────────
+# Named `_app_state` (mirrors backend/api/routes.py's `set_app_state`
+# convention) and injected via `set_research_components()` (mirrors
+# backend/api/generator_routes.py:154's `set_*_components()` naming
+# convention) — design.md Decision G.
+
+_app_state: Any | None = None
+
+
+def set_research_components(app_state: Any) -> None:
+    """Inject the runtime State (`indicator_registry`, `signal_engine`,
+    `last_price`, `db`) from `main.py`'s lifespan. A single object injection
+    (like `routes.set_app_state`) rather than N separate globals, because
+    `/live/*` genuinely needs several of State's attributes together."""
+    global _app_state
+    _app_state = app_state
+
+
+def _get_db() -> Any | None:
+    """The SQLite `Database` (Probability Books index) — optional. Book/study
+    listing endpoints degrade to a filesystem scan when unavailable, they
+    never 503 (spec.md "Honest Data-Absence Handling" — a missing DB is not
+    "no data", it's "no fast index")."""
+    return getattr(_app_state, "db", None) if _app_state is not None else None
+
+
+def _require_app_state() -> Any:
+    if _app_state is None:
+        raise HTTPException(
+            status_code=503,
+            detail="Research live components not initialized (set_research_components not called yet)",
+        )
+    return _app_state
+
+
+# ── Studies ──────────────────────────────────────────────────────────────
+
+@router.get("/studies")
+async def list_studies() -> dict:
+    studies = studies_registry.list_studies()
+    return {
+        "studies": [
+            {
+                "id": s.id,
+                "family": s.family,
+                "version": s.version,
+                "description": s.description,
+                "min_n": s.min_n,
+                "strata": list(s.strata),
+                "required_features": list(s.required_features),
+                "lookback_policy": s.lookback_policy,
+            }
+            for s in studies
+        ],
+        "disclaimer": DISCLAIMER,
+    }
+
+
+# ── Books ────────────────────────────────────────────────────────────────
+
+def _index_entry_from_book(book: ProbabilityBook, root: Path = book_store.DEFAULT_BOOKS_DIR) -> dict:
+    return {
+        "book_id": book.book_id,
+        "study_id": book.study_id,
+        "study_version": book.study_version,
+        "symbol": book.symbol,
+        "built_at": book.built_at,
+        "data_range": book.data_range,
+        "code_hash": book.code_hash,
+        "feature_hash": book.feature_hash,
+        "min_n": book.min_n,
+        "book_path": str(book_store.book_path(book.study_id, book.book_id, root)),
+        "created_at": None,
+        # JD Round 1 FIX 1 — mirrors `ProbabilityBook.live_prior_day_vp` into
+        # the DB index row (`Database.save_probability_book_index`); `None`
+        # for books built before this field existed.
+        "live_prior_day_vp": (
+            book.live_prior_day_vp.to_dict() if book.live_prior_day_vp is not None else None
+        ),
+    }
+
+
+async def _list_books_for_study(study_id: str) -> list[dict]:
+    """Book index entries for `study_id`, most recent first.
+
+    DB index first (cheap/queryable, design.md Decision F); filesystem scan
+    fallback when the DB is unavailable OR simply has no indexed rows yet
+    (e.g. a book built directly via the CLI, never through the API job) —
+    NEVER fabricates a listing, and never 503s a listing endpoint just
+    because the DB isn't wired (see `_get_db` docstring)."""
+    db = _get_db()
+    if db is not None:
+        try:
+            rows = await db.load_probability_books_index(study_id)
+        except Exception as exc:
+            logger.warning("probability_books index read failed for study_id=%s: %s", study_id, exc)
+            rows = []
+        if rows:
+            return rows
+
+    out: list[dict] = []
+    for book_id in book_store.list_books(study_id):
+        book = book_store.load_book(study_id, book_id)
+        if book is None:
+            continue
+        out.append(_index_entry_from_book(book))
+    out.sort(key=lambda e: e["built_at"], reverse=True)
+    return out
+
+
+async def _latest_book_for_study(study_id: str) -> ProbabilityBook | None:
+    entries = await _list_books_for_study(study_id)
+    if not entries:
+        return None
+    book_id = entries[0]["book_id"]
+    return book_store.load_book(study_id, book_id)
+
+
+def _load_book_or_404(book_id: str) -> ProbabilityBook:
+    """`book_id = f"{study_id}__{data_range}__{code_hash[:8]}__{data_fingerprint}"`
+    (design.md Decision F; R2-3 added the trailing `data_fingerprint`
+    segment) — `study_id` never contains `"__"`, so the first `"__"`-split
+    segment always recovers it without a second lookup table."""
+    study_id = book_id.split("__", 1)[0]
+    book = book_store.load_book(study_id, book_id)
+    if book is None:
+        raise HTTPException(status_code=404, detail=f"book_id={book_id!r} not found")
+    return book
+
+
+@router.get("/books")
+async def list_books(study_id: str | None = None) -> dict:
+    if study_id is not None:
+        _reject_unsafe_id(study_id, param_name="study_id")
+        entries = await _list_books_for_study(study_id)
+    else:
+        entries = []
+        for study in studies_registry.list_studies():
+            entries.extend(await _list_books_for_study(study.id))
+    return {"books": entries, "disclaimer": DISCLAIMER}
+
+
+@router.get("/books/latest")
+async def get_latest_book(study_id: str) -> dict:
+    _reject_unsafe_id(study_id, param_name="study_id")
+    book = await _latest_book_for_study(study_id)
+    if book is None:
+        raise HTTPException(
+            status_code=404,
+            detail=f"No book found for study_id={study_id!r} — run POST /books/build first",
+        )
+    payload = book.to_dict()
+    payload["disclaimer"] = DISCLAIMER
+    return payload
+
+
+@router.get("/books/{book_id}")
+async def get_book(book_id: str, page: int = 1, page_size: int = 50) -> dict:
+    _reject_unsafe_id(book_id, param_name="book_id")
+    if page < 1 or page_size < 1:
+        raise HTTPException(status_code=400, detail="page and page_size must be >= 1")
+    book = _load_book_or_404(book_id)
+    total = len(book.cells)
+    start = (page - 1) * page_size
+    end = start + page_size
+    payload = book.to_dict()
+    payload["cells"] = [c.to_dict() for c in book.cells[start:end]]
+    payload["pagination"] = {"page": page, "page_size": page_size, "total_cells": total}
+    payload["disclaimer"] = DISCLAIMER
+    return payload
+
+
+# ── Cells ────────────────────────────────────────────────────────────────
+
+def _reject_path_traversal(value: str, *, param_name: str) -> None:
+    """Lighter guard than `_reject_unsafe_id` — `cell_key` legitimately
+    contains `:`/`=` (e.g. `"ABOVE_PRIOR_VAH::break_both::volume_z=high"`)
+    and is NEVER interpolated into a filesystem path (`get_cell` only does
+    an in-memory `cell_key ==` comparison against `book.cells`), so the
+    strict `[A-Za-z0-9._-]` allowlist would reject legitimate values. Still
+    reject the traversal/separator primitives defensively (JD Round 1
+    FIX 2)."""
+    if not value or ".." in value or "/" in value or "\\" in value:
+        raise HTTPException(
+            status_code=400,
+            detail=f"{param_name}={value!r} contains disallowed path characters "
+            "('..', '/', '\\\\')",
+        )
+
+
+@router.get("/cells/{study_id}/{cell_key}")
+async def get_cell(study_id: str, cell_key: str) -> dict:
+    """Single-cell full disclosure envelope (spec.md "Cell endpoint returns
+    the full disclosure envelope") — resolved against the LATEST book for
+    `study_id`."""
+    _reject_unsafe_id(study_id, param_name="study_id")
+    _reject_path_traversal(cell_key, param_name="cell_key")
+    book = await _latest_book_for_study(study_id)
+    if book is None:
+        raise HTTPException(
+            status_code=404,
+            detail=f"No book found for study_id={study_id!r} — run POST /books/build first",
+        )
+    cell = next((c for c in book.cells if c.cell_key == cell_key), None)
+    if cell is None:
+        raise HTTPException(
+            status_code=404,
+            detail=f"cell_key={cell_key!r} not found in latest book for study_id={study_id!r}",
+        )
+    return {
+        "study_id": study_id,
+        "book_id": book.book_id,
+        "cell_key": cell.cell_key,
+        "filters": cell.filters,
+        "p_hat": cell.outcomes.p_hat,
+        "n": cell.n,
+        "ci": {
+            "low": cell.outcomes.ci_low,
+            "high": cell.outcomes.ci_high,
+            "method": cell.outcomes.method,
+        },
+        "status": cell.status,
+        "study_version": book.study_version,
+        "data_range": book.data_range,
+        "descriptives": cell.descriptives.to_dict(),
+        # Probability Books are aggregate-only artifacts (design.md Decision
+        # F) — no raw per-event sample is persisted, so this is always None
+        # rather than a partially-fabricated sample.
+        "event_sample": None,
+        "event_sample_note": (
+            "Probability Books are aggregate-only artifacts; raw per-event "
+            "samples are not persisted."
+        ),
+        "disclaimer": DISCLAIMER,
+    }
+
+
+# ── Live context / scenarios ────────────────────────────────────────────
+
+# JD Round 1 FIX 1 — the live board classifies against Study B's (vp_prior_day)
+# own recorded `live_prior_day_vp`, never the Legacy registry's forming
+# `vah_1D`/`val_1D`/`vpoc_1D` (see live_context.py module docstring).
+_LIVE_PRIOR_DAY_STUDY_ID = "B"
+
+
+async def _build_live_context() -> Any:
+    state = _require_app_state()
+    symbol = str(getattr(state, "symbol", "BTCUSDT") or "BTCUSDT").upper()
+
+    signal_engine = getattr(state, "signal_engine", None)
+    freshness = getattr(signal_engine, "freshness", None) if signal_engine is not None else None
+    is_stale = True  # honest default: no freshness tracker wired -> can't confirm fresh
+    if freshness is not None:
+        now_ms = time.time() * 1000
+        has_critical, _stale_sources = freshness.has_critical_stale(now_ms)
+        is_stale = bool(has_critical)
+
+    registry = getattr(state, "indicator_registry", None)
+    general = registry.get_module("general") if registry is not None else None
+    orderflow = registry.get_module("orderflow") if registry is not None else None
+
+    general_values = general.get_all_values() if general is not None else None
+    orderflow_values = orderflow.get_all_values() if orderflow is not None else None
+    price = getattr(state, "last_price", None)
+
+    prior_day_book = await _latest_book_for_study(_LIVE_PRIOR_DAY_STUDY_ID)
+
+    return classify_live_context(
+        symbol=symbol,
+        is_stale=is_stale,
+        price=price,
+        general_values=general_values,
+        orderflow_values=orderflow_values,
+        prior_day_book=prior_day_book,
+    )
+
+
+@router.get("/live/context")
+async def get_live_context() -> dict:
+    context = await _build_live_context()
+    payload = context.to_dict()
+    payload["disclaimer"] = DISCLAIMER
+    return payload
+
+
+@router.get("/live/scenarios")
+async def get_live_scenarios() -> dict:
+    context = await _build_live_context()
+    scenarios: list[dict] = []
+    for study in studies_registry.list_studies():
+        book = await _latest_book_for_study(study.id)
+        if book is None:
+            continue
+        for matched in match_scenarios(context, book):
+            entry = matched.to_dict()
+            entry["study_id"] = study.id
+            entry["study_version"] = book.study_version
+            entry["data_range"] = book.data_range
+            entry["book_id"] = book.book_id
+            entry["disclaimer"] = DISCLAIMER
+            scenarios.append(entry)
+    return {
+        "context": context.to_dict(),
+        "scenarios": scenarios,
+        "disclaimer": DISCLAIMER,
+    }
+
+
+# ── Build job (subprocess on .venv-nautilus — Decision G) ──────────────────
+
+_VALID_BUILD_SOURCES = frozenset({"klines", "cache", "klines+flow"})
+
+
+class BookBuildBody(BaseModel):
+    study_id: str = "B"
+    date_from: str
+    date_to: str
+    seed: int = 1
+    symbol: str = "btcusdt"
+    min_n: int = 50
+    # R2-7: reachable via POST /books/build (previously CLI-only) — mirrors
+    # `scripts/build_probability_book.py --source` (Batch 8 pivot). Default
+    # "klines" matches `runner.build_book`'s own default.
+    source: str = "klines"
+
+
+class _BookBuildJob:
+    """Lifecycle: queued -> running -> completed/failed/cancelled. Mirrors
+    `backend/api/cache_routes.py`'s `_CacheJob` shape/lifecycle
+    (`cache_routes.py:42-113`), field set adapted to a Probability Book
+    build (design.md Decision G)."""
+
+    def __init__(
+        self, job_id: str, study_id: str, date_from: str, date_to: str,
+        seed: int, symbol: str, min_n: int, source: str = "klines",
+    ) -> None:
+        self.job_id = job_id
+        self.study_id = study_id
+        self.date_from = date_from
+        self.date_to = date_to
+        self.seed = seed
+        self.symbol = symbol
+        self.min_n = min_n
+        self.source = source
+        self.status = "queued"
+        self.proc: subprocess.Popen | None = None
+        self.log_path: Path | None = None
+        self.started_at: float = 0.0
+        self.finished_at: float = 0.0
+        self.return_code: int | None = None
+        self.error: str | None = None
+        self.book_id: str | None = None
+
+    def to_dict(self) -> dict:
+        elapsed = None
+        if self.started_at > 0:
+            end = self.finished_at if self.finished_at > 0 else time.time()
+            elapsed = round(end - self.started_at, 1)
+        return {
+            "job_id": self.job_id,
+            "status": self.status,
+            "study_id": self.study_id,
+            "date_from": self.date_from,
+            "date_to": self.date_to,
+            "seed": self.seed,
+            "symbol": self.symbol,
+            "min_n": self.min_n,
+            "source": self.source,
+            "started_at": self.started_at,
+            "finished_at": self.finished_at,
+            "elapsed_seconds": elapsed,
+            "return_code": self.return_code,
+            "error": self.error,
+            "book_id": self.book_id,
+            "log_path": str(self.log_path) if self.log_path else None,
+        }
+
+
+_JOBS: dict[str, _BookBuildJob] = {}
+_JOBS_MAX_KEEP = 20
+
+# JD Round 1 FIX 6 (build-job robustness):
+# (a) `_watch()` is scheduled with `asyncio.create_task` but nothing keeps a
+#     strong reference to it — per the asyncio docs, the event loop only
+#     holds a WEAK reference, so the task can be garbage-collected mid-run.
+#     A module-level set holds the strong reference; `add_done_callback`
+#     discards it once the task finishes (never grows unbounded).
+_BACKGROUND_TASKS: set[asyncio.Task] = set()
+
+# (b) cap on concurrently RUNNING build jobs — each one spawns a real
+#     `.venv-nautilus` subprocess; unbounded concurrent spawns is an
+#     uncontrolled resource-exhaustion vector on an unauthenticated-by-default
+#     backend (CLAUDE.md RTB_LIVE_API_TOKEN is opt-in).
+_MAX_CONCURRENT_BUILD_JOBS = 3
+
+
+def _running_job_count() -> int:
+    return sum(1 for j in _JOBS.values() if j.status in ("queued", "running"))
+
+
+def _prune_jobs() -> None:
+    if len(_JOBS) <= _JOBS_MAX_KEEP:
+        return
+    completed = [j for j in _JOBS.values() if j.status in ("completed", "failed", "cancelled")]
+    completed.sort(key=lambda j: j.started_at)
+    excess = len(_JOBS) - _JOBS_MAX_KEEP
+    for j in completed[:excess]:
+        _JOBS.pop(j.job_id, None)
+
+
+def _resolve_nautilus_python() -> str:
+    """Resolve `.venv-nautilus`'s Python from `backend/config.py`
+    (`NAUTILUS_VENV_PATH`) — never a hardcoded dev-machine path (Threat
+    Matrix §7). Same contract as `cache_routes._get_nautilus_venv_python`."""
+    venv_path = backend_config.NAUTILUS_VENV_PATH
+    if not venv_path or not os.path.isfile(venv_path):
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "Nautilus venv unavailable: backend.config.NAUTILUS_VENV_PATH does not "
+                "resolve to an existing python executable. Configure NAUTILUS_VENV_PATH "
+                "in .env or install .venv-nautilus at the repo root "
+                "(see docs/NAUTILUS_BACKTESTER_USAGE.md)."
+            ),
+        )
+    return venv_path
+
+
+def _parse_book_result_from_log(log_path: Path | None) -> dict | None:
+    """The CLI's final `print(json.dumps({"book_id": ..., "path": ...}))`
+    is the LAST `{...}` block in the (INFO-log + stdout, merged via
+    `stderr=subprocess.STDOUT`) log file — never guesses if it's missing or
+    malformed."""
+    if log_path is None:
+        return None
+    try:
+        text = log_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    idx = text.rfind("{")
+    if idx == -1:
+        return None
+    import json as _json
+
+    try:
+        return _json.loads(text[idx:])
+    except (ValueError, TypeError):
+        return None
+
+
+async def _index_built_book(study_id: str, book_id: str) -> None:
+    book = book_store.load_book(study_id, book_id)
+    if book is None:
+        logger.warning("Build job reported book_id=%s but it is not readable from disk", book_id)
+        return
+    db = _get_db()
+    if db is None:
+        return
+    try:
+        await db.save_probability_book_index(_index_entry_from_book(book))
+    except Exception as exc:
+        logger.warning("Failed to index built book_id=%s: %s", book_id, exc)
+
+
+@router.post("/books/build")
+async def build_book(body: BookBuildBody) -> dict:
+    """Trigger a Probability Book build as a `.venv-nautilus` subprocess
+    (design.md Decision G) — never blocks the event loop. Returns the job
+    dict immediately; poll `GET /jobs/{job_id}`."""
+    try:
+        datetime.strptime(body.date_from, "%Y-%m-%d")
+        datetime.strptime(body.date_to, "%Y-%m-%d")
+    except ValueError:
+        raise HTTPException(status_code=400, detail="date_from/date_to must be YYYY-MM-DD")
+    if body.date_from > body.date_to:
+        raise HTTPException(status_code=400, detail="date_from > date_to")
+    if studies_registry.get_study(body.study_id) is None:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Unknown study_id={body.study_id!r} — see GET /api/research/studies",
+        )
+    if body.min_n < 1:
+        raise HTTPException(status_code=400, detail="min_n must be >= 1")
+    if body.source not in _VALID_BUILD_SOURCES:
+        raise HTTPException(
+            status_code=400,
+            detail=f"source={body.source!r} must be one of {sorted(_VALID_BUILD_SOURCES)}",
+        )
+    if _running_job_count() >= _MAX_CONCURRENT_BUILD_JOBS:
+        raise HTTPException(
+            status_code=429,
+            detail=f"Too many concurrent build jobs ({_running_job_count()}/"
+            f"{_MAX_CONCURRENT_BUILD_JOBS} running) — wait for one to finish or cancel it first",
+        )
+
+    venv_python = _resolve_nautilus_python()
+
+    job_id = f"probbook_{int(time.time())}_{uuid.uuid4().hex[:6]}"
+    job = _BookBuildJob(
+        job_id, body.study_id, body.date_from, body.date_to, body.seed, body.symbol, body.min_n,
+        body.source,
+    )
+    _JOBS[job_id] = job
+    _prune_jobs()
+
+    logs_dir = Path("logs")
+    logs_dir.mkdir(exist_ok=True)
+    job.log_path = logs_dir / f"probability_book_build_{job_id}.log"
+
+    # Subprocess as an argument LIST — no shell, so no user-controlled string
+    # ever reaches a shell (design.md §7 Threat Matrix).
+    cmd = [
+        venv_python,
+        "scripts/build_probability_book.py",
+        "--study", body.study_id,
+        "--from", body.date_from,
+        "--to", body.date_to,
+        "--seed", str(body.seed),
+        "--symbol", body.symbol,
+        "--min-n", str(body.min_n),
+        "--source", body.source,
+    ]
+    env = {**os.environ, "PYTHONIOENCODING": "utf-8"}
+
+    fh = None
+    try:
+        fh = open(job.log_path, "w", encoding="utf-8", buffering=1)
+        proc = subprocess.Popen(cmd, cwd=os.getcwd(), stdout=fh, stderr=subprocess.STDOUT, env=env)
+    except Exception as exc:
+        # JD Round 1 FIX 6(a): if `open()` succeeded but `Popen` raised, `fh`
+        # would otherwise leak (never closed) — close it here on ANY launch
+        # failure before propagating.
+        if fh is not None:
+            try:
+                fh.close()
+            except Exception:
+                pass
+        job.status = "failed"
+        job.error = f"Failed to launch subprocess: {exc}"
+        job.finished_at = time.time()
+        raise HTTPException(status_code=500, detail=str(exc))
+
+    job.proc = proc
+    job.started_at = time.time()
+    job.status = "running"
+
+    async def _watch() -> None:
+        try:
+            rc = await asyncio.to_thread(proc.wait)
+            job.return_code = rc
+            job.finished_at = time.time()
+            if job.status == "cancelled":
+                pass
+            elif rc == 0:
+                job.status = "completed"
+                result = _parse_book_result_from_log(job.log_path)
+                if result and result.get("book_id"):
+                    job.book_id = result["book_id"]
+                    await _index_built_book(job.study_id, job.book_id)
+            else:
+                job.status = "failed"
+                job.error = f"Subprocess exited with code {rc}"
+        except Exception as exc:
+            job.status = "failed"
+            job.error = str(exc)
+            job.finished_at = time.time()
+        finally:
+            try:
+                fh.close()
+            except Exception:
+                pass
+
+    # JD Round 1 FIX 6(b): the event loop only holds a WEAK reference to a
+    # task created via `asyncio.create_task` (asyncio docs) — without a
+    # strong reference elsewhere, the task object can be garbage-collected
+    # mid-run, silently abandoning the watch. `_BACKGROUND_TASKS` holds the
+    # strong reference; `add_done_callback` discards it once done so the set
+    # never grows unbounded.
+    watch_task = asyncio.create_task(_watch(), name=f"probability-book-watch-{job_id}")
+    _BACKGROUND_TASKS.add(watch_task)
+    watch_task.add_done_callback(_BACKGROUND_TASKS.discard)
+
+    logger.info(
+        "Probability book build job %s started: study=%s %s..%s (pid=%s, venv=%s)",
+        job_id, body.study_id, body.date_from, body.date_to, proc.pid, venv_python,
+    )
+
+    return job.to_dict()
+
+
+@router.get("/jobs")
+async def list_jobs() -> list[dict]:
+    jobs = sorted(_JOBS.values(), key=lambda j: j.started_at or 0, reverse=True)
+    return [j.to_dict() for j in jobs]
+
+
+@router.get("/jobs/{job_id}")
+async def get_job(job_id: str) -> dict:
+    job = _JOBS.get(job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail=f"Job {job_id!r} not found")
+    out = job.to_dict()
+    if job.log_path and job.log_path.exists():
+        try:
+            with open(job.log_path, "r", encoding="utf-8", errors="replace") as fh:
+                lines = fh.readlines()
+            out["log_tail"] = "".join(lines[-40:])
+        except Exception as exc:
+            out["log_tail"] = f"[error reading log: {exc}]"
+    else:
+        out["log_tail"] = ""
+    return out
+
+
+@router.post("/jobs/{job_id}/cancel")
+async def cancel_job(job_id: str) -> dict:
+    job = _JOBS.get(job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail=f"Job {job_id!r} not found")
+    if job.proc is None or job.status not in ("running", "queued"):
+        return {"status": "already_terminal", "job_status": job.status}
+    try:
+        if job.proc.poll() is None:
+            job.proc.terminate()
+            job.status = "cancelled"
+            logger.info("Probability book build job %s cancelled (SIGTERM)", job_id)
+    except Exception as exc:
+        logger.warning("Error cancelling job %s: %s", job_id, exc)
+        raise HTTPException(status_code=500, detail=str(exc))
+    return job.to_dict()

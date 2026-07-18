@@ -213,6 +213,36 @@ CREATE TABLE IF NOT EXISTS ai_analysis_history (
 );
 """
 
+CREATE_PROBABILITY_BOOKS = """
+CREATE TABLE IF NOT EXISTS probability_books (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    book_id TEXT NOT NULL UNIQUE,
+    study_id TEXT NOT NULL,
+    study_version TEXT NOT NULL,
+    symbol TEXT NOT NULL,
+    built_at TEXT NOT NULL,
+    data_range TEXT NOT NULL,
+    code_hash TEXT NOT NULL,
+    feature_hash TEXT NOT NULL,
+    min_n INTEGER NOT NULL,
+    book_path TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+);
+"""
+
+# JD Round 1 FIX 1 — nullable index-level mirror of `ProbabilityBook.
+# live_prior_day_vp` (the finalized D-1 VA `runner.build_book()` now
+# resolves and stores on the book artifact itself). Added post-creation via
+# `_reconcile_columns` (same forward-only migration pattern as
+# SIGNAL_HISTORY_ADDED_COLUMNS) so existing `probability_books` tables gain
+# the columns without a destructive migration.
+PROBABILITY_BOOKS_ADDED_COLUMNS = {
+    "live_prior_day_vp_vah": "REAL",
+    "live_prior_day_vp_val": "REAL",
+    "live_prior_day_vp_vpoc": "REAL",
+    "live_prior_day_vp_source_date": "TEXT",
+}
+
 CREATE_INDEXES = [
     "CREATE INDEX IF NOT EXISTS idx_metrics_tf_ts ON metrics_history(timeframe, timestamp);",
     "CREATE INDEX IF NOT EXISTS idx_orders_ts ON aggressive_orders(timestamp);",
@@ -222,6 +252,7 @@ CREATE_INDEXES = [
     "CREATE INDEX IF NOT EXISTS idx_bt_trades_run ON backtest_trades(backtest_run_id);",
     "CREATE INDEX IF NOT EXISTS idx_vp_bars_tf_ts ON vp_bar_profiles(tf, bar_start_ms);",
     "CREATE INDEX IF NOT EXISTS idx_vwap_klines_ts ON vwap_daily_klines(timestamp_ms);",
+    "CREATE INDEX IF NOT EXISTS idx_probability_books_study ON probability_books(study_id, created_at);",
 ]
 
 class Database:
@@ -246,10 +277,12 @@ class Database:
             CREATE_SIGNAL_HISTORY, CREATE_BACKTEST_RUNS, CREATE_BACKTEST_TRADES,
             CREATE_VWAP_KLINES, CREATE_VP_BAR_PROFILES, CREATE_VP_NAKED_VPOCS,
             CREATE_OPEN_POSITION, CREATE_AI_ANALYSIS_HISTORY,
+            CREATE_PROBABILITY_BOOKS,
         ]:
             await self._conn.execute(stmt)
         # Reconcile columns for tables whose schema grew after first creation.
         await self._reconcile_columns("signal_history", SIGNAL_HISTORY_ADDED_COLUMNS)
+        await self._reconcile_columns("probability_books", PROBABILITY_BOOKS_ADDED_COLUMNS)
         for idx in CREATE_INDEXES:
             await self._conn.execute(idx)
         await self._conn.commit()
@@ -924,3 +957,176 @@ class Database:
                 entry.pop("analysis_json", None)
                 result.append(entry)
             return result
+
+    # ── Probability Books index (Setup Probability Engine) ─────────────────
+    # Mirrors the `ai_analysis_history` save/load/prune shape above. The JSON
+    # artifact itself is owned by `backend/probability/book_store.py` (pure
+    # stdlib, never imports nautilus_trader) — this table is only a
+    # cheap/queryable metadata INDEX over those files (design.md Decision F).
+    # Previous books are NEVER pruned by this table; `prune_probability_books`
+    # exists for symmetry with `ai_analysis_history` but callers keep the
+    # default `limit` generous (books stay comparable across data ranges/code
+    # versions — locked product decision, spec.md "Manual On-Demand Book
+    # Builds").
+
+    async def save_probability_book_index(self, entry: dict) -> int:
+        """Persiste una fila de índice para un Probability Book ya escrito
+        en disco por `book_store.save_book()` (solo INSERT).
+
+        Args:
+            entry: dict con `book_id, study_id, study_version, symbol,
+                built_at, data_range, code_hash, feature_hash, min_n,
+                book_path`, y opcionalmente `live_prior_day_vp` (dict con
+                `vah, val, vpoc, source_date` — `ProbabilityBook.
+                live_prior_day_vp.to_dict()`, `None` si el book no lo trae).
+
+        Returns:
+            El ``lastrowid`` de la fila insertada.
+        """
+        if self._conn is None:
+            raise RuntimeError(
+                "Database no conectada — llama connect() antes de save_probability_book_index()"
+            )
+        live_vp = entry.get("live_prior_day_vp") or {}
+        cursor = await self._conn.execute(
+            """
+            INSERT INTO probability_books (
+                book_id, study_id, study_version, symbol, built_at,
+                data_range, code_hash, feature_hash, min_n, book_path,
+                created_at, live_prior_day_vp_vah, live_prior_day_vp_val,
+                live_prior_day_vp_vpoc, live_prior_day_vp_source_date
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(book_id) DO NOTHING
+            """,
+            (
+                entry["book_id"],
+                entry["study_id"],
+                entry["study_version"],
+                entry["symbol"],
+                entry["built_at"],
+                entry["data_range"],
+                entry["code_hash"],
+                entry["feature_hash"],
+                entry["min_n"],
+                entry["book_path"],
+                int(entry.get("created_at") or int(time.time() * 1000)),
+                live_vp.get("vah"),
+                live_vp.get("val"),
+                live_vp.get("vpoc"),
+                live_vp.get("source_date"),
+            ),
+        )
+        inserted_id: int = cursor.lastrowid
+        await self._conn.commit()
+        return inserted_id
+
+    @staticmethod
+    def _row_to_probability_book_index_dict(cols: list[str], row: tuple) -> dict:
+        """R2-6: reconstructs the nested `live_prior_day_vp` dict from the
+        4 flat `live_prior_day_vp_*` columns — mirrors `_index_entry_from_book`
+        (`backend/api/research_routes.py`) so the DB-index path of
+        `GET /api/research/books` carries `live_prior_day_vp` consistently
+        with the filesystem fallback, instead of silently omitting it."""
+        d = dict(zip(cols, row))
+        vah = d.pop("live_prior_day_vp_vah", None)
+        val = d.pop("live_prior_day_vp_val", None)
+        vpoc = d.pop("live_prior_day_vp_vpoc", None)
+        source_date = d.pop("live_prior_day_vp_source_date", None)
+        d["live_prior_day_vp"] = (
+            {"vah": vah, "val": val, "vpoc": vpoc, "source_date": source_date}
+            if vah is not None and val is not None and vpoc is not None
+            else None
+        )
+        return d
+
+    async def load_probability_books_index(self, study_id: str | None = None) -> list[dict]:
+        """Lista el índice de Probability Books, más reciente primero.
+        `study_id=None` devuelve todos los studies.
+
+        JD Round 1 FIX 7: ordena por ``built_at`` (derivado de ``date_to``,
+        NUNCA wall-clock — `runner.py`), NO ``id DESC`` (orden de inserción).
+        El fallback de filesystem (`research_routes._list_books_for_study`)
+        ya ordena por ``built_at`` — con ``id DESC`` ambos paths podían
+        discrepar sobre cuál es el book "más reciente" (ej. un book con
+        ``date_to`` más nuevo indexado ANTES que uno más viejo, por orden de
+        llegada de los build jobs).
+
+        R2-6: el SELECT incluye las 4 columnas ``live_prior_day_vp_*`` que
+        ``save_probability_book_index`` ya escribe — antes se omitían acá,
+        así que este path (a diferencia del fallback de filesystem) nunca
+        exponía ``live_prior_day_vp`` en ``GET /api/research/books``."""
+        if self._conn is None:
+            raise RuntimeError(
+                "Database no conectada — llama connect() antes de load_probability_books_index()"
+            )
+        query = """
+            SELECT id, book_id, study_id, study_version, symbol, built_at,
+                   data_range, code_hash, feature_hash, min_n, book_path,
+                   created_at, live_prior_day_vp_vah, live_prior_day_vp_val,
+                   live_prior_day_vp_vpoc, live_prior_day_vp_source_date
+            FROM probability_books
+        """
+        params: tuple = ()
+        if study_id is not None:
+            query += " WHERE study_id = ?"
+            params = (study_id,)
+        query += " ORDER BY built_at DESC, id DESC"
+        async with self._conn.execute(query, params) as cursor:
+            rows = await cursor.fetchall()
+            cols = [d[0] for d in cursor.description]
+            return [self._row_to_probability_book_index_dict(cols, row) for row in rows]
+
+    async def get_probability_book_index(self, book_id: str) -> dict | None:
+        """Fila de índice de un `book_id` puntual, o `None` si no existe
+        (mirrors spec.md "Unknown book_id returns 404" at the API layer).
+
+        R2-6: incluye las mismas 4 columnas ``live_prior_day_vp_*`` que
+        `load_probability_books_index` — ver docstring de arriba."""
+        if self._conn is None:
+            raise RuntimeError(
+                "Database no conectada — llama connect() antes de get_probability_book_index()"
+            )
+        async with self._conn.execute(
+            """
+            SELECT id, book_id, study_id, study_version, symbol, built_at,
+                   data_range, code_hash, feature_hash, min_n, book_path,
+                   created_at, live_prior_day_vp_vah, live_prior_day_vp_val,
+                   live_prior_day_vp_vpoc, live_prior_day_vp_source_date
+            FROM probability_books
+            WHERE book_id = ?
+            """,
+            (book_id,),
+        ) as cursor:
+            row = await cursor.fetchone()
+            if row is None:
+                return None
+            cols = [d[0] for d in cursor.description]
+            return self._row_to_probability_book_index_dict(cols, row)
+
+    async def prune_probability_books_index(self, study_id: str, limit: int = 200) -> int:
+        """Recorta el índice de `probability_books` para un `study_id`,
+        conservando solo las últimas ``limit`` filas más recientes.
+
+        NO borra los archivos JSON en disco (esos los administra
+        `book_store.py`/el operador) — solo el índice SQLite. Default
+        generoso (200): los books previos deben seguir siendo comparables
+        (spec.md "Manual On-Demand Book Builds").
+        """
+        if self._conn is None:
+            raise RuntimeError(
+                "Database no conectada — llama connect() antes de prune_probability_books_index()"
+            )
+        cursor = await self._conn.execute(
+            """
+            DELETE FROM probability_books
+            WHERE study_id = ? AND id NOT IN (
+                SELECT id FROM probability_books
+                WHERE study_id = ?
+                ORDER BY id DESC LIMIT ?
+            )
+            """,
+            (study_id, study_id, limit),
+        )
+        deleted: int = cursor.rowcount
+        await self._conn.commit()
+        return deleted

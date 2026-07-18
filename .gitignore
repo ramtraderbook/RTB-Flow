@@ -28,6 +28,10 @@ data/
 !backend_nautilus/data/
 !backend_nautilus/tests/fixtures/data/
 !backend_nautilus/tests/fixtures/data/**
+# Setup Probability Engine — built Probability Book JSON artifacts (already
+# covered by the blanket `data/` ignore above; explicit for documentation,
+# see design.md Decision F / §5).
+data/probability_books/
 # Versioned reference-data seed (MMR margin-tier table for the liquidation
 # halt). Committed source, NOT built data — re-include it and any future
 # code-side seed under backend_nautilus/backtest/data/.
