@@ -1,0 +1,596 @@
+"""Contract/smoke tests for `backend/api/research_routes.py` (Batch 3).
+
+FastAPI `TestClient` against a minimal app with ONLY `research_router`
+mounted — no live server, no real subprocess, no real nautilus venv, no
+real cache/data. `_app_state` is a plain `SimpleNamespace`/mock double
+(mirrors `backend/tests/test_depth_l2_raw_routes.py`'s established pattern).
+
+Covers spec.md "Research API Contract" (documented envelope keys on every
+probability-bearing response) and "Live Scenario Classification and
+Freshness" (honest degrade when app state/registry snapshot is
+stale/unavailable) — without requiring nautilus_trader or real data.
+"""
+from __future__ import annotations
+
+import json
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import MagicMock
+
+import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
+import backend.api.research_routes as research_routes_mod
+from backend.api.research_routes import router as research_router
+from backend.probability import book_store
+from backend.probability.types import (
+    Cell,
+    CellDescriptives,
+    OutcomeStats,
+    PriorDayVP,
+    ProbabilityBook,
+)
+
+STUDY_ID = "B"
+
+
+def _today_expected_d1_str() -> str:
+    """Today's true D-1 (UTC), matching `live_context._expected_prior_day_str`
+    — JD Round 1 FIX 1: the live board now classifies against a book's OWN
+    `live_prior_day_vp.source_date`, which must equal this for the book to
+    be considered fresh (non-degraded)."""
+    return (datetime.now(timezone.utc).date() - timedelta(days=1)).isoformat()
+
+
+@pytest.fixture()
+def app() -> FastAPI:
+    _app = FastAPI()
+    _app.include_router(research_router)
+    return _app
+
+
+@pytest.fixture()
+def client(app: FastAPI):
+    with TestClient(app, raise_server_exceptions=False) as c:
+        yield c
+
+
+@pytest.fixture(autouse=True)
+def reset_research_components():
+    yield
+    research_routes_mod.set_research_components(None)
+
+
+@pytest.fixture(autouse=True)
+def isolate_books_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """Isolate `book_store`'s DEFAULT_BOOKS_DIR (a CWD-relative Path) under a
+    throwaway tmp dir for every test — never touch the real
+    `data/probability_books/` on disk."""
+    monkeypatch.chdir(tmp_path)
+    yield
+
+
+def _make_book(
+    book_id_suffix: str = "aaaaaaaa",
+    *,
+    live_prior_day_vp: PriorDayVP | None = "DEFAULT",  # sentinel: "today's real D-1", vah=100/val=90/vpoc=95
+) -> ProbabilityBook:
+    """A minimal, real Study B-shaped book: one OK cell (unconditional,
+    ABOVE_PRIOR_VAH) + one stratified OK cell (volume_z=high) + one
+    INSUFFICIENT_DATA cell — enough to exercise full-disclosure + matching.
+
+    JD Round 1 FIX 1: `live_prior_day_vp` defaults to a FRESH (today's real
+    D-1) VA matching `_fresh_live_state`'s intended ABOVE_PRIOR_VAH
+    classification (vah=100/val=90/vpoc=95) — pass `None` explicitly to
+    build a book with NO `live_prior_day_vp` (pre-fix book), or a custom
+    `PriorDayVP` to test staleness."""
+    if live_prior_day_vp == "DEFAULT":
+        live_prior_day_vp = PriorDayVP(
+            vah=100.0, val=90.0, vpoc=95.0, source_date=_today_expected_d1_str()
+        )
+    ok_cell = Cell(
+        cell_key="ABOVE_PRIOR_VAH::break_only_one_va_extreme",
+        filters={"opening_context": "ABOVE_PRIOR_VAH", "outcome_key": "break_only_one_va_extreme"},
+        n=60,
+        outcomes=OutcomeStats(p_hat=0.62, ci_low=0.49, ci_high=0.74, method="wilson", n_success=37),
+        descriptives=CellDescriptives.empty(),
+        status="OK",
+    )
+    stratified_cell = Cell(
+        cell_key="ABOVE_PRIOR_VAH::break_only_one_va_extreme::volume_z=high",
+        filters={
+            "opening_context": "ABOVE_PRIOR_VAH",
+            "outcome_key": "break_only_one_va_extreme",
+            "volume_z_bucket": "high",
+        },
+        n=55,
+        outcomes=OutcomeStats(p_hat=0.71, ci_low=0.58, ci_high=0.82, method="wilson", n_success=39),
+        descriptives=CellDescriptives.empty(),
+        status="OK",
+    )
+    thin_cell = Cell(
+        cell_key="BELOW_PRIOR_VAL::break_both",
+        filters={"opening_context": "BELOW_PRIOR_VAL", "outcome_key": "break_both"},
+        n=5,
+        outcomes=OutcomeStats.insufficient(),
+        descriptives=CellDescriptives.empty(),
+        status="INSUFFICIENT_DATA",
+    )
+    return ProbabilityBook(
+        book_id=f"{STUDY_ID}__2026-01-01_2026-03-31__{book_id_suffix}",
+        study_id=STUDY_ID,
+        study_version="1.0.0",
+        symbol="BTCUSDT",
+        built_at="2026-03-31T23:59:59+00:00",
+        data_range="2026-01-01_2026-03-31",
+        code_hash="deadbeefcafefeed",
+        feature_hash="feedfacefeedface",
+        calendar_config={"ib_minutes": 60, "overnight_minutes": 480, "gap_reference": "prior_utc_close"},
+        min_n=50,
+        cells=[ok_cell, stratified_cell, thin_cell],
+        global_notes=[],
+        live_prior_day_vp=live_prior_day_vp,
+    )
+
+
+def _fresh_live_state(*, opening_price: float, volume_z: float | None = 1.2) -> SimpleNamespace:
+    """A fake runtime State exposing exactly what `_build_live_context`
+    reads: `signal_engine.freshness`, `indicator_registry`, `last_price`.
+
+    JD Round 1 FIX 1: `vah_1D`/`val_1D`/`vpoc_1D` are NO LONGER read by
+    `classify_live_context` (that was the CRITICAL bug) — the prior-day VA
+    now comes from a saved `ProbabilityBook.live_prior_day_vp` instead (see
+    `_make_book`'s default). Kept here (unused) only as a regression
+    tripwire — if a future change starts reading them again, these stale
+    registry values would silently corrupt the classification."""
+    general_module = MagicMock()
+    general_module.get_all_values.return_value = {
+        "vah_1D": 100.0, "val_1D": 90.0, "vpoc_1D": 95.0,
+        "volume_5m_zscore": volume_z,
+    }
+    orderflow_module = MagicMock()
+    orderflow_module.get_all_values.return_value = {"delta_history_5m": []}
+
+    registry = MagicMock()
+    registry.get_module.side_effect = lambda name: {
+        "general": general_module, "orderflow": orderflow_module,
+    }.get(name)
+
+    freshness = MagicMock()
+    freshness.has_critical_stale.return_value = (False, [])
+
+    return SimpleNamespace(
+        symbol="btcusdt",
+        last_price=opening_price,
+        signal_engine=SimpleNamespace(freshness=freshness),
+        indicator_registry=registry,
+        db=None,
+    )
+
+
+# ── /studies ─────────────────────────────────────────────────────────────
+
+def test_studies_lists_registered_study_b(client):
+    resp = client.get("/api/research/studies")
+    assert resp.status_code == 200
+    body = resp.json()
+    assert "disclaimer" in body and body["disclaimer"]
+    ids = [s["id"] for s in body["studies"]]
+    assert STUDY_ID in ids
+
+
+# ── /books (honest empty + roundtrip) ───────────────────────────────────
+
+def test_books_list_honest_empty_without_db_or_books(client):
+    resp = client.get("/api/research/books", params={"study_id": STUDY_ID})
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["books"] == []
+    assert "disclaimer" in body
+
+
+def test_books_get_unknown_book_id_returns_404(client):
+    resp = client.get(f"/api/research/books/{STUDY_ID}__unknown__deadbeef")
+    assert resp.status_code == 404
+
+
+def test_books_latest_returns_404_when_none_built(client):
+    resp = client.get("/api/research/books/latest", params={"study_id": STUDY_ID})
+    assert resp.status_code == 404
+
+
+def test_books_roundtrip_get_and_latest(client):
+    book = _make_book()
+    book_store.save_book(book)
+
+    resp = client.get(f"/api/research/books/{book.book_id}")
+    assert resp.status_code == 200
+    body = resp.json()
+    for key in ("book_id", "study_id", "study_version", "data_range", "cells", "pagination", "disclaimer"):
+        assert key in body
+    assert body["book_id"] == book.book_id
+    assert body["pagination"]["total_cells"] == 3
+
+    resp_latest = client.get("/api/research/books/latest", params={"study_id": STUDY_ID})
+    assert resp_latest.status_code == 200
+    assert resp_latest.json()["book_id"] == book.book_id
+
+    resp_list = client.get("/api/research/books", params={"study_id": STUDY_ID})
+    assert resp_list.status_code == 200
+    listed_ids = [e["book_id"] for e in resp_list.json()["books"]]
+    assert book.book_id in listed_ids
+
+
+def test_books_get_pagination(client):
+    book = _make_book()
+    book_store.save_book(book)
+
+    resp = client.get(f"/api/research/books/{book.book_id}", params={"page": 1, "page_size": 2})
+    assert resp.status_code == 200
+    body = resp.json()
+    assert len(body["cells"]) == 2
+    assert body["pagination"] == {"page": 1, "page_size": 2, "total_cells": 3}
+
+
+def test_books_list_uses_db_index_when_available(client):
+    class _FakeDB:
+        async def load_probability_books_index(self, study_id):
+            return [
+                {
+                    "book_id": "B__2026-01-01_2026-01-31__11112222",
+                    "study_id": study_id, "study_version": "1.0.0", "symbol": "BTCUSDT",
+                    "built_at": "2026-01-31T23:59:59+00:00", "data_range": "2026-01-01_2026-01-31",
+                    "code_hash": "11112222", "feature_hash": "aaaa", "min_n": 50,
+                    "book_path": "data/probability_books/B/x.json", "created_at": 1,
+                }
+            ]
+
+    research_routes_mod.set_research_components(SimpleNamespace(db=_FakeDB()))
+    resp = client.get("/api/research/books", params={"study_id": STUDY_ID})
+    assert resp.status_code == 200
+    books = resp.json()["books"]
+    assert len(books) == 1
+    assert books[0]["book_id"] == "B__2026-01-01_2026-01-31__11112222"
+
+
+# ── /cells/{study_id}/{cell_key} ────────────────────────────────────────
+
+def test_cell_endpoint_full_disclosure_envelope(client):
+    book = _make_book()
+    book_store.save_book(book)
+
+    resp = client.get(f"/api/research/cells/{STUDY_ID}/ABOVE_PRIOR_VAH::break_only_one_va_extreme")
+    assert resp.status_code == 200
+    body = resp.json()
+    for key in ("p_hat", "n", "ci", "status", "study_version", "data_range", "disclaimer"):
+        assert key in body, f"missing {key!r} in cell envelope: {body}"
+    assert body["p_hat"] == pytest.approx(0.62)
+    assert body["n"] == 60
+    assert body["ci"]["low"] == pytest.approx(0.49)
+    assert body["status"] == "OK"
+
+
+def test_cell_endpoint_insufficient_data_never_fabricates_p_hat(client):
+    book = _make_book()
+    book_store.save_book(book)
+
+    resp = client.get(f"/api/research/cells/{STUDY_ID}/BELOW_PRIOR_VAL::break_both")
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["status"] == "INSUFFICIENT_DATA"
+    assert body["p_hat"] is None
+
+
+# ── Path traversal sanitization (JD Round 1 FIX 2) ──────────────────────
+
+@pytest.mark.parametrize(
+    "book_id",
+    [
+        "..%2F..%2Fetc%2Fpasswd",  # URL-encoded slash — stays ONE path segment, reaches our validator
+        "C%3A%5CWindows%5Cwin.ini",  # encoded "C:\Windows\win.ini"
+        "..",
+    ],
+)
+def test_books_get_rejects_path_traversal_book_id(client, book_id):
+    resp = client.get(f"/api/research/books/{book_id}")
+    # httpx/starlette may normalize a raw "/" or ".." segment before this
+    # route is even matched (404) — either way traversal never reaches the
+    # filesystem; when it DOES reach our handler it's a 400 from the guard.
+    assert resp.status_code in (400, 404)
+    if resp.status_code == 400:
+        assert "path traversal" in resp.json()["detail"].lower()
+
+
+def test_books_latest_rejects_path_traversal_study_id(client):
+    resp = client.get("/api/research/books/latest", params={"study_id": "../../etc"})
+    assert resp.status_code == 400
+
+
+def test_books_list_rejects_path_traversal_study_id(client):
+    resp = client.get("/api/research/books", params={"study_id": "..\\..\\secrets"})
+    assert resp.status_code == 400
+
+
+def test_cell_endpoint_rejects_path_traversal_study_id(client):
+    # httpx normalizes %2F-decoded dot-segments before the request is even
+    # sent, so this may resolve to a route mismatch (404) instead of
+    # reaching our handler's 400 — either way the traversal never succeeds.
+    resp = client.get("/api/research/cells/..%2F..%2Fetc/some_cell_key")
+    assert resp.status_code in (400, 404)
+    if resp.status_code == 400:
+        assert "path traversal" in resp.json()["detail"].lower()
+
+
+def test_cell_endpoint_rejects_path_traversal_cell_key(client):
+    resp = client.get(f"/api/research/cells/{STUDY_ID}/..%2F..%2Fetc%2Fpasswd")
+    assert resp.status_code in (400, 404)
+    if resp.status_code == 400:
+        assert "disallowed path characters" in resp.json()["detail"].lower()
+
+
+def test_cell_endpoint_404_no_book(client):
+    resp = client.get(f"/api/research/cells/{STUDY_ID}/anything")
+    assert resp.status_code == 404
+
+
+def test_cell_endpoint_404_unknown_cell_key(client):
+    book = _make_book()
+    book_store.save_book(book)
+    resp = client.get(f"/api/research/cells/{STUDY_ID}/does_not_exist")
+    assert resp.status_code == 404
+
+
+# ── /live/context, /live/scenarios ──────────────────────────────────────
+
+def test_live_context_503_when_app_state_unset(client):
+    resp = client.get("/api/research/live/context")
+    assert resp.status_code == 503
+
+
+def test_live_scenarios_503_when_app_state_unset(client):
+    resp = client.get("/api/research/live/scenarios")
+    assert resp.status_code == 503
+
+
+def test_live_context_degrades_honestly_when_stale(client):
+    freshness = MagicMock()
+    freshness.has_critical_stale.return_value = (True, ["aggTrade"])
+    state = SimpleNamespace(
+        symbol="btcusdt", last_price=101.0,
+        signal_engine=SimpleNamespace(freshness=freshness),
+        indicator_registry=MagicMock(), db=None,
+    )
+    research_routes_mod.set_research_components(state)
+
+    resp = client.get("/api/research/live/context")
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["degraded"] is True
+    assert body["opening_context"] is None
+    assert "disclaimer" in body
+
+
+def test_live_context_fresh_classification_above_vah(client):
+    book_store.save_book(_make_book())  # fresh live_prior_day_vp — JD Round 1 FIX 1
+    state = _fresh_live_state(opening_price=101.0)
+    research_routes_mod.set_research_components(state)
+
+    resp = client.get("/api/research/live/context")
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["degraded"] is False
+    assert body["opening_context"] == "ABOVE_PRIOR_VAH"
+    assert body["price"] == pytest.approx(101.0)
+
+
+def test_live_context_degrades_honestly_without_a_book(client):
+    """JD Round 1 FIX 1: no Study B book at all -> honest degrade, never a
+    guessed classification against the (no-longer-trusted) forming vah_1D."""
+    state = _fresh_live_state(opening_price=101.0)
+    research_routes_mod.set_research_components(state)
+
+    resp = client.get("/api/research/live/context")
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["degraded"] is True
+    assert body["opening_context"] is None
+    assert "live_prior_day_vp" in body["degraded_reason"] or "Probability Book" in body["degraded_reason"]
+
+
+def test_live_context_degrades_honestly_when_book_prior_vp_is_stale(client):
+    """JD Round 1 FIX 1: the book's `live_prior_day_vp.source_date` is NOT
+    today's true D-1 (a book that hasn't been refreshed) -> honest degrade
+    instead of presenting a mismatched classification/P̂."""
+    stale_book = _make_book(
+        live_prior_day_vp=PriorDayVP(vah=100.0, val=90.0, vpoc=95.0, source_date="2020-01-01")
+    )
+    book_store.save_book(stale_book)
+    state = _fresh_live_state(opening_price=101.0)
+    research_routes_mod.set_research_components(state)
+
+    resp = client.get("/api/research/live/context")
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["degraded"] is True
+    assert body["opening_context"] is None
+    assert "stale" in body["degraded_reason"].lower()
+
+
+def test_live_context_ignores_forming_vah_1d_registry_key(client):
+    """Regression guard for the JD Round 1 CRITICAL bug: even when the
+    registry publishes a DIFFERENT (wrong/forming) vah_1D than the book's
+    live_prior_day_vp, the live board must classify against the BOOK's
+    value, never the registry's."""
+    book_store.save_book(_make_book())  # book VA: vah=100/val=90/vpoc=95
+    state = _fresh_live_state(opening_price=101.0)
+    # Registry publishes a DIFFERENT (forming, TODAY's) VA — must be ignored.
+    state.indicator_registry.get_module("general").get_all_values.return_value = {
+        "vah_1D": 500.0, "val_1D": 400.0, "vpoc_1D": 450.0, "volume_5m_zscore": 1.2,
+    }
+    research_routes_mod.set_research_components(state)
+
+    resp = client.get("/api/research/live/context")
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["degraded"] is False
+    assert body["prior_vah"] == pytest.approx(100.0)
+    assert body["prior_val"] == pytest.approx(90.0)
+    assert body["prior_vpoc"] == pytest.approx(95.0)
+    assert body["opening_context"] == "ABOVE_PRIOR_VAH"
+
+
+def test_live_scenarios_matches_saved_book_cell(client):
+    book = _make_book()
+    book_store.save_book(book)
+
+    state = _fresh_live_state(opening_price=101.0, volume_z=1.2)  # -> "high" bucket
+    research_routes_mod.set_research_components(state)
+
+    resp = client.get("/api/research/live/scenarios")
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["context"]["opening_context"] == "ABOVE_PRIOR_VAH"
+    assert "disclaimer" in body
+
+    cell_keys = {s["cell_key"]: s for s in body["scenarios"]}
+    assert "ABOVE_PRIOR_VAH::break_only_one_va_extreme" in cell_keys
+    unconditional = cell_keys["ABOVE_PRIOR_VAH::break_only_one_va_extreme"]
+    assert unconditional["confirmation"] == "confirmation-pending"
+    for key in ("p_hat", "n", "ci", "status", "study_id", "study_version", "data_range", "disclaimer"):
+        assert key in unconditional
+
+    stratified_key = "ABOVE_PRIOR_VAH::break_only_one_va_extreme::volume_z=high"
+    assert stratified_key in cell_keys
+    assert cell_keys[stratified_key]["confirmation"] == "confirmed"
+
+    # BELOW_PRIOR_VAL cell must NOT show up for an ABOVE_PRIOR_VAH live context.
+    assert "BELOW_PRIOR_VAL::break_both" not in cell_keys
+
+
+def test_live_scenarios_empty_when_no_book_built(client):
+    state = _fresh_live_state(opening_price=101.0)
+    research_routes_mod.set_research_components(state)
+
+    resp = client.get("/api/research/live/scenarios")
+    assert resp.status_code == 200
+    assert resp.json()["scenarios"] == []
+
+
+# ── POST /books/build (job dict, stubbed subprocess — no real venv/spawn) ──
+
+def test_build_book_returns_job_dict(client, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(research_routes_mod, "_resolve_nautilus_python", lambda: "C:/fake/python.exe")
+
+    fake_proc = MagicMock()
+    fake_proc.pid = 4242
+    fake_proc.wait.return_value = 0
+    fake_proc.poll.return_value = None
+
+    captured_cmd: list = []
+
+    def _fake_popen(cmd, **kwargs):
+        captured_cmd.extend(cmd)
+        return fake_proc
+
+    monkeypatch.setattr(research_routes_mod.subprocess, "Popen", _fake_popen)
+
+    resp = client.post(
+        "/api/research/books/build",
+        json={"study_id": STUDY_ID, "date_from": "2026-01-01", "date_to": "2026-01-31", "seed": 1},
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    for key in ("job_id", "status", "study_id", "date_from", "date_to", "log_path"):
+        assert key in body
+    assert body["study_id"] == STUDY_ID
+    assert body["status"] in ("queued", "running")
+
+    # Threat Matrix §7: assembled cmd is list-form, no shell, contains the script path.
+    assert captured_cmd[0] == "C:/fake/python.exe"
+    assert "scripts/build_probability_book.py" in captured_cmd
+    assert "--study" in captured_cmd and STUDY_ID in captured_cmd
+    # R2-7 default source is reachable/passed through even when omitted.
+    assert "--source" in captured_cmd
+    assert captured_cmd[captured_cmd.index("--source") + 1] == "klines"
+    assert body["source"] == "klines"
+
+
+def test_build_book_source_param_reaches_the_subprocess_cmd(client, monkeypatch: pytest.MonkeyPatch):
+    """R2-7: `source` (previously CLI-only) is now reachable via
+    `POST /books/build`, so `klines+flow`/`cache` modes are not stuck
+    behind a hand-run CLI invocation."""
+    monkeypatch.setattr(research_routes_mod, "_resolve_nautilus_python", lambda: "C:/fake/python.exe")
+
+    fake_proc = MagicMock()
+    fake_proc.pid = 4243
+    fake_proc.wait.return_value = 0
+    fake_proc.poll.return_value = None
+
+    captured_cmd: list = []
+
+    def _fake_popen(cmd, **kwargs):
+        captured_cmd.extend(cmd)
+        return fake_proc
+
+    monkeypatch.setattr(research_routes_mod.subprocess, "Popen", _fake_popen)
+
+    resp = client.post(
+        "/api/research/books/build",
+        json={
+            "study_id": STUDY_ID, "date_from": "2026-01-01", "date_to": "2026-01-31",
+            "seed": 1, "source": "klines+flow",
+        },
+    )
+    assert resp.status_code == 200
+    assert resp.json()["source"] == "klines+flow"
+    assert captured_cmd[captured_cmd.index("--source") + 1] == "klines+flow"
+
+
+def test_build_book_400_bad_source(client, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(research_routes_mod, "_resolve_nautilus_python", lambda: "C:/fake/python.exe")
+    resp = client.post(
+        "/api/research/books/build",
+        json={
+            "study_id": STUDY_ID, "date_from": "2026-01-01", "date_to": "2026-01-31",
+            "source": "not_a_real_source",
+        },
+    )
+    assert resp.status_code == 400
+
+
+def test_build_book_400_unknown_study(client, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(research_routes_mod, "_resolve_nautilus_python", lambda: "C:/fake/python.exe")
+    resp = client.post(
+        "/api/research/books/build",
+        json={"study_id": "NOT_A_STUDY", "date_from": "2026-01-01", "date_to": "2026-01-31"},
+    )
+    assert resp.status_code == 400
+
+
+def test_build_book_400_bad_date_range(client, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(research_routes_mod, "_resolve_nautilus_python", lambda: "C:/fake/python.exe")
+    resp = client.post(
+        "/api/research/books/build",
+        json={"study_id": STUDY_ID, "date_from": "2026-03-01", "date_to": "2026-01-01"},
+    )
+    assert resp.status_code == 400
+
+
+def test_build_book_400_no_nautilus_venv(client, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(research_routes_mod.backend_config, "NAUTILUS_VENV_PATH", "")
+    resp = client.post(
+        "/api/research/books/build",
+        json={"study_id": STUDY_ID, "date_from": "2026-01-01", "date_to": "2026-01-31"},
+    )
+    assert resp.status_code == 400
+
+
+def test_jobs_list_and_get_404(client):
+    resp = client.get("/api/research/jobs")
+    assert resp.status_code == 200
+    assert isinstance(resp.json(), list)
+
+    resp404 = client.get("/api/research/jobs/does-not-exist")
+    assert resp404.status_code == 404

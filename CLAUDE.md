@@ -654,6 +654,7 @@ Documentación más corta y específica, orientada a tareas puntuales.
 | [`docs/archive/INDICATOR_CACHE.md`](docs/archive/INDICATOR_CACHE.md) | **(ARCHIVADO — legacy)** Indicator Stream Cache del motor `backend/` (Capa 1/2/3). El cache canónico para hunt de edge es el **Cribado Nautilus** → ver `docs/NAUTILUS_BACKTESTER_USAGE.md` |
 | [`docs/PLAYWRIGHT_VISUAL_TESTING.md`](docs/PLAYWRIGHT_VISUAL_TESTING.md) | Testing visual del frontend Nautilus con Playwright |
 | [`docs/AI_MODULE.md`](docs/AI_MODULE.md) | AI Analysis Engine: arquitectura, endpoints, protocolo de 5 pasos |
+| [`docs/SETUP_PROBABILITY_ENGINE.md`](docs/SETUP_PROBABILITY_ENGINE.md) | Setup Probability Engine — books de probabilidad condicional (P̂/N/CI) solo-investigación, aislado del Motor de Señales; NUNCA alimenta señales/bots |
 | [`docs/LLM_GENERATOR.md`](docs/LLM_GENERATOR.md) | LLM Generator v2: pipeline semántico, arquetipos, catálogos, validación R01-R08+RA01, CLI |
 | [`docs/LLM_MAINTENANCE.md`](docs/LLM_MAINTENANCE.md) | Mantenimiento del LLM Generator |
 | [`docs/ORDER_FLOW_SNAPSHOT.md`](docs/ORDER_FLOW_SNAPSHOT.md) | Panel ORDER FLOW SNAPSHOT: fuentes por fila, registry keys, flujo de datos, badge de freshness |

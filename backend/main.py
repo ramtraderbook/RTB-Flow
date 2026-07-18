@@ -41,6 +41,7 @@ from backend.generator.engine import GeneratorEngine
 from backend.generator.storage import GeneratorStorage
 from backend.api.generator_routes import router as generator_router, set_generator_components
 from backend.api.cache_routes import router as cache_router
+from backend.api.research_routes import router as research_router, set_research_components
 # Nautilus backtester API — registered here so the frontend can reach it at the
 # same origin/port as the rest of the backend. This is the only modification to
 # backend/ for the Nautilus frontend integration (Fase 4a exception, documented
@@ -1633,6 +1634,10 @@ async def lifespan(app: FastAPI):
     # 7. Inyectar estado en las rutas REST
     routes.set_app_state(state)
     app.state.indicator_scheduler = state.indicator_scheduler
+    # Setup Probability Engine — presenter path (Batch 3, design.md Decision G).
+    # Reads `state.indicator_registry`/`state.signal_engine`/`state.last_price`/
+    # `state.db` in-process; never imports nautilus_trader (import-guard test).
+    set_research_components(state)
 
     # Paso 7 — Generador de estrategias
     import os as _os
@@ -1862,6 +1867,7 @@ app.include_router(routes.router)
 app.include_router(analysis_router)
 app.include_router(generator_router)
 app.include_router(cache_router)
+app.include_router(research_router)
 if _NAUTILUS_API_AVAILABLE and nautilus_backtest_router is not None:
     app.include_router(nautilus_backtest_router)
 if _NAUTILUS_LIVE_AVAILABLE and nautilus_live_router is not None:
