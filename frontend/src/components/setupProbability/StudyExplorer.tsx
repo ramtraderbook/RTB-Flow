@@ -32,7 +32,7 @@
  * comparison siblings) and, for Study F, its unstratified month buckets
  * (`chartData.ts`).
  */
-import { useEffect, useMemo, useState } from 'react'
+import { useMemo, useState } from 'react'
 import { formatNumber } from '../../utils/format'
 import { StatusPill } from './InsufficientDataBadge'
 import BookMeta from './BookMeta'
@@ -297,6 +297,32 @@ export default function StudyExplorer() {
 
   const { books, loading: booksLoading } = useBooks(effectiveStudyId || null)
   const latestBookId = books[0]?.book_id || null
+
+  // JD FIX U5 — a stale `page` (N>1) used to survive into the FIRST
+  // `useBookDetail` fetch for a newly-switched book (the old reset lived in
+  // a `useEffect`, which only runs AFTER `useBookDetail`'s own effect has
+  // already fired with the stale page — a wasted out-of-range GET). Reset
+  // it synchronously, in the SAME render the book id changes (React's
+  // documented "adjust state during render" pattern), so `useBookDetail`
+  // below always sees the corrected page on its first fetch for this book.
+  const [pageResetForBookId, setPageResetForBookId] = useState<string | null>(null)
+  if (latestBookId !== pageResetForBookId) {
+    setPageResetForBookId(latestBookId)
+    if (page !== 1) setPage(1)
+  }
+
+  // JD FIX U6 — clear a stale `selectedCellKey` synchronously when
+  // `effectiveStudyId` changes for ANY reason (not just the manual
+  // family/study `onChange` handlers below, which already do this) —
+  // otherwise an auto-fallback (family filter narrows / studies reload)
+  // leaves `useCellDetail` fetching the OLD cell_key against the NEW study
+  // -> a 404 until the user clicks a row again.
+  const [cellResetForStudyId, setCellResetForStudyId] = useState<string>('')
+  if (effectiveStudyId !== cellResetForStudyId) {
+    setCellResetForStudyId(effectiveStudyId)
+    if (selectedCellKey !== null) setSelectedCellKey(null)
+  }
+
   const {
     book,
     cells,
@@ -308,14 +334,6 @@ export default function StudyExplorer() {
     selectedCellKey ? effectiveStudyId : null,
     selectedCellKey,
   )
-
-  // spe-ui-upgrade — a book with >BOOK_PAGE_SIZE cells used to silently
-  // truncate at page 1; reset to page 1 whenever the underlying book
-  // changes so a stale page number from a previous (larger) book never
-  // requests an out-of-range page on the new one.
-  useEffect(() => {
-    setPage(1)
-  }, [latestBookId])
 
   const currentStudy = studies.find((s) => s.id === effectiveStudyId)
   const pagination = book?.pagination
@@ -335,8 +353,12 @@ export default function StudyExplorer() {
   // study (never fabricated) — `buildSeasonalBuckets` itself filters on
   // `filters.bucket_type === 'month'`, so this is a no-op unless the
   // current page's cells actually carry Study F's bucket shape.
+  //
+  // JD FIX U8 — pins the single outcome key Study F mines today
+  // (`SEASONAL_OUTCOME_KEYS = ("hit_rate_positive",)`, specs_phase1.py) so
+  // a future second seasonal outcome can't silently mix into this list.
   const seasonalMonthBuckets = useMemo(
-    () => (effectiveStudyId === 'F' ? buildSeasonalBuckets(cells, 'month') : []),
+    () => (effectiveStudyId === 'F' ? buildSeasonalBuckets(cells, 'month', 'hit_rate_positive') : []),
     [cells, effectiveStudyId],
   )
 

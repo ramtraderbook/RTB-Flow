@@ -264,10 +264,13 @@ def test_cell_endpoint_full_disclosure_envelope(client):
     resp = client.get(f"/api/research/cells/{STUDY_ID}/ABOVE_PRIOR_VAH::break_only_one_va_extreme")
     assert resp.status_code == 200
     body = resp.json()
-    for key in ("p_hat", "n", "ci", "status", "study_version", "data_range", "disclaimer"):
+    for key in ("p_hat", "n", "n_success", "ci", "status", "study_version", "data_range", "disclaimer"):
         assert key in body, f"missing {key!r} in cell envelope: {body}"
     assert body["p_hat"] == pytest.approx(0.62)
     assert body["n"] == 60
+    # JD (spe-ui-upgrade) FIX U3 — n_success used to be entirely absent from
+    # this flat shape, so the "179 de 538" breakdown never rendered live.
+    assert body["n_success"] == 37
     assert body["ci"]["low"] == pytest.approx(0.49)
     assert body["status"] == "OK"
 
@@ -281,6 +284,7 @@ def test_cell_endpoint_insufficient_data_never_fabricates_p_hat(client):
     body = resp.json()
     assert body["status"] == "INSUFFICIENT_DATA"
     assert body["p_hat"] is None
+    assert body["n_success"] is None
 
 
 # ── Path traversal sanitization (JD Round 1 FIX 2) ──────────────────────

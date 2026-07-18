@@ -77,13 +77,26 @@ function bucketLabel(bucketType: SeasonalBucketType, value: string): string {
  * `stats/aggregation.py`'s `(base_items, outcome_key, None, None)` group)
  * — excludes the per-year stratified cells (`filters.year` present), which
  * are a DIFFERENT, narrower aggregate. Sorted by bucket value (numeric
- * month/weekday/hour order, never alphabetic — "10" must sort after "9"). */
-export function buildSeasonalBuckets(cells: NormalizedCell[], bucketType: SeasonalBucketType): SeasonalBucket[] {
+ * month/weekday/hour order, never alphabetic — "10" must sort after "9").
+ *
+ * JD FIX U8 — also filters by a single `outcomeKey` (and excludes
+ * conditional/dynamic cells) so a future second seasonal outcome can't
+ * silently mix two outcomes into the same bucket list / collide React
+ * `key`s. `outcomeKey` is optional (backward-compatible) only so existing
+ * single-outcome callers keep working without a required prop bump; every
+ * NEW caller should pass it explicitly. */
+export function buildSeasonalBuckets(
+  cells: NormalizedCell[],
+  bucketType: SeasonalBucketType,
+  outcomeKey?: string | null,
+): SeasonalBucket[] {
   const out: SeasonalBucket[] = []
   for (const c of cells || []) {
+    if (isConditionalCellKey(c.cell_key)) continue
     const f = c.filters || {}
     if (f.bucket_type !== bucketType) continue
     if (f.year != null) continue
+    if (outcomeKey != null && String(f.outcome_key ?? '') !== outcomeKey) continue
     const bucketValue = String(f.bucket_value ?? '')
     out.push({
       key: bucketValue,

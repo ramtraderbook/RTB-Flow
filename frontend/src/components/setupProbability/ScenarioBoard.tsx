@@ -267,6 +267,7 @@ function DynamicProbabilityCard({ item }: { item: DynamicProbabilityItem }) {
       <DynamicShiftBars
         uncondPHat={unconditional?.p_hat}
         uncondN={unconditional?.n}
+        uncondStatus={unconditional?.status}
         condPHat={cond.p_hat}
         condN={cond.n}
         condStatus={cond.status}

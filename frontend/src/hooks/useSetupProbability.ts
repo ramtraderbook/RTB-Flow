@@ -71,9 +71,11 @@ export interface NormalizedCell {
   precondition?: string | null
   outcome_key?: string | null
   /** spe-ui-upgrade — raw successes behind `p_hat` (`OutcomeStats.n_success`,
-   * `types.py`), e.g. "179 de 538". Only populated for the book-cell
-   * (`outcomes{...}`) wire shape — the cell-detail/scenario shape never
-   * carries it, so it stays `null` there (never fabricated). */
+   * `types.py`), e.g. "179 de 538". Populated for the book-cell
+   * (`outcomes{...}`) wire shape AND `/cells/{study_id}/{cell_key}`'s flat
+   * shape (JD FIX U3 — `research_routes.py` now returns a top-level
+   * `n_success`); the `/live/scenarios` (`MatchedScenario.to_dict()`) shape
+   * still never carries it, so it stays `null` there (never fabricated). */
   n_success: number | null
 }
 
@@ -96,7 +98,10 @@ export function normalizeCell(raw: any): NormalizedCell {
     confirmation: raw?.confirmation ?? null,
     precondition: raw?.filters?.precondition ?? null,
     outcome_key: raw?.filters?.outcome_key ?? null,
-    n_success: outcomes ? outcomes.n_success ?? null : null,
+    // JD (spe-ui-upgrade) FIX U3 — the /cells/{study_id}/{cell_key} flat
+    // shape now carries a top-level `n_success` too (research_routes.py);
+    // read it as a fallback so BOTH wire shapes populate this field.
+    n_success: outcomes ? (outcomes.n_success ?? null) : (raw?.n_success ?? null),
   }
 }
 
@@ -323,6 +328,10 @@ export function useStudies(): UseStudiesResult {
       if (res.ok && res.data) {
         setStudies(res.data.studies || [])
         setDisclaimer(res.data.disclaimer || null)
+        // JD FIX U4 — clear a stale error from a prior transient failure so
+        // a red banner doesn't linger next to fresh data (manual refresh
+        // buttons make this especially visible now).
+        setError(null)
       } else setError(res.error)
     })
     return () => {
@@ -437,8 +446,11 @@ export function useBooks(studyId: string | null): UseBooksResult {
     fetchJson<{ books: BookIndexEntry[] }>(`${RESEARCH_BASE}/books${qs}`).then((res) => {
       if (cancelled) return
       setLoading(false)
-      if (res.ok && res.data) setBooks(res.data.books || [])
-      else setError(res.error)
+      // JD FIX U4 — clear a stale error on a successful refetch.
+      if (res.ok && res.data) {
+        setBooks(res.data.books || [])
+        setError(null)
+      } else setError(res.error)
     })
     return () => {
       cancelled = true
@@ -474,8 +486,11 @@ export function useBookDetail(bookId: string | null, page = 1, pageSize = 50): U
     ).then((res) => {
       if (cancelled) return
       setLoading(false)
-      if (res.ok && res.data) setBook(res.data)
-      else setError(res.error)
+      // JD FIX U4 — clear a stale error on a successful refetch.
+      if (res.ok && res.data) {
+        setBook(res.data)
+        setError(null)
+      } else setError(res.error)
     })
     return () => {
       cancelled = true

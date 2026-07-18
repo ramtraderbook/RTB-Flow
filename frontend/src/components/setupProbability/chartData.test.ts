@@ -84,4 +84,27 @@ describe('buildSeasonalBuckets', () => {
   it('returns [] when there are no matching buckets (never fabricates)', () => {
     expect(buildSeasonalBuckets([cell({ filters: { opening_context: 'X' } })], 'month')).toEqual([])
   })
+
+  it('JD FIX U8 — filters by a single outcome_key so a second seasonal outcome never mixes in', () => {
+    const cells: NormalizedCell[] = [
+      cell({ cell_key: '10::hit_rate_positive', filters: { bucket_type: 'month', bucket_value: '10', outcome_key: 'hit_rate_positive' } }),
+      // a hypothetical future second seasonal outcome sharing the SAME bucket_value — must be EXCLUDED
+      // when a specific outcomeKey is requested (would otherwise collide on `key`/React key).
+      cell({ cell_key: '10::other_outcome', filters: { bucket_type: 'month', bucket_value: '10', outcome_key: 'other_outcome' } }),
+    ]
+
+    expect(buildSeasonalBuckets(cells, 'month', 'hit_rate_positive').map((b) => b.key)).toEqual(['10'])
+    expect(buildSeasonalBuckets(cells, 'month', 'other_outcome').map((b) => b.key)).toEqual(['10'])
+    expect(buildSeasonalBuckets(cells, 'month').length).toBe(2)
+  })
+
+  it('JD FIX U8 — never mixes a conditional (dynamic/sequential) cell into seasonal buckets', () => {
+    const cells: NormalizedCell[] = [
+      cell({
+        cell_key: 'seasonal|precond::hit_rate_positive',
+        filters: { bucket_type: 'month', bucket_value: '10', outcome_key: 'hit_rate_positive' },
+      }),
+    ]
+    expect(buildSeasonalBuckets(cells, 'month', 'hit_rate_positive')).toEqual([])
+  })
 })

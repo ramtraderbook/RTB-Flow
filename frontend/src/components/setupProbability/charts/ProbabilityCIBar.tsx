@@ -27,7 +27,10 @@ import { ACCENT, BORDER, MONO, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY } from '
  * everywhere (was previously duplicated verbatim in CellDetail/
  * ScenarioBoard/StudyExplorer). */
 export function formatProbability(p: number | null | undefined): string {
-  if (p == null || Number.isNaN(p)) return '—'
+  // JD FIX U7 — `!Number.isFinite` also catches `Infinity`/`-Infinity`
+  // (not just `NaN`), so a broken/non-finite pHat never renders a
+  // nonsensical "%" label.
+  if (p == null || !Number.isFinite(p)) return '—'
   return formatNumber(p * 100, 1) + '%'
 }
 
@@ -58,7 +61,10 @@ export default function ProbabilityCIBar({
   color = ACCENT,
 }: ProbabilityCIBarProps) {
   const patternId = useId()
-  const insufficient = status === 'INSUFFICIENT_DATA' || pHat == null
+  // JD FIX U7 — a NaN pHat used to bypass this guard (`pHat == null` is
+  // `false` for `NaN`), reaching `width={NaN}` below and producing a broken
+  // SVG. Treat any non-finite pHat as insufficient too.
+  const insufficient = status === 'INSUFFICIENT_DATA' || pHat == null || !Number.isFinite(pHat)
 
   const pctLabel = formatProbability(pHat)
   const ciLabel =
