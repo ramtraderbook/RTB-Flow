@@ -118,6 +118,17 @@ INITIAL_BALANCE_OUTCOME_KEYS = (
     OUTCOME_EXTEND_2_0X,
 )
 
+# The four extension outcomes ALONE (no `break_ib`) — the outcome set Study
+# C's CONDITIONAL cells measure ("given IB broke UP first, P(extend
+# 0.5x/1x/1.5x/2x UP)"); `break_ib` itself is tautological once a direction
+# is already known (change: spe-dynamic-conditional-probabilities).
+INITIAL_BALANCE_EXTEND_OUTCOME_KEYS = (
+    OUTCOME_EXTEND_0_5X,
+    OUTCOME_EXTEND_1_0X,
+    OUTCOME_EXTEND_1_5X,
+    OUTCOME_EXTEND_2_0X,
+)
+
 INITIAL_BALANCE_EVENT_SPEC = EventSpec(
     id="initial_balance_extension",
     description=(
@@ -167,3 +178,36 @@ GAP_EVENT_SPEC = EventSpec(
 OUTCOME_HIT_RATE_POSITIVE = "hit_rate_positive"
 
 SEASONAL_OUTCOME_KEYS = (OUTCOME_HIT_RATE_POSITIVE,)
+
+
+# ── Dynamic/sequential (CONDITIONAL) probabilities ───────────────────────
+# change: spe-dynamic-conditional-probabilities. The reference author's
+# "dynamic/sequential probability" layer: cells keyed by a realized
+# intraday PRECONDITION (+ order), computed ALONGSIDE each study's existing
+# unconditional cells in the SAME book (`outcomes/conditional_labels.py`,
+# `stats/conditional.py`). Conditional cell_key convention:
+# `f"{context}|{precondition}::{outcome_key}"` — the literal `|` makes a
+# conditional cell visually unmistakable from a base (unconditional) one
+# (base cell_keys never contain `|`).
+
+CONDITIONAL_CONTEXT_ON = "on"    # Study A — overnight range (ONH/ONL)
+CONDITIONAL_CONTEXT_VA = "va"    # Study B — prior-day Value Area (VAH/VAL)
+CONDITIONAL_CONTEXT_IB = "ib"    # Study C — Initial Balance (up/down break)
+
+PRECONDITION_ONL_FIRST = "onl_first"
+PRECONDITION_ONH_FIRST = "onh_first"
+PRECONDITION_VAL_FIRST = "val_first"
+PRECONDITION_VAH_FIRST = "vah_first"
+PRECONDITION_IB_UP_FIRST = "up_first"
+PRECONDITION_IB_DOWN_FIRST = "down_first"
+
+# Study A conditional outcomes — "the OTHER ON extreme also touched later".
+OUTCOME_TOUCH_ONH = "touch_onh"
+OUTCOME_TOUCH_ONL = "touch_onl"
+
+# Study B conditional outcomes — "the OTHER VA extreme also broken later" /
+# "walked the VA end-to-end" (reuses `OUTCOME_WALKS_VA_END_TO_END`'s success
+# semantics, just re-keyed under the conditional cell-key convention).
+OUTCOME_BREAK_VAH = "break_vah"
+OUTCOME_BREAK_VAL = "break_val"
+OUTCOME_WALKS_END_TO_END = "walks_end_to_end"

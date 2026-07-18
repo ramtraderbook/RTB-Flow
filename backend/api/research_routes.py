@@ -48,7 +48,11 @@ from pydantic import BaseModel
 
 import backend.config as backend_config
 from backend.probability import book_store
-from backend.probability.live_context import classify_live_context, match_scenarios
+from backend.probability.live_context import (
+    classify_live_context,
+    match_conditional_scenarios,
+    match_scenarios,
+)
 from backend.probability.studies import registry as studies_registry
 from backend.probability.types import ProbabilityBook
 
@@ -374,7 +378,9 @@ async def get_live_scenarios() -> dict:
         book = await _latest_book_for_study(study.id)
         if book is None:
             continue
+        matched_any = False
         for matched in match_scenarios(context, book):
+            matched_any = True
             entry = matched.to_dict()
             entry["study_id"] = study.id
             entry["study_version"] = book.study_version
@@ -382,6 +388,33 @@ async def get_live_scenarios() -> dict:
             entry["book_id"] = book.book_id
             entry["disclaimer"] = DISCLAIMER
             scenarios.append(entry)
+
+        # spe-dynamic-conditional-probabilities — a book may hold a
+        # dynamic/sequential (conditional) cell for TODAY's already-realized
+        # precondition even when the UNCONDITIONAL opening-context matcher
+        # above found NOTHING for this book's own family (e.g. Study A/C
+        # books: their base filter key isn't `opening_context`, so
+        # `match_scenarios` structurally never matches them — see its own
+        # docstring). Surface those conditional cells directly, tagged
+        # `confirmation="conditional-only"` so a consumer never confuses
+        # them with an unconditional opening-context match.
+        if not matched_any:
+            for cond in match_conditional_scenarios(context, book):
+                scenarios.append({
+                    "cell_key": cond["cell_key"],
+                    "filters": {},
+                    "n": cond["n"],
+                    "p_hat": cond["p_hat"],
+                    "ci": cond["ci"],
+                    "status": cond["status"],
+                    "confirmation": "conditional-only",
+                    "conditional": [cond],
+                    "study_id": study.id,
+                    "study_version": book.study_version,
+                    "data_range": book.data_range,
+                    "book_id": book.book_id,
+                    "disclaimer": DISCLAIMER,
+                })
     return {
         "context": context.to_dict(),
         "scenarios": scenarios,

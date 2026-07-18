@@ -19,10 +19,30 @@
  * A/C/D (overnight/IB/gap) land in Batch 5. Showing those badges today
  * would mean fabricating data that doesn't exist on the wire yet, which the
  * project's honesty contract forbids; an explicit note says so instead.
+ *
+ * spe-dynamic-conditional-probabilities — a scenario's `conditional` array
+ * (see `useSetupProbability.ts`'s `ConditionalCell`) carries the SAME
+ * book's dynamic/sequential cell(s) for TODAY's already-realized
+ * precondition (ONL/ONH touched first, VAH/VAL broken first). When present,
+ * the card renders the base P̂ (this scenario's own, computed at the OPEN)
+ * ALONGSIDE the updated conditional P̂ — never one overwriting the other,
+ * so the intraday shift stays visible instead of silently replacing the
+ * number the operator already saw. `confirmation === 'conditional-only'`
+ * is a DIFFERENT case: Study A/C books have no independent unconditional
+ * match (their base filter key isn't `opening_context` — see
+ * `live_context.match_scenarios`'s own docstring), so this scenario's own
+ * `p_hat`/`ci`/`status` ARE already the conditional cell's values — no
+ * separate "base" exists to show side-by-side, only the active-precondition
+ * badge.
  */
 import { formatNumber } from '../../utils/format'
 import InsufficientDataBadge, { StatusPill } from './InsufficientDataBadge'
-import { useLiveScenarios, type LiveScenarioEntry } from '../../hooks/useSetupProbability'
+import { preconditionBadgeLabel, preconditionLabel } from './conditionalLabels'
+import {
+  useLiveScenarios,
+  type LiveScenarioEntry,
+  type ConditionalCell,
+} from '../../hooks/useSetupProbability'
 import {
   TEXT_MUTED,
   TEXT_SECONDARY,
@@ -30,8 +50,10 @@ import {
   BORDER,
   MONO,
   POSITIVE,
+  NEGATIVE,
   WARNING,
   NEUTRAL,
+  ACCENT,
 } from './setupProbabilityTheme'
 
 const styles = {
@@ -79,6 +101,24 @@ const styles = {
   dot: (color: string) => ({ width: 8, height: 8, borderRadius: '50%', background: color, display: 'inline-block' }),
   empty: { color: TEXT_MUTED, fontSize: 11, padding: 12 },
   loading: { color: TEXT_MUTED, fontSize: 11, padding: 12 },
+  // spe-dynamic-conditional-probabilities
+  conditionalOnlyBadgeRow: { marginTop: 6 },
+  conditionalBlock: {
+    marginTop: 8,
+    padding: '8px 10px',
+    border: `1px solid ${ACCENT}`,
+    borderRadius: 6,
+    background: 'rgba(167,139,250,0.10)',
+  },
+  conditionalBadgeRow: { display: 'flex', marginBottom: 6 },
+  conditionalShiftLine: { fontSize: 11, lineHeight: 1.7 },
+  conditionalArrow: (color: string) => ({ color, fontWeight: 'bold' as const, margin: '0 4px' }),
+  conditionalUpdatedValue: (color: string) => ({
+    fontFamily: MONO,
+    fontWeight: 'bold' as const,
+    fontSize: 13,
+    color,
+  }),
 }
 
 function formatProbability(p: number | null | undefined): string {
@@ -109,14 +149,76 @@ function ConfirmationMeter({ confirmation }: { confirmation?: string | null }) {
   )
 }
 
+/**
+ * ConditionalShift — the "dynamic/sequential" (conditional) probability
+ * block: base P̂ (already rendered above by `ScenarioCard`) alongside the
+ * UPDATED conditional P̂ for TODAY's already-realized precondition. Colors
+ * the shift green when the conditional P̂ rose vs base, red when it fell —
+ * `NEUTRAL` when either side is unavailable (never a guessed direction).
+ * `status: 'INSUFFICIENT_DATA'` on the CONDITIONAL cell renders
+ * `InsufficientDataBadge` for just that half — the base P̂ above is left
+ * untouched (spec: "Never present the base as if it were the live-updated
+ * number when a precondition is active").
+ */
+function ConditionalShift({ base, cond }: { base: LiveScenarioEntry; cond: ConditionalCell }) {
+  const insufficientCond = cond.status === 'INSUFFICIENT_DATA'
+  const shiftColor =
+    insufficientCond || base.p_hat == null || cond.p_hat == null
+      ? NEUTRAL
+      : cond.p_hat > base.p_hat
+        ? POSITIVE
+        : cond.p_hat < base.p_hat
+          ? NEGATIVE
+          : NEUTRAL
+
+  return (
+    <div style={styles.conditionalBlock} data-testid={`conditional-shift-${cond.cell_key}`}>
+      <div style={styles.conditionalBadgeRow}>
+        <span style={styles.badge(ACCENT)} data-testid="precondition-badge">
+          {preconditionBadgeLabel(cond.precondition)}
+        </span>
+      </div>
+      <div style={styles.conditionalShiftLine}>
+        <span style={{ color: TEXT_SECONDARY }}>Base: </span>
+        <span style={{ fontFamily: MONO, color: TEXT_PRIMARY }}>{formatProbability(base.p_hat)}</span>
+        <span style={styles.conditionalArrow(shiftColor)}>→</span>
+        <span style={{ color: TEXT_SECONDARY }}>Dado que {preconditionLabel(cond.precondition)}: </span>
+        {insufficientCond ? (
+          <InsufficientDataBadge n={cond.n} />
+        ) : (
+          <span style={styles.conditionalUpdatedValue(shiftColor)}>
+            {formatProbability(cond.p_hat)} (N = {formatNumber(cond.n, 0)}, CI [
+            {formatProbability(cond.ci_low)} – {formatProbability(cond.ci_high)}])
+          </span>
+        )}
+      </div>
+    </div>
+  )
+}
+
 function ScenarioCard({ entry }: { entry: LiveScenarioEntry }) {
   const insufficient = entry.status === 'INSUFFICIENT_DATA'
+  const conditionalEntries = entry.conditional ?? []
+  // `confirmation === 'conditional-only'` (research_routes.py) means THIS
+  // scenario's own p_hat/ci/status ARE the conditional cell's own values —
+  // Study A/C books have no independent unconditional match, so there is
+  // no separate "base" to show side-by-side (see module docstring).
+  const isConditionalOnly = entry.confirmation === 'conditional-only'
+
   return (
     <div className="bg-panel" style={styles.card(insufficient)} data-testid={`scenario-card-${entry.cell_key}`}>
       <div style={styles.cardHeader}>
         <span style={styles.setupText}>{setupTextFor(entry)}</span>
         <StatusPill status={entry.status} />
       </div>
+
+      {isConditionalOnly && (
+        <div style={styles.conditionalOnlyBadgeRow}>
+          <span style={styles.badge(ACCENT)} data-testid="precondition-badge">
+            {preconditionBadgeLabel(conditionalEntries[0]?.precondition)}
+          </span>
+        </div>
+      )}
 
       {insufficient ? (
         <div style={{ marginTop: 8 }}>
@@ -134,6 +236,12 @@ function ScenarioCard({ entry }: { entry: LiveScenarioEntry }) {
       )}
 
       <ConfirmationMeter confirmation={entry.confirmation} />
+
+      {/* A genuine base match (not conditional-only) WITH a fired
+          precondition — render the base above unchanged AND the updated
+          conditional P̂ side by side, never overwriting one with the other. */}
+      {!isConditionalOnly &&
+        conditionalEntries.map((cond) => <ConditionalShift key={cond.cell_key} base={entry} cond={cond} />)}
 
       <div style={styles.meta}>
         {entry.study_id} · {entry.study_version} · {entry.data_range}

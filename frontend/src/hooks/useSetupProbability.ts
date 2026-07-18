@@ -62,7 +62,14 @@ export interface NormalizedCell {
   ci_method: string | null
   status: CellStatus
   descriptives?: CellDescriptives | null
-  confirmation?: 'confirmed' | 'confirmation-pending' | string | null
+  confirmation?: 'confirmed' | 'confirmation-pending' | 'conditional-only' | string | null
+  /** spe-dynamic-conditional-probabilities — populated (from `filters`) only
+   * when this IS a conditional (dynamic/sequential) cell, i.e. its
+   * `cell_key` contains the `f"{context}|{precondition}::{outcome_key}"`
+   * literal `|` convention (`stats/conditional.py`). `null` for a base
+   * (unconditional) cell — never fabricated. */
+  precondition?: string | null
+  outcome_key?: string | null
 }
 
 /** Unifies the book-cell (`outcomes{...}`) and cell-detail/scenario
@@ -82,6 +89,41 @@ export function normalizeCell(raw: any): NormalizedCell {
     status: raw?.status ?? 'INSUFFICIENT_DATA',
     descriptives: raw?.descriptives ?? null,
     confirmation: raw?.confirmation ?? null,
+    precondition: raw?.filters?.precondition ?? null,
+    outcome_key: raw?.filters?.outcome_key ?? null,
+  }
+}
+
+/** spe-dynamic-conditional-probabilities — a single conditional (dynamic/
+ * sequential) cell as emitted by `live_context._cell_summary()`:
+ * `{cell_key, precondition, outcome_key, n, p_hat, ci:{low,high,method},
+ * status}` (no `filters`/`outcomes` wrapper — a DIFFERENT wire shape than
+ * `NormalizedCell`'s sources, so it gets its own normalizer below). */
+export interface ConditionalCell {
+  cell_key: string
+  precondition: string | null
+  outcome_key: string | null
+  n: number
+  p_hat: number | null
+  ci_low: number | null
+  ci_high: number | null
+  ci_method: string | null
+  status: CellStatus
+}
+
+/** Never fabricates a value: an absent/`null` field stays `null`. */
+export function normalizeConditionalCell(raw: any): ConditionalCell {
+  const ci = raw?.ci
+  return {
+    cell_key: raw?.cell_key ?? '',
+    precondition: raw?.precondition ?? null,
+    outcome_key: raw?.outcome_key ?? null,
+    n: raw?.n ?? 0,
+    p_hat: raw?.p_hat ?? null,
+    ci_low: ci?.low ?? null,
+    ci_high: ci?.high ?? null,
+    ci_method: ci?.method ?? null,
+    status: raw?.status ?? 'INSUFFICIENT_DATA',
   }
 }
 
@@ -97,6 +139,14 @@ export interface LiveContext {
   prior_vpoc: number | null
   volume_z_bucket: string | null
   delta_z_bucket: string | null
+  // spe-dynamic-conditional-probabilities — TODAY's already-realized
+  // ON/VA precondition (see `live_context._resolve_precondition`); `null`
+  // when degraded, the reference levels aren't published yet, or NEITHER/
+  // BOTH extremes have fired so far (honest XOR-only degrade, never a
+  // guess). Study C (`ib`) has no live precondition field — Phase 1 has no
+  // live Initial Balance tracker.
+  on_precondition: string | null
+  va_precondition: string | null
 }
 
 export interface LiveScenarioEntry extends NormalizedCell {
@@ -104,6 +154,15 @@ export interface LiveScenarioEntry extends NormalizedCell {
   study_version: string
   data_range: string
   book_id: string
+  /** spe-dynamic-conditional-probabilities — this SAME book's dynamic/
+   * sequential cell(s) matching TODAY's realized precondition, resolved by
+   * the backend and attached to every scenario the book produces. `[]`
+   * (never fabricated) when no precondition has fired, the book has no
+   * conditional family, or no matching cell exists. When
+   * `confirmation === 'conditional-only'`, this entry's own `p_hat`/`ci`/
+   * `status` above ARE the conditional cell's own values (Study A/C books
+   * have no independent unconditional match) — never a separate "base". */
+  conditional: ConditionalCell[]
 }
 
 export interface StudyDefinition {
@@ -239,7 +298,23 @@ export function useLiveScenarios(): UseLiveScenariosResult {
         // plus study_id/study_version/data_range/book_id — normalizeCell()
         // unifies it with the book-cell (`outcomes{...}`) shape so every
         // component reads one flat {p_hat, ci_low, ci_high, ci_method} shape.
-        setScenarios((res.data.scenarios || []).map((raw) => ({ ...normalizeCell(raw), ...raw } as LiveScenarioEntry)))
+        // `conditional` (spe-dynamic-conditional-probabilities) is spread
+        // from `raw` LAST so its own array wins over normalizeCell()'s
+        // absent default, then immediately overwritten with the NORMALIZED
+        // array — `raw.conditional` entries use `_cell_summary()`'s shape
+        // (top-level `precondition`/`ci{...}`), never `normalizeCell()`'s.
+        setScenarios(
+          (res.data.scenarios || []).map(
+            (raw) =>
+              ({
+                ...normalizeCell(raw),
+                ...raw,
+                conditional: Array.isArray(raw?.conditional)
+                  ? raw.conditional.map(normalizeConditionalCell)
+                  : [],
+              }) as LiveScenarioEntry,
+          ),
+        )
         setDisclaimer(res.data.disclaimer || null)
       } else {
         setIsStale(true)

@@ -133,3 +133,88 @@ class TestStudyEDeterministicBuild:
         # Current (D-1) range = 10_000 bps vs a ~150 bps baseline -> abnormal.
         stratified = [c for c in book_a.cells if c.cell_key.endswith("::vol_regime=abnormal")]
         assert len(stratified) >= 1
+
+
+class TestStudyEStratifiesCAndD:
+    """spe-dynamic-conditional-probabilities task 3 — Study E's `vol_regime`
+    confirmation filter previously stratified ONLY Study A's overnight-break
+    pipeline; it now ALSO stratifies Study C's Initial Balance pipeline and
+    Study D's gap pipeline (`_mine_study_c`/`_mine_study_d`'s `extra_strata`
+    hook, reused directly — never a parallel/duplicated pipeline). Reuses
+    the SAME fixture shape as `TestStudyEDeterministicBuild`: `_D_STR`'s
+    single bar (open=150, high=160, low=140, close=150) sits INSIDE the
+    default 60m IB window, so no bar exists AFTER `ib_end_ms` -> a valid
+    (no-break) Study C event; D-1's close=100.0 vs today's open=150.0 is a
+    genuine GAP_UP -> a valid Study D event."""
+
+    _DATES = ["2026-03-20", "2026-03-19", "2026-03-18", "2026-03-17",
+              "2026-03-16", "2026-03-15", "2026-03-14"]
+    _D_STR, _D1, _D2, _D3, _D4, _D5, _D6 = _DATES
+
+    def _fake_load_day_snapshots(self, date_str: str, *, symbol: str, cache_dir) -> list:
+        day_start_ms = date_str_to_day_start_ms(self._D_STR)
+        if date_str == self._D_STR:
+            return [(day_start_ms + 5 * 60_000, {
+                "ohlcv_5m_open": 150.0, "ohlcv_5m_high": 160.0,
+                "ohlcv_5m_low": 140.0, "ohlcv_5m_close": 150.0,
+            })]
+        if date_str == self._D1:
+            d1_start = date_str_to_day_start_ms(self._D1)
+            # Within the overnight window (last 8h of D-1) AND is D-1's
+            # WHOLE snapshot list -> also Study E's "current" vol measure
+            # (10_000bps + 0bps averaged -> still far above the ~150bps
+            # baseline -> abnormal). The SECOND bar sits within the 5m
+            # boundary tolerance of D-1's day-end, so Study D's gap
+            # detector (`prior_session_close`) can also resolve a genuine
+            # finalized close from it (change: spe-dynamic-conditional-
+            # probabilities task 3 — Study E now ALSO wires Study D).
+            return [
+                (d1_start + 22 * 60 * 60_000, {
+                    "ohlcv_5m_high": 200.0, "ohlcv_5m_low": 100.0, "ohlcv_5m_close": 100.0,
+                }),
+                (d1_start + 23 * 60 * 60_000 + 55 * 60_000, {
+                    "ohlcv_5m_high": 100.0, "ohlcv_5m_low": 100.0, "ohlcv_5m_close": 100.0,
+                }),
+            ]
+        baseline_ranges = {
+            self._D2: (101.5, 100.0),  # 150 bps
+            self._D3: (101.6, 100.0),  # 160 bps
+            self._D4: (101.4, 100.0),  # 140 bps
+            self._D5: (101.55, 100.0),  # 155 bps
+            self._D6: (101.45, 100.0),  # 145 bps
+        }
+        if date_str in baseline_ranges:
+            high, low = baseline_ranges[date_str]
+            return [(0, {"ohlcv_5m_high": high, "ohlcv_5m_low": low, "ohlcv_5m_close": 100.0})]
+        return []
+
+    def test_book_e_also_carries_c_and_d_vol_regime_cells(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(runner, "_load_day_snapshots", self._fake_load_day_snapshots)
+        kwargs = dict(
+            study_id="E", date_from=self._D_STR, date_to=self._D_STR, seed=1, min_n=1,
+            source="cache",
+        )
+
+        book_a = runner.build_book(**kwargs)
+        book_b = runner.build_book(**kwargs)
+        assert book_a.to_dict() == book_b.to_dict()
+
+        cell_keys = {c.cell_key for c in book_a.cells}
+
+        # Study A's own overnight-break vol_regime stratification (pre-
+        # existing scope) is still present.
+        assert any(
+            k.startswith(("ABOVE_ONH", "BELOW_ONL", "INSIDE_ON_RANGE")) and "vol_regime=" in k
+            for k in cell_keys
+        )
+        # NEW — Study C's Initial Balance pipeline, vol_regime-stratified.
+        assert any(k.startswith("break_ib") and "vol_regime=abnormal" in k for k in cell_keys)
+        # NEW — Study D's gap pipeline, vol_regime-stratified.
+        assert any(k.startswith("GAP_UP") and "vol_regime=abnormal" in k for k in cell_keys)
+
+        # Study E never duplicates Study C's own precondition-conditional
+        # cells (those carry zero vol_regime information — Study C's own
+        # book already has them).
+        assert not any(c.filters.get("conditional") for c in book_a.cells)
