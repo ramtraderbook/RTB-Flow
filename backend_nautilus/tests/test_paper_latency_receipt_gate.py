@@ -90,6 +90,18 @@ def test_malformed_json_refuses_fail_closed(tmp_path):
         cli._check_latency_receipt("momentum_long", results_root=str(tmp_path))
 
 
+def test_non_dict_json_refuses_fail_closed(tmp_path):
+    """Top-level JSON that is valid but not an object (a bare list/string) must
+    be skipped fail-closed like malformed JSON, not crash at data.get("meta")."""
+    cli = _load_module()
+    run_dir = tmp_path / "momentum_long_2026-01-01_2026-01-31"
+    run_dir.mkdir(parents=True)
+    (run_dir / "summary.json").write_text(json.dumps([1, 2, 3]), encoding="utf-8")
+
+    with pytest.raises(cli.LatencyReceiptError):
+        cli._check_latency_receipt("momentum_long", results_root=str(tmp_path))
+
+
 def test_malformed_verdict_shape_refuses_fail_closed(tmp_path):
     """verdict present but not a dict, or missing passes_latency_gate key --
     must not be silently treated as a pass."""

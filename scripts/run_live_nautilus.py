@@ -335,6 +335,12 @@ def _check_latency_receipt(
                 data = json.loads(summary_path.read_text(encoding="utf-8"))
             except (json.JSONDecodeError, OSError, UnicodeDecodeError):
                 continue
+            # A well-formed but non-object top-level JSON (e.g. `[1, 2]` or a
+            # bare string) would otherwise crash at `data.get("meta")` with an
+            # AttributeError instead of failing closed. Skip it exactly like
+            # malformed JSON -- mirrors the robustness gate's non-dict guard.
+            if not isinstance(data, dict):
+                continue
             # The results-dir glob is only a cheap pre-filter -- directory names
             # are `{strategy}_{from}_{to}[_bracket]`, so a strategy whose name is
             # a PREFIX of another strategy's name (e.g. "squeeze_breakout" vs
