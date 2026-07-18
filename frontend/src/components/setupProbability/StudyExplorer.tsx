@@ -31,12 +31,21 @@
  * color-only). `CellDetail` is fed this book's own `cells` (for outcome-
  * comparison siblings) and, for Study F, its unstratified month buckets
  * (`chartData.ts`).
+ *
+ * spe-ui-explainers — EXPLANATORY DETAIL only, no functional change: (1) a
+ * concise Spanish 1-2 line summary of the selected study (`studySummaries.ts`)
+ * next to the picker, so a trader isn't left decoding the raw English
+ * `description` field alone; (2) a shared "¿Cómo leo esto?" help panel
+ * (`./HelpPanel`), hidden by default, ADDITIONAL to the existing focused
+ * "¿Qué es P̂/N/CI?" legend (kept unchanged).
  */
 import { useMemo, useState } from 'react'
 import { formatNumber } from '../../utils/format'
 import { StatusPill } from './InsufficientDataBadge'
 import BookMeta from './BookMeta'
 import CellDetail from './CellDetail'
+import HelpPanel from './HelpPanel'
+import { studySummaryFor } from './studySummaries'
 import ProbabilityCIBar, { formatProbability } from './charts/ProbabilityCIBar'
 import { buildSeasonalBuckets } from './chartData'
 import { isConditionalCellKey, preconditionLabel, outcomeLabel } from './conditionalLabels'
@@ -176,6 +185,8 @@ const styles = {
     cursor: 'pointer',
   },
   pageBtnDisabled: { opacity: 0.4, cursor: 'not-allowed' as const },
+  // spe-ui-explainers
+  studySummary: { color: TEXT_SECONDARY, fontSize: 10, fontStyle: 'italic' as const, lineHeight: 1.5 },
 }
 
 /** Shared row-renderer for both the base-cells and conditional-cells
@@ -424,6 +435,20 @@ export default function StudyExplorer() {
           ⟳ Actualizar
         </button>
       </div>
+
+      {/* spe-ui-explainers — concise Spanish summary of the selected study,
+          instead of relying solely on the raw English `description` in the
+          dropdown above. `null` (nothing rendered) for a study not yet in
+          `studySummaries.ts` — never a fabricated summary. */}
+      {effectiveStudyId && studySummaryFor(effectiveStudyId) && (
+        <div style={styles.studySummary} data-testid="study-explorer-study-summary">
+          {studySummaryFor(effectiveStudyId)}
+        </div>
+      )}
+
+      {/* spe-ui-explainers — collapsible help, hidden by default, ADDITIONAL
+          to the focused "¿Qué es P̂/N/CI?" legend below. */}
+      <HelpPanel testIdPrefix="study-explorer" />
 
       {showLegend && (
         <div style={styles.legendBox} data-testid="study-explorer-legend">

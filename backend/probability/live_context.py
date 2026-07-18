@@ -79,7 +79,7 @@ from __future__ import annotations
 import time as _time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, Iterable
 
 from backend.probability.calendar import DAY_MS, utc_day_start_ms
 from backend.probability.events import specs_phase1
@@ -247,6 +247,57 @@ def _expected_prior_day_str(now_ms: int) -> str:
     relative to `now_ms` — used to detect a STALE book (JD Round 1 FIX 1)."""
     prior_day_start_ms = utc_day_start_ms(now_ms) - DAY_MS
     return datetime.fromtimestamp(prior_day_start_ms / 1000, tz=timezone.utc).strftime("%Y-%m-%d")
+
+
+def select_freshest_data_book(
+    books: Iterable[ProbabilityBook], *, now_ms: int | None = None
+) -> ProbabilityBook | None:
+    """The LIVE anchor selector (spe-ui-explainers "freshest-data book" fix)
+    — picks the book whose DATA is most current, never the one most
+    recently BUILT/indexed.
+
+    The bug this exists to fix: the CLI miner
+    (`scripts/build_probability_book.py`, also used by the daily
+    `scripts/refresh_probability_books.py` refresh) writes books straight to
+    disk WITHOUT updating the SQLite `probability_books` index — only the
+    API's `POST /books/build` job does. A DB-index-only "most recently
+    indexed" selector then lets a short, older, but API-built demo book
+    SHADOW a much fresher full-history book that exists on disk but was
+    never indexed — the live Scenario Board degrades to STALE even though a
+    current book is sitting right there. The caller (`research_routes.
+    _freshest_data_book_for_study`) is responsible for handing this function
+    the UNION of DB-indexed and filesystem-scanned books, so an unindexed
+    on-disk book is always a candidate.
+
+    Selection rule: among books that carry a resolvable `live_prior_day_vp`
+    (a book without one can never anchor the live board regardless — see
+    `classify_live_context`), prefer the one whose `live_prior_day_vp.
+    source_date` equals today's true D-1 (`_expected_prior_day_str`); if
+    none match exactly, fall back to the one with the maximum `source_date`
+    (`source_date` is always the book's `data_range` end date —
+    `runner.build_book()` resolves `live_prior_day_vp` FOR `date_to` itself
+    — so "maximum source_date" and "maximum data_range end date" are the
+    same criterion). Deterministic tie-break by `book_id` (ascending) when
+    two books share the same `source_date`.
+
+    Returns `None` when `books` is empty or none carry a `live_prior_day_vp`
+    — the caller degrades honestly via `classify_live_context`'s existing
+    "no Probability Book with a finalized live_prior_day_vp" path, exactly
+    as it already does today. This is a pure/deterministic selection over
+    already-loaded `ProbabilityBook` objects — no I/O, no nautilus import
+    (design.md §3)."""
+    resolved_now_ms = int(_time.time() * 1000) if now_ms is None else now_ms
+    expected_prior_date = _expected_prior_day_str(resolved_now_ms)
+
+    candidates = [b for b in books if b.live_prior_day_vp is not None]
+    if not candidates:
+        return None
+
+    def _sort_key(b: ProbabilityBook) -> tuple[bool, str, str]:
+        source_date = b.live_prior_day_vp.source_date  # type: ignore[union-attr]
+        return (source_date == expected_prior_date, source_date, b.book_id)
+
+    return max(candidates, key=_sort_key)
 
 
 def classify_live_context(

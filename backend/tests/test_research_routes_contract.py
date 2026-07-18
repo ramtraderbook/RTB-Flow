@@ -482,6 +482,193 @@ def test_live_scenarios_empty_when_no_book_built(client):
     assert resp.json()["scenarios"] == []
 
 
+# ── Live board anchor: freshest-DATA book, not most-recently-BUILT/indexed
+# (spe-ui-explainers bug repro) ─────────────────────────────────────────────
+#
+# The CLI miner (`scripts/build_probability_book.py`) and the daily
+# `scripts/refresh_probability_books.py` refresh write books straight to
+# disk WITHOUT updating the SQLite index — only the API's `POST /books/build`
+# job does. A short, stale, API-built demo book that IS indexed used to
+# SHADOW a fresh full-range book sitting on disk but never indexed, so the
+# live board degraded to STALE even though a current book existed. These
+# tests reproduce that exact scenario end-to-end through the router.
+
+def _make_book_variant(
+    *,
+    book_id_suffix: str,
+    data_range: str,
+    built_at: str,
+    live_prior_day_vp: PriorDayVP | None,
+) -> ProbabilityBook:
+    """Same minimal single-cell Study B shape as `_make_book`, but with a
+    caller-controlled `data_range`/`built_at`/`live_prior_day_vp` — needed to
+    build two DISTINCT real on-disk books (a short/stale one and a fresh
+    full-range one) for the same `study_id`."""
+    ok_cell = Cell(
+        cell_key="ABOVE_PRIOR_VAH::break_only_one_va_extreme",
+        filters={"opening_context": "ABOVE_PRIOR_VAH", "outcome_key": "break_only_one_va_extreme"},
+        n=60,
+        outcomes=OutcomeStats(p_hat=0.62, ci_low=0.49, ci_high=0.74, method="wilson", n_success=37),
+        descriptives=CellDescriptives.empty(),
+        status="OK",
+    )
+    return ProbabilityBook(
+        book_id=f"{STUDY_ID}__{data_range}__{book_id_suffix}",
+        study_id=STUDY_ID,
+        study_version="1.0.0",
+        symbol="BTCUSDT",
+        built_at=built_at,
+        data_range=data_range,
+        code_hash="deadbeefcafefeed",
+        feature_hash="feedfacefeedface",
+        calendar_config={"ib_minutes": 60, "overnight_minutes": 480, "gap_reference": "prior_utc_close"},
+        min_n=50,
+        cells=[ok_cell],
+        global_notes=[],
+        live_prior_day_vp=live_prior_day_vp,
+    )
+
+
+def _fake_db_indexing_only(book: ProbabilityBook):
+    """A fake DB whose index carries ONLY `book` — mirrors the real gap: the
+    CLI/daily-refresh path never calls `save_probability_book_index`, so
+    only API-built books are ever indexed."""
+    class _FakeDB:
+        async def load_probability_books_index(self, study_id):
+            return [
+                {
+                    "book_id": book.book_id,
+                    "study_id": study_id,
+                    "study_version": book.study_version,
+                    "symbol": book.symbol,
+                    "built_at": book.built_at,
+                    "data_range": book.data_range,
+                    "code_hash": book.code_hash,
+                    "feature_hash": book.feature_hash,
+                    "min_n": book.min_n,
+                    "book_path": str(book_store.book_path(STUDY_ID, book.book_id)),
+                    "created_at": 1,
+                    "live_prior_day_vp": book.live_prior_day_vp.to_dict(),
+                }
+            ]
+
+    return _FakeDB()
+
+
+def test_live_context_freshest_data_book_not_shadowed_by_stale_db_indexed_book(client):
+    """The core bug repro: a stale, short, DB-INDEXED demo book must not
+    shadow a fresh full-range book that exists ONLY on disk (never
+    indexed) — the live board must pick the fresh one and NOT degrade."""
+    today_d1 = _today_expected_d1_str()
+
+    stale_demo_book = _make_book_variant(
+        book_id_suffix="11112222",
+        data_range="2026-05-01_2026-05-31",
+        built_at="2026-05-31T23:59:59+00:00",
+        live_prior_day_vp=PriorDayVP(vah=500.0, val=400.0, vpoc=450.0, source_date="2026-05-31"),
+    )
+    book_store.save_book(stale_demo_book)  # real books are always on disk too
+
+    fresh_full_range_book = _make_book_variant(
+        book_id_suffix="33334444",
+        data_range=f"2020-01-01_{today_d1}",
+        built_at=f"{today_d1}T23:59:59+00:00",
+        live_prior_day_vp=PriorDayVP(vah=100.0, val=90.0, vpoc=95.0, source_date=today_d1),
+    )
+    book_store.save_book(fresh_full_range_book)  # on-disk ONLY — never indexed (the bug)
+
+    state = _fresh_live_state(opening_price=101.0)
+    state.db = _fake_db_indexing_only(stale_demo_book)
+    research_routes_mod.set_research_components(state)
+
+    resp = client.get("/api/research/live/context")
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["degraded"] is False
+    assert body["prior_vah"] == pytest.approx(100.0)
+    assert body["prior_val"] == pytest.approx(90.0)
+    assert body["prior_vpoc"] == pytest.approx(95.0)
+    assert body["opening_context"] == "ABOVE_PRIOR_VAH"
+
+    # `/books` must ALSO surface the unindexed on-disk book (union fix).
+    resp_list = client.get("/api/research/books", params={"study_id": STUDY_ID})
+    listed_ids = {e["book_id"] for e in resp_list.json()["books"]}
+    assert fresh_full_range_book.book_id in listed_ids
+    assert stale_demo_book.book_id in listed_ids
+
+
+def test_live_scenarios_matches_freshest_book_not_stale_shadow(client):
+    """Same repro as above, through `/live/scenarios`: matched cells must
+    come from the FRESH book, never the stale DB-indexed one."""
+    today_d1 = _today_expected_d1_str()
+
+    stale_demo_book = _make_book_variant(
+        book_id_suffix="55556666",
+        data_range="2026-05-01_2026-05-31",
+        built_at="2026-05-31T23:59:59+00:00",
+        live_prior_day_vp=PriorDayVP(vah=500.0, val=400.0, vpoc=450.0, source_date="2026-05-31"),
+    )
+    book_store.save_book(stale_demo_book)
+
+    fresh_full_range_book = _make_book_variant(
+        book_id_suffix="77778888",
+        data_range=f"2020-01-01_{today_d1}",
+        built_at=f"{today_d1}T23:59:59+00:00",
+        live_prior_day_vp=PriorDayVP(vah=100.0, val=90.0, vpoc=95.0, source_date=today_d1),
+    )
+    book_store.save_book(fresh_full_range_book)
+
+    state = _fresh_live_state(opening_price=101.0, volume_z=1.2)
+    state.db = _fake_db_indexing_only(stale_demo_book)
+    research_routes_mod.set_research_components(state)
+
+    resp = client.get("/api/research/live/scenarios")
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["context"]["opening_context"] == "ABOVE_PRIOR_VAH"
+
+    cell_keys = {s["cell_key"] for s in body["scenarios"]}
+    assert "ABOVE_PRIOR_VAH::break_only_one_va_extreme" in cell_keys
+    book_ids = {s["book_id"] for s in body["scenarios"]}
+    assert fresh_full_range_book.book_id in book_ids
+    assert stale_demo_book.book_id not in book_ids
+
+
+def test_live_context_freshest_data_book_all_stale_still_degrades_honestly(client):
+    """Honesty preserved: with MULTIPLE on-disk candidates but NONE reaching
+    today's true D-1, the live board must still degrade — proves the
+    "pick freshest among stale" selection is never mistaken for "found a
+    current book"."""
+    older_book = _make_book_variant(
+        book_id_suffix="99990000",
+        data_range="2026-01-01_2026-01-31",
+        built_at="2026-01-31T23:59:59+00:00",
+        live_prior_day_vp=PriorDayVP(vah=100.0, val=90.0, vpoc=95.0, source_date="2026-01-31"),
+    )
+    book_store.save_book(older_book)
+
+    newer_but_still_stale_book = _make_book_variant(
+        book_id_suffix="aaaabbbb",
+        data_range="2026-05-01_2026-05-31",
+        built_at="2026-05-31T23:59:59+00:00",
+        live_prior_day_vp=PriorDayVP(vah=500.0, val=400.0, vpoc=450.0, source_date="2026-05-31"),
+    )
+    book_store.save_book(newer_but_still_stale_book)
+
+    state = _fresh_live_state(opening_price=101.0)
+    research_routes_mod.set_research_components(state)
+
+    resp = client.get("/api/research/live/context")
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["degraded"] is True
+    assert body["opening_context"] is None
+    assert "stale" in body["degraded_reason"].lower()
+    # Must report the FRESHEST of the stale candidates (max source_date),
+    # never an arbitrary/older one.
+    assert "2026-05-31" in body["degraded_reason"]
+
+
 # ── POST /books/build (job dict, stubbed subprocess — no real venv/spawn) ──
 
 def test_build_book_returns_job_dict(client, monkeypatch: pytest.MonkeyPatch):

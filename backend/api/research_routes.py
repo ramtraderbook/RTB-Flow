@@ -52,6 +52,7 @@ from backend.probability.live_context import (
     classify_live_context,
     match_conditional_scenarios,
     match_scenarios,
+    select_freshest_data_book,
 )
 from backend.probability.studies import registry as studies_registry
 from backend.probability.types import ProbabilityBook
@@ -170,37 +171,79 @@ def _index_entry_from_book(book: ProbabilityBook, root: Path = book_store.DEFAUL
 async def _list_books_for_study(study_id: str) -> list[dict]:
     """Book index entries for `study_id`, most recent first.
 
-    DB index first (cheap/queryable, design.md Decision F); filesystem scan
-    fallback when the DB is unavailable OR simply has no indexed rows yet
-    (e.g. a book built directly via the CLI, never through the API job) —
-    NEVER fabricates a listing, and never 503s a listing endpoint just
-    because the DB isn't wired (see `_get_db` docstring)."""
+    UNIONS the DB index (cheap/queryable, design.md Decision F) with a
+    filesystem scan and dedupes by `book_id` — deliberately NEVER DB-only.
+
+    JD (spe-ui-explainers, "freshest-data book" fix): the CLI miner
+    (`scripts/build_probability_book.py`) and the daily
+    `scripts/refresh_probability_books.py` refresh write books straight to
+    disk WITHOUT touching the DB index — only the API's `POST /books/build`
+    job does (`_run_build_job` -> `db.save_probability_book_index`). A
+    DB-only listing (the old behavior: return DB rows verbatim whenever ANY
+    row exists, filesystem scan only as an all-or-nothing fallback) silently
+    SHADOWED on-disk-only books behind whatever the DB happened to have
+    indexed — a fresh full-range book built via the CLI/daily refresh was
+    simply invisible to `/books`, `/books/latest`, and (most importantly)
+    the live Scenario Board's anchor selection
+    (`_freshest_data_book_for_study`). Unioning at read time fixes all three
+    without adding a DB dependency to the offline CLI (an aiosqlite import +
+    concurrent-write coordination with the live backend process was
+    considered and rejected as the noisier fix for a script that otherwise
+    has zero DB coupling)."""
     db = _get_db()
+    merged: dict[str, dict] = {}
     if db is not None:
         try:
             rows = await db.load_probability_books_index(study_id)
         except Exception as exc:
             logger.warning("probability_books index read failed for study_id=%s: %s", study_id, exc)
             rows = []
-        if rows:
-            return rows
+        merged = {row["book_id"]: row for row in rows}
 
-    out: list[dict] = []
     for book_id in book_store.list_books(study_id):
+        if book_id in merged:
+            continue  # already covered by the DB index
         book = book_store.load_book(study_id, book_id)
         if book is None:
             continue
-        out.append(_index_entry_from_book(book))
+        merged[book_id] = _index_entry_from_book(book)
+
+    out = list(merged.values())
     out.sort(key=lambda e: e["built_at"], reverse=True)
     return out
 
 
 async def _latest_book_for_study(study_id: str) -> ProbabilityBook | None:
+    """The most recently BUILT book for `study_id` (`/books/latest`,
+    `/cells/{study_id}/{cell_key}` semantics — NOT the live anchor). See
+    `_freshest_data_book_for_study` for the DIFFERENT selection the live
+    board (`/live/context`, `/live/scenarios`) uses instead."""
     entries = await _list_books_for_study(study_id)
     if not entries:
         return None
     book_id = entries[0]["book_id"]
     return book_store.load_book(study_id, book_id)
+
+
+async def _freshest_data_book_for_study(study_id: str) -> ProbabilityBook | None:
+    """The LIVE anchor selector — the book for `study_id` whose DATA is most
+    CURRENT, never merely the most recently built/indexed one (see
+    `live_context.select_freshest_data_book`'s full rationale). Used ONLY by
+    `_build_live_context`/`GET /live/scenarios`; every other consumer of
+    "the latest book" (`/books/latest`, `/cells/...`) keeps the build-recency
+    semantics of `_latest_book_for_study` unchanged.
+
+    Reuses `_list_books_for_study`'s DB+filesystem union so a CLI/daily-
+    refresh-built book that was never indexed in the DB is still a
+    candidate — that gap is exactly what let a stale demo book shadow a
+    fresh full-range book (spe-ui-explainers)."""
+    entries = await _list_books_for_study(study_id)
+    books: list[ProbabilityBook] = []
+    for entry in entries:
+        book = book_store.load_book(study_id, entry["book_id"])
+        if book is not None:
+            books.append(book)
+    return select_freshest_data_book(books)
 
 
 def _load_book_or_404(book_id: str) -> ProbabilityBook:
@@ -355,7 +398,11 @@ async def _build_live_context() -> Any:
     orderflow_values = orderflow.get_all_values() if orderflow is not None else None
     price = getattr(state, "last_price", None)
 
-    prior_day_book = await _latest_book_for_study(_LIVE_PRIOR_DAY_STUDY_ID)
+    # JD (spe-ui-explainers) — the FRESHEST-DATA book, not the most recently
+    # BUILT one (see `_freshest_data_book_for_study`/`live_context.
+    # select_freshest_data_book`): a stale demo book indexed later must never
+    # shadow a fresh full-range book that only exists on disk.
+    prior_day_book = await _freshest_data_book_for_study(_LIVE_PRIOR_DAY_STUDY_ID)
 
     return classify_live_context(
         symbol=symbol,
@@ -380,7 +427,13 @@ async def get_live_scenarios() -> dict:
     context = await _build_live_context()
     scenarios: list[dict] = []
     for study in studies_registry.list_studies():
-        book = await _latest_book_for_study(study.id)
+        # JD (spe-ui-explainers) — same freshest-DATA selector as
+        # `_build_live_context`; a scenario matched against a book that
+        # isn't the one anchoring `context` would silently mix classification
+        # bases (the context is built from ONE prior-day book, so every
+        # matched scenario must be resolved against books picked the SAME
+        # way).
+        book = await _freshest_data_book_for_study(study.id)
         if book is None:
             continue
         matched_any = False

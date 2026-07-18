@@ -6,10 +6,18 @@
  * `useBookBuildJob`'s status vocabulary (`queued|running|completed|failed|
  * cancelled`, no separate `/result` endpoint — the job dict itself carries
  * `book_id` once done).
+ *
+ * spe-ui-explainers - explanatory detail only, no functional change: (1)
+ * the onboarding text is expanded to explain what this module does, WHEN a
+ * trader actually needs it (most days: never - books rebuild themselves at
+ * daily close), and why it can take a while; (2) title= tooltips on the
+ * Estudio/Seed/min_n fields (Fuente already had one); (3) a shared "Como
+ * leo esto?" help panel (./HelpPanel), hidden by default.
  */
 import { useState } from 'react'
 import { useStudies, useBookBuildJob } from '../../hooks/useSetupProbability'
 import { formatDuration } from '../../utils/formatNumber'
+import HelpPanel from './HelpPanel'
 import { jobStatusChrome, BORDER, INPUT_BG, TEXT_PRIMARY, TEXT_SECONDARY, TEXT_MUTED, PANEL_ALT, ROW_ALT, MONO, NEGATIVE, WARNING, ACCENT } from './setupProbabilityTheme'
 
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/
@@ -189,15 +197,23 @@ export default function BooksBuildTab() {
   return (
     <>
       <div style={styles.onboard}>
-        <strong>Books/Build</strong> — construye una Probability Book nueva para un estudio y rango de
-        fechas. Corre como subproceso en <code>.venv-nautilus</code> (puede tardar minutos a horas
-        según el rango). Requiere data histórica descargada (<code>scripts/download_history.py</code>)
-        y, para algunos estudios, el cache Cribado (<code>scripts/build_cache_nautilus.py</code>).
+        <strong>Books/Build</strong> construye (o reconstruye) una Probability Book — la tabla de
+        probabilidades de un estudio sobre un rango de fechas. Normalmente <strong>NO</strong> necesitás
+        usarlo: los books se reconstruyen solos al cierre de cada día. Usalo si querés un rango o estudio
+        puntual, o probar el modo <code>klines+flow</code> (con confirmación de order-flow del Cribado).
+        Corre como subproceso en <code>.venv-nautilus</code> — puede tardar minutos. Requiere data
+        histórica descargada (<code>scripts/download_history.py</code>) y, para algunos estudios, el
+        cache Cribado (<code>scripts/build_cache_nautilus.py</code>).
+      </div>
+
+      {/* spe-ui-explainers — collapsible help, hidden by default. */}
+      <div style={{ marginBottom: 8 }}>
+        <HelpPanel testIdPrefix="books-build" />
       </div>
 
       <div style={styles.formRow}>
         <div style={styles.field}>
-          <label htmlFor="spb-study" style={styles.label}>
+          <label htmlFor="spb-study" style={styles.label} title="El estudio para el que se construye el libro (ver Study Explorer para el detalle de cada uno)">
             Estudio:
           </label>
           <select
@@ -266,7 +282,7 @@ export default function BooksBuildTab() {
 
       <div style={styles.formRow}>
         <div style={styles.field}>
-          <label htmlFor="spb-seed" style={styles.label}>
+          <label htmlFor="spb-seed" style={styles.label} title="Semilla para cualquier muestreo aleatorio interno del build — misma seed + mismos datos = mismo resultado (reproducible)">
             Seed:
           </label>
           <input
@@ -292,7 +308,7 @@ export default function BooksBuildTab() {
           />
         </div>
         <div style={styles.field}>
-          <label htmlFor="spb-minn" style={styles.label}>
+          <label htmlFor="spb-minn" style={styles.label} title="Tamaño de muestra mínimo para que una celda sea OK — por debajo de este N, la celda queda DATOS INSUFICIENTES en vez de mostrar un P̂ poco confiable">
             min_n:
           </label>
           <input
