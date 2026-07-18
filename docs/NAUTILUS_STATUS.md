@@ -274,6 +274,28 @@ Se considera completa SOLO cuando TODO esto es verdad:
 
 Esquema del reporte de characterization (`results/parity_characterization/<run-date>.json`): top-level con `run_date`, `gate_scope`, `grid.{days,strategies}`, `cells[]`, `aggregate.{by_strategy,by_day,overall}`. Cada `cell` lleva `day`, `strategy`, `status`, `structural_parity.{trade_count_ok, direction_sequence_ok, timestamp_order_sane, exit_reasons_ok}` y `pnl_divergence.{median_pct, p95_pct, max_pct, sign_flip_rate}`.
 
+### 6.1 Verificación manual del motor (2026-07-18)
+
+Corrida de verificación (NO edge — chequeo de funcionamiento del motor) con 3 estrategias no-depth propias × 3 modos, con trades reales. **9/9 runs `VALIDATED`, reconciliación exacta (max_abs_diff ~1e-13), cero crashes.**
+
+| Test | Estrategia (ventana) | Cribado | Replay compat | Replay Nautilus | Gap compat→native |
+|------|----------------------|---------|---------------|-----------------|-------------------|
+| A | `enginetest_a_vwap_long` (Jan 15-16, 2d) | 52 tr / −49,97 | 52 tr / −49,97 (**≡**) | 52 tr / −44,31 | **+5,66** |
+| B | `enginetest_b_cvd_long` (Mar 10-12, 3d) | 124 tr / −60,19 | 124 tr / −60,19 (**≡**) | 124 tr / −48,75 | **+11,44** |
+| C | `enginetest_c_rsi_long` (May 10-15, 6d)\* | 101 tr / −71,53 | 98 tr / −70,28 | 98 tr / −60,70 | **+9,58** |
+
+\* C se corrió en un **git worktree aislado** (checkout de un commit limpio) porque una sesión paralela mutaba el árbol de trabajo y el staleness guard del Cribado (correctamente) marcaba el cache como stale.
+
+Confirmaciones:
+- **Cache fiel (sin regresión del re-cacheo):** Cribado ≡ Replay compat **bit-idéntico** en A y B (indicadores warmup-insensibles: `price_above_vwap_session`, `cvd_direction`).
+- **Cribado es aproximado (warmup):** en C, Cribado (101 tr) ≠ compat (98 tr) por 3 trades — el cache tiene RSI *warmed* cross-day, el replay de la ventana arranca con RSI *cold-start* ⇒ 3 entradas al borde de `rsi_5m < 40` se voltean. NO es bug; para paridad exacta, el replay de validación debe incluir días de warmup previos.
+- **Gap compat↔native by-design:** mismas entries, distinto fill de exits (native intrabar brackets, ADR-0009). Native consistentemente menos negativo (+5,66 / +11,44 / +9,58). Confirma la política del gate: PnL es diagnóstico, no hard-block.
+- **Velocidad:** Cribado 2-6s (screening) · Replay ~246-391 s/día · compat ≈ native en wall-time · Cribado ~236× más rápido.
+
+**Known issue (NO aplicado — fix propuesto):** `CacheStorage.load_range_strict` (`backend_nautilus/backtest/cache.py:1196`) carga TODO el rango en memoria de una (`[self.load_strict(k) for k in keys]`) ⇒ `MemoryError` en rangos largos (6 meses / 176 días ≈ 3.4 GB), no-determinístico bajo presión de RAM (supervisor en paralelo). El evaluador ya consume los días secuencialmente (`nautilus_cache_evaluator.py:1111`), así que el fix es un iterador lazy día-a-día (pico ~3.4 GB → ~19 MB/día). Runs cortos (2/3/6 días) NO afectados.
+
+**Gotcha de fixtures:** una YAML no dispara si el `stop_loss` resuelve a `None` (naked-SL ⇒ downgrade a HOLD en `yaml_signal_strategy._evaluate`) o si `enabled: false`. Para tests de motor usar `stop_loss: {type: fixed_pct}` y `enabled: true`. Fixtures en `backend/signals/strategies/enginetest_{a,b,c}_*.yaml`.
+
 ---
 
 ## 7. Qué NO se acepta como solución final
