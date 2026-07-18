@@ -12,12 +12,25 @@
  * of which tab is active — spec.md's disclaimer is a standing reminder,
  * not a one-tab caveat (HARD CONSTRAINT: SPE output must never read as
  * live PnL/edge).
+ *
+ * spe-ui-upgrade — the footer used to be a hardcoded Spanish string even
+ * though EVERY `research_routes.py` response already carries a
+ * server-computed `disclaimer` field (`DISCLAIMER` constant). Renders the
+ * server-provided text when available (via `useStudies()`'s `/studies`
+ * call, the cheapest already-fetched endpoint), falling back to the
+ * hardcoded string only when the backend hasn't answered yet / is
+ * unreachable — never a blank footer.
  */
 import { useState } from 'react'
 import ScenarioBoard from './ScenarioBoard'
 import StudyExplorer from './StudyExplorer'
 import BooksBuildTab from './BooksBuildTab'
+import { useStudies } from '../../hooks/useSetupProbability'
 import { ACCENT, BORDER, INPUT_BG, TEXT_SECONDARY, TEXT_MUTED, PANEL_ALT } from './setupProbabilityTheme'
+
+const FALLBACK_DISCLAIMER =
+  'Frecuencias empíricas sobre BTCUSDT histórico. No es edge en vivo. No es PnL de Cribado. No ' +
+  'es consejo financiero.'
 
 const styles = {
   panel: {
@@ -62,6 +75,7 @@ type Tab = 'scenarioBoard' | 'studyExplorer' | 'booksBuild'
 
 function SetupProbabilityPanel() {
   const [activeTab, setActiveTab] = useState<Tab>('scenarioBoard')
+  const { disclaimer } = useStudies()
 
   const tab = (id: Tab, label: string) => (
     <button
@@ -120,8 +134,7 @@ function SetupProbabilityPanel() {
       </div>
 
       <div style={styles.footer} data-testid="sp-honesty-footer">
-        Frecuencias empíricas sobre BTCUSDT histórico. No es edge en vivo. No es PnL de Cribado. No
-        es consejo financiero.
+        {disclaimer || FALLBACK_DISCLAIMER}
       </div>
     </div>
   )

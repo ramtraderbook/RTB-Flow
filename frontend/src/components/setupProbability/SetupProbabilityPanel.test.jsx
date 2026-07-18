@@ -90,7 +90,29 @@ describe('SetupProbabilityPanel', () => {
     expect(screen.getByTestId('sp-tab-panel-booksBuild')).toBeVisible()
     expect(screen.getByTestId('sp-tab-panel-scenarioBoard')).toHaveStyle({ display: 'none' })
 
+    // spe-ui-upgrade — the footer now renders the server-provided
+    // `disclaimer` (from `GET /api/research/studies`, already mocked above
+    // as 'read-only research tool') instead of a hardcoded string.
     const footer = screen.getByTestId('sp-honesty-footer')
+    expect(footer).toHaveTextContent('read-only research tool')
+  })
+
+  it('falls back to the hardcoded Spanish disclaimer when the server does not provide one', async () => {
+    global.fetch = _mockFetch({
+      '/api/research/live/scenarios': {
+        body: {
+          context: { symbol: 'BTCUSDT', degraded: true, degraded_reason: 'no live price available yet' },
+          scenarios: [],
+        },
+      },
+      '/api/research/studies': { body: { studies: [] } }, // no `disclaimer` field
+      '/api/research/books': { body: { books: [] } },
+      '/api/research/jobs': { body: [] },
+    })
+
+    render(<SetupProbabilityPanel />)
+
+    const footer = await screen.findByTestId('sp-honesty-footer')
     expect(footer).toHaveTextContent('Frecuencias empíricas sobre BTCUSDT histórico.')
     expect(footer).toHaveTextContent('No es edge en vivo.')
     expect(footer).toHaveTextContent('No es PnL de Cribado.')

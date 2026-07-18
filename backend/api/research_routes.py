@@ -301,6 +301,11 @@ async def get_cell(study_id: str, cell_key: str) -> dict:
         "filters": cell.filters,
         "p_hat": cell.outcomes.p_hat,
         "n": cell.n,
+        # JD (spe-ui-upgrade) FIX U3 — the "179 de 538" breakdown never
+        # rendered live because this flat shape omitted n_success (only the
+        # book `outcomes{...}` wire shape carried it); the frontend's
+        # normalizeCell() reads it as a top-level fallback for this shape.
+        "n_success": cell.outcomes.n_success,
         "ci": {
             "low": cell.outcomes.ci_low,
             "high": cell.outcomes.ci_high,

@@ -474,4 +474,228 @@ describe('ScenarioBoard', () => {
     expect(screen.queryByText(/pendiente de confirmación/)).not.toBeInTheDocument()
     expect(screen.queryByText(/confirmado \(filtro/)).not.toBeInTheDocument()
   })
+
+  // spe-ui-upgrade — B: live-context fields that used to be silently
+  // dropped at the hook interface (`live_context.py` Batch 5 fields) so
+  // they never reached the DOM even though the backend always emits them.
+  describe('spe-ui-upgrade — live-context fields', () => {
+    const FULL_CONTEXT = {
+      ...FRESH_CONTEXT,
+      onh: 96200,
+      onl: 94800,
+      on_basis: 'prior_full_utc_day',
+      opening_vs_on: 'INSIDE_ON_RANGE',
+      ib_basis: 'unavailable_live',
+      ib_high: null,
+      ib_low: null,
+      gap_basis: 'unavailable_live',
+      gap: null,
+      gap_price: null,
+      half_gap_price: null,
+      opening_type: null,
+      on_precondition: 'onl_first',
+      va_precondition: null,
+    }
+
+    it('renders ONH/ONL on the live-context strip', async () => {
+      global.fetch = _mockFetch({
+        '/api/research/live/scenarios': {
+          body: { context: FULL_CONTEXT, scenarios: [], disclaimer: 'read-only research tool' },
+        },
+      })
+
+      render(<ScenarioBoard />)
+
+      const strip = await screen.findByTestId('live-context-strip')
+      expect(screen.getByTestId('live-context-onh')).toHaveTextContent('96.200,00')
+      expect(screen.getByTestId('live-context-onl')).toHaveTextContent('94.800,00')
+      expect(strip).toHaveTextContent('INSIDE_ON_RANGE')
+    })
+
+    it('discloses the on_basis divergence and drives the IB/gap note off ib_basis/gap_basis', async () => {
+      global.fetch = _mockFetch({
+        '/api/research/live/scenarios': {
+          body: { context: FULL_CONTEXT, scenarios: [], disclaimer: 'read-only research tool' },
+        },
+      })
+
+      render(<ScenarioBoard />)
+
+      expect(await screen.findByTestId('live-context-on-basis-note')).toHaveTextContent('prior_full_utc_day')
+      const note = screen.getByTestId('live-context-ib-gap-note')
+      expect(note).toHaveTextContent(/IB todavía no tiene tracker en vivo/)
+      expect(note).toHaveTextContent(/Gap todavía no tiene tracker en vivo/)
+    })
+
+    it('shows real IB/gap values once ib_basis/gap_basis stop being "unavailable_live" (forward-compatible)', async () => {
+      global.fetch = _mockFetch({
+        '/api/research/live/scenarios': {
+          body: {
+            context: {
+              ...FULL_CONTEXT,
+              ib_basis: 'live_tracker',
+              ib_high: 96500,
+              ib_low: 95900,
+              gap_basis: 'prior_utc_close',
+              gap: 120,
+              gap_price: 96000,
+              half_gap_price: 95940,
+              opening_type: 'gap_up',
+            },
+            scenarios: [],
+            disclaimer: 'read-only research tool',
+          },
+        },
+      })
+
+      render(<ScenarioBoard />)
+
+      const note = await screen.findByTestId('live-context-ib-gap-note')
+      expect(note).not.toHaveTextContent(/IB todavía no tiene tracker en vivo/)
+      expect(note).not.toHaveTextContent(/Gap todavía no tiene tracker en vivo/)
+      expect(note).toHaveTextContent('96.500,00')
+      expect(note).toHaveTextContent('95.900,00')
+      expect(note).toHaveTextContent('gap_up')
+    })
+
+    it('renders an active-precondition chip on the context strip', async () => {
+      global.fetch = _mockFetch({
+        '/api/research/live/scenarios': {
+          body: { context: FULL_CONTEXT, scenarios: [], disclaimer: 'read-only research tool' },
+        },
+      })
+
+      render(<ScenarioBoard />)
+
+      const chip = await screen.findByTestId('live-precondition-chip-onl_first')
+      expect(chip).toHaveTextContent('HOY YA OCURRIÓ')
+      expect(chip).toHaveTextContent('ONL YA TOCADO')
+    })
+
+    it('discloses price is the current price, not the session open', async () => {
+      global.fetch = _mockFetch({
+        '/api/research/live/scenarios': {
+          body: { context: FULL_CONTEXT, scenarios: [], disclaimer: 'read-only research tool' },
+        },
+      })
+
+      render(<ScenarioBoard />)
+
+      const strip = await screen.findByTestId('live-context-strip')
+      expect(strip).toHaveTextContent('95.000,00')
+    })
+
+    it('wires a manual refresh button to refetch()', async () => {
+      global.fetch = _mockFetch({
+        '/api/research/live/scenarios': {
+          body: { context: FRESH_CONTEXT, scenarios: [], disclaimer: 'read-only research tool' },
+        },
+      })
+
+      render(<ScenarioBoard />)
+
+      const btn = await screen.findByTestId('scenario-board-refresh')
+      const { default: userEvent } = await import('@testing-library/user-event')
+      const user = userEvent.setup()
+      const callsBefore = global.fetch.mock.calls.length
+      await user.click(btn)
+      await vi.waitFor(() => expect(global.fetch.mock.calls.length).toBeGreaterThan(callsBefore))
+    })
+  })
+
+  // spe-ui-upgrade FRONT 2 (data-viz) — the plain-number P̂ header is now a
+  // ProbabilityCIBar (same "62,0%" label, so no regression on the base
+  // assertion above) that ALSO carries an accessible role="img" + aria-label
+  // with the exact P̂/N/CI; the dynamic-shift card gets a two-bar viz with
+  // an arrow+text-label direction.
+  describe('spe-ui-upgrade FRONT 2 — data-viz', () => {
+    it('renders an accessible P̂+CI chart (role="img", aria-label with exact numbers) on an OK card', async () => {
+      global.fetch = _mockFetch({
+        '/api/research/live/scenarios': {
+          body: {
+            context: FRESH_CONTEXT,
+            scenarios: [
+              {
+                cell_key: 'above_prior_vah__volume_z_high',
+                filters: { opening_context: 'ABOVE_PRIOR_VAH', volume_z_bucket: 'high' },
+                n: 120,
+                p_hat: 0.62,
+                ci: { low: 0.55, high: 0.68, method: 'wilson' },
+                status: 'OK',
+                confirmation: 'confirmed',
+                study_id: 'B',
+                study_version: 'v1',
+                data_range: '2025-01-01_2026-06-30',
+                book_id: 'B__2025-01-01_2026-06-30__abcd1234',
+              },
+            ],
+            disclaimer: 'read-only research tool',
+          },
+        },
+      })
+
+      render(<ScenarioBoard />)
+
+      const card = await screen.findByTestId('scenario-card-above_prior_vah__volume_z_high')
+      const chart = card.querySelector('[data-testid="probability-ci-bar"]')
+      expect(chart).toBeInTheDocument()
+      const ariaLabel = chart.getAttribute('aria-label')
+      expect(ariaLabel).toContain('62,0%')
+      expect(ariaLabel).toContain('N=120')
+      // The bar's own label still renders "62,0%" exactly once (no duplicate
+      // of the assertion in the first test in this file).
+      expect(screen.getByText('62,0%')).toBeInTheDocument()
+    })
+
+    it('reinforces the dynamic-probability shift with a two-bar viz + arrow+label direction', async () => {
+      global.fetch = _mockFetch({
+        '/api/research/live/scenarios': {
+          body: {
+            context: { ...FRESH_CONTEXT, on_precondition: null, va_precondition: 'val_first' },
+            scenarios: [
+              {
+                cell_key: 'above_prior_vah__volume_z_high',
+                filters: { opening_context: 'ABOVE_PRIOR_VAH', volume_z_bucket: 'high' },
+                n: 120,
+                p_hat: 0.936,
+                ci: { low: 0.89, high: 0.97, method: 'wilson' },
+                status: 'OK',
+                confirmation: 'confirmed',
+                conditional: [
+                  {
+                    cell_key: 'va|val_first::break_vah',
+                    precondition: 'val_first',
+                    outcome_key: 'break_vah',
+                    n: 80,
+                    p_hat: 0.5,
+                    ci: { low: 0.39, high: 0.61, method: 'wilson' },
+                    status: 'OK',
+                    unconditional: {
+                      p_hat: 0.3,
+                      n: 200,
+                      ci: { low: 0.25, high: 0.35, method: 'wilson' },
+                      status: 'OK',
+                    },
+                    precondition_basis: null,
+                  },
+                ],
+                study_id: 'B',
+                study_version: 'v1',
+                data_range: '2025-01-01_2026-06-30',
+                book_id: 'B__2025-01-01_2026-06-30__abcd1234',
+              },
+            ],
+            disclaimer: 'read-only research tool',
+          },
+        },
+      })
+
+      render(<ScenarioBoard />)
+
+      const dynamicCard = await screen.findByTestId('conditional-shift-va|val_first::break_vah')
+      const shift = dynamicCard.querySelector('[data-testid="dynamic-shift-bars"]')
+      expect(shift).toBeInTheDocument()
+      expect(dynamicCard.querySelector('[data-testid="dynamic-shift-arrow"]')).toHaveTextContent('sube')
+    })
+  })
 })

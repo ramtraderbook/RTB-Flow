@@ -31,10 +31,19 @@
  * — never inside a base scenario card. When `unconditional` is missing or
  * itself `INSUFFICIENT_DATA`, the cell renders standalone (its own P̂/N/CI +
  * precondition + outcome label), with NO arrow — never inventing a base.
+ *
+ * spe-ui-upgrade FRONT 2 (data-viz) — each `ScenarioCard`'s plain-number P̂
+ * header is now a compact `ProbabilityCIBar` (the SAME text label,
+ * `formatProbability`-formatted, so nothing here duplicates); each
+ * `DynamicProbabilityCard` gets a `DynamicShiftBars` two-bar viz UNDER its
+ * existing "Sin condicionar: X% -> Y%" text line (reinforcing, not
+ * replacing it).
  */
 import { formatNumber } from '../../utils/format'
 import InsufficientDataBadge, { StatusPill } from './InsufficientDataBadge'
 import { outcomeLabel, preconditionBadgeLabel, preconditionLabel } from './conditionalLabels'
+import ProbabilityCIBar, { formatProbability } from './charts/ProbabilityCIBar'
+import DynamicShiftBars from './charts/DynamicShiftBars'
 import {
   useLiveScenarios,
   type ConditionalCell,
@@ -123,11 +132,30 @@ const styles = {
     fontSize: 13,
     color,
   }),
-}
-
-function formatProbability(p: number | null | undefined): string {
-  if (p == null || Number.isNaN(p)) return '—'
-  return formatNumber(p * 100, 1) + '%'
+  // spe-ui-upgrade
+  refreshBtn: {
+    marginLeft: 'auto' as const,
+    background: 'transparent',
+    border: `1px solid ${BORDER}`,
+    borderRadius: 4,
+    color: TEXT_SECONDARY,
+    fontSize: 10,
+    padding: '2px 8px',
+    cursor: 'pointer',
+  },
+  preconditionChip: {
+    display: 'inline-flex',
+    alignItems: 'center' as const,
+    gap: 4,
+    padding: '2px 8px',
+    borderRadius: 4,
+    fontWeight: 'bold' as const,
+    color: 'white',
+    background: ACCENT,
+    fontSize: 9,
+    letterSpacing: '0.04em',
+  },
+  basisDisclosure: { color: TEXT_MUTED, fontSize: 9, fontStyle: 'italic' as const },
 }
 
 function formatBucket(b: string | null | undefined): string {
@@ -233,6 +261,19 @@ function DynamicProbabilityCard({ item }: { item: DynamicProbabilityItem }) {
         </div>
       )}
 
+      {/* spe-ui-upgrade FRONT 2 — reinforces the text shift above with a
+          tiny two-bar viz + arrow+label; self-guards to `null` when there's
+          no honest unconditional base (standalone branch above). */}
+      <DynamicShiftBars
+        uncondPHat={unconditional?.p_hat}
+        uncondN={unconditional?.n}
+        uncondStatus={unconditional?.status}
+        condPHat={cond.p_hat}
+        condN={cond.n}
+        condStatus={cond.status}
+        condLabel={outcomeLabel(cond.outcome_key)}
+      />
+
       <div style={styles.meta}>
         {studyId} · {studyVersion} · {dataRange}
       </div>
@@ -256,7 +297,17 @@ function ScenarioCard({ entry }: { entry: LiveScenarioEntry }) {
         </div>
       ) : (
         <>
-          <div style={styles.pHat}>{formatProbability(entry.p_hat)}</div>
+          <div style={{ marginTop: 6 }}>
+            <ProbabilityCIBar
+              compact
+              pHat={entry.p_hat}
+              ciLow={entry.ci_low}
+              ciHigh={entry.ci_high}
+              n={entry.n}
+              status={entry.status}
+              label={setupTextFor(entry)}
+            />
+          </div>
           <div style={styles.meta}>N = {formatNumber(entry.n, 0)}</div>
           <div style={styles.ciLine}>
             CI [{formatProbability(entry.ci_low)} – {formatProbability(entry.ci_high)}]
@@ -300,7 +351,7 @@ function collectDynamicProbabilityItems(scenarios: LiveScenarioEntry[]): Dynamic
 }
 
 export default function ScenarioBoard() {
-  const { context, scenarios, loading, isStale, error } = useLiveScenarios()
+  const { context, scenarios, loading, isStale, error, refetch } = useLiveScenarios()
 
   // JD C1 CRITICAL FIX — `conditional-only` scenarios (Study A/C books) have
   // no independent unconditional match; their own top-level p_hat/ci/status
@@ -311,6 +362,22 @@ export default function ScenarioBoard() {
   // scenario's `conditional[]` regardless of this filter).
   const baseScenarios = scenarios.filter((s) => s.confirmation !== 'conditional-only')
   const dynamicItems = collectDynamicProbabilityItems(scenarios)
+
+  // spe-ui-upgrade — active-precondition chips render on the context strip
+  // itself (not just inside the "Probabilidad dinámica" cards below) so the
+  // dynamic section's context is visible at a glance even before scrolling
+  // to it, or when no matching conditional cell exists yet for either.
+  const activePreconditions = context
+    ? ([context.on_precondition, context.va_precondition].filter(Boolean) as string[])
+    : []
+
+  // Phase 1 (`live_context.py` "Batch 5 extension"): IB/gap are honestly
+  // `null`/`"unavailable_live"` until a live tracker exists — driven off the
+  // backend's OWN basis fields instead of a hardcoded absence claim, so this
+  // note flips automatically (and starts showing real values) the moment a
+  // future live IB/gap tracker ships without any frontend change.
+  const ibUnavailable = !context || !context.ib_basis || context.ib_basis === 'unavailable_live'
+  const gapUnavailable = !context || !context.gap_basis || context.gap_basis === 'unavailable_live'
 
   return (
     <div style={styles.wrap}>
@@ -329,6 +396,10 @@ export default function ScenarioBoard() {
               <span style={styles.contextLabel}>apertura: </span>
               <span style={styles.contextValue}>{context.opening_context || '—'}</span>
             </span>
+            <span style={styles.contextItem} title="precio actual — NO el precio de apertura del día (price_basis)">
+              <span style={styles.contextLabel}>precio: </span>
+              <span style={styles.contextValue}>{formatNumber(context.price)}</span>
+            </span>
             <span style={styles.contextItem}>
               <span style={styles.contextLabel}>VAH prior: </span>
               <span style={styles.contextValue}>{formatNumber(context.prior_vah)}</span>
@@ -341,6 +412,20 @@ export default function ScenarioBoard() {
               <span style={styles.contextLabel}>VPOC prior: </span>
               <span style={styles.contextValue}>{formatNumber(context.prior_vpoc)}</span>
             </span>
+            <span style={styles.contextItem} data-testid="live-context-onh">
+              <span style={styles.contextLabel}>ONH: </span>
+              <span style={styles.contextValue}>{formatNumber(context.onh)}</span>
+            </span>
+            <span style={styles.contextItem} data-testid="live-context-onl">
+              <span style={styles.contextLabel}>ONL: </span>
+              <span style={styles.contextValue}>{formatNumber(context.onl)}</span>
+            </span>
+            {context.opening_vs_on && (
+              <span style={styles.contextItem} data-testid="live-context-opening-vs-on">
+                <span style={styles.contextLabel}>apertura vs ON: </span>
+                <span style={styles.contextValue}>{context.opening_vs_on}</span>
+              </span>
+            )}
             <span style={styles.contextItem}>
               <span style={styles.contextLabel}>volume_z: </span>
               <span style={styles.contextValue}>{formatBucket(context.volume_z_bucket)}</span>
@@ -349,22 +434,50 @@ export default function ScenarioBoard() {
               <span style={styles.contextLabel}>delta_z: </span>
               <span style={styles.contextValue}>{formatBucket(context.delta_z_bucket)}</span>
             </span>
+            {activePreconditions.map((p) => (
+              <span key={p} style={styles.preconditionChip} data-testid={`live-precondition-chip-${p}`}>
+                HOY YA OCURRIÓ: {preconditionBadgeLabel(p)}
+              </span>
+            ))}
           </>
         ) : (
           <span style={styles.contextItem}>{loading ? 'Cargando contexto…' : 'Sin contexto disponible'}</span>
         )}
+        <button type="button" style={styles.refreshBtn} onClick={() => refetch()} data-testid="scenario-board-refresh">
+          ⟳ Actualizar
+        </button>
       </div>
-      {/* JD C5 SUGGESTION: this note used to claim ONH/ONL/IB/gap were
-          entirely absent (pre-Study-A-conditional copy) — Study A's
-          conditional cells (ONL/ONH preconditions) already render below via
-          the "Probabilidad dinámica" section, so the note now only
-          disclaims what's STILL absent: IB/gap live badges (Phase 1 has no
-          live tracker for either — see `live_context.py` module docstring
-          "Batch 5 extension"). */}
-      <div style={styles.scopeNote}>
-        IB y gap todavía no tienen tracker en vivo (Fase 1) — no se muestran acá para no fabricar datos
-        que el backend todavía no publica. ONH/ONL SÍ se incorporan vía la sección "Probabilidad dinámica"
-        cuando su precondición ya ocurrió hoy.
+
+      {context && context.on_basis && (
+        <div style={styles.basisDisclosure} data-testid="live-context-on-basis-note">
+          ONH/ONL: detección en vivo contra el día UTC completo previo (<span style={{ fontFamily: MONO }}>{context.on_basis}</span>) —
+          superset de la ventana overnight configurable que usó el minado offline. La divergencia se
+          disclosa acá, nunca se presenta como la misma ventana.
+        </div>
+      )}
+
+      {/* JD C5 SUGGESTION (kept) + spe-ui-upgrade: this note used to be a
+          static hardcoded claim — now it's driven by the backend's OWN
+          `ib_basis`/`gap_basis` fields, so it stops claiming "no tracker" the
+          moment a future live IB/gap tracker actually ships a real basis. */}
+      <div style={styles.scopeNote} data-testid="live-context-ib-gap-note">
+        {ibUnavailable ? (
+          'IB todavía no tiene tracker en vivo (Fase 1) — no se muestra acá para no fabricar datos que el backend todavía no publica.'
+        ) : (
+          <>
+            IB: alto {formatNumber(context?.ib_high)} · bajo {formatNumber(context?.ib_low)} (
+            {context?.ib_basis})
+          </>
+        )}{' '}
+        {gapUnavailable ? (
+          'Gap todavía no tiene tracker en vivo (Fase 1) — mismo motivo.'
+        ) : (
+          <>
+            Gap: {formatNumber(context?.gap)} (precio {formatNumber(context?.gap_price)}, mitad{' '}
+            {formatNumber(context?.half_gap_price)}, tipo {context?.opening_type || '—'}, {context?.gap_basis})
+          </>
+        )}{' '}
+        ONH/ONL SÍ se incorporan vía la sección "Probabilidad dinámica" cuando su precondición ya ocurrió hoy.
       </div>
 
       {error && !context && (
