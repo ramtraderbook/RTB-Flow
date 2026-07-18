@@ -155,6 +155,10 @@ export default function BooksBuildTab() {
   const [seed, setSeed] = useState('1')
   const [symbol, setSymbol] = useState('btcusdt')
   const [minN, setMinN] = useState('50')
+  // spe-ui-upgrade — `research_routes.py::BookBuildBody.source` was already
+  // accepted server-side (R2-7) but never reachable from this form. Default
+  // "klines" matches `runner.build_book`'s own default.
+  const [source, setSource] = useState('klines')
 
   const { job, jobs, error, formError, setFormError, expired, reattachNotice, busy, cancelling, isRunning, startedAt, nowTick } = ctrl
 
@@ -175,6 +179,7 @@ export default function BooksBuildTab() {
       seed: seedNum,
       symbol: symbol.trim() || 'btcusdt',
       min_n: minNNum,
+      source,
     })
   }
 
@@ -207,6 +212,23 @@ export default function BooksBuildTab() {
                 {s.id} — {s.description}
               </option>
             ))}
+          </select>
+        </div>
+        <div style={styles.field}>
+          <label htmlFor="spb-source" style={styles.label}>
+            Fuente:
+          </label>
+          <select
+            id="spb-source"
+            style={styles.select}
+            value={source}
+            onChange={(e) => setSource(e.target.value)}
+            disabled={isRunning}
+            title="klines: solo klines_1m (rápido, sin order-flow). klines+flow: agrega confirmación de volumen/delta donde el rango esté cacheado en Cribado. cache: reutiliza el cache Cribado existente."
+          >
+            <option value="klines">klines — solo klines_1m (default)</option>
+            <option value="klines+flow">klines+flow — + confirmación order-flow (Cribado)</option>
+            <option value="cache">cache — reutiliza cache Cribado</option>
           </select>
         </div>
       </div>

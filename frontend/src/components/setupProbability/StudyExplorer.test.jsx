@@ -154,3 +154,166 @@ describe('StudyExplorer — spe-dynamic-conditional-probabilities', () => {
     expect(screen.getByTestId('cell-detail-conditional-note')).toHaveTextContent(/romper VAH/)
   })
 })
+
+// spe-ui-upgrade — C: UX additions (tooltips/glossary, manual refresh,
+// pagination surfaced from the API's `pagination` object).
+describe('StudyExplorer — spe-ui-upgrade UX', () => {
+  it('shows the P̂/N/CI/status glossary when the toggle is clicked', async () => {
+    global.fetch = _mockFetch(mockRoutes())
+    render(<StudyExplorer />)
+
+    await waitFor(() => expect(screen.getByTestId('study-explorer-base-section')).toBeInTheDocument())
+
+    expect(screen.queryByTestId('study-explorer-legend')).not.toBeInTheDocument()
+    const user = userEvent.setup()
+    await user.click(screen.getByTestId('study-explorer-legend-toggle'))
+
+    const legend = screen.getByTestId('study-explorer-legend')
+    expect(legend).toHaveTextContent(/frecuencia empírica/)
+    expect(legend).toHaveTextContent(/tamaño de muestra/)
+    expect(legend).toHaveTextContent(/wilson/)
+    expect(legend).toHaveTextContent(/INSUFFICIENT_DATA/)
+    expect(legend).toHaveTextContent(/confirmado/)
+  })
+
+  it('carries a title tooltip on the N/P̂/CI/status column headers', async () => {
+    global.fetch = _mockFetch(mockRoutes())
+    render(<StudyExplorer />)
+
+    await waitFor(() => expect(screen.getByTestId('study-explorer-base-section')).toBeInTheDocument())
+
+    for (const label of ['N', 'P̂', 'CI', 'status']) {
+      const headers = screen.getAllByText(label)
+      expect(headers.length).toBeGreaterThan(0)
+      for (const h of headers) {
+        expect(h.closest('th')).toHaveAttribute('title')
+      }
+    }
+  })
+
+  it('wires a manual refresh button to refetch the book', async () => {
+    const fetchMock = _mockFetch(mockRoutes())
+    global.fetch = fetchMock
+    render(<StudyExplorer />)
+
+    await waitFor(() => expect(screen.getByTestId('study-explorer-base-section')).toBeInTheDocument())
+
+    const callsBefore = fetchMock.mock.calls.length
+    const user = userEvent.setup()
+    await user.click(screen.getByTestId('study-explorer-refresh'))
+
+    await waitFor(() => expect(fetchMock.mock.calls.length).toBeGreaterThan(callsBefore))
+  })
+
+  it('surfaces pagination (prev/next + summary) instead of silently truncating a >page_size book', async () => {
+    const manyCells = Array.from({ length: 200 }, (_, i) => ({
+      cell_key: `CELL_${i}`,
+      filters: { opening_context: 'ABOVE_PRIOR_VAH' },
+      n: 100 + i,
+      outcomes: { p_hat: 0.5, ci_low: 0.4, ci_high: 0.6, method: 'wilson', n_success: 50 },
+      descriptives: { mfe_bps: null, mae_bps: null, time_to_touch_min: null },
+      status: 'OK',
+    }))
+    const routes = mockRoutes()
+    routes[`/api/research/books/${BOOK_INDEX_ENTRY.book_id}`] = {
+      body: {
+        ...BOOK_DETAIL,
+        cells: manyCells,
+        pagination: { page: 1, page_size: 200, total_cells: 450 },
+      },
+    }
+
+    global.fetch = _mockFetch(routes)
+    render(<StudyExplorer />)
+
+    const pagination = await screen.findByTestId('study-explorer-pagination')
+    expect(pagination).toBeInTheDocument()
+    const summary = screen.getByTestId('study-explorer-pagination-summary')
+    expect(summary).toHaveTextContent('1')
+    expect(summary).toHaveTextContent('200')
+    expect(summary).toHaveTextContent('450')
+    expect(summary).toHaveTextContent(/página 1 de 3/)
+  })
+
+  it('does not render pagination controls when the book fits in one page', async () => {
+    global.fetch = _mockFetch(mockRoutes())
+    render(<StudyExplorer />)
+
+    await waitFor(() => expect(screen.getByTestId('study-explorer-base-section')).toBeInTheDocument())
+    expect(screen.queryByTestId('study-explorer-pagination')).not.toBeInTheDocument()
+  })
+})
+
+// spe-ui-upgrade FRONT 2 (data-viz) — a compact P̂+CI bar per row, ADDITIONAL
+// to the existing exact-number columns (never replacing them — table stays
+// the "table view" alternative), plus the outcome-comparison chart in
+// CellDetail once a context has >=2 sibling outcomes in the SAME book page.
+describe('StudyExplorer — spe-ui-upgrade FRONT 2 data-viz', () => {
+  it('renders a compact P̂+CI chart per row under a tooltip-carrying "gráfico" column, alongside the exact-number columns', async () => {
+    global.fetch = _mockFetch(mockRoutes())
+    render(<StudyExplorer />)
+
+    await waitFor(() => expect(screen.getByTestId('study-explorer-base-section')).toBeInTheDocument())
+
+    const headers = screen.getAllByText('gráfico')
+    expect(headers.length).toBeGreaterThan(0)
+    for (const h of headers) {
+      expect(h.closest('th')).toHaveAttribute('title')
+    }
+
+    const row = screen.getByTestId(`cell-row-${BASE_CELL.cell_key}`)
+    expect(row.querySelector('[data-testid="probability-ci-bar"]')).toBeInTheDocument()
+    // Exact-number P̂/CI text columns are UNCHANGED (still present verbatim).
+    expect(row).toHaveTextContent('62,0%')
+    expect(row).toHaveTextContent('55,0%')
+    expect(row).toHaveTextContent('68,0%')
+  })
+
+  it('renders a grouped outcome-comparison chart in CellDetail once the selected cell has sibling outcomes in the same book page', async () => {
+    const siblingCell = {
+      cell_key: 'ABOVE_PRIOR_VAH__break_only_one_va_extreme',
+      filters: { opening_context: 'ABOVE_PRIOR_VAH', volume_z_bucket: 'high', outcome_key: 'break_only_one_va_extreme' },
+      n: 120,
+      outcomes: { p_hat: 0.4, ci_low: 0.31, ci_high: 0.49, method: 'wilson', n_success: 48 },
+      descriptives: { mfe_bps: null, mae_bps: null, time_to_touch_min: null },
+      status: 'OK',
+    }
+    const routes = mockRoutes()
+    routes[`/api/research/books/${BOOK_INDEX_ENTRY.book_id}`] = {
+      body: {
+        ...BOOK_DETAIL,
+        cells: [{ ...BASE_CELL, filters: { ...BASE_CELL.filters, outcome_key: 'break_both' } }, siblingCell, CONDITIONAL_CELL],
+        pagination: { page: 1, page_size: 200, total_cells: 3 },
+      },
+    }
+    routes['/api/research/cells/B/'] = {
+      body: {
+        study_id: 'B',
+        book_id: BOOK_INDEX_ENTRY.book_id,
+        cell_key: 'ABOVE_PRIOR_VAH__volume_z_high',
+        filters: { opening_context: 'ABOVE_PRIOR_VAH', volume_z_bucket: 'high', outcome_key: 'break_both' },
+        p_hat: 0.62,
+        n: 120,
+        ci: { low: 0.55, high: 0.68, method: 'wilson' },
+        status: 'OK',
+        study_version: 'v1',
+        data_range: '2025-01-01_2026-06-30',
+        descriptives: { mfe_bps: null, mae_bps: null, time_to_touch_min: null },
+        event_sample: null,
+        event_sample_note: 'aggregate-only',
+        disclaimer: 'read-only research tool',
+      },
+    }
+    global.fetch = _mockFetch(routes)
+    render(<StudyExplorer />)
+
+    await waitFor(() => expect(screen.getByTestId('study-explorer-base-section')).toBeInTheDocument())
+
+    const user = userEvent.setup()
+    await user.click(screen.getByTestId('cell-row-ABOVE_PRIOR_VAH__volume_z_high'))
+
+    const comparison = await screen.findByTestId('outcome-comparison-bars')
+    expect(comparison).toHaveTextContent('62,0%')
+    expect(comparison).toHaveTextContent('40,0%')
+  })
+})

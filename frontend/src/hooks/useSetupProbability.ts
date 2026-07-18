@@ -70,6 +70,11 @@ export interface NormalizedCell {
    * (unconditional) cell — never fabricated. */
   precondition?: string | null
   outcome_key?: string | null
+  /** spe-ui-upgrade — raw successes behind `p_hat` (`OutcomeStats.n_success`,
+   * `types.py`), e.g. "179 de 538". Only populated for the book-cell
+   * (`outcomes{...}`) wire shape — the cell-detail/scenario shape never
+   * carries it, so it stays `null` there (never fabricated). */
+  n_success: number | null
 }
 
 /** Unifies the book-cell (`outcomes{...}`) and cell-detail/scenario
@@ -91,6 +96,7 @@ export function normalizeCell(raw: any): NormalizedCell {
     confirmation: raw?.confirmation ?? null,
     precondition: raw?.filters?.precondition ?? null,
     outcome_key: raw?.filters?.outcome_key ?? null,
+    n_success: outcomes ? outcomes.n_success ?? null : null,
   }
 }
 
@@ -181,6 +187,23 @@ export interface LiveContext {
   prior_vpoc: number | null
   volume_z_bucket: string | null
   delta_z_bucket: string | null
+  // spe-ui-upgrade — Batch 5 fields (`live_context.py::LiveContext.to_dict()`)
+  // that the hook used to silently drop, so they never reached the UI. See
+  // that module's "Batch 5 extension" docstring for the honesty disclosure
+  // per field (`on_basis`/`ib_basis`/`gap_basis` document WHY a value is
+  // `None` or diverges from the offline-mined window).
+  on_basis: string | null
+  onh: number | null
+  onl: number | null
+  opening_vs_on: string | null
+  ib_basis: string
+  ib_high: number | null
+  ib_low: number | null
+  gap_basis: string
+  gap: number | null
+  gap_price: number | null
+  half_gap_price: number | null
+  opening_type: string | null
   // spe-dynamic-conditional-probabilities — TODAY's already-realized
   // ON/VA precondition (see `live_context._resolve_precondition`); `null`
   // when degraded, the reference levels aren't published yet, or NEITHER/
@@ -232,6 +255,16 @@ export interface BookIndexEntry {
   created_at: string | null
 }
 
+/** `types.py::PriorDayVP` — the book's own recorded finalized D-1 Value
+ * Area (JD Round 1 FIX 1), the anchor the live Scenario Board classifies
+ * against. `null` for books built before this field existed. */
+export interface PriorDayVP {
+  vah: number
+  val: number
+  vpoc: number
+  source_date: string
+}
+
 export interface ProbabilityBookDetail {
   book_id: string
   study_id: string
@@ -245,6 +278,7 @@ export interface ProbabilityBookDetail {
   min_n: number
   cells: any[]
   global_notes: string[]
+  live_prior_day_vp?: PriorDayVP | null
   pagination?: { page: number; page_size: number; total_cells: number }
   disclaimer?: string
 }
@@ -267,6 +301,7 @@ async function fetchJson<T>(url: string): Promise<{ ok: boolean; status: number;
 
 export interface UseStudiesResult {
   studies: StudyDefinition[]
+  disclaimer: string | null
   loading: boolean
   error: string | null
   refetch: () => void
@@ -274,6 +309,7 @@ export interface UseStudiesResult {
 
 export function useStudies(): UseStudiesResult {
   const [studies, setStudies] = useState<StudyDefinition[]>([])
+  const [disclaimer, setDisclaimer] = useState<string | null>(null)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
   const [tick, setTick] = useState(0)
@@ -281,18 +317,20 @@ export function useStudies(): UseStudiesResult {
   useEffect(() => {
     let cancelled = false
     setLoading(true)
-    fetchJson<{ studies: StudyDefinition[] }>(`${RESEARCH_BASE}/studies`).then((res) => {
+    fetchJson<{ studies: StudyDefinition[]; disclaimer?: string }>(`${RESEARCH_BASE}/studies`).then((res) => {
       if (cancelled) return
       setLoading(false)
-      if (res.ok && res.data) setStudies(res.data.studies || [])
-      else setError(res.error)
+      if (res.ok && res.data) {
+        setStudies(res.data.studies || [])
+        setDisclaimer(res.data.disclaimer || null)
+      } else setError(res.error)
     })
     return () => {
       cancelled = true
     }
   }, [tick])
 
-  return { studies, loading, error, refetch: () => setTick((t) => t + 1) }
+  return { studies, disclaimer, loading, error, refetch: () => setTick((t) => t + 1) }
 }
 
 // ── Live context + scenarios (Scenario Board) ───────────────────────────
@@ -528,6 +566,9 @@ export interface BuildJobBody {
   seed?: number
   symbol?: string
   min_n?: number
+  /** spe-ui-upgrade — `research_routes.py::BookBuildBody.source`
+   * (`"klines" | "cache" | "klines+flow"`, default `"klines"`). */
+  source?: string
 }
 
 const TERMINAL_STATUSES = new Set(['completed', 'failed', 'cancelled', 'not_found'])

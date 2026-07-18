@@ -40,6 +40,24 @@ const OUTCOME_LABELS: Record<string, string> = {
   extend_1_0x: 'extender 1x el rango IB',
   extend_1_5x: 'extender 1,5x el rango IB',
   extend_2_0x: 'extender 2x el rango IB',
+  // spe-ui-upgrade FRONT 2 — base (unconditional) study outcome keys
+  // (`backend/probability/events/specs_phase1.py`), needed by
+  // `OutcomeComparisonBars` to label siblings of the SAME context
+  // (`chartData.ts::findOutcomeSiblings`). Distinct string constants from
+  // the conditional outcome keys above (e.g. Study B's base `break_both`
+  // vs the conditional `break_vah`/`break_val` — never the same key).
+  break_only_one_va_extreme: 'romper solo un extremo de la VA',
+  break_both: 'romper ambos extremos de la VA',
+  walks_va_end_to_end: 'recorrer la VA de punta a punta',
+  break_at_least_one_on_extreme: 'romper al menos un extremo ON',
+  break_only_one_on_extreme: 'romper solo un extremo ON',
+  break_both_on_extremes: 'romper ambos extremos ON',
+  failed_onl_touch_onh: 'falló ONL, tocó ONH',
+  failed_onh_touch_onl: 'falló ONH, tocó ONL',
+  break_ib: 'romper el IB',
+  touch_gap: 'tocar el gap',
+  touch_half_gap: 'tocar el medio gap',
+  hit_rate_positive: 'retorno positivo',
 }
 
 /** "Dado que {precondition}" phrasing — e.g. "ya tocó ONL". */
