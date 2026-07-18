@@ -14,9 +14,11 @@ openspec/changes/2026-07-17-robustness-gate-6c-generator-wiring/design.md):
   - A ROBUST (or accepted CAUTION) receipt -> the save proceeds with
     `robustness: "validated"`.
   - The route content-binds against BOTH the raw DB `yaml_content` and its
-    os.linesep-normalized form, because `save_strategy_to_production` writes
-    the file in TEXT MODE (CRLF on Windows) while a receipt is earned against
-    the ON-DISK bytes.
+    exact on-disk form (only "\n" translated to os.linesep -- any existing
+    "\r" is left untouched, replicating Python text-mode write byte-for-byte,
+    NOT a "\r\n"-collapse-then-translate normalization), because
+    `save_strategy_to_production` writes the file in TEXT MODE (CRLF on
+    Windows) while a receipt is earned against the ON-DISK bytes.
   - Gate-module ImportError -> the save proceeds (same "absence" class),
     never hard-fails the route.
   - The existing Change-3 SCREENING_PRODUCTION_GATE still fires FIRST and
@@ -101,10 +103,24 @@ def _lf_hash(yaml_content: str) -> str:
     return hashlib.sha256(yaml_content.encode("utf-8")).hexdigest()
 
 
-def _crlf_hash(yaml_content: str) -> str:
-    """Matches the route's own os.linesep-normalized hash exactly."""
-    normalized = yaml_content.replace("\r\n", "\n").replace("\n", os.linesep)
-    return hashlib.sha256(normalized.encode("utf-8")).hexdigest()
+def _disk_bytes_hash(yaml_content: str) -> str:
+    """Hashes the ACTUAL on-disk bytes `save_strategy_to_production` writes:
+    it opens the file in Python TEXT MODE ("w") and calls
+    `f.write(yaml_content)`, which translates every "\\n" -> os.linesep and
+    leaves any existing "\\r" untouched (text mode does NOT pre-collapse
+    "\\r\\n" first). For content that already contains CRLF, this yields
+    "\\r\\r\\n" on Windows -- the OLD (buggy) formula pre-collapsed "\\r\\n"
+    to "\\n" first, which never matches those real disk bytes."""
+    disk_form = yaml_content.replace("\n", os.linesep)
+    return hashlib.sha256(disk_form.encode("utf-8")).hexdigest()
+
+
+def _write_via_text_mode(path, yaml_content: str) -> None:
+    """Faithfully replicates save_strategy_to_production's write path so a
+    test can bind a receipt against the REAL on-disk bytes rather than a
+    hand-rolled reimplementation of the translation."""
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(yaml_content)
 
 
 def _write_receipt(
@@ -271,19 +287,88 @@ async def test_save_allowed_and_validated_on_robust_verdict(tmp_path, _isolated_
 
 
 @pytest.mark.asyncio
-async def test_save_matches_receipt_earned_against_crlf_written_yaml(tmp_path, _isolated_results_dir):
+async def test_save_matches_receipt_earned_against_real_disk_bytes_of_lf_content(
+    tmp_path, _isolated_results_dir
+):
     """save_strategy_to_production writes yaml_content in TEXT MODE (CRLF on
-    Windows). A receipt earned by hashing the ON-DISK (CRLF) bytes must still
-    match against the DB's raw (LF) yaml_content via the route's dual hash set."""
+    Windows). A receipt earned by hashing the ACTUAL on-disk bytes produced
+    by that text-mode write (not a hand-rolled reimplementation) must still
+    match against the DB's raw yaml_content via the route's dual hash set.
+
+    This genuinely fails against the OLD formula
+    (`yaml_content.replace("\\r\\n","\\n").replace("\\n", os.linesep)`) only
+    when the disk write itself diverges from that pre-collapsed form -- for
+    pure-LF DB content the old and new formulas agree, so this case alone is
+    a regression guard, not a discriminator; see the CRLF-in-DB case below
+    for the case that actually distinguishes old vs. new."""
     storage, conn, strat_id = await _make_storage_with_strategy(_YAML)
     stem = "robustness_gate_test_strat"
-    _write_receipt(_isolated_results_dir, stem, verdict="ROBUST", yaml_sha256=_crlf_hash(_YAML))
+
+    disk_path = tmp_path / "on_disk_probe.yaml"
+    _write_via_text_mode(disk_path, _YAML)
+    real_disk_hash = hashlib.sha256(disk_path.read_bytes()).hexdigest()
+    assert real_disk_hash == _disk_bytes_hash(_YAML)
+
+    _write_receipt(_isolated_results_dir, stem, verdict="ROBUST", yaml_sha256=real_disk_hash)
     app = _make_app(storage, str(tmp_path / "strategies"))
     try:
         client = TestClient(app, raise_server_exceptions=False)
         resp = client.post(f"/api/generator/strategies/{strat_id}/save")
         assert resp.status_code == 200, resp.text
         assert resp.json()["robustness"] == "validated"
+    finally:
+        await conn.close()
+
+
+@pytest.mark.asyncio
+async def test_save_rejected_422_when_db_yaml_content_itself_contains_crlf(
+    tmp_path, _isolated_results_dir
+):
+    """DB `yaml_content` already containing CRLF ("\\r\\n") is the case that
+    actually discriminates the OLD (buggy) formula from the fixed one:
+
+      - OLD: `yaml_content.replace("\\r\\n","\\n").replace("\\n", os.linesep)`
+        pre-collapses "\\r\\n" -> "\\n" BEFORE translating -> produces a
+        single CRLF, which is NOT what Python text-mode write actually
+        produces for content that already has "\\r\\n" (text mode leaves
+        existing "\\r" untouched and only translates "\\n", yielding
+        "\\r\\r\\n" on Windows). The old hash therefore never matches the
+        real on-disk bytes -> the gate silently DEFERS (false negative) even
+        though a fresh, content-bound REJECT receipt exists.
+      - FIXED: `yaml_content.replace("\\n", os.linesep)` replicates the
+        text-mode translation exactly and matches the real disk bytes ->
+        the REJECT receipt is correctly bound and matched -> 422.
+
+    This test binds the receipt against the REAL on-disk bytes (via the
+    actual text-mode write helper) and asserts the save is REJECTED, which
+    fails against the old formula and passes against the fixed one.
+    """
+    crlf_yaml = "name: robustness_gate_test_strat\r\nentry: original\r\n"
+    storage, conn, strat_id = await _make_storage_with_strategy(crlf_yaml)
+    stem = "robustness_gate_test_strat"
+
+    disk_path = tmp_path / "on_disk_probe_crlf.yaml"
+    _write_via_text_mode(disk_path, crlf_yaml)
+    real_disk_hash = hashlib.sha256(disk_path.read_bytes()).hexdigest()
+    assert real_disk_hash == _disk_bytes_hash(crlf_yaml)
+
+    # Sanity: on Windows (os.linesep == "\r\n"), the real on-disk bytes for
+    # CRLF-in-DB content are "\r\r\n", strictly longer than a single-CRLF
+    # normalization -- proving the OLD pre-collapse formula could never have
+    # matched them.
+    if os.linesep == "\r\n":
+        old_formula_bytes = crlf_yaml.replace("\r\n", "\n").replace("\n", os.linesep).encode("utf-8")
+        assert old_formula_bytes != disk_path.read_bytes()
+
+    _write_receipt(_isolated_results_dir, stem, verdict="REJECT", yaml_sha256=real_disk_hash)
+    app = _make_app(storage, str(tmp_path / "strategies"))
+    try:
+        client = TestClient(app, raise_server_exceptions=False)
+        resp = client.post(f"/api/generator/strategies/{strat_id}/save")
+        assert resp.status_code == 422, resp.text
+        detail = resp.json()["detail"]
+        assert detail["error"] == "PROMOTION_ROBUSTNESS_REJECTED"
+        assert "REJECT" in detail["bound_verdicts"]
     finally:
         await conn.close()
 

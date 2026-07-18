@@ -90,6 +90,25 @@ def test_malformed_json_refuses_fail_closed(tmp_path):
         check_robustness_receipt("momentum_long", results_root=str(tmp_path))
 
 
+def test_non_dict_json_receipt_skipped_fail_closed_no_crash(tmp_path):
+    """A receipt whose top-level JSON is well-formed but not an object (e.g.
+    a bare list) must be skipped fail-closed exactly like malformed JSON --
+    never reach `data.get("meta")` and raise AttributeError."""
+    run_dir = tmp_path / "scenarios_momentum_long_2026-01-01_2026-01-31"
+    run_dir.mkdir(parents=True)
+    (run_dir / "scenarios.json").write_text(json.dumps([1, 2]), encoding="utf-8")
+    with pytest.raises(RobustnessReceiptRejected):
+        check_robustness_receipt("momentum_long", results_root=str(tmp_path))
+
+
+def test_non_string_top_level_json_receipt_skipped_fail_closed_no_crash(tmp_path):
+    run_dir = tmp_path / "scenarios_momentum_long_2026-01-01_2026-01-31"
+    run_dir.mkdir(parents=True)
+    (run_dir / "scenarios.json").write_text(json.dumps("x"), encoding="utf-8")
+    with pytest.raises(RobustnessReceiptRejected):
+        check_robustness_receipt("momentum_long", results_root=str(tmp_path))
+
+
 def test_missing_meta_block_refuses_no_grandfathering(tmp_path):
     _write_receipt(tmp_path, "scenarios_momentum_long_2026-01-01_2026-01-31", include_meta=False)
     with pytest.raises(RobustnessReceiptRejected):
@@ -481,6 +500,33 @@ def test_exception_best_verdict_captured_even_when_content_bind_fails(tmp_path):
         )
     assert excinfo.value.best_verdict == "CAUTION"
     assert excinfo.value.bound_fresh_verdicts == ()
+
+
+# ── Refusal-message lane-conditional escape hatch ────────────────────────────
+
+
+@pytest.mark.parametrize("lane", ["paper", "testnet-exec"])
+def test_launcher_lane_refusal_message_still_mentions_allow_flag(tmp_path, lane):
+    """`--allow-robustness-unvalidated` is a real CLI flag on the launcher
+    (scripts/run_live_nautilus.py) for the paper/testnet-exec lanes -- the
+    refusal message for those lanes must stay byte-identical (still mention
+    it), proving Fix 3 does not regress the launcher's existing contract."""
+    missing_root = tmp_path / "does_not_exist"
+    with pytest.raises(RobustnessReceiptRejected) as excinfo:
+        check_robustness_receipt("momentum_long", results_root=str(missing_root), lane=lane)
+    assert "--allow-robustness-unvalidated" in excinfo.value.message
+
+
+def test_production_save_lane_refusal_message_omits_allow_flag(tmp_path):
+    """The server-side production-save route has no
+    `--allow-robustness-unvalidated` flag -- its refusal message must not
+    reference a flag the caller cannot pass."""
+    missing_root = tmp_path / "does_not_exist"
+    with pytest.raises(RobustnessReceiptRejected) as excinfo:
+        check_robustness_receipt(
+            "momentum_long", results_root=str(missing_root), lane="production-save",
+        )
+    assert "--allow-robustness-unvalidated" not in excinfo.value.message
 
 
 # ── Producer -> consumer round-trip (integration) ────────────────────────────

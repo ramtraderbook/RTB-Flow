@@ -55,7 +55,7 @@ class RobustnessReceiptRejected(Exception):
 
 - Launcher: `except RobustnessReceiptRejected as e: print(e.message, file=sys.stderr); raise RobustnessReceiptError(e.message)` — exit code 2, message, stderr, env handling all unchanged.
 - Route: `if e.bound_fresh_verdicts: raise HTTPException(422, detail={"error": "PROMOTION_ROBUSTNESS_REJECTED", "message": ..., "strategy_id": ..., "best_verdict": e.best_verdict, "bound_verdicts": list(e.bound_fresh_verdicts), "action_required": "Run scripts/run_scenarios_nautilus.py ... until promotion_gate=ROBUST, then retry."})` — same structured shape as the existing `PROMOTION_*` errors. Else: warn + `"robustness": "unvalidated"` in the success payload.
-- Route hash set: `{sha256(yaml_content.encode()), sha256(yaml_content.replace("\r\n","\n").replace("\n", os.linesep).encode())}` (DB form + text-mode-written form).
+- Route hash set: `{sha256(yaml_content.encode()), sha256(yaml_content.replace("\n", os.linesep).encode())}` (DB form + text-mode-written form -- translate `"\n"` only, do NOT pre-collapse `"\r\n"`, to replicate Python text-mode write exactly, including the `"\r\r\n"` disk bytes produced when the DB content already contains CRLF).
 
 ## Data Flow
 

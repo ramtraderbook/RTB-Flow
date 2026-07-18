@@ -1683,13 +1683,18 @@ async def save_strategy_to_production(strategy_id: int) -> dict:
         else:
             receipt_stem = production_yaml_stem(strategy_name_for_gate)
             # save_strategy_to_production writes yaml_content in TEXT MODE
-            # ("w"), which translates "\n" -> os.linesep on Windows (CRLF) --
-            # the sweep hashes the ON-DISK bytes, so the DB-form hash alone
-            # would never match a Windows-written receipt. Bind against BOTH
-            # the raw DB content and its os.linesep-normalized form.
+            # ("w"), which translates "\n" -> os.linesep and leaves any
+            # existing "\r" UNTOUCHED (Python text-mode write does NOT
+            # pre-collapse "\r\n" first) -- CRLF-in-DB content becomes
+            # "\r\r\n" on disk on Windows. The sweep hashes the ON-DISK
+            # bytes, so we must replicate the text-mode translation EXACTLY
+            # (translate "\n" only) rather than normalizing to a single CRLF
+            # first, or CRLF-in-DB content silently fails to bind. Bind
+            # against BOTH the raw DB content and its os.linesep-translated
+            # form.
             _lf_hash = hashlib.sha256(yaml_content_for_gate.encode("utf-8")).hexdigest()
-            _normalized = yaml_content_for_gate.replace("\r\n", "\n").replace("\n", os.linesep)
-            _crlf_hash = hashlib.sha256(_normalized.encode("utf-8")).hexdigest()
+            _disk_form = yaml_content_for_gate.replace("\n", os.linesep)
+            _crlf_hash = hashlib.sha256(_disk_form.encode("utf-8")).hexdigest()
             try:
                 check_robustness_receipt(
                     receipt_stem,

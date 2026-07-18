@@ -66,6 +66,11 @@ _ROBUSTNESS_ACCEPTABLE_VERDICTS_WITH_CAUTION = frozenset({"ROBUST", "CAUTION"})
 # that ran the scenarios sweep and this one) before a future-dated receipt
 # timestamp is rejected as invalid.
 _ROBUSTNESS_RECEIPT_FUTURE_SKEW_TOLERANCE_S = 60.0
+# Lanes driven by the CLI launcher (scripts/run_live_nautilus.py), where
+# `--allow-robustness-unvalidated` is an actual flag the operator can pass.
+# The server-side route (generator_routes.py, lane="production-save") has no
+# such flag -- its refusal message must not reference it (see _refusal()).
+_CLI_LAUNCHER_LANES = frozenset({"paper", "testnet-exec"})
 
 
 def _parse_receipt_generated_at(raw: object) -> Optional[float]:
@@ -331,6 +336,17 @@ def check_robustness_receipt(
             f" (best verdict found: {best_verdict} -- rerun after fixing the strategy)"
             if best_verdict else ""
         )
+        # `--allow-robustness-unvalidated` is a CLI flag on the launcher
+        # (scripts/run_live_nautilus.py) ONLY -- it does not exist on the
+        # server-side production-save route. Mentioning it there would be a
+        # dangling reference to a flag the caller cannot pass. Include the
+        # sentence only for the CLI launcher lanes, so their message stays
+        # byte-identical to the pre-extraction text.
+        escape_hatch = (
+            " (or pass --allow-robustness-unvalidated for a diagnostic-only session)"
+            if lane in _CLI_LAUNCHER_LANES
+            else ""
+        )
         return (
             f"ERROR: no ACCEPTABLE (non-expired, content-bound) Fase C stress-scenario "
             f"receipt found for strategy '{strategy_name}' under '{results_root}'"
@@ -339,8 +355,7 @@ def check_robustness_receipt(
             f"ROBUST, or CAUTION with ROBUSTNESS_GATE_ACCEPT_CAUTION=1) within the last "
             f"{resolved_max_age_days:g} days before it advances to {lane}.\n"
             f"Run:\n    {_cmd}\n"
-            f"Then re-run this {lane} session (or pass --allow-robustness-unvalidated "
-            f"for a diagnostic-only session)."
+            f"Then re-run this {lane} session{escape_hatch}."
         )
 
     root = Path(results_root)
@@ -355,6 +370,11 @@ def check_robustness_receipt(
             try:
                 data = json.loads(receipt_path.read_text(encoding="utf-8"))
             except (json.JSONDecodeError, OSError, UnicodeDecodeError):
+                continue
+            if not isinstance(data, dict):
+                # Well-formed JSON but not a top-level object (e.g. a bare
+                # list or string) -- treat exactly like malformed JSON:
+                # fail-closed, skip this candidate.
                 continue
 
             # Prefix-collision guard: the glob is only a cheap pre-filter --
