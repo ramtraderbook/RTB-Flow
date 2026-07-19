@@ -664,6 +664,199 @@ def _filter_catalog_day_boundary(
     return [item for item in items if int(item.ts_event) < end_ns]
 
 
+def _run_day_chunked_by_subwindow(
+    *,
+    engine: Any,
+    instrument: Any,
+    df,
+    day_str: str,
+    day_start_ms: int,
+    feed_bracket_quotes: bool,
+    depth_active: bool,
+    raw_l2_active: bool,
+    data_dir: str,
+    symbol: str,
+    last_tick_price: Optional[float],
+    last_tick_ts_ns: Optional[int],
+) -> tuple:
+    """JD round1 dayloop fix — sub-window chunked replay for ONE day.
+
+    Only called when `depth_active or raw_l2_active` (heavy-feed backtests):
+    bounds the Nautilus `BacktestEngine`'s OWN internal accumulation to one
+    <=20min sub-window at a time (`engine.add_data()` for that sub-window's
+    slice of ticks/bars/depth/raw-L2, then `engine.sort_data()` +
+    `engine.run(streaming=True)` + `engine.clear_data()`) instead of the
+    whole day. Closes the empirically-measured ~28GB/day CRITICAL 2 residual
+    for a ~1000-level/side REST-seeded book (see engram topic
+    "sdd/nautilus-l2-depth-feed-layering-pilot/jd-fix-round1-dayloop" for the
+    STEP 1 empirical continuity proof this design relies on: actor state,
+    open positions/working orders, and the sim-clock all survive a
+    run()/clear_data() cycle boundary bit-identically to a single-shot run,
+    as long as sub-windows are fed in strictly ascending, non-overlapping
+    order — exactly what this function does).
+
+    Bars are the one exception to "slice everything by sub-window": a 4h/1D
+    bar spans more than one 20min sub-window, so `bars_from_df` is run ONCE
+    on the WHOLE day's `df` (correct OHLCV aggregation), and the resulting
+    bar list is then sliced per sub-window by its own close `ts_event` —
+    never re-aggregated from a sliced df (that would silently corrupt every
+    multi-sub-window bar).
+
+    Depth (5min-grain, ~288 rows/day) is loaded ONCE for the whole day (cheap
+    — never the OOM driver) and sliced per sub-window by `ts_init`. Raw-L2 is
+    pulled one `_RAW_L2_ENGINE_BATCH_MS` batch per sub-window directly from
+    `iter_raw_l2_engine_batches()` — the SAME 20min grid `iter_raw_l2()`
+    already chunks internally, so batch N corresponds exactly to sub-window N
+    with no drift (asserted at the end of the loop, fail-loud not silent).
+
+    JD round2 fix W4(b) — the depth path gets the SAME fail-loud completeness
+    check as raw-L2: every `BucketedDepthSnapshot` fed across all sub-windows
+    is tallied and compared against `len(depths_day)` after the loop. Without
+    this, a depth snapshot whose `ts_init` falls outside every sub-window's
+    `[window_start_ns, window_end_ns)` bound (e.g. recorder clock skew placing
+    it outside `[day_start, day_end]`) would be silently dropped by
+    `add_depth_snapshots_window_to_engine`'s per-window filter — never added,
+    never reported. A count mismatch now raises `RuntimeError` instead.
+
+    The final sub-window of the day uses INCLUSIVE upper bounds for
+    bars/depth (mirrors `_filter_catalog_day_boundary`'s day-boundary
+    handling) and takes every remaining df row for ticks — so a full day's
+    total ticks/bars/depth fed across all sub-windows is always exactly
+    identical to what the unchunked path would have fed in one shot; nothing
+    is ever dropped or duplicated by the windowing itself.
+
+    A sub-window that ends up with nothing to add (can happen with
+    `--max-ticks` smoke truncation) skips its `run()`/`clear_data()` cycle
+    entirely — calling `engine.run()` with zero newly-loaded data is not
+    exercised here.
+
+    Returns the updated `(last_tick_price, last_tick_ts_ns)` tuple (mirrors
+    the unchunked path's tracking of the day's final tick, used for the
+    end-of-replay synthetic close).
+    """
+    from nautilus_trader.model.identifiers import ClientId
+
+    from backend_nautilus.backtest.data_loader import DataLoader
+    from backend_nautilus.backtest.engine_runner import (
+        _RAW_L2_ENGINE_BATCH_MS,
+        add_depth_snapshots_window_to_engine,
+        iter_raw_l2_engine_batches,
+    )
+    from backend_nautilus.data.catalog_helpers import (
+        bars_from_df,
+        quotes_from_trade_ticks,
+        trade_ticks_from_df,
+    )
+
+    day_end_ms = day_start_ms + 86_400_000
+    sub_ms = _RAW_L2_ENGINE_BATCH_MS  # 20min — same grid iter_raw_l2() uses internally
+
+    # Bars need the FULL day to aggregate correctly (see docstring) — computed
+    # once, sliced by close ts_event below.
+    bars_day = bars_from_df(df, instrument)
+    depths_day = (
+        DataLoader(data_dir=str(data_dir)).load_depth(day_str, day_str, symbol=symbol)
+        if depth_active
+        else []
+    )
+    raw_l2_batches = (
+        iter_raw_l2_engine_batches(str(data_dir), symbol, day_str, day_str)
+        if raw_l2_active
+        else iter(())
+    )
+    client_id = ClientId("BINANCE")
+    ts_ms = df["timestamp"]
+
+    window_start_ms = day_start_ms
+    window_count = 0
+    _depth_fed_total = 0
+    while window_start_ms < day_end_ms:
+        window_count += 1
+        window_end_ms = min(window_start_ms + sub_ms, day_end_ms)
+        is_last_window = window_end_ms >= day_end_ms
+        window_start_ns = window_start_ms * 1_000_000
+        window_end_ns = window_end_ms * 1_000_000
+
+        lo = int(ts_ms.searchsorted(window_start_ms, side="left"))
+        # Last window: take every remaining df row — never drop a trailing
+        # tick to an off-by-one in the ms boundary math.
+        hi = len(df) if is_last_window else int(ts_ms.searchsorted(window_end_ms, side="left"))
+        df_window = df.iloc[lo:hi]
+
+        added_anything = False
+
+        if not df_window.empty:
+            ticks_window = trade_ticks_from_df(df_window, instrument)
+            if ticks_window:
+                last_tick_price = float(ticks_window[-1].price)
+                last_tick_ts_ns = int(ticks_window[-1].ts_event)
+                engine.add_data(ticks_window, sort=False)
+                added_anything = True
+                if feed_bracket_quotes:
+                    engine.add_data(
+                        quotes_from_trade_ticks(ticks_window, instrument), sort=False
+                    )
+
+        if is_last_window:
+            bars_window = [
+                b for b in bars_day if window_start_ns <= int(b.ts_event) <= window_end_ns
+            ]
+        else:
+            bars_window = [
+                b for b in bars_day if window_start_ns <= int(b.ts_event) < window_end_ns
+            ]
+        if bars_window:
+            engine.add_data(bars_window, sort=False)
+            added_anything = True
+
+        if depth_active:
+            n_depth = add_depth_snapshots_window_to_engine(
+                engine, depths_day, window_start_ns, window_end_ns,
+                inclusive_end=is_last_window,
+            )
+            _depth_fed_total += n_depth
+            added_anything = added_anything or n_depth > 0
+
+        if raw_l2_active:
+            batch = next(raw_l2_batches, None)
+            if batch:
+                engine.add_data(batch, client_id=client_id, sort=False)
+                added_anything = True
+
+        if added_anything:
+            engine.sort_data()
+            engine.run(streaming=True)
+            engine.clear_data()
+
+        window_start_ms = window_end_ms
+
+    if depth_active:
+        _depth_expected = len(depths_day)
+        if _depth_fed_total != _depth_expected:
+            raise RuntimeError(
+                f"[Nautilus] day {day_str}: depth-snapshot completeness check "
+                f"failed — fed {_depth_fed_total} of {_depth_expected} "
+                f"BucketedDepthSnapshot(s) across {window_count} sub-window(s). "
+                "A depth snapshot whose ts_init falls outside every "
+                "sub-window's [window_start, window_end) bound (e.g. recorder "
+                "clock skew placing it outside [day_start, day_end]) would "
+                "otherwise be silently dropped."
+            )
+
+    if raw_l2_active:
+        _residual = list(raw_l2_batches)
+        if _residual:
+            raise RuntimeError(
+                f"[Nautilus] day {day_str}: {len(_residual)} raw-L2 engine "
+                f"batch(es) left unconsumed after {window_count} sub-window(s) "
+                "— the sub-window grid and iter_raw_l2()'s internal 20min "
+                "grid drifted out of alignment (expected an exact 1:1 "
+                "correspondence)."
+            )
+
+    return last_tick_price, last_tick_ts_ns
+
+
 def _check_data_available(data_dir: str, symbol: str, days: list[tuple]) -> list[str]:
     """Return list of days that are missing aggTrades parquet files."""
     missing = []
@@ -1887,6 +2080,50 @@ def _abort_if_cache_depth_conflict(plan: Any, use_nautilus_cache: bool) -> None:
     sys.exit(1)
 
 
+def _abort_if_catalog_depth_conflict(
+    use_catalog: bool, depth_active: bool, raw_l2_active: bool
+) -> None:
+    """Fail-closed guard (JD round2 fix W5): `--use-catalog`'s day-loop is NOT
+    routed through `_run_day_chunked_by_subwindow()` — it still feeds a WHOLE
+    DAY of ticks/bars/depth/raw-L2 via one `engine.add_data()` call followed by
+    a single `engine.sort_data()` + `engine.run(streaming=True)` +
+    `engine.clear_data()` cycle (see the `if use_catalog:` branch above). For a
+    raw-L2/LayeringActor plan this reproduces the SAME empirically-measured
+    ~28GB/day engine-side accumulation the non-catalog loop's sub-window
+    chunking closes (JD round1 dayloop fix — see
+    `test_raw_l2_day_scale_load.py::TestListPathEngineFeedRAMBound`); for a
+    bucketed-depth plan the depth stream itself is cheap (5min-grain, ~288
+    rows/day) but the engine's own per-day accumulation is still unbounded for
+    the SAME reason `_run_day_chunked_by_subwindow`'s docstring documents.
+
+    Rather than silently leaving that OOM open on this less-common/
+    experimental lane (no raw-L2/layering testing goes through
+    `--use-catalog` — JD round1 dayloop fix's own scope note), abort loudly
+    with a clear operator error pointing at the default (non-catalog) path,
+    which IS chunked. See engram topic
+    "sdd/nautilus-l2-depth-feed-layering-pilot/jd-fix-round2-backtest".
+    """
+    if not use_catalog:
+        return
+    if not (depth_active or raw_l2_active):
+        return
+    print(
+        "\nError: --use-catalog does not support depth/raw-L2-dependent strategies.\n"
+        "  The --use-catalog day-loop still feeds a WHOLE DAY of ticks/bars/depth/\n"
+        "  raw-L2 data before a single run()/clear_data() cycle — for a\n"
+        "  ~1000-level/side book this reproduces the same multi-GB/day\n"
+        "  engine-side accumulation the default (non-catalog) day-loop's\n"
+        "  sub-window chunking closes (_run_day_chunked_by_subwindow). This is\n"
+        "  not yet ported to the catalog lane.\n"
+        "  Options:\n"
+        "    1. Drop --use-catalog and run the default (non-catalog) day-loop,\n"
+        "       which chunks depth/raw-L2 feeds into <=20min sub-windows\n"
+        "       automatically.\n"
+        "    2. Remove depth/raw-L2-dependent conditions from the strategy.\n"
+    )
+    sys.exit(1)
+
+
 def _abort_if_compat_drops_depth(plan: Any, dependency_plan_active: bool) -> None:
     """Fail-fast guard (PR4, B4): COMPAT mode (or a non-VALIDATED plan) must
     never silently drop depth actors.
@@ -2000,6 +2237,8 @@ def main() -> None:
 
     # ── Actor Planner Gate ────────────────────────────────────────────────────
     from backend_nautilus.backtest.actor_planner import (
+        RAW_L2_ACTORS,
+        _BUCKETED_DEPTH_ACTORS,
         PlannerMode,
         plan_for_strategies,
     )
@@ -2092,18 +2331,43 @@ def main() -> None:
         planner_mode != PlannerMode.COMPAT and plan.validation_status == "VALIDATED"
     )
 
-    # Depth feed gate (PR1, Task 1.3/1.4): true only when the dependency plan
-    # is the one actually driving actor construction (see
-    # `actor_plan=plan if dependency_plan_active else None` below) AND that
-    # plan contains at least one depth actor (DepthSnapshotActor/WallActor/
-    # StackingActor/ExhaustionActor). Computed once here so both run loops
-    # (catalog + non-catalog) share the identical predicate — feeding
-    # `feed_depth_for_day_if_active()` per day, never re-derived per loop.
+    # Depth feed gate (PR1, Task 1.3/1.4; split Phase 3, raw-L2 depth feed
+    # pilot): true only when the dependency plan is the one actually driving
+    # actor construction (see `actor_plan=plan if dependency_plan_active
+    # else None` below) AND that plan contains at least one BUCKETED depth
+    # actor (DepthSnapshotActor/WallActor/StackingActor/ExhaustionActor).
+    # Computed once here so both run loops (catalog + non-catalog) share the
+    # identical predicate — feeding `feed_depth_for_day_if_active()` per
+    # day, never re-derived per loop.
     #
-    # Uses `depth_actor_trust_tiers` (depth-only subset), NOT the general
-    # `actor_trust_tiers` — a changepoint-only plan must never activate the
-    # depth feed (Round-2 regression fix; see actor_planner.py docstring).
-    _depth_actor_active = dependency_plan_active and bool(plan.depth_actor_trust_tiers)
+    # `_BUCKETED_DEPTH_ACTORS` (= `DEPTH_ACTORS - RAW_L2_ACTORS`), NOT the
+    # general `depth_actor_trust_tiers`/`DEPTH_ACTORS` — a layering-only
+    # plan must never activate the BUCKETED feed (design "feed-routing
+    # split"; mirrors the Round-2 changepoint-only regression fix pattern
+    # one level down: general depth-tier membership is not the same
+    # question as "does THIS feed need to fire").
+    _depth_actor_active = dependency_plan_active and bool(
+        set(plan.actors) & _BUCKETED_DEPTH_ACTORS
+    )
+
+    # Raw-L2 feed gate (Phase 3, Task 3.2): the sibling predicate for the new
+    # per-price `RawL2Snapshot` feed — true only when the dependency plan is
+    # active AND it contains a `RAW_L2_ACTORS` member (currently
+    # `LayeringActor` only). Disjoint from `_depth_actor_active` by
+    # construction (`RAW_L2_ACTORS` and `_BUCKETED_DEPTH_ACTORS` partition
+    # `DEPTH_ACTORS`), so a layering-only plan feeds RawL2Snapshot and NEVER
+    # the bucketed snapshot, and vice versa for a dom/wall/stacking/
+    # exhaustion-only plan (HARD INVARIANT scenario (b)).
+    _raw_l2_actor_active = dependency_plan_active and bool(
+        set(plan.actors) & RAW_L2_ACTORS
+    )
+
+    # Fail-closed --use-catalog/depth guard (JD round2 fix W5) — must run
+    # BEFORE the catalog-vs-non-catalog branch below; the catalog lane is not
+    # chunked, so it must never silently run a heavy depth/raw-L2 backtest.
+    _abort_if_catalog_depth_conflict(
+        args.use_catalog, _depth_actor_active, _raw_l2_actor_active
+    )
 
     # Fail-fast COMPAT/non-VALIDATED depth-drop guard (PR4, B4) — must run
     # BEFORE any evaluation, cache or fresh Replay Nautilus alike.
@@ -2151,6 +2415,7 @@ def main() -> None:
         from backend_nautilus.backtest.engine_runner import (
             build_raw_actors_and_strategy,
             feed_depth_for_day_if_active,
+            feed_raw_l2_for_day_if_active,
         )
         from backend_nautilus.backtest.metrics import BacktestMetrics
         from backend_nautilus.registry.adapter import RegistryAdapter
@@ -2594,6 +2859,13 @@ def main() -> None:
                     symbol=args.symbol,
                     day_str=day_str,
                 )
+                feed_raw_l2_for_day_if_active(
+                    engine=engine,
+                    raw_l2_active=_raw_l2_actor_active,
+                    data_dir=args.data_dir,
+                    symbol=args.symbol,
+                    day_str=day_str,
+                )
                 engine.sort_data()
                 engine.run(streaming=True)
                 engine.clear_data()
@@ -2618,6 +2890,16 @@ def main() -> None:
     else:
         import pandas as pd
 
+        # JD round1 dayloop fix — CRITICAL 2 residual: only heavy depth/raw-L2
+        # backtests need engine-internal accumulation bounded BELOW a whole
+        # day (empirically ~28GB/day for a ~1000-level/side book, see engram
+        # topic "sdd/nautilus-l2-depth-feed-layering-pilot/jd-fix-round1-
+        # dayloop"). Every other strategy (no depth/raw-L2 actors in the
+        # plan) keeps the EXACT existing single add_data()+run()+clear_data()
+        # per-day code path below — untouched, byte-identical — so this fix
+        # carries zero behavior risk for the vast majority of backtests.
+        _chunk_heavy_feed_active = _depth_actor_active or _raw_l2_actor_active
+
         for day_idx, (day_str, replay_start_ms) in enumerate(days):
             agg_path = DATA_DIR / args.symbol / "aggTrades" / f"{day_str}.parquet"
 
@@ -2634,25 +2916,50 @@ def main() -> None:
 
             try:
                 trades_before = len(strat._sim.trade_history) if strat._sim is not None else len(strat.native_trade_history)
-                ticks = trade_ticks_from_df(df, instrument)
-                bars = bars_from_df(df, instrument)
-                if ticks:
-                    last_tick_price = float(ticks[-1].price)
-                    last_tick_ts_ns = int(ticks[-1].ts_event)
-                engine.add_data(ticks, sort=False)
-                if _feed_bracket_quotes and ticks:
-                    engine.add_data(quotes_from_trade_ticks(ticks, instrument), sort=False)
-                engine.add_data(bars, sort=False)
-                feed_depth_for_day_if_active(
-                    engine=engine,
-                    depth_active=_depth_actor_active,
-                    data_dir=args.data_dir,
-                    symbol=args.symbol,
-                    day_str=day_str,
-                )
-                engine.sort_data()
-                engine.run(streaming=True)
-                engine.clear_data()
+
+                if not _chunk_heavy_feed_active:
+                    # ── Unchanged path: single run()/clear_data() per day ──
+                    ticks = trade_ticks_from_df(df, instrument)
+                    bars = bars_from_df(df, instrument)
+                    if ticks:
+                        last_tick_price = float(ticks[-1].price)
+                        last_tick_ts_ns = int(ticks[-1].ts_event)
+                    engine.add_data(ticks, sort=False)
+                    if _feed_bracket_quotes and ticks:
+                        engine.add_data(quotes_from_trade_ticks(ticks, instrument), sort=False)
+                    engine.add_data(bars, sort=False)
+                    feed_depth_for_day_if_active(
+                        engine=engine,
+                        depth_active=_depth_actor_active,
+                        data_dir=args.data_dir,
+                        symbol=args.symbol,
+                        day_str=day_str,
+                    )
+                    feed_raw_l2_for_day_if_active(
+                        engine=engine,
+                        raw_l2_active=_raw_l2_actor_active,
+                        data_dir=args.data_dir,
+                        symbol=args.symbol,
+                        day_str=day_str,
+                    )
+                    engine.sort_data()
+                    engine.run(streaming=True)
+                    engine.clear_data()
+                else:
+                    last_tick_price, last_tick_ts_ns = _run_day_chunked_by_subwindow(
+                        engine=engine,
+                        instrument=instrument,
+                        df=df,
+                        day_str=day_str,
+                        day_start_ms=replay_start_ms,
+                        feed_bracket_quotes=_feed_bracket_quotes,
+                        depth_active=_depth_actor_active,
+                        raw_l2_active=_raw_l2_actor_active,
+                        data_dir=args.data_dir,
+                        symbol=args.symbol,
+                        last_tick_price=last_tick_price,
+                        last_tick_ts_ns=last_tick_ts_ns,
+                    )
 
             except Exception as exc:
                 print(f"[Nautilus] ERROR on day {day_str}: {exc}")
