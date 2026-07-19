@@ -59,6 +59,19 @@ const STALE_CONTEXT = {
   delta_z_bucket: null,
 }
 
+// spe-ui-explainers (freshness-tolerance fix) — a MILDLY stale book anchor:
+// the context still classifies normally (`degraded: false`), but discloses
+// the book-vintage warning fields.
+const BOOK_STALE_CONTEXT = {
+  ...FRESH_CONTEXT,
+  book_stale: true,
+  book_stale_days: 1,
+  book_source_date: '2026-07-16',
+  book_stale_note:
+    'Ancla de hace 1 día(s): Value Area del 2026-07-16, no del D-1 de hoy (2026-07-17). ' +
+    'El refresco diario la actualiza (~02:00 UTC). Los niveles pueden estar algo viejos.',
+}
+
 beforeEach(() => {
   // Prevent the real 15s poll interval from firing/leaking during tests —
   // the initial load already runs as a plain awaited fetch on mount.
@@ -851,6 +864,81 @@ describe('ScenarioBoard', () => {
       expect(panel).toHaveTextContent('ABOVE_PRIOR_VAH')
       expect(panel).toHaveTextContent(/tamaño de muestra/)
       expect(panel).toHaveTextContent(/Wilson 95/)
+    })
+  })
+
+  // spe-ui-explainers (freshness-tolerance usability fix) — a mildly-stale
+  // book anchor must WARN, not hide: the amber banner renders ALONGSIDE the
+  // scenario cards, distinct from the red hard-degraded/STALE empty state.
+  describe('spe-ui-explainers — book-vintage staleness warns instead of hiding', () => {
+    it('renders the amber warning banner AND the scenario cards when book_stale is true', async () => {
+      global.fetch = _mockFetch({
+        '/api/research/live/scenarios': {
+          body: {
+            context: BOOK_STALE_CONTEXT,
+            scenarios: [
+              {
+                cell_key: 'above_prior_vah__volume_z_high',
+                filters: { opening_context: 'ABOVE_PRIOR_VAH', volume_z_bucket: 'high' },
+                n: 120,
+                p_hat: 0.62,
+                ci: { low: 0.55, high: 0.68, method: 'wilson' },
+                status: 'OK',
+                confirmation: 'confirmed',
+                study_id: 'B',
+                study_version: 'v1',
+                data_range: '2025-01-01_2026-07-16',
+                book_id: 'B__2025-01-01_2026-07-16__abcd1234',
+              },
+            ],
+            disclaimer: 'read-only research tool',
+          },
+        },
+      })
+
+      render(<ScenarioBoard />)
+
+      const banner = await screen.findByTestId('live-context-book-stale-banner')
+      expect(banner).toHaveTextContent('Ancla de hace 1 día(s)')
+      expect(banner).toHaveTextContent('2026-07-16')
+      expect(banner).toHaveTextContent('2026-07-17')
+
+      // The scenario cards STILL render below the warning — the whole point
+      // of the fix is "warn, don't hide".
+      expect(screen.getByText('62,0%')).toBeInTheDocument()
+      expect(screen.queryByTestId('scenario-board-empty')).not.toBeInTheDocument()
+
+      // Must NOT show the hard-degraded/STALE badge — this is a different,
+      // milder honesty state.
+      expect(screen.queryByTestId('live-context-stale-badge')).not.toBeInTheDocument()
+      expect(screen.getByText('LIVE')).toBeInTheDocument()
+    })
+
+    it('does not render the warning banner when the book is exactly D-1 (fresh)', async () => {
+      global.fetch = _mockFetch({
+        '/api/research/live/scenarios': {
+          body: { context: FRESH_CONTEXT, scenarios: [], disclaimer: 'read-only research tool' },
+        },
+      })
+
+      render(<ScenarioBoard />)
+
+      await screen.findByTestId('live-context-strip')
+      expect(screen.queryByTestId('live-context-book-stale-banner')).not.toBeInTheDocument()
+    })
+
+    it('renders the empty state (never the warning banner) for the hard-degraded/STALE case', async () => {
+      global.fetch = _mockFetch({
+        '/api/research/live/scenarios': {
+          body: { context: STALE_CONTEXT, scenarios: [], disclaimer: 'read-only research tool' },
+        },
+      })
+
+      render(<ScenarioBoard />)
+
+      expect(await screen.findByTestId('live-context-stale-badge')).toBeInTheDocument()
+      expect(screen.getByTestId('scenario-board-empty')).toBeInTheDocument()
+      expect(screen.queryByTestId('live-context-book-stale-banner')).not.toBeInTheDocument()
     })
   })
 })

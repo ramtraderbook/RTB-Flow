@@ -669,6 +669,128 @@ def test_live_context_freshest_data_book_all_stale_still_degrades_honestly(clien
     assert "2026-05-31" in body["degraded_reason"]
 
 
+# ── Book-vintage freshness TOLERANCE (spe-ui-explainers usability fix) ──────
+#
+# A book's `live_prior_day_vp.source_date` MILDLY behind today's true D-1
+# (0 < stale_days <= LIVE_BOOK_MAX_STALE_DAYS) must no longer hard-degrade
+# the board to empty — the exact daily bug: right after UTC midnight (or
+# whenever the daily refresh hasn't finished/failed yet), the freshest book
+# on disk is 1 day behind, and the OLD equality check blanked the entire
+# board for hours every single day.
+
+def test_live_scenarios_mildly_stale_book_still_returns_scenarios_with_warning(client):
+    today_d1 = _today_expected_d1_str()
+    one_day_before_d1 = (
+        datetime.strptime(today_d1, "%Y-%m-%d") - timedelta(days=1)
+    ).strftime("%Y-%m-%d")
+
+    mildly_stale_book = _make_book(live_prior_day_vp=PriorDayVP(
+        vah=100.0, val=90.0, vpoc=95.0, source_date=one_day_before_d1,
+    ))
+    book_store.save_book(mildly_stale_book)
+
+    state = _fresh_live_state(opening_price=101.0, volume_z=1.2)
+    research_routes_mod.set_research_components(state)
+
+    resp = client.get("/api/research/live/scenarios")
+    assert resp.status_code == 200
+    body = resp.json()
+
+    # NOT hard-degraded: the context classifies normally.
+    assert body["context"]["degraded"] is False
+    assert body["context"]["opening_context"] == "ABOVE_PRIOR_VAH"
+    assert body["context"]["book_stale"] is True
+    assert body["context"]["book_stale_days"] == 1
+    assert body["context"]["book_source_date"] == one_day_before_d1
+    assert body["context"]["book_stale_note"]
+
+    # Scenarios still populate the board — the whole point of the fix.
+    cell_keys = {s["cell_key"] for s in body["scenarios"]}
+    assert "ABOVE_PRIOR_VAH::break_only_one_va_extreme" in cell_keys
+
+
+def test_live_context_mildly_stale_book_not_hard_degraded(client):
+    today_d1 = _today_expected_d1_str()
+    two_days_before_d1 = (
+        datetime.strptime(today_d1, "%Y-%m-%d") - timedelta(days=2)
+    ).strftime("%Y-%m-%d")
+
+    book_store.save_book(_make_book(live_prior_day_vp=PriorDayVP(
+        vah=100.0, val=90.0, vpoc=95.0, source_date=two_days_before_d1,
+    )))
+    state = _fresh_live_state(opening_price=101.0)
+    research_routes_mod.set_research_components(state)
+
+    resp = client.get("/api/research/live/context")
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["degraded"] is False
+    assert body["opening_context"] == "ABOVE_PRIOR_VAH"
+    assert body["book_stale"] is True
+    assert body["book_stale_days"] == 2
+    assert body["book_source_date"] == two_days_before_d1
+    assert "2 día" in body["book_stale_note"]
+
+
+def test_live_context_too_stale_book_degrades_to_empty(client):
+    """Beyond LIVE_BOOK_MAX_STALE_DAYS -> still hard-degrades honestly (the
+    months-old demo book case must correctly keep hiding)."""
+    book_store.save_book(_make_book(live_prior_day_vp=PriorDayVP(
+        vah=100.0, val=90.0, vpoc=95.0, source_date="2026-01-31",
+    )))
+    state = _fresh_live_state(opening_price=101.0)
+    research_routes_mod.set_research_components(state)
+
+    resp = client.get("/api/research/live/context")
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["degraded"] is True
+    assert body["opening_context"] is None
+    assert body["book_stale"] is False
+    assert body["book_stale_days"] is None
+
+    resp_scenarios = client.get("/api/research/live/scenarios")
+    assert resp_scenarios.status_code == 200
+    assert resp_scenarios.json()["scenarios"] == []
+
+
+def test_live_context_exact_d1_book_carries_no_staleness_flags(client):
+    book_store.save_book(_make_book())  # DEFAULT sentinel -> today's real D-1
+    state = _fresh_live_state(opening_price=101.0)
+    research_routes_mod.set_research_components(state)
+
+    resp = client.get("/api/research/live/context")
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["degraded"] is False
+    assert body["book_stale"] is False
+    assert body["book_stale_days"] is None
+    assert body["book_source_date"] is None
+    assert body["book_stale_note"] is None
+
+
+def test_live_context_ws_stale_still_hard_degrades_even_with_fresh_book(client):
+    """The SEPARATE hard-degrade for registry-stale/WS-reconnecting must stay
+    untouched by the book-vintage tolerance — a perfectly fresh (D-1) book
+    must not rescue it."""
+    book_store.save_book(_make_book())  # fresh D-1 book
+    freshness = MagicMock()
+    freshness.has_critical_stale.return_value = (True, ["aggTrade"])
+    state = SimpleNamespace(
+        symbol="btcusdt", last_price=101.0,
+        signal_engine=SimpleNamespace(freshness=freshness),
+        indicator_registry=MagicMock(), db=None,
+    )
+    research_routes_mod.set_research_components(state)
+
+    resp = client.get("/api/research/live/context")
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["degraded"] is True
+    assert "registry snapshot is stale" in body["degraded_reason"]
+    assert body["book_stale"] is False
+
+
 # ── POST /books/build (job dict, stubbed subprocess — no real venv/spawn) ──
 
 def test_build_book_returns_job_dict(client, monkeypatch: pytest.MonkeyPatch):

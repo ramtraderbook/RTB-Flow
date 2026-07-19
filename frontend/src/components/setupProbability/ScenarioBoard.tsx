@@ -50,6 +50,17 @@
  * "¿Cómo leo esto?" help panel (`./HelpPanel`), hidden by default. None of
  * this touches data/fetch/state — every addition reads fields the hooks
  * already normalize.
+ *
+ * spe-ui-explainers (freshness-tolerance usability fix) — a MILDLY stale
+ * book anchor (`context.book_stale`, `live_context.py::
+ * LIVE_BOOK_MAX_STALE_DAYS`) used to hard-degrade the ENTIRE board to empty
+ * every day from 00:00 UTC until the daily refresh finished, and any time
+ * it failed. Now the backend classifies normally and still returns
+ * scenarios in that case — this renders a prominent AMBER warning banner
+ * (`context.book_stale_note`, honest N-days-old disclosure) ABOVE the
+ * (still-rendered) scenario cards, visually distinct from the RED hard-
+ * degraded/STALE empty state below (`context.degraded`, unrelated live-DATA
+ * problem — registry stale/WS-reconnecting — which still blanks the board).
  */
 import { formatNumber } from '../../utils/format'
 import InsufficientDataBadge, { StatusPill } from './InsufficientDataBadge'
@@ -103,6 +114,24 @@ const styles = {
     letterSpacing: '0.04em',
   }),
   staleNote: { color: TEXT_MUTED, fontSize: 9, fontStyle: 'italic' as const },
+  // spe-ui-explainers (freshness-tolerance fix) — amber WARNING banner for a
+  // mildly-stale book anchor, deliberately distinct from the RED hard-
+  // degraded/STALE empty state (`contextStrip`'s `badge(WARNING)` used for
+  // the degraded case reuses the same token color but a different shape —
+  // this is a full-width bordered banner, not an inline pill, so the two
+  // honesty states are never visually confusable).
+  bookStaleBanner: {
+    display: 'flex',
+    alignItems: 'center' as const,
+    gap: 8,
+    padding: '8px 10px',
+    border: `1px solid ${WARNING}`,
+    borderRadius: 6,
+    background: 'rgba(245,158,11,0.10)',
+    fontSize: 11,
+    color: TEXT_PRIMARY,
+  },
+  bookStaleIcon: { color: WARNING, fontWeight: 'bold' as const, fontSize: 13 },
   scopeNote: { color: TEXT_MUTED, fontSize: 9, fontStyle: 'italic' as const, marginTop: -2 },
   grid: { display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(260px, 1fr))', gap: 10 },
   card: (dim: boolean) => ({
@@ -541,6 +570,19 @@ export default function ScenarioBoard() {
           ⟳ Actualizar
         </button>
       </div>
+
+      {/* spe-ui-explainers (freshness-tolerance fix) — mild book-vintage
+          staleness WARNS instead of hiding: the scenarios below still
+          render normally, this banner just discloses the anchor is N days
+          old. Only shown when NOT hard-degraded (a hard-degraded context
+          never carries `book_stale`, but the guard is explicit for
+          clarity/robustness). */}
+      {context && !context.degraded && context.book_stale && (
+        <div style={styles.bookStaleBanner} role="alert" data-testid="live-context-book-stale-banner">
+          <span style={styles.bookStaleIcon} aria-hidden="true">⚠</span>
+          <span>{context.book_stale_note || `Ancla de hace ${context.book_stale_days ?? '?'} día(s).`}</span>
+        </div>
+      )}
 
       {/* spe-ui-explainers — collapsible help, hidden by default (non-invasive). */}
       <HelpPanel testIdPrefix="scenario-board" />

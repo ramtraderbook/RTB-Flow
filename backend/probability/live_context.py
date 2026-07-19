@@ -110,6 +110,19 @@ UTC-day-open snapshot (see module docstring)."""
 CONFIRMATION_PENDING = "confirmation-pending"
 CONFIRMATION_CONFIRMED = "confirmed"
 
+# spe-ui-explainers (freshness-tolerance fix) — how many calendar days a
+# book's `live_prior_day_vp.source_date` may lag today's true D-1 before the
+# live board hard-degrades to empty. A book anchored 0 < stale_days <=
+# LIVE_BOOK_MAX_STALE_DAYS is still USEFUL (a 1-2-day-old prior-day Value
+# Area is a perfectly serviceable anchor) so it is surfaced WITH an honest
+# warning instead of being hidden; only beyond this tolerance (or a
+# malformed/future `source_date`) does the board degrade to empty. See
+# module docstring / `classify_live_context` for the full rationale — this
+# was previously a hard `== expected D-1` equality check that blanked the
+# board every day from 00:00 UTC until the daily refresh finished, and any
+# time the refresh failed outright.
+LIVE_BOOK_MAX_STALE_DAYS = 7
+
 
 def _safe_float(value: Any) -> float | None:
     if value is None:
@@ -162,6 +175,17 @@ class LiveContext:
     # degrade — never a guess).
     on_precondition: str | None
     va_precondition: str | None
+    # spe-ui-explainers (freshness-tolerance fix) — MILD book-vintage
+    # staleness (0 < stale_days <= LIVE_BOOK_MAX_STALE_DAYS) no longer hard-
+    # degrades the board; instead these fields honestly disclose the vintage
+    # so the frontend can render a warning banner ON TOP of the (still
+    # rendered) scenarios. All `False`/`None` when the book is exactly
+    # today's D-1, or when the context is hard-degraded for any reason
+    # (registry-stale, no book, too-stale book, etc — see `_degraded`).
+    book_stale: bool
+    book_stale_days: int | None
+    book_source_date: str | None
+    book_stale_note: str | None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -190,6 +214,10 @@ class LiveContext:
             "opening_type": self.opening_type,
             "on_precondition": self.on_precondition,
             "va_precondition": self.va_precondition,
+            "book_stale": self.book_stale,
+            "book_stale_days": self.book_stale_days,
+            "book_source_date": self.book_source_date,
+            "book_stale_note": self.book_stale_note,
         }
 
 
@@ -220,6 +248,10 @@ def _degraded(symbol: str, reason: str) -> LiveContext:
         opening_type=None,
         on_precondition=None,
         va_precondition=None,
+        book_stale=False,
+        book_stale_days=None,
+        book_source_date=None,
+        book_stale_note=None,
     )
 
 
@@ -247,6 +279,19 @@ def _expected_prior_day_str(now_ms: int) -> str:
     relative to `now_ms` — used to detect a STALE book (JD Round 1 FIX 1)."""
     prior_day_start_ms = utc_day_start_ms(now_ms) - DAY_MS
     return datetime.fromtimestamp(prior_day_start_ms / 1000, tz=timezone.utc).strftime("%Y-%m-%d")
+
+
+def _days_between(later: str, earlier: str) -> int | None:
+    """Calendar days between two `YYYY-MM-DD` strings (`later - earlier`).
+    `None` if either fails to parse — the caller treats an unparseable
+    difference as the conservative "too stale" path rather than crashing or
+    guessing (spe-ui-explainers freshness-tolerance fix)."""
+    try:
+        d_later = datetime.strptime(later, "%Y-%m-%d").date()
+        d_earlier = datetime.strptime(earlier, "%Y-%m-%d").date()
+    except (TypeError, ValueError):
+        return None
+    return (d_later - d_earlier).days
 
 
 def select_freshest_data_book(
@@ -315,9 +360,23 @@ def classify_live_context(
     registry's still-forming `vah_1D`/`val_1D`/`vpoc_1D`). Degrades honestly
     (never guesses) when the registry snapshot is stale/WS-reconnecting,
     when no price is available, when no book with a resolvable
-    `live_prior_day_vp` exists, or when that book's prior-day VA is STALE
-    (its `source_date` isn't actually today's D-1 — spec.md "Live Scenario
-    Classification and Freshness", "Stale registry degrades honestly")."""
+    `live_prior_day_vp` exists, or when that book's prior-day VA is TOO
+    stale (more than `LIVE_BOOK_MAX_STALE_DAYS` behind today's true D-1 —
+    spec.md "Live Scenario Classification and Freshness", "Stale registry
+    degrades honestly").
+
+    spe-ui-explainers (freshness-tolerance fix): a book whose `source_date`
+    is MILDLY behind D-1 (0 < stale_days <= `LIVE_BOOK_MAX_STALE_DAYS`) is
+    NOT hard-degraded anymore — a 1-2-day-old prior-day Value Area is still a
+    perfectly useful anchor, and hard-degrading here used to blank the whole
+    live board every day from 00:00 UTC until the daily refresh finished
+    (and any time the refresh failed outright). Instead the classification
+    proceeds normally and the returned `LiveContext` carries `book_stale`/
+    `book_stale_days`/`book_source_date`/`book_stale_note` so the frontend
+    can render an honest WARNING banner alongside the (still-rendered)
+    scenarios. This is entirely separate from the `is_stale` (registry
+    snapshot / WS-reconnecting) hard-degrade above, which is a live-DATA
+    problem, not a book-vintage one, and is unaffected by this tolerance."""
     if is_stale:
         return _degraded(symbol, "registry snapshot is stale or WS is reconnecting")
 
@@ -339,14 +398,36 @@ def classify_live_context(
     live_vp = prior_day_book.live_prior_day_vp
     resolved_now_ms = int(_time.time() * 1000) if now_ms is None else now_ms
     expected_prior_date = _expected_prior_day_str(resolved_now_ms)
+
+    book_stale = False
+    book_stale_days: int | None = None
+    book_source_date: str | None = None
+    book_stale_note: str | None = None
+
     if live_vp.source_date != expected_prior_date:
-        return _degraded(
-            symbol,
-            f"latest Probability Book's prior-day Value Area is stale "
-            f"(book_id={prior_day_book.book_id!r} dated {live_vp.source_date!r}, "
-            f"expected D-1={expected_prior_date!r} for today) — refresh the "
-            "book (scripts/refresh_probability_books.py) before trusting "
-            "the live Scenario Board",
+        stale_days = _days_between(expected_prior_date, live_vp.source_date)
+        # `stale_days is None` -> unparseable date; `<= 0` -> the book's
+        # source_date is somehow AT/AFTER today's D-1 despite the inequality
+        # above (can't happen with valid inputs, but a malformed/future date
+        # is not something to guess about) — both hard-degrade, same as
+        # exceeding the tolerance.
+        if stale_days is None or stale_days <= 0 or stale_days > LIVE_BOOK_MAX_STALE_DAYS:
+            return _degraded(
+                symbol,
+                f"latest Probability Book's prior-day Value Area is too stale "
+                f"(book_id={prior_day_book.book_id!r} dated {live_vp.source_date!r}, "
+                f"expected D-1={expected_prior_date!r} for today, "
+                f"tolerance={LIVE_BOOK_MAX_STALE_DAYS}d) — refresh the book "
+                "(scripts/refresh_probability_books.py) before trusting the "
+                "live Scenario Board",
+            )
+        book_stale = True
+        book_stale_days = stale_days
+        book_source_date = live_vp.source_date
+        book_stale_note = (
+            f"Ancla de hace {stale_days} día(s): Value Area del {live_vp.source_date}, "
+            f"no del D-1 de hoy ({expected_prior_date}). El refresco diario la "
+            "actualiza (~02:00 UTC). Los niveles pueden estar algo viejos."
         )
 
     prior_vah = _safe_float(live_vp.vah)
@@ -434,6 +515,10 @@ def classify_live_context(
         opening_type=None,
         on_precondition=on_precondition,
         va_precondition=va_precondition,
+        book_stale=book_stale,
+        book_stale_days=book_stale_days,
+        book_source_date=book_source_date,
+        book_stale_note=book_stale_note,
     )
 
 
