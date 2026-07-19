@@ -38,12 +38,36 @@
  * `DynamicProbabilityCard` gets a `DynamicShiftBars` two-bar viz UNDER its
  * existing "Sin condicionar: X% -> Y%" text line (reinforcing, not
  * replacing it).
+ *
+ * spe-ui-explainers — EXPLANATORY DETAIL only, no functional change: (1)
+ * every `ScenarioCard` now shows the OUTCOME it measures as a subtitle
+ * (previously only the opening CONTEXT — the card title — was visible, so
+ * two cards sharing a title but measuring different outcomes were
+ * indistinguishable) plus a one-line plain-language interpretation; (2)
+ * every `DynamicProbabilityCard` gets a plain-language interpretation line
+ * under its existing shift; (3) `title=` tooltips on the context term, the
+ * outcome term, P̂/N/CI and the confirmation label; (4) a collapsible
+ * "¿Cómo leo esto?" help panel (`./HelpPanel`), hidden by default. None of
+ * this touches data/fetch/state — every addition reads fields the hooks
+ * already normalize.
+ *
+ * spe-ui-explainers (freshness-tolerance usability fix) — a MILDLY stale
+ * book anchor (`context.book_stale`, `live_context.py::
+ * LIVE_BOOK_MAX_STALE_DAYS`) used to hard-degrade the ENTIRE board to empty
+ * every day from 00:00 UTC until the daily refresh finished, and any time
+ * it failed. Now the backend classifies normally and still returns
+ * scenarios in that case — this renders a prominent AMBER warning banner
+ * (`context.book_stale_note`, honest N-days-old disclosure) ABOVE the
+ * (still-rendered) scenario cards, visually distinct from the RED hard-
+ * degraded/STALE empty state below (`context.degraded`, unrelated live-DATA
+ * problem — registry stale/WS-reconnecting — which still blanks the board).
  */
 import { formatNumber } from '../../utils/format'
 import InsufficientDataBadge, { StatusPill } from './InsufficientDataBadge'
-import { outcomeLabel, preconditionBadgeLabel, preconditionLabel } from './conditionalLabels'
+import { openingContextDescription, outcomeLabel, preconditionBadgeLabel, preconditionLabel } from './conditionalLabels'
 import ProbabilityCIBar, { formatProbability } from './charts/ProbabilityCIBar'
 import DynamicShiftBars from './charts/DynamicShiftBars'
+import HelpPanel from './HelpPanel'
 import {
   useLiveScenarios,
   type ConditionalCell,
@@ -90,6 +114,24 @@ const styles = {
     letterSpacing: '0.04em',
   }),
   staleNote: { color: TEXT_MUTED, fontSize: 9, fontStyle: 'italic' as const },
+  // spe-ui-explainers (freshness-tolerance fix) — amber WARNING banner for a
+  // mildly-stale book anchor, deliberately distinct from the RED hard-
+  // degraded/STALE empty state (`contextStrip`'s `badge(WARNING)` used for
+  // the degraded case reuses the same token color but a different shape —
+  // this is a full-width bordered banner, not an inline pill, so the two
+  // honesty states are never visually confusable).
+  bookStaleBanner: {
+    display: 'flex',
+    alignItems: 'center' as const,
+    gap: 8,
+    padding: '8px 10px',
+    border: `1px solid ${WARNING}`,
+    borderRadius: 6,
+    background: 'rgba(245,158,11,0.10)',
+    fontSize: 11,
+    color: TEXT_PRIMARY,
+  },
+  bookStaleIcon: { color: WARNING, fontWeight: 'bold' as const, fontSize: 13 },
   scopeNote: { color: TEXT_MUTED, fontSize: 9, fontStyle: 'italic' as const, marginTop: -2 },
   grid: { display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(260px, 1fr))', gap: 10 },
   card: (dim: boolean) => ({
@@ -99,7 +141,14 @@ const styles = {
     opacity: dim ? 0.65 : 1,
   }),
   cardHeader: { display: 'flex', justifyContent: 'space-between' as const, alignItems: 'flex-start' as const, gap: 8 },
+  cardTitleGroup: { display: 'flex', flexDirection: 'column' as const, gap: 2 },
   setupText: { color: TEXT_PRIMARY, fontSize: 11, fontWeight: 'bold' as const, lineHeight: 1.4 },
+  // spe-ui-explainers — the OUTCOME this card measures, distinct from the
+  // context title above it (the bug from user feedback: three cards
+  // titled "ABOVE PRIOR VAH" with different %, no visible label for WHICH
+  // outcome each one measures).
+  outcomeSubtitle: { color: ACCENT, fontSize: 10, fontStyle: 'italic' as const, lineHeight: 1.3 },
+  interpretationLine: { color: TEXT_SECONDARY, fontSize: 10, marginTop: 6, lineHeight: 1.5 },
   pHat: { fontSize: 24, fontWeight: 'bold' as const, color: TEXT_PRIMARY, fontFamily: MONO, marginTop: 6 },
   meta: { color: TEXT_MUTED, fontSize: 10, marginTop: 2 },
   ciLine: { color: TEXT_SECONDARY, fontSize: 10, marginTop: 4, fontFamily: MONO },
@@ -156,6 +205,8 @@ const styles = {
     letterSpacing: '0.04em',
   },
   basisDisclosure: { color: TEXT_MUTED, fontSize: 9, fontStyle: 'italic' as const },
+  // spe-ui-explainers
+  dynamicInterpretationLine: { color: TEXT_MUTED, fontSize: 10, marginTop: 6, lineHeight: 1.5, fontStyle: 'italic' as const },
 }
 
 function formatBucket(b: string | null | undefined): string {
@@ -173,12 +224,40 @@ function ConfirmationMeter({ confirmation }: { confirmation?: string | null }) {
   const confirmed = confirmation === 'confirmed'
   const color = confirmed ? POSITIVE : NEUTRAL
   const label = confirmed ? 'confirmado (filtro de volumen/delta en línea)' : 'pendiente de confirmación'
+  const title = confirmed
+    ? 'La celda estratificada coincide con el bucket de volumen/delta en vivo actual.'
+    : 'Pendiente de confirmación: todavía no se comprobó ese estrato (volumen/delta) contra el contexto en vivo.'
   return (
-    <div style={styles.confirmMeter}>
+    <div style={styles.confirmMeter} title={title}>
       <span style={styles.dot(color)} aria-hidden="true" />
       <span style={{ color: TEXT_SECONDARY }}>{label}</span>
     </div>
   )
+}
+
+/** spe-ui-explainers — plain-language read of a base scenario card, e.g.
+ * "De las 538 aperturas históricas ABOVE PRIOR VAH, en 33,3% rompió ambos
+ * extremos de la VA." `null` (never fabricated) when there's no honest P̂
+ * or outcome to describe yet. */
+function scenarioInterpretationLine(entry: LiveScenarioEntry): string | null {
+  if (entry.status === 'INSUFFICIENT_DATA' || entry.p_hat == null || !entry.outcome_key) return null
+  const contextRaw = entry.filters?.opening_context
+  const contextText = contextRaw ? String(contextRaw).replace(/_/g, ' ') : entry.cell_key
+  return `De las ${formatNumber(entry.n, 0)} aperturas históricas ${contextText}, en ${formatProbability(entry.p_hat)} ${outcomeLabel(entry.outcome_key)}.`
+}
+
+/** spe-ui-explainers — plain-language read of a dynamic/sequential shift,
+ * e.g. "Al abrir, P(romper VAL) = 63,5%. Como HOY ya rompió el VAH, esa
+ * probabilidad se actualiza a 37,1%." `null` (never fabricated) when there
+ * is no honest unconditional base or the conditional cell itself has no P̂
+ * yet. */
+function dynamicInterpretationLine(cond: ConditionalCell): string | null {
+  const unconditional = cond.unconditional
+  if (!unconditional || unconditional.p_hat == null || cond.p_hat == null || cond.status === 'INSUFFICIENT_DATA') {
+    return null
+  }
+  const outcome = outcomeLabel(cond.outcome_key)
+  return `Al abrir, P(${outcome}) = ${formatProbability(unconditional.p_hat)}. Como HOY ${preconditionLabel(cond.precondition)}, esa probabilidad se actualiza a ${formatProbability(cond.p_hat)}.`
 }
 
 interface DynamicProbabilityItem {
@@ -274,6 +353,15 @@ function DynamicProbabilityCard({ item }: { item: DynamicProbabilityItem }) {
         condLabel={outcomeLabel(cond.outcome_key)}
       />
 
+      {/* spe-ui-explainers — plain-language read of the shift above; `null`
+          (nothing rendered) whenever the honest inputs it needs aren't
+          available, same honesty discipline as the rest of this card. */}
+      {dynamicInterpretationLine(cond) && (
+        <div style={styles.dynamicInterpretationLine} data-testid={`dynamic-interpretation-${cond.cell_key}`}>
+          {dynamicInterpretationLine(cond)}
+        </div>
+      )}
+
       <div style={styles.meta}>
         {studyId} · {studyVersion} · {dataRange}
       </div>
@@ -283,11 +371,33 @@ function DynamicProbabilityCard({ item }: { item: DynamicProbabilityItem }) {
 
 function ScenarioCard({ entry }: { entry: LiveScenarioEntry }) {
   const insufficient = entry.status === 'INSUFFICIENT_DATA'
+  const contextRaw = entry.filters?.opening_context
+  const hasOutcome = Boolean(entry.outcome_key)
+  const interpretation = scenarioInterpretationLine(entry)
 
   return (
     <div className="bg-panel" style={styles.card(insufficient)} data-testid={`scenario-card-${entry.cell_key}`}>
       <div style={styles.cardHeader}>
-        <span style={styles.setupText}>{setupTextFor(entry)}</span>
+        <div style={styles.cardTitleGroup}>
+          <span
+            style={styles.setupText}
+            title={contextRaw ? `Contexto de apertura: ${openingContextDescription(String(contextRaw))}` : undefined}
+          >
+            {setupTextFor(entry)}
+          </span>
+          {/* spe-ui-explainers — the OUTCOME this card measures. Previously
+              missing: cards sharing the same context title (opening TYPE)
+              but measuring different outcomes were indistinguishable. */}
+          {hasOutcome && (
+            <span
+              style={styles.outcomeSubtitle}
+              title="Resultado que mide esta tarjeta (outcome) — distinto del contexto de apertura del título de arriba"
+              data-testid={`scenario-outcome-${entry.cell_key}`}
+            >
+              {outcomeLabel(entry.outcome_key)}
+            </span>
+          )}
+        </div>
         <StatusPill status={entry.status} />
       </div>
 
@@ -297,7 +407,10 @@ function ScenarioCard({ entry }: { entry: LiveScenarioEntry }) {
         </div>
       ) : (
         <>
-          <div style={{ marginTop: 6 }}>
+          <div
+            style={{ marginTop: 6 }}
+            title="P̂ — frecuencia empírica observada (proporción histórica de veces que ocurrió el resultado), con el intervalo de confianza Wilson 95% dibujado como whisker"
+          >
             <ProbabilityCIBar
               compact
               pHat={entry.p_hat}
@@ -308,11 +421,21 @@ function ScenarioCard({ entry }: { entry: LiveScenarioEntry }) {
               label={setupTextFor(entry)}
             />
           </div>
-          <div style={styles.meta}>N = {formatNumber(entry.n, 0)}</div>
-          <div style={styles.ciLine}>
+          <div style={styles.meta} title="N — tamaño de muestra: cantidad de eventos históricos evaluados para esta celda">
+            N = {formatNumber(entry.n, 0)}
+          </div>
+          <div
+            style={styles.ciLine}
+            title="CI — intervalo de confianza Wilson 95%: rango donde probablemente cae la verdadera proporción, dado N"
+          >
             CI [{formatProbability(entry.ci_low)} – {formatProbability(entry.ci_high)}]
             {entry.ci_method && <span style={{ color: TEXT_MUTED }}> ({entry.ci_method})</span>}
           </div>
+          {interpretation && (
+            <div style={styles.interpretationLine} data-testid={`scenario-interpretation-${entry.cell_key}`}>
+              {interpretation}
+            </div>
+          )}
         </>
       )}
 
@@ -447,6 +570,22 @@ export default function ScenarioBoard() {
           ⟳ Actualizar
         </button>
       </div>
+
+      {/* spe-ui-explainers (freshness-tolerance fix) — mild book-vintage
+          staleness WARNS instead of hiding: the scenarios below still
+          render normally, this banner just discloses the anchor is N days
+          old. Only shown when NOT hard-degraded (a hard-degraded context
+          never carries `book_stale`, but the guard is explicit for
+          clarity/robustness). */}
+      {context && !context.degraded && context.book_stale && (
+        <div style={styles.bookStaleBanner} role="alert" data-testid="live-context-book-stale-banner">
+          <span style={styles.bookStaleIcon} aria-hidden="true">⚠</span>
+          <span>{context.book_stale_note || `Ancla de hace ${context.book_stale_days ?? '?'} día(s).`}</span>
+        </div>
+      )}
+
+      {/* spe-ui-explainers — collapsible help, hidden by default (non-invasive). */}
+      <HelpPanel testIdPrefix="scenario-board" />
 
       {context && context.on_basis && (
         <div style={styles.basisDisclosure} data-testid="live-context-on-basis-note">

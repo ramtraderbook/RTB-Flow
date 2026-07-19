@@ -78,6 +78,33 @@ export function outcomeLabel(outcomeKey?: string | null): string {
   return OUTCOME_LABELS[outcomeKey] ?? outcomeKey.replace(/_/g, ' ')
 }
 
+// spe-ui-explainers — plain-language descriptions of the OPENING CONTEXT a
+// Scenario Board card's title names (e.g. "ABOVE_PRIOR_VAH"), used as a
+// hover tooltip so a trader doesn't have to decode the raw enum by eye.
+// Distinct from OUTCOME_LABELS above: a context is WHERE price opened, an
+// outcome is WHAT the card measures — this module already keeps them
+// separate constants (see conditionalOutcomeLabel docstring below).
+const OPENING_CONTEXT_DESCRIPTIONS: Record<string, string> = {
+  ABOVE_PRIOR_VAH: 'abrió por encima del VAH previo (arriba del área de valor)',
+  BELOW_PRIOR_VAL: 'abrió por debajo del VAL previo (abajo del área de valor)',
+  INSIDE_PRIOR_VA: 'abrió dentro del área de valor previa (entre VAL y VAH)',
+  INSIDE_PRIOR_RANGE: 'abrió dentro del rango del día previo, pero fuera del área de valor',
+  ABOVE_ONH: 'abrió por encima del máximo de la sesión nocturna (ONH)',
+  BELOW_ONL: 'abrió por debajo del mínimo de la sesión nocturna (ONL)',
+  INSIDE_ON_RANGE: 'abrió dentro del rango de la sesión nocturna (entre ONL y ONH)',
+  GAP_UP: 'abrió con gap alcista respecto al cierre del día previo',
+  GAP_DOWN: 'abrió con gap bajista respecto al cierre del día previo',
+  NO_GAP: 'abrió sin gap respecto al cierre del día previo',
+}
+
+/** Hover-tooltip text for a card's opening-context title — e.g. "abrió por
+ * encima del VAH previo...". Unknown/future contexts degrade to a lightly-
+ * humanized version of the raw key (never blank, never throws). */
+export function openingContextDescription(context?: string | null): string {
+  if (!context) return '—'
+  return OPENING_CONTEXT_DESCRIPTIONS[context] ?? context.replace(/_/g, ' ').toLowerCase()
+}
+
 /** `cell_key` convention (`stats/conditional.py`):
  * `f"{context}|{precondition}::{outcome_key}"` — the literal `|` makes a
  * conditional cell visually unmistakable from a base one (base cell_keys

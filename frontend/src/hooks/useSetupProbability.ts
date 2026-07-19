@@ -217,6 +217,18 @@ export interface LiveContext {
   // live Initial Balance tracker.
   on_precondition: string | null
   va_precondition: string | null
+  // spe-ui-explainers (freshness-tolerance fix) — MILD book-vintage
+  // staleness (`live_context.py::LIVE_BOOK_MAX_STALE_DAYS`, default 7 days)
+  // no longer hard-degrades `degraded` to `true`: the board still classifies
+  // normally and returns scenarios, but discloses the anchor's vintage so
+  // the UI can render an honest warning instead of silently presenting a
+  // 1-2-day-old Value Area as if it were today's true D-1. All `false`/
+  // `null` when the book IS exactly today's D-1, or whenever `degraded` is
+  // `true` (a hard-degraded context never carries a partial book vintage).
+  book_stale: boolean
+  book_stale_days: number | null
+  book_source_date: string | null
+  book_stale_note: string | null
 }
 
 export interface LiveScenarioEntry extends NormalizedCell {

@@ -97,3 +97,32 @@ def test_a_new_book_id_does_not_disturb_a_prior_one(tmp_path) -> None:
     assert load_book("B", book_1.book_id, root=tmp_path).to_dict() == book_1.to_dict()
     assert load_book("B", book_2.book_id, root=tmp_path).to_dict() == book_2.to_dict()
     assert sorted(list_books("B", root=tmp_path)) == sorted([book_1.book_id, book_2.book_id])
+
+
+# ── JD B4 (spe-ui-explainers Judgment Day): atomic write ────────────────
+
+def test_save_book_never_leaves_a_temp_file_behind(tmp_path) -> None:
+    """`save_book` writes to a temp file then renames into place — after a
+    successful save, no stray `.tmp` file should remain in the book
+    directory."""
+    book = _make_book()
+    path = save_book(book, root=tmp_path)
+    assert path.exists()
+
+    leftovers = list(path.parent.glob("*.tmp"))
+    assert leftovers == [], f"atomic write left stray temp file(s): {leftovers}"
+
+
+def test_save_book_final_file_is_never_partially_written(tmp_path) -> None:
+    """The book directory must only ever contain the final, fully-written
+    JSON file for a given book_id — never an intermediate/partial one a
+    concurrent reader could observe (the atomicity `os.replace` guarantees)."""
+    book = _make_book()
+    path = save_book(book, root=tmp_path)
+
+    # A reader must always see EITHER the complete file or nothing — never a
+    # truncated fragment. Round-tripping through `load_book` (full JSON
+    # parse + dataclass reconstruction) is the strongest available proof
+    # the bytes on disk are exactly what `_serialize` produced.
+    assert load_book("B", book.book_id, root=tmp_path).to_dict() == book.to_dict()
+    assert path.read_text(encoding="utf-8").endswith("\n")

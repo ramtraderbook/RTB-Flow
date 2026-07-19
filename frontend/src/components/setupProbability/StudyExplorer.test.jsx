@@ -317,3 +317,35 @@ describe('StudyExplorer — spe-ui-upgrade FRONT 2 data-viz', () => {
     expect(comparison).toHaveTextContent('40,0%')
   })
 })
+
+// spe-ui-explainers — explanatory detail: a human-readable study summary
+// next to the picker, plus a shared "¿Cómo leo esto?" help panel (ADDITIONAL
+// to the existing "¿Qué es P̂/N/CI?" legend, which stays unchanged).
+describe('StudyExplorer — spe-ui-explainers', () => {
+  it('shows a concise Spanish summary of the selected study', async () => {
+    global.fetch = _mockFetch(mockRoutes())
+    render(<StudyExplorer />)
+
+    const summary = await screen.findByTestId('study-explorer-study-summary')
+    expect(summary).toHaveTextContent(/Área de Valor del día previo/)
+  })
+
+  it('renders the "¿Cómo leo esto?" help panel hidden by default and toggles it open with the glossary', async () => {
+    global.fetch = _mockFetch(mockRoutes())
+    render(<StudyExplorer />)
+
+    await waitFor(() => expect(screen.getByTestId('study-explorer-base-section')).toBeInTheDocument())
+    expect(screen.queryByTestId('study-explorer-help-panel')).not.toBeInTheDocument()
+
+    const user = userEvent.setup()
+    await user.click(screen.getByTestId('study-explorer-help-toggle'))
+
+    const panel = screen.getByTestId('study-explorer-help-panel')
+    expect(panel).toHaveTextContent('ABOVE_PRIOR_VAH')
+    expect(panel).toHaveTextContent(/tamaño de muestra/)
+    expect(panel).toHaveTextContent(/Wilson 95/)
+
+    // Existing focused legend is untouched — both can coexist.
+    expect(screen.queryByTestId('study-explorer-legend')).not.toBeInTheDocument()
+  })
+})

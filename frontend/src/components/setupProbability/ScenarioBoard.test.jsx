@@ -59,6 +59,19 @@ const STALE_CONTEXT = {
   delta_z_bucket: null,
 }
 
+// spe-ui-explainers (freshness-tolerance fix) — a MILDLY stale book anchor:
+// the context still classifies normally (`degraded: false`), but discloses
+// the book-vintage warning fields.
+const BOOK_STALE_CONTEXT = {
+  ...FRESH_CONTEXT,
+  book_stale: true,
+  book_stale_days: 1,
+  book_source_date: '2026-07-16',
+  book_stale_note:
+    'Ancla de hace 1 día(s): Value Area del 2026-07-16, no del D-1 de hoy (2026-07-17). ' +
+    'El refresco diario la actualiza (~02:00 UTC). Los niveles pueden estar algo viejos.',
+}
+
 beforeEach(() => {
   // Prevent the real 15s poll interval from firing/leaking during tests —
   // the initial load already runs as a plain awaited fetch on mount.
@@ -696,6 +709,236 @@ describe('ScenarioBoard', () => {
       const shift = dynamicCard.querySelector('[data-testid="dynamic-shift-bars"]')
       expect(shift).toBeInTheDocument()
       expect(dynamicCard.querySelector('[data-testid="dynamic-shift-arrow"]')).toHaveTextContent('sube')
+    })
+  })
+
+  // spe-ui-explainers — explanatory detail: outcome subtitle, plain-language
+  // interpretation lines, and the collapsible help panel. Non-invasive (help
+  // panel hidden by default) and purely additive (no data/fetch change).
+  describe('spe-ui-explainers', () => {
+    it('renders the OUTCOME as a subtitle, distinct from the context title, on a base scenario card', async () => {
+      global.fetch = _mockFetch({
+        '/api/research/live/scenarios': {
+          body: {
+            context: FRESH_CONTEXT,
+            scenarios: [
+              {
+                cell_key: 'ABOVE_PRIOR_VAH::break_both',
+                filters: { opening_context: 'ABOVE_PRIOR_VAH', outcome_key: 'break_both' },
+                n: 538,
+                p_hat: 0.333,
+                ci: { low: 0.29, high: 0.38, method: 'wilson' },
+                status: 'OK',
+                confirmation: 'confirmed',
+                study_id: 'B',
+                study_version: 'v1',
+                data_range: '2025-01-01_2026-06-30',
+                book_id: 'B__2025-01-01_2026-06-30__abcd1234',
+              },
+            ],
+            disclaimer: 'read-only research tool',
+          },
+        },
+      })
+
+      render(<ScenarioBoard />)
+
+      const card = await screen.findByTestId('scenario-card-ABOVE_PRIOR_VAH::break_both')
+      const subtitle = screen.getByTestId('scenario-outcome-ABOVE_PRIOR_VAH::break_both')
+      expect(subtitle).toHaveTextContent('romper ambos extremos de la VA')
+      expect(subtitle).toHaveAttribute('title')
+
+      // Plain-language interpretation line quotes N and P̂.
+      const interpretation = screen.getByTestId('scenario-interpretation-ABOVE_PRIOR_VAH::break_both')
+      expect(interpretation).toHaveTextContent('538')
+      expect(interpretation).toHaveTextContent('33,3%')
+      expect(interpretation).toHaveTextContent('romper ambos extremos de la VA')
+      expect(card).toContainElement(subtitle)
+      expect(card).toContainElement(interpretation)
+    })
+
+    it('carries title tooltips on the context term, P̂, N, CI and the confirmation label', async () => {
+      global.fetch = _mockFetch({
+        '/api/research/live/scenarios': {
+          body: {
+            context: FRESH_CONTEXT,
+            scenarios: [
+              {
+                cell_key: 'above_prior_vah__volume_z_high',
+                filters: { opening_context: 'ABOVE_PRIOR_VAH', volume_z_bucket: 'high' },
+                n: 120,
+                p_hat: 0.62,
+                ci: { low: 0.55, high: 0.68, method: 'wilson' },
+                status: 'OK',
+                confirmation: 'confirmation-pending',
+                study_id: 'B',
+                study_version: 'v1',
+                data_range: '2025-01-01_2026-06-30',
+                book_id: 'B__2025-01-01_2026-06-30__abcd1234',
+              },
+            ],
+            disclaimer: 'read-only research tool',
+          },
+        },
+      })
+
+      render(<ScenarioBoard />)
+
+      const card = await screen.findByTestId('scenario-card-above_prior_vah__volume_z_high')
+      expect(screen.getByText(/ABOVE PRIOR VAH/)).toHaveAttribute('title')
+      expect(screen.getByText(/N = 120/).closest('div')).toHaveAttribute('title')
+      expect(card.querySelector('[title*="CI — intervalo de confianza"]')).toBeInTheDocument()
+      expect(screen.getByText('pendiente de confirmación').closest('div')).toHaveAttribute('title')
+    })
+
+    it('renders a plain-language interpretation line on a dynamic-probability card', async () => {
+      global.fetch = _mockFetch({
+        '/api/research/live/scenarios': {
+          body: {
+            context: { ...FRESH_CONTEXT, on_precondition: null, va_precondition: 'val_first' },
+            scenarios: [
+              {
+                cell_key: 'above_prior_vah__volume_z_high',
+                filters: { opening_context: 'ABOVE_PRIOR_VAH', volume_z_bucket: 'high' },
+                n: 120,
+                p_hat: 0.936,
+                ci: { low: 0.89, high: 0.97, method: 'wilson' },
+                status: 'OK',
+                confirmation: 'confirmed',
+                conditional: [
+                  {
+                    cell_key: 'va|val_first::break_vah',
+                    precondition: 'val_first',
+                    outcome_key: 'break_vah',
+                    n: 80,
+                    p_hat: 0.371,
+                    ci: { low: 0.28, high: 0.47, method: 'wilson' },
+                    status: 'OK',
+                    unconditional: {
+                      p_hat: 0.635,
+                      n: 200,
+                      ci: { low: 0.56, high: 0.7, method: 'wilson' },
+                      status: 'OK',
+                    },
+                    precondition_basis: null,
+                  },
+                ],
+                study_id: 'B',
+                study_version: 'v1',
+                data_range: '2025-01-01_2026-06-30',
+                book_id: 'B__2025-01-01_2026-06-30__abcd1234',
+              },
+            ],
+            disclaimer: 'read-only research tool',
+          },
+        },
+      })
+
+      render(<ScenarioBoard />)
+
+      const dynamicCard = await screen.findByTestId('conditional-shift-va|val_first::break_vah')
+      const interpretation = screen.getByTestId('dynamic-interpretation-va|val_first::break_vah')
+      expect(dynamicCard).toContainElement(interpretation)
+      expect(interpretation).toHaveTextContent('63,5%')
+      expect(interpretation).toHaveTextContent('37,1%')
+      expect(interpretation).toHaveTextContent('romper VAH')
+    })
+
+    it('renders the "¿Cómo leo esto?" help panel hidden by default and toggles it open with the glossary', async () => {
+      global.fetch = _mockFetch({
+        '/api/research/live/scenarios': {
+          body: { context: FRESH_CONTEXT, scenarios: [], disclaimer: 'read-only research tool' },
+        },
+      })
+
+      render(<ScenarioBoard />)
+
+      await screen.findByTestId('live-context-strip')
+      expect(screen.queryByTestId('scenario-board-help-panel')).not.toBeInTheDocument()
+
+      const { default: userEvent } = await import('@testing-library/user-event')
+      const user = userEvent.setup()
+      await user.click(screen.getByTestId('scenario-board-help-toggle'))
+
+      const panel = screen.getByTestId('scenario-board-help-panel')
+      expect(panel).toHaveTextContent('ABOVE_PRIOR_VAH')
+      expect(panel).toHaveTextContent(/tamaño de muestra/)
+      expect(panel).toHaveTextContent(/Wilson 95/)
+    })
+  })
+
+  // spe-ui-explainers (freshness-tolerance usability fix) — a mildly-stale
+  // book anchor must WARN, not hide: the amber banner renders ALONGSIDE the
+  // scenario cards, distinct from the red hard-degraded/STALE empty state.
+  describe('spe-ui-explainers — book-vintage staleness warns instead of hiding', () => {
+    it('renders the amber warning banner AND the scenario cards when book_stale is true', async () => {
+      global.fetch = _mockFetch({
+        '/api/research/live/scenarios': {
+          body: {
+            context: BOOK_STALE_CONTEXT,
+            scenarios: [
+              {
+                cell_key: 'above_prior_vah__volume_z_high',
+                filters: { opening_context: 'ABOVE_PRIOR_VAH', volume_z_bucket: 'high' },
+                n: 120,
+                p_hat: 0.62,
+                ci: { low: 0.55, high: 0.68, method: 'wilson' },
+                status: 'OK',
+                confirmation: 'confirmed',
+                study_id: 'B',
+                study_version: 'v1',
+                data_range: '2025-01-01_2026-07-16',
+                book_id: 'B__2025-01-01_2026-07-16__abcd1234',
+              },
+            ],
+            disclaimer: 'read-only research tool',
+          },
+        },
+      })
+
+      render(<ScenarioBoard />)
+
+      const banner = await screen.findByTestId('live-context-book-stale-banner')
+      expect(banner).toHaveTextContent('Ancla de hace 1 día(s)')
+      expect(banner).toHaveTextContent('2026-07-16')
+      expect(banner).toHaveTextContent('2026-07-17')
+
+      // The scenario cards STILL render below the warning — the whole point
+      // of the fix is "warn, don't hide".
+      expect(screen.getByText('62,0%')).toBeInTheDocument()
+      expect(screen.queryByTestId('scenario-board-empty')).not.toBeInTheDocument()
+
+      // Must NOT show the hard-degraded/STALE badge — this is a different,
+      // milder honesty state.
+      expect(screen.queryByTestId('live-context-stale-badge')).not.toBeInTheDocument()
+      expect(screen.getByText('LIVE')).toBeInTheDocument()
+    })
+
+    it('does not render the warning banner when the book is exactly D-1 (fresh)', async () => {
+      global.fetch = _mockFetch({
+        '/api/research/live/scenarios': {
+          body: { context: FRESH_CONTEXT, scenarios: [], disclaimer: 'read-only research tool' },
+        },
+      })
+
+      render(<ScenarioBoard />)
+
+      await screen.findByTestId('live-context-strip')
+      expect(screen.queryByTestId('live-context-book-stale-banner')).not.toBeInTheDocument()
+    })
+
+    it('renders the empty state (never the warning banner) for the hard-degraded/STALE case', async () => {
+      global.fetch = _mockFetch({
+        '/api/research/live/scenarios': {
+          body: { context: STALE_CONTEXT, scenarios: [], disclaimer: 'read-only research tool' },
+        },
+      })
+
+      render(<ScenarioBoard />)
+
+      expect(await screen.findByTestId('live-context-stale-badge')).toBeInTheDocument()
+      expect(screen.getByTestId('scenario-board-empty')).toBeInTheDocument()
+      expect(screen.queryByTestId('live-context-book-stale-banner')).not.toBeInTheDocument()
     })
   })
 })
