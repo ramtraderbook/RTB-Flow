@@ -1404,6 +1404,7 @@ def build_raw_actors_and_strategy(
     actor_plan: Any = None,
     execution_mode: str | None = None,
     cache_build: bool = False,
+    force_layering_actor: bool = False,
 ) -> tuple[list[Any], Any]:
     """Instantiate Actor/Strategy objects for a real Nautilus kernel.
 
@@ -1413,6 +1414,20 @@ def build_raw_actors_and_strategy(
 
     If actor_plan (ActorPlan) is provided, only needed actors are instantiated.
     Otherwise, the full canonical set of 27 actors is used.
+
+    `force_layering_actor` (Phase 6, raw-L2 depth feed pilot): the LIVE rail
+    (`scripts/run_live_nautilus.py`) always passes `actor_plan=None` (the
+    canonical "no dep-plan pruning" invariant — see `_build_actors_and_
+    strategy`'s own docstring), so the normal `actor_plan is not None and
+    "LayeringActor" in set(actor_plan.actors)` gate below can never fire for
+    live. This flag is the ONLY way live can pull in `LayeringActor`
+    additively WITHOUT breaking that invariant (an `actor_plan` would prune
+    every other actor down to just what THAT plan needs). The live caller
+    computes it once via `actor_planner.plan_for_strategies([strategy])` —
+    same detection helper the backtest/Cribado rails already use — and
+    forwards it here. Never set by backtest/Cribado callers (they rely on
+    `actor_plan` for this instead); default False preserves byte-identical
+    behavior for every existing caller.
 
     If `cache_build=True`, the actor plan is asserted to be the full canonical
     27-actor `FULL_ACTOR_ORDER` before any actor is constructed; cache builders
@@ -1581,6 +1596,26 @@ def build_raw_actors_and_strategy(
 
         actors.append(ExhaustionActor(registry=registry, instrument_id=instrument_id))
 
+    # LayeringActor — additive/gated ONLY (Phase 5, raw-L2 depth feed pilot),
+    # mirrors the DepthSnapshotActor/WallActor/StackingActor/ExhaustionActor
+    # appends above. Never included via the "actor_plan is None -> use all
+    # actors" fallback UNLESS `force_layering_actor` is explicitly set (the
+    # live rail's own additive escape hatch — see this function's docstring);
+    # for backtest/Cribado, must be explicitly pulled in by a layering-key-
+    # referencing strategy via actor_planner.py. Unlike its siblings, this
+    # actor consumes `RawL2Snapshot` (raw-L2 feed, RAW_L2_ACTORS), not
+    # `BucketedDepthSnapshot` — the feed-routing split (feed_raw_l2_for_day_
+    # if_active vs feed_depth_for_day_if_active) already guarantees the
+    # correct stream reaches it on backtest (Phase 3); live feeds it via
+    # `LiveL2FeedThread` direct injection (Phase 6).
+    _layering_wanted = (
+        actor_plan is not None and "LayeringActor" in set(actor_plan.actors)
+    ) or force_layering_actor
+    if _layering_wanted:
+        from backend_nautilus.indicators.depth.layering_actor import LayeringActor
+
+        actors.append(LayeringActor(registry=registry, instrument_id=instrument_id))
+
     # Resolve execution_mode: explicit param wins (live wrapper passes
     # live_config.execution_mode, e.g. from CLI --execution-mode override).
     # Backtest callers pass None → fall through to backtest_config attribute.
@@ -1604,7 +1639,15 @@ def build_raw_actors_and_strategy(
     # flip `depth_active` True for a changepoint-only plan, activating
     # RegistryBridge's "depth" module and DepthSnapshotActor-shaped wiring for
     # a strategy that never planned any depth actor (Round-2 regression fix).
-    depth_active = bool(actor_plan is not None and actor_plan.depth_actor_trust_tiers)
+    #
+    # `or force_layering_actor` (Phase 6): live's additive escape hatch above
+    # bypasses `actor_plan` entirely for LayeringActor, so `depth_active` must
+    # be told about it explicitly here too — otherwise a live strategy that
+    # only needs LayeringActor would get the actor instantiated but never
+    # activate RegistryBridge's "depth" module evaluator.
+    depth_active = bool(
+        (actor_plan is not None and actor_plan.depth_actor_trust_tiers) or force_layering_actor
+    )
     strat_config = YAMLSignalStrategyConfig(
         strategies_dir=strategies_dir,
         registry=registry,
@@ -1677,6 +1720,47 @@ def add_depth_data_to_engine(
     return len(depths)
 
 
+def add_depth_snapshots_window_to_engine(
+    engine: Any,
+    depths: list,
+    window_start_ns: int,
+    window_end_ns: int,
+    *,
+    inclusive_end: bool = False,
+) -> int:
+    """Feed a time-sliced sub-window of an ALREADY-LOADED `BucketedDepthSnapshot`
+    list into the engine (JD round1 dayloop fix).
+
+    Companion to `add_depth_data_to_engine` for the sub-window chunked
+    day-loop: the caller loads a day's depth list ONCE via
+    `DataLoader.load_depth(day_str, day_str, ...)` (cheap — depth snapshots
+    are 5min-grain, ~288 rows/day, never the OOM driver) and slices it per
+    outer sub-window here instead of re-querying per window. `inclusive_end`
+    must be True on the LAST sub-window of a day so a snapshot whose
+    `ts_init` lands exactly on the day boundary (same edge case
+    `_filter_catalog_day_boundary` handles for bars) is never silently
+    dropped — every row in `depths` is fed to the engine in EXACTLY one
+    window across a full day's sub-window loop, matching
+    `add_depth_data_to_engine`'s whole-day "add everything once" contract.
+
+    Returns the number of snapshots added this window.
+    """
+    from nautilus_trader.model.data import CustomData, DataType
+    from nautilus_trader.model.identifiers import ClientId
+
+    from backend_nautilus.data.depth_data import BucketedDepthSnapshot
+
+    if inclusive_end:
+        window = [d for d in depths if window_start_ns <= d.ts_init <= window_end_ns]
+    else:
+        window = [d for d in depths if window_start_ns <= d.ts_init < window_end_ns]
+    if window:
+        depth_data_type = DataType(BucketedDepthSnapshot)
+        wrapped = [CustomData(data_type=depth_data_type, data=d) for d in window]
+        engine.add_data(wrapped, client_id=ClientId("BINANCE"), sort=False)
+    return len(window)
+
+
 def feed_depth_for_day_if_active(
     engine: Any,
     depth_active: bool,
@@ -1708,6 +1792,198 @@ def feed_depth_for_day_if_active(
     if not depth_active:
         return 0
     return add_depth_data_to_engine(engine, str(data_dir), symbol, day_str, day_str)
+
+
+# ── Raw-L2 engine feed batching (JD round1 fix, CRITICAL 2 — PARTIAL) ──────
+# Streams `iter_raw_l2()` into the engine in <=20min-worth-of-samples
+# batches (mirrors data_loader.py's `_RAW_L2_SUB_WINDOW_MS`, design D2)
+# instead of materializing the WHOLE requested range as one Python list
+# before a single `engine.add_data()` call. The CRITICAL 2 OOM: a full day
+# at the default 100ms grid is 864,000 full-per-price `RawL2Snapshot`
+# objects; a CLAUDE.md-documented ~1000-level/side REST-seeded book measures
+# ~28GB+ resident for that (empirically measured — see
+# `test_raw_l2_day_scale_load.py::TestListPathEngineFeedRAMBound`).
+#
+# HONEST SCOPE OF THIS FIX: this bounds the PYTHON-SIDE transient peak — at
+# most one batch's worth of `RawL2Snapshot`/`CustomData` objects is ever
+# resident in this function at once (a real, measured reduction: from
+# O(day) to O(20min) on the loader side). It does NOT bound the Nautilus
+# `BacktestEngine`'s OWN internal accumulation across all batches of the
+# SAME day: every batch is still `add_data()`-ed (and accumulates inside the
+# engine) before the caller (`scripts/run_backtest_nautilus.py`'s per-day
+# loop) issues a single end-of-day `engine.sort_data()` +
+# `engine.run(streaming=True)` + `engine.clear_data()` AFTER this function
+# returns — so full-day engine-side RAM for the raw-L2 stream is still
+# O(day), not O(20min).
+#
+# Empirically confirmed (throwaway probe against the real `BacktestEngine`,
+# JD fix round1): `engine.run(streaming=True)` drains ALL currently-loaded
+# (unconsumed) data to exhaustion on every call, regardless of which
+# `add_data()` call it came from. Closing the engine-side gap would require
+# this function to itself call `engine.run(streaming=True)` +
+# `engine.clear_data()` per batch — but ticks/bars/bucketed-depth for the
+# WHOLE day are already `add_data()`-ed by the caller BEFORE this function
+# is invoked (see `scripts/run_backtest_nautilus.py`'s day-loop), so an
+# internal run()/clear() cycle here would either (a) drain and discard those
+# already-loaded ticks/bars in the FIRST batch's run() call, corrupting the
+# day's trade replay, or (b) leave the caller's own subsequent
+# `engine.run(streaming=True)` call with nothing loaded (`ValueError`, empty
+# data). Genuinely bounding the engine-side accumulation requires chunking
+# ticks/bars/depth to the SAME sub-window granularity in that script's
+# day-loop too — OUT OF SCOPE for this fix unit (data_loader.py/
+# engine_runner.py only). Escalated as a design decision — see engram topic
+# "sdd/nautilus-l2-depth-feed-layering-pilot/jd-fix-round1-loader".
+_RAW_L2_ENGINE_BATCH_MS = 20 * 60 * 1000
+
+
+def iter_raw_l2_engine_batches(
+    data_dir: str,
+    symbol: str,
+    date_from: str,
+    date_to: str,
+    sample_interval_ms: int = 100,
+):
+    """Generator yielding `_RAW_L2_ENGINE_BATCH_MS`-sized batches (list of
+    `CustomData`-wrapped `RawL2Snapshot`) from `DataLoader.iter_raw_l2()`.
+
+    Extracted from `add_raw_l2_data_to_engine` (JD round1 dayloop fix) so the
+    SAME batching mechanism/boundaries can be driven either (a) by that
+    function — which `engine.add_data()`s every batch with no run()/
+    clear_data() interleaving, for whole-day/test callers — or (b) directly
+    by `scripts/run_backtest_nautilus.py`'s sub-window day-loop, which pulls
+    ONE batch per outer sub-window and interleaves a
+    `engine.run(streaming=True)` + `engine.clear_data()` cycle between
+    batches to bound the engine's OWN internal accumulation (the CRITICAL 2
+    residual — see engram topic
+    "sdd/nautilus-l2-depth-feed-layering-pilot/jd-fix-round1-dayloop").
+
+    At the default `sample_interval_ms=100`, a single UTC day yields exactly
+    72 batches (`86_400_000 / _RAW_L2_ENGINE_BATCH_MS`, no remainder) —
+    callers that align an outer per-day loop to the SAME 20min grid (anchored
+    at the same day-start) get an exact 1:1 batch-to-sub-window
+    correspondence with no drift.
+    """
+    from nautilus_trader.model.data import CustomData, DataType
+
+    from backend_nautilus.backtest.data_loader import DataLoader
+    from backend_nautilus.data.depth_data import RawL2Snapshot
+
+    loader = DataLoader(data_dir=str(data_dir))
+    raw_l2_data_type = DataType(RawL2Snapshot)
+    batch_size = max(1, _RAW_L2_ENGINE_BATCH_MS // max(1, int(sample_interval_ms)))
+
+    batch: list = []
+    for snapshot in loader.iter_raw_l2(
+        date_from, date_to, symbol=symbol, sample_interval_ms=sample_interval_ms
+    ):
+        batch.append(CustomData(data_type=raw_l2_data_type, data=snapshot))
+        if len(batch) >= batch_size:
+            yield batch
+            batch = []
+    if batch:
+        yield batch
+
+
+def add_raw_l2_data_to_engine(
+    engine: Any,
+    data_dir: str,
+    symbol: str,
+    date_from: str,
+    date_to: str,
+    sample_interval_ms: int = 100,
+) -> int:
+    """Feed `RawL2Snapshot` into a native `BacktestEngine` (Phase 3, raw-L2
+    depth feed pilot — mirrors `add_depth_data_to_engine` exactly, mold
+    :1625-1710).
+
+    Streams from `iter_raw_l2_engine_batches()` (the bounded generator,
+    already ascending by `ts_init`) and calls `engine.add_data(batch,
+    sort=False)` once per batch — NEVER `DataLoader.load_raw_l2()`'s
+    full-range `list()` materialization (JD round1 CRITICAL 2 fix, see
+    `_RAW_L2_ENGINE_BATCH_MS` docstring above for the honest scope of what
+    this bounds and what it does not). `BacktestEngine` sorts/interleaves by
+    `ts_init` with trades/bars automatically once the caller's own
+    `engine.sort_data()` runs (design D4 consequence, same as the bucketed
+    feed) — batch order here does not need to match final replay order.
+
+    This function itself is still a WHOLE-RANGE primitive: it never calls
+    `engine.run()`/`engine.clear_data()` between batches, so every batch it
+    feeds stays resident in the engine until the caller's own end-of-range
+    cycle. It remains intentional/correct for non-chunked callers (tests,
+    small ad-hoc ranges) — production's day-loop (JD round1 dayloop fix) no
+    longer calls this function for heavy raw-L2 backtests; it drives
+    `iter_raw_l2_engine_batches()` directly instead, interleaving a
+    run()/clear_data() cycle per batch to close the CRITICAL 2 residual at
+    the call site that actually owns it. See
+    `test_raw_l2_day_scale_load.py::TestListPathEngineFeedRAMBound` for the
+    documented scope split between this primitive and the production path.
+
+    `RawL2Snapshot` is wrapped in `CustomData(data_type=..., data=snapshot)`
+    for the same reason `BucketedDepthSnapshot` is: it is a custom
+    (non-built-in) `Data` subtype, and a raw custom `Data` instance handed
+    directly to `engine.add_data(...)` is silently dropped by the
+    `DataEngine` dispatcher (confirmed empirically for the bucketed sibling;
+    same mechanism applies here).
+
+    Caller is responsible for constructing `engine` and having already added
+    trades/bars/bucketed-depth; this only adds the raw-L2 stream. A range
+    with no `depth_l2_raw/` parquet is not an error — `iter_raw_l2()`
+    degrades every sample to `no_data=True` rather than raising (WU1
+    contract) — this function still feeds those `no_data=True` samples
+    on to `LayeringActor` (Phase 5), which is the one responsible for
+    honoring the no_data/gap distinction and never fabricating a signal
+    from a broken book.
+
+    Returns the number of `RawL2Snapshot` instances added.
+    """
+    from nautilus_trader.model.identifiers import ClientId
+
+    client_id = ClientId("BINANCE")
+    total = 0
+    for batch in iter_raw_l2_engine_batches(
+        data_dir, symbol, date_from, date_to, sample_interval_ms=sample_interval_ms
+    ):
+        # Same `client_id` rationale as `add_depth_data_to_engine`:
+        # `CustomData` has no `instrument_id` of its own, so
+        # `BacktestEngine.add_data()` requires an explicit `client_id`
+        # matching every production venue add.
+        engine.add_data(batch, client_id=client_id, sort=False)
+        total += len(batch)
+    return total
+
+
+def feed_raw_l2_for_day_if_active(
+    engine: Any,
+    raw_l2_active: bool,
+    data_dir: str,
+    symbol: str,
+    day_str: str,
+) -> int:
+    """Per-day gated raw-L2 feed — the single call site both production run
+    loops in `scripts/run_backtest_nautilus.py` invoke (catalog loop and
+    non-catalog loop), mirroring `feed_depth_for_day_if_active` exactly so
+    the gating predicate and the feed call can never drift apart between the
+    two loops, and so the bucketed and raw-L2 feeds share the same call-site
+    shape (Phase 3, Task 3.1).
+
+    `raw_l2_active` MUST be pre-computed by the caller as
+    `dependency_plan_active and bool(set(plan.actors) & RAW_L2_ACTORS)` —
+    i.e. true only when the dependency actor plan is the one actually
+    driving actor construction AND that plan contains `LayeringActor`
+    specifically (NOT any other depth actor — `RAW_L2_ACTORS` is disjoint
+    from `_BUCKETED_DEPTH_ACTORS`, so a dom/wall/stacking/exhaustion-only
+    plan never trips this feed, and a layering-only plan never trips the
+    bucketed one — spec "Per-day gated feed" / design "feed-routing split").
+    This keeps this function a thin, side-effect-free feeder — no
+    re-derivation of the gate — while guaranteeing non-layering backtests
+    never call `engine.add_data` for raw L2.
+
+    A no-op (returns 0, never calls `engine.add_data`) when `raw_l2_active`
+    is False.
+    """
+    if not raw_l2_active:
+        return 0
+    return add_raw_l2_data_to_engine(engine, str(data_dir), symbol, day_str, day_str)
 
 
 # ── Replay loop ────────────────────────────────────────────────────────────────

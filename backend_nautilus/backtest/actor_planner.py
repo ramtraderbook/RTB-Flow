@@ -177,14 +177,55 @@ _EXHAUSTION_ACTOR_KEYS: frozenset[str] = frozenset({
     "exhaustion_nearest_below", "exhaustion_signal",
 })
 
+# All 11 layering key names LayeringActor publishes (Phase 4, raw-L2 depth
+# feed pilot design D1/§7, mirrors legacy layering.py:147-159). Checked
+# BEFORE the `_DEPTH_PREFIXES` carve-out because `layering_signal` is
+# LITERALLY a whole-key entry in `_DEPTH_PREFIXES` (same precedent as
+# `exhaustion_signal`) and `layering_` is also a `_DEPTH_PREFIXES` prefix —
+# without this explicit check-first every layering_* key would wrongly
+# route to unsupported.
+_LAYERING_ACTOR_KEYS: frozenset[str] = frozenset({
+    "layering_static_bid", "layering_static_ask",
+    "layering_static_bid_levels", "layering_static_ask_levels",
+    "layering_static_bid_qty", "layering_static_ask_qty",
+    "layering_dynamic_active", "layering_dynamic_side",
+    "layering_dynamic_direction", "layering_dynamic_moves",
+    "layering_signal",
+})
+
 # Single source of truth for "this actor requires a depth data feed"
-# (DepthSnapshotActor/WallActor/StackingActor/ExhaustionActor). Non-depth
-# SCREENING-tier actors (e.g. ChangepointActor) are deliberately NOT in this
-# set — see `ActorPlan.depth_actor_trust_tiers` vs. `ActorPlan.actor_trust_tiers`
-# below (Round-2 regression fix, changepoint-bocpd-orderflow design.md).
+# (DepthSnapshotActor/WallActor/StackingActor/ExhaustionActor/LayeringActor).
+# Non-depth SCREENING-tier actors (e.g. ChangepointActor) are deliberately
+# NOT in this set — see `ActorPlan.depth_actor_trust_tiers` vs.
+# `ActorPlan.actor_trust_tiers` below (Round-2 regression fix,
+# changepoint-bocpd-orderflow design.md).
+#
+# `LayeringActor` addition (Phase 4, raw-L2 depth feed pilot) is PURELY
+# ADDITIVE: it does not change how any existing member of this set behaves,
+# and the fail-closed Cribado guard (`_raise_if_depth_actors_required` in
+# `nautilus_cache_evaluator.py`) already reads `depth_actor_trust_tiers`
+# derived from this frozenset — no cache-evaluator code change was needed
+# to make it reject `layering_*` (design invariant A).
 DEPTH_ACTORS: frozenset[str] = frozenset({
     "DepthSnapshotActor", "WallActor", "StackingActor", "ExhaustionActor",
+    "LayeringActor",
 })
+
+# The subset of `DEPTH_ACTORS` fed by the NEW per-price `RawL2Snapshot` feed
+# (Phase 3, design D1/D2) rather than the existing bucketed
+# `BucketedDepthSnapshot` ($100-bucket DOM) feed. Currently `LayeringActor`
+# only — kept as its own named frozenset (not hardcoded at each call site)
+# so the routing predicate in `scripts/run_backtest_nautilus.py` and the
+# feed functions in `engine_runner.py` share one source of truth.
+RAW_L2_ACTORS: frozenset[str] = frozenset({"LayeringActor"})
+
+# The subset of `DEPTH_ACTORS` still fed by the existing bucketed
+# `BucketedDepthSnapshot` feed. Derived (not hand-duplicated) so adding a
+# future raw-L2 actor to `RAW_L2_ACTORS` automatically removes it from this
+# set without a second edit — a layering-only plan must feed RawL2Snapshot
+# and NEVER the bucketed snapshot (spec "Cribado run referencing layering_*
+# is cleanly rejected" / design "feed-routing split").
+_BUCKETED_DEPTH_ACTORS: frozenset[str] = DEPTH_ACTORS - RAW_L2_ACTORS
 
 # Trust tier surfaced on depth-actor plan entries so downstream tooling never
 # mistakes bucketed-DOM screening coverage for VALIDATED (design D2/D6).
@@ -491,6 +532,8 @@ def plan_for_strategies(
             compat_actors.append("StackingActor")
         if any("ExhaustionActor" in _actors_for_ref(ref) for ref in refs):
             compat_actors.append("ExhaustionActor")
+        if any("LayeringActor" in _actors_for_ref(ref) for ref in refs):
+            compat_actors.append("LayeringActor")
         return _finalize_plan(ActorPlan(
             actors=compat_actors,
             indicator_refs=refs,
@@ -519,6 +562,8 @@ def plan_for_strategies(
         ordered_actors.append("StackingActor")
     if "ExhaustionActor" in actor_set:
         ordered_actors.append("ExhaustionActor")
+    if "LayeringActor" in actor_set:
+        ordered_actors.append("LayeringActor")
 
     return _finalize_plan(ActorPlan(
         actors=ordered_actors,
@@ -571,6 +616,9 @@ def _actors_for_ref(ref: IndicatorRef) -> set[str]:
 
     if key in _EXHAUSTION_ACTOR_KEYS:
         return {"ExhaustionActor"}
+
+    if key in _LAYERING_ACTOR_KEYS:
+        return {"LayeringActor"}
 
     if ref.module == DEPTH_MODULE or _has_any_prefix(key, _DEPTH_PREFIXES):
         return set()
