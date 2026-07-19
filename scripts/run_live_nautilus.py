@@ -647,6 +647,17 @@ NOTE: Must be run with .venv-nautilus Python:
         ),
     )
     parser.add_argument(
+        "--allow-screening-depth-live", action="store_true", dest="allow_screening_depth_live",
+        help=(
+            "JD round1 (LIVE-RAIL) fix #4 escape hatch: acknowledge arming this "
+            "live rail (paper/testnet-exec/mainnet-exec) with a strategy that "
+            "depends on layering_* (LayeringActor, SCREENING-only/Cribado -- "
+            "never VALIDATED for paper/testnet/real until P1.3 book-aware fills, "
+            "layering_actor.py:33-36). Default is fail-closed (refuses to "
+            "start). Loudly logged when used."
+        ),
+    )
+    parser.add_argument(
         "--strategies-dir",
         default=os.path.join(PROJECT_ROOT, "backend", "signals", "strategies"),
         help="YAML strategies directory. Default: backend/signals/strategies/.",
@@ -876,6 +887,110 @@ def _check_live_feed_coverage(strategy_name: str, strategies_dir: str) -> None:
             "conditions remain fed to still reach min_required): %s",
             strategy_name, pairs,
         )
+
+
+def _layering_actor_needed(strategy_name: str, strategies_dir: str) -> bool:
+    """Phase 6 (raw-L2 depth feed pilot): does `strategy_name` reference any
+    `layering_*` key? If so, the live rail must additively pull in
+    `LayeringActor` (via `force_layering_actor`, see `_build_actors_and_
+    strategy`) and start `LiveL2FeedThread` to actually feed it.
+
+    Reuses `actor_planner.plan_for_strategies` — the SAME dependency-aware
+    planner the backtest/Cribado rails already use to decide this — so the
+    "does this strategy need LayeringActor" answer can never drift between
+    rails (single source of truth: `_LAYERING_ACTOR_KEYS` in
+    `actor_planner.py`). Fails closed (returns False, never raises): a
+    strategy that fails to load here will already have failed loudly at
+    `_check_live_feed_coverage`/`_find_strategy_file`, which run earlier in
+    the startup sequence — this helper must never be the FIRST place a
+    malformed strategy surfaces an error.
+
+    NOTE (discovered while writing this helper, NOT fixed here — out of
+    scope): `load_strategies(..., strategy_name=X)` keys its returned dict
+    by the loaded `Strategy.name` field (declared inside the YAML), NOT by
+    the filename `X` passed in — and those two routinely differ (e.g.
+    `momentum_long.yaml` declares `name: "Momentum_OrderFlow_Long"`). A
+    `strategies.get(strategy_name)` lookup (the pattern
+    `_check_live_feed_coverage` above already uses) therefore returns None
+    for most real strategies even when the file loaded successfully. This
+    helper deliberately does NOT repeat that lookup — with `strategy_name`
+    set, `load_strategies` has already filtered to at most one matching
+    file, so this takes the single value directly instead of trusting the
+    dict key.
+    """
+    from backend_nautilus.backtest.actor_planner import plan_for_strategies
+    from backend_nautilus.signals.strategy_loader import load_strategies
+
+    try:
+        strategies = load_strategies(strategies_dir, strategy_name=strategy_name, strict=False)
+        if not strategies:
+            return False
+        strategy = next(iter(strategies.values()))
+        plan = plan_for_strategies([strategy], mode="precise")
+        return "LayeringActor" in plan.actors
+    except Exception as exc:
+        logging.getLogger("live.feed_coverage").debug(
+            "_layering_actor_needed('%s') failed (%s) — defaulting to False "
+            "(no raw-L2 live feed started)", strategy_name, exc,
+        )
+        return False
+
+
+class LayeringTrustTierError(SystemExit):
+    """Raised (as a SystemExit subclass) when the live rail is refused for
+    depending on `LayeringActor` (SCREENING-only) with no operator
+    acknowledgment. Same fail-closed idiom as `LatencyReceiptError`/
+    `RobustnessReceiptError` above — subclassing SystemExit keeps the CLI's
+    existing `sys.exit(N)`-style contract while still being a distinct,
+    catchable/testable type."""
+
+    def __init__(self, message: str, code: int = 2) -> None:
+        super().__init__(code)
+        self.message = message
+
+
+def _assert_layering_trust_tier_safe(
+    allow_override: bool, *, log: Optional[logging.Logger] = None,
+) -> None:
+    """JD round1 (LIVE-RAIL) fix #4 — WARNING: `LayeringActor` is
+    SCREENING-only (Cribado) and NEVER VALIDATED for paper/testnet/real
+    until P1.3 book-aware fills (project invariant, see
+    `layering_actor.py:33-36` and CLAUDE.md "Módulo 3.2 = SCREENING-only
+    until P1.3"). Before this gate, `_layering_needed` additively wired
+    `LayeringActor` + `LiveL2FeedThread` into this LIVE TRADING rail
+    (paper/testnet-exec/mainnet-exec) with no check at all — a
+    `layering_*`-conditioned strategy could open real positions driven by a
+    SCREENING-tier indicator, silently contradicting that invariant.
+
+    Fail-closed by default (mirrors `_check_latency_receipt`'s /
+    `_check_robustness_receipt`'s `--allow-*-unvalidated` escape-hatch
+    idiom): refuses to start (raises `LayeringTrustTierError`, a
+    `SystemExit` subclass, exit code 2) unless the operator explicitly
+    passes `--allow-screening-depth-live`, in which case a loud WARNING is
+    logged and the run proceeds. Called ONCE, right after `_layering_needed`
+    is computed and BEFORE any actor/TradingNode construction — same
+    "decide once, before actor construction" point that already drives
+    `force_layering_actor`.
+    """
+    _log = log or logging.getLogger("live.feed_coverage")
+    if not allow_override:
+        message = (
+            "[gate] SCREENING-TIER DEPTH BLOCK: strategy references layering_* "
+            "(LayeringActor, SCREENING-only/Cribado -- never VALIDATED for "
+            "paper/testnet/real until P1.3 book-aware fills, "
+            "layering_actor.py:33-36). Refusing to arm this live rail off a "
+            "SCREENING-tier depth indicator. Pass --allow-screening-depth-live "
+            "to override (operator acknowledgment, loudly logged)."
+        )
+        _log.error("%s", message)
+        raise LayeringTrustTierError(message)
+    _log.warning(
+        "[gate] SCREENING-TIER DEPTH OVERRIDE ACTIVE (--allow-screening-depth-live): "
+        "strategy references layering_* (LayeringActor, SCREENING-only/Cribado). "
+        "This live session will open real paper/testnet/real positions driven by "
+        "a SCREENING-tier depth indicator -- NOT VALIDATED per project invariant "
+        "(layering_actor.py:33-36). Operator override acknowledged."
+    )
 
 
 # ── Per-session path resolution ────────────────────────────────────────────────
@@ -4757,6 +4872,21 @@ def main() -> None:
     registry = RegistryAdapter()
     now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
 
+    # Phase 6 (raw-L2 depth feed pilot): decide ONCE, before actor
+    # construction, whether this strategy needs LayeringActor — drives both
+    # `force_layering_actor` below AND whether `LiveL2FeedThread`/
+    # `LiveL2Recorder` get started further down.
+    _layering_needed = _layering_actor_needed(args.strategy, args.strategies_dir)
+
+    # JD round1 (LIVE-RAIL) fix #4 — fail-closed trust-tier gate: refuse to
+    # arm this live rail off a SCREENING-only depth indicator unless the
+    # operator explicitly acknowledges it. Must run BEFORE any actor/
+    # TradingNode construction below.
+    if _layering_needed:
+        _assert_layering_trust_tier_safe(
+            getattr(args, "allow_screening_depth_live", False), log=log,
+        )
+
     log.info("Instantiating actors...")
     try:
         actors_all, strategy_inst = _build_actors_and_strategy(
@@ -4769,6 +4899,7 @@ def main() -> None:
             verbose=args.verbose,
             execution_mode=live_config.execution_mode,
             live_mode=live_config.live_mode,
+            force_layering_actor=_layering_needed,
         )
     except Exception as exc:
         log.error("Failed to build actors/strategy: %s", exc, exc_info=True)
@@ -5214,6 +5345,55 @@ def main() -> None:
     else:
         log.warning("OITrackerActor not found in actors list — OI REST polling disabled.")
 
+    # ── Raw-L2 live feed (Phase 6, raw-L2 depth feed pilot) ─────────────────────
+    # Only started when `_layering_needed` (computed before actor construction,
+    # above) — a strategy without any `layering_*` condition never pays for a
+    # WS connection it doesn't use. Feeds `LayeringActor.on_data()` via direct
+    # thread injection (same idiom as `_OIPollerThread` -> `inject_oi_live`, see
+    # `live_l2_feed.py`'s module docstring for the full rationale) and, in
+    # parallel, a `LiveL2Recorder` side-car parity capture (Phase 6.3) sharing
+    # the same session id as `LiveTradeRecorder`/`LiveFillRecorder` above.
+    l2_feed: Optional["LiveL2FeedThread"] = None
+    l2_recorder: Optional["LiveL2Recorder"] = None
+    if _layering_needed:
+        _layering_actor_inst = next(
+            (a for a in actors_all if type(a).__name__ == "LayeringActor"), None
+        )
+        if _layering_actor_inst is not None:
+            from backend_nautilus.live.live_l2_feed import LiveL2FeedThread
+            from backend_nautilus.live.live_l2_recorder import LiveL2Recorder
+
+            l2_recorder = LiveL2Recorder(capture_root=_capture_root, session_id=recorder.session_id)
+
+            def _l2_on_snapshot(snapshot, _actor=_layering_actor_inst, _rec=l2_recorder):
+                # Fan-out: LayeringActor.on_data() first (indicator path is
+                # the priority consumer), side-car capture second (best-effort,
+                # never allowed to block/break the indicator path).
+                _actor.on_data(snapshot)
+                try:
+                    _rec.on_snapshot(snapshot)
+                except Exception as _rec_exc:
+                    log.warning("LiveL2Recorder.on_snapshot error: %s", _rec_exc)
+
+            l2_feed = LiveL2FeedThread(
+                instrument_id=INSTRUMENT_ID,
+                on_snapshot=_l2_on_snapshot,
+                # No --symbol CLI flag exists — INSTRUMENT_ID is hardcoded to
+                # BTCUSDT-PERP.BINANCE above, so the WS/REST symbol matches it.
+                symbol="btcusdt",
+                testnet=args.testnet,
+            )
+            l2_feed.start()
+            log.info(
+                "Raw-L2 live feed started — LayeringActor + LiveL2Recorder session=%s",
+                l2_recorder.session_id,
+            )
+        else:
+            log.warning(
+                "Strategy references layering_* but LayeringActor was not found "
+                "in actors list — raw-L2 live feed disabled."
+            )
+
     # ── Boot: delete any stale pre-existing stop-file ─────────────────────────
     # Must run BEFORE the publisher starts (so the node never advertises as
     # stoppable with a stale stop-file still present) and AFTER the node is
@@ -5361,6 +5541,35 @@ def main() -> None:
             heartbeat.stop()
         if oi_poller is not None:
             oi_poller.stop()
+        if l2_feed is not None:
+            l2_feed.stop()
+            l2_feed.join(timeout=2.0)
+            if l2_feed.is_alive():
+                # JD round2 fix W3: reduce (Python threads cannot be force-
+                # killed, so this can never fully ELIMINATE) the TOCTOU
+                # window in which a row could still be enqueued into
+                # `l2_recorder` after its `_writer_loop` evaluated its own
+                # exit condition. Give the feed thread one more, longer,
+                # LOUDLY-logged wait before closing the recorder.
+                # `LiveL2Recorder.close()` itself also now drains `_queue`
+                # (not just `_buffer`) as a second, independent safety net
+                # for whatever slips through this window regardless.
+                log.warning(
+                    "LiveL2FeedThread did not stop within 2.0s — waiting up "
+                    "to 10.0s more before closing LiveL2Recorder."
+                )
+                l2_feed.join(timeout=10.0)
+                if l2_feed.is_alive():
+                    log.error(
+                        "LiveL2FeedThread still alive after extended shutdown "
+                        "wait — closing LiveL2Recorder anyway (best-effort; "
+                        "some very last in-flight rows may still race)."
+                    )
+        if l2_recorder is not None:
+            try:
+                l2_recorder.close()
+            except Exception as _l2_rec_exc:
+                log.warning("LiveL2Recorder close error on shutdown: %s", _l2_rec_exc)
         publisher.stop()
         publisher.join(timeout=2.0)
 
@@ -5534,6 +5743,7 @@ def _build_actors_and_strategy(
     verbose: bool = False,
     execution_mode: str = "nautilus_trade_fill",
     live_mode: bool = True,
+    force_layering_actor: bool = False,
 ) -> tuple:
     """Thin wrapper: delegate actor/strategy construction to the canonical builder.
 
@@ -5552,6 +5762,13 @@ def _build_actors_and_strategy(
     The ONE intentional live/backtest difference (OITrackerActor date_from_ms=0 for
     maximum OI history warmup vs replay_start_ms for backtest) is handled by
     live_mode inside build_raw_actors_and_strategy().
+
+    `force_layering_actor` (Phase 6, raw-L2 depth feed pilot): forwarded verbatim
+    to `build_raw_actors_and_strategy` — the ONLY way live can pull in
+    `LayeringActor` without providing an `actor_plan` (which would break the
+    "always build all canonical actors" invariant this wrapper's docstring
+    documents). Computed by the caller via `_layering_actor_needed()` before
+    this wrapper is invoked. Default False preserves prior behavior exactly.
     """
     from backend_nautilus.backtest.engine_runner import build_raw_actors_and_strategy
 
@@ -5566,6 +5783,7 @@ def _build_actors_and_strategy(
         verbose=verbose,
         actor_plan=None,              # live always builds all 19 actors; no dep-plan pruning
         execution_mode=execution_mode,  # from live_config.execution_mode (CLI or default)
+        force_layering_actor=force_layering_actor,
     )
 
 
