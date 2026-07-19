@@ -240,6 +240,16 @@ _NONDETERMINISTIC_KEYS = {
     # when that receipt file was generated, not a value the backtest pipeline
     # itself computed from the replay.
     "generated_at_utc",
+    # Deferred-safe fix #3: scripts/run_backtest_nautilus.py::get_gate_status
+    # echoes the SHARED on-disk fidelity_gates_summary.json's `command` field
+    # into metrics["gate_metadata"]["command"] — the invocation used to run
+    # scripts/run_fidelity_gates.py, NOT this backtest run. A concurrent
+    # run_fidelity_gates.py rewriting that shared file between two subprocess
+    # runs of the SAME backtest changes `command` with zero change to any
+    # indicator/signal/fill value, which made this gate flaky. Provenance
+    # metadata about the gate check, not the trade-determining pipeline —
+    # excluded the same way generated_at_utc already is.
+    "command",
 }
 
 
@@ -357,6 +367,75 @@ def _deterministic_keys(metrics: dict) -> dict:
         "final_capital": round(metrics["final_capital"], 6),
         "total_fees": round(metrics.get("total_fees", 0), 6),
     }
+
+
+class TestGateMetadataCommandExcludedFromDeterminism:
+    """Deferred-safe fix #3: `scripts/run_backtest_nautilus.py::get_gate_status`
+    echoes the SHARED on-disk `fidelity_gates_summary.json`'s `command` field
+    into `metrics["gate_metadata"]["command"]`. A concurrent
+    `scripts/run_fidelity_gates.py` run can rewrite that shared file BETWEEN
+    two subprocess runs of THIS backtest (e.g. inside `test_full_day_
+    determinism_x3`'s 3 sequential invocations) — changing `command` with
+    ZERO change to any indicator/signal/fill value. `command` is provenance
+    metadata about the GATE CHECK that produced the summary, not the
+    backtest's own trade-determining pipeline, so it must be excluded from
+    the bit-exact comparison the same way `generated_at_utc` already is.
+
+    Fast, no subprocess/data required — exercises `_strip_nondeterministic`/
+    `_assert_bit_exact` directly against synthetic metrics dicts.
+    """
+
+    @staticmethod
+    def _metrics(*, command: str, trades_marker: str = "same") -> dict:
+        return {
+            "total_trades": 3,
+            "trades_marker": trades_marker,
+            "gate_metadata": {
+                "gate_status": "passed",
+                "command": command,
+                "python_version": "3.11.9",
+            },
+        }
+
+    def test_differing_gate_metadata_command_alone_does_not_break_determinism(self):
+        run_a = {
+            "metrics": self._metrics(command="python scripts/run_fidelity_gates.py --a"),
+            "trades": [],
+            "equity": [],
+        }
+        run_b = {
+            "metrics": self._metrics(
+                command="python scripts/run_fidelity_gates.py --b (concurrent rerun)"
+            ),
+            "trades": [],
+            "equity": [],
+        }
+        # Must NOT raise — a shared-file command-string rewrite between
+        # subprocess runs of the SAME backtest is not a real determinism
+        # violation (no indicator/signal/fill value differs).
+        _assert_bit_exact(run_a, run_b, "gate_metadata.command isolation")
+
+    def test_command_is_excluded_via_strip_nondeterministic(self):
+        metrics = self._metrics(command="python scripts/run_fidelity_gates.py")
+        stripped = _strip_nondeterministic(metrics)
+        assert "command" not in stripped["gate_metadata"]
+
+    def test_genuinely_different_trade_data_still_fails(self):
+        """Sanity: the exclusion is scoped to `command` alone — a REAL
+        divergence elsewhere (e.g. a diverging trade sequence) must still
+        fail loudly, never masked by this fix."""
+        run_a = {
+            "metrics": self._metrics(command="same"),
+            "trades": [{"pnl": 1.0}],
+            "equity": [],
+        }
+        run_b = {
+            "metrics": self._metrics(command="same"),
+            "trades": [{"pnl": 2.0}],
+            "equity": [],
+        }
+        with pytest.raises(AssertionError):
+            _assert_bit_exact(run_a, run_b, "real divergence")
 
 
 class TestBacktestDeterminism:
