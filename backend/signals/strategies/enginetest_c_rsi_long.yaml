@@ -1,0 +1,16 @@
+name: "EngineTest_C_RSI_Long"
+version: "2.0"
+description: "Engine-test fixture (NOT an edge strategy). Fires on RSI 5m oversold (<40) to exercise fills/exits/PnL across all 3 backtester modes with a non-depth technical indicator only."
+direction: "LONG"
+enabled: true
+primary_timeframe: "5m"
+cooldown_seconds: 300
+max_daily_trades: 999
+allowed_market_modes: [TRENDING_BULLISH, TRENDING_BEARISH, RANGE, TRANSITION]
+required_conditions:
+  - {module: "technical", indicator: "rsi_5m", operator: "<", value: 40, description: "RSI 5m oversold"}
+stop_loss: {type: "fixed_pct", value: 0.5}
+take_profit: {type: "fixed_pct", value: 1.0}
+position_size: {sizing_mode: convergence, base_pct: 10.0, per_extra_optional: 0.0, max_pct: 10.0}
+exit_config: {context_invalidation: false, max_hold_seconds: 1800}
+tags: [engine-test, non-depth]
