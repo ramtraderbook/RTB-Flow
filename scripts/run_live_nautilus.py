@@ -52,7 +52,7 @@ import time
 from datetime import datetime, timezone
 from decimal import Decimal
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 # ── Path setup ─────────────────────────────────────────────────────────────────
 _SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -779,7 +779,18 @@ def _check_live_feed_coverage(strategy_name: str, strategies_dir: str) -> None:
     from backend_nautilus.signals.strategy_loader import load_strategies
 
     strategies = load_strategies(strategies_dir, strategy_name=strategy_name, strict=True)
-    strategy = strategies.get(strategy_name)
+    # Deferred-safe fix #2 (dict-key bug): `load_strategies` keys its returned
+    # dict by the LOADED `Strategy.name` field (declared inside the YAML),
+    # NOT by the filename `strategy_name` passed in — and those two routinely
+    # differ for real strategies (e.g. `momentum_long.yaml` declares
+    # `name: "Momentum_OrderFlow_Long"`). A `strategies.get(strategy_name)`
+    # lookup therefore silently misses for essentially every real strategy,
+    # turning this dead-on-arrival check into a no-op. With `strategy_name`
+    # set, `load_strategies` has already filtered to AT MOST one matching
+    # file (by filename), so take the single value directly instead of
+    # trusting the dict key — mirrors `_layering_actor_needed`'s existing
+    # `next(iter(strategies.values()))` idiom below.
+    strategy = next(iter(strategies.values()), None)
     if strategy is None:
         # load_strategies(strict=True) already raises on a build failure for a
         # named request; reaching here with None means the file legitimately
@@ -905,18 +916,18 @@ def _layering_actor_needed(strategy_name: str, strategies_dir: str) -> bool:
     the startup sequence — this helper must never be the FIRST place a
     malformed strategy surfaces an error.
 
-    NOTE (discovered while writing this helper, NOT fixed here — out of
-    scope): `load_strategies(..., strategy_name=X)` keys its returned dict
-    by the loaded `Strategy.name` field (declared inside the YAML), NOT by
-    the filename `X` passed in — and those two routinely differ (e.g.
-    `momentum_long.yaml` declares `name: "Momentum_OrderFlow_Long"`). A
-    `strategies.get(strategy_name)` lookup (the pattern
-    `_check_live_feed_coverage` above already uses) therefore returns None
-    for most real strategies even when the file loaded successfully. This
-    helper deliberately does NOT repeat that lookup — with `strategy_name`
-    set, `load_strategies` has already filtered to at most one matching
-    file, so this takes the single value directly instead of trusting the
-    dict key.
+    NOTE (discovered while writing this helper; FIXED in `_check_live_feed_
+    coverage` above too — deferred-safe fix #2): `load_strategies(...,
+    strategy_name=X)` keys its returned dict by the loaded `Strategy.name`
+    field (declared inside the YAML), NOT by the filename `X` passed in —
+    and those two routinely differ (e.g. `momentum_long.yaml` declares
+    `name: "Momentum_OrderFlow_Long"`). A `strategies.get(strategy_name)`
+    lookup returns None for most real strategies even when the file loaded
+    successfully. This helper never repeated that lookup — with
+    `strategy_name` set, `load_strategies` has already filtered to at most
+    one matching file, so this takes the single value directly instead of
+    trusting the dict key. `_check_live_feed_coverage` now uses the SAME
+    `next(iter(strategies.values()), None)` idiom.
     """
     from backend_nautilus.backtest.actor_planner import plan_for_strategies
     from backend_nautilus.signals.strategy_loader import load_strategies
@@ -934,6 +945,101 @@ def _layering_actor_needed(strategy_name: str, strategies_dir: str) -> bool:
             "(no raw-L2 live feed started)", strategy_name, exc,
         )
         return False
+
+
+class _L2FeedLivenessWatchdogThread(threading.Thread):
+    """Deferred-safe fix #1 (Phase 6 raw-L2 depth feed pilot): background
+    liveness watchdog for `LiveL2FeedThread`.
+
+    Context: `LiveL2FeedThread._main` (backend_nautilus/live/live_l2_feed.py)
+    already retries WS session errors internally via its own exponential-
+    backoff reconnect loop, but an exception that escapes THAT loop
+    propagates to `LiveL2FeedThread.run()`'s outer try/except, which logs it
+    and lets the THREAD DIE — before this fix nothing downstream ever
+    re-checked `is_alive()` (this script started the thread and only joined
+    it at shutdown), so `LayeringActor` would silently stop receiving raw-L2
+    snapshots for the rest of the live session with zero operator signal.
+
+    Mirrors `_OIPollerThread`/`_StalePositionWatchdogThread`'s lifecycle
+    (`start()`/`stop()`, daemon thread, own poll loop) and their testable
+    `check_once()` idiom. Polls `is_alive_fn()` and, on an UNEXPECTED death
+    (the thread is not alive and shutdown was not requested via
+    `should_stop_fn`), logs a loud ERROR and attempts ONE restart via
+    `restart_fn` — best-effort: a restart failure is ALSO logged loudly but
+    never raised out of `run()`/`check_once()` (every other live-only
+    watcher in this module follows the same never-crash-the-process
+    discipline). Live-operational only — never touches indicator/signal/fill
+    values.
+    """
+
+    def __init__(
+        self,
+        is_alive_fn: Callable[[], bool],
+        restart_fn: Callable[[], None],
+        *,
+        poll_interval: float = 10.0,
+        should_stop_fn: Optional[Callable[[], bool]] = None,
+    ) -> None:
+        super().__init__(daemon=True, name="L2FeedLivenessWatchdog")
+        self._is_alive_fn = is_alive_fn
+        self._restart_fn = restart_fn
+        self._poll_interval = poll_interval
+        self._should_stop_fn = should_stop_fn or (lambda: False)
+        self._watcher_stop = threading.Event()
+        self._log = logging.getLogger("live.l2_feed_watchdog")
+        self.death_detected_count: int = 0
+        self.restart_ok_count: int = 0
+        self.restart_error_count: int = 0
+
+    def stop(self) -> None:
+        self._watcher_stop.set()
+
+    def run(self) -> None:
+        self._log.debug(
+            "L2 feed liveness watchdog started — polling every %.1fs.", self._poll_interval,
+        )
+        while not self._watcher_stop.wait(self._poll_interval):
+            self.check_once()
+
+    def check_once(self) -> bool:
+        """Runs one liveness check. Returns True iff an unexpected death was
+        detected on this call (regardless of whether the restart itself
+        succeeded). Never raises — a watchdog must never crash the trading
+        process."""
+        try:
+            if self._should_stop_fn():
+                return False
+            if self._is_alive_fn():
+                return False
+            self.death_detected_count += 1
+            self._log.error(
+                "LiveL2FeedThread is DEAD (unexpected exit) — LayeringActor will "
+                "stop receiving raw-L2 snapshots until restarted. Attempting an "
+                "automatic restart (detection #%d)...",
+                self.death_detected_count,
+            )
+            try:
+                self._restart_fn()
+            except Exception as exc:
+                self.restart_error_count += 1
+                self._log.error(
+                    "LiveL2FeedThread automatic restart FAILED: %s — raw-L2 feed "
+                    "remains DOWN; LayeringActor will keep operating on stale/no "
+                    "new snapshots until the next liveness check or a manual "
+                    "restart.", exc, exc_info=True,
+                )
+            else:
+                self.restart_ok_count += 1
+                self._log.warning(
+                    "LiveL2FeedThread restarted automatically (restart #%d).",
+                    self.restart_ok_count,
+                )
+            return True
+        except Exception as exc:
+            self._log.error(
+                "L2FeedLivenessWatchdog.check_once unexpected error: %s", exc, exc_info=True,
+            )
+            return False
 
 
 class LayeringTrustTierError(SystemExit):
@@ -5355,6 +5461,11 @@ def main() -> None:
     # the same session id as `LiveTradeRecorder`/`LiveFillRecorder` above.
     l2_feed: Optional["LiveL2FeedThread"] = None
     l2_recorder: Optional["LiveL2Recorder"] = None
+    # Deferred-safe fix #1: liveness watchdog for `l2_feed` — see
+    # `_L2FeedLivenessWatchdogThread` docstring for the full rationale (a
+    # feed-thread death that escapes its own internal reconnect loop used to
+    # go completely unnoticed until shutdown).
+    l2_feed_watchdog: Optional["_L2FeedLivenessWatchdogThread"] = None
     if _layering_needed:
         _layering_actor_inst = next(
             (a for a in actors_all if type(a).__name__ == "LayeringActor"), None
@@ -5375,19 +5486,53 @@ def main() -> None:
                 except Exception as _rec_exc:
                     log.warning("LiveL2Recorder.on_snapshot error: %s", _rec_exc)
 
-            l2_feed = LiveL2FeedThread(
-                instrument_id=INSTRUMENT_ID,
-                on_snapshot=_l2_on_snapshot,
-                # No --symbol CLI flag exists — INSTRUMENT_ID is hardcoded to
-                # BTCUSDT-PERP.BINANCE above, so the WS/REST symbol matches it.
-                symbol="btcusdt",
-                testnet=args.testnet,
-            )
-            l2_feed.start()
+            def _start_l2_feed() -> "LiveL2FeedThread":
+                feed = LiveL2FeedThread(
+                    instrument_id=INSTRUMENT_ID,
+                    on_snapshot=_l2_on_snapshot,
+                    # No --symbol CLI flag exists — INSTRUMENT_ID is
+                    # hardcoded to BTCUSDT-PERP.BINANCE above, so the WS/REST
+                    # symbol matches it.
+                    symbol="btcusdt",
+                    testnet=args.testnet,
+                )
+                feed.start()
+                return feed
+
+            l2_feed = _start_l2_feed()
             log.info(
                 "Raw-L2 live feed started — LayeringActor + LiveL2Recorder session=%s",
                 l2_recorder.session_id,
             )
+
+            def _restart_l2_feed() -> None:
+                # Deferred-safe fix #1: rebinds the OUTER `l2_feed` so the
+                # existing shutdown-path join/close code below always
+                # operates on whichever LiveL2FeedThread instance is
+                # CURRENTLY live (best-effort — see watchdog docstring).
+                nonlocal l2_feed
+                l2_feed = _start_l2_feed()
+
+            def _l2_feed_alive() -> bool:
+                return l2_feed is not None and l2_feed.is_alive()
+
+            def _l2_feed_shutdown_in_progress() -> bool:
+                # `_shutdown_requested` is assigned later in this function
+                # (Shutdown coordination section below) but this closure is
+                # only ever CALLED by the watchdog's poll loop, which never
+                # fires before `poll_interval` seconds after `start()` —
+                # long after that assignment has already run. Safe
+                # late-bound closure, same idiom the rest of this module
+                # already relies on for nested watcher/handler functions.
+                return _shutdown_requested.is_set()
+
+            l2_feed_watchdog = _L2FeedLivenessWatchdogThread(
+                is_alive_fn=_l2_feed_alive,
+                restart_fn=_restart_l2_feed,
+                should_stop_fn=_l2_feed_shutdown_in_progress,
+            )
+            l2_feed_watchdog.start()
+            log.info("L2 feed liveness watchdog started (polls every 10.0s).")
         else:
             log.warning(
                 "Strategy references layering_* but LayeringActor was not found "
@@ -5536,6 +5681,14 @@ def main() -> None:
 
         # Stop the G3/G5 stale-position watchdog (does not touch positions itself).
         stale_position_watchdog.stop()
+
+        # Stop the L2 feed liveness watchdog FIRST — it must never attempt an
+        # automatic restart while we are already tearing l2_feed down below
+        # (its `should_stop_fn` also gates on `_shutdown_requested`, already
+        # set by this point via the stop-file watcher/signal handler, but
+        # stopping the poll loop outright removes the race window entirely).
+        if l2_feed_watchdog is not None:
+            l2_feed_watchdog.stop()
 
         if heartbeat is not None:
             heartbeat.stop()

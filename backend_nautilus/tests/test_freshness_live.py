@@ -619,6 +619,37 @@ stop_loss:
             check("dead_strategy", str(tmp_path))
         assert exc_info.value.code == 2
 
+    def test_name_filename_mismatch_still_fires_required_unfed_check(
+        self, tmp_path, caplog, monkeypatch
+    ):
+        """Deferred-safe fix #2 (dict-key bug regression): `load_strategies(...,
+        strategy_name=X)` keys its returned dict by the LOADED `Strategy.name`
+        field (declared inside the YAML), NOT by the filename `X` passed in —
+        and those two routinely differ for real strategies (e.g.
+        `momentum_long.yaml` declares `name: "Momentum_OrderFlow_Long"`). A
+        `strategies.get(strategy_name)` lookup therefore silently misses for
+        essentially every real strategy, turning the dead-on-arrival check
+        into a no-op. This must still fire the loud ERROR even when the
+        declared `name:` differs from the filename."""
+        import logging as _logging
+
+        monkeypatch.delenv("RTB_STRICT_LIVE_FEED_COVERAGE", raising=False)
+        check = self._load_gate()
+        mismatched_yaml = self._DEAD_STRATEGY_YAML.replace(
+            "name: dead_strategy", 'name: "Totally_Different_Declared_Name"'
+        )
+        self._write_strategy_yaml(tmp_path, "dead_strategy_mismatched.yaml", mismatched_yaml)
+        with caplog.at_level(_logging.ERROR, logger="live.feed_coverage"):
+            # Must NOT raise — default proceeds with a loud error.
+            check("dead_strategy_mismatched", str(tmp_path))
+        assert any(
+            "dom_imbalance_pct" in r.getMessage() and "NEVER generate" in r.getMessage()
+            for r in caplog.records
+        ), (
+            "required-unfed must still fire even when the declared Strategy.name "
+            "differs from the filename passed as strategy_name"
+        )
+
     def test_optional_condition_on_unfed_source_warns_but_proceeds(self, tmp_path, caplog):
         """A strategy whose optional block is STILL SATISFIABLE (enough OTHER
         optional conditions are fed to reach min_required) but has an unfed
