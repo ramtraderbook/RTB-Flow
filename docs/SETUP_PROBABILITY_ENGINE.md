@@ -101,6 +101,8 @@ Mismo rango de fechas + misma config de calendario + mismo seed → el mismo `bo
 
 Esto es importante y se repite en varios lugares de este documento porque es la fuente #1 de confusión posible: **el Scenario Board (contexto de HOY) siempre es en vivo** — lee el registry en tiempo real del motor Legacy. **El book (las probabilidades históricas) se refresca una vez por día, al cierre UTC de ayer.** Cuando ves "P̂ = 65%" en una celda, ese número fue calculado con el cierre de ayer, no se recalcula tick a tick. Ver §11.2 para el runbook de refresh diario y §8.3 para el badge de "antigüedad" en la UI.
 
+Entre que rueda el día UTC (00:00) y que termina el refresco diario (~02:00 UTC), el book más fresco puede quedar 1 día atrasado. En esa ventana el board **no se apaga**: muestra los escenarios igual, con un banner ámbar de advertencia del vintage (ver §8.1). El board se ancla siempre al book con la data **MÁS FRESCA en disco** (`source_date` == D-1), no al construido más recientemente — y solo se deja en blanco si ese book quedó más de 7 días atrasado o si no hay data en vivo.
+
 ---
 
 ## 4. Defaults de sesión y calendario
@@ -375,7 +377,11 @@ La página `/setup-probability` tiene tres pestañas (montadas simultáneamente,
 
 Es el panel que ves primero. Tiene tres partes:
 
-**1. La franja de contexto en vivo** (arriba de todo): muestra si el contexto está `LIVE` (verde) o `STALE` (badge amarillo con motivo explícito — WS reconectando, snapshot viejo, book vencido). Cuando está LIVE, muestra:
+**1. La franja de contexto en vivo** (arriba de todo): muestra si el contexto está `LIVE` (verde) o `STALE` (badge amarillo — **solo** cuando el snapshot en vivo está viejo o el WS se está reconectando; en ese caso el board no muestra escenarios, porque la clasificación de HOY no se puede confiar).
+
+> **Distinto del STALE: el "book viejo".** Si el book más fresco quedó levemente atrasado (su Value Area ancla es de hace 1–7 días — típico en la ventana diaria entre que rueda el día UTC y que corre el refresco ~02:00 UTC), el board **NO se apaga**: muestra los escenarios igual, con un **banner ámbar** avisando el vintage ("ancla de hace N días"). Solo si el book tiene más de 7 días de atraso (o no hay data en vivo) el board queda en blanco. El board se ancla siempre al book con la data más fresca en disco (`source_date` == D-1), no al construido más recientemente.
+
+Cuando está LIVE, la franja muestra:
 
 - **apertura**: el contexto de apertura clasificado hoy (`ABOVE_PRIOR_VAH`, `INSIDE_ON_RANGE`, etc.)
 - **precio**: el precio actual — ojo, esto **no es el precio de apertura del día**, es el precio corriente en vivo (una diferencia deliberada respecto al miner offline, disclosada explícitamente en el campo `price_basis`)
@@ -412,7 +418,8 @@ Formulario que lanza un job de build (equivalente al CLI, ver §11.1) como proce
 | **OK** (verde) | celda | `n ≥ min_n` — P̂/CI confiables dentro de la muestra medida |
 | **INSUFFICIENT_DATA** (gris — "no se puede saber", nunca rojo) | celda | `n < min_n` — nunca se muestra un P̂ fabricado |
 | **DEGRADED** (ámbar) | celda | el rango minado tuvo demasiados días con datos faltantes reales (más del 20% del rango) — la celda se calculó igual, pero con esa salvedad |
-| **STALE** (amarillo, franja de contexto) | Scenario Board | el snapshot en vivo está desactualizado o el WS se está reconectando — la clasificación de HOY no se puede confiar |
+| **STALE** (amarillo, franja de contexto) | Scenario Board | el snapshot en vivo está desactualizado o el WS se está reconectando — la clasificación de HOY no se puede confiar (el board queda en blanco). **No** se usa para el book viejo (ver fila siguiente) |
+| **"Ancla de hace N días"** (banner ámbar, arriba del board) | Scenario Board | el book más fresco está 1–7 días atrasado (su Value Area es de hace N días) — el board **igual muestra** los escenarios, con esta advertencia del vintage; solo con más de 7 días de atraso (o sin data en vivo) queda en blanco |
 | **AL DÍA** / **DESACTUALIZADO** / **MUY DESACTUALIZADO** | BookMeta | antigüedad del book: verde si el último día minado es ayer u hoy, ámbar si tiene 2–7 días, rojo si tiene más de 7 |
 | **"pendiente de confirmación"** vs **"confirmado"** | Scenario Board, medidor | si la celda mostrada es la versión SIN estratificar por volumen/delta (pendiente) o SI matchea el bucket en vivo actual (confirmado) |
 
