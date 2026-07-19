@@ -39,7 +39,7 @@ import re
 import subprocess
 import time
 import uuid
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -49,10 +49,13 @@ from pydantic import BaseModel
 import backend.config as backend_config
 from backend.probability import book_store
 from backend.probability.live_context import (
+    LIVE_BOOK_MAX_STALE_DAYS,
+    book_recency_staleness,
     classify_live_context,
     match_conditional_scenarios,
     match_scenarios,
     select_freshest_data_book,
+    select_freshest_data_book_by_recency,
 )
 from backend.probability.studies import registry as studies_registry
 from backend.probability.types import ProbabilityBook
@@ -168,6 +171,38 @@ def _index_entry_from_book(book: ProbabilityBook, root: Path = book_store.DEFAUL
     }
 
 
+_LOAD_WARN_LAST_TS: dict[str, float] = {}
+_LOAD_WARN_INTERVAL_S = 60.0
+
+
+def _rate_limited_load_warning(study_id: str, book_id: str, exc: Exception) -> None:
+    """JD B4 (spe-ui-explainers Judgment Day) — a single corrupt/malformed
+    book file must never 500 the whole live board / `/books` listing. Log at
+    most once per `study_id` per `_LOAD_WARN_INTERVAL_S` (a study with many
+    corrupt files on a busy 15s-polled endpoint would otherwise spam the
+    log)."""
+    now = time.time()
+    last = _LOAD_WARN_LAST_TS.get(study_id, 0.0)
+    if now - last >= _LOAD_WARN_INTERVAL_S:
+        _LOAD_WARN_LAST_TS[study_id] = now
+        logger.warning(
+            "Skipping unreadable/corrupt Probability Book study_id=%s book_id=%s: %s "
+            "(further warnings for this study rate-limited to 1 per %ss)",
+            study_id, book_id, exc, _LOAD_WARN_INTERVAL_S,
+        )
+
+
+def _safe_load_book(study_id: str, book_id: str) -> ProbabilityBook | None:
+    """`book_store.load_book`, but a corrupt/malformed/undeserializable book
+    file is skipped (rate-limited log) instead of raising and taking down
+    the whole live board / `/books` listing with it (JD B4)."""
+    try:
+        return book_store.load_book(study_id, book_id)
+    except Exception as exc:
+        _rate_limited_load_warning(study_id, book_id, exc)
+        return None
+
+
 async def _list_books_for_study(study_id: str) -> list[dict]:
     """Book index entries for `study_id`, most recent first.
 
@@ -189,7 +224,14 @@ async def _list_books_for_study(study_id: str) -> list[dict]:
     without adding a DB dependency to the offline CLI (an aiosqlite import +
     concurrent-write coordination with the live backend process was
     considered and rejected as the noisier fix for a script that otherwise
-    has zero DB coupling)."""
+    has zero DB coupling).
+
+    JD B4/B5 (spe-ui-explainers Judgment Day): the filesystem scan and every
+    per-book load now run via `asyncio.to_thread` (this is called on every
+    ~15s live-board poll — synchronous disk I/O + JSON parsing directly on
+    the event loop would block the same loop serving live WS/indicators),
+    and a corrupt book file is skipped (rate-limited log) rather than
+    raising."""
     db = _get_db()
     merged: dict[str, dict] = {}
     if db is not None:
@@ -200,10 +242,11 @@ async def _list_books_for_study(study_id: str) -> list[dict]:
             rows = []
         merged = {row["book_id"]: row for row in rows}
 
-    for book_id in book_store.list_books(study_id):
+    book_ids = await asyncio.to_thread(book_store.list_books, study_id)
+    for book_id in book_ids:
         if book_id in merged:
             continue  # already covered by the DB index
-        book = book_store.load_book(study_id, book_id)
+        book = await asyncio.to_thread(_safe_load_book, study_id, book_id)
         if book is None:
             continue
         merged[book_id] = _index_entry_from_book(book)
@@ -222,28 +265,106 @@ async def _latest_book_for_study(study_id: str) -> ProbabilityBook | None:
     if not entries:
         return None
     book_id = entries[0]["book_id"]
-    return book_store.load_book(study_id, book_id)
+    return await asyncio.to_thread(_safe_load_book, study_id, book_id)
+
+
+# JD B5 (spe-ui-explainers Judgment Day, perf) — the live board is polled
+# every ~15s; without a cache, EVERY poll re-scans the filesystem AND
+# JSON-parses EVERY book on disk for EVERY study just to re-derive the SAME
+# selection as the previous poll. Keyed by `(study_id, mode)` — "prior_day"
+# (`select_freshest_data_book`, B-only) and "recency"
+# (`select_freshest_data_book_by_recency`, non-B) never share a cache slot
+# because they can legitimately pick DIFFERENT books for the SAME study_id.
+# Invalidation is CHEAP and correct: a (book_id, mtime_ns) fingerprint of the
+# study's on-disk book files, the DB index row count, and today's UTC
+# calendar date (so a selection made just before UTC midnight is never
+# served stale after the true D-1 rolls over) — ANY of those changing busts
+# the cache immediately.
+_SELECTION_CACHE: dict[tuple[str, str], tuple[tuple, ProbabilityBook | None]] = {}
+
+
+def _scan_study_book_fingerprint(study_id: str) -> tuple:
+    """Stat-only `(resolved_dir, (book_id, mtime_ns)*)` fingerprint of every
+    on-disk book file for `study_id` — NEVER parses JSON, so it stays cheap
+    even when run on every poll. The resolved directory path is included
+    (not just the mtime entries) so a change of `DEFAULT_BOOKS_DIR`/CWD
+    between two selections (e.g. isolated per-test tmp dirs) always busts
+    the cache on its own, rather than relying solely on filesystem mtime
+    granularity to disambiguate two otherwise-identical-looking book sets in
+    different directories."""
+    d = book_store.book_dir(study_id)
+    resolved_dir = str(d.resolve())
+    if not d.exists():
+        return (resolved_dir, ())
+    try:
+        entries = tuple(sorted((p.stem, p.stat().st_mtime_ns) for p in d.glob("*.json")))
+    except OSError:
+        return (resolved_dir, ())
+    return (resolved_dir, entries)
+
+
+async def _study_selection_fingerprint(study_id: str) -> tuple:
+    fs_fp = await asyncio.to_thread(_scan_study_book_fingerprint, study_id)
+    db = _get_db()
+    db_count = -1
+    if db is not None:
+        try:
+            rows = await db.load_probability_books_index(study_id)
+            db_count = len(rows)
+        except Exception:
+            db_count = -1
+    cache_epoch = datetime.now(timezone.utc).date().isoformat()
+    return (fs_fp, db_count, cache_epoch)
+
+
+async def _select_book_cached(study_id: str, mode: str, selector: Any) -> ProbabilityBook | None:
+    """Shared cache/reload plumbing for the two live-anchor selectors below."""
+    fingerprint = await _study_selection_fingerprint(study_id)
+    cache_key = (study_id, mode)
+    cached = _SELECTION_CACHE.get(cache_key)
+    if cached is not None and cached[0] == fingerprint:
+        return cached[1]
+
+    entries = await _list_books_for_study(study_id)
+    books: list[ProbabilityBook] = []
+    for entry in entries:
+        book = await asyncio.to_thread(_safe_load_book, study_id, entry["book_id"])
+        if book is not None:
+            books.append(book)
+    result = selector(books)
+    _SELECTION_CACHE[cache_key] = (fingerprint, result)
+    return result
 
 
 async def _freshest_data_book_for_study(study_id: str) -> ProbabilityBook | None:
-    """The LIVE anchor selector — the book for `study_id` whose DATA is most
-    CURRENT, never merely the most recently built/indexed one (see
-    `live_context.select_freshest_data_book`'s full rationale). Used ONLY by
-    `_build_live_context`/`GET /live/scenarios`; every other consumer of
-    "the latest book" (`/books/latest`, `/cells/...`) keeps the build-recency
-    semantics of `_latest_book_for_study` unchanged.
+    """The B-oriented LIVE anchor selector — the book for `study_id` whose
+    DATA is most CURRENT, never merely the most recently built/indexed one
+    (see `live_context.select_freshest_data_book`'s full rationale). Used
+    ONLY for `_LIVE_PRIOR_DAY_STUDY_ID` ("B", JD B1 — the only study whose
+    `live_prior_day_vp` `classify_live_context` actually consumes); every
+    other study's live selection goes through
+    `_freshest_data_book_by_recency_for_study` instead. Every other consumer
+    of "the latest book" (`/books/latest`, `/cells/...`) keeps the
+    build-recency semantics of `_latest_book_for_study` unchanged.
 
     Reuses `_list_books_for_study`'s DB+filesystem union so a CLI/daily-
     refresh-built book that was never indexed in the DB is still a
     candidate — that gap is exactly what let a stale demo book shadow a
     fresh full-range book (spe-ui-explainers)."""
-    entries = await _list_books_for_study(study_id)
-    books: list[ProbabilityBook] = []
-    for entry in entries:
-        book = book_store.load_book(study_id, entry["book_id"])
-        if book is not None:
-            books.append(book)
-    return select_freshest_data_book(books)
+    return await _select_book_cached(study_id, "prior_day", select_freshest_data_book)
+
+
+async def _freshest_data_book_by_recency_for_study(study_id: str) -> ProbabilityBook | None:
+    """The non-B LIVE anchor selector (JD B1, spe-ui-explainers Judgment
+    Day) — picks by DATA RECENCY only, never requiring a resolvable
+    `live_prior_day_vp` (that field is only ever CONSUMED for
+    `_LIVE_PRIOR_DAY_STUDY_ID`). Gating every study on the B-only field used
+    to silently drop valid, cell-rich A/C/D/E/F books whenever their own
+    `date_to`'s D-1 Value Area simply didn't resolve. Callers MUST pair the
+    returned book with `live_context.book_recency_staleness()` before
+    rendering it, so a stale non-B book is warned or hidden — never shown as
+    fresh."""
+    return await _select_book_cached(study_id, "recency", select_freshest_data_book_by_recency)
 
 
 def _load_book_or_404(book_id: str) -> ProbabilityBook:
@@ -378,7 +499,15 @@ async def get_cell(study_id: str, cell_key: str) -> dict:
 _LIVE_PRIOR_DAY_STUDY_ID = "B"
 
 
-async def _build_live_context() -> Any:
+async def _build_live_context() -> tuple[Any, ProbabilityBook | None]:
+    """Returns `(context, prior_day_book)` — JD B6 (spe-ui-explainers
+    Judgment Day) hands the SAME `prior_day_book` object back to the caller
+    so `GET /live/scenarios` can REUSE it for study B instead of
+    re-selecting (see that handler): re-selecting independently risked a
+    mixed-basis race where the on-disk book set changes BETWEEN the two
+    selections (e.g. a build job completing mid-request), so `context` would
+    be built from book X while study B's scenarios matched against a
+    DIFFERENT book Y."""
     state = _require_app_state()
     symbol = str(getattr(state, "symbol", "BTCUSDT") or "BTCUSDT").upper()
 
@@ -404,7 +533,7 @@ async def _build_live_context() -> Any:
     # shadow a fresh full-range book that only exists on disk.
     prior_day_book = await _freshest_data_book_for_study(_LIVE_PRIOR_DAY_STUDY_ID)
 
-    return classify_live_context(
+    context = classify_live_context(
         symbol=symbol,
         is_stale=is_stale,
         price=price,
@@ -412,11 +541,12 @@ async def _build_live_context() -> Any:
         orderflow_values=orderflow_values,
         prior_day_book=prior_day_book,
     )
+    return context, prior_day_book
 
 
 @router.get("/live/context")
 async def get_live_context() -> dict:
-    context = await _build_live_context()
+    context, _prior_day_book = await _build_live_context()
     payload = context.to_dict()
     payload["disclaimer"] = DISCLAIMER
     return payload
@@ -424,18 +554,51 @@ async def get_live_context() -> dict:
 
 @router.get("/live/scenarios")
 async def get_live_scenarios() -> dict:
-    context = await _build_live_context()
+    context, prior_day_book = await _build_live_context()
     scenarios: list[dict] = []
     for study in studies_registry.list_studies():
-        # JD (spe-ui-explainers) — same freshest-DATA selector as
-        # `_build_live_context`; a scenario matched against a book that
-        # isn't the one anchoring `context` would silently mix classification
-        # bases (the context is built from ONE prior-day book, so every
-        # matched scenario must be resolved against books picked the SAME
-        # way).
-        book = await _freshest_data_book_for_study(study.id)
+        book_stale = False
+        book_stale_days: int | None = None
+        book_source_date: str | None = None
+
+        if study.id == _LIVE_PRIOR_DAY_STUDY_ID:
+            # JD B6 (spe-ui-explainers Judgment Day) — REUSE the exact book
+            # object `_build_live_context` already selected/classified
+            # against, never re-select (see that function's docstring for
+            # the mixed-basis race this avoids). Its own staleness
+            # disclosure already lives on `context` (`book_stale*` fields).
+            book = prior_day_book
+            book_stale = context.book_stale
+            book_stale_days = context.book_stale_days
+            book_source_date = context.book_source_date
+        else:
+            # JD B1 (spe-ui-explainers Judgment Day, CRITICAL fix) — every
+            # study OTHER than `_LIVE_PRIOR_DAY_STUDY_ID` never had its OWN
+            # `live_prior_day_vp` consumed by `classify_live_context` in the
+            # first place, so gating its selection on that B-only field
+            # (the old `_freshest_data_book_for_study` call here) silently
+            # dropped valid, cell-rich books whenever THEIR `date_to`'s D-1
+            # VA simply didn't resolve — and, had one slipped through, its
+            # staleness was never disclosed (B-only disclosure). Select by
+            # DATA RECENCY instead (no `live_prior_day_vp` requirement) and
+            # attach THIS book's own staleness so a stale non-B book is
+            # warned or hidden — never silently shown as fresh.
+            book = await _freshest_data_book_by_recency_for_study(study.id)
+            if book is not None:
+                source_date, stale_days = book_recency_staleness(book)
+                book_source_date = source_date
+                if stale_days is None or stale_days < 0 or stale_days > LIVE_BOOK_MAX_STALE_DAYS:
+                    # Unparseable, future/not-yet-finalized, or beyond the
+                    # same mild-staleness tolerance the B path honors — hide
+                    # rather than render an untrustworthy anchor as fresh.
+                    book = None
+                elif stale_days > 0:
+                    book_stale = True
+                    book_stale_days = stale_days
+
         if book is None:
             continue
+
         matched_any = False
         for matched in match_scenarios(context, book):
             matched_any = True
@@ -444,6 +607,9 @@ async def get_live_scenarios() -> dict:
             entry["study_version"] = book.study_version
             entry["data_range"] = book.data_range
             entry["book_id"] = book.book_id
+            entry["book_stale"] = book_stale
+            entry["book_stale_days"] = book_stale_days
+            entry["book_source_date"] = book_source_date
             entry["disclaimer"] = DISCLAIMER
             scenarios.append(entry)
 
@@ -471,6 +637,9 @@ async def get_live_scenarios() -> dict:
                     "study_version": book.study_version,
                     "data_range": book.data_range,
                     "book_id": book.book_id,
+                    "book_stale": book_stale,
+                    "book_stale_days": book_stale_days,
+                    "book_source_date": book_source_date,
                     "disclaimer": DISCLAIMER,
                 })
     return {

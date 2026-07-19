@@ -142,4 +142,94 @@ def test_deterministic_tie_break_by_book_id_when_source_dates_tie() -> None:
     result1 = select_freshest_data_book([a, b], now_ms=_now_ms_for("2026-07-17"))
     result2 = select_freshest_data_book([b, a], now_ms=_now_ms_for("2026-07-17"))
     assert result1 is not None and result2 is not None
-    assert result1.book_id == result2.book_id == "B__x__zzzz"  # max(book_id) wins, order-independent
+    # Identical data_range on both -> falls through to the book_id tie-break
+    # (max(book_id) wins, order-independent) — same behavior as before B2.
+    assert result1.book_id == result2.book_id == "B__x__zzzz"
+
+
+# ── JD B2 (spe-ui-explainers Judgment Day): widest data_range wins on a
+# source_date tie, never max(book_id) ────────────────────────────────────
+
+def test_widest_data_range_wins_tie_break_over_lexicographically_greater_book_id() -> None:
+    """JD B2 — the OLD tie-break picked `max(book_id)`, which (because
+    `book_id` embeds `data_range` right after `study_id`) is typically the
+    LATER `date_from`, i.e. the SHORTER-history demo book — reopening the
+    exact "short book shadows full book" bug this selector exists to fix,
+    just moved onto the tie-break axis. The book with the WIDEST data_range
+    (earliest date_from = largest sample) must win instead, regardless of
+    book_id ordering."""
+    short_book = _book(
+        book_id="B__2026-05-01_2026-07-17__zzzzzzzz",  # lexicographically GREATEST book_id
+        data_range="2026-05-01_2026-07-17",
+        source_date="2026-07-17",
+    )
+    full_history_book = _book(
+        book_id="B__2020-01-01_2026-07-17__aaaaaaaa",  # lexicographically SMALLEST book_id
+        data_range="2020-01-01_2026-07-17",
+        source_date="2026-07-17",
+    )
+    result = select_freshest_data_book(
+        [short_book, full_history_book], now_ms=_now_ms_for("2026-07-17")
+    )
+    assert result is not None
+    assert result.book_id == full_history_book.book_id
+
+    # Order-independent.
+    result2 = select_freshest_data_book(
+        [full_history_book, short_book], now_ms=_now_ms_for("2026-07-17")
+    )
+    assert result2 is not None
+    assert result2.book_id == full_history_book.book_id
+
+
+# ── JD B3 (spe-ui-explainers Judgment Day): future/today-dated books never
+# win, and an in-tolerance candidate is preferred over blanking ──────────
+
+def test_future_dated_book_is_never_a_candidate() -> None:
+    """`POST /books/build` allows `date_to == today`, yielding a
+    `source_date` AT/AFTER today's true D-1 — such a book is not-yet-
+    finalized and must never be selected, not even as the sole
+    candidate."""
+    future_book = _book(
+        book_id="B__x__future", data_range="2020-01-01_2026-07-18", source_date="2026-07-18"
+    )
+    assert select_freshest_data_book([future_book], now_ms=_now_ms_for("2026-07-17")) is None
+
+
+def test_future_dated_book_never_shadows_a_valid_in_tolerance_candidate() -> None:
+    """The OLD `max(source_date)` fallback would let a future/not-yet-
+    finalized book win over a perfectly usable in-tolerance older book
+    (its source_date sorts lexicographically LATER) — `classify_live_
+    context` would then hard-degrade with a "too stale" message that is
+    actually the OPPOSITE problem (too NEW). The future book must be
+    excluded so the genuinely usable in-tolerance one wins."""
+    future_today_book = _book(
+        book_id="B__x__future", data_range="2020-01-01_2026-07-17", source_date="2026-07-17"
+    )
+    in_tolerance_book = _book(
+        book_id="B__x__near", data_range="2020-01-01_2026-07-13", source_date="2026-07-13"
+    )
+    # "today" = 2026-07-16 -> true D-1 = 2026-07-15: future_today_book's
+    # source_date (2026-07-17) is in the future; in_tolerance_book is 2
+    # days behind D-1 (within LIVE_BOOK_MAX_STALE_DAYS).
+    result = select_freshest_data_book(
+        [future_today_book, in_tolerance_book], now_ms=_now_ms_for("2026-07-15")
+    )
+    assert result is not None
+    assert result.book_id == in_tolerance_book.book_id
+
+
+# ── JD B4 (spe-ui-explainers Judgment Day): malformed source_date never
+# crashes or wins a comparison ────────────────────────────────────────────
+
+def test_malformed_source_date_is_dropped_from_candidates() -> None:
+    malformed = _book(book_id="B__x__bad", data_range="2020-01-01_not-a-date", source_date="not-a-date")
+    valid = _book(book_id="B__x__good", data_range="2020-01-01_2026-07-10", source_date="2026-07-10")
+    result = select_freshest_data_book([malformed, valid], now_ms=_now_ms_for("2026-07-17"))
+    assert result is not None
+    assert result.book_id == valid.book_id
+
+
+def test_only_malformed_source_dates_returns_none_without_crashing() -> None:
+    malformed = _book(book_id="B__x__bad", data_range="2020-01-01_not-a-date", source_date="not-a-date")
+    assert select_freshest_data_book([malformed], now_ms=_now_ms_for("2026-07-17")) is None

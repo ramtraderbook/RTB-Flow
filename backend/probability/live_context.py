@@ -78,7 +78,7 @@ from __future__ import annotations
 
 import time as _time
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from typing import Any, Iterable
 
 from backend.probability.calendar import DAY_MS, utc_day_start_ms
@@ -294,12 +294,78 @@ def _days_between(later: str, earlier: str) -> int | None:
     return (d_later - d_earlier).days
 
 
+def _parse_date_or_none(value: str | None) -> date | None:
+    """`YYYY-MM-DD` -> `date`, or `None` if `value` is missing/malformed —
+    JD B4 (spe-ui-explainers Judgment Day): a candidate's `source_date` is
+    caller-controlled data (a book file on disk), never trust it as
+    comparable/orderable without validating the format first."""
+    if not value:
+        return None
+    try:
+        return datetime.strptime(value, "%Y-%m-%d").date()
+    except (TypeError, ValueError):
+        return None
+
+
+def _book_source_date(book: ProbabilityBook) -> str | None:
+    """The most current known date embedded in `book` — `live_prior_day_vp.
+    source_date` when it resolved, else the `data_range` end date (`date_to`
+    — `runner.build_book()` names `data_range` `f"{date_from}_{date_to}"`
+    and resolves `live_prior_day_vp` FOR that same `date_to`, so this is the
+    identical criterion with an honest fallback for when resolution failed).
+    Used by `select_freshest_data_book_by_recency` (JD B1) — studies other
+    than the one Phase 1 derives a live opening-context from must never be
+    excluded from live-board selection just because THEIR
+    `live_prior_day_vp` happened not to resolve for their own `date_to`."""
+    if book.live_prior_day_vp is not None:
+        return book.live_prior_day_vp.source_date
+    if not book.data_range or "_" not in book.data_range:
+        return None
+    return book.data_range.rsplit("_", 1)[-1]
+
+
+def _tie_break(pool: list[tuple[ProbabilityBook, date]]) -> ProbabilityBook:
+    """Deterministic winner among `pool` (book, parsed source date), all
+    already known-valid candidates for the SAME selection round.
+
+    Primary key: most recent `source_date` wins.
+
+    JD B2 (spe-ui-explainers Judgment Day) tie-break, on an EQUAL
+    `source_date`: prefer the book with the WIDEST `data_range` (earliest
+    `date_from` = largest sample), NOT `max(book_id)`. The old
+    `max(..., book_id)` tie-break picked the LEXICOGRAPHICALLY GREATEST
+    `book_id`, which — because `book_id` embeds `data_range` right after
+    `study_id` — is typically the book with the LATER `date_from`, i.e. the
+    SHORTER-history demo book. That reopened the exact "short book shadows
+    full book" bug this selector exists to fix, just moved from the
+    build-recency axis to the tie-break axis. Only when `data_range` is
+    ALSO identical between two candidates (a genuine duplicate/rebuild) does
+    this fall through to `max(book_id)` as a final deterministic
+    tie-break (same behavior as before in that narrower case)."""
+
+    def _key(item: tuple[ProbabilityBook, date]) -> tuple[date, int, str]:
+        book, source_date = item
+        date_from_raw = book.data_range.split("_", 1)[0] if book.data_range else ""
+        date_from = _parse_date_or_none(date_from_raw)
+        # Negate the ordinal so max() naturally prefers the EARLIEST
+        # date_from (= widest data_range). An unparseable date_from can
+        # never claim "widest" — it sorts last via a very small key.
+        width_key = -date_from.toordinal() if date_from is not None else -(10**9)
+        return (source_date, width_key, book.book_id)
+
+    return max(pool, key=_key)[0]
+
+
 def select_freshest_data_book(
     books: Iterable[ProbabilityBook], *, now_ms: int | None = None
 ) -> ProbabilityBook | None:
-    """The LIVE anchor selector (spe-ui-explainers "freshest-data book" fix)
-    — picks the book whose DATA is most current, never the one most
-    recently BUILT/indexed.
+    """The B-oriented LIVE anchor selector (spe-ui-explainers "freshest-data
+    book" fix) — picks the book whose DATA is most current, never the one
+    most recently BUILT/indexed. ONLY for the study whose `live_prior_day_vp`
+    `classify_live_context` actually consumes (`research_routes.
+    _LIVE_PRIOR_DAY_STUDY_ID = "B"`, JD B1) — every other study must use
+    `select_freshest_data_book_by_recency` instead, which never requires a
+    resolvable `live_prior_day_vp`.
 
     The bug this exists to fix: the CLI miner
     (`scripts/build_probability_book.py`, also used by the daily
@@ -314,35 +380,129 @@ def select_freshest_data_book(
     the UNION of DB-indexed and filesystem-scanned books, so an unindexed
     on-disk book is always a candidate.
 
-    Selection rule: among books that carry a resolvable `live_prior_day_vp`
-    (a book without one can never anchor the live board regardless — see
-    `classify_live_context`), prefer the one whose `live_prior_day_vp.
-    source_date` equals today's true D-1 (`_expected_prior_day_str`); if
-    none match exactly, fall back to the one with the maximum `source_date`
-    (`source_date` is always the book's `data_range` end date —
-    `runner.build_book()` resolves `live_prior_day_vp` FOR `date_to` itself
-    — so "maximum source_date" and "maximum data_range end date" are the
-    same criterion). Deterministic tie-break by `book_id` (ascending) when
-    two books share the same `source_date`.
+    Selection rule, over candidates that (a) carry a resolvable
+    `live_prior_day_vp` and (b) have a parseable, NOT future/today-dated
+    `live_prior_day_vp.source_date` (JD B3/B4 — `POST /books/build` allows
+    `date_to == today`, which must never win a fallback and get reported as
+    "too stale" when it is actually too NEW/not-yet-finalized; a malformed
+    `source_date` can never be trusted as comparable at all):
+      1. an EXACT match on today's true D-1 (`_expected_prior_day_str`) wins
+         outright;
+      2. else, among candidates within `LIVE_BOOK_MAX_STALE_DAYS` of D-1
+         (JD B3 — "prefer the best IN-TOLERANCE candidate over blanking"),
+         the most recent one wins;
+      3. else, the most recent remaining candidate wins — `classify_
+         live_context` will correctly hard-degrade it, which is still the
+         right outcome when nothing usable exists (never silently blank
+         when SOME book was available to at least name in the degrade
+         message).
+    Ties within any tier are broken deterministically by `_tie_break` (JD
+    B2 — widest `data_range`, not `max(book_id)`).
 
-    Returns `None` when `books` is empty or none carry a `live_prior_day_vp`
-    — the caller degrades honestly via `classify_live_context`'s existing
-    "no Probability Book with a finalized live_prior_day_vp" path, exactly
-    as it already does today. This is a pure/deterministic selection over
-    already-loaded `ProbabilityBook` objects — no I/O, no nautilus import
-    (design.md §3)."""
+    Returns `None` when `books` is empty or none carry a resolvable,
+    parseable, non-future `live_prior_day_vp.source_date` — the caller
+    degrades honestly via `classify_live_context`'s existing "no Probability
+    Book with a finalized live_prior_day_vp" path, exactly as it already
+    does today. This is a pure/deterministic selection over already-loaded
+    `ProbabilityBook` objects — no I/O, no nautilus import (design.md §3)."""
     resolved_now_ms = int(_time.time() * 1000) if now_ms is None else now_ms
     expected_prior_date = _expected_prior_day_str(resolved_now_ms)
+    expected_prior_date_d = _parse_date_or_none(expected_prior_date)
 
-    candidates = [b for b in books if b.live_prior_day_vp is not None]
+    candidates: list[tuple[ProbabilityBook, date]] = []
+    for b in books:
+        if b.live_prior_day_vp is None:
+            continue
+        parsed = _parse_date_or_none(b.live_prior_day_vp.source_date)
+        if parsed is None:
+            continue  # JD B4 — malformed source_date, never a candidate
+        if expected_prior_date_d is not None and parsed > expected_prior_date_d:
+            continue  # JD B3 — exclude future/today-dated (unfinalized) books
+        candidates.append((b, parsed))
+
     if not candidates:
         return None
 
-    def _sort_key(b: ProbabilityBook) -> tuple[bool, str, str]:
-        source_date = b.live_prior_day_vp.source_date  # type: ignore[union-attr]
-        return (source_date == expected_prior_date, source_date, b.book_id)
+    exact = [item for item in candidates if item[1] == expected_prior_date_d]
+    if exact:
+        return _tie_break(exact)
 
-    return max(candidates, key=_sort_key)
+    if expected_prior_date_d is not None:
+        in_tolerance = [
+            item
+            for item in candidates
+            if 0 < (expected_prior_date_d - item[1]).days <= LIVE_BOOK_MAX_STALE_DAYS
+        ]
+        if in_tolerance:
+            return _tie_break(in_tolerance)
+
+    return _tie_break(candidates)
+
+
+def select_freshest_data_book_by_recency(
+    books: Iterable[ProbabilityBook], *, now_ms: int | None = None
+) -> ProbabilityBook | None:
+    """The non-B LIVE anchor selector (JD B1, spe-ui-explainers Judgment
+    Day) — for every study OTHER than `research_routes.
+    _LIVE_PRIOR_DAY_STUDY_ID` ("B"), the only study whose `live_prior_day_vp`
+    `classify_live_context` actually consumes. Gating every study's live
+    selection on that B-only field silently dropped valid, cell-rich
+    A/C/D/E/F books whenever THEIR OWN `date_to`'s D-1 Value Area simply
+    didn't resolve (a data-availability quirk of their window, unrelated to
+    whether their cells are usable) — this selector never requires
+    `live_prior_day_vp` at all.
+
+    Picks the book with the most recent DATA (`_book_source_date` — the
+    book's own `live_prior_day_vp.source_date` when it resolved, else its
+    `data_range` end date) among books whose source date is parseable and
+    NOT in the future/today (same not-yet-finalized exclusion as
+    `select_freshest_data_book`'s JD B3 fix — a `date_to == today` book is
+    never a valid live anchor for either selector). Same deterministic
+    widest-`data_range` tie-break as `select_freshest_data_book` (JD B2, via
+    the shared `_tie_break`).
+
+    Returns `None` when no book has a valid, non-future, parseable source
+    date — the caller (`research_routes._freshest_data_book_by_recency_for_
+    study`) then honestly reports "no book" exactly as it already does for a
+    study with zero books; it never falls back to treating an unparseable
+    date as fresh.
+
+    Callers needing the picked book's OWN staleness for disclosure (so a
+    stale non-B book is warned or hidden, never shown as fresh) should call
+    `book_recency_staleness()` on the result."""
+    resolved_now_ms = int(_time.time() * 1000) if now_ms is None else now_ms
+    expected_prior_date = _expected_prior_day_str(resolved_now_ms)
+    expected_prior_date_d = _parse_date_or_none(expected_prior_date)
+
+    candidates: list[tuple[ProbabilityBook, date]] = []
+    for b in books:
+        parsed = _parse_date_or_none(_book_source_date(b))
+        if parsed is None:
+            continue
+        if expected_prior_date_d is not None and parsed > expected_prior_date_d:
+            continue
+        candidates.append((b, parsed))
+
+    if not candidates:
+        return None
+    return _tie_break(candidates)
+
+
+def book_recency_staleness(
+    book: ProbabilityBook, *, now_ms: int | None = None
+) -> tuple[str | None, int | None]:
+    """`(source_date, stale_days)` for `book` against today's true D-1 (JD
+    B1) — shared staleness math for `select_freshest_data_book_by_recency`
+    results. `source_date` is `None` when unresolvable (never fabricated).
+    `stale_days` is `None` when `source_date` is missing/unparseable, `0`
+    when the book IS today's true D-1, and positive when it is behind.
+    Callers decide warn-vs-hide from this; this function never guesses."""
+    resolved_now_ms = int(_time.time() * 1000) if now_ms is None else now_ms
+    expected_prior_date = _expected_prior_day_str(resolved_now_ms)
+    source_date = _book_source_date(book)
+    if source_date is None:
+        return None, None
+    return source_date, _days_between(expected_prior_date, source_date)
 
 
 def classify_live_context(

@@ -21,7 +21,9 @@ rebuild idempotent without ever mutating a published book).
 from __future__ import annotations
 
 import json
+import os
 import re
+import tempfile
 from pathlib import Path
 
 from backend.probability.types import ProbabilityBook
@@ -89,7 +91,25 @@ def save_book(book: ProbabilityBook, root: Path = DEFAULT_BOOKS_DIR) -> Path:
         )
 
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(payload, encoding="utf-8")
+    # JD B4 (spe-ui-explainers Judgment Day) — ATOMIC write: `Path.write_text`
+    # is NOT atomic, so a process killed mid-write could leave a truncated/
+    # corrupt JSON file on disk for a later `load_book`/`_list_books_for_
+    # study` scan to trip over. Write to a temp file in the SAME directory
+    # (guarantees the same filesystem, so the following rename is atomic on
+    # both POSIX and Windows) then `os.replace` into place — a reader either
+    # sees the old file (not yet replaced) or the fully-written new one,
+    # never a partial write.
+    fd, tmp_path = tempfile.mkstemp(dir=str(path.parent), prefix=f".{book.book_id}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(payload)
+        os.replace(tmp_path, path)
+    except BaseException:
+        try:
+            os.remove(tmp_path)
+        except OSError:
+            pass
+        raise
     return path
 
 
