@@ -8,7 +8,7 @@ Esta guía te dice qué indicadores son backtesteables **ahora mismo** y cuáles
 
 ## La regla en una línea
 
-> **Mayoría de 3.0 + 3.1 → usable ya en Nautilus. `liq_*` está portado, pero solo produce señales en rangos con forceOrder grabado; sin data publica `None`. `dom_*`, `bid_walls`/`ask_walls`/`nearest_*_wall`/..., `stacking_*`/`sat_on_*` y `exhaustion_*` (3.2 DOM + WALLS + STACKING + EXHAUSTION) → portados, pero SCREENING-only (Cribado), no promoción; `refreshing_*` queda `None` (sin correlación de trades). Resto de 3.2 (pulling/spoofing/layering/...) → deuda técnica, no usar.**
+> **Mayoría de 3.0 + 3.1 → usable ya en Nautilus. `liq_*` está portado, pero solo produce señales en rangos con forceOrder grabado; sin data publica `None`. `dom_*`, `bid_walls`/`ask_walls`/`nearest_*_wall`/..., `stacking_*`/`sat_on_*` y `exhaustion_*` (3.2 DOM + WALLS + STACKING + EXHAUSTION) → portados, pero SCREENING-only (Cribado), no promoción; `refreshing_*` queda `None` (sin correlación de trades). `layering_*` → portado vía el nuevo feed L2 crudo (piloto, SCREENING-only, ver `docs/NAUTILUS_L2_DEPTH_FEED_DESIGN_SPIKE.md`). Resto de 3.2 (pulling/spoofing/flipping/ltht/absorption_passive) → deuda técnica, no usar.**
 
 ---
 
@@ -179,12 +179,13 @@ cuántos bars ya se alimentaron. Tabla completa de umbrales por key/TF en
 | **WALLS** (`bid_walls`/`ask_walls`/`nearest_*_wall`/`*_wall_*`) | ✅ **LISTO** (screening) | Sí — 13 keys, granularidad bucket-floor | Portado; z-MAD adaptativo |
 | **STACKING** (`stacking_*`/`sat_on_*`) | ✅ **LISTO** (screening) | Sí — 11 reales + 3 en `None` (`refreshing_*`, ver [ADR-0011](ADR/ADR-0011-refreshing-keys-none.md)) | Portado; ventana 5min sim-time |
 | **EXHAUSTION** (`exhaustion_*`) | ✅ **LISTO** (screening) | Sí — 7 keys, todas reales | Portado; umbral legacy `mean*0.2` verbatim (scale-invariant, bucket-safe) |
-| `spoofing`, `layering`, `flipping`, `ltht`, `absorption_passive`, heatmap-a-precio | ⏳ **PENDIENTE** | **NO** — no publican nada en Nautilus | Necesitan **L2 crudo** (sub-bucket/precio-exacto/timing). El `DepthL2RawRecorder` (mergeado) tiene que acumular semanas de data primero; después una integración de replay; después portar cada uno |
+| **LAYERING** (`layering_*`) | ✅ **LISTO** (screening) | Sí — 11 keys reales | Portado (`LayeringActor`, piloto del nuevo feed L2 crudo `RawL2Snapshot`, NO bucketed); solo backtesteable en ventanas con L2 grabado (recorder arrancó 2026-07-09) — ver `docs/NAUTILUS_L2_DEPTH_FEED_DESIGN_SPIKE.md` |
+| `spoofing`, `flipping`, `ltht`, `absorption_passive`, heatmap-a-precio | ⏳ **PENDIENTE** | **NO** — no publican nada en Nautilus | El feed L2 crudo (`RawL2Snapshot`) YA EXISTE (piloto `layering` shippeado) — falta la re-autoría por-detector de cada uno, secuencia en `docs/NAUTILUS_L2_DEPTH_FEED_DESIGN_SPIKE.md` §8 |
 | **`pay_movement`** | ⏳ **PENDIENTE** (reclasificado — antes "portable-ya") | **NO** — su núcleo se rompe sobre buckets | Necesita **L2 crudo**, NO es portable-ya. Su semántica es spoof detection vía pull+stack con gate de distancia **$10–$200** ("nivel cercano pero distinto"). En buckets de $100 los adyacentes están a exactamente $100 → el gate **se colapsa** a "mismo bucket vs el de al lado", destruyendo el núcleo — independiente de la aproximación de trades. Las 7 keys afectadas. Ver explore Engram #2387, decisión #2389 |
 | `queue-position` | 🔴 **IMPOSIBLE** | No, y no lo será | Binance no expone order IDs (stream público). Solo un modelo FIFO probabilístico (otro proyecto) |
 | `ob_depth`, `wall_persistence`, `passive_level_tracker` | ⚪ **SOLO-VIVO** | No en backtest | Dependen de REST polling / SQLite 14 días — **sin fuente para backtest**. **NO** los desbloquea el recorder L2; necesitan su propio upgrade de captura |
 
-**Regla de oro:** ✅ LISTO = DOM + walls + stacking + exhaustion → usables en Cribado. Todo lo demás de 3.2 → **no lo pongas en un YAML de backtest**, no publica.
+**Regla de oro:** ✅ LISTO = DOM + walls + stacking + exhaustion + layering → usables en Cribado. Todo lo demás de 3.2 → **no lo pongas en un YAML de backtest**, no publica.
 
 **Trust tier — TODO 3.2 es SCREENING-only.** Sirve para filtrar candidatos (Cribado, "¿genera señales?"), **NO** para promover a VALIDATED/paper/testnet/real hasta que exista P1.3 (fills book-aware). Ver `docs/NAUTILUS_STATUS.md` §4.2 por qué P1.3 está diferido y su gatillo.
 
@@ -290,6 +291,20 @@ Los 3 keys `refreshing_*` **nunca** se fabrican con un valor fantasma — resuel
 
 ---
 
+## Módulo 3.2 LAYERING (`layering_*`) — Nautilus, SCREENING-only (piloto feed L2 crudo)
+
+**11 keys, TODAS recuperables**, pero desde una fuente DISTINTA a DOM/WALLS/STACKING/EXHAUSTION: `LayeringActor` (`backend_nautilus/indicators/depth/layering_actor.py`) consume el nuevo data-type **`RawL2Snapshot`** (`backend_nautilus/data/depth_data.py`) — el book por-precio reconstruido, no el `BucketedDepthSnapshot` bucketed en $100. Es el detector piloto (Paso 1/§8 de `docs/NAUTILUS_L2_DEPTH_FEED_DESIGN_SPIKE.md`) que valida end-to-end el feed L2 crudo → actor → registry, elegido por ser el más limpio del inventario pendiente (sin dependencia de `_classify`, sin walls, pura forma del book).
+
+**Fuente de datos: `DepthL2Reconstructor` sobre los Parquet diff+checkpoint del `DepthL2RawRecorder`**, con un loader chunked por-día (backtest) y una reconstrucción incremental en vivo desde `@depth@100ms` (live). El L2 crudo solo se graba hacia adelante desde 2026-07-09 — el histórico Ene-Jun **no tiene L2** (irrecuperable, Binance no sirve diffs L2 históricos), así que `layering_*` solo es backtesteable sobre ventanas con L2 grabado.
+
+**Re-autorado sobre sim-time, simétrico bid/ask.** El `time.time()` legacy (`layering.py:41`) está exterminado — el único timestamp es `data.ts_event` del snapshot. Un snapshot con `gap=True`/`no_data=True` nunca computa static layering (degrada a book vacío), sin excepción por lado.
+
+**Trust tier: SCREENING-only** — mismo régimen que DOM/WALLS/STACKING/EXHAUSTION (Cribado sí, promoción a VALIDATED/paper/testnet/real no, hasta P1.3 fills book-aware).
+
+**Pendiente (deuda técnica remanente de 3.2):** `spoofing`, `flipping`, `ltht`, `absorption_passive`, `pulling`, `pay_movement`, `refreshing_*` — el feed L2 crudo que los desbloquea **ya existe** (esta misma pieza); falta la re-autoría por-detector de cada uno, secuencia propuesta en `docs/NAUTILUS_L2_DEPTH_FEED_DESIGN_SPIKE.md` §8.
+
+---
+
 ## Módulo 3.1 Changepoint / BOCPD (`changepoint_*`) — Nautilus, SCREENING-only
 
 **15 keys, standalone, independientes de Módulo 3.2 Depth.** `ChangepointActor`
@@ -340,12 +355,12 @@ operador (`<`, `>`, `==`, ...), así que una condición de régimen calmo tipo
 
 ## Tier 3 — DEUDA TÉCNICA (no usar) (~112 indicadores)
 
-**Resto del Módulo 3.2 Depth** (motor Legacy `backend/`): `pulling_*`, `lthttf_*`, `spoofing_*`, `layering_*`, `flipping_*`, etc. — no portados a Nautilus (`walls_*`/`nearest_*_wall`, `stacking_*`/`sat_on_*` y `exhaustion_*` YA portados, ver secciones arriba; `refreshing_*` queda `None` por falta de correlación con trades). Funciona en live (el WebSocket de profundidad alimenta `BookTracker`), pero requiere:
+**Resto del Módulo 3.2 Depth** (motor Legacy `backend/`): `pulling_*`, `lthttf_*`, `spoofing_*`, `flipping_*`, etc. — no portados a Nautilus (`walls_*`/`nearest_*_wall`, `stacking_*`/`sat_on_*`, `exhaustion_*` y, desde el piloto del feed L2 crudo, `layering_*` YA portados, ver secciones arriba; `refreshing_*` queda `None` por falta de correlación con trades). Funciona en live (el WebSocket de profundidad alimenta `BookTracker`), pero requiere:
 
 - Snapshots de profundidad históricos del `DepthHFRecorder` para el rango (data/btcusdt/depth_snapshots/).
 - El modo `full` del backtester Legacy (depth solo se procesa ahí).
 
-Por decisión actual de prioridades **no se está trabajando**. En Nautilus, `dom_*` (arriba) ya está portado y usable en Cribado; el resto de esta familia sigue sin portar.
+Por decisión actual de prioridades **no se está trabajando** en la mayoría de estos. En Nautilus, `dom_*`/`walls_*`/`stacking_*`/`exhaustion_*` (bucketed) y ahora `layering_*` (feed L2 crudo, piloto) ya están portados y usables en Cribado; el resto de esta familia (`pulling`, `spoofing`, `flipping`, `ltht`, `absorption_passive`, `pay_movement`, `refreshing_*`) sigue sin portar — la pieza compartida que los desbloquea (el feed L2 crudo) ya existe, falta la re-autoría por-detector (`docs/NAUTILUS_L2_DEPTH_FEED_DESIGN_SPIKE.md` §8).
 
 Si en el futuro querés usarlos en el motor Legacy: validá la cobertura empírica con `scripts/audit_indicator_coverage.py --mode full` y leé `docs/DEPTH_AND_SUPERVISOR.md`.
 
