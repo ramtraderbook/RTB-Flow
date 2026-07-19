@@ -9,6 +9,15 @@ import pyarrow.parquet as pq
 
 logger = logging.getLogger(__name__)
 
+# ── Raw-L2 chunked loader constants (design D2, Option A) ──────────────────
+_DAY_MS = 86_400_000
+# <=20min self-seeding sub-windows: bounds each in-memory
+# DepthL2Reconstructor.load() call to a small diff/checkpoint slice (honors
+# FIX W2's RAM envelope — never materializes a whole day of L2 diffs at
+# once). 86_400_000 / 1_200_000 = 72 exact sub-windows per UTC day, no
+# remainder.
+_RAW_L2_SUB_WINDOW_MS = 20 * 60 * 1000
+
 
 class DataLoader:
     """Lee archivos Parquet descargados y los expone como DataFrames."""
@@ -217,6 +226,137 @@ class DataLoader:
         depths = list(self.iter_depth(date_from, date_to, symbol))
         depths.sort(key=lambda d: d.ts_init)
         return depths
+
+    def iter_raw_l2(
+        self,
+        date_from: str,
+        date_to: str,
+        symbol: str = "btcusdt",
+        sample_interval_ms: int = 100,
+    ):
+        """Genera `RawL2Snapshot` full per-price, día por día, en sub-ventanas
+        <=20min self-seeding (design D2, Opción A — raw-L2 feed pilot).
+
+        Cross-importa `DepthL2Reconstructor`
+        (`backend/recorder/depth_l2_reconstructor.py`) — ÚNICO punto de
+        import cruzado hacia el motor Legacy en este pilot (design D3): el
+        reconstructor es puro/determinístico, sin wall-clock en su lógica,
+        y no se modifica ni un carácter acá.
+
+        Por cada día del rango se recorre en sub-ventanas de
+        `_RAW_L2_SUB_WINDOW_MS` (20 min). Cada sub-ventana llama
+        `reconstructor.load(window_start_ms, window_end_ms)` — que YA aplica
+        internamente el lookback `CHECKPOINT_LOOKBACK_MS` (10 min) para
+        encontrar la semilla-checkpoint más reciente sin traer el día
+        completo a memoria, y YA incluye el día anterior vía
+        `_dates_for_range` (así una sub-ventana que arranca a medianoche
+        encuentra el checkpoint de cierre del día previo). No hace falta
+        re-implementar ese offset acá — es el mecanismo EXISTENTE del
+        reconstructor, reusado tal cual.
+
+        Dentro de cada sub-ventana se muestrea el grid a
+        `sample_interval_ms` llamando `reconstruct_book_at(T)` por cada `T`
+        — cada `RawL2Snapshot` es entonces, por construcción, EXACTAMENTE
+        el resultado de esa llamada pública (spec "RawL2Snapshot contract
+        parity"; translation gate en
+        `backend_nautilus/tests/test_raw_l2_translation.py`).
+
+        Nunca fabrica un book vacío silencioso: cuando no hay checkpoint
+        semilla (`checkpoint_ts == -1`), el snapshot sale con
+        `no_data=True` — DISTINTO de `gap=True` (spec "no seed checkpoint
+        is distinguishable from a mid-stream gap"). Si no existen
+        directorios/archivos `depth_l2_raw` para el símbolo, el
+        reconstructor degrada a estructuras vacías (nunca lanza excepción)
+        y CADA muestra del rango sale `no_data=True`.
+
+        Yields:
+            RawL2Snapshot, en orden de generación (ya ascendente por ts —
+            días y sub-ventanas se recorren en orden, y cada sub-ventana
+            muestrea con paso fijo hacia adelante).
+        """
+        from backend.recorder.depth_l2_reconstructor import DepthL2Reconstructor
+        from backend_nautilus.data.catalog_helpers import make_instrument
+        from backend_nautilus.data.depth_data import RawL2Snapshot
+
+        interval = int(sample_interval_ms)
+        if interval <= 0:
+            raise ValueError("sample_interval_ms debe ser > 0")
+
+        instrument = make_instrument()
+        dates = self._date_range(date_from, date_to)
+        reconstructor = DepthL2Reconstructor(data_dir=self.data_dir, symbol=symbol)
+
+        for date_str in dates:
+            day_start_ms = self._day_start_ms(date_str)
+            day_end_ms = day_start_ms + _DAY_MS
+            window_start = day_start_ms
+            while window_start < day_end_ms:
+                window_end = min(window_start + _RAW_L2_SUB_WINDOW_MS, day_end_ms)
+                reconstructor.load(window_start, window_end)
+                sample_ts = window_start
+                while sample_ts < window_end:
+                    book = reconstructor.reconstruct_book_at(sample_ts)
+                    yield self._raw_l2_snapshot_from_book(book, instrument, RawL2Snapshot)
+                    sample_ts += interval
+                window_start = window_end
+
+    def load_raw_l2(
+        self,
+        date_from: str,
+        date_to: str,
+        symbol: str = "btcusdt",
+        sample_interval_ms: int = 100,
+    ) -> list:
+        """Materializa `iter_raw_l2()` en una lista ordenada por `ts_init`.
+
+        ⚠️ NO usar para alimentar el `BacktestEngine` en producción — con
+        `sample_interval_ms=100` default, UN solo día son 864.000
+        `RawL2Snapshot` full-per-price (~28GB+ medido para un book
+        REST-seeded de ~1000 niveles/lado, ver
+        `test_raw_l2_day_scale_load.py::TestListPathEngineFeedRAMBound`;
+        JD round1 CRITICAL 2). El feed de producción
+        (`engine_runner.add_raw_l2_data_to_engine`) NO llama a este método
+        — consume `iter_raw_l2()` directamente en batches acotados
+        (`_RAW_L2_ENGINE_BATCH_MS`). Este método queda para tests/análisis
+        de rangos chicos donde tener la lista completa en memoria es
+        intencional (ordenamiento/inspección), rango sin `depth_l2_raw/` ->
+        lista con `no_data=True` en cada muestra, nunca excepción (mismo
+        contrato de degradación que `load_depth()`).
+        """
+        snapshots = list(
+            self.iter_raw_l2(date_from, date_to, symbol=symbol, sample_interval_ms=sample_interval_ms)
+        )
+        snapshots.sort(key=lambda s: s.ts_init)
+        return snapshots
+
+    @staticmethod
+    def _raw_l2_snapshot_from_book(book: dict, instrument, raw_l2_cls):
+        """Convierte el dict de `reconstruct_book_at()`/`_empty_book_result()`
+        a un `RawL2Snapshot`. Único punto de conversión — mantiene la
+        exactitud del translation gate (ningún reordenamiento/redondeo
+        adicional respecto de lo que el reconstructor ya devuelve).
+        """
+        ts_ns = int(book["ts"]) * 1_000_000
+        no_data = book["checkpoint_ts"] == -1
+        return raw_l2_cls(
+            instrument_id=instrument.id,
+            bid_prices=list(book["bids"].keys()),
+            bid_qtys=list(book["bids"].values()),
+            ask_prices=list(book["asks"].keys()),
+            ask_qtys=list(book["asks"].values()),
+            gap=bool(book["gap"]),
+            no_data=bool(no_data),
+            ts_event=ts_ns,
+            ts_init=ts_ns,
+        )
+
+    @staticmethod
+    def _day_start_ms(date_str: str) -> int:
+        """Timestamp ms (UTC) de las 00:00:00 del día `YYYY-MM-DD`."""
+        d = datetime.datetime.strptime(date_str, "%Y-%m-%d").replace(
+            tzinfo=datetime.timezone.utc
+        )
+        return int(d.timestamp() * 1000)
 
     def load_liquidations(
         self, date_from: str, date_to: str, symbol: str = "btcusdt"

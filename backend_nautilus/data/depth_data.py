@@ -73,3 +73,62 @@ class BucketedDepthSnapshot(Data):
             "ts_init": pa.int64(),
         },
     )
+
+
+@customdataclass
+class RawL2Snapshot(Data):
+    """Snapshot L2 crudo (full per-price book) — raw-L2 feed pilot (Paso 1).
+
+    A diferencia de `BucketedDepthSnapshot` (buckets $100), este tipo carga
+    el book COMPLETO por precio (todos los rungs reales, sin agrupar ni
+    truncar). `layering._detect_static_layering` computa `avg_qty` sobre
+    TODAS las cantidades del book para derivar su threshold — un cap top-N
+    o un bucketing cambiaría ese promedio y corrompería la detección, no
+    solo perdería profundidad (design D1). El full-depth también es lo que
+    hace exacto el translation gate contra
+    `DepthL2Reconstructor.reconstruct_book_at(T)` (un bucketing introduce
+    error de redondeo de punto flotante en el floor-a-bucket).
+
+    Campos:
+        instrument_id: instrumento del snapshot.
+        bid_prices/bid_qtys: precios/cantidades bid, orden descendente
+            (mismo orden que devuelve `reconstruct_book_at`).
+        ask_prices/ask_qtys: precios/cantidades ask, orden ascendente.
+        gap: True si el book es reconstruido-pero-sospechoso — el
+            reconstructor detectó un quiebre de secuencia (`pu != prev.u`)
+            entre el checkpoint semilla y `ts_event`.
+        no_data: True si no hubo checkpoint semilla disponible (nunca se
+            fabrica un book vacío silencioso como si fuera "book real
+            vacío"). DISTINTO de `gap` — spec "no seed checkpoint is
+            distinguishable from a mid-stream gap".
+
+    `ts_event`/`ts_init` los provee el decorador `@customdataclass` — no se
+    redeclaran acá (mismo patrón que `BucketedDepthSnapshot`).
+
+    `_schema` se predefine manualmente por el mismo motivo que
+    `BucketedDepthSnapshot`: el derivador automático de
+    `@customdataclass` no soporta anotaciones `list[float]`.
+    """
+
+    instrument_id: InstrumentId
+    bid_prices: list[float]
+    bid_qtys: list[float]
+    ask_prices: list[float]
+    ask_qtys: list[float]
+    gap: bool
+    no_data: bool
+
+    _schema = pa.schema(
+        {
+            "instrument_id": pa.string(),
+            "bid_prices": pa.list_(pa.float64()),
+            "bid_qtys": pa.list_(pa.float64()),
+            "ask_prices": pa.list_(pa.float64()),
+            "ask_qtys": pa.list_(pa.float64()),
+            "gap": pa.bool_(),
+            "no_data": pa.bool_(),
+            "type": pa.string(),
+            "ts_event": pa.int64(),
+            "ts_init": pa.int64(),
+        },
+    )
