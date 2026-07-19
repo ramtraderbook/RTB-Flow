@@ -195,7 +195,7 @@ type AAnalysis = (typeof ALL_A_ANALYSES)[number]
 
 // ── Familia A ────────────────────────────────────────────────────────────────
 
-function FamiliaATab() {
+function FamiliaATab({ isActive = true }: { isActive?: boolean }) {
   const ctrl = useRobustnessJob({
     basePath: '/api/robustness',
     storageKey: 'rtb.robustness.familiaA.jobId',
@@ -431,7 +431,12 @@ function FamiliaATab() {
           )}
 
           {result.montecarlo ? (
-            <MonteCarloFanChart montecarlo={result.montecarlo} />
+            // Only mount the Recharts chart while this tab is visible. Tabs stay
+            // MOUNTED via CSS display:none (so long jobs survive tab switches),
+            // but a Recharts ResponsiveContainer in a display:none parent measures
+            // 0x0 and logs "width/height should be > 0" warnings. Gating on
+            // isActive keeps the console clean and avoids a 0x0 first paint.
+            isActive ? <MonteCarloFanChart montecarlo={result.montecarlo} /> : null
           ) : (
             analysesRun && !analysesRun.includes('montecarlo') && <NotSelectedCard label="Monte Carlo" />
           )}
@@ -843,7 +848,7 @@ function RobustnessPanel() {
         data-testid="tab-panel-familiaA"
         style={{ display: activeTab === 'familiaA' ? 'block' : 'none' }}
       >
-        <FamiliaATab />
+        <FamiliaATab isActive={activeTab === 'familiaA'} />
       </div>
       <div
         role="tabpanel"
