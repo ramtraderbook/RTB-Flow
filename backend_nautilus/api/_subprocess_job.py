@@ -293,6 +293,17 @@ class JobManager:
                     job.status = "cancelled"
                 elif rc == 0:
                     job.status = "done"
+                elif job.output_path is not None and job.output_path.exists():
+                    # A non-zero rc from a verdict CLI (WFO: WARNING=4 / FAIL=1;
+                    # Scenarios: REJECT=1 / INCONCLUSIVE=3 / CAUTION=4) that STILL
+                    # wrote its report is a COMPLETED analysis with a non-PASS
+                    # verdict — NOT a job failure. The verdict lives in the report
+                    # JSON, so surface the job as `done` and let /result + the UI
+                    # render the folds/scenarios instead of a bare "error". A real
+                    # abort (subprocess/fidelity/env failure — the CLIs' distinct
+                    # exit 5) fails BEFORE the report write, so output_path stays
+                    # absent and falls through to "error" below.
+                    job.status = "done"
                 else:
                     job.status = "error"
                     if job.log_path and job.log_path.exists():

@@ -336,6 +336,60 @@ def test_job_lifecycle_run_status_result(client, tmp_path):
     assert data["oos_profitable_count"] == 3
 
 
+def test_fail_verdict_nonzero_exit_still_served(client, tmp_path):
+    """REGRESSION: a WFO CLI that WROTE a valid report but exited non-zero
+    because the VERDICT is FAIL (exit 1) / WARNING (exit 4) is a COMPLETED
+    analysis, NOT a job failure. The job must be `done` and /result must serve
+    the report so the UI renders the folds — never a bare `error` + 404.
+    (A real abort exits 5 BEFORE writing output -> stays `error`, covered by
+    test_job_error_status_on_nonzero_exit which writes no output.)"""
+    fake_report = {
+        "schema_version": "familia_b_wfo/4",
+        "verdict": "FAIL",
+        "oos_profitable_count": 0,
+        "median_decay_pct": 0.0,
+        "folds": [],
+    }
+
+    class _FakeFailVerdictProc:
+        def __init__(self, output_path: str):
+            self.pid = 44445
+            self._output_path = output_path
+            self._waited = False
+
+        def wait(self):
+            if not self._waited:
+                self._waited = True
+                with open(self._output_path, "w", encoding="utf-8") as fh:
+                    json.dump(fake_report, fh)
+            return 1  # FAIL verdict exit code (NOT an abort=5)
+
+    def fake_popen(cmd, **kwargs):
+        output_idx = cmd.index("--output")
+        return _FakeFailVerdictProc(cmd[output_idx + 1])
+
+    with patch("subprocess.Popen", side_effect=fake_popen):
+        run_resp = client.post(f"{_BASE}/run", json=_valid_body())
+        assert run_resp.status_code == 200, run_resp.text
+        job_id = run_resp.json()["job_id"]
+
+    deadline = time.time() + 10
+    status = "running"
+    while time.time() < deadline:
+        status_resp = client.get(f"{_BASE}/status/{job_id}")
+        status = status_resp.json()["status"]
+        if status != "running":
+            break
+        time.sleep(0.05)
+
+    assert status == "done", f"FAIL-verdict job should be done, got {status}"
+    assert status_resp.json().get("returncode") == 1
+
+    result_resp = client.get(f"{_BASE}/result/{job_id}")
+    assert result_resp.status_code == 200, result_resp.text
+    assert result_resp.json()["verdict"] == "FAIL"
+
+
 # ── Single-flight guard (fix 4): one running job per feed at a time ────────
 
 def test_second_concurrent_run_returns_409(client):
