@@ -19,7 +19,7 @@
 Bots ejecutan operaciones cortas (scalping/intradía). Para decidir consumen datos objetivos de TODOS los timeframes: aggTrades tick-by-tick, DOM live, niveles de TFs mayores (VWAP diario/semanal, Volume Profile, VPOC, VAH/VAL, OI). Lo que define la operativa es el horizonte de ejecución corto, no una restricción de datos. Las decisiones las toma el Motor de Señales por convergencia directa de los Módulos 3.0/3.1/3.2. Sin AI.
 
 **Análisis con IA (mediano/largo plazo) — COMPLEMENTARIO, SOLO LECTURA:**
-AI Analysis Engine (claude-sonnet-4-6) analiza en horizontes de semanas a meses con indicadores acumulados, DOM 30s/SQLite y contexto macro. Output exclusivo para lectura personal de Ramiro. Independiente de la operativa automatizada.
+AI Analysis Engine (default `claude-sonnet-5`, selector de 8 modelos vía OpenCode Zen) analiza en **horizonte swing** con indicadores acumulados, DOM 30s/SQLite y contexto macro. La estructura de fondo se lee en 1W/1M, pero el escenario que emite declara una validez de **3 a 10 días** — no es un análisis de meses ni de intradía. Los niveles del plan salen SOLO de fuentes estructurales (muros DOM **persistentes** con ventana de 168h, VP 1D/1W/1M, naked VPOCs, VWAP semanal/mensual, máximos/mínimos semanales) — nunca del snapshot instantáneo del DOM ni del 1H. Output exclusivo para lectura personal de Ramiro. Independiente de la operativa automatizada. Ver `docs/AI_MODULE.md` § "Horizonte swing".
 
 ---
 
@@ -35,7 +35,7 @@ AI Analysis Engine (claude-sonnet-4-6) analiza en horizontes de semanas a meses 
 - **La fidelidad se audita abriendo TRADES reales**, no solo gates/spot_check. Un gate que compara dos salidas del MISMO code path (snapshot-vs-snapshot) es ciego a los bugs de ese path. Comparar entry/exit prices trade-por-trade contra la verdad independiente.
 - Las estrategias YAML (Paso 7) se diseñan primero para scalping (5m) e intradía (15m/1h). Swing es baja prioridad.
 - **El edge se valida en dos pasos (motor Nautilus):** primero se FILTRAN candidatos con el modo **Cribado** (cache, rápido, solo "¿genera señales?") y luego se CONFIRMA el PnL de los finalistas con **Replay Nautilus** (fills del `SimulatedExchange`, fiel a paper/real). Ver "Terminología canónica de backtesting".
-- DepthRecorder 30s/SQLite sirve al Módulo AI y monitoreo live. (DepthHFRecorder 1s/Parquet es del motor Legacy; el Módulo 3.2 Depth está portado a Nautilus SOLO como DOM/WALLS/STACKING/EXHAUSTION, SCREENING-tier — el resto, en `docs/BACKTEST_INDICATOR_TIERS.md`, sigue siendo deuda técnica.)
+- DepthRecorder 30s/SQLite sirve al Módulo AI y monitoreo live. **Si está caído, el Módulo AI pierde su fuente PRIMARIA de niveles DOM** (muros persistentes) y degrada a Volume Profile/VWAP/price levels — lo declara en el prompt y en `confidence_metadata.persistent_depth`, nunca lo sustituye en silencio con el snapshot instantáneo. (DepthHFRecorder 1s/Parquet es del motor Legacy; el Módulo 3.2 Depth está portado a Nautilus SOLO como DOM/WALLS/STACKING/EXHAUSTION, SCREENING-tier — el resto, en `docs/BACKTEST_INDICATOR_TIERS.md`, sigue siendo deuda técnica.)
 - **Nunca** agregar `Co-Authored-By` ni atribución AI en commits. Conventional commits únicamente.
 - **Nunca** hacer build después de cambios.
 - **Nunca** usar `cat`/`grep`/`find`/`sed`/`ls`. Usar `bat`/`rg`/`fd`/`sd`/`eza` (instalar via brew si falta).
@@ -662,7 +662,7 @@ Documentación más corta y específica, orientada a tareas puntuales.
 | [`docs/BACKTEST_INDICATOR_TIERS.md`](docs/BACKTEST_INDICATOR_TIERS.md) | **Qué indicadores podés usar en YAMLs HOY**: `liq_*` está portado a Nautilus (145 keys) pero depende de forceOrder grabado; sin data publica `None`; `dom_*`/WALLS/STACKING/EXHAUSTION (Depth 3.2) portados pero SCREENING-only; resto de 3.2 (pulling/spoofing/layering) sigue como deuda técnica. Cómo regenerar la cobertura empírica |
 | [`docs/archive/INDICATOR_CACHE.md`](docs/archive/INDICATOR_CACHE.md) | **(ARCHIVADO — legacy)** Indicator Stream Cache del motor `backend/` (Capa 1/2/3). El cache canónico para hunt de edge es el **Cribado Nautilus** → ver `docs/NAUTILUS_BACKTESTER_USAGE.md` |
 | [`docs/PLAYWRIGHT_VISUAL_TESTING.md`](docs/PLAYWRIGHT_VISUAL_TESTING.md) | Testing visual del frontend Nautilus con Playwright |
-| [`docs/AI_MODULE.md`](docs/AI_MODULE.md) | AI Analysis Engine: arquitectura, endpoints, protocolo de 5 pasos |
+| [`docs/AI_MODULE.md`](docs/AI_MODULE.md) | AI Analysis Engine: arquitectura, endpoints, protocolo de 5 pasos, **horizonte swing** (banda de ruido del DOM, pisos de peso, muros persistentes 168h) |
 | [`docs/SETUP_PROBABILITY_ENGINE.md`](docs/SETUP_PROBABILITY_ENGINE.md) | **Guía completa del Setup Probability Engine** (estudios A-F, cálculo P̂/N/CI Wilson, probabilidad dinámica/secuencial, lectura de la UI, uso práctico) — books de probabilidad condicional solo-investigación, aislado del Motor de Señales; NUNCA alimenta señales/bots |
 | [`docs/LLM_GENERATOR.md`](docs/LLM_GENERATOR.md) | LLM Generator v2: pipeline semántico, arquetipos, catálogos, validación R01-R08+RA01, CLI |
 | [`docs/LLM_MAINTENANCE.md`](docs/LLM_MAINTENANCE.md) | Mantenimiento del LLM Generator |

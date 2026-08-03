@@ -386,6 +386,7 @@ Todo claim del LLM puede verificarse en el dashboard via `evidence_blocks`.
 | `vwap_session`, `price_vs_vwap_session_pct` | VWAP Multi | ✅ |
 | `price_{period}_breakout`, `price_{period}_tap` | Price Levels | ✅ |
 | `bid_walls`, `ask_walls`, `nearest_support/resistance` | DOM | ✅ |
+| `persistent_bid_walls`, `persistent_ask_walls` | Muros persistentes (`PersistentWallsTable`) | ✅ — es la fuente DOM **más** auditable: el panel del frontend consulta el mismo `GET /api/depth/persistent-walls` |
 | `ob_depth_ratio_*pct` | OB Depth | ❌ no recolectado por el prompt AI v2 |
 | `vwap_weekly`, `vwap_monthly`, `vwap_semiannual`, `vwap_annual` | VWAP Multi | ✅ |
 | `vpoc_1W`, `vpoc_1M`, `naked_vpocs_*` | Volume Profile | ❌ solo via snapshot |

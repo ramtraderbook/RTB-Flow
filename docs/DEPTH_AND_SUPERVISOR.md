@@ -12,8 +12,8 @@
   - Tabla `depth_snapshots`: id, timestamp, price
   - Tabla `depth_levels`: snapshot_id, price_level, bid_qty, ask_qty
 - **Retención:** 14 días con auto-limpieza cada 100 ciclos (~50 min)
-- **Tamaño máximo:** ~30-40 MB
-- **Usos:** `WallPersistenceAnalyzer` (persistent walls) + AI Analysis Engine
+- **Tamaño:** ~150 MB con la ventana de 14 días llena (medido 2026-08-03: 154 MB). El "~30-40 MB" que decía esta línea estaba desactualizado por un factor de ~4 — no usarlo para dimensionar disco.
+- **Usos:** `WallPersistenceAnalyzer` — que a su vez alimenta **(a)** el panel de muros persistentes del frontend y **(b)** el bloque de niveles DOM del **AI Analysis Engine**, donde es la **fuente primaria** de niveles del horizonte swing (ventana 168h; ver `docs/AI_MODULE.md` § "Horizonte swing"). Si este recorder está caído, el módulo AI pierde su fuente primaria de niveles y lo declara en `confidence_metadata.persistent_depth`.
 - **API:**
   - `GET /api/recorder/depth/status` — estado + tamaño + snapshots + fechas
   - `POST /api/recorder/depth/start` — activar
