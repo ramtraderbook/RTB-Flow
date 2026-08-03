@@ -863,6 +863,11 @@ class Database:
         # Mantener sincronizado con `AIAnalysisModule.get_analysis_history()`: si un campo
         # pesado se excluye del listado en memoria pero no de acá, la vista persistida y la
         # vista en memoria divergen en tamaño sin que nada lo advierta.
+        #
+        # NO agregar `scorecard_anchor` a esta lista. Es el reemplazo deliberado y
+        # liviano de `snapshot` (dos campos: precio de referencia y timestamp) y es lo
+        # ÚNICO que le permite al scorecard emitir un veredicto después de un reinicio
+        # del backend. Excluirlo devuelve el bug de "SIN_DATOS tras cada restart".
         slim = {
             k: v for k, v in analysis.items()
             if k not in (

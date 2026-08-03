@@ -542,6 +542,17 @@ class AIAnalysisModule:
             parsed["snapshot"] = snapshot
             parsed["dom_analysis"] = dom_analysis
             parsed["persistent_walls"] = persistent_walls
+            # Anclaje del scorecard — sobrevive al reinicio del backend.
+            # `snapshot` NO se persiste (pesa ~750 indicadores), así que tras un
+            # restart el análisis recargado desde SQLite perdía `price_last` y el
+            # scorecard devolvía SIN_DATOS en vez de un veredicto. Con la ventana
+            # de 168h del horizonte swing eso pasa casi siempre: un call de una
+            # semana atraviesa reinicios. Se persiste solo el dato mínimo que el
+            # scorecard necesita — el precio de referencia — no la foto entera.
+            parsed["scorecard_anchor"] = {
+                "price_last": snapshot.get("price_last"),
+                "collected_at": snapshot.get("collected_at"),
+            }
             parsed["used_indicators"] = snapshot.get("used_indicators", [])
             parsed["omitted_indicators"] = snapshot.get("omitted_indicators", [])
             parsed["confidence_metadata"] = confidence_metadata
@@ -828,6 +839,29 @@ class AIAnalysisModule:
             except Exception:
                 ts_dt = None
 
+        def _observed_at() -> datetime | None:
+            """Momento en que se OBSERVÓ el precio de referencia.
+
+            `generated_at` se estampa DESPUÉS de la llamada al LLM (25-60s), pero
+            el precio se leyó ANTES de construir el prompt. La ventana de klines
+            debe arrancar cuando se observó el precio, no cuando terminó de
+            escribirse el informe — si no, el primer minuto del recorrido queda
+            fuera del high/low y un toque de SL temprano se vuelve invisible.
+            """
+            raw = None
+            for key in ("scorecard_anchor", "snapshot"):
+                block = self._last_analysis.get(key)
+                if isinstance(block, dict) and block.get("collected_at"):
+                    raw = block["collected_at"]
+                    break
+            if not raw:
+                return None
+            try:
+                dt = datetime.fromisoformat(str(raw))
+                return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+            except Exception:
+                return None
+
         # Guard de antigüedad (mismo límite que _extract_prev_summary, 168h por
         # default): un análisis más viejo no se inyecta al prompt, así que tampoco
         # mostramos su scorecard. El techo de 168h NO es arbitrario — garantiza que
@@ -850,17 +884,54 @@ class AIAnalysisModule:
                 )
                 return None
 
-        prev_snapshot = self._last_analysis.get("snapshot") or {}
-        # Sin precio del momento no se inventa un proxy: evaluate_scenario devuelve
-        # SIN_DATOS antes que un veredicto falseado contra el nivel de entrada.
+        # Precio de referencia del análisis anterior. Se busca en dos lugares por
+        # orden de preferencia:
+        #   1. `snapshot.price_last` — la fuente original, presente mientras el
+        #      análisis siga en memoria (no cambia el comportamiento existente).
+        #   2. `scorecard_anchor.price_last` — el anclaje mínimo que SÍ se
+        #      persiste en SQLite. Es el único que sobrevive a un reinicio del
+        #      backend, porque `snapshot` se excluye del JSON por tamaño.
+        # Los análisis guardados ANTES de que existiera el anclaje no lo tienen:
+        # en ese caso price_then queda None y `evaluate_scenario` devuelve
+        # SIN_DATOS. Sin precio del momento no se inventa un proxy — antes un
+        # veredicto vacío que uno falseado contra el nivel de entrada.
+        prev_snapshot = self._last_analysis.get("snapshot")
+        anchor = self._last_analysis.get("scorecard_anchor")
+        # Defensivo con el TIPO, no solo con el valor: estos dicts vuelven de
+        # `json.loads` de una fila persistida. Una fila corrupta o de un esquema
+        # futuro puede traer un string donde esperamos un dict, y `.get()` sobre
+        # un string es un AttributeError.
+        prev_snapshot = prev_snapshot if isinstance(prev_snapshot, dict) else {}
+        anchor = anchor if isinstance(anchor, dict) else {}
+
         price_then = prev_snapshot.get("price_last")
+        if price_then is None:
+            price_then = anchor.get("price_last")
+            if price_then is not None:
+                logger.info("Scorecard: precio de referencia tomado del anclaje persistido")
+
+        # `json.dumps(..., default=str)` convierte a string cualquier numérico no
+        # nativo (Decimal, numpy.float64). Un string pasa el guard `is None` de
+        # `evaluate_scenario` y revienta recién al comparar. Se coacciona acá.
+        if price_then is not None:
+            try:
+                price_then = float(price_then)
+            except (TypeError, ValueError):
+                logger.warning(
+                    "Scorecard: precio de referencia no numérico (%r), se descarta", price_then
+                )
+                price_then = None
 
         # ── Recorrido real del precio vía klines ──────────────────────────
         period_high: float | None = None
         period_low: float | None = None
         if self._rest_client is not None and ts_dt is not None:
             try:
-                start_ms = int(ts_dt.timestamp() * 1000)
+                # Arrancar la ventana en la OBSERVACIÓN del precio, no en la
+                # generación del informe (ver `_observed_at`). Si no hay dato de
+                # observación se cae a `generated_at`, el comportamiento previo.
+                window_start = _observed_at() or ts_dt
+                start_ms = int(window_start.timestamp() * 1000)
                 now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
                 # Velas de 15m cubren bien horizontes de horas a pocos días (límite 1000)
                 t0 = time.monotonic()

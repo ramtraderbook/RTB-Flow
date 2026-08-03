@@ -171,30 +171,46 @@ def evaluate_scenario(
     # Dirección correcta: ¿el precio se movió a favor de la tesis?
     direction_correct = (price_now > price_then) if is_long else (price_now < price_then)
 
-    # Con klines: usar los extremos reales del período para tocar niveles
+    # Con klines: usar los extremos reales del período para tocar niveles.
+    #
+    # SIN klines (modo discreto) el "rango" es solo el par (precio entonces,
+    # precio ahora). Eso permite PROBAR que un nivel fue tocado — si uno de esos
+    # dos puntos ya lo cruza, se cruzó — pero NUNCA permite probar lo contrario:
+    # entre ambos puntos el precio pudo haber ido a cualquier lado. Un `False`
+    # calculado en modo discreto significa "no me consta", no "no pasó".
+    # Devolverlo como False sería afirmar algo que el dato no sostiene.
     hi = period_high if has_klines else max(price_then, price_now)
     lo = period_low if has_klines else min(price_then, price_now)
 
+    def _touched(level: float | None) -> bool | None:
+        """True = tocado (probado) · False = NO tocado (solo con klines) · None = no consta."""
+        if level is None:
+            return None
+        hit = (lo <= level) if is_long else (hi >= level)
+        if hit:
+            return True
+        return False if has_klines else None
+
     # Entrada tocada: para LARGOS se entra comprando en retroceso (low <= entry);
     # para CORTOS se entra vendiendo en rebote (high >= entry).
-    entry_touched: bool | None = None
-    if entry_lvl is not None:
-        entry_touched = (lo <= entry_lvl) if is_long else (hi >= entry_lvl)
-
+    entry_touched = _touched(entry_lvl)
     # SL tocado: LARGOS si low <= SL; CORTOS si high >= SL.
-    sl_hit: bool | None = None
-    if sl_lvl is not None:
-        sl_hit = (lo <= sl_lvl) if is_long else (hi >= sl_lvl)
-
+    sl_hit = _touched(sl_lvl)
     # Invalidación tocada: misma direccionalidad que el SL.
-    invalidation_hit: bool | None = None
-    if inval_lvl is not None:
-        invalidation_hit = (lo <= inval_lvl) if is_long else (hi >= inval_lvl)
+    invalidation_hit = _touched(inval_lvl)
 
     # ── Veredicto ─────────────────────────────────────────────────────────
     # Limitación honesta: con solo high/low del período NO conocemos el orden
     # temporal (si tocó target antes o después que SL). Lo reflejamos en PARCIAL.
     stopped = bool(sl_hit) or bool(invalidation_hit)
+
+    # ¿Hay algún nivel de corte cuyo estado NO nos consta? Pasa en modo discreto:
+    # el nivel existe, no lo vimos tocado, pero tampoco pudimos mirar el recorrido.
+    # Sin esto, un fallo de red al traer klines convertía un "no sé" en un ACIERTO
+    # que afirma textualmente "sin tocar el stop loss" — la clase de afirmación que
+    # el owner no puede refutar y que este proyecto no emite.
+    stop_unverifiable = sl_hit is None and sl_lvl is not None
+    stop_unverifiable = stop_unverifiable or (invalidation_hit is None and inval_lvl is not None)
 
     if stopped and direction_correct:
         verdict = "PARCIAL"
@@ -205,6 +221,13 @@ def evaluate_scenario(
     elif stopped:
         verdict = "FALLO"
         detail = "El precio alcanzó el stop loss / nivel de invalidación. Escenario invalidado."
+    elif direction_correct and stop_unverifiable:
+        verdict = "PARCIAL"
+        detail = (
+            "El precio terminó a favor de la tesis, pero NO se pudo verificar el recorrido "
+            "intra-período: sin datos de máximos/mínimos no se sabe si el stop loss o la "
+            "invalidación llegaron a tocarse en el medio. No se afirma acierto limpio."
+        )
     elif direction_correct:
         verdict = "ACIERTO"
         detail = "El precio se movió a favor de la tesis sin tocar el stop loss ni la invalidación."

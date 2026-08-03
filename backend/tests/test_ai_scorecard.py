@@ -109,14 +109,54 @@ def test_esperar_no_directional_verdict():
     assert r["direction_correct"] is None
 
 
-def test_discrete_mode_when_no_klines():
+def test_discrete_mode_never_claims_a_clean_acierto():
+    """Sin klines NO se puede afirmar que el SL no se tocó.
+
+    El "rango" del modo discreto son solo dos puntos: precio entonces y precio
+    ahora. Eso PRUEBA un toque (si uno de los dos ya cruza el nivel) pero nunca
+    puede probar lo contrario — entre ambos puntos el precio pudo ir a cualquier
+    lado. Acá subió de 94.900 a 96.000 con SL en 93.500: pudo haber bajado a
+    93.000 en el medio y volver. El veredicto honesto es PARCIAL, no ACIERTO.
+
+    (Este test afirmaba ACIERTO con el comentario "discrete low=94900 > SL no
+    toca". Ese `low` no era el mínimo real del período — era min(entonces, ahora).)
+    """
     r = evaluate_scenario(
         direction="LARGOS", entry="94.800", stop_loss="93.500", invalidation="",
         price_then=94900.0, price_now=96000.0,
         period_high=None, period_low=None,
     )
     assert r["mode"] == "discrete"
-    assert r["verdict"] == "ACIERTO"  # subió, y discrete low=94900 > SL no toca
+    assert r["verdict"] == "PARCIAL"
+    assert r["sl_hit"] is None, "un 'no me consta' no puede reportarse como False"
+    assert "no se pudo verificar" in r["detail"].lower()
+
+
+def test_discrete_mode_still_proves_a_touch():
+    """Lo que el modo discreto SÍ puede probar: que un nivel fue tocado.
+
+    Si el precio de ahora ya cruzó el SL, el toque es un hecho observado —
+    ahí no hay incertidumbre y el veredicto es FALLO, no PARCIAL.
+    """
+    r = evaluate_scenario(
+        direction="LARGOS", entry="94.800", stop_loss="93.500", invalidation="",
+        price_then=94900.0, price_now=93000.0,
+        period_high=None, period_low=None,
+    )
+    assert r["mode"] == "discrete"
+    assert r["sl_hit"] is True
+    assert r["verdict"] == "FALLO"
+
+
+def test_discrete_mode_without_levels_can_still_be_acierto():
+    """Sin SL ni invalidación no hay nada que verificar: no se degrada por las dudas."""
+    r = evaluate_scenario(
+        direction="LARGOS", entry="", stop_loss="", invalidation="",
+        price_then=94900.0, price_now=96000.0,
+        period_high=None, period_low=None,
+    )
+    assert r["mode"] == "discrete"
+    assert r["verdict"] == "ACIERTO"
 
 
 def test_sin_datos_when_no_price():
