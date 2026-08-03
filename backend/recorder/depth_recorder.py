@@ -279,16 +279,45 @@ class DepthRecorder:
             if total_snapshots == 0:
                 return [], 0
 
-            # Niveles agrupados con estadísticas
+            # Niveles agrupados con estadísticas POR LADO.
+            #
+            # CRÍTICO — por qué cada agregado va condicionado a `qty > 0`:
+            # `depth_levels` guarda una fila por (snapshot, bucket) con AMBOS
+            # lados. Un bucket que está ARRIBA del precio tiene `bid_qty = 0`, y
+            # uno que está ABAJO tiene `ask_qty = 0`. Promediar el lado bid sobre
+            # TODAS las filas del nivel mete los ceros de los períodos en que ese
+            # nivel estuvo del otro lado del precio, y aplasta el promedio.
+            #
+            # Medido sobre la DB real (168h, 2026-08-03): el nivel 64.500 aparece
+            # en 18.162 snapshots pero solo en 2.452 tenía bid. Su "promedio bid"
+            # daba 32 BTC; cuando REALMENTE era un muro bid promediaba 239 BTC —
+            # factor 7,4x. En 65.000 el factor era 178x. Con ventanas largas eso
+            # hunde a todo nivel que haya cruzado el precio durante el período, y
+            # en una semana tendencial los cruza a todos.
+            #
+            # `AVG(CASE WHEN ... END)` ignora los NULL en SQLite, así que el
+            # promedio queda sobre las apariciones REALES de ese lado. El conteo
+            # por lado se publica aparte para que la persistencia también sea por
+            # lado: "cuánto tiempo fue un muro bid", no "cuánto tiempo existió el
+            # bucket en el libro".
             async with db.execute(
                 """
                 SELECT
                     l.price_level,
                     COUNT(DISTINCT l.snapshot_id) AS appearances,
-                    AVG(l.bid_qty) AS avg_bid_qty,
+                    -- COUNT(DISTINCT ...), no SUM(CASE ...): `depth_levels` no
+                    -- tiene UNIQUE(snapshot_id, price_level), así que una fila
+                    -- duplicada (backfill manual, un segundo escritor futuro)
+                    -- inflaría un SUM y podría dar persistencia > 100%. El
+                    -- conteo por snapshot es inmune, igual que `appearances`.
+                    COUNT(DISTINCT CASE WHEN l.bid_qty > 0 THEN l.snapshot_id END) AS bid_appearances,
+                    AVG(CASE WHEN l.bid_qty > 0 THEN l.bid_qty END) AS avg_bid_qty,
                     MAX(l.bid_qty) AS max_bid_qty,
-                    AVG(l.ask_qty) AS avg_ask_qty,
+                    COUNT(DISTINCT CASE WHEN l.ask_qty > 0 THEN l.snapshot_id END) AS ask_appearances,
+                    AVG(CASE WHEN l.ask_qty > 0 THEN l.ask_qty END) AS avg_ask_qty,
                     MAX(l.ask_qty) AS max_ask_qty,
+                    MIN(CASE WHEN l.bid_qty > 0 THEN s.timestamp END) AS bid_first_seen,
+                    MIN(CASE WHEN l.ask_qty > 0 THEN s.timestamp END) AS ask_first_seen,
                     MIN(s.timestamp) AS first_seen,
                     MAX(s.timestamp) AS last_seen
                 FROM depth_levels l

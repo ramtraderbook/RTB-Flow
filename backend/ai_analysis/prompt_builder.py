@@ -800,7 +800,10 @@ class AnalysisPromptBuilder:
                     f"{qty_fmt(w.get(qty_key))} BTC | max {qty_fmt(w.get(max_key))} | "
                     f"{num_fmt(w.get('persistence_pct'), 1)}% | "
                     f"{num_fmt(hours, 1) if hours is not None else 'N/D'}h | "
-                    f"{'SÍ' if w.get('is_new') else 'NO'}"
+                    # `is_new` puede ser None = antigüedad DESCONOCIDA. Imprimir
+                    # "NO" ahí afirmaría que el muro no es nuevo sin saberlo, y
+                    # apagaría la sospecha de spoofing justo donde falta el dato.
+                    f"{'N/D' if w.get('is_new') is None else ('SÍ' if w['is_new'] else 'NO')}"
                 )
             return rows
 
@@ -1030,6 +1033,11 @@ en la próxima hora ya está muerto cuando llega al lector. Ver REGLA 6.
 Muros agregados sobre el historial grabado del libro. Un muro con alta persistencia
 lleva HORAS sostenido: eso es un nivel. Uno marcado como nuevo apareció en la última
 hora y puede ser spoofing — no lo uses para definir el plan.
+OJO: esta tabla es un RANKING de los niveles más pesados y sostenidos, no una lista
+de niveles "inusuales". Que un nivel figure acá NO significa que se destaque del
+resto. Para eso está la columna Fuerza: es el tamaño del nivel relativo al nivel
+típico de la banda, multiplicado por la fracción de tiempo que lo sostuvo. Una
+fuerza cerca de 1 es un nivel del montón; pesá la convicción en consecuencia.
 {persistent_section}
 
 ## DOM — MUROS ESTRUCTURALES DEL SNAPSHOT ACTUAL

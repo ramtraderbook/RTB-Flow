@@ -360,7 +360,28 @@ Criterio de exclusión: requieren historial del libro o son experimentales. Una 
 
 > **`wall_persistence` ya NO está excluido.** La razón original —"necesita historial de duración/aparición para ser confiable"— era correcta cuando no había historial acumulado. Hoy el DepthRecorder 30s/SQLite lleva semanas grabando (`data/depth_history.db`), y es justamente la fuente que el horizonte swing necesita. Se consume desde `module.py::_fetch_persistent_walls`, **fuera del IndicatorRegistry**, porque el analyzer es async y lee de SQLite — no publica claves al registry.
 
-> ⚠️ **Deuda conocida — `persistence_pct` se diluye a 168h.** `WallPersistenceAnalyzer` calcula `persistence_pct = apariciones / snapshots_totales` sobre **toda** la ventana, y filtra con `min_appearances_pct=0.30`. Pero solo agrega niveles dentro de ±3% del precio **actual**: en una semana donde BTC se movió más que eso, un nivel solo existió en el libro durante una fracción de los snapshots, y su persistencia queda sistemáticamente subestimada — con riesgo de que la sección "fuente primaria" quede vacía justo en semanas tendenciales. El analyzer fue diseñado y usado hasta ahora a 24h (`DepthModule`); el módulo AI es su primer consumidor a 168h. **Arreglarlo requiere normalizar la persistencia por la ventana en que el nivel fue observable, dentro de `WallPersistenceAnalyzer` — que es compartido con `DepthModule`**, así que queda como follow-up fuera del alcance del módulo AI. Mitigación actual: el prompt declara la ventana y la calidad, y `confidence_metadata.persistent_depth` expone el estado real.
+### Por qué el analyzer usa un ranking y no un umbral
+
+Al medir contra la DB real (40.371 snapshots / 14 días) aparecieron **dos defectos encadenados** que dejaban la sección primaria vacía justo en la ventana larga: a 24h devolvía 2 muros, a **168h devolvía cero**.
+
+**1 — Los ceros del otro lado.** `depth_levels` guarda una fila por (snapshot, bucket) con **ambos** lados. Un bucket arriba del precio tiene `bid_qty = 0`. Promediar el lado bid sobre todas las filas del nivel metía esos ceros en su propio promedio:
+
+| nivel | aparece en | tenía bid | promedio viejo | promedio real siendo bid |
+|-------|-----------:|----------:|---------------:|-------------------------:|
+| 64.500 | 18.162 | 2.452 | 32 BTC | **239 BTC** (7,4x) |
+| 65.000 | 15.901 | 89 | 1,5 BTC | **270 BTC** (178x) |
+
+Con ventanas largas eso hunde a todo nivel que haya cruzado el precio durante el período — y en una semana tendencial los cruza a todos. Ahora los promedios, los conteos y el `first_seen` son **por lado** (`AVG(CASE WHEN qty>0 ...)`).
+
+**2 — El umbral `3x el promedio` es inalcanzable sobre datos promediados en el tiempo.** Ese test es correcto para un *snapshot instantáneo* —ahí sí hay picos de 3x, y por eso el DOM live del módulo AI lo sigue usando— pero promediar 24h o 168h suaviza los picos: un muro de 400 BTC que aguanta veinte minutos se promedia a nada en un día. Medido en la banda ±3%: **max/promedio = 1,86x a 24h y 1,82x a 168h**, p90 = 1,6x. Calificaban **cero** niveles, ni bajando el umbral a 1,8x.
+
+**Se reemplazó por un ranking:** los `wall_persistence_top_n` (6) niveles de mayor **peso sostenido** por lado — tamaño medio *cuando el lado estuvo presente* × fracción del tiempo que lo sostuvo — con un piso absoluto en BTC (`wall_persistence_min_wall_btc`, 25) contra libros flacos y el piso de permanencia (`wall_persistence_min_appearances_pct`, **0,15**; bajó de 0,30 porque el conteo por lado es estrictamente más estricto y a 0,30 un nivel que alterna de lado quedaba descartado de ambos).
+
+> ⚠️ **Consecuencia que hay que leer bien: la lista ya NO es un test de significancia.** Antes, que un nivel apareciera implicaba "es ≥3x el nivel típico". Ahora implica "está entre los más pesados y sostenidos", que en un libro parejo puede no ser nada especial. Lo que dice cuán destacado es un nivel es la columna **Fuerza** (`wall_strength` = ratio contra el nivel típico × fracción sostenida): cerca de 1 es un nivel del montón. El prompt se lo advierte explícitamente al modelo y el panel del frontend cambió su copia ("niveles sostenidos", no "muros significativos").
+
+> **`is_new` puede ser `None`** = antigüedad desconocida (recorder de esquema anterior, sin `first_seen` por lado). No se cae al `first_seen` global: ese es la primera vez que apareció el bucket *de cualquier lado*, y usarlo apagaría la alerta de spoofing justo en el caso que la necesita — un nivel que fue ask hace días y recién ahora se volvió muro bid.
+
+Costo medido de la query: **1,9 s** a 168h sobre ~1,4M filas (timeout del call site: 20 s).
 
 ---
 

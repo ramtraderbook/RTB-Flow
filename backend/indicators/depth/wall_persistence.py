@@ -33,20 +33,64 @@ class WallPersistenceAnalyzer:
     def __init__(
         self,
         depth_recorder: DepthRecorder,
-        significance_threshold: float = 3.0,
-        min_appearances_pct: float = 0.30,
+        top_n: int | None = None,
+        min_appearances_pct: float | None = None,
+        min_wall_btc: float | None = None,
     ) -> None:
         """
         Args:
             depth_recorder: Instancia del DepthRecorder con los datos históricos.
-            significance_threshold: Un nivel es "muro" si su qty media es ≥ N veces
-                el promedio global. Default 3.0x.
-            min_appearances_pct: El nivel debe aparecer en al menos este % de los
-                snapshots del periodo. Default 30%.
+            top_n: Cuántos muros devolver por lado, rankeados por peso sostenido.
+            min_appearances_pct: El lado debe estar presente en al menos este % de
+                los snapshots del periodo.
+            min_wall_btc: Piso absoluto de tamaño. NO es un test de significancia
+                — solo evita listar niveles triviales en un libro flaco.
+
+        Los tres salen de `settings` si no se pasan (ver `backend/config.py`,
+        `wall_persistence_*`): son parámetros de calibración por mercado y un
+        operador tiene que poder tocarlos sin editar código, igual que el piso
+        hermano `ai_analysis_dom_min_wall_btc` del DOM instantáneo.
+
+        OJO con `min_appearances_pct`: el default bajó de 0,30 a 0,15 junto con
+        el cambio a conteo POR LADO. El 0,30 viejo se medía contra la existencia
+        del BUCKET en el libro, que es ~100% casi siempre — o sea, no filtraba
+        nada. Medido contra el mismo umbral, el conteo por lado sí muerde: un
+        nivel que en una semana volátil fue bid el 25% del tiempo y ask el 75%
+        quedaba descartado de AMBOS lados a 0,30, vaciando la sección por una
+        vía distinta a la que este cambio vino a arreglar. 0,15 de 168h son ~25
+        horas sostenidas: suficiente para excluir un muro flash, bajo para no
+        castigar a un nivel que alterna de lado.
+
+        SELECCIÓN POR RANKING, no por umbral (cambiado 2026-08-03).
+        Antes un nivel calificaba si su qty media era ≥ 3x el promedio global.
+        Ese test es correcto para un SNAPSHOT instantáneo —donde sí hay picos de
+        3x, y por eso el DOM live del módulo AI lo sigue usando— pero es
+        estructuralmente inalcanzable sobre una cantidad PROMEDIADA EN EL TIEMPO:
+        promediar 24h o 168h suaviza los picos. Un muro de 400 BTC que aguanta
+        veinte minutos se promedia a nada en un día.
+
+        Medido sobre la DB real (2026-08-03, banda ±3%): el ratio máximo/promedio
+        es 1,86x a 24h y 1,82x a 168h; el p90 es 1,6x. Con umbral 3x calificaban
+        CERO niveles — ni bajándolo a 1,8x. El síntoma era que a 24h el análisis
+        devolvía muros y a 168h devolvía la sección vacía.
+
+        El ranking responde la pregunta que realmente importa para swing: cuáles
+        son los niveles MÁS PESADOS Y SOSTENIDOS de la ventana. `wall_strength`
+        se conserva como ratio contra el promedio global para que el lector pueda
+        juzgar cuán destacado es cada uno — pero ya no es una compuerta.
         """
+        from backend.config import settings
+
         self.recorder = depth_recorder
-        self.threshold = significance_threshold
-        self.min_appearances_pct = min_appearances_pct
+        self.top_n = top_n if top_n is not None else settings.wall_persistence_top_n
+        self.min_appearances_pct = (
+            min_appearances_pct if min_appearances_pct is not None
+            else settings.wall_persistence_min_appearances_pct
+        )
+        self.min_wall_btc = (
+            min_wall_btc if min_wall_btc is not None
+            else settings.wall_persistence_min_wall_btc
+        )
 
         # Cache del último análisis
         self._last_result: dict | None = None
@@ -95,58 +139,98 @@ class WallPersistenceAnalyzer:
         if not aggregated:
             return self._empty_result(hours_back, current_price, quality_msg)
 
-        global_avg_bid = sum(r["avg_bid_qty"] for r in aggregated) / len(aggregated)
-        global_avg_ask = sum(r["avg_ask_qty"] for r in aggregated) / len(aggregated)
+        # Promedios globales POR LADO, sobre los niveles que TUVIERON ese lado
+        # presente. Un nivel que nunca fue bid aporta None, no cero: contarlo como
+        # cero hundiría el promedio y haría que `wall_strength` exagerara a
+        # cualquier muro mediocre.
+        def _global_avg(key: str) -> float:
+            vals = [r[key] for r in aggregated if r.get(key)]
+            return sum(vals) / len(vals) if vals else 0.0
+
+        global_avg_bid = _global_avg("avg_bid_qty")
+        global_avg_ask = _global_avg("avg_ask_qty")
 
         min_appearances = total_snapshots * self.min_appearances_pct
         hour_ago_ts = now_ts - 3600
 
-        bid_walls: list[dict] = []
-        ask_walls: list[dict] = []
+        def _side_walls(
+            side_avg_key: str, max_key: str, count_key: str,
+            first_key: str, global_avg: float,
+        ) -> list[dict]:
+            """Rankea los muros de un lado por peso sostenido y devuelve el top N."""
+            candidates: list[dict] = []
+            for row in aggregated:
+                avg_qty = row.get(side_avg_key)
+                if not avg_qty or avg_qty < self.min_wall_btc:
+                    continue
 
-        for row in aggregated:
-            appearances = row["appearances"]
-            persistence_pct = appearances / total_snapshots * 100
+                # Persistencia POR LADO: "durante qué fracción de la ventana este
+                # nivel fue un muro de ESTE lado". La medida vieja contaba la
+                # existencia del bucket en el libro, que es otra cosa — un nivel
+                # podía figurar con 95% habiendo sido muro bid solo el 12% del
+                # tiempo. Fallback al conteo total si el recorder es de un esquema
+                # anterior: degradar es preferible a romper.
+                side_appearances = row.get(count_key)
+                if side_appearances is None:
+                    side_appearances = row["appearances"]
+                if side_appearances < min_appearances:
+                    continue
 
-            if appearances < min_appearances:
-                continue
+                persistence_pct = side_appearances / total_snapshots * 100
+                distance_pct = (row["price_level"] - current_price) / current_price * 100
 
-            distance_pct = (row["price_level"] - current_price) / current_price * 100
-            direction = "ABOVE" if distance_pct > 0 else "BELOW"
-            first_seen_hours_ago = (now_ts - row["first_seen"]) / 3600 if row["first_seen"] else None
-            is_new = row.get("first_seen", 0) >= hour_ago_ts
+                # `first_seen` POR LADO. NO se cae al `first_seen` global: ese es
+                # la primera vez que el BUCKET apareció, de cualquier lado. Un
+                # nivel que fue ask hace 3 días y recién ahora se volvió muro bid
+                # reportaría 72h de antigüedad para su lado bid y `is_new=False`
+                # — apagando justo la alerta de spoofing del panel para el caso
+                # que la necesita. Si el dato del lado no está (recorder de
+                # esquema anterior), la antigüedad es DESCONOCIDA: None en ambos
+                # campos. `is_new=False` sería afirmar que no es nuevo.
+                first_seen = row.get(first_key)
+                hours_ago = (now_ts - first_seen) / 3600 if first_seen is not None else None
 
-            # Muro BID
-            if global_avg_bid > 0 and row["avg_bid_qty"] >= global_avg_bid * self.threshold:
-                wall_strength = (row["avg_bid_qty"] / global_avg_bid) * (persistence_pct / 100)
-                bid_walls.append({
+                candidates.append({
                     "price": row["price_level"],
-                    "avg_bid_qty": round(row["avg_bid_qty"], 4),
-                    "max_bid_qty": round(row["max_bid_qty"], 4),
+                    side_avg_key: round(avg_qty, 4),
+                    max_key: round(row[max_key], 4),
                     "persistence_pct": round(persistence_pct, 2),
-                    "wall_strength": round(wall_strength, 3),
+                    # Ratio contra el nivel típico × tiempo sostenido. Ya NO es una
+                    # compuerta: es la columna que deja juzgar cuán destacado es.
+                    "wall_strength": round(
+                        (avg_qty / global_avg) * (persistence_pct / 100), 3
+                    ) if global_avg > 0 else 0.0,
                     "distance_pct": round(distance_pct, 4),
-                    "direction": direction,
-                    "first_seen_hours_ago": round(first_seen_hours_ago, 2) if first_seen_hours_ago else None,
-                    "is_new": is_new,
+                    "direction": "ABOVE" if distance_pct > 0 else "BELOW",
+                    # `is not None`, no truthiness: un muro visto justo ahora tiene
+                    # hours_ago == 0.0, que es un dato real, no un faltante.
+                    "first_seen_hours_ago": round(hours_ago, 2) if hours_ago is not None else None,
+                    # None = antigüedad desconocida (≠ False = "no es nuevo").
+                    "is_new": (first_seen >= hour_ago_ts) if first_seen is not None else None,
+                    # Clave de ranking, interna: peso medio × fracción sostenida.
+                    # No se divide por el promedio global porque es constante por
+                    # lado — dividir no cambiaría el orden, solo la escala.
+                    "_score": avg_qty * (persistence_pct / 100),
                 })
 
-            # Muro ASK
-            if global_avg_ask > 0 and row["avg_ask_qty"] >= global_avg_ask * self.threshold:
-                wall_strength = (row["avg_ask_qty"] / global_avg_ask) * (persistence_pct / 100)
-                ask_walls.append({
-                    "price": row["price_level"],
-                    "avg_ask_qty": round(row["avg_ask_qty"], 4),
-                    "max_ask_qty": round(row["max_ask_qty"], 4),
-                    "persistence_pct": round(persistence_pct, 2),
-                    "wall_strength": round(wall_strength, 3),
-                    "distance_pct": round(distance_pct, 4),
-                    "direction": direction,
-                    "first_seen_hours_ago": round(first_seen_hours_ago, 2) if first_seen_hours_ago else None,
-                    "is_new": is_new,
-                })
+            candidates.sort(key=lambda w: w["_score"], reverse=True)
+            top = candidates[: self.top_n]
+            for w in top:
+                w.pop("_score", None)
+            return top
 
-        # Ordenar por distancia absoluta al precio
+        bid_walls = _side_walls(
+            "avg_bid_qty", "max_bid_qty", "bid_appearances", "bid_first_seen", global_avg_bid
+        )
+        ask_walls = _side_walls(
+            "avg_ask_qty", "max_ask_qty", "ask_appearances", "ask_first_seen", global_avg_ask
+        )
+
+        # Ordenar por distancia absoluta al precio (orden de presentación).
+        # OJO: el RECORTE a top_n ya se hizo por peso sostenido; este sort solo
+        # reordena a los que sobrevivieron. Nunca invertir el orden de las dos
+        # operaciones — recortar por cercanía traería los más cercanos, que es
+        # justo lo que este módulo dejó de hacer.
         bid_walls.sort(key=lambda x: abs(x["distance_pct"]))
         ask_walls.sort(key=lambda x: abs(x["distance_pct"]))
 

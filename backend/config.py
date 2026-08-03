@@ -51,6 +51,17 @@ class Settings(BaseSettings):
     ai_analysis_persistent_walls_hours: int = 168
     # Rango de precio del analisis de persistencia, en % alrededor del precio.
     ai_analysis_persistent_walls_range_pct: float = 3.0
+    # ── Muros persistentes (WallPersistenceAnalyzer, historial DepthRecorder) ──
+    # Calibracion por mercado: un operador debe poder tocarlos sin editar codigo.
+    # La seleccion es un RANKING por peso sostenido, no un umbral de significancia
+    # (el "3x el promedio" es inalcanzable sobre datos promediados en el tiempo —
+    # ver el docstring del analyzer). Por eso el piso absoluto en BTC importa: es
+    # lo unico que evita listar niveles triviales en un libro flaco.
+    wall_persistence_top_n: int = 6
+    wall_persistence_min_wall_btc: float = 25.0
+    # 0.15, no 0.30: el conteo pasó a ser POR LADO y con 0.30 un nivel que alterna
+    # de lado en una semana volatil quedaba descartado de ambos lados.
+    wall_persistence_min_appearances_pct: float = 0.15
     # Edad maxima del analisis anterior para memoria narrativa y scorecard.
     # 168h = 7 dias: un call de horizonte semanal no se puede evaluar a las 48h.
     ai_analysis_memory_max_age_hours: float = 168.0

@@ -116,7 +116,7 @@ export default function PersistentWallsTable() {
 
           {nearAskPrice == null && nearBidPrice == null && (
             <div className="px-3 py-2 text-xs" style={{ color: '#334155' }}>
-              Sin muros significativos en rango ±3%
+              Sin niveles sostenidos en rango ±3%
             </div>
           )}
 
@@ -142,6 +142,13 @@ function WallRow({ side, price, strength, persistence, dist, isNew }) {
   const distColor = dist == null ? '#475569' : dist >= 0 ? '#f43f5e' : '#22c55e'
   const statusLabel = isNew ? 'NUEVO' : 'PERSIST.'
   const statusColor = isNew ? '#f59e0b' : '#94a3b8'
+  // La lista es un RANKING de los niveles mas pesados y sostenidos, no el
+  // resultado de un test de significancia: figurar aca no implica ser inusual.
+  // La columna Fuerza es la que dice cuan destacado es un nivel (ratio contra
+  // el nivel tipico x fraccion del tiempo sostenida).
+  const statusTitle = isNew
+    ? '⚠️ Apareció recientemente — puede ser spoofing'
+    : 'Entre los niveles más pesados y sostenidos del historial 24h (ranking, no umbral)'
 
   return (
     <div
@@ -173,7 +180,7 @@ function WallRow({ side, price, strength, persistence, dist, isNew }) {
       <span
         className="text-center text-xs"
         style={{ color: statusColor, fontSize: '10px' }}
-        title={isNew ? '⚠️ Apareció recientemente — puede ser spoofing' : 'Muro confirmado en historial 24h'}
+        title={statusTitle}
       >
         {statusLabel}
       </span>
