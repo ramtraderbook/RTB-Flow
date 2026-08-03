@@ -811,6 +811,7 @@ class AnalysisResponseParser:
             "sesgo_corto": "",
             "sesgo_largo": "",
             "invalidation": "",
+            "validity_horizon": "",  # "5-7 días" — horizonte swing declarado por el modelo
             "scenarios": {},  # {"alcista": int, "lateral": int, "bajista": int}
         }
 
@@ -855,6 +856,14 @@ class AnalysisResponseParser:
                 if inv_line:
                     exec_data["invalidation"] = inv_line.group(0).strip()[:400]
 
+            # Horizonte de validez (swing): el PASO 4 lo pide en días.
+            hz_m = re.search(
+                r"Horizonte\s+de\s+validez\s*\*{0,2}\s*[:—\-]+\s*\*{0,2}\s*([^\n]+)",
+                step4_clean, re.IGNORECASE
+            )
+            if hz_m:
+                exec_data["validity_horizon"] = hz_m.group(1).strip()[:120]
+
         # ── Desde RESUMEN EJECUTIVO ───────────────────────────────────────
         if summary_text:
             # Limpiar markdown del resumen antes de parsear
@@ -885,6 +894,12 @@ class AnalysisResponseParser:
             inv_sum = _line_after(r"Invalidaci[oó]n\s+del\s+escenario", summary_clean)
             if inv_sum:
                 exec_data["invalidation"] = inv_sum
+
+            # Horizonte de validez del resumen (gana sobre el del PASO 4: el
+            # resumen es la tabla canónica que el trader lee y copia).
+            hz_sum = _line_after(r"Horizonte\s+de\s+validez", summary_clean)
+            if hz_sum:
+                exec_data["validity_horizon"] = hz_sum[:120]
 
             # Dirección del resumen (sobreescribe la del paso 4 si existe)
             dir_sum = re.search(

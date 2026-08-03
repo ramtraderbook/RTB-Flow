@@ -16,7 +16,7 @@ from backend.ai_analysis.claude_client import (
     LLMAnalysisClient,
 )
 from backend.ai_analysis.collector import MarketDataCollector
-from backend.ai_analysis.dom_processor import DOMProcessor
+from backend.ai_analysis.dom_processor import DOMProcessor, compute_noise_band
 from backend.ai_analysis.prompt_builder import AnalysisPromptBuilder
 from backend.ai_analysis.response_parser import AnalysisResponseParser
 
@@ -27,6 +27,28 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 HISTORY_MAX = 10  # Máximo de análisis almacenados en memoria
+
+# ── Bounds de los settings del horizonte swing ────────────────────────────────
+# Los settings salen de `.env` y nadie los valida ahí. El endpoint REST del mismo
+# analyzer (`GET /api/depth/persistent-walls`) SÍ acota sus parámetros
+# (`hours` ge=1 le=168, `range_pct` ge=0.5 le=10.0); replicamos esos bounds acá
+# para que el módulo AI no pueda emitir una query que el contrato REST rechazaría.
+_PERSISTENT_WALLS_HOURS_MIN = 1
+_PERSISTENT_WALLS_HOURS_MAX = 168
+_PERSISTENT_WALLS_RANGE_PCT_MIN = 0.5
+_PERSISTENT_WALLS_RANGE_PCT_MAX = 10.0
+
+# Techo de la memoria narrativa y del scorecard. NO es estético: el scorecard
+# verifica el recorrido con klines de 15m y `limit=1000` (≈250h). Binance, con
+# startTime+endTime+limit, devuelve las 1000 velas MÁS VIEJAS desde startTime —
+# no las más recientes. Con una ventana mayor a 250h el high/low se calcularía
+# sobre un período truncado que NO llega hasta "ahora", produciendo un veredicto
+# ACIERTO/FALLO falso y silencioso. 240h deja margen sobre las 250h teóricas.
+_MEMORY_MAX_AGE_CEILING_H = 240.0
+
+
+def _clamp(value: float, low: float, high: float) -> float:
+    return max(low, min(high, value))
 
 # Patrones podados a lo que `MarketDataCollector.collect()` puede REALMENTE
 # registrar en `data_gaps` — ver
@@ -169,7 +191,28 @@ class AIAnalysisModule:
         # Throttle: timestamp of last successfully started analysis
         self._last_generated_at: datetime | None = None
 
-    def _build_confidence_metadata(self, snapshot: dict, dom_analysis: dict) -> dict:
+    @staticmethod
+    def _persistence_status(persistent_walls: dict | None) -> str:
+        """Traduce el resultado del WallPersistenceAnalyzer a un status de dominio.
+
+        La persistencia es la fuente PRIMARIA de niveles DOM del horizonte swing.
+        Si cae, el informe degrada de verdad — y eso tiene que verse en la
+        metadata de confianza, no solo en el texto del prompt. Sin esto, un
+        recorder caído produce `passive_depth: READY` (calculado solo sobre el
+        snapshot live) mientras el bloque primario está vacío: exactamente el
+        tipo de afirmación que el owner no puede refutar mirando el frontend.
+        """
+        if not persistent_walls:
+            return "MISSING"
+        quality = persistent_walls.get("analysis_quality")
+        snapshots = persistent_walls.get("total_snapshots") or 0
+        if snapshots <= 0 or quality == "INSUFFICIENT":
+            return "MISSING"
+        return {"HIGH": "READY", "MEDIUM": "PARTIAL", "LOW": "LIMITED"}.get(quality, "LIMITED")
+
+    def _build_confidence_metadata(
+        self, snapshot: dict, dom_analysis: dict, persistent_walls: dict | None = None
+    ) -> dict:
         """Construye la metadata de confianza por dominio."""
         uptime_h = float(snapshot.get("system_uptime_hours") or 0.0)
         gaps = snapshot.get("data_gaps", []) or []
@@ -226,8 +269,132 @@ class AIAnalysisModule:
                 "uptime_h": round(uptime_h, 2),
                 "gaps": passive_gaps,
             },
+            # Dominio propio: la persistencia no depende del uptime del proceso
+            # sino del historial ACUMULADO en SQLite, que sobrevive reinicios.
+            # Por eso no pasa por `status()` — un proceso recién arrancado puede
+            # tener 7 días de historial grabado.
+            "persistent_depth": {
+                "status": self._persistence_status(persistent_walls),
+                "quality": (persistent_walls or {}).get("analysis_quality"),
+                "snapshots": (persistent_walls or {}).get("total_snapshots") or 0,
+                "window_hours": (persistent_walls or {}).get("analysis_period_hours"),
+            },
             "overall": overall,
         }
+
+    def _process_dom(self, snapshot: dict) -> dict:
+        """Procesa el DOM live aplicando los pisos de distancia y peso.
+
+        La banda de ruido se ancla al rango diario real (`price_range_daily`),
+        no a un $ fijo: con BTC a 60k un nivel a $14 es ruido, con BTC a 6k no
+        lo sería. Ver `dom_processor.compute_noise_band`.
+        """
+        from backend.config import settings
+
+        dom_indicators = self.dom_store.get_indicators() if self.dom_store else {}
+        dom_levels = dom_indicators.get("dom_levels", [])
+        current_price = snapshot.get("price_last") or 0
+        noise_band = compute_noise_band(current_price, snapshot.get("price_range_daily"))
+        return self.dom_processor.process(
+            dom_levels,
+            current_price,
+            min_distance_usd=noise_band,
+            min_wall_btc=settings.ai_analysis_dom_min_wall_btc,
+        )
+
+    @staticmethod
+    def _memory_max_age_hours() -> float:
+        """Edad máxima aceptada para memoria narrativa y scorecard, acotada.
+
+        Ver `_MEMORY_MAX_AGE_CEILING_H`: por encima de ese techo el scorecard
+        evaluaría contra una ventana de klines truncada y emitiría un veredicto
+        falso sin avisar. Se acota antes que confiar en el `.env`.
+        """
+        from backend.config import settings
+
+        raw = float(settings.ai_analysis_memory_max_age_hours)
+        capped = _clamp(raw, 1.0, _MEMORY_MAX_AGE_CEILING_H)
+        if capped != raw:
+            logger.warning(
+                "Memoria AI: max_age %.1fh excede el techo verificable por klines, "
+                "acotada a %.1fh",
+                raw, capped,
+            )
+        return capped
+
+    def _get_wall_persistence_analyzer(self) -> Any:
+        """Obtiene el WallPersistenceAnalyzer del Módulo 3.2, o None.
+
+        Se resuelve en cada llamada (no se cachea) porque `DepthModule` lo asigna
+        recién cuando el DepthRecorder está listo — cachear un None de arranque
+        dejaría el bloque de persistencia apagado para toda la vida del proceso.
+        """
+        try:
+            depth_module = self.registry.get_module("depth") if self.registry else None
+        except Exception:
+            return None
+        return getattr(depth_module, "wall_persistence", None) if depth_module else None
+
+    async def _fetch_persistent_walls(self, current_price: Any) -> dict | None:
+        """Analiza muros persistentes en el historial del DepthRecorder.
+
+        Devuelve None si no hay analyzer, precio o el análisis falla/timeoutea —
+        el prompt degrada a "sin historial" en vez de romper el análisis entero.
+        """
+        from backend.config import settings
+
+        analyzer = self._get_wall_persistence_analyzer()
+        if analyzer is None:
+            logger.info("Muros persistentes: WallPersistenceAnalyzer no disponible")
+            return None
+
+        try:
+            price = float(current_price) if current_price is not None else 0.0
+        except (TypeError, ValueError):
+            price = 0.0
+        if price <= 0:
+            logger.info("Muros persistentes: sin precio de referencia, se omite")
+            return None
+
+        hours = int(_clamp(
+            settings.ai_analysis_persistent_walls_hours,
+            _PERSISTENT_WALLS_HOURS_MIN, _PERSISTENT_WALLS_HOURS_MAX,
+        ))
+        range_pct = _clamp(
+            settings.ai_analysis_persistent_walls_range_pct,
+            _PERSISTENT_WALLS_RANGE_PCT_MIN, _PERSISTENT_WALLS_RANGE_PCT_MAX,
+        )
+        if hours != settings.ai_analysis_persistent_walls_hours:
+            logger.warning(
+                "Muros persistentes: ventana %sh fuera de rango, acotada a %dh",
+                settings.ai_analysis_persistent_walls_hours, hours,
+            )
+
+        try:
+            t0 = time.monotonic()
+            result = await asyncio.wait_for(
+                analyzer.analyze(
+                    hours_back=hours,
+                    current_price=price,
+                    price_range_pct=range_pct,
+                ),
+                timeout=20.0,
+            )
+            logger.info(
+                "Muros persistentes: %dh, calidad=%s, %d bid / %d ask en %.1fs",
+                hours,
+                result.get("analysis_quality"),
+                len(result.get("persistent_bid_walls") or []),
+                len(result.get("persistent_ask_walls") or []),
+                time.monotonic() - t0,
+            )
+            return result
+        except asyncio.TimeoutError:
+            logger.warning("Muros persistentes: timeout (20s), se omite el bloque")
+            return None
+        except Exception as _e:
+            logger.warning("Muros persistentes: fallo del análisis: %s", _e)
+            return None
 
     async def generate_analysis(self, user_context: str = "", model: str | None = None, temperature: float | None = None, use_memory: bool = True) -> dict:
         """Genera el análisis completo llamando al LLM.
@@ -267,11 +434,17 @@ class AIAnalysisModule:
                 len(snapshot.get("data_gaps", [])),
             )
 
-            # 2. Procesar DOM
-            dom_indicators = self.dom_store.get_indicators() if self.dom_store else {}
-            dom_levels = dom_indicators.get("dom_levels", [])
-            current_price = snapshot.get("price_last") or 0
-            dom_analysis = self.dom_processor.process(dom_levels, current_price)
+            # 2. Procesar DOM (con pisos de distancia y peso — horizonte swing)
+            dom_analysis = self._process_dom(snapshot)
+
+            # 2.2 Muros persistentes del historial (DepthRecorder 30s/SQLite).
+            # Es la sección PRIMARIA del bloque DOM: un muro que lleva horas o días
+            # en el libro es un nivel estructural; el snapshot live solo dice qué
+            # hay en este instante. Fail-soft: si el recorder no está o la query
+            # falla, el análisis sigue con el snapshot live.
+            persistent_walls = await self._fetch_persistent_walls(
+                snapshot.get("price_last")
+            )
 
             # 2.5 Scorecard: evaluar si el call anterior se cumplió (antes de construir
             # el prompt, para que el modelo pueda autoevaluarse con el veredicto real).
@@ -298,7 +471,11 @@ class AIAnalysisModule:
                 prev_summary["outcome_verdict"] = prev_scorecard.get("verdict", "")
                 prev_summary["outcome_detail"] = prev_scorecard.get("detail", "")
             system_prompt, user_prompt = self.prompt_builder.build(
-                snapshot, dom_analysis, user_context, prev_summary=prev_summary
+                snapshot,
+                dom_analysis,
+                user_context,
+                prev_summary=prev_summary,
+                persistent_walls=persistent_walls,
             )
 
             # 4. Llamar al LLM (OpenCode Zen)
@@ -342,7 +519,9 @@ class AIAnalysisModule:
 
             # 5. Parsear respuesta (Fase 4: pasamos snapshot para evidence_blocks)
             parsed = self.response_parser.parse(raw_response, snapshot=snapshot)
-            confidence_metadata = self._build_confidence_metadata(snapshot, dom_analysis)
+            confidence_metadata = self._build_confidence_metadata(
+                snapshot, dom_analysis, persistent_walls
+            )
 
             # Debug: loguear qué secciones se parsearon y longitud de tweets
             _secs = parsed.get("sections", {})
@@ -362,6 +541,7 @@ class AIAnalysisModule:
             # 6. Enriquecer con metadata
             parsed["snapshot"] = snapshot
             parsed["dom_analysis"] = dom_analysis
+            parsed["persistent_walls"] = persistent_walls
             parsed["used_indicators"] = snapshot.get("used_indicators", [])
             parsed["omitted_indicators"] = snapshot.get("omitted_indicators", [])
             parsed["confidence_metadata"] = confidence_metadata
@@ -446,9 +626,14 @@ class AIAnalysisModule:
         """
         result = []
         for entry in self._analysis_history:
-            # Excluir snapshot (pesado) y dom_analysis del listado — se incluyen
-            # solo al cargar el análisis completo via /last o al generarlo.
-            slim = {k: v for k, v in entry.items() if k not in ("snapshot", "dom_analysis")}
+            # Excluir snapshot (pesado), dom_analysis y persistent_walls del
+            # listado — se incluyen solo al cargar el análisis completo via /last
+            # o al generarlo. `persistent_walls` trae las listas completas de
+            # muros del historial: mismo criterio de peso que los otros dos.
+            slim = {
+                k: v for k, v in entry.items()
+                if k not in ("snapshot", "dom_analysis", "persistent_walls")
+            }
             result.append(slim)
         return result
 
@@ -494,23 +679,40 @@ class AIAnalysisModule:
         remaining = settings.ai_analysis_throttle_seconds - elapsed
         return max(0.0, remaining)
 
-    def get_snapshot_only(self) -> dict:
+    async def get_snapshot_only(self, include_persistence: bool = False) -> dict:
         """Recopila y retorna solo el snapshot de datos (sin llamar a Claude).
 
         Útil para debug y verificación de disponibilidad de indicadores.
+
+        Args:
+            include_persistence: si True, agrega los muros persistentes para ver
+                EXACTAMENTE el material que recibe el modelo. **Default False a
+                propósito**: ese bloque dispara una agregación SQLite sobre toda
+                la ventana (168h ≈ 20.000 snapshots) y este endpoint, a diferencia
+                de `/generate`, NO tiene throttle. Dejarlo siempre activo convierte
+                una lectura en memoria de sub-milisegundo en una query pesada
+                repetible sin límite desde cualquier refresh automático.
         """
         snapshot = self.collector.collect()
         snapshot["system_uptime_hours"] = self._get_uptime()
 
-        dom_indicators = self.dom_store.get_indicators() if self.dom_store else {}
-        dom_levels = dom_indicators.get("dom_levels", [])
-        current_price = snapshot.get("price_last") or 0
-        dom_analysis = self.dom_processor.process(dom_levels, current_price)
-        confidence_metadata = self._build_confidence_metadata(snapshot, dom_analysis)
+        dom_analysis = self._process_dom(snapshot)
+        persistent_walls = (
+            await self._fetch_persistent_walls(snapshot.get("price_last"))
+            if include_persistence else None
+        )
+        confidence_metadata = self._build_confidence_metadata(
+                snapshot, dom_analysis, persistent_walls
+            )
+        if not include_persistence:
+            # Honestidad: no consultamos la persistencia, así que no podemos
+            # afirmar que falta. "MISSING" sería una lectura falsa del estado real.
+            confidence_metadata["persistent_depth"]["status"] = "NOT_QUERIED"
 
         return {
             "snapshot": snapshot,
             "dom_analysis": dom_analysis,
+            "persistent_walls": persistent_walls,
             "used_indicators": snapshot.get("used_indicators", []),
             "omitted_indicators": snapshot.get("omitted_indicators", []),
             "confidence_metadata": confidence_metadata,
@@ -521,13 +723,18 @@ class AIAnalysisModule:
         delta = datetime.now(timezone.utc) - self._start_time
         return delta.total_seconds() / 3600
 
-    def _extract_prev_summary(self, max_age_hours: float = 48.0) -> dict | None:
+    def _extract_prev_summary(self, max_age_hours: float | None = None) -> dict | None:
         """Extrae el resumen ejecutivo del análisis anterior para memoria contextual.
 
         Devuelve un dict con los campos clave del último análisis, o None si no hay
-        análisis previo o si el análisis es más antiguo que max_age_hours (default 24h).
-        Un análisis muy antiguo no aporta continuidad narrativa útil y podría confundir
-        al modelo con contexto de mercado desactualizado.
+        análisis previo o si el análisis es más antiguo que max_age_hours (default:
+        `settings.ai_analysis_memory_max_age_hours`, 168h = 7 días).
+
+        HORIZONTE SWING: el límite era 48h, coherente con un call intradía. Un
+        escenario planteado a días/semanas sigue vigente mucho después de 48h —
+        cortarlo ahí borraba la continuidad narrativa justo cuando más valía.
+        El techo son 7 días porque es la ventana que el scorecard puede verificar
+        con klines 15m (límite 1000 velas ≈ 250h).
 
         Campos incluidos (compactos, ~300-400 tokens adicionales en el prompt):
         - generated_at: timestamp del análisis anterior
@@ -541,6 +748,8 @@ class AIAnalysisModule:
         """
         if not self._last_analysis:
             return None
+        if max_age_hours is None:
+            max_age_hours = self._memory_max_age_hours()
         executive = self._last_analysis.get("executive") or {}
         generated_at = self._last_analysis.get("generated_at", "")
 
@@ -619,18 +828,26 @@ class AIAnalysisModule:
             except Exception:
                 ts_dt = None
 
-        # Guard de antigüedad (48h, igual que _extract_prev_summary): un análisis
-        # más viejo no se inyecta al prompt, así que tampoco mostramos su scorecard.
-        # Además garantiza que la ventana de klines 15m (≈250h) cubra todo el período.
+        # Guard de antigüedad (mismo límite que _extract_prev_summary, 168h por
+        # default): un análisis más viejo no se inyecta al prompt, así que tampoco
+        # mostramos su scorecard. El techo de 168h NO es arbitrario — garantiza que
+        # la ventana de klines 15m (límite 1000 velas ≈ 250h) cubra todo el período
+        # evaluado; con una ventana mayor el high/low del scorecard quedaría
+        # truncado y el veredicto sería falso.
         # Fail-closed: si hay timestamp pero no se pudo parsear, no se puede verificar
         # la antigüedad → no mostrar scorecard (no bypassear el guard).
+        max_age_hours = self._memory_max_age_hours()
+
         if generated_at and ts_dt is None:
             logger.info("Scorecard: timestamp del análisis previo no parseable, descartado")
             return None
         if ts_dt is not None:
             age_hours = (datetime.now(timezone.utc) - ts_dt).total_seconds() / 3600
-            if age_hours > 48.0:
-                logger.info("Scorecard: análisis previo descartado (%.1fh > 48h)", age_hours)
+            if age_hours > max_age_hours:
+                logger.info(
+                    "Scorecard: análisis previo descartado (%.1fh > %.1fh)",
+                    age_hours, max_age_hours,
+                )
                 return None
 
         prev_snapshot = self._last_analysis.get("snapshot") or {}

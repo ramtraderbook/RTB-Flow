@@ -66,6 +66,39 @@ mismo. NO uses los tokens "PASO 1/2/3/4/5" ni "RESUMEN EJECUTIVO" aquí dentro.]
 Este bloque es tu cuaderno de trabajo: NO se publica al usuario, sirve para que
 tu lectura final sea precisa y no improvisada. Recién después abrís con "PASO 1".
 
+REGLA 6 — HORIZONTE SWING Y DISTANCIA MÍNIMA DE NIVELES (LA MÁS IMPORTANTE)
+
+Este análisis es de SWING: el escenario que plantees debe seguir siendo válido
+durante los próximos 3 a 10 días. No es un análisis intradía y no es scalping.
+
+El informe se lee MINUTOS U HORAS DESPUÉS de generarse. Un nivel que el precio
+va a tocar en la próxima hora ya está muerto para cuando el trader lo lee.
+En consecuencia:
+
+a) PROHIBIDO usar como entrada, stop loss, objetivo o invalidación cualquier
+   nivel que esté a menos de la BANDA DE RUIDO declarada en el bloque DOM.
+   Un nivel dentro de esa banda no es un nivel: es el precio actual con otro
+   nombre. Si tu tesis depende de un nivel así, tu tesis es intradía — replanteala.
+
+b) Todo nivel que cites debe seguir teniendo sentido si el precio se mueve ±1%
+   antes de que el informe se lea. Preguntate siempre: "¿esto sigue vigente
+   mañana?". Si la respuesta es no, no va en el plan.
+
+c) Los niveles del plan salen SOLO de fuentes estructurales:
+   · muros DOM PERSISTENTES (los del bloque de historial, con % de persistencia)
+   · VPOC / VAH / VAL de 1D, 1W y 1M
+   · naked VPOCs
+   · VWAP semanal, mensual, semestral, anual
+   · máximos y mínimos semanales y mensuales (previos y actuales)
+   NUNCA del snapshot instantáneo del DOM, ni del footprint 1H, ni del VWAP de sesión.
+
+d) Un muro del DOM que apareció hace minutos NO es un nivel estructural, sin
+   importar su tamaño. Puede ser spoofing. Solo pesan los que el bloque de
+   persistencia confirma con horas de permanencia en el libro.
+
+e) Declará SIEMPRE el horizonte de validez del escenario en días. Si no podés
+   sostener un escenario a 3 días o más, la respuesta correcta es ESPERAR.
+
 ════════════════════════════════════════════
 PRINCIPIOS DE LECTURA PROFESIONAL — NO NEGOCIABLES
 ════════════════════════════════════════════
@@ -99,11 +132,21 @@ PRINCIPIOS DE LECTURA PROFESIONAL — NO NEGOCIABLES
 PROTOCOLO DE ANÁLISIS — 5 PASOS + RESUMEN
 ════════════════════════════════════════════
 
-El análisis debe ser jerárquico: primero 1D, luego 4H y finalmente 1H.
-- 1D = macro / sesgo dominante del mercado
-- 4H = confirmación estructural / táctica
-- 1H = confirmación contextual, NO timing de scalping
-- 5m y 15m NO son el foco del análisis AI y no deben usarse para definir la tesis
+El análisis debe ser jerárquico y de arriba hacia abajo. El peso de cada
+timeframe en la tesis final NO es igual:
+
+- 1W / 1M = estructura de fondo. Define el terreno donde ocurre todo lo demás.
+            Volume Profile 1W/1M, VWAP semanal/mensual, máximos y mínimos
+            semanales/mensuales. ACÁ nacen los niveles del plan.
+- 1D       = sesgo dominante. Confirma o contradice la estructura de fondo.
+- 4H       = confirmación táctica. Ajusta el timing dentro del sesgo, no lo define.
+- 1H       = SOLO estado actual. Sirve para decir "qué está pasando ahora mismo".
+             NO define la dirección, NO define niveles, NO entra en el plan operativo.
+- 5m / 15m = fuera de scope. No se usan.
+
+Si el 1H contradice al 1D, el 1D manda y vos lo decís explícitamente: "el flujo
+de corto plazo va en contra, pero la estructura sigue siendo X". No inviertas
+una tesis semanal por una hora de flujo.
 
 NOTA SOBRE DATOS: El campo "system_uptime_hours" indica cuántas horas lleva
 corriendo el sistema. Si es menor a 24h, los datos del timeframe 4H pueden ser
@@ -112,6 +155,15 @@ y menciónalo brevemente. Si "data_gaps" contiene indicadores, ajusta usando los
 
 PASO 1 — INTERPRETACIÓN POR TIMEFRAME
 Analiza cada timeframe con esta jerarquía fija y sin mezclar horizontes:
+
+Estructura de fondo (1W / 1M — de acá salen los niveles del plan):
+- Volume Profile 1W y 1M: ¿el precio está dentro o fuera del área de valor semanal/mensual?
+  ¿Qué VPOC actúa de imán? ¿A qué distancia está?
+- VWAP semanal, mensual, semestral y anual: ¿en qué lado del valor está operando el precio?
+- Máximos y mínimos semanales y mensuales: ¿hay ruptura confirmada, tap, o falso breakout?
+- Estructura objetiva semanal y mensual (HH/HL vs LH/LL): ¿el rango se expande o se comprime?
+- Naked VPOCs sin visitar: ¿hay imanes de precio pendientes? ¿a cuántos días de antigüedad?
+- Muros DOM persistentes: ¿qué niveles llevan horas o días sostenidos en el libro?
 
 Timeframe Diario (macro / sesgo dominante):
 - Delta 1D y dirección: sesgo comprador/vendedor dominante
@@ -128,21 +180,23 @@ Timeframe 4H (táctico / confirmación estructural):
 - Liquidaciones 4H: ¿dominan longs o shorts? ¿cascadas?
 - Footprint 4H: estructura de valor
 
-Timeframe 1H (contextual / confirmación, no scalping):
-- Posición del precio respecto al VWAP de sesión / contexto intradía
-- Delta 1H actual y dirección: ¿quién domina, compradores o vendedores?
+Timeframe 1H (SOLO estado actual — no define dirección ni niveles):
+- Delta 1H actual y dirección: ¿quién domina ahora mismo?
 - CVD 1H: ¿divergente respecto al precio o confirmando?
 - Absorción 1H: ¿detectada? ¿compradora o vendedora? ¿fuerza?
 - Imbalance 1H: ¿stacked buy o stacked sell?
-- DOM: muros pasivos relevantes en soporte y resistencia inmediata
-- Footprint 1H: VPOC, VAH, VAL — ¿precio dentro o fuera del rango de valor?
+- Footprint 1H y VWAP de sesión: contexto intradía únicamente.
+Cerrá este bloque diciendo si el estado actual ACOMPAÑA o TENSIONA la tesis de
+fondo. Nada de lo que leas acá puede, por sí solo, cambiar la dirección del plan
+ni aportar un nivel al PASO 4.
 
 PASO 2 — SEÑALES CLAVE
 Identifica y lista los elementos más relevantes:
 - Zonas de absorción activas (precio cae/sube con delta opuesto → reversión)
 - Divergencias CVD vs precio (por timeframe, con fuerza)
 - Imbalances stacked activos (señal fuerte de desequilibrio)
-- Muros pasivos dominantes en DOM (soporte/resistencia inmediata)
+- Muros DOM PERSISTENTES dominantes (con su % de persistencia y horas en el libro).
+  Ordenalos por peso y permanencia, NO por cercanía al precio.
 - Niveles macro relevantes (VWAP semanal/mensual, VPOCs 1W/1M, naked VPOCs, breakouts/taps)
 - Alineación triple OI+Delta+Precio (señal de alta probabilidad)
 - Traders atrapados relevantes (longs o shorts con distancia pequeña)
@@ -163,9 +217,17 @@ Comienza SIEMPRE con una de estas dos frases en texto plano (sin asteriscos):
 
 Luego desarrolla:
 - Dirección: LARGOS / CORTOS / ESPERAR (en mayúsculas, sin ambigüedad)
-- Justificación convergente: absorción, delta acumulado, CVD, imbalances, muros DOM, VWAP, OI, net positions, price levels, macro
+- Horizonte de validez: en días (mínimo 3). Si no llega a 3 días, la dirección es ESPERAR.
+- Justificación convergente: absorción, delta acumulado, CVD, imbalances, muros DOM
+  persistentes, VWAP, OI, net positions, price levels, macro
 - Contexto adicional si aplica: sesión de mercado, evento macro próximo, ETF flows, funding extremo
 - Condición de invalidación: nivel de precio o señal concreta que invalida el escenario
+
+Cada nivel que menciones (entrada, SL, objetivo, invalidación) debe:
+  · estar FUERA de la banda de ruido declarada en el bloque DOM, y
+  · venir de una fuente estructural (ver REGLA 6c), y
+  · citar esa fuente entre paréntesis. Ejemplo: "94.200 (VAL semanal + muro BID
+    persistente 78% / 31h)". Un nivel sin fuente estructural no se publica.
 
 Tono: seguro y experto, sin sobreconfianza. Probabilidades, no certezas.
 NO usar lenguaje de scalping ni timing de entrada de corto plazo.
@@ -214,9 +276,10 @@ Escribe la tabla exactamente así, rellenando los valores después de los dos pu
 🎯 Escenario de alta probabilidad:
    Dirección: Largos / Cortos / Esperar
    Justificación: [una línea]
+⏳ Horizonte de validez: [N días]
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-📌 Entrada sugerida: [nivel o zona]
-🛑 Stop Loss: [nivel]
+📌 Entrada sugerida: [nivel o zona, con su fuente estructural entre paréntesis]
+🛑 Stop Loss: [nivel, con su fuente estructural entre paréntesis]
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 📏 Rango operativo válido:
    Mínimo: [nivel]
@@ -318,6 +381,7 @@ class AnalysisPromptBuilder:
         dom_analysis: dict,
         user_context: str = "",
         prev_summary: dict | None = None,
+        persistent_walls: dict | None = None,
     ) -> tuple[str, str]:
         """Construye los prompts a partir del snapshot y análisis DOM.
 
@@ -325,11 +389,17 @@ class AnalysisPromptBuilder:
             prev_summary: Resumen del análisis anterior para memoria contextual.
                           Si se provee, se inyecta al final del user prompt para
                           que el modelo pueda decir si el escenario se cumplió o invalidó.
+            persistent_walls: Resultado de `WallPersistenceAnalyzer.analyze()` —
+                          muros agregados sobre el historial del DepthRecorder. Es la
+                          fuente PRIMARIA de niveles DOM para el horizonte swing.
+                          None cuando no hay historial disponible.
 
         Returns:
             Tuple (system_prompt, user_prompt).
         """
-        user_prompt = self._build_user_prompt(snapshot, dom_analysis, user_context, prev_summary)
+        user_prompt = self._build_user_prompt(
+            snapshot, dom_analysis, user_context, prev_summary, persistent_walls
+        )
         return _SYSTEM_PROMPT, user_prompt
 
     # ── User prompt ───────────────────────────────────────────────────────
@@ -340,6 +410,7 @@ class AnalysisPromptBuilder:
         dom: dict,
         user_context: str,
         prev_summary: dict | None = None,
+        persistent_walls: dict | None = None,
     ) -> str:
         g = snap  # alias
 
@@ -666,25 +737,125 @@ class AnalysisPromptBuilder:
         ns = dom.get("nearest_support")
         nr = dom.get("nearest_resistance")
 
-        sup_price = price_fmt(ns["price"]) if ns else "N/D"
-        sup_qty   = qty_fmt(ns["qty"]) if ns else "N/D"
-        sup_dist  = num_fmt(ns.get('distance_pct_from_current') if ns else None, 2)
-        sup_dist_fmt = f"-{sup_dist}%" if sup_dist != "N/D" else "N/D"
+        # `nearest_support`/`nearest_resistance` ya NO son "el muro más cercano":
+        # son el muro ESTRUCTURAL más cercano, es decir el más próximo que superó
+        # los pisos de distancia y peso (ver dom_processor.py). Se rotulan como
+        # tales para que el modelo no los lea como niveles inmediatos.
+        # OJO — NO usar "N/D" cuando no hay nivel. `_prune_dead_lines()` borra
+        # cualquier línea que tenga N/D, ningún dígito y ningún SÍ/NO: una línea
+        # "Soporte estructural más cercano: N/D (N/D BTC, N/D)" desaparecería
+        # entera del prompt, y con ella la declaración deliberada de que NO hay
+        # nivel estructural de ese lado. Ese silencio es peor que el dato faltante:
+        # el modelo lo lee como "no me dijeron nada" y rellena con el snapshot.
+        _NO_LEVEL = "ninguno supera los pisos (no hay nivel estructural de este lado)"
 
-        res_price = price_fmt(nr["price"]) if nr else "N/D"
-        res_qty   = qty_fmt(nr["qty"]) if nr else "N/D"
-        res_dist  = num_fmt(nr.get('distance_pct_from_current') if nr else None, 2)
-        res_dist_fmt = f"+{res_dist}%" if res_dist != "N/D" else "N/D"
+        if ns:
+            sup_dist = num_fmt(ns.get("distance_pct_from_current"), 2)
+            sup_line = (
+                f"{price_fmt(ns['price'])} ({qty_fmt(ns['qty'])} BTC, "
+                f"-{sup_dist}%)" if sup_dist != "N/D"
+                else f"{price_fmt(ns['price'])} ({qty_fmt(ns['qty'])} BTC)"
+            )
+        else:
+            sup_line = _NO_LEVEL
 
-        bid_walls_fmt = ", ".join(
-            f"[{price_fmt(w.get('price'))} ({qty_fmt(w.get('qty'))} BTC)]"
-            for w in dom.get("bid_walls", [])
-        ) or "N/D"
+        if nr:
+            res_dist = num_fmt(nr.get("distance_pct_from_current"), 2)
+            res_line = (
+                f"{price_fmt(nr['price'])} ({qty_fmt(nr['qty'])} BTC, "
+                f"+{res_dist}%)" if res_dist != "N/D"
+                else f"{price_fmt(nr['price'])} ({qty_fmt(nr['qty'])} BTC)"
+            )
+        else:
+            res_line = _NO_LEVEL
 
-        ask_walls_fmt = ", ".join(
-            f"[{price_fmt(w.get('price'))} ({qty_fmt(w.get('qty'))} BTC)]"
-            for w in dom.get("ask_walls", [])
-        ) or "N/D"
+        def _structural_walls_fmt(key: str) -> str:
+            walls = dom.get(key) or []
+            if not walls:
+                return "Ninguno supera los pisos de distancia y peso"
+            return ", ".join(
+                f"[{price_fmt(w.get('price'))} ({qty_fmt(w.get('qty'))} BTC, "
+                f"{num_fmt(w.get('distance_usd'), 0)} USD del precio)]"
+                for w in walls
+            )
+
+        bid_walls_fmt = _structural_walls_fmt("structural_bid_walls")
+        ask_walls_fmt = _structural_walls_fmt("structural_ask_walls")
+
+        noise_band = dom.get("noise_band_usd", 0.0) or 0.0
+        min_wall = dom.get("min_wall_btc", 0.0) or 0.0
+        discarded_near = dom.get("discarded_near_price", 0) or 0
+        discarded_light = dom.get("discarded_light", 0) or 0
+
+        # ── Muros persistentes (historial DepthRecorder) ──────────────────
+        # Fuente PRIMARIA de niveles DOM para swing: un muro con 78% de
+        # persistencia y 31h en el libro es estructura; uno que apareció hace
+        # 3 minutos es, en el mejor caso, ruido y en el peor spoofing.
+        def _persistent_rows(walls: list, side_label: str, qty_key: str, max_key: str) -> list[str]:
+            rows: list[str] = []
+            for w in (walls or [])[:6]:
+                hours = w.get("first_seen_hours_ago")
+                rows.append(
+                    f"  {side_label:<5} | {price_fmt(w.get('price'))} | "
+                    f"{qty_fmt(w.get(qty_key))} BTC | max {qty_fmt(w.get(max_key))} | "
+                    f"{num_fmt(w.get('persistence_pct'), 1)}% | "
+                    f"{num_fmt(hours, 1) if hours is not None else 'N/D'}h | "
+                    f"{'SÍ' if w.get('is_new') else 'NO'}"
+                )
+            return rows
+
+        # OJO — `persistent_walls` truthy NO implica que haya historial utilizable.
+        # `WallPersistenceAnalyzer` devuelve un dict COMPLETO (truthy) con
+        # `analysis_quality="INSUFFICIENT"` y `total_snapshots=0` en un recorder
+        # frío o recién arrancado. Ramificar por truthiness renderizaría
+        # "Snapshots analizados: 0 | Sin muros que superen el umbral", que el
+        # modelo lee como "se analizó la ventana y no calificó nada" — y pierde
+        # justo la instrucción anti-sustitución del caso sin-historial, que es
+        # cuando más falta hace.
+        _pw_usable = bool(persistent_walls) and (
+            (persistent_walls.get("total_snapshots") or 0) > 0
+            and persistent_walls.get("analysis_quality") != "INSUFFICIENT"
+        )
+
+        if _pw_usable:
+            pw_bids = persistent_walls.get("persistent_bid_walls") or []
+            pw_asks = persistent_walls.get("persistent_ask_walls") or []
+            # Ordenar por PESO (qty media), no por cercanía: el analyzer devuelve
+            # ordenado por distancia al precio, que es exactamente el criterio que
+            # este cambio vino a corregir.
+            pw_bids = sorted(pw_bids, key=lambda w: w.get("avg_bid_qty", 0), reverse=True)
+            pw_asks = sorted(pw_asks, key=lambda w: w.get("avg_ask_qty", 0), reverse=True)
+            pw_rows = (
+                _persistent_rows(pw_bids, "BID", "avg_bid_qty", "max_bid_qty")
+                + _persistent_rows(pw_asks, "ASK", "avg_ask_qty", "max_ask_qty")
+            )
+            pw_header = (
+                f"Ventana: {v(persistent_walls.get('analysis_period_hours'))}h | "
+                f"Snapshots analizados: {v(persistent_walls.get('total_snapshots'))} | "
+                f"Calidad: {v(persistent_walls.get('analysis_quality'))}"
+            )
+            if pw_rows:
+                persistent_section = (
+                    pw_header + "\n"
+                    + "  Lado  | Precio    | Qty media | Máximo   | Persistencia | Antigüedad | ¿Nuevo?\n"
+                    + "\n".join(pw_rows)
+                )
+            else:
+                persistent_section = (
+                    pw_header + "\n  Sin muros que superen el umbral de persistencia en la ventana."
+                )
+        else:
+            _why = (
+                f"historial insuficiente ({v(persistent_walls.get('total_snapshots'))} snapshots, "
+                f"calidad {v(persistent_walls.get('analysis_quality'))})"
+                if persistent_walls else
+                "el grabador de profundidad no está disponible en esta corrida"
+            )
+            persistent_section = (
+                f"  Sin historial de profundidad disponible: {_why}.\n"
+                "  Trabajá los niveles desde Volume Profile, VWAP y price levels; "
+                "NO sustituyas esta ausencia con muros del snapshot instantáneo."
+            )
 
         za = dom.get("zone_analysis", {})
         zone_low  = za.get("low", {}).get("ratio", 0)
@@ -836,10 +1007,16 @@ class AnalysisPromptBuilder:
 Sistema activo: {num_fmt(uptime, 1)} horas | Gaps de datos: {gaps_count}
 {uptime_warning}
 
+## HORIZONTE DE ESTE ANÁLISIS
+SWING — el escenario debe seguir vigente entre 3 y 10 días. Este informe se lee
+minutos u horas después de generarse: cualquier nivel que el precio vaya a tocar
+en la próxima hora ya está muerto cuando llega al lector. Ver REGLA 6.
+
 ## JERARQUÍA DE LECTURA
-- 1D primero: macro y sesgo dominante
-- 4H después: confirmación estructural / táctica
-- 1H al final: confirmación contextual, no timing de scalping
+- 1W / 1M primero: estructura de fondo. De acá salen los niveles del plan.
+- 1D después: sesgo dominante
+- 4H: confirmación táctica, no define la tesis
+- 1H al final: SOLO estado actual. No define dirección ni aporta niveles.
 - 5m y 15m no son el foco de este análisis
 - Nota: las líneas de datos sin valor disponible fueron omitidas de este prompt.
   Si puntualmente aparece un campo marcado como no disponible, ignoralo — no lo infieras.
@@ -849,13 +1026,29 @@ Sistema activo: {num_fmt(uptime, 1)} horas | Gaps de datos: {gaps_count}
 - Funding Rate: {num_fmt(funding, 4, signed=True)}% | Próximo funding: {next_fmt}
 - Sesgo de funding: {funding_bias}
 
-## DOM — MUROS PASIVOS
+## DOM — MUROS PERSISTENTES (FUENTE PRIMARIA DE NIVELES)
+Muros agregados sobre el historial grabado del libro. Un muro con alta persistencia
+lleva HORAS sostenido: eso es un nivel. Uno marcado como nuevo apareció en la última
+hora y puede ser spoofing — no lo uses para definir el plan.
+{persistent_section}
+
+## DOM — MUROS ESTRUCTURALES DEL SNAPSHOT ACTUAL
+BANDA DE RUIDO: {price_fmt(noise_band)}. Todo muro a menos de esa distancia del precio
+fue DESCARTADO a propósito: a días de vista es el precio actual con otro nombre, no un
+nivel. Piso de peso: {qty_fmt(min_wall)} BTC.
+Descartados por cercanía: {discarded_near} | Descartados por tamaño insuficiente: {discarded_light}
+Soporte estructural más cercano: {sup_line}
+Resistencia estructural más cercana: {res_line}
+Muros BID estructurales (top 5 por peso): {bid_walls_fmt}
+Muros ASK estructurales (top 5 por peso): {ask_walls_fmt}
+Nota: las dos líneas de "más cercano" se eligen sobre TODOS los muros estructurales,
+no solo sobre este top 5 — por eso un nivel más cercano puede no aparecer en la lista.
+
+## DOM — ESTADO INSTANTÁNEO (contexto, NO niveles del plan)
 Presión global DOM: {dom_pressure} (ratio bid/ask: {num_fmt(bar, 2)})
-Soporte inmediato: {sup_price} ({sup_qty} BTC, {sup_dist_fmt})
-Resistencia inmediata: {res_price} ({res_qty} BTC, {res_dist_fmt})
-Muros BID relevantes: {bid_walls_fmt}
-Muros ASK relevantes: {ask_walls_fmt}
 Análisis por zona DOM: Inferior {num_fmt(zone_low, 2)} | Media {num_fmt(zone_mid, 2)} | Superior {num_fmt(zone_high, 2)}
+⚠️ Esta presión es una foto del libro en este instante y cambia en segundos. Sirve para
+describir el clima actual, NUNCA para fijar entradas, stops ni objetivos.
 
 ## CÓMO LEER LOS PERCENTILES DE FLUJO
 - pctl de delta = rank del delta con signo de la última barra cerrada vs sus barras previas del mismo TF (0 = barra más vendedora, 100 = más compradora, ~50 = típica).

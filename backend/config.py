@@ -42,6 +42,18 @@ class Settings(BaseSettings):
     ai_analysis_default_model: str = "claude-sonnet-5"
     ai_analysis_dump_raw: bool = False
     ai_analysis_throttle_seconds: int = 60
+    # ── AI Analysis Engine — horizonte swing (ver docs/AI_MODULE.md) ──────────
+    # Piso absoluto de tamano para que un muro DOM sea "estructural". El umbral
+    # 3x-promedio es RELATIVO al libro: en un libro delgado, 3x pueden ser 20 BTC.
+    ai_analysis_dom_min_wall_btc: float = 50.0
+    # Ventana del analisis de muros persistentes (DepthRecorder 30s/SQLite).
+    # Maximo aceptado por WallPersistenceAnalyzer/endpoint: 168h (7 dias).
+    ai_analysis_persistent_walls_hours: int = 168
+    # Rango de precio del analisis de persistencia, en % alrededor del precio.
+    ai_analysis_persistent_walls_range_pct: float = 3.0
+    # Edad maxima del analisis anterior para memoria narrativa y scorecard.
+    # 168h = 7 dias: un call de horizonte semanal no se puede evaluar a las 48h.
+    ai_analysis_memory_max_age_hours: float = 168.0
     # ── Configuracion global LLM ───────────────────────────────────────────────
     llm_default_provider: str = "anthropic"
     llm_default_model: str = "claude-sonnet-4-6"

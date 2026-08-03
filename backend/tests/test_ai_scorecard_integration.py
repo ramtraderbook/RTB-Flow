@@ -93,22 +93,55 @@ def test_scorecard_none_without_prev_analysis():
 
 # ── FIX 2: age guard ─────────────────────────────────────────────────────────
 
-def test_scorecard_returns_none_when_analysis_older_than_48h():
-    """Un análisis con más de 48h de antigüedad debe devolver None (FIX 2)."""
+def test_scorecard_returns_none_when_analysis_older_than_memory_limit():
+    """Un análisis más viejo que el límite de memoria devuelve None (FIX 2).
+
+    El límite pasó de 48h fijas a `settings.ai_analysis_memory_max_age_hours`
+    (168h por default) cuando el módulo se reorientó a horizonte swing: un call a
+    días de vista no se puede evaluar ni descartar a las 48h. El test se ancla al
+    setting, no al número, para que siga midiendo el GUARD y no la constante.
+    """
+    from backend.config import settings
+
     async def run():
         module = _make_module(rest_client=None)
-        module._last_analysis = _prev_analysis(age_hours=49.0)
+        module._last_analysis = _prev_analysis(
+            age_hours=settings.ai_analysis_memory_max_age_hours + 1.0
+        )
         result = await module._evaluate_prev_scorecard(current_price=96000.0)
         assert result is None
 
     asyncio.run(run())
 
 
-def test_scorecard_accepts_analysis_exactly_within_48h():
-    """Un análisis con 47h de antigüedad no debe ser filtrado por el age guard."""
+def test_scorecard_accepts_analysis_within_memory_limit():
+    """Un análisis dentro del límite no debe ser filtrado por el age guard.
+
+    Se usa el límite menos una hora: con el horizonte swing (168h) esto cubre
+    justamente el rango que antes el guard de 48h descartaba de más.
+    """
+    from backend.config import settings
+
     async def run():
         module = _make_module(rest_client=None)
-        module._last_analysis = _prev_analysis(age_hours=47.0)
+        module._last_analysis = _prev_analysis(
+            age_hours=settings.ai_analysis_memory_max_age_hours - 1.0
+        )
+        result = await module._evaluate_prev_scorecard(current_price=96000.0)
+        assert result is not None
+
+    asyncio.run(run())
+
+
+def test_scorecard_accepts_analysis_older_than_legacy_48h_limit():
+    """Guard de regresión del cambio a swing: 72h ya NO se descarta.
+
+    Antes del horizonte swing, un análisis de 72h moría en el guard de 48h. Si
+    alguien revierte el límite a 48h sin querer, este test lo detecta.
+    """
+    async def run():
+        module = _make_module(rest_client=None)
+        module._last_analysis = _prev_analysis(age_hours=72.0)
         result = await module._evaluate_prev_scorecard(current_price=96000.0)
         assert result is not None
 
@@ -153,9 +186,19 @@ def test_scorecard_handles_naive_timestamp():
 # ── R2: _extract_prev_summary UTC guard (timestamp naive no debe bypassear age) ─
 
 def test_extract_prev_summary_utc_guard_rejects_old_naive():
-    """Un análisis naive de >48h debe ser descartado, no bypassear el guard (R2)."""
+    """Un análisis naive más viejo que el límite se descarta, sin bypassear el guard (R2).
+
+    El punto del test es el guard de UTC (un timestamp naive no debe restar contra
+    un aware y tirar TypeError, ni saltarse la verificación de antigüedad). La edad
+    se deriva del setting para que siga siendo "viejo" si el límite cambia.
+    """
+    from backend.config import settings
+
     module = _make_module(rest_client=None)
-    naive_old = (datetime.now(timezone.utc) - timedelta(hours=72)).replace(tzinfo=None).isoformat()
+    naive_old = (
+        datetime.now(timezone.utc)
+        - timedelta(hours=settings.ai_analysis_memory_max_age_hours + 24)
+    ).replace(tzinfo=None).isoformat()
     module._last_analysis = {
         "generated_at": naive_old,
         "executive": {"direction": "LARGOS", "sesgo_corto": "x", "sesgo_largo": "y", "invalidation": "z"},
@@ -207,17 +250,21 @@ def test_scorecard_degrades_when_klines_all_malformed():
     asyncio.run(run())
 
 
-def test_scorecard_accepts_analysis_at_exactly_48h():
-    """Un análisis con ~48h de antigüedad no debe ser filtrado (guard es > 48.0, FIX 7).
+def test_scorecard_accepts_analysis_at_exactly_the_limit():
+    """Un análisis justo por debajo del límite no debe ser filtrado (FIX 7).
 
-    Usa 47h 59min para evitar una condición de carrera en el límite exacto: el timestamp
-    se crea con timedelta(hours=48) pero la verificación corre milisegundos después, lo
-    que empuja el age efectivo a >48.0 si se pasa age_hours=48.0 al helper.
+    Se resta 1 minuto al límite para evitar una condición de carrera en el borde
+    exacto: el timestamp se crea con el límite justo, pero la verificación corre
+    milisegundos después y empujaría el age efectivo por encima.
     """
+    from backend.config import settings
+
     async def run():
         module = _make_module(rest_client=None)
-        # 47h 59min: dentro del límite con margen suficiente para evitar races
-        recent_ts = (datetime.now(timezone.utc) - timedelta(hours=47, minutes=59)).isoformat()
+        recent_ts = (
+            datetime.now(timezone.utc)
+            - timedelta(hours=settings.ai_analysis_memory_max_age_hours, minutes=-1)
+        ).isoformat()
         analysis = _prev_analysis()
         analysis["generated_at"] = recent_ts
         module._last_analysis = analysis

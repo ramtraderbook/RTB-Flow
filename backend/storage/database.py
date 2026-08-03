@@ -857,9 +857,19 @@ class Database:
         usage = analysis.get("llm_usage", {})
         executive = analysis.get("executive", {})
         confidence_metadata = analysis.get("confidence_metadata", {})
-        # Excluir campos pesados del JSON persistido (snapshot ~750 indicadores, dom_analysis)
+        # Excluir campos pesados del JSON persistido (snapshot ~750 indicadores, dom_analysis,
+        # persistent_walls con las listas completas de muros del historial de profundidad).
         # Se reconstruyen en memoria al cargar desde el módulo; no son necesarios en historial.
-        slim = {k: v for k, v in analysis.items() if k not in ("snapshot", "dom_analysis", "used_indicators", "omitted_indicators")}
+        # Mantener sincronizado con `AIAnalysisModule.get_analysis_history()`: si un campo
+        # pesado se excluye del listado en memoria pero no de acá, la vista persistida y la
+        # vista en memoria divergen en tamaño sin que nada lo advierta.
+        slim = {
+            k: v for k, v in analysis.items()
+            if k not in (
+                "snapshot", "dom_analysis", "persistent_walls",
+                "used_indicators", "omitted_indicators",
+            )
+        }
         cursor = await self._conn.execute(
             """
             INSERT INTO ai_analysis_history (

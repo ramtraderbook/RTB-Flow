@@ -122,10 +122,14 @@ class MarketDataCollector:
             "dom.exhaustion",
             "Exhaustion requiere footprint histórico por nivel y no es estable desde el arranque.",
         )
-        self._omit(
-            "dom.wall_persistence",
-            "Persistencia de muros necesita historial de duración/aparición para ser confiable.",
-        )
+        # NOTA: `dom.wall_persistence` YA NO se omite. La razón original —"necesita
+        # historial de duración/aparición para ser confiable"— era correcta cuando
+        # no había historial acumulado. Hoy el DepthRecorder 30s/SQLite lleva
+        # semanas grabando, y `WallPersistenceAnalyzer` es justamente la fuente
+        # que el horizonte swing necesita: muros con persistencia medida en horas
+        # o días, no el snapshot instantáneo. Se consume en `module.py`
+        # (`_fetch_persistent_walls`), fuera del registry, porque el analyzer es
+        # async y lee de SQLite — no publica claves al IndicatorRegistry.
         self._omit(
             "dom.ltht",
             "Large Trade Hidden Tracker sigue siendo experimental y de alta varianza.",

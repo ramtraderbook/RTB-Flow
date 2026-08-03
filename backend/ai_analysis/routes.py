@@ -228,16 +228,22 @@ async def reset_analysis() -> dict:
 
 
 @router.get("/snapshot")
-async def get_snapshot() -> dict:
+async def get_snapshot(include_persistence: bool = False) -> dict:
     """Retorna solo el snapshot de datos del mercado (sin llamar al LLM).
 
     Útil para debug y verificar qué indicadores están disponibles.
+
+    Args:
+        include_persistence: agrega el bloque de muros persistentes (lo que
+            realmente recibe el modelo). **Off por default**: dispara una
+            agregación SQLite sobre toda la ventana y este endpoint no tiene
+            throttle, a diferencia de `/generate`.
     """
     if not _ai_module:
         raise HTTPException(status_code=503, detail="Módulo AI no inicializado")
 
     try:
-        return _ai_module.get_snapshot_only()
+        return await _ai_module.get_snapshot_only(include_persistence=include_persistence)
     except Exception as exc:
         logger.error("Error obteniendo snapshot: %s", exc)
         raise HTTPException(status_code=500, detail=f"Error obteniendo snapshot: {exc}") from exc
