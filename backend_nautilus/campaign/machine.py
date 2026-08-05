@@ -187,7 +187,7 @@ def apply_gate_result(
     gate_result: GateResult,
     *,
     ts_ms: int,
-) -> None:
+) -> int:
     """Entrypoint fusionado (design.md D-3): la UNICA via publica hacia los
     14 estados gate-owned de la cadena (todo salvo `IDEA`, `GENERATED`,
     `CANDIDATE_REJECTED`-manual y `MINTED`). El `to_state` se deriva SIEMPRE
@@ -195,6 +195,16 @@ def apply_gate_result(
     caller controle -- asi que no hay firma publica capaz de alcanzar un
     estado gate-owned sin evidencia (spec "No Public Call Signature Can
     Reach A Gate-Owned State Without Evidence").
+
+    Devuelve el `gate_result_id` (autoincrement de `campaign_gate_results`)
+    de la fila de evidencia recien insertada -- extension Fase 4
+    (design.md D-8, `campaign/driver.py`): el gate OOS necesita este id para
+    linkear `campaign_oos_looks.gate_result_id` via `store.bind_oos_verdict()`
+    (una escritura SEPARADA e independiente del CAS de estado, nunca
+    reemplaza ni se fusiona con el -- ver spec `campaign-oos-onelook`, la
+    tabla de presupuesto OOS es ortogonal a `campaign_candidates.state`).
+    Ningun caller existente de este slice (Fase 1-3) leia el valor de
+    retorno anterior (`None`) -- extension aditiva, backward-compatible.
 
     Mapeo de verdict (design.md D-3): `PASS` avanza al target del gate;
     `FAIL` transiciona a `CANDIDATE_REJECTED` (con la MISMA evidencia
@@ -231,7 +241,7 @@ def apply_gate_result(
                 f"gate_id={gate_result.gate_id!r} no tiene destino declarado "
                 f"en GATE_TARGETS -- ningun estado autorizado a alcanzar"
             )
-        store.record_gate_evidence_only(
+        return store.record_gate_evidence_only(
             campaign_id=gate_result.campaign_id,
             candidate_id=gate_result.candidate_id,
             gate_id=gate_result.gate_id,
@@ -241,7 +251,6 @@ def apply_gate_result(
             details_json=details_json,
             produced_at_ms=gate_result.produced_at_ms,
         )
-        return
 
     candidate_row = store.get_candidate(gate_result.candidate_id)
     from_state = _resolve_persisted_state(candidate_row["state"])
@@ -281,7 +290,7 @@ def apply_gate_result(
 
     _guard_legal_edge(from_state, to_state)
 
-    store.apply_gate_evidence_and_transition(
+    return store.apply_gate_evidence_and_transition(
         campaign_id=gate_result.campaign_id,
         candidate_id=gate_result.candidate_id,
         gate_id=gate_result.gate_id,

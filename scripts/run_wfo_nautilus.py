@@ -344,6 +344,32 @@ def _print_summary(report) -> None:
     print("-" * 72)
 
 
+def _resolve_strategy_yaml_path(strategies_dir: str, name: str) -> str | None:
+    """Return the path to `name`'s YAML under `strategies_dir` (.yaml or .yml),
+    or `None` if neither exists. CLI-layer helper only -- mirrors
+    `run_backtest_nautilus.py::_find_strategy_file` without its `sys.exit`
+    side effect (by the time this runs, the WFO folds already ran; a `None`
+    here just means `wfo.json`'s content-bind field is stamped without a hash
+    rather than aborting a completed run). Exact mirror of
+    `run_scenarios_nautilus.py::_resolve_strategy_yaml_path` (same pattern
+    already used for `scenarios.json`'s `meta.strategy_yaml_sha256`)."""
+    for ext in (".yaml", ".yml"):
+        candidate = os.path.join(strategies_dir, f"{name}{ext}")
+        if os.path.isfile(candidate):
+            return candidate
+    return None
+
+
+def _sha256_file(path: str) -> str | None:
+    """Return the hex sha256 digest of `path`'s bytes, or `None` if unreadable.
+    Exact mirror of `run_scenarios_nautilus.py::_sha256_file`."""
+    try:
+        with open(path, "rb") as fh:
+            return hashlib.sha256(fh.read()).hexdigest()
+    except OSError:
+        return None
+
+
 def _load_base_strategy_dict(strategies_dir: str, strategy: str) -> dict:
     """Resolve `<strategies_dir>/<strategy>.yaml|.yml` and `yaml.safe_load` it.
 
@@ -497,6 +523,25 @@ def _run(args: argparse.Namespace) -> int:
         )
         return _EXIT_CODE_ABORT
 
+    # TOCTOU fix (judgment-day round 1, GRUPO E -- WARNING): hash the
+    # strategy YAML HERE, at strategy-load time -- BEFORE any fold subprocess
+    # is spawned (mirrors the analogous fix in `run_backtest_nautilus.py`'s
+    # `main()`) -- instead of re-reading the file from disk AFTER the entire
+    # k-fold run completes (potentially hours later for a long WFO). Each
+    # per-fold `run_backtest_nautilus.py` subprocess ALSO independently
+    # stamps its own `metrics.json["strategy_yaml_sha256"]` at ITS OWN
+    # load time now (same fix, that CLI); this run-level hash is the
+    # aggregate stamp `wfo.json`'s content-bind field uses (`WfoGate.
+    # evaluate`, `campaign/gates/analysis_gates.py`). A residual gap remains
+    # between THIS hash and the file each individual fold subprocess opens
+    # later in the run -- closing that fully would require re-hashing
+    # per-fold and cross-checking against this run-level value, out of scope
+    # for this fix; documented, not hidden.
+    _wfo_strategy_yaml_path = _resolve_strategy_yaml_path(args.strategies_dir, args.strategy)
+    _strategy_yaml_sha256_at_load = (
+        _sha256_file(_wfo_strategy_yaml_path) if _wfo_strategy_yaml_path is not None else None
+    )
+
     n_replays_prompt = (len(folds) * args.n_trials + len(folds)) if args.optimize else (2 * len(folds))
     if not args.yes:
         prompt = f"Launch {n_replays_prompt} replays (~{est_wall_s / 3600.0:.1f}h)? [y/N] "
@@ -631,6 +676,24 @@ def _run(args: argparse.Namespace) -> int:
 
     output_path = args.output or os.path.join(out_root, "wfo.json")
     report_dict = dataclasses.asdict(report)
+    # Task 4.0 (campaign-governance-layer): content-bind hash for the WFO
+    # gate (campaign/gates/analysis_gates.py::WfoGate), same field name/
+    # mechanism `scenarios.json`'s `meta.strategy_yaml_sha256` already uses
+    # (design.md D-5) -- top-level here (not nested under `meta`), matching
+    # exactly what `WfoGate.evaluate` already reads via
+    # `payload.get("strategy_yaml_sha256")`. Additive envelope key only, NOT
+    # a `WfoReport` dataclass field (`contracts.py`/`report.py` untouched, no
+    # SCHEMA_VERSION bump) -- no fold/decay/verdict math reads or depends on
+    # this field. `None` (missing/unreadable YAML) keeps old artifacts and
+    # any consumer that never reads this field parsing unchanged; the gate's
+    # `assert_content_bound` already refuses an absent/`None` field, which is
+    # the INTENDED fail-closed behavior for an unbound artifact.
+    #
+    # GRUPO E fix (judgment-day round 1 -- WARNING): reuse the hash captured
+    # at strategy-load time (BEFORE any fold subprocess was spawned, see
+    # `_run()` above) instead of re-reading the file from disk NOW -- after
+    # the entire k-fold run has already completed, potentially hours later.
+    report_dict["strategy_yaml_sha256"] = _strategy_yaml_sha256_at_load
     with open(output_path, "w", encoding="utf-8") as fh:
         json.dump(report_dict, fh, indent=2, sort_keys=True, default=str)
 

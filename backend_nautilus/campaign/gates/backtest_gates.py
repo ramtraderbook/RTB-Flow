@@ -29,28 +29,29 @@ heuristico de matching por ventana seria fabricar una regla no verificable
 contra el codigo real (regla dura del launch prompt: "Do NOT invent
 artifact shapes you cannot verify against real code").
 
-**Content-bind -- limitacion conocida y verificada empiricamente (grep
-`strategy_yaml_sha256` sobre `scripts/run_backtest_nautilus.py`: CERO
-matches)**: la spec ("Content-Binding Via strategy_yaml_sha256") exige que
-todo gate downstream de `MINTED` (CRIBADO/REPLAY/OOS -- SMOKE es PRE-MINTED,
-exento) verifique `strategy_yaml_sha256` contra el hash minteado
-INCONDICIONALMENTE (Finding D, judgment day round de fix -- CRITICAL: la
-version anterior envolvia la llamada en `if ctx.minted_yaml_sha256 is not
-None:`, desactivando el chequeo ENTERO -- y por lo tanto dejando pasar PASS
-un artefacto de cualquier estrategia -- cuando el hash minteado no estaba
-disponible), y que un artefacto SIN ese campo se rehuse con
-`ContentMismatchError` en vez de asumirse matching (spec, escenario
-"Artifact with no embedded hash is refused, not assumed matching").
-`metrics.json`, tal como lo escribe HOY `run_backtest_nautilus.py`, NUNCA
-estampa ese campo -- asi que, aplicado tal cual, CRIBADO/REPLAY/OOS se
-rehusan SIEMPRE con `ContentMismatchError` contra artefactos reales de hoy.
-Esto es la MISMA clase de fail-closed seam que `SENSITIVITY_PASSED`
-(umbrales no configurados): el gate esta ESTRUCTURALMENTE correcto y
-completo, pero PRACTICAMENTE inerte hasta que `scripts/run_backtest_
-nautilus.py` se extienda para estampar el campo -- extender ese script esta
-fuera del alcance de este slice (toca un archivo fuera de `campaign/gates/`,
-prohibido: "Gates only READ artifacts"). Queda documentado como limitacion
-conocida, no como comportamiento oculto.
+**Content-bind -- YA NO es una limitacion conocida (CORREGIDO, judgment-day
+round 1, GRUPO F -- SUGGESTION)**: la spec ("Content-Binding Via
+strategy_yaml_sha256") exige que todo gate downstream de `MINTED`
+(CRIBADO/REPLAY/OOS -- SMOKE es PRE-MINTED, exento) verifique
+`strategy_yaml_sha256` contra el hash minteado INCONDICIONALMENTE (Finding D,
+judgment day round de fix -- CRITICAL: la version anterior envolvia la
+llamada en `if ctx.minted_yaml_sha256 is not None:`, desactivando el chequeo
+ENTERO -- y por lo tanto dejando pasar PASS un artefacto de cualquier
+estrategia -- cuando el hash minteado no estaba disponible), y que un
+artefacto SIN ese campo se rehuse con `ContentMismatchError` en vez de
+asumirse matching (spec, escenario "Artifact with no embedded hash is
+refused, not assumed matching"). Esta seccion decia hasta este fix que
+`metrics.json`, tal como lo escribia `run_backtest_nautilus.py`, NUNCA
+estampaba ese campo -- afirmacion que Task 4.0 (`campaign-governance-layer`,
+MISMO branch que este slice) ya habia falsificado: `_save_outputs()` en
+`scripts/run_backtest_nautilus.py` estampa `metrics.json["strategy_yaml_
+sha256"]` desde ese task en adelante (ahora ademas hasheado en
+strategy-LOAD-time, no al final del run -- ver GRUPO E, judgment-day round
+1, TOCTOU fix). CRIBADO/REPLAY/OOS ya NO estan "practicamente inertes": un
+artefacto real producido HOY trae el campo y pasa content-bind
+normalmente. Extender ese script tampoco esta "fuera del alcance" -- YA se
+extendio, en el mismo branch, sin tocar `campaign/gates/` (los gates
+siguen "solo LEEN artefactos", regla intacta).
 
 REGLA DE IMPORTS: `contracts`, `errors`, `gates.base`, `store` (extension
 necesaria sobre la tabla de design.md -- `assert_window_is_in_sample` y el

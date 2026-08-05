@@ -410,6 +410,68 @@ def test_apply_gate_result_engine_error_persists_evidence_without_transition(tmp
     assert _row_state(db_path, "cand1") == "REPLAY_PASSED"
 
 
+def test_apply_gate_result_pass_returns_genuine_evidence_rowid(tmp_path):
+    """Judgment-day round 1, GRUPO D (WARNING): `apply_gate_result` devuelve
+    `gate_result_id` desde Fase 4 (`campaign/driver.py`'s OOS linkage), pero
+    ningun test pineaba que ese valor de retorno fuera el rowid GENUINO de
+    `campaign_gate_results` -- una regresion que hiciera retornar `None` (o
+    cualquier otro entero) hubiera pasado toda la suite en silencio. Este
+    test lee directamente la fila insertada por sqlite y compara su `id`
+    contra el valor devuelto, para el camino que MUTA estado (PASS,
+    `apply_gate_evidence_and_transition`)."""
+    db_path, store = _make_store(tmp_path, "gate_pass_returns_rowid.db")
+    _seed_campaign(db_path, "camp1")
+    _seed_candidate(db_path, "camp1", "cand1", "GENERATED")
+    returned_id = machine.apply_gate_result(
+        store,
+        _gate_result(
+            gate_id="static_validation", campaign_id="camp1",
+            candidate_id="cand1", verdict=Verdict.PASS,
+        ),
+        ts_ms=10,
+    )
+    store.close()
+    con = sqlite3.connect(db_path)
+    row = con.execute(
+        "SELECT id FROM campaign_gate_results WHERE candidate_id='cand1' "
+        "AND gate_id='static_validation'"
+    ).fetchone()
+    con.close()
+    assert returned_id is not None
+    assert isinstance(returned_id, int)
+    assert row is not None
+    assert returned_id == row[0]
+
+
+def test_apply_gate_result_evidence_only_also_returns_genuine_evidence_rowid(tmp_path):
+    """Espejo del test anterior para el camino que NO muta estado
+    (INCONCLUSIVE/ENGINE_ERROR, `record_gate_evidence_only`) -- el driver
+    tambien pasa este valor de retorno a `_bind_oos_verdict_if_consuming`,
+    aunque solo PASS/FAIL efectivamente lo usan para bindear (ver
+    `_OOS_CONSUMING_VERDICTS`)."""
+    db_path, store = _make_store(tmp_path, "gate_inconclusive_returns_rowid.db")
+    _seed_campaign(db_path, "camp1")
+    _seed_candidate(db_path, "camp1", "cand1", "REPLAY_PASSED")
+    returned_id = machine.apply_gate_result(
+        store,
+        _gate_result(
+            gate_id="wfo", campaign_id="camp1", candidate_id="cand1",
+            verdict=Verdict.INCONCLUSIVE,
+        ),
+        ts_ms=10,
+    )
+    store.close()
+    con = sqlite3.connect(db_path)
+    row = con.execute(
+        "SELECT id FROM campaign_gate_results WHERE candidate_id='cand1' "
+        "AND gate_id='wfo'"
+    ).fetchone()
+    con.close()
+    assert returned_id is not None
+    assert row is not None
+    assert returned_id == row[0]
+
+
 def test_apply_gate_result_unknown_gate_id_raises_gate_ownership_error(tmp_path):
     db_path, store = _make_store(tmp_path, "gate_unknown.db")
     _seed_campaign(db_path, "camp1")

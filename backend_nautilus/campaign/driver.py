@@ -1,0 +1,905 @@
+"""Driver de composicion (design.md D-8; spec `campaign-gate-contract` +
+`campaign-oos-onelook`): lleva UN candidato de campana YA MINTEADO a traves
+de la escalera de evaluacion post-MINTED (`CRIBADO_PASSED` -> `REPLAY_PASSED`
+-> `WFO_PASSED` -> `SENSITIVITY_PASSED` -> `SCENARIOS_PASSED` ->
+`LATENCY_PASSED` -> `OOS_PASSED` -> `APPROVED_FOR_PAPER`) hasta un outcome
+terminal, COMPONIENDO lo que ya existe (Fases 1-3) -- nunca reimplementa
+persistencia, guards ni logica de gate.
+
+`CampaignDriver` es la UNICA pieza de este paquete autorizada a:
+- spawnear subprocesos reales (via `JobManager`/`resolve_nautilus_python`,
+  `backend_nautilus/api/_subprocess_job.py`, FUERA de `campaign/`) -- ningun
+  otro modulo de `campaign/` lo hace, y este modulo NUNCA implementa un
+  segundo job-store (el store en memoria de `JobManager` es explicitamente
+  volatil -- se pierde en un restart -- que es precisamente por que este
+  driver persiste TODO outcome real en las tablas de campana antes de
+  devolver el control).
+- importar `yaml` (parsea la YAML que esta por mintear, para el cierre
+  PARCIAL del gap D-8 de `params_sha256` -- ver `mint_candidate()`).
+
+ALCANCE EXPLICITO DE ESTE SLICE (documentado, no oculto):
+- `advance()`/`resume()` operan SOLO desde `MINTED` en adelante. El tramo
+  pre-MINTED (`IDEA`->`GENERATED`->`STATIC_VALIDATED`->`SMOKE_PASSED`->
+  `SEMANTIC_VERIFIED`->`MINTED`) mezcla gates de Fase 2
+  (`authoring.StaticValidationGate`/`SemanticVerificationGate`, firma
+  distinta al Protocol `Gate` de `gates/base.py`) con el `SmokeGate` de
+  Fase 3 -- orquestar ESE tramo es responsabilidad de un caller de mas alto
+  nivel (un futuro front-end/CLI de autoria), no de este driver. Este modulo
+  SI expone `mint_candidate()` (el ultimo paso del tramo pre-MINTED) porque
+  ese es exactamente el punto donde el gap D-8 solo puede cerrarse aca.
+- El limite superior de la escalera implementada es `APPROVED_FOR_PAPER`.
+  `PAPER_PASSED`/`TESTNET_PASSED` (`campaign/gates/live_gates.py`) se
+  rehusan INCONDICIONALMENTE via `GateContractNotDefined` (design.md Open
+  Questions, decision explicita del launch prompt de Fase 3) -- este driver
+  no intenta alcanzarlos; un candidato que llega a `APPROVED_FOR_PAPER`
+  queda ahi hasta que esos contratos se definan en un slice futuro.
+- Spawning REAL de subprocess esta implementado SOLO para los CLIs
+  VERIFICADOS linea-por-linea en este slice: `scripts/run_backtest_
+  nautilus.py` (SMOKE queda fuera del alcance de `advance()`, pero
+  CRIBADO/REPLAY/OOS comparten el mismo CLI) y `scripts/run_wfo_nautilus.py`.
+  CORRECCION (judgment-day round 1, GRUPO A): la afirmacion original de
+  "VERIFICADOS linea-por-linea" era falsa para `run_backtest_nautilus.py` --
+  `JobManager.spawn()` (`_subprocess_job.py`) le agrega `--yes` a TODO
+  comando spawneado, pero ese CLI no definia esa flag, asi que argparse
+  abortaba con exit 2 ANTES de ejecutar nada: CRIBADO/REPLAY/OOS nunca
+  pudieron avanzar por el path real de spawn, solo via `StageInputs`
+  provistos por el caller. Corregido agregando `--yes`/`-y` (no-op, mismo
+  patron que `run_wfo_nautilus.py`/`run_scenarios_nautilus.py`) a
+  `scripts/run_backtest_nautilus.py::_parse_args`. El contrato de argv esta
+  ahora pineado por un test dedicado
+  (`backend_nautilus/tests/test_campaign_driver_argv_contract.py`) que
+  importa el parser REAL de cada CLI (`_parse_args`) y confirma que acepta
+  el argv exacto que `_spawn_backtest`/`_spawn_wfo` construyen, sin correr
+  ningun subprocess -- los 51 tests de driver pre-existentes NUNCA lo
+  hubieran detectado porque todos sustituyen `_FakeJobManager`, que fabrica
+  el artefacto sin pasar por un parser real.
+  `SENSITIVITY_PASSED` (`scripts/run_robustness.py`, NO auditado en este
+  slice) NO tiene spawn real -- `advance()` EXIGE que el caller provea
+  `StageInputs.robustness_json_path` de una corrida ya hecha fuera de banda,
+  o rehusa con `EngineSpawnNotImplementedError` (fail-loud, nunca inventa un
+  cmd-arg no verificado contra codigo real -- regla dura del launch prompt).
+  `SCENARIOS_PASSED`/`LATENCY_PASSED`/`APPROVED_FOR_PAPER` NUNCA spawnean --
+  esos tres gates de Fase 3 ya estan disenados para escanear `results_root`
+  por un receipt YA PRODUCIDO (mismo patron que
+  `robustness_gate.py::check_robustness_receipt`), consistente con como se
+  shippearon en Fase 3.
+
+ANTI-`--use-nautilus-cache` (CLAUDE.md "Cribado NUNCA para PnL/WR" + spec
+`campaign-gate-contract` "Exit Code Alone Is Never Trusted"): el flag de
+cache SOLO puede llegar al cmd del CLI de backtest cuando `gate_id ==
+"cribado"` -- ese booleano se DERIVA internamente de `gate_id`
+(`_spawn_backtest`), nunca es un parametro que un caller externo de este
+modulo pueda controlar. Ademas de esa derivacion estructural, un guard puro
+y testeable de forma aislada (`_assert_no_cache_flag_for_stage`) revisa el
+`cmd_args` ya construido ANTES de spawnear (defensa en profundidad), y la
+implementacion real de spawn reusa el guard runtime YA EXISTENTE de
+`JobManager.spawn()` (extendido en este slice con `allow_cache_flag: bool =
+False`, default identico al comportamiento previo para los feeds WFO/
+Scenarios -- ver `_subprocess_job.py`).
+
+No lee reloj ni fuente aleatoria (spec `campaign-state-machine` "No Clock,
+No Random Source Inside The Module", escaneo estructural `rglob` de
+`test_campaign_states.py` que cubre TODO archivo bajo `campaign/`, incluido
+este): `now_ms` es SIEMPRE del caller, igual que en `machine.py`/`store.py`.
+El polling de un job en curso usa `asyncio.sleep` (nunca `time.sleep`) --
+`asyncio` no esta en la lista de modulos prohibidos (`time`/`datetime`/
+`random`) y no lee ningun reloj de pared para una decision de dominio o un
+valor persistido, solo cede el event loop entre chequeos de
+`job.status`.
+
+REGLA DE IMPORTS (extension deliberada sobre design.md D-1 para este modulo,
+UNICO en `campaign/` con este privilegio -- es el composition root, D-8):
+`yaml`, `backend_nautilus.api._subprocess_job` (`JobManager`,
+`resolve_nautilus_python`, `PROJECT_ROOT`, `TERMINAL_STATUSES`), `fastapi.
+HTTPException` (SOLO para capturar -- nunca levantar -- lo que `JobManager.
+spawn()` ya puede lanzar; ver GRUPO C, judgment-day round 1, y los docstrings
+de `_spawn_backtest`/`_spawn_wfo` mas abajo), ademas de lo que ya usa el
+resto del paquete (`contracts`, `errors`, `states`, `store`, `machine`,
+`gates.*`, `authoring`). NUNCA `backend/`, `backend_nautilus/backtest/`,
+`indicators/`, `signals/`, `nautilus_trader`.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Optional
+
+import yaml
+from fastapi import HTTPException
+
+from backend_nautilus.api._subprocess_job import (
+    PROJECT_ROOT,
+    TERMINAL_STATUSES,
+    JobManager,
+)
+from backend_nautilus.campaign import authoring
+from backend_nautilus.campaign.contracts import GateResult, Verdict
+from backend_nautilus.campaign.errors import (
+    CacheFlagRefusedError,
+    CampaignNotFound,
+    CandidateAlreadyTerminalError,
+    CandidateNotFound,
+    CandidateNotMintedError,
+    CorruptPersistedState,
+    EngineSpawnNotImplementedError,
+    MintedYamlParametersNotJsonSerializableError,
+    MintedYamlParamsMismatchError,
+    MintedYamlUnparseableError,
+    UnknownStageError,
+)
+from backend_nautilus.campaign.gates.analysis_gates import (
+    ScenariosGate,
+    SensitivityGate,
+    SensitivityThresholds,
+    LatencyGate,
+    WfoGate,
+)
+from backend_nautilus.campaign.gates.backtest_gates import (
+    CribadoGate,
+    OosGate,
+    ReplayGate,
+)
+from backend_nautilus.campaign.gates.base import GateContext, engine_error_result
+from backend_nautilus.campaign.gates.live_gates import ApprovedForPaperGate
+from backend_nautilus.campaign.machine import apply_gate_result, mint
+from backend_nautilus.campaign.states import CampaignState
+from backend_nautilus.campaign.store import CampaignStore
+
+_BACKTEST_CLI = PROJECT_ROOT / "scripts" / "run_backtest_nautilus.py"
+_WFO_CLI = PROJECT_ROOT / "scripts" / "run_wfo_nautilus.py"
+
+# gate_id del UNICO stage estructuralmente autorizado a pedir
+# `--use-nautilus-cache` (CLAUDE.md "Cribado NUNCA para PnL/WR").
+_CRIBADO_GATE_ID = "cribado"
+
+# Cadena post-MINTED que este driver implementa (design.md D-8's escalera,
+# limitada a `APPROVED_FOR_PAPER` -- ver "Alcance explicito" arriba). Mapea
+# el estado ACTUAL persistido -> gate_id del PROXIMO stage a correr. Mismo
+# orden que `states._CHAIN` desde `MINTED` hasta `OOS_PASSED`.
+_NEXT_GATE_ID: dict[CampaignState, str] = {
+    CampaignState.MINTED: "cribado",
+    CampaignState.CRIBADO_PASSED: "replay",
+    CampaignState.REPLAY_PASSED: "wfo",
+    CampaignState.WFO_PASSED: "sensitivity",
+    CampaignState.SENSITIVITY_PASSED: "scenarios",
+    CampaignState.SCENARIOS_PASSED: "latency",
+    CampaignState.LATENCY_PASSED: "oos",
+    CampaignState.OOS_PASSED: "approved_for_paper",
+}
+
+# Estados pre-MINTED -- fuera del alcance de `advance()`/`resume()` (ver
+# "Alcance explicito" en el docstring de modulo).
+_PRE_MINTED_STATES: frozenset[CampaignState] = frozenset(
+    {
+        CampaignState.IDEA,
+        CampaignState.GENERATED,
+        CampaignState.STATIC_VALIDATED,
+        CampaignState.SMOKE_PASSED,
+        CampaignState.SEMANTIC_VERIFIED,
+    }
+)
+
+# Unicos dos veredictos que legitimamente CONSUMEN la mirada OOS (espejo
+# EXACTO de `store._OOS_CONSUMING_VERDICTS` -- este modulo SI importa
+# `contracts.Verdict`, a diferencia de `store.py`, asi que compara contra el
+# enum, no contra el literal str).
+_OOS_CONSUMING_VERDICTS: frozenset[Verdict] = frozenset({Verdict.PASS, Verdict.FAIL})
+
+
+def _assert_no_cache_flag_for_stage(gate_id: str, cmd_args: list[str]) -> None:
+    """Guard estructural PURO (defensa en profundidad, ver
+    `CacheFlagRefusedError` en `errors.py`): cualquier `cmd_args` que
+    contenga `--use-nautilus-cache` para un `gate_id` distinto de CRIBADO se
+    rehusa ANTES de spawnear. Funcion de modulo, sin estado ni I/O --
+    testeable de forma aislada sin levantar un subprocess real ni un
+    `CampaignDriver`."""
+    if gate_id != _CRIBADO_GATE_ID and "--use-nautilus-cache" in cmd_args:
+        raise CacheFlagRefusedError(
+            f"gate_id={gate_id!r}: --use-nautilus-cache nunca puede alcanzar "
+            f"un stage distinto de CRIBADO (CLAUDE.md 'Cribado NUNCA para "
+            f"PnL/WR') -- rehusado antes de spawnear, ningun subprocess se "
+            f"lanzo"
+        )
+
+
+def _resolve_persisted_state(raw_state: str) -> CampaignState:
+    """Espejo EXACTO de `machine._resolve_persisted_state`/
+    `authoring._resolve_persisted_state` (misma taxonomia de errores para la
+    identica condicion de corrupcion -- no se importa ninguno de esos dos
+    modulos solo por esta funcion, mismo criterio documentado en
+    `authoring.py`: se duplica la logica minima porque ambos comparten la
+    MISMA taxonomia de `errors.py`, nunca codigo entre si)."""
+    try:
+        return CampaignState(raw_state)
+    except ValueError as exc:
+        raise CorruptPersistedState(
+            f"state={raw_state!r} persistido en campaign_candidates no es "
+            f"un CampaignState valido (enum de 18 miembros)"
+        ) from exc
+
+
+def _next_gate_id(state: CampaignState) -> str:
+    """Resuelve el gate_id del PROXIMO stage a correr desde `state`, o
+    rehusa con el error mas especifico posible (terminal / pre-MINTED /
+    fuera del limite implementado de la escalera)."""
+    if state in _NEXT_GATE_ID:
+        return _NEXT_GATE_ID[state]
+    if state in (CampaignState.CANDIDATE_REJECTED, CampaignState.APPROVED_FOR_REAL):
+        raise CandidateAlreadyTerminalError(
+            f"candidato ya en estado terminal {state.value!r} -- no hay "
+            f"ningun stage siguiente que este driver pueda correr"
+        )
+    if state in _PRE_MINTED_STATES:
+        raise CandidateNotMintedError(
+            f"candidato en estado {state.value!r}, anterior a MINTED -- "
+            f"fuera del alcance de este driver en este slice (ver docstring "
+            f"de modulo, 'Alcance explicito')"
+        )
+    raise UnknownStageError(
+        f"estado {state.value!r} no tiene un stage siguiente declarado en "
+        f"este driver (limite superior actual de la escalera implementada: "
+        f"APPROVED_FOR_PAPER -- ver docstring de modulo)"
+    )
+
+
+@dataclass(frozen=True)
+class StageInputs:
+    """Insumos EXTRA, por-stage, que un caller puede proveer a `advance()`
+    (todos opcionales -- cuando faltan, el driver intenta el camino real de
+    spawn si esta implementado para ese stage, o rehusa fail-loud si no).
+
+    - `cribado_results_dir` / `replay_results_dir` / `oos_results_dir`:
+      CRIBADO / REPLAY / OOS respectivamente -- cada uno su PROPIO campo,
+      directorio de una corrida YA HECHA de `run_backtest_nautilus.py`
+      (CRIBADO/REPLAY sobre la ventana IS; OOS sobre la ventana revelada por
+      `store.reveal_oos_window()`). `None` ⇒ el driver spawnea una corrida
+      fresca (real, `run_backtest_nautilus.py` verificado en este slice).
+      CORRECCION (judgment-day round 1, GRUPO B -- WARNING): antes CRIBADO y
+      REPLAY compartian un UNICO campo `results_dir`. Un caller loopeando
+      `advance()` con la MISMA instancia de `StageInputs` (el uso natural)
+      alimentaba el MISMO artefacto a ambos gates, cuyas condiciones de PASS
+      son MUTUAMENTE EXCLUYENTES (`CribadoGate` exige `result_class ==
+      "SCREENING"`, `ReplayGate` exige `"VALIDATED"`) -- un Replay fresco
+      (VALIDATED, la evidencia mas fuerte posible) evaluado por el gate de
+      CRIBADO producia `Verdict.FAIL` -> `CANDIDATE_REJECTED`, TERMINAL, por
+      pura plomeria de invocacion. Separar el campo hace que ese mismatch de
+      artefacto sea estructuralmente imposible: cada stage SOLO puede leer
+      el campo que le corresponde.
+    - `wfo_json_path`: WFO -- `None` ⇒ el driver spawnea
+      `run_wfo_nautilus.py` (real, verificado en este slice).
+    - `robustness_json_path`: SENSITIVITY -- OBLIGATORIO
+      (`run_robustness.py` no tiene spawn real en este slice, ver docstring
+      de modulo) -- su ausencia rehusa con `EngineSpawnNotImplementedError`.
+    - `sensitivity_thresholds`: `SensitivityThresholds` -- ausente/incompleta
+      ⇒ `ThresholdsNotConfigured` (el propio gate se rehusa, comportamiento
+      YA shippeado en Fase 3, sin cambio aca).
+    - `results_root`/`latency_results_root`: SCENARIOS/LATENCY/
+      APPROVED_FOR_PAPER -- directorios que esos gates YA escanean por su
+      cuenta (default identico al de los propios gates: "results"/
+      "results/latency_stress").
+    - `accept_wfo_warning`/`accept_scenarios_caution`: opt-ins explicitos,
+      espejo de los parametros ya existentes de `WfoGate`/`ScenariosGate`.
+    """
+
+    cribado_results_dir: Optional[str] = None
+    replay_results_dir: Optional[str] = None
+    oos_results_dir: Optional[str] = None
+    wfo_json_path: Optional[str] = None
+    robustness_json_path: Optional[str] = None
+    sensitivity_thresholds: Optional[SensitivityThresholds] = None
+    results_root: str = "results"
+    latency_results_root: str = "results/latency_stress"
+    accept_wfo_warning: bool = False
+    accept_scenarios_caution: bool = False
+
+
+class CampaignDriver:
+    """Compone `JobManager` + los gates de Fase 3 + `machine.apply_gate_
+    result()`/`machine.mint()` para llevar UN candidato (`campaign_id` +
+    `candidate_id`, fijos para la vida de esta instancia -- "drives ONE
+    candidate") a traves de la escalera post-MINTED.
+
+    `store` es SIEMPRE inyectado por el caller (mismo patron que
+    `authoring.py`/`gates/*.py` -- ningun modulo de `campaign/` abre su
+    propia conexion). `job_manager` es opcional -- por default este driver
+    crea su PROPIA instancia de `JobManager` con `job_id_prefix="campaign"`
+    (design.md D-8: "instancia propia [de JobManager] prefix 'campaign'"),
+    nunca comparte la de los routers WFO/Scenarios (`wfo_routes.py`/
+    `scenarios_routes.py`, que tienen sus propias instancias privadas de
+    modulo) -- un job de campana jamas puede colisionar con uno de esos
+    feeds. Los tests inyectan un `JobManager` real apuntando a un
+    `results_root`/`logs_dir` temporales, o un fake que satisface el mismo
+    `spawn()`/`get_status` shape para probar la orquestacion sin
+    subprocesos reales.
+
+    ADVERTENCIA DOCUMENTADA, NO CORREGIDA (judgment-day round 1, GRUPO C --
+    WARNING): el guard single-flight 409 de `JobManager.spawn()` solo ve los
+    jobs de SU PROPIA instancia (`self.jobs`, `_subprocess_job.py`). Como
+    cada `CampaignDriver` crea su PROPIO `JobManager` por default (parrafo
+    anterior), dos instancias DISTINTAS de `CampaignDriver` sobre el MISMO
+    candidato -- p.ej. dos procesos/requests concurrentes reanudando el
+    mismo `candidate_id` -- pueden cada una lanzar su propio Replay Nautilus
+    pesado SIMULTANEAMENTE; el 409 nunca dispara porque ninguna de las dos
+    ve el job de la otra. La UNICA arbitracion real en ese escenario es el
+    CAS de estado (`apply_gate_evidence_and_transition`, `StaleStateError`)
+    DESPUES de que ambos subprocesos ya terminaron -- caro pero seguro (uno
+    de los dos CAS falla y no corrompe estado). No hay un lock cross-proceso
+    sobre `candidate_id` en este slice; si esto se vuelve un problema real
+    de recursos, la solucion es un lock (DB advisory lock o similar) keyed
+    por `candidate_id`, fuera del alcance de esta correccion.
+    """
+
+    def __init__(
+        self,
+        store: CampaignStore,
+        *,
+        campaign_id: str,
+        candidate_id: str,
+        strategy_name: str,
+        strategies_dir: str,
+        results_root: str = "results",
+        logs_dir: str = "logs",
+        job_manager: Optional[JobManager] = None,
+    ) -> None:
+        self._store = store
+        self._campaign_id = campaign_id
+        self._candidate_id = candidate_id
+        self._strategy_name = strategy_name
+        self._strategies_dir = strategies_dir
+        self._results_root = results_root
+        self._jobs = job_manager or JobManager(
+            job_id_prefix="campaign",
+            results_root=Path(results_root),
+            logs_dir=Path(logs_dir),
+            scratch_dirname="_campaign_jobs",
+        )
+
+    # ------------------------------------------------------------------
+    # MINTED closure (params_sha256 end-to-end binding gap, design.md D-8)
+    # ------------------------------------------------------------------
+
+    def mint_candidate(
+        self,
+        *,
+        from_state: CampaignState,
+        yaml_bytes: bytes,
+        params_json: str,
+        ts_ms: int,
+        actor: str,
+        reason: Optional[str] = None,
+    ) -> str:
+        """Cierre PARCIAL, documentado explicitamente (no oculto), del gap
+        D-8: a diferencia de `machine.mint()` (que acepta un `params_sha256`
+        YA CALCULADO y confia en que el caller lo derivo honestamente desde
+        el YAML real), este wrapper NUNCA acepta un hash pre-calculado --
+        SIEMPRE lo calcula el mismo, desde `params_json`, via
+        `authoring.compute_params_sha256()` (la MISMA rutina que
+        `approve_parameters()` ya usa para estampar `approved_params_sha256`
+        -- nunca un esquema de hashing nuevo). Un caller de ESTE metodo ya
+        no puede hacer el forgery mas directo
+        (`mint(params_sha256=candidate_row["approved_params_sha256"])`,
+        echoing el valor guardado sin haberlo derivado de nada) porque esa
+        firma ya no existe aca -- tiene que proveer el CONTENIDO
+        (`params_json`), y el driver computa el hash.
+
+        CIERRE PARCIAL, no total -- limitacion real, documentada en voz alta
+        (ver tambien el docstring de modulo y el reporte de esta fase): esta
+        rutina TODAVIA no puede probar de forma general que `params_json`
+        fue honestamente DERIVADO de `yaml_bytes`. Las YAML de estrategia
+        reales de este repo (verificado por grep sobre
+        `backend/signals/strategies/*.yaml`, cero matches de una clave
+        `parameters:` de nivel superior) NO traen una seccion extraible que
+        permita reconstruir el espacio de parametros DESDE la YAML misma --
+        el mapeo brief-seccion-7 -> campos concretos de la YAML lo hace el
+        asistente de autoria (design.md D-7 paso 2, "fuera del alcance de
+        este modulo"), y ese mapeo no es invertible sin inventar una
+        convencion no verificada contra codigo real (prohibido por el launch
+        prompt). Cuando `yaml_bytes` SI trae una seccion `parameters:` de
+        nivel superior (formato futuro-compatible, o un fixture de test), se
+        aplica un chequeo estructural ADICIONAL de defensa en profundidad:
+        esa seccion, canonicalizada, debe ser byte-igual al `params_json`
+        provisto -- una discrepancia se rehusa con
+        `MintedYamlParamsMismatchError` ANTES de tocar `machine.mint()`. Sin
+        esa seccion (el 100% de las YAML reales hoy), este chequeo extra es
+        un no-op y el gap residual queda exactamente como se documenta
+        arriba: cerrarlo por completo requiere que el pipeline de
+        autoria/LLM Generator empiece a embeber el espacio de parametros
+        dentro de la YAML concreta, lo cual esta fuera de alcance de este
+        slice.
+
+        Devuelve el `yaml_sha256` recien estampado (mismo contrato que
+        `machine.mint()`)."""
+        try:
+            yaml_dict = yaml.safe_load(yaml_bytes)
+        except yaml.YAMLError as exc:
+            raise MintedYamlUnparseableError(
+                f"candidate_id={self._candidate_id!r}: yaml_bytes no parsea "
+                f"como YAML valido -- rehusado antes de tocar machine.mint(): "
+                f"{exc}"
+            ) from exc
+
+        # `compute_params_sha256` valida/canonicaliza `params_json` (rehusa
+        # con `InvalidApprovedParametersError` si no es JSON valido / no es
+        # un objeto) ANTES de que este metodo intente parsearlo de nuevo mas
+        # abajo -- deja propagar esa excepcion tal cual, misma taxonomia que
+        # `authoring.approve_parameters()` ya usa para la identica condicion.
+        params_sha256 = authoring.compute_params_sha256(params_json)
+
+        if isinstance(yaml_dict, dict) and isinstance(yaml_dict.get("parameters"), dict):
+            # GRUPO G fix (judgment-day round 1, SUGGESTION): `yaml.safe_load`
+            # produces native Python types for YAML-native values that have
+            # no JSON equivalent (e.g. `datetime.date` for an unquoted date
+            # like `2026-01-01`, or a dict with mixed-type keys) -- `json.
+            # dumps` raises a raw `TypeError` for those, which used to escape
+            # this method unwrapped, violating the module's documented
+            # guarantee that every guard here raises EXACTLY a
+            # `CampaignError` subclass. Wrapped into the same taxonomy as the
+            # rest of this defense-in-depth check.
+            try:
+                embedded_canonical = json.dumps(yaml_dict["parameters"], sort_keys=True)
+                claimed_canonical = json.dumps(json.loads(params_json), sort_keys=True)
+            except TypeError as exc:
+                raise MintedYamlParametersNotJsonSerializableError(
+                    f"candidate_id={self._candidate_id!r}: la seccion "
+                    f"'parameters:' embebida en la YAML (o el params_json "
+                    f"provisto) contiene un valor no serializable a JSON "
+                    f"(ej. una fecha YAML sin comillas -> datetime.date, o "
+                    f"claves de tipo mixto) -- rehusado antes de tocar "
+                    f"machine.mint(): {exc}"
+                ) from exc
+            if embedded_canonical != claimed_canonical:
+                raise MintedYamlParamsMismatchError(
+                    f"candidate_id={self._candidate_id!r}: la seccion "
+                    f"'parameters:' embebida en la YAML no coincide con el "
+                    f"params_json provisto -- rehusado antes de tocar "
+                    f"machine.mint()"
+                )
+
+        return mint(
+            self._store,
+            campaign_id=self._campaign_id,
+            candidate_id=self._candidate_id,
+            from_state=from_state,
+            yaml_bytes=yaml_bytes,
+            params_sha256=params_sha256,
+            ts_ms=ts_ms,
+            actor=actor,
+            reason=reason,
+        )
+
+    # ------------------------------------------------------------------
+    # Post-MINTED ladder
+    # ------------------------------------------------------------------
+
+    async def resume(
+        self,
+        *,
+        now_ms: int,
+        actor: str = "driver",
+        stage_inputs: Optional[StageInputs] = None,
+        poll_interval_s: float = 2.0,
+    ) -> GateResult:
+        """Alias semantico de `advance()` para el caso "un proceso previo se
+        cayo/reinicio a mitad de campana" (design.md D-8: "estado persistido
+        autoritativo; jobs perdidos se relanzan EXCEPTO OOS"). NO existe
+        ningun estado interno propio del driver que restaurar -- toda la
+        verdad vive PERSISTIDA (`campaign_candidates.state` +
+        `campaign_oos_looks`), asi que "resumir" es literalmente "leer el
+        estado persistido y correr el siguiente stage", exactamente lo que
+        `advance()` ya hace. Este alias existe para que el CALLER pueda
+        expresar la intencion ("estoy reanudando despues de un crash") sin
+        que el driver necesite ningun checkpoint propio -- la persistencia
+        YA ES el checkpoint: `apply_gate_evidence_and_transition`/
+        `mint_candidate` (Fase 1) son transacciones atomicas, y
+        `reveal_oos_window`/`bind_oos_verdict` (Fase 3) son idempotentes/
+        one-shot por construccion. Llamar `resume()` dos veces seguidas
+        sobre el mismo candidato es, por diseno, identico a llamar
+        `advance()` dos veces seguidas."""
+        return await self.advance(
+            now_ms=now_ms,
+            actor=actor,
+            stage_inputs=stage_inputs,
+            poll_interval_s=poll_interval_s,
+        )
+
+    async def advance(
+        self,
+        *,
+        now_ms: int,
+        actor: str = "driver",
+        stage_inputs: Optional[StageInputs] = None,
+        poll_interval_s: float = 2.0,
+    ) -> GateResult:
+        """Corre EXACTAMENTE el siguiente stage del candidato persistido y
+        aplica su resultado via `machine.apply_gate_result()` -- la UNICA
+        via de escritura de ESTADO que este metodo usa (nunca `store.*`
+        directo para mover `campaign_candidates.state`; design.md D-3: "the
+        driver must NEVER call store write methods directly to move state,
+        because the fused entrypoint is what guarantees evidence and
+        transition land in one transaction"). La UNICA excepcion es el
+        mecanismo OOS (`reveal_oos_window`/`bind_oos_verdict`,
+        `campaign_oos_looks`) -- una tabla ORTOGONAL al CAS de estado del
+        candidato (spec `campaign-oos-onelook`: el presupuesto OOS nunca fue
+        modelado como un estado en la tabla frozen), asi que llamarla
+        directamente NO viola la regla de arriba.
+
+        Orden OOS (bind DESPUES de apply, nunca antes -- decision explicita,
+        ver docstring de `_bind_oos_verdict_if_consuming` mas abajo) evita
+        que un crash a mitad de camino deje al candidato PERMANENTEMENTE
+        atascado (la alternativa -- bind primero -- podria dejar la mirada
+        consumida sin que el candidato jamas transicione, y una reanudacion
+        posterior rehusaria con `OosAlreadySpentError` al intentar revelar
+        de nuevo, sin salida).
+
+        Devuelve el `GateResult` aplicado (PASS/FAIL/INCONCLUSIVE/
+        ENGINE_ERROR) -- el caller decide si seguir llamando
+        `advance()`/`resume()`."""
+        stage_inputs = stage_inputs or StageInputs()
+        # G1 antes que G2 (mismo orden que `machine._guard_identity`, spec
+        # "Unknown campaign wins over an unknown candidate"): razonar sobre
+        # un candidato para una campana fantasma no tiene sentido.
+        if self._store.get_campaign(self._campaign_id) is None:
+            raise CampaignNotFound(f"campaign_id={self._campaign_id!r} no existe")
+        candidate_row = self._store.get_candidate(self._candidate_id)
+        if candidate_row is None or candidate_row["campaign_id"] != self._campaign_id:
+            # Mismatch cross-campana tratado SIEMPRE como "no existe tal
+            # candidato bajo esta campana" (spec "Cross-campaign candidate
+            # mismatch is CandidateNotFound, never a stale-write") -- mismo
+            # criterio que `machine._guard_identity`.
+            raise CandidateNotFound(
+                f"candidate_id={self._candidate_id!r} no existe bajo "
+                f"campaign_id={self._campaign_id!r}"
+            )
+        current_state = _resolve_persisted_state(candidate_row["state"])
+        gate_id = _next_gate_id(current_state)
+
+        ctx_base = dict(
+            campaign_id=self._campaign_id,
+            candidate_id=self._candidate_id,
+            strategy_name=self._strategy_name,
+            results_root=self._results_root,
+            now_ms=now_ms,
+            minted_yaml_sha256=candidate_row["yaml_sha256"],
+        )
+        ctx = GateContext(**ctx_base)
+
+        if gate_id == "oos":
+            gate_result = await self._run_oos_gate(
+                ctx, candidate_row["yaml_sha256"], now_ms, stage_inputs, poll_interval_s
+            )
+        else:
+            gate_result = await self._evaluate_stage(gate_id, ctx, stage_inputs, poll_interval_s)
+
+        gate_result_id = apply_gate_result(self._store, gate_result, ts_ms=now_ms)
+        self._bind_oos_verdict_if_consuming(gate_id, gate_result, gate_result_id)
+        return gate_result
+
+    def _bind_oos_verdict_if_consuming(
+        self, gate_id: str, gate_result: GateResult, gate_result_id: int
+    ) -> None:
+        """Consume el presupuesto OOS DESPUES de que `apply_gate_result()`
+        ya persistio evidencia + (si aplica) transicion de estado -- nunca
+        antes (ver docstring de `advance()` para la justificacion de este
+        orden). Solo `PASS`/`FAIL` consumen (mismo criterio que
+        `store._OOS_CONSUMING_VERDICTS`); `INCONCLUSIVE`/`ENGINE_ERROR`
+        dejan el `verdict` en `NULL` -- la mirada sigue revelada pero no
+        consumida, exactamente lo que la spec exige para un retry
+        legitimo."""
+        if gate_id != "oos":
+            return
+        if gate_result.verdict not in _OOS_CONSUMING_VERDICTS:
+            return
+        self._store.bind_oos_verdict(
+            campaign_id=self._campaign_id,
+            candidate_id=self._candidate_id,
+            verdict=gate_result.verdict.value,
+            gate_result_id=gate_result_id,
+        )
+
+    # ------------------------------------------------------------------
+    # Per-stage evaluation (pure GateResult production -- no persistence)
+    # ------------------------------------------------------------------
+
+    async def _evaluate_stage(
+        self, gate_id: str, ctx: GateContext, stage_inputs: StageInputs, poll_interval_s: float
+    ) -> GateResult:
+        if gate_id == _CRIBADO_GATE_ID:
+            return await self._evaluate_backtest_family(
+                CribadoGate(self._store), gate_id, ctx, stage_inputs.cribado_results_dir,
+                stage_inputs, poll_interval_s,
+            )
+        if gate_id == "replay":
+            return await self._evaluate_backtest_family(
+                ReplayGate(self._store), gate_id, ctx, stage_inputs.replay_results_dir,
+                stage_inputs, poll_interval_s,
+            )
+        if gate_id == "wfo":
+            return await self._evaluate_wfo(ctx, stage_inputs, poll_interval_s)
+        if gate_id == "sensitivity":
+            return self._evaluate_sensitivity(ctx, stage_inputs)
+        if gate_id == "scenarios":
+            return self._evaluate_scenarios(ctx, stage_inputs)
+        if gate_id == "latency":
+            return self._evaluate_latency(ctx, stage_inputs)
+        if gate_id == "approved_for_paper":
+            return self._evaluate_approved_for_paper(ctx, stage_inputs)
+        raise UnknownStageError(
+            f"gate_id={gate_id!r} sin handler declarado en driver.py"
+        )
+
+    async def _evaluate_backtest_family(
+        self,
+        gate,
+        gate_id: str,
+        ctx: GateContext,
+        results_dir: Optional[str],
+        stage_inputs: StageInputs,
+        poll_interval_s: float,
+    ) -> GateResult:
+        if results_dir is None:
+            is_from, is_to = self._store.get_in_sample_window(self._campaign_id)
+            results_dir, spawn_error = await self._spawn_backtest(
+                gate_id=gate_id, date_from=is_from, date_to=is_to,
+                poll_interval_s=poll_interval_s,
+            )
+            if results_dir is None:
+                return engine_error_result(
+                    gate_id=gate_id, ctx=ctx, artifact_path=None,
+                    artifact_sha256=None,
+                    reason=(
+                        f"spawn de run_backtest_nautilus.py ({gate_id}) "
+                        f"fallo: {spawn_error}"
+                    ),
+                )
+        return gate.evaluate(ctx, results_dir=results_dir)
+
+    async def _run_oos_gate(
+        self,
+        ctx: GateContext,
+        minted_yaml_sha256: Optional[str],
+        now_ms: int,
+        stage_inputs: StageInputs,
+        poll_interval_s: float,
+    ) -> GateResult:
+        gate = OosGate(self._store)
+        if minted_yaml_sha256 is None:
+            return engine_error_result(
+                gate_id=gate.gate_id, ctx=ctx, artifact_path=None,
+                artifact_sha256=None,
+                reason=(
+                    "candidato sin yaml_sha256 minteado -- OOS_PASSED es "
+                    "downstream de MINTED"
+                ),
+            )
+        # `reveal_oos_window()` ES el acto de revelar (side-effect insert, o
+        # retry legitimo del MISMO candidato+hash -- spec
+        # `campaign-oos-onelook`). Propaga `OosAlreadySpentError`/
+        # `OosRevealNotEligibleError`/`CampaignNotFound`/`CandidateNotFound`
+        # tal cual -- son refusals de USO del mecanismo OOS, no un veredicto
+        # de gate, y `advance()` no las convierte en `ENGINE_ERROR`.
+        oos_from, oos_to = self._store.reveal_oos_window(
+            campaign_id=self._campaign_id,
+            candidate_id=self._candidate_id,
+            yaml_sha256=minted_yaml_sha256,
+            ts_ms=now_ms,
+        )
+        results_dir = stage_inputs.oos_results_dir
+        if results_dir is None:
+            results_dir, spawn_error = await self._spawn_backtest(
+                gate_id="oos", date_from=oos_from, date_to=oos_to,
+                poll_interval_s=poll_interval_s,
+            )
+            if results_dir is None:
+                return engine_error_result(
+                    gate_id=gate.gate_id, ctx=ctx, artifact_path=None,
+                    artifact_sha256=None,
+                    reason=(
+                        f"spawn de run_backtest_nautilus.py (OOS) fallo: "
+                        f"{spawn_error}"
+                    ),
+                )
+        return gate.evaluate(
+            ctx, results_dir=results_dir,
+            expected_oos_from=oos_from, expected_oos_to=oos_to,
+        )
+
+    async def _evaluate_wfo(
+        self, ctx: GateContext, stage_inputs: StageInputs, poll_interval_s: float
+    ) -> GateResult:
+        gate = WfoGate(self._store, accept_warning=stage_inputs.accept_wfo_warning)
+        wfo_json_path = stage_inputs.wfo_json_path
+        if wfo_json_path is None:
+            is_from, is_to = self._store.get_in_sample_window(self._campaign_id)
+            wfo_json_path, spawn_error = await self._spawn_wfo(
+                date_from=is_from, date_to=is_to, poll_interval_s=poll_interval_s,
+            )
+            if wfo_json_path is None:
+                return engine_error_result(
+                    gate_id=gate.gate_id, ctx=ctx, artifact_path=None,
+                    artifact_sha256=None,
+                    reason=f"spawn de run_wfo_nautilus.py fallo: {spawn_error}",
+                )
+        return gate.evaluate(ctx, wfo_json_path=wfo_json_path)
+
+    def _evaluate_sensitivity(self, ctx: GateContext, stage_inputs: StageInputs) -> GateResult:
+        if stage_inputs.robustness_json_path is None:
+            raise EngineSpawnNotImplementedError(
+                "SENSITIVITY_PASSED requiere StageInputs.robustness_json_path "
+                "de una corrida de scripts/run_robustness.py ya hecha fuera "
+                "de banda -- ese CLI no fue verificado en este slice (ver "
+                "docstring de modulo, 'Alcance explicito')"
+            )
+        gate = SensitivityGate(stage_inputs.sensitivity_thresholds)
+        return gate.evaluate(ctx, robustness_json_path=stage_inputs.robustness_json_path)
+
+    def _evaluate_scenarios(self, ctx: GateContext, stage_inputs: StageInputs) -> GateResult:
+        gate = ScenariosGate(self._store, accept_caution=stage_inputs.accept_scenarios_caution)
+        return gate.evaluate(ctx, results_root=stage_inputs.results_root)
+
+    def _evaluate_latency(self, ctx: GateContext, stage_inputs: StageInputs) -> GateResult:
+        gate = LatencyGate()
+        return gate.evaluate(ctx, results_root=stage_inputs.latency_results_root)
+
+    def _evaluate_approved_for_paper(self, ctx: GateContext, stage_inputs: StageInputs) -> GateResult:
+        scenarios_gate = ScenariosGate(
+            self._store, accept_caution=stage_inputs.accept_scenarios_caution
+        )
+        latency_gate = LatencyGate()
+        gate = ApprovedForPaperGate(scenarios_gate=scenarios_gate, latency_gate=latency_gate)
+        return gate.evaluate(
+            ctx,
+            scenarios_results_root=stage_inputs.results_root,
+            latency_results_root=stage_inputs.latency_results_root,
+        )
+
+    # ------------------------------------------------------------------
+    # Real engine spawn (verified CLIs only -- run_backtest_nautilus.py /
+    # run_wfo_nautilus.py). Reuses JobManager/resolve_nautilus_python
+    # EXCLUSIVELY -- never a second job-store mechanism.
+    # ------------------------------------------------------------------
+
+    async def _await_job(self, job, *, poll_interval_s: float) -> None:
+        """Espera (polling) a que `job` alcance un estado terminal
+        (`_subprocess_job.TERMINAL_STATUSES`). `asyncio.sleep`, nunca
+        `time.sleep` -- ver docstring de modulo, "No lee reloj..."."""
+        while job.status not in TERMINAL_STATUSES:
+            await asyncio.sleep(poll_interval_s)
+
+    async def _spawn_backtest(
+        self, *, gate_id: str, date_from: str, date_to: str, poll_interval_s: float
+    ):
+        """Spawnea `run_backtest_nautilus.py` (Replay Nautilus por default;
+        `--use-nautilus-cache` SOLO cuando `gate_id == 'cribado'`) sobre
+        `[date_from, date_to]`, espera su finalizacion, y devuelve
+        `(results_dir, error)`. `error` es `None` en exito; en fallo, un
+        string legible -- NUNCA levanta por un fallo de subprocess/job (el
+        caller lo convierte en un `GateResult` `ENGINE_ERROR` via
+        `engine_error_result`, nunca en una excepcion, spec
+        `campaign-gate-contract` "ENGINE_ERROR es un veredicto valido").
+        CORRECCION (judgment-day round 1, GRUPO C -- WARNING): esta promesa
+        era FALSA antes de este fix -- `JobManager.spawn()` (`_subprocess_
+        job.py`) levanta `fastapi.HTTPException` cruda para el 409
+        single-flight (otro job del MISMO `JobManager` sigue `running`) y
+        para el 500 de un `Popen` fallido, y ninguno de los dos se
+        capturaba: la excepcion HTTP-flavored escapaba de este metodo (y por
+        lo tanto de `advance()`/`resume()`, un contexto no-HTTP) SIN dejar
+        evidencia persistida. Ahora ambos casos se capturan aca y se
+        convierten al MISMO contrato de retorno `(None, error)`.
+
+        CORRECCION (judgment-day round 2, GRUPO A -- WARNING, ambos jueces):
+        la promesa seguia siendo PARCIALMENTE falsa incluso despues del fix
+        de arriba -- `JobManager.spawn()` tambien puede levantar un `OSError`
+        crudo ANTES de llegar al `Popen` (que es lo unico que su propio
+        `try` envuelve): `scratch_dir()`'s `mkdir` (disco lleno, permiso
+        denegado, `results_root` invalido), `logs_dir.mkdir`, y
+        `open(job.log_path, "w")` (`_subprocess_job.py`, preambulo de I/O de
+        `spawn()`) quedan FUERA de ese `try` y por lo tanto fuera del catch
+        `HTTPException` de arriba. Ahora tambien se captura `OSError` aca y
+        se convierte al MISMO contrato de retorno -- deliberadamente NO
+        `Exception` desnuda: solo lo que el preambulo de I/O de `spawn()`
+        puede realisticamente levantar, para no enmascarar errores de
+        programacion genuinos del driver mismo.
+
+        NOTA (reuso deliberado, no una segunda convencion): `JobManager.
+        spawn()` siempre agrega `--output <scratch>/<prefix>_<job_id>.json`
+        al cmd -- pensado originalmente para CLIs que escriben UN archivo en
+        esa ruta exacta (WFO/Scenarios). `run_backtest_nautilus.py --output`
+        en cambio espera un DIRECTORIO (`_make_output_dir`,
+        `os.makedirs(out_dir, exist_ok=True)` sin importar la extension del
+        nombre) -- pasar `job.output_path` (con sufijo `.json` por
+        convencion de `JobManager`) igual FUNCIONA: se crea un directorio con
+        ese nombre y `metrics.json`/`trades.json`/etc terminan DENTRO. Es un
+        reuso verificado del contrato de argv existente (`--output <path>
+        --yes`), no un segundo mecanismo de spawn -- la diferencia semantica
+        (archivo vs. directorio) queda documentada aca, no oculta.
+        """
+        cmd_args = [
+            "--strategy", self._strategy_name,
+            "--strategies-dir", self._strategies_dir,
+            "--from", date_from,
+            "--to", date_to,
+        ]
+        if gate_id == _CRIBADO_GATE_ID:
+            cmd_args.append("--use-nautilus-cache")
+        _assert_no_cache_flag_for_stage(gate_id, cmd_args)
+
+        try:
+            job = await self._jobs.spawn(
+                cli_script=_BACKTEST_CLI,
+                cmd_args=cmd_args,
+                output_filename_prefix="backtest",
+                log_label=f"campaign-{gate_id}",
+                metadata={
+                    "strategy": self._strategy_name,
+                    "gate_id": gate_id,
+                    "from": date_from,
+                    "to": date_to,
+                },
+                allow_cache_flag=(gate_id == _CRIBADO_GATE_ID),
+            )
+        except HTTPException as exc:
+            # GRUPO C (judgment-day round 1, WARNING): `JobManager.spawn()`
+            # levanta `HTTPException` cruda para dos condiciones -- 409
+            # single-flight (otro job de ESTE mismo JobManager sigue
+            # `running`) y 500 (el propio `Popen` fallo al lanzar el
+            # subprocess). El docstring de este metodo promete "NUNCA levanta
+            # por un fallo de subprocess/job" -- antes de este fix esa
+            # promesa era falsa: ninguno de los dos casos se capturaba, asi
+            # que una excepcion HTTP-flavored escapaba de un contexto no-HTTP
+            # (`advance()`/`resume()`) SIN dejar una fila de evidencia
+            # persistida (a diferencia del path documentado de ENGINE_ERROR).
+            # Convertida aca al MISMO contrato de retorno `(None, error)` que
+            # cualquier otro fallo de spawn -- el caller la vuelve
+            # `ENGINE_ERROR` via `engine_error_result`, CON evidencia.
+            return None, f"JobManager.spawn() raised HTTPException({exc.status_code}): {exc.detail}"
+        except OSError as exc:
+            # GRUPO A (judgment-day round 2, WARNING): `spawn()`'s I/O
+            # preambulo (`scratch_dir().mkdir`, `logs_dir.mkdir`, `open(log_
+            # path, "w")`) corre ANTES de su `try` de `Popen` -- un fallo de
+            # filesystem ahi (disco lleno, permiso denegado, `results_root`
+            # invalido) levanta `OSError` crudo, sin pasar por el catch
+            # `HTTPException` de arriba. Mismo contrato de retorno.
+            return None, f"JobManager.spawn() raised OSError from its I/O preamble: {exc}"
+        await self._await_job(job, poll_interval_s=poll_interval_s)
+        if job.status != "done":
+            return None, (job.error or f"job status={job.status!r}")
+        return str(job.output_path), None
+
+    async def _spawn_wfo(self, *, date_from: str, date_to: str, poll_interval_s: float):
+        """Spawnea `run_wfo_nautilus.py` sobre `[date_from, date_to]`
+        (NUNCA un flag de cache -- `run_wfo_nautilus.py` no expone ninguno,
+        ver `wfo_routes.py`'s propia nota de fidelidad), espera su
+        finalizacion, y devuelve `(wfo_json_path, error)`. Mismo contrato de
+        retorno que `_spawn_backtest`."""
+        cmd_args = [
+            "--strategy", self._strategy_name,
+            "--strategies-dir", self._strategies_dir,
+            "--from", date_from,
+            "--to", date_to,
+        ]
+        _assert_no_cache_flag_for_stage("wfo", cmd_args)
+        try:
+            job = await self._jobs.spawn(
+                cli_script=_WFO_CLI,
+                cmd_args=cmd_args,
+                output_filename_prefix="wfo",
+                log_label="campaign-wfo",
+                metadata={"strategy": self._strategy_name, "from": date_from, "to": date_to},
+            )
+        except HTTPException as exc:
+            # GRUPO C -- ver el mismo catch en `_spawn_backtest` arriba
+            # (409 single-flight / 500 Popen failure), identico contrato.
+            return None, f"JobManager.spawn() raised HTTPException({exc.status_code}): {exc.detail}"
+        except OSError as exc:
+            # GRUPO A (judgment-day round 2, WARNING) -- ver el mismo catch
+            # en `_spawn_backtest` arriba (fallo de filesystem en el
+            # preambulo de I/O de `spawn()`, antes de `Popen`), identico
+            # contrato.
+            return None, f"JobManager.spawn() raised OSError from its I/O preamble: {exc}"
+        await self._await_job(job, poll_interval_s=poll_interval_s)
+        if job.status != "done":
+            return None, (job.error or f"job status={job.status!r}")
+        return str(job.output_path), None

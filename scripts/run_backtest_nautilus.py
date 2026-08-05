@@ -22,6 +22,7 @@ Notes:
 """
 
 import argparse
+import hashlib
 import json
 import logging
 import math
@@ -212,6 +213,15 @@ NOTE: Must be run with .venv-nautilus Python:
     parser.add_argument(
         "--progress", action="store_true",
         help="Print compact progress lines without enabling DEBUG logging.",
+    )
+    parser.add_argument(
+        "--yes", "-y", action="store_true",
+        help="No-op accepted for argv-contract parity with run_wfo_nautilus.py / "
+             "run_scenarios_nautilus.py (both use it to skip an interactive "
+             "confirmation prompt). This CLI has no such prompt, so the flag is "
+             "parsed and otherwise ignored -- it exists so JobManager.spawn() "
+             "(backend_nautilus/api/_subprocess_job.py), which unconditionally "
+             "appends '--yes' to every spawned command, does not fail argparse.",
     )
     parser.add_argument(
         "--execution-mode",
@@ -606,6 +616,32 @@ def _find_strategy_file(strategies_dir: str, name: str) -> str:
     sys.exit(1)
 
 
+def _resolve_strategy_yaml_path(strategies_dir: str, name: str) -> str | None:
+    """Return the path to `name`'s YAML under `strategies_dir` (.yaml or .yml),
+    or `None` if neither exists. CLI-layer helper only — mirrors
+    `_find_strategy_file` above without its `sys.exit` side effect (this is
+    called AFTER the backtest already ran, at output-stamping time; a `None`
+    here just means `metrics.json`'s `strategy_yaml_sha256` field is omitted
+    rather than aborting a completed run). Exact mirror of
+    `run_scenarios_nautilus.py::_resolve_strategy_yaml_path` (same pattern
+    already used for `scenarios.json`'s `meta.strategy_yaml_sha256`)."""
+    for ext in (".yaml", ".yml"):
+        candidate = os.path.join(strategies_dir, f"{name}{ext}")
+        if os.path.isfile(candidate):
+            return candidate
+    return None
+
+
+def _sha256_file(path: str) -> str | None:
+    """Return the hex sha256 digest of `path`'s bytes, or `None` if unreadable.
+    Exact mirror of `run_scenarios_nautilus.py::_sha256_file`."""
+    try:
+        with open(path, "rb") as fh:
+            return hashlib.sha256(fh.read()).hexdigest()
+    except OSError:
+        return None
+
+
 def _parse_date(s: str) -> datetime:
     try:
         return datetime.strptime(s, "%Y-%m-%d").replace(tzinfo=timezone.utc)
@@ -954,8 +990,42 @@ def _save_outputs(
     trades: list,
     metrics: dict,
     equity_curve: list,
+    strategies_dir: str | None = None,
+    strategy_yaml_sha256: str | None = None,
 ) -> None:
-    """Persist trades.json, metrics.json, equity.json, report.txt."""
+    """Persist trades.json, metrics.json, equity.json, report.txt.
+
+    `strategies_dir` (optional, back-compat default `None`) is the ONLY new
+    parameter task 4.0 added — additive metadata, never a computation/fill/
+    ordering change (task 4.0 prerequisite: the campaign-gate-contract's
+    content-bind rule content-binds every gate downstream of `MINTED`
+    against `metrics.json["strategy_yaml_sha256"]`, which this CLI never
+    stamped before — grep-verified zero matches; see
+    `campaign/gates/backtest_gates.py`'s module docstring "Content-bind --
+    limitacion conocida").
+
+    `strategy_yaml_sha256` (judgment-day round 1, GRUPO E -- WARNING, TOCTOU
+    fix): PREFERRED over the `strategies_dir` re-resolve path below. The
+    caller (`main()`) now hashes the YAML at strategy-LOAD time (right
+    before/after `load_strategies()` opens it) and passes that value in
+    here directly — this closes the multi-hour TOCTOU window an
+    end-of-run re-hash left open (a YAML edited-then-reverted DURING a long
+    replay used to stamp a hash for content the CLI never actually loaded).
+    When `strategy_yaml_sha256` is provided (not `None`), `strategies_dir`
+    is IGNORED for hashing purposes -- no re-read from disk happens here at
+    all. Only when `strategy_yaml_sha256` is `None` (any caller that has not
+    been updated to capture it at load time) does this function fall back to
+    the OLD behavior: resolve and hash the CURRENT strategy YAML the same
+    way `run_scenarios_nautilus.py::_build_receipt_meta` does for
+    `scenarios.json`'s `meta.strategy_yaml_sha256` -- same helper names
+    (`_resolve_strategy_yaml_path`/`_sha256_file`), same fail-soft-to-`None`
+    behavior on a missing/unreadable file (never aborts an already-completed
+    backtest run over a stamping detail). `None` end-to-end is also the
+    exact value old callers/tests implicitly produced by omitting both
+    fields entirely -- the gates' `assert_content_bound` already treats an
+    absent/`None` field as a refusal, which is the INTENDED fail-closed
+    behavior for an unbound artifact, not a regression this task should
+    paper over."""
 
     persisted_trades = _persistable_trades(trades)
     with open(os.path.join(out_dir, "trades.json"), "w", encoding="utf-8") as f:
@@ -971,6 +1041,23 @@ def _save_outputs(
     metrics["leverage"] = leverage
     metrics["date_from"] = date_from
     metrics["date_to"] = date_to
+    # Task 4.0 (campaign-governance-layer): content-bind hash for the
+    # CRIBADO/REPLAY/OOS gates (campaign/gates/backtest_gates.py), same field
+    # name/mechanism `scenarios.json`'s `meta.strategy_yaml_sha256` already
+    # uses (design.md D-5) -- top-level here (not nested under `meta`),
+    # matching exactly what `assert_content_bound`/`WfoGate`/`backtest_gates.py`
+    # already read via `payload.get("strategy_yaml_sha256")`. Additive-only:
+    # no PnL/fill/ordering logic reads or depends on this field.
+    #
+    # GRUPO E fix: `strategy_yaml_sha256` provided by the caller (hashed at
+    # strategy-load time) always wins -- the `strategies_dir` re-resolve path
+    # below only runs as a fallback for callers that have not been updated to
+    # capture the hash at load time (see docstring above).
+    if strategy_yaml_sha256 is None and strategies_dir is not None:
+        _yaml_path = _resolve_strategy_yaml_path(strategies_dir, strategy_name)
+        if _yaml_path is not None:
+            strategy_yaml_sha256 = _sha256_file(_yaml_path)
+    metrics["strategy_yaml_sha256"] = strategy_yaml_sha256
     # WU1/WU2 (C1/H4/H5/M1/M5): persist the requested slippage/fees so a WFO/scenario
     # read-back of this metrics.json can cross-check the artifact was produced with
     # the SAME cost assumptions the caller requested — closes the stale-artifact
@@ -2233,7 +2320,44 @@ def main() -> None:
     )
 
     # ── Validate strategy ─────────────────────────────────────────────────────
-    _find_strategy_file(args.strategies_dir, args.strategy)  # exits if not found
+    _strategy_yaml_path = _find_strategy_file(args.strategies_dir, args.strategy)  # exits if not found
+
+    # TOCTOU fix (judgment-day round 1, GRUPO E -- WARNING): hash the YAML
+    # bytes HERE, immediately adjacent to strategy-load time (`load_strategies`
+    # a few lines below opens this exact same resolved path), instead of
+    # re-reading the file from disk hours later inside `_save_outputs` — AFTER
+    # the (possibly long) replay already completed. Before this fix, an
+    # edit-during-run-then-revert on the YAML would leave the artifact
+    # carrying a hash for content the CLI never actually loaded, while the
+    # results came from the ORIGINAL content -- and this stamp is exactly the
+    # credential the CRIBADO/REPLAY/OOS/WFO campaign gates PASS on
+    # (`assert_content_bound`, `campaign/gates/backtest_gates.py`). A
+    # sub-millisecond residual gap remains between this hash and the actual
+    # `open()` inside `load_strategies`/`_load_from_file`
+    # (backend_nautilus/signals/strategy_loader.py) -- that shared loader is
+    # used by other callers (live engine, Cribado batch loop) and is out of
+    # scope to instrument for this CLI-only fix (hard rule: only
+    # run_backtest_nautilus.py/run_wfo_nautilus.py may be touched, additive
+    # only). Documented explicitly, not hidden.
+    #
+    # KNOWN FOLLOW-UP, not fixed (judgment-day round 2, judge A SUGGESTION):
+    # `main()` below passes BOTH `strategy_yaml_sha256=_strategy_yaml_sha256_
+    # at_load` AND `strategies_dir=args.strategies_dir` into `_save_outputs`.
+    # `_save_outputs`'s own fallback (`if strategy_yaml_sha256 is None and
+    # strategies_dir is not None: ...re-hash from strategies_dir`) only
+    # triggers when the value computed HERE is `None` -- which happens if
+    # this `_sha256_file()` call hits a TRANSIENT failure (e.g. a momentary
+    # lock/permission blip) rather than a genuinely missing file. In that
+    # case `_save_outputs` silently falls back to re-hashing the YAML from
+    # `strategies_dir` at END-OF-RUN, reopening the exact multi-hour TOCTOU
+    # window this fix was meant to close (a YAML edited-then-reverted DURING
+    # the run would then stamp a hash for content the CLI never actually
+    # loaded). Left as a follow-up: closing it fully would mean `_save_
+    # outputs` distinguishing "hashed successfully as None-at-load-time-
+    # caller-never-updated" from "hashing was attempted and transiently
+    # failed" (e.g. a sentinel distinct from `None`), which is a
+    # `_save_outputs` signature change out of scope for this fix round.
+    _strategy_yaml_sha256_at_load = _sha256_file(_strategy_yaml_path)
 
     # ── Actor Planner Gate ────────────────────────────────────────────────────
     from backend_nautilus.backtest.actor_planner import (
@@ -2622,7 +2746,9 @@ def main() -> None:
                       capital=args.capital, leverage=args.leverage,
                       slippage_pct=args.slippage_pct, fees_pct=args.fees_pct,
                       execution_mode=config.execution_mode,
-                      trades=all_trades, metrics=metrics, equity_curve=all_equity)
+                      trades=all_trades, metrics=metrics, equity_curve=all_equity,
+                      strategies_dir=args.strategies_dir,
+                      strategy_yaml_sha256=_strategy_yaml_sha256_at_load)
 
         m = metrics
         days_n = len(days)
@@ -3339,6 +3465,8 @@ def main() -> None:
         trades=all_trades,
         metrics=metrics,
         equity_curve=all_equity,
+        strategies_dir=args.strategies_dir,
+        strategy_yaml_sha256=_strategy_yaml_sha256_at_load,
     )
 
     # ── Summary ───────────────────────────────────────────────────────────────

@@ -303,3 +303,92 @@ class OosRevealNotEligibleError(PreconditionFailed):
       un primer reveal grabado con un hash INCORRECTO dejaria el retry
       legitimo de `ENGINE_ERROR` (que compara identidad+hash contra la fila
       ya persistida) rehusado para siempre."""
+
+
+# ----------------------------------------------------------------------
+# Extensiones Fase 4 (design.md D-8, `campaign/driver.py`) -- taxonomia de
+# los refusals propios del driver de composicion: SIEMPRE errores de USO
+# (invocar el driver fuera de su alcance declarado, o con un flag de cache
+# estructuralmente prohibido) evaluados ANTES de intentar cualquier gate,
+# nunca un veredicto de evaluacion -- un fallo de subprocess/artefacto real
+# sigue modelandose como `Verdict.ENGINE_ERROR` (un `GateResult` valido, ver
+# `campaign-gate-contract`), NUNCA como una excepcion de esta seccion. Todas
+# heredan de `CampaignError`, mismo contrato que el resto de la taxonomia.
+# ----------------------------------------------------------------------
+
+
+class DriverError(CampaignError):
+    """Base comun de los refusals propios de `driver.py` -- nunca un guard
+    G1-G6 (esos siguen siendo exclusivamente de `machine.py`)."""
+
+
+class CandidateNotMintedError(DriverError):
+    """`CampaignDriver.advance()`/`resume()` se invoco sobre un candidato
+    cuyo estado persistido es anterior a `MINTED` -- fuera del alcance
+    declarado de este driver en este slice (el tramo pre-MINTED mezcla
+    gates de Fase 2 con firma distinta al Protocol `Gate` y el `SmokeGate`
+    de Fase 3; orquestarlo es responsabilidad de un caller de mas alto
+    nivel, ver el docstring de modulo de `driver.py`)."""
+
+
+class CandidateAlreadyTerminalError(DriverError):
+    """El candidato ya esta en un estado terminal (`CANDIDATE_REJECTED` o
+    `APPROVED_FOR_REAL`) -- no hay ningun stage siguiente que el driver
+    pueda correr."""
+
+
+class UnknownStageError(DriverError):
+    """El estado persistido del candidato no tiene un stage siguiente
+    declarado en la cadena que este driver implementa (ej. el candidato ya
+    esta en `APPROVED_FOR_PAPER`, mas alla del limite actual de la
+    escalera -- `PAPER_PASSED`/`TESTNET_PASSED` se rehusan
+    incondicionalmente via `GateContractNotDefined`, design.md Open
+    Questions)."""
+
+
+class CacheFlagRefusedError(DriverError):
+    """Guard estructural (CLAUDE.md "Cribado NUNCA para PnL/WR"): se
+    intento pedir un flag de cache para un stage distinto de CRIBADO.
+    `allow_cache` se computa SIEMPRE internamente en `driver.py`
+    (`gate_id == "cribado"`), nunca es un parametro que un caller externo
+    pueda controlar -- este error existe como defensa en profundidad
+    explicita y verificada por un test dedicado, no como un camino
+    alcanzable desde el codigo normal de este modulo."""
+
+
+class EngineSpawnNotImplementedError(DriverError):
+    """Este stage requiere spawnear un CLI cuyo argv NO fue verificado
+    linea-por-linea en este slice (ej. `scripts/run_robustness.py` para
+    `SENSITIVITY_PASSED`) -- se rehusa fail-loud en vez de inventar un
+    cmd-arg no verificado contra codigo real (regla dura del launch
+    prompt). El caller puede evitar esto proveyendo el artefacto ya
+    producido fuera de banda via `StageInputs`."""
+
+
+class MintedYamlUnparseableError(DriverError):
+    """`CampaignDriver.mint_candidate()`: `yaml_bytes` no parsea como YAML
+    valido -- rehusado ANTES de tocar `machine.mint()` (nunca se intenta
+    mintear contenido que ni siquiera es YAML bien formado)."""
+
+
+class MintedYamlParamsMismatchError(DriverError):
+    """`CampaignDriver.mint_candidate()`: la YAML que esta por mintearse
+    trae una seccion `parameters:` de nivel superior (formato
+    futuro-compatible; el 100% de las YAML reales de este repo, verificado
+    por grep, NO la trae hoy) cuyo contenido canonicalizado NO coincide con
+    el `params_json` provisto por el caller -- defensa en profundidad del
+    cierre PARCIAL del gap D-8 (ver docstring de `mint_candidate()`)."""
+
+
+class MintedYamlParametersNotJsonSerializableError(DriverError):
+    """`CampaignDriver.mint_candidate()`: la seccion `parameters:` embebida
+    en la YAML (formato futuro-compatible) parsea como YAML valido pero NO
+    es canonicalizable a JSON -- `yaml.safe_load` produce tipos nativos de
+    Python (ej. `datetime.date` para una fecha sin comillas como
+    `2026-01-01`, o claves de tipo mixto) que `json.dumps` rehusa con un
+    `TypeError` crudo. Judgment-day round 1, GRUPO G (SUGGESTION): antes,
+    ese `TypeError` escapaba de `mint_candidate()` SIN envolver, violando
+    la garantia documentada en el modulo (`errors.py`) de que todo guard de
+    este paquete levanta EXACTAMENTE una subclase de `CampaignError` --
+    ahora se envuelve en esta excepcion, misma taxonomia que el resto del
+    chequeo de defensa-en-profundidad de la seccion `parameters:`."""

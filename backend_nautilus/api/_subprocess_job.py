@@ -64,6 +64,19 @@ _NAUTILUS_PYTHON_WIN = str(PROJECT_ROOT / ".venv-nautilus" / "Scripts" / "python
 _NAUTILUS_PYTHON_UNIX = str(PROJECT_ROOT / ".venv-nautilus" / "bin" / "python")
 
 
+def output_suffix_argv(output_path) -> list[str]:
+    """Argv suffix `JobManager.spawn()` ALWAYS appends after the caller's
+    `cmd_args`: `--output <path> --yes`. Extracted into this small, shared
+    helper (judgment-day round 2, GRUPO B SUGGESTION -- judge A) so `spawn()`
+    and `test_campaign_driver_argv_contract.py` build the EXACT same suffix
+    from the SAME source instead of the test hand-coding a copy that could
+    silently drift if `spawn()`'s construction ever changes (the exact
+    failure mode the test exists to catch). `output_path` accepts a `Path`
+    or `str` -- always stringified here, mirroring `spawn()`'s own
+    `str(job.output_path)`."""
+    return ["--output", str(output_path), "--yes"]
+
+
 def resolve_nautilus_python() -> str:
     """Returns the Nautilus venv Python path, falling back to the current
     interpreter. Resolution order: RTB_NAUTILUS_PYTHON env override ->
@@ -193,6 +206,7 @@ class JobManager:
         output_filename_prefix: str,
         log_label: str,
         metadata: Optional[dict] = None,
+        allow_cache_flag: bool = False,
     ) -> Job:
         """Launch `cli_script` as a subprocess with `cmd_args` plus a per-job
         `--output <scratch>/<output_filename_prefix>_<job_id>.json` and
@@ -201,11 +215,23 @@ class JobManager:
         and flips status to done/error on exit.
 
         FIDELITY GUARD (inviolable — CLAUDE.md "Cribado NUNCA para PnL/WR"):
-        this command must NEVER carry a Cribado cache flag. WFO/Scenario
+        this command must NEVER carry a Cribado cache flag, UNLESS the
+        caller explicitly opts in via `allow_cache_flag=True`. WFO/Scenario
         reports validate strategy PnL and MUST come from a fresh Replay
-        Nautilus (nautilus_trade_fill). Enforced defensively here via a
-        runtime `raise` (in addition to the endpoint tests) so a future
-        `cmd_args` change cannot silently reopen the hole.
+        Nautilus (nautilus_trade_fill) — the WFO/Scenarios routers
+        (`wfo_routes.py`/`scenarios_routes.py`) never pass this kwarg, so
+        their behavior is UNCHANGED (default `False`, identical to before
+        this parameter existed). The one legitimate caller of
+        `allow_cache_flag=True` is `backend_nautilus/campaign/driver.py`'s
+        CRIBADO stage (`campaign-governance-layer` design.md D-8: "hereda
+        anti-cache guard ... aplica a todo gate != CRIBADO; CRIBADO ignora
+        PnL por construcción") — Cribado's entire purpose is a cache-mode
+        screening run, so it is the one stage structurally ALLOWED a cache
+        flag; every other stage (REPLAY/OOS/WFO/...) never sets this kwarg
+        and stays covered by the unconditional runtime `raise` below.
+        Enforced defensively here via a runtime `raise` (in addition to the
+        endpoint tests) so a future `cmd_args` change cannot silently reopen
+        the hole for a non-opted-in caller.
 
         SINGLE-FLIGHT GUARD (judgment-day finding, DoS hardening): each
         heavyweight replay subprocess is expensive (full Nautilus replay).
@@ -238,15 +264,14 @@ class JobManager:
             nautilus_python,
             str(cli_script),
             *cmd_args,
-            "--output", str(job.output_path),
-            "--yes",
+            *output_suffix_argv(job.output_path),
         ]
 
         # NOTE: intentionally a runtime `if`/`raise`, NOT `assert` -- `assert`
         # statements are stripped when Python runs under `-O` (optimized
         # mode), which would silently defeat this guard's stated purpose of
         # protecting against a future refactor (judgment-day finding).
-        if "--use-nautilus-cache" in cmd:
+        if "--use-nautilus-cache" in cmd and not allow_cache_flag:
             raise RuntimeError(
                 "Cribado cache flag must never reach the WFO/Scenario feeds "
                 "(CLAUDE.md: Cribado NUNCA para PnL/WR)"

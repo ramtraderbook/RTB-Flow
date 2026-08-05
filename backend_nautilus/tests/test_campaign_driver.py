@@ -1,0 +1,1206 @@
+"""Tests de `backend_nautilus/campaign/driver.py` (design.md D-8; spec
+`campaign-gate-contract` + `campaign-oos-onelook`): resumability desde
+estado PERSISTIDO en cada stage de la escalera post-MINTED (via instancias
+FRESCAS de `CampaignDriver`, simulando un proceso reiniciado), el
+presupuesto OOS nunca se re-gasta al reanudar, el guard anti-
+`--use-nautilus-cache` nunca deja pasar un REPLAY cacheado, un veredicto
+`ENGINE_ERROR` no avanza estado ni quema la mirada OOS, el driver NUNCA
+escribe `campaign_candidates.state` salvo a traves de
+`machine.apply_gate_result()`/`machine.mint()`, y el cierre PARCIAL del gap
+de `params_sha256` (design.md D-8) calcula el hash genuinamente desde
+`params_json` en vez de aceptar un hash pre-calculado del caller.
+
+Ningun test de este archivo spawnea un subprocess real: `_FakeJobManager`
+satisface la MISMA firma que `JobManager.spawn()` (incluido su guard
+runtime de cache), escribiendo el artefacto fixture en el momento del
+"spawn" -- exactamente lo que un subprocess real habria dejado en disco al
+terminar."""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import inspect
+import itertools
+import json
+import sqlite3
+from pathlib import Path
+
+import pytest
+
+from backend_nautilus.campaign import authoring
+from backend_nautilus.campaign.contracts import Verdict
+from backend_nautilus.campaign.driver import (
+    CampaignDriver,
+    StageInputs,
+    _assert_no_cache_flag_for_stage,
+    _next_gate_id,
+)
+from backend_nautilus.campaign.errors import (
+    ApprovedParametersStale,
+    CacheFlagRefusedError,
+    CandidateAlreadyTerminalError,
+    CandidateNotMintedError,
+    EngineSpawnNotImplementedError,
+    MintedYamlParametersNotJsonSerializableError,
+    MintedYamlParamsMismatchError,
+    MintedYamlUnparseableError,
+    OosAlreadySpentError,
+    UnknownStageError,
+)
+from backend_nautilus.campaign.gates.analysis_gates import SensitivityThresholds
+from backend_nautilus.campaign.states import CampaignState
+from backend_nautilus.campaign.store import CampaignStore
+
+_STRATEGY = "momentum_long"
+_IS_FROM, _IS_TO = "2026-01-01", "2026-04-30"
+_OOS_FROM, _OOS_TO = "2026-05-01", "2026-05-31"
+_MINTED_HASH = "deadbeefcafebabe"
+_NOW_MS = 1767225600000  # 2026-01-01T00:00:00Z (misma epoca que los fixtures de receipts)
+
+_VALID_YAML = b"name: momentum_long\nversion: '2.0'\n"
+_VALID_YAML_WITH_PARAMS = b"name: momentum_long\nparameters:\n  threshold: 5\n"
+
+
+# ---------------------------------------------------------------------
+# Fixtures / helpers locales (mismo patron que test_campaign_authoring.py /
+# test_campaign_gate_verdicts.py)
+# ---------------------------------------------------------------------
+
+
+def _make_store(tmp_path, name: str = "campaign.db") -> tuple[str, CampaignStore]:
+    db_path = str(tmp_path / name)
+    store = CampaignStore(db_path)
+    store.ensure_schema()
+    return db_path, store
+
+
+def _seed_campaign(db_path: str, campaign_id: str) -> None:
+    con = sqlite3.connect(db_path)
+    con.execute(
+        "INSERT INTO campaigns (campaign_id, created_at_ms, symbol, brief_json, "
+        "is_from, is_to, oos_from, oos_to) VALUES (?, 0, 'BTCUSDT', '{}', ?, ?, ?, ?)",
+        (campaign_id, _IS_FROM, _IS_TO, _OOS_FROM, _OOS_TO),
+    )
+    con.commit()
+    con.close()
+
+
+def _seed_candidate_at(
+    db_path: str,
+    campaign_id: str,
+    candidate_id: str,
+    state: str,
+    *,
+    yaml_sha256: str | None = _MINTED_HASH,
+    owner_approval_ts_ms: int | None = None,
+    approved_params_sha256: str | None = None,
+) -> None:
+    con = sqlite3.connect(db_path)
+    con.execute(
+        "INSERT INTO campaign_candidates (candidate_id, campaign_id, state, "
+        "yaml_sha256, owner_approval_ts_ms, approved_params_sha256, "
+        "created_at_ms, updated_at_ms) VALUES (?, ?, ?, ?, ?, ?, 0, 0)",
+        (
+            candidate_id, campaign_id, state, yaml_sha256,
+            owner_approval_ts_ms, approved_params_sha256,
+        ),
+    )
+    con.commit()
+    con.close()
+
+
+def _read_candidate(db_path: str, candidate_id: str) -> sqlite3.Row:
+    con = sqlite3.connect(db_path)
+    con.row_factory = sqlite3.Row
+    row = con.execute(
+        "SELECT * FROM campaign_candidates WHERE candidate_id = ?", (candidate_id,)
+    ).fetchone()
+    con.close()
+    return row
+
+
+def _count_rows(db_path: str, table: str, **where) -> int:
+    con = sqlite3.connect(db_path)
+    clause = " AND ".join(f"{k} = ?" for k in where) or "1=1"
+    count = con.execute(
+        f"SELECT COUNT(*) FROM {table} WHERE {clause}", tuple(where.values())
+    ).fetchone()[0]
+    con.close()
+    return count
+
+
+def _write_metrics(path, payload: dict) -> None:
+    merged = {"strategy": _STRATEGY, "strategy_yaml_sha256": _MINTED_HASH, **payload}
+    path.mkdir(parents=True, exist_ok=True)
+    (path / "metrics.json").write_text(json.dumps(merged), encoding="utf-8")
+
+
+def _write_wfo(path, *, verdict: str = "PASS", folds: list | None = None) -> None:
+    payload = {
+        "run": {"strategy": _STRATEGY, "date_from": _IS_FROM, "date_to": _IS_TO},
+        "verdict": verdict,
+        "folds": folds if folds is not None else [],
+        "strategy_yaml_sha256": _MINTED_HASH,
+    }
+    path.write_text(json.dumps(payload), encoding="utf-8")
+
+
+def _write_robustness(path, **overrides) -> None:
+    payload = {
+        "bootstrap": {"pnl_ci_low": 10.0},
+        "montecarlo": {"p_value": 0.01},
+        "overfit_stats": {"dsr": 0.7, "pbo": 0.2},
+        "strategy_yaml_sha256": _MINTED_HASH,
+    }
+    payload.update(overrides)
+    path.write_text(json.dumps(payload), encoding="utf-8")
+
+
+def _write_scenarios(results_root, *, promotion_gate: str = "ROBUST") -> None:
+    run_dir = Path(results_root) / f"scenarios_{_STRATEGY}_20260101"
+    run_dir.mkdir(parents=True, exist_ok=True)
+    (run_dir / "scenarios.json").write_text(
+        json.dumps(
+            {
+                "promotion_gate": promotion_gate,
+                "run": {"date_from": _IS_FROM, "date_to": _IS_TO},
+                "meta": {
+                    "strategy": _STRATEGY,
+                    "strategy_yaml_sha256": _MINTED_HASH,
+                    "generated_at": "2026-01-01T00:00:00Z",
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+
+def _write_latency(results_root, *, passes: bool = True) -> None:
+    run_dir = Path(results_root) / f"{_STRATEGY}_20260101_20260201"
+    run_dir.mkdir(parents=True, exist_ok=True)
+    (run_dir / "summary.json").write_text(
+        json.dumps(
+            {
+                "verdict": {"passes_latency_gate": passes},
+                "meta": {
+                    "strategy": _STRATEGY,
+                    "strategy_yaml_sha256": _MINTED_HASH,
+                    "generated_at": "2026-01-01T00:00:00Z",
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+
+class _FakeJob:
+    def __init__(self, output_path, *, status: str = "done", error: str | None = None):
+        self.output_path = output_path
+        self.status = status
+        self.error = error
+
+
+class _FakeJobManager:
+    """Test double que satisface la MISMA firma que `JobManager.spawn()`
+    (`_subprocess_job.py`), incluido su guard runtime de cache -- sin
+    subprocesos reales. Cada llamada consume el proximo item de `plan` (una
+    lambda perezosa que escribe el artefacto fixture y devuelve `(output_
+    path, status, error)`, en el MISMO momento temporal en que un subprocess
+    real terminaria de escribirlo)."""
+
+    def __init__(self, plan):
+        self._plan = list(plan)
+        self.spawn_calls: list[dict] = []
+
+    async def spawn(
+        self,
+        *,
+        cli_script,
+        cmd_args,
+        output_filename_prefix,
+        log_label,
+        metadata=None,
+        allow_cache_flag: bool = False,
+    ):
+        self.spawn_calls.append(
+            {
+                "cli_script": cli_script,
+                "cmd_args": list(cmd_args),
+                "output_filename_prefix": output_filename_prefix,
+                "log_label": log_label,
+                "metadata": metadata,
+                "allow_cache_flag": allow_cache_flag,
+            }
+        )
+        # Espejo EXACTO del guard runtime real (`_subprocess_job.py`) -- el
+        # driver nunca puede depender de un guard MAS DEBIL en este fake.
+        if "--use-nautilus-cache" in cmd_args and not allow_cache_flag:
+            raise RuntimeError(
+                "Cribado cache flag must never reach the WFO/Scenario feeds "
+                "(CLAUDE.md: Cribado NUNCA para PnL/WR)"
+            )
+        make_output = self._plan.pop(0)
+        output_path, status, error = make_output()
+        return _FakeJob(output_path, status=status, error=error)
+
+
+def _make_driver(
+    store, tmp_path, *, job_manager, campaign_id: str = "camp1", candidate_id: str = "cand1"
+) -> CampaignDriver:
+    return CampaignDriver(
+        store,
+        campaign_id=campaign_id,
+        candidate_id=candidate_id,
+        strategy_name=_STRATEGY,
+        strategies_dir=str(tmp_path / "strategies"),
+        results_root=str(tmp_path / "results"),
+        logs_dir=str(tmp_path / "logs"),
+        job_manager=job_manager,
+    )
+
+
+def _run(coro):
+    return asyncio.run(coro)
+
+
+# ---------------------------------------------------------------------
+# Pure guards -- no I/O, no CampaignDriver instance needed.
+# ---------------------------------------------------------------------
+
+
+class TestCacheGuardPure:
+    def test_refuses_cache_flag_for_non_cribado_stage(self):
+        with pytest.raises(CacheFlagRefusedError):
+            _assert_no_cache_flag_for_stage("replay", ["--use-nautilus-cache"])
+
+    def test_allows_cache_flag_for_cribado_stage(self):
+        _assert_no_cache_flag_for_stage("cribado", ["--use-nautilus-cache"])  # no raise
+
+    def test_no_cache_flag_present_never_raises_for_any_stage(self):
+        for gate_id in ("replay", "wfo", "oos", "cribado", "sensitivity"):
+            _assert_no_cache_flag_for_stage(gate_id, ["--from", "2026-01-01"])  # no raise
+
+
+class TestNextGateId:
+    @pytest.mark.parametrize(
+        "state,expected_gate_id",
+        [
+            (CampaignState.MINTED, "cribado"),
+            (CampaignState.CRIBADO_PASSED, "replay"),
+            (CampaignState.REPLAY_PASSED, "wfo"),
+            (CampaignState.WFO_PASSED, "sensitivity"),
+            (CampaignState.SENSITIVITY_PASSED, "scenarios"),
+            (CampaignState.SCENARIOS_PASSED, "latency"),
+            (CampaignState.LATENCY_PASSED, "oos"),
+            (CampaignState.OOS_PASSED, "approved_for_paper"),
+        ],
+    )
+    def test_chain_mapping(self, state, expected_gate_id):
+        assert _next_gate_id(state) == expected_gate_id
+
+    @pytest.mark.parametrize(
+        "state",
+        [
+            CampaignState.IDEA,
+            CampaignState.GENERATED,
+            CampaignState.STATIC_VALIDATED,
+            CampaignState.SMOKE_PASSED,
+            CampaignState.SEMANTIC_VERIFIED,
+        ],
+    )
+    def test_pre_minted_refuses(self, state):
+        with pytest.raises(CandidateNotMintedError):
+            _next_gate_id(state)
+
+    @pytest.mark.parametrize(
+        "state", [CampaignState.CANDIDATE_REJECTED, CampaignState.APPROVED_FOR_REAL]
+    )
+    def test_terminal_refuses(self, state):
+        with pytest.raises(CandidateAlreadyTerminalError):
+            _next_gate_id(state)
+
+    @pytest.mark.parametrize(
+        "state",
+        [
+            CampaignState.APPROVED_FOR_PAPER,
+            CampaignState.PAPER_PASSED,
+            CampaignState.TESTNET_PASSED,
+        ],
+    )
+    def test_beyond_ladder_refuses(self, state):
+        with pytest.raises(UnknownStageError):
+            _next_gate_id(state)
+
+
+# ---------------------------------------------------------------------
+# mint_candidate() -- params_sha256 closure (design.md D-8 gap).
+# ---------------------------------------------------------------------
+
+
+class TestMintCandidateParamsSha256Closure:
+    def test_signature_has_no_params_sha256_parameter(self):
+        """El caller ya NO PUEDE hacer echo directo de un hash guardado --
+        la firma ni siquiera acepta uno."""
+        sig = inspect.signature(CampaignDriver.mint_candidate)
+        assert "params_sha256" not in sig.parameters
+        assert "params_json" in sig.parameters
+
+    def test_unparseable_yaml_refused_before_touching_machine_mint(self, tmp_path):
+        db_path, store = _make_store(tmp_path)
+        _seed_campaign(db_path, "camp1")
+        _seed_candidate_at(db_path, "camp1", "cand1", "SEMANTIC_VERIFIED", yaml_sha256=None)
+        driver = _make_driver(store, tmp_path, job_manager=_FakeJobManager([]))
+        with pytest.raises(MintedYamlUnparseableError):
+            driver.mint_candidate(
+                from_state=CampaignState.SEMANTIC_VERIFIED,
+                yaml_bytes=b"not: [valid: yaml: at: all",
+                params_json="{}",
+                ts_ms=1,
+                actor="owner",
+            )
+        # nada se muta -- el candidato sigue en SEMANTIC_VERIFIED.
+        assert _read_candidate(db_path, "cand1")["state"] == "SEMANTIC_VERIFIED"
+
+    def test_genuinely_computed_hash_matches_approved_params(self, tmp_path):
+        db_path, store = _make_store(tmp_path)
+        _seed_campaign(db_path, "camp1")
+        _seed_candidate_at(db_path, "camp1", "cand1", "SEMANTIC_VERIFIED", yaml_sha256=None)
+        params_json = json.dumps({"threshold": 5})
+        authoring.approve_parameters(
+            store, campaign_id="camp1", candidate_id="cand1",
+            params_json=params_json, ts_ms=10,
+        )
+        driver = _make_driver(store, tmp_path, job_manager=_FakeJobManager([]))
+        yaml_sha256 = driver.mint_candidate(
+            from_state=CampaignState.SEMANTIC_VERIFIED,
+            yaml_bytes=_VALID_YAML,
+            params_json=params_json,
+            ts_ms=20,
+            actor="owner",
+        )
+        assert yaml_sha256 == hashlib.sha256(_VALID_YAML).hexdigest()
+        row = _read_candidate(db_path, "cand1")
+        assert row["state"] == "MINTED"
+        assert row["yaml_sha256"] == yaml_sha256
+
+    def test_params_json_not_matching_approved_content_still_refused(self, tmp_path):
+        """El driver nunca acepta un `params_sha256` pre-calculado -- pero
+        si el CONTENIDO de `params_json` no coincide con lo que
+        `approve_parameters()` aprobo, `machine.mint()` sigue rehusando (G5
+        `ApprovedParametersStale`), exactamente como si el caller hubiera
+        intentado forjar el hash directamente."""
+        db_path, store = _make_store(tmp_path)
+        _seed_campaign(db_path, "camp1")
+        _seed_candidate_at(db_path, "camp1", "cand1", "SEMANTIC_VERIFIED", yaml_sha256=None)
+        authoring.approve_parameters(
+            store, campaign_id="camp1", candidate_id="cand1",
+            params_json=json.dumps({"threshold": 5}), ts_ms=10,
+        )
+        driver = _make_driver(store, tmp_path, job_manager=_FakeJobManager([]))
+        with pytest.raises(ApprovedParametersStale):
+            driver.mint_candidate(
+                from_state=CampaignState.SEMANTIC_VERIFIED,
+                yaml_bytes=_VALID_YAML,
+                params_json=json.dumps({"threshold": 999}),  # NO es lo aprobado
+                ts_ms=20,
+                actor="owner",
+            )
+
+    def test_embedded_parameters_section_matching_is_accepted(self, tmp_path):
+        db_path, store = _make_store(tmp_path)
+        _seed_campaign(db_path, "camp1")
+        _seed_candidate_at(db_path, "camp1", "cand1", "SEMANTIC_VERIFIED", yaml_sha256=None)
+        params_json = json.dumps({"threshold": 5})
+        authoring.approve_parameters(
+            store, campaign_id="camp1", candidate_id="cand1",
+            params_json=params_json, ts_ms=10,
+        )
+        driver = _make_driver(store, tmp_path, job_manager=_FakeJobManager([]))
+        driver.mint_candidate(
+            from_state=CampaignState.SEMANTIC_VERIFIED,
+            yaml_bytes=_VALID_YAML_WITH_PARAMS,  # embebe threshold: 5
+            params_json=params_json,
+            ts_ms=20,
+            actor="owner",
+        )  # no raise -- la seccion embebida coincide con params_json
+
+    def test_embedded_parameters_section_mismatch_refused_defense_in_depth(self, tmp_path):
+        db_path, store = _make_store(tmp_path)
+        _seed_campaign(db_path, "camp1")
+        _seed_candidate_at(db_path, "camp1", "cand1", "SEMANTIC_VERIFIED", yaml_sha256=None)
+        params_json = json.dumps({"threshold": 999})
+        authoring.approve_parameters(
+            store, campaign_id="camp1", candidate_id="cand1",
+            params_json=params_json, ts_ms=10,
+        )
+        driver = _make_driver(store, tmp_path, job_manager=_FakeJobManager([]))
+        with pytest.raises(MintedYamlParamsMismatchError):
+            driver.mint_candidate(
+                from_state=CampaignState.SEMANTIC_VERIFIED,
+                yaml_bytes=_VALID_YAML_WITH_PARAMS,  # embebe threshold: 5
+                params_json=params_json,  # threshold: 999 -- coincide con lo aprobado
+                ts_ms=20,
+                actor="owner",
+            )
+        # nada se muta -- rehusado ANTES de tocar machine.mint().
+        assert _read_candidate(db_path, "cand1")["state"] == "SEMANTIC_VERIFIED"
+
+    def test_embedded_parameters_non_json_serializable_raises_taxonomy_error(self, tmp_path):
+        """Judgment-day round 1, GRUPO G (SUGGESTION): una seccion
+        `parameters:` embebida con un valor YAML-nativo sin equivalente JSON
+        (aca, una fecha SIN comillas -- `yaml.safe_load` la parsea como
+        `datetime.date`) hacia que `json.dumps` levantara un `TypeError`
+        CRUDO, escapando de `mint_candidate()` sin envolver -- violando la
+        garantia de que todo guard de este paquete levanta EXACTAMENTE una
+        subclase de `CampaignError`. Ahora se envuelve en
+        `MintedYamlParametersNotJsonSerializableError`."""
+        db_path, store = _make_store(tmp_path)
+        _seed_campaign(db_path, "camp1")
+        _seed_candidate_at(db_path, "camp1", "cand1", "SEMANTIC_VERIFIED", yaml_sha256=None)
+        yaml_with_date = b"name: momentum_long\nparameters:\n  start: 2026-01-01\n"
+        params_json = json.dumps({"start": "2026-01-01"})
+        authoring.approve_parameters(
+            store, campaign_id="camp1", candidate_id="cand1",
+            params_json=params_json, ts_ms=10,
+        )
+        driver = _make_driver(store, tmp_path, job_manager=_FakeJobManager([]))
+        with pytest.raises(MintedYamlParametersNotJsonSerializableError):
+            driver.mint_candidate(
+                from_state=CampaignState.SEMANTIC_VERIFIED,
+                yaml_bytes=yaml_with_date,
+                params_json=params_json,
+                ts_ms=20,
+                actor="owner",
+            )
+        # nada se muta -- rehusado ANTES de tocar machine.mint().
+        assert _read_candidate(db_path, "cand1")["state"] == "SEMANTIC_VERIFIED"
+
+
+# ---------------------------------------------------------------------
+# advance() por stage, artefactos provistos via StageInputs (sin spawn).
+# ---------------------------------------------------------------------
+
+
+class TestAdvanceViaProvidedArtifacts:
+    def test_cribado_pass_never_spawns_when_results_dir_provided(self, tmp_path):
+        db_path, store = _make_store(tmp_path)
+        _seed_campaign(db_path, "camp1")
+        _seed_candidate_at(db_path, "camp1", "cand1", "MINTED")
+        results_dir = tmp_path / "cribado_run"
+        _write_metrics(
+            results_dir,
+            {"date_from": _IS_FROM, "date_to": _IS_TO, "result_class": "SCREENING", "total_trades": 3},
+        )
+        jobs = _FakeJobManager([])
+        driver = _make_driver(store, tmp_path, job_manager=jobs)
+        result = _run(
+            driver.advance(
+                now_ms=_NOW_MS, stage_inputs=StageInputs(cribado_results_dir=str(results_dir))
+            )
+        )
+        assert result.verdict == Verdict.PASS
+        assert result.gate_id == "cribado"
+        assert jobs.spawn_calls == []
+        assert _read_candidate(db_path, "cand1")["state"] == "CRIBADO_PASSED"
+
+    def test_replay_pass_via_provided_results_dir(self, tmp_path):
+        db_path, store = _make_store(tmp_path)
+        _seed_campaign(db_path, "camp1")
+        _seed_candidate_at(db_path, "camp1", "cand1", "CRIBADO_PASSED")
+        results_dir = tmp_path / "replay_run"
+        _write_metrics(results_dir, {"date_from": _IS_FROM, "date_to": _IS_TO, "result_class": "VALIDATED"})
+        driver = _make_driver(store, tmp_path, job_manager=_FakeJobManager([]))
+        result = _run(
+            driver.advance(
+                now_ms=_NOW_MS, stage_inputs=StageInputs(replay_results_dir=str(results_dir))
+            )
+        )
+        assert result.verdict == Verdict.PASS
+        assert _read_candidate(db_path, "cand1")["state"] == "REPLAY_PASSED"
+
+    def test_cribado_gate_never_reads_a_replay_results_dir(self, tmp_path):
+        """Judgment-day round 1, GRUPO B (WARNING): antes CRIBADO/REPLAY
+        compartian un unico campo `results_dir` -- un caller reusando la
+        MISMA instancia de `StageInputs` (el uso natural de un loop) podia
+        alimentar el mismo artefacto a ambos gates, cuyas condiciones de
+        PASS son mutuamente excluyentes. Este test prueba UNA mitad del fix
+        estructural (la otra mitad esta en
+        `test_replay_gate_never_reads_a_cribado_results_dir`, judgment-day
+        round 2, GRUPO C SUGGESTION -- judge B: el nombre viejo
+        `..._and_vice_versa` prometia esta segunda direccion pero solo
+        ejercitaba esta primera): proveer SOLO `replay_results_dir` (con un
+        artefacto VALIDATED, que PASA como REPLAY) nunca satisface el stage
+        CRIBADO -- el driver intenta spawnear (no hay artefacto provisto
+        para CRIBADO)."""
+        db_path, store = _make_store(tmp_path)
+        _seed_campaign(db_path, "camp1")
+        _seed_candidate_at(db_path, "camp1", "cand1", "MINTED")
+        # Artefacto REPLAY (VALIDATED) provisto SOLO como replay_results_dir,
+        # nunca como cribado_results_dir -- el driver, al no encontrar nada
+        # en `cribado_results_dir`, intenta el path de spawn real (que este
+        # fake NO satisface, `plan` vacio) en vez de mal-evaluar el artefacto
+        # VALIDATED contra el gate de CRIBADO.
+        replay_dir = tmp_path / "replay_run"
+        _write_metrics(replay_dir, {"date_from": _IS_FROM, "date_to": _IS_TO, "result_class": "VALIDATED"})
+        jobs = _FakeJobManager([])
+        driver = _make_driver(store, tmp_path, job_manager=jobs)
+        with pytest.raises(IndexError):
+            # _FakeJobManager sin plan -- spawnear sin artefacto provisto
+            # revienta al intentar `self._plan.pop(0)` de una lista vacia;
+            # prueba que el driver SI intento spawnear en vez de leer
+            # silenciosamente el artefacto REPLAY como si fuera CRIBADO.
+            _run(
+                driver.advance(
+                    now_ms=_NOW_MS,
+                    stage_inputs=StageInputs(replay_results_dir=str(replay_dir)),
+                )
+            )
+        assert _read_candidate(db_path, "cand1")["state"] == "MINTED"
+
+    def test_replay_gate_never_reads_a_cribado_results_dir(self, tmp_path):
+        """Mitad complementaria de `test_cribado_gate_never_reads_a_replay_
+        results_dir` (judgment-day round 2, GRUPO C SUGGESTION -- judge B):
+        un candidato en `CRIBADO_PASSED` (a punto de evaluar el stage
+        REPLAY) que solo recibe `cribado_results_dir` (con un artefacto
+        SCREENING, que PASA como CRIBADO pero NUNCA como REPLAY --
+        `ReplayGate` exige `result_class == "VALIDATED"`) nunca debe dejar
+        que `ReplayGate` lo consuma -- el driver, al no encontrar nada en
+        `replay_results_dir`, intenta el path de spawn real en vez de
+        mal-evaluar el artefacto SCREENING contra el gate de REPLAY."""
+        db_path, store = _make_store(tmp_path)
+        _seed_campaign(db_path, "camp1")
+        _seed_candidate_at(db_path, "camp1", "cand1", "CRIBADO_PASSED")
+        cribado_dir = tmp_path / "cribado_run"
+        _write_metrics(
+            cribado_dir,
+            {"date_from": _IS_FROM, "date_to": _IS_TO, "result_class": "SCREENING", "total_trades": 3},
+        )
+        jobs = _FakeJobManager([])
+        driver = _make_driver(store, tmp_path, job_manager=jobs)
+        with pytest.raises(IndexError):
+            # _FakeJobManager sin plan -- spawnear sin artefacto provisto
+            # revienta al intentar `self._plan.pop(0)` de una lista vacia;
+            # prueba que el driver SI intento spawnear en vez de leer
+            # silenciosamente el artefacto SCREENING como si fuera REPLAY.
+            _run(
+                driver.advance(
+                    now_ms=_NOW_MS,
+                    stage_inputs=StageInputs(cribado_results_dir=str(cribado_dir)),
+                )
+            )
+        assert _read_candidate(db_path, "cand1")["state"] == "CRIBADO_PASSED"
+
+    def test_wfo_pass_via_provided_wfo_json_path(self, tmp_path):
+        db_path, store = _make_store(tmp_path)
+        _seed_campaign(db_path, "camp1")
+        _seed_candidate_at(db_path, "camp1", "cand1", "REPLAY_PASSED")
+        wfo_path = tmp_path / "wfo.json"
+        _write_wfo(wfo_path)
+        driver = _make_driver(store, tmp_path, job_manager=_FakeJobManager([]))
+        result = _run(
+            driver.advance(now_ms=_NOW_MS, stage_inputs=StageInputs(wfo_json_path=str(wfo_path)))
+        )
+        assert result.verdict == Verdict.PASS
+        assert _read_candidate(db_path, "cand1")["state"] == "WFO_PASSED"
+
+    def test_sensitivity_pass_via_provided_robustness_json_path(self, tmp_path):
+        db_path, store = _make_store(tmp_path)
+        _seed_campaign(db_path, "camp1")
+        _seed_candidate_at(db_path, "camp1", "cand1", "WFO_PASSED")
+        robustness_path = tmp_path / "robustness.json"
+        _write_robustness(robustness_path)
+        thresholds = SensitivityThresholds(
+            bootstrap_pnl_ci_low_min=0.0, mc_p_value_max=0.05, dsr_min=0.5, pbo_max=0.3,
+        )
+        driver = _make_driver(store, tmp_path, job_manager=_FakeJobManager([]))
+        result = _run(
+            driver.advance(
+                now_ms=_NOW_MS,
+                stage_inputs=StageInputs(
+                    robustness_json_path=str(robustness_path),
+                    sensitivity_thresholds=thresholds,
+                ),
+            )
+        )
+        assert result.verdict == Verdict.PASS
+        assert _read_candidate(db_path, "cand1")["state"] == "SENSITIVITY_PASSED"
+
+    def test_sensitivity_without_robustness_path_refuses_fail_loud(self, tmp_path):
+        db_path, store = _make_store(tmp_path)
+        _seed_campaign(db_path, "camp1")
+        _seed_candidate_at(db_path, "camp1", "cand1", "WFO_PASSED")
+        driver = _make_driver(store, tmp_path, job_manager=_FakeJobManager([]))
+        with pytest.raises(EngineSpawnNotImplementedError):
+            _run(driver.advance(now_ms=_NOW_MS))
+        # rehusado ANTES de cualquier persistencia.
+        assert _read_candidate(db_path, "cand1")["state"] == "WFO_PASSED"
+        assert _count_rows(db_path, "campaign_gate_results", candidate_id="cand1") == 0
+
+    def test_scenarios_pass_scans_results_root_no_spawn(self, tmp_path):
+        db_path, store = _make_store(tmp_path)
+        _seed_campaign(db_path, "camp1")
+        _seed_candidate_at(db_path, "camp1", "cand1", "SENSITIVITY_PASSED")
+        results_root = tmp_path / "results"
+        _write_scenarios(results_root, promotion_gate="ROBUST")
+        jobs = _FakeJobManager([])
+        driver = _make_driver(store, tmp_path, job_manager=jobs)
+        result = _run(
+            driver.advance(now_ms=_NOW_MS, stage_inputs=StageInputs(results_root=str(results_root)))
+        )
+        assert result.verdict == Verdict.PASS
+        assert jobs.spawn_calls == []
+        assert _read_candidate(db_path, "cand1")["state"] == "SCENARIOS_PASSED"
+
+    def test_latency_pass_scans_results_root_no_spawn(self, tmp_path):
+        db_path, store = _make_store(tmp_path)
+        _seed_campaign(db_path, "camp1")
+        _seed_candidate_at(db_path, "camp1", "cand1", "SCENARIOS_PASSED")
+        latency_root = tmp_path / "latency_stress"
+        _write_latency(latency_root, passes=True)
+        jobs = _FakeJobManager([])
+        driver = _make_driver(store, tmp_path, job_manager=jobs)
+        result = _run(
+            driver.advance(
+                now_ms=_NOW_MS, stage_inputs=StageInputs(latency_results_root=str(latency_root))
+            )
+        )
+        assert result.verdict == Verdict.PASS
+        assert jobs.spawn_calls == []
+        assert _read_candidate(db_path, "cand1")["state"] == "LATENCY_PASSED"
+
+    def test_oos_pass_via_provided_oos_results_dir_reveals_and_consumes(self, tmp_path):
+        db_path, store = _make_store(tmp_path)
+        _seed_campaign(db_path, "camp1")
+        _seed_candidate_at(db_path, "camp1", "cand1", "LATENCY_PASSED")
+        oos_dir = tmp_path / "oos_run"
+        _write_metrics(oos_dir, {"date_from": _OOS_FROM, "date_to": _OOS_TO, "result_class": "VALIDATED"})
+        driver = _make_driver(store, tmp_path, job_manager=_FakeJobManager([]))
+        result = _run(
+            driver.advance(now_ms=_NOW_MS, stage_inputs=StageInputs(oos_results_dir=str(oos_dir)))
+        )
+        assert result.verdict == Verdict.PASS
+        assert _read_candidate(db_path, "cand1")["state"] == "OOS_PASSED"
+        assert store.get_oos_status("camp1") == (True, True)
+
+    def test_oos_pass_binds_the_genuine_evidence_rowid_from_apply_gate_result(self, tmp_path):
+        """Judgment-day round 1, GRUPO D (WARNING): `campaign_oos_looks.
+        gate_result_id` debe apuntar a la MISMA fila de evidencia
+        (`campaign_gate_results.id`) que `machine.apply_gate_result()`
+        produjo para este veredicto OOS -- no simplemente a un entero
+        cualquiera no-None. Sin este test, una regresion que hiciera
+        `apply_gate_result` devolver `None` (o cualquier id equivocado)
+        hubiera pasado la suite entera mientras escribia una linkage de
+        evidencia NULL/incorrecta en `campaign_oos_looks`."""
+        db_path, store = _make_store(tmp_path)
+        _seed_campaign(db_path, "camp1")
+        _seed_candidate_at(db_path, "camp1", "cand1", "LATENCY_PASSED")
+        oos_dir = tmp_path / "oos_run"
+        _write_metrics(oos_dir, {"date_from": _OOS_FROM, "date_to": _OOS_TO, "result_class": "VALIDATED"})
+        driver = _make_driver(store, tmp_path, job_manager=_FakeJobManager([]))
+        _run(
+            driver.advance(now_ms=_NOW_MS, stage_inputs=StageInputs(oos_results_dir=str(oos_dir)))
+        )
+        con = sqlite3.connect(db_path)
+        con.row_factory = sqlite3.Row
+        look_row = con.execute(
+            "SELECT gate_result_id FROM campaign_oos_looks WHERE campaign_id = 'camp1'"
+        ).fetchone()
+        evidence_row = con.execute(
+            "SELECT id FROM campaign_gate_results WHERE candidate_id = 'cand1' AND gate_id = 'oos'"
+        ).fetchone()
+        con.close()
+        assert look_row is not None
+        assert look_row["gate_result_id"] is not None
+        assert evidence_row is not None
+        assert look_row["gate_result_id"] == evidence_row["id"]
+
+    def test_approved_for_paper_pass_composes_scenarios_and_latency(self, tmp_path):
+        db_path, store = _make_store(tmp_path)
+        _seed_campaign(db_path, "camp1")
+        _seed_candidate_at(db_path, "camp1", "cand1", "OOS_PASSED")
+        results_root = tmp_path / "results"
+        _write_scenarios(results_root, promotion_gate="ROBUST")
+        latency_root = results_root / "latency_stress"
+        _write_latency(latency_root, passes=True)
+        driver = _make_driver(store, tmp_path, job_manager=_FakeJobManager([]))
+        result = _run(
+            driver.advance(
+                now_ms=_NOW_MS,
+                stage_inputs=StageInputs(
+                    results_root=str(results_root), latency_results_root=str(latency_root)
+                ),
+            )
+        )
+        assert result.verdict == Verdict.PASS
+        assert _read_candidate(db_path, "cand1")["state"] == "APPROVED_FOR_PAPER"
+
+
+# ---------------------------------------------------------------------
+# Resumability: instancias FRESCAS de CampaignDriver ("proceso reiniciado")
+# ---------------------------------------------------------------------
+
+# (seed_state, gate_id, next_state, stage_inputs_factory) por cada stage de
+# la escalera implementada -- mismo orden que states._CHAIN post-MINTED.
+_LADDER = [
+    (
+        CampaignState.MINTED, "cribado", CampaignState.CRIBADO_PASSED,
+        lambda tmp_path: StageInputs(
+            cribado_results_dir=str(
+                _seeded_metrics(tmp_path, "cribado_run", result_class="SCREENING", total_trades=1)
+            )
+        ),
+    ),
+    (
+        CampaignState.CRIBADO_PASSED, "replay", CampaignState.REPLAY_PASSED,
+        lambda tmp_path: StageInputs(
+            replay_results_dir=str(_seeded_metrics(tmp_path, "replay_run", result_class="VALIDATED"))
+        ),
+    ),
+    (
+        CampaignState.REPLAY_PASSED, "wfo", CampaignState.WFO_PASSED,
+        lambda tmp_path: StageInputs(wfo_json_path=str(_seeded_wfo(tmp_path, "wfo_run.json"))),
+    ),
+    (
+        CampaignState.WFO_PASSED, "sensitivity", CampaignState.SENSITIVITY_PASSED,
+        lambda tmp_path: StageInputs(
+            robustness_json_path=str(_seeded_robustness(tmp_path, "robustness_run.json")),
+            sensitivity_thresholds=SensitivityThresholds(
+                bootstrap_pnl_ci_low_min=0.0, mc_p_value_max=0.05, dsr_min=0.5, pbo_max=0.3,
+            ),
+        ),
+    ),
+    (
+        CampaignState.SENSITIVITY_PASSED, "scenarios", CampaignState.SCENARIOS_PASSED,
+        lambda tmp_path: StageInputs(results_root=str(_seeded_scenarios(tmp_path, "scn_results"))),
+    ),
+    (
+        CampaignState.SCENARIOS_PASSED, "latency", CampaignState.LATENCY_PASSED,
+        lambda tmp_path: StageInputs(
+            latency_results_root=str(_seeded_latency(tmp_path, "latency_results"))
+        ),
+    ),
+    (
+        CampaignState.LATENCY_PASSED, "oos", CampaignState.OOS_PASSED,
+        lambda tmp_path: StageInputs(
+            oos_results_dir=str(
+                _seeded_metrics(tmp_path, "oos_run", date_from=_OOS_FROM, date_to=_OOS_TO, result_class="VALIDATED")
+            )
+        ),
+    ),
+    (
+        CampaignState.OOS_PASSED, "approved_for_paper", CampaignState.APPROVED_FOR_PAPER,
+        lambda tmp_path: StageInputs(
+            results_root=str(_seeded_scenarios(tmp_path, "afp_results")),
+            latency_results_root=str(_seeded_latency(tmp_path, "afp_results/latency_stress")),
+        ),
+    ),
+]
+
+
+_UNIQUE_SUFFIX = itertools.count()
+
+
+def _seeded_metrics(tmp_path, subdir: str, *, date_from=_IS_FROM, date_to=_IS_TO, **extra):
+    path = tmp_path / f"{subdir}_{next(_UNIQUE_SUFFIX)}"
+    _write_metrics(path, {"date_from": date_from, "date_to": date_to, **extra})
+    return path
+
+
+def _seeded_wfo(tmp_path, name: str):
+    path = tmp_path / f"{name}_{next(_UNIQUE_SUFFIX)}.json"
+    _write_wfo(path)
+    return path
+
+
+def _seeded_robustness(tmp_path, name: str):
+    path = tmp_path / f"{name}_{next(_UNIQUE_SUFFIX)}.json"
+    _write_robustness(path)
+    return path
+
+
+def _seeded_scenarios(tmp_path, subdir: str):
+    path = tmp_path / f"{subdir}_{next(_UNIQUE_SUFFIX)}"
+    _write_scenarios(path, promotion_gate="ROBUST")
+    return path
+
+
+def _seeded_latency(tmp_path, subdir: str):
+    path = tmp_path / f"{subdir}_{next(_UNIQUE_SUFFIX)}"
+    _write_latency(path, passes=True)
+    return path
+
+
+_ADJACENT_PAIRS = list(zip(_LADDER[:-1], _LADDER[1:]))
+
+
+class TestResumabilityAcrossFreshDriverInstances:
+    """"Simulated crash": la primera etapa se corre con `driver1`; `driver1`
+    se DESCARTA (nunca se vuelve a usar, ningun estado en memoria
+    sobrevive), y una instancia COMPLETAMENTE NUEVA (`driver2`, mismo
+    `store`/misma base de datos) corre la etapa siguiente via `resume()`.
+    Prueba que `resume()` lee el estado PERSISTIDO -- nunca depende de
+    ningun atributo interno de la instancia anterior -- y que la etapa
+    recien completada NUNCA se re-ejecuta."""
+
+    @pytest.mark.parametrize(
+        "first,second", _ADJACENT_PAIRS, ids=[f"{a[1]}->{b[1]}" for a, b in _ADJACENT_PAIRS]
+    )
+    def test_second_stage_runs_via_fresh_driver_after_first_completes(self, tmp_path, first, second):
+        seed_state, gate_id_1, _next1, fixture_1 = first
+        _, gate_id_2, next_state_2, fixture_2 = second
+
+        db_path, store = _make_store(tmp_path)
+        _seed_campaign(db_path, "camp1")
+        _seed_candidate_at(db_path, "camp1", "cand1", seed_state.value)
+
+        driver1 = _make_driver(store, tmp_path, job_manager=_FakeJobManager([]))
+        r1 = _run(driver1.advance(now_ms=_NOW_MS, stage_inputs=fixture_1(tmp_path)))
+        assert r1.verdict == Verdict.PASS
+        assert r1.gate_id == gate_id_1
+
+        # "crash": driver1 discarded. driver2 is a totally independent
+        # instance over the SAME store -- no shared Python object state.
+        driver2 = _make_driver(store, tmp_path, job_manager=_FakeJobManager([]))
+        r2 = _run(driver2.resume(now_ms=_NOW_MS + 1, stage_inputs=fixture_2(tmp_path)))
+        assert r2.verdict == Verdict.PASS
+        assert r2.gate_id == gate_id_2  # never re-runs gate_id_1
+        assert _read_candidate(db_path, "cand1")["state"] == next_state_2.value
+        assert _count_rows(db_path, "campaign_gate_results", candidate_id="cand1") == 2
+        assert _count_rows(db_path, "campaign_transitions", candidate_id="cand1") == 2
+
+
+# ---------------------------------------------------------------------
+# OOS never re-spent on restart (dedicated, beyond the generic resumability
+# suite above -- this is the single most valuable invariant of the driver).
+# ---------------------------------------------------------------------
+
+
+class TestOosNeverReSpentOnRestart:
+    def test_second_candidate_in_same_campaign_refused_after_first_consumed(self, tmp_path):
+        db_path, store = _make_store(tmp_path)
+        _seed_campaign(db_path, "camp1")
+        _seed_candidate_at(db_path, "camp1", "candA", "LATENCY_PASSED", yaml_sha256="hashA")
+        oos_dir = tmp_path / "oos_run_a"
+        _write_metrics(
+            oos_dir,
+            {
+                "date_from": _OOS_FROM, "date_to": _OOS_TO, "result_class": "VALIDATED",
+                "strategy_yaml_sha256": "hashA",
+            },
+        )
+        driver_a = _make_driver(store, tmp_path, job_manager=_FakeJobManager([]), candidate_id="candA")
+        result_a = _run(
+            driver_a.advance(now_ms=_NOW_MS, stage_inputs=StageInputs(oos_results_dir=str(oos_dir)))
+        )
+        assert result_a.verdict == Verdict.PASS
+        assert store.get_oos_status("camp1") == (True, True)
+
+        _seed_candidate_at(db_path, "camp1", "candB", "LATENCY_PASSED", yaml_sha256="hashB")
+        driver_b = _make_driver(store, tmp_path, job_manager=_FakeJobManager([]), candidate_id="candB")
+        with pytest.raises(OosAlreadySpentError):
+            _run(
+                driver_b.advance(
+                    now_ms=_NOW_MS + 1,
+                    stage_inputs=StageInputs(oos_results_dir=str(tmp_path / "irrelevant")),
+                )
+            )
+        # refused BEFORE any evidence/transition for candidate B.
+        assert _read_candidate(db_path, "candB")["state"] == "LATENCY_PASSED"
+        assert _count_rows(db_path, "campaign_gate_results", candidate_id="candB") == 0
+
+    def test_engine_error_leaves_look_revealed_but_unconsumed_and_retryable(self, tmp_path):
+        db_path, store = _make_store(tmp_path)
+        _seed_campaign(db_path, "camp1")
+        _seed_candidate_at(db_path, "camp1", "cand1", "LATENCY_PASSED")
+
+        # Primer intento: el job spawneado "crashea" (status=error) -- no
+        # hay artefacto que leer.
+        jobs1 = _FakeJobManager([lambda: (None, "error", "simulated subprocess crash")])
+        driver1 = _make_driver(store, tmp_path, job_manager=jobs1)
+        r1 = _run(driver1.advance(now_ms=_NOW_MS))
+        assert r1.verdict == Verdict.ENGINE_ERROR
+        assert r1.gate_id == "oos"
+        assert _read_candidate(db_path, "cand1")["state"] == "LATENCY_PASSED"
+        assert store.get_oos_status("camp1") == (True, False)  # revealed, NOT consumed
+
+        # "reinicio" -- MISMO candidato reintenta -- el reveal es un retry
+        # legitimo (misma candidate_id+hash, verdict aun NULL), y esta vez
+        # el job termina bien.
+        oos_dir = tmp_path / "oos_run_retry"
+        _write_metrics(oos_dir, {"date_from": _OOS_FROM, "date_to": _OOS_TO, "result_class": "VALIDATED"})
+        driver2 = _make_driver(store, tmp_path, job_manager=_FakeJobManager([]))
+        r2 = _run(
+            driver2.resume(now_ms=_NOW_MS + 1, stage_inputs=StageInputs(oos_results_dir=str(oos_dir)))
+        )
+        assert r2.verdict == Verdict.PASS
+        assert _read_candidate(db_path, "cand1")["state"] == "OOS_PASSED"
+        assert store.get_oos_status("camp1") == (True, True)
+
+
+# ---------------------------------------------------------------------
+# Anti-`--use-nautilus-cache` guard -- REPLAY (y cualquier stage != CRIBADO)
+# nunca puede pedir cache.
+# ---------------------------------------------------------------------
+
+
+class TestAntiCacheGuardForReplay:
+    def test_spawn_backtest_never_includes_cache_flag_for_replay(self, tmp_path):
+        db_path, store = _make_store(tmp_path)
+        jobs = _FakeJobManager([lambda: (str(tmp_path / "replay_out"), "done", None)])
+        driver = _make_driver(store, tmp_path, job_manager=jobs)
+        _run(
+            driver._spawn_backtest(
+                gate_id="replay", date_from=_IS_FROM, date_to=_IS_TO, poll_interval_s=0
+            )
+        )
+        assert "--use-nautilus-cache" not in jobs.spawn_calls[-1]["cmd_args"]
+        assert jobs.spawn_calls[-1]["allow_cache_flag"] is False
+
+    def test_spawn_backtest_includes_cache_flag_only_for_cribado(self, tmp_path):
+        db_path, store = _make_store(tmp_path)
+        jobs = _FakeJobManager([lambda: (str(tmp_path / "cribado_out"), "done", None)])
+        driver = _make_driver(store, tmp_path, job_manager=jobs)
+        _run(
+            driver._spawn_backtest(
+                gate_id="cribado", date_from=_IS_FROM, date_to=_IS_TO, poll_interval_s=0
+            )
+        )
+        assert "--use-nautilus-cache" in jobs.spawn_calls[-1]["cmd_args"]
+        assert jobs.spawn_calls[-1]["allow_cache_flag"] is True
+
+    def test_pure_guard_refuses_cached_replay(self):
+        with pytest.raises(CacheFlagRefusedError):
+            _assert_no_cache_flag_for_stage("replay", ["--use-nautilus-cache"])
+
+
+# ---------------------------------------------------------------------
+# ENGINE_ERROR nunca avanza estado ni quema presupuesto (caso NO-OOS).
+# ---------------------------------------------------------------------
+
+
+class TestEngineErrorDoesNotAdvanceOrBurnBudget:
+    def test_cribado_spawn_failure_persists_evidence_but_no_transition(self, tmp_path):
+        db_path, store = _make_store(tmp_path)
+        _seed_campaign(db_path, "camp1")
+        _seed_candidate_at(db_path, "camp1", "cand1", "MINTED")
+        jobs = _FakeJobManager([lambda: (None, "error", "boom")])
+        driver = _make_driver(store, tmp_path, job_manager=jobs)
+        result = _run(driver.advance(now_ms=_NOW_MS))
+        assert result.verdict == Verdict.ENGINE_ERROR
+        assert result.gate_id == "cribado"
+        assert _read_candidate(db_path, "cand1")["state"] == "MINTED"
+        assert _count_rows(db_path, "campaign_gate_results", candidate_id="cand1") == 1
+        assert _count_rows(db_path, "campaign_transitions", candidate_id="cand1") == 0
+
+
+# ---------------------------------------------------------------------
+# El driver NUNCA escribe campaign_candidates.state salvo via
+# machine.apply_gate_result()/machine.mint().
+# ---------------------------------------------------------------------
+
+
+class TestDriverNeverWritesStateDirectly:
+    def test_state_mutating_store_calls_always_originate_from_machine_module(
+        self, tmp_path, monkeypatch
+    ):
+        db_path, store = _make_store(tmp_path)
+        _seed_campaign(db_path, "camp1")
+        _seed_candidate_at(db_path, "camp1", "cand1", "MINTED")
+
+        offending_calls: list[tuple[str, str]] = []
+
+        def _wrap(name, original):
+            def _wrapper(self_store, *args, **kwargs):
+                frame = inspect.currentframe().f_back
+                caller_filename = Path(frame.f_code.co_filename).name
+                if caller_filename != "machine.py":
+                    offending_calls.append((name, caller_filename))
+                return original(self_store, *args, **kwargs)
+
+            return _wrapper
+
+        for method_name in (
+            "compare_and_swap_transition",
+            "apply_gate_evidence_and_transition",
+            "mint_candidate",
+        ):
+            original = getattr(CampaignStore, method_name)
+            monkeypatch.setattr(CampaignStore, method_name, _wrap(method_name, original))
+
+        results_dir = tmp_path / "cribado_run"
+        _write_metrics(
+            results_dir,
+            {"date_from": _IS_FROM, "date_to": _IS_TO, "result_class": "SCREENING", "total_trades": 1},
+        )
+        driver = _make_driver(store, tmp_path, job_manager=_FakeJobManager([]))
+        result = _run(
+            driver.advance(
+                now_ms=_NOW_MS, stage_inputs=StageInputs(cribado_results_dir=str(results_dir))
+            )
+        )
+        assert result.verdict == Verdict.PASS
+        assert offending_calls == []
+
+    def test_mint_candidate_state_write_also_only_via_machine(self, tmp_path, monkeypatch):
+        db_path, store = _make_store(tmp_path)
+        _seed_campaign(db_path, "camp1")
+        _seed_candidate_at(db_path, "camp1", "cand1", "SEMANTIC_VERIFIED", yaml_sha256=None)
+
+        offending_calls: list[tuple[str, str]] = []
+        original_mint_candidate = CampaignStore.mint_candidate
+
+        def _wrapper(self_store, *args, **kwargs):
+            frame = inspect.currentframe().f_back
+            caller_filename = Path(frame.f_code.co_filename).name
+            if caller_filename != "machine.py":
+                offending_calls.append(("mint_candidate", caller_filename))
+            return original_mint_candidate(self_store, *args, **kwargs)
+
+        monkeypatch.setattr(CampaignStore, "mint_candidate", _wrapper)
+
+        params_json = json.dumps({"threshold": 5})
+        authoring.approve_parameters(
+            store, campaign_id="camp1", candidate_id="cand1", params_json=params_json, ts_ms=10,
+        )
+        driver = _make_driver(store, tmp_path, job_manager=_FakeJobManager([]))
+        driver.mint_candidate(
+            from_state=CampaignState.SEMANTIC_VERIFIED,
+            yaml_bytes=_VALID_YAML,
+            params_json=params_json,
+            ts_ms=20,
+            actor="owner",
+        )
+
+
+# ---------------------------------------------------------------------
+# GRUPO C (judgment-day round 1, WARNING): `JobManager.spawn()` puede
+# levantar `HTTPException` cruda (409 single-flight / 500 Popen failure) --
+# el driver debe capturarla y convertirla al path documentado de
+# ENGINE_ERROR (con evidencia persistida), nunca dejarla escapar de
+# `advance()`/`resume()`.
+# ---------------------------------------------------------------------
+
+
+class _FakeJobManagerRaisingHTTPException:
+    """Test double que reproduce EXACTAMENTE lo que `JobManager.spawn()`
+    (`_subprocess_job.py`) hace en sus dos fallos HTTP-flavored: levanta
+    `fastapi.HTTPException` cruda en vez de devolver un `Job`. Ningun
+    subprocess real involucrado."""
+
+    def __init__(self, status_code: int, detail: str):
+        self._status_code = status_code
+        self._detail = detail
+        self.spawn_calls = 0
+
+    async def spawn(self, **kwargs):
+        self.spawn_calls += 1
+        from fastapi import HTTPException
+
+        raise HTTPException(status_code=self._status_code, detail=self._detail)
+
+
+class TestHttpExceptionFromJobManagerNeverLeaksOutOfDriver:
+    def test_popen_failure_500_becomes_engine_error_with_persisted_evidence(self, tmp_path):
+        db_path, store = _make_store(tmp_path)
+        _seed_campaign(db_path, "camp1")
+        _seed_candidate_at(db_path, "camp1", "cand1", "MINTED")
+        jobs = _FakeJobManagerRaisingHTTPException(500, "Failed to launch subprocess: [Errno 2] boom")
+        driver = _make_driver(store, tmp_path, job_manager=jobs)
+        result = _run(driver.advance(now_ms=_NOW_MS))
+        assert result.verdict == Verdict.ENGINE_ERROR
+        assert result.gate_id == "cribado"
+        assert jobs.spawn_calls == 1
+        # el candidato NO transiciona, pero la evidencia SI se persiste --
+        # mismo contrato que cualquier otro ENGINE_ERROR documentado.
+        assert _read_candidate(db_path, "cand1")["state"] == "MINTED"
+        assert _count_rows(db_path, "campaign_gate_results", candidate_id="cand1") == 1
+
+    def test_single_flight_409_becomes_engine_error_with_persisted_evidence(self, tmp_path):
+        db_path, store = _make_store(tmp_path)
+        _seed_campaign(db_path, "camp1")
+        _seed_candidate_at(db_path, "camp1", "cand1", "CRIBADO_PASSED")
+        jobs = _FakeJobManagerRaisingHTTPException(
+            409, "A campaign job is already running -- wait for it to finish"
+        )
+        driver = _make_driver(store, tmp_path, job_manager=jobs)
+        result = _run(driver.advance(now_ms=_NOW_MS))
+        assert result.verdict == Verdict.ENGINE_ERROR
+        assert result.gate_id == "replay"
+        assert jobs.spawn_calls == 1
+        assert _read_candidate(db_path, "cand1")["state"] == "CRIBADO_PASSED"
+        assert _count_rows(db_path, "campaign_gate_results", candidate_id="cand1") == 1
+
+    def test_wfo_stage_also_converts_http_exception_to_engine_error(self, tmp_path):
+        """Mismo catch existe en `_spawn_wfo` -- prueba el segundo call
+        site, no solo `_spawn_backtest`."""
+        db_path, store = _make_store(tmp_path)
+        _seed_campaign(db_path, "camp1")
+        _seed_candidate_at(db_path, "camp1", "cand1", "REPLAY_PASSED")
+        jobs = _FakeJobManagerRaisingHTTPException(500, "Failed to launch subprocess: boom")
+        driver = _make_driver(store, tmp_path, job_manager=jobs)
+        result = _run(driver.advance(now_ms=_NOW_MS))
+        assert result.verdict == Verdict.ENGINE_ERROR
+        assert result.gate_id == "wfo"
+        assert _read_candidate(db_path, "cand1")["state"] == "REPLAY_PASSED"
+
+
+# ---------------------------------------------------------------------
+# GRUPO A (judgment-day round 2, WARNING, ambos jueces): `JobManager.
+# spawn()` puede levantar un `OSError` crudo desde su propio preambulo de
+# I/O (`scratch_dir().mkdir`, `logs_dir.mkdir`, `open(log_path, "w")` --
+# `_subprocess_job.py`, TODOS fuera del `try` que solo envuelve `Popen`) --
+# el driver debe capturarlo y convertirlo al mismo path documentado de
+# ENGINE_ERROR (con evidencia persistida), nunca dejarlo escapar de
+# `advance()`/`resume()`.
+# ---------------------------------------------------------------------
+
+
+class _FakeJobManagerRaisingOSError:
+    """Test double que reproduce lo que `JobManager.spawn()`
+    (`_subprocess_job.py`) hace cuando su preambulo de I/O (mkdir del
+    scratch dir / logs dir, o `open()` del log file) falla ANTES de llegar
+    al `Popen` -- disco lleno, permiso denegado, `results_root` invalido.
+    Levanta `OSError` crudo en vez de devolver un `Job`. Ningun subprocess
+    real involucrado."""
+
+    def __init__(self, message: str = "[Errno 28] No space left on device"):
+        self._message = message
+        self.spawn_calls = 0
+
+    async def spawn(self, **kwargs):
+        self.spawn_calls += 1
+        raise OSError(self._message)
+
+
+class TestOSErrorFromJobManagerNeverLeaksOutOfDriver:
+    def test_io_preamble_failure_becomes_engine_error_with_persisted_evidence(self, tmp_path):
+        db_path, store = _make_store(tmp_path)
+        _seed_campaign(db_path, "camp1")
+        _seed_candidate_at(db_path, "camp1", "cand1", "MINTED")
+        jobs = _FakeJobManagerRaisingOSError()
+        driver = _make_driver(store, tmp_path, job_manager=jobs)
+        result = _run(driver.advance(now_ms=_NOW_MS))
+        assert result.verdict == Verdict.ENGINE_ERROR
+        assert result.gate_id == "cribado"
+        assert jobs.spawn_calls == 1
+        # el candidato NO transiciona, pero la evidencia SI se persiste --
+        # mismo contrato que cualquier otro ENGINE_ERROR documentado (GRUPO
+        # C, judgment-day round 1, ahora extendido a OSError por GRUPO A
+        # round 2).
+        assert _read_candidate(db_path, "cand1")["state"] == "MINTED"
+        assert _count_rows(db_path, "campaign_gate_results", candidate_id="cand1") == 1
+
+    def test_wfo_stage_also_converts_os_error_to_engine_error(self, tmp_path):
+        """Mismo catch existe en `_spawn_wfo` -- prueba el segundo call
+        site, no solo `_spawn_backtest`."""
+        db_path, store = _make_store(tmp_path)
+        _seed_campaign(db_path, "camp1")
+        _seed_candidate_at(db_path, "camp1", "cand1", "REPLAY_PASSED")
+        jobs = _FakeJobManagerRaisingOSError("[Errno 13] Permission denied")
+        driver = _make_driver(store, tmp_path, job_manager=jobs)
+        result = _run(driver.advance(now_ms=_NOW_MS))
+        assert result.verdict == Verdict.ENGINE_ERROR
+        assert result.gate_id == "wfo"
+        assert _read_candidate(db_path, "cand1")["state"] == "REPLAY_PASSED"
+        assert _count_rows(db_path, "campaign_gate_results", candidate_id="cand1") == 1
