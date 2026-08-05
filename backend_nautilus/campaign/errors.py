@@ -212,3 +212,94 @@ class ApprovalNotAllowedInState(CampaignError):
     tenia predicado de estado y era replayable/retroactivamente mutable en
     CUALQUIER estado, incluidos terminales, destruyendo la aprobacion
     previa sin dejar historial y sin fila de `campaign_transitions`)."""
+
+
+# ----------------------------------------------------------------------
+# Extensiones Fase 3 (design.md D-4/D-5, `campaign/gates/*`, `store.py` OOS
+# methods) -- taxonomia de los gates de solo-lectura y del mecanismo OOS de
+# una sola mirada (spec `campaign-gate-contract` / `campaign-oos-onelook`).
+# Todas heredan de `CampaignError` (o de `PreconditionFailed` cuando
+# representan una precondicion del target, mismo criterio que G5 en
+# Fase 1), mismo contrato que el resto de la taxonomia.
+# ----------------------------------------------------------------------
+
+
+class ContentMismatchError(CampaignError):
+    """Un artefacto downstream de `MINTED` no esta content-bindeado contra el
+    `yaml_sha256` minteado del candidato (spec `campaign-gate-contract`,
+    "Content-Binding Via strategy_yaml_sha256"): el artefacto no trae el
+    campo `strategy_yaml_sha256` en absoluto, o lo trae con un valor
+    distinto del hash minteado. Se rehusa el artefacto ENTERO -- nunca se
+    asume matching por ausencia del campo (spec, escenario "Artifact with
+    no embedded hash is refused, not assumed matching"). Distinto de
+    `Verdict.ENGINE_ERROR` (que SI es un veredicto valido sobre el
+    candidato): este error significa que el artefacto ni siquiera puede
+    atribuirse con confianza al candidato que se esta evaluando, asi que
+    ninguna transicion (ni siquiera un rechazo) debe dispararse a partir de
+    el -- el caller debe tratarlo como una falla de invocacion del gate, no
+    como resultado del candidato."""
+
+
+class WindowOverlapsReservedOos(CampaignError):
+    """La ventana de backtest de un artefacto in-sample (SMOKE/CRIBADO/
+    REPLAY/WFO/SCENARIOS) se solapa con la ventana OOS congelada de la
+    campana (spec `campaign-oos-onelook`, "In-Sample Stages Are
+    Structurally Unable To Read The OOS Window", escenario "An in-sample
+    gate's artifact overlapping the OOS window is refused"). Se levanta
+    ANTES de aceptar el veredicto del artefacto -- ningun gate in-sample
+    puede beneficiarse de datos que tecnicamente pertenecen a la reserva
+    out-of-sample, aunque el artefacto en si sea valido y este bien
+    content-bindeado."""
+
+
+class ThresholdsNotConfigured(CampaignError):
+    """El gate `SENSITIVITY_PASSED` no tiene un `SensitivityThresholds`
+    completo configurado (spec `campaign-gate-contract`, "Sensitivity
+    Threshold Configuration Is Explicit, Fail-Closed When Unset"):
+    `robustness.json` no trae un campo de veredicto propio -- ESTE gate
+    DEFINE la logica de veredicto sobre los umbrales que el owner
+    configure, y se rehusa incondicionalmente (nunca asume un umbral
+    implicito, nunca interpreta "sin umbral" como "aprobado", nunca
+    saltea en silencio un criterio no configurado) cuando la configuracion
+    esta ausente O incompleta para cualquiera de los cuatro criterios
+    (bootstrap CI / Monte Carlo p-value / DSR / PBO)."""
+
+
+class GateContractNotDefined(CampaignError):
+    """`PAPER_PASSED`/`TESTNET_PASSED` (spec `campaign-gate-contract`,
+    "PAPER_PASSED And TESTNET_PASSED Artifact Contracts Are Declared
+    Conservatively, Not Invented"): el contrato exacto de que artefacto
+    consumir, y con que forma exacta de campos, no fue auditado a la misma
+    profundidad que backtest/WFO/scenarios/latency en este slice -- el gate
+    existe (satisface el Protocol `Gate`) pero se rehusa incondicionalmente
+    en vez de inventar una forma de artefacto no verificada contra codigo
+    real. Item abierto explicito, no un placeholder silencioso (design.md
+    Open Questions)."""
+
+
+class OosNotRevealedError(PreconditionFailed):
+    """Se intento bindear un veredicto OOS (`store.bind_oos_verdict`) para
+    una campana cuyo presupuesto OOS todavia no fue revelado -- no existe
+    fila en `campaign_oos_looks` para ese `campaign_id` (spec
+    `campaign-oos-onelook`, "'OOS Closed' Is Derived From Row Existence And
+    Verdict"). Distinto de `OosAlreadySpentError` (que exige que la fila
+    exista Y ya este consumida, o pertenezca a otro candidato) -- este error
+    es un uso invalido del entrypoint de bind ANTES del reveal correspondiente,
+    nunca un intento de doble-mirada."""
+
+
+class OosRevealNotEligibleError(PreconditionFailed):
+    """`store.reveal_oos_window()` (Finding J, judgment day round de fix --
+    WARNING) rehusa ANTES de tocar `campaign_oos_looks` cuando el candidato
+    no cumple NINGUNA de estas dos precondiciones:
+
+    - El candidato debe estar en un estado MINTED-o-posterior -- un
+      candidato `GENERATED` (o `CANDIDATE_REJECTED` sin haber llegado nunca
+      a `MINTED`) no tiene un YAML congelado todavia y no deberia poder
+      quemar la unica mirada OOS de la campana con un backtest que ni
+      siquiera corre sobre contenido estable.
+    - El `yaml_sha256` que el caller declara estar revelando DEBE coincidir
+      con el `yaml_sha256` realmente minteado y persistido del candidato --
+      un primer reveal grabado con un hash INCORRECTO dejaria el retry
+      legitimo de `ENGINE_ERROR` (que compara identidad+hash contra la fila
+      ya persistida) rehusado para siempre."""

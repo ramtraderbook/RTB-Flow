@@ -30,7 +30,17 @@ from __future__ import annotations
 import sqlite3
 from types import TracebackType
 
-from backend_nautilus.campaign.errors import StaleStateError, StoreBusyError
+from backend_nautilus.campaign.errors import (
+    CampaignNotFound,
+    CandidateNotFound,
+    OosAlreadySpentError,
+    OosNotRevealedError,
+    OosRevealNotEligibleError,
+    StaleStateError,
+    StoreBusyError,
+    UnrecognizedVerdict,
+    WindowOverlapsReservedOos,
+)
 from backend_nautilus.campaign.schema import (
     CAMPAIGN_RECONCILE_TARGETS,
     CAMPAIGN_TABLES_DDL,
@@ -611,3 +621,429 @@ class CampaignStore:
                     f"candidate_id={candidate_id!r}"
                 ) from exc
             raise
+
+    # ------------------------------------------------------------------
+    # Extensiones Fase 3 (design.md D-4, `campaign/gates/*`) -- el mecanismo
+    # OOS de una sola mirada por CAMPANA (spec `campaign-oos-onelook`): el
+    # ÚNICO accessor que devuelve las fechas OOS (`reveal_oos_window`), el
+    # bind one-shot del veredicto (`bind_oos_verdict`), el predicado
+    # derivado de existencia+veredicto (`get_oos_status`), el accessor
+    # dedicado in-sample que NUNCA expone las fechas OOS
+    # (`get_in_sample_window`), y el guard estructural que usan los gates
+    # in-sample (`assert_window_is_in_sample`). Ninguno de estos metodos
+    # toca el CAS de estado del candidato (`compare_and_swap_transition` /
+    # `apply_gate_evidence_and_transition` / `mint_candidate`) -- son
+    # independientes, mismo patron transaccional del resto del modulo.
+    # ------------------------------------------------------------------
+
+    def get_in_sample_window(self, campaign_id: str) -> tuple[str, str]:
+        """El UNICO accessor que toda etapa in-sample (todo lo que corre
+        ANTES del gate OOS: authoring, SMOKE/CRIBADO/REPLAY/WFO/SENSITIVITY/
+        SCENARIOS/LATENCY) puede usar para conocer la ventana de backtest
+        (spec `campaign-oos-onelook`, "In-Sample Stages Are Structurally
+        Unable To Read The OOS Window"). Lectura pura -- NUNCA toca
+        `campaign_oos_looks`, NUNCA devuelve `oos_from`/`oos_to`. Es
+        estructuralmente imposible alcanzar las fechas OOS por este camino:
+        el SELECT ni siquiera proyecta esas columnas."""
+        row = self._conn.execute(
+            "SELECT is_from, is_to FROM campaigns WHERE campaign_id = ?",
+            (campaign_id,),
+        ).fetchone()
+        if row is None:
+            raise CampaignNotFound(f"campaign_id={campaign_id!r} no existe")
+        return row["is_from"], row["is_to"]
+
+    def assert_window_is_in_sample(
+        self, *, campaign_id: str, window_from: str, window_to: str
+    ) -> None:
+        """Guard estructural (spec `campaign-oos-onelook`, "In-Sample Stages
+        Are Structurally Unable To Read The OOS Window", escenario "An
+        in-sample gate's artifact overlapping the OOS window is refused"):
+        todo gate de backtest in-sample (SMOKE/CRIBADO/REPLAY/WFO/SCENARIOS)
+        llama esto ANTES de aceptar el veredicto de su artefacto, pasandole
+        la ventana de backtest QUE el artefacto declara haber corrido
+        (`metrics.json["date_from"]`/`["date_to"]`, o el equivalente de
+        `wfo.json`/`scenarios.json`) -- nunca la ventana in-sample de la
+        campana (eso seria circular). Comparacion LEXICOGRAFICA de strings
+        ISO `YYYY-MM-DD` (mismo principio que `authoring._validate_windows`:
+        este paquete prohibe `datetime`, y un ISO date zero-padded ordena
+        igual como texto que como fecha).
+
+        Un `window_from`/`window_to` mal tipado o vacio se rehusa
+        fail-closed (`WindowOverlapsReservedOos`) en vez de asumir que no
+        hay overlap -- no se puede PROBAR que un artefacto sin ventana
+        legible respeta la reserva OOS.
+
+        CONTENCION EN IS (Finding I, judgment day round de fix -- WARNING):
+        ademas de no solapar la reserva OOS, la ventana del artefacto debe
+        caer ENTERAMENTE dentro de la ventana in-sample congelada
+        (`is_from`/`is_to`) -- una ventana enteramente POSTERIOR a `oos_to`,
+        o enteramente ANTERIOR a `is_from`, no solapa la reserva OOS pero
+        tampoco es "in-sample": la spec exige que todo fold caiga ENTERO
+        dentro de IS, no solo "no dentro de OOS".
+
+        SEGURIDAD (Finding A, judgment day round de fix -- CRITICAL): NINGUN
+        mensaje de excepcion levantado aca interpola `oos_from`/`oos_to`.
+        Antes, ambos mensajes de `WindowOverlapsReservedOos` embebian las
+        fechas OOS exactas -- cualquier llamada de un gate in-sample cuya
+        ventana solapara (o que simplemente estuviera mal formada, ej.
+        `window_from=None`) filtraba las fechas reservadas de la campana
+        sin insertar ninguna fila en `campaign_oos_looks`, derrotando la
+        garantia de la spec de que NO existe accessor alternativo capaz de
+        devolver las fechas OOS sin dejar rastro del look revelado. Los
+        mensajes de abajo solo interpolan `window_from`/`window_to` -- la
+        ventana que el PROPIO caller declaro en su artefacto, nunca secreta
+        -- y describen el solape sin revelar contra que fechas exactas se
+        comparo."""
+        row = self._conn.execute(
+            "SELECT is_from, is_to, oos_from, oos_to FROM campaigns WHERE campaign_id = ?",
+            (campaign_id,),
+        ).fetchone()
+        if row is None:
+            raise CampaignNotFound(f"campaign_id={campaign_id!r} no existe")
+        is_from, is_to = row["is_from"], row["is_to"]
+        oos_from, oos_to = row["oos_from"], row["oos_to"]
+        if (
+            not isinstance(window_from, str)
+            or not isinstance(window_to, str)
+            or not window_from
+            or not window_to
+        ):
+            raise WindowOverlapsReservedOos(
+                f"campaign_id={campaign_id!r}: window_from={window_from!r}/"
+                f"window_to={window_to!r} no son fechas legibles -- rehusado "
+                f"fail-closed, no se puede probar que respeta la reserva OOS "
+                f"congelada de esta campana (las fechas OOS en si NUNCA se "
+                f"exponen por esta via -- usar store.reveal_oos_window)"
+            )
+        # Contencion (Finding I): la ventana debe caer ENTERA dentro de IS,
+        # no solo "no dentro de OOS" -- ver docstring.
+        if window_from < is_from or window_to > is_to:
+            raise WindowOverlapsReservedOos(
+                f"campaign_id={campaign_id!r}: la ventana del artefacto "
+                f"[{window_from}, {window_to}] no cae completamente dentro "
+                f"de la ventana in-sample congelada de esta campana -- "
+                f"rehusado, un gate in-sample solo puede aceptar veredictos "
+                f"computados ENTERAMENTE dentro de IS (consultar la ventana "
+                f"IS via store.get_in_sample_window)"
+            )
+        # Overlap si NO (window termina antes de que empiece oos, O window
+        # empieza despues de que termina oos). Comparacion INCLUSIVA
+        # (`<=`/`>=`, Finding B, judgment day round de fix -- CRITICAL): las
+        # fechas de este repo son dia-granulares e INCLUSIVAS en ambos
+        # extremos (`run_backtest_nautilus.py::_date_range_ms` itera `while
+        # dt <= dt_end`; `authoring._validate_windows` ya usa `oos_from <=
+        # is_to` con el mismo criterio) -- la version semi-abierta anterior
+        # (`<`/`>`) dejaba pasar un artefacto cuyo `window_to == oos_from` (o
+        # `window_from == oos_to`) habiendo replayado el DIA COMPLETO
+        # reservado en ese extremo.
+        if window_from <= oos_to and window_to >= oos_from:
+            raise WindowOverlapsReservedOos(
+                f"campaign_id={campaign_id!r}: la ventana del artefacto "
+                f"[{window_from}, {window_to}] se solapa con la reserva OOS "
+                f"congelada de esta campana -- rehusado, ningun gate "
+                f"in-sample puede aceptar un veredicto computado "
+                f"parcialmente sobre datos reservados (las fechas OOS en si "
+                f"NUNCA se exponen por esta via -- usar "
+                f"store.reveal_oos_window)"
+            )
+
+    # Estados MINTED-o-posterior (Finding J): mismo criterio literal-string
+    # que `_OOS_CONSUMING_VERDICTS` de arriba y que los literales de estado
+    # (`'IDEA'`, etc.) ya usados en `create_campaign` -- este archivo no
+    # importa `campaign.states` (fuera de su regla de imports declarada,
+    # "SOLO stdlib + campaign.errors + campaign.schema"), asi que la cadena
+    # se espeja aca como literales, no como `CampaignState`. Deliberadamente
+    # EXCLUYE `CANDIDATE_REJECTED`: un candidato rechazado (haya llegado a
+    # mintear o no) es terminal, no tiene arista de salida, y no deberia
+    # poder quemar la unica mirada OOS de la campana.
+    _STATES_MINTED_OR_LATER = frozenset({
+        "MINTED", "CRIBADO_PASSED", "REPLAY_PASSED", "WFO_PASSED",
+        "SENSITIVITY_PASSED", "SCENARIOS_PASSED", "LATENCY_PASSED",
+        "OOS_PASSED", "APPROVED_FOR_PAPER", "PAPER_PASSED", "TESTNET_PASSED",
+        "APPROVED_FOR_REAL",
+    })
+
+    def reveal_oos_window(
+        self,
+        *,
+        campaign_id: str,
+        candidate_id: str,
+        yaml_sha256: str,
+        ts_ms: int,
+    ) -> tuple[str, str]:
+        """EL UNICO accessor de toda la capa que devuelve `(oos_from,
+        oos_to)` (spec `campaign-oos-onelook`, "Reveal Is Reading, And
+        Reading Is The Only Way To Consume The Look's Existence"). Llamarlo
+        ES el acto de revelar -- la fila de `campaign_oos_looks` se INSERTa
+        como efecto colateral inevitable de devolver las fechas, dentro de
+        la MISMA transaccion que la lectura (nunca hay un camino que
+        devuelva las fechas sin dejar rastro).
+
+        Precondiciones del candidato (Finding J, judgment day round de fix
+        -- WARNING), verificadas ANTES de tocar `campaign_oos_looks`:
+        - `state` debe ser MINTED-o-posterior (`_STATES_MINTED_OR_LATER`) --
+          un candidato `GENERATED` o `CANDIDATE_REJECTED` no tiene YAML
+          congelado (o nunca llego a tenerlo) y no puede quemar la mirada.
+        - El `yaml_sha256` declarado por el caller debe coincidir con el
+          `yaml_sha256` YA persistido del candidato (estampado por
+          `mint_candidate`) -- un reveal con un hash incorrecto dejaria el
+          retry legitimo de `ENGINE_ERROR` (identidad+hash contra la fila ya
+          persistida en `campaign_oos_looks`) rehusado para siempre.
+        Ambas violaciones levantan `OosRevealNotEligibleError`.
+
+        El PK de `campaign_oos_looks` es `campaign_id` (una mirada por
+        CAMPANA, nunca por candidato -- design.md D-4): la PRIMERA llamada
+        para una campana inserta la fila y devuelve las fechas. Toda llamada
+        posterior se resuelve asi:
+
+        - Mismo `candidate_id` Y mismo `yaml_sha256` que la fila existente,
+          Y `verdict IS NULL` (el gate OOS previo termino en `ENGINE_ERROR`,
+          nunca consumio la mirada) -> RETRY LEGITIMO: se devuelven las
+          MISMAS fechas, sin re-insertar ni mutar la fila (spec "The same
+          candidate can retry after an engine crash").
+        - Cualquier otro caso (otro `candidate_id`, o `yaml_sha256`
+          distinto, o `verdict` ya bindeado) -> `OosAlreadySpentError`: la
+          identidad se verifica SIEMPRE, nunca "esta el verdict todavia en
+          NULL" solo (spec "A different candidate cannot piggyback on an
+          unconsumed reveal via 'retry'" -- candidate identity is checked,
+          not merely is the verdict still NULL).
+
+        Identidad (G1/G2, mismo orden que `machine._guard_identity`) se
+        verifica ANTES de tocar `campaign_oos_looks`: `campaign_id` debe
+        existir (`CampaignNotFound`) y `candidate_id` debe existir bajo ESA
+        campana (`CandidateNotFound`, nunca un mismatch cross-campana
+        tratado como otra cosa)."""
+        try:
+            self._conn.execute("BEGIN IMMEDIATE;")
+        except sqlite3.OperationalError as exc:
+            if not _is_busy_error(exc):
+                raise
+            raise StoreBusyError(
+                f"timeout esperando el write-lock revelando OOS de "
+                f"campaign_id={campaign_id!r}"
+            ) from exc
+
+        try:
+            campaign_row = self._conn.execute(
+                "SELECT oos_from, oos_to FROM campaigns WHERE campaign_id = ?",
+                (campaign_id,),
+            ).fetchone()
+            if campaign_row is None:
+                raise CampaignNotFound(f"campaign_id={campaign_id!r} no existe")
+
+            candidate_row = self._conn.execute(
+                "SELECT candidate_id, campaign_id, state, yaml_sha256 FROM "
+                "campaign_candidates WHERE candidate_id = ?",
+                (candidate_id,),
+            ).fetchone()
+            if candidate_row is None or candidate_row["campaign_id"] != campaign_id:
+                raise CandidateNotFound(
+                    f"candidate_id={candidate_id!r} no existe bajo "
+                    f"campaign_id={campaign_id!r}"
+                )
+
+            if candidate_row["state"] not in self._STATES_MINTED_OR_LATER:
+                raise OosRevealNotEligibleError(
+                    f"candidate_id={candidate_id!r}: state="
+                    f"{candidate_row['state']!r} no es MINTED-o-posterior -- "
+                    f"un candidato sin YAML congelado (o rechazado antes de "
+                    f"mintear) no puede revelar la ventana OOS"
+                )
+            if candidate_row["yaml_sha256"] != yaml_sha256:
+                raise OosRevealNotEligibleError(
+                    f"candidate_id={candidate_id!r}: el yaml_sha256 "
+                    f"declarado no coincide con el yaml_sha256 minteado y "
+                    f"persistido del candidato -- rehusado, un reveal con "
+                    f"hash incorrecto dejaria el retry legitimo de "
+                    f"ENGINE_ERROR irrecuperable"
+                )
+
+            existing = self._conn.execute(
+                "SELECT candidate_id, yaml_sha256, verdict FROM "
+                "campaign_oos_looks WHERE campaign_id = ?",
+                (campaign_id,),
+            ).fetchone()
+
+            if existing is None:
+                self._conn.execute(
+                    "INSERT INTO campaign_oos_looks (campaign_id, "
+                    "candidate_id, yaml_sha256, revealed_at_ms, verdict, "
+                    "gate_result_id) VALUES (?, ?, ?, ?, NULL, NULL)",
+                    (campaign_id, candidate_id, yaml_sha256, ts_ms),
+                )
+            else:
+                is_legitimate_retry = (
+                    existing["verdict"] is None
+                    and existing["candidate_id"] == candidate_id
+                    and existing["yaml_sha256"] == yaml_sha256
+                )
+                if not is_legitimate_retry:
+                    raise OosAlreadySpentError(
+                        f"campaign_id={campaign_id!r}: el presupuesto OOS ya "
+                        f"fue revelado (candidate_id={existing['candidate_id']!r}, "
+                        f"verdict={existing['verdict']!r}) -- rehusado para "
+                        f"candidate_id={candidate_id!r} (identidad y hash no "
+                        f"matchean un retry legitimo)"
+                    )
+                # Retry legitimo: no se muta la fila, solo se re-devuelven
+                # las mismas fechas ya congeladas de `campaigns`.
+
+            self._conn.execute("COMMIT;")
+            return campaign_row["oos_from"], campaign_row["oos_to"]
+        except BaseException as exc:
+            self._conn.execute("ROLLBACK;")
+            if isinstance(exc, sqlite3.OperationalError) and _is_busy_error(exc):
+                raise StoreBusyError(
+                    f"error de sqlite3 revelando OOS de campaign_id={campaign_id!r}"
+                ) from exc
+            raise
+
+    # Unicos dos veredictos que legitimamente CONSUMEN la mirada OOS (Finding
+    # C, judgment day round de fix -- CRITICAL). `PASS`/`FAIL` son valores
+    # `str` literales (no `campaign.contracts.Verdict` -- ese modulo no esta
+    # en la regla de imports de este archivo, "SOLO stdlib + campaign.errors
+    # + campaign.schema"), mismo patron que los literales de estado
+    # (`'IDEA'`, etc.) ya usados en `create_campaign` de mas arriba.
+    _OOS_CONSUMING_VERDICTS = frozenset({"PASS", "FAIL"})
+
+    def bind_oos_verdict(
+        self,
+        *,
+        campaign_id: str,
+        candidate_id: str,
+        verdict: str,
+        gate_result_id: int | None,
+    ) -> None:
+        """Consume = bind one-shot del veredicto (spec `campaign-oos-onelook`,
+        "Consume Is A One-Shot Verdict Bind"): `verdict` nace `NULL` en
+        `reveal_oos_window`; este metodo lo bindea EXACTAMENTE una vez,
+        condicionado a que siga `NULL` en el momento del bind (UPDATE
+        condicional atomico scopeado a `campaign_id`). `ENGINE_ERROR` NUNCA
+        debe pasar por aca (deja el `verdict` en `NULL` -- ver docstring de
+        `reveal_oos_window`, retry legitimo); solo `PASS`/`FAIL` consumen la
+        mirada.
+
+        Guard de entrada (Finding C, judgment day round 1 de fix --
+        CRITICAL, misma clase de defecto que `UnrecognizedVerdict` en
+        `machine.apply_gate_result`): `verdict` se valida contra
+        `_OOS_CONSUMING_VERDICTS` ANTES de tocar la fila. Antes, este metodo
+        no validaba nada -- bindear `'ENGINE_ERROR'` consumia PERMANENTEMENTE
+        la unica mirada de la campana (destruyendo el retry que la spec
+        exige), y bindear `verdict=None` "tenia exito" en silencio (`UPDATE
+        ... SET verdict=NULL WHERE verdict IS NULL` matchea, `rowcount=1`,
+        COMMIT) dejando la mirada SIN consumir mientras el caller creia que
+        si. `None`/`'ENGINE_ERROR'`/`'INCONCLUSIVE'`/cualquier valor no
+        reconocido se rehusan con `UnrecognizedVerdict`, sin escritura
+        alguna.
+
+        Identidad del candidato (Finding E, judgment day round 2 de fix --
+        WARNING): `candidate_id` es ahora OBLIGATORIO y se verifica contra
+        el `candidate_id` YA persistido en la fila de `campaign_oos_looks`
+        (el que `reveal_oos_window` grabo). Antes, este metodo solo recibia
+        `campaign_id` + `verdict` + `gate_result_id` -- CUALQUIER caller en
+        esta capa que conociera un `campaign_id` podia consumir PERMANENTE-
+        MENTE la unica mirada de la campana con un veredicto y un
+        `gate_result_id` ARBITRARIOS, sin que ningun gate OOS hubiera
+        corrido siquiera, y sin que el candidato que efectivamente revelo
+        tuviera nada que ver con el bind. Esto era asimetrico con
+        `reveal_oos_window`, que SI verifica identidad+hash estrictamente
+        (Finding J). Un `candidate_id` que no coincide con el de la fila se
+        rehusa con `OosAlreadySpentError` -- reusa la misma clase que ya
+        documenta "la mirada... ya fue consumida... por este mismo
+        candidato u otro" (no se inventa una excepcion nueva): el
+        presupuesto pertenece al candidato que revelo, y ningun OTRO
+        candidato puede bindear un veredicto sobre esa mirada, tenga o no
+        `verdict` todavia en `NULL`.
+
+        - Fila inexistente para `campaign_id` (nunca se revelo) ->
+          `OosNotRevealedError`: bindear un veredicto sin haber revelado
+          primero es un uso invalido del entrypoint, no un intento de doble
+          mirada.
+        - Fila existe pero `candidate_id` no coincide con el que revelo ->
+          `OosAlreadySpentError`: el presupuesto pertenece a OTRO candidato,
+          sin importar si su `verdict` sigue `NULL`.
+        - Fila existe, `candidate_id` coincide, pero `verdict` ya esta
+          bindeado (no matchea el UPDATE condicional `WHERE verdict IS
+          NULL`) -> `OosAlreadySpentError`: la mirada ya fue consumida --
+          ningun segundo bind se acepta jamas."""
+        if verdict not in self._OOS_CONSUMING_VERDICTS:
+            raise UnrecognizedVerdict(
+                f"campaign_id={campaign_id!r}: verdict={verdict!r} no es "
+                f"'PASS' ni 'FAIL' -- bind_oos_verdict rehusa ANTES de "
+                f"escribir nada (ENGINE_ERROR deja el verdict en NULL via el "
+                f"retry legitimo de reveal_oos_window y NUNCA debe bindearse; "
+                f"INCONCLUSIVE y cualquier otro valor tampoco consumen la "
+                f"mirada)"
+            )
+
+        row = self._conn.execute(
+            "SELECT candidate_id, verdict FROM campaign_oos_looks WHERE campaign_id = ?",
+            (campaign_id,),
+        ).fetchone()
+        if row is None:
+            raise OosNotRevealedError(
+                f"campaign_id={campaign_id!r}: no se puede bindear un "
+                f"veredicto OOS antes de revelar la ventana (reveal_oos_window)"
+            )
+        if row["candidate_id"] != candidate_id:
+            raise OosAlreadySpentError(
+                f"campaign_id={campaign_id!r}: la mirada OOS pertenece a "
+                f"candidate_id={row['candidate_id']!r} (quien la revelo), no "
+                f"a candidate_id={candidate_id!r} -- rehusado, solo el "
+                f"candidato que revelo puede bindear el veredicto"
+            )
+        if row["verdict"] is not None:
+            raise OosAlreadySpentError(
+                f"campaign_id={campaign_id!r}: el veredicto OOS ya fue "
+                f"bindeado ({row['verdict']!r}) -- rehusado, un segundo bind "
+                f"nunca se acepta"
+            )
+
+        try:
+            self._conn.execute("BEGIN IMMEDIATE;")
+        except sqlite3.OperationalError as exc:
+            if not _is_busy_error(exc):
+                raise
+            raise StoreBusyError(
+                f"timeout esperando el write-lock bindeando el veredicto OOS "
+                f"de campaign_id={campaign_id!r}"
+            ) from exc
+
+        try:
+            cursor = self._conn.execute(
+                "UPDATE campaign_oos_looks SET verdict = ?, gate_result_id = ? "
+                "WHERE campaign_id = ? AND candidate_id = ? AND verdict IS NULL",
+                (verdict, gate_result_id, campaign_id, candidate_id),
+            )
+            if cursor.rowcount != 1:
+                raise OosAlreadySpentError(
+                    f"campaign_id={campaign_id!r}: el bind concurrente de otro "
+                    f"caller ya consumio la mirada OOS, o candidate_id no "
+                    f"coincide (carrera perdida o identidad invalida, "
+                    f"rowcount={cursor.rowcount})"
+                )
+            self._conn.execute("COMMIT;")
+        except BaseException as exc:
+            self._conn.execute("ROLLBACK;")
+            if isinstance(exc, sqlite3.OperationalError) and _is_busy_error(exc):
+                raise StoreBusyError(
+                    f"error de sqlite3 bindeando el veredicto OOS de "
+                    f"campaign_id={campaign_id!r}"
+                ) from exc
+            raise
+
+    def get_oos_status(self, campaign_id: str) -> tuple[bool, bool]:
+        """Predicado `(revealed, consumed)` DERIVADO de la existencia de la
+        fila y de su `verdict` -- NUNCA de una columna booleana/flag/estado
+        persistida (spec `campaign-oos-onelook`, "'OOS Closed' Is Derived
+        From Row Existence And Verdict, Never Persisted As A State"). No
+        expone `oos_from`/`oos_to` -- solo el par booleano; el UNICO camino
+        para las fechas sigue siendo `reveal_oos_window`."""
+        row = self._conn.execute(
+            "SELECT verdict FROM campaign_oos_looks WHERE campaign_id = ?",
+            (campaign_id,),
+        ).fetchone()
+        if row is None:
+            return (False, False)
+        return (True, row["verdict"] is not None)

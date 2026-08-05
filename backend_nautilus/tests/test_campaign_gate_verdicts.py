@@ -1,0 +1,1237 @@
+"""Tests de `backend_nautilus/campaign/gates/*` (design.md D-5; spec
+`campaign-gate-contract`): mapeo artefacto->veredicto por fixture
+(presente/ausente/corrupto), `ENGINE_ERROR` nunca rechaza, content-bind
+contra el hash minteado, CRIBADO ignora PnL, `SensitivityThresholds`
+fail-closed, `PAPER_PASSED`/`TESTNET_PASSED` se rehusan incondicionalmente.
+Espejo de `test_scenarios_report_verdict.py` (matematica de veredicto por
+fixture, sin subprocess)."""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+
+import pytest
+
+from backend_nautilus.campaign.contracts import Verdict
+from backend_nautilus.campaign.errors import (
+    ContentMismatchError,
+    GateContractNotDefined,
+    ThresholdsNotConfigured,
+    WindowOverlapsReservedOos,
+)
+
+from backend_nautilus.campaign.gates.analysis_gates import (
+    LatencyGate,
+    ScenariosGate,
+    SensitivityGate,
+    SensitivityThresholds,
+    WfoGate,
+)
+from backend_nautilus.campaign.gates.backtest_gates import (
+    CribadoGate,
+    OosGate,
+    ReplayGate,
+    SmokeGate,
+)
+from backend_nautilus.campaign.gates.base import (
+    GateContext,
+    assert_content_bound,
+    engine_error_result,
+)
+from backend_nautilus.campaign.gates.live_gates import (
+    ApprovedForPaperGate,
+    PaperParityGate,
+    TestnetEvidenceGate,
+)
+from backend_nautilus.campaign.store import CampaignStore
+
+_IS_FROM, _IS_TO = "2026-01-01", "2026-04-30"
+_OOS_FROM, _OOS_TO = "2026-05-01", "2026-05-31"
+_STRATEGY = "momentum_long"
+_MINTED_HASH = "deadbeef"
+
+
+def _make_store(tmp_path, name: str = "campaign.db") -> tuple[str, CampaignStore]:
+    db_path = str(tmp_path / name)
+    store = CampaignStore(db_path)
+    store.ensure_schema()
+    return db_path, store
+
+
+def _seed_campaign(db_path: str, campaign_id: str) -> None:
+    con = sqlite3.connect(db_path)
+    con.execute(
+        "INSERT INTO campaigns (campaign_id, created_at_ms, symbol, "
+        "brief_json, is_from, is_to, oos_from, oos_to) VALUES "
+        "(?, 0, 'BTCUSDT', '{}', ?, ?, ?, ?)",
+        (campaign_id, _IS_FROM, _IS_TO, _OOS_FROM, _OOS_TO),
+    )
+    con.commit()
+    con.close()
+
+
+def _ctx(*, results_root="results", now_ms=1735689600000, minted_yaml_sha256=None) -> GateContext:
+    return GateContext(
+        campaign_id="camp1",
+        candidate_id="cand1",
+        strategy_name=_STRATEGY,
+        results_root=results_root,
+        now_ms=now_ms,
+        minted_yaml_sha256=minted_yaml_sha256,
+    )
+
+
+def _write_wfo(
+    path,
+    *,
+    strategy: str = _STRATEGY,
+    date_from: str = _IS_FROM,
+    date_to: str = _IS_TO,
+    verdict: str = "PASS",
+    folds: list | None = None,
+    strategy_yaml_sha256: str | None = _MINTED_HASH,
+) -> None:
+    """`strategy_yaml_sha256` (Finding D) se auto-inyecta salvo que el
+    caller lo pise a `None` explicitamente (tests de content-bind)."""
+    payload: dict = {
+        "run": {"strategy": strategy, "date_from": date_from, "date_to": date_to},
+        "verdict": verdict,
+        "folds": folds if folds is not None else [],
+    }
+    if strategy_yaml_sha256 is not None:
+        payload["strategy_yaml_sha256"] = strategy_yaml_sha256
+    path.write_text(json.dumps(payload), encoding="utf-8")
+
+
+def _write_metrics(path, payload: dict) -> None:
+    """`"strategy"` (Finding H) se auto-inyecta como `_STRATEGY` salvo que
+    el caller lo pise explicitamente (tests de mismatch de identidad) --
+    evita repetir el campo en CADA fixture existente."""
+    payload = {"strategy": _STRATEGY, **payload}
+    path.mkdir(parents=True, exist_ok=True)
+    (path / "metrics.json").write_text(json.dumps(payload), encoding="utf-8")
+
+
+# ---------------------------------------------------------------------
+# base.py -- shared uniform shape + ENGINE_ERROR/content-bind helpers.
+# ---------------------------------------------------------------------
+
+
+class TestBaseHelpers:
+    def test_engine_error_result_has_uniform_shape(self):
+        ctx = _ctx()
+        result = engine_error_result(
+            gate_id="smoke", ctx=ctx, artifact_path="x.json", artifact_sha256=None,
+            reason="boom",
+        )
+        assert result.verdict == Verdict.ENGINE_ERROR
+        assert result.gate_id == "smoke"
+        assert result.campaign_id == "camp1"
+        assert result.candidate_id == "cand1"
+        assert result.produced_at_ms == ctx.now_ms
+        assert result.details["reason"] == "boom"
+
+    def test_content_bind_missing_hash_refused(self):
+        with pytest.raises(ContentMismatchError):
+            assert_content_bound(
+                artifact_path="x.json", stored_hash=None, expected_yaml_sha256="abc"
+            )
+
+    def test_content_bind_empty_string_hash_refused(self):
+        with pytest.raises(ContentMismatchError):
+            assert_content_bound(
+                artifact_path="x.json", stored_hash="", expected_yaml_sha256="abc"
+            )
+
+    def test_content_bind_mismatched_hash_refused(self):
+        with pytest.raises(ContentMismatchError):
+            assert_content_bound(
+                artifact_path="x.json", stored_hash="other", expected_yaml_sha256="abc"
+            )
+
+    def test_content_bind_matching_hash_accepted(self):
+        assert_content_bound(
+            artifact_path="x.json", stored_hash="abc", expected_yaml_sha256="abc"
+        )  # no raise
+
+
+# ---------------------------------------------------------------------
+# backtest_gates.py -- SMOKE / CRIBADO / REPLAY / OOS.
+# ---------------------------------------------------------------------
+
+
+class TestSmokeGate:
+    def test_pass_when_loaded_and_trades_present(self, tmp_path):
+        db_path, store = _make_store(tmp_path)
+        _seed_campaign(db_path, "camp1")
+        results_dir = tmp_path / "results_smoke_pass"
+        _write_metrics(
+            results_dir,
+            {
+                "date_from": "2026-01-01", "date_to": "2026-01-05",
+                "total_trades": 3, "gate_status": "passed", "validation_status": "OK",
+            },
+        )
+        gate = SmokeGate(store)
+        result = gate.evaluate(_ctx(), results_dir=str(results_dir))
+        assert result.verdict == Verdict.PASS
+
+    def test_zero_trades_is_engine_error_not_fail(self, tmp_path):
+        """Finding E (judgment day round de fix -- CRITICAL): cero trades en
+        la ventana smoke es RUTINA para una estrategia conservadora, no
+        evidencia de fallo -- ENGINE_ERROR (no transiciona, no consume
+        presupuesto), NUNCA Verdict.FAIL (que en machine.apply_gate_result
+        mapea a CANDIDATE_REJECTED, terminal). Este test antes se llamaba
+        test_fail_when_zero_trades y CODIFICABA el falso negativo."""
+        db_path, store = _make_store(tmp_path)
+        _seed_campaign(db_path, "camp1")
+        results_dir = tmp_path / "results_smoke_zero"
+        _write_metrics(
+            results_dir,
+            {
+                "date_from": "2026-01-01", "date_to": "2026-01-05",
+                "total_trades": 0, "gate_status": "passed", "validation_status": "OK",
+            },
+        )
+        gate = SmokeGate(store)
+        result = gate.evaluate(_ctx(), results_dir=str(results_dir))
+        assert result.verdict == Verdict.ENGINE_ERROR
+
+    def test_engine_error_when_status_fields_absent(self, tmp_path):
+        """Finding E: `gate_status`/`validation_status` ausentes NO se
+        asumen "cargo bien" -- fail-closed, ENGINE_ERROR."""
+        db_path, store = _make_store(tmp_path)
+        _seed_campaign(db_path, "camp1")
+        results_dir = tmp_path / "results_smoke_no_status"
+        _write_metrics(
+            results_dir,
+            {"date_from": "2026-01-01", "date_to": "2026-01-05", "total_trades": 3},
+        )
+        gate = SmokeGate(store)
+        result = gate.evaluate(_ctx(), results_dir=str(results_dir))
+        assert result.verdict == Verdict.ENGINE_ERROR
+
+    def test_warning_validation_status_is_not_load_failure(self, tmp_path):
+        """Finding E: `validation_status == "WARNING"` es mapeo de indicador
+        aproximado (run_backtest_nautilus.py), NUNCA un fallo de carga."""
+        db_path, store = _make_store(tmp_path)
+        _seed_campaign(db_path, "camp1")
+        results_dir = tmp_path / "results_smoke_warning"
+        _write_metrics(
+            results_dir,
+            {
+                "date_from": "2026-01-01", "date_to": "2026-01-05",
+                "total_trades": 2, "gate_status": "passed", "validation_status": "WARNING",
+            },
+        )
+        gate = SmokeGate(store)
+        result = gate.evaluate(_ctx(), results_dir=str(results_dir))
+        assert result.verdict == Verdict.PASS
+
+    def test_repo_wide_gate_status_failed_never_fails_the_candidate(self, tmp_path):
+        """Finding B (judgment day round 2 de fix -- CRITICAL): esta era
+        `test_fail_when_load_explicitly_failed`, que CODIFICABA la premisa
+        falsa de que `gate_status == 'failed'` es evidencia EXPLICITA de
+        que la carga del CANDIDATO fallo. `gate_status` es en realidad el
+        resumen REPO-WIDE de fidelity-gates CI (`get_gate_status()` en
+        `run_backtest_nautilus.py`, valores `passed`/`failed`/`untested`),
+        estampado IGUAL sin importar si esta estrategia particular cargo o
+        no -- `metrics.json` no trae NINGUN campo per-strategy de estado de
+        carga. Con evidencia REAL de evaluacion (`total_trades >= 1`) y
+        `gate_status == 'failed'` (el resumen de CI del repo, no de este
+        candidato), el gate debe seguir dando `PASS` -- `gate_status` se
+        registra en `details` para auditoria pero NUNCA decide el
+        veredicto."""
+        db_path, store = _make_store(tmp_path)
+        _seed_campaign(db_path, "camp1")
+        results_dir = tmp_path / "results_smoke_repo_gate_failed"
+        _write_metrics(
+            results_dir,
+            {
+                "date_from": "2026-01-01", "date_to": "2026-01-05",
+                "total_trades": 2, "gate_status": "failed", "validation_status": "OK",
+            },
+        )
+        gate = SmokeGate(store)
+        result = gate.evaluate(_ctx(), results_dir=str(results_dir))
+        assert result.verdict == Verdict.PASS
+        assert result.details["gate_status"] == "failed"
+
+    def test_engine_error_when_strategy_mismatches(self, tmp_path):
+        """Finding H (judgment day round de fix -- CRITICAL): `results_dir`
+        es caller-suplied, no verificado por si solo -- un metrics.json de
+        OTRA estrategia debe rehusarse via ENGINE_ERROR, nunca pasar SMOKE
+        (que ademas es PRE-MINTED, sin content-bind como red de seguridad)."""
+        db_path, store = _make_store(tmp_path)
+        _seed_campaign(db_path, "camp1")
+        results_dir = tmp_path / "results_smoke_wrong_strategy"
+        _write_metrics(
+            results_dir,
+            {
+                "strategy": "some_other_strategy",
+                "date_from": "2026-01-01", "date_to": "2026-01-05",
+                "total_trades": 3, "gate_status": "passed", "validation_status": "OK",
+            },
+        )
+        gate = SmokeGate(store)
+        result = gate.evaluate(_ctx(), results_dir=str(results_dir))
+        assert result.verdict == Verdict.ENGINE_ERROR
+
+    def test_engine_error_when_metrics_missing(self, tmp_path):
+        db_path, store = _make_store(tmp_path)
+        _seed_campaign(db_path, "camp1")
+        gate = SmokeGate(store)
+        result = gate.evaluate(_ctx(), results_dir=str(tmp_path / "nowhere"))
+        assert result.verdict == Verdict.ENGINE_ERROR
+
+    def test_engine_error_when_metrics_corrupt(self, tmp_path):
+        db_path, store = _make_store(tmp_path)
+        _seed_campaign(db_path, "camp1")
+        results_dir = tmp_path / "results_smoke_corrupt"
+        results_dir.mkdir()
+        (results_dir / "metrics.json").write_text("{not valid json", encoding="utf-8")
+        gate = SmokeGate(store)
+        result = gate.evaluate(_ctx(), results_dir=str(results_dir))
+        assert result.verdict == Verdict.ENGINE_ERROR
+
+    def test_engine_error_never_transitions_never_burns_budget(self, tmp_path):
+        """spec 'ENGINE_ERROR Never Rejects A Candidate Or Consumes
+        Budget' -- probado a nivel gate: el veredicto es ENGINE_ERROR, no
+        FAIL, y el caller (machine.apply_gate_result) es quien decide no
+        transicionar en base a ESE veredicto."""
+        db_path, store = _make_store(tmp_path)
+        _seed_campaign(db_path, "camp1")
+        gate = SmokeGate(store)
+        result = gate.evaluate(_ctx(), results_dir=str(tmp_path / "nowhere"))
+        assert result.verdict not in (Verdict.PASS, Verdict.FAIL)
+
+    def test_window_overlapping_oos_refused(self, tmp_path):
+        db_path, store = _make_store(tmp_path)
+        _seed_campaign(db_path, "camp1")
+        results_dir = tmp_path / "results_smoke_overlap"
+        _write_metrics(
+            results_dir,
+            {"date_from": "2026-04-20", "date_to": "2026-05-10", "total_trades": 1},
+        )
+        gate = SmokeGate(store)
+        with pytest.raises(WindowOverlapsReservedOos):
+            gate.evaluate(_ctx(), results_dir=str(results_dir))
+
+    def test_engine_error_when_window_fields_malformed_not_window_overlap(self, tmp_path):
+        """Finding G (judgment day round 2 de fix -- SUGGESTION): un
+        `metrics.json` con `date_from`/`date_to` ausente o `None` es un
+        artefacto MALFORMADO, no evidencia de solape con la reserva OOS --
+        antes, este caso escapaba `evaluate()` como `WindowOverlapsReserved
+        Oos` (el guard fail-closed de `assert_window_is_in_sample` para
+        fechas no-legibles), taxonomicamente enganoso. Ahora se valida la
+        FORMA de la ventana ANTES de delegar al store, y un campo faltante
+        se rehusa con `Verdict.ENGINE_ERROR` -- misma categoria que
+        `total_trades`/`gate_status` mal tipados."""
+        db_path, store = _make_store(tmp_path)
+        _seed_campaign(db_path, "camp1")
+        results_dir = tmp_path / "results_smoke_malformed_window"
+        _write_metrics(
+            results_dir,
+            {"date_from": None, "date_to": "2026-01-05", "total_trades": 1},
+        )
+        gate = SmokeGate(store)
+        result = gate.evaluate(_ctx(), results_dir=str(results_dir))
+        assert result.verdict == Verdict.ENGINE_ERROR
+
+    def test_never_content_binds_before_mint(self, tmp_path):
+        """SMOKE es PRE-MINTED -- ctx.minted_yaml_sha256=None -- el gate
+        nunca levanta ContentMismatchError sin importar que campo trae
+        metrics.json (ninguno lo trae hoy de cualquier forma)."""
+        db_path, store = _make_store(tmp_path)
+        _seed_campaign(db_path, "camp1")
+        results_dir = tmp_path / "results_smoke_no_bind"
+        _write_metrics(
+            results_dir,
+            {
+                "date_from": "2026-01-01", "date_to": "2026-01-05", "total_trades": 1,
+                "gate_status": "passed", "validation_status": "OK",
+            },
+        )
+        gate = SmokeGate(store)
+        result = gate.evaluate(_ctx(minted_yaml_sha256=None), results_dir=str(results_dir))
+        assert result.verdict == Verdict.PASS
+
+
+class TestCribadoGate:
+    def test_pass_requires_screening_and_signals(self, tmp_path):
+        db_path, store = _make_store(tmp_path)
+        _seed_campaign(db_path, "camp1")
+        results_dir = tmp_path / "results_cribado_pass"
+        _write_metrics(
+            results_dir,
+            {
+                "date_from": "2026-01-01", "date_to": "2026-04-30",
+                "result_class": "SCREENING", "total_trades": 4,
+                "total_pnl": 999999.0,  # attractive-looking but MUST be ignored
+                "strategy_yaml_sha256": _MINTED_HASH,
+            },
+        )
+        gate = CribadoGate(store)
+        result = gate.evaluate(
+            _ctx(minted_yaml_sha256=_MINTED_HASH), results_dir=str(results_dir)
+        )
+        assert result.verdict == Verdict.PASS
+
+    def test_never_reads_pnl_wr_as_pass_fail_input(self, tmp_path):
+        """spec, escenario 'Cribado gate never reads PnL/WR'."""
+        db_path, store = _make_store(tmp_path)
+        _seed_campaign(db_path, "camp1")
+        results_dir = tmp_path / "results_cribado_pnl"
+        _write_metrics(
+            results_dir,
+            {
+                "date_from": "2026-01-01", "date_to": "2026-04-30",
+                "result_class": "SCREENING", "total_trades": 1,
+                "total_pnl": 500000.0, "win_rate": 99.0,
+                "strategy_yaml_sha256": _MINTED_HASH,
+            },
+        )
+        gate = CribadoGate(store)
+        result = gate.evaluate(
+            _ctx(minted_yaml_sha256=_MINTED_HASH), results_dir=str(results_dir)
+        )
+        assert "total_pnl" not in result.details
+        assert "win_rate" not in result.details
+
+    def test_fail_when_not_screening(self, tmp_path):
+        db_path, store = _make_store(tmp_path)
+        _seed_campaign(db_path, "camp1")
+        results_dir = tmp_path / "results_cribado_notscreening"
+        _write_metrics(
+            results_dir,
+            {"date_from": "2026-01-01", "date_to": "2026-04-30",
+             "result_class": "EXPERIMENTAL", "total_trades": 4,
+             "strategy_yaml_sha256": _MINTED_HASH},
+        )
+        gate = CribadoGate(store)
+        result = gate.evaluate(
+            _ctx(minted_yaml_sha256=_MINTED_HASH), results_dir=str(results_dir)
+        )
+        assert result.verdict == Verdict.FAIL
+
+    def test_fail_when_zero_signals_even_if_screening(self, tmp_path):
+        db_path, store = _make_store(tmp_path)
+        _seed_campaign(db_path, "camp1")
+        results_dir = tmp_path / "results_cribado_zero"
+        _write_metrics(
+            results_dir,
+            {"date_from": "2026-01-01", "date_to": "2026-04-30",
+             "result_class": "SCREENING", "total_trades": 0,
+             "strategy_yaml_sha256": _MINTED_HASH},
+        )
+        gate = CribadoGate(store)
+        result = gate.evaluate(
+            _ctx(minted_yaml_sha256=_MINTED_HASH), results_dir=str(results_dir)
+        )
+        assert result.verdict == Verdict.FAIL
+
+    def test_content_mismatch_when_minted_but_hash_is_none(self, tmp_path):
+        """Finding D (judgment day round de fix -- CRITICAL): un
+        `ctx.minted_yaml_sha256 is None` en un gate downstream de MINTED se
+        trata IGUAL que un hash ausente en el artefacto -- NUNCA "sin
+        chequeo" (antes, el `if ctx.minted_yaml_sha256 is not None:` que
+        envolvia el content-bind desactivaba el chequeo ENTERO en este
+        caso, dejando pasar PASS un artefacto de cualquier estrategia)."""
+        db_path, store = _make_store(tmp_path)
+        _seed_campaign(db_path, "camp1")
+        results_dir = tmp_path / "results_cribado_none_hash"
+        _write_metrics(
+            results_dir,
+            {"date_from": "2026-01-01", "date_to": "2026-04-30",
+             "result_class": "SCREENING", "total_trades": 3},
+        )
+        gate = CribadoGate(store)
+        with pytest.raises(ContentMismatchError):
+            gate.evaluate(_ctx(minted_yaml_sha256=None), results_dir=str(results_dir))
+
+    def test_engine_error_when_strategy_mismatches(self, tmp_path):
+        """Finding H (judgment day round de fix -- CRITICAL)."""
+        db_path, store = _make_store(tmp_path)
+        _seed_campaign(db_path, "camp1")
+        results_dir = tmp_path / "results_cribado_wrong_strategy"
+        _write_metrics(
+            results_dir,
+            {
+                "strategy": "some_other_strategy",
+                "date_from": "2026-01-01", "date_to": "2026-04-30",
+                "result_class": "SCREENING", "total_trades": 4,
+                "strategy_yaml_sha256": _MINTED_HASH,
+            },
+        )
+        gate = CribadoGate(store)
+        result = gate.evaluate(
+            _ctx(minted_yaml_sha256=_MINTED_HASH), results_dir=str(results_dir)
+        )
+        assert result.verdict == Verdict.ENGINE_ERROR
+
+    def test_content_mismatch_when_minted_but_artifact_has_no_hash(self, tmp_path):
+        """Limitacion conocida y documentada: metrics.json HOY nunca trae
+        strategy_yaml_sha256 -- downstream de MINTED, CRIBADO se rehusa."""
+        db_path, store = _make_store(tmp_path)
+        _seed_campaign(db_path, "camp1")
+        results_dir = tmp_path / "results_cribado_postmint"
+        _write_metrics(
+            results_dir,
+            {"date_from": "2026-01-01", "date_to": "2026-04-30",
+             "result_class": "SCREENING", "total_trades": 3},
+        )
+        gate = CribadoGate(store)
+        with pytest.raises(ContentMismatchError):
+            gate.evaluate(
+                _ctx(minted_yaml_sha256="deadbeef"), results_dir=str(results_dir)
+            )
+
+
+class TestReplayGate:
+    def test_pass_requires_validated(self, tmp_path):
+        db_path, store = _make_store(tmp_path)
+        _seed_campaign(db_path, "camp1")
+        results_dir = tmp_path / "results_replay_pass"
+        _write_metrics(
+            results_dir,
+            {"date_from": "2026-01-01", "date_to": "2026-04-30",
+             "result_class": "VALIDATED", "execution_mode": "nautilus_trade_fill",
+             "strategy_yaml_sha256": _MINTED_HASH},
+        )
+        gate = ReplayGate(store)
+        result = gate.evaluate(
+            _ctx(minted_yaml_sha256=_MINTED_HASH), results_dir=str(results_dir)
+        )
+        assert result.verdict == Verdict.PASS
+
+    def test_fail_when_experimental(self, tmp_path):
+        db_path, store = _make_store(tmp_path)
+        _seed_campaign(db_path, "camp1")
+        results_dir = tmp_path / "results_replay_experimental"
+        _write_metrics(
+            results_dir,
+            {"date_from": "2026-01-01", "date_to": "2026-04-30",
+             "result_class": "EXPERIMENTAL", "execution_mode": "nautilus_trade_fill",
+             "strategy_yaml_sha256": _MINTED_HASH},
+        )
+        gate = ReplayGate(store)
+        result = gate.evaluate(
+            _ctx(minted_yaml_sha256=_MINTED_HASH), results_dir=str(results_dir)
+        )
+        assert result.verdict == Verdict.FAIL
+
+    def test_engine_error_unparseable_artifact_never_pass(self, tmp_path):
+        """spec, escenario 'Exit code 0 with an unparseable Replay artifact
+        is ENGINE_ERROR, not PASS'."""
+        db_path, store = _make_store(tmp_path)
+        _seed_campaign(db_path, "camp1")
+        results_dir = tmp_path / "results_replay_corrupt"
+        results_dir.mkdir()
+        (results_dir / "metrics.json").write_text("not json at all", encoding="utf-8")
+        gate = ReplayGate(store)
+        result = gate.evaluate(_ctx(), results_dir=str(results_dir))
+        assert result.verdict == Verdict.ENGINE_ERROR
+
+    def test_content_mismatch_when_minted_but_hash_is_none(self, tmp_path):
+        """Finding D."""
+        db_path, store = _make_store(tmp_path)
+        _seed_campaign(db_path, "camp1")
+        results_dir = tmp_path / "results_replay_none_hash"
+        _write_metrics(
+            results_dir,
+            {"date_from": "2026-01-01", "date_to": "2026-04-30",
+             "result_class": "VALIDATED", "execution_mode": "nautilus_trade_fill"},
+        )
+        gate = ReplayGate(store)
+        with pytest.raises(ContentMismatchError):
+            gate.evaluate(_ctx(minted_yaml_sha256=None), results_dir=str(results_dir))
+
+    def test_engine_error_when_strategy_mismatches(self, tmp_path):
+        """Finding H."""
+        db_path, store = _make_store(tmp_path)
+        _seed_campaign(db_path, "camp1")
+        results_dir = tmp_path / "results_replay_wrong_strategy"
+        _write_metrics(
+            results_dir,
+            {
+                "strategy": "some_other_strategy",
+                "date_from": "2026-01-01", "date_to": "2026-04-30",
+                "result_class": "VALIDATED", "strategy_yaml_sha256": _MINTED_HASH,
+            },
+        )
+        gate = ReplayGate(store)
+        result = gate.evaluate(
+            _ctx(minted_yaml_sha256=_MINTED_HASH), results_dir=str(results_dir)
+        )
+        assert result.verdict == Verdict.ENGINE_ERROR
+
+
+class TestOosGate:
+    def test_pass_requires_validated_over_revealed_window(self, tmp_path):
+        db_path, store = _make_store(tmp_path)
+        _seed_campaign(db_path, "camp1")
+        results_dir = tmp_path / "results_oos_pass"
+        _write_metrics(
+            results_dir,
+            {"date_from": _OOS_FROM, "date_to": _OOS_TO, "result_class": "VALIDATED",
+             "strategy_yaml_sha256": _MINTED_HASH},
+        )
+        gate = OosGate(store)
+        result = gate.evaluate(
+            _ctx(minted_yaml_sha256=_MINTED_HASH), results_dir=str(results_dir),
+            expected_oos_from=_OOS_FROM, expected_oos_to=_OOS_TO,
+        )
+        assert result.verdict == Verdict.PASS
+
+    def test_engine_error_when_artifact_window_does_not_match_revealed_window(self, tmp_path):
+        db_path, store = _make_store(tmp_path)
+        _seed_campaign(db_path, "camp1")
+        results_dir = tmp_path / "results_oos_wrong_window"
+        _write_metrics(
+            results_dir,
+            {"date_from": "2026-01-01", "date_to": "2026-01-31", "result_class": "VALIDATED",
+             "strategy_yaml_sha256": _MINTED_HASH},
+        )
+        gate = OosGate(store)
+        result = gate.evaluate(
+            _ctx(minted_yaml_sha256=_MINTED_HASH), results_dir=str(results_dir),
+            expected_oos_from=_OOS_FROM, expected_oos_to=_OOS_TO,
+        )
+        assert result.verdict == Verdict.ENGINE_ERROR
+
+    def test_fail_when_experimental_over_correct_window(self, tmp_path):
+        db_path, store = _make_store(tmp_path)
+        _seed_campaign(db_path, "camp1")
+        results_dir = tmp_path / "results_oos_fail"
+        _write_metrics(
+            results_dir,
+            {"date_from": _OOS_FROM, "date_to": _OOS_TO, "result_class": "EXPERIMENTAL",
+             "strategy_yaml_sha256": _MINTED_HASH},
+        )
+        gate = OosGate(store)
+        result = gate.evaluate(
+            _ctx(minted_yaml_sha256=_MINTED_HASH), results_dir=str(results_dir),
+            expected_oos_from=_OOS_FROM, expected_oos_to=_OOS_TO,
+        )
+        assert result.verdict == Verdict.FAIL
+
+    def test_content_mismatch_when_minted_but_hash_is_none(self, tmp_path):
+        """Finding D."""
+        db_path, store = _make_store(tmp_path)
+        _seed_campaign(db_path, "camp1")
+        results_dir = tmp_path / "results_oos_none_hash"
+        _write_metrics(
+            results_dir,
+            {"date_from": _OOS_FROM, "date_to": _OOS_TO, "result_class": "VALIDATED"},
+        )
+        gate = OosGate(store)
+        with pytest.raises(ContentMismatchError):
+            gate.evaluate(
+                _ctx(minted_yaml_sha256=None), results_dir=str(results_dir),
+                expected_oos_from=_OOS_FROM, expected_oos_to=_OOS_TO,
+            )
+
+    def test_engine_error_when_strategy_mismatches(self, tmp_path):
+        """Finding H."""
+        db_path, store = _make_store(tmp_path)
+        _seed_campaign(db_path, "camp1")
+        results_dir = tmp_path / "results_oos_wrong_strategy"
+        _write_metrics(
+            results_dir,
+            {
+                "strategy": "some_other_strategy",
+                "date_from": _OOS_FROM, "date_to": _OOS_TO, "result_class": "VALIDATED",
+                "strategy_yaml_sha256": _MINTED_HASH,
+            },
+        )
+        gate = OosGate(store)
+        result = gate.evaluate(
+            _ctx(minted_yaml_sha256=_MINTED_HASH), results_dir=str(results_dir),
+            expected_oos_from=_OOS_FROM, expected_oos_to=_OOS_TO,
+        )
+        assert result.verdict == Verdict.ENGINE_ERROR
+
+
+# ---------------------------------------------------------------------
+# analysis_gates.py -- WFO / SENSITIVITY / SCENARIOS / LATENCY.
+# ---------------------------------------------------------------------
+
+
+class TestWfoGate:
+    def test_pass_verdict(self, tmp_path):
+        db_path, store = _make_store(tmp_path)
+        _seed_campaign(db_path, "camp1")
+        wfo_path = tmp_path / "wfo.json"
+        _write_wfo(wfo_path, verdict="PASS")
+        gate = WfoGate(store, accept_warning=False)
+        result = gate.evaluate(
+            _ctx(minted_yaml_sha256=_MINTED_HASH), wfo_json_path=str(wfo_path)
+        )
+        assert result.verdict == Verdict.PASS
+
+    def test_fail_verdict(self, tmp_path):
+        db_path, store = _make_store(tmp_path)
+        _seed_campaign(db_path, "camp1")
+        wfo_path = tmp_path / "wfo.json"
+        _write_wfo(wfo_path, verdict="FAIL")
+        gate = WfoGate(store, accept_warning=False)
+        result = gate.evaluate(
+            _ctx(minted_yaml_sha256=_MINTED_HASH), wfo_json_path=str(wfo_path)
+        )
+        assert result.verdict == Verdict.FAIL
+
+    def test_warning_without_opt_in_is_inconclusive(self, tmp_path):
+        """spec, escenario 'WFO WARNING without opt-in is INCONCLUSIVE'."""
+        db_path, store = _make_store(tmp_path)
+        _seed_campaign(db_path, "camp1")
+        wfo_path = tmp_path / "wfo.json"
+        _write_wfo(wfo_path, verdict="WARNING")
+        gate = WfoGate(store, accept_warning=False)
+        result = gate.evaluate(
+            _ctx(minted_yaml_sha256=_MINTED_HASH), wfo_json_path=str(wfo_path)
+        )
+        assert result.verdict == Verdict.INCONCLUSIVE
+
+    def test_warning_with_opt_in_is_pass(self, tmp_path):
+        """spec, escenario 'WFO WARNING with explicit opt-in is PASS'."""
+        db_path, store = _make_store(tmp_path)
+        _seed_campaign(db_path, "camp1")
+        wfo_path = tmp_path / "wfo.json"
+        _write_wfo(wfo_path, verdict="WARNING")
+        gate = WfoGate(store, accept_warning=True)
+        result = gate.evaluate(
+            _ctx(minted_yaml_sha256=_MINTED_HASH), wfo_json_path=str(wfo_path)
+        )
+        assert result.verdict == Verdict.PASS
+        assert result.details["accept_warning_opt_in"] is True
+
+    def test_engine_error_when_run_strategy_mismatches(self, tmp_path):
+        db_path, store = _make_store(tmp_path)
+        _seed_campaign(db_path, "camp1")
+        wfo_path = tmp_path / "wfo.json"
+        _write_wfo(wfo_path, strategy="some_other_strategy", verdict="PASS")
+        gate = WfoGate(store, accept_warning=False)
+        result = gate.evaluate(
+            _ctx(minted_yaml_sha256=_MINTED_HASH), wfo_json_path=str(wfo_path)
+        )
+        assert result.verdict == Verdict.ENGINE_ERROR
+
+    def test_fold_window_outside_is_refused(self, tmp_path):
+        """spec, escenario 'Every WFO/robustness/scenario fold stays
+        within the IS window'."""
+        db_path, store = _make_store(tmp_path)
+        _seed_campaign(db_path, "camp1")
+        wfo_path = tmp_path / "wfo.json"
+        _write_wfo(
+            wfo_path, verdict="PASS",
+            folds=[{"is_window": ["2026-04-20", "2026-05-10"], "oos_window": ["2026-01-01", "2026-01-05"]}],
+        )
+        gate = WfoGate(store, accept_warning=False)
+        with pytest.raises(WindowOverlapsReservedOos):
+            gate.evaluate(_ctx(minted_yaml_sha256=_MINTED_HASH), wfo_json_path=str(wfo_path))
+
+    def test_malformed_fold_is_engine_error_not_silently_skipped(self, tmp_path):
+        """Finding D (judgment day round 2 de fix -- WARNING): un fold que
+        no es un objeto se rehusa con `ENGINE_ERROR` -- antes se SALTEABA
+        en silencio (`continue`), asimetrico con la convencion fail-closed
+        del resto del paquete: un `wfo.json` con folds de forma invalida
+        bypaseaba el guard per-fold mientras su veredicto seguia
+        consumiendose."""
+        db_path, store = _make_store(tmp_path)
+        _seed_campaign(db_path, "camp1")
+        wfo_path = tmp_path / "wfo.json"
+        _write_wfo(wfo_path, verdict="PASS", folds=["not-a-dict"])
+        gate = WfoGate(store, accept_warning=False)
+        result = gate.evaluate(_ctx(minted_yaml_sha256=_MINTED_HASH), wfo_json_path=str(wfo_path))
+        assert result.verdict == Verdict.ENGINE_ERROR
+
+    def test_malformed_fold_window_is_engine_error_not_silently_skipped(self, tmp_path):
+        """Finding D: mismo caso, pero la ventana DENTRO de un fold valido
+        no es una lista de 2 elementos (ej. 1 elemento, o un dict) -- antes
+        tampoco se chequeaba (`if isinstance(window, list) and len(window)
+        == 2:` sin rama `else`), dejando pasar el fold sin validar su
+        ventana."""
+        db_path, store = _make_store(tmp_path)
+        _seed_campaign(db_path, "camp1")
+        wfo_path = tmp_path / "wfo.json"
+        _write_wfo(
+            wfo_path, verdict="PASS",
+            folds=[{"is_window": ["2026-01-01"], "oos_window": ["2026-01-01", "2026-01-05"]}],
+        )
+        gate = WfoGate(store, accept_warning=False)
+        result = gate.evaluate(_ctx(minted_yaml_sha256=_MINTED_HASH), wfo_json_path=str(wfo_path))
+        assert result.verdict == Verdict.ENGINE_ERROR
+
+    def test_disagreement_missing_artifact_is_engine_error(self, tmp_path):
+        db_path, store = _make_store(tmp_path)
+        _seed_campaign(db_path, "camp1")
+        gate = WfoGate(store, accept_warning=False)
+        result = gate.evaluate(_ctx(), wfo_json_path=str(tmp_path / "nope.json"))
+        assert result.verdict == Verdict.ENGINE_ERROR
+
+    def test_content_mismatch_when_minted_but_hash_is_none(self, tmp_path):
+        """Finding D."""
+        db_path, store = _make_store(tmp_path)
+        _seed_campaign(db_path, "camp1")
+        wfo_path = tmp_path / "wfo.json"
+        _write_wfo(wfo_path, verdict="PASS", strategy_yaml_sha256=None)
+        gate = WfoGate(store, accept_warning=False)
+        with pytest.raises(ContentMismatchError):
+            gate.evaluate(_ctx(minted_yaml_sha256=None), wfo_json_path=str(wfo_path))
+
+    def test_content_mismatch_when_minted_but_artifact_has_no_hash(self, tmp_path):
+        db_path, store = _make_store(tmp_path)
+        _seed_campaign(db_path, "camp1")
+        wfo_path = tmp_path / "wfo.json"
+        wfo_path.write_text(json.dumps({
+            "run": {"strategy": _STRATEGY, "date_from": _IS_FROM, "date_to": _IS_TO},
+            "verdict": "PASS", "folds": [],
+        }), encoding="utf-8")
+        gate = WfoGate(store, accept_warning=False)
+        with pytest.raises(ContentMismatchError):
+            gate.evaluate(_ctx(minted_yaml_sha256="deadbeef"), wfo_json_path=str(wfo_path))
+
+
+class TestSensitivityGate:
+    def test_missing_thresholds_refuses(self):
+        gate = SensitivityGate(None)
+        with pytest.raises(ThresholdsNotConfigured):
+            gate.evaluate(_ctx(), robustness_json_path="whatever.json")
+
+    def test_partially_configured_thresholds_refuse(self):
+        gate = SensitivityGate(
+            SensitivityThresholds(
+                bootstrap_pnl_ci_low_min=0.0, mc_p_value_max=0.05,
+                dsr_min=0.5, pbo_max=None,
+            )
+        )
+        with pytest.raises(ThresholdsNotConfigured):
+            gate.evaluate(_ctx(), robustness_json_path="whatever.json")
+
+    def test_fully_configured_deterministic_pass(self, tmp_path):
+        robustness_path = tmp_path / "robustness.json"
+        robustness_path.write_text(json.dumps({
+            "bootstrap": {"pnl_ci_low": 10.0},
+            "montecarlo": {"p_value": 0.01},
+            "overfit_stats": {"dsr": 0.7, "pbo": 0.2},
+            "strategy_yaml_sha256": _MINTED_HASH,
+        }), encoding="utf-8")
+        thresholds = SensitivityThresholds(
+            bootstrap_pnl_ci_low_min=0.0, mc_p_value_max=0.05, dsr_min=0.5, pbo_max=0.3,
+        )
+        gate = SensitivityGate(thresholds)
+        ctx = _ctx(minted_yaml_sha256=_MINTED_HASH)
+        r1 = gate.evaluate(ctx, robustness_json_path=str(robustness_path))
+        r2 = gate.evaluate(ctx, robustness_json_path=str(robustness_path))
+        assert r1.verdict == Verdict.PASS == r2.verdict
+        assert r1.details == r2.details
+
+    def test_any_failed_criterion_dominates(self, tmp_path):
+        robustness_path = tmp_path / "robustness.json"
+        robustness_path.write_text(json.dumps({
+            "bootstrap": {"pnl_ci_low": -5.0},  # fails the bound
+            "montecarlo": {"p_value": 0.01},
+            "overfit_stats": {"dsr": 0.7, "pbo": 0.2},
+            "strategy_yaml_sha256": _MINTED_HASH,
+        }), encoding="utf-8")
+        thresholds = SensitivityThresholds(
+            bootstrap_pnl_ci_low_min=0.0, mc_p_value_max=0.05, dsr_min=0.5, pbo_max=0.3,
+        )
+        gate = SensitivityGate(thresholds)
+        result = gate.evaluate(
+            _ctx(minted_yaml_sha256=_MINTED_HASH), robustness_json_path=str(robustness_path)
+        )
+        assert result.verdict == Verdict.FAIL
+
+    def test_missing_underlying_statistic_is_inconclusive_not_fail(self, tmp_path):
+        robustness_path = tmp_path / "robustness.json"
+        robustness_path.write_text(json.dumps({
+            "bootstrap": {"pnl_ci_low": 10.0},
+            "montecarlo": {"p_value": 0.01},
+            "overfit_stats": {"dsr": None, "pbo": None},  # DSR/PBO not selected
+            "strategy_yaml_sha256": _MINTED_HASH,
+        }), encoding="utf-8")
+        thresholds = SensitivityThresholds(
+            bootstrap_pnl_ci_low_min=0.0, mc_p_value_max=0.05, dsr_min=0.5, pbo_max=0.3,
+        )
+        gate = SensitivityGate(thresholds)
+        result = gate.evaluate(
+            _ctx(minted_yaml_sha256=_MINTED_HASH), robustness_json_path=str(robustness_path)
+        )
+        assert result.verdict == Verdict.INCONCLUSIVE
+
+    def test_engine_error_when_artifact_missing(self, tmp_path):
+        thresholds = SensitivityThresholds(
+            bootstrap_pnl_ci_low_min=0.0, mc_p_value_max=0.05, dsr_min=0.5, pbo_max=0.3,
+        )
+        gate = SensitivityGate(thresholds)
+        result = gate.evaluate(_ctx(), robustness_json_path=str(tmp_path / "nope.json"))
+        assert result.verdict == Verdict.ENGINE_ERROR
+
+    def test_content_mismatch_when_minted_but_hash_is_none(self, tmp_path):
+        """Finding D."""
+        robustness_path = tmp_path / "robustness.json"
+        robustness_path.write_text(json.dumps({
+            "bootstrap": {"pnl_ci_low": 10.0},
+            "montecarlo": {"p_value": 0.01},
+            "overfit_stats": {"dsr": 0.7, "pbo": 0.2},
+        }), encoding="utf-8")
+        thresholds = SensitivityThresholds(
+            bootstrap_pnl_ci_low_min=0.0, mc_p_value_max=0.05, dsr_min=0.5, pbo_max=0.3,
+        )
+        gate = SensitivityGate(thresholds)
+        with pytest.raises(ContentMismatchError):
+            gate.evaluate(
+                _ctx(minted_yaml_sha256=None), robustness_json_path=str(robustness_path)
+            )
+
+    def test_content_mismatch_when_minted_but_artifact_has_no_hash(self, tmp_path):
+        robustness_path = tmp_path / "robustness.json"
+        robustness_path.write_text(json.dumps({
+            "bootstrap": {"pnl_ci_low": 10.0},
+            "montecarlo": {"p_value": 0.01},
+            "overfit_stats": {"dsr": 0.7, "pbo": 0.2},
+        }), encoding="utf-8")
+        thresholds = SensitivityThresholds(
+            bootstrap_pnl_ci_low_min=0.0, mc_p_value_max=0.05, dsr_min=0.5, pbo_max=0.3,
+        )
+        gate = SensitivityGate(thresholds)
+        with pytest.raises(ContentMismatchError):
+            gate.evaluate(
+                _ctx(minted_yaml_sha256="deadbeef"), robustness_json_path=str(robustness_path)
+            )
+
+
+class TestScenariosGate:
+    def test_inconclusive_when_no_receipt_found(self, tmp_path):
+        db_path, store = _make_store(tmp_path)
+        _seed_campaign(db_path, "camp1")
+        gate = ScenariosGate(store, accept_caution=False)
+        result = gate.evaluate(
+            _ctx(minted_yaml_sha256=_MINTED_HASH), results_root=str(tmp_path / "nowhere")
+        )
+        assert result.verdict == Verdict.INCONCLUSIVE
+
+    def test_refuses_when_minted_hash_is_none_even_with_matching_artifact_present(
+        self, tmp_path
+    ):
+        """Finding A (judgment day round 2 de fix -- CRITICAL): la ronda 1
+        quito el `if ctx.minted_yaml_sha256 is not None:` de los otros
+        cinco gates downstream de MINTED pero dejo `ScenariosGate` intacto
+        -- con `strategy_yaml_sha256s=None`, `check_robustness_receipt`
+        desactivaba el content-bind ENTERO, asi que un `scenarios.json` que
+        matcheara SOLO por `meta.strategy` (sin importar su hash) decidia
+        el veredicto. Este test prueba el caso REAL que importa: con
+        `ctx.minted_yaml_sha256=None` Y un artefacto PRESENTE en disco que
+        matchea por nombre de estrategia (incluso con `promotion_gate=
+        ROBUST`, que ANTES hubiera producido `Verdict.PASS`), el gate debe
+        REHUSAR con `ContentMismatchError` -- nunca `INCONCLUSIVE` por
+        ausencia de evidencia (el artefacto SI existe) ni `PASS`."""
+        db_path, store = _make_store(tmp_path)
+        _seed_campaign(db_path, "camp1")
+        results_root = tmp_path / "results"
+        run_dir = results_root / f"scenarios_{_STRATEGY}_20260101"
+        run_dir.mkdir(parents=True)
+        (run_dir / "scenarios.json").write_text(json.dumps({
+            "promotion_gate": "ROBUST",
+            "run": {"date_from": _IS_FROM, "date_to": _IS_TO},
+            "meta": {
+                "strategy": _STRATEGY,
+                "strategy_yaml_sha256": "deadbeef",
+                "generated_at": "2026-01-01T00:00:00Z",
+            },
+        }), encoding="utf-8")
+        gate = ScenariosGate(store, accept_caution=False)
+        ctx = _ctx(now_ms=1767225600000, minted_yaml_sha256=None)
+        with pytest.raises(ContentMismatchError):
+            gate.evaluate(ctx, results_root=str(results_root))
+
+    def test_pass_mirrors_check_robustness_receipt(self, tmp_path):
+        db_path, store = _make_store(tmp_path)
+        _seed_campaign(db_path, "camp1")
+        results_root = tmp_path / "results"
+        run_dir = results_root / f"scenarios_{_STRATEGY}_20260101"
+        run_dir.mkdir(parents=True)
+        (run_dir / "scenarios.json").write_text(json.dumps({
+            "promotion_gate": "ROBUST",
+            "run": {"date_from": _IS_FROM, "date_to": _IS_TO},
+            "meta": {
+                "strategy": _STRATEGY,
+                "strategy_yaml_sha256": "deadbeef",
+                "generated_at": "2026-01-01T00:00:00Z",
+            },
+        }), encoding="utf-8")
+        gate = ScenariosGate(store, accept_caution=False)
+        ctx = _ctx(now_ms=1767225600000, minted_yaml_sha256="deadbeef")  # 2026-01-01T00:00:00Z
+        result = gate.evaluate(ctx, results_root=str(results_root))
+        assert result.verdict == Verdict.PASS
+
+    def test_fail_when_fresh_receipt_rejected(self, tmp_path):
+        db_path, store = _make_store(tmp_path)
+        _seed_campaign(db_path, "camp1")
+        results_root = tmp_path / "results"
+        run_dir = results_root / f"scenarios_{_STRATEGY}_20260101"
+        run_dir.mkdir(parents=True)
+        (run_dir / "scenarios.json").write_text(json.dumps({
+            "promotion_gate": "REJECT",
+            "run": {"date_from": _IS_FROM, "date_to": _IS_TO},
+            "meta": {
+                "strategy": _STRATEGY,
+                "strategy_yaml_sha256": "deadbeef",
+                "generated_at": "2026-01-01T00:00:00Z",
+            },
+        }), encoding="utf-8")
+        gate = ScenariosGate(store, accept_caution=False)
+        ctx = _ctx(now_ms=1767225600000, minted_yaml_sha256="deadbeef")
+        result = gate.evaluate(ctx, results_root=str(results_root))
+        assert result.verdict == Verdict.FAIL
+
+    def test_window_inside_oos_reserve_refused(self, tmp_path):
+        """Finding G (judgment day round de fix -- CRITICAL): un artefacto
+        de scenarios cuya ventana cae ENTERA dentro de la reserva OOS
+        congelada debe rehusarse -- antes, ScenariosGate NUNCA llamaba
+        `assert_window_is_in_sample`, asi que un scenarios.json corrido
+        DENTRO de OOS podia igual satisfacer SCENARIOS_PASSED."""
+        db_path, store = _make_store(tmp_path)
+        _seed_campaign(db_path, "camp1")
+        results_root = tmp_path / "results"
+        run_dir = results_root / f"scenarios_{_STRATEGY}_20260101"
+        run_dir.mkdir(parents=True)
+        (run_dir / "scenarios.json").write_text(json.dumps({
+            "promotion_gate": "ROBUST",
+            "run": {"date_from": _OOS_FROM, "date_to": _OOS_TO},
+            "meta": {
+                "strategy": _STRATEGY,
+                "strategy_yaml_sha256": "deadbeef",
+                "generated_at": "2026-01-01T00:00:00Z",
+            },
+        }), encoding="utf-8")
+        gate = ScenariosGate(store, accept_caution=False)
+        ctx = _ctx(now_ms=1767225600000, minted_yaml_sha256="deadbeef")
+        with pytest.raises(WindowOverlapsReservedOos):
+            gate.evaluate(ctx, results_root=str(results_root))
+
+
+class TestLatencyGate:
+    def test_inconclusive_when_no_receipt_found(self, tmp_path):
+        gate = LatencyGate()
+        result = gate.evaluate(
+            _ctx(minted_yaml_sha256=_MINTED_HASH), results_root=str(tmp_path / "nowhere")
+        )
+        assert result.verdict == Verdict.INCONCLUSIVE
+
+    def test_refuses_when_minted_hash_is_none_even_with_matching_artifact_present(
+        self, tmp_path
+    ):
+        """Finding A (judgment day round 2 de fix -- CRITICAL): espejo del
+        test homonimo de `TestScenariosGate` -- `LatencyGate` tambien
+        envolvia su UNICA llamada a `assert_content_bound` en `if ctx.
+        minted_yaml_sha256 is not None:`, asi que un `summary.json`
+        matcheado SOLO por `meta.strategy` (con `passes_latency_gate=True`,
+        que ANTES hubiera producido `Verdict.PASS`) decidia el veredicto
+        sin importar su hash. Con `ctx.minted_yaml_sha256=None` Y un
+        artefacto PRESENTE que matchea por nombre, el gate debe REHUSAR con
+        `ContentMismatchError`."""
+        results_root = tmp_path / "results" / "latency_stress"
+        run_dir = results_root / f"{_STRATEGY}_20260101_20260201"
+        run_dir.mkdir(parents=True)
+        (run_dir / "summary.json").write_text(json.dumps({
+            "verdict": {"passes_latency_gate": True},
+            "meta": {
+                "strategy": _STRATEGY,
+                "strategy_yaml_sha256": "deadbeef",
+                "generated_at": "2026-01-01T00:00:00Z",
+            },
+        }), encoding="utf-8")
+        gate = LatencyGate()
+        ctx = _ctx(now_ms=1767225600000, minted_yaml_sha256=None)
+        with pytest.raises(ContentMismatchError):
+            gate.evaluate(ctx, results_root=str(results_root))
+
+    def test_pass_when_fresh_passing_receipt_found(self, tmp_path):
+        results_root = tmp_path / "results" / "latency_stress"
+        run_dir = results_root / f"{_STRATEGY}_20260101_20260201"
+        run_dir.mkdir(parents=True)
+        (run_dir / "summary.json").write_text(json.dumps({
+            "verdict": {"passes_latency_gate": True},
+            "meta": {
+                "strategy": _STRATEGY,
+                "strategy_yaml_sha256": "deadbeef",
+                "generated_at": "2026-01-01T00:00:00Z",
+            },
+        }), encoding="utf-8")
+        gate = LatencyGate()
+        ctx = _ctx(now_ms=1767225600000, minted_yaml_sha256="deadbeef")
+        result = gate.evaluate(ctx, results_root=str(results_root))
+        assert result.verdict == Verdict.PASS
+
+    def test_fail_when_matched_receipt_does_not_pass(self, tmp_path):
+        """Finding F (judgment day round 1 de fix -- CRITICAL): `FAIL` es
+        legitimo SOLO para un receipt GENUINAMENTE bindeado (meta-match +
+        content-bind + fresco) que aun asi no pasa `passes_latency_gate`.
+
+        Desde Finding A (judgment day round 2 de fix -- CRITICAL), `ctx.
+        minted_yaml_sha256=None` ahora rehusa el gate ENTERO ANTES de leer
+        ningun receipt (ver `test_refuses_when_minted_hash_is_none_...`
+        arriba) -- asi que este test, que ejercita el camino "GENUINAMENTE
+        bindeado pero no pasa", necesita un hash minteado REAL y un
+        receipt cuyo `meta.strategy_yaml_sha256` coincida con el."""
+        results_root = tmp_path / "results" / "latency_stress"
+        run_dir = results_root / f"{_STRATEGY}_20260101_20260201"
+        run_dir.mkdir(parents=True)
+        (run_dir / "summary.json").write_text(json.dumps({
+            "verdict": {"passes_latency_gate": False},
+            "meta": {
+                "strategy": _STRATEGY,
+                "strategy_yaml_sha256": _MINTED_HASH,
+                "generated_at": "2026-01-01T00:00:00Z",
+            },
+        }), encoding="utf-8")
+        gate = LatencyGate()
+        ctx = _ctx(now_ms=1767225600000, minted_yaml_sha256=_MINTED_HASH)  # 2026-01-01T00:00:00Z
+        result = gate.evaluate(ctx, results_root=str(results_root))
+        assert result.verdict == Verdict.FAIL
+
+    def test_expired_receipt_treated_as_no_evidence(self, tmp_path):
+        """Finding F: un receipt meta-matcheado pero EXPIRADO nunca es
+        evidencia de fallo -- es "no evidencia" (INCONCLUSIVE). Antes,
+        `any_meta_matched` se marcaba con solo el match de nombre y este
+        caso mapeaba (incorrectamente) a FAIL -- el nombre del test ya
+        describia el comportamiento correcto, pero el assert codificaba el
+        defecto."""
+        results_root = tmp_path / "results" / "latency_stress"
+        run_dir = results_root / f"{_STRATEGY}_20260101_20260201"
+        run_dir.mkdir(parents=True)
+        (run_dir / "summary.json").write_text(json.dumps({
+            "verdict": {"passes_latency_gate": True},
+            "meta": {
+                "strategy": _STRATEGY,
+                "strategy_yaml_sha256": "deadbeef",
+                "generated_at": "2020-01-01T00:00:00Z",
+            },
+        }), encoding="utf-8")
+        gate = LatencyGate(max_age_days=30.0)
+        ctx = _ctx(now_ms=1767225600000, minted_yaml_sha256="deadbeef")  # 2026-01-01
+        result = gate.evaluate(ctx, results_root=str(results_root))
+        assert result.verdict == Verdict.INCONCLUSIVE
+
+    def test_fail_when_content_bind_mismatches_never_swallows_wrong_exception(self, tmp_path):
+        """Finding F: un receipt cuyo hash NO coincide con el minteado es
+        "no evidencia" (INCONCLUSIVE), nunca FAIL -- y el mismatch se
+        captura via `ContentMismatchError` especifico, no un `except
+        Exception` desnudo."""
+        results_root = tmp_path / "results" / "latency_stress"
+        run_dir = results_root / f"{_STRATEGY}_20260101_20260201"
+        run_dir.mkdir(parents=True)
+        (run_dir / "summary.json").write_text(json.dumps({
+            "verdict": {"passes_latency_gate": True},
+            "meta": {
+                "strategy": _STRATEGY,
+                "strategy_yaml_sha256": "some-other-hash",
+                "generated_at": "2026-01-01T00:00:00Z",
+            },
+        }), encoding="utf-8")
+        gate = LatencyGate()
+        ctx = _ctx(now_ms=1767225600000, minted_yaml_sha256="deadbeef")
+        result = gate.evaluate(ctx, results_root=str(results_root))
+        assert result.verdict == Verdict.INCONCLUSIVE
+
+
+# ---------------------------------------------------------------------
+# live_gates.py -- APPROVED_FOR_PAPER + PAPER/TESTNET seams.
+# ---------------------------------------------------------------------
+
+
+class TestApprovedForPaperGate:
+    def test_pass_only_when_both_underlying_checks_pass(self, tmp_path):
+        db_path, store = _make_store(tmp_path)
+        _seed_campaign(db_path, "camp1")
+        scenarios_root = tmp_path / "scenarios_results"
+        run_dir = scenarios_root / f"scenarios_{_STRATEGY}_20260101"
+        run_dir.mkdir(parents=True)
+        (run_dir / "scenarios.json").write_text(json.dumps({
+            "promotion_gate": "ROBUST",
+            "run": {"date_from": _IS_FROM, "date_to": _IS_TO},
+            "meta": {
+                "strategy": _STRATEGY, "strategy_yaml_sha256": "deadbeef",
+                "generated_at": "2026-01-01T00:00:00Z",
+            },
+        }), encoding="utf-8")
+
+        latency_root = tmp_path / "latency_results"
+        lat_dir = latency_root / f"{_STRATEGY}_20260101_20260201"
+        lat_dir.mkdir(parents=True)
+        (lat_dir / "summary.json").write_text(json.dumps({
+            "verdict": {"passes_latency_gate": True},
+            "meta": {
+                "strategy": _STRATEGY, "strategy_yaml_sha256": "deadbeef",
+                "generated_at": "2026-01-01T00:00:00Z",
+            },
+        }), encoding="utf-8")
+
+        gate = ApprovedForPaperGate(
+            scenarios_gate=ScenariosGate(store, accept_caution=False),
+            latency_gate=LatencyGate(),
+        )
+        ctx = _ctx(now_ms=1767225600000, minted_yaml_sha256="deadbeef")
+        result = gate.evaluate(
+            ctx, scenarios_results_root=str(scenarios_root), latency_results_root=str(latency_root)
+        )
+        assert result.verdict == Verdict.PASS
+
+    def test_fail_dominates_when_one_side_fails(self, tmp_path):
+        db_path, store = _make_store(tmp_path)
+        _seed_campaign(db_path, "camp1")
+        scenarios_root = tmp_path / "scenarios_results"
+        run_dir = scenarios_root / f"scenarios_{_STRATEGY}_20260101"
+        run_dir.mkdir(parents=True)
+        (run_dir / "scenarios.json").write_text(json.dumps({
+            "promotion_gate": "REJECT",
+            "run": {"date_from": _IS_FROM, "date_to": _IS_TO},
+            "meta": {
+                "strategy": _STRATEGY, "strategy_yaml_sha256": "deadbeef",
+                "generated_at": "2026-01-01T00:00:00Z",
+            },
+        }), encoding="utf-8")
+
+        latency_root = tmp_path / "latency_results_empty"
+
+        gate = ApprovedForPaperGate(
+            scenarios_gate=ScenariosGate(store, accept_caution=False),
+            latency_gate=LatencyGate(),
+        )
+        ctx = _ctx(now_ms=1767225600000, minted_yaml_sha256="deadbeef")
+        result = gate.evaluate(
+            ctx, scenarios_results_root=str(scenarios_root), latency_results_root=str(latency_root)
+        )
+        assert result.verdict == Verdict.FAIL
+
+    def test_inconclusive_when_neither_side_has_evidence(self, tmp_path):
+        db_path, store = _make_store(tmp_path)
+        _seed_campaign(db_path, "camp1")
+        gate = ApprovedForPaperGate(
+            scenarios_gate=ScenariosGate(store, accept_caution=False),
+            latency_gate=LatencyGate(),
+        )
+        # Finding A (judgment day round 2 de fix): ambos sub-gates son
+        # downstream de MINTED -- `_ctx()` (hash `None`) ahora rehusa
+        # ANTES de escanear disco, asi que este test (que ejercita "ningun
+        # lado tiene evidencia" con un hash minteado REAL) necesita
+        # `minted_yaml_sha256` explicito.
+        result = gate.evaluate(
+            _ctx(minted_yaml_sha256=_MINTED_HASH),
+            scenarios_results_root=str(tmp_path / "nope1"),
+            latency_results_root=str(tmp_path / "nope2"),
+        )
+        assert result.verdict == Verdict.INCONCLUSIVE
+
+
+class TestPaperTestnetSeams:
+    def test_paper_passed_refuses_unconditionally(self):
+        with pytest.raises(GateContractNotDefined):
+            PaperParityGate().evaluate(_ctx())
+
+    def test_testnet_passed_refuses_unconditionally(self):
+        with pytest.raises(GateContractNotDefined):
+            TestnetEvidenceGate().evaluate(_ctx())

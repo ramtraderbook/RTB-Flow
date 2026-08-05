@@ -59,14 +59,16 @@ Repo rules: never build after changes; no `Co-Authored-By`; conventional commits
       round de fixes; ahora 56 tras sumar cobertura para los Findings
       A/B/C/D/E/F/G/J).
 
-## Phase 3 (DEFERRED): Read-Only Gates
+## Phase 3: Read-Only Gates
 
-- [ ] 3.1 `campaign/gates/{__init__,base}.py` — `Gate` protocol, discovery/content-bind (mirror `robustness_gate.py::check_robustness_receipt`).
-- [ ] 3.2 `campaign/gates/backtest_gates.py` — SMOKE/CRIBADO/REPLAY/OOS, `metrics.json` parsing, ENGINE_ERROR rule.
-- [ ] 3.3 `campaign/gates/analysis_gates.py` — WFO/SENSITIVITY (`SensitivityThresholds` fail-closed seam)/SCENARIOS/LATENCY.
-- [ ] 3.4 `campaign/gates/live_gates.py` — `APPROVED_FOR_PAPER` (+ `GateContractNotDefined` seams for PAPER/TESTNET).
-- [ ] 3.5 `store.py` OOS methods: `reveal_oos_window()` (insert-as-reveal), one-shot verdict bind, `assert_window_is_in_sample()`.
-- [ ] 3.6 `backend_nautilus/tests/{test_campaign_gate_verdicts,test_campaign_oos_one_look}.py`.
+- [x] 3.1 `campaign/gates/{__init__,base}.py` — `Gate` protocol, discovery/content-bind (mirror `robustness_gate.py::check_robustness_receipt`).
+- [x] 3.2 `campaign/gates/backtest_gates.py` — SMOKE/CRIBADO/REPLAY/OOS, `metrics.json` parsing, ENGINE_ERROR rule.
+- [x] 3.3 `campaign/gates/analysis_gates.py` — WFO/SENSITIVITY (`SensitivityThresholds` fail-closed seam)/SCENARIOS/LATENCY.
+- [x] 3.4 `campaign/gates/live_gates.py` — `APPROVED_FOR_PAPER` (+ `GateContractNotDefined` seams for PAPER/TESTNET).
+- [x] 3.5 `store.py` OOS methods: `reveal_oos_window()` (insert-as-reveal), one-shot verdict bind (`bind_oos_verdict`), `get_oos_status()`, `get_in_sample_window()`, `assert_window_is_in_sample()`.
+- [x] 3.6 `backend_nautilus/tests/{test_campaign_gate_verdicts,test_campaign_oos_one_look}.py` — 74 tests.
+
+**Known, disclosed limitation (verified empirically, not invented):** `metrics.json` (`run_backtest_nautilus.py`) and `wfo.json` (`run_wfo_nautilus.py`) NEVER stamp `strategy_yaml_sha256` today (grep: zero matches) — the campaign-gate-contract content-bind rule, applied literally and correctly, makes `CRIBADO_PASSED`/`REPLAY_PASSED`/`OOS_PASSED`/`WFO_PASSED` structurally refuse (`ContentMismatchError`) against any real artifact those two CLIs produce today, once a candidate is `MINTED`. This mirrors the `SENSITIVITY_PASSED` fail-closed-seam pattern deliberately — the gates are structurally correct and fully tested, but practically inert until `scripts/run_backtest_nautilus.py`/`scripts/run_wfo_nautilus.py` are extended to stamp the hash (out of scope for this slice — modifying those scripts is outside `campaign/gates/`). `SCENARIOS_PASSED`/`LATENCY_PASSED`/`APPROVED_FOR_PAPER` are unaffected (their CLIs already stamp the field).
 
 ## Phase 4 (DEFERRED): Driver
 
