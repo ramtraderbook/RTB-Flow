@@ -12,6 +12,7 @@ import pytest
 from backend_nautilus.campaign import machine
 from backend_nautilus.campaign.contracts import GateResult, Verdict
 from backend_nautilus.campaign.errors import (
+    ApprovedParametersStale,
     CampaignNotFound,
     CandidateNotFound,
     CorruptPersistedState,
@@ -45,13 +46,14 @@ def _seed_candidate(
     state: str,
     *,
     owner_approval_ts_ms: int | None = None,
+    approved_params_sha256: str | None = None,
 ) -> None:
     con = sqlite3.connect(db_path)
     con.execute(
         "INSERT INTO campaign_candidates (candidate_id, campaign_id, state, "
-        "owner_approval_ts_ms, created_at_ms, updated_at_ms) VALUES "
-        "(?, ?, ?, ?, 0, 0)",
-        (candidate_id, campaign_id, state, owner_approval_ts_ms),
+        "owner_approval_ts_ms, approved_params_sha256, created_at_ms, "
+        "updated_at_ms) VALUES (?, ?, ?, ?, ?, 0, 0)",
+        (candidate_id, campaign_id, state, owner_approval_ts_ms, approved_params_sha256),
     )
     con.commit()
     con.close()
@@ -226,6 +228,7 @@ def test_mint_precondition_failure_wins_over_stale_snapshot(tmp_path):
             store, campaign_id="camp1", candidate_id="cand1",
             from_state=CampaignState.SEMANTIC_VERIFIED,
             yaml_bytes=b"strategy: fake",
+            params_sha256="doesnotmatteryet",
             ts_ms=2, actor="owner",
         )
     store.close()
@@ -233,35 +236,64 @@ def test_mint_precondition_failure_wins_over_stale_snapshot(tmp_path):
 
 
 def test_mint_stale_cas_is_the_last_guard_to_fire(tmp_path):
-    """Mismo escenario de arriba, pero CON `owner_approval_ts_ms` presente:
-    ahora G5 pasa y G6 (CAS) es quien finalmente rechaza -- `StaleStateError`,
-    ultimo guard en la cadena."""
+    """Mismo escenario de arriba, pero CON `owner_approval_ts_ms`/
+    `approved_params_sha256` presentes Y matcheando el hash que se le pasa a
+    `mint()`: ambas mitades de G5 pasan (Finding A) y G6 (CAS) es quien
+    finalmente rechaza -- `StaleStateError`, ultimo guard en la cadena."""
     db_path, store = _make_store(tmp_path, "g6_last.db")
     _seed_campaign(db_path, "camp1")
     _seed_candidate(
-        db_path, "camp1", "cand1", "MINTED", owner_approval_ts_ms=999,
+        db_path, "camp1", "cand1", "MINTED",
+        owner_approval_ts_ms=999, approved_params_sha256="deadbeefparams",
     )
     with pytest.raises(StaleStateError):
         machine.mint(
             store, campaign_id="camp1", candidate_id="cand1",
             from_state=CampaignState.SEMANTIC_VERIFIED,
             yaml_bytes=b"strategy: fake",
+            params_sha256="deadbeefparams",
             ts_ms=2, actor="owner",
         )
     store.close()
     assert _row_state(db_path, "cand1") == "MINTED"  # sin overwrite
 
 
+def test_mint_refuses_when_params_hash_does_not_match_approved(tmp_path):
+    """Finding A, judgment day round 1 -- CRITICAL: `owner_approval_ts_ms`
+    presente Y `approved_params_sha256` presente, pero el `params_sha256`
+    que se le pasa a `mint()` NO coincide (la propuesta se reviso despues de
+    aprobar) -- `ApprovedParametersStale`, parte de G5, gana sobre G6 igual
+    que `OwnerApprovalMissing`."""
+    db_path, store = _make_store(tmp_path, "g5b_stale_params.db")
+    _seed_campaign(db_path, "camp1")
+    _seed_candidate(
+        db_path, "camp1", "cand1", "SEMANTIC_VERIFIED",
+        owner_approval_ts_ms=999, approved_params_sha256="approved_v1_hash",
+    )
+    with pytest.raises(ApprovedParametersStale):
+        machine.mint(
+            store, campaign_id="camp1", candidate_id="cand1",
+            from_state=CampaignState.SEMANTIC_VERIFIED,
+            yaml_bytes=b"strategy: fake",
+            params_sha256="revised_v2_hash",
+            ts_ms=2, actor="owner",
+        )
+    store.close()
+    assert _row_state(db_path, "cand1") == "SEMANTIC_VERIFIED"  # sin avance
+
+
 def test_mint_success_stamps_sha256_and_transitions(tmp_path):
     db_path, store = _make_store(tmp_path, "mint_ok.db")
     _seed_campaign(db_path, "camp1")
     _seed_candidate(
-        db_path, "camp1", "cand1", "SEMANTIC_VERIFIED", owner_approval_ts_ms=999,
+        db_path, "camp1", "cand1", "SEMANTIC_VERIFIED",
+        owner_approval_ts_ms=999, approved_params_sha256="deadbeefparams",
     )
     yaml_sha256 = machine.mint(
         store, campaign_id="camp1", candidate_id="cand1",
         from_state=CampaignState.SEMANTIC_VERIFIED,
         yaml_bytes=b"strategy: fake",
+        params_sha256="deadbeefparams",
         ts_ms=5, actor="owner",
     )
     store.close()

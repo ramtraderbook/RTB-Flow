@@ -5,8 +5,10 @@
 The owner's normalized brief must become a validated, verified, and frozen
 strategy YAML before any evaluation gate ever runs against it. This is a
 NEW capability — full spec, no prior behavior to modify. It is
-assistant-driven (Claude authors the `StrategyDesign` and YAML from the
-brief), explicitly NOT Generator-driven (the LLM Generator remains a
+assistant-driven (Claude authors the strategy YAML directly from the brief
+-- there is no intermediate `StrategyDesign` type anywhere in the codebase;
+see the `GENERATED` requirement below), explicitly NOT Generator-driven (the
+LLM Generator remains a
 separate, unrelated tool). It governs the `StrategyBrief` input contract,
 the `IDEA -> GENERATED -> STATIC_VALIDATED -> SMOKE_PASSED ->
 SEMANTIC_VERIFIED -> MINTED` sub-chain, the owner's pre-mint parameter
@@ -212,7 +214,7 @@ matching approval record when §7 was originally empty.
 - GIVEN a `SEMANTIC_VERIFIED` candidate whose brief §7 was submitted empty
   and whose inferred parameter space has not yet been approved
 - WHEN the minting step is attempted
-- THEN it refuses with `ApprovalMissingError` and the candidate stays at
+- THEN it refuses with `OwnerApprovalMissing` and the candidate stays at
   `SEMANTIC_VERIFIED`
 
 #### Scenario: Approval matching the current proposal unblocks minting

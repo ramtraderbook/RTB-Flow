@@ -122,15 +122,17 @@ def _run_scripted_sequence(db_path: str) -> None:
         ts_ms=5100,
     )
     # Checkpoint de aprobacion del owner: `mint()` exige `owner_approval_
-    # ts_ms` persistido (G5, `OwnerApprovalMissing`) pero este slice todavia
-    # no expone un entrypoint dedicado para setearlo (ver docstring de
-    # `mint()`) -- se escribe directo por SQL con un LITERAL hardcodeado,
-    # igual de deterministico que cualquier otro paso de esta secuencia.
+    # ts_ms` Y `approved_params_sha256` persistidos (G5, `OwnerApprovalMissing`
+    # + `ApprovedParametersStale`, Finding A judgment day round 1). Existe un
+    # entrypoint dedicado para setearlo (`authoring.approve_parameters()`,
+    # slice P2) -- este test lo escribe directo por SQL con LITERALES
+    # hardcodeados a proposito, para ejercitar el determinismo del propio
+    # `mint()` sin acoplarse a ese entrypoint.
     con = sqlite3.connect(db_path)
     con.execute(
-        "UPDATE campaign_candidates SET owner_approval_ts_ms = ? "
-        "WHERE candidate_id = 'cand1'",
-        (5500,),
+        "UPDATE campaign_candidates SET owner_approval_ts_ms = ?, "
+        "approved_params_sha256 = ? WHERE candidate_id = 'cand1'",
+        (5500, "deterministic_params_hash"),
     )
     con.commit()
     con.close()
@@ -138,6 +140,7 @@ def _run_scripted_sequence(db_path: str) -> None:
         store, campaign_id="camp1", candidate_id="cand1",
         from_state=CampaignState.SEMANTIC_VERIFIED,
         yaml_bytes=b"strategy: v1 fake",
+        params_sha256="deterministic_params_hash",
         ts_ms=6000, actor="owner",
     )
     machine.transition(

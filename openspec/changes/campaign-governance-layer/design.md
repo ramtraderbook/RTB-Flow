@@ -24,8 +24,10 @@ tablas en `rtbflow.db`. Sin reloj: todo timestamp lo provee el caller
 ```
 backend_nautilus/campaign/
 ├── __init__.py        # vacío (sin re-exports: nadie externo importa la capa)
-├── contracts.py       # SOLO stdlib: States, StrategyBrief, StrategyDesign,
-│                      #   GateResult, Verdict, taxonomía de errores
+├── contracts.py       # SOLO stdlib: GateResult, Verdict, GATE_TARGETS
+│                      #   (States vive en states.py; StrategyBrief en
+│                      #   authoring.py -- ver correccion judgment day
+│                      #   round 1, Finding I, mas abajo)
 ├── schema.py          # SOLO stdlib: DDL (CREATE TABLE IF NOT EXISTS) +
 │                      #   *_ADDED_COLUMNS (fuente única, ver D-6)
 ├── store.py           # sqlite3 síncrono: CampaignStore (CAS, log, OOS looks)
@@ -266,7 +268,10 @@ CREATE TABLE IF NOT EXISTS campaign_candidates (
     campaign_id TEXT NOT NULL,
     state TEXT NOT NULL,                -- cadena 17 + CANDIDATE_REJECTED
     yaml_path TEXT, yaml_sha256 TEXT,   -- sha estampado en mint(), inmutable
-    design_json TEXT, params_json TEXT, -- StrategyDesign / rango+step inferidos
+    design_json TEXT, params_json TEXT, -- design_json: sin tipo StrategyDesign
+                                          -- concreto en el codigo (ver D-7 paso 2,
+                                          -- correccion round 1 Finding I); params_json:
+                                          -- rango+step inferidos
     acceptance_examples_sha256 TEXT,
     owner_approval_ts_ms INTEGER,       -- checkpoint pre-MINTED
     created_at_ms INTEGER NOT NULL, updated_at_ms INTEGER NOT NULL
@@ -314,10 +319,29 @@ Flujo (todos los pasos persisten en las tablas; identificadores en inglés):
    `SUPPORTED_SYMBOLS = frozenset({"BTCUSDT"})`) e `InvalidWindowsError`
    (solape/orden IS-OOS). El echo devuelve AMBAS ventanas congeladas
    (confirmación al owner). Candidato nace `IDEA`.
-2. `GENERATED`: el asistente autorea `StrategyDesign` (tesis, indicadores +
-   keys del registry, mapping de condiciones, parámetros dados o inferidos
-   rango+step) → YAML en `backend/signals/strategies/` + 
-   `acceptance_examples.json` al lado. Transición genérica (no gate-owned).
+2. `GENERATED`: el asistente autorea el diseño (tesis, indicadores + keys
+   del registry, mapping de condiciones, parámetros dados o inferidos
+   rango+step) directamente como YAML en `backend/signals/strategies/` +
+   `acceptance_examples.json` al lado. **Corrección judgment day round 1,
+   Finding I**: no existe ningún tipo `StrategyDesign` concreto en el
+   código — la referencia original de este documento era aspiracional; el
+   asistente autorea el YAML de texto directamente desde el brief, sin un
+   dataclass estructurado intermedio. Transición genérica (no gate-owned).
+   **Honestidad, misma Finding I**: en este slice, ningún código persiste
+   `yaml_path`/`yaml_sha256`/`design_json` en el momento de esta
+   transición — esas columnas solo se escriben en `MINTED` (`machine.
+   mint()`). Un candidato PUEDE alcanzar `GENERATED` sin que exista
+   evidencia verificable en la fila de que el YAML/`acceptance_examples.
+   json` realmente se generaron; el estado se ve gobernado pero, hasta que
+   un slice futuro grabe esa evidencia en `GENERATED`, es pure confianza
+   de proceso (el YAML SÍ se content-bindea recién en `MINTED` vía sha256,
+   y `SEMANTIC_VERIFIED` SÍ exige `acceptance_examples.json` con su propio
+   hash — pero nada ata esos artefactos a la fila en el momento exacto de
+   `GENERATED`). Deliberadamente NO implementado en el round de fixes de
+   judgment day (cambiaría el entrypoint genérico `transition()` compartido
+   por ambos targets permitidos, con impacto en tests fuera del alcance
+   confirmado) — queda como deuda documentada, no como comportamiento
+   oculto.
 3. `STATIC_VALIDATED`: `StaticValidationGate` invoca el validador EXISTENTE
    R01-R08+RA01 (`backend/signals/semantic_validator.py`, standalone :1-8) +
    el sintáctico. Errores ⇒ FAIL.

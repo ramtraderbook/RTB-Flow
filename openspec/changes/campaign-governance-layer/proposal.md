@@ -28,9 +28,10 @@ content-bindeado y no re-gastable, desde la idea hasta la aprobación.
   entrega un `StrategyBrief` normalizado (8 secciones: mercado, direcciones,
   capital de referencia, sizing, ejecución, ventana de backtest in-sample +
   out-of-sample RESERVADO, parámetros opcionalmente vacíos, lógica en lenguaje
-  natural). El asistente (Claude) autorea el `StrategyDesign` y el YAML con
-  ejemplos de aceptación. El LLM Generator queda como herramienta separada y no
-  relacionada.
+  natural). El asistente (Claude) autorea el YAML directamente (sin un tipo
+  `StrategyDesign` intermedio — no existe ese tipo en el código, ver
+  Corrección abajo) con ejemplos de aceptación. El LLM Generator queda como
+  herramienta separada y no relacionada.
 - `StrategyBrief.symbol` VALIDA fail-closed contra el set de símbolos soportados.
   RTB-Flow es hoy **BTCUSDT-only** (CLAUDE.md § "Limitaciones Conocidas": cache
   Cribado solo BTCUSDT, multi-symbol no implementado). Un brief `EURUSD/H1`
@@ -69,10 +70,11 @@ content-bindeado y no re-gastable, desde la idea hasta la aprobación.
 ### New Capabilities
 
 - `campaign-authoring`: contrato de input `StrategyBrief` (8 secciones, symbol
-  fail-closed, ventanas congeladas al crear campaña), pipeline brief →
-  `StrategyDesign` → YAML + ejemplos de aceptación, inferencia de parámetros
-  (rango + step) cuando §7 viene vacío, checkpoint de aprobación del owner antes
-  de `MINTED`, y minting content-addressed (sha256).
+  fail-closed, ventanas congeladas al crear campaña), pipeline brief → YAML +
+  ejemplos de aceptación (sin tipo `StrategyDesign` intermedio — no existe ese
+  tipo en el código), inferencia de parámetros (rango + step) cuando §7 viene
+  vacío, checkpoint de aprobación del owner antes de `MINTED`, y minting
+  content-addressed (sha256).
 - `campaign-lifecycle`: máquina de estados por candidato — `transition()` fail-closed
   con guards ordenados, CAS UPDATE (`WHERE id=? AND state=? AND campaign_id=?` con
   error de stale-state, nunca overwrite silencioso), `transition_log` append-only en
@@ -178,7 +180,7 @@ Forma uniforme que todo gate de evaluación implementa (solo lectura, cero cómp
 | Slice | Contenido | Mergeable/útil por sí solo |
 |---|---|---|
 | P1 | Estados + máquina + storage (tablas, CAS, transition_log, write-once, ventanas congeladas) + tests | Sí — ciclo de vida operable a mano registrando veredictos |
-| P2 | Front-end de authoring: `StrategyBrief` (validación symbol fail-closed) → `StrategyDesign` → YAML + validación estática + smoke + semantic verify + checkpoint + mint | Sí — produce candidatos MINTED aunque los gates de evaluación aún no existan |
+| P2 | Front-end de authoring: `StrategyBrief` (validación symbol fail-closed) → YAML (sin tipo `StrategyDesign` intermedio) + validación estática + smoke + semantic verify + checkpoint + mint | Sí — produce candidatos MINTED aunque los gates de evaluación aún no existan |
 | P3 | Gates de evaluación de solo-lectura (incl. veredicto robustness + gate OOS) + tests | Sí — gates invocables desde CLI/tests sin driver |
 | P4 | Driver (JobManager + persistencia de resultados) | Sí — campaña end-to-end hasta `APPROVED_FOR_PAPER` |
 | P5 | Superficie API/reporting (read path fail-closed, reporte de run) + fix doc CLAUDE.md | Sí — lectura para el operador |

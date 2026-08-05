@@ -48,12 +48,16 @@ Repo rules: never build after changes; no `Co-Authored-By`; conventional commits
 - [x] 1.15 `backend/tests/test_campaign_schema_migration.py` — aiosqlite creates the 5 tables via `database.py::_create_tables()`; idempotent re-connect; pre-existing tables (`signal_history`, `backtest_runs`) untouched; aiosqlite-write/sqlite3-read round-trip identically; cross-runtime CAS race (aiosqlite writer vs. `CampaignStore` sqlite3 writer) resolves to exactly one winner.
 - [x] 1.9b (added, not in original list) `backend_nautilus/tests/test_campaign_contracts_and_errors.py` — driving tests for `contracts.py` (task 1.4: `Verdict` 4 members, `GateResult` frozen, `GATE_TARGETS` 14 entries + immutable) and `errors.py` (task 1.3: common `CampaignError` base, `PreconditionFailed` subclass hierarchy) — strict-TDD requires a test for every production module in this slice.
 
-## Phase 2 (DEFERRED): Strategy Authoring Front-End
+## Phase 2: Strategy Authoring Front-End
 
-- [ ] 2.1 `campaign/authoring.py` — `StrategyBrief` (symbol fail-closed, IS/OOS window validation), `create_campaign()` (echoes frozen windows), `approve_parameters()`.
-- [ ] 2.2 `StaticValidationGate` wiring to existing `backend/signals/semantic_validator.py` (R01-R08+RA01).
-- [ ] 2.3 `acceptance_examples.json` contract + reproduction check for `SEMANTIC_VERIFIED`.
-- [ ] 2.4 `backend_nautilus/tests/test_campaign_authoring.py`.
+- [x] 2.1 `campaign/authoring.py` — `StrategyBrief` (symbol fail-closed, IS/OOS window validation), `create_campaign()` (echoes frozen windows), `approve_parameters()`.
+- [x] 2.2 `StaticValidationGate` wiring to existing `backend/signals/semantic_validator.py` (R01-R08+RA01) — via dependency-inversion seam (`StaticValidatorProtocol` in `campaign/authoring.py`) + composition-root adapter `backend/signals/campaign_static_validation_adapter.py` (outside `campaign/`, the only module importing both sides).
+- [x] 2.3 `acceptance_examples.json` contract + reproduction check for `SEMANTIC_VERIFIED` — schema/content-bind/pass-fail rule defined in `campaign/authoring.py` (`load_acceptance_examples`, `SemanticVerificationGate`); reproduction runner is an injected seam (`ReproductionRunnerProtocol`), the actual engine invocation is Phase 3/4 driver work, deferred.
+- [x] 2.4 `backend_nautilus/tests/test_campaign_authoring.py` — 56 tests
+      (corrección judgment day round 1, Finding J: la cifra original de
+      "40 tests" era falsa — `rg 'def test_'` contaba 32 antes de este
+      round de fixes; ahora 56 tras sumar cobertura para los Findings
+      A/B/C/D/E/F/G/J).
 
 ## Phase 3 (DEFERRED): Read-Only Gates
 

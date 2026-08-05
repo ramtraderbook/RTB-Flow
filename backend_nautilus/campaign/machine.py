@@ -41,6 +41,7 @@ import json
 
 from backend_nautilus.campaign.contracts import GATE_TARGETS, GateResult, Verdict
 from backend_nautilus.campaign.errors import (
+    ApprovedParametersStale,
     CampaignNotFound,
     CandidateNotFound,
     CorruptPersistedState,
@@ -304,24 +305,41 @@ def mint(
     candidate_id: str,
     from_state: CampaignState,
     yaml_bytes: bytes,
+    params_sha256: str,
     ts_ms: int,
     actor: str,
     reason: str | None = None,
 ) -> str:
     """Entrypoint dedicado de `MINTED` (design.md D-3/D-7): minting no es
     una evaluacion (sin `GateResult`) -- su evidencia es el checkpoint de
-    aprobacion del owner (`owner_approval_ts_ms`) mas el hash del YAML
-    congelado en la MISMA transaccion que la transicion. `yaml_bytes` los
-    lee y provee el CALLER (p.ej. `authoring.py`, fuera de este slice) --
-    este modulo solo computa el sha256 (calculo puro, nunca I/O de
-    artefactos, ver la regla de imports del docstring de modulo).
+    aprobacion del owner (`owner_approval_ts_ms` + `approved_params_sha256`)
+    mas el hash del YAML congelado en la MISMA transaccion que la
+    transicion. `yaml_bytes` los lee y provee el CALLER (p.ej.
+    `authoring.py`, fuera de este slice) -- este modulo solo computa el
+    sha256 (calculo puro, nunca I/O de artefactos, ver la regla de imports
+    del docstring de modulo).
+
+    `params_sha256` (Finding A, judgment day round 1 -- CRITICAL) es el hash
+    de contenido (`authoring.compute_params_sha256()`) del espacio de
+    parametros REALMENTE embebido en el YAML que `yaml_bytes` representa --
+    OBLIGATORIO, sin default, igual que `yaml_bytes`. Antes, `mint()` nunca
+    leia `params_json` en absoluto: el checkpoint del owner
+    (`owner_approval_ts_ms`) era "presence-only", nunca atado al contenido
+    especifico de la propuesta que aprobaba, asi que una aprobacion sobre un
+    espacio V1 seguia "satisfaciendo" el mint de un espacio V2
+    silenciosamente revisado despues. Este modulo NO parsea JSON (regla de
+    imports: stdlib puro, sin logica de parseo de propuestas) -- solo
+    compara el hash recibido contra `approved_params_sha256` persistido,
+    caracter por caracter.
 
     Guards G1->G2->G3->G5->G6: identidad, arista legal (`from_state` es el
-    snapshot que el caller cree vigente, igual que `transition()`), la
-    precondicion `OwnerApprovalMissing` (G5) SIEMPRE se evalua antes del CAS
-    (G6) -- gana incluso si el snapshot tambien resultaria obsoleto (spec
-    "A target precondition failure wins over a stale snapshot"). Devuelve
-    el `yaml_sha256` recien estampado.
+    snapshot que el caller cree vigente, igual que `transition()`), las DOS
+    precondiciones de G5 -- `OwnerApprovalMissing` (existe una aprobacion) Y
+    `ApprovedParametersStale` (esa aprobacion es de ESTE contenido, Finding
+    A) -- SIEMPRE se evaluan antes del CAS (G6), en ese orden, y ganan
+    incluso si el snapshot tambien resultaria obsoleto (spec "A target
+    precondition failure wins over a stale snapshot"). Devuelve el
+    `yaml_sha256` recien estampado.
     """
     candidate_row = _guard_identity(store, campaign_id, candidate_id)
     _guard_legal_edge(from_state, CampaignState.MINTED)
@@ -329,6 +347,16 @@ def mint(
         raise OwnerApprovalMissing(
             f"candidate_id={candidate_id!r} no tiene owner_approval_ts_ms "
             f"registrado -- checkpoint pre-MINTED pendiente"
+        )
+    approved_params_sha256 = candidate_row["approved_params_sha256"]
+    if approved_params_sha256 is None or approved_params_sha256 != params_sha256:
+        raise ApprovedParametersStale(
+            f"candidate_id={candidate_id!r}: el espacio de parametros que se "
+            f"esta por mintear (params_sha256={params_sha256!r}) no "
+            f"coincide con el aprobado por el owner (approved_params_sha256="
+            f"{approved_params_sha256!r}) -- la aprobacion quedo obsoleta "
+            f"(la propuesta se reviso despues de aprobar, o nunca se aprobo "
+            f"el espacio actual); rehusado antes de tocar el CAS de estado"
         )
     yaml_sha256 = hashlib.sha256(yaml_bytes).hexdigest()
     store.mint_candidate(

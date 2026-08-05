@@ -99,11 +99,24 @@ CAMPAIGN_TABLES_DDL: tuple[str, ...] = (
     CREATE_CAMPAIGN_OOS_LOOKS,
 )
 
-# Mapas aditivos vacios (convencion `_reconcile_columns`, ver docstring de
-# modulo). Cualquier columna nueva futura se declara aca, nunca en el
-# `CREATE TABLE` de una tabla ya en produccion.
+# Mapas aditivos (convencion `_reconcile_columns`, ver docstring de modulo).
+# Cualquier columna nueva futura se declara aca, nunca en el `CREATE TABLE`
+# de una tabla ya en produccion.
 CAMPAIGNS_ADDED_COLUMNS: dict[str, str] = {}
-CAMPAIGN_CANDIDATES_ADDED_COLUMNS: dict[str, str] = {}
+
+# `approved_params_sha256` (judgment day round 1, Finding A -- CRITICAL):
+# hash de contenido del espacio de parametros que el owner efectivamente
+# aprobo (estampado por `CampaignStore.approve_parameters()` y por
+# `CampaignStore.create_campaign()` en el atajo de auto-aprobacion cuando el
+# brief trae la seccion (7) no vacia). `machine.mint()` lo compara contra el
+# hash del espacio de parametros que el caller declara estar minteando --
+# antes, `mint()` no leia `params_json` en absoluto, asi que el checkpoint
+# del owner quedaba "presence-only" y nunca atado al contenido especifico
+# que aprobaba (spec `strategy-authoring-frontend`, escenario "Approval
+# bound to a stale proposal does not unblock a changed one").
+CAMPAIGN_CANDIDATES_ADDED_COLUMNS: dict[str, str] = {
+    "approved_params_sha256": "TEXT",
+}
 CAMPAIGN_TRANSITIONS_ADDED_COLUMNS: dict[str, str] = {}
 CAMPAIGN_GATE_RESULTS_ADDED_COLUMNS: dict[str, str] = {}
 CAMPAIGN_OOS_LOOKS_ADDED_COLUMNS: dict[str, str] = {}

@@ -66,13 +66,14 @@ def _seed_campaign(db_path: str, campaign_id: str) -> None:
 def _seed_candidate(
     db_path: str, campaign_id: str, candidate_id: str, state: str,
     owner_approval_ts_ms: int | None = None,
+    approved_params_sha256: str | None = None,
 ) -> None:
     con = sqlite3.connect(db_path)
     con.execute(
         "INSERT INTO campaign_candidates (candidate_id, campaign_id, state, "
-        "owner_approval_ts_ms, created_at_ms, updated_at_ms) VALUES "
-        "(?, ?, ?, ?, 0, 0)",
-        (candidate_id, campaign_id, state, owner_approval_ts_ms),
+        "owner_approval_ts_ms, approved_params_sha256, created_at_ms, "
+        "updated_at_ms) VALUES (?, ?, ?, ?, ?, 0, 0)",
+        (candidate_id, campaign_id, state, owner_approval_ts_ms, approved_params_sha256),
     )
     con.commit()
     con.close()
@@ -338,7 +339,8 @@ def test_mint_fault_before_log_insert_rolls_back_state_and_hash(tmp_path):
     db_path, store = _make_store(tmp_path, "mint_fault.db")
     _seed_campaign(db_path, "camp1")
     _seed_candidate(
-        db_path, "camp1", "cand1", "SEMANTIC_VERIFIED", owner_approval_ts_ms=999,
+        db_path, "camp1", "cand1", "SEMANTIC_VERIFIED",
+        owner_approval_ts_ms=999, approved_params_sha256="paramshash",
     )
 
     wrapper = _FailOnSqlSubstringConn(store._conn, "INSERT INTO campaign_transitions")
@@ -349,6 +351,7 @@ def test_mint_fault_before_log_insert_rolls_back_state_and_hash(tmp_path):
             store, campaign_id="camp1", candidate_id="cand1",
             from_state=CampaignState.SEMANTIC_VERIFIED,
             yaml_bytes=b"strategy: fake",
+            params_sha256="paramshash",
             ts_ms=1, actor="owner",
         )
     assert wrapper.triggered
@@ -369,6 +372,7 @@ def test_mint_fault_before_log_insert_rolls_back_state_and_hash(tmp_path):
         store, campaign_id="camp1", candidate_id="cand1",
         from_state=CampaignState.SEMANTIC_VERIFIED,
         yaml_bytes=b"strategy: fake",
+        params_sha256="paramshash",
         ts_ms=999, actor="owner",
     )
     store.close()

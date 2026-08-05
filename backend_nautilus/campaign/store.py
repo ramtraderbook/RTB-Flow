@@ -252,10 +252,14 @@ class CampaignStore:
     def get_candidate(self, candidate_id: str) -> sqlite3.Row | None:
         """G2/G5 (design.md D-2) -- fila completa del candidato: estado
         actual, campana duena, y las columnas que alimentan las
-        precondiciones especificas del target (`owner_approval_ts_ms`)."""
+        precondiciones especificas del target (`owner_approval_ts_ms`,
+        `approved_params_sha256` -- este ultimo desde Finding A, judgment
+        day round 1: `machine.mint()` lo necesita para comparar contra el
+        espacio de parametros que el caller declara estar minteando)."""
         return self._conn.execute(
             "SELECT candidate_id, campaign_id, state, yaml_path, yaml_sha256, "
-            "owner_approval_ts_ms FROM campaign_candidates WHERE candidate_id = ?",
+            "owner_approval_ts_ms, approved_params_sha256 FROM "
+            "campaign_candidates WHERE candidate_id = ?",
             (candidate_id,),
         ).fetchone()
 
@@ -447,5 +451,163 @@ class CampaignStore:
             if isinstance(exc, sqlite3.OperationalError) and _is_busy_error(exc):
                 raise StoreBusyError(
                     f"error de sqlite3 durante mint de candidate_id={candidate_id!r}"
+                ) from exc
+            raise
+
+    # ------------------------------------------------------------------
+    # Extensiones Fase 2 (design.md D-7, `campaign/authoring.py`) -- las
+    # dos escrituras que el front-end de authoring necesita: crear la
+    # campana + su candidato inicial en `IDEA`, y registrar el checkpoint
+    # de aprobacion del owner sobre el espacio de parametros inferido.
+    # Ninguna toca el CAS de estado (`compare_and_swap_transition` /
+    # `apply_gate_evidence_and_transition` / `mint_candidate`) -- son
+    # metodos NUEVOS e independientes, mismo patron transaccional de
+    # arriba (BEGIN IMMEDIATE / COMMIT / ROLLBACK + mapeo de busy_timeout).
+    # ------------------------------------------------------------------
+
+    def create_campaign(
+        self,
+        *,
+        campaign_id: str,
+        candidate_id: str,
+        created_at_ms: int,
+        symbol: str,
+        brief_json: str,
+        is_from: str,
+        is_to: str,
+        oos_from: str,
+        oos_to: str,
+        params_json: str | None = None,
+        owner_approval_ts_ms: int | None = None,
+        approved_params_sha256: str | None = None,
+    ) -> None:
+        """INSERT de la fila `campaigns` + su candidato inicial en `IDEA`,
+        atomico en una unica transaccion (design.md D-7 paso 1: "Candidato
+        nace IDEA"). `params_json`/`owner_approval_ts_ms` permiten que
+        `authoring.create_campaign()` pre-apruebe el candidato en el mismo
+        INSERT cuando el brief §7 (parametros) llego con valores explicitos
+        -- "the owner already supplied the parameters directly in the
+        brief" (spec "Non-empty section 7 skips the inference checkpoint").
+        `approved_params_sha256` (Finding A, judgment day round 1) acompana
+        SIEMPRE a ese atajo de auto-aprobacion -- el hash de contenido de la
+        MISMA seccion (7) que se acaba de auto-aprobar, para que `machine.
+        mint()` tenga algo contra que comparar mas tarde (nunca queda un
+        `owner_approval_ts_ms` sin su hash de contenido correspondiente).
+
+        Ambos IDs son SIEMPRE del caller (design.md D-1: "sin reloj: todo
+        timestamp lo provee el caller"; misma convencion se extiende a los
+        identificadores -- este modulo no genera UUIDs ni lee reloj). Una
+        colision de PK (`campaign_id`/`candidate_id` ya usados) propaga
+        `sqlite3.IntegrityError` cruda -- no es la condicion transitoria que
+        documenta `StaleStateError` (que exige un `from_state` previo real),
+        sino un error de uso del caller (IDs no unicos).
+        """
+        try:
+            self._conn.execute("BEGIN IMMEDIATE;")
+        except sqlite3.OperationalError as exc:
+            if not _is_busy_error(exc):
+                raise
+            raise StoreBusyError(
+                f"timeout esperando el write-lock creando campaign_id={campaign_id!r}"
+            ) from exc
+
+        try:
+            self._conn.execute(
+                "INSERT INTO campaigns (campaign_id, created_at_ms, symbol, "
+                "brief_json, is_from, is_to, oos_from, oos_to) VALUES "
+                "(?, ?, ?, ?, ?, ?, ?, ?)",
+                (campaign_id, created_at_ms, symbol, brief_json, is_from, is_to, oos_from, oos_to),
+            )
+            self._conn.execute(
+                "INSERT INTO campaign_candidates (candidate_id, campaign_id, "
+                "state, params_json, owner_approval_ts_ms, "
+                "approved_params_sha256, created_at_ms, updated_at_ms) "
+                "VALUES (?, ?, 'IDEA', ?, ?, ?, ?, ?)",
+                (
+                    candidate_id, campaign_id, params_json, owner_approval_ts_ms,
+                    approved_params_sha256, created_at_ms, created_at_ms,
+                ),
+            )
+            self._conn.execute("COMMIT;")
+        except BaseException as exc:
+            self._conn.execute("ROLLBACK;")
+            if isinstance(exc, sqlite3.OperationalError) and _is_busy_error(exc):
+                raise StoreBusyError(
+                    f"error de sqlite3 creando campaign_id={campaign_id!r}"
+                ) from exc
+            raise
+
+    def approve_parameters(
+        self,
+        *,
+        campaign_id: str,
+        candidate_id: str,
+        params_json: str,
+        approved_params_sha256: str,
+        expected_state: str,
+        ts_ms: int,
+    ) -> None:
+        """Checkpoint pre-`MINTED` (design.md D-7 paso 6, spec "Owner
+        Checkpoint On The Inferred Parameter Space Before MINTED"): estampa
+        `params_json` (el espacio propuesto que el owner esta aprobando),
+        `approved_params_sha256` (su hash de contenido -- Finding A,
+        judgment day round 1: lo que `machine.mint()` compara mas tarde
+        contra el espacio realmente minteado) Y `owner_approval_ts_ms` en la
+        MISMA transaccion -- nunca queda un `owner_approval_ts_ms` sin su
+        `params_json`/hash correspondiente.
+
+        `expected_state` (Finding B, judgment day round 1 -- CRITICAL): el
+        UPDATE es CAS sobre el `state` que el caller (`authoring.
+        approve_parameters`) acaba de leer y ya valido como "estado donde la
+        aprobacion tiene sentido" -- antes este UPDATE no tenia NINGUN
+        predicado de estado y era replayable/retroactivamente mutable en
+        CUALQUIER estado, incluidos `MINTED` y terminales, destruyendo en
+        silencio la aprobacion previa. La identidad (campana/candidato
+        existen) ya la verifico el caller via `get_campaign`/`get_candidate`
+        momentos antes; `rowcount != 1` aca es ahora una carrera CAS genuina
+        (la fila desaparecio, o su `state` cambio, entre esa lectura y este
+        UPDATE) y se mapea a `StaleStateError` -- mismo patron CAS que
+        `compare_and_swap_transition`/`apply_gate_evidence_and_transition`/
+        `mint_candidate`, no a `CandidateNotFound` (que exigiria no poder
+        distinguir "no existe" de "existe pero cambio de estado bajo
+        nosotros", y esto ultimo SI se puede distinguir ahora que hay un
+        predicado de estado explicito)."""
+        try:
+            self._conn.execute("BEGIN IMMEDIATE;")
+        except sqlite3.OperationalError as exc:
+            if not _is_busy_error(exc):
+                raise
+            raise StoreBusyError(
+                f"timeout esperando el write-lock aprobando parametros de "
+                f"candidate_id={candidate_id!r}"
+            ) from exc
+
+        try:
+            cursor = self._conn.execute(
+                "UPDATE campaign_candidates SET params_json = ?, "
+                "approved_params_sha256 = ?, owner_approval_ts_ms = ?, "
+                "updated_at_ms = ? WHERE candidate_id = ? AND campaign_id = ? "
+                "AND state = ?",
+                (
+                    params_json, approved_params_sha256, ts_ms, ts_ms,
+                    candidate_id, campaign_id, expected_state,
+                ),
+            )
+            if cursor.rowcount != 1:
+                raise StaleStateError(
+                    f"CAS de approve_parameters fallo para "
+                    f"candidate_id={candidate_id!r}: esperaba "
+                    f"state={expected_state!r} (identidad ya verificada por "
+                    f"el caller momentos antes -- rowcount="
+                    f"{cursor.rowcount} indica que la fila desaparecio o su "
+                    f"state cambio bajo nosotros)"
+                )
+            self._conn.execute("COMMIT;")
+        except BaseException as exc:
+            self._conn.execute("ROLLBACK;")
+            if isinstance(exc, sqlite3.OperationalError) and _is_busy_error(exc):
+                raise StoreBusyError(
+                    f"error de sqlite3 aprobando parametros de "
+                    f"candidate_id={candidate_id!r}"
                 ) from exc
             raise
