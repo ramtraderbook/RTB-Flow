@@ -10,6 +10,10 @@ import time
 
 import aiosqlite
 
+from backend_nautilus.campaign.schema import (
+    CAMPAIGN_RECONCILE_TARGETS,
+    CAMPAIGN_TABLES_DDL,
+)
 from backend.utils.logger import get_logger
 
 logger = get_logger(__name__)
@@ -266,6 +270,21 @@ class Database:
         """Abre la conexión y crea las tablas si no existen."""
         self._conn = await aiosqlite.connect(self._path)
         await self._conn.execute("PRAGMA journal_mode=WAL;")
+        # Piso de 10000ms compartido con el lado sqlite3 sincrono de
+        # `backend_nautilus/campaign/store.py` -- ambos runtimes escriben el
+        # mismo `rtbflow.db`; spec campaign-persistence "Both connection
+        # paths use WAL and a busy timeout" (design.md D-6).
+        #
+        # OJO -- efecto TRANSVERSAL deliberado: esta PRAGMA se aplica a la
+        # UNICA conexion aiosqlite compartida por TODO `backend/` (metrics,
+        # signal_history, backtest_runs, etc.), no solo a las tablas de
+        # campana. Antes de esto, cualquier escritor bajo contencion fallaba
+        # RAPIDO con `OperationalError("database is locked")`; ahora puede
+        # bloquear hasta 10s. Es intencional y requerido por la spec de
+        # arriba -- ahora que `CampaignStore` (otro runtime, otro proceso)
+        # tambien escribe este archivo, fail-fast ya no es seguro. No es un
+        # accidente ni una regresion de latencia no vista.
+        await self._conn.execute("PRAGMA busy_timeout=10000;")
         await self._create_tables()
         logger.info("SQLite conectado: %s", self._path)
 
@@ -278,11 +297,17 @@ class Database:
             CREATE_VWAP_KLINES, CREATE_VP_BAR_PROFILES, CREATE_VP_NAKED_VPOCS,
             CREATE_OPEN_POSITION, CREATE_AI_ANALYSIS_HISTORY,
             CREATE_PROBABILITY_BOOKS,
+            *CAMPAIGN_TABLES_DDL,
         ]:
             await self._conn.execute(stmt)
         # Reconcile columns for tables whose schema grew after first creation.
         await self._reconcile_columns("signal_history", SIGNAL_HISTORY_ADDED_COLUMNS)
         await self._reconcile_columns("probability_books", PROBABILITY_BOOKS_ADDED_COLUMNS)
+        # Capa de gobierno de campanas (design.md D-6, spec campaign-persistence
+        # "Additive-Only Table Creation") -- fuente unica de DDL en
+        # `backend_nautilus/campaign/schema.py`, ejecutada identica aca.
+        for table, added_columns in CAMPAIGN_RECONCILE_TARGETS:
+            await self._reconcile_columns(table, added_columns)
         for idx in CREATE_INDEXES:
             await self._conn.execute(idx)
         await self._conn.commit()

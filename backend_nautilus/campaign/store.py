@@ -1,0 +1,232 @@
+"""Persistencia sincrona (sqlite3) de la capa de gobierno de campanas
+(design.md D-6; spec `campaign-persistence`).
+
+Corre bajo AMBOS runtimes de Python del repo: el runtime legacy (donde
+`aiosqlite` esta instalado, ver `backend/storage/database.py`), y
+`.venv-nautilus` (`aiosqlite` NO esta instalado ahi) -- mismo precedente que
+`backend_nautilus/generator/nautilus_batch_worker.py:52-57`. `_open_db`
+replica ese patron: WAL + `busy_timeout>=10000ms` + `row_factory`.
+
+`CampaignStore.compare_and_swap_transition` es el primitivo CAS (G6, design.md
+D-2) que `machine.py` (fuera del alcance de este slice) usara para cada
+entrypoint que muta estado: UPDATE condicional atomico + INSERT del log
+append-only en la MISMA transaccion, o `StaleStateError` sin escritura
+parcial si el snapshot ya no matchea. Un timeout de lock bajo WAL se traduce
+a `StoreBusyError`; cualquier otro `OperationalError` (ej. schema sin
+inicializar) se propaga crudo -- `StoreBusyError` esta reservado a la
+condicion transitoria que su contrato documenta (errors.py), nunca a un
+fallo permanente. Cualquier excepcion dentro de la transaccion revierte el
+`BEGIN IMMEDIATE` antes de propagar (nunca queda una transaccion abierta).
+
+REGLA DE IMPORTS (design.md, tabla de capas): SOLO stdlib + `campaign.errors`
++ `campaign.schema` -- nunca fastapi, aiosqlite, nautilus_trader ni `backend/`.
+
+Este modulo no lee reloj ni fuente aleatoria: `ts_ms` SIEMPRE lo provee el
+caller (spec `campaign-state-machine` "No Clock, No Random Source").
+"""
+
+from __future__ import annotations
+
+import sqlite3
+from types import TracebackType
+
+from backend_nautilus.campaign.errors import StaleStateError, StoreBusyError
+from backend_nautilus.campaign.schema import (
+    CAMPAIGN_RECONCILE_TARGETS,
+    CAMPAIGN_TABLES_DDL,
+)
+
+_DEFAULT_BUSY_TIMEOUT_MS = 10000
+
+# Substrings del mensaje de `sqlite3.OperationalError` que identifican una
+# condicion de lock/busy genuina y transitoria (candidata a `StoreBusyError`).
+# Cualquier otro `OperationalError` (ej. "no such table" por schema sin
+# inicializar) es un error PERMANENTE y NO debe mapearse a `StoreBusyError`
+# -- cuyo contrato documentado (errors.py) es estrictamente busy_timeout
+# expirado; un driver con politica de retry-on-busy reintentaria un error de
+# schema para siempre si lo mal-tipamos aca.
+_BUSY_MESSAGE_MARKERS = ("database is locked", "database is busy")
+
+
+def _is_busy_error(exc: sqlite3.OperationalError) -> bool:
+    message = str(exc).lower()
+    return any(marker in message for marker in _BUSY_MESSAGE_MARKERS)
+
+
+def _open_db(db_path: str, *, busy_timeout_ms: int = _DEFAULT_BUSY_TIMEOUT_MS) -> sqlite3.Connection:
+    """Abre una conexion sqlite3 con WAL + `busy_timeout` + `row_factory`.
+
+    Modo autocommit (`isolation_level=None`): el store controla las
+    transacciones explicitamente con `BEGIN IMMEDIATE` / `COMMIT` / `ROLLBACK`
+    en vez de dejar que el driver las infiera -- necesario para que el CAS
+    (design.md D-2) sea una unica transaccion atomica de punta a punta.
+    """
+    conn = sqlite3.connect(
+        db_path, timeout=busy_timeout_ms / 1000.0, isolation_level=None
+    )
+    conn.execute("PRAGMA journal_mode=WAL;")
+    conn.execute(f"PRAGMA busy_timeout={int(busy_timeout_ms)};")
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+class CampaignStore:
+    """Acceso sincrono a las tablas de campana sobre `rtbflow.db`.
+
+    `busy_timeout_ms` acepta override SOLO por testabilidad (los tests de
+    `StoreBusyError` necesitan un timeout corto para no bloquear varios
+    segundos); el default (10000ms) cumple el piso de la spec.
+    """
+
+    def __init__(self, db_path: str, *, busy_timeout_ms: int = _DEFAULT_BUSY_TIMEOUT_MS) -> None:
+        self._db_path = db_path
+        self._busy_timeout_ms = busy_timeout_ms
+        self._conn = _open_db(db_path, busy_timeout_ms=busy_timeout_ms)
+
+    def close(self) -> None:
+        self._conn.close()
+
+    def __enter__(self) -> "CampaignStore":
+        return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
+        self.close()
+
+    def ensure_schema(self) -> None:
+        """Crea las 5 tablas (si faltan) + reconcilia columnas aditivas.
+
+        Idempotente: correrlo dos veces es un no-op (`CREATE TABLE IF NOT
+        EXISTS` + `ALTER TABLE ADD COLUMN` solo si la columna falta).
+        """
+        for ddl in CAMPAIGN_TABLES_DDL:
+            self._conn.execute(ddl)
+        for table, added_columns in CAMPAIGN_RECONCILE_TARGETS:
+            self._reconcile_columns(table, added_columns)
+        self._conn.commit()
+
+    def _reconcile_columns(self, table: str, expected: dict[str, str]) -> None:
+        """Espejo sincrono de `Database._reconcile_columns` (aiosqlite,
+        `backend/storage/database.py:305-324`), incluida la tolerancia a la
+        carrera de "duplicate column" -- otra conexion migrando el MISMO
+        archivo en su primer connect (rara, pero el mismo archivo `rtbflow.db`
+        se comparte entre el runtime legacy y `.venv-nautilus`). Espejo
+        deliberado 1:1 de `database.py:314-324`, no una decision independiente.
+        `table`/`expected` son constantes de codigo, nunca input de usuario --
+        la interpolacion no arriesga inyeccion."""
+        existing = {
+            row[1] for row in self._conn.execute(f"PRAGMA table_info({table})")
+        }
+        for col, coltype in expected.items():
+            if col not in existing:
+                try:
+                    self._conn.execute(
+                        f"ALTER TABLE {table} ADD COLUMN {col} {coltype}"
+                    )
+                except sqlite3.OperationalError as exc:
+                    # Otra conexion gano la carrera de migrar esta columna
+                    # primero. Tolerar SOLO el duplicate column; cualquier
+                    # otro OperationalError es un fallo real y se relanza.
+                    if "duplicate column" not in str(exc).lower():
+                        raise
+                    continue
+
+    def compare_and_swap_transition(
+        self,
+        *,
+        campaign_id: str,
+        candidate_id: str,
+        from_state: str,
+        to_state: str,
+        ts_ms: int,
+        actor: str,
+        reason: str | None = None,
+        gate_result_id: int | None = None,
+    ) -> None:
+        """Primitivo CAS (G6, design.md D-2): UPDATE condicional del estado
+        del candidato + INSERT del log de transiciones, atomico en una unica
+        transaccion `BEGIN IMMEDIATE` ... `COMMIT`.
+
+        `BEGIN IMMEDIATE` toma el write-lock al inicio (evita el deadlock de
+        upgrade read->write bajo WAL con dos escritores, design.md D-2). Si
+        el UPDATE no matchea exactamente una fila (`rowcount != 1` -- el
+        snapshot del caller ya no coincide con el estado on-disk, o
+        `campaign_id`/`candidate_id` no matchean), la transaccion se
+        revierte y se levanta `StaleStateError`: nunca hay un overwrite
+        silencioso. `ts_ms` es SIEMPRE del caller -- este metodo no lee reloj.
+        """
+        try:
+            self._conn.execute("BEGIN IMMEDIATE;")
+        except sqlite3.OperationalError as exc:
+            if not _is_busy_error(exc):
+                # Fallo PERMANENTE al intentar tomar el write-lock (ej.
+                # "attempt to write a readonly database", "disk I/O error",
+                # "database disk image is malformed"): no es la condicion
+                # transitoria que documenta `StoreBusyError` -- se propaga
+                # crudo, igual que en el bloque transaccional de abajo.
+                raise
+            raise StoreBusyError(
+                f"timeout esperando el write-lock de campaign_candidates "
+                f"(candidate_id={candidate_id!r}, busy_timeout_ms="
+                f"{self._busy_timeout_ms})"
+            ) from exc
+
+        try:
+            cursor = self._conn.execute(
+                """
+                UPDATE campaign_candidates
+                   SET state = ?, updated_at_ms = ?
+                 WHERE candidate_id = ? AND campaign_id = ? AND state = ?
+                """,
+                (to_state, ts_ms, candidate_id, campaign_id, from_state),
+            )
+            if cursor.rowcount != 1:
+                raise StaleStateError(
+                    f"CAS fallo para candidate_id={candidate_id!r} "
+                    f"campaign_id={campaign_id!r}: esperaba state="
+                    f"{from_state!r}, la fila ya no matchea "
+                    f"(rowcount={cursor.rowcount})"
+                )
+            self._conn.execute(
+                """
+                INSERT INTO campaign_transitions
+                    (campaign_id, candidate_id, from_state, to_state, ts_ms,
+                     actor, reason, gate_result_id)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    campaign_id,
+                    candidate_id,
+                    from_state,
+                    to_state,
+                    ts_ms,
+                    actor,
+                    reason,
+                    gate_result_id,
+                ),
+            )
+            self._conn.execute("COMMIT;")
+        except BaseException as exc:
+            # CUALQUIER excepcion durante el cuerpo transaccional -- incluido
+            # `StaleStateError` levantado arriba, pero tambien
+            # `sqlite3.IntegrityError`/`DatabaseError` (SIBLINGS de
+            # `OperationalError`, no subclases, ej. un NOT NULL/CHECK
+            # violado en el INSERT) -- debe revertir el `BEGIN IMMEDIATE`
+            # antes de propagar. Dejar la transaccion abierta retiene el
+            # write-lock WAL indefinidamente en `rtbflow.db` (bloqueando a
+            # los demas escritores del runtime legacy) y deja el UPDATE
+            # aplicado-pero-no-commiteado visible a lecturas de esta MISMA
+            # conexion, y todo CAS subsiguiente sobre ella fallaria con
+            # "cannot start a transaction within a transaction" (spec
+            # campaign-state-machine "Interrupted write leaves neither
+            # state nor log changed").
+            self._conn.execute("ROLLBACK;")
+            if isinstance(exc, sqlite3.OperationalError) and _is_busy_error(exc):
+                raise StoreBusyError(
+                    f"error de sqlite3 durante el CAS de candidate_id={candidate_id!r}"
+                ) from exc
+            raise

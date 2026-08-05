@@ -1,0 +1,121 @@
+"""DDL unica para las 5 tablas de la capa de gobierno de campanas (design.md D-6).
+
+Fuente unica de verdad: tanto `backend/storage/database.py::_create_tables`
+(aiosqlite) como `CampaignStore.ensure_schema()` (`store.py`, sqlite3
+sincrono bajo `.venv-nautilus`) ejecutan EXACTAMENTE estos strings -- ningun
+lado define su propia copia de la DDL (spec `campaign-persistence` "Single
+Shared Database, No New Database File").
+
+Los mapas `*_ADDED_COLUMNS` nacen vacios y siguen la misma convencion
+aditiva que `SIGNAL_HISTORY_ADDED_COLUMNS`
+(`backend/storage/database.py:80-90`): cualquier columna nueva que agregue
+un cambio futuro se declara aca, nunca editando el `CREATE TABLE` de una
+tabla ya en produccion (spec "Additive-Only Table Creation, No
+Down-Migrations").
+
+SOLO stdlib -- design.md D-1, tabla de imports: ni siquiera `sqlite3` (solo
+strings DDL; `store.py` y `database.py` son quienes los ejecutan).
+"""
+
+from __future__ import annotations
+
+CREATE_CAMPAIGNS = """
+CREATE TABLE IF NOT EXISTS campaigns (
+    campaign_id TEXT PRIMARY KEY,
+    created_at_ms INTEGER NOT NULL,
+    symbol TEXT NOT NULL,
+    brief_json TEXT NOT NULL,
+    is_from TEXT NOT NULL,
+    is_to TEXT NOT NULL,
+    oos_from TEXT NOT NULL,
+    oos_to TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'active'
+);
+"""
+
+CREATE_CAMPAIGN_CANDIDATES = """
+CREATE TABLE IF NOT EXISTS campaign_candidates (
+    candidate_id TEXT PRIMARY KEY,
+    campaign_id TEXT NOT NULL,
+    state TEXT NOT NULL,
+    yaml_path TEXT,
+    yaml_sha256 TEXT,
+    design_json TEXT,
+    params_json TEXT,
+    acceptance_examples_sha256 TEXT,
+    owner_approval_ts_ms INTEGER,
+    created_at_ms INTEGER NOT NULL,
+    updated_at_ms INTEGER NOT NULL
+);
+"""
+
+CREATE_CAMPAIGN_TRANSITIONS = """
+CREATE TABLE IF NOT EXISTS campaign_transitions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    campaign_id TEXT NOT NULL,
+    candidate_id TEXT NOT NULL,
+    from_state TEXT NOT NULL,
+    to_state TEXT NOT NULL,
+    ts_ms INTEGER NOT NULL,
+    actor TEXT NOT NULL,
+    reason TEXT,
+    gate_result_id INTEGER
+);
+"""
+
+CREATE_CAMPAIGN_GATE_RESULTS = """
+CREATE TABLE IF NOT EXISTS campaign_gate_results (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    campaign_id TEXT NOT NULL,
+    candidate_id TEXT NOT NULL,
+    gate_id TEXT NOT NULL,
+    verdict TEXT NOT NULL,
+    artifact_path TEXT,
+    artifact_sha256 TEXT,
+    details_json TEXT NOT NULL,
+    produced_at_ms INTEGER NOT NULL
+);
+"""
+
+CREATE_CAMPAIGN_OOS_LOOKS = """
+CREATE TABLE IF NOT EXISTS campaign_oos_looks (
+    campaign_id TEXT PRIMARY KEY,
+    candidate_id TEXT NOT NULL,
+    yaml_sha256 TEXT NOT NULL,
+    revealed_at_ms INTEGER NOT NULL,
+    verdict TEXT,
+    gate_result_id INTEGER
+);
+"""
+
+# Orden de creacion: sin FKs declaradas (mismo estilo que el resto de
+# `database.py`), asi que el orden es cosmetico -- se conserva el orden
+# logico del DDL de design.md D-6.
+CAMPAIGN_TABLES_DDL: tuple[str, ...] = (
+    CREATE_CAMPAIGNS,
+    CREATE_CAMPAIGN_CANDIDATES,
+    CREATE_CAMPAIGN_TRANSITIONS,
+    CREATE_CAMPAIGN_GATE_RESULTS,
+    CREATE_CAMPAIGN_OOS_LOOKS,
+)
+
+# Mapas aditivos vacios (convencion `_reconcile_columns`, ver docstring de
+# modulo). Cualquier columna nueva futura se declara aca, nunca en el
+# `CREATE TABLE` de una tabla ya en produccion.
+CAMPAIGNS_ADDED_COLUMNS: dict[str, str] = {}
+CAMPAIGN_CANDIDATES_ADDED_COLUMNS: dict[str, str] = {}
+CAMPAIGN_TRANSITIONS_ADDED_COLUMNS: dict[str, str] = {}
+CAMPAIGN_GATE_RESULTS_ADDED_COLUMNS: dict[str, str] = {}
+CAMPAIGN_OOS_LOOKS_ADDED_COLUMNS: dict[str, str] = {}
+
+# Tabla de reconciliacion: (nombre_de_tabla, mapa_de_columnas_agregadas).
+# `database.py::_create_tables` y `CampaignStore.ensure_schema()` iteran esta
+# tupla para llamar su respectivo `_reconcile_columns` por cada tabla --
+# fuente unica tambien para el PAR (tabla, mapa), no solo para la DDL.
+CAMPAIGN_RECONCILE_TARGETS: tuple[tuple[str, dict[str, str]], ...] = (
+    ("campaigns", CAMPAIGNS_ADDED_COLUMNS),
+    ("campaign_candidates", CAMPAIGN_CANDIDATES_ADDED_COLUMNS),
+    ("campaign_transitions", CAMPAIGN_TRANSITIONS_ADDED_COLUMNS),
+    ("campaign_gate_results", CAMPAIGN_GATE_RESULTS_ADDED_COLUMNS),
+    ("campaign_oos_looks", CAMPAIGN_OOS_LOOKS_ADDED_COLUMNS),
+)
