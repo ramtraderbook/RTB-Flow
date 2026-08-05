@@ -3,12 +3,30 @@
 ## Purpose
 
 Every state in the campaign lifecycle other than `IDEA` and `GENERATED`
-MUST be unreachable except through an entrypoint that persists its
-justifying evidence in the SAME transaction as the state write. This is a
-NEW capability — full spec, no prior behavior to modify. It closes the
-hole that would otherwise let a bug, a test, or a future caller write a
-gate-owned state (e.g. `WFO_PASSED`) without the corresponding artifact
-ever having been verified.
+MUST be unreachable through `machine.py`'s public surface except through an
+entrypoint that persists its justifying evidence in the SAME transaction as
+the state write. This is a NEW capability — full spec, no prior behavior to
+modify. Within that surface, it closes the hole that would otherwise let a
+bug, a test, or a future caller using `machine.py`'s public entrypoints
+write a gate-owned state (e.g. `WFO_PASSED`) without the corresponding
+artifact ever having been verified.
+
+**Scope (corrected judgment day round 1 Finding G / round 2 Finding B — an
+earlier version of this Purpose stated an unqualified, system-wide claim
+that `design.md` D-3 now explicitly disowns):** the guarantee below holds
+strictly at `machine.py`'s public surface, not across the whole module
+tree. `store.py` (`CampaignStore`) is a privileged internal layer beneath
+`machine.py`: its transactional methods (`apply_gate_evidence_and_transition`,
+`mint_candidate`, and `compare_and_swap_transition`) accept a caller-supplied
+`to_state` and run none of guards G1–G5 — they are the low-level primitive
+`machine.py` builds these guarantees on top of, not a second, independent
+gatekeeper. A caller that imports `CampaignStore` directly, bypassing
+`machine.py`, can reach any gate-owned state without evidence and without
+edge-legality validation; for `compare_and_swap_transition` specifically,
+with no evidence persisted at all. Nothing in this slice makes that
+structurally impossible — the architectural commitment is that every real
+caller in this repo goes through `machine.py`, not that `store.py` enforces
+it by construction. See `design.md` D-3 for the full accounting.
 
 Reconciled against `design.md` (obs #3725, D-3): the design considered and
 REJECTED two conventional mechanisms — (a) a refusal-list inside the
@@ -18,13 +36,14 @@ and checked by `transition()` — because both are Python-forgeable (any
 caller can import the "private" function, or construct an equivalent
 token object; there is no language-level access control being relied on).
 The design instead FUSES persistence of evidence and persistence of the
-state transition into ONE function, ONE transaction, so there is no
-public call signature that can reach a gate-owned state without its
-evidence existing. This capability's requirements below are stated
-BEHAVIORALLY so they hold under that fused-entrypoint mechanism (and would
-hold under any other mechanism that satisfies the same observable
-guarantee): a gate-owned state cannot be reached without its
-corresponding persisted evidence, written in the same transaction.
+state transition into ONE function, ONE transaction, so there is no public
+call signature ON `machine.py`'s surface that can reach a gate-owned state
+without its evidence existing. This capability's requirements below are
+stated BEHAVIORALLY so they hold under that fused-entrypoint mechanism (and
+would hold under any other mechanism that satisfies the same observable
+guarantee): a gate-owned state cannot be reached through `machine.py`
+without its corresponding persisted evidence, written in the same
+transaction — the "Scope" note above is the boundary of that guarantee.
 
 ## Requirements
 
@@ -73,22 +92,29 @@ therefore never passes through any state-mutating entrypoint at all.
 - THEN it is absent from the map (campaign creation is outside the
   gate-ownership system entirely)
 
-### Requirement: A Gate-Owned State Is Never Reached Without Its
-  Persisted Evidence, In The Same Transaction
+### Requirement: A Gate-Owned State Is Never Reached Through `machine.py`
+  Without Its Persisted Evidence, In The Same Transaction
 
 For every state in the ownership map marked "evidence-fused gate
-entrypoint," reaching that state MUST, within the same atomic transaction,
-also have persisted the evidence row (gate id, verdict, artifact
-reference and content hash, and the structured details the verdict was
-derived from) that justifies it. There MUST be no way to observe a
-candidate at such a state without also being able to find the evidence
-row that unlocked it — the evidence and the transition are written
-together or not at all.
+entrypoint," reaching that state THROUGH `machine.py`'s public entrypoints
+MUST, within the same atomic transaction, also have persisted the evidence
+row (gate id, verdict, artifact reference and content hash, and the
+structured details the verdict was derived from) that justifies it. There
+MUST be no way to observe a candidate at such a state — reached via
+`machine.py` — without also being able to find the evidence row that
+unlocked it — the evidence and the transition are written together or not
+at all. This requirement binds `machine.py`'s public surface; it does not
+bind a caller that imports `store.py` (`CampaignStore`) directly and drives
+its transactional methods without going through `machine.py` — see Purpose,
+"Scope."
 
-#### Scenario: Every candidate at a gate-owned state has matching evidence
+#### Scenario: Every candidate at a gate-owned state reached via `machine.py`
+  has matching evidence
 
 - GIVEN any candidate currently persisted at `WFO_PASSED` (or any other
-  gate-owned, non-`MINTED` state)
+  gate-owned, non-`MINTED` state), having reached it exclusively through
+  `machine.py`'s public entrypoints (the sanctioned path — see Purpose,
+  "Scope," for the caveat on direct `store.py` callers)
 - WHEN the evidence table is queried for a row linked to that candidate's
   transition into that state
 - THEN exactly one matching evidence row exists, referencing the same

@@ -35,6 +35,18 @@ class IllegalTransition(CampaignError):
     transicionar desde un estado terminal (ninguno tiene aristas salientes)."""
 
 
+class UnrecognizedVerdict(CampaignError):
+    """Guard de entrada de `apply_gate_result` (Finding C, judgment day round
+    2), anterior a G1..G6: `GateResult.verdict` no tiene validacion en
+    runtime mas alla del type hint (un `dataclass` no la aplica), y el
+    dispatch por verdict de `apply_gate_result` antes caia por default en la
+    rama PASS -- avanzando el estado -- para CUALQUIER valor no reconocido.
+    Esta clase fuerza el default fail-closed correcto: un verdict que no sea
+    exactamente un miembro de `Verdict` (`PASS`/`FAIL`/`INCONCLUSIVE`/
+    `ENGINE_ERROR`) se rehusa incondicionalmente, sin persistir evidencia ni
+    tocar el estado del candidato."""
+
+
 class GateOwnershipError(CampaignError):
     """G4 -- el entrypoint generico `transition()` fue invocado hacia un
     `to_state` gate-owned (todo estado salvo `GENERATED`/`CANDIDATE_REJECTED`
@@ -62,6 +74,14 @@ class StaleStateError(CampaignError):
     """G6 -- el UPDATE condicional (CAS) no matcheo ninguna fila
     (`rowcount != 1`): el snapshot del caller ya no coincide con el estado
     on-disk. La fila queda sin modificar (design.md D-2)."""
+
+
+class CorruptPersistedState(CampaignError):
+    """El valor TEXT persistido en `campaign_candidates.state` no pertenece
+    al enum de 18 miembros de `CampaignState` -- fila corrupta, o escrita por
+    fuera del contrato de esta capa. `machine.py` envuelve `CampaignState(...)`
+    con este error en vez de dejar escapar el `ValueError` crudo de `Enum()`
+    (taxonomia de errores del modulo, judgment day round 1 Finding E)."""
 
 
 class StoreBusyError(CampaignError):

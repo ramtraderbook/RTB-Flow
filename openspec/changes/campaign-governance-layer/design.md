@@ -129,9 +129,26 @@ público no tiene NINGÚN parámetro que permita alcanzar esos estados —
 clase `_GateToken` construible solo por el gate y verificada en `transition()`.
 **Rationale**: (a) y (b) son convencionales, no estructurales: en Python
 cualquier caller importa el privado o construye el token. El entrypoint
-fusionado es estructuralmente más duro: no existe firma pública que produzca
-el estado sin persistir la evidencia en la misma transacción — bypassearlo
-exige editar `machine.py`, no llamarlo distinto. Backstop de lectura:
+fusionado es estructuralmente más duro que (a)/(b) dentro de la superficie
+pública de `machine.py`: no existe firma pública en ESE módulo que produzca
+el estado sin persistir la evidencia en la misma transacción.
+
+**Límite honesto (corrección judgment day round 1, Finding G — la redacción
+previa sobre-vendía este límite):** la garantía descrita arriba vale
+estrictamente en la superficie pública de `machine.py`, NO en todo el árbol
+de módulos. `store.py` es una capa interna privilegiada: sus métodos
+transaccionales (`apply_gate_evidence_and_transition`, `mint_candidate`, y ya
+desde antes `compare_and_swap_transition`) aceptan un `to_state` provisto por
+el CALLER y no corren G1–G5 — son el primitivo de bajo nivel sobre el que
+`machine.py` construye esas garantías, no un segundo guardián independiente.
+Un caller que importe `CampaignStore` directamente (en vez de pasar por
+`machine.py`) puede alcanzar cualquier estado gate-owned sin evidencia y sin
+validar legalidad de arista; ningún cambio de código en este slice cierra esa
+puerta — el compromiso arquitectónico es que ningún caller de este repo lo
+haga (todos los entrypoints reales pasan por `machine.py`), no que `store.py`
+lo impida por construcción. Por eso "bypassearlo exige editar `machine.py`"
+solo es cierto para callers que ya respetan esa capa como frontera; llamar
+`store.py` distinto SÍ alcanza el mismo poder, sin editar nada. Backstop de lectura:
 `reporting.py` se rehúsa a renderizar (`ReportIntegrityError`) un estado
 gate-owned sin fila de `campaign_gate_results` linkeada, o cuyo verdict
 re-derivado de `details_json` + umbrales configurados no coincida con el

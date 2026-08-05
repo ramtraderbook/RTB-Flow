@@ -1,0 +1,344 @@
+"""Maquina de estados de la capa de gobierno de campanas (design.md D-2/D-3;
+spec `campaign-state-machine` + `campaign-gate-writeonce`).
+
+Tres entrypoints publicos, cada uno el UNICO camino hacia su porcion del
+mapa de ownership (spec `campaign-gate-writeonce` "Exhaustive And
+Non-Overlapping State Ownership Map"):
+
+- `transition()` -- camino generico, permitido SOLO para
+  `to_state in {GENERATED, CANDIDATE_REJECTED}` (D-3). El caller provee su
+  propio snapshot `from_state` (patron CAS optimista clasico).
+- `apply_gate_result()` -- entrypoint FUSIONADO (D-3): persiste la evidencia
+  del gate Y la transicion en UNA transaccion. Deriva `to_state` del mapa
+  estatico `GATE_TARGETS` (`contracts.py`) -- nunca de un parametro que el
+  caller pueda controlar directamente. Lee el `from_state` actual del
+  candidato (el caller -- un gate -- no sostiene un snapshot de la maquina).
+- `mint()` -- entrypoint dedicado para `MINTED` (no es una evaluacion: no
+  produce `GateResult`). Precondicion G5 `OwnerApprovalMissing` + hash
+  freeze del YAML. Como `transition()`, el caller provee su propio
+  `from_state`.
+
+Los TRES evaluan el mismo orden de guards G1..G6 (design.md D-2, spec
+"Ordered Fail-Closed Guards Shared By Every Entrypoint"), consultando
+`states.TRANSITIONS` como UNICA autoridad de legalidad de arista -- ningun
+guard de este modulo decide legalidad por su cuenta.
+
+REGLA DE IMPORTS (design.md, tabla de capas): SOLO `contracts`, `errors`,
+`states`, `store` -- nunca `backend_nautilus/backtest/`,
+`backend_nautilus/indicators/`, ni el motor de senales. `hashlib`/`json` son
+stdlib puro (computo, no I/O de artefactos -- los bytes del YAML los lee el
+caller, nunca este modulo, ver docstring de `mint()`).
+
+Este modulo no lee reloj ni fuente aleatoria: `ts_ms` SIEMPRE lo provee el
+caller, parametro requerido y sin default en los tres entrypoints (spec
+`campaign-state-machine` "No Clock, No Random Source").
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+
+from backend_nautilus.campaign.contracts import GATE_TARGETS, GateResult, Verdict
+from backend_nautilus.campaign.errors import (
+    CampaignNotFound,
+    CandidateNotFound,
+    CorruptPersistedState,
+    GateOwnershipError,
+    IllegalTransition,
+    OwnerApprovalMissing,
+    UnrecognizedVerdict,
+)
+from backend_nautilus.campaign.states import CampaignState, TRANSITIONS
+from backend_nautilus.campaign.store import CampaignStore
+
+# G4 (design.md D-2): unicos dos targets que el camino generico puede
+# escribir. Todo lo demas es gate-owned (spec campaign-gate-writeonce,
+# "Exhaustive And Non-Overlapping State Ownership Map").
+_GENERIC_ALLOWED_TARGETS: frozenset[CampaignState] = frozenset(
+    {CampaignState.GENERATED, CampaignState.CANDIDATE_REJECTED}
+)
+
+
+def _guard_identity(store: CampaignStore, campaign_id: str, candidate_id: str):
+    """G1 + G2 (design.md D-2). Identidad SIEMPRE antes que legalidad: no
+    tiene sentido razonar sobre una arista para una fila fantasma."""
+    if store.get_campaign(campaign_id) is None:
+        raise CampaignNotFound(f"campaign_id={campaign_id!r} no existe")
+    candidate_row = store.get_candidate(candidate_id)
+    if candidate_row is None or candidate_row["campaign_id"] != campaign_id:
+        # Mismatch cross-campana tratado SIEMPRE como "no existe tal
+        # candidato bajo esta campana" -- nunca como escritura obsoleta
+        # (spec "Cross-campaign candidate mismatch is CandidateNotFound").
+        raise CandidateNotFound(
+            f"candidate_id={candidate_id!r} no existe bajo "
+            f"campaign_id={campaign_id!r}"
+        )
+    return candidate_row
+
+
+def _guard_legal_edge(from_state: CampaignState, to_state: CampaignState) -> None:
+    """G3 (design.md D-2). Unica fuente de legalidad: `states.TRANSITIONS`.
+    Ambos terminales tienen conjunto saliente vacio -- un intento desde un
+    estado terminal falla ACA, nunca via un guard dedicado."""
+    if to_state not in TRANSITIONS[from_state]:
+        raise IllegalTransition(
+            f"{from_state.value} -> {to_state.value} no es una arista "
+            f"declarada en la tabla frozen"
+        )
+
+
+def _guard_not_terminal(from_state: CampaignState) -> None:
+    """G3, version adelantada (design.md D-2; Finding C, judgment day round
+    1): un estado terminal no tiene NINGUNA arista saliente en
+    `states.TRANSITIONS`, sin importar el `to_state` -- asi que se puede
+    rehusar ANTES de resolver cual seria ese `to_state`. `apply_gate_result`
+    necesita esta version parcial porque, para el verdict `PASS`, resolver
+    `to_state` requiere primero mirar `GATE_TARGETS[gate_id]` (G4): sin este
+    guard adelantado, un `gate_id` desconocido sobre un candidato YA terminal
+    reportaria `GateOwnershipError` (G4) en vez de `IllegalTransition` (G3),
+    invirtiendo el orden G3->G4 que el resto del modulo respeta."""
+    if not TRANSITIONS[from_state]:
+        raise IllegalTransition(
+            f"{from_state.value} es un estado terminal, no tiene aristas "
+            f"salientes -- ningun to_state es alcanzable"
+        )
+
+
+def _guard_verdict_recognized(verdict: Verdict) -> None:
+    """Guard de entrada de `apply_gate_result` (Finding C, judgment day round
+    2), anterior a G1..G6: `GateResult.verdict` no tiene validacion en
+    runtime -- `dataclass(frozen=True)` no aplica el type hint `Verdict`, asi
+    que un caller puede construir un `GateResult` con `verdict="ALGO_RARO"`
+    (o cualquier otro valor). Sin este guard, el dispatch de mas abajo caia
+    por default en la rama PASS para cualquier valor que no fuera
+    `Verdict.FAIL` -- avanzando el estado del candidato ante un verdict
+    inventado, exactamente lo opuesto al `fail-closed` que el resto de este
+    modulo garantiza. `isinstance(verdict, Verdict)` alcanza: los 4 miembros
+    de `Verdict` son los UNICOS valores que satisfacen esa identidad -- un
+    string plano igual a `"PASS"` (no el miembro enum) tambien se rehusa,
+    porque el contrato de `GateResult.verdict` exige el enum, no su valor."""
+    if not isinstance(verdict, Verdict):
+        raise UnrecognizedVerdict(
+            f"verdict={verdict!r} no es un miembro de Verdict "
+            f"({[v.value for v in Verdict]}) -- rehusado, nunca se asume PASS"
+        )
+
+
+def _resolve_persisted_state(raw_state: str) -> CampaignState:
+    """Convierte el TEXT crudo de `campaign_candidates.state` a
+    `CampaignState`, envolviendo cualquier valor fuera del enum de 18
+    miembros en la taxonomia de errores del modulo (Finding E, judgment day
+    round 1) -- nunca deja escapar el `ValueError` crudo de `Enum()`, que
+    violaria la garantia de que todo guard levanta EXACTAMENTE una subclase
+    de `CampaignError` (docstring de `errors.py`)."""
+    try:
+        return CampaignState(raw_state)
+    except ValueError as exc:
+        raise CorruptPersistedState(
+            f"state={raw_state!r} persistido en campaign_candidates no es "
+            f"un CampaignState valido (enum de 18 miembros)"
+        ) from exc
+
+
+def transition(
+    store: CampaignStore,
+    *,
+    campaign_id: str,
+    candidate_id: str,
+    from_state: CampaignState,
+    to_state: CampaignState,
+    ts_ms: int,
+    actor: str,
+    reason: str | None = None,
+) -> None:
+    """Camino generico (design.md D-2/D-3). Guards G1->G2->G3->G4->G6, en
+    ese orden fijo -- G4 se levanta INCONDICIONALMENTE para cualquier
+    `to_state` gate-owned, sin importar si la arista es legal en la tabla,
+    si el snapshot CAS es fresco, o si las precondiciones del target se
+    cumplirian (spec "Gate-owned target refuses the generic entrypoint even
+    when its own preconditions and CAS snapshot are otherwise
+    satisfiable"). No hay G5 para este camino: ninguno de los dos targets
+    permitidos (`GENERATED`, `CANDIDATE_REJECTED` via rechazo manual)
+    declara precondiciones propias (spec campaign-gate-writeonce, mapa de
+    ownership).
+    """
+    _guard_identity(store, campaign_id, candidate_id)
+    _guard_legal_edge(from_state, to_state)
+    if to_state not in _GENERIC_ALLOWED_TARGETS:
+        raise GateOwnershipError(
+            f"to_state={to_state.value!r} es gate-owned; alcanzable SOLO via "
+            f"apply_gate_result()/mint(), nunca via transition()"
+        )
+    store.compare_and_swap_transition(
+        campaign_id=campaign_id,
+        candidate_id=candidate_id,
+        from_state=from_state.value,
+        to_state=to_state.value,
+        ts_ms=ts_ms,
+        actor=actor,
+        reason=reason,
+    )
+
+
+def apply_gate_result(
+    store: CampaignStore,
+    gate_result: GateResult,
+    *,
+    ts_ms: int,
+) -> None:
+    """Entrypoint fusionado (design.md D-3): la UNICA via publica hacia los
+    14 estados gate-owned de la cadena (todo salvo `IDEA`, `GENERATED`,
+    `CANDIDATE_REJECTED`-manual y `MINTED`). El `to_state` se deriva SIEMPRE
+    de `GATE_TARGETS[gate_result.gate_id]` -- nunca de un parametro que el
+    caller controle -- asi que no hay firma publica capaz de alcanzar un
+    estado gate-owned sin evidencia (spec "No Public Call Signature Can
+    Reach A Gate-Owned State Without Evidence").
+
+    Mapeo de verdict (design.md D-3): `PASS` avanza al target del gate;
+    `FAIL` transiciona a `CANDIDATE_REJECTED` (con la MISMA evidencia
+    linkeada -- nunca se registra como si fuera un rechazo manual);
+    `INCONCLUSIVE`/`ENGINE_ERROR` NO transicionan -- la evidencia se
+    persiste igual (auditoria) pero no consume presupuesto ni rechaza.
+
+    Orden de guards (Findings C/D, judgment day round 1): `gate_id` se
+    valida contra `GATE_TARGETS` para LOS CUATRO verdicts -- incluidos
+    `INCONCLUSIVE`/`ENGINE_ERROR` -- ANTES de cualquier persistencia (spec
+    campaign-gate-writeonce, "no impersonar un gate": sin esto, un `gate_id`
+    inventado podia dejar una fila de evidencia, o incluso una de
+    `campaign_transitions` con `actor='gate:<inventado>'`, como si un gate
+    declarado la hubiera producido). Para los verdicts que mutan estado
+    (`PASS`/`FAIL`), el guard G3 adelantado (`_guard_not_terminal`) corre
+    ANTES de resolver esa validacion de `gate_id`: un candidato ya terminal
+    se rehusa incondicionalmente sin importar si el `gate_id` es real o no
+    -- G3 le gana a G4, igual que en `transition()` (design.md D-2).
+
+    Guard de entrada (Finding C, judgment day round 2): `verdict` se valida
+    contra el enum `Verdict` ANTES que cualquier otro guard, incluida la
+    identidad G1/G2 -- un `GateResult.verdict` no reconocido es un input
+    malformado, no una pregunta sobre el estado on-disk, y el dispatch de
+    mas abajo nunca debe tratarlo como PASS por default (`_guard_verdict_
+    recognized`).
+    """
+    _guard_verdict_recognized(gate_result.verdict)
+    _guard_identity(store, gate_result.campaign_id, gate_result.candidate_id)
+    details_json = json.dumps(gate_result.to_plain_dict())
+
+    if gate_result.verdict in (Verdict.INCONCLUSIVE, Verdict.ENGINE_ERROR):
+        if gate_result.gate_id not in GATE_TARGETS:
+            raise GateOwnershipError(
+                f"gate_id={gate_result.gate_id!r} no tiene destino declarado "
+                f"en GATE_TARGETS -- ningun estado autorizado a alcanzar"
+            )
+        store.record_gate_evidence_only(
+            campaign_id=gate_result.campaign_id,
+            candidate_id=gate_result.candidate_id,
+            gate_id=gate_result.gate_id,
+            verdict=gate_result.verdict.value,
+            artifact_path=gate_result.artifact_path,
+            artifact_sha256=gate_result.artifact_sha256,
+            details_json=details_json,
+            produced_at_ms=gate_result.produced_at_ms,
+        )
+        return
+
+    candidate_row = store.get_candidate(gate_result.candidate_id)
+    from_state = _resolve_persisted_state(candidate_row["state"])
+
+    # G3 adelantado (Finding C): un `from_state` terminal se rehusa
+    # incondicionalmente ANTES de resolver ownership del gate -- ningun
+    # `to_state`, real o inventado, es alcanzable desde ahi.
+    _guard_not_terminal(from_state)
+
+    # G4 (Finding D): `gate_id` debe ser un gate declarado para `PASS` Y
+    # `FAIL` por igual -- un `gate_id` inventado en un `FAIL` tambien
+    # comitearia evidencia + una fila de log con `actor='gate:<inventado>'`
+    # si no se corta aca.
+    if gate_result.gate_id not in GATE_TARGETS:
+        raise GateOwnershipError(
+            f"gate_id={gate_result.gate_id!r} no tiene destino declarado "
+            f"en GATE_TARGETS -- ningun estado autorizado a alcanzar"
+        )
+
+    # Dispatch explicito (Finding C, judgment day round 2): PASS se
+    # selecciona MATCHEANDO `Verdict.PASS`, nunca por default de no matchear
+    # FAIL -- `_guard_verdict_recognized` ya rehuso cualquier verdict que no
+    # sea uno de los 4 miembros del enum, asi que en este punto SOLO puede
+    # ser PASS o FAIL (INCONCLUSIVE/ENGINE_ERROR ya retornaron arriba); el
+    # `else` final es una red de seguridad que nunca deberia dispararse.
+    if gate_result.verdict is Verdict.FAIL:
+        to_state = CampaignState.CANDIDATE_REJECTED
+    elif gate_result.verdict is Verdict.PASS:
+        to_state = CampaignState(GATE_TARGETS[gate_result.gate_id])
+    else:
+        raise UnrecognizedVerdict(
+            f"verdict={gate_result.verdict!r} llego al dispatch PASS/FAIL "
+            f"sin ser ninguno de los dos -- esto es inalcanzable si "
+            f"_guard_verdict_recognized corrio antes, y se rehusa en vez de "
+            f"asumir PASS"
+        )
+
+    _guard_legal_edge(from_state, to_state)
+
+    store.apply_gate_evidence_and_transition(
+        campaign_id=gate_result.campaign_id,
+        candidate_id=gate_result.candidate_id,
+        gate_id=gate_result.gate_id,
+        verdict=gate_result.verdict.value,
+        artifact_path=gate_result.artifact_path,
+        artifact_sha256=gate_result.artifact_sha256,
+        details_json=details_json,
+        produced_at_ms=gate_result.produced_at_ms,
+        from_state=from_state.value,
+        to_state=to_state.value,
+        ts_ms=ts_ms,
+        actor=f"gate:{gate_result.gate_id}",
+        reason=None,
+    )
+
+
+def mint(
+    store: CampaignStore,
+    *,
+    campaign_id: str,
+    candidate_id: str,
+    from_state: CampaignState,
+    yaml_bytes: bytes,
+    ts_ms: int,
+    actor: str,
+    reason: str | None = None,
+) -> str:
+    """Entrypoint dedicado de `MINTED` (design.md D-3/D-7): minting no es
+    una evaluacion (sin `GateResult`) -- su evidencia es el checkpoint de
+    aprobacion del owner (`owner_approval_ts_ms`) mas el hash del YAML
+    congelado en la MISMA transaccion que la transicion. `yaml_bytes` los
+    lee y provee el CALLER (p.ej. `authoring.py`, fuera de este slice) --
+    este modulo solo computa el sha256 (calculo puro, nunca I/O de
+    artefactos, ver la regla de imports del docstring de modulo).
+
+    Guards G1->G2->G3->G5->G6: identidad, arista legal (`from_state` es el
+    snapshot que el caller cree vigente, igual que `transition()`), la
+    precondicion `OwnerApprovalMissing` (G5) SIEMPRE se evalua antes del CAS
+    (G6) -- gana incluso si el snapshot tambien resultaria obsoleto (spec
+    "A target precondition failure wins over a stale snapshot"). Devuelve
+    el `yaml_sha256` recien estampado.
+    """
+    candidate_row = _guard_identity(store, campaign_id, candidate_id)
+    _guard_legal_edge(from_state, CampaignState.MINTED)
+    if candidate_row["owner_approval_ts_ms"] is None:
+        raise OwnerApprovalMissing(
+            f"candidate_id={candidate_id!r} no tiene owner_approval_ts_ms "
+            f"registrado -- checkpoint pre-MINTED pendiente"
+        )
+    yaml_sha256 = hashlib.sha256(yaml_bytes).hexdigest()
+    store.mint_candidate(
+        campaign_id=campaign_id,
+        candidate_id=candidate_id,
+        from_state=from_state.value,
+        to_state=CampaignState.MINTED.value,
+        yaml_sha256=yaml_sha256,
+        ts_ms=ts_ms,
+        actor=actor,
+        reason=reason,
+    )
+    return yaml_sha256

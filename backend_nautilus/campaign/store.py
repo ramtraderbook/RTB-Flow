@@ -230,3 +230,222 @@ class CampaignStore:
                     f"error de sqlite3 durante el CAS de candidate_id={candidate_id!r}"
                 ) from exc
             raise
+
+    # ------------------------------------------------------------------
+    # Extensiones PR1b (design.md D-3, `machine.py`) -- lecturas puras para
+    # los guards G1/G2/G5 y los dos entrypoints fusionados adicionales que
+    # `machine.py` necesita (`apply_gate_result`, `mint`). Ninguna toca ni
+    # reordena el CAS generico de arriba (`compare_and_swap_transition`,
+    # ya cubierto por la suite de PR1a) -- son metodos NUEVOS e
+    # independientes, mismo patron transaccional documentado arriba.
+    # ------------------------------------------------------------------
+
+    def get_campaign(self, campaign_id: str) -> sqlite3.Row | None:
+        """G1 (design.md D-2) -- existencia de la fila de campana. Lectura
+        pura; el modo autocommit (`isolation_level=None`) no requiere una
+        transaccion explicita para un solo SELECT."""
+        return self._conn.execute(
+            "SELECT campaign_id FROM campaigns WHERE campaign_id = ?",
+            (campaign_id,),
+        ).fetchone()
+
+    def get_candidate(self, candidate_id: str) -> sqlite3.Row | None:
+        """G2/G5 (design.md D-2) -- fila completa del candidato: estado
+        actual, campana duena, y las columnas que alimentan las
+        precondiciones especificas del target (`owner_approval_ts_ms`)."""
+        return self._conn.execute(
+            "SELECT candidate_id, campaign_id, state, yaml_path, yaml_sha256, "
+            "owner_approval_ts_ms FROM campaign_candidates WHERE candidate_id = ?",
+            (candidate_id,),
+        ).fetchone()
+
+    def record_gate_evidence_only(
+        self,
+        *,
+        campaign_id: str,
+        candidate_id: str,
+        gate_id: str,
+        verdict: str,
+        artifact_path: str | None,
+        artifact_sha256: str | None,
+        details_json: str,
+        produced_at_ms: int,
+    ) -> int:
+        """Evidencia SOLA, sin transicion -- verdicts `INCONCLUSIVE`/
+        `ENGINE_ERROR` (design.md D-3): no consumen presupuesto ni rechazan,
+        pero se persisten igual para auditoria. Una unica sentencia INSERT ya
+        es atomica por si sola -- no necesita el CAS de las otras tres
+        escrituras -- pero AUN ASI toma el write-lock via `BEGIN IMMEDIATE`
+        explicito y mapea busy->`StoreBusyError` con el mismo
+        `_is_busy_error()`/`ROLLBACK` que `compare_and_swap_transition`,
+        `apply_gate_evidence_and_transition` y `mint_candidate`: sin esto,
+        un timeout de lock en este INSERT escapaba como
+        `sqlite3.OperationalError` crudo, violando el contrato documentado
+        de `errors.py` para un driver con politica de retry-on-busy
+        (`machine.apply_gate_result` enruta CADA verdict INCONCLUSIVE/
+        ENGINE_ERROR por aca, `machine.py:227-233`)."""
+        try:
+            self._conn.execute("BEGIN IMMEDIATE;")
+        except sqlite3.OperationalError as exc:
+            if not _is_busy_error(exc):
+                raise
+            raise StoreBusyError(
+                f"timeout esperando el write-lock de evidencia sola "
+                f"(candidate_id={candidate_id!r}, gate_id={gate_id!r}, "
+                f"busy_timeout_ms={self._busy_timeout_ms})"
+            ) from exc
+
+        try:
+            cursor = self._conn.execute(
+                "INSERT INTO campaign_gate_results (campaign_id, candidate_id, "
+                "gate_id, verdict, artifact_path, artifact_sha256, details_json, "
+                "produced_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    campaign_id, candidate_id, gate_id, verdict, artifact_path,
+                    artifact_sha256, details_json, produced_at_ms,
+                ),
+            )
+            self._conn.execute("COMMIT;")
+            return cursor.lastrowid
+        except BaseException as exc:
+            self._conn.execute("ROLLBACK;")
+            if isinstance(exc, sqlite3.OperationalError) and _is_busy_error(exc):
+                raise StoreBusyError(
+                    f"error de sqlite3 durante evidencia-sola de "
+                    f"candidate_id={candidate_id!r}"
+                ) from exc
+            raise
+
+    def apply_gate_evidence_and_transition(
+        self,
+        *,
+        campaign_id: str,
+        candidate_id: str,
+        gate_id: str,
+        verdict: str,
+        artifact_path: str | None,
+        artifact_sha256: str | None,
+        details_json: str,
+        produced_at_ms: int,
+        from_state: str,
+        to_state: str,
+        ts_ms: int,
+        actor: str,
+        reason: str | None = None,
+    ) -> int:
+        """Entrypoint fusionado de `machine.apply_gate_result` (design.md
+        D-3): INSERT de evidencia + CAS del estado + INSERT del log de
+        transiciones, LAS TRES en una unica transaccion `BEGIN IMMEDIATE`
+        ... `COMMIT`. `rowcount != 1` en el CAS revierte TODO -- evidencia
+        incluida -- y levanta `StaleStateError`: un intento sobre un
+        candidato que ya avanzo (o nunca estuvo donde el caller creia) no
+        debe dejar una fila de evidencia huerfana de un verdict que nunca
+        llego a aplicarse."""
+        try:
+            self._conn.execute("BEGIN IMMEDIATE;")
+        except sqlite3.OperationalError as exc:
+            if not _is_busy_error(exc):
+                raise
+            raise StoreBusyError(
+                f"timeout esperando el write-lock (candidate_id={candidate_id!r}, "
+                f"gate_id={gate_id!r})"
+            ) from exc
+
+        try:
+            cursor = self._conn.execute(
+                "INSERT INTO campaign_gate_results (campaign_id, candidate_id, "
+                "gate_id, verdict, artifact_path, artifact_sha256, details_json, "
+                "produced_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    campaign_id, candidate_id, gate_id, verdict, artifact_path,
+                    artifact_sha256, details_json, produced_at_ms,
+                ),
+            )
+            gate_result_id = cursor.lastrowid
+            cas_cursor = self._conn.execute(
+                "UPDATE campaign_candidates SET state = ?, updated_at_ms = ? "
+                "WHERE candidate_id = ? AND campaign_id = ? AND state = ?",
+                (to_state, ts_ms, candidate_id, campaign_id, from_state),
+            )
+            if cas_cursor.rowcount != 1:
+                raise StaleStateError(
+                    f"CAS fallo para candidate_id={candidate_id!r} via gate "
+                    f"{gate_id!r}: esperaba state={from_state!r} "
+                    f"(rowcount={cas_cursor.rowcount})"
+                )
+            self._conn.execute(
+                "INSERT INTO campaign_transitions (campaign_id, candidate_id, "
+                "from_state, to_state, ts_ms, actor, reason, gate_result_id) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    campaign_id, candidate_id, from_state, to_state, ts_ms,
+                    actor, reason, gate_result_id,
+                ),
+            )
+            self._conn.execute("COMMIT;")
+            return gate_result_id
+        except BaseException as exc:
+            self._conn.execute("ROLLBACK;")
+            if isinstance(exc, sqlite3.OperationalError) and _is_busy_error(exc):
+                raise StoreBusyError(
+                    f"error de sqlite3 durante apply_gate_result de "
+                    f"candidate_id={candidate_id!r}"
+                ) from exc
+            raise
+
+    def mint_candidate(
+        self,
+        *,
+        campaign_id: str,
+        candidate_id: str,
+        from_state: str,
+        to_state: str,
+        yaml_sha256: str,
+        ts_ms: int,
+        actor: str,
+        reason: str | None = None,
+    ) -> None:
+        """CAS dedicado de `machine.mint()` (design.md D-3/D-7): identico en
+        forma a `compare_and_swap_transition`, pero ADEMAS estampa
+        `yaml_sha256` en la MISMA transaccion -- el hash congelado nunca
+        queda separado del cambio de estado que lo vuelve autoritativo para
+        todo gate downstream."""
+        try:
+            self._conn.execute("BEGIN IMMEDIATE;")
+        except sqlite3.OperationalError as exc:
+            if not _is_busy_error(exc):
+                raise
+            raise StoreBusyError(
+                f"timeout esperando el write-lock de mint (candidate_id="
+                f"{candidate_id!r})"
+            ) from exc
+
+        try:
+            cursor = self._conn.execute(
+                "UPDATE campaign_candidates SET state = ?, yaml_sha256 = ?, "
+                "updated_at_ms = ? WHERE candidate_id = ? AND campaign_id = ? "
+                "AND state = ?",
+                (
+                    to_state, yaml_sha256, ts_ms, candidate_id, campaign_id,
+                    from_state,
+                ),
+            )
+            if cursor.rowcount != 1:
+                raise StaleStateError(
+                    f"CAS de mint fallo para candidate_id={candidate_id!r}: "
+                    f"esperaba state={from_state!r} (rowcount={cursor.rowcount})"
+                )
+            self._conn.execute(
+                "INSERT INTO campaign_transitions (campaign_id, candidate_id, "
+                "from_state, to_state, ts_ms, actor, reason, gate_result_id) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, NULL)",
+                (campaign_id, candidate_id, from_state, to_state, ts_ms, actor, reason),
+            )
+            self._conn.execute("COMMIT;")
+        except BaseException as exc:
+            self._conn.execute("ROLLBACK;")
+            if isinstance(exc, sqlite3.OperationalError) and _is_busy_error(exc):
+                raise StoreBusyError(
+                    f"error de sqlite3 durante mint de candidate_id={candidate_id!r}"
+                ) from exc
+            raise

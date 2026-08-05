@@ -333,3 +333,39 @@ def test_store_busy_error_on_lock_timeout(tmp_path):
         store.close()
         blocker.execute("ROLLBACK;")
         blocker.close()
+
+
+def test_record_gate_evidence_only_store_busy_error_on_lock_timeout(tmp_path):
+    """`record_gate_evidence_only` (Finding B, judgment day round 1): antes de
+    este fix era el UNICO write path de campana sin mapeo busy->
+    `StoreBusyError` -- un timeout de lock en su INSERT escapaba como
+    `sqlite3.OperationalError` crudo. `machine.apply_gate_result` enruta TODO
+    verdict `INCONCLUSIVE`/`ENGINE_ERROR` por aca (`machine.py:227-233`); un
+    driver siguiendo la politica documentada de retry-on-busy crasheaba en
+    vez de reintentar, perdiendo evidencia de auditoria."""
+    db_path, setup_store = _make_store(tmp_path, "busy_evidence.db")
+    _seed_campaign_and_candidate(db_path, "camp1", "cand1", "GENERATED")
+    setup_store.close()
+
+    blocker = sqlite3.connect(db_path, timeout=1.0, isolation_level=None)
+    blocker.execute("PRAGMA journal_mode=WAL;")
+    blocker.execute("BEGIN IMMEDIATE;")
+    blocker.execute(
+        "UPDATE campaign_candidates SET state='GENERATED' WHERE candidate_id='cand1'"
+    )
+    # `blocker` sostiene el write-lock sin comitear -- nunca lo suelta hasta
+    # el ROLLBACK explicito del finally.
+
+    store = CampaignStore(db_path, busy_timeout_ms=200)
+    try:
+        with pytest.raises(StoreBusyError):
+            store.record_gate_evidence_only(
+                campaign_id="camp1", candidate_id="cand1",
+                gate_id="static_validation", verdict="INCONCLUSIVE",
+                artifact_path=None, artifact_sha256=None,
+                details_json="{}", produced_at_ms=1,
+            )
+    finally:
+        store.close()
+        blocker.execute("ROLLBACK;")
+        blocker.close()
