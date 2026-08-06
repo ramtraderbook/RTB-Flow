@@ -1,0 +1,261 @@
+import { describe, it, expect } from 'vitest'
+import { render, screen, within } from '@testing-library/react'
+import StatusReportPanel from './StatusReportPanel'
+
+function stage(overrides = {}) {
+  return {
+    gate_id: 'cribado',
+    present: true,
+    verdict: 'PASS',
+    gate_result_id: 5,
+    artifact_path: 'results/x/metrics.json',
+    artifact_sha256: 'a'.repeat(64),
+    produced_at_ms: 1735689600000,
+    linked_to_transition: true,
+    details: { result_class: 'SCREENING', signals_present: true },
+    integrity_checked: true,
+    ...overrides,
+  }
+}
+
+function report(overrides = {}) {
+  return {
+    campaign_id: 'camp-1',
+    candidate_id: 'cand-1',
+    current_state: 'CRIBADO_PASSED',
+    stages: [stage()],
+    ...overrides,
+  }
+}
+
+describe('StatusReportPanel', () => {
+  it('renders a loading state', () => {
+    render(<StatusReportPanel state={{ data: null, loading: true, error: null }} />)
+    expect(screen.getByText(/Cargando reporte/)).toBeInTheDocument()
+  })
+
+  it('renders a 409 ReportIntegrityError banner distinctly — the whole report refused to render', () => {
+    render(
+      <StatusReportPanel
+        state={{ data: null, loading: false, error: { status: 409, detail: 'verdict mismatch' } }}
+      />,
+    )
+    expect(screen.getByText(/ReportIntegrityError/)).toBeInTheDocument()
+    expect(screen.getByText(/verdict mismatch/)).toBeInTheDocument()
+  })
+
+  it('renders current_state verbatim', () => {
+    render(<StatusReportPanel state={{ data: report(), loading: false, error: null }} />)
+    expect(screen.getByText('CRIBADO_PASSED')).toBeInTheDocument()
+  })
+
+  it('HARD RULE: integrity_checked=true renders a prominent RE-VERIFICADO badge, not a tooltip', () => {
+    render(
+      <StatusReportPanel
+        state={{ data: report({ stages: [stage({ integrity_checked: true })] }), loading: false, error: null }}
+      />,
+    )
+    const badge = screen.getByTestId('integrity-badge-cribado')
+    expect(badge).toHaveTextContent('RE-VERIFICADO')
+    // The explanation is inline text in the DOM, not a title/hover-only attribute.
+    expect(screen.getByText(/RE-DERIVADO desde el agregado per-item/)).toBeInTheDocument()
+  })
+
+  it('HARD RULE: integrity_checked=false renders a distinct SIN RE-VERIFICAR badge with its reason inline', () => {
+    render(
+      <StatusReportPanel
+        state={{
+          data: report({
+            stages: [stage({ gate_id: 'smoke', verdict: 'PASS', integrity_checked: false })],
+          }),
+          loading: false,
+          error: null,
+        }}
+      />,
+    )
+    const badge = screen.getByTestId('integrity-badge-smoke')
+    expect(badge).toHaveTextContent('SIN RE-VERIFICAR')
+    expect(screen.getByText(/no es re-derivable de forma estructuralmente probada/)).toBeInTheDocument()
+  })
+
+  it('ENGINE_ERROR rows are never recomputed — explanation says so, badge stays SIN RE-VERIFICAR', () => {
+    render(
+      <StatusReportPanel
+        state={{
+          data: report({
+            stages: [stage({ gate_id: 'replay', verdict: 'ENGINE_ERROR', integrity_checked: false })],
+          }),
+          loading: false,
+          error: null,
+        }}
+      />,
+    )
+    expect(screen.getByTestId('integrity-badge-replay')).toHaveTextContent('SIN RE-VERIFICAR')
+    expect(screen.getByText(/error de motor/)).toBeInTheDocument()
+  })
+
+  it('an absent stage renders AUSENTE, never a fabricated verdict or integrity badge', () => {
+    render(
+      <StatusReportPanel
+        state={{
+          data: report({
+            stages: [
+              stage({
+                gate_id: 'oos',
+                present: false,
+                verdict: null,
+                gate_result_id: null,
+                artifact_path: null,
+                artifact_sha256: null,
+                produced_at_ms: null,
+                linked_to_transition: false,
+                details: null,
+                integrity_checked: false,
+              }),
+            ],
+          }),
+          loading: false,
+          error: null,
+        }}
+      />,
+    )
+    const card = screen.getByTestId('stage-oos')
+    expect(within(card).getByText('AUSENTE')).toBeInTheDocument()
+    expect(within(card).queryByTestId('integrity-badge-oos')).not.toBeInTheDocument()
+  })
+
+  it('Judgment Day finding E: present=true with verdict=null does not crash — renders INCONCLUSIVE chrome, no TypeError', () => {
+    render(
+      <StatusReportPanel
+        state={{
+          data: report({ stages: [stage({ gate_id: 'smoke', present: true, verdict: null })] }),
+          loading: false,
+          error: null,
+        }}
+      />,
+    )
+    const card = screen.getByTestId('stage-smoke')
+    expect(within(card).getByTestId('integrity-badge-smoke')).toBeInTheDocument()
+  })
+
+  it('Judgment Day finding H: an absent stage under a TERMINAL candidate state (CANDIDATE_REJECTED) reads as unreachable, not AUSENTE', () => {
+    render(
+      <StatusReportPanel
+        state={{
+          data: report({
+            current_state: 'CANDIDATE_REJECTED',
+            stages: [
+              stage({
+                gate_id: 'oos',
+                present: false,
+                verdict: null,
+                integrity_checked: false,
+                details: null,
+              }),
+            ],
+          }),
+          loading: false,
+          error: null,
+        }}
+      />,
+    )
+    const card = screen.getByTestId('stage-oos')
+    expect(within(card).getByTestId('unreachable-badge-oos')).toHaveTextContent('INALCANZABLE')
+    expect(within(card).queryByText('AUSENTE')).not.toBeInTheDocument()
+  })
+
+  it('Judgment Day finding H: an absent stage under a NON-terminal candidate state still reads as AUSENTE, not unreachable', () => {
+    render(
+      <StatusReportPanel
+        state={{
+          data: report({
+            current_state: 'CRIBADO_PASSED',
+            stages: [
+              stage({
+                gate_id: 'oos',
+                present: false,
+                verdict: null,
+                integrity_checked: false,
+                details: null,
+              }),
+            ],
+          }),
+          loading: false,
+          error: null,
+        }}
+      />,
+    )
+    const card = screen.getByTestId('stage-oos')
+    expect(within(card).getByText('AUSENTE')).toBeInTheDocument()
+    expect(within(card).queryByTestId('unreachable-badge-oos')).not.toBeInTheDocument()
+  })
+
+  it('Judgment Day round 2 finding D: an absent stage under APPROVED_FOR_REAL reads as missing evidence, not merely unreachable', () => {
+    render(
+      <StatusReportPanel
+        state={{
+          data: report({
+            current_state: 'APPROVED_FOR_REAL',
+            stages: [
+              stage({
+                gate_id: 'oos',
+                present: false,
+                verdict: null,
+                integrity_checked: false,
+                details: null,
+              }),
+            ],
+          }),
+          loading: false,
+          error: null,
+        }}
+      />,
+    )
+    const card = screen.getByTestId('stage-oos')
+    expect(within(card).getByTestId('missing-evidence-badge-oos')).toHaveTextContent('EVIDENCIA FALTANTE')
+    expect(within(card).queryByTestId('unreachable-badge-oos')).not.toBeInTheDocument()
+    expect(within(card).queryByText('AUSENTE')).not.toBeInTheDocument()
+  })
+
+  it('Judgment Day round 2 finding B: redacts a reserved oos_from/oos_to key smuggled inside stage.artifact_path', () => {
+    render(
+      <StatusReportPanel
+        state={{
+          data: report({
+            stages: [
+              stage({
+                gate_id: 'cribado',
+                artifact_path: '{"path": "results/x.json", "oos_from": "2026-07-01"}',
+              }),
+            ],
+          }),
+          loading: false,
+          error: null,
+        }}
+      />,
+    )
+    expect(screen.queryByText(/2026-07-01/)).not.toBeInTheDocument()
+  })
+
+  it('renders the gate details as key:value pairs, redacting a smuggled oos_from/oos_to key (defense-in-depth)', () => {
+    render(
+      <StatusReportPanel
+        state={{
+          data: report({
+            stages: [
+              stage({
+                gate_id: 'approved_for_paper',
+                details: { scenarios: { verdict: 'PASS' }, oos_from: '2026-07-01', oos_to: '2026-07-08' },
+              }),
+            ],
+          }),
+          loading: false,
+          error: null,
+        }}
+      />,
+    )
+    expect(screen.queryByText(/2026-07-01/)).not.toBeInTheDocument()
+    expect(screen.queryByText(/2026-07-08/)).not.toBeInTheDocument()
+    expect(screen.getByText(/clave reservada de la ventana OOS/)).toBeInTheDocument()
+  })
+})

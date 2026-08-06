@@ -141,7 +141,84 @@ Repo rules: never build after changes; no `Co-Authored-By`; conventional commits
       seams (`SensitivityThresholds`, `PAPER_PASSED`/`TESTNET_PASSED`
       `GateContractNotDefined`) rather than overselling the layer's coverage.
 
+## Phase 6: Operator UI (frontend, read-only)
+
+Branch `feat/campaign-ui`, baselined on `origin/master @ 1a7ef6d`. Phases 1-5
+(backend: state machine, gates, driver, reporting, API) were ALREADY MERGED
+to master — this phase is purely a NEW frontend surface consuming the 5
+GET-only endpoints of `backend_nautilus/api/campaign_routes.py`
+(`/api/campaigns`, `.../candidates`, `.../transitions`, `.../report`,
+`.../run-report`). No backend file was touched.
+
+- [x] 6.1 `frontend/src/components/campaign/campaignApi.ts` — thin READ-ONLY
+      client (types + fetch helpers) for the 5 GET endpoints, response
+      shapes copied verbatim from `campaign_routes.py`'s `_row_to_*_dict`
+      helpers and `reporting.py`'s `StagePanel`/`CandidateStatusReport`/
+      `RunReport` dataclasses. No write/mutate function of any kind.
+- [x] 6.2 `frontend/src/components/campaign/reservedWindowGuard.ts` +
+      `DetailsBlock.tsx` — client-side defense-in-depth mirror of
+      `reporting.py::_reject_reserved_window_leak`: recursively strips any
+      `oos_from`/`oos_to` key from arbitrary evidence JSON before rendering
+      it, showing a loud warning instead of the value if it ever fires (the
+      backend already refuses to persist/serve that shape; this is a SECOND
+      independent layer on the new UI surface, not a replacement).
+- [x] 6.3 `useCampaignData.ts` — 3 fetch-on-demand hooks
+      (`useCampaignsList`, `useCampaignCandidates`, `useCandidateArtifacts`)
+      driving the selection cascade (campaign -> candidate -> report/
+      run-report/transitions, fetched independently so a 409 on `/report`
+      never blocks `/run-report`/`/transitions`).
+- [x] 6.4 `CampaignList.tsx` / `CandidateList.tsx` / `TransitionLogTable.tsx`
+      — list/select panels + the full append-only transition log, in
+      backend write order.
+- [x] 6.5 `StatusReportPanel.tsx` (+ `gateLabels.ts`, `integrityChecked.ts`)
+      — one card per `StagePanel`. **`integrity_checked` surfaced
+      PROMINENTLY**: a large, unmissable "RE-VERIFICADO"/"SIN
+      RE-VERIFICAR" badge per stage with an inline (never tooltip-only)
+      explanation of why, distinguishing re-derived-and-matched from
+      shown-on-trust (`static_validation`/`smoke` by design, `ENGINE_ERROR`
+      rows, or an absent stage).
+- [x] 6.6 `RunReportPanel.tsx` — renders `RunReport`. **Never renders the
+      reserved OOS dates**: only `is_from`/`is_to` (IS window) and the
+      `oos_status` badge (`reserved`/`revealed`/`consumed`), with the
+      client-side redaction guard (6.2) as a second layer on
+      `in_sample_metrics`. **`unsatisfiable_risk_skips` renders as the
+      literal `not_modeled`** (never `0`/`—`/`N/A`/empty) with an inline
+      explanation (convergence/percent-of-capital sizing, `fixed_cash_risk`
+      is a declared non-goal).
+- [x] 6.7 `CampaignGovernancePanel.tsx` + `campaignTheme.ts` — shell:
+      selectors + 3 tabs (Reporte de estado / Reporte de run /
+      Transiciones), explicit 404/409/503 handling via `ApiErrorBanner.tsx`
+      (409 rendered as a distinct "reporte rehusado" state, never a
+      generic toast). Zero mutating controls anywhere in the tree.
+- [x] 6.8 `frontend/src/pages/CampaignPage.tsx` — route `/campaigns`, error
+      boundary mirroring `RobustnessPage.tsx`. Wired in `App.tsx` (route)
+      and `Header.tsx` (nav link, `CAMPAIGNS`, pink `#f472b6`, unused by
+      any sibling nav color).
+- [x] 6.9 Co-located Vitest tests (`*.test.jsx`/`*.test.ts`) for every
+      component/hook/util above — 48 new tests, including a dedicated test
+      asserting no rendered output contains an OOS-looking date when the
+      API payload has none (and a defense-in-depth variant proving a
+      smuggled `oos_from`/`oos_to` key is redacted + warned, never shown),
+      and a dedicated test asserting `unsatisfiable_risk_skips` renders the
+      literal `not_modeled` (never `0`/`—`/`N/A`/empty).
+
+**Files created**: `frontend/src/components/campaign/{campaignApi,
+reservedWindowGuard,DetailsBlock,useCampaignData,CampaignList,
+CandidateList,TransitionLogTable,gateLabels,integrityChecked,
+StatusReportPanel,RunReportPanel,CampaignGovernancePanel,campaignTheme,
+ApiErrorBanner}.{ts,tsx}` + their co-located `*.test.{ts,jsx}` files,
+`frontend/src/pages/CampaignPage.tsx`.
+**Files modified**: `frontend/src/App.tsx` (route), `frontend/src/components/Header.tsx` (nav link).
+
+Test results (real output, verified): `cd frontend && npm test` (Vitest,
+run-once) → **943 passed**, 94 test files, 0 failed (full suite, includes
+the 48 new tests across 7 new test files — zero regressions). Focused run
+(`npx vitest run src/components/campaign src/pages/CampaignPage.tsx`) →
+**48 passed**, 7 test files. `npx tsc --noEmit` → clean, zero type errors.
+`npm run build` was NEVER run (hard rule).
+
 ## Test Commands
 
 - P1 Nautilus suite: `C:/Users/Administrator/Desktop/RTB-Flow-v1.0/.venv-nautilus/Scripts/python.exe -m pytest backend_nautilus/tests/test_campaign_*.py -v` (outside `pytest.ini` `testpaths = backend/tests` — must be invoked explicitly).
 - P1 legacy suite: `pytest backend/tests/test_campaign_schema_migration.py` (inside default scope).
+- P6 frontend suite: `cd frontend && npm test` (943 passed, full suite) / `npx vitest run src/components/campaign src/pages/CampaignPage.tsx` (48 passed, focused).

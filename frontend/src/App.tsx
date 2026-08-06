@@ -18,6 +18,7 @@ import BacktestPaperComparatorPage from './pages/BacktestPaperComparatorPage'
 import RobustnessPage from './pages/RobustnessPage'
 import FleetPage from './pages/FleetPage'
 import SetupProbabilityPage from './pages/SetupProbabilityPage'
+import CampaignPage from './pages/CampaignPage'
 
 export default function App() {
   useWebSocket()
@@ -59,6 +60,7 @@ export default function App() {
           <Route path="/robustness" element={<RobustnessPage />} />
           <Route path="/setup-probability" element={<SetupProbabilityPage />} />
           <Route path="/fleet" element={<FleetPage />} />
+          <Route path="/campaigns" element={<CampaignPage />} />
         </Routes>
       </main>
 
