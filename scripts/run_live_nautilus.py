@@ -2865,12 +2865,26 @@ class _PublisherThread(threading.Thread):
 
         ADR-004 (SDD-3): dict path is the native (nautilus_trade_fill) path;
         object path is the compat (compat_fixed_slippage) path.
+
+        `status` (judgment day round 1, GRUPO B fix, `campaign/gates/
+        live_gates.py::PaperParityGate`): the native ledger's `status`
+        (`"OPEN"`/`"CLOSED"`/`"ABANDONED_ON_RESTART"`,
+        `YAMLSignalStrategy.native_trades_for_metrics()`) is now carried
+        through into the snapshot -- it used to be dropped here, so the
+        paper-parity gate had no field to filter a live session's
+        still-`OPEN` row or an `ABANDONED_ON_RESTART` row out of its
+        comparison. Compat-lane objects have no native `status` concept:
+        `TradeSimulator.trade_history` only ever appends a trade once it
+        CLOSES (verified: `backend_nautilus/backtest/simulator.py`, every
+        `trade_history.append` call site follows a close), so `"CLOSED"`
+        is the accurate default for that branch, not a guess.
         """
         if isinstance(t, dict):
             return {
                 "id": int(t.get("id") or 0),
                 "strategy_name": str(t.get("strategy_name") or ""),
                 "direction": str(t.get("direction") or ""),
+                "status": str(t.get("status") or ""),
                 "entry_time": float(t.get("entry_time") or 0.0),
                 "exit_time": float(t.get("exit_time") or 0.0),
                 "entry_price": float(t.get("entry_price") or 0.0),
@@ -2898,6 +2912,7 @@ class _PublisherThread(threading.Thread):
             "id": int(getattr(t, "id", 0)),
             "strategy_name": str(getattr(t, "strategy_name", "")),
             "direction": str(getattr(t, "direction", getattr(t, "side", ""))),
+            "status": str(getattr(t, "status", "CLOSED") or "CLOSED"),
             "entry_time": float(getattr(t, "entry_time", getattr(t, "entry_time_ms", 0.0))),
             "exit_time": float(getattr(t, "exit_time", getattr(t, "exit_time_ms", 0.0)) or 0.0),
             "entry_price": float(getattr(t, "entry_price", 0.0)),

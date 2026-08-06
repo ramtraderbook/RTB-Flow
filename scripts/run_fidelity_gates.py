@@ -147,6 +147,19 @@ BASE_GATE_ARGS = [
     # CI job ever invoked bare `pytest`. Pure stdlib (`re` + file read), no
     # `nautilus_trader` import, <1s wall.
     "backend_nautilus/tests/test_campaign_sensitivity_dsr_threshold.py",
+    # Campaign Governance Layer / live-publisher drift guard (judgment day
+    # round 2 de fix, Finding C): `test_campaign_live_trade_history_cap_
+    # drift.py` parses `scripts/run_live_nautilus.py::_PublisherThread.
+    # _MAX_TRADE_HISTORY` and compares it byte-for-byte against
+    # `live_gates.py::_LIVE_TRADE_HISTORY_CAP` -- `campaign/`'s import rule
+    # forbids importing the live runner directly, so the two are hand-copied
+    # literals with no other cross-check (the only other test touching the
+    # constant imports it FROM the module under test to size its own
+    # fixture, which can never catch a change on the live side). Same class
+    # of dead-gate risk as the DSR guard above: lives under
+    # `backend_nautilus/tests/`, outside `pytest.ini`'s default scope. Pure
+    # stdlib (`re` + file read), no `nautilus_trader` import, <1s wall.
+    "backend_nautilus/tests/test_campaign_live_trade_history_cap_drift.py",
 ]
 # Task 2.1 slice: nightly widens only to the existing import-safe characterization skeleton.
 NIGHTLY_EXTRA_ARGS = [
@@ -273,6 +286,12 @@ GATE_BY_PATTERN = {
     # EVERY OTHER gate in the summary. Distinct name, own file, no collision
     # risk with any existing gate name above.
     "test_campaign_sensitivity_dsr_threshold.py": "campaign_sensitivity_drift",
+    # Campaign Governance Layer / live-publisher drift guard (judgment day
+    # round 2 de fix, Finding C): distinct name, own file, no collision risk
+    # with any existing gate name above -- same wiring discipline the DSR
+    # guard's own entry above establishes (a gate missing from this mapping
+    # misattributes its failures to every other gate in the summary).
+    "test_campaign_live_trade_history_cap_drift.py": "campaign_live_cap_drift",
 }
 
 

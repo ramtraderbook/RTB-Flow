@@ -52,7 +52,19 @@ sys.path.insert(0, str(PROJECT_ROOT))
 # Single source of truth used by the production gate AND the ±1/±2 guard tests.
 # Changing this constant to 2 WILL make test_bar_window_plus_two_fails go RED,
 # which is the intended guard against accidental tolerance widening.
-BAR_WINDOW_TOLERANCE = 1
+#
+# Judgment day round 1, GRUPO A (CRITICAL fix): `BAR_WINDOW_TOLERANCE` and
+# `_bar_index` used to be DEFINED here and imported lazily by the production
+# gate (`campaign/gates/live_gates.py::PaperParityGate.evaluate()`), making
+# pytest a runtime dependency of the promotion path and exposing the host
+# process to this file's own `sys.path` mutation above. Both now live in the
+# PRODUCTION module `backend_nautilus/campaign/gates/bar_window.py` — this
+# file imports them from there (aliased to the original names so every
+# assertion below is unchanged) instead of defining a second copy.
+from backend_nautilus.campaign.gates.bar_window import (
+    BAR_WINDOW_TOLERANCE,
+    bar_index as _bar_index,
+)
 
 # ── Fixture paths ──────────────────────────────────────────────────────────────
 FIXTURE_ROOT = _THIS_FILE.parent / "fixtures"
@@ -132,20 +144,6 @@ def _load_expected() -> list[dict[str, Any]]:
     )
     with EXPECTED_PATH.open(encoding="utf-8") as f:
         return json.load(f)
-
-
-def _bar_index(entry_time_val: Any) -> int:
-    """Convert entry_time to 5m bar index. Handles both ms and ns formats.
-
-    Compat lane exports entry_time in milliseconds (TradeSimulator convention).
-    Native lane exports entry_time in nanoseconds (Nautilus event convention).
-    Normalize both to the same unit before computing the bar index.
-    """
-    raw = int(entry_time_val)
-    # Values > 10^13 are nanoseconds (e.g. 1781078700000000000); convert to ms.
-    if raw > 10_000_000_000_000:
-        raw = raw // 1_000_000
-    return raw // 300_000
 
 
 # ── Main parity gate ───────────────────────────────────────────────────────────

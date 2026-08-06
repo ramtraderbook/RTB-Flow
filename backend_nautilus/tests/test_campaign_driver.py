@@ -41,6 +41,7 @@ from backend_nautilus.campaign.errors import (
     CacheFlagRefusedError,
     CandidateAlreadyTerminalError,
     CandidateNotMintedError,
+    CorruptCampaignBriefError,
     MintedYamlParametersNotJsonSerializableError,
     MintedYamlParamsMismatchError,
     MintedYamlUnparseableError,
@@ -1024,6 +1025,133 @@ def _seeded_latency(tmp_path, subdir: str):
 
 
 _ADJACENT_PAIRS = list(zip(_LADDER[:-1], _LADDER[1:]))
+
+
+def _seed_campaign_with_brief(db_path: str, campaign_id: str, brief_json: str) -> None:
+    """Espejo de `_seed_campaign` pero con un `brief_json` custom -- usado
+    para probar `CampaignDriver._resolve_min_trades()` (Task 9.1,
+    `campaign-governance-layer`) contra distintas formas de brief
+    persistido."""
+    con = sqlite3.connect(db_path)
+    con.execute(
+        "INSERT INTO campaigns (campaign_id, created_at_ms, symbol, brief_json, "
+        "is_from, is_to, oos_from, oos_to) VALUES (?, 0, 'BTCUSDT', ?, ?, ?, ?, ?)",
+        (campaign_id, brief_json, _IS_FROM, _IS_TO, _OOS_FROM, _OOS_TO),
+    )
+    con.commit()
+    con.close()
+
+
+class TestMinTradesEnforcement:
+    """Task 9.1 (`campaign-governance-layer`): `StrategyBrief.min_trades`
+    (persisted verbatim in `campaigns.brief_json`) is resolved by
+    `CampaignDriver._resolve_min_trades()` and enforced ONLY at the REPLAY
+    stage (`ReplayGate`, `campaign/gates/backtest_gates.py`)."""
+
+    def test_resolve_min_trades_reads_persisted_brief(self, tmp_path):
+        db_path, store = _make_store(tmp_path)
+        _seed_campaign_with_brief(db_path, "camp1", json.dumps({"min_trades": 15}))
+        driver = _make_driver(store, tmp_path, job_manager=_FakeJobManager([]))
+        assert driver._resolve_min_trades() == 15
+
+    def test_resolve_min_trades_none_when_absent(self, tmp_path):
+        db_path, store = _make_store(tmp_path)
+        _seed_campaign(db_path, "camp1")  # brief_json='{}' -- sin min_trades
+        driver = _make_driver(store, tmp_path, job_manager=_FakeJobManager([]))
+        assert driver._resolve_min_trades() is None
+
+    def test_resolve_min_trades_raises_on_malformed_brief_json(self, tmp_path):
+        """Judgment-day round 1, GRUPO F -- CRITICAL fix: a brief_json that
+        is not valid JSON at all is CORRUPTION, not "no minimum declared"
+        -- it must refuse loudly instead of silently disabling the owner's
+        min_trades control."""
+        db_path, store = _make_store(tmp_path)
+        _seed_campaign_with_brief(db_path, "camp1", "not json at all")
+        driver = _make_driver(store, tmp_path, job_manager=_FakeJobManager([]))
+        with pytest.raises(CorruptCampaignBriefError):
+            driver._resolve_min_trades()
+
+    def test_resolve_min_trades_raises_on_non_positive_value(self, tmp_path):
+        """`min_trades` PRESENT but invalid (e.g. negative) can never have
+        survived `authoring.StrategyBrief.validate()` at write time -- a
+        malformed value at read time is corruption, never a legitimate
+        absence, so this must raise rather than silently resolve to
+        `None`."""
+        db_path, store = _make_store(tmp_path)
+        _seed_campaign_with_brief(db_path, "camp1", json.dumps({"min_trades": -3}))
+        driver = _make_driver(store, tmp_path, job_manager=_FakeJobManager([]))
+        with pytest.raises(CorruptCampaignBriefError):
+            driver._resolve_min_trades()
+
+    def test_resolve_min_trades_raises_when_campaign_missing(self, tmp_path):
+        """A candidate whose campaign row cannot be found at all cannot be
+        distinguished from "brief unreadable" -- refuse instead of
+        resolving to None."""
+        db_path, store = _make_store(tmp_path)
+        driver = _make_driver(
+            store, tmp_path, job_manager=_FakeJobManager([]), campaign_id="ghost",
+        )
+        with pytest.raises(CorruptCampaignBriefError):
+            driver._resolve_min_trades()
+
+    def test_replay_stage_downgrades_to_fail_when_below_declared_min_trades(self, tmp_path):
+        db_path, store = _make_store(tmp_path)
+        _seed_campaign_with_brief(db_path, "camp1", json.dumps({"min_trades": 10}))
+        _seed_candidate_at(db_path, "camp1", "cand1", "CRIBADO_PASSED")
+        results_dir = tmp_path / "replay_run"
+        _write_metrics(
+            results_dir,
+            {"date_from": _IS_FROM, "date_to": _IS_TO, "result_class": "VALIDATED", "total_trades": 2},
+        )
+        driver = _make_driver(store, tmp_path, job_manager=_FakeJobManager([]))
+        result = _run(
+            driver.advance(
+                now_ms=_NOW_MS, stage_inputs=StageInputs(replay_results_dir=str(results_dir))
+            )
+        )
+        assert result.verdict == Verdict.FAIL
+        assert result.details["min_trades_check"]["below_min"] is True
+        # FAIL -> CANDIDATE_REJECTED (mismo criterio que cualquier otro FAIL
+        # de gate, machine.apply_gate_result).
+        assert _read_candidate(db_path, "cand1")["state"] == "CANDIDATE_REJECTED"
+
+    def test_replay_stage_passes_when_min_trades_satisfied(self, tmp_path):
+        db_path, store = _make_store(tmp_path)
+        _seed_campaign_with_brief(db_path, "camp1", json.dumps({"min_trades": 10}))
+        _seed_candidate_at(db_path, "camp1", "cand1", "CRIBADO_PASSED")
+        results_dir = tmp_path / "replay_run"
+        _write_metrics(
+            results_dir,
+            {"date_from": _IS_FROM, "date_to": _IS_TO, "result_class": "VALIDATED", "total_trades": 25},
+        )
+        driver = _make_driver(store, tmp_path, job_manager=_FakeJobManager([]))
+        result = _run(
+            driver.advance(
+                now_ms=_NOW_MS, stage_inputs=StageInputs(replay_results_dir=str(results_dir))
+            )
+        )
+        assert result.verdict == Verdict.PASS
+        assert _read_candidate(db_path, "cand1")["state"] == "REPLAY_PASSED"
+
+    def test_cribado_stage_never_receives_min_trades_kwarg(self, tmp_path):
+        """CribadoGate.evaluate() does not accept a `min_trades` kwarg at
+        all -- if the driver ever passed it there by mistake, this test
+        raises a `TypeError` instead of silently succeeding."""
+        db_path, store = _make_store(tmp_path)
+        _seed_campaign_with_brief(db_path, "camp1", json.dumps({"min_trades": 999}))
+        _seed_candidate_at(db_path, "camp1", "cand1", "MINTED")
+        results_dir = tmp_path / "cribado_run"
+        _write_metrics(
+            results_dir,
+            {"date_from": _IS_FROM, "date_to": _IS_TO, "result_class": "SCREENING", "total_trades": 3},
+        )
+        driver = _make_driver(store, tmp_path, job_manager=_FakeJobManager([]))
+        result = _run(
+            driver.advance(
+                now_ms=_NOW_MS, stage_inputs=StageInputs(cribado_results_dir=str(results_dir))
+            )
+        )
+        assert result.verdict == Verdict.PASS  # never downgraded by min_trades
 
 
 class TestResumabilityAcrossFreshDriverInstances:

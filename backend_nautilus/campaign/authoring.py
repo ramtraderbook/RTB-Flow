@@ -61,6 +61,7 @@ from backend_nautilus.campaign.errors import (
     CorruptPersistedState,
     InvalidApprovedParametersError,
     InvalidBriefSectionTypeError,
+    InvalidMinTradesError,
     InvalidWindowsError,
     MissingBriefSectionError,
     ReproductionOutcomeMismatch,
@@ -243,6 +244,23 @@ class StrategyBrief:
     mapeo al modelo de sizing existente (`position_size.base_pct`/
     `per_extra_optional`/`max_pct`) ocurre en la autoria de la YAML por el
     asistente (D-7 paso 2), fuera del alcance de este modulo.
+
+    `min_trades` (Task 9.1, `campaign-governance-layer`): numero MINIMO de
+    trades que el owner declara como umbral de significancia estadistica
+    para un run promovible -- distinto de las 12 secciones/atributos
+    originales de este dataclass (`_REQUIRED_SECTIONS`, verificado por
+    `rg`), NUNCA required por si mismo (nace `None`, "el owner no declaro un
+    minimo" es una omision valida, a diferencia de una seccion core faltante
+    -- este campo NO se agrega a `_REQUIRED_SECTIONS`, asi que no rompe el
+    contrato literal de la spec "StrategyBrief Eight-Section Input Contract"
+    ["exactly these eight sections"]). Cuando SI se declara (no-`None`),
+    `validate()` lo exige entero positivo -- fail-closed, mismo criterio que
+    el resto de este metodo, nunca un default silencioso ni un `TypeError`
+    crudo. Se persiste verbatim en `brief_json` (ver `to_dict()`/
+    `to_json()`) y se hace CUMPLIR en `REPLAY_PASSED`
+    (`campaign/gates/backtest_gates.py::ReplayGate`, via
+    `CampaignDriver._resolve_min_trades`) -- ver el docstring de ese gate
+    para la decision de "enforce donde es conocible" vs. "solo persistir".
     """
 
     symbol: str | None = None
@@ -257,6 +275,7 @@ class StrategyBrief:
     oos_to: str | None = None
     parameters: Mapping[str, Any] | None = None
     logic: str | None = None
+    min_trades: int | None = None
 
     def validate(self) -> None:
         """Fail-closed (spec, owner decisions): seccion faltante ->
@@ -265,9 +284,11 @@ class StrategyBrief:
         (o de tipo incorrecto) -> `UnsupportedDirectionsError`; sizing/
         execution/parameters mal tipados (no-mapping) ->
         `InvalidBriefSectionTypeError`; ventanas mal formadas/invertidas/
-        superpuestas/no-calendario -> `InvalidWindowsError`. Ningun caso cae
-        en un default silencioso ni en un `TypeError`/`ValueError` crudo de
-        stdlib (Finding G, judgment day round 1: antes `validate()` solo
+        superpuestas/no-calendario -> `InvalidWindowsError`; `min_trades`
+        declarado (no-`None`) pero no entero positivo ->
+        `InvalidMinTradesError` (Task 9.1). Ningun caso cae en un default
+        silencioso ni en un `TypeError`/`ValueError` crudo de stdlib
+        (Finding G, judgment day round 1: antes `validate()` solo
         chequeaba `is None` para sizing/execution/parameters y solo
         membresia de frozenset para symbol -- un `symbol` no hasheable, o un
         `sizing`/`execution`/`parameters` mal tipado, pasaban `validate()` y
@@ -281,6 +302,16 @@ class StrategyBrief:
             raise MissingBriefSectionError(
                 f"StrategyBrief omite seccion(es) requerida(s), sin default "
                 f"silencioso: {missing}"
+            )
+        if self.min_trades is not None and (
+            isinstance(self.min_trades, bool)
+            or not isinstance(self.min_trades, int)
+            or self.min_trades <= 0
+        ):
+            raise InvalidMinTradesError(
+                f"min_trades={self.min_trades!r} declarado pero no es un "
+                f"entero positivo -- rehusado, nunca se sustituye en "
+                f"silencio ni se trata como 'sin minimo'"
             )
         if not isinstance(self.symbol, str) or self.symbol not in SUPPORTED_SYMBOLS:
             raise UnsupportedSymbolError(
@@ -341,6 +372,7 @@ class StrategyBrief:
             "oos_to": self.oos_to,
             "parameters": dict(self.parameters) if self.parameters is not None else None,
             "logic": self.logic,
+            "min_trades": self.min_trades,
         }
 
     def to_json(self) -> str:

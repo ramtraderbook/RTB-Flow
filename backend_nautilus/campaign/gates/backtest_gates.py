@@ -67,6 +67,7 @@ from pathlib import Path
 from typing import Any
 
 from backend_nautilus.campaign.contracts import GateResult, Verdict
+from backend_nautilus.campaign.errors import InvalidMinTradesError
 from backend_nautilus.campaign.gates.base import (
     GateContext,
     assert_content_bound,
@@ -398,14 +399,63 @@ class ReplayGate:
     excluye estructuralmente cualquier corrida con cache (`used_cache=True`
     siempre produce `SCREENING`, nunca `VALIDATED`), asi que un
     `result_class == "VALIDATED"` implica por construccion que no se uso
-    cache; este gate no necesita re-chequear `execution_mode` por separado."""
+    cache; este gate no necesita re-chequear `execution_mode` por separado.
+
+    `min_trades` (Task 9.1, `campaign-governance-layer`): el owner declara
+    un numero MINIMO de trades en `StrategyBrief.min_trades`
+    (`campaign/authoring.py`) -- section 6 del brief. `total_trades` es un
+    campo REAL y ya presente en `metrics.json`
+    (`scripts/run_backtest_nautilus.py`, el mismo que `SmokeGate` ya lee
+    como su proxy de "cargo y se evaluo"), asi que este umbral se puede
+    ENFORCEAR aca sin inventar ningun campo/artefacto nuevo: un run que
+    produjo MENOS trades que el minimo declarado no es un resultado
+    promovible, aunque su `result_class` sea `VALIDATED`. `min_trades=None`
+    significa UNICAMENTE "el owner no declaro un minimo" -- es un NO-OP
+    total: comportamiento IDENTICO al gate pre-Task-9.1 para todo caller
+    existente que no pase este parametro. Correccion (judgment-day round 2,
+    GRUPO B -- WARNING, docstring desactualizado): esta linea decia que
+    `None` tambien podia significar "el driver no pudo resolverlo" via un
+    fail-soft de `CampaignDriver._resolve_min_trades`; eso dejo de ser
+    alcanzable desde el Fix F de judgment-day round 1 (GRUPO F) --
+    `_resolve_min_trades()` ahora levanta `CorruptCampaignBriefError`
+    fail-LOUD ante cualquier lectura fallida que no sea "sin minimo
+    declarado" (ver el docstring propio de ese metodo en `driver.py`), asi
+    que un `min_trades` corrupto/tamperado nunca llega aca como `None`.
+
+    **Validacion del propio kwarg (Finding G, judgment day round 1 --
+    SUGGESTION)**: este gate ya validaba el campo `total_trades` DENTRO del
+    artefacto (`bool` correctamente excluido), pero nunca su PROPIO
+    argumento `min_trades` -- un caller directo pasando `True` (que Python
+    trata como `1` bajo `isinstance(..., int)`), un `int` negativo, o un
+    `float`, producia una comparacion sin sentido en vez de una refusal de
+    taxonomia clara. `min_trades` es un kwarg de una API PUBLICA de este
+    paquete (`Gate.evaluate`), no un campo de artefacto leido de disco --
+    mismo criterio que una ronda anterior ya establecio para `dsr_min`
+    (`SensitivityThresholds`, `analysis_gates.py`): un valor mal tipado
+    pasado por el CALLER es un error de USO, no evidencia insuficiente
+    sobre el candidato, asi que se rehusa con `InvalidMinTradesError`
+    (reusa la MISMA excepcion que `authoring.StrategyBrief.validate()` ya
+    usa para la identica forma de valor invalido -- nunca una segunda
+    taxonomia para el mismo problema) ANTES de leer cualquier artefacto."""
 
     gate_id = "replay"
 
     def __init__(self, store: CampaignStore) -> None:
         self._store = store
 
-    def evaluate(self, ctx: GateContext, *, results_dir: str) -> GateResult:
+    def evaluate(
+        self, ctx: GateContext, *, results_dir: str, min_trades: int | None = None,
+    ) -> GateResult:
+        if min_trades is not None and (
+            isinstance(min_trades, bool)
+            or not isinstance(min_trades, int)
+            or min_trades <= 0
+        ):
+            raise InvalidMinTradesError(
+                f"gate_id={self.gate_id!r}: min_trades={min_trades!r} "
+                f"invalido -- debe ser un int positivo o None ('sin minimo "
+                f"declarado'), nunca bool/negativo/no-entero"
+            )
         path, payload, digest = _read_metrics(results_dir)
         if payload is None:
             return engine_error_result(
@@ -446,7 +496,49 @@ class ReplayGate:
         )
 
         result_class = payload.get("result_class")
+        total_trades = payload.get("total_trades")
         verdict = Verdict.PASS if result_class == RESULT_CLASS_VALIDATED else Verdict.FAIL
+
+        min_trades_check: dict[str, Any] | None = None
+        if min_trades is not None:
+            # `min_trades` SOLO puede downgradear un PASS a FAIL -- nunca
+            # promueve un `result_class` que ya fallo por su cuenta, y nunca
+            # inventa un tercer veredicto. Espejo del criterio ya
+            # establecido para `total_trades` en `SmokeGate.evaluate`
+            # (campo mal tipado/ausente == evidencia insuficiente, no un
+            # veredicto sobre el candidato): si el owner declaro un minimo
+            # pero `total_trades` no es un entero valido, este gate se
+            # rehusa con `ENGINE_ERROR` en vez de comparar contra basura.
+            if not isinstance(total_trades, int) or isinstance(total_trades, bool):
+                return engine_error_result(
+                    gate_id=self.gate_id,
+                    ctx=ctx,
+                    artifact_path=str(path),
+                    artifact_sha256=digest,
+                    reason=(
+                        f"min_trades={min_trades!r} configurado pero "
+                        f"total_trades={total_trades!r} ausente o mal "
+                        f"tipado en metrics.json -- no se puede verificar "
+                        f"el minimo declarado"
+                    ),
+                )
+            below_min = total_trades < min_trades
+            min_trades_check = {
+                "min_trades": min_trades,
+                "total_trades": total_trades,
+                "below_min": below_min,
+            }
+            if below_min:
+                verdict = Verdict.FAIL
+
+        details: dict[str, Any] = {
+            "result_class": result_class,
+            "execution_mode": payload.get("execution_mode"),
+            "total_trades": total_trades,
+        }
+        if min_trades_check is not None:
+            details["min_trades_check"] = min_trades_check
+
         return GateResult(
             gate_id=self.gate_id,
             campaign_id=ctx.campaign_id,
@@ -454,11 +546,7 @@ class ReplayGate:
             verdict=verdict,
             artifact_path=str(path),
             artifact_sha256=digest,
-            details={
-                "result_class": result_class,
-                "execution_mode": payload.get("execution_mode"),
-                "total_trades": payload.get("total_trades"),
-            },
+            details=details,
             produced_at_ms=ctx.now_ms,
         )
 

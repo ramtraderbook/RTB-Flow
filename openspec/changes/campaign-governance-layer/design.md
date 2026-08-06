@@ -251,10 +251,66 @@ para gating, `stats/pbo.py`), el bootstrap CI es anti-conservador
 (resampling i.i.d. destruye autocorrelación, `stats/bootstrap.py` G3), y el
 Monte Carlo p-value permuta orden no valores (el Sharpe es invariante al
 orden, `stats/montecarlo.py`).
-**PAPER/TESTNET** (contrato abierto): clases `PaperParityGate` /
-`TestnetEvidenceGate` implementan el protocolo pero levantan
-`GateContractNotDefined` (fail-closed) hasta que la spec confirme la forma de
-consumo — la máquina y P1–P4 no dependen de ello.
+**PAPER** (Phase 9, Task 9.2 — CERRADO, endurecido en judgment day round 1):
+`PaperParityGate` implementa la paridad estructural documentada en
+`docs/STRATEGY_PROMOTION_WORKFLOW.md` (trade_count/dirección/exit_reason
+exactos, ventana de bar ±1, PnL/timestamps nunca comparados), reusando el
+comparador `bar_index`/`BAR_WINDOW_TOLERANCE`/`NS_THRESHOLD` de
+`campaign/gates/bar_window.py` — un módulo de PRODUCCIÓN dentro del propio
+paquete `campaign/gates/`, importado a nivel de módulo (no lazy) tanto por
+`PaperParityGate` como por `test_paper_parity.py` (su gemelo CI-cubierto).
+Antes de judgment day round 1 el gate hacía un import lazy en runtime de
+`backend_nautilus.tests.test_paper_parity` para reusar esa misma lógica —
+eso hacía de `pytest` una dependencia runtime del camino de promoción,
+mutaba `sys.path` globalmente al importarse, y dejaba el gate a un rename
+de archivo de test de distancia de un `ImportError` sin manejar escapando
+`evaluate()`. El comparador fue MOVIDO (nunca forkeado) a `bar_window.py`
+para cerrar ese hueco — ver el docstring propio de ese módulo.
+
+El gate además solo acepta evidencia COMPARABLE, nunca evidencia cruda:
+- filtra el lado LIVE a trades `status == "CLOSED"` (excluye posiciones
+  `OPEN` al detener la sesión y filas `ABANDONED_ON_RESTART`, que nunca
+  aparecen en un replay continuo);
+- se rehúsa (`INCONCLUSIVE`) si `trade_history` está en/sobre el cap de
+  `_LIVE_TRADE_HISTORY_CAP` (espejo de `_PublisherThread._MAX_TRADE_HISTORY`
+  en `scripts/run_live_nautilus.py`) — evidencia truncada, no comparable;
+- se rehúsa (`INCONCLUSIVE`) si el snapshot no tiene `status == "offline"`
+  — una captura a mitad de sesión no es comparable contra un replay de
+  ventana completa;
+- cero trades CLOSED en ambos lados es `INCONCLUSIVE`, nunca `PASS`
+  (mismo precedente que `SmokeGate` para "cero trades no es evidencia");
+- bindea la ventana declarada por el replay (`metrics.json["date_from"/
+  "date_to"]`) contra el `entry_time` de cada trade CLOSED del lado live —
+  si algún trade cae fuera de esa ventana, o no hay trades CLOSED con que
+  anclarla, se rehúsa (`INCONCLUSIVE`) en vez de comparar a ciegas;
+- exige que el lado replay sea la corrida FIEL (`result_class ==
+  RESULT_CLASS_VALIDATED`, reusado de `backtest_gates.py`) — un replay
+  `compat_fixed_slippage` (baseline/debug) nunca es evidencia válida de
+  paper parity.
+
+Content-bind incondicional solo del lado REPLAY (`metrics.json` —
+`assert_content_bound`, mismo helper que el resto del paquete); el lado
+LIVE (`snapshot.json`) no estampa `strategy_yaml_sha256` hoy
+(`_PublisherThread._build_snapshot`/`_save_state` — gap disclosed, no
+inventado, `details["live_content_bound"]` siempre `False`).
+`INCONCLUSIVE` (no `ENGINE_ERROR`) para evidencia ausente/mal formada/
+incomparable en cualquiera de los checks de arriba, `FAIL` para
+divergencia estructural genuina sobre evidencia completa y comparable,
+`PASS` solo si ambos lados tienen al menos un trade y coinciden trade a
+trade. Consecuencia operativa (Finding E, judgment day round 2): como el
+campo `status` del lado live es nuevo en este branch, cualquier
+`snapshot.json` producido ANTES de esta implementación no tiene `status`
+per-trade, así que TODO su `trade_history` queda filtrado y el gate
+devuelve `INCONCLUSIVE` — sesiones paper históricas nunca pueden servir de
+evidencia `PAPER_PASSED`, el operador debe correr sesiones frescas. Es la
+dirección fail-closed correcta (nunca un `PASS`/`FAIL` falso), pero es una
+sorpresa operativa real, no un bug, si alguien la pisa sin saberlo.
+
+**TESTNET** (contrato sigue abierto, razón re-auditada): `TestnetEvidenceGate`
+levanta `GateContractNotDefined`
+(fail-closed) porque la señal automatizada es repo-level y
+`mainnet_evidence.json` no tiene identidad de estrategia (ver Open
+Questions) — la máquina y P1–P4 no dependen de ello.
 
 ### D-6: Persistencia — schema y concurrencia dual-path
 
@@ -512,6 +568,52 @@ con o sin la capa).
       número nuevo). DSR es el único criterio de gating; bootstrap CI/MC
       p-value/PBO quedaron como diagnósticos sin umbral. El seam sigue
       fail-closed (`ThresholdsNotConfigured`) cuando `dsr_min` está ausente.
-- [ ] Forma exacta de consumo de `PAPER_PASSED` / `TESTNET_PASSED` (paridad
-      paper + `mainnet_evidence.json`) — seam `GateContractNotDefined`
-      fail-closed hasta la spec; P1–P4 no dependen.
+- [x] Forma exacta de consumo de `PAPER_PASSED` — CERRADO en Phase 9 (Task
+      9.2), endurecido en judgment day round 1:
+      `docs/STRATEGY_PROMOTION_WORKFLOW.md` § "Replay the capture
+      (paper/replay parity gate)" ya define el criterio (paridad
+      ESTRUCTURAL a granularidad de bar: `trade_count`/dirección/
+      `exit_reason` EXACTOS, ventana de bar ±1, PnL/timestamps NUNCA
+      comparados), CI-cubierto por `test_paper_parity.py`.
+      `PaperParityGate` (`campaign/gates/live_gates.py`) implementa ese
+      contrato reusando `bar_index`/`BAR_WINDOW_TOLERANCE`/`NS_THRESHOLD`
+      de `campaign/gates/bar_window.py` — un módulo de PRODUCCIÓN dentro
+      del propio paquete, importado a nivel de MÓDULO por ambos lados
+      (`PaperParityGate` y `test_paper_parity.py`). Judgment day round 1
+      movió el comparador desde `test_paper_parity.py` a este módulo
+      nuevo precisamente para eliminar el import lazy en runtime de un
+      módulo de test que hacía de `pytest` una dependencia runtime del
+      camino de promoción — ver el docstring de `bar_window.py` y el
+      resumen completo más arriba (sección "PAPER"). El gate solo acepta
+      evidencia COMPARABLE: filtra el lado live a `status == "CLOSED"`,
+      se rehúsa ante `trade_history` cap-truncado o un snapshot que no
+      esté `status == "offline"`, se rehúsa si cero trades CLOSED existen
+      en ambos lados, bindea la ventana declarada del replay contra el
+      `entry_time` de cada trade live, y exige `result_class ==
+      RESULT_CLASS_VALIDATED` (la corrida fiel, nunca compat) del lado
+      replay. Content-bind incondicional solo del lado REPLAY
+      (`metrics.json` — el lado LIVE, `snapshot.json`, no estampa
+      `strategy_yaml_sha256` hoy, gap disclosed, no inventado).
+      `INCONCLUSIVE` (no `ENGINE_ERROR`) para evidencia ausente/mal
+      formada/incomparable, `FAIL` para divergencia estructural genuina
+      sobre evidencia completa. Consecuencia operativa: `snapshot.json`
+      producidos antes de esta implementación no tienen `status`
+      per-trade, así que sesiones paper históricas no pueden servir de
+      evidencia — hace falta correr sesiones frescas (fail-closed
+      esperado, no un bug).
+- [ ] `TESTNET_PASSED` — sigue ABIERTO, pero la razón fue re-auditada en
+      Phase 9 (Task 9.3) y ya NO es "nunca se auditó": la señal automatizada
+      promotion-blocking (`nautilus-testnet-smoke-gate`,
+      `pytest -m nautilus_testnet_smoke`) es REPO-LEVEL, no per-candidato
+      (`docs/STRATEGY_PROMOTION_WORKFLOW.md` § "Step 4 — Testnet": corre bajo
+      `TESTNET_EXEC_DRY_RUN=true` forzado y prueba wiring seguro, nunca
+      submission real). El único artefacto con sesiones testnet reales
+      (`logs/mainnet_evidence.json`, `scripts/derive_mainnet_evidence.py`)
+      tiene el schema VERIFICADO `{"sessions": [{"session_id",
+      "net_pnl_usdt", "ended_at", "mode"}]}` — SIN campo `strategy`, por lo
+      tanto SIN forma de bindearlo a un candidato/YAML minteado. El
+      artefacto per-sesión que SÍ tiene identidad (`logs/sessions/
+      <id>/snapshot.json`, campo `strategy`) existe, pero ninguna lógica de
+      umbral/veredicto per-candidato está definida en código real para él —
+      implementarla ahora sería inventar un contrato no verificado. Seam
+      `GateContractNotDefined` fail-closed se mantiene; P1–P4 no dependen.

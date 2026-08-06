@@ -17,6 +17,7 @@ from backend_nautilus.campaign.contracts import Verdict
 from backend_nautilus.campaign.errors import (
     ContentMismatchError,
     GateContractNotDefined,
+    InvalidMinTradesError,
     ThresholdsNotConfigured,
     WindowOverlapsReservedOos,
 )
@@ -566,6 +567,121 @@ class TestReplayGate:
             _ctx(minted_yaml_sha256=_MINTED_HASH), results_dir=str(results_dir)
         )
         assert result.verdict == Verdict.ENGINE_ERROR
+
+    # -- Task 9.1 (`campaign-governance-layer`): `min_trades` enforcement --
+
+    def test_min_trades_none_is_a_no_op(self, tmp_path):
+        """Default behavior (no min_trades passed) is UNCHANGED."""
+        db_path, store = _make_store(tmp_path)
+        _seed_campaign(db_path, "camp1")
+        results_dir = tmp_path / "results_replay_min_trades_noop"
+        _write_metrics(
+            results_dir,
+            {"date_from": "2026-01-01", "date_to": "2026-04-30",
+             "result_class": "VALIDATED", "total_trades": 1,
+             "strategy_yaml_sha256": _MINTED_HASH},
+        )
+        gate = ReplayGate(store)
+        result = gate.evaluate(
+            _ctx(minted_yaml_sha256=_MINTED_HASH), results_dir=str(results_dir),
+        )
+        assert result.verdict == Verdict.PASS
+        assert "min_trades_check" not in result.details
+
+    def test_min_trades_satisfied_still_passes(self, tmp_path):
+        db_path, store = _make_store(tmp_path)
+        _seed_campaign(db_path, "camp1")
+        results_dir = tmp_path / "results_replay_min_trades_ok"
+        _write_metrics(
+            results_dir,
+            {"date_from": "2026-01-01", "date_to": "2026-04-30",
+             "result_class": "VALIDATED", "total_trades": 10,
+             "strategy_yaml_sha256": _MINTED_HASH},
+        )
+        gate = ReplayGate(store)
+        result = gate.evaluate(
+            _ctx(minted_yaml_sha256=_MINTED_HASH), results_dir=str(results_dir),
+            min_trades=5,
+        )
+        assert result.verdict == Verdict.PASS
+        assert result.details["min_trades_check"]["below_min"] is False
+
+    def test_min_trades_downgrades_a_would_be_pass_to_fail(self, tmp_path):
+        db_path, store = _make_store(tmp_path)
+        _seed_campaign(db_path, "camp1")
+        results_dir = tmp_path / "results_replay_min_trades_short"
+        _write_metrics(
+            results_dir,
+            {"date_from": "2026-01-01", "date_to": "2026-04-30",
+             "result_class": "VALIDATED", "total_trades": 2,
+             "strategy_yaml_sha256": _MINTED_HASH},
+        )
+        gate = ReplayGate(store)
+        result = gate.evaluate(
+            _ctx(minted_yaml_sha256=_MINTED_HASH), results_dir=str(results_dir),
+            min_trades=10,
+        )
+        assert result.verdict == Verdict.FAIL
+        assert result.details["min_trades_check"] == {
+            "min_trades": 10, "total_trades": 2, "below_min": True,
+        }
+
+    def test_min_trades_never_promotes_an_already_failing_result(self, tmp_path):
+        """min_trades only DOWNGRADES a would-be PASS -- it never flips an
+        already-failing result_class to PASS."""
+        db_path, store = _make_store(tmp_path)
+        _seed_campaign(db_path, "camp1")
+        results_dir = tmp_path / "results_replay_min_trades_already_failing"
+        _write_metrics(
+            results_dir,
+            {"date_from": "2026-01-01", "date_to": "2026-04-30",
+             "result_class": "EXPERIMENTAL", "total_trades": 20,
+             "strategy_yaml_sha256": _MINTED_HASH},
+        )
+        gate = ReplayGate(store)
+        result = gate.evaluate(
+            _ctx(minted_yaml_sha256=_MINTED_HASH), results_dir=str(results_dir),
+            min_trades=1,
+        )
+        assert result.verdict == Verdict.FAIL
+
+    def test_min_trades_configured_but_total_trades_missing_is_engine_error(self, tmp_path):
+        db_path, store = _make_store(tmp_path)
+        _seed_campaign(db_path, "camp1")
+        results_dir = tmp_path / "results_replay_min_trades_missing_total"
+        _write_metrics(
+            results_dir,
+            {"date_from": "2026-01-01", "date_to": "2026-04-30",
+             "result_class": "VALIDATED", "strategy_yaml_sha256": _MINTED_HASH},
+        )
+        gate = ReplayGate(store)
+        result = gate.evaluate(
+            _ctx(minted_yaml_sha256=_MINTED_HASH), results_dir=str(results_dir),
+            min_trades=5,
+        )
+        assert result.verdict == Verdict.ENGINE_ERROR
+
+    # -- Finding G (judgment day round 1 -- SUGGESTION): the gate must
+    # validate its OWN `min_trades` kwarg, not just the artifact's
+    # `total_trades` field. --
+
+    @pytest.mark.parametrize("bad_min_trades", [True, False, -1, 0, 1.5])
+    def test_min_trades_kwarg_itself_is_validated(self, tmp_path, bad_min_trades):
+        db_path, store = _make_store(tmp_path)
+        _seed_campaign(db_path, "camp1")
+        results_dir = tmp_path / "results_replay_min_trades_bad_kwarg"
+        _write_metrics(
+            results_dir,
+            {"date_from": "2026-01-01", "date_to": "2026-04-30",
+             "result_class": "VALIDATED", "total_trades": 10,
+             "strategy_yaml_sha256": _MINTED_HASH},
+        )
+        gate = ReplayGate(store)
+        with pytest.raises(InvalidMinTradesError):
+            gate.evaluate(
+                _ctx(minted_yaml_sha256=_MINTED_HASH), results_dir=str(results_dir),
+                min_trades=bad_min_trades,
+            )
 
 
 class TestOosGate:
@@ -1348,11 +1464,534 @@ class TestApprovedForPaperGate:
         assert result.verdict == Verdict.INCONCLUSIVE
 
 
-class TestPaperTestnetSeams:
-    def test_paper_passed_refuses_unconditionally(self):
-        with pytest.raises(GateContractNotDefined):
-            PaperParityGate().evaluate(_ctx())
+class TestTestnetSeam:
+    """Task 9.3: `TESTNET_PASSED` stays fail-closed unconditionally (only the
+    JUSTIFICATION in the docstring changed -- behavior is unchanged)."""
 
     def test_testnet_passed_refuses_unconditionally(self):
         with pytest.raises(GateContractNotDefined):
             TestnetEvidenceGate().evaluate(_ctx())
+
+
+# ---------------------------------------------------------------------
+# live_gates.py -- PaperParityGate (Task 9.2, `campaign-governance-layer`).
+# ---------------------------------------------------------------------
+
+_BAR_MS = 300_000  # 5m bar, same constant as backend_nautilus/tests/test_paper_parity.py
+
+
+def _write_replay(results_dir, *, trades: list[dict], strategy_yaml_sha256=_MINTED_HASH,
+                   strategy: str = _STRATEGY, total_trades: int | None = None,
+                   result_class: str = "VALIDATED",
+                   date_from: str = "1970-01-01", date_to: str = "1970-02-01") -> None:
+    """Writes metrics.json + trades.json into `results_dir`, mirroring
+    `scripts/run_backtest_nautilus.py::_save_outputs` (metrics.json carries
+    strategy/strategy_yaml_sha256/total_trades/date_from/date_to;
+    trades.json's root is the trade LIST itself).
+
+    `date_from`/`date_to` (Finding D, judgment day round 1) default to a
+    wide window (1970-01-01..1970-02-01) that comfortably covers every
+    `entry_time` constant used across this test class (all on the order of
+    ~1e9 ms, i.e. mid-January 1970) -- callers testing the window-binding
+    check itself override these explicitly."""
+    results_dir.mkdir(parents=True, exist_ok=True)
+    metrics = {
+        "strategy": strategy,
+        "result_class": result_class,
+        "total_trades": total_trades if total_trades is not None else len(trades),
+        "date_from": date_from,
+        "date_to": date_to,
+    }
+    if strategy_yaml_sha256 is not None:
+        metrics["strategy_yaml_sha256"] = strategy_yaml_sha256
+    (results_dir / "metrics.json").write_text(json.dumps(metrics), encoding="utf-8")
+    (results_dir / "trades.json").write_text(json.dumps(trades), encoding="utf-8")
+
+
+def _write_snapshot(path, *, trades: list[dict], strategy: str = _STRATEGY,
+                     status: str = "offline") -> None:
+    """Writes a `snapshot.json` fixture -- same shape `_PublisherThread.
+    _build_snapshot` (`scripts/run_live_nautilus.py`) writes: `status` +
+    `strategy` + `trade_history` (list of per-trade dicts with direction/
+    exit_reason/entry_time/status). `status="offline"` by default (Finding
+    B-d, judgment day round 1) -- only the FINAL snapshot write sets that;
+    callers testing the mid-session-capture refusal override it."""
+    path.write_text(
+        json.dumps({"status": status, "strategy": strategy, "trade_history": trades}),
+        encoding="utf-8",
+    )
+
+
+def _trade(direction: str, exit_reason: str, entry_time: int, *, status: str = "CLOSED") -> dict:
+    """`status="CLOSED"` by default (Finding B-a/b, judgment day round 1) --
+    `PaperParityGate` filters the live side to `status == "CLOSED"` trades
+    before comparing; callers testing the OPEN/ABANDONED_ON_RESTART
+    exclusion override it explicitly."""
+    return {
+        "direction": direction, "exit_reason": exit_reason, "entry_time": entry_time,
+        "status": status,
+    }
+
+
+class TestPaperParityGate:
+    """Task 9.2: `PAPER_PASSED` structural parity, per
+    `docs/STRATEGY_PROMOTION_WORKFLOW.md` § "Replay the capture (paper/
+    replay parity gate)" and CI-covered by `test_paper_parity.py` -- both
+    import `bar_index`/`BAR_WINDOW_TOLERANCE` from the PRODUCTION module
+    `campaign/gates/bar_window.py` (judgment day round 1, GRUPO A fix)."""
+
+    def test_pass_when_structurally_identical(self, tmp_path):
+        live_trades = [
+            _trade("LONG", "take_profit_1", 1_000_000_000),
+            _trade("SHORT", "stop_loss", 1_050_000_000),
+        ]
+        replay_dir = tmp_path / "replay"
+        _write_replay(replay_dir, trades=live_trades)
+        snapshot_path = tmp_path / "snapshot.json"
+        _write_snapshot(snapshot_path, trades=live_trades)
+
+        gate = PaperParityGate()
+        result = gate.evaluate(
+            _ctx(minted_yaml_sha256=_MINTED_HASH),
+            session_snapshot_path=str(snapshot_path),
+            replay_results_dir=str(replay_dir),
+        )
+        assert result.verdict == Verdict.PASS
+        assert result.details["trade_count"] == 2
+        assert result.details["live_content_bound"] is False
+
+    def test_pass_within_one_bar_tolerance(self, tmp_path):
+        live_trades = [_trade("LONG", "take_profit_1", 1_000_000_000)]
+        replay_trades = [_trade("LONG", "take_profit_1", 1_000_000_000 + _BAR_MS)]
+        replay_dir = tmp_path / "replay"
+        _write_replay(replay_dir, trades=replay_trades)
+        snapshot_path = tmp_path / "snapshot.json"
+        _write_snapshot(snapshot_path, trades=live_trades)
+
+        gate = PaperParityGate()
+        result = gate.evaluate(
+            _ctx(minted_yaml_sha256=_MINTED_HASH),
+            session_snapshot_path=str(snapshot_path),
+            replay_results_dir=str(replay_dir),
+        )
+        assert result.verdict == Verdict.PASS
+
+    def test_fail_on_trade_count_mismatch(self, tmp_path):
+        replay_dir = tmp_path / "replay"
+        _write_replay(replay_dir, trades=[_trade("LONG", "take_profit_1", 1_000_000_000)])
+        snapshot_path = tmp_path / "snapshot.json"
+        _write_snapshot(
+            snapshot_path,
+            trades=[
+                _trade("LONG", "take_profit_1", 1_000_000_000),
+                _trade("SHORT", "stop_loss", 1_050_000_000),
+            ],
+        )
+
+        gate = PaperParityGate()
+        result = gate.evaluate(
+            _ctx(minted_yaml_sha256=_MINTED_HASH),
+            session_snapshot_path=str(snapshot_path),
+            replay_results_dir=str(replay_dir),
+        )
+        assert result.verdict == Verdict.FAIL
+        assert result.details["reason"] == "trade_count_mismatch"
+
+    def test_fail_on_direction_flip(self, tmp_path):
+        replay_dir = tmp_path / "replay"
+        _write_replay(replay_dir, trades=[_trade("LONG", "take_profit_1", 1_000_000_000)])
+        snapshot_path = tmp_path / "snapshot.json"
+        _write_snapshot(snapshot_path, trades=[_trade("SHORT", "take_profit_1", 1_000_000_000)])
+
+        gate = PaperParityGate()
+        result = gate.evaluate(
+            _ctx(minted_yaml_sha256=_MINTED_HASH),
+            session_snapshot_path=str(snapshot_path),
+            replay_results_dir=str(replay_dir),
+        )
+        assert result.verdict == Verdict.FAIL
+        assert result.details["comparisons"][0]["matched"] is False
+
+    def test_fail_on_exit_reason_difference(self, tmp_path):
+        replay_dir = tmp_path / "replay"
+        _write_replay(replay_dir, trades=[_trade("LONG", "take_profit_1", 1_000_000_000)])
+        snapshot_path = tmp_path / "snapshot.json"
+        _write_snapshot(snapshot_path, trades=[_trade("LONG", "stop_loss", 1_000_000_000)])
+
+        gate = PaperParityGate()
+        result = gate.evaluate(
+            _ctx(minted_yaml_sha256=_MINTED_HASH),
+            session_snapshot_path=str(snapshot_path),
+            replay_results_dir=str(replay_dir),
+        )
+        assert result.verdict == Verdict.FAIL
+
+    def test_fail_on_two_bar_shift(self, tmp_path):
+        replay_dir = tmp_path / "replay"
+        _write_replay(
+            replay_dir, trades=[_trade("LONG", "take_profit_1", 1_000_000_000 + 2 * _BAR_MS)]
+        )
+        snapshot_path = tmp_path / "snapshot.json"
+        _write_snapshot(snapshot_path, trades=[_trade("LONG", "take_profit_1", 1_000_000_000)])
+
+        gate = PaperParityGate()
+        result = gate.evaluate(
+            _ctx(minted_yaml_sha256=_MINTED_HASH),
+            session_snapshot_path=str(snapshot_path),
+            replay_results_dir=str(replay_dir),
+        )
+        assert result.verdict == Verdict.FAIL
+
+    def test_never_compares_pnl_or_tick_timestamps(self, tmp_path):
+        """`details["comparisons"]` entries must never carry pnl/tick-
+        timestamp fields (doc: "WS jitter is non-deterministic" --
+        comparing them would manufacture false divergences). Checks the
+        per-comparison keys directly, NOT a blunt substring search over the
+        whole serialized payload -- `session_snapshot_path` legitimately
+        contains the pytest tmp_path, which can itself contain arbitrary
+        substrings depending on the test name."""
+        trades = [_trade("LONG", "take_profit_1", 1_000_000_000)]
+        replay_dir = tmp_path / "replay"
+        _write_replay(replay_dir, trades=trades)
+        snapshot_path = tmp_path / "snapshot.json"
+        _write_snapshot(snapshot_path, trades=trades)
+
+        gate = PaperParityGate()
+        result = gate.evaluate(
+            _ctx(minted_yaml_sha256=_MINTED_HASH),
+            session_snapshot_path=str(snapshot_path),
+            replay_results_dir=str(replay_dir),
+        )
+        for comparison in result.details["comparisons"]:
+            keys = set(comparison.keys())
+            assert not any("pnl" in k.lower() for k in keys)
+            assert not any("timestamp" in k.lower() for k in keys)
+
+    def test_inconclusive_when_replay_metrics_missing(self, tmp_path):
+        snapshot_path = tmp_path / "snapshot.json"
+        _write_snapshot(snapshot_path, trades=[])
+        gate = PaperParityGate()
+        result = gate.evaluate(
+            _ctx(minted_yaml_sha256=_MINTED_HASH),
+            session_snapshot_path=str(snapshot_path),
+            replay_results_dir=str(tmp_path / "nope"),
+        )
+        assert result.verdict == Verdict.INCONCLUSIVE
+
+    def test_inconclusive_when_session_snapshot_missing(self, tmp_path):
+        replay_dir = tmp_path / "replay"
+        _write_replay(replay_dir, trades=[_trade("LONG", "take_profit_1", 1_000_000_000)])
+        gate = PaperParityGate()
+        result = gate.evaluate(
+            _ctx(minted_yaml_sha256=_MINTED_HASH),
+            session_snapshot_path=str(tmp_path / "nope.json"),
+            replay_results_dir=str(replay_dir),
+        )
+        assert result.verdict == Verdict.INCONCLUSIVE
+
+    def test_inconclusive_when_session_trade_history_missing(self, tmp_path):
+        replay_dir = tmp_path / "replay"
+        _write_replay(replay_dir, trades=[_trade("LONG", "take_profit_1", 1_000_000_000)])
+        snapshot_path = tmp_path / "snapshot.json"
+        snapshot_path.write_text(json.dumps({"strategy": _STRATEGY}), encoding="utf-8")
+
+        gate = PaperParityGate()
+        result = gate.evaluate(
+            _ctx(minted_yaml_sha256=_MINTED_HASH),
+            session_snapshot_path=str(snapshot_path),
+            replay_results_dir=str(replay_dir),
+        )
+        assert result.verdict == Verdict.INCONCLUSIVE
+
+    def test_inconclusive_when_session_strategy_mismatches(self, tmp_path):
+        replay_dir = tmp_path / "replay"
+        _write_replay(replay_dir, trades=[_trade("LONG", "take_profit_1", 1_000_000_000)])
+        snapshot_path = tmp_path / "snapshot.json"
+        _write_snapshot(
+            snapshot_path, trades=[_trade("LONG", "take_profit_1", 1_000_000_000)],
+            strategy="other_strategy",
+        )
+        gate = PaperParityGate()
+        result = gate.evaluate(
+            _ctx(minted_yaml_sha256=_MINTED_HASH),
+            session_snapshot_path=str(snapshot_path),
+            replay_results_dir=str(replay_dir),
+        )
+        assert result.verdict == Verdict.INCONCLUSIVE
+
+    def test_inconclusive_when_replay_strategy_mismatches(self, tmp_path):
+        replay_dir = tmp_path / "replay"
+        _write_replay(
+            replay_dir, trades=[_trade("LONG", "take_profit_1", 1_000_000_000)],
+            strategy="other_strategy",
+        )
+        snapshot_path = tmp_path / "snapshot.json"
+        _write_snapshot(snapshot_path, trades=[_trade("LONG", "take_profit_1", 1_000_000_000)])
+        gate = PaperParityGate()
+        result = gate.evaluate(
+            _ctx(minted_yaml_sha256=_MINTED_HASH),
+            session_snapshot_path=str(snapshot_path),
+            replay_results_dir=str(replay_dir),
+        )
+        assert result.verdict == Verdict.INCONCLUSIVE
+
+    def test_inconclusive_when_replay_trades_json_missing(self, tmp_path):
+        replay_dir = tmp_path / "replay"
+        replay_dir.mkdir(parents=True)
+        (replay_dir / "metrics.json").write_text(
+            json.dumps({
+                "strategy": _STRATEGY, "result_class": "VALIDATED",
+                "total_trades": 1, "strategy_yaml_sha256": _MINTED_HASH,
+            }),
+            encoding="utf-8",
+        )
+        snapshot_path = tmp_path / "snapshot.json"
+        _write_snapshot(snapshot_path, trades=[_trade("LONG", "take_profit_1", 1_000_000_000)])
+        gate = PaperParityGate()
+        result = gate.evaluate(
+            _ctx(minted_yaml_sha256=_MINTED_HASH),
+            session_snapshot_path=str(snapshot_path),
+            replay_results_dir=str(replay_dir),
+        )
+        assert result.verdict == Verdict.INCONCLUSIVE
+
+    def test_inconclusive_on_malformed_trade_entry(self, tmp_path):
+        replay_dir = tmp_path / "replay"
+        _write_replay(replay_dir, trades=[{"direction": "LONG"}])  # missing exit_reason/entry_time
+        snapshot_path = tmp_path / "snapshot.json"
+        _write_snapshot(snapshot_path, trades=[_trade("LONG", "take_profit_1", 1_000_000_000)])
+        gate = PaperParityGate()
+        result = gate.evaluate(
+            _ctx(minted_yaml_sha256=_MINTED_HASH),
+            session_snapshot_path=str(snapshot_path),
+            replay_results_dir=str(replay_dir),
+        )
+        assert result.verdict == Verdict.INCONCLUSIVE
+
+    def test_content_mismatch_raises_never_a_verdict(self, tmp_path):
+        replay_dir = tmp_path / "replay"
+        _write_replay(
+            replay_dir, trades=[_trade("LONG", "take_profit_1", 1_000_000_000)],
+            strategy_yaml_sha256="some_other_hash",
+        )
+        snapshot_path = tmp_path / "snapshot.json"
+        _write_snapshot(snapshot_path, trades=[_trade("LONG", "take_profit_1", 1_000_000_000)])
+        gate = PaperParityGate()
+        with pytest.raises(ContentMismatchError):
+            gate.evaluate(
+                _ctx(minted_yaml_sha256=_MINTED_HASH),
+                session_snapshot_path=str(snapshot_path),
+                replay_results_dir=str(replay_dir),
+            )
+
+    def test_content_mismatch_when_replay_omits_hash(self, tmp_path):
+        replay_dir = tmp_path / "replay"
+        _write_replay(
+            replay_dir, trades=[_trade("LONG", "take_profit_1", 1_000_000_000)],
+            strategy_yaml_sha256=None,
+        )
+        snapshot_path = tmp_path / "snapshot.json"
+        _write_snapshot(snapshot_path, trades=[_trade("LONG", "take_profit_1", 1_000_000_000)])
+        gate = PaperParityGate()
+        with pytest.raises(ContentMismatchError):
+            gate.evaluate(
+                _ctx(minted_yaml_sha256=_MINTED_HASH),
+                session_snapshot_path=str(snapshot_path),
+                replay_results_dir=str(replay_dir),
+            )
+
+    # -- Finding B (judge A -- CRITICAL): routine live-side conditions must
+    # never terminally FAIL a structurally-perfect session. --
+
+    def test_pass_when_live_session_still_holds_a_position(self, tmp_path):
+        """(a) Live never synthesizes an END_OF_DATA close -- the trailing
+        OPEN row must be excluded from the comparison, not counted against
+        it."""
+        replay_dir = tmp_path / "replay"
+        _write_replay(replay_dir, trades=[_trade("LONG", "take_profit_1", 1_000_000_000)])
+        snapshot_path = tmp_path / "snapshot.json"
+        _write_snapshot(
+            snapshot_path,
+            trades=[
+                _trade("LONG", "take_profit_1", 1_000_000_000),
+                _trade("SHORT", "", 1_050_000_000, status="OPEN"),
+            ],
+        )
+        gate = PaperParityGate()
+        result = gate.evaluate(
+            _ctx(minted_yaml_sha256=_MINTED_HASH),
+            session_snapshot_path=str(snapshot_path),
+            replay_results_dir=str(replay_dir),
+        )
+        assert result.verdict == Verdict.PASS
+        assert result.details["trade_count"] == 1
+
+    def test_pass_when_live_has_abandoned_on_restart_row(self, tmp_path):
+        """(b) ABANDONED_ON_RESTART rows are excluded from promotion
+        statistics (docs/STRATEGY_PROMOTION_WORKFLOW.md) -- they can never
+        appear in a continuous replay, so they must not count against
+        parity."""
+        replay_dir = tmp_path / "replay"
+        _write_replay(replay_dir, trades=[_trade("LONG", "take_profit_1", 1_000_000_000)])
+        snapshot_path = tmp_path / "snapshot.json"
+        _write_snapshot(
+            snapshot_path,
+            trades=[
+                _trade("LONG", "take_profit_1", 1_000_000_000),
+                _trade("SHORT", "", 1_050_000_000, status="ABANDONED_ON_RESTART"),
+            ],
+        )
+        gate = PaperParityGate()
+        result = gate.evaluate(
+            _ctx(minted_yaml_sha256=_MINTED_HASH),
+            session_snapshot_path=str(snapshot_path),
+            replay_results_dir=str(replay_dir),
+        )
+        assert result.verdict == Verdict.PASS
+        assert result.details["trade_count"] == 1
+
+    def test_inconclusive_when_live_trade_history_is_cap_truncated(self, tmp_path):
+        """(c) `trade_history` capped at `_LIVE_TRADE_HISTORY_CAP` (2000,
+        mirror of `_PublisherThread._MAX_TRADE_HISTORY`) cannot prove no
+        earlier trades were dropped -- INCONCLUSIVE, never compared."""
+        from backend_nautilus.campaign.gates.live_gates import _LIVE_TRADE_HISTORY_CAP
+
+        live_trades = [
+            _trade("LONG", "take_profit_1", 1_000_000_000 + i * 1000)
+            for i in range(_LIVE_TRADE_HISTORY_CAP)
+        ]
+        replay_dir = tmp_path / "replay"
+        _write_replay(replay_dir, trades=live_trades)
+        snapshot_path = tmp_path / "snapshot.json"
+        _write_snapshot(snapshot_path, trades=live_trades)
+
+        gate = PaperParityGate()
+        result = gate.evaluate(
+            _ctx(minted_yaml_sha256=_MINTED_HASH),
+            session_snapshot_path=str(snapshot_path),
+            replay_results_dir=str(replay_dir),
+        )
+        assert result.verdict == Verdict.INCONCLUSIVE
+
+    def test_inconclusive_when_live_session_still_running(self, tmp_path):
+        """(d) A snapshot whose `status` is not `"offline"` is a
+        mid-session capture, never comparable to a full-window replay."""
+        replay_dir = tmp_path / "replay"
+        _write_replay(replay_dir, trades=[_trade("LONG", "take_profit_1", 1_000_000_000)])
+        snapshot_path = tmp_path / "snapshot.json"
+        _write_snapshot(
+            snapshot_path, trades=[_trade("LONG", "take_profit_1", 1_000_000_000)],
+            status="running",
+        )
+        gate = PaperParityGate()
+        result = gate.evaluate(
+            _ctx(minted_yaml_sha256=_MINTED_HASH),
+            session_snapshot_path=str(snapshot_path),
+            replay_results_dir=str(replay_dir),
+        )
+        assert result.verdict == Verdict.INCONCLUSIVE
+
+    # -- Finding C (BOTH judges -- CRITICAL): zero trades on both sides is
+    # never proof of parity. --
+
+    def test_inconclusive_when_zero_trades_on_both_sides(self, tmp_path):
+        replay_dir = tmp_path / "replay"
+        _write_replay(replay_dir, trades=[])
+        snapshot_path = tmp_path / "snapshot.json"
+        _write_snapshot(snapshot_path, trades=[])
+        gate = PaperParityGate()
+        result = gate.evaluate(
+            _ctx(minted_yaml_sha256=_MINTED_HASH),
+            session_snapshot_path=str(snapshot_path),
+            replay_results_dir=str(replay_dir),
+        )
+        assert result.verdict == Verdict.INCONCLUSIVE
+
+    # -- Finding D (judge A -- CRITICAL): the replay's window must bind to
+    # the live session's traded dates. --
+
+    def test_inconclusive_when_replay_window_does_not_cover_live_trades(self, tmp_path):
+        replay_dir = tmp_path / "replay"
+        _write_replay(
+            replay_dir, trades=[_trade("LONG", "take_profit_1", 1_000_000_000)],
+            date_from="2099-01-01", date_to="2099-01-02",
+        )
+        snapshot_path = tmp_path / "snapshot.json"
+        _write_snapshot(snapshot_path, trades=[_trade("LONG", "take_profit_1", 1_000_000_000)])
+        gate = PaperParityGate()
+        result = gate.evaluate(
+            _ctx(minted_yaml_sha256=_MINTED_HASH),
+            session_snapshot_path=str(snapshot_path),
+            replay_results_dir=str(replay_dir),
+        )
+        assert result.verdict == Verdict.INCONCLUSIVE
+
+    def test_inconclusive_when_replay_date_window_malformed(self, tmp_path):
+        replay_dir = tmp_path / "replay"
+        _write_replay(
+            replay_dir, trades=[_trade("LONG", "take_profit_1", 1_000_000_000)],
+            date_from="not-a-date", date_to="1970-02-01",
+        )
+        snapshot_path = tmp_path / "snapshot.json"
+        _write_snapshot(snapshot_path, trades=[_trade("LONG", "take_profit_1", 1_000_000_000)])
+        gate = PaperParityGate()
+        result = gate.evaluate(
+            _ctx(minted_yaml_sha256=_MINTED_HASH),
+            session_snapshot_path=str(snapshot_path),
+            replay_results_dir=str(replay_dir),
+        )
+        assert result.verdict == Verdict.INCONCLUSIVE
+
+    # -- Finding E (judge B -- WARNING): a compat/baseline replay is never
+    # accepted as paper evidence. --
+
+    def test_inconclusive_when_replay_is_compat_lane(self, tmp_path):
+        replay_dir = tmp_path / "replay"
+        _write_replay(
+            replay_dir, trades=[_trade("LONG", "take_profit_1", 1_000_000_000)],
+            result_class="COMPAT",
+        )
+        snapshot_path = tmp_path / "snapshot.json"
+        _write_snapshot(snapshot_path, trades=[_trade("LONG", "take_profit_1", 1_000_000_000)])
+        gate = PaperParityGate()
+        result = gate.evaluate(
+            _ctx(minted_yaml_sha256=_MINTED_HASH),
+            session_snapshot_path=str(snapshot_path),
+            replay_results_dir=str(replay_dir),
+        )
+        assert result.verdict == Verdict.INCONCLUSIVE
+
+    # -- Finding I (judge A -- SUGGESTION): the PnL/timestamp non-comparison
+    # claim must be proven by DIVERGENT values still passing, not just by
+    # inspecting the comparison dict's keys. --
+
+    def test_pass_despite_divergent_pnl_and_tick_timestamps(self, tmp_path):
+        """Structurally identical trades (direction/exit_reason/bar-window)
+        with genuinely DIFFERENT pnl_net/exit_time/entry_price on each side
+        must still PASS -- proving PnL/tick-timestamps are not silently
+        part of the comparison (doc: "WS jitter is non-deterministic")."""
+        replay_trade = {
+            "direction": "LONG", "exit_reason": "take_profit_1", "entry_time": 1_000_000_000,
+            "pnl_net": 42.5, "exit_time": 1_100_000_000, "entry_price": 50_000.0,
+        }
+        live_trade = {
+            "direction": "LONG", "exit_reason": "take_profit_1", "entry_time": 1_000_000_000,
+            "status": "CLOSED",
+            "pnl_net": -13.7, "exit_time": 1_250_000_000, "entry_price": 51_234.56,
+        }
+        replay_dir = tmp_path / "replay"
+        _write_replay(replay_dir, trades=[replay_trade])
+        snapshot_path = tmp_path / "snapshot.json"
+        _write_snapshot(snapshot_path, trades=[live_trade])
+
+        gate = PaperParityGate()
+        result = gate.evaluate(
+            _ctx(minted_yaml_sha256=_MINTED_HASH),
+            session_snapshot_path=str(snapshot_path),
+            replay_results_dir=str(replay_dir),
+        )
+        assert result.verdict == Verdict.PASS
+        for comparison in result.details["comparisons"]:
+            keys = set(comparison.keys())
+            assert not any("pnl" in k.lower() for k in keys)
+            assert not any("timestamp" in k.lower() for k in keys)

@@ -23,6 +23,7 @@ from backend_nautilus.campaign.errors import (
     CandidateNotFound,
     InvalidApprovedParametersError,
     InvalidBriefSectionTypeError,
+    InvalidMinTradesError,
     InvalidWindowsError,
     MissingBriefSectionError,
     OwnerApprovalMissing,
@@ -217,6 +218,53 @@ def test_century_year_divisible_by_400_is_leap():
     siglo, caso que la revierte)."""
     brief = _valid_brief(is_from="2000-02-29", is_to="2000-03-01")
     brief.validate()  # 2000 SI es bisiesto -- no debe lanzar
+
+
+# ---------------------------------------------------------------------
+# Task 9.1 (`campaign-governance-layer`): `StrategyBrief.min_trades` --
+# fail-closed when declared, valid omission when absent, persisted verbatim.
+# ---------------------------------------------------------------------
+
+
+def test_min_trades_defaults_to_none_and_is_a_valid_omission():
+    brief = _valid_brief()
+    assert brief.min_trades is None
+    brief.validate()  # no debe lanzar -- omitir min_trades es valido
+
+
+def test_min_trades_positive_int_is_valid():
+    brief = _valid_brief(min_trades=30)
+    brief.validate()  # no debe lanzar
+
+
+@pytest.mark.parametrize("bad_min_trades", [0, -5, 3.5, "30", True, False])
+def test_min_trades_non_positive_int_refuses(bad_min_trades):
+    brief = _valid_brief(min_trades=bad_min_trades)
+    with pytest.raises(InvalidMinTradesError):
+        brief.validate()
+
+
+def test_min_trades_is_persisted_verbatim_in_brief_json(tmp_path):
+    db_path, store = _make_store(tmp_path, "campaign.db")
+    brief = _valid_brief(min_trades=25)
+    authoring.create_campaign(
+        store, brief, campaign_id="camp_min_trades", candidate_id="cand_min_trades", ts_ms=1000,
+    )
+    row = _read_campaign_row(db_path, "camp_min_trades")
+    persisted_brief = json.loads(row["brief_json"])
+    assert persisted_brief["min_trades"] == 25
+
+
+def test_min_trades_absent_persists_as_null(tmp_path):
+    db_path, store = _make_store(tmp_path, "campaign.db")
+    brief = _valid_brief()
+    authoring.create_campaign(
+        store, brief, campaign_id="camp_no_min_trades", candidate_id="cand_no_min_trades",
+        ts_ms=1000,
+    )
+    row = _read_campaign_row(db_path, "camp_no_min_trades")
+    persisted_brief = json.loads(row["brief_json"])
+    assert persisted_brief["min_trades"] is None
 
 
 # ---------------------------------------------------------------------

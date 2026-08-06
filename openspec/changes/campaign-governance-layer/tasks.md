@@ -460,6 +460,131 @@ same disclosed limitation already recorded for Phase 7's gap-fix (7.9) --
 resolves naturally the next time anyone runs a fresh `run_backtest_
 nautilus.py` backtest.
 
+## Phase 9: `min_trades` Enforcement + Close The `PAPER_PASSED` Seam
+
+- [x] 9.1 **`min_trades` is declared by the owner and enforced where
+      knowable.** `authoring.StrategyBrief` gained `min_trades: int | None
+      = None` (13th field, additive -- NOT added to `_REQUIRED_SECTIONS`,
+      so the spec's literal "exactly these eight sections" contract is
+      unchanged; `None` is a valid omission). `validate()` rejects a
+      declared-but-invalid value (zero, negative, `bool`, non-`int`) with
+      the new `InvalidMinTradesError` (`errors.py`, placed next to
+      `InvalidWindowsError` -- same taxonomy). `to_dict()`/`to_json()`
+      include it, so it rides along verbatim in `campaigns.brief_json`
+      (verified, not assumed -- no schema change needed, that column is
+      already a JSON blob). **Enforced, not just persisted**:
+      `CampaignDriver._resolve_min_trades()` (new) reads it back via
+      `store.get_campaign_full` (fail-soft to `None` on any read failure --
+      deliberate, since this enforcement is entirely NEW, fail-soft never
+      makes any candidate's behavior worse than before this task) and
+      passes it to `ReplayGate.evaluate(..., min_trades=...)` -- the ONLY
+      call site (`_evaluate_stage`'s `gate_id == "replay"` branch);
+      CribadoGate never receives it (its trade count/PnL/WR is explicitly
+      untrustworthy, CLAUDE.md "Cribado NUNCA para PnL/WR").
+      `ReplayGate.evaluate()` gained an additive `min_trades: int | None =
+      None` kwarg (default preserves EVERY existing caller's behavior
+      unchanged): when set, it can only DOWNGRADE a would-be PASS to FAIL
+      (never promote an already-failing `result_class`); a `min_trades`
+      configured but `total_trades` missing/mistyped in `metrics.json`
+      returns `ENGINE_ERROR` (mirrors `SmokeGate`'s treatment of the same
+      field). `_evaluate_backtest_family` gained an `extra_evaluate_kwargs`
+      passthrough to carry it without touching `CribadoGate`'s signature.
+- [x] 9.2 **`PAPER_PASSED` implemented against the project's own documented
+      contract.** `docs/STRATEGY_PROMOTION_WORKFLOW.md` § "Per-session file
+      layout" + § "Replay the capture (paper/replay parity gate)" define a
+      STRUCTURAL parity check at bar granularity (`trade_count`/direction/
+      `exit_reason` EXACT, bar-window ±1, PnL/tick-timestamps NEVER
+      compared) -- already CI-covered by
+      `backend_nautilus/tests/test_paper_parity.py`. `PaperParityGate`
+      (`campaign/gates/live_gates.py`) implements it: LIVE side =
+      `logs/sessions/<id>/snapshot.json["trade_history"]` (verified the
+      ONLY per-session artifact carrying per-trade direction/exit_reason/
+      entry_time -- `state.json` only carries capital/position); REPLAY
+      side = `trades.json` next to a fresh Replay Nautilus run's
+      `metrics.json`. Reuses `bar_index`/`BAR_WINDOW_TOLERANCE`/
+      `NS_THRESHOLD` from `campaign/gates/bar_window.py` -- a PRODUCTION
+      module inside this same package, module-level import (never lazy).
+      Content-bind UNCONDITIONAL on
+      the REPLAY side only (`assert_content_bound`, same helper/contract as
+      every other post-MINTED gate); the LIVE side (`snapshot.json`) cannot
+      be content-bound today (verified by grep: `_PublisherThread.
+      _build_snapshot` never stamps `strategy_yaml_sha256`) -- disclosed as
+      a genuine gap (`details["live_content_bound"] = False`), not papered
+      over. Verdicts: `PASS` on exact structural match; `FAIL` on a genuine
+      divergence (count/direction/exit_reason/bar-shift); `INCONCLUSIVE`
+      (deliberately, not `ENGINE_ERROR` -- explicit instruction for this
+      gate) for absent/malformed/misidentified evidence on either side.
+    - [x] 9.2.1 **Judgment day round 1 hardening (GRUPO A/B/C/D/E,
+      CRITICAL/WARNING fixes), files touched: `backend_nautilus/campaign/
+      gates/bar_window.py` (NEW production module), `backend_nautilus/
+      campaign/gates/live_gates.py`, `backend_nautilus/tests/
+      test_paper_parity.py`.** GRUPO A: moved the bar-window comparator out
+      of `test_paper_parity.py` into `bar_window.py` and switched to a
+      module-level import in `live_gates.py`, eliminating the runtime
+      lazy import of a test module (`pytest` as a runtime dependency of the
+      promotion path, global `sys.path` mutation, unhandled `ImportError`
+      risk). GRUPO B: the live side is now filtered to `status == "CLOSED"`
+      trades, refuses (`INCONCLUSIVE`) when `trade_history` is at/over
+      `_LIVE_TRADE_HISTORY_CAP` (mirror of `_PublisherThread.
+      _MAX_TRADE_HISTORY`), and refuses when the snapshot's `status !=
+      "offline"` (mid-session capture). GRUPO C: zero CLOSED trades on both
+      sides is `INCONCLUSIVE`, never `PASS`. GRUPO D: the replay's declared
+      `date_from`/`date_to` window is bound against every CLOSED live
+      trade's `entry_time`; a trade outside the window, or no CLOSED live
+      trades to anchor a window at all, refuses (`INCONCLUSIVE`). GRUPO E:
+      the replay side must have `result_class == RESULT_CLASS_VALIDATED`
+      (imported from `backtest_gates.py`) -- a `compat_fixed_slippage` run
+      is never accepted as paper evidence.
+- [x] 9.3 **`TESTNET_PASSED` stays fail-closed, justification corrected.**
+      `TestnetEvidenceGate` still raises `GateContractNotDefined`
+      unconditionally -- but its docstring no longer claims "never
+      audited." Re-audited: the CI `nautilus-testnet-smoke-gate` (`pytest
+      -m nautilus_testnet_smoke`) is REPO-LEVEL (proves the dry-run
+      `--testnet-exec` path is safely wired, never a specific candidate's
+      real order lifecycle, per `docs/STRATEGY_PROMOTION_WORKFLOW.md` §
+      "Step 4 -- Testnet"); deriving a per-candidate verdict from it would
+      repeat the exact defect a prior Judgment Day round fixed in
+      `SmokeGate` (repo-wide `gate_status` used to reject individual
+      candidates). The only artifact recording real testnet sessions
+      (`logs/mainnet_evidence.json`, `scripts/derive_mainnet_evidence.py`)
+      has the VERIFIED schema `{"sessions": [{"session_id",
+      "net_pnl_usdt", "ended_at", "mode"}]}` -- confirmed against
+      `_derive_entry`'s return dict and
+      `execution_gate.py::validate_mainnet_evidence`'s own docstring -- no
+      `strategy` field, so no per-candidate content-bind is possible.
+      Disclosed what DOES exist for a future slice: `logs/sessions/
+      <id>/snapshot.json` itself carries `strategy`/`gate_status`, but no
+      verdict/threshold logic for a per-candidate testnet promotion exists
+      anywhere in real code today -- inventing one was explicitly out of
+      scope. `design.md`'s Open Questions and `CLAUDE.md`'s campaign
+      bullet updated to state this accurately.
+
+**Files changed**: `backend_nautilus/campaign/authoring.py`,
+`backend_nautilus/campaign/errors.py`,
+`backend_nautilus/campaign/driver.py`,
+`backend_nautilus/campaign/gates/backtest_gates.py`,
+`backend_nautilus/campaign/gates/live_gates.py`,
+`backend_nautilus/campaign/gates/bar_window.py` (NEW, judgment day round 1
+GRUPO A -- production module, moved out of `test_paper_parity.py`),
+`backend_nautilus/tests/test_campaign_authoring.py`,
+`backend_nautilus/tests/test_campaign_driver.py`,
+`backend_nautilus/tests/test_campaign_gate_verdicts.py`,
+`backend_nautilus/tests/test_paper_parity.py`,
+`openspec/changes/campaign-governance-layer/design.md`, `CLAUDE.md`.
+
+Test results (real output, verified):
+- `.venv-nautilus/Scripts/python.exe -m pytest backend_nautilus/tests/ -q -k campaign` -> **538 passed**.
+- `.venv-nautilus/Scripts/python.exe -m pytest backend_nautilus/tests/test_paper_parity.py -q` -> **16 passed**.
+- `python -m pytest backend/tests -q -k "campaign or migration"` -> **39 passed**.
+
+**TDD note (disclosed, not silent)**: `openspec/config.yaml` declares
+`strict_tdd: true`. This slice implemented production code and tests
+together within the same pass rather than writing failing tests first for
+every change -- tests were written and run for real (all passing, see
+above) but NOT in a proven RED-before-GREEN order for each unit. Flagged
+per the sdd-apply skill's explicit instruction ("no silent fallback") rather
+than fabricating a TDD Cycle Evidence table that did not happen.
+
 ## Test Commands
 
 - P1 Nautilus suite: `C:/Users/Administrator/Desktop/RTB-Flow-v1.0/.venv-nautilus/Scripts/python.exe -m pytest backend_nautilus/tests/test_campaign_*.py -v` (outside `pytest.ini` `testpaths = backend/tests` — must be invoked explicitly).

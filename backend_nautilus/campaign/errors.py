@@ -158,6 +158,39 @@ class InvalidWindowsError(CampaignError):
     posterior a IS, sin solape)."""
 
 
+class InvalidMinTradesError(CampaignError):
+    """`StrategyBrief.min_trades` (Task 9.1, `campaign-governance-layer`)
+    fue declarado (no-`None`) pero no es un entero positivo -- rehusado
+    ANTES de que la fila se persista (mismo criterio de `validate()` que
+    `InvalidWindowsError`/`UnsupportedSymbolError`: fail-closed, nunca un
+    default silencioso, nunca un `TypeError`/`ValueError` crudo de
+    stdlib). Distinto de `MissingBriefSectionError`: `min_trades` NO
+    pertenece a las 8 secciones requeridas del brief (`_REQUIRED_SECTIONS`)
+    -- `None` es una omision VALIDA ("el owner no declaro un minimo"); esta
+    excepcion cubre solo el caso en que SI se declaro pero con un valor mal
+    formado (cero, negativo, `bool`, o cualquier tipo no-`int`)."""
+
+
+class CorruptCampaignBriefError(CampaignError):
+    """`CampaignDriver._resolve_min_trades()` (Task 9.1,
+    `campaign-governance-layer`; judgment-day round 1, GRUPO F -- CRITICAL)
+    could not read `campaigns.brief_json` back at all -- campaign row
+    missing, `brief_json` not valid JSON, its root not an object, or a
+    PRESENT `min_trades` value that is not a positive `int` (`authoring.
+    StrategyBrief.validate()` already guarantees a valid positive int at
+    WRITE time via `InvalidMinTradesError`, so a malformed value surviving
+    to a READ is evidence of corruption/tampering, not a legitimate
+    absence). Distinct from a legitimate `None` result: `min_trades`
+    genuinely ABSENT (key missing or explicitly `None`) in an otherwise
+    well-formed, parseable brief means "the owner declared no minimum" --
+    that case still resolves to `None`, unchanged, never raises this.
+    Before this fix, ALL of the above collapsed to the same silent `None`
+    fail-soft, which silently DISABLED the owner's declared minimum on
+    ANY corruption -- converting a fail-closed owner control into
+    fail-open exactly under the conditions the rest of this package
+    treats as `CorruptPersistedState`."""
+
+
 class AcceptanceExamplesNotFound(CampaignError):
     """El archivo `acceptance_examples.json` no existe en la ruta esperada
     (spec `SEMANTIC_VERIFIED`: sin ejemplos no hay verificacion posible --

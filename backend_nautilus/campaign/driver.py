@@ -27,12 +27,20 @@ ALCANCE EXPLICITO DE ESTE SLICE (documentado, no oculto):
   nivel (un futuro front-end/CLI de autoria), no de este driver. Este modulo
   SI expone `mint_candidate()` (el ultimo paso del tramo pre-MINTED) porque
   ese es exactamente el punto donde el gap D-8 solo puede cerrarse aca.
-- El limite superior de la escalera implementada es `APPROVED_FOR_PAPER`.
-  `PAPER_PASSED`/`TESTNET_PASSED` (`campaign/gates/live_gates.py`) se
-  rehusan INCONDICIONALMENTE via `GateContractNotDefined` (design.md Open
-  Questions, decision explicita del launch prompt de Fase 3) -- este driver
-  no intenta alcanzarlos; un candidato que llega a `APPROVED_FOR_PAPER`
-  queda ahi hasta que esos contratos se definan en un slice futuro.
+- El limite superior de la escalera implementada por ESTE driver es
+  `APPROVED_FOR_PAPER`: `advance()`/`resume()` no orquestan `PAPER_PASSED`
+  ni `TESTNET_PASSED`, un candidato que llega a `APPROVED_FOR_PAPER` queda
+  ahi hasta que un caller de mas alto nivel invoque esos gates por su
+  cuenta. Correccion (judgment-day round 1, GRUPO H -- SUGGESTION,
+  docstring desactualizado): esta linea decia que AMBOS gates de
+  `campaign/gates/live_gates.py` se rehusan INCONDICIONALMENTE via
+  `GateContractNotDefined` -- eso ya solo es cierto para
+  `TestnetEvidenceGate`/`TESTNET_PASSED` (fail-closed permanente, ver su
+  propio docstring). `PaperParityGate`/`PAPER_PASSED` fue AUDITADO e
+  IMPLEMENTADO (Task 9.2) y ya no rehusa incondicionalmente -- tiene
+  logica de veredicto real (`PASS`/`FAIL`/`INCONCLUSIVE`) cuando se lo
+  invoca directamente; este driver simplemente no lo compone dentro de
+  `advance()`/`resume()` todavia.
 - Spawning REAL de subprocess esta implementado para los CLIs VERIFICADOS
   linea-por-linea: `scripts/run_backtest_nautilus.py` (SMOKE queda fuera del
   alcance de `advance()`, pero CRIBADO/REPLAY/OOS comparten el mismo CLI),
@@ -90,6 +98,25 @@ ALCANCE EXPLICITO DE ESTE SLICE (documentado, no oculto):
   por un receipt YA PRODUCIDO (mismo patron que
   `robustness_gate.py::check_robustness_receipt`), consistente con como se
   shippearon en Fase 3.
+- `min_trades` (Task 9.1, `campaign-governance-layer`): el owner declara un
+  numero minimo de trades en `StrategyBrief.min_trades`
+  (`campaign/authoring.py`), persistido verbatim en `campaigns.brief_json`.
+  `_resolve_min_trades()` lo lee de vuelta (`store.get_campaign_full`) y lo
+  pasa UNICAMENTE al stage REPLAY (`_evaluate_stage`, `gate_id ==
+  "replay"`) como `ReplayGate.evaluate(..., min_trades=...)` -- el UNICO
+  stage donde `total_trades` es un campo REAL y ya presente en
+  `metrics.json`. CRIBADO nunca lo recibe (su conteo/PnL/WR es explicitamente
+  NO confiable, CLAUDE.md "Cribado NUNCA para PnL/WR"). Correccion
+  (judgment-day round 2, GRUPO B -- WARNING, docstring desactualizado):
+  esta seccion decia que `_resolve_min_trades()` es "fail-SOFT a `None` en
+  cualquier lectura fallida" -- eso dejo de ser cierto desde el Fix F de
+  judgment-day round 1 (GRUPO F, ver el docstring propio del metodo mas
+  abajo): hoy `None` significa UNICAMENTE "el owner no declaro un minimo"
+  (`min_trades` ausente o `None` explicito en un `brief_json` bien
+  formado). Cualquier otra falla de lectura (fila de campana ausente,
+  `brief_json` no parseable, raiz no-objeto, o un `min_trades` presente
+  pero mal tipado/no-positivo) levanta `CorruptCampaignBriefError`
+  fail-LOUD -- nunca colapsa a `None`.
 
 ANTI-`--use-nautilus-cache` (CLAUDE.md "Cribado NUNCA para PnL/WR" + spec
 `campaign-gate-contract` "Exit Code Alone Is Never Trusted"): el flag de
@@ -150,6 +177,7 @@ from backend_nautilus.campaign.errors import (
     CandidateAlreadyTerminalError,
     CandidateNotFound,
     CandidateNotMintedError,
+    CorruptCampaignBriefError,
     CorruptPersistedState,
     MintedYamlParametersNotJsonSerializableError,
     MintedYamlParamsMismatchError,
@@ -655,9 +683,15 @@ class CampaignDriver:
                 stage_inputs, poll_interval_s,
             )
         if gate_id == "replay":
+            # Task 9.1 (`campaign-governance-layer`): SOLO REPLAY_PASSED
+            # hace cumplir `min_trades` -- CribadoGate no acepta ese kwarg
+            # (su PnL/WR/conteo de trades es explicitamente NO confiable,
+            # CLAUDE.md "Cribado NUNCA para PnL/WR"), asi que este parametro
+            # extra se pasa UNICAMENTE por este call site.
             return await self._evaluate_backtest_family(
                 ReplayGate(self._store), gate_id, ctx, stage_inputs.replay_results_dir,
                 stage_inputs, poll_interval_s,
+                extra_evaluate_kwargs={"min_trades": self._resolve_min_trades()},
             )
         if gate_id == "wfo":
             return await self._evaluate_wfo(ctx, stage_inputs, poll_interval_s)
@@ -681,6 +715,8 @@ class CampaignDriver:
         results_dir: Optional[str],
         stage_inputs: StageInputs,
         poll_interval_s: float,
+        *,
+        extra_evaluate_kwargs: Optional[dict] = None,
     ) -> GateResult:
         if results_dir is None:
             is_from, is_to = self._store.get_in_sample_window(self._campaign_id)
@@ -697,7 +733,72 @@ class CampaignDriver:
                         f"fallo: {spawn_error}"
                     ),
                 )
-        return gate.evaluate(ctx, results_dir=results_dir)
+        return gate.evaluate(ctx, results_dir=results_dir, **(extra_evaluate_kwargs or {}))
+
+    def _resolve_min_trades(self) -> Optional[int]:
+        """Task 9.1 (`campaign-governance-layer`): resuelve el `min_trades`
+        que el owner declaro en `StrategyBrief` (seccion 6,
+        `campaign/authoring.py`) -- persistido verbatim en
+        `campaigns.brief_json` (`store.get_campaign_full`, ver docstring de
+        ese metodo: NUNCA proyecta `oos_from`/`oos_to`, pero SI `brief_json`
+        completo) -- para que `ReplayGate` (`campaign/gates/
+        backtest_gates.py`) lo haga cumplir contra `metrics.json["total_
+        trades"]`.
+
+        Fail-SOFT a `None` SOLO en el unico caso legitimamente ambiguo: un
+        `brief_json` bien formado (JSON valido, raiz objeto) donde
+        `min_trades` esta genuinamente AUSENTE (clave faltante o `None`
+        explicito) -- "el owner no declaro un minimo", exactamente lo que
+        `authoring.StrategyBrief.validate()` permite persistir. Ese caso
+        sigue siendo un NO-OP total (comportamiento identico al gate
+        pre-Task-9.1).
+
+        Fail-LOUD (`CorruptCampaignBriefError`, judgment-day round 1, GRUPO
+        F -- CRITICAL fix) en CUALQUIER otra condicion de lectura fallida:
+        fila de campana ausente, `brief_json` no parseable, raiz no-objeto,
+        o un `min_trades` PRESENTE pero mal tipado/no-positivo. Antes, las
+        CUATRO condiciones de arriba colapsaban al mismo `None` fail-soft
+        que "sin minimo declarado" -- indistinguibles para el caller, asi
+        que un `brief_json` corrupto/tamperado DESACTIVABA en silencio el
+        control del owner (fail-open exactamente donde el resto del paquete
+        exige fail-closed, `errors.CorruptPersistedState`'s mismo criterio
+        para `campaign_candidates.state`). `authoring.StrategyBrief.
+        validate()` YA garantiza un `min_trades` entero positivo al
+        PERSISTIR (`errors.InvalidMinTradesError`) -- un valor invalido
+        sobreviviendo hasta esta lectura es evidencia de corrupcion, nunca
+        de una ausencia legitima."""
+        campaign_row = self._store.get_campaign_full(self._campaign_id)
+        if campaign_row is None:
+            raise CorruptCampaignBriefError(
+                f"campaign_id={self._campaign_id!r}: fila de campana ausente "
+                f"al resolver min_trades -- no se puede distinguir 'sin "
+                f"minimo declarado' de 'brief ilegible'"
+            )
+        try:
+            brief = json.loads(campaign_row["brief_json"])
+        except (json.JSONDecodeError, TypeError) as exc:
+            raise CorruptCampaignBriefError(
+                f"campaign_id={self._campaign_id!r}: brief_json no es JSON "
+                f"valido ({exc}) -- rehusado, nunca se asume 'sin minimo "
+                f"declarado'"
+            ) from exc
+        if not isinstance(brief, dict):
+            raise CorruptCampaignBriefError(
+                f"campaign_id={self._campaign_id!r}: brief_json raiz no es "
+                f"un objeto ({type(brief).__name__}) -- rehusado"
+            )
+        if "min_trades" not in brief or brief.get("min_trades") is None:
+            return None
+        min_trades = brief.get("min_trades")
+        if isinstance(min_trades, bool) or not isinstance(min_trades, int) or min_trades <= 0:
+            raise CorruptCampaignBriefError(
+                f"campaign_id={self._campaign_id!r}: brief_json min_trades="
+                f"{min_trades!r} presente pero mal tipado/invalido -- "
+                f"authoring.StrategyBrief.validate() ya garantiza un int "
+                f"positivo al persistir, asi que esto es evidencia de "
+                f"corrupcion, nunca de 'sin minimo declarado'"
+            )
+        return min_trades
 
     async def _run_oos_gate(
         self,
