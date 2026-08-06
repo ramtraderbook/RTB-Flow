@@ -1,0 +1,797 @@
+"""Read path fail-closed + reporte de run (design.md D-1/D-3/D-7; spec
+`campaign-gate-contract` "Refusal To Render When A Persisted Aggregate
+Disagrees With The Recorded Verdict"; spec `strategy-authoring-frontend`
+"Section 4 (Sizing) Maps Onto The Existing Convergence Model; fixed_cash_risk
+Is Not Modeled").
+
+Este modulo NUNCA muta estado -- ni una sola sentencia de escritura en todo
+el archivo (design.md, tabla de modulos: "reporting.py: read path
+fail-closed + reporte de run"). NUNCA lee reloj ni fuente aleatoria (spec
+`campaign-state-machine` "No Clock, No Random Source Inside The Module",
+cubierto por el mismo escaneo estructural `rglob` de
+`test_campaign_states.py` que recorre TODO `campaign/`) -- no hay ningun
+timestamp que calcular aca, solo columnas ya persistidas.
+
+**El mecanismo fail-closed central (las dos primeras funciones privadas mas
+abajo)**: para un candidato terminado, la fila persistida en
+`campaign_gate_results`/`campaign_transitions` es el UNICO registro
+sobreviviente de lo que el pipeline decidio -- no existe una segunda fuente
+independiente contra la que volver a verificar. Por eso este modulo, en vez
+de simplemente re-mostrar el `verdict` almacenado, RE-DERIVA
+deterministicamente ese mismo veredicto desde el agregado per-item que el
+gate que lo produjo ya guardo en `details_json` (el MISMO calculo que ese
+gate corrio para decidir su propio veredicto, nunca una logica nueva) y
+compara ambos. Si discrepan, el reporte se REHUSA a renderizar ese panel
+(`ReportIntegrityError`) en vez de elegir una de las dos fuentes en
+silencio. Esto se define SOLO para los `gate_id` cuya forma de `details`
+permite una reconstruccion determinista y auto-contenida (ver
+`_recompute_verdict`) -- para el resto (`static_validation`, `smoke`), este
+modulo NUNCA inventa un chequeo que no puede probar contra el codigo real
+del gate que escribio esa evidencia: el veredicto almacenado se muestra tal
+cual, sin re-derivacion.
+
+Una segunda forma de discrepancia, estructural en vez de aritmetica: un
+estado ACTUAL persistido de un candidato que es gate-owned (pertenece a
+`contracts.GATE_TARGETS.values()`) pero sin ninguna fila de
+`campaign_transitions` hacia el con un `gate_result_id` linkeado -- un
+estado gate-owned nunca deberia poder existir sin evidencia trazable
+(design.md D-3, el backstop de lectura documentado alli). Tambien se rehusa
+con `ReportIntegrityError`.
+
+**Malformado NUNCA es sinonimo de "no recomputable" (Finding C, judgment
+day round de fix -- WARNING)**: para los `gate_id` recomputables, una forma
+de `details` que no encaja con el contrato del gate que la produjo es
+evidencia CORRUPTA -- se rehusa igual que una discrepancia de valor, nunca
+se saltea el chequeo en silencio. `_NOT_RECOMPUTABLE_BY_DESIGN`
+(`static_validation`/`smoke`) es la UNICA excepcion legitima, y aun asi
+`smoke` tiene un chequeo de dominio aparte e incondicional
+(`_check_smoke_verdict_domain`, Finding D): su `verdict` persistido solo
+puede ser `PASS`/`ENGINE_ERROR` por construccion del gate que lo produce,
+asi que una fila `FAIL`/`INCONCLUSIVE` es una contradiccion CHEQUEABLE
+aunque el gate no sea recomputable en el sentido aritmetico. Cada
+`StagePanel` expone `integrity_checked` (Finding E, ambos judges) para que
+un consumidor de `/report` distinga "re-derivado y verificado" de
+"mostrado tal cual, en confianza" sin tener que leer este codigo fuente.
+
+**Un stage sin fila NUNCA se inventa ni se defaultea** -- se reporta
+explicitamente `present=False` ("ABSENT"), nunca se completa con un
+`verdict` fabricado ni se omite en silencio del reporte.
+
+REGLA DE IMPORTS (design.md, tabla de capas): `contracts`, `errors`, `store`
+-- NUNCA `campaign.gates.*` ("no re-ejecuta gates: re-verifica evidencia" --
+la re-verificacion de este modulo es puramente aritmetica sobre columnas ya
+persistidas, jamas una segunda invocacion de `Gate.evaluate()`), NUNCA
+`campaign.driver`, NUNCA I/O de artefactos (ni `pathlib.Path.read_*`, ni
+`open()`) -- todo lo que este modulo lee viene de `CampaignStore`.
+"""
+
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass
+from typing import Any, Mapping, Optional
+
+from backend_nautilus.campaign.contracts import GATE_TARGETS, Verdict
+from backend_nautilus.campaign.errors import (
+    CampaignNotFound,
+    CandidateNotFound,
+    ReportIntegrityError,
+)
+from backend_nautilus.campaign.store import CampaignStore
+
+# Literales del estado OOS expuesto por el reporte de run -- NUNCA las
+# fechas `oos_from`/`oos_to` en si (Finding A, judgment day round de fix --
+# BLOCKER/CRITICAL). Derivados del mismo predicado `(revealed, consumed)`
+# que `store.get_oos_status` ya calcula sin persistir un flag (spec
+# `campaign-oos-onelook`, "'OOS Closed' Is Derived From Row Existence And
+# Verdict"). `reveal_oos_window` sigue siendo el UNICO camino a las fechas.
+_OOS_STATUS_RESERVED = "reserved"
+_OOS_STATUS_REVEALED = "revealed"
+_OOS_STATUS_CONSUMED = "consumed"
+
+
+def _oos_status_literal(revealed: bool, consumed: bool) -> str:
+    """Traduce el predicado `(revealed, consumed)` de `store.get_oos_status`
+    a UNO de los tres literales de estado de arriba -- nunca las fechas."""
+    if not revealed:
+        return _OOS_STATUS_RESERVED
+    if not consumed:
+        return _OOS_STATUS_REVEALED
+    return _OOS_STATUS_CONSUMED
+
+
+# Claves reservadas de la ventana OOS -- su presencia en CUALQUIER `details`
+# persistido (de CUALQUIER gate_id, no solo `oos`) es evidencia CORRUPTA
+# (Finding A, judgment day round 2 de fix -- BLOCKER: round 1 solo dejo de
+# proyectar las fechas en las superficies de alcance general, pero
+# `OosGate.evaluate()` seguia estampandolas verbatim en `details`, y este
+# modulo las copiaba tal cual a `StagePanel.details`/`RunReport.
+# in_sample_metrics` -- el MISMO defecto, un nivel mas abajo). La correccion
+# en la fuente (`backend_nautilus/campaign/gates/backtest_gates.py::
+# OosGate.evaluate`, que ya NO estampa estas claves) es la PRIMERA capa;
+# este chequeo es la SEGUNDA -- defensa en profundidad: cualquiera de las
+# dos sola es un refactor de distancia de reabrir el leak, ninguna confia en
+# que la otra siga vigente para siempre.
+_RESERVED_WINDOW_KEYS: frozenset[str] = frozenset({"oos_from", "oos_to"})
+
+
+def _contains_reserved_window_key(value: Any) -> bool:
+    """Escaneo recursivo (mappings + listas/tuplas anidadas) por cualquiera
+    de `_RESERVED_WINDOW_KEYS` como CLAVE de un mapping en cualquier nivel
+    -- no solo el nivel superior de `details` (ej. `approved_for_paper`
+    anida sub-bloques `scenarios`/`latency`; un gate futuro con forma
+    anidada similar no debe poder colar la ventana un nivel mas adentro)."""
+    if isinstance(value, Mapping):
+        if _RESERVED_WINDOW_KEYS & value.keys():
+            return True
+        return any(_contains_reserved_window_key(v) for v in value.values())
+    if isinstance(value, (list, tuple)):
+        return any(_contains_reserved_window_key(v) for v in value)
+    return False
+
+
+def _reject_reserved_window_leak(
+    *, candidate_id: str, gate_id: str, details: Mapping[str, Any]
+) -> None:
+    """Rehusa (nunca stripea en silencio -- ver comentario de
+    `_RESERVED_WINDOW_KEYS`) cualquier `details` que contenga una clave
+    reservada de la ventana OOS. Se RECHAZA en vez de limpiarse porque
+    silenciar la corrupcion es exactamente el patron que el resto de este
+    modulo ya se niega a hacer (ver docstring de modulo, "Malformado NUNCA
+    es sinonimo de 'no recomputable'" -- una forma inesperada es evidencia
+    CORRUPTA a auditar, nunca datos a sanitizar y servir de todas formas)."""
+    if _contains_reserved_window_key(details):
+        raise ReportIntegrityError(
+            f"candidate_id={candidate_id!r} gate_id={gate_id!r}: "
+            f"details_json persistido contiene clave(s) reservada(s) de la "
+            f"ventana OOS ({sorted(_RESERVED_WINDOW_KEYS)!r}) -- rehusado, "
+            f"evidencia corrupta (la ventana OOS reservada nunca debe "
+            f"aparecer en `details` de ningun gate, ver "
+            f"`OosGate.evaluate`)"
+        )
+
+
+# Constante literal -- NUNCA un `0` fabricado (spec `strategy-authoring-
+# frontend`, "Section 4 (Sizing) Maps Onto The Existing Convergence Model;
+# fixed_cash_risk Is Not Modeled", escenario "Cash-risk skip counter reports
+# not_modeled"). El motor de senales SIEMPRE sizea por convergencia/percent-
+# of-capital (design.md, decision del owner ya cerrada) -- un modo
+# `fixed_cash_risk` de la seccion (4) del brief se persiste verbatim
+# (`authoring.py`) pero NUNCA se traduce a comportamiento del motor, asi que
+# NO existe ningun contador real de "entradas saltadas por riesgo-en-cash
+# insatisfacible" que este modulo pueda leer -- reportar `0` seria mentir
+# ("no se salteo nada") en vez de "esa regla nunca corrio".
+_UNSATISFIABLE_RISK_SKIPS_LITERAL = "not_modeled"
+
+# Orden canonico de stages del reporte de estado -- los 14 `gate_id`
+# declarados en `contracts.GATE_TARGETS` (mismo orden de insercion que ese
+# dict, que ya sigue el orden de la cadena de 17 estados). Este modulo NO
+# importa `campaign.states` (regla de imports: `contracts`, `errors`,
+# `store` unicamente) -- iterar `GATE_TARGETS.keys()` alcanza para el orden
+# de presentacion sin necesitar el enum `CampaignState`.
+_STAGE_ORDER: tuple[str, ...] = tuple(GATE_TARGETS.keys())
+
+# Estados gate-owned (spec campaign-gate-writeonce, "Exhaustive And
+# Non-Overlapping State Ownership Map") -- el backstop de `ReportIntegrityError`
+# de abajo aplica SOLO a estos (`IDEA`/`GENERATED`/`CANDIDATE_REJECTED`
+# nunca exigen un `gate_result_id` linkeado; `MINTED` tampoco -- su
+# evidencia es el checkpoint de aprobacion + el hash del YAML, no un
+# `GateResult`, ver `machine.mint()`).
+_GATE_OWNED_STATES: frozenset[str] = frozenset(GATE_TARGETS.values())
+
+
+# `gate_id`s cuyo veredicto NO esta estructuralmente atado a un unico campo
+# de `details` de forma verificable -- ver el comentario dedicado al final
+# de `_recompute_verdict`. Distinto de "evidencia malformada" (Finding C,
+# judgment day round de fix -- WARNING): estos dos NUNCA se recomputan, sin
+# importar la forma de `details`, mientras que cualquier OTRO `gate_id`
+# recomputable cuya forma de `details` no encaje con el contrato del gate
+# que la produjo es evidencia CORRUPTA, y se rehusa (`ReportIntegrityError`),
+# nunca se saltea el chequeo en silencio.
+_NOT_RECOMPUTABLE_BY_DESIGN: frozenset[str] = frozenset({"static_validation", "smoke"})
+
+# SmokeGate (backtest_gates.SmokeGate) solo puede producir PASS o
+# ENGINE_ERROR, nunca FAIL/INCONCLUSIVE -- por construccion de su propio
+# codigo (ver comentario en `_recompute_verdict`). Una fila persistida con
+# CUALQUIER otro verdict es una contradiccion CHEQUEABLE (Finding D, judgment
+# day round de fix -- WARNING), no un caso "no recomputable": se rehusa via
+# `_check_smoke_verdict_domain`, no via el mecanismo generico de recompute
+# (que no aplica a `smoke` por diseño).
+_SMOKE_VALID_VERDICTS: frozenset[str] = frozenset({Verdict.PASS.value, Verdict.ENGINE_ERROR.value})
+
+
+def _parse_details_json(*, candidate_id: str, gate_id: str, details_json: str) -> Mapping[str, Any]:
+    """Parsea `campaign_gate_results.details_json` fail-closed hacia la
+    taxonomia del paquete (Finding B, judgment day round de fix -- CRITICAL:
+    antes, un `json.JSONDecodeError` crudo escapaba de `json.loads` sin
+    envolver -- `campaign_routes.py` solo atrapa `CampaignNotFound`/
+    `CandidateNotFound`/`ReportIntegrityError`, asi que una fila con
+    `details_json` corrupto surgia como un HTTP 500 sin manejar en vez de la
+    refusal documentada. Mismo patron ya establecido en este paquete
+    (`authoring.py::_canonicalize_params_json`, `gates/base.py::
+    read_json_artifact`): evidencia corrupta ES una falla de integridad --
+    `ReportIntegrityError` es la clase natural, no una excepcion nueva.
+
+    Round 2, Finding B (CRITICAL, fix incompleto en round 1): un
+    `details_json` que es JSON VALIDO pero NO un objeto (`null`, `[]`, `42`,
+    `"x"`) pasaba `json.loads` sin levantar, y `_recompute_verdict` llamaba
+    `.get(...)`/`in` sobre un `None`/lista/escalar mas abajo -- `AttributeError`/
+    `TypeError` crudos, NINGUNO de los dos en el catch-set de
+    `campaign_routes.py` (`CampaignNotFound`/`CandidateNotFound`/
+    `ReportIntegrityError`), asi que emergian como HTTP 500 sin manejar en
+    vez del 409 documentado. Por eso esta funcion exige explicitamente que
+    la raiz parseada sea un mapping -- cualquier otra forma es la MISMA
+    clase de evidencia corrupta que un JSON invalido, nunca un caso
+    distinto."""
+    try:
+        parsed = json.loads(details_json)
+    except json.JSONDecodeError as exc:
+        raise ReportIntegrityError(
+            f"candidate_id={candidate_id!r} gate_id={gate_id!r}: "
+            f"details_json persistido no es JSON valido ({exc}) -- "
+            f"rehusado, evidencia corrupta"
+        ) from exc
+    if not isinstance(parsed, Mapping):
+        raise ReportIntegrityError(
+            f"candidate_id={candidate_id!r} gate_id={gate_id!r}: "
+            f"details_json persistido parsea a {type(parsed).__name__} en "
+            f"vez de un objeto JSON -- rehusado, evidencia corrupta (todo "
+            f"gate de este paquete estampa un mapping como `details`)"
+        )
+    return parsed
+
+
+def _check_smoke_verdict_domain(*, candidate_id: str, stored_verdict: str) -> None:
+    """Rehusa un `campaign_gate_results` de `smoke` cuyo `verdict` cae fuera
+    del dominio provable de `SmokeGate` (Finding D, judgment day round de
+    fix -- WARNING: una fila forjada con `verdict='FAIL'`/`'INCONCLUSIVE'`
+    es imposible por construccion del gate que la habria producido, y antes
+    renderizaba sin refusal alguna)."""
+    if stored_verdict not in _SMOKE_VALID_VERDICTS:
+        raise ReportIntegrityError(
+            f"candidate_id={candidate_id!r} gate_id='smoke': el veredicto "
+            f"persistido ({stored_verdict!r}) esta fuera del dominio "
+            f"provable de SmokeGate (solo PASS/ENGINE_ERROR por "
+            f"construccion de ese gate) -- rehusado, es una contradiccion "
+            f"chequeable, no evidencia ambigua"
+        )
+
+
+def _recompute_verdict(
+    gate_id: str, details: Mapping[str, Any], *, candidate_id: str
+) -> Optional[Verdict]:
+    """Re-deriva el veredicto de un gate EXCLUSIVAMENTE desde el agregado
+    per-item que ese MISMO gate ya persistio en `details` -- el identico
+    calculo que el gate corrio para producir su propio `Verdict`, nunca una
+    logica nueva inventada por este modulo (ver docstring de modulo).
+
+    Devuelve `None` UNICAMENTE cuando `gate_id` pertenece a
+    `_NOT_RECOMPUTABLE_BY_DESIGN` (`static_validation`/`smoke`) -- ver el
+    comentario dedicado al final de esta funcion. Para CUALQUIER OTRO
+    `gate_id` (los nueve recomputables), una forma de `details` que no
+    encaje con el contrato de ESE gate levanta `ReportIntegrityError`
+    directamente (Finding C, judgment day round de fix -- WARNING): antes,
+    esa misma forma malformada devolvia `None` y el caller SALTEABA el
+    chequeo de integridad por completo -- exactamente la clase de
+    manipulacion (editar `details_json` fuera de banda) que este mecanismo
+    existe para atrapar, evadida con solo romper la FORMA en vez de un
+    VALOR. Esta funcion ya NO distingue "no puedo reconstruir" de "no debo
+    reconstruir por diseno" -- solo lo segundo devuelve `None`."""
+    if gate_id == "semantic_verification":
+        # SemanticVerificationGate.evaluate(): `verdict = PASS if
+        # all_matched else FAIL`, donde `all_matched` se acumula
+        # exactamente como `all(c["matched"] for c in comparisons)`.
+        examples = details.get("examples")
+        if not isinstance(examples, (list, tuple)) or not examples:
+            raise ReportIntegrityError(
+                f"candidate_id={candidate_id!r} gate_id={gate_id!r}: "
+                f"'examples' ausente, vacio, o de tipo incorrecto en la "
+                f"evidencia persistida -- rehusado, SemanticVerificationGate "
+                f"siempre estampa una lista no vacia"
+            )
+        all_matched = all(
+            isinstance(item, Mapping) and item.get("matched") is True
+            for item in examples
+        )
+        return Verdict.PASS if all_matched else Verdict.FAIL
+
+    if gate_id == "cribado":
+        # CribadoGate.evaluate(): `verdict = PASS if (result_class ==
+        # SCREENING and signals_present) else FAIL`. Ambas claves SIEMPRE
+        # estampadas por ese gate (Finding C, judgment day round 2 de fix --
+        # WARNING: round 1 corrigio `semantic_verification`/`wfo`/
+        # `sensitivity`/`scenarios`/`latency`/`approved_for_paper` pero
+        # dejo esta rama y la de `replay`/`oos` sin tocar -- una clave
+        # ausente o de tipo incorrecto degradaba en silencio via `.get(...)
+        # -> None/False -> FAIL`, y si el `verdict` almacenado TAMBIEN era
+        # `FAIL`, el panel salia con `integrity_checked=True` para evidencia
+        # que jamas fue re-verificada de verdad -- solo la corrupcion
+        # stored-PASS quedaba atrapada antes. Forma incorrecta ahora rehusa,
+        # igual que el resto de las ramas recomputables).
+        if "result_class" not in details or "signals_present" not in details:
+            raise ReportIntegrityError(
+                f"candidate_id={candidate_id!r} gate_id={gate_id!r}: "
+                f"'result_class'/'signals_present' ausente en la evidencia "
+                f"persistida -- rehusado, CribadoGate siempre estampa "
+                f"ambas claves"
+            )
+        signals_present = details.get("signals_present")
+        if not isinstance(signals_present, bool):
+            raise ReportIntegrityError(
+                f"candidate_id={candidate_id!r} gate_id={gate_id!r}: "
+                f"'signals_present' no es un booleano -- rehusado, "
+                f"CribadoGate siempre la estampa como tal"
+            )
+        result_class = details.get("result_class")
+        if result_class == "SCREENING" and signals_present is True:
+            return Verdict.PASS
+        return Verdict.FAIL
+
+    if gate_id in ("replay", "oos"):
+        # ReplayGate/OosGate.evaluate(): `verdict = PASS if result_class ==
+        # VALIDATED else FAIL`. La clave SIEMPRE esta estampada por ambos
+        # gates (mismo razonamiento del Finding C que en la rama `cribado`
+        # de arriba -- ausencia total de la clave ahora rehusa en vez de
+        # degradar en silencio a FAIL).
+        if "result_class" not in details:
+            raise ReportIntegrityError(
+                f"candidate_id={candidate_id!r} gate_id={gate_id!r}: "
+                f"'result_class' ausente en la evidencia persistida -- "
+                f"rehusado, ReplayGate/OosGate siempre la estampan"
+            )
+        return Verdict.PASS if details.get("result_class") == "VALIDATED" else Verdict.FAIL
+
+    if gate_id == "wfo":
+        # WfoGate.evaluate(): PASS si wfo_verdict=="PASS"; WARNING mapea a
+        # PASS SOLO con accept_warning_opt_in (estampado en la MISMA fila);
+        # FAIL mapea a FAIL. Cualquier otro valor de wfo_verdict nunca
+        # llega a producir un GateResult (ese caso retorna ENGINE_ERROR
+        # antes) -- si igual aparece aca en una fila persistida, es
+        # evidencia corrupta, no un caso legitimo sin recompute posible.
+        wfo_verdict = details.get("wfo_verdict")
+        if wfo_verdict == "PASS":
+            return Verdict.PASS
+        if wfo_verdict == "WARNING":
+            return Verdict.PASS if details.get("accept_warning_opt_in") else Verdict.INCONCLUSIVE
+        if wfo_verdict == "FAIL":
+            return Verdict.FAIL
+        raise ReportIntegrityError(
+            f"candidate_id={candidate_id!r} gate_id={gate_id!r}: "
+            f"wfo_verdict={wfo_verdict!r} no es PASS/WARNING/FAIL -- "
+            f"rehusado, WfoGate nunca persiste ningun otro valor"
+        )
+
+    if gate_id == "sensitivity":
+        # SensitivityGate.evaluate(): `any_failed -> FAIL; elif
+        # any_inconclusive -> INCONCLUSIVE; else PASS`, sobre el `status`
+        # per-criterio YA computado y persistido en `details["criteria"]`
+        # -- este recompute NO necesita los umbrales numericos originales
+        # (`SensitivityThresholds`): el status PASS/FAIL/INCONCLUSIVE por
+        # criterio es exactamente el agregado per-item que se esta
+        # re-verificando, ya congelado en la evidencia.
+        criteria = details.get("criteria")
+        if not isinstance(criteria, Mapping) or not criteria:
+            raise ReportIntegrityError(
+                f"candidate_id={candidate_id!r} gate_id={gate_id!r}: "
+                f"'criteria' ausente, vacio, o de tipo incorrecto -- "
+                f"rehusado, SensitivityGate siempre estampa un mapping no "
+                f"vacio"
+            )
+        statuses: list[Any] = []
+        for criterion in criteria.values():
+            if not isinstance(criterion, Mapping):
+                raise ReportIntegrityError(
+                    f"candidate_id={candidate_id!r} gate_id={gate_id!r}: "
+                    f"un criterio de 'criteria' no es un mapping -- "
+                    f"rehusado, evidencia corrupta"
+                )
+            statuses.append(criterion.get("status"))
+        if any(status == "FAIL" for status in statuses):
+            return Verdict.FAIL
+        if any(status == "INCONCLUSIVE" for status in statuses):
+            return Verdict.INCONCLUSIVE
+        if all(status == "PASS" for status in statuses):
+            return Verdict.PASS
+        raise ReportIntegrityError(
+            f"candidate_id={candidate_id!r} gate_id={gate_id!r}: al menos "
+            f"un 'status' de 'criteria' no es PASS/FAIL/INCONCLUSIVE "
+            f"({statuses!r}) -- rehusado, SensitivityGate nunca persiste "
+            f"ningun otro valor"
+        )
+
+    if gate_id == "scenarios":
+        # ScenariosGate.evaluate(): la rama PASS estampa `details` SIN la
+        # clave `bound_fresh_verdicts` (solo `{"accept_caution_opt_in":
+        # ...}`); las ramas FAIL/INCONCLUSIVE siempre la incluyen --
+        # `Verdict.FAIL if exc.bound_fresh_verdicts else Verdict.INCONCLUSIVE`.
+        if "bound_fresh_verdicts" not in details:
+            return Verdict.PASS
+        bound = details.get("bound_fresh_verdicts")
+        if not isinstance(bound, (list, tuple)):
+            raise ReportIntegrityError(
+                f"candidate_id={candidate_id!r} gate_id={gate_id!r}: "
+                f"'bound_fresh_verdicts' presente pero no es una lista -- "
+                f"rehusado, ScenariosGate siempre la estampa como tal "
+                f"cuando la incluye"
+            )
+        return Verdict.FAIL if len(bound) > 0 else Verdict.INCONCLUSIVE
+
+    if gate_id == "latency":
+        # LatencyGate.evaluate(): la rama PASS estampa `details` SIN la
+        # clave `any_bound_fresh_but_failing` (solo `{"age_days": ...}`);
+        # las ramas FAIL/INCONCLUSIVE siempre la incluyen -- `Verdict.FAIL
+        # if any_bound_fresh_but_failing else Verdict.INCONCLUSIVE`.
+        if "any_bound_fresh_but_failing" not in details:
+            return Verdict.PASS
+        flag = details.get("any_bound_fresh_but_failing")
+        if not isinstance(flag, bool):
+            raise ReportIntegrityError(
+                f"candidate_id={candidate_id!r} gate_id={gate_id!r}: "
+                f"'any_bound_fresh_but_failing' presente pero no es un "
+                f"booleano -- rehusado, LatencyGate siempre la estampa "
+                f"como tal cuando la incluye"
+            )
+        return Verdict.FAIL if flag else Verdict.INCONCLUSIVE
+
+    if gate_id == "approved_for_paper":
+        # ApprovedForPaperGate.evaluate(): `verdict = _worse(scenarios_
+        # result.verdict, latency_result.verdict)` sobre el orden de
+        # severidad (FAIL > ENGINE_ERROR > INCONCLUSIVE > PASS), y AMBOS
+        # sub-veredictos quedan estampados verbatim en `details`.
+        scenarios_block = details.get("scenarios")
+        latency_block = details.get("latency")
+        if not isinstance(scenarios_block, Mapping) or not isinstance(latency_block, Mapping):
+            raise ReportIntegrityError(
+                f"candidate_id={candidate_id!r} gate_id={gate_id!r}: "
+                f"'scenarios'/'latency' ausentes o de tipo incorrecto -- "
+                f"rehusado, ApprovedForPaperGate siempre estampa ambos "
+                f"sub-bloques como mappings"
+            )
+        try:
+            scenarios_verdict = Verdict(scenarios_block.get("verdict"))
+            latency_verdict = Verdict(latency_block.get("verdict"))
+        except ValueError as exc:
+            raise ReportIntegrityError(
+                f"candidate_id={candidate_id!r} gate_id={gate_id!r}: el "
+                f"'verdict' de 'scenarios'/'latency' no es un miembro "
+                f"valido de Verdict -- rehusado, evidencia corrupta"
+            ) from exc
+        severity_order = (Verdict.FAIL, Verdict.ENGINE_ERROR, Verdict.INCONCLUSIVE, Verdict.PASS)
+        if severity_order.index(scenarios_verdict) <= severity_order.index(latency_verdict):
+            return scenarios_verdict
+        return latency_verdict
+
+    # `static_validation` (authoring.StaticValidationGate): el veredicto
+    # ahi es `PASS if outcome.is_valid else FAIL`, un booleano DISTINTO del
+    # contenido de `details["errors"]` -- nada en ese gate garantiza
+    # estructuralmente que `is_valid == (not errors)` (un validador
+    # inyectado podria, en teoria, reportar una lista de warnings junto a
+    # `is_valid=True`), asi que "recomputar desde len(errors)" seria
+    # inventar un invariante no prometido por el codigo real. `smoke`
+    # (backtest_gates.SmokeGate): solo produce PASS o ENGINE_ERROR, nunca
+    # FAIL -- una fila persistida con verdict!=ENGINE_ERROR es
+    # trivialmente PASS por construccion, sin nada que "recomputar" contra
+    # un agregado per-item (el dominio SI se chequea, via
+    # `_check_smoke_verdict_domain`, pero eso es un chequeo distinto del
+    # recompute generico de esta funcion). Ninguno de los dos define un
+    # recompute aca -- el veredicto almacenado se muestra tal cual, sin
+    # re-derivacion (nunca se inventa un chequeo que este modulo no puede
+    # probar).
+    assert gate_id in _NOT_RECOMPUTABLE_BY_DESIGN, (
+        f"gate_id={gate_id!r} no tiene rama de recompute NI esta declarado "
+        f"en _NOT_RECOMPUTABLE_BY_DESIGN -- bug de este modulo, nunca un "
+        f"caso de evidencia de usuario"
+    )
+    return None
+
+
+@dataclass(frozen=True)
+class StagePanel:
+    """Evidencia (o su ausencia) de UN `gate_id` para un candidato --
+    unidad de presentacion del reporte de estado fail-closed.
+
+    `integrity_checked` (Finding E, judgment day round de fix, AMBOS
+    judges -- WARNING) hace explicito lo que antes solo vivia en comentarios
+    de codigo: `True` cuando el `verdict` mostrado fue RE-DERIVADO desde el
+    agregado per-item de `details` y coincidio (`_recompute_verdict`
+    devolvio un `Verdict` y matcheo); `False` cuando se muestra el
+    `verdict` almacenado TAL CUAL, sin re-derivacion -- porque el `gate_id`
+    no es recomputable por diseno (`static_validation`/`smoke`), porque la
+    fila es `ENGINE_ERROR` (nunca se recomputa un crash), o porque no hay
+    evidencia (`present=False`). Un consumidor de `/report` ya no necesita
+    inferir la cobertura de integridad leyendo el codigo fuente de este
+    modulo."""
+
+    gate_id: str
+    present: bool
+    verdict: Optional[str]
+    gate_result_id: Optional[int]
+    artifact_path: Optional[str]
+    artifact_sha256: Optional[str]
+    produced_at_ms: Optional[int]
+    linked_to_transition: bool
+    details: Optional[Mapping[str, Any]]
+    integrity_checked: bool
+
+
+@dataclass(frozen=True)
+class CandidateStatusReport:
+    """Reporte de estado fail-closed de UN candidato: su estado actual
+    persistido + un `StagePanel` por cada `gate_id` conocido, en el orden
+    canonico de la escalera (`_STAGE_ORDER`)."""
+
+    campaign_id: str
+    candidate_id: str
+    current_state: str
+    stages: tuple[StagePanel, ...]
+
+
+@dataclass(frozen=True)
+class RunReport:
+    """Reporte de un run autoria-hasta-backtest (design.md D-7, ultimo
+    parrafo): campaign_id + la ventana in-sample congelada, EL ESTADO
+    (nunca las fechas) de la ventana OOS reservada, metricas IS del ultimo
+    SMOKE persistido (nunca PnL/WR -- ese gate las omite por contrato, este
+    modulo solo refleja lo que ya esta persistido, jamas completa un campo
+    faltante), el contador de skips de cash-risk (SIEMPRE la constante
+    literal `not_modeled`), los parametros inferidos pendientes/aprobados, y
+    el `candidate_id`/`yaml_sha256` minteado (este ultimo `None` si el
+    candidato todavia no llego a `MINTED` -- nunca se fabrica un hash antes
+    de que exista).
+
+    `oos_status` es UNO de `"reserved"`/`"revealed"`/`"consumed"`
+    (`_oos_status_literal`, derivado de `store.get_oos_status` -- el mismo
+    predicado `(revealed, consumed)` que ya nunca persiste un flag). Este
+    reporte NUNCA incluye `oos_from`/`oos_to` (Finding A, judgment day round
+    de fix -- BLOCKER/CRITICAL: una superficie de lectura de alcance general
+    servia las fechas reservadas por HTTP sin ningun reveal registrado,
+    derrotando la garantia de la spec `campaign-oos-onelook` de que
+    `reveal_oos_window` es el UNICO accessor capaz de devolverlas). El echo
+    de creacion (`authoring.create_campaign` -> `CampaignEcho`) es DISTINTO y
+    permanece sin cambios -- ese echo le confirma al owner las fechas que EL
+    MISMO declaro en su brief, nunca una superficie de lectura general."""
+
+    campaign_id: str
+    candidate_id: str
+    is_from: str
+    is_to: str
+    oos_status: str
+    in_sample_metrics: Optional[Mapping[str, Any]]
+    unsatisfiable_risk_skips: str
+    inferred_parameters_json: Optional[str]
+    inferred_parameters_approved: bool
+    owner_approval_ts_ms: Optional[int]
+    minted_yaml_sha256: Optional[str]
+
+
+def _guard_identity_read_only(
+    store: CampaignStore, campaign_id: str, candidate_id: str
+):
+    """Espejo de solo-lectura de `machine._guard_identity`/`driver.advance`'s
+    identity guard (mismo orden G1 antes que G2, mismo criterio "cross-
+    campaign mismatch is CandidateNotFound, never a stale-write") -- este
+    modulo NO importa `machine.py` (regla de imports: `contracts`, `errors`,
+    `store` unicamente) asi que duplica la logica minima, no el codigo, del
+    mismo patron ya aplicado en `authoring.py`/`driver.py` para la identica
+    condicion."""
+    if store.get_campaign(campaign_id) is None:
+        raise CampaignNotFound(f"campaign_id={campaign_id!r} no existe")
+    candidate_row = store.get_candidate_full(candidate_id)
+    if candidate_row is None or candidate_row["campaign_id"] != campaign_id:
+        raise CandidateNotFound(
+            f"candidate_id={candidate_id!r} no existe bajo "
+            f"campaign_id={campaign_id!r}"
+        )
+    return candidate_row
+
+
+def build_candidate_status_report(
+    store: CampaignStore, *, campaign_id: str, candidate_id: str
+) -> CandidateStatusReport:
+    """Construye el reporte de estado fail-closed de un candidato.
+
+    Guards de identidad (G1/G2) primero -- razonar sobre stages de un
+    candidato fantasma no tiene sentido, mismo orden que el resto del
+    paquete. Luego, para cada `gate_id` conocido (`_STAGE_ORDER`):
+
+    - Sin fila en `campaign_gate_results` para ese `gate_id` -> `StagePanel
+      (present=False, ...)`, NUNCA inventado ni defaulteado (spec, "A stage
+      with no row is REPORTED AS ABSENT and skipped").
+    - Con fila(s): se usa la MAS RECIENTE (mayor `id`, tabla append-only --
+      reintentos posteriores a un `ENGINE_ERROR`/`INCONCLUSIVE` dejan las
+      filas anteriores intactas, ver `campaign-oos-onelook`/design.md D-3).
+      Si el veredicto almacenado no es `ENGINE_ERROR`, se re-deriva vía
+      `_recompute_verdict`; una discrepancia rehusa el reporte ENTERO con
+      `ReportIntegrityError` (nunca renderiza un panel inconsistente).
+
+    Backstop estructural final (design.md D-3): si el `current_state`
+    persistido del candidato es gate-owned pero ninguna fila de
+    `campaign_transitions` hacia el trae un `gate_result_id` linkeado,
+    tambien se rehusa -- un estado gate-owned sin evidencia trazable nunca
+    debe poder existir."""
+    candidate_row = _guard_identity_read_only(store, campaign_id, candidate_id)
+    current_state = candidate_row["state"]
+
+    gate_rows = store.list_gate_results(candidate_id)
+    transition_rows = store.list_transitions(candidate_id)
+
+    linked_gate_result_ids: set[int] = {
+        row["gate_result_id"]
+        for row in transition_rows
+        if row["gate_result_id"] is not None
+    }
+
+    latest_by_gate_id: dict[str, Any] = {}
+    for row in gate_rows:
+        gate_id = row["gate_id"]
+        previous = latest_by_gate_id.get(gate_id)
+        if previous is None or row["id"] > previous["id"]:
+            latest_by_gate_id[gate_id] = row
+
+    stages: list[StagePanel] = []
+    for gate_id in _STAGE_ORDER:
+        row = latest_by_gate_id.get(gate_id)
+        if row is None:
+            stages.append(
+                StagePanel(
+                    gate_id=gate_id,
+                    present=False,
+                    verdict=None,
+                    gate_result_id=None,
+                    artifact_path=None,
+                    artifact_sha256=None,
+                    produced_at_ms=None,
+                    linked_to_transition=False,
+                    details=None,
+                    integrity_checked=False,
+                )
+            )
+            continue
+
+        stored_verdict = row["verdict"]
+        details = _parse_details_json(
+            candidate_id=candidate_id, gate_id=gate_id, details_json=row["details_json"]
+        )
+        # Defensa en profundidad (Finding A, judgment day round 2 de fix --
+        # BLOCKER): sin importar que gate_id escribio la fila, `details`
+        # nunca puede contener la ventana OOS reservada -- ver
+        # `_reject_reserved_window_leak`.
+        _reject_reserved_window_leak(candidate_id=candidate_id, gate_id=gate_id, details=details)
+        if gate_id == "smoke":
+            # Finding D: dominio provable de SmokeGate, chequeo distinto e
+            # incondicional del recompute generico de abajo (smoke nunca es
+            # recomputable por diseno, pero SI es domain-checkable).
+            _check_smoke_verdict_domain(candidate_id=candidate_id, stored_verdict=stored_verdict)
+
+        integrity_checked = False
+        if stored_verdict != Verdict.ENGINE_ERROR.value:
+            recomputed = _recompute_verdict(gate_id, details, candidate_id=candidate_id)
+            if recomputed is not None:
+                integrity_checked = True
+                if recomputed.value != stored_verdict:
+                    raise ReportIntegrityError(
+                        f"candidate_id={candidate_id!r} gate_id={gate_id!r}: el "
+                        f"veredicto re-derivado desde la evidencia persistida "
+                        f"({recomputed.value!r}) no coincide con el veredicto "
+                        f"almacenado ({stored_verdict!r}) -- rehusado, este "
+                        f"reporte nunca renderiza un panel inconsistente"
+                    )
+
+        stages.append(
+            StagePanel(
+                gate_id=gate_id,
+                present=True,
+                verdict=stored_verdict,
+                gate_result_id=row["id"],
+                artifact_path=row["artifact_path"],
+                artifact_sha256=row["artifact_sha256"],
+                produced_at_ms=row["produced_at_ms"],
+                linked_to_transition=row["id"] in linked_gate_result_ids,
+                details=details,
+                integrity_checked=integrity_checked,
+            )
+        )
+
+    if current_state in _GATE_OWNED_STATES:
+        has_linked_transition = any(
+            transition_row["to_state"] == current_state
+            and transition_row["gate_result_id"] is not None
+            for transition_row in transition_rows
+        )
+        if not has_linked_transition:
+            raise ReportIntegrityError(
+                f"candidate_id={candidate_id!r}: current_state="
+                f"{current_state!r} es un estado gate-owned pero ninguna "
+                f"fila de campaign_transitions hacia el trae un "
+                f"gate_result_id linkeado -- rehusado, un estado gate-owned "
+                f"nunca se renderiza sin evidencia trazable"
+            )
+
+    return CandidateStatusReport(
+        campaign_id=campaign_id,
+        candidate_id=candidate_id,
+        current_state=current_state,
+        stages=tuple(stages),
+    )
+
+
+def build_run_report(
+    store: CampaignStore, *, campaign_id: str, candidate_id: str
+) -> RunReport:
+    """Construye el reporte de un run autoria-hasta-backtest (design.md D-7,
+    ultimo parrafo): campaign_id + la ventana in-sample congelada, EL ESTADO
+    (nunca las fechas, Finding A) de la ventana OOS reservada, metricas IS
+    (del ultimo `SMOKE_PASSED`/evidencia `smoke` persistida -- `None` si el
+    candidato aun no corrio ese gate, nunca inventado; una fila `smoke`
+    forjada fuera del dominio `PASS`/`ENGINE_ERROR` se rehusa, Finding D), el
+    contador de cash-risk-skips (siempre `not_modeled`, ver constante de
+    modulo), parametros inferidos + estado de aprobacion del owner, y el
+    hash del YAML minteado (`None` pre-`MINTED`)."""
+    candidate_row = _guard_identity_read_only(store, campaign_id, candidate_id)
+    campaign_row = store.get_campaign_full(campaign_id)
+    if campaign_row is None:
+        # Inalcanzable en la practica (el guard de arriba ya probo que
+        # campaign_id existe momentos antes) -- pero este modulo no repite
+        # ninguna asuncion sin chequearla: una carrera teorica de borrado
+        # entre ambas lecturas se rehusa igual, nunca con un KeyError crudo.
+        raise CampaignNotFound(f"campaign_id={campaign_id!r} no existe")
+
+    revealed, consumed = store.get_oos_status(campaign_id)
+    oos_status = _oos_status_literal(revealed, consumed)
+
+    gate_rows = store.list_gate_results(candidate_id)
+    latest_smoke_row = None
+    for row in gate_rows:
+        if row["gate_id"] != "smoke":
+            continue
+        if latest_smoke_row is None or row["id"] > latest_smoke_row["id"]:
+            latest_smoke_row = row
+
+    in_sample_metrics: Optional[Mapping[str, Any]] = None
+    if latest_smoke_row is not None:
+        _check_smoke_verdict_domain(
+            candidate_id=candidate_id, stored_verdict=latest_smoke_row["verdict"]
+        )
+        if latest_smoke_row["verdict"] != Verdict.ENGINE_ERROR.value:
+            # SmokeGate NUNCA estampa PnL/WR en `details` (contrato de ese
+            # gate, spec "SMOKE_PASSED -- Short Backtest Proves Loadability,
+            # Not Performance") -- este modulo solo refleja lo que ya esta
+            # persistido, nunca agrega ni completa un campo. El dominio del
+            # `verdict` ya fue validado arriba (Finding D) -- este reporte
+            # nunca publica `details_json` de una fila que se rehuso a
+            # integrity-checkear.
+            in_sample_metrics = _parse_details_json(
+                candidate_id=candidate_id,
+                gate_id="smoke",
+                details_json=latest_smoke_row["details_json"],
+            )
+            # Defensa en profundidad (Finding A, judgment day round 2 de
+            # fix -- BLOCKER): `in_sample_metrics` se sirve verbatim mas
+            # abajo -- nunca debe poder colar la ventana OOS reservada,
+            # sin importar que escriba `SmokeGate` hoy o en el futuro.
+            _reject_reserved_window_leak(
+                candidate_id=candidate_id, gate_id="smoke", details=in_sample_metrics
+            )
+
+    params_json = candidate_row["params_json"]
+    approved_params_sha256 = candidate_row["approved_params_sha256"]
+    owner_approval_ts_ms = candidate_row["owner_approval_ts_ms"]
+    inferred_parameters_approved = (
+        owner_approval_ts_ms is not None
+        and params_json is not None
+        and approved_params_sha256 is not None
+    )
+
+    return RunReport(
+        campaign_id=campaign_id,
+        candidate_id=candidate_id,
+        is_from=campaign_row["is_from"],
+        is_to=campaign_row["is_to"],
+        oos_status=oos_status,
+        in_sample_metrics=in_sample_metrics,
+        unsatisfiable_risk_skips=_UNSATISFIABLE_RISK_SKIPS_LITERAL,
+        inferred_parameters_json=params_json,
+        inferred_parameters_approved=inferred_parameters_approved,
+        owner_approval_ts_ms=owner_approval_ts_ms,
+        minted_yaml_sha256=candidate_row["yaml_sha256"],
+    )

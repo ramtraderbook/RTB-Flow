@@ -1033,6 +1033,111 @@ class CampaignStore:
                 ) from exc
             raise
 
+    # ------------------------------------------------------------------
+    # Extensiones Fase 5 (design.md D-1, `campaign/reporting.py` +
+    # `backend_nautilus/api/campaign_routes.py`) -- lecturas puras de solo
+    # lectura para el reporte de estado, el reporte de run, y el listado
+    # HTTP de solo-lectura. Ninguna toca el CAS de estado ni ninguna tabla
+    # mutable -- son SELECTs planos, mismo patron de solo-lectura que
+    # `get_campaign`/`get_candidate` (PR1b) y `get_in_sample_window`
+    # (Fase 3): en modo autocommit (`isolation_level=None`) un SELECT no
+    # necesita una transaccion explicita.
+    # ------------------------------------------------------------------
+
+    def get_campaign_full(self, campaign_id: str) -> sqlite3.Row | None:
+        """Fila completa de `campaigns` (`reporting.py`: campaign_id, ventana
+        in-sample, symbol, brief_json, status, created_at_ms) -- a diferencia
+        de `get_campaign` (PR1b), que solo proyecta `campaign_id` para el
+        guard de existencia G1.
+
+        NUNCA proyecta `oos_from`/`oos_to` (Finding A, judgment day round de
+        fix -- BLOCKER/CRITICAL): esta fila alimenta la superficie de
+        lectura HTTP de solo-consulta (`api/campaign_routes.py`) y el
+        reporte de run (`reporting.build_run_report`), ambos de alcance
+        general -- exponer las fechas reservadas por esta via derrotaria la
+        garantia de la spec `campaign-oos-onelook` de que
+        `store.reveal_oos_window` es el UNICO accessor capaz de devolverlas
+        (y el UNICO que deja rastro del reveal). Quien necesite las fechas
+        OOS reservadas debe pasar por `reveal_oos_window`."""
+        return self._conn.execute(
+            "SELECT campaign_id, created_at_ms, symbol, brief_json, is_from, "
+            "is_to, status FROM campaigns WHERE campaign_id = ?",
+            (campaign_id,),
+        ).fetchone()
+
+    def get_candidate_full(self, candidate_id: str) -> sqlite3.Row | None:
+        """Fila completa de `campaign_candidates` (`reporting.py`: incluye
+        `params_json`/`design_json`/`acceptance_examples_sha256`/
+        `created_at_ms`/`updated_at_ms`, ausentes de `get_candidate` (PR1b),
+        que solo proyecta las columnas que los guards G2/G5 necesitan)."""
+        return self._conn.execute(
+            "SELECT candidate_id, campaign_id, state, yaml_path, yaml_sha256, "
+            "design_json, params_json, acceptance_examples_sha256, "
+            "owner_approval_ts_ms, approved_params_sha256, created_at_ms, "
+            "updated_at_ms FROM campaign_candidates WHERE candidate_id = ?",
+            (candidate_id,),
+        ).fetchone()
+
+    def list_transitions(self, candidate_id: str) -> list[sqlite3.Row]:
+        """Historial COMPLETO de `campaign_transitions` de un candidato,
+        ordenado por `id` (orden de escritura -- append-only, spec
+        `campaign-state-machine`). Lectura pura, sin filtrar ni resumir --
+        `reporting.py` decide que hacer con cada fila."""
+        return list(
+            self._conn.execute(
+                "SELECT id, campaign_id, candidate_id, from_state, to_state, "
+                "ts_ms, actor, reason, gate_result_id FROM campaign_transitions "
+                "WHERE candidate_id = ? ORDER BY id",
+                (candidate_id,),
+            ).fetchall()
+        )
+
+    def list_gate_results(self, candidate_id: str) -> list[sqlite3.Row]:
+        """Historial COMPLETO de `campaign_gate_results` de un candidato,
+        ordenado por `id` -- incluye TODA evidencia persistida (PASS/FAIL/
+        INCONCLUSIVE/ENGINE_ERROR, y reintentos), nunca solo la mas
+        reciente: `reporting.py` decide cual fila es autoritativa para cada
+        stage."""
+        return list(
+            self._conn.execute(
+                "SELECT id, campaign_id, candidate_id, gate_id, verdict, "
+                "artifact_path, artifact_sha256, details_json, produced_at_ms "
+                "FROM campaign_gate_results WHERE candidate_id = ? ORDER BY id",
+                (candidate_id,),
+            ).fetchall()
+        )
+
+    def list_campaigns(self) -> list[sqlite3.Row]:
+        """Todas las campanas, orden `created_at_ms` (mas antigua primero) --
+        listado para el front-end/API de solo-lectura (`reporting.py` +
+        `api/campaign_routes.py`, Fase 5). Lectura pura.
+
+        NUNCA proyecta `oos_from`/`oos_to` (Finding A, judgment day round de
+        fix -- BLOCKER/CRITICAL): este listado sirve `GET /api/campaigns`
+        sin ningun reveal registrado, para CUALQUIER campana -- exponer las
+        fechas reservadas aca serviria el canal de data-snooping que la capa
+        entera existe para cerrar. Ver `get_campaign_full` (mismo criterio)
+        y `reveal_oos_window` (el UNICO camino legitimo)."""
+        return list(
+            self._conn.execute(
+                "SELECT campaign_id, created_at_ms, symbol, is_from, is_to, "
+                "status FROM campaigns ORDER BY created_at_ms"
+            ).fetchall()
+        )
+
+    def list_candidates_for_campaign(self, campaign_id: str) -> list[sqlite3.Row]:
+        """Todos los candidatos de una campana, orden `created_at_ms` --
+        listado para el front-end/API de solo-lectura. Lectura pura."""
+        return list(
+            self._conn.execute(
+                "SELECT candidate_id, campaign_id, state, yaml_path, "
+                "yaml_sha256, owner_approval_ts_ms, created_at_ms, "
+                "updated_at_ms FROM campaign_candidates WHERE campaign_id = ? "
+                "ORDER BY created_at_ms",
+                (campaign_id,),
+            ).fetchall()
+        )
+
     def get_oos_status(self, campaign_id: str) -> tuple[bool, bool]:
         """Predicado `(revealed, consumed)` DERIVADO de la existencia de la
         fila y de su `verdict` -- NUNCA de una columna booleana/flag/estado

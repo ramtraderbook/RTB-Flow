@@ -392,3 +392,36 @@ class MintedYamlParametersNotJsonSerializableError(DriverError):
     este paquete levanta EXACTAMENTE una subclase de `CampaignError` --
     ahora se envuelve en esta excepcion, misma taxonomia que el resto del
     chequeo de defensa-en-profundidad de la seccion `parameters:`."""
+
+
+# ----------------------------------------------------------------------
+# Extensiones Fase 5 (design.md D-1, `campaign/reporting.py`) -- taxonomia
+# del read path fail-closed: el reporte se REHUSA a renderizar en vez de
+# reconciliar en silencio dos fuentes de verdad persistidas que discrepan.
+# Hereda de `CampaignError`, mismo contrato que el resto de la taxonomia.
+# ----------------------------------------------------------------------
+
+
+class ReportIntegrityError(CampaignError):
+    """`reporting.py` encontro una discrepancia entre dos piezas de
+    evidencia YA PERSISTIDA que deberian coincidir (spec
+    `campaign-gate-contract`, "Refusal To Render When A Persisted Aggregate
+    Disagrees With The Recorded Verdict"; design.md D-3, backstop de
+    `reporting.py`). Cubre dos casos, ambos re-verificados EXCLUSIVAMENTE
+    desde columnas ya escritas (`reporting.py` nunca vuelve a ejecutar un
+    gate ni relee un artefacto del filesystem):
+
+    - El veredicto re-derivado DETERMINISTICAMENTE desde
+      `campaign_gate_results.details_json` de una fila (el mismo agregado
+      per-item que el gate que la produjo ya usó para decidir su propio
+      veredicto) no coincide con el `verdict` almacenado en ESA MISMA fila.
+    - El estado ACTUAL persistido de un candidato es gate-owned
+      (pertenece a `contracts.GATE_TARGETS.values()`) pero ninguna fila de
+      `campaign_transitions` hacia ese estado trae un `gate_result_id`
+      linkeado -- un estado gate-owned nunca deberia existir sin evidencia
+      trazable (design.md D-3: "the fused entrypoint is what guarantees
+      evidence and transition land in one transaction").
+
+    En AMBOS casos el reporte se rehusa por completo a renderizar ese
+    panel/candidato -- nunca elige una de las dos fuentes en silencio,
+    nunca reconcilia, nunca degrada a un valor por default."""

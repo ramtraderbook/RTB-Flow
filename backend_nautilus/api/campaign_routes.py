@@ -1,0 +1,293 @@
+"""Endpoints API de SOLO LECTURA para la capa de gobierno de campanas
+(`backend_nautilus/campaign/`, Fase 5 de `campaign-governance-layer`).
+
+Routes:
+- GET /api/campaigns
+      Lista todas las campanas conocidas (`campaigns`), orden `created_at_ms`.
+
+- GET /api/campaigns/{campaign_id}/candidates
+      Lista los candidatos de UNA campana (`campaign_candidates`), orden
+      `created_at_ms`. 404 si `campaign_id` no existe.
+
+- GET /api/campaigns/{campaign_id}/candidates/{candidate_id}/transitions
+      Historial COMPLETO de `campaign_transitions` de un candidato, orden de
+      escritura (append-only). 404 si campana/candidato no existen.
+
+- GET /api/campaigns/{campaign_id}/candidates/{candidate_id}/report
+      Reporte de estado fail-closed (`campaign.reporting.
+      build_candidate_status_report`) -- un panel por cada gate_id conocido,
+      ausente reportado como tal, nunca inventado. 404 si campana/candidato
+      no existen; 409 si el reporte detecta una evidencia persistida
+      inconsistente (`ReportIntegrityError`) y se rehusa a renderizar.
+
+- GET /api/campaigns/{campaign_id}/candidates/{candidate_id}/run-report
+      Reporte de run autoria-hasta-backtest (`campaign.reporting.
+      build_run_report`) -- la ventana in-sample, `oos_status` (SOLO el
+      estado "reserved"/"revealed"/"consumed", NUNCA `oos_from`/`oos_to`,
+      Finding A), metricas IS del ultimo SMOKE, `unsatisfiable_risk_skips`
+      (SIEMPRE `"not_modeled"`), parametros inferidos/aprobacion, hash
+      minteado. Mismos codigos de error que `/report` arriba.
+
+**GUARDRAIL DURO DE ESTE SLICE (launch prompt, Fase 5 tarea 5.2): SOLO
+LECTURA.** Ningun endpoint de este router muta el estado de una campana,
+arma nada, ni gasta la mirada OOS -- todos delegan EXCLUSIVAMENTE en
+lecturas de `CampaignStore` (listados directos) o en
+`campaign.reporting.build_*` (que a su vez son puramente de lectura, ver
+docstring de modulo de `reporting.py`). Si una accion del operador
+necesitara mutar (avanzar un candidato, revelar OOS, mintear), este slice
+DELIBERADAMENTE no la construye -- eso requeriria exponer
+`campaign.driver.CampaignDriver`/`campaign.machine` por HTTP, lo cual trae
+su propia superficie de autenticacion/autorizacion (design.md Open
+Questions: `approve_parameters()` ya documenta que esta capa carece de un
+parametro de actor/autenticacion) que este slice NO resuelve. Un futuro
+slice de escritura debe decidir esa superficie explicitamente, no heredarla
+implicitamente de este router de lectura.
+
+**No solo no gasta la mirada -- tampoco la revela (Finding A, judgment day
+round de fix -- BLOCKER/CRITICAL).** Ningun endpoint de este router expone
+`oos_from`/`oos_to` (ni datos suficientes para derivarlos): `list_campaigns`
+sirve `status`, no las fechas reservadas; `/run-report` sirve `oos_status`
+("reserved"/"revealed"/"consumed"), nunca las fechas. `store.
+reveal_oos_window` sigue siendo el UNICO camino a esas fechas, y solo es
+alcanzable desde el gate OOS, jamas desde este router HTTP.
+
+Notas de implementacion:
+- Mismo patron de exposicion que los routers hermanos de solo-consulta
+  (`robustness_routes.py`, `wfo_routes.py`, `scenarios_routes.py`): un
+  `APIRouter` importado y registrado en `backend/main.py` bajo el mismo
+  guard `try/except ImportError`, sin autenticacion adicional a la que esos
+  routers ya tienen (ninguna, salvo el propio binding de red del backend --
+  `RTB_LIVE_API_TOKEN` es un mecanismo aparte, exclusivo de
+  `live_routes.py`'s endpoints MUTANTES, y este router no mueve ningun
+  estado que ese token protegeria).
+- `CampaignStore` abre una conexion sqlite3 sincrona por request (mismo
+  costo marginal que cualquier conexion sqlite3 local; no hay pool porque
+  ningun otro modulo de `campaign/` lo usa tampoco). **Este router NO llama
+  `ensure_schema()`** (Finding G, judgment day round de fix -- SUGGESTION:
+  antes, CADA GET corria `CREATE TABLE`/`ALTER TABLE` + `COMMIT` sobre
+  `rtbflow.db` -- un archivo COMPARTIDO con el runtime legacy en caliente --
+  antes de cualquier lectura; ademas, sobre un filesystem read-only, ese DDL
+  hace que un endpoint de "solo lectura" falle con un 500 en vez de servir
+  la lectura). El schema se asume YA CREADO (por `backend/storage/
+  database.py` o por el path de escritura de `campaign/`, ambos corren
+  `ensure_schema()`/`_reconcile_columns` antes de mutar); si la tabla no
+  existe todavia, `sqlite3.OperationalError` ("no such table") se traduce a
+  un 503 limpio (`_translate_missing_schema`) en vez de un 500 crudo. Los
+  tests de este router (`test_campaign_routes.py`) siguen pre-creando el
+  schema en su fixture ANTES de golpear el router, mismo patron previo.
+- Ninguna ruta lee `os.environ`/reloj para decidir su respuesta -- toda la
+  data viene de `CampaignStore`, misma disciplina "no clock, no random" que
+  el resto de `campaign/` (aunque este archivo vive FUERA de ese paquete,
+  en `backend_nautilus/api/`, la misma composicion via `PROJECT_ROOT` que
+  `campaign/driver.py` ya usa para resolver `rtbflow.db`).
+"""
+
+from __future__ import annotations
+
+import contextlib
+import dataclasses
+import sqlite3
+from typing import Any, Iterator
+
+from fastapi import APIRouter, HTTPException
+
+from backend_nautilus.api._subprocess_job import PROJECT_ROOT
+from backend_nautilus.campaign import reporting
+from backend_nautilus.campaign.errors import (
+    CampaignNotFound,
+    CandidateNotFound,
+    ReportIntegrityError,
+)
+from backend_nautilus.campaign.store import CampaignStore
+
+router = APIRouter(prefix="/api/campaigns")
+
+# Mismo archivo que `backend/storage/database.py::DB_PATH = "rtbflow.db"`
+# (design.md D-6, "Single Shared Database") -- resuelto a ruta absoluta via
+# `PROJECT_ROOT` (mismo precedente que `campaign/driver.py`'s `_BACKTEST_CLI`/
+# `_WFO_CLI`) para no depender del cwd del proceso que sirve este router.
+_DB_PATH = str(PROJECT_ROOT / "rtbflow.db")
+
+
+def _open_store() -> CampaignStore:
+    """Abre una conexion de solo-consulta. NUNCA llama `ensure_schema()`
+    (Finding G, judgment day round de fix -- SUGGESTION): un GET de solo
+    lectura no debe correr DDL sobre un archivo compartido con el runtime
+    legacy en caliente -- el schema se asume ya creado por el path de
+    escritura. Ver `_translate_missing_schema` para el fallo limpio cuando
+    no lo esta."""
+    return CampaignStore(_DB_PATH)
+
+
+_MISSING_SCHEMA_MARKERS = ("no such table", "no such column")
+
+
+def _translate_missing_schema(exc: sqlite3.OperationalError) -> HTTPException:
+    """Traduce un `sqlite3.OperationalError` de schema ausente O
+    parcialmente migrado a un 503 limpio -- NUNCA un 500 crudo (Finding G,
+    y Finding D del round 2, WARNING). Cualquier OTRO `OperationalError`
+    (disco corrupto, filesystem read-only sobre una tabla que SI existe,
+    etc.) se re-propaga tal cual: este router no inventa un codigo de
+    estado para fallos que no reconoce.
+
+    "no such column" (Finding D, judgment day round 2 de fix -- WARNING):
+    `approved_params_sha256` NUNCA esta en el `CREATE TABLE` de
+    `campaign_candidates` -- solo existe como target aditivo de
+    `_reconcile_columns` (`schema.py::CAMPAIGN_CANDIDATES_ADDED_COLUMNS` vs
+    `CREATE_CAMPAIGN_CANDIDATES`). Sobre una `rtbflow.db` parcialmente
+    migrada (tabla creada, columna aditiva todavia no reconciliada),
+    `get_candidate_full`/`get_candidate` -- que SIEMPRE proyectan esa
+    columna -- levantaban `"no such column"` en vez de `"no such table"`,
+    y ese mensaje NO estaba cubierto: `/report`/`/run-report` fallaban con
+    un 500 crudo en cada lectura, donde antes de Finding G el
+    `ensure_schema()` per-request se auto-sanaba en silencio. La senal
+    limpia (503, "el schema no esta listo") es identica para ambos casos --
+    el punto es nunca dejar escapar el stack trace, no distinguir cual
+    reconciliacion falta."""
+    return HTTPException(
+        status_code=503,
+        detail=(
+            "campaign schema not initialized (or not fully migrated) on "
+            "rtbflow.db -- this read-only router never runs DDL; run the "
+            "write-path ensure_schema() first"
+        ),
+    )
+
+
+@contextlib.contextmanager
+def _store_session() -> Iterator[CampaignStore]:
+    """Abre y cierra una sesion de solo-lectura, traduciendo un schema
+    ausente O parcialmente migrado a un 503 limpio (Finding G + Finding D
+    del round 2) sin importar en QUE punto del cuerpo de la ruta se dispare
+    el `sqlite3.OperationalError` -- primer SELECT del guard de existencia,
+    o un SELECT posterior dentro de `campaign.reporting.build_*`."""
+    store = _open_store()
+    try:
+        yield store
+    except sqlite3.OperationalError as exc:
+        message = str(exc).lower()
+        if any(marker in message for marker in _MISSING_SCHEMA_MARKERS):
+            raise _translate_missing_schema(exc) from exc
+        raise
+    finally:
+        store.close()
+
+
+def _row_to_campaign_dict(row: Any) -> dict[str, Any]:
+    # NUNCA proyecta `oos_from`/`oos_to` (Finding A, judgment day round de
+    # fix -- BLOCKER/CRITICAL): `row` viene de `CampaignStore.list_campaigns`/
+    # `get_campaign`, cuyos SELECTs ya no proyectan esas columnas -- pero
+    # este dict tampoco las agregaria aunque el SELECT las trajera. Las
+    # fechas reservadas SOLO se obtienen via `store.reveal_oos_window`
+    # (sin superficie HTTP), nunca por este listado de solo-lectura.
+    return {
+        "campaign_id": row["campaign_id"],
+        "created_at_ms": row["created_at_ms"],
+        "symbol": row["symbol"],
+        "is_from": row["is_from"],
+        "is_to": row["is_to"],
+        "status": row["status"],
+    }
+
+
+def _row_to_candidate_dict(row: Any) -> dict[str, Any]:
+    return {
+        "candidate_id": row["candidate_id"],
+        "campaign_id": row["campaign_id"],
+        "state": row["state"],
+        "yaml_path": row["yaml_path"],
+        "yaml_sha256": row["yaml_sha256"],
+        "owner_approval_ts_ms": row["owner_approval_ts_ms"],
+        "created_at_ms": row["created_at_ms"],
+        "updated_at_ms": row["updated_at_ms"],
+    }
+
+
+def _row_to_transition_dict(row: Any) -> dict[str, Any]:
+    return {
+        "id": row["id"],
+        "from_state": row["from_state"],
+        "to_state": row["to_state"],
+        "ts_ms": row["ts_ms"],
+        "actor": row["actor"],
+        "reason": row["reason"],
+        "gate_result_id": row["gate_result_id"],
+    }
+
+
+@router.get("")
+@router.get("/")
+def list_campaigns() -> list[dict[str, Any]]:
+    """Lista todas las campanas conocidas, orden `created_at_ms`."""
+    with _store_session() as store:
+        return [_row_to_campaign_dict(row) for row in store.list_campaigns()]
+
+
+@router.get("/{campaign_id}/candidates")
+def list_candidates(campaign_id: str) -> list[dict[str, Any]]:
+    """Lista los candidatos de una campana. 404 si `campaign_id` no existe."""
+    with _store_session() as store:
+        if store.get_campaign(campaign_id) is None:
+            raise HTTPException(
+                status_code=404, detail=f"campaign_id={campaign_id!r} not found"
+            )
+        return [
+            _row_to_candidate_dict(row)
+            for row in store.list_candidates_for_campaign(campaign_id)
+        ]
+
+
+@router.get("/{campaign_id}/candidates/{candidate_id}/transitions")
+def get_transition_log(campaign_id: str, candidate_id: str) -> list[dict[str, Any]]:
+    """Historial completo de transiciones de un candidato. 404 si campana/
+    candidato no existen (o el candidato pertenece a OTRA campana)."""
+    with _store_session() as store:
+        if store.get_campaign(campaign_id) is None:
+            raise HTTPException(
+                status_code=404, detail=f"campaign_id={campaign_id!r} not found"
+            )
+        candidate_row = store.get_candidate(candidate_id)
+        if candidate_row is None or candidate_row["campaign_id"] != campaign_id:
+            raise HTTPException(
+                status_code=404,
+                detail=(
+                    f"candidate_id={candidate_id!r} not found under "
+                    f"campaign_id={campaign_id!r}"
+                ),
+            )
+        return [
+            _row_to_transition_dict(row) for row in store.list_transitions(candidate_id)
+        ]
+
+
+@router.get("/{campaign_id}/candidates/{candidate_id}/report")
+def get_candidate_report(campaign_id: str, candidate_id: str) -> dict[str, Any]:
+    """Reporte de estado fail-closed. 404 si campana/candidato no existen;
+    409 si la evidencia persistida es internamente inconsistente
+    (`ReportIntegrityError` -- el reporte se rehusa a renderizar)."""
+    with _store_session() as store:
+        try:
+            report = reporting.build_candidate_status_report(
+                store, campaign_id=campaign_id, candidate_id=candidate_id
+            )
+        except (CampaignNotFound, CandidateNotFound) as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ReportIntegrityError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+    return dataclasses.asdict(report)
+
+
+@router.get("/{campaign_id}/candidates/{candidate_id}/run-report")
+def get_run_report(campaign_id: str, candidate_id: str) -> dict[str, Any]:
+    """Reporte de run autoria-hasta-backtest. Mismos codigos de error que
+    `/report` arriba."""
+    with _store_session() as store:
+        try:
+            report = reporting.build_run_report(
+                store, campaign_id=campaign_id, candidate_id=candidate_id
+            )
+        except (CampaignNotFound, CandidateNotFound) as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ReportIntegrityError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+    return dataclasses.asdict(report)

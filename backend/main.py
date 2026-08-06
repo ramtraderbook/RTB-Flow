@@ -99,6 +99,17 @@ except ImportError:
     _NAUTILUS_SCENARIOS_AVAILABLE = False
     nautilus_scenarios_router = None
 
+# Campaign governance layer — read-only HTTP surface (campaign-governance-layer,
+# Fase 5). Same import-guard shape as the routers above; this router never
+# mutates campaign state (see backend_nautilus/api/campaign_routes.py module
+# docstring).
+try:
+    from backend_nautilus.api.campaign_routes import router as nautilus_campaign_router
+    _NAUTILUS_CAMPAIGN_AVAILABLE = True
+except ImportError:
+    _NAUTILUS_CAMPAIGN_AVAILABLE = False
+    nautilus_campaign_router = None
+
 from backend.signals import SignalEngine
 from backend.runtime_limits import (
     WS_CRITICAL_EVENT_QUEUE_MAXSIZE,
@@ -1880,6 +1891,8 @@ if _NAUTILUS_WFO_AVAILABLE and nautilus_wfo_router is not None:
     app.include_router(nautilus_wfo_router)
 if _NAUTILUS_SCENARIOS_AVAILABLE and nautilus_scenarios_router is not None:
     app.include_router(nautilus_scenarios_router)
+if _NAUTILUS_CAMPAIGN_AVAILABLE and nautilus_campaign_router is not None:
+    app.include_router(nautilus_campaign_router)
 
 
 if __name__ == "__main__":

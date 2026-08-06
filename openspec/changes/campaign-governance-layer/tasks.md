@@ -78,11 +78,68 @@ Repo rules: never build after changes; no `Co-Authored-By`; conventional commits
 
 **Known scope limitations (documented, not silent):** `advance()`/`resume()` only operate `MINTED`-onward (pre-MINTED gates mix Phase 2's differently-shaped `authoring.py` gates with Phase 3's `SmokeGate` — orchestrating that tramo is a future front-end's job, not this driver's). The implemented ladder tops out at `APPROVED_FOR_PAPER` (`PAPER_PASSED`/`TESTNET_PASSED` still raise `GateContractNotDefined` unconditionally, per Phase 3's own scoping). Real subprocess spawning is wired ONLY for `run_backtest_nautilus.py` (SMOKE/CRIBADO/REPLAY/OOS) and `run_wfo_nautilus.py` — both fully verified line-by-line this slice. `SENSITIVITY_PASSED` (`scripts/run_robustness.py`, not audited this slice) has NO real spawn path — `advance()` raises `EngineSpawnNotImplementedError` fail-loud unless the caller supplies `StageInputs.robustness_json_path` from an out-of-band run. `params_sha256` gap closure is PARTIAL: the driver now computes the hash itself from caller-supplied `params_json` (never accepts a pre-computed hash — the most direct forgery vector is closed), plus a defense-in-depth check when the YAML embeds a top-level `parameters:` section — but 100% of today's real strategy YAMLs (verified by grep) carry no such section, so the driver cannot yet PROVE `params_json` was honestly derived from `yaml_bytes` in the general case; full closure needs the authoring/LLM Generator pipeline to embed the parameter space in the concrete YAML (out of scope here, design.md D-7 already scopes that mapping to the authoring assistant).
 
-## Phase 5 (DEFERRED): Reporting/API + Doc Fix
+## Phase 5: Reporting/API + Doc Fix
 
-- [ ] 5.1 `campaign/reporting.py` — fail-closed read path (`ReportIntegrityError` on verdict mismatch), run report.
-- [ ] 5.2 API surface for operator read (if required by spec at that time).
-- [ ] 5.3 `CLAUDE.md` Paso 6 row correction (independent, shippable anytime).
+- [x] 5.1 `campaign/reporting.py` — fail-closed read path (`ReportIntegrityError` on verdict mismatch), run report.
+      Two refusal mechanisms, both re-verified EXCLUSIVELY from already-persisted
+      columns (never re-reads a filesystem artifact, never re-runs a gate):
+      (a) `_recompute_verdict(gate_id, details)` re-derives the verdict from the
+      SAME per-item aggregate the producing gate already stored in
+      `details_json`, for the 9 `gate_id`s whose shape supports a deterministic,
+      self-contained rebuild (`semantic_verification`, `cribado`, `replay`,
+      `oos`, `wfo`, `sensitivity`, `scenarios`, `latency`, `approved_for_paper`);
+      a mismatch against the stored `verdict` column raises `ReportIntegrityError`.
+      `static_validation`/`smoke` deliberately return `None` (never recomputed —
+      their verdict is not structurally guaranteed to be derivable from their
+      `details` shape; never invents an unproven invariant). ENGINE_ERROR rows
+      are never recomputed (nothing to rebuild from a crash record). (b) a
+      structural backstop: a candidate's persisted `current_state` that is
+      gate-owned (`contracts.GATE_TARGETS.values()`) but has no
+      `campaign_transitions` row linking a `gate_result_id` also refuses. A
+      stage with no `campaign_gate_results` row is reported `present=False`
+      ("ABSENT"), never invented/defaulted. `build_run_report()` returns both
+      frozen windows, the latest SMOKE evidence verbatim as `in_sample_metrics`
+      (never PnL/WR — that gate's own contract already omits it, this module
+      just reflects it), `unsatisfiable_risk_skips` as the literal string
+      `"not_modeled"` (never a fabricated `0`, spec `strategy-authoring-frontend`
+      "Cash-risk skip counter reports not_modeled"), inferred-parameter
+      approval state, and the minted YAML hash (`None` pre-`MINTED`, never
+      fabricated). Added 6 new read-only `CampaignStore` methods
+      (`get_campaign_full`, `get_candidate_full`, `list_transitions`,
+      `list_gate_results`, `list_campaigns`, `list_candidates_for_campaign`) —
+      additive, Phase 5 section, no existing method touched. New
+      `ReportIntegrityError` in `errors.py` (additive Phase 5 section).
+      Import rule respected: `reporting.py` imports only `contracts`/`errors`/
+      `store` — never `campaign.gates.*`, never `campaign.driver`, never does
+      file I/O.
+- [x] 5.2 API surface for operator read — `backend_nautilus/api/campaign_routes.py`
+      (new file), mirrors the sibling read-mostly routers'
+      `APIRouter`/`try-except-ImportError` registration pattern (no
+      `_subprocess_job` job-store needed — every endpoint is a direct
+      `CampaignStore` read or a `reporting.py` call, nothing spawns a
+      subprocess). Four GET-only endpoints: `/api/campaigns` (list),
+      `/api/campaigns/{campaign_id}/candidates` (list, 404 unknown campaign),
+      `/api/campaigns/{campaign_id}/candidates/{candidate_id}/transitions`
+      (full transition log), `/api/campaigns/{campaign_id}/candidates/{candidate_id}/report`
+      and `.../run-report` (delegate to `reporting.py`, map
+      `CampaignNotFound`/`CandidateNotFound` → 404, `ReportIntegrityError` → 409).
+      Registered in `backend/main.py` under the same import-guard shape as
+      `nautilus_wfo_router`/`nautilus_scenarios_router`. **No write endpoint
+      exists in this slice, by design** — advancing a candidate, revealing
+      OOS, or minting would require exposing `campaign.driver`/`campaign.machine`
+      over HTTP, which needs its own actor/authentication surface
+      (`authoring.approve_parameters()` already documents this gap) that this
+      read-only slice deliberately does not resolve. Flagged, not silently
+      deferred.
+- [x] 5.3 `CLAUDE.md` Paso 6 row correction — the row falsely claimed the Gate 6C
+      wiring in `backend/api/generator_routes.py` was "diferido"; verified via
+      code read (`generator_routes.py:~1673-1713`, `check_robustness_receipt`
+      called with `lane="production-save"`) and `docs/STRATEGY_PROMOTION_WORKFLOW.md:295-322`
+      that it already shipped — corrected. Also added one short, honest new
+      bullet under "Limitaciones Conocidas" pointing at
+      `backend_nautilus/campaign/`, disclosing the two uncalibrated fail-closed
+      seams (`SensitivityThresholds`, `PAPER_PASSED`/`TESTNET_PASSED`
+      `GateContractNotDefined`) rather than overselling the layer's coverage.
 
 ## Test Commands
 

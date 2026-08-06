@@ -528,15 +528,21 @@ class OosGate:
         if not window_matches:
             # El artefacto no corrio sobre la ventana OOS revelada -- nunca
             # se acepta como evidencia OOS (podria ser un artefacto viejo,
-            # de otra ventana, o un error de invocacion del driver).
+            # de otra ventana, o un error de invocacion del driver). El
+            # `reason` NUNCA interpola las fechas en si (Finding A, judgment
+            # day round 2 de fix -- BLOCKER: la ventana revelada llegaba
+            # verbatim hasta cualquier caller de `/report` via
+            # `details_json`, incluso en este caso ENGINE_ERROR donde el
+            # look esta revelado-pero-no-consumido) -- solo el HECHO de que
+            # no coincidio.
             return engine_error_result(
                 gate_id=self.gate_id,
                 ctx=ctx,
                 artifact_path=str(path),
                 artifact_sha256=digest,
                 reason=(
-                    f"artifact window [{date_from},{date_to}] != revealed OOS "
-                    f"window [{expected_oos_from},{expected_oos_to}]"
+                    "artifact date_from/date_to no coincide con la ventana "
+                    "OOS revelada (window_matched=False)"
                 ),
             )
 
@@ -550,9 +556,15 @@ class OosGate:
             artifact_path=str(path),
             artifact_sha256=digest,
             details={
+                # NUNCA `oos_from`/`oos_to` (Finding A, judgment day round 2
+                # de fix -- BLOCKER): este gate no necesita las fechas en su
+                # evidencia para que `reporting.py` las re-derive -- solo lo
+                # que VERIFICO (`window_matched`, siempre `True` aca: la
+                # rama de arriba ya retorno para `False`). La ventana en si
+                # solo vive en `campaign_oos_looks`, detras de
+                # `reveal_oos_window`.
                 "result_class": result_class,
-                "oos_from": expected_oos_from,
-                "oos_to": expected_oos_to,
+                "window_matched": True,
             },
             produced_at_ms=ctx.now_ms,
         )

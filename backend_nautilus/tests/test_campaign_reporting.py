@@ -1,0 +1,925 @@
+"""Tests for backend_nautilus/campaign/reporting.py (Fase 5, tarea 5.1).
+
+Mirrors the local-fixture pattern already used by
+`test_campaign_driver.py`/`test_campaign_authoring.py` (`_make_store`,
+`_seed_campaign`, `_seed_candidate_at`) -- no shared conftest fixtures exist
+for this package, so each test file builds its own temp-DB helpers.
+
+Run:
+    C:/Users/Administrator/Desktop/RTB-Flow-v1.0/.venv-nautilus/Scripts/python.exe \
+        -m pytest backend_nautilus/tests/test_campaign_reporting.py -v
+"""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+
+import pytest
+
+from backend_nautilus.campaign import authoring
+from backend_nautilus.campaign import machine
+from backend_nautilus.campaign.contracts import GateResult, Verdict
+from backend_nautilus.campaign.errors import (
+    CampaignNotFound,
+    CandidateNotFound,
+    ReportIntegrityError,
+)
+from backend_nautilus.campaign.reporting import (
+    build_candidate_status_report,
+    build_run_report,
+)
+from backend_nautilus.campaign.states import CampaignState
+from backend_nautilus.campaign.store import CampaignStore
+
+_IS_FROM, _IS_TO = "2026-01-01", "2026-04-30"
+_OOS_FROM, _OOS_TO = "2026-05-01", "2026-05-31"
+
+
+# ---------------------------------------------------------------------
+# Fixtures / helpers locales
+# ---------------------------------------------------------------------
+
+
+def _make_store(tmp_path, name: str = "campaign.db") -> tuple[str, CampaignStore]:
+    db_path = str(tmp_path / name)
+    store = CampaignStore(db_path)
+    store.ensure_schema()
+    return db_path, store
+
+
+def _seed_campaign(db_path: str, campaign_id: str) -> None:
+    con = sqlite3.connect(db_path)
+    con.execute(
+        "INSERT INTO campaigns (campaign_id, created_at_ms, symbol, brief_json, "
+        "is_from, is_to, oos_from, oos_to) VALUES (?, 0, 'BTCUSDT', '{}', ?, ?, ?, ?)",
+        (campaign_id, _IS_FROM, _IS_TO, _OOS_FROM, _OOS_TO),
+    )
+    con.commit()
+    con.close()
+
+
+def _seed_candidate_at(
+    db_path: str,
+    campaign_id: str,
+    candidate_id: str,
+    state: str,
+    *,
+    yaml_sha256: str | None = None,
+    params_json: str | None = None,
+    approved_params_sha256: str | None = None,
+    owner_approval_ts_ms: int | None = None,
+) -> None:
+    con = sqlite3.connect(db_path)
+    con.execute(
+        "INSERT INTO campaign_candidates (candidate_id, campaign_id, state, "
+        "yaml_sha256, params_json, approved_params_sha256, "
+        "owner_approval_ts_ms, created_at_ms, updated_at_ms) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, 0, 0)",
+        (
+            candidate_id, campaign_id, state, yaml_sha256, params_json,
+            approved_params_sha256, owner_approval_ts_ms,
+        ),
+    )
+    con.commit()
+    con.close()
+
+
+def _insert_gate_result(
+    db_path: str,
+    *,
+    campaign_id: str,
+    candidate_id: str,
+    gate_id: str,
+    verdict: str,
+    details: dict,
+    artifact_path: str | None = None,
+    artifact_sha256: str | None = None,
+    produced_at_ms: int = 0,
+) -> int:
+    con = sqlite3.connect(db_path)
+    cur = con.execute(
+        "INSERT INTO campaign_gate_results (campaign_id, candidate_id, gate_id, "
+        "verdict, artifact_path, artifact_sha256, details_json, produced_at_ms) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        (
+            campaign_id, candidate_id, gate_id, verdict, artifact_path,
+            artifact_sha256, json.dumps(details), produced_at_ms,
+        ),
+    )
+    con.commit()
+    gate_result_id = cur.lastrowid
+    con.close()
+    return gate_result_id
+
+
+def _insert_transition(
+    db_path: str,
+    *,
+    campaign_id: str,
+    candidate_id: str,
+    from_state: str,
+    to_state: str,
+    ts_ms: int = 0,
+    actor: str = "test",
+    reason: str | None = None,
+    gate_result_id: int | None = None,
+) -> None:
+    con = sqlite3.connect(db_path)
+    con.execute(
+        "INSERT INTO campaign_transitions (campaign_id, candidate_id, from_state, "
+        "to_state, ts_ms, actor, reason, gate_result_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        (campaign_id, candidate_id, from_state, to_state, ts_ms, actor, reason, gate_result_id),
+    )
+    con.commit()
+    con.close()
+
+
+def _insert_gate_result_raw_details(
+    db_path: str,
+    *,
+    campaign_id: str,
+    candidate_id: str,
+    gate_id: str,
+    verdict: str,
+    raw_details_json: str,
+    produced_at_ms: int = 0,
+) -> int:
+    """Como `_insert_gate_result`, pero estampa `details_json` VERBATIM en
+    vez de pasarlo por `json.dumps` -- unico camino para sembrar un
+    `details_json` que ni siquiera parsea como JSON (Finding B)."""
+    con = sqlite3.connect(db_path)
+    cur = con.execute(
+        "INSERT INTO campaign_gate_results (campaign_id, candidate_id, gate_id, "
+        "verdict, artifact_path, artifact_sha256, details_json, produced_at_ms) "
+        "VALUES (?, ?, ?, ?, NULL, NULL, ?, ?)",
+        (campaign_id, candidate_id, gate_id, verdict, raw_details_json, produced_at_ms),
+    )
+    con.commit()
+    gate_result_id = cur.lastrowid
+    con.close()
+    return gate_result_id
+
+
+# ---------------------------------------------------------------------
+# Identity guards -- espejo de machine._guard_identity
+# ---------------------------------------------------------------------
+
+
+def test_status_report_refuses_unknown_campaign(tmp_path):
+    db_path, store = _make_store(tmp_path)
+    with pytest.raises(CampaignNotFound):
+        build_candidate_status_report(store, campaign_id="ghost", candidate_id="c1")
+
+
+def test_status_report_refuses_unknown_candidate(tmp_path):
+    db_path, store = _make_store(tmp_path)
+    _seed_campaign(db_path, "camp1")
+    with pytest.raises(CandidateNotFound):
+        build_candidate_status_report(store, campaign_id="camp1", candidate_id="ghost")
+
+
+def test_status_report_refuses_cross_campaign_candidate(tmp_path):
+    db_path, store = _make_store(tmp_path)
+    _seed_campaign(db_path, "camp1")
+    _seed_campaign(db_path, "camp2")
+    _seed_candidate_at(db_path, "camp2", "cand1", CampaignState.MINTED.value)
+    with pytest.raises(CandidateNotFound):
+        build_candidate_status_report(store, campaign_id="camp1", candidate_id="cand1")
+
+
+def test_run_report_refuses_unknown_campaign(tmp_path):
+    db_path, store = _make_store(tmp_path)
+    with pytest.raises(CampaignNotFound):
+        build_run_report(store, campaign_id="ghost", candidate_id="c1")
+
+
+def test_run_report_refuses_unknown_candidate(tmp_path):
+    db_path, store = _make_store(tmp_path)
+    _seed_campaign(db_path, "camp1")
+    with pytest.raises(CandidateNotFound):
+        build_run_report(store, campaign_id="camp1", candidate_id="ghost")
+
+
+# ---------------------------------------------------------------------
+# Absent stage -- reported, never invented (spec: "A stage with no row is
+# REPORTED AS ABSENT and skipped")
+# ---------------------------------------------------------------------
+
+
+def test_absent_stage_is_reported_as_absent_never_invented(tmp_path):
+    db_path, store = _make_store(tmp_path)
+    _seed_campaign(db_path, "camp1")
+    _seed_candidate_at(db_path, "camp1", "cand1", CampaignState.MINTED.value)
+
+    report = build_candidate_status_report(store, campaign_id="camp1", candidate_id="cand1")
+
+    assert report.current_state == CampaignState.MINTED.value
+    assert len(report.stages) > 0
+    for stage in report.stages:
+        assert stage.present is False
+        assert stage.verdict is None
+        assert stage.gate_result_id is None
+        assert stage.details is None
+        assert stage.linked_to_transition is False
+
+
+def test_absent_stage_ids_match_gate_targets_keys(tmp_path):
+    from backend_nautilus.campaign.contracts import GATE_TARGETS
+
+    db_path, store = _make_store(tmp_path)
+    _seed_campaign(db_path, "camp1")
+    _seed_candidate_at(db_path, "camp1", "cand1", CampaignState.IDEA.value)
+
+    report = build_candidate_status_report(store, campaign_id="camp1", candidate_id="cand1")
+
+    reported_ids = {stage.gate_id for stage in report.stages}
+    assert reported_ids == set(GATE_TARGETS.keys())
+
+
+# ---------------------------------------------------------------------
+# Happy path -- real evidence via machine.apply_gate_result(), never
+# invented, never refused (proves the recompute logic agrees with the real
+# gate logic it mirrors).
+# ---------------------------------------------------------------------
+
+
+def test_consistent_evidence_renders_without_refusal(tmp_path):
+    db_path, store = _make_store(tmp_path)
+    _seed_campaign(db_path, "camp1")
+    _seed_candidate_at(db_path, "camp1", "cand1", CampaignState.MINTED.value, yaml_sha256="abc123")
+
+    gate_result = GateResult(
+        gate_id="cribado",
+        campaign_id="camp1",
+        candidate_id="cand1",
+        verdict=Verdict.PASS,
+        artifact_path="results/x/metrics.json",
+        artifact_sha256="deadbeef",
+        details={"result_class": "SCREENING", "signals_present": True},
+        produced_at_ms=1000,
+    )
+    machine.apply_gate_result(store, gate_result, ts_ms=1000)
+
+    report = build_candidate_status_report(store, campaign_id="camp1", candidate_id="cand1")
+
+    cribado_panel = next(s for s in report.stages if s.gate_id == "cribado")
+    assert cribado_panel.present is True
+    assert cribado_panel.verdict == "PASS"
+    assert cribado_panel.linked_to_transition is True
+    assert cribado_panel.details == {"result_class": "SCREENING", "signals_present": True}
+    assert report.current_state == CampaignState.CRIBADO_PASSED.value
+
+    # Every OTHER stage remains ABSENT -- nothing invented for stages this
+    # candidate never reached.
+    for stage in report.stages:
+        if stage.gate_id != "cribado":
+            assert stage.present is False
+
+
+@pytest.mark.parametrize(
+    "gate_id,details,verdict",
+    [
+        ("semantic_verification", {"examples": [{"example_id": "e1", "matched": True}]}, Verdict.PASS),
+        ("cribado", {"result_class": "SCREENING", "signals_present": True}, Verdict.PASS),
+        ("replay", {"result_class": "VALIDATED"}, Verdict.PASS),
+        ("oos", {"result_class": "VALIDATED"}, Verdict.PASS),
+        ("wfo", {"wfo_verdict": "PASS", "accept_warning_opt_in": False}, Verdict.PASS),
+        (
+            "sensitivity",
+            {"criteria": {"dsr": {"status": "PASS"}, "pbo": {"status": "PASS"}}},
+            Verdict.PASS,
+        ),
+        ("scenarios", {"accept_caution_opt_in": False}, Verdict.PASS),
+        ("latency", {"age_days": 1.0}, Verdict.PASS),
+        (
+            "approved_for_paper",
+            {
+                "scenarios": {"verdict": "PASS"},
+                "latency": {"verdict": "PASS"},
+            },
+            Verdict.PASS,
+        ),
+    ],
+)
+def test_recompute_agrees_with_matching_evidence(tmp_path, gate_id, details, verdict):
+    """For every gate_id whose details shape supports recompute, a
+    genuinely-consistent row never raises -- the refusal fires ONLY on
+    disagreement, not on every recomputable gate_id."""
+    db_path, store = _make_store(tmp_path)
+    _seed_campaign(db_path, "camp1")
+    _seed_candidate_at(db_path, "camp1", "cand1", CampaignState.MINTED.value)
+    _insert_gate_result(
+        db_path, campaign_id="camp1", candidate_id="cand1", gate_id=gate_id,
+        verdict=verdict.value, details=details,
+    )
+
+    report = build_candidate_status_report(store, campaign_id="camp1", candidate_id="cand1")
+    panel = next(s for s in report.stages if s.gate_id == gate_id)
+    assert panel.verdict == verdict.value
+
+
+# ---------------------------------------------------------------------
+# Refusal case 1: aggregate rebuilt from persisted per-item evidence
+# disagrees with the verdict stored beside it.
+# ---------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "gate_id,stored_verdict,details",
+    [
+        # cribado: result_class != SCREENING but stored verdict says PASS.
+        ("cribado", "PASS", {"result_class": "EXPERIMENTAL", "signals_present": False}),
+        # replay: result_class != VALIDATED but stored verdict says PASS.
+        ("replay", "PASS", {"result_class": "EXPERIMENTAL"}),
+        # semantic_verification: an unmatched example but stored PASS.
+        (
+            "semantic_verification",
+            "PASS",
+            {"examples": [{"example_id": "e1", "matched": False}]},
+        ),
+        # wfo: FAIL raw verdict but stored PASS.
+        ("wfo", "PASS", {"wfo_verdict": "FAIL"}),
+        # sensitivity: a FAIL criterion but stored PASS.
+        ("sensitivity", "PASS", {"criteria": {"dsr": {"status": "FAIL"}}}),
+        # scenarios: bound_fresh_verdicts non-empty but stored PASS.
+        ("scenarios", "PASS", {"bound_fresh_verdicts": ["scenarios_x"], "best_verdict": "CAUTION"}),
+        # latency: any_bound_fresh_but_failing True but stored PASS.
+        ("latency", "PASS", {"any_bound_fresh_but_failing": True, "reason": "failed"}),
+        # approved_for_paper: nested scenarios verdict FAIL but stored PASS.
+        (
+            "approved_for_paper",
+            "PASS",
+            {"scenarios": {"verdict": "FAIL"}, "latency": {"verdict": "PASS"}},
+        ),
+    ],
+)
+def test_recompute_mismatch_refuses_to_render(tmp_path, gate_id, stored_verdict, details):
+    db_path, store = _make_store(tmp_path)
+    _seed_campaign(db_path, "camp1")
+    _seed_candidate_at(db_path, "camp1", "cand1", CampaignState.MINTED.value)
+    _insert_gate_result(
+        db_path, campaign_id="camp1", candidate_id="cand1", gate_id=gate_id,
+        verdict=stored_verdict, details=details,
+    )
+
+    with pytest.raises(ReportIntegrityError):
+        build_candidate_status_report(store, campaign_id="camp1", candidate_id="cand1")
+
+
+def test_engine_error_row_is_never_recomputed(tmp_path):
+    """ENGINE_ERROR rows are trusted verbatim -- there is nothing to
+    'rebuild' from a crash record, and this must never raise."""
+    db_path, store = _make_store(tmp_path)
+    _seed_campaign(db_path, "camp1")
+    _seed_candidate_at(db_path, "camp1", "cand1", CampaignState.MINTED.value)
+    _insert_gate_result(
+        db_path, campaign_id="camp1", candidate_id="cand1", gate_id="cribado",
+        verdict=Verdict.ENGINE_ERROR.value,
+        details={"reason": "metrics.json ausente"},
+    )
+
+    report = build_candidate_status_report(store, campaign_id="camp1", candidate_id="cand1")
+    panel = next(s for s in report.stages if s.gate_id == "cribado")
+    assert panel.verdict == "ENGINE_ERROR"
+
+
+def test_non_recomputable_gate_ids_never_raise_on_odd_looking_evidence(tmp_path):
+    """`static_validation`/`smoke` are never recomputed (see reporting.py's
+    `_recompute_verdict` docstring) -- this module never invents a check it
+    cannot prove against the real gate's code, even when the evidence
+    LOOKS internally inconsistent to a naive reader."""
+    db_path, store = _make_store(tmp_path)
+    _seed_campaign(db_path, "camp1")
+    _seed_candidate_at(db_path, "camp1", "cand1", CampaignState.GENERATED.value)
+    _insert_gate_result(
+        db_path, campaign_id="camp1", candidate_id="cand1", gate_id="static_validation",
+        verdict="PASS", details={"errors": ["some error still listed"]},
+    )
+    _insert_gate_result(
+        db_path, campaign_id="camp1", candidate_id="cand1", gate_id="smoke",
+        verdict="PASS", details={"total_trades": 0, "loaded_ok": True},
+    )
+
+    report = build_candidate_status_report(store, campaign_id="camp1", candidate_id="cand1")
+    static_panel = next(s for s in report.stages if s.gate_id == "static_validation")
+    smoke_panel = next(s for s in report.stages if s.gate_id == "smoke")
+    assert static_panel.verdict == "PASS"
+    assert smoke_panel.verdict == "PASS"
+
+
+# ---------------------------------------------------------------------
+# Refusal case 2: a gate-owned current_state without a linked transition.
+# ---------------------------------------------------------------------
+
+
+def test_gate_owned_state_without_linked_transition_refuses(tmp_path):
+    db_path, store = _make_store(tmp_path)
+    _seed_campaign(db_path, "camp1")
+    # State is gate-owned (CRIBADO_PASSED) but NO campaign_transitions row
+    # exists at all -- the candidate got here without any trace of evidence.
+    _seed_candidate_at(db_path, "camp1", "cand1", CampaignState.CRIBADO_PASSED.value)
+
+    with pytest.raises(ReportIntegrityError):
+        build_candidate_status_report(store, campaign_id="camp1", candidate_id="cand1")
+
+
+def test_generic_states_never_trigger_the_gate_owned_backstop(tmp_path):
+    """IDEA/GENERATED/CANDIDATE_REJECTED (manual)/MINTED are never
+    gate-owned -- the backstop must never fire for them, even with zero
+    transitions."""
+    db_path, store = _make_store(tmp_path)
+    for state in (
+        CampaignState.IDEA,
+        CampaignState.GENERATED,
+        CampaignState.MINTED,
+    ):
+        campaign_id = f"camp_{state.value}"
+        candidate_id = f"cand_{state.value}"
+        _seed_campaign(db_path, campaign_id)
+        _seed_candidate_at(db_path, campaign_id, candidate_id, state.value)
+        # Must not raise.
+        build_candidate_status_report(store, campaign_id=campaign_id, candidate_id=candidate_id)
+
+
+# ---------------------------------------------------------------------
+# Run report -- both windows, in-sample metrics, not_modeled skip counter,
+# inferred parameters, minted candidate id (design.md D-7).
+# ---------------------------------------------------------------------
+
+
+def test_run_report_carries_is_window_oos_status_and_candidate_id(tmp_path):
+    """Finding A, judgment day round de fix (BLOCKER/CRITICAL): el reporte
+    de run nunca incluye `oos_from`/`oos_to` -- solo el ESTADO de la ventana
+    reservada. Ninguna mirada fue revelada para esta campana, asi que el
+    estado es `"reserved"`."""
+    db_path, store = _make_store(tmp_path)
+    _seed_campaign(db_path, "camp1")
+    _seed_candidate_at(db_path, "camp1", "cand1", CampaignState.MINTED.value, yaml_sha256="hash123")
+
+    report = build_run_report(store, campaign_id="camp1", candidate_id="cand1")
+
+    assert report.campaign_id == "camp1"
+    assert report.candidate_id == "cand1"
+    assert report.is_from == _IS_FROM
+    assert report.is_to == _IS_TO
+    assert report.oos_status == "reserved"
+    assert not hasattr(report, "oos_from")
+    assert not hasattr(report, "oos_to")
+    assert report.minted_yaml_sha256 == "hash123"
+
+
+# ---------------------------------------------------------------------
+# Finding A, judgment day round 2 de fix (BLOCKER): defensa en profundidad
+# -- `details` NUNCA puede contener `oos_from`/`oos_to`, sin importar que
+# gate_id escribio la fila (ni siquiera `oos`, cuyo gate real ya no las
+# estampa desde el fix -- pero este chequeo no confia SOLO en eso).
+# ---------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("gate_id", ["cribado", "oos", "replay"])
+@pytest.mark.parametrize("reserved_key", ["oos_from", "oos_to"])
+def test_status_report_refuses_details_carrying_reserved_window_keys(
+    tmp_path, gate_id, reserved_key
+):
+    db_path, store = _make_store(tmp_path)
+    _seed_campaign(db_path, "camp1")
+    _seed_candidate_at(db_path, "camp1", "cand1", CampaignState.MINTED.value)
+    forged_details = {"result_class": "VALIDATED", "signals_present": True, reserved_key: "2026-05-01"}
+    _insert_gate_result(
+        db_path, campaign_id="camp1", candidate_id="cand1", gate_id=gate_id,
+        verdict="PASS", details=forged_details,
+    )
+
+    with pytest.raises(ReportIntegrityError):
+        build_candidate_status_report(store, campaign_id="camp1", candidate_id="cand1")
+
+
+def test_run_report_refuses_smoke_details_carrying_reserved_window_keys(tmp_path):
+    db_path, store = _make_store(tmp_path)
+    _seed_campaign(db_path, "camp1")
+    _seed_candidate_at(db_path, "camp1", "cand1", CampaignState.SMOKE_PASSED.value)
+    _insert_gate_result(
+        db_path, campaign_id="camp1", candidate_id="cand1", gate_id="smoke",
+        verdict="PASS", details={"total_trades": 1, "oos_from": "2026-05-01"},
+    )
+
+    with pytest.raises(ReportIntegrityError):
+        build_run_report(store, campaign_id="camp1", candidate_id="cand1")
+
+
+def test_run_report_unsatisfiable_risk_skips_is_always_the_literal_never_zero(tmp_path):
+    db_path, store = _make_store(tmp_path)
+    _seed_campaign(db_path, "camp1")
+    _seed_candidate_at(db_path, "camp1", "cand1", CampaignState.MINTED.value)
+
+    report = build_run_report(store, campaign_id="camp1", candidate_id="cand1")
+
+    assert report.unsatisfiable_risk_skips == "not_modeled"
+    assert report.unsatisfiable_risk_skips != 0
+    assert report.unsatisfiable_risk_skips != "0"
+    assert isinstance(report.unsatisfiable_risk_skips, str)
+
+
+def test_run_report_in_sample_metrics_absent_when_no_smoke_evidence(tmp_path):
+    db_path, store = _make_store(tmp_path)
+    _seed_campaign(db_path, "camp1")
+    _seed_candidate_at(db_path, "camp1", "cand1", CampaignState.GENERATED.value)
+
+    report = build_run_report(store, campaign_id="camp1", candidate_id="cand1")
+
+    assert report.in_sample_metrics is None
+
+
+def test_run_report_in_sample_metrics_reflects_latest_smoke_evidence_verbatim(tmp_path):
+    db_path, store = _make_store(tmp_path)
+    _seed_campaign(db_path, "camp1")
+    _seed_candidate_at(db_path, "camp1", "cand1", CampaignState.SMOKE_PASSED.value)
+
+    smoke_details = {
+        "total_trades": 3,
+        "gate_status": "passed",
+        "validation_status": "OK",
+        "loaded_ok": True,
+        "has_evaluation_evidence": True,
+    }
+    _insert_gate_result(
+        db_path, campaign_id="camp1", candidate_id="cand1", gate_id="smoke",
+        verdict="PASS", details=smoke_details,
+    )
+
+    report = build_run_report(store, campaign_id="camp1", candidate_id="cand1")
+
+    assert report.in_sample_metrics == smoke_details
+    # Structural guarantee, not just this fixture: SmokeGate's own contract
+    # never stamps PnL/WR (spec "SMOKE_PASSED... MUST NOT read or report
+    # any PnL figure") -- this report only ever reflects what's persisted.
+    assert "pnl" not in (report.in_sample_metrics or {})
+    assert "win_rate" not in (report.in_sample_metrics or {})
+
+
+def test_run_report_uses_latest_smoke_row_on_retry(tmp_path):
+    db_path, store = _make_store(tmp_path)
+    _seed_campaign(db_path, "camp1")
+    _seed_candidate_at(db_path, "camp1", "cand1", CampaignState.STATIC_VALIDATED.value)
+
+    _insert_gate_result(
+        db_path, campaign_id="camp1", candidate_id="cand1", gate_id="smoke",
+        verdict="ENGINE_ERROR", details={"reason": "crashed"},
+    )
+    _insert_gate_result(
+        db_path, campaign_id="camp1", candidate_id="cand1", gate_id="smoke",
+        verdict="PASS", details={"total_trades": 1, "gate_status": "passed", "validation_status": "OK"},
+    )
+
+    report = build_run_report(store, campaign_id="camp1", candidate_id="cand1")
+
+    assert report.in_sample_metrics is not None
+    assert report.in_sample_metrics["total_trades"] == 1
+
+
+def test_run_report_inferred_parameters_reflects_approval_state(tmp_path):
+    db_path, store = _make_store(tmp_path)
+    _seed_campaign(db_path, "camp1")
+
+    _seed_candidate_at(db_path, "camp1", "cand_pending", CampaignState.SEMANTIC_VERIFIED.value)
+    pending_report = build_run_report(store, campaign_id="camp1", candidate_id="cand_pending")
+    assert pending_report.inferred_parameters_approved is False
+    assert pending_report.owner_approval_ts_ms is None
+
+    params_json = json.dumps({"threshold": {"min": 1, "max": 10, "step": 1}}, sort_keys=True)
+    approved_hash = authoring.compute_params_sha256(params_json)
+    _seed_candidate_at(
+        db_path, "camp1", "cand_approved", CampaignState.SEMANTIC_VERIFIED.value,
+        params_json=params_json, approved_params_sha256=approved_hash,
+        owner_approval_ts_ms=5000,
+    )
+    approved_report = build_run_report(store, campaign_id="camp1", candidate_id="cand_approved")
+    assert approved_report.inferred_parameters_approved is True
+    assert approved_report.owner_approval_ts_ms == 5000
+    assert approved_report.inferred_parameters_json == params_json
+
+
+# ---------------------------------------------------------------------
+# Finding B (judgment day round de fix -- CRITICAL): a raw
+# `json.JSONDecodeError` must never escape this module -- corrupt
+# `details_json` is a `ReportIntegrityError`, same taxonomy as every other
+# refusal in this module.
+# ---------------------------------------------------------------------
+
+
+def test_status_report_refuses_corrupt_details_json(tmp_path):
+    db_path, store = _make_store(tmp_path)
+    _seed_campaign(db_path, "camp1")
+    _seed_candidate_at(db_path, "camp1", "cand1", CampaignState.MINTED.value)
+    _insert_gate_result_raw_details(
+        db_path, campaign_id="camp1", candidate_id="cand1", gate_id="cribado",
+        verdict="PASS", raw_details_json="{not valid json",
+    )
+
+    with pytest.raises(ReportIntegrityError):
+        build_candidate_status_report(store, campaign_id="camp1", candidate_id="cand1")
+
+
+def test_run_report_refuses_corrupt_smoke_details_json(tmp_path):
+    db_path, store = _make_store(tmp_path)
+    _seed_campaign(db_path, "camp1")
+    _seed_candidate_at(db_path, "camp1", "cand1", CampaignState.SMOKE_PASSED.value)
+    _insert_gate_result_raw_details(
+        db_path, campaign_id="camp1", candidate_id="cand1", gate_id="smoke",
+        verdict="PASS", raw_details_json="{not valid json",
+    )
+
+    with pytest.raises(ReportIntegrityError):
+        build_run_report(store, campaign_id="camp1", candidate_id="cand1")
+
+
+# ---------------------------------------------------------------------
+# Finding B, judgment day round 2 de fix (CRITICAL -- fix incompleto en
+# round 1): `details_json` que ES JSON valido pero NO un objeto (`null`,
+# `[]`, `42`, `"x"`) pasaba `json.loads` sin levantar -- `_recompute_verdict`
+# entonces llamaba `.get(...)`/`in` sobre un `None`/lista/escalar y crasheaba
+# con `AttributeError`/`TypeError` crudos, ninguno de los dos en el
+# catch-set de `campaign_routes.py`. Round 1 solo probo `'{not valid json'`
+# (JSON invalido) -- este bloque prueba las cuatro formas validas-pero-no-
+# objeto, tanto contra la funcion como contra el endpoint HTTP.
+# ---------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("non_mapping_json", ["null", "[]", "42", '"x"'])
+def test_status_report_refuses_valid_json_that_is_not_a_mapping(tmp_path, non_mapping_json):
+    db_path, store = _make_store(tmp_path)
+    _seed_campaign(db_path, "camp1")
+    _seed_candidate_at(db_path, "camp1", "cand1", CampaignState.MINTED.value)
+    _insert_gate_result_raw_details(
+        db_path, campaign_id="camp1", candidate_id="cand1", gate_id="cribado",
+        verdict="PASS", raw_details_json=non_mapping_json,
+    )
+
+    with pytest.raises(ReportIntegrityError):
+        build_candidate_status_report(store, campaign_id="camp1", candidate_id="cand1")
+
+
+@pytest.mark.parametrize("non_mapping_json", ["null", "[]", "42", '"x"'])
+def test_run_report_refuses_valid_json_smoke_details_that_is_not_a_mapping(
+    tmp_path, non_mapping_json
+):
+    db_path, store = _make_store(tmp_path)
+    _seed_campaign(db_path, "camp1")
+    _seed_candidate_at(db_path, "camp1", "cand1", CampaignState.SMOKE_PASSED.value)
+    _insert_gate_result_raw_details(
+        db_path, campaign_id="camp1", candidate_id="cand1", gate_id="smoke",
+        verdict="PASS", raw_details_json=non_mapping_json,
+    )
+
+    with pytest.raises(ReportIntegrityError):
+        build_run_report(store, campaign_id="camp1", candidate_id="cand1")
+
+
+# ---------------------------------------------------------------------
+# Finding C (judgment day round de fix -- WARNING): malformed evidence on a
+# recompute-covered gate must REFUSE, never silently skip the integrity
+# check. Each case below is a bypass judge A traced concretely.
+# ---------------------------------------------------------------------
+
+
+def test_sensitivity_garbage_criterion_status_refuses(tmp_path):
+    """A `criteria.dsr.status` value outside PASS/FAIL/INCONCLUSIVE used to
+    fall through `_recompute_verdict`'s final `return None` and render the
+    stored PASS unchecked."""
+    db_path, store = _make_store(tmp_path)
+    _seed_campaign(db_path, "camp1")
+    _seed_candidate_at(db_path, "camp1", "cand1", CampaignState.MINTED.value)
+    _insert_gate_result(
+        db_path, campaign_id="camp1", candidate_id="cand1", gate_id="sensitivity",
+        verdict="PASS", details={"criteria": {"dsr": {"status": "GARBAGE"}}},
+    )
+
+    with pytest.raises(ReportIntegrityError):
+        build_candidate_status_report(store, campaign_id="camp1", candidate_id="cand1")
+
+
+def test_wfo_unrecognized_verdict_refuses(tmp_path):
+    """A `wfo_verdict` outside PASS/WARNING/FAIL used to render the stored
+    PASS unchecked instead of refusing corrupt evidence."""
+    db_path, store = _make_store(tmp_path)
+    _seed_campaign(db_path, "camp1")
+    _seed_candidate_at(db_path, "camp1", "cand1", CampaignState.MINTED.value)
+    _insert_gate_result(
+        db_path, campaign_id="camp1", candidate_id="cand1", gate_id="wfo",
+        verdict="PASS", details={"wfo_verdict": "GARBAGE"},
+    )
+
+    with pytest.raises(ReportIntegrityError):
+        build_candidate_status_report(store, campaign_id="camp1", candidate_id="cand1")
+
+
+def test_semantic_verification_missing_examples_key_refuses(tmp_path):
+    """`details` with the `examples` key deleted entirely used to render the
+    stored PASS unchecked."""
+    db_path, store = _make_store(tmp_path)
+    _seed_campaign(db_path, "camp1")
+    _seed_candidate_at(db_path, "camp1", "cand1", CampaignState.MINTED.value)
+    _insert_gate_result(
+        db_path, campaign_id="camp1", candidate_id="cand1", gate_id="semantic_verification",
+        verdict="PASS", details={},
+    )
+
+    with pytest.raises(ReportIntegrityError):
+        build_candidate_status_report(store, campaign_id="camp1", candidate_id="cand1")
+
+
+@pytest.mark.parametrize(
+    "gate_id,details",
+    [
+        # cribado: 'result_class' key deleted entirely.
+        ("cribado", {"signals_present": True}),
+        # cribado: 'signals_present' key deleted entirely.
+        ("cribado", {"result_class": "SCREENING"}),
+        # replay: 'result_class' key deleted entirely.
+        ("replay", {}),
+        # oos: 'result_class' key deleted entirely.
+        ("oos", {}),
+    ],
+)
+def test_cribado_replay_oos_missing_key_refuses(tmp_path, gate_id, details):
+    """Round 2, Finding C (WARNING -- fix incompleto en round 1): a
+    diferencia de `semantic_verification`/`sensitivity`/`wfo`/`scenarios`/
+    `latency`/`approved_for_paper` (todos corregidos en round 1), las ramas
+    `cribado`/`replay`/`oos` seguian usando `.get(...)` puro -- una clave
+    ausente degradaba en silencio a FAIL en vez de rehusar. Aca la clave
+    critica esta AUSENTE, no solo con un valor 'raro' -- antes esto NUNCA
+    levantaba `ReportIntegrityError`."""
+    db_path, store = _make_store(tmp_path)
+    _seed_campaign(db_path, "camp1")
+    _seed_candidate_at(db_path, "camp1", "cand1", CampaignState.MINTED.value)
+    _insert_gate_result(
+        db_path, campaign_id="camp1", candidate_id="cand1", gate_id=gate_id,
+        verdict="PASS", details=details,
+    )
+
+    with pytest.raises(ReportIntegrityError):
+        build_candidate_status_report(store, campaign_id="camp1", candidate_id="cand1")
+
+
+def test_cribado_non_boolean_signals_present_refuses(tmp_path):
+    """`signals_present` presente pero de tipo incorrecto (no booleano) --
+    CribadoGate SIEMPRE la estampa como `bool` (`isinstance(total_trades,
+    int) and total_trades >= 1`)."""
+    db_path, store = _make_store(tmp_path)
+    _seed_campaign(db_path, "camp1")
+    _seed_candidate_at(db_path, "camp1", "cand1", CampaignState.MINTED.value)
+    _insert_gate_result(
+        db_path, campaign_id="camp1", candidate_id="cand1", gate_id="cribado",
+        verdict="PASS", details={"result_class": "SCREENING", "signals_present": "yes"},
+    )
+
+    with pytest.raises(ReportIntegrityError):
+        build_candidate_status_report(store, campaign_id="camp1", candidate_id="cand1")
+
+
+@pytest.mark.parametrize(
+    "gate_id,details,stored_verdict",
+    [
+        # Round 2, Finding C: BEFORE the fix, a missing key degraded to
+        # FAIL via `.get(...) -> None/False`, and a stored FAIL matched it
+        # -- rendering `integrity_checked=True` for evidence that was never
+        # genuinely re-derived (the exact regression Finding C names).
+        ("cribado", {}, "FAIL"),
+        ("replay", {}, "FAIL"),
+        ("oos", {}, "FAIL"),
+    ],
+)
+def test_missing_key_never_renders_as_verified_fail(tmp_path, gate_id, details, stored_verdict):
+    db_path, store = _make_store(tmp_path)
+    _seed_campaign(db_path, "camp1")
+    _seed_candidate_at(db_path, "camp1", "cand1", CampaignState.MINTED.value)
+    _insert_gate_result(
+        db_path, campaign_id="camp1", candidate_id="cand1", gate_id=gate_id,
+        verdict=stored_verdict, details=details,
+    )
+
+    with pytest.raises(ReportIntegrityError):
+        build_candidate_status_report(store, campaign_id="camp1", candidate_id="cand1")
+
+
+def test_approved_for_paper_non_mapping_subblocks_refuses(tmp_path):
+    """`scenarios`/`latency` sub-blocks replaced by non-mappings used to
+    render the stored PASS unchecked."""
+    db_path, store = _make_store(tmp_path)
+    _seed_campaign(db_path, "camp1")
+    _seed_candidate_at(db_path, "camp1", "cand1", CampaignState.MINTED.value)
+    _insert_gate_result(
+        db_path, campaign_id="camp1", candidate_id="cand1", gate_id="approved_for_paper",
+        verdict="PASS", details={"scenarios": "not-a-mapping", "latency": "not-a-mapping"},
+    )
+
+    with pytest.raises(ReportIntegrityError):
+        build_candidate_status_report(store, campaign_id="camp1", candidate_id="cand1")
+
+
+# ---------------------------------------------------------------------
+# Finding D (judgment day round de fix -- WARNING): SmokeGate can only ever
+# produce PASS or ENGINE_ERROR -- a persisted `FAIL`/`INCONCLUSIVE` smoke
+# row is a checkable contradiction and must refuse, both in the status
+# report and (never publishing forged details) in the run report.
+# ---------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("forged_verdict", ["FAIL", "INCONCLUSIVE"])
+def test_forged_smoke_verdict_refuses_status_report(tmp_path, forged_verdict):
+    db_path, store = _make_store(tmp_path)
+    _seed_campaign(db_path, "camp1")
+    _seed_candidate_at(db_path, "camp1", "cand1", CampaignState.GENERATED.value)
+    _insert_gate_result(
+        db_path, campaign_id="camp1", candidate_id="cand1", gate_id="smoke",
+        verdict=forged_verdict, details={"total_trades": 3, "loaded_ok": True},
+    )
+
+    with pytest.raises(ReportIntegrityError):
+        build_candidate_status_report(store, campaign_id="camp1", candidate_id="cand1")
+
+
+@pytest.mark.parametrize("forged_verdict", ["FAIL", "INCONCLUSIVE"])
+def test_forged_smoke_verdict_refuses_run_report_never_publishes_details(
+    tmp_path, forged_verdict
+):
+    """A forged smoke row must refuse BEFORE `build_run_report` ever
+    publishes its `details_json` verbatim as `in_sample_metrics` --
+    including a row mutated to carry fabricated `pnl`/`win_rate` keys."""
+    db_path, store = _make_store(tmp_path)
+    _seed_campaign(db_path, "camp1")
+    _seed_candidate_at(db_path, "camp1", "cand1", CampaignState.GENERATED.value)
+    _insert_gate_result(
+        db_path, campaign_id="camp1", candidate_id="cand1", gate_id="smoke",
+        verdict=forged_verdict,
+        details={"total_trades": 3, "pnl": 999999.0, "win_rate": 1.0},
+    )
+
+    with pytest.raises(ReportIntegrityError):
+        build_run_report(store, campaign_id="camp1", candidate_id="cand1")
+
+
+# ---------------------------------------------------------------------
+# Finding E (judgment day round de fix -- WARNING, both judges): each
+# `StagePanel` must disclose whether its verdict was independently
+# re-derived and verified, or merely shown verbatim on trust.
+# ---------------------------------------------------------------------
+
+
+def test_integrity_checked_true_for_recomputed_matching_gate(tmp_path):
+    db_path, store = _make_store(tmp_path)
+    _seed_campaign(db_path, "camp1")
+    _seed_candidate_at(db_path, "camp1", "cand1", CampaignState.MINTED.value)
+    _insert_gate_result(
+        db_path, campaign_id="camp1", candidate_id="cand1", gate_id="cribado",
+        verdict="PASS", details={"result_class": "SCREENING", "signals_present": True},
+    )
+
+    report = build_candidate_status_report(store, campaign_id="camp1", candidate_id="cand1")
+    panel = next(s for s in report.stages if s.gate_id == "cribado")
+    assert panel.integrity_checked is True
+
+
+def test_integrity_checked_false_for_not_recomputable_by_design_gates(tmp_path):
+    db_path, store = _make_store(tmp_path)
+    _seed_campaign(db_path, "camp1")
+    _seed_candidate_at(db_path, "camp1", "cand1", CampaignState.GENERATED.value)
+    _insert_gate_result(
+        db_path, campaign_id="camp1", candidate_id="cand1", gate_id="static_validation",
+        verdict="PASS", details={"errors": []},
+    )
+    _insert_gate_result(
+        db_path, campaign_id="camp1", candidate_id="cand1", gate_id="smoke",
+        verdict="PASS", details={"total_trades": 0, "loaded_ok": True},
+    )
+
+    report = build_candidate_status_report(store, campaign_id="camp1", candidate_id="cand1")
+    static_panel = next(s for s in report.stages if s.gate_id == "static_validation")
+    smoke_panel = next(s for s in report.stages if s.gate_id == "smoke")
+    assert static_panel.integrity_checked is False
+    assert smoke_panel.integrity_checked is False
+
+
+def test_integrity_checked_false_for_engine_error_rows(tmp_path):
+    db_path, store = _make_store(tmp_path)
+    _seed_campaign(db_path, "camp1")
+    _seed_candidate_at(db_path, "camp1", "cand1", CampaignState.MINTED.value)
+    _insert_gate_result(
+        db_path, campaign_id="camp1", candidate_id="cand1", gate_id="cribado",
+        verdict="ENGINE_ERROR", details={"reason": "crashed"},
+    )
+
+    report = build_candidate_status_report(store, campaign_id="camp1", candidate_id="cand1")
+    panel = next(s for s in report.stages if s.gate_id == "cribado")
+    assert panel.integrity_checked is False
+
+
+def test_integrity_checked_false_for_absent_stage(tmp_path):
+    db_path, store = _make_store(tmp_path)
+    _seed_campaign(db_path, "camp1")
+    _seed_candidate_at(db_path, "camp1", "cand1", CampaignState.MINTED.value)
+
+    report = build_candidate_status_report(store, campaign_id="camp1", candidate_id="cand1")
+    for panel in report.stages:
+        assert panel.integrity_checked is False

@@ -362,9 +362,26 @@ Flujo (todos los pasos persisten en las tablas; identificadores en inglés):
    estampa `yaml_sha256` y transiciona a `MINTED` en una transacción. Todo
    gate downstream bindea contra ese hash.
 
-El reporte de run (`reporting.py`) emite: campaign_id + ambas ventanas,
-métricas IS, `unsatisfiable_risk_skips: "not_modeled"` (constante literal —
-nunca un `0` fabricado), parámetros inferidos para aprobación, candidate_id.
+El reporte de run (`reporting.py`) emite: campaign_id + la ventana
+in-sample, EL ESTADO (nunca las fechas) de la ventana OOS reservada
+(`"reserved"`/`"revealed"`/`"consumed"`), métricas IS,
+`unsatisfiable_risk_skips: "not_modeled"` (constante literal — nunca un `0`
+fabricado), parámetros inferidos para aprobación, candidate_id.
+
+**Corrección, judgment day round de fix — Finding A (BLOCKER/CRITICAL):**
+el párrafo original de esta sección decía "ambas ventanas", y una lectura
+literal de eso se usó (incorrectamente) para justificar que el reporte de
+run sirviera `oos_from`/`oos_to` por HTTP sin ningún reveal registrado. Esa
+instrucción se refería EXCLUSIVAMENTE al echo de creación de campaña
+(`authoring.create_campaign` → `CampaignEcho`, paso 1 de arriba) — confirmar
+al owner las fechas que ÉL MISMO declaró en su brief no revela nada nuevo.
+Nunca fue licencia para que una superficie de lectura general y persistente
+sirviera las fechas reservadas a cualquier caller en cualquier momento. La
+spec `campaign-oos-onelook` ("Reveal Is Reading, And Reading Is The Only Way
+To Consume The Look's Existence" / "No accessor can return the dates
+without a trace") es la que gana ante cualquier ambigüedad: `store.
+reveal_oos_window` sigue siendo el ÚNICO accessor capaz de devolver
+`(oos_from, oos_to)`, y el único que deja rastro del reveal.
 
 ### D-8: Driver — reusar JobManager, persistir en tablas propias
 

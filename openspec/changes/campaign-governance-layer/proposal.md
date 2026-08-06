@@ -148,7 +148,12 @@ registrada con timestamp provisto por el caller); `MINTED` no es automático.
 
 Un run único reporta al owner:
 
-- `campaign_id` + AMBAS ventanas (in-sample y out-of-sample reservada).
+- `campaign_id` + la ventana in-sample. El estado (nunca las fechas) de la
+  ventana out-of-sample reservada — ver corrección judgment day round de fix
+  Finding A en `design.md` D-7: solo el echo de CREACIÓN de campaña
+  (`create_campaign` → `CampaignEcho`, que confirma al owner las fechas que
+  él mismo declaró) ecoa ambas ventanas; este reporte de run es una
+  superficie de lectura general distinta, y NUNCA sirve `oos_from`/`oos_to`.
 - Métricas del backtest in-sample.
 - Conteo de entradas salteadas por la regla de riesgo insatisfacible — **hoy se
   reporta como `not_modeled`** (la regla no existe en el motor; ver Risks). Nunca
