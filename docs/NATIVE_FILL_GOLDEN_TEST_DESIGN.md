@@ -1,6 +1,14 @@
 # Design: Independent Golden Test for the Native Fill Lane (`nautilus_trade_fill`)
 
-Status: DESIGN ONLY (no code). Branch: `test/native-fill-golden-and-redphase-cleanup`.
+Status: **IMPLEMENTED** — G1/G2/G3 shipped and green, each in its own process
+(`backend_nautilus/tests/test_native_fill_golden_long.py`,
+`..._short.py`, `..._partial_split.py`). G4 (fee-side discovery) remains
+deferred by D2/the scenario list below — do NOT hard-code maker≠taker
+classification until it is verified empirically.
+
+The header previously read "DESIGN ONLY (no code)" long after the tests landed,
+which made the repo look like it had no independent money-path oracle when it
+did. Originally drafted on branch `test/native-fill-golden-and-redphase-cleanup`.
 
 ## Why
 
