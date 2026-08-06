@@ -400,7 +400,8 @@ class CacheReader:
 
         ── Daily reset entre archivos ──────────────────────────────────────
         El cache build genera un archivo por DÍA UTC procesando cada día
-        independientemente (build_cache_incremental.py). Como _replay_precise
+        independientemente (hoy: `run_backtest.py --build-cache-dir`; antes
+        también el retirado `build_cache_incremental.py`). Como _replay_precise
         arranca con prev_day=-1 fresh por cada build, el cruce de día nunca
         ocurre dentro de UN solo build → no se registra daily_reset.
 

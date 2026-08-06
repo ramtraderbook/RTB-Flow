@@ -1589,9 +1589,8 @@ def _assert_single_chunk_range(
     already handled by the existing warmup-mismatch fail-closed path in
     ``compare_entry_times`` and must not be double-reported.
 
-    A single-chunk range (the common case — one ``build_nautilus_cache`` /
-    ``build_cache_incremental``-style call covering the whole requested
-    window) is unaffected: every requested day shares the same
+    A single-chunk range (the common case — one ``build_nautilus_cache``-style
+    call covering the whole requested window) is unaffected: every requested day shares the same
     ``chunk_start_day`` and this is a no-op.
 
     WU6 (cribado-cache-hardening): *imbalance_warmup_enabled* /

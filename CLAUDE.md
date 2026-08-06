@@ -515,15 +515,8 @@ python scripts/build_cache_nautilus.py --from 2026-01-01 --to 2026-06-30
 python scripts/run_backtest.py --strategy momentum_long --from 2025-01-01 --to 2025-03-01 --mode precise
 
 # Indicator Stream Cache LEGACY (motor viejo; el cache Nautilus es build_cache_nautilus.py de arriba)
-# Build incremental — idempotente, solo construye días faltantes
-# Defaults: chunks de 30 dias + warmup 14d + 8 workers (mantiene fidelity cross-day)
-python scripts/build_cache_incremental.py --from 2026-01-01 --to 2026-06-30 --workers 8
-# Custom chunks/warmup (chunks chicos = mas paralelismo, mas overhead warmup)
-python scripts/build_cache_incremental.py --from 2026-01-01 --to 2026-06-30 \
-    --chunk-days 15 --warmup-days 14 --workers 8
-# Dry-run para ver el plan de chunks sin ejecutar
-python scripts/build_cache_incremental.py --from 2026-01-01 --to 2026-06-30 --dry-run
-# Construir cache mientras corrés un backtest normal (mismo precio, side-effect)
+# RETIRADO (3.8b): `scripts/build_cache_incremental.py` y `POST /api/cache/build` ya NO existen.
+# El único camino que queda para producir cache legacy es el side-effect de un backtest legacy:
 python scripts/run_backtest.py --strategy X --from D1 --to D2 --mode precise \
     --build-cache-dir data/indicator_cache/btcusdt_precise/
 
@@ -553,51 +546,68 @@ El motor Nautilus es **UN solo motor** con **3 modos** (ver "Terminología canó
 
 ---
 
-## Indicator Stream Cache — LEGACY (motor `backend/`)
+## Indicator Stream Cache — LEGACY (motor `backend/`) — SUBSISTEMA MUERTO
 
-> ⚠️ **Esta sección es del motor Legacy** (`build_cache_incremental.py`, `data/indicator_cache/btcusdt_precise/`, `run_backtest.py`). El cache canónico para hunt de edge es el **Cribado Nautilus** (`build_cache_nautilus.py`, ver "Comandos Útiles" y `docs/NAUTILUS_BACKTESTER_USAGE.md`). Se conserva acá como referencia del motor en retiro.
+> 🪦 **Leé esto antes que nada: este cache no lo consume NADIE.** No es "el cache
+> del motor viejo, por si acaso" — es un subsistema sin productor dedicado y sin
+> lector vivo. Está documentado acá para que nadie lo resucite por accidente
+> creyendo que hace algo.
+>
+> - **Sin lector.** El resolver que lo consumía (`GeneratorEngine._resolve_cache_dir`
+>   / `_cache_covers_range`) fue **retirado como dead code**; el campo `cache_dir`
+>   de `backend/generator/models.py` quedó huérfano y su propio docstring lo dice:
+>   *"ningún componente vivo lo consume hoy"*. `replay_strategy_from_cache` solo
+>   tiene como callers `scripts/profile_cache_replay.py` y dos tests.
+> - **Sin builder dedicado (RETIRO 3.8b).** `scripts/build_cache_incremental.py` y
+>   `POST /api/cache/build` **ya no existen**. El frontend hacía rato que solo
+>   llamaba a `POST /api/cache/build-nautilus`.
+>
+> **El cache que importa es el Cribado Nautilus** (`build_cache_nautilus.py`, ver
+> "Comandos Útiles" y `docs/NAUTILUS_BACKTESTER_USAGE.md`). Si estás buscando
+> "el cache", es ese.
 
-**Si vas a evaluar más de unas pocas strategies, usar el cache es obligatorio**. Sin él, 1000 strategies × 6 meses = ~21 días wall. Con él = ~2 horas.
+### Qué quedó vivo, y con qué degradaciones
 
-### Comando único que necesitás recordar
-
-```bash
-# Con paralelismo (recomendado, ~Nx más rápido que secuencial)
-python scripts/build_cache_incremental.py --from 2026-01-01 --to 2026-06-30 --workers 8
-```
-
-- **Idempotente**: corrélo cuando quieras, solo construye los chunks de días faltantes.
-- **Una vez por rango de fechas, NO por sesión del supervisor**. El cache vive en disco (`data/indicator_cache/btcusdt_precise/YYYY-MM-DD.pkl.gz`) hasta que vos lo borres.
-- **Chunks continuos + warmup (CRÍTICO)**: cada chunk replay [warmup_days + chunk_days] días continuos. Indicators acumulan history cross-day correcta (volume_15m_percentile, vwap_weekly, etc. ya no vienen None). Antes el cache se buildeaba día por día independiente y eso rompía fidelity silenciosamente.
-- Tiempo con defaults (chunks 30d, warmup 14d, workers 8): ~3h para 6 meses. Overhead de warmup ~47% por chunk pero compensado con paralelismo.
-- Tamaño: ~3-7 MB/día. 6 meses → ~900 MB.
-- **Desde el UI**: panel "Indicator Cache" en el Generator tiene campos "Workers / Chunk dias / Warmup dias" — defaults 8/30/14.
-
-### Cómo lo usás (transparente)
-
-Una vez construido, **cualquier run del Generator (Manual/Auto/LLM) detecta y usa el cache automáticamente**. No tenés que cambiar nada en tus YAMLs ni en el setup. Si el cache no cubre el rango pedido, fallback automático a full replay (sin perder fidelity).
-
-### Cuándo rebuildear
-
-- **Descargás data nueva** (días nuevos) → re-correr el script incremental, solo agrega los nuevos.
-- **Modificás código del pipeline de indicadores** (cualquier archivo en `backend/indicators/*`) → el cache viejo emite warning porque el `code_hash` no matchea. Decisión: rebuildear si el cambio afecta valores publicados.
-- **Querés extender el rango** → script incremental se encarga.
-
-Para todo lo demás (cambiar YAMLs, capital, leverage, fees, reiniciar supervisor) → **NO** rebuildear. El cache sigue válido.
-
-### Performance esperada con cache
-
-| Operación | Wall time |
+| Pieza | Estado |
 |---|---|
-| Build inicial 6 meses (chunks 30d + warmup 14d + 8 workers) | ~3h (one-time) |
-| 1 strategy × 1 día | ~0.5s |
-| 1 strategy × 6 meses | ~30-60s |
-| 100 strategies × 6 meses (Capa 3 paralelo) | ~5-15 min |
-| 1000 strategies × 6 meses (Capa 3 paralelo) | ~1.5h |
+| `GET /api/cache/status` | Lectura de cobertura. Cuenta días **por nombre de archivo**, sin abrir el contenido: no valida modo ni frescura. |
+| `scripts/run_backtest.py --build-cache-dir <dir>` | **Único** productor restante. Usa `DailyCacheBuilder` (NO `CacheBuilder` — son clases distintas, sin herencia). |
+| `backend/backtest/indicator_cache.py::DailyCacheBuilder` | La clase que escribe un archivo por día UTC. |
+| `CacheBuilder` (archivo único) | Solo lo usa `--build-cache <PATH>` y los tests de fidelidad. |
 
-### Limitaciones MVP
+> ⚠️ **El productor que queda es PEOR que el builder retirado. Dos degradaciones
+> reales, ninguna de las cuales avisa:**
+>
+> 1. **Sin warmup.** El builder borrado replayaba días previos SIN escribirlos
+>    (`DailyCacheBuilder(min_save_day=...)`), así que hasta el primer día del chunk
+>    salía con los indicators cross-day ya calientes. `run_backtest.py` **nunca
+>    pasa `min_save_day`** y no expone flag de warmup: los primeros días del rango
+>    se escriben **en frío** (`vwap_weekly`, `volume_15m_percentile` sin sembrar) y
+>    en disco son **indistinguibles** de un día bien sembrado. Si querés días
+>    calientes, arrancá el backtest **antes** del rango que te interesa y descartá
+>    los primeros a mano.
+> 2. **Sin idempotencia — sobrescribe.** El builder borrado salteaba los días ya
+>    construidos. `DailyCacheBuilder._flush_current_day` escribe
+>    **incondicionalmente**, sin chequear si el archivo existe. Re-correr un rango
+>    que solapa con cache existente **pisa días bien sembrados con días fríos**, y
+>    re-replaya todo el rango (no solo lo que falta).
+>
+> El guard de `--mode precise` (que antes vivía en el endpoint borrado, como
+> HTTP 400) fue **mudado a `run_backtest.py`**: construir cache legacy con
+> `--mode fast` aborta con exit 2. Sin ese guard, snapshots aproximados desde
+> klines terminaban en el directorio `precise` y el reader —que solo valida
+> `version`— los aceptaba, mezclando tiers de fidelidad en silencio.
 
-- **Solo modo `precise`** (modo `full` con depth dinámico aún no soportado).
+### Propiedades del formato (para lo que ya haya en disco)
+
+- Un archivo por día UTC: `data/indicator_cache/btcusdt_precise/YYYY-MM-DD.pkl.gz`. Vive hasta que lo borres.
+- **Cross-day importa (CRÍTICO):** los indicators acumulan history entre días. Un cache construido día-por-día de forma independiente rompe fidelidad en silencio; por eso el único modo aceptable de producirlo es un replay **continuo** sobre el rango.
+- Tamaño: ~3-7 MB/día. 6 meses → ~900 MB.
+- **Queda inválido** si tocás `backend/indicators/*` (el `code_hash` deja de matchear y emite warning). Cambiar YAMLs, capital, leverage, fees o reiniciar el supervisor **no** lo invalidan.
+
+### Limitaciones
+
+- **Solo modo `precise`** (ahora enforced en `run_backtest.py`).
 - **Solo BTCUSDT** (multi-symbol no implementado).
 
 ### Documentación completa

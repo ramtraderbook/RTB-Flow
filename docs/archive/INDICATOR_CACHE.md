@@ -1,6 +1,18 @@
 # Indicator Stream Cache
 
 > **⚠️ ARCHIVADO — motor LEGACY.** Este doc describe el Indicator Stream Cache del motor `backend/` (en retiro). El cache canónico para hunt de edge es el Cribado Nautilus → ver `docs/NAUTILUS_BACKTESTER_USAGE.md`. Se conserva solo como referencia histórica.
+>
+> **🚫 LOS COMANDOS DE ESTE DOC YA NO CORREN (retiro 3.8b).** Todo lo que diga
+> `python scripts/build_cache_incremental.py ...` o `POST /api/cache/build` está
+> **muerto**: el script fue borrado y el endpoint eliminado. Copiarlos da un
+> error de "archivo no encontrado" / 404, no un bug. Lo mismo aplica a sus flags
+> (`--workers`, `--chunk-days`, `--warmup-days`, `--dry-run`), que solo existían
+> en ese script, y a los tiempos de build que este doc promete.
+>
+> El único productor restante es `scripts/run_backtest.py --build-cache-dir`, que
+> **no** tiene warmup ni idempotencia y **sobrescribe** días existentes. Antes de
+> usar nada de acá, leé `CLAUDE.md` § "Indicator Stream Cache — LEGACY", que
+> documenta el estado real (subsistema sin lector vivo) y esas degradaciones.
 
 Sistema de cacheo del stream de indicadores para evaluar miles de strategies sin recomputar todo desde cero en cada una.
 

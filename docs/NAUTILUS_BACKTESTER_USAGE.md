@@ -843,7 +843,7 @@ criterion and its threshold live in `docs/STRATEGY_PROMOTION_WORKFLOW.md`.
 ### When to use which
 
 - **Generator sweeps (default since `ed2ed5b`)** → Nautilus Cribado: `use_nautilus=true` (default ON in UI/API) + cache Nautilus-native (`scripts/build_cache_nautilus.py` or CachePanel). Outputs are `SCREENING` only.
-- **Legacy backtester** — retired for Generator use. Nautilus is the only engine the Generator dispatches to; the ConfigPanel toggle has been removed and `use_nautilus=false` is rejected with HTTP 400. The legacy indicator cache (`scripts/build_cache_incremental.py`) remains as a reference artifact for the retired `backend/` engine only, not as an opt-out path.
+- **Legacy backtester** — retired for Generator use. Nautilus is the only engine the Generator dispatches to; the ConfigPanel toggle has been removed and `use_nautilus=false` is rejected with HTTP 400. The legacy indicator cache builder was retired (3.8b): `scripts/build_cache_incremental.py` and `POST /api/cache/build` no longer exist. Whatever legacy cache is already on disk stays readable (`GET /api/cache/status`), and the only remaining way to produce more is the side-effect of a legacy backtest (`scripts/run_backtest.py --build-cache-dir`). Neither is an opt-out path from Nautilus.
 - **Validating finalists** → fresh Nautilus replay with no cache flags (`result_class=VALIDATED`).
 - **Debugging signal/trade parity** → Nautilus backtester with `--verbose` and, where useful, `--parity-report`.
 

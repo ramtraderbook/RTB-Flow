@@ -2,20 +2,35 @@
 
 Endpoints:
 - GET  /api/cache/status?symbol=btcusdt&mode=precise
-       → cobertura actual del cache (días presentes, gaps, tamaño)
-- POST /api/cache/build
-       body: {date_from, date_to, symbol?, mode?}
-       → dispara build incremental en subprocess, devuelve job_id
+       → cobertura actual del cache LEGACY (días presentes, gaps, tamaño)
+- POST /api/cache/build-nautilus
+       body: {date_from, date_to, symbol?, chunk_days?, warmup_days?, workers?}
+       → dispara el build del cache Nautilus-native (Cribado) en subprocess
 - GET  /api/cache/jobs
        → lista de jobs (active + recent)
 - GET  /api/cache/jobs/{job_id}
        → status del job (running, completed, failed) + progreso + log tail
 - POST /api/cache/jobs/{job_id}/cancel
        → mata el subprocess del job
+- GET  /api/cache/nautilus-status
+       → cobertura + clasificación (valid/stale) del cache Nautilus
 
 El build NUNCA bloquea el event loop del backend — corre como subprocess
 separado (mismo patrón que worker_manual). Esto permite que el supervisor
 siga sirviendo el WS de live, frontend, etc. mientras el cache se construye.
+
+RETIRO 3.8b: el builder del cache LEGACY (`POST /api/cache/build` +
+`scripts/build_cache_incremental.py`) fue eliminado. El cache canónico para
+hunt de edge es el Cribado Nautilus (`build-nautilus`), único que el frontend
+llamaba desde hace tiempo.
+
+`GET /status` se conserva, pero no te confundas sobre qué significa: el cache
+LEGACY es hoy un subsistema sin lector vivo (el resolver del Generator fue
+retirado como dead code) y su único productor restante es el side-effect
+`scripts/run_backtest.py --build-cache-dir`. Además este endpoint cuenta días
+mirando SOLO nombres de archivo — no abre el contenido, así que no valida ni
+el modo ni la frescura de lo que reporta. Ver `CLAUDE.md` § "Indicator Stream
+Cache — LEGACY" para el estado real y sus degradaciones.
 """
 from __future__ import annotations
 
@@ -23,7 +38,6 @@ import asyncio
 import logging
 import os
 import subprocess
-import sys
 import time
 import uuid
 from datetime import datetime, timedelta
@@ -385,129 +399,6 @@ async def cache_status(symbol: str = "btcusdt", mode: str = "precise") -> dict:
     }
 
 
-class BuildBody(BaseModel):
-    date_from: str
-    date_to: str
-    symbol: str = "btcusdt"
-    mode: str = "precise"
-    workers: int = 8
-    """Cantidad de workers paralelos. Cada worker procesa UN chunk continuo.
-    Default 8. Speedup ~Nx cuando hay >= N chunks a buildear."""
-    chunk_days: int = 30
-    """Tamaño de cada chunk en días. Dentro del chunk el replay es continuo
-    (indicators acumulan history cross-day). Default 30. Más chico = más
-    paralelismo, más overhead. Más grande = menos overhead, menos paralelismo."""
-    warmup_days: int = 14
-    """Días previos a cada chunk que se replayan SIN escribir al cache
-    (solo calientan indicators tipo volume_15m_percentile, vwap_weekly).
-    Default 14. 0 = sin warmup (indicators cross-day pueden venir None
-    en los primeros días del chunk)."""
-
-
-@router.post("/build")
-async def cache_build(body: BuildBody) -> dict:
-    """Dispara build incremental del cache como subprocess.
-
-    El backend no se bloquea. Retorna job_id para polling de progreso.
-    """
-    # Validar fechas
-    try:
-        datetime.strptime(body.date_from, "%Y-%m-%d")
-        datetime.strptime(body.date_to, "%Y-%m-%d")
-    except ValueError:
-        raise HTTPException(status_code=400, detail="date_from/date_to deben ser YYYY-MM-DD")
-
-    if body.date_from > body.date_to:
-        raise HTTPException(status_code=400, detail="date_from > date_to")
-
-    if body.mode != "precise":
-        raise HTTPException(status_code=400, detail="Solo modo 'precise' soportado por el cache MVP")
-
-    if body.workers < 1 or body.workers > 32:
-        raise HTTPException(status_code=400, detail="workers debe estar entre 1 y 32")
-    if body.chunk_days < 1 or body.chunk_days > 365:
-        raise HTTPException(status_code=400, detail="chunk_days debe estar entre 1 y 365")
-    if body.warmup_days < 0 or body.warmup_days > 90:
-        raise HTTPException(status_code=400, detail="warmup_days debe estar entre 0 y 90")
-
-    # Crear job
-    job_id = f"cache_{int(time.time())}_{uuid.uuid4().hex[:6]}"
-    job = _CacheJob(
-        job_id, body.date_from, body.date_to, body.symbol, body.mode,
-        body.workers, body.chunk_days, body.warmup_days,
-    )
-    _JOBS[job_id] = job
-    _prune_jobs()
-
-    # Log file
-    logs_dir = Path("logs")
-    logs_dir.mkdir(exist_ok=True)
-    job.log_path = logs_dir / f"cache_build_{job_id}.log"
-
-    # Subprocess: scripts/build_cache_incremental.py
-    cmd = [
-        sys.executable,
-        "scripts/build_cache_incremental.py",
-        "--from", body.date_from,
-        "--to", body.date_to,
-        "--symbol", body.symbol,
-        "--mode", body.mode,
-        "--workers", str(body.workers),
-        "--chunk-days", str(body.chunk_days),
-        "--warmup-days", str(body.warmup_days),
-    ]
-    env = {**os.environ, "PYTHONIOENCODING": "utf-8"}
-
-    try:
-        fh = open(job.log_path, "w", encoding="utf-8", buffering=1)
-        proc = subprocess.Popen(
-            cmd, cwd=os.getcwd(),
-            stdout=fh, stderr=subprocess.STDOUT, env=env,
-        )
-        # NO cerramos fh aquí — el subprocess lo necesita abierto.
-    except Exception as exc:
-        job.status = "failed"
-        job.error = f"Failed to launch subprocess: {exc}"
-        job.finished_at = time.time()
-        raise HTTPException(status_code=500, detail=str(exc))
-
-    job.proc = proc
-    job.started_at = time.time()
-    job.status = "running"
-
-    # Watcher async: espera al subprocess y actualiza el estado
-    async def _watch() -> None:
-        try:
-            rc = await asyncio.to_thread(proc.wait)
-            job.return_code = rc
-            job.finished_at = time.time()
-            if job.status == "cancelled":
-                pass  # ya fue marcado
-            elif rc == 0:
-                job.status = "completed"
-            else:
-                job.status = "failed"
-                job.error = f"Subprocess exited with code {rc}"
-        except Exception as exc:
-            job.status = "failed"
-            job.error = str(exc)
-            job.finished_at = time.time()
-        finally:
-            try:
-                fh.close()
-            except Exception:
-                pass
-
-    asyncio.create_task(_watch(), name=f"cache-watch-{job_id}")
-
-    logger.info(
-        "Cache build job %s started: %s → %s (%s %s, pid=%s)",
-        job_id, body.date_from, body.date_to, body.symbol, body.mode, proc.pid,
-    )
-
-    return job.to_dict()
-
-
 @router.get("/jobs")
 async def list_jobs() -> list[dict]:
     """Lista jobs (activos + recientes), orden cronológico descendente."""
@@ -555,7 +446,8 @@ async def cancel_job(job_id: str) -> dict:
 
 
 # ── B3 PR2: Nautilus-native cache build endpoint + coverage status ────────────
-# Reuses the existing _CacheJob / jobs machinery (shared with legacy /build).
+# Reuses the _CacheJob / jobs machinery (originally shared with the legacy
+# /build endpoint, retired in 3.8b; this is now its only producer).
 # Triggers scripts/build_cache_nautilus.py under the isolated .venv-nautilus Python.
 # Accepts workers in body (UI parity + future script extension) but current build
 # script runs chunks serially (no --workers flag). Idempotent fills gaps.
@@ -585,7 +477,7 @@ def _get_nautilus_venv_python() -> str:
 
 
 class NautilusBuildBody(BaseModel):
-    """Body for Nautilus cache build (subset of legacy + same chunk/warmup semantics)."""
+    """Body for the Nautilus cache build (chunk/warmup semantics)."""
     date_from: str
     date_to: str
     symbol: str = "btcusdt"
@@ -607,7 +499,7 @@ async def cache_build_nautilus(body: NautilusBuildBody) -> dict:
     Usa venv-nautilus + scripts/build_cache_nautilus.py .
     No bloquea backend. Retorna job (reutiliza /jobs polling + log tail).
     """
-    # Validaciones (paridad con legacy build)
+    # Validaciones de rango/parametros
     try:
         datetime.strptime(body.date_from, "%Y-%m-%d")
         datetime.strptime(body.date_to, "%Y-%m-%d")

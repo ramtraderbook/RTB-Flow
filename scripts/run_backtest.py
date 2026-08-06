@@ -261,6 +261,25 @@ async def run_backtest(args) -> None:
 def main():
     args = parse_args()
 
+    # RETIRO 3.8b: `POST /api/cache/build` era el ÚNICO lugar que rechazaba
+    # construir cache legacy fuera de modo `precise` (HTTP 400). Al retirar ese
+    # endpoint, el guard tenía que mudarse acá o se perdía del todo — y su
+    # ausencia es silenciosa, no ruidosa: con `--mode fast --build-cache-dir
+    # <dir precise>` se escriben snapshots aproximados desde klines dentro del
+    # directorio `precise`; `CacheReader` solo valida `version` (nunca el modo)
+    # y `GET /api/cache/status` los cuenta como días cubiertos porque glob-ea
+    # nombres de archivo. Resultado: tiers de fidelidad mezclados sin un solo
+    # warning, que es exactamente lo que la regla de fidelidad prohíbe.
+    if (args.build_cache_dir or args.build_cache) and args.mode != "precise":
+        print(
+            f"ERROR: --build-cache/--build-cache-dir requiere --mode precise "
+            f"(recibido: {args.mode!r}).\n"
+            f"El cache legacy solo soporta modo precise; mezclar modos en un "
+            f"mismo directorio corrompe la fidelidad en silencio.",
+            file=sys.stderr,
+        )
+        sys.exit(2)
+
     if args.info:
         show_data_info(args.data_dir, args.symbol)
         return

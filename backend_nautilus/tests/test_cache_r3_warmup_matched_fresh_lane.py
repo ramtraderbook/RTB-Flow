@@ -4,8 +4,8 @@ production cache built with warmup_days > 0.
 Before this fix, ``compare_entry_times`` ALWAYS ran its fresh replay lane
 cold-started at ``date_from`` with no warmup-tick replay (Round-2 JD FIX 4),
 so any cache built with ``warmup_days > 0`` (i.e. any real production cache
-— ``build_cache_incremental``/``build_nautilus_cache`` default to a non-zero
-warmup) unconditionally raised ``WarmupMismatchError`` unless the caller
+— ``build_nautilus_cache``, and the since-retired legacy builder, default to a
+non-zero warmup) unconditionally raised ``WarmupMismatchError`` unless the caller
 passed ``allow_warmup_mismatch=True``, which downgrades the result to
 "best-effort, not fully trustworthy". The gate could never PASS a genuine
 production cache without that escape hatch — defeating its purpose as a
