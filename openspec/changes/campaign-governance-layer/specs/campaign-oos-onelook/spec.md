@@ -241,9 +241,9 @@ MUST NOT be exposed through that accessor, or through any config object or
 artifact path reachable by those stages — only the reveal accessor
 described above, invoked from within the OOS gate's own code path, may
 return it. In addition, every in-sample backtest gate (smoke, Cribado,
-Replay, WFO, scenarios) MUST validate that its artifact's own backtest
-window does not overlap the campaign's frozen OOS window before accepting
-that artifact's verdict.
+Replay, WFO, sensitivity, scenarios) MUST validate that its artifact's own
+backtest window does not overlap the campaign's frozen OOS window before
+accepting that artifact's verdict.
 
 #### Scenario: An in-sample gate cannot construct an OOS-window run
 

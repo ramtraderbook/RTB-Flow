@@ -48,7 +48,7 @@ from backend_nautilus.campaign.errors import (
     OosAlreadySpentError,
     UnknownStageError,
 )
-from backend_nautilus.campaign.gates.analysis_gates import SensitivityThresholds
+from backend_nautilus.campaign.gates.analysis_gates import DSR_MIN, SensitivityThresholds
 from backend_nautilus.campaign.states import CampaignState
 from backend_nautilus.campaign.store import CampaignStore
 
@@ -147,7 +147,13 @@ def _write_wfo(path, *, verdict: str = "PASS", folds: list | None = None) -> Non
 
 
 def _write_robustness(path, **overrides) -> None:
+    # `"run"` (Finding A, judgment day round 1 de fix -- WARNING):
+    # `SensitivityGate` now validates `run.date_from`/`run.date_to` against
+    # the campaign's frozen OOS reserve via `store.assert_window_is_in_sample`
+    # -- same guard `WfoGate` already applies to `wfo.json`. Defaults to the
+    # in-sample window; a test can override it to probe the guard itself.
     payload = {
+        "run": {"strategy": _STRATEGY, "date_from": _IS_FROM, "date_to": _IS_TO},
         "bootstrap": {"pnl_ci_low": 10.0},
         "montecarlo": {"p_value": 0.01},
         "overfit_stats": {"dsr": 0.7, "pbo": 0.2},
@@ -610,9 +616,7 @@ class TestAdvanceViaProvidedArtifacts:
         _seed_candidate_at(db_path, "camp1", "cand1", "WFO_PASSED")
         robustness_path = tmp_path / "robustness.json"
         _write_robustness(robustness_path)
-        thresholds = SensitivityThresholds(
-            bootstrap_pnl_ci_low_min=0.0, mc_p_value_max=0.05, dsr_min=0.5, pbo_max=0.3,
-        )
+        thresholds = SensitivityThresholds(dsr_min=DSR_MIN)
         driver = _make_driver(store, tmp_path, job_manager=_FakeJobManager([]))
         result = _run(
             driver.advance(
@@ -765,9 +769,7 @@ _LADDER = [
         CampaignState.WFO_PASSED, "sensitivity", CampaignState.SENSITIVITY_PASSED,
         lambda tmp_path: StageInputs(
             robustness_json_path=str(_seeded_robustness(tmp_path, "robustness_run.json")),
-            sensitivity_thresholds=SensitivityThresholds(
-                bootstrap_pnl_ci_low_min=0.0, mc_p_value_max=0.05, dsr_min=0.5, pbo_max=0.3,
-            ),
+            sensitivity_thresholds=SensitivityThresholds(dsr_min=DSR_MIN),
         ),
     ),
     (

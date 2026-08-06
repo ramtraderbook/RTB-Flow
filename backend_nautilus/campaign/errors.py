@@ -242,8 +242,8 @@ class ContentMismatchError(CampaignError):
 
 class WindowOverlapsReservedOos(CampaignError):
     """La ventana de backtest de un artefacto in-sample (SMOKE/CRIBADO/
-    REPLAY/WFO/SCENARIOS) se solapa con la ventana OOS congelada de la
-    campana (spec `campaign-oos-onelook`, "In-Sample Stages Are
+    REPLAY/WFO/SENSITIVITY/SCENARIOS) se solapa con la ventana OOS
+    congelada de la campana (spec `campaign-oos-onelook`, "In-Sample Stages Are
     Structurally Unable To Read The OOS Window", escenario "An in-sample
     gate's artifact overlapping the OOS window is refused"). Se levanta
     ANTES de aceptar el veredicto del artefacto -- ningun gate in-sample
@@ -257,12 +257,13 @@ class ThresholdsNotConfigured(CampaignError):
     completo configurado (spec `campaign-gate-contract`, "Sensitivity
     Threshold Configuration Is Explicit, Fail-Closed When Unset"):
     `robustness.json` no trae un campo de veredicto propio -- ESTE gate
-    DEFINE la logica de veredicto sobre los umbrales que el owner
-    configure, y se rehusa incondicionalmente (nunca asume un umbral
-    implicito, nunca interpreta "sin umbral" como "aprobado", nunca
-    saltea en silencio un criterio no configurado) cuando la configuracion
-    esta ausente O incompleta para cualquiera de los cuatro criterios
-    (bootstrap CI / Monte Carlo p-value / DSR / PBO)."""
+    DEFINE la logica de veredicto sobre el umbral que el owner configure, y
+    se rehusa incondicionalmente (nunca asume un umbral implicito, nunca
+    interpreta "sin umbral" como "aprobado") cuando la configuracion esta
+    ausente o `dsr_min` es `None`. Phase 7 (calibracion del seam): DSR es
+    el UNICO criterio de gating (bootstrap CI / Monte Carlo p-value / PBO
+    se degradaron a diagnosticos-solo-lectura, nunca requieren umbral --
+    ver `analysis_gates.py::SensitivityGate`)."""
 
 
 class GateContractNotDefined(CampaignError):

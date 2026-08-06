@@ -22,6 +22,7 @@ from backend_nautilus.campaign.errors import (
 )
 
 from backend_nautilus.campaign.gates.analysis_gates import (
+    DSR_MIN,
     LatencyGate,
     ScenariosGate,
     SensitivityGate,
@@ -794,112 +795,232 @@ class TestWfoGate:
 
 
 class TestSensitivityGate:
-    def test_missing_thresholds_refuses(self):
-        gate = SensitivityGate(None)
+    """Phase 7 (calibracion del seam): DSR es el UNICO criterio de gating,
+    alineado con `DSR_MIN` de `robustnessVerdict.ts` -- ver
+    `test_campaign_sensitivity_dsr_threshold.py` para el test de drift
+    dedicado. Bootstrap CI / Monte Carlo p-value / PBO son diagnosticos
+    (`status="DIAGNOSTIC"`), nunca gatean.
+
+    Finding A (judgment day round 1 de fix -- WARNING): `SensitivityGate`
+    ahora toma un `CampaignStore` y valida `robustness.json["run"]` contra
+    la reserva OOS -- cada fixture de abajo estampa un bloque `"run"` con
+    `date_from`/`date_to` dentro de `_IS_FROM`/`_IS_TO`, y cada test que
+    llega a evaluar el veredicto siembra la campana (`_seed_campaign`)."""
+
+    def test_missing_thresholds_refuses(self, tmp_path):
+        db_path, store = _make_store(tmp_path)
+        gate = SensitivityGate(store, None)
         with pytest.raises(ThresholdsNotConfigured):
             gate.evaluate(_ctx(), robustness_json_path="whatever.json")
 
-    def test_partially_configured_thresholds_refuse(self):
-        gate = SensitivityGate(
-            SensitivityThresholds(
-                bootstrap_pnl_ci_low_min=0.0, mc_p_value_max=0.05,
-                dsr_min=0.5, pbo_max=None,
-            )
-        )
+    def test_none_dsr_min_refuses(self, tmp_path):
+        db_path, store = _make_store(tmp_path)
+        gate = SensitivityGate(store, SensitivityThresholds(dsr_min=None))
         with pytest.raises(ThresholdsNotConfigured):
             gate.evaluate(_ctx(), robustness_json_path="whatever.json")
 
     def test_fully_configured_deterministic_pass(self, tmp_path):
+        db_path, store = _make_store(tmp_path)
+        _seed_campaign(db_path, "camp1")
         robustness_path = tmp_path / "robustness.json"
         robustness_path.write_text(json.dumps({
-            "bootstrap": {"pnl_ci_low": 10.0},
-            "montecarlo": {"p_value": 0.01},
-            "overfit_stats": {"dsr": 0.7, "pbo": 0.2},
+            "run": {"strategy": _STRATEGY, "date_from": _IS_FROM, "date_to": _IS_TO},
+            "bootstrap": {"pnl_ci_low": -5.0},  # diagnostic-only: negative, never gates
+            "montecarlo": {"p_value": 0.9},  # diagnostic-only: high, never gates
+            "overfit_stats": {"dsr": 0.7, "pbo": 0.9},  # pbo diagnostic-only, never gates
             "strategy_yaml_sha256": _MINTED_HASH,
         }), encoding="utf-8")
-        thresholds = SensitivityThresholds(
-            bootstrap_pnl_ci_low_min=0.0, mc_p_value_max=0.05, dsr_min=0.5, pbo_max=0.3,
-        )
-        gate = SensitivityGate(thresholds)
+        thresholds = SensitivityThresholds(dsr_min=DSR_MIN)
+        gate = SensitivityGate(store, thresholds)
         ctx = _ctx(minted_yaml_sha256=_MINTED_HASH)
         r1 = gate.evaluate(ctx, robustness_json_path=str(robustness_path))
         r2 = gate.evaluate(ctx, robustness_json_path=str(robustness_path))
         assert r1.verdict == Verdict.PASS == r2.verdict
         assert r1.details == r2.details
+        assert r1.details["criteria"]["dsr"] == {
+            "status": "PASS", "value": 0.7, "bound": DSR_MIN,
+        }
+        for diagnostic_key in ("bootstrap_pnl_ci_low", "mc_p_value", "pbo"):
+            assert r1.details["criteria"][diagnostic_key]["status"] == "DIAGNOSTIC"
 
-    def test_any_failed_criterion_dominates(self, tmp_path):
+    def test_dsr_at_threshold_is_reject_not_pass(self, tmp_path):
+        """Boundary: DSR == DSR_MIN is FAIL, not PASS -- mirrors
+        `robustnessVerdict.ts::verdict()`'s `dsr > DSR_MIN` (strictly
+        greater; the threshold itself falls to REJECT)."""
+        db_path, store = _make_store(tmp_path)
+        _seed_campaign(db_path, "camp1")
         robustness_path = tmp_path / "robustness.json"
         robustness_path.write_text(json.dumps({
-            "bootstrap": {"pnl_ci_low": -5.0},  # fails the bound
-            "montecarlo": {"p_value": 0.01},
-            "overfit_stats": {"dsr": 0.7, "pbo": 0.2},
+            "run": {"strategy": _STRATEGY, "date_from": _IS_FROM, "date_to": _IS_TO},
+            "overfit_stats": {"dsr": DSR_MIN},
             "strategy_yaml_sha256": _MINTED_HASH,
         }), encoding="utf-8")
-        thresholds = SensitivityThresholds(
-            bootstrap_pnl_ci_low_min=0.0, mc_p_value_max=0.05, dsr_min=0.5, pbo_max=0.3,
-        )
-        gate = SensitivityGate(thresholds)
+        thresholds = SensitivityThresholds(dsr_min=DSR_MIN)
+        gate = SensitivityGate(store, thresholds)
         result = gate.evaluate(
             _ctx(minted_yaml_sha256=_MINTED_HASH), robustness_json_path=str(robustness_path)
         )
         assert result.verdict == Verdict.FAIL
 
-    def test_missing_underlying_statistic_is_inconclusive_not_fail(self, tmp_path):
+    def test_diagnostics_never_dominate_verdict(self, tmp_path):
+        """A FAILING-looking bootstrap/MC/PBO reading must NOT flip a
+        PASSing DSR to FAIL/INCONCLUSIVE -- Phase 7's whole point."""
+        db_path, store = _make_store(tmp_path)
+        _seed_campaign(db_path, "camp1")
         robustness_path = tmp_path / "robustness.json"
         robustness_path.write_text(json.dumps({
-            "bootstrap": {"pnl_ci_low": 10.0},
-            "montecarlo": {"p_value": 0.01},
-            "overfit_stats": {"dsr": None, "pbo": None},  # DSR/PBO not selected
+            "run": {"strategy": _STRATEGY, "date_from": _IS_FROM, "date_to": _IS_TO},
+            "bootstrap": {"pnl_ci_low": -999.0},
+            "montecarlo": {"p_value": 0.99},
+            "overfit_stats": {"dsr": 0.9, "pbo": 1.0},
             "strategy_yaml_sha256": _MINTED_HASH,
         }), encoding="utf-8")
-        thresholds = SensitivityThresholds(
-            bootstrap_pnl_ci_low_min=0.0, mc_p_value_max=0.05, dsr_min=0.5, pbo_max=0.3,
+        thresholds = SensitivityThresholds(dsr_min=DSR_MIN)
+        gate = SensitivityGate(store, thresholds)
+        result = gate.evaluate(
+            _ctx(minted_yaml_sha256=_MINTED_HASH), robustness_json_path=str(robustness_path)
         )
-        gate = SensitivityGate(thresholds)
+        assert result.verdict == Verdict.PASS
+
+    def test_dsr_fail_dominates(self, tmp_path):
+        db_path, store = _make_store(tmp_path)
+        _seed_campaign(db_path, "camp1")
+        robustness_path = tmp_path / "robustness.json"
+        robustness_path.write_text(json.dumps({
+            "run": {"strategy": _STRATEGY, "date_from": _IS_FROM, "date_to": _IS_TO},
+            "bootstrap": {"pnl_ci_low": 10.0},
+            "montecarlo": {"p_value": 0.01},
+            "overfit_stats": {"dsr": 0.1, "pbo": 0.2},
+            "strategy_yaml_sha256": _MINTED_HASH,
+        }), encoding="utf-8")
+        thresholds = SensitivityThresholds(dsr_min=DSR_MIN)
+        gate = SensitivityGate(store, thresholds)
+        result = gate.evaluate(
+            _ctx(minted_yaml_sha256=_MINTED_HASH), robustness_json_path=str(robustness_path)
+        )
+        assert result.verdict == Verdict.FAIL
+
+    def test_missing_dsr_is_inconclusive_not_fail(self, tmp_path):
+        db_path, store = _make_store(tmp_path)
+        _seed_campaign(db_path, "camp1")
+        robustness_path = tmp_path / "robustness.json"
+        robustness_path.write_text(json.dumps({
+            "run": {"strategy": _STRATEGY, "date_from": _IS_FROM, "date_to": _IS_TO},
+            "bootstrap": {"pnl_ci_low": 10.0},
+            "montecarlo": {"p_value": 0.01},
+            "overfit_stats": {"dsr": None, "pbo": None},  # e.g. n_trades < 3
+            "strategy_yaml_sha256": _MINTED_HASH,
+        }), encoding="utf-8")
+        thresholds = SensitivityThresholds(dsr_min=DSR_MIN)
+        gate = SensitivityGate(store, thresholds)
+        result = gate.evaluate(
+            _ctx(minted_yaml_sha256=_MINTED_HASH), robustness_json_path=str(robustness_path)
+        )
+        assert result.verdict == Verdict.INCONCLUSIVE
+        assert result.details["criteria"]["dsr"]["status"] == "INCONCLUSIVE"
+
+    def test_bool_dsr_is_inconclusive_not_pass(self, tmp_path):
+        """Finding G (judgment day round 1 de fix -- SUGGESTION):
+        `isinstance(True, (int, float))` es `True` en Python -- un `dsr`
+        JSON `true` no debe gatear como `True > DSR_MIN` (`PASS`), sino
+        rehusarse igual que cualquier otro valor no-numerico. Inalcanzable
+        con artefactos genuinos (`OverfitStats.dsr` es `float | None`), pero
+        el contrato de 'no-numerico -> INCONCLUSIVE' debe ser literal."""
+        db_path, store = _make_store(tmp_path)
+        _seed_campaign(db_path, "camp1")
+        robustness_path = tmp_path / "robustness.json"
+        robustness_path.write_text(json.dumps({
+            "run": {"strategy": _STRATEGY, "date_from": _IS_FROM, "date_to": _IS_TO},
+            "overfit_stats": {"dsr": True},
+            "strategy_yaml_sha256": _MINTED_HASH,
+        }), encoding="utf-8")
+        thresholds = SensitivityThresholds(dsr_min=DSR_MIN)
+        gate = SensitivityGate(store, thresholds)
+        result = gate.evaluate(
+            _ctx(minted_yaml_sha256=_MINTED_HASH), robustness_json_path=str(robustness_path)
+        )
+        assert result.verdict == Verdict.INCONCLUSIVE
+        assert result.details["criteria"]["dsr"]["status"] == "INCONCLUSIVE"
+
+    def test_nan_dsr_is_inconclusive_not_fail(self, tmp_path):
+        db_path, store = _make_store(tmp_path)
+        _seed_campaign(db_path, "camp1")
+        robustness_path = tmp_path / "robustness.json"
+        robustness_path.write_text(json.dumps({
+            "run": {"strategy": _STRATEGY, "date_from": _IS_FROM, "date_to": _IS_TO},
+            "overfit_stats": {"dsr": float("nan")},
+            "strategy_yaml_sha256": _MINTED_HASH,
+        }), encoding="utf-8")
+        thresholds = SensitivityThresholds(dsr_min=DSR_MIN)
+        gate = SensitivityGate(store, thresholds)
         result = gate.evaluate(
             _ctx(minted_yaml_sha256=_MINTED_HASH), robustness_json_path=str(robustness_path)
         )
         assert result.verdict == Verdict.INCONCLUSIVE
 
     def test_engine_error_when_artifact_missing(self, tmp_path):
-        thresholds = SensitivityThresholds(
-            bootstrap_pnl_ci_low_min=0.0, mc_p_value_max=0.05, dsr_min=0.5, pbo_max=0.3,
-        )
-        gate = SensitivityGate(thresholds)
+        db_path, store = _make_store(tmp_path)
+        thresholds = SensitivityThresholds(dsr_min=DSR_MIN)
+        gate = SensitivityGate(store, thresholds)
         result = gate.evaluate(_ctx(), robustness_json_path=str(tmp_path / "nope.json"))
         assert result.verdict == Verdict.ENGINE_ERROR
 
     def test_content_mismatch_when_minted_but_hash_is_none(self, tmp_path):
         """Finding D."""
+        db_path, store = _make_store(tmp_path)
         robustness_path = tmp_path / "robustness.json"
         robustness_path.write_text(json.dumps({
+            "run": {"strategy": _STRATEGY, "date_from": _IS_FROM, "date_to": _IS_TO},
             "bootstrap": {"pnl_ci_low": 10.0},
             "montecarlo": {"p_value": 0.01},
             "overfit_stats": {"dsr": 0.7, "pbo": 0.2},
         }), encoding="utf-8")
-        thresholds = SensitivityThresholds(
-            bootstrap_pnl_ci_low_min=0.0, mc_p_value_max=0.05, dsr_min=0.5, pbo_max=0.3,
-        )
-        gate = SensitivityGate(thresholds)
+        thresholds = SensitivityThresholds(dsr_min=DSR_MIN)
+        gate = SensitivityGate(store, thresholds)
         with pytest.raises(ContentMismatchError):
             gate.evaluate(
                 _ctx(minted_yaml_sha256=None), robustness_json_path=str(robustness_path)
             )
 
     def test_content_mismatch_when_minted_but_artifact_has_no_hash(self, tmp_path):
+        db_path, store = _make_store(tmp_path)
         robustness_path = tmp_path / "robustness.json"
         robustness_path.write_text(json.dumps({
+            "run": {"strategy": _STRATEGY, "date_from": _IS_FROM, "date_to": _IS_TO},
             "bootstrap": {"pnl_ci_low": 10.0},
             "montecarlo": {"p_value": 0.01},
             "overfit_stats": {"dsr": 0.7, "pbo": 0.2},
         }), encoding="utf-8")
-        thresholds = SensitivityThresholds(
-            bootstrap_pnl_ci_low_min=0.0, mc_p_value_max=0.05, dsr_min=0.5, pbo_max=0.3,
-        )
-        gate = SensitivityGate(thresholds)
+        thresholds = SensitivityThresholds(dsr_min=DSR_MIN)
+        gate = SensitivityGate(store, thresholds)
         with pytest.raises(ContentMismatchError):
             gate.evaluate(
                 _ctx(minted_yaml_sha256="deadbeef"), robustness_json_path=str(robustness_path)
+            )
+
+    def test_window_overlapping_oos_is_refused(self, tmp_path):
+        """spec, escenario 'Every WFO/robustness/scenario fold stays within
+        the IS window' -- la lista normativa del requerimiento ("In-Sample
+        Stages Are Structurally Unable To Read The OOS Window") nombra
+        explicitamente 'sensitivity' junto a smoke/Cribado/Replay/WFO/
+        scenarios (corregido en judgment day round 2 de fix, Finding A: la
+        version anterior de este docstring afirmaba que el spec ya habia
+        sido editado cuando en realidad no lo estaba). Un `robustness.json`
+        cuya ventana declarada se solapa con la reserva OOS nunca debe poder
+        rendir un veredicto, sin importar que tan favorable sea el DSR."""
+        db_path, store = _make_store(tmp_path)
+        _seed_campaign(db_path, "camp1")
+        robustness_path = tmp_path / "robustness.json"
+        robustness_path.write_text(json.dumps({
+            "run": {"strategy": _STRATEGY, "date_from": "2026-04-20", "date_to": _OOS_TO},
+            "overfit_stats": {"dsr": 0.9},
+            "strategy_yaml_sha256": _MINTED_HASH,
+        }), encoding="utf-8")
+        thresholds = SensitivityThresholds(dsr_min=DSR_MIN)
+        gate = SensitivityGate(store, thresholds)
+        with pytest.raises(WindowOverlapsReservedOos):
+            gate.evaluate(
+                _ctx(minted_yaml_sha256=_MINTED_HASH), robustness_json_path=str(robustness_path)
             )
 
 

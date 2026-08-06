@@ -45,6 +45,47 @@ from backend_nautilus.analysis.loader import load_run  # noqa: E402
 logger = logging.getLogger("run_robustness")
 
 
+def _strategy_yaml_sha256_from_metrics(metrics: dict) -> str | None:
+    """Return `metrics["strategy_yaml_sha256"]`, or `None` if `metrics` is
+    not a dict or lacks the field (an artifact written before
+    `run_backtest_nautilus.py` started stamping the hash at strategy-load
+    time -- see that CLI's `_save_outputs`/`main`).
+
+    This CLI (`run_robustness.py`) takes `--input <results dir>`, not
+    `--strategy`/`--strategies-dir` -- unlike `run_backtest_nautilus.py`/
+    `run_wfo_nautilus.py`/`run_scenarios_nautilus.py`, there is no YAML
+    path here to independently hash. `robustness.json` is DERIVED from an
+    existing backtest's artifacts, so the most faithful content-bind is to
+    PROPAGATE the exact hash the source backtest already stamped into its
+    own `metrics.json` at ITS load time, rather than re-hashing a YAML that
+    may have changed on disk since that backtest ran.
+
+    Finding F (judgment day round 1 de fix -- SUGGESTION): this now takes
+    the ALREADY-PARSED `metrics` dict (`RunInputs.metrics`, populated by
+    the SINGLE `loader.load_run` read of `metrics.json`) instead of
+    re-opening `metrics.json` from disk a second time. The previous version
+    read `metrics.json` TWICE -- once via `load_run` for run identity/
+    trades, once here for the hash -- leaving a swap window: a file
+    replaced on disk between the two reads would stamp a hash from
+    DIFFERENT content than the identity/trades actually analysed. Callers
+    that never went through `load_run` (none today) get `None`, same
+    fail-soft contract as before.
+
+    Fail-soft to `None`, mirroring `run_backtest_nautilus.py::_sha256_file`
+    / `run_wfo_nautilus.py::_sha256_file`'s fail-soft-to-`None` contract --
+    a missing/unreadable/pre-Phase-4 source is not a reason to abort an
+    otherwise-completed robustness analysis. The downstream gate
+    (`SensitivityGate.evaluate`, `backend_nautilus/campaign/gates/
+    analysis_gates.py`) already refuses a `None`/absent hash via
+    `assert_content_bound` -- that refusal is the INTENDED fail-closed
+    behavior for an unbound artifact, not something this CLI works around.
+    """
+    if not isinstance(metrics, dict):
+        return None
+    value = metrics.get("strategy_yaml_sha256")
+    return value if isinstance(value, str) else None
+
+
 def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     """Parse CLI arguments. Accepts optional argv for test injection."""
     parser = argparse.ArgumentParser(
@@ -245,6 +286,24 @@ def main(argv: list[str] | None = None) -> int:
 
         output_path = args.output or os.path.join(args.input, "robustness.json")
         report_dict = dataclasses.asdict(report)
+        # Gap-fix (campaign-governance-layer, Phase 7 follow-up): content-bind
+        # hash for `SensitivityGate` (backend_nautilus/campaign/gates/
+        # analysis_gates.py), same field name/mechanism `wfo.json`/
+        # `scenarios.json` already use (design.md D-5) -- top-level here (not
+        # nested under a sub-block), matching exactly what
+        # `SensitivityGate.evaluate` already reads via
+        # `payload.get("strategy_yaml_sha256")`. This PROPAGATES the hash the
+        # source backtest already stamped into `metrics.json` (see
+        # `_strategy_yaml_sha256_from_metrics` docstring above) rather than
+        # re-hashing a YAML directly -- this CLI has no `--strategy`/
+        # `--strategies-dir` to hash from, only `--input`. Additive envelope
+        # key only, NOT a `RobustnessReport` dataclass field
+        # (`analysis/contracts.py` untouched, no `schema_version` bump) -- no
+        # stat/verdict math reads or depends on this field. `None`
+        # (metrics.json missing/unreadable/lacking the field -- an artifact
+        # predating Phase 4) keeps old artifacts, and any consumer that never
+        # reads this field, parsing unchanged.
+        report_dict["strategy_yaml_sha256"] = _strategy_yaml_sha256_from_metrics(inputs.metrics)
         with open(output_path, "w", encoding="utf-8") as fh:
             json.dump(report_dict, fh, indent=2, sort_keys=True, default=str)
 

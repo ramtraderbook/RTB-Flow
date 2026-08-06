@@ -186,7 +186,7 @@ OOS nuevo). Semántica en dos fases, ambas derivadas de datos, nunca de flags:
   sin métricas no filtra información al candidato congelado.
 
 Guard estructural adicional: todo gate de backtest in-sample (SMOKE, CRIBADO,
-REPLAY, WFO, SCENARIOS) valida vía
+REPLAY, WFO, SENSITIVITY, SCENARIOS) valida vía
 `store.assert_window_is_in_sample(campaign_id, from, to)` que la ventana del
 artefacto no solape `[oos_from, oos_to]` ⇒ `WindowOverlapsReservedOos`.
 Bypassear cualquiera de estas piezas requiere editar `store.py`.
@@ -233,10 +233,24 @@ deliberada: post-`MINTED` el bind es contra `campaign_candidates.yaml_sha256`
 del latency receipt), nunca una copia — mismo enforcement que
 `run_live_nautilus.py` Step 2b/2c.
 
-**Umbrales SENSITIVITY** (contrato abierto del proposal): seam
-`SensitivityThresholds` (dataclass frozen SIN defaults — bootstrap CI, MC
-p-value, DSR, PBO). No configurados ⇒ `ThresholdsNotConfigured` (el gate se
-rehúsa a correr; nunca inventa números). Valores a fijar con el owner en spec.
+**Umbrales SENSITIVITY** (Phase 7, calibración del seam — CERRADO):
+`SensitivityThresholds` (dataclass frozen SIN default — `dsr_min`). DSR es
+el ÚNICO criterio de gating, alineado con `DSR_MIN=0.6` de
+`frontend/src/utils/robustnessVerdict.ts::verdict()` — la política que el
+owner YA calibró y shippeó para el mismo propósito (Paso 6 Robustness UI,
+tras el root fix H4 que sacó PBO del veredicto por completo). No es un
+número nuevo inventado para este gate; un test dedicado
+(`backend_nautilus/tests/test_campaign_sensitivity_dsr_threshold.py`) parsea
+el fuente TS y falla si algún día diverge. `dsr_min=None` ⇒
+`ThresholdsNotConfigured` (el gate se rehúsa a correr; el caller sigue
+teniendo que declarar el valor explícitamente). Bootstrap CI / Monte Carlo
+p-value / PBO se degradaron de "criterio" a "diagnóstico" — se siguen
+registrando en `GateResult.details` (evidencia que el reporte/UI ya
+muestran) pero NUNCA gatean: PBO es `single_config_diagnostic` (no apto
+para gating, `stats/pbo.py`), el bootstrap CI es anti-conservador
+(resampling i.i.d. destruye autocorrelación, `stats/bootstrap.py` G3), y el
+Monte Carlo p-value permuta orden no valores (el Sharpe es invariante al
+orden, `stats/montecarlo.py`).
 **PAPER/TESTNET** (contrato abierto): clases `PaperParityGate` /
 `TestnetEvidenceGate` implementan el protocolo pero levantan
 `GateContractNotDefined` (fail-closed) hasta que la spec confirme la forma de
@@ -492,9 +506,12 @@ con o sin la capa).
 
 ## Open Questions
 
-- [ ] Valores concretos de `SensitivityThresholds` (bootstrap CI / MC p-value
-      / DSR / PBO) — a calibrar con el owner en fase spec; el seam es
-      fail-closed (`ThresholdsNotConfigured`) mientras tanto.
+- [x] Valor concreto de `SensitivityThresholds.dsr_min` — CERRADO en
+      Phase 7: alineado con `DSR_MIN=0.6` de `robustnessVerdict.ts` (política
+      ya calibrada y shippeada por el owner para el mismo propósito, no un
+      número nuevo). DSR es el único criterio de gating; bootstrap CI/MC
+      p-value/PBO quedaron como diagnósticos sin umbral. El seam sigue
+      fail-closed (`ThresholdsNotConfigured`) cuando `dsr_min` está ausente.
 - [ ] Forma exacta de consumo de `PAPER_PASSED` / `TESTNET_PASSED` (paridad
       paper + `mainnet_evidence.json`) — seam `GateContractNotDefined`
       fail-closed hasta la spec; P1–P4 no dependen.

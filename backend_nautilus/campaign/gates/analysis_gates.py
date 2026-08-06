@@ -13,7 +13,16 @@ Tres mecanismos DISTINTOS, cada uno el mas fiel disponible para su artefacto:
   (`SensitivityThresholds`, fail-closed cuando no configurado -- spec
   "Sensitivity Threshold Configuration Is Explicit, Fail-Closed When
   Unset"). `robustness.json` NO tiene mecanismo de discovery propio tampoco
-  -- `robustness_json_path` explicito del caller.
+  -- `robustness_json_path` explicito del caller. **Phase 7 (calibracion
+  del seam)**: DSR es el UNICO criterio de gating, alineado con `DSR_MIN`
+  de `frontend/src/utils/robustnessVerdict.ts` (0.6, la politica que el
+  owner ya calibro y shippeo para el mismo proposito) -- bootstrap CI,
+  Monte Carlo p-value y PBO se degradaron a diagnosticos-solo-lectura (ver
+  docstring de `SensitivityGate` para el porque de cada uno). Toma un
+  `CampaignStore` (Finding A, judgment day round 1 de fix) para validar
+  `robustness.json["run"]["date_from"/"date_to"]` contra la reserva OOS
+  via `store.assert_window_is_in_sample`, mismo guard que `WfoGate` ya
+  aplica a `wfo.json`.
 - **SCENARIOS**: reusa `backend_nautilus.live.robustness_gate.
   check_robustness_receipt` DIRECTO -- NUNCA una copia (design.md D-5:
   "la exact semantics de check_robustness_receipt, reused rather than
@@ -38,17 +47,28 @@ Tres mecanismos DISTINTOS, cada uno el mas fiel disponible para su artefacto:
   `generated_at` es SIEMPRE obligatorio (nunca cae a mtime), manteniendo
   este gate mas estricto que el original, nunca mas laxo.
 
-Contenido/frescura para WFO/SENSITIVITY: NINGUNO de los dos artefactos
-(`wfo.json`/`robustness.json`) estampa `strategy_yaml_sha256` HOY
-(verificado por grep -- cero matches sobre `backend_nautilus/analysis/`,
-`scripts/run_wfo_nautilus.py`, `scripts/run_robustness.py`). El content-bind
-de la spec ("Content-Binding Via strategy_yaml_sha256") aplicado tal cual
-implica que WFO_PASSED (downstream de MINTED) se rehusa SIEMPRE con
-`ContentMismatchError` contra artefactos reales de hoy -- misma limitacion
-conocida que `backtest_gates.py` documenta para CRIBADO/REPLAY/OOS. SCENARIOS
-y LATENCY NO tienen este problema: sus CLIs (`run_scenarios_nautilus.py`,
-`latency_stress_sweep.py`) YA estampan `meta.strategy_yaml_sha256`
-(verificado por grep).
+Contenido/frescura para WFO/SENSITIVITY: AMBOS artefactos estampan
+`strategy_yaml_sha256` top-level hoy (verificado por grep), pero por dos
+mecanismos DISTINTOS. `wfo.json` (desde la Fase 4/Driver, `scripts/
+run_wfo_nautilus.py::main`) hashea directo el YAML resuelto de
+`--strategies-dir` al momento de carga -- mismo mecanismo que
+`scenarios.json`'s `meta.strategy_yaml_sha256`. `robustness.json` (gap-fix
+posterior a Phase 7, `scripts/run_robustness.py::
+_strategy_yaml_sha256_from_metrics`) NO hashea un YAML propio -- esta CLI
+solo toma `--input <results dir>`, sin `--strategy`/`--strategies-dir` --
+en cambio PROPAGA el hash que el backtest fuente ya estampo en su propio
+`metrics.json` al cargar la estrategia (`run_backtest_nautilus.py::
+_save_outputs`), que es mas fiel que re-hashear un YAML que pudo cambiar
+en disco desde entonces. Un artefacto viejo (`wfo.json` pre-Fase-4,
+`robustness.json` pre-este-fix, o cuyo `metrics.json` fuente carece del
+campo -- p.ej. tambien pre-Fase-4) sigue estampando `None`/ausente --
+`assert_content_bound` lo rehusa con `ContentMismatchError`, el
+comportamiento fail-closed INTENCIONAL para un artefacto sin bindear,
+misma limitacion conocida que `backtest_gates.py` documenta para
+CRIBADO/REPLAY/OOS contra artefactos que predatan su propio stamp.
+SCENARIOS y LATENCY siguen su propio mecanismo: sus CLIs
+(`run_scenarios_nautilus.py`, `latency_stress_sweep.py`) estampan
+`meta.strategy_yaml_sha256` (verificado por grep).
 
 REGLA DE IMPORTS: `contracts`, `errors`, `gates.base`, `store` (mismo
 precedente documentado en `backtest_gates.py`),
@@ -65,6 +85,7 @@ paquete."""
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -228,64 +249,155 @@ class WfoGate:
 # ---------------------------------------------------------------------
 
 
+# DSR es el UNICO criterio de gating de `SENSITIVITY_PASSED` (Phase 7,
+# calibracion del seam). Valor ALINEADO con `DSR_MIN` de
+# `frontend/src/utils/robustnessVerdict.ts` -- NO es un numero inventado
+# para este gate: el owner ya calibro y shippeo ese umbral para el mismo
+# proposito (veredicto de robustez Familia A) en el Paso 6 Robustness UI, y
+# ese modulo documenta la evidencia empirica de por que 0.6 es el punto de
+# corte (`H4 (HIGH, fix R2, root fix)` en su docstring). Este gate reusa
+# ESE valor en vez de inventar uno nuevo, y lo mantiene sincronizado via
+# `backend_nautilus/tests/test_campaign_sensitivity_dsr_threshold.py`, que
+# parsea el fuente TypeScript y compara byte a byte con esta constante --
+# si algun dia divergen, ese test falla (nunca un drift silencioso entre
+# las dos superficies).
+DSR_MIN = 0.6
+
+
 @dataclass(frozen=True)
 class SensitivityThresholds:
-    """Configuracion EXPLICITA de los cuatro criterios de `SENSITIVITY_
-    PASSED` (spec "Sensitivity Threshold Configuration Is Explicit,
-    Fail-Closed When Unset"). SIN defaults -- construirla exige que el
-    caller declare los cuatro valores explicitamente, aunque el TIPO
-    permite `None` para representar "este criterio en particular quedo sin
-    configurar" (spec, escenario "Partially-configured thresholds refuse
-    rather than skip" -- un objeto con AL MENOS un campo `None` sigue
-    siendo detectable y rehusado por `SensitivityGate`, no silenciosamente
-    saltea ese criterio).
+    """Configuracion EXPLICITA del UNICO criterio de gating de
+    `SENSITIVITY_PASSED` (spec "Sensitivity Threshold Configuration Is
+    Explicit, Fail-Closed When Unset", actualizada en Phase 7 -- calibracion
+    del seam). SIN default -- construirla exige que el caller declare
+    `dsr_min` explicitamente (tipicamente `SensitivityThresholds(dsr_min=
+    DSR_MIN)`, reusando la constante de este modulo), aunque el TIPO
+    permite `None` para representar "sin configurar" (spec, escenario
+    "Missing threshold configuration refuses to render a verdict" --
+    `dsr_min=None` sigue siendo detectable y rehusado por `SensitivityGate`,
+    nunca un default silencioso que deje pasar un gate no configurado).
 
-    NUNCA se hardcodean valores numericos en este modulo (regla del launch
-    prompt: "DO NOT INVENT NUMERIC THRESHOLDS") -- el owner los calibra
-    fuera de este slice (design.md Open Questions)."""
+    Phase 7 (calibracion, launch prompt "THE DECISION IS ALREADY MADE BY
+    THE PROJECT"): DSR es ahora el UNICO criterio de gating -- bootstrap CI,
+    Monte Carlo p-value y PBO se degradaron de "criterio" a "diagnostico"
+    (ver docstring de `SensitivityGate` mas abajo para el porque de cada
+    uno, citando el modulo `stats/*` que lo prueba). Este dataclass YA NO
+    trae `bootstrap_pnl_ci_low_min`/`mc_p_value_max`/`pbo_max` -- esos tres
+    nunca tuvieron un umbral calibrado (el proposal los dejaba abiertos) y
+    ahora nunca lo necesitan, porque no gatean."""
 
-    bootstrap_pnl_ci_low_min: float | None
-    mc_p_value_max: float | None
     dsr_min: float | None
-    pbo_max: float | None
 
 
 def _thresholds_incomplete(t: "SensitivityThresholds") -> bool:
-    return None in (
-        t.bootstrap_pnl_ci_low_min,
-        t.mc_p_value_max,
-        t.dsr_min,
-        t.pbo_max,
-    )
+    return t.dsr_min is None
+
+
+def _diagnostic_entry(value: Any, *, reason: str) -> dict[str, Any]:
+    """Entrada de `details["criteria"]` para un criterio DEGRADADO a
+    diagnostico (Phase 7) -- nunca participa de `any_failed`/
+    `any_inconclusive`. `status` es SIEMPRE el literal `"DIAGNOSTIC"`
+    (nunca PASS/FAIL/INCONCLUSIVE) para que `reporting.py::_recompute_
+    verdict` pueda distinguir estructuralmente "esto no gatea" de "esto
+    gateo y esta es su conclusion", sin tener que leer `reason`."""
+
+    return {"status": "DIAGNOSTIC", "value": value, "reason": reason}
+
+
+_BOOTSTRAP_NOT_GATING_REASON = (
+    "bootstrap CI is anti-conservative: i.i.d. resampling destroys serial "
+    "autocorrelation, so the interval is narrower than reality (see "
+    "stats/bootstrap.py G3) -- diagnostic only, never a gate input"
+)
+_MC_NOT_GATING_REASON = (
+    "Monte Carlo p_value permutes trade ORDER, not values; Sharpe is "
+    "order-invariant, so the headline figure is about max-drawdown path "
+    "shape, not about whether an edge exists (see stats/montecarlo.py) -- "
+    "diagnostic only, never a gate input"
+)
+_PBO_NOT_GATING_REASON = (
+    "PBO here is a single_config_diagnostic (IS/OOS Sharpe degradation "
+    "proxy over ONE strategy), not Bailey CSCV PBO -- proven empirically to "
+    "swing 0->1 purely by changing which anchor block is used, std~0.16-0.34 "
+    "depending on the sub-sampling scheme (see stats/pbo.py); a trustworthy "
+    "PBO needs the optimizer's multi-config trial matrix (Familia B / "
+    "Bailey CSCV) -- diagnostic only, never a gate input"
+)
 
 
 class SensitivityGate:
     """`SENSITIVITY_PASSED` (spec, requerimiento dedicado): `robustness.json`
     NO trae un campo de veredicto propio (exploration.md § A) -- este gate
-    DEFINE la logica de veredicto sobre los umbrales configurados
-    (`SensitivityThresholds`), evaluados contra las estadisticas YA
-    calculadas por Familia A (`bootstrap.pnl_ci_low`, `montecarlo.p_value`,
-    `overfit_stats.dsr`, `overfit_stats.pbo`).
+    DEFINE la logica de veredicto sobre el umbral configurado
+    (`SensitivityThresholds.dsr_min`), evaluado contra la estadistica YA
+    calculada por Familia A (`overfit_stats.dsr`).
 
-    Umbrales ausentes o incompletos -> `ThresholdsNotConfigured` (spec,
-    escenarios "Missing threshold configuration refuses to render a
-    verdict" / "Partially-configured thresholds refuse rather than skip") --
-    el gate se rehusa ANTES de leer el artefacto. `robustness.json` NUNCA
-    estampa `strategy_yaml_sha256` (verificado por grep) -- mismo
-    fail-closed seam que WFO/backtest_gates.py para gates downstream de
-    MINTED (documentado en el docstring de modulo).
+    Phase 7 (calibracion del seam, launch prompt "THE DECISION IS ALREADY
+    MADE BY THE PROJECT" -- alinear con la politica YA shippeada, no
+    inventar una nueva): DSR es el UNICO criterio de gating, mismo criterio
+    y misma direccion de comparacion que `frontend/src/utils/
+    robustnessVerdict.ts::verdict()` (`PASS` sii `dsr > DSR_MIN`,
+    ESTRICTAMENTE mayor -- el propio umbral NO pasa, mismo limite que la UI
+    documenta). Los otros tres campos que `robustness.json` expone
+    (`bootstrap.pnl_ci_low`, `montecarlo.p_value`, `overfit_stats.pbo`) se
+    siguen registrando en `details["criteria"]` como evidencia (el reporte y
+    la UI ya los muestran), pero como DIAGNOSTICOS -- nunca deciden
+    PASS/FAIL/INCONCLUSIVE:
 
-    Cada criterio se evalua INDEPENDIENTEMENTE: si la estadistica
-    subyacente esta ausente en el artefacto (el analisis correspondiente no
-    corrio, `runner.run(analyses=...)` la excluyo), ese criterio en
-    particular es `INCONCLUSIVE` -- distinto de "umbral no configurado"
-    (eso rehusa el gate ENTERO antes de llegar aca). Un `FAIL` en
-    CUALQUIER criterio configurado domina sobre cualquier `INCONCLUSIVE`;
-    el veredicto es `PASS` solo si los cuatro criterios pasan su umbral."""
+    - **PBO** (`overfit_stats.pbo`): `pbo_status="single_config_diagnostic"`
+      (ver `stats/pbo.py`) -- NO es la probabilidad Bailey CSCV completa,
+      es un proxy de degradacion IS->OOS de UNA sola configuracion, probado
+      empiricamente en el modulo a oscilar 0->1 solo por cambiar el bloque
+      ancla del sub-muestreo. Un PBO confiable necesita la matriz de
+      trials del optimizador (Familia B), que este seam no tiene. Esta fue
+      la razon RAIZ (H4) por la que el frontend ya la saco del veredicto.
+    - **Bootstrap CI** (`bootstrap.pnl_ci_low`): resampling i.i.d. destruye
+      la autocorrelacion serial de los trades -- el intervalo resultante es
+      ANTI-CONSERVADOR (mas angosto que la incertidumbre real), documentado
+      en `stats/bootstrap.py` G3.
+    - **Monte Carlo p-value** (`montecarlo.p_value`): permuta el ORDEN de
+      los trades, no sus valores -- el Sharpe es invariante al orden, asi
+      que el p-value headline mide la forma del path de max-drawdown, no
+      si existe un edge real (`stats/montecarlo.py`).
+
+    Umbral ausente o incompleto (`dsr_min is None`) -> `ThresholdsNot
+    Configured` (spec, escenario "Missing threshold configuration refuses
+    to render a verdict") -- el gate se rehusa ANTES de leer el artefacto,
+    igual que antes de Phase 7. `robustness.json` estampa `strategy_
+    yaml_sha256` desde el gap-fix posterior a Phase 7 (`scripts/
+    run_robustness.py::_strategy_yaml_sha256_from_metrics`, propaga el hash
+    del `metrics.json` fuente -- ver docstring de modulo); un artefacto
+    generado ANTES de ese fix, o cuyo `metrics.json` fuente carece del
+    campo, sigue sin el hash -- mismo fail-closed seam que WFO/
+    backtest_gates.py para gates downstream de MINTED contra artefactos
+    viejos (documentado en el docstring de modulo).
+
+    Guard de ventana (Finding A, judgment day round 1 de fix -- WARNING):
+    este gate toma un `CampaignStore` y valida `robustness.json["run"]
+    ["date_from"/"date_to"]` contra la reserva OOS de la campana via
+    `store.assert_window_is_in_sample`, ANTES de derivar cualquier
+    veredicto -- mismo guard que `WfoGate` ya aplica a `wfo.json`. Antes de
+    este fix, `SensitivityGate` no tomaba store y nunca llamaba ese guard:
+    un `robustness.json` calculado sobre un backtest que solapaba la
+    ventana OOS reservada podia rendir un PASS con datos reservados,
+    derrotando la disciplina de una sola mirada -- inalcanzable hasta el
+    gap-fix de `strategy_yaml_sha256` en `scripts/run_robustness.py`
+    (antes de ese fix, el content-bind ya rehusaba TODO `robustness.json`
+    real), y activado por ese mismo fix.
+
+    DSR ausente/`None`/NaN/no-numerico (p.ej. `n_trades < 3`, ver
+    `stats/dsr.py`'s honest floor) -> `INCONCLUSIVE`, NUNCA `FAIL` -- un
+    candidato cuyo DSR es incomputable no se rechaza terminalmente, mismo
+    tratamiento que `robustnessVerdict.ts`'s `INSUFFICIENT` y la regla
+    propia de la capa de campana de que INCONCLUSIVE nunca causa una
+    transicion."""
 
     gate_id = "sensitivity"
 
-    def __init__(self, thresholds: SensitivityThresholds | None) -> None:
+    def __init__(
+        self, store: CampaignStore, thresholds: SensitivityThresholds | None
+    ) -> None:
+        self._store = store
         self._thresholds = thresholds
 
     def evaluate(self, ctx: GateContext, *, robustness_json_path: str) -> GateResult:
@@ -317,71 +429,73 @@ class SensitivityGate:
             expected_yaml_sha256=ctx.minted_yaml_sha256,
         )
 
+        # Guard de ventana (Finding A, judgment day round 1 de fix --
+        # WARNING): `robustness.json["run"]` (`RunIdentity`, via
+        # `dataclasses.asdict(report)` en `scripts/run_robustness.py`)
+        # declara `date_from`/`date_to` -- la ventana de backtest que el
+        # artefacto en verdad corrio. Antes de derivar CUALQUIER veredicto,
+        # este gate la valida contra la reserva OOS congelada de la
+        # campana, mismo guard que `WfoGate.evaluate` ya aplica a
+        # `wfo.json` (spec `campaign-oos-onelook`, escenario "Every
+        # WFO/robustness/scenario fold stays within the IS window"). Un
+        # `run` ausente/mal formado se rehusa fail-closed via
+        # `assert_window_is_in_sample` (que no asume "sin overlap" ante una
+        # ventana no legible).
+        run = payload.get("run")
+        run_from = run.get("date_from") if isinstance(run, dict) else None
+        run_to = run.get("date_to") if isinstance(run, dict) else None
+        self._store.assert_window_is_in_sample(
+            campaign_id=ctx.campaign_id,
+            window_from=run_from,
+            window_to=run_to,
+        )
+
         criteria: dict[str, Any] = {}
-        any_failed = False
-        any_inconclusive = False
-
-        bootstrap = payload.get("bootstrap")
-        pnl_ci_low = bootstrap.get("pnl_ci_low") if isinstance(bootstrap, dict) else None
-        if not isinstance(pnl_ci_low, (int, float)):
-            criteria["bootstrap_pnl_ci_low"] = {"status": "INCONCLUSIVE", "value": pnl_ci_low}
-            any_inconclusive = True
-        else:
-            passed = pnl_ci_low >= t.bootstrap_pnl_ci_low_min
-            criteria["bootstrap_pnl_ci_low"] = {
-                "status": "PASS" if passed else "FAIL",
-                "value": pnl_ci_low,
-                "bound": t.bootstrap_pnl_ci_low_min,
-            }
-            any_failed = any_failed or not passed
-
-        montecarlo = payload.get("montecarlo")
-        p_value = montecarlo.get("p_value") if isinstance(montecarlo, dict) else None
-        if not isinstance(p_value, (int, float)):
-            criteria["mc_p_value"] = {"status": "INCONCLUSIVE", "value": p_value}
-            any_inconclusive = True
-        else:
-            passed = p_value <= t.mc_p_value_max
-            criteria["mc_p_value"] = {
-                "status": "PASS" if passed else "FAIL",
-                "value": p_value,
-                "bound": t.mc_p_value_max,
-            }
-            any_failed = any_failed or not passed
 
         overfit = payload.get("overfit_stats")
         dsr = overfit.get("dsr") if isinstance(overfit, dict) else None
-        if not isinstance(dsr, (int, float)):
+        # Finding G (judgment day round 1 de fix -- SUGGESTION): `bool` es
+        # subclase de `int` en Python, asi que `isinstance(True, (int,
+        # float))` es `True` -- un `dsr` JSON `true`/`false` (nunca
+        # producido por `OverfitStats.dsr: float | None`, pero el contrato
+        # de este gate documenta "no-numerico -> INCONCLUSIVE" en terminos
+        # literales) gateaba como numerico (`True > 0.6` -> PASS) en vez de
+        # rehusarse. `bool` se excluye explicitamente para que el contrato
+        # sea literal, aunque sea inalcanzable con artefactos genuinos.
+        dsr_numeric = (
+            isinstance(dsr, (int, float))
+            and not isinstance(dsr, bool)
+            and not (isinstance(dsr, float) and math.isnan(dsr))
+        )
+        if not dsr_numeric:
             criteria["dsr"] = {"status": "INCONCLUSIVE", "value": dsr}
-            any_inconclusive = True
+            verdict = Verdict.INCONCLUSIVE
         else:
-            passed = dsr >= t.dsr_min
+            # Misma direccion de comparacion y mismo umbral que
+            # `robustnessVerdict.ts::verdict()`: PASS sii `dsr > dsr_min`
+            # (ESTRICTAMENTE mayor -- el propio umbral cae en REJECT).
+            passed = dsr > t.dsr_min
             criteria["dsr"] = {
                 "status": "PASS" if passed else "FAIL",
                 "value": dsr,
                 "bound": t.dsr_min,
             }
-            any_failed = any_failed or not passed
+            verdict = Verdict.PASS if passed else Verdict.FAIL
+
+        # Diagnosticos (Phase 7) -- se registran siempre que el artefacto
+        # los traiga, pero NUNCA participan del veredicto de arriba.
+        bootstrap = payload.get("bootstrap")
+        pnl_ci_low = bootstrap.get("pnl_ci_low") if isinstance(bootstrap, dict) else None
+        criteria["bootstrap_pnl_ci_low"] = _diagnostic_entry(
+            pnl_ci_low, reason=_BOOTSTRAP_NOT_GATING_REASON
+        )
+
+        montecarlo = payload.get("montecarlo")
+        p_value = montecarlo.get("p_value") if isinstance(montecarlo, dict) else None
+        criteria["mc_p_value"] = _diagnostic_entry(p_value, reason=_MC_NOT_GATING_REASON)
 
         pbo = overfit.get("pbo") if isinstance(overfit, dict) else None
-        if not isinstance(pbo, (int, float)):
-            criteria["pbo"] = {"status": "INCONCLUSIVE", "value": pbo}
-            any_inconclusive = True
-        else:
-            passed = pbo <= t.pbo_max
-            criteria["pbo"] = {
-                "status": "PASS" if passed else "FAIL",
-                "value": pbo,
-                "bound": t.pbo_max,
-            }
-            any_failed = any_failed or not passed
-
-        if any_failed:
-            verdict = Verdict.FAIL
-        elif any_inconclusive:
-            verdict = Verdict.INCONCLUSIVE
-        else:
-            verdict = Verdict.PASS
+        criteria["pbo"] = _diagnostic_entry(pbo, reason=_PBO_NOT_GATING_REASON)
 
         return GateResult(
             gate_id=self.gate_id,

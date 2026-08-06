@@ -286,8 +286,11 @@ def test_consistent_evidence_renders_without_refusal(tmp_path):
         ("oos", {"result_class": "VALIDATED"}, Verdict.PASS),
         ("wfo", {"wfo_verdict": "PASS", "accept_warning_opt_in": False}, Verdict.PASS),
         (
+            # Phase 7: DSR is the sole gating criterion; `pbo` is a
+            # diagnostic-only entry (status="DIAGNOSTIC") that must NOT
+            # affect the recomputed verdict.
             "sensitivity",
-            {"criteria": {"dsr": {"status": "PASS"}, "pbo": {"status": "PASS"}}},
+            {"criteria": {"dsr": {"status": "PASS"}, "pbo": {"status": "DIAGNOSTIC"}}},
             Verdict.PASS,
         ),
         ("scenarios", {"accept_caution_opt_in": False}, Verdict.PASS),
@@ -693,6 +696,43 @@ def test_sensitivity_garbage_criterion_status_refuses(tmp_path):
     _insert_gate_result(
         db_path, campaign_id="camp1", candidate_id="cand1", gate_id="sensitivity",
         verdict="PASS", details={"criteria": {"dsr": {"status": "GARBAGE"}}},
+    )
+
+    with pytest.raises(ReportIntegrityError):
+        build_candidate_status_report(store, campaign_id="camp1", candidate_id="cand1")
+
+
+def test_sensitivity_diagnostic_masquerading_as_gating_status_refuses(tmp_path):
+    """Phase 7: a diagnostic entry (`bootstrap_pnl_ci_low`/`mc_p_value`/
+    `pbo`) whose persisted `status` is anything other than `"DIAGNOSTIC"`
+    is corrupted evidence -- `SensitivityGate` never stamps any other
+    value there, so a row claiming `pbo.status="FAIL"` cannot legitimately
+    exist and must refuse rather than silently ignore it."""
+    db_path, store = _make_store(tmp_path)
+    _seed_campaign(db_path, "camp1")
+    _seed_candidate_at(db_path, "camp1", "cand1", CampaignState.MINTED.value)
+    _insert_gate_result(
+        db_path, campaign_id="camp1", candidate_id="cand1", gate_id="sensitivity",
+        verdict="PASS",
+        details={"criteria": {"dsr": {"status": "PASS"}, "pbo": {"status": "FAIL"}}},
+    )
+
+    with pytest.raises(ReportIntegrityError):
+        build_candidate_status_report(store, campaign_id="camp1", candidate_id="cand1")
+
+
+def test_sensitivity_missing_dsr_criterion_refuses(tmp_path):
+    """Phase 7: `criteria` present but without a `dsr` key at all (e.g. an
+    evidence row from a pre-Phase-7 shape, or a hand-edited one) is
+    corrupted evidence -- `SensitivityGate` always stamps `dsr` (it is the
+    sole gating criterion), so its absence can never be legitimate."""
+    db_path, store = _make_store(tmp_path)
+    _seed_campaign(db_path, "camp1")
+    _seed_candidate_at(db_path, "camp1", "cand1", CampaignState.MINTED.value)
+    _insert_gate_result(
+        db_path, campaign_id="camp1", candidate_id="cand1", gate_id="sensitivity",
+        verdict="PASS",
+        details={"criteria": {"pbo": {"status": "DIAGNOSTIC", "value": 0.2}}},
     )
 
     with pytest.raises(ReportIntegrityError):

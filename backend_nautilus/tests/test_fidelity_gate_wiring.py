@@ -29,6 +29,7 @@ FIDELITY_CRITICAL_FILES = (
     "backend_nautilus/tests/test_backtest_determinism.py",
     "backend_nautilus/tests/test_coverage_matrix.py",
     "backend_nautilus/tests/test_indicator_liveness.py",
+    "backend_nautilus/tests/test_campaign_sensitivity_dsr_threshold.py",
 )
 
 

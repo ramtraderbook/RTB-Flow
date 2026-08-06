@@ -732,7 +732,7 @@ class CampaignDriver:
                 "de banda -- ese CLI no fue verificado en este slice (ver "
                 "docstring de modulo, 'Alcance explicito')"
             )
-        gate = SensitivityGate(stage_inputs.sensitivity_thresholds)
+        gate = SensitivityGate(self._store, stage_inputs.sensitivity_thresholds)
         return gate.evaluate(ctx, robustness_json_path=stage_inputs.robustness_json_path)
 
     def _evaluate_scenarios(self, ctx: GateContext, stage_inputs: StageInputs) -> GateResult:

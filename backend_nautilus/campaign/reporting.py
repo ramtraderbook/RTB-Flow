@@ -362,13 +362,35 @@ def _recompute_verdict(
         )
 
     if gate_id == "sensitivity":
-        # SensitivityGate.evaluate(): `any_failed -> FAIL; elif
-        # any_inconclusive -> INCONCLUSIVE; else PASS`, sobre el `status`
-        # per-criterio YA computado y persistido en `details["criteria"]`
-        # -- este recompute NO necesita los umbrales numericos originales
-        # (`SensitivityThresholds`): el status PASS/FAIL/INCONCLUSIVE por
-        # criterio es exactamente el agregado per-item que se esta
-        # re-verificando, ya congelado en la evidencia.
+        # SensitivityGate.evaluate() (Phase 7, calibracion del seam): DSR es
+        # el UNICO criterio de gating -- el veredicto se re-deriva
+        # EXCLUSIVAMENTE de `details["criteria"]["dsr"]["status"]`, mismo
+        # agregado que el gate ya computo y persistio. Los otros tres
+        # criterios (`bootstrap_pnl_ci_low`/`mc_p_value`/`pbo`) son
+        # DIAGNOSTICOS -- `SensitivityGate` SIEMPRE los estampa con
+        # `status="DIAGNOSTIC"` (nunca PASS/FAIL/INCONCLUSIVE), asi que
+        # cualquier otro valor en esas tres claves es evidencia corrupta
+        # (edicion fuera de banda intentando hacer pasar un diagnostico
+        # como si hubiera gateado), no un caso legitimo.
+        #
+        # Compatibilidad (Finding D, judgment day round 1 de fix --
+        # WARNING): este contrato es un CAMBIO DE FORMA respecto del
+        # esquema pre-Phase-7 de cuatro criterios (donde
+        # `bootstrap_pnl_ci_low`/`mc_p_value`/`pbo` cargaban su PROPIO
+        # status PASS/FAIL, no `"DIAGNOSTIC"`), asi que una fila
+        # persistida CON esa forma vieja se rehusaria aca. Verificado:
+        # las tablas de la capa de campana (`store.py::ensure_schema`)
+        # se crearon INTEGRAMENTE dentro de este mismo cambio
+        # (`campaign-governance-layer`), que nunca se desplego a
+        # produccion, y ningun `*.db` de este repositorio contiene una
+        # tabla `campaign_gate_results` -- no puede existir ninguna fila
+        # `sensitivity` pre-Phase-7 persistida en ningun lado. Es una
+        # ruptura de compatibilidad SIN datos posiblemente afectados, no
+        # un defecto -- pero se declara aca en vez de asumirse (ver
+        # `openspec/changes/campaign-governance-layer/specs/
+        # campaign-gate-contract/spec.md`, nota bajo "Refusal To Render
+        # When A Persisted Aggregate Disagrees With The Recorded
+        # Verdict").
         criteria = details.get("criteria")
         if not isinstance(criteria, Mapping) or not criteria:
             raise ReportIntegrityError(
@@ -377,26 +399,44 @@ def _recompute_verdict(
                 f"rehusado, SensitivityGate siempre estampa un mapping no "
                 f"vacio"
             )
-        statuses: list[Any] = []
-        for criterion in criteria.values():
-            if not isinstance(criterion, Mapping):
+        dsr_entry = criteria.get("dsr")
+        if not isinstance(dsr_entry, Mapping):
+            raise ReportIntegrityError(
+                f"candidate_id={candidate_id!r} gate_id={gate_id!r}: "
+                f"'criteria[\"dsr\"]' ausente o no es un mapping -- "
+                f"rehusado, SensitivityGate siempre lo estampa (es el "
+                f"UNICO criterio de gating desde Phase 7)"
+            )
+        for diagnostic_key in ("bootstrap_pnl_ci_low", "mc_p_value", "pbo"):
+            diagnostic_entry = criteria.get(diagnostic_key)
+            if diagnostic_entry is None:
+                continue
+            if not isinstance(diagnostic_entry, Mapping):
                 raise ReportIntegrityError(
                     f"candidate_id={candidate_id!r} gate_id={gate_id!r}: "
-                    f"un criterio de 'criteria' no es un mapping -- "
-                    f"rehusado, evidencia corrupta"
+                    f"'criteria[{diagnostic_key!r}]' presente pero no es un "
+                    f"mapping -- rehusado, evidencia corrupta"
                 )
-            statuses.append(criterion.get("status"))
-        if any(status == "FAIL" for status in statuses):
-            return Verdict.FAIL
-        if any(status == "INCONCLUSIVE" for status in statuses):
-            return Verdict.INCONCLUSIVE
-        if all(status == "PASS" for status in statuses):
+            if diagnostic_entry.get("status") != "DIAGNOSTIC":
+                raise ReportIntegrityError(
+                    f"candidate_id={candidate_id!r} gate_id={gate_id!r}: "
+                    f"'criteria[{diagnostic_key!r}][\"status\"]' "
+                    f"({diagnostic_entry.get('status')!r}) no es "
+                    f"'DIAGNOSTIC' -- rehusado, SensitivityGate nunca deja "
+                    f"que este criterio gatee desde Phase 7"
+                )
+        dsr_status = dsr_entry.get("status")
+        if dsr_status == "PASS":
             return Verdict.PASS
+        if dsr_status == "FAIL":
+            return Verdict.FAIL
+        if dsr_status == "INCONCLUSIVE":
+            return Verdict.INCONCLUSIVE
         raise ReportIntegrityError(
-            f"candidate_id={candidate_id!r} gate_id={gate_id!r}: al menos "
-            f"un 'status' de 'criteria' no es PASS/FAIL/INCONCLUSIVE "
-            f"({statuses!r}) -- rehusado, SensitivityGate nunca persiste "
-            f"ningun otro valor"
+            f"candidate_id={candidate_id!r} gate_id={gate_id!r}: "
+            f"'criteria[\"dsr\"][\"status\"]' ({dsr_status!r}) no es "
+            f"PASS/FAIL/INCONCLUSIVE -- rehusado, SensitivityGate nunca "
+            f"persiste ningun otro valor para 'dsr'"
         )
 
     if gate_id == "scenarios":

@@ -217,8 +217,159 @@ the 48 new tests across 7 new test files — zero regressions). Focused run
 **48 passed**, 7 test files. `npx tsc --noEmit` → clean, zero type errors.
 `npm run build` was NEVER run (hard rule).
 
+## Phase 7: Calibrate the `SENSITIVITY_PASSED` Threshold Seam
+
+Aligns `SensitivityGate` with the project's ALREADY-shipped promotion
+policy instead of inventing a new number: `frontend/src/utils/
+robustnessVerdict.ts::verdict()` gates the Paso 6 Robustness UI on DSR
+alone (`DSR_MIN=0.6`) — a prior Judgment Day root fix (H4) removed PBO from
+that verdict entirely, proving empirically (see `stats/pbo.py`) that a
+single-config PBO is not fit for gating. This phase closes the Open
+Question left by Phase 3/design.md's `SensitivityThresholds` seam.
+
+- [x] 7.1 `backend_nautilus/campaign/gates/analysis_gates.py`: added module
+      constant `DSR_MIN = 0.6` (aligned with the frontend, not a new
+      number); collapsed `SensitivityThresholds` to a single `dsr_min:
+      float | None` field (`_thresholds_incomplete` now checks only that);
+      `SensitivityGate.evaluate()` rewritten so DSR is the sole gating
+      criterion (`PASS` iff `dsr > dsr_min`, strictly greater, matching the
+      frontend's boundary — the threshold itself is `FAIL`; DSR
+      absent/`None`/NaN/non-numeric is `INCONCLUSIVE`, never `FAIL`).
+      Bootstrap CI / Monte Carlo p-value / PBO are still read from
+      `robustness.json` and recorded in `details["criteria"]` as
+      `status="DIAGNOSTIC"` entries (with an inline `reason` citing
+      `stats/bootstrap.py` G3, `stats/montecarlo.py`, and `stats/pbo.py`
+      respectively) — they never contribute to `any_failed`/
+      `any_inconclusive`.
+- [x] 7.2 `backend_nautilus/campaign/errors.py`: updated
+      `ThresholdsNotConfigured`'s docstring to describe the single-criterion
+      (DSR-only) fail-closed contract instead of the retired four-criteria
+      one.
+- [x] 7.3 `backend_nautilus/campaign/reporting.py`: `_recompute_verdict`'s
+      `"sensitivity"` branch rewritten to re-derive the verdict EXCLUSIVELY
+      from `details["criteria"]["dsr"]["status"]`; a missing `dsr` entry, or
+      any diagnostic entry (`bootstrap_pnl_ci_low`/`mc_p_value`/`pbo`)
+      persisted with a `status` other than the literal `"DIAGNOSTIC"`, is
+      now refused as corrupted evidence (`ReportIntegrityError`) rather than
+      silently accepted or allowed to influence the recomputed verdict.
+- [x] 7.4 Drift guard test — new file
+      `backend_nautilus/tests/test_campaign_sensitivity_dsr_threshold.py`:
+      parses `frontend/src/utils/robustnessVerdict.ts` for its
+      `export const DSR_MIN = <num>` literal and asserts equality against
+      the backend constant. Placed in `backend_nautilus/tests/` (NOT
+      `backend/tests/`) to match the existing convention already
+      established by every other `test_campaign_*.py` file in this
+      package — the whole campaign suite already lives outside
+      `pytest.ini`'s default `testpaths = backend/tests` scope and is
+      invoked explicitly (see Test Commands below).
+- [x] 7.5 Updated tests: `test_campaign_gate_verdicts.py::TestSensitivityGate`
+      rewritten for the single-criterion contract (boundary test for
+      `dsr == dsr_min` → `FAIL`; a test proving a failing-looking
+      bootstrap/MC/PBO reading never dominates a passing DSR; NaN-DSR →
+      `INCONCLUSIVE`); `test_campaign_driver.py`'s two `SensitivityThresholds(
+      ...)` call sites collapsed to `SensitivityThresholds(dsr_min=DSR_MIN)`;
+      `test_campaign_reporting.py` updated to use `status="DIAGNOSTIC"` for
+      non-gating criteria and two new tests added (a diagnostic entry
+      masquerading as a gating status refuses; a missing `dsr` key refuses).
+- [x] 7.6 Spec (`openspec/changes/campaign-governance-layer/specs/
+      campaign-gate-contract/spec.md`) and `design.md` rewritten to describe
+      the real, now-implemented policy — one gate (DSR) + three diagnostics,
+      citing the empirical PBO/bootstrap/Monte Carlo findings — instead of
+      the retired four-criteria description. `design.md`'s Open Questions
+      entry for `SensitivityThresholds` marked `[x]` closed.
+- [x] 7.7 `CLAUDE.md`'s campaign pointer bullet rewritten: no longer claims
+      `SENSITIVITY_PASSED` is uncalibrated/inert — states the DSR-only
+      policy, its provenance, and the drift-guard test. The `PAPER_PASSED`/
+      `TESTNET_PASSED` seam disclosure is unchanged (still genuinely open).
+- [x] 7.8 Independent verification: generated a REAL `robustness.json` from
+      `results/engine_test/et_a_nautilus/` via `scripts/run_robustness.py`
+      (`--n-trials 2`, the CLI's honest floor — disclosed as illustrative,
+      not a claim about a real optimizer trial count, since this fixture
+      is a single-strategy screening run, not a multi-config search).
+      Observed `overfit_stats.dsr = 7.016522363123556e-10` (52 trades,
+      `n_trials=2`) — a genuinely computable, near-zero DSR, NOT an
+      incomputable/insufficient-data case. Hand-verified against
+      `SensitivityGate.evaluate()` (bypassing the known, pre-existing
+      `strategy_yaml_sha256` content-bind gap that `robustness.json` shares
+      with `wfo.json` — documented at the top of `analysis_gates.py`, not a
+      Phase 7 regression) → `Verdict.FAIL`, `criteria.dsr = {"status":
+      "FAIL", "value": 7.016522363123556e-10, "bound": 0.6}`, with
+      `bootstrap_pnl_ci_low`/`mc_p_value`/`pbo` all correctly stamped
+      `status="DIAGNOSTIC"`. Cross-checked by hand against
+      `robustnessVerdict.ts::verdict()`'s own rule for the identical value
+      (`dsr` not null/NaN, `7.02e-10 > 0.6` is `False` → `REJECT`) — agrees
+      with the gate's `FAIL`. No passing case was fabricated.
+
+**Files changed**: `backend_nautilus/campaign/gates/analysis_gates.py`,
+`backend_nautilus/campaign/errors.py`, `backend_nautilus/campaign/reporting.py`,
+`backend_nautilus/tests/test_campaign_sensitivity_dsr_threshold.py` (new),
+`backend_nautilus/tests/test_campaign_gate_verdicts.py`,
+`backend_nautilus/tests/test_campaign_driver.py`,
+`backend_nautilus/tests/test_campaign_reporting.py`,
+`openspec/changes/campaign-governance-layer/specs/campaign-gate-contract/spec.md`,
+`openspec/changes/campaign-governance-layer/design.md`, `CLAUDE.md`.
+
+Test results (real output, verified):
+- `.venv-nautilus/Scripts/python.exe -m pytest backend_nautilus/tests/ -q -k campaign` → **488 passed**.
+- `python -m pytest backend/tests -q -k "campaign or migration"` → **39 passed**.
+- `cd frontend && npm test` → **976 passed**, 98 test files, 0 failed (untouched by this phase — frontend renders `criteria` generically via `DetailsBlock`, no hardcoded assumption about which keys gate).
+
+- [x] 7.9 **Gap-fix (follow-up)**: 7.8's "hand-verified... bypassing the
+      known, pre-existing `strategy_yaml_sha256` content-bind gap" understated
+      the problem — `scripts/run_robustness.py` NEVER stamped that field
+      (0 occurrences, vs 19 in `run_backtest_nautilus.py`), so `SensitivityGate`
+      refused EVERY real artifact regardless of the 7.1-7.8 calibration.
+      Closed the SAME gap already closed for `wfo.json`/`scenarios.json`
+      (Phase 4), but by a DIFFERENT mechanism: this CLI takes
+      `--input <results dir>`, not `--strategy`/`--strategies-dir`, so there
+      is no YAML to independently hash. `scripts/run_robustness.py`'s new
+      `_strategy_yaml_sha256_from_metrics()` instead PROPAGATES
+      `metrics.json["strategy_yaml_sha256"]` (already stamped by
+      `run_backtest_nautilus.py` at strategy-load time since Phase 4) into
+      `robustness.json`'s top-level envelope — the same key
+      `SensitivityGate.evaluate` already reads via
+      `payload.get("strategy_yaml_sha256")`. Fails soft to `None` when
+      `metrics.json` is missing/unreadable/lacking the field (an artifact
+      predating Phase 4) — the analysis still completes and writes
+      `robustness.json`; the downstream gate then legitimately refuses that
+      artifact via `ContentMismatchError`, which is the INTENDED fail-closed
+      behavior, not a regression. Additive only — no `RobustnessReport`
+      dataclass field, no `schema_version` bump, no stats/verdict math
+      touched. Also corrected the module docstring in `analysis_gates.py`
+      (and `SensitivityGate`'s own docstring), which had gone stale claiming
+      "NINGUNO de los dos artefactos estampa `strategy_yaml_sha256` HOY" —
+      `wfo.json` already stamped it since Phase 4 (`e488ebe`); only
+      `robustness.json` genuinely lacked it, now fixed here.
+      New test file `backend_nautilus/tests/test_run_robustness_strategy_yaml_sha256.py`
+      (6 tests): `_strategy_yaml_sha256_from_metrics` in isolation
+      (present/missing/non-dict/non-string-field, all fail-soft to `None`),
+      plus two end-to-end `main()` tests asserting the propagated/omitted
+      field lands correctly in a real `robustness.json` on disk with a real
+      3-trade fixture. No "unreadable"/"malformed" case: Finding F (round 1
+      of fix) changed the function to take the already-parsed `metrics`
+      dict, so it no longer reads a file itself.
+      **Real verification**: regenerated `results/engine_test/et_a_nautilus/
+      robustness.json` via the CLI (`--n-trials 2 --seed 42 --verbose`,
+      same command/seed as 7.8) — `overfit_stats.dsr = 7.016522363123556e-10`
+      reproduced exactly. Confirmed `results/engine_test/et_a_nautilus/
+      metrics.json` genuinely predates Phase 4 (`'strategy_yaml_sha256' in
+      metrics` is `False`) — so the regenerated `robustness.json` legitimately
+      carries `strategy_yaml_sha256: None`, and a REAL (unmodified, no
+      synthetic hash) `SensitivityGate.evaluate()` call against it raises
+      `ContentMismatchError` — the fixture is simply too old to exercise the
+      positive path; no repo artifact today (`results/**/metrics.json`) has
+      the field stamped yet, since no fresh backtest has been run since
+      Phase 4 landed. Not hand-edited to fabricate a bound artifact, per
+      instruction. Test results: `.venv-nautilus/Scripts/python.exe -m pytest
+      backend_nautilus/tests/ -q -k campaign` → **488 passed**; `python -m
+      pytest backend/tests -q -k "campaign or migration"` → **39 passed**;
+      `.venv-nautilus/Scripts/python.exe -m pytest
+      backend_nautilus/tests/test_run_robustness_strategy_yaml_sha256.py -v`
+      → **8 passed**.
+
 ## Test Commands
 
 - P1 Nautilus suite: `C:/Users/Administrator/Desktop/RTB-Flow-v1.0/.venv-nautilus/Scripts/python.exe -m pytest backend_nautilus/tests/test_campaign_*.py -v` (outside `pytest.ini` `testpaths = backend/tests` — must be invoked explicitly).
 - P1 legacy suite: `pytest backend/tests/test_campaign_schema_migration.py` (inside default scope).
 - P6 frontend suite: `cd frontend && npm test` (943 passed, full suite) / `npx vitest run src/components/campaign src/pages/CampaignPage.tsx` (48 passed, focused).
+- P7 sensitivity drift guard: `.venv-nautilus/Scripts/python.exe -m pytest backend_nautilus/tests/test_campaign_sensitivity_dsr_threshold.py -v`.

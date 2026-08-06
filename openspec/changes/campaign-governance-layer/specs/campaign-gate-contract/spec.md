@@ -113,11 +113,16 @@ substitute source:
   campaign's configuration explicitly opts in (mirroring the existing
   scenarios `CAUTION` opt-in mechanism); without that opt-in, `WARNING`
   maps to `INCONCLUSIVE`. `verdict == "FAIL"` maps to `FAIL`.
-- **`SENSITIVITY_PASSED`**: `robustness.json`'s bootstrap CI, Monte Carlo
-  p-value, DSR, and PBO statistics, evaluated against the campaign's
-  configured threshold set (see the dedicated requirement below —
-  `robustness.json` carries no pre-existing verdict field; this gate
-  DEFINES the verdict logic, not new statistics).
+- **`SENSITIVITY_PASSED`**: `robustness.json`'s DSR (Deflated Sharpe
+  Ratio) statistic, evaluated against the campaign's configured DSR
+  threshold (see the dedicated requirement below — `robustness.json`
+  carries no pre-existing verdict field; this gate DEFINES the verdict
+  logic, not new statistics). DSR is the SOLE gating input, aligned with
+  the already-shipped Paso 6 Robustness UI policy
+  (`frontend/src/utils/robustnessVerdict.ts::verdict()`). Bootstrap CI,
+  Monte Carlo p-value, and PBO are also read from `robustness.json` and
+  recorded as diagnostics in `GateResult.details`, but they never
+  contribute to the verdict — see the dedicated requirement below for why.
 - **`SCENARIOS_PASSED`**: `scenarios.json`'s `promotion_gate` field.
   `PASS` requires `promotion_gate == "ROBUST"`, or `"CAUTION"` with
   explicit campaign opt-in — the exact semantics of
@@ -183,19 +188,70 @@ substitute source:
   their logic or reach a different verdict than `run_live_nautilus.py`
   would for the same receipts
 
-### Requirement: Sensitivity Threshold Configuration Is Explicit,
-  Fail-Closed When Unset
+### Requirement: DSR Is The Sole Gating Criterion Of `SENSITIVITY_PASSED`;
+  Bootstrap CI, Monte Carlo p-value, And PBO Are Diagnostics
 
-The system MUST expose the `SENSITIVITY_PASSED` verdict logic as
-CONFIGURATION — a named set of criteria (bootstrap CI bound, Monte Carlo
-p-value bound, DSR bound, PBO bound), each independently PASS/FAIL/
-INCONCLUSIVE against `robustness.json`'s computed statistics. This spec
-MUST NOT hardcode numeric threshold values (they are not yet calibrated
-with the owner). If the campaign's threshold configuration is absent, or
-incomplete for any criterion the gate is required to evaluate, the gate
-MUST refuse to render a verdict — it MUST NOT default to any implicit
-threshold, MUST NOT interpret "no threshold" as "pass," and MUST NOT
-silently skip an unconfigured criterion.
+Phase 7 (calibration of this seam) resolved the open threshold question
+from the original proposal by ALIGNING with a policy the project had
+already calibrated and shipped elsewhere, rather than inventing a new one:
+`frontend/src/utils/robustnessVerdict.ts::verdict()` already gates the
+Paso 6 Robustness UI on DSR alone (`DSR_MIN = 0.6`), after a prior
+Judgment Day root fix (H4) removed PBO from that verdict entirely. The
+`SENSITIVITY_PASSED` gate MUST use the SAME criterion and the SAME
+threshold value, sourced from one named backend constant kept in sync with
+the frontend constant by a dedicated drift test — it MUST NOT invent a
+second, independently-calibrated number for the same statistic.
+
+The system MUST expose the `SENSITIVITY_PASSED` DSR threshold as
+CONFIGURATION (a `dsr_min` bound). It MUST NOT hardcode a silent default on
+the configuration object itself — the caller MUST declare the value
+explicitly (typically by passing the shared `DSR_MIN` constant) — and if
+the campaign's threshold configuration is absent, or its `dsr_min` is
+unset, the gate MUST refuse to render a verdict rather than default to any
+implicit threshold or interpret "no threshold" as "pass."
+
+The comparison MUST use the SAME direction as the frontend: `PASS` if and
+only if `dsr > dsr_min` (strictly greater — the threshold value itself is
+NOT a pass, mirroring `robustnessVerdict.ts`). DSR absent, `null`, `NaN`,
+or otherwise non-numeric (e.g. an underlying run with `n_trades < 3`, per
+`stats/dsr.py`'s own honest floor) MUST map to `INCONCLUSIVE`, never
+`FAIL` — a candidate whose DSR cannot be computed is not thereby proven to
+have failed, mirroring the UI's own `INSUFFICIENT` verdict and the
+campaign layer's rule that `INCONCLUSIVE` never drives a transition.
+
+Bootstrap CI (`bootstrap.pnl_ci_low`), Monte Carlo p-value
+(`montecarlo.p_value`), and PBO (`overfit_stats.pbo`) MUST still be read
+from `robustness.json` and recorded in `GateResult.details` as evidence —
+the report and the UI already display it — but MUST NOT influence
+`PASS`/`FAIL`/`INCONCLUSIVE` in any way. Each MUST be stamped with a
+status value distinguishable from the gating statuses (e.g. `"DIAGNOSTIC"`)
+so a consumer, and the read-path integrity re-derivation in
+`campaign/reporting.py`, can tell "this never gated" from "this gated and
+here is its conclusion" without needing to read this gate's source. The
+reason each one is diagnostic-only, not gating, is empirically established
+elsewhere in the repo and MUST be documented at the point of use, citing
+the module that establishes it:
+
+- **PBO** (`backend_nautilus/analysis/stats/pbo.py`): this is a
+  `single_config_diagnostic` (an IS→OOS Sharpe degradation proxy over ONE
+  already-closed strategy), not the Bailey CSCV probability of backtest
+  overfitting — that requires an optimizer's multi-config trial matrix
+  (Familia B), which this seam does not have. The module's own docstring
+  proves this empirically: averaging over all anchor blocks re-pins the
+  statistic at 0.5 (closed under complement), temporal walk-forward
+  sub-sampling has std≈0.34, and the block-0 anchor this module actually
+  uses has std≈0.16 and swings between 0 and 1 purely by changing which
+  block is anchored. This is the same finding (H4) that already removed
+  PBO from the frontend's verdict.
+- **Bootstrap CI** (`backend_nautilus/analysis/stats/bootstrap.py`, G3):
+  i.i.d. resampling destroys serial autocorrelation between trades: if
+  real returns exhibit regime clustering or win/loss streaks, the
+  resulting confidence interval is ANTI-CONSERVATIVE — narrower than the
+  true uncertainty, not merely approximate.
+- **Monte Carlo p-value** (`backend_nautilus/analysis/stats/montecarlo.py`):
+  this permutes trade ORDER, not trade values; Sharpe is invariant to
+  order, so the headline p-value characterizes the shape of the
+  max-drawdown path under reordering, not whether a real edge exists.
 
 #### Scenario: Missing threshold configuration refuses to render a verdict
 
@@ -204,21 +260,37 @@ silently skip an unconfigured criterion.
 - THEN it refuses (raises a configuration error) rather than returning any
   of `PASS`/`FAIL`/`INCONCLUSIVE`
 
-#### Scenario: Partially-configured thresholds refuse rather than skip
+#### Scenario: Unset DSR bound refuses rather than defaulting
 
-- GIVEN a campaign whose threshold configuration sets the bootstrap CI
-  and DSR bounds but omits the PBO bound
+- GIVEN a campaign whose threshold configuration sets `dsr_min` to `None`
 - WHEN the `SENSITIVITY_PASSED` gate is invoked
-- THEN it refuses rather than silently evaluating only the configured
-  criteria
+- THEN it refuses rather than silently assuming any implicit DSR bound
 
-#### Scenario: Fully-configured thresholds produce a deterministic verdict
+#### Scenario: DSR strictly above the bound passes; at or below rejects
 
-- GIVEN a campaign with all four criteria configured and a
-  `robustness.json` whose statistics are known relative to those bounds
+- GIVEN a campaign with `dsr_min` configured and a `robustness.json` whose
+  `overfit_stats.dsr` is known relative to that bound
 - WHEN the gate is invoked twice with the same inputs
 - THEN both invocations return the identical verdict and identical
-  `details` breakdown per criterion
+  `details` breakdown, `PASS` requires `dsr > dsr_min` strictly, and a
+  `dsr` equal to `dsr_min` is `FAIL`
+
+#### Scenario: A failing-looking diagnostic never flips a passing DSR
+
+- GIVEN a `robustness.json` whose `overfit_stats.dsr` passes the
+  configured bound but whose `bootstrap.pnl_ci_low`, `montecarlo.p_value`,
+  and `overfit_stats.pbo` would, under the PRE-Phase-7 four-criteria
+  scheme, have failed their old bounds
+- WHEN the `SENSITIVITY_PASSED` gate is invoked
+- THEN the verdict is `PASS` — the diagnostics are recorded in `details`
+  but never dominate over the gating DSR criterion
+
+#### Scenario: Incomputable DSR is inconclusive, never a rejection
+
+- GIVEN a `robustness.json` whose `overfit_stats.dsr` is `null` (e.g. the
+  underlying run had `n_trades < 3`)
+- WHEN the `SENSITIVITY_PASSED` gate is invoked
+- THEN the verdict is `INCONCLUSIVE`, never `FAIL`
 
 ### Requirement: Content-Binding Via `strategy_yaml_sha256`
 
@@ -272,6 +344,22 @@ silently reconciling the two or preferring one over the other.
   status
 - THEN it refuses to render a consistent-looking status and surfaces the
   disagreement explicitly, rather than picking either value
+
+**Compatibility note (Phase 7, judgment day round 1 de fix -- Finding D):**
+Phase 7's re-derivation contract for `sensitivity` (see `reporting.py::
+_recompute_verdict`) requires `details["criteria"]["dsr"]` and treats any
+non-`"DIAGNOSTIC"` status on `bootstrap_pnl_ci_low`/`mc_p_value`/`pbo` as
+corrupted evidence. This is a SHAPE CHANGE from the pre-Phase-7 four-criteria
+scheme (where those three keys carried their own PASS/FAIL statuses, not
+`"DIAGNOSTIC"`). The campaign persistence tables (`campaign_gate_results`
+and the rest of the schema in `store.py::ensure_schema`) were introduced
+entirely within this same change (`campaign-governance-layer`), which has
+never shipped to production and has no persisted `rtbflow.db`/campaign
+database anywhere carrying a `sensitivity` row of either shape (verified:
+no `*.db` file in this repository contains a `campaign_gate_results` table
+at all). No pre-Phase-7 persisted `sensitivity` row can therefore exist —
+this is a compatibility break with NO possible affected data, not a defect,
+and it is stated here rather than assumed.
 
 ### Requirement: `PAPER_PASSED` And `TESTNET_PASSED` Artifact Contracts
   Are Declared Conservatively, Not Invented

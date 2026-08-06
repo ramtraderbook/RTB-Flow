@@ -96,6 +96,18 @@ BASE_GATE_ARGS = [
     # fixture replay + 4 fast data-free mutation self-tests proving the gate
     # is not vacuous) — verified locally with 0 skipped before wiring.
     "backend_nautilus/tests/test_indicator_liveness.py",
+    # Campaign Governance Layer / Robustness UI drift guard (judgment day
+    # round 1 de fix, Finding B): `test_campaign_sensitivity_dsr_threshold.py`
+    # parses `frontend/src/utils/robustnessVerdict.ts::DSR_MIN` and compares
+    # it byte-for-byte against `analysis_gates.py::DSR_MIN` — a silent split
+    # between the Robustness UI verdict and the campaign SENSITIVITY_PASSED
+    # gate is exactly the class of regression this file's own comments
+    # already call a DEAD GATE: it lives under `backend_nautilus/tests/`,
+    # which `pytest.ini`'s default `testpaths = backend/tests` never
+    # collects (see `test_fidelity_gate_wiring.py`'s docstring), and no other
+    # CI job ever invoked bare `pytest`. Pure stdlib (`re` + file read), no
+    # `nautilus_trader` import, <1s wall.
+    "backend_nautilus/tests/test_campaign_sensitivity_dsr_threshold.py",
 ]
 # Task 2.1 slice: nightly widens only to the existing import-safe characterization skeleton.
 NIGHTLY_EXTRA_ARGS = [
@@ -214,6 +226,14 @@ GATE_BY_PATTERN = {
     # SILENT-DEAD-KEY liveness gate (Phase 3b): distinct name, own file, no
     # collision risk with any existing gate name above.
     "test_indicator_liveness.py": "indicator_liveness",
+    # Campaign Governance Layer / Robustness UI drift guard (judgment day
+    # round 2 de fix, Finding B): registered in BASE_GATE_ARGS above but was
+    # missing from GATE_BY_PATTERN -- a failure here matched no known gate
+    # pattern, so `_per_gate_status` returned it empty and the `failed_gates
+    # or list(gates)` fallback in `_gate_result` misattributed the failure to
+    # EVERY OTHER gate in the summary. Distinct name, own file, no collision
+    # risk with any existing gate name above.
+    "test_campaign_sensitivity_dsr_threshold.py": "campaign_sensitivity_drift",
 }
 
 

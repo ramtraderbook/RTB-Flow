@@ -659,8 +659,9 @@ class CampaignStore:
         """Guard estructural (spec `campaign-oos-onelook`, "In-Sample Stages
         Are Structurally Unable To Read The OOS Window", escenario "An
         in-sample gate's artifact overlapping the OOS window is refused"):
-        todo gate de backtest in-sample (SMOKE/CRIBADO/REPLAY/WFO/SCENARIOS)
-        llama esto ANTES de aceptar el veredicto de su artefacto, pasandole
+        todo gate de backtest in-sample (SMOKE/CRIBADO/REPLAY/WFO/
+        SENSITIVITY/SCENARIOS) llama esto ANTES de aceptar el veredicto de
+        su artefacto, pasandole
         la ventana de backtest QUE el artefacto declara haber corrido
         (`metrics.json["date_from"]`/`["date_to"]`, o el equivalente de
         `wfo.json`/`scenarios.json`) -- nunca la ventana in-sample de la
