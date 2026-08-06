@@ -504,13 +504,28 @@ pre-Batch-8 tests.
 
 ## Phase 7: Full Gate (blocking, final task before merge)
 
-- [ ] 7.1 `pytest backend/tests/test_probability_*.py
+> Gate run executed 2026-08-06 from an isolated worktree on `origin/master`.
+> The worktree has no `.env` (gitignored), and `backend/config.py::Settings`
+> requires `BINANCE_API_KEY`/`BINANCE_API_SECRET` at IMPORT time, so the backend
+> rows below were run with dummy placeholder credentials. No network is touched
+> by these tests; no real secret was copied into the worktree.
+
+- [x] 7.1 `pytest backend/tests/test_probability_*.py
       backend/tests/test_research_routes*.py` — all green (default venv).
-- [ ] 7.2 Nautilus-venv pytest for the `features/volume_profile.py` cache
-      adapter (§6 "Nautilus venv" row) — green.
-- [ ] 7.3 `cd frontend && npm test && npm run typecheck` — all green.
-- [ ] 7.4 Static import-graph scan confirms zero `signals/`/
+      **252 passed** in 4.02s.
+- [x] 7.2 Nautilus-venv pytest for the `features/volume_profile.py` cache
+      adapter (§6 "Nautilus venv" row) — green. `test_volume_profile.py` +
+      `test_probability_features_volume_profile.py`: **10 passed**.
+- [x] 7.3 `cd frontend && npm test && npm run typecheck` — all green.
+      **98 test files / 976 tests passed**; `tsc --noEmit` clean.
+      NOTE: `npm run lint` is NOT part of this gate and is **red on master**
+      (80 problems / 55 errors), pre-existing and unrelated to this change.
+- [x] 7.4 Static import-graph scan confirms zero `signals/`/
       `backend_nautilus/signals/` imports from `backend/probability/` or
-      `research_routes.py`.
-- [ ] 7.5 Merge `feat/setup-probability-engine` → `master` in one step
-      (`size:exception`, locked delivery strategy).
+      `research_routes.py`. Scan returned no matches — isolation from the
+      Motor de Señales holds.
+- [x] 7.5 Merge `feat/setup-probability-engine` → `master` in one step
+      (`size:exception`, locked delivery strategy). Already on `master`:
+      `backend/probability/` is present and the SPE commits landed
+      (`a76414b`, `90e8af3`, `9752f27`). The gate rows above were therefore
+      run retroactively to confirm the merged state, not to authorize it.
