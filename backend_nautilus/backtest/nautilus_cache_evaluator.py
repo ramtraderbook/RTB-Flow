@@ -1,7 +1,16 @@
 """Nautilus-native cache evaluator for SCREENING-only strategy runs.
 
-This path never mixes cache with fresh replay: all requested days are strictly
-validated before strategy evaluation starts.
+This path never mixes cache with fresh replay.
+
+Validation is strict but split in two, and the split is deliberate — see
+``CacheStorage.load_range_strict``. Everything decidable from the raw stored
+payload (presence, key staleness, schema version, source, snapshot-payload
+structure) is checked for the WHOLE requested range before strategy evaluation
+starts. Two gates that need the rebuilt ``DayCache`` — snapshot count/order and
+semantic aliveness (dead-day) — fire as each day is streamed in, so a bad day
+late in a long range aborts the run mid-evaluation rather than before it. That
+is fail-closed (no result is ever returned) but not fail-fast; hoisting those two
+would decode every day twice on the screening hot path.
 """
 from __future__ import annotations
 
@@ -234,6 +243,28 @@ def _cache_stats(
         "validation_status": "valid",
         "result_usage": SCREENING_USAGE_MARKER,
     }
+
+
+@dataclass(frozen=True, eq=False)
+class _DaySummary:
+    """Per-day provenance kept after a streamed ``DayCache`` is released.
+
+    ``eq=False`` on purpose: a frozen dataclass with ``eq=True`` synthesizes
+    ``__hash__`` from its fields, and ``metadata`` is a dict — so the advertised
+    hashability would blow up with ``TypeError`` the first time anyone put one in
+    a set. Identity semantics are all this carrier needs.
+
+    ``CacheStorage.load_range_strict`` yields one day at a time so a long range
+    never sits in memory at once, but the warmup helpers below still need every
+    day's provenance at the END of the run. Holding the whole ``DayCache`` for
+    that would defeat the streaming; this keeps only the two small pieces they
+    read — the key (a frozen dataclass of strings) and the metadata dict (an
+    independent shallow copy built by ``_build_day_cache``, so it retains no
+    reference to the day's decoded snapshots).
+    """
+
+    key: Any
+    metadata: dict[str, Any]
 
 
 def _warmup_days_seen(day_caches: list[Any]) -> list[int]:
@@ -1084,8 +1115,12 @@ def evaluate_from_nautilus_cache(
         for day in requested_dates
     ]
     storage = CacheStorage(cache_path)
-    day_caches = storage.load_range_strict(keys)
-    validated_dates = [day.key.date for day in day_caches]
+    # Streamed day-by-day: load_range_strict preflights the whole range eagerly
+    # (miss/stale/schema/source/structure raise here, before any evaluation) and
+    # guarantees chronological yield order — the order this loop used to impose
+    # itself with sorted(). Per-day snapshot-order and dead-day gates still fire
+    # mid-stream; see that method's docstring for why that trade was made.
+    day_stream = storage.load_range_strict(keys)
 
     ctx = _build_strategy_context(
         strategy_name,
@@ -1107,8 +1142,12 @@ def evaluate_from_nautilus_cache(
     if ctx.invalid_strategy:
         raise BacktestInvalidStrategyError(ctx.invalid_error)
 
+    validated_dates: list[str] = []
+    day_summaries: list[_DaySummary] = []
     days_eval = 0
-    for day_cache in sorted(day_caches, key=lambda day: day.key.date):
+    for day_cache in day_stream:
+        validated_dates.append(day_cache.key.date)
+        day_summaries.append(_DaySummary(day_cache.key, day_cache.metadata))
         day_dt = datetime.strptime(day_cache.key.date, "%Y-%m-%d").replace(tzinfo=timezone.utc)
         for snap in _iter_snapshots(day_cache):
             values = _snapshot_values(snap)
@@ -1136,8 +1175,8 @@ def evaluate_from_nautilus_cache(
         requested_dates=requested_dates,
         validated_dates=validated_dates,
         cache_context=cache_ctx,
-        cache_warmup_days=_warmup_days_seen(day_caches),
-        warmup_degraded_dates=_warmup_degraded_dates(day_caches),
+        cache_warmup_days=_warmup_days_seen(day_summaries),
+        warmup_degraded_dates=_warmup_degraded_dates(day_summaries),
     )
 
 
@@ -1221,10 +1260,12 @@ def batch_evaluate_from_nautilus_cache(
         for day in requested_dates
     ]
 
-    # Single load — DayCache Single-Load contract.
+    # Single load — DayCache Single-Load contract. Still ONE call for the whole
+    # batch (each day is decoded once and fanned out to all N contexts); the
+    # call now streams day-by-day instead of materializing the full range, so a
+    # 6-month batch no longer peaks at ~3.4 GB of decoded days.
     storage = CacheStorage(cache_path)
-    day_caches = storage.load_range_strict(keys)
-    validated_dates = [day.key.date for day in day_caches]
+    day_stream = storage.load_range_strict(keys)
 
     taker_fee = taker_fee if taker_fee is not None else fees_pct / 100.0
     ctx_map: dict[str, StrategyContext] = {
@@ -1243,8 +1284,12 @@ def batch_evaluate_from_nautilus_cache(
     }
 
     # Snapshot-outer loop: decode each snapshot once, fan out to all N contexts.
+    validated_dates: list[str] = []
+    day_summaries: list[_DaySummary] = []
     days_eval = 0
-    for day_cache in sorted(day_caches, key=lambda day: day.key.date):
+    for day_cache in day_stream:
+        validated_dates.append(day_cache.key.date)
+        day_summaries.append(_DaySummary(day_cache.key, day_cache.metadata))
         day_dt = datetime.strptime(day_cache.key.date, "%Y-%m-%d").replace(tzinfo=timezone.utc)
         for snap in _iter_snapshots(day_cache):
             values = _snapshot_values(snap)
@@ -1270,7 +1315,7 @@ def batch_evaluate_from_nautilus_cache(
 
         days_eval += 1
         if verbose and days_eval % 5 == 0:
-            print(f"  [batch] {day_cache.key.date} done ({days_eval}/{len(day_caches)} days)")
+            print(f"  [batch] {day_cache.key.date} done ({days_eval}/{len(keys)} days)")
 
     # Finalize all strategies and collect results.
     results: dict[str, tuple[list[dict], dict, Any]] = {}
@@ -1282,8 +1327,8 @@ def batch_evaluate_from_nautilus_cache(
             requested_dates=requested_dates,
             validated_dates=validated_dates,
             cache_context=cache_ctx,
-            cache_warmup_days=_warmup_days_seen(day_caches),
-            warmup_degraded_dates=_warmup_degraded_dates(day_caches),
+            cache_warmup_days=_warmup_days_seen(day_summaries),
+            warmup_degraded_dates=_warmup_degraded_dates(day_summaries),
         )
         results[name] = (trades, metrics, strategy)
 

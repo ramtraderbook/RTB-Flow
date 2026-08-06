@@ -20,6 +20,7 @@ import pickle
 import shutil
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -501,43 +502,50 @@ def test_evaluator_does_not_mutate_shared_cache_snapshots(
     whole serial<->parallel bit-exactness gate rests on (see the HONEST
     SCOPE note in _make_synthetic_day_cache's docstring above).
 
-    Spies on CacheStorage.load_range_strict (called ONCE per batch,
-    shared across every strategy context — see nautilus_cache_evaluator.py)
-    to capture a pickle snapshot of the DayCache/RegistrySnapshot objects
-    (including the nested cvd_history_5m list / bar_stats_5m_current dict)
-    exactly as returned, BEFORE any strategy context touches them. After a
-    full serial batch evaluation over all five strategies x three days, the
-    SAME objects (same identity, not reloaded) must still pickle to
-    byte-identical bytes. If the evaluator ever mutated a shared decoded
-    snapshot in place, this fails HERE directly -- independent of whether
-    that mutation happened to also change the trade/metric/equity_curve
-    output compared by test_parallel_is_bit_identical_to_serial.
+    Spies on CacheStorage.load_strict (one call per cached day; each decoded
+    day is fanned out to every strategy context — see
+    nautilus_cache_evaluator.py) to capture a pickle snapshot of the
+    DayCache/RegistrySnapshot objects (including the nested cvd_history_5m
+    list / bar_stats_5m_current dict) exactly as returned, BEFORE any strategy
+    context touches them. After a full serial batch evaluation over all five
+    strategies x three days, the SAME objects (same identity, not reloaded)
+    must still pickle to byte-identical bytes. If the evaluator ever mutated a
+    shared decoded snapshot in place, this fails HERE directly -- independent
+    of whether that mutation happened to also change the trade/metric/
+    equity_curve output compared by test_parallel_is_bit_identical_to_serial.
+
+    The spy sits on the per-day load rather than on the range call because
+    load_range_strict now STREAMS days instead of materializing the range (it
+    returns an iterator, which is neither picklable nor re-readable). Holding a
+    reference here also keeps each day alive past the point where the streaming
+    loop releases it, which is exactly what makes an in-place mutation
+    observable after the run.
     """
     import backend_nautilus.backtest.cache as cache_mod
 
-    captured: dict = {}
-    original_load_range_strict = cache_mod.CacheStorage.load_range_strict
+    captured: list[tuple[Any, bytes]] = []
+    original_load_strict = cache_mod.CacheStorage.load_strict
 
-    def _spy_load_range_strict(self, keys):
-        day_caches = original_load_range_strict(self, keys)
-        if "day_caches" not in captured:
-            captured["day_caches"] = day_caches
-            captured["before"] = pickle.dumps(day_caches)
-        return day_caches
+    def _spy_load_strict(self, key):
+        day_cache = original_load_strict(self, key)
+        captured.append((day_cache, pickle.dumps(day_cache)))
+        return day_cache
 
-    monkeypatch.setattr(cache_mod.CacheStorage, "load_range_strict", _spy_load_range_strict)
+    monkeypatch.setattr(cache_mod.CacheStorage, "load_strict", _spy_load_strict)
 
     _run_serial(synthetic_cache_dir, test_strategies_dir)
 
-    assert "before" in captured, (
-        "CacheStorage.load_range_strict was never called — cannot verify the "
+    assert captured, (
+        "CacheStorage.load_strict was never called — cannot verify the "
         "ADR-5 read-only premise this test exists to prove."
     )
-    after = pickle.dumps(captured["day_caches"])
-    assert after == captured["before"], (
-        "CRITICAL: the serial evaluator mutated the shared decoded cache "
-        "snapshots in place (ADR-5 read-only premise violated). This is "
-        "exactly the shared-nested-container mutation channel that could "
-        "silently diverge serial vs parallel results without necessarily "
-        "showing up in the compared trade/metric/equity_curve output."
-    )
+    for day_cache, before in captured:
+        after = pickle.dumps(day_cache)
+        assert after == before, (
+            "CRITICAL: the serial evaluator mutated the shared decoded cache "
+            f"snapshots in place for {day_cache.key.date} (ADR-5 read-only "
+            "premise violated). This is exactly the shared-nested-container "
+            "mutation channel that could silently diverge serial vs parallel "
+            "results without necessarily showing up in the compared "
+            "trade/metric/equity_curve output."
+        )

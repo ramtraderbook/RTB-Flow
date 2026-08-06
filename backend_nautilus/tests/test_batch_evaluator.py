@@ -221,7 +221,9 @@ def test_isolation_gate_n10_n100(tmp_path):
             execution_mode=cache_ctx.execution_mode,
         )
     ]
-    day_caches = storage.load_range_strict(keys)
+    # This gate re-feeds the same days to N contexts across several timed runs,
+    # so it genuinely needs them resident — load_range_strict streams by default.
+    day_caches = list(storage.load_range_strict(keys))
     if not day_caches:
         pytest.skip("No cached days loaded for gate")
 
