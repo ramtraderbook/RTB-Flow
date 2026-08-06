@@ -15,6 +15,7 @@ import math
 import os
 import pickle
 import tempfile
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -1149,11 +1150,63 @@ class CacheStorage:
                 f"date={day.key.date} cache_dir={self.cache_dir}"
             )
 
-    def load_range_strict(self, keys: list[CacheKey]) -> list[DayCache]:
-        """Preflight full requested coverage, then return validated days.
+    def load_range_strict(self, keys: list[CacheKey]) -> Iterator[DayCache]:
+        """Preflight full requested coverage, then stream validated days.
 
-        Detects both absent and stale files up front so the error message is
-        accurate before any day is loaded.
+        Materializing the whole range at once peaked at ~3.4 GB for a 176-day
+        cache, which turned a long screening range into a ``MemoryError`` — and
+        made it non-deterministic under memory pressure (e.g. with the supervisor
+        running alongside). Both evaluator call sites consume the days in a
+        single sequential pass, so nothing needs the full list. Peak retention
+        drops from O(range) to O(1): in steady state roughly TWO days are live at
+        once, since the consumer's loop variable still holds day N while
+        ``load_strict`` decodes day N+1. Measured on synthetic days by
+        ``scripts/measure_cache_range_memory.py``.
+
+        **Days are always yielded in chronological order**, regardless of the
+        order of *keys*. Cross-day strategy state (open position, daily counters,
+        equity curve, 4h boundary) makes any other order silently wrong, and the
+        eager-list version used to be re-sorted by its consumers. Sorting here
+        keeps that guarantee in the library instead of relying on every future
+        caller to remember it.
+
+        The coverage preflight runs EAGERLY (at call time, not on first
+        ``next()``). It covers everything decidable from the raw stored payload:
+        presence, key staleness, ``schema_version``, ``source``, and
+        snapshot-payload structure.
+
+        **Honest limitation:** two per-day gates — ``_validate_snapshots``
+        (snapshot count/order) and ``is_dead_day`` (semantic aliveness) — need
+        the rebuilt ``DayCache`` and therefore still fire mid-iteration. A day
+        that trips one of them at position 170/176 aborts the run only after 169
+        days were evaluated. This is fail-CLOSED (the exception propagates out of
+        the same public call, no result is ever returned) but no longer
+        fail-FAST. Hoisting them would decode every day twice on the screening
+        hot path; that trade was made deliberately, and is pinned by
+        ``test_cache_range_streaming.py``.
+
+        Callers that genuinely need every day resident at once must wrap this in
+        ``list(...)`` explicitly and accept that cost.
+        """
+        ordered = sorted(keys, key=lambda key: key.date)
+        self._preflight_range(ordered)
+        return self._iter_validated(ordered)
+
+    def _preflight_range(self, keys: list[CacheKey]) -> None:
+        """Validate coverage for every requested key before loading any day.
+
+        Covers every gate that can be decided from the RAW stored payload, which
+        ``_read_raw`` already materializes here anyway: presence, key staleness,
+        ``schema_version``, ``source``, and snapshot-payload structure. Keeping
+        these eager matters because streaming moved day loading INTO the
+        evaluation loop — without this, a bad day at position 170/176 would only
+        be caught after 169 days had already been evaluated.
+
+        Two gates deliberately stay deferred to ``load_strict``: ``_validate_snapshots``
+        (snapshot count/order) and ``is_dead_day`` (semantic aliveness). Both need
+        the fully rebuilt ``DayCache``, so hoisting them here would decode every
+        day TWICE on the screening hot path. See ``load_range_strict`` for the
+        honest statement of what that costs.
         """
         missing: list[str] = []
         stale: list[str] = []
@@ -1167,11 +1220,24 @@ class CacheStorage:
                 try:
                     data = self._read_raw(exact_path)
                     stored_key = self._raw_key(data, key)
-                    if self._stale_fields(key, stored_key):
-                        stale.append(key.date)
                 except Exception:
                     # Unreadable artifact — treat as missing.
                     missing.append(key.date)
+                    continue
+
+                if self._stale_fields(key, stored_key):
+                    stale.append(key.date)
+                    continue
+                if data.get("schema_version") != CACHE_SCHEMA_VERSION:
+                    stale.append(key.date)
+                    continue
+                if data.get("source") != CACHE_SOURCE_NAUTILUS_NATIVE:
+                    stale.append(key.date)
+                    continue
+                # Raises CacheInvalidSnapshotError — a malformed payload is not
+                # "stale" (rebuildable) but a named contract violation, so it
+                # propagates immediately instead of joining the stale list.
+                self._validate_snapshot_payload_structure(data)
             else:
                 candidates = self._candidate_paths_for_date(key)
                 if candidates:
@@ -1193,7 +1259,17 @@ class CacheStorage:
                 f"requested_dates={[key.date for key in keys]} "
                 "Rebuild the cache for these dates before evaluation."
             )
-        return [self.load_strict(key) for key in keys]
+
+    def _iter_validated(self, keys: list[CacheKey]) -> Iterator[DayCache]:
+        """Load and yield one validated day at a time, in *keys* order.
+
+        *keys* is expected to already be chronologically sorted by the caller
+        (``load_range_strict`` does this). Separate from ``load_range_strict`` on
+        purpose: a generator function would defer the preflight to the first
+        ``next()``, silently moving where the coverage errors are raised.
+        """
+        for key in keys:
+            yield self.load_strict(key)
 
     def list_available(self) -> list[str]:
         """List cached dates sorted chronologically."""
