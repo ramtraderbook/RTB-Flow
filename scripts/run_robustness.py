@@ -153,6 +153,19 @@ Examples:
         "--verbose", "-v", action="store_true",
         help="Enable DEBUG logging.",
     )
+    parser.add_argument(
+        "--yes", "-y", action="store_true",
+        help="No-op accepted for argv-contract parity with run_wfo_nautilus.py / "
+             "run_scenarios_nautilus.py / run_backtest_nautilus.py (all three use it "
+             "to skip an interactive confirmation prompt, or -- for "
+             "run_backtest_nautilus.py -- accept it purely for parity, since that CLI "
+             "has no prompt either). This CLI has no interactive prompt of its own, so "
+             "the flag is parsed and otherwise ignored -- it exists so "
+             "JobManager.spawn() (backend_nautilus/api/_subprocess_job.py), which "
+             "unconditionally appends '--yes' to every spawned command, does not fail "
+             "argparse (campaign-governance-layer Phase 8: SENSITIVITY_PASSED gained a "
+             "real spawn path via backend_nautilus/campaign/driver.py).",
+    )
     return parser.parse_args(argv)
 
 

@@ -363,7 +363,16 @@ class EngineSpawnNotImplementedError(DriverError):
     `SENSITIVITY_PASSED`) -- se rehusa fail-loud en vez de inventar un
     cmd-arg no verificado contra codigo real (regla dura del launch
     prompt). El caller puede evitar esto proveyendo el artefacto ya
-    producido fuera de banda via `StageInputs`."""
+    producido fuera de banda via `StageInputs`.
+
+    ACTUALIZACION (Phase 8, `campaign-governance-layer`): `scripts/
+    run_robustness.py` fue verificado linea-por-linea y ganó un spawn real
+    (`CampaignDriver._spawn_robustness`, ver `SensitivityNTrialsNotConfigured`/
+    `SensitivityReplayResultsDirUnavailableError` mas abajo) -- `driver.py` ya
+    no levanta esta clase para `SENSITIVITY_PASSED`. Se conserva definida
+    (nunca se borra taxonomia de errores en silencio) por si un futuro stage
+    de la escalera necesita el MISMO refusal fail-loud antes de que su CLI
+    sea auditado."""
 
 
 class MintedYamlUnparseableError(DriverError):
@@ -426,3 +435,47 @@ class ReportIntegrityError(CampaignError):
     En AMBOS casos el reporte se rehusa por completo a renderizar ese
     panel/candidato -- nunca elige una de las dos fuentes en silencio,
     nunca reconcilia, nunca degrada a un valor por default."""
+
+
+# ----------------------------------------------------------------------
+# Extensiones Fase 8 (`campaign-governance-layer`, `campaign/driver.py`) --
+# taxonomia del cierre del ultimo hueco de spawn post-MINTED:
+# `SENSITIVITY_PASSED` (`scripts/run_robustness.py`) gana un spawn real
+# (`CampaignDriver._spawn_robustness`), pero SIEMPRE sobre la corrida REPLAY
+# (la fiel `nautilus_trade_fill` -- CLAUDE.md "Cribado NUNCA para PnL/WR"),
+# nunca sobre Cribado, y NUNCA con un `--n-trials` inventado (`stats/
+# dsr.py` documenta que un default silencioso de 1 infla deshonestamente el
+# Deflated Sharpe Ratio). Ambas heredan de `DriverError`, mismo contrato de
+# refusal-de-uso (evaluado ANTES de intentar cualquier spawn, nunca un
+# veredicto de gate) que el resto de la seccion Fase 4.
+# ----------------------------------------------------------------------
+
+
+class SensitivityNTrialsNotConfigured(DriverError):
+    """`CampaignDriver.advance()` esta a punto de spawnear `scripts/
+    run_robustness.py` para `SENSITIVITY_PASSED` (ningun `StageInputs.
+    robustness_json_path` fue provisto por el caller) pero `StageInputs.
+    sensitivity_n_trials` es `None` -- se rehusa fail-loud ANTES de construir
+    ningun cmd-arg, espejo deliberado de `ThresholdsNotConfigured` (fail-closed
+    cuando `SensitivityThresholds` no esta configurado): ninguno de los dos
+    seams inventa un valor por default. `--n-trials` es CONDICIONALMENTE
+    obligatorio en `run_robustness.py` cuando DSR corre (la seleccion default
+    de `--analyses` lo incluye) -- un default silencioso de 1 inflaria
+    deshonestamente el Deflated Sharpe Ratio (`stats/dsr.py`), asi que este
+    driver nunca inventa uno; el caller debe declarar explicitamente cuantos
+    trials/configs se probaron via `StageInputs.sensitivity_n_trials`."""
+
+
+class SensitivityReplayResultsDirUnavailableError(DriverError):
+    """`CampaignDriver.advance()` esta a punto de spawnear `scripts/
+    run_robustness.py` para `SENSITIVITY_PASSED` pero no pudo determinar
+    sobre que directorio de resultados correr el analisis: ni `StageInputs.
+    replay_results_dir` fue provisto por el caller, ni existe una fila PASS
+    persistida en `campaign_gate_results` para `gate_id='replay'` de este
+    candidato (`_resolve_replay_results_dir`) desde la que reconstruir el
+    directorio (`Path(artifact_path).parent`, ya que `ReplayGate.evaluate`
+    siempre estampa `artifact_path=str(<results_dir>/metrics.json)`). Se
+    rehusa fail-loud en vez de adivinar un directorio o caer silenciosamente
+    a otro stage (ej. CRIBADO) -- la analisis de sensibilidad SIEMPRE corre
+    sobre la corrida REPLAY (la fiel `nautilus_trade_fill`), nunca sobre
+    Cribado (CLAUDE.md "Cribado NUNCA para PnL/WR")."""

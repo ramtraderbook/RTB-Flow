@@ -41,11 +41,12 @@ from backend_nautilus.campaign.errors import (
     CacheFlagRefusedError,
     CandidateAlreadyTerminalError,
     CandidateNotMintedError,
-    EngineSpawnNotImplementedError,
     MintedYamlParametersNotJsonSerializableError,
     MintedYamlParamsMismatchError,
     MintedYamlUnparseableError,
     OosAlreadySpentError,
+    SensitivityNTrialsNotConfigured,
+    SensitivityReplayResultsDirUnavailableError,
     UnknownStageError,
 )
 from backend_nautilus.campaign.gates.analysis_gates import DSR_MIN, SensitivityThresholds
@@ -105,6 +106,34 @@ def _seed_candidate_at(
             candidate_id, campaign_id, state, yaml_sha256,
             owner_approval_ts_ms, approved_params_sha256,
         ),
+    )
+    con.commit()
+    con.close()
+
+
+def _seed_gate_result(
+    db_path: str,
+    *,
+    campaign_id: str,
+    candidate_id: str,
+    gate_id: str,
+    verdict: str,
+    artifact_path: str | None,
+) -> None:
+    """Inserta directamente una fila de `campaign_gate_results` -- usado
+    para simular "el driver ya corrio este stage en una llamada previa a
+    `advance()`" sin tener que reproducir la cadena entera de transiciones
+    (mismo patron de manipulacion SQL directa que `_seed_candidate_at`).
+    Solo puebla las columnas que `_resolve_replay_results_dir` (Phase 8)
+    lee (`gate_id`/`verdict`/`artifact_path`); `details_json`/`produced_
+    at_ms` reciben valores minimos validos (NOT NULL), irrelevantes para
+    ese metodo."""
+    con = sqlite3.connect(db_path)
+    con.execute(
+        "INSERT INTO campaign_gate_results (campaign_id, candidate_id, "
+        "gate_id, verdict, artifact_path, artifact_sha256, details_json, "
+        "produced_at_ms) VALUES (?, ?, ?, ?, ?, NULL, '{}', 0)",
+        (campaign_id, candidate_id, gate_id, verdict, artifact_path),
     )
     con.commit()
     con.close()
@@ -630,16 +659,177 @@ class TestAdvanceViaProvidedArtifacts:
         assert result.verdict == Verdict.PASS
         assert _read_candidate(db_path, "cand1")["state"] == "SENSITIVITY_PASSED"
 
-    def test_sensitivity_without_robustness_path_refuses_fail_loud(self, tmp_path):
+    def test_sensitivity_missing_n_trials_refuses_fail_loud_before_spawn(self, tmp_path):
+        """Phase 8: sin `robustness_json_path` NI `sensitivity_n_trials`, el
+        driver rehusa ANTES de intentar resolver un directorio de replay o
+        de spawnear nada -- `SensitivityNTrialsNotConfigured`, nunca un
+        `--n-trials` inventado (`stats/dsr.py`)."""
         db_path, store = _make_store(tmp_path)
         _seed_campaign(db_path, "camp1")
         _seed_candidate_at(db_path, "camp1", "cand1", "WFO_PASSED")
-        driver = _make_driver(store, tmp_path, job_manager=_FakeJobManager([]))
-        with pytest.raises(EngineSpawnNotImplementedError):
-            _run(driver.advance(now_ms=_NOW_MS))
-        # rehusado ANTES de cualquier persistencia.
+        jobs = _FakeJobManager([])
+        driver = _make_driver(store, tmp_path, job_manager=jobs)
+        with pytest.raises(SensitivityNTrialsNotConfigured):
+            _run(
+                driver.advance(
+                    now_ms=_NOW_MS,
+                    stage_inputs=StageInputs(replay_results_dir=str(tmp_path / "replay_run")),
+                )
+            )
+        # rehusado ANTES de cualquier persistencia o spawn.
         assert _read_candidate(db_path, "cand1")["state"] == "WFO_PASSED"
         assert _count_rows(db_path, "campaign_gate_results", candidate_id="cand1") == 0
+        assert jobs.spawn_calls == []
+
+    def test_sensitivity_missing_replay_results_dir_refuses_fail_loud_before_spawn(self, tmp_path):
+        """Phase 8: `sensitivity_n_trials` provisto, pero NI `StageInputs.
+        replay_results_dir` NI una fila PASS persistida de `gate_id='replay'`
+        existen -- `SensitivityReplayResultsDirUnavailableError`, nunca un
+        fallback silencioso a otro directorio (ej. Cribado)."""
+        db_path, store = _make_store(tmp_path)
+        _seed_campaign(db_path, "camp1")
+        _seed_candidate_at(db_path, "camp1", "cand1", "WFO_PASSED")
+        jobs = _FakeJobManager([])
+        driver = _make_driver(store, tmp_path, job_manager=jobs)
+        with pytest.raises(SensitivityReplayResultsDirUnavailableError):
+            _run(
+                driver.advance(
+                    now_ms=_NOW_MS, stage_inputs=StageInputs(sensitivity_n_trials=25)
+                )
+            )
+        assert _read_candidate(db_path, "cand1")["state"] == "WFO_PASSED"
+        assert _count_rows(db_path, "campaign_gate_results", candidate_id="cand1") == 0
+        assert jobs.spawn_calls == []
+
+    def test_sensitivity_ignores_non_pass_persisted_replay_rows(self, tmp_path):
+        """Un `gate_id='replay'` persistido con veredicto != PASS (ej. un
+        retry `ENGINE_ERROR` anterior) NUNCA cuenta como fuente valida --
+        `_resolve_replay_results_dir` exige `verdict == 'PASS'`."""
+        db_path, store = _make_store(tmp_path)
+        _seed_campaign(db_path, "camp1")
+        _seed_candidate_at(db_path, "camp1", "cand1", "WFO_PASSED")
+        _seed_gate_result(
+            db_path,
+            campaign_id="camp1",
+            candidate_id="cand1",
+            gate_id="replay",
+            verdict="ENGINE_ERROR",
+            artifact_path=None,
+        )
+        jobs = _FakeJobManager([])
+        driver = _make_driver(store, tmp_path, job_manager=jobs)
+        with pytest.raises(SensitivityReplayResultsDirUnavailableError):
+            _run(
+                driver.advance(
+                    now_ms=_NOW_MS, stage_inputs=StageInputs(sensitivity_n_trials=25)
+                )
+            )
+        assert jobs.spawn_calls == []
+
+    def test_sensitivity_spawns_robustness_using_stage_inputs_replay_dir(self, tmp_path):
+        """Phase 8: sin `robustness_json_path`, pero con `replay_results_dir`
+        + `sensitivity_n_trials` explicitos -- el driver spawnea `run_
+        robustness.py --input <replay_results_dir> --n-trials <n>` (NUNCA
+        `--use-nautilus-cache`) y consume el artefacto que "produce"."""
+        db_path, store = _make_store(tmp_path)
+        _seed_campaign(db_path, "camp1")
+        _seed_candidate_at(db_path, "camp1", "cand1", "WFO_PASSED")
+        replay_dir = tmp_path / "replay_run"
+        robustness_path = tmp_path / "robustness.json"
+
+        def _make_output():
+            _write_robustness(robustness_path)
+            return robustness_path, "done", None
+
+        jobs = _FakeJobManager([_make_output])
+        driver = _make_driver(store, tmp_path, job_manager=jobs)
+        thresholds = SensitivityThresholds(dsr_min=DSR_MIN)
+        result = _run(
+            driver.advance(
+                now_ms=_NOW_MS,
+                stage_inputs=StageInputs(
+                    replay_results_dir=str(replay_dir),
+                    sensitivity_n_trials=25,
+                    sensitivity_thresholds=thresholds,
+                ),
+            )
+        )
+        assert result.verdict == Verdict.PASS
+        assert _read_candidate(db_path, "cand1")["state"] == "SENSITIVITY_PASSED"
+        assert len(jobs.spawn_calls) == 1
+        assert jobs.spawn_calls[0]["cmd_args"] == [
+            "--input", str(replay_dir), "--n-trials", "25",
+        ]
+        assert jobs.spawn_calls[0]["allow_cache_flag"] is False
+
+    def test_sensitivity_spawns_robustness_using_persisted_replay_artifact_path(self, tmp_path):
+        """Phase 8: `StageInputs.replay_results_dir` OMITIDO -- el driver
+        reconstruye el directorio desde la fila PASS ya persistida de
+        `gate_id='replay'` (`Path(artifact_path).parent`), sin que el caller
+        tenga que re-proveerlo en esta llamada a `advance()` (el escenario
+        realista de "proceso reiniciado" / caller sin memoria del path)."""
+        db_path, store = _make_store(tmp_path)
+        _seed_campaign(db_path, "camp1")
+        _seed_candidate_at(db_path, "camp1", "cand1", "WFO_PASSED")
+        replay_dir = tmp_path / "replay_run"
+        _seed_gate_result(
+            db_path,
+            campaign_id="camp1",
+            candidate_id="cand1",
+            gate_id="replay",
+            verdict="PASS",
+            artifact_path=str(replay_dir / "metrics.json"),
+        )
+        robustness_path = tmp_path / "robustness.json"
+
+        def _make_output():
+            _write_robustness(robustness_path)
+            return robustness_path, "done", None
+
+        jobs = _FakeJobManager([_make_output])
+        driver = _make_driver(store, tmp_path, job_manager=jobs)
+        thresholds = SensitivityThresholds(dsr_min=DSR_MIN)
+        result = _run(
+            driver.advance(
+                now_ms=_NOW_MS,
+                stage_inputs=StageInputs(
+                    sensitivity_n_trials=25, sensitivity_thresholds=thresholds
+                ),
+            )
+        )
+        assert result.verdict == Verdict.PASS
+        assert _read_candidate(db_path, "cand1")["state"] == "SENSITIVITY_PASSED"
+        assert jobs.spawn_calls[0]["cmd_args"] == [
+            "--input", str(replay_dir), "--n-trials", "25",
+        ]
+
+    def test_sensitivity_spawn_failure_becomes_engine_error_not_exception(self, tmp_path):
+        """Un fallo GENUINO de subprocess (job status != 'done') se convierte
+        en `Verdict.ENGINE_ERROR` -- nunca escapa como excepcion -- espejo del
+        mismo contrato que `_spawn_backtest`/`_spawn_wfo` ya cumplen."""
+        db_path, store = _make_store(tmp_path)
+        _seed_campaign(db_path, "camp1")
+        _seed_candidate_at(db_path, "camp1", "cand1", "WFO_PASSED")
+
+        def _make_failure():
+            return None, "error", "simulated subprocess crash"
+
+        jobs = _FakeJobManager([_make_failure])
+        driver = _make_driver(store, tmp_path, job_manager=jobs)
+        thresholds = SensitivityThresholds(dsr_min=DSR_MIN)
+        result = _run(
+            driver.advance(
+                now_ms=_NOW_MS,
+                stage_inputs=StageInputs(
+                    replay_results_dir=str(tmp_path / "replay_run"),
+                    sensitivity_n_trials=25,
+                    sensitivity_thresholds=thresholds,
+                ),
+            )
+        )
+        assert result.verdict == Verdict.ENGINE_ERROR
+        # ENGINE_ERROR no avanza estado (design.md D-3).
+        assert _read_candidate(db_path, "cand1")["state"] == "WFO_PASSED"
 
     def test_scenarios_pass_scans_results_root_no_spawn(self, tmp_path):
         db_path, store = _make_store(tmp_path)
@@ -1146,6 +1336,28 @@ class TestHttpExceptionFromJobManagerNeverLeaksOutOfDriver:
         assert result.gate_id == "wfo"
         assert _read_candidate(db_path, "cand1")["state"] == "REPLAY_PASSED"
 
+    def test_sensitivity_stage_also_converts_http_exception_to_engine_error(self, tmp_path):
+        """Phase 8: mismo catch existe en `_spawn_robustness` -- prueba el
+        tercer call site, no solo `_spawn_backtest`/`_spawn_wfo`."""
+        db_path, store = _make_store(tmp_path)
+        _seed_campaign(db_path, "camp1")
+        _seed_candidate_at(db_path, "camp1", "cand1", "WFO_PASSED")
+        jobs = _FakeJobManagerRaisingHTTPException(500, "Failed to launch subprocess: boom")
+        driver = _make_driver(store, tmp_path, job_manager=jobs)
+        result = _run(
+            driver.advance(
+                now_ms=_NOW_MS,
+                stage_inputs=StageInputs(
+                    replay_results_dir=str(tmp_path / "replay_run"),
+                    sensitivity_n_trials=25,
+                    sensitivity_thresholds=SensitivityThresholds(dsr_min=DSR_MIN),
+                ),
+            )
+        )
+        assert result.verdict == Verdict.ENGINE_ERROR
+        assert result.gate_id == "sensitivity"
+        assert _read_candidate(db_path, "cand1")["state"] == "WFO_PASSED"
+
 
 # ---------------------------------------------------------------------
 # GRUPO A (judgment-day round 2, WARNING, ambos jueces): `JobManager.
@@ -1205,4 +1417,27 @@ class TestOSErrorFromJobManagerNeverLeaksOutOfDriver:
         assert result.verdict == Verdict.ENGINE_ERROR
         assert result.gate_id == "wfo"
         assert _read_candidate(db_path, "cand1")["state"] == "REPLAY_PASSED"
+        assert _count_rows(db_path, "campaign_gate_results", candidate_id="cand1") == 1
+
+    def test_sensitivity_stage_also_converts_os_error_to_engine_error(self, tmp_path):
+        """Phase 8: mismo catch existe en `_spawn_robustness` -- prueba el
+        tercer call site, no solo `_spawn_backtest`/`_spawn_wfo`."""
+        db_path, store = _make_store(tmp_path)
+        _seed_campaign(db_path, "camp1")
+        _seed_candidate_at(db_path, "camp1", "cand1", "WFO_PASSED")
+        jobs = _FakeJobManagerRaisingOSError("[Errno 28] No space left on device")
+        driver = _make_driver(store, tmp_path, job_manager=jobs)
+        result = _run(
+            driver.advance(
+                now_ms=_NOW_MS,
+                stage_inputs=StageInputs(
+                    replay_results_dir=str(tmp_path / "replay_run"),
+                    sensitivity_n_trials=25,
+                    sensitivity_thresholds=SensitivityThresholds(dsr_min=DSR_MIN),
+                ),
+            )
+        )
+        assert result.verdict == Verdict.ENGINE_ERROR
+        assert result.gate_id == "sensitivity"
+        assert _read_candidate(db_path, "cand1")["state"] == "WFO_PASSED"
         assert _count_rows(db_path, "campaign_gate_results", candidate_id="cand1") == 1

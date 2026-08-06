@@ -32,7 +32,20 @@ SUGGESTION -- judge A: hand-coding a copy of the suffix here would let this
 test silently drift from `spawn()`'s real construction, the exact failure
 mode it exists to prevent) -- and feeds that full argv into the REAL
 `_parse_args` of the target CLI. No subprocess, no Nautilus import, no
-backtest execution."""
+backtest execution.
+
+EXTENSION (Phase 8, `campaign-governance-layer`): `SENSITIVITY_PASSED`
+(`scripts/run_robustness.py`) was the ONLY post-MINTED stage without a real
+spawn path -- `CampaignDriver._spawn_robustness` closes that gap, and this
+CLI had the EXACT same `--yes` blind spot `run_backtest_nautilus.py` had
+before its own fix above: `run_robustness.py` never defined `--yes`/`-y`,
+so feeding it the `--output <path> --yes` suffix `JobManager.spawn()`
+unconditionally appends would have aborted with `SystemExit(2)` before this
+test class was added. Fixed the same way: a no-op `--yes`/`-y` flag on
+`scripts/run_robustness.py::_parse_args`. `TestRobustnessCliAcceptsDriverArgv`
+below drives `_spawn_robustness` for real (same `_ArgvCapturingJobManager`
+pattern) and feeds the captured argv into `run_robustness.py`'s REAL
+`_parse_args`."""
 
 from __future__ import annotations
 
@@ -156,8 +169,21 @@ class TestBacktestCliAcceptsDriverArgvForEveryBacktestFamilyStage:
         assert args.yes is True
         if gate_id == "cribado":
             assert args.use_nautilus_cache is True
+            # El screening por cache EXIGE `compat_fixed_slippage`: el CLI
+            # aborta en RUNTIME con "Nautilus-native cache screening supports
+            # only --execution-mode compat_fixed_slippage" si recibe el cache
+            # con su default `nautilus_trade_fill`. argparse acepta la
+            # combinacion invalida sin chistar, asi que el resto de este
+            # archivo (que solo verifica que el argv PARSEE) no la detectaba:
+            # se descubrio corriendo una campana real, donde TODO spawn de
+            # Cribado moria. CLAUDE.md ya declara el par en "Terminologia
+            # canonica de backtesting": Cribado = cache (+compat).
+            assert args.execution_mode == "compat_fixed_slippage"
         else:
             assert args.use_nautilus_cache is False
+            # Replay/OOS validan PnL: jamas en modo compat (baseline/debug),
+            # siempre con los fills nativos del SimulatedExchange.
+            assert args.execution_mode != "compat_fixed_slippage"
 
 
 class TestWfoCliAcceptsDriverArgv:
@@ -176,4 +202,38 @@ class TestWfoCliAcceptsDriverArgv:
         assert args.strategy == _STRATEGY
         assert args.date_from == _IS_FROM
         assert args.date_to == _IS_TO
+        assert args.yes is True
+
+
+class TestRobustnessCliAcceptsDriverArgv:
+    """`SENSITIVITY_PASSED` spawns `run_robustness.py` via `CampaignDriver.
+    _spawn_robustness` (Phase 8, `campaign-governance-layer`) -- unlike the
+    backtest-family/WFO stages, this CLI takes `--input <results dir>` +
+    `--n-trials <n>`, not `--strategy`/`--strategies-dir`/`--from`/`--to`."""
+
+    def test_real_parser_accepts_the_exact_argv_the_driver_builds(self, tmp_path):
+        db_path, store = _make_store(tmp_path)
+        _seed_campaign(db_path, "camp1")
+        jobs = _ArgvCapturingJobManager(tmp_path / "out" / "robustness.json")
+        driver = _make_driver(store, tmp_path, job_manager=jobs)
+        replay_dir = str(tmp_path / "replay_run")
+
+        _run(
+            driver._spawn_robustness(
+                results_dir=replay_dir, n_trials=25, poll_interval_s=0
+            )
+        )
+        assert jobs.captured_full_argv is not None
+
+        from run_robustness import _parse_args  # real target parser
+
+        # Must NOT raise SystemExit (argparse error) -- the exact regression
+        # this test exists to catch: `run_robustness.py` never defined
+        # `--yes`/`-y` before this fix, so `JobManager.spawn()`'s
+        # unconditional `--output <path> --yes` suffix would have aborted
+        # with `SystemExit(2)` ("unrecognized arguments: --yes") before this
+        # spawn path could ever produce a real `robustness.json`.
+        args = _parse_args(jobs.captured_full_argv)
+        assert args.input == replay_dir
+        assert args.n_trials == 25
         assert args.yes is True

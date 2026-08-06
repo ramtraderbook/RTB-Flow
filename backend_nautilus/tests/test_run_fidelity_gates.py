@@ -1,7 +1,10 @@
 import builtins
+import json
 import sys
 import types
+from pathlib import Path
 
+import scripts.run_fidelity_gates as run_fidelity_gates
 from scripts.run_fidelity_gates import (
     BASE_GATE_ARGS,
     GATE_BY_PATTERN,
@@ -13,6 +16,7 @@ from scripts.run_fidelity_gates import (
     _environment_metadata,
     _gate_result,
     _pytest_args_for_scope,
+    _reset_stale_summary,
     _run_nightly_characterization,
     _selected_gates,
     _summarize_characterization,
@@ -442,3 +446,131 @@ def test_run_nightly_characterization_adds_project_root_before_import(monkeypatc
 
     assert report_path == PROJECT_ROOT / "results/parity_characterization/2026-06-12.json"
     assert report == {"cells": []}
+
+
+# ---------------------------------------------------------------------
+# Stale-verdict loop fix (2026-08-06): a summary left over from a PREVIOUS
+# run must never block/poison THIS run's own gate tests. `main()` never
+# executes here (the real gate suite takes ~14min and writes shared repo
+# state, per the launch prompt's hard rule) -- `subprocess.run` is faked at
+# the module level so no real pytest/backtest subprocess ever spawns.
+# ---------------------------------------------------------------------
+
+
+def test_reset_stale_summary_removes_an_existing_file(tmp_path):
+    summary = tmp_path / "fidelity_gates_summary.json"
+    summary.write_text(json.dumps({"gate_status": "failed"}), encoding="utf-8")
+
+    _reset_stale_summary(str(summary))
+
+    assert not summary.exists()
+
+
+def test_reset_stale_summary_is_a_noop_when_no_file_exists(tmp_path):
+    summary = tmp_path / "fidelity_gates_summary.json"
+    assert not summary.exists()
+
+    _reset_stale_summary(str(summary))  # must not raise
+
+    assert not summary.exists()
+
+
+class _FakeCompletedProcess:
+    def __init__(self, returncode: int, stdout: str, stderr: str = ""):
+        self.returncode = returncode
+        self.stdout = stdout
+        self.stderr = stderr
+
+
+def test_main_neutralises_a_pre_seeded_failed_summary_before_gates_run(tmp_path, monkeypatch):
+    """Proves the loop is broken: a summary PRE-SEEDED as `"failed"` (the
+    exact state a prior crashed/interrupted run could leave behind) must
+    NOT survive into this run's own gate execution, and this run's fresh
+    verdict is NOT influenced by the stale one.
+
+    `--pytest-args` bypasses `_pytest_args_for_scope`'s own dynamic-deselect
+    `subprocess.run` call (an unrelated collection step), so exactly ONE
+    faked `subprocess.run` call represents the actual gate command --
+    inside it, `seen_summary_exists_at_run_time` records whether the
+    pre-seeded stale file was still on disk at that point. It must not be:
+    that is precisely the condition (a native backtest spawned mid-test
+    consulting `get_gate_status()` against this same path) that used to
+    latch the repo."""
+    summary_path = tmp_path / "fidelity_gates_summary.json"
+    summary_path.write_text(
+        json.dumps({"gate_status": "failed", "failed_gates": ["wall_clock"]}),
+        encoding="utf-8",
+    )
+
+    seen_summary_exists_at_run_time = []
+
+    def _fake_run(cmd, **kwargs):
+        seen_summary_exists_at_run_time.append(Path(summary_path).exists())
+        return _FakeCompletedProcess(
+            returncode=0,
+            stdout=(
+                "backend_nautilus/tests/test_no_wall_clock_backtest_paths.py::"
+                "test_x PASSED [100%]\n"
+            ),
+        )
+
+    monkeypatch.setattr(run_fidelity_gates.subprocess, "run", _fake_run)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "run_fidelity_gates.py",
+            "--pytest-args",
+            "backend_nautilus/tests/test_no_wall_clock_backtest_paths.py",
+            "--summary",
+            str(summary_path),
+        ],
+    )
+
+    exit_code = run_fidelity_gates.main()
+
+    # Exactly one gate command was executed, and by the time it "ran" the
+    # stale file was already gone -- the reset happened before, not after.
+    assert seen_summary_exists_at_run_time == [False]
+    assert exit_code == 0
+    written = json.loads(summary_path.read_text(encoding="utf-8"))
+    assert written["gate_status"] == "passed"
+    assert written["failed_gates"] == []
+
+
+def test_main_still_produces_untested_summary_if_no_prior_file_existed(tmp_path, monkeypatch):
+    """A crashed/interrupted run must leave the repo in the PERMISSIVE
+    `untested` state, never a stale `passed` -- `_reset_stale_summary` is a
+    plain delete-if-present, never a "write a green placeholder" shortcut.
+    Simulated here by a subprocess that never completes the write (mirrors
+    `get_gate_status()`'s own missing-file contract, `run_backtest_
+    nautilus.py`) -- this test only proves `main()` never fabricates a
+    summary file when none existed and the run is interrupted before its
+    own final `write_text`."""
+    summary_path = tmp_path / "fidelity_gates_summary.json"
+    assert not summary_path.exists()
+
+    def _fake_run_raises(cmd, **kwargs):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(run_fidelity_gates.subprocess, "run", _fake_run_raises)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "run_fidelity_gates.py",
+            "--pytest-args",
+            "backend_nautilus/tests/test_no_wall_clock_backtest_paths.py",
+            "--summary",
+            str(summary_path),
+        ],
+    )
+
+    try:
+        run_fidelity_gates.main()
+    except KeyboardInterrupt:
+        pass
+
+    # No summary was ever written -- get_gate_status() reads a missing file
+    # as "untested" (permissive), never fabricates a stale "passed".
+    assert not summary_path.exists()

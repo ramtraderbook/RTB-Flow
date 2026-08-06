@@ -33,10 +33,12 @@ ALCANCE EXPLICITO DE ESTE SLICE (documentado, no oculto):
   Questions, decision explicita del launch prompt de Fase 3) -- este driver
   no intenta alcanzarlos; un candidato que llega a `APPROVED_FOR_PAPER`
   queda ahi hasta que esos contratos se definan en un slice futuro.
-- Spawning REAL de subprocess esta implementado SOLO para los CLIs
-  VERIFICADOS linea-por-linea en este slice: `scripts/run_backtest_
-  nautilus.py` (SMOKE queda fuera del alcance de `advance()`, pero
-  CRIBADO/REPLAY/OOS comparten el mismo CLI) y `scripts/run_wfo_nautilus.py`.
+- Spawning REAL de subprocess esta implementado para los CLIs VERIFICADOS
+  linea-por-linea: `scripts/run_backtest_nautilus.py` (SMOKE queda fuera del
+  alcance de `advance()`, pero CRIBADO/REPLAY/OOS comparten el mismo CLI),
+  `scripts/run_wfo_nautilus.py`, y -- desde Phase 8 de este cambio
+  (`campaign-governance-layer`) -- `scripts/run_robustness.py`
+  (`SENSITIVITY_PASSED`, ver `_spawn_robustness` mas abajo).
   CORRECCION (judgment-day round 1, GRUPO A): la afirmacion original de
   "VERIFICADOS linea-por-linea" era falsa para `run_backtest_nautilus.py` --
   `JobManager.spawn()` (`_subprocess_job.py`) le agrega `--yes` a TODO
@@ -53,11 +55,36 @@ ALCANCE EXPLICITO DE ESTE SLICE (documentado, no oculto):
   ningun subprocess -- los 51 tests de driver pre-existentes NUNCA lo
   hubieran detectado porque todos sustituyen `_FakeJobManager`, que fabrica
   el artefacto sin pasar por un parser real.
-  `SENSITIVITY_PASSED` (`scripts/run_robustness.py`, NO auditado en este
-  slice) NO tiene spawn real -- `advance()` EXIGE que el caller provea
+  `SENSITIVITY_PASSED` (`scripts/run_robustness.py`) era el UNICO stage
+  post-MINTED sin spawn real hasta Phase 8 de este cambio
+  (`campaign-governance-layer`): `advance()` exigia que el caller proveyera
   `StageInputs.robustness_json_path` de una corrida ya hecha fuera de banda,
-  o rehusa con `EngineSpawnNotImplementedError` (fail-loud, nunca inventa un
-  cmd-arg no verificado contra codigo real -- regla dura del launch prompt).
+  o rehusaba con `EngineSpawnNotImplementedError`. Phase 8 cierra ese hueco
+  -- `scripts/run_robustness.py::_parse_args` gano el mismo `--yes`/`-y`
+  no-op (este CLI tampoco tiene prompt interactivo, igual que
+  `run_backtest_nautilus.py`), pineado por el MISMO test de contrato de argv
+  (`test_campaign_driver_argv_contract.py`, extendido con una clase
+  dedicada para `_spawn_robustness`). El insumo del analisis (`--input
+  <results dir>`) SIEMPRE viene de la corrida REPLAY (la fiel
+  `nautilus_trade_fill`, CLAUDE.md "Cribado NUNCA para PnL/WR") -- NUNCA de
+  Cribado: `_resolve_replay_results_dir` toma `StageInputs.replay_
+  results_dir` si el caller lo proveyo, o reconstruye el directorio desde
+  la fila PASS ya persistida de `campaign_gate_results` para
+  `gate_id="replay"` de ESTE candidato (`Path(artifact_path).parent`, ya
+  que `ReplayGate.evaluate` siempre estampa `artifact_path=str(<results_
+  dir>/metrics.json)`); si ninguna de las dos fuentes existe, rehusa
+  fail-loud con `SensitivityReplayResultsDirUnavailableError` en vez de
+  adivinar o caer silenciosamente al directorio de otro stage. `--n-trials`
+  es CONDICIONALMENTE obligatorio en ese CLI cuando corre DSR (la seleccion
+  default lo incluye) -- `stats/dsr.py` documenta que un default silencioso
+  de 1 infla deshonestamente el DSR, asi que este driver NUNCA inventa un
+  valor: `StageInputs.sensitivity_n_trials` es `None` por default (mismo
+  patron sentinel que `sensitivity_thresholds`), y su ausencia al momento
+  de spawnear rehusa fail-closed con `SensitivityNTrialsNotConfigured`
+  ANTES de construir ningun cmd-arg -- espejo del fail-closed ya existente
+  de `SensitivityThresholds`/`ThresholdsNotConfigured`. Un caller que
+  provea `StageInputs.robustness_json_path` explicito sigue evitando el
+  spawn por completo (comportamiento sin cambio).
   `SCENARIOS_PASSED`/`LATENCY_PASSED`/`APPROVED_FOR_PAPER` NUNCA spawnean --
   esos tres gates de Fase 3 ya estan disenados para escanear `results_root`
   por un receipt YA PRODUCIDO (mismo patron que
@@ -124,10 +151,11 @@ from backend_nautilus.campaign.errors import (
     CandidateNotFound,
     CandidateNotMintedError,
     CorruptPersistedState,
-    EngineSpawnNotImplementedError,
     MintedYamlParametersNotJsonSerializableError,
     MintedYamlParamsMismatchError,
     MintedYamlUnparseableError,
+    SensitivityNTrialsNotConfigured,
+    SensitivityReplayResultsDirUnavailableError,
     UnknownStageError,
 )
 from backend_nautilus.campaign.gates.analysis_gates import (
@@ -150,6 +178,7 @@ from backend_nautilus.campaign.store import CampaignStore
 
 _BACKTEST_CLI = PROJECT_ROOT / "scripts" / "run_backtest_nautilus.py"
 _WFO_CLI = PROJECT_ROOT / "scripts" / "run_wfo_nautilus.py"
+_ROBUSTNESS_CLI = PROJECT_ROOT / "scripts" / "run_robustness.py"
 
 # gate_id del UNICO stage estructuralmente autorizado a pedir
 # `--use-nautilus-cache` (CLAUDE.md "Cribado NUNCA para PnL/WR").
@@ -270,9 +299,22 @@ class StageInputs:
       el campo que le corresponde.
     - `wfo_json_path`: WFO -- `None` ⇒ el driver spawnea
       `run_wfo_nautilus.py` (real, verificado en este slice).
-    - `robustness_json_path`: SENSITIVITY -- OBLIGATORIO
-      (`run_robustness.py` no tiene spawn real en este slice, ver docstring
-      de modulo) -- su ausencia rehusa con `EngineSpawnNotImplementedError`.
+    - `robustness_json_path`: SENSITIVITY -- `None` ⇒ el driver (Phase 8)
+      spawnea `run_robustness.py` (real, verificado esa fase) sobre el
+      directorio de resultados REPLAY (ver `replay_results_dir` arriba /
+      `sensitivity_n_trials` abajo, y `_resolve_replay_results_dir`);
+      provisto explicitamente, el driver evita el spawn por completo (mismo
+      comportamiento que `wfo_json_path`/los `*_results_dir` de arriba).
+    - `sensitivity_n_trials`: Phase 8 -- SOLO relevante cuando `robustness_
+      json_path is None` (el driver esta a punto de spawnear). Espejo del
+      patron sentinel de `sensitivity_thresholds`: `None` por default,
+      NUNCA un entero inventado (`run_robustness.py --n-trials` es
+      CONDICIONALMENTE obligatorio cuando DSR corre, y `stats/dsr.py`
+      documenta que un default silencioso de 1 infla deshonestamente el
+      DSR) -- ausente al momento de spawnear ⇒
+      `SensitivityNTrialsNotConfigured` (fail-closed, ANTES de construir
+      ningun cmd-arg). Ignorado por completo cuando `robustness_json_path`
+      ya fue provisto (nada que spawnear).
     - `sensitivity_thresholds`: `SensitivityThresholds` -- ausente/incompleta
       ⇒ `ThresholdsNotConfigured` (el propio gate se rehusa, comportamiento
       YA shippeado en Fase 3, sin cambio aca).
@@ -289,6 +331,7 @@ class StageInputs:
     oos_results_dir: Optional[str] = None
     wfo_json_path: Optional[str] = None
     robustness_json_path: Optional[str] = None
+    sensitivity_n_trials: Optional[int] = None
     sensitivity_thresholds: Optional[SensitivityThresholds] = None
     results_root: str = "results"
     latency_results_root: str = "results/latency_stress"
@@ -619,7 +662,7 @@ class CampaignDriver:
         if gate_id == "wfo":
             return await self._evaluate_wfo(ctx, stage_inputs, poll_interval_s)
         if gate_id == "sensitivity":
-            return self._evaluate_sensitivity(ctx, stage_inputs)
+            return await self._evaluate_sensitivity(ctx, stage_inputs, poll_interval_s)
         if gate_id == "scenarios":
             return self._evaluate_scenarios(ctx, stage_inputs)
         if gate_id == "latency":
@@ -724,16 +767,96 @@ class CampaignDriver:
                 )
         return gate.evaluate(ctx, wfo_json_path=wfo_json_path)
 
-    def _evaluate_sensitivity(self, ctx: GateContext, stage_inputs: StageInputs) -> GateResult:
-        if stage_inputs.robustness_json_path is None:
-            raise EngineSpawnNotImplementedError(
-                "SENSITIVITY_PASSED requiere StageInputs.robustness_json_path "
-                "de una corrida de scripts/run_robustness.py ya hecha fuera "
-                "de banda -- ese CLI no fue verificado en este slice (ver "
-                "docstring de modulo, 'Alcance explicito')"
-            )
+    async def _evaluate_sensitivity(
+        self, ctx: GateContext, stage_inputs: StageInputs, poll_interval_s: float
+    ) -> GateResult:
+        """Phase 8 (`campaign-governance-layer`): a diferencia del resto de
+        `_evaluate_*`, esta version SI puede spawnear un subprocess real
+        (`_spawn_robustness`, ver su docstring) -- cierra el ultimo hueco de
+        la escalera post-MINTED sin spawn (ver docstring de modulo,
+        'Alcance explicito'). `robustness_json_path` provisto por el caller
+        sigue evitando el spawn por completo (comportamiento sin cambio)."""
         gate = SensitivityGate(self._store, stage_inputs.sensitivity_thresholds)
-        return gate.evaluate(ctx, robustness_json_path=stage_inputs.robustness_json_path)
+        robustness_json_path = stage_inputs.robustness_json_path
+        if robustness_json_path is None:
+            # Ambos refusals de USO se evaluan ANTES de tocar el store para
+            # resolver el directorio de resultados o de spawnear nada --
+            # mismo criterio que el resto de la taxonomia Fase 4/8
+            # (`CacheFlagRefusedError`, `CandidateNotMintedError`, ...):
+            # errores de invocacion del driver son excepciones, nunca un
+            # `GateResult` `ENGINE_ERROR` (ese contrato queda reservado para
+            # un fallo GENUINO del subprocess/artefacto ya en curso).
+            if stage_inputs.sensitivity_n_trials is None:
+                raise SensitivityNTrialsNotConfigured(
+                    f"campaign_id={ctx.campaign_id!r} candidate_id="
+                    f"{ctx.candidate_id!r}: SENSITIVITY_PASSED esta por "
+                    f"spawnear scripts/run_robustness.py pero StageInputs."
+                    f"sensitivity_n_trials es None -- rehusado ANTES de "
+                    f"construir ningun cmd-arg (nunca se inventa un "
+                    f"--n-trials, ver stats/dsr.py)"
+                )
+            replay_results_dir = self._resolve_replay_results_dir(stage_inputs)
+            robustness_json_path, spawn_error = await self._spawn_robustness(
+                results_dir=replay_results_dir,
+                n_trials=stage_inputs.sensitivity_n_trials,
+                poll_interval_s=poll_interval_s,
+            )
+            if robustness_json_path is None:
+                return engine_error_result(
+                    gate_id=gate.gate_id, ctx=ctx, artifact_path=None,
+                    artifact_sha256=None,
+                    reason=(
+                        f"spawn de run_robustness.py (sensitivity) fallo: "
+                        f"{spawn_error}"
+                    ),
+                )
+        return gate.evaluate(ctx, robustness_json_path=robustness_json_path)
+
+    def _resolve_replay_results_dir(self, stage_inputs: StageInputs) -> str:
+        """Resuelve el directorio de resultados que `_spawn_robustness`
+        debe analizar -- SIEMPRE la corrida REPLAY (la fiel `nautilus_
+        trade_fill`), NUNCA Cribado (CLAUDE.md 'Cribado NUNCA para PnL/WR').
+
+        Orden de resolucion (documentado, sin adivinar):
+        1. `stage_inputs.replay_results_dir`, si el caller lo proveyo
+           explicitamente en ESTA llamada a `advance()`.
+        2. La fila PASS ya persistida en `campaign_gate_results` para
+           `gate_id='replay'` de este candidato (`store.list_gate_results`,
+           la MISMA fuente de verdad que `reporting.py` usa para el
+           historial de evidencia) -- se toma la ULTIMA (mas reciente) fila
+           que matchea `gate_id == 'replay'` y `verdict == 'PASS'`, y se
+           reconstruye el directorio desde su `artifact_path`
+           (`Path(artifact_path).parent`, ya que `ReplayGate.evaluate`
+           SIEMPRE estampa `artifact_path=str(<results_dir>/metrics.json)`
+           -- ver `backtest_gates.py::ReplayGate.evaluate`). Solo puede
+           existir UNA fila PASS de `gate_id='replay'` en el flujo normal
+           (una vez REPLAY_PASSED, `_next_gate_id` ya no vuelve a mapear a
+           `'replay'` para este candidato), pero se toma la ultima por si
+           acaso, nunca la primera.
+
+        Si NINGUNA de las dos fuentes existe, rehusa fail-loud con
+        `SensitivityReplayResultsDirUnavailableError` en vez de adivinar un
+        directorio o caer silenciosamente al de otro stage (ej. CRIBADO,
+        cuyo `result_class` es estructuralmente distinto -- `SCREENING`, no
+        `VALIDATED` -- y cuyo PnL/WR CLAUDE.md prohibe usar)."""
+        if stage_inputs.replay_results_dir is not None:
+            return stage_inputs.replay_results_dir
+        for row in reversed(self._store.list_gate_results(self._candidate_id)):
+            if (
+                row["gate_id"] == "replay"
+                and row["verdict"] == Verdict.PASS.value
+                and row["artifact_path"]
+            ):
+                return str(Path(row["artifact_path"]).parent)
+        raise SensitivityReplayResultsDirUnavailableError(
+            f"campaign_id={self._campaign_id!r} candidate_id="
+            f"{self._candidate_id!r}: SENSITIVITY_PASSED esta por spawnear "
+            f"scripts/run_robustness.py pero no hay directorio de "
+            f"resultados REPLAY disponible -- ni StageInputs.replay_"
+            f"results_dir fue provisto, ni existe una fila PASS persistida "
+            f"de gate_id='replay' en campaign_gate_results para este "
+            f"candidato"
+        )
 
     def _evaluate_scenarios(self, ctx: GateContext, stage_inputs: StageInputs) -> GateResult:
         gate = ScenariosGate(self._store, accept_caution=stage_inputs.accept_scenarios_caution)
@@ -823,7 +946,18 @@ class CampaignDriver:
             "--to", date_to,
         ]
         if gate_id == _CRIBADO_GATE_ID:
-            cmd_args.append("--use-nautilus-cache")
+            # `--use-nautilus-cache` EXIGE `--execution-mode compat_fixed_slippage`:
+            # el screening por cache no soporta `nautilus_trade_fill` (el default
+            # del CLI) y aborta con "Nautilus-native cache screening supports only
+            # --execution-mode compat_fixed_slippage". Omitir el modo hacia que
+            # TODO spawn de Cribado muriera -- detectado corriendo una campana
+            # real, no por los tests (el contrato de argv verifica que el argv
+            # PARSEE, no que la COMBINACION sea valida en runtime). CLAUDE.md
+            # "Terminologia canonica de backtesting" ya declara el par:
+            # Cribado = `--use-nautilus-cache` (+compat).
+            cmd_args.extend(
+                ["--use-nautilus-cache", "--execution-mode", "compat_fixed_slippage"]
+            )
         _assert_no_cache_flag_for_stage(gate_id, cmd_args)
 
         try:
@@ -888,6 +1022,61 @@ class CampaignDriver:
                 output_filename_prefix="wfo",
                 log_label="campaign-wfo",
                 metadata={"strategy": self._strategy_name, "from": date_from, "to": date_to},
+            )
+        except HTTPException as exc:
+            # GRUPO C -- ver el mismo catch en `_spawn_backtest` arriba
+            # (409 single-flight / 500 Popen failure), identico contrato.
+            return None, f"JobManager.spawn() raised HTTPException({exc.status_code}): {exc.detail}"
+        except OSError as exc:
+            # GRUPO A (judgment-day round 2, WARNING) -- ver el mismo catch
+            # en `_spawn_backtest` arriba (fallo de filesystem en el
+            # preambulo de I/O de `spawn()`, antes de `Popen`), identico
+            # contrato.
+            return None, f"JobManager.spawn() raised OSError from its I/O preamble: {exc}"
+        await self._await_job(job, poll_interval_s=poll_interval_s)
+        if job.status != "done":
+            return None, (job.error or f"job status={job.status!r}")
+        return str(job.output_path), None
+
+    async def _spawn_robustness(self, *, results_dir: str, n_trials: int, poll_interval_s: float):
+        """Phase 8 (`campaign-governance-layer`): spawnea `scripts/
+        run_robustness.py --input <results_dir> --n-trials <n_trials>`
+        (NUNCA un flag de cache -- ese CLI no expone ninguno, y de todas
+        formas `results_dir` ya fue resuelto por `_resolve_replay_
+        results_dir` para SIEMPRE apuntar a la corrida REPLAY, nunca
+        Cribado), espera su finalizacion, y devuelve `(robustness_json_path,
+        error)`. Mismo contrato de retorno que `_spawn_backtest`/
+        `_spawn_wfo` -- `error` es `None` en exito; en fallo, un string
+        legible, NUNCA levanta por un fallo de subprocess/job (el caller lo
+        convierte en `ENGINE_ERROR` via `engine_error_result`).
+
+        A diferencia de `_spawn_backtest` (donde `--output` de `run_
+        backtest_nautilus.py` espera un DIRECTORIO), `run_robustness.py
+        --output` espera un ARCHIVO -- `report_dict` se serializa
+        directamente a esa ruta exacta (`main()`, `json.dump(report_dict,
+        fh, ...)`). El sufijo `--output <scratch>/robustness_<job_id>.json
+        --yes` que `JobManager.spawn()` agrega (`output_suffix_argv`)
+        coincide EXACTAMENTE con ese contrato sin ningun ajuste especial --
+        mismo caso simple que `_spawn_wfo` (`wfo.json`), no el caso
+        directorio de `_spawn_backtest`.
+
+        `--n-trials` viaja SIEMPRE explicito -- `_evaluate_sensitivity` ya
+        rehuso con `SensitivityNTrialsNotConfigured` ANTES de llamar este
+        metodo si `StageInputs.sensitivity_n_trials` era `None` (nunca se
+        invoca este spawn con un valor inventado, ver docstring de modulo)."""
+        cmd_args = ["--input", results_dir, "--n-trials", str(n_trials)]
+        _assert_no_cache_flag_for_stage("sensitivity", cmd_args)
+        try:
+            job = await self._jobs.spawn(
+                cli_script=_ROBUSTNESS_CLI,
+                cmd_args=cmd_args,
+                output_filename_prefix="robustness",
+                log_label="campaign-sensitivity",
+                metadata={
+                    "strategy": self._strategy_name,
+                    "input": results_dir,
+                    "n_trials": n_trials,
+                },
             )
         except HTTPException as exc:
             # GRUPO C -- ver el mismo catch en `_spawn_backtest` arriba

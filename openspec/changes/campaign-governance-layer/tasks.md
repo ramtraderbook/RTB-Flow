@@ -367,6 +367,99 @@ Test results (real output, verified):
       backend_nautilus/tests/test_run_robustness_strategy_yaml_sha256.py -v`
       → **8 passed**.
 
+## Phase 8: Complete the Automated Ladder
+
+- [x] 8.1 **Auto-spawn the `SENSITIVITY_PASSED` stage** (last post-MINTED
+      stage without a real spawn path). `scripts/run_robustness.py::
+      _parse_args` gained a no-op `--yes`/`-y` flag (this CLI has no
+      interactive prompt, genuinely a no-op -- same reasoning as
+      `run_backtest_nautilus.py`'s own `--yes`, unlike `run_wfo_nautilus.py`/
+      `run_scenarios_nautilus.py` where it suppresses a real confirmation),
+      fixing the exact `JobManager.spawn()`-appends-`--yes`-but-the-CLI-
+      never-defined-it blocker that made CRIBADO/REPLAY/OOS dead-on-arrival
+      in Phase 4 -- verified via the extended argv-contract test
+      (`test_campaign_driver_argv_contract.py::TestRobustnessCliAcceptsDriverArgv`,
+      drives the driver's REAL constructed argv through `run_robustness.py`'s
+      REAL `_parse_args`, no subprocess). `CampaignDriver` gained
+      `_spawn_robustness()` (mirrors `_spawn_backtest`/`_spawn_wfo`'s
+      `(path, error)` return contract, same `HTTPException`/`OSError` ->
+      `ENGINE_ERROR` conversion) and `_resolve_replay_results_dir()`, which
+      sources the analysis input EXCLUSIVELY from the REPLAY stage (never
+      Cribado, CLAUDE.md "Cribado NUNCA para PnL/WR"): `StageInputs.
+      replay_results_dir` if the caller supplies it in THIS call, else the
+      directory reconstructed from the persisted PASS row of
+      `campaign_gate_results` for `gate_id='replay'`
+      (`Path(artifact_path).parent`, since `ReplayGate.evaluate` always
+      stamps `artifact_path=str(<results_dir>/metrics.json)`); neither
+      source available refuses fail-loud with the new
+      `SensitivityReplayResultsDirUnavailableError`, never a guess or a
+      silent fallback to another stage's directory. `--n-trials` is
+      CONDITIONALLY required by that CLI when DSR runs, and `stats/dsr.py`
+      documents that a silent default of 1 dishonestly inflates the DSR --
+      the driver never invents one: new `StageInputs.sensitivity_n_trials:
+      Optional[int] = None` (sentinel pattern, same as `sensitivity_
+      thresholds`), and its absence at spawn time refuses fail-closed with
+      the new `SensitivityNTrialsNotConfigured`, mirroring `SensitivityThresholds`/
+      `ThresholdsNotConfigured`'s existing fail-closed seam. A caller-supplied
+      `StageInputs.robustness_json_path` still bypasses the spawn entirely
+      (unchanged behavior). `EngineSpawnNotImplementedError` is no longer
+      raised by `driver.py` (kept defined in `errors.py`, docstring updated,
+      in case a FUTURE stage needs the same fail-loud pattern before its CLI
+      is audited).
+- [x] 8.2 **Fix the fidelity-gate latch**. `scripts/run_fidelity_gates.py`
+      wrote `fidelity_gates_summary.json` only at the END and never reset it
+      at start -- `get_gate_status()` (`scripts/run_backtest_nautilus.py`)
+      reads that file and blocks `nautilus_trade_fill` when it says
+      `"failed"`; several of this script's own gate tests spawn native
+      backtests mid-test, so one transient failure self-perpetuated
+      (re-running made it WORSE: 1 failed gate became 3 in this session).
+      New `_reset_stale_summary(summary_path)` deletes the summary (best-effort,
+      `Path.unlink(missing_ok=True)`, never crashes on a locked file) BEFORE
+      `main()` invokes pytest -- `get_gate_status()` already treats a MISSING
+      summary as `"untested"` (permissive for native runs, never a
+      promotion claim), so this is the sanctioned in-design state, not a
+      hack. A crash between the reset and the final end-of-run
+      `write_text(...)` leaves the file simply ABSENT (never a stale
+      `"passed"`) -- the reset and the one end-of-run write are the ONLY two
+      places the file is ever touched. Module docstring documents the
+      recovery procedure (both the automatic fix and the manual
+      delete-the-file fallback) so the next person does not lose an hour.
+      **Did NOT execute `scripts/run_fidelity_gates.py`** (hard rule, ~14min
+      + shared repo state, summary was GREEN from a clean run, another agent
+      may be working here) -- tested the reset logic directly: 4 new tests
+      in `backend_nautilus/tests/test_run_fidelity_gates.py` (`_reset_stale_
+      summary` removes-existing-file / no-op-when-absent, plus two `main()`
+      tests with `subprocess.run` faked so no real pytest/backtest ever
+      spawns -- one proves a summary PRE-SEEDED as `"failed"` is gone by the
+      time the fake gate command "runs" and the resulting verdict reflects
+      ONLY this run's fake-passing output; the other proves an interrupted
+      run with no prior file never fabricates a stale `"passed"`).
+
+**Files changed**: `backend_nautilus/campaign/driver.py`,
+`backend_nautilus/campaign/errors.py`, `scripts/run_robustness.py`,
+`scripts/run_fidelity_gates.py`,
+`backend_nautilus/tests/test_campaign_driver.py`,
+`backend_nautilus/tests/test_campaign_driver_argv_contract.py`,
+`backend_nautilus/tests/test_run_fidelity_gates.py`.
+
+Test results (real output, verified):
+- `.venv-nautilus/Scripts/python.exe -m pytest backend_nautilus/tests/ -q -k campaign` -> **500 passed**.
+- `.venv-nautilus/Scripts/python.exe -m pytest backend_nautilus/tests/test_campaign_driver_argv_contract.py -q` -> **5 passed** (new `TestRobustnessCliAcceptsDriverArgv` included).
+- `python -m pytest backend/tests -q -k "campaign or migration"` -> **39 passed**.
+- `.venv-nautilus/Scripts/python.exe -m pytest backend_nautilus/tests/test_run_fidelity_gates.py -q` -> **26 passed** (4 new).
+- `.venv-nautilus/Scripts/python.exe -m pytest backend_nautilus/tests/test_campaign_driver.py -q` -> **67 passed**.
+
+**Known scope limitation (disclosed, not silent)**: `_spawn_robustness`'s
+positive/PASS path is proven end-to-end only against fixtures (unit tests) +
+a standalone argv-parsing demonstration -- no fresh Nautilus backtest was run
+this slice (`backend_nautilus/backtest/` is off-limits per the launch
+prompt's hard rules), so there is no REAL repo `metrics.json` with a
+post-Phase-4 `strategy_yaml_sha256` stamp to drive a genuine end-to-end
+CRIBADO->...->SENSITIVITY_PASSED spawn chain today. This mirrors the exact
+same disclosed limitation already recorded for Phase 7's gap-fix (7.9) --
+resolves naturally the next time anyone runs a fresh `run_backtest_
+nautilus.py` backtest.
+
 ## Test Commands
 
 - P1 Nautilus suite: `C:/Users/Administrator/Desktop/RTB-Flow-v1.0/.venv-nautilus/Scripts/python.exe -m pytest backend_nautilus/tests/test_campaign_*.py -v` (outside `pytest.ini` `testpaths = backend/tests` — must be invoked explicitly).
