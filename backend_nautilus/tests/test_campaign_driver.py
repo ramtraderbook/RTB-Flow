@@ -330,6 +330,9 @@ class TestNextGateId:
             (CampaignState.SCENARIOS_PASSED, "latency"),
             (CampaignState.LATENCY_PASSED, "oos"),
             (CampaignState.OOS_PASSED, "approved_for_paper"),
+            (CampaignState.APPROVED_FOR_PAPER, "paper"),
+            (CampaignState.PAPER_PASSED, "testnet"),
+            (CampaignState.TESTNET_PASSED, "approved_for_real"),
         ],
     )
     def test_chain_mapping(self, state, expected_gate_id):
@@ -355,19 +358,6 @@ class TestNextGateId:
     def test_terminal_refuses(self, state):
         with pytest.raises(CandidateAlreadyTerminalError):
             _next_gate_id(state)
-
-    @pytest.mark.parametrize(
-        "state",
-        [
-            CampaignState.APPROVED_FOR_PAPER,
-            CampaignState.PAPER_PASSED,
-            CampaignState.TESTNET_PASSED,
-        ],
-    )
-    def test_beyond_ladder_refuses(self, state):
-        with pytest.raises(UnknownStageError):
-            _next_gate_id(state)
-
 
 # ---------------------------------------------------------------------
 # mint_candidate() -- params_sha256 closure (design.md D-8 gap).
@@ -929,6 +919,43 @@ class TestAdvanceViaProvidedArtifacts:
         )
         assert result.verdict == Verdict.PASS
         assert _read_candidate(db_path, "cand1")["state"] == "APPROVED_FOR_PAPER"
+
+
+def test_approval_links_refuse_missing_hashed_pass_evidence(tmp_path):
+    db_path, store = _make_store(tmp_path)
+    _seed_campaign(db_path, "camp1")
+    _seed_candidate_at(db_path, "camp1", "cand1", "TESTNET_PASSED")
+    driver = _make_driver(store, tmp_path, job_manager=_FakeJobManager([]))
+
+    with pytest.raises(UnknownStageError, match="hashed PASS 'replay'"):
+        driver._approval_evidence_links()
+
+
+def test_approval_links_return_exact_persisted_ids_and_hashes(tmp_path):
+    db_path, store = _make_store(tmp_path)
+    _seed_campaign(db_path, "camp1")
+    _seed_candidate_at(db_path, "camp1", "cand1", "TESTNET_PASSED")
+    expected = {}
+    for gate_id in ("replay", "paper", "testnet"):
+        digest = hashlib.sha256(gate_id.encode("ascii")).hexdigest()
+        row_id = store.record_gate_evidence_only(
+            campaign_id="camp1",
+            candidate_id="cand1",
+            gate_id=gate_id,
+            verdict=Verdict.PASS.value,
+            artifact_path=f"{gate_id}.json",
+            artifact_sha256=digest,
+            details_json="{}",
+            produced_at_ms=_NOW_MS,
+        )
+        expected[gate_id] = {
+            "id": row_id,
+            "sha256": digest,
+            "verdict": Verdict.PASS.value,
+        }
+    driver = _make_driver(store, tmp_path, job_manager=_FakeJobManager([]))
+
+    assert driver._approval_evidence_links() == expected
 
 
 # ---------------------------------------------------------------------

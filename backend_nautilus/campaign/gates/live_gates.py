@@ -64,6 +64,7 @@ ahora. Import a nivel de MODULO, no lazy (ya no hay motivo para serlo)."""
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 from pathlib import Path
@@ -624,6 +625,19 @@ class PaperParityGate:
                 ),
             )
 
+        snapshot_provenance = {
+            "campaign_id": ctx.campaign_id,
+            "candidate_id": ctx.candidate_id,
+            "strategy": ctx.strategy_name,
+            "strategy_yaml_sha256": ctx.minted_yaml_sha256,
+        }
+        if any(snapshot_payload.get(key) != value for key, value in snapshot_provenance.items()):
+            return _paper_inconclusive_result(
+                gate_id=self.gate_id, ctx=ctx, artifact_path=str(snapshot_path),
+                artifact_sha256=sha256_file(snapshot_path),
+                reason="session snapshot.json provenance no coincide con GateContext",
+            )
+
         live_strategy = snapshot_payload.get("strategy")
         if live_strategy != ctx.strategy_name:
             return _paper_inconclusive_result(
@@ -855,6 +869,12 @@ class PaperParityGate:
                 "comparisons": comparisons,
                 "live_content_bound": False,
                 "session_snapshot_path": str(snapshot_path),
+                "snapshot_provenance": snapshot_provenance,
+                "artifact_refs": {
+                    "metrics": {"path": str(metrics_path), "sha256": sha256_file(metrics_path)},
+                    "trades": {"path": str(trades_path), "sha256": artifact_sha256},
+                    "snapshot": {"path": str(snapshot_path), "sha256": sha256_file(snapshot_path)},
+                },
             },
             produced_at_ms=ctx.now_ms,
         )
@@ -923,8 +943,17 @@ class TestnetEvidenceGate:
 
     gate_id = "testnet"
 
-    def evaluate(self, ctx: GateContext) -> GateResult:
-        raise GateContractNotDefined(
+    def __init__(self, *, min_sessions: int | None = None, max_age_days: int | None = None) -> None:
+        if min_sessions is not None and min_sessions < 1:
+            raise ValueError("min_sessions must be >= 1")
+        if max_age_days is not None and max_age_days < 0:
+            raise ValueError("max_age_days must be >= 0")
+        self._min_sessions, self._max_age_days = min_sessions, max_age_days
+
+    def evaluate(self, ctx: GateContext, *, evidence_path: str | None = None,
+                 sessions_root: str | None = None) -> GateResult:
+        if self._min_sessions is None or self._max_age_days is None:
+            raise GateContractNotDefined(
             f"campaign_id={ctx.campaign_id!r}: TESTNET_PASSED no tiene un "
             f"artefacto per-candidato al que bindearse -- la senal "
             f"automatizada (nautilus-testnet-smoke-gate) es REPO-LEVEL, y "
@@ -933,4 +962,88 @@ class TestnetEvidenceGate:
             f"validate_mainnet_evidence). El gate se rehusa en vez de "
             f"inventar un contrato no verificable contra codigo real (spec "
             f"'declared conservatively, not invented')"
+            )
+        evidence = read_json_artifact(Path(evidence_path or ""))
+        root = Path(sessions_root or "").resolve()
+        accepted: set[str] = set()
+        accepted_paths: set[str] = set()
+        accepted_hashes: set[str] = set()
+        accepted_sessions: list[dict[str, str]] = []
+        for ref in evidence.get("sessions", []) if evidence else []:
+            if not isinstance(ref, dict) or any(ref.get(k) != v for k, v in {
+                "campaign_id": ctx.campaign_id, "candidate_id": ctx.candidate_id,
+                "strategy": ctx.strategy_name, "strategy_yaml_sha256": ctx.minted_yaml_sha256,
+            }.items()):
+                continue
+            relative = ref.get("snapshot_path")
+            path = (root / relative).resolve() if isinstance(relative, str) else root
+            if root not in path.parents or not path.is_file():
+                continue
+            try:
+                raw = path.read_bytes()
+                snapshot = json.loads(raw)
+            except (OSError, json.JSONDecodeError):
+                continue
+            if hashlib.sha256(raw).hexdigest() != ref.get("snapshot_sha256"):
+                continue
+            if any(snapshot.get(k) != ref.get(k) for k in (
+                "campaign_id", "candidate_id", "strategy", "strategy_yaml_sha256"
+            )) or snapshot.get("session_id") != ref.get("session_id"):
+                continue
+            gate = snapshot.get("gate_status") if isinstance(snapshot, dict) else None
+            if not (isinstance(gate, dict) and snapshot.get("status") == "offline"
+                    and snapshot.get("mode") == "testnet" and gate.get("enabled") is True
+                    and gate.get("dry_run") is False and any(
+                        isinstance(t, dict) and t.get("status") == "CLOSED"
+                        for t in snapshot.get("trade_history", []))):
+                continue
+            try:
+                recent = 0 <= ctx.now_ms - int(snapshot["heartbeat_ts"]) <= self._max_age_days * 86_400_000
+            except (KeyError, TypeError, ValueError):
+                recent = False
+            snapshot_hash = ref.get("snapshot_sha256")
+            if (recent and isinstance(ref.get("session_id"), str)
+                    and str(path) not in accepted_paths and snapshot_hash not in accepted_hashes):
+                accepted_paths.add(str(path))
+                accepted_hashes.add(snapshot_hash)
+                accepted.add(ref["session_id"])
+                accepted_sessions.append({
+                    "session_id": ref["session_id"],
+                    "snapshot_path": str(path),
+                    "snapshot_sha256": ref["snapshot_sha256"],
+                    "campaign_id": ctx.campaign_id,
+                    "candidate_id": ctx.candidate_id,
+                    "strategy": ctx.strategy_name,
+                    "strategy_yaml_sha256": ctx.minted_yaml_sha256,
+                })
+        verdict = Verdict.PASS if len(accepted) >= self._min_sessions else Verdict.INCONCLUSIVE
+        artifact = Path(evidence_path) if evidence_path else None
+        return GateResult(self.gate_id, ctx.campaign_id, ctx.candidate_id, verdict,
+                          evidence_path, sha256_file(artifact) if artifact else None,
+                           {"session_ids": sorted(accepted), "min_sessions": self._min_sessions,
+                            "max_age_days": self._max_age_days,
+                            "policy": {"min_sessions": self._min_sessions,
+                                       "max_age_days": self._max_age_days, "now_ms": ctx.now_ms},
+                            "sessions_root": str(root),
+                            "accepted_sessions": accepted_sessions}, ctx.now_ms)
+
+
+class ApprovedForRealGate:
+    """Evidence-only approval; it neither imports nor controls execution lanes."""
+
+    gate_id = "approved_for_real"
+
+    def evaluate(self, ctx: GateContext, *, evidence_links: dict) -> GateResult:
+        required = ("replay", "paper", "testnet")
+        valid = all(
+            isinstance(evidence_links.get(key), dict)
+            and isinstance(evidence_links[key].get("id"), int)
+            and isinstance(evidence_links[key].get("sha256"), str)
+            and evidence_links[key].get("verdict") == Verdict.PASS.value
+            for key in required
+        )
+        return GateResult(
+            self.gate_id, ctx.campaign_id, ctx.candidate_id,
+            Verdict.PASS if valid else Verdict.INCONCLUSIVE, None, None,
+            {"evidence_links": {key: evidence_links.get(key) for key in required}}, ctx.now_ms,
         )

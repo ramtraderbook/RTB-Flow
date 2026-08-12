@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import hashlib
 
 import pytest
 
@@ -42,6 +43,7 @@ from backend_nautilus.campaign.gates.base import (
     engine_error_result,
 )
 from backend_nautilus.campaign.gates.live_gates import (
+    ApprovedForRealGate,
     ApprovedForPaperGate,
     PaperParityGate,
     TestnetEvidenceGate,
@@ -82,6 +84,30 @@ def _ctx(*, results_root="results", now_ms=1735689600000, minted_yaml_sha256=Non
         now_ms=now_ms,
         minted_yaml_sha256=minted_yaml_sha256,
     )
+
+
+def _candidate_evidence(tmp_path, *, session_id="s1", heartbeat_ts=1_000, **snapshot_overrides):
+    root = tmp_path / "sessions"
+    path = root / session_id / "snapshot.json"
+    path.parent.mkdir(parents=True)
+    snapshot = {
+        "status": "offline", "mode": "testnet", "campaign_id": "camp1",
+        "candidate_id": "cand1", "strategy": _STRATEGY,
+        "strategy_yaml_sha256": _MINTED_HASH,
+        "session_id": session_id,
+        "gate_status": {"enabled": True, "dry_run": False},
+        "trade_history": [{"status": "CLOSED"}], "heartbeat_ts": heartbeat_ts,
+        **snapshot_overrides,
+    }
+    path.write_text(json.dumps(snapshot), encoding="utf-8")
+    evidence = tmp_path / "candidate-evidence.json"
+    evidence.write_text(json.dumps({"sessions": [{
+        "session_id": session_id, "snapshot_path": f"{session_id}/snapshot.json",
+        "snapshot_sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+        "campaign_id": "camp1", "candidate_id": "cand1", "strategy": _STRATEGY,
+        "strategy_yaml_sha256": _MINTED_HASH,
+    }]}), encoding="utf-8")
+    return evidence, root
 
 
 def _write_wfo(
@@ -1472,6 +1498,100 @@ class TestTestnetSeam:
         with pytest.raises(GateContractNotDefined):
             TestnetEvidenceGate().evaluate(_ctx())
 
+    @pytest.mark.parametrize("change", [
+        {"candidate_id": "other"}, {"gate_status": {"enabled": True, "dry_run": True}},
+        {"status": "running"}, {"mode": "paper"}, {"trade_history": []},
+    ])
+    def test_candidate_evidence_invalid_or_stale_is_inconclusive(self, tmp_path, change):
+        evidence, root = _candidate_evidence(tmp_path, **change)
+        result = TestnetEvidenceGate(min_sessions=1, max_age_days=1).evaluate(
+            _ctx(now_ms=1_000, minted_yaml_sha256=_MINTED_HASH),
+            evidence_path=str(evidence), sessions_root=str(root),
+        )
+        assert result.verdict == Verdict.INCONCLUSIVE
+
+    def test_candidate_evidence_rehashes_and_accepts_exact_recent_session(self, tmp_path):
+        evidence, root = _candidate_evidence(tmp_path)
+        gate = TestnetEvidenceGate(min_sessions=1, max_age_days=1)
+        assert gate.evaluate(_ctx(now_ms=1_000, minted_yaml_sha256=_MINTED_HASH), evidence_path=str(evidence), sessions_root=str(root)).verdict == Verdict.PASS
+        (root / "s1" / "snapshot.json").write_text("{}", encoding="utf-8")
+        assert gate.evaluate(_ctx(now_ms=1_000, minted_yaml_sha256=_MINTED_HASH), evidence_path=str(evidence), sessions_root=str(root)).verdict == Verdict.INCONCLUSIVE
+
+    def test_candidate_evidence_records_policy_and_accepted_snapshot_references(self, tmp_path):
+        evidence, root = _candidate_evidence(tmp_path)
+        result = TestnetEvidenceGate(min_sessions=1, max_age_days=1).evaluate(
+            _ctx(now_ms=1_000, minted_yaml_sha256=_MINTED_HASH),
+            evidence_path=str(evidence), sessions_root=str(root),
+        )
+        assert result.details["policy"] == {"min_sessions": 1, "max_age_days": 1, "now_ms": 1_000}
+        assert result.details["accepted_sessions"][0]["snapshot_sha256"]
+
+    def test_duplicate_session_references_do_not_satisfy_minimum(self, tmp_path):
+        evidence, root = _candidate_evidence(tmp_path)
+        payload = json.loads(evidence.read_text(encoding="utf-8"))
+        payload["sessions"].append(dict(payload["sessions"][0]))
+        evidence.write_text(json.dumps(payload), encoding="utf-8")
+        result = TestnetEvidenceGate(min_sessions=2, max_age_days=1).evaluate(
+            _ctx(now_ms=1_000, minted_yaml_sha256=_MINTED_HASH),
+            evidence_path=str(evidence), sessions_root=str(root),
+        )
+        assert result.verdict == Verdict.INCONCLUSIVE
+
+    def test_snapshot_session_id_and_identity_must_be_distinct(self, tmp_path):
+        evidence, root = _candidate_evidence(tmp_path)
+        snapshot = root / "s1" / "snapshot.json"
+        payload = json.loads(snapshot.read_text(encoding="utf-8"))
+        payload["session_id"] = "other"
+        snapshot.write_text(json.dumps(payload), encoding="utf-8")
+        refs = json.loads(evidence.read_text(encoding="utf-8"))
+        refs["sessions"][0]["snapshot_sha256"] = hashlib.sha256(snapshot.read_bytes()).hexdigest()
+        evidence.write_text(json.dumps(refs), encoding="utf-8")
+        ctx = _ctx(now_ms=1_000, minted_yaml_sha256=_MINTED_HASH)
+        assert TestnetEvidenceGate(min_sessions=1, max_age_days=1).evaluate(
+            ctx, evidence_path=str(evidence), sessions_root=str(root)).verdict == Verdict.INCONCLUSIVE
+        evidence, root = _candidate_evidence(tmp_path, session_id="s2")
+        payload = json.loads(evidence.read_text(encoding="utf-8"))
+        payload["sessions"].append(dict(payload["sessions"][0], session_id="alias"))
+        evidence.write_text(json.dumps(payload), encoding="utf-8")
+        assert TestnetEvidenceGate(min_sessions=2, max_age_days=1).evaluate(
+            ctx, evidence_path=str(evidence), sessions_root=str(root)).verdict == Verdict.INCONCLUSIVE
+
+    @pytest.mark.parametrize("kwargs", [
+        {"min_sessions": 0, "max_age_days": 1}, {"min_sessions": 1, "max_age_days": -1},
+    ])
+    def test_invalid_policy_is_rejected(self, kwargs):
+        with pytest.raises(ValueError):
+            TestnetEvidenceGate(**kwargs)
+
+
+def test_approved_for_real_requires_exact_passing_evidence_links():
+    gate = ApprovedForRealGate()
+    result = gate.evaluate(_ctx(minted_yaml_sha256=_MINTED_HASH), evidence_links={
+        "replay": {"id": 1, "sha256": "a", "verdict": "PASS"},
+        "paper": {"id": 2, "sha256": "b", "verdict": "PASS"},
+        "testnet": {"id": 3, "sha256": "c", "verdict": "PASS"},
+    })
+    assert result.verdict == Verdict.PASS
+    assert result.details["evidence_links"]["testnet"]["id"] == 3
+
+
+def test_approved_for_real_has_no_execution_dependency(monkeypatch):
+    import builtins
+
+    original_import = builtins.__import__
+    def refusing_execution_import(name, *args, **kwargs):
+        if "execution_gate" in name or "run_live_nautilus" in name:
+            raise AssertionError("approval gate must not import execution")
+        return original_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", refusing_execution_import)
+    result = ApprovedForRealGate().evaluate(_ctx(), evidence_links={
+        "replay": {"id": 1, "sha256": "a", "verdict": "PASS"},
+        "paper": {"id": 2, "sha256": "b", "verdict": "PASS"},
+        "testnet": {"id": 3, "sha256": "c", "verdict": "PASS"},
+    })
+    assert result.verdict == Verdict.PASS
+
 
 # ---------------------------------------------------------------------
 # live_gates.py -- PaperParityGate (Task 9.2, `campaign-governance-layer`).
@@ -1509,7 +1629,7 @@ def _write_replay(results_dir, *, trades: list[dict], strategy_yaml_sha256=_MINT
 
 
 def _write_snapshot(path, *, trades: list[dict], strategy: str = _STRATEGY,
-                     status: str = "offline") -> None:
+                     status: str = "offline", **overrides) -> None:
     """Writes a `snapshot.json` fixture -- same shape `_PublisherThread.
     _build_snapshot` (`scripts/run_live_nautilus.py`) writes: `status` +
     `strategy` + `trade_history` (list of per-trade dicts with direction/
@@ -1517,7 +1637,9 @@ def _write_snapshot(path, *, trades: list[dict], strategy: str = _STRATEGY,
     B-d, judgment day round 1) -- only the FINAL snapshot write sets that;
     callers testing the mid-session-capture refusal override it."""
     path.write_text(
-        json.dumps({"status": status, "strategy": strategy, "trade_history": trades}),
+        json.dumps({"status": status, "campaign_id": "camp1", "candidate_id": "cand1",
+                    "strategy": strategy, "strategy_yaml_sha256": _MINTED_HASH,
+                    "trade_history": trades, **overrides}),
         encoding="utf-8",
     )
 
@@ -1559,6 +1681,19 @@ class TestPaperParityGate:
         assert result.verdict == Verdict.PASS
         assert result.details["trade_count"] == 2
         assert result.details["live_content_bound"] is False
+        assert set(result.details["artifact_refs"]) == {"metrics", "trades", "snapshot"}
+
+    def test_snapshot_provenance_must_match_context(self, tmp_path):
+        trades = [_trade("LONG", "take_profit_1", 1_000_000_000)]
+        replay_dir = tmp_path / "replay"
+        _write_replay(replay_dir, trades=trades)
+        snapshot_path = tmp_path / "snapshot.json"
+        ctx = _ctx(minted_yaml_sha256=_MINTED_HASH)
+        for field in ("campaign_id", "candidate_id", "strategy", "strategy_yaml_sha256"):
+            _write_snapshot(snapshot_path, trades=trades, **{field: "other"})
+            assert PaperParityGate().evaluate(
+                ctx, session_snapshot_path=str(snapshot_path), replay_results_dir=str(replay_dir),
+            ).verdict == Verdict.INCONCLUSIVE
 
     def test_pass_within_one_bar_tolerance(self, tmp_path):
         live_trades = [_trade("LONG", "take_profit_1", 1_000_000_000)]

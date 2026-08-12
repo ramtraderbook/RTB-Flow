@@ -589,5 +589,51 @@ than fabricating a TDD Cycle Evidence table that did not happen.
 
 - P1 Nautilus suite: `C:/Users/Administrator/Desktop/RTB-Flow-v1.0/.venv-nautilus/Scripts/python.exe -m pytest backend_nautilus/tests/test_campaign_*.py -v` (outside `pytest.ini` `testpaths = backend/tests` — must be invoked explicitly).
 - P1 legacy suite: `pytest backend/tests/test_campaign_schema_migration.py` (inside default scope).
+
 - P6 frontend suite: `cd frontend && npm test` (943 passed, full suite) / `npx vitest run src/components/campaign src/pages/CampaignPage.tsx` (48 passed, focused).
 - P7 sensitivity drift guard: `.venv-nautilus/Scripts/python.exe -m pytest backend_nautilus/tests/test_campaign_sensitivity_dsr_threshold.py -v`.
+
+## Priority 0 Slice: Candidate Evidence Chain (updated spec/design)
+
+## Review Workload Forecast
+
+| Field | Value |
+|---|---|
+| Estimated changed lines | 650–780 authored lines, including tests and docs |
+| 400-line budget risk | High; within the explicit 800-line review budget only if kept as one bounded slice |
+| Chained PRs recommended | Yes — two reviewable work units, same coherent feature branch |
+| Decision needed before apply | No (`auto-forecast`; split only if measured diff exceeds 800) |
+| Suggested split | PR 1: loaded-byte identity + snapshot provenance; PR 2: candidate Testnet gate + reporting/docs/verification |
+
+Decision needed before apply: No
+Chained PRs recommended: Yes
+Chain strategy: feature-branch-chain
+400-line budget risk: High
+
+### Suggested Work Units
+
+| Unit | Goal | Likely PR | Focused test command | Runtime harness | Rollback boundary |
+|---|---|---|---|---|---|
+| P0-A | Freeze loaded YAML bytes and stamp snapshot provenance | PR 1 | `.venv-nautilus/Scripts/python.exe -m pytest backend_nautilus/tests/test_live_shutdown_persistence.py -q` | N/A — deterministic loader/snapshot fixtures; no live orders | Revert `strategy_loader.py`, `yaml_signal_strategy.py`, `run_live_nautilus.py` changes and their tests |
+| P0-B | Produce candidate-scoped evidence and enforce `TestnetEvidenceGate`/approval links | PR 2 | `.venv-nautilus/Scripts/python.exe -m pytest backend_nautilus/tests/test_derive_mainnet_evidence.py backend_nautilus/tests/test_campaign_gate_verdicts.py backend_nautilus/tests/test_campaign_driver.py -q` | N/A — offline session fixtures; never arm mainnet | Revert evidence derivation, live gates, contracts/driver wiring, and focused tests |
+| P0-C | Re-derive reporting integrity, document operator contract, verify chain | PR 2 | `.venv-nautilus/Scripts/python.exe -m pytest backend_nautilus/tests/test_campaign_reporting.py -q` | N/A — report-only artifact mutation scenarios | Revert reporting/docs/tests; retain prior campaign phases |
+
+## Phase P0-A: Exact Loaded-Byte Identity and Snapshot Provenance
+
+- [x] P0-A.1 **RED:** Add tests proving YAML mutation after load cannot change `LoadedStrategy.raw_bytes`/SHA, live consumers perform zero path rereads, and final/offline snapshots retain campaign, candidate, strategy, and hash. **Genuine strict-TDD remediation (2026-08-11):** after reverting only the P0-A production files to `HEAD`, the existing focused tests produced 5 genuine missing-implementation failures (ImportError/AttributeError/KeyError/source-order assertion); implementation was then restored from the saved preimage and the focused suite passed 22/22. RED output SHA-256: `f072c18b4afbfc51004c72b59583e83324904c3a70a8138aecc359e8c988ef24`; GREEN output SHA-256: `0053110ce776dd26aab125b284ee02333e65a710d745a134d84287aaa357ad0a`; refactor verification SHA-256: `a4eb5f3e7cb5dcca2099ea72cb4401ca32a032ee27a615da92c9684b57872047`.
+- [x] P0-A.2 **GREEN:** Implement `LoadedStrategy` in `backend_nautilus/signals/strategy_loader.py`; thread it through `yaml_signal_strategy.py` and all live startup/receipt consumers in `scripts/run_live_nautilus.py`.
+- [x] P0-A.3 **RED/GREEN:** Add paired `--campaign-id`/`--candidate-id` ownership and minted-hash preflight before `node.run()`; prove unbound sessions remain monitorable but promotion-ineligible.
+
+## Phase P0-B: Candidate-Scoped Testnet Evidence and Approval
+
+- [x] P0-B.1 **RED:** Extend `test_derive_mainnet_evidence.py` and gate fixtures for traversal, snapshot hash mismatch, old/duplicate/wrong-candidate/dry-run/paper/incomplete sessions, and exact inclusive recency/minimum boundaries.
+- [x] P0-B.2 **GREEN:** Add independent candidate evidence output to `scripts/derive_mainnet_evidence.py`; preserve legacy aggregate output and bind each reference to path, snapshot hash, tuple, and session identity.
+- [x] P0-B.3 **RED:** Add `TestnetEvidenceGate` and `ApprovedForRealGate` tests proving only completed non-dry-run TESTNET sessions count, insufficient proof is `INCONCLUSIVE`, and approval references exact Replay/Paper/Testnet IDs/hashes without arming. (Fresh isolated verification: driver selector `chain_mapping or approval_links` 13 passed/64 deselected; targeted gate selector 10 passed/107 deselected; derive 29 passed. Prior full-file MemoryError was system memory pressure, not an assertion/product failure.)
+- [x] P0-B.4 **GREEN:** Implement policy/dispatch in `backend_nautilus/campaign/gates/live_gates.py`, `campaign/contracts.py`, and `campaign/driver.py`; constrain paths beneath the sessions root and re-hash bytes before parsing. (Fresh-context verification: driver 77 passed; relevant gate slice 7 passed; derive 29 passed. The broad `test_campaign_gate_verdicts.py` command timed out and is not claimed.)
+
+## Phase P0-C: Reporting, Documentation, and Verification
+
+- [x] P0-C.1 **RED:** Add reporting tests that mutate Paper/Testnet artifacts, swap latest rows, break approval links, or alter policy and require `ReportIntegrityError`; prove a complete chain renders and never touches mainnet state.
+- [x] P0-C.2 **GREEN:** Extend `backend_nautilus/campaign/reporting.py` to re-hash/re-derive Paper, Testnet, and approval evidence before `_recompute_verdict`; set `integrity_checked=True` only after all links verify.
+- [x] P0-C.3 **RED/GREEN:** Document candidate evidence, legacy aggregate non-equivalence, refusal conditions, and no-arming boundary in `docs/STRATEGY_PROMOTION_WORKFLOW.md` and `CLAUDE.md`.
+- [x] P0-C.4 Verify focused P0 suites, campaign regression suites, and legacy schema tests; record no mainnet arming, migrations, cache rebuilds, builds, or live orders. Evidence: P0-A `test_live_shutdown_persistence.py` 22 passed; derive 29 passed; targeted Paper/Testnet/approval gates 34 passed/84 deselected (one existing collection warning); driver selector 13 passed/64 deselected and full driver 77 passed; reporting 79 passed; Phase-1 campaign regression 123 passed; authoring/OOS/contracts regression 135 passed; legacy schema migration 5 passed; `git diff --check` passed. No mainnet imports/actions, migrations, cache rebuilds/hash invalidation, builds, or live orders were executed.

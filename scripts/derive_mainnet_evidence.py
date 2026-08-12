@@ -30,6 +30,7 @@ Uso:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import logging
 import os
@@ -270,6 +271,28 @@ def build_evidence(
     entries, n_found, n_testnet_offline = derive_sessions(sessions_dir)
     qualifying = [e for e in entries if e["net_pnl_usdt"] > min_net_pnl]
     return {"sessions": qualifying}, n_found, n_testnet_offline, len(qualifying)
+
+
+def build_candidate_evidence(sessions_dir: Path) -> dict:
+    """Emit candidate references separately; legacy mainnet evidence is unchanged."""
+    references: list[dict] = []
+    for session_dir in sorted(sessions_dir.iterdir()) if sessions_dir.is_dir() else []:
+        snapshot = _read_snapshot(session_dir) if session_dir.is_dir() else None
+        if snapshot is None:
+            continue
+        gate = snapshot.get("gate_status")
+        fields = ("campaign_id", "candidate_id", "strategy", "strategy_yaml_sha256")
+        if not (snapshot.get("status") == "offline" and snapshot.get("mode") == "testnet"
+                and isinstance(gate, dict) and gate.get("enabled") is True
+                and gate.get("dry_run") is False and all(isinstance(snapshot.get(k), str) and snapshot[k] for k in fields)
+                and any(isinstance(t, dict) and t.get("status") == "CLOSED" for t in snapshot.get("trade_history", []))):
+            continue
+        path = session_dir / "snapshot.json"
+        references.append({"session_id": str(snapshot.get("session_id") or session_dir.name),
+                           "snapshot_path": f"{session_dir.name}/snapshot.json",
+                           "snapshot_sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+                           **{key: snapshot[key] for key in fields}})
+    return {"schema": "candidate-testnet-evidence/v1", "sessions": references}
 
 
 def main(argv: Optional[list] = None) -> int:

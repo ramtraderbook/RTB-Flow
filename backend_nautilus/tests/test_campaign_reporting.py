@@ -12,6 +12,7 @@ Run:
 
 from __future__ import annotations
 
+import hashlib
 import json
 import sqlite3
 
@@ -963,3 +964,175 @@ def test_integrity_checked_false_for_absent_stage(tmp_path):
     report = build_candidate_status_report(store, campaign_id="camp1", candidate_id="cand1")
     for panel in report.stages:
         assert panel.integrity_checked is False
+
+
+def test_reporting_refuses_mutated_testnet_evidence_artifact(tmp_path):
+    """A stored TESTNET PASS cannot survive evidence-byte drift."""
+    db_path, store = _make_store(tmp_path)
+    _seed_campaign(db_path, "camp1")
+    _seed_candidate_at(db_path, "camp1", "cand1", CampaignState.MINTED.value, yaml_sha256="h")
+    evidence = tmp_path / "candidate-evidence.json"
+    evidence.write_text(json.dumps({"sessions": []}), encoding="utf-8")
+    _insert_gate_result(
+        db_path, campaign_id="camp1", candidate_id="cand1", gate_id="testnet",
+        verdict="PASS", details={"session_ids": ["s1"], "min_sessions": 1, "max_age_days": 1},
+        artifact_path=str(evidence), artifact_sha256=hashlib.sha256(evidence.read_bytes()).hexdigest(),
+    )
+    evidence.write_text(json.dumps({"sessions": ["mutated"]}), encoding="utf-8")
+
+    with pytest.raises(ReportIntegrityError):
+        build_candidate_status_report(store, campaign_id="camp1", candidate_id="cand1")
+
+
+def test_reporting_refuses_paper_snapshot_provenance_mismatch(tmp_path):
+    db_path, store = _make_store(tmp_path)
+    _seed_campaign(db_path, "camp1")
+    _seed_candidate_at(db_path, "camp1", "cand1", CampaignState.MINTED.value)
+    replay, snapshot = tmp_path / "trades.json", tmp_path / "snapshot.json"
+    replay.write_text("[]", encoding="utf-8")
+    snapshot.write_text(json.dumps({"campaign_id": "camp1", "candidate_id": "cand1",
+        "strategy": "s", "strategy_yaml_sha256": "h"}), encoding="utf-8")
+    replay_ref = {"path": str(replay), "sha256": hashlib.sha256(replay.read_bytes()).hexdigest()}
+    _insert_gate_result(
+        db_path, campaign_id="camp1", candidate_id="cand1", gate_id="paper",
+        verdict="PASS", details={"comparisons": [{"matched": True}],
+            "snapshot_provenance": {"campaign_id": "other", "candidate_id": "cand1",
+                "strategy": "s", "strategy_yaml_sha256": "h"},
+            "artifact_refs": {"metrics": replay_ref, "trades": replay_ref, "snapshot": {
+                "path": str(snapshot), "sha256": hashlib.sha256(snapshot.read_bytes()).hexdigest()}}},
+        artifact_path=str(replay), artifact_sha256=hashlib.sha256(replay.read_bytes()).hexdigest(),
+    )
+
+    with pytest.raises(ReportIntegrityError):
+        build_candidate_status_report(store, campaign_id="camp1", candidate_id="cand1")
+
+
+def test_reporting_refuses_approval_link_to_wrong_evidence_row(tmp_path):
+    """APPROVED_FOR_REAL must resolve its exact recorded evidence IDs, not latest rows."""
+    db_path, store = _make_store(tmp_path)
+    _seed_campaign(db_path, "camp1")
+    _seed_candidate_at(db_path, "camp1", "cand1", CampaignState.MINTED.value)
+    paper_artifact = tmp_path / "paper-trades.json"
+    paper_artifact.write_text("[]", encoding="utf-8")
+    testnet_artifact = tmp_path / "testnet-evidence.json"
+    testnet_artifact.write_text('{"sessions": []}', encoding="utf-8")
+    replay_id = _insert_gate_result(
+        db_path, campaign_id="camp1", candidate_id="cand1", gate_id="replay", verdict="PASS",
+        details={"result_class": "VALIDATED"}, artifact_sha256="replay-hash",
+    )
+    paper_id = _insert_gate_result(
+        db_path, campaign_id="camp1", candidate_id="cand1", gate_id="paper", verdict="PASS",
+        details={"trade_count": 1, "bar_window_tolerance": 1,
+                 "comparisons": [{"matched": True}]}, artifact_path=str(paper_artifact),
+        artifact_sha256=hashlib.sha256(paper_artifact.read_bytes()).hexdigest(),
+    )
+    testnet_id = _insert_gate_result(
+        db_path, campaign_id="camp1", candidate_id="cand1", gate_id="testnet", verdict="PASS",
+        details={"session_ids": ["s1"], "min_sessions": 1, "max_age_days": 1},
+        artifact_path=str(testnet_artifact), artifact_sha256=hashlib.sha256(testnet_artifact.read_bytes()).hexdigest(),
+    )
+    _insert_gate_result(
+        db_path, campaign_id="camp1", candidate_id="cand1", gate_id="approved_for_real",
+        verdict="PASS", details={"evidence_links": {
+            "replay": {"id": replay_id, "sha256": "replay-hash", "verdict": "PASS"},
+            "paper": {"id": paper_id + 999, "sha256": hashlib.sha256(paper_artifact.read_bytes()).hexdigest(), "verdict": "PASS"},
+            "testnet": {"id": testnet_id, "sha256": hashlib.sha256(testnet_artifact.read_bytes()).hexdigest(), "verdict": "PASS"},
+        }},
+    )
+
+    with pytest.raises(ReportIntegrityError):
+        build_candidate_status_report(store, campaign_id="camp1", candidate_id="cand1")
+
+
+@pytest.mark.parametrize("mutation", ["policy", "snapshot", "session_id", "alias"])
+def test_reporting_refuses_testnet_policy_or_snapshot_drift(tmp_path, mutation):
+    db_path, store = _make_store(tmp_path)
+    _seed_campaign(db_path, "camp1")
+    _seed_candidate_at(db_path, "camp1", "cand1", CampaignState.MINTED.value)
+    evidence = tmp_path / "evidence.json"
+    snapshot = tmp_path / "snapshot.json"
+    evidence.write_text('{"sessions": []}', encoding="utf-8")
+    snapshot.write_text(json.dumps({"session_id": "s1", "campaign_id": "camp1",
+                                    "candidate_id": "cand1", "strategy": "s",
+                                    "strategy_yaml_sha256": "h"}), encoding="utf-8")
+    snapshot_hash = hashlib.sha256(snapshot.read_bytes()).hexdigest()
+    details = {
+        "session_ids": ["s1"], "min_sessions": 1, "max_age_days": 1,
+        "policy": {"min_sessions": 1, "max_age_days": 1, "now_ms": 1},
+        "sessions_root": str(tmp_path),
+        "accepted_sessions": [{"session_id": "s1", "snapshot_path": str(snapshot),
+                               "snapshot_sha256": snapshot_hash, "campaign_id": "camp1",
+                               "candidate_id": "cand1", "strategy": "s", "strategy_yaml_sha256": "h"}],
+    }
+    if mutation == "policy":
+        details["policy"]["max_age_days"] = 2
+    elif mutation == "snapshot":
+        snapshot.write_text('{"session": "forged"}', encoding="utf-8")
+    elif mutation == "session_id":
+        details["accepted_sessions"][0]["session_id"] = "other"
+    else:
+        details["accepted_sessions"].append(dict(details["accepted_sessions"][0], session_id="alias"))
+        details["session_ids"].append("alias")
+    _insert_gate_result(
+        db_path, campaign_id="camp1", candidate_id="cand1", gate_id="testnet", verdict="PASS",
+        details=details, artifact_path=str(evidence),
+        artifact_sha256=hashlib.sha256(evidence.read_bytes()).hexdigest(),
+    )
+    with pytest.raises(ReportIntegrityError):
+        build_candidate_status_report(store, campaign_id="camp1", candidate_id="cand1")
+
+
+def _seed_reporting_candidate(tmp_path):
+    db_path, store = _make_store(tmp_path)
+    _seed_campaign(db_path, "camp1")
+    _seed_candidate_at(db_path, "camp1", "cand1", CampaignState.MINTED.value, yaml_sha256="h")
+    return db_path, store
+
+
+def _json_ref(path, value):
+    path.write_text(json.dumps(value), encoding="utf-8")
+    return {"path": str(path), "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
+def test_reporting_refuses_paper_authoritative_strategy_disagreement(tmp_path):
+    db_path, store = _seed_reporting_candidate(tmp_path)
+    refs = {
+        "metrics": _json_ref(tmp_path / "metrics.json", {"strategy": "authoritative"}),
+        "trades": _json_ref(tmp_path / "trades.json", []),
+        "snapshot": _json_ref(tmp_path / "snapshot.json", {"campaign_id": "camp1", "candidate_id": "cand1", "strategy": "forged", "strategy_yaml_sha256": "h"}),
+    }
+    _insert_gate_result(
+        db_path, campaign_id="camp1", candidate_id="cand1", gate_id="paper",
+        verdict="PASS", details={"comparisons": [{"matched": True}],
+            "snapshot_provenance": {"campaign_id": "camp1", "candidate_id": "cand1", "strategy": "forged", "strategy_yaml_sha256": "h"}, "artifact_refs": refs},
+        artifact_path=refs["trades"]["path"], artifact_sha256=refs["trades"]["sha256"],
+    )
+
+    with pytest.raises(ReportIntegrityError):
+        build_candidate_status_report(store, campaign_id="camp1", candidate_id="cand1")
+def _testnet_reporting_details(tmp_path, claimed, accepted, minimum):
+    accepted_sessions = []
+    for session_id in accepted:
+        session_dir = tmp_path / session_id
+        session_dir.mkdir()
+        identity = {"session_id": session_id, "campaign_id": "camp1", "candidate_id": "cand1", "strategy": "s", "strategy_yaml_sha256": "h"}
+        ref = _json_ref(session_dir / "snapshot.json", identity)
+        accepted_sessions.append(identity | {"snapshot_path": ref["path"], "snapshot_sha256": ref["sha256"]})
+    return {"session_ids": claimed, "min_sessions": minimum, "max_age_days": 1, "policy": {"min_sessions": minimum, "max_age_days": 1, "now_ms": 1},
+        "sessions_root": str(tmp_path), "accepted_sessions": accepted_sessions}
+
+
+@pytest.mark.parametrize(("claimed", "accepted", "minimum"), [
+    (["claimed"], ["accepted"], 1), (["s1", "unsupported"], ["s1"], 2)],
+    ids=["claimed-vs-accepted-disagreement", "insufficient-independently-validated-sessions"],
+)
+def test_reporting_refuses_testnet_session_evidence(tmp_path, claimed, accepted, minimum):
+    db_path, store = _seed_reporting_candidate(tmp_path)
+    evidence = _json_ref(tmp_path / "evidence.json", {"sessions": []})
+    _insert_gate_result(
+        db_path, campaign_id="camp1", candidate_id="cand1", gate_id="testnet",
+        verdict="PASS", details=_testnet_reporting_details(tmp_path, claimed, accepted, minimum),
+        artifact_path=evidence["path"],
+        artifact_sha256=evidence["sha256"],
+    )
+
+    with pytest.raises(ReportIntegrityError):
+        build_candidate_status_report(store, campaign_id="camp1", candidate_id="cand1")

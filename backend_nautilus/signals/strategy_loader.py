@@ -2,7 +2,10 @@
 from __future__ import annotations
 
 import os
-from typing import Dict, List, Optional
+import hashlib
+from dataclasses import dataclass
+from types import MappingProxyType
+from typing import Dict, List, Mapping, Optional
 
 import yaml
 
@@ -24,6 +27,36 @@ from backend_nautilus.signals.strategy_validator import (
 from backend_nautilus.utils.logger import get_logger
 
 logger = get_logger("signals.strategy_loader")
+
+
+@dataclass(frozen=True)
+class LoadedStrategy:
+    """Immutable live-run authority for one parsed YAML file."""
+
+    strategies: Mapping[str, Strategy]
+    raw_bytes: bytes
+    sha256: str
+    file_stem: str
+    yaml_name: str
+
+
+def load_loaded_strategy(filepath: str) -> LoadedStrategy:
+    """Read, parse, and hash one YAML file exactly once for a live session."""
+    with open(filepath, "rb") as strategy_file:
+        raw_bytes = strategy_file.read()
+    data = yaml.safe_load(raw_bytes)
+    strategy = parse_strategy_dict(data, source=filepath)
+    if strategy is None:
+        raise ValueError(f"Strategy YAML is empty: {filepath}")
+    strategy = validate_and_normalize_strategy(strategy, data, source=filepath)
+    filename = os.path.basename(filepath)
+    return LoadedStrategy(
+        strategies=MappingProxyType({strategy.name: strategy}),
+        raw_bytes=raw_bytes,
+        sha256=hashlib.sha256(raw_bytes).hexdigest(),
+        file_stem=os.path.splitext(filename)[0],
+        yaml_name=strategy.name,
+    )
 
 
 def load_strategies(

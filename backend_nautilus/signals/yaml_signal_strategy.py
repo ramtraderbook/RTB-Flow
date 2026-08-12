@@ -47,7 +47,7 @@ import logging
 import math
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Mapping, Optional
 
 from nautilus_trader.common.actor import Actor
 from nautilus_trader.model.data import Bar, BarSpecification, BarType, TradeTick
@@ -197,6 +197,7 @@ class YAMLSignalStrategyConfig:
     strategy_name: Optional[str] = None
     execution_mode: str = "compat_fixed_slippage"
     execution_gate: Optional[ExecutionGate] = None
+    preloaded_strategies: Optional[Mapping[str, SignalStrategy]] = None
     # G9 defensive fix (live-order-lifecycle-r1): optional hook set by the live
     # runner (scripts/run_live_nautilus.py, all 3 live lanes — paper/testnet-exec/
     # mainnet) to a synchronous, event-driven snapshot-flush function. Called by
@@ -605,7 +606,11 @@ class YAMLSignalStrategy(Strategy):
         self._trigger_evaluator._backtest_mode_str = cfg.backtest_mode
 
         # Load YAML strategies
-        self._strategies = load_strategies(cfg.strategies_dir, strategy_name=cfg.strategy_name)
+        self._strategies = (
+            dict(cfg.preloaded_strategies)
+            if cfg.preloaded_strategies is not None
+            else load_strategies(cfg.strategies_dir, strategy_name=cfg.strategy_name)
+        )
         logger.info(
             "YAMLSignalStrategy: %d estrategia(s) cargadas desde %s",
             len(self._strategies), cfg.strategies_dir,

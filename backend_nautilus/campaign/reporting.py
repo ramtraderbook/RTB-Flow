@@ -68,6 +68,8 @@ persistidas, jamas una segunda invocacion de `Gate.evaluate()`), NUNCA
 from __future__ import annotations
 
 import json
+import hashlib
+from pathlib import Path
 from dataclasses import dataclass
 from typing import Any, Mapping, Optional
 
@@ -501,6 +503,35 @@ def _recompute_verdict(
             return scenarios_verdict
         return latency_verdict
 
+    if gate_id == "paper":
+        comparisons = details.get("comparisons")
+        if not isinstance(comparisons, list) or not comparisons:
+            raise ReportIntegrityError("paper evidence comparisons are malformed")
+        if not all(isinstance(item, Mapping) and isinstance(item.get("matched"), bool)
+                   for item in comparisons):
+            raise ReportIntegrityError("paper evidence comparison is malformed")
+        return Verdict.PASS if all(item["matched"] for item in comparisons) else Verdict.FAIL
+
+    if gate_id == "testnet":
+        sessions = details.get("session_ids")
+        minimum = details.get("min_sessions")
+        max_age_days = details.get("max_age_days")
+        if (not isinstance(sessions, list) or not all(isinstance(item, str) for item in sessions)
+                or not isinstance(minimum, int) or minimum < 1
+                or not isinstance(max_age_days, int) or max_age_days < 0):
+            raise ReportIntegrityError("testnet evidence details are malformed")
+        return Verdict.PASS if len(set(sessions)) >= minimum else Verdict.INCONCLUSIVE
+
+    if gate_id == "approved_for_real":
+        links = details.get("evidence_links")
+        if not isinstance(links, Mapping):
+            raise ReportIntegrityError("approved_for_real evidence links are malformed")
+        valid = all(isinstance(links.get(key), Mapping) and isinstance(links[key].get("id"), int)
+                    and isinstance(links[key].get("sha256"), str)
+                    and links[key].get("verdict") == Verdict.PASS.value
+                    for key in ("replay", "paper", "testnet"))
+        return Verdict.PASS if valid else Verdict.INCONCLUSIVE
+
     # `static_validation` (authoring.StaticValidationGate): el veredicto
     # ahi es `PASS if outcome.is_valid else FAIL`, un booleano DISTINTO del
     # contenido de `details["errors"]` -- nada en ese gate garantiza
@@ -523,6 +554,105 @@ def _recompute_verdict(
         f"caso de evidencia de usuario"
     )
     return None
+
+
+def _verify_artifact_hash(*, candidate_id: str, gate_id: str, row: Mapping[str, Any]) -> None:
+    """Refuse a persisted artifact result when its exact file bytes changed."""
+    path = row["artifact_path"]
+    expected_hash = row["artifact_sha256"]
+    if not isinstance(path, str) or not path or not isinstance(expected_hash, str) or not expected_hash:
+        raise ReportIntegrityError(
+            f"candidate_id={candidate_id!r} gate_id={gate_id!r}: artifact path/hash missing"
+        )
+    try:
+        actual_hash = hashlib.sha256(Path(path).read_bytes()).hexdigest()
+    except OSError as exc:
+        raise ReportIntegrityError(
+            f"candidate_id={candidate_id!r} gate_id={gate_id!r}: artifact is unreadable"
+        ) from exc
+    if actual_hash != expected_hash:
+        raise ReportIntegrityError(
+            f"candidate_id={candidate_id!r} gate_id={gate_id!r}: artifact hash changed"
+        )
+
+
+def _verify_artifact_refs(*, candidate_id: str, gate_id: str, refs: Mapping[str, Any], required: tuple[str, ...]) -> None:
+    for name in required:
+        ref = refs.get(name)
+        if not isinstance(ref, Mapping):
+            raise ReportIntegrityError(f"candidate_id={candidate_id!r} gate_id={gate_id!r}: {name} ref missing")
+        _verify_artifact_hash(candidate_id=candidate_id, gate_id=f"{gate_id}:{name}", row={
+            "artifact_path": ref.get("path"), "artifact_sha256": ref.get("sha256"),
+        })
+
+
+def _verify_testnet_snapshots(
+    *, campaign_id: str, candidate_id: str, minted_yaml_sha256: Any, details: Mapping[str, Any]
+) -> None:
+    policy = details.get("policy")
+    sessions = details.get("accepted_sessions")
+    if (not isinstance(policy, Mapping) or policy.get("min_sessions") != details.get("min_sessions")
+            or policy.get("max_age_days") != details.get("max_age_days")
+            or not isinstance(policy.get("now_ms"), int) or not isinstance(sessions, list)
+            or not isinstance(details.get("sessions_root"), str)):
+        raise ReportIntegrityError("testnet policy or accepted sessions are malformed")
+    root = Path(details["sessions_root"]).resolve()
+    seen: set[str] = set()
+    seen_paths: set[str] = set()
+    seen_hashes: set[str] = set()
+    for session in sessions:
+        if not isinstance(session, Mapping) or not isinstance(session.get("session_id"), str):
+            raise ReportIntegrityError("testnet accepted session is malformed")
+        if session["session_id"] in seen:
+            raise ReportIntegrityError("testnet accepted sessions are not distinct")
+        seen.add(session["session_id"])
+        if (session.get("campaign_id") != campaign_id or session.get("candidate_id") != candidate_id
+                or session.get("strategy_yaml_sha256") != minted_yaml_sha256):
+            raise ReportIntegrityError("testnet accepted session provenance disagrees")
+        path = Path(session.get("snapshot_path", "")).resolve()
+        if root not in path.parents or path.name != "snapshot.json":
+            raise ReportIntegrityError("testnet accepted snapshot escapes sessions root")
+        _verify_artifact_hash(candidate_id=candidate_id, gate_id="testnet:snapshot", row={
+            "artifact_path": session.get("snapshot_path"), "artifact_sha256": session.get("snapshot_sha256"),
+        })
+        try:
+            snapshot = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise ReportIntegrityError("testnet accepted snapshot is unreadable") from exc
+        snapshot_hash = session.get("snapshot_sha256")
+        if str(path) in seen_paths or snapshot_hash in seen_hashes:
+            raise ReportIntegrityError("testnet accepted snapshots are not distinct")
+        seen_paths.add(str(path))
+        seen_hashes.add(snapshot_hash)
+        if (not isinstance(snapshot, Mapping) or snapshot.get("session_id") != session["session_id"]
+                or any(snapshot.get(key) != session.get(key) for key in (
+                    "campaign_id", "candidate_id", "strategy", "strategy_yaml_sha256"
+                ))):
+            raise ReportIntegrityError("testnet accepted snapshot provenance disagrees")
+    claimed_sessions = details.get("session_ids")
+    minimum = details.get("min_sessions")
+    if set(claimed_sessions) != seen:
+        raise ReportIntegrityError("testnet claimed and accepted session IDs disagree")
+    if len(seen) < minimum:
+        raise ReportIntegrityError("testnet accepted sessions do not satisfy min_sessions")
+
+
+def _verify_approval_links(*, candidate_id: str, details: Mapping[str, Any], rows_by_id: Mapping[int, Any]) -> None:
+    """Resolve APPROVED_FOR_REAL links exactly; latest evidence is never a substitute."""
+    links = details.get("evidence_links")
+    if not isinstance(links, Mapping):
+        raise ReportIntegrityError("approved_for_real evidence links are malformed")
+    for gate_id in ("replay", "paper", "testnet"):
+        link = links.get(gate_id)
+        if not isinstance(link, Mapping) or not isinstance(link.get("id"), int):
+            raise ReportIntegrityError(f"approved_for_real {gate_id} link is malformed")
+        row = rows_by_id.get(link["id"])
+        if (row is None or row["gate_id"] != gate_id or row["verdict"] != Verdict.PASS.value
+                or row["artifact_sha256"] != link.get("sha256")
+                or link.get("verdict") != Verdict.PASS.value):
+            raise ReportIntegrityError(
+                f"candidate_id={candidate_id!r}: approved_for_real {gate_id} link disagrees"
+            )
 
 
 @dataclass(frozen=True)
@@ -653,6 +783,7 @@ def build_candidate_status_report(
     current_state = candidate_row["state"]
 
     gate_rows = store.list_gate_results(candidate_id)
+    rows_by_id: dict[int, Any] = {row["id"]: row for row in gate_rows}
     transition_rows = store.list_transitions(candidate_id)
 
     linked_gate_result_ids: set[int] = {
@@ -697,6 +828,38 @@ def build_candidate_status_report(
         # nunca puede contener la ventana OOS reservada -- ver
         # `_reject_reserved_window_leak`.
         _reject_reserved_window_leak(candidate_id=candidate_id, gate_id=gate_id, details=details)
+        if stored_verdict == Verdict.PASS.value and gate_id in {"paper", "testnet"}:
+            _verify_artifact_hash(candidate_id=candidate_id, gate_id=gate_id, row=row)
+        if stored_verdict == Verdict.PASS.value and gate_id == "paper":
+            refs = details.get("artifact_refs")
+            if not isinstance(refs, Mapping):
+                raise ReportIntegrityError("paper artifact refs are malformed")
+            _verify_artifact_refs(candidate_id=candidate_id, gate_id=gate_id, refs=refs,
+                                  required=("metrics", "trades", "snapshot"))
+            provenance = details.get("snapshot_provenance")
+            try:
+                metrics = json.loads(Path(refs["metrics"]["path"]).read_text(encoding="utf-8"))
+                snapshot = json.loads(Path(refs["snapshot"]["path"]).read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError, KeyError) as exc:
+                raise ReportIntegrityError("paper metrics or snapshot is unreadable") from exc
+            expected = {"campaign_id": campaign_id, "candidate_id": candidate_id,
+                        "strategy_yaml_sha256": candidate_row["yaml_sha256"]}
+            if (not isinstance(provenance, Mapping) or not isinstance(metrics, Mapping)
+                    or not isinstance(snapshot, Mapping)
+                    or any(provenance.get(key) != value for key, value in expected.items())
+                    or metrics.get("strategy") != provenance.get("strategy")
+                    or any(snapshot.get(key) != provenance.get(key) for key in (
+                        "campaign_id", "candidate_id", "strategy", "strategy_yaml_sha256"))):
+                raise ReportIntegrityError("paper snapshot provenance disagrees")
+        if stored_verdict == Verdict.PASS.value and gate_id == "testnet":
+            _verify_testnet_snapshots(
+                campaign_id=campaign_id, candidate_id=candidate_id,
+                minted_yaml_sha256=candidate_row["yaml_sha256"], details=details,
+            )
+        if stored_verdict == Verdict.PASS.value and gate_id == "approved_for_real":
+            _verify_approval_links(
+                candidate_id=candidate_id, details=details, rows_by_id=rows_by_id
+            )
         if gate_id == "smoke":
             # Finding D: dominio provable de SmokeGate, chequeo distinto e
             # incondicional del recompute generico de abajo (smoke nunca es

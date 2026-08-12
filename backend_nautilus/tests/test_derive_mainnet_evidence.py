@@ -312,6 +312,18 @@ def test_real_testnet_exec_session_written(tmp_path):
     assert evidence["sessions"][0]["session_id"] == "sess-real"
 
 
+def test_candidate_evidence_is_separate_and_bound_to_snapshot_bytes(tmp_path):
+    sessions_dir = tmp_path / "sessions"
+    _write_snapshot(sessions_dir, "s1", _base_snapshot(
+        session_id="s1", campaign_id="c", candidate_id="id", strategy="S",
+        strategy_yaml_sha256="a" * 64, trade_history=[{"status": "CLOSED"}],
+    ))
+    evidence = deriver.build_candidate_evidence(sessions_dir)
+    assert evidence["sessions"][0]["snapshot_path"] == "s1/snapshot.json"
+    assert len(evidence["sessions"][0]["snapshot_sha256"]) == 64
+    assert deriver.build_evidence(sessions_dir)[0]["sessions"][0]["session_id"] == "s1"
+
+
 # ── mixed fixture set — the exact scenario the CLI docstring describes ─────
 
 def test_mixed_fixture_set_only_genuine_testnet_positive_written(tmp_path):

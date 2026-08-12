@@ -199,7 +199,12 @@ from backend_nautilus.campaign.gates.backtest_gates import (
     ReplayGate,
 )
 from backend_nautilus.campaign.gates.base import GateContext, engine_error_result
-from backend_nautilus.campaign.gates.live_gates import ApprovedForPaperGate
+from backend_nautilus.campaign.gates.live_gates import (
+    ApprovedForPaperGate,
+    ApprovedForRealGate,
+    PaperParityGate,
+    TestnetEvidenceGate,
+)
 from backend_nautilus.campaign.machine import apply_gate_result, mint
 from backend_nautilus.campaign.states import CampaignState
 from backend_nautilus.campaign.store import CampaignStore
@@ -225,6 +230,9 @@ _NEXT_GATE_ID: dict[CampaignState, str] = {
     CampaignState.SCENARIOS_PASSED: "latency",
     CampaignState.LATENCY_PASSED: "oos",
     CampaignState.OOS_PASSED: "approved_for_paper",
+    CampaignState.APPROVED_FOR_PAPER: "paper",
+    CampaignState.PAPER_PASSED: "testnet",
+    CampaignState.TESTNET_PASSED: "approved_for_real",
 }
 
 # Estados pre-MINTED -- fuera del alcance de `advance()`/`resume()` (ver
@@ -365,6 +373,12 @@ class StageInputs:
     latency_results_root: str = "results/latency_stress"
     accept_wfo_warning: bool = False
     accept_scenarios_caution: bool = False
+    candidate_evidence_path: Optional[str] = None
+    sessions_root: Optional[str] = None
+    testnet_min_sessions: Optional[int] = None
+    testnet_max_age_days: Optional[int] = None
+    paper_session_snapshot_path: Optional[str] = None
+    paper_replay_results_dir: Optional[str] = None
 
 
 class CampaignDriver:
@@ -703,6 +717,25 @@ class CampaignDriver:
             return self._evaluate_latency(ctx, stage_inputs)
         if gate_id == "approved_for_paper":
             return self._evaluate_approved_for_paper(ctx, stage_inputs)
+        if gate_id == "paper":
+            return PaperParityGate().evaluate(
+                ctx,
+                session_snapshot_path=stage_inputs.paper_session_snapshot_path or "",
+                replay_results_dir=stage_inputs.paper_replay_results_dir or "",
+            )
+        if gate_id == "testnet":
+            return TestnetEvidenceGate(
+                min_sessions=stage_inputs.testnet_min_sessions,
+                max_age_days=stage_inputs.testnet_max_age_days,
+            ).evaluate(
+                ctx,
+                evidence_path=stage_inputs.candidate_evidence_path,
+                sessions_root=stage_inputs.sessions_root,
+            )
+        if gate_id == "approved_for_real":
+            return ApprovedForRealGate().evaluate(
+                ctx, evidence_links=self._approval_evidence_links()
+            )
         raise UnknownStageError(
             f"gate_id={gate_id!r} sin handler declarado en driver.py"
         )
@@ -978,6 +1011,31 @@ class CampaignDriver:
             scenarios_results_root=stage_inputs.results_root,
             latency_results_root=stage_inputs.latency_results_root,
         )
+
+    def _approval_evidence_links(self) -> dict[str, dict[str, int | str]]:
+        """Return exactly one PASS row with a concrete hash for each prerequisite."""
+        links: dict[str, dict[str, int | str]] = {}
+        gate_results = self._store.list_gate_results(self._candidate_id)
+        for gate_id in ("replay", "paper", "testnet"):
+            rows = [
+                row
+                for row in gate_results
+                if row["gate_id"] == gate_id
+                and row["verdict"] == Verdict.PASS.value
+                and isinstance(row["artifact_sha256"], str)
+                and row["artifact_sha256"]
+            ]
+            if len(rows) != 1:
+                raise UnknownStageError(
+                    f"approved_for_real requires exactly one hashed PASS {gate_id!r} evidence row"
+                )
+            row = rows[0]
+            links[gate_id] = {
+                "id": row["id"],
+                "sha256": row["artifact_sha256"],
+                "verdict": row["verdict"],
+            }
+        return links
 
     # ------------------------------------------------------------------
     # Real engine spawn (verified CLIs only -- run_backtest_nautilus.py /

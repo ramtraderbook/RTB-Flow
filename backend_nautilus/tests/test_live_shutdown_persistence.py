@@ -19,6 +19,7 @@ Run:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import importlib
 import inspect
 import json
@@ -30,6 +31,99 @@ from types import SimpleNamespace
 import pytest
 
 import scripts.run_live_nautilus as runner
+
+
+def test_loaded_strategy_keeps_original_bytes_and_hash_after_yaml_mutation(tmp_path):
+    """The live authority must be the bytes loaded before any later file edit."""
+    from backend_nautilus.signals.strategy_loader import load_loaded_strategy
+
+    strategy_path = tmp_path / "candidate.yaml"
+    original = (
+        Path(__file__).resolve().parents[2] / "backend" / "signals" / "strategies" / "momentum_long.yaml"
+    ).read_bytes()
+    strategy_path.write_bytes(original)
+
+    loaded = load_loaded_strategy(str(strategy_path))
+    strategy_path.write_bytes(b"name: edited-after-load\n")
+
+    assert loaded.raw_bytes == original
+    assert loaded.sha256 == hashlib.sha256(original).hexdigest()
+    assert loaded.file_stem == "candidate"
+
+
+def test_live_startup_consumers_use_preloaded_strategy_without_path_rereads(tmp_path, monkeypatch):
+    """Coverage and actor planning must consume the immutable loaded object."""
+    from backend_nautilus.signals import strategy_loader
+
+    strategy_path = tmp_path / "candidate.yaml"
+    strategy_path.write_bytes(
+        (Path(__file__).resolve().parents[2] / "backend" / "signals" / "strategies" / "momentum_long.yaml").read_bytes()
+    )
+    loaded = strategy_loader.load_loaded_strategy(str(strategy_path))
+
+    def _reread_forbidden(*args, **kwargs):
+        raise AssertionError("live startup reread the YAML path")
+
+    monkeypatch.setattr(strategy_loader, "load_strategies", _reread_forbidden)
+    runner._check_live_feed_coverage("candidate", str(tmp_path), loaded_strategy=loaded)
+    assert isinstance(
+        runner._layering_actor_needed("candidate", str(tmp_path), loaded_strategy=loaded), bool
+    )
+
+
+def test_snapshot_retains_candidate_provenance_on_final_write(rln, tmp_path):
+    """An offline snapshot must retain the exact campaign provenance tuple."""
+    snapshot_path = tmp_path / "snapshot.json"
+    ledger = [{"id": 1, "pnl_net": 10.0, "duration_seconds": 60}]
+    publisher = _make_publisher(rln, snapshot_path, ledger)
+    publisher._args.campaign_id = "campaign-1"
+    publisher._args.candidate_id = "candidate-1"
+    publisher._args.strategy_yaml_sha256 = "a" * 64
+
+    publisher.write_final_snapshot()
+
+    snapshot = json.loads(snapshot_path.read_text(encoding="utf-8"))
+    assert snapshot["status"] == "offline"
+    assert snapshot["campaign_id"] == "campaign-1"
+    assert snapshot["candidate_id"] == "candidate-1"
+    assert snapshot["strategy"] == "momentum_long"
+    assert snapshot["strategy_yaml_sha256"] == "a" * 64
+
+
+def test_campaign_launch_preflight_requires_paired_ids_and_matching_minted_hash():
+    """Unbound sessions stay monitorable; bound ones must match the minted row."""
+    from backend_nautilus.campaign.errors import CandidateNotFound
+
+    class _Store:
+        def get_campaign(self, campaign_id):
+            return {"campaign_id": campaign_id} if campaign_id == "campaign-1" else None
+
+        def get_candidate(self, candidate_id):
+            if candidate_id != "candidate-1":
+                return None
+            return {
+                "campaign_id": "campaign-1",
+                "yaml_sha256": "b" * 64,
+            }
+
+    assert runner._validate_campaign_launch_identity(
+        _Store(), campaign_id=None, candidate_id=None, strategy_yaml_sha256="a" * 64
+    ) is None
+    with pytest.raises(CandidateNotFound):
+        runner._validate_campaign_launch_identity(
+            _Store(), campaign_id="campaign-1", candidate_id="missing", strategy_yaml_sha256="a" * 64
+        )
+    with pytest.raises(ValueError, match="minted YAML hash"):
+        runner._validate_campaign_launch_identity(
+            _Store(), campaign_id="campaign-1", candidate_id="candidate-1", strategy_yaml_sha256="a" * 64
+        )
+
+
+def test_campaign_preflight_precedes_node_run():
+    """Campaign identity must be resolved before the runner can start a node."""
+    source = inspect.getsource(runner.main)
+    node_run = source.index("# node.run() blocks until shutdown\n        node.run()")
+    assert source.index("_validate_campaign_launch_identity(") < node_run
 
 
 def _load_module():

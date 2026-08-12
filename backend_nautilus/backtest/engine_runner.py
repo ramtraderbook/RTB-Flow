@@ -1405,6 +1405,7 @@ def build_raw_actors_and_strategy(
     execution_mode: str | None = None,
     cache_build: bool = False,
     force_layering_actor: bool = False,
+    preloaded_strategies: Any = None,
 ) -> tuple[list[Any], Any]:
     """Instantiate Actor/Strategy objects for a real Nautilus kernel.
 
@@ -1657,6 +1658,7 @@ def build_raw_actors_and_strategy(
         live_mode=live_mode,
         strategy_name=getattr(backtest_config, "strategy_name", None),
         execution_mode=exec_mode,
+        preloaded_strategies=preloaded_strategies,
     )
     strategy = YAMLSignalStrategy(strat_config)
 

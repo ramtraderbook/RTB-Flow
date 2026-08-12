@@ -752,6 +752,18 @@ multi-paso. Ver el runbook secuencial abajo.
 
 ### Operator runbook (once genuinely ready)
 
+### Candidate evidence is not a mainnet arming authorization
+
+Campaign `PAPER_PASSED` and `TESTNET_PASSED` evidence is candidate-bound: it
+records the minted YAML hash, campaign/candidate IDs, and exact artifact hashes.
+The legacy `logs/mainnet_evidence.json` remains an aggregate operational input;
+it cannot substitute for candidate evidence, and candidate evidence cannot
+substitute for the mainnet gate chain. Reporting refuses (`ReportIntegrityError`)
+when a referenced artifact changes, an approval link does not resolve to its exact
+passing evidence row, or persisted policy/evidence cannot be re-derived. An
+`APPROVED_FOR_REAL` report is evidence-only: it never arms mainnet, changes env,
+starts a process, or submits an order.
+
 1. Run sustained testnet sessions and record each one's outcome into
    `logs/mainnet_evidence.json` as `{"sessions": [{"net_pnl_usdt": ..., "ended_at": ..., "mode": "testnet"}, ...]}`.
    The operator decides how many sessions constitute "sustained" via

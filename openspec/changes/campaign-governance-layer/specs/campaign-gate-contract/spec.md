@@ -142,8 +142,9 @@ substitute source:
   underlying pure functions) — never a re-implementation or a parallel
   copy of that logic.
 - **`PAPER_PASSED`** and **`TESTNET_PASSED`**: see the dedicated
-  requirement below — their artifact-consumption contract is declared
-  conservatively and flagged as an open item, not invented.
+  requirements below. Both consume session provenance content-bound to the
+  minted candidate; `TESTNET_PASSED` never treats repository-level CI or a
+  mainnet-arming aggregate as candidate evidence.
 
 #### Scenario: Cribado gate never reads PnL/WR
 
@@ -296,9 +297,18 @@ the module that establishes it:
 
 Every gate downstream of `MINTED` MUST verify that the artifact it is
 about to accept was produced against the SAME YAML content as the
-candidate's minted hash, using the SAME mechanism `scenarios.json`'s
-`meta.strategy_yaml_sha256` / `robustness_gate.py` already use — never a
-new hashing scheme. A mismatch MUST refuse the artifact outright.
+candidate's minted hash, using the SAME SHA-256 mechanism already used by
+`scenarios.json` / `robustness_gate.py` — never a new hashing scheme. A
+live, paper, or testnet `snapshot.json` MUST record
+`strategy_yaml_sha256` for the exact YAML content loaded for that session;
+it MUST NOT derive the value from a later filesystem read. A mismatch or
+missing hash MUST refuse the artifact outright.
+When a session is launched for a campaign candidate, that same snapshot
+MUST also retain its `candidate_id` and strategy identity; a session without
+this campaign provenance MAY be monitored but MUST NOT count as candidate
+promotion evidence.
+(Previously: content binding covered downstream analysis artifacts but did
+not require a session snapshot to retain the exact executed YAML hash.)
 
 #### Scenario: Matching hash accepts the artifact
 
@@ -324,6 +334,20 @@ new hashing scheme. A mismatch MUST refuse the artifact outright.
 - WHEN any downstream-of-`MINTED` gate evaluates it
 - THEN it refuses with `ContentMismatchError` rather than assuming the
   artifact belongs to the current candidate
+
+#### Scenario: Session snapshot stamps the executed YAML hash
+
+- GIVEN a live, paper, or testnet session starts with a resolved YAML
+- WHEN its `snapshot.json` is written
+- THEN `strategy_yaml_sha256` equals the SHA-256 of those exact loaded bytes
+- AND a later edit of the YAML file does not alter the recorded value
+
+#### Scenario: Candidate session retains its complete provenance tuple
+
+- GIVEN a paper or testnet session launched for a minted candidate
+- WHEN its `snapshot.json` is written
+- THEN it records that candidate ID, strategy identity, and YAML SHA-256
+- AND the absence of any value makes the session ineligible for promotion
 
 ### Requirement: Refusal To Render When A Persisted Aggregate Disagrees
   With The Recorded Verdict
@@ -361,38 +385,64 @@ at all). No pre-Phase-7 persisted `sensitivity` row can therefore exist —
 this is a compatibility break with NO possible affected data, not a defect,
 and it is stated here rather than assumed.
 
-### Requirement: `PAPER_PASSED` And `TESTNET_PASSED` Artifact Contracts
-  Are Declared Conservatively, Not Invented
+### Requirement: Candidate-Scoped Session Evidence For `PAPER_PASSED` And
+  `TESTNET_PASSED`
 
-Per exploration.md, the exact consumption contract for paper-parity
-evidence and `logs/mainnet_evidence.json` (via
-`scripts/derive_mainnet_evidence.py`) was NOT audited to the same depth as
-the backtest/WFO/scenarios artifacts. This capability MUST NOT invent a
-shape for either gate's input beyond what is already documented:
-`TESTNET_PASSED` MUST consume `logs/mainnet_evidence.json` sessions
-filtered by `MAINNET_EVIDENCE_MAX_AGE_DAYS` recency and compared against
-`MAINNET_MIN_TESTNET_SESSIONS`, mirroring `validate_mainnet_evidence`'s
-existing semantics. `PAPER_PASSED` MUST consume the existing paper-parity
-gate mechanism (ladder Step 3) without duplicating it. Where the exact
-field-level shape of either artifact's consumption is not yet confirmed,
-the gate function MUST fail closed (refuse to render a verdict) rather
-than guess at an unconfirmed field, and the open contract MUST remain
-explicitly flagged for design-phase confirmation before implementation.
+`PAPER_PASSED` MUST consume the existing structural paper/replay parity
+evidence and bind its replay artifact plus paper `snapshot.json` to the
+same `candidate_id`, strategy identity, and minted YAML SHA-256.
+`TESTNET_PASSED` MUST consume real, completed testnet-session evidence
+whose provenance preserves those same three values end-to-end. Every
+counted testnet session MUST identify TESTNET, be non-dry-run, and show
+actual session execution evidence; a dry-run, paper, mainnet, incomplete,
+malformed, stale, or mismatched session MUST NOT count. The gate MUST pass
+only when the candidate's matching, recency-qualified sessions meet the
+configured minimum; missing or unverifiable evidence is `INCONCLUSIVE`.
 
-#### Scenario: `TESTNET_PASSED` mirrors `validate_mainnet_evidence`
-  recency and count semantics
+Repository-level CI/smoke results and `mainnet_evidence.json`'s aggregate
+MUST NOT serve as candidate evidence: neither contains the required
+candidate/YAML binding. A genuine, matching failing candidate record MAY
+produce `FAIL`; absent or insufficient proof MUST NOT reject the candidate.
+(Previously: `TESTNET_PASSED` conservatively mirrored the mainnet-arming
+aggregate and left the per-candidate contract unresolved.)
 
-- GIVEN a `mainnet_evidence.json` with sessions both inside and outside
-  `MAINNET_EVIDENCE_MAX_AGE_DAYS`, and a configured
-  `MAINNET_MIN_TESTNET_SESSIONS`
-- WHEN the `TESTNET_PASSED` gate evaluates it
-- THEN only recency-qualifying sessions count toward the threshold,
-  matching `validate_mainnet_evidence`'s existing behavior exactly
+#### Scenario: Matching real testnet sessions pass for one candidate
 
-#### Scenario: Unconfirmed artifact field is never guessed
+- GIVEN the configured minimum of recent completed non-dry-run TESTNET sessions
+- AND each preserves the candidate ID, strategy identity, and minted YAML hash
+- WHEN that candidate's `TESTNET_PASSED` gate evaluates the evidence
+- THEN it returns `PASS` and persists only those matching session references
 
-- GIVEN a `PAPER_PASSED` or `TESTNET_PASSED` gate encountering an artifact
-  field whose consumption contract was not confirmed during design
-- WHEN the gate would need that field to render a verdict
-- THEN it refuses to render a verdict rather than inferring the field's
-  meaning
+#### Scenario: Dry-run or different-candidate evidence cannot count
+
+- GIVEN otherwise well-formed sessions that are dry-run or have another candidate ID
+- WHEN the candidate's `TESTNET_PASSED` gate evaluates them
+- THEN they do not count and the result is `INCONCLUSIVE` if proof is insufficient
+
+#### Scenario: Repository smoke does not promote a candidate
+
+- GIVEN a passing repository-level testnet smoke/CI result but no bound real session evidence
+- WHEN `TESTNET_PASSED` is evaluated
+- THEN it returns `INCONCLUSIVE`, never `PASS` or `FAIL` from that CI result
+
+### Requirement: Approved Candidate Traceability Is Continuous
+
+For a candidate advancing beyond `MINTED`, the persisted evidence chain
+MUST make the tuple `(candidate_id, strategy identity, strategy_yaml_sha256)`
+traceable from minted YAML through Replay, Paper, Testnet, and the
+`APPROVED_FOR_REAL` decision. Each stage MUST preserve the tuple or refuse
+the evidence; an `APPROVED_FOR_REAL` decision MUST reference the matching
+prior gate evidence and MUST NOT arm mainnet or submit an order.
+
+#### Scenario: A complete approval chain is auditable
+
+- GIVEN a candidate reaches `APPROVED_FOR_REAL`
+- WHEN its persisted gate evidence is inspected in lifecycle order
+- THEN Replay, Paper, and Testnet records share its candidate, strategy, and YAML hash
+- AND the approval references that matching chain without enabling mainnet
+
+#### Scenario: Broken provenance blocks approval
+
+- GIVEN a Paper or Testnet record whose candidate, strategy, or YAML hash differs
+- WHEN the next gate or approval aggregate evaluates the chain
+- THEN it refuses that record and cannot advance the candidate

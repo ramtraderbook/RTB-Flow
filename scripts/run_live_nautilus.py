@@ -205,6 +205,7 @@ def _check_latency_receipt(
     log: Optional[logging.Logger] = None,
     lane: str = "paper",
     strategy_yaml_path: Optional[str] = None,
+    strategy_yaml_sha256: Optional[str] = None,
     require_generated_at: Optional[bool] = None,
 ) -> None:
     """M1 (fill-fidelity R2/R3/R4): fail-closed gate for the PAPER and
@@ -307,7 +308,9 @@ def _check_latency_receipt(
     resolved_require_generated_at = _resolve_latency_receipt_require_generated_at(require_generated_at)
     now_ts = time.time() if now is None else now
     max_age_s = resolved_max_age_days * 86400.0
-    current_yaml_hash = _sha256_file(strategy_yaml_path) if strategy_yaml_path else None
+    current_yaml_hash = strategy_yaml_sha256 or (
+        _sha256_file(strategy_yaml_path) if strategy_yaml_path else None
+    )
 
     _cmd = (
         f"{sys.executable} "
@@ -486,6 +489,7 @@ def _check_robustness_receipt(
     log: Optional[logging.Logger] = None,
     lane: str = "paper",
     strategy_yaml_path: Optional[str] = None,
+    strategy_yaml_sha256: Optional[str] = None,
 ) -> None:
     """Gate 6C: fail-closed gate for the PAPER and --testnet-exec lanes.
 
@@ -511,8 +515,8 @@ def _check_robustness_receipt(
     chain (assert_mainnet_safe / call-site gates) is untouched here.
     """
     strategy_yaml_sha256s: Optional[frozenset] = None
-    if strategy_yaml_path is not None:
-        _current_hash = _sha256_file(strategy_yaml_path)
+    if strategy_yaml_path is not None or strategy_yaml_sha256 is not None:
+        _current_hash = strategy_yaml_sha256 or _sha256_file(strategy_yaml_path)
         strategy_yaml_sha256s = frozenset({_current_hash}) if _current_hash else frozenset()
 
     try:
@@ -704,6 +708,8 @@ NOTE: Must be run with .venv-nautilus Python:
             "The generic trading supervisor (PR2b) always passes --session-id."
         ),
     )
+    parser.add_argument("--campaign-id", default=None, help="Optional campaign provenance identifier.")
+    parser.add_argument("--candidate-id", default=None, help="Optional minted candidate identifier.")
     args = parser.parse_args()
     # Fail fast — before any client-build helper is called — when both testnet-exec
     # and mainnet-exec are requested together. These are mutually exclusive lanes.
@@ -750,7 +756,33 @@ def _find_strategy_file(strategies_dir: str, name: str) -> str:
     sys.exit(1)
 
 
-def _check_live_feed_coverage(strategy_name: str, strategies_dir: str) -> None:
+def _validate_campaign_launch_identity(
+    store: Any,
+    *,
+    campaign_id: str | None,
+    candidate_id: str | None,
+    strategy_yaml_sha256: str,
+) -> None:
+    """Validate optional campaign provenance without changing session behavior."""
+    if campaign_id is None and candidate_id is None:
+        return
+    if not campaign_id or not candidate_id:
+        raise ValueError("--campaign-id and --candidate-id must be supplied together")
+
+    from backend_nautilus.campaign.errors import CampaignNotFound, CandidateNotFound
+
+    if store.get_campaign(campaign_id) is None:
+        raise CampaignNotFound(f"campaign_id={campaign_id!r} does not exist")
+    candidate = store.get_candidate(candidate_id)
+    if candidate is None or candidate["campaign_id"] != campaign_id:
+        raise CandidateNotFound(
+            f"candidate_id={candidate_id!r} does not belong to campaign_id={campaign_id!r}"
+        )
+    if candidate["yaml_sha256"] != strategy_yaml_sha256:
+        raise ValueError("loaded strategy does not match the candidate's minted YAML hash")
+
+
+def _check_live_feed_coverage(strategy_name: str, strategies_dir: str, *, loaded_strategy: Any = None) -> None:
     """G11 (fix/live-order-lifecycle-r1): fail loud on a dead-on-arrival strategy.
 
     Loads `strategy_name` (fail-closed: `strict=True`, mirrors the other
@@ -778,7 +810,11 @@ def _check_live_feed_coverage(strategy_name: str, strategies_dir: str) -> None:
     )
     from backend_nautilus.signals.strategy_loader import load_strategies
 
-    strategies = load_strategies(strategies_dir, strategy_name=strategy_name, strict=True)
+    strategies = (
+        loaded_strategy.strategies
+        if loaded_strategy is not None
+        else load_strategies(strategies_dir, strategy_name=strategy_name, strict=True)
+    )
     # Deferred-safe fix #2 (dict-key bug): `load_strategies` keys its returned
     # dict by the LOADED `Strategy.name` field (declared inside the YAML),
     # NOT by the filename `strategy_name` passed in — and those two routinely
@@ -900,7 +936,7 @@ def _check_live_feed_coverage(strategy_name: str, strategies_dir: str) -> None:
         )
 
 
-def _layering_actor_needed(strategy_name: str, strategies_dir: str) -> bool:
+def _layering_actor_needed(strategy_name: str, strategies_dir: str, *, loaded_strategy: Any = None) -> bool:
     """Phase 6 (raw-L2 depth feed pilot): does `strategy_name` reference any
     `layering_*` key? If so, the live rail must additively pull in
     `LayeringActor` (via `force_layering_actor`, see `_build_actors_and_
@@ -933,7 +969,11 @@ def _layering_actor_needed(strategy_name: str, strategies_dir: str) -> bool:
     from backend_nautilus.signals.strategy_loader import load_strategies
 
     try:
-        strategies = load_strategies(strategies_dir, strategy_name=strategy_name, strict=False)
+        strategies = (
+            loaded_strategy.strategies
+            if loaded_strategy is not None
+            else load_strategies(strategies_dir, strategy_name=strategy_name, strict=False)
+        )
         if not strategies:
             return False
         strategy = next(iter(strategies.values()))
@@ -3394,6 +3434,9 @@ class _PublisherThread(threading.Thread):
             "uptime_s": uptime_s,
             "pid": os.getpid(),  # for orphan detection after backend restart
             "session_id": getattr(self._args, "session_id", None),
+            "campaign_id": getattr(self._args, "campaign_id", None),
+            "candidate_id": getattr(self._args, "candidate_id", None),
+            "strategy_yaml_sha256": getattr(self._args, "strategy_yaml_sha256", None),
             "reconciliation": self._reconciliation,
             # G2 (RONDA 2 defensive fix): read-only surface for the one-shot
             # post-connect venue-position check's decision dict (None until
@@ -4655,7 +4698,21 @@ def main() -> None:
     # before `node.run()` (well before the node is even built) — see
     # `_check_live_feed_coverage`'s docstring for the required-vs-optional
     # policy.
-    _check_live_feed_coverage(args.strategy, args.strategies_dir)
+    _loaded_strategy_path = _find_strategy_file(args.strategies_dir, args.strategy)
+    from backend_nautilus.signals.strategy_loader import load_loaded_strategy
+    from backend_nautilus.signals.strategy_validator import StrategyValidationError
+    try:
+        loaded_strategy = load_loaded_strategy(_loaded_strategy_path)
+    except (ValueError, StrategyValidationError) as exc:
+        print(
+            f"ERROR: strategy '{args.strategy}' is invalid and cannot be launched live: {exc}.",
+            file=sys.stderr,
+        )
+        sys.exit(2)
+    args.strategy_yaml_sha256 = loaded_strategy.sha256
+    _check_live_feed_coverage(
+        args.strategy, args.strategies_dir, loaded_strategy=loaded_strategy
+    )
 
     # ── M1 (fill-fidelity R2/R4): paper + testnet-exec latency-receipt gate ────
     # R4 (M-latency-0 hardening): extended from paper-only to ALSO cover
@@ -4664,13 +4721,14 @@ def main() -> None:
     # (assert_mainnet_safe / call-site gates), untouched here.
     if not getattr(args, "mainnet_exec", False):
         _lane = "testnet-exec" if getattr(args, "testnet_exec", False) else "paper"
-        _strategy_yaml_path = _find_strategy_file(args.strategies_dir, args.strategy)
+        _strategy_yaml_path = _loaded_strategy_path
         _check_latency_receipt(
             args.strategy,
             results_root=os.path.join(PROJECT_ROOT, "results", "latency_stress"),
             allow_unvalidated=getattr(args, "allow_latency_unvalidated", False),
             lane=_lane,
             strategy_yaml_path=_strategy_yaml_path,
+            strategy_yaml_sha256=loaded_strategy.sha256,
         )
 
         # ── Gate 6C: paper + testnet-exec robustness (Fase C stress-scenario) gate ──
@@ -4680,6 +4738,7 @@ def main() -> None:
             allow_unvalidated=getattr(args, "allow_robustness_unvalidated", False),
             lane=_lane,
             strategy_yaml_path=_strategy_yaml_path,
+            strategy_yaml_sha256=loaded_strategy.sha256,
         )
 
     # ── Logging setup ──────────────────────────────────────────────────────────
@@ -4702,7 +4761,7 @@ def main() -> None:
     # F6 guard.)
 
     # ── Validate strategy ──────────────────────────────────────────────────────
-    strategy_path = _find_strategy_file(args.strategies_dir, args.strategy)
+    strategy_path = _loaded_strategy_path
     log.info("Strategy: %s (%s)", args.strategy, strategy_path)
 
     # SINGLE-RUN fail-closed pre-flight: strict=True raises a loud, actionable
@@ -4710,22 +4769,17 @@ def main() -> None:
     # node coming up with a silently-tolerant load that emits 0 signals. This is a
     # single-strategy CLI entrypoint — the tolerant default (strict=False) is only
     # for the Cribado batch, which is never on this path.
-    from backend_nautilus.signals.strategy_loader import load_strategies as _load_strict
-    from backend_nautilus.signals.strategy_validator import StrategyValidationError
-    try:
-        _load_strict(args.strategies_dir, strategy_name=args.strategy, strict=True)
-    except (ValueError, StrategyValidationError) as exc:
-        # strict=True re-raises ValueError (generic build error) or
-        # StrategyValidationError (structural config error). Present a clean,
-        # actionable message + exit(2) — matching the other CLI guards above —
-        # instead of an uncaught traceback. Fail-loud, just better presented.
-        print(
-            f"ERROR: strategy '{args.strategy}' is invalid and cannot be "
-            f"launched live: {exc}. Fix the YAML (or pick a valid --strategy) "
-            "and re-run.",
-            file=sys.stderr,
-        )
-        sys.exit(2)
+    if args.campaign_id is not None or args.candidate_id is not None:
+        from backend_nautilus.campaign.store import CampaignStore
+
+        campaign_db_path = os.environ.get("RTB_DB_PATH", os.path.join(PROJECT_ROOT, "rtbflow.db"))
+        with CampaignStore(campaign_db_path) as campaign_store:
+            _validate_campaign_launch_identity(
+                campaign_store,
+                campaign_id=args.campaign_id,
+                candidate_id=args.candidate_id,
+                strategy_yaml_sha256=loaded_strategy.sha256,
+            )
 
     # ── API keys ──────────────────────────────────────────────────────────────
     if args.testnet:
@@ -4997,7 +5051,9 @@ def main() -> None:
     # construction, whether this strategy needs LayeringActor — drives both
     # `force_layering_actor` below AND whether `LiveL2FeedThread`/
     # `LiveL2Recorder` get started further down.
-    _layering_needed = _layering_actor_needed(args.strategy, args.strategies_dir)
+    _layering_needed = _layering_actor_needed(
+        args.strategy, args.strategies_dir, loaded_strategy=loaded_strategy
+    )
 
     # JD round1 (LIVE-RAIL) fix #4 — fail-closed trust-tier gate: refuse to
     # arm this live rail off a SCREENING-only depth indicator unless the
@@ -5021,6 +5077,7 @@ def main() -> None:
             execution_mode=live_config.execution_mode,
             live_mode=live_config.live_mode,
             force_layering_actor=_layering_needed,
+            preloaded_strategies=loaded_strategy.strategies,
         )
     except Exception as exc:
         log.error("Failed to build actors/strategy: %s", exc, exc_info=True)
@@ -5912,6 +5969,7 @@ def _build_actors_and_strategy(
     execution_mode: str = "nautilus_trade_fill",
     live_mode: bool = True,
     force_layering_actor: bool = False,
+    preloaded_strategies: Any = None,
 ) -> tuple:
     """Thin wrapper: delegate actor/strategy construction to the canonical builder.
 
@@ -5952,6 +6010,7 @@ def _build_actors_and_strategy(
         actor_plan=None,              # live always builds all 19 actors; no dep-plan pruning
         execution_mode=execution_mode,  # from live_config.execution_mode (CLI or default)
         force_layering_actor=force_layering_actor,
+        preloaded_strategies=preloaded_strategies,
     )
 
 
