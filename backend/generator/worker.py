@@ -199,6 +199,12 @@ async def _run(run_id: str, db_path: str, data_dir: str) -> None:
         storage = GeneratorStorage(db_wrapper)
         # No llamamos initialize() — la DB ya está migrada por el backend principal
 
+        # Request-aware runs may not cross the provider boundary unless their
+        # immutable human provenance can be reconstructed and verified.
+        strategy_intent = None
+        if row.get("request_id"):
+            strategy_intent = await storage.get_strategy_intent(run_id)
+
         # 6b. D5 guard — legacy engine retired. A `generator_runs` row persisted
         # BEFORE this change could still carry use_nautilus=false in config_json.
         # This subprocess has no HTTP context (can't return 400), so the
@@ -272,7 +278,13 @@ async def _run(run_id: str, db_path: str, data_dir: str) -> None:
         # 9. Ejecutar el loop
         logger.info("Iniciando run_llm para %s use_nautilus=%s", run_id, use_nautilus)
         try:
-            summary = await engine.run_llm(run_config, designer_config, storage, use_nautilus=use_nautilus)
+            summary = await engine.run_llm(
+                run_config,
+                designer_config,
+                storage,
+                use_nautilus=use_nautilus,
+                strategy_intent=strategy_intent,
+            )
         finally:
             _watcher_running = False
             watcher_task.cancel()

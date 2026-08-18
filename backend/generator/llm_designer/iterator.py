@@ -58,6 +58,7 @@ from backend.signals.semantic_validator import (
 from backend.generator.llm_designer.archetypes import validate_strategy_for_archetype
 
 if TYPE_CHECKING:
+    from backend.generator.strategy_intent import StrategyIntent
     from backend.indicators.base import IndicatorRegistry, validate_strategy_dict_strict
 
 logger = logging.getLogger(__name__)
@@ -221,12 +222,14 @@ class StrategyIterator:
         # Nautilus Cribado is the canonical engine (mirrors API/UI default);
         # Legacy BacktestReplay only when a caller explicitly passes False.
         use_nautilus: bool = True,
+        strategy_intent: "StrategyIntent | None" = None,
     ) -> None:
         self._run = run_config
         self._cfg = designer_config
         self._storage = storage
         self._indicator_registry = indicator_registry
         self._use_nautilus = use_nautilus
+        self._strategy_intent = strategy_intent
 
         # Proveedor LLM
         self._provider: LLMProvider = provider or get_provider(
@@ -237,7 +240,11 @@ class StrategyIterator:
         # Componentes del loop
         self._parser = ResponseParser()
         self._prompt_builder = PromptBuilder(
-            run_config, designer_config, indicator_registry=indicator_registry, use_nautilus=use_nautilus,
+            run_config,
+            designer_config,
+            indicator_registry=indicator_registry,
+            use_nautilus=use_nautilus,
+            strategy_intent=strategy_intent,
         )
         self._ctx_manager = ContextManager(self._provider, designer_config)
         self._fitness_eval = FitnessEvaluator(filters=_make_fitness_filters(run_config))
