@@ -14,6 +14,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 
 STRATEGY_REQUEST_SCHEMA_VERSION = "1.0"
 STRATEGY_INTENT_SCHEMA_VERSION = "1.0"
+STRATEGY_BRIEF_MAX_LENGTH = 4_000
 
 
 class _FrozenModel(BaseModel):
@@ -78,7 +79,7 @@ class StrategyRequest(_FrozenModel):
 
     schema_version: Literal["1.0"] = STRATEGY_REQUEST_SCHEMA_VERSION
     original_instruction: str = Field(min_length=1)
-    strategy_brief: str = Field(min_length=1)
+    strategy_brief: str = Field(min_length=1, max_length=STRATEGY_BRIEF_MAX_LENGTH)
     assumptions: tuple[str, ...] = ()
     ambiguities: tuple[str, ...] = ()
     direction: Direction
@@ -119,7 +120,7 @@ class StrategyIntent(_FrozenModel):
     request_id: str = Field(min_length=1)
     original_instruction: str = Field(min_length=1)
     instruction_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
-    strategy_brief: str = Field(min_length=1)
+    strategy_brief: str = Field(min_length=1, max_length=STRATEGY_BRIEF_MAX_LENGTH)
     assumptions: tuple[str, ...] = ()
     ambiguities: tuple[str, ...] = ()
     direction: Direction

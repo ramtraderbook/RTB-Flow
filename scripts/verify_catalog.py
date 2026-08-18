@@ -152,6 +152,7 @@ from backend.generator.llm_designer.prompt_builder import PromptBuilder
 
 run_cfg = LLMRunConfig(
     run_id="test-verify",
+    strategy_brief="Verify catalog-backed prompt construction.",
     direction="long",
     trigger_timeframes=["5m"],
     context_timeframes=["1h"],

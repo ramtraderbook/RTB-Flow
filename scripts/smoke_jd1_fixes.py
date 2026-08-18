@@ -40,6 +40,7 @@ async def main():
     # Test 1: save_llm_run + mark_run_completed sin kwargs (compat)
     cfg = LLMRunConfig(
         run_id="jd1_test_001",
+        strategy_brief="Smoke-test JD1 fixes.",
         direction="LONG",
         trigger_timeframes=["5m"],
         backtest_mode="fast",
@@ -56,6 +57,7 @@ async def main():
     # Test 2: mark_run_completed con kwargs nuevos
     cfg2 = LLMRunConfig(
         run_id="jd1_test_002",
+        strategy_brief="Smoke-test restored JD1 configuration.",
         direction="LONG",
         trigger_timeframes=["5m"],
         backtest_mode="fast",

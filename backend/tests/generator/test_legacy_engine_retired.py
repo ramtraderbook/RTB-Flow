@@ -110,6 +110,7 @@ def test_llm_runs_rejects_use_nautilus_false():
     client, R = _make_client()
     with patch("backend.api.generator_routes.subprocess.Popen") as mock_popen:
         resp = client.post("/api/generator/llm/runs", json={
+            "strategy_brief": "Test rejection of the retired legacy engine.",
             "use_nautilus": False,
         })
 

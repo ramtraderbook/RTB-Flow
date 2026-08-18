@@ -46,6 +46,7 @@ async def run_smoke_test():
 
     run_config = LLMRunConfig(
         run_id="smoke_test",
+        strategy_brief="Smoke-test LLM strategy generation.",
         date_from="2025-01-01",
         date_to="2025-01-05",
         backtest_mode="fast",

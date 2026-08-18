@@ -23,6 +23,7 @@ os.environ.setdefault("BINANCE_API_SECRET", "test_dummy_secret")
 import pytest
 
 from backend.generator.llm_designer.indicator_catalog import (
+    _ADR0012_MASKED_KEYS,
     _MODULE_MODES,
     _NAUTILUS_ONLY_BRIDGE_NAMES,
     build_allowed_catalog_from_registry,
@@ -30,7 +31,8 @@ from backend.generator.llm_designer.indicator_catalog import (
 from backend.indicators.base import BaseIndicatorModule, IndicatorRegistry
 from backend.signals.semantic_validator import load_semantic_catalog
 
-# Representative keys spanning every technical family (must be LLM-reachable).
+# Representative bridge keys spanning every technical family. ADR-0012 masked
+# keys remain bridged but intentionally stay off the standard Generator menu.
 REPRESENTATIVE_KEYS = ["rsi_5m", "atr_1h", "macd_5m", "ema_5m_20", "wma_5m_20",
                        "dmi_plus_4h", "roc_1D", "bb_5m_width", "keltner_4h_lower",
                        # change: indicator-debt — newly-bridged Módulo 3.3.1 keys
@@ -82,6 +84,12 @@ def test_technical_keys_present_in_prompt_catalog(
     )
     names = {e["name"] for e in result.get("technical", [])}
     for key in REPRESENTATIVE_KEYS:
+        if key in _ADR0012_MASKED_KEYS:
+            assert key not in names, (
+                f"'{key}' is bridged for long-warmup runs but must stay off the "
+                "standard 60-day Generator prompt because ADR-0012 masks it."
+            )
+            continue
         assert key in names, (
             f"'{key}' must appear in the LLM prompt catalog (technical bucket) "
             f"even though the legacy registry never registers it. Present: {sorted(names)}"

@@ -3230,7 +3230,9 @@ class _PublisherThread(threading.Thread):
         # is False, so connected naturally flips to False together with
         # status="offline".
         connected, data_stale, last_data_ts = _derive_connection_status(
-            self._node, getattr(self._strategy, "_freshness_tracker", None), now_ms,
+            getattr(self, "_node", None),
+            getattr(self._strategy, "_freshness_tracker", None),
+            now_ms,
         )
 
         # ── G2 (RONDA 2 defensive fix): schedule the one-shot post-connect ──

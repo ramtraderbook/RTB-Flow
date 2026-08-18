@@ -17,6 +17,7 @@ import { useShallow } from 'zustand/react/shallow'
 const API = '/api/generator'
 const LS_KEY = 'rtbflow_active_llm_run_id'
 const NOTIFICATION_SOUND_LS_KEY = 'rtbflow_generator_notification_sound_enabled'
+export const STRATEGY_BRIEF_MAX_LENGTH = 4000
 
 function getDefaultNotificationSoundEnabled(): boolean {
   try {
@@ -75,6 +76,7 @@ export const DEFAULT_CONFIG = {
   seed: null as number | null,
   shuffle: true,
   llm: {
+    strategy_brief: '',
     direction: 'LONG',
     trigger_timeframes: ['5m', '15m', '1h'],
     context_timeframes: ['4h', '1D'],
@@ -123,6 +125,49 @@ export const DEFAULT_CONFIG = {
 }
 
 export type GeneratorConfig = typeof DEFAULT_CONFIG
+
+export function buildLLMRunBody(config: GeneratorConfig) {
+  const llm = config.llm
+  return {
+    strategy_brief: llm.strategy_brief.trim(),
+    run_config: {
+      direction: llm.direction,
+      trigger_timeframes: llm.trigger_timeframes,
+      context_timeframes: llm.context_timeframes,
+      backtest_mode: llm.backtest_mode,
+      date_from: config.date_from,
+      date_to: config.date_to,
+      max_iterations: llm.max_iterations,
+      ...(llm.label ? { label: llm.label } : {}),
+      initial_capital: llm.initial_capital,
+      leverage: llm.leverage,
+      sizing_mode: llm.sizing_mode,
+      sizing_params: llm.sizing_params,
+      exit_constraints: llm.exit_constraints,
+      fitness_targets: llm.fitness_targets,
+      indicator_filters: llm.indicator_filters,
+      use_memory: !!llm.use_memory,
+      memory_top_n: llm.memory_top_n ?? 5,
+      memory_mode: llm.memory_mode ?? 'off',
+      enabled_archetypes: Array.isArray(llm.enabled_archetypes) && llm.enabled_archetypes.length > 0
+        ? llm.enabled_archetypes
+        : null,
+    },
+    designer: {
+      provider: llm.provider,
+      model: llm.model || null,
+      temperature: llm.temperature,
+      temperature_override: !!llm.temperature_override,
+      max_tokens: llm.max_tokens,
+      response_format: llm.response_format,
+      target_passed: llm.target_passed,
+      max_budget_usd: llm.max_budget_usd,
+      max_consecutive_failures: llm.max_consecutive_failures,
+      no_improvement_patience: llm.no_improvement_patience,
+      dry_run: llm.dry_run,
+    },
+  }
+}
 
 // ── Store ─────────────────────────────────────────────────────────────────────
 
@@ -640,6 +685,12 @@ export const useGeneratorStore = create<GeneratorStoreState>((set, get) => ({
   startLLMRun: async () => {
     const { config } = get()
     const llm = config.llm
+    if (!llm.strategy_brief.trim()) {
+      const msg = 'Strategy brief is required before starting an LLM run.'
+      set({ error: msg, status: 'error' })
+      get().showToast(msg, 'error')
+      return
+    }
 
     // Validación de rango de fechas antes del POST — evita gastar tokens en runs inválidos.
     const _df = config.date_from || ''
@@ -663,45 +714,7 @@ export const useGeneratorStore = create<GeneratorStoreState>((set, get) => ({
 
     set({ loading: true, error: null, llmIterations: [], llmTopResults: [], expandedId: null, activeRunStartTs: Date.now() })
     try {
-      // Mapear campos UI → campos reales del backend (DesignerConfig)
-      const body = {
-        run_config: {
-          direction: llm.direction,
-          trigger_timeframes: llm.trigger_timeframes,
-          context_timeframes: llm.context_timeframes,
-          backtest_mode: llm.backtest_mode,
-          date_from: config.date_from,
-          date_to: config.date_to,
-          max_iterations: llm.max_iterations,
-          ...(llm.label ? { label: llm.label } : {}),
-          initial_capital: llm.initial_capital,
-          leverage: llm.leverage,
-          sizing_mode: llm.sizing_mode,
-          sizing_params: llm.sizing_params,
-          exit_constraints: llm.exit_constraints,
-          fitness_targets: llm.fitness_targets,
-          indicator_filters: llm.indicator_filters,
-          use_memory: !!llm.use_memory,
-          memory_top_n: llm.memory_top_n ?? 5,
-          memory_mode: llm.memory_mode ?? 'off',
-          enabled_archetypes: Array.isArray(llm.enabled_archetypes) && llm.enabled_archetypes.length > 0
-            ? llm.enabled_archetypes
-            : null,
-        },
-        designer: {
-          provider: llm.provider,
-          model: llm.model || null,
-          temperature: llm.temperature,
-          temperature_override: !!llm.temperature_override,
-          max_tokens: llm.max_tokens,
-          response_format: llm.response_format,
-          target_passed: llm.target_passed,
-          max_budget_usd: llm.max_budget_usd,
-          max_consecutive_failures: llm.max_consecutive_failures,
-          patience: llm.no_improvement_patience,
-          dry_run: llm.dry_run,
-        },
-      }
+      const body = buildLLMRunBody(config)
       const res = await fetch(`${API}/llm/runs`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },

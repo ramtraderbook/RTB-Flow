@@ -221,8 +221,9 @@ def test_missing_venv_returns_400_before_db_write():
          patch("backend.api.generator_routes.build_allowed_catalog_from_registry",
                return_value={}):
 
-        resp = client.post("/api/generator/llm/runs", json={
-            "run_config": {
+            resp = client.post("/api/generator/llm/runs", json={
+                "strategy_brief": "Test missing Nautilus environment handling.",
+                "run_config": {
                 "backtest_mode": "fast",
                 "date_from": "2026-01-01",
                 "date_to": "2026-01-10",

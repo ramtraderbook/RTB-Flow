@@ -357,6 +357,14 @@ class PromptBuilder:
                 f"```json\n{canonical_json(self._strategy_intent)}\n```\n\n"
                 + user_text
             )
+        else:
+            user_text = (
+                "## Strategy brief (authoritative operator input)\n"
+                "Design and iterate the strategy for this exact brief; do not replace it "
+                "with a different trading idea.\n"
+                f"{self._run.strategy_brief}\n\n"
+                + user_text
+            )
 
         messages = list(history) + [LLMMessage(role=LLMRole.USER, content=user_text)]
 

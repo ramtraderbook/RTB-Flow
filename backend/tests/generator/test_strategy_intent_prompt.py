@@ -20,6 +20,7 @@ def make_prompt_run(run_id: str) -> LLMRunConfig:
     return LLMRunConfig(
         run_id=run_id,
         source="web",
+        strategy_brief="Scalp order-flow continuation.",
         direction="LONG",
         trigger_timeframes=["5m", "15m"],
         context_timeframes=["1h", "4h"],

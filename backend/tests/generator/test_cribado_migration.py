@@ -166,7 +166,7 @@ class TestDefaultUseNautilus:
 
     def test_llm_run_body_default_true(self):
         from backend.api.generator_routes import LLMRunBody
-        body = LLMRunBody()
+        body = LLMRunBody(strategy_brief="Test the default Nautilus route.")
         assert body.use_nautilus is True, "LLMRunBody.use_nautilus must default to True"
 
     def test_field_still_parses_false(self):

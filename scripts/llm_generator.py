@@ -72,6 +72,7 @@ from backend.generator.llm_designer.exit_policy import (
 from backend.generator.llm_designer.indicator_catalog import _MODULE_MODES
 from backend.generator.models import LLMRunConfig
 from backend.generator.storage import GeneratorStorage
+from backend.generator.strategy_intent import STRATEGY_BRIEF_MAX_LENGTH
 from backend.storage.database import Database
 
 
@@ -221,6 +222,18 @@ def _parse_policy_mode(value: str) -> str:
     if parsed not in ALLOWED_POLICY_MODES:
         raise argparse.ArgumentTypeError(
             f"valor inválido '{value}' — usa allow, deny u optional"
+        )
+    return parsed
+
+
+def _parse_strategy_brief(value: str) -> str:
+    """Validate and normalize the operator's natural-language strategy brief."""
+    parsed = value.strip()
+    if not parsed:
+        raise argparse.ArgumentTypeError("strategy brief must contain non-whitespace text")
+    if len(parsed) > STRATEGY_BRIEF_MAX_LENGTH:
+        raise argparse.ArgumentTypeError(
+            f"strategy brief cannot exceed {STRATEGY_BRIEF_MAX_LENGTH} characters"
         )
     return parsed
 
@@ -589,6 +602,12 @@ estrategias correctamente.
     )
 
     # Backtest
+    p.add_argument(
+        "--strategy-brief",
+        required=True,
+        type=_parse_strategy_brief,
+        help=f"Natural-language strategy objective (1-{STRATEGY_BRIEF_MAX_LENGTH} characters)",
+    )
     p.add_argument("--date-from", required=True, help="Inicio del backtest YYYY-MM-DD")
     p.add_argument("--date-to", required=True, help="Fin del backtest YYYY-MM-DD")
     p.add_argument(
@@ -770,6 +789,7 @@ async def cmd_start_run(args: argparse.Namespace) -> int:
     # ── Construir LLMRunConfig ────────────────────────────────────────────────
     run_config = LLMRunConfig(
         run_id=run_id,
+        strategy_brief=args.strategy_brief,
         date_from=args.date_from,
         date_to=args.date_to,
         backtest_mode=args.backtest_mode,
@@ -833,6 +853,12 @@ async def cmd_start_run(args: argparse.Namespace) -> int:
         print(f"  familias       : {', '.join(families)}")
     if excludes:
         print(f"  excluidos      : {', '.join(excludes)}")
+
+    # ── Natural-language strategy objective ──────────────────────────────────
+    print(f"\n{'─'*W}")
+    print("  STRATEGY BRIEF (authoritative operator input)")
+    print(f"{'─'*W}")
+    print(args.strategy_brief)
 
     # ── Sizing ────────────────────────────────────────────────────────────────
     print(f"\n{'─'*W}")
