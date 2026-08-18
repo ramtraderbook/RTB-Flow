@@ -165,6 +165,8 @@ aleatoriamente) el espacio de combinaciones posibles.
 > semánticos y feedback iterativo — no es combinatorio puro. Y en ambos casos el backtest
 > concreto lo corre el motor Nautilus (Cribado), no el SignalEngine in-process (ver §2).
 
+El brief del LLM Designer se interpreta únicamente como intención de trading; se conserva en inicio, iteraciones, reparaciones, reanudaciones y reporte final como input no confiable, incapaz de cambiar catálogo, indicadores, budgets o promoción porque el backend impone esos controles.
+
 ### 3.1 Filosofía combinatoria
 
 ```

@@ -230,6 +230,7 @@ class LoopSummary:
 
     run_id: str
     stop_reason: StopReason
+    strategy_brief_context: str = ""
 
     total_iterations: int = 0
     passed_count: int = 0
@@ -250,6 +251,7 @@ class LoopSummary:
     def to_dict(self) -> dict[str, Any]:
         return {
             "run_id": self.run_id,
+            "strategy_brief_context": self.strategy_brief_context,
             "stop_reason": self.stop_reason.value,
             "total_iterations": self.total_iterations,
             "passed_count": self.passed_count,
