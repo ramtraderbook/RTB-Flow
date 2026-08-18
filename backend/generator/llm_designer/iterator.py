@@ -384,7 +384,11 @@ class StrategyIterator:
         max_iter = self._run.max_iterations
         start_time = time.time()
 
-        summary = LoopSummary(run_id=run_id, stop_reason=StopReason.ERROR)
+        summary = LoopSummary(
+            run_id=run_id,
+            stop_reason=StopReason.ERROR,
+            strategy_brief_context=self._prompt_builder.strategy_brief_context,
+        )
 
         # Contadores de parada
         consecutive_failures = 0

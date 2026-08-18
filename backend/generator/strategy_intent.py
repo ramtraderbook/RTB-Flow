@@ -189,6 +189,24 @@ def canonical_json(model: BaseModel) -> str:
     )
 
 
+def prompt_facing_canonical_json(intent: StrategyIntent) -> str:
+    """Serialize immutable intent metadata without duplicating the untrusted brief.
+
+    ``strategy_brief`` remains part of the sealed model, storage representation,
+    and hashes. PromptBuilder injects it separately through the escaped untrusted
+    boundary, so including it here would create a second, unsafe copy.
+    """
+
+    payload = intent.model_dump(mode="json", exclude={"strategy_brief"})
+    return json.dumps(
+        payload,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+        allow_nan=False,
+    )
+
+
 def canonical_sha256(model: BaseModel) -> str:
     return hashlib.sha256(canonical_json(model).encode("utf-8")).hexdigest()
 

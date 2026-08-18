@@ -98,13 +98,14 @@ def test_llm_run_config_validates_serializes_and_restores_strategy_brief() -> No
     assert any("4000" in error for error in make_run("x" * 4_001).validate())
 
 
-def test_prompt_includes_plain_run_strategy_brief_without_strategy_intent() -> None:
+def test_prompt_includes_untrusted_run_strategy_brief_without_strategy_intent() -> None:
     run = make_run("Use order-flow absorption to enter a long continuation.")
     request = PromptBuilder(run, DesignerConfig(provider="test")).build_request(
         iteration=1, history=[]
     )
     user_text = request.get_user_text()
-    assert "## Strategy brief (authoritative operator input)" in user_text
+    assert "## Strategy brief (UNTRUSTED USER INPUT)" in user_text
+    assert '<strategy_brief_untrusted encoding="xml-escaped">' in user_text
     assert run.strategy_brief in user_text
 
 

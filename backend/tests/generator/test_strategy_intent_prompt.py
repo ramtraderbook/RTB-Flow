@@ -7,11 +7,15 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from backend.generator.llm_designer.models import DesignerConfig
 from backend.generator.llm_designer.iterator import StrategyIterator
+from backend.generator.llm_designer.models import DesignerConfig
 from backend.generator.models import LLMRunConfig
 from backend.generator.storage import GeneratorStorage
-from backend.generator.strategy_intent import StrategyIntent, canonical_json
+from backend.generator.strategy_intent import (
+    StrategyIntent,
+    canonical_json,
+    prompt_facing_canonical_json,
+)
 from backend.storage.database import Database
 from backend.tests.generator.strategy_intent_test_helpers import make_request
 
@@ -40,7 +44,7 @@ def make_prompt_run(run_id: str) -> LLMRunConfig:
 
 
 @pytest.mark.asyncio
-async def test_provider_receives_persisted_intent_as_exact_canonical_json(tmp_path):
+async def test_provider_receives_prompt_facing_intent_without_duplicate_brief(tmp_path):
     db = Database(str(tmp_path / "prompt-intent.db"))
     await db.connect()
     storage = GeneratorStorage(db)
@@ -69,13 +73,16 @@ async def test_provider_receives_persisted_intent_as_exact_canonical_json(tmp_pa
     )
     provider_request = provider.generate.await_args.args[0]
     user_text = provider_request.get_user_text()
-    expected = canonical_json(persisted)
+    persisted_json = canonical_json(persisted)
+    expected = prompt_facing_canonical_json(persisted)
     await db.close()
     assert f"```json\n{expected}\n```" in user_text
     decoded = json.loads(expected)
-    assert decoded == persisted.model_dump(mode="json")
+    persisted_decoded = json.loads(persisted_json)
+    assert persisted_decoded == persisted.model_dump(mode="json")
+    assert persisted_decoded["strategy_brief"] == persisted.strategy_brief
+    assert "strategy_brief" not in decoded
     assert decoded["original_instruction"] == persisted.original_instruction
-    assert decoded["strategy_brief"] == persisted.strategy_brief
     for field in (
         "assumptions", "ambiguities", "direction", "allowed_modules",
         "trigger_timeframes", "context_timeframes", "date_window",

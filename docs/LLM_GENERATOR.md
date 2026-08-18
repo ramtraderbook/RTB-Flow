@@ -110,6 +110,14 @@ Por cada iteración:
 12. _emit_activity(step, ...)                   → eventos WS por paso
 ```
 
+### Límite de confianza del strategy brief
+
+`strategy_brief` expresa la intención del operador, pero es **input no confiable**. El helper `format_untrusted_strategy_brief()` lo representa dentro de un bloque XML escapado y repite el mismo contrato en el prompt inicial, cada iteración, los reintentos de reparación semántica, los runs reconstruidos desde SQLite y `LoopSummary.to_dict()`.
+
+En runs request-aware, el `StrategyIntent` sellado conserva el brief completo para persistencia, integridad e idempotencia. Su JSON prompt-facing omite únicamente `strategy_brief`, porque esa misma cadena ya aparece una sola vez dentro del límite no confiable anterior.
+
+El texto del brief nunca es una fuente de configuración. El system prompt, el catálogo filtrado, el validador sintáctico/semántico, los budgets y las reglas de promoción siguen siendo impuestos por el backend. Por lo tanto, una instrucción incluida en el brief no puede habilitar indicadores no soportados, ampliar el presupuesto ni promover una estrategia.
+
 > **Haircut-aware ranking (fill-fidelity R4):** `FitnessEvaluator.evaluate()`
 > (`backend/generator/fitness.py`) and the iterator's persisted metrics
 > (`backend/generator/llm_designer/iterator.py`) now prefer the
