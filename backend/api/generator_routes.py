@@ -42,6 +42,7 @@ from backend.generator.engine_policy import (
     LEGACY_ENGINE_RETIRED_MSG,
     is_legacy_engine_requested,
 )
+from backend.generator.strategy_intent import StrategyIntent, StrategyRequest
 
 logger = get_logger(__name__)
 
@@ -195,6 +196,7 @@ def _reject_legacy_engine_or_400(use_nautilus: bool) -> None:
 _current_run_id: str | None = None   # run_id del task en curso (o None)
 _current_task: asyncio.Task | None = None
 _current_process: subprocess.Popen | None = None  # proceso worker Nautilus (AUTO/MANUAL/LLM comparten este slot; o None)
+_llm_start_lock = asyncio.Lock()
 
 
 # ── Modelos Pydantic ──────────────────────────────────────────────────────────
@@ -348,6 +350,7 @@ class LLMRunBody(BaseModel):
     run_config: LLMRunConfigBody = LLMRunConfigBody()
     designer: LLMDesignerConfigBody = LLMDesignerConfigBody()
     use_nautilus: bool = True  # Default ON: Cribado (Nautilus screening) is the standard path
+    strategy_request: StrategyRequest | None = None
 
 
 class LLMStopBody(BaseModel):
@@ -2035,6 +2038,11 @@ async def llm_cost_report() -> dict:
 
 @router.post("/llm/runs")
 async def start_llm_run(body: LLMRunBody) -> dict:
+    async with _llm_start_lock:
+        return await _start_llm_run_locked(body)
+
+
+async def _start_llm_run_locked(body: LLMRunBody) -> dict:
     """Inicia un run LLM autónomo en un subprocess separado.
 
     El proceso pesado (backtest + LLM loop) corre fuera del event loop
@@ -2043,6 +2051,14 @@ async def start_llm_run(body: LLMRunBody) -> dict:
     WebSocket progress no disponible en modo subprocess.
     """
     global _current_run_id, _current_task, _current_process
+
+    from backend.generator.storage import StrategyIntentConflictError
+    storage = _get_storage()
+    if body.strategy_request is not None:
+        try:
+            prior = await storage.find_idempotent_request(body.strategy_request)
+        except StrategyIntentConflictError as exc:
+            raise HTTPException(status_code=409, detail=str(exc))
 
     if _current_run_id is not None:
         # Verificar si el proceso/task anterior sigue vivo
@@ -2057,17 +2073,19 @@ async def start_llm_run(body: LLMRunBody) -> dict:
             _current_run_id = None
             _current_task = None
 
-    if _current_run_id is not None:
+    if _current_run_id is not None and (
+        body.strategy_request is None or prior is None or prior[0] != _current_run_id
+    ):
         raise HTTPException(
             status_code=409,
             detail=f"Ya hay un run en curso: {_current_run_id}. Usa POST /llm/runs/{{id}}/stop primero.",
         )
 
-    _reject_legacy_engine_or_400(body.use_nautilus)
+    _reject_legacy_engine_or_400(
+        body.use_nautilus if body.strategy_request is None else True
+    )
 
     engine = _get_engine()
-    storage = _get_storage()
-
     run_id = f"llm_{uuid.uuid4().hex[:12]}"
 
     # Construir configs
@@ -2077,6 +2095,31 @@ async def start_llm_run(body: LLMRunBody) -> dict:
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"Configuración inválida: {exc}")
 
+    intent = None
+    if body.strategy_request is not None:
+        request = body.strategy_request
+        if request.mode == "automatic" and request.ambiguities:
+            raise HTTPException(
+                status_code=409,
+                detail="automatic StrategyRequest cannot contain unresolved ambiguities; use staged mode",
+            )
+        intent = StrategyIntent.seal(request)
+        run_config.direction = request.direction.value
+        run_config.trigger_timeframes = [value.value for value in request.trigger_timeframes]
+        run_config.context_timeframes = [value.value for value in request.context_timeframes]
+        run_config.date_from = request.date_window.date_from.isoformat()
+        run_config.date_to = request.date_window.date_to.isoformat()
+        run_config.initial_capital = request.economics.initial_capital
+        run_config.leverage = request.economics.leverage
+        run_config.slippage_pct = request.economics.slippage_pct
+        run_config.taker_fee = request.economics.taker_fee
+        run_config.maker_fee = request.economics.maker_fee
+        run_config.backtest_mode = request.execution_constraints.backtest_mode
+        run_config.max_iterations = request.execution_constraints.max_iterations
+        run_config.indicator_filters["modules"] = [value.value for value in request.allowed_modules]
+        run_config.status = "staged" if request.mode == "staged" else "in_progress"
+        body.use_nautilus = request.execution_constraints.use_nautilus
+
     # Inyectar target_passed en fitness_targets para persistencia
     if run_config.fitness_targets is None:
         run_config.fitness_targets = {}
@@ -2084,15 +2127,14 @@ async def start_llm_run(body: LLMRunBody) -> dict:
 
     # Validate Nautilus venv BEFORE any DB write — raises HTTP 400 if missing.
     # venv isolation from backend_nautilus is mandatory.
-    _get_nautilus_venv_python()
-    # Same cache-coverage preflight as AUTO/MANUAL: fail loud (HTTP 400 with
-    # missing_dates + build_command) BEFORE spawning the worker, instead of
-    # letting every iteration die with NAUTILUS_CACHE_MISSING deep in the loop.
-    _ensure_nautilus_cache_coverage_or_400(
-        run_config.date_from,
-        run_config.date_to,
-        imbalance_warmup_days=run_config.imbalance_warmup_days,
-    )
+    if intent is None or intent.mode == "automatic":
+        _get_nautilus_venv_python()
+        # Same cache-coverage preflight as AUTO/MANUAL: fail loud before spawn.
+        _ensure_nautilus_cache_coverage_or_400(
+            run_config.date_from,
+            run_config.date_to,
+            imbalance_warmup_days=run_config.imbalance_warmup_days,
+        )
 
     # Validar antes de persistir
     errors = run_config.validate()
@@ -2165,14 +2207,36 @@ async def start_llm_run(body: LLMRunBody) -> dict:
             "context_window_budget": designer_config.context_window_budget,
             "max_context_turns": designer_config.max_context_turns,
         }
-        await storage.save_llm_run(run_config)
-        try:
-            await storage.merge_run_config_json(run_id, {
-                "designer": designer_dict,
-                "use_nautilus": body.use_nautilus,
-            })
-        except Exception as exc:
-            logger.warning("No se pudo embeber designer_dict en config_json: %s", exc)
+        if intent is not None:
+            admitted_run_id, request_id, created = await storage.admit_request_aware_llm_run(
+                run_config,
+                intent,
+                {"designer": designer_dict, "use_nautilus": body.use_nautilus},
+            )
+            if not created:
+                existing = await storage.get_llm_run_config(admitted_run_id)
+                resumable = existing.status in ("staged", "error")
+                unresolved = intent.mode == "staged" and bool(intent.ambiguities)
+                if not resumable or unresolved:
+                    return {
+                        "run_id": admitted_run_id, "request_id": request_id,
+                        "status": existing.status, "run_type": "llm",
+                        "idempotent_replay": True,
+                    }
+                if not await storage.prepare_request_run_retry(admitted_run_id):
+                    raise RuntimeError("request-aware run is no longer resumable")
+                run_id = admitted_run_id
+        else:
+            await storage.save_llm_run(run_config)
+            try:
+                await storage.merge_run_config_json(run_id, {
+                    "designer": designer_dict,
+                    "use_nautilus": body.use_nautilus,
+                })
+            except Exception as exc:
+                logger.warning("No se pudo embeber designer_dict en config_json: %s", exc)
+    except StrategyIntentConflictError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
     except Exception as exc:
@@ -2180,6 +2244,21 @@ async def start_llm_run(body: LLMRunBody) -> dict:
         raise HTTPException(status_code=500, detail=f"Error interno al crear run: {exc}")
 
     logger.info("[llm_run timing] DB staging (save_llm_run + merge_config): %.1fs", time.perf_counter() - _t_db)
+
+    if intent is not None and intent.mode == "staged" and created:
+        return {
+            "run_id": run_id,
+            "request_id": intent.request_id,
+            "status": "staged",
+            "run_type": "llm",
+            "idempotent_replay": False,
+        }
+    if intent is not None and intent.mode == "staged":
+        _get_nautilus_venv_python()
+        _ensure_nautilus_cache_coverage_or_400(
+            run_config.date_from, run_config.date_to,
+            imbalance_warmup_days=run_config.imbalance_warmup_days,
+        )
 
     # ── Lanzar worker en subprocess separado ──────────────────────────────────
     from backend.storage.database import DB_PATH as _DB_PATH
@@ -2222,6 +2301,10 @@ async def start_llm_run(body: LLMRunBody) -> dict:
             except Exception:
                 pass
         logger.error("Error lanzando worker subprocess: %s", exc)
+        if intent is not None:
+            await storage.mark_run_error(
+                run_id, f"LLM worker subprocess launch failed: {exc}"
+            )
         raise HTTPException(status_code=500, detail=f"Error al lanzar worker: {exc}")
 
     _current_run_id = run_id
@@ -2277,6 +2360,7 @@ async def start_llm_run(body: LLMRunBody) -> dict:
 
     return {
         "run_id": run_id,
+        **({"request_id": intent.request_id} if intent is not None else {}),
         "status": "started",
         "run_type": "llm",
         "max_iterations": run_config.max_iterations,

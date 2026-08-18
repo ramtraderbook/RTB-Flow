@@ -12,10 +12,13 @@ Schema version: PRAGMA user_version
   v1 → columnas run_type/source en generator_runs, tabla llm_iterations, WAL mode
   v2 → columnas LLM completas en generator_runs y generator_strategies
   v10 → tabla generator_trades con FK a generator_strategies
+  v12 → StrategyIntent inmutable + request_id aditivo en generator_runs
 """
 
 from __future__ import annotations
 
+import asyncio
+import hashlib
 import json
 import os
 import time
@@ -27,6 +30,7 @@ from backend.utils.logger import get_logger
 if TYPE_CHECKING:
     from backend.generator.engine import GeneratorResult
     from backend.generator.models import LLMRunConfig
+    from backend.generator.strategy_intent import StrategyIntent, StrategyRequest
     from backend.storage.database import Database
 
 logger = get_logger(__name__)
@@ -49,7 +53,11 @@ def production_yaml_stem(strategy_name: str) -> str:
 
 # ─── Schema versioning ────────────────────────────────────────────────────────
 
-SCHEMA_VERSION = 11
+SCHEMA_VERSION = 12
+
+
+class StrategyIntentConflictError(ValueError):
+    """An idempotency key was reused for a different request payload."""
 
 # ─── DDL base (v0) ────────────────────────────────────────────────────────────
 
@@ -179,6 +187,19 @@ CREATE_LLM_ITERATIONS_INDEX = (
     "CREATE INDEX IF NOT EXISTS idx_llm_iter_run_id ON llm_iterations(run_id);"
 )
 
+CREATE_STRATEGY_INTENTS = """
+CREATE TABLE IF NOT EXISTS strategy_intents (
+    request_id TEXT PRIMARY KEY,
+    run_id TEXT UNIQUE NOT NULL,
+    idempotency_key TEXT UNIQUE NOT NULL,
+    request_payload_sha256 TEXT NOT NULL,
+    instruction_sha256 TEXT NOT NULL,
+    intent_json TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    FOREIGN KEY (run_id) REFERENCES generator_runs(run_id) ON DELETE CASCADE
+);
+"""
+
 # Migraciones incrementales v1: nuevas columnas en generator_runs
 _MIGRATIONS_V1 = [
     "ALTER TABLE generator_runs ADD COLUMN run_type TEXT DEFAULT 'combinator';",
@@ -229,6 +250,7 @@ class GeneratorStorage:
 
     def __init__(self, db: "Database") -> None:
         self._db = db
+        self._request_admission_lock = asyncio.Lock()
 
     async def initialize(self) -> None:
         """Crea las tablas si no existen y aplica migraciones incrementales."""
@@ -283,6 +305,9 @@ class GeneratorStorage:
             current_version = 10
         if current_version < 11:
             await self._migrate_to_v11(conn)
+            current_version = 11
+        if current_version < 12:
+            await self._migrate_to_v12(conn)
 
         await conn.commit()
         logger.info(
@@ -445,6 +470,14 @@ class GeneratorStorage:
                 "ADD COLUMN result_class TEXT DEFAULT 'LEGACY';"
             )
         await conn.execute("PRAGMA user_version = 11;")
+
+    async def _migrate_to_v12(self, conn: Any) -> None:
+        """Add immutable request provenance without changing legacy rows."""
+        run_cols = await self._get_table_columns(conn, "generator_runs")
+        if "request_id" not in run_cols:
+            await conn.execute("ALTER TABLE generator_runs ADD COLUMN request_id TEXT;")
+        await conn.execute(CREATE_STRATEGY_INTENTS)
+        await conn.execute("PRAGMA user_version = 12;")
 
     async def save_rejected_strategy(
         self,
@@ -797,6 +830,203 @@ class GeneratorStorage:
         await conn.commit()
         logger.info("GeneratorStorage: LLM run %s creado", run_config.run_id)
         return run_config.run_id
+
+    async def admit_request_aware_llm_run(
+        self,
+        run_config: "LLMRunConfig",
+        intent: "StrategyIntent",
+        runtime_config: dict[str, Any],
+    ) -> tuple[str, str, bool]:
+        """Atomically persist a complete run and its immutable human intent."""
+        async with self._request_admission_lock:
+            return await self._admit_request_aware_llm_run_locked(
+                run_config, intent, runtime_config
+            )
+
+    async def _admit_request_aware_llm_run_locked(
+        self,
+        run_config: "LLMRunConfig",
+        intent: "StrategyIntent",
+        runtime_config: dict[str, Any],
+    ) -> tuple[str, str, bool]:
+        from backend.generator.strategy_intent import canonical_json, request_payload_sha256
+
+        errors = run_config.validate()
+        if errors:
+            raise ValueError("; ".join(errors))
+        conn = self._db._conn
+        assert conn is not None
+        request_hash = request_payload_sha256(intent)
+
+        config_dict = run_config.to_db_dict()
+        config_dict.update(runtime_config)
+        config_dict["request_id"] = intent.request_id
+        stable_config = dict(config_dict)
+        for field in (
+            "run_id", "request_id", "status", "created_at", "updated_at",
+            "best_fitness", "passed_count", "failed_count",
+        ):
+            stable_config.pop(field, None)
+        admission_hash = hashlib.sha256(json.dumps(
+            {"request": request_hash, "executable_config": stable_config},
+            sort_keys=True, separators=(",", ":"), default=str,
+        ).encode()).hexdigest()
+        config_dict["admission_sha256"] = admission_hash
+
+        async with conn.execute(
+            "SELECT i.run_id, i.request_id, i.request_payload_sha256, r.config_json "
+            "FROM strategy_intents i JOIN generator_runs r ON r.run_id = i.run_id "
+            "WHERE i.idempotency_key = ?",
+            (intent.idempotency_key,),
+        ) as cur:
+            existing = await cur.fetchone()
+        if existing:
+            if existing[2] != request_hash:
+                raise StrategyIntentConflictError(
+                    "idempotency_key is already bound to a different StrategyRequest"
+                )
+            if json.loads(existing[3]).get("admission_sha256") != admission_hash:
+                raise StrategyIntentConflictError(
+                    "idempotency_key is already bound to different executable configuration"
+                )
+            return str(existing[0]), str(existing[1]), False
+
+        now_iso = intent.created_at.isoformat()
+        config_json = json.dumps(config_dict, sort_keys=True, separators=(",", ":"), default=str)
+        # A dedicated connection prevents unrelated commits on Database's shared
+        # connection from committing only one half of this two-row transaction.
+        import aiosqlite
+        tx = await aiosqlite.connect(self._db._path)
+        try:
+            await tx.execute("PRAGMA foreign_keys=ON")
+            await tx.execute("BEGIN IMMEDIATE")
+            await tx.execute(
+                """
+                INSERT INTO generator_runs (
+                    run_id, request_id, status, mode, config_json, run_type, source,
+                    direction, trigger_timeframes, context_timeframes, backtest_mode,
+                    date_from, date_to, max_iterations, initial_capital, leverage,
+                    sizing_mode, sizing_params, exit_constraints, fitness_targets,
+                    indicator_filters, catalog_snapshot, best_fitness, passed_count,
+                    failed_count, updated_at, total_generated, total_tested,
+                    total_passed, total_failed, elapsed_seconds, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, 0, 0, ?)
+                """,
+                (
+                    run_config.run_id, intent.request_id, run_config.status, "manual",
+                    config_json, run_config.run_type, run_config.source,
+                    run_config.direction, json.dumps(run_config.trigger_timeframes),
+                    json.dumps(run_config.context_timeframes), run_config.backtest_mode,
+                    run_config.date_from, run_config.date_to, run_config.max_iterations,
+                    run_config.initial_capital, run_config.leverage, run_config.sizing_mode,
+                    json.dumps(run_config.sizing_params), json.dumps(run_config.exit_constraints),
+                    json.dumps(run_config.fitness_targets), json.dumps(run_config.indicator_filters),
+                    json.dumps(run_config.catalog_snapshot), run_config.best_fitness,
+                    run_config.passed_count, run_config.failed_count, now_iso, now_iso,
+                ),
+            )
+            await tx.execute(
+                """
+                INSERT INTO strategy_intents (
+                    request_id, run_id, idempotency_key, request_payload_sha256,
+                    instruction_sha256, intent_json, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    intent.request_id, run_config.run_id, intent.idempotency_key,
+                    request_hash, intent.instruction_sha256, canonical_json(intent),
+                    intent.created_at.isoformat(),
+                ),
+            )
+            await tx.commit()
+        except Exception as exc:
+            await tx.rollback()
+            async with conn.execute(
+                "SELECT run_id, request_id, request_payload_sha256 FROM strategy_intents "
+                "WHERE idempotency_key = ?",
+                (intent.idempotency_key,),
+            ) as cur:
+                raced = await cur.fetchone()
+            if raced:
+                if raced[2] == request_hash:
+                    return str(raced[0]), str(raced[1]), False
+                raise StrategyIntentConflictError(
+                    "idempotency_key is already bound to a different StrategyRequest"
+                ) from exc
+            raise
+        finally:
+            await tx.close()
+        return run_config.run_id, intent.request_id, True
+
+    async def prepare_request_run_retry(self, run_id: str) -> bool:
+        """Atomically move a staged/launch-error reservation back to runnable."""
+        conn = self._db._conn
+        assert conn is not None
+        cursor = await conn.execute(
+            """UPDATE generator_runs SET status='in_progress', completed_at=NULL,
+                      error_message=NULL, updated_at=?
+                 WHERE run_id=? AND status IN ('staged', 'error')""",
+            (datetime.now(timezone.utc).isoformat(), run_id),
+        )
+        await conn.commit()
+        return cursor.rowcount == 1
+
+    async def find_idempotent_request(
+        self, request: "StrategyRequest"
+    ) -> tuple[str, str] | None:
+        """Return an exact prior identity or reject key reuse with new semantics."""
+        from backend.generator.strategy_intent import request_payload_sha256
+
+        conn = self._db._conn
+        assert conn is not None
+        async with conn.execute(
+            "SELECT run_id, request_id, request_payload_sha256 FROM strategy_intents "
+            "WHERE idempotency_key = ?",
+            (request.idempotency_key,),
+        ) as cur:
+            row = await cur.fetchone()
+        if not row:
+            return None
+        if row[2] != request_payload_sha256(request):
+            raise StrategyIntentConflictError(
+                "idempotency_key is already bound to a different StrategyRequest"
+            )
+        return str(row[0]), str(row[1])
+
+    async def get_strategy_intent(self, run_id: str) -> "StrategyIntent":
+        """Reconstruct and integrity-check persisted request provenance."""
+        from backend.generator.strategy_intent import StrategyIntent, request_payload_sha256
+
+        conn = self._db._conn
+        assert conn is not None
+        async with conn.execute(
+            """SELECT r.request_id, i.request_id, i.idempotency_key,
+                      i.request_payload_sha256, i.instruction_sha256,
+                      r.created_at, i.created_at, i.intent_json
+                 FROM generator_runs r
+                 LEFT JOIN strategy_intents i ON i.run_id = r.run_id
+                WHERE r.run_id = ?""",
+            (run_id,),
+        ) as cur:
+            row = await cur.fetchone()
+        if not row or not row[0] or not row[1]:
+            raise ValueError(f"request-aware run '{run_id}' has no StrategyIntent")
+        try:
+            intent = StrategyIntent.model_validate_json(row[7])
+        except Exception as exc:
+            raise ValueError(f"StrategyIntent for run '{run_id}' is corrupt") from exc
+        request_hash = request_payload_sha256(intent)
+        if (
+            row[0] != intent.request_id
+            or row[1] != intent.request_id
+            or row[2] != intent.idempotency_key
+            or row[3] != request_hash
+            or row[4] != intent.instruction_sha256
+            or row[5] != intent.created_at.isoformat()
+            or row[6] != intent.created_at.isoformat()
+        ):
+            raise ValueError(f"StrategyIntent integrity check failed for run '{run_id}'")
+        return intent
 
     async def get_run_config_dict(self, run_id: str) -> dict[str, Any]:
         """Devuelve el config_json parseado de un run, o {} si no existe/ilegible.
@@ -1767,8 +1997,14 @@ class GeneratorStorage:
         )
         strats_deleted = cursor.rowcount
 
+        async with conn.execute(
+            "SELECT 1 FROM strategy_intents WHERE run_id = ?", (run_id,)
+        ) as intent_cursor:
+            has_intent = await intent_cursor.fetchone() is not None
         cursor = await conn.execute(
-            "DELETE FROM generator_runs WHERE run_id = ?", (run_id,)
+            ("UPDATE generator_runs SET status='deleted' WHERE run_id = ?"
+             if has_intent else "DELETE FROM generator_runs WHERE run_id = ?"),
+            (run_id,),
         )
         run_deleted = cursor.rowcount
 

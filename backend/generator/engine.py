@@ -30,6 +30,7 @@ from backend.generator.models import LLMRunConfig
 from backend.generator.storage import GeneratorStorage
 
 if TYPE_CHECKING:
+    from backend.generator.strategy_intent import StrategyIntent
     from backend.indicators.base import IndicatorRegistry
 
 logger = logging.getLogger("generator.engine")
@@ -170,6 +171,7 @@ class GeneratorEngine:
         # Nautilus Cribado is the canonical engine (mirrors the API/UI default);
         # Legacy BacktestReplay only when a caller explicitly passes False.
         use_nautilus: bool = True,
+        strategy_intent: "StrategyIntent | None" = None,
     ) -> LoopSummary:
         """Ejecuta un run LLM autónomo vía StrategyIterator.
 
@@ -219,6 +221,7 @@ class GeneratorEngine:
             storage=storage,
             indicator_registry=self._indicator_registry,
             use_nautilus=use_nautilus,
+            strategy_intent=strategy_intent,
         )
         self._current_iterator = iterator
 
