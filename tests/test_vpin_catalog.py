@@ -3,11 +3,11 @@ Tests para la exposición de las claves VPIN/POI/UA en el catálogo semántico
 del LLM Generator — RTB-Flow v1.0 (change: nautilus-vpin-indicator, PR1).
 
 Estas claves las publica el actor Nautilus `AggTradeExtrasActor`
-(backend_nautilus/indicators/orderflow/aggtrade_extras.py) y son EXCLUSIVAS
-del motor Nautilus — no existen en el IndicatorRegistry legacy
-(backend/indicators/orderflow/). Por eso la validación de estrategias que
-las usan debe pasar por el catálogo semántico (semantic_catalog.yaml vía
-load_semantic_catalog() / validate_strategy_dict_with_catalog), NUNCA por el
+(backend_nautilus/indicators/orderflow/aggtrade_extras.py) y no son publicadas
+por el IndicatorRegistry legacy (backend/indicators/orderflow/). Por eso la
+validación de estrategias que las usan debe pasar por el catálogo semántico
+(semantic_catalog.yaml vía load_semantic_catalog() /
+validate_strategy_dict_with_catalog), NUNCA por el
 validador estricto legacy basado en IndicatorRegistry
 (validate_strategy_dict_strict).
 """
@@ -111,38 +111,21 @@ class TestVpinValidationPath:
         name_errors = [e for e in errors if key in e and "no existe" in e]
         assert not name_errors, f"'{key}' debe pasar validate_strategy_dict_with_catalog. Errores: {errors}"
 
-    def test_vpin_absent_from_legacy_orderflow_module_source(self) -> None:
-        """Guardrail documental: VPIN es exclusivo del actor Nautilus, no del módulo
-        legacy backend/indicators/orderflow/. Si esto empieza a fallar, alguien
-        agregó vpin_* al motor legacy y la nota de este test quedó obsoleta —
-        revisar si validate_strategy_dict_strict debería usarse en su lugar.
-
-        NOTA: deliberadamente NO importa el paquete backend.indicators.orderflow
-        (dispara backend.config.Settings, que requiere BINANCE_API_KEY/SECRET en
-        entorno). En su lugar lee el código fuente por path, evitando el import.
-        """
+    @pytest.mark.asyncio
+    async def test_vpin_absent_from_legacy_orderflow_registry(self) -> None:
+        """Parity comments may mention VPIN, but the legacy module must not publish its keys."""
         import os
 
-        repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-        pkg_dir = os.path.join(repo_root, "backend", "indicators", "orderflow")
-        assert os.path.isdir(pkg_dir), f"Expected legacy package dir at {pkg_dir}"
+        os.environ.setdefault("BINANCE_API_KEY", "test_dummy_key")
+        os.environ.setdefault("BINANCE_API_SECRET", "test_dummy_secret")
+        from backend.indicators.orderflow.module import OrderFlowModule
 
-        vpin_found = False
-        for root, _dirs, files in os.walk(pkg_dir):
-            for fname in files:
-                if not fname.endswith(".py"):
-                    continue
-                with open(os.path.join(root, fname), encoding="utf-8") as fh:
-                    if "vpin" in fh.read():
-                        vpin_found = True
-                        break
-            if vpin_found:
-                break
+        module = OrderFlowModule(registry=None)
+        await module.initialize()
+        published_names = set(module.get_all_indicators())
 
-        assert not vpin_found, (
-            "VPIN keys found in legacy backend/indicators/orderflow/ — this test's "
-            "assumption (VPIN is Nautilus-only) is now stale."
-        )
+        for key in VPIN_KEYS:
+            assert key not in published_names
 
     def test_legacy_strict_validator_is_not_the_path_used_for_vpin(self) -> None:
         """validate_strategy_dict_strict requiere un IndicatorRegistry legacy con el

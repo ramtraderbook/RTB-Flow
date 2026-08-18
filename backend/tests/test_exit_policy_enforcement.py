@@ -223,26 +223,28 @@ def test_apply_exit_policy_idempotent():
     assert errors_once == errors_twice == []
 
 
-def test_apply_exit_policy_missing_exit_config_no_crash():
+def test_apply_exit_policy_missing_exit_config_fails_loud_without_crash():
     yaml_dict = {"name": "foo"}
     result_dict, errors = apply_exit_policy(yaml_dict, _policy("deny"))
-    assert errors == []
+    assert len(errors) == 1
+    assert "falta 'exit_config' (dict)" in errors[0]
     assert result_dict is yaml_dict
 
 
-# ─── F9: bypass silencioso cuando exit_config falta/no es dict ─────────────
+# ─── F9: fail-loud cuando exit_config falta/no es dict ─────────────
 
 
-def test_apply_exit_policy_missing_exit_config_warns_when_policy_enforced(caplog):
+def test_apply_exit_policy_missing_exit_config_errors_when_policy_enforced(caplog):
     """Bajo una política enforcement (deny/allow) activa, `exit_config` ausente
-    (schema legacy `exit_conditions`) debe loguear un warning de bypass — no
-    puede fallar en silencio total."""
+    (schema legacy `exit_conditions`) debe devolver error y loguear el rechazo:
+    el schema legacy no puede satisfacer una política activa."""
     caplog.set_level("WARNING")
     yaml_dict = {"name": "foo", "exit_conditions": [{"type": "trailing"}]}
     result_dict, errors = apply_exit_policy(yaml_dict, _policy("deny"))
-    assert errors == []
+    assert len(errors) == 1
+    assert "exit_conditions" in errors[0]
     assert result_dict is yaml_dict
-    assert "bypass" in caplog.text.lower()
+    assert "no enforceable" in caplog.text.lower()
 
 
 def test_apply_exit_policy_missing_exit_config_no_warning_when_optional(caplog):
@@ -256,14 +258,15 @@ def test_apply_exit_policy_missing_exit_config_no_warning_when_optional(caplog):
     assert "bypass" not in caplog.text.lower()
 
 
-def test_apply_exit_policy_exit_config_non_dict_warns_when_policy_enforced(caplog):
-    """Mismo bypass, pero con `exit_config` presente y de tipo incorrecto (no dict)."""
+def test_apply_exit_policy_exit_config_non_dict_errors_when_policy_enforced(caplog):
+    """Un `exit_config` no-dict tampoco puede satisfacer una política activa."""
     caplog.set_level("WARNING")
     yaml_dict = {"name": "foo", "exit_config": ["not", "a", "dict"]}
     result_dict, errors = apply_exit_policy(yaml_dict, _policy("allow", "allow"))
-    assert errors == []
+    assert len(errors) == 1
+    assert "falta 'exit_config' (dict)" in errors[0]
     assert result_dict is yaml_dict
-    assert "bypass" in caplog.text.lower()
+    assert "no enforceable" in caplog.text.lower()
 
 
 # ─── Regresión: PromptBuilder._format_exit_constraints ─────────────────────

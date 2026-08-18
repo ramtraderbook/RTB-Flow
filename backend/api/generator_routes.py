@@ -24,7 +24,7 @@ from typing import Any
 
 from fastapi import APIRouter, HTTPException, Query
 from fastapi.responses import PlainTextResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 import yaml
 
 from backend.signals.semantic_validator import (
@@ -42,7 +42,11 @@ from backend.generator.engine_policy import (
     LEGACY_ENGINE_RETIRED_MSG,
     is_legacy_engine_requested,
 )
-from backend.generator.strategy_intent import StrategyIntent, StrategyRequest
+from backend.generator.strategy_intent import (
+    STRATEGY_BRIEF_MAX_LENGTH,
+    StrategyIntent,
+    StrategyRequest,
+)
 
 logger = get_logger(__name__)
 
@@ -299,7 +303,11 @@ def _default_llm_exit_constraints() -> dict[str, Any]:
         "context_invalidation": "deny",
     }
 
-class LLMRunConfigBody(BaseModel):
+class _StrictLLMBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+
+class LLMRunConfigBody(_StrictLLMBody):
     """Configuración del run LLM (qué backtest hacer, qué datos usar)."""
     direction: str = "BOTH"
     trigger_timeframes: list[str] = ["5m", "15m", "1h"]
@@ -327,7 +335,7 @@ class LLMRunConfigBody(BaseModel):
     enabled_archetypes: list[str] | None = None
 
 
-class LLMDesignerConfigBody(BaseModel):
+class LLMDesignerConfigBody(_StrictLLMBody):
     """Parámetros del loop autónomo del LLM Designer."""
     provider: str = "anthropic"
     model: str | None = None
@@ -345,12 +353,39 @@ class LLMDesignerConfigBody(BaseModel):
     max_context_turns: int = 6
 
 
-class LLMRunBody(BaseModel):
+class LLMRunBody(_StrictLLMBody):
     """Body completo para iniciar un run LLM autónomo."""
-    run_config: LLMRunConfigBody = LLMRunConfigBody()
-    designer: LLMDesignerConfigBody = LLMDesignerConfigBody()
+    strategy_brief: str = Field(min_length=1, max_length=STRATEGY_BRIEF_MAX_LENGTH)
+    run_config: LLMRunConfigBody = Field(default_factory=LLMRunConfigBody)
+    designer: LLMDesignerConfigBody = Field(default_factory=LLMDesignerConfigBody)
     use_nautilus: bool = True  # Default ON: Cribado (Nautilus screening) is the standard path
     strategy_request: StrategyRequest | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def _lift_structured_strategy_brief(cls, value: Any) -> Any:
+        if not isinstance(value, dict):
+            return value
+        payload = dict(value)
+        request = payload.get("strategy_request")
+        request_brief = (
+            request.strategy_brief
+            if isinstance(request, StrategyRequest)
+            else request.get("strategy_brief") if isinstance(request, dict) else None
+        )
+        if "strategy_brief" not in payload and request_brief is not None:
+            payload["strategy_brief"] = request_brief
+        elif request_brief is not None and str(payload.get("strategy_brief", "")).strip() != str(request_brief).strip():
+            raise ValueError("strategy_brief must match strategy_request.strategy_brief")
+        return payload
+
+    @field_validator("strategy_brief")
+    @classmethod
+    def _normalize_strategy_brief(cls, value: str) -> str:
+        normalized = value.strip()
+        if not normalized:
+            raise ValueError("strategy_brief must contain non-whitespace text")
+        return normalized
 
 
 class LLMStopBody(BaseModel):
@@ -417,6 +452,7 @@ def _build_llm_run_config(body: LLMRunBody, run_id: str):
         run_id=run_id,
         run_type="llm",
         source=rc.source,
+        strategy_brief=body.strategy_brief,
         direction=rc.direction,
         trigger_timeframes=list(rc.trigger_timeframes),
         context_timeframes=list(rc.context_timeframes),

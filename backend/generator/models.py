@@ -218,6 +218,7 @@ class LLMRunConfig:
     run_id: str
     run_type: str = "llm"
     source: str = "cli"
+    strategy_brief: str = ""
 
     # Basic
     direction: str = "BOTH"
@@ -328,6 +329,13 @@ class LLMRunConfig:
             errors.append(f"run_type='{self.run_type}' inválido")
         if self.source not in ("cli", "web"):
             errors.append(f"source='{self.source}' inválido")
+        from backend.generator.strategy_intent import STRATEGY_BRIEF_MAX_LENGTH
+        if not self.strategy_brief.strip():
+            errors.append("strategy_brief no puede estar vacío")
+        elif len(self.strategy_brief) > STRATEGY_BRIEF_MAX_LENGTH:
+            errors.append(
+                f"strategy_brief no puede superar {STRATEGY_BRIEF_MAX_LENGTH} caracteres"
+            )
         if self.direction not in ("LONG", "SHORT", "BOTH"):
             errors.append(f"direction='{self.direction}' inválido")
         if self.backtest_mode not in ("fast", "precise"):
@@ -379,6 +387,7 @@ class LLMRunConfig:
             "run_id": self.run_id,
             "run_type": self.run_type,
             "source": self.source,
+            "strategy_brief": self.strategy_brief,
             "direction": self.direction,
             "trigger_timeframes": self.trigger_timeframes,
             "context_timeframes": self.context_timeframes,
@@ -442,6 +451,7 @@ class LLMRunConfig:
             run_id=_field("run_id", payload.get("run_id", "")),
             run_type=_field("run_type", "llm"),
             source=_field("source", "cli"),
+            strategy_brief=str(payload.get("strategy_brief", "")),
             direction=_field("direction", "BOTH"),
             trigger_timeframes=_json_field("trigger_timeframes", payload.get("trigger_timeframes", payload.get("timeframes", ["5m", "15m", "1h"]))),
             context_timeframes=_json_field("context_timeframes", payload.get("context_timeframes", ["4h", "1D"])),

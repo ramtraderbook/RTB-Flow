@@ -30,6 +30,7 @@ async def main():
     run_id = f"llm_auto_{int(time.time())}"
     run_config = LLMRunConfig(
         run_id=run_id,
+        strategy_brief="Generate a robust order-flow strategy for the configured run.",
         date_from="2026-01-15",
         date_to="2026-02-15",
         backtest_mode="fast",

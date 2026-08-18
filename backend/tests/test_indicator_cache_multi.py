@@ -8,14 +8,38 @@ strategies (un bug que invalidaría toda la pipeline de hunt de edge).
 """
 from __future__ import annotations
 
-import asyncio
+import os
 import shutil
 import tempfile
 from pathlib import Path
 
 import pytest
 
+# Legacy backtest imports Settings at module load even though this harness never
+# contacts Binance. Keep the offline fidelity test self-contained.
+os.environ.setdefault("BINANCE_API_KEY", "test_dummy_key")
+os.environ.setdefault("BINANCE_API_SECRET", "test_dummy_secret")
 
+_DATA_DATE = "2026-01-01"
+
+
+def _require_precise_test_data(project_root: Path) -> Path:
+    """Resolve the optional external replay fixture or skip when unavailable."""
+    from backend.backtest.data_loader import DataLoader
+
+    data_dir = Path(os.environ.get("RTB_TEST_DATA_DIR", project_root / "data"))
+    availability = DataLoader(str(data_dir)).check_data_availability(
+        _DATA_DATE, _DATA_DATE, "precise", "btcusdt"
+    )
+    if availability["available_count"] == 0:
+        pytest.skip(
+            f"External precise replay data unavailable for {_DATA_DATE}; "
+            "install the local dataset to run this slow fidelity harness."
+        )
+    return data_dir
+
+
+@pytest.mark.slow
 @pytest.mark.asyncio
 async def test_multi_strategy_eval_matches_single_strategy_eval():
     """N strategies en paralelo dan mismos resultados que evaluarlas una a una."""
@@ -28,6 +52,7 @@ async def test_multi_strategy_eval_matches_single_strategy_eval():
     )
 
     project_root = Path(__file__).resolve().parents[2]
+    test_data_dir = _require_precise_test_data(project_root)
     strategies_dir = project_root / "backend" / "signals" / "strategies"
 
     # Dos strategies que usan indicadores disponibles en backtest precise.
@@ -49,13 +74,13 @@ async def test_multi_strategy_eval_matches_single_strategy_eval():
         config_base = BacktestConfig(
             strategy_file=str(tmp_strat_dir),
             strategy_name=None,
-            date_from="2026-01-01",
-            date_to="2026-01-01",
+            date_from=_DATA_DATE,
+            date_to=_DATA_DATE,
             mode="precise",
             initial_capital=500.0, leverage=5,
             slippage_pct=0.01,
             symbol="btcusdt",
-            data_dir=str(project_root / "data"),
+            data_dir=str(test_data_dir),
             output_dir=str(Path(tmp_dir) / "results"),
             save_trades=False, verbose=False, force_enabled=False,
             entry_fee_type="taker", exit_fee_type="taker",

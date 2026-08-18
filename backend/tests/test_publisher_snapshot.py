@@ -18,18 +18,14 @@ if _PROJECT not in sys.path:
     sys.path.insert(0, _PROJECT)
 
 
-# ── Import only the parts we need (no Nautilus imports) ──────────────────────
+# ── Import publisher module ──────────────────────
 
 def _import_publisher():
-    """Import _PublisherThread without triggering Nautilus imports."""
+    """Import the publisher from the repository package tree."""
     import importlib.util
     script_path = os.path.join(_PROJECT, "scripts", "run_live_nautilus.py")
     spec = importlib.util.spec_from_file_location("run_live_nautilus", script_path)
     mod = importlib.util.module_from_spec(spec)
-    # Stub heavy dependencies that are not needed for _rolling_metrics tests
-    for dep in ["nautilus_trader", "backend_nautilus"]:
-        if dep not in sys.modules:
-            sys.modules[dep] = types.ModuleType(dep)
     spec.loader.exec_module(mod)
     return mod
 
@@ -126,6 +122,10 @@ def test_snapshot_keys_present(pub_mod):
     thread._equity_history = []
     thread._ohlc_5m_buffer = []
     thread._last_ohlc_close = None
+    thread._reconciliation = None
+    thread._post_connect_check_scheduled = False
+    thread._instrument_id = None
+    thread._flatten_watcher = None
 
     snapshot = thread._build_snapshot()
 
@@ -135,6 +135,7 @@ def test_snapshot_keys_present(pub_mod):
     assert "ohlc_5m" in snapshot
     assert "rolling_metrics" in snapshot
     assert "recent_trades" in snapshot  # backwards compat
+    assert snapshot["account_status"]["connected"] is False  # missing node fails closed
 
     # Rolling metrics keys
     rm = snapshot["rolling_metrics"]

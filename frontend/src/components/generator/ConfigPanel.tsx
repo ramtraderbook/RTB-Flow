@@ -1,5 +1,5 @@
 import { useState, useEffect } from 'react'
-import { useGeneratorStore } from '../../hooks/useGenerator'
+import { STRATEGY_BRIEF_MAX_LENGTH, useGeneratorStore } from '../../hooks/useGenerator'
 import { playGeneratorDoneSound, primeGeneratorDoneSound } from '../../utils/generatorSound'
 import { clampRangePair } from '../../utils/rangeHelpers'
 
@@ -512,6 +512,24 @@ function LLMConfigSection() {
 
       {/* Dirección + Backtest Mode */}
       <div style={S.section}>ESTRATEGIA</div>
+      <div style={{ marginBottom: 8 }}>
+        <label htmlFor="llm-strategy-brief" style={{ ...S.label, display: 'block' }}>
+          STRATEGY BRIEF
+        </label>
+        <textarea
+          id="llm-strategy-brief"
+          required
+          maxLength={STRATEGY_BRIEF_MAX_LENGTH}
+          rows={4}
+          style={{ ...S.input, resize: 'vertical', lineHeight: 1.4 }}
+          value={llm.strategy_brief}
+          onChange={(e) => setLLMConfig({ strategy_brief: e.target.value })}
+          placeholder="Describe the trading hypothesis, setup, confirmation, and constraints the LLM should explore."
+        />
+        <div style={{ color: '#6b7280', fontSize: 10, marginTop: 2, textAlign: 'right' }}>
+          {llm.strategy_brief.length}/{STRATEGY_BRIEF_MAX_LENGTH}
+        </div>
+      </div>
       <div style={S.row}>
         <div style={S.col}>
           <div style={S.label}>DIRECCION</div>
@@ -1012,6 +1030,7 @@ export default function ConfigPanel() {
   const c = config.combinator
   const isRunning = status === 'started' || status === 'generating' || status === 'backtesting' || status === 'paused'
   const hasRequiredModules = c.modules.includes('orderflow') || c.modules.includes('general') || (c.modules.includes('depth') && c.backtest_mode === 'full')
+  const llmBriefMissing = !config.llm.strategy_brief.trim()
 
   // ── Handlers ────────────────────────────────────────────────────────────
 
@@ -1563,9 +1582,9 @@ export default function ConfigPanel() {
         </div>
       ) : (
         <button
-          style={S.btnRun(loading || (activeTab === 'auto' && !hasRequiredModules))}
+          style={S.btnRun(loading || (activeTab === 'auto' && !hasRequiredModules) || (activeTab === 'llm' && llmBriefMissing))}
           onClick={handleRun}
-          disabled={loading || (activeTab === 'auto' && !hasRequiredModules)}
+          disabled={loading || (activeTab === 'auto' && !hasRequiredModules) || (activeTab === 'llm' && llmBriefMissing)}
         >
           {loading
             ? '...'

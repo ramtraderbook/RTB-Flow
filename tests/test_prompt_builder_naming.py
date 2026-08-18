@@ -126,7 +126,7 @@ def test_system_prompt_has_naming_rules():
 
 
 def test_first_turn_has_archetype_examples_section():
-    """El first user prompt debe contener la sección EJEMPLOS DE NOMBRES VÁLIDOS PARA ARQUETIPO."""
+    """El first user prompt debe contener candidatos por slot del arquetipo."""
     from backend.generator.llm_designer.prompt_builder import PromptBuilder
 
     run = _make_run_config(archetype="momentum_continuation")
@@ -189,8 +189,8 @@ def test_first_turn_has_archetype_examples_section():
 
         section = builder._build_archetype_examples_section(filtered_catalog)
 
-    assert "EJEMPLOS DE NOMBRES VÁLIDOS PARA ARQUETIPO momentum_continuation" in section, (
-        "La sección debe tener el header EJEMPLOS DE NOMBRES VÁLIDOS PARA ARQUETIPO <name>"
+    assert "CANDIDATOS POR SLOT REQUERIDO — ARQUETIPO momentum_continuation" in section, (
+        "La sección debe identificar los candidatos por slot del arquetipo activo"
     )
     # Debe haber al menos algunas familias listadas
     assert "orderflow_momentum" in section or "volume_regime" in section, (
