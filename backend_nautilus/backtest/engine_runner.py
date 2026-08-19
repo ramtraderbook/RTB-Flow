@@ -1056,7 +1056,7 @@ def build_registry_and_actors(
     # call) so handle_data() forwards messages once the FSM is RUNNING.
     if verbose:
         print("[RUNNER] Starting FlowEmaActor...", flush=True)
-    flow_ema_actor = reg(FlowEmaActor(registry=registry))
+    flow_ema_actor = reg(FlowEmaActor(registry=registry, instrument_id=instrument_id))
     flow_ema_actor.start()
 
     # ── 11. AggressiveOrderTrackerActor ───────────────────────────────────────
@@ -1521,7 +1521,7 @@ def build_raw_actors_and_strategy(
         ("CVDActor", CVDActor(registry=registry, data_dir=data_dir, strict_warmup=False)),
         ("DeltaActor", DeltaActor(registry=registry, data_dir=data_dir, strict_warmup=False)),
         ("ChangepointActor", ChangepointActor(registry=registry, strict_warmup=False)),
-        ("FlowEmaActor", FlowEmaActor(registry=registry)),
+        ("FlowEmaActor", FlowEmaActor(registry=registry, instrument_id=instrument_id)),
         ("AggressiveOrderTrackerActor", AggressiveOrderTrackerActor(registry=registry, data_dir=data_dir, strict_warmup=False)),
         ("AbsorptionActor", AbsorptionActor(
             registry=registry, data_dir=data_dir, replay_start_ms=replay_start_ms,

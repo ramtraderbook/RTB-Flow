@@ -51,7 +51,7 @@ def _make_actors(
     delta_actor = DeltaActor(registry=registry, data_dir="C:/nonexistent", strict_warmup=False)
     delta_actor.register_base(portfolio=portfolio, msgbus=msgbus, cache=cache, clock=clock)
 
-    flow_ema_actor = FlowEmaActor(registry=registry)
+    flow_ema_actor = FlowEmaActor(registry=registry, instrument_id=INSTRUMENT_ID)
     flow_ema_actor.register_base(portfolio=portfolio, msgbus=msgbus, cache=cache, clock=clock)
 
     return delta_actor, flow_ema_actor, registry, clock
@@ -75,6 +75,24 @@ def _start_no_warmup(delta_actor: DeltaActor, flow_ema_actor: FlowEmaActor) -> N
     # lifecycle (which internally calls on_start()) rather than a bare
     # on_start() call, or msgbus delivery to on_data() is silently dropped.
     flow_ema_actor.start()
+
+
+def test_subscriptions_are_scoped_to_instrument() -> None:
+    """Every custom-data subscription must target the snapshot instrument."""
+
+    class RecordingFlowEmaActor(FlowEmaActor):
+        def __init__(self) -> None:
+            super().__init__(registry=RegistryAdapter(), instrument_id=INSTRUMENT_ID)
+            self.subscriptions = []
+
+        def subscribe_data(self, data_type, client_id=None, instrument_id=None) -> None:
+            self.subscriptions.append((data_type, instrument_id))
+
+    actor = RecordingFlowEmaActor()
+    actor.on_start()
+
+    assert len(actor.subscriptions) == len(TIMEFRAMES)
+    assert all(instrument_id == INSTRUMENT_ID for _, instrument_id in actor.subscriptions)
 
 
 def _make_tick(
