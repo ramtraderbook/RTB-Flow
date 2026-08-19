@@ -16,6 +16,23 @@ STRATEGY_REQUEST_SCHEMA_VERSION = "1.0"
 STRATEGY_INTENT_SCHEMA_VERSION = "1.0"
 STRATEGY_BRIEF_MAX_LENGTH = 4_000
 
+# Explicit allowlist: adding a future StrategyIntent field must not silently
+# expose new client-controlled prose to the model prompt.
+_PROMPT_FACING_STRATEGY_INTENT_FIELDS = frozenset({
+    "schema_version",
+    "request_id",
+    "instruction_sha256",
+    "direction",
+    "allowed_modules",
+    "trigger_timeframes",
+    "context_timeframes",
+    "date_window",
+    "economics",
+    "execution_constraints",
+    "mode",
+    "created_at",
+})
+
 
 class _FrozenModel(BaseModel):
     model_config = ConfigDict(
@@ -190,14 +207,19 @@ def canonical_json(model: BaseModel) -> str:
 
 
 def prompt_facing_canonical_json(intent: StrategyIntent) -> str:
-    """Serialize immutable intent metadata without duplicating the untrusted brief.
+    """Serialize allowlisted structural/server metadata for model provenance.
 
-    ``strategy_brief`` remains part of the sealed model, storage representation,
-    and hashes. PromptBuilder injects it separately through the escaped untrusted
-    boundary, so including it here would create a second, unsafe copy.
+    All free-form client strings remain part of the sealed model, storage
+    representation, and hashes, but are excluded here. PromptBuilder injects
+    only the brief through the escaped untrusted boundary. The allowlist keeps
+    future fields fail-closed, while ``instruction_sha256`` retains prompt-facing
+    provenance without reproducing the original text.
     """
 
-    payload = intent.model_dump(mode="json", exclude={"strategy_brief"})
+    payload = intent.model_dump(
+        mode="json",
+        include=_PROMPT_FACING_STRATEGY_INTENT_FIELDS,
+    )
     return json.dumps(
         payload,
         sort_keys=True,
