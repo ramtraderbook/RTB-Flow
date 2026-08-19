@@ -81,14 +81,24 @@ async def test_provider_receives_prompt_facing_intent_without_duplicate_brief(tm
     persisted_decoded = json.loads(persisted_json)
     assert persisted_decoded == persisted.model_dump(mode="json")
     assert persisted_decoded["strategy_brief"] == persisted.strategy_brief
+    assert persisted_decoded["original_instruction"] == persisted.original_instruction
     assert "strategy_brief" not in decoded
-    assert decoded["original_instruction"] == persisted.original_instruction
-    for field in (
-        "assumptions", "ambiguities", "direction", "allowed_modules",
-        "trigger_timeframes", "context_timeframes", "date_window",
-        "economics", "execution_constraints",
-    ):
-        assert field in decoded
+    assert "original_instruction" not in decoded
+    assert decoded["instruction_sha256"] == persisted.instruction_sha256
+    assert set(decoded) == {
+        "schema_version",
+        "request_id",
+        "instruction_sha256",
+        "direction",
+        "allowed_modules",
+        "trigger_timeframes",
+        "context_timeframes",
+        "date_window",
+        "economics",
+        "execution_constraints",
+        "mode",
+        "created_at",
+    }
     assert "generated_yaml" not in expected
 
 

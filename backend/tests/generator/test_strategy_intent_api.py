@@ -1,12 +1,12 @@
 from __future__ import annotations
 
+import asyncio
 import json
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 import pytest_asyncio
-from fastapi import FastAPI
-from fastapi import HTTPException
+from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
 
 from backend.generator.storage import GeneratorStorage
@@ -67,12 +67,24 @@ def test_staged_persists_ambiguities_without_spawn():
     popen.assert_not_called()
 
 
-def test_staged_request_can_resume_once_without_creating_another_run(real_storage):
+@pytest.mark.parametrize("reserved_status", ["staged", "error"])
+def test_staged_retry_preflights_before_status_transition_and_remains_retryable(
+    real_storage,
+    reserved_status,
+):
     client, routes = route_client(real_storage)
     process = MagicMock(pid=1234)
     process.poll.return_value = None
+    preflight_failure = HTTPException(
+        status_code=400,
+        detail={"error": "NAUTILUS_CACHE_COVERAGE_INCOMPLETE"},
+    )
     with patch.object(routes, "_get_nautilus_venv_python", return_value="python"), \
-         patch.object(routes, "_ensure_nautilus_cache_coverage_or_400"), \
+         patch.object(
+             routes,
+             "_ensure_nautilus_cache_coverage_or_400",
+             side_effect=[preflight_failure, None],
+         ) as preflight, \
          patch.object(routes, "build_allowed_catalog_from_registry", return_value={"general": []}), \
          patch.object(routes.os, "makedirs"), \
          patch("builtins.open", MagicMock()), \
@@ -80,11 +92,21 @@ def test_staged_request_can_resume_once_without_creating_another_run(real_storag
          patch.object(routes.asyncio, "create_task", side_effect=_noop_task):
         payload = {"strategy_request": request_payload(mode="staged", ambiguities=[])}
         staged = client.post("/api/generator/llm/runs", json=payload)
+        if reserved_status == "error":
+            asyncio.run(real_storage.mark_run_error(staged.json()["run_id"], "prior launch failure"))
+        rejected = client.post("/api/generator/llm/runs", json=payload)
+        persisted_after_rejection = asyncio.run(
+            real_storage.get_llm_run_config(staged.json()["run_id"])
+        )
         resumed = client.post("/api/generator/llm/runs", json=payload)
     assert staged.json()["status"] == "staged"
+    assert rejected.status_code == 400, rejected.text
+    assert rejected.json()["detail"]["error"] == "NAUTILUS_CACHE_COVERAGE_INCOMPLETE"
+    assert persisted_after_rejection.status == reserved_status
     assert resumed.json()["status"] == "started"
     assert resumed.json()["run_id"] == staged.json()["run_id"]
     popen.assert_called_once()
+    assert preflight.call_count == 2
 
 
 def test_automatic_admission_precedes_spawn_and_retry_does_not_respawn():
