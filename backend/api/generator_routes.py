@@ -2259,6 +2259,16 @@ async def _start_llm_run_locked(body: LLMRunBody) -> dict:
                         "status": existing.status, "run_type": "llm",
                         "idempotent_replay": True,
                     }
+                # A staged reservation has intentionally not been preflighted yet.
+                # Keep its durable status unchanged until every external launch
+                # prerequisite succeeds; otherwise a recoverable HTTP 400 would
+                # strand the run as in_progress without a worker.
+                _get_nautilus_venv_python()
+                _ensure_nautilus_cache_coverage_or_400(
+                    run_config.date_from,
+                    run_config.date_to,
+                    imbalance_warmup_days=run_config.imbalance_warmup_days,
+                )
                 if not await storage.prepare_request_run_retry(admitted_run_id):
                     raise RuntimeError("request-aware run is no longer resumable")
                 run_id = admitted_run_id
@@ -2273,6 +2283,10 @@ async def _start_llm_run_locked(body: LLMRunBody) -> dict:
                 logger.warning("No se pudo embeber designer_dict en config_json: %s", exc)
     except StrategyIntentConflictError as exc:
         raise HTTPException(status_code=409, detail=str(exc))
+    except HTTPException:
+        # Preserve structured preflight errors (notably cache/venv HTTP 400)
+        # instead of converting them to an unrelated internal-server error.
+        raise
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
     except Exception as exc:
@@ -2289,13 +2303,6 @@ async def _start_llm_run_locked(body: LLMRunBody) -> dict:
             "run_type": "llm",
             "idempotent_replay": False,
         }
-    if intent is not None and intent.mode == "staged":
-        _get_nautilus_venv_python()
-        _ensure_nautilus_cache_coverage_or_400(
-            run_config.date_from, run_config.date_to,
-            imbalance_warmup_days=run_config.imbalance_warmup_days,
-        )
-
     # ── Lanzar worker en subprocess separado ──────────────────────────────────
     from backend.storage.database import DB_PATH as _DB_PATH
     db_path = os.environ.get("RTB_DB_PATH", _DB_PATH)
