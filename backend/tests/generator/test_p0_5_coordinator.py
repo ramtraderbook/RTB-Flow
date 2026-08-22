@@ -1,0 +1,679 @@
+from __future__ import annotations
+
+import asyncio
+import json
+
+import pytest
+import pytest_asyncio
+
+from backend.generator.milestone_coordinator import (
+    DownstreamTransitionRejected,
+    MilestoneCoordinator,
+)
+from backend.generator.milestone_runtime import recover_fresh_attempt
+from backend.generator.models import LLMRunConfig
+from backend_nautilus.api.fresh_run_artifacts import (
+    FreshDispatchOrphaned,
+    bind_fresh_process_identity,
+    finalize_fresh_artifacts,
+    prepare_fresh_artifacts,
+    verify_fresh_artifacts,
+)
+from backend.generator.request_assembler import assemble_strategy_request
+from backend.generator.screening_priority import (
+    build_screening_evidence,
+    canonical_yaml_sha256,
+    diversity_fingerprint,
+)
+from backend.generator.storage import GeneratorStorage
+from backend.generator.strategy_intent import StrategyIntent
+from backend.storage.database import Database
+
+
+def _run(run_id: str) -> LLMRunConfig:
+    return LLMRunConfig(
+        run_id=run_id,
+        source="web",
+        strategy_brief="Generate order-flow candidates",
+        direction="BOTH",
+        trigger_timeframes=["5m"],
+        context_timeframes=["1h"],
+        backtest_mode="precise",
+        date_from="2026-01-01",
+        date_to="2026-01-03",
+        max_iterations=3,
+        initial_capital=1000.0,
+        leverage=2,
+        slippage_pct=0.01,
+        taker_fee=0.00055,
+        maker_fee=0.0002,
+        indicator_filters={"modules": ["orderflow"]},
+        status="completed",
+    )
+
+
+@pytest_asyncio.fixture
+async def prepared_storage(tmp_path):
+    db = Database(str(tmp_path / "coordinator.db"))
+    await db.connect()
+    storage = GeneratorStorage(db)
+    await storage.initialize()
+    run = _run("milestone_run")
+    intent = StrategyIntent.seal(
+        assemble_strategy_request(
+            run_id=run.run_id, strategy_brief=run.strategy_brief, run_config=run
+        )
+    )
+    await storage.admit_screening_milestone(run, intent, {"designer": {}})
+    conn = db._conn
+    assert conn is not None
+    evidence = build_screening_evidence(
+        {
+            "result_class": "SCREENING",
+            "eval_clean": True,
+            "coverage_observed": 2,
+            "coverage_expected": 2,
+            "total_trades": 3,
+        },
+        semantic_valid=True,
+        indicators_supported=True,
+    )
+    for index, indicator in enumerate(("cvd", "imbalance"), start=1):
+        yaml_content = (
+            f"name: candidate_{index}\ndirection: LONG\n"
+            f"entry: {{all: [{{indicator: {indicator}}}]}}\n"
+        )
+        await conn.execute(
+            """INSERT INTO generator_strategies (
+                   run_id, strategy_name, direction, yaml_content, passes_filters,
+                   fitness_json, created_at, result_class
+               ) VALUES (?, ?, 'LONG', ?, 1, ?, '2026-01-01T00:00:00+00:00', 'SCREENING')""",
+            (
+                run.run_id,
+                f"candidate_{index}",
+                yaml_content,
+                json.dumps({"screening_evidence": evidence}),
+            ),
+        )
+    await conn.commit()
+    yield storage, intent, tmp_path
+    await db.close()
+
+
+@pytest.mark.asyncio
+async def test_shortlist_is_durable_and_restart_does_not_duplicate_dispatch(prepared_storage):
+    storage, _, tmp_path = prepared_storage
+    launches: list[int] = []
+
+    async def launcher(binding, yaml_content):
+        launches.append(binding["strategy_id"])
+        return {"nautilus_run_id": "naut_pending_1", "artifact_dir": str(tmp_path / "pending")}
+
+    coordinator = MilestoneCoordinator(storage, launcher=launcher, verifier=lambda *_: None)
+    first = await coordinator.tick("milestone_run")
+    assert first["state"] == "SHORTLISTED"
+    assert [row["rank"] for row in await storage.get_shortlist("milestone_run")] == [1, 2]
+
+    second = await coordinator.tick("milestone_run")
+    assert second["state"] == "VALIDATING"
+    assert launches == [second["strategy_id"]]
+
+    restarted = MilestoneCoordinator(storage, launcher=launcher, verifier=lambda *_: None)
+    third = await restarted.tick("milestone_run")
+    assert third["state"] == "VALIDATING"
+    assert launches == [second["strategy_id"]]
+
+
+@pytest.mark.asyncio
+async def test_coordinator_requires_two_distinct_durable_yamls_before_screening(
+    prepared_storage,
+):
+    storage, _, _ = prepared_storage
+    conn = storage._db._conn
+    assert conn is not None
+    await conn.execute(
+        "UPDATE generator_strategies SET yaml_content=? WHERE run_id=? AND strategy_name=?",
+        (
+            "direction: LONG\nentry: {all: [{indicator: cvd}]}\nname: candidate_1\n",
+            "milestone_run",
+            "candidate_2",
+        ),
+    )
+    await conn.commit()
+
+    result = await MilestoneCoordinator(storage, launcher=None, verifier=None).tick(
+        "milestone_run"
+    )
+
+    assert result["state"] == "COMPLETED_NO_VALIDATED_CANDIDATE"
+    assert result["terminal_reason"] == "insufficient_distinct_canonical_yamls"
+    assert await storage.get_shortlist("milestone_run") == []
+
+
+@pytest.mark.asyncio
+async def test_first_valid_receipt_commits_one_candidate_and_stops(prepared_storage):
+    storage, _, tmp_path = prepared_storage
+
+    async def launcher(binding, yaml_content):
+        return {"nautilus_run_id": "naut_done_1", "artifact_dir": str(tmp_path / "done")}
+
+    receipt = {"accepted": True, "result_class": "VALIDATED", "receipt_sha256": "a" * 64}
+    coordinator = MilestoneCoordinator(storage, launcher=launcher, verifier=lambda *_: receipt)
+    await coordinator.tick("milestone_run")
+    await coordinator.tick("milestone_run")
+    terminal = await coordinator.tick("milestone_run")
+
+    assert terminal["state"] == "VALIDATED"
+    candidate = await storage.get_validated_candidate("milestone_run")
+    assert candidate["status"] == "VALIDATED"
+    assert candidate["strategy_id"] == terminal["strategy_id"]
+    assert len(await storage.get_validation_attempts("milestone_run")) == 1
+
+
+@pytest.mark.asyncio
+async def test_lease_contention_and_forbidden_transition_fail_closed(prepared_storage):
+    storage, _, _ = prepared_storage
+    assert await storage.claim_milestone("milestone_run", "owner-a", lease_seconds=30) is True
+    assert await storage.claim_milestone("milestone_run", "owner-b", lease_seconds=30) is False
+
+    coordinator = MilestoneCoordinator(storage, launcher=None, verifier=None)
+    with pytest.raises(DownstreamTransitionRejected):
+        await coordinator.reject_downstream_transition("milestone_run", "MAINNET")
+    audit = await storage.get_milestone_audit("milestone_run")
+    assert audit[-1]["event"] == "DOWNSTREAM_TRANSITION_REJECTED"
+    assert audit[-1]["details"]["transition"] == "MAINNET"
+
+
+@pytest.mark.asyncio
+async def test_generating_worker_error_becomes_durable_exhaustion(prepared_storage):
+    storage, _, _ = prepared_storage
+    await storage._db._conn.execute(
+        "UPDATE generator_runs SET status='error' WHERE run_id='milestone_run'"
+    )
+    await storage._db._conn.commit()
+    result = await MilestoneCoordinator(storage, launcher=None, verifier=None).tick(
+        "milestone_run"
+    )
+    assert result["state"] == "COMPLETED_NO_VALIDATED_CANDIDATE"
+    assert result["terminal_reason"] == "generator_error"
+
+
+@pytest.mark.asyncio
+async def test_rejected_attempts_advance_sequentially_to_durable_exhaustion(prepared_storage):
+    storage, _, tmp_path = prepared_storage
+    launches = 0
+
+    async def launcher(binding, yaml_content):
+        nonlocal launches
+        launches += 1
+        return {
+            "nautilus_run_id": f"naut_rejected_{launches}",
+            "artifact_dir": str(tmp_path / f"rejected-{launches}"),
+        }
+
+    coordinator = MilestoneCoordinator(
+        storage,
+        launcher=launcher,
+        verifier=lambda *_: {"accepted": False, "result_class": "SCREENING"},
+    )
+    states = []
+    for _ in range(7):
+        states.append((await coordinator.tick("milestone_run"))["state"])
+
+    assert states[-1] == "COMPLETED_NO_VALIDATED_CANDIDATE"
+    assert launches == 2
+    assert len(await storage.get_validation_attempts("milestone_run")) == 2
+
+
+@pytest.mark.asyncio
+async def test_bounded_profile_seals_preflight_and_generation_before_launch(prepared_storage):
+    storage, _, tmp_path = prepared_storage
+    bindings = []
+    async def launcher(binding, _yaml):
+        bindings.append(binding)
+        return {"nautilus_run_id": "naut_bounded", "artifact_dir": str(tmp_path / "bounded")}
+    async def bounded(_row, _intent):
+        return {
+            "sealed_window": {
+                "selector": "screening-signal-trailing-7d/v1", "date_from": "2026-01-01",
+                "date_to": "2026-01-03", "sealed_window_sha256": "s" * 64,
+            },
+            "price_evidence": {"evidence_sha256": "p" * 64},
+            "economics_preflight": {"accepted": True, "receipt_sha256": "e" * 64},
+        }
+    coordinator = MilestoneCoordinator(
+        storage, launcher=launcher, verifier=lambda *_: None,
+        bounded_profile=True, bounded_preflight=bounded,
+    )
+    await coordinator.tick("milestone_run")
+    result = await coordinator.tick("milestone_run")
+    assert result["state"] == "VALIDATING"
+    assert bindings[0]["purpose"] == "BOUNDED_EXECUTABILITY_FIDELITY"
+    assert bindings[0]["window_semantics"] == "exclusive_end"
+    assert bindings[0]["generation_id"].startswith("freshgen_")
+
+
+@pytest.mark.asyncio
+async def test_interrupted_bounded_replay_retries_same_rank_with_new_generation(prepared_storage):
+    from backend_nautilus.api.fresh_run_artifacts import FreshReplayInterrupted
+
+    storage, _, tmp_path = prepared_storage
+    generations = []
+    async def launcher(binding, _yaml):
+        generations.append(binding["generation_id"])
+        return {"nautilus_run_id": f"naut_{len(generations)}", "artifact_dir": str(tmp_path / str(len(generations)))}
+    async def bounded(_row, _intent):
+        return {
+            "sealed_window": {"selector": "screening-signal-trailing-7d/v1", "date_from": "2026-01-01", "date_to": "2026-01-03", "sealed_window_sha256": "s" * 64},
+            "price_evidence": {"evidence_sha256": "p" * 64},
+            "economics_preflight": {"accepted": True, "receipt_sha256": "e" * 64},
+        }
+    coordinator = MilestoneCoordinator(
+        storage, launcher=launcher,
+        verifier=lambda *_: (_ for _ in ()).throw(FreshReplayInterrupted("stopped")),
+        bounded_profile=True, bounded_preflight=bounded,
+    )
+    await coordinator.tick("milestone_run")
+    await coordinator.tick("milestone_run")
+    interrupted = await coordinator.tick("milestone_run")
+    assert interrupted["state"] == "SHORTLISTED" and interrupted["next_rank"] == 1
+    await coordinator.tick("milestone_run")
+    assert len(generations) == 2 and generations[0] != generations[1]
+
+
+@pytest.mark.asyncio
+async def test_bounded_verifier_checkpoints_are_persisted_before_generation_completion(prepared_storage):
+    import hashlib
+
+    storage, _, tmp_path = prepared_storage
+    binding_seen = {}
+
+    async def launcher(binding, _yaml):
+        binding_seen.update(binding)
+        return {"nautilus_run_id": "naut_complete", "artifact_dir": str(tmp_path / "complete")}
+
+    async def bounded(_row, _intent):
+        return {
+            "sealed_window": {"selector": "screening-signal-trailing-7d/v1", "date_from": "2026-01-01", "date_to": "2026-01-03", "sealed_window_sha256": "s" * 64},
+            "price_evidence": {"evidence_sha256": "p" * 64},
+            "economics_preflight": {"accepted": True, "receipt_sha256": "e" * 64},
+        }
+
+    def checkpoint(day_index, start, end, previous):
+        body = {"generation_id": binding_seen["generation_id"], "day_index": day_index, "interval_from": start, "interval_to": end, "progress": {"completed_day_count": day_index + 1}, "previous_sha256": previous}
+        digest = hashlib.sha256(json.dumps(body, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+        return body | {"checkpoint_sha256": digest}
+
+    def verifier(*_):
+        first = checkpoint(0, "2026-01-01", "2026-01-02", None)
+        second = checkpoint(1, "2026-01-02", "2026-01-03", first["checkpoint_sha256"])
+        return {"accepted": True, "result_class": "VALIDATED", "checkpoint_count": 2, "checkpoints": [first, second], "receipt_sha256": "r" * 64}
+
+    coordinator = MilestoneCoordinator(storage, launcher=launcher, verifier=verifier, bounded_profile=True, bounded_preflight=bounded)
+    await coordinator.tick("milestone_run")
+    await coordinator.tick("milestone_run")
+    terminal = await coordinator.tick("milestone_run")
+
+    assert terminal["state"] == "VALIDATED"
+    generation = await storage._db._conn.execute_fetchall(
+        "SELECT status FROM fresh_replay_generations WHERE generation_id=?", (binding_seen["generation_id"],)
+    )
+    assert generation[0][0] == "COMPLETE"
+
+
+def test_binding_uses_exact_identity_and_nonfinancial_economics():
+    # Pure identity behavior is covered here without starting a process.
+    yaml_content = "name: a\ndirection: LONG\nentry: {all: [{indicator: cvd}]}\n"
+    assert len(canonical_yaml_sha256(yaml_content)) == 64
+    assert len(diversity_fingerprint(yaml_content)) == 64
+
+
+async def _bounded_dispatch(_row, _intent):
+    return {
+        "sealed_window": {
+            "selector": "screening-signal-trailing-7d/v1",
+            "date_from": "2026-01-13",
+            "date_to": "2026-01-20",
+            "sealed_window_sha256": "s" * 64,
+        },
+        "price_evidence": {"evidence_sha256": "p" * 64},
+        "economics_preflight": {"accepted": True, "receipt_sha256": "e" * 64},
+    }
+
+
+@pytest.mark.asyncio
+async def test_dispatch_crash_before_spawn_reclaims_same_durable_attempt(prepared_storage):
+    storage, _, tmp_path = prepared_storage
+    await MilestoneCoordinator(storage, launcher=None, verifier=None).tick("milestone_run")
+    launches = 0
+    original_claim = storage.claim_validation_dispatch
+
+    async def crash_after_claim(*args, **kwargs):
+        await original_claim(*args, **kwargs)
+        raise RuntimeError("crash-after-claim")
+
+    storage.claim_validation_dispatch = crash_after_claim
+    coordinator = MilestoneCoordinator(
+        storage,
+        launcher=lambda *_: None,
+        verifier=None,
+        bounded_profile=True,
+        bounded_preflight=_bounded_dispatch,
+        dispatch_owner="crashed-owner",
+        dispatch_lease_seconds=0,
+    )
+    with pytest.raises(RuntimeError, match="crash-after-claim"):
+        await coordinator.tick("milestone_run")
+    attempts = await storage.get_validation_attempts("milestone_run")
+    assert len(attempts) == 1 and attempts[0]["status"] == "DISPATCHING"
+    assert attempts[0]["expected_binding"]["generation_id"].startswith("freshgen_")
+    assert attempts[0]["expected_binding"]["dispatch_id"] == attempts[0]["dispatch_id"]
+
+    storage.claim_validation_dispatch = original_claim
+
+    async def launcher(binding, _yaml):
+        nonlocal launches
+        launches += 1
+        return {
+            "nautilus_run_id": f"naut_{binding['dispatch_id']}",
+            "artifact_dir": str(tmp_path / binding["dispatch_id"]),
+        }
+
+    restarted = MilestoneCoordinator(
+        storage,
+        launcher=launcher,
+        verifier=None,
+        dispatch_owner="restart-owner",
+        dispatch_lease_seconds=0,
+    )
+    state = await restarted.tick("milestone_run")
+    assert state["state"] == "VALIDATING" and launches == 1
+    assert len(await storage.get_validation_attempts("milestone_run")) == 1
+
+
+@pytest.mark.asyncio
+async def test_post_spawn_pre_record_crash_recovers_identity_without_second_process(
+    prepared_storage,
+):
+    storage, _, tmp_path = prepared_storage
+    await MilestoneCoordinator(storage, launcher=None, verifier=None).tick("milestone_run")
+    actual_spawns: set[str] = set()
+
+    async def idempotent_launcher(binding, _yaml):
+        actual_spawns.add(binding["dispatch_id"])
+        return {
+            "nautilus_run_id": f"naut_{binding['dispatch_id']}",
+            "artifact_dir": str(tmp_path / binding["dispatch_id"]),
+        }
+
+    original_record = storage.record_attempt_dispatch
+    record_calls = 0
+
+    async def crash_first_record(*args, **kwargs):
+        nonlocal record_calls
+        record_calls += 1
+        if record_calls == 1:
+            raise RuntimeError("crash-after-spawn")
+        return await original_record(*args, **kwargs)
+
+    storage.record_attempt_dispatch = crash_first_record
+    first = MilestoneCoordinator(
+        storage,
+        launcher=idempotent_launcher,
+        verifier=None,
+        bounded_profile=True,
+        bounded_preflight=_bounded_dispatch,
+        dispatch_owner="first-owner",
+        dispatch_lease_seconds=0,
+    )
+    with pytest.raises(RuntimeError, match="crash-after-spawn"):
+        await first.tick("milestone_run")
+
+    restarted = MilestoneCoordinator(
+        storage,
+        launcher=idempotent_launcher,
+        verifier=None,
+        dispatch_owner="restart-owner",
+        dispatch_lease_seconds=0,
+    )
+    state = await restarted.tick("milestone_run")
+    attempts = await storage.get_validation_attempts("milestone_run")
+    assert state["state"] == "VALIDATING"
+    assert len(actual_spawns) == 1 and len(attempts) == 1
+    assert attempts[0]["nautilus_run_id"] == f"naut_{attempts[0]['dispatch_id']}"
+
+
+@pytest.mark.asyncio
+async def test_concurrent_ticks_dispatch_only_one_external_process(prepared_storage):
+    storage, _, tmp_path = prepared_storage
+    await MilestoneCoordinator(storage, launcher=None, verifier=None).tick("milestone_run")
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    launches = 0
+
+    async def launcher(binding, _yaml):
+        nonlocal launches
+        launches += 1
+        entered.set()
+        await release.wait()
+        return {
+            "nautilus_run_id": f"naut_{binding['dispatch_id']}",
+            "artifact_dir": str(tmp_path / binding["dispatch_id"]),
+        }
+
+    coordinator = MilestoneCoordinator(
+        storage,
+        launcher=launcher,
+        verifier=None,
+        bounded_profile=True,
+        bounded_preflight=_bounded_dispatch,
+        dispatch_owner="concurrent-owner",
+        dispatch_lease_seconds=30,
+    )
+    first = asyncio.create_task(coordinator.tick("milestone_run"))
+    await entered.wait()
+    second = await coordinator.tick("milestone_run")
+    assert second["state"] == "DISPATCHING" and launches == 1
+    release.set()
+    assert (await first)["state"] == "VALIDATING"
+    assert len(await storage.get_validation_attempts("milestone_run")) == 1
+
+
+@pytest.mark.asyncio
+async def test_concurrent_preflights_seal_one_generation_and_attempt(prepared_storage):
+    storage, _, tmp_path = prepared_storage
+    await MilestoneCoordinator(storage, launcher=None, verifier=None).tick("milestone_run")
+    preflights = 0
+    both_ready = asyncio.Event()
+    launches = 0
+
+    async def bounded(row, intent):
+        nonlocal preflights
+        preflights += 1
+        if preflights == 2:
+            both_ready.set()
+        await both_ready.wait()
+        return await _bounded_dispatch(row, intent)
+
+    async def launcher(binding, _yaml):
+        nonlocal launches
+        launches += 1
+        return {
+            "nautilus_run_id": f"naut_{binding['dispatch_id']}",
+            "artifact_dir": str(tmp_path / binding["dispatch_id"]),
+        }
+
+    first = MilestoneCoordinator(
+        storage,
+        launcher=launcher,
+        verifier=None,
+        bounded_profile=True,
+        bounded_preflight=bounded,
+        dispatch_owner="preflight-a",
+    )
+    second = MilestoneCoordinator(
+        storage,
+        launcher=launcher,
+        verifier=None,
+        bounded_profile=True,
+        bounded_preflight=bounded,
+        dispatch_owner="preflight-b",
+    )
+    await asyncio.gather(
+        first.tick("milestone_run"),
+        second.tick("milestone_run"),
+    )
+    generations = await storage._db._conn.execute_fetchall(
+        "SELECT generation_id,status FROM fresh_replay_generations"
+    )
+    assert preflights == 2
+    assert launches == 1
+    assert len(await storage.get_validation_attempts("milestone_run")) == 1
+    assert len(generations) == 1 and generations[0][1] == "RUNNING"
+
+
+@pytest.mark.asyncio
+async def test_launcher_exception_rejects_dispatch_claim_without_duplicate(prepared_storage):
+    storage, _, _ = prepared_storage
+    await MilestoneCoordinator(storage, launcher=None, verifier=None).tick("milestone_run")
+
+    async def launcher(*_):
+        raise OSError("launcher unavailable")
+
+    coordinator = MilestoneCoordinator(
+        storage,
+        launcher=launcher,
+        verifier=None,
+        bounded_profile=True,
+        bounded_preflight=_bounded_dispatch,
+        dispatch_owner="launcher-error-owner",
+    )
+    state = await coordinator.tick("milestone_run")
+    attempts = await storage.get_validation_attempts("milestone_run")
+    generations = await storage._db._conn.execute_fetchall(
+        "SELECT generation_id,status FROM fresh_replay_generations"
+    )
+    assert state["state"] == "SHORTLISTED"
+    assert len(attempts) == 1 and attempts[0]["status"] == "REJECTED"
+    assert attempts[0]["receipt"]["error"] == "OSError"
+    assert len(generations) == 1 and generations[0][1] == "SUPERSEDED"
+
+
+@pytest.mark.asyncio
+async def test_live_pending_reconcile(prepared_storage):
+    storage, _, tmp_path = prepared_storage
+    launches = 0
+    verifier_calls = 0
+
+    async def launcher(_binding, _yaml):
+        nonlocal launches
+        launches += 1
+        return {"nautilus_run_id": "naut_live", "artifact_dir": str(tmp_path / "live")}
+
+    first = MilestoneCoordinator(storage, launcher=launcher, verifier=lambda *_: None)
+    await first.tick("milestone_run")
+    await first.tick("milestone_run")
+    before = (await storage.get_active_validation_attempt("milestone_run"))["expected_binding"]
+
+    def live_recovery(attempt):
+        assert attempt["expected_binding"] == before
+        return {"terminal": False, "artifact_dir": attempt["artifact_dir"]}
+
+    def verifier(*_):
+        nonlocal verifier_calls
+        verifier_calls += 1
+        return {"accepted": True, "result_class": "VALIDATED", "receipt_sha256": "r" * 64}
+
+    recovered = MilestoneCoordinator(
+        storage, launcher=launcher, verifier=verifier, recovery=live_recovery
+    )
+    live = await recovered.tick("milestone_run")
+    assert live["state"] == "VALIDATING"
+    assert launches == 1 and verifier_calls == 0
+    assert (await storage.get_active_validation_attempt("milestone_run"))["expected_binding"] == before
+
+    recovered._recovery = lambda _attempt: {"terminal": True}
+    terminal = await recovered.tick("milestone_run")
+    assert terminal["state"] == "VALIDATED"
+    assert verifier_calls == 1
+
+
+@pytest.mark.asyncio
+async def test_late_terminal_fresh_artifacts_are_reconciled_without_relaunch(
+    prepared_storage,
+):
+    """A dead Fresh child may publish terminal artifacts after a restart begins."""
+    storage, _, tmp_path = prepared_storage
+    launches = 0
+
+    async def launcher(_binding, _yaml):
+        nonlocal launches
+        launches += 1
+        return {
+            "nautilus_run_id": "naut_late_terminal",
+            "artifact_dir": str(tmp_path / "fresh-artifacts" / "naut_late_terminal"),
+        }
+
+    coordinator = MilestoneCoordinator(storage, launcher=launcher, verifier=lambda *_: None)
+    await coordinator.tick("milestone_run")
+    await coordinator.tick("milestone_run")
+    attempt = await storage.get_active_validation_attempt("milestone_run")
+    assert attempt is not None and attempt["status"] == "RUNNING"
+
+    run_dir = prepare_fresh_artifacts(
+        result_root=tmp_path / "fresh-artifacts",
+        nautilus_run_id=attempt["nautilus_run_id"],
+        expected_binding=attempt["expected_binding"],
+        yaml_content=(await storage.get_shortlist("milestone_run"))[0]["yaml_content"],
+        argv=["nautilus", "fresh"],
+        process_identity={"pid": 8123, "started_at_ns": 4567},
+    )
+    bind_fresh_process_identity(run_dir, pid=8123, started_at_ns=4567)
+    finalize_fresh_artifacts(
+        run_dir,
+        status="done",
+        metrics={"result_class": "VALIDATED"},
+        fidelity_gate={
+            "sha256": attempt["expected_binding"]["fidelity_gate_sha256"],
+            "status": "passed",
+        },
+        process_identity={"pid": 8123, "started_at_ns": 4567},
+    )
+
+    restarted = MilestoneCoordinator(
+        storage,
+        launcher=launcher,
+        verifier=verify_fresh_artifacts,
+        recovery=recover_fresh_attempt,
+    )
+    state = await restarted.tick("milestone_run")
+
+    assert state["state"] == "VALIDATED"
+    assert launches == 1
+    assert (await storage.get_active_validation_attempt("milestone_run")) is None
+
+
+@pytest.mark.asyncio
+async def test_orphaned_fresh_recovery_replays_the_same_bound_candidate(prepared_storage):
+    storage, _, tmp_path = prepared_storage
+
+    async def launcher(_binding, _yaml):
+        return {"nautilus_run_id": "naut_orphan", "artifact_dir": str(tmp_path / "orphan")}
+
+    first = MilestoneCoordinator(storage, launcher=launcher, verifier=None)
+    await first.tick("milestone_run")
+    await first.tick("milestone_run")
+    binding = (await storage.get_active_validation_attempt("milestone_run"))["expected_binding"]
+
+    def orphaned(_attempt):
+        raise FreshDispatchOrphaned("durable process identity is no longer live")
+
+    recovered = MilestoneCoordinator(
+        storage, launcher=launcher, verifier=None, recovery=orphaned
+    )
+    assert (await recovered.tick("milestone_run"))["state"] == "SHORTLISTED"
+    assert (await recovered.tick("milestone_run"))["state"] == "VALIDATING"
+    replay = await storage.get_active_validation_attempt("milestone_run")
+    assert replay["expected_binding"] | {"dispatch_id": None} == binding | {"dispatch_id": None}
+    assert replay["expected_binding"]["dispatch_id"] != binding["dispatch_id"]
+

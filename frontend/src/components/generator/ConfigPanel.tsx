@@ -1004,8 +1004,9 @@ function LLMConfigSection() {
           <input
             type="checkbox"
             style={S.checkBoxEmerald}
-            checked={llm.dry_run}
-            onChange={(e) => setLLMConfig({ dry_run: e.target.checked })}
+            checked={false}
+            disabled
+            onChange={() => undefined}
           />
           <span style={{ color: llm.dry_run ? '#34d399' : '#6b7280', fontSize: 11, fontWeight: llm.dry_run ? 'bold' : 'normal' }}>
             DRY RUN — generar YAML sin backtest (solo prueba de diseño LLM)

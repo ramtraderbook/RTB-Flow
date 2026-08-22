@@ -105,6 +105,9 @@ def _save_results(
 
     for r in fitness_results:
         fitness_d = r.to_dict()
+        screening_evidence = getattr(r, "screening_evidence", None)
+        if screening_evidence is not None:
+            fitness_d["screening_evidence"] = screening_evidence
         # Direction must reflect the strategy YAML. The synthetic skipped-strategy
         # FitnessResult (and the screening eval path) leave r.direction empty;
         # derive it from the YAML so SHORT strategies are NOT silently stored —
@@ -196,6 +199,44 @@ def _adapt_metrics(metrics: dict) -> dict:
         metrics = dict(metrics)
         metrics["avg_duration_seconds"] = metrics["avg_duration"]
     return metrics
+
+
+def _build_screening_evidence(metrics: dict) -> dict:
+    """Translate cache facts into the authoritative SCREENING evidence."""
+    from backend.generator.screening_priority import build_screening_evidence
+
+    cache_stats = metrics.get("cache_stats") or {}
+    requested = list(cache_stats.get("requested_dates") or [])
+    validated = list(cache_stats.get("validated_dates") or [])
+    safe_metrics = dict(metrics)
+    safe_metrics["coverage_observed"] = len(validated)
+    safe_metrics["coverage_expected"] = len(requested)
+    safe_metrics["entry_signal_count"] = int(metrics.get("entry_signal_count") or 0)
+    return build_screening_evidence(
+        safe_metrics, semantic_valid=True, indicators_supported=True
+    )
+
+
+def _apply_screening_authority(result, metrics: dict) -> None:
+    evidence = _build_screening_evidence(metrics)
+    result.screening_evidence = evidence
+    result.passes_filters = evidence["eligible"]
+    result.fitness_score = 0.0
+    if not evidence["eligible"]:
+        failures = list(result.filter_failures or [])
+        for key in (
+            "semantic_valid",
+            "indicators_supported",
+            "eval_clean",
+            "coverage_ppm",
+            "entry_signal_count",
+        ):
+            value = evidence[key]
+            if value is False or value == 0:
+                reason = f"screening_{key}"
+                if reason not in failures:
+                    failures.append(reason)
+        result.filter_failures = failures
 
 
 def _build_fitness_filters(config: dict):
@@ -573,6 +614,15 @@ def _run(run_id: str, db_path: str, cache_dir: str) -> None:
 
         for strat_name, (trades, metrics, strategy_obj) in batch_result.items():
             metrics = _adapt_metrics(metrics)
+            from backend.generator.screening_priority import canonical_yaml_sha256
+            from backend_nautilus.signals.signal_observations import serialize_entry_signals
+
+            signal_observations = serialize_entry_signals(
+                strategy_obj,
+                canonical_yaml_sha256(yaml_map.get(strat_name, "")),
+            )
+            metrics["entry_signal_observations"] = signal_observations
+            metrics["entry_signal_count"] = signal_observations["count"]
 
             # Extract equity curve from strategy simulator (best-effort)
             equity_curve: list[dict] = []
@@ -608,6 +658,9 @@ def _run(run_id: str, db_path: str, cache_dir: str) -> None:
 
             # Enforce eval integrity (eval_clean=False → fail filters + zero score).
             _apply_eval_integrity(result, metrics)
+            # Financial metrics remain diagnostics only. This evidence owns the
+            # SCREENING pass decision consumed by the shortlist coordinator.
+            _apply_screening_authority(result, metrics)
 
             fitness_results.append(result)
 

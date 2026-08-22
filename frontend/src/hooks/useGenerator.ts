@@ -18,6 +18,28 @@ const API = '/api/generator'
 const LS_KEY = 'rtbflow_active_llm_run_id'
 const NOTIFICATION_SOUND_LS_KEY = 'rtbflow_generator_notification_sound_enabled'
 export const STRATEGY_BRIEF_MAX_LENGTH = 4000
+export const LLM_MILESTONE_ENDPOINT = '/llm/milestones'
+
+export function orderMilestoneResults<T extends { rank?: number }>(rows: T[]): T[] {
+  return [...rows].sort((left, right) => (left.rank ?? Number.MAX_SAFE_INTEGER) - (right.rank ?? Number.MAX_SAFE_INTEGER))
+}
+
+export function projectMilestoneResults(rows: any[]): any[] {
+  return orderMilestoneResults(rows).map((row) => {
+    const {
+      fitness_score: _fitnessScore,
+      metrics: _metrics,
+      total_pnl: _totalPnl,
+      financial_metrics: _financialMetrics,
+      ...contentBound
+    } = row
+    return {
+      ...contentBound,
+      id: row.id ?? row.strategy_id,
+      strategy_name: row.strategy_name ?? `Candidate #${row.rank ?? row.strategy_id}`,
+    }
+  })
+}
 
 function getDefaultNotificationSoundEnabled(): boolean {
   try {
@@ -129,7 +151,7 @@ export type GeneratorConfig = typeof DEFAULT_CONFIG
 export function buildLLMRunBody(config: GeneratorConfig) {
   const llm = config.llm
   return {
-    strategy_brief: llm.strategy_brief.trim(),
+    strategy_brief: llm.strategy_brief,
     run_config: {
       direction: llm.direction,
       trigger_timeframes: llm.trigger_timeframes,
@@ -164,7 +186,7 @@ export function buildLLMRunBody(config: GeneratorConfig) {
       max_budget_usd: llm.max_budget_usd,
       max_consecutive_failures: llm.max_consecutive_failures,
       no_improvement_patience: llm.no_improvement_patience,
-      dry_run: llm.dry_run,
+      dry_run: false,
     },
   }
 }
@@ -268,8 +290,8 @@ export const useGeneratorStore = create<GeneratorStoreState>((set, get) => ({
   loading: false,
   error: null,
   toast: null,
-  sortKey: 'fitness_score',
-  sortDir: 'desc',
+  sortKey: 'rank',
+  sortDir: 'asc',
   expandedId: null,
   showAllResults: false,
 
@@ -328,9 +350,9 @@ export const useGeneratorStore = create<GeneratorStoreState>((set, get) => ({
   // ── Sync con WebSocket (llamado desde useWebSocket.js vía useStore) ───────
 
   syncProgress: (data) => {
-    // Detectar runType por prefijo del run_id
-    let runType = get().runType
-    if (data.run_id) {
+    // The durable server DTO outranks a historical run-id naming convention.
+    let runType = data.run_type || get().runType
+    if (!data.run_type && data.run_id) {
       if (data.run_id.startsWith('llm_')) runType = 'llm'
       else if (data.run_id.startsWith('gen_manual_')) runType = 'manual'
       else if (data.run_id.startsWith('gen_')) runType = 'auto'
@@ -518,6 +540,7 @@ export const useGeneratorStore = create<GeneratorStoreState>((set, get) => ({
     let backendActive = false
     let backendRunId = null
     let backendStatus = null
+    let backendMilestoneState = null
     try {
       const res = await fetch(`${API}/llm/runs/active`)
       if (res.ok) {
@@ -525,8 +548,27 @@ export const useGeneratorStore = create<GeneratorStoreState>((set, get) => ({
         backendActive = data.active === true
         backendRunId = data.run_id || null
         backendStatus = data.status || null
+        backendMilestoneState = data.milestone_state || null
+        if (data.run_type === 'milestone') backendStatus = `milestone:${backendStatus}`
       }
     } catch (_) { /* ignore */ }
+
+    const backendIsMilestone = String(backendStatus).startsWith('milestone:')
+    if (backendRunId && backendIsMilestone) {
+      const milestoneState = backendMilestoneState || String(backendStatus).slice('milestone:'.length)
+      const completed = ['VALIDATED', 'COMPLETED_NO_VALIDATED_CANDIDATE'].includes(milestoneState)
+      set({
+        status: completed ? 'completed' : milestoneState === 'FAILED' ? 'error' : 'generating',
+        runId: backendRunId,
+        runType: 'milestone',
+        progress: null,
+        results: [],
+        allResults: [],
+        llmTopResults: [],
+        activeRunStartTs: backendActive ? Date.now() : null,
+      })
+      return
+    }
 
     if (backendActive && backendRunId) {
       // Backend confirma run en progreso → restaurar estado
@@ -535,7 +577,7 @@ export const useGeneratorStore = create<GeneratorStoreState>((set, get) => ({
       set({
         status: backendStatus === 'paused' ? 'paused' : 'generating',
         runId: backendRunId,
-        runType: 'llm',
+        runType: String(backendStatus).startsWith('milestone:') ? 'milestone' : 'llm',
         progress: null,
         activeRunStartTs: Date.now(), // aprox — no tenemos el ts real tras reload
       })
@@ -715,14 +757,14 @@ export const useGeneratorStore = create<GeneratorStoreState>((set, get) => ({
     set({ loading: true, error: null, llmIterations: [], llmTopResults: [], expandedId: null, activeRunStartTs: Date.now() })
     try {
       const body = buildLLMRunBody(config)
-      const res = await fetch(`${API}/llm/runs`, {
+      const res = await fetch(`${API}${LLM_MILESTONE_ENDPOINT}`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(body),
       })
       const data = await res.json()
       if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`)
-      set({ runId: data.run_id, status: 'generating', runType: 'llm' })
+      set({ runId: data.run_id, status: 'generating', runType: 'milestone' })
       try { localStorage.setItem(LS_KEY, data.run_id) } catch (_) { /* ignore */ }
       const dryLabel = llm.dry_run ? ' (dry-run)' : ''
       get().showToast(`LLM run iniciado${dryLabel}: ${data.run_id}`, 'info')

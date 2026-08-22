@@ -45,6 +45,7 @@ from __future__ import annotations
 import argparse
 import importlib.metadata
 import json
+import re
 import shlex
 import subprocess
 import sys
@@ -56,6 +57,7 @@ from typing import Any
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 SUMMARY_PATH = PROJECT_ROOT / "fidelity_gates_summary.json"
 CHARACTERIZATION_GATE = "nightly_characterization"
+_DIAGNOSTIC_TAIL_CHARS = 12_000
 BASE_GATE_ARGS = [
     "backend_nautilus/tests/test_no_wall_clock_backtest_paths.py",
     "backend_nautilus/tests/test_actor_planner_parity.py",
@@ -563,6 +565,45 @@ def _gate_result(returncode: int, output: str, gates: list[str]) -> tuple[int, d
     }
 
 
+def _pytest_diagnostics(stdout: str, stderr: str) -> dict[str, Any]:
+    """Extract actionable bounded diagnostics without inflating the summary."""
+    combined = stdout + stderr
+    first_failed_node_id = None
+    for line in combined.splitlines():
+        match = re.match(r"^(\S.*?::\S.*?)\s+(?:FAILED|ERROR)(?:\s|$)", line)
+        if match:
+            first_failed_node_id = match.group(1)
+            break
+
+    counts: dict[str, int] = {}
+    summary_lines = [line for line in combined.splitlines() if " in " in line]
+    if summary_lines:
+        for value, label in re.findall(
+            r"(\d+)\s+(passed|failed|errors?|skipped|deselected|xfailed|xpassed)",
+            summary_lines[-1],
+        ):
+            counts["error" if label in {"error", "errors"} else label] = int(value)
+    return {
+        "test_counts": counts,
+        "first_failed_node_id": first_failed_node_id,
+        "stdout_tail": stdout[-_DIAGNOSTIC_TAIL_CHARS:],
+        "stderr_tail": stderr[-_DIAGNOSTIC_TAIL_CHARS:],
+    }
+
+
+def _persist_pytest_logs(summary_path: str, stdout: str, stderr: str) -> dict[str, str]:
+    path = Path(summary_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    stdout_path = path.with_suffix(path.suffix + ".stdout.log")
+    stderr_path = path.with_suffix(path.suffix + ".stderr.log")
+    stdout_path.write_text(stdout, encoding="utf-8")
+    stderr_path.write_text(stderr, encoding="utf-8")
+    return {
+        "stdout_log_path": str(stdout_path.resolve()),
+        "stderr_log_path": str(stderr_path.resolve()),
+    }
+
+
 def _run_nightly_characterization(
     *,
     run_date: str,
@@ -619,9 +660,13 @@ def main() -> int:
         result.stdout + result.stderr,
         gates,
     )
+    diagnostics = _pytest_diagnostics(result.stdout, result.stderr)
+    durable_logs = _persist_pytest_logs(args.summary, result.stdout, result.stderr)
     summary = {
         **gate_result,
         **_environment_metadata(),
+        **diagnostics,
+        **durable_logs,
         "command": cmd,
         "returncode": result.returncode,
         "gate_scope": args.gate_scope,

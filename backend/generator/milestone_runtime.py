@@ -1,0 +1,181 @@
+"""Productive composition for the bounded milestone coordinator."""
+
+from __future__ import annotations
+
+import hashlib
+import os
+from datetime import timedelta
+from decimal import Decimal
+from pathlib import Path
+from typing import Any
+
+from fastapi import Response
+
+from backend.generator.milestone_coordinator import (
+    TERMINAL_STATES,
+    MilestoneCoordinator,
+)
+from backend_nautilus.api.backtest_routes import RunBody, run_backtest
+from backend_nautilus.api.fresh_run_artifacts import recover_fresh_dispatch, verify_fresh_artifacts
+
+
+def fidelity_summary_sha256(project_root: Path) -> str:
+    path = Path(os.environ.get("RTB_FIDELITY_GATES_SUMMARY", project_root / "fidelity_gates_summary.json"))
+    if not path.is_file():
+        raise RuntimeError("fidelity_gates_summary.json is required for fresh validation")
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+async def launch_fresh(binding: dict[str, Any], yaml_content: str) -> dict[str, Any]:
+    economics = binding["economics"]
+    date_to = binding["date_to"]
+    if binding.get("window_semantics") == "exclusive_end":
+        from datetime import date
+        date_to = (date.fromisoformat(date_to) - timedelta(days=1)).isoformat()
+    launched = await run_backtest(
+        RunBody(
+            yaml_content=yaml_content,
+            date_from=binding["date_from"], date_to=date_to,
+            capital=economics["capital_e8"] / 100_000_000,
+            leverage=economics["leverage"],
+            slippage_pct=economics["slippage_rate_ppb"] / 1_000_000_000 * 100,
+            fees_pct=economics["taker_fee_rate_ppb"] / 1_000_000_000 * 100,
+            maker_fees_pct=economics["maker_fee_rate_ppb"] / 1_000_000_000 * 100,
+            cache_mode="none", execution_mode=binding["execution_mode"],
+            planner_mode=binding["planner_mode"], parity_report=True,
+            expected_binding=binding,
+        ),
+        Response(),
+    )
+    return {
+        "nautilus_run_id": launched["run_id"],
+        "artifact_dir": launched["fresh_artifact_dir"],
+    }
+
+
+def recover_fresh_attempt(attempt: dict[str, Any]) -> dict[str, Any] | None:
+    """Classify a durable Fresh attempt before verification mutates its lifecycle."""
+    artifact_dir = attempt.get("artifact_dir")
+    nautilus_run_id = attempt.get("nautilus_run_id")
+    if not artifact_dir or not nautilus_run_id:
+        return None
+    run_dir = Path(artifact_dir)
+    recovered = recover_fresh_dispatch(
+        run_dir.parent,
+        str(nautilus_run_id),
+        dict(attempt["expected_binding"]),
+    )
+    if recovered is not None:
+        recovered["terminal"] = (run_dir / "completion.json").is_file()
+    return recovered
+
+
+def build_productive_coordinator(storage: Any, project_root: Path) -> MilestoneCoordinator:
+    def bounded_preflight(row: dict[str, Any], intent: Any) -> dict[str, Any]:
+        import yaml
+
+        from backend.generator.fresh_window import (
+            select_bounded_fresh_window,
+            verify_sealed_window,
+        )
+        from backend_nautilus.data.price_evidence import (
+            build_price_evidence,
+            verify_price_evidence,
+        )
+        from backend_nautilus.execution.economics import (
+            InstrumentRules,
+            check_executable_order_interval,
+            verify_executable_order_receipt,
+        )
+
+        ledger = (row.get("evidence") or {}).get("signal_ledger")
+        if not isinstance(ledger, dict):
+            raise TypeError("shortlisted candidate lacks a content-bound signal ledger")
+        exclusive_is_end = intent.date_window.date_to + timedelta(days=1)
+        proposed_window = select_bounded_fresh_window(
+            ledger=ledger, is_start=intent.date_window.date_from,
+            is_exclusive_end=exclusive_is_end,
+            coverage_start=intent.date_window.date_from,
+            coverage_exclusive_end=exclusive_is_end,
+        )
+        data_root = Path(os.environ.get("RTB_NAUTILUS_DATA_ROOT", project_root / "data"))
+        raw_root = data_root / "BTCUSDT" / "aggTrades"
+        evidence = build_price_evidence(
+            raw_root, symbol="BTCUSDT", date_from=intent.date_window.date_from.__class__.fromisoformat(proposed_window["date_from"]),
+            date_to=intent.date_window.date_from.__class__.fromisoformat(proposed_window["date_to"]),
+            expected_yaml_sha256=row["yaml_sha256"],
+            required_days=7,
+        )
+        verify_price_evidence(
+            evidence,
+            raw_root,
+            expected_yaml_sha256=row["yaml_sha256"],
+            required_days=7,
+        )
+        coverage_start = intent.date_window.date_from.__class__.fromisoformat(
+            evidence["date_from"]
+        )
+        coverage_exclusive_end = intent.date_window.date_from.__class__.fromisoformat(
+            evidence["date_to"]
+        )
+        window = select_bounded_fresh_window(
+            ledger=ledger,
+            is_start=intent.date_window.date_from,
+            is_exclusive_end=exclusive_is_end,
+            coverage_start=coverage_start,
+            coverage_exclusive_end=coverage_exclusive_end,
+        )
+        verify_sealed_window(
+            window,
+            ledger,
+            is_start=intent.date_window.date_from,
+            is_exclusive_end=exclusive_is_end,
+            coverage_start=coverage_start,
+            coverage_exclusive_end=coverage_exclusive_end,
+        )
+        parsed = yaml.safe_load(row["yaml_content"]) or {}
+        sizing = parsed.get("position_size") or parsed.get("position_sizing") or {}
+        mode = str(sizing.get("sizing_mode") or sizing.get("mode") or "convergence")
+        if mode == "fixed_usd":
+            allocation_mode, allocation = "fixed_usd", Decimal(str(sizing.get("fixed_usd_amount") or 100))
+        else:
+            allocation_mode = "fraction"
+            allocation = Decimal(str(sizing.get("base_pct") or 5)) / Decimal(100)
+        receipt = check_executable_order_interval(
+            capital=Decimal(str(intent.economics.initial_capital)),
+            leverage=Decimal(str(intent.economics.leverage)), allocation=allocation,
+            allocation_mode=allocation_mode, min_price=Decimal(evidence["min_price"]),
+            max_price=Decimal(evidence["max_price"]),
+            rules=InstrumentRules(Decimal("0.001"), Decimal("0.001"), Decimal(100)),
+        )
+        verify_executable_order_receipt(receipt)
+        if not receipt["accepted"]:
+            raise ValueError(f"Fresh economics preflight rejected: {receipt['reason']}")
+        return {"sealed_window": window, "price_evidence": evidence, "economics_preflight": receipt}
+
+    return MilestoneCoordinator(
+        storage,
+        launcher=launch_fresh,
+        verifier=verify_fresh_artifacts,
+        fidelity_gate_sha256=fidelity_summary_sha256(project_root),
+        planner_mode="strict",
+        bounded_profile=True,
+        bounded_preflight=bounded_preflight,
+        recovery=recover_fresh_attempt,
+    )
+
+
+async def advance_owned_milestone(
+    coordinator: MilestoneCoordinator, storage: Any, run_id: str, owner: str
+) -> dict[str, Any]:
+    if not await storage.claim_milestone(run_id, owner, lease_seconds=30):
+        return (await storage.get_milestone(run_id)) or {}
+    try:
+        state: dict[str, Any] = {}
+        for _ in range(3):
+            state = await coordinator.tick(run_id)
+            if state.get("state") in TERMINAL_STATES or state.get("state") == "VALIDATING":
+                return state
+        return state
+    finally:
+        await storage.release_milestone(run_id, owner)

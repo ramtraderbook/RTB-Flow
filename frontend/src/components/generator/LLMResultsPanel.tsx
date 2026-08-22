@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { useGeneratorStore } from '../../hooks/useGenerator'
+import { projectMilestoneResults, useGeneratorStore } from '../../hooks/useGenerator'
 import useStore from '../../hooks/useStore'
 import LLMSummaryBar from './LLMSummaryBar'
 import LLMTopPanel from './LLMTopPanel'
@@ -259,6 +259,7 @@ function LLMProgressBars({ runStatus, iterCount, passedCount, status, llmActivit
 export default function LLMResultsPanel() {
   const { runId, llmIterations, llmTopResults, loadLLMIterations, loadLLMTop, activeRunStartTs } = useGeneratorStore()
   const status = useGeneratorStore((s) => s.status)
+  const runType = useGeneratorStore((s) => s.runType)
   const llmActivity = useStore((s) => s.llmActivity)
   const [runStatus, setRunStatus] = useState<any>(null)
   const [onlyPassed, setOnlyPassed] = useState(false)
@@ -272,15 +273,29 @@ export default function LLMResultsPanel() {
   const fetchRunStatus = useCallback(async () => {
     if (!runId) return
     try {
-      const res = await fetch(`${API}/llm/runs/${runId}/status`)
+      const res = await fetch(
+        runType === 'milestone'
+          ? `${API}/llm/milestones/${runId}`
+          : `${API}/llm/runs/${runId}/status`,
+      )
       if (res.ok) {
         const data = await res.json()
         setRunStatus(data)
+        if (runType === 'milestone') {
+          const terminal = ['VALIDATED', 'COMPLETED_NO_VALIDATED_CANDIDATE', 'FAILED'].includes(data.state)
+          const projected = projectMilestoneResults(data.shortlist || [])
+          useGeneratorStore.setState({
+            llmTopResults: projected,
+            results: projected,
+            allResults: projected,
+            status: terminal ? (data.state === 'FAILED' ? 'error' : 'completed') : 'generating',
+          })
+        }
       }
     } catch (err) {
       console.error('[LLMResultsPanel] Error fetching status:', err)
     }
-  }, [runId])
+  }, [runId, runType])
 
   const fetchIterations = useCallback(async () => {
     if (!runId) return
@@ -339,10 +354,12 @@ export default function LLMResultsPanel() {
   // Fetch run status + iterations + top on mount or runId change
   useEffect(() => {
     if (!runId) return
-    loadLLMIterations(runId)
-    loadLLMTop(runId, 5)
+    if (runType !== 'milestone') {
+      loadLLMIterations(runId)
+      loadLLMTop(runId, 5)
+    }
     fetchRunStatus()
-  }, [fetchRunStatus, loadLLMIterations, loadLLMTop, runId])
+  }, [fetchRunStatus, loadLLMIterations, loadLLMTop, runId, runType])
 
   // Polling when generating/backtesting
   useEffect(() => {
@@ -350,11 +367,13 @@ export default function LLMResultsPanel() {
     if (status !== 'generating' && status !== 'backtesting') return
     const interval = setInterval(() => {
       fetchRunStatus()
-      loadLLMIterations(runId)
-      loadLLMTop(runId, 5)
+      if (runType !== 'milestone') {
+        loadLLMIterations(runId)
+        loadLLMTop(runId, 5)
+      }
     }, 4000)
     return () => clearInterval(interval)
-  }, [fetchRunStatus, loadLLMIterations, loadLLMTop, runId, status])
+  }, [fetchRunStatus, loadLLMIterations, loadLLMTop, runId, runType, status])
 
   // When onlyPassed changes, refetch filtered iterations
   useEffect(() => {

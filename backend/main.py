@@ -39,7 +39,11 @@ from backend.ai_analysis.module import AIAnalysisModule
 from backend.ai_analysis.routes import router as analysis_router, set_ai_module
 from backend.generator.engine import GeneratorEngine
 from backend.generator.storage import GeneratorStorage
-from backend.api.generator_routes import router as generator_router, set_generator_components
+from backend.api.generator_routes import (
+    router as generator_router,
+    run_milestone_recovery_pass,
+    set_generator_components,
+)
 from backend.api.cache_routes import router as cache_router
 from backend.api.research_routes import router as research_router, set_research_components
 # Nautilus backtester API — registered here so the frontend can reach it at the
@@ -1661,7 +1665,14 @@ async def lifespan(app: FastAPI):
     state.generator_storage = GeneratorStorage(state.db)
     await state.generator_storage.initialize()
     set_generator_components(state.generator_engine, state.generator_storage, state.ws_manager_server)
+    await run_milestone_recovery_pass(owner="startup-recovery")
     logger.info("Generator Engine + Storage inicializados")
+
+    async def _milestone_recovery_loop() -> None:
+        """Advance persisted milestones independently of client polling."""
+        while True:
+            await asyncio.sleep(1)
+            await run_milestone_recovery_pass(owner="background-recovery")
 
     # 8. Iniciar background tasks
     state._critical_event_task = asyncio.create_task(
@@ -1702,6 +1713,7 @@ async def lifespan(app: FastAPI):
         state.ws_manager.start(),
         state._write_queue_worker_task,
         state._write_queue_stats_task,
+        asyncio.create_task(_milestone_recovery_loop(), name="milestone-recovery"),
         # NOTA: segundo poller de OI del proceso — el OITracker del Módulo
         # General (task oi-tracker-general) pollea el mismo endpoint cada 60s
         # para otros consumidores. Duplicación documentada en el docstring de

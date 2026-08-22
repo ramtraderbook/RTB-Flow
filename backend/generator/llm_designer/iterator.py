@@ -190,6 +190,10 @@ def _apply_position_size_override(yaml_data: dict, run_config: LLMRunConfig) -> 
 
 def _summarize_metrics_for_feedback(metrics: dict[str, Any]) -> dict[str, Any]:
     """Extrae las métricas más relevantes para el feedback al LLM."""
+    screening = metrics.get("screening_evidence")
+    if isinstance(screening, dict):
+        safe_keys = ("eval_clean", "coverage_ppm", "entry_signal_count", "eligible")
+        return {key: screening[key] for key in safe_keys if key in screening}
     keys = [
         "total_trades", "total_pnl", "profit_factor", "win_rate",
         "max_drawdown_pct", "avg_trade", "sharpe_ratio", "sortino_ratio",
@@ -450,7 +454,7 @@ class StrategyIterator:
             for iteration in range(1, max_iter + 1):
 
                 # ── Check criterios de parada ANTES de la iteración ──────────────
-                stop = self._check_stop_criteria(
+                stop = await self._check_stop_criteria(
                     iteration, summary, consecutive_failures, no_improvement_count
                 )
                 if stop:
@@ -1076,6 +1080,17 @@ class StrategyIterator:
             # this the key is dropped here and the row defaults to LEGACY (gate bypass).
             "result_class": row.get("result_class") or "LEGACY",
         }
+
+        try:
+            fitness_json = row.get("fitness_json") or "{}"
+            fitness_payload = (
+                json.loads(fitness_json) if isinstance(fitness_json, str) else fitness_json
+            )
+            screening_evidence = fitness_payload.get("screening_evidence")
+            if isinstance(screening_evidence, dict):
+                metrics["screening_evidence"] = screening_evidence
+        except Exception:
+            pass
 
         try:
             _ff_raw = row.get("filter_failures") or "[]"
@@ -2739,7 +2754,7 @@ class StrategyIterator:
 
     # ── Criterios de parada ───────────────────────────────────────────────────
 
-    def _check_stop_criteria(
+    async def _check_stop_criteria(
         self,
         iteration: int,
         summary: LoopSummary,
@@ -2748,13 +2763,31 @@ class StrategyIterator:
     ) -> StopReason | None:
         """Verifica criterios de parada. Retorna StopReason si debe parar, None si continúa."""
 
-        # Target de estrategias aprobadas
+        # A milestone may stop only after its durable SCREENING rows include
+        # the requested number of distinct canonical YAML identities.
         if summary.passed_count >= self._cfg.target_passed:
-            logger.info(
-                "[StrategyIterator] Target alcanzado: %d/%d estrategias aprobadas",
-                summary.passed_count, self._cfg.target_passed,
-            )
-            return StopReason.TARGET_REACHED
+            milestone = await self._storage.get_milestone(self._run.run_id)
+            if milestone is not None:
+                distinct_yamls = await self._storage.count_distinct_canonical_screening_yamls(
+                    self._run.run_id
+                )
+                if distinct_yamls < self._cfg.target_passed:
+                    logger.info(
+                        "[StrategyIterator] Milestone needs %d distinct durable YAMLs; found %d",
+                        self._cfg.target_passed, distinct_yamls,
+                    )
+                else:
+                    logger.info(
+                        "[StrategyIterator] Target alcanzado: %d/%d estrategias aprobadas",
+                        summary.passed_count, self._cfg.target_passed,
+                    )
+                    return StopReason.TARGET_REACHED
+            else:
+                logger.info(
+                    "[StrategyIterator] Target alcanzado: %d/%d estrategias aprobadas",
+                    summary.passed_count, self._cfg.target_passed,
+                )
+                return StopReason.TARGET_REACHED
 
         # Presupuesto excedido
         if summary.total_cost_usd >= self._cfg.max_budget_usd:

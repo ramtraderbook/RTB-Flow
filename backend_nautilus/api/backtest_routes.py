@@ -30,6 +30,7 @@ Implementation notes:
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 import math
@@ -37,11 +38,12 @@ import os
 import re
 import subprocess
 import sys
+import threading
 import time
 import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Literal, Optional
+from typing import Any, Callable, Literal, Optional
 
 import yaml as _yaml
 
@@ -65,9 +67,20 @@ _NAUTILUS_PYTHON_WIN = str(_PROJECT_ROOT / ".venv-nautilus" / "Scripts" / "pytho
 _NAUTILUS_PYTHON_UNIX = str(_PROJECT_ROOT / ".venv-nautilus" / "bin" / "python")
 
 _STRATEGIES_DIR = _PROJECT_ROOT / "backend" / "signals" / "strategies"
-_DATA_DIR = _PROJECT_ROOT / "data"
-_RESULTS_DIR = _PROJECT_ROOT / "results"
-_LOGS_DIR = _PROJECT_ROOT / "logs"
+
+
+def resolve_runtime_paths(
+    *, data_root: str | None = None, results_root: str | None = None, logs_root: str | None = None
+) -> tuple[Path, Path, Path]:
+    """Resolve mutable runtime paths, allowing the vertical harness to isolate them."""
+    return (
+        Path(data_root or os.environ.get("RTB_NAUTILUS_DATA_ROOT") or _PROJECT_ROOT / "data"),
+        Path(results_root or os.environ.get("RTB_NAUTILUS_RESULTS_ROOT") or _PROJECT_ROOT / "results"),
+        Path(logs_root or os.environ.get("RTB_NAUTILUS_LOGS_ROOT") or _PROJECT_ROOT / "logs"),
+    )
+
+
+_DATA_DIR, _RESULTS_DIR, _LOGS_DIR = resolve_runtime_paths()
 _CLI_SCRIPT = _PROJECT_ROOT / "scripts" / "run_backtest_nautilus.py"
 
 _RUNS_MAX_KEEP = 30
@@ -395,6 +408,47 @@ def _read_log_tail(log_path: Path, max_bytes: int = _LOG_TAIL_BYTES) -> str:
     return data.decode("utf-8", errors="replace")
 
 
+async def _wait_for_process_exit(proc: Any) -> int:
+    """Keep the process watcher alive when ``asyncio.run`` cancels children.
+
+    CLI composition owns a short-lived event loop.  Its shutdown cancels the
+    watcher immediately after launch; shielding the blocking wait preserves
+    the real subprocess lifecycle so Fresh artifacts are finalized only after
+    the process has actually exited.
+    """
+    wait_task = asyncio.create_task(asyncio.to_thread(proc.wait))
+    try:
+        return int(await asyncio.shield(wait_task))
+    except asyncio.CancelledError:
+        return int(await wait_task)
+
+
+def _start_process_watcher(
+    proc: Any, on_exit: Callable[[int], None], *, name: str = "process-watcher"
+) -> threading.Thread:
+    """Watch and finalize a subprocess independently of an asyncio loop.
+
+    API servers own long-lived event loops, but CLI composition invokes this
+    route inside ``asyncio.run``.  A loop-owned task is cancelled as soon as
+    the route returns, and Python's bounded executor shutdown can abandon its
+    callback before a long backtest exits.  A non-daemon thread owns both the
+    blocking wait and completion callback, so the process cannot outlive its
+    durable finalization.
+    """
+
+    def _target() -> None:
+        try:
+            returncode = int(proc.wait())
+        except Exception:
+            logger.exception("Subprocess watcher failed while waiting")
+            returncode = -1
+        on_exit(returncode)
+
+    watcher = threading.Thread(target=_target, name=name, daemon=False)
+    watcher.start()
+    return watcher
+
+
 # ── YAML validation helper ─────────────────────────────────────────────────────
 
 def _validate_yaml_content_static(yaml_content: str) -> dict:
@@ -707,6 +761,7 @@ class RunBody(BaseModel):
     cancel_latency_ms: float = 0.0
     imbalance_warmup_days: int = 0
     parity_report: bool = False
+    expected_binding: Optional[dict[str, Any]] = None
 
 
 @router.post("/run")
@@ -723,6 +778,23 @@ async def run_backtest(body: RunBody, response: Response) -> dict:
     # Must provide exactly one of strategy or yaml_content
     has_strategy = bool(body.strategy and body.strategy.strip())
     has_yaml = bool(body.yaml_content and body.yaml_content.strip())
+
+    if body.expected_binding is not None:
+        from backend_nautilus.api.fresh_run_artifacts import (
+            validate_fresh_launch_binding,
+        )
+
+        try:
+            validate_fresh_launch_binding(
+                body.expected_binding,
+                date_from=body.date_from, date_to=body.date_to,
+                capital=body.capital, leverage=body.leverage,
+                slippage_pct=body.slippage_pct, fees_pct=body.fees_pct,
+                maker_fees_pct=body.maker_fees_pct, cache_mode=body.cache_mode,
+                execution_mode=body.execution_mode, planner_mode=body.planner_mode,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     if not has_strategy and not has_yaml:
         raise HTTPException(
@@ -848,8 +920,52 @@ async def run_backtest(body: RunBody, response: Response) -> dict:
             "will be execution-cost-blind"
         )
 
-    # Create run
-    run_id = f"naut_{int(time.time())}_{uuid.uuid4().hex[:6]}"
+    # A coordinator-sealed dispatch identity makes the external spawn
+    # idempotent across the post-spawn/pre-record crash window. Legacy/manual
+    # runs retain their random identity.
+    dispatch_id = (
+        body.expected_binding.get("dispatch_id")
+        if body.expected_binding is not None
+        else None
+    )
+    if dispatch_id is not None:
+        if not isinstance(dispatch_id, str) or re.fullmatch(
+            r"dispatch_[0-9a-f]{32}", dispatch_id
+        ) is None:
+            raise HTTPException(status_code=400, detail="invalid Fresh dispatch identity")
+        run_id = f"naut_{dispatch_id}"
+        from backend_nautilus.api.fresh_run_artifacts import (
+            FreshDispatchOrphaned,
+            _pid_is_alive,
+            recover_fresh_dispatch,
+        )
+
+        active = _RUNS.get(run_id)
+        try:
+            if active is not None:
+                recovered = recover_fresh_dispatch(
+                    _RESULTS_DIR / "fresh-artifacts",
+                    run_id,
+                        body.expected_binding,
+                        pid_is_alive=lambda pid: bool(
+                            active.proc and (pid == 0 or active.proc.pid == pid)
+                        ) or _pid_is_alive(pid),
+                )
+            else:
+                recovered = recover_fresh_dispatch(
+                    _RESULTS_DIR / "fresh-artifacts", run_id, body.expected_binding
+                )
+        except FreshDispatchOrphaned as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        if recovered is not None:
+            if active is not None:
+                status = active.to_status_dict()
+            else:
+                status = {"run_id": run_id, "status": "running", "recovered": True}
+            status["fresh_artifact_dir"] = recovered["artifact_dir"]
+            return status
+    else:
+        run_id = f"naut_{int(time.time())}_{uuid.uuid4().hex[:6]}"
     run = _BacktestRun(
         run_id=run_id,
         strategy=strategy_name,
@@ -902,6 +1018,7 @@ async def run_backtest(body: RunBody, response: Response) -> dict:
         "--maker-fees-pct", str(body.maker_fees_pct),
         "--execution-mode", body.execution_mode,
         "--planner-mode", body.planner_mode,
+        "--data-dir", str(_DATA_DIR),
         "--output", str(run.out_dir),
         "--progress",
     ]
@@ -930,6 +1047,24 @@ async def run_backtest(body: RunBody, response: Response) -> dict:
         cmd.append("--parity-report")
     env = {**os.environ, "PYTHONIOENCODING": "utf-8"}
 
+    fresh_artifact_dir = None
+    fresh_started_at_ns = time.time_ns()
+    if body.expected_binding is not None:
+        from backend_nautilus.api.fresh_run_artifacts import prepare_fresh_artifacts
+
+        fresh_artifact_dir = prepare_fresh_artifacts(
+            result_root=_RESULTS_DIR / "fresh-artifacts",
+            nautilus_run_id=run_id,
+            expected_binding=body.expected_binding,
+            yaml_content=body.yaml_content or "",
+            argv=cmd,
+            process_identity={"pid": 0, "started_at_ns": fresh_started_at_ns},
+        )
+        env["RTB_FRESH_ARTIFACT_DIR"] = str(fresh_artifact_dir)
+        env["RTB_FRESH_STARTED_AT_NS"] = str(fresh_started_at_ns)
+        if body.expected_binding.get("purpose") == "BOUNDED_EXECUTABILITY_FIDELITY":
+            env["RTB_FRESH_GENERATION_ID"] = str(body.expected_binding["generation_id"])
+
     try:
         fh = open(run.log_path, "w", encoding="utf-8", buffering=1)
         proc = subprocess.Popen(
@@ -941,6 +1076,10 @@ async def run_backtest(body: RunBody, response: Response) -> dict:
             creationflags=(subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0),
         )
     except Exception as exc:
+        if fresh_artifact_dir is not None:
+            from backend_nautilus.api.fresh_run_artifacts import mark_fresh_launch_failed
+
+            mark_fresh_launch_failed(fresh_artifact_dir, error=str(exc))
         run.status = "error"
         run.status_message = "Failed"
         run.error_msg = f"Failed to launch subprocess: {exc}"
@@ -954,10 +1093,10 @@ async def run_backtest(body: RunBody, response: Response) -> dict:
 
     total_days = len(available_days)
 
-    # Async watcher
-    async def _watch() -> None:
+    # The watcher cannot be owned by the current asyncio loop: this route is
+    # also composed by short-lived ``asyncio.run`` CLIs.
+    def _watch(rc: int) -> None:
         try:
-            rc = await asyncio.to_thread(proc.wait)
             run.finished_at = time.time()
             if run.status == "cancelled":
                 run.status_message = "Cancelled"
@@ -985,12 +1124,45 @@ async def run_backtest(body: RunBody, response: Response) -> dict:
             run.error_msg = str(exc)
             run.finished_at = time.time()
         finally:
+            completion_path = (
+                Path(fresh_artifact_dir) / "completion.json"
+                if fresh_artifact_dir is not None
+                else None
+            )
+            if fresh_artifact_dir is not None and not completion_path.is_file():
+                from backend_nautilus.api.fresh_run_artifacts import (
+                    finalize_fresh_artifacts,
+                )
+
+                metrics: dict[str, Any] = {}
+                try:
+                    metrics = json.loads((run.out_dir / "metrics.json").read_text(encoding="utf-8"))
+                except Exception:
+                    metrics = {"result_class": "ERROR", "artifact_error": "metrics unavailable"}
+                fidelity_path = Path(os.environ.get(
+                    "RTB_FIDELITY_GATES_SUMMARY", _PROJECT_ROOT / "fidelity_gates_summary.json"
+                ))
+                fidelity_hash = (
+                    hashlib.sha256(fidelity_path.read_bytes()).hexdigest()
+                    if fidelity_path.is_file() else ""
+                )
+                expected_hash = str(body.expected_binding.get("fidelity_gate_sha256", ""))
+                finalize_fresh_artifacts(
+                    fresh_artifact_dir,
+                    status="done" if run.status == "done" else run.status,
+                    metrics=metrics,
+                    fidelity_gate={
+                        "sha256": fidelity_hash,
+                        "status": "passed" if fidelity_hash == expected_hash else "failed",
+                    },
+                    process_identity={"pid": proc.pid, "started_at_ns": fresh_started_at_ns},
+                )
             try:
                 fh.close()
             except Exception:
                 pass
 
-    asyncio.create_task(_watch(), name=f"nautilus-watch-{run_id}")
+    _start_process_watcher(proc, _watch, name=f"nautilus-watch-{run_id}")
 
     logger.info(
         "Nautilus backtest run %s started: strategy=%s inline=%s %s→%s pid=%s",
@@ -1000,6 +1172,8 @@ async def run_backtest(body: RunBody, response: Response) -> dict:
         logger.warning("Nautilus backtest run %s: %s", run_id, _w)
 
     status_dict = run.to_status_dict()
+    if fresh_artifact_dir is not None:
+        status_dict["fresh_artifact_dir"] = str(fresh_artifact_dir)
     status_dict["available_days"] = available_days
     if cache_warnings:
         status_dict["warnings"] = cache_warnings

@@ -1,5 +1,5 @@
 import { useState, useEffect, useRef } from 'react'
-import { useGeneratorStore } from '../../hooks/useGenerator'
+import { orderMilestoneResults, useGeneratorStore } from '../../hooks/useGenerator'
 import { formatNumber } from '../../utils/format'
 import { fmtRatio, pfColor, isLiquidated } from '../../utils/metricFormat'
 import DetailPanel from './DetailPanel'
@@ -240,7 +240,7 @@ export default function ResultsTable() {
   }, [expandedId])
 
   // Ordenar
-  const sorted = [...rawData].sort((a, b) => {
+  const sorted = runType === 'milestone' ? orderMilestoneResults(rawData) : [...rawData].sort((a, b) => {
     const va = a[sortKey] ?? 0
     const vb = b[sortKey] ?? 0
     if (typeof va === 'string') return sortDir === 'asc' ? va.localeCompare(vb) : vb.localeCompare(va)
@@ -495,7 +495,7 @@ export default function ResultsTable() {
       {/* Batch top-N validation: validate the best SCREENING candidates (current sort
           order) with fresh Replay Nautilus, sequentially. Only shown when there are
           SCREENING rows and a run is loaded. */}
-      {selectedRunId && screeningCount > 0 && (
+      {runType !== 'milestone' && selectedRunId && screeningCount > 0 && (
         <div
           data-testid="batch-validate-row"
           style={{
@@ -748,7 +748,7 @@ export default function ResultsTable() {
                       >
                         YAML
                       </button>
-                       <button
+                       {runType !== 'milestone' && <button
                          style={S.btn(
                            confirmSaveId === s.id ? '#fbbf24'
                            : savingId === s.id ? '#6b7280'
@@ -761,7 +761,7 @@ export default function ResultsTable() {
                          {savingId === s.id ? '...'
                            : confirmSaveId === s.id ? 'Confirmar'
                            : 'Save'}
-                       </button>
+                       </button>}
                        <button
                          style={S.btn('#a78bfa')}
                          onClick={() => setTradesPanel({ id: s.id, name: s.strategy_name })}
@@ -769,7 +769,7 @@ export default function ResultsTable() {
                        >
                          Trades
                        </button>
-                       {s.result_class === 'SCREENING' && (
+                       {runType !== 'milestone' && s.result_class === 'SCREENING' && (
                          <button
                            style={S.btn(promotingId === s.id ? '#6b7280' : '#22d3ee')}
                            onClick={(e) => { e.stopPropagation(); handlePromoteFresh(s) }}

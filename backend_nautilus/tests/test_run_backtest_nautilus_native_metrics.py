@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import json
+import sys
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
 from backend_nautilus.backtest.metrics import BacktestMetrics
@@ -11,9 +14,72 @@ from scripts.run_backtest_nautilus import (
     _annotate_native_execution_metrics,
     _annotate_parity_report,
     _apply_parity_report_override,
+    _compat_baseline_env,
+    _fidelity_summary_path,
     _augment_native_metrics,
     _compare_parity_metrics,
+    get_gate_status,
 )
+
+
+def test_compat_parity_baseline_does_not_inherit_fresh_checkpoint_writer_env() -> None:
+    env = _compat_baseline_env({
+        "PATH": "kept",
+        "RTB_FRESH_ARTIFACT_DIR": "shared-artifact",
+        "RTB_FRESH_GENERATION_ID": "freshgen_1",
+        "RTB_FRESH_STARTED_AT_NS": "123456789",
+    })
+
+    assert env == {"PATH": "kept"}
+
+
+def test_parity_report_override_native_mode_baseline_failure_is_blocked() -> None:
+    """A requested parity baseline that did not run cannot authorize VALIDATED."""
+    metrics = {
+        "result_class": RESULT_VALIDATED,
+        "parity_report": {"status": "baseline_failed"},
+    }
+
+    _apply_parity_report_override(
+        metrics,
+        execution_mode="nautilus_trade_fill",
+        parity_report_requested=True,
+    )
+
+    assert metrics["result_class"] == RESULT_BLOCKED
+
+
+def test_native_runner_uses_sealed_fidelity_summary_override(tmp_path) -> None:
+    sealed = tmp_path / "sealed-fidelity.json"
+
+    assert _fidelity_summary_path("project", {"RTB_FIDELITY_GATES_SUMMARY": str(sealed)}) == str(sealed)
+
+
+def test_fidelity_summary_rejects_future_or_unmatched_environment(tmp_path) -> None:
+    """Only a past gate summary from this interpreter may authorize fidelity."""
+    summary = tmp_path / "fidelity-summary.json"
+    base = {
+        "gate_status": "passed",
+        "nautilus_trader_available": True,
+        "python_executable": sys.executable,
+        "generated_at_utc": datetime.now(timezone.utc).isoformat(),
+    }
+    summary.write_text(json.dumps(base), encoding="utf-8")
+    assert get_gate_status(summary)["gate_status"] == "passed"
+
+    summary.write_text(
+        json.dumps(base | {
+            "generated_at_utc": (datetime.now(timezone.utc) + timedelta(minutes=1)).isoformat()
+        }),
+        encoding="utf-8",
+    )
+    assert get_gate_status(summary)["gate_status"] == "untested"
+
+    summary.write_text(
+        json.dumps(base | {"python_executable": "C:/unexpected/python.exe"}),
+        encoding="utf-8",
+    )
+    assert get_gate_status(summary)["gate_status"] == "untested"
 
 
 def test_native_execution_metrics_include_event_ledger_counts() -> None:
@@ -114,14 +180,64 @@ def test_parity_report_override_compat_mode_never_blocked() -> None:
     )
 
 
-def test_parity_report_override_native_mode_structural_failure_is_blocked() -> None:
-    """FIX A: native runs with a non-pass structural parity status MUST become BLOCKED.
+def test_parity_report_override_native_mode_warning_keeps_validated() -> None:
+    """Native-vs-compat warning is informational and must not demote VALIDATED.
 
-    When execution_mode is 'nautilus_trade_fill' and parity_report.status is
-    something other than None / 'pass' / 'baseline_failed', the result must be
-    demoted to BLOCKED.
+    Real 7-day Fresh runs emit parity_report.status='warning' when win_rate
+    diverges within the by-design fill-model gap (native vs compat). That
+    warning must not set result_class BLOCKED, or a PID-consistent Fresh
+    receipt cannot reach VALIDATED.
     """
-    for bad_status in ("warning", "native_metrics_recorded_no_compat_rerun", "error"):
+    metrics = {
+        "result_class": RESULT_VALIDATED,
+        "parity_report": {
+            "status": "warning",
+            "checks": {
+                "win_rate": {"native": 25.0, "compat": 21.9, "ok": False},
+                "total_pnl": {"informational_only": True},
+                "total_fees": {"informational_only": True},
+            },
+        },
+    }
+
+    _apply_parity_report_override(
+        metrics,
+        execution_mode="nautilus_trade_fill",
+        parity_report_requested=True,
+    )
+
+    assert metrics["result_class"] == RESULT_VALIDATED
+    assert metrics["parity_report"]["status"] == "warning"
+
+
+def test_parity_report_override_native_zero_trade_warning_keeps_validated() -> None:
+    """Zero-trade parity is warning/inconclusive, not a BLOCKED demotion."""
+    metrics = {
+        "result_class": RESULT_VALIDATED,
+        "parity_report": {
+            "status": "warning",
+            "checks": {
+                "execution_observed": {"native": 0, "compat": 0, "ok": False},
+            },
+        },
+    }
+
+    _apply_parity_report_override(
+        metrics,
+        execution_mode="nautilus_trade_fill",
+        parity_report_requested=True,
+    )
+
+    assert metrics["result_class"] == RESULT_VALIDATED
+
+
+def test_parity_report_override_native_mode_structural_failure_is_blocked() -> None:
+    """Native runs with a true structural parity failure MUST become BLOCKED.
+
+    status 'error' and incomplete comparison ('native_metrics_recorded_no_compat_rerun')
+    remain demotions. status 'warning' is covered separately and must stay VALIDATED.
+    """
+    for bad_status in ("error", "native_metrics_recorded_no_compat_rerun"):
         metrics = {
             "result_class": RESULT_VALIDATED,
             "parity_report": {"status": bad_status},
@@ -158,6 +274,45 @@ def test_compare_parity_metrics_warns_outside_tolerances() -> None:
 
     assert report["status"] == "warning"
     assert report["checks"]["trade_count"]["ok"] is False
+
+
+def test_zero_trade_parity_is_not_vacuous() -> None:
+    report = _compare_parity_metrics(
+        native_metrics={"total_trades": 0, "total_pnl": 0.0, "win_rate": 0.0, "total_fees": 0.0},
+        compat_metrics={"total_trades": 0, "total_pnl": 0.0, "win_rate": 0.0, "total_fees": 0.0},
+    )
+
+    assert report["status"] == "warning"
+    assert report["checks"]["execution_observed"]["ok"] is False
+
+
+def test_baseline_infrastructure_failure_is_blocked_not_candidate_rejection() -> None:
+    metrics = {
+        "result_class": RESULT_VALIDATED,
+        "parity_report": {"status": "baseline_failed"},
+    }
+
+    _apply_parity_report_override(
+        metrics,
+        execution_mode="nautilus_trade_fill",
+        parity_report_requested=True,
+    )
+
+    assert metrics["result_class"] == RESULT_BLOCKED
+    assert metrics["parity_report"]["classification"] == "infrastructure_blocked"
+
+
+def test_production_fee_and_pnl_divergence_are_informational_only() -> None:
+    report = _compare_parity_metrics(
+        native_metrics={"total_trades": 6, "total_pnl": -0.01, "win_rate": 50.0, "total_fees": 1.25},
+        compat_metrics={"total_trades": 6, "total_pnl": -9.0, "win_rate": 50.0, "total_fees": 9.0},
+    )
+
+    assert report["status"] == "pass"
+    assert report["checks"]["total_fees"]["ok"] is False
+    assert report["checks"]["total_fees"]["informational_only"] is True
+    assert report["checks"]["total_pnl"]["ok"] is False
+    assert report["checks"]["total_pnl"]["informational_only"] is True
 
 
 def test_production_compare_parity_metrics_tiny_n1_fails() -> None:

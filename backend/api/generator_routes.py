@@ -20,7 +20,7 @@ import sys
 import time
 import uuid
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import APIRouter, HTTPException, Query
 from fastapi.responses import PlainTextResponse
@@ -163,14 +163,45 @@ def _sanitize_inf_metrics(strategy: dict) -> dict:
 _engine: Any | None = None      # GeneratorEngine
 _storage: Any | None = None     # GeneratorStorage
 _ws_manager: Any | None = None  # ConnectionManager
+_milestone_coordinator: Any | None = None
 
 
 def set_generator_components(engine: Any, storage: Any, ws_manager: Any) -> None:
     """Inyecta engine, storage y ws_manager desde main.py."""
-    global _engine, _storage, _ws_manager
+    global _engine, _storage, _ws_manager, _milestone_coordinator
     _engine = engine
     _storage = storage
     _ws_manager = ws_manager
+    try:
+        from backend.generator.milestone_runtime import build_productive_coordinator
+
+        _milestone_coordinator = build_productive_coordinator(
+            storage, Path(__file__).resolve().parents[2]
+        )
+    except RuntimeError as exc:
+        _milestone_coordinator = None
+        logger.warning("Screening milestone fresh validation unavailable: %s", exc)
+
+
+async def run_milestone_recovery_pass(owner: str = "api-recovery") -> list[dict[str, Any]]:
+    if _milestone_coordinator is None or _storage is None:
+        return []
+    from backend.generator.milestone_runtime import advance_owned_milestone
+
+    recovered = []
+    for run_id in await _storage.list_nonterminal_milestones():
+        try:
+            recovered.append(await advance_owned_milestone(
+                _milestone_coordinator, _storage, run_id, owner
+            ))
+        except Exception as exc:
+            logger.error("Milestone recovery failed for %s: %s", run_id, exc)
+    return recovered
+
+
+def _idempotent_run_type(*, screening_milestone: bool) -> str:
+    """Keep an idempotent response in the durable run's API vocabulary."""
+    return "milestone" if screening_milestone else "llm"
 
 
 def _get_engine():
@@ -386,6 +417,44 @@ class LLMRunBody(_StrictLLMBody):
         if not normalized:
             raise ValueError("strategy_brief must contain non-whitespace text")
         return normalized
+
+
+class MilestoneRunBody(_StrictLLMBody):
+    """Server-owned admission body for the bounded screening milestone."""
+
+    strategy_brief: str = Field(min_length=1, max_length=STRATEGY_BRIEF_MAX_LENGTH)
+    run_config: LLMRunConfigBody = Field(default_factory=LLMRunConfigBody)
+    designer: LLMDesignerConfigBody = Field(default_factory=LLMDesignerConfigBody)
+    use_nautilus: Literal[True] = True
+
+    @field_validator("strategy_brief")
+    @classmethod
+    def _require_instruction(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("strategy_brief must contain non-whitespace text")
+        return value
+
+    @model_validator(mode="after")
+    def _require_productive_screening(self) -> "MilestoneRunBody":
+        if self.designer.dry_run:
+            raise ValueError("dry_run cannot produce screening evidence")
+        return self
+
+
+def _build_milestone_request(
+    body: MilestoneRunBody, run_id: str
+) -> tuple[StrategyRequest, Any]:
+    """Assemble the authoritative request without trusting client interpretation."""
+
+    from backend.generator.request_assembler import assemble_strategy_request
+
+    run_config = _build_llm_run_config(body, run_id)
+    request = assemble_strategy_request(
+        run_id=run_id,
+        strategy_brief=body.strategy_brief,
+        run_config=run_config,
+    )
+    return request, run_config
 
 
 class LLMStopBody(BaseModel):
@@ -681,6 +750,11 @@ def _get_nautilus_venv_python() -> str:
     return venv_path
 
 
+def _resolve_llm_logs_root() -> str:
+    """Honor the isolated runtime log root when a generator worker is hosted."""
+    return os.environ.get("RTB_LLM_LOGS_ROOT", os.path.join(os.getcwd(), "logs"))
+
+
 def _launch_nautilus_worker(
     venv_python: str, run_id: str, db_path: str
 ) -> tuple[subprocess.Popen, str]:
@@ -692,7 +766,7 @@ def _launch_nautilus_worker(
         venv_python, "-m", "backend_nautilus.generator.nautilus_batch_worker",
         run_id, "--db-path", db_path,
     ]
-    logs_dir = os.path.join(os.getcwd(), "logs")
+    logs_dir = _resolve_llm_logs_root()
     os.makedirs(logs_dir, exist_ok=True)
     log_path = os.path.join(logs_dir, f"nautilus_worker_{run_id}.log")
     try:
@@ -2078,7 +2152,25 @@ async def start_llm_run(body: LLMRunBody) -> dict:
         return await _start_llm_run_locked(body)
 
 
-async def _start_llm_run_locked(body: LLMRunBody) -> dict:
+@router.post("/llm/milestones")
+async def start_screening_milestone(body: MilestoneRunBody) -> dict:
+    """Start the server-owned workflow whose terminal boundary is VALIDATED."""
+
+    if _milestone_coordinator is None:
+        raise HTTPException(
+            status_code=503,
+            detail=(
+                "Fresh validation is not configured; set RTB_FIDELITY_GATES_SUMMARY "
+                "to an existing fidelity summary before starting a milestone"
+            ),
+        )
+    async with _llm_start_lock:
+        return await _start_llm_run_locked(body, screening_milestone=True)
+
+
+async def _start_llm_run_locked(
+    body: LLMRunBody | MilestoneRunBody, *, screening_milestone: bool = False
+) -> dict:
     """Inicia un run LLM autónomo en un subprocess separado.
 
     El proceso pesado (backtest + LLM loop) corre fuera del event loop
@@ -2090,9 +2182,10 @@ async def _start_llm_run_locked(body: LLMRunBody) -> dict:
 
     from backend.generator.storage import StrategyIntentConflictError
     storage = _get_storage()
-    if body.strategy_request is not None:
+    supplied_request = getattr(body, "strategy_request", None)
+    if supplied_request is not None:
         try:
-            prior = await storage.find_idempotent_request(body.strategy_request)
+            prior = await storage.find_idempotent_request(supplied_request)
         except StrategyIntentConflictError as exc:
             raise HTTPException(status_code=409, detail=str(exc))
 
@@ -2110,7 +2203,7 @@ async def _start_llm_run_locked(body: LLMRunBody) -> dict:
             _current_task = None
 
     if _current_run_id is not None and (
-        body.strategy_request is None or prior is None or prior[0] != _current_run_id
+        supplied_request is None or prior is None or prior[0] != _current_run_id
     ):
         raise HTTPException(
             status_code=409,
@@ -2118,7 +2211,7 @@ async def _start_llm_run_locked(body: LLMRunBody) -> dict:
         )
 
     _reject_legacy_engine_or_400(
-        body.use_nautilus if body.strategy_request is None else True
+        body.use_nautilus if supplied_request is None else True
     )
 
     engine = _get_engine()
@@ -2132,8 +2225,17 @@ async def _start_llm_run_locked(body: LLMRunBody) -> dict:
         raise HTTPException(status_code=400, detail=f"Configuración inválida: {exc}")
 
     intent = None
-    if body.strategy_request is not None:
-        request = body.strategy_request
+    request = supplied_request
+    if screening_milestone:
+        from backend.generator.request_assembler import assemble_strategy_request
+
+        request = assemble_strategy_request(
+            run_id=run_id,
+            strategy_brief=body.strategy_brief,
+            run_config=run_config,
+        )
+        designer_config.target_passed = max(2, designer_config.target_passed)
+    if request is not None:
         if request.mode == "automatic" and request.ambiguities:
             raise HTTPException(
                 status_code=409,
@@ -2244,10 +2346,13 @@ async def _start_llm_run_locked(body: LLMRunBody) -> dict:
             "max_context_turns": designer_config.max_context_turns,
         }
         if intent is not None:
-            admitted_run_id, request_id, created = await storage.admit_request_aware_llm_run(
-                run_config,
-                intent,
-                {"designer": designer_dict, "use_nautilus": body.use_nautilus},
+            admission = (
+                storage.admit_screening_milestone
+                if screening_milestone
+                else storage.admit_request_aware_llm_run
+            )
+            admitted_run_id, request_id, created = await admission(
+                run_config, intent, {"designer": designer_dict, "use_nautilus": body.use_nautilus}
             )
             if not created:
                 existing = await storage.get_llm_run_config(admitted_run_id)
@@ -2256,7 +2361,10 @@ async def _start_llm_run_locked(body: LLMRunBody) -> dict:
                 if not resumable or unresolved:
                     return {
                         "run_id": admitted_run_id, "request_id": request_id,
-                        "status": existing.status, "run_type": "llm",
+                        "status": existing.status,
+                        "run_type": _idempotent_run_type(
+                            screening_milestone=screening_milestone
+                        ),
                         "idempotent_replay": True,
                     }
                 # A staged reservation has intentionally not been preflighted yet.
@@ -2300,7 +2408,9 @@ async def _start_llm_run_locked(body: LLMRunBody) -> dict:
             "run_id": run_id,
             "request_id": intent.request_id,
             "status": "staged",
-            "run_type": "llm",
+            "run_type": _idempotent_run_type(
+                screening_milestone=screening_milestone
+            ),
             "idempotent_replay": False,
         }
     # ── Lanzar worker en subprocess separado ──────────────────────────────────
@@ -2317,7 +2427,7 @@ async def _start_llm_run_locked(body: LLMRunBody) -> dict:
 
     # Redirigir stdout/stderr del worker a un archivo de log dedicado.
     # Esto evita que los logs del backtest/LLM contaminen la consola del backend.
-    logs_dir = os.path.join(os.getcwd(), "logs")
+    logs_dir = _resolve_llm_logs_root()
     os.makedirs(logs_dir, exist_ok=True)
     worker_log_path = os.path.join(logs_dir, f"llm_worker_{run_id}.log")
 
@@ -2360,6 +2470,8 @@ async def _start_llm_run_locked(body: LLMRunBody) -> dict:
         try:
             # asyncio.to_thread no bloquea el event loop
             ret = await asyncio.to_thread(proc.wait)
+            if screening_milestone:
+                await run_milestone_recovery_pass(owner=f"worker-watch:{run_id}")
             logger.info("Worker subprocess terminó — run_id=%s returncode=%s", run_id, ret)
             if _ws_manager:
                 try:
@@ -2370,7 +2482,9 @@ async def _start_llm_run_locked(body: LLMRunBody) -> dict:
                             _ws_manager.send_generator_progress({
                                 "run_id": run_id,
                                 "status": rc.status,
-                                "run_type": "llm",
+                                "run_type": _idempotent_run_type(
+                                    screening_milestone=screening_milestone
+                                ),
                                 "passed": rc.passed_count,
                                 "failed": rc.failed_count,
                                 "best_fitness": rc.best_fitness,
@@ -2405,12 +2519,86 @@ async def _start_llm_run_locked(body: LLMRunBody) -> dict:
         "run_id": run_id,
         **({"request_id": intent.request_id} if intent is not None else {}),
         "status": "started",
-        "run_type": "llm",
+        "run_type": "milestone" if screening_milestone else "llm",
+        "milestone_state": "GENERATING" if screening_milestone else None,
         "max_iterations": run_config.max_iterations,
         "direction": run_config.direction,
         "backtest_mode": run_config.backtest_mode,
         "subprocess_pid": proc.pid,
     }
+
+
+@router.get("/llm/milestones/{run_id}")
+async def get_screening_milestone(run_id: str) -> dict:
+    storage = _get_storage()
+    milestone = await storage.get_milestone(run_id)
+    if milestone is None:
+        raise HTTPException(status_code=404, detail="screening milestone not found")
+    shortlist = await storage.get_shortlist(run_id)
+    candidate = await storage.get_validated_candidate(run_id)
+    validated_strategy_id = int(candidate["strategy_id"]) if candidate is not None else None
+    projected_shortlist = []
+    for item in shortlist:
+        projected = dict(item)
+        projected["id"] = int(item["strategy_id"])
+        projected["canonical_yaml_sha256"] = item["yaml_sha256"]
+        projected["result_class"] = (
+            "VALIDATED"
+            if validated_strategy_id == int(item["strategy_id"])
+            else "SCREENING"
+        )
+        projected_shortlist.append(projected)
+    if candidate is not None:
+        selected = next(
+            (
+                item
+                for item in projected_shortlist
+                if int(item["strategy_id"]) == validated_strategy_id
+            ),
+            None,
+        )
+        if selected is not None:
+            candidate = {
+                **candidate,
+                "strategy_name": selected["strategy_name"],
+                "canonical_yaml_sha256": selected["canonical_yaml_sha256"],
+            }
+    return {
+        **milestone,
+        "shortlist": projected_shortlist,
+        "attempts": await storage.get_validation_attempts(run_id),
+        "candidate": candidate,
+        "downstream_calls": 0,
+    }
+
+
+@router.get("/llm/milestones/{run_id}/validated-export")
+async def get_validated_candidate_export(run_id: str) -> dict:
+    """Read-only, content-bound handoff; this endpoint performs no downstream action."""
+    from backend.generator.storage import ValidatedCandidateExportError
+
+    try:
+        value = await _get_storage().get_validated_candidate_export(run_id)
+    except ValidatedCandidateExportError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    if value is None:
+        raise HTTPException(status_code=404, detail="validated candidate not found")
+    return value | {"downstream_calls": 0}
+
+
+@router.post("/llm/milestones/{run_id}/actions/{action}")
+async def reject_milestone_downstream_action(run_id: str, action: str) -> dict:
+    from backend.generator.milestone_coordinator import (
+        DownstreamTransitionRejected,
+        MilestoneCoordinator,
+    )
+
+    coordinator = MilestoneCoordinator(_get_storage(), launcher=None, verifier=None)
+    try:
+        await coordinator.reject_downstream_transition(run_id, action)
+    except DownstreamTransitionRejected as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    raise HTTPException(status_code=400, detail="unknown milestone action")
 
 
 @router.post("/llm/runs/{run_id}/stop")
@@ -2655,7 +2843,19 @@ async def get_active_llm_run() -> dict:
     Response: { active: bool, run_id: str | null, status: str | null }
     """
     # Sin run en memoria → idle seguro
-    if _current_run_id is None or not _current_run_id.startswith("llm_"):
+    if _current_run_id is None:
+        if _storage is not None:
+            latest = await _storage.get_latest_milestone()
+            if latest is not None:
+                return {
+                    "active": False,
+                    "run_id": latest["run_id"],
+                    "status": latest["state"],
+                    "run_type": "milestone",
+                    "milestone_state": latest["state"],
+                }
+        return {"active": False, "run_id": None, "status": None}
+    if not _current_run_id.startswith("llm_"):
         return {"active": False, "run_id": None, "status": None}
 
     # Verificar proceso subprocess
@@ -2663,6 +2863,15 @@ async def get_active_llm_run() -> dict:
         ret = _current_process.poll()
         if ret is not None:
             # Proceso terminó pero el watcher aún no limpió el estado
+            milestone = await _get_storage().get_milestone(_current_run_id)
+            if milestone is not None:
+                return {
+                    "active": False,
+                    "run_id": milestone["run_id"],
+                    "status": milestone["state"],
+                    "run_type": "milestone",
+                    "milestone_state": milestone["state"],
+                }
             return {"active": False, "run_id": _current_run_id, "status": "completed"}
         # Proceso sigue vivo
         try:
@@ -2670,7 +2879,11 @@ async def get_active_llm_run() -> dict:
             status = "paused" if bool(control_flags.get("pause_requested")) else "in_progress"
         except Exception:
             status = "in_progress"
-        return {"active": True, "run_id": _current_run_id, "status": status}
+        milestone = await _get_storage().get_milestone(_current_run_id)
+        return {
+            "active": True, "run_id": _current_run_id, "status": status,
+            "run_type": "milestone" if milestone is not None else "llm",
+        }
 
     # Fallback: verificar task asyncio (modo in-process legacy)
     task_alive = _current_task is not None and not _current_task.done()

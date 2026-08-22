@@ -1,6 +1,12 @@
 import { describe, expect, it } from 'vitest'
 
-import { buildLLMRunBody, DEFAULT_CONFIG } from './useGenerator'
+import {
+  buildLLMRunBody,
+  DEFAULT_CONFIG,
+  LLM_MILESTONE_ENDPOINT,
+  orderMilestoneResults,
+  projectMilestoneResults,
+} from './useGenerator'
 
 
 describe('LLM run request contract', () => {
@@ -16,6 +22,46 @@ describe('LLM run request contract', () => {
     expect(body.designer).not.toHaveProperty('patience')
   })
 
+  it('uses the server-owned milestone and preserves its durable rank', () => {
+    expect(LLM_MILESTONE_ENDPOINT).toBe('/llm/milestones')
+    const rows = [
+      { rank: 2, fitness_score: 999, strategy_name: 'b' },
+      { rank: 1, fitness_score: -999, strategy_name: 'a' },
+    ]
+    expect(orderMilestoneResults(rows).map((row) => row.strategy_name)).toEqual(['a', 'b'])
+  })
+
+  it('projects content-bound milestone rows without legacy financial authority', () => {
+    const rows = projectMilestoneResults([
+      {
+        rank: 2,
+        strategy_id: 8,
+        strategy_name: 'candidate-b',
+        canonical_yaml_sha256: 'b'.repeat(64),
+        result_class: 'SCREENING',
+        fitness_score: 999,
+        metrics: { total_pnl: 999 },
+      },
+      {
+        rank: 1,
+        strategy_id: 7,
+        strategy_name: 'candidate-a',
+        canonical_yaml_sha256: 'a'.repeat(64),
+        result_class: 'VALIDATED',
+      },
+    ])
+
+    expect(rows.map((row) => row.strategy_name)).toEqual(['candidate-a', 'candidate-b'])
+    expect(rows[0]).toMatchObject({
+      id: 7,
+      rank: 1,
+      canonical_yaml_sha256: 'a'.repeat(64),
+      result_class: 'VALIDATED',
+    })
+    expect(rows[0]).not.toHaveProperty('fitness_score')
+    expect(rows[0]).not.toHaveProperty('metrics')
+  })
+
   it('preserves a different valid brief instead of substituting a default', () => {
     const config = structuredClone(DEFAULT_CONFIG)
     config.llm.strategy_brief = 'Trade long continuation from weekly VWAP support.'
@@ -23,5 +69,11 @@ describe('LLM run request contract', () => {
     expect(buildLLMRunBody(config).strategy_brief).toBe(
       'Trade long continuation from weekly VWAP support.',
     )
+  })
+
+  it('does not rewrite the original natural-language instruction', () => {
+    const config = structuredClone(DEFAULT_CONFIG)
+    config.llm.strategy_brief = '  Keep this spacing\nand newline  '
+    expect(buildLLMRunBody(config).strategy_brief).toBe('  Keep this spacing\nand newline  ')
   })
 })

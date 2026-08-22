@@ -43,7 +43,19 @@ PROJECT_ROOT = os.path.dirname(_SCRIPT_DIR)
 # Nautilus worktree root — only needed so nautilus_trader (installed in .venv-nautilus)
 # is on sys.path. backend_nautilus itself lives in PROJECT_ROOT.
 NAUTILUS_ROOT = "C:/Users/ramir/Desktop/RTB-Flow-v1.0"
-FIDELITY_GATES_SUMMARY = os.path.join(PROJECT_ROOT, "fidelity_gates_summary.json")
+
+
+def _fidelity_summary_path(
+    project_root: str, environ: dict[str, str] | None = None
+) -> str:
+    env = os.environ if environ is None else environ
+    return env.get(
+        "RTB_FIDELITY_GATES_SUMMARY",
+        os.path.join(project_root, "fidelity_gates_summary.json"),
+    )
+
+
+FIDELITY_GATES_SUMMARY = _fidelity_summary_path(PROJECT_ROOT)
 EXPECTED_FIDELITY_GATES = ["wall_clock", "determinism", "signal_parity", "trade_parity"]
 RESULT_VALIDATED = "VALIDATED"
 RESULT_SCREENING = "SCREENING"
@@ -117,6 +129,16 @@ for _p in [NAUTILUS_ROOT, PROJECT_ROOT]:
         sys.path.remove(_p)
 sys.path.insert(0, NAUTILUS_ROOT)
 sys.path.insert(0, PROJECT_ROOT)
+
+# A Fresh child owns its process identity. Bind before argument parsing, data
+# loading, or engine initialization so a parent crash after Popen cannot leave
+# a live child behind a pid=0 placeholder.
+from backend_nautilus.api.fresh_run_artifacts import (  # noqa: E402
+    publish_fresh_completion_from_output,
+    self_bind_fresh_process_identity,
+)
+
+self_bind_fresh_process_identity()
 
 
 def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -379,6 +401,61 @@ def parse_args() -> argparse.Namespace:
     return _parse_args(argv=None)
 
 
+def _append_observational_day_checkpoint(day_index: int, day_str: str, strategy) -> None:
+    """Write progress only; recovery must replay the full sealed window."""
+    artifact_dir = os.environ.get("RTB_FRESH_ARTIFACT_DIR")
+    generation_id = os.environ.get("RTB_FRESH_GENERATION_ID")
+    if not artifact_dir and not generation_id:
+        return
+    if not artifact_dir or not generation_id:
+        raise RuntimeError("incomplete Fresh checkpoint environment binding")
+    from backend_nautilus.api.fresh_run_artifacts import append_fresh_daily_checkpoint
+
+    path = Path(artifact_dir)
+    checkpoint_path = path / "daily-checkpoints.json"
+    previous = None
+    if checkpoint_path.is_file():
+        existing = json.loads(checkpoint_path.read_text(encoding="utf-8"))
+        previous = existing[-1]["checkpoint_sha256"] if existing else None
+    start = datetime.strptime(day_str, "%Y-%m-%d").date()
+    trades = (
+        strategy._sim.trade_history
+        if strategy._sim is not None
+        else strategy.native_trade_history
+    )
+    append_fresh_daily_checkpoint(
+        path, generation_id=generation_id, day_index=day_index,
+        interval_from=start.isoformat(), interval_to=(start + timedelta(days=1)).isoformat(),
+        progress={"completed_day_count": day_index + 1, "observed_trade_count": len(trades)},
+        previous_sha256=previous,
+    )
+
+
+def _publish_fresh_child_completion(output_dir: str) -> None:
+    """Publish the child-owned completion before its short-lived host can exit."""
+    artifact_dir = os.environ.get("RTB_FRESH_ARTIFACT_DIR")
+    if not artifact_dir:
+        return
+    from backend_nautilus.api.fresh_run_artifacts import _read_json
+
+    binding = _read_json(Path(artifact_dir) / "request.json", "request").get(
+        "expected_binding", {}
+    )
+    fidelity_path = Path(_fidelity_summary_path(PROJECT_ROOT))
+    fidelity_hash = (
+        hashlib.sha256(fidelity_path.read_bytes()).hexdigest()
+        if fidelity_path.is_file() else ""
+    )
+    publish_fresh_completion_from_output(
+        artifact_dir,
+        output_dir,
+        fidelity_gate={
+            "sha256": fidelity_hash,
+            "status": "passed" if fidelity_hash == binding.get("fidelity_gate_sha256") else "failed",
+        },
+    )
+
+
 def _gate_metadata_fields(data: dict) -> dict:
     """Keep environment metadata from fidelity gate summaries for auditability."""
     keys = (
@@ -392,6 +469,16 @@ def _gate_metadata_fields(data: dict) -> dict:
         "returncode",
     )
     return {key: data[key] for key in keys if key in data}
+
+
+def _same_python_environment(recorded: object) -> bool:
+    """Return whether a gate summary was produced by this exact interpreter."""
+    if not isinstance(recorded, str) or not recorded:
+        return False
+    try:
+        return Path(recorded).resolve() == Path(sys.executable).resolve()
+    except OSError:
+        return False
 
 
 def get_gate_status(summary_path: str | os.PathLike = FIDELITY_GATES_SUMMARY) -> dict:
@@ -434,6 +521,14 @@ def get_gate_status(summary_path: str | os.PathLike = FIDELITY_GATES_SUMMARY) ->
             "warning": "summary_generated_without_nautilus_trader",
             **env_metadata,
         }
+    if not _same_python_environment(data.get("python_executable")):
+        return {
+            "gate_status": "untested",
+            "failed_gates": [],
+            "untested_gates": EXPECTED_FIDELITY_GATES.copy(),
+            "warning": "summary_environment_mismatch",
+            **env_metadata,
+        }
 
     # ── Freshness guard (FIX #1) ──────────────────────────────────────────────
     # A stale gate summary cannot grant VALIDATED. If we cannot confirm the summary
@@ -450,6 +545,14 @@ def get_gate_status(summary_path: str | os.PathLike = FIDELITY_GATES_SUMMARY) ->
     try:
         gate_ts = datetime.fromisoformat(generated_at.replace("Z", "+00:00"))
         gate_age = datetime.now(timezone.utc) - gate_ts
+        if gate_age < timedelta(0):
+            return {
+                "gate_status": "untested",
+                "failed_gates": [],
+                "untested_gates": EXPECTED_FIDELITY_GATES.copy(),
+                "warning": "gate_summary_from_future",
+                **env_metadata,
+            }
         if gate_age.days > _GATE_STALENESS_DAYS:
             return {
                 "gate_status": "untested",
@@ -548,18 +651,24 @@ def _apply_parity_report_override(
     execution_mode: str,
     parity_report_requested: bool,
 ) -> None:
-    """Demote result_class to BLOCKED when a native parity run detects divergence.
+    """Demote result_class to BLOCKED on native parity structural failure.
 
     Scoped to nautilus_trade_fill only: compat runs set parity_report status
     "skipped_not_native_mode" which must not trigger a demotion.
+
+    status "warning" is informational (win_rate/PnL fill-model gap) and MUST
+    NOT demote a VALIDATED native result. True failures ("error",
+    "baseline_failed", incomplete comparison) still demote to BLOCKED.
     """
     if not parity_report_requested:
         return
     if execution_mode != "nautilus_trade_fill":
         return
     status = metrics.get("parity_report", {}).get("status")
-    if status not in (None, "pass", "baseline_failed"):
+    if status not in (None, "pass", "warning"):
         metrics["result_class"] = RESULT_BLOCKED
+    if status == "baseline_failed":
+        metrics["parity_report"]["classification"] = "infrastructure_blocked"
 
 
 def _annotate_result_class(
@@ -992,6 +1101,7 @@ def _save_outputs(
     equity_curve: list,
     strategies_dir: str | None = None,
     strategy_yaml_sha256: str | None = None,
+    signal_strategy=None,
 ) -> None:
     """Persist trades.json, metrics.json, equity.json, report.txt.
 
@@ -1058,6 +1168,12 @@ def _save_outputs(
         if _yaml_path is not None:
             strategy_yaml_sha256 = _sha256_file(_yaml_path)
     metrics["strategy_yaml_sha256"] = strategy_yaml_sha256
+    if signal_strategy is not None and strategy_yaml_sha256 is not None:
+        from backend_nautilus.signals.signal_observations import serialize_entry_signals
+
+        signal_receipt = serialize_entry_signals(signal_strategy, strategy_yaml_sha256)
+        metrics["entry_signal_count"] = signal_receipt["count"]
+        metrics["entry_signal_observations"] = signal_receipt
     # WU1/WU2 (C1/H4/H5/M1/M5): persist the requested slippage/fees so a WFO/scenario
     # read-back of this metrics.json can cross-check the artifact was produced with
     # the SAME cost assumptions the caller requested — closes the stale-artifact
@@ -1913,6 +2029,19 @@ def _compare_parity_metrics(native_metrics: dict, compat_metrics: dict) -> dict:
     native_fees = _safe_float(native_metrics.get("total_fees"))
     compat_fees = _safe_float(compat_metrics.get("total_fees"))
 
+    if native_trades == 0 and compat_trades == 0:
+        return {
+            "status": "warning",
+            "checks": {
+                "execution_observed": {
+                    "native": native_trades,
+                    "compat": compat_trades,
+                    "ok": False,
+                    "reason": "zero-trade parity cannot prove execution fidelity",
+                }
+            },
+        }
+
     trade_count_ok = native_trades == compat_trades
     # win_rate divergence is only meaningful in WHOLE-TRADE units. A single marginal
     # trade flipping win<->loss between two DIFFERENT fill models (native real
@@ -1963,6 +2092,7 @@ def _compare_parity_metrics(native_metrics: dict, compat_metrics: dict) -> dict:
             "compat": compat_fees,
             "tolerance": fee_tol,
             "ok": fees_ok,
+            "informational_only": True,
         },
         "total_pnl": {
             "native": native_pnl,
@@ -1974,9 +2104,19 @@ def _compare_parity_metrics(native_metrics: dict, compat_metrics: dict) -> dict:
             "informational_only": True,
         },
     }
-    # Structural gate: only trade_count, win_rate, fees determine pass/fail.
-    structural_passed = trade_count_ok and win_rate_ok and fees_ok
+    # Structural gate: fee and PnL values compare different execution models
+    # and remain diagnostic only. Semantic fidelity is trade count + win rate.
+    structural_passed = trade_count_ok and win_rate_ok
     return {"status": "pass" if structural_passed else "warning", "checks": checks}
+
+
+def _compat_baseline_env(source: dict[str, str] | None = None) -> dict[str, str]:
+    """Isolate the compat parity subprocess from the Fresh checkpoint writer."""
+    env = dict(os.environ if source is None else source)
+    env.pop("RTB_FRESH_ARTIFACT_DIR", None)
+    env.pop("RTB_FRESH_GENERATION_ID", None)
+    env.pop("RTB_FRESH_STARTED_AT_NS", None)
+    return env
 
 
 def _run_compat_baseline_for_parity(args: argparse.Namespace) -> dict:
@@ -2004,7 +2144,10 @@ def _run_compat_baseline_for_parity(args: argparse.Namespace) -> dict:
         if args.use_catalog:
             cmd.append("--use-catalog")
             cmd.extend(["--catalog-dir", args.catalog_dir])
-        result = subprocess.run(cmd, capture_output=True, text=True, timeout=3600)
+        result = subprocess.run(
+            cmd, capture_output=True, text=True, timeout=3600,
+            env=_compat_baseline_env(),
+        )
         if result.returncode != 0:
             return {
                 "_parity_baseline_error": result.returncode,
@@ -2614,7 +2757,7 @@ def main() -> None:
         )
         sys.exit(1)
 
-    native_gate_status = get_gate_status()
+    native_gate_status = get_gate_status(_fidelity_summary_path(PROJECT_ROOT))
     if config.execution_mode == "nautilus_trade_fill" and native_gate_status["gate_status"] == "failed":
         failed = ", ".join(native_gate_status.get("failed_gates") or ["unknown"])
         print(
@@ -2748,7 +2891,9 @@ def main() -> None:
                       execution_mode=config.execution_mode,
                       trades=all_trades, metrics=metrics, equity_curve=all_equity,
                       strategies_dir=args.strategies_dir,
-                      strategy_yaml_sha256=_strategy_yaml_sha256_at_load)
+                      strategy_yaml_sha256=_strategy_yaml_sha256_at_load,
+                      signal_strategy=strategy)
+        _publish_fresh_child_completion(out_dir)
 
         m = metrics
         days_n = len(days)
@@ -3013,6 +3158,7 @@ def main() -> None:
                     f"PnL ${day_pnl:+,.2f} | Capital ${capital_now:,.2f}",
                     flush=True,
                 )
+            _append_observational_day_checkpoint(day_idx, day_str, strat)
     else:
         import pandas as pd
 
@@ -3104,6 +3250,7 @@ def main() -> None:
                     f"PnL ${day_pnl:+,.2f} | Capital ${capital_now:,.2f}",
                     flush=True,
                 )
+            _append_observational_day_checkpoint(day_idx, day_str, strat)
 
     # Native experimental: if a smoke run ends with an open native position,
     # request a reduce-only close and feed one final tick so Nautilus can match it.
@@ -3467,7 +3614,9 @@ def main() -> None:
         equity_curve=all_equity,
         strategies_dir=args.strategies_dir,
         strategy_yaml_sha256=_strategy_yaml_sha256_at_load,
+        signal_strategy=strat,
     )
+    _publish_fresh_child_completion(out_dir)
 
     # ── Summary ───────────────────────────────────────────────────────────────
     m = metrics

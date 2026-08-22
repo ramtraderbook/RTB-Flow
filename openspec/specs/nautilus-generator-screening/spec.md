@@ -84,18 +84,16 @@ a clear error surfaced to the UI.
 
 ### Requirement: Batch Evaluation and Metric-Key Parity
 
-The worker MUST write all generated strategy dicts as named YAML files to a shared tmpdir,
-call `batch_evaluate_from_nautilus_cache` once (single amortized load), adapt
-`avg_duration` → `avg_duration_seconds` (and any other missing metric keys required by
-`FitnessEvaluator`), run `FitnessEvaluator.evaluate()` per result, and write `FitnessResult`
-rows to the DB.
+The worker MUST write named YAMLs, call `batch_evaluate_from_nautilus_cache` once, adapt `avg_duration` to `avg_duration_seconds` and required keys, and persist one `SCREENING` result per strategy. Eligibility and priority MUST use only signal evidence, cleanliness, coverage, diversity, and stable identity. They MUST NOT use financial estimates; those MAY remain non-authoritative evidence.
 
-#### Scenario: N strategies → N FitnessResults, correctly ranked
+(Previously: `FitnessEvaluator` financial metrics supplied the authoritative ranking.)
 
-- GIVEN N generated strategy dicts (from Manual route) and a pre-built Nautilus cache for the requested range
-- WHEN the worker runs to completion
-- THEN N `FitnessResult` rows are written with valid ranking metrics from `FitnessEvaluator`
-- AND `avg_duration_seconds` is populated (adapted from `avg_duration`)
+#### Scenario: N strategies produce N safely prioritized SCREENING results
+
+- GIVEN N strategies and a valid cache for the requested range
+- WHEN batch evaluation completes
+- THEN N `SCREENING` results persist with metric-key parity
+- AND eligibility and order exclude financial estimates
 
 ---
 

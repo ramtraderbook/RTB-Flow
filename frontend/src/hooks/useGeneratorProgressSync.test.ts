@@ -5,7 +5,7 @@
  * Verifies that useGeneratorStore advances from useStore.generatorProgress
  * even when ProgressPanel (the old home of this bridge) is not mounted.
  */
-import { describe, it, expect, beforeEach } from 'vitest'
+import { describe, it, expect, beforeEach, vi } from 'vitest'
 import { renderHook, act } from '@testing-library/react'
 import useGeneratorProgressSync from './useGeneratorProgressSync'
 import useStore from './useStore'
@@ -42,4 +42,36 @@ describe('useGeneratorProgressSync (FIX 4 / R4 #6)', () => {
 
     expect(useGeneratorStore.getState().status).toBe('idle')
   })
+})
+
+
+it('test_projects_persisted_milestone', async () => {
+  useGeneratorStore.setState({
+    results: [{ rank: 1, fitness_score: 999999, total_pnl: 999999 }],
+    allResults: [{ rank: 1, fitness_score: 999999, total_pnl: 999999 }],
+    llmTopResults: [{ rank: 1, fitness_score: 999999, total_pnl: 999999 }],
+  })
+  const fetchMock = vi.fn().mockResolvedValue({
+    ok: true,
+    json: async () => ({
+      active: false,
+      run_id: 'milestone_latest',
+      run_type: 'milestone',
+      status: 'VALIDATED',
+      milestone_state: 'VALIDATED',
+      fitness_score: 999999,
+      financial_metrics: { total_pnl: 999999 },
+    }),
+  })
+  vi.stubGlobal('fetch', fetchMock)
+
+  await useGeneratorStore.getState().loadStatus()
+
+  expect(useGeneratorStore.getState().runId).toBe('milestone_latest')
+  expect(useGeneratorStore.getState().runType).toBe('milestone')
+  expect(useGeneratorStore.getState().status).toBe('completed')
+  expect(useGeneratorStore.getState().results).toEqual([])
+  expect(useGeneratorStore.getState().allResults).toEqual([])
+  expect(useGeneratorStore.getState().llmTopResults).toEqual([])
+  expect(fetchMock).toHaveBeenCalledWith('/api/generator/llm/runs/active')
 })

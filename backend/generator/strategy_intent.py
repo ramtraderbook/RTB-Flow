@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from decimal import Decimal, InvalidOperation
 from datetime import date, datetime, timezone
 from enum import Enum
 from typing import Literal
@@ -231,6 +232,40 @@ def prompt_facing_canonical_json(intent: StrategyIntent) -> str:
 
 def canonical_sha256(model: BaseModel) -> str:
     return hashlib.sha256(canonical_json(model).encode("utf-8")).hexdigest()
+
+
+def _scaled_decimal(value: float, scale: int, field: str) -> int:
+    try:
+        scaled = Decimal(str(value)) * scale
+    except (InvalidOperation, ValueError) as exc:
+        raise ValueError(f"{field} is not a finite decimal") from exc
+    integral = scaled.to_integral_value()
+    if scaled != integral:
+        raise ValueError(f"{field} exceeds canonical precision")
+    return int(integral)
+
+
+def canonical_economics_binding(intent: StrategyIntent) -> dict[str, int]:
+    """Normalize legacy mixed units into exact integers for fresh binding.
+
+    Generator slippage is expressed as percent while maker/taker fees are
+    fractions. Rates are stored as fraction parts-per-billion.
+    """
+
+    economics = intent.economics
+    return {
+        "capital_e8": _scaled_decimal(economics.initial_capital, 100_000_000, "capital"),
+        "leverage": economics.leverage,
+        "slippage_rate_ppb": _scaled_decimal(
+            economics.slippage_pct / 100, 1_000_000_000, "slippage_pct"
+        ),
+        "taker_fee_rate_ppb": _scaled_decimal(
+            economics.taker_fee, 1_000_000_000, "taker_fee"
+        ),
+        "maker_fee_rate_ppb": _scaled_decimal(
+            economics.maker_fee, 1_000_000_000, "maker_fee"
+        ),
+    }
 
 
 def request_payload_sha256(request: StrategyRequest | StrategyIntent) -> str:

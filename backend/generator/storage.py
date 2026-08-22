@@ -22,7 +22,7 @@ import hashlib
 import json
 import os
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING, Any
 
 from backend.utils.logger import get_logger
@@ -53,11 +53,15 @@ def production_yaml_stem(strategy_name: str) -> str:
 
 # ─── Schema versioning ────────────────────────────────────────────────────────
 
-SCHEMA_VERSION = 12
+SCHEMA_VERSION = 16
 
 
 class StrategyIntentConflictError(ValueError):
     """An idempotency key was reused for a different request payload."""
+
+
+class ValidatedCandidateExportError(ValueError):
+    """A retained VALIDATED authority no longer proves its exact YAML export."""
 
 # ─── DDL base (v0) ────────────────────────────────────────────────────────────
 
@@ -200,6 +204,125 @@ CREATE TABLE IF NOT EXISTS strategy_intents (
 );
 """
 
+CREATE_STRATEGY_FALLBACK_INTENT_REFS = """
+CREATE TABLE IF NOT EXISTS strategy_fallback_intent_refs (
+    run_id TEXT PRIMARY KEY,
+    source_run_id TEXT NOT NULL,
+    source_request_payload_sha256 TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+"""
+
+CREATE_GENERATOR_MILESTONES = """
+CREATE TABLE IF NOT EXISTS generator_milestones (
+    run_id TEXT PRIMARY KEY,
+    state TEXT NOT NULL,
+    state_version INTEGER NOT NULL DEFAULT 0,
+    next_rank INTEGER NOT NULL DEFAULT 1,
+    shortlist_sha256 TEXT,
+    validated_candidate_id TEXT,
+    lease_owner TEXT,
+    lease_until TEXT,
+    terminal_reason TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    FOREIGN KEY (run_id) REFERENCES generator_runs(run_id) ON DELETE CASCADE
+);
+"""
+
+CREATE_SCREENING_SHORTLIST = """
+CREATE TABLE IF NOT EXISTS screening_shortlist (
+    run_id TEXT NOT NULL,
+    rank INTEGER NOT NULL,
+    strategy_id INTEGER NOT NULL,
+    yaml_sha256 TEXT NOT NULL,
+    evidence_json TEXT NOT NULL,
+    priority_key_json TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (run_id, rank),
+    UNIQUE (run_id, strategy_id),
+    FOREIGN KEY (run_id) REFERENCES generator_runs(run_id) ON DELETE CASCADE,
+    FOREIGN KEY (strategy_id) REFERENCES generator_strategies(id) ON DELETE CASCADE
+);
+"""
+
+CREATE_FRESH_VALIDATION_ATTEMPTS = """
+CREATE TABLE IF NOT EXISTS fresh_validation_attempts (
+    attempt_id TEXT PRIMARY KEY,
+    run_id TEXT NOT NULL,
+    rank INTEGER NOT NULL,
+    attempt_no INTEGER NOT NULL,
+    strategy_id INTEGER NOT NULL,
+    status TEXT NOT NULL,
+    expected_binding_json TEXT NOT NULL,
+    nautilus_run_id TEXT,
+    artifact_dir TEXT,
+    receipt_json TEXT,
+    receipt_sha256 TEXT,
+    dispatch_id TEXT UNIQUE,
+    dispatch_owner TEXT,
+    dispatch_lease_until TEXT,
+    dispatch_started_at TEXT,
+    created_at TEXT NOT NULL,
+    completed_at TEXT,
+    UNIQUE (run_id, rank, attempt_no),
+    FOREIGN KEY (run_id) REFERENCES generator_runs(run_id) ON DELETE CASCADE
+);
+"""
+
+CREATE_VALIDATED_CANDIDATES = """
+CREATE TABLE IF NOT EXISTS validated_candidates (
+    candidate_id TEXT PRIMARY KEY,
+    run_id TEXT UNIQUE NOT NULL,
+    strategy_id INTEGER NOT NULL,
+    attempt_id TEXT UNIQUE NOT NULL,
+    status TEXT NOT NULL CHECK (status = 'VALIDATED'),
+    receipt_sha256 TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    FOREIGN KEY (run_id) REFERENCES generator_runs(run_id) ON DELETE CASCADE,
+    FOREIGN KEY (attempt_id) REFERENCES fresh_validation_attempts(attempt_id)
+);
+"""
+
+CREATE_MILESTONE_AUDIT = """
+CREATE TABLE IF NOT EXISTS milestone_audit (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id TEXT NOT NULL,
+    event TEXT NOT NULL,
+    details_json TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    FOREIGN KEY (run_id) REFERENCES generator_runs(run_id) ON DELETE CASCADE
+);
+"""
+
+CREATE_FRESH_REPLAY_GENERATIONS = """
+CREATE TABLE IF NOT EXISTS fresh_replay_generations (
+    generation_id TEXT PRIMARY KEY,
+    operation_id TEXT NOT NULL,
+    generation_no INTEGER NOT NULL,
+    sealed_binding_sha256 TEXT NOT NULL,
+    status TEXT NOT NULL,
+    started_at TEXT NOT NULL,
+    completed_at TEXT,
+    supersedes_id TEXT,
+    UNIQUE(operation_id, generation_no)
+);
+"""
+
+CREATE_FRESH_DAILY_CHECKPOINTS = """
+CREATE TABLE IF NOT EXISTS fresh_daily_checkpoints (
+    generation_id TEXT NOT NULL,
+    day_index INTEGER NOT NULL,
+    interval_from TEXT NOT NULL,
+    interval_to TEXT NOT NULL,
+    progress_json TEXT NOT NULL,
+    previous_sha256 TEXT,
+    checkpoint_sha256 TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY(generation_id, day_index)
+);
+"""
+
 # Migraciones incrementales v1: nuevas columnas en generator_runs
 _MIGRATIONS_V1 = [
     "ALTER TABLE generator_runs ADD COLUMN run_type TEXT DEFAULT 'combinator';",
@@ -308,6 +431,18 @@ class GeneratorStorage:
             current_version = 11
         if current_version < 12:
             await self._migrate_to_v12(conn)
+            current_version = 12
+        if current_version < 13:
+            await self._migrate_to_v13(conn)
+            current_version = 13
+        if current_version < 14:
+            await self._migrate_to_v14(conn)
+            current_version = 14
+        if current_version < 15:
+            await self._migrate_to_v15(conn)
+            current_version = 15
+        if current_version < 16:
+            await self._migrate_to_v16(conn)
 
         await conn.commit()
         logger.info(
@@ -477,7 +612,50 @@ class GeneratorStorage:
         if "request_id" not in run_cols:
             await conn.execute("ALTER TABLE generator_runs ADD COLUMN request_id TEXT;")
         await conn.execute(CREATE_STRATEGY_INTENTS)
+        await conn.execute(CREATE_STRATEGY_FALLBACK_INTENT_REFS)
         await conn.execute("PRAGMA user_version = 12;")
+
+    async def _migrate_to_v13(self, conn: Any) -> None:
+        """Add durable screening-milestone state without touching legacy rows."""
+        for statement in (
+            CREATE_GENERATOR_MILESTONES,
+            CREATE_SCREENING_SHORTLIST,
+            CREATE_FRESH_VALIDATION_ATTEMPTS,
+            CREATE_VALIDATED_CANDIDATES,
+            CREATE_MILESTONE_AUDIT,
+        ):
+            await conn.execute(statement)
+        await conn.execute("PRAGMA user_version = 13;")
+
+    async def _migrate_to_v14(self, conn: Any) -> None:
+        """Add observational Fresh replay generations and checkpoint chains."""
+        await conn.execute(CREATE_FRESH_REPLAY_GENERATIONS)
+        await conn.execute(CREATE_FRESH_DAILY_CHECKPOINTS)
+        await conn.execute("PRAGMA user_version = 14;")
+
+    async def _migrate_to_v15(self, conn: Any) -> None:
+        """Add immutable references from fallback runs to their original intent."""
+        await conn.execute(CREATE_STRATEGY_FALLBACK_INTENT_REFS)
+        await conn.execute("PRAGMA user_version = 15;")
+
+    async def _migrate_to_v16(self, conn: Any) -> None:
+        """Add durable single-flight identity and lease to Fresh dispatch."""
+        columns = await self._get_table_columns(conn, "fresh_validation_attempts")
+        for name, ddl in (
+            ("dispatch_id", "TEXT"),
+            ("dispatch_owner", "TEXT"),
+            ("dispatch_lease_until", "TEXT"),
+            ("dispatch_started_at", "TEXT"),
+        ):
+            if name not in columns:
+                await conn.execute(
+                    f"ALTER TABLE fresh_validation_attempts ADD COLUMN {name} {ddl};"
+                )
+        await conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_fresh_attempt_dispatch_id "
+            "ON fresh_validation_attempts(dispatch_id) WHERE dispatch_id IS NOT NULL"
+        )
+        await conn.execute("PRAGMA user_version = 16;")
 
     async def save_rejected_strategy(
         self,
@@ -836,11 +1014,13 @@ class GeneratorStorage:
         run_config: "LLMRunConfig",
         intent: "StrategyIntent",
         runtime_config: dict[str, Any],
+        *,
+        create_milestone: bool = False,
     ) -> tuple[str, str, bool]:
         """Atomically persist a complete run and its immutable human intent."""
         async with self._request_admission_lock:
             return await self._admit_request_aware_llm_run_locked(
-                run_config, intent, runtime_config
+                run_config, intent, runtime_config, create_milestone=create_milestone
             )
 
     async def _admit_request_aware_llm_run_locked(
@@ -848,6 +1028,8 @@ class GeneratorStorage:
         run_config: "LLMRunConfig",
         intent: "StrategyIntent",
         runtime_config: dict[str, Any],
+        *,
+        create_milestone: bool = False,
     ) -> tuple[str, str, bool]:
         from backend.generator.strategy_intent import canonical_json, request_payload_sha256
 
@@ -938,25 +1120,789 @@ class GeneratorStorage:
                     intent.created_at.isoformat(),
                 ),
             )
+            if create_milestone:
+                await tx.execute(
+                    """INSERT INTO generator_milestones (
+                           run_id, state, state_version, next_rank, created_at, updated_at
+                       ) VALUES (?, 'GENERATING', 0, 1, ?, ?)""",
+                    (run_config.run_id, now_iso, now_iso),
+                )
             await tx.commit()
         except Exception as exc:
             await tx.rollback()
             async with conn.execute(
-                "SELECT run_id, request_id, request_payload_sha256 FROM strategy_intents "
-                "WHERE idempotency_key = ?",
+                "SELECT i.run_id, i.request_id, i.request_payload_sha256, r.config_json "
+                "FROM strategy_intents i JOIN generator_runs r ON r.run_id = i.run_id "
+                "WHERE i.idempotency_key = ?",
                 (intent.idempotency_key,),
             ) as cur:
                 raced = await cur.fetchone()
             if raced:
-                if raced[2] == request_hash:
+                if (
+                    raced[2] == request_hash
+                    and json.loads(raced[3]).get("admission_sha256") == admission_hash
+                ):
                     return str(raced[0]), str(raced[1]), False
                 raise StrategyIntentConflictError(
-                    "idempotency_key is already bound to a different StrategyRequest"
+                    "idempotency_key is already bound to different executable configuration"
                 ) from exc
             raise
         finally:
             await tx.close()
         return run_config.run_id, intent.request_id, True
+
+    async def admit_screening_milestone(
+        self,
+        run_config: "LLMRunConfig",
+        intent: "StrategyIntent",
+        runtime_config: dict[str, Any],
+    ) -> tuple[str, str, bool]:
+        """Atomically persist the run, intent, and milestone authority row."""
+        return await self.admit_request_aware_llm_run(
+            run_config, intent, runtime_config, create_milestone=True
+        )
+
+    async def admit_fallback_screening_milestone(
+        self, *, source_run_id: str, fallback_run_id: str,
+        generated_strategies: list[dict[str, str]],
+        acceptance_examples: dict[str, list[dict[str, Any]]],
+    ) -> bool:
+        """Create one provider-free run that references an existing sealed intent."""
+        if not generated_strategies:
+            raise ValueError("fallback run requires authored candidates")
+        conn = self._db._conn
+        assert conn is not None
+        async with conn.execute(
+            "SELECT * FROM generator_runs WHERE run_id=?", (source_run_id,)
+        ) as cursor:
+            source = await cursor.fetchone()
+            columns = [item[0] for item in cursor.description or ()]
+        if source is None:
+            raise ValueError("fallback source run is missing")
+        intent = await self.get_strategy_intent(source_run_id)
+        from backend.generator.strategy_intent import request_payload_sha256
+        source_hash = request_payload_sha256(intent)
+        async with conn.execute(
+            "SELECT source_run_id,source_request_payload_sha256 FROM strategy_fallback_intent_refs WHERE run_id=?",
+            (fallback_run_id,),
+        ) as cursor:
+            existing = await cursor.fetchone()
+        if existing:
+            if tuple(existing) != (source_run_id, source_hash):
+                raise StrategyIntentConflictError("fallback run is bound to another StrategyIntent")
+            return False
+        row = dict(zip(columns, source))
+        row.pop("id", None)
+        runtime = json.loads(row["config_json"])
+        runtime.update({
+            "run_id": fallback_run_id,
+            "provider": "none",
+            "bundle_source": "codex-fallback",
+            "generated_strategies": generated_strategies,
+            "acceptance_examples": acceptance_examples,
+            "result_class": "SCREENING",
+            "result_usage": "SCREENING_ONLY_FRESH_NAUTILUS_REPLAY_REQUIRED",
+        })
+        now = datetime.now(timezone.utc).isoformat()
+        row.update({
+            "run_id": fallback_run_id,
+            "status": "staged",
+            "config_json": json.dumps(runtime, sort_keys=True, separators=(",", ":"), default=str),
+            "created_at": now,
+            "updated_at": now,
+            "completed_at": None,
+            "total_generated": 0,
+            "total_tested": 0,
+            "total_passed": 0,
+            "total_failed": 0,
+            "elapsed_seconds": 0,
+            "best_fitness": 0,
+            "passed_count": 0,
+            "failed_count": 0,
+            "error_message": None,
+            "stop_reason": None,
+            "stop_requested": 0,
+            "pause_requested": 0,
+        })
+        names = list(row)
+        placeholders = ",".join("?" for _ in names)
+        import aiosqlite
+        tx = await aiosqlite.connect(self._db._path)
+        try:
+            await tx.execute("BEGIN IMMEDIATE")
+            await tx.execute(
+                f"INSERT INTO generator_runs ({','.join(names)}) VALUES ({placeholders})",
+                tuple(row[name] for name in names),
+            )
+            await tx.execute(
+                "INSERT INTO strategy_fallback_intent_refs VALUES(?,?,?,?)",
+                (fallback_run_id, source_run_id, source_hash, now),
+            )
+            await tx.execute(
+                """INSERT INTO generator_milestones
+                (run_id,state,state_version,next_rank,created_at,updated_at)
+                VALUES(?,'GENERATING',0,1,?,?)""",
+                (fallback_run_id, now, now),
+            )
+            await tx.commit()
+        except Exception:
+            await tx.rollback()
+            raise
+        finally:
+            await tx.close()
+        return True
+
+    async def get_milestone(self, run_id: str) -> dict[str, Any] | None:
+        conn = self._db._conn
+        assert conn is not None
+        async with conn.execute(
+            "SELECT * FROM generator_milestones WHERE run_id = ?", (run_id,)
+        ) as cursor:
+            row = await cursor.fetchone()
+            if row is None:
+                return None
+            columns = [item[0] for item in cursor.description or ()]
+            return dict(zip(columns, row))
+
+    async def claim_milestone(
+        self, run_id: str, owner: str, *, lease_seconds: int
+    ) -> bool:
+        now = datetime.now(timezone.utc)
+        lease_until = (now + timedelta(seconds=lease_seconds)).isoformat()
+        cursor = await self._db._conn.execute(
+            """UPDATE generator_milestones
+                  SET lease_owner=?, lease_until=?, updated_at=?
+                WHERE run_id=?
+                  AND (lease_owner IS NULL OR lease_owner=? OR lease_until < ?)""",
+            (owner, lease_until, now.isoformat(), run_id, owner, now.isoformat()),
+        )
+        await self._db._conn.commit()
+        return cursor.rowcount == 1
+
+    async def get_latest_milestone(self) -> dict[str, Any] | None:
+        """Return the durable newest milestone for passive client rehydration."""
+        conn = self._db._conn
+        assert conn is not None
+        async with conn.execute(
+            "SELECT * FROM generator_milestones ORDER BY updated_at DESC, run_id DESC LIMIT 1"
+        ) as cursor:
+            row = await cursor.fetchone()
+            columns = [item[0] for item in cursor.description or ()]
+        return dict(zip(columns, row)) if row else None
+
+    async def list_nonterminal_milestones(self) -> list[str]:
+        conn = self._db._conn
+        assert conn is not None
+        async with conn.execute(
+            """SELECT run_id FROM generator_milestones
+                 WHERE state NOT IN ('VALIDATED', 'COMPLETED_NO_VALIDATED_CANDIDATE', 'FAILED')
+                 ORDER BY created_at, run_id"""
+        ) as cursor:
+            return [str(row[0]) for row in await cursor.fetchall()]
+
+    async def release_milestone(self, run_id: str, owner: str) -> None:
+        await self._db._conn.execute(
+            """UPDATE generator_milestones
+                  SET lease_owner=NULL, lease_until=NULL, updated_at=?
+                WHERE run_id=? AND lease_owner=?""",
+            (datetime.now(timezone.utc).isoformat(), run_id, owner),
+        )
+        await self._db._conn.commit()
+
+    async def list_screening_candidates(self, run_id: str) -> list[dict[str, Any]]:
+        conn = self._db._conn
+        assert conn is not None
+        async with conn.execute(
+            """SELECT id AS strategy_id, yaml_content, fitness_json, result_class
+                 FROM generator_strategies
+                WHERE run_id=? AND result_class='SCREENING'
+                ORDER BY id""",
+            (run_id,),
+        ) as cursor:
+            rows = await cursor.fetchall()
+            columns = [item[0] for item in cursor.description or ()]
+        result = []
+        from backend.generator.screening_priority import (
+            canonical_yaml_sha256,
+            diversity_fingerprint,
+        )
+        for row in rows:
+            item = dict(zip(columns, row))
+            try:
+                payload = json.loads(item.get("fitness_json") or "{}")
+            except Exception:
+                payload = {}
+            item["screening_evidence"] = payload.get("screening_evidence") or {}
+            try:
+                item["yaml_sha256"] = canonical_yaml_sha256(item["yaml_content"])
+                item["diversity_key"] = diversity_fingerprint(item["yaml_content"])
+            except Exception:
+                item["yaml_sha256"] = ""
+                item["diversity_key"] = ""
+            result.append(item)
+        return result
+
+    async def count_distinct_canonical_screening_yamls(self, run_id: str) -> int:
+        """Count durable, parseable SCREENING YAML identities without trusting row count."""
+        candidates = await self.list_screening_candidates(run_id)
+        return len({candidate["yaml_sha256"] for candidate in candidates if candidate["yaml_sha256"]})
+
+    async def persist_shortlist(self, run_id: str, ranked: list[Any]) -> dict[str, Any]:
+        import aiosqlite
+        payload = [
+            {
+                "rank": item.rank,
+                "strategy_id": item.strategy_id,
+                "yaml_sha256": item.yaml_sha256,
+                "evidence": item.evidence,
+                "priority_key": item.priority_key,
+            }
+            for item in ranked
+        ]
+        shortlist_hash = hashlib.sha256(
+            json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str).encode()
+        ).hexdigest()
+        now = datetime.now(timezone.utc).isoformat()
+        tx = await aiosqlite.connect(self._db._path)
+        try:
+            await tx.execute("PRAGMA foreign_keys=ON")
+            await tx.execute("BEGIN IMMEDIATE")
+            async with tx.execute(
+                "SELECT state FROM generator_milestones WHERE run_id=?", (run_id,)
+            ) as cursor:
+                state_row = await cursor.fetchone()
+            if not state_row:
+                raise KeyError(run_id)
+            async with tx.execute(
+                "SELECT COUNT(*) FROM screening_shortlist WHERE run_id=?", (run_id,)
+            ) as cursor:
+                existing = int((await cursor.fetchone())[0])
+            if existing:
+                await tx.rollback()
+                return (await self.get_milestone(run_id)) or {}
+            for item in ranked:
+                await tx.execute(
+                    """INSERT INTO screening_shortlist (
+                           run_id, rank, strategy_id, yaml_sha256, evidence_json,
+                           priority_key_json, created_at
+                       ) VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                    (
+                        run_id, item.rank, item.strategy_id, item.yaml_sha256,
+                        json.dumps(item.evidence, sort_keys=True),
+                        json.dumps(item.priority_key), now,
+                    ),
+                )
+            new_state = "SHORTLISTED" if ranked else "COMPLETED_NO_VALIDATED_CANDIDATE"
+            await tx.execute(
+                """UPDATE generator_milestones
+                      SET state=?, state_version=state_version+1,
+                          shortlist_sha256=?, terminal_reason=?, updated_at=?
+                    WHERE run_id=? AND state='GENERATING'""",
+                (
+                    new_state, shortlist_hash,
+                    None if ranked else "empty_shortlist", now, run_id,
+                ),
+            )
+            await tx.commit()
+        except Exception:
+            await tx.rollback()
+            raise
+        finally:
+            await tx.close()
+        return (await self.get_milestone(run_id)) or {}
+
+    async def get_shortlist(self, run_id: str) -> list[dict[str, Any]]:
+        conn = self._db._conn
+        assert conn is not None
+        async with conn.execute(
+            """SELECT s.*, g.strategy_name, g.yaml_content
+                 FROM screening_shortlist s
+                 JOIN generator_strategies g ON g.id=s.strategy_id
+                WHERE s.run_id=? ORDER BY s.rank""",
+            (run_id,),
+        ) as cursor:
+            rows = await cursor.fetchall()
+            columns = [item[0] for item in cursor.description or ()]
+        result = []
+        for row in rows:
+            item = dict(zip(columns, row))
+            item["evidence"] = json.loads(item.pop("evidence_json"))
+            item["priority_key"] = json.loads(item.pop("priority_key_json"))
+            result.append(item)
+        return result
+
+    async def create_validation_attempt(
+        self, run_id: str, shortlist_row: dict[str, Any], expected_binding: dict[str, Any]
+    ) -> dict[str, Any]:
+        return await self.claim_validation_dispatch(
+            run_id,
+            shortlist_row,
+            expected_binding,
+            owner="legacy-create-validation-attempt",
+            lease_seconds=30,
+        )
+
+    @staticmethod
+    def _decode_validation_attempt(columns: list[str], row: Any) -> dict[str, Any]:
+        item = dict(zip(columns, row))
+        item["expected_binding"] = json.loads(item.pop("expected_binding_json"))
+        if item.get("receipt_json"):
+            item["receipt"] = json.loads(item["receipt_json"])
+        return item
+
+    async def claim_validation_dispatch(
+        self,
+        run_id: str,
+        shortlist_row: dict[str, Any],
+        expected_binding: dict[str, Any],
+        *,
+        owner: str,
+        lease_seconds: int,
+    ) -> dict[str, Any]:
+        """Atomically create and lease the sole external Fresh dispatch."""
+        from uuid import uuid4
+
+        import aiosqlite
+
+        now_dt = datetime.now(timezone.utc)
+        now = now_dt.isoformat()
+        lease_until = (now_dt + timedelta(seconds=max(0, lease_seconds))).isoformat()
+        tx = await aiosqlite.connect(self._db._path)
+        try:
+            await tx.execute("PRAGMA foreign_keys=ON")
+            await tx.execute("BEGIN IMMEDIATE")
+            async with tx.execute(
+                "SELECT state FROM generator_milestones WHERE run_id=?", (run_id,)
+            ) as cursor:
+                milestone = await cursor.fetchone()
+            if milestone is None:
+                raise KeyError(run_id)
+            async with tx.execute(
+                """SELECT * FROM fresh_validation_attempts
+                     WHERE run_id=? AND status IN ('DISPATCHING','RUNNING')
+                     ORDER BY attempt_no DESC LIMIT 1""",
+                (run_id,),
+            ) as cursor:
+                active = await cursor.fetchone()
+                columns = [item[0] for item in cursor.description or ()]
+            if active is not None:
+                attempt = self._decode_validation_attempt(columns, active)
+                expired = (
+                    attempt["status"] == "DISPATCHING"
+                    and (
+                        not attempt.get("dispatch_lease_until")
+                        or str(attempt["dispatch_lease_until"]) <= now
+                    )
+                )
+                claimed = False
+                if expired:
+                    cursor = await tx.execute(
+                        """UPDATE fresh_validation_attempts
+                              SET dispatch_owner=?,dispatch_lease_until=?
+                            WHERE attempt_id=? AND status='DISPATCHING'
+                              AND (dispatch_lease_until IS NULL OR dispatch_lease_until<=?)""",
+                        (owner, lease_until, attempt["attempt_id"], now),
+                    )
+                    claimed = cursor.rowcount == 1
+                    if claimed:
+                        attempt["dispatch_owner"] = owner
+                        attempt["dispatch_lease_until"] = lease_until
+                await tx.commit()
+                attempt["dispatch_claimed"] = claimed
+                return attempt
+            if milestone[0] != "SHORTLISTED":
+                await tx.commit()
+                raise RuntimeError(
+                    f"cannot create Fresh dispatch while milestone is {milestone[0]}"
+                )
+
+            rank = int(shortlist_row["rank"])
+            async with tx.execute(
+                "SELECT COALESCE(MAX(attempt_no),0) FROM fresh_validation_attempts "
+                "WHERE run_id=? AND rank=?",
+                (run_id, rank),
+            ) as cursor:
+                attempt_no = int((await cursor.fetchone())[0]) + 1
+            attempt_id = f"attempt_{uuid4().hex}"
+            dispatch_id = f"dispatch_{uuid4().hex}"
+            bound = json.loads(json.dumps(expected_binding))
+            bound["dispatch_id"] = dispatch_id
+            fresh_operation_id = bound.get("fresh_operation_id")
+            sealed_binding_sha256 = bound.get("sealed_binding_sha256")
+            if fresh_operation_id is not None or sealed_binding_sha256 is not None:
+                if not isinstance(fresh_operation_id, str) or not isinstance(
+                    sealed_binding_sha256, str
+                ):
+                    raise ValueError("bounded Fresh generation identity is incomplete")
+                async with tx.execute(
+                    """SELECT generation_id,generation_no,sealed_binding_sha256,status
+                         FROM fresh_replay_generations WHERE operation_id=?
+                         ORDER BY generation_no DESC LIMIT 1""",
+                    (fresh_operation_id,),
+                ) as cursor:
+                    prior = await cursor.fetchone()
+                if prior is None:
+                    generation_no, supersedes_id = 1, None
+                else:
+                    if prior[2] != sealed_binding_sha256:
+                        raise ValueError("sealed binding mutation is not recoverable")
+                    if prior[3] == "COMPLETE":
+                        raise ValueError("complete Fresh generation cannot be recovered")
+                    await tx.execute(
+                        """UPDATE fresh_replay_generations SET status='SUPERSEDED'
+                             WHERE generation_id=? AND status='RUNNING'""",
+                        (prior[0],),
+                    )
+                    generation_no, supersedes_id = int(prior[1]) + 1, prior[0]
+                generation_id = f"freshgen_{uuid4().hex}"
+                await tx.execute(
+                    """INSERT INTO fresh_replay_generations(
+                           generation_id,operation_id,generation_no,
+                           sealed_binding_sha256,status,started_at,supersedes_id
+                       ) VALUES(?,?,?,?, 'RUNNING',?,?)""",
+                    (
+                        generation_id,
+                        fresh_operation_id,
+                        generation_no,
+                        sealed_binding_sha256,
+                        now,
+                        supersedes_id,
+                    ),
+                )
+                bound["generation_id"] = generation_id
+            await tx.execute(
+                """INSERT INTO fresh_validation_attempts (
+                       attempt_id,run_id,rank,attempt_no,strategy_id,status,
+                       expected_binding_json,dispatch_id,dispatch_owner,
+                       dispatch_lease_until,dispatch_started_at,created_at
+                   ) VALUES(?,?,?,?,?,'DISPATCHING',?,?,?,?,?,?)""",
+                (
+                    attempt_id,
+                    run_id,
+                    rank,
+                    attempt_no,
+                    shortlist_row["strategy_id"],
+                    json.dumps(bound, sort_keys=True, separators=(",", ":")),
+                    dispatch_id,
+                    owner,
+                    lease_until,
+                    now,
+                    now,
+                ),
+            )
+            cursor = await tx.execute(
+                """UPDATE generator_milestones
+                      SET state='DISPATCHING',state_version=state_version+1,updated_at=?
+                    WHERE run_id=? AND state='SHORTLISTED'""",
+                (now, run_id),
+            )
+            if cursor.rowcount != 1:
+                raise RuntimeError("Fresh dispatch milestone CAS failed")
+            await tx.commit()
+            return {
+                "attempt_id": attempt_id,
+                "run_id": run_id,
+                "rank": rank,
+                "attempt_no": attempt_no,
+                "strategy_id": shortlist_row["strategy_id"],
+                "status": "DISPATCHING",
+                "expected_binding": bound,
+                "dispatch_id": dispatch_id,
+                "dispatch_owner": owner,
+                "dispatch_lease_until": lease_until,
+                "dispatch_started_at": now,
+                "dispatch_claimed": True,
+            }
+
+        except Exception:
+            await tx.rollback()
+            raise
+        finally:
+            await tx.close()
+
+    async def claim_active_validation_dispatch(
+        self, run_id: str, *, owner: str, lease_seconds: int
+    ) -> dict[str, Any] | None:
+        attempt = await self.get_active_validation_attempt(run_id)
+        if attempt is None:
+            return None
+        return await self.claim_validation_dispatch(
+            run_id,
+            {"rank": attempt["rank"], "strategy_id": attempt["strategy_id"]},
+            attempt["expected_binding"],
+            owner=owner,
+            lease_seconds=lease_seconds,
+        )
+
+    async def record_attempt_dispatch(
+        self, attempt_id: str, nautilus_run_id: str, artifact_dir: str
+    ) -> bool:
+        conn = self._db._conn
+        assert conn is not None
+        cursor = await conn.execute(
+            """UPDATE fresh_validation_attempts
+                  SET status='RUNNING', nautilus_run_id=?, artifact_dir=?
+                WHERE attempt_id=? AND status='DISPATCHING'""",
+            (nautilus_run_id, artifact_dir, attempt_id),
+        )
+        if cursor.rowcount:
+            await conn.execute(
+                """UPDATE generator_milestones SET state='VALIDATING',
+                          state_version=state_version+1, updated_at=?
+                    WHERE run_id=(SELECT run_id FROM fresh_validation_attempts WHERE attempt_id=?)
+                      AND state='DISPATCHING'""",
+                (datetime.now(timezone.utc).isoformat(), attempt_id),
+            )
+        await conn.commit()
+        return cursor.rowcount == 1
+
+    async def get_active_validation_attempt(self, run_id: str) -> dict[str, Any] | None:
+        attempts = await self.get_validation_attempts(run_id, active_only=True)
+        return attempts[-1] if attempts else None
+
+    async def get_validation_attempts(
+        self, run_id: str, *, active_only: bool = False
+    ) -> list[dict[str, Any]]:
+        conn = self._db._conn
+        assert conn is not None
+        where = " AND status IN ('DISPATCHING','RUNNING')" if active_only else ""
+        async with conn.execute(
+            f"SELECT * FROM fresh_validation_attempts WHERE run_id=?{where} ORDER BY rank, attempt_no",
+            (run_id,),
+        ) as cursor:
+            rows = await cursor.fetchall()
+            columns = [item[0] for item in cursor.description or ()]
+        result = []
+        for row in rows:
+            result.append(self._decode_validation_attempt(columns, row))
+        return result
+
+    async def reject_validation_attempt(
+        self, attempt: dict[str, Any], receipt: dict[str, Any]
+    ) -> None:
+        conn = self._db._conn
+        assert conn is not None
+        now = datetime.now(timezone.utc).isoformat()
+        await conn.execute(
+            """UPDATE fresh_validation_attempts
+                  SET status='REJECTED', receipt_json=?, receipt_sha256=?, completed_at=?
+                WHERE attempt_id=? AND status IN ('DISPATCHING','RUNNING')""",
+            (
+                json.dumps(receipt, sort_keys=True), receipt.get("receipt_sha256"), now,
+                attempt["attempt_id"],
+            ),
+        )
+        await conn.execute(
+            """UPDATE generator_milestones SET state='SHORTLISTED', next_rank=?,
+                      state_version=state_version+1, updated_at=?
+                WHERE run_id=? AND state IN ('DISPATCHING','VALIDATING')""",
+            (int(attempt["rank"]) + 1, now, attempt["run_id"]),
+        )
+        generation_id = attempt.get("expected_binding", {}).get("generation_id")
+        if generation_id:
+            await conn.execute(
+                """UPDATE fresh_replay_generations
+                      SET status='SUPERSEDED', completed_at=?
+                    WHERE generation_id=? AND status='RUNNING'""",
+                (now, generation_id),
+            )
+        await conn.commit()
+
+    async def interrupt_validation_attempt(
+        self, attempt: dict[str, Any], receipt: dict[str, Any]
+    ) -> None:
+        """Retain candidate rank so recovery can supersede and replay its full window."""
+        conn = self._db._conn
+        assert conn is not None
+        now = datetime.now(timezone.utc).isoformat()
+        await conn.execute(
+            """UPDATE fresh_validation_attempts SET status='INTERRUPTED',receipt_json=?,completed_at=?
+                 WHERE attempt_id=? AND status IN ('DISPATCHING','RUNNING')""",
+            (json.dumps(receipt, sort_keys=True), now, attempt["attempt_id"]),
+        )
+        await conn.execute(
+            """UPDATE generator_milestones SET state='SHORTLISTED',state_version=state_version+1,
+                      updated_at=? WHERE run_id=? AND state='VALIDATING'""",
+            (now, attempt["run_id"]),
+        )
+        await conn.commit()
+
+    async def commit_validated_candidate(
+        self, attempt: dict[str, Any], receipt: dict[str, Any]
+    ) -> bool:
+        from uuid import uuid4
+        import aiosqlite
+        now = datetime.now(timezone.utc).isoformat()
+        candidate_id = f"candidate_{uuid4().hex}"
+        tx = await aiosqlite.connect(self._db._path)
+        try:
+            await tx.execute("PRAGMA foreign_keys=ON")
+            await tx.execute("BEGIN IMMEDIATE")
+            async with tx.execute(
+                "SELECT validated_candidate_id FROM generator_milestones WHERE run_id=?",
+                (attempt["run_id"],),
+            ) as cursor:
+                existing = await cursor.fetchone()
+            if existing and existing[0]:
+                await tx.rollback()
+                return False
+            await tx.execute(
+                """UPDATE fresh_validation_attempts SET status='ACCEPTED', receipt_json=?,
+                          receipt_sha256=?, completed_at=? WHERE attempt_id=?""",
+                (
+                    json.dumps(receipt, sort_keys=True), receipt["receipt_sha256"], now,
+                    attempt["attempt_id"],
+                ),
+            )
+            await tx.execute(
+                """INSERT INTO validated_candidates (
+                       candidate_id, run_id, strategy_id, attempt_id, status,
+                       receipt_sha256, created_at
+                   ) VALUES (?, ?, ?, ?, 'VALIDATED', ?, ?)""",
+                (
+                    candidate_id, attempt["run_id"], attempt["strategy_id"],
+                    attempt["attempt_id"], receipt["receipt_sha256"], now,
+                ),
+            )
+            await tx.execute(
+                """UPDATE generator_milestones SET state='VALIDATED',
+                          validated_candidate_id=?, state_version=state_version+1,
+                          updated_at=? WHERE run_id=? AND state='VALIDATING'""",
+                (candidate_id, now, attempt["run_id"]),
+            )
+            await tx.commit()
+            return True
+        except Exception:
+            await tx.rollback()
+            raise
+        finally:
+            await tx.close()
+
+    async def get_validated_candidate(self, run_id: str) -> dict[str, Any] | None:
+        conn = self._db._conn
+        assert conn is not None
+        async with conn.execute(
+            "SELECT * FROM validated_candidates WHERE run_id=?", (run_id,)
+        ) as cursor:
+            row = await cursor.fetchone()
+            columns = [item[0] for item in cursor.description or ()]
+        return dict(zip(columns, row)) if row else None
+
+    async def get_validated_candidate_export(self, run_id: str) -> dict[str, Any] | None:
+        """Return the exact P0-5 candidate/YAML/fresh binding for Campaign bridging."""
+        conn = self._db._conn
+        assert conn is not None
+        async with conn.execute(
+            """SELECT v.candidate_id,v.run_id,v.strategy_id,v.attempt_id,v.status,
+                      v.receipt_sha256,s.strategy_name,s.yaml_content,
+                      a.expected_binding_json,a.receipt_json,a.artifact_dir
+                 FROM validated_candidates v
+                 JOIN generator_strategies s ON s.id=v.strategy_id
+                 JOIN fresh_validation_attempts a ON a.attempt_id=v.attempt_id
+                WHERE v.run_id=?""",
+            (run_id,),
+        ) as cursor:
+            row = await cursor.fetchone()
+            columns = [item[0] for item in cursor.description or ()]
+        if not row:
+            return None
+        value = dict(zip(columns, row))
+        from backend.generator.screening_priority import canonical_yaml_sha256
+
+        yaml_bytes = value["yaml_content"].encode("utf-8")
+        raw_yaml_sha256 = hashlib.sha256(yaml_bytes).hexdigest()
+        canonical_yaml_hash = canonical_yaml_sha256(value["yaml_content"])
+        expected_binding = json.loads(value.pop("expected_binding_json"))
+        fresh_receipt = json.loads(value.pop("receipt_json"))
+        receipt_sha256 = fresh_receipt.pop("receipt_sha256", None)
+        receipt_body = dict(fresh_receipt)
+        computed_receipt_sha256 = hashlib.sha256(
+            json.dumps(
+                receipt_body, sort_keys=True, separators=(",", ":"),
+                ensure_ascii=False, allow_nan=False,
+            ).encode("utf-8")
+        ).hexdigest()
+        fresh_receipt["receipt_sha256"] = receipt_sha256
+        fresh_artifact_raw_yaml_sha256 = (fresh_receipt.get("artifact_hashes") or {}).get(
+            "strategy.yaml"
+        )
+        if (
+            fresh_receipt.get("accepted") is not True
+            or fresh_receipt.get("result_class") != "VALIDATED"
+            or receipt_sha256 != value["receipt_sha256"]
+            or receipt_sha256 != computed_receipt_sha256
+        ):
+            raise ValidatedCandidateExportError("Fresh receipt authority is invalid")
+        if raw_yaml_sha256 != fresh_artifact_raw_yaml_sha256:
+            raise ValidatedCandidateExportError(
+                "validated export raw YAML does not match the Fresh strategy artifact"
+            )
+        if canonical_yaml_hash != expected_binding.get("yaml_sha256"):
+            raise ValidatedCandidateExportError(
+                "validated export canonical YAML does not match the Fresh binding"
+            )
+        value["raw_yaml_sha256"] = raw_yaml_sha256
+        value["fresh_artifact_raw_yaml_sha256"] = fresh_artifact_raw_yaml_sha256
+        value["canonical_yaml_sha256"] = canonical_yaml_hash
+        value["expected_binding"] = expected_binding
+        value["fresh_receipt"] = fresh_receipt
+        return value
+
+    async def mark_milestone_exhausted(self, run_id: str, reason: str) -> None:
+        conn = self._db._conn
+        assert conn is not None
+        await conn.execute(
+            """UPDATE generator_milestones SET state='COMPLETED_NO_VALIDATED_CANDIDATE',
+                      terminal_reason=?, state_version=state_version+1, updated_at=?
+                WHERE run_id=? AND state IN ('GENERATING','SHORTLISTED')""",
+            (reason, datetime.now(timezone.utc).isoformat(), run_id),
+        )
+        await conn.commit()
+
+    async def fail_milestone_admission(self, run_id: str, reason: str) -> None:
+        """Fail a bundle after durable admission but before SCREENING dispatch."""
+        conn = self._db._conn
+        assert conn is not None
+        now = datetime.now(timezone.utc).isoformat()
+        await conn.execute(
+            """UPDATE generator_milestones SET state='FAILED', terminal_reason=?,
+                      state_version=state_version+1, updated_at=?
+                WHERE run_id=? AND state='GENERATING'""",
+            (reason, now, run_id),
+        )
+        await conn.execute(
+            """UPDATE generator_runs SET status='error', error_message=?, updated_at=?,
+                      completed_at=? WHERE run_id=? AND status='staged'""",
+            (reason, now, now, run_id),
+        )
+        await conn.commit()
+
+    async def append_milestone_audit(
+        self, run_id: str, event: str, details: dict[str, Any]
+    ) -> None:
+        conn = self._db._conn
+        assert conn is not None
+        await conn.execute(
+            "INSERT INTO milestone_audit (run_id,event,details_json,created_at) VALUES (?,?,?,?)",
+            (
+                run_id, event, json.dumps(details, sort_keys=True),
+                datetime.now(timezone.utc).isoformat(),
+            ),
+        )
+        await conn.commit()
+
+    async def get_milestone_audit(self, run_id: str) -> list[dict[str, Any]]:
+        conn = self._db._conn
+        assert conn is not None
+        async with conn.execute(
+            "SELECT event,details_json,created_at FROM milestone_audit WHERE run_id=? ORDER BY id",
+            (run_id,),
+        ) as cursor:
+            rows = await cursor.fetchall()
+        return [
+            {"event": row[0], "details": json.loads(row[1]), "created_at": row[2]}
+            for row in rows
+        ]
 
     async def prepare_request_run_retry(self, run_id: str) -> bool:
         """Atomically move a staged/launch-error reservation back to runnable."""
@@ -1009,6 +1955,17 @@ class GeneratorStorage:
             (run_id,),
         ) as cur:
             row = await cur.fetchone()
+        if row and not row[1]:
+            async with conn.execute(
+                "SELECT source_run_id,source_request_payload_sha256 FROM strategy_fallback_intent_refs WHERE run_id=?",
+                (run_id,),
+            ) as cur:
+                reference = await cur.fetchone()
+            if reference is not None:
+                source_intent = await self.get_strategy_intent(str(reference[0]))
+                if request_payload_sha256(source_intent) != reference[1]:
+                    raise ValueError(f"StrategyIntent reference for run '{run_id}' is corrupt")
+                return source_intent
         if not row or not row[0] or not row[1]:
             raise ValueError(f"request-aware run '{run_id}' has no StrategyIntent")
         try:
@@ -1919,6 +2876,133 @@ class GeneratorStorage:
 
         return result
 
+    async def start_fresh_generation(
+        self, operation_id: str, sealed_binding_sha256: str,
+        *, supersedes_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Allocate an append-only replay generation for one immutable window."""
+        from uuid import uuid4
+
+        if len(sealed_binding_sha256) != 64:
+            raise ValueError("sealed binding sha256 is required")
+        conn = self._db._conn
+        assert conn is not None
+        async with conn.execute(
+            "SELECT COALESCE(MAX(generation_no),0) FROM fresh_replay_generations WHERE operation_id=?",
+            (operation_id,),
+        ) as cursor:
+            generation_no = int((await cursor.fetchone())[0]) + 1
+        generation_id = f"freshgen_{uuid4().hex}"
+        now = datetime.now(timezone.utc).isoformat()
+        await conn.execute(
+            """INSERT INTO fresh_replay_generations(
+                   generation_id,operation_id,generation_no,sealed_binding_sha256,
+                   status,started_at,supersedes_id
+               ) VALUES(?,?,?,?, 'RUNNING',?,?)""",
+            (generation_id, operation_id, generation_no, sealed_binding_sha256, now, supersedes_id),
+        )
+        await conn.commit()
+        return {
+            "generation_id": generation_id, "operation_id": operation_id,
+            "generation_no": generation_no, "sealed_binding_sha256": sealed_binding_sha256,
+            "status": "RUNNING", "supersedes_id": supersedes_id,
+        }
+
+    async def append_fresh_checkpoint(
+        self, generation_id: str, day_index: int, interval_from: str,
+        interval_to: str, progress: dict[str, Any], previous_sha256: str | None,
+    ) -> dict[str, Any]:
+        """CAS-append one observational day; never stores resumable engine state."""
+        conn = self._db._conn
+        assert conn is not None
+        async with conn.execute(
+            "SELECT status FROM fresh_replay_generations WHERE generation_id=?",
+            (generation_id,),
+        ) as cursor:
+            generation = await cursor.fetchone()
+        if generation is None or generation[0] != "RUNNING":
+            raise ValueError("Fresh generation is not running")
+        async with conn.execute(
+            """SELECT day_index,checkpoint_sha256 FROM fresh_daily_checkpoints
+                 WHERE generation_id=? ORDER BY day_index DESC LIMIT 1""",
+            (generation_id,),
+        ) as cursor:
+            prior = await cursor.fetchone()
+        expected_index = 0 if prior is None else int(prior[0]) + 1
+        expected_previous = None if prior is None else prior[1]
+        if day_index != expected_index or previous_sha256 != expected_previous:
+            raise ValueError("checkpoint previous hash or day index mismatch")
+        canonical = {
+            "generation_id": generation_id, "day_index": int(day_index),
+            "interval_from": interval_from, "interval_to": interval_to,
+            "progress": progress, "previous_sha256": previous_sha256,
+        }
+        checkpoint_sha256 = hashlib.sha256(
+            json.dumps(canonical, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
+        ).hexdigest()
+        await conn.execute(
+            """INSERT INTO fresh_daily_checkpoints(
+                   generation_id,day_index,interval_from,interval_to,progress_json,
+                   previous_sha256,checkpoint_sha256,created_at
+               ) VALUES(?,?,?,?,?,?,?,?)""",
+            (generation_id, day_index, interval_from, interval_to,
+             json.dumps(progress, sort_keys=True, separators=(",", ":")),
+             previous_sha256, checkpoint_sha256, datetime.now(timezone.utc).isoformat()),
+        )
+        await conn.commit()
+        return canonical | {"checkpoint_sha256": checkpoint_sha256}
+
+    async def complete_fresh_generation(
+        self, generation_id: str, *, expected_days: int,
+    ) -> dict[str, Any]:
+        conn = self._db._conn
+        assert conn is not None
+        async with conn.execute(
+            "SELECT COUNT(*),MIN(day_index),MAX(day_index) FROM fresh_daily_checkpoints WHERE generation_id=?",
+            (generation_id,),
+        ) as cursor:
+            count, minimum, maximum = await cursor.fetchone()
+        if int(count) != expected_days or minimum != 0 or maximum != expected_days - 1:
+            raise ValueError("complete window checkpoint chain is required")
+        now = datetime.now(timezone.utc).isoformat()
+        cursor = await conn.execute(
+            """UPDATE fresh_replay_generations SET status='COMPLETE',completed_at=?
+                 WHERE generation_id=? AND status='RUNNING'""",
+            (now, generation_id),
+        )
+        if cursor.rowcount != 1:
+            raise ValueError("Fresh generation cannot be completed")
+        await conn.commit()
+        return {"generation_id": generation_id, "status": "COMPLETE", "expected_days": expected_days}
+
+    async def recover_fresh_generation(
+        self, operation_id: str, *, sealed_binding_sha256: str,
+    ) -> dict[str, Any]:
+        """Supersede partial work and restart from the sealed beginning."""
+        conn = self._db._conn
+        assert conn is not None
+        async with conn.execute(
+            """SELECT generation_id,sealed_binding_sha256,status
+                 FROM fresh_replay_generations WHERE operation_id=?
+                 ORDER BY generation_no DESC LIMIT 1""",
+            (operation_id,),
+        ) as cursor:
+            prior = await cursor.fetchone()
+        if prior is None:
+            return await self.start_fresh_generation(operation_id, sealed_binding_sha256)
+        if prior[1] != sealed_binding_sha256:
+            raise ValueError("sealed binding mutation is not recoverable")
+        if prior[2] == "COMPLETE":
+            raise ValueError("complete Fresh generation cannot be recovered")
+        await conn.execute(
+            "UPDATE fresh_replay_generations SET status='SUPERSEDED' WHERE generation_id=? AND status='RUNNING'",
+            (prior[0],),
+        )
+        await conn.commit()
+        return await self.start_fresh_generation(
+            operation_id, sealed_binding_sha256, supersedes_id=prior[0]
+        )
+
     async def get_strategy_yaml(self, strategy_id: int) -> str | None:
         """Retorna solo el YAML de una estrategia (para download)."""
         conn = self._db._conn
@@ -1992,9 +3076,18 @@ class GeneratorStorage:
             "DELETE FROM llm_iterations WHERE run_id = ?", (run_id,)
         )
 
-        cursor = await conn.execute(
-            "DELETE FROM generator_strategies WHERE run_id = ?", (run_id,)
-        )
+        validated = await self.get_validated_candidate(run_id)
+        if validated is None:
+            cursor = await conn.execute(
+                "DELETE FROM generator_strategies WHERE run_id = ?", (run_id,)
+            )
+        else:
+            # A VALIDATED candidate is content-bound authority. Keep its YAML and
+            # bound Fresh attempt so deletion cannot turn a durable export into a lie.
+            cursor = await conn.execute(
+                "DELETE FROM generator_strategies WHERE run_id = ? AND id != ?",
+                (run_id, validated["strategy_id"]),
+            )
         strats_deleted = cursor.rowcount
 
         async with conn.execute(
