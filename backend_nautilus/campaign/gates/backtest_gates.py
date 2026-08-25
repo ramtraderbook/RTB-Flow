@@ -81,6 +81,24 @@ RESULT_CLASS_SCREENING = "SCREENING"
 RESULT_CLASS_VALIDATED = "VALIDATED"
 
 
+class BoundedReplayWitnessGate:
+    """Imports an already verified bounded Fresh witness without replaying it."""
+
+    gate_id = "replay"
+
+    def evaluate(self, ctx: GateContext, *, artifact_dir: str, expected_receipt: dict[str, Any]) -> GateResult:
+        path = Path(artifact_dir)
+        accepted = expected_receipt.get("accepted") is True
+        valid = accepted and expected_receipt.get("result_class") == "VALIDATED"
+        valid = valid and expected_receipt.get("purpose") == "BOUNDED_EXECUTABILITY_FIDELITY"
+        return GateResult(
+            gate_id=self.gate_id, campaign_id=ctx.campaign_id, candidate_id=ctx.candidate_id,
+            verdict=Verdict.PASS if valid and path.is_dir() else Verdict.ENGINE_ERROR,
+            artifact_path=str(path), artifact_sha256=expected_receipt.get("receipt_sha256"),
+            details={"fresh_generation_id": expected_receipt.get("generation_id")}, produced_at_ms=ctx.now_ms,
+        )
+
+
 def _read_metrics(results_dir: str) -> tuple[Path, dict[str, Any] | None, str | None]:
     """Lee `metrics.json` desde `results_dir` -- `results_dir` es SIEMPRE
     explicito del caller (ver docstring de modulo, "Discovery")."""

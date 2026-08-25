@@ -102,7 +102,7 @@ CAMPAIGN_TABLES_DDL: tuple[str, ...] = (
 # Mapas aditivos (convencion `_reconcile_columns`, ver docstring de modulo).
 # Cualquier columna nueva futura se declara aca, nunca en el `CREATE TABLE`
 # de una tabla ya en produccion.
-CAMPAIGNS_ADDED_COLUMNS: dict[str, str] = {}
+CAMPAIGNS_ADDED_COLUMNS: dict[str, str] = {"evidence_profile": "TEXT"}
 
 # `approved_params_sha256` (judgment day round 1, Finding A -- CRITICAL):
 # hash de contenido del espacio de parametros que el owner efectivamente
@@ -118,7 +118,13 @@ CAMPAIGN_CANDIDATES_ADDED_COLUMNS: dict[str, str] = {
     "approved_params_sha256": "TEXT",
 }
 CAMPAIGN_TRANSITIONS_ADDED_COLUMNS: dict[str, str] = {}
-CAMPAIGN_GATE_RESULTS_ADDED_COLUMNS: dict[str, str] = {}
+CAMPAIGN_GATE_RESULTS_ADDED_COLUMNS: dict[str, str] = {
+    "evidence_profile": "TEXT",
+    "evidence_scope": "TEXT",
+    "full_is_performance_claim": "INTEGER",
+    "producer_id": "TEXT",
+    "cache_mode": "TEXT",
+}
 CAMPAIGN_OOS_LOOKS_ADDED_COLUMNS: dict[str, str] = {}
 
 # Tabla de reconciliacion: (nombre_de_tabla, mapa_de_columnas_agregadas).
