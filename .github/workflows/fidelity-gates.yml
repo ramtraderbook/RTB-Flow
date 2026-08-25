@@ -1,10 +1,10 @@
 name: Nautilus Fidelity Gates
 
+# Hosted GitHub Actions is retired (no paid minutes). Canonical gate:
+#   python scripts/run_fidelity_gates.py --gate-scope pr
+# Keep this file as a dispatch-only recipe in case Actions is ever re-enabled.
 on:
-  push:
-    branches: [main, master]
-  pull_request:
-    branches: [main, master]
+  workflow_dispatch: {}
 
 jobs:
   fidelity-gates:
