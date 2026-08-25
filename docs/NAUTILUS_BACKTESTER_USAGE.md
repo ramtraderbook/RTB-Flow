@@ -541,6 +541,32 @@ Expected:
 - Shows validation key fields including `symbol`, `execution_mode`, `code_hash`, and `actor_plan_hash`.
 - Creates no cache files.
 
+### 2.1 Discover current hash and cache coverage
+
+Historical evidence recorded on 2026-08-16 covered **181/181 days** from
+**2026-01-01 through 2026-06-30**, with 327,890,966 source ticks and
+`code_hash=bbd2bf3d1d5e3d20` (Engram observation `#4387`). That record is evidence for
+that run only. During the 2026-08-25 audit, the local cache directory contained no
+artifacts and no build/status report, so current availability MUST be discovered rather
+than inferred from the historical record.
+
+Compute the hash from the current checkout:
+
+```bash
+python -B -c "from backend_nautilus.backtest.cache import _compute_hash_for_backend_nautilus; print(_compute_hash_for_backend_nautilus())"
+```
+
+Load and validate the requested content range:
+
+```bash
+python -B -c "from backend_nautilus.backtest.cache import check_nautilus_cache_coverage; r=check_nautilus_cache_coverage('2026-01-01','2026-06-30'); print('code_hash:', r.resolved_context.code_hash); print('uncovered_dates:', r.uncovered_dates); print('build_command:', r.build_command)"
+```
+
+This second command is the correctness gate: it loads cache content and rejects stale,
+corrupt, or dead-but-readable days. `GET /api/cache/nautilus-status` intentionally uses a
+faster filename scan and returns `coverage_method=filename_estimate`. Treat that endpoint
+as an estimate for UI discovery, not as content-verified coverage.
+
 ### 3. Native cache build for screening
 
 ```bash
@@ -556,13 +582,13 @@ Expected:
 - Output prints validation key.
 - Cache uses `compat_fixed_slippage` and the full canonical actor plan unless a later supported variant is documented.
 
-**From UI (PR2):** In Generator page → CachePanel there is a "Nautilus Cache Build (SCREENING only)" section. It calls `POST /api/cache/build-nautilus` (with date_from/to, chunk_days, warmup_days, workers) and polls the shared `/api/cache/jobs` + `/jobs/{id}` (log tail + cancel). Coverage status comes from `GET /api/cache/nautilus-status?date_from=...&date_to=...` (surfaces `uncovered_dates` + `build_command` from `check_nautilus_cache_coverage`). Same semantics as CLI. Use for Generator mass-batch SCREENING (`use_nautilus=true`).
+**From UI (PR2):** In Generator page → CachePanel there is a "Nautilus Cache Build (SCREENING only)" section. It calls `POST /api/cache/build-nautilus` (with date_from/to, chunk_days, warmup_days, workers) and polls the shared `/api/cache/jobs` + `/jobs/{id}` (log tail + cancel). Coverage status comes from `GET /api/cache/nautilus-status?date_from=...&date_to=...`; this is a filename estimate labeled `coverage_method=filename_estimate`, not the content-loading result from `check_nautilus_cache_coverage()`. The Generator build preflight performs the stricter content check. Use this flow for Generator mass-batch SCREENING (`use_nautilus=true`).
 
 **From UI (PR3):** In Generator ResultsTable (per-run strategies list), rows with `result_class=SCREENING` (nautilus_native cache mass-batch) now show a "Validate fresh" button. It reuses the canonical `/api/nautilus/backtest/run` launch (with `cache_mode: "none"`, `execution_mode: "nautilus_trade_fill"`, inline yaml from the screening record + dates/capital from the generator run detail) to produce a fresh replay. On success it records lineage (promoted_to_nautilus_run_id) via generator promote mark (stored in the screening strat's fitness_json for audit). Always follow up in the Nautilus panel: only `result_class=VALIDATED` + `cache_source=none` + gates passed is promotable per the ladder. This is the required SCREENING→VALIDATED step — never promote cache results directly.
 
 The build produces valid `nautilus_native` cache entries consumable by `--use-nautilus-cache` (or the pre-flight gate in Generator dispatch). Always validate finalists with fresh replay (no cache flags).
 
-**Optional post-build parity canary (`--verify-parity`, JD-A-R5 M1b):** by default the build above runs NO fidelity verification at all (a loud `[WARNING]` prints at build start when this flag is absent). The BLIND `spot_check` gate (snapshot-vs-snapshot — blind to evaluator-lane bugs, see `cache_verify.py`'s module docstring) is NOT always-on either — it is a separate opt-in `--spot-check` flag on `scripts/build_cache_range_driver.py` only, itself default OFF, and the range driver never forwards `--verify-parity` to its child build. To certify a build against the REAL signal-parity gate (`compare_entry_times`, which drives a genuine fresh `BacktestEngine` replay per canary strategy and compares actual booked entries), pass `--verify-parity`:
+**Optional post-build parity canary (`--verify-parity`, JD-A-R5 M1b):** by default the build above runs NO fidelity verification at all (a loud `[WARNING]` prints at build start when this flag is absent). The BLIND `spot_check` gate (snapshot-vs-snapshot — blind to evaluator-lane bugs, see `cache_verify.py`'s module docstring) is NOT always-on either — it is a separate opt-in `--spot-check` flag on `scripts/build_cache_range_driver.py`, itself default OFF. The range driver DOES forward `--verify-parity`, repeated `--verify-parity-strategy` values, and `--allow-vacuous` to its child build when explicitly enabled; all remain OFF by default. To certify a build against the REAL signal-parity gate (`compare_entry_times`, which drives a genuine fresh `BacktestEngine` replay per canary strategy and compares actual booked entries), pass `--verify-parity`:
 
 ```bash
 C:/Users/ramir/Desktop/RTB-Flow-v1.0/.venv-nautilus/Scripts/python.exe \

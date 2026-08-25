@@ -297,6 +297,33 @@ Confirmaciones:
 
 **Gotcha de fixtures:** una YAML no dispara si el `stop_loss` resuelve a `None` (naked-SL ⇒ downgrade a HOLD en `yaml_signal_strategy._evaluate`) o si `enabled: false`. Para tests de motor usar `stop_loss: {type: fixed_pct}` y `enabled: true`. Fixtures en `backend/signals/strategies/enginetest_{a,b,c}_*.yaml`.
 
+### 6.2 Historical UI-driven three-mode verification (2026-07-18)
+
+This section preserves bounded historical evidence from commit `f239bf3` (Engram
+observation `#2817`). It describes runs made in an isolated clean worktree at commit
+`c99d23c`; it does **not** claim that the same data, cache, or runtime is available or
+reproducible in the current checkout.
+
+- Two non-depth YAML strategies were each launched through the UI in all three modes:
+  Cribado, Replay compat, and Replay Nautilus. All six runs completed without a crash.
+- Test 1 used `05152026_diagnostic_vwap_tap_fidelity` over 2026-01-15 through
+  2026-01-16 and produced 27 trades in every mode. Cribado and Replay compat both
+  reported PnL -79.24; Replay Nautilus reported -66.17.
+- Test 2 used `enginetest_a_vwap_long` over 2026-03-10 through 2026-03-12 and
+  produced 109 trades in every mode. Cribado and Replay compat both reported PnL
+  -29.51; Replay Nautilus reported -22.83.
+- Cribado and Replay compat were bit-exact for these warmup-insensitive cases. The native
+  PnL gap was expected because the fill models differ by design.
+- Result classes were honest: `SCREENING` for Cribado, `COMPAT` for Replay compat, and
+  `EXPERIMENTAL` for Replay Nautilus because `gate_status=untested`.
+- Test 1 used the saved-strategy selector. Test 2 used direct YAML input, for which the
+  UI correctly blocked launch until YAML validation completed. The browser console
+  recorded zero errors.
+- Absolute runtimes were intentionally excluded as benchmark evidence because the host
+  CPU was saturated during the runs.
+- The temporary worktree, processes, and junctions used for the run were removed after
+  evidence capture.
+
 ---
 
 ## 7. Qué NO se acepta como solución final
