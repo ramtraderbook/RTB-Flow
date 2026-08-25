@@ -17,6 +17,9 @@ screening runs are unaffected by these changes.
 | RH-4 | Parity canary cannot certify an empty-vs-empty comparison | MUST |
 | RH-5 | Canary date selection excludes corrupt and dead days | MUST |
 | RH-6 | Missing reference tables produce one notice per run | MUST |
+| RH-7 | Benchmark discovery excludes dead-but-readable days | MUST |
+| RH-8 | Cache status identifies filename estimates versus content verification | MUST |
+| RH-9 | Snapshot spot-check cannot pass vacuously by default | MUST |
 
 ---
 
@@ -155,3 +158,64 @@ silent or emit a notice for every bar.
 - GIVEN an actor starts without its reference table
 - WHEN it starts and processes multiple subsequent events
 - THEN exactly one absent-table INFO record is emitted for that actor
+
+---
+
+### Requirement RH-7: Benchmark Discovery Excludes Dead-But-Readable Days
+
+`benchmark_nautilus_cache._discover_cache_dates()` MUST exclude a cache day that is
+hash-valid and readable but satisfies `is_dead_day()`. Healthy days MUST remain eligible
+for benchmarking.
+
+#### Scenario: Dead day is not benchmarkable
+
+- GIVEN a hash-valid readable cache artifact is dead
+- WHEN benchmark dates are discovered
+- THEN that date is excluded
+
+#### Scenario: Healthy day remains benchmarkable
+
+- GIVEN a hash-valid readable cache artifact is healthy
+- WHEN benchmark dates are discovered
+- THEN that date is included
+
+---
+
+### Requirement RH-8: Cache Status Endpoint Coverage Honesty
+
+`GET /api/cache/nautilus-status` MUST expose a machine-readable `coverage_method` that
+identifies whether its answer is a filename estimate or content-verified coverage. A
+filename-only scan MUST report `filename_estimate`; it MUST NOT be presented as the
+content-verified truth provided by `check_nautilus_cache_coverage()`.
+
+#### Scenario: Filename-only estimate is labeled
+
+- GIVEN the status endpoint classifies cache files without loading their content
+- WHEN it returns coverage fields
+- THEN `coverage_method` is `filename_estimate`
+
+#### Scenario: Content verification is identified when used
+
+- GIVEN a consumer consults content-verified cache coverage
+- WHEN it presents that result
+- THEN it distinguishes the result from a filename-only estimate
+
+---
+
+### Requirement RH-9: Spot-Check Non-Vacuity Guard
+
+`spot_check_day_against_fresh()` MUST fail loudly when both cached and fresh lanes produce
+zero snapshots. An `allow_vacuous` escape MAY permit a legitimate data-gap day, but it
+MUST default to false.
+
+#### Scenario: Empty snapshot comparison fails by default
+
+- GIVEN both cached and fresh lanes produce zero snapshots
+- WHEN the spot-check runs with the default configuration
+- THEN it raises a vacuous-comparison error
+
+#### Scenario: Explicit acknowledgement permits an empty day
+
+- GIVEN both lanes produce zero snapshots for a legitimate data gap
+- WHEN the spot-check runs with `allow_vacuous=True`
+- THEN the empty comparison is permitted

@@ -211,6 +211,41 @@ Neither lane may use a lossy percentage round-trip such as `*100//100`.
 - WHEN both lanes are evaluated
 - THEN both receive the identical floating-point value
 
+### Requirement: Save-Time Dead-Day Gate on Nautilus Facade
+
+`NautilusCacheStorage.save()` MUST raise `CacheDeadDayError` before persisting a dead day.
+A legitimate day with zero snapshots MUST remain persistable.
+
+#### Scenario: Dead day is rejected at save time
+
+- GIVEN a `NautilusDayCache` whose snapshots satisfy `is_dead_day()`
+- WHEN `NautilusCacheStorage.save()` is called
+- THEN it raises `CacheDeadDayError` before writing the artifact
+
+#### Scenario: Legitimate empty day persists
+
+- GIVEN a `NautilusDayCache` with zero snapshots
+- WHEN `NautilusCacheStorage.save()` is called
+- THEN the artifact is persisted without a dead-day error
+
+### Requirement: Generalized Hardcoded Development-Path Detection
+
+`test_no_hardcoded_dev_paths.py` MUST scan every hash-covered actor directory for any
+machine-specific absolute development path pattern, rather than matching only one known
+username or repository path.
+
+#### Scenario: Different-username development path is caught
+
+- GIVEN a hash-covered actor contains `C:/Users/<different-user>/...`
+- WHEN the generalized source scan runs
+- THEN the test fails
+
+#### Scenario: Hash-covered tree has no development paths
+
+- GIVEN the hash-covered actor tree contains only portable defaults
+- WHEN the generalized source scan runs
+- THEN the test passes
+
 ## Non-Goals
 
 - Changing actor plan selection logic itself

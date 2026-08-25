@@ -743,3 +743,25 @@ Normal UI/API/CLI backtest execution MUST NOT produce per-tick verbose logging u
 - WHEN the backtest runs
 - THEN detailed progress and debug logging is produced as before
 
+---
+
+### Requirement: Verify-Parity Lane Imbalance-Warmup Seeding Parity
+
+For a cache built with `imbalance_warmup_enabled=True`, `_build_parity_engine()` MUST
+thread `imbalance_warmup_enabled` and `imbalance_warmup_lookback_days` into its
+`BacktestConfig`. The fresh lane shared by `spot_check_day_against_fresh()` and
+`compare_entry_times()` MUST therefore seed `ImbalanceActor` identically to the build
+lane. Caches built without imbalance warmup MUST retain their existing behavior.
+
+#### Scenario: Verify-parity passes with imbalance warmup
+
+- GIVEN a cache was built with imbalance warmup enabled and a bounded lookback
+- WHEN the fresh parity lane is constructed
+- THEN it receives the same warmup settings as the build lane
+- AND a matching cache/fresh comparison is not rejected because of missing warmup seeding
+
+#### Scenario: Non-imbalance cache is unaffected
+
+- GIVEN a cache was built without imbalance warmup
+- WHEN the fresh parity lane is constructed
+- THEN its imbalance warmup remains disabled
