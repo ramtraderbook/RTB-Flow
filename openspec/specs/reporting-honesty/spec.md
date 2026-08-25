@@ -13,7 +13,10 @@ screening runs are unaffected by these changes.
 |----|-------------|-------|
 | RH-1 | Coverage shortfall demotes native result from `RESULT_VALIDATED` to `RESULT_EXPERIMENTAL` | MUST |
 | RH-2 | `compat_fixed_slippage` returns `RESULT_COMPAT` (new class); no consumer may coerce it to VALIDATED | MUST |
-| RH-3 | Warmup-boundary fidelity pytest verifies indicator correctness across a chunk boundary | MUST |
+| RH-3 | Warmup-boundary fidelity covers small and production chunk geometry | MUST |
+| RH-4 | Parity canary cannot certify an empty-vs-empty comparison | MUST |
+| RH-5 | Canary date selection excludes corrupt and dead days | MUST |
+| RH-6 | Missing reference tables produce one notice per run | MUST |
 
 ---
 
@@ -82,20 +85,73 @@ slice as part of this change.
 
 ### Requirement RH-3: Warmup-Boundary Fidelity Test
 
-A pytest test MUST exercise a 2-chunk cache build with `chunk_days=2, warmup_days=14`
-over a date range that spans the chunk boundary. Warmup-dependent indicator values
-(at minimum one percentile-based indicator or `vwap_weekly`) MUST be non-None for all
-days in chunk 2's target window. Their values MUST match the equivalent single-chunk
-reference run over the same dates (bit-exact where deterministic).
+Automated tests MUST exercise both the small two-chunk geometry
+(`chunk_days=2`, `warmup_days=14`) and a separate slow, Nautilus-venv-gated
+production geometry (`chunk_days=30`, `warmup_days=60`). Warmup-dependent indicator
+values MUST be non-None in the second chunk's target window and MUST match the equivalent
+single-chunk reference run, bit-exact where deterministic.
 
-#### Scenario: Warmup indicators non-None after boundary
+#### Scenario: Warmup indicators are available after the boundary
 
-- GIVEN a 2-chunk build with `chunk_days=2, warmup_days=14`
-- WHEN chunk 2 processes its target window using warmup data replayed before the boundary
-- THEN warmup-dependent indicator values are non-None for all days in the target window
+- GIVEN a two-chunk build with `chunk_days=2` and `warmup_days=14`
+- WHEN the second chunk processes its target window using replayed warmup data
+- THEN warmup-dependent indicator values are non-None for every target day
 
-#### Scenario: Cross-boundary values match single-chunk reference
+#### Scenario: Cross-boundary values match a single-chunk reference
 
-- GIVEN the same date range built as one chunk versus two chunks with warmup
-- WHEN indicator values for the first day of chunk 2 are compared between builds
-- THEN values are identical (bit-exact where the computation is deterministic)
+- GIVEN the same range is built as one chunk and as two chunks with warmup
+- WHEN values for the first target day of chunk two are compared
+- THEN values are identical where the computation is deterministic
+
+#### Scenario: Production geometry preserves parallel fidelity
+
+- GIVEN a slow Nautilus-venv test with `chunk_days=30` and `warmup_days=60`
+- WHEN parallel output is compared with the contiguous reference
+- THEN cross-boundary values match
+
+---
+
+### Requirement RH-4: Parity Canary Non-Vacuity Guard
+
+`_run_parity_canary()` MUST observe at least one comparison entry before reporting a
+successful certification. When every canary produces zero entries in both lanes, it MUST
+fail loudly as vacuous unless the caller explicitly acknowledges the empty result.
+
+#### Scenario: Canary with entries passes normally
+
+- GIVEN at least one canary produces comparison entries
+- WHEN cache and fresh lanes match
+- THEN the parity canary may report success
+
+#### Scenario: Zero-signal canary does not silently pass
+
+- GIVEN every canary produces zero entries in both lanes
+- WHEN parity verification runs without explicit acknowledgement
+- THEN it raises a vacuous-comparison error instead of reporting success
+
+---
+
+### Requirement RH-5: Canary Date Selection Skips Corrupt or Dead Days
+
+`_select_canary_date()` MUST exclude corrupt and dead cached days and MUST select the next
+viable day when one exists.
+
+#### Scenario: Corrupt or dead day is excluded
+
+- GIVEN the most recent cached day is corrupt or satisfies `is_dead_day()`
+- WHEN a parity canary date is selected
+- THEN that day is skipped in favor of the next viable cached day
+
+---
+
+### Requirement RH-6: One-Shot Missing-Reference-Table Notice
+
+`FundingActor`, `NetPositionsActor`, and `LiquidationActor` MUST each emit exactly one
+`logger.info` notice per run when their reference table is absent. They MUST NOT remain
+silent or emit a notice for every bar.
+
+#### Scenario: Missing table logs exactly once
+
+- GIVEN an actor starts without its reference table
+- WHEN it starts and processes multiple subsequent events
+- THEN exactly one absent-table INFO record is emitted for that actor

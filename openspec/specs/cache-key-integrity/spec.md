@@ -127,6 +127,90 @@ Automated tests MUST verify the cache_build guard is correctly scoped:
 - WHEN `build_raw_actors_and_strategy()` is invoked
 - THEN `assert_full_canonical_plan()` raises with a clear error message
 
+### Requirement: Facade Shares Warmup and Dead-Day Skip Predicate
+
+The `build_nautilus_cache()` facade MUST route its per-day skip decision through the same
+`day_cached_with_matching_warmup()` and `is_dead_day()` predicate used by the CLI. A day
+built with mismatched warmup or containing dead snapshots MUST be rebuilt rather than
+silently skipped.
+
+#### Scenario: Facade rebuilds mismatched warmup
+
+- GIVEN a cached day was built with different warmup provenance
+- WHEN the facade evaluates whether to skip that day
+- THEN the facade rebuilds it
+
+#### Scenario: Facade does not persist a dead day
+
+- GIVEN a facade build produces a dead day
+- WHEN the facade reaches the save boundary
+- THEN the dead day is rejected rather than persisted as cached
+
+### Requirement: FULL_ACTOR_ORDER Bound to Hash Coverage
+
+An automated test MUST resolve every actor in `FULL_ACTOR_ORDER` and MUST verify that its
+source belongs to the `code_hash` input set. A new actor placed outside the hashed inputs
+MUST fail loudly.
+
+#### Scenario: All current actors are hash-covered
+
+- GIVEN the current `FULL_ACTOR_ORDER`
+- WHEN the hash-coverage test resolves every actor source
+- THEN every source is inside a hashed indicator directory or named hashed file
+
+#### Scenario: New actor outside hash inputs fails
+
+- GIVEN an actor is added to `FULL_ACTOR_ORDER` from an unhashed source location
+- WHEN the hash-coverage test runs
+- THEN the test fails and identifies the uncovered actor
+
+### Requirement: Hash Coverage Test Isolation
+
+Tests that prove `code_hash` coverage MUST mutate temporary copies of hash-covered files,
+not repository source files. The repository MUST remain untouched even if a test process
+is interrupted.
+
+#### Scenario: Coverage test leaves source untouched
+
+- GIVEN a hash-coverage mutation test uses a temporary project root
+- WHEN the test is interrupted before cleanup completes
+- THEN no hash-covered repository source file has been modified
+
+### Requirement: No Hardcoded Machine-Specific Paths in Hash-Covered Actors
+
+Actor sources covered by `code_hash`, including the `ohlcv`, `base_accumulator`, and
+`bar_stats` actors, MUST NOT use machine-specific absolute development paths as defaults.
+
+#### Scenario: Hash-covered actors contain no development path literal
+
+- GIVEN the hash-covered actor source tree
+- WHEN it is scanned for machine-specific development paths
+- THEN no such default path is present
+
+### Requirement: Deterministic Container Snapshot Ordering
+
+`isolate_containers()` MUST NOT return run-dependent ordering for `set` or `frozenset`
+values. It MUST either produce a deterministic representation or reject those values
+before snapshot serialization. The current contract rejects them with
+`CacheContractError`.
+
+#### Scenario: Set-valued snapshot cannot become run-dependent bytes
+
+- GIVEN a snapshot value is a `set` or `frozenset`
+- WHEN `isolate_containers()` processes it
+- THEN `CacheContractError` is raised instead of returning run-dependent order
+
+### Requirement: Identical Fee Float Across Parity Lanes
+
+Cache and fresh parity lanes MUST use the identical `taker_fee` floating-point value.
+Neither lane may use a lossy percentage round-trip such as `*100//100`.
+
+#### Scenario: Fee value matches bit-for-bit
+
+- GIVEN a parity comparison with an explicit `taker_fee`
+- WHEN both lanes are evaluated
+- THEN both receive the identical floating-point value
+
 ## Non-Goals
 
 - Changing actor plan selection logic itself

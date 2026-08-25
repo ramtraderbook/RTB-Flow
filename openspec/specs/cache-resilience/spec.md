@@ -10,10 +10,12 @@ stalls, and honest about failures. No evaluation output or indicator values chan
 | ID | Requirement | Level |
 |----|-------------|-------|
 | CR-1 | Chunk-level skip guard before engine construction, via canonical key resolver | MUST |
-| CR-2 | Range-by-range Python driver with atomic done-markers; skip marked ranges on relaunch | MUST |
-| CR-3 | Verify gate (`check_nautilus_cache_coverage` + spot-check) before writing done-marker | MUST |
+| CR-2 | Range-by-range driver with atomic markers and warmup/chunk provenance validation | MUST |
+| CR-3 | Verify gate rejects missing and dead-but-readable days before writing done-marker | MUST |
 | CR-4 | `cache_status.json` heartbeat written atomically after each chunk | MUST |
 | CR-5 | Sequential path exits 1 on chunk exception; both paths report and exit 1 on day-level failures | MUST |
+| CR-6 | Stale chunk reports are rejected before honesty counters are folded | MUST |
+| CR-7 | Driver parity verification is opt-in, forwarded to children, and OFF by default | MUST |
 
 ---
 
@@ -46,46 +48,80 @@ cached, `_build_chunk` MUST return `(0, 0, 0.0)` immediately without calling
 
 ---
 
-### Requirement CR-2: Range-by-Range Build Driver
+### Requirement CR-2: Range-by-Range Build Driver With Warmup/Chunk Provenance
 
-A cross-platform Python driver MUST build one date range at a time. On range completion
-it MUST write an atomic done-marker (manifest file). On relaunch, the driver MUST skip
-any range for which a done-marker already exists. Worst-case re-work on unexpected kill
-MUST be bounded to one range.
+A cross-platform Python driver MUST build one date range at a time. On range completion,
+it MUST write an atomic done-marker that records `warmup_days`, `chunk_days`, and the
+continuation policy as `warmup_before_from`.
+
+On relaunch, the driver MUST compare the marker's range identity, hashes, schema,
+warmup, chunk, and continuation values against the current invocation. Any mismatch
+MUST invalidate the marker and rebuild the range. A matching marker permits the range
+to be skipped. Worst-case re-work after an unexpected kill MUST remain bounded to one
+range.
 
 #### Scenario: Resume after kill mid-range
 
-- GIVEN range R1 is done-marked and R2 was in progress when the process was killed
-- WHEN the driver relaunches with the same configuration
-- THEN R1 is skipped; R2 is retried from the start; R3+ has not been started
+- GIVEN range R1 has a valid done-marker and range R2 was interrupted before completion
+- WHEN the driver relaunches
+- THEN R1 is skipped and R2 is retried from the beginning
 
 #### Scenario: Clean run marks all ranges
 
-- GIVEN no done-markers exist for any configured range
+- GIVEN no done-markers exist
 - WHEN the driver runs to completion without error
 - THEN each range is processed exactly once and its done-marker is written atomically
 
+#### Scenario: Different warmup invalidates a marker
+
+- GIVEN a range marker was written with `warmup_days=14`
+- WHEN the driver relaunches with `warmup_days=21`
+- THEN marker validation returns false and the range is rebuilt
+
+#### Scenario: Marker persists build provenance
+
+- GIVEN a range completes successfully
+- WHEN its done-marker is inspected
+- THEN it contains `warmup_days`, `chunk_days`, and `warmup_before_from`
+
 ---
 
-### Requirement CR-3: Verify Gate Before Range Done-Marker
+### Requirement CR-3: Verify Gate Rejects Dead-But-Readable Days
 
 Before writing the done-marker for any range, the driver MUST call
 `check_nautilus_cache_coverage()` for that range AND perform a cache-vs-fresh spot-check
-on at least one day. A failing gate MUST block the done-marker and record the failure in
-`cache_status.json`.
+on at least one day. Coverage MUST treat a readable-but-dead day, as classified by
+`is_dead_day()`, as uncovered. A failing gate MUST block the done-marker and record the
+failure in `cache_status.json`. Rebuilding a dead day MUST either produce a non-dead
+artifact or raise `CacheDeadDayError`; it MUST NOT silently persist another dead day or
+loop indefinitely.
 
-#### Scenario: Verify gate passes — done-marker written
+#### Scenario: Verify gate passes
 
-- GIVEN all days in the range are cached, non-stale, and a spot-check day matches fresh replay
+- GIVEN all days in the range are cached, non-stale, non-dead, and a spot-check day matches fresh replay
 - WHEN the verify gate runs after range completion
 - THEN the done-marker is written atomically
 
-#### Scenario: Verify gate fails — done-marker blocked
+#### Scenario: Verify gate fails
 
 - GIVEN one day is absent from storage after replay completes
 - WHEN `check_nautilus_cache_coverage()` runs for the range
 - THEN the done-marker is NOT written
 - AND the failure is recorded in `cache_status.json`
+
+#### Scenario: Dead-but-readable day is uncovered
+
+- GIVEN a requested day can be read but `is_dead_day()` returns true
+- WHEN `check_nautilus_cache_coverage()` checks the range
+- THEN that day is reported as uncovered
+- AND the done-marker is blocked
+
+#### Scenario: Rebuilt dead day converges
+
+- GIVEN a dead-but-readable day is selected for rebuild
+- WHEN the builder processes that day
+- THEN it either produces a non-dead artifact or raises `CacheDeadDayError`
+- AND it does not enter an infinite rebuild loop
 
 ---
 
@@ -128,3 +164,45 @@ process MUST exit with code 1 if any day-level failures occurred.
 - GIVEN `workers > 1` and one chunk fails
 - WHEN the build process ends
 - THEN the process exits with return code 1 (behavior unchanged from pre-fix)
+
+---
+
+### Requirement CR-6: Stale Chunk-Report Range Guard
+
+Before folding a child report into honesty or failure counters, the range driver MUST
+compare `report["range"]` with the range that was dispatched. A report for a different
+range MUST count as missing and MUST NOT contribute its totals.
+
+#### Scenario: Matching range folds normally
+
+- GIVEN a child report names the dispatched range
+- WHEN the driver folds the report
+- THEN its counters are included normally
+
+#### Scenario: Mismatched range counts as missing
+
+- GIVEN a stale child report names a different range
+- WHEN the driver attempts to fold it
+- THEN `reports_missing` increases
+- AND the stale report's totals are not folded
+
+---
+
+### Requirement CR-7: Driver Parity Pass-Through
+
+The range driver MUST accept `--verify-parity` and repeated
+`--verify-parity-strategy` values and MUST forward them to spawned child builds when
+enabled. Verification MUST remain opt-in and OFF by default, leaving the child
+invocation unchanged when the flag is absent.
+
+#### Scenario: Parity flag is forwarded
+
+- GIVEN the range driver is invoked with `--verify-parity`
+- WHEN it creates a child build command
+- THEN the child command contains `--verify-parity` and any requested strategy values
+
+#### Scenario: Default child invocation is unchanged
+
+- GIVEN the range driver is invoked without `--verify-parity`
+- WHEN it creates a child build command
+- THEN no parity-verification argument is added
