@@ -10,12 +10,13 @@ stalls, and honest about failures. No evaluation output or indicator values chan
 | ID | Requirement | Level |
 |----|-------------|-------|
 | CR-1 | Chunk-level skip guard before engine construction, via canonical key resolver | MUST |
-| CR-2 | Range-by-range driver with atomic markers and warmup/chunk provenance validation | MUST |
+| CR-2 | Range-by-range driver with marker and per-artifact provenance validation | MUST |
 | CR-3 | Verify gate rejects missing and dead-but-readable days before writing done-marker | MUST |
 | CR-4 | `cache_status.json` heartbeat written atomically after each chunk | MUST |
 | CR-5 | Sequential path exits 1 on chunk exception; both paths report and exit 1 on day-level failures | MUST |
 | CR-6 | Stale chunk reports are rejected before honesty counters are folded | MUST |
 | CR-7 | Driver parity verification is opt-in, forwarded to children, and OFF by default | MUST |
+| CR-8 | Incremental missing-day detection treats dead-but-readable days as missing | MUST |
 
 ---
 
@@ -48,27 +49,32 @@ cached, `_build_chunk` MUST return `(0, 0, 0.0)` immediately without calling
 
 ---
 
-### Requirement CR-2: Range-by-Range Build Driver With Warmup/Chunk Provenance
+### Requirement CR-2: Range-by-Range Build Driver With Provenance Validation
 
 A cross-platform Python driver MUST build one date range at a time. On range completion,
 it MUST write an atomic done-marker that records `warmup_days`, `chunk_days`, and the
 continuation policy as `warmup_before_from`.
 
-On relaunch, the driver MUST compare the marker's range identity, hashes, schema,
-warmup, chunk, and continuation values against the current invocation. Any mismatch
-MUST invalidate the marker and rebuild the range. A matching marker permits the range
-to be skipped. Worst-case re-work after an unexpected kill MUST remain bounded to one
-range.
+On relaunch, the driver MUST skip a range only when all of the following hold:
+
+- marker hashes and range identity match the current invocation;
+- marker schema, warmup, chunk, and continuation values match the current invocation;
+- every referenced day artifact exists, is readable, and is not dead; and
+- every referenced artifact's stored `warmup_days` and `chunk_start_day` provenance
+  matches the range provenance recomputed from the marker configuration.
+
+Any mismatch MUST invalidate the marker and rebuild the range. Worst-case re-work after
+an unexpected kill MUST remain bounded to one range.
 
 #### Scenario: Resume after kill mid-range
 
-- GIVEN range R1 has a valid done-marker and range R2 was interrupted before completion
-- WHEN the driver relaunches
-- THEN R1 is skipped and R2 is retried from the beginning
+- GIVEN range R1 is done-marked and R2 was in progress when the process was killed
+- WHEN the driver relaunches with the same configuration
+- THEN R1 is skipped; R2 is retried from the start; R3+ has not been started
 
 #### Scenario: Clean run marks all ranges
 
-- GIVEN no done-markers exist
+- GIVEN no done-markers exist for any configured range
 - WHEN the driver runs to completion without error
 - THEN each range is processed exactly once and its done-marker is written atomically
 
@@ -83,6 +89,19 @@ range.
 - GIVEN a range completes successfully
 - WHEN its done-marker is inspected
 - THEN it contains `warmup_days`, `chunk_days`, and `warmup_before_from`
+
+#### Scenario: Out-of-band artifact overwrite invalidates a marker
+
+- GIVEN a marker records `warmup_days=60`
+- AND one referenced day artifact was overwritten with `warmup_days=0`
+- WHEN the driver validates the marker
+- THEN validation returns false and the range is rebuilt
+
+#### Scenario: Matching per-artifact provenance remains valid
+
+- GIVEN every referenced day artifact matches the marker's warmup and chunk-start provenance
+- WHEN the driver validates the marker
+- THEN the provenance checks pass
 
 ---
 
@@ -206,3 +225,23 @@ invocation unchanged when the flag is absent.
 - GIVEN the range driver is invoked without `--verify-parity`
 - WHEN it creates a child build command
 - THEN no parity-verification argument is added
+
+---
+
+### Requirement CR-8: Dead-Day-Aware Missing-Day Detection
+
+`dates_missing_in_cache()` MUST classify a dead-but-readable day as missing so an
+idempotent incremental build rebuilds it. A healthy day and a legitimate day with zero
+snapshots MUST NOT be classified as dead.
+
+#### Scenario: Dead-but-readable day counts as missing
+
+- GIVEN a readable cache artifact whose snapshots satisfy `is_dead_day()`
+- WHEN `dates_missing_in_cache()` checks the requested dates
+- THEN the artifact's date is returned as missing
+
+#### Scenario: Legitimate empty day does not count as missing
+
+- GIVEN a readable cache artifact with zero snapshots
+- WHEN `dates_missing_in_cache()` checks the requested dates
+- THEN that date is not returned as missing
