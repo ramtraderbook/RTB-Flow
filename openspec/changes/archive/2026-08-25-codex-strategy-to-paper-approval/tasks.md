@@ -29,7 +29,7 @@ Chain strategy: feature-branch-chain
 - [x] 36.3 JD Round 1: seven-day Fresh authority and durable DISPATCHING single-flight.
 - [x] 36.4 JD Round 2: child identity binding, fail-closed pid-zero recovery, same live-run recovery.
 - [x] 37.1 VERIFY WU40 focused suites, oracle, lint/typecheck, vertical matrix, SDD verify.
-- [ ] 37.2 Stage, commit, chain, integrate, archive, and clean safely.
+- [x] 37.2 Stage, commit, chain, integrate, archive, and clean safely.
 
 ## Phase 5: Audit Remediation (each RED precedes GREEN)
 - [x] 38.1 RED `backend_nautilus/tests/test_strategy_approval_store.py::test_post_mint_same_binding_live_claim_observes_owner`; GREEN durable `strategy_approval_stage_runs` claims in `approval/store.py` and `paper_approval_driver.py`; concurrent same-binding RUNNING claims observe the owner; only an expired lease is atomically superseded.
