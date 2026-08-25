@@ -255,7 +255,7 @@ Se considera completa SOLO cuando TODO esto es verdad:
 ## 6. Fidelity Gates
 
 **Quick path:**
-1. `python scripts/run_fidelity_gates.py --gate-scope pr` — path rápido, blocker de PR.
+1. `python scripts/run_fidelity_gates.py --gate-scope pr` — path rápido, blocker local (GitHub Actions no se usa).
 2. `python scripts/run_fidelity_gates.py --gate-scope nightly` — characterization más lento.
 3. `results/fidelity_gates_summary.json` (resultados) y, en nightly, `results/parity_characterization/<run-date>.json`.
 

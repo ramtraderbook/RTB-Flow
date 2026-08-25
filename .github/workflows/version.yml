@@ -1,8 +1,8 @@
 name: Auto Version & Release
 
+# Hosted GitHub Actions is retired (no paid minutes). Do not auto-tag on push.
 on:
-  push:
-    branches: [master]
+  workflow_dispatch: {}
 
 permissions:
   contents: write

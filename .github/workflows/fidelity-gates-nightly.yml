@@ -60,9 +60,9 @@ name: Nautilus Fidelity Gates (Nightly)
 # gates are fixture-backed with NO deselects — if either of THEM skips on
 # this runner for any reason, the job still fails closed exactly as designed.
 
+# Hosted GitHub Actions is retired (no paid minutes). Canonical gate:
+#   python scripts/run_fidelity_gates.py --gate-scope nightly
 on:
-  schedule:
-    - cron: '0 6 * * *'
   workflow_dispatch: {}
 
 jobs:
