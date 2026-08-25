@@ -632,6 +632,26 @@ class ScenariosGate:
             )
         self._assert_candidate_windows_in_sample(ctx, results_root)
         now_s = ctx.now_ms / 1000.0
+        bound_artifact_path: str | None = None
+        bound_artifact_sha256: str | None = None
+        root = Path(results_root)
+        if root.is_dir():
+            for candidate in sorted(root.glob(f"scenarios_{ctx.strategy_name}_*")):
+                receipt_path = candidate / "scenarios.json"
+                payload = read_json_artifact(receipt_path)
+                meta = payload.get("meta") if isinstance(payload, dict) else None
+                if isinstance(meta, dict) and meta.get("strategy") == ctx.strategy_name:
+                    try:
+                        assert_content_bound(
+                            artifact_path=str(receipt_path),
+                            stored_hash=meta.get("strategy_yaml_sha256"),
+                            expected_yaml_sha256=ctx.minted_yaml_sha256,
+                        )
+                    except ContentMismatchError:
+                        continue
+                    bound_artifact_path = str(receipt_path)
+                    bound_artifact_sha256 = sha256_file(receipt_path)
+                    break
         try:
             check_robustness_receipt(
                 ctx.strategy_name,
@@ -649,8 +669,8 @@ class ScenariosGate:
                 campaign_id=ctx.campaign_id,
                 candidate_id=ctx.candidate_id,
                 verdict=verdict,
-                artifact_path=None,
-                artifact_sha256=None,
+                artifact_path=bound_artifact_path,
+                artifact_sha256=bound_artifact_sha256,
                 details={
                     "best_verdict": exc.best_verdict,
                     "bound_fresh_verdicts": list(exc.bound_fresh_verdicts),
@@ -665,8 +685,8 @@ class ScenariosGate:
             campaign_id=ctx.campaign_id,
             candidate_id=ctx.candidate_id,
             verdict=Verdict.PASS,
-            artifact_path=None,
-            artifact_sha256=None,
+            artifact_path=bound_artifact_path,
+            artifact_sha256=bound_artifact_sha256,
             details={"accept_caution_opt_in": self._accept_caution},
             produced_at_ms=ctx.now_ms,
         )
@@ -748,6 +768,8 @@ class LatencyGate:
         # produce `Verdict.FAIL`.
         any_bound_fresh_but_failing = False
         best_reason = "no summary.json found under results_root"
+        best_artifact_path: str | None = None
+        best_artifact_sha256: str | None = None
 
         if root.is_dir():
             for cand in sorted(root.glob(f"{ctx.strategy_name}_*")):
@@ -781,6 +803,9 @@ class LatencyGate:
                     best_reason = f"{summary_path}: expired (age={age_s / 86400.0:.2f}d)"
                     continue
 
+                best_artifact_path = str(summary_path)
+                best_artifact_sha256 = sha256_file(summary_path)
+
                 # Genuinamente bindeado y fresco -- recien ACA se lee el
                 # veredicto real del receipt (Finding F).
                 verdict_block = payload.get("verdict")
@@ -810,8 +835,8 @@ class LatencyGate:
             campaign_id=ctx.campaign_id,
             candidate_id=ctx.candidate_id,
             verdict=verdict,
-            artifact_path=None,
-            artifact_sha256=None,
+            artifact_path=best_artifact_path,
+            artifact_sha256=best_artifact_sha256,
             details={
                 "reason": best_reason,
                 "any_bound_fresh_but_failing": any_bound_fresh_but_failing,
