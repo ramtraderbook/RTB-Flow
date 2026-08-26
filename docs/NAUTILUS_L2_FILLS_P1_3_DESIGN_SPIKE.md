@@ -1,5 +1,7 @@
 # Design Spike — Book-aware fills contra el order book L2 reconstruido (Fase 3b / P1.3 / `nautilus_l2_fill`)
 
+> **IMPLEMENTATION UPDATE (2026-08):** el feed raw-L2 de indicadores descrito como dependencia ya está shipped y `LayeringActor` lo consume en SCREENING. Este avance **no implementa P1.3**: `nautilus_l2_fill`, la integración con el matching engine y la validación de fills book-aware siguen pendientes. El resto del documento conserva el baseline del spike de 2026-07.
+
 > **Tipo de documento:** DESIGN SPIKE. Es un documento de arquitectura, **cero código**.
 > No modifica `backend/`, `backend_nautilus/` ni `frontend/`. NO propone empezar a
 > implementar ahora — define CÓMO se construirá y, sobre todo, CÓMO se VALIDARÁ, para
@@ -33,7 +35,7 @@ cumplan las tres precondiciones de `docs/NAUTILUS_STATUS.md` §4.2.
 - **Queue-position real** por orden. Es **imposible** sobre el stream público de Binance
   (no expone order IDs). El techo duro está en §6 — la v1 lo modela conservador, no lo
   finge.
-- **Portar el resto del Módulo 3.2** (pulling/spoofing/layering/flipping/pay_movement).
+- **Portar el resto del Módulo 3.2** (pulling/spoofing/flipping/pay_movement y otros pendientes; layering ya fue portado después de este spike).
   El fill-model L2 y el port de esos detectores comparten la misma dependencia (L2 crudo
   acumulado) pero son trabajos separados. Ver `docs/BACKTEST_INDICATOR_TIERS.md`.
 - **Rediseñar la ejecución nativa** ya existente (`nautilus_trade_fill`) ni tocar el

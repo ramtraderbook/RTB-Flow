@@ -14,6 +14,8 @@ build_exit_code: 0
 build_output_hash: sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
 ```
 
+> **Historical evidence scope:** This PASS / 0-blocker verdict applies only to the frozen change and `evidence_revision` recorded above. It is not a statement about current repository-wide health, later changes, runtime availability, frontend lint/tests, or unresolved work outside this archived change.
+
 ## Verification Report
 
 **Change**: campaign-governance-layer — Priority-0 candidate-evidence amendment  

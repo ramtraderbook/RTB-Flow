@@ -4,7 +4,7 @@
 >
 > Change: nautilus-paper-live-same-path · Scope: PR2 (WU 4.1/4.2/4.3)
 >
-> Source: `openspec/changes/nautilus-paper-live-same-path/specs/paper-replay-parity/spec.md` (merged 2026-06-10)
+> Source: `openspec/changes/archive/2026-06-10-nautilus-paper-live-same-path/specs/paper-replay-parity/spec.md` (merged 2026-06-10)
 > Updated by: `nautilus-paper-native-same-path` (engram `sdd/nautilus-paper-native-same-path/spec`; hybrid merge 2026-06-12) — Replay-parity gate reinforced as acceptance for explicit native paper path (Phase 4 closure).
 
 ## Purpose

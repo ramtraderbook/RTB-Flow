@@ -2,7 +2,7 @@
 
 Sistema de trading algorítmico para **BTCUSDT Perpetual Futures (Binance)** basado en **Order Flow**, **DOM / Level 2**, indicadores multi-timeframe y un motor de señales por **convergencia directa**.
 
-> Prioridad del proyecto: construir **bots rentables de scalping e intradía**. El dashboard es una herramienta de monitoreo y debug, no el producto final.
+> Prioridad del proyecto: investigar y validar bots de scalping e intradía. El repositorio contiene carriles de ejecución construidos y gateados, pero **no demuestra rentabilidad ni salud operativa actual**. El dashboard es una herramienta de monitoreo y debug, no el producto final.
 
 ## Qué es RTB-Flow
 
@@ -61,7 +61,7 @@ INDICATOR REGISTRY (~750+ indicadores)
 MOTOR DE SEÑALES
     │
     ├──→ BACKTESTER (fast | precise | full)
-    └──→ EJECUCIÓN LIVE (pendiente)
+    └──→ EJECUCIÓN PAPER / TESTNET / MAINNET (carriles construidos y gateados)
 ```
 
 ---
@@ -70,23 +70,26 @@ MOTOR DE SEÑALES
 
 ## Estado actual
 
-| Componente | Estado |
+| Componente | Estado de implementación (no salud live) |
 |---|---|
-| Conexión Binance + motor de datos | ✅ |
-| Frontend React | ✅ |
+| Conexión Binance + motor de datos | ✅ Construida; conectividad actual no verificada |
+| Frontend React | ✅ Construido; disponibilidad supervisada no afirmada |
 | Módulo 3.0 — General | ✅ |
 | Módulo 3.1 — Order Flow | ✅ |
-| Módulo 3.2 — Profundidad | ✅ |
+| Módulo 3.2 — Profundidad | 🟡 Parcial: DOM/Walls/Stacking/Exhaustion + Layering, solo SCREENING |
 | Motor de Señales | ✅ |
 | Backtester | ✅ |
 | AI Analysis Engine | ✅ |
 | DepthRecorders | ✅ |
-| Supervisor 24/7 | ✅ |
-| Robustez / sensibilidad | ⏳ |
-| Estrategias YAML | ⏳ |
-| Motor de ejecución real | ⏳ |
-| Paper trading | ⏳ |
-| Producción real | ⏳ |
+| Supervisor 24/7 | ✅ Construido; estado del proceso no verificado por este documento |
+| Robustez / sensibilidad | ✅ Infraestructura construida; no prueba edge |
+| Estrategias YAML | 🟡 Pipeline construido; sin estrategia validada para promoción |
+| Paper trading | ✅ Carril construido; milestone de estrategia pendiente |
+| Testnet | ✅ Carril construido; evidencia sostenida pendiente |
+| Motor de ejecución mainnet | ✅ Construido y hard-gated OFF |
+| Producción con capital real | ⛔ No validada ni armada |
+
+Los estados anteriores describen **capacidad implementada**, no un chequeo live. Para el estado detallado y los gates de promoción, ver [`docs/NAUTILUS_STATUS.md`](docs/NAUTILUS_STATUS.md).
 
 ---
 

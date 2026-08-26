@@ -5,6 +5,9 @@ modo del `GeneratorEngine`, junto a `auto` (combinatorio) y `manual` (YAML direc
 
 > **Estado:** Implementado y activo (v2 — pipeline semántico con arquetipos, subprocess,
 > validación anti fire-rate/anti-overfitting y controles avanzados de exits).
+> **Baseline de indicadores Depth:** el catálogo canónico ya puede exponer `layering_*` mediante
+> `RawL2Snapshot` + `LayeringActor`, pero solo en ventanas con L2 grabado y trust tier
+> `SCREENING`. Pulling, spoofing, flipping y los detectores restantes siguen fuera.
 > Docs históricos / ADR (archivados): [`archive/LLM_GENERATOR_V2_SEMANTIC.md`](archive/LLM_GENERATOR_V2_SEMANTIC.md),
 > [`archive/LLM_GENERATOR_REPAIR_PLAN.md`](archive/LLM_GENERATOR_REPAIR_PLAN.md)
 
@@ -1174,7 +1177,8 @@ cuando todos los required conocidos son macro/macro_context/intraday_long.
 >   `full`); en `fast`/`precise` no están disponibles.
 > - **Motor Nautilus (canónico):** solo **DOM / WALLS / STACKING / EXHAUSTION** están portados, y
 >   **SCREENING-only** (Cribado; nunca VALIDATED/paper/real hasta P1.3 fills book-aware). El resto
->   de 3.2 — pulling/spoofing/layering/flipping (family `depth_manipulation`) — **NO está portado**
+>   de 3.2 — pulling/spoofing/flipping (family `depth_manipulation`) — **NO está portado**;
+>   `layering_*` es la excepción ya portada sobre raw-L2, todavía SCREENING-only.
 >   (deuda técnica). Ver `docs/BACKTEST_INDICATOR_TIERS.md` para la cobertura empírica vigente.
 >
 > Los indicadores de `orderflow` y `general` sí están disponibles en todos los modos.

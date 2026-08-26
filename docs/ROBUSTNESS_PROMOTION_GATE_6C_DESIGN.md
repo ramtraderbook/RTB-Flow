@@ -1,7 +1,7 @@
 # Design: Robustness Promotion Gate 6C (`promotion_gate` wiring)
 
 Status: IMPLEMENTED — `_check_robustness_receipt` shipped in `scripts/run_live_nautilus.py` (branch `feat/robustness-promotion-gate-6c`). Extended `2026-07-17`
-(`openspec/changes/2026-07-17-robustness-gate-6c-generator-wiring/design.md`): the
+(`openspec/changes/archive/2026-07-17-robustness-gate-6c-generator-wiring/design.md`): the
 receipt discovery/validation/verdict logic was extracted into a shared, stdlib-only
 module (`backend_nautilus/live/robustness_gate.py::check_robustness_receipt`) —
 the launcher keeps a byte-identical-behavior thin wrapper — and wired
@@ -76,7 +76,7 @@ change — see "Server-side wiring (resolved)" below.
 
 Resolves the "server-side in `generator_routes.py`" question left open by
 Decision #1 above. Implemented by
-`openspec/changes/2026-07-17-robustness-gate-6c-generator-wiring/design.md`:
+`openspec/changes/archive/2026-07-17-robustness-gate-6c-generator-wiring/design.md`:
 
 - The receipt discovery/validation/verdict logic of `_check_robustness_receipt`
   was extracted (pure move, no behavior change) into a shared, stdlib-only
