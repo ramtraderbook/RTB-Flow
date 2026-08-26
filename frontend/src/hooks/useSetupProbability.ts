@@ -333,7 +333,7 @@ export function useStudies(): UseStudiesResult {
 
   useEffect(() => {
     let cancelled = false
-    setLoading(true)
+    queueMicrotask(() => setLoading(true))
     fetchJson<{ studies: StudyDefinition[]; disclaimer?: string }>(`${RESEARCH_BASE}/studies`).then((res) => {
       if (cancelled) return
       setLoading(false)
@@ -430,7 +430,7 @@ export function useLiveScenarios(): UseLiveScenariosResult {
       mountedRef.current = false
       if (intervalId) clearInterval(intervalId)
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+
   }, [tick])
 
   return { context, scenarios, disclaimer, loading, isStale, error, refetch: () => setTick((t) => t + 1) }
@@ -453,7 +453,7 @@ export function useBooks(studyId: string | null): UseBooksResult {
 
   useEffect(() => {
     let cancelled = false
-    setLoading(true)
+    queueMicrotask(() => setLoading(true))
     const qs = studyId ? `?study_id=${encodeURIComponent(studyId)}` : ''
     fetchJson<{ books: BookIndexEntry[] }>(`${RESEARCH_BASE}/books${qs}`).then((res) => {
       if (cancelled) return
@@ -488,11 +488,11 @@ export function useBookDetail(bookId: string | null, page = 1, pageSize = 50): U
 
   useEffect(() => {
     if (!bookId) {
-      setBook(null)
+      queueMicrotask(() => setBook(null))
       return
     }
     let cancelled = false
-    setLoading(true)
+    queueMicrotask(() => setLoading(true))
     fetchJson<ProbabilityBookDetail>(
       `${RESEARCH_BASE}/books/${encodeURIComponent(bookId)}?page=${page}&page_size=${pageSize}`,
     ).then((res) => {
@@ -531,13 +531,17 @@ export function useCellDetail(studyId: string | null, cellKey: string | null): U
 
   useEffect(() => {
     if (!studyId || !cellKey) {
-      setCell(null)
-      setRaw(null)
+      queueMicrotask(() => {
+        setCell(null)
+        setRaw(null)
+      })
       return
     }
     let cancelled = false
-    setLoading(true)
-    setError(null)
+    queueMicrotask(() => {
+      setLoading(true)
+      setError(null)
+    })
     fetchJson<any>(`${RESEARCH_BASE}/cells/${encodeURIComponent(studyId)}/${encodeURIComponent(cellKey)}`).then((res) => {
       if (cancelled) return
       setLoading(false)

@@ -327,7 +327,7 @@ describe('NautilusLivePanel — StatusBar mode color', () => {
   })
 
   it('T1: renders UNKNOWN (not MAINNET) in neutral color when mode is undefined', () => {
-    const { mode, ...rest } = RUNNING_STATE
+    const rest = { ...RUNNING_STATE, mode: undefined }
     setHook({ ...rest }, true)
     render(<NautilusLivePanel />)
     expect(screen.queryByText('MAINNET')).not.toBeInTheDocument()

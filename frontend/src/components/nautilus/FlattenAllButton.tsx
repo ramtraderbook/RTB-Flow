@@ -108,7 +108,7 @@ export default function FlattenAllButton({
 
   useEffect(() => {
     if (lastResult || lastError) {
-      setAckVisible(true)
+      queueMicrotask(() => setAckVisible(true))
       const t = setTimeout(() => setAckVisible(false), 4000)
       return () => clearTimeout(t)
     }

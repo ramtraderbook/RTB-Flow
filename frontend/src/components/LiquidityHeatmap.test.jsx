@@ -66,8 +66,6 @@ describe('LiquidityHeatmap', () => {
 // prototype getter override.
 describe('LiquidityHeatmap — canvas redraw on new samples (C1 regression)', () => {
   let ctxSpy
-  let widthSpy
-  let heightSpy
 
   beforeEach(() => {
     __resetDepthHistoryForTest()
@@ -95,8 +93,8 @@ describe('LiquidityHeatmap — canvas redraw on new samples (C1 regression)', ()
 
     // jsdom reports 0x0 for clientWidth/clientHeight — draw() early-returns
     // on that, so give every element a non-zero size for this test.
-    widthSpy = vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockReturnValue(400)
-    heightSpy = vi.spyOn(HTMLElement.prototype, 'clientHeight', 'get').mockReturnValue(200)
+    vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockReturnValue(400)
+    vi.spyOn(HTMLElement.prototype, 'clientHeight', 'get').mockReturnValue(200)
 
     useStore.setState({
       connected: true,

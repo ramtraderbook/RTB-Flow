@@ -48,4 +48,24 @@ describe('ConfigPanel strategy brief', () => {
     fireEvent.change(input, { target: { value: 'Trade a momentum pullback.' } })
     expect(launch).toBeEnabled()
   })
+
+  it.each([
+    ['missing', undefined],
+    ['non-string', null],
+  ])('normalizes a %s strategy brief from a legacy partial config', (_label, legacyValue) => {
+    const current = useGeneratorStore.getState()
+    const legacyLLM = { ...current.config.llm }
+    if (legacyValue === undefined) delete legacyLLM.strategy_brief
+    else legacyLLM.strategy_brief = legacyValue
+    useGeneratorStore.setState({
+      config: { ...current.config, llm: legacyLLM },
+    })
+
+    render(<ConfigPanel />)
+    fireEvent.click(screen.getByText('LLM'))
+
+    expect(screen.getByLabelText('STRATEGY BRIEF')).toHaveValue('')
+    expect(screen.getByText(`0/${4000}`)).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: '▶ INICIAR LLM' })).toBeDisabled()
+  })
 })

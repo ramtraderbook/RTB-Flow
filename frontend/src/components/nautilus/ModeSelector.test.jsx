@@ -102,7 +102,7 @@ describe('ModeSelector', () => {
 
   it('applies distinct danger styling when real is selected vs neutral paper/testnet styling', async () => {
     const user = userEvent.setup()
-    const { container } = render(<ModeSelector />)
+    render(<ModeSelector />)
     const group = screen.getByRole('group', { name: /execution mode selector/i })
     const neutralBackground = group.style.background
 

@@ -15,7 +15,6 @@ vi.mock('../components/campaign/CampaignGovernancePanel', () => ({
   },
 }))
 
-// eslint-disable-next-line import/first
 import CampaignPage from './CampaignPage'
 
 describe('CampaignPage error boundary', () => {

@@ -813,7 +813,7 @@ export default function ProgressPanel() {
       lastRunIdRef.current = runId
       startedAtRef.current = Date.now()
       syncedFromBackendRef.current = false
-      setLocalElapsed(0)
+      queueMicrotask(() => setLocalElapsed(0))
     }
     if (isActive) {
       if (startedAtRef.current == null) startedAtRef.current = Date.now()
@@ -829,7 +829,7 @@ export default function ProgressPanel() {
       if (timerRef.current) { clearInterval(timerRef.current); timerRef.current = null }
     }
     return () => { if (timerRef.current) clearInterval(timerRef.current) }
-  }, [status, runId]) // eslint-disable-line react-hooks/exhaustive-deps
+  }, [status, runId])
 
   // Sincronizar el ancla con el backend la primera vez que llega elapsed_seconds > 0.
   // Esto cubre el caso de refresh: aunque el cliente perdió el startedAt original,
@@ -841,7 +841,7 @@ export default function ProgressPanel() {
       syncedFromBackendRef.current = true
       recomputeElapsed()
     }
-  }, [progress?.elapsed_seconds, status]) // eslint-disable-line react-hooks/exhaustive-deps
+  }, [progress?.elapsed_seconds, status])
 
   useEffect(() => {
     if (!runId) return

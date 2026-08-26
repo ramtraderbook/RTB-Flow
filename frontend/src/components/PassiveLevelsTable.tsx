@@ -476,13 +476,13 @@ export default function PassiveLevelsTable() {
   useEffect(() => {
     const stored = localStorage.getItem(LS_KEY)
     const initialPreset = stored && PRESETS.includes(stored) ? stored : 'MEDIUM'
-    if (initialPreset !== preset) setPreset(initialPreset)
+    if (initialPreset !== usePassiveLevelsStore.getState().preset) setPreset(initialPreset)
     fetchSnapshot(initialPreset)
 
     return () => {
       if (fetchControllerRef.current) fetchControllerRef.current.abort()
     }
-  }, []) // solo al mount
+  }, [fetchSnapshot, setPreset])
 
   // ── Cambio de preset ───────────────────────────────────────────────
   const handlePresetChange = useCallback((newPreset) => {

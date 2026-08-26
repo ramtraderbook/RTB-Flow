@@ -76,7 +76,7 @@ export default function useNautilusLive(): UseNautilusLiveResult {
     }
   }, [flushPending])
 
-  const connect = useCallback(() => {
+  const connect = useCallback(function connectSocket() {
     if (!mountedRef.current) return
 
     const ws = new WebSocket(WS_URL)
@@ -101,20 +101,15 @@ export default function useNautilusLive(): UseNautilusLiveResult {
       if (!mountedRef.current) return
       setIsConnected(false)
       setState(null)
-      scheduleReconnect()
+      const delay = backoffRef.current
+      backoffRef.current = Math.min(delay * BACKOFF_MULTIPLIER, BACKOFF_MAX_MS)
+      reconnectTimer.current = setTimeout(connectSocket, delay)
     }
 
     ws.onerror = () => {
       // onclose will fire after onerror — let it handle reconnect
     }
-  }, [handleMessage]) // eslint-disable-line react-hooks/exhaustive-deps
-
-  const scheduleReconnect = useCallback(() => {
-    if (!mountedRef.current) return
-    const delay = backoffRef.current
-    backoffRef.current = Math.min(delay * BACKOFF_MULTIPLIER, BACKOFF_MAX_MS)
-    reconnectTimer.current = setTimeout(connect, delay)
-  }, [connect])
+  }, [handleMessage])
 
   useEffect(() => {
     mountedRef.current = true

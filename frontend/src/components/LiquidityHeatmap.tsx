@@ -289,7 +289,7 @@ export default function LiquidityHeatmap() {
       ctrl.abort()
     }
     // Seed once per bucket size; window is read via ref (see above).
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+
   }, [bucketSize])
 
   const handleWindow = (k: string) => {
@@ -323,6 +323,8 @@ export default function LiquidityHeatmap() {
   // never tears down/recreates the observer or reallocates the canvas
   // backing store unless the pixel dimensions actually changed.
   const draw = useCallback(() => {
+    // Revision is a redraw signal for the mutable singleton history buffer.
+    void revision
     const canvas = canvasRef.current
     const container = containerRef.current
     if (!canvas || !container) return
@@ -529,7 +531,7 @@ export default function LiquidityHeatmap() {
     resizeObserver.observe(container)
 
     return () => resizeObserver.disconnect()
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+
   }, [])
 
   // Redraw when the data/config actually changes (roughly once per sample).

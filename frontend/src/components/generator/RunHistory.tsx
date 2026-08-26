@@ -156,7 +156,7 @@ export default function RunHistory() {
 
   useEffect(() => {
     loadHistory()
-  }, [])
+  }, [loadHistory])
 
   const rows = histTab === 'llm' ? (llmHistory || []) : (runHistory || [])
 

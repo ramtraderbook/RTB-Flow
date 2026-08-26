@@ -119,7 +119,7 @@ export default function PanelShell({ panelId, children }: PanelShellProps) {
     const el = contentRef.current
     const saved = panelScrollPositions.get(panelId)
     if (el && saved !== undefined) el.scrollTop = saved
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+
   }, [panelId])
 
   function onContentScroll(e: ReactUIEvent<HTMLDivElement>) {

@@ -237,7 +237,7 @@ export default function ResultsTable() {
         setDetailLoading(false)
       })
       .catch(() => setDetailLoading(false))
-  }, [expandedId])
+  }, [expandedId, rawData])
 
   // Ordenar
   const sorted = runType === 'milestone' ? orderMilestoneResults(rawData) : [...rawData].sort((a, b) => {
@@ -380,20 +380,20 @@ export default function ResultsTable() {
   const handlePromoteFresh = async (strategy) => {
     if (!strategy || strategy.result_class !== 'SCREENING') return
     if (!selectedRunId) {
-      // eslint-disable-next-line no-alert
+
       alert('No active run context for promotion (load a run first)')
       return
     }
     setPromotingId(strategy.id)
     try {
       const freshRunId = await promoteFreshCore(strategy)
-      // eslint-disable-next-line no-alert
+
       alert(`Promoted: strategy validated by fresh Replay Nautilus (run ${freshRunId}) and lineage recorded.\nReload run to see VALIDATED.`)
       if (loadRun && selectedRunId) {
         await loadRun(selectedRunId)
       }
     } catch (e) {
-      // eslint-disable-next-line no-alert
+
       alert(`Promotion failed: ${e.message || e}`)
     } finally {
       setPromotingId(null)
@@ -410,12 +410,12 @@ export default function ResultsTable() {
       .filter((s) => s && s.result_class === 'SCREENING')
       .slice(0, topN)
     if (candidates.length === 0) {
-      // eslint-disable-next-line no-alert
+
       alert('No hay estrategias SCREENING para validar en la vista actual.')
       return
     }
     if (!selectedRunId) {
-      // eslint-disable-next-line no-alert
+
       alert('No active run context for promotion (load a run first)')
       return
     }
@@ -439,7 +439,7 @@ export default function ResultsTable() {
     if (loadRun && selectedRunId) {
       await loadRun(selectedRunId)
     }
-    // eslint-disable-next-line no-alert
+
     alert(
       `Validación batch: ${okCount}/${candidates.length} validadas con Replay Nautilus fresco.`
       + (failures.length ? `\n\nNo validadas:\n${failures.join('\n')}` : '')

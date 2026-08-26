@@ -70,7 +70,7 @@ export function useCampaignsList(): UseCampaignsListResult {
 
   useEffect(() => {
     mountedRef.current = true
-    load()
+    void Promise.resolve().then(load)
     return () => {
       mountedRef.current = false
     }
@@ -117,7 +117,7 @@ export function useCampaignCandidates(campaignId: string | null): UseCampaignCan
 
   useEffect(() => {
     mountedRef.current = true
-    load()
+    void Promise.resolve().then(load)
     return () => {
       mountedRef.current = false
     }
@@ -207,7 +207,7 @@ export function useCandidateArtifacts(
 
   useEffect(() => {
     mountedRef.current = true
-    load()
+    void Promise.resolve().then(load)
     return () => {
       mountedRef.current = false
     }
