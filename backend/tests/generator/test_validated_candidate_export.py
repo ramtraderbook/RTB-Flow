@@ -8,6 +8,7 @@ import pytest_asyncio
 
 from backend.api import generator_routes
 from backend.generator.models import LLMRunConfig
+from backend.generator.screening_priority import canonical_yaml_sha256
 from backend.generator.storage import GeneratorStorage
 from backend.storage.database import Database
 
@@ -37,7 +38,8 @@ async def test_validated_export_binds_candidate_yaml_attempt_and_receipt(storage
         )
     )
     yaml_content = "name: alpha\nparams:\n  threshold: 2\n"
-    yaml_sha256 = hashlib.sha256(yaml_content.encode()).hexdigest()
+    raw_yaml_sha256 = hashlib.sha256(yaml_content.encode()).hexdigest()
+    canonical_yaml_hash = canonical_yaml_sha256(yaml_content)
     conn = storage._db._conn
     assert conn is not None
     cursor = await conn.execute(
@@ -48,22 +50,42 @@ async def test_validated_export_binds_candidate_yaml_attempt_and_receipt(storage
     )
     strategy_id = cursor.lastrowid
     binding = {
-        "yaml_sha256": yaml_sha256,
+        "yaml_sha256": canonical_yaml_hash,
         "window": {"from": "2026-01-01", "to": "2026-01-02"},
     }
-    receipt = binding | {"status": "VALIDATED"}
+    receipt_body = {
+        "schema_version": "1.0",
+        "accepted": True,
+        "result_class": "VALIDATED",
+        "artifact_hashes": {"strategy.yaml": raw_yaml_sha256},
+    }
+    receipt_sha256 = hashlib.sha256(
+        json.dumps(
+            receipt_body,
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=False,
+        ).encode("utf-8")
+    ).hexdigest()
+    receipt = receipt_body | {"receipt_sha256": receipt_sha256}
     await conn.execute(
         """INSERT INTO fresh_validation_attempts
            (attempt_id,run_id,rank,attempt_no,strategy_id,status,expected_binding_json,
             artifact_dir,receipt_json,receipt_sha256,created_at,completed_at)
-           VALUES('attempt-1',?,1,1,?,'VALIDATED',?,'results/run',?,'receipt-hash','now','now')""",
-        (run_id, strategy_id, json.dumps(binding), json.dumps(receipt)),
+           VALUES('attempt-1',?,1,1,?,'VALIDATED',?,'results/run',?,?,'now','now')""",
+        (
+            run_id,
+            strategy_id,
+            json.dumps(binding),
+            json.dumps(receipt),
+            receipt_sha256,
+        ),
     )
     await conn.execute(
         """INSERT INTO validated_candidates
            (candidate_id,run_id,strategy_id,attempt_id,status,receipt_sha256,created_at)
-           VALUES('candidate-1',?,?,'attempt-1','VALIDATED','receipt-hash','now')""",
-        (run_id, strategy_id),
+           VALUES('candidate-1',?,?,'attempt-1','VALIDATED',?,'now')""",
+        (run_id, strategy_id, receipt_sha256),
     )
     await conn.commit()
 
@@ -75,7 +97,8 @@ async def test_validated_export_binds_candidate_yaml_attempt_and_receipt(storage
 
     assert exported["candidate_id"] == "candidate-1"
     assert exported["attempt_id"] == "attempt-1"
-    assert exported["yaml_sha256"] == yaml_sha256
+    assert exported["canonical_yaml_sha256"] == canonical_yaml_hash
+    assert exported["raw_yaml_sha256"] == raw_yaml_sha256
     assert exported["expected_binding"] == binding
     assert exported["fresh_receipt"] == receipt
     assert exported["downstream_calls"] == 0
