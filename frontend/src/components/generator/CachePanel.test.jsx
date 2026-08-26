@@ -22,7 +22,7 @@
  * assertir contra el DOM y contra las llamadas a fetch.
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
-import { render, screen, waitFor } from '@testing-library/react'
+import { act, render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import CachePanel from './CachePanel'
 
@@ -132,7 +132,39 @@ describe('CachePanel', () => {
   })
 
   afterEach(() => {
+    vi.useRealTimers()
     vi.restoreAllMocks()
+  })
+
+  it.each(['running', 'queued'])(
+    'keeps %s-job requests bounded to the two-second polling cadence',
+    async (activeStatus) => {
+    vi.useFakeTimers()
+    let jobListCalls = 0
+    global.fetch = _mockFetch({
+      '/api/cache/nautilus-status': _statusPayload({
+        data_first_day: null,
+        data_last_day: null,
+      }),
+      '/api/cache/jobs': (path) => {
+        if (path.includes('/jobs/')) return _jobPayload({ status: activeStatus })
+        jobListCalls += 1
+        return [_jobPayload({ status: activeStatus })]
+      },
+    })
+
+    render(<CachePanel />)
+    await vi.waitFor(() => expect(screen.getByText(activeStatus.toUpperCase())).toBeInTheDocument())
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0)
+      await Promise.resolve()
+    })
+    expect(jobListCalls).toBe(1)
+
+    await act(async () => vi.advanceTimersByTimeAsync(1000))
+    expect(jobListCalls).toBe(1)
+    await act(async () => vi.advanceTimersByTimeAsync(1000))
+    expect(jobListCalls).toBe(2)
   })
 
   it('renderiza loading state inicial antes del primer fetch', () => {

@@ -6,7 +6,7 @@
  * quedó fuera del flujo canónico y ya no se maneja desde acá.
  * Polling de status cada 8s en idle, cada 2s cuando hay job activo.
  */
-import { useState, useEffect, useRef } from 'react'
+import { useState, useEffect, useRef, useCallback } from 'react'
 
 const styles: Record<string, any> = {
   panel: {
@@ -135,10 +135,11 @@ function CachePanel() {
   const [error, setError] = useState<any>(null)
   const [busy, setBusy] = useState(false)
   const pollTimer = useRef<any>(null)
+  const jobRef = useRef<any>(null)
   const dateFromTouched = useRef(false)
   const dateToTouched = useRef(false)
 
-  const fetchNautilusStatus = async () => {
+  const fetchNautilusStatus = useCallback(async () => {
     try {
       // Fuente única: el cache Nautilus (canónico), enriquecido con los campos
       // ricos de cobertura. Pasamos el rango del form para que el reporte de
@@ -161,7 +162,7 @@ function CachePanel() {
     } catch (e) {
       setError(`Cache status: ${e.message}`)
     }
-  }
+  }, [dateFrom, dateTo])
 
   const handleBuildNautilus = async (from, to) => {
     setError(null)
@@ -184,6 +185,7 @@ function CachePanel() {
         throw new Error(detail.detail || `HTTP ${r.status}`)
       }
       const j = await r.json()
+      jobRef.current = j
       setJob(j)
       // Refresh coverage after kickoff (job will fill gaps)
       setTimeout(fetchNautilusStatus, 800)
@@ -194,7 +196,7 @@ function CachePanel() {
     }
   }
 
-  const fetchActiveJob = async () => {
+  const fetchActiveJob = useCallback(async () => {
     try {
       const r = await fetch(`${API_BASE}/api/cache/jobs`)
       if (!r.ok) return
@@ -203,25 +205,38 @@ function CachePanel() {
       const active = jobs.find((j) => j.status === 'running' || j.status === 'queued')
       if (active) {
         const r2 = await fetch(`${API_BASE}/api/cache/jobs/${active.job_id}`)
-        if (r2.ok) setJob(await r2.json())
+        if (r2.ok) {
+          const nextJob = await r2.json()
+          jobRef.current = nextJob
+          setJob(nextJob)
+        }
         return
       }
       const latest = jobs[0]
-      if (latest && (!job || job.job_id !== latest.job_id || job.status !== latest.status)) {
+      const currentJob = jobRef.current
+      if (latest && (
+        !currentJob
+        || currentJob.job_id !== latest.job_id
+        || currentJob.status !== latest.status
+      )) {
         const r2 = await fetch(`${API_BASE}/api/cache/jobs/${latest.job_id}`)
-        if (r2.ok) setJob(await r2.json())
+        if (r2.ok) {
+          const nextJob = await r2.json()
+          jobRef.current = nextJob
+          setJob(nextJob)
+        }
       }
     } catch (_e) {
       // silencio — endpoint puede no estar
     }
-  }
+  }, [])
 
   // Polling adaptativo: rápido si hay job activo, lento en idle
   useEffect(() => {
     fetchNautilusStatus()
     fetchActiveJob()
     return () => { if (pollTimer.current) clearInterval(pollTimer.current) }
-  }, [])
+  }, [fetchActiveJob, fetchNautilusStatus])
 
   useEffect(() => {
     if (pollTimer.current) clearInterval(pollTimer.current)
@@ -238,7 +253,7 @@ function CachePanel() {
     // en la query string (uncovered_dates/build_command dependen de él). Sin
     // estas deps, editar las fechas no re-armaba el interval y los polls de
     // fondo seguían pegándole al rango viejo.
-  }, [job?.status, dateFrom, dateTo])
+  }, [job?.status, dateFrom, dateTo, fetchActiveJob, fetchNautilusStatus])
 
   const handleCancel = async () => {
     if (!job?.job_id) return

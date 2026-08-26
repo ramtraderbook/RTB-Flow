@@ -9,7 +9,7 @@
  * B3: a row whose metrics carry liquidated=true shows a distinct LIQUIDATED badge.
  */
 import { describe, it, expect, vi, beforeEach } from 'vitest'
-import { render, screen, within } from '@testing-library/react'
+import { render, screen } from '@testing-library/react'
 import ResultsTable from './ResultsTable'
 
 vi.mock('../../hooks/useGenerator', () => ({

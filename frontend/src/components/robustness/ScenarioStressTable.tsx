@@ -10,7 +10,7 @@
  * is no button, no disabled state, no side effect tied to the gate value.
  * Null-safe throughout: never renders the literal "null"/"undefined".
  */
-import { formatNumber, formatPct, formatFractionPct } from '../../utils/formatNumber'
+import { formatNumber, formatFractionPct } from '../../utils/formatNumber'
 import { VERDICT_COLORS } from '../../utils/robustnessVerdict'
 import { POSITIVE, NEGATIVE, TEXT_MUTED, ROW_ALT, MONO } from './robustnessTheme'
 

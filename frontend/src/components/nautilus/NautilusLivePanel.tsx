@@ -329,7 +329,7 @@ function useFlash(value: number) {
   useEffect(() => {
     if (value !== prevRef.current && value > prevRef.current) {
       prevRef.current = value
-      setFlash(true)
+      queueMicrotask(() => setFlash(true))
       const t = setTimeout(() => setFlash(false), 800)
       return () => clearTimeout(t)
     }

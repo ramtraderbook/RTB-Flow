@@ -24,7 +24,7 @@ export default defineConfig([
       },
     },
     rules: {
-      'no-unused-vars': ['error', { varsIgnorePattern: '^[A-Z_]' }],
+      'no-unused-vars': ['error', { varsIgnorePattern: '^[A-Z_]', argsIgnorePattern: '^_' }],
     },
   },
   // TypeScript — opt-in gradual: solo los archivos .ts/.tsx que se van
@@ -62,5 +62,39 @@ export default defineConfig([
         global: 'readonly',
       },
     },
+  },
+  // These modules intentionally expose pure formatting/configuration helpers
+  // alongside their component so focused tests and registries share one source
+  // of truth. Splitting them would add proxy modules without improving refresh.
+  {
+    files: [
+      'src/components/DataAgeBadge.tsx',
+      'src/components/DomTable.tsx',
+      'src/components/LiquidityHeatmap.tsx',
+      'src/components/nautilus/ConfigForm.tsx',
+      'src/components/nautilus/TradesDetailTable.tsx',
+      'src/components/nautilus/nautilusHelp.tsx',
+      'src/components/setupProbability/charts/ProbabilityCIBar.tsx',
+      'src/pages/TradingPage.tsx',
+    ],
+    rules: { 'react-refresh/only-export-components': 'off' },
+  },
+  // TanStack Virtual deliberately returns an imperative adapter. The React
+  // compiler skips only these table components; virtualization remains valid.
+  {
+    files: [
+      'src/components/AggressiveOrders.tsx',
+      'src/components/LiquidationsTable.tsx',
+      'src/components/generator/VirtualizedTradesTable.tsx',
+      'src/components/nautilus/TradesDetailTable.tsx',
+      'src/components/signals/SignalsHistoryPanel.tsx',
+    ],
+    rules: { 'react-hooks/incompatible-library': 'off' },
+  },
+  // The canvas geometry is an imperative render cache updated by ResizeObserver;
+  // reading it is required to position matching DOM overlays without repainting.
+  {
+    files: ['src/components/LiquidityHeatmap.tsx'],
+    rules: { 'react-hooks/refs': 'off' },
   },
 ])

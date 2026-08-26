@@ -84,7 +84,7 @@ export default function ControlBar({ state, mode, sessionId = null, token = null
   // Reset local "stopping" state when WS reports the session is no longer alive
   useEffect(() => {
     if (stopping && !isRunning) {
-      setStopping(false)
+      queueMicrotask(() => setStopping(false))
     }
   }, [state, stopping, isRunning])
 

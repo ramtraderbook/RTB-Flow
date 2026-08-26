@@ -95,8 +95,10 @@ export default function useNautilusSessionState(
 
     // No sessionId → reset to offline immediately
     if (!sessionId) {
-      setState(null)
-      setIsConnected(false)
+      queueMicrotask(() => {
+        setState(null)
+        setIsConnected(false)
+      })
       return () => { active = false }
     }
 

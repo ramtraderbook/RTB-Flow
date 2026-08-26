@@ -145,14 +145,14 @@ function LLMProgressBars({ runStatus, iterCount, passedCount, status, llmActivit
   useEffect(() => {
     if (llmActivity) {
       lastActivityTs.current = Date.now()
-      setStaleSecs(null)
+      queueMicrotask(() => setStaleSecs(null))
     }
   }, [llmActivity])
 
   // Stale timer — only when generating
   useEffect(() => {
     if (status !== 'generating' && status !== 'backtesting') {
-      setStaleSecs(null)
+      queueMicrotask(() => setStaleSecs(null))
       return
     }
     const iv = setInterval(() => {
@@ -323,7 +323,7 @@ export default function LLMResultsPanel() {
       // Si tenemos timestamp de inicio, calcular elapsed inicial
       const startTs = activeRunStartTs || Date.now()
       const initialElapsed = Math.floor((Date.now() - startTs) / 1000)
-      setElapsedSeconds(initialElapsed)
+      queueMicrotask(() => setElapsedSeconds(initialElapsed))
 
       timerRef.current = setInterval(() => {
         const ts = activeRunStartTs || startTs
@@ -336,20 +336,22 @@ export default function LLMResultsPanel() {
     return () => {
       if (timerRef.current) clearInterval(timerRef.current)
     }
-  }, [status, activeRunStartTs]) // eslint-disable-line react-hooks/exhaustive-deps
+  }, [status, activeRunStartTs])
 
   // ── Reset local state cuando cambia el runId a un run nuevo activo ────────
   const prevRunIdRef = useRef<any>(null)
   useEffect(() => {
     const isNewRun = runId && runId !== prevRunIdRef.current && ACTIVE_STATES.has(status)
     if (isNewRun) {
-      setRunStatus(null)
-      setDisplayIterations([])
-      setSelectedIteration(null)
-      setOnlyPassed(false)
+      queueMicrotask(() => {
+        setRunStatus(null)
+        setDisplayIterations([])
+        setSelectedIteration(null)
+        setOnlyPassed(false)
+      })
     }
     prevRunIdRef.current = runId
-  }, [runId, status]) // eslint-disable-line react-hooks/exhaustive-deps
+  }, [runId, status])
 
   // Fetch run status + iterations + top on mount or runId change
   useEffect(() => {
@@ -358,7 +360,7 @@ export default function LLMResultsPanel() {
       loadLLMIterations(runId)
       loadLLMTop(runId, 5)
     }
-    fetchRunStatus()
+    void Promise.resolve().then(fetchRunStatus)
   }, [fetchRunStatus, loadLLMIterations, loadLLMTop, runId, runType])
 
   // Polling when generating/backtesting
@@ -378,13 +380,13 @@ export default function LLMResultsPanel() {
   // When onlyPassed changes, refetch filtered iterations
   useEffect(() => {
     if (!runId) return
-    fetchIterations()
+    void Promise.resolve().then(fetchIterations)
   }, [fetchIterations, onlyPassed, runId])
 
   // Sync displayIterations from store when not filtering
   useEffect(() => {
     if (!onlyPassed) {
-      setDisplayIterations(llmIterations)
+      queueMicrotask(() => setDisplayIterations(llmIterations))
     }
   }, [llmIterations, onlyPassed])
 

@@ -21,7 +21,7 @@
  * Style: dark trading theme, semantic status colours matching
  * SessionSelector/FRONTEND_STYLE_GUIDE.md conventions.
  */
-import { useCallback } from 'react'
+import { useCallback, useState } from 'react'
 import useFleetState, { type FleetNode } from '../hooks/useFleetState'
 
 // ── Shared styles (mirrors SessionSelector CARD/LABEL) ──────────────────────
@@ -201,12 +201,14 @@ function FleetNodeRow({
   onStop,
   onRestart,
   actionEntry,
+  observedAt,
 }: {
   node: FleetNode
   onStart: (id: string) => void
   onStop: (id: string) => void
   onRestart: (id: string) => void
   actionEntry: { pending: boolean; lastResult: any } | undefined
+  observedAt: number | null
 }) {
   const state = node.state
   const isTerminal = state === 'STOPPED' || state === 'HALTED'
@@ -259,7 +261,7 @@ function FleetNodeRow({
       </span>
 
       <span data-testid="fleet-age-cell" style={{ fontFamily: 'monospace', fontSize: 11, color: '#64748b', minWidth: 44, textAlign: 'right' }}>
-        {fmtAge(node.heartbeat_ts != null ? Date.now() / 1000 - node.heartbeat_ts : null)}
+        {fmtAge(node.heartbeat_ts != null && observedAt != null ? observedAt - node.heartbeat_ts : null)}
       </span>
 
       <span style={{ fontFamily: 'monospace', fontSize: 10, color: '#64748b', minWidth: 70, textAlign: 'right' }}>
@@ -301,7 +303,9 @@ function FleetNodeRow({
 // ── FleetPage ─────────────────────────────────────────────────────────────────
 
 export default function FleetPage() {
-  const { nodes, status, isLoading, error, startNode, stopNode, restartNode, actionState } = useFleetState()
+  const { nodes, status, isLoading, error, startNode, stopNode, restartNode, actionState, observedAt } = useFleetState()
+  const [mountedAt] = useState(() => Date.now() / 1000)
+  const ageObservedAt = observedAt ?? mountedAt
 
   const handleStart = useCallback((id: string) => { startNode(id) }, [startNode])
   const handleStop = useCallback((id: string) => { stopNode(id) }, [stopNode])
@@ -383,6 +387,7 @@ export default function FleetPage() {
               onStop={handleStop}
               onRestart={handleRestart}
               actionEntry={actionState[node.session_id]}
+              observedAt={ageObservedAt}
             />
           ))}
         </div>

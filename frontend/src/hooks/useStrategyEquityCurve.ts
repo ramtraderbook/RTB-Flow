@@ -39,21 +39,27 @@ export default function useStrategyEquityCurve(strategyId: string | number | nul
 
   useEffect(() => {
     if (!strategyId) {
-      setCurve([])
-      setError(null)
+      queueMicrotask(() => {
+        setCurve([])
+        setError(null)
+      })
       return
     }
 
     const cacheKey = String(strategyId)
     if (curveCache.has(cacheKey)) {
-      setCurve(curveCache.get(cacheKey)!)
-      setError(null)
+      queueMicrotask(() => {
+        setCurve(curveCache.get(cacheKey)!)
+        setError(null)
+      })
       return
     }
 
     const controller = new AbortController()
-    setLoading(true)
-    setError(null)
+    queueMicrotask(() => {
+      setLoading(true)
+      setError(null)
+    })
 
     fetch(`${API}/strategies/${strategyId}`, { signal: controller.signal })
       .then(async (res) => {

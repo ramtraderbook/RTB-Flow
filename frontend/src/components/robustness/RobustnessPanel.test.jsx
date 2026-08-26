@@ -874,7 +874,7 @@ describe('RobustnessPanel — cancel + history', () => {
       resolveHistoricalResult = resolve
     })
 
-    global.fetch = vi.fn(async (url, init) => {
+    global.fetch = vi.fn(async (url, _init) => {
       const path = typeof url === 'string' ? url : url.toString()
       if (path.includes('/api/robustness/jobs')) {
         return {
@@ -997,7 +997,7 @@ describe('RobustnessPanel — fetchResult error normalization + polling guard', 
       resolveStatusA = resolve
     })
 
-    global.fetch = vi.fn(async (url, init) => {
+    global.fetch = vi.fn(async (url, _init) => {
       const path = typeof url === 'string' ? url : url.toString()
       if (path.includes('/api/robustness/run')) {
         runCallCount += 1

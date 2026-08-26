@@ -474,7 +474,7 @@ function collectDynamicProbabilityItems(scenarios: LiveScenarioEntry[]): Dynamic
 }
 
 export default function ScenarioBoard() {
-  const { context, scenarios, loading, isStale, error, refetch } = useLiveScenarios()
+  const { context, scenarios, loading, error, refetch } = useLiveScenarios()
 
   // JD C1 CRITICAL FIX — `conditional-only` scenarios (Study A/C books) have
   // no independent unconditional match; their own top-level p_hat/ci/status

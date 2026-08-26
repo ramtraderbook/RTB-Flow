@@ -67,6 +67,7 @@ export interface UseFleetStateResult {
   stopNode: (sessionId: string) => Promise<FleetActionResult>
   restartNode: (sessionId: string) => Promise<FleetActionResult>
   actionState: Record<string, ActionEntry>
+  observedAt: number | null
   refresh: () => void
 }
 
@@ -99,6 +100,7 @@ export default function useFleetState(pollMs: number = POLL_MS): UseFleetStateRe
   const [isLoading, setIsLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
   const [actionState, setActionState] = useState<Record<string, ActionEntry>>({})
+  const [observedAt, setObservedAt] = useState<number | null>(null)
 
   const mountedRef = useRef(true)
   const lastUpdateRef = useRef(0)
@@ -144,6 +146,7 @@ export default function useFleetState(pollMs: number = POLL_MS): UseFleetStateRe
       if (resp.ok) {
         const data = await resp.json()
         if (!mountedRef.current) return
+        setObservedAt(Date.now() / 1000)
         setIsLoading(false)
         setError(null)
         const nextStatus = data?.status === 'offline' ? 'offline' : 'online'
@@ -166,7 +169,7 @@ export default function useFleetState(pollMs: number = POLL_MS): UseFleetStateRe
     mountedRef.current = true
     let intervalId: ReturnType<typeof setInterval> | null = null
 
-    fetchState()
+    void Promise.resolve().then(fetchState)
     intervalId = setInterval(fetchState, pollMs)
 
     return () => {
@@ -199,5 +202,5 @@ export default function useFleetState(pollMs: number = POLL_MS): UseFleetStateRe
   const stopNode = useCallback((sessionId: string) => runAction(sessionId, 'stop'), [runAction])
   const restartNode = useCallback((sessionId: string) => runAction(sessionId, 'restart'), [runAction])
 
-  return { nodes, status, isLoading, error, startNode, stopNode, restartNode, actionState, refresh: fetchState }
+  return { nodes, status, isLoading, error, startNode, stopNode, restartNode, actionState, observedAt, refresh: fetchState }
 }
