@@ -1947,6 +1947,7 @@ def _start_frontend() -> subprocess.Popen | None:
         proc = subprocess.Popen(
             ["npm", "run", "dev"],
             cwd=str(FRONTEND_DIR),
+            stdin=subprocess.DEVNULL,
             stdout=_frontend_log_handle,
             stderr=_frontend_log_handle,
             shell=True,  # necesario en Windows: npm es un .cmd, no un ejecutable
