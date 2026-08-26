@@ -1,5 +1,7 @@
 # Backtest Indicator Tiers — qué podés usar HOY sin meter las patas
 
+> **Baseline vigente:** raw-L2 + `LayeringActor` están implementados, pero continúan limitados a SCREENING y a ventanas con L2 grabado. P1.3/book-aware fills y los detectores restantes siguen pendientes; ninguna de estas filas demuestra edge ni habilita promoción.
+
 Esta guía te dice qué indicadores son backtesteables **ahora mismo** y cuáles necesitan algo previo. La pensaste para evitar el caso "0 trades silenciosos" (estrategia que el backtester aceptaba pero no podía computar sus indicadores).
 
 **Spoiler tranquilizador:** el sistema te protege solo. Si un YAML referencia un indicador no computable, el gate aborta con el ofensor exacto. Si usás el Generator (manual/auto/LLM), el catálogo filtrado ni siquiera te lo ofrece. **No podés operar a ciegas.** Esta guía es para que entiendas *qué* tenés disponible y *por qué*, no para que andes evitando errores a mano.
@@ -224,7 +226,7 @@ Los 3 keys no recuperables **nunca** se fabrican con un valor fantasma (piso de 
 
 Ambos siguen el mismo contrato: nunca un stub silencioso ni un valor derivado del piso de bucket — `None` explícito + warning visible, el mismo patrón que el under-seeding de OI histórico (ver `manual/INDICATOR_MODULES_3X.md`).
 
-**Otros ~14 detectores sub-bucket** (spoofing, layering, flipping, LTHT/absorción pasiva, queue-position, price-heatmap) — la resolución de cuáles son factibles sobre datos bucketed es una decisión de programa pendiente (Engram #2301, propuesta separada de captura de L2 crudo), **no** parte de este slice.
+**Baseline histórico de este slice bucketed:** en ese momento se listaban spoofing, layering, flipping, LTHT/absorción pasiva, queue-position y price-heatmap como detectores sub-bucket pendientes. Desde entonces `layering_*` se portó sobre raw-L2 (ver la sección específica abajo); los demás siguen pendientes y no se resuelven con la fuente bucketed.
 
 ---
 

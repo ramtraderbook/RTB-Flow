@@ -1,11 +1,13 @@
 # Design Spike — Feed de L2 crudo → motor Nautilus (para portar los detectores depth pendientes del Módulo 3.2)
 
+> **IMPLEMENTATION UPDATE (2026-08):** la premisa histórica de este spike ya fue implementada parcialmente. `RawL2Snapshot`, el loader/reconstructor para backtest, la reconstrucción live y `LayeringActor` están shipped end-to-end con trust tier **SCREENING-only**. Las descripciones en presente que dicen que el feed o layering no existen deben leerse como el baseline de diseño de 2026-07. Siguen pendientes los demás detectores y P1.3/book-aware fills.
+
 > **Tipo de documento:** DESIGN SPIKE. Documento de arquitectura, **cero código**.
 > No modifica `backend/`, `backend_nautilus/` ni `frontend/`. Define CÓMO se construye
 > el feed de L2 crudo hacia el motor canónico y CÓMO se re-autoran los detectores que hoy
 > son deuda técnica, para que un implementador futuro lo levante sin ambigüedad.
 >
-> **Estado del feature:** feed L2 crudo para indicadores = ⏳ PENDING. Los detectores
+> **Estado original al escribir el spike:** feed L2 crudo para indicadores = ⏳ PENDING. Los detectores
 > `pulling`/`spoofing`/`layering`/`flipping`/`ltht`/`pay_movement`/`absorption_passive` y las
 > keys `refreshing_*` NO están portados a Nautilus (deuda de largo plazo,
 > `docs/BACKTEST_INDICATOR_TIERS.md`).

@@ -720,7 +720,7 @@ Spec: `openspec/specs/testnet-execution-safety/spec.md`.
 
 ## Step 5 — Real (Mainnet Capital)
 
-**Status: BUILT, hard-gated OFF.** (`openspec/changes/paso8-real-execution-cockpit/`)
+**Status: BUILT, hard-gated OFF.** (`openspec/changes/archive/2026-07-07-paso8-real-execution-cockpit/`)
 
 Building this lane did **not** unblock real capital by itself. Sustained-testnet
 evidence AND an explicit, multi-step operator enable are still required before any
@@ -803,7 +803,7 @@ above) remain mandatory gates outside of what code alone can enforce.
 > módulo gateado. No duplicar acá para evitar drift.
 
 **Reference:** `docs/NAUTILUS_STATUS.md` §4.3. Spec:
-`openspec/changes/paso8-real-execution-cockpit/specs/mainnet-execution-safety/spec.md`.
+`openspec/changes/archive/2026-07-07-paso8-real-execution-cockpit/specs/mainnet-execution-safety/spec.md`.
 
 ---
 

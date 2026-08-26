@@ -4,7 +4,7 @@
 > 
 > Change: nautilus-paper-live-same-path · Scope: PR1 (WU 4.4)
 > 
-> Source: `openspec/changes/nautilus-paper-live-same-path/specs/paper-execution/spec.md` (merged 2026-06-10)
+> Source: `openspec/changes/archive/2026-06-10-nautilus-paper-live-same-path/specs/paper-execution/spec.md` (merged 2026-06-10)
 > Updated by: `nautilus-paper-native-same-path` (engram `sdd/nautilus-paper-native-same-path/spec`; hybrid merge 2026-06-12) — LiveConfig + explicit `execution_mode=nautilus_trade_fill` default for paper; TradeSimulator language purged for paper; Phase 4 closure. (jd-fix applied: incomplete purge of historical phrases in roadmap gap/pointer + 5 files cleaned to match canonical native for paper).
 
 ## Purpose

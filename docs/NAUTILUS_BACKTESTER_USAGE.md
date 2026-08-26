@@ -1,5 +1,7 @@
 # Nautilus Backtester — Usage Guide
 
+> **Baseline Depth vigente (2026-08):** `RawL2Snapshot` + `LayeringActor` están implementados para indicadores y limitados a SCREENING; `nautilus_l2_fill`/P1.3 sigue pendiente. Esta guía no presenta un carril construido como evidencia de edge o salud runtime.
+
 **Engine:** `backend_nautilus/` (NautilusTrader 1.227.0)
 **CLI:** `scripts/run_backtest_nautilus.py`
 **Frontend:** `/nautilus` panel in the web UI (Fase 4a)
@@ -193,7 +195,7 @@ Key report fields (`metrics.json`):
 real venue charges it directly on those paths; only the backtest needs a
 model. `pnl_gross` stays price-only by construction (funding is netted back
 out); `accrued_funding` is exported per-row for audit. See
-`openspec/changes/2026-07-12-nautilus-funding-settlement/design.md` for the
+`openspec/changes/archive/2026-07-12-nautilus-funding-settlement/design.md` for the
 full derivation (sign convention, the structural exit-state discriminator,
 the ADR-0008 conservative-ambiguity tie-breaker, and the ms/ns time-domain
 contract).
@@ -210,7 +212,7 @@ liquidation price, the position is force-closed at that price
 
 This is a **best-effort conservative bar-close model**, NOT a full intrabar
 `SimulatedExchange` liquidation-order rewrite (that is a deferred fast-follow
-— see `openspec/changes/2026-07-12-nautilus-liquidation-halt/design.md`). It
+— see `openspec/changes/archive/2026-07-12-nautilus-liquidation-halt/design.md`). It
 reliably catches the case where the worst price breaches the liquidation
 price and the position survives the bar via no exit path. Two residual
 intrabar-ordering cases it cannot fully resolve — a TP filling right after a
