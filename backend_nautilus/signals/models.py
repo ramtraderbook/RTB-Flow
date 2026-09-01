@@ -2,9 +2,12 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Optional, List, Dict, Any
+from inspect import getattr_static
+from types import MemberDescriptorType
+from typing import Optional, List, Dict, Any, Final
 from enum import Enum
 from datetime import datetime
+from weakref import WeakValueDictionary
 
 
 class BacktestInvalidStrategyError(Exception):
@@ -27,6 +30,28 @@ class MarketMode(Enum):
     TRENDING_BEARISH = "TRENDING_BEARISH"
     RANGE = "RANGE"
     TRANSITION = "TRANSITION"
+
+
+class MacroEntryDecision(str, Enum):
+    ENFORCED_ALLOWED = "ENFORCED_ALLOWED"
+    ENFORCED_BLOCKED = "ENFORCED_BLOCKED"
+    BYPASSED = "BYPASSED"
+
+
+MACRO_ENTRY_DECISION_ABSENT: Final = object()
+
+
+def macro_entry_decision_from_carrier(carrier: object) -> object:
+    """Read only a physically present carrier field, never dynamic fallbacks."""
+    decision = getattr_static(carrier, "macro_entry_decision", MACRO_ENTRY_DECISION_ABSENT)
+    if isinstance(decision, MemberDescriptorType):
+        return decision.__get__(carrier, type(carrier))
+    return decision
+
+
+def macro_entry_decision_allows_entry(decision: object) -> bool:
+    """Return true only for the sole typed a1 entry decision."""
+    return decision is MacroEntryDecision.ENFORCED_ALLOWED or decision is MacroEntryDecision.BYPASSED
 
 
 @dataclass
@@ -120,6 +145,9 @@ class ExitConfig:
     exit_on_exhaustion: bool = False
 
 
+_ADMITTED_MACRO_STRATEGIES: WeakValueDictionary[int, "Strategy"] = WeakValueDictionary()
+
+
 @dataclass
 class Strategy:
     """Una estrategia de trading completa."""
@@ -143,6 +171,27 @@ class Strategy:
     primary_timeframe: str = "5m"
     tags: List[str] = field(default_factory=list)
     exit_config: Optional[ExitConfig] = None
+    macro_entry_gate_enabled: bool = True
+
+    def _macro_entry_gate_is_admitted(self) -> bool:
+        return _ADMITTED_MACRO_STRATEGIES.get(id(self)) is self
+
+    def __setattr__(self, name: str, value: object) -> None:
+        if self._macro_entry_gate_is_admitted() and (
+            name == "macro_entry_gate_enabled" or name.startswith("_macro_entry_gate_")
+        ):
+            raise AttributeError("macro_entry_gate_enabled authority is immutable after admission")
+        super().__setattr__(name, value)
+
+    def __delattr__(self, name: str) -> None:
+        if self._macro_entry_gate_is_admitted() and (
+            name == "macro_entry_gate_enabled" or name.startswith("_macro_entry_gate_")
+        ):
+            raise AttributeError("macro_entry_gate_enabled authority is immutable after admission")
+        super().__delattr__(name)
+
+    def freeze_macro_entry_gate_authority(self) -> None:
+        _ADMITTED_MACRO_STRATEGIES[id(self)] = self
 
 
 @dataclass
@@ -159,7 +208,8 @@ class EvaluationResult:
     optional_required: int = 1
     convergence_score: int = 0
     market_mode: str = ""
-    market_mode_allows: bool = True
+    market_mode_allows: bool | None = True
+    macro_entry_decision: MacroEntryDecision = MacroEntryDecision.ENFORCED_ALLOWED
     signal: str = "HOLD"
     reason: str = ""
     entry_price: Optional[float] = None
@@ -179,6 +229,7 @@ class Signal:
     price: float
     convergence_score: int = 0
     market_mode: str = ""
+    macro_entry_decision: MacroEntryDecision = MacroEntryDecision.ENFORCED_ALLOWED
     evaluation: Optional[EvaluationResult] = None
     entry_price: Optional[float] = None
     stop_loss: Optional[float] = None

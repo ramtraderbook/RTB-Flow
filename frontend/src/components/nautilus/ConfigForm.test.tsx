@@ -7,7 +7,7 @@
 import { useState } from 'react'
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { render, screen, fireEvent } from '@testing-library/react'
-import ConfigForm, { DEFAULT_CONFIG, type FormConfig } from './ConfigForm'
+import ConfigForm, { buildRunRequest, DEFAULT_CONFIG, type FormConfig } from './ConfigForm'
 import type { RunRequest } from './nautilusApi'
 
 // The form fetches the saved-strategy list and validates YAML on demand.
@@ -62,11 +62,15 @@ describe('ConfigForm — presets', () => {
 })
 
 describe('ConfigForm — field relevance', () => {
-  it('renders the L2 execution-mode option as disabled', () => {
-    render(<Harness />)
+  it('renders L2 as selectable with its experimental authority warning and inputs', () => {
+    render(<Harness initial={{ executionMode: 'nautilus_l2_fill' }} />)
     const l2 = screen.getByText(/Fills L2 \(book-aware\)/) as HTMLOptionElement
     expect(l2.tagName).toBe('OPTION')
-    expect(l2.disabled).toBe(true)
+    expect(l2.disabled).toBe(false)
+    expect(screen.getByRole('alert')).toHaveTextContent(/EXPERIMENTAL.*backtest/i)
+    expect(screen.getByLabelText('Manifest L2')).toBeInTheDocument()
+    expect(screen.getByLabelText('Autoridad L2')).toBeInTheDocument()
+    expect(screen.getByLabelText('Proyecto L2')).toBeInTheDocument()
   })
 
   it('disables slippage under native fills and shows the reason', () => {
@@ -76,6 +80,28 @@ describe('ConfigForm — field relevance', () => {
     expect(
       screen.getByText('Los fills nativos ejecutan contra ticks reales, así que este valor se ignora.'),
     ).toBeInTheDocument()
+  })
+})
+
+describe('buildRunRequest — L2 authority projection', () => {
+  it('passes only the explicit L2 triple instead of a saved strategy or inline YAML', () => {
+    const request = buildRunRequest({
+      ...DEFAULT_CONFIG,
+      executionMode: 'nautilus_l2_fill',
+      strategy: 'ignored_legacy_strategy',
+      l2ManifestPath: 'data/l2/replay.json',
+      l2AuthorityPath: 'data/l2/authority.json',
+      l2ProjectId: 'rtb',
+    })
+
+    expect(request).toMatchObject({
+      execution_mode: 'nautilus_l2_fill',
+      l2_manifest_path: 'data/l2/replay.json',
+      l2_authority_path: 'data/l2/authority.json',
+      l2_project_id: 'rtb',
+    })
+    expect(request.strategy).toBeUndefined()
+    expect(request.yaml_content).toBeUndefined()
   })
 })
 

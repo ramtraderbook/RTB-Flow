@@ -35,6 +35,9 @@ export interface RunRequest {
   cancel_latency_ms?: number
   imbalance_warmup_days?: number
   parity_report?: boolean
+  l2_manifest_path?: string
+  l2_authority_path?: string
+  l2_project_id?: string
 }
 
 // ── Response shapes ───────────────────────────────────────────────────────────
@@ -109,6 +112,38 @@ export interface GateMetadata {
   [k: string]: unknown
 }
 
+/** Read-only audit from the producer-native L2 replay; omitted facts stay absent. */
+export interface L2ExperimentalAudit {
+  execution_mode?: 'nautilus_l2_fill'
+  result_class?: 'EXPERIMENTAL'
+  scope?: 'backtest_only'
+  purpose?: 'sensitivity_only'
+  promotion_allowed?: false
+  evidence_class?: string | null
+  fixture_vs_production?: string | null
+  execution_mechanics?: string | null
+  manifest_identity?: Record<string, unknown> | null
+  raw_l2_hashes?: Record<string, unknown> | null
+  auxiliary_hashes?: Record<string, unknown> | null
+  loaded_strategy_identity?: Record<string, unknown> | null
+  loaded_config_identity?: Record<string, unknown> | null
+  execution_identity?: Record<string, unknown> | null
+  clean_eligible_segments?: Array<Record<string, unknown>> | null
+  excluded_segments?: Array<Record<string, unknown>> | null
+  gap_clear_reseed?: Record<string, unknown> | null
+  genuine_native_fills?: Array<Record<string, unknown>> | null
+  fully_contained_trades?: Array<Record<string, unknown>> | null
+  censorship?: Record<string, unknown> | null
+  gate_evidence?: Record<string, unknown> | null
+  fixed_order_macro_decision_audit?: Array<Record<string, unknown>> | null
+  bucket_archive_disclaimer?: string | null
+  queue_warning?: string | null
+  exchange_fifo_claim?: string | null
+  segments?: Array<Record<string, unknown>> | null
+  streaming?: Record<string, unknown> | null
+  [k: string]: unknown
+}
+
 export interface Metrics {
   initial_capital?: number
   final_capital?: number
@@ -155,6 +190,7 @@ export interface Metrics {
   gate_metadata?: GateMetadata
   gate_status?: string
   result_class?: ResultClass
+  l2_experimental_audit?: L2ExperimentalAudit
   validation_status?: string
   execution_mode?: string
   by_exit_reason?: Record<string, Record<string, number>>

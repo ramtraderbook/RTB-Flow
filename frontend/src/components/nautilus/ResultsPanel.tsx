@@ -13,7 +13,7 @@ import EquityCurveChart from './EquityCurveChart'
 import ExecutionQualityPanel from './ExecutionQualityPanel'
 import TradesDetailTable from './TradesDetailTable'
 import { RESULT_CLASS_META, type ResultClass, type Severity } from './nautilusDoctrine'
-import type { RunResult } from './nautilusApi'
+import type { L2ExperimentalAudit, RunResult } from './nautilusApi'
 import {
   tradesToCsv,
   tradesCsvFilename,
@@ -116,6 +116,48 @@ const execTone = (mode: string | undefined): string =>
       ? 'var(--color-focus-ring)'
       : 'var(--color-negative)'
 
+const unavailable = (value: unknown): string => {
+  if (value === null || value === undefined || value === '') return 'No disponible / no medido'
+  return typeof value === 'string' ? value : JSON.stringify(value)
+}
+
+function L2AuditPanel({ audit }: { audit?: L2ExperimentalAudit }) {
+  const rows: Array<[string, unknown]> = [
+    ['Clase de evidencia', audit?.evidence_class],
+    ['Límite de evidencia', audit?.fixture_vs_production],
+    ['Mecánica de ejecución', audit?.execution_mechanics],
+    ['Identidad manifest/binding', audit?.manifest_identity],
+    ['Hashes L2 crudo', audit?.raw_l2_hashes],
+    ['Hashes auxiliares', audit?.auxiliary_hashes],
+    ['Identidad de estrategia', audit?.loaded_strategy_identity],
+    ['Identidad de configuración', audit?.loaded_config_identity],
+    ['Identidad de ejecución', audit?.execution_identity],
+    ['Segmentos elegibles limpios', audit?.clean_eligible_segments],
+    ['Segmentos excluidos', audit?.excluded_segments],
+    ['Gaps / CLEAR / reseed', audit?.gap_clear_reseed],
+    ['Fills nativos genuinos', audit?.genuine_native_fills],
+    ['Trades completamente contenidos', audit?.fully_contained_trades],
+    ['Órdenes / posiciones censuradas', audit?.censorship],
+    ['Evidencia de gate', audit?.gate_evidence],
+    ['Auditoría macro de orden fija', audit?.fixed_order_macro_decision_audit],
+    ['Streaming acotado', audit?.streaming],
+    ['Advertencia de cola', audit?.queue_warning],
+    ['Declaración FIFO de exchange', audit?.exchange_fifo_claim],
+    ['Archivo bucket', audit?.bucket_archive_disclaimer],
+  ]
+  return (
+    <>
+      <Callout tone="danger">
+        L2 EXPERIMENTAL — Sólo backtest de sensibilidad; no promocionable, paper, testnet ni live. El modelado de cola es conservador: no es evidencia de mercado capturado ni FIFO de exchange.
+      </Callout>
+      <SectionHeader>AUDITORÍA L2 EXPERIMENTAL</SectionHeader>
+      <div style={{ display: 'grid', gap: 4, fontSize: 10, color: 'var(--color-text-secondary)' }}>
+        {rows.map(([label, value]) => <div key={label}><strong>{label}: </strong>{unavailable(value)}</div>)}
+      </div>
+    </>
+  )
+}
+
 interface BreakdownRow {
   count?: number
   trades?: number
@@ -183,13 +225,16 @@ function WinRateCell({ value, degraded }: { value: number | undefined; degraded:
 export default function ResultsPanel({ result, onPromote }: ResultsPanelProps) {
   const m = result.metrics || {}
   const executionMode = result.execution_mode || m.execution_mode
-  const resultClass = (result.result_class || m.result_class) as ResultClass | undefined
+  const reportedClass = (result.result_class || m.result_class) as ResultClass | undefined
+  const l2Audit = m.l2_experimental_audit
+  const isL2 = executionMode === 'nautilus_l2_fill' || l2Audit?.execution_mode === 'nautilus_l2_fill'
+  const resultClass = isL2 ? 'EXPERIMENTAL' : reportedClass
   const validationStatus = result.validation_status || m.validation_status
   const gateStatus = result.gate_status || m.gate_status
   const gateMetadata = result.gate_metadata || m.gate_metadata
   const failedGates = gateMetadata?.failed_gates
   const actorWarning = result.actor_plan?.warning || m.actor_plan?.warning
-  const meta = resultClass ? RESULT_CLASS_META[resultClass] : null
+  const meta = !isL2 && resultClass ? RESULT_CLASS_META[resultClass] : null
 
   const cacheSource = (result.cache_source as string | null | undefined) || null
   const cacheStats = (result.cache_stats as Record<string, unknown> | undefined) || undefined
@@ -283,6 +328,7 @@ export default function ResultsPanel({ result, onPromote }: ResultsPanelProps) {
         </Callout>
       )}
       {actorWarning && <Callout tone="warn">{actorWarning}</Callout>}
+      {isL2 && <L2AuditPanel audit={l2Audit} />}
 
       {/* ── SCREENING promotion CTA ─────────────────────────────────────── */}
       {degraded && (

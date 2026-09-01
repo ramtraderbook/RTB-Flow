@@ -8,42 +8,42 @@ Operator-facing defaults, labels, and warnings in the Nautilus backtest panel MU
 
 ### Requirement: Execution Mode Selector Default Is Native
 
-The NautilusPanel execution mode selector MUST default to `nautilus_trade_fill`. The `compat_fixed_slippage` option MUST remain available but labeled as a fallback/baseline mode. `nautilus_l2_fill` MUST remain listed but hard-rejected at submission time.
+The selector SHALL default to `nautilus_trade_fill`; compat SHALL be labeled fallback/baseline. `nautilus_l2_fill` SHALL be visible as an explicitly experimental, backtest-only option and submission MUST require a manifest reference and reject every non-backtest scope.
+(Previously: L2 was listed but hard-rejected at submission.)
 
-#### Scenario: Fresh panel defaults to nautilus_trade_fill
+#### Scenario: Fresh panel default
+- GIVEN a fresh panel
+- WHEN controls initialize
+- THEN `nautilus_trade_fill` is selected.
 
-- GIVEN a fresh NautilusPanel is rendered
-- WHEN the execution mode selector is initialized
-- THEN the selected value is `nautilus_trade_fill`; no experimental warning is shown for this default
+#### Scenario: Compat option remains labeled
+- GIVEN the selector options are rendered
+- WHEN compat is shown
+- THEN it is labeled fallback/baseline.
 
-#### Scenario: Compat mode labeled as fallback
+#### Scenario: L2 operator opt-in
+- GIVEN the operator selects L2
+- WHEN a backtest request includes a valid manifest
+- THEN submission is allowed and the result is visibly `EXPERIMENTAL`.
 
-- GIVEN the execution mode selector dropdown is rendered
-- WHEN the operator views the options
-- THEN `compat_fixed_slippage` is labeled "compat_fixed_slippage (fallback)" or with equivalent fallback indication
-
-#### Scenario: L2 fill mode rejected at submission
-
-- GIVEN the operator selects `nautilus_l2_fill`
-- WHEN the run request is submitted
-- THEN the API returns HTTP 400 or the CLI hard-rejects with "execution mode not supported for backtesting"
-
+#### Scenario: Scope guard
+- GIVEN L2 is selected for live, paper, testnet, cache, WFO, or campaign
+- WHEN submitted
+- THEN the UI/API shows an explicit rejection and does not downgrade.
 ### Requirement: Native Experimental Banner Removed
 
-The `allow native experimental` checkbox and the "Experimental — native execution is not parity-approved" danger banner MUST be removed from the NautilusPanel. These UI elements are no longer needed because `nautilus_trade_fill` is the default and its trustworthiness is conveyed via the `result_class` badge and gate status.
+The obsolete native-trade-fill checkbox/banner SHALL remain removed. L2 selection/results SHALL instead show a dedicated backtest-only experimental warning and no-promotion statement.
+(Previously: all native experimental messaging was removed without an L2-specific contract.)
 
-#### Scenario: Experimental checkbox absent
+#### Scenario: L2 warning is visible
+- GIVEN L2 mode or an L2 result
+- WHEN the panel renders
+- THEN it shows scope, experimental status, and no-promotion warning.
 
-- GIVEN the NautilusPanel ADVANCED section is rendered
-- WHEN the operator views the controls
-- THEN the `allow native experimental` checkbox MUST NOT appear
-
-#### Scenario: Native experimental danger banner absent
-
-- GIVEN a `nautilus_trade_fill` execution mode is selected
-- WHEN the operator views the ADVANCED section
-- THEN no banner stating "Experimental — native execution is not parity-approved" or equivalent is shown; result trustworthiness is conveyed via `result_class` badge (VALIDATED/EXPERIMENTAL/BLOCKED)
-
+#### Scenario: Trade-fill default stays quiet
+- GIVEN default trade-fill mode
+- WHEN the panel renders
+- THEN no obsolete danger banner appears.
 ### Requirement: Result Execution Mode Badge Reflects Default Correctly
 
 The `execution_mode` badge in the results section MUST show the actual execution mode used. When `resultExecutionMode` is `nautilus_trade_fill`, the badge MUST render as `ok` style (green), not `danger` style (red). When `resultExecutionMode` is `compat_fixed_slippage`, the badge MUST render with a neutral or informational style indicating fallback.
@@ -207,3 +207,14 @@ These panels MUST update on the existing WS/polling cadence and MUST NOT expose 
 - GIVEN any of the three status panels
 - WHEN the operator interacts with the panel
 - THEN no input, toggle, or button in the panel issues a request that changes gate `enabled`/`dry_run` state or arms mainnet execution
+
+## ADDED Requirements
+
+### Requirement: L2 Provenance And Gap Status
+
+The results panel MUST expose backend-provided manifest provenance, clean segment duration, gap/reseed counts, excluded segments, fills, and censored exposure without inventing values.
+
+#### Scenario: Missing metadata is honest
+- GIVEN an L2 response omits a field
+- WHEN the panel renders
+- THEN it displays unavailable rather than zero or a stronger claim.

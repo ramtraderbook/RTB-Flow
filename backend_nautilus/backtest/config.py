@@ -28,6 +28,9 @@ class BacktestConfig:
 
     # Modo de ejecución
     execution_mode: ExecutionMode = "nautilus_trade_fill"
+    l2_manifest_path: Optional[str] = None
+    l2_authority_path: Optional[str] = None
+    l2_project_id: Optional[str] = None
 
     # Exits intrabar via órdenes nativas (Opción A, ADR-0008). DEFAULT desde el
     # flip final del ADR-0008: cuando True (default) y

@@ -10,7 +10,6 @@ Tests:
 """
 from __future__ import annotations
 
-import logging
 import random
 import sys
 import time
@@ -35,6 +34,7 @@ from nautilus_trader.model.identifiers import InstrumentId, TraderId, TradeId
 from nautilus_trader.model.objects import Price, Quantity
 from nautilus_trader.test_kit.stubs.component import TestComponentStubs
 
+import backend_nautilus.indicators.orderflow.cvd_actor as cvd_actor
 from backend_nautilus.indicators.orderflow.cvd_actor import (
     CVDActor, CVDSnapshot, TIMEFRAMES, _make_bar_type, _TF_TO_BAR_SPEC,
 )
@@ -729,7 +729,7 @@ class TestWarmupGraceful:
         assert actor._cvd_calc._cvd["5m"] != 0, \
             f"Expected cvd_5m != 0 after warmup, got {actor._cvd_calc._cvd['5m']}"
 
-    def test_warmup_graceful_missing_parquet(self, tmp_path, caplog):
+    def test_warmup_graceful_missing_parquet(self, tmp_path, monkeypatch):
         """(b) Missing parquet -> WARNING logged, warmed_up=True, cvd==0."""
         # data_dir has no klines files
         data_dir = tmp_path / "empty_data"
@@ -740,8 +740,13 @@ class TestWarmupGraceful:
         for tf in TIMEFRAMES:
             actor._bar_types[tf] = _make_bar_type(actor._instrument_id, tf)
 
-        with caplog.at_level(logging.WARNING):
-            actor._seed_all_from_parquet()
+        warning_calls = []
+        monkeypatch.setattr(
+            cvd_actor.logger,
+            "warning",
+            lambda *args, **kwargs: warning_calls.append((args, kwargs)),
+        )
+        actor._seed_all_from_parquet()
 
         # warmed_up should be True (graceful)
         for tf in TIMEFRAMES:
@@ -752,10 +757,10 @@ class TestWarmupGraceful:
             assert actor._cvd_calc._cvd[tf] == 0.0, \
                 f"Expected cvd_{tf} == 0.0 on missing parquet, got {actor._cvd_calc._cvd[tf]}"
 
-        # Check WARNING was logged
-        assert any("no klines" in r.message.lower() or "warning" in r.levelname.lower()
-                   for r in caplog.records), \
-            "Expected WARNING log message for missing parquet"
+        assert any(
+            "no klines" in " ".join(map(str, args)).lower()
+            for args, _kwargs in warning_calls
+        ), "Expected warning call for missing klines"
 
 
 # ---------------------------------------------------------------------------

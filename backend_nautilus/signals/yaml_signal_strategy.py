@@ -72,6 +72,8 @@ from backend_nautilus.signals.models import (
     BacktestInvalidStrategyError,
     EvaluationResult,
     ExitConfig,
+    MacroEntryDecision,
+    macro_entry_decision_allows_entry,
     Signal,
     SignalType,
     Strategy as SignalStrategy,
@@ -198,6 +200,11 @@ class YAMLSignalStrategyConfig:
     execution_mode: str = "compat_fixed_slippage"
     execution_gate: Optional[ExecutionGate] = None
     preloaded_strategies: Optional[Mapping[str, SignalStrategy]] = None
+    l2_execution_identity: Optional[Mapping[str, object]] = None
+    l2_actor_instances: Optional[tuple[Any, ...]] = None
+    l2_instrument_id: Optional[str] = None
+    l2_venue: Optional[str] = None
+    l2_binding_capability: Any = None
     # G9 defensive fix (live-order-lifecycle-r1): optional hook set by the live
     # runner (scripts/run_live_nautilus.py, all 3 live lanes — paper/testnet-exec/
     # mainnet) to a synchronous, event-driven snapshot-flush function. Called by
@@ -208,6 +215,13 @@ class YAMLSignalStrategyConfig:
     # reconcile race. None in backtest/Cribado (never set there) — a no-op,
     # zero behavior change.
     live_snapshot_flush_callback: Optional[Callable[[], None]] = None
+
+
+def _l2_binding(config: YAMLSignalStrategyConfig) -> tuple[object, tuple[Any, ...]] | None:
+    capability = config.l2_binding_capability
+    if capability is None or not hasattr(capability, "validate_config"):
+        return None
+    return capability.validate_config(config)
 
 
 class YAMLSignalStrategy(Strategy):
@@ -239,6 +253,10 @@ class YAMLSignalStrategy(Strategy):
 
         # Output — all signals collected during replay.
         self.signals: List[Signal] = []
+        self.macro_evaluation_decision_counts = {
+            decision.value: 0 for decision in MacroEntryDecision
+        }
+        self.last_macro_evaluation_decision: MacroEntryDecision | None = None
 
         # Signal state (mirrors master SignalEngine)
         self._last_signal_time: Dict[str, float] = {}
@@ -605,10 +623,14 @@ class YAMLSignalStrategy(Strategy):
         self._trigger_evaluator._backtest_mode = _bt_flag
         self._trigger_evaluator._backtest_mode_str = cfg.backtest_mode
 
-        # Load YAML strategies
+        # A productive L2 strategy may enter only through the exact binder;
+        # ordinary L2 configs retain the historical fail-closed behavior below.
+        l2_binding = _l2_binding(cfg) if getattr(cfg, "l2_binding_capability", None) is not None else None
+        if getattr(cfg, "execution_mode", None) == "nautilus_l2_fill" and l2_binding is None:
+            raise NotImplementedError("nautilus_l2_fill is not implemented without the validated productive binder")
         self._strategies = (
-            dict(cfg.preloaded_strategies)
-            if cfg.preloaded_strategies is not None
+            cfg.preloaded_strategies if l2_binding is not None
+            else dict(cfg.preloaded_strategies) if cfg.preloaded_strategies is not None
             else load_strategies(cfg.strategies_dir, strategy_name=cfg.strategy_name)
         )
         logger.info(
@@ -652,15 +674,6 @@ class YAMLSignalStrategy(Strategy):
         # nautilus_l2_fill:      NOT IMPLEMENTED (NotImplementedError, blocked).
         exec_mode = getattr(cfg, "execution_mode", "compat_fixed_slippage")
 
-        if exec_mode == "nautilus_l2_fill":
-            raise NotImplementedError(
-                f"execution_mode '{exec_mode}' is not implemented.\n"
-                f"nautilus_l2_fill requires L2 depth actors and fill extraction "
-                f"that have not been built.\n"
-                f"This is intentional — silent fallback to compat would violate fidelity.\n"
-                f"Use execution_mode='compat_fixed_slippage' to run with the current simulator."
-            )
-
         if exec_mode == "compat_fixed_slippage":
             # Wire TradeSimulator (FR-SIM-1)
             bt_config = cfg.backtest_config or BacktestConfig(strategy_file="")
@@ -690,6 +703,15 @@ class YAMLSignalStrategy(Strategy):
             "YAMLSignalStrategy started — mode=%s live=%s",
             cfg.backtest_mode, cfg.live_mode,
         )
+
+    def censor_l2_segment_boundary(self) -> dict[str, int]:
+        """Cancel L2 orders and censor exposure without creating an economic exit."""
+        if getattr(self._config, "execution_mode", None) != "nautilus_l2_fill":
+            return {"censored_orders": 0, "censored_positions": 0}
+        from backend_nautilus.backtest.l2_lifecycle import censor_l2_segment_boundary
+
+        self._suppress_native_eod_close = True
+        return censor_l2_segment_boundary(self)
 
     def on_stop(self) -> None:
         """Force-close any open position at end of replay (FR-SIM-1)."""
@@ -734,7 +756,12 @@ class YAMLSignalStrategy(Strategy):
             )
             self._refund_tentative_entry_counters()
             self._rollback_tentative_native_entry()
-        elif self._sim is None and self._current_position is not None and self._instrument_id is not None:
+        elif (
+            self._sim is None
+            and not getattr(self, "_suppress_native_eod_close", False)
+            and self._current_position is not None
+            and self._instrument_id is not None
+        ):
             if self._pending_native_exit is not None:
                 logger.warning(
                     "[native] on_stop preserving existing pending native exit (%s); "
@@ -775,7 +802,7 @@ class YAMLSignalStrategy(Strategy):
         # Nautilus did not fire on_position_closed (replay ended), reconcile
         # the native ledger so the final open trade is properly closed for
         # parity.  The gate inside the helper enforces all safety conditions.
-        if self._sim is None:
+        if self._sim is None and not getattr(self, "_suppress_native_eod_close", False):
             self._force_close_native_end_of_data_if_backtest()
         # NOTE (JA2-001): liquidation-halt-scoped per-run state (breach_but_escaped,
         # _liq_halt_fired_this_bar, _pos_open_at_bar_start, _liq_snapshot_bar_start,
@@ -1102,6 +1129,10 @@ class YAMLSignalStrategy(Strategy):
                     # record them at entry — see _record_native_entry / open_trade).
                     "convergence_score": trade.get("convergence_score", 0),
                     "market_mode": trade.get("market_mode", ""),
+                    **(
+                        {"macro_entry_decision": trade["macro_entry_decision"]}
+                        if "macro_entry_decision" in trade else {}
+                    ),
                     "duration_seconds": duration,
                     "position_size_usdt": self._native_position_size_usdt(trade),
                     # Follow-up #2: rolling equity at entry (per-trade compounding
@@ -1348,6 +1379,29 @@ class YAMLSignalStrategy(Strategy):
 
     # ── Core evaluation ───────────────────────────────────────────────────────
 
+    def _record_macro_evaluation(self, evaluation: EvaluationResult) -> None:
+        decision = getattr(
+            evaluation, "macro_entry_decision", MacroEntryDecision.ENFORCED_ALLOWED
+        )
+        counts = getattr(self, "macro_evaluation_decision_counts", None)
+        if not isinstance(counts, dict):
+            counts = {item.value: 0 for item in MacroEntryDecision}
+            self.macro_evaluation_decision_counts = counts
+        if isinstance(decision, MacroEntryDecision):
+            counts[decision.value] += 1
+            self.last_macro_evaluation_decision = decision
+
+    def macro_evaluation_observation(self) -> dict[str, object]:
+        counts = getattr(self, "macro_evaluation_decision_counts", None)
+        last = getattr(self, "last_macro_evaluation_decision", None)
+        return {
+            "macro_evaluation_decision_counts": (
+                {item.value: int(counts.get(item.value, 0)) for item in MacroEntryDecision}
+                if isinstance(counts, dict) else None
+            ),
+            "last_macro_evaluation_decision": last.value if isinstance(last, MacroEntryDecision) else None,
+        }
+
     def _evaluate(self, now_ms: float) -> None:
         """Run one evaluation cycle: context check → per-strategy triggers → signals.
 
@@ -1408,6 +1462,13 @@ class YAMLSignalStrategy(Strategy):
             except BacktestInvalidStrategyError:
                 # Propagate — caller (BacktestEngine) should abort this strategy.
                 raise
+
+            self._record_macro_evaluation(evaluation)
+
+            if not macro_entry_decision_allows_entry(getattr(
+                evaluation, "macro_entry_decision", MacroEntryDecision.ENFORCED_ALLOWED
+            )):
+                continue
 
             if evaluation.signal != "HOLD":
                 # A3: naked-SL fail-closed (defense in depth over the load-time SL
@@ -1871,6 +1932,7 @@ class YAMLSignalStrategy(Strategy):
             "intended_time": now_ms,
             "convergence_score": sig.convergence_score,
             "market_mode": sig.market_mode,
+            "macro_entry_decision": sig.macro_entry_decision,
         }
 
         qty_value = self._native_entry_quantity(sig, price)
@@ -2975,6 +3037,7 @@ class YAMLSignalStrategy(Strategy):
                 "entry_side": fill.get("order_side"),
                 "convergence_score": (self._pending_native_entry or {}).get("convergence_score", 0),
                 "market_mode": (self._pending_native_entry or {}).get("market_mode", ""),
+                "macro_entry_decision": (self._pending_native_entry or {}).get("macro_entry_decision"),
                 "entry_client_order_id": fill.get("client_order_id"),
                 "entry_order_id": fill.get("order_id"),
                 "entry_position_id": fill.get("position_id"),
@@ -6118,4 +6181,5 @@ class YAMLSignalStrategy(Strategy):
             sizing_mode=sizing_mode,
             fixed_usd_amount=fixed_usd,
             risk_reward=evaluation.risk_reward_ratio,
+            macro_entry_decision=evaluation.macro_entry_decision,
         )

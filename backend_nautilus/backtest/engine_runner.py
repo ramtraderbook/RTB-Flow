@@ -50,13 +50,19 @@ import logging
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
 from nautilus_trader.common.actor import Actor
 
 from backend_nautilus.backtest.actor_planner import FULL_ACTOR_ORDER
 
+if TYPE_CHECKING:
+    from backend_nautilus.backtest.actor_planner import ActorPlan
+    from backend_nautilus.backtest.l2_manifest import ValidatedL2Context
+    from backend_nautilus.signals.strategy_loader import LoadedStrategy
+
 logger = logging.getLogger(__name__)
+_BOUND_L2_COMPOSITION_PROVENANCE = object()
 
 # Canonical construction order for build_raw_actors_and_strategy's
 # actor_factories — kept as a standalone constant (not derived from the
@@ -92,6 +98,89 @@ _RAW_ACTOR_FACTORY_NAMES: tuple[str, ...] = (
     "LiquidationActor",
     "TechnicalIndicatorsActor",
 )
+
+
+@dataclass(frozen=True)
+class BoundL2Composition:
+    """Pre-engine handoff containing only validator-bound authority."""
+    context: ValidatedL2Context
+    loaded_strategy: LoadedStrategy
+    actor_plan: ActorPlan
+    _provenance: object = field(default=None, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        if self._provenance is not _BOUND_L2_COMPOSITION_PROVENANCE:
+            raise ValueError("bound L2 composition identity is invalid")
+
+
+def bind_l2_composition(
+    composition: BoundL2Composition, actors: list[Any], registry: Any,
+) -> Any:
+    """Construct the sole validated L2 strategy handoff; no engine is run here."""
+    from backend_nautilus.backtest.config import BacktestConfig
+    from backend_nautilus.indicators.general.ohlcv_actor import OHLCVActor
+    from backend_nautilus.indicators.technical.technical_actor import TechnicalIndicatorsActor
+    from backend_nautilus.signals.yaml_signal_strategy import YAMLSignalStrategy, YAMLSignalStrategyConfig
+    issuer = object()
+
+    class Capability:
+        __slots__ = ("_actors", "_composition", "_config_ref", "_snapshot")
+        def __init__(self, bound, bound_actors, token):
+            if token is not issuer: raise ValueError("L2 binding capability issuer is invalid")
+            self._composition, self._actors, self._config_ref, self._snapshot = bound, bound_actors, None, None
+        def __copy__(self): raise TypeError("L2 binding capability is not copyable")
+        def __deepcopy__(self, memo): raise TypeError("L2 binding capability is not copyable")
+        def __reduce_ex__(self, protocol): raise TypeError("L2 binding capability is not serializable")
+        def _bind(self, config, token):
+            if token is not issuer or self._config_ref is not None: raise ValueError("L2 binding capability cannot be reissued")
+            import weakref
+            context, execution, loaded = self._composition.context, self._composition.context.execution_identity, self._composition.loaded_strategy
+            self._snapshot = (config.registry, context, context.bundle, loaded, execution, loaded.strategies, tuple(loaded.strategies.items()), tuple(item.macro_entry_gate_enabled for item in loaded.strategies.values()), self._composition.actor_plan, tuple(self._composition.actor_plan.actors), self._actors, config.backtest_config, config.strategies_dir, config.strategy_name, config.execution_mode, config.l2_instrument_id, config.l2_venue, execution["sizing"], execution["bracket"], execution["maker_fee"], execution["taker_fee"], execution["base_latency_ms"], execution["insert_latency_ms"], execution["cancel_latency_ms"])
+            self._config_ref = weakref.ref(config)
+        def bound_config(self): return self._config_ref() if self._config_ref else None
+        def validate_config(self, config):
+            if self.bound_config() is not config or self._snapshot is None: raise ValueError("validated L2 binding identity is invalid")
+            (registry, context, bundle, loaded, execution, mapping, mapping_items, macros, plan, plan_actors, actors, backtest, directory, name, mode, instrument, venue, sizing, bracket, maker, taker, base, insert, cancel) = self._snapshot
+            required = {"registry", "backtest_config", "preloaded_strategies", "l2_execution_identity", "l2_actor_instances", "l2_instrument_id", "l2_venue", "l2_binding_capability"}
+            if (not required <= vars(config).keys() or config.l2_binding_capability is not self or config.registry is not registry or config.backtest_config is not backtest or config.preloaded_strategies is not mapping or config.l2_execution_identity is not execution or config.l2_actor_instances is not actors or (config.strategies_dir, config.strategy_name, config.execution_mode, config.l2_instrument_id, config.l2_venue) != (directory, name, mode, instrument, venue) or self._composition.context is not context or context.bundle is not bundle or self._composition.loaded_strategy is not loaded or context.loaded_strategy is not loaded or bundle.loaded_strategy is not loaded or context.execution_identity is not execution or tuple(loaded.strategies.items()) != mapping_items or tuple(item.macro_entry_gate_enabled for item in loaded.strategies.values()) != macros or self._composition.actor_plan is not plan or tuple(plan.actors) != plan_actors or tuple(type(actor).__name__ for actor in actors) != ("OHLCVActor", "TechnicalIndicatorsActor") or any(getattr(actor, "_registry", None) is not registry for actor in actors) or backtest.execution_mode != mode or (backtest.maker_fee, backtest.taker_fee) != (maker, taker) or (backtest.sizing_mode_override, backtest.fixed_usd_amount_override) != (sizing["mode"], sizing["value"]) or execution["sizing"] is not sizing or execution["bracket"] is not bracket or (execution["base_latency_ms"], execution["insert_latency_ms"], execution["cancel_latency_ms"]) != (base, insert, cancel)): raise ValueError("validated L2 binding was mutated")
+            return self._composition, actors
+
+    if not isinstance(composition, BoundL2Composition):
+        raise ValueError("bound L2 composition is invalid")
+    context = composition.context
+    if (
+        composition._provenance is not _BOUND_L2_COMPOSITION_PROVENANCE
+        or composition.loaded_strategy is not context.loaded_strategy
+        or context.loaded_strategy is not context.bundle.loaded_strategy
+        or context.execution_identity is not context.bundle.execution
+    ):
+        raise ValueError("bound L2 authority identity is invalid")
+    expected = ("OHLCVActor", "TechnicalIndicatorsActor")
+    actor_tuple = tuple(actors)
+    if (
+        tuple(composition.actor_plan.actors) != expected
+        or tuple(type(actor) for actor in actor_tuple) != (OHLCVActor, TechnicalIndicatorsActor)
+        or any(getattr(actor, "_registry", None) is not registry for actor in actor_tuple)
+    ):
+        raise ValueError("bound L2 actor order or registry is invalid")
+    execution = context.execution_identity
+    sizing = execution["sizing"]
+    capability = Capability(composition, actor_tuple, issuer)
+    config = YAMLSignalStrategyConfig(
+        strategies_dir=str(context.bundle.strategy.path.parent), registry=registry,
+        backtest_config=BacktestConfig(
+            strategy_file=str(context.bundle.strategy.path), strategy_name=context.loaded_strategy.file_stem,
+            execution_mode="nautilus_l2_fill", maker_fee=execution["maker_fee"],
+            taker_fee=execution["taker_fee"], sizing_mode_override=sizing["mode"],
+            fixed_usd_amount_override=sizing["value"],
+        ),
+        strategy_name=context.loaded_strategy.file_stem, execution_mode="nautilus_l2_fill",
+        preloaded_strategies=context.loaded_strategy.strategies,
+        l2_execution_identity=execution, l2_actor_instances=actor_tuple,
+        l2_instrument_id=execution["instrument_id"], l2_venue="BINANCE", l2_binding_capability=capability,
+    )
+    capability._bind(config, issuer)
+    return YAMLSignalStrategy(config)
 
 
 def _assert_canonical_actor_set(actor_names: list[str], *, context: str) -> None:
@@ -1406,7 +1495,8 @@ def build_raw_actors_and_strategy(
     cache_build: bool = False,
     force_layering_actor: bool = False,
     preloaded_strategies: Any = None,
-) -> tuple[list[Any], Any]:
+    validated_l2: ValidatedL2Context | None = None,
+) -> tuple[list[Any], Any | BoundL2Composition]:
     """Instantiate Actor/Strategy objects for a real Nautilus kernel.
 
     Unlike build_registry_and_actors(), this does NOT call register_base() and
@@ -1442,6 +1532,37 @@ def build_raw_actors_and_strategy(
     artifact), same rationale as the existing comment at
     `scripts/build_cache_nautilus.py:214-215`.
     """
+    if validated_l2 is not None:
+        from backend_nautilus.backtest.l2_manifest import ValidatedL2Context
+        if not isinstance(validated_l2, ValidatedL2Context):
+            raise ValueError("validated L2 context identity is invalid")
+        from backend_nautilus.backtest.actor_planner import PlannerMode, plan_for_strategies
+        plan = plan_for_strategies(
+            validated_l2.loaded_strategy.strategies.values(), mode="precise", planner_mode=PlannerMode.STRICT,
+            include_context=False,
+        )
+        if plan.unsupported:
+            raise ValueError("bound L2 strategy has unsupported actor sources")
+        if any(ref.module == "general" and ref.indicator == "ohlcv_close" for ref in getattr(plan, "indicator_refs", ())):
+            raise ValueError("bound L2 actor requires unbound legacy-kline/OI sources")
+        if "TechnicalIndicatorsActor" in plan.actors and "OHLCVActor" not in plan.actors:
+            plan.actors.insert(0, "OHLCVActor")
+        requirements = {"OHLCVActor": {"agg_trade", "bar_types"}, "TechnicalIndicatorsActor": {"bar_types"}}
+        satisfied = {"agg_trade", "bar_types", "checkpoint", "diff"}
+        missing = [name for name in plan.actors if requirements.get(name, {"external"}) - satisfied]
+        if missing:
+            raise ValueError("bound L2 actor requires unbound external data: " + ", ".join(missing))
+        def make_ohlcv():
+            from backend_nautilus.indicators.general.ohlcv_actor import OHLCVActor
+            return OHLCVActor(registry=registry)
+        def make_technical():
+            from backend_nautilus.indicators.technical.technical_actor import TechnicalIndicatorsActor
+            return TechnicalIndicatorsActor(registry=registry)
+        factories = {"OHLCVActor": make_ohlcv, "TechnicalIndicatorsActor": make_technical}
+        return [factories[name]() for name in plan.actors], BoundL2Composition(
+            validated_l2, validated_l2.loaded_strategy, plan, _BOUND_L2_COMPOSITION_PROVENANCE,
+        )
+
     if cache_build:
         from backend_nautilus.backtest.cache_build_core import assert_full_canonical_plan
 

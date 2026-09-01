@@ -478,6 +478,7 @@ def plan_for_strategies(
       - warn:    dependency plan, unsupported indicators allow but mark WARNING.
       - compat:  full canonical plan (all 27 actors), warns if unsupported exist.
     """
+    strategies = tuple(strategies)
     refs = collect_indicator_refs(strategies)
     unsupported: list[IndicatorRef] = []
 
@@ -542,12 +543,14 @@ def plan_for_strategies(
             planner_mode=planner_mode,
         ))
 
-    actor_set: set[str] = set(IMPLICIT_CONTEXT_ACTORS if include_context else ())
+    actor_set: set[str] = set(IMPLICIT_CONTEXT_ACTORS if include_context and any(getattr(strategy, "macro_entry_gate_enabled", True) for strategy in strategies) else ())
     for ref in refs:
         actors = _actors_for_ref(ref)
         if not actors:
             continue
         actor_set.update(actors)
+    if "TechnicalIndicatorsActor" in actor_set:
+        actor_set.add("OHLCVActor")
 
     # DepthSnapshotActor is additive/gated — NOT part of FULL_ACTOR_ORDER
     # (canonical 27-actor plan stays intact for non-depth builds). Append it

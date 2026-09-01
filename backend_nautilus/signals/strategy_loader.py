@@ -38,6 +38,7 @@ class LoadedStrategy:
     sha256: str
     file_stem: str
     yaml_name: str
+    macro_entry_gate_enabled: bool
 
 
 def load_loaded_strategy(filepath: str) -> LoadedStrategy:
@@ -49,6 +50,7 @@ def load_loaded_strategy(filepath: str) -> LoadedStrategy:
     if strategy is None:
         raise ValueError(f"Strategy YAML is empty: {filepath}")
     strategy = validate_and_normalize_strategy(strategy, data, source=filepath)
+    strategy.freeze_macro_entry_gate_authority()
     filename = os.path.basename(filepath)
     return LoadedStrategy(
         strategies=MappingProxyType({strategy.name: strategy}),
@@ -56,6 +58,7 @@ def load_loaded_strategy(filepath: str) -> LoadedStrategy:
         sha256=hashlib.sha256(raw_bytes).hexdigest(),
         file_stem=os.path.splitext(filename)[0],
         yaml_name=strategy.name,
+        macro_entry_gate_enabled=strategy.macro_entry_gate_enabled,
     )
 
 
@@ -387,6 +390,7 @@ def parse_strategy_dict(data: dict, source: str = "?") -> Strategy | None:
         primary_timeframe=data.get("primary_timeframe", "5m"),
         tags=data.get("tags", []),
         exit_config=exit_config,
+        macro_entry_gate_enabled=data.get("macro_entry_gate_enabled", True),
     )
 
     # Unvalidated — caller runs validate_and_normalize_strategy().

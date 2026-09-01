@@ -116,3 +116,16 @@ def test_testnet_exec_with_default_exec_mode_passes_the_compat_guard(monkeypatch
 
     with pytest.raises(_ReachedPastGuard):
         runner.main()
+
+
+
+def test_live_l2_execution_mode_is_rejected_before_strategy_discovery(monkeypatch):
+    monkeypatch.setattr(sys, "argv", [
+        "run_live_nautilus.py", "--strategy", "momentum_long",
+        "--execution-mode", "nautilus_l2_fill",
+    ])
+    _patch_find_strategy_file(monkeypatch)
+
+    with pytest.raises(SystemExit) as exc_info:
+        runner.main()
+    assert exc_info.value.code == 2

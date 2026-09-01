@@ -123,6 +123,9 @@ def precheck_raw_strategy_shapes(raw_data: dict, name: str = "?") -> None:
         raise StrategyValidationError(f"[{name}] {msg}")
 
     # ── mapping-shaped sections ───────────────────────────────────────────────
+    if "macro_entry_gate_enabled" in raw_data and type(raw_data["macro_entry_gate_enabled"]) is not bool:
+        _fail("macro_entry_gate_enabled debe ser exactamente bool (true/false)")
+
     exit_cfg = raw_data.get("exit_config")
     if exit_cfg is not None and not isinstance(exit_cfg, dict):
         _fail(

@@ -476,8 +476,8 @@ def test_actor_plan_includes_advisory_dependency_plan():
     assert "advisory_unsupported_indicators" in metadata
 
 
-def test_momentum_long_advisory_unsupported_includes_liq_indicators():
-    """momentum_long advisory plan must surface liq_* as unsupported."""
+def test_momentum_long_advisory_supports_liq_indicators():
+    """LiquidationActor maps momentum_long's liq_* indicators."""
     from scripts.run_backtest_nautilus import _resolve_actor_plan_metadata
 
     metadata = _resolve_actor_plan_metadata(
@@ -486,32 +486,19 @@ def test_momentum_long_advisory_unsupported_includes_liq_indicators():
     )
 
     unsupported_indicators = metadata.get("advisory_unsupported_indicators") or []
-    assert len(unsupported_indicators) > 0, (
-        "momentum_long references liq_cascade_active + depth indicators — "
-        "advisory plan must have unsupported entries"
-    )
+    assert not unsupported_indicators
     liq_entries = [ind for ind in unsupported_indicators if ind.startswith("liq_")]
-    assert len(liq_entries) >= 1, (
-        f"liq_* indicators must appear in advisory_unsupported_indicators. "
-        f"Got: {unsupported_indicators}"
-    )
-    assert "liq_cascade_active" in unsupported_indicators, (
-        "liq_cascade_active must be surfaced as unsupported in advisory metadata"
-    )
+    assert not liq_entries
+    assert "liq_cascade_active" not in unsupported_indicators
 
     warning = metadata.get("warning") or ""
-    assert "UNSUPPORTED" in warning.upper(), (
-        "Warning must flag unsupported indicators"
-    )
-    assert "full canonical" in warning.lower(), (
-        "Warning must clarify execution still uses full canonical plan"
-    )
+    assert "UNSUPPORTED" not in warning.upper()
 
     advisory_plan = metadata.get("advisory_plan")
     assert isinstance(advisory_plan, dict)
     advisory_unsupported = advisory_plan.get("unsupported") or []
     liq_in_plan = [u for u in advisory_unsupported if isinstance(u, dict) and u.get("key", "").startswith("liq_")]
-    assert len(liq_in_plan) >= 1, "liq_* must appear in advisory_plan.unsupported"
+    assert not liq_in_plan
 
 
 def _strategy_references_depth(strat_name: str) -> bool:
@@ -655,7 +642,7 @@ def test_backtest_config_accepts_explicit_execution_mode():
         assert config.execution_mode == mode
 
 
-_EXEC_FAIL_MSG = "not implemented"
+_EXEC_FAIL_MSG = "requires --l2-manifest-path"
 
 
 def test_cli_execution_mode_nautilus_trade_fill_warns_and_runs(tmp_path):
@@ -715,27 +702,17 @@ def test_cli_native_no_warning_when_gates_passed(tmp_path):
     assert metrics["gate_status"] == "passed"
 
 
-def test_cli_execution_mode_nautilus_l2_fill_fails():
-    """--execution-mode nautilus_l2_fill must fail with clear error."""
-    if not AGG_TRADES.exists():
-        pytest.skip(f"aggTrades not found: {AGG_TRADES}")
-
+def test_cli_execution_mode_nautilus_l2_fill_requires_authority_triple():
+    """L2 rejects missing producer authority before legacy strategy/data discovery."""
     result = subprocess.run(
-        [PYTHON, str(CLI_SCRIPT),
-         "--strategy", DIAG_STRATEGY,
-         "--from",     TEST_DAY,
-         "--to",       TEST_DAY,
-         "--execution-mode", "nautilus_l2_fill"],
-        capture_output=True, text=True, timeout=30,
+        [PYTHON, str(CLI_SCRIPT), "--execution-mode", "nautilus_l2_fill"],
+        capture_output=True, text=True, timeout=30, cwd=str(NAUTILUS_ROOT),
     )
-    assert result.returncode != 0, (
-        f"nautilus_l2_fill must exit non-zero, got {result.returncode}\n"
-        f"stdout: {result.stdout[:500]}"
-    )
+    assert result.returncode != 0
     combined = (result.stdout + result.stderr).lower()
     assert _EXEC_FAIL_MSG in combined
     assert "nautilus_l2_fill" in combined
-
+    assert "--strategy" not in combined
 
 def test_cli_execution_mode_invalid_rejected_by_argparse():
     """Invalid execution mode must be rejected by argparse before any run."""
@@ -934,6 +911,7 @@ def test_execution_metadata_failed_gates_hard_reject(tmp_path):
         "failed_gates": ["signal_parity"],
         "untested_gates": [],
         "nautilus_trader_available": True,
+        "python_executable": sys.executable,
         # Fresh timestamp so the freshness guard does not demote to "untested".
         "generated_at_utc": datetime.now(timezone.utc).isoformat(),
     }), encoding="utf-8")
@@ -954,6 +932,7 @@ def test_execution_metadata_passed_gates_no_warning(tmp_path):
         "failed_gates": [],
         "untested_gates": [],
         "nautilus_trader_available": True,
+        "python_executable": sys.executable,
         # Fresh timestamp so the freshness guard does not demote to "untested".
         "generated_at_utc": datetime.now(timezone.utc).isoformat(),
     }), encoding="utf-8")

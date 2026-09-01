@@ -160,6 +160,7 @@ def _write_gate_summary(path: Path, gate_status: str = "passed", age_days: float
         "failed_gates": [],
         "untested_gates": [],
         "nautilus_trader_available": True,
+        "python_executable": sys.executable,
         "generated_at_utc": ts.isoformat(),
     }
     path.write_text(json.dumps(data), encoding="utf-8")
@@ -202,6 +203,7 @@ def test_gate_status_missing_timestamp_returns_untested():
             "failed_gates": [],
             "untested_gates": [],
             "nautilus_trader_available": True,
+            "python_executable": sys.executable,
             # No generated_at_utc field
         }
         p.write_text(json.dumps(data), encoding="utf-8")

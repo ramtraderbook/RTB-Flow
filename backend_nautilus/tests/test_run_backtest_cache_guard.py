@@ -159,6 +159,27 @@ stop_loss:
 """
 
 
+
+def test_l2_route_cannot_enter_cache_evaluation(monkeypatch):
+    """The authority-bound L2 branch returns before the cache evaluator seam."""
+    import argparse
+    import scripts.run_backtest_nautilus as runner
+
+    class ReachedL2(BaseException):
+        pass
+
+    monkeypatch.setattr(runner, "parse_args", lambda: argparse.Namespace(
+        execution_mode="nautilus_l2_fill", verbose=False, progress=False,
+    ))
+    monkeypatch.setattr(runner, "_run_l2_cli", lambda _args: (_ for _ in ()).throw(ReachedL2()))
+    monkeypatch.setattr(
+        runner, "_abort_if_cache_depth_conflict",
+        lambda *_args, **_kwargs: pytest.fail("L2 must not enter the cache branch"),
+    )
+    with pytest.raises(ReachedL2):
+        runner.main()
+
+
 class TestChangepointOnlyPlanNeverTripsDepthGuards:
     """Round-2 regression: `ChangepointActor` is SCREENING-tier (non-promotable)
     but requires NO depth data feed. The depth/cache and depth/compat guards

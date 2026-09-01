@@ -55,6 +55,7 @@ from backend_nautilus.backtest.config import BacktestConfig
 from backend_nautilus.backtest.metrics import BacktestMetrics
 from backend_nautilus.data.catalog_helpers import INSTRUMENT_ID, make_instrument
 from backend_nautilus.registry.adapter import RegistryAdapter
+from backend_nautilus.signals.models import MacroEntryDecision
 from backend_nautilus.signals.yaml_signal_strategy import (
     YAMLSignalStrategy,
     YAMLSignalStrategyConfig,
@@ -103,6 +104,7 @@ class _GoldenShortProbeStrategy(YAMLSignalStrategy):
             "convergence_score": 0,
             "market_mode": "",
             "intended_quantity": _QTY,
+            "macro_entry_decision": MacroEntryDecision.ENFORCED_ALLOWED,
         }
         order = self.order_factory.market(
             instrument_id=INSTRUMENT_ID,

@@ -46,13 +46,11 @@ export const EXECUTION_MODE_OPTIONS: Record<ExecutionMode, OptionHelp> = {
   },
   nautilus_l2_fill: {
     value: 'nautilus_l2_fill',
-    label: 'Fills L2 (book-aware)',
-    summary: 'Todavía no está implementado (Fase 5).',
+    label: 'Fills L2 (book-aware) — EXPERIMENTAL',
+    summary: 'Solo backtest de sensibilidad; no se puede promover.',
     detail:
-      'Ejecutaría las órdenes contra el order book de Nivel 2 reconstruido, teniendo en cuenta la posición en la cola y la profundidad disponible en cada precio. El grabador y el reconstructor L2 existen, pero el modelo de fills no. Elegirlo garantiza un resultado BLOCKED.',
-    pickWhen: 'Por ahora, nunca.',
-    disabled: true,
-    disabledReason: 'Fase 5 — el modelo de fills todavía no está construido.',
+      'Reproduce un bundle L2 validado contra el order book reconstruido con cola conservadora. Es EXPERIMENTAL y solo sirve para sensibilidad en backtest: no prueba FIFO del exchange, no habilita paper ni live y nunca promociona una estrategia.',
+    pickWhen: 'Cuando tenés manifest, autoridad y proyecto L2 explícitos y querés inspeccionar sensibilidad, nunca para decidir promoción.',
   },
 }
 

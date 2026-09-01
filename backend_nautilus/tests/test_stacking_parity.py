@@ -333,7 +333,7 @@ class TestStructuralStackingParityRealData:
         warnings = [r for r in caplog.records if "unavailable" in r.message]
         assert len(warnings) == 1, f"Expected exactly one coverage warning, got {len(warnings)}"
 
-    def test_legacy_cross_check_loose_delta_derived_keys_only(self, monkeypatch):
+    def test_legacy_cross_check_loose_delta_derived_keys_only(self):
         """Loose cross-check vs legacy StackingDetector (different threshold
         model, ADR-5). Feeds legacy a minimal BookChange list synthesized from
         BucketDeltaTracker deltas — no EXECUTION changes synthesized, so
@@ -351,8 +351,6 @@ class TestStructuralStackingParityRealData:
             actor.on_data(snapshot)
 
             bid_pop, ask_pop = _row_to_bids_asks(row)
-            fake_now = snapshot.ts_event / 1e9
-            monkeypatch.setattr("backend.indicators.depth.stacking.time.time", lambda: fake_now)
             legacy.set_price(float(snapshot.mark_price))
 
             deltas = legacy_tracker.update(bid_pop, ask_pop)
@@ -361,7 +359,7 @@ class TestStructuralStackingParityRealData:
                     price=d.bucket_price, side=d.side,
                     qty_before=d.curr_qty - d.qty_delta, qty_after=d.curr_qty,
                     qty_delta=d.qty_delta, change_type="STACKING",
-                    trade_volume=0.0, timestamp=fake_now,
+                    trade_volume=0.0, timestamp=snapshot.ts_event / 1e9,
                 )
                 for d in deltas
             ]

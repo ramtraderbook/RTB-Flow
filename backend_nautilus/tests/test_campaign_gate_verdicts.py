@@ -540,7 +540,8 @@ class TestReplayGate:
         _write_metrics(
             results_dir,
             {"date_from": "2026-01-01", "date_to": "2026-04-30",
-             "result_class": "EXPERIMENTAL", "execution_mode": "nautilus_trade_fill",
+             "result_class": "EXPERIMENTAL", "execution_mode": "nautilus_l2_fill",
+             "l2_experimental_audit": {"promotion_allowed": False},
              "strategy_yaml_sha256": _MINTED_HASH},
         )
         gate = ReplayGate(store)
@@ -548,6 +549,7 @@ class TestReplayGate:
             _ctx(minted_yaml_sha256=_MINTED_HASH), results_dir=str(results_dir)
         )
         assert result.verdict == Verdict.FAIL
+        assert result.details["execution_mode"] == "nautilus_l2_fill"
 
     def test_engine_error_unparseable_artifact_never_pass(self, tmp_path):
         """spec, escenario 'Exit code 0 with an unparseable Replay artifact

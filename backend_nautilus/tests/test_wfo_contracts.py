@@ -5,6 +5,8 @@ from __future__ import annotations
 import dataclasses
 import json
 
+import pytest
+
 from backend_nautilus.analysis.contracts import OverfitStats
 from backend_nautilus.analysis.wfo.contracts import (
     SCHEMA_VERSION,
@@ -238,3 +240,15 @@ def test_json_round_trip_dsr_float():
     d = dataclasses.asdict(report)
     s = json.dumps(d, default=str)
     assert json.loads(s)["dsr"] == 0.71
+
+
+
+def test_wfo_parser_rejects_l2_execution_mode_before_fold_launch():
+    from scripts.run_wfo_nautilus import _parse_args
+
+    with pytest.raises(SystemExit) as exc_info:
+        _parse_args([
+            "--strategy", "momentum_long", "--from", "2026-02-13", "--to", "2026-05-31",
+            "--execution-mode", "nautilus_l2_fill",
+        ])
+    assert exc_info.value.code == 2

@@ -69,6 +69,8 @@ for _p in [NAUTILUS_ROOT, PROJECT_ROOT]:
 sys.path.insert(0, NAUTILUS_ROOT)
 sys.path.insert(0, PROJECT_ROOT)
 
+from backend_nautilus.signals.models import MacroEntryDecision
+
 # ── .env loader ────────────────────────────────────────────────────────────────
 
 def _load_dotenv(project_root: str) -> None:
@@ -2942,6 +2944,11 @@ class _PublisherThread(threading.Thread):
                 "max_adverse": float(t.get("max_adverse") or 0.0),
                 "convergence_score": int(t.get("convergence_score") or 0),
                 "market_mode": str(t.get("market_mode") or ""),
+                "macro_entry_decision": (
+                    t["macro_entry_decision"].value
+                    if t.get("macro_entry_decision") in (MacroEntryDecision.ENFORCED_ALLOWED, MacroEntryDecision.BYPASSED)
+                    else None
+                ),
                 "position_size_usdt": float(t.get("position_size_usdt") or 0.0),
                 "leverage": int(t.get("leverage") or 1),
                 "capital_at_entry": float(t.get("capital_at_entry") or 0.0),
@@ -2970,6 +2977,11 @@ class _PublisherThread(threading.Thread):
             "max_adverse": float(getattr(t, "max_adverse", 0.0) or 0.0),
             "convergence_score": int(getattr(t, "convergence_score", 0)),
             "market_mode": str(getattr(t, "market_mode", "")),
+            "macro_entry_decision": (
+                getattr(t, "macro_entry_decision").value
+                if getattr(t, "macro_entry_decision", None)
+                in (MacroEntryDecision.ENFORCED_ALLOWED, MacroEntryDecision.BYPASSED) else None
+            ),
             "position_size_usdt": float(getattr(t, "position_size_usdt", getattr(t, "size_usdt", 0.0))),
             "leverage": int(getattr(t, "leverage", 1)),
             "capital_at_entry": float(getattr(t, "capital_at_entry", 0.0)),
@@ -3439,6 +3451,11 @@ class _PublisherThread(threading.Thread):
             "campaign_id": getattr(self._args, "campaign_id", None),
             "candidate_id": getattr(self._args, "candidate_id", None),
             "strategy_yaml_sha256": getattr(self._args, "strategy_yaml_sha256", None),
+            **(
+                self._strategy.macro_evaluation_observation()
+                if callable(getattr(self._strategy, "macro_evaluation_observation", None))
+                else {"macro_evaluation_decision_counts": None, "last_macro_evaluation_decision": None}
+            ),
             "reconciliation": self._reconciliation,
             # G2 (RONDA 2 defensive fix): read-only surface for the one-shot
             # post-connect venue-position check's decision dict (None until

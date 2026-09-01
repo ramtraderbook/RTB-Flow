@@ -1,0 +1,31 @@
+name: "l2_aggtrade_rsi_long"
+version: "1.0"
+description: "Explicit aggTrade replay RSI strategy without macro context."
+direction: "LONG"
+enabled: true
+macro_entry_gate_enabled: false
+primary_timeframe: "5m"
+cooldown_seconds: 0
+max_daily_trades: 1
+required_conditions:
+  - module: "technical"
+    indicator: "rsi_5m"
+    operator: ">"
+    value: 0.0
+    description: "RSI from replay bars"
+optional_conditions:
+  min_required: 0
+  conditions: []
+exit_conditions: []
+stop_loss:
+  type: "none"
+take_profit:
+  type: "none"
+position_size:
+  sizing_mode: "fixed_usd"
+  fixed_usd_amount: 100.0
+exit_config:
+  trailing:
+    enabled: false
+  context_invalidation: false
+  exit_on_exhaustion: false
