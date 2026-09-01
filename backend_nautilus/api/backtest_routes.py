@@ -48,7 +48,7 @@ from typing import Any, Callable, Literal, Optional
 import yaml as _yaml
 
 from fastapi import APIRouter, HTTPException, Response
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict
 
 logger = logging.getLogger(__name__)
 
@@ -733,6 +733,11 @@ async def validate_yaml(body: ValidateYamlBody) -> dict:
 
 
 class RunBody(BaseModel):
+    # Retain unknown fields only long enough to reject them for the strictly
+    # authority-bound L2 lane. Existing non-L2 requests keep their historical
+    # tolerant request behavior.
+    model_config = ConfigDict(extra="allow")
+
     strategy: Optional[str] = None
     yaml_content: Optional[str] = None
     date_from: str
@@ -762,6 +767,56 @@ class RunBody(BaseModel):
     imbalance_warmup_days: int = 0
     parity_report: bool = False
     expected_binding: Optional[dict[str, Any]] = None
+    l2_manifest_path: Optional[str] = None
+    l2_authority_path: Optional[str] = None
+    l2_project_id: Optional[str] = None
+
+
+_L2_SHELL_METACHARACTERS = frozenset(";&|`$<>\r\n")
+
+
+def _validate_l2_api_request(body: RunBody) -> tuple[str, str, str]:
+    """Validate the API's narrow L2 admission before any legacy discovery."""
+    extra = body.model_extra or {}
+    if extra:
+        raise HTTPException(
+            status_code=400,
+            detail="nautilus_l2_fill rejects removed or unknown controls",
+        )
+    if body.yaml_content and body.yaml_content.strip():
+        raise HTTPException(
+            status_code=400,
+            detail="nautilus_l2_fill rejects inline YAML; the bundle binds its strategy",
+        )
+    if body.cache_mode != "none" or body.cache_dir or body.use_indicator_cache:
+        raise HTTPException(
+            status_code=400,
+            detail="nautilus_l2_fill does not support cache controls",
+        )
+    if body.legacy_bar_exits or body.parity_report or body.max_ticks is not None:
+        raise HTTPException(
+            status_code=400,
+            detail="nautilus_l2_fill rejects legacy execution controls",
+        )
+
+    values = (
+        ("l2_manifest_path", body.l2_manifest_path, True),
+        ("l2_authority_path", body.l2_authority_path, True),
+        ("l2_project_id", body.l2_project_id, False),
+    )
+    admitted: list[str] = []
+    for name, value, is_path in values:
+        normalized = value.strip() if isinstance(value, str) else ""
+        if not normalized:
+            raise HTTPException(status_code=400, detail=f"{name} is required for nautilus_l2_fill")
+        if any(character in normalized for character in _L2_SHELL_METACHARACTERS):
+            raise HTTPException(status_code=400, detail=f"unsafe {name} for nautilus_l2_fill")
+        if is_path and (Path(normalized).suffix != ".json" or not Path(normalized).is_file()):
+            raise HTTPException(status_code=400, detail=f"invalid {name} for nautilus_l2_fill")
+        if not is_path and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", normalized) is None:
+            raise HTTPException(status_code=400, detail=f"invalid {name} for nautilus_l2_fill")
+        admitted.append(normalized)
+    return tuple(admitted)  # type: ignore[return-value]
 
 
 @router.post("/run")
@@ -775,7 +830,7 @@ async def run_backtest(body: RunBody, response: Response) -> dict:
     Validates strategy/YAML and dates before launching. Returns immediately with
     run_id and status=running. Poll /runs/{run_id}/status for progress.
     """
-    # Must provide exactly one of strategy or yaml_content
+    is_l2 = body.execution_mode == "nautilus_l2_fill"
     has_strategy = bool(body.strategy and body.strategy.strip())
     has_yaml = bool(body.yaml_content and body.yaml_content.strip())
 
@@ -796,17 +851,6 @@ async def run_backtest(body: RunBody, response: Response) -> dict:
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    if not has_strategy and not has_yaml:
-        raise HTTPException(
-            status_code=400,
-            detail="Provide either 'strategy' (name) or 'yaml_content' (inline YAML)",
-        )
-    if has_strategy and has_yaml:
-        raise HTTPException(
-            status_code=400,
-            detail="Provide only one of 'strategy' or 'yaml_content', not both",
-        )
-
     # Validate dates
     dt_from = _parse_date(body.date_from)
     dt_to = _parse_date(body.date_to)
@@ -814,53 +858,6 @@ async def run_backtest(body: RunBody, response: Response) -> dict:
         raise HTTPException(status_code=400, detail="date_from/date_to must be YYYY-MM-DD")
     if dt_from > dt_to:
         raise HTTPException(status_code=400, detail="date_from must be <= date_to")
-
-    # ── Mode A: named strategy ─────────────────────────────────────────────────
-    if has_strategy:
-        strategy_name = body.strategy.strip()
-        yaml_inline = False
-
-        if not _strategy_exists(strategy_name):
-            available = _list_strategies()
-            raise HTTPException(
-                status_code=400,
-                detail=f"Strategy '{strategy_name}' not found. Available: {available}",
-            )
-        strategies_dir_for_run = str(_STRATEGIES_DIR)
-        inline_yaml_path: Optional[Path] = None
-
-    # ── Mode B: inline yaml_content ───────────────────────────────────────────
-    else:
-        yaml_inline = True
-
-        # Validate YAML structure before launching subprocess
-        validation = _validate_yaml_content_static(body.yaml_content)
-        if not validation["valid"]:
-            raise HTTPException(
-                status_code=400,
-                detail={
-                    "message": "Invalid YAML strategy",
-                    "errors": validation["errors"],
-                    "warnings": validation["warnings"],
-                },
-            )
-
-        raw_strategy_name = validation["strategy_name"] or "inline"
-        strategy_name = raw_strategy_name.replace(" ", "_")
-        # strategies_dir_for_run and inline_yaml_path set after output dir is created
-        inline_yaml_path = None  # placeholder — set below
-        strategies_dir_for_run = None  # placeholder
-
-    # Check data availability (warn, don't block — same as CLI behavior)
-    available_days = _check_data_available(body.date_from, body.date_to)
-    if not available_days:
-        raise HTTPException(
-            status_code=400,
-            detail=(
-                f"No aggTrades data available for range [{body.date_from}, {body.date_to}]. "
-                "Download data first with scripts/download_history.py."
-            ),
-        )
 
     # Validate numeric params.
     # NaN/±Infinity survive plain `< 0 or > MAX` comparisons (every comparison with
@@ -908,6 +905,60 @@ async def run_backtest(body: RunBody, response: Response) -> dict:
 
     # Resolve cache request (may raise 400 on illegal combinations)
     resolved_cache_mode, resolved_cache_dir, cache_warnings = _resolve_cache_request(body)
+
+    if is_l2:
+        l2_manifest_path, l2_authority_path, l2_project_id = _validate_l2_api_request(body)
+        strategy_name = "l2_replay"
+        yaml_inline = False
+        inline_yaml_path: Optional[Path] = None
+        strategies_dir_for_run = None
+        available_days: list[str] = []
+    else:
+        if not has_strategy and not has_yaml:
+            raise HTTPException(
+                status_code=400,
+                detail="Provide either 'strategy' (name) or 'yaml_content' (inline YAML)",
+            )
+        if has_strategy and has_yaml:
+            raise HTTPException(
+                status_code=400,
+                detail="Provide only one of 'strategy' or 'yaml_content', not both",
+            )
+        if has_strategy:
+            strategy_name = body.strategy.strip()
+            yaml_inline = False
+            if not _strategy_exists(strategy_name):
+                available = _list_strategies()
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Strategy '{strategy_name}' not found. Available: {available}",
+                )
+            strategies_dir_for_run = str(_STRATEGIES_DIR)
+            inline_yaml_path = None
+        else:
+            yaml_inline = True
+            validation = _validate_yaml_content_static(body.yaml_content)
+            if not validation["valid"]:
+                raise HTTPException(
+                    status_code=400,
+                    detail={
+                        "message": "Invalid YAML strategy",
+                        "errors": validation["errors"],
+                        "warnings": validation["warnings"],
+                    },
+                )
+            strategy_name = (validation["strategy_name"] or "inline").replace(" ", "_")
+            inline_yaml_path = None
+            strategies_dir_for_run = None
+        available_days = _check_data_available(body.date_from, body.date_to)
+        if not available_days:
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"No aggTrades data available for range [{body.date_from}, {body.date_to}]. "
+                    "Download data first with scripts/download_history.py."
+                ),
+            )
 
     # L1 (fill-fidelity R2): slippage_pct == 0 is legitimate for the compat
     # lane (fixed-slippage model with slippage explicitly disabled) but
@@ -1004,47 +1055,59 @@ async def run_backtest(body: RunBody, response: Response) -> dict:
 
     # Build subprocess command
     nautilus_python = _resolve_nautilus_python()
-    cmd = [
-        nautilus_python,
-        str(_CLI_SCRIPT),
-        "--strategy", strategy_name,
-        "--strategies-dir", strategies_dir_for_run,
-        "--from", body.date_from,
-        "--to", body.date_to,
-        "--capital", str(body.capital),
-        "--leverage", str(body.leverage),
-        "--slippage-pct", str(body.slippage_pct),
-        "--fees-pct", str(body.fees_pct),
-        "--maker-fees-pct", str(body.maker_fees_pct),
-        "--execution-mode", body.execution_mode,
-        "--planner-mode", body.planner_mode,
-        "--data-dir", str(_DATA_DIR),
-        "--output", str(run.out_dir),
-        "--progress",
-    ]
-    if body.max_ticks is not None:
-        cmd.extend(["--max-ticks", str(body.max_ticks)])
-    if resolved_cache_mode == "nautilus_native":
-        cmd.append("--use-nautilus-cache")
-        if resolved_cache_dir:
-            cmd.extend(["--cache-dir", resolved_cache_dir])
-    # none: no cache flags
-    if body.legacy_bar_exits:
-        cmd.append("--legacy-bar-exits")
-    # Latency is modelled on the fresh replay venue only; the Cribado cache has
-    # no venue to delay, so passing the flag there would be a silent no-op that
-    # makes the run look more conservative than it is.
-    if resolved_cache_mode != "nautilus_native":
-        if body.latency_ms > 0:
-            cmd.extend(["--latency-ms", str(body.latency_ms)])
-        if body.insert_latency_ms > 0:
-            cmd.extend(["--insert-latency-ms", str(body.insert_latency_ms)])
-        if body.cancel_latency_ms > 0:
-            cmd.extend(["--cancel-latency-ms", str(body.cancel_latency_ms)])
-    if body.imbalance_warmup_days > 0:
-        cmd.extend(["--imbalance-warmup-days", str(body.imbalance_warmup_days)])
-    if body.parity_report:
-        cmd.append("--parity-report")
+    if is_l2:
+        # The CLI validates the files into one exact ValidatedL2Context. The API
+        # owns only the argv projection and must not select strategy/data/engine.
+        cmd = [
+            nautilus_python,
+            str(_CLI_SCRIPT),
+            "--execution-mode", "nautilus_l2_fill",
+            "--l2-manifest-path", l2_manifest_path,
+            "--l2-authority-path", l2_authority_path,
+            "--l2-project-id", l2_project_id,
+            "--output", str(run.out_dir),
+            "--progress",
+        ]
+    else:
+        cmd = [
+            nautilus_python,
+            str(_CLI_SCRIPT),
+            "--strategy", strategy_name,
+            "--strategies-dir", strategies_dir_for_run,
+            "--from", body.date_from,
+            "--to", body.date_to,
+            "--capital", str(body.capital),
+            "--leverage", str(body.leverage),
+            "--slippage-pct", str(body.slippage_pct),
+            "--fees-pct", str(body.fees_pct),
+            "--maker-fees-pct", str(body.maker_fees_pct),
+            "--execution-mode", body.execution_mode,
+            "--planner-mode", body.planner_mode,
+            "--data-dir", str(_DATA_DIR),
+            "--output", str(run.out_dir),
+            "--progress",
+        ]
+        if body.max_ticks is not None:
+            cmd.extend(["--max-ticks", str(body.max_ticks)])
+        if resolved_cache_mode == "nautilus_native":
+            cmd.append("--use-nautilus-cache")
+            if resolved_cache_dir:
+                cmd.extend(["--cache-dir", resolved_cache_dir])
+        if body.legacy_bar_exits:
+            cmd.append("--legacy-bar-exits")
+        # Latency is modelled on the fresh replay venue only; the Cribado cache
+        # has no venue to delay, so passing it there would be a silent no-op.
+        if resolved_cache_mode != "nautilus_native":
+            if body.latency_ms > 0:
+                cmd.extend(["--latency-ms", str(body.latency_ms)])
+            if body.insert_latency_ms > 0:
+                cmd.extend(["--insert-latency-ms", str(body.insert_latency_ms)])
+            if body.cancel_latency_ms > 0:
+                cmd.extend(["--cancel-latency-ms", str(body.cancel_latency_ms)])
+        if body.imbalance_warmup_days > 0:
+            cmd.extend(["--imbalance-warmup-days", str(body.imbalance_warmup_days)])
+        if body.parity_report:
+            cmd.append("--parity-report")
     env = {**os.environ, "PYTHONIOENCODING": "utf-8"}
 
     fresh_artifact_dir = None
@@ -1162,6 +1225,9 @@ async def run_backtest(body: RunBody, response: Response) -> dict:
             except Exception:
                 pass
 
+    # Snapshot the launch response before a fast child can complete in the watcher.
+    # POST /run promises a successful spawn as running; terminal state is polled.
+    status_dict = run.to_status_dict()
     _start_process_watcher(proc, _watch, name=f"nautilus-watch-{run_id}")
 
     logger.info(
@@ -1171,9 +1237,14 @@ async def run_backtest(body: RunBody, response: Response) -> dict:
     for _w in extra_warnings:
         logger.warning("Nautilus backtest run %s: %s", run_id, _w)
 
-    status_dict = run.to_status_dict()
     if fresh_artifact_dir is not None:
         status_dict["fresh_artifact_dir"] = str(fresh_artifact_dir)
+    if is_l2:
+        status_dict["l2_audit_artifact"] = {
+            "path": str(run.out_dir / "metrics.json"),
+            "execution_mode": "nautilus_l2_fill",
+            "nested_key": "l2_experimental_audit",
+        }
     status_dict["available_days"] = available_days
     if cache_warnings:
         status_dict["warnings"] = cache_warnings

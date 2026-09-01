@@ -235,6 +235,117 @@ def _valid_run_body(**overrides):
     return body
 
 
+# ── L2 API admission ────────────────────────────────────────────────────────
+
+def _l2_run_body(tmp_path, **overrides):
+    manifest = tmp_path / "replay_bundle.json"
+    authority = tmp_path / "replay_authority.json"
+    manifest.write_text("{}", encoding="utf-8")
+    authority.write_text("{}", encoding="utf-8")
+    body = {
+        "strategy": "ignored_for_l2",
+        "date_from": "2026-03-10",
+        "date_to": "2026-03-10",
+        "execution_mode": "nautilus_l2_fill",
+        "l2_manifest_path": str(manifest),
+        "l2_authority_path": str(authority),
+        "l2_project_id": "rtb",
+    }
+    body.update(overrides)
+    return body
+
+
+def _post_l2(client, tmp_path, body):
+    import backend_nautilus.api.backtest_routes as routes_mod
+
+    mock_proc = MagicMock(pid=22348)
+    mock_proc.poll.return_value = None
+    mock_proc.wait.return_value = 0
+    with (
+        patch.object(routes_mod, "_strategy_exists", side_effect=AssertionError("legacy strategy discovery")),
+        patch.object(routes_mod, "_check_data_available", side_effect=AssertionError("legacy aggTrade discovery")),
+        patch.object(routes_mod, "_RESULTS_DIR", tmp_path),
+        patch.object(routes_mod, "_LOGS_DIR", tmp_path),
+        patch("subprocess.Popen", return_value=mock_proc) as popen,
+    ):
+        response = client.post(f"{_BASE}/run", json=body)
+    return response, popen
+
+
+def test_l2_api_passes_only_the_exact_authority_triple_as_argv(client, tmp_path):
+    body = _l2_run_body(tmp_path)
+    response, popen = _post_l2(client, tmp_path, body)
+
+    assert response.status_code == 200, response.text
+    cmd = popen.call_args.args[0]
+    kwargs = popen.call_args.kwargs
+    assert isinstance(cmd, list)
+    assert kwargs.get("shell", False) is False
+    assert cmd[cmd.index("--execution-mode") + 1] == "nautilus_l2_fill"
+    assert cmd[cmd.index("--l2-manifest-path") + 1] == body["l2_manifest_path"]
+    assert cmd[cmd.index("--l2-authority-path") + 1] == body["l2_authority_path"]
+    assert cmd[cmd.index("--l2-project-id") + 1] == body["l2_project_id"]
+    assert "--strategy" not in cmd
+    assert "--strategies-dir" not in cmd
+    assert "--data-dir" not in cmd
+    assert "--from" not in cmd
+    assert "--to" not in cmd
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "expected"),
+    [
+        ("l2_manifest_path", "", "l2_manifest_path"),
+        ("l2_authority_path", "", "l2_authority_path"),
+        ("l2_project_id", "", "l2_project_id"),
+        ("l2_manifest_path", "missing.json", "l2_manifest_path"),
+    ],
+)
+def test_l2_api_rejects_missing_or_invalid_binding_before_popen(
+    client, tmp_path, field, value, expected
+):
+    response, popen = _post_l2(client, tmp_path, _l2_run_body(tmp_path, **{field: value}))
+
+    assert response.status_code == 400
+    assert expected in response.text
+    popen.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("l2_manifest_path", "bundle.json;whoami"),
+        ("l2_authority_path", "authority.json|whoami"),
+        ("l2_project_id", "rtb$(whoami)"),
+    ],
+)
+def test_l2_api_rejects_metacharacter_binding_values_before_popen(client, tmp_path, field, value):
+    response, popen = _post_l2(client, tmp_path, _l2_run_body(tmp_path, **{field: value}))
+
+    assert response.status_code == 400
+    assert "unsafe" in response.text.lower()
+    popen.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("overrides", "expected"),
+    [
+        ({"cache_dir": "cache"}, "cache"),
+        ({"cache_mode": "nautilus_native"}, "cache"),
+        ({"yaml_content": "name: inline"}, "inline"),
+        ({"allow_native_experimental": True}, "removed"),
+    ],
+)
+def test_l2_api_rejects_cache_inline_and_removed_controls_before_popen(
+    client, tmp_path, overrides, expected
+):
+    response, popen = _post_l2(client, tmp_path, _l2_run_body(tmp_path, **overrides))
+
+    assert response.status_code == 400
+    assert expected in response.text.lower()
+    popen.assert_not_called()
+
+
 def test_run_native_mode_without_allow_native_experimental_is_accepted(client, tmp_path):
     """B1: native mode is now default; no experimental flag exists."""
     import backend_nautilus.api.backtest_routes as routes_mod
@@ -1024,3 +1135,14 @@ def test_status_includes_status_message_field(client, tmp_path):
     assert "status_message" in data
     assert isinstance(data["status_message"], str)
     assert len(data["status_message"]) > 0
+
+
+def test_l2_api_reports_the_persisted_metrics_artifact_identity(client, tmp_path):
+    body = _l2_run_body(tmp_path)
+    response, _ = _post_l2(client, tmp_path, body)
+
+    assert response.status_code == 200, response.text
+    artifact = response.json()["l2_audit_artifact"]
+    assert artifact["path"].endswith("metrics.json")
+    assert artifact["execution_mode"] == "nautilus_l2_fill"
+    assert artifact["nested_key"] == "l2_experimental_audit"

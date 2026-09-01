@@ -2,12 +2,32 @@ from __future__ import annotations
 import math
 from typing import Any, List, Optional, TYPE_CHECKING
 
+from backend_nautilus.signals.models import (
+    MACRO_ENTRY_DECISION_ABSENT,
+    MacroEntryDecision,
+    macro_entry_decision_allows_entry,
+    macro_entry_decision_from_carrier,
+)
+
 if TYPE_CHECKING:
     from backend_nautilus.backtest.simulator import SimulatedTrade
 
 
 class BacktestMetrics:
     """Calcula métricas completas de rendimiento de un backtest."""
+
+    @staticmethod
+    def l2_experimental_audit(audit: dict[str, Any]) -> dict[str, Any]:
+        """Seal L2 replay metadata so no consumer can promote it by gate state."""
+        sealed = dict(audit)
+        sealed.update({
+            "execution_mode": "nautilus_l2_fill",
+            "result_class": "EXPERIMENTAL",
+            "scope": "backtest_only",
+            "purpose": "sensitivity_only",
+            "promotion_allowed": False,
+        })
+        return sealed
 
     @staticmethod
     def event_ledger_trade_proxy(trade: dict[str, Any]):
@@ -21,6 +41,7 @@ class BacktestMetrics:
                 "exit_fee",
                 "convergence_score",
                 "market_mode",
+                "macro_entry_decision",
                 "exit_reason",
                 "duration_seconds",
                 "capital_at_entry",
@@ -43,6 +64,15 @@ class BacktestMetrics:
                 self.exit_fee = BacktestMetrics._safe_float(source.get("exit_fee"))
                 self.convergence_score = source.get("convergence_score", 0) or 0
                 self.market_mode = source.get("market_mode") or ""
+                decision = source.get("macro_entry_decision", MACRO_ENTRY_DECISION_ABSENT)
+                if isinstance(decision, str):
+                    decision = MacroEntryDecision(decision)
+                self.macro_entry_decision = decision
+                if (
+                    self.macro_entry_decision is not MACRO_ENTRY_DECISION_ABSENT
+                    and not macro_entry_decision_allows_entry(self.macro_entry_decision)
+                ):
+                    raise ValueError("macro entry decision must be ENFORCED_ALLOWED")
                 self.exit_reason = source.get("exit_reason") or ""
                 self.duration_seconds = source.get("duration_seconds")
 
@@ -337,6 +367,8 @@ class BacktestMetrics:
             # consistent with total_fees instead of reporting total_pnl=0 while
             # total_fees>0. WR/ratios stay 0 (there is no completed trade).
             return BacktestMetrics._empty_metrics(initial_capital, equity_curve)
+
+        macro_counts = BacktestMetrics._macro_trade_entry_decision_counts(trades)
 
         # R5-8: None-safe access — a malformed curve point with an explicit
         # "equity": None (external/replayed data) must fall back to initial_capital,
@@ -754,6 +786,7 @@ class BacktestMetrics:
             "by_convergence_score": by_cs,
             "by_exit_reason": by_exit,
             "by_market_mode": by_mode,
+            "macro_trade_entry_decision_counts": macro_counts,
             # Event-based halt signal (D-003): count of exit_reason="liquidation"
             # rows, naturally available from the by_exit breakdown above. This —
             # NOT the depletion `liquidated` flag — is the authoritative "a
@@ -995,6 +1028,18 @@ class BacktestMetrics:
                 return 0.0
 
     @staticmethod
+    def _macro_trade_entry_decision_counts(trades: List["SimulatedTrade"]) -> dict[str, int]:
+        counts = {decision.value: 0 for decision in MacroEntryDecision}
+        for trade in trades:
+            decision = macro_entry_decision_from_carrier(trade)
+            if decision is MACRO_ENTRY_DECISION_ABSENT:
+                continue
+            if not macro_entry_decision_allows_entry(decision):
+                raise ValueError("macro entry decision must be ENFORCED_ALLOWED")
+            counts[decision.value] += 1
+        return counts
+
+    @staticmethod
     def _empty_metrics(
         initial_capital: float,
         equity_curve: Optional[List[dict]] = None,
@@ -1093,5 +1138,8 @@ class BacktestMetrics:
             "by_convergence_score": {},
             "by_exit_reason": {},
             "by_market_mode": {},
+            "macro_trade_entry_decision_counts": {
+                decision.value: 0 for decision in MacroEntryDecision
+            },
             "liquidation_halts": 0,
         }

@@ -1,14 +1,15 @@
 # Design Spike — Book-aware fills contra el order book L2 reconstruido (Fase 3b / P1.3 / `nautilus_l2_fill`)
 
-> **IMPLEMENTATION UPDATE (2026-08):** el feed raw-L2 de indicadores descrito como dependencia ya está shipped y `LayeringActor` lo consume en SCREENING. Este avance **no implementa P1.3**: `nautilus_l2_fill`, la integración con el matching engine y la validación de fills book-aware siguen pendientes. El resto del documento conserva el baseline del spike de 2026-07.
+> **IMPLEMENTATION UPDATE:** este spike conserva su rationale histórico, pero el carril `nautilus_l2_fill` ya existe como replay **EXPERIMENTAL, backtest-only, sensitivity-only y non-promotable**. La autoridad de entrada es operator-owned y exige `self_approved=false`; el flujo canónico es adquisición autorizada -> snapshot inmutable -> ReplayBundle v3 -> persistencia CLI/API atómica -> verificador `--repeat 2`. `captured_market` prueba inputs capturados, no queue/FIFO fidelity, paper/live parity, edge, PnL certification ni mainnet readiness. El **bucketed depth actor tier** y este carril son independientes: queda pendiente la **calibrated book/queue/fill fidelity** y **neither grants promotion**.
 
-> **Tipo de documento:** DESIGN SPIKE. Es un documento de arquitectura, **cero código**.
-> No modifica `backend/`, `backend_nautilus/` ni `frontend/`. NO propone empezar a
-> implementar ahora — define CÓMO se construirá y, sobre todo, CÓMO se VALIDARÁ, para
-> que un implementador futuro (probablemente un agente del motor Nautilus) lo levante
-> sin ambigüedad cuando se disparen las precondiciones.
+> **Runtime boundary:** raw L2/aggTrade mantienen su identidad en el bundle; `fixture` nunca certifica captura. Un gap hace CLEAR y solo un checkpoint posterior permite reseed; cada segmento usa motor fresco y censura exposición de frontera. El validador, hash, tamper o fallo de persistencia es fail-closed, sin fallback a `nautilus_trade_fill`/compat.
+
+> **Tipo de documento:** DESIGN SPIKE histórico/superseded. Es arquitectura de referencia, **cero código**.
+> No prescribe el estado operativo actual: el replay authority-bound ya está shippeado.
+> Sus alternativas y precondiciones restantes describen solo la fidelidad calibrada de
+> libro/cola/fill que falta, no la existencia ni la habilitación del carril.
 >
-> **Estado del feature:** `nautilus_l2_fill` = ⏳ PENDING / DIFERIDO (Phase 5 del roadmap).
+> **Estado del feature:** `nautilus_l2_fill` = ✅ EXPERIMENTAL para replay L2 explícito de backtest; no es credencial de promoción ni habilita paper/testnet/live/mainnet.
 > Ver `docs/NAUTILUS_STATUS.md` §4.1–§4.2 y §5.
 >
 > **Fecha del spike:** 2026-07. **Rama de trabajo:** `nautilus-l2-fills-design-spike` (worktree desde master).
@@ -26,9 +27,9 @@ de fill a nivel trade/vela. La fuente del libro es el **reconstructor L2 determi
 (`backend/recorder/depth_l2_reconstructor.py`, ya construido y mergeado), alimentado por
 los diffs+checkpoints crudos del `DepthL2RawRecorder`.
 
-Este documento es **DESIGN-ONLY**. Su entregable es este markdown. La implementación
-está **diferida por decisión de timing** (no de incapacidad — ver §3) hasta que se
-cumplan las tres precondiciones de `docs/NAUTILUS_STATUS.md` §4.2.
+El resto de este documento es análisis **histórico/superseded** del diseño previo al
+ship del carril. Las precondiciones que conserva aplican únicamente a la calibración
+posterior de fidelidad de libro/cola/fill, no a la disponibilidad de `nautilus_l2_fill`.
 
 **Non-goals (fuera de alcance de este spike y de la v1 del feature):**
 
@@ -64,7 +65,7 @@ ExecutionMode = Literal["compat_fixed_slippage", "nautilus_trade_fill", "nautilu
 - **`nautilus_trade_fill`** — fills nativos del `SimulatedExchange` a nivel trade/vela +
   event ledger real. Es el default canónico. **No camina el libro**: la liquidez que
   dispara la señal se asume disponible al precio de la señal/vela.
-- **`nautilus_l2_fill`** — **NO IMPLEMENTADO**. Levanta `NotImplementedError` explícito en
+- **`nautilus_l2_fill`** — **HISTÓRICO/SUPERSEDED: estado pre-ship**. Levanta `NotImplementedError` explícito en
   `backend_nautilus/signals/yaml_signal_strategy.py:358-365`:
 
   > `"nautilus_l2_fill requires L2 depth actors and fill extraction that have not been built.
@@ -168,8 +169,7 @@ solo lo referencia en un comentario, no es donde vive la llamada):
 `docs/BACKTEST_INDICATOR_TIERS.md`: **todo el Módulo 3.2 es SCREENING-only**. DOM/WALLS/
 STACKING/EXHAUSTION están portados y son usables en Cribado ("¿genera señales?"), pero
 **NO** promocionables a VALIDATED/paper/testnet/real **hasta que exista P1.3 (fills
-book-aware)**. La fila `queue-position` de esa matriz está marcada 🔴 **IMPOSIBLE**. P1.3 es
-literalmente el gate que desbloquea la promoción de estrategias de depth.
+book-aware)**. La fila `queue-position` de esa matriz está marcada 🔴 **IMPOSIBLE**. P1.3 no promueve: tanto el carril como el tier de actores depth quedan fuera de promoción hasta la calibrated book/queue/fill fidelity.
 
 ---
 

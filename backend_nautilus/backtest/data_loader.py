@@ -49,6 +49,23 @@ class DataLoader:
     # Loaders públicos
     # ------------------------------------------------------------------
 
+    def iter_agg_trades_from_files(self, paths, *, start_ms: int, end_ms: int, batch_size: int = 65_536):
+        """Yield bound aggTrade rows from explicit files only; never discover paths."""
+        required = ["agg_trade_id", "price", "quantity", "first_trade_id", "last_trade_id", "timestamp", "is_buyer_maker"]
+        if not isinstance(batch_size, int) or isinstance(batch_size, bool) or batch_size <= 0:
+            raise ValueError("bound aggTrade batch size is invalid")
+        for source_order, path in enumerate(paths):
+            import pyarrow.parquet as pq
+            parquet = pq.ParquetFile(path)
+            if parquet.schema_arrow.names != required: raise ValueError("bound aggTrade schema is invalid")
+            row_order = 0
+            for batch in parquet.iter_batches(columns=required, batch_size=batch_size):
+                frame = batch.to_pandas().sort_values("timestamp", kind="mergesort")
+                for row in frame.to_dict("records"):
+                    if start_ms <= int(row["timestamp"]) <= end_ms:
+                        yield {key: row[key] for key in ("timestamp", "price", "quantity", "is_buyer_maker")} | {"kind": "agg_trade", "source_order": source_order, "row_order": row_order}
+                    row_order += 1
+
     def load_agg_trades(
         self, date_from: str, date_to: str, symbol: str = "btcusdt"
     ) -> pd.DataFrame:

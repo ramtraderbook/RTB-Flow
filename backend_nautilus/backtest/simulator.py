@@ -31,6 +31,13 @@ import logging
 from dataclasses import dataclass, field
 from typing import Optional, List, TYPE_CHECKING
 
+from backend_nautilus.signals.models import (
+    MACRO_ENTRY_DECISION_ABSENT,
+    MacroEntryDecision,
+    macro_entry_decision_allows_entry,
+    macro_entry_decision_from_carrier,
+)
+
 if TYPE_CHECKING:
     from backend_nautilus.backtest.config import BacktestConfig
     from backend_nautilus.signals.exit_manager import ExitSignal
@@ -88,6 +95,7 @@ class SimulatedTrade:
     max_adverse: Optional[float] = None     # MAE en USDT (negativo)
     convergence_score: int = 0
     market_mode: str = ""
+    macro_entry_decision: object = MACRO_ENTRY_DECISION_ABSENT
     position_size_usdt: float = 0.0   # notional de ESTA porción
     leverage: int = 1
     capital_at_entry: float = 0.0     # capital cuando se abrió la posición original
@@ -120,6 +128,11 @@ class SimulatedTrade:
             "max_adverse": self.max_adverse,
             "convergence_score": self.convergence_score,
             "market_mode": self.market_mode,
+            "macro_entry_decision": (
+                self.macro_entry_decision.value
+                if isinstance(self.macro_entry_decision, MacroEntryDecision)
+                else None
+            ),
             "position_size_usdt": self.position_size_usdt,
             "leverage": self.leverage,
             "entry_fee": self.entry_fee,
@@ -178,6 +191,13 @@ class TradeSimulator:
         )
 
         if signal_type in ("LONG", "SHORT"):
+            macro_decision = macro_entry_decision_from_carrier(signal)
+            if (
+                macro_decision is not MACRO_ENTRY_DECISION_ABSENT
+                and not macro_entry_decision_allows_entry(macro_decision)
+            ):
+                self.logger.warning("SKIP entry %s: macro entry decision is not allowed", signal_type)
+                return None
             direction = signal_type
 
             # Si hay posición contraria, cerrarla primero
@@ -287,6 +307,7 @@ class TradeSimulator:
         Abrir con capital 0 produciría un trade fantasma de notional 0 y luego una
         ZeroDivisionError en el cálculo de pnl_pct (capital_at_entry == 0).
         """
+        macro_decision = macro_entry_decision_from_carrier(signal)
         # Slippage: comprar más caro, vender más barato
         slippage = self.config.slippage_pct / 100
         if direction == "LONG":
@@ -419,6 +440,7 @@ class TradeSimulator:
             entry_fee=entry_fee,
             convergence_score=getattr(signal, "convergence_score", 0),
             market_mode=getattr(signal, "market_mode", ""),
+            macro_entry_decision=macro_decision,
             position_size_usdt=notional,
             leverage=self.config.leverage,
             capital_at_entry=self.capital,
@@ -547,6 +569,7 @@ class TradeSimulator:
                 max_adverse=trade.max_adverse,
                 convergence_score=trade.convergence_score,
                 market_mode=trade.market_mode,
+                macro_entry_decision=trade.macro_entry_decision,
                 position_size_usdt=notional,
                 leverage=trade.leverage,
                 capital_at_entry=trade.capital_at_entry,
@@ -696,6 +719,7 @@ class TradeSimulator:
             max_adverse=trade.max_adverse,
             convergence_score=trade.convergence_score,
             market_mode=trade.market_mode,
+            macro_entry_decision=trade.macro_entry_decision,
             position_size_usdt=partial_notional,
             leverage=trade.leverage,
             capital_at_entry=trade.capital_at_entry,

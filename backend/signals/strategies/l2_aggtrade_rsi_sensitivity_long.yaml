@@ -1,0 +1,47 @@
+name: "l2_aggtrade_rsi_sensitivity_long"
+version: "1.0"
+description: "EXPERIMENTAL aggTrade/bar RSI sensitivity only; backtest-only, non-promotable, and not evidence of edge."
+direction: "LONG"
+enabled: true
+macro_entry_gate_enabled: false
+primary_timeframe: "5m"
+cooldown_seconds: 300
+max_daily_trades: 1
+allowed_market_modes:
+  - TRENDING_BULLISH
+  - TRENDING_BEARISH
+  - RANGE
+  - TRANSITION
+required_conditions:
+  - module: "technical"
+    indicator: "rsi_5m"
+    operator: "<"
+    value: 35.0
+    description: "5m RSI derived only from bounded aggTrade replay bars"
+optional_conditions:
+  min_required: 0
+  conditions: []
+exit_conditions: []
+stop_loss:
+  type: "fixed_pct"
+  value: 0.5
+take_profit:
+  type: "rr_ratio"
+  value: 1.0
+position_size:
+  sizing_mode: "fixed_usd"
+  fixed_usd_amount: 100.0
+exit_config:
+  trailing:
+    enabled: false
+  tp1_close_pct: 100
+  context_invalidation: false
+  max_hold_seconds: 1800
+  exit_on_exhaustion: false
+tags:
+  - experimental
+  - backtest-only
+  - sensitivity-only
+  - non-promotable
+  - aggtrade
+  - technical

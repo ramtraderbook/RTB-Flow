@@ -540,7 +540,7 @@ class TestBacktestDeterminism:
         """VAH strategy has all indicators covered → VALIDATED."""
         metrics = _run_backtest(
             "05142026_test_generator_manual_vah_position_only",
-            "2026-01-01",
+            "2026-03-10",
             max_ticks=50000,
         )
         assert metrics["validation_status"] == "VALIDATED"

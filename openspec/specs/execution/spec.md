@@ -8,38 +8,33 @@ Nautilus-native order path for `YAMLSignalStrategy`: signals produce Nautilus or
 
 ### Requirement: Execution Mode Configuration
 
-The system SHALL expose an `execution_mode` config with three values: `compat_fixed_slippage`, `nautilus_trade_fill`, `nautilus_l2_fill`. Default MUST be `nautilus_trade_fill`. The `--allow-native-experimental` CLI flag and the `allow_native_experimental` API field MUST be removed entirely. `compat_fixed_slippage` MUST remain available as an explicit `--execution-mode` choice for baseline comparison and rollback. `nautilus_l2_fill` MUST remain hard-rejected regardless of gate state.
+The system SHALL expose `compat_fixed_slippage`, `nautilus_trade_fill`, and `nautilus_l2_fill`; default SHALL remain `nautilus_trade_fill`. `nautilus_l2_fill` SHALL be accepted only for explicit backtest requests with an approved raw-L2 manifest, and SHALL always produce `EXPERIMENTAL` output. It MUST be rejected for cache, WFO, campaign, promotion, paper, testnet, and live scopes. The removed `--allow-native-experimental` flag and API field MUST remain unavailable.
+(Previously: `nautilus_l2_fill` was hard-rejected for every scope.)
 
-#### Scenario: Default mode is nautilus_trade_fill
+#### Scenario: Default native mode
+- GIVEN no execution mode is supplied
+- WHEN a backtest initializes
+- THEN `nautilus_trade_fill` runs through native fills.
 
-- GIVEN a backtest config with no explicit `execution_mode`
-- WHEN the engine initializes
-- THEN execution_mode defaults to `nautilus_trade_fill` and the backtest produces native fills via `SimulatedExchange`
+#### Scenario: Compat fallback remains selectable
+- GIVEN `--execution-mode compat_fixed_slippage`
+- WHEN a run starts
+- THEN the legacy simulator runs and reports its compatibility class/label.
 
-#### Scenario: Compat mode explicitly selectable as fallback
+#### Scenario: Explicit L2 backtest opt-in
+- GIVEN `nautilus_l2_fill` and a valid manifest are supplied for backtest
+- WHEN initialization completes
+- THEN native L2 replay runs and result class is `EXPERIMENTAL`.
 
-- GIVEN `--execution-mode compat_fixed_slippage` is specified
-- WHEN the engine initializes
-- THEN the backtest runs in compat mode using `TradeSimulator`; result_class is `VALIDATED`; output includes a compatibility bridge label
+#### Scenario: L2 is rejected outside backtest
+- GIVEN L2 mode is requested for cache, live, paper, testnet, WFO, campaign, or promotion
+- WHEN scope validation runs
+- THEN the request fails explicitly without fallback.
 
-#### Scenario: L2 fill mode hard-rejected regardless of gates
-
-- GIVEN `--execution-mode nautilus_l2_fill` is selected
-- WHEN the backtest initializes
-- THEN the system hard-rejects with error "execution mode not supported for backtesting" regardless of gate state
-
-#### Scenario: --allow-native-experimental flag removed
-
-- GIVEN `--allow-native-experimental` is passed on the CLI
-- WHEN the argument parser processes command-line options
-- THEN the system reports an unknown argument error; the flag no longer exists
-
-#### Scenario: allow_native_experimental API field removed
-
-- GIVEN a run request body includes `allow_native_experimental`
-- WHEN the API processes the request
-- THEN the field is ignored or rejected per API versioning policy; it MUST NOT affect execution mode selection
-
+#### Scenario: Removed opt-in controls stay absent
+- GIVEN either `--allow-native-experimental` or its API field
+- WHEN input is parsed
+- THEN it is unknown/ignored per version policy and cannot authorize execution.
 ### Requirement: Nautilus Order Submission
 
 In `nautilus_trade_fill` mode, `YAMLSignalStrategy` MUST convert each signal into a Nautilus market order with deterministic quantity derived from sizing config (capital, leverage, convergence score). No `TradeSimulator` bookkeeping. This requirement is unchanged for backtest/paper/testnet. On the mainnet live path (`--real`/`--mainnet-exec`), the SAME `_submit_native_entry` / `_submit_native_exit` methods are invoked — the only difference is which exec client factory and gate instance are wired underneath; the order-construction and sizing logic MUST NOT branch on mainnet vs paper/testnet.
@@ -234,54 +229,56 @@ In `nautilus_trade_fill` mode, ExitManager MUST convert exit decisions into Naut
 
 ### Requirement: Experimental Mode Guardrails
 
-Execution modes follow a three-state gate model based on fidelity gate results in `fidelity_gates_summary.json` for `nautilus_trade_fill`:
+Gate failures continue to block `nautilus_trade_fill`; untested gates yield `EXPERIMENTAL`; compat remains a baseline. L2 is independently classified `EXPERIMENTAL` regardless of gate state and is never promotion evidence. Gate and L2 metadata MUST be retained in metrics.
+(Previously: L2 was grouped with unsupported modes and always hard-rejected.)
 
-| Gate State | `nautilus_trade_fill` | `compat_fixed_slippage` | `nautilus_l2_fill` / unsupported |
-|------------|----------------------|--------------------------|----------------------------------|
-| All gates passed | Canonical (no warning, `VALIDATED`) | Fallback (`VALIDATED`) | Hard-reject |
-| Any gate failed | Hard-reject (no run) | Fallback (`VALIDATED`) | Hard-reject |
-| Gates untested | Run proceeds, `EXPERIMENTAL` (no edge claim) | Fallback (`VALIDATED`) | Hard-reject |
+#### Scenario: Native gate outcomes
+- GIVEN trade-fill mode with all gates passed, failed, or untested
+- WHEN results classify
+- THEN outcomes are respectively `VALIDATED`, blocked, or `EXPERIMENTAL`.
 
-The `untested` state covers: missing `fidelity_gates_summary.json`, gates skipped due to config/venv mismatch, unreadable summary files, or legacy-format summaries. Since `nautilus_trade_fill` is the default, the backtest proceeds through `untested` gates (no interactive warning) but `result_class` is set to `EXPERIMENTAL` — meaning the output carries no edge claim. Only `failed` gates hard-block the run. `compat_fixed_slippage` always produces `VALIDATED` results regardless of gate state.
-
-#### Scenario: Default native mode with all gates passed — VALIDATED
-
-- GIVEN `nautilus_trade_fill` is selected (default or explicit) and all four fidelity gates pass
-- WHEN the backtest runs
-- THEN `result_class` is `VALIDATED`; no experimental label or warning in output
-
-#### Scenario: Default native mode with failed gates — hard-reject
-
-- GIVEN `nautilus_trade_fill` is selected and at least one fidelity gate has failed
-- WHEN the backtest initializes
-- THEN the system hard-exits with a non-zero exit code listing which gate(s) failed; no backtest runs
-
-#### Scenario: Compat mode always VALIDATED
-
-- GIVEN `compat_fixed_slippage` is selected explicitly
-- WHEN the backtest runs regardless of gate state
-- THEN `result_class` is `VALIDATED`; no gate checks are enforced for compat mode
-
-#### Scenario: Default native mode with gates untested — EXPERIMENTAL
-
-- GIVEN `nautilus_trade_fill` is selected (default or explicit) and `fidelity_gates_summary.json` reports `gate_status: "untested"` (missing, skipped, or unreadable)
-- WHEN the backtest runs
-- THEN the run proceeds without blocking; `result_class` is `EXPERIMENTAL`; `gate_status` is recorded in metrics for auditability
-
-#### Scenario: Native mode gate_state recorded in metrics
-
-- GIVEN a `nautilus_trade_fill` backtest that completes successfully (whether gates passed or untested)
+#### Scenario: Native gate metadata
+- GIVEN a trade-fill run completes with passed or untested gates
 - WHEN metrics are written
-- THEN `gate_status` and `gate_metadata` reflect the actual gate state from `fidelity_gates_summary.json`; `result_class` is determined by the three-state model above
+- THEN actual gate status and metadata are retained.
 
-#### Scenario: L2 fill or unsupported mode — always hard-reject
+#### Scenario: L2 never validates
+- GIVEN an eligible L2 replay and any gate state
+- WHEN metrics are written
+- THEN `result_class` is `EXPERIMENTAL` and promotion is denied.
 
-- GIVEN `nautilus_l2_fill` or an unsupported execution mode is selected
-- WHEN the backtest initializes
-- THEN the system MUST hard-reject regardless of gate state with an error: "execution mode not supported for backtesting"
+#### Scenario: Compat remains independent
+- GIVEN compat mode with any gate state
+- WHEN metrics are written
+- THEN its existing compatibility classification remains unchanged.
 
-#### Scenario: Strategy-specific minimal actor plan guardrail
+#### Scenario: Compat gate bypass
+- GIVEN compat mode and failed or missing native gates
+- WHEN the run starts
+- THEN compat follows its established baseline path without native gate blocking.
 
-- GIVEN a backtest uses the VAH-specific minimal actor plan
+#### Scenario: Untested native gates
+- GIVEN gate evidence is missing, skipped, unreadable, or legacy-format
+- WHEN trade-fill mode runs
+- THEN it proceeds as `EXPERIMENTAL` and records `untested`.
+
+#### Scenario: L2 metadata is auditable
+- GIVEN an L2 run completes
+- WHEN metrics are written
+- THEN gate state, manifest identity, segments, gaps, reseeds, and censored exposure are present.
+
+#### Scenario: Minimal actor warning remains
+- GIVEN the VAH minimal actor plan is used
 - WHEN results are output
-- THEN metadata MUST include a warning: "experimental minimal actor plan — not for trust/edge claims"
+- THEN its existing experimental warning remains visible.
+
+## ADDED Requirements
+
+### Requirement: No Silent Fallback Across Modes
+
+A failed or unavailable producer-native L2 bundle, auxiliary binding, loaded strategy YAML, native matcher, or segment MUST produce an explicit blocked/error outcome before engine construction; fixture-only or reduced strategy shapes are invalid. The system MUST NOT switch to trade-fill or compat execution.
+
+#### Scenario: L2 input failure
+- GIVEN an unreadable or invalid manifest
+- WHEN replay starts
+- THEN it stops with a diagnostic and performs zero fallback fills.

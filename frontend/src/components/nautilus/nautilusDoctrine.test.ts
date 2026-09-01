@@ -40,17 +40,18 @@ function makeConfig(overrides: Partial<DoctrineConfig> = {}): DoctrineConfig {
 // ── predictResultClass ─────────────────────────────────────────────────────────
 
 describe('predictResultClass — backend precedence chain', () => {
-  it('nautilus_l2_fill → BLOCKED, certain', () => {
+  it('nautilus_l2_fill → EXPERIMENTAL, sensitivity-only, certain', () => {
     const p = predictResultClass(makeConfig({ executionMode: 'nautilus_l2_fill' }))
-    expect(p.resultClass).toBe('BLOCKED')
+    expect(p.resultClass).toBe('EXPERIMENTAL')
     expect(p.certain).toBe(true)
+    expect(p.reasons.some((reason) => /sensitivity|promover/i.test(reason))).toBe(true)
   })
 
   it('nautilus_l2_fill wins over cache (precedence: L2 checked first)', () => {
     const p = predictResultClass(
       makeConfig({ executionMode: 'nautilus_l2_fill', cacheMode: 'nautilus_native' }),
     )
-    expect(p.resultClass).toBe('BLOCKED')
+    expect(p.resultClass).toBe('EXPERIMENTAL')
     expect(p.certain).toBe(true)
   })
 
@@ -59,7 +60,7 @@ describe('predictResultClass — backend precedence chain', () => {
       makeConfig({ executionMode: 'nautilus_l2_fill' }),
     )
     // L2 branch returns before any compat consideration.
-    expect(p.resultClass).toBe('BLOCKED')
+    expect(p.resultClass).toBe('EXPERIMENTAL')
   })
 
   it('cacheMode nautilus_native → SCREENING, certain (with compat exec)', () => {
@@ -248,11 +249,14 @@ describe('missingDays', () => {
 // ── configProblems ─────────────────────────────────────────────────────────────
 
 describe('configProblems', () => {
-  it('l2 → error on executionMode', () => {
+  it('l2 requires the explicit authority triple, not a fallback mode', () => {
     const problems = configProblems(makeConfig({ executionMode: 'nautilus_l2_fill' }))
-    const p = problems.find((x) => x.field === 'executionMode')
-    expect(p).toBeDefined()
-    expect(p?.severity).toBe('error')
+    expect(problems.find((x) => x.field === 'executionMode')).toBeUndefined()
+    expect(problems.filter((x) => x.severity === 'error').map((x) => x.field)).toEqual([
+      'l2ManifestPath',
+      'l2AuthorityPath',
+      'l2ProjectId',
+    ])
   })
 
   it('cache + non-compat exec → error on cacheMode', () => {

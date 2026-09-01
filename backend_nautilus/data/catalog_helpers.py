@@ -230,6 +230,52 @@ def bar_types_for(instrument) -> list[BarType]:
     ]
 
 
+
+class BoundBarAccumulator:
+    """One open source-derived bucket per bound timeframe, without batch replay."""
+    def __init__(self, *, start_ms: int, end_ms: int, timeframes: tuple[str, ...] = tuple(BAR_SPECS)) -> None:
+        if not isinstance(start_ms, int) or not isinstance(end_ms, int) or start_ms > end_ms:
+            raise ValueError("bound bar range is invalid")
+        self.start_ms, self.end_ms = start_ms, end_ms
+        self._durations = {name: BAR_SPECS[name][0] for name in timeframes}
+        self._open: dict[str, dict] = {}
+        self.discarded_buckets = 0
+
+    @property
+    def retained_buckets(self) -> int:
+        return len(self._open)
+
+    def push(self, trade: dict) -> list[dict]:
+        timestamp = int(trade["timestamp"])
+        if not self.start_ms <= timestamp <= self.end_ms:
+            raise ValueError("bound aggTrade is outside segment")
+        emitted: list[dict] = []
+        for timeframe, duration in self._durations.items():
+            start = timestamp // duration * duration
+            current = self._open.get(timeframe)
+            if current is not None and start > current["start"]:
+                end = current["start"] + duration
+                if self.start_ms <= current["start"] and end <= self.end_ms:
+                    emitted.append({"kind": "bar", "timeframe": timeframe, "timestamp": end,
+                                    "open": current["open"], "high": current["high"], "low": current["low"],
+                                    "close": current["close"], "quantity": current["quantity"],
+                                    "source_order": trade.get("source_order"), "row_order": trade.get("row_order")})
+                current = None
+            if current is None:
+                self._open[timeframe] = {"start": start, "open": float(trade["price"]), "high": float(trade["price"]),
+                                         "low": float(trade["price"]), "close": float(trade["price"]), "quantity": float(trade["quantity"])}
+            else:
+                current["high"] = max(current["high"], float(trade["price"])); current["low"] = min(current["low"], float(trade["price"])); current["close"] = float(trade["price"]); current["quantity"] += float(trade["quantity"])
+        return emitted
+
+    def discard(self) -> None:
+        self.discarded_buckets += len(self._open)
+        self._open.clear()
+
+    def finish(self) -> list[dict]:
+        """Never emit an open bucket: no source trade proved it complete."""
+        return []
+
 def bars_from_df(df, instrument) -> list[Bar]:
     bars = []
     src = df[["timestamp", "price", "quantity"]].copy()

@@ -5,54 +5,51 @@ TBD - created by archiving change nautilus-backtester-ui-advanced-controls. Upda
 ## Requirements
 ### Requirement: RunBody Advanced Fields
 
-The system SHALL extend RunBody with five optional fields: `execution_mode` (default `compat_fixed_slippage`), `planner_mode` (default `warn`), `max_ticks` (default `None`), `use_indicator_cache` (default `false`), `allow_native_experimental` (default `false`). Defaults MUST preserve current compatibility-mode behavior exactly.
+RunBody SHALL default `execution_mode` to `nautilus_trade_fill`, `planner_mode` to `warn`, `max_ticks` to `None`, and `use_indicator_cache` to `false`. It SHALL retain those controls, SHALL NOT expose `allow_native_experimental`, and MUST accept an explicit read-only L2 manifest reference only for backtest requests; absent or implicit roots are invalid.
+(Previously: compat was default and native modes depended on `allow_native_experimental`.)
 
-#### Scenario: Omitting all advanced fields
+#### Scenario: Omitted execution mode
+- GIVEN a run request omits advanced fields
+- WHEN validated
+- THEN trade-fill, planner warn, no max-ticks, and cache false are selected; removed opt-in fields cannot alter them.
 
-- GIVEN a POST /run request with no advanced fields
-- WHEN the server processes it
-- THEN execution_mode is `compat_fixed_slippage`, planner_mode is `warn`, max_ticks is None, use_indicator_cache is false, allow_native_experimental is false; behavior is identical to current UI
+#### Scenario: max_ticks remains explicit
+- GIVEN max_ticks is omitted or set to a positive value
+- WHEN the subprocess is built
+- THEN its argument remains omitted or explicitly forwarded.
 
-#### Scenario: max_ticks omitted vs provided
-
-- GIVEN a POST /run request
-- WHEN max_ticks is omitted
-- THEN the subprocess argv MUST NOT contain `--max-ticks`
-- WHEN max_ticks is provided as 500
-- THEN argv MUST contain `--max-ticks 500`
-
+#### Scenario: L2 manifest is explicit
+- GIVEN an L2 request has a manifest reference
+- WHEN validated
+- THEN only declared project-owned roots are eligible; no discovery/copy occurs.
 ### Requirement: Native Execution Gate
 
-The system MUST reject any request where `execution_mode` is `nautilus_trade_fill` or `nautilus_l2_fill` and `allow_native_experimental` is `false`, returning HTTP 400 with a message containing `allow_native_experimental`. The API SHALL NOT silently downgrade to compat mode.
+The API MUST allow `nautilus_l2_fill` only for explicit backtest scope with a valid manifest. Compat remains valid without any native opt-in. It MUST reject L2 for live/paper/testnet/cache/WFO/campaign/promotion and MUST NOT downgrade to another mode.
+(Previously: every native mode required `allow_native_experimental` and L2 was rejected.)
 
-#### Scenario: Native mode without explicit opt-in
+#### Scenario: L2 backtest accepted
+- GIVEN L2 and a valid manifest are submitted for backtest
+- WHEN validation runs
+- THEN the request is accepted as experimental.
 
-- GIVEN a POST with `execution_mode: "nautilus_trade_fill"` and `allow_native_experimental: false`
-- WHEN the server validates
-- THEN response is HTTP 400 with body containing `allow_native_experimental`
-
-#### Scenario: Compat mode without opt-in flag
-
-- GIVEN a POST with `execution_mode: "compat_fixed_slippage"` and `allow_native_experimental: false`
-- WHEN the server validates
-- THEN response is HTTP 200; compat mode does not require the flag
-
+#### Scenario: Disallowed scope rejected
+- GIVEN L2 is requested outside backtest
+- WHEN validation runs
+- THEN HTTP 400 (or equivalent) explains the scope restriction.
 ### Requirement: Enum Validation
 
-`execution_mode` MUST be one of `compat_fixed_slippage`, `nautilus_trade_fill`, `nautilus_l2_fill`. `planner_mode` MUST be one of `strict`, `warn`, `compat`. `max_ticks`, when provided, MUST be >= 1. Invalid values SHALL return HTTP 400.
+`execution_mode` MUST be one of the three supported values and `planner_mode` MUST remain `strict`, `warn`, or `compat`; invalid values remain HTTP 400. L2 scope and manifest validation SHALL happen before process launch.
+(Previously: enum validation admitted a value that was unconditionally rejected later.)
 
-#### Scenario: Invalid execution_mode or planner_mode
+#### Scenario: Invalid mode
+- GIVEN an unknown execution mode
+- WHEN validated
+- THEN the request is rejected.
 
-- GIVEN a POST with `execution_mode: "ultra_mode"`
-- WHEN the server validates
-- THEN response is HTTP 400
-
-#### Scenario: max_ticks below minimum
-
-- GIVEN a POST with `max_ticks: 0` or `max_ticks: -5`
-- WHEN the server validates
-- THEN response is HTTP 400
-
+#### Scenario: Invalid max_ticks
+- GIVEN max_ticks is zero or negative
+- WHEN validated
+- THEN the request is rejected.
 ### Requirement: Result Metadata Passthrough
 
 GET `/runs/{id}/result` SHALL include top-level convenience fields `execution_mode`, `validation_status`, `actor_plan`, and `cache_stats` extracted from the run's metrics when present. The `metrics` object MUST remain unchanged for backward compatibility.
@@ -88,20 +85,18 @@ NautilusPanel MUST render an "Advanced" section collapsed by default via `<detai
 
 ### Requirement: Experimental and Warning Banners
 
-A red experimental banner MUST render in the results panel when `execution_mode` is not `compat_fixed_slippage`. A yellow warning banner MUST render when result contains `actor_plan.warning`. Messages SHALL be visible and distinct from normal results.
+A dedicated red warning MUST render for L2 results stating backtest-only, EXPERIMENTAL, conservative modeling, and no promotion. Trade-fill's obsolete global experimental banner remains absent; actor-plan warnings remain visible.
+(Previously: every non-compat mode used one parity warning.)
 
-#### Scenario: Native execution banner visible
+#### Scenario: L2 banner
+- GIVEN an L2 result
+- WHEN results render
+- THEN the dedicated scope and no-promotion warning is visible.
 
-- GIVEN a completed run with `execution_mode: "nautilus_trade_fill"`
-- WHEN results are displayed
-- THEN a red banner states the mode is experimental and not parity-approved
-
-#### Scenario: Actor plan warning visible
-
-- GIVEN a completed run with `actor_plan.warning: "experimental minimal actor plan"`
-- WHEN results are displayed
-- THEN a yellow banner displays the warning text verbatim
-
+#### Scenario: Actor warning remains
+- GIVEN an actor-plan warning in any result
+- WHEN results render
+- THEN the warning text remains visible.
 ### Requirement: Cache Stats Badge
 
 When `cache_stats` is present in results, the UI SHALL display a badge in the results panel: `"Cache: {days_cached}/{total} days"` for indicator-cache mode, or `"Cache: nautilus_native ({elapsed}s)"` for native cache mode. If no cache stats exist, no badge renders.

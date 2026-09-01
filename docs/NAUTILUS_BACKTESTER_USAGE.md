@@ -1,6 +1,28 @@
 # Nautilus Backtester — Usage Guide
 
-> **Baseline Depth vigente (2026-08):** `RawL2Snapshot` + `LayeringActor` están implementados para indicadores y limitados a SCREENING; `nautilus_l2_fill`/P1.3 sigue pendiente. Esta guía no presenta un carril construido como evidencia de edge o salud runtime.
+> **L2 vigente:** `nautilus_l2_fill` es **EXPERIMENTAL, backtest-only, sensitivity-only y non-promotable**; la autoridad de entrada exige `self_approved=false`. Una captura `captured_market` confirma inputs capturados, no queue/FIFO fidelity, paper/live parity, edge, PnL certification ni mainnet readiness. El **bucketed depth actor tier** y el carril de sensibilidad de ejecución L2 son independientes: queda pendiente la **calibrated book/queue/fill fidelity** y **neither grants promotion**. `RawL2Snapshot`/`LayeringActor` siguen siendo el carril de indicadores SCREENING.
+
+## L2 experimental: quick path
+
+Use este carril solo con artefactos inmutables preparados por el operador: **acquire -> snapshot -> emit -> persist -> verify --repeat 2**. Conserva la terminología de dos motores: Motor Legacy (`backend/`) y Motor Nautilus (`backend_nautilus/`); L2 es un modo del motor Nautilus, no un tercer motor.
+
+```bash
+# 1-3: autoridad, snapshot inmutable y bundle v3; los placeholders son operator-owned.
+python scripts/prepare_l2_replay_bundle.py acquire --symbol BTCUSDT --start-ms <start-ms> --end-ms <end-ms> --staging <staging-dir> --execute-download
+python scripts/prepare_l2_replay_bundle.py snapshot --project-id <project-id> --start-ms <start-ms> --end-ms <end-ms> --acquisition <acquisition-receipt> --output <snapshot-dir>
+python scripts/prepare_l2_replay_bundle.py emit --snapshot <snapshot-dir> --strategy <strategy.yaml> --execution <execution.json> --project-id <project-id> --input-authority <input-authority.json>
+# 4-5: atomic metrics persistence, then an independent two-run verifier.
+python scripts/run_backtest_nautilus.py --execution-mode nautilus_l2_fill --l2-manifest-path <bundle> --l2-authority-path <authority> --l2-project-id <project-id> --output <output-dir>
+python scripts/verify_l2_replay.py --bundle <bundle> --authority <authority> --project-id <project-id> --audit <metrics.json> --repeat 2
+```
+
+| Boundary | Operator interpretation |
+|---|---|
+| Data and identity | Use raw L2 plus aggTrade identity from the authority-bound bundle. `captured_market` is distinct from a `fixture`; fixtures cannot certify captured evidence. |
+| Gap and state | A gap is **gap CLEAR/reseed**: clear the book, suppress matching, and resume only at a valid checkpoint. Every eligible segment gets a **fresh engine**; boundary exposure is censored, never synthetically closed. |
+| Failure | Validator, hash, authority, tamper, or persistence failure is fail-closed: **no fallback** to `nautilus_trade_fill` or compat. |
+| Scope | L2 is not cache, WFO, campaign, promotion, paper, testnet, live, or mainnet input. It is sensitivity evidence only. |
+
 
 **Engine:** `backend_nautilus/` (NautilusTrader 1.227.0)
 **CLI:** `scripts/run_backtest_nautilus.py`
@@ -81,7 +103,7 @@ Cribado (filter candidates)  →  Replay Nautilus (validate finalist PnL)  →  
 > `compare_entry_times()` does not expose an `execution_mode` parameter for
 > this reason — it is a correctness requirement, not a configurable knob.
 
-> Nautilus runs a **27-actor canonical plan** (Módulo 3.0 General + 3.1 OrderFlow + 3.3 Technical, including Liquidation/Funding/NetPositions/Changepoint/FlowConfluence). Módulo 3.2 (depth) IS partially ported: up to 4 SCREENING-only depth actors (DepthSnapshot/Wall/Stacking/Exhaustion) are added when a strategy references their keys. Pulling/Spoofing/Layering/Flipping remain unported (tech debt). See `docs/NAUTILUS_STATUS.md` §4 and `docs/BACKTEST_INDICATOR_TIERS.md`.
+> Nautilus runs a **27-actor canonical plan** (Módulo 3.0 General + 3.1 OrderFlow + 3.3 Technical, including Liquidation/Funding/NetPositions/Changepoint/FlowConfluence). Módulo 3.2 (depth) IS partially ported: up to 4 SCREENING-only depth actors (DepthSnapshot/Wall/Stacking/Exhaustion) plus shipped `LayeringActor` are added when a strategy references their keys. This independent SCREENING-only, non-promotable tier is not promoted by the shipped EXPERIMENTAL sensitivity lane; only Pulling/Spoofing/Flipping remain unported technical debt. See `docs/NAUTILUS_STATUS.md` §4 and `docs/BACKTEST_INDICATOR_TIERS.md`.
 
 ---
 
@@ -119,7 +141,7 @@ Check data availability:
 | `--verbose` / `-v` | Off | Enable detailed logging and progress |
 | `--progress` | Off | Compact progress without debug logging |
 | `--info` | Off | Show available data and exit |
-| `--execution-mode` | `nautilus_trade_fill` | Choices: `nautilus_trade_fill` (default, canonical), `compat_fixed_slippage` (fallback/baseline), `nautilus_l2_fill` (unsupported) |
+| `--execution-mode` | `nautilus_trade_fill` | Choices: `nautilus_trade_fill` (default, canonical), `compat_fixed_slippage` (fallback/baseline), `nautilus_l2_fill` (explicit authority-bound EXPERIMENTAL backtest-only sensitivity lane; never promotable) |
 | `--force-native` | Off | No-op retained for backward compatibility (native is now default) |
 | `--parity-report` | Off | Adds native-vs-compat diagnostics where available; does not imply parity approval |
 | `--latency-ms N` | `0.0` | Base network latency (ms) on the replay venue (recv→send). `0` = optimistic zero-latency baseline (current behavior). Opt-in only; applies to the fresh replay venue, **never** to the Cribado cache. Try `30`–`80` to gauge how optimistic zero-latency entries are. Recorded in `metrics.json` as `latency_model_ms`. |
@@ -396,7 +418,7 @@ Every `metrics.json` produced by a Nautilus backtest run carries metadata that c
 | `SCREENING` | Cache-screened candidate. Use for filtering, not final edge proof — never promotable. | Any cache path used (`used_cache=True`, e.g. `nautilus_native`) |
 | `COMPAT` | Baseline/debug fills via `TradeSimulator` (ADR-2), never fidelity-grade — **never promotable**. | `compat_fixed_slippage` execution mode |
 | `EXPERIMENTAL` | Native execution without confirmed gate pass, or with a caveat (approximated indicators, missing days, truncated replay). | `nautilus_trade_fill` with `gate_status` untested/failed, or `validation_status=WARNING`, or `days_missing` non-empty, or truncated replay |
-| `BLOCKED` | Result prevented by gate failure, parity divergence, or unsupported mode. | `nautilus_l2_fill` attempted, or native parity divergence detected |
+| `BLOCKED` | Result prevented by gate failure, parity divergence, or an L2 request outside its authority-bound backtest scope. | Native parity divergence, or an invalid/out-of-scope `nautilus_l2_fill` request; an eligible L2 replay is `EXPERIMENTAL`. |
 
 **Promotion note:** `record_fresh_promotion` (`backend/api/generator_routes.py`) hard-gates on `execution_mode=nautilus_trade_fill` AND `result_class=VALIDATED`. `COMPAT` and `SCREENING` results can never satisfy that gate — see `docs/STRATEGY_PROMOTION_WORKFLOW.md`.
 

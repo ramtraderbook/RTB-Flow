@@ -22,6 +22,7 @@ from backend_nautilus.signals.freshness import get_source_for_indicator
 from backend_nautilus.signals.models import (
     BacktestInvalidStrategyError,
     EvaluationResult,
+    MacroEntryDecision,
     OptionalConditionsConfig,
     SignalCondition,
     Strategy,
@@ -89,7 +90,7 @@ class TriggerEvaluator:
     def evaluate_strategy(
         self,
         strategy: Strategy,
-        context: ContextState,
+        context: Optional[ContextState],
         now_ms: float,
     ) -> EvaluationResult:
         """Evalúa una estrategia usando convergencia directa de indicadores.
@@ -97,33 +98,27 @@ class TriggerEvaluator:
         Retorna siempre un EvaluationResult completo — signal="HOLD" si no hay
         condiciones suficientes o el contexto está inválido.
         """
-        # ── 1. Validez del contexto ────────────────────────────────────
-        if not context.is_valid(now_ms):
-            logger.warning(
-                "Contexto expirado (evaluated_at=%.0f, valid_until=%.0f). HOLD.",
-                context.evaluated_at, context.valid_until,
-            )
-            return self._make_hold(strategy, context, now_ms, "context_expired")
-
-        if context.is_stale(now_ms):
-            logger.warning("Contexto stale (>4h+5min sin recalcular). HOLD.")
-            return self._make_hold(strategy, context, now_ms, "context_stale")
-
-        # ── 2. Pre-filtro de contexto ──────────────────────────────────
-        mode_allows = (
-            context.allows_direction(strategy.direction)
-            and context.market_mode in strategy.allowed_market_modes
-        )
-        if not mode_allows:
-            logger.debug(
-                "[%s] contexto rechaza %s — mode=%s allowed=%s. HOLD.",
-                strategy.name,
-                strategy.direction,
-                context.market_mode,
-                strategy.allowed_market_modes,
-            )
-            return self._make_hold(strategy, context, now_ms, "context_not_allowed")
-
+        # ?? 1. Macro entry authority ??????????????????????????????????????????
+        macro_enabled = getattr(strategy, "macro_entry_gate_enabled", True)
+        decision = MacroEntryDecision.ENFORCED_ALLOWED if macro_enabled else MacroEntryDecision.BYPASSED
+        market_mode = ""
+        mode_allows: bool | None = None
+        if macro_enabled:
+            if context is None:
+                return self._make_hold(strategy, context, now_ms, "context_missing", MacroEntryDecision.ENFORCED_BLOCKED)
+            if not context.is_valid(now_ms):
+                logger.warning("Contexto expirado (evaluated_at=%.0f, valid_until=%.0f). HOLD.", context.evaluated_at, context.valid_until)
+                return self._make_hold(strategy, context, now_ms, "context_expired", MacroEntryDecision.ENFORCED_BLOCKED)
+            if context.is_stale(now_ms):
+                logger.warning("Contexto stale (>4h+5min sin recalcular). HOLD.")
+                return self._make_hold(strategy, context, now_ms, "context_stale", MacroEntryDecision.ENFORCED_BLOCKED)
+            mode_allows = context.allows_direction(strategy.direction) and context.market_mode in strategy.allowed_market_modes
+            if not mode_allows:
+                logger.debug("[%s] contexto rechaza %s ? mode=%s allowed=%s. HOLD.", strategy.name, strategy.direction, context.market_mode, strategy.allowed_market_modes)
+                return self._make_hold(strategy, context, now_ms, "context_not_allowed", MacroEntryDecision.ENFORCED_BLOCKED)
+            market_mode = context.market_mode
+        else:
+            mode_allows = True
         # ── 3. Freshness check (live mode only) ───────────────────────
         # In backtest _freshness_tracker is None → skip entirely.
         # In live mode, if a critical source (aggTrade) is stale → HOLD immediately.
@@ -134,7 +129,7 @@ class TriggerEvaluator:
                     "[%s] Critical stale sources: %s — degrading to HOLD.",
                     strategy.name, stale_sources,
                 )
-                return self._make_hold(strategy, context, now_ms, "critical_stale")
+                return self._make_hold(strategy, context, now_ms, "critical_stale", decision)
 
             # B4 (live-only): post-reconnect warm-up cool-down. A detected
             # aggTrade gap (see FreshnessTracker.touch_agg_trade_with_gap_
@@ -149,7 +144,7 @@ class TriggerEvaluator:
                     "— degrading to HOLD (entries blocked).",
                     strategy.name,
                 )
-                return self._make_hold(strategy, context, now_ms, "warmup_cooldown_after_gap")
+                return self._make_hold(strategy, context, now_ms, "warmup_cooldown_after_gap", decision)
 
         # ── 4. Evaluar required_conditions (ALL must be True) ──────────
         required_conds = strategy.required_conditions
@@ -210,7 +205,7 @@ class TriggerEvaluator:
             "[%s] signal=%s convergence=%d required_ok=%s optional_ok=%s(%d/%d) mode=%s",
             strategy.name, signal_str, convergence_score,
             all_required_met, optional_check_passed, optional_passed, len(opt_conditions),
-            context.market_mode,
+            market_mode,
         )
 
         # ── 7. Calcular niveles si hay señal ──────────────────────────
@@ -242,10 +237,11 @@ class TriggerEvaluator:
             optional_passed=optional_passed,
             optional_required=min_required,
             convergence_score=convergence_score,
-            market_mode=context.market_mode,
-            market_mode_allows=mode_allows,
+            market_mode=market_mode,
+            market_mode_allows=None if decision is MacroEntryDecision.BYPASSED else mode_allows,
+            macro_entry_decision=decision,
             signal=signal_str,
-            reason=_build_reason(signal_str, context.market_mode),
+            reason=_build_reason(signal_str, market_mode),
             entry_price=entry_price,
             stop_loss_price=stop_price,
             take_profit_price=tp_price,
@@ -503,9 +499,10 @@ class TriggerEvaluator:
     def _make_hold(
         self,
         strategy: Strategy,
-        context: ContextState,
+        context: Optional[ContextState],
         now_ms: float,
         reason: str,
+        decision: MacroEntryDecision = MacroEntryDecision.ENFORCED_ALLOWED,
     ) -> EvaluationResult:
         """Construye un EvaluationResult HOLD."""
         return EvaluationResult(
@@ -519,8 +516,9 @@ class TriggerEvaluator:
             optional_passed=0,
             optional_required=0,
             convergence_score=0,
-            market_mode=context.market_mode,
-            market_mode_allows=False,
+            market_mode="" if decision is MacroEntryDecision.BYPASSED else (context.market_mode if context is not None else "UNKNOWN"),
+            market_mode_allows=None if decision is MacroEntryDecision.BYPASSED else False,
+            macro_entry_decision=decision,
             signal="HOLD",
             reason=f"HOLD — {reason}",
         )

@@ -119,3 +119,52 @@ describe('ResultsPanel — CSV export tagging', () => {
     expect(mockAnchor.download).toBe('momentum_long_trades.csv')
   })
 })
+
+
+describe('ResultsPanel — L2 experimental audit', () => {
+  it('renders a bounded audit, marks omitted facts unavailable, and offers no promotion CTA', () => {
+    const result = makeResult('EXPERIMENTAL')
+    result.execution_mode = 'nautilus_l2_fill'
+    result.metrics = {
+      ...result.metrics,
+      l2_experimental_audit: {
+        execution_mode: 'nautilus_l2_fill',
+        result_class: 'EXPERIMENTAL',
+        scope: 'backtest_only',
+        purpose: 'sensitivity_only',
+        promotion_allowed: false,
+        evidence_class: 'fixture',
+        fixture_vs_production: 'fixture_bytes_real_native_engine_mechanics',
+        manifest_identity: { binding_hash: 'bound-123', authority_hash: 'authority-456' },
+        raw_l2_hashes: { checkpoint: ['checkpoint-hash'], diff: ['diff-hash'] },
+        auxiliary_hashes: { agg_trade: ['aux-hash'] },
+        clean_eligible_segments: [{ segment_id: 'clean-1', duration_ms: 600_000 }],
+        excluded_segments: [{ segment_id: 'short-2', duration_ms: 20_000, reason: 'below_warmup' }],
+        gap_clear_reseed: { gaps: 1, reseeds: 1 },
+        genuine_native_fills: [{ price: 101, quantity: 1 }],
+        fully_contained_trades: [{ trade_id: 'contained-1' }],
+        censorship: { orders: 2, positions: 1 },
+        gate_evidence: { admission: 'passed' },
+        fixed_order_macro_decision_audit: [{ decision: 'BYPASSED' }],
+        streaming: { cycles: 2 },
+        queue_warning: 'conservative queue approximation; not exchange FIFO truth',
+        exchange_fifo_claim: 'not_claimed',
+        bucket_archive_disclaimer: 'The 1 Hz $100 bucket archive is not fill input.',
+      },
+    }
+
+    render(<ResultsPanel result={result} onPromote={vi.fn()} />)
+
+    expect(screen.getByText('AUDITORÍA L2 EXPERIMENTAL')).toBeInTheDocument()
+    expect(screen.getByText(/L2 EXPERIMENTAL — Sólo backtest de sensibilidad/)).toBeInTheDocument()
+    expect(screen.getByText(/Identidad de configuración/)).toBeInTheDocument()
+    expect(screen.getByText(/Identidad de ejecución/)).toBeInTheDocument()
+    expect(screen.getByText(/Órdenes \/ posiciones censuradas/)).toBeInTheDocument()
+    expect(screen.getByText(/fixture_bytes_real_native_engine_mechanics/)).toBeInTheDocument()
+    expect(screen.getByText(/contained-1/)).toBeInTheDocument()
+    expect(screen.getByText(/conservative queue approximation; not exchange FIFO truth/)).toBeInTheDocument()
+    expect(screen.getAllByText('No disponible / no medido')).not.toHaveLength(0)
+    expect(screen.getByText(/no es evidencia de mercado capturado ni FIFO de exchange/)).toBeInTheDocument()
+    expect(screen.queryByText('Aplicar preset Validación')).toBeNull()
+  })
+})

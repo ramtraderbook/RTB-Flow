@@ -4,26 +4,18 @@
 
 ### Requirement: Truthful Nautilus Migration Status
 
-The project documentation MUST present the current Nautilus migration status without contradicting implemented behavior or archived SDD evidence.
+Documentation MUST distinguish `nautilus_l2_fill` as implemented only in the explicit backtest replay lane, always `EXPERIMENTAL`, and not promotion evidence. It MUST identify raw-L2 discontinuities, segment exclusions, and the still-supported trade-fill and compat lanes.
+(Previously: documentation said L2 was blocked until modeling existed.)
 
-#### Scenario: Status matrix distinguishes completed and pending migration areas
+#### Scenario: Status matrix is current
+- GIVEN a reader opens migration documentation
+- WHEN status is inspected
+- THEN L2 is marked backtest-only/EXPERIMENTAL and compat/native trade-fill remain available.
 
-Given a reader opens the Nautilus roadmap or completion documentation
-When they inspect the migration status
-Then the documentation MUST distinguish `DONE`, `PARTIAL`, `PENDING`, and `BLOCKED` areas
-And it MUST state that `nautilus_trade_fill` is functional through the native event ledger
-And it MUST state that paper/live same-path execution is still pending
-And it MUST state that `nautilus_l2_fill` is blocked until L2/depth fill modeling exists.
-
-#### Scenario: Cache output is never documented as final edge proof
-
-Given a reader opens Nautilus usage or roadmap documentation
-When cache-based backtesting is described
-Then the documentation MUST label cache output as screening-grade unless promoted by fresh Nautilus replay
-And it MUST state that final candidate validation requires fresh Nautilus replay through the execution path.
-
----
-
+#### Scenario: Sensitivity evidence is not promoted
+- GIVEN L2 results are documented
+- WHEN a reader evaluates their use
+- THEN docs state they cannot validate or promote an edge.
 ### Requirement: Fidelity Gate Summary Environment Metadata
 
 `run_fidelity_gates.py` MUST write enough environment metadata to determine whether the summary came from a Nautilus-capable Python environment.
@@ -110,48 +102,28 @@ Then it MUST return `gate_status = "passed"`.
 
 ### Requirement: Nautilus Result Classification
 
-Every Nautilus backtest result MUST expose a result class that describes how the result may be used.
+Every result MUST expose its use class. Fresh L2 replay MUST be `EXPERIMENTAL` regardless of gate outcomes; cache remains `SCREENING`; unsupported scopes are blocked; no consumer may relabel L2 as `VALIDATED`.
+(Previously: unsupported `nautilus_l2_fill` was only a rejected request.)
 
-#### Scenario: Fresh compat replay is validation-compatible but not native-promoted
+#### Scenario: L2 classification
+- GIVEN a completed L2 backtest
+- WHEN metrics are written
+- THEN `result_class` is `EXPERIMENTAL` with mode and provenance.
 
-Given a backtest runs without cache
-And `execution_mode = "compat_fixed_slippage"`
-When metrics are written
-Then `metrics.json` MUST include a result classification field
-And the classification MUST NOT be `SCREENING` solely because compat mode was used.
+#### Scenario: API preserves class
+- GIVEN backend metrics classify L2 as experimental
+- WHEN the API returns results
+- THEN the same class and warnings are preserved.
 
-#### Scenario: Fresh native replay with passed gates is validated
+#### Scenario: Cache remains screening
+- GIVEN any indicator-cache evaluation
+- WHEN metrics are written
+- THEN its class remains `SCREENING` with cache metadata.
 
-Given a backtest runs without cache
-And `execution_mode = "nautilus_trade_fill"`
-And fidelity gates are passed
-When metrics are written
-Then the result classification SHOULD be `VALIDATED`.
-
-#### Scenario: Fresh native replay with untested gates is experimental
-
-Given a backtest runs without cache
-And `execution_mode = "nautilus_trade_fill"`
-And fidelity gates are untested
-When metrics are written
-Then the result classification MUST be `EXPERIMENTAL`.
-
-#### Scenario: Cache-based evaluation is screening
-
-Given a backtest uses any indicator cache path
-When metrics are written
-Then the result classification MUST be `SCREENING`
-And metrics MUST include cache metadata identifying the cache source when known.
-
-#### Scenario: Blocked mode is explicit
-
-Given a user requests an unsupported execution mode such as `nautilus_l2_fill`
-When the runner rejects the request
-Then the failure MUST be explicit
-And the system MUST NOT silently fall back to compat execution.
-
----
-
+#### Scenario: Unsupported request is explicit
+- GIVEN an unsupported L2 scope is requested
+- WHEN the runner rejects it
+- THEN it reports the reason and never falls back.
 ### Requirement: API Result Metadata Passthrough
 
 The Nautilus API MUST expose authoritative backend metadata needed by the UI to avoid ambiguous interpretation.
@@ -242,3 +214,12 @@ Then the tests MUST pass.
 Given the foundation change is implemented
 When the Nautilus venv runs `scripts/run_fidelity_gates.py`
 Then all configured fidelity gates MUST pass without skips.
+
+### Requirement: Professional L2 Evidence Boundary
+
+Operator-facing status MUST separate raw-data evidence, fixtures/mocks, and unverified claims; it MUST never imply exchange FIFO truth from conservative queue modeling.
+
+#### Scenario: Queue claim is bounded
+- GIVEN an L2 result includes queue-position modeling
+- WHEN status is rendered
+- THEN it states conservative modeling rather than exchange FIFO truth.

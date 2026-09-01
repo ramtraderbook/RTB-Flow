@@ -30,10 +30,14 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
+import uuid
 from decimal import Decimal
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Optional
+
+
 
 # ── Path setup ─────────────────────────────────────────────────────────────────
 # Project root (RTB-Flow-v1.0)
@@ -84,6 +88,139 @@ _FUNDING_PARTIAL_COVERAGE_THRESHOLD = 0.05
 logger = logging.getLogger(__name__)
 
 
+def run_l2_manifest_backtest(request, *, gate_evidence):
+    """Internal-only L2 seam; only a validated context reaches the coordinator."""
+    from backend_nautilus.backtest.l2_manifest import ValidatedL2Context
+    from backend_nautilus.backtest.l2_runner import run_l2_replay, run_validated_l2_replay
+    if isinstance(request, ValidatedL2Context):
+        if any(value == "failed" for value in gate_evidence.values()):
+            raise RuntimeError("L2 replay blocked by failed fidelity gates")
+        return run_validated_l2_replay(request, gate_evidence=gate_evidence)
+    return run_l2_replay(request, gate_evidence=gate_evidence)
+
+
+def _run_l2_cli(args: argparse.Namespace, *, gate_evidence: dict | None = None):
+    """Run only an explicitly authority-bound productive L2 bundle."""
+    values = (
+        ("--l2-manifest-path", getattr(args, "l2_manifest_path", None)),
+        ("--l2-authority-path", getattr(args, "l2_authority_path", None)),
+        ("--l2-project-id", getattr(args, "l2_project_id", None)),
+    )
+    missing = [name for name, value in values if not value]
+    if missing:
+        raise ValueError("nautilus_l2_fill requires " + ", ".join(missing))
+    from backend_nautilus.backtest.l2_manifest import validate_replay_bundle
+
+    context = validate_replay_bundle(
+        args.l2_manifest_path,
+        args.l2_authority_path,
+        project_id=args.l2_project_id,
+    )
+    evidence = get_gate_status(_fidelity_summary_path(PROJECT_ROOT)) if gate_evidence is None else gate_evidence
+    return run_l2_manifest_backtest(context, gate_evidence=evidence)
+
+_L2_PERSIST_FAULT: str | None = None  # Test-only deterministic fault injection.
+
+
+def _l2_fsync_directory(directory: Path) -> None:
+    """Durably record a replacement on platforms that permit directory fsync."""
+    try:
+        descriptor = os.open(str(directory), os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
+def _l2_write_fsynced(path: Path, content: bytes) -> None:
+    with open(path, "xb") as handle:
+        handle.write(content)
+        handle.flush()
+        os.fsync(handle.fileno())
+
+
+def _l2_replace(source: Path, destination: Path) -> None:
+    """Retry transient Windows sharing failures without weakening atomic replacement."""
+    for attempt in range(3):
+        try:
+            os.replace(source, destination)
+            return
+        except PermissionError:
+            if attempt == 2:
+                raise
+            time.sleep(0.02 * (attempt + 1))
+
+
+def _persist_l2_metrics(target: Path, normalized_audit: bytes) -> str:
+    """Atomically persist one canonical L2 envelope and return its byte identity."""
+    try:
+        audit = json.loads(normalized_audit.decode("utf-8"))
+        if not isinstance(audit, dict):
+            raise ValueError("audit must be an object")
+        if (
+            audit.get("result_class") != "EXPERIMENTAL"
+            or audit.get("promotion_allowed") is not False
+            or audit.get("scope") != "backtest_only"
+        ):
+            raise ValueError("audit is not sealed experimental backtest evidence")
+        envelope = {
+            "execution_mode": "nautilus_l2_fill",
+            "l2_audit_sha256": hashlib.sha256(normalized_audit).hexdigest(),
+            "l2_experimental_audit": audit,
+            "promotion_allowed": False,
+            "result_class": "EXPERIMENTAL",
+            "scope": "backtest_only",
+        }
+        content = json.dumps(envelope, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8") + b"\n"
+    except (UnicodeDecodeError, ValueError, TypeError, json.JSONDecodeError) as exc:
+        raise OSError("L2 audit persistence rejected noncanonical audit") from exc
+
+    target = Path(target)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    nonce = uuid.uuid4().hex
+    temporary = target.parent / f".{target.name}.l2-{nonce}.tmp"
+    backup = target.parent / f".{target.name}.l2-{nonce}.bak"
+    had_target = target.exists()
+    replaced = False
+    try:
+        if had_target:
+            _l2_write_fsynced(backup, target.read_bytes())
+            _l2_fsync_directory(target.parent)
+        if _L2_PERSIST_FAULT == "write":
+            raise OSError("injected write failure")
+        _l2_write_fsynced(temporary, content)
+        if _L2_PERSIST_FAULT == "fsync":
+            raise OSError("injected fsync failure")
+        if temporary.read_bytes() != content:
+            raise OSError("temporary readback mismatch")
+        if _L2_PERSIST_FAULT == "replace":
+            raise OSError("injected replace failure")
+        _l2_replace(temporary, target)
+        replaced = True
+        _l2_fsync_directory(target.parent)
+        if _L2_PERSIST_FAULT == "readback" or target.read_bytes() != content:
+            raise OSError("target readback mismatch")
+        backup.unlink(missing_ok=True)
+        _l2_fsync_directory(target.parent)
+        return hashlib.sha256(content).hexdigest()
+    except Exception as exc:
+        try:
+            if replaced:
+                if had_target:
+                    _l2_replace(backup, target)
+                    _l2_fsync_directory(target.parent)
+                else:
+                    target.unlink(missing_ok=True)
+                    _l2_fsync_directory(target.parent)
+            backup.unlink(missing_ok=True)
+            temporary.unlink(missing_ok=True)
+        except Exception as restore_exc:
+            raise OSError("L2 audit persistence restore failed") from restore_exc
+        raise OSError("L2 audit persistence failed") from exc
+
+
 def _should_warn_zero_slippage_native(execution_mode: str, slippage_pct: float) -> bool:
     """L1 (fill-fidelity R2): pure predicate — True when a native
     (nautilus_trade_fill) run has its post-hoc execution haircut disabled via
@@ -129,6 +266,8 @@ for _p in [NAUTILUS_ROOT, PROJECT_ROOT]:
         sys.path.remove(_p)
 sys.path.insert(0, NAUTILUS_ROOT)
 sys.path.insert(0, PROJECT_ROOT)
+
+from backend_nautilus.signals.models import MACRO_ENTRY_DECISION_ABSENT, MacroEntryDecision
 
 # A Fresh child owns its process identity. Bind before argument parsing, data
 # loading, or engine initialization so a parent crash after Popen cannot leave
@@ -251,7 +390,19 @@ NOTE: Must be run with .venv-nautilus Python:
         choices=["compat_fixed_slippage", "nautilus_trade_fill", "nautilus_l2_fill"],
         help="Execution mode. nautilus_trade_fill uses native Nautilus fills (default, canonical). "
              "compat_fixed_slippage uses TradeSimulator (fallback/baseline). "
-             "nautilus_l2_fill is not implemented. Default: nautilus_trade_fill.",
+             "nautilus_l2_fill requires an explicit validated producer bundle. Default: nautilus_trade_fill.",
+    )
+    parser.add_argument(
+        "--l2-manifest-path", default=None,
+        help="Producer-native L2 replay bundle path (required for nautilus_l2_fill).",
+    )
+    parser.add_argument(
+        "--l2-authority-path", default=None,
+        help="Operator authority path for the L2 bundle (required for nautilus_l2_fill).",
+    )
+    parser.add_argument(
+        "--l2-project-id", default=None,
+        help="Approved project identity for the L2 bundle (required for nautilus_l2_fill).",
     )
     parser.add_argument(
         "--force-native",
@@ -1558,9 +1709,9 @@ def _build_report_text(
         advisory_unsupported = actor_plan.get("advisory_unsupported_indicators") or []
         if advisory_unsupported:
             lines.append("")
-            lines.append("  ╔══════════════════════════════════════════════╗")
+            lines.append("  â•”â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•—")
             lines.append("  ║  ADVISORY WARNING — UNSUPPORTED INDICATORS   ║")
-            lines.append("  ╠══════════════════════════════════════════════╣")
+            lines.append("  â• â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•£")
             lines.append(
                 f"  ║  Strategy references {len(advisory_unsupported)} indicator(s) with no       ║"
             )
@@ -1574,7 +1725,7 @@ def _build_report_text(
                 lines.append(f"  ║  ─ {pad} ║")
             if len(advisory_unsupported) > 5:
                 lines.append(f"  ║  ─ ... and {len(advisory_unsupported) - 5} more {'':25} ║")
-            lines.append("  ╚══════════════════════════════════════════════╝")
+            lines.append("  â•šâ•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•")
 
     # ── Execution mode + classification badge ────────────────────────────
     result_class = m.get("result_class")
@@ -2414,6 +2565,22 @@ def main() -> None:
     args = parse_args()
     show_progress = args.verbose or args.progress
 
+    # Productive L2 has its own authority-bound source contract.  It must not
+    # touch legacy strategy/date/data discovery or legacy output projection.
+    if args.execution_mode == "nautilus_l2_fill":
+        try:
+            result = _run_l2_cli(args)
+        except (RuntimeError, ValueError) as exc:
+            print(f"Error: {exc}")
+            sys.exit(1)
+        output = getattr(args, "output", None)
+        if output:
+            artifact_hash = _persist_l2_metrics(Path(output) / "metrics.json", result.normalized_bytes)
+            print(json.dumps({"metrics_sha256": artifact_hash, "l2_experimental_audit": json.loads(result.normalized_bytes)}, sort_keys=True, separators=(",", ":")))
+        else:  # Compatibility for programmatic test seams; parsed CLI arguments always set --output.
+            print(result.normalized_bytes.decode("utf-8"))
+        return
+
     # ── Info mode ─────────────────────────────────────────────────────────────
     if args.info:
         _show_info(args.data_dir, args.symbol)
@@ -2737,15 +2904,6 @@ def main() -> None:
         imbalance_warmup_lookback_days=args.imbalance_warmup_days,
     )
 
-    # ── Fail-fast: L2 is blocked; native trade fills use explicit gate metadata ───
-    if config.execution_mode == "nautilus_l2_fill":
-        print(
-            f"\nError: execution_mode '{config.execution_mode}' is not implemented yet.\n"
-            f"L2 native fills require depth/L2 fill modeling which has not been built.\n"
-            f"\nThis is intentional — silent fallback to compat would violate fidelity.\n"
-            f"Use --execution-mode compat_fixed_slippage to run with the current simulator.\n"
-        )
-        sys.exit(1)
 
     if args.use_nautilus_cache and config.execution_mode != "compat_fixed_slippage":
         print(
@@ -2797,9 +2955,9 @@ def main() -> None:
             print(f"[Nautilus] Validation: {plan.validation_status} ({len(plan.unsupported)} unsupported)")
         print()
 
-    # ═══════════════════════════════════════════════════════════════════════════
+    # â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•
     # FAST PATH: Nautilus-native indicator cache
-    # ═══════════════════════════════════════════════════════════════════════════
+    # â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•
     if args.use_nautilus_cache:
         from backend_nautilus.backtest.nautilus_cache_evaluator import evaluate_from_nautilus_cache
 
@@ -2921,9 +3079,9 @@ def main() -> None:
         print(f"{'='*60}\n")
         return
 
-    # ═══════════════════════════════════════════════════════════════════════════
+    # â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•
     # FULL PATH: Nautilus BacktestEngine streaming replay
-    # ═══════════════════════════════════════════════════════════════════════════
+    # â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•
     # Use Nautilus' real backtest kernel for event dispatch and lifecycle. Daily
     # parquet files are fed as streaming batches to avoid loading the full range
     # into memory while preserving one continuous engine timeline.
@@ -3303,6 +3461,7 @@ def main() -> None:
         __slots__ = (
             "pnl_net", "is_winner", "entry_fee", "exit_fee",
             "convergence_score", "market_mode", "exit_reason",
+            "macro_entry_decision",
             "duration_seconds", "capital_at_entry",
         )
 
@@ -3313,6 +3472,12 @@ def main() -> None:
             self.exit_fee = _safe_float(d.get("exit_fee"))
             self.convergence_score = d.get("convergence_score", 0) or 0
             self.market_mode = d.get("market_mode") or ""
+            macro_entry_decision = d.get(
+                "macro_entry_decision", MACRO_ENTRY_DECISION_ABSENT
+            )
+            if isinstance(macro_entry_decision, str):
+                macro_entry_decision = MacroEntryDecision(macro_entry_decision)
+            self.macro_entry_decision = macro_entry_decision
             self.exit_reason = d.get("exit_reason") or ""
             self.duration_seconds = d.get("duration_seconds")
             # follow-up #2: per-trade compounding base (None → metrics uses initial_capital)
@@ -3347,6 +3512,13 @@ def main() -> None:
     # producer-side final_capital is floored at 0 and would hide the true wipeout.
     metrics["final_capital"] = BacktestMetrics.reconcile_final_capital(
         metrics, final_capital
+    )
+    observation = getattr(strat, "macro_evaluation_observation", None)
+    metrics.update(
+        observation() if callable(observation) else {
+            "macro_evaluation_decision_counts": None,
+            "last_macro_evaluation_decision": None,
+        }
     )
     # Record the latency assumption so the result is auditable: a zero here means
     # the optimistic zero-latency baseline, not "latency was checked and is fine".

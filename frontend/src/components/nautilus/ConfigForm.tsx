@@ -75,6 +75,9 @@ export interface FormConfig {
   latencyMs: string
   insertLatencyMs: string
   cancelLatencyMs: string
+  l2ManifestPath: string
+  l2AuthorityPath: string
+  l2ProjectId: string
 }
 
 export const DEFAULT_CACHE_DIR = 'data/nautilus_indicator_cache/btcusdt_precise'
@@ -101,6 +104,9 @@ export const DEFAULT_CONFIG: FormConfig = {
   latencyMs: '0',
   insertLatencyMs: '0',
   cancelLatencyMs: '0',
+  l2ManifestPath: '',
+  l2AuthorityPath: '',
+  l2ProjectId: '',
 }
 
 /** Reduce the form to the subset the doctrine reasons about. */
@@ -124,6 +130,9 @@ export function toDoctrine(
     insertLatencyMs: parseFloat(cfg.insertLatencyMs) || 0,
     cancelLatencyMs: parseFloat(cfg.cancelLatencyMs) || 0,
     imbalanceWarmupDays: warmup,
+    l2ManifestPath: cfg.l2ManifestPath,
+    l2AuthorityPath: cfg.l2AuthorityPath,
+    l2ProjectId: cfg.l2ProjectId,
   }
 }
 
@@ -172,7 +181,11 @@ export function buildRunRequest(cfg: FormConfig): RunRequest {
     imbalance_warmup_days:
       cfg.imbalanceWarmupDays.trim() === '' ? 0 : parseInt(cfg.imbalanceWarmupDays, 10) || 0,
   }
-  if (cfg.activeTab === 'saved') body.strategy = cfg.strategy
+  if (cfg.executionMode === 'nautilus_l2_fill') {
+    body.l2_manifest_path = cfg.l2ManifestPath.trim()
+    body.l2_authority_path = cfg.l2AuthorityPath.trim()
+    body.l2_project_id = cfg.l2ProjectId.trim()
+  } else if (cfg.activeTab === 'saved') body.strategy = cfg.strategy
   else body.yaml_content = cfg.yamlContent
   if (cfg.cacheMode === 'nautilus_native' && cfg.cacheDir.trim()) {
     body.cache_dir = cfg.cacheDir.trim()
@@ -496,13 +509,15 @@ export default function ConfigForm({
   const runReasons: string[] = []
   if (launching) runReasons.push('Ya hay un lanzamiento en curso.')
   if (isRunning) runReasons.push('Ya hay un backtest corriendo.')
-  if (config.activeTab === 'saved' && !config.strategy) runReasons.push('Elegí una estrategia guardada.')
-  if (config.activeTab === 'yaml' && !config.yamlContent.trim())
-    runReasons.push('Pegá una estrategia YAML en el editor.')
-  if (config.activeTab === 'yaml' && config.yamlContent.trim() && !validationResult)
-    runReasons.push('Validá el YAML antes de correr.')
-  if (config.activeTab === 'yaml' && validationResult && !validationResult.valid)
-    runReasons.push('El YAML es inválido — arreglá los errores listados arriba.')
+  if (config.executionMode !== 'nautilus_l2_fill') {
+    if (config.activeTab === 'saved' && !config.strategy) runReasons.push('Elegí una estrategia guardada.')
+    if (config.activeTab === 'yaml' && !config.yamlContent.trim())
+      runReasons.push('Pegá una estrategia YAML en el editor.')
+    if (config.activeTab === 'yaml' && config.yamlContent.trim() && !validationResult)
+      runReasons.push('Validá el YAML antes de correr.')
+    if (config.activeTab === 'yaml' && validationResult && !validationResult.valid)
+      runReasons.push('El YAML es inválido — arreglá los errores listados arriba.')
+  }
   if (!numericOk)
     runReasons.push('Capital, apalancamiento, slippage y comisión taker tienen que ser todos números válidos no negativos.')
   // FIX-9: an empty maker fee is coerced to 0 in buildRunRequest → free TP fills →
@@ -972,6 +987,16 @@ export default function ConfigForm({
             options={EXECUTION_MODE_OPTIONS}
             disabled={isRunning}
           />
+          {config.executionMode === 'nautilus_l2_fill' && (
+            <div role="alert" style={{ border: '1px solid var(--color-negative)', borderRadius: 4, padding: 8, color: 'var(--color-negative)', lineHeight: 1.5 }}>
+              <strong>EXPERIMENTAL — solo backtest de sensibilidad.</strong> El matching usa una cola conservadora, no prueba FIFO del exchange y no habilita promoción, paper ni live.
+              <div style={{ display: 'flex', gap: 8, marginTop: 8 }}>
+                <label style={{ flex: 1 }}>Manifest L2<input aria-label="Manifest L2" value={config.l2ManifestPath} disabled={isRunning} onChange={(e) => onChange({ l2ManifestPath: e.target.value })} style={inputStyle} /></label>
+                <label style={{ flex: 1 }}>Autoridad L2<input aria-label="Autoridad L2" value={config.l2AuthorityPath} disabled={isRunning} onChange={(e) => onChange({ l2AuthorityPath: e.target.value })} style={inputStyle} /></label>
+                <label style={{ flex: 1 }}>Proyecto L2<input aria-label="Proyecto L2" value={config.l2ProjectId} disabled={isRunning} onChange={(e) => onChange({ l2ProjectId: e.target.value })} style={inputStyle} /></label>
+              </div>
+            </div>
+          )}
           <HelpSelect
             title="Modo del planner"
             value={config.plannerMode}

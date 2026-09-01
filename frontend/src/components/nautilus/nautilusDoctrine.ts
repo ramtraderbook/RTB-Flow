@@ -50,6 +50,9 @@ export interface DoctrineConfig {
   cancelLatencyMs?: number
   /** Imbalance warmup (days). Part of a preset's known state (FIX-8). */
   imbalanceWarmupDays?: number
+  l2ManifestPath?: string
+  l2AuthorityPath?: string
+  l2ProjectId?: string
 }
 
 // ── Result classes ────────────────────────────────────────────────────────────
@@ -137,9 +140,9 @@ export function predictResultClass(cfg: DoctrineConfig): Prediction {
 
   if (cfg.executionMode === 'nautilus_l2_fill') {
     return {
-      resultClass: 'BLOCKED',
+      resultClass: 'EXPERIMENTAL',
       certain: true,
-      reasons: ['Los fills L2 book-aware no están implementados (Fase 5). Este run no puede clasificarse.'],
+      reasons: ['Replay L2 EXPERIMENTAL, solo backtest de sensibilidad: no se puede promover ni usar para paper o live.'],
       demotionRisks: [],
     }
   }
@@ -284,11 +287,15 @@ export function configProblems(cfg: DoctrineConfig): ConfigProblem[] {
   const problems: ConfigProblem[] = []
 
   if (cfg.executionMode === 'nautilus_l2_fill') {
-    problems.push({
-      field: 'executionMode',
-      severity: 'error',
-      message: 'Los fills L2 book-aware todavía no están implementados (Fase 5). Elegí otro modo de ejecución.',
-    })
+    for (const [field, value, label] of [
+      ['l2ManifestPath', cfg.l2ManifestPath, 'Manifest L2'],
+      ['l2AuthorityPath', cfg.l2AuthorityPath, 'Autoridad L2'],
+      ['l2ProjectId', cfg.l2ProjectId, 'Proyecto L2'],
+    ] as const) {
+      if (!value?.trim()) {
+        problems.push({ field, severity: 'error', message: `${label} es obligatorio para el replay L2.` })
+      }
+    }
   }
 
   if (cfg.cacheMode === 'nautilus_native' && cfg.executionMode !== 'compat_fixed_slippage') {
