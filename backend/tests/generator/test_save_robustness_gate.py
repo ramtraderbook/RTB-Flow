@@ -27,6 +27,7 @@ openspec/changes/2026-07-17-robustness-gate-6c-generator-wiring/design.md):
 from __future__ import annotations
 
 import hashlib
+import logging
 import os
 from datetime import datetime, timezone
 from typing import Any
@@ -178,6 +179,40 @@ async def test_save_proceeds_unvalidated_when_no_receipt_exists(tmp_path, _isola
         body = resp.json()
         assert body["status"] == "saved"
         assert body["robustness"] == "unvalidated"
+        assert body["robustness_reason"] == "no_receipt"
+    finally:
+        await conn.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("generated_at", "yaml_sha256"),
+    [
+        ("2020-01-01T00:00:00+00:00", _lf_hash(_YAML)),
+        (None, _lf_hash("name: robustness_gate_test_strat\nentry: changed\n")),
+    ],
+    ids=["stale_receipt", "yaml_hash_mismatch"],
+)
+async def test_save_proceeds_unvalidated_when_receipt_is_stale_or_unbound(
+    tmp_path, _isolated_results_dir, generated_at, yaml_sha256
+):
+    storage, conn, strat_id = await _make_storage_with_strategy(_YAML)
+    _write_receipt(
+        _isolated_results_dir,
+        "robustness_gate_test_strat",
+        verdict="REJECT",
+        generated_at=generated_at,
+        yaml_sha256=yaml_sha256,
+    )
+    app = _make_app(storage, str(tmp_path / "strategies"))
+    try:
+        client = TestClient(app, raise_server_exceptions=False)
+        resp = client.post(f"/api/generator/strategies/{strat_id}/save")
+        assert resp.status_code == 200, resp.text
+        body = resp.json()
+        assert body["status"] == "saved"
+        assert body["robustness"] == "unvalidated"
+        assert body["robustness_reason"] == "stale_or_unbound"
     finally:
         await conn.close()
 
@@ -279,6 +314,7 @@ async def test_save_allowed_and_validated_on_robust_verdict(tmp_path, _isolated_
         body = resp.json()
         assert body["status"] == "saved"
         assert body["robustness"] == "validated"
+        assert "robustness_reason" not in body
     finally:
         await conn.close()
 
@@ -377,7 +413,9 @@ async def test_save_rejected_422_when_db_yaml_content_itself_contains_crlf(
 
 
 @pytest.mark.asyncio
-async def test_save_proceeds_unvalidated_when_gate_module_unimportable(tmp_path, _isolated_results_dir):
+async def test_save_proceeds_unvalidated_when_gate_module_unimportable(
+    tmp_path, _isolated_results_dir, caplog
+):
     """Even with a fresh receipt that WOULD otherwise 422-reject, an
     unimportable gate module must never hard-fail the route -- it is treated
     as the same 'no evidence available' class as absence."""
@@ -385,6 +423,7 @@ async def test_save_proceeds_unvalidated_when_gate_module_unimportable(tmp_path,
     stem = "robustness_gate_test_strat"
     _write_receipt(_isolated_results_dir, stem, verdict="REJECT", yaml_sha256=_lf_hash(_YAML))
     app = _make_app(storage, str(tmp_path / "strategies"))
+    caplog.clear()
 
     import sys
 
@@ -394,7 +433,11 @@ async def test_save_proceeds_unvalidated_when_gate_module_unimportable(tmp_path,
             client = TestClient(app, raise_server_exceptions=False)
             resp = client.post(f"/api/generator/strategies/{strat_id}/save")
         assert resp.status_code == 200, resp.text
-        assert resp.json()["robustness"] == "unvalidated"
+        body = resp.json()
+        assert body["robustness"] == "unvalidated"
+        assert body["robustness_reason"] == "gate_unavailable"
+        assert any(record.levelno == logging.ERROR for record in caplog.records), caplog.text
+        assert not any(record.levelno == logging.WARNING for record in caplog.records), caplog.text
     finally:
         if original is not None:
             sys.modules["backend_nautilus.live.robustness_gate"] = original

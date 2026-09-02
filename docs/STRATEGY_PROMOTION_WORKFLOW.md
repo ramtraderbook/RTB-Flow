@@ -309,11 +309,15 @@ promote → save → sweep 2b/2c → paper ladder:
   INCONCLUSIVE always; CAUTION unless `ROBUSTNESS_GATE_ACCEPT_CAUTION=1`) →
   the save is HARD-BLOCKED with `422 PROMOTION_ROBUSTNESS_REJECTED`.
 - Absence, staleness, or a hash-mismatched receipt (the NORMAL pre-sweep
-  state) → the save proceeds; the response carries `"robustness":
-  "unvalidated"` and a warning is logged. `record_fresh_promotion` and
-  `_classify_result` remain untouched.
+  state) → the save proceeds. The response preserves `"robustness":
+  "unvalidated"` and adds `"robustness_reason"`: `"no_receipt"` when no
+  receipt/evidence exists, or `"stale_or_unbound"` when evidence exists but
+  is stale or does not bind to the YAML. These cases log WARNING.
+  `ImportError` from the gate also proceeds with `"robustness":
+  "unvalidated"` and `"robustness_reason": "gate_unavailable"`, but logs
+  ERROR. `record_fresh_promotion` and `_classify_result` remain untouched.
 - An acceptable (ROBUST, or accepted CAUTION) receipt → the save proceeds
-  with `"robustness": "validated"`.
+  with `"robustness": "validated"` and omits `"robustness_reason"`.
 - No server-side escape hatch. `scripts/run_live_nautilus.py` remains the
   sole fail-closed authority for the paper/testnet-exec lanes — this route
   wiring is defense-in-depth, not a replacement.

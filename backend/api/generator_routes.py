@@ -1778,6 +1778,7 @@ async def save_strategy_to_production(strategy_id: int) -> dict:
     # Decision #8 (ROBUSTNESS_GATE_ACCEPT_CAUTION is a verdict-policy knob
     # honored via the shared resolver, not a bypass).
     robustness_status = "unvalidated"
+    robustness_reason: str | None = None
     if row is not None:
         yaml_content_for_gate = row.get("yaml_content") or ""
         strategy_name_for_gate = row.get("strategy_name") or ""
@@ -1788,7 +1789,8 @@ async def save_strategy_to_production(strategy_id: int) -> dict:
                 check_robustness_receipt,
             )
         except ImportError:
-            logger.warning(
+            robustness_reason = "gate_unavailable"
+            logger.error(
                 "Gate 6C robustness-receipt check unavailable (backend_nautilus not "
                 "importable) for strategy %d — proceeding with robustness='unvalidated'.",
                 strategy_id,
@@ -1808,6 +1810,9 @@ async def save_strategy_to_production(strategy_id: int) -> dict:
             _lf_hash = hashlib.sha256(yaml_content_for_gate.encode("utf-8")).hexdigest()
             _disk_form = yaml_content_for_gate.replace("\n", os.linesep)
             _crlf_hash = hashlib.sha256(_disk_form.encode("utf-8")).hexdigest()
+            has_receipt_evidence = any(
+                _RESULTS_DIR.glob(f"scenarios_{receipt_stem}_*/scenarios.json")
+            )
             try:
                 check_robustness_receipt(
                     receipt_stem,
@@ -1839,11 +1844,14 @@ async def save_strategy_to_production(strategy_id: int) -> dict:
                 # state. The launcher remains the fail-closed authority for
                 # paper/testnet-exec; defer here rather than deadlocking the
                 # documented promote -> save -> sweep -> paper ladder.
+                robustness_reason = (
+                    "stale_or_unbound" if has_receipt_evidence else "no_receipt"
+                )
                 logger.warning(
                     "Gate 6C: no current, acceptable Fase C stress-scenario receipt "
                     "found for strategy %d ('%s') — proceeding with "
-                    "robustness='unvalidated'. %s",
-                    strategy_id, receipt_stem, exc.message,
+                    "robustness='unvalidated' (%s). %s",
+                    strategy_id, receipt_stem, robustness_reason, exc.message,
                 )
             else:
                 robustness_status = "validated"
@@ -1857,12 +1865,15 @@ async def save_strategy_to_production(strategy_id: int) -> dict:
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"Error al guardar: {exc}")
 
-    return {
+    response = {
         "strategy_id": strategy_id,
         "path": path,
         "status": "saved",
         "robustness": robustness_status,
     }
+    if robustness_reason is not None:
+        response["robustness_reason"] = robustness_reason
+    return response
 
 
 @router.post("/strategies/{strategy_id}/promote")
