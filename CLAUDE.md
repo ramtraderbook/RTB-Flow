@@ -36,6 +36,7 @@ AI Analysis Engine (default `claude-sonnet-5`, selector de 8 modelos vía OpenCo
 - Las estrategias YAML (Paso 7) se diseñan primero para scalping (5m) e intradía (15m/1h). Swing es baja prioridad.
 - **El edge se valida en dos pasos (motor Nautilus):** primero se FILTRAN candidatos con el modo **Cribado** (cache, rápido, solo "¿genera señales?") y luego se CONFIRMA el PnL de los finalistas con **Replay Nautilus** (fills del `SimulatedExchange`, fiel a paper/real). Ver "Terminología canónica de backtesting".
 - DepthRecorder 30s/SQLite sirve al Módulo AI y monitoreo live. **Si está caído, el Módulo AI pierde su fuente PRIMARIA de niveles DOM** (muros persistentes) y degrada a Volume Profile/VWAP/price levels — lo declara en el prompt y en `confidence_metadata.persistent_depth`, nunca lo sustituye en silencio con el snapshot instantáneo. (DepthHFRecorder 1s/Parquet es del motor Legacy; el Módulo 3.2 Depth está portado a Nautilus SOLO como DOM/WALLS/STACKING/EXHAUSTION, SCREENING-tier — el resto, en `docs/BACKTEST_INDICATOR_TIERS.md`, sigue siendo deuda técnica.)
+- **STOP obligatorio antes de tocar la superficie hasheada del cache Cribado.** Cualquier edición a los archivos listados en "Superficie de invalidación del cache Cribado" (más abajo) cambia el `code_hash` e **invalida TODO el cache construido**: los días ya cacheados se vuelven simultáneamente STALE e invisibles para el skip-guard, y hay que reconstruirlos desde cero (horas de cómputo). Antes de editar cualquiera de esos archivos, **PARAR y pedir autorización explícita al owner**, informando qué se va a tocar y cuántos días de cache se van a perder. No es una recomendación: es un gate.
 - **Nunca** agregar `Co-Authored-By` ni atribución AI en commits. Conventional commits únicamente.
 - **Nunca** hacer build después de cambios.
 - **Nunca** usar `cat`/`grep`/`find`/`sed`/`ls`. Usar `bat`/`rg`/`fd`/`sd`/`eza` (instalar via brew si falta).
@@ -554,6 +555,113 @@ El motor Nautilus es **UN solo motor** con **3 modos** (ver "Terminología canó
 > **Modos legacy `fast`/`precise`/`full`** (motor `backend/`, `run_backtest.py`) están **en retiro**. No usar para estrategias nuevas. Solo referencia histórica / componentes legacy.
 
 **Logs en backtest:** `signal=HOLD` → DEBUG (silencioso). `signal=LONG/SHORT` → INFO. Live mode → INFO siempre.
+
+---
+
+## Superficie de invalidación del cache Cribado (code_hash) — GATE DE AUTORIZACIÓN
+
+> ⛔ **Editar cualquier archivo de esta lista invalida TODO el cache Cribado ya construido.**
+> El skip-guard de `build_cache_nautilus.py` busca por clave canónica que **incluye el
+> `code_hash`**: si el hash cambia, los días ya cacheados quedan **STALE e invisibles a la
+> vez** — no se reusan y hay que reconstruirlos. Un rebuild son **horas** de cómputo
+> (referencia medida: 181 días tardaron ~39 h y pesaron 7,06 GB).
+>
+> **Regla operativa (no negociable):** antes de editar cualquiera de estos archivos, **PARAR
+> y pedir autorización explícita al owner**, diciendo qué archivo se toca y cuántos días de
+> cache se pierden. Vale para agentes y para humanos. Si hay un build EN CURSO, la respuesta
+> por default es NO: esperar a que termine.
+
+Fuente de verdad: `_HASHED_INDICATOR_DIRS` / `_HASHED_SPECIFIC_FILES` y
+`_compute_hash_for_backend_nautilus()` en `backend_nautilus/backtest/cache.py`.
+**Si esa lista cambia, actualizar esta sección.**
+
+### ⛔ Invalida el cache
+
+**Directorios completos** (walkeados con `rglob('*.py')`):
+
+```
+backend_nautilus/indicators/general/
+backend_nautilus/indicators/orderflow/
+backend_nautilus/indicators/technical/
+```
+
+**Archivos individuales** (`_HASHED_SPECIFIC_FILES`, 12):
+
+```
+backend_nautilus/backtest/bar_snapshot_actor.py
+backend_nautilus/backtest/engine_runner.py
+backend_nautilus/backtest/actor_planner.py
+backend_nautilus/backtest/cache_build_core.py
+backend_nautilus/backtest/data_loader.py
+backend_nautilus/registry/adapter.py
+backend_nautilus/data/catalog_helpers.py
+backend_nautilus/data/klines.py
+backend_nautilus/data/klines_1d.py
+backend_nautilus/data/oi_lookup.py
+backend_nautilus/indicators/base_accumulator_actor.py
+backend_nautilus/indicators/errors.py
+```
+
+**Más dos palancas menos obvias:**
+
+- `CACHE_SCHEMA_VERSION` en `backend_nautilus/backtest/cache.py` — palanca humana para
+  cambios de forma de schema DENTRO de `cache.py` que ningún archivo hasheado cubre.
+- ⚠️ **`backend_nautilus/backtest/config.py` — TRAMPA.** El hash de config es
+  **blacklist-based y fail-CLOSED**: se hashea **todo** campo anotado de `BacktestConfig`
+  **excepto** los de `_CACHE_EXECUTION_ONLY_CONFIG_FIELDS` (`execution_mode`,
+  `native_bracket_exits`, `maker_fee`/`taker_fee`, `slippage_pct`, `leverage`,
+  `sizing_mode_override`, `initial_capital`, `date_from`/`date_to`, …).
+  ⇒ **Agregar un campo NUEVO a `BacktestConfig` invalida el cache por default.** Es
+  fail-closed a propósito (prefiere un rebuild inútil antes que un cache silenciosamente
+  podrido), pero hay que saberlo antes de tocarlo.
+
+### ✅ NO invalida el cache — seguro durante un build
+
+```
+backend/                                     ← motor Legacy ENTERO
+frontend/
+docs/  ·  CLAUDE.md  ·  openspec/  ·  .github/
+backend_nautilus/api/  ·  campaign/  ·  analysis/
+backend_nautilus/indicators/depth/           ← NO está en _HASHED_INDICATOR_DIRS
+backend_nautilus/backtest/simulator.py       ← excluido a propósito
+backend_nautilus/backtest/metrics.py         ← excluido a propósito
+backend_nautilus/backtest/nautilus_cache.py  ← exclusión ADR-4 (test negativo
+                                                test_code_hash_coverage.py:112-133)
+```
+
+`simulator.py` y `metrics.py` están excluidos porque actúan sobre **fills/PnL
+post-evaluación**, no sobre el stream de registry que el cache snapshotea.
+
+`indicators/depth/` no está hasheado porque `DepthSnapshotActor` es **additive/gated** y no
+forma parte de `FULL_ACTOR_ORDER`. **Pero ojo:** registrar un actor depth NUEVO toca
+`actor_planner.py`, que **sí** está hasheado.
+
+### Verificar el hash y la cobertura antes/después
+
+```bash
+.venv-nautilus/Scripts/python.exe -B -c "from backend_nautilus.backtest.cache import _compute_hash_for_backend_nautilus; print(_compute_hash_for_backend_nautilus())"
+
+.venv-nautilus/Scripts/python.exe -B -c "from backend_nautilus.backtest.cache import check_nautilus_cache_coverage; r=check_nautilus_cache_coverage('YYYY-MM-DD','YYYY-MM-DD'); print(r.resolved_context.code_hash); print(r.uncovered_dates)"
+```
+
+Si el `code_hash` cambió y no lo esperabas, alguien tocó la superficie de arriba.
+
+### Warmup: el chunk 0 arranca FRÍO por diseño
+
+`chunk_with_warmup()` (`cache_build_core.py`) **no** inyecta warmup al chunk 0 —
+`--warmup-before-from` default `0`. Con `--warmup-days 60` (default, ADR-0012), en una
+ventana corta eso deja los indicadores de alto TF en `None` durante todo el primer chunk.
+Para una ventana de pocas decenas de días, construir con:
+
+```bash
+--chunk-days 60 --warmup-before-from 60
+```
+
+Requiere aggTrades disponibles para los 60 días previos a `--from`. El cold start **no es
+silencioso**: ADR-0012 eligió gate de convergencia a nivel actor, así que los actores emiten
+`None` hasta converger (honesto), no un valor sesgado. Ver
+`docs/ADR/ADR-0012-highTF-cache-convergence-mask.md` para las 10 keys que quedan
+enmascaradas **sin importar el warmup**.
 
 ---
 
