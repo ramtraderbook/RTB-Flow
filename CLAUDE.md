@@ -249,7 +249,7 @@ RTB-Flow-v1.0/
 
 **Historical cache evidence (recorded 2026-08-16; not current-state evidence):** the completed build record covers **181/181 days** from **2026-01-01 through 2026-06-30**, with 327,890,966 source ticks and `code_hash=bbd2bf3d1d5e3d20`. This is retained as historical evidence in Engram observation `#4387`; it does not prove that those artifacts are still present or valid in the current checkout.
 
-**Current local state (audited 2026-09-02):** a non-mutating filesystem audit found **0 files** under `data/nautilus_indicator_cache/btcusdt_precise/`; neither `cache_build_report.json` nor `cache_status.json` was present. This is a point-in-time observation while a cache build may be running, not proof that no build is active or that later artifacts do not exist. Never hardcode the historical hash or coverage as the current state. Discover them from the checkout and cache content:
+**Current local state (audited 2026-09-02):** a non-mutating filesystem audit found **4 stale-window artifacts** under `data/nautilus_indicator_cache/btcusdt_precise/` (2026-01-01..2026-01-04, `code_hash=d3697f55891fac28`) and **0 days covered** for the useful 2026-07-25..2026-09-01 window; neither `cache_build_report.json` nor `cache_status.json` was present. This is a point-in-time observation while a cache build may be running, not proof that no build is active or that later artifacts do not exist. Never hardcode the historical hash or coverage as the current state. Discover them from the checkout and cache content:
 
 ```bash
 python -B -c "from backend_nautilus.backtest.cache import _compute_hash_for_backend_nautilus; print(_compute_hash_for_backend_nautilus())"
