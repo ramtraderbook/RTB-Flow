@@ -38,6 +38,8 @@ import argparse
 import json
 import re
 import subprocess
+
+CREATE_NO_WINDOW = 0x08000000  # evita que cada sonda abra una consola en Windows
 import sys
 import urllib.error
 import urllib.request
@@ -280,6 +282,7 @@ def process_metrics():
             ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps],
             capture_output=True, text=True, encoding="utf-8", errors="replace",
             timeout=45,
+            creationflags=CREATE_NO_WINDOW,
         )
         if r.returncode != 0:
             return {"error": f"powershell rc={r.returncode}: "
