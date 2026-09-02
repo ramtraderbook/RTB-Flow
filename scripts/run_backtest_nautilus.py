@@ -822,6 +822,45 @@ def _apply_parity_report_override(
         metrics["parity_report"]["classification"] = "infrastructure_blocked"
 
 
+def _coverage_validation_status(
+    strategy_validation_status: str,
+    historical_feed_coverage: dict,
+    *,
+    liquidations_required: bool,
+) -> str:
+    """Reuse the existing WARNING → EXPERIMENTAL seam for raw-feed gaps."""
+    feeds = historical_feed_coverage["feeds"]
+    if feeds["oi_history"]["missing_dates"]:
+        return "WARNING"
+    if liquidations_required and feeds["liquidations"]["missing_dates"]:
+        return "WARNING"
+    return strategy_validation_status
+
+
+def _print_historical_feed_coverage_warning(
+    historical_feed_coverage: dict, *, liquidations_required: bool
+) -> None:
+    """Print the fresh-replay preflight disclosure for incomplete auxiliary feeds."""
+    feeds = historical_feed_coverage["feeds"]
+    requested = len(historical_feed_coverage["requested_dates"])
+    oi_missing = len(feeds["oi_history"]["missing_dates"])
+    liq_missing = len(feeds["liquidations"]["missing_dates"])
+    if not (oi_missing or liq_missing):
+        return
+    print(
+        "[HISTORICAL FEED COVERAGE WARNING] "
+        f"oi_history missing {oi_missing}/{requested}; "
+        f"liquidations missing {liq_missing}/{requested}. "
+        "Missing OI prevents VALIDATED; "
+        + (
+            "liq_* is required, so missing liquidations prevent VALIDATED."
+            if liquidations_required
+            else "liq_* is not required, so liquidation gaps are disclosure-only."
+        ),
+        file=sys.stderr,
+    )
+
+
 def _annotate_result_class(
     metrics: dict,
     *,
@@ -2817,6 +2856,27 @@ def main() -> None:
         sys.exit(1)
 
     # ── Check data availability ────────────────────────────────────────────────
+    # Filename-only raw-feed preflight applies only to fresh replay: cache
+    # screening cannot consume these raw auxiliary feeds.
+    if not args.use_nautilus_cache:
+        from backend_nautilus.backtest.data_coverage import historical_feed_coverage
+
+        _historical_feed_coverage = historical_feed_coverage(
+            args.data_dir, args.symbol, args.date_from, args.date_to
+        )
+        _liquidations_required = any(
+            ref.key.startswith("liq_") for ref in plan.indicator_refs
+        )
+        _print_historical_feed_coverage_warning(
+            _historical_feed_coverage,
+            liquidations_required=_liquidations_required,
+        )
+        _coverage_validation = _coverage_validation_status(
+            plan.validation_status,
+            _historical_feed_coverage,
+            liquidations_required=_liquidations_required,
+        )
+
     _days_requested_total = len(days)  # FIX #2: snapshot before filtering
     missing = _check_data_available(args.data_dir, args.symbol, days)
     if missing:
@@ -3736,6 +3796,9 @@ def main() -> None:
     )
     metrics["indicator_coverage"] = coverage
     metrics["validation_status"] = plan.validation_status
+    metrics["historical_feed_coverage"] = _historical_feed_coverage
+    metrics["historical_feed_coverage_validation_status"] = _coverage_validation
+    metrics["liquidations_required"] = _liquidations_required
     metrics["is_promotable"] = plan.is_promotable
     # FIX #2: honest coverage — requested vs. actually replayed days.
     metrics["days_requested"] = _days_requested_total
@@ -3754,7 +3817,7 @@ def main() -> None:
         used_cache=False,
         cache_source="none",
         gate_status=native_gate_status,
-        validation_status=plan.validation_status,
+        validation_status=_coverage_validation,
         days_missing=_days_missing_list,
         max_ticks=args.max_ticks,
         is_promotable=plan.is_promotable,
