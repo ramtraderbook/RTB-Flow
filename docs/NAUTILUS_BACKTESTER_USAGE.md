@@ -120,6 +120,42 @@ Check data availability:
 .venv-nautilus/Scripts/python.exe scripts/run_backtest_nautilus.py --info
 ```
 
+### Historical feeds are independent windows
+
+Having `aggTrades` for a requested day proves only that Replay Nautilus can
+start. It does **not** prove that auxiliary feeds cover the same day. Missing
+auxiliary data degrades its indicators to `None`; in particular, missing OI
+also removes the OI input used by Market Mode to detect `TRANSITION`.
+
+Local coverage audited on 2026-09-02, before the aggTrades backfill:
+
+| Feed | Range observed on disk | Replay consequence outside that range |
+|---|---|---|
+| `aggTrades` | 2026-01-01 → 2026-03-19 | Fresh replay cannot run without the requested daily tick files. |
+| `oi_history` | 2026-07-25 → 2026-09-01 | `oi_*` publishes `None`; Market Mode loses its OI transition evidence. |
+| `liquidations` | 2026-08-26 → 2026-09-02 | `liq_*` publishes `None`. |
+| `depth_snapshots` | 2026-03-19 → 2026-09-02, with a 2026-07-10 → 2026-08-21 gap | Bucketed depth indicators are unavailable or incomplete. |
+| `depth_l2_raw` | Partial days between 2026-07-08 and 2026-09-02 | The experimental L2 sensitivity lane cannot infer missing segments; gap handling remains fail-closed. |
+| `klines_1m` | 2020-01-01 → 2026-09-01 | Actor warmup is under-seeded where klines are absent. |
+
+There was **no day with aggTrades + OI + liquidations simultaneously** in
+that snapshot. The corrective aggTrades backfill is 2026-03-20 → 2026-09-01;
+once verified, the first three-feed overlap is expected to be
+2026-08-26 → 2026-09-01. Do not claim OI-aware validation before checking the
+actual files: Binance's OI endpoint retains only roughly 30 days, so the
+missing January–March 2026 OI is not recoverable from Binance now.
+
+Fresh Replay Nautilus now performs a filename-only preflight for these three
+raw feeds and writes `historical_feed_coverage` to `metrics.json` (requested,
+present, missing, and three-way-overlap dates). Partial or absent auxiliary
+coverage prints a loud warning. Any missing OI day makes the result
+`EXPERIMENTAL`; missing liquidation days do so only when the loaded strategy
+references `liq_*`, otherwise they remain disclosure-only.
+
+Canonical runtime data belongs under `data/btcusdt/<feed>/`. Files under
+`backend_nautilus/tests/fixtures/` and `data/live_capture/<SESSION>/` are
+isolated evidence/fixtures and must not be merged into canonical history.
+
 ---
 
 ## CLI Arguments
