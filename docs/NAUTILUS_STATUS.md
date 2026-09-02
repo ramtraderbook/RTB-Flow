@@ -261,7 +261,9 @@ Se considera completa SOLO cuando TODO esto es verdad:
 | Scope | Propósito | Semántica de bloqueo | Estado |
 |-------|-----------|----------------------|--------|
 | `pr` | Blocker rápido sobre cobertura fixture-safe | Hard-block en fallos de gate seleccionados | Activo |
-| `nightly` | Suma characterization 3 días × 2 estrategias + reporte JSON | Hard-block en paridad estructural; divergencia de PnL es diagnóstico | Activo (verificación amplia 3.4 pendiente) |
+| `nightly` | Suma characterization 3 días × 2 estrategias + reporte JSON | Hard-block en paridad estructural; divergencia de PnL es diagnóstico | **Huérfano:** workflow manual, sin scheduler ni runner asignado |
+
+> **Política operativa (decisión del owner, 2026-09-02):** `.github/workflows/fidelity-gates-nightly.yml` conserva únicamente `workflow_dispatch: {}` desde el retiro de GitHub Actions. Nadie ejecuta automáticamente el scope `nightly` ni el suite completo de `backend_nautilus/tests` (5.987 tests). El owner acepta explícitamente el gate local de PR como la cobertura efectiva; no se crea un carril nightly local por ahora. El workflow manual queda como referencia/invocación ad hoc, no como garantía programada.
 
 **Hard-blocking vs diagnóstico:**
 - **Paridad estructural** (trade-count, secuencia de dirección, orden de timestamps, exit-reason mapeado) → **hard-blocking.**
