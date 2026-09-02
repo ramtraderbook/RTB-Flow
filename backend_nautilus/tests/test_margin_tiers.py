@@ -237,25 +237,34 @@ def test_solve_liquidation_price_raises_when_best_never_populated(monkeypatch):
         )
 
 
-# ── A1: ma-continuity invariant on the SEED table (regression pin) ─────────
+# ── Live-verified Binance schedule regression pin ──────────────────────────
 
 
-def test_seed_table_tiers_8_10_ma_satisfy_continuity_invariant():
-    """The tier 8-10 `ma` values were data-entry bugs (continuity-inconsistent)
-    prior to this fix; this pins the corrected values so a future edit that
-    reintroduces the bug fails loudly at load time (via `_validate_table`,
-    not just here)."""
+def test_live_verified_btcusdt_schedule_and_continuity():
     table = margin_tiers.get_table()
-    by_notional = {b.max_notional: b for b in table.brackets}
-    assert by_notional[480_000_000.0].ma == pytest.approx(12_098_050.0)
-    assert by_notional[600_000_000.0].ma == pytest.approx(60_098_050.0)
-    assert by_notional[800_000_000.0].ma == pytest.approx(210_098_050.0)
-
-
-def test_seed_table_version_bumped_and_provenance_disclosed():
-    table = margin_tiers.get_table()
-    assert table.version == "2"
-    assert table.verify_against_live_binance is True
+    assert table.version == "3"
+    assert table.source_url == (
+        "https://www.binance.com/en/futures/trading-parameters/perpetual/leverage-margin"
+    )
+    assert table.retrieved_date == "2026-09-02"
+    assert table.verify_against_live_binance is False
+    assert [(b.max_notional, b.mmr, b.ma) for b in table.brackets] == [
+        (300_000.0, 0.004, 0.0),
+        (800_000.0, 0.005, 300.0),
+        (3_000_000.0, 0.0065, 1_500.0),
+        (12_000_000.0, 0.01, 12_000.0),
+        (70_000_000.0, 0.02, 132_000.0),
+        (100_000_000.0, 0.025, 482_000.0),
+        (230_000_000.0, 0.05, 2_982_000.0),
+        (480_000_000.0, 0.1, 14_482_000.0),
+        (600_000_000.0, 0.125, 26_482_000.0),
+        (800_000_000.0, 0.15, 41_482_000.0),
+        (1_200_000_000.0, 0.25, 121_482_000.0),
+        (1_800_000_000.0, 0.5, 421_482_000.0),
+    ]
+    for previous, current in zip(table.brackets, table.brackets[1:]):
+        expected_ma = previous.ma + (current.mmr - previous.mmr) * previous.max_notional
+        assert current.ma == pytest.approx(expected_ma)
 
 
 # ── A2: schema + sanity validation raises MarginTableError ─────────────────

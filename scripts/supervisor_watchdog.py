@@ -119,6 +119,9 @@ INDETERMINATE_ESCALATE_AFTER = 5
 INDETERMINATE_COUNT_PATH = LOGS_DIR / "watchdog_indeterminate.count"
 DETACHED_PROCESS = 0x00000008  # mismo recipe que cmd_start --daemon
 CREATE_NEW_PROCESS_GROUP = 0x00000200
+# Sin esto, cada sonda tasklist (cada _HEALTH_INTERVAL_S) abre una consola
+# nueva, porque el watchdog corre DETACHED y no tiene consola propia.
+CREATE_NO_WINDOW = 0x08000000
 
 # W5: sentinel para "el state file EXISTE pero no se pudo leer/parsear".
 # Distinto de None (= no existe → primer arranque genuino): un archivo presente
@@ -216,6 +219,7 @@ def _pid_liveness_probe(pid: int) -> tuple[bool | None, str | None]:
             ["tasklist", "/FI", f"PID eq {pid}", "/NH", "/FO", "CSV"],
             capture_output=True, timeout=10,
             encoding="oem", errors="replace",
+            creationflags=CREATE_NO_WINDOW,
         )
     except Exception as exc:
         logger.warning("tasklist falló para PID %d: %s — liveness indeterminada", pid, exc)

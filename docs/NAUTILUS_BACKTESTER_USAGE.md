@@ -257,10 +257,11 @@ Key report fields:
   a native run (was previously hardcoded `False`).
 
 The MMR tier table (`backend_nautilus/backtest/data/binance_btcusdt_usdtm_mmr.json`)
-is a versioned, auditable seed of Binance's published BTCUSDT USDT-M
-schedule — **verify it against the live Binance schedule before trusting
-results on high-leverage or large-notional runs** (the file is flagged
-`_verify_against_live_binance: true` until an owner confirms it). Scope:
+is a versioned, auditable copy of Binance's published BTCUSDT USDT-M
+schedule — **was live-verified on 2026-09-02 (Rules Last Update Time:
+2025/08/18 23:36); Binance can revise tiers, so recheck before trusting
+high-leverage or large-notional results** (the file is flagged
+`_verify_against_live_binance: false` following that verification). Scope:
 native lane (`nautilus_trade_fill`) only; the compat lane (`TradeSimulator`)
 has no halt yet (separate fast-follow, see the design's "Parity" section for
 the wide-excursion parity-fixture exclusion note — now enforced
@@ -286,20 +287,20 @@ fills WORSE than the computed `liq` price (queue/impact through the book
 during a cascade) and Binance charges a separate, typically higher
 liquidation-clearance fee (see the fee disclosure just above) — so both the
 fill price AND the cost model are optimistic on a liquidation exit, compounding
-in the same direction. Stacks with the MMR-table caveat below: an unverified
-`liq` price feeding an exempt, best-case fill is a double source of
+in the same direction. Stacks with the MMR-table caveat below: a stale
+`liq` price feeding an exempt, best-case fill remains a source of
 optimism for any run where `liquidation_halts > 0`.
 
 **OWNER-TASK checklist before trusting liquidation-influenced results at
 high leverage / large notional:**
 
-- [ ] Verify `backend_nautilus/backtest/data/binance_btcusdt_usdtm_mmr.json`
-  against the live Binance USDT-M maintenance-margin tier schedule and flip
-  `_verify_against_live_binance` to `false` once confirmed (constructor param
-  `MarginTiers(verify_against_live_binance=...)`).
+- [ ] Recheck `backend_nautilus/backtest/data/binance_btcusdt_usdtm_mmr.json`
+  against the live Binance USDT-M maintenance-margin tier schedule. The
+  committed table was live-verified on 2026-09-02 against rules timestamped
+  2025/08/18 23:36; Binance can revise tiers.
 - [ ] Do not promote a strategy off a run with `liquidation_halts > 0` until
-  the MMR table is verified — an unverified `liq` price directly drives the
-  force-close price used above.
+  the current Binance MMR schedule matches the committed table; it directly
+  drives the force-close price used above.
 
 ---
 

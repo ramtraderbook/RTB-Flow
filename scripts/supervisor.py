@@ -256,6 +256,10 @@ WRITER_MARKER_CORRUPT_GRACE_S = 5.0   # preserve fresh partial marker writes
 # Windows process creation flags
 DETACHED_PROCESS = 0x00000008
 CREATE_NEW_PROCESS_GROUP = 0x00000200
+# Sin este flag, un padre DETACHED (el supervisor --daemon no tiene consola)
+# hace que Windows asigne una consola NUEVA a cada hijo. Con 124 reinicios
+# historicos eso deja 124 ventanas abiertas. Los logs ya van a archivo.
+CREATE_NO_WINDOW = 0x08000000
 
 # ── File handles de procesos hijos (para evitar leaks en reinicios) ─────────
 # Cada vez que se lanza uvicorn o npm, el handle anterior se cierra primero.
@@ -776,6 +780,7 @@ def _pid_liveness(pid: int) -> bool | None:
         result = subprocess.run(
             ["tasklist", "/FI", f"PID eq {pid}", "/NH", "/FO", "CSV"],
             capture_output=True, timeout=10,
+            creationflags=CREATE_NO_WINDOW,
             # Decodificación explícita del codepage OEM de consola (W1).
             encoding="oem", errors="replace",
         )
@@ -842,6 +847,7 @@ def _kill_pid(pid: int, tree: bool = False) -> None:
         subprocess.run(
             cmd,
             capture_output=True, timeout=10,
+            creationflags=CREATE_NO_WINDOW,
         )
     except Exception as exc:
         logger.debug("taskkill falló para PID %d: %s", pid, exc)
@@ -885,6 +891,7 @@ def _get_process_info(pid: int) -> dict | None:
             capture_output=True,
             text=True,
             timeout=15,
+            creationflags=CREATE_NO_WINDOW,
         )
         out = (result.stdout or "").strip()
         if not out:
@@ -1327,6 +1334,7 @@ def _find_rtb_backend_pids(exclude_pid: int | None = None) -> list[int]:
             text=True,
             timeout=20,
             env=ps_env,
+            creationflags=CREATE_NO_WINDOW,
         )
         out = (result.stdout or "").strip()
         if not out:
@@ -1414,6 +1422,7 @@ def _netstat_pid_for_port(port: int) -> int | None:
     result = subprocess.run(
         ["netstat", "-ano"],
         capture_output=True, text=True, timeout=15,
+        creationflags=CREATE_NO_WINDOW,
     )
     if result.returncode != 0:
         raise RuntimeError(f"netstat rc={result.returncode}: {result.stderr.strip()[:200]}")
@@ -1918,6 +1927,7 @@ def _start_uvicorn(
         stdout=_backend_log_handle,
         stderr=_backend_log_handle,
         env=child_env,
+        creationflags=CREATE_NO_WINDOW,
     )
     return proc
 
@@ -1951,6 +1961,7 @@ def _start_frontend() -> subprocess.Popen | None:
             stdout=_frontend_log_handle,
             stderr=_frontend_log_handle,
             shell=True,  # necesario en Windows: npm es un .cmd, no un ejecutable
+            creationflags=CREATE_NO_WINDOW,
         )
         return proc
     except Exception as exc:
@@ -3611,6 +3622,7 @@ def _get_process_rss_mb(pid: int) -> float | None:
              "if ($p) {$p.WorkingSet64}"],
             capture_output=True, text=True, encoding="utf-8", errors="replace",
             timeout=10,
+            creationflags=CREATE_NO_WINDOW,
         )
         out = (r.stdout or "").strip()
         if not out:
