@@ -421,6 +421,9 @@ pytest
 # Tests del motor Nautilus CANÓNICO (requiere su venv)
 .venv-nautilus/Scripts/python.exe -m pytest backend_nautilus/tests
 
+# Suite Nautilus completa local (guard contra build de cache activo)
+.venv-nautilus/Scripts/python.exe scripts/run_full_nautilus_suite.py
+
 # Tests del LLM Generator (carpeta tests/ raíz, FUERA del scope default)
 pytest tests
 
@@ -430,6 +433,17 @@ cd frontend && npm run test:watch # watch mode (re-corre al cambiar)
 ```
 
 **OJO:** `pytest.ini` tiene `testpaths = backend/tests`: un `pytest` solo ejecuta el suite del backend Legacy. No ejecuta `backend_nautilus/tests` ni la carpeta `tests/` raíz del LLM Generator. El motor Nautilus es CANÓNICO y su suite debe correrse explícitamente con `.venv-nautilus/Scripts/python.exe`; usar el Python del sistema provoca errores de colección por dependencias ausentes. Si modificás Nautilus o el LLM Generator, corré además su comando específico.
+
+**Suite completa Nautilus local:** `scripts/run_full_nautilus_suite.py` resuelve el repo desde `__file__`, ejecuta exactamente `.venv-nautilus/Scripts/python.exe -u -m pytest backend_nautilus/tests` y deja el estado de una línea en `logs/full_suite_status.txt`; su salida completa queda en `logs/full_suite_YYYYMMDD_HHMMSS.log`. Se implementó en Python porque la detección de procesos, captura directa del exit code, parsing del resumen y rotación de logs son preocupaciones cruzadas testeables sin depender de shell. Antes de lanzar pytest, el runner bloquea de forma fail-closed si detecta `python.exe`/`pythonw.exe` ejecutando `build_cache_nautilus.py`; si la inspección es incierta, registra `SKIPPED` y no lanza la suite. Los tests del runner escriben con `tmp_path`, pero algunos tests Nautilus leen datos/cache del repo: no existe aislamiento universal.
+
+**Programación local (Windows):** la cobertura amplia vive en una tarea diaria local a las 03:00; el runner no registra la tarea:
+
+```bat
+schtasks /Create /TN "RTB-Flow-Nautilus-Full-Suite" /TR "\"C:\Users\Administrator\Desktop\RTB-Flow-v1.0\.venv-nautilus\Scripts\pythonw.exe\" \"C:\Users\Administrator\Desktop\RTB-Flow-v1.0\scripts\run_full_nautilus_suite.py\"" /SC DAILY /ST 03:00 /RL LIMITED /F
+schtasks /Delete /TN "RTB-Flow-Nautilus-Full-Suite" /F
+```
+
+Se usa `pythonw.exe` para que la tarea no abra consola. Los fidelity gates verdes no son evidencia de la suite completa: el scope PR referencia 22 de 487 archivos y deja 465 fuera; nightly referencia 23 de 487 porque agrega `test_native_parity_multiday.py` y deja 464 fuera. La guardia anti-build evita acceso concurrente al cache-build; no convierte en aislados los tests que leen datos/cache del repo.
 
 **Tests del frontend:** archivos `*.test.jsx`/`*.test.js`/`*.test.ts`/`*.test.tsx` junto a sus componentes en `frontend/src/`. Setup global en `frontend/src/test/setup.js`. El conteo real auditado el 2026-09-02 es de **101 archivos de test** bajo `frontend/src/`, cubriendo components, hooks, stores, utils, config y pages; agregar nuevos siguiendo el mismo patrón cuando se toque UI compleja.
 

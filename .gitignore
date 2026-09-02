@@ -24,6 +24,7 @@ logs/*.prof
 logs/profile_*.txt
 logs/ai_last_raw.txt
 logs/supervisor_state.json
+logs/full_suite_status.txt
 data/
 !backend_nautilus/data/
 !backend_nautilus/tests/fixtures/data/

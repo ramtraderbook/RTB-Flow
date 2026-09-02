@@ -254,16 +254,17 @@ Se considera completa SOLO cuando TODO esto es verdad:
 ## 6. Fidelity Gates
 
 **Quick path:**
-1. `python scripts/run_fidelity_gates.py --gate-scope pr` — path rápido, blocker local (GitHub Actions no se usa).
-2. `python scripts/run_fidelity_gates.py --gate-scope nightly` — characterization más lento.
-3. `results/fidelity_gates_summary.json` (resultados) y, en nightly, `results/parity_characterization/<run-date>.json`.
+1. `python scripts/run_fidelity_gates.py --gate-scope pr` — blocker local rápido.
+2. `python scripts/run_fidelity_gates.py --gate-scope nightly` — characterization local más lento.
+3. `.venv-nautilus/Scripts/python.exe scripts/run_full_nautilus_suite.py` — suite completa local; el estado queda en `logs/full_suite_status.txt`.
 
 | Scope | Propósito | Semántica de bloqueo | Estado |
 |-------|-----------|----------------------|--------|
-| `pr` | Blocker rápido sobre cobertura fixture-safe | Hard-block en fallos de gate seleccionados | Activo |
-| `nightly` | Suma characterization 3 días × 2 estrategias + reporte JSON | Hard-block en paridad estructural; divergencia de PnL es diagnóstico | **Huérfano:** workflow manual, sin scheduler ni runner asignado |
+| `pr` | Blocker rápido sobre cobertura fixture-safe | Hard-block en fallos de gate seleccionados | Activo; referencia 22 de 487 archivos (465 fuera) |
+| `nightly` | Suma characterization 3 días × 2 estrategias + reporte JSON | Hard-block en paridad estructural; divergencia de PnL es diagnóstico | Manual-only; referencia 23 de 487 archivos porque agrega `test_native_parity_multiday.py` (464 fuera) |
+| `full-suite` | Ejecución completa de `backend_nautilus/tests` | Resultado del proceso completo, con guard fail-closed contra cache build | Tarea Windows local diaria a las 03:00 |
 
-> **Política operativa (decisión del owner, 2026-09-02):** `.github/workflows/fidelity-gates-nightly.yml` conserva únicamente `workflow_dispatch: {}` desde el retiro de GitHub Actions. Nadie ejecuta automáticamente el scope `nightly` ni el suite completo de `backend_nautilus/tests` (5.987 tests). El owner acepta explícitamente el gate local de PR como la cobertura efectiva; no se crea un carril nightly local por ahora. El workflow manual queda como referencia/invocación ad hoc, no como garantía programada.
+> **Política de cobertura local:** GitHub Actions permanece intencionalmente disabled/manual-only. La cobertura amplia se ejecuta mediante la tarea Windows local diaria que invoca `scripts/run_full_nautilus_suite.py`; el runner no registra la tarea. Los gates verdes de PR o nightly no son evidencia de suite completa. El guard evita lanzar la suite mientras `build_cache_nautilus.py` está activo o cuando la inspección de procesos es indeterminada; algunos tests leen datos/cache del repo, por lo que no se afirma aislamiento universal.
 
 **Hard-blocking vs diagnóstico:**
 - **Paridad estructural** (trade-count, secuencia de dirección, orden de timestamps, exit-reason mapeado) → **hard-blocking.**

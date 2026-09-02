@@ -60,7 +60,10 @@ name: Nautilus Fidelity Gates (Nightly)
 # gates are fixture-backed with NO deselects — if either of THEM skips on
 # this runner for any reason, the job still fails closed exactly as designed.
 
-# Hosted GitHub Actions is retired (no paid minutes). Canonical gate:
+# Hosted GitHub Actions remains intentionally disabled/manual-only (no paid minutes).
+# PR fidelity scope references 22 of 487 files; nightly references 23 because it
+# adds test_native_parity_multiday.py. Broad coverage lives in the local scheduled
+# full-suite task, not in hosted Actions. Canonical manual gate:
 #   python scripts/run_fidelity_gates.py --gate-scope nightly
 on:
   workflow_dispatch: {}
