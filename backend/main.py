@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import collections
+import ipaddress
 import json
 import logging
+import os
 import time
 from contextlib import asynccontextmanager, nullcontext
 from typing import Any
@@ -128,6 +130,22 @@ from backend.utils.logger import get_logger, configure_noisy_loggers
 from backend.utils.write_queue import WriteQueue
 
 logger = get_logger(__name__)
+
+
+def warn_if_live_api_unprotected(host: str, token: str) -> None:
+    """Advierte si la API live queda expuesta sin token de autenticación."""
+    normalized_host = host.strip().lower()
+    try:
+        is_loopback = ipaddress.ip_address(normalized_host).is_loopback
+    except ValueError:
+        is_loopback = normalized_host == "localhost"
+
+    if not is_loopback and not token:
+        logger.warning(
+            "RTB_LIVE_API_TOKEN está vacío y el backend escucha en host no loopback (%s); "
+            "configure el token antes de exponer la API live.",
+            host,
+        )
 
 
 class AppState:
@@ -1478,6 +1496,10 @@ async def lifespan(app: FastAPI):
     """Startup y shutdown de la aplicación."""
     # Silenciar loggers de librerías externas que generan spam
     configure_noisy_loggers()
+    warn_if_live_api_unprotected(
+        settings.backend_host,
+        os.environ.get("RTB_LIVE_API_TOKEN", ""),
+    )
 
     # GIL fairness: por defecto Python switchea threads cada 5ms. En Windows
     # con ProactorEventLoop, esos 5ms son suficientes para que un thread
@@ -1562,7 +1584,6 @@ async def lifespan(app: FastAPI):
     await state.liquidation_recorder.start()
 
     # 4. Paso 4 — Motor de señales
-    import os
     state.signal_engine = SignalEngine(
         state.indicator_registry,
         write_queue=state.write_queue,

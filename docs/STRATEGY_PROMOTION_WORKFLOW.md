@@ -415,6 +415,12 @@ Helper: `scripts/run_wfo_nautilus.py`.
 Nautilus `SimulatedExchange` (same engine as backtest). Then replay the
 captured live ticks back through the backtester and verify structural parity.
 
+**API exposure requirement (paper and testnet):** if `BACKEND_HOST` is not a
+loopback host, configure a non-empty `RTB_LIVE_API_TOKEN` before starting the
+backend. The startup warning is advisory only; the token protects the mutating
+live endpoints when supplied. Keep the backend on loopback when no token is
+configured.
+
 ### Two-supervisor model
 
 Two independent supervisors run concurrently during unattended paper trading:

@@ -311,6 +311,8 @@ MAINNET_EVIDENCE_MAX_AGE_DAYS=30
 # When set, the MUTATING live endpoints (/start /stop /flatten) require the caller
 # to send this token (header X-RTB-Live-Token or Authorization: Bearer). Unset =
 # no auth (backward-compat) — in that case the live API MUST stay bound to loopback.
+# Paper/testnet with BACKEND_HOST outside loopback requires a non-empty token;
+# startup emits an advisory WARNING if it is absent (it does not block startup).
 RTB_LIVE_API_TOKEN=
 ```
 
