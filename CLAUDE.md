@@ -412,8 +412,11 @@ Tema dark trading. Paleta de colores semánticos y por timeframe documentada en 
 ## Tests
 
 ```bash
-# Tests del backend (scope default de pytest.ini)
+# Tests del backend Legacy (scope default de pytest.ini)
 pytest
+
+# Tests del motor Nautilus CANÓNICO (requiere su venv)
+.venv-nautilus/Scripts/python.exe -m pytest backend_nautilus/tests
 
 # Tests del LLM Generator (carpeta tests/ raíz, FUERA del scope default)
 pytest tests
@@ -423,7 +426,7 @@ cd frontend && npm test          # run-once
 cd frontend && npm run test:watch # watch mode (re-corre al cambiar)
 ```
 
-**OJO:** `pytest.ini` tiene `testpaths = backend/tests`. La carpeta `tests/` raíz contiene tests del LLM Generator y NO se ejecuta con `pytest` solo — hay que pasarle el path explícito (`pytest tests`). Si modificás algo del LLM Generator, correr ambos.
+**OJO:** `pytest.ini` tiene `testpaths = backend/tests`: un `pytest` solo ejecuta el suite del backend Legacy. No ejecuta `backend_nautilus/tests` ni la carpeta `tests/` raíz del LLM Generator. El motor Nautilus es CANÓNICO y su suite debe correrse explícitamente con `.venv-nautilus/Scripts/python.exe`; usar el Python del sistema provoca errores de colección por dependencias ausentes. Si modificás Nautilus o el LLM Generator, corré además su comando específico.
 
 **Tests del frontend:** archivos `*.test.jsx`/`*.test.js`/`*.test.ts`/`*.test.tsx` junto a sus componentes en `frontend/src/`. Setup global en `frontend/src/test/setup.js`. Hoy hay **~72 archivos de test** cubriendo components, hooks, stores, utils, config y pages; agregar nuevos siguiendo el mismo patrón cuando se toque UI compleja.
 
