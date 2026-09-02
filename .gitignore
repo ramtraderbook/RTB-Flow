@@ -131,3 +131,6 @@ test_output.txt
 frontend_test_output.txt
 lint_full.txt
 tmp_*.log
+
+# Generated trade-parity artifact
+backend_nautilus/tests/_trades_new.json
