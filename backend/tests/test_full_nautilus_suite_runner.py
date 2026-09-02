@@ -114,11 +114,18 @@ def test_status_and_rotation_after_successful_run(tmp_path: Path) -> None:
 
     assert result == 0
     assert "result=PASS passed=3 failed=0 duration_s=1.25" in status_path.read_text(encoding="utf-8")
+    # Pins the exact command, including the `-m "not slow"` deselect. The 39
+    # @slow cells each replay a full day of aggTrades and sort early in
+    # collection, so including them starves the run into a guaranteed nightly
+    # TIMEOUT (measured: ~2% reached under 50m/90m/6h budgets). They belong to
+    # the nightly gate scope, not to this broad-coverage lane.
     assert calls[0][0][0] == [
         str(tmp_path / ".venv-nautilus" / "Scripts" / "python.exe"),
         "-u",
         "-m",
         "pytest",
         "backend_nautilus/tests",
+        "-m",
+        "not slow",
     ]
     assert len(list(tmp_path.glob("full_suite_*.log"))) == 7

@@ -136,6 +136,17 @@ def run_full_suite(
         "-m",
         "pytest",
         "backend_nautilus/tests",
+        # Exclude the 39 @slow cells (test_actor_planner_parity /
+        # test_native_parity). Each replays a FULL day of aggTrades, and
+        # because they sort early in collection they starve the run: three
+        # separate attempts reached only ~2% (210 of 5991) before hitting 50m,
+        # 90m and 6h budgets respectively. They are also the exact cells the
+        # PR gate deselects and the nightly gate scope owns, so running them
+        # here would duplicate that lane while guaranteeing a nightly TIMEOUT.
+        # This lane exists for the ~465 test files NO gate scope covers; the
+        # 5952 non-slow tests are that coverage.
+        "-m",
+        "not slow",
     ]
     _write_status(status_path, "RUNNING")
     creationflags = 0
