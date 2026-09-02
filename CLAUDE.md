@@ -245,11 +245,11 @@ RTB-Flow-v1.0/
 | Paso 8 | Motor de Ejecución (trading real) — carril `--real`/`--mainnet-exec` construido y **gateado OFF por defecto** (cadena de 5 gates fail-closed: 3 dentro de `assert_mainnet_safe` + 2 en el call site — confirm-token, dry_run; HTTP nunca arma mainnet). Reconciliación al reiniciar es **fail-closed**: cualquier posición persistida/ambigua al reiniciar mainnet ⇒ el carril **rehúsa armarse** (resume real mid-trade es follow-up de Paso 5). Requiere evidencia sostenida de testnet + arming manual del operador antes de operar con capital real. | **✅ construido, gateado** |
 | Paso 9 | Paper Trading | 🟡 **carril** nativo construido (Phase 4 ✅, `nautilus_trade_fill`) · **milestone** ⏳ (sin estrategia validada que promover — depende de Paso 7) |
 | Paso 10 | Producción capital real | 🟡 **carril** mainnet construido y hard-gated OFF (5 gates fail-closed, Paso 8) · **milestone** ⛔ BLOCKED por B5 (validación empírica testnet + arming manual) |
-| Paso 11 | Dashboard avanzado + multi-bot | 🟡 (carril multi-nodo **backend** construido — `scripts/trading_supervisor.py` ~1073 líneas + tests, corre N nodos aislados por proceso con crash-isolation; **Dashboard avanzado frontend ⏳ no empezado**) |
+| Paso 11 | Dashboard avanzado + multi-bot | 🟡 (carril multi-nodo **backend** construido — `scripts/trading_supervisor.py` ~1073 líneas + tests, corre N nodos aislados por proceso con crash-isolation; **MVP frontend de Fleet shippeado** en `/fleet` con `FleetPage` + `useFleetState` + tests; quedan diferidas las fases 2+ de `docs/MULTIBOT_FLEET_DASHBOARD_DESIGN.md`: PnL agregado, alertas, edición de config y daemonización) |
 
 **Historical cache evidence (recorded 2026-08-16; not current-state evidence):** the completed build record covers **181/181 days** from **2026-01-01 through 2026-06-30**, with 327,890,966 source ticks and `code_hash=bbd2bf3d1d5e3d20`. This is retained as historical evidence in Engram observation `#4387`; it does not prove that those artifacts are still present or valid in the current checkout.
 
-**Current local state (audited 2026-08-25):** `data/nautilus_indicator_cache/btcusdt_precise/` contained no cache artifacts, and neither `cache_build_report.json` nor `cache_status.json` was present. Never hardcode the historical hash or coverage as the current state. Discover them from the checkout and cache content:
+**Current local state (audited 2026-09-02):** a non-mutating filesystem audit found **0 files** under `data/nautilus_indicator_cache/btcusdt_precise/`; neither `cache_build_report.json` nor `cache_status.json` was present. This is a point-in-time observation while a cache build may be running, not proof that no build is active or that later artifacts do not exist. Never hardcode the historical hash or coverage as the current state. Discover them from the checkout and cache content:
 
 ```bash
 python -B -c "from backend_nautilus.backtest.cache import _compute_hash_for_backend_nautilus; print(_compute_hash_for_backend_nautilus())"
@@ -431,7 +431,7 @@ cd frontend && npm run test:watch # watch mode (re-corre al cambiar)
 
 **OJO:** `pytest.ini` tiene `testpaths = backend/tests`: un `pytest` solo ejecuta el suite del backend Legacy. No ejecuta `backend_nautilus/tests` ni la carpeta `tests/` raíz del LLM Generator. El motor Nautilus es CANÓNICO y su suite debe correrse explícitamente con `.venv-nautilus/Scripts/python.exe`; usar el Python del sistema provoca errores de colección por dependencias ausentes. Si modificás Nautilus o el LLM Generator, corré además su comando específico.
 
-**Tests del frontend:** archivos `*.test.jsx`/`*.test.js`/`*.test.ts`/`*.test.tsx` junto a sus componentes en `frontend/src/`. Setup global en `frontend/src/test/setup.js`. Hoy hay **~72 archivos de test** cubriendo components, hooks, stores, utils, config y pages; agregar nuevos siguiendo el mismo patrón cuando se toque UI compleja.
+**Tests del frontend:** archivos `*.test.jsx`/`*.test.js`/`*.test.ts`/`*.test.tsx` junto a sus componentes en `frontend/src/`. Setup global en `frontend/src/test/setup.js`. El conteo real auditado el 2026-09-02 es de **101 archivos de test** bajo `frontend/src/`, cubriendo components, hooks, stores, utils, config y pages; agregar nuevos siguiendo el mismo patrón cuando se toque UI compleja.
 
 ---
 
