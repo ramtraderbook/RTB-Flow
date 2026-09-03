@@ -35,7 +35,7 @@ AI Analysis Engine (default `claude-sonnet-5`, selector de 8 modelos vía OpenCo
 - **La fidelidad se audita abriendo TRADES reales**, no solo gates/spot_check. Un gate que compara dos salidas del MISMO code path (snapshot-vs-snapshot) es ciego a los bugs de ese path. Comparar entry/exit prices trade-por-trade contra la verdad independiente.
 - Las estrategias YAML (Paso 7) se diseñan primero para scalping (5m) e intradía (15m/1h). Swing es baja prioridad.
 - **El edge se valida en dos pasos (motor Nautilus):** primero se FILTRAN candidatos con el modo **Cribado** (cache, rápido, solo "¿genera señales?") y luego se CONFIRMA el PnL de los finalistas con **Replay Nautilus** (fills del `SimulatedExchange`, fiel a paper/real). Ver "Terminología canónica de backtesting".
-- DepthRecorder 30s/SQLite sirve al Módulo AI y monitoreo live. **Si está caído, el Módulo AI pierde su fuente PRIMARIA de niveles DOM** (muros persistentes) y degrada a Volume Profile/VWAP/price levels — lo declara en el prompt y en `confidence_metadata.persistent_depth`, nunca lo sustituye en silencio con el snapshot instantáneo. (DepthHFRecorder 1s/Parquet es del motor Legacy; el Módulo 3.2 Depth está portado a Nautilus SOLO como DOM/WALLS/STACKING/EXHAUSTION, SCREENING-tier — el resto, en `docs/BACKTEST_INDICATOR_TIERS.md`, sigue siendo deuda técnica.)
+- DepthRecorder 30s/SQLite sirve al Módulo AI y monitoreo live. **Si está caído, el Módulo AI pierde su fuente PRIMARIA de niveles DOM** (muros persistentes) y degrada a Volume Profile/VWAP/price levels — lo declara en el prompt y en `confidence_metadata.persistent_depth`, nunca lo sustituye en silencio con el snapshot instantáneo. (DepthHFRecorder 1s/Parquet es del motor Legacy; DOM/WALLS/STACKING/EXHAUSTION y LAYERING están portados a Nautilus con trust tier SCREENING-only — no es un modo de ejecución: Cribado no tiene feed depth y los rechaza fail-closed; requieren fresh Replay Nautilus. El resto sigue siendo deuda técnica; ver `docs/BACKTEST_INDICATOR_TIERS.md`.)
 - **STOP obligatorio antes de tocar la superficie hasheada del cache Cribado.** Cualquier edición a los archivos listados en "Superficie de invalidación del cache Cribado" (más abajo) cambia el `code_hash` e **invalida TODO el cache construido**: los días ya cacheados se vuelven simultáneamente STALE e invisibles para el skip-guard, y hay que reconstruirlos desde cero (horas de cómputo). Antes de editar cualquiera de esos archivos, **PARAR y pedir autorización explícita al owner**, informando qué se va a tocar y cuántos días de cache se van a perder. No es una recomendación: es un gate.
 - **Nunca** agregar `Co-Authored-By` ni atribución AI en commits. Conventional commits únicamente.
 - **Nunca** hacer build después de cambios.
@@ -101,7 +101,7 @@ CAPA DE DATOS  ── live: WS/REST  ·  backtest: replay aggTrades parquet
               Motor Legacy: TODO (live + AI Engine), vía `BookTracker`.
               Motor Nautilus: DOM + WALLS + STACKING + EXHAUSTION (bucketed)
               + LAYERING (feed L2 crudo, piloto) portados (SCREENING-only,
-              Cribado; independent SCREENING-only, non-promotable tier; the shipped EXPERIMENTAL sensitivity lane does not promote it).
+              requieren fresh Replay Nautilus: Cribado no tiene feed depth y falla cerrado; su trust tier SCREENING-only sigue siendo non-promotable. El carril EXPERIMENTAL de sensibilidad tampoco promueve).
               Pulling/Spoofing/Flipping/LTHT/absorption_passive siguen sin
               portar (deuda técnica) — el feed L2 crudo que los desbloquea
               ya existe, falta re-autoría por-detector — ver
@@ -115,11 +115,11 @@ INDICATOR REGISTRY (~750+ indicadores)
 MOTOR DE SEÑALES — Modo Mercado + Convergencia de Indicadores (agnóstico al motor)
     │
     ├──→ MOTOR NAUTILUS (CANÓNICO) — backend_nautilus/, 27 actores 3.0+3.1+3.3
-    │      canónicos + hasta 4 actores 3.2 SCREENING-only (DOM/WALLS/STACKING/
-    │      EXHAUSTION) cuando la estrategia los referencia
-    │      ├─ Cribado (cache)      → filtrar candidatos (solo señales)
+    │      canónicos + hasta 5 actores 3.2 SCREENING-only (DOM/WALLS/STACKING/
+    │      EXHAUSTION/LAYERING) cuando la estrategia los referencia
+    │      ├─ Cribado (cache)      → filtrar candidatos compatibles (solo señales); sin feed depth, rechaza esas estrategias fail-closed
     │      ├─ Replay compat        → fills TradeSimulator (baseline/debug)
-    │      └─ Replay Nautilus      → fills SimulatedExchange (FIEL a paper/real) ← default
+    │      └─ Replay Nautilus      → requerido para estrategias depth; fills SimulatedExchange (FIEL a paper/real) ← default
     │             └──→ Live paper / testnet / real (en progreso)
     │
     └──→ MOTOR LEGACY — backend/, supervisor 24/7 + FastAPI + AI Engine + Generator routes (screening SIEMPRE Cribado vía Nautilus; el opt-out legacy `use_nautilus=false` está RETIRADO ⇒ HTTP 400)
@@ -169,7 +169,7 @@ RTB-Flow-v1.0/
 │   ├── utils/                     # logger, formatters, indicator_scheduler
 │   └── tests/                     # pytest scope (ver sección Tests)
 ├── backend_nautilus/              # MOTOR NAUTILUS (CANÓNICO — todo desarrollo nuevo)
-│   ├── indicators/                # ACTORES: general/ (3.0) + orderflow/ (3.1) + technical/ (3.3) + depth/ (3.2 DOM/WALLS/STACKING/EXHAUSTION, SCREENING-only)
+│   ├── indicators/                # ACTORES: general/ (3.0) + orderflow/ (3.1) + technical/ (3.3) + depth/ (3.2 DOM/WALLS/STACKING/EXHAUSTION/LAYERING, SCREENING-only)
 │   ├── registry/                  # adapter, bridge (Indicator Registry ↔ Nautilus)
 │   ├── backtest/                  # BacktestEngine, cache (Cribado), simulator (TradeSimulator/compat)
 │   ├── live/                      # TradingNode, FreshnessTracker, OI polling (paper/testnet/real)
@@ -452,7 +452,7 @@ Se usa `pythonw.exe` para que la tarea no abra consola. Los fidelity gates verde
 ## Patrones para Tareas Comunes
 
 ### Agregar un indicador nuevo
-> **Dos motores:** los pasos de abajo son del motor **Legacy** (`backend/indicators/`). Para que un indicador esté disponible en el **backtest/live Nautilus** (canónico) hay que portarlo como **actor** en `backend_nautilus/indicators/{general|orderflow|technical|depth}/` y registrarlo en `backend_nautilus/registry/`. Nautilus SÍ tiene `depth/` para DOM/WALLS/STACKING/EXHAUSTION y `LayeringActor` sobre `RawL2Snapshot` (todo SCREENING-only). Pulling, spoofing y los demás detectores indicados en `docs/BACKTEST_INDICATOR_TIERS.md` siguen sin portar.
+> **Dos motores:** los pasos de abajo son del motor **Legacy** (`backend/indicators/`). Para que un indicador esté disponible en el **backtest/live Nautilus** (canónico) hay que portarlo como **actor** en `backend_nautilus/indicators/{general|orderflow|technical|depth}/` y registrarlo en `backend_nautilus/registry/`. Nautilus SÍ tiene `depth/` para DOM/WALLS/STACKING/EXHAUSTION y `LayeringActor` sobre `RawL2Snapshot`: su trust tier es SCREENING-only, pero su ejecución exige fresh Replay Nautilus porque Cribado no carga feed depth y falla cerrado. Pulling, spoofing y los demás detectores indicados en `docs/BACKTEST_INDICATOR_TIERS.md` siguen sin portar.
 
 1. Crear el calculador en `backend/indicators/{general|orderflow|depth}/<nombre>.py`.
 2. Registrarlo en el `module.py` del módulo correspondiente (instanciación + wiring de callbacks).
@@ -467,7 +467,7 @@ Se usa `pythonw.exe` para que la tarea no abra consola. Los fidelity gates verde
 2. Estructura v2.0: `required_conditions` (AND) + `optional_conditions` (N de M) + `position_size` + `exit_config`.
 3. Validar contra reglas R01-R08 + RA01 (ver `docs/LLM_GENERATOR.md`).
 4. Para indicadores con sufijo `_{tf}` (ej: trapped), usar `indicator: "trapped_longs_active"` con `timeframe: "4h"` — el resolver concatena.
-5. Probar con Nautilus: Cribado para ver si genera señales, luego un fresh Replay Nautilus en ventana corta para el PnL real (`scripts/run_backtest_nautilus.py`).
+5. Probar con Nautilus: para estrategias compatibles, Cribado verifica solo si genera señales; si referencia depth, usar directamente fresh Replay Nautilus porque Cribado falla cerrado sin feed depth. Todo finalista requiere fresh Replay Nautilus (`scripts/run_backtest_nautilus.py`) para PnL.
 
 ### Debuggear el supervisor
 - `python scripts/supervisor.py status` — estado supervisor + backend + frontend + recorder
@@ -753,7 +753,7 @@ Detalles de arquitectura, APIs Python (Capa 1/2/3), tests de fidelity y troubles
 
 ## Limitaciones Conocidas
 
-- **Nautilus (canónico) corre el Módulo 3.2 Depth PARCIALMENTE** — DOM/WALLS/STACKING/EXHAUSTION (bucketed $100) y, desde el piloto del feed L2 crudo, LAYERING están portados (SCREENING-only, Cribado; nunca VALIDATED/paper/real; el carril P1.3 existente es EXPERIMENTAL de sensibilidad, tampoco concede promoción y sigue pendiente la calibrated book/queue/fill fidelity), además de 3.0 General + 3.1 OrderFlow + 3.3 Technical (27 actores canónicos). Pulling/Spoofing/Flipping/LTHT/absorption_passive siguen SIN portar — las estrategias que dependan de esos detectores no tienen esos datos en backtest/live Nautilus. El feed L2 crudo que los desbloquea ya existe; falta re-autoría por-detector (deuda de largo plazo, ver `docs/BACKTEST_INDICATOR_TIERS.md` y `docs/NAUTILUS_L2_DEPTH_FEED_DESIGN_SPIKE.md`).
+- **Nautilus (canónico) corre el Módulo 3.2 Depth PARCIALMENTE** — DOM/WALLS/STACKING/EXHAUSTION (bucketed $100) y, desde el piloto del feed L2 crudo, LAYERING están portados con trust tier SCREENING-only (nunca VALIDATED/paper/real; no confundir este tier con ejecución). Cribado no tiene feed depth y las rechaza fail-closed antes de cargar cache; estas estrategias requieren fresh Replay Nautilus. El carril P1.3 existente es EXPERIMENTAL de sensibilidad, tampoco concede promoción y sigue pendiente la calibrated book/queue/fill fidelity. Además existen 3.0 General + 3.1 OrderFlow + 3.3 Technical (27 actores canónicos). Pulling/Spoofing/Flipping/LTHT/absorption_passive siguen SIN portar — las estrategias que dependan de esos detectores no tienen esos datos en backtest/live Nautilus. El feed L2 crudo que los desbloquea ya existe; falta re-autoría por-detector (deuda de largo plazo, ver `docs/BACKTEST_INDICATOR_TIERS.md` y `docs/NAUTILUS_L2_DEPTH_FEED_DESIGN_SPIKE.md`).
 - **Cribado (cache Nautilus):** solo modo `precise`, solo BTCUSDT, y su PnL/WR no es confiable (usar solo para señales).
 - **Funding de perps modelado por defecto — v1 bar-close accrual, SOLO carril native (`nautilus_trade_fill`).** `_accrue_funding` (en `YAMLSignalStrategy.on_bar`, DESPUÉS del exit loop y ANTES de `_check_liquidation`) detecta cruces del grid de 8h (00:00/08:00/16:00 UTC) y acredita `accrued_funding` sobre quien tenga la posición (open trade / stash / stamp intrabar — discriminador estructural, nunca reason strings) usando `bar.close` como proxy de mark-price (mismo proxy documentado del halt de liquidación) y la cantidad LIVE (`remaining_quantity` si hay partial, nunca `entry_quantity` durante un TP1 diferido). Se foldea a `pnl_net`/equity SOLO al cierre terminal (close normal, liquidación, o EOD-open vía `unscored_open_funding` en `reconcile_three_way`) — nunca muta equity mid-hold. Tabla `data/btcusdt/funding_rate/funding_rates.json` (gitignored, fetch manual con `scripts/download_funding_history.py --from 2025-01-01`); sin tabla provista → fail-soft INFO, `funding_modeled: false` (nunca CRITICAL — es el estado esperado en un clone fresco). `pnl_gross` se mantiene price-only (funding se resta de vuelta); métrica `total_funding` cruza contra el contador de estrategia. Carriles compat (`TradeSimulator`) y live/paper/real **NO modelan funding** (el venue real sí lo cobra en paper/testnet/real — esto es solo backtest). Flag `--no-funding-settlement` (rollback/debug, default ON cuando hay tabla). Ver `openspec/changes/archive/2026-07-12-nautilus-funding-settlement/design.md`, `docs/NAUTILUS_BACKTESTER_USAGE.md`.
 - **Liquidation halt por maintenance-margin — v1 bar-close, SOLO carril native (`nautilus_trade_fill`).** `YAMLSignalStrategy.on_bar` (5m) fuerza el close al precio de liquidación cross-margin cuando, DESPUÉS del exit loop SL/TP/condition, la posición sigue abierta y el peor precio del bar (`bar.low`/`bar.high`, proxy documentado de mark-price — no hay serie mark en el backtester) cruzó `liq` (`backend_nautilus/backtest/margin_tiers.py` + tabla MMR versionada en `backend_nautilus/backtest/data/`). Es **best-effort conservador**, NO una reescritura intrabar del `SimulatedExchange` (fast-follow diferido) — dos casos residuales de ordering intrabar (TP-escape, dip de la vela de entrada) quedan sin resolver por diseño y se disclosan via el contador `breach_but_escaped` (metric-only, no toca ledger/equity), nunca silenciados. Señal evento-based `liquidation_halts` (NO reusa el flag de depleción `liquidated` — una liquidación cross deja equity residual > 0). Carril compat (`TradeSimulator`) sin halt (fast-follow separado). Flag `--no-liquidation-halt` (rollback/debug, default ON). **Tabla MMR verificada contra el schedule LIVE de Binance USDT-M el 2026-09-02 (Rules Last Update Time: 2025/08/18 23:36); Binance puede revisar tiers, así que revalidarla antes de confiar resultados con leverage alto o notional grande** (ver `openspec/changes/archive/2026-07-12-nautilus-liquidation-halt/design.md`, `docs/NAUTILUS_BACKTESTER_USAGE.md`).

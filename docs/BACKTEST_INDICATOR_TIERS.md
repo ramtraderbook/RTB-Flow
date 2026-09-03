@@ -10,7 +10,7 @@ Esta guía te dice qué indicadores son backtesteables **ahora mismo** y cuáles
 
 ## La regla en una línea
 
-> **Mayoría de 3.0 + 3.1 → usable ya en Nautilus. `liq_*` está portado, pero solo produce señales en rangos con forceOrder grabado; sin data publica `None`. `dom_*`, `bid_walls`/`ask_walls`/`nearest_*_wall`/..., `stacking_*`/`sat_on_*` y `exhaustion_*` (3.2 DOM + WALLS + STACKING + EXHAUSTION) → portados, pero SCREENING-only (Cribado), no promoción; `refreshing_*` queda `None` (sin correlación de trades). `layering_*` → portado vía el nuevo feed L2 crudo (piloto, SCREENING-only, ver `docs/NAUTILUS_L2_DEPTH_FEED_DESIGN_SPIKE.md`). Resto de 3.2 (pulling/spoofing/flipping/ltht/absorption_passive) → deuda técnica, no usar.**
+> **Mayoría de 3.0 + 3.1 → usable ya en Nautilus. `liq_*` está portado, pero solo produce señales en rangos con forceOrder grabado; sin data publica `None`. `dom_*`, `bid_walls`/`ask_walls`/`nearest_*_wall`/..., `stacking_*`/`sat_on_*` y `exhaustion_*` (3.2 DOM + WALLS + STACKING + EXHAUSTION) → portados con trust tier SCREENING-only, no promoción; `refreshing_*` queda `None` (sin correlación de trades). `layering_*` → portado vía el nuevo feed L2 crudo (piloto, SCREENING-only, ver `docs/NAUTILUS_L2_DEPTH_FEED_DESIGN_SPIKE.md`). Cribado no tiene feed depth y rechaza fail-closed cualquier estrategia depth antes de cargar cache: su ejecución requiere fresh Replay Nautilus. Resto de 3.2 (pulling/spoofing/flipping/ltht/absorption_passive) → deuda técnica, no usar.**
 
 ---
 
@@ -187,9 +187,9 @@ cuántos bars ya se alimentaron. Tabla completa de umbrales por key/TF en
 | `queue-position` | 🔴 **IMPOSIBLE** | No, y no lo será | Binance no expone order IDs (stream público). Solo un modelo FIFO probabilístico (otro proyecto) |
 | `ob_depth`, `wall_persistence`, `passive_level_tracker` | ⚪ **SOLO-VIVO** | No en backtest | Dependen de REST polling / SQLite 14 días — **sin fuente para backtest**. **NO** los desbloquea el recorder L2; necesitan su propio upgrade de captura |
 
-**Regla de oro:** ✅ LISTO = DOM + walls + stacking + exhaustion + layering → usables en Cribado. Todo lo demás de 3.2 → **no lo pongas en un YAML de backtest**, no publica.
+**Regla de oro:** ✅ LISTO = DOM + walls + stacking + exhaustion + layering → disponibles para estrategias Nautilus en fresh Replay Nautilus. Cribado no tiene feed depth y las rechaza fail-closed; todo lo demás de 3.2 → **no lo pongas en un YAML de backtest**, no publica.
 
-**Trust tier — TODO 3.2 es SCREENING-only.** Sirve para filtrar candidatos (Cribado, "¿genera señales?"), **NO** para promover a VALIDATED/paper/testnet/real hasta que exista P1.3 (fills book-aware). Ver `docs/NAUTILUS_STATUS.md` §4.2 por qué P1.3 está diferido y su gatillo.
+**Trust tier — TODO 3.2 es SCREENING-only.** Es el tier de confianza/promoción del resultado, no el modo de ejecución: aun tras fresh Replay Nautilus, **NO** habilita promover a VALIDATED/paper/testnet/real hasta que exista P1.3 (fills book-aware). Ver `docs/NAUTILUS_STATUS.md` §4.2 por qué P1.3 está diferido y su gatillo.
 
 ---
 
@@ -215,7 +215,7 @@ cuántos bars ya se alimentaron. Tabla completa de umbrales por key/TF en
 
 Los 3 keys no recuperables **nunca** se fabrican con un valor fantasma (piso de bucket, cero, etc.) — resuelven a `None` en el registry (una estrategia YAML que los referencia queda con esa condición no cumplida, no con un valor inventado), y el actor emite un warning de cobertura **una sola vez** por corrida: `depth(backtest): dom_best_bid/dom_spread/dom_spread_ticks unavailable from bucketed source -> None (raw L2 not recorded)`.
 
-**Trust tier: SCREENING-only.** `dom_*` es usable en Cribado (filtrar candidatos, "¿genera señales?") vía el actor planner (`trust_tier: "SCREENING"` en `actor_planner.py`), pero **NO** es válido para promoción a VALIDATED/paper/testnet/real hasta que el motor tenga fills book-aware (P1.3, deuda de largo plazo) — el mismo ladder de dos pasos que rige el resto del backtester (Cribado filtra, Replay Nautilus confirma PnL) no cubre a `dom_*` porque el dato de entrada mismo (buckets, no libro crudo) es insuficiente para un fill fiel.
+**Trust tier: SCREENING-only.** `dom_*` requiere fresh Replay Nautilus: `nautilus_cache_evaluator.py` no tiene feed depth y Cribado falla cerrado antes de cargar cache. SCREENING-only es el tier de confianza/promoción del resultado, no una autorización para ejecutar Cribado; aun con Replay Nautilus, **NO** es válido para promoción a VALIDATED/paper/testnet/real hasta que el motor tenga fills book-aware (P1.3, deuda de largo plazo).
 
 **Componentes excluidos de este slice (deuda técnica, live-only):**
 
@@ -238,7 +238,7 @@ Ambos siguen el mismo contrato: nunca un stub silencioso ni un valor derivado de
 
 **Threshold DIFERENTE al legacy `WallDetector`.** El legacy usa constantes estáticas (`WALL_THRESHOLD_ABS=5.0 BTC`, `avg + 2σ`) tuneadas sobre la población de precios crudos. `WallActor` usa un umbral z-score-MAD adaptativo (`sigma_eq = max(1.4826×MAD, 0.01)`, wall si `z >= Z_WALL=2.0`, thick wall si 3+ buckets consecutivos con `z >= Z_THICK=1.5`), calcado del modelo vivo de `PassiveLevelTracker` — estadísticamente más sólido sobre sumas por bucket. Por diseño, esto significa que la parity contra legacy es un chequeo suelto (mismo orden de magnitud), **no** igualdad exacta — ver `backend_nautilus/tests/test_walls_parity.py`.
 
-**Trust tier: SCREENING-only** — mismo régimen que `dom_*` (Cribado sí, promoción a VALIDATED/paper/testnet/real no, hasta P1.3 fills book-aware).
+**Trust tier: SCREENING-only** — mismo régimen que `dom_*`: requiere fresh Replay Nautilus (Cribado falla cerrado sin feed depth) y no permite promoción a VALIDATED/paper/testnet/real hasta P1.3 fills book-aware.
 
 ---
 
@@ -271,7 +271,7 @@ Los 3 keys `refreshing_*` **nunca** se fabrican con un valor fantasma — resuel
 
 **Desviación SCREENING aceptada (ADR-0006):** el throttle de 0.5s de `WallActor.on_data()`/`StackingActor.on_data()` corta ANTES de tocar el tracker, así que `BucketDeltaTracker.update()` nunca ve los snapshots saltados → la resolución de delta en Cribado es más gruesa que la del detector legacy en vivo por-tick. Tradeoff deliberado de nivel SCREENING, no un gap silencioso. Rationale completo en [`ADR/ADR-0006-throttle-skips-tracker.md`](ADR/ADR-0006-throttle-skips-tracker.md).
 
-**Trust tier: SCREENING-only** — mismo régimen que `dom_*`/WALLS (Cribado sí, promoción a VALIDATED/paper/testnet/real no, hasta P1.3 fills book-aware).
+**Trust tier: SCREENING-only** — mismo régimen que `dom_*`/WALLS: requiere fresh Replay Nautilus (Cribado falla cerrado sin feed depth) y no permite promoción a VALIDATED/paper/testnet/real hasta P1.3 fills book-aware.
 
 **Nuance pre-primer-mark-tick:** durante la ventana antes del primer tick de mark price, `mark_price<=0` hace que `sat_on_bid`/`sat_on_offer`/`stacking_near_price` lean como `False` (no `None`) — mismo comportamiento sin-data que `ExhaustionActor` (ver abajo), no un bug.
 
@@ -289,7 +289,7 @@ Los 3 keys `refreshing_*` **nunca** se fabrican con un valor fantasma — resuel
 
 **Granularidad bucket-floor, no precio exacto** — misma asimetría que WALLS/DOM/STACKING (las zonas de agotamiento arrancan/terminan en el piso de un bucket $100, no en un precio crudo del book).
 
-**Trust tier: SCREENING-only** — mismo régimen que `dom_*`/WALLS/STACKING (Cribado sí, promoción a VALIDATED/paper/testnet/real no, hasta P1.3 fills book-aware).
+**Trust tier: SCREENING-only** — mismo régimen que `dom_*`/WALLS/STACKING: requiere fresh Replay Nautilus (Cribado falla cerrado sin feed depth) y no permite promoción a VALIDATED/paper/testnet/real hasta P1.3 fills book-aware.
 
 ---
 
@@ -301,7 +301,7 @@ Los 3 keys `refreshing_*` **nunca** se fabrican con un valor fantasma — resuel
 
 **Re-autorado sobre sim-time, simétrico bid/ask.** El `time.time()` legacy (`layering.py:41`) está exterminado — el único timestamp es `data.ts_event` del snapshot. Un snapshot con `gap=True`/`no_data=True` nunca computa static layering (degrada a book vacío), sin excepción por lado.
 
-**Trust tier: SCREENING-only** — mismo régimen que DOM/WALLS/STACKING/EXHAUSTION (Cribado sí, promoción a VALIDATED/paper/testnet/real no, hasta P1.3 fills book-aware).
+**Trust tier: SCREENING-only** — mismo régimen que DOM/WALLS/STACKING/EXHAUSTION: requiere fresh Replay Nautilus (Cribado falla cerrado sin feed depth) y no permite promoción a VALIDATED/paper/testnet/real hasta P1.3 fills book-aware.
 
 **Pendiente (deuda técnica remanente de 3.2):** `spoofing`, `flipping`, `ltht`, `absorption_passive`, `pulling`, `pay_movement`, `refreshing_*` — el feed L2 crudo que los desbloquea **ya existe** (esta misma pieza); falta la re-autoría por-detector de cada uno, secuencia propuesta en `docs/NAUTILUS_L2_DEPTH_FEED_DESIGN_SPIKE.md` §8.
 
@@ -362,7 +362,7 @@ operador (`<`, `>`, `==`, ...), así que una condición de régimen calmo tipo
 - Snapshots de profundidad históricos del `DepthHFRecorder` para el rango (data/btcusdt/depth_snapshots/).
 - El modo `full` del backtester Legacy (depth solo se procesa ahí).
 
-Por decisión actual de prioridades **no se está trabajando** en la mayoría de estos. En Nautilus, `dom_*`/`walls_*`/`stacking_*`/`exhaustion_*` (bucketed) y ahora `layering_*` (feed L2 crudo, piloto) ya están portados y usables en Cribado; el resto de esta familia (`pulling`, `spoofing`, `flipping`, `ltht`, `absorption_passive`, `pay_movement`, `refreshing_*`) sigue sin portar — la pieza compartida que los desbloquea (el feed L2 crudo) ya existe, falta la re-autoría por-detector (`docs/NAUTILUS_L2_DEPTH_FEED_DESIGN_SPIKE.md` §8).
+Por decisión actual de prioridades **no se está trabajando** en la mayoría de estos. En Nautilus, `dom_*`/`walls_*`/`stacking_*`/`exhaustion_*` (bucketed) y ahora `layering_*` (feed L2 crudo, piloto) ya están portados y requieren fresh Replay Nautilus; Cribado los rechaza fail-closed sin feed depth; el resto de esta familia (`pulling`, `spoofing`, `flipping`, `ltht`, `absorption_passive`, `pay_movement`, `refreshing_*`) sigue sin portar — la pieza compartida que los desbloquea (el feed L2 crudo) ya existe, falta la re-autoría por-detector (`docs/NAUTILUS_L2_DEPTH_FEED_DESIGN_SPIKE.md` §8).
 
 Si en el futuro querés usarlos en el motor Legacy: validá la cobertura empírica con `scripts/audit_indicator_coverage.py --mode full` y leé `docs/DEPTH_AND_SUPERVISOR.md`.
 
@@ -471,7 +471,7 @@ actuales son la única fuente de verdad, validadas por parity tests contra legac
 |---|---|---|---|
 | 3.0 General | 11 | 11 | 100% |
 | 3.1 OrderFlow | 14 | 14 | 100% (con caveat de feed en `liq_*`; `poi_*`/`unfinished_auction_*` escalares ahora bridged al catálogo LLM — las listas de zonas siguen sin bridgear por diseño) |
-| 3.2 Depth | — | DOM/WALLS/STACKING/EXHAUSTION | SCREENING-only; resto sin portar (ver secciones de arriba) |
+| 3.2 Depth | — | DOM/WALLS/STACKING/EXHAUSTION/LAYERING | SCREENING-only; resto sin portar (ver secciones de arriba) |
 | 3.3 Technical | 1 | 1 | 100% |
 
 ---
