@@ -12,11 +12,24 @@ from pathlib import Path
 from typing import Callable, Mapping, Sequence
 
 CACHE_BUILD_TOKEN = "build_cache_nautilus.py"
+# A previous run of THIS lane. The suite can outlast its 24h scheduling
+# interval (measured: 12% after 6.2h => ~52h projected), so without this
+# token every 03:00 firing would stack another full suite on top of the
+# one still running, compounding daily until the box is saturated.
+SELF_SUITE_TOKEN = "run_full_nautilus_suite.py"
 LOG_RETENTION_COUNT = 7
 
 
 class ProcessCheckIndeterminate(RuntimeError):
     """The Windows process query did not produce trustworthy process data."""
+
+
+def is_self_suite_process(process: Mapping[str, object], *, current_pid: int) -> bool:
+    """Return whether a WMI record is ANOTHER run of this same lane."""
+    if process.get("ProcessId") == current_pid:
+        return False
+    command_line = str(process.get("CommandLine") or "")
+    return SELF_SUITE_TOKEN.casefold() in command_line.casefold()
 
 
 def is_cache_build_process(process: Mapping[str, object], *, current_pid: int) -> bool:
@@ -121,11 +134,17 @@ def run_full_suite(
         cache_build_running = any(
             is_cache_build_process(process, current_pid=current_pid) for process in processes
         )
+        self_suite_running = any(
+            is_self_suite_process(process, current_pid=current_pid) for process in processes
+        )
     except Exception:
         _write_status(status_path, "SKIPPED", reason="process_check_indeterminate")
         return 0
     if cache_build_running:
         _write_status(status_path, "SKIPPED", reason="cache_build_running")
+        return 0
+    if self_suite_running:
+        _write_status(status_path, "SKIPPED", reason="previous_run_still_active")
         return 0
 
     logs_dir.mkdir(parents=True, exist_ok=True)

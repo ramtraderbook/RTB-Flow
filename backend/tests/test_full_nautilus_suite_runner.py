@@ -129,3 +129,50 @@ def test_status_and_rotation_after_successful_run(tmp_path: Path) -> None:
         "not slow",
     ]
     assert len(list(tmp_path.glob("full_suite_*.log"))) == 7
+
+
+def test_skips_when_a_previous_run_of_this_lane_is_still_active(tmp_path):
+    """The suite can outlast its 24h scheduling interval, so a second firing
+    must stand down instead of stacking a concurrent full run."""
+    status_path = tmp_path / "full_suite_status.txt"
+    calls = []
+
+    def process_query():
+        return [
+            {
+                "ProcessId": 4242,
+                "Name": "python.exe",
+                "CommandLine": (
+                    r"C:\repo\.venv-nautilus\Scripts\python.exe -u -m pytest "
+                    r"backend_nautilus/tests -m \"not slow\" "
+                    r"C:\repo\scripts\run_full_nautilus_suite.py"
+                ),
+            }
+        ]
+
+    result = runner.run_full_suite(
+        repo_root=tmp_path,
+        logs_dir=tmp_path,
+        status_path=status_path,
+        process_query=process_query,
+        popen_factory=lambda *a, **k: calls.append((a, k)),
+        current_pid=1,
+    )
+
+    assert result == 0
+    assert "result=SKIPPED reason=previous_run_still_active" in status_path.read_text(
+        encoding="utf-8"
+    )
+    assert calls == []
+
+
+def test_does_not_mistake_its_own_pid_for_a_previous_run(tmp_path):
+    """The self-guard must exclude the current process, or the lane would
+    always refuse to start."""
+    record = {
+        "ProcessId": 99,
+        "Name": "python.exe",
+        "CommandLine": r"python.exe C:\repo\scripts\run_full_nautilus_suite.py",
+    }
+    assert runner.is_self_suite_process(record, current_pid=99) is False
+    assert runner.is_self_suite_process(record, current_pid=1) is True
