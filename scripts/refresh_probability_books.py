@@ -61,6 +61,7 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import logging.handlers
 import os
 import subprocess
 import sys
@@ -419,12 +420,46 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return p.parse_args(argv)
 
 
+# Same rotation budget as scripts/supervisor.py (5 MB x 5 backups). This job is
+# launched by a Windows scheduled task, not by the supervisor, so it never
+# inherited the project's rotating handler: the task appended raw stdout/stderr
+# with ">>" and the file grew without any ceiling (75 MB and climbing when this
+# was added). Owning the handler here keeps the cap regardless of how the job is
+# launched.
+_LOG_MAX_BYTES = 5 * 1024 * 1024
+_LOG_BACKUP_COUNT = 5
+_LOG_PATH = Path(__file__).resolve().parent.parent / "logs" / "spe_daily_refresh.log"
+
+
+def _configure_logging(verbose: bool) -> None:
+    level = logging.DEBUG if verbose else logging.INFO
+    fmt = logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s")
+    root = logging.getLogger()
+    root.setLevel(level)
+
+    stream = logging.StreamHandler()
+    stream.setFormatter(fmt)
+    root.addHandler(stream)
+
+    try:
+        _LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
+        rotating = logging.handlers.RotatingFileHandler(
+            _LOG_PATH,
+            maxBytes=_LOG_MAX_BYTES,
+            backupCount=_LOG_BACKUP_COUNT,
+            encoding="utf-8",
+        )
+        rotating.setFormatter(fmt)
+        root.addHandler(rotating)
+    except OSError as exc:
+        # A refresh that cannot open its log must still run: the stream handler
+        # above already carries the output to whatever the caller redirects.
+        root.warning("No se pudo abrir el log rotativo %s: %s", _LOG_PATH, exc)
+
+
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
-    logging.basicConfig(
-        level=logging.DEBUG if args.verbose else logging.INFO,
-        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
-    )
+    _configure_logging(args.verbose)
 
     today = datetime.now(timezone.utc).date()
     date_from, date_to = compute_window(
