@@ -101,7 +101,7 @@ CAPA DE DATOS  ── live: WS/REST  ·  backtest: replay aggTrades parquet
               Motor Legacy: TODO (live + AI Engine), vía `BookTracker`.
               Motor Nautilus: DOM + WALLS + STACKING + EXHAUSTION (bucketed)
               + LAYERING (feed L2 crudo, piloto) portados (SCREENING-only,
-              requieren fresh Replay Nautilus: Cribado no tiene feed depth y falla cerrado; su trust tier SCREENING-only sigue siendo non-promotable. El carril EXPERIMENTAL de sensibilidad tampoco promueve).
+              requieren fresh Replay Nautilus: Cribado no tiene feed depth y falla cerrado; su trust tier SCREENING-only sigue siendo non-promotable. The shipped EXPERIMENTAL sensitivity lane does not promote it either).
               Pulling/Spoofing/Flipping/LTHT/absorption_passive siguen sin
               portar (deuda técnica) — el feed L2 crudo que los desbloquea
               ya existe, falta re-autoría por-detector — ver
