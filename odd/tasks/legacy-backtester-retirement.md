@@ -21,8 +21,8 @@ Retire only legacy replay execution after separating retained imports and data r
 
 | Unit | Outcome and checks | Status | Commit / rollback |
 |---|---|---|---|
-| LB-01 | Resolve protected contracts, caller inventory, isolated setup, safe tests and policy; hash inventory, baseline SHA and docs byte equality | IN PROGRESS — environment gate | pending; discard isolated setup/docs only |
-| LB-02 | Characterize retained registry, market API/WS, history, Generator and canonical fixtures on baseline; no behavior edits | PENDING | pending; revert fixtures only |
+| LB-01 | Resolve protected contracts, caller inventory, isolated setup, safe tests and policy; hash inventory, baseline SHA and docs byte equality | DONE — isolated runners, cache baseline, branch policy and docs verified; no tests yet | `82263d0069a6c225fc232a0c9a09709a50de2849` (setup docs/tracker), evidence follow-up; revert these docs commits only |
+| LB-02 | Characterize retained registry, market API/WS, history, Generator and canonical fixtures on baseline; no behavior edits | IN PROGRESS — inspect fixtures before first test | pending; revert fixtures only |
 | LB-03 | Extract unchanged registry bootstrap, decouple eager imports; RED/GREEN parity and import tests | PENDING | pending; revert extraction and tests |
 | LB-04 | HTTP 410/CLI exit 2 refusal before side effects; preserve readers/help; RED/GREEN contracts | PENDING | pending; revert refusal and tests |
 | LB-05 | Delete only verified execution-only leaves; zero retained callers; retain shared fidelity checks | PENDING | pending; revert deletions/tests |
@@ -36,5 +36,6 @@ Retire only legacy replay execution after separating retained imports and data r
 - Installation: isolated single Python venv created; PyPI wheel-only dry-run and install (`requirements.txt`, `requirements-nautilus.txt`, observed-version constraint for 8 direct packages), pip check clean. `npm ci --ignore-scripts --no-audit --no-fund` from official registry and lockfile installed 325 packages; Vitest CLI 4.1.6. No global installation/build. C: free ~16 GB. One verifier's `env -i` Node version invocation crashed (exit 134), but parent had already run the worktree Vitest CLI successfully; investigate sanitized Windows Node environment before tests. No tests or native review evidence yet.
 - Read-only verifier: SHA baseline confirmed, canonical Nautilus hash `1a8f1ee455456b3e`, 70 files (58+12), effective config 857 bytes/schema 1; concatenated SHA-256 `632b6b2ddd391ce6578b361c311f1b3cbc5221645ed8ad3489764c3848078104`. No protected tracked source change. `cmp` against live docs now differs by design due to isolated authority update, not an unexplained drift.
 - Read-only `gentle-ai review mode status`: on, decided by global; review remains user-owned and candidate-scoped. Owner chose `feature-branch-chain` as local delivery layout; no push/PR/merge authority.
+- LB-01 structural checks: `git diff --check` and staged diff check passed; scoped local commit `82263d0069a6c225fc232a0c9a09709a50de2849` adds only two approved docs and this tracker (321 added lines). No source/test files, builds, service probes, hash-source changes or live checkout tracked edits. Tooling checks: `pip check` clean and Vitest CLI 4.1.6; full behavior tests intentionally belong to LB-02/06, not reported as passes. Worktree C: still ~16 GB free. LB-02 is now next.
 
 Update after every verified transition; do not mark complete on partial/failed checks. Each completed unit ends in a scoped local Conventional work-unit commit and records its SHA here.
