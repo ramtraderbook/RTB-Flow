@@ -2018,10 +2018,9 @@ async def cmd_auto_run(args: argparse.Namespace) -> int:
                 print("  ⚠  DRY-RUN — backtest deshabilitado")
             print(f"{'─' * 60}\n")
 
-        # Bootstrap IndicatorRegistry desde el runtime (igual que replay.py)
-        from backend.backtest.replay import BacktestReplay
-        _replay = BacktestReplay()
-        _registry, _, _ = _replay._setup_modules()
+        # Bootstrap IndicatorRegistry (bootstrap compartido, sin replay legacy)
+        from backend.registry_bootstrap import build_backtest_registry
+        _registry, _, _ = build_backtest_registry()
 
         # Crear y ejecutar el iterator
         iterator = StrategyIterator(

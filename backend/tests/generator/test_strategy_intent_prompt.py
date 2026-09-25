@@ -163,8 +163,10 @@ async def test_worker_passes_reconstructed_intent_to_engine():
     engine = MagicMock()
     engine.run_llm = AsyncMock(return_value=summary)
     engine.is_paused = False
-    replay = MagicMock()
-    replay._setup_modules.return_value = (MagicMock(), None, None)
+    # LB-03: el worker preciso arma su registry vía registry_bootstrap, ya no vía
+    # BacktestReplay. Parchear el bootstrap real para que el test no construya los
+    # módulos General/OrderFlow de verdad.
+    fake_registry_result = (MagicMock(), None, None)
     with patch.dict(os.environ, {"BINANCE_API_KEY": "test", "BINANCE_API_SECRET": "test"}), \
          patch.object(worker, "_open_db", AsyncMock(return_value=connection)), \
          patch.object(worker, "_fetch_run_row", AsyncMock(return_value=row)), \
@@ -172,7 +174,8 @@ async def test_worker_passes_reconstructed_intent_to_engine():
          patch.object(worker, "_check_pause_requested", AsyncMock(return_value=False)), \
          patch("backend.storage.database.Database"), \
          patch("backend.generator.storage.GeneratorStorage", return_value=storage), \
-         patch("backend.backtest.replay.BacktestReplay", return_value=replay), \
+         patch("backend.registry_bootstrap.build_backtest_registry",
+               return_value=fake_registry_result), \
          patch("backend.generator.engine.GeneratorEngine", return_value=engine):
         await worker._run("llm_request_2", "test.db", "data")
     assert engine.run_llm.await_args.kwargs["strategy_intent"] == intent

@@ -237,14 +237,20 @@ async def _run(run_id: str, db_path: str, data_dir: str) -> None:
         await conn.commit()
 
         # 7. Construir engine sin ws_manager (subprocess no tiene acceso)
-        from backend.backtest.replay import BacktestReplay
         from backend.generator.engine import GeneratorEngine
+        from backend.registry_bootstrap import build_backtest_registry
 
-        replay = BacktestReplay()
         if run_config.backtest_mode == "full":
+            # Modo 'full' RETIRADO — fail-loud. El rechazo se preserva vía
+            # replay._setup_modules_full() (misma excepción y mensaje que
+            # siempre); solo este camino de rechazo importa el replay, el
+            # bootstrap del registry NO pasa por BacktestReplay (LB-03).
+            from backend.backtest.replay import BacktestReplay
+
+            replay = BacktestReplay()
             registry, _, _, _ = await replay._setup_modules_full()
         else:
-            registry, _, _ = replay._setup_modules()
+            registry, _, _ = build_backtest_registry()
 
         engine = GeneratorEngine(data_dir=data_dir, indicator_registry=registry)
 

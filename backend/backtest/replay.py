@@ -19,6 +19,7 @@ from backend.backtest.report import ReportGenerator
 from backend.backtest.data_loader import DataLoader
 from backend.backtest.indicator_availability import check_indicators_available
 from backend.signals.models import BacktestInvalidStrategyError
+from backend.registry_bootstrap import BacktestRESTStub, build_backtest_registry
 
 if TYPE_CHECKING:
     from backend.storage.database import Database
@@ -33,11 +34,10 @@ def _period_start_ms(timestamp_ms: int, duration_seconds: int) -> int:
     return (ts_sec // duration_seconds) * duration_seconds * 1000
 
 
-class _BacktestRESTStub:
-    """Stub mínimo de REST client para módulos que lo requieren en backtest."""
-    async def get_klines(self, interval: str = "1d", limit: int = 365) -> list:
-        """En backtest los klines no se necesitan vía REST."""
-        return []
+# Alias retenido: backend/execution/backtest_executor.py y tests/scripts
+# existentes importan el stub vía este módulo. El cuerpo canónico vive en
+# backend.registry_bootstrap (extraído en LB-03).
+_BacktestRESTStub = BacktestRESTStub
 
 
 class BacktestReplay:
@@ -318,18 +318,12 @@ class BacktestReplay:
     def _setup_modules(self):
         """Crea registry con módulos General y OrderFlow para backtest.
 
-        Nota: _backtest_vectorized se aplica SOLO en modo fast.
-        En precise/full se activa el replay trade-aware que llama process_trade()
-        tick por tick, por lo que _backtest_vectorized queda False.
+        Delegador fino de ``backend.registry_bootstrap.build_backtest_registry()``
+        (extraído en LB-03 para que el Generator prepare su registry sin
+        importar este módulo en retiro). El cuerpo canónico y la nota sobre
+        ``_backtest_vectorized`` viven en el docstring de ese helper.
         """
-        stub = _BacktestRESTStub()
-        registry = IndicatorRegistry()
-        general_mod = GeneralModule(stub)
-        general_mod._backtest_mode = True  # suprimir spam de logs por ciclo
-        orderflow_mod = OrderFlowModule(registry=registry)
-        registry.register_module(general_mod)
-        registry.register_module(orderflow_mod)
-        return registry, general_mod, orderflow_mod
+        return build_backtest_registry()
 
     async def _setup_modules_full(self):
         """Crea registry con General + OrderFlow + DepthModule para modo full.

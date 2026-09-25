@@ -1,15 +1,14 @@
 """LB-02 retained-contract characterization — Generator registry bootstrap.
 
-Baseline characterization of the Generator-side preparation path that LB-03
-will extract into ``backend/registry_bootstrap.py``. These tests pin the
-CURRENT contract so the extraction preserves it byte-for-byte in semantics:
+Characterization of the Generator-side preparation path that LB-03 extracted
+into ``backend/registry_bootstrap.py``. These tests pin that contract so the
+extraction keeps it byte-for-byte in semantics:
 
-  - ``worker.py`` bootstrap consumes ``BacktestReplay()._setup_modules()``
-    as ``(registry, _, _)`` — tuple shape, module order, flags, no-network
-    REST stub, and no depth module (full mode is retired fail-loud).
-  - ``backend.backtest`` eager import coupling still exposes the execution
-    classes at package level (the coupling LB-03 decouples; this pins what
-    must NOT break silently until then).
+  - the bootstrap returns ``(registry, general, orderflow)`` — tuple shape,
+    module order, flags, no-network REST stub, and no depth module (full
+    mode is retired fail-loud);
+  - ``backend.backtest`` no longer eagerly imports the execution classes
+    (the LB-03 decoupled contract; the package stays import-light);
   - ``backend/generator/engine_policy.py`` legacy-engine rejection rule is a
     pure predicate with a stable, actionable message.
 
@@ -23,20 +22,21 @@ import inspect
 import pytest
 
 import backend.backtest as backtest_package
-from backend.backtest.replay import BacktestReplay, _BacktestRESTStub
+from backend.backtest.replay import BacktestReplay
 from backend.generator.engine_policy import (
     LEGACY_ENGINE_RETIRED_MSG,
     is_legacy_engine_requested,
 )
+from backend.registry_bootstrap import BacktestRESTStub, build_backtest_registry
 
 
 class TestWorkerRegistryBootstrap:
-    """worker.py:239-247 bootstrap contract (precise path)."""
+    """worker.py precise-path bootstrap contract (build_backtest_registry)."""
 
     @pytest.fixture()
     def bootstrap(self):
-        """Mirrors the worker's construction: replay._setup_modules()."""
-        return BacktestReplay()._setup_modules()
+        """Mirrors the worker's construction: build_backtest_registry()."""
+        return build_backtest_registry()
 
     def test_tuple_shape_worker_consumes(self, bootstrap) -> None:
         registry, _, _ = bootstrap
@@ -53,7 +53,7 @@ class TestWorkerRegistryBootstrap:
 
     def test_rest_dependency_is_network_free_stub(self, bootstrap) -> None:
         _, general_mod, _ = bootstrap
-        assert isinstance(general_mod._rest, _BacktestRESTStub)
+        assert isinstance(general_mod._rest, BacktestRESTStub)
         assert asyncio.run(general_mod._rest.get_klines()) == []
 
     def test_no_depth_module_registered(self, bootstrap) -> None:
@@ -68,6 +68,17 @@ class TestWorkerRegistryBootstrap:
         """worker.py calls it without await — must stay synchronous."""
         assert not inspect.iscoroutinefunction(BacktestReplay._setup_modules)
 
+    def test_setup_modules_delegates_to_shared_bootstrap(self) -> None:
+        """The replay method is now a thin delegator (LB-03)."""
+        replay_registry, replay_general, replay_orderflow = (
+            BacktestReplay()._setup_modules()
+        )
+        assert list(replay_registry.get_all_modules().keys()) == ["general", "orderflow"]
+        assert replay_general._backtest_mode is True
+        assert isinstance(replay_general._rest, BacktestRESTStub)
+        assert replay_registry.get_module("general") is replay_general
+        assert replay_registry.get_module("orderflow") is replay_orderflow
+
     def test_setup_modules_full_is_async_and_raises(self) -> None:
         """worker.py awaits it for backtest_mode == 'full' — retired fail-loud."""
         assert inspect.iscoroutinefunction(BacktestReplay._setup_modules_full)
@@ -77,22 +88,25 @@ class TestWorkerRegistryBootstrap:
 
 
 class TestBacktestPackageImportCoupling:
-    """backend/backtest/__init__.py eager execution imports (LB-03 baseline).
+    """backend/backtest/__init__.py decoupled contract (LB-03).
 
-    Pins the CURRENT package surface: importing the package eagerly imports
-    and re-exports the execution classes. LB-03 decouples this; until then,
-    these attributes must keep resolving so retained importers don't break.
+    The package no longer eagerly imports the legacy execution modules.
+    The CamelCase execution class names must no longer be re-exported at
+    package level (submodule imports only bind lowercase module attributes,
+    so these assertions are stable regardless of session import order).
+    sys.modules cleanliness of the package/submodule imports is pinned by
+    ``backend/tests/test_backtest_import_decoupling.py`` (subprocess-based).
     """
 
-    def test_replay_class_exported(self) -> None:
-        assert backtest_package.BacktestReplay is BacktestReplay
+    def test_replay_class_not_reexported(self) -> None:
+        assert not hasattr(backtest_package, "BacktestReplay")
 
-    def test_execution_classes_exported(self) -> None:
-        assert hasattr(backtest_package, "BacktestConfig")
-        assert hasattr(backtest_package, "TradeSimulator")
-        assert hasattr(backtest_package, "SimulatedTrade")
-        assert hasattr(backtest_package, "BacktestMetrics")
-        assert hasattr(backtest_package, "ReportGenerator")
+    def test_execution_classes_not_reexported(self) -> None:
+        assert not hasattr(backtest_package, "BacktestConfig")
+        assert not hasattr(backtest_package, "TradeSimulator")
+        assert not hasattr(backtest_package, "SimulatedTrade")
+        assert not hasattr(backtest_package, "BacktestMetrics")
+        assert not hasattr(backtest_package, "ReportGenerator")
 
 
 class TestLegacyEnginePolicy:

@@ -7,7 +7,8 @@ RED/GREEN behavior-change tests (per docs/LEGACY_BACKTEST_RETIREMENT_PLAN.md,
 LB-02 scope: "no production behavior changes").
 
 Surfaces covered (all offline, mocked/synthetic — no network, no services):
-  1. ``_BacktestRESTStub`` + ``BacktestReplay._setup_modules()`` registry
+  1. ``BacktestRESTStub`` (via ``backend.registry_bootstrap``) +
+     ``BacktestReplay._setup_modules()`` registry
      tuple: order, module names, flags, no-network stub.
   2. Backend market GET contract (``/price``, ``/metrics``, ``/dom``,
      ``/indicators/snapshot``) with a mocked app state — the Hermes-facing
@@ -37,8 +38,9 @@ from backend.api import routes as market_routes
 from backend.api.ws_server import ConnectionManager, BroadcastQueue
 from backend.backtest.data_loader import DataLoader
 from backend.backtest.indicator_availability import check_indicators_available
-from backend.backtest.replay import BacktestReplay, _BacktestRESTStub
+from backend.backtest.replay import BacktestReplay
 from backend.config import TIMEFRAMES
+from backend.registry_bootstrap import BacktestRESTStub
 
 
 # ────────────────────────────────────────────────────────────────────────
@@ -50,15 +52,29 @@ class TestBacktestRESTStub:
     """The REST stub used by the backtest bootstrap must be network-free."""
 
     def test_get_klines_returns_empty_list(self) -> None:
-        stub = _BacktestRESTStub()
+        stub = BacktestRESTStub()
         result = asyncio.run(stub.get_klines())
         assert result == []
         assert isinstance(result, list)
 
     def test_get_klines_accepts_interval_and_limit(self) -> None:
-        stub = _BacktestRESTStub()
+        stub = BacktestRESTStub()
         result = asyncio.run(stub.get_klines(interval="1h", limit=10))
         assert result == []
+
+
+class TestReplayStubAlias:
+    """Retained callers import the stub via the replay alias — thin pin.
+
+    ``backend/execution/backtest_executor.py`` (and existing scripts/tests)
+    import ``backend.backtest.replay._BacktestRESTStub``; the alias must keep
+    pointing at the canonical ``backend.registry_bootstrap.BacktestRESTStub``.
+    """
+
+    def test_replay_alias_is_shared_stub(self) -> None:
+        import backend.backtest.replay as replay_mod
+
+        assert replay_mod._BacktestRESTStub is BacktestRESTStub
 
 
 class TestSetupModulesContract:
@@ -93,7 +109,7 @@ class TestSetupModulesContract:
     def test_general_module_uses_stub_rest(self, setup) -> None:
         """The REST dependency is the network-free stub, not a real client."""
         _, general_mod, _ = setup
-        assert isinstance(general_mod._rest, _BacktestRESTStub)
+        assert isinstance(general_mod._rest, BacktestRESTStub)
 
     def test_orderflow_module_registered_in_registry(self, setup) -> None:
         registry, _, orderflow_mod = setup
