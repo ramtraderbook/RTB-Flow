@@ -9,16 +9,25 @@ Uso básico:
 
 import argparse
 import asyncio
+import json
 import os
 import sys
 
 # Añadir raíz del proyecto al path
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from backend.backtest.config import BacktestConfig
-from backend.backtest.replay import BacktestReplay
-from backend.backtest.data_loader import DataLoader
-from backend.backtest.report import ReportGenerator
+# LB-04: los imports pesados del motor legacy (config, replay, data_loader,
+# report) YA NO se resuelven a nivel de módulo. ``--help`` y ``--info`` deben
+# funcionar sin tocar el motor de ejecución; la ejecución se niega antes de
+# importar cualquiera de esos módulos (ver guard en ``main()``).
+#
+# Destino de cada import que antes era module-level:
+#   backend.backtest.config      -> dentro de run_backtest(args)
+#   backend.backtest.replay      -> dentro de run_backtest(args)
+#   backend.backtest.data_loader -> dentro de show_data_info() (solo --info)
+#   backend.backtest.report      -> era un import module-level SIN uso en este
+#                                   script (ReportGenerator solo lo usa
+#                                   backend/backtest/replay.py): eliminado.
 
 
 def parse_args():
@@ -125,6 +134,9 @@ Ejemplos:
 
 def show_data_info(data_dir: str, symbol: str) -> None:
     """Muestra rangos de datos disponibles."""
+    # LB-04: import lazy — solo la rama --info toca DataLoader.
+    from backend.backtest.data_loader import DataLoader
+
     loader = DataLoader(data_dir)
     ranges = loader.get_available_ranges(symbol)
 
@@ -140,6 +152,11 @@ def show_data_info(data_dir: str, symbol: str) -> None:
 
 
 async def run_backtest(args) -> None:
+    # LB-04: imports legacy ejecución, solo alcanzables si el caller decidió
+    # ejecutar (hoy inalcanzable: el guard de retiro en main() sale antes).
+    from backend.backtest.config import BacktestConfig
+    from backend.backtest.replay import BacktestReplay
+
     import logging
 
     level = logging.WARNING if args.quiet else logging.INFO
@@ -260,6 +277,38 @@ async def run_backtest(args) -> None:
 
 def main():
     args = parse_args()
+
+    # LB-04: --info sigue siendo un inspector de datos read-only (DataLoader
+    # se importa lazy dentro de show_data_info) y no recibe el guard de retiro.
+    if args.info:
+        show_data_info(args.data_dir, args.symbol)
+        return
+
+    # LB-04 RETIREMENT GUARD — la ejecución legacy se niega ANTES de:
+    #   - importar backend.backtest.config / replay / report
+    #   - abrir conexión a DB (Database.connect)
+    #   - crear directorios, logs o el stack recorder/DataLoader
+    # Payload machine-readable, espejo del HTTP 410 de los endpoints.
+    print(
+        json.dumps({
+            "success": False,
+            "status": "retired",
+            "code": "legacy_backtest_retired",
+            "message": (
+                "El backtester legacy está RETIRADO. Usa el motor Nautilus "
+                "(canónico): scripts/run_backtest_nautilus.py (Cribado con "
+                "--use-nautilus-cache para señales; Replay Nautilus para PnL "
+                "fiel a paper/real). --info sigue disponible como inspector "
+                "de datos read-only."
+            ),
+            "replacement": "scripts/run_backtest_nautilus.py",
+        }),
+        file=sys.stderr,
+    )
+    sys.exit(2)
+
+    # ── Código de ejecución legacy, INALCANZABLE desde LB-04 ──────────────
+    # Se conserva sin cambios hasta LB-05 (removal de hojas execution-only).
 
     # RETIRO 3.8b: `POST /api/cache/build` era el ÚNICO lugar que rechazaba
     # construir cache legacy fuera de modo `precise` (HTTP 400). Al retirar ese

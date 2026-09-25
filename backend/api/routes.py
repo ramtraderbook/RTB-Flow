@@ -59,6 +59,29 @@ _current_backtest_task: Optional[asyncio.Task] = None
 _current_backtest_job: dict = {}  # {job_id, status, progress, message, result, error}
 
 
+def _legacy_backtest_retired_payload() -> dict:
+    """Shared 410 payload for the retired legacy backtest execution surface (LB-04).
+
+    Defined once so the HTTP body stays identical across the three retired
+    endpoints. The refusal must happen before any side effect (job-id
+    generation, task creation, globals mutation, WS publish, DB access).
+    """
+    return {
+        "success": False,
+        "status": "retired",
+        "code": "legacy_backtest_retired",
+        "message": (
+            "La ejecución de backtests del motor legacy está RETIRADA. "
+            "Usa el motor Nautilus (canónico): scripts/run_backtest_nautilus.py "
+            "(Cribado con --use-nautilus-cache para filtrar candidatos por "
+            "señales; Replay Nautilus para PnL fiel). El historial "
+            "(GET /api/backtest/runs) y la disponibilidad de datos "
+            "(GET /api/backtest/data-availability) siguen disponibles."
+        ),
+        "replacement": "scripts/run_backtest_nautilus.py",
+    }
+
+
 # ── Endpoints ─────────────────────────────────────────────────────────
 
 @router.get("/health")
@@ -2048,120 +2071,34 @@ async def run_backtest(
     sizing_mode: str = Query(default="strategy", description="strategy | convergence | fixed_usd — 'strategy' usa el modo definido en el YAML"),
     fixed_usd_amount: float = Query(default=100.0, ge=1.0, description="Monto fijo USDT por operación cuando sizing_mode=fixed_usd"),
 ) -> dict:
-    """Inicia un backtest en background y retorna inmediatamente.
+    """RETIRADO (LB-04): el motor legacy ya no ejecuta backtests por HTTP.
 
-    Para consultar progreso usar GET /api/backtest/status.
-    El progreso se envía también por WebSocket (tipo 'backtest_progress').
+    La negación ocurre ANTES de cualquier side effect: sin job-id, sin task,
+    sin tocar ``_current_backtest_job`` / ``_current_backtest_task``, sin
+    publish por WS, sin acceso a DB. El historial (``/backtest/runs``) y la
+    disponibilidad de datos siguen disponibles por endpoints separados.
     """
-    global _current_backtest_task, _current_backtest_job
-
-    # Verificar que no haya un job corriendo
-    if _current_backtest_task is not None and not _current_backtest_task.done():
-        raise HTTPException(
-            status_code=409,
-            detail=f"Ya hay un backtest en curso: {_current_backtest_job.get('job_id')}. "
-            f"Usa POST /api/backtest/cancel primero.",
-        )
-
-    if mode not in ("fast", "precise", "full"):
-        raise HTTPException(status_code=400, detail="mode debe ser 'fast', 'precise' o 'full'")
-
-    if mode == "full":
-        raise HTTPException(
-            status_code=422,
-            detail=(
-                "Modo 'full' del backtester legacy está RETIRADO: instancia "
-                "DepthModule (Módulo 3.2), que corre en wall-clock y produce "
-                "una salida NO determinística — viola el contrato de fidelidad "
-                "del proyecto. Usa el motor Nautilus (canónico) en su lugar: "
-                "scripts/run_backtest_nautilus.py (Cribado o Replay Nautilus)."
-            ),
-        )
-
-    if sizing_mode not in ("strategy", "convergence", "fixed_usd"):
-        raise HTTPException(status_code=400, detail="sizing_mode debe ser 'strategy', 'convergence' o 'fixed_usd'")
-
-    import os
-    strategies_dir = os.path.join(
-        os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-        "signals", "strategies"
-    )
-
-    # Generar job_id
-    job_id = str(uuid.uuid4())[:8]
-
-    # Preparar config dict para pasar a la task
-    config_dict = {
-        "strategy_name": None if strategy_name == "all" else strategy_name,
-        "date_from": date_from,
-        "date_to": date_to,
-        "mode": mode,
-        "initial_capital": initial_capital,
-        "leverage": leverage,
-        "symbol": symbol,
-        "data_dir": data_dir,
-        "slippage_pct": slippage_pct,
-        "sizing_mode": sizing_mode,
-        "fixed_usd_amount": fixed_usd_amount,
-        "strategies_dir": strategies_dir,
-    }
-
-    # Lanzar task en background
-    _current_backtest_task = asyncio.create_task(
-        _run_backtest_job(job_id, config_dict),
-        name=f"backtest-job-{job_id}",
-    )
-
-    logger.info("Backtest job %s iniciado en background", job_id)
-
-    return {
-        "job_id": job_id,
-        "status": "started",
-        "message": "Backtest iniciado en background",
-    }
+    raise HTTPException(status_code=410, detail=_legacy_backtest_retired_payload())
 
 
 @router.get("/backtest/status")
 async def get_backtest_status() -> dict:
-    """Retorna el estado actual del job de backtest.
+    """RETIRADO (LB-04): el estado del job legacy ya no existe.
 
-    Estados posibles: idle, running, completed, error
+    Sin lectura ni escritura de ``_current_backtest_job`` /
+    ``_current_backtest_task`` — la negación es el primer statement.
     """
-    global _current_backtest_job, _current_backtest_task
-
-    if not _current_backtest_job:
-        return {"status": "idle"}
-
-    # Verificar si la task terminó pero no se limpió
-    if _current_backtest_task is not None and _current_backtest_task.done():
-        # La task terminó, mantener el último estado (completed o error)
-        pass
-
-    return dict(_current_backtest_job)
+    raise HTTPException(status_code=410, detail=_legacy_backtest_retired_payload())
 
 
 @router.post("/backtest/cancel")
 async def cancel_backtest() -> dict:
-    """Cancela el job de backtest en curso si está corriendo."""
-    global _current_backtest_task, _current_backtest_job
+    """RETIRADO (LB-04): no hay job legacy que cancelar.
 
-    if _current_backtest_task is None or _current_backtest_task.done():
-        raise HTTPException(status_code=404, detail="No hay ningún backtest en curso para cancelar")
-
-    job_id = _current_backtest_job.get("job_id", "unknown")
-    _current_backtest_task.cancel()
-
-    # Actualizar estado
-    _current_backtest_job["status"] = "cancelled"
-    _current_backtest_job["message"] = "Backtest cancelado por el usuario"
-
-    ws = _get_ws_manager()
-    if ws:
-        ws.send_backtest_progress(dict(_current_backtest_job))
-
-    logger.info("Backtest job %s cancelado", job_id)
-
-    return {"status": "cancelled", "job_id": job_id}
+    Sin cancel de task, sin mutación de globals, sin publish por WS —
+    la negación es el primer statement.
+    """
+    raise HTTPException(status_code=410, detail=_legacy_backtest_retired_payload())
 
 
 @router.get("/backtest/runs")
