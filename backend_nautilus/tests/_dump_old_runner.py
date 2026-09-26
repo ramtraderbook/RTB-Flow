@@ -1,6 +1,45 @@
 
+"""RETIRED (LB-05) ad-hoc legacy-engine A/B tool: drives the deleted legacy
+BacktestReplay. Kept as a record of the old-side capture; refuses when run.
+"""
 from __future__ import annotations
-import asyncio, json, logging, os, sys
+
+import json
+import sys
+
+
+def _refuse_legacy_engine() -> None:
+    """LB-05: refuse through the shared contract in backend/backtest/retirement.py."""
+    try:
+        from backend.backtest.retirement import emit_cli_refusal
+
+        rc = emit_cli_refusal()
+    except Exception:
+        payload = {
+            "success": False,
+            "status": "retired",
+            "code": "legacy_backtest_retired",
+            "message": (
+                "La ejecución de backtests del motor legacy está RETIRADA. "
+                "Usa el motor Nautilus (canónico): scripts/run_backtest_nautilus.py."
+            ),
+            "replacement": "scripts/run_backtest_nautilus.py",
+        }
+        print(json.dumps(payload, ensure_ascii=False), file=sys.stderr)
+        rc = 2
+    raise SystemExit(rc)
+
+
+if __name__ == "__main__":
+# Guard placed BEFORE the module-level sys.path/os.chdir bootstrap below:
+# those side effects point at a foreign MASTER_ROOT and would fail (or move
+# the process' cwd) before a bottom-of-file guard could run.
+    _refuse_legacy_engine()
+
+
+import asyncio, os
+import logging
+
 logging.basicConfig(level=logging.WARNING)
 MASTER_ROOT = 'C:/Users/ramir/Desktop/RTB-Flow-v1.0'
 sys.path.insert(0, MASTER_ROOT)
@@ -133,4 +172,6 @@ async def main():
         json.dump(captures, f, indent=2)
     print(f"[OLD] Written {len(captures)} captures -> {OUT_FILE}", flush=True)
 
-asyncio.run(main())
+
+if __name__ == "__main__":  # unreachable: the refusal above exits first
+    asyncio.run(main())

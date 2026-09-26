@@ -1,15 +1,15 @@
 """LB-02 retained-contract characterization — legacy retirement (isolated branch).
 
 Characterizes RETAINED contracts that the legacy-backtester retirement must
-not disturb. These are BASELINE tests: they pass on the pre-retirement code
-and exist to detect accidental contract drift in LB-03..LB-05. They are NOT
-RED/GREEN behavior-change tests (per docs/LEGACY_BACKTEST_RETIREMENT_PLAN.md,
-LB-02 scope: "no production behavior changes").
+not disturb. Post LB-05 the legacy execution leaves (``replay`` et al.) are
+deleted, so the registry-tuple contract is now sourced from
+``backend.registry_bootstrap`` (``build_backtest_registry``) with identical
+assertions. These are BASELINE tests: they detect accidental contract drift.
 
 Surfaces covered (all offline, mocked/synthetic — no network, no services):
   1. ``BacktestRESTStub`` (via ``backend.registry_bootstrap``) +
-     ``BacktestReplay._setup_modules()`` registry
-     tuple: order, module names, flags, no-network stub.
+     ``build_backtest_registry()`` registry tuple: order, module names,
+     flags, no-network stub.
   2. Backend market GET contract (``/price``, ``/metrics``, ``/dom``,
      ``/indicators/snapshot``) with a mocked app state — the Hermes-facing
      protected boundary (G1).
@@ -38,9 +38,8 @@ from backend.api import routes as market_routes
 from backend.api.ws_server import ConnectionManager, BroadcastQueue
 from backend.backtest.data_loader import DataLoader
 from backend.backtest.indicator_availability import check_indicators_available
-from backend.backtest.replay import BacktestReplay
 from backend.config import TIMEFRAMES
-from backend.registry_bootstrap import BacktestRESTStub
+from backend.registry_bootstrap import BacktestRESTStub, build_backtest_registry
 
 
 # ────────────────────────────────────────────────────────────────────────
@@ -63,26 +62,30 @@ class TestBacktestRESTStub:
         assert result == []
 
 
-class TestReplayStubAlias:
-    """Retained callers import the stub via the replay alias — thin pin.
+class TestReplayStubAliasRetired:
+    """The ``backend.backtest.replay`` alias is gone with the engine (LB-05).
 
-    ``backend/execution/backtest_executor.py`` (and existing scripts/tests)
-    import ``backend.backtest.replay._BacktestRESTStub``; the alias must keep
-    pointing at the canonical ``backend.registry_bootstrap.BacktestRESTStub``.
+    The canonical stub is ``backend.registry_bootstrap.BacktestRESTStub``;
+    any caller still importing the old alias must fail loudly.
     """
 
-    def test_replay_alias_is_shared_stub(self) -> None:
-        import backend.backtest.replay as replay_mod
+    def test_replay_module_no_longer_importable(self) -> None:
+        import importlib
 
-        assert replay_mod._BacktestRESTStub is BacktestRESTStub
+        with pytest.raises(ModuleNotFoundError):
+            importlib.import_module("backend.backtest.replay")
 
 
 class TestSetupModulesContract:
-    """BacktestReplay._setup_modules() tuple contract (worker + run() consume it)."""
+    """Registry tuple contract (now via ``build_backtest_registry()``).
+
+    Same assertions as the pre-deletion ``BacktestReplay._setup_modules()``
+    baseline: order, flags, no-network stub, no depth module.
+    """
 
     @pytest.fixture()
     def setup(self):
-        return BacktestReplay()._setup_modules()
+        return build_backtest_registry()
 
     def test_returns_three_tuple(self, setup) -> None:
         registry, general_mod, orderflow_mod = setup
@@ -126,16 +129,18 @@ class TestSetupModulesContract:
 
 
 class TestSetupModulesFullRetired:
-    """Mode 'full' stays fail-loud (retired at the shared choke point)."""
+    """Mode 'full' execution is physically deleted (LB-05).
 
-    @pytest.mark.asyncio
-    async def test_raises_runtime_error(self) -> None:
-        replay = BacktestReplay()
-        with pytest.raises(RuntimeError) as excinfo:
-            await replay._setup_modules_full()
-        msg = str(excinfo.value)
-        assert "full" in msg
-        assert "RETIRADO" in msg
+    The old ``BacktestReplay._setup_modules_full()`` RuntimeError guard lived
+    on the deleted replay module; the mode is now unreachable by construction
+    (pinned by test_backtest_deletion_contract.py).
+    """
+
+    def test_full_mode_module_deleted(self) -> None:
+        import importlib
+
+        with pytest.raises(ModuleNotFoundError):
+            importlib.import_module("backend.backtest.replay")
 
 
 # ────────────────────────────────────────────────────────────────────────

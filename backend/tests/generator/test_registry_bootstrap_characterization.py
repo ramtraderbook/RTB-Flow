@@ -1,14 +1,14 @@
-"""LB-02 retained-contract characterization — Generator registry bootstrap.
+"""LB-02/LB-05 retained-contract characterization — Generator registry bootstrap.
 
 Characterization of the Generator-side preparation path that LB-03 extracted
-into ``backend/registry_bootstrap.py``. These tests pin that contract so the
-extraction keeps it byte-for-byte in semantics:
+into ``backend/registry_bootstrap.py`` and LB-05 kept as the sole registry
+source once the legacy execution leaves were deleted:
 
   - the bootstrap returns ``(registry, general, orderflow)`` — tuple shape,
-    module order, flags, no-network REST stub, and no depth module (full
-    mode is retired fail-loud);
+    module order, flags, no-network REST stub, and no depth module;
   - ``backend.backtest`` no longer eagerly imports the execution classes
-    (the LB-03 decoupled contract; the package stays import-light);
+    (and, post LB-05, the execution modules are physically deleted — pinned
+    by ``backend/tests/test_backtest_deletion_contract.py``);
   - ``backend/generator/engine_policy.py`` legacy-engine rejection rule is a
     pure predicate with a stable, actionable message.
 
@@ -17,12 +17,10 @@ All offline: constructing the bootstrap touches no network and no services.
 from __future__ import annotations
 
 import asyncio
-import inspect
 
 import pytest
 
 import backend.backtest as backtest_package
-from backend.backtest.replay import BacktestReplay
 from backend.generator.engine_policy import (
     LEGACY_ENGINE_RETIRED_MSG,
     is_legacy_engine_requested,
@@ -64,27 +62,9 @@ class TestWorkerRegistryBootstrap:
         registry, _, _ = bootstrap
         assert set(registry.get_snapshot().keys()) == {"general", "orderflow"}
 
-    def test_setup_modules_is_sync(self) -> None:
-        """worker.py calls it without await — must stay synchronous."""
-        assert not inspect.iscoroutinefunction(BacktestReplay._setup_modules)
 
-    def test_setup_modules_delegates_to_shared_bootstrap(self) -> None:
-        """The replay method is now a thin delegator (LB-03)."""
-        replay_registry, replay_general, replay_orderflow = (
-            BacktestReplay()._setup_modules()
-        )
-        assert list(replay_registry.get_all_modules().keys()) == ["general", "orderflow"]
-        assert replay_general._backtest_mode is True
-        assert isinstance(replay_general._rest, BacktestRESTStub)
-        assert replay_registry.get_module("general") is replay_general
-        assert replay_registry.get_module("orderflow") is replay_orderflow
-
-    def test_setup_modules_full_is_async_and_raises(self) -> None:
-        """worker.py awaits it for backtest_mode == 'full' — retired fail-loud."""
-        assert inspect.iscoroutinefunction(BacktestReplay._setup_modules_full)
-        replay = BacktestReplay()
-        with pytest.raises(RuntimeError, match="RETIRADO"):
-            asyncio.run(replay._setup_modules_full())
+# The ``_setup_modules`` delegator tests were deleted with the replay module
+# (LB-05); ``build_backtest_registry()`` above is now the sole registry source.
 
 
 class TestBacktestPackageImportCoupling:

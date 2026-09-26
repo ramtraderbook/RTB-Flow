@@ -1,20 +1,18 @@
-"""LB-03 dependency test — registry bootstrap extraction + import decoupling.
+"""LB-03/LB-05 dependency tests — registry bootstrap + import decoupling.
 
-Behavior contract introduced by LB-03
-(docs/LEGACY_BACKTEST_RETIREMENT_PLAN.md, "EXTRACT" rows):
+Post-deletion contract (LB-05): the legacy execution leaves are physically
+GONE (``backend.backtest.replay`` / ``simulator`` / ``metrics`` / ``report``
+/ ``config``, plus ``backend.execution.backtest_executor`` — pinned by
+``test_backtest_deletion_contract.py``). What still matters here:
 
   1. ``backend.registry_bootstrap`` builds the backtest IndicatorRegistry
      (general → orderflow order, network-free REST stub, ``_backtest_mode``
-     flag, no depth module) WITHOUT importing ``backend.backtest.replay``.
-  2. ``backend/backtest/__init__.py`` no longer eagerly imports the legacy
-     execution modules: importing the package — or a shared retained
-     submodule (``data_loader`` / ``indicator_availability``) — must leave
-     ``replay`` / ``simulator`` / ``metrics`` / ``report`` / ``config`` out
-     of ``sys.modules``.
-  3. ``backend.backtest.replay`` keeps a thin ``_setup_modules()`` delegator
-     and the ``_BacktestRESTStub`` alias for retained callers
-     (``backend/execution/backtest_executor.py``, existing tests/scripts).
-  4. The Generator worker's precise path builds its registry via
+     flag, no depth module) WITHOUT importing any legacy execution module.
+  2. Importing the ``backend.backtest`` package — or a retained submodule
+     (``data_loader`` / ``indicator_availability``) — must leave the
+     retired execution module names out of ``sys.modules`` (trivially true
+     post-deletion, kept as a drift tripwire).
+  3. The Generator worker's precise path builds its registry via
      ``build_backtest_registry()`` — it must succeed with
      ``backend.backtest.replay`` unimportable (verified in a subprocess with
      a meta-path blocker), and never instantiate ``BacktestReplay``.
@@ -186,28 +184,8 @@ class TestBacktestPackageDecoupling:
 
 
 # ────────────────────────────────────────────────────────────────────────
-# 3. replay.py — thin delegator + retained alias
+# 3. replay.py — deleted with the engine (LB-05); see deletion contract test
 # ────────────────────────────────────────────────────────────────────────
-
-
-class TestReplayDelegator:
-    """BacktestReplay._setup_modules() delegates; alias stays importable."""
-
-    def test_setup_modules_delegates_to_shared_bootstrap(self) -> None:
-        from backend.backtest.replay import BacktestReplay
-        from backend.registry_bootstrap import build_backtest_registry
-
-        (registry, general_mod, orderflow_mod) = BacktestReplay()._setup_modules()
-        assert list(registry.get_all_modules().keys()) == ["general", "orderflow"]
-        assert general_mod._backtest_mode is True
-        assert registry.get_module("general") is general_mod
-        assert registry.get_module("orderflow") is orderflow_mod
-
-    def test_replay_stub_alias_is_shared_stub(self) -> None:
-        import backend.backtest.replay as replay_mod
-        from backend.registry_bootstrap import BacktestRESTStub
-
-        assert replay_mod._BacktestRESTStub is BacktestRESTStub
 
 
 # ────────────────────────────────────────────────────────────────────────

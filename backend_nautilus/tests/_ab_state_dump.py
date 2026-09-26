@@ -15,10 +15,41 @@ Run with nautilus venv from RTB-Flow-nautilus root:
 from __future__ import annotations
 
 import json
+import sys
+
+
+def _refuse_legacy_engine() -> None:
+    """LB-05: refuse through the shared contract in backend/backtest/retirement.py."""
+    try:
+        from backend.backtest.retirement import emit_cli_refusal
+
+        rc = emit_cli_refusal()
+    except Exception:
+        payload = {
+            "success": False,
+            "status": "retired",
+            "code": "legacy_backtest_retired",
+            "message": (
+                "La ejecución de backtests del motor legacy está RETIRADA. "
+                "Usa el motor Nautilus (canónico): scripts/run_backtest_nautilus.py."
+            ),
+            "replacement": "scripts/run_backtest_nautilus.py",
+        }
+        print(json.dumps(payload, ensure_ascii=False), file=sys.stderr)
+        rc = 2
+    raise SystemExit(rc)
+
+
+if __name__ == "__main__":
+# Guard placed BEFORE the module-level sys.path/os.chdir bootstrap below:
+# those side effects point at a foreign MASTER_ROOT and would fail (or move
+# the process' cwd) before a bottom-of-file guard could run.
+    _refuse_legacy_engine()
+
+
 import logging
 import os
 import subprocess
-import sys
 from pathlib import Path
 
 logging.basicConfig(level=logging.WARNING)
@@ -202,8 +233,9 @@ asyncio.run(main())
     max_captures=MAX_CAPTURES,
 )
 
-with open(OUT_OLD_SCRIPT, "w") as f:
-    f.write(OLD_RUNNER)
+if __name__ == "__main__":  # unreachable when executed: refusal above exits first
+    with open(OUT_OLD_SCRIPT, "w") as f:
+        f.write(OLD_RUNNER)
 
 
 def run_old() -> list[dict]:
