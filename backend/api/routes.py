@@ -62,24 +62,14 @@ _current_backtest_job: dict = {}  # {job_id, status, progress, message, result, 
 def _legacy_backtest_retired_payload() -> dict:
     """Shared 410 payload for the retired legacy backtest execution surface (LB-04).
 
-    Defined once so the HTTP body stays identical across the three retired
-    endpoints. The refusal must happen before any side effect (job-id
+    LB-05: the contract now has a single source in
+    ``backend/backtest/retirement.py`` — stdlib-only, so it survives the engine
+    deletion. The refusal must happen before any side effect (job-id
     generation, task creation, globals mutation, WS publish, DB access).
     """
-    return {
-        "success": False,
-        "status": "retired",
-        "code": "legacy_backtest_retired",
-        "message": (
-            "La ejecución de backtests del motor legacy está RETIRADA. "
-            "Usa el motor Nautilus (canónico): scripts/run_backtest_nautilus.py "
-            "(Cribado con --use-nautilus-cache para filtrar candidatos por "
-            "señales; Replay Nautilus para PnL fiel). El historial "
-            "(GET /api/backtest/runs) y la disponibilidad de datos "
-            "(GET /api/backtest/data-availability) siguen disponibles."
-        ),
-        "replacement": "scripts/run_backtest_nautilus.py",
-    }
+    from backend.backtest.retirement import legacy_backtest_retired_payload
+
+    return legacy_backtest_retired_payload()
 
 
 # ── Endpoints ─────────────────────────────────────────────────────────

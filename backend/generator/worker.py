@@ -241,14 +241,24 @@ async def _run(run_id: str, db_path: str, data_dir: str) -> None:
         from backend.registry_bootstrap import build_backtest_registry
 
         if run_config.backtest_mode == "full":
-            # Modo 'full' RETIRADO — fail-loud. El rechazo se preserva vía
-            # replay._setup_modules_full() (misma excepción y mensaje que
-            # siempre); solo este camino de rechazo importa el replay, el
-            # bootstrap del registry NO pasa por BacktestReplay (LB-03).
-            from backend.backtest.replay import BacktestReplay
-
-            replay = BacktestReplay()
-            registry, _, _, _ = await replay._setup_modules_full()
+            # Modo 'full' RETIRADO — fail-loud SIN importar el motor legacy
+            # (LB-05: el choke point replay._setup_modules_full() desaparece
+            # con la eliminación del motor; el contrato sobrevive acá, misma
+            # excepción (RuntimeError) y misma posición (antes de construir
+            # el registry). El handler externo de _run lo convierte en
+            # _mark_run_failed (status='error', terminal y visible).
+            raise RuntimeError(
+                "Modo 'full' del backtester legacy RETIRADO: instancia "
+                "DepthModule (Módulo 3.2), que corre en wall-clock "
+                "(time.monotonic()/time.time() sin guard _backtest_mode) y "
+                "produce una salida NO determinística e INFIEL — viola el "
+                "contrato de fidelidad del proyecto (ver CLAUDE.md § "
+                "'Fidelity Backtester ↔ Live/Paper/Real'). Para señales de "
+                "Depth en backtest usá el motor Nautilus (Cribado o Replay "
+                "Nautilus, actores DOM/WALLS/STACKING/EXHAUSTION "
+                "SCREENING-only) vía scripts/run_backtest_nautilus.py. Ver "
+                "docs/BACKTEST_INDICATOR_TIERS.md."
+            )
         else:
             registry, _, _ = build_backtest_registry()
 

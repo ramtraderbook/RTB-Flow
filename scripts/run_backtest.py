@@ -9,7 +9,6 @@ Uso básico:
 
 import argparse
 import asyncio
-import json
 import os
 import sys
 
@@ -288,24 +287,19 @@ def main():
     #   - importar backend.backtest.config / replay / report
     #   - abrir conexión a DB (Database.connect)
     #   - crear directorios, logs o el stack recorder/DataLoader
-    # Payload machine-readable, espejo del HTTP 410 de los endpoints.
-    print(
-        json.dumps({
-            "success": False,
-            "status": "retired",
-            "code": "legacy_backtest_retired",
-            "message": (
-                "El backtester legacy está RETIRADO. Usa el motor Nautilus "
-                "(canónico): scripts/run_backtest_nautilus.py (Cribado con "
-                "--use-nautilus-cache para señales; Replay Nautilus para PnL "
-                "fiel a paper/real). --info sigue disponible como inspector "
-                "de datos read-only."
+    # LB-05: payload machine-readable desde la única fuente del contrato
+    # (backend/backtest/retirement.py), espejo del HTTP 410 de los endpoints.
+    from backend.backtest.retirement import emit_cli_refusal
+
+    sys.exit(
+        emit_cli_refusal(
+            stream=sys.stderr,
+            extra=(
+                "Este CLI legacy queda retirado: --info sigue disponible como "
+                "inspector de datos read-only."
             ),
-            "replacement": "scripts/run_backtest_nautilus.py",
-        }),
-        file=sys.stderr,
+        )
     )
-    sys.exit(2)
 
     # ── Código de ejecución legacy, INALCANZABLE desde LB-04 ──────────────
     # Se conserva sin cambios hasta LB-05 (removal de hojas execution-only).
