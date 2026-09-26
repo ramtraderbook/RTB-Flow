@@ -29,6 +29,7 @@ from backend.api.routes import router
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 CLI_SCRIPT = PROJECT_ROOT / "scripts" / "run_backtest.py"
+GEN_CLI_SCRIPT = PROJECT_ROOT / "scripts" / "llm_generator.py"
 
 RETIREMENT_CODE = "legacy_backtest_retired"
 REPLACEMENT = "scripts/run_backtest_nautilus.py"
@@ -171,6 +172,100 @@ class TestRetainedReadersKeepBehavior:
         resp = client.get("/api/backtest/runs/1/trades")
         assert resp.status_code == 503
         assert RETIREMENT_CODE not in json.dumps(resp.json())
+
+
+# ────────────────────────────────────────────────────────────────────────
+# (g) Generator CLI (scripts/llm_generator.py) refuses the legacy submit path
+# ────────────────────────────────────────────────────────────────────────
+
+
+class TestGeneratorCLIRefusal:
+    """LB-05: ``llm_generator.py submit`` was the last legacy execution door
+    in the Generator CLI. It must refuse with the retirement contract as its
+    FIRST action (before YAML parsing, gate checks, DB access or engine
+    imports), while staying registered so ``--help`` keeps working."""
+
+    def test_submit_refused_with_exit_2_no_db_side_effect(self, tmp_path: Path) -> None:
+        db_path = tmp_path / "gen.db"
+        proc = subprocess.run(
+            [
+                sys.executable, "-B", str(GEN_CLI_SCRIPT),
+                "submit",
+                "--run-id", "refusal_probe_run",
+                "--db", str(db_path),
+            ],
+            capture_output=True,
+            text=True,
+            cwd=str(PROJECT_ROOT),
+            env=_scrubbed_env(),
+            timeout=180,
+            input="",
+        )
+        assert proc.returncode == 2, (
+            f"stdout={proc.stdout}\nstderr={proc.stderr}"
+        )
+        combined = proc.stdout + proc.stderr
+        assert RETIREMENT_CODE in combined
+        # The refusal must name the canonical paths.
+        assert "/api/generator/run-manual" in combined
+        assert REPLACEMENT in combined
+        # No DB side effect: the refusal precedes any DB connect/migration.
+        assert not db_path.exists(), (
+            "refusal must happen BEFORE touching the generator DB"
+        )
+
+    def test_generator_cli_help_exits_zero(self) -> None:
+        proc = subprocess.run(
+            [sys.executable, "-B", str(GEN_CLI_SCRIPT), "--help"],
+            capture_output=True,
+            text=True,
+            cwd=str(PROJECT_ROOT),
+            env=_scrubbed_env(),
+            timeout=120,
+        )
+        assert proc.returncode == 0, proc.stderr
+        assert "usage:" in proc.stdout.lower()
+
+    def test_submit_subcommand_still_registered_in_help(self) -> None:
+        proc = subprocess.run(
+            [sys.executable, "-B", str(GEN_CLI_SCRIPT), "submit", "--help"],
+            capture_output=True,
+            text=True,
+            cwd=str(PROJECT_ROOT),
+            env=_scrubbed_env(),
+            timeout=120,
+        )
+        assert proc.returncode == 0, proc.stderr
+        assert "--run-id" in proc.stdout
+
+    def test_importing_generator_script_leaves_replay_out_of_sys_modules(self) -> None:
+        """scripts/llm_generator.py is a script (no package), so the import
+        probe loads it by file location via importlib in a fresh subprocess.
+        After LB-05 the script must no longer pull the legacy execution
+        modules at import time."""
+        code = (
+            "import importlib.util, json, sys\n"
+            "spec = importlib.util.spec_from_file_location(\n"
+            "    'llm_generator_probe', r'%s')\n"
+            "mod = importlib.util.module_from_spec(spec)\n"
+            "spec.loader.exec_module(mod)\n"
+            "mods = ['backend.backtest.replay', 'backend.backtest.config']\n"
+            "print(json.dumps({m: (m in sys.modules) for m in mods}))\n"
+        ) % str(GEN_CLI_SCRIPT)
+        proc = subprocess.run(
+            [sys.executable, "-B", "-c", code],
+            capture_output=True,
+            text=True,
+            cwd=str(PROJECT_ROOT),
+            env=_scrubbed_env(),
+            timeout=120,
+        )
+        assert proc.returncode == 0, proc.stderr
+        flags = json.loads(proc.stdout.strip().splitlines()[-1])
+        assert flags == {
+            "backend.backtest.replay": False,
+            "backend.backtest.config": False,
+        }, f"llm_generator import pulled legacy execution modules: {flags}"
 
 
 # ────────────────────────────────────────────────────────────────────────
