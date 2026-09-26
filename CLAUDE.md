@@ -108,7 +108,7 @@ CAPA DE DATOS  ── live: WS/REST  ·  backtest: replay aggTrades parquet
               docs/BACKTEST_INDICATOR_TIERS.md y
               docs/NAUTILUS_L2_DEPTH_FEED_DESIGN_SPIKE.md.
               ├──→ DepthRecorder 30s/SQLite   (monitoreo live + AI Analysis Engine)
-              └──→ DepthHFRecorder 1s/Parquet (acumulación, modo `full` legacy)
+              └──→ DepthHFRecorder 1s/Parquet (acumulación; era el insumo del modo `full` legacy, hoy retirado)
     ▼
 INDICATOR REGISTRY (~750+ indicadores)
     ▼
@@ -123,7 +123,8 @@ MOTOR DE SEÑALES — Modo Mercado + Convergencia de Indicadores (agnóstico al 
     │             └──→ Live paper / testnet / real (en progreso)
     │
     └──→ MOTOR LEGACY — backend/, supervisor 24/7 + FastAPI + AI Engine + Generator routes (screening SIEMPRE Cribado vía Nautilus; el opt-out legacy `use_nautilus=false` está RETIRADO ⇒ HTTP 400)
-           Backtester fast/precise/full — en retiro, NO para estrategias nuevas
+           Backtester legacy RETIRADO: POST /api/backtest/run|cancel ⇒ HTTP 410 ·
+           scripts/run_backtest.py y llm_generator submit ⇒ exit 2 (sin engine en el repo)
 ```
 
 ---
@@ -160,7 +161,7 @@ RTB-Flow-v1.0/
 │   ├── recorder/                  # depth_recorder.py + depth_hf_recorder.py
 │   ├── signals/                   # Motor de Señales (engine, exit_manager, freshness, ...)
 │   │   └── strategies/            # YAMLs (momentum, absorption_fade, squeeze_breakout, ...)
-│   ├── backtest/                  # config, data_*, replay, simulator, metrics, report
+│   ├── backtest/                  # RETIRADO el motor: solo quedan data_loader, data_downloader, indicator_availability, retirement + coverage congelado
 │   ├── ai_analysis/               # collector, dom_processor, prompt_builder, claude_client, ...
 │   ├── generator/                 # GeneratorEngine, llm_designer, archetypes
 │   ├── llm/                       # LLMProvider, AnthropicProvider, OpenCodeZenProvider, factory
@@ -191,6 +192,8 @@ RTB-Flow-v1.0/
 >
 > **backend_nautilus/** — CANÓNICO. Motor nuevo NautilusTrader. Backtest + live paper trading. Todo desarrollo nuevo va acá.
 >
+> **Retiro del backtester legacy (LB-07):** la ejecución legacy ya no existe — `POST /api/backtest/run|cancel` responde HTTP 410 (payload `legacy_backtest_retired`), `scripts/run_backtest.py` y `llm_generator.py submit` salen con código 2, y los módulos del engine (`replay`/`simulator`/`metrics`/`report`/`config`/`indicator_cache` + `backtest_executor`) fueron **borrados** del repo. `scripts/run_backtest_nautilus.py` es el único camino de backtest. Detalle: `docs/LEGACY_BACKTEST_RETIREMENT_PLAN.md`.
+>
 > **Guardrail crítico:** la migración NO se considera completa hasta que `YAMLSignalStrategy` envíe órdenes Nautilus y los fills/PnL salgan de `SimulatedExchange`/eventos Nautilus. El `TradeSimulator` actual es modo compatibilidad/paridad, no la ejecución final.
 >
 > Comandos Nautilus: `scripts/run_backtest_nautilus.py` / `scripts/run_live_nautilus.py` (con `.venv-nautilus`).
@@ -219,7 +222,7 @@ RTB-Flow-v1.0/
 >
 > **Honestidad (Default B, no sobre-vender):** como el backtest (native brackets) y el live (bar-close MARKET legacy) resuelven los exits con **modelos distintos**, el **Replay Nautilus NO es bit-idéntico al live** para la misma señal — y no lo será hasta que los native brackets se validen en paper (Default B). Gap por-trade medido (auditoría sobre el fixture committeado de 50k aggTrades): en condiciones normales es **chico** (centavos a pocos USDT, decenas de segundos), pero en **eventos rápidos de SL** (el precio barre el stop intra-vela) puede ser **mayor** — el native llena intrabar en el tick real que cruzó el nivel, el legacy bookea al `low→high→close` de la vela 5m. Es divergencia **by-design y ya aceptada** (es la razón misma del gate). No tratar un PnL de Replay Nautilus como predicción bit-a-bit del live hasta Default B. (Los breakdowns de WR por-razón ahora sí son label-consistentes entre carriles para un stop movido por trailing — ambos bookean `trailing_stop`: FIX G etiqueta el carril bar-close/live en `ExitManager.check_exit` step 1 (`exit_manager.py`) Y el carril native on-fill del backtest default en `on_order_filled` (`yaml_signal_strategy.py`, vía `_bracket_sl_trailing_raised`) — pero paridad de label ≠ paridad de fill, ni de precio ni de PnL.)
 
-**DOS `simulator.py` (no confundir):** `backend/backtest/simulator.py` = simulador del **motor Legacy**. `backend_nautilus/backtest/simulator.py` = `TradeSimulator`, un **modelo de fills DENTRO de Nautilus** (portea lógica legacy, rol compat/baseline). **`TradeSimulator` NO es el motor Legacy.**
+**`simulator.py` (no confundir):** el simulador del motor Legacy (`backend/backtest/simulator.py`) fue **borrado** con el retiro del backtester legacy — el único `simulator.py` que queda es `backend_nautilus/backtest/simulator.py` = `TradeSimulator`, un **modelo de fills DENTRO de Nautilus** (portea lógica legacy, rol compat/baseline).
 
 ---
 
@@ -233,7 +236,7 @@ RTB-Flow-v1.0/
 | Paso 2 | Frontend React básico | ✅ |
 | Módulo 3.0/3.1/3.2 | Indicadores General/OrderFlow/Depth | ✅ |
 | Paso 4 | Motor de Señales (convergencia directa) | ✅ |
-| Paso 5 | Motor de Backtesting Legacy (fast/precise/full) — en retiro, ver Nautilus | ✅ |
+| Paso 5 | Motor de Backtesting Legacy (fast/precise/full) — **RETIRADO** (HTTP 410 / CLI exit 2; engine borrado). Todo backtest va por Nautilus. Ver `docs/LEGACY_BACKTEST_RETIREMENT_PLAN.md` | ✅ |
 | Módulo AI | AI Analysis Engine | ✅ |
 | DepthRecorders | 30s/SQLite + 1s/Parquet | ✅ |
 | Supervisor | 24/7 (backend + HFRecorder + frontend) | ✅ |
@@ -538,15 +541,19 @@ python scripts/build_cache_nautilus.py --from 2026-01-01 --to 2026-06-30
 # --execution-mode: nautilus_trade_fill (default/canónico) | compat_fixed_slippage (baseline) | nautilus_l2_fill
 # Referencia completa + ladder de modos: docs/NAUTILUS_BACKTESTER_USAGE.md
 
-# ───── BACKTEST LEGACY (EN RETIRO — NO para estrategias nuevas) ─────
-# Solo para referencia histórica / componentes legacy. fast=klines aprox · precise/full=aggTrades.
-python scripts/run_backtest.py --strategy momentum_long --from 2025-01-01 --to 2025-03-01 --mode precise
+# ───── BACKTEST LEGACY — RETIRADO (no existe ejecución que invocar) ─────
+# POST /api/backtest/run y /api/backtest/cancel ⇒ HTTP 410 (payload `legacy_backtest_retired`).
+# scripts/run_backtest.py y llm_generator.py submit ⇒ exit 2 (mismo JSON en stderr),
+#   antes de cualquier import del engine, DB o log. `--help` y `--info` siguen.
+# `--build-cache`/`--build-cache-dir` ya NO existen. Historial y disponibilidad siguen:
+#   GET /api/backtest/runs, GET /api/backtest/data-availability, GET /api/backtest/status (idle).
+# Reemplazo canónico: scripts/run_backtest_nautilus.py (bloque de arriba).
 
 # Indicator Stream Cache LEGACY (motor viejo; el cache Nautilus es build_cache_nautilus.py de arriba)
-# RETIRADO (3.8b): `scripts/build_cache_incremental.py` y `POST /api/cache/build` ya NO existen.
-# El único camino que queda para producir cache legacy es el side-effect de un backtest legacy:
-python scripts/run_backtest.py --strategy X --from D1 --to D2 --mode precise \
-    --build-cache-dir data/indicator_cache/btcusdt_precise/
+# RETIRADO Y FÍSICAMENTE BORRADO (LB-07): `build_cache_incremental.py`, `POST /api/cache/build`,
+#   `DailyCacheBuilder`/`CacheBuilder`/`CacheReader`/`replay_strategy_from_cache` ya NO existen.
+#   No hay forma de producir más cache legacy; lo que quede en disco no tiene lector vivo
+#   (GET /api/cache/status lo cuenta por nombre de archivo, `coverage_method=filename_estimate`).
 
 # DepthHFRecorder
 python scripts/depth_recorder_cli.py start
@@ -568,7 +575,7 @@ El motor Nautilus es **UN solo motor** con **3 modos** (ver "Terminología canó
 
 **Ladder:** Cribado (filtrar candidatos) → Replay Nautilus (validar PnL de finalistas) → paper → real.
 
-> **Modos legacy `fast`/`precise`/`full`** (motor `backend/`, `run_backtest.py`) están **en retiro**. No usar para estrategias nuevas. Solo referencia histórica / componentes legacy.
+> **Modos legacy `fast`/`precise`/`full`** (motor `backend/`, `run_backtest.py`) están **RETIRADOS**: no queda ejecución legacy que invocar (HTTP 410 en run/cancel, exit 2 en CLI) y los módulos del engine fueron borrados del repo. Todo backtest va por el motor Nautilus de arriba.
 
 **Logs en backtest:** `signal=HOLD` → DEBUG (silencioso). `signal=LONG/SHORT` → INFO. Live mode → INFO siempre.
 
@@ -681,71 +688,42 @@ enmascaradas **sin importar el warmup**.
 
 ---
 
-## Indicator Stream Cache — LEGACY (motor `backend/`) — SUBSISTEMA MUERTO
+## Indicator Stream Cache — LEGACY (motor `backend/`) — SUBSISTEMA BORRADO
 
-> 🪦 **Leé esto antes que nada: este cache no lo consume NADIE.** No es "el cache
-> del motor viejo, por si acaso" — es un subsistema sin productor dedicado y sin
-> lector vivo. Está documentado acá para que nadie lo resucite por accidente
-> creyendo que hace algo.
+> 🪦 **Leé esto antes que nada: este cache ya no existe como código.** Con el retiro
+> del backtester legacy (LB-07) el subsistema fue **físicamente eliminado**:
+> `backend/backtest/indicator_cache.py` (con `DailyCacheBuilder`/`CacheBuilder`/
+> `CacheReader`), `replay_strategy_from_cache` y su último productor
+> (`scripts/run_backtest.py --build-cache-dir`) **no existen más**. No hay forma de
+> producir ni de evaluar contra este cache desde el código; solo queda la referencia
+> histórica en `docs/archive/INDICATOR_CACHE.md`.
 >
-> - **Sin lector.** El resolver que lo consumía (`GeneratorEngine._resolve_cache_dir`
->   / `_cache_covers_range`) fue **retirado como dead code**; el campo `cache_dir`
->   de `backend/generator/models.py` quedó huérfano y su propio docstring lo dice:
->   *"ningún componente vivo lo consume hoy"*. `replay_strategy_from_cache` solo
->   tiene como callers dos tests — su otro caller, `scripts/profile_cache_replay.py`,
->   fue convertido en stub de rechazo (LB-05 del retiro del motor legacy: imprime
->   el contrato de retiro y sale con código 2).
-> - **Sin builder dedicado (RETIRO 3.8b).** `scripts/build_cache_incremental.py` y
->   `POST /api/cache/build` **ya no existen**. El frontend hacía rato que solo
->   llamaba a `POST /api/cache/build-nautilus`.
+> - **Sin productor ni lector.** El resolver que lo consumía
+>   (`GeneratorEngine._resolve_cache_dir` / `_cache_covers_range`) había sido
+>   retirado como dead code; el builder dedicado (`build_cache_incremental.py` /
+>   `POST /api/cache/build`) fue borrado en el retiro 3.8b; y el último productor
+>   (`--build-cache-dir` como side-effect de un backtest legacy) desapareció junto
+>   con el motor. `scripts/profile_cache_replay.py` quedó como stub de rechazo
+>   (imprime el contrato de retiro y sale con código 2).
+> - **`GET /api/cache/status` sigue**, pero solo como lector de metadatos: cuenta
+>   días por nombre de archivo (`coverage_method=filename_estimate`), sin abrir
+>   contenido — no valida modo ni frescura. Sirve para inspeccionar restos en disco.
 >
 > **El cache que importa es el Cribado Nautilus** (`build_cache_nautilus.py`, ver
 > "Comandos Útiles" y `docs/NAUTILUS_BACKTESTER_USAGE.md`). Si estás buscando
 > "el cache", es ese.
 
-### Qué quedó vivo, y con qué degradaciones
+### Propiedades del formato (solo para lo que ya haya en disco)
 
-| Pieza | Estado |
-|---|---|
-| `GET /api/cache/status` | Lectura de cobertura. Cuenta días **por nombre de archivo**, sin abrir el contenido: no valida modo ni frescura. |
-| `scripts/run_backtest.py --build-cache-dir <dir>` | **Único** productor restante. Usa `DailyCacheBuilder` (NO `CacheBuilder` — son clases distintas, sin herencia). |
-| `backend/backtest/indicator_cache.py::DailyCacheBuilder` | La clase que escribe un archivo por día UTC. |
-| `CacheBuilder` (archivo único) | Solo lo usa `--build-cache <PATH>` y los tests de fidelidad. |
-
-> ⚠️ **El productor que queda es PEOR que el builder retirado. Dos degradaciones
-> reales, ninguna de las cuales avisa:**
->
-> 1. **Sin warmup.** El builder borrado replayaba días previos SIN escribirlos
->    (`DailyCacheBuilder(min_save_day=...)`), así que hasta el primer día del chunk
->    salía con los indicators cross-day ya calientes. `run_backtest.py` **nunca
->    pasa `min_save_day`** y no expone flag de warmup: los primeros días del rango
->    se escriben **en frío** (`vwap_weekly`, `volume_15m_percentile` sin sembrar) y
->    en disco son **indistinguibles** de un día bien sembrado. Si querés días
->    calientes, arrancá el backtest **antes** del rango que te interesa y descartá
->    los primeros a mano.
-> 2. **Sin idempotencia — sobrescribe.** El builder borrado salteaba los días ya
->    construidos. `DailyCacheBuilder._flush_current_day` escribe
->    **incondicionalmente**, sin chequear si el archivo existe. Re-correr un rango
->    que solapa con cache existente **pisa días bien sembrados con días fríos**, y
->    re-replaya todo el rango (no solo lo que falta).
->
-> El guard de `--mode precise` (que antes vivía en el endpoint borrado, como
-> HTTP 400) fue **mudado a `run_backtest.py`**: construir cache legacy con
-> `--mode fast` aborta con exit 2. Sin ese guard, snapshots aproximados desde
-> klines terminaban en el directorio `precise` y el reader —que solo valida
-> `version`— los aceptaba, mezclando tiers de fidelidad en silencio.
-
-### Propiedades del formato (para lo que ya haya en disco)
-
-- Un archivo por día UTC: `data/indicator_cache/btcusdt_precise/YYYY-MM-DD.pkl.gz`. Vive hasta que lo borres.
-- **Cross-day importa (CRÍTICO):** los indicators acumulan history entre días. Un cache construido día-por-día de forma independiente rompe fidelidad en silencio; por eso el único modo aceptable de producirlo es un replay **continuo** sobre el rango.
+- Un archivo por día UTC: `data/indicator_cache/btcusdt_precise/YYYY-MM-DD.pkl.gz`. Vive hasta que lo borres. Nadie lo produce ni lo lee más.
+- **Cross-day importaba (CRÍTICO):** los indicators acumulaban history entre días. Un cache construido día-por-día de forma independiente rompía fidelidad en silencio; por eso el único modo aceptable de producirlo era un replay **continuo** sobre el rango.
 - Tamaño: ~3-7 MB/día. 6 meses → ~900 MB.
 - **Queda inválido** si tocás `backend/indicators/*` (el `code_hash` deja de matchear y emite warning). Cambiar YAMLs, capital, leverage, fees o reiniciar el supervisor **no** lo invalidan.
 
-### Limitaciones
+### Limitaciones (históricas)
 
-- **Solo modo `precise`** (ahora enforced en `run_backtest.py`).
-- **Solo BTCUSDT** (multi-symbol no implementado).
+- Solo modo `precise` (era enforced en `run_backtest.py`).
+- Solo BTCUSDT (multi-symbol no implementado).
 
 ### Documentación completa
 
@@ -761,7 +739,7 @@ Detalles de arquitectura, APIs Python (Capa 1/2/3), tests de fidelity y troubles
 - **Liquidation halt por maintenance-margin — v1 bar-close, SOLO carril native (`nautilus_trade_fill`).** `YAMLSignalStrategy.on_bar` (5m) fuerza el close al precio de liquidación cross-margin cuando, DESPUÉS del exit loop SL/TP/condition, la posición sigue abierta y el peor precio del bar (`bar.low`/`bar.high`, proxy documentado de mark-price — no hay serie mark en el backtester) cruzó `liq` (`backend_nautilus/backtest/margin_tiers.py` + tabla MMR versionada en `backend_nautilus/backtest/data/`). Es **best-effort conservador**, NO una reescritura intrabar del `SimulatedExchange` (fast-follow diferido) — dos casos residuales de ordering intrabar (TP-escape, dip de la vela de entrada) quedan sin resolver por diseño y se disclosan via el contador `breach_but_escaped` (metric-only, no toca ledger/equity), nunca silenciados. Señal evento-based `liquidation_halts` (NO reusa el flag de depleción `liquidated` — una liquidación cross deja equity residual > 0). Carril compat (`TradeSimulator`) sin halt (fast-follow separado). Flag `--no-liquidation-halt` (rollback/debug, default ON). **Tabla MMR verificada contra el schedule LIVE de Binance USDT-M el 2026-09-02 (Rules Last Update Time: 2025/08/18 23:36); Binance puede revisar tiers, así que revalidarla antes de confiar resultados con leverage alto o notional grande** (ver `openspec/changes/archive/2026-07-12-nautilus-liquidation-halt/design.md`, `docs/NAUTILUS_BACKTESTER_USAGE.md`).
 - **Slippage/haircut de fills — modelo FLAT por leg, mismo `slippage_pct` para todo `exit_reason` (fidelity gap conocido, BLOQUEADO en data real).** El haircut de ejecución (`backend_nautilus/backtest/metrics.py`, `execution_haircut`) aplica un `slip_frac` uniforme por leg de salida **sin importar el `exit_reason`**: un `stop_loss` market-triggered (que persigue precio y es gap-through prone en mercados rápidos) se costea IDÉNTICO a un `take_profit_1/2` LIMIT pasivo (que además fillea optimista 100%-on-touch sin modelo de cola). Consecuencia: **infravalora las estrategias SL-heavy** relativo a las TP-heavy. Tanto el fix (tabla de bps por `exit_reason` derivada del adverse-p95 medido, con SL/stop-market cargando el peor bps del grupo) como el propio default flat (`--slippage-pct`, 2 bps roundtrip) están **BLOQUEADOS en data de fills reales (N=0)** — no se inventan números: calibrar desde `scripts/compare_fills_vs_backtest.py` cuando haya sesiones paper/testnet reales. Ver el docstring `M4 (fill-fidelity R2)` / `R4` en `backend_nautilus/backtest/metrics.py`.
 - **Campaign Governance Layer (`backend_nautilus/campaign/`)** — candidate evidence and `APPROVED_FOR_REAL` remain read-only proof, never an arming path. `logs/mainnet_evidence.json` is a legacy aggregate and cannot prove a minted candidate/YAML. Reporting re-hashes candidate artifacts and resolves the exact approval links; it refuses on drift, broken links, or non-re-derivable evidence. Mainnet still requires its separate manual, fail-closed gate chain.
-- (Legacy) Modo `full` requiere data del DepthHFRecorder; modos `fast`/`precise` legacy no activan 3.2; `fast` aproxima Order Flow.
+- (Legacy, RETIRADO) El motor legacy ya no ejecuta backtests: HTTP 410 en run/cancel, exit 2 en CLI, engine borrado del repo. Sus modos `fast`/`precise`/`full` y su Indicator Stream Cache solo existen como referencia histórica. El DepthHFRecorder sigue vivo para acumulación/monitoreo.
 - Binance puede desconectar WS cada 24h → reconexión automática.
 - OI REST tiene rate limit → no bajar de 60s.
 - Si backend crashea con HFRecorder activo, se pierde buffer en memoria (máx 1h).

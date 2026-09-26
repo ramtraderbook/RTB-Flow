@@ -917,20 +917,20 @@ criterion and its threshold live in `docs/STRATEGY_PROMOTION_WORKFLOW.md`.
 
 | Feature | Legacy (`run_backtest.py`) | Nautilus (`run_backtest_nautilus.py`) |
 |---|---|---|
-| Engine | Python pure — `backend/` | NautilusTrader Rust+Python — `backend_nautilus/` |
-| Mode: fast | Yes (klines 1m) | Not supported |
-| Mode: precise | Yes (aggTrades) | Yes — only supported mode |
-| Mode: full | Yes (aggTrades + depth) | Not supported |
-| Multi-strategy | Yes (`--strategy all`) | No — single-strategy only (known debt) |
-| Matching engine | Fixed slippage % | Compat fixed slippage or native Nautilus fills depending `--execution-mode` |
-| Indicator cache | Legacy cache (`data/indicator_cache/...`) | Native cache (`data/nautilus_indicator_cache/...`) for bounded `SCREENING` only |
-| Final validation | Legacy full replay for legacy workflows | Fresh Nautilus replay with no cache flags |
+| Engine | **RETIRED — engine modules deleted from the repo** | NautilusTrader Rust+Python — `backend_nautilus/` |
+| Mode: fast | Retired (no execution left) | Not supported |
+| Mode: precise | Retired (no execution left) | Yes — only supported mode |
+| Mode: full | Retired (no execution left) | Not supported |
+| Multi-strategy | Retired | No — single-strategy only (known debt) |
+| Matching engine | Retired | Compat fixed slippage or native Nautilus fills depending `--execution-mode` |
+| Indicator cache | **Legacy cache subsystem deleted** (`DailyCacheBuilder`/`CacheReader`/`replay_strategy_from_cache` no longer exist) | Native cache (`data/nautilus_indicator_cache/...`) for bounded `SCREENING` only |
+| Final validation | N/A — legacy full replay is retired | Fresh Nautilus replay with no cache flags |
 | Módulo 3.3 (technical) | No | Yes — 130 keys in 5 TFs |
 
 ### When to use which
 
 - **Generator sweeps (default since `ed2ed5b`)** → Nautilus Cribado: `use_nautilus=true` (default ON in UI/API) + cache Nautilus-native (`scripts/build_cache_nautilus.py` or CachePanel). Outputs are `SCREENING` only.
-- **Legacy backtester** — retired for Generator use. Nautilus is the only engine the Generator dispatches to; the ConfigPanel toggle has been removed and `use_nautilus=false` is rejected with HTTP 400. The legacy indicator cache builder was retired (3.8b): `scripts/build_cache_incremental.py` and `POST /api/cache/build` no longer exist. Whatever legacy cache is already on disk stays readable (`GET /api/cache/status`), and the only remaining way to produce more is the side-effect of a legacy backtest (`scripts/run_backtest.py --build-cache-dir`). Neither is an opt-out path from Nautilus.
+- **Legacy backtester** — **retired and deleted (LB-07 of `docs/LEGACY_BACKTEST_RETIREMENT_PLAN.md`)**. There is no legacy execution left to run: `POST /api/backtest/run` and `POST /api/backtest/cancel` return HTTP 410 with the `legacy_backtest_retired` payload, `scripts/run_backtest.py` and `llm_generator.py submit` exit 2 with the same JSON on stderr (before any engine import/DB/log; `--help` and `--info` still work, `--build-cache`/`--build-cache-dir` no longer exist), and the engine modules (`replay`/`simulator`/`metrics`/`report`/`config`/`indicator_cache` + `backtest_executor`) were physically deleted. Nautilus is the only engine the Generator dispatches to; the ConfigPanel toggle has been removed and `use_nautilus=false` is rejected with HTTP 400. The legacy Indicator Stream Cache is gone with it: `scripts/build_cache_incremental.py`, `POST /api/cache/build`, `DailyCacheBuilder`/`CacheBuilder`/`CacheReader`/`replay_strategy_from_cache` no longer exist, so there is no way to produce more legacy cache — whatever is already on disk has no live reader beyond `GET /api/cache/status`, which counts files by name only (`coverage_method=filename_estimate`). Neither is an opt-out path from Nautilus.
 - **Validating finalists** → fresh Nautilus replay with no cache flags (`result_class=VALIDATED`).
 - **Debugging signal/trade parity** → Nautilus backtester with `--verbose` and, where useful, `--parity-report`.
 

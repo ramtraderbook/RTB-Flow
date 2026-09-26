@@ -123,7 +123,7 @@ Los estados anteriores describen **capacidad implementada**, no un chequeo live.
 ```text
 backend/
   api/                # rutas HTTP + WS
-  backtest/           # replay, simulator, metrics, report
+  backtest/           # RETIRADO el motor: solo quedan data_loader, data_downloader, indicator_availability, retirement + coverage congelado
   binance/            # ws manager, parser, rest client
   engine/             # aggregator, dom, delta, etc.
   indicators/         # general / orderflow / depth
@@ -228,17 +228,22 @@ npm run dev
 
 ## Backtesting
 
+El backtester legacy (`scripts/run_backtest.py`, modos `fast`/`precise`/`full`) está **RETIRADO**: no queda ejecución que invocar y los módulos del engine fueron borrados del repo.
+
+- `POST /api/backtest/run` y `POST /api/backtest/cancel` responden **HTTP 410** con el payload `legacy_backtest_retired`.
+- `scripts/run_backtest.py` y `llm_generator.py submit` salen con **código 2** (mismo JSON en stderr, antes de tocar DB o engine). `--help` y `--info` siguen funcionando; `--build-cache`/`--build-cache-dir` ya no existen.
+- El historial (`GET /api/backtest/runs`) y la disponibilidad de datos (`GET /api/backtest/data-availability`) siguen disponibles; `GET /api/backtest/status` mantiene su forma `{"status":"idle"}`.
+
+El único camino de backtest es el **motor Nautilus (canónico)**:
+
 ```bash
-python scripts/run_backtest.py --strategy momentum_long --from 2025-01-01 --to 2025-03-01 --mode precise
-python scripts/run_backtest.py --strategy all --from 2025-01-01 --to 2025-03-01 --mode fast
-python scripts/run_backtest.py --strategy momentum_long --from 2025-03-15 --to 2025-03-20 --mode full
+# Replay Nautilus (fiel a paper/real) — default, sin flags de cache
+python scripts/run_backtest_nautilus.py --strategy momentum_long --from 2026-03-01 --to 2026-03-31
+# Cribado (cache, rápido, SOLO señales — NUNCA confiar PnL/WR)
+python scripts/run_backtest_nautilus.py --strategy momentum_long --from 2026-03-01 --to 2026-03-31 --use-nautilus-cache
 ```
 
-### Modos
-
-- `fast` → rápido, usa aproximaciones
-- `precise` → alta fidelidad con aggTrades
-- `full` → máxima precisión, incluye snapshots de profundidad
+Referencia completa: `docs/NAUTILUS_BACKTESTER_USAGE.md`.
 
 ---
 
@@ -274,7 +279,7 @@ python scripts/depth_recorder_cli.py clean --before 2025-03-15
 ## Restricciones y notas importantes
 
 - El **AI Analysis Engine** es solo lectura y no alimenta al motor de señales.
-- El modo `full` del backtester requiere datos previos del `DepthHFRecorder`.
+- El backtester legacy está retirado (HTTP 410 / CLI exit 2); todo backtest va por el motor Nautilus (`scripts/run_backtest_nautilus.py`).
 - Binance puede cortar el WebSocket periódicamente; el sistema contempla reconexión.
 - Open Interest tiene rate limits; no bajar el polling por debajo de 60s.
 

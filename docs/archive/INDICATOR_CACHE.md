@@ -2,6 +2,8 @@
 
 > **⚠️ ARCHIVADO — motor LEGACY.** Este doc describe el Indicator Stream Cache del motor `backend/` (en retiro). El cache canónico para hunt de edge es el Cribado Nautilus → ver `docs/NAUTILUS_BACKTESTER_USAGE.md`. Se conserva solo como referencia histórica.
 >
+> **🪦 RETIRADO Y FÍSICAMENTE BORRADO (retiro del backtester legacy, LB-07 — ver `docs/LEGACY_BACKTEST_RETIREMENT_PLAN.md`).** El subsistema completo ya no existe como código en el repo: `backend/backtest/indicator_cache.py` (con `DailyCacheBuilder`/`CacheBuilder`/`CacheReader`), `replay_strategy_from_cache`, el endpoint `POST /api/cache/build` y el script `build_cache_incremental.py` fueron **eliminados**. Nada de lo que este doc describe (workflows, capas de read, integraciones con `BacktestReplay`/`GeneratorEngine`, tests) es ejecutable hoy; los comandos y APIs que siguen son **solo historia**.
+>
 > **🚫 LOS COMANDOS DE ESTE DOC YA NO CORREN (retiro 3.8b).** Todo lo que diga
 > `python scripts/build_cache_incremental.py ...` o `POST /api/cache/build` está
 > **muerto**: el script fue borrado y el endpoint eliminado. Copiarlos da un
@@ -9,10 +11,12 @@
 > (`--workers`, `--chunk-days`, `--warmup-days`, `--dry-run`), que solo existían
 > en ese script, y a los tiempos de build que este doc promete.
 >
-> El único productor restante es `scripts/run_backtest.py --build-cache-dir`, que
-> **no** tiene warmup ni idempotencia y **sobrescribe** días existentes. Antes de
-> usar nada de acá, leé `CLAUDE.md` § "Indicator Stream Cache — LEGACY", que
-> documenta el estado real (subsistema sin lector vivo) y esas degradaciones.
+> **🚫 TAMPOCO CORRE EL ÚLTIMO PRODUCTOR QUE ESTE DOC MENCIONABA.**
+> `scripts/run_backtest.py --build-cache-dir` ya no existe: el backtester legacy
+> completo está retirado (HTTP 410 en run/cancel, exit 2 en CLI, engine borrado).
+> No hay forma de producir ni de leer este cache desde el código. `GET
+> /api/cache/status` sigue solo como lector de metadatos que cuenta días por
+> nombre de archivo (`coverage_method=filename_estimate`).
 
 Sistema de cacheo del stream de indicadores para evaluar miles de strategies sin recomputar todo desde cero en cada una.
 
@@ -115,7 +119,11 @@ config = GeneratorConfig(
 )
 ```
 
-### 4. Eval programática desde código
+### 4. Eval programática desde código (HISTÓRICO — API borrada)
+
+> La API Python de abajo (`replay_strategy_from_cache`, `CacheReader`, Capas 1/2/3)
+> fue **borrada** con el retiro del motor legacy. Se conserva solo como referencia
+> del diseño original.
 
 Tres niveles de API según volumen:
 
@@ -226,7 +234,7 @@ Un archivo `YYYY-MM-DD.pkl.gz` por día UTC. Cada archivo contiene:
 
 **Eventos `daily_reset`**: marcador de cruce de día UTC. El cache replay llama `registry.reset_daily() + signal_engine.reset_daily()` al consumirlo.
 
-### Tres capas de read
+### Tres capas de read (HISTÓRICO — API borrada con el motor legacy)
 
 | Capa | API | Cuándo usar |
 |---|---|---|
@@ -236,11 +244,11 @@ Un archivo `YYYY-MM-DD.pkl.gz` por día UTC. Cada archivo contiene:
 
 Capa 1 itera el cache una vez. Capa 2 itera el cache una vez pero evalúa N strategies en cada evento (no N pasadas). Capa 3 hace lo mismo que Capa 2 pero distribuye los strategies entre N procesos.
 
-### Integración con `BacktestReplay`
+### Integración con `BacktestReplay` (HISTÓRICO — módulo borrado)
 
 `BacktestReplay.run()` y `_replay_precise()` aceptan parámetro opcional `cache_builder`. Si no es None, en cada segment boundary / daily_reset / evaluate, también lo registran al builder. El builder serializa cuando se llama `finalize()` (o auto-flushea por día con `DailyCacheBuilder`).
 
-### Integración con `GeneratorEngine`
+### Integración con `GeneratorEngine` (HISTÓRICO — resolver retirado)
 
 `GeneratorEngine._backtest_single()`:
 1. Resuelve cache_dir (explicit config.cache_dir > auto-detect en `data/indicator_cache/{symbol}_{mode}/`).

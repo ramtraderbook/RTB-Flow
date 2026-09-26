@@ -239,3 +239,52 @@ Rollback means reverting isolated code/tests/docs in dependency order, not delet
 Completion requires: all retained contracts checked against sanitized fixtures; zero surviving callers of removed symbols; explicit refusal with zero execution side effects; shared namespace imports and Generator preparation working; canonical fixture checks and unchanged cache hash; scoped commits with actual evidence and all skips/failures visible.
 An unavailable required check leaves a gate open, not a pass. No runtime parity, profitability, CPU/RAM/disk savings or live service-availability claims are authorized by this source-only plan or by isolated fixture results.
 PI returns in Spanish: worktree/branch/base and commits; kept/extracted/retired files; exact checks/results; cache-hash comparison; backend market-data boundary evidence and any unverified external compatibility; protected-resource audit; unresolved gates; rollback boundary and next human decision. End with a handoff, **not** automatic merge, restart, deployment or service cutover.
+
+---
+
+## Delivered state (LB-07 — appended after implementation; the plan text above is the frozen contract, unaltered)
+
+This section records what was actually delivered on `feat/legacy-backtester-retirement` in the isolated worktree `C:/Users/Administrator/Desktop/RTB-Flow-legacy-retirement` (base `master` `822f91e94aad84b57356ddda169e6b714a3fea42`). It reports branch evidence only; it makes no production or Hermes claim.
+
+### Retired state on this branch
+
+- Deleted modules: `backend/backtest/replay.py`, `simulator.py`, `metrics.py`, `report.py`, `config.py`, `indicator_cache.py` and `backend/execution/backtest_executor.py`.
+- Retained in `backend/backtest/`: `data_loader.py` (`DataLoader`), `data_downloader.py`, `indicator_availability.py`, `retirement.py`, and the frozen `indicator_coverage.json` / `indicator_coverage_effective.json` (zero runtime readers; the Nautilus runner emits current coverage as `metrics["indicator_coverage"]`).
+- `backend/registry_bootstrap.py` is the only registry construction path (`build_backtest_registry()`), semantically identical to the old `BacktestReplay._setup_modules()` (general then orderflow, `_backtest_mode=True`, no-network REST stub, no depth module).
+- Refusal contract, single source `backend/backtest/retirement.py`: HTTP 410 with detail `{success:false, status:"retired", code:"legacy_backtest_retired", message, replacement:"scripts/run_backtest_nautilus.py"}` on `POST /api/backtest/run` and `POST /api/backtest/cancel`; `GET /api/backtest/status` keeps its no-job `{"status":"idle"}` shape (200); `scripts/run_backtest.py` prints the same JSON on stderr and exits 2 before any engine import/DB/log (`--help` and `--info` still work; `--build-cache`/`--build-cache-dir` no longer exist); `scripts/llm_generator.py submit` refuses the same way with exit 2 while `start-run`/`status`/`results`/`auto-run` keep working; the five legacy diagnostics (`audit_indicator_coverage.py`, `audit_indicator_edge.py`, `_repro_audit.py`, `profile_cache_replay.py`, `test_simulator_refactor.py`) are refusal stubs (exit 2), and `audit_indicator_edge.py` still exports the pure pandas `compute_per_strategy_metrics` because a canonical Nautilus test imports it.
+- The legacy Indicator Stream Cache is a physically deleted subsystem: `DailyCacheBuilder`/`CacheBuilder`/`CacheReader`/`replay_strategy_from_cache` no longer exist. `GET /api/cache/status` remains as a filename-counting metadata reader (`coverage_method=filename_estimate`).
+- Unchanged on this branch: the canonical Nautilus engine (`backend_nautilus/`), Cribado cache, Replay Nautilus, live/paper/testnet/mainnet lanes, the AI module, recorders, SignalEngine, indicators, frontend and the Hermes-facing market API/WS. Canonical Cribado cache hash stayed `1a8f1ee455456b3e` with zero hashed sources edited.
+
+### Commit chain (local work-unit commits, oldest first)
+
+`82263d0` → `2bb014f` → `64fae2d` → `53f1bfe` → `8a6b482` → `a95d922` → `a04a1c2` → `1030831` → `efdf2c6` → `f848cd7` → `24754f0` → `ad42d1b` → `e3b3ea5` → (LB-07 operator docs commit: pending SHA at write time).
+
+Full SHAs and per-unit rollback boundaries are recorded in `odd/tasks/legacy-backtester-retirement.md` in this worktree.
+
+### Plan-vs-checkout corrections found during implementation
+
+The plan was written from the live baseline's prose, and several named surfaces do not exist in this checkout. Implementation followed the measured surface:
+
+- The plan names `POST /api/backtest/run-async`, `GET /api/backtest/stream`, `GET /api/backtest/status/{task_id}`, `DELETE /api/backtest/cancel/{task_id}` and a `BacktestRequest` schema. None exist here (`rg` finds no such routes or schema). The real surface is `POST /backtest/run` (all-Query params), `GET /backtest/status` (no path param) and `POST /backtest/cancel` (no path param).
+- The plan names `replay._replay_range`, `_load_range_parallel`, `_load_agg_trades_for_range`, `_build_symbol_paths`, `_set_async_kline_fetcher` and `_current_bucket_ts`. None exist; LB-03/LB-05 worked from the actual `replay.py` symbols before deletion.
+- The plan names `scripts/audit_backtest_parity.py`, `audit_exit_order_fidelity.py`, `compare_backtest_engines.py` and `compare_three_way.py`. None exist in `scripts/`; no parity scripts were retired or needed retirement.
+
+### Self-caught deviation, corrected
+
+Commit `a04a1c2` (LB-04) wrongly retired `GET /api/backtest/status` with 410, contradicting the plan's inventory row ("preserve the no-job `{"status":"idle"}` shape"). Commit `f848cd7` restores the 200 `{"status":"idle"}` contract with no job-state access, and the refusal test was re-pointed (RED observed as `410 != 200`). Run/cancel keep their 410.
+
+### Verification observed on the branch (source: `odd/tasks/legacy-backtester-retirement.md`, LB-06 matrix)
+
+- `pytest backend/tests -q` → **2247 passed, 0 skipped** (168s).
+- `pytest tests -q` → **614 passed, 1 skipped, 6 failed**; the 6 are pre-existing `ANTHROPIC_API_KEY` credential failures reproduced identically on the clean base.
+- Canonical anchors (determinism, cache contract, cache signal parity, code hash coverage, registry bridge, api backtest, fleet routes) → **153 passed**.
+- Frontend contracts (6 files) → **64 passed**.
+- `pytest backend_nautilus/tests --collect-only -q` → **5991 before and 5991 after** the ad-hoc A/B tool neutralization (no canonical test lost).
+- Canonical Cribado hash recomputed after the whole branch: **`1a8f1ee455456b3e`**, identical to the LB-01 baseline; zero hashed production paths in the branch diff.
+
+### Pending operator decisions
+
+1. The 6 `tests/test_llm_nautilus_dispatch.py` failures need an ambient `ANTHROPIC_API_KEY` (not allowed in the isolated environment) or a migration to a stubbed provider — a scope change left to the owner.
+2. The five ad-hoc A/B tools under `backend_nautilus/tests/` (`_ab_*`, `_dump_old_runner.py`) hardcode `C:/Users/ramir/...` paths and are non-runnable on this machine; deleting them is an owner decision because they live inside the canonical tree.
+3. Native review could not run for the whole-branch candidate: the provider returned `lens_context_budget_exceeded` (terminal per the review contract). Reducing candidate scope or running per-slice reviews is the owner's call.
+4. No push, PR, merge, deployment or service cutover was performed or authorized by this delivery.

@@ -25,12 +25,12 @@ hunt de edge es el Cribado Nautilus (`build-nautilus`), único que el frontend
 llamaba desde hace tiempo.
 
 `GET /status` se conserva, pero no te confundas sobre qué significa: el cache
-LEGACY es hoy un subsistema sin lector vivo (el resolver del Generator fue
-retirado como dead code) y su único productor restante es el side-effect
-`scripts/run_backtest.py --build-cache-dir`. Además este endpoint cuenta días
-mirando SOLO nombres de archivo — no abre el contenido, así que no valida ni
-el modo ni la frescura de lo que reporta. Ver `CLAUDE.md` § "Indicator Stream
-Cache — LEGACY" para el estado real y sus degradaciones.
+LEGACY fue físicamente borrado junto con el motor legacy (LB-07 del retiro del
+backtester) — no tiene productor (`scripts/run_backtest.py --build-cache-dir`
+ya no existe) ni lector vivo (el resolver del Generator fue retirado como dead
+code). Este endpoint solo cuenta días mirando SOLO nombres de archivo — no abre
+el contenido, así que no valida ni el modo ni la frescura de lo que reporta.
+Ver `CLAUDE.md` § "Indicator Stream Cache — LEGACY" para el estado real.
 """
 from __future__ import annotations
 
