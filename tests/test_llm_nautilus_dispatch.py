@@ -105,6 +105,7 @@ def _make_iterator(use_nautilus: bool = False):
         run_config=run_config,
         designer_config=designer_config,
         storage=storage,
+        provider=MagicMock(),
         use_nautilus=use_nautilus,
     )
 
