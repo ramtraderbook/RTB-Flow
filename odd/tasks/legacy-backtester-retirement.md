@@ -27,7 +27,7 @@ Retire only legacy replay execution after separating retained imports and data r
 | LB-04 | HTTP 410/CLI exit 2 refusal before side effects; preserve readers/help; RED/GREEN contracts | DONE — refusal is the first statement; 410 payload shared; CLI exits 2 before any engine import/DB/log; `--help`/`--info` intact; the legacy HTTP job was already dead (`NameError`) | `a04a1c2a67db6f504147f03c55fca4640c2aa818` + refusal tests; rollback = revert `a04a1c2` |
 | LB-05 | Delete only verified execution-only leaves; zero retained callers; retain shared fidelity checks | DONE — 7 leaves deleted (−4410 lines), 5 ad-hoc A/B tools neutralized first, gate/bootstrap coverage migrated, deletion contract test added; canonical collection unchanged at 5991 | `1030831` + `efdf2c6` + `f848cd7` + `24754f04e9a433b1a50fb8338df815306ab6f939`; rollback = revert in reverse order (`git revert 24754f0 f848cd7 efdf2c6 1030831`) |
 | LB-06 | Execute isolated retained-contract and canonical fixture matrix; equal cache hash and protected-path audit | DONE — full retained matrix green in isolation, canonical anchors 153 passed, frontend 64 passed, hash identical, zero hashed/Nautilus production paths touched | `docs(odd)` evidence commit (this one); rollback = revert this docs commit only |
-| LB-07 | Record actual checks/skips/commits, slice map, protected resources and rollback; handoff only | PENDING | pending; revert documentation only |
+| LB-07 | Record actual checks/skips/commits, slice map, protected resources and rollback; handoff only | DONE — delivery record in the plan appendix, operator docs corrected in `6254578`, this file closes the chain | `6254578` + this file; rollback = revert `6254578` then this docs commit |
 
 ## Evidence log
 
@@ -87,6 +87,46 @@ Retire only legacy replay execution after separating retained imports and data r
 - Coverage migrated, not dropped: `check_indicators_available` keeps its isolated gate tests (only the `BacktestReplay.run()` integration class was removed), the LB-02 REST-stub and registry-tuple pins moved to `backend.registry_bootstrap` with identical assertions, and the two legacy Indicator Stream Cache tests were deleted together with the subsystem they pinned (they only skipped on missing data). New `backend/tests/test_backtest_deletion_contract.py` (21 tests) pins the absence of all seven modules, the presence of the retained namespaces, and a repo-wide scan that fails on any surviving import of a retired module.
 - Test-count reconciliation for the deletion commit: baseline 2235 collected (2233 passed + 2 skipped) → **2247 passed, 0 skipped** = +21 new −9 deleted. Root scope unchanged: **614 passed, 1 skipped, 6 failed** where the 6 are the pre-existing credential failures reproduced identically at the clean base.
 - Review overage, disclosed: `f848cd7` is 226/1663 and `24754f0` is 418/4410, far above the ~400 advisory. These are deletions of a retired engine that cannot be fragmented without leaving a module imported by a file that no longer exists; the plan's delivery section says to request an explicit size exception rather than invent artificial slices. The 5-file `backend_nautilus/tests/` edit is the only touch inside the canonical tree and it is refusal-only.
+
+### LB-07 — delivery record
+
+Local commits only, on `feat/legacy-backtester-retirement` in the isolated worktree. Nothing was pushed, opened, merged, deployed or armed; no service was started or stopped; no production cache was regenerated.
+
+Commit chain oldest first: `82263d0` `2bb014f` (LB-01) → `64fae2d` `53f1bfe` (LB-02) → `8a6b482` `a95d922` (LB-03) → `a04a1c2` (LB-04) → `1030831` `efdf2c6` `f848cd7` `24754f0` (LB-05) → `ad42d1b` (LB-04/05 evidence) → `e3b3ea5` (LB-06 matrix) → `6254578` (LB-07 operator docs) → this docs commit (LB-07 record).
+
+Slice map for review (candidate = a commit or slice, never a checkbox or the accumulated branch):
+
+| Slice | Range | Content | Measured net |
+|---|---|---|---|
+| A | `2bb014f..a95d922` | characterization + registry-bootstrap extraction + evidence | 10 files, +989 / −35 |
+| B | `a95d922..a04a1c2` | HTTP/CLI refusal at the boundary | 3 files, +335 / −105 |
+| C | `a04a1c2..24754f0` | shared contract, status-contract fix, leaf deletion | 34 files, +1134 / −6605 |
+| D | `24754f0..6254578` | evidence + operator docs + this record | 8 files, +198 / −105 before this commit |
+
+Native review under the user-owned RDD switch (ON, global-decided): the provider rejected the whole-branch candidate with `lens_context_budget_exceeded` — "the candidate's complete reviewer evidence exceeds the native context budget, so no review authority was created", `retry_safe: true`, `mutation_outcome: not_started`, `lineage_created: false`, `mutation_performed: false`. No consent was ever recorded (an earlier binding expired unanswered), so nothing was abandoned or repaired. Per the plan's stop table this is terminal for the oversized candidate: the next step is one review transaction per slice, smallest first.
+
+Protected resources re-audited after the last code commit:
+
+- Canonical Cribado hash recomputed after the final commit: **1a8f1ee455456b3e**, identical to the LB-01 baseline; zero edits to the 70 hashed production paths.
+- Branch diff contains no path under `backend_nautilus/{indicators,registry,backtest,data}`, `backend/{indicators,signals,recorder,ai_analysis}`, `backend/api/research_routes.py`, `backend/api/ws_server.py`, `frontend/`, or `scripts/supervisor.py`; the only `backend_nautilus/` entries are the five ad-hoc A/B tools.
+- Live checkout `C:/Users/Administrator/Desktop/RTB-Flow-v1.0` clean at every checkpoint; its `data/` and `logs/` never written by this session.
+- Hermes was never investigated, read, changed, tested, deployed or claimed. This branch preserves only the market-data interfaces and response shapes RTB-Flow already produced.
+- Disk stayed above the 8 GB free gate; all caches, temp, logs, databases and ports used were worktree-local.
+
+Rollback, revert newest-first, each boundary independently revertible because every retirement commit is pure addition or deletion:
+
+```bash
+git revert --no-commit HEAD 6254578 e3b3ea5 ad42d1b 24754f0 f848cd7 efdf2c6 1030831 a04a1c2
+git revert --no-commit a95d922 8a6b482 53f1bfe 64fae2d   # through LB-02
+git revert --no-commit 2bb014f 82263d0                    # environment record
+```
+
+Open gates handed to the owner, disclosed rather than passed:
+
+1. Native review must run per slice; the whole branch does not fit the reviewer budget.
+2. 6 pre-existing `tests/test_llm_nautilus_dispatch.py` credential failures, identical on the clean base.
+3. Five `backend_nautilus/tests/_ab_*` refusal-only stubs hardcoded to another machine; deletion is an owner call.
+4. `backend/tests/test_indicator_cache_fidelity.py` and `test_indicator_cache_multi.py` are neutralized skip-stubs rather than deleted, so a retired harness still collects.
 
 Update after every verified transition; do not mark complete on partial/failed checks. Each completed unit end
 
