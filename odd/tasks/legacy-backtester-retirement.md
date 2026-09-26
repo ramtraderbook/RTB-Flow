@@ -26,7 +26,7 @@ Retire only legacy replay execution after separating retained imports and data r
 | LB-03 | Extract unchanged registry construction and break `backend/backtest/__init__.py` eager execution imports; RED → GREEN parity and import tests | DONE — RED 13 reproduced independently, GREEN 258 tests, cache hash unchanged | `8a6b48287ae4d5c07f889de12a9daa4c16585292` refactor commit + this docs commit; rollback = revert `8a6b482` only |
 | LB-04 | HTTP 410/CLI exit 2 refusal before side effects; preserve readers/help; RED/GREEN contracts | DONE — refusal is the first statement; 410 payload shared; CLI exits 2 before any engine import/DB/log; `--help`/`--info` intact; the legacy HTTP job was already dead (`NameError`) | `a04a1c2a67db6f504147f03c55fca4640c2aa818` + refusal tests; rollback = revert `a04a1c2` |
 | LB-05 | Delete only verified execution-only leaves; zero retained callers; retain shared fidelity checks | DONE — 7 leaves deleted (−4410 lines), 5 ad-hoc A/B tools neutralized first, gate/bootstrap coverage migrated, deletion contract test added; canonical collection unchanged at 5991 | `1030831` + `efdf2c6` + `f848cd7` + `24754f04e9a433b1a50fb8338df815306ab6f939`; rollback = revert in reverse order (`git revert 24754f0 f848cd7 efdf2c6 1030831`) |
-| LB-06 | Execute isolated retained-contract and canonical fixture matrix; equal cache hash and protected-path audit | PENDING | pending; revert harness only |
+| LB-06 | Execute isolated retained-contract and canonical fixture matrix; equal cache hash and protected-path audit | DONE — full retained matrix green in isolation, canonical anchors 153 passed, frontend 64 passed, hash identical, zero hashed/Nautilus production paths touched | `docs(odd)` evidence commit (this one); rollback = revert this docs commit only |
 | LB-07 | Record actual checks/skips/commits, slice map, protected resources and rollback; handoff only | PENDING | pending; revert documentation only |
 
 ## Evidence log
@@ -88,4 +88,37 @@ Retire only legacy replay execution after separating retained imports and data r
 - Test-count reconciliation for the deletion commit: baseline 2235 collected (2233 passed + 2 skipped) → **2247 passed, 0 skipped** = +21 new −9 deleted. Root scope unchanged: **614 passed, 1 skipped, 6 failed** where the 6 are the pre-existing credential failures reproduced identically at the clean base.
 - Review overage, disclosed: `f848cd7` is 226/1663 and `24754f0` is 418/4410, far above the ~400 advisory. These are deletions of a retired engine that cannot be fragmented without leaving a module imported by a file that no longer exists; the plan's delivery section says to request an explicit size exception rather than invent artificial slices. The 5-file `backend_nautilus/tests/` edit is the only touch inside the canonical tree and it is refusal-only.
 
-Update after every verified transition; do not mark complete on partial/failed checks. Each completed unit ends in a scoped local Conventional work-unit commit and records its SHA here.
+Update after every verified transition; do not mark complete on partial/failed checks. Each completed unit end
+
+### LB-06 — isolated verification matrix (parent-run, no production changes)
+
+Every command used the isolated worktree runner: `.venv-nautilus/Scripts/python.exe -B -m pytest -p no:cacheprovider` under `env -i` with `HOME`/`USERPROFILE`/`APPDATA`/`LOCALAPPDATA`/`TEMP`/`TMP` confined to `<worktree>/tmp`, `RTB_SUPERVISOR_LOGS_DIR=<worktree>/tmp/logs`, `RTB_FLOW_FORCE_CI_FIXTURE_DATA=1`, `PYTHONDONTWRITEBYTECODE=1`, `PYTHONNOUSERSITE=1` and placeholder Binance keys. Logs live in `<worktree>/tmp/logs/`. No production cache was regenerated and no service was started.
+
+| Boundary | Evidence | Result |
+|---|---|---|
+| Shared loading/availability + retained legacy scope | `pytest backend/tests -q` | **2247 passed**, 0 skipped (168s) |
+| Plan-named anchors (ws_server, depth_l2_raw_routes, research_routes_contract, probability_klines_primary, probability_calendar, ai_collector_registry_keys, replay_trade_aware, indicator_availability, data_loader, data_downloader, backtest_determinism) | explicit file list | **206 passed** (7.1s) |
+| Root Generator/LLM scope | `pytest tests -q` | **614 passed, 1 skipped, 6 failed** — the 6 are the pre-existing `ANTHROPIC_API_KEY` failures reproduced identically on the clean base |
+| Canonical Nautilus replay/Cribado/hash | `test_backtest_determinism.py`, `test_cache_contract.py`, `test_cache_signal_parity.py`, `test_code_hash_coverage.py`, `test_registry_bridge.py`, `test_api_backtest.py`, `test_fleet_routes.py` | **153 passed** (171s) |
+| Canonical collection parity | `pytest backend_nautilus/tests --collect-only -q` before/after the ad-hoc A/B neutralization | **5991 → 5991** (no canonical test lost) |
+| Seam still used by a canonical test | `test_audit_indicator_edge_sl_hits_fix4.py` | **2 passed** |
+| Frontend contracts | Vitest 4.1.6 on `useDepthHistory`, `signalsStore`, `NautilusScreening`, `FleetPage`, `useNautilusSessionState`, `useFleetState` | **6 files, 64 passed**, no build, no UI migration |
+| Deletion contract | `test_backtest_deletion_contract.py` | **21 passed** |
+| Isolated import + stubbed bootstrap | `import backend.main, api.routes, api.ws_server, api.research_routes, ai_analysis.module, generator.worker, signals.engine` | IMPORTS OK |
+| Shared modules with the engine absent | `find_spec(...) is None` for all six retired modules, then import `data_loader`/`indicator_availability`/`retirement` and build the registry | registry keys `['general','orderflow']`, retired modules absent from `sys.modules` |
+| Legacy entry points refuse | five diagnostic stubs + `scripts/run_backtest.py` + `llm_generator.py submit` + the five ad-hoc A/B tools | each exit **2** with the shared payload; `--help`/`--info` exit 0; no cwd change, no DB file created |
+
+Cache identity and protected paths:
+
+- Canonical hash read-only after the whole branch: **1a8f1ee455456b3e**, identical to the LB-01 baseline; effective config 857 bytes, schema 1, 70 hashed sources.
+- `git diff --name-only 822f91e..HEAD` lists 38 paths; **none** under `backend_nautilus/{indicators,registry,backtest,data}/`, none under `frontend/`, none under `backend/indicators/`, `backend/signals/`, `backend/recorder/`, `backend/ai_analysis/`, `backend/api/research_routes.py` or `scripts/supervisor.py`.
+- The only `backend_nautilus/` paths in the branch are the five ad-hoc legacy-capture tools (`tests/_ab_*`, `tests/_dump_old_runner.py`), refusal-only and not pytest-collected.
+- Live checkout `../RTB-Flow-v1.0` tracked status stayed clean at every checkpoint; its `logs/` and `data/` were never written by this session. Disk on C: stayed between 15 GB and 20 GB free (gate ≥ 8 GB).
+- Known environment residue inside the worktree only (gitignored, ~1 MB): `logs/spe_daily_refresh.log` and empty `data/nautilus_indicator_cache/btcusdt_precise`, `logs/live_paper_session.log` created by importing `backend.main` during suite runs. No production artifact was read or written.
+
+Open gates carried to LB-07 (disclosed, not passed):
+
+1. 6 pre-existing `tests/test_llm_nautilus_dispatch.py` failures: they build a real `AnthropicProvider` and need a key. Fixing them needs either an ambient credential (not allowed here) or migrating them to a stubbed provider — a scope change, so it is reported rather than silently done.
+2. The 2 dataset skips disappeared with the deleted legacy cache tests, so the precise-data fidelity harness no longer exists; the canonical equivalent (`backend_nautilus/tests/test_backtest_determinism.py`) is in the green matrix.
+3. The five ad-hoc `_ab_*`/`_dump_old_runner.py` tools hardcode `C:/Users/ramir/...` and are already non-runnable on this machine; deleting them is an owner decision because they live inside the canonical tree.
+4. Visual QA of the frontend `/robustness` page remains an owner task from Paso 6; this branch changed no frontend file.s in a scoped local Conventional work-unit commit and records its SHA here.
