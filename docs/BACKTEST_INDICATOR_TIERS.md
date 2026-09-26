@@ -364,24 +364,16 @@ operador (`<`, `>`, `==`, ...), así que una condición de régimen calmo tipo
 
 Por decisión actual de prioridades **no se está trabajando** en la mayoría de estos. En Nautilus, `dom_*`/`walls_*`/`stacking_*`/`exhaustion_*` (bucketed) y ahora `layering_*` (feed L2 crudo, piloto) ya están portados y requieren fresh Replay Nautilus; Cribado los rechaza fail-closed sin feed depth; el resto de esta familia (`pulling`, `spoofing`, `flipping`, `ltht`, `absorption_passive`, `pay_movement`, `refreshing_*`) sigue sin portar — la pieza compartida que los desbloquea (el feed L2 crudo) ya existe, falta la re-autoría por-detector (`docs/NAUTILUS_L2_DEPTH_FEED_DESIGN_SPIKE.md` §8).
 
-Si en el futuro querés usarlos en el motor Legacy: validá la cobertura empírica con `scripts/audit_indicator_coverage.py --mode full` y leé `docs/DEPTH_AND_SUPERVISOR.md`.
+Estos detectores solo funcionaban en el motor Legacy (modo `full`), que está RETIRADO (ver `docs/LEGACY_BACKTEST_RETIREMENT_PLAN.md`). El arnés `scripts/audit_indicator_coverage.py` ya no mide cobertura: es un stub de rechazo (JSON + exit 2). Para cobertura actual usá el runner Nautilus (`scripts/run_backtest_nautilus.py`, que emite `metrics["indicator_coverage"]`) y leé `docs/DEPTH_AND_SUPERVISOR.md`.
 
 ---
 
-## Cómo regenerar la cobertura empírica
+## Cobertura empírica (estado post-retiro del motor Legacy)
 
-Si tocás un indicador, agregás uno, o cambiás el backtester, re-corré:
+El arnés `scripts/audit_indicator_coverage.py` fue RETIRADO junto con el motor Legacy (`docs/LEGACY_BACKTEST_RETIREMENT_PLAN.md`): hoy es un stub de rechazo visible (JSON en stderr, exit 2) y ya no regenera nada.
 
-```bash
-python scripts/audit_indicator_coverage.py --mode all
-```
-
-Esto regenera `backend/backtest/indicator_coverage.json` y `indicator_coverage_effective.json` con la cobertura medida empíricamente. El catálogo del Generator y el gate del backtest leen esa data — no hace falta cambiar nada más.
-
-Tiempos aproximados (medidos):
-- `fast` 90 días → ~35 s
-- `precise` 14 días → ~110 min (trade-aware, lento; deuda de performance)
-- `full` 3 días → ~12 min
+- `backend/backtest/indicator_coverage.json` y `indicator_coverage_effective.json` quedan como **artefactos congelados**: ya no se regeneran y no tienen lector en runtime (`cache_routes` cuenta archivos de cache por nombre solamente).
+- La evidencia de cobertura actual sale del runner Nautilus: `scripts/run_backtest_nautilus.py` emite `metrics["indicator_coverage"]` en cada replay.
 
 ---
 
@@ -479,7 +471,7 @@ actuales son la única fuente de verdad, validadas por parity tests contra legac
 ## Referencias
 
 - [`manual/INDICATOR_MODULES_3X.md`](../manual/INDICATOR_MODULES_3X.md) — referencia técnica indicador-por-indicador de los 3 módulos.
-- [`backend/backtest/indicator_coverage.json`](../backend/backtest/indicator_coverage.json) — fuente de verdad empírica.
-- [`scripts/audit_indicator_coverage.py`](../scripts/audit_indicator_coverage.py) — arnés repetible.
+- [`backend/backtest/indicator_coverage.json`](../backend/backtest/indicator_coverage.json) — artefacto congelado (el arnés que lo generaba fue retirado; cobertura actual: `metrics["indicator_coverage"]` del runner Nautilus).
+- [`scripts/audit_indicator_coverage.py`](../scripts/audit_indicator_coverage.py) — RETIRADO: stub de rechazo del motor Legacy (JSON + exit 2).
 - [`backend/backtest/indicator_availability.py`](../backend/backtest/indicator_availability.py) — gate de disponibilidad.
 - [`docs/DEPTH_AND_SUPERVISOR.md`](DEPTH_AND_SUPERVISOR.md) — depth recorders y supervisor.

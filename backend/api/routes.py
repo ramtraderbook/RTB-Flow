@@ -53,12 +53,6 @@ def set_app_state(state: Any) -> None:
     _app_state = state
 
 
-# ── Estado global del job de backtest (similar a generador) ───────────────────
-
-_current_backtest_task: Optional[asyncio.Task] = None
-_current_backtest_job: dict = {}  # {job_id, status, progress, message, result, error}
-
-
 def _legacy_backtest_retired_payload() -> dict:
     """Shared 410 payload for the retired legacy backtest execution surface (LB-04).
 
@@ -1945,88 +1939,6 @@ def _get_ws_manager():
     return _app_state.ws_manager_server
 
 
-async def _run_backtest_job(job_id: str, config_dict: dict) -> None:
-    """Ejecuta el backtest en background y emite progreso vía WebSocket."""
-    global _current_backtest_task, _current_backtest_job
-
-    ws = _get_ws_manager()
-    strategies_dir = config_dict.get("strategies_dir", "")
-    config_dict_copy = dict(config_dict)
-    config_dict_copy.pop("strategies_dir", None)
-
-    try:
-        # 1. Inicializar estado del job
-        _current_backtest_job = {
-            "job_id": job_id,
-            "status": "running",
-            "progress": 0,
-            "message": "Iniciando backtest...",
-            "result": None,
-            "error": None,
-        }
-
-        # Notificar inicio
-        if ws:
-            ws.send_backtest_progress(dict(_current_backtest_job))
-
-        # 2. Crear BacktestConfig desde el dict
-        from backend.backtest.config import BacktestConfig
-        bt_config = BacktestConfig(
-            strategy_file=strategies_dir,
-            strategy_name=config_dict_copy.get("strategy_name"),
-            date_from=config_dict_copy.get("date_from"),
-            date_to=config_dict_copy.get("date_to"),
-            mode=config_dict_copy.get("mode", "fast"),
-            initial_capital=config_dict_copy.get("initial_capital", 500.0),
-            leverage=config_dict_copy.get("leverage", 5),
-            symbol=config_dict_copy.get("symbol", "btcusdt"),
-            data_dir=config_dict_copy.get("data_dir", "data"),
-            slippage_pct=config_dict_copy.get("slippage_pct", 0.01),
-            verbose=False,
-            sizing_mode_override=config_dict_copy.get("sizing_mode", "strategy"),
-            fixed_usd_amount_override=config_dict_copy.get("fixed_usd_amount", 100.0),
-        )
-
-        # 3. Notificar que se están cargando datos
-        _current_backtest_job["progress"] = 10
-        _current_backtest_job["message"] = "Datos verificados, iniciando replay..."
-        if ws:
-            ws.send_backtest_progress(dict(_current_backtest_job))
-
-        # 4. Ejecutar backtest
-        db = _app_state.db if _app_state else None
-        replay = BacktestReplay()
-        result = await replay.run(bt_config, strategies_dir, db=db)
-
-        # 5. Notificar progreso intermedio (replay completado)
-        _current_backtest_job["progress"] = 90
-        _current_backtest_job["message"] = "Replay completado, procesando resultados..."
-        if ws:
-            ws.send_backtest_progress(dict(_current_backtest_job))
-
-        # 6. Guardar resultado
-        _current_backtest_job["status"] = "completed"
-        _current_backtest_job["progress"] = 100
-        _current_backtest_job["message"] = "Backtest completado"
-        _current_backtest_job["result"] = result
-
-        if ws:
-            ws.send_backtest_progress(dict(_current_backtest_job))
-
-        logger.info("Backtest job %s completado", job_id)
-
-    except Exception as exc:
-        logger.error("Error en backtest job %s: %s", job_id, exc)
-        _current_backtest_job["status"] = "error"
-        _current_backtest_job["error"] = str(exc)
-        _current_backtest_job["message"] = f"Error: {exc}"
-        if ws:
-            ws.send_backtest_progress(dict(_current_backtest_job))
-
-    finally:
-        _current_backtest_task = None
-
-
 @router.get("/backtest/data-availability")
 async def get_backtest_data_availability(
     date_from: str = Query(default="2025-01-01", description="Fecha inicio YYYY-MM-DD"),
@@ -2064,21 +1976,26 @@ async def run_backtest(
     """RETIRADO (LB-04): el motor legacy ya no ejecuta backtests por HTTP.
 
     La negación ocurre ANTES de cualquier side effect: sin job-id, sin task,
-    sin tocar ``_current_backtest_job`` / ``_current_backtest_task``, sin
-    publish por WS, sin acceso a DB. El historial (``/backtest/runs``) y la
-    disponibilidad de datos siguen disponibles por endpoints separados.
+    sin publish por WS, sin acceso a DB (LB-05: los globals del job y el
+    runner en background fueron eliminados). El historial
+    (``/backtest/runs``) y la disponibilidad de datos siguen disponibles
+    por endpoints separados.
     """
     raise HTTPException(status_code=410, detail=_legacy_backtest_retired_payload())
 
 
 @router.get("/backtest/status")
 async def get_backtest_status() -> dict:
-    """RETIRADO (LB-04): el estado del job legacy ya no existe.
+    """No-job contract preserved (plan LB-05): legacy jobs cannot exist.
 
-    Sin lectura ni escritura de ``_current_backtest_job`` /
-    ``_current_backtest_task`` — la negación es el primer statement.
+    Legacy execution is refused with 410 on ``POST /backtest/run`` /
+    ``POST /backtest/cancel``, so there is never a job to report: the
+    endpoint keeps the historical no-job ``{"status": "idle"}`` shape per
+    docs/LEGACY_BACKTEST_RETIREMENT_PLAN.md — no synthetic successful run,
+    no retirement code in the body, no read/write of any job state, no
+    engine import.
     """
-    raise HTTPException(status_code=410, detail=_legacy_backtest_retired_payload())
+    return {"status": "idle"}
 
 
 @router.post("/backtest/cancel")

@@ -1,12 +1,15 @@
 """LB-04 refusal contract — legacy backtest execution retired (HTTP + CLI).
 
-Covers the ``LB-04`` work unit of docs/LEGACY_BACKTEST_RETIREMENT_PLAN.md:
-the legacy execution endpoints (``POST /api/backtest/run``,
-``GET /api/backtest/status``, ``POST /api/backtest/cancel``) and the legacy
-CLI (``scripts/run_backtest.py`` execution path) must refuse with an explicit
-retirement contract BEFORE any side effect, while the retained readers
-(``GET /api/backtest/data-availability``, ``GET /api/backtest/runs*``) keep
-their current behavior.
+Covers the ``LB-04``/``LB-05`` work units of
+docs/LEGACY_BACKTEST_RETIREMENT_PLAN.md: the legacy execution endpoints
+(``POST /api/backtest/run``, ``POST /api/backtest/cancel``) and the legacy
+CLI (``scripts/run_backtest.py`` execution path) must refuse with an
+explicit retirement contract BEFORE any side effect, while
+``GET /api/backtest/status`` keeps its no-job ``{"status": "idle"}``
+contract (planned-entrypoint table: no synthetic successful run, no
+retirement code in the body) and the retained readers
+(``GET /api/backtest/data-availability``, ``GET /api/backtest/runs*``)
+keep their current behavior.
 
 All tests are offline: no network, no services, no real data. The CLI tests
 run in subprocesses with a scrubbed environment (no repo-local side effects
@@ -78,20 +81,24 @@ def _assert_retired_payload(payload: dict) -> None:
 
 
 # ────────────────────────────────────────────────────────────────────────
-# (a) The three legacy execution endpoints return 410 + machine-readable body
+# (a) run/cancel refuse with 410; status keeps the no-job contract
 # ────────────────────────────────────────────────────────────────────────
 
 
-class TestExecutionEndpointsReturn410:
+class TestExecutionEndpointsRefusal:
     def test_post_run_returns_410_with_payload(self, client) -> None:
         resp = client.post("/api/backtest/run")
         assert resp.status_code == 410
         _assert_retired_payload(resp.json()["detail"])
 
-    def test_get_status_returns_410_with_payload(self, client) -> None:
+    def test_get_status_returns_200_idle_no_job_shape(self, client) -> None:
+        """LB-05 restoration: the plan's planned-entrypoint contract keeps the
+        no-job ``{"status":"idle"}`` shape — no synthetic successful run and
+        no retirement code in the body (a04a1c2 wrongly made this 410)."""
         resp = client.get("/api/backtest/status")
-        assert resp.status_code == 410
-        _assert_retired_payload(resp.json()["detail"])
+        assert resp.status_code == 200
+        assert resp.json() == {"status": "idle"}
+        assert RETIREMENT_CODE not in json.dumps(resp.json())
 
     def test_post_cancel_returns_410_with_payload(self, client) -> None:
         resp = client.post("/api/backtest/cancel")
@@ -100,20 +107,24 @@ class TestExecutionEndpointsReturn410:
 
 
 # ────────────────────────────────────────────────────────────────────────
-# (b) Zero side effects: globals untouched after calling all three
+# (b) Zero side effects: no job globals exist anymore, none resurrected
 # ────────────────────────────────────────────────────────────────────────
 
 
 class TestZeroSideEffects:
-    def test_job_globals_untouched_after_all_three_endpoints(self, client) -> None:
+    def test_job_globals_absent_and_untouched_after_all_three_endpoints(
+        self, client
+    ) -> None:
+        """LB-05: ``_run_backtest_job`` and the ``_current_backtest_*`` globals
+        were deleted. Calling the endpoints must not resurrect them."""
         responses = [
             client.post("/api/backtest/run"),
             client.get("/api/backtest/status"),
             client.post("/api/backtest/cancel"),
         ]
-        assert [r.status_code for r in responses] == [410, 410, 410]
-        assert routes_module._current_backtest_task is None
-        assert routes_module._current_backtest_job == {}
+        assert [r.status_code for r in responses] == [410, 200, 410]
+        assert not hasattr(routes_module, "_current_backtest_task")
+        assert not hasattr(routes_module, "_current_backtest_job")
 
 
 # ────────────────────────────────────────────────────────────────────────

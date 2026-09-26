@@ -692,7 +692,9 @@ enmascaradas **sin importar el warmup**.
 >   / `_cache_covers_range`) fue **retirado como dead code**; el campo `cache_dir`
 >   de `backend/generator/models.py` quedó huérfano y su propio docstring lo dice:
 >   *"ningún componente vivo lo consume hoy"*. `replay_strategy_from_cache` solo
->   tiene como callers `scripts/profile_cache_replay.py` y dos tests.
+>   tiene como callers dos tests — su otro caller, `scripts/profile_cache_replay.py`,
+>   fue convertido en stub de rechazo (LB-05 del retiro del motor legacy: imprime
+>   el contrato de retiro y sale con código 2).
 > - **Sin builder dedicado (RETIRO 3.8b).** `scripts/build_cache_incremental.py` y
 >   `POST /api/cache/build` **ya no existen**. El frontend hacía rato que solo
 >   llamaba a `POST /api/cache/build-nautilus`.
