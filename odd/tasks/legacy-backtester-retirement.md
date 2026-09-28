@@ -181,7 +181,8 @@ Standalone independent Judgment Day (initial complete diff, base `822f91e..60f60
 
 - Judge A `mujbwx0r-1-tyz8`: two INFO WARNING findings, JD-A-001 and JD-A-002. Judge B `mujbx9iz-2-7ubc`: one HIGH finding, JD-B-001.
 - JD-B-001 was reproducible pre-fix: an explicit `--collect-only` run of the retired simulator harness script returned `INTERNALERROR` with exit 3, separately confirmed.
-- Owner authorized the main guard and its test only. Round 1 of max 2 changed `scripts/test_simulator_refactor.py` and added `backend/tests/test_retired_simulator_harness.py` (commit SHA pending parent; do not invent).
+- Owner authorized the main guard and its test only. Round 1 of max 2 changed `scripts/test_simulator_refactor.py` and added `backend/tests/test_retired_simulator_harness.py` (commit `c7c3a70980a5808080ca539da3a19db36c5602fc`).
+- Final fix commit recorded: `c7c3a70980a5808080ca539da3a19db36c5602fc` (scoped final fix+docs: simulator main-guard, regression test, and the two closure docs). This documentation metadata follow-up commit (recording these SHAs in the plan and this tracker) is intentionally not self-referential and will be reported externally.
 - Rejudgment: both Judge B (earlier) and Judge A (now), independently and scoped to the fix, returned `{resolutions:[{id:JD-B-001,outcome:verified}]}`.
 
 Fresh isolated verification (this closure only):

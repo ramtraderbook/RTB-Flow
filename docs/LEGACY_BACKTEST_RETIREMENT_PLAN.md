@@ -1,6 +1,6 @@
 # Retire legacy replay without disturbing retained services
 
-**Status: branch implementation complete pending final local closure.** See the Delivered state at the bottom, including [Final closure / superseding acceptance](#final-closure--superseding-acceptance-ordinary-policy).
+**Status: branch implementation and local final closure complete.** See the Delivered state at the bottom, including [Final closure / superseding acceptance](#final-closure--superseding-acceptance-ordinary-policy).
 Owner follow-up authorizes installing independent Python environments and lockfile-based frontend `node_modules` solely inside `C:/Users/Administrator/Desktop/RTB-Flow-legacy-retirement`, using official public package sources and isolated cache/temp/data/logs with disk and resource limits. This supersedes only the original installation prohibition below; it does not authorize builds, global installs, shared writable environments, live-service changes, or deployment. Current task evidence is in `odd/tasks/legacy-backtester-retirement.md` in that worktree.
 Retire old replay/backtesting execution, not `backend/`. First detach shared construction and imports; then refuse old execution entrypoints and remove only proven execution-only leaves.
 The live backend/frontend/Hermes, dashboard tables and feeds, legacy indicators and SignalEngine, AI, research/probability, ingestion/history, and canonical Nautilus Replay/Cribado/live/Fleet remain unchanged.
@@ -257,7 +257,7 @@ This section records what was actually delivered on `feat/legacy-backtester-reti
 
 ### Commit chain (local work-unit commits, oldest first)
 
-`82263d0` → `2bb014f` → `64fae2d` → `53f1bfe` → `8a6b482` → `a95d922` → `a04a1c2` → `1030831` → `efdf2c6` → `f848cd7` → `24754f0` → `ad42d1b` → `e3b3ea5` → `6254578` (LB-07 operator docs) → `44910eb` (delivery record closure) → `9d440ad` (generator test credential isolation) → `a47395d` → `60f60b8` (evidence records) → final closure commits: pending SHA at write time.
+`82263d0` → `2bb014f` → `64fae2d` → `53f1bfe` → `8a6b482` → `a95d922` → `a04a1c2` → `1030831` → `efdf2c6` → `f848cd7` → `24754f0` → `ad42d1b` → `e3b3ea5` → `6254578` (LB-07 operator docs) → `44910eb` (delivery record closure) → `9d440ad` (generator test credential isolation) → `a47395d` → `60f60b8` (evidence records) → `c7c3a70` (scoped final fix+docs).
 
 Full SHAs and per-unit rollback boundaries are recorded in `odd/tasks/legacy-backtester-retirement.md` in this worktree.
 
@@ -306,7 +306,7 @@ Standalone independent Judgment Day (initial complete diff, base `822f91e..60f60
 
 - Judge A `mujbwx0r-1-tyz8`: two INFO WARNING findings, JD-A-001 and JD-A-002. Judge B `mujbx9iz-2-7ubc`: one HIGH finding, JD-B-001.
 - JD-B-001 was reproducible pre-fix: an explicit `--collect-only` run of the retired simulator harness script returned `INTERNALERROR` with exit 3, separately confirmed.
-- Owner authorized the main guard and its test only. Round 1 of max 2 changed `scripts/test_simulator_refactor.py` and added `backend/tests/test_retired_simulator_harness.py` (commit SHA pending parent).
+- Owner authorized the main guard and its test only. Round 1 of max 2 changed `scripts/test_simulator_refactor.py` and added `backend/tests/test_retired_simulator_harness.py` (commit `c7c3a70980a5808080ca539da3a19db36c5602fc`).
 - Rejudgment: both Judge B (earlier) and Judge A (now), independently and scoped to the fix, returned `{resolutions:[{id:JD-B-001,outcome:verified}]}`.
 
 Fresh isolated verification (this closure only):
