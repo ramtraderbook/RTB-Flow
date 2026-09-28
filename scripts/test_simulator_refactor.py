@@ -17,8 +17,10 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from backend.backtest.retirement import emit_cli_refusal
 
-sys.exit(
-    emit_cli_refusal(
+
+def main() -> int:
+    """Emit the legacy simulator harness retirement payload."""
+    return emit_cli_refusal(
         stream=sys.stderr,
         extra=(
             "Este harness de validación del simulador legacy está retirado; "
@@ -26,4 +28,7 @@ sys.exit(
             "del SimulatedExchange)."
         ),
     )
-)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

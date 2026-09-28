@@ -1,6 +1,6 @@
 # Retire legacy replay without disturbing retained services
 
-**Status: isolated implementation authorized; LB-01 environment preparation in progress.**
+**Status: branch implementation complete pending final local closure.** See the Delivered state at the bottom, including [Final closure / superseding acceptance](#final-closure--superseding-acceptance-ordinary-policy).
 Owner follow-up authorizes installing independent Python environments and lockfile-based frontend `node_modules` solely inside `C:/Users/Administrator/Desktop/RTB-Flow-legacy-retirement`, using official public package sources and isolated cache/temp/data/logs with disk and resource limits. This supersedes only the original installation prohibition below; it does not authorize builds, global installs, shared writable environments, live-service changes, or deployment. Current task evidence is in `odd/tasks/legacy-backtester-retirement.md` in that worktree.
 Retire old replay/backtesting execution, not `backend/`. First detach shared construction and imports; then refuse old execution entrypoints and remove only proven execution-only leaves.
 The live backend/frontend/Hermes, dashboard tables and feeds, legacy indicators and SignalEngine, AI, research/probability, ingestion/history, and canonical Nautilus Replay/Cribado/live/Fleet remain unchanged.
@@ -257,7 +257,7 @@ This section records what was actually delivered on `feat/legacy-backtester-reti
 
 ### Commit chain (local work-unit commits, oldest first)
 
-`82263d0` → `2bb014f` → `64fae2d` → `53f1bfe` → `8a6b482` → `a95d922` → `a04a1c2` → `1030831` → `efdf2c6` → `f848cd7` → `24754f0` → `ad42d1b` → `e3b3ea5` → (LB-07 operator docs commit: pending SHA at write time).
+`82263d0` → `2bb014f` → `64fae2d` → `53f1bfe` → `8a6b482` → `a95d922` → `a04a1c2` → `1030831` → `efdf2c6` → `f848cd7` → `24754f0` → `ad42d1b` → `e3b3ea5` → `6254578` (LB-07 operator docs) → `44910eb` (delivery record closure) → `9d440ad` (generator test credential isolation) → `a47395d` → `60f60b8` (evidence records) → final closure commits: pending SHA at write time.
 
 Full SHAs and per-unit rollback boundaries are recorded in `odd/tasks/legacy-backtester-retirement.md` in this worktree.
 
@@ -288,3 +288,34 @@ Commit `a04a1c2` (LB-04) wrongly retired `GET /api/backtest/status` with 410, co
 2. The five ad-hoc A/B tools under `backend_nautilus/tests/` (`_ab_*`, `_dump_old_runner.py`) hardcode `C:/Users/ramir/...` paths and are non-runnable on this machine; deleting them is an owner decision because they live inside the canonical tree.
 3. Native review could not run for the whole-branch candidate: the provider returned `lens_context_budget_exceeded` (terminal per the review contract). Reducing candidate scope or running per-slice reviews is the owner's call.
 4. No push, PR, merge, deployment or service cutover was performed or authorized by this delivery.
+
+> The four items above are historical as written at their time. They are corrected by the **Final closure / superseding acceptance** below, which reflects the current branch state; the text above is kept unaltered as history.
+
+### Final closure / superseding acceptance (ordinary policy)
+
+Review mode: clone-local RDD OFF by explicit owner choice (global ON). Native approval is **no longer requested** for this closure; the earlier native-review failures were superseded, not passed, no native approval was invented, and the JD budget was not restarted. Acceptance is ordinary policy: applicable isolated tests plus the standalone independent Judgment Day below.
+
+Corrections to the pending decisions above:
+
+1. The 6 root `tests/test_llm_nautilus_dispatch.py` credential failures are **FIXED** by the `9d440ad` test mock (provider seam). The root suite stands at **620 passed, 1 skipped** — reused evidence, that tree unchanged since.
+2. Native approval is no longer requested or required for this closure (see review-mode note above).
+3. The five ad-hoc canonical test stubs (`_ab_*`, `_dump_old_runner.py`) remain refusal-only: a **warning requiring separately authorized deletion**, not a gate.
+4. Frontend contracts **64 passed** and fixed-fixture Nautilus anchors **153 passed** are unchanged candidate evidence, **not rerun now** — no changes to those trees since the prior runs.
+
+Standalone independent Judgment Day (initial complete diff, base `822f91e..60f60b8`):
+
+- Judge A `mujbwx0r-1-tyz8`: two INFO WARNING findings, JD-A-001 and JD-A-002. Judge B `mujbx9iz-2-7ubc`: one HIGH finding, JD-B-001.
+- JD-B-001 was reproducible pre-fix: an explicit `--collect-only` run of the retired simulator harness script returned `INTERNALERROR` with exit 3, separately confirmed.
+- Owner authorized the main guard and its test only. Round 1 of max 2 changed `scripts/test_simulator_refactor.py` and added `backend/tests/test_retired_simulator_harness.py` (commit SHA pending parent).
+- Rejudgment: both Judge B (earlier) and Judge A (now), independently and scoped to the fix, returned `{resolutions:[{id:JD-B-001,outcome:verified}]}`.
+
+Fresh isolated verification (this closure only):
+
+- `.venv-nautilus/Scripts/python.exe -B -m pytest -p no:cacheprovider backend/tests -q` → **2248 passed, 0 skipped, 2 warnings**, exit 0.
+- `scripts/test_simulator_refactor.py` with explicit `--collect-only` → **0 items, exit 5**, without `INTERNALERROR` (pytest "no tests collected"; not a PASS).
+- Direct CLI invocation → **exit 2** with JSON `code: legacy_backtest_retired`.
+- Canonical Cribado hash **1a8f1ee455456b3e** unchanged; protected paths not modified.
+
+Not run and not claimed: full Nautilus suite, live Hermes, external paper/real, visual QA. No build, push, merge, deployment or cache regeneration was performed.
+
+Rollback: `git revert` of the final work-unit commit(s) on this branch only; for full rollback revert the earlier chain in reverse order (see LB-07). No history rewrite; older evidence in this plan stays as written at its time.
