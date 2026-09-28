@@ -2,9 +2,11 @@
 
 > **Estado: PROSPECTIVO. Nada de lo que describe este documento está autorizado para ejecutarse hoy.**
 > No hay stop, instalación, restart, merge ni push en esta fase. El cambio vive aislado en el
-> worktree `RTB-Flow-cooperative-shutdown` (branch `feat/cooperative-shutdown`). Este runbook
-> describe la ventana FUTURA, separada y explícitamente autorizada por el owner, y la excepción
-> one-time para la PRIMERA parada del backend viejo ya-corriendo.
+> worktree combinado `RTB-Flow-retirement-shutdown-integration` (branch
+> `feat/retirement-shutdown-integration`, merge `095bc211` que integra el retiro del backtester
+> legacy + el apagado cooperativo). Este runbook describe la ventana FUTURA, separada y
+> explícitamente autorizada por el owner, y la excepción one-time para la PRIMERA parada del
+> backend viejo ya-corriendo.
 
 Fuentes de verdad leídas para este documento: `scripts/cooperative_backend.py` (CS-02a),
 `scripts/supervisor.py` § CS-02b, `backend/main.py` (lifespan shutdown + CS-03), `CLAUDE.md`.
@@ -23,11 +25,12 @@ verificado precede a cualquier parada. Recuperación requiere una decisión sepa
 2. **Cero trades/posiciones REALES abiertas o pendientes** (paper/testnet/mainnet). Verificar
    desde el venue y desde el estado interno, no solo por ausencia de UI. Si hay algo abierto o
    pendiente ⇒ **STOP inmediato**, re-evaluar en otra ventana.
-3. **PIDs exactos y confiables, con dueño verificado.** Solo procesos cuyo comando corresponde
-   a este proyecto (filtro del supervisor: `uvicorn`/`cooperative_backend.py` con el root de
-   este worktree). Cualquier PID no identificado, proceso de otro proyecto, Hermes, o PID que
-   pudo ser reutilizado ⇒ NO-GO (fail-closed del supervisor: jamás escribe pedido sobre
-   identidad no probada).
+3. **PIDs exactos y confiables, con dueño verificado.** Registrar el root del runtime
+   realmente activo: el backend viejo puede estar ejecutándose desde `master`, no desde
+   este worktree de integración. Comprobar comando, cwd, root y dueño del puerto para
+   cada PID antes de decidir; el filtro del supervisor nuevo sirve solo para procesos
+   lanzados desde el root donde se instale. Cualquier PID no identificado, proceso de
+   otro proyecto, Hermes, o PID que pudo ser reutilizado ⇒ NO-GO: no detenerlo.
 4. **Sin backlog de recorder activo ni build de cache en curso.** Ningún `build_cache_nautilus.py`
    corriendo, ningún recorder con flush pendiente reportado, ninguna escritura masiva a
    `data/` en progreso. Un build o flush concurrente es una condición de carrera contra la
@@ -71,21 +74,88 @@ verificado precede a cualquier parada. Recuperación requiere una decisión sepa
 
 ## 2. Backup y aislamiento (OBLIGATORIO antes de cualquier parada)
 
-Todo contra **copias**; los originales no se modifican ni se mueven jamás.
+Todo contra **copias**; los originales no se modifican ni se mueven jamás. En esta fase de
+preautorización **no se abre ni se copia ninguna DB real**: este apartado define el inventario
+correcto y el procedimiento que solo se ejecuta dentro de la ventana autorizada.
 
-1. **SQLite** (`data/*.db`, incluye `depth_history.db`): usar la API de backup consistente
-   de SQLite (`.backup` / `sqlite3.Connection.backup`), que es segura bajo WAL y copia
-   también el estado WAL/SHM de forma coherente. NO copiar los archivos `.db`/`.wal`/`.shm`
-   con el proceso vivo por file-copy simple: no es consistente.
-2. **Parquet / datos de recorders** (`data/btcusdt/depth_*`, funding, caches): copiar a un
-   directorio de backup **fuera del worktree operativo**, sin tocar los originales. Una copia
-   durante escrituras activas no garantiza consistencia: comprobar estabilidad y legibilidad
-   de cada archivo; si no se puede establecer un snapshot coherente, NO-GO.
-3. **Verificación del backup**: checksum (SHA-256) de cada archivo + prueba de lectura de
-   restauración (abrir la copia SQLite y contar filas de las tablas clave —
-   `aggressive_orders`, `liquidations`, `signal_history`, `metrics_history` — y abrir al
-   menos un Parquet por recorder). Un backup no verificado equivale a no tener backup.
-4. El destino del backup NO es `master`, NO es el directorio de datos live, y NO se commitea.
+### 2.1 Registrar el contexto del runtime (antes de cualquier copia)
+
+- **cwd del backend efectivamente lanzado** y **ROOT_DIR** del supervisor
+  (`scripts/supervisor.py` lanza uvicorn con `cwd=str(ROOT_DIR)` y `--app-dir <ROOT_DIR>`).
+  La ruta de cada DB relativa depende de ese cwd; no asumir `data/` por defecto.
+- **Identidad de cada escritor vivo** en ese momento: PID, comando, y para los recorders el
+  PID dueño del marker (`data/btcusdt/depth_snapshots/.writer_lock`,
+  `data/btcusdt/depth_l2_raw/.writer_lock`). Sin dueño probado no se copia ese árbol.
+- Para cada artefacto: **origen**, **destino** (fuera del worktree operativo), **checksum** y
+  **prueba de lectura de restauración**. Un backup sin las cuatro no cuenta.
+
+### 2.2 SQLite — API de backup consistente
+
+- **`rtbflow.db` (canónico, en la RAÍZ del repo, NO bajo `data/`).**
+  `backend/storage/database.py` define `DB_PATH = "rtbflow.db"` (relativo); como el supervisor
+  lanza el backend con `cwd=ROOT_DIR`, el archivo resuelve a
+  `<ROOT_DIR_DEL_RUNTIME_ACTIVO>/rtbflow.db`, **no al root de este worktree de integración**.
+  En la primera parada, usar el cwd/root del proceso viejo registrados en § 2.1. El router
+  de campaña (`backend_nautilus/api/campaign_routes.py`) apunta al archivo de SU instalación
+  por ruta absoluta (`PROJECT_ROOT / "rtbflow.db"`); comprobar que ambos escritores, si están
+  activos, señalan el mismo archivo. La DB incluye `aggressive_orders`, `signal_history` y
+  `metrics_history`. Existe una tabla `liquidations` en el schema, pero el recorder activo
+  escribe liquidaciones en Parquet (§ 2.4): no usar esa tabla vacía como evidencia de drenaje.
+- **`data/depth_history.db`** (DepthRecorder 30s; creado por `backend/main.py` con
+  `db_path="data/depth_history.db"`, `backend/recorder/depth_recorder.py`). Segunda DB SQLite
+  distinta; NO confundir con `rtbflow.db`. Contiene `depth_snapshots` y `depth_levels`.
+- **Otros SQLite descubiertos** (p. ej. el store de approval, DBs de smoke): incluir **solo si
+  un escritor del backend lanzado realmente los usa**. Confirmarlo desde el cwd/identidad del
+  writer, nunca asumirlo.
+
+Para cada DB: usar la API de backup consistente de SQLite (`.backup` /
+`sqlite3.Connection.backup`), que es segura bajo WAL y copia el estado WAL/SHM de forma
+coherente sin copiar archivos `-wal`/`-shm` por separado. Usar un busy timeout acotado:
+si el backup devuelve `SQLITE_BUSY` o no se puede verificar su lectura, **NO-GO**; nunca
+reemplazarlo por una copia cruda. **NO** copiar `.db`/`-wal`/`-shm` con file-copy simple
+mientras hay escrituras: no es consistente.
+
+### 2.3 Snapshot pre-stop y segundo backup (dos momentos)
+
+- **Con el backend aún vivo**, un backup por la API de SQLite es el **punto de consistencia**
+  acordado: captura un estado coherente sin parar nada.
+- **Después de confirmar la salida del writer** (backend y PIDs de recorders), tomar un
+  **segundo backup verificado** antes de instalar si es posible. Si no puede probarse que todos
+  los escritores salieron, no se instala.
+- Un snapshot **nunca recupera registros que solo existieron en memoria**: si un buffer no se
+  persistió, no está en ninguna copia y no se reconstruye desde dos snapshots de disco.
+
+### 2.4 Árboles Parquet / datos de recorders
+
+Copiar a un destino **fuera del worktree operativo**, sin tocar los originales. Inventario:
+
+- **DepthHF**: `data/btcusdt/depth_snapshots/` (Parquet diario `YYYY-MM-DD.parquet`, 1s).
+- **L2 crudo**: `data/btcusdt/depth_l2_raw/diff/YYYY-MM-DD/*.parquet` y
+  `data/btcusdt/depth_l2_raw/checkpoint/YYYY-MM-DD/*.parquet` — incluye los **day-dirs
+  sharded** y los `.parquet` planos legacy; no omitir subdirectorios.
+- **Liquidaciones**: `data/btcusdt/liquidations/YYYY-MM-DD.parquet` (sumidero activo;
+  no sustituirlo por la tabla SQLite `liquidations`, que no recibe los eventos del recorder).
+- **Funding / caches**: si el respaldo los incluye, tratar igual (`data/btcusdt/funding_rate/`,
+  caches).
+
+Una copia durante escrituras activas **no prueba que no haya datos sin flush**: comprobar
+estabilidad (tamaño/mtime) y **legibilidad de cada Parquet** (abrir y leer schema/filas). Si no
+se puede establecer un snapshot coherente de un árbol con writer vivo, ese árbol ⇒ **NO-GO**
+para la parada.
+
+**Markers de writer (`.writer_lock`) = estado de diagnóstico, NO dato a restaurar.**
+Excluirlos de la copia recursiva de datos, registrar su identidad por separado y **no
+reinstalarlos a ciegas**: reinstalar un marker puede habilitar
+dos writers. Su limpieza se rige por el fail-closed del supervisor (§ 5.3).
+
+### 2.5 Verificación y destino
+
+- Checksum (SHA-256) de cada archivo + prueba de lectura de restauración: abrir la copia de
+  `rtbflow.db` del runtime activo y contar filas de `aggressive_orders`, `signal_history`,
+  `metrics_history`; abrir la copia de `depth_history.db` y contar `depth_snapshots`,
+  `depth_levels`; abrir y comprobar archivos Parquet de liquidaciones, HF y L2. Un backup
+  no verificado equivale a no tener backup.
+- El destino del backup NO es `master`, NO es el directorio de datos live, y NO se commitea.
 
 ---
 
@@ -94,11 +164,13 @@ Todo contra **copias**; los originales no se modifican ni se mueven jamás.
 Un `/health` verde NO prueba que el buffer se haya persistido. Antes de dar por terminada la
 parada, confirmar **dos evidencias independientes**:
 
-- **Estados**: endpoints de estado del backend (scheduler, recorders, health) reportan sin
-  pendientes, Y el proceso ya no existe.
-- **Filas persistidas**: contar filas directamente en la DB de respaldo y en la DB del repo
-  (lectura read-only) — `aggressive_orders`, `liquidations`, `signal_history` — y verificar
-  integridad de los archivos Parquet de HF/L2. Los conteos y estados solo son evidencia
+- **Estados**: antes de la parada, consultar los endpoints de estado del backend
+  (scheduler, recorders, health) y anotar cualquier pendiente; después, confirmar que
+  el proceso salió. Un endpoint que ya no responde no es prueba retrospectiva de drenaje.
+- **Filas persistidas**: contar filas directamente en las copias de `rtbflow.db` del
+  **root del runtime activo registrado en § 2.1** (nunca en la DB ausente de este worktree)
+  — `aggressive_orders`, `signal_history`, `metrics_history` — y verificar integridad y
+  recuento de los Parquet de liquidaciones, HF y L2. Los conteos y estados solo son evidencia
   parcial: sin una fuente externa completa de eventos capturados, un buffer en memoria
   perdido NO se puede reconstruir ni cuantificar comparando dos snapshots de disco.
 
@@ -106,16 +178,23 @@ parada, confirmar **dos evidencias independientes**:
 
 ## 4. Excepción one-time: PRIMERA parada del backend viejo (ventana separada)
 
-El backend viejo ya-corriendo fue lanzado **antes** de CS-02b: no tiene token ni control-dir
-en el state. Con el nuevo supervisor y sin credenciales válidas, un pedido sobre él se
-**rechaza**; ante credenciales residuales podría expirar el timeout, pero nunca autoriza
-matarlo. Pararlo exige la **ventana de mantenimiento separada, explícitamente autorizada por
-el owner**, que es exactamente la que este runbook regula.
+El backend viejo ya-corriendo fue lanzado **antes** de CS-02b: no participa del canal
+cooperativo (sin token, sin control-dir en el state, sin watcher que lea `stop-<pid>.json`),
+es decir **no existe IPC cooperativa** para pedirle la parada. Con el nuevo supervisor y sin
+credenciales válidas un pedido sobre él se **rechaza**; ante credenciales residuales podría
+expirar el timeout, pero eso nunca autoriza matarlo. Pararlo exige la **ventana de
+mantenimiento separada, explícitamente autorizada por el owner**, que es exactamente la que
+este runbook regula — y **este documento NO es esa autorización**.
+
+> **El owner ha aceptado el riesgo residual (pérdida de mercado/captura no cuantificable)
+> SOLO para una ventana de mantenimiento futura, separada y autorizada explícitamente. Eso NO
+> es permiso para pararlo hoy.** Mientras no exista esa autorización, el backend viejo se deja
+> como está.
 
 ### 4.1 Límites honestos (sin sobre-vender)
 
 - **No existe garantía de pérdida cero en esta primera parada.** El propietario ha aceptado
-  el riesgo de pérdida residual para este evento único.
+  el riesgo de pérdida residual para ese evento único.
 - **No se puede probar que el buffer de liquidaciones/aggressive orders pendientes esté
   vacío**, ni que los buffers no guardados del DepthHFRecorder (1s/Parquet) y DepthL2Raw
   estén descargados: el proceso viejo no emite recibo ni participa del protocolo CS-03.
@@ -123,17 +202,38 @@ el owner**, que es exactamente la que este runbook regula.
   buffers en memoria. El postflight (§ 6) puede detectar diferencias observables; NO
   cuantifica los eventos que nunca llegaron a disco sin una fuente independiente.
 
-### 4.2 Control del operador y gate de rollback
+### 4.2 Excepción explícita, de riesgo y controlada por el operador (exact-PID)
 
-La primera parada del proceso viejo es una secuencia **controlada por el operador, paso a
-paso, con decisión humana en cada gate**. Este documento **no incluye ningún comando
-incondicional ejecutable hoy**: los pasos se ejecutan solo dentro de la ventana autorizada,
-con los PIDs verificados en ese momento, y cada paso exige confirmación explícita antes del
-siguiente.
+Dentro de la ventana autorizada, el proceso viejo —que no tiene IPC cooperativa— solo puede
+pararse por una **terminación forzada MANUAL, exact-PID, de riesgo aceptado una sola vez**.
+Es irreversible para sus buffers en memoria: NO es una parada limpia ni una instrucción para
+hacerla hoy. No se añade ese mecanismo al código del supervisor:
+
+- **Nunca es retry/fallback automático**, ni una vía alternativa de kill del supervisor.
+- **Solo el PID exacto y verificado** del backend viejo. **Jamás PIDs no relacionados**
+  (frontend, supervisor, otro proyecto, Hermes, un PID reutilizado); nunca `/T` ni un barrido
+  de huérfanos. La acción excepcional prevista, SOLO dentro de esa ventana y tras repetir el
+  preflight, es `taskkill /PID <OLD_BACKEND_PID_VERIFICADO> /F` sin `/T`: el placeholder no es
+  un PID operativo y este documento no autoriza ejecutarlo ahora. Ante duda de identidad ⇒
+  ABORT.
+- **Preflight obligatorio** — si CUALQUIER condición es incierta ⇒ ABORT y NO se lanza un
+  writer nuevo:
+  1. Cero posiciones/órdenes REALES abiertas o pendientes, verificado contra el venue y el
+     estado interno, no solo por ausencia de UI.
+  2. Restart/watchdogs independientes detenidos (supervisor u otro relanzador que pueda
+     resucitar el backend).
+  3. Propiedad probada del PID (comando + root del proyecto), no solo el número.
+  4. Sin build de cache ni flush de recorder en curso, y escritores identificados (§ 2.1).
+- La secuencia es paso a paso. Una vez aprobada la ventana, los **subpasos rutinarios ya
+  cubiertos por este preflight no exigen una respuesta humana nueva cada vez**; lo que sí
+  exige intervención inmediata es cualquier **riesgo inesperado** (identidad que cambió,
+  posición/orden que aparece, writer nuevo, timeout sin salida observable, probe
+  indeterminado).
 
 Gate de rollback: **si el proceso viejo no termina de forma observable dentro del timeout
 acordado, o su identidad cambia, o aparece cualquier condición NO-GO (§ 0), el operador
-ABORTA** — no se insiste, no se fuerza, no se busca una vía alternativa de kill. Se pasa a
+ABORTA** — no se insiste ni se ejecuta un segundo force/kill; la única terminación
+manual excepcional era la del PID previamente autorizado y ya verificado. Se pasa a
 recuperación (§ 6) y se reevalúa la ventana. Un backend viejo que no quiso terminar sigue
 siendo dueño de sus datos: no se le arranca encima.
 
@@ -181,11 +281,22 @@ escribir otro pedido para el mismo proceso; no habilita una parada forzada.
 
 ### 5.3 Rollback / restauración segura
 
-- NO restaurar automáticamente tras una parada fallida. Primero verificar que todos
-  los escritores estén detenidos; solo con autorización de recuperación independiente,
-  decidir si conviene restaurar y qué datos nuevos se perderían. Entonces usar los
-  backups de § 2 (copia → checksum → lectura de prueba → reemplazo controlado).
-  Los originales del backup nunca se editan.
+- **Rollback de CÓDIGO ≠ restauración de DATOS.** Volver a una revisión previa del código no
+  restaura ni revierte datos; y restaurar un backup no revierte código. Son decisiones y
+  riesgos separados.
+- **Nunca restaurar automáticamente** un backup sobre datos nuevos recolectados después del
+  snapshot. Primero verificar que **no sobreviva ningún escritor** (backend y recorders / PIDs
+  dueños de markers); solo con autorización de recuperación **independiente** decidir si
+  conviene restaurar y qué datos nuevos se perderían. Recién entonces usar los backups de § 2
+  (copia → checksum → lectura de prueba → reemplazo controlado). Los originales del backup
+  nunca se editan.
+- **Un rollback no recupera registros de mercado que solo existieron en memoria.** Si un
+  buffer no llegó a disco, ninguna restauración lo trae de vuelta.
+- **Limpieza de watchdogs/markers: fail-closed, sin atajo `--force`.** No usar
+  `clear-l2-marker --force` / `clear-hf-marker --force` como parte del rollback: el `--force`
+  habilita dos writers y corrompe el árbol. Cualquier limpieza de markers pertenece a una
+  **recuperación separadamente autorizada**, no al retry del apagado. (Distinto de
+  `stop --force`, que NO omite el protocolo cooperativo del backend — ver § 1.)
 - La restauración de datos NO implica que la automatización de trading pueda reanudarse:
   reanudar exige pasar de nuevo los gates de promoción y un arranque verificado (health,
   recorders, frescura de datos). No asumir continuidad operativa.
@@ -227,7 +338,11 @@ escribir otro pedido para el mismo proceso; no habilita una parada forzada.
 
 - **Release** (merge/install) y **recovery** (restauración de datos/servicio) son aprobaciones
   SEPARADAS: una no habilita la otra.
-- `master` y el candidato de retiro `099b695ab56742f3313a4f33673266af2e4d6e01` permanecen
+- Este **tercer candidato combinado** (`feat/retirement-shutdown-integration`, merge
+  `095bc211`) es la **única copia de trabajo que se edita**: el runbook se actualiza acá.
+- `master`, el candidato de retiro original `099b695ab56742f3313a4f33673266af2e4d6e01`
+  (branch `feat/legacy-backtester-retirement`) y el candidato de apagado cooperativo
+  `c95e96bb9e72bc967352db2383356f27e431fabc` (branch `feat/cooperative-shutdown`) permanecen
   **pristine**: ningún commit, merge, push, build ni instalación desde este worktree.
 - No editar código fuera de este worktree; las pruebas usan temporales de pytest aislados
   fuera de `data/` y los eliminan al terminar. Nunca usar la DB ni el puerto de producción.
