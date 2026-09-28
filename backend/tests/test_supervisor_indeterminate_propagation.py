@@ -223,6 +223,13 @@ class TestCmdStopIndeterminate:
         monkeypatch.setattr("scripts.supervisor._get_pid_from_port", lambda port: None)
         monkeypatch.setattr("scripts.supervisor._kill_all_rtb_backends", lambda exclude_pid=None: 0)
         monkeypatch.setattr("scripts.supervisor._sweep_stale_depthhf_marker", lambda s: 0)
+        # B1: el gate final del puerto 8000 lee _probe_port directamente.
+        from scripts.supervisor import PortProbe
+
+        monkeypatch.setattr(
+            "scripts.supervisor._probe_port",
+            lambda port: PortProbe(state="free", pid=None, reason="test"),
+        )
         monkeypatch.setattr("scripts.supervisor.time.sleep", lambda s: None)
         return sup, flush_posts, kills
 
@@ -409,9 +416,14 @@ class TestPeriodicStatusIndeterminateHealthy:
 
 
 class TestDeferredStartupOrphanSweep:
-    def test_orphan_killed_once_probe_resolves_after_indeterminate_startup(self, monkeypatch):
-        """Startup indeterminate → no kill; later the probe resolves to
-        untrusted-occupied → the surviving orphan IS identified and handled."""
+    def test_orphan_cooperatively_attempted_once_probe_resolves_after_indeterminate_startup(self, monkeypatch, caplog):
+        """CS-02b: startup indeterminate → no kill; later the probe resolves to
+        untrusted-occupied → the surviving orphan IS identified and gets a
+        COOPERATIVE stop attempt (never a taskkill). While the orphan survives
+        (refused/timeout), the pending flag is RETAINED for retry and the
+        operator gets an explicit error."""
+        import logging
+
         import scripts.supervisor as sup
         from scripts.supervisor import PortProbe
 
@@ -425,6 +437,7 @@ class TestDeferredStartupOrphanSweep:
             "cooldown_until": None,
         }
         kill_calls: list[int] = []
+        coop_attempts: list[int] = []
         post_startup = {"flag": False}
 
         def fake_probe(port):
@@ -446,6 +459,15 @@ class TestDeferredStartupOrphanSweep:
         monkeypatch.setattr(
             "scripts.supervisor._kill_pid", lambda pid, tree=False: kill_calls.append(pid)
         )
+        # CS-02b: the orphan is ALIVE and gets a cooperative attempt (refused:
+        # no credentials for a pre-wrapper process) — never a taskkill.
+        monkeypatch.setattr(
+            "scripts.supervisor._pid_alive", lambda pid: pid == 5555
+        )
+        monkeypatch.setattr(
+            "scripts.supervisor._request_cooperative_backend_stop",
+            lambda state, pid, **k: coop_attempts.append(pid) or "refused",
+        )
         monkeypatch.setattr("scripts.supervisor._get", lambda path, timeout=5: None)
         monkeypatch.setattr(
             "scripts.supervisor._restart_backend",
@@ -462,15 +484,22 @@ class TestDeferredStartupOrphanSweep:
         monkeypatch.setattr("scripts.supervisor.time.sleep", lambda s: None)
 
         sup._stop_flag = False
-        sup._run_supervisor_loop()
+        with caplog.at_level(logging.ERROR, logger="supervisor"):
+            sup._run_supervisor_loop()
 
-        assert state.get("startup_orphan_sweep_pending") is not True, (
-            "the pending flag must clear once the probe resolves"
+        assert coop_attempts == [5555], (
+            "the surviving orphan must get a cooperative stop attempt once the probe recovers"
         )
-        assert 5555 in kill_calls, (
-            "a real orphan must be cleaned once the probe recovers — not left forever"
+        assert kill_calls == [], (
+            "CS-02b: an orphan backend is NEVER taskkilled — fail-closed cooperative only"
+        )
+        assert state.get("startup_orphan_sweep_pending") is True, (
+            "the pending flag must be RETAINED while an orphan survives without a clean stop"
         )
         assert 9999 not in kill_calls, "the untrusted listener must never be killed"
+        assert any("5555" in r.getMessage() for r in caplog.records), (
+            "the unstoppable orphan must be reported explicitly to the operator"
+        )
 
 
 class TestSiblingInstanceIdentityGate:

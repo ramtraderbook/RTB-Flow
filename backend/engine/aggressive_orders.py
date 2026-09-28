@@ -17,6 +17,18 @@ class AggressiveOrderTracker:
     WHALE: quantity >= 0.1 BTC
     LARGE: 0.01 BTC <= quantity < 0.1 BTC
     Ignora trades < 0.01 BTC.
+
+    Protocolo de flush a SQLite (snapshot + ack-after-success): el buffer
+    ``_pending_flush`` SOLO se drena vía ``ack_flushed()`` DESPUÉS de que el
+    INSERT confirmó éxito. Los appends del event loop durante el ``await``
+    del insert se preservan (nunca se pisan entradas más nuevas).
+
+    SEMÁNTICA AT-LEAST-ONCE (honestidad, no exactly-once): si el proceso
+    muere —o una cancelación aterriza— ENTRE el commit de SQLite y el
+    ``ack_flushed()``, el lote sigue pendiente y un flush posterior
+    re-inserta las MISMAS filas (duplicado). La ambigüedad de commit no es
+    resoluble por el receptor sin deduplicación explícita; el protocolo NO
+    afirma exactly-once y no la oculta.
     """
 
     def __init__(self) -> None:
@@ -105,9 +117,43 @@ class AggressiveOrderTracker:
     def flush_pending(self) -> list[dict]:
         """Retorna y limpia el buffer de órdenes pendientes de guardar en SQLite.
 
+        DEPRECATED: drena el buffer ANTES de que el insert confirme, así que
+        una excepción/cancelación durante el INSERT pierde las órdenes. Los
+        flushes reales (periódico y final, ``backend/main.py``) usan el
+        protocolo snapshot + ack (``snapshot_pending()`` + ``ack_flushed()``).
+        Se conserva solo para compatibilidad de herramientas externas.
+
         Returns:
             Lista de órdenes pendientes desde el último flush.
         """
         pending = self._pending_flush.copy()
         self._pending_flush.clear()
         return pending
+
+    def snapshot_pending(self) -> list[dict]:
+        """Snapshot de las órdenes pendientes SIN drenar el buffer.
+
+        Retorna una copia con LOS MISMOS objetos dict del buffer (el caller
+        debe pasar el snapshot a ``ack_flushed()`` tras un insert exitoso).
+        Los appends posteriores (mismo event loop) van al tail y quedan fuera
+        del snapshot.
+        """
+        return list(self._pending_flush)
+
+    def ack_flushed(self, batch: list[dict]) -> None:
+        """Remueve del buffer EXACTAMENTE las órdenes del lote ackeado.
+
+        Match por identidad de objeto (los dicts del snapshot son los mismos
+        objetos que los del buffer): las entradas agregadas DESPUÉS del
+        snapshot —p. ej. por el event loop durante el ``await`` del insert—
+        se preservan intactas. No-op con lote vacío.
+
+        Llamar SOLO tras confirmar el éxito del INSERT del lote (commit
+        incluido): ack antes de éxito = pérdida de registros.
+        """
+        if not batch:
+            return
+        acked_ids = {id(order) for order in batch}
+        self._pending_flush = [
+            order for order in self._pending_flush if id(order) not in acked_ids
+        ]

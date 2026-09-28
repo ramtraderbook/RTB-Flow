@@ -907,14 +907,15 @@ async def _periodic_db_flush() -> None:
         if state.db:
             try:
                 with state._telemetry_span("runtime.periodic.db_flush.total"):
-                    orders = state.aggressive_tracker.flush_pending()
-                    if orders:
-                        await state._telemetry_measure_async(
-                            "runtime.periodic.db_flush.insert_aggressive_orders",
-                            state.db.insert_aggressive_orders(orders),
-                            metadata={"orders": len(orders)},
-                        )
+                    inserted = await state._telemetry_measure_async(
+                        "runtime.periodic.db_flush.insert_aggressive_orders",
+                        flush_aggressive_orders_once(state.db, state.aggressive_tracker),
+                    )
+                    if inserted:
+                        logger.debug("Flush de %d aggressive orders a SQLite", inserted)
             except Exception as exc:
+                # CancelledError (BaseException) NO se traga: propaga y el
+                # buffer pending queda retenido (protocolo snapshot+ack).
                 logger.error("Error al flush de aggressive orders: %s", exc)
 
 
@@ -1816,20 +1817,80 @@ async def lifespan(app: FastAPI):
     if state.signal_engine:
         state.signal_engine.reset_daily()
 
-    # Flush final a SQLite
+    # Flush final a SQLite (CS-03): helper compartido con los tests de
+    # durabilidad sintéticos. Antes el insert fallido se tragaba con
+    # ``except Exception: pass`` y un recibo limpio podía mentir; ahora la
+    # excepción se propaga (lifespan shutdown.failed → sin recibo) y la DB
+    # SIEMPRE se cierra, incluso en fallo.
     if state.db:
-        try:
-            orders = state.aggressive_tracker.flush_pending()
-            if orders:
-                await state.db.insert_aggressive_orders(orders)
-        except Exception:
-            pass
-        await state.db.close()
+        await shutdown_flush_aggressive_orders(
+            state.db, state.aggressive_tracker
+        )
 
     # Cerrar cliente REST
     await state.rest_client.__aexit__(None, None, None)
 
     logger.info("RTB-Flow v1.0 Backend detenido")
+
+
+async def flush_aggressive_orders_once(
+    db: Database, tracker: AggressiveOrderTracker
+) -> int:
+    """Flush de UN lote de aggressive orders con protocolo snapshot + ack.
+
+    Superficie compartida por el flush periódico (``_periodic_db_flush``) y
+    el flush final del lifespan (``shutdown_flush_aggressive_orders``) para
+    que ambos corran EXACTAMENTE el mismo code path.
+
+    Contrato (blocker 2 — el viejo ``flush_pending()`` drenaba el buffer
+    ANTES del insert y una excepción/cancelación perdía las órdenes):
+    - Snapshot pendiente SIN drenar; insert; ack (drenaje) SOLO tras éxito.
+    - Si el insert lanza (excepción o CancelledError), el lote queda
+      RETENIDO en el tracker: se reintenta en el próximo flush. Los appends
+      del event loop durante el ``await`` se preservan (nunca se pisan
+      entradas más nuevas).
+    - AT-LEAST-ONCE: si el proceso muere entre commit y ack, un reintento
+      puede duplicar filas (ambigüedad de commit — documentado, no oculto).
+
+    Returns:
+        Cantidad de órdenes insertadas y ackeadas (0 si no había pendientes).
+
+    Raises:
+        Cualquier excepción del insert (incluida ``CancelledError``) se
+        propaga; en ese caso NADA se drena.
+    """
+    batch = tracker.snapshot_pending()
+    if not batch:
+        return 0
+    await db.insert_aggressive_orders(batch)
+    tracker.ack_flushed(batch)
+    return len(batch)
+
+
+async def shutdown_flush_aggressive_orders(
+    db: Database, tracker: AggressiveOrderTracker
+) -> None:
+    """CS-03: flush final de aggressive orders a SQLite + cierre de la DB.
+
+    Helper minimalista extraído del bloque de shutdown del lifespan para que
+    los tests sintéticos de durabilidad (subprocess ASGI contra el wrapper
+    cooperativo) corran EXACTAMENTE el mismo code path que producción.
+
+    Contrato fail-closed (reemplaza al viejo ``except Exception: pass``):
+    - Si el flush/insert final falla, la excepción SE PROPAGA (nunca se
+      traga): el lifespan de Uvicorn la convierte en apagado fallido y el
+      wrapper cooperativo NO escribe recibo limpio. Antes de CS-03 un persist
+      final fallido podía coexistir con un recibo "limpio" que mentía.
+    - Protocolo snapshot + ack (blocker 2): una cancelación o error del
+      insert RETIENE el lote en el tracker en memoria (sin recibo). OJO:
+      eso NO es "sin pérdida" absoluta — si el proceso termina tras un
+      apagado con error, el lote retenido SOLO en memoria SE PIERDE.
+    - La DB SIEMPRE se cierra, incluso cuando el insert falla o se cancela.
+    """
+    try:
+        await flush_aggressive_orders_once(db, tracker)
+    finally:
+        await db.close()
 
 
 async def _oi_update_callback(oi_data: dict) -> None:

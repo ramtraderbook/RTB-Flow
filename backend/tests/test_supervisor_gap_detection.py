@@ -407,6 +407,11 @@ class TestIntentionalStopMarker:
         monkeypatch.setattr(sup, "_safe_kill_port_8000", lambda state: None)
         monkeypatch.setattr(sup, "_kill_all_rtb_backends", lambda exclude_pid=None: 0)
         monkeypatch.setattr(sup, "_find_rtb_backend_pids", lambda exclude_pid=None: [])
+        # B1: el gate final del puerto 8000 lee _probe_port directamente.
+        monkeypatch.setattr(
+            sup, "_probe_port",
+            lambda port: sup.PortProbe(state="free", pid=None, reason="test"),
+        )
 
         sup.cmd_stop(force=False)
 
@@ -429,6 +434,11 @@ class TestGracefulShutdownBookkeeping:
         monkeypatch.setattr(sup, "_pid_alive", lambda pid: False)
         monkeypatch.setattr(sup, "_get_pid_from_port", lambda port: None)
         monkeypatch.setattr(sup, "_safe_kill_port_8000", lambda state: None)
+        # B1: el gate final del puerto 8000 lee _probe_port directamente.
+        monkeypatch.setattr(
+            sup, "_probe_port",
+            lambda port: sup.PortProbe(state="free", pid=None, reason="test"),
+        )
 
         state = {
             "backend_pid": None,

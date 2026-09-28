@@ -359,7 +359,7 @@ class TestFrontendOwnershipSafety:
         assert any("no se va a adoptar" in msg.lower() for msg in warnings_logged)
 
     def test_graceful_shutdown_does_not_kill_unrelated_frontend_listener(self, monkeypatch):
-        from scripts.supervisor import _graceful_shutdown
+        from scripts.supervisor import PortProbe, _graceful_shutdown
 
         killed_pids: list[int] = []
         kill_port_calls: list[int] = []
@@ -369,6 +369,11 @@ class TestFrontendOwnershipSafety:
         monkeypatch.setattr("scripts.supervisor._is_pid_trusted_frontend", lambda pid, supervisor_pid=None: pid == 11111)
         monkeypatch.setattr("scripts.supervisor._kill_pid", lambda pid, tree=False: killed_pids.append(pid))
         monkeypatch.setattr("scripts.supervisor._get_pid_from_port", lambda port: 22222 if port == 5173 else None)
+        # B1: el gate final del puerto 8000 lee _probe_port directamente.
+        monkeypatch.setattr(
+            "scripts.supervisor._probe_port",
+            lambda port: PortProbe(state="free", pid=None, reason="test"),
+        )
         monkeypatch.setattr("scripts.supervisor._kill_port", lambda port: kill_port_calls.append(port) or 22222)
         monkeypatch.setattr("scripts.supervisor._safe_kill_port_8000", lambda state: None)
         monkeypatch.setattr("scripts.supervisor._save_state", lambda state: None)
@@ -393,6 +398,11 @@ class TestFrontendOwnershipSafety:
         monkeypatch.setattr("scripts.supervisor._is_pid_trusted_frontend", lambda pid, supervisor_pid=None: pid == 11111)
         monkeypatch.setattr("scripts.supervisor._kill_pid", lambda pid, tree=False: kill_calls.append((pid, tree)))
         monkeypatch.setattr("scripts.supervisor._get_pid_from_port", lambda port: None)
+        # B1: el gate final del puerto 8000 lee _probe_port directamente.
+        monkeypatch.setattr(
+            "scripts.supervisor._probe_port",
+            lambda port: PortProbe(state="free", pid=None, reason="test"),
+        )
         monkeypatch.setattr("scripts.supervisor._safe_kill_port_8000", lambda state: None)
         monkeypatch.setattr("scripts.supervisor._save_state", lambda state: None)
         monkeypatch.setattr("scripts.supervisor._is_pid_trusted_backend", lambda pid: False)
@@ -413,6 +423,11 @@ class TestFrontendOwnershipSafety:
         monkeypatch.setattr("scripts.supervisor._is_pid_trusted_frontend", lambda pid, supervisor_pid=None: False)
         monkeypatch.setattr("scripts.supervisor._kill_pid", lambda pid, tree=False: killed_pids.append(pid))
         monkeypatch.setattr("scripts.supervisor._get_pid_from_port", lambda port: 22222 if port == 5173 else None)
+        # B1: el gate final del puerto 8000 lee _probe_port directamente.
+        monkeypatch.setattr(
+            "scripts.supervisor._probe_port",
+            lambda port: PortProbe(state="free", pid=None, reason="test"),
+        )
         monkeypatch.setattr("scripts.supervisor._kill_port", lambda port: kill_port_calls.append(port) or 22222)
         monkeypatch.setattr("scripts.supervisor._safe_kill_port_8000", lambda state: None)
         monkeypatch.setattr("scripts.supervisor._save_state", lambda state: None)
@@ -550,10 +565,12 @@ class TestRestartBackendSafety:
         assert state["last_restart_reason"] == "dead"
         assert any("abortando reinicio destructivo" in record.getMessage().lower() for record in caplog.records)
 
-    def test_restart_backend_forces_recycle_after_threshold_aborts(self, monkeypatch, caplog):
-        """Fix B: after FORCED_RECYCLE_ABORT_THRESHOLD consecutive confirm_stop
-        aborts, escalate to a forced recycle (best-effort HF flush → kill →
-        relaunch) instead of staying deadlocked on a degraded backend."""
+    def test_restart_backend_threshold_abort_is_fail_closed(self, monkeypatch, caplog):
+        """CS-02b: after FORCED_RECYCLE_ABORT_THRESHOLD consecutive confirm_stop
+        aborts there is NO forced recycle anymore — the destructive restart is
+        abandoned fail-closed (no kill, no relaunch) and the operator must
+        intervene. The forced-recycle kill path was removed by the cooperative
+        shutdown protocol (a backend is never taskkilled)."""
         import logging
         from types import SimpleNamespace
 
@@ -582,7 +599,7 @@ class TestRestartBackendSafety:
         monkeypatch.setattr("scripts.supervisor._record_restart_attempt", lambda state, reason=None: recorded.append(reason))
         monkeypatch.setattr(
             "scripts.supervisor._ensure_recorder",
-            lambda state: (_ for _ in ()).throw(AssertionError("forced recycle must not re-ensure before relaunch")),
+            lambda state: (_ for _ in ()).throw(AssertionError("threshold abort must not re-ensure or relaunch")),
         )
 
         state = {"backend_pid": 12345, "last_restart_reason": None,
@@ -591,18 +608,17 @@ class TestRestartBackendSafety:
         with caplog.at_level(logging.WARNING, logger="supervisor"):
             result = _restart_backend(state, reason="degraded")
 
-        assert result is True
-        assert events == ["flush", "kill", "start"]        # flush BOTH THEN kill THEN relaunch
-        assert recorded == ["degraded"]                    # forced recycle counts toward cooldown
-        assert state["confirm_stop_abort_streak"] == 0     # strikes consumed
-        assert state["last_forced_recycle_at"] is not None  # surfaced for the operator
-        assert state["backend_pid"] == 99999
-        assert any("forzando recycle" in r.getMessage().lower() for r in caplog.records)
+        assert result is False
+        assert events == ["flush"]                        # best-effort flush ONLY — no kill, no relaunch
+        assert recorded == []                             # no restart was recorded
+        assert state["confirm_stop_abort_streak"] == FORCED_RECYCLE_ABORT_THRESHOLD  # preserved for the operator
+        assert state.get("last_forced_recycle_at") is None  # no forced recycle happened
+        assert any("cooperativ" in r.getMessage().lower() or "forzado" in r.getMessage().lower()
+                   for r in caplog.records)
 
-    def test_forced_recycle_consumes_streak_even_when_relaunch_fails(self, monkeypatch):
-        """JD/reliability: a forced recycle whose relaunch then fails must NOT
-        leave a sticky >=threshold streak — else a future unrelated incident would
-        force-recycle on its very first abort. The strikes are consumed up front."""
+    def test_threshold_abort_preserves_streak_and_never_retries_destructively(self, monkeypatch):
+        """CS-02b: repeated threshold aborts stay fail-closed — the streak keeps
+        counting (operator signal), nothing is ever killed or relaunched."""
         from types import SimpleNamespace
 
         from scripts.supervisor import (
@@ -611,26 +627,29 @@ class TestRestartBackendSafety:
             _restart_backend,
         )
 
+        events: list[object] = []
+
         monkeypatch.setattr("scripts.supervisor._get_backend_trust", lambda: BackendTrust("trusted", 12345, "ok"))
         monkeypatch.setattr("scripts.supervisor.confirm_stop", lambda state, max_wait_s=15.0: False)
         monkeypatch.setattr("scripts.supervisor._save_state", lambda state: None)
-        monkeypatch.setattr("scripts.supervisor._best_effort_flush_recorders", lambda state, max_wait_s=6.0: None)
+        monkeypatch.setattr("scripts.supervisor._best_effort_flush_recorders", lambda state, max_wait_s=6.0: events.append("flush"))
         monkeypatch.setattr("scripts.supervisor._pid_alive", lambda pid: True)
         monkeypatch.setattr("scripts.supervisor._is_pid_trusted_backend", lambda pid: True)
         monkeypatch.setattr("scripts.supervisor._find_rtb_backend_pids", lambda exclude_pid=None: [])
-        monkeypatch.setattr("scripts.supervisor._safe_kill_port_8000", lambda state: 12345)
-        monkeypatch.setattr("scripts.supervisor._kill_pid", lambda pid, tree=False: None)
+        monkeypatch.setattr("scripts.supervisor._safe_kill_port_8000", lambda state: events.append("kill") or 12345)
+        monkeypatch.setattr("scripts.supervisor._kill_pid", lambda pid, tree=False: events.append(("kill-pid", pid)))
         monkeypatch.setattr("scripts.supervisor._kill_all_rtb_backends", lambda exclude_pid=None: 0)
         monkeypatch.setattr("scripts.supervisor.time.sleep", lambda s: None)
-        monkeypatch.setattr("scripts.supervisor._start_uvicorn", lambda *a, **k: SimpleNamespace(pid=99999))
-        monkeypatch.setattr("scripts.supervisor._wait_for_backend", lambda max_wait_s, backend_pid=None: False)  # relaunch FAILS
+        monkeypatch.setattr("scripts.supervisor._start_uvicorn", lambda *a, **k: events.append("start") or SimpleNamespace(pid=99999))
         monkeypatch.setattr("scripts.supervisor._record_restart_attempt", lambda state, reason=None: None)
 
         state = {"backend_pid": 12345, "last_restart_reason": None,
                  "confirm_stop_abort_streak": FORCED_RECYCLE_ABORT_THRESHOLD - 1}
 
         assert _restart_backend(state, reason="degraded") is False
-        assert state["confirm_stop_abort_streak"] == 0  # consumed despite the failed relaunch
+        assert _restart_backend(state, reason="degraded") is False
+        assert events == ["flush", "flush"]               # only flush attempts, no kill/start
+        assert state["confirm_stop_abort_streak"] == FORCED_RECYCLE_ABORT_THRESHOLD + 1
 
     def test_confirm_stop_success_reset_survives_state_reload(self, monkeypatch, tmp_path):
         """R3-001: the confirm_stop-success streak reset must be PERSISTED, not
@@ -650,6 +669,11 @@ class TestRestartBackendSafety:
         monkeypatch.setattr("scripts.supervisor._pid_alive", lambda pid: True)
         monkeypatch.setattr("scripts.supervisor._is_pid_trusted_backend", lambda pid: True)
         monkeypatch.setattr("scripts.supervisor._find_rtb_backend_pids", lambda exclude_pid=None: [])
+        # CS-02b: the tracked backend and the failed child stop cooperatively.
+        monkeypatch.setattr(
+            "scripts.supervisor._request_cooperative_backend_stop",
+            lambda state, pid, **k: "clean",
+        )
         monkeypatch.setattr("scripts.supervisor._safe_kill_port_8000", lambda state: 12345)
         monkeypatch.setattr("scripts.supervisor._kill_pid", lambda pid, tree=False: None)
         monkeypatch.setattr("scripts.supervisor._kill_all_rtb_backends", lambda exclude_pid=None: 0)
@@ -677,6 +701,11 @@ class TestRestartBackendSafety:
         monkeypatch.setattr("scripts.supervisor._pid_alive", lambda pid: True)
         monkeypatch.setattr("scripts.supervisor._is_pid_trusted_backend", lambda pid: True)
         monkeypatch.setattr("scripts.supervisor._find_rtb_backend_pids", lambda exclude_pid=None: [])
+        # CS-02b: the tracked backend stops cooperatively (no taskkill path).
+        monkeypatch.setattr(
+            "scripts.supervisor._request_cooperative_backend_stop",
+            lambda state, pid, **k: "clean",
+        )
         monkeypatch.setattr("scripts.supervisor._safe_kill_port_8000", lambda state: 12345)
         monkeypatch.setattr("scripts.supervisor._kill_pid", lambda pid, tree=False: None)
         monkeypatch.setattr("scripts.supervisor._kill_all_rtb_backends", lambda exclude_pid=None: 0)
@@ -719,6 +748,11 @@ class TestCmdStopOwnershipSafety:
         monkeypatch.setattr("scripts.supervisor._kill_all_rtb_backends", lambda exclude_pid=None: 0)
         monkeypatch.setattr("scripts.supervisor._save_state", lambda state: None)
         monkeypatch.setattr("scripts.supervisor._get_pid_from_port", lambda port: 11111 if port == 5173 else None)
+        # B1: el gate final del puerto 8000 lee _probe_port directamente.
+        monkeypatch.setattr(
+            "scripts.supervisor._probe_port",
+            lambda port: PortProbe(state="free", pid=None, reason="test"),
+        )
 
         cmd_stop()
         out = capsys.readouterr().out
@@ -754,6 +788,11 @@ class TestCmdStopOwnershipSafety:
         monkeypatch.setattr("scripts.supervisor._save_state", lambda state: None)
         # After the tree kill the vite child is gone, so 5173 reports no listener.
         monkeypatch.setattr("scripts.supervisor._get_pid_from_port", lambda port: None)
+        # B1: el gate final del puerto 8000 lee _probe_port directamente.
+        monkeypatch.setattr(
+            "scripts.supervisor._probe_port",
+            lambda port: PortProbe(state="free", pid=None, reason="test"),
+        )
 
         cmd_stop()
 
@@ -785,6 +824,11 @@ class TestCmdStopOwnershipSafety:
         monkeypatch.setattr("scripts.supervisor._kill_all_rtb_backends", lambda exclude_pid=None: 0)
         monkeypatch.setattr("scripts.supervisor._save_state", lambda state: None)
         monkeypatch.setattr("scripts.supervisor._get_pid_from_port", lambda port: 22222 if port == 5173 else None)
+        # B1: el gate final del puerto 8000 lee _probe_port directamente.
+        monkeypatch.setattr(
+            "scripts.supervisor._probe_port",
+            lambda port: PortProbe(state="free", pid=None, reason="test"),
+        )
 
         cmd_stop()
         out = capsys.readouterr().out
@@ -837,6 +881,11 @@ class TestCmdStopOwnershipSafety:
         monkeypatch.setattr("scripts.supervisor._kill_all_rtb_backends", lambda exclude_pid=None: 0)
         monkeypatch.setattr("scripts.supervisor._save_state", lambda state: None)
         monkeypatch.setattr("scripts.supervisor._get_pid_from_port", lambda port: None)
+        # B1: el gate final del puerto 8000 lee _probe_port directamente.
+        monkeypatch.setattr(
+            "scripts.supervisor._probe_port",
+            lambda port: PortProbe(state="free", pid=None, reason="test"),
+        )
 
         cmd_stop()
         out = capsys.readouterr().out
@@ -872,6 +921,11 @@ class TestCmdStopOwnershipSafety:
         monkeypatch.setattr("scripts.supervisor._kill_all_rtb_backends", lambda exclude_pid=None: 0)
         monkeypatch.setattr("scripts.supervisor._save_state", lambda state: None)
         monkeypatch.setattr("scripts.supervisor._get_pid_from_port", lambda port: None)
+        # B1: el gate final del puerto 8000 lee _probe_port directamente.
+        monkeypatch.setattr(
+            "scripts.supervisor._probe_port",
+            lambda port: PortProbe(state="free", pid=None, reason="test"),
+        )
 
         cmd_stop()
         out = capsys.readouterr().out
@@ -916,6 +970,11 @@ class TestCmdStopOwnershipSafety:
         monkeypatch.setattr("scripts.supervisor._kill_all_rtb_backends", lambda exclude_pid=None: 0)
         monkeypatch.setattr("scripts.supervisor._save_state", lambda state: saved_states.append(dict(state)))
         monkeypatch.setattr("scripts.supervisor._get_pid_from_port", lambda port: None)
+        # B1: el gate final del puerto 8000 lee _probe_port directamente.
+        monkeypatch.setattr(
+            "scripts.supervisor._probe_port",
+            lambda port: PortProbe(state="free", pid=None, reason="test"),
+        )
 
         with pytest.raises(SystemExit) as exc:
             cmd_stop()
@@ -2428,6 +2487,11 @@ class TestCmdStopFlushesL2RawRecorder:
         monkeypatch.setattr("scripts.supervisor._kill_all_rtb_backends", lambda exclude_pid=None: 0)
         monkeypatch.setattr("scripts.supervisor._save_state", lambda state: None)
         monkeypatch.setattr("scripts.supervisor._get_pid_from_port", lambda port: None)
+        # B1: el gate final del puerto 8000 lee _probe_port directamente.
+        monkeypatch.setattr(
+            "scripts.supervisor._probe_port",
+            lambda port: PortProbe(state="free", pid=None, reason="test"),
+        )
 
         cmd_stop()
         out = capsys.readouterr().out
@@ -2466,6 +2530,11 @@ class TestCmdStopFlushesL2RawRecorder:
         monkeypatch.setattr("scripts.supervisor._kill_all_rtb_backends", lambda exclude_pid=None: 0)
         monkeypatch.setattr("scripts.supervisor._save_state", lambda state: None)
         monkeypatch.setattr("scripts.supervisor._get_pid_from_port", lambda port: None)
+        # B1: el gate final del puerto 8000 lee _probe_port directamente.
+        monkeypatch.setattr(
+            "scripts.supervisor._probe_port",
+            lambda port: PortProbe(state="free", pid=None, reason="test"),
+        )
 
         cmd_stop()
         out = capsys.readouterr().out
@@ -2506,6 +2575,11 @@ class TestCmdStopFlushesL2RawRecorder:
         monkeypatch.setattr("scripts.supervisor._kill_all_rtb_backends", lambda exclude_pid=None: 0)
         monkeypatch.setattr("scripts.supervisor._save_state", lambda state: None)
         monkeypatch.setattr("scripts.supervisor._get_pid_from_port", lambda port: None)
+        # B1: el gate final del puerto 8000 lee _probe_port directamente.
+        monkeypatch.setattr(
+            "scripts.supervisor._probe_port",
+            lambda port: PortProbe(state="free", pid=None, reason="test"),
+        )
 
         cmd_stop()
         out = capsys.readouterr().out
@@ -2547,6 +2621,11 @@ class TestCmdStopFlushesL2RawRecorder:
         monkeypatch.setattr("scripts.supervisor._kill_all_rtb_backends", lambda exclude_pid=None: 0)
         monkeypatch.setattr("scripts.supervisor._save_state", lambda state: None)
         monkeypatch.setattr("scripts.supervisor._get_pid_from_port", lambda port: None)
+        # B1: el gate final del puerto 8000 lee _probe_port directamente.
+        monkeypatch.setattr(
+            "scripts.supervisor._probe_port",
+            lambda port: PortProbe(state="free", pid=None, reason="test"),
+        )
 
         cmd_stop()
         out = capsys.readouterr().out
@@ -2614,6 +2693,11 @@ class TestCmdStopFlushesL2RawRecorder:
         monkeypatch.setattr("scripts.supervisor._kill_all_rtb_backends", lambda exclude_pid=None: 0)
         monkeypatch.setattr("scripts.supervisor._save_state", lambda state: None)
         monkeypatch.setattr("scripts.supervisor._get_pid_from_port", lambda port: None)
+        # B1: el gate final del puerto 8000 lee _probe_port directamente.
+        monkeypatch.setattr(
+            "scripts.supervisor._probe_port",
+            lambda port: PortProbe(state="free", pid=None, reason="test"),
+        )
 
         cmd_stop()
         out = capsys.readouterr().out
@@ -2654,6 +2738,11 @@ class TestCmdStopDoesNotKillUnflushedOrphans:
         monkeypatch.setattr("scripts.supervisor._pid_alive", lambda pid: False)
         monkeypatch.setattr("scripts.supervisor._safe_kill_port_8000", lambda state: None)
         monkeypatch.setattr("scripts.supervisor._get_pid_from_port", lambda port: None)
+        # B1: el gate final del puerto 8000 lee _probe_port directamente.
+        monkeypatch.setattr(
+            "scripts.supervisor._probe_port",
+            lambda port: PortProbe(state="free", pid=None, reason="test"),
+        )
         monkeypatch.setattr("scripts.supervisor._save_state", lambda state: None)
         monkeypatch.setattr(
             "scripts.supervisor._kill_all_rtb_backends",
@@ -2672,21 +2761,34 @@ class TestCmdStopDoesNotKillUnflushedOrphans:
         assert "55555" in out
         assert "--force" in out
 
-    def test_force_kills_orphans_even_when_flush_was_skipped(self, monkeypatch, capsys):
+    def test_force_attempts_cooperative_orphan_stop_even_when_flush_was_skipped(self, monkeypatch, capsys):
+        """CS-02b: --force no longer kills orphans — it bypasses the G9 flush
+        skip only to ATTEMPT the cooperative stop of each orphan. The attempt
+        is recorded and the orphan is never taskkilled."""
         from scripts.supervisor import cmd_stop
 
         kill_all_calls: list[int | None] = []
+        coop_attempts: list[int] = []
 
         monkeypatch.setattr("scripts.supervisor._load_state", lambda: self._base_state())
         monkeypatch.setattr("scripts.supervisor._is_port_8000_trusted", lambda: (False, 99999))
         monkeypatch.setattr("scripts.supervisor._should_query_trusted_backend", lambda trusted, occupant: False)
-        monkeypatch.setattr("scripts.supervisor._pid_alive", lambda pid: False)
+        monkeypatch.setattr("scripts.supervisor._pid_alive", lambda pid: pid == 55555)
         monkeypatch.setattr("scripts.supervisor._safe_kill_port_8000", lambda state: None)
         monkeypatch.setattr("scripts.supervisor._get_pid_from_port", lambda port: None)
+        # B1: el gate final del puerto 8000 lee _probe_port directamente.
+        monkeypatch.setattr(
+            "scripts.supervisor._probe_port",
+            lambda port: PortProbe(state="free", pid=None, reason="test"),
+        )
         monkeypatch.setattr("scripts.supervisor._save_state", lambda state: None)
         monkeypatch.setattr(
             "scripts.supervisor._kill_all_rtb_backends",
             lambda exclude_pid=None: kill_all_calls.append(exclude_pid) or 1,
+        )
+        monkeypatch.setattr(
+            "scripts.supervisor._request_cooperative_backend_stop",
+            lambda state, pid, **k: coop_attempts.append(pid) or "clean",
         )
         monkeypatch.setattr(
             "scripts.supervisor._find_rtb_backend_pids",
@@ -2694,16 +2796,20 @@ class TestCmdStopDoesNotKillUnflushedOrphans:
         )
 
         cmd_stop(force=True)
+        out = capsys.readouterr().out
 
-        assert kill_all_calls == [os.getpid()]
+        assert coop_attempts == [55555], "--force must attempt the cooperative stop of the orphan"
+        assert kill_all_calls == [], "--force must NEVER taskkill backend orphans (CS-02b)"
+        assert "cooperativamente" in out.lower() or "cooperative" in out.lower()
 
-    def test_trusted_port_still_kills_orphans_as_before(self, monkeypatch, capsys):
-        """No regression on the happy path — a free/trusted port 8000 still
-        runs the orphan sweep unconditionally (flush WAS attempted or port
-        was free, same as before this fix)."""
+    def test_trusted_port_still_sweeps_orphans_cooperatively(self, monkeypatch, capsys):
+        """CS-02b: a free/trusted port 8000 still runs the orphan sweep
+        unconditionally (flush WAS attempted or port was free) — but the sweep
+        is now cooperative-only: attempt recorded, no taskkill, refusals listed."""
         from scripts.supervisor import cmd_stop
 
         kill_all_calls: list[int | None] = []
+        coop_attempts: list[int] = []
 
         monkeypatch.setattr("scripts.supervisor._load_state", lambda: self._base_state())
         # Port free -> trusted=True, occupant=None -> _should_query_trusted_backend is False
@@ -2712,18 +2818,34 @@ class TestCmdStopDoesNotKillUnflushedOrphans:
         # as historical behavior (no orphan-kill skip).
         monkeypatch.setattr("scripts.supervisor._is_port_8000_trusted", lambda: (True, None))
         monkeypatch.setattr("scripts.supervisor._should_query_trusted_backend", lambda trusted, occupant: False)
-        monkeypatch.setattr("scripts.supervisor._pid_alive", lambda pid: False)
+        monkeypatch.setattr("scripts.supervisor._pid_alive", lambda pid: pid == 55555)
         monkeypatch.setattr("scripts.supervisor._safe_kill_port_8000", lambda state: None)
         monkeypatch.setattr("scripts.supervisor._get_pid_from_port", lambda port: None)
+        # B1: el gate final del puerto 8000 lee _probe_port directamente.
+        monkeypatch.setattr(
+            "scripts.supervisor._probe_port",
+            lambda port: PortProbe(state="free", pid=None, reason="test"),
+        )
         monkeypatch.setattr("scripts.supervisor._save_state", lambda state: None)
         monkeypatch.setattr(
             "scripts.supervisor._kill_all_rtb_backends",
             lambda exclude_pid=None: kill_all_calls.append(exclude_pid) or 0,
         )
+        monkeypatch.setattr(
+            "scripts.supervisor._request_cooperative_backend_stop",
+            lambda state, pid, **k: coop_attempts.append(pid) or "refused",
+        )
+        monkeypatch.setattr(
+            "scripts.supervisor._find_rtb_backend_pids",
+            lambda exclude_pid=None: [55555],
+        )
 
         cmd_stop()
+        out = capsys.readouterr().out
 
-        assert kill_all_calls == [os.getpid()]
+        assert coop_attempts == [55555], "the orphan sweep must attempt the cooperative stop"
+        assert kill_all_calls == [], "the orphan sweep must NEVER taskkill backends (CS-02b)"
+        assert "55555" in out and "no se mata" in out, "a refused orphan is listed explicitly"
 
 
 class TestOrphanSweep:
@@ -3780,6 +3902,11 @@ def _run_cmd_stop_supervisor_env(
     monkeypatch.setattr("scripts.supervisor._safe_kill_port_8000", lambda s: None)
     monkeypatch.setattr("scripts.supervisor._kill_all_rtb_backends", lambda exclude_pid=None: 0)
     monkeypatch.setattr("scripts.supervisor._get_pid_from_port", lambda port: None)
+    # B1: el gate final del puerto 8000 lee _probe_port directamente.
+    monkeypatch.setattr(
+        "scripts.supervisor._probe_port",
+        lambda port: PortProbe(state="free", pid=None, reason="test"),
+    )
     monkeypatch.setattr("scripts.supervisor._poll_pid_dead", lambda pid, max_wait_s=5.0, interval_s=0.25: poll_dead)
 
     exit_code = None
@@ -4156,6 +4283,11 @@ def _run_cmd_stop_ownership(
     monkeypatch.setattr("scripts.supervisor._safe_kill_port_8000", lambda s: None)
     monkeypatch.setattr("scripts.supervisor._kill_all_rtb_backends", lambda exclude_pid=None: 0)
     monkeypatch.setattr("scripts.supervisor._get_pid_from_port", lambda port: None)
+    # B1: el gate final del puerto 8000 lee _probe_port directamente.
+    monkeypatch.setattr(
+        "scripts.supervisor._probe_port",
+        lambda port: PortProbe(state="free", pid=None, reason="test"),
+    )
     monkeypatch.setattr("scripts.supervisor._poll_pid_dead", lambda pid, max_wait_s=5.0, interval_s=0.25: poll_dead)
 
     exit_code = None
@@ -4687,6 +4819,11 @@ class TestCmdStopNullCommandLineNotDisowned:
         monkeypatch.setattr("scripts.supervisor._safe_kill_port_8000", lambda s: None)
         monkeypatch.setattr("scripts.supervisor._kill_all_rtb_backends", lambda exclude_pid=None: 0)
         monkeypatch.setattr("scripts.supervisor._get_pid_from_port", lambda port: None)
+        # B1: el gate final del puerto 8000 lee _probe_port directamente.
+        monkeypatch.setattr(
+            "scripts.supervisor._probe_port",
+            lambda port: PortProbe(state="free", pid=None, reason="test"),
+        )
         monkeypatch.setattr("scripts.supervisor._poll_pid_dead", lambda pid, max_wait_s=5.0, interval_s=0.25: True)
 
         exit_code = None
