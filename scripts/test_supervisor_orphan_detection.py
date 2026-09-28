@@ -543,60 +543,104 @@ class TestIsPidTrustedBackend:
 
 
 class TestRestartBackendTrackedPidRevalidation:
-    """Ensure _restart_backend revalidates trust before killing tracked PID."""
+    """Ensure _restart_backend revalidates trust before stopping a tracked PID."""
 
     def _build_state(self, backend_pid=None):
         return {"backend_pid": backend_pid}
 
-    def test_kills_tracked_pid_when_trusted(self, monkeypatch):
-        """Tracked PID alive AND trusted → killed."""
-        from scripts.supervisor import _restart_backend
+    def test_stops_tracked_pid_cooperatively(self, monkeypatch):
+        """Tracked PID alive AND trusted → stopped via the cooperative protocol.
+
+        Trust/identity revalidation still gates the stop, but the ONLY allowed
+        stop path is ``_request_cooperative_backend_stop``: NO ``_kill_pid``
+        and NO ``_safe_kill_port_8000`` fallback. A non-clean cooperative
+        response aborts fail-closed and launches NO second writer.
+        """
+        from scripts.supervisor import BackendTrust, _restart_backend
 
         tracked_pid = 44444
-        killed_pids = []
+        new_pid = 99999
+        coop_requests = []
+        identity_probes = []
+        kill_calls = []
+        port_kill_calls = []
+        started = []
+        outcome = {"value": "clean"}
 
-        # mock helpers
+        # Every port/process probe is mocked — no real PID/port/service touched.
+        monkeypatch.setattr("scripts.supervisor._beat", lambda state=None: None)
+        monkeypatch.setattr(
+            "scripts.supervisor._get_backend_trust",
+            lambda: BackendTrust("trusted", tracked_pid, "test"),
+        )
+        monkeypatch.setattr(
+            "scripts.supervisor._backend_identity_probe",
+            lambda pid: identity_probes.append(pid) or pid == tracked_pid,
+        )
+        monkeypatch.setattr(
+            "scripts.supervisor._find_rtb_backend_pids",
+            lambda exclude_pid=None: [tracked_pid],
+        )
+        monkeypatch.setattr(
+            "scripts.supervisor._pid_liveness",
+            lambda pid: pid == tracked_pid,
+        )
         monkeypatch.setattr(
             "scripts.supervisor.confirm_stop",
-            lambda state, max_wait_s: True,
+            lambda state, max_wait_s=15.0: True,
         )
+        monkeypatch.setattr("scripts.supervisor._save_state", lambda state: None)
         monkeypatch.setattr(
-            "scripts.supervisor._safe_kill_port_8000",
-            lambda state: None,  # port not occupied
-        )
-        monkeypatch.setattr(
-            "scripts.supervisor._pid_alive",
-            lambda pid: pid == tracked_pid,
+            "scripts.supervisor._request_cooperative_backend_stop",
+            lambda state, pid, **k: coop_requests.append(pid) or outcome["value"],
         )
         monkeypatch.setattr(
             "scripts.supervisor._kill_pid",
-            lambda pid: killed_pids.append(pid),
+            lambda pid, tree=False: kill_calls.append(pid),
         )
         monkeypatch.setattr(
-            "scripts.supervisor._is_pid_trusted_backend",
-            lambda pid: pid == tracked_pid,
-        )
-        monkeypatch.setattr(
-            "scripts.supervisor._kill_all_rtb_backends",
-            lambda exclude_pid: 0,
+            "scripts.supervisor._safe_kill_port_8000",
+            lambda state: port_kill_calls.append(state) or None,
         )
         monkeypatch.setattr("scripts.supervisor.time.sleep", lambda s: None)
         monkeypatch.setattr(
             "scripts.supervisor._start_uvicorn",
-            lambda *a, **k: type("FakeProc", (), {"pid": 99999})(),
+            lambda *a, **k: started.append(1) or type("FakeProc", (), {"pid": new_pid})(),
         )
         monkeypatch.setattr(
             "scripts.supervisor._wait_for_backend",
             lambda max_wait_s, backend_pid: True,
         )
         monkeypatch.setattr(
-            "scripts.supervisor._record_restart_attempt", lambda state: None,
+            "scripts.supervisor._record_restart_attempt",
+            lambda state, reason=None: None,
         )
 
+        # Clean cooperative stop: the restart proceeds without any forced kill.
         state = self._build_state(backend_pid=tracked_pid)
-        _restart_backend(state)
-        assert tracked_pid in killed_pids, (
-            "Trusted tracked PID should be killed"
+        assert _restart_backend(state, reason="degraded") is True
+        assert identity_probes == [tracked_pid], (
+            "tracked PID identity must be revalidated before the stop request"
+        )
+        assert coop_requests == [tracked_pid], (
+            "trusted tracked PID must be stopped via the cooperative request"
+        )
+        assert kill_calls == [], "_kill_pid must NEVER be used for a backend"
+        assert port_kill_calls == [], (
+            "_safe_kill_port_8000 fallback must not participate"
+        )
+        assert state["backend_pid"] == new_pid
+
+        # Non-clean cooperative response: fail-closed, NO second writer.
+        coop_requests.clear()
+        started.clear()
+        outcome["value"] = "timeout"
+        state2 = self._build_state(backend_pid=tracked_pid)
+        assert _restart_backend(state2, reason="degraded") is False
+        assert coop_requests == [tracked_pid]
+        assert kill_calls == [], "no forced kill on a non-clean cooperative stop"
+        assert started == [], (
+            "no second writer is launched when the cooperative stop is not clean"
         )
 
     def test_skips_kill_and_clears_stale_state_when_untrusted(self, monkeypatch):
@@ -676,50 +720,105 @@ class TestRestartBackendTrackedPidRevalidation:
 
 
 class TestGracefulShutdownPidRevalidation:
-    """Ensure _graceful_shutdown revalidates trust before killing backend PID
+    """Ensure _graceful_shutdown revalidates trust before stopping a backend PID
     AND gates recorder stop behind _is_port_8000_trusted()."""
 
     def _build_state(self, backend_pid=None, frontend_pid=None):
         return {"backend_pid": backend_pid, "frontend_pid": frontend_pid}
 
-    def test_kills_backend_pid_when_trusted(self, monkeypatch):
-        """Trusted backend PID → recorder flushed, PID killed during shutdown."""
-        from scripts.supervisor import _graceful_shutdown
+    def test_stops_backend_pid_cooperatively(self, monkeypatch):
+        """Trusted backend PID → recorder flushed + cooperative stop requested.
+
+        The legacy ``_kill_pid`` backend path and the
+        ``_safe_kill_port_8000`` fallback are gone: the ONLY allowed stop is
+        ``_request_cooperative_backend_stop``. A non-clean response aborts the
+        teardown before the frontend is killed and before the state is cleared.
+        """
+        from scripts.supervisor import PortProbe, _graceful_shutdown
 
         trusted_pid = 33333
-        killed_pids = []
+        coop_requests = []
+        identity_probes = []
+        kill_calls = []
+        saved_states = []
+        outcome = {"value": "clean"}
 
-        monkeypatch.setattr(
-            "scripts.supervisor._get_pid_from_port",
-            lambda port: trusted_pid if port == 8000 else None,
-        )
-        monkeypatch.setattr(
-            "scripts.supervisor._is_pid_trusted_backend",
-            lambda pid: pid == trusted_pid,
-        )
+        # Every port/process probe is mocked — no real PID/port/service touched.
+        monkeypatch.setattr("scripts.supervisor._beat", lambda state=None: None)
         monkeypatch.setattr(
             "scripts.supervisor.confirm_stop",
             lambda state, max_wait_s=30.0: True,
         )
         monkeypatch.setattr(
-            "scripts.supervisor._pid_alive",
+            "scripts.supervisor._pid_liveness",
             lambda pid: pid == trusted_pid,
         )
         monkeypatch.setattr(
+            "scripts.supervisor._backend_identity_probe",
+            lambda pid: identity_probes.append(pid) or pid == trusted_pid,
+        )
+        monkeypatch.setattr(
+            "scripts.supervisor._request_cooperative_backend_stop",
+            lambda state, pid, **k: coop_requests.append(pid) or outcome["value"],
+        )
+        monkeypatch.setattr(
             "scripts.supervisor._kill_pid",
-            lambda pid: killed_pids.append(pid),
+            lambda pid, tree=False: kill_calls.append(pid),
         )
         monkeypatch.setattr(
             "scripts.supervisor._safe_kill_port_8000",
-            lambda state: None,
+            lambda state: (_ for _ in ()).throw(
+                AssertionError("_safe_kill_port_8000 must not be called")
+            ),
         )
         monkeypatch.setattr(
-            "scripts.supervisor._save_state", lambda state: None,
+            "scripts.supervisor._find_rtb_backend_pids",
+            lambda exclude_pid=None: [],
         )
+        monkeypatch.setattr(
+            "scripts.supervisor._probe_port",
+            lambda port: PortProbe(state="free", pid=None, reason="test"),
+        )
+        monkeypatch.setattr(
+            "scripts.supervisor._get_pid_from_port", lambda port: None,
+        )
+        monkeypatch.setattr(
+            "scripts.supervisor._save_state",
+            lambda state: saved_states.append(dict(state)),
+        )
+        monkeypatch.setattr("scripts.supervisor.time.sleep", lambda s: None)
+        monkeypatch.setattr("scripts.supervisor._backend_log_handle", None)
+        monkeypatch.setattr("scripts.supervisor._frontend_log_handle", None)
 
+        # Clean cooperative stop: teardown completes without a backend kill.
         state = self._build_state(backend_pid=trusted_pid)
         _graceful_shutdown(state)
-        assert trusted_pid in killed_pids
+        assert identity_probes == [trusted_pid], (
+            "tracked PID identity must be revalidated before the stop request"
+        )
+        assert coop_requests == [trusted_pid]
+        assert kill_calls == [], "backend stop is cooperative; no _kill_pid"
+        assert state["backend_pid"] is None
+
+        # Non-clean cooperative response: fail-closed, nothing else torn down.
+        coop_requests.clear()
+        identity_probes.clear()
+        kill_calls.clear()
+        saved_states.clear()
+        outcome["value"] = "timeout"
+        state2 = self._build_state(backend_pid=trusted_pid, frontend_pid=11111)
+        _graceful_shutdown(state2)
+        assert coop_requests == [trusted_pid]
+        assert kill_calls == [], "no forced kill on a non-clean cooperative stop"
+        assert state2["frontend_pid"] == 11111, (
+            "frontend must not be killed when the backend stop is not clean"
+        )
+        assert state2["backend_pid"] == trusted_pid, (
+            "tracked backend reference must be preserved on abort"
+        )
+        assert saved_states == [], (
+            "supervisor state must not be cleared when the teardown aborts"
+        )
 
     def test_skips_untrusted_backend_pid_when_confirm_stop_is_unsafe(self, monkeypatch):
         """Unsafe confirm_stop aborts shutdown before any untrusted backend kill path."""

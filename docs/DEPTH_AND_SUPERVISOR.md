@@ -219,12 +219,20 @@ Script supervisor que mantiene el backend FastAPI, el frontend Vite y el DepthHF
 - **Reinicio automático del backend:**
   1. `confirm_stop()`: flush del DepthHF recorder + confirmar detenido (protegido
      por trust gate — solo flushea recorders de backends confiables).
-  2. `_safe_kill_port_8000()`: mata el proceso en puerto 8000 SOLO si pertenece
-     al proyecto (revalida trust con `_is_pid_trusted_backend()` antes de cualquier
-     kill, incluso cuando el PID matchea el estado rastreado — previene
-     colisión por reutilización de PID del OS).
+  2. Parada COOPERATIVA de TODO backend del proyecto (ocupante del puerto con
+     trust probado, PID rastreado y huérfanos): pedido atómico `stop-<pid>.json`
+     al wrapper → Uvicorn ejecuta el shutdown del lifespan → el resultado
+     "clean" exige recibo matching Y exit del PID probado (sonda tri-estado:
+     una liveness indeterminada jamás colapsa a "muerto"). NO existe fallback
+     forzado: ante timeout, recibo ausente/inválido, proceso viejo sin
+     credenciales (`refused`) o dueño del puerto ambiguo, el reinicio ABORTA
+     sin lanzar un segundo escritor — intervención del operador (ver
+     `docs/COOPERATIVE_SHUTDOWN_TRANSITION.md` § 5). Un huérfano sin parada
+     confirmada bloquea el reinicio.
   3. Espera 3s para liberar el puerto
-  4. Lanza `uvicorn backend.main:app --app-dir <ROOT_DIR> --host 0.0.0.0 --port 8000`
+  4. Lanza el backend vía el wrapper cooperativo `scripts/cooperative_backend.py`
+     (uvicorn `backend.main:app --app-dir <ROOT_DIR> --host 0.0.0.0 --port 8000`),
+     con el token de parada cooperativa inyectado SOLO por env.
   5. Polling esperando `healthy: true`, acotado por `BACKEND_STARTUP_WAIT_S` (default 90s) en un
      restart de régimen, o por `BACKEND_COLD_START_WAIT_S` (default 120s) en el arranque inicial.
      Ambos son env de PROCESO (ver más abajo). El loop late (`_beat`) durante la espera.
@@ -244,8 +252,12 @@ Script supervisor que mantiene el backend FastAPI, el frontend Vite y el DepthHF
 - **Protección anti-loop:** 3 reinicios en 10 min → cooldown de 30 min con alerta en log
 - **Log periódico cada 2h:** estado compacto (recorder on/off, snapshots, MB, frontend, reinicios)
 - **Scheduler health:** El supervisor verifica que el IndicatorScheduler complete ciclos cada <10s. Si se traba, reporta degradación.
-- **Apagado limpio (Ctrl+C / stop):** flush recorders → kill frontend (puerto 5173) → kill backend →
-  terminar o descartar el loop supervisor rastreado (contrato tri-estado, ver I-12). `stop` sale con
+- **Apagado limpio (Ctrl+C / stop):** flush recorders → backend detenido SOLO
+  por vía cooperativa (fail-closed: si el backend vivo no termina limpio, NO se
+  detiene frontend ni supervisor) → barrido COOPERATIVO de huérfanos (los sin
+  parada confirmada abortan el teardown) → verificar puerto 8000 libre → kill
+  frontend (puerto 5173) → terminar o descartar el loop supervisor rastreado
+  (contrato tri-estado, ver I-12). `stop` sale con
   código 1 si no pudo probar la pertenencia del loop ni terminarlo.
 
 ### Archivos generados
@@ -306,8 +318,8 @@ python scripts/supervisor.py start              # Foreground (Ctrl+C para apagad
 python scripts/supervisor.py start --daemon     # Background (Windows — DETACHED_PROCESS)
 python scripts/supervisor.py status             # Estado: supervisor + backend + frontend + recorder
 python scripts/supervisor.py log --lines 100    # Últimas N líneas del log
-python scripts/supervisor.py stop               # Flush recorder + kill frontend + kill backend
-python scripts/supervisor.py stop --force        # Ver "doble sentido de --force" abajo
+python scripts/supervisor.py stop               # Flush recorder + parada cooperativa del backend + kill frontend
+python scripts/supervisor.py stop --force        # Ver "doble sentido de --force" abajo (NUNCA fuerza el backend)
 python scripts/supervisor.py clear-l2-marker    # Limpia marker huérfano del L2Raw (fail-closed)
 python scripts/supervisor.py clear-hf-marker    # Ídem para el DepthHF (W3 — antes no existía)
 python scripts/supervisor.py clear-l2-marker --force  # Override manual: borra SIN verificar liveness
@@ -316,13 +328,18 @@ python scripts/supervisor.py clear-hf-marker --force  # (solo tras verificar a m
 
 #### Doble sentido de `--force` en `stop`
 
-`--force` cubre DOS escenarios distintos donde la pertenencia no se pudo probar (ver I-12):
+`--force` cubre DOS escenarios distintos (ver I-12). **NUNCA fuerza la parada del
+backend**: el protocolo cooperativo no tiene bypass (no existe taskkill/proc.kill
+contra backends del proyecto; `stop --force` no omite el protocolo).
 
 1. **Backends huérfanos del proyecto sin flushear** — si el puerto 8000 estaba ocupado por un PID no
    confiable esta corrida, un huérfano uvicorn de ESTE proyecto puede tener su buffer L2 sin flushear;
-   sin `--force` se lista y se deja vivo (matarlo perdería el buffer), con `--force` se mata igual.
+   sin `--force` se lista y se omite su parada; con `--force` se le envía igualmente el pedido
+   COOPERATIVO (sin flush previo). Si no termina limpio (`timeout`/`refused`), queda sin parar y
+   bloquea el teardown — jamás se mata.
 2. **Loop del supervisor rastreado** — cuando ni la línea de comandos (WMI `"unknown"`) ni el heartbeat
    confirman que es nuestro loop, `--force` lo mata de todas formas (avisando que no se probó pertenencia).
+   Esta semántica de kill aplica SOLO al PID del propio supervisor, nunca a un backend.
 
 Sin `--force`, ambos casos se rehúsan y `stop` sale con **código 1** (preserve-on-doubt). El tier de
 **disown** (PID `"foreign"` + heartbeat viejo más allá del margen) NO necesita `--force`: descarta la
@@ -345,7 +362,11 @@ del piso (`_STARTUP_WAIT_FLOOR_S=10`) se clampea al piso; cualquier clamp se sur
 ### Decisiones técnicas
 - Síncrono puro: `requests` + `subprocess` + `time.sleep()` en bucle. Sin asyncio.
 - Daemon mode: `DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP` (Windows). stdout/stderr del hijo → DEVNULL; el file handler escribe en `supervisor.log`.
-- Helpers genéricos `_kill_port(port)` / `_get_pid_from_port(port)` — usados para puerto 8000 (backend) y 5173 (frontend).
+- Helpers genéricos `_kill_port(port)` / `_get_pid_from_port(port)`: con el
+  protocolo de parada cooperativa ya NO se usan contra el backend (el bloque de
+  kill por puerto 8000 fue retirado); `_get_pid_from_port` sigue usándose para
+  identidad del frontend (5173). La parada del backend es exclusivamente
+  cooperativa (`_request_cooperative_backend_stop`).
 - Frontend: `shell=True` necesario en Windows para que `npm` se encuentre en PATH.
 - Frontend logs en overwrite (`"w"`) — se sobreescriben en cada arranque del supervisor.
 - Backend logs en append (`"a"`) dentro de una sesión, con rotación por lanzamiento entre sesiones (ver "Archivos generados" — H3).
@@ -357,18 +378,20 @@ del piso (`_STARTUP_WAIT_FLOOR_S=10`) se clampea al piso; cualquier clamp se sur
 
 ### Detección y eliminación de orphan uvicorns
 
-El supervisor solo mata el proceso LISTENING en puerto 8000, pero en ciertos escenarios queda un proceso `python.exe` huérfano corriendo `uvicorn backend.main:app` que perdió el puerto (otro backend se lo tomó) y sigue corriendo su `DepthRecorder` asyncio task, escribiendo en paralelo a `depth_history.db`. El resultado es **dos recorders concurrentes** con feeds de mercado distintos → snapshots intercalados → tablas de OB Changes con valores artificiales.
+El supervisor ya NO mata procesos de backend por puerto: en ciertos escenarios queda un proceso `python.exe` huérfano corriendo el backend (`uvicorn backend.main:app` o el wrapper `cooperative_backend.py`) que perdió el puerto (otro backend se lo tomó) y sigue corriendo su `DepthRecorder` asyncio task, escribiendo en paralelo a `depth_history.db`. El resultado es **dos recorders concurrentes** con feeds de mercado distintos → snapshots intercalados → tablas de OB Changes con valores artificiales.
 
 **Cómo se detecta** (`_find_rtb_backend_pids`):
 - Usa `Get-CimInstance Win32_Process` via PowerShell (`wmic` está deprecado en Win11).
-- Filtra procesos cuyo CommandLine incluya `uvicorn` y `backend.main`.
+- Filtra procesos cuyo CommandLine incluya `uvicorn`/`backend.main` o `cooperative_backend.py` (wrapper).
 - Excluye el PID del propio supervisor.
 
-**Cuándo se ejecuta el barrido**:
-1. **Al startup del supervisor** — ANTES de aceptar cualquier backend ya corriendo en puerto 8000. Mata cualquier uvicorn no rastreado.
-2. **En cada `_restart_backend()`** — después del kill por puerto, caza orphans que sobrevivieron.
+**Cuándo se ejecuta el barrido (SOLO por vía cooperativa — nunca kill)**:
+1. **Al startup del supervisor** — ANTES de aceptar cualquier backend ya corriendo en puerto 8000. Cada huérfano recibe pedido cooperativo; los que NO terminan limpios quedan listados como remaining, NO se matan, el barrido queda pendiente (`startup_orphan_sweep_pending`) y se reintenta en el próximo ciclo.
+2. **En cada `_restart_backend()`** — los huérfanos vivos entran entre los candidatos de parada cooperativa; si alguno no termina "clean", el reinicio ABORTA (fail-closed: jamás se lanza un segundo escritor con un backend vivo sin parada limpia).
 
-**Síntoma visible cuando hay orphans no detectados**: la tabla de OB Changes en el frontend muestra patrones imposibles (todo rojo, valores enormes, o filas con qty negativas mayores al qty actual del DOM). Si lo notás, parar y arrancar el supervisor de nuevo limpia la situación.
+El proceso viejo pre-wrapper (lanzado sin token ni control-dir en el state) recibe `refused` — o, ante credenciales residuales, expira el timeout — pero NUNCA se mata: su parada exige la ventana de mantenimiento separada y explícitamente autorizada por el owner (ver `docs/COOPERATIVE_SHUTDOWN_TRANSITION.md` § 4).
+
+**Síntoma visible cuando hay orphans no detectados**: la tabla de OB Changes en el frontend muestra patrones imposibles (todo rojo, valores enormes, o filas con qty negativas mayores al qty actual del DOM). La remediación es la parada cooperativa (que los huérfanos terminen limpios); un huérfano que no termina limpio no se limpia sola: requiere intervención del operador (ver `docs/COOPERATIVE_SHUTDOWN_TRANSITION.md` § 5.2).
 
 ---
 
@@ -669,10 +692,13 @@ El supervisor NO DEBE matar, adoptar, flush, restart ni consultar un ocupante no
 8000. Cada path de control-plane gatea por `_is_port_8000_trusted()` o `_get_backend_trust()` antes de
 actuar. **Test:** `test_untrusted_action_block`.
 
-### I-5: DepthHF Flush-Before-Kill
+### I-5: DepthHF Flush-Before-Stop
 
-Antes de matar el backend, el supervisor DEBE flushear el recorder DepthHF y confirmar que paró
-(`confirm_stop()`). Previene pérdida del buffer en memoria. **Test:** `test_confirm_stop`.
+Antes de la parada del backend, el supervisor DEBE flushear el recorder DepthHF y confirmar que paró
+(`confirm_stop()`). Previene pérdida del buffer en memoria. La parada del backend es SOLO cooperativa
+(pedido al wrapper + recibo matching + exit probado): NO existe kill de backend — si el flush no
+confirma, el reinicio ABORTA fail-closed (el "recycle forzado" de backends fue retirado bajo el
+protocolo cooperativo). **Test:** `test_confirm_stop`.
 
 ### I-6: DepthHF Orphan Sweep
 
