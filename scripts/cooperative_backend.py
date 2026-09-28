@@ -1,0 +1,337 @@
+#!/usr/bin/env python3
+"""Wrapper cooperativo de Uvicorn para el backend RTB-Flow (CS-02a).
+
+Protocolo de parada one-shot, local, basado en archivos (SIN endpoints HTTP
+nuevos): un proceso padre (futuro supervisor) escribe en ``--control-dir`` un
+pedido de parada atómico ``stop-<pid>.json`` con ``{"token": "<secreto>"}``,
+donde ``<pid>`` es el PID de ESTE proceso y el token viaja por env
+(RTB_BACKEND_STOP_TOKEN, aleatorio por lanzamiento, jamás en argv ni expuesto
+en /health). Un watcher async in-process sondea el archivo; ante token válido
+setea ``server.should_exit = True`` para que Uvicorn SEA EL DUEÑO del apagado
+(lifespan, conexiones, señales). Recién después de que ``server.serve()``
+retorna, y SOLO si el apagado fue cooperativo y limpio, se escribe
+atómicamente el recibo ``receipt-<pid>.json`` ligando el mismo PID y token.
+
+Garantías de seguridad:
+- Comparación de token en tiempo constante (``hmac.compare_digest``).
+- Parseo del archivo de control fail-closed: tamaño acotado, schema estricto,
+  symlinks/reparse points rechazados, JSON inválido ignorado (no detiene).
+- El token nunca se imprime ni loguea; fallas no escriben recibo.
+- Prohibido ``os._exit``/taskkill/terminate/señales para detener: la única
+  vía de parada es ``should_exit`` de Uvicorn.
+
+Exit codes: 0 recibo escrito; 1 corrió sin recibo (apagado no cooperativo,
+lifespan fallido o app que falló); 2 error de CLI (falta token/control-dir).
+
+Este protocolo está diseñado para que el supervisor inicie y detenga futuros
+backends; el proceso viejo ya iniciado no adquiere el watcher retroactivamente.
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import contextlib
+import hmac
+import json
+import os
+import stat
+import sys
+import tempfile
+import traceback
+from pathlib import Path
+
+import uvicorn
+from uvicorn import Server
+
+STOP_TOKEN_ENV = "RTB_BACKEND_STOP_TOKEN"
+
+PENDING_FILE_PREFIX = "stop-"
+RECEIPT_FILE_PREFIX = "receipt-"
+
+# Límites fail-closed del archivo de control.
+MAX_CONTROL_FILE_BYTES = 4096
+MIN_TOKEN_LEN = 16
+MAX_TOKEN_LEN = 256
+
+# Cadencia del watcher in-process (misma escala que el main_loop de Uvicorn).
+DEFAULT_POLL_INTERVAL_S = 0.1
+
+EXIT_OK = 0
+EXIT_NO_RECEIPT = 1
+EXIT_USAGE = 2
+
+
+def pending_stop_path(control_dir: Path, pid: int) -> Path:
+    """Filename del pedido de parada, ligado al PID del proceso a detener."""
+    return Path(control_dir) / f"{PENDING_FILE_PREFIX}{pid}.json"
+
+
+def receipt_path(control_dir: Path, pid: int) -> Path:
+    """Filename del recibo de apagado cooperativo, ligado al mismo PID."""
+    return Path(control_dir) / f"{RECEIPT_FILE_PREFIX}{pid}.json"
+
+
+def _atomic_write_json(path: Path, payload: dict) -> None:
+    """Escritura atómica (tmp en el mismo dir + os.replace) con perms 0o600."""
+    data = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+    fd, tmp_name = tempfile.mkstemp(
+        dir=str(path.parent), prefix=".tmp-coop-", suffix=".json"
+    )
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+            if hasattr(os, "fchmod"):  # POSIX: restringir perms; Windows: n/a
+                with contextlib.suppress(OSError):
+                    os.fchmod(fh.fileno(), 0o600)
+        os.replace(tmp_name, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def write_stop_request(control_dir: Path, pid: int, token: str) -> None:
+    """Escribe el pedido de parada atómico para ``pid`` (lado padre/supervisor)."""
+    control_dir = Path(control_dir)
+    control_dir.mkdir(parents=True, exist_ok=True)
+    _atomic_write_json(pending_stop_path(control_dir, pid), {"token": token})
+
+
+def read_stop_request(path: Path) -> str | None:
+    """Parseo fail-closed del pedido de parada. Retorna el token o ``None``.
+
+    Rechaza: symlinks/reparse points, tamaño > MAX_CONTROL_FILE_BYTES,
+    JSON inválido, schema distinto de ``{"token": <str 16..256>}``. Cualquier
+    excepción de I/O degrada a ``None`` (el watcher simplemente sigue sondeando;
+    NUNCA se interpreta como pedido de parada).
+    """
+    try:
+        st = path.lstat()
+        if stat.S_ISLNK(st.st_mode):
+            return None
+        # Windows: rechazar cualquier reparse point (symlink/junction/mount).
+        reparse_attr = getattr(st, "st_file_attributes", 0)
+        if reparse_attr & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+            return None
+        if st.st_size > MAX_CONTROL_FILE_BYTES:
+            return None
+        with open(path, "rb") as fh:
+            raw = fh.read(MAX_CONTROL_FILE_BYTES + 1)
+        if len(raw) > MAX_CONTROL_FILE_BYTES:
+            return None
+        obj = json.loads(raw.decode("utf-8"))
+        if not isinstance(obj, dict) or set(obj.keys()) != {"token"}:
+            return None
+        token = obj["token"]
+        if not isinstance(token, str):
+            return None
+        if not MIN_TOKEN_LEN <= len(token) <= MAX_TOKEN_LEN:
+            return None
+        return token
+    except (OSError, ValueError, UnicodeDecodeError):
+        # ValueError cubre json.JSONDecodeError.
+        return None
+
+
+def token_matches(expected: str, provided: str) -> bool:
+    """Comparación en tiempo constante del secreto compartido."""
+    return hmac.compare_digest(expected.encode("utf-8"), provided.encode("utf-8"))
+
+
+def token_from_env() -> str | None:
+    """Lee y valida el token del env. Retorna ``None`` si falta/inválido."""
+    token = os.environ.get(STOP_TOKEN_ENV)
+    if not token:
+        return None
+    if not MIN_TOKEN_LEN <= len(token) <= MAX_TOKEN_LEN:
+        return None
+    # ASCII imprimible sin espacios: un token hex/random siempre cumple.
+    if any(not 0x21 <= ord(ch) <= 0x7E for ch in token):
+        return None
+    return token
+
+
+class CooperativeUvicornServer(Server):
+    """Uvicorn Server con watcher in-process del pedido de parada local.
+
+    El watcher corre en el MISMO event loop que el server (task creada en
+    ``main_loop``): al detectar un pedido válido para su propio PID setea
+    ``self.should_exit = True`` y Uvicorn ejecuta su apagado nativo completo
+    (lifespan shutdown incluido). No hay señales, kills ni ``os._exit``.
+    """
+    def __init__(
+        self,
+        config: uvicorn.Config,
+        control_dir: Path,
+        stop_token: str,
+        poll_interval_s: float = DEFAULT_POLL_INTERVAL_S,
+    ) -> None:
+        super().__init__(config)
+        self._control_dir = Path(control_dir)
+        self._stop_token = stop_token
+        self._poll_interval_s = poll_interval_s
+        # True SOLO cuando ESTE watcher detectó un pedido de parada válido.
+        # Un apagado por señal no setea este flag y por ende no hay recibo.
+        self.cooperative_stop_requested = False
+        # Snapshot fail-closed: estado del lifespan AL TERMINAR shutdown().
+        # Se evalúa ahí y no tras ``run()`` porque el teardown del loop puede
+        # cancelar el task del lifespan (apps que quedan en ``await
+        # receive()``) y setear ``error_occurred`` DESPUÉS de un shutdown OK,
+        # lo que envenenaría el recibo por ruido ajeno al apagado.
+        self._lifespan_shutdown_clean: bool | None = None
+
+    async def shutdown(self, sockets=None) -> None:
+        await super().shutdown(sockets=sockets)
+        self._lifespan_shutdown_clean = lifespan_shutdown_was_clean(self)
+
+    async def main_loop(self) -> None:
+        watcher = asyncio.create_task(
+            self._watch_stop_request(), name="cooperative-stop-watcher"
+        )
+        try:
+            await super().main_loop()
+        finally:
+            watcher.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await watcher
+
+    async def _watch_stop_request(self) -> None:
+        path = pending_stop_path(self._control_dir, os.getpid())
+        while not self.should_exit:
+            provided = read_stop_request(path)  # fail-closed: None ante cualquier duda
+            if provided is not None and token_matches(self._stop_token, provided):
+                self.cooperative_stop_requested = True
+                # One-shot: consumir el pedido matcheado (best-effort) y
+                # entregarle el control del apagado a Uvicorn.
+                with contextlib.suppress(OSError):
+                    path.unlink()
+                self.should_exit = True
+                return
+            await asyncio.sleep(self._poll_interval_s)
+
+
+def lifespan_shutdown_was_clean(server: Server) -> bool:
+    """True SOLO si el feature de lifespan está presente y el shutdown cerró
+    con ``shutdown_failed`` y ``error_occurred`` ambos EXPLÍCITAMENTE ``False``.
+
+    Fail-closed (fix attr): ausencia del lifespan, atributos ausentes, ``None``
+    o tipos inesperados ⇒ False (sin recibo). El viejo ``getattr(..., False)``
+    era fail-open: un lifespan sin los atributos (o con None/0) pasaba como
+    limpio. Uvicorn inicializa ambos flags en ``LifespanOn.__init__``, así que
+    el happy path real sigue produciendo recibo.
+    """
+    lifespan = getattr(server, "lifespan", None)
+    if lifespan is None:
+        return False
+    shutdown_failed = getattr(lifespan, "shutdown_failed", None)
+    error_occurred = getattr(lifespan, "error_occurred", None)
+    if shutdown_failed is not False or error_occurred is not False:
+        return False
+    return True
+
+
+def maybe_write_receipt(server: CooperativeUvicornServer, control_dir: Path, token: str) -> bool:
+    """Escribe el recibo SOLO tras un apagado cooperativo limpio.
+
+    Condiciones (todas obligatorias, en este orden):
+    - ``server.serve()`` ya retornó (se llama después de ``server.run()``);
+    - ``server.started`` True (el server llegó a escuchar);
+    - el stop fue pedido por el watcher (protocolo de archivos, one-shot);
+    - ``force_exit`` False (no hubo escape por doble-señal);
+    - el lifespan shutdown no falló ni marcó error.
+    """
+    if not server.started:
+        return False
+    if not server.cooperative_stop_requested:
+        return False
+    if server.force_exit:
+        return False
+    if server._lifespan_shutdown_clean is not True:  # None/fail -> sin recibo
+        return False
+    pid = os.getpid()
+    _atomic_write_json(
+        receipt_path(control_dir, pid),
+        {"pid": pid, "token": token, "event": "cooperative_stop"},
+    )
+    return True
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="cooperative_backend.py",
+        description=(
+            "Uvicorn wrapper con protocolo de parada cooperativa one-shot "
+            "basado en archivos de control locales."
+        ),
+    )
+    parser.add_argument("--app", required=True, help="app import string, ej: backend.main:app")
+    parser.add_argument("--app-dir", required=True, help="directorio raíz a insertar en sys.path")
+    parser.add_argument("--host", required=True, help="host de bind (loopback o interfaz del padre)")
+    parser.add_argument("--port", required=True, type=int, help="puerto de bind")
+    parser.add_argument("--control-dir", required=True, help="directorio local de control (worktree-local)")
+    parser.add_argument(
+        "--poll-interval",
+        type=float,
+        default=DEFAULT_POLL_INTERVAL_S,
+        help="cadencia del watcher in-process (default: 0.1s)",
+    )
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+
+    stop_token = token_from_env()
+    if stop_token is None:
+        print(
+            f"error: missing or invalid {STOP_TOKEN_ENV} "
+            "(the token is injected via environment, never on the command line)",
+            file=sys.stderr,
+        )
+        return EXIT_USAGE
+
+    app_dir = Path(args.app_dir).resolve()
+    if not app_dir.is_dir():
+        print(f"error: --app-dir does not exist: {app_dir}", file=sys.stderr)
+        return EXIT_USAGE
+
+    control_dir = Path(args.control_dir)
+    control_dir.mkdir(parents=True, exist_ok=True)
+
+    # Replicar el comportamiento del CLI de uvicorn (--app-dir): insertar el
+    # directorio en sys.path ANTES de resolver el import string de la app.
+    if str(app_dir) not in sys.path:
+        sys.path.insert(0, str(app_dir))
+
+    config = uvicorn.Config(
+        args.app,
+        host=args.host,
+        port=args.port,
+        lifespan="on",  # fail-closed: un lifespan fallido se detecta siempre
+        log_level="info",
+    )
+    server = CooperativeUvicornServer(
+        config, control_dir, stop_token, poll_interval_s=args.poll_interval
+    )
+    try:
+        server.run()
+    except SystemExit:
+        # Uvicorn llama sys.exit(1) si el bind del puerto falla: sin recibo.
+        traceback.print_exc()
+        return EXIT_NO_RECEIPT
+    except Exception:
+        # App que falló al importar/arrancar: sin recibo, exit code no-cero.
+        traceback.print_exc()
+        return EXIT_NO_RECEIPT
+
+    if not maybe_write_receipt(server, control_dir, stop_token):
+        return EXIT_NO_RECEIPT
+    return EXIT_OK
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
