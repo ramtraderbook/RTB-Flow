@@ -8,7 +8,7 @@ Provide a minimal, independently tested cooperative shutdown route for the exist
 
 ## Tasks
 
-- [x] CS-01: Establish old-process shutdown capabilities and test isolation; distinguish verified mechanisms from assumptions. Route: delegated read-only scout, official Microsoft/Python docs, isolated synthetic process test. Commit: pending evidence commit.
+- [x] CS-01: Establish old-process shutdown capabilities and test isolation; distinguish verified mechanisms from assumptions. Route: delegated read-only scout, official Microsoft/Python docs, isolated synthetic process test. Evidence commit: `317e2af8ab34700ad9f725d3a84cb332a3fdbf0d`.
 - [ ] CS-02: Implement the smallest cooperative control path only after a safe first-stop route for the existing old process is authorized and proven; strict TDD RED/GREEN. Route: one scoped writer for multiple non-trivial files. **Blocked:** old process has no console channel, shutdown IPC or full-drain endpoint.
 - [ ] CS-03: Exercise a real isolated process with synthetic pending data, plus error/timeout fail-closed cases and applicable suites. Route: independent verifier. Commit: pending.
 - [ ] CS-04: Independent review and operator integration/recovery procedure, including first-stop proof and explicit limitations. Commit: pending.
