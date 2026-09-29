@@ -8,8 +8,8 @@ and validates:
   3. With position gate active: no overlapping trades (next entry_time > prev exit_time).
   4. TP1 trades: is_partial=True when tp1_close_pct < 100.
 
-For full A/B comparison with master: run _ab_capture_old.py and _ab_capture_new.py
-and use _ab_compare.py. This test validates the Nautilus side is self-consistent.
+The legacy A/B capture/compare scripts were removed with the legacy backtester
+retirement; this test validates the Nautilus side is self-consistent.
 
 Run:
     cd C:/Users/ramir/Desktop/RTB-Flow-v1.0
@@ -81,7 +81,7 @@ def _run_nautilus_harness() -> list[dict]:
     )
     from backend_nautilus.backtest.config import BacktestConfig
 
-    # Actor imports (same as _ab_capture_new.py)
+    # Actor imports for the parity harness
     from backend_nautilus.indicators.general.vwap_actor import VWAPActor, VWAP_PUBLISH_THROTTLE_MS
     from backend_nautilus.indicators.general.ohlcv_actor import OHLCVActor
     from backend_nautilus.indicators.general.bar_stats_actor import BarStatsActor
@@ -120,7 +120,7 @@ def _run_nautilus_harness() -> list[dict]:
 
     registry = RegistryAdapter()
 
-    # Wire actors (mirrors _ab_capture_new.py)
+    # Wire actors for the parity harness
     vwap_actor = reg(VWAPActor(registry=registry, data_dir=DATA_DIR, replay_start_ms=REPLAY_START_MS))
     vwap_actor._seed_from_klines()
     vwap_actor._last_publish_ts_ms = -VWAP_PUBLISH_THROTTLE_MS

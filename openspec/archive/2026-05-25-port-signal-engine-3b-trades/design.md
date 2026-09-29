@@ -199,6 +199,8 @@ Output exposed for A/B: `strategy._sim.trade_history` (list of `SimulatedTrade`)
 
 ## 6. A/B trade harness (`test_trade_parity.py`)
 
+> **Historical note:** the `_ab_capture_old.py` / `_ab_capture_new.py` / `_ab_compare.py` scripts referenced below were later removed with the legacy backtester retirement (LB-08). This section is the original design record and is kept unaltered.
+
 Extend the existing real-day A/B approach (the `_ab_capture_old.py` / `_ab_capture_new.py` / `_ab_compare.py` trio used for 3a signals). Add a trades comparison:
 
 1. **OLD side**: run master `BacktestReplay.run(config, strategies_dir)` in the master venv (subprocess, like `_ab_capture_old`). Dump `result["trades"]` (already `SimulatedTrade.to_dict()`). One strategy, `mode="precise"`, a real validated day, fixed `BacktestConfig`.

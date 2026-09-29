@@ -1086,9 +1086,9 @@ The CLI is backed by three modules:
 | `backend_nautilus/backtest/simulator.py` | TradeSimulator — tracks positions, PnL, equity curve |
 | `backend_nautilus/signals/yaml_signal_strategy.py` | YAML strategy interpreter (Actors + exits) |
 
-The `engine_runner` module is the canonical wire-up. The A/B test harnesses in
-`backend_nautilus/tests/_ab_capture_new.py` and `test_trade_parity.py` also use
-this module to avoid duplication.
+The `engine_runner` module is the canonical wire-up. The
+`backend_nautilus/tests/test_trade_parity.py` parity test reuses its
+`PeriodBoundaryTracker` but assembles its own actors for the test.
 
 ---
 

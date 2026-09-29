@@ -345,7 +345,7 @@ VwapMultiperiod · LevelRejection · OISignals
 | `backend_nautilus/backtest/simulator.py` | TradeSimulator (positions, PnL, equity) |
 | `backend_nautilus/backtest/report.py` | ReportGenerator |
 | `backend_nautilus/signals/yaml_signal_strategy.py` | Strategy YAML interpreter con exits |
-| `backend_nautilus/tests/_ab_capture_new.py` | Harness A/B (referencia completa del wireup) |
+| `backend_nautilus/tests/_ab_capture_new.py` | Harness A/B (referencia completa del wireup) — **histórico: removido en el retiro del backtester legacy (LB-08)** |
 | `backend_nautilus/tests/test_trade_parity.py` | Parity test trades Fase 3b |
 | `scripts/run_backtest_nautilus.py` | **CLI — punto de entrada para el usuario** |
 | `docs/NAUTILUS_BACKTESTER_USAGE.md` | Referencia completa de uso del CLI |

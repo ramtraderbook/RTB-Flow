@@ -299,7 +299,7 @@ Corrections to the pending decisions above:
 
 1. The 6 root `tests/test_llm_nautilus_dispatch.py` credential failures are **FIXED** by the `9d440ad` test mock (provider seam). The root suite stands at **620 passed, 1 skipped** — reused evidence, that tree unchanged since.
 2. Native approval is no longer requested or required for this closure (see review-mode note above).
-3. The five ad-hoc canonical test stubs (`_ab_*`, `_dump_old_runner.py`) remain refusal-only: a **warning requiring separately authorized deletion**, not a gate.
+3. The ad-hoc canonical A/B artifacts under `backend_nautilus/tests/` — six `_ab_*.py` scripts, `_dump_old_runner.py`, and the six `_dump_*`/`_instr_*`/`_signals_*` JSON samples (13 tracked files) — were **deleted** by the owner-authorized LB-08 work unit. No replacement stubs were created and recovery is via Git; the historical pending-deletion note above stays as history and is superseded by this line.
 4. Frontend contracts **64 passed** and fixed-fixture Nautilus anchors **153 passed** are unchanged candidate evidence, **not rerun now** — no changes to those trees since the prior runs.
 
 Standalone independent Judgment Day (initial complete diff, base `822f91e..60f60b8`):
