@@ -361,3 +361,14 @@ frozen hashes match. No configured core.hooksPath; no active pre-commit/prepare-
 commit-msg/post-commit/post-index-change hooks found in the repository hooks directory. No hook
 bypass or RDD command used. Only the seven approved source/test paths plus this tracker may stage.
 Functional verification is reused unchanged; no source mutation or test rerun in delivery.
+
+### Local work-unit commit recorded
+
+Behavior/tests/tracker commit: `55975ba4d0572a4de3d3c305df178215e1d25dff`
+(`feat(api): add fail-closed private mark-source identity`). Exactly the eight authorized paths,
+2205 insertions/33 deletions including retained tracker history and isolated seam coverage.
+Commit completed without hooks, bypasses, RDD operations, source mutations or test reruns.
+This passive tracker-only follow-up records the completed work-unit identity; it does not widen
+acceptance. P00/P01/P02 are complete for this local unit. Public adaptation, deployment, remote
+transfer and any broader project acceptance remain outside this delivery. No push/PR/merge.
+The seven source/test hashes and independent85/42 evidence above remain the verification boundary.
