@@ -16,6 +16,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from backend.api import routes
+from backend.api.mark_source import MarkSourceExporter, valid_raw_mark
 from backend.api.ws_server import BroadcastQueue, ConnectionManager
 from backend.binance.rest_client import BinanceRESTClient
 from backend.binance.ws_manager import BinanceWSManager
@@ -216,6 +217,11 @@ class AppState:
         self.next_funding_time: int = 0
         self.price_timestamp: int = 0
         self.last_aggtrade_ts_ms: int | None = None
+        # Export privado de identidad mark-source (in-memory, puro). Arranca
+        # sin configurar; el lifespan lo configura UNA vez desde las MISMAS
+        # URLs seleccionadas que recibe el WS manager.
+        self.mark_source: MarkSourceExporter = MarkSourceExporter()
+        self._mark_source_failed = False
 
         # Resync emergente del libro DOM ante gap de secuencia Binance.
         # _dom_resync_event lo dispara el handler de depth; _periodic_depth_rest_fetch
@@ -263,6 +269,13 @@ class AppState:
             "indicator_update",
             "oi_update",
         }
+
+    def invalidate_mark_source(self, generation: int, event_time_ms: Any = None) -> None:
+        """Fail closed on conversion failures, without changing legacy processing."""
+        try:
+            self.mark_source.invalidate_event(generation, event_time_ms)
+        except Exception:
+            self._mark_source_failed = True
 
     def _telemetry_span(self, stage: str, metadata: dict[str, Any] | None = None):
         """Context manager liviano para etapas síncronas."""
@@ -595,6 +608,24 @@ class AppState:
                 self.funding_rate = data["funding_rate"]
                 self.next_funding_time = data["next_funding_time"]
                 self.price_timestamp = data["timestamp"]
+
+                # Export privado mark-source: observación aislada — un fallo
+                # acá NUNCA rompe el pipeline legacy ni el reconnect/trading.
+                try:
+                    if not valid_raw_mark(data.get("raw_mark_price", data.get("mark_price"))):
+                        self.mark_source.invalidate_event(
+                            data.get("source_generation"), data.get("raw_event_time_ms")
+                        )
+                    else:
+                        self.mark_source.observe(
+                            symbol=data.get("raw_symbol"),
+                            event_time_ms=data.get("raw_event_time_ms"),
+                            mark_price=data.get("mark_price"),
+                            generation=data.get("source_generation"),
+                        )
+                except Exception as exc:
+                    self._mark_source_failed = True
+                    logger.warning("Error en export mark-source: %s", exc)
 
                 if self.signal_engine:
                     self.signal_engine.touch_source("markPrice", data["timestamp"])
@@ -1637,12 +1668,17 @@ async def lifespan(app: FastAPI):
     await state.eventloop_monitor.start()
 
     # 5. WebSocket manager hacia Binance
+    selected_stream_urls = settings.stream_urls
+    state.mark_source.configure(selected_stream_urls)
     state.ws_manager = BinanceWSManager(
-        stream_url=settings.stream_urls,
+        stream_url=selected_stream_urls,
         on_trade=_on_trade,
         on_depth=_on_depth,
         on_mark_price=_on_mark_price,
         on_liquidation=_on_liquidation,
+        on_disconnect=state.mark_source.on_transport_disconnect,
+        on_mark_invalid=state.invalidate_mark_source,
+        next_generation=state.mark_source.begin_connection,
     )
 
     # 6. Inicializar libro DOM desde REST snapshot

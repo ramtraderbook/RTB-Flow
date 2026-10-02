@@ -8,6 +8,7 @@ del backend.
 from __future__ import annotations
 
 import asyncio
+import itertools
 import json
 import time
 from dataclasses import dataclass
@@ -47,6 +48,12 @@ DepthCallback = Callable[[dict], Coroutine[Any, Any, None]]
 MarkPriceCallback = Callable[[dict], Coroutine[Any, Any, None]]
 LiquidationCallback = Callable[[dict], Coroutine[Any, Any, None]]
 
+# Generación monotónica por conexión/reader (fallback cuando el owner no
+# inyecta un generador vía `next_generation`). Nunca se reinicia: un
+# AppState/lifespan reutilizado no puede colisionar con una generación vieja
+# ya encolada.
+_GENERATION_SEQ = itertools.count(1)
+
 
 @dataclass(slots=True)
 class _QueuedMessage:
@@ -55,6 +62,7 @@ class _QueuedMessage:
     stream_name: str
     data: dict[str, Any]
     received_perf: float
+    generation: int = 0
 
 
 @dataclass(slots=True)
@@ -105,6 +113,9 @@ class BinanceWSManager:
         on_mark_price: MarkPriceCallback | None = None,
         on_liquidation: LiquidationCallback | None = None,
         queue_maxsize: int = WS_STREAM_QUEUE_MAXSIZE,
+        on_disconnect: Callable[[int], None] | None = None,
+        next_generation: Callable[[], int] | None = None,
+        on_mark_invalid: Callable[[int, Any], None] | None = None,
     ) -> None:
         self._urls = [stream_url] if isinstance(stream_url, str) else list(stream_url)
         if not self._urls:
@@ -113,6 +124,15 @@ class BinanceWSManager:
         self._on_depth = on_depth
         self._on_mark_price = on_mark_price
         self._on_liquidation = on_liquidation
+        # Hook de ciclo de vida opcional (backward-compatible: default None).
+        # `on_disconnect(generation)` invalida el export del mark-source;
+        # `next_generation()` es la única fuente de la generación monotónica
+        # por conexión cuando el owner la inyecta.
+        self._on_disconnect = on_disconnect
+        self._next_generation = next_generation
+        self._active_generation = 0
+        self._on_mark_invalid = on_mark_invalid
+        self._mark_source_failed = False
 
         self._queue_maxsize = queue_maxsize
         self._stream_policies: dict[str, _StreamPolicy] = {
@@ -194,6 +214,8 @@ class BinanceWSManager:
     async def stop(self) -> None:
         """Detiene el bucle de conexión de forma limpia."""
         self._running = False
+        self._notify_disconnect(self._active_generation)
+        self._active_generation = 0
         if self._task and not self._task.done():
             self._task.cancel()
             try:
@@ -309,8 +331,12 @@ class BinanceWSManager:
             await self._connect_and_listen(self._urls[0])
             return
 
+        # Sibling sockets form one logical transport epoch, not competing
+        # generations. Any sibling closure invalidates that entire group.
+        generation = self._mint_generation()
+        self._active_generation = generation
         tasks = [
-            asyncio.create_task(self._connect_and_listen(url), name=f"binance-ws-conn-{idx}")
+            asyncio.create_task(self._connect_and_listen(url, generation), name=f"binance-ws-conn-{idx}")
             for idx, url in enumerate(self._urls, start=1)
         ]
         try:
@@ -324,36 +350,81 @@ class BinanceWSManager:
             await asyncio.gather(*tasks, return_exceptions=True)
             self._connected = False
 
-    async def _connect_and_listen(self, url: str | None = None) -> None:
+    async def _connect_and_listen(
+        self, url: str | None = None, generation: int | None = None,
+    ) -> None:
         """Establece la conexión WebSocket y encola mensajes hasta desconexión."""
         stream_url = url or self._urls[0]
+        if generation is None:
+            generation = self._mint_generation()
+            self._active_generation = generation
         logger.info("Conectando a: %s", stream_url)
 
-        async with websockets.connect(
-            stream_url,
-            ping_interval=WS_PING_INTERVAL,
-            ping_timeout=WS_PING_TIMEOUT,
-            close_timeout=WS_CLOSE_TIMEOUT,
-            max_queue=WS_MAX_QUEUE,
-            max_size=WS_MAX_SIZE,
-        ) as ws:
-            self._connected = True
-            self._reconnect_delay = float(WS_RECONNECT_DELAY)  # reset al conectar
-            # C1: contar UNA reconexión lógica por ciclo drop→reconexión —
-            # el primer socket del grupo que reconecta consume el flag; los
-            # demás sockets del mismo ciclo (multi-URL) no vuelven a contar.
-            if self._pending_reconnect:
-                self._pending_reconnect = False
-                self._reconnect_count += 1
-                self._last_reconnect_ts = time.time()
-            logger.info("WebSocket conectado a Binance Futures: %s", stream_url)
+        try:
+            async with websockets.connect(
+                stream_url,
+                ping_interval=WS_PING_INTERVAL,
+                ping_timeout=WS_PING_TIMEOUT,
+                close_timeout=WS_CLOSE_TIMEOUT,
+                max_queue=WS_MAX_QUEUE,
+                max_size=WS_MAX_SIZE,
+            ) as ws:
+                self._connected = True
+                self._reconnect_delay = float(WS_RECONNECT_DELAY)  # reset al conectar
+                # C1: contar UNA reconexión lógica por ciclo drop→reconexión —
+                # el primer socket del grupo que reconecta consume el flag; los
+                # demás sockets del mismo ciclo (multi-URL) no vuelven a contar.
+                if self._pending_reconnect:
+                    self._pending_reconnect = False
+                    self._reconnect_count += 1
+                    self._last_reconnect_ts = time.time()
+                logger.info("WebSocket conectado a Binance Futures: %s", stream_url)
 
-            async for raw_message in ws:
-                if not self._running:
-                    break
-                self._dispatch_raw_message(raw_message)
+                async for raw_message in ws:
+                    if not self._running:
+                        break
+                    self._dispatch_raw_message(raw_message, generation)
+        finally:
+            if self._active_generation == generation:
+                self._active_generation = 0
+            self._notify_disconnect(generation)
 
-    def _dispatch_raw_message(self, raw: str | bytes) -> None:
+    def _mint_generation(self) -> int:
+        """Genera un entero monotónico para ESTA conexión/reader."""
+        self._mark_source_failed = False
+        if self._next_generation is not None:
+            return int(self._next_generation())
+        return next(_GENERATION_SEQ)
+
+    @property
+    def mark_source_generation(self) -> int:
+        """Independent export eligibility, even when an owner hook fails."""
+        if not self._running or self._mark_source_failed:
+            return 0
+        return self._active_generation
+
+    def _notify_mark_invalid(self, item: _QueuedMessage) -> None:
+        if self._on_mark_invalid is None:
+            if item.generation == self._active_generation:
+                self._mark_source_failed = True
+            return
+        try:
+            event_time = item.data.get("E") if isinstance(item.data, dict) else None
+            self._on_mark_invalid(item.generation, event_time)
+        except Exception:
+            if item.generation == self._active_generation:
+                self._mark_source_failed = True
+
+    def _notify_disconnect(self, generation: int) -> None:
+        """Notifica la caída de UNA conexión sin romper el reconnect."""
+        if self._on_disconnect is None:
+            return
+        try:
+            self._on_disconnect(generation)
+        except Exception as exc:  # pragma: no cover - defensivo
+            logger.warning("Error en hook de desconexión WS: %s", exc)
+
+    def _dispatch_raw_message(self, raw: str | bytes, generation: int = 0) -> None:
         """Identifica el stream y encola el payload sin bloquear el reader."""
         try:
             message = json.loads(raw)
@@ -366,15 +437,15 @@ class BinanceWSManager:
         data: dict[str, Any] = message.get("data", {})
 
         if "aggTrade" in stream_name:
-            self._enqueue("aggTrade", data)
+            self._enqueue("aggTrade", data, generation)
         elif "depth" in stream_name:
-            self._enqueue("depth", data)
+            self._enqueue("depth", data, generation)
         elif "markPrice" in stream_name:
-            self._enqueue("markPrice", data)
+            self._enqueue("markPrice", data, generation)
         elif "forceOrder" in stream_name:
-            self._enqueue("forceOrder", data)
+            self._enqueue("forceOrder", data, generation)
 
-    def _enqueue(self, stream_name: str, data: dict[str, Any]) -> None:
+    def _enqueue(self, stream_name: str, data: dict[str, Any], generation: int = 0) -> None:
         """Encola un mensaje aplicando backpressure con drop-oldest controlado."""
         queue = self._queues[stream_name]
         stats = self._stream_stats[stream_name]
@@ -383,6 +454,7 @@ class BinanceWSManager:
             stream_name=stream_name,
             data=data,
             received_perf=time.perf_counter(),
+            generation=generation,
         )
 
         dropped = 0
@@ -482,17 +554,26 @@ class BinanceWSManager:
                         )
 
                 parsed = parser(item.data)
+                if stream_name == "markPrice":
+                    # Sello inmutable capturado por el reader al conectar: viaja
+                    # por la cola -> callback de mark -> FIFO crítico sin que un
+                    # reader viejo pueda re-sellarse con la generación global.
+                    parsed["source_generation"] = item.generation
                 callback = getattr(self, callback_attr)
                 if callback:
                     await callback(parsed)
 
                 stats["processed"] = int(stats["processed"]) + 1
-            except (KeyError, ValueError, TypeError) as exc:
+            except (KeyError, ValueError, TypeError, OverflowError) as exc:
+                if stream_name == "markPrice":
+                    self._notify_mark_invalid(item)
                 stats["parse_errors"] = int(stats["parse_errors"]) + 1
                 logger.warning("Error parseando stream '%s': %s", stream_name, exc)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
+                if stream_name == "markPrice":
+                    self._notify_mark_invalid(item)
                 stats["callback_errors"] = int(stats["callback_errors"]) + 1
                 logger.error(
                     "Error inesperado en handler '%s': %s — mensaje descartado, worker continúa",
