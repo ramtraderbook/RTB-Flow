@@ -29,6 +29,8 @@ from __future__ import annotations
 import asyncio
 import json
 import math
+import time
+from backend.engine.dom import DOMProcessor
 from types import SimpleNamespace
 
 import pytest
@@ -239,29 +241,21 @@ class TestMarketGetContract:
             asyncio.run(market_routes.get_metrics_by_timeframe(bad_tf))
         assert excinfo.value.status_code == 400
 
-    def test_dom_empty_snapshot_default_shape(self, monkeypatch) -> None:
-        monkeypatch.setattr(
-            market_routes, "_app_state", _fake_app_state()
-        )  # dom_processor.last_snapshot = None
-        result = asyncio.run(market_routes.get_dom())
-        assert result == {
-            "bids": [], "asks": [],
-            "bid_total": 0.0, "ask_total": 0.0,
-            "ratio": 0.0, "timestamp": 0,
-        }
+    def test_dom_unavailable_is_not_valid_zero_liquidity(self, monkeypatch) -> None:
+        monkeypatch.setattr(market_routes, "_app_state",
+                            _fake_app_state(dom_processor=DOMProcessor()))
+        with pytest.raises(HTTPException) as exc:
+            asyncio.run(market_routes.get_dom())
+        assert exc.value.status_code == 503
 
-    def test_dom_passes_snapshot_through_unchanged(self, monkeypatch) -> None:
-        snap = {
-            "bids": [{"price": 50000.0, "size": 1.2}],
-            "asks": [{"price": 50100.0, "size": 0.8}],
-            "bid_total": 1.2, "ask_total": 0.8,
-            "ratio": 0.6, "timestamp": 1699999999000,
-        }
-        monkeypatch.setattr(
-            market_routes,
-            "_app_state",
-            _fake_app_state(dom_processor=SimpleNamespace(last_snapshot=snap)),
-        )
+    def test_dom_preserves_grouped_snapshot_shape(self, monkeypatch) -> None:
+        dom = DOMProcessor()
+        dom.update_price(50050)
+        dom.initialize_book([[50000, 1.2]], [[50100, 0.8]])
+        dom.apply_depth_update({"timestamp": time.time() * 1000})
+        snap = dom.build_snapshot()
+        monkeypatch.setattr(market_routes, "_app_state",
+                            _fake_app_state(dom_processor=dom))
         assert asyncio.run(market_routes.get_dom()) == snap
 
     def test_indicators_snapshot_no_registry_returns_empty_dict(

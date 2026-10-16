@@ -35,6 +35,40 @@ class DOMProcessor:
 3. Cada 500ms → `get_raw_levels()` genera snapshot con footprint
 4. Snapshot enviado al frontend vía WebSocket `dom_update`
 
+### REST sin dashboard
+
+`GET /api/dom` ya no depende de `last_snapshot` ni de clientes WebSocket.
+Conserva el payload agrupado (buckets de $10, rango ±$10k, footprint,
+totales redondeados, ratio, `group_base`, `footprint_start`, `timestamp`).
+`timestamp` sigue siendo el timestamp del evento depth de Binance en ms,
+no la hora de la petición ni del worker.
+
+La petición copia libro, footprint, precio, timestamp y validez juntos en el
+thread del event loop, sin `await`; la agrupación pura corre sobre esas copias
+en un worker. Por instancia hay una sola tarea compartida y un cache de 500ms
+(desde la captura, cadencia visual existente). Las peticiones concurrentes
+comparten el trabajo; cancelar una petición no cancela la tarea compartida.
+La copia cuesta O(n) en el loop, solamente al renovar el cache bajo demanda;
+no se agregan locks ni agrupación al feed sin consumidores.
+
+Libro no inicializado, inválido, sin precio, sin ambos lados agrupados, con
+timestamp ausente/futuro/no finito o de más de 15s devuelve HTTP 503, no un
+libro aparentemente válido con liquidez cero. El umbral reutiliza
+`DEPTH_FRESHNESS_MAX_AGE` de `backend/runtime_limits.py`; tolera cortes breves,
+NO garantiza tiempo real. Cada respuesta comprueba validez y edad, incluso
+si viene del cache. Una sustitución REST del libro borra el timestamp antiguo:
+hasta el próximo diff con timestamp válido no hay medición publicable.
+Una invalidación o sustitución descarta la generación anterior del cache.
+Los diffs ordinarios pueden avanzar mientras se agrupa: la respuesta conserva
+el contenido y timestamp de la captura, nunca se reetiqueta como más reciente.
+
+Alcance: solo lectura REST y extracción compartida de agrupación; el gating de
+broadcast UI, ingestión, indicadores, recorders y supervisor no cambian. La
+posible carrera preexistente del snapshot UI en worker no se corrige aquí.
+La verificación independiente local pasó 79 pruebas sintéticas, incluida la
+respuesta HTTP en memoria, sin arrancar servicios. Quedan pendientes despliegue
+y medición de rendimiento en runtime; no se certificó la versión del VPS.
+
 ### Frontend
 
 **Archivo:** `frontend/src/components/DomTable.tsx`

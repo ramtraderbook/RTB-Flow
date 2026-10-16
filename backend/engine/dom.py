@@ -54,6 +54,7 @@ class DOMProcessor:
         self._last_update_id: int | None = None
         self._book_valid: bool = False
         self._initialized: bool = False
+        self._book_generation: int = 0
 
     def update_price(self, price: float) -> None:
         self._current_price = price
@@ -95,8 +96,12 @@ class DOMProcessor:
         `initialize_book`, con ventana marginalmente más ancha que el viejo
         parseo on-loop. Pinned en backend/tests/test_dom_resync_offload.py.
         """
+        self._book_generation += 1
         self._bids = bids
         self._asks = asks
+        # REST book replacement has no exchange event timestamp. Do not label
+        # the replacement with the preceding book's last diff measurement.
+        self._last_depth_timestamp = 0.0
         self._last_update_id = None
         self._book_valid = True
         self._initialized = True
@@ -108,6 +113,7 @@ class DOMProcessor:
     def invalidate_book(self, reason: str) -> None:
         """Marca el libro como inválido (no aplicar más diffs hasta REST resync)."""
         if self._book_valid:
+            self._book_generation += 1
             logger.warning("DOM book INVALIDATED: %s", reason)
         self._book_valid = False
 
@@ -245,24 +251,43 @@ class DOMProcessor:
         Incluye datos de footprint (buys, sells, delta) por nivel.
         Solo envía buckets dentro de ±DOM_RANGE_USD del precio.
         """
-        if not self._current_price:
+        return self.group_levels({
+            "bids": self._bids, "asks": self._asks,
+            "buys": self._buys, "sells": self._sells,
+            "price": self._current_price, "footprint_start": self._footprint_start,
+        })
+
+    def capture_grouped_input(self) -> dict:
+        """Capture only on the event-loop thread; workers receive private copies."""
+        return {
+            "bids": dict(self._bids), "asks": dict(self._asks),
+            "buys": dict(self._buys), "sells": dict(self._sells),
+            "price": self._current_price, "footprint_start": self._footprint_start,
+            "timestamp": self._last_depth_timestamp,
+            "valid": self.is_book_valid(), "generation": self._book_generation,
+        }
+
+    @staticmethod
+    def group_levels(raw: dict) -> dict:
+        """Pure grouping; REST passes a detached event-loop capture."""
+        if not raw["price"]:
             return {}
 
-        p = self._current_price
+        p = raw["price"]
         lo = p - DOM_RANGE_USD
         hi = p + DOM_RANGE_USD
         gs = DOM_BASE_GROUP
 
         # Pre-agrupar bids en buckets de $10
         bid_buckets: dict[int, float] = {}
-        for price, qty in self._bids.items():
+        for price, qty in raw["bids"].items():
             if lo <= price <= p and qty > 0:
                 key = int(math.floor(price / gs) * gs)
                 bid_buckets[key] = bid_buckets.get(key, 0.0) + qty
 
         # Pre-agrupar asks en buckets de $10
         ask_buckets: dict[int, float] = {}
-        for price, qty in self._asks.items():
+        for price, qty in raw["asks"].items():
             if p <= price <= hi and qty > 0:
                 key = int(math.floor(price / gs) * gs)
                 ask_buckets[key] = ask_buckets.get(key, 0.0) + qty
@@ -273,11 +298,11 @@ class DOMProcessor:
 
         # Footprint: solo buckets dentro del rango que tengan trades
         footprint = {}
-        all_fp_keys = set(self._buys.keys()) | set(self._sells.keys())
+        all_fp_keys = set(raw["buys"]) | set(raw["sells"])
         for key in all_fp_keys:
             if lo <= key <= hi:
-                b = round(self._buys.get(key, 0.0), 4)
-                s = round(self._sells.get(key, 0.0), 4)
+                b = round(raw["buys"].get(key, 0.0), 4)
+                s = round(raw["sells"].get(key, 0.0), 4)
                 if b > 0 or s > 0:
                     footprint[key] = [b, s]  # [buys, sells]
 
@@ -301,7 +326,7 @@ class DOMProcessor:
             "ask_total": round(ask_total, 4),
             "ratio": round(ratio, 4),
             "group_base": gs,
-            "footprint_start": self._footprint_start,  # epoch seg del último reset
+            "footprint_start": raw["footprint_start"],  # epoch seg del último reset
         }
 
     def build_snapshot(self) -> dict:

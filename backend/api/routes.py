@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Any, Optional
 from fastapi import APIRouter, HTTPException, Query, Request, WebSocket
 
 from backend.config import TIMEFRAMES
+from backend.api.dom_snapshot import get_rest_dom
 from backend.recorder.depth_l2_raw_recorder import DepthL2RawRecorder
 from backend.utils.logger import get_logger
 
@@ -446,15 +447,11 @@ async def get_metrics_by_timeframe(timeframe: str) -> dict:
 
 @router.get("/dom")
 async def get_dom() -> dict:
-    """Retorna el DOM (order book) agrupado en rangos de $100."""
+    """Return current grouped $10 DOM without requiring dashboard clients."""
     if not _app_state:
         raise HTTPException(status_code=503, detail="App no inicializada")
 
-    snapshot = _app_state.dom_processor.last_snapshot
-    if not snapshot:
-        return {"bids": [], "asks": [], "bid_total": 0.0, "ask_total": 0.0, "ratio": 0.0, "timestamp": 0}
-
-    return snapshot
+    return await get_rest_dom(_app_state.dom_processor)
 
 
 @router.get("/aggressive-orders")
