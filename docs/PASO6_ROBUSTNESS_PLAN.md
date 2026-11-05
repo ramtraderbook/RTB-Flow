@@ -219,6 +219,19 @@ en `backend/main.py`): `POST /api/robustness/run` (lanza el análisis), `GET
 
 ---
 
+### Historial: carga, error y lista vacía (implementado)
+
+Las tres pestañas comparten `useRobustnessJob.ts` y `JobLifecyclePanel.tsx`.
+Antes de la primera respuesta muestran `Cargando historial…`. Un error HTTP o
+de red muestra `No se pudo cargar el historial:` con su causa; no se interpreta
+como ausencia de ejecuciones. Si ya había filas, se conservan con la indicación
+`Mostrando el último historial disponible.`. Una consulta exitosa limpia el error;
+solo una lista vacía recibida correctamente muestra
+`Todavía no hay ejecuciones registradas.`.
+
+El historial sigue siendo informativo y best-effort: este error no modifica
+el lanzamiento, seguimiento, cancelación ni resultado del análisis activo.
+
 ## 8. Contrato del report JSON (artifact-first, estilo kiploks)
 
 > **Corrección (implementación real):** NO existe un único `report.json` unificado como el de

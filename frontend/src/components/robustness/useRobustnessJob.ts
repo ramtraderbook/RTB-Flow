@@ -117,6 +117,7 @@ export interface UseRobustnessJob {
   nowTick: number
   jobs: any[]
   jobsLoaded: boolean
+  jobsError?: string | null
   launch: (body: Record<string, unknown>) => Promise<void>
   cancel: () => Promise<void>
   refreshJobs: () => Promise<void>
@@ -138,6 +139,7 @@ export function useRobustnessJob(config: UseRobustnessJobConfig): UseRobustnessJ
   const [nowTick, setNowTick] = useState<number>(Date.now())
   const [jobs, setJobs] = useState<any[]>([])
   const [jobsLoaded, setJobsLoaded] = useState(false)
+  const [jobsError, setJobsError] = useState<string | null>(null)
 
   const pollTimer = useRef<any>(null)
   const elapsedTimer = useRef<any>(null)
@@ -192,14 +194,16 @@ export function useRobustnessJob(config: UseRobustnessJobConfig): UseRobustnessJ
   const refreshJobs = useCallback(async () => {
     try {
       const r = await fetch(`${basePath}/jobs`)
-      if (!r.ok) return
+      if (!r.ok) throw new Error(`HTTP ${r.status}`)
       const j = await r.json()
       if (Array.isArray(j)) {
         setJobs(j)
         setJobsLoaded(true)
+        setJobsError(null)
       }
-    } catch {
-      /* history is best-effort — a failure just leaves the last list */
+    } catch (e: any) {
+      // History remains best-effort; retain prior rows without claiming freshness.
+      setJobsError(e?.message || 'Error de red')
     }
   }, [basePath])
 
@@ -460,6 +464,7 @@ export function useRobustnessJob(config: UseRobustnessJobConfig): UseRobustnessJ
     nowTick,
     jobs,
     jobsLoaded,
+    jobsError,
     launch,
     cancel,
     refreshJobs,

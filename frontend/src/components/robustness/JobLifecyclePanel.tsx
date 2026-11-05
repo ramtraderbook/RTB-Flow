@@ -137,7 +137,7 @@ interface JobLifecyclePanelProps {
 }
 
 export default function JobLifecyclePanel({ ctrl, metaKey }: JobLifecyclePanelProps) {
-  const { job, expired, reattachNotice, error, isRunning, startedAt, nowTick, jobs, cancelling } = ctrl
+  const { job, expired, reattachNotice, error, isRunning, startedAt, nowTick, jobs, jobsLoaded, jobsError, cancelling } = ctrl
 
   const chrome = statusChrome(job?.status)
   const elapsedMs = isRunning && startedAt != null ? Math.max(0, nowTick - startedAt) : 0
@@ -208,8 +208,16 @@ export default function JobLifecyclePanel({ ctrl, metaKey }: JobLifecyclePanelPr
         <div style={styles.historyHint}>
           En memoria del backend — esta lista se pierde al reiniciar el backend.
         </div>
+        {jobsError && (
+          <div style={styles.banner} role="alert">
+            No se pudo cargar el historial: {jobsError}
+            {jobs.length > 0 ? ' — Mostrando el último historial disponible.' : ''}
+          </div>
+        )}
         {jobs.length === 0 ? (
-          <div style={styles.empty}>Todavía no hay ejecuciones registradas.</div>
+          !jobsError && <div style={styles.empty}>
+            {jobsLoaded ? 'Todavía no hay ejecuciones registradas.' : 'Cargando historial…'}
+          </div>
         ) : (
           jobs.map((j: any, i: number) => {
             const c = statusChrome(j.status)
