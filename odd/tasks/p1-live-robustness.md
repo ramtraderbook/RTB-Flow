@@ -17,6 +17,8 @@ S7. "ejecuta con el modelo por defecto. directamente" — resume correction inli
 S8. "si autorizo" accepts: "pausar la adquisición al alcanzar un límite de pendientes, conservarlos en memoria y declarar el hueco de captura. Evita crecimiento ilimitado, pero no garantiza conservarlos ante un crash."
 S9. "no corrompas al programa.  ni tr desvies de los objetivos" — preserve unaffected trading/data flow; no broader ingestion redesign.
 
+S10. "Revisar e integrar en master" — user selected local merge after fresh checks, explicitly without push/deployment/production checkout changes.
+
 ## Tasks
 T1 | S1,S6,S7 | done (direct fix8f2f010; scoped independent PASS) | parent integration + independent verify | integration a28d70d | Risk: item 1 (pending market-data persistence), item 2 (shutdown token), item 4 (shutdown coordination).
 T2 | S2,S3 | done | bounded worker documentation + focused offline tests | commit 305cd31095a5fffc065df18afb012f8b26f83cb8; 122+22 tests passed.
@@ -25,6 +27,8 @@ T3 | S1-S4,S8,S9 | done, JUDGMENT: APPROVED (all severe rows verified; no deploy
 T4 | S5 | done | isolated environment tmp/p1-venv; requirements.txt + pytest/pytest-asyncio/pyyaml wheels | job1 exit0; requests import confirmed.
 T5 | S1,S4,S8,S9 | done | direct bounded SQLite capture guard + independent verification/JD-B-001 re-judgment | fix2582233 (206-line work-unit; independent PASS), regression6b74718, base de4adc5; Risk: item 3 (shared tracker/API behavior), item 4 (snapshot/ack interleaving).
 T6 | S1,S4,S6,S7 | done (all3A IDs verified by both judges; B001 closed in T5) | scoped re-judgment and verification | fix8f2f010, regression2ef8eb3; one implemented correction round.
+
+T7 | S10 | in_progress | parent read-only preflight + focused checks + fast-forward master local | target44cfdff; no new source edits.
 
 ## Log
 L1. Original authorized request:
@@ -73,3 +77,5 @@ L22. ASSESS B001 high via explicit item4 (native medium, reviewDuefalse/under_bu
 
 L23. B001 scoped judgeA mw3hfeb8-c-ppnb and judgeB mw3hfecq-d-ujop both returned verified. Independent verifier mw3hfee3-e-mkzp PASS:77+12tests exit0 plus2 scratch probes covering actual rejected SQLite bytes unchanged, cancellation, equal-valued distinct objects, second gaps and interleaved appends. No failures/skips/timeouts. Reused parent13000event differential; confirmed baseline tracker bytes unchanged between8c84ac1 andde4adc5. No scoped blockers.
 L24. Durable interleaving regression6b7471864b576e1558ad7362f2ef86956eb733b9 (63line test-only unit). Final parent check79passed exit0; with previously verified separate lifespan12,91unique focused capture tests are green. Final ASSESS test-only medium/under_budget, self-verification stands. Fullsuite/build/production tests not run; existing pytest-asyncio default-loop-scope warning only. All4severe original rows verified; two implemented correction rounds used, no third discovery. JUDGMENT: APPROVED for isolated candidate, NOT production transition authority. Risk: item4 (snapshot/ack interleaving); shared live behavior preserved by tests/differential. Scope stayed within historical capture, unchanged market feed/indicators/strategies/orders/cache. No push, master merge, deploy, service change or mainnet arming. Next operator step: review merge separately from maintenance-window rollout and first-old-process stop gates; prior preservation/backups/ACL constraints remain.
+
+L25. User: "ok vamos con 3k siguiente pasi"; exact selection: "Revisar e integrar en master" (review_and_merge_local), description "Verificar el estado actual y hacer el merge local si no aparecen bloqueos. Sin push ni despliegue." Preflight: currentfeature44cfdff, clean, master7191356 is ancestor. Production worktree remains feat/public-mark-source-identity at9b6a498; integrationworktree39ba45a untouched. Recent delta after reviewed2582233 consists only interleaving regression and tracking docs. No fetch/push/service actions authorized or performed.
