@@ -492,6 +492,8 @@ def _wire_loop(monkeypatch, state, *, probe_after_startup, get_after_startup, re
     monkeypatch.setattr("scripts.supervisor._sweep_stale_depthhf_marker", lambda current: 0)
     monkeypatch.setattr("scripts.supervisor._find_rtb_backend_pids", lambda exclude_pid=None: [])
     monkeypatch.setattr("scripts.supervisor._probe_port", fake_probe)
+    # Keep the periodic direct identity probe inside the simulated scenario.
+    monkeypatch.setattr("scripts.supervisor._netstat_pid_for_port", lambda port: None)
     monkeypatch.setattr("scripts.supervisor._get_pid_from_port", lambda port: None)
     monkeypatch.setattr("scripts.supervisor._is_pid_trusted_backend", lambda pid: pid == 1234)
     monkeypatch.setattr("scripts.supervisor._get", fake_get)
@@ -502,7 +504,8 @@ def _wire_loop(monkeypatch, state, *, probe_after_startup, get_after_startup, re
     # los invoque con el kwarg durante un ciclo indeterminate.
     monkeypatch.setattr("scripts.supervisor._ensure_recorder", lambda current, **kw: True)
     monkeypatch.setattr("scripts.supervisor._ensure_l2_raw_recorder", lambda current, **kw: True)
-    monkeypatch.setattr("scripts.supervisor._graceful_shutdown", lambda current: None)
+    # Successful teardown must satisfy the supervisor's boolean contract.
+    monkeypatch.setattr("scripts.supervisor._graceful_shutdown", lambda current: True)
     monkeypatch.setattr("scripts.supervisor.HEALTH_INTERVAL_S", 1)
     monkeypatch.setattr("scripts.supervisor.time.sleep", lambda seconds: None)
 
