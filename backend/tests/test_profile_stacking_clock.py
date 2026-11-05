@@ -3,7 +3,11 @@ from __future__ import annotations
 
 import importlib.util
 from pathlib import Path
+import sys
 
+import pytest
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Profiler uses native Windows RSS counters")
 def test_stacking_profile_uses_event_milliseconds_and_prunes(tmp_path, monkeypatch):
     root = Path(__file__).resolve().parents[2]
     spec = importlib.util.spec_from_file_location(

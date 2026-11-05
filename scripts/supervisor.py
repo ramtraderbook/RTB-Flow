@@ -173,19 +173,19 @@ if BACKEND_COLD_START_WAIT_S < BACKEND_STARTUP_WAIT_S:
     BACKEND_COLD_START_WAIT_S = BACKEND_STARTUP_WAIT_S
 
 
-# ── Backend RSS proactive recycle (fixes A — heap-leak safety net) ────────────
-# The backend heap leaks (~430MB → several GB over hours), degrading the hot path
-# and eventually crashing/OOMing. Until the leak's root cause is profiled, recycle
-# the backend GRACEFULLY once its RSS crosses BACKEND_RSS_RECYCLE_MB — while it is
-# still RESPONSIVE, so the flush+restart is clean (not the forced-recycle path).
-# Default 2500 MB sits below the graceful-restart-abort onset observed in the 12h
-# run (~2.85-3.05GB, where the backend was too degraded to flush cleanly); at the
-# observed ~1GB/h growth the 30s health-check cadence catches the crossing well
-# before that point. rss_recycle restarts DO count toward the shared 3-in-10min
-# cooldown (any restart = churn), but the uptime grace (>= cooldown window) keeps
-# routine recycles from self-tripping it. Process-env tunable:
-# BACKEND_RSS_RECYCLE_MB=0 disables it; BACKEND_RSS_RECYCLE_MIN_UPTIME_S is a grace
-# so a just-(re)started backend that hasn't leaked yet is never cycled.
+# ── Backend RSS proactive recycle (defense in depth) ─────────────────────────
+# Historical growth (~430MB to several GB) was profiled: L2 whole-day parquet
+# RMW and raw-trade retention were replaced by shards and O(1) aggregates.
+# HF still rewrites its daily file; its allocation cost is a separate follow-up.
+# See docs/archive/SUPERVISOR_12H_HEALTH_REPORT.md for the original evidence;
+# those measurements are NOT evidence of a current leak. Keep this safety net
+# for unexpected pressure, with cooperative-stop confirmation before restart.
+# Default 2500 MB is retained from the historical pre-fix operating envelope.
+# RSS growth/recycles warrant attribution (including native allocation peaks),
+# not an assumption that either old root cause has returned. Recycles count
+# toward the shared 3-in-10min cooldown; uptime grace limits restart churn.
+# Process-env tunable: BACKEND_RSS_RECYCLE_MB=0 disables this safety net;
+# BACKEND_RSS_RECYCLE_MIN_UPTIME_S protects a newly started backend.
 BACKEND_RSS_RECYCLE_MB = _env_nonneg_int("BACKEND_RSS_RECYCLE_MB", 2500)
 BACKEND_RSS_RECYCLE_MIN_UPTIME_S = _env_nonneg_int("BACKEND_RSS_RECYCLE_MIN_UPTIME_S", 1800)
 RECORDER_RETRY_COUNT = 3     # intentos para iniciar el recorder
@@ -4275,12 +4275,13 @@ def _get_process_rss_mb(pid: int) -> float | None:
 
 
 def _maybe_rss_recycle(state: dict) -> bool:
-    """Proactively recycle a healthy-but-bloated backend before its heap leak
-    degrades the hot path or crashes it (fixes A — safety net). Returns True if a
-    recycle was performed (the caller should ``continue`` the loop). No-op when
-    disabled (threshold 0), when the backend is too young (uptime grace), or when
-    RSS can't be measured. Runs only in the HEALTHY branch, so confirm_stop can
-    flush cleanly and the graceful restart succeeds without a forced recycle."""
+    """Attempt cooperative recycling under high RSS (defense in depth).
+
+    Returns True after a completed recycle; the caller should then continue.
+    No-op when disabled, below uptime grace, or RSS cannot be measured. Runs
+    only in the HEALTHY branch; restart still requires stop confirmation.
+    High RSS alone does not establish an ongoing retained-object leak.
+    """
     if BACKEND_RSS_RECYCLE_MB <= 0:
         return False
     backend_pid = state.get("backend_pid")
@@ -5331,8 +5332,8 @@ def cmd_status() -> None:
             "(posible pérdida de buffer)"
         )
 
-    # RSS recycle (fixes A) — graceful, no data loss. A RISING count is the
-    # operator's signal that the underlying heap leak is still present.
+    # A rising recycle count warrants memory investigation; it does not prove
+    # that the historical leak returned or establish end-to-end losslessness.
     rss_recycle_at = state.get("last_rss_recycle_at")
     if rss_recycle_at:
         rss_count = state.get("rss_recycle_count", 0)
