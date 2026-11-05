@@ -3,7 +3,7 @@
 
 Comandos:
   start           Inicia grabación (requiere backend activo)
-  status          Muestra estado y datos acumulados
+  status          Muestra estado y datos acumulados (no inicializado: exit 1)
   clean --before  Elimina archivos Parquet anteriores a una fecha
 
 Uso:
@@ -18,6 +18,11 @@ import io
 import signal
 import sys
 import time
+
+try:
+    from scripts.recorder_status import uninitialized_recorder_status
+except ModuleNotFoundError:  # Ejecución directa: python scripts/<comando>.py
+    from recorder_status import uninitialized_recorder_status
 
 # Forzar UTF-8 en stdout/stderr para Windows (evita UnicodeEncodeError con cp1252)
 if sys.stdout.encoding and sys.stdout.encoding.lower() != "utf-8":
@@ -38,6 +43,14 @@ SEPARATOR = "═" * 44
 def _get(path: str) -> dict:
     try:
         r = requests.get(f"{BASE_URL}{path}", timeout=15)
+        if r.status_code == 503:
+            try:
+                body = r.json()
+            except ValueError:
+                body = None
+            if uninitialized_recorder_status(path, r.status_code, body) is not None:
+                print("Estado: NO INICIALIZADO (DepthHFRecorder)")
+                sys.exit(1)  # Conserva el exit code HTTP de versiones anteriores.
         r.raise_for_status()
         return r.json()
     except requests.ConnectionError:
@@ -258,7 +271,7 @@ def main() -> None:
     subparsers = parser.add_subparsers(dest="command", required=True)
 
     subparsers.add_parser("start", help="Inicia grabación (Ctrl+C para detener)")
-    subparsers.add_parser("status", help="Muestra estado y datos acumulados")
+    subparsers.add_parser("status", help="Muestra estado y datos acumulados; no inicializado: exit 1")
 
     clean_parser = subparsers.add_parser("clean", help="Elimina archivos anteriores a una fecha")
     clean_parser.add_argument(

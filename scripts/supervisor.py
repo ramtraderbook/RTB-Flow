@@ -40,6 +40,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Literal
 
+try:
+    from scripts.recorder_status import uninitialized_recorder_status
+except ModuleNotFoundError:  # Ejecución directa: python scripts/<comando>.py
+    from recorder_status import uninitialized_recorder_status
+
 # ── Forzar UTF-8 en stdout/stderr (Windows) ────────────────────────────────
 if sys.stdout.encoding and sys.stdout.encoding.lower() != "utf-8":
     sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8", errors="replace")
@@ -3592,18 +3597,20 @@ def _wait_recorders_stop_settled(
 
     W6: un recorder NUNCA inicializado esta sesión cuenta como settled — no
     hay stop() posible en vuelo. El HFRecorder responde 503 en ese caso
-    (HTTPException, a diferencia del L2 que devuelve 200 + not_initialized);
-    sin distinguirlo de "sin respuesta", el wait quemaba el presupuesto entero
+    (detail explícito, a diferencia del L2 que devuelve 200 + not_initialized).
+    Un 503 genérico NO prueba ausencia; se exige el contrato del recorder.
+    Sin distinguir la ausencia explícita de "sin respuesta", el wait quemaba el presupuesto entero
     y se salteaba el re-ensure sin motivo. W13: refresca el heartbeat en cada
     iteración — esta espera corre dentro del path de restart que bloquea el
     loop principal.
     """
 
-    def _settled(code: int, data: dict | None) -> bool:
-        if code == 503:
-            return True  # nunca inicializado — no hay stop() que asentar
-        if data is not None and data.get("status") == "not_initialized":
-            return True  # convención del L2 (HTTP 200)
+    def _settled(path: str, code: int, data: dict | None) -> bool:
+        if uninitialized_recorder_status(path, code, data) is not None:
+            return True
+        # Una etiqueta contradictoria tampoco puede caer al path de "stopped".
+        if isinstance(data, dict) and data.get("status") == "not_initialized":
+            return False
         return _recorder_stop_settled(data if code == 200 else None)
 
     deadline = time.time() + max_wait_s
@@ -3617,7 +3624,8 @@ def _wait_recorders_stop_settled(
             "/recorder/depth-l2-raw/status", timeout=3,
             **_ind_kw(allow_indeterminate_healthy),
         )
-        if _settled(hf_code, hf) and _settled(l2_code, l2):
+        if (_settled("/recorder/depth-hf/status", hf_code, hf)
+                and _settled("/recorder/depth-l2-raw/status", l2_code, l2)):
             return True
         time.sleep(1.5)
     return False

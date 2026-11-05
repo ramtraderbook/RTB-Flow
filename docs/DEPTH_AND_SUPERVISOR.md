@@ -65,6 +65,19 @@
   - `GET /api/recorder/depth-hf/status` — estado + sesión actual + archivos en disco
   - `DELETE /api/recorder/depth-hf/clean?before=YYYY-MM-DD` — elimina archivos anteriores
 
+### Estados de los recorders y compatibilidad
+
+HF no inicializado conserva HTTP **503** y `detail="DepthHFRecorder no inicializado"`,
+con campos adicionales `status="not_initialized"`, `running=false`. L2 conserva HTTP
+**200** con esos dos campos. No se modifican los contratos de start/stop ni los gates de identidad.
+El supervisor reconoce también el `detail` exacto de versiones anteriores, pero un 503
+sin motivo explícito, un error distinto o datos contradictorios (running, buffer pendiente,
+stop_failed o writer_lock) **no** prueban ausencia ni permiten dar por asentada esa espera.
+
+La CLI muestra `Estado: NO INICIALIZADO (DepthHFRecorder)` y conserva **exit 1**;
+los fallos genéricos siguen siendo errores. El healthcheck añade el estado explícito al
+snapshot, pero conserva `HTTP 503` en `endpoint_errors`: no convierte ausencia en salud verde.
+
 ### CLI: `scripts/depth_recorder_cli.py`
 
 ```bash

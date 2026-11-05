@@ -46,6 +46,11 @@ import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 
+try:
+    from scripts.recorder_status import uninitialized_recorder_status
+except ModuleNotFoundError:  # Ejecución directa: python scripts/<comando>.py
+    from recorder_status import uninitialized_recorder_status
+
 # ── Health thresholds the backend uses to build issues[] (routes.py:157-186) ──
 TH_EVENTLOOP_LAG_MS = 5000.0
 TH_SCHEDULER_STALE_S = 10.0
@@ -136,7 +141,15 @@ def http_get_json(path: str, timeout: float = 6.0):
             body = e.read().decode("utf-8", errors="replace")[:500]
         except Exception:  # noqa: BLE001
             pass
-        return {"http": e.code, "body": body}, f"HTTP {e.code}"
+        result = {"http": e.code, "body": body}
+        try:
+            state = uninitialized_recorder_status(path, e.code, json.loads(body))
+        except (ValueError, TypeError):
+            state = None
+        if state is not None:
+            result["data"] = state
+        # El estado aclaratorio NO oculta el error HTTP del diagnóstico.
+        return result, f"HTTP {e.code}"
     except (urllib.error.URLError, TimeoutError, OSError) as e:
         return None, f"unreachable: {e}"
     except Exception as e:  # noqa: BLE001 — a torn read must never abort the snapshot

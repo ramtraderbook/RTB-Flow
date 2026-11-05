@@ -386,12 +386,28 @@ class TestSettleNotInitialized:
         def fake_get(path, timeout=3):
             polls["n"] += 1
             if "depth-hf" in path:
-                return 503, None
+                return 503, {"detail": "DepthHFRecorder no inicializado"}
             return 200, dict(SAFE_STOPPED_L2)
 
         monkeypatch.setattr("scripts.supervisor._trusted_get_with_status", fake_get)
         assert _wait_recorders_stop_settled(max_wait_s=20.0) is True
         assert polls["n"] == 2, "debe asentar en el PRIMER poll, sin quemar el presupuesto"
+
+    @pytest.mark.parametrize("code,body", [
+        (503, None),
+        (503, {"detail": "temporary overload"}),
+        (500, {"status": "not_initialized", "running": False}),
+        (200, {"status": "not_initialized", "running": True}),
+        (200, {"status": "not_initialized", "running": False, "dirty_buffer": True}),
+        (503, {"detail": "DepthHFRecorder no inicializado", "writer_lock": True}),
+    ])
+    def test_generic_or_contradictory_failure_does_not_settle(self, monkeypatch, code, body):
+        from scripts.supervisor import _wait_recorders_stop_settled
+
+        self._patch(monkeypatch)
+        monkeypatch.setattr("scripts.supervisor._trusted_get_with_status",
+                            lambda path, timeout=3: (code, body))
+        assert _wait_recorders_stop_settled(max_wait_s=3.0) is False
 
     def test_l2_not_initialized_200_counts_as_settled(self, monkeypatch):
         """La convención del L2 (HTTP 200 + status=not_initialized) también asienta."""

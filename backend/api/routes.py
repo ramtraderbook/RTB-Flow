@@ -1549,11 +1549,14 @@ async def stop_depth_hf_recorder() -> dict:
     return result
 
 
-@router.get("/recorder/depth-hf/status")
-async def get_depth_hf_recorder_status() -> dict:
-    """Estado completo del DepthHFRecorder: sesión actual + datos en disco."""
+@router.get("/recorder/depth-hf/status", response_model=dict)
+async def get_depth_hf_recorder_status() -> dict | JSONResponse:
+    """Estado HF; ausencia explícita conserva HTTP503 y detail por compatibilidad."""
     if not _app_state or not _app_state.depth_hf_recorder:
-        raise HTTPException(status_code=503, detail="DepthHFRecorder no inicializado")
+        return JSONResponse(status_code=503, content={
+            "detail": "DepthHFRecorder no inicializado",
+            "status": "not_initialized", "running": False,
+        })
     return _app_state.depth_hf_recorder.get_status()
 
 
