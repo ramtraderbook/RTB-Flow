@@ -20,8 +20,9 @@ adaptaron para seguir siendo reproducibles CONTRA el código nuevo:
       sobre una lista externa de los mismos K trades que el buffer viejo
       hubiera retenido (5 reps, mediana).
   C - memoria H3: alimenta StackingDetector.on_book_changes con un random
-      walk de precio realista y registra el crecimiento de keys y RSS (con
-      el prune, las keys ahora deben quedar acotadas).
+      walk de precio realista y registra el crecimiento de keys y RSS. Los
+      BookChange usan milisegundos del reloj simulado, no time.time(): el
+      detector poda por tiempo del evento (las keys deben quedar acotadas).
 
 Escribe CSVs bajo tmp/ (gitignored) e imprime tablas resumen. Sin WebSocket,
 sin backend vivo.
@@ -257,7 +258,8 @@ def benchmark_c(sim_hours: float = 24.0, updates_per_sec: int = 10,
                 ("EXECUTION", "REMOVED_LEVEL", "STACKING", "NEW_LEVEL", "STACKING", "NEW_LEVEL"))
             changes.append(BookChange(
                 price=price, side=side, qty_before=1.0, qty_after=1.5, qty_delta=0.5,
-                change_type=change_type, trade_volume=0.2, timestamp=time.time()))
+                change_type=change_type, trade_volume=0.2,
+                timestamp=DAY_START_MS + int(u * 1000 / updates_per_sec)))
         detector.on_book_changes(changes, {}, {})
 
         if (u + 1) % report_every == 0:
