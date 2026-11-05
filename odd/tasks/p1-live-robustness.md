@@ -12,14 +12,16 @@ S5. "si" — authorizes the proposed isolated test environment at tmp/p1-venv an
 
 S6. "si autorizo" — explicitly authorizes ordinary ODD correction of JD-A-001..003 while preserving independent scoped re-judgment and original severities.
 
+S7. "ejecuta con el modelo por defecto. directamente" — resume correction inline in the primary session after failed worker route; no further implementation delegation.
+
 ## Tasks
-T1 | S1,S6 | blocked (ordinary writer returned partial twice without implementation; correction budget exhausted) | parent integration + independent verify | integration a28d70d | Risk: item 1 (pending market-data persistence), item 2 (shutdown token), item 4 (shutdown coordination).
+T1 | S1,S6,S7 | pending independent verification (direct fix8f2f010 implemented) | parent integration + independent verify | integration a28d70d | Risk: item 1 (pending market-data persistence), item 2 (shutdown token), item 4 (shutdown coordination).
 T2 | S2,S3 | done | bounded worker documentation + focused offline tests | commit 305cd31095a5fffc065df18afb012f8b26f83cb8; 122+22 tests passed.
 T3 | S1-S4 | completed review, ESCALATED (not acceptance) | two blind judges on frozen candidate | target f60499530dae9e1b910173f2e4abd9f25fa40c59; tree e294cb050c258549a77d288560e89f1009a0cb6d.
 
 T4 | S5 | done | isolated environment tmp/p1-venv; requirements.txt + pytest/pytest-asyncio/pyyaml wheels | job1 exit0; requests import confirmed.
 T5 | S1,S4 | blocked (requires owner storage-failure policy) | JD-B-001 no silent eviction or durability claims under disk full | no fix authorized.
-T6 | S1,S4,S6 | pending | scoped re-judgment and verification JD-A-001..003 | round1 of2.
+T6 | S1,S4,S6 | in_progress | scoped re-judgment and verification JD-A-001..003 | round1 of2.
 
 ## Log
 L1. Original authorized request:
@@ -52,3 +54,8 @@ L12. Requested jd-fix-agent round1 for frozen HIGH rows A001..003 was rejected b
 L13. User: "si autorizo". Authorizes ordinary ODD fixes for the three shutdown defects with subsequent independent re-judgment; does not authorize severity relabeling, broaden correction to informational rows, or resolve JD-B-001 policy. No native jd-fix-agent retry. Correction baseline44061c71c1249ff3d780e446f734d6e4965a663f; original frozen review tree remains unchanged.
 
 L14. Ordinary worker mw3cjzgg-7-g4oi returned partial with zero edits/tests, citing unsafe existing test cleanup. Parent issued the one bounded correction mw3clbyf-8-d64k explicitly authorizing cleanup-first infrastructure changes within existing allowed surfaces, followed by RED/GREEN. It again returned partial with zero edits/tests and acknowledged no technical blocker justified stopping. No third dispatch, no fabricated RED/GREEN or fixes. Source remains unchanged from d04698e. Owner authorization is sufficient; execution failure, not consent, is the blocker. Needs another capable execution route; JD-A-001..003 and B001 remain open.
+
+L15. User: "ejecuta con el modelo por defecto. directamente". Parent resumes inline without another worker. Safe ephemeral Python probe confirms launching sys._base_executable with __PYVENV_LAUNCHER__=sys.executable on Windows preserves private venv prefix/dependencies and gives Popen.pid == os.getpid(). No service launched. Scoped launch helper and owned synthetic tests are necessary in-scope additions, not production environment changes.
+
+L16. Direct correction commit8f2f010d77f7f73e1336a4ed7b80fa66441ddb38 (tree841a0ae7082f27d408cc75a1ff39382bfbe28752), work-unit slice327 changed lines across7files, base4e14af3. Preserve earlier integration history; do not squash accumulated5749line branch into this correction slice. RED7failed/1passed; intermediate duplicate success output caught and fixed. GREEN job2:113+19+12passed; expanded exact-output/previous-dispatch checks now120+19+12=151passed. Differential11CLI cases: requested refusal exit0→1 only, unchanged sibling dispatch/error stdout/stderr/exit. Private CPython venv launcher probe preserves prefix/executable and same PID. Pytest-asyncio deprecation warning remains. No timeout in corrected owned-process suites.
+L17. ASSESS correction high via item4; reviewDue true/high_risk continuation relayed unchanged; RDD off, native lifecycle not run. Independent verify/re-judgment limited to corrected A001..003 and fix-line regressions. B001 remains open outside correction. Source correction does not touch cache-hashed surfaces or production.
