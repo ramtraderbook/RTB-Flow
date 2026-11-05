@@ -232,7 +232,9 @@ Script supervisor que mantiene el backend FastAPI, el frontend Vite y el DepthHF
   3. Espera 3s para liberar el puerto
   4. Lanza el backend vía el wrapper cooperativo `scripts/cooperative_backend.py`
      (uvicorn `backend.main:app --app-dir <ROOT_DIR> --host 0.0.0.0 --port 8000`),
-     con el token de parada cooperativa inyectado SOLO por env.
+     con el token de parada cooperativa inyectado SOLO por env. En venv Windows
+     usa el intérprete base + `__PYVENV_LAUNCHER__` para conservar el venv sin
+     redirector: el PID rastreado es el runtime real del backend.
   5. Polling esperando `healthy: true`, acotado por `BACKEND_STARTUP_WAIT_S` (default 90s) en un
      restart de régimen, o por `BACKEND_COLD_START_WAIT_S` (default 120s) en el arranque inicial.
      Ambos son env de PROCESO (ver más abajo). El loop late (`_beat`) durante la espera.
@@ -258,7 +260,10 @@ Script supervisor que mantiene el backend FastAPI, el frontend Vite y el DepthHF
   parada confirmada abortan el teardown) → verificar puerto 8000 libre → kill
   frontend (puerto 5173) → terminar o descartar el loop supervisor rastreado
   (contrato tri-estado, ver I-12). `stop` sale con
-  código 1 si no pudo probar la pertenencia del loop ni terminarlo.
+  código 1 ante cualquier rechazo o parada no confirmada, no solo por la
+  pertenencia del loop. Un Ctrl+C/SIGTERM rechazado conserva el loop activo y
+  reintenta habilitar HF/L2 con los gates de confianza existentes; no declara
+  «Supervisor detenido» ni fuerza el backend.
 
 ### Archivos generados
 | Archivo | Descripción |

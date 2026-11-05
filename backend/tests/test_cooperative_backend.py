@@ -138,8 +138,13 @@ def _launch(
     token: str | None,
     shutdown_marker: Path | None = None,
 ) -> subprocess.Popen:
+    # Sin redirector: el handle Popen posee exactamente el runtime sintético.
+    # La limpieza con kill/wait no deja un servidor descendiente sin dueño.
+    from scripts.supervisor import _backend_python_executable
+    env = _child_env(token, shutdown_marker)
+    executable = _backend_python_executable(env)
     cmd = [
-        sys.executable, "-X", "utf8", str(WRAPPER_PATH),
+        executable, "-X", "utf8", str(WRAPPER_PATH),
         "--app", f"{module_name}:app",
         "--app-dir", str(app_dir),
         "--host", "127.0.0.1",
@@ -149,7 +154,7 @@ def _launch(
     return subprocess.Popen(
         cmd,
         cwd=str(app_dir),
-        env=_child_env(token, shutdown_marker),
+        env=env,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         creationflags=CREATE_NO_WINDOW,

@@ -14,7 +14,7 @@ Uso:
   python scripts/supervisor.py start --daemon     # Background (Windows)
   python scripts/supervisor.py status             # Estado actual
   python scripts/supervisor.py log [--lines N]    # Ver log (default 50 líneas)
-  python scripts/supervisor.py stop               # Detener todo
+  python scripts/supervisor.py stop               # Detener todo (exit 1 si no se confirma)
 """
 from __future__ import annotations
 
@@ -2333,6 +2333,22 @@ def _rotate_backend_log(capture_first_crash: bool = False) -> bool:
     return captured
 
 
+def _backend_python_executable(child_env: dict[str, str]) -> str:
+    """Evita el redirector Windows sin cambiar el entorno virtual del hijo.
+
+    CPython usa __PYVENV_LAUNCHER__ para conservar sys.executable/prefix y
+    site-packages al ejecutar directamente el intérprete base. Así Popen.pid
+    identifica al runtime, no a un launcher intermedio.
+    """
+    if sys.platform == "win32" and sys.prefix != sys.base_prefix:
+        executable = getattr(sys, "_base_executable", None)
+        if not executable:
+            raise RuntimeError("No se puede lanzar el backend con identidad PID estable")
+        child_env["__PYVENV_LAUNCHER__"] = sys.executable
+        return executable
+    return sys.executable
+
+
 def _start_uvicorn(
     reason: str | None = None,
     session_restart_count: int = 0,
@@ -2423,9 +2439,10 @@ def _start_uvicorn(
     # CREATE_NO_WINDOW preservado). El wrapper replica --app-dir en su argv,
     # así que _find_rtb_backend_pids() sigue detectando la identidad del
     # proyecto (su filtro también matchea '*cooperative_backend.py*').
+    executable = _backend_python_executable(child_env)
     proc = subprocess.Popen(
         [
-            sys.executable, str(COOP_WRAPPER_PATH),
+            executable, str(COOP_WRAPPER_PATH),
             "--app", "backend.main:app",
             "--app-dir", str(ROOT_DIR),
             "--host", "0.0.0.0", "--port", "8000",
@@ -4070,7 +4087,7 @@ def _wait_for_l2_raw_recorder_stopped(
     return False
 
 
-def _graceful_shutdown(state: dict) -> None:
+def _graceful_shutdown(state: dict) -> bool:
     """Flush del recorder → parada cooperativa del backend → kill frontend.
 
     CS-02b: el backend se detiene PRIMERO y SOLO por vía cooperativa (con
@@ -4082,7 +4099,7 @@ def _graceful_shutdown(state: dict) -> None:
         logger.error(
             "confirm_stop no confirmó un estado seguro del recorder — abortando teardown destructivo para evitar pérdida del buffer DepthHF"
         )
-        return
+        return False
 
     # CS-02b: backend PRIMERO y SOLO por vía cooperativa — el frontend nunca
     # se detiene antes de un backend vivo sin parada limpia. Si la parada
@@ -4105,7 +4122,7 @@ def _graceful_shutdown(state: dict) -> None:
                 "el estado del supervisor se preserva.",
                 backend_pid,
             )
-            return
+            return False
     elif tracked_outcome == "foreign":
         logger.warning(
             "PID rastreado %d sigue vivo pero NO pertenece a este proyecto "
@@ -4125,7 +4142,7 @@ def _graceful_shutdown(state: dict) -> None:
             "(posible writer vivo). Reintentar cuando la sonda se recupere.",
             backend_pid,
         )
-        return
+        return False
     # B1: gate final TRI-STATE. El viejo wrapper ``_get_pid_from_port``
     # colapsaba un probe indeterminado (incl. TCP conectado + netstat fallido)
     # en None="libre" y dejaba proseguir el teardown destructivo sobre un
@@ -4139,7 +4156,7 @@ def _graceful_shutdown(state: dict) -> None:
             "estado del supervisor se preserva. Reintentar cuando la sonda del "
             "puerto se recupere."
         )
-        return
+        return False
     if port_probe.state == "occupied":
         # CS-02b hardening (F3): ocupado tras el apagado del backend → abortar
         # ANTES del teardown destructivo: el frontend NO se toca y el estado
@@ -4154,7 +4171,7 @@ def _graceful_shutdown(state: dict) -> None:
             "requerida (identificar/liberar el ocupante del puerto).",
             port_probe.pid,
         )
-        return
+        return False
 
     # CS-02b hardening (F3): huérfanos del proyecto ANTES del teardown global —
     # un huérfano inparable aborta todo el teardown (fail-closed).
@@ -4168,7 +4185,7 @@ def _graceful_shutdown(state: dict) -> None:
             "estado del supervisor se preserva. Intervención del operador requerida.",
             remaining_orphans,
         )
-        return
+        return False
 
     # Kill frontend
     fe_pid = state.get("frontend_pid")
@@ -4226,6 +4243,7 @@ def _graceful_shutdown(state: dict) -> None:
                 handle.close()
             except Exception:
                 pass
+    return True
 
 
 def _get_process_rss_mb(pid: int) -> float | None:
@@ -4589,7 +4607,20 @@ def _run_supervisor_loop() -> None:
     _save_state(state)
 
     # ── Bucle principal ──
-    while not _stop_flag:
+    while True:
+        if _stop_flag:
+            logger.info("Iniciando apagado limpio...")
+            state = _load_state()
+            if _graceful_shutdown(state):
+                logger.info("Supervisor detenido.")
+                return
+            # El pedido falló: no abandonar un stack vivo sin supervisión.
+            # Los helpers de recorder conservan sus gates de confianza.
+            _stop_flag = False
+            logger.error("Apagado rechazado — se reanuda la supervisión.")
+            _ensure_recorder(state)
+            _ensure_l2_raw_recorder(state)
+
         # Dormir en fragmentos de 1s para responder rápido a Ctrl+C
         for _ in range(HEALTH_INTERVAL_S):
             if _stop_flag:
@@ -4597,7 +4628,7 @@ def _run_supervisor_loop() -> None:
             time.sleep(1)
 
         if _stop_flag:
-            break
+            continue
 
         state = _load_state()
 
@@ -4986,12 +5017,6 @@ def _run_supervisor_loop() -> None:
                 logger.error("Reinicio del backend fallido — se reintentará en el siguiente ciclo")
                 _save_state(state)
 
-    # Apagado limpio
-    logger.info("Iniciando apagado limpio...")
-    state = _load_state()
-    _graceful_shutdown(state)
-    logger.info("Supervisor detenido.")
-
 
 # ── CLI Commands ─────────────────────────────────────────────────────────────
 def cmd_start(daemon: bool) -> None:
@@ -5330,7 +5355,7 @@ def cmd_log(lines: int) -> None:
     sys.stdout.write("".join(tail))
 
 
-def cmd_stop(force: bool = False) -> None:
+def cmd_stop(force: bool = False) -> int:
     _print_startup_clamp_warnings()  # C8: surface any buffered budget-clamp warnings
     state = _load_state()
     print("Deteniendo RTB-Flow...")
@@ -5366,7 +5391,7 @@ def cmd_stop(force: bool = False) -> None:
             print("     un backend del proyecto vivo. Fail-closed: NO se flushea, NO se detiene")
             print("     nada (backend/frontend/supervisor) y NO se limpia el estado.")
             print("     Reintentá 'stop' cuando el probe se recupere (ver logs/supervisor.log).")
-            return
+            return 1
 
     # G9: an untrusted occupant on port 8000 (a foreign/non-project PID) means
     # this run has ZERO flush confidence for the whole project — not just for
@@ -5416,7 +5441,7 @@ def cmd_stop(force: bool = False) -> None:
             if not stopped_safely:
                 print("  ⚠️  HFRecorder quedó en estado inseguro o no confirmó parada limpia.")
                 print("     Abortando shutdown manual antes de terminar backend/frontend/supervisor.")
-                return
+                return 1
 
         print("  Flusheando L2RawRecorder (puede tardar hasta 30s)...")
         l2_code, l2_body = _trusted_post(
@@ -5455,7 +5480,7 @@ def cmd_stop(force: bool = False) -> None:
             if not l2_stopped_safely:
                 print("  ⚠️  L2RawRecorder quedó en estado inseguro o no confirmó parada limpia.")
                 print("     Abortando shutdown manual antes de terminar backend/frontend/supervisor.")
-                return
+                return 1
     else:
         if occupant is not None:
             print(f"  ⚠️  Puerto 8000 ocupado por PID {occupant} que NO pertenece al proyecto.")
@@ -5487,7 +5512,7 @@ def cmd_stop(force: bool = False) -> None:
             print(f"  ⚠️  Backend (PID {backend_pid}) NO terminó por vía cooperativa ({result}).")
             print("     Fail-closed: no se mata ningún proceso y NO se detiene frontend/supervisor.")
             print("     Intervención del operador requerida (ver logs/supervisor.log).")
-            return
+            return 1
     elif tracked_outcome == "foreign":
         print(f"  ⚠️  PID rastreado {backend_pid} sigue vivo pero NO pertenece al proyecto.")
         print(f"     Referencia limpiada — no se mató el proceso.")
@@ -5501,7 +5526,7 @@ def cmd_stop(force: bool = False) -> None:
         print("     y el PID posiblemente sigue vivo (sonda de identidad degradada).")
         print("     Fail-closed: NO se detiene frontend/supervisor y NO se limpia el estado.")
         print("     Reintentá 'stop' cuando la sonda se recupere (ver logs/supervisor.log).")
-        return
+        return 1
     if (occupant and occupant not in handled_backends and occupant != backend_pid
             and _pid_liveness(occupant) is not False):
         if _is_pid_trusted_backend(occupant):
@@ -5512,7 +5537,7 @@ def cmd_stop(force: bool = False) -> None:
             else:
                 print(f"  ⚠️  Ocupante del puerto 8000 (PID {occupant}) NO terminó por vía cooperativa ({result}).")
                 print("     Fail-closed: no se mata ningún proceso y NO se detiene frontend/supervisor.")
-                return
+                return 1
         else:
             print(f"  ⚠️  Puerto 8000 ocupado por PID {occupant} que NO pertenece al proyecto.")
             print(f"     Liberá el puerto manualmente antes de arrancar de nuevo.")
@@ -5569,18 +5594,18 @@ def cmd_stop(force: bool = False) -> None:
         print("  ⚠️  Puerto 8000: probe final INDETERMINADO tras las paradas cooperativas (sonda degradada).")
         print("     Fail-closed: NO se detiene frontend/supervisor y NO se limpia el estado.")
         print("     Reintentá 'stop' cuando la sonda del puerto se recupere (ver logs/supervisor.log).")
-        return
+        return 1
     if final_port_probe.state == "occupied":
         print(f"  ⚠️  Puerto 8000 sigue ocupado por PID {final_port_probe.pid} tras las paradas cooperativas.")
         print("     Fail-closed: NO se detiene frontend/supervisor y NO se limpia el estado.")
         print("     Intervención del operador requerida (identificar/liberar el ocupante del puerto 8000).")
-        return
+        return 1
     if unconfirmed_orphans:
         pids_str = ", ".join(str(p) for p in unconfirmed_orphans)
         print(f"  ⚠️  Backend(s) huérfano(s) {pids_str} sin parada cooperativa confirmada.")
         print("     Fail-closed: NO se detiene frontend/supervisor y NO se limpia el estado.")
         print("     Intervención del operador requerida (ver logs/supervisor.log).")
-        return
+        return 1
 
     # Kill frontend
     fe_pid = state.get("frontend_pid")
@@ -5722,7 +5747,6 @@ def cmd_stop(force: bool = False) -> None:
 
     if supervisor_disowned:
         print("  ℹ️  Referencia de supervisor descartada (PID reutilizado por otro proceso, sin loop propio vivo).")
-    print("Todo detenido.")
 
     if supervisor_still_alive:
         print("  ⚠️  El loop del supervisor sigue vivo — el estado rastreado se preservó.")
@@ -5730,6 +5754,8 @@ def cmd_stop(force: bool = False) -> None:
         # (and to any wrapping script), AFTER state was saved and the summary
         # printed so nothing is skipped.
         sys.exit(1)
+    print("Todo detenido.")
+    return 0
 
 
 # ── Entry point ───────────────────────────────────────────────────────────────
@@ -5752,7 +5778,7 @@ def main() -> None:
     log_p = sub.add_parser("log", help="Ver las últimas N líneas del log")
     log_p.add_argument("--lines", type=int, default=50, metavar="N")
 
-    stop_p = sub.add_parser("stop", help="Detener todo: flush recorder + frontend + backend + supervisor")
+    stop_p = sub.add_parser("stop", help="Detener todo: exit 0 confirmado, exit 1 si se rechaza o no se confirma")
     stop_p.add_argument(
         "--force", action="store_true",
         help="NUNCA fuerza la parada del backend (esa vía es SOLO cooperativa): "
@@ -5793,7 +5819,7 @@ def main() -> None:
     elif args.command == "log":
         cmd_log(lines=args.lines)
     elif args.command == "stop":
-        cmd_stop(force=getattr(args, "force", False))
+        raise SystemExit(cmd_stop(force=getattr(args, "force", False)))
     elif args.command == "clear-l2-marker":
         cmd_clear_l2_marker(force=getattr(args, "force", False))
     elif args.command == "clear-hf-marker":

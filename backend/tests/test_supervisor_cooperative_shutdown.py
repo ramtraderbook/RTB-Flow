@@ -119,7 +119,10 @@ class TestWrapperLaunch:
     def test_start_uvicorn_uses_cooperative_wrapper_argv(self, monkeypatch, tmp_path):
         popen, _state, _banner = self._launch(monkeypatch, tmp_path)
         argv = popen["argv"]
-        assert argv[0] == sys.executable
+        expected = sys._base_executable if sys.platform == "win32" and sys.prefix != sys.base_prefix else sys.executable
+        assert argv[0] == expected
+        if expected != sys.executable:
+            assert popen["env"]["__PYVENV_LAUNCHER__"] == sys.executable
         assert argv[1] == str(sup.COOP_WRAPPER_PATH)
         assert "--app backend.main:app".split() in [argv[i: i + 2] for i in range(len(argv) - 1)]
         assert argv[argv.index("--app-dir") + 1] == str(sup.ROOT_DIR)

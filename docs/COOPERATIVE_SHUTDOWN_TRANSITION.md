@@ -47,6 +47,10 @@ verificado precede a cualquier parada. Recuperación requiere una decisión sepa
 
 - Una vez instalada esta versión, el backend se lanza vía `scripts/cooperative_backend.py`
   (wrapper de Uvicorn); el proceso viejo aún activo NO usa ese wrapper.
+  En un venv Windows se invoca el intérprete base de CPython con
+  `__PYVENV_LAUNCHER__` apuntando al ejecutable del venv: conserva dependencias y
+  `sys.prefix`, pero evita el redirector intermedio. El PID de `Popen` es el
+  runtime que recibe el pedido y escribe el recibo; no se confunde con su padre.
 - **Única vía de parada: cooperativa.** El supervisor escribe un pedido atómico
   `stop-<pid>.json` (`{"token": ...}`) en `logs/cooperative_control/` (local al worktree); el
   token viaja por env (`RTB_BACKEND_STOP_TOKEN`, aleatorio por lanzamiento, jamás en argv ni
@@ -67,6 +71,13 @@ verificado precede a cualquier parada. Recuperación requiere una decisión sepa
   Un recibo por sí solo NO prueba que el proceso ya salió.
 - El supervisor solo acepta **"clean"** = recibo matching **Y** exit del PID **probado**
   (sonda tri-estado: una liveness indeterminada jamás colapsa a "exited"/"clean" ⇒ timeout).
+- `supervisor.py stop` retorna **0** cuando confirma el teardown y **1** cuando
+  lo rechaza o no puede confirmarlo (incluye identidad incierta, recorder inseguro,
+  timeout cooperativo, puerto residual y huérfanos sin confirmar). No imprime
+  «Todo detenido» si el supervisor sigue vivo. `--force` no cambia estas garantías.
+- Si un Ctrl+C/SIGTERM no logra el teardown, el loop **continúa supervisando**;
+  intenta rearmar HF/L2 mediante los helpers existentes y sus gates de confianza.
+  Otro pedido de parada es necesario; no hay force-kill automático del backend.
 - Timeout acotado: `RTB_COOP_STOP_TIMEOUT_S` (default 30 s, env de PROCESO, debe ser float
   positivo finito). Vencido el timeout ⇒ fail-closed, sin segundo intento automático.
 
