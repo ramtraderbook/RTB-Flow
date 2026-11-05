@@ -479,7 +479,7 @@ class TestDeferredStartupOrphanSweep:
         )
         monkeypatch.setattr("scripts.supervisor._ensure_recorder", lambda s, **kw: True)
         monkeypatch.setattr("scripts.supervisor._ensure_l2_raw_recorder", lambda s, **kw: True)
-        monkeypatch.setattr("scripts.supervisor._graceful_shutdown", lambda s: None)
+        monkeypatch.setattr("scripts.supervisor._graceful_shutdown", lambda s: True)
         monkeypatch.setattr("scripts.supervisor.HEALTH_INTERVAL_S", 1)
         monkeypatch.setattr("scripts.supervisor.time.sleep", lambda s: None)
 

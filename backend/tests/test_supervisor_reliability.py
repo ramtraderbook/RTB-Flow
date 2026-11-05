@@ -1390,7 +1390,7 @@ class TestNoResponseBackoff:
             lambda current: setattr(supervisor, "_stop_flag", True),
         )
         monkeypatch.setattr("scripts.supervisor._ensure_recorder", lambda current: True)
-        monkeypatch.setattr("scripts.supervisor._graceful_shutdown", lambda current: None)
+        monkeypatch.setattr("scripts.supervisor._graceful_shutdown", lambda current: True)
         monkeypatch.setattr("scripts.supervisor.time.sleep", lambda seconds: None)
 
         supervisor._stop_flag = False
@@ -1460,7 +1460,7 @@ class TestNoResponseBackoff:
         monkeypatch.setattr("scripts.supervisor._start_uvicorn", lambda *a, **k: (_ for _ in ()).throw(AssertionError("must not start uvicorn")))
         monkeypatch.setattr("scripts.supervisor._ensure_frontend", lambda current: None)
         monkeypatch.setattr("scripts.supervisor._ensure_recorder", lambda current: True)
-        monkeypatch.setattr("scripts.supervisor._graceful_shutdown", lambda current: None)
+        monkeypatch.setattr("scripts.supervisor._graceful_shutdown", lambda current: True)
         monkeypatch.setattr("scripts.supervisor.HEALTH_INTERVAL_S", 1)
         monkeypatch.setattr("scripts.supervisor.STATUS_LOG_INTERVAL_S", 0)
         monkeypatch.setattr("scripts.supervisor._log_periodic_status", lambda current: setattr(supervisor, "_stop_flag", True))
@@ -1535,7 +1535,7 @@ class TestNoResponseBackoff:
         monkeypatch.setattr("scripts.supervisor._restart_backend", fake_restart)
         monkeypatch.setattr("scripts.supervisor._ensure_frontend", lambda current: None)
         monkeypatch.setattr("scripts.supervisor._ensure_recorder", lambda current: True)
-        monkeypatch.setattr("scripts.supervisor._graceful_shutdown", lambda current: None)
+        monkeypatch.setattr("scripts.supervisor._graceful_shutdown", lambda current: True)
         monkeypatch.setattr("scripts.supervisor.HEALTH_INTERVAL_S", 1)
         monkeypatch.setattr("scripts.supervisor.time.sleep", lambda seconds: None)
 
@@ -1609,7 +1609,7 @@ class TestNoResponseBackoff:
         monkeypatch.setattr("scripts.supervisor._ensure_frontend", lambda current: None)
         monkeypatch.setattr("scripts.supervisor._ensure_recorder", lambda current: True)
         monkeypatch.setattr("scripts.supervisor._ensure_l2_raw_recorder", lambda current: True)
-        monkeypatch.setattr("scripts.supervisor._graceful_shutdown", lambda current: None)
+        monkeypatch.setattr("scripts.supervisor._graceful_shutdown", lambda current: True)
         monkeypatch.setattr("scripts.supervisor.HEALTH_INTERVAL_S", 1)
         monkeypatch.setattr("scripts.supervisor.time.sleep", lambda seconds: None)
 
@@ -1674,7 +1674,7 @@ class TestNoResponseBackoff:
         monkeypatch.setattr("scripts.supervisor._ensure_frontend", lambda current: None)
         monkeypatch.setattr("scripts.supervisor._ensure_recorder", lambda current: True)
         monkeypatch.setattr("scripts.supervisor._ensure_l2_raw_recorder", lambda current: True)
-        monkeypatch.setattr("scripts.supervisor._graceful_shutdown", lambda current: None)
+        monkeypatch.setattr("scripts.supervisor._graceful_shutdown", lambda current: True)
         monkeypatch.setattr("scripts.supervisor.HEALTH_INTERVAL_S", 1)
         monkeypatch.setattr("scripts.supervisor.time.sleep", lambda seconds: None)
 
@@ -1737,7 +1737,7 @@ class TestNoResponseBackoff:
         monkeypatch.setattr("scripts.supervisor._restart_backend", fake_restart)
         monkeypatch.setattr("scripts.supervisor._ensure_frontend", lambda current: None)
         monkeypatch.setattr("scripts.supervisor._ensure_recorder", lambda current: True)
-        monkeypatch.setattr("scripts.supervisor._graceful_shutdown", lambda current: None)
+        monkeypatch.setattr("scripts.supervisor._graceful_shutdown", lambda current: True)
         monkeypatch.setattr("scripts.supervisor.HEALTH_INTERVAL_S", 1)
         monkeypatch.setattr("scripts.supervisor.time.sleep", lambda seconds: None)
 
@@ -2156,7 +2156,7 @@ class TestL2RawRecorderWarmupAutoStart:
             "scripts.supervisor._ensure_frontend",
             lambda current: setattr(supervisor, "_stop_flag", True),
         )
-        monkeypatch.setattr("scripts.supervisor._graceful_shutdown", lambda current: None)
+        monkeypatch.setattr("scripts.supervisor._graceful_shutdown", lambda current: True)
         monkeypatch.setattr("scripts.supervisor.time.sleep", lambda seconds: None)
 
         supervisor._stop_flag = False
@@ -2242,7 +2242,7 @@ class TestL2RawRecorderRestartOnDeath:
         monkeypatch.setattr("scripts.supervisor._ensure_recorder", fake_ensure_hf)
         monkeypatch.setattr("scripts.supervisor._ensure_l2_raw_recorder", fake_ensure_l2)
         monkeypatch.setattr("scripts.supervisor._ensure_frontend", mark_post_startup)
-        monkeypatch.setattr("scripts.supervisor._graceful_shutdown", lambda current: None)
+        monkeypatch.setattr("scripts.supervisor._graceful_shutdown", lambda current: True)
         monkeypatch.setattr("scripts.supervisor.HEALTH_INTERVAL_S", 1)
         monkeypatch.setattr("scripts.supervisor.L2_RECORDER_RESTART_CONSECUTIVE_FAILS", 2)
         monkeypatch.setattr("scripts.supervisor.time.sleep", lambda seconds: None)
@@ -2301,7 +2301,7 @@ class TestL2RawRecorderRestartOnDeath:
         monkeypatch.setattr("scripts.supervisor._ensure_recorder", lambda current: True)
         monkeypatch.setattr("scripts.supervisor._ensure_l2_raw_recorder", fake_ensure_l2)
         monkeypatch.setattr("scripts.supervisor._ensure_frontend", mark_post_startup)
-        monkeypatch.setattr("scripts.supervisor._graceful_shutdown", lambda current: None)
+        monkeypatch.setattr("scripts.supervisor._graceful_shutdown", lambda current: True)
         monkeypatch.setattr("scripts.supervisor.HEALTH_INTERVAL_S", 1)
         monkeypatch.setattr("scripts.supervisor.STATUS_LOG_INTERVAL_S", 0)
         monkeypatch.setattr("scripts.supervisor._log_periodic_status", stop_after_first_cycle)
@@ -3396,7 +3396,7 @@ class TestTrustBeforeHealthQuery:
         monkeypatch.setattr("scripts.supervisor._start_uvicorn", lambda *a, **k: (_ for _ in ()).throw(AssertionError("must not start uvicorn")))
         monkeypatch.setattr("scripts.supervisor._ensure_frontend", lambda current: setattr(supervisor, "_stop_flag", True))
         monkeypatch.setattr("scripts.supervisor._ensure_recorder", lambda current: (_ for _ in ()).throw(AssertionError("must not touch recorder")))
-        monkeypatch.setattr("scripts.supervisor._graceful_shutdown", lambda current: None)
+        monkeypatch.setattr("scripts.supervisor._graceful_shutdown", lambda current: True)
         monkeypatch.setattr("scripts.supervisor.time.sleep", lambda seconds: None)
 
         supervisor._stop_flag = False
@@ -3453,7 +3453,7 @@ class TestTrustBeforeHealthQuery:
         monkeypatch.setattr("scripts.supervisor._restart_backend", lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("must not restart")))
         monkeypatch.setattr("scripts.supervisor._ensure_frontend", lambda current: None)
         monkeypatch.setattr("scripts.supervisor._ensure_recorder", lambda current: True)
-        monkeypatch.setattr("scripts.supervisor._graceful_shutdown", lambda current: None)
+        monkeypatch.setattr("scripts.supervisor._graceful_shutdown", lambda current: True)
         monkeypatch.setattr("scripts.supervisor.HEALTH_INTERVAL_S", 1)
         monkeypatch.setattr("scripts.supervisor.STATUS_LOG_INTERVAL_S", 0)
         monkeypatch.setattr("scripts.supervisor._log_periodic_status", lambda current: setattr(supervisor, "_stop_flag", True))
