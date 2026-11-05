@@ -32,6 +32,7 @@ ALL_COLS = (
     + _ASK_PRICE_COLS + _ASK_QTY_COLS
 )
 WRITER_MARKER_CORRUPT_GRACE_S = 5.0
+HF_WRITE_BATCH_ROWS = 4096
 
 
 class DepthHFRecorder:
@@ -361,6 +362,75 @@ class DepthHFRecorder:
         finally:
             self._inflight_executor_futures.discard(future)
 
+    def _try_streaming_append(self, path: str, new_df: pd.DataFrame) -> bool:
+        """Reescribe por bloques solo el append ordenado y compatible.
+
+        False delega al merge/recovery original. Los errores de escritura
+        se propagan: no se confunden con corrupción del archivo existente.
+        Conserva el archivo diario; reduce copias en RAM, no el I/O diario.
+        """
+        import tempfile
+
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+
+        new_timestamps = new_df["timestamp"]
+        if not (new_timestamps.is_monotonic_increasing and new_timestamps.is_unique):
+            return False
+        incoming = pa.Table.from_pandas(new_df, preserve_index=False)
+        try:
+            reader = pq.ParquetFile(path)
+        except Exception:
+            return False  # El path original decide recovery sin pisar el archivo.
+
+        tmp = None
+        try:
+            with reader:
+                # Incluye metadata pandas: variantes antiguas conservan su merge.
+                if not reader.schema_arrow.equals(incoming.schema, check_metadata=True):
+                    return False
+                fd, tmp = tempfile.mkstemp(suffix=".parquet", dir=self._depth_dir)
+                os.close(fd)
+                with pq.ParquetWriter(tmp, incoming.schema, compression="snappy") as writer:
+                    batches = iter(reader.iter_batches(
+                        batch_size=HF_WRITE_BATCH_ROWS, use_threads=False,
+                    ))
+                    previous_timestamp = None
+                    first_incoming = int(new_timestamps.iloc[0])
+                    while True:
+                        try:
+                            batch = next(batches)
+                        except StopIteration:
+                            break
+                        except Exception:
+                            return False  # Lectura fallida, no escritura fallida.
+                        if not batch.num_rows:
+                            continue
+                        timestamps = batch.column(0)
+                        if timestamps.null_count:
+                            return False
+                        values = timestamps.to_numpy(zero_copy_only=False)
+                        if ((values[1:] <= values[:-1]).any()
+                                or (previous_timestamp is not None
+                                    and int(values[0]) <= previous_timestamp)
+                                or int(values[-1]) >= first_incoming):
+                            return False
+                        previous_timestamp = int(values[-1])
+                        writer.write_batch(batch)
+                    writer.write_table(incoming)
+            # Cerrar reader Y writer antes del replace (también en Windows).
+            os.replace(tmp, path)
+            logger.debug("DepthHFRecorder: append por bloques en %s", path)
+            return True
+        finally:
+            if tmp is not None:
+                try:
+                    os.remove(tmp)
+                except FileNotFoundError:
+                    pass
+                except OSError:
+                    logger.warning("DepthHFRecorder: no se pudo limpiar temporal %s", tmp)
+
     def _write_parquet(self, rows: list[dict]) -> None:
         """Escribe/append filas a los archivos Parquet diarios.
 
@@ -391,6 +461,8 @@ class DepthHFRecorder:
             new_df = pd.DataFrame(date_rows, columns=ALL_COLS).astype(dtype_map)
 
             if os.path.exists(path):
+                if self._try_streaming_append(path, new_df):
+                    continue
                 try:
                     existing = pd.read_parquet(path)
                     combined = pd.concat([existing, new_df], ignore_index=True)

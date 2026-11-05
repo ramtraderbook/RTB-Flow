@@ -32,7 +32,17 @@
 - **Formato:** 82 columnas planas:
   `timestamp(int64 ms), mark_price(float64), bid_price_0..19, bid_qty_0..19, ask_price_0..19, ask_qty_0..19`
 - **Buffer:** 3.600 registros en memoria (1h) → flush non-blocking via `asyncio.run_in_executor`
-- **Append:** si el archivo del día ya existe, hace concat + deduplicación por timestamp
+- **Append compatible:** conserva el archivo diario y sus 82 columnas. Si el schema
+  (incluida metadata pandas) coincide y los timestamps existentes/nuevos son estrictamente
+  crecientes y sin solapamiento, reescribe el histórico por bloques de hasta 4.096 filas,
+  sin materializar el DataFrame completo del día. Cierra reader/writer antes del replace.
+  Duplicados, desorden o diferencias de schema conservan el merge pandas original:
+  concat + deduplicación por timestamp (gana la primera fila existente) + ordenamiento.
+  Un archivo nuevo conserva el comportamiento previo, sin normalización adicional.
+  Esto reduce copias en memoria en el caso habitual; **no elimina el I/O de reescribir
+  el día ni convierte HF a shards**. Los buffers internos del codec también consumen memoria.
+  Un error de escritura/replace conserva el original y el buffer pendiente; un fallo
+  de lectura vuelve al camino original de merge/recovery. No modifica locks ni cancelación.
 - **Single-writer safety:** Usa un marker atómico (`depth_snapshots/.writer_lock`) creado
   con `os.O_CREAT | os.O_EXCL`. Solo una instancia puede grabar al mismo directorio.
   El marker contiene PID + timestamp de inicio. Se libera en `stop()` ordenado.
