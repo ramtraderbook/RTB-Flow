@@ -83,6 +83,32 @@ verificado precede a cualquier parada. Recuperación requiere una decisión sepa
 
 ---
 
+### Captura SQLite acotada de órdenes agresivas
+
+- El buffer de órdenes agresivas pendientes admite **10.000 registros** por
+  defecto. El límite es por cantidad, no por segundos; se aplica también si el
+  flush se atrasa sin devolver error. No se cambia la configuración del cache.
+- Al alcanzar el límite, **solo se pausa la admisión de nuevas filas históricas
+  para SQLite**. Los pendientes ya aceptados quedan intactos. El feed de Binance,
+  indicadores, precios, resumen y lista live siguen procesando todos los trades.
+  Esto no detiene bots ni cambia sus decisiones.
+- `GET /api/aggressive-orders` añade `capture`: `pending`, `pending_limit`,
+  `paused`, `skipped_total`, `gap_count`, `last_gap_start_timestamp` y
+  `last_skipped_timestamp` (timestamps del exchange). `paused` indica falta
+  de capacidad; `skipped_total > 0` prueba un hueco de filas históricas.
+  Solo cuentan las órdenes LARGE/WHALE que eran elegibles para persistencia.
+- El primer registro no capturado abre un hueco y emite ERROR, no un log por
+  trade. Un ack tras persistencia confirmada libera capacidad y emite WARNING
+  de reanudación. Los contadores y la última ventana permanecen visibles.
+- El retry periódico conserva su intervalo de 10 s. Un fallo/cancelación no
+  acknowledgea ni descarta pendientes. La parada final mantiene el contrato:
+  fallo de persistencia ⇒ sin recibo limpio. No hay force-kill nuevo.
+- **Límites honestos:** los registros no admitidos durante la pausa no se
+  reconstruyen; pendientes y metadata de huecos son volátiles, por instancia,
+  y se pierden si muere el proceso. Se conserva la semántica at-least-once,
+  no exactly-once. El helper antiguo `flush_pending()` sigue siendo una
+  superficie destructiva deprecated; producción usa snapshot/ack, no ese helper.
+
 ## 2. Backup y aislamiento (OBLIGATORIO antes de cualquier parada)
 
 Todo contra **copias**; los originales no se modifican ni se mueven jamás. En esta fase de

@@ -3,6 +3,10 @@
 from __future__ import annotations
 
 from collections import deque
+import logging
+
+logger = logging.getLogger(__name__)
+DEFAULT_PENDING_LIMIT = 10000
 
 from backend.config import (
     AGGRESSIVE_THRESHOLD_LARGE,
@@ -23,6 +27,11 @@ class AggressiveOrderTracker:
     INSERT confirmó éxito. Los appends del event loop durante el ``await``
     del insert se preservan (nunca se pisan entradas más nuevas).
 
+    Captura SQLite acotada a ``pending_limit`` (10.000 por defecto). Al llenarse,
+    conserva pendientes y sigue actualizando la vista live, pero no acepta nuevas
+    filas históricas hasta liberar capacidad tras un ack. ``get_capture_status``
+    declara el hueco; no hay backfill ni durabilidad frente a un crash.
+
     SEMÁNTICA AT-LEAST-ONCE (honestidad, no exactly-once): si el proceso
     muere —o una cancelación aterriza— ENTRE el commit de SQLite y el
     ``ack_flushed()``, el lote sigue pendiente y un flush posterior
@@ -31,7 +40,15 @@ class AggressiveOrderTracker:
     afirma exactly-once y no la oculta.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, *, pending_limit: int = DEFAULT_PENDING_LIMIT) -> None:
+        if type(pending_limit) is not int or pending_limit <= 0:
+            raise ValueError("pending_limit debe ser un entero positivo")
+        self._pending_limit = pending_limit
+        self._capture_skipped = 0
+        self._capture_gap_count = 0
+        self._capture_gap_open = False
+        self._last_gap_start_timestamp: int | None = None
+        self._last_skipped_timestamp: int | None = None
         self._orders: deque[dict] = deque(maxlen=MAX_AGGRESSIVE_ORDERS)
         self._pending_flush: list[dict] = []  # buffer para flush a SQLite
 
@@ -69,7 +86,22 @@ class AggressiveOrderTracker:
         }
 
         self._orders.append(order)
-        self._pending_flush.append(order)
+        # Solo se pausa la captura histórica: la vista live y los indicadores
+        # siguen recibiendo todos los trades. Nunca evacuar pendientes previos.
+        if len(self._pending_flush) < self._pending_limit:
+            self._pending_flush.append(order)
+        else:
+            self._capture_skipped += 1
+            self._last_skipped_timestamp = trade["timestamp"]
+            if not self._capture_gap_open:
+                self._capture_gap_open = True
+                self._capture_gap_count += 1
+                self._last_gap_start_timestamp = trade["timestamp"]
+                logger.error(
+                    "Captura SQLite de órdenes agresivas pausada: límite=%d; "
+                    "pendientes conservados, hueco de captura iniciado en %s",
+                    self._pending_limit, trade["timestamp"],
+                )
 
         # Actualizar resumen rolling
         cat_summary = self._summary[category]
@@ -81,6 +113,18 @@ class AggressiveOrderTracker:
             cat_summary["sell_volume"] += qty
 
         return order
+
+    def get_capture_status(self) -> dict:
+        """Estado de captura SQLite; no representa salud del feed de mercado."""
+        return {
+            "pending": len(self._pending_flush),
+            "pending_limit": self._pending_limit,
+            "paused": len(self._pending_flush) >= self._pending_limit,
+            "skipped_total": self._capture_skipped,
+            "gap_count": self._capture_gap_count,
+            "last_gap_start_timestamp": self._last_gap_start_timestamp,
+            "last_skipped_timestamp": self._last_skipped_timestamp,
+        }
 
     def get_recent(self, min_size: float = 0.0, limit: int = 100) -> list[dict]:
         """Retorna las órdenes más recientes filtradas por tamaño mínimo.
@@ -157,3 +201,10 @@ class AggressiveOrderTracker:
         self._pending_flush = [
             order for order in self._pending_flush if id(order) not in acked_ids
         ]
+        if self._capture_gap_open and len(self._pending_flush) < self._pending_limit:
+            self._capture_gap_open = False
+            logger.warning(
+                "Captura SQLite de órdenes agresivas reanudada tras persistir "
+                "pendientes; registros no capturados acumulados=%d",
+                self._capture_skipped,
+            )

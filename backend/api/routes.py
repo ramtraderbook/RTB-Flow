@@ -459,14 +459,17 @@ async def get_aggressive_orders(
     min_size: float = Query(default=0.01, ge=0.0, description="Tamaño mínimo en BTC"),
     limit: int = Query(default=100, ge=1, le=500, description="Número máximo de órdenes"),
 ) -> dict:
-    """Retorna lista de órdenes agresivas recientes con resumen por categoría."""
+    """Órdenes live y resumen; capture declara pausas/huecos de captura SQLite."""
     if not _app_state:
         raise HTTPException(status_code=503, detail="App no inicializada")
 
     orders = _app_state.aggressive_tracker.get_recent(min_size=min_size, limit=limit)
     summary = _app_state.aggressive_tracker.get_summary()
 
-    return {"orders": orders, "summary": summary, "count": len(orders)}
+    return {
+        "orders": orders, "summary": summary, "count": len(orders),
+        "capture": _app_state.aggressive_tracker.get_capture_status(),
+    }
 
 
 @router.get("/liquidations")
