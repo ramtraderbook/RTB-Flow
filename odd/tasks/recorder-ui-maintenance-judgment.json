@@ -1,0 +1,32 @@
+{
+  "target": "T1 HF compatible streaming append",
+  "initial_review_tree": "f2e229b06b13610283e15e0bbb978276070f4bfe",
+  "candidate_commit": "a56e2b3d4f5664ba9590f1bbb3340cf04463c7b5",
+  "skill_resolution": "paths-injected",
+  "fix_rounds_used": 0,
+  "judges": {
+    "A": {
+      "task": "mw3qgiae-k-nvmc",
+      "status": "completed",
+      "rows": []
+    },
+    "B": {
+      "task": "mw3qgicz-m-8xjt",
+      "status": "unavailable",
+      "reason": "Parent codemode wait exceeded240000ms; tool aborted/cancelled child. No final rows returned; no retry."
+    }
+  },
+  "independent_verifier": {
+    "task": "mw3qgibn-l-4nyz",
+    "status": "PASS bounded technical scope",
+    "evidence": "30tests exit0,2.22s; independent synthetic baseline comparisons covering rich82column values/NaN, ordering,overlap,UTC rollover,emptyfile,legacy/canonical readers,replace failure+exact retry."
+  },
+  "final_verification": "Not run: missing second judge; post-monitor performance proof remains pending.",
+  "judgment": "ESCALATED",
+  "authority": "Informational parent evidence only; no delivery/native-review authority.",
+  "owner_decision": {
+    "request": "ok acepto tu recomendaciones.",
+    "accepted": "Available independent verification accepted; incomplete Judgment Day retained. Wait for post-monitor isolated performance comparison before T1 closure. No production deployment.",
+    "judgment_unchanged": true
+  }
+}

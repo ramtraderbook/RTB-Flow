@@ -43,6 +43,10 @@
   el día ni convierte HF a shards**. Los buffers internos del codec también consumen memoria.
   Un error de escritura/replace conserva el original y el buffer pendiente; un fallo
   de lectura vuelve al camino original de merge/recovery. No modifica locks ni cancelación.
+  Medición sintética aislada (2026-11-05, una ejecución por tamaño/versión): con 82.800
+  filas previas + 3.600 nuevas, pico trazado 60,5→4,7 MiB, pero flush 0,66→0,76 s y
+  RSS posterior 260,3→269,0 MiB. Datos/schema idénticos. Es una reducción del pico de
+  asignaciones, no una promesa de menor RAM retenida, mayor velocidad o ausencia de fugas.
 - **Single-writer safety:** Usa un marker atómico (`depth_snapshots/.writer_lock`) creado
   con `os.O_CREAT | os.O_EXCL`. Solo una instancia puede grabar al mismo directorio.
   El marker contiene PID + timestamp de inicio. Se libera en `stop()` ordenado.
