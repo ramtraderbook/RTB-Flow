@@ -1,0 +1,38 @@
+[
+  {
+    "id": "JD-A-001",
+    "lens": "judgment-day",
+    "location": "scripts/supervisor.py:2426",
+    "severity": "HIGH",
+    "status_at_freeze": "open",
+    "evidence_class": "static",
+    "evidence_claim": "The launch assumes Popen.pid identifies the Python process executing the wrapper. Standard copy-based Windows venv executables are redirector launchers: the wrapper runs in a descendant with a different os.getpid(). The supervisor persists the launcher PID, but the watcher reads stop-<runtime-pid>.json, so tracked-backend stops time out instead of shutting down. Both new subprocess test suites repeat this assumption, and their launcher-only kill cleanup can leave the server descendant running. Verify with synthetic distinct launcher/runtime identities, covering request routing, receipt binding and descendant cleanup."
+  },
+  {
+    "id": "JD-A-002",
+    "lens": "judgment-day",
+    "location": "scripts/supervisor.py:4108",
+    "severity": "HIGH",
+    "status_at_freeze": "open",
+    "evidence_class": "static",
+    "evidence_claim": "Returning after a cooperative teardown failure does not preserve the supervisor loop. _run_supervisor_loop has already exited its loop and unconditionally logs 'Supervisor detenido' after _graceful_shutdown returns (lines 4989–4993). Thus Ctrl+C followed by timeout/refusal leaves the backend/frontend alive but abandons their supervisor; confirm_stop may already have stopped their recorders. Existing tests exercise only the helper and mistake unchanged state for continuing supervision. Verify the complete mocked loop with a failed cooperative stop and assert supervision remains active."
+  },
+  {
+    "id": "JD-A-003",
+    "lens": "judgment-day",
+    "location": "scripts/supervisor.py:5490",
+    "severity": "HIGH",
+    "status_at_freeze": "open",
+    "evidence_class": "static",
+    "evidence_claim": "The new cooperative-stop failure branches return normally from cmd_stop. main does not translate that return into failure, so `supervisor.py stop` exits 0 on timeout/refusal while backend, frontend and supervisor remain running. Scripts checking the command's exit status therefore receive successful-stop evidence for an unsuccessful stop. The same issue affects the new uncertain-identity, residual-port and unconfirmed-orphan returns. Verify through a mocked CLI invocation that each refused teardown produces a nonzero exit status."
+  },
+  {
+    "id": "JD-B-001",
+    "lens": "judgment-day",
+    "location": "backend/main.py:1836",
+    "severity": "HIGH",
+    "status_at_freeze": "open",
+    "evidence_class": "static",
+    "evidence_claim": "flush_aggressive_orders_once retains the whole batch on any insert failure and _periodic_db_flush retries it every 10s, but _pending_flush (backend/engine/aggressive_orders.py:72) is an uncapped list with no size/age bound. Under a persistent SQLite failure (disk full, or 'database is locked' from a concurrent orphan writer that the new cooperative-only policy can leave alive) the 24/7 backend accumulates every LARGE/WHALE order (tens per second) in RAM without bound and re-executes an ever-larger executemany each cycle; the shutdown flush must then persist the entire backlog inside the 30s RTB_COOP_STOP_TIMEOUT_S, turning a DB fault into a cooperative-stop timeout and a supervisor that can neither restart nor stop the backend. The baseline flush_pending() dropped the batch and kept memory bounded; no test covers growth under repeated failure."
+  }
+]

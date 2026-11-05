@@ -8,12 +8,14 @@ S2. "Fix de DOM REST freshness: la verificación en runtime quedó pendiente" �
 S3. "a TESTNET_PASSED le falta un contrato por candidato, y al snapshot de paper le falta el strategy_yaml_sha256." Revalidate existing implementation/tests and correct stale documentation, not duplicate shipped contracts.
 S4. "ok dale, trabaja!!" follows approval of isolated integration, tests, two independent blind Judgment Day reviewers, then evaluation of merge. No production transition is authorized.
 
+S5. "si" — authorizes the proposed isolated test environment at tmp/p1-venv and necessary dependency installation, without modifying the production venv.
+
 ## Tasks
-T1 | S1 | blocked (missing supervisor test dependency; severe findings unresolved) | parent integration + independent verify | integration a28d70d | Risk: item 1 (pending market-data persistence), item 2 (shutdown token), item 4 (shutdown coordination).
+T1 | S1 | pending (severe findings unresolved) | parent integration + independent verify | integration a28d70d | Risk: item 1 (pending market-data persistence), item 2 (shutdown token), item 4 (shutdown coordination).
 T2 | S2,S3 | done | bounded worker documentation + focused offline tests | commit 305cd31095a5fffc065df18afb012f8b26f83cb8; 122+22 tests passed.
 T3 | S1-S4 | completed review, ESCALATED (not acceptance) | two blind judges on frozen candidate | target f60499530dae9e1b910173f2e4abd9f25fa40c59; tree e294cb050c258549a77d288560e89f1009a0cb6d.
 
-T4 | S1,S4 | blocked (owner choice of test environment; unresolved persistent-storage failure policy) | scoped correction and verification | no fixes applied.
+T4 | S1,S4,S5 | in_progress | isolated environment then correction of JD-A-001..003; JD-B-001 remains pending policy decision | no fixes applied.
 
 ## Log
 L1. Original authorized request:
@@ -35,3 +37,5 @@ L5. Isolated merge a28d70d preserved39ba45a/c95e96b history. Independent verific
 L6. T2 documentation-only, no meaningful RED. Campaign gate tests122passed; live shutdown persistence22passed. No duplicate governance implementation. ASSESS doc change medium, no independent verification required. Integration ASSESS high escalation item4, independent verify performed, RDD off, reviewDue true relayed but native lifecycle not executed.
 L7. Two blind Judgment Day judges ran concurrently once against frozen f604995/tree e294cb0. Skill paths injected: gentle-pi/skills/judgment-day/SKILL.md. Zero correction rounds used. Severe candidates: JD-A-001 Windows redirector PID mismatch (independently reproduced); JD-A-002 graceful-stop refusal returns after main supervisor loop has exited; JD-A-003 refused cmd_stop returns exit0; JD-B-001 pending aggressive-order batch has no bound during repeated SQLite failures. Static claims beyond A001 still require reproduction during the authorized correction unit. Informational only: JD-A-004 malformed surrogate token can kill watcher; JD-B-002 cancellation duplicate rows (at-least-once limitation); JD-B-003 foreign orphan token retries; JD-B-004 unbounded Uvicorn graceful wait; JD-B-005 delayed startup consumes stale stop request; JD-B-006 REST cleanup skipped on flush failure; JD-B-007 stop/relaunch race. These informational rows do not automatically schedule fixes.
 L8. JUDGMENT: ESCALATED. Required verification is failed/unavailable, not green; no repeated final process check after timeout or missing dependency. No master merge, push, PR, production deployment, install, restart, or real-data operation. Needs owner decision: permission for isolated dependency environment (preferred) versus changing shared venv; storage-failure policy must preserve data-safety constraints. Candidate stays isolated, not deployable.
+
+L9. User: "si", authorizing tmp/p1-venv installation and continuation. Production venv remains read/use-only. No broad new Judgment Day discovery: continue existing frozen IDs and original correction budget (0 of 2 used before continuation). JD-B-001 cannot be solved by silent buffer eviction; no data-loss policy assumed.
