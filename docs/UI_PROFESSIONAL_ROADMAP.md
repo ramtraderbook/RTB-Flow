@@ -6,13 +6,16 @@
 > bots genéricos (FreqUI/Jesse), sino terminales de order flow y microestructura
 > (Flowsurface, TapeFlow, order-book-heatmap).
 
-**Estado:** en progreso (Fases 1 y 2 mayormente entregadas). Este documento es la fuente de verdad del trabajo de UI.
+**Estado:** en progreso; bases de Fases 1 y 2 y heatmap canvas entregados. Este documento separa implementación de validación visual pendiente.
 **Prioridad del producto:** la UI es prioridad #3 (monitoreo/debug), detrás de bots rentables (#1)
 y AI Engine (#2). Este roadmap NO debe desviar recursos de esos dos, pero sí profesionalizar la
 capa visual de forma incremental y de bajo riesgo.
 
-> **Estado real (actualizado 2026-07-09).** El encabezado original decía "planificado, sin empezar";
-> quedó desactualizado. Lo entregado y verificado en el código a la fecha:
+> **Estado reconciliado contra código (2026-11-05, base local `22ecf1f`).**
+> Revisión estática de los elementos contrastados, no auditoría exhaustiva. Presencia de
+> código/tests no equivale a tests ejecutados, QA visual,
+> cumplimiento de FPS ni despliegue. No volver a implementar los elementos marcados ✅.
+> Lo implementado:
 > - **Fase 1:** tokens `@theme` en `frontend/src/styles/globals.css` (1.1 ✅), 5 componentes muertos
 >   eliminados (1.2 ✅), virtualización de tape/señales (1.3 ✅), panel de alertas sonido+toast
 >   `components/alerts/` (1.4 ✅), hotkeys `hooks/useHotkeys.ts` (1.5 ✅). Migración inline→clases (1.7)
@@ -24,8 +27,12 @@ capa visual de forma incremental y de bajo riesgo.
 > - **Transversal (§4.6) — TypeScript:** `stores/`, `hooks/`, `utils/` y `config/` migrados a `.ts`.
 >   Solo restan como `.js` los archivos de test y `src/test/setup.js`.
 >
-> Pendiente real: Fase 3 (canvas heatmap/footprint, overlays, sparklines, TF linking — requiere librería
-> de canvas), migración inline→tokens continua, y los ítems de "AGREGAR" (§5).
+> - **Fase 3.1:** heatmap canvas ✅ (`components/LiquidityHeatmap.tsx`, integrado en `DomPanel.tsx`),
+>   con backfill histórico. Ver `docs/DOM_PANEL.md`; no requiere agregar una librería para existir.
+>
+> Pendiente: footprint como chart canvas (distinto de `FootprintLiveTable`), mejoras de visualización
+> 3.3–3.5 sujetas a revisión puntual, migración inline→tokens y validación visual/rendimiento.
+> §5 distingue propuestas de funcionalidades ya entregadas.
 
 ---
 
@@ -36,23 +43,25 @@ RTB-Flow ya supera al OSS típico en **datos y pipeline** (DOM, footprint, depth
 La brecha es de **producto visual**: layout, performance de render, charts y comodidades de
 terminal (alertas, hotkeys, layouts persistentes).
 
-### Hallazgos confirmados en el código (anclas reales)
+### Diagnóstico original y estado reconciliado
+
+Los conteos y comparaciones del diagnóstico original son históricos, no un inventario actual.
 
 | Hallazgo | Evidencia | Impacto |
 |----------|-----------|---------|
-| **~1900 estilos inline** (`style={{}}`) repartidos en **70 componentes** (diagnóstico original; hoy ~1760 en 86 archivos `.tsx/.jsx`, migración inline→tokens en curso) | `frontend/src/**/*.{tsx,jsx}` | Inconsistencia visual + difícil de mantener/unificar |
-| **Scroll horizontal obligatorio** | `frontend/src/pages/TradingPage.jsx:314` → `minWidth: '2400px'` en el grid principal | UX hostil en monitores < ultrawide |
+| **Estilos inline** (conteos históricos: ~1900 en 70 componentes; luego ~1760 en 86 archivos) | `frontend/src/**/*.{tsx,jsx}` | Migración incremental en curso; no se recontaron en esta revisión |
+| **Restricción fija de 2400px eliminada** ✅ | `frontend/src/pages/TradingPage.tsx`: layout por columnas y modo foco | No repetir la eliminación; validar visualmente los tamaños objetivo |
 | **Tailwind v4 instalado pero subutilizado** | `package.json` (`@tailwindcss/vite` + `tailwindcss@4.2.1`), wired en `vite.config.js:3,6` y `frontend/src/styles/globals.css` | Ya tenés la herramienta idiomática para tokens (`@theme`); no hace falta `tailwind.config.js` en v4 |
-| **5 componentes muertos** (archivos existen, cero imports) | `SignalPanel.jsx`, `StrategiesTable.jsx`, `SignalHistoryTable.jsx`, `P1AlertsPanel.jsx`, `NakedVpocsTable.jsx` | Ruido; borrado seguro |
-| **Nautilus UI más madura que TradingPage** | 12 archivos de test en `components/nautilus/` vs 3 en dashboard live | Hay patrones para portar (ControlBar, RollingMetricsBar, export) |
+| **5 componentes muertos retirados** ✅ | `SignalPanel`, `StrategiesTable`, `SignalHistoryTable`, `P1AlertsPanel`, `NakedVpocsTable` ya no están en `frontend/src/` | No volver a planificar su borrado |
+| **Cobertura live ampliada** ✅ | Existen tests de `FootprintLiveTable`, `LiquidationsTable`, `signals/SignalsHistoryPanel` y `ErrorBoundary` | Revisar calidad/casos faltantes; la presencia no prueba que pasen |
 
 ### Corrección al análisis original (IMPORTANTE)
 
 El análisis externo afirmaba que `OHLCChart` usa **lightweight-charts (LWC)**. **Es falso.**
-`package.json` tiene **`recharts`**, NO `lightweight-charts`. Consecuencia directa para la Fase 3:
-recharts **no** da canvas 60fps para heatmap L2 histórico ni footprint chart. Esas features
-requieren **agregar** una librería de canvas (lightweight-charts o canvas propio), no "reutilizar"
-lo existente. Presupuestar en consecuencia (semanas, no un sprint).
+`OHLCChart` usa **`recharts`**, no `lightweight-charts`. Eso no significa que falte todo canvas:
+`LiquidityHeatmap.tsx` ya dibuja mediante `canvas.getContext('2d')`, sin una librería nueva.
+El futuro footprint chart necesita su propia decisión de renderizado; no asumir que agregar
+una dependencia sea obligatorio ni que el heatmap existente cumpla un objetivo de FPS sin medirlo.
 
 ---
 
@@ -72,7 +81,10 @@ lo existente. Presupuestar en consecuencia (semanas, no un sprint).
 
 ## 3. Roadmap por fases (ordenado por ROI)
 
-### FASE 1 — Profesionalizar sin cambiar el producto  · *2–4 semanas · riesgo bajo*
+### FASE 1 — Base implementada; mejoras incrementales
+
+1.1–1.5 están implementados según las evidencias del encabezado. 1.6 requiere revisión por panel;
+1.7 sigue siendo trabajo continuo. La tabla conserva el alcance original, no una orden de rehacerlo.
 
 | # | Acción | Detalle | Archivos/entrada | Impacto | Esfuerzo |
 |---|--------|---------|------------------|---------|----------|
@@ -84,7 +96,10 @@ lo existente. Presupuestar en consecuencia (semanas, no un sprint).
 | 1.6 | **Indicador de latencia por panel** | Edad del dato por widget (no solo el header global). | por componente / hook de freshness | Medio | Bajo |
 | 1.7 | **Migrar inline → clases (arranque)** | Empezar por `Header`, `DomTable`. Incremental. | `Header.jsx`, `DomTable.jsx` | Consistencia | Medio (continuo) |
 
-### FASE 2 — Layout profesional  · *1–2 meses*
+### FASE 2 — Layout implementado; validación visual separada
+
+2.1–2.4 tienen implementación en `TradingPage.tsx` y `workspaceStore.ts`. No volver a planificarlos
+como ausentes; las pruebas visuales de resoluciones y usabilidad son una comprobación diferente.
 
 | # | Acción | Detalle | Impacto | Esfuerzo |
 |---|--------|---------|---------|----------|
@@ -95,11 +110,12 @@ lo existente. Presupuestar en consecuencia (semanas, no un sprint).
 
 ### FASE 3 — Visualización de nivel institucional  · *cuando tenga sentido*
 
-> ⚠️ Requiere **agregar** una librería de canvas (LWC o canvas propio). recharts NO alcanza.
+> El heatmap ya usa canvas propio. Elegir tecnología solo para las piezas restantes;
+> no presentar una nueva librería como prerrequisito de lo ya entregado.
 
 | # | Acción | Prioridad scalping | Notas |
 |---|--------|--------------------|-------|
-| 3.1 | **Heatmap histórico DOM (canvas)** | Alta | Estilo Flowsurface. Los datos depth HF ya existen en legacy. |
+| 3.1 | **Heatmap histórico DOM (canvas)** ✅ | Alta | `LiquidityHeatmap.tsx` + backfill L2; integrado en `DomPanel`. QA/FPS no certificados por esta revisión. |
 | 3.2 | **Footprint como chart canvas** (no solo tabla) | Media-alta | Convive con la tabla actual, no la reemplaza. |
 | 3.3 | **Charts en dashboard con overlays** VWAP/VPOC/VAH-VAL | Media | Sobre lib de canvas nueva; hoy el chart es recharts (limitado). |
 | 3.4 | **Mini sparklines en tablas** OI/CVD/Delta | Media | Lectura rápida multi-TF. |
@@ -109,9 +125,9 @@ lo existente. Presupuestar en consecuencia (semanas, no un sprint).
 
 | Mejora | Estado actual | Meta |
 |--------|---------------|------|
-| Tests de componentes live | 3 (`DomTable`, `OITable`, `NetPositionTable`) | Cubrir Footprint, Liquidations, SignalsHistory |
+| Tests de componentes live | Existen suites de Footprint, Liquidations, SignalsHistory y otros paneles | Completar casos faltantes y verificar ejecución; no crear duplicados |
 | Playwright visual | Solo smoke de Nautilus | Golden screenshots de TradingPage |
-| Error boundaries por columna | Un crash de panel puede afectar todo | Aislar col1–col5 |
+| Error boundaries por panel | Implementados en `TradingPage.tsx`, con `ErrorBoundary.test.jsx` | Mantener aislamiento y verificarlo al modificar paneles |
 | Storybook / catálogo de paneles | No existe | Documentar variantes WARM-UP / MATURE |
 
 ---
@@ -119,7 +135,8 @@ lo existente. Presupuestar en consecuencia (semanas, no un sprint).
 ## 4. Qué MEJORAR (transversal)
 
 1. **Consistencia visual** — muchos paneles con headers/borders distintos pese a la guía de estilo.
-2. **Performance** — el throttle de DOM (750ms) está bien; falta virtualización en tape y señales.
+2. **Performance** — `AggressiveOrders.tsx` y `signals/SignalsHistoryPanel.tsx` ya usan
+   `useVirtualizer`. Medir carga real antes de ampliar u optimizar esa implementación.
 3. **Jerarquía visual** — 15 tablas en col5 abruman; resolver con presets por rol (Scalper, Swing context, Depth).
 4. **Navegación entre páginas** — los deep-links Analysis → `/#panel-X` ya existen; falta un hub "ir al indicador".
 5. **Portar patrones de Nautilus UI** — ControlBar, métricas rolling, export → a TradingPage.
@@ -129,13 +146,15 @@ lo existente. Presupuestar en consecuencia (semanas, no un sprint).
 
 ---
 
-## 5. Qué AGREGAR (priorizado para scalping)
+## 5. Entregado y propuestas restantes (priorizado para scalping)
+
+**Ya implementados:** alertas sonido/toast (`components/alerts/`), presets (`workspaceStore.ts`)
+y heatmap L2 histórico (`LiquidityHeatmap.tsx`). No forman parte de una nueva cola de implementación.
+
+Las siguientes propuestas requieren comprobar cobertura actual antes de definir trabajo:
 
 | Feature | Impacto | Esfuerzo |
 |---------|---------|----------|
-| Alertas sonido + toast por detector | Alto | Bajo |
-| Presets de layout | Alto | Medio |
-| Heatmap L2 histórico | Alto | Alto |
 | Convergence mini-widget (score del YAML activo) | Alto para bots | Medio |
 | Session stats bar (VWAP sesión, delta sesión, rango) | Medio | Bajo |
 | Comparador backtest vs live (mismo trade) | Alto para fidelity | Medio |
@@ -147,11 +166,11 @@ lo existente. Presupuestar en consecuencia (semanas, no un sprint).
 
 | Elemento | Motivo |
 |----------|--------|
-| `SignalPanel`, `StrategiesTable`, `SignalHistoryTable`, `P1AlertsPanel` | Ya removidos del dashboard (cero imports); borrar o mover a `_archive/` |
-| `NakedVpocsTable` standalone | Info integrada en Volume Profile |
-| Duplicación Delta (`DeltaTable` vs `DeltaEnhancedTable`) | Consolidar en uno |
-| `BacktestPage` legacy | Marcar deprecated; unificar en `/nautilus` |
-| Scroll horizontal obligatorio (`minWidth: 2400px`) | UX hostil; reemplazar por layout responsive |
+| `SignalPanel`, `StrategiesTable`, `SignalHistoryTable`, `P1AlertsPanel` | ✅ Archivos retirados; no hay un borrado pendiente |
+| `NakedVpocsTable` standalone | ✅ Retirado; no volver a crear una tarea de eliminación |
+| Duplicación Delta (`DeltaTable` vs `DeltaEnhancedTable`) | `DeltaTable` ya no existe; se conserva `DeltaEnhancedTable.tsx`. No repetir esa consolidación |
+| `BacktestPage` legacy | ✅ Ya no existe en `frontend/src/`; no planificar su retiro otra vez |
+| Restricción fija `minWidth: 2400px` | ✅ Eliminada; conservar QA responsive como validación aparte |
 
 > **NO quitar tablas de indicadores** — son el moat. El problema es presentación, no cantidad de datos.
 
@@ -163,11 +182,14 @@ lo existente. Presupuestar en consecuencia (semanas, no un sprint).
 - ❌ NO meter order entry manual prominente — el producto es bots-first.
 - ❌ NO reescribir los 1900 inline styles de golpe — migración incremental.
 - ❌ NO borrar tablas de indicadores para "simplificar".
-- ❌ NO asumir que `OHLCChart` usa LWC — usa recharts; canvas requiere librería nueva.
+- ❌ NO asumir que `OHLCChart` usa LWC ni que todo canvas requiere librería nueva: el heatmap ya usa canvas propio.
 
 ---
 
-## 8. Roadmap visual (secuencia por ROI)
+## 8. Secuencia histórica por ROI (no una cola de trabajo nueva)
+
+Las bases S1–S3 y la parte heatmap de S4 ya tienen implementación. Conservar el footprint chart
+y las validaciones que falten como trabajos separados; no repetir los hitos entregados.
 
 ```
 Tokens + borrar muertos  ──▶  Virtualización + alertas + hotkeys  ──▶  Layout dockable + presets  ──▶  Canvas footprint + heatmap L2  ──▶  Convergence widget + parity live/backtest
@@ -184,6 +206,8 @@ Tokens + borrar muertos  ──▶  Virtualización + alertas + hotkeys  ──�
 ---
 
 ## 9. Criterios de éxito (medibles)
+
+Son criterios de aceptación, no resultados medidos por esta revisión documental.
 
 - **Fase 1:** cero inline styles nuevos en componentes tocados; los 5 muertos eliminados; tape y
   señales virtualizados sin caída de FPS con carga alta; alertas sonoras disparan por detector;
@@ -209,9 +233,12 @@ Tokens + borrar muertos  ──▶  Virtualización + alertas + hotkeys  ──�
   con z-score MAD por bandas TIGHT/MEDIUM/WIDE + anti-spoof 30s + tracked walls + SQLite restore 14d,
   y detectores pulling/stacking/walls/spoofing/layering/exhaustion/flipping). Recorders 30s SQLite +
   1s Parquet + `depth_l2_raw_recorder` (diffs crudos + checkpoints U/u/pu, infrautilizado).
-- **Nautilus parcial (SCREENING-only):** `depth_actor`/`wall_actor`/`stacking_actor`/`exhaustion_actor`
-  sobre `BucketedDepthSnapshot` ($100) → ~8 keys recuperables; sin full L2 tick replay; no válido para
-  paper/real hasta raw L2 + fills book-aware (ver `docs/NAUTILUS_STATUS.md`, `docs/BACKTEST_INDICATOR_TIERS.md`).
+- **Nautilus parcial (SCREENING-only):** actores DOM/WALLS/STACKING/EXHAUSTION sobre
+  `BucketedDepthSnapshot` ($100), más `LayeringActor` sobre `RawL2Snapshot`, ya implementados.
+  Requieren fresh Replay Nautilus: Cribado no tiene feed depth y los rechaza. El replay
+  `nautilus_l2_fill` también existe, pero es EXPERIMENTAL/non-promotable; ni el feed crudo ni ese
+  modo conceden promoción. Falta calibración book/queue/fill y portar los detectores restantes.
+  Ver `docs/NAUTILUS_STATUS.md` y `docs/BACKTEST_INDICATOR_TIERS.md`.
 - **Gaps para "profesional":** viz básica (no llega a Bookmap/VisualHFT), DOM/Depth mayormente live-only,
   sin replay histórico del libro (scrub temporal), sin linked-brushing DOM↔charts, tooltips limitados,
   detectores no expuestos como "estudios" togglables.
@@ -226,28 +253,28 @@ Tokens + borrar muertos  ──▶  Virtualización + alertas + hotkeys  ──�
 
 ### Roadmap accionable (fases del informe DOM)
 
-- **Fase 0 — Fundamentos:** documentar coverage depth backtest-vs-live (ya reflejado en
-  `BACKTEST_INDICATOR_TIERS.md` + `NAUTILUS_STATUS.md`); activar/probar `DepthL2RawRecorder` en el
-  supervisor y verificar que diffs+checkpoints permiten reconstrucción; tests de determinismo/fidelidad
-  para ≥2 detectores depth (ej. passive walls snapshot vs replay bucketed).
-- **Fase 1 — Visualización (alto impacto, bajo riesgo backend):** `LiquidityHeatmap` canvas
-  precio×tiempo (estilo Elenchev) con overlay de deltas agresivos y controles (interval, #niveles,
-  escala log/linear, presets de ventana); mejorar `DomTable`/`FootprintLiveTable` con canvas bars +
+- **Fase 0 — Fundamentos:** coverage y captura/reconstrucción L2 tienen implementación.
+  Revisar `BACKTEST_INDICATOR_TIERS.md`, `NAUTILUS_STATUS.md` y `DOM_PANEL.md`; una validación
+  operativa de captura necesita datos/evidencia actuales, no volver a crear la infraestructura.
+- **Fase 1 — Visualización:** `LiquidityHeatmap` canvas precio×tiempo y backfill histórico
+  ya implementados. Revisar sus controles existentes antes de proponer extensiones; no rehacerlo.
+  Propuestas separadas: mejorar `DomTable`/`FootprintLiveTable` con canvas bars +
   virtualización + colores semánticos por TF; tooltips ricos (contrib %, z-score histórico,
   persistencia, qty vs peak); "center + follow price" robusto y linked con otros paneles.
 - **Fase 2 — Analytics/estudios:** exponer detectores depth como "estudios" togglables con historial;
   LOB Imbalance acumulado / VPIN-lite / resiliencia; triggers/alerts desde depth (patrón VisualHFT
   sobre z-score walls + imbalance); historial de walls/cambios en UI.
-- **Fase 3 — Fidelidad backtest + replay (crítico):** extender `BucketedDepthSnapshot` o crear
-  `L2DepthEvent` para raw L2; portar/adaptar `PassiveLevelTracker`/`BookTracker` como actores; soporte
-  replay L2 en `BacktestEngine` (reconstruir libro desde diffs/checkpoints + aggTrades → fills
-  book-aware, el "P1.3"); modo "replay DOM" con scrub; tests live vs reconstrucción; actualizar
-  `STRATEGY_PROMOTION_WORKFLOW.md` con gates para estrategias depth-dependent.
-- **Fase 4 — Perf/robustez:** BroadcastQueue + object reuse; límite de profundidad enviada
+- **Fase 3 — Fidelidad backtest + replay:** feed `RawL2Snapshot`, piloto `LayeringActor` y
+  carril `nautilus_l2_fill` ya existen. Lo pendiente es calibrar fidelidad book/queue/fill,
+  portar detectores restantes y evaluar una UI de replay con scrub. Mantener la condición
+  SCREENING-only/EXPERIMENTAL y los gates; existencia del replay no demuestra paridad live.
+- **Fase 4 — Perf/robustez:** `BroadcastQueue` ya existe; evaluar optimizaciones de object reuse
+  con mediciones separadas. Propuestas: límite de profundidad enviada
   configurable; export de datos DOM (CSV/imagen); presets de layout con DOM grande.
 
-**Priorización (foco Ramiro):** (1) heatmap + mejoras visuales, (2) replay + port Nautilus depth para
-validar estrategias con DOM, (3) estudios/alertas, (4) perf. **No hacer:** click-to-trade full ladder,
+**Priorización dentro de este workstream (sin desplazar bots-first):** no rehacer heatmap ni
+replay existentes. Elegir mejoras visuales o portados concretos cuando una estrategia los necesite;
+calibración y validación operativa son trabajos distintos de implementar infraestructura. **No hacer:** click-to-trade full ladder,
 L3 completo sin data L3 real, reescribir todo en canvas si las tablas actuales bastan.
 
 **Guardrails:** fidelity primero (nada que afecte señales/backtest sin tests de determinismo); Nautilus

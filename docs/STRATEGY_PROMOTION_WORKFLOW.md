@@ -803,14 +803,13 @@ above) remain mandatory gates outside of what code alone can enforce.
 
 ### Known limitations — read before you arm real capital
 
-> Las limitaciones conocidas (`account_status.connected` = liveness del kernel y no salud
-> del socket del venue; `balance`/`equity` y el baseline del kill-switch = ledger INTERNO de
-> la estrategia, no consulta real de cuenta; la API FastAPI de live SIN autenticación —
-> nunca exponer más allá de loopback; `logs/mainnet_evidence.json` operator-curated sin atadura
-> criptográfica; reconciliación real mid-trade = refuse-to-arm, no resume) están documentadas
-> en detalle en `docs/NAUTILUS_STATUS.md` §4.3 (fuente única). Todas son gaps honestos a revisar
-> antes de flipear `MAINNET_EXEC_ENABLED=true` con capital real; ninguna bloquea el merge del
-> módulo gateado. No duplicar acá para evitar drift.
+> Consultar la tabla **Implementado vs. pendiente antes de armar capital real** en
+> `docs/NAUTILUS_STATUS.md` §4.3 (fuente única). Ya existen lectura de saldo del venue con
+> fallback explícito, guards de API y generación/validación de evidencia testnet.
+> Eso **no** valida la operación real: el kill-switch conserva el marco del ledger interno,
+> la reanudación mid-trade sigue restringida y la evidencia/configuración operativas deben
+> verificarse. No reabrir esas implementaciones como ausentes ni interpretar su existencia
+> como permiso de arming. Mantener los detalles en la fuente única para evitar divergencias.
 
 **Reference:** `docs/NAUTILUS_STATUS.md` §4.3. Spec:
 `openspec/changes/archive/2026-07-07-paso8-real-execution-cockpit/specs/mainnet-execution-safety/spec.md`.
