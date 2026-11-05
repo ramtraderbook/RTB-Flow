@@ -953,3 +953,66 @@ class TestRecoveryFailures:
                 manager._running = False
                 await manager._stop_workers()
         asyncio.run(run())
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+def test_identity_stop_preserves_capture_shutdown(cancel, monkeypatch):
+    """Retirar la identidad no consume pendientes ante fallo/cancelación SQLite."""
+    import sqlite3
+
+    cfg = sys.modules["backend.config"]
+    for name, value in dict(
+        AGGRESSIVE_THRESHOLD_LARGE=0.01,
+        AGGRESSIVE_THRESHOLD_WHALE=0.1,
+        MAX_AGGRESSIVE_ORDERS=500,
+    ).items():
+        monkeypatch.setattr(cfg, name, value, raising=False)
+    path = Path(__file__).resolve().parents[1] / "engine/aggressive_orders.py"
+    spec = importlib.util.spec_from_file_location("_capture_probe", path)
+    tracker_module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(tracker_module)
+
+    async def run():
+        state = AppState()
+        tracker = tracker_module.AggressiveOrderTracker(pending_limit=1)
+        for ts in (1, 2):
+            tracker.add(dict(timestamp=ts, price=65000.0, quantity=0.02, is_buyer_maker=False))
+        state.mark_source.configure(MAINNET_URLS)
+        generation = state.mark_source.begin_connection()
+        manager = BinanceWSManager(
+            MAINNET_URLS, on_disconnect=state.mark_source.on_transport_disconnect
+        )
+        manager._running, manager._active_generation = True, generation
+        state.ws_manager = manager
+        monkeypatch.setattr(market_routes, "_app_state", state)
+        event = dict(type="mark_price", data=_mark_event_data(generation=generation))
+        await state._handle_critical_event(event)
+        request = _make_request("127.0.0.1")
+        assert (await market_routes.get_mark_source(request)).status_code == 200
+        await manager.stop()
+        await state._handle_critical_event(event)  # Evento atrasado del FIFO anterior.
+        response = await market_routes.get_mark_source(request)
+        assert (response.status_code, json.loads(response.body)) == (
+            503, {"reason": "stale_generation"}
+        )
+        assert response.headers["cache-control"] == "no-store"
+        before = tracker.snapshot_pending()
+        error = asyncio.CancelledError if cancel else sqlite3.OperationalError
+
+        class Failing:
+            closed = False
+
+            async def insert_aggressive_orders(self, rows):
+                raise error()
+
+            async def close(self):
+                self.closed = True
+
+        db = Failing()
+        with pytest.raises(error):
+            await sys.modules["backend.main"].shutdown_flush_aggressive_orders(db, tracker)
+        assert db.closed and tracker.snapshot_pending() == before
+        assert tracker.snapshot_pending()[0] is before[0]
+        assert tracker.get_capture_status()["skipped_total"] == 1
+
+    asyncio.run(run())
