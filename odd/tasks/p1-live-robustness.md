@@ -11,11 +11,13 @@ S4. "ok dale, trabaja!!" follows approval of isolated integration, tests, two in
 S5. "si" — authorizes the proposed isolated test environment at tmp/p1-venv and necessary dependency installation, without modifying the production venv.
 
 ## Tasks
-T1 | S1 | pending (severe findings unresolved) | parent integration + independent verify | integration a28d70d | Risk: item 1 (pending market-data persistence), item 2 (shutdown token), item 4 (shutdown coordination).
+T1 | S1 | in_progress (correction round1: JD-A-001..003) | parent integration + independent verify | integration a28d70d | Risk: item 1 (pending market-data persistence), item 2 (shutdown token), item 4 (shutdown coordination).
 T2 | S2,S3 | done | bounded worker documentation + focused offline tests | commit 305cd31095a5fffc065df18afb012f8b26f83cb8; 122+22 tests passed.
 T3 | S1-S4 | completed review, ESCALATED (not acceptance) | two blind judges on frozen candidate | target f60499530dae9e1b910173f2e4abd9f25fa40c59; tree e294cb050c258549a77d288560e89f1009a0cb6d.
 
-T4 | S1,S4,S5 | in_progress | isolated environment then correction of JD-A-001..003; JD-B-001 remains pending policy decision | no fixes applied.
+T4 | S5 | done | isolated environment tmp/p1-venv; requirements.txt + pytest/pytest-asyncio/pyyaml wheels | job1 exit0; requests import confirmed.
+T5 | S1,S4 | blocked (requires owner storage-failure policy) | JD-B-001 no silent eviction or durability claims under disk full | no fix authorized.
+T6 | S1,S4 | pending | scoped re-judgment and verification JD-A-001..003 | round1 of2.
 
 ## Log
 L1. Original authorized request:
@@ -39,3 +41,6 @@ L7. Two blind Judgment Day judges ran concurrently once against frozen f604995/t
 L8. JUDGMENT: ESCALATED. Required verification is failed/unavailable, not green; no repeated final process check after timeout or missing dependency. No master merge, push, PR, production deployment, install, restart, or real-data operation. Needs owner decision: permission for isolated dependency environment (preferred) versus changing shared venv; storage-failure policy must preserve data-safety constraints. Candidate stays isolated, not deployable.
 
 L9. User: "si", authorizing tmp/p1-venv installation and continuation. Production venv remains read/use-only. No broad new Judgment Day discovery: continue existing frozen IDs and original correction budget (0 of 2 used before continuation). JD-B-001 cannot be solved by silent buffer eviction; no data-loss policy assumed.
+
+L10. Isolated environment setup job1 exit0: Python3.14.4, requests2.34.2, pytest9.2.0, uvicorn0.54.0; only binary wheels, no project build. No packages installed into production venv. Read-only query of Python processes matching old test scratch tmp.8P7AUWwxk7 returned no matches; limited evidence, not universal cleanup proof.
+L11. Scoped JD-B-001 challenge confirmed no existing safe backpressure seam. Recommends explicit degraded halt instead of silent eviction; that interrupts acquisition and leaves volatile backlog at risk if process dies. This product policy remains owner decision, not part of the environment authorization.
