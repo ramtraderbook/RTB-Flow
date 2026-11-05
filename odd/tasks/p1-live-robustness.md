@@ -9,9 +9,11 @@ S3. "a TESTNET_PASSED le falta un contrato por candidato, y al snapshot de paper
 S4. "ok dale, trabaja!!" follows approval of isolated integration, tests, two independent blind Judgment Day reviewers, then evaluation of merge. No production transition is authorized.
 
 ## Tasks
-T1 | S1 | in_progress | parent integration + independent verify | commit pending | Risk: item 1 (pending market-data persistence), item 2 (shutdown token), item 4 (shutdown coordination).
-T2 | S2,S3 | pending | bounded worker documentation + focused offline tests | commit pending.
-T3 | S1-S4 | pending | two blind judges on frozen candidate + final verification | commit pending.
+T1 | S1 | pending | parent integration + independent verify | commit pending | Risk: item 1 (pending market-data persistence), item 2 (shutdown token), item 4 (shutdown coordination).
+T2 | S2,S3 | done | bounded worker documentation + focused offline tests | commit docs(live): reconcile DOM and candidate provenance evidence; 122+22 tests passed.
+T3 | S1-S4 | in_progress | two blind judges on frozen candidate + final verification | commit pending.
+
+T4 | S1,S4 | pending | scoped correction of verified PID blocker and resolution of unavailable test proof | commit pending.
 
 ## Log
 L1. Original authorized request:
