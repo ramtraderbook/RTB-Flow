@@ -195,4 +195,3 @@ def test_existing_cli_dispatch_unchanged(monkeypatch, capsys, args, handler, kwa
     assert sup.main() is None
     assert calls == [kwargs]
     assert capsys.readouterr() == ("existing-command\n", "")
-
