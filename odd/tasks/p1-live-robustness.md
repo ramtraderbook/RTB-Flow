@@ -9,11 +9,11 @@ S3. "a TESTNET_PASSED le falta un contrato por candidato, y al snapshot de paper
 S4. "ok dale, trabaja!!" follows approval of isolated integration, tests, two independent blind Judgment Day reviewers, then evaluation of merge. No production transition is authorized.
 
 ## Tasks
-T1 | S1 | pending | parent integration + independent verify | commit pending | Risk: item 1 (pending market-data persistence), item 2 (shutdown token), item 4 (shutdown coordination).
-T2 | S2,S3 | done | bounded worker documentation + focused offline tests | commit docs(live): reconcile DOM and candidate provenance evidence; 122+22 tests passed.
-T3 | S1-S4 | in_progress | two blind judges on frozen candidate + final verification | commit pending.
+T1 | S1 | blocked (missing supervisor test dependency; severe findings unresolved) | parent integration + independent verify | integration a28d70d | Risk: item 1 (pending market-data persistence), item 2 (shutdown token), item 4 (shutdown coordination).
+T2 | S2,S3 | done | bounded worker documentation + focused offline tests | commit 305cd31095a5fffc065df18afb012f8b26f83cb8; 122+22 tests passed.
+T3 | S1-S4 | completed review, ESCALATED (not acceptance) | two blind judges on frozen candidate | target f60499530dae9e1b910173f2e4abd9f25fa40c59; tree e294cb050c258549a77d288560e89f1009a0cb6d.
 
-T4 | S1,S4 | pending | scoped correction of verified PID blocker and resolution of unavailable test proof | commit pending.
+T4 | S1,S4 | blocked (owner choice of test environment; unresolved persistent-storage failure policy) | scoped correction and verification | no fixes applied.
 
 ## Log
 L1. Original authorized request:
@@ -30,3 +30,8 @@ L1. Original authorized request:
 L2. User: "primeromdis del jucio o no?" then "ok dale, trabaja!!"; parent explained fresh independent dual review before merge evaluation.
 L3. Current source already implements candidate provenance. DOM runtime evidence exists in Engram #12230. Integration branch39ba45a already contains cooperative c95e96b. Historical373-pass matrix is not fresh proof; five unsafe supervisor tests and broad suites excluded. Existing integration is >5000 lines; preserve original behavior commits rather than squash. No new feature expansion.
 L4. Authorized external interpreter: C:/Users/Administrator/Desktop/RTB-Flow-v1.0/.venv-nautilus/Scripts/python.exe. Use synthetic credentials, no bytecode or pytest cache, isolated test-owned data/processes only. Do not inspect its production .env/data.
+
+L5. Isolated merge a28d70d preserved39ba45a/c95e96b history. Independent verification: wrapper16passed/3failed (valid stops time out due Windows venv launcher/runtime PID mismatch); lifespan output9passes then1failure and180s tool timeout, no summary. Supervisor matrix could not collect: requests missing in authorized interpreter (same import failure at baseline). Other successful scopes: refusal18, import11, full-mode8, DOM22, root dispatch14, non-supervisor79, independent synthetic probes5. No full-suite pass claimed. Timed-out synthetic descendants' cleanup remains unverified; do not claim they exited.
+L6. T2 documentation-only, no meaningful RED. Campaign gate tests122passed; live shutdown persistence22passed. No duplicate governance implementation. ASSESS doc change medium, no independent verification required. Integration ASSESS high escalation item4, independent verify performed, RDD off, reviewDue true relayed but native lifecycle not executed.
+L7. Two blind Judgment Day judges ran concurrently once against frozen f604995/tree e294cb0. Skill paths injected: gentle-pi/skills/judgment-day/SKILL.md. Zero correction rounds used. Severe candidates: JD-A-001 Windows redirector PID mismatch (independently reproduced); JD-A-002 graceful-stop refusal returns after main supervisor loop has exited; JD-A-003 refused cmd_stop returns exit0; JD-B-001 pending aggressive-order batch has no bound during repeated SQLite failures. Static claims beyond A001 still require reproduction during the authorized correction unit. Informational only: JD-A-004 malformed surrogate token can kill watcher; JD-B-002 cancellation duplicate rows (at-least-once limitation); JD-B-003 foreign orphan token retries; JD-B-004 unbounded Uvicorn graceful wait; JD-B-005 delayed startup consumes stale stop request; JD-B-006 REST cleanup skipped on flush failure; JD-B-007 stop/relaunch race. These informational rows do not automatically schedule fixes.
+L8. JUDGMENT: ESCALATED. Required verification is failed/unavailable, not green; no repeated final process check after timeout or missing dependency. No master merge, push, PR, production deployment, install, restart, or real-data operation. Needs owner decision: permission for isolated dependency environment (preferred) versus changing shared venv; storage-failure policy must preserve data-safety constraints. Candidate stays isolated, not deployable.
