@@ -57,6 +57,13 @@ def parse_mark_price(data: dict) -> dict:
         "funding_rate": float(data["r"]),
         "next_funding_time": int(data["T"]),
         "timestamp": int(data["E"]),
+        # Raw identity metadata for the private mark-source export. These are
+        # passed through untouched (never coerced) so a malformed `s`/`E`
+        # is checked independently. Legacy conversions above may still raise;
+        # the WS worker invalidates the export before dropping that event.
+        "raw_mark_price": data.get("p"),
+        "raw_symbol": data.get("s"),
+        "raw_event_time_ms": data.get("E"),
     }
 
 

@@ -11,7 +11,9 @@ from dataclasses import asdict
 from typing import TYPE_CHECKING, Any, Optional
 
 from fastapi import APIRouter, HTTPException, Query, Request, WebSocket
+from fastapi.responses import JSONResponse
 
+from backend.api.mark_source import is_loopback_host
 from backend.config import TIMEFRAMES
 from backend.api.dom_snapshot import get_rest_dom
 from backend.recorder.depth_l2_raw_recorder import DepthL2RawRecorder
@@ -385,6 +387,56 @@ async def get_price() -> dict:
         "next_funding_time": _app_state.next_funding_time,
         "timestamp": _app_state.price_timestamp,
     }
+
+
+# `Cache-Control: no-store` en TODA respuesta del export privado (200/404/503).
+_NO_STORE_HEADERS: dict[str, str] = {"Cache-Control": "no-store"}
+
+
+@router.get("/internal/mark-source")
+async def get_mark_source(request: Request) -> JSONResponse:
+    """Export privado de identidad mark-source — solo loopback, no-store.
+
+    El guard de peer corre ANTES de tocar el estado y nunca confía en headers
+    de forwarding. No es autenticación ni protección de reverse-proxy/SSRF.
+    """
+    client = request.client
+    peer = client.host if client else None
+    if not is_loopback_host(peer):
+        return JSONResponse(
+            status_code=404,
+            content={"reason": "not_found"},
+            headers=_NO_STORE_HEADERS,
+        )
+
+    if not _app_state:
+        return JSONResponse(
+            status_code=503,
+            content={"reason": "app_not_initialized"},
+            headers=_NO_STORE_HEADERS,
+        )
+
+    try:
+        if getattr(_app_state, "_mark_source_failed", False):
+            payload, reason = None, "invalid_event"
+        else:
+            exporter = getattr(_app_state, "mark_source", None)
+            payload, reason = exporter.snapshot() if exporter is not None else (None, "not_configured")
+            manager = getattr(_app_state, "ws_manager", None)
+            if payload is not None and manager is not None:
+                if payload["source_generation"] != manager.mark_source_generation:
+                    payload, reason = None, "source_disconnected"
+        if payload is not None:
+            return JSONResponse(status_code=200, content=payload, headers=_NO_STORE_HEADERS)
+    except Exception:
+        reason = "invalid_event"
+    allowed_reasons = {
+        "not_configured", "unknown_endpoint", "no_mark_event_yet", "source_disconnected",
+        "symbol_mismatch", "invalid_event", "stale_generation", "event_conflict",
+    }
+    if not isinstance(reason, str) or reason not in allowed_reasons:
+        reason = "invalid_event"
+    return JSONResponse(status_code=503, content={"reason": reason}, headers=_NO_STORE_HEADERS)
 
 
 @router.get("/metrics")
