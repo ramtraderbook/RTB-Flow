@@ -10,14 +10,16 @@ S4. "ok dale, trabaja!!" follows approval of isolated integration, tests, two in
 
 S5. "si" — authorizes the proposed isolated test environment at tmp/p1-venv and necessary dependency installation, without modifying the production venv.
 
+S6. "si autorizo" — explicitly authorizes ordinary ODD correction of JD-A-001..003 while preserving independent scoped re-judgment and original severities.
+
 ## Tasks
-T1 | S1 | blocked (bounded JD fixer rejected before launch; supported correction route required) | parent integration + independent verify | integration a28d70d | Risk: item 1 (pending market-data persistence), item 2 (shutdown token), item 4 (shutdown coordination).
+T1 | S1,S6 | in_progress (ordinary bounded ODD writer) | parent integration + independent verify | integration a28d70d | Risk: item 1 (pending market-data persistence), item 2 (shutdown token), item 4 (shutdown coordination).
 T2 | S2,S3 | done | bounded worker documentation + focused offline tests | commit 305cd31095a5fffc065df18afb012f8b26f83cb8; 122+22 tests passed.
 T3 | S1-S4 | completed review, ESCALATED (not acceptance) | two blind judges on frozen candidate | target f60499530dae9e1b910173f2e4abd9f25fa40c59; tree e294cb050c258549a77d288560e89f1009a0cb6d.
 
 T4 | S5 | done | isolated environment tmp/p1-venv; requirements.txt + pytest/pytest-asyncio/pyyaml wheels | job1 exit0; requests import confirmed.
 T5 | S1,S4 | blocked (requires owner storage-failure policy) | JD-B-001 no silent eviction or durability claims under disk full | no fix authorized.
-T6 | S1,S4 | pending | scoped re-judgment and verification JD-A-001..003 | round1 of2.
+T6 | S1,S4,S6 | pending | scoped re-judgment and verification JD-A-001..003 | round1 of2.
 
 ## Log
 L1. Original authorized request:
@@ -46,3 +48,5 @@ L10. Isolated environment setup job1 exit0: Python3.14.4, requests2.34.2, pytest
 L11. Scoped JD-B-001 challenge confirmed no existing safe backpressure seam. Recommends explicit degraded halt instead of silent eviction; that interrupts acquisition and leaves volatile backlog at risk if process dies. This product policy remains owner decision, not part of the environment authorization.
 
 L12. Requested jd-fix-agent round1 for frozen HIGH rows A001..003 was rejected before launch: runtime admits only canonical hash-bound BLOCKER/CRITICAL rows. No severity relabeling, retry, alternate actor, source fix, or test launch occurred. Frozen judgments preserved; zero correction rounds executed. Private environment pip check passed, versions recorded in ignored tmp/p1-venv-packages.txt. Await explicit workflow decision for ordinary ODD correction with scoped re-judgment, rather than changing frozen severity to satisfy admission.
+
+L13. User: "si autorizo". Authorizes ordinary ODD fixes for the three shutdown defects with subsequent independent re-judgment; does not authorize severity relabeling, broaden correction to informational rows, or resolve JD-B-001 policy. No native jd-fix-agent retry. Correction baseline44061c71c1249ff3d780e446f734d6e4965a663f; original frozen review tree remains unchanged.
