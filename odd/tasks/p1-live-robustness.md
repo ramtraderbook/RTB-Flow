@@ -14,13 +14,16 @@ S6. "si autorizo" — explicitly authorizes ordinary ODD correction of JD-A-001.
 
 S7. "ejecuta con el modelo por defecto. directamente" — resume correction inline in the primary session after failed worker route; no further implementation delegation.
 
+S8. "si autorizo" accepts: "pausar la adquisición al alcanzar un límite de pendientes, conservarlos en memoria y declarar el hueco de captura. Evita crecimiento ilimitado, pero no garantiza conservarlos ante un crash."
+S9. "no corrompas al programa.  ni tr desvies de los objetivos" — preserve unaffected trading/data flow; no broader ingestion redesign.
+
 ## Tasks
 T1 | S1,S6,S7 | done (direct fix8f2f010; scoped independent PASS) | parent integration + independent verify | integration a28d70d | Risk: item 1 (pending market-data persistence), item 2 (shutdown token), item 4 (shutdown coordination).
 T2 | S2,S3 | done | bounded worker documentation + focused offline tests | commit 305cd31095a5fffc065df18afb012f8b26f83cb8; 122+22 tests passed.
 T3 | S1-S4 | completed review, ESCALATED (not acceptance) | two blind judges on frozen candidate | target f60499530dae9e1b910173f2e4abd9f25fa40c59; tree e294cb050c258549a77d288560e89f1009a0cb6d.
 
 T4 | S5 | done | isolated environment tmp/p1-venv; requirements.txt + pytest/pytest-asyncio/pyyaml wheels | job1 exit0; requests import confirmed.
-T5 | S1,S4 | blocked (requires owner storage-failure policy) | JD-B-001 no silent eviction or durability claims under disk full | no fix authorized.
+T5 | S1,S4,S8,S9 | in_progress | direct bounded SQLite capture guard + independent verification/JD-B-001 re-judgment | baseline8c84ac1; Risk: item 3 (shared tracker/API behavior), item 4 (snapshot/ack interleaving).
 T6 | S1,S4,S6,S7 | done (all3A IDs verified by both judges; overall ESCALATED for B001) | scoped re-judgment and verification | fix8f2f010, regression2ef8eb3; one implemented correction round.
 
 ## Log
@@ -62,3 +65,5 @@ L17. ASSESS correction high via item4; reviewDue true/high_risk continuation rel
 
 L18. Scoped re-judgment: judgeA mw3dmjz3-9-1eb7 and judgeB mw3dmk2s-b-vssv each returned verified for JD-A-001,002,003, no fix-line regressions. Independent verifier mw3dmk16-a-7gsl passed120+19+12+25=176tests, exits0, no skips/timeouts; synthetic runtimes completed wait/cleanup with same-PID launch proof (not a production census). Independently exercised healthy-loop continuation was committed as regression2ef8eb36eb557538b55c3b1a77e6ee643004fcca. Final parent check146passed (120supervisor+1healthy+25determinism/DOM), exit0;177unique scoped tests green including separately run wrapper/lifespan31. No broad/full suite, real-data/cache/build or production validation claimed.
 L19. Final test-only ASSESS returned medium/unassessable due untracked selection; no native lifecycle invoked or retry, returned plan accepts self-verification with no extra verifier. Correction source remains independently verified; final test EOF blank line advisory removed. Known pytest-asyncio deprecation warning persists. Branch stays isolated; no push/merge/deployment. Overall JUDGMENT: ESCALATED solely because JD-B-001 requires owner storage-failure policy. Three requested A corrections are closed; no second fix round used. Suggested policy for decision: explicitly pause acquisition at a bounded pending threshold, retain unpersisted memory, report capture gap and withhold clean-shutdown receipt; volatile memory still cannot guarantee survival under crash/disk-full. Do not implement until authorized.
+
+L20. User: "si autorizo", then "no corrompas al programa.  ni tr desvies de los objetivos". Approved pending-limit policy is scoped to new aggressive-order SQLite capture, not the Binance feed or indicators. Pausing the critical consumer would transfer backlog to bounded upstream queues and disrupt feeds; avoid that redesign. Keep live recent orders/summary and return values unchanged, bound only pending SQLite records, count/report uncaptured new records, preserve already accepted pending objects until successful snapshot/ack. Default cap10000 records, constructor override for tests; no new env/config or production change. Recovery follows confirmed ack freeing capacity. At-least-once and volatile-memory caveats remain. Additive capture metadata on existing aggressive-orders response plus rate-limited-by-transition logs; do not mark entire live pipeline unhealthy merely for capture pause.
