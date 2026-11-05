@@ -1,0 +1,479 @@
+"""CS-02a: tests del wrapper cooperativo de Uvicorn (scripts/cooperative_backend.py).
+
+Protocolo one-shot local:
+- ``control-dir/stop-<pid>.json``  -> pedido de parada ``{"token": "<secreto>"}``
+- ``control-dir/receipt-<pid>.json`` -> recibo ATÓMICO solo tras un apagado
+  cooperativo limpio (started, stop pedido, sin force_exit, lifespan sin fallo).
+
+Los tests de proceso lanzan el wrapper REAL como subprocess contra una app
+ASGI sintética, en loopback (127.0.0.1), puertos efímeros y directorios temp
+de pytest. El env del hijo se sanitiza por whitelist: el hijo nunca hereda
+credenciales del repo. Ningún test toca data/, logs/ ni red fuera de loopback.
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import os
+import secrets
+import socket
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+WRAPPER_PATH = REPO_ROOT / "scripts" / "cooperative_backend.py"
+
+CREATE_NO_WINDOW = 0x08000000 if sys.platform == "win32" else 0
+
+# Whitelist de env para el hijo: NUNCA os.environ.copy() (evita fugar
+# BINANCE_API_KEY, ANTHROPIC_API_KEY, tokens, etc. al proceso hijo).
+_CHILD_ENV_ALLOWLIST = (
+    "PATH",
+    "PATHEXT",
+    "SYSTEMROOT",
+    "SYSTEMDRIVE",
+    "WINDIR",
+    "COMSPEC",
+    "TEMP",
+    "TMP",
+)
+
+
+def _load_wrapper_module():
+    """Carga el módulo del wrapper por ruta (scripts/ no es package)."""
+    spec = importlib.util.spec_from_file_location("cooperative_backend", WRAPPER_PATH)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+@pytest.fixture(scope="module")
+def wrapper():
+    return _load_wrapper_module()
+
+
+@pytest.fixture(scope="module")
+def app_dir(tmp_path_factory) -> Path:
+    """App ASGI sintética importable, escrita en tmp (fuera del repo)."""
+    directory = tmp_path_factory.mktemp("cooperative_backend_app")
+    good_app = directory / "synth_app.py"
+    good_app.write_text(
+        "import json\n"
+        "import os\n"
+        "\n"
+        "async def app(scope, receive, send):\n"
+        "    if scope['type'] == 'lifespan':\n"
+        "        while True:\n"
+        "            message = await receive()\n"
+        "            if message['type'] == 'lifespan.startup':\n"
+        "                await send({'type': 'lifespan.startup.complete'})\n"
+        "            elif message['type'] == 'lifespan.shutdown':\n"
+        "                marker = os.environ['RTB_TEST_SHUTDOWN_MARKER']\n"
+        "                with open(marker, 'w', encoding='utf-8') as fh:\n"
+        "                    json.dump({'graceful': True}, fh)\n"
+        "                await send({'type': 'lifespan.shutdown.complete'})\n"
+        "        return\n"
+        "    if scope['type'] == 'http':\n"
+        "        body = b'ok'\n"
+        "        await send({'type': 'http.response.start', 'status': 200,\n"
+        "                    'headers': [(b'content-length', str(len(body)).encode())]})\n"
+        "        await send({'type': 'http.response.body', 'body': body})\n",
+        encoding="utf-8",
+    )
+    # Variante con lifespan.shutdown FALLIDO (envía lifespan.shutdown.failed).
+    bad_app = directory / "synth_app_bad_lifespan.py"
+    bad_app.write_text(
+        "async def app(scope, receive, send):\n"
+        "    if scope['type'] == 'lifespan':\n"
+        "        while True:\n"
+        "            message = await receive()\n"
+        "            if message['type'] == 'lifespan.startup':\n"
+        "                await send({'type': 'lifespan.startup.complete'})\n"
+        "            elif message['type'] == 'lifespan.shutdown':\n"
+        "                await send({'type': 'lifespan.shutdown.failed',\n"
+        "                            'message': 'synthetic shutdown failure'})\n"
+        "                return\n"
+        "        return\n"
+        "    if scope['type'] == 'http':\n"
+        "        body = b'ok'\n"
+        "        await send({'type': 'http.response.start', 'status': 200,\n"
+        "                    'headers': [(b'content-length', str(len(body)).encode())]})\n"
+        "        await send({'type': 'http.response.body', 'body': body})\n",
+        encoding="utf-8",
+    )
+    return directory
+
+
+def _child_env(token: str | None, shutdown_marker: Path | None) -> dict[str, str]:
+    env = {key: os.environ[key] for key in _CHILD_ENV_ALLOWLIST if key in os.environ}
+    env["PYTHONIOENCODING"] = "utf-8"
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    if token is not None:
+        env["RTB_BACKEND_STOP_TOKEN"] = token
+    if shutdown_marker is not None:
+        env["RTB_TEST_SHUTDOWN_MARKER"] = str(shutdown_marker)
+    return env
+
+
+def _free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
+
+
+def _launch(
+    app_dir: Path,
+    module_name: str,
+    port: int,
+    control_dir: Path,
+    token: str | None,
+    shutdown_marker: Path | None = None,
+) -> subprocess.Popen:
+    cmd = [
+        sys.executable, "-X", "utf8", str(WRAPPER_PATH),
+        "--app", f"{module_name}:app",
+        "--app-dir", str(app_dir),
+        "--host", "127.0.0.1",
+        "--port", str(port),
+        "--control-dir", str(control_dir),
+    ]
+    return subprocess.Popen(
+        cmd,
+        cwd=str(app_dir),
+        env=_child_env(token, shutdown_marker),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        creationflags=CREATE_NO_WINDOW,
+    )
+
+
+def _wait_http_ready(port: int, timeout: float = 20.0) -> None:
+    deadline = time.time() + timeout
+    url = f"http://127.0.0.1:{port}/"
+    last_exc: Exception | None = None
+    while time.time() < deadline:
+        try:
+            with urllib.request.urlopen(url, timeout=1) as response:
+                if response.status == 200:
+                    return
+        except (urllib.error.URLError, OSError) as exc:  # connection refused, etc.
+            last_exc = exc
+        time.sleep(0.15)
+    raise AssertionError(f"synthetic server never became ready on {url}: {last_exc}")
+
+
+class _Child:
+    """Wrapper de subprocess con cleanup test-owned (mata si sigue vivo)."""
+
+    def __init__(self, proc: subprocess.Popen) -> None:
+        self.proc = proc
+
+    @property
+    def pid(self) -> int:
+        return self.proc.pid
+
+    def is_alive(self) -> bool:
+        return self.proc.poll() is None
+
+    def wait_exit(self, timeout: float = 30.0) -> int:
+        try:
+            return self.proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired as exc:
+            raise AssertionError(
+                "cooperative backend did not exit after stop request"
+            ) from exc
+
+    def fail_with_output(self, message: str) -> AssertionError:
+        """AssertionError que incluye el output del hijo (debug sin secretos)."""
+        return AssertionError(f"{message}\n--- child output ---\n{self.output()}")
+
+    def output(self) -> str:
+        out, err = self.proc.communicate(timeout=10)
+        return (out + err).decode("utf-8", "replace")
+
+    def cleanup(self) -> None:
+        if self.proc.poll() is None:
+            self.proc.kill()
+            self.proc.wait(timeout=10)
+        if self.proc.stdout is not None:
+            self.proc.stdout.close()
+        if self.proc.stderr is not None:
+            self.proc.stderr.close()
+
+
+def _assert_no_token_leak(child: _Child, token: str) -> None:
+    text = child.output()
+    assert token not in text, "secret token leaked into child stdout/stderr"
+
+
+def _read_json(path: Path) -> dict:
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+# ── Happy path: request válida → apagado graceful + receipt + exit 0 ─────────
+
+def test_cooperative_stop_writes_receipt_and_shutdown_gracefully(
+    wrapper, app_dir, tmp_path
+):
+    control_dir = tmp_path / "control"
+    shutdown_marker = tmp_path / "shutdown_marker.json"
+    token = secrets.token_hex(16)
+    port = _free_port()
+    child = _Child(
+        _launch(app_dir, "synth_app", port, control_dir, token, shutdown_marker)
+    )
+    try:
+        _wait_http_ready(port)
+        pending = wrapper.pending_stop_path(control_dir, child.pid)
+        receipt = wrapper.receipt_path(control_dir, child.pid)
+
+        wrapper.write_stop_request(control_dir, child.pid, token)
+        returncode = child.wait_exit()
+
+        assert returncode == 0
+        assert receipt.exists(), "receipt must be written after clean cooperative stop"
+        data = _read_json(receipt)
+        assert data["pid"] == child.pid, "receipt must bind the child PID"
+        assert data["token"] == token, "receipt must bind the same shared token"
+        # Apagado graceful: el lifespan de la app sintética corrió shutdown.
+        assert shutdown_marker.exists(), "lifespan shutdown never ran"
+        assert _read_json(shutdown_marker) == {"graceful": True}
+        # One-shot: el pedido consumido se retira.
+        assert not pending.exists(), "consumed stop request must be removed"
+        # El recibo se escribe DESPUÉS de que serve() retorna (lifespan shutdown
+        # corrió antes): orden marker <= receipt por mtime.
+        assert (
+            shutdown_marker.stat().st_mtime <= receipt.stat().st_mtime
+        ), "receipt must be written after lifespan shutdown completed"
+        _assert_no_token_leak(child, token)
+    finally:
+        child.cleanup()
+
+
+# ── Token inválido: ignorado, sin receipt, el proceso sigue vivo ─────────────
+
+def test_invalid_token_is_ignored(wrapper, app_dir, tmp_path):
+    control_dir = tmp_path / "control"
+    shutdown_marker = tmp_path / "shutdown_marker_invalid.json"
+    token = secrets.token_hex(16)
+    wrong_token = secrets.token_hex(16)
+    assert wrong_token != token
+    port = _free_port()
+    child = _Child(
+        _launch(app_dir, "synth_app", port, control_dir, token, shutdown_marker)
+    )
+    try:
+        _wait_http_ready(port)
+        pending = wrapper.pending_stop_path(control_dir, child.pid)
+
+        wrapper.write_stop_request(control_dir, child.pid, wrong_token)
+        time.sleep(2.0)
+        assert child.is_alive(), "invalid token must NOT stop the server"
+        assert not wrapper.receipt_path(
+            control_dir, child.pid
+        ).exists(), "invalid token must never produce a receipt"
+        assert pending.exists(), "invalid request must stay pending (ignored, not consumed)"
+
+        wrapper.write_stop_request(control_dir, child.pid, token)
+        returncode = child.wait_exit()
+        if returncode != 0:
+            raise child.fail_with_output(f"expected exit 0 after valid stop, got {returncode}")
+        assert wrapper.receipt_path(control_dir, child.pid).exists()
+        assert shutdown_marker.exists(), "graceful shutdown must run after the valid request"
+        _assert_no_token_leak(child, token)
+    finally:
+        child.cleanup()
+
+
+# ── Lifespan con shutdown fallido: NO hay receipt ────────────────────────────
+
+def test_failing_lifespan_shutdown_yields_no_receipt(wrapper, app_dir, tmp_path):
+    control_dir = tmp_path / "control"
+    token = secrets.token_hex(16)
+    port = _free_port()
+    child = _Child(_launch(app_dir, "synth_app_bad_lifespan", port, control_dir, token))
+    try:
+        _wait_http_ready(port)
+        wrapper.write_stop_request(control_dir, child.pid, token)
+        returncode = child.wait_exit()
+        assert returncode != 0, "no receipt implies a non-zero exit code"
+        assert not wrapper.receipt_path(
+            control_dir, child.pid
+        ).exists(), "failing lifespan shutdown must NOT produce a receipt"
+        _assert_no_token_leak(child, token)
+    finally:
+        child.cleanup()
+
+
+# ── Sin pedido: el servidor queda vivo hasta cleanup del dueño del test ──────
+
+def test_no_request_server_stays_alive_until_test_owned_cleanup(
+    wrapper, app_dir, tmp_path
+):
+    control_dir = tmp_path / "control"
+    token = secrets.token_hex(16)
+    port = _free_port()
+    child = _Child(_launch(app_dir, "synth_app", port, control_dir, token))
+    try:
+        _wait_http_ready(port)
+        time.sleep(1.5)
+        assert child.is_alive(), "without a stop request the server must stay alive"
+        assert not wrapper.receipt_path(
+            control_dir, child.pid
+        ).exists(), "no receipt without a stop request"
+    finally:
+        # Cleanup test-owned: el test es el dueño del proceso hijo.
+        child.cleanup()
+        assert not wrapper.receipt_path(control_dir, child.pid).exists()
+
+
+# ── CLI: falta el token o el control-dir → fallo rápido, sin servidor ────────
+
+def test_cli_fails_fast_without_stop_token(app_dir, tmp_path):
+    port = _free_port()
+    proc = _launch(app_dir, "synth_app", port, tmp_path / "control", token=None)
+    try:
+        returncode = proc.wait(timeout=15)
+        assert returncode != 0, "missing RTB_BACKEND_STOP_TOKEN must fail the CLI"
+        out, err = proc.communicate(timeout=10)
+        text = (out + err).decode("utf-8", "replace")
+        # Debe ser NUESTRO gate de validación, no un crash de import:
+        assert "RTB_BACKEND_STOP_TOKEN" in text
+        assert "Traceback" not in text, "token gate must fail fast, not crash"
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=10)
+
+
+def test_cli_fails_without_control_dir_arg(app_dir, tmp_path):
+    token = secrets.token_hex(16)
+    cmd = [
+        sys.executable, "-X", "utf8", str(WRAPPER_PATH),
+        "--app", "synth_app:app",
+        "--app-dir", str(app_dir),
+        "--host", "127.0.0.1",
+        "--port", str(_free_port()),
+    ]
+    proc = subprocess.Popen(
+        cmd,
+        cwd=str(app_dir),
+        env=_child_env(token, None),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        creationflags=CREATE_NO_WINDOW,
+    )
+    try:
+        returncode = proc.wait(timeout=15)
+        assert returncode != 0, "missing --control-dir must fail the CLI"
+        out, err = proc.communicate(timeout=10)
+        text = (out + err).decode("utf-8", "replace")
+        # Debe ser el gate de argparse, no un crash de import:
+        assert "--control-dir" in text
+        assert "Traceback" not in text, "argparse gate must fail fast, not crash"
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=10)
+
+
+# ── Unidades in-process: parseo fail-closed y binding de filename ────────────
+
+
+# ── lifespan_shutdown_was_clean: veredicto fail-closed estricto (attrs) ──────
+
+class TestLifespanShutdownWasCleanStrictAttrs:
+    """El veredicto de lifespan limpio exige el feature de lifespan PRESENTE y
+    ``shutdown_failed``/``error_occurred`` ambos EXPLÍCITAMENTE ``False`` (bool).
+    Ausencia del lifespan, atributos ausentes, ``None`` o tipos inesperados ⇒
+    ``False`` (sin recibo). El viejo ``getattr(..., False)`` era fail-open: un
+    lifespan sin los atributos (o con ``None``/``0``) pasaba como limpio."""
+
+    @staticmethod
+    def _server(lifespan):
+        return SimpleNamespace(lifespan=lifespan)
+
+    def test_explicit_false_for_both_flags_is_clean(self, wrapper):
+        lifespan = SimpleNamespace(shutdown_failed=False, error_occurred=False)
+        assert wrapper.lifespan_shutdown_was_clean(self._server(lifespan)) is True
+
+    def test_missing_lifespan_feature_is_not_clean(self, wrapper):
+        assert wrapper.lifespan_shutdown_was_clean(SimpleNamespace()) is False
+        assert wrapper.lifespan_shutdown_was_clean(SimpleNamespace(lifespan=None)) is False
+
+    def test_missing_shutdown_failed_attr_is_not_clean(self, wrapper):
+        lifespan = SimpleNamespace(error_occurred=False)  # shutdown_failed ausente
+        assert wrapper.lifespan_shutdown_was_clean(self._server(lifespan)) is False
+
+    def test_missing_error_occurred_attr_is_not_clean(self, wrapper):
+        lifespan = SimpleNamespace(shutdown_failed=False)  # error_occurred ausente
+        assert wrapper.lifespan_shutdown_was_clean(self._server(lifespan)) is False
+
+    def test_none_attrs_are_not_clean(self, wrapper):
+        lifespan = SimpleNamespace(shutdown_failed=None, error_occurred=None)
+        assert wrapper.lifespan_shutdown_was_clean(self._server(lifespan)) is False
+
+    @pytest.mark.parametrize("bad", [0, 1, "no", True])
+    def test_unexpected_attr_types_are_not_clean(self, wrapper, bad):
+        lifespan = SimpleNamespace(shutdown_failed=bad, error_occurred=False)
+        assert wrapper.lifespan_shutdown_was_clean(self._server(lifespan)) is False
+        lifespan = SimpleNamespace(shutdown_failed=False, error_occurred=bad)
+        assert wrapper.lifespan_shutdown_was_clean(self._server(lifespan)) is False
+
+
+def test_stop_request_roundtrip_and_filename_binding(wrapper, tmp_path):
+    control_dir = tmp_path / "control"
+    wrapper.write_stop_request(control_dir, 4242, "x" * 32)
+    expected = control_dir / "stop-4242.json"
+    assert expected.exists(), "pending marker filename must be bound to the pid"
+    assert wrapper.read_stop_request(expected) == "x" * 32
+    # Un pid distinto tiene su propio filename: no hay cross-talk.
+    assert not wrapper.pending_stop_path(control_dir, 4243).exists()
+
+
+def test_read_stop_request_is_fail_closed(wrapper, tmp_path):
+    control_dir = tmp_path / "control"
+    control_dir.mkdir()
+    cases = {
+        "not-json": b"garbage",
+        "not-object": b'["x" * 32]',
+        "missing-token": b'{"tok": "x"}',
+        "extra-keys": b'{"token": "' + b"x" * 32 + b'", "extra": 1}',
+        "non-string-token": b'{"token": 123}',
+        "too-large": b'{"token": "' + b"x" * 8192 + b'"}',
+    }
+    for name, raw in cases.items():
+        path = control_dir / f"stop-9999-{name}.json"
+        path.write_bytes(raw)
+        assert wrapper.read_stop_request(path) is None, f"case {name} must be rejected"
+    # Archivo inexistente -> None (fail-closed).
+    assert wrapper.read_stop_request(control_dir / "stop-0000.json") is None
+
+
+def test_token_must_match_constant_time(wrapper):
+    assert wrapper.token_matches("a" * 32, "a" * 32) is True
+    assert wrapper.token_matches("a" * 32, "b" * 32) is False
+    assert wrapper.token_matches("a" * 32, "a" * 31) is False
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows symlink probe")
+def test_read_stop_request_rejects_symlink(wrapper, tmp_path):
+    control_dir = tmp_path / "control"
+    control_dir.mkdir()
+    target = tmp_path / "real.json"
+    target.write_text(json.dumps({"token": "y" * 32}), encoding="utf-8")
+    link = control_dir / "stop-7777.json"
+    try:
+        os.symlink(target, link)
+    except OSError:
+        pytest.skip("symlink creation not permitted for this user")
+    assert wrapper.read_stop_request(link) is None, "symlinked control file must be rejected"

@@ -24,6 +24,8 @@ logs/*.prof
 logs/profile_*.txt
 logs/ai_last_raw.txt
 logs/supervisor_state.json
+# Local shutdown requests and receipts contain secret stop tokens.
+logs/cooperative_control/
 logs/full_suite_status.txt
 data/
 !backend_nautilus/data/

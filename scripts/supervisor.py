@@ -21,14 +21,17 @@ from __future__ import annotations
 import argparse
 import contextlib
 import csv
+import hmac
 import io
 import json
 import logging
 import logging.handlers
+import math
 import os
 import secrets
 import signal
 import socket
+import stat
 import subprocess
 import sys
 import time
@@ -390,6 +393,9 @@ def _load_state() -> dict:
             # Lo limpia SOLO un boot real (_stamp_session_boot).
             state.setdefault("supervisor_intentionally_stopped", False)
             state.setdefault("stopped_at", None)
+            # CS-02b: credenciales de parada cooperativa del backend.
+            state.setdefault("backend_coop_token", None)
+            state.setdefault("backend_coop_control_dir", None)
             return state
         except Exception:
             pass
@@ -424,6 +430,8 @@ def _load_state() -> dict:
         "last_detected_gap": None,
         "supervisor_intentionally_stopped": False,
         "stopped_at": None,
+        "backend_coop_token": None,
+        "backend_coop_control_dir": None,
     }
 
 
@@ -1324,8 +1332,25 @@ def _find_rtb_backend_pids(exclude_pid: int | None = None) -> list[int]:
 
     Returns:
         Lista de PIDs de procesos uvicorn backend.main:app encontrados.
+
+    Ante cualquier fallo de la sonda retorna ``[]`` (contrato legacy); el
+    tri-estado "certain vs indemostrable" vive en ``_scan_rtb_backend_pids``.
     """
-    pids: list[int] = []
+    pids, _certain = _scan_rtb_backend_pids(exclude_pid)
+    return pids
+
+
+def _scan_rtb_backend_pids(exclude_pid: int | None = None) -> tuple[list[int], bool]:
+    """Escaneo WMI de backends del proyecto. Retorna ``(pids, certain)``.
+
+    ``certain=False`` cuando la sonda NO pudo correr (subprocess falló,
+    timeout, rc != 0 o salida no parseable): la ausencia de PIDs en ese caso
+    NO prueba que no haya backends. Un rc 0 con salida vacía es una respuesta
+    sana sin matches (cierta). Los paths que necesitan distinguir "confirmado
+    ausente" de "indemostrable" (identidad de un PID rastreado, fix B2)
+    consumen este tri-estado; los consumidores legacy siguen usando
+    ``_find_rtb_backend_pids``.
+    """
     ps_args, ps_env = _build_find_rtb_backend_ps_invocation(str(ROOT_DIR))
     try:
         result = subprocess.run(
@@ -1336,11 +1361,19 @@ def _find_rtb_backend_pids(exclude_pid: int | None = None) -> list[int]:
             env=ps_env,
             creationflags=CREATE_NO_WINDOW,
         )
+        if result.returncode != 0:
+            logger.debug(
+                "Get-CimInstance rc=%s detectando uvicorn: %s",
+                result.returncode, (result.stderr or "").strip()[:200],
+            )
+            return [], False
         out = (result.stdout or "").strip()
         if not out:
-            return pids
+            # Corrida sana sin matches: ausencia de PIDs CONFIRMADA.
+            return [], True
         data = json.loads(out)
         items = data if isinstance(data, list) else [data]
+        pids: list[int] = []
         for item in items:
             if not isinstance(item, dict):
                 continue
@@ -1350,9 +1383,35 @@ def _find_rtb_backend_pids(exclude_pid: int | None = None) -> list[int]:
                 continue
             if pid > 0 and pid != exclude_pid:
                 pids.append(pid)
+        return pids, True
     except Exception as exc:
         logger.debug("Get-CimInstance falló detectando uvicorn: %s", exc)
-    return pids
+        return [], False
+
+
+def _backend_identity_probe(pid: int) -> bool | None:
+    """Tri-estado de identidad de proyecto para ``pid`` (fix B2).
+
+    Returns:
+        True  — la sonda WMI corrió limpia y lista al PID como backend del
+                proyecto (identidad probada).
+        False — la sonda WMI corrió limpia y el PID NO es un backend del
+                proyecto (ausencia CONFIRMADA: referencia stale o PID
+                reutilizado por un proceso ajeno).
+        None  — la sonda NO pudo determinar identidad (WMI degradado): nada
+                queda probado; los callers deben fallar cerrado.
+
+    El positivo pasa por ``_is_pid_trusted_backend`` (misma sonda): si el PID
+    figura como backend, la identidad queda probada sin un segundo escaneo.
+    """
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
+        return None
+    if _is_pid_trusted_backend(pid):
+        return True
+    pids, certain = _scan_rtb_backend_pids(exclude_pid=os.getpid())
+    if not certain:
+        return None
+    return pid in pids
 
 
 def _build_find_rtb_backend_ps_invocation(root_dir: str) -> tuple[list[str], dict[str, str]]:
@@ -1362,12 +1421,12 @@ def _build_find_rtb_backend_ps_invocation(root_dir: str) -> tuple[list[str], dic
         "if ([string]::IsNullOrWhiteSpace($rootDir)) { exit 0 }; "
         "$rootEscaped = [regex]::Escape($rootDir); "
         "$rootLiteral = $rootDir.Replace('[', '[[]').Replace(']', '[]]'); "
-        "$rootPrefix = $rootLiteral.TrimEnd('\\') + '\\\\*'; "
+        "$rootPrefix = $rootLiteral.TrimEnd('\\') + '\\*'; "
         "$appDirPattern = \"--app-dir\\s+`\"?\" + $rootEscaped + \"`\"?(?:\\s|`$)\"; "
         "Get-CimInstance Win32_Process -Filter "
         "\"Name='python.exe' OR Name='python3.exe' OR Name='pythonw.exe'\" "
         "| Where-Object { "
-        "$_.CommandLine -like '*uvicorn*' "
+        "(($_.CommandLine -like '*uvicorn*') -or ($_.CommandLine -like '*cooperative_backend.py*')) "
         "-and $_.CommandLine -like '*backend.main:app*' "
         "-and ("
         "  ($_.CommandLine -match $appDirPattern) "
@@ -1399,6 +1458,12 @@ def _is_pid_trusted_backend(pid: int) -> bool:
 def _kill_all_rtb_backends(exclude_pid: int | None = None) -> int:
     """Mata todos los procesos uvicorn backend.main detectados.
 
+    .. deprecated:: CS-02b
+        Retirada de los caminos del supervisor para BACKEND: la parada de
+        backends es ahora exclusivamente cooperativa (ver sección CS-02b
+        abajo). La función queda definida solo por compatibilidad; los paths
+        vivos ya NO la invocan para backends.
+
     Returns:
         Cantidad de PIDs terminados.
     """
@@ -1407,6 +1472,434 @@ def _kill_all_rtb_backends(exclude_pid: int | None = None) -> int:
         logger.warning("Backend uvicorn huérfano detectado (PID %d) — matando", pid)
         _kill_pid(pid)
     return len(pids)
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# CS-02b: parada cooperativa del backend (scripts/cooperative_backend.py)
+#
+# El backend se lanza SIEMPRE vía el wrapper cooperativo. La parada de CUALQUIER
+# backend de este proyecto es exclusivamente cooperativa: pedido atómico
+# ``stop-<pid>.json`` (token compartido por env) en un control-dir local al
+# worktree, espera ACOTADA de exit del PID + recibo ``receipt-<pid>.json`` con
+# {pid, token, event} matching. NINGÚN path mata un backend (ni taskkill ni
+# proc.kill ni --force): ante timeout, recibo ausente/inválido, proceso viejo
+# sin credenciales, proceso unhealthy o dueño ambiguo → FAIL-CLOSED: abortar
+# la acción destructiva (sin lanzar un segundo escritor, sin reportar éxito)
+# y requerir intervención del operador. La excepción one-time de riesgo para
+# el proceso viejo ya-corriendo es una ventana SEPARADA autorizada por el
+# owner — no existe fallback implícito hacia ella.
+#
+# Caveat: el token vive en el state file persistido (ACL por defecto, no
+# privada) — asumimos estación operador single-user; hardening ACL pendiente.
+# El recibo prueba SOLO la finalización del lifespan de Uvicorn, NO la
+# durabilidad de registros de recorders (gap a reportar en CS-03).
+# ══════════════════════════════════════════════════════════════════════════════
+
+
+def _env_positive_float(name: str, default: float) -> float:
+    """Float > 0 FINITO desde env de PROCESO, si no el default.
+
+    Rechaza explícitamente inf/-inf/nan y overflow a infinito (``1e400``):
+    un ``RTB_COOP_STOP_TIMEOUT_S=inf`` convertiría toda espera acotada del
+    stop cooperativo en una espera eterna. NaN además falla ``> 0`` por sí
+    solo; el chequeo ``isfinite`` cubre ambas direcciones del infinito.
+    """
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        parsed = float(raw.strip())
+    except ValueError:
+        return default
+    if not math.isfinite(parsed) or parsed <= 0:
+        return default
+    return parsed
+
+
+COOP_WRAPPER_PATH = ROOT_DIR / "scripts" / "cooperative_backend.py"
+COOP_CONTROL_DIR = LOGS_DIR / "cooperative_control"   # local al worktree, bajo logs/
+COOP_STOP_EVENT = "cooperative_stop"
+COOP_STOP_TIMEOUT_S = _env_positive_float("RTB_COOP_STOP_TIMEOUT_S", 30.0)
+COOP_POLL_INTERVAL_S = 0.25
+# Mismo límite fail-closed que el wrapper (MAX_CONTROL_FILE_BYTES).
+COOP_CONTROL_MAX_BYTES = 4096
+
+
+def _coop_pending_path(control_dir: Path | str, pid: int) -> Path:
+    """Filename del pedido de parada, ligado al PID a detener (protocolo wrapper)."""
+    return Path(control_dir) / f"stop-{pid}.json"
+
+
+def _coop_receipt_path(control_dir: Path | str, pid: int) -> Path:
+    """Filename del recibo de apagado cooperativo, ligado al mismo PID."""
+    return Path(control_dir) / f"receipt-{pid}.json"
+
+
+def _write_coop_stop_request(control_dir: Path | str, pid: int, token: str) -> None:
+    """Escribe el pedido de parada atómico ``stop-<pid>.json`` (lado supervisor).
+
+    Espeja ``cooperative_backend.write_stop_request``: mismo schema
+    ``{"token": <secreto>}``, escritura tmp + ``os.replace`` atómica. El token
+    NUNCA se loguea ni viaja por argv.
+    """
+    control_dir = Path(control_dir)
+    control_dir.mkdir(parents=True, exist_ok=True)
+    data = json.dumps({"token": token}, separators=(",", ":")).encode("utf-8")
+    tmp_path = control_dir / f".tmp-stop-{pid}-{os.getpid()}.json"
+    tmp_path.write_bytes(data)
+    os.replace(tmp_path, _coop_pending_path(control_dir, pid))
+
+
+def _read_coop_receipt(control_dir: Path | str, pid: int, token: str) -> bool:
+    """True SOLO con recibo exacto ``{pid, token, event: cooperative_stop}``.
+
+    Parseo fail-closed (espejo del wrapper): symlinks/reparse points
+    rechazados, tamaño acotado, schema estricto de 3 keys, token comparado en
+    tiempo constante. Cualquier duda → False (nunca se interpreta como recibo).
+    """
+    path = _coop_receipt_path(control_dir, pid)
+    try:
+        st = path.lstat()
+        if stat.S_ISLNK(st.st_mode):
+            return False
+        reparse_attr = getattr(st, "st_file_attributes", 0)
+        if reparse_attr & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+            return False
+        if st.st_size > COOP_CONTROL_MAX_BYTES:
+            return False
+        raw = path.read_bytes()
+        if len(raw) > COOP_CONTROL_MAX_BYTES:
+            return False
+        obj = json.loads(raw.decode("utf-8"))
+        if not isinstance(obj, dict) or set(obj.keys()) != {"pid", "token", "event"}:
+            return False
+        if obj.get("event") != COOP_STOP_EVENT:
+            return False
+        if not isinstance(obj.get("pid"), int) or isinstance(obj.get("pid"), bool):
+            return False
+        if obj.get("pid") != pid:
+            return False
+        provided = obj.get("token")
+        if not isinstance(provided, str):
+            return False
+        return hmac.compare_digest(str(token).encode("utf-8"), provided.encode("utf-8"))
+    except (OSError, ValueError, UnicodeDecodeError, TypeError):
+        return False
+
+
+def _remove_stale_coop_files(control_dir: Path | str, pid: int) -> None:
+    """Borra stop/receipt residuales de lanzamientos previos para ``pid``.
+
+    Anti reutilización de PID (CS-02b hardening): un ``stop-<pid>.json`` o
+    ``receipt-<pid>.json`` de un proceso ANTERIOR con el mismo PID no debe
+    sobrevivir a un lanzamiento nuevo — un recibo viejo jamás debe poder
+    hacerse pasar por el apagado de otro proceso. Borrado safe/best-effort:
+    solo archivos regulares dentro de un directorio real (se rechazan
+    symlinks/reparse points y directorios inexistentes); FileNotFoundError y
+    OSError se tragan — una limpieza fallida jamás bloquea el lanzamiento ni
+    el pedido (el match de token sigue siendo la prueba primaria).
+    """
+    try:
+        cdir = Path(control_dir)
+        if cdir.is_symlink() or not cdir.is_dir():
+            return
+        for path in (_coop_pending_path(cdir, pid), _coop_receipt_path(cdir, pid)):
+            try:
+                if path.is_symlink() or not path.is_file():
+                    continue
+                path.unlink()
+            except FileNotFoundError:
+                pass
+            except OSError as exc:
+                logger.debug(
+                    "No se pudo borrar archivo de control cooperativo %s: %s", path, exc
+                )
+    except OSError as exc:
+        logger.debug(
+            "Limpieza de archivos cooperativos omitida para PID %d: %s", pid, exc
+        )
+
+
+def _coop_stop_confirmed(
+    control_dir: Path | str | None,
+    pid: int,
+    token: str | None,
+    liveness: bool | None,
+) -> bool:
+    """Predicado ÚNICO de "clean": recibo matching AND exit CONFIRMADO.
+
+    Lo comparten el pre-chequeo y el loop de espera de
+    ``_request_cooperative_backend_stop``. Exigir AMBAS pruebas en un solo
+    lugar evita que las dos superficies diverjan: un recibo matching con el
+    PID aún vivo, o con la sonda de liveness indeterminada (None), JAMÁS
+    acredita un apagado limpio. Sin token/control-dir no hay recibo válido.
+    """
+    return (
+        liveness is False
+        and bool(token)
+        and bool(control_dir)
+        and _read_coop_receipt(control_dir, pid, token)
+    )
+
+
+def _request_cooperative_backend_stop(
+    state: dict,
+    pid: int,
+    *,
+    max_wait_s: float | None = None,
+    port_pid: int | None = None,
+) -> str:
+    """Pide la parada cooperativa de ``pid`` y espera (acotado) exit + recibo.
+
+    Retorna:
+      - "clean"   : PID terminó (exit PROBADO) Y recibo matching {pid, token,
+                    event}. Ambas condiciones son obligatorias: un recibo
+                    temprano/residual con el proceso aún vivo (o con el PID
+                    reutilizado por otro proceso) JAMÁS acredita un apagado
+                    limpio.
+      - "exited" : PID terminó sin recibo válido (apagado no cooperativo / ya
+                    estaba muerto). NO se escribe pedido si ya estaba muerto.
+      - "timeout": PID sigue vivo tras ``max_wait_s`` (default COOP_STOP_TIMEOUT_S)
+                    — incluye el caso "recibo matching pero exit no probado".
+      - "refused": fail-closed previo al pedido (sin credenciales = proceso
+                    viejo, PID sin identidad de proyecto = posible reutilización,
+                    o dueño del puerto ambiguo).
+
+    JAMÁS mata nada: la única vía de parada es el wrapper (Uvicorn dueño del
+    apagado). Antes de escribir el pedido revalida la identidad del PID contra
+    ``_find_rtb_backend_pids`` (proyecto/root exactos) — anti reutilización de
+    PID. ``port_pid`` (opcional) valida el candidato creado como dueño del
+    puerto: si el puerto pasó a manos de OTRO PID se rechaza el pedido.
+    Los archivos de control residuales de lanzamientos previos con el mismo
+    PID se eliminan antes de escribir el pedido (anti reutilización); si ya
+    existe un recibo matching para ESTE pid+token, el apagado ya fue pedido y
+    reconocido: no se reescribe un segundo pedido, solo se espera el exit.
+
+    Tri-estado (fix C1 en superficie cooperativa): la sonda de liveness es
+    ``_pid_liveness``. SOLO un False CONFIRMADO habilita "exited" o "clean"
+    (recibo + exit probado). Una sonda indeterminada (None) es un POSIBLE
+    writer vivo: con identidad de proyecto probada se escribe el pedido y se
+    espera hasta timeout; sin identidad probada se REFUSA. Jamás colapsa a
+    "exited"/"clean" ni habilita relanzamientos sobre un posible escritor.
+    """
+    if max_wait_s is None:
+        max_wait_s = COOP_STOP_TIMEOUT_S
+    token = state.get("backend_coop_token")
+    control_dir = state.get("backend_coop_control_dir")
+    liveness = _pid_liveness(pid)
+    if liveness is False:
+        # Nada que detener: un PID CONFIRMADO muerto no recibe pedidos ni
+        # recibe kills. Única excepción: un recibo matching acredita que ESTE
+        # proceso (pid + token de ESTE lanzamiento) completó un apagado
+        # cooperativo limpio antes de exit — jamás degradarlo a "exited".
+        if _coop_stop_confirmed(control_dir, pid, token, liveness):
+            return "clean"
+        return "exited"
+    if not token or not control_dir:
+        logger.error(
+            "Backend (PID %d) sin credenciales de parada cooperativa en el state "
+            "(proceso viejo pre-CS-02b) — fail-closed: NO se mata. La parada del "
+            "proceso viejo requiere la ventana de mantenimiento separada y "
+            "explícitamente autorizada por el owner.",
+            pid,
+        )
+        return "refused"
+    # Revalidación de identidad ANTES del pedido: PID vivo pero ya no es un
+    # backend de este proyecto (reutilización de PID) → jamás escribir pedido.
+    if pid not in _find_rtb_backend_pids(exclude_pid=os.getpid()):
+        logger.error(
+            "PID %d ya NO corresponde a un backend de este proyecto (posible "
+            "reutilización de PID) — pedido de parada cooperativa RECHAZADO.",
+            pid,
+        )
+        return "refused"
+    if port_pid is not None and port_pid != pid:
+        logger.error(
+            "Dueño del puerto 8000 ambiguo: se esperaba PID %d pero el puerto "
+            "está en manos de PID %d — pedido de parada RECHAZADO (fail-closed).",
+            pid, port_pid,
+        )
+        return "refused"
+    if _read_coop_receipt(control_dir, pid, token):
+        # Recibo ya presente para ESTE pid+token: el apagado cooperativo fue
+        # pedido y reconocido por otra vía. NO se borra (no es stale) ni se
+        # reescribe un segundo pedido — solo se espera exit. "clean" exige
+        # recibo AND exit probado; el loop de abajo lo decide.
+        logger.info(
+            "Recibo cooperativo ya presente para el backend (PID %d) — esperando "
+            "exit probado sin reescribir el pedido.", pid,
+        )
+    else:
+        # F2: borrar stop/receipt residuales de un lanzamiento previo con el
+        # mismo PID antes de escribir el pedido. Si un recibo aparece DESPUÉS
+        # de esta limpieza es porque el wrapper de ESTE lanzamiento lo escribió.
+        _remove_stale_coop_files(control_dir, pid)
+        try:
+            _write_coop_stop_request(control_dir, pid, token)
+        except OSError as exc:
+            # Fail-closed: el pedido no llegó al disco (control dir inaccesible,
+            # permisos, path inválido). No se reintenta, no se mata nada y no se
+            # escribe un segundo pedido: la operación destructiva se aborta.
+            # El mensaje NO incluye el token (jamás se loguea el secreto).
+            logger.error(
+                "No se pudo escribir el pedido de parada cooperativa del backend "
+                "(PID %d, control dir %s): %s — fail-closed: no se mata ningún "
+                "proceso y se aborta la operación. Intervención del operador "
+                "requerida.",
+                pid, control_dir, exc,
+            )
+            return "refused"
+    logger.info(
+        "Pedido de parada cooperativa escrito para el backend (PID %d); "
+        "esperando exit + recibo limpio (hasta %.0fs)...",
+        pid, max_wait_s,
+    )
+    deadline = time.monotonic() + max_wait_s
+    while True:
+        # "clean" exige AMBAS pruebas: recibo matching Y exit CONFIRMADO del
+        # PID (``_pid_liveness`` is False). Un recibo sin exit probado (wrapper
+        # aún terminando, recibo residual, o sonda indeterminada) NUNCA retorna
+        # "clean". Una sonda indeterminada (None) jamás colapsa a "exited":
+        # solo un False confirmado lo habilita; None sigue esperando hasta
+        # deadline ⇒ "timeout" (fail-closed, posible writer vivo).
+        liveness = _pid_liveness(pid)
+        if _coop_stop_confirmed(control_dir, pid, token, liveness):
+            return "clean"
+        if liveness is False:
+            return "exited"
+        if time.monotonic() >= deadline:
+            return "timeout"
+        time.sleep(COOP_POLL_INTERVAL_S)
+
+
+def _resolve_tracked_backend_for_stop(state: dict) -> tuple[str, int | None]:
+    """Clasifica el PID backend rastreado antes de una parada cooperativa.
+
+    Único dueño del gate TRI-ESTADO (fix C1/B2) compartido por
+    ``_graceful_shutdown`` y ``cmd_stop`` — evita que las dos superficies
+    diverjan en el manejo de identidad/liveness indeterminadas.
+
+    Returns:
+        ``(outcome, backend_pid)`` con ``backend_pid`` = valor crudo del state
+        (aunque el gate lo haya limpiado):
+          - ``("absent", None|pid)``: sin PID rastreado, o liveness CONFIRMADA
+            muerta (False). Nada que detener.
+          - ``("proceed", pid)``: PID posiblemente vivo con identidad de
+            proyecto PROBADA (True); el caller intenta la parada cooperativa.
+          - ``("foreign", pid)``: PID posiblemente vivo pero identidad
+            CONFIRMADA ajena (False); la referencia stale YA fue limpiada del
+            state.
+          - ``("uncertain", pid)``: PID posiblemente vivo con identidad
+            INDETERMINADA (sonda WMI degradada); el caller debe abortar
+            fail-closed SIN limpiar la referencia (posible writer vivo).
+
+    Una liveness indeterminada (None) jamás se colapsa a muerto: se intenta
+    probar identidad y, si tampoco se puede, el caller aborta.
+    """
+    backend_pid = state.get("backend_pid")
+    liveness = _pid_liveness(backend_pid) if backend_pid else False
+    if not backend_pid or liveness is False:
+        return "absent", backend_pid
+    identity = _backend_identity_probe(backend_pid)
+    if identity is True:
+        return "proceed", backend_pid
+    if identity is False:
+        state["backend_pid"] = None
+        return "foreign", backend_pid
+    return "uncertain", backend_pid
+
+
+def _collect_backend_stop_candidates(state: dict, port_pid: int | None) -> list[int]:
+    """PIDs backend vivos a detener: ocupante del puerto, rastreado y huérfanos.
+
+    Dedup preservando orden (puerto → rastreado → huérfanos); solo vivos.
+    ``port_pid`` viene de la trust-probe del caller (sin re-probe acá para no
+    introducir consultas reales de netstat en paths determinísticos).
+
+    Tri-estado (fix C1): solo un False CONFIRMADO excluye un PID. Una sonda
+    indeterminada (None) es un POSIBLE escritor vivo: el PID se INCLUYE como
+    candidato para recibir el intento de parada cooperativa (cuyo fallo
+    fail-closed aborta el relanzamiento) — jamás se lo saltea como muerto.
+    """
+    candidates: list[int] = []
+    if port_pid and _pid_liveness(port_pid) is not False:
+        candidates.append(port_pid)
+    tracked = state.get("backend_pid")
+    if tracked and tracked not in candidates and _pid_liveness(tracked) is not False:
+        candidates.append(tracked)
+    for pid in _find_rtb_backend_pids(exclude_pid=os.getpid()):
+        if pid not in candidates and _pid_liveness(pid) is not False:
+            candidates.append(pid)
+    return candidates
+
+
+def _stop_backend_processes_fail_closed(
+    state: dict,
+    pids: list[int],
+    *,
+    context: str,
+    max_wait_s: float | None = None,
+    port_pid: int | None = None,
+) -> bool:
+    """Detiene cooperativamente cada PID; True SOLO si TODOS terminaron "clean".
+
+    Ante el primer fallo (timeout/exited/refused) loguea el motivo y retorna
+    False SIN matar nada y SIN intentar los PIDs restantes: el caller debe
+    abortar la acción destructiva. El chequeo de dueño del puerto aplica solo
+    al candidato que es dueño del puerto (un huérfano sin puerto no se bloquea
+    por él).
+    """
+    for pid in pids:
+        result = _request_cooperative_backend_stop(
+            state,
+            pid,
+            max_wait_s=max_wait_s,
+            port_pid=port_pid if pid == port_pid else None,
+        )
+        if result != "clean":
+            logger.error(
+                "Backend (PID %d) NO terminó por vía cooperativa (%s) [contexto=%s] — "
+                "fail-closed: no se mata ningún proceso y se aborta la operación "
+                "destructiva. Intervención del operador requerida.",
+                pid, result, context,
+            )
+            return False
+    return True
+
+
+def _sweep_orphan_backends_cooperative(
+    state: dict,
+    listening_pid: int | None,
+    tracked_pid: int | None = None,
+) -> list[int]:
+    """Barrido de huérfanos SOLO cooperativo. Retorna los PIDs que SIGUEN vivos.
+
+    Reemplaza el kill incondicional de huérfanos: cada huérfano del proyecto
+    (uvicorn backend.main sin el puerto) recibe pedido cooperativo; los que no
+    terminan limpio quedan listados como remaining y NUNCA se matan. El caller
+    decide conservar el flag de barrido pendiente y avisar al operador.
+    """
+    orphans = [
+        pid
+        for pid in _find_rtb_backend_pids(exclude_pid=os.getpid())
+        if pid != listening_pid and pid != tracked_pid
+    ]
+    remaining: list[int] = []
+    for pid in orphans:
+        result = _request_cooperative_backend_stop(state, pid)
+        if result == "clean":
+            logger.warning(
+                "Backend huérfano del proyecto (PID %d) detenido cooperativamente", pid
+            )
+        else:
+            logger.error(
+                "Backend huérfano del proyecto (PID %d) NO detenido (%s) — fail-closed: "
+                "la parada forzada de backends está deshabilitada (protocolo "
+                "cooperativo); requiere intervención del operador",
+                pid, result,
+            )
+            remaining.append(pid)
+    return remaining
 
 
 def _netstat_pid_for_port(port: int) -> int | None:
@@ -1915,13 +2408,28 @@ def _start_uvicorn(
     instance_token = secrets.token_hex(16)
     if state is not None:
         state["backend_instance_token"] = instance_token
+    # CS-02b: token de parada cooperativa — aleatorio POR LANZAMIENTO (256
+    # bits), inyectado SOLO por env (jamás argv ni logs) y persistido en el
+    # state para que CUALQUIER supervisor de este worktree (esta sesión o la
+    # siguiente) pueda pedir la parada cooperativa del hijo.
+    coop_token = secrets.token_hex(32)
+    if state is not None:
+        state["backend_coop_token"] = coop_token
+        state["backend_coop_control_dir"] = str(COOP_CONTROL_DIR)
     child_env = os.environ.copy()
     child_env["RTB_BACKEND_INSTANCE_TOKEN"] = instance_token
+    child_env["RTB_BACKEND_STOP_TOKEN"] = coop_token
+    # CS-02b: el hijo es el wrapper cooperativo (mismo cwd/app-dir/host/port;
+    # CREATE_NO_WINDOW preservado). El wrapper replica --app-dir en su argv,
+    # así que _find_rtb_backend_pids() sigue detectando la identidad del
+    # proyecto (su filtro también matchea '*cooperative_backend.py*').
     proc = subprocess.Popen(
         [
-            sys.executable, "-m", "uvicorn", "backend.main:app",
+            sys.executable, str(COOP_WRAPPER_PATH),
+            "--app", "backend.main:app",
             "--app-dir", str(ROOT_DIR),
             "--host", "0.0.0.0", "--port", "8000",
+            "--control-dir", str(COOP_CONTROL_DIR),
         ],
         cwd=str(ROOT_DIR),
         stdout=_backend_log_handle,
@@ -1929,6 +2437,12 @@ def _start_uvicorn(
         env=child_env,
         creationflags=CREATE_NO_WINDOW,
     )
+    # CS-02b hardening: borrar stop/receipt residuales para el PID del hijo.
+    # Un archivo de un proceso previo que reutilizó este PID jamás debe poder
+    # hacerse pasar por el apagado de ESTE lanzamiento (el recibo de ESTE
+    # lanzamiento requiere el token recién generado; borrar los viejos evita
+    # que un recibo residual sin exit probado confunda la acreditación).
+    _remove_stale_coop_files(COOP_CONTROL_DIR, proc.pid)
     return proc
 
 
@@ -2391,9 +2905,47 @@ def _restart_backend(state: dict, initial_startup: bool = False, reason: str | N
 
     trust = _get_backend_trust()
     tracked_pid = state.get("backend_pid")
-    tracked_backend_active = bool(
-        tracked_pid and _pid_alive(tracked_pid) and _is_pid_trusted_backend(tracked_pid)
-    )
+    tracked_backend_active = False
+    if tracked_pid:
+        # B2: el PID rastreado se resuelve por identidad TRI-STATE antes de
+        # decidir nada. Un PID reutilizado por un proceso ajeno jamás recibe
+        # un pedido de parada cooperativa (el revalidador lo rechazaría con
+        # "refused" y bloquearía el reinicio para siempre): la referencia
+        # stale se limpia y el ciclo prosigue. Con identidad INCIERTA (WMI
+        # degradado) sobre un PID posiblemente vivo, fail-closed: se preserva
+        # la referencia y el reinicio aborta (jamás un segundo escritor).
+        tracked_identity = _backend_identity_probe(tracked_pid)
+        if tracked_identity is False:
+            logger.warning(
+                "PID rastreado %d ya NO es un backend de este proyecto "
+                "(referencia stale o reutilización de PID por un proceso "
+                "ajeno) — limpiando la referencia sin enviar pedido de parada",
+                tracked_pid,
+            )
+            state["backend_pid"] = None
+            _save_state(state)
+            tracked_pid = None
+        elif tracked_identity is None:
+            if _pid_liveness(tracked_pid) is False:
+                logger.info(
+                    "PID rastreado %d confirmado muerto (identidad indemostrable "
+                    "por sonda degradada) — limpiando la referencia stale",
+                    tracked_pid,
+                )
+                state["backend_pid"] = None
+                _save_state(state)
+                tracked_pid = None
+            else:
+                logger.error(
+                    "Identidad del PID rastreado %d INDETERMINADA (sonda WMI "
+                    "degradada) y el PID posiblemente sigue vivo — fail-closed: "
+                    "abortando el reinicio, la referencia se preserva (posible "
+                    "writer vivo). Reintentar cuando la sonda se recupere.",
+                    tracked_pid,
+                )
+                return False
+        else:
+            tracked_backend_active = True
     orphan_backend_pids = _find_rtb_backend_pids(exclude_pid=os.getpid())
     needs_confirm_stop = (
         trust.status != "free"
@@ -2477,45 +3029,36 @@ def _restart_backend(state: dict, initial_startup: bool = False, reason: str | N
             # the recycle. CONSUME the strikes now (persist 0) so a failed forced
             # relaunch can't leave a sticky >=threshold streak that would escalate
             # a future unrelated incident on its very first abort.
+            # CS-02b: Fix B RETIRADO — el recycle forzado mataba el backend
+            # (taskkill) y ya no existe fallback implícito: fail-closed. El
+            # streak NO se consume (queda visible para el operador) y NO se
+            # registra last_forced_recycle_at porque no hubo recycle forzado.
             logger.error(
-                "confirm_stop abortó %d veces seguidas — forzando recycle del backend",
+                "confirm_stop abortó %d veces seguidas — recycle FORZADO "
+                "deshabilitado bajo el protocolo de parada cooperativa "
+                "(fail-closed: nunca se mata un backend). Abortando el reinicio: "
+                "el backend degradado queda corriendo y requiere intervención "
+                "del operador.",
                 streak,
             )
-            state["confirm_stop_abort_streak"] = 0
-            state["last_forced_recycle_at"] = _now_iso()  # visible in `status`
-            _save_state(state)
             _best_effort_flush_recorders(state)
+            return False
 
     # W13: confirm_stop pudo consumir hasta ~2 min (POST + poll por recorder) —
     # refrescar el heartbeat antes de seguir con el kill/relaunch para que un
     # recycle largo no se reporte como loop-stale justo durante el incidente.
     _beat(state)
 
-    # Matar proceso en el puerto 8000 — solo si pertenece a este proyecto
-    killed_pid = _safe_kill_port_8000(state)
-    if killed_pid:
-        logger.info("Proceso del proyecto en puerto 8000 (PID %d) terminado", killed_pid)
-
-    # También matar el PID rastreado si es diferente — pero solo si es de confianza
-    if tracked_pid and tracked_pid != killed_pid and _pid_alive(tracked_pid):
-        if _is_pid_trusted_backend(tracked_pid):
-            _kill_pid(tracked_pid)
-            logger.info("Proceso backend rastreado (PID %d) terminado", tracked_pid)
-        else:
-            logger.warning(
-                "PID rastreado %d sigue vivo pero NO pertenece a este proyecto "
-                "(posible reutilización de PID o estado obsoleto). Limpiando referencia sin matar.",
-                tracked_pid,
-            )
-            state["backend_pid"] = None
-
-    # Cazar uvicorn huérfanos (procesos zombie que perdieron el puerto pero siguen
-    # corriendo el DepthRecorder y corrompiendo la DB con escrituras paralelas).
-    orphans_killed = _kill_all_rtb_backends(exclude_pid=os.getpid())
-    if orphans_killed:
-        logger.warning(
-            "Se eliminaron %d backends huérfanos antes del reinicio", orphans_killed
-        )
+    # CS-02b: parada cooperativa fail-closed de TODO backend del proyecto —
+    # ocupante del puerto (trust probe), PID rastreado y huérfanos. Ningún
+    # taskkill: ante timeout, recibo ausente/inválido, proceso viejo sin
+    # credenciales o dueño ambiguo, el reinicio ABORTA acá — jamás se lanza un
+    # segundo escritor con un backend vivo sin parada limpia.
+    stop_candidates = _collect_backend_stop_candidates(state, port_pid=trust.pid)
+    if stop_candidates and not _stop_backend_processes_fail_closed(
+        state, stop_candidates, context="restart", port_pid=trust.pid
+    ):
+        return False
 
     time.sleep(PORT_KILL_WAIT_S)
 
@@ -2558,12 +3101,22 @@ def _restart_backend(state: dict, initial_startup: bool = False, reason: str | N
     )
     if not _wait_for_backend(startup_budget, backend_pid=proc.pid):
         logger.error("Backend no respondió en %ds — reinicio fallido", startup_budget)
-        try:
-            proc.kill()
-            proc.wait(timeout=5)
-        except Exception:
-            pass
-        state["backend_pid"] = None
+        # CS-02b: nada de proc.kill() — pedido cooperativo al hijo (el watcher
+        # del wrapper solo corre dentro del loop de serve; un hijo colgado
+        # pre-listen puede no consumirlo → timeout → fail-closed, queda
+        # rastreado para el reintento cooperativo del próximo ciclo).
+        stop_result = _request_cooperative_backend_stop(
+            state, proc.pid, max_wait_s=COOP_STOP_TIMEOUT_S
+        )
+        if stop_result in ("clean", "exited"):
+            state["backend_pid"] = None
+        else:
+            logger.error(
+                "El hijo recién lanzado (PID %d) NO terminó por vía cooperativa "
+                "(%s) — fail-closed: no se mata; queda rastreado para el "
+                "reintento cooperativo.",
+                proc.pid, stop_result,
+            )
         return False
 
     logger.info(
@@ -3518,14 +4071,102 @@ def _wait_for_l2_raw_recorder_stopped(
 
 
 def _graceful_shutdown(state: dict) -> None:
-    """Flush del recorder → kill frontend → kill backend.
+    """Flush del recorder → parada cooperativa del backend → kill frontend.
 
+    CS-02b: el backend se detiene PRIMERO y SOLO por vía cooperativa (con
+    recibo limpio); si falla, el teardown aborta sin tocar frontend/supervisor.
     Uses confirm_stop() unified helper: gates behind port trust,
     flushes the DepthHF recorder, and polls until confirmed stopped.
     """
     if not confirm_stop(state, max_wait_s=30.0):
         logger.error(
             "confirm_stop no confirmó un estado seguro del recorder — abortando teardown destructivo para evitar pérdida del buffer DepthHF"
+        )
+        return
+
+    # CS-02b: backend PRIMERO y SOLO por vía cooperativa — el frontend nunca
+    # se detiene antes de un backend vivo sin parada limpia. Si la parada
+    # cooperativa falla (timeout/recibo ausente/proceso viejo), el teardown se
+    # aborta SIN tocar frontend ni supervisor: el stack sigue arriba y el
+    # watchdog puede seguir actuando.
+    # Tri-estado (fix C1/B2): la decisión vive en
+    # ``_resolve_tracked_backend_for_stop`` para que teardown y ``cmd_stop`` no
+    # diverjan. Solo un False CONFIRMADO trata al backend como muerto; una
+    # sonda indeterminada es un POSIBLE writer vivo (fail-closed, la referencia
+    # se preserva).
+    tracked_outcome, backend_pid = _resolve_tracked_backend_for_stop(state)
+    if tracked_outcome == "proceed":
+        if not _stop_backend_processes_fail_closed(
+            state, [backend_pid], context="teardown"
+        ):
+            logger.error(
+                "Backend (PID %d) sigue vivo sin parada cooperativa limpia — "
+                "abortando teardown destructivo: el frontend NO se detiene y "
+                "el estado del supervisor se preserva.",
+                backend_pid,
+            )
+            return
+    elif tracked_outcome == "foreign":
+        logger.warning(
+            "PID rastreado %d sigue vivo pero NO pertenece a este proyecto "
+            "(posible reutilización de PID o estado obsoleto). Limpiando referencia sin matar.",
+            backend_pid,
+        )
+    elif tracked_outcome == "uncertain":
+        # Identidad INDETERMINADA (sonda WMI degradada) + PID posiblemente
+        # vivo: nada está probado. Fail-closed — NO se limpia la referencia
+        # de un posible writer vivo, NO se envía pedido de parada (el
+        # revalidador tampoco puede probar identidad) y NO se continúa el
+        # teardown destructivo.
+        logger.error(
+            "Identidad del PID rastreado %d INDETERMINADA (sonda WMI "
+            "degradada) y el PID posiblemente sigue vivo — fail-closed: "
+            "abortando teardown destructivo, la referencia se preserva "
+            "(posible writer vivo). Reintentar cuando la sonda se recupere.",
+            backend_pid,
+        )
+        return
+    # B1: gate final TRI-STATE. El viejo wrapper ``_get_pid_from_port``
+    # colapsaba un probe indeterminado (incl. TCP conectado + netstat fallido)
+    # en None="libre" y dejaba proseguir el teardown destructivo sobre un
+    # posible backend vivo. Free confirmado y ocupado confirmado se manejan
+    # como antes; indeterminado aborta fail-closed.
+    port_probe = _probe_port(8000)
+    if port_probe.state == "indeterminate":
+        logger.error(
+            "Puerto 8000: probe final INDETERMINADO tras el apagado del backend "
+            "— abortando teardown destructivo: el frontend NO se detiene y el "
+            "estado del supervisor se preserva. Reintentar cuando la sonda del "
+            "puerto se recupere."
+        )
+        return
+    if port_probe.state == "occupied":
+        # CS-02b hardening (F3): ocupado tras el apagado del backend → abortar
+        # ANTES del teardown destructivo: el frontend NO se toca y el estado
+        # del supervisor se preserva (el watchdog sigue actuando; un teardown
+        # abortado deja el stack arriba a propósito). El exit limpio del
+        # backend ya fue probado por el recibo cooperativo: un ocupante
+        # residual solo puede ser un proceso ajeno a este apagado.
+        logger.error(
+            "Puerto 8000 sigue ocupado por PID %s tras el apagado del backend "
+            "— abortando teardown destructivo: el frontend NO se detiene y el "
+            "estado del supervisor se preserva. Intervención del operador "
+            "requerida (identificar/liberar el ocupante del puerto).",
+            port_probe.pid,
+        )
+        return
+
+    # CS-02b hardening (F3): huérfanos del proyecto ANTES del teardown global —
+    # un huérfano inparable aborta todo el teardown (fail-closed).
+    remaining_orphans = _sweep_orphan_backends_cooperative(
+        state, listening_pid=None, tracked_pid=backend_pid
+    )
+    if remaining_orphans:
+        logger.error(
+            "Backend(s) huérfano(s) %s sin parada cooperativa limpia "
+            "— abortando teardown destructivo: el frontend NO se detiene y el "
+            "estado del supervisor se preserva. Intervención del operador requerida.",
+            remaining_orphans,
         )
         return
 
@@ -3554,28 +4195,9 @@ def _graceful_shutdown(state: dict) -> None:
             listening_fe_pid,
         )
 
-    # Kill backend — solo si es de confianza (proyecto propio)
-    backend_pid = state.get("backend_pid")
-    if backend_pid and _pid_alive(backend_pid):
-        if _is_pid_trusted_backend(backend_pid):
-            _kill_pid(backend_pid)
-            logger.info("Backend (PID %d) terminado", backend_pid)
-        else:
-            logger.warning(
-                "PID rastreado %d sigue vivo pero NO pertenece a este proyecto "
-                "(posible reutilización de PID o estado obsoleto). Limpiando referencia sin matar.",
-                backend_pid,
-            )
-    killed_be = _safe_kill_port_8000(state)
-    if killed_be and killed_be != backend_pid:
-        logger.info("Proceso residual del proyecto en puerto 8000 (PID %d) terminado", killed_be)
-    if killed_be is None:
-        still_occupied = _get_pid_from_port(8000)
-        if still_occupied:
-            logger.warning(
-                "Puerto 8000 sigue ocupado por PID %d (no pertenece al proyecto) tras shutdown",
-                still_occupied,
-            )
+    # CS-02b: el bloque de kill del backend (taskkill + _safe_kill_port_8000)
+    # fue retirado — la parada cooperativa de arriba es la única vía. Solo
+    # queda el aviso si el puerto sigue ocupado.
 
     state["backend_pid"] = None
     state["frontend_pid"] = None
@@ -3804,14 +4426,30 @@ def _run_supervisor_loop() -> None:
         orphans = [pid for pid in all_backend_pids if pid != listening_pid]
         if orphans:
             logger.warning(
-                "Detectados %d backend(s) uvicorn huérfanos al arranque: %s — matando",
+                "Detectados %d backend(s) uvicorn huérfanos al arranque: %s — "
+                "parada cooperativa (CS-02b: nunca taskkill)",
                 len(orphans), orphans,
             )
-            for pid in orphans:
-                _kill_pid(pid)
+            # CS-02b: parada cooperativa, fail-closed. Los que no terminen
+            # limpio quedan en remaining: no se matan, el barrido queda
+            # pendiente y el operador debe intervenir. El relanzamiento de un
+            # segundo escritor queda bloqueado por los candidatos del propio
+            # _restart_backend (los huérfanos vivos abortan el reinicio).
+            remaining_orphans = _sweep_orphan_backends_cooperative(
+                state, listening_pid
+            )
             time.sleep(PORT_KILL_WAIT_S)
-            # Tras matar los huérfanos, re-verificar el estado del backend válido
+            # Tras la parada, re-verificar el estado del backend válido
             listening_pid = _get_pid_from_port(8000)
+            if remaining_orphans:
+                state["startup_orphan_sweep_pending"] = True
+                _save_state(state)
+                logger.error(
+                    "Backend(s) huérfano(s) %s sin parada cooperativa "
+                    "— fail-closed: no se matan; el barrido pendiente se conserva "
+                    "y se reintentará en el próximo ciclo",
+                    remaining_orphans,
+                )
 
     backend_trust, data = _get_hot_path_if_trusted()
     if data is not None and data.get("healthy", False):
@@ -4057,10 +4695,24 @@ def _run_supervisor_loop() -> None:
                     "huérfanos diferido del arranque: %s",
                     backend_trust.status, deferred_orphans,
                 )
-                for pid in deferred_orphans:
-                    _kill_pid(pid)
-            state["startup_orphan_sweep_pending"] = False
-            _save_state(state)
+                # CS-02b: parada cooperativa, fail-closed. Si algún huérfano
+                # no termina limpio NO se mata: el flag pendiente se conserva
+                # para reintentar en el próximo ciclo y avisar al operador.
+                remaining_orphans = _sweep_orphan_backends_cooperative(
+                    state, listening_pid, tracked_pid=tracked_pid
+                )
+                if remaining_orphans:
+                    logger.error(
+                        "Backend(s) huérfano(s) %s sin parada "
+                        "cooperativa — fail-closed: no se matan; el barrido "
+                        "pendiente se conserva para reintentar",
+                        remaining_orphans,
+                    )
+                    state["startup_orphan_sweep_pending"] = True
+                    _save_state(state)
+            if not deferred_orphans or not remaining_orphans:
+                state["startup_orphan_sweep_pending"] = False
+                _save_state(state)
 
         # ── Indeterminate port-8000 probe: NEVER treat as "free" ─────────
         # The 16:59/20:00/01:04 UTC false-restart bug was exactly this
@@ -4704,16 +5356,29 @@ def cmd_stop(force: bool = False) -> None:
             print("  ⚠️  Probe del puerto 8000 indeterminado (netstat degradado), pero el backend")
             print("     respondió healthy con identidad de instancia probada (token match) —")
             print("     se flushean los recorders igual antes de matar nada.")
+        else:
+            # B1: un probe indeterminado jamás es "sin backend". Sin identidad
+            # probada (health + token) no se puede saber si hay un backend del
+            # proyecto vivo: fail-closed — preservar el estado y retornar SIN
+            # efectos (sin flush, sin paradas, sin huérfanos, sin teardown).
+            print("  ⚠️  Probe del puerto 8000 indeterminado (netstat degradado) y el backend")
+            print("     NO respondió healthy con identidad probada — no se puede saber si hay")
+            print("     un backend del proyecto vivo. Fail-closed: NO se flushea, NO se detiene")
+            print("     nada (backend/frontend/supervisor) y NO se limpia el estado.")
+            print("     Reintentá 'stop' cuando el probe se recupere (ver logs/supervisor.log).")
+            return
 
     # G9: an untrusted occupant on port 8000 (a foreign/non-project PID) means
     # this run has ZERO flush confidence for the whole project — not just for
-    # that PID. `_kill_all_rtb_backends()` at the end of this function sweeps
-    # ALL trusted project orphans (uvicorn processes that lost port 8000, ex.
-    # a sibling session) unconditionally; killing one of those without ever
-    # having flushed it would silently lose its L2 buffer. Gate that sweep
-    # behind this flag (or an explicit `--force`). A FREE port (occupant is
-    # None) is not this case — there's simply nothing on 8000 to flush, same
-    # as historical behavior, so the orphan sweep still runs.
+    # that PID. The cooperative orphan sweep later in this function stops ALL
+    # project orphans it can identify (uvicorn processes that lost port 8000,
+    # ex. a sibling session) via `_request_cooperative_backend_stop` (CS-02b:
+    # `_kill_all_rtb_backends()` ya NO participa — solo queda por
+    # compatibilidad); stopping one of those without ever having flushed it
+    # would silently lose its L2 buffer. Gate that sweep behind this flag (or
+    # an explicit `--force`). A FREE port (occupant is None) is not this case —
+    # there's simply nothing on 8000 to flush, same as historical behavior, so
+    # the orphan sweep still runs.
     # F2: un probe indeterminado SIN flush confirmable tampoco da confianza de
     # flush — mismo tratamiento que el ocupante untrusted para el sweep.
     skip_orphan_kill_unflushed = ((not trusted) and (occupant is not None)) or (
@@ -4795,15 +5460,127 @@ def cmd_stop(force: bool = False) -> None:
         if occupant is not None:
             print(f"  ⚠️  Puerto 8000 ocupado por PID {occupant} que NO pertenece al proyecto.")
             print("     Omitiendo flush del recorder (no se controlan procesos no confiables).")
-        elif indeterminate_probe:
-            # F2: NUNCA silencioso — el operador tiene que saber que los
-            # buffers en memoria de los recorders NO se flushearon.
-            print("  ⚠️  Probe del puerto 8000 indeterminado (netstat degradado) y el backend")
-            print("     NO respondió healthy con identidad probada (sin respuesta, degradado,")
-            print("     o token de instancia ausente/ajeno) — NO se pudo flushear los recorders.")
-            print("     Los buffers en memoria (HF/L2, capture-or-lose-forever) pueden perderse")
-            print("     al matar el backend. Si el backend está vivo, reintentá 'stop' cuando")
-            print("     el probe se recupere.")
+            # (El caso indeterminado-sin-identidad ya retornó arriba, fail-closed:
+            # nunca llega acá a silenciar el flush.)
+
+    # CS-02b: backend PRIMERO y SOLO por vía cooperativa — el frontend no se
+    # toca si el backend vivo no termina limpio. Ocupante residual del puerto
+    # (backend adoptado, p. ej.) también por vía cooperativa.
+    handled_backends: set[int] = set()
+    # Tri-estado (fix C1/B2): la decisión vive en
+    # ``_resolve_tracked_backend_for_stop`` para que teardown y ``cmd_stop`` no
+    # diverjan. Solo un False CONFIRMADO trata al backend como muerto; una sonda
+    # indeterminada es un POSIBLE writer vivo y exige el intento de parada
+    # cooperativa (cuyo fallo aborta el teardown). El helper devuelve el PID
+    # crudo del state aunque el gate haya limpiado la referencia "foreign"
+    # (lo necesita el barrido de huérfanos de más abajo).
+    tracked_outcome, backend_pid = _resolve_tracked_backend_for_stop(state)
+    if tracked_outcome == "proceed":
+        result = _request_cooperative_backend_stop(
+            state, backend_pid,
+            port_pid=occupant if occupant == backend_pid else None,
+        )
+        if result == "clean":
+            print(f"  Backend (PID {backend_pid}) detenido cooperativamente.")
+            handled_backends.add(backend_pid)
+        else:
+            print(f"  ⚠️  Backend (PID {backend_pid}) NO terminó por vía cooperativa ({result}).")
+            print("     Fail-closed: no se mata ningún proceso y NO se detiene frontend/supervisor.")
+            print("     Intervención del operador requerida (ver logs/supervisor.log).")
+            return
+    elif tracked_outcome == "foreign":
+        print(f"  ⚠️  PID rastreado {backend_pid} sigue vivo pero NO pertenece al proyecto.")
+        print(f"     Referencia limpiada — no se mató el proceso.")
+    elif tracked_outcome == "uncertain":
+        # Identidad INDETERMINADA (sonda WMI degradada) + PID posiblemente
+        # vivo: nada está probado. Fail-closed — no se limpia la referencia
+        # de un posible writer vivo, no se envía pedido de parada (el
+        # revalidador tampoco puede probar identidad) y el teardown NO
+        # continúa.
+        print(f"  ⚠️  No se pudo determinar la identidad del backend rastreado (PID {backend_pid})")
+        print("     y el PID posiblemente sigue vivo (sonda de identidad degradada).")
+        print("     Fail-closed: NO se detiene frontend/supervisor y NO se limpia el estado.")
+        print("     Reintentá 'stop' cuando la sonda se recupere (ver logs/supervisor.log).")
+        return
+    if (occupant and occupant not in handled_backends and occupant != backend_pid
+            and _pid_liveness(occupant) is not False):
+        if _is_pid_trusted_backend(occupant):
+            result = _request_cooperative_backend_stop(state, occupant, port_pid=occupant)
+            if result == "clean":
+                print(f"  Proceso del proyecto en puerto 8000 (PID {occupant}) detenido cooperativamente.")
+                handled_backends.add(occupant)
+            else:
+                print(f"  ⚠️  Ocupante del puerto 8000 (PID {occupant}) NO terminó por vía cooperativa ({result}).")
+                print("     Fail-closed: no se mata ningún proceso y NO se detiene frontend/supervisor.")
+                return
+        else:
+            print(f"  ⚠️  Puerto 8000 ocupado por PID {occupant} que NO pertenece al proyecto.")
+            print(f"     Liberá el puerto manualmente antes de arrancar de nuevo.")
+    # B1: con identidad probada vía health (probe indeterminado + healthy) hay
+    # un backend vivo PROBADO: jamás se informa "backend no encontrado".
+    if not backend_pid and not occupant and not indeterminate_healthy:
+        print("  Backend no encontrado (ya estaba detenido).")
+
+    # CS-02b hardening (F3): huérfanos del proyecto ANTES del teardown global
+    # (antes del frontend/supervisor y de cualquier clear de estado). Solo vía
+    # cooperativa — nunca taskkill. G9 se preserva: sin flush confidence y sin
+    # --force, los huérfanos vivos se listan sin parada y bloquean el teardown.
+    handled_pids = {p for p in (backend_pid, occupant) if p}
+    orphan_pids = [
+        p for p in _find_rtb_backend_pids(exclude_pid=os.getpid())
+        if p not in handled_pids
+    ]
+    unconfirmed_orphans: list[int] = []
+    if not skip_orphan_kill_unflushed or force:
+        for orphan_pid in orphan_pids:
+            result = _request_cooperative_backend_stop(state, orphan_pid)
+            if result == "clean":
+                print(f"  Backend huérfano (PID {orphan_pid}) detenido cooperativamente.")
+            elif result == "exited":
+                print(f"  Backend huérfano (PID {orphan_pid}) ya no está vivo.")
+            else:
+                print(f"  ⚠️  Backend huérfano (PID {orphan_pid}) NO detenido ({result}) — fail-closed: no se mata.")
+                print("     La parada forzada de backends está deshabilitada (protocolo cooperativo).")
+                unconfirmed_orphans.append(orphan_pid)
+    else:
+        if orphan_pids:
+            pids_str = ", ".join(str(p) for p in orphan_pids)
+            print(f"  ⚠️  {len(orphan_pids)} backend(s) huérfano(s) del proyecto detectado(s) (PID {pids_str}).")
+            print("     Omitiendo la parada — su recorder no fue flusheado (puerto 8000 no confiable esta corrida).")
+            print("     Corré 'python scripts/supervisor.py stop --force' para intentar su parada cooperativa sin flush.")
+            # Tri-estado (fix C1): solo un False CONFIRMADO saca un huérfano de
+            # unconfirmed. Una sonda indeterminada es un POSIBLE writer vivo y
+            # DEBE bloquear el teardown (jamás relanzar sobre posible escritor).
+            unconfirmed_orphans = [
+                p for p in orphan_pids if _pid_liveness(p) is not False
+            ]
+
+    # CS-02b hardening (F3): después de TODAS las vías cooperativas, si el
+    # puerto 8000 sigue ocupado, abortar ANTES de tocar frontend/supervisor/
+    # state: listar PIDs, preservar la supervisión y dejar que el operador
+    # decida. (El exit limpio del backend ya fue probado por recibo
+    # cooperativo: un ocupante residual es un proceso ajeno a este apagado.)
+    # B1: gate final TRI-STATE. El viejo wrapper ``_get_pid_from_port``
+    # colapsaba un probe indeterminado (incl. TCP conectado + netstat fallido)
+    # en None="libre" y dejaba proseguir el teardown destructivo (frontend/
+    # supervisor) y el clear de estado sobre un posible backend vivo.
+    final_port_probe = _probe_port(8000)
+    if final_port_probe.state == "indeterminate":
+        print("  ⚠️  Puerto 8000: probe final INDETERMINADO tras las paradas cooperativas (sonda degradada).")
+        print("     Fail-closed: NO se detiene frontend/supervisor y NO se limpia el estado.")
+        print("     Reintentá 'stop' cuando la sonda del puerto se recupere (ver logs/supervisor.log).")
+        return
+    if final_port_probe.state == "occupied":
+        print(f"  ⚠️  Puerto 8000 sigue ocupado por PID {final_port_probe.pid} tras las paradas cooperativas.")
+        print("     Fail-closed: NO se detiene frontend/supervisor y NO se limpia el estado.")
+        print("     Intervención del operador requerida (identificar/liberar el ocupante del puerto 8000).")
+        return
+    if unconfirmed_orphans:
+        pids_str = ", ".join(str(p) for p in unconfirmed_orphans)
+        print(f"  ⚠️  Backend(s) huérfano(s) {pids_str} sin parada cooperativa confirmada.")
+        print("     Fail-closed: NO se detiene frontend/supervisor y NO se limpia el estado.")
+        print("     Intervención del operador requerida (ver logs/supervisor.log).")
+        return
 
     # Kill frontend
     fe_pid = state.get("frontend_pid")
@@ -4825,25 +5602,8 @@ def cmd_stop(force: bool = False) -> None:
     if not fe_pid and listening_fe_pid is None:
         print("  Frontend no encontrado (ya estaba detenido o no se usaba).")
 
-    # Kill backend — solo si es de confianza (proyecto propio)
-    backend_pid = state.get("backend_pid")
-    if backend_pid and _pid_alive(backend_pid):
-        if _is_pid_trusted_backend(backend_pid):
-            _kill_pid(backend_pid)
-            print(f"  Backend (PID {backend_pid}) terminado.")
-        else:
-            print(f"  ⚠️  PID rastreado {backend_pid} sigue vivo pero NO pertenece al proyecto.")
-            print(f"     Referencia limpiada — no se mató el proceso.")
-    killed_be = _safe_kill_port_8000(state)
-    if killed_be and killed_be != backend_pid:
-        print(f"  Proceso residual del proyecto en puerto 8000 (PID {killed_be}) terminado.")
-    if killed_be is None:
-        still_occupied = _get_pid_from_port(8000)
-        if still_occupied:
-            print(f"  ⚠️  Puerto 8000 ocupado por PID {still_occupied} que NO pertenece al proyecto.")
-            print(f"     Liberá el puerto manualmente antes de arrancar de nuevo.")
-        elif not backend_pid:
-            print("  Backend no encontrado (ya estaba detenido).")
+    # CS-02b: el bloque de kill del backend (taskkill + _safe_kill_port_8000)
+    # fue retirado — la parada cooperativa de arriba es la única vía.
 
     # C6: re-load state so the ownership/heartbeat decision reads the loop's
     # LATEST beat, not the snapshot loaded at the top of cmd_stop (>120s ago,
@@ -4937,24 +5697,9 @@ def cmd_stop(force: bool = False) -> None:
                     print(f"  ⚠️  El PID de supervisor {sup_pid} sigue vivo tras el intento de kill.")
                     supervisor_still_alive = True
 
-    # Cazar backends huérfanos (procesos uvicorn backend.main que perdieron
-    # el puerto 8000 pero siguen corriendo — ej. de sesiones previas).
-    #
-    # G9: si el puerto 8000 estaba ocupado por un PID no confiable, un
-    # huérfano de ESTE proyecto puede tener su buffer L2 sin flushear —
-    # matarlo acá lo perdería silenciosamente. Sin `--force`, se lista y se
-    # deja vivo; el operador decide.
-    if not skip_orphan_kill_unflushed or force:
-        orphans_killed = _kill_all_rtb_backends(exclude_pid=os.getpid())
-        if orphans_killed:
-            print(f"  {orphans_killed} backend(s) huérfano(s) terminado(s).")
-    else:
-        orphan_pids = _find_rtb_backend_pids(exclude_pid=os.getpid())
-        if orphan_pids:
-            pids_str = ", ".join(str(p) for p in orphan_pids)
-            print(f"  ⚠️  {len(orphan_pids)} backend(s) huérfano(s) del proyecto detectado(s) (PID {pids_str}).")
-            print("     Omitiendo kill — su recorder no fue flusheado (puerto 8000 no confiable esta corrida).")
-            print("     Corré 'python scripts/supervisor.py stop --force' para matarlos sin flush si es seguro.")
+    # Cazar backends huérfanos: MOVED arriba (CS-02b hardening F3) — el barrido
+    # cooperativo corre ANTES del teardown global y un huérfano inparable
+    # aborta todo el stop.
 
     # State clears. backend_pid/frontend_pid/cooldown were already cleared on the
     # reloaded dict in the C6 block above (the processes were terminated, or were
@@ -5010,10 +5755,12 @@ def main() -> None:
     stop_p = sub.add_parser("stop", help="Detener todo: flush recorder + frontend + backend + supervisor")
     stop_p.add_argument(
         "--force", action="store_true",
-        help="Forzar el kill cuando no se puede probar la pertenencia: backends "
-             "huérfanos del proyecto cuyo recorder no se pudo flushear (puerto 8000 "
-             "ocupado por un PID no confiable — puede perder el buffer L2) Y el loop "
-             "del supervisor rastreado cuando ni la línea de comandos ni el latido lo confirman"
+        help="NUNCA fuerza la parada del backend (esa vía es SOLO cooperativa): "
+             "permite INTENTAR la parada cooperativa de backends huérfanos del "
+             "proyecto cuyo recorder no se pudo flushear (puerto 8000 ocupado por "
+             "un PID no confiable — puede perder el buffer L2) Y fuerza el kill del "
+             "loop del supervisor rastreado cuando ni la línea de comandos ni el "
+             "latido lo confirman"
     )
 
     clear_l2_p = sub.add_parser(
