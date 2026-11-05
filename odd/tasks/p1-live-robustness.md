@@ -13,7 +13,7 @@ S5. "si" — authorizes the proposed isolated test environment at tmp/p1-venv an
 S6. "si autorizo" — explicitly authorizes ordinary ODD correction of JD-A-001..003 while preserving independent scoped re-judgment and original severities.
 
 ## Tasks
-T1 | S1,S6 | in_progress (ordinary bounded ODD writer) | parent integration + independent verify | integration a28d70d | Risk: item 1 (pending market-data persistence), item 2 (shutdown token), item 4 (shutdown coordination).
+T1 | S1,S6 | blocked (ordinary writer returned partial twice without implementation; correction budget exhausted) | parent integration + independent verify | integration a28d70d | Risk: item 1 (pending market-data persistence), item 2 (shutdown token), item 4 (shutdown coordination).
 T2 | S2,S3 | done | bounded worker documentation + focused offline tests | commit 305cd31095a5fffc065df18afb012f8b26f83cb8; 122+22 tests passed.
 T3 | S1-S4 | completed review, ESCALATED (not acceptance) | two blind judges on frozen candidate | target f60499530dae9e1b910173f2e4abd9f25fa40c59; tree e294cb050c258549a77d288560e89f1009a0cb6d.
 
@@ -50,3 +50,5 @@ L11. Scoped JD-B-001 challenge confirmed no existing safe backpressure seam. Rec
 L12. Requested jd-fix-agent round1 for frozen HIGH rows A001..003 was rejected before launch: runtime admits only canonical hash-bound BLOCKER/CRITICAL rows. No severity relabeling, retry, alternate actor, source fix, or test launch occurred. Frozen judgments preserved; zero correction rounds executed. Private environment pip check passed, versions recorded in ignored tmp/p1-venv-packages.txt. Await explicit workflow decision for ordinary ODD correction with scoped re-judgment, rather than changing frozen severity to satisfy admission.
 
 L13. User: "si autorizo". Authorizes ordinary ODD fixes for the three shutdown defects with subsequent independent re-judgment; does not authorize severity relabeling, broaden correction to informational rows, or resolve JD-B-001 policy. No native jd-fix-agent retry. Correction baseline44061c71c1249ff3d780e446f734d6e4965a663f; original frozen review tree remains unchanged.
+
+L14. Ordinary worker mw3cjzgg-7-g4oi returned partial with zero edits/tests, citing unsafe existing test cleanup. Parent issued the one bounded correction mw3clbyf-8-d64k explicitly authorizing cleanup-first infrastructure changes within existing allowed surfaces, followed by RED/GREEN. It again returned partial with zero edits/tests and acknowledged no technical blocker justified stopping. No third dispatch, no fabricated RED/GREEN or fixes. Source remains unchanged from d04698e. Owner authorization is sufficient; execution failure, not consent, is the blocker. Needs another capable execution route; JD-A-001..003 and B001 remain open.
