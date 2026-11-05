@@ -437,32 +437,16 @@ class PaperParityGate:
 
     **Content-bind (spec "Content-Binding Via strategy_yaml_sha256"):**
     applied UNCONDITIONALLY to the REPLAY-side artifact (`metrics.json`),
-    exactly like every other post-MINTED gate (`assert_content_bound`, same
-    helper, same `ContentMismatchError` on mismatch/absence -- never a
-    verdict field). The LIVE-side artifact (`snapshot.json`) CANNOT be
-    content-bound today: verified by grep that `_PublisherThread.
-    _build_snapshot`/`_save_state` never stamp `strategy_yaml_sha256`
-    anywhere in `scripts/run_live_nautilus.py` (zero matches). This is a
-    genuine, disclosed gap in the shipped artifact -- not an invented shape
-    this gate papers over. `details["live_content_bound"]` is always
-    `False`; the weaker identity check available
-    (`snapshot["strategy"] == ctx.strategy_name`, same cross-check pattern
-    `SmokeGate`/`CribadoGate`/`ReplayGate`/`OosGate` already use) is
-    enforced and recorded, but it is NOT cryptographic proof the live
-    session ran the exact minted YAML bytes.
-
-    **Consequence, stated plainly (judgment day round 1, GRUPO
-    "explicitly do not fix" -- strengthened wording per judge A)**: because
-    the live side is NEVER content-bound, a HAND-WRITTEN `snapshot.json`
-    (any file with the right `strategy`/`trade_history` shape, produced by
-    anything other than a real `_PublisherThread._build_snapshot` run) CAN
-    satisfy this gate today -- `PASS` here is only as trustworthy as the
-    live-side artifact's PROVENANCE, which this gate cannot verify.
-    Extending `_build_snapshot` to stamp `strategy_yaml_sha256` live-side is
-    therefore a PREREQUISITE for actually trusting a `PAPER_PASSED`
-    verdict, not an optional future improvement -- this gate's own
-    verdict logic does not change when that lands, but what a `PASS` is
-    allowed to mean operationally does.
+    via `assert_content_bound` (mismatch/absence raises
+    `ContentMismatchError`). The LIVE snapshot must match the context's
+    `campaign_id`, `candidate_id`, `strategy`, and `minted_yaml_sha256`
+    (as `strategy_yaml_sha256`); a mismatch is `INCONCLUSIVE`. The live
+    publisher stamps these fields and campaign launch validates the loaded
+    YAML hash against the minted candidate. `details["live_content_bound"]`
+    nevertheless remains `False`: matching fields alone do not authenticate
+    the snapshot's origin. A hand-written snapshot can satisfy the gate;
+    a `PASS` depends on the provenance of the live artifact, not merely on
+    its claimed identity.
 
     **Verdicts:**
       - `PASS`: structural parity holds trade-for-trade over COMPARABLE

@@ -50,5 +50,8 @@ Shared swap_book now clears an old event timestamp until the next accepted diff;
 - Approximate source/tests/docs/task initial commit: 557 authored changed lines, dominated by readable synthetic coverage.
 - Deployment runtime checks remain pending user startup.
 
-## Next step
+## Historical runtime follow-up
+Engram observation #12230 records a later check on 2026-10-16, 11:31:34.642–11:31:49.679 UTC: health and four GET /api/dom requests all returned HTTP 200; timestamps and book hashes advanced, sample age was 181.67–213.21 ms, latency was 3.38–14.50 ms, and binance_ws was true. This historical observation explicitly supersedes the pending runtime note below; it is not proof of current health, zero external WebSocket clients, or long-term load behavior. No runtime calls were made for this reconciliation.
+
+## Next step (historical)
 Publish this documentation closure, restore feat/public-mark-source-identity and synchronize master into it. Notify user to start supervisor; do not start it automatically. Runtime health/feed freshness and performance remain pending startup. Preserve unrelated branches/worktrees and the 12 existing untracked user artifacts.
