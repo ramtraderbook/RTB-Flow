@@ -306,6 +306,14 @@ export default function FleetPage() {
   const { nodes, status, isLoading, error, startNode, stopNode, restartNode, actionState, observedAt } = useFleetState()
   const [mountedAt] = useState(() => Date.now() / 1000)
   const ageObservedAt = observedAt ?? mountedAt
+  // Retained status describes the last successful poll, not current reachability.
+  const supervisorOnline = !isLoading && !error && status === 'online'
+  const supervisorUnknown = !isLoading && !!error
+  const supervisorLabel = isLoading
+    ? 'CHECKING SUPERVISOR'
+    : supervisorUnknown
+      ? 'SUPERVISOR UNKNOWN'
+      : supervisorOnline ? 'SUPERVISOR ONLINE' : 'SUPERVISOR OFFLINE'
 
   const handleStart = useCallback((id: string) => { startNode(id) }, [startNode])
   const handleStop = useCallback((id: string) => { stopNode(id) }, [stopNode])
@@ -324,11 +332,11 @@ export default function FleetPage() {
             fontWeight: 700,
             padding: '2px 6px',
             borderRadius: 4,
-            color: status === 'online' ? '#22c55e' : '#64748b',
-            border: `1px solid ${status === 'online' ? '#22c55e55' : '#37415155'}`,
+            color: supervisorUnknown ? '#f59e0b' : supervisorOnline ? '#22c55e' : '#64748b',
+            border: `1px solid ${supervisorUnknown ? '#f59e0b55' : supervisorOnline ? '#22c55e55' : '#37415155'}`,
           }}
         >
-          {status === 'online' ? 'SUPERVISOR ONLINE' : 'SUPERVISOR OFFLINE'}
+          {supervisorLabel}
         </span>
       </div>
 

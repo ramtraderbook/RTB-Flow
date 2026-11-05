@@ -53,6 +53,18 @@ In: fleet state file (D2), `start.request` + `--hold` (D3/D4), `fleet_routes.py`
 
 Out (future phases, explicitly NOT in MVP): aggregate PnL/equity charts, live config editing, per-node capital rebalance, alerts/notifications, supervisor as Windows service/daemonization, auto-start of supervisor from API, multi-symbol, unifying the legacy `_legacy` singleton lane with supervised nodes.
 
+### Implemented supervisor-status display
+
+`FleetPage` shows `CHECKING SUPERVISOR` during initial loading and amber
+`SUPERVISOR UNKNOWN` when the latest state poll fails. A failed request does
+not prove that the supervisor is offline, and a retained online response does
+not prove it is still online. A successful subsequent poll restores the normal
+`SUPERVISOR ONLINE` / `SUPERVISOR OFFLINE` badge.
+
+Last-known rows and the existing error banner remain visible on poll failure.
+This display distinction does not change Start/Stop/Restart availability, HTTP
+requests, backend guards, or the meaning of the retained node states.
+
 ## Data Flow
 
     Frontend FleetPage ──poll──▶ GET /api/nautilus/fleet/state

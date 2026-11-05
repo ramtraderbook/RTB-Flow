@@ -72,6 +72,8 @@ describe('FleetPage', () => {
     vi.mocked(useFleetState).mockReturnValue(baseHookReturn({ isLoading: true }))
     render(<FleetPage />)
     expect(screen.getByText(/loading fleet state/i)).toBeInTheDocument()
+    expect(screen.getByText('CHECKING SUPERVISOR')).toBeInTheDocument()
+    expect(screen.queryByText('SUPERVISOR OFFLINE')).not.toBeInTheDocument()
   })
 
   it('shows an offline message when the supervisor is not publishing', () => {
@@ -85,6 +87,29 @@ describe('FleetPage', () => {
     vi.mocked(useFleetState).mockReturnValue(baseHookReturn({ error: 'HTTP 500' }))
     render(<FleetPage />)
     expect(screen.getByText(/error polling fleet state/i)).toBeInTheDocument()
+  })
+
+  it.each(['online', 'offline'])('does not present last-known %s as current after a poll error', (status) => {
+    const nodes = status === 'online' ? [RUNNING_NODE] : []
+    vi.mocked(useFleetState).mockReturnValue(baseHookReturn({ status, nodes, error: 'HTTP 500' }))
+    const { rerender } = render(<FleetPage />)
+
+    expect(screen.getByText('SUPERVISOR UNKNOWN')).toHaveStyle({ color: '#f59e0b' })
+    expect(screen.queryByText('SUPERVISOR ONLINE')).not.toBeInTheDocument()
+    expect(screen.queryByText('SUPERVISOR OFFLINE')).not.toBeInTheDocument()
+    expect(screen.getByText(/error polling fleet state/i)).toBeInTheDocument()
+    if (nodes.length) {
+      expect(screen.getByTestId('fleet-node-row')).toBeInTheDocument()
+      expect(screen.getByRole('button', { name: 'STOP' })).not.toBeDisabled()
+    }
+
+    vi.mocked(useFleetState).mockReturnValue(baseHookReturn({ status, nodes }))
+    rerender(<FleetPage />)
+    expect(screen.queryByText('SUPERVISOR UNKNOWN')).not.toBeInTheDocument()
+    expect(screen.queryByText(/error polling fleet state/i)).not.toBeInTheDocument()
+    expect(screen.getByText(`SUPERVISOR ${status.toUpperCase()}`)).toHaveStyle({
+      color: status === 'online' ? '#22c55e' : '#64748b',
+    })
   })
 
   it('shows "no nodes declared" when online but empty', () => {
