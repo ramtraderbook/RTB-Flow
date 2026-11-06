@@ -740,6 +740,78 @@ class TestExistingPriceContract:
         assert result["mark_price"] == 50_120.0
 
 
+class TestInvalidationFIFO:
+    @pytest.mark.parametrize("invalid_mode", ["bad-time", "missing-time", "old-generation"])
+    def test_out_of_band_invalidation_fences_only_older_pending_exports(self, monkeypatch, invalid_mode):
+        from fastapi import FastAPI
+        import httpx
+
+        async def run():
+            state = AppState()
+            state.mark_source.configure(MAINNET_URLS)
+            main = sys.modules["backend.main"]
+            monkeypatch.setattr(main, "state", state)
+            monkeypatch.setattr(market_routes, "_app_state", state)
+            ws = _ControllableWS()
+            monkeypatch.setattr(ws_manager_module.websockets, "connect", lambda *a, **k: _FakeConnect(ws))
+            manager = BinanceWSManager(MAINNET_URLS[0], on_mark_price=main._on_mark_price,
+                next_generation=state.mark_source.begin_connection,
+                on_mark_invalid=state.invalidate_mark_source,
+                on_disconnect=state.mark_source.on_transport_disconnect)
+            state.ws_manager = manager
+            app = FastAPI()
+            app.add_api_route("/api/internal/mark-source", market_routes.get_mark_source)
+            manager.start()
+            critical = None
+            try:
+                await _wait_until(lambda: manager.is_connected)
+                transport = httpx.ASGITransport(app=app, client=("127.0.0.1", 45001))
+                async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+                    ws.push(_mark_message())
+                    await _wait_until(lambda: manager.get_stats()["totals"]["processed"] == 1)
+                    if invalid_mode == "old-generation":
+                        state.invalidate_mark_source(0)
+                    else:
+                        bad = json.loads(_mark_message())
+                        if invalid_mode == "missing-time":
+                            del bad["data"]["E"]
+                        else:
+                            bad["data"]["E"] = "bad"
+                        ws.push(json.dumps(bad))
+                        await _wait_until(lambda: manager.get_stats()["totals"]["parse_errors"] == 1)
+                    before = await client.get("/api/internal/mark-source")
+                    reason = "no_mark_event_yet" if invalid_mode == "old-generation" else "invalid_event"
+                    assert before.status_code == 503 and before.json() == {"reason": reason}
+                    counts = manager.get_stats()["totals"].copy()
+                    critical = asyncio.create_task(state._critical_event_worker())
+                    await state._critical_event_queue.join()
+                    after = await client.get("/api/internal/mark-source")
+                    assert manager.get_stats()["totals"] == counts
+                    assert state.last_mark_price == 50000.5  # Legacy processing must not be fenced.
+                    if invalid_mode == "old-generation":
+                        assert after.status_code == 200
+                        assert after.json()["event_time_ms"] == 1_700_000_000_000
+                    else:
+                        assert after.status_code == 503 and after.json() == {"reason": "invalid_event"}
+                    ws.push(_mark_message(event_time=1_700_000_000_002))
+                    await _wait_until(lambda: manager.get_stats()["totals"]["processed"] == 2)
+                    await state._critical_event_queue.join()
+                    recovered = await client.get("/api/internal/mark-source")
+                    assert recovered.status_code == 200
+                    assert recovered.json() == {
+                        "configured_symbol": "BTCUSDT", "configured_environment": "mainnet",
+                        "configured_market": "binance-usdm-futures", "observed_symbol": "BTCUSDT",
+                        "event_time_ms": 1_700_000_000_002, "mark_price": 50000.5, "source_generation": 1,
+                    }
+                    assert all(r.headers["cache-control"] == "no-store" for r in (before, after, recovered))
+            finally:
+                if critical:
+                    critical.cancel()
+                    await asyncio.gather(critical, return_exceptions=True)
+                await manager.stop()
+        asyncio.run(asyncio.wait_for(run(), timeout=5))
+
+
 class TestRecoveryFailures:
     def test_observation_exception_hides_previously_successful_route(self, monkeypatch):
         state = AppState()

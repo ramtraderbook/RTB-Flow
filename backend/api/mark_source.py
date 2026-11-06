@@ -199,6 +199,14 @@ class MarkSourceExporter:
         self._snapshot = None
         self._reason = "source_disconnected"
 
+    def is_current_generation(self, generation: Any) -> bool:
+        """Indica si una invalidación pertenece a la conexión todavía elegible."""
+        return (
+            type(generation) is int
+            and generation == self._counter
+            and generation > self._invalidated_through
+        )
+
     def invalidate_event(self, generation: Any, event_time_ms: Any = None) -> None:
         """Hide a failed event without erasing its ordering floor."""
         if type(generation) is not int or generation != self._counter:

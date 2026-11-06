@@ -222,6 +222,7 @@ class AppState:
         # URLs seleccionadas que recibe el WS manager.
         self.mark_source: MarkSourceExporter = MarkSourceExporter()
         self._mark_source_failed = False
+        self._mark_source_fence = 0
 
         # Resync emergente del libro DOM ante gap de secuencia Binance.
         # _dom_resync_event lo dispara el handler de depth; _periodic_depth_rest_fetch
@@ -273,6 +274,8 @@ class AppState:
     def invalidate_mark_source(self, generation: int, event_time_ms: Any = None) -> None:
         """Fail closed on conversion failures, without changing legacy processing."""
         try:
+            if self.mark_source.is_current_generation(generation):
+                self._mark_source_fence += 1
             self.mark_source.invalidate_event(generation, event_time_ms)
         except Exception:
             self._mark_source_failed = True
@@ -390,7 +393,11 @@ class AppState:
 
     def enqueue_critical_event(self, event_type: str, payload: dict[str, Any]) -> None:
         """Encola un evento crítico de Binance sin bloquear el reader."""
-        self._critical_event_queue.put_nowait({"type": event_type, "data": payload})
+        event = {"type": event_type, "data": payload}
+        if event_type == "mark_price":
+            # Metadata de la FIFO, nunca parte del payload legacy ni del HTTP.
+            event["mark_source_fence"] = self._mark_source_fence
+        self._critical_event_queue.put_nowait(event)
 
     def enqueue_ui_update(self, message_type: str, payload: dict[str, Any] | None = None) -> None:
         """Encola una actualización UI en la cola apropiada.
@@ -612,7 +619,11 @@ class AppState:
                 # Export privado mark-source: observación aislada — un fallo
                 # acá NUNCA rompe el pipeline legacy ni el reconnect/trading.
                 try:
-                    if not valid_raw_mark(data.get("raw_mark_price", data.get("mark_price"))):
+                    if event.get("mark_source_fence", self._mark_source_fence) != self._mark_source_fence:
+                        # Una invalidación posterior al enqueue manda, aun sin E válido.
+                        # Sólo se omite el export; precio/indicadores legacy continúan.
+                        pass
+                    elif not valid_raw_mark(data.get("raw_mark_price", data.get("mark_price"))):
                         self.mark_source.invalidate_event(
                             data.get("source_generation"), data.get("raw_event_time_ms")
                         )
