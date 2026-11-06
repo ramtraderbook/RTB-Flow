@@ -10,12 +10,14 @@ The dependency planner and native builder register these actors additively:
 | `SpoofingActor` | 8 | Raw L2 snapshots + instrument trades |
 | `FlippingActor` | 7 | Raw L2 snapshots |
 | `LTHTActor` | 12 | Raw L2 snapshots |
+| `PassiveAbsorptionActor` | 5 | Raw L2 snapshots + instrument trades |
+| `PayMovementActor` | 7 | Raw L2 snapshots + instrument trades |
 
 Only each actor's explicit key set is accepted. Wildcards in coverage reports
 are family labels, not permission to use arbitrary keys or timeframe suffixes.
 `lthttf_*` is not an alias for `ltht_*`, `stht_*` or `channeling_*`.
 
-All four remain **SCREENING-only and non-promotable**. They require fresh Replay
+All six remain **SCREENING-only and non-promotable**. They require fresh Replay
 Nautilus with raw L2 history; Cribado rejects them before reading cache. The
 canonical 27-actor fallback and existing bucketed/Layering behavior are unchanged.
 No new CLI flag, cache schema or execution model is introduced. The existing
@@ -26,7 +28,7 @@ never add `--use-nautilus-cache` for these indicators.
 
 `test_raw_depth_native_delivery.py` drives the actual `BacktestEngine`, builder,
 custom-data wrapper, subscriptions and callbacks. Acquisition alone is replaced
-with 11 synthetic snapshots and one trade. Whole-sequence and 1-/3-snapshot
+with 17 synthetic snapshots and two trades. Whole-sequence and 1-/3-snapshot
 streaming chunks produce identical public registry observations, including
 execution attribution, positive detections, gap/no-data/reseed and stop reset.
 The `YAMLSignalStrategy` is constructed but not registered in that delivery test.
@@ -35,7 +37,7 @@ model, or proof of empirical live/replay parity.
 
 ## Live restriction and existing Layering delivery
 
-The live CLI rejects all four actors with exit **2**, before feed checks,
+The live CLI rejects all six actors with exit **2**, before feed checks,
 node construction or trading. This includes required and optional references
 recognized by the dependency planner, on every live lane. The error begins
 `ERROR: replay-only depth actors cannot run live:` and names the actors.
@@ -64,4 +66,14 @@ T12/T9 verification status is tracked in
 
 See individual semantics and inference limits:
 [Pulling](NAUTILUS_RAW_PULLING.md), [Spoofing](NAUTILUS_RAW_SPOOFING.md),
-[Flipping](NAUTILUS_RAW_FLIPPING.md), [LTHT](NAUTILUS_RAW_LTHT.md).
+[Flipping](NAUTILUS_RAW_FLIPPING.md), [LTHT](NAUTILUS_RAW_LTHT.md),
+[Passive absorption](NAUTILUS_RAW_PASSIVE_ABSORPTION.md),
+[Pay movement](NAUTILUS_RAW_PAY_MOVEMENT.md).
+
+Passive owns only its five distinct keys: existing `sat_on_*` ownership and
+stacking semantics are unchanged; SAT price aliases stay deferred. Its approved
+exact-price/aggressor attribution differs from Legacy. `refreshing_*` remains
+inert and `lthttf_*` unsupported. Planner `validation_status=VALIDATED` means
+complete key mapping, not actor fidelity: trust remains SCREENING and
+`is_promotable=false`. The passive/pay work and independent verification state
+are tracked in [the feature record](../odd/tasks/depth-passive-pay-replay.md).

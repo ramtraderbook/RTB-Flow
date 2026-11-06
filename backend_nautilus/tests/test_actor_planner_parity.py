@@ -477,12 +477,15 @@ def test_dependency_plan_guard_validated_runs_reduced_warning_falls_back():
     assert not (PlannerMode.COMPAT != PlannerMode.COMPAT)
 
     warn = list(load_strategies(str(STRATEGIES_DIR), strategy_name="absorption_fade_long").values())
+    # Keep the unsupported-input fallback probe after passive becomes mapped.
+    warn[0].required_conditions.append(SignalCondition(
+        module="depth", indicator="passive_absorption_active_5m",
+        operator=">", value=0, description="unsupported suffix probe",
+    ))
     warn_plan = plan_for_strategies(
         warn, mode="precise", include_context=True, planner_mode=PlannerMode.WARN
     )
-    # absorption_fade_long references passive_absorption_active (Depth 3.2, NOT
-    # ported) → NOT VALIDATED → full-plan fallback. (momentum_long became fully
-    # VALIDATED once DOM/walls/stacking landed, so it no longer exercises WARNING.)
+    # The deliberately unsupported suffix still exercises WARNING/fallback.
     assert warn_plan.validation_status != "VALIDATED"
     assert not (PlannerMode.WARN != PlannerMode.COMPAT and warn_plan.validation_status == "VALIDATED")
 

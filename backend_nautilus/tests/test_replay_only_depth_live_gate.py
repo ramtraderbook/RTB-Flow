@@ -14,6 +14,8 @@ FAMILIES = [
     ('spoofing_detected', 'SpoofingActor'),
     ('flipping_detected', 'FlippingActor'),
     ('ltht_count_bid', 'LTHTActor'),
+    ('passive_absorption_active', 'PassiveAbsorptionActor'),
+    ('pay_up_detected', 'PayMovementActor'),
 ]
 
 
@@ -37,9 +39,11 @@ def test_cli_rejects_new_detectors_before_live_startup(tmp_path, monkeypatch, ca
     assert failure.value.code == 2
     out = capsys.readouterr()
     assert out.out == ''
+    family = ('PassiveAbsorption/PayMovement' if actor_name in
+              ('PassiveAbsorptionActor', 'PayMovementActor') else 'Pulling/Spoofing/Flipping/LTHT')
     assert out.err == (
         f'ERROR: replay-only depth actors cannot run live: {actor_name}. '
-        'Pulling/Spoofing/Flipping/LTHT remain SCREENING-only; '
+        f'{family} remain SCREENING-only; '
         '--allow-screening-depth-live applies to LayeringActor only.\n'
     )
     boundary.assert_not_called()
@@ -59,9 +63,10 @@ def test_layering_still_reaches_existing_live_preflight(tmp_path, monkeypatch):
     boundary.assert_called_once()
 
 
-def test_optional_detector_cannot_use_layering_override(tmp_path, monkeypatch, capsys):
+@pytest.mark.parametrize('key,actor_name', FAMILIES)
+def test_optional_detector_cannot_use_layering_override(tmp_path, monkeypatch, capsys, key, actor_name):
     data = yaml.safe_load(_LAYERING_STRATEGY_YAML)
-    raw = dict(data['required_conditions'][0], indicator='spoofing_detected')
+    raw = dict(data['required_conditions'][0], indicator=key)
     data['optional_conditions'] = {'min_required': 0, 'conditions': [raw]}
     path = tmp_path / 'probe.yaml'
     path.write_text(yaml.safe_dump(data), encoding='utf-8')
@@ -76,8 +81,10 @@ def test_optional_detector_cannot_use_layering_override(tmp_path, monkeypatch, c
     assert failure.value.code == 2
     out = capsys.readouterr()
     assert out.out == ''
-    assert out.err == ('ERROR: replay-only depth actors cannot run live: SpoofingActor. '
-        'Pulling/Spoofing/Flipping/LTHT remain SCREENING-only; '
+    family = ('PassiveAbsorption/PayMovement' if actor_name in
+              ('PassiveAbsorptionActor', 'PayMovementActor') else 'Pulling/Spoofing/Flipping/LTHT')
+    assert out.err == (f'ERROR: replay-only depth actors cannot run live: {actor_name}. '
+        f'{family} remain SCREENING-only; '
         '--allow-screening-depth-live applies to LayeringActor only.\n')
     boundary.assert_not_called()
     assert path.read_bytes() == before

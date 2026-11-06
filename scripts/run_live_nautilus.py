@@ -659,7 +659,8 @@ NOTE: Must be run with .venv-nautilus Python:
             "(paper/testnet-exec/mainnet-exec). Default refuses startup; override "
             "is loudly logged and does not certify fidelity or promotion. "
             "LayeringActor ONLY: Pulling, "
-            "Spoofing, Flipping and LTHT remain replay-only and exit 2 on live startup."
+            "Spoofing, Flipping and LTHT remain replay-only and exit 2 on live startup. "
+            "PassiveAbsorption and PayMovement are also replay-only; no override applies."
         ),
     )
     parser.add_argument(
@@ -944,11 +945,16 @@ def _reject_replay_only_depth_live(loaded_strategy: Any) -> None:
     plan = plan_for_strategies(list(loaded_strategy.strategies.values()), mode="precise")
     blocked = sorted(set(plan.actors) & {
         "PullingActor", "SpoofingActor", "FlippingActor", "LTHTActor",
+        "PassiveAbsorptionActor", "PayMovementActor",
     })
     if blocked:
+        # Preserve the existing four-detector error contract verbatim.
+        family = ("PassiveAbsorption/PayMovement" if set(blocked) & {
+            "PassiveAbsorptionActor", "PayMovementActor",
+        } else "Pulling/Spoofing/Flipping/LTHT")
         print(
             f"ERROR: replay-only depth actors cannot run live: {', '.join(blocked)}. "
-            "Pulling/Spoofing/Flipping/LTHT remain SCREENING-only; "
+            f"{family} remain SCREENING-only; "
             "--allow-screening-depth-live applies to LayeringActor only.",
             file=sys.stderr,
         )

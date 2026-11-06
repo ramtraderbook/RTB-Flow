@@ -295,13 +295,12 @@ class TestCoverageMatrixConsistencyWithActorPlanner:
         assert entry.actor == "StackingActor"
         assert entry.parity_test == "test_stacking_parity.py"
 
-    def test_passive_absorption_family_stays_unsupported(self):
-        """passive_absorption_* (PassiveAbsorptionDetector) is genuinely not
-        ported — must stay 'unsupported', unaffected by the sat_on_bid fix."""
+    def test_passive_absorption_family_is_partial_without_sat_ownership(self):
+        """Five passive keys are mapped; SAT remains owned by StackingActor."""
         entry = _find_entry("passive_absorption_*")
         assert entry is not None, "passive_absorption_* entry missing from COVERAGE_ENTRIES"
-        assert entry.status == "unsupported"
-        assert entry.actor == "unsupported"
+        assert entry.status == "partial"
+        assert entry.actor == "PassiveAbsorptionActor"
 
 
 # ── Helpers ──────────────────────────────────────────────────────────────────

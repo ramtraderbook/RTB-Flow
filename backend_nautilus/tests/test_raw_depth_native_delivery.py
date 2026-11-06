@@ -75,28 +75,38 @@ def run_native(tmp_path, monkeypatch, chunk_size):
         engine.add_instrument(instrument)
         for actor in [*actors, probe]:
             engine.add_actor(actor)
-        def book(ms, bid=100, ask=200, ask_qty=10, **flags):
-            return snapshot(BASE_MS + ms, bids=((bid, 10),), asks=((ask, ask_qty),),
+        def book(ms, bid=100, ask=200, ask_qty=10, bid_qty=10, **flags):
+            return snapshot(BASE_MS + ms, bids=((bid, bid_qty),), asks=((ask, ask_qty),),
                             instrument=instrument.id, **flags)
         samples = [
             book(1000), book(1100, ask_qty=7), book(1200, ask_qty=0.5),
             book(1300, gap=True), book(1400), book(1500, ask_qty=1),
             book(1600, bid=200, ask=300), book(601600, bid=200, ask=300),
             book(602000, no_data=True), book(602100), book(602200),
+            book(602300, bid_qty=10.1), book(602400, bid_qty=9.1),
+            snapshot(BASE_MS + 602500, bids=((100, 9.1), (110, 1)),
+                     asks=((200, 10),), instrument=instrument.id),
+            book(602600, gap=True), book(602700), book(602800),
         ]
         execution = TradeTick(
             instrument.id, instrument.make_price(200), instrument.make_qty(3),
             AggressorSide.BUYER, TradeId('EXECUTION'),
             (BASE_MS + 1050) * 1_000_000, (BASE_MS + 1050) * 1_000_000,
         )
+        executions = [execution, TradeTick(
+            instrument.id, instrument.make_price(100), instrument.make_qty(0.5),
+            AggressorSide.SELLER, TradeId('PASSIVE-EXECUTION'),
+            (BASE_MS + 602250) * 1_000_000, (BASE_MS + 602250) * 1_000_000,
+        )]
         previous_ns = 0
         for start in range(0, len(samples), chunk_size):
             chunk = samples[start:start + chunk_size]
             # Only acquisition is substituted; wrapping, routing, subscriptions,
             # callbacks, exchange clocks and the engine's streaming cycle are real.
             monkeypatch.setattr(DataLoader, 'iter_raw_l2', lambda *a, **k: iter(chunk))
-            if previous_ns < execution.ts_init <= chunk[-1].ts_init:
-                engine.add_data([execution], sort=False)
+            for trade in executions:
+                if previous_ns < trade.ts_init <= chunk[-1].ts_init:
+                    engine.add_data([trade], sort=False)
             assert feed_raw_l2_for_day_if_active(
                 engine, bool(set(plan.actors) & RAW_L2_ACTORS), str(tmp_path),
                 'btcusdt', '2026-08-01',
@@ -119,7 +129,7 @@ def test_native_delivery_execution_gap_reseed_and_chunk_determinism(tmp_path, mo
     assert baseline == run_native(tmp_path, monkeypatch, 1)
     assert baseline == run_native(tmp_path, monkeypatch, 3)
     values = [row for _, row in baseline]
-    for index in (0, 3, 4, 8, 9):
+    for index in (0, 3, 4, 8, 9, 14, 15):
         assert {key: values[index][key] for key in KEYS} == dict.fromkeys(KEYS)
     assert values[1]['pulling_ask_volume_5m'] == 0
     assert values[2]['pulling_ask_volume_5m'] == 6.5
@@ -135,4 +145,14 @@ def test_native_delivery_execution_gap_reseed_and_chunk_determinism(tmp_path, mo
     assert values[7]['channeling_high'] == 300
     assert values[7]['channeling_range'] == 100
     assert values[10]['spoofing_count_5m'] == values[10]['flipping_count_30m'] == 0
+    assert values[1]['pay_down_count_5m'] == 0  # execution must not become a pull
+    assert values[11]['passive_absorption_active'] is True
+    assert values[11]['passive_absorption_volume_bid'] == 0.5
+    assert values[11]['passive_absorption_direction'] == 'BULLISH'
+    assert values[13]['pay_up_detected'] is True
+    assert values[13]['pay_up_count_5m'] == 1
+    assert values[13]['pay_up_last'] == dict(pull_price=100, stack_price=110,
+        qty=1, timestamp=(BASE_MS + 602500) / 1000)
+    assert values[16]['passive_absorption_active'] is False
+    assert values[16]['pay_up_count_5m'] == 0
     assert all(row['layering_signal'] is not None for row in values)

@@ -1,6 +1,6 @@
 # Raw-L2 passive absorption actor
 
-`PassiveAbsorptionActor` is standalone and unregistered, SCREENING-only and non-promotable. It does not enable Replay CLI selection or live operation. Planner/builder registration requires separate cache authorization.
+`PassiveAbsorptionActor` is registered additively for fresh Replay Nautilus, SCREENING-only and non-promotable. Cribado rejects its keys before loading cache; live rejects them with exit 2, including optional references and the Layering-only override. Registration followed the owner-authorized cache preflight; no cache rebuild/schema change is included.
 
 ## Published contract
 
@@ -16,4 +16,4 @@ Legacy updates tracked quantity only on qualifying updates. Nonqualifying book c
 
 Seed/discontinuity/stop publishes `None` for all five owned keys; valid data after reseeding publishes known values. Gap, no-data, malformed input, unknown own aggressor and trade-queue overflow clear correlation and tracked state. Foreign instruments do not affect state. The local callback lock does not make the values-only registry globally atomic. Legacy `AbsorbedLevel` and private detector calculations are reused to preserve remaining rules; Legacy files and shared tracker code are unchanged.
 
-Public-callback synthetic tests exercise output payloads, thresholds, inactivity expiry, attribution, resets, lifecycle and callback serialization. They do not certify native feed registration, YAML strategy execution, live parity, calibrated fills or PnL.
+Public-callback synthetic tests exercise output payloads, thresholds, inactivity expiry, attribution, resets, lifecycle and callback serialization. `test_raw_depth_native_delivery.py` separately exercises native subscriptions, positive output and reset through the actual BacktestEngine. It does not execute the constructed YAML strategy or certify live parity, calibrated fills or PnL.

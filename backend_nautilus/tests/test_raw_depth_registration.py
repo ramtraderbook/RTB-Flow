@@ -1,4 +1,4 @@
-"""Registro raw-L2 aditivo, explícito y no promovible de los cuatro actores."""
+"""Registro raw-L2 aditivo, explícito y no promovible de los seis actores."""
 from __future__ import annotations
 
 import pytest
@@ -17,6 +17,8 @@ from backend_nautilus.data.catalog_helpers import make_instrument
 from backend_nautilus.indicators.depth.flipping_actor import KEYS as FLIPPING_KEYS
 from backend_nautilus.indicators.depth.ltht_actor import KEYS as LTHT_KEYS
 from backend_nautilus.indicators.depth.pulling_actor import PULLING_KEYS
+from backend_nautilus.indicators.depth.passive_absorption_actor import KEYS as PASSIVE_KEYS
+from backend_nautilus.indicators.depth.pay_movement_actor import KEYS as PAY_KEYS
 from backend_nautilus.indicators.depth.spoofing_actor import KEYS as SPOOFING_KEYS
 from backend_nautilus.registry.adapter import RegistryAdapter
 from backend_nautilus.tests.test_actor_planner_layering import _cond, _strategy
@@ -25,6 +27,7 @@ from backend_nautilus.tests.test_cache_rejects_layering import _LAYERING_STRATEG
 FAMILIES = [
     ('PullingActor', PULLING_KEYS), ('SpoofingActor', SPOOFING_KEYS),
     ('FlippingActor', FLIPPING_KEYS), ('LTHTActor', LTHT_KEYS),
+    ('PassiveAbsorptionActor', PASSIVE_KEYS), ('PayMovementActor', PAY_KEYS),
 ]
 
 

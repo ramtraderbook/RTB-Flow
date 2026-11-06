@@ -1756,6 +1756,14 @@ def build_raw_actors_and_strategy(
         from backend_nautilus.indicators.depth.ltht_actor import LTHTActor
 
         actors.append(LTHTActor(registry=registry, instrument_id=instrument_id))
+    if actor_plan is not None and "PassiveAbsorptionActor" in actor_plan.actors:
+        from backend_nautilus.indicators.depth.passive_absorption_actor import PassiveAbsorptionActor
+
+        actors.append(PassiveAbsorptionActor(registry=registry, instrument_id=instrument_id))
+    if actor_plan is not None and "PayMovementActor" in actor_plan.actors:
+        from backend_nautilus.indicators.depth.pay_movement_actor import PayMovementActor
+
+        actors.append(PayMovementActor(registry=registry, instrument_id=instrument_id))
 
     # Resolve execution_mode: explicit param wins (live wrapper passes
     # live_config.execution_mode, e.g. from CLI --execution-mode override).
@@ -2112,7 +2120,7 @@ def feed_raw_l2_for_day_if_active(
     `dependency_plan_active and bool(set(plan.actors) & RAW_L2_ACTORS)` —
     i.e. true only when the dependency actor plan is the one actually
     driving actor construction AND that plan contains an actor in `RAW_L2_ACTORS`
-    (Layering/Pulling/Spoofing/Flipping/LTHT, NOT a bucketed depth actor — `RAW_L2_ACTORS` is disjoint
+    (Layering/Pulling/Spoofing/Flipping/LTHT/PassiveAbsorption/PayMovement, NOT a bucketed depth actor — `RAW_L2_ACTORS` is disjoint
     from `_BUCKETED_DEPTH_ACTORS`, so a dom/wall/stacking/exhaustion-only
     plan never trips this feed, and a layering-only plan never trips the
     bucketed one — spec "Per-day gated feed" / design "feed-routing split").

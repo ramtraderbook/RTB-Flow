@@ -215,6 +215,16 @@ _RAW_DETECTOR_KEYS: dict[str, frozenset[str]] = {
         "ltht_count_bid", "ltht_count_ask", "ltht_nearest_bid", "ltht_nearest_ask",
         "channeling_active", "channeling_high", "channeling_low", "channeling_range",
     }),
+    "PassiveAbsorptionActor": frozenset({
+        "passive_absorption_active", "passive_absorption_levels",
+        "passive_absorption_volume_bid", "passive_absorption_volume_ask",
+        "passive_absorption_direction",
+    }),
+    "PayMovementActor": frozenset({
+        "pay_up_detected", "pay_up_last", "pay_up_count_5m",
+        "pay_down_detected", "pay_down_last", "pay_down_count_5m",
+        "pay_movement_direction",
+    }),
 }
 
 # Single source of truth for "this actor requires a depth data feed"
@@ -238,7 +248,7 @@ DEPTH_ACTORS: frozenset[str] = frozenset({
 # The subset of `DEPTH_ACTORS` fed by the NEW per-price `RawL2Snapshot` feed
 # (Phase 3, design D1/D2) rather than the existing bucketed
 # `BucketedDepthSnapshot` ($100-bucket DOM) feed. Includes Layering and the
-# four exact-price detectors, shared rather than hardcoded at each call site,
+# six exact-price detectors, shared rather than hardcoded at each call site,
 # so the routing predicate in `scripts/run_backtest_nautilus.py` and the
 # feed functions in `engine_runner.py` share one source of truth.
 RAW_L2_ACTORS: frozenset[str] = frozenset({"LayeringActor", *_RAW_DETECTOR_KEYS})

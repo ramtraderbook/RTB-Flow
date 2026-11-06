@@ -1,6 +1,6 @@
 # Backtest Indicator Tiers — qué podés usar HOY sin meter las patas
 
-> **Baseline vigente:** Layering y los cuatro actores raw-L2 Pulling/Spoofing/Flipping/LTHT están implementados para fresh Replay Nautilus, SCREENING-only y sin promoción. Los cuatro nuevos tienen cobertura `partial` y rechazo live incondicional (exit 2), incluso con el override exclusivo de Layering. El carril L2 de sensibilidad EXPERIMENTAL no certifica fidelidad book/queue/fill; ésta sigue pendiente. Ver [alcance y límites](NAUTILUS_RAW_DEPTH_REPLAY.md).
+> **Baseline vigente:** Layering y los seis actores raw-L2 Pulling/Spoofing/Flipping/LTHT/PassiveAbsorption/PayMovement están implementados para fresh Replay Nautilus, SCREENING-only y sin promoción. Los seis nuevos tienen cobertura `partial` y rechazo live incondicional (exit 2), incluso con el override exclusivo de Layering. El carril L2 de sensibilidad EXPERIMENTAL no certifica fidelidad book/queue/fill; ésta sigue pendiente. Ver [alcance y límites](NAUTILUS_RAW_DEPTH_REPLAY.md).
 
 Esta guía te dice qué indicadores son backtesteables **ahora mismo** y cuáles necesitan algo previo. La pensaste para evitar el caso "0 trades silenciosos" (estrategia que el backtester aceptaba pero no podía computar sus indicadores).
 
@@ -10,7 +10,7 @@ Esta guía te dice qué indicadores son backtesteables **ahora mismo** y cuáles
 
 ## La regla en una línea
 
-> **Mayoría de 3.0 + 3.1 → usable ya en Nautilus. `liq_*` está portado, pero solo produce señales en rangos con forceOrder grabado; sin data publica `None`. `dom_*`, `bid_walls`/`ask_walls`/`nearest_*_wall`/..., `stacking_*`/`sat_on_*` y `exhaustion_*` (3.2 DOM + WALLS + STACKING + EXHAUSTION) → portados con trust tier SCREENING-only, no promoción; `refreshing_*` queda `None` (sin correlación de trades). `layering_*` → portado vía el nuevo feed L2 crudo (piloto, SCREENING-only, ver `docs/NAUTILUS_L2_DEPTH_FEED_DESIGN_SPIKE.md`). Cribado no tiene feed depth y rechaza fail-closed cualquier estrategia depth antes de cargar cache: su ejecución requiere fresh Replay Nautilus. Pulling/Spoofing/Flipping/LTHT → Replay SCREENING con claves explícitas, no live ni promoción. absorption_passive/pay_movement/refreshing_* y lthttf_* → deuda técnica.**
+> **Mayoría de 3.0 + 3.1 → usable ya en Nautilus. `liq_*` está portado, pero solo produce señales en rangos con forceOrder grabado; sin data publica `None`. `dom_*`, `bid_walls`/`ask_walls`/`nearest_*_wall`/..., `stacking_*`/`sat_on_*` y `exhaustion_*` (3.2 DOM + WALLS + STACKING + EXHAUSTION) → portados con trust tier SCREENING-only, no promoción; `refreshing_*` queda `None` (sin correlación de trades). `layering_*` → portado vía el nuevo feed L2 crudo (piloto, SCREENING-only, ver `docs/NAUTILUS_L2_DEPTH_FEED_DESIGN_SPIKE.md`). Cribado no tiene feed depth y rechaza fail-closed cualquier estrategia depth antes de cargar cache: su ejecución requiere fresh Replay Nautilus. Pulling/Spoofing/Flipping/LTHT/PassiveAbsorption/PayMovement → Replay SCREENING con claves explícitas, no live ni promoción. refreshing_* y lthttf_* → deuda técnica.**
 
 ---
 
@@ -186,12 +186,13 @@ cuántos bars ya se alimentaron. Tabla completa de umbrales por key/TF en
 | **SPOOFING** | ✅ **REGISTRADO** (partial/SCREENING) | 8 claves explícitas, sólo fresh Replay | Retiro inferido >80%, excluye ejecución acumulada; no prueba intención/manipulación |
 | **FLIPPING** | ✅ **REGISTRADO** (partial/SCREENING) | 7 claves explícitas, sólo fresh Replay | Paredes por precio exacto; asociación no identifica participantes |
 | **LTHT/STHT/channeling** | ✅ **REGISTRADO** (partial/SCREENING) | 12 claves explícitas, sólo fresh Replay | Edad observada de paredes exactas; `lthttf_*` NO es un alias |
-| `absorption_passive`, `lthttf_*`, heatmap-a-precio | ⏳ **PENDIENTE** | **NO** — no publican esos indicadores en Nautilus | Feed raw L2 disponible; falta implementación propia, no asumir soporte por prefijo |
-| **`pay_movement`** | ⏳ **PENDIENTE** (reclasificado — antes "portable-ya") | **NO** — su núcleo se rompe sobre buckets | Necesita **L2 crudo**, NO es portable-ya. Su semántica es spoof detection vía pull+stack con gate de distancia **$10–$200** ("nivel cercano pero distinto"). En buckets de $100 los adyacentes están a exactamente $100 → el gate **se colapsa** a "mismo bucket vs el de al lado", destruyendo el núcleo — independiente de la aproximación de trades. Las 7 keys afectadas. Ver explore Engram #2387, decisión #2389 |
+| `lthttf_*`, heatmap-a-precio | ⏳ **PENDIENTE** | **NO** — no publican esos indicadores en Nautilus | Feed raw L2 disponible; falta implementación propia, no asumir soporte por prefijo |
+| **Absorción pasiva** | ✅ **REGISTRADA** (partial/SCREENING) | 5 claves explícitas, sólo fresh Replay | Raw L2 + trades por precio exacto/lado (diferencia aprobada frente a Legacy); SAT no cambia. Volumen por actualización calificante, expiración por inactividad; ver [límites](NAUTILUS_RAW_PASSIVE_ABSORPTION.md) |
+| **`pay_movement`** | ✅ **REGISTRADO** (partial/SCREENING) | 7 claves explícitas, sólo fresh Replay | Pull+stack del mismo lado en ≤200 ms, $10–$200, ≥1 BTC y tolerancia ≤30%; no identidad de participantes ni prueba de manipulación. Ver [contrato](NAUTILUS_RAW_PAY_MOVEMENT.md) |
 | `queue-position` | 🔴 **IMPOSIBLE** | No, y no lo será | Binance no expone order IDs (stream público). Solo un modelo FIFO probabilístico (otro proyecto) |
 | `ob_depth`, `wall_persistence`, `passive_level_tracker` | ⚪ **SOLO-VIVO** | No en backtest | Dependen de REST polling / SQLite 14 días — **sin fuente para backtest**. **NO** los desbloquea el recorder L2; necesitan su propio upgrade de captura |
 
-**Regla de oro:** los nueve actores listados (4 bucketed + Layering/Pulling/Spoofing/Flipping/LTHT) requieren fresh Replay Nautilus. Cribado los rechaza antes de leer cache. Las familias de la tabla NO habilitan claves arbitrarias o sufijos: sólo las claves publicadas de cada actor. Los cuatro nuevos no se pueden lanzar live, tampoco con `--allow-screening-depth-live`.
+**Regla de oro:** los once actores listados (4 bucketed + Layering/Pulling/Spoofing/Flipping/LTHT/PassiveAbsorption/PayMovement) requieren fresh Replay Nautilus. Cribado los rechaza antes de leer cache. Las familias de la tabla NO habilitan claves arbitrarias o sufijos: sólo las claves publicadas de cada actor. Los seis nuevos no se pueden lanzar live, tampoco con `--allow-screening-depth-live`.
 
 **Trust tier — TODO 3.2 es SCREENING-only.** No es un modo de ejecución. Fresh Replay y el carril P1.3 de sensibilidad ya existente **NO** conceden promoción a VALIDATED/paper/testnet/real. Calibración de fills y evidencia empírica son pendientes independientes; el override de Layering tampoco promueve. Ver `docs/NAUTILUS_STATUS.md` §4.2.
 
@@ -230,7 +231,7 @@ Los 3 keys no recuperables **nunca** se fabrican con un valor fantasma (piso de 
 
 Ambos siguen el mismo contrato: nunca un stub silencioso ni un valor derivado del piso de bucket — `None` explícito + warning visible, el mismo patrón que el under-seeding de OI histórico (ver `manual/INDICATOR_MODULES_3X.md`).
 
-**Baseline histórico de este slice bucketed:** en ese momento se listaban spoofing, layering, flipping, LTHT/absorción pasiva, queue-position y price-heatmap como detectores sub-bucket pendientes. Desde entonces Layering/Pulling/Spoofing/Flipping/LTHT se portaron sobre raw L2, no sobre buckets. La deuda restante y las limitaciones de promoción se describen en la matriz actual.
+**Baseline histórico de este slice bucketed:** en ese momento se listaban spoofing, layering, flipping, LTHT/absorción pasiva, queue-position y price-heatmap como detectores sub-bucket pendientes. Desde entonces Layering/Pulling/Spoofing/Flipping/LTHT/PassiveAbsorption/PayMovement se portaron sobre raw L2, no sobre buckets. La deuda restante y las limitaciones de promoción se describen en la matriz actual.
 
 ---
 
@@ -307,7 +308,7 @@ Los 3 keys `refreshing_*` **nunca** se fabrican con un valor fantasma — resuel
 
 **Trust tier: SCREENING-only** — mismo régimen que DOM/WALLS/STACKING/EXHAUSTION: requiere fresh Replay Nautilus (Cribado falla cerrado sin feed depth). Ni Replay ni el carril P1.3 EXPERIMENTAL conceden promoción; la fidelidad calibrada y evidencia empírica siguen pendientes.
 
-**Nuevos actores exactos:** Pulling/Spoofing/Flipping/LTHT ya están registrados para Replay SCREENING; [claves, entradas y evidencia](NAUTILUS_RAW_DEPTH_REPLAY.md). La prueba usa callbacks nativos sintéticos, no ejecuta `YAMLSignalStrategy` ni valida PnL/paridad empírica live. **Deuda remanente:** absorption_passive/pay_movement/refreshing_* y lthttf_*. El §8 del design spike es la secuencia histórica, no el estado actual.
+**Nuevos actores exactos:** Pulling/Spoofing/Flipping/LTHT/PassiveAbsorption/PayMovement ya están registrados para Replay SCREENING; [claves, entradas y evidencia](NAUTILUS_RAW_DEPTH_REPLAY.md). La prueba usa callbacks nativos sintéticos, no ejecuta `YAMLSignalStrategy` ni valida PnL/paridad empírica live. **Deuda remanente:** refreshing_* y lthttf_*. El §8 del design spike es la secuencia histórica, no el estado actual.
 
 ---
 
@@ -361,9 +362,9 @@ operador (`<`, `>`, `==`, ...), así que una condición de régimen calmo tipo
 
 ## Tier 3 — DEUDA TÉCNICA (no usar)
 
-**Deuda remanente de Módulo 3.2:** `lthttf_*`, `absorption_passive`, `pay_movement` y las keys `refreshing_*` (éstas siguen en `None`). El feed raw L2 existente no implementa esos detectores por sí solo. No confundir `lthttf_*` con las 12 claves explícitas LTHT/STHT/channeling ya portadas.
+**Deuda remanente de Módulo 3.2:** `lthttf_*` y las keys `refreshing_*` (éstas siguen en `None`). El feed raw L2 existente no implementa esos detectores por sí solo. No confundir `lthttf_*` con las 12 claves explícitas LTHT/STHT/channeling ya portadas.
 
-Los cuatro actores bucketed y Layering/Pulling/Spoofing/Flipping/LTHT ya están registrados para fresh Replay SCREENING. No se ofrecen como promoción ni como paridad live comprobada. Legacy live conserva sus detectores; su antiguo modo de backtest `full` está retirado y NO es una alternativa de ejecución.
+Los cuatro actores bucketed y Layering/Pulling/Spoofing/Flipping/LTHT/PassiveAbsorption/PayMovement ya están registrados para fresh Replay SCREENING. No se ofrecen como promoción ni como paridad live comprobada. Legacy live conserva sus detectores; su antiguo modo de backtest `full` está retirado y NO es una alternativa de ejecución.
 
 Estos detectores solo funcionaban en el motor Legacy (modo `full`), que está RETIRADO (ver `docs/LEGACY_BACKTEST_RETIREMENT_PLAN.md`). El arnés `scripts/audit_indicator_coverage.py` ya no mide cobertura: es un stub de rechazo (JSON + exit 2). Para cobertura actual usá el runner Nautilus (`scripts/run_backtest_nautilus.py`, que emite `metrics["indicator_coverage"]`) y leé `docs/DEPTH_AND_SUPERVISOR.md`.
 
