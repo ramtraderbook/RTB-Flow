@@ -1,0 +1,37 @@
+{
+  "schema": "judgment-day-local-evidence/v1",
+  "initial_review_tree": "631fffc2fee0b32bc6840838e65b7af4adddf79a",
+  "review_commit": "c4b8854b681ec2feeb3901e581446cdade6445c4",
+  "base_commit": "325fb29f60b0f988fcdff237d76c56f19f22b258",
+  "diff_sha256": "90f82c58ef3d0f457159591f23990aa99a7b1fe895671618066300527ab5bd1c",
+  "scope": "40paths/18commits; funding and raw-depth only",
+  "judges": {
+    "A": {
+      "task": "mw4ts4mv-17-jjyv",
+      "status": "completed",
+      "rows": []
+    },
+    "B": {
+      "task": "mw4ts4om-18-5u36",
+      "status": "unavailable",
+      "error": "assistant reported an error",
+      "rows": null
+    }
+  },
+  "frozen_severe_ids": [],
+  "discovery_complete": false,
+  "fix_rounds_used": 0,
+  "final_verification": {
+    "status": "not_run",
+    "reason": "required second initial verdict unavailable; no additional verification after incomplete proof"
+  },
+  "skill_resolution": "paths-injected",
+  "judgment": "ESCALATED",
+  "delivery": {
+    "authorized_if_approved": true,
+    "approval_condition_met": false,
+    "merged": false,
+    "pushed": false
+  },
+  "authority": "local evidence only; not a native review receipt or delivery authorization"
+}
