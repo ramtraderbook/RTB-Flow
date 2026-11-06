@@ -10,7 +10,7 @@ S3. Accepted outcome: “Fix mínimo que bloquee la republicación atrasada y pe
 ## Tasks
 T1 [done] S1-S3 — Pin RED, implement invalidation fence and documentation; route inline; commit bccdd5a960e3df68a80fc7ed57514da423bf4c04 (verified source unit; closure metadata follows).
 T2 [done] S2-S3 — Focused regression, compatibility and independent scoped assessment; route parent plus read-only reviewers; commit bccdd5a960e3df68a80fc7ed57514da423bf4c04 (verified source unit; closure metadata follows).
-T3 [done] S1-S3 — Consolidate the session judgment with explicit evidence limits; route parent; commit bccdd5a960e3df68a80fc7ed57514da423bf4c04 (verified source unit; closure metadata follows).
+T3 [done] S1-S3 — Consolidate the session judgment with explicit evidence limits; route parent; commit 5e980405b49250a6917ccafcf3975118438b1cc8.
 
 ## Log
 L1. Original request: “vamos con lthttf_* y la validación empírica live del Módulo 3.2. (di no requiere mi atención o data testnet) y/o skill dia del juicio para todos los trabajos de la sesion”
