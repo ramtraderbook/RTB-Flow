@@ -17,11 +17,12 @@ Root cause: the scheduled task RTB-SPE-DailyRefresh has an empty Start-in direct
 - User authorized fix, scheduled task change, manual rebuild, PR. Merge is the user's decision.
 
 ## Tasks
-- [ ] T1 (S1-S4,S6): tests RED then script changes, focused pytest file with Python314. Commit.
-- [ ] T2 (S5): config.py absolute env_file + test. Commit.
-- [ ] T3 (S7): set task Start-in; manual rebuild B then all; API verification.
-- [ ] T4: push branch, open PR, record evidence.
+- [x] T1 (S1-S4,S6): RED 6 failed, GREEN 87 passed (refresh + research routes tests, Python 3.14.4). Commit 7dade31.
+- [x] T2 (S5): absolute env_file + test. Commit b0d6721. Dry-run from System32: exit 0.
+- [x] T3 (S7): task WorkingDirectory set to project root (next run 2026-11-06 21:00). Manual rebuild BelowNormal from project root: B in 6 min, A/C/D/E/F in 24 min, exit 0, no FAILED. Six books data_range 2020-01-01_2026-11-05 in GET /api/research/books; live scenarios degraded=false, book_stale=false, INSIDE_PRIOR_VA n=868.
+- [x] T4: branch pushed; PR #267. Merge is the user's decision; the task runs the production checkout script, so the B0 tail fix lands only after merge.
 
 ## Log
 - L1 (user, verbatim): "si quiero que arreglar.  pero el supervisor esta corriendo y tengo otra sesión migrando indicadores L2. como hacemos sin interferir? y que psara con la data que no tenemos desdeel fallo?" then "vamos soluciona, y luego retomamos los trabajode RTB-FLOW Public, es decir los proptotipos, diseños......."
 - L2: klines complete 2501/2501 days 2020-01-01..2026-11-05; no data loss; full deterministic rebuild covers the gap.
+- L3: before the fix LastTaskResult was 1 every night since 2026-09-04; first proof of the task fix is tonight's run (expect LastTaskResult 0 and books dated 2026-11-06).
