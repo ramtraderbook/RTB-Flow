@@ -103,7 +103,7 @@ Cribado (filter candidates)  →  Replay Nautilus (validate finalist PnL)  →  
 > `compare_entry_times()` does not expose an `execution_mode` parameter for
 > this reason — it is a correctness requirement, not a configurable knob.
 
-> Nautilus runs a **27-actor canonical plan** (Módulo 3.0 General + 3.1 OrderFlow + 3.3 Technical, including Liquidation/Funding/NetPositions/Changepoint/FlowConfluence). Módulo 3.2 (depth) IS partially ported: up to 4 SCREENING-only depth actors (DepthSnapshot/Wall/Stacking/Exhaustion) plus shipped `LayeringActor` are added when a strategy references their keys. This independent SCREENING-only, non-promotable tier is not promoted by the shipped EXPERIMENTAL sensitivity lane; only Pulling/Spoofing/Flipping remain unported technical debt. See `docs/NAUTILUS_STATUS.md` §4 and `docs/BACKTEST_INDICATOR_TIERS.md`.
+> Nautilus keeps its **27-actor canonical plan** (3.0/3.1/3.3). Up to **9 additive SCREENING-only depth actors** are selected by explicit published keys: DepthSnapshot/Wall/Stacking/Exhaustion plus raw-L2 Layering/Pulling/Spoofing/Flipping/LTHT. They require fresh Replay Nautilus; Cribado rejects them before cache access. The four new actors have `partial` coverage and are **non-promotable**, not validated strategy PnL. The live CLI rejects them with exit 2 even with `--allow-screening-depth-live`, which remains Layering-only. `lthttf_*` is unsupported, not an alias for the 12 LTHT/STHT/channeling keys. No empirical live parity or native TradingNode startup is proved by these tests. See [exact-price Replay scope](NAUTILUS_RAW_DEPTH_REPLAY.md), `docs/NAUTILUS_STATUS.md` §4 and `docs/BACKTEST_INDICATOR_TIERS.md`.
 
 ---
 
