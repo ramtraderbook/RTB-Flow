@@ -35,6 +35,36 @@ The `YAMLSignalStrategy` is constructed but not registered in that delivery test
 This is **not** an archive-capture audit, strategy-PnL test, calibrated book/queue
 model, or proof of empirical live/replay parity.
 
+### Executed YAML strategy: passive absorption and pay movement
+
+`backend_nautilus/tests/test_depth_strategy_replay_e2e.py` separately executes
+an unmodified, factory-built `YAMLSignalStrategy` with each of these two actors.
+Six synthetic cases cover the real YAML loader/planner, OHLCV and depth actors,
+5-minute evaluation, accepted LONG signal, native orders and `OrderFilled`
+events, and the exported closed trade. The fixture buys 0.01 BTC at 50,000 and
+exits fully at 50,500 through a configured 100% terminal TP1; the stop is
+cancelled and no open position/order or orphan fill remains, including after
+engine shutdown. No signal/evaluator/registry publisher/entry bootstrap/fill
+handler is replaced.
+
+For each actor, `gap` and `no_data` invalidate a previously true condition
+before evaluation. Both that evaluation and the first reseed produce no
+signal, order, position or fill, with the account balance unchanged. A later
+valid sequence can enter on the same day within the one-hour cooldown, despite
+`max_daily_trades: 1`: rejected evaluations did not consume those allowances.
+
+**Limits:** this uses a minimal OHLCV+depth plan, the real classifier's cold-start
+RANGE context and an enabled macro entry gate, not mature macro-history coverage.
+Raw L2 drives indicators; synthetic quotes/trades provide native fill liquidity
+with `bar_execution=False, trade_execution=True`. This is not `nautilus_l2_fill`,
+a calibrated queue/slippage model, live/reconnect freshness proof, real-market
+profitability, promotion, or executed-YAML coverage for the other depth actors.
+The original actor-delivery/chunking test above remains separate evidence.
+
+Run the test with `.venv-nautilus/Scripts/python.exe -B -m pytest -q
+backend_nautilus/tests/test_depth_strategy_replay_e2e.py` (one shell command).
+Scope and evidence: [test feature record](../odd/tasks/depth-strategy-replay-e2e.md).
+
 ## Live restriction and existing Layering delivery
 
 The live CLI rejects all six actors with exit **2**, before feed checks,
