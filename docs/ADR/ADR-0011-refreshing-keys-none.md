@@ -6,6 +6,15 @@
 **Change:** deuda de largo plazo del port de `StackingDetector` (originada en `nautilus-depth-walls-stacking-screening`)
 **Trust tier:** SCREENING-only (Cribado — nunca VALIDATED/paper/real hasta fills book-aware "P1.3")
 
+> **Actualización de estado (2026-11-06):** el reloj de `StackingDetector` Legacy
+> ya deriva de `BookChange.timestamp` (`_last_event_ts_s`); las menciones a
+> `time.time()` debajo describen el problema histórico, no el código vigente.
+> El feed raw L2 ya existe, pero eso no cumple por sí solo la integración
+> coordinada requerida. El nuevo [núcleo estricto aislado](../NAUTILUS_RAW_REFRESHING_CORE.md)
+> tiene tests sintéticos y no modifica Legacy, `StackingActor` ni sus claves.
+> `refreshing_*` continúa en `None`; no se habilita live ni promoción.
+> Se conserva el razonamiento histórico y la decisión de este ADR.
+
 ---
 
 ## Contexto
