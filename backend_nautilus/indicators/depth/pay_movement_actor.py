@@ -1,0 +1,103 @@
+"""Standalone raw-L2 pay movement inference; SCREENING-only."""
+from __future__ import annotations
+
+from threading import RLock
+
+from nautilus_trader.common.actor import Actor
+from nautilus_trader.model.data import DataType, TradeTick
+from nautilus_trader.model.enums import AggressorSide
+from nautilus_trader.model.identifiers import InstrumentId
+
+from backend.indicators.depth.pay_movement import PAY_MIN_BTC, PayMovementDetector
+from backend_nautilus.data.depth_data import RawL2Snapshot
+from backend_nautilus.indicators.depth.pulling_actor import _book
+from backend_nautilus.indicators.depth.raw_book_tracker import RawBookTracker
+from backend_nautilus.registry.adapter import RegistryAdapter
+
+KEYS = ('pay_up_detected', 'pay_up_last', 'pay_up_count_5m',
+        'pay_down_detected', 'pay_down_last', 'pay_down_count_5m',
+        'pay_movement_direction')
+
+
+class PayMovementActor(Actor):
+    """Procesa cambios y trades con tiempo del exchange."""
+
+    def __init__(self, registry: RegistryAdapter, instrument_id: InstrumentId, *,
+                 max_trades: int = 10000) -> None:
+        super().__init__()
+        if not isinstance(instrument_id, InstrumentId):
+            raise ValueError('instrument_id required')
+        self._registry = registry
+        self._instrument_id = instrument_id
+        self._tracker = RawBookTracker(max_trades=max_trades)
+        self._detector = PayMovementDetector()
+        self._lock = RLock()
+
+    def on_start(self) -> None:
+        self.subscribe_data(DataType(RawL2Snapshot), instrument_id=self._instrument_id)
+        self.subscribe_trade_ticks(self._instrument_id)
+
+    def on_stop(self) -> None:
+        self.unsubscribe_data(DataType(RawL2Snapshot), instrument_id=self._instrument_id)
+        self.unsubscribe_trade_ticks(self._instrument_id)
+        with self._lock:
+            self._reset()
+
+    def _publish(self, values: dict) -> None:
+        for key in KEYS:
+            self._registry.set(key, values.get(key))
+
+    def _reset(self) -> None:
+        self._tracker.reset()
+        self._detector = PayMovementDetector()
+        self._publish({})
+
+    def on_trade_tick(self, tick: TradeTick) -> None:
+        if not isinstance(tick, TradeTick) or tick.instrument_id != self._instrument_id:
+            return
+        with self._lock:
+            try:
+                side = {AggressorSide.BUYER: 'buy', AggressorSide.SELLER: 'sell'}.get(tick.aggressor_side)
+                if side is None:
+                    raise ValueError('unknown aggressor')
+                self._tracker.add_trade(tick.ts_event / 1_000_000,
+                                        float(tick.price), float(tick.size), side)
+            except (TypeError, ValueError, OverflowError):
+                self._reset()
+
+    def on_data(self, data) -> None:
+        if not isinstance(data, RawL2Snapshot) or data.instrument_id != self._instrument_id:
+            return
+        with self._lock:
+            try:
+                if not isinstance(data.gap, bool) or not isinstance(data.no_data, bool):
+                    raise ValueError('invalid snapshot flags')
+                if data.gap or data.no_data:
+                    self._reset()
+                    return
+                bids = _book(data.bid_prices, data.bid_qtys)
+                asks = _book(data.ask_prices, data.ask_qtys)
+                result = self._tracker.process_snapshot(data.ts_event / 1_000_000, bids, asks)
+                if result.status == 'seed':
+                    self._publish({})
+                    return
+                if result.status != 'ready':
+                    self._reset()
+                    return
+                now = result.timestamp_ms / 1000
+                for change in result.changes:
+                    if abs(change.qty_delta) < PAY_MIN_BTC:
+                        continue
+                    if change.change_type in ('PULLING', 'REMOVED_LEVEL'):
+                        history = self._detector._recent_pulls
+                    elif change.change_type in ('STACKING', 'NEW_LEVEL'):
+                        history = self._detector._recent_stacks
+                    else:
+                        continue
+                    history.append({'price': change.price, 'side': change.side,
+                                    'qty': abs(change.qty_delta), 'timestamp': now})
+                self._detector._detect_pay_patterns(now)
+                self._detector._calculate_indicators(now)
+                self._publish(self._detector.get_indicators())
+            except (TypeError, ValueError, OverflowError):
+                self._reset()
