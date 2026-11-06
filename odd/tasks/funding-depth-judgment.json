@@ -12,26 +12,75 @@
       "rows": []
     },
     "B": {
+      "session": "01a1aea2-5734-74b7-9cd7-e234357da38e",
+      "status": "completed",
+      "authorization": "authorize_funding_depth_judge_b_primary_replacement_once",
+      "ack": "26c4fb8713fa406c9faee72b5ca14a61",
+      "response": "d390c91ad8eb484eb19bf164e39979ce",
+      "rows": []
+    }
+  },
+  "frozen_severe_ids": [],
+  "discovery_complete": true,
+  "fix_rounds_used": 0,
+  "final_verification": {
+    "status": "PASS",
+    "job": "job-25",
+    "returncode": 0,
+    "passed": 549,
+    "warnings": 10,
+    "pytest_seconds": 46.52,
+    "artifact_directory": "C:\\Users\\Administrator\\orca\\workspaces\\RTB-Flow-v1.0\\master\\tmp\\funding-depth-judgment-final-h800ccmf",
+    "structural_before": {
+      "application_unchanged_from": "c4b8854b681ec2feeb3901e581446cdade6445c4",
+      "snapshot_hashes": 145,
+      "diff_sha256": "90f82c58ef3d0f457159591f23990aa99a7b1fe895671618066300527ab5bd1c",
+      "whitespace": "PASS"
+    },
+    "structural_after": {
+      "application_unchanged_from": "c4b8854b681ec2feeb3901e581446cdade6445c4",
+      "snapshot_hashes": 145,
+      "diff_sha256": "90f82c58ef3d0f457159591f23990aa99a7b1fe895671618066300527ab5bd1c",
+      "whitespace": "PASS"
+    },
+    "code_hash": "35b66b60b337acec",
+    "limitations": [
+      "not full repository suite",
+      "known pytest-asyncio notice",
+      "no build/native live startup/empirical live/PnL/promotion proof"
+    ]
+  },
+  "skill_resolution": "paths-injected",
+  "judgment": "APPROVED",
+  "delivery": {
+    "authorized_if_approved": true,
+    "approval_condition_met": true,
+    "merged": false,
+    "pushed": false,
+    "status": "pending_remote_and_normal_hooks"
+  },
+  "authority": "local evidence only; not a native review receipt or delivery authorization",
+  "previous_judgment": "ESCALATED",
+  "replacement": {
+    "role": "B",
+    "session": "01a1aea2-5734-74b7-9cd7-e234357da38e",
+    "authorization": "authorize_funding_depth_judge_b_primary_replacement_once",
+    "request": "71d4a0f8a7f6456d81f8ea6ddb143ffe",
+    "status": "completed",
+    "initial_review_tree": "631fffc2fee0b32bc6840838e65b7af4adddf79a",
+    "blinded_spec": "tmp/funding-depth-judgment-_sf5li9g/blinded-review-spec.md",
+    "rows": [],
+    "response": "d390c91ad8eb484eb19bf164e39979ce"
+  },
+  "unavailable_attempts": [
+    {
+      "role": "B",
       "task": "mw4ts4om-18-5u36",
       "status": "unavailable",
       "error": "assistant reported an error",
       "rows": null
     }
-  },
-  "frozen_severe_ids": [],
-  "discovery_complete": false,
-  "fix_rounds_used": 0,
-  "final_verification": {
-    "status": "not_run",
-    "reason": "required second initial verdict unavailable; no additional verification after incomplete proof"
-  },
-  "skill_resolution": "paths-injected",
-  "judgment": "ESCALATED",
-  "delivery": {
-    "authorized_if_approved": true,
-    "approval_condition_met": false,
-    "merged": false,
-    "pushed": false
-  },
-  "authority": "local evidence only; not a native review receipt or delivery authorization"
+  ],
+  "frozen_rows": [],
+  "frozen_rows_sha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
 }
