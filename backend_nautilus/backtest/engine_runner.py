@@ -1738,6 +1738,25 @@ def build_raw_actors_and_strategy(
 
         actors.append(LayeringActor(registry=registry, instrument_id=instrument_id))
 
+    # Exact-price detectors are additive only: never enter the canonical
+    # fallback/cache build or inherit the live Layering override.
+    if actor_plan is not None and "PullingActor" in actor_plan.actors:
+        from backend_nautilus.indicators.depth.pulling_actor import PullingActor
+
+        actors.append(PullingActor(registry=registry, instrument_id=instrument_id))
+    if actor_plan is not None and "SpoofingActor" in actor_plan.actors:
+        from backend_nautilus.indicators.depth.spoofing_actor import SpoofingActor
+
+        actors.append(SpoofingActor(registry=registry, instrument_id=instrument_id))
+    if actor_plan is not None and "FlippingActor" in actor_plan.actors:
+        from backend_nautilus.indicators.depth.flipping_actor import FlippingActor
+
+        actors.append(FlippingActor(registry=registry, instrument_id=instrument_id))
+    if actor_plan is not None and "LTHTActor" in actor_plan.actors:
+        from backend_nautilus.indicators.depth.ltht_actor import LTHTActor
+
+        actors.append(LTHTActor(registry=registry, instrument_id=instrument_id))
+
     # Resolve execution_mode: explicit param wins (live wrapper passes
     # live_config.execution_mode, e.g. from CLI --execution-mode override).
     # Backtest callers pass None → fall through to backtest_config attribute.
@@ -2092,13 +2111,13 @@ def feed_raw_l2_for_day_if_active(
     `raw_l2_active` MUST be pre-computed by the caller as
     `dependency_plan_active and bool(set(plan.actors) & RAW_L2_ACTORS)` —
     i.e. true only when the dependency actor plan is the one actually
-    driving actor construction AND that plan contains `LayeringActor`
-    specifically (NOT any other depth actor — `RAW_L2_ACTORS` is disjoint
+    driving actor construction AND that plan contains an actor in `RAW_L2_ACTORS`
+    (Layering/Pulling/Spoofing/Flipping/LTHT, NOT a bucketed depth actor — `RAW_L2_ACTORS` is disjoint
     from `_BUCKETED_DEPTH_ACTORS`, so a dom/wall/stacking/exhaustion-only
     plan never trips this feed, and a layering-only plan never trips the
     bucketed one — spec "Per-day gated feed" / design "feed-routing split").
     This keeps this function a thin, side-effect-free feeder — no
-    re-derivation of the gate — while guaranteeing non-layering backtests
+    re-derivation of the gate — while guaranteeing plans without raw-L2 actors
     never call `engine.add_data` for raw L2.
 
     A no-op (returns 0, never calls `engine.add_data`) when `raw_l2_active`

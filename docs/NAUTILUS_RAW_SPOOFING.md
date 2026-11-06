@@ -1,7 +1,7 @@
 # Raw-L2 spoofing observations
 
 ## Scope
-`SpoofingActor` is standalone, SCREENING-only and non-promotable. It is not registered or wired into replay/live yet; T9 owns that integration. It emits possible spoofing observations, never proof of manipulation, cancellation identity or fills.
+`SpoofingActor` is registered for fresh Replay, SCREENING-only and non-promotable. Live activation is not added; see [Replay integration and evidence limits](NAUTILUS_RAW_DEPTH_REPLAY.md). It emits possible spoofing observations, never proof of manipulation, cancellation identity or fills.
 
 ## Authorized distinction from Legacy
 Legacy uses disappearance from its wall set; its `changes` argument and 80% constant do not filter that event. The owner authorized stricter rules in Nautilus only:
@@ -21,4 +21,4 @@ Candidate age is observation age, not true order lifetime. Matched executions re
 Both callbacks share an actor-state lock. This does **not** make the shared registry atomic/thread-safe: runtime delivery must occur on the Nautilus owning loop. No backtest/live branch, wall-clock computation, trading orders or arming capability is added.
 
 ## Verification boundary
-Tests exercise public callbacks and registry values, exact filter boundaries, cumulative executions, reset/reseed, expiry, bounded history and controlled callback serialization. Subscription lifecycle uses a mocked probe; actual delivery/wiring and live/replay ordering remain T9 checks. Legacy code and the cache-hashed surface are unchanged.
+Tests exercise public callbacks and registry values, exact filter boundaries, cumulative executions, reset/reseed, expiry, bounded history and controlled callback serialization. Standalone subscription tests use a mocked probe; the separate native delivery test now exercises actual Replay subscriptions/callbacks. Live-loop integration and empirical live/replay ordering remain unproved. Legacy code is unchanged; registration changes the two explicitly authorized cache-hashed planner/builder files, without rebuilding cache.

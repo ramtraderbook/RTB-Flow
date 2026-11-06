@@ -193,6 +193,30 @@ _LAYERING_ACTOR_KEYS: frozenset[str] = frozenset({
     "layering_signal",
 })
 
+# Explicit keys only: the planner stays lightweight and never imports actors.
+_RAW_DETECTOR_KEYS: dict[str, frozenset[str]] = {
+    "PullingActor": frozenset({
+        "pulling_bid_volume_5m", "pulling_ask_volume_5m", "pulling_bid_count_5m",
+        "pulling_ask_count_5m", "pulling_dominant", "pulling_significant_last",
+        "pulling_near_price", "pulling_zones", "pulling_direction_signal",
+    }),
+    "SpoofingActor": frozenset({
+        "spoofing_detected", "spoofing_last", "spoofing_count_5m",
+        "spoofing_bid_count_5m", "spoofing_ask_count_5m", "spoofing_direction",
+        "spoofing_zones", "spoofing_recent",
+    }),
+    "FlippingActor": frozenset({
+        "flipping_detected", "flipping_last", "flipping_count_30m",
+        "flipping_to_support_count", "flipping_to_resistance_count",
+        "flipping_direction", "flipping_zones",
+    }),
+    "LTHTActor": frozenset({
+        "ltht_bid_levels", "ltht_ask_levels", "stht_bid_levels", "stht_ask_levels",
+        "ltht_count_bid", "ltht_count_ask", "ltht_nearest_bid", "ltht_nearest_ask",
+        "channeling_active", "channeling_high", "channeling_low", "channeling_range",
+    }),
+}
+
 # Single source of truth for "this actor requires a depth data feed"
 # (DepthSnapshotActor/WallActor/StackingActor/ExhaustionActor/LayeringActor).
 # Non-depth SCREENING-tier actors (e.g. ChangepointActor) are deliberately
@@ -208,16 +232,16 @@ _LAYERING_ACTOR_KEYS: frozenset[str] = frozenset({
 # to make it reject `layering_*` (design invariant A).
 DEPTH_ACTORS: frozenset[str] = frozenset({
     "DepthSnapshotActor", "WallActor", "StackingActor", "ExhaustionActor",
-    "LayeringActor",
+    "LayeringActor", *_RAW_DETECTOR_KEYS,
 })
 
 # The subset of `DEPTH_ACTORS` fed by the NEW per-price `RawL2Snapshot` feed
 # (Phase 3, design D1/D2) rather than the existing bucketed
-# `BucketedDepthSnapshot` ($100-bucket DOM) feed. Currently `LayeringActor`
-# only — kept as its own named frozenset (not hardcoded at each call site)
+# `BucketedDepthSnapshot` ($100-bucket DOM) feed. Includes Layering and the
+# four exact-price detectors, shared rather than hardcoded at each call site,
 # so the routing predicate in `scripts/run_backtest_nautilus.py` and the
 # feed functions in `engine_runner.py` share one source of truth.
-RAW_L2_ACTORS: frozenset[str] = frozenset({"LayeringActor"})
+RAW_L2_ACTORS: frozenset[str] = frozenset({"LayeringActor", *_RAW_DETECTOR_KEYS})
 
 # The subset of `DEPTH_ACTORS` still fed by the existing bucketed
 # `BucketedDepthSnapshot` feed. Derived (not hand-duplicated) so adding a
@@ -535,6 +559,9 @@ def plan_for_strategies(
             compat_actors.append("ExhaustionActor")
         if any("LayeringActor" in _actors_for_ref(ref) for ref in refs):
             compat_actors.append("LayeringActor")
+        for actor in _RAW_DETECTOR_KEYS:
+            if any(actor in _actors_for_ref(ref) for ref in refs):
+                compat_actors.append(actor)
         return _finalize_plan(ActorPlan(
             actors=compat_actors,
             indicator_refs=refs,
@@ -567,6 +594,7 @@ def plan_for_strategies(
         ordered_actors.append("ExhaustionActor")
     if "LayeringActor" in actor_set:
         ordered_actors.append("LayeringActor")
+    ordered_actors.extend(actor for actor in _RAW_DETECTOR_KEYS if actor in actor_set)
 
     return _finalize_plan(ActorPlan(
         actors=ordered_actors,
@@ -622,6 +650,9 @@ def _actors_for_ref(ref: IndicatorRef) -> set[str]:
 
     if key in _LAYERING_ACTOR_KEYS:
         return {"LayeringActor"}
+    for actor, keys in _RAW_DETECTOR_KEYS.items():
+        if key in keys:
+            return {actor}
 
     if ref.module == DEPTH_MODULE or _has_any_prefix(key, _DEPTH_PREFIXES):
         return set()

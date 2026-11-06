@@ -1,4 +1,4 @@
-"""Standalone raw-L2 flipping actor; SCREENING-only, not runtime-wired."""
+"""Raw-L2 flipping actor for Replay; SCREENING-only, non-promotable."""
 from typing import Any
 
 from nautilus_trader.common.actor import Actor

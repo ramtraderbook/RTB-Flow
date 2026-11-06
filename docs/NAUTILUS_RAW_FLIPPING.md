@@ -1,6 +1,6 @@
 # Raw-L2 flipping actor
 
-`FlippingActor` is a standalone, SCREENING-only, non-promotable detector; it is not registered or wired to replay/live. Integration and runtime parity remain T9. Deliver full snapshots serially on the Nautilus owning loop; the registry is not thread-safe.
+`FlippingActor` is registered for fresh Replay, SCREENING-only and non-promotable; live activation is not added. See [Replay integration and evidence limits](NAUTILUS_RAW_DEPTH_REPLAY.md). Live-loop integration and final verification remain T12/T9. Deliver full snapshots serially on the Nautilus owning loop; the registry is not thread-safe.
 
 `RawWallTracker` identifies exact-price walls using the existing 5 BTC and sample-sigma threshold. The detector associates wall observations by Python's $50 rounding, which can alias different exact levels. A flip is a heuristic association, not proof of the same order, participant, intent, or true order age. Times are exchange event times; observed wall history is not order lifetime.
 

@@ -99,8 +99,10 @@ def test_layering_actor_counts_as_depth_actor_trust_tier():
 # RAW_L2_ACTORS / _BUCKETED_DEPTH_ACTORS feed-routing split (Phase 3 dependency)
 # ══════════════════════════════════════════════════════════════════════════════
 
-def test_raw_l2_actors_is_layering_only():
-    assert RAW_L2_ACTORS == frozenset({"LayeringActor"})
+def test_raw_l2_actors_include_registered_exact_price_detectors():
+    assert RAW_L2_ACTORS == frozenset({
+        "LayeringActor", "PullingActor", "SpoofingActor", "FlippingActor", "LTHTActor",
+    })
 
 
 def test_bucketed_depth_actors_excludes_layering():
