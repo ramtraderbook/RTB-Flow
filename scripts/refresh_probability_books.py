@@ -296,16 +296,9 @@ def refresh_study(
     remains a read-only "is this day ALSO Cribado-cached?" probe,
     independent of `source` — informative regardless of which source the
     book actually mined from."""
-    from backend.probability import book_store
-    from backend.probability.runner import _date_range, build_book
-
-    dates = _date_range(date_from, date_to)
+    dates: list[str] = []
     cache_days: int | None = None
     non_cache_days: int | None = None
-    if study_id != "F":  # Study F reads klines directly — never touches the cache.
-        cache_days, non_cache_days = _probe_cache_coverage(
-            dates, symbol=symbol, cache_dir=cache_dir
-        )
 
     # R2-3: `build_book` can raise `ValueError` (bad input); `book_store.
     # save_book` can raise `BookImmutabilityError` (a RuntimeError subclass
@@ -319,6 +312,18 @@ def refresh_study(
     # the caller move on to the next study, exactly like the pre-existing
     # `ValueError` path already did.
     try:
+        # The engine import lives INSIDE the guard on purpose: the nightly task
+        # once died silently here (ValidationError from backend.config when the
+        # process started outside the project root). An import failure is a
+        # per-study error to report, never an uncaught exit.
+        from backend.probability import book_store
+        from backend.probability.runner import _date_range, build_book
+
+        dates = _date_range(date_from, date_to)
+        if study_id != "F":  # Study F reads klines directly — never touches the cache.
+            cache_days, non_cache_days = _probe_cache_coverage(
+                dates, symbol=symbol, cache_dir=cache_dir
+            )
         book = build_book(
             study_id=study_id,
             date_from=date_from,
@@ -388,6 +393,15 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Override window start YYYY-MM-DD (default: window-days back from yesterday UTC).",
     )
     p.add_argument(
+        "--klines-tail-days",
+        type=int,
+        default=7,
+        help="B0 downloads only the last N days ending at yesterday (UTC), clamped to "
+        "the mining window start; the book itself still covers the full window. "
+        "Binance only serves OI/net-position history for ~30 days, so a 2020 start "
+        "made B0 time out nightly. Default: 7.",
+    )
+    p.add_argument(
         "--no-klines-refresh",
         action="store_true",
         help="Skip B0 (klines_1m tail download via download_history.py --mode fast) — "
@@ -417,7 +431,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Root directory for JSON book artifacts (default: data/probability_books/).",
     )
     p.add_argument("--verbose", "-v", action="store_true")
-    return p.parse_args(argv)
+    args = p.parse_args(argv)
+    if args.klines_tail_days <= 0:
+        p.error(f"--klines-tail-days must be > 0, got {args.klines_tail_days}")
+    return args
 
 
 # Same rotation budget as scripts/supervisor.py (5 MB x 5 backups). This job is
@@ -457,9 +474,31 @@ def _configure_logging(verbose: bool) -> None:
         root.warning("No se pudo abrir el log rotativo %s: %s", _LOG_PATH, exc)
 
 
+def _klines_tail_window(date_from: str, date_to: str, tail_days: int) -> tuple[str, str]:
+    """B0 download window: the last `tail_days` ending at `date_to`, never
+    earlier than the mining window start `date_from`."""
+    end = date.fromisoformat(date_to)
+    tail_start = end - timedelta(days=tail_days - 1)
+    start = max(tail_start, date.fromisoformat(date_from))
+    return start.isoformat(), date_to
+
+
 def main(argv: list[str] | None = None) -> int:
+    """Entry point. Never dies silently: the scheduled task has no console,
+    so an uncaught exception used to vanish (exit 1, nothing in the log)."""
     args = parse_args(argv)
     _configure_logging(args.verbose)
+    # Start-in independence: the Windows task may launch us from System32;
+    # relative paths (backend.config's .env, data/, logs/) must resolve here.
+    os.chdir(PROJECT_ROOT)
+    try:
+        return _run(args)
+    except Exception as exc:  # noqa: BLE001 — log it, exit 1, never a silent death
+        _log.exception("Refresh aborted by an uncaught exception: %s: %s", type(exc).__name__, exc)
+        return 1
+
+
+def _run(args: argparse.Namespace) -> int:
 
     today = datetime.now(timezone.utc).date()
     date_from, date_to = compute_window(
@@ -492,9 +531,13 @@ def main(argv: list[str] | None = None) -> int:
 
     klines_refresh_ok: bool | None = None
     klines_refresh_msg = ""
+    klines_window: dict[str, str] | None = None
     if not args.no_klines_refresh:
+        b0_from, b0_to = _klines_tail_window(date_from, date_to, args.klines_tail_days)
+        klines_window = {"date_from": b0_from, "date_to": b0_to}
+        _log.info("B0 klines download window: %s..%s (tail of %d day(s))", b0_from, b0_to, args.klines_tail_days)
         klines_refresh_ok, klines_refresh_msg = refresh_klines(
-            date_from, date_to, symbol=args.symbol.upper(), data_dir=args.data_dir
+            b0_from, b0_to, symbol=args.symbol.upper(), data_dir=args.data_dir
         )
         if klines_refresh_ok:
             _log.info("B0 klines refresh: %s", klines_refresh_msg)
@@ -554,6 +597,7 @@ def main(argv: list[str] | None = None) -> int:
             "attempted": not args.no_klines_refresh,
             "ok": klines_refresh_ok,
             "message": klines_refresh_msg,
+            "window": klines_window,
         },
         "cache_extend": {
             "attempted": args.enrich_flow,
