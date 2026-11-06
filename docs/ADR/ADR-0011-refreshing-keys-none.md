@@ -9,10 +9,12 @@
 > **Actualización de estado (2026-11-06):** el reloj de `StackingDetector` Legacy
 > ya deriva de `BookChange.timestamp` (`_last_event_ts_s`); las menciones a
 > `time.time()` debajo describen el problema histórico, no el código vigente.
-> El feed raw L2 ya existe, pero eso no cumple por sí solo la integración
-> coordinada requerida. El nuevo [núcleo estricto aislado](../NAUTILUS_RAW_REFRESHING_CORE.md)
-> tiene tests sintéticos y no modifica Legacy, `StackingActor` ni sus claves.
-> `refreshing_*` continúa en `None`; no se habilita live ni promoción.
+> El feed raw L2 ya existe. La [integración estricta](../NAUTILUS_REFRESHING_INTEGRATION.md)
+> agrega RefreshingActor para Replay y una API privada de observación con el mismo
+> actor; tests sintéticos comparan ambos. El builder transfiere sólo las tres claves
+> cuando selecciona RefreshingActor; stacking/SAT y el fallback bucketed siguen.
+> La adquisición/validación live real continúa pendiente; no se habilita trading
+> ni promoción. No se cambia Legacy ni se certifica su semántica histórica.
 > Se conserva el razonamiento histórico y la decisión de este ADR.
 
 ---

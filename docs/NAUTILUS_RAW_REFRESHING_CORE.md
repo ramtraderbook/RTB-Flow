@@ -1,10 +1,11 @@
-# Strict refreshing core — isolated, not registered
+# Strict refreshing core
 
 `RawRefreshingDetector` in `backend_nautilus/indicators/depth/refreshing_detector.py`
-implements an owner-approved new signal contract. It is **not an actor or registry
-publisher**. Existing `StackingActor`, SAT, planner, builder, live gates and the
-three canonical `refreshing_*` keys remain unchanged; those keys still yield
-`None` in Nautilus. This is not a completed migration or promotion.
+implements an owner-approved calculation contract and remains **separate from
+publication and transport**. The [integration layer](NAUTILUS_REFRESHING_INTEGRATION.md)
+now wraps it in RefreshingActor for raw Replay and private observation callbacks.
+Stacking/SAT remain unchanged; the default bucketed fallback still yields None.
+Live execution, empirical parity and promotion remain excluded.
 
 ## Public contract
 
@@ -38,7 +39,8 @@ No wall-clock expiry runs when input stops. A future adapter must handle source
 freshness, instrument filtering, callback serialization and coordinated Replay/live
 delivery. Net-zero changes remain invisible to snapshot-delta inference; no order
 identity, iceberg, queue, calibrated fill, live-parity or profitability claim follows.
-The projection to canonical `refreshing_side` and its writer ownership remain deferred.
+The integration layer defines canonical projection and single-writer ownership;
+this core itself does not publish keys.
 
 ## Verification and remaining integration
 
