@@ -655,12 +655,11 @@ NOTE: Must be run with .venv-nautilus Python:
     parser.add_argument(
         "--allow-screening-depth-live", action="store_true", dest="allow_screening_depth_live",
         help=(
-            "JD round1 (LIVE-RAIL) fix #4 escape hatch: acknowledge arming this "
-            "live rail (paper/testnet-exec/mainnet-exec) with a strategy that "
-            "depends on layering_* (LayeringActor, SCREENING-only/Cribado -- "
-            "never VALIDATED for paper/testnet/real until P1.3 book-aware fills, "
-            "layering_actor.py:33-36). Default is fail-closed (refuses to "
-            "start). Loudly logged when used."
+            "Acknowledge the existing LayeringActor SCREENING-only live override "
+            "(paper/testnet-exec/mainnet-exec). Default refuses startup; override "
+            "is loudly logged and does not certify fidelity or promotion. "
+            "LayeringActor ONLY: Pulling, "
+            "Spoofing, Flipping and LTHT remain replay-only and exit 2 on live startup."
         ),
     )
     parser.add_argument(
@@ -785,7 +784,7 @@ def _validate_campaign_launch_identity(
 
 
 def _check_live_feed_coverage(strategy_name: str, strategies_dir: str, *, loaded_strategy: Any = None) -> None:
-    """G11 (fix/live-order-lifecycle-r1): fail loud on a dead-on-arrival strategy.
+    """G11: diagnose unfed conditions; advisory unless strict mode is enabled.
 
     Loads `strategy_name` (fail-closed: `strict=True`, mirrors the other
     live-lane gates — a strategy that can't even be parsed must not silently
@@ -798,13 +797,13 @@ def _check_live_feed_coverage(strategy_name: str, strategies_dir: str, *, loaded
       - Any REQUIRED condition depending on an unfed source → the strategy
         can NEVER produce an entry live (all `required_conditions` must be
         satisfied together — one permanently-unfulfillable condition means
-        permanent HOLD). FAIL LOUD: print a diagnostic naming the strategy,
-        every offending condition's indicator + unfed source, and exit(2)
-        BEFORE the TradingNode is even built.
-      - Only OPTIONAL conditions depending on unfed sources → the strategy
-        is merely degraded (it can still enter on `required_conditions`
-        alone, or on other optional conditions), so this WARNS per strategy
-        and proceeds — it does not block startup.
+        permanent HOLD). Logs a diagnostic and proceeds by default;
+        RTB_STRICT_LIVE_FEED_COVERAGE enables exit(2) before node construction.
+      - OPTIONAL conditions log degradation. If the fed remainder cannot
+        satisfy min_required, the same advisory/strict policy applies.
+        Otherwise startup proceeds even in strict mode.
+      - Replay-only new depth actors have a separate unconditional startup
+        rejection; the Layering override never authorizes those actors.
     """
     from backend_nautilus.signals.freshness import (
         LIVE_FED_SOURCES,
@@ -936,6 +935,24 @@ def _check_live_feed_coverage(strategy_name: str, strategies_dir: str, *, loaded
             "conditions remain fed to still reach min_required): %s",
             strategy_name, pairs,
         )
+
+
+def _reject_replay_only_depth_live(loaded_strategy: Any) -> None:
+    """Rechaza los nuevos actores raw antes de cualquier activación live."""
+    from backend_nautilus.backtest.actor_planner import plan_for_strategies
+
+    plan = plan_for_strategies(list(loaded_strategy.strategies.values()), mode="precise")
+    blocked = sorted(set(plan.actors) & {
+        "PullingActor", "SpoofingActor", "FlippingActor", "LTHTActor",
+    })
+    if blocked:
+        print(
+            f"ERROR: replay-only depth actors cannot run live: {', '.join(blocked)}. "
+            "Pulling/Spoofing/Flipping/LTHT remain SCREENING-only; "
+            "--allow-screening-depth-live applies to LayeringActor only.",
+            file=sys.stderr,
+        )
+        sys.exit(2)
 
 
 def _layering_actor_needed(strategy_name: str, strategies_dir: str, *, loaded_strategy: Any = None) -> bool:
@@ -4729,6 +4746,7 @@ def main() -> None:
         )
         sys.exit(2)
     args.strategy_yaml_sha256 = loaded_strategy.sha256
+    _reject_replay_only_depth_live(loaded_strategy)
     _check_live_feed_coverage(
         args.strategy, args.strategies_dir, loaded_strategy=loaded_strategy
     )
@@ -5515,6 +5533,16 @@ def main() -> None:
     node.trader.add_actor(fill_recorder)
     log.info("LiveFillRecorder registered — session=%s", fill_recorder.session_id)
 
+    # Resolve the public owning loop before starting producer/watchdog threads.
+    # New raw detectors never reach this point: the startup gate rejects them.
+    l2_dispatcher = None
+    _layering_actor_inst = next(
+        (a for a in actors_all if type(a).__name__ == "LayeringActor"), None
+    ) if _layering_needed else None
+    if _layering_actor_inst is not None:
+        from backend_nautilus.live.raw_l2_dispatch import create_layering_dispatcher
+        l2_dispatcher = create_layering_dispatcher(node, _layering_actor_inst, registry, log)
+
     # ── Heartbeat ──────────────────────────────────────────────────────────────
     heartbeat: Optional[_HeartbeatThread] = None
     if args.heartbeat > 0:
@@ -5545,10 +5573,9 @@ def main() -> None:
     # ── Raw-L2 live feed (Phase 6, raw-L2 depth feed pilot) ─────────────────────
     # Only started when `_layering_needed` (computed before actor construction,
     # above) — a strategy without any `layering_*` condition never pays for a
-    # WS connection it doesn't use. Feeds `LayeringActor.on_data()` via direct
-    # thread injection (same idiom as `_OIPollerThread` -> `inject_oi_live`, see
-    # `live_l2_feed.py`'s module docstring for the full rationale) and, in
-    # parallel, a `LiveL2Recorder` side-car parity capture (Phase 6.3) sharing
+    # WS connection it doesn't use. Schedules LayeringActor.on_data() on the
+    # owning loop; the producer thread never writes actor/registry state.
+    # Independently, a LiveL2Recorder side-car capture (Phase 6.3) shares
     # the same session id as `LiveTradeRecorder`/`LiveFillRecorder` above.
     l2_feed: Optional["LiveL2FeedThread"] = None
     l2_recorder: Optional["LiveL2Recorder"] = None
@@ -5558,20 +5585,16 @@ def main() -> None:
     # go completely unnoticed until shutdown).
     l2_feed_watchdog: Optional["_L2FeedLivenessWatchdogThread"] = None
     if _layering_needed:
-        _layering_actor_inst = next(
-            (a for a in actors_all if type(a).__name__ == "LayeringActor"), None
-        )
-        if _layering_actor_inst is not None:
+        if l2_dispatcher is not None:
             from backend_nautilus.live.live_l2_feed import LiveL2FeedThread
             from backend_nautilus.live.live_l2_recorder import LiveL2Recorder
 
             l2_recorder = LiveL2Recorder(capture_root=_capture_root, session_id=recorder.session_id)
 
-            def _l2_on_snapshot(snapshot, _actor=_layering_actor_inst, _rec=l2_recorder):
-                # Fan-out: LayeringActor.on_data() first (indicator path is
-                # the priority consumer), side-car capture second (best-effort,
-                # never allowed to block/break the indicator path).
-                _actor.on_data(snapshot)
+            def _l2_on_snapshot(snapshot, _dispatch=l2_dispatcher, _rec=l2_recorder):
+                # Queue indicator delivery first; capture remains producer-side.
+                # Capture is not proof that the actor consumed this snapshot.
+                _dispatch.submit(snapshot)
                 try:
                     _rec.on_snapshot(snapshot)
                 except Exception as _rec_exc:
@@ -5748,6 +5771,9 @@ def main() -> None:
     except Exception as exc:
         log.error("TradingNode runtime error: %s", exc, exc_info=True)
     finally:
+        # Reject queued/new callbacks before producer or recorder teardown.
+        if l2_dispatcher is not None:
+            l2_dispatcher.close()
         # ── Graceful shutdown ──────────────────────────────────────────────────
         # Stop the watcher FIRST so it cannot fire node.stop() after we already stop.
         stop_watcher.stop()

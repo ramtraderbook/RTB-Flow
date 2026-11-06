@@ -5,8 +5,8 @@ Produces the SAME `RawL2Snapshot` contract the backtest rail's chunked
 loader produces (`backend_nautilus/backtest/data_loader.py`), so
 `LayeringActor.on_data()` runs the IDENTICAL detection code whether the
 snapshot arrived via `BacktestEngine.add_data()` replay dispatch or via
-this live feed's direct injection (ADR-0011 simultaneity — design.md "same
-code path both rails").
+the live runner's owning-loop callback dispatch. Shared detection code does
+not establish empirical cross-stream live/replay ordering or parity.
 
 Sim-time discipline (CRITICAL, CLAUDE.md fidelity CORE rule — no legacy
 precedent to audit this against, "the highest-risk code in the whole
@@ -22,18 +22,13 @@ for connection-retry backoff SCHEDULING (I/O timing, never the data path)
 — the same carve-out `LiveTradeRecorder`/`DepthL2RawRecorder` document for
 their own periodic-flush scheduling.
 
-Delivery idiom (deliberate, NOT `Actor.publish_data`): this feed injects
-each `RawL2Snapshot` DIRECTLY into a registered callback via a plain method
-call from a background thread — the SAME established pattern
-`_OIPollerThread` (`scripts/run_live_nautilus.py`) uses for injecting live
-OI values into `OITrackerActor.inject_oi_live()`. `LayeringActor.on_data()`
-is a normal Python method regardless of how it is invoked, so its
-detection/throttle/degrade logic is IDENTICAL either way — only the
-delivery MECHANISM (Nautilus msgbus dispatch in backtest vs. a direct
-thread-owned callback in live) differs, exactly like the OI actor's
-existing backtest-seed-vs-live-inject split. Nautilus's actor msgbus is
-not a verified-safe cross-thread publish target from a background thread,
-so this avoids introducing an unaudited concurrency hazard for a pilot.
+Delivery: this feed calls its registered callback on its producer thread.
+The live runner MUST marshal actor work to TradingNode.get_event_loop()
+via the bounded OwnerLoopSnapshotDispatcher; it never calls the actor or
+publishes to its msgbus from this thread. Side-car recording remains here
+and does not prove actor consumption. Overflow/callback failure disables
+actor delivery and invalidates Layering values on the owner loop until
+session restart. No other actor's threading model is changed.
 
 Binance Futures L2 sync procedure (official docs), fully implemented in
 `LiveL2BookReconstructor` (pure, unit-tested without any network):
@@ -301,8 +296,8 @@ def _parse_diff_message(raw: Any) -> Optional[dict]:
 
 class LiveL2FeedThread(threading.Thread):
     """Background daemon: owns the Binance `@depth@100ms` WS connection +
-    the REST snapshot sync, feeds `RawL2Snapshot` into `on_snapshot` (direct
-    method-call injection idiom — see module docstring).
+    the REST snapshot sync, calls `on_snapshot` on the producer thread.
+    The runner marshals actor delivery onto the owning loop (see above).
 
     Mirrors `_OIPollerThread`'s lifecycle (`start()`/`stop()`, daemon
     thread, own retry/backoff) — owns its OWN asyncio event loop (created

@@ -33,10 +33,33 @@ The `YAMLSignalStrategy` is constructed but not registered in that delivery test
 This is **not** an archive-capture audit, strategy-PnL test, calibrated book/queue
 model, or proof of empirical live/replay parity.
 
-Live activation is not added by this registration slice. Do not use these actors
-for paper/testnet/real. The existing `--allow-screening-depth-live` exception is
-for Layering only and is not extended. Owning-loop delivery/live restrictions
-and final integration verification are separate T12/T9 work in
+## Live restriction and existing Layering delivery
+
+The live CLI rejects all four actors with exit **2**, before feed checks,
+node construction or trading. This includes required and optional references
+recognized by the dependency planner, on every live lane. The error begins
+`ERROR: replay-only depth actors cannot run live:` and names the actors.
+`--allow-screening-depth-live` remains **Layering-only** and cannot bypass this
+restriction. General feed coverage remains advisory unless
+`RTB_STRICT_LIVE_FEED_COVERAGE` enables its existing strict policy.
+
+For the already-existing Layering lane, the raw producer schedules callbacks
+through `TradingNode.get_event_loop()`. Normal delivery preserves snapshot
+identity, exchange timestamps and FIFO; it skips actors not running. At most
+32 callbacks can be pending. Overflow or actor callback failure latches delivery
+off and publishes `None` for Layering keys on the owning loop, logging
+`Raw-L2 actor delivery disabled until session restart:`. This does **not** stop
+the node, flatten positions, or change optional-condition policy. Recovery
+requires a new session; a feed watchdog reconnect alone does not clear the latch.
+A closed/unavailable loop rejects delivery without off-thread registry writes.
+
+Shutdown closes the dispatcher before producer/recorder teardown, suppressing
+pending callbacks. Capture stays producer-side and best-effort: a recorded
+snapshot does not prove actor consumption. Registry writes are not globally
+atomic; unrelated producers are unchanged. This routing is not empirical
+live/replay parity, YAML execution proof, PnL validation or promotion.
+
+T12/T9 verification status is tracked in
 [`odd/tasks/funding-depth-validation.md`](../odd/tasks/funding-depth-validation.md).
 
 See individual semantics and inference limits:
