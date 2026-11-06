@@ -16,6 +16,7 @@ FAMILIES = [
     ('ltht_count_bid', 'LTHTActor'),
     ('passive_absorption_active', 'PassiveAbsorptionActor'),
     ('pay_up_detected', 'PayMovementActor'),
+    ('refreshing_active', 'RefreshingActor'),
 ]
 
 
@@ -41,6 +42,8 @@ def test_cli_rejects_new_detectors_before_live_startup(tmp_path, monkeypatch, ca
     assert out.out == ''
     family = ('PassiveAbsorption/PayMovement' if actor_name in
               ('PassiveAbsorptionActor', 'PayMovementActor') else 'Pulling/Spoofing/Flipping/LTHT')
+    if actor_name == 'RefreshingActor':
+        family = 'Refreshing indicators'
     assert out.err == (
         f'ERROR: replay-only depth actors cannot run live: {actor_name}. '
         f'{family} remain SCREENING-only; '
@@ -83,6 +86,8 @@ def test_optional_detector_cannot_use_layering_override(tmp_path, monkeypatch, c
     assert out.out == ''
     family = ('PassiveAbsorption/PayMovement' if actor_name in
               ('PassiveAbsorptionActor', 'PayMovementActor') else 'Pulling/Spoofing/Flipping/LTHT')
+    if actor_name == 'RefreshingActor':
+        family = 'Refreshing indicators'
     assert out.err == (f'ERROR: replay-only depth actors cannot run live: {actor_name}. '
         f'{family} remain SCREENING-only; '
         '--allow-screening-depth-live applies to LayeringActor only.\n')

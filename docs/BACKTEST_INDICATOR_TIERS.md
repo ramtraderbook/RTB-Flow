@@ -10,7 +10,7 @@ Esta guía te dice qué indicadores son backtesteables **ahora mismo** y cuáles
 
 ## La regla en una línea
 
-> **Mayoría de 3.0 + 3.1 → usable ya en Nautilus. `liq_*` está portado, pero solo produce señales en rangos con forceOrder grabado; sin data publica `None`. `dom_*`, `bid_walls`/`ask_walls`/`nearest_*_wall`/..., `stacking_*`/`sat_on_*` y `exhaustion_*` (3.2 DOM + WALLS + STACKING + EXHAUSTION) → portados con trust tier SCREENING-only, no promoción; `refreshing_*` queda `None` (sin correlación de trades). `layering_*` → portado vía el nuevo feed L2 crudo (piloto, SCREENING-only, ver `docs/NAUTILUS_L2_DEPTH_FEED_DESIGN_SPIKE.md`). Cribado no tiene feed depth y rechaza fail-closed cualquier estrategia depth antes de cargar cache: su ejecución requiere fresh Replay Nautilus. Pulling/Spoofing/Flipping/LTHT/PassiveAbsorption/PayMovement → Replay SCREENING con claves explícitas, no live ni promoción. refreshing_* y lthttf_* → deuda técnica.**
+> **Mayoría de 3.0 + 3.1 → usable ya en Nautilus. `liq_*` está portado, pero solo produce señales en rangos con forceOrder grabado; sin data publica `None`. `dom_*`, `bid_walls`/`ask_walls`/`nearest_*_wall`/..., `stacking_*`/`sat_on_*` y `exhaustion_*` (3.2 DOM + WALLS + STACKING + EXHAUSTION) → portados con trust tier SCREENING-only, no promoción; `refreshing_*` ahora selecciona un actor raw separado, no el cálculo bucketed. `layering_*` → portado vía el nuevo feed L2 crudo (piloto, SCREENING-only, ver `docs/NAUTILUS_L2_DEPTH_FEED_DESIGN_SPIKE.md`). Cribado no tiene feed depth y rechaza fail-closed cualquier estrategia depth antes de cargar cache: su ejecución requiere fresh Replay Nautilus. Pulling/Spoofing/Flipping/LTHT/PassiveAbsorption/PayMovement/Refreshing → Replay SCREENING con claves explícitas, no live ni promoción. lthttf_* y la validación empírica/live operativa → deuda pendiente.**
 
 ---
 
@@ -179,7 +179,7 @@ cuántos bars ya se alimentaron. Tabla completa de umbrales por key/TF en
 |----------|--------|----------------------|---------------|
 | **DOM** (`dom_*`) | ✅ **LISTO** (screening) | Sí — 8 keys reales + 3 en `None` (best_bid/spread/spread_ticks) | Portado; data bucketeada $100 |
 | **WALLS** (`bid_walls`/`ask_walls`/`nearest_*_wall`/`*_wall_*`) | ✅ **LISTO** (screening) | Sí — 13 keys, granularidad bucket-floor | Portado; z-MAD adaptativo |
-| **STACKING** (`stacking_*`/`sat_on_*`) | ✅ **LISTO** (screening) | Sí — 11 reales + 3 en `None` (`refreshing_*`, ver [ADR-0011](ADR/ADR-0011-refreshing-keys-none.md)) | Portado; ventana 5min sim-time |
+| **STACKING** (`stacking_*`/`sat_on_*`) | ✅ **LISTO** (screening) | Sí — 11 propias; refreshing selecciona ahora su actor raw separado | Portado; ventana 5min sim-time |
 | **EXHAUSTION** (`exhaustion_*`) | ✅ **LISTO** (screening) | Sí — 7 keys, todas reales | Portado; umbral legacy `mean*0.2` verbatim (scale-invariant, bucket-safe) |
 | **LAYERING** (`layering_*`) | ✅ **LISTO** (screening) | Sí — 11 keys reales | Portado (`LayeringActor`, piloto del nuevo feed L2 crudo `RawL2Snapshot`, NO bucketed); solo backtesteable en ventanas con L2 grabado (recorder arrancó 2026-07-09) — ver `docs/NAUTILUS_L2_DEPTH_FEED_DESIGN_SPIKE.md` |
 | **PULLING** | ✅ **REGISTRADO** (partial/SCREENING) | 9 claves explícitas, sólo fresh Replay | Raw L2 + trades; atribución de ejecuciones, no buckets; sin promoción ni live |
@@ -249,7 +249,7 @@ Ambos siguen el mismo contrato: nunca un stub silencioso ni un valor derivado de
 
 ## Módulo 3.2 STACKING (`stacking_*`/`sat_on_*`/`refreshing_*`) — Nautilus, SCREENING-only
 
-**11 keys recuperables + 3 keys `None`** desde `BucketedDepthSnapshot` (mismo actor planner slice que DOM/WALLS, `StackingActor` en `backend_nautilus/indicators/depth/stacking_actor.py`, con el cálculo de deltas delegado a `BucketDeltaTracker` en `backend_nautilus/indicators/depth/bucket_delta_tracker.py`):
+**11 keys propias + fallback de 3 keys `None` cuando no hay RefreshingActor** desde `BucketedDepthSnapshot` (mismo actor planner slice que DOM/WALLS, `StackingActor` en `backend_nautilus/indicators/depth/stacking_actor.py`, con el cálculo de deltas delegado a `BucketDeltaTracker` en `backend_nautilus/indicators/depth/bucket_delta_tracker.py`):
 
 | Key | Backtest (bucketed) | Live (WS raw book + trades) |
 |---|---|---|
@@ -268,9 +268,9 @@ Ambos siguen el mismo contrato: nunca un stub silencioso ni un valor derivado de
 | `refreshing_active` | ❌ `None` — idem `refreshing_levels` | ✅ real |
 | `refreshing_side` | ❌ `None` — idem `refreshing_levels` | ✅ real |
 
-Los 3 keys `refreshing_*` **nunca** se fabrican con un valor fantasma — resuelven a `None` en el registry (una estrategia YAML que los referencia queda con esa condición no cumplida, no con un valor inventado), y el actor emite un warning de cobertura **una sola vez** por corrida: `depth(backtest): refreshing_levels/refreshing_active/refreshing_side unavailable -> None (no raw-trade subscription, no EXECUTION correlation)`.
+La tabla describe el actor bucketed; la columna live es **Legacy**, no una certificación del carril Nautilus. StackingActor conserva el fallback `None`/warning por defecto. El builder lo suprime únicamente cuando selecciona RefreshingActor, único escritor raw de esas tres claves: `levels`, `active`, y `BID`/`ASK` o `None` si hay ambos lados. Ver [contrato estricto y observación privada](NAUTILUS_REFRESHING_INTEGRATION.md).
 
-**Por qué `None` y no una aproximación (ADR-0011):** `refreshing_*` exige correlación `EXECUTION` **por precio exacto** (`book_tracker.py::_classify`, `trade_vol >= abs(delta)*0.8`), pero la fuente es un bucket de $100 — su delta neto no resuelve qué sub-nivel se ejecutó. Suscribir a `TradeTick` sólo diría "hubo trading en la banda", produciendo una heurística inventada a nivel bucket → **rechazado**. Además la "verdad" legacy no es reproducible (usa `time.time()` wall-clock y hard-codea `side="bid"`), así que "portar" es el verbo equivocado. Se desbloquea sólo con replay de **L2 crudo** (Phase 5/"P1.3"), re-autorado sobre sim-time y simétrico, moviendo **backtest Y live a la vez** (hoy live también come del feed bucketed → ambos ciegos por igual). Rationale completo en [`ADR/ADR-0011-refreshing-keys-none.md`](ADR/ADR-0011-refreshing-keys-none.md).
+Un bucket de $100 sigue sin resolver ejecución/reposición por precio exacto: no se le agrega una correlación inventada. El núcleo raw usa trades y L2 exacto, con tests nativos y del adaptador de observación; eso no prueba adquisición/paridad real ni habilita trading. Legacy ya usa tiempo de eventos, pero sigue etiquetando bid: no es el oráculo simétrico. [ADR-0011](ADR/ADR-0011-refreshing-keys-none.md) conserva el contexto histórico y una actualización actual.
 
 **Granularidad bucket-floor, no precio exacto** — misma asimetría que WALLS/DOM. **Threshold DIFERENTE al legacy `StackingDetector`**: `StackingActor` deriva significancia con el mismo umbral z-score-MAD adaptativo que WALLS (`z >= Z_SIG=2.0` sobre la población de deltas positivos del snapshot actual, con piso absoluto `SIG_FLOOR_BTC=0.5` cuando la población no alcanza `MIN_POPULATION`), en vez de las constantes estáticas del legacy (`STACKING_SIGNIFICANT_BTC=0.5` fijo). Por diseño, la parity contra legacy es un chequeo suelto (mismo orden de magnitud sobre las keys derivadas de deltas), **no** igualdad exacta — ver `backend_nautilus/tests/test_stacking_parity.py`.
 
@@ -308,7 +308,7 @@ Los 3 keys `refreshing_*` **nunca** se fabrican con un valor fantasma — resuel
 
 **Trust tier: SCREENING-only** — mismo régimen que DOM/WALLS/STACKING/EXHAUSTION: requiere fresh Replay Nautilus (Cribado falla cerrado sin feed depth). Ni Replay ni el carril P1.3 EXPERIMENTAL conceden promoción; la fidelidad calibrada y evidencia empírica siguen pendientes.
 
-**Nuevos actores exactos:** Pulling/Spoofing/Flipping/LTHT/PassiveAbsorption/PayMovement ya están registrados para Replay SCREENING; [claves, entradas y evidencia](NAUTILUS_RAW_DEPTH_REPLAY.md). La prueba usa callbacks nativos sintéticos, no ejecuta `YAMLSignalStrategy` ni valida PnL/paridad empírica live. **Deuda remanente:** refreshing_* y lthttf_*. El §8 del design spike es la secuencia histórica, no el estado actual.
+**Nuevos actores exactos:** Pulling/Spoofing/Flipping/LTHT/PassiveAbsorption/PayMovement ya están registrados para Replay SCREENING; [claves, entradas y evidencia](NAUTILUS_RAW_DEPTH_REPLAY.md). La prueba usa callbacks nativos sintéticos, no ejecuta `YAMLSignalStrategy` ni valida PnL/paridad empírica live. Refreshing tiene su [actor raw y API de observación](NAUTILUS_REFRESHING_INTEGRATION.md). **Deuda remanente:** lthttf_* y validación/integración live operativa. El §8 del design spike es la secuencia histórica, no el estado actual.
 
 ---
 
@@ -362,7 +362,7 @@ operador (`<`, `>`, `==`, ...), así que una condición de régimen calmo tipo
 
 ## Tier 3 — DEUDA TÉCNICA (no usar)
 
-**Deuda remanente de Módulo 3.2:** `lthttf_*` y las keys `refreshing_*` (éstas siguen en `None`). El feed raw L2 existente no implementa esos detectores por sí solo. No confundir `lthttf_*` con las 12 claves explícitas LTHT/STHT/channeling ya portadas.
+**Deuda remanente de Módulo 3.2:** `lthttf_*` y validación live empírica. `refreshing_*` tiene actor raw y API privada de observación, sin ejecución live ni promoción. El feed raw L2 existente no implementa esos detectores por sí solo. No confundir `lthttf_*` con las 12 claves explícitas LTHT/STHT/channeling ya portadas.
 
 Los cuatro actores bucketed y Layering/Pulling/Spoofing/Flipping/LTHT/PassiveAbsorption/PayMovement ya están registrados para fresh Replay SCREENING. No se ofrecen como promoción ni como paridad live comprobada. Legacy live conserva sus detectores; su antiguo modo de backtest `full` está retirado y NO es una alternativa de ejecución.
 

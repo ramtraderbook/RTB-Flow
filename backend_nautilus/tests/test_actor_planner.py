@@ -1013,42 +1013,41 @@ def test_compat_mode_includes_exhaustion_actor_when_referenced():
 
 # ══════════════════════════════════════════════════════════════════════════════
 # C2 — mapped-but-inert (structurally-None) depth keys must not read as real
-# depth coverage. refreshing_levels/active/side (ADR-0011) and
-# dom_best_bid/dom_spread/dom_spread_ticks (design D2) always resolve to
+# depth coverage. dom_best_bid/dom_spread/dom_spread_ticks (design D2) always resolve to
 # `None`, yet route cleanly to a real actor (never `unsupported`), so a naive
 # consumer of `validation_status`/`coverage_pct` alone would treat a
-# refreshing_active-only strategy as fully depth-covered.
+# dom_spread-only strategy as fully depth-covered.
 # ══════════════════════════════════════════════════════════════════════════════
 
-def test_refreshing_active_only_strategy_flags_inert_only_depth_signal():
-    """A strategy whose ONLY depth ref is refreshing_active (always None)
+def test_dom_spread_only_strategy_flags_inert_only_depth_signal():
+    """A strategy whose ONLY depth ref is dom_spread (always None)
     must be flagged inert_only_depth_signal=True, not silently counted as
     real depth coverage."""
-    strat = _strategy(_cond("depth", "refreshing_active"))
+    strat = _strategy(_cond("depth", "dom_spread"))
     plan = plan_for_strategies([strat], mode="precise", planner_mode=PlannerMode.WARN)
     assert plan.validation_status == "VALIDATED"
     assert plan.coverage_pct == 100.0
     assert plan.inert_only_depth_signal is True
-    assert {ref.key for ref in plan.mapped_but_inert} == {"refreshing_active"}
+    assert {ref.key for ref in plan.mapped_but_inert} == {"dom_spread"}
 
 
-def test_refreshing_active_only_strategy_emits_planner_warning(caplog):
+def test_dom_spread_only_strategy_emits_planner_warning(caplog):
     """The planner emits a WARNING log when a plan's depth signal is
     entirely inert (C2)."""
     import logging
 
-    strat = _strategy(_cond("depth", "refreshing_active"))
+    strat = _strategy(_cond("depth", "dom_spread"))
     with caplog.at_level(logging.WARNING, logger="backend_nautilus.backtest.actor_planner"):
         plan_for_strategies([strat], mode="precise", planner_mode=PlannerMode.WARN)
 
     warnings = [r for r in caplog.records if "mapped-but-inert" in r.message or "structurally-None" in r.message]
     assert len(warnings) == 1, f"Expected exactly one inert-only-depth warning, got {caplog.records}"
-    assert "refreshing_active" in warnings[0].getMessage()
+    assert "dom_spread" in warnings[0].getMessage()
 
 
 def test_dom_best_bid_only_strategy_also_flags_inert_only_depth_signal():
     """Same gap via a different inert key family (dom_best_bid, design D2) —
-    proves the check is not refreshing_*-specific."""
+    proves the check is not limited to dom_spread."""
     strat = _strategy(_cond("depth", "dom_best_bid"))
     plan = plan_for_strategies([strat], mode="precise", planner_mode=PlannerMode.WARN)
     assert plan.inert_only_depth_signal is True
@@ -1067,16 +1066,16 @@ def test_real_depth_signal_strategy_does_not_flag_inert_only():
 
 def test_mixed_real_and_inert_depth_signal_does_not_flag_inert_only():
     """A plan with BOTH a real depth key (dom_imbalance_pct) and an inert one
-    (refreshing_active) has genuine depth signal — inert_only_depth_signal
+    (dom_spread) has genuine depth signal — inert_only_depth_signal
     must be False (only the ALL-inert case is flagged), while mapped_but_inert
     still reports the inert ref for visibility."""
     strat = _strategy(
         _cond("depth", "dom_imbalance_pct"),
-        _cond("depth", "refreshing_active"),
+        _cond("depth", "dom_spread"),
     )
     plan = plan_for_strategies([strat], mode="precise", planner_mode=PlannerMode.WARN)
     assert plan.inert_only_depth_signal is False
-    assert {ref.key for ref in plan.mapped_but_inert} == {"refreshing_active"}
+    assert {ref.key for ref in plan.mapped_but_inert} == {"dom_spread"}
 
 
 def test_non_depth_strategy_has_no_inert_only_depth_signal():
@@ -1092,7 +1091,7 @@ def test_inert_only_depth_signal_does_not_flip_is_promotable():
     """is_promotable must stay False for a depth-actor-bearing plan
     regardless of the inert-only classification — C2 must not accidentally
     make anything MORE promotable than before."""
-    strat = _strategy(_cond("depth", "refreshing_active"))
+    strat = _strategy(_cond("depth", "dom_spread"))
     plan = plan_for_strategies([strat], mode="precise", planner_mode=PlannerMode.WARN)
     assert plan.is_promotable is False
 
@@ -1101,14 +1100,14 @@ def test_coverage_summary_and_metadata_expose_inert_fields():
     """coverage_summary()/to_metadata() surface mapped_but_inert and
     inert_only_depth_signal so report consumers do not need to re-derive
     them."""
-    strat = _strategy(_cond("depth", "refreshing_active"))
+    strat = _strategy(_cond("depth", "dom_spread"))
     plan = plan_for_strategies([strat], mode="precise", planner_mode=PlannerMode.WARN)
     summary = plan.coverage_summary()
     meta = plan.to_metadata()
     assert summary["mapped_but_inert"] == 1
-    assert summary["mapped_but_inert_indicators"] == ["refreshing_active"]
+    assert summary["mapped_but_inert_indicators"] == ["dom_spread"]
     assert summary["inert_only_depth_signal"] is True
-    assert meta["mapped_but_inert"] == ["refreshing_active"]
+    assert meta["mapped_but_inert"] == ["dom_spread"]
     assert meta["inert_only_depth_signal"] is True
 
 

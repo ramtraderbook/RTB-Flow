@@ -102,7 +102,7 @@ def test_layering_actor_counts_as_depth_actor_trust_tier():
 def test_raw_l2_actors_include_registered_exact_price_detectors():
     assert RAW_L2_ACTORS == frozenset({
         "LayeringActor", "PullingActor", "SpoofingActor", "FlippingActor", "LTHTActor",
-        "PassiveAbsorptionActor", "PayMovementActor",
+        "PassiveAbsorptionActor", "PayMovementActor", "RefreshingActor",
     })
 
 

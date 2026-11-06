@@ -15,7 +15,7 @@ Base:101c8d2fe6f3156aa013d3be9828a2388d07e0d6. Branch:feat/refreshing-replay-obs
 
 ## Tasks
 - T1 | S3-S5 | done | route:inline actor/projection and public RED/GREEN | commit:0caf6f9ae4311f4e9657e017f9e9ef14385efed7
-- T2 | S2,S4-S5 | done | route:inline private live-observation callback adapter; synthetic owner-loop delivery/reset proof, no sessions/orders | commit:pending
+- T2 | S2,S4-S5 | done | route:inline private live-observation callback adapter; synthetic owner-loop delivery/reset proof, no sessions/orders | commit:0bb74133b18f036f9c195e226c1e58601a548624
 - T3 | S1-S6 | done | route:conditional preflight then single-writer planner/builder registration, unchanged old paths/live denial and focused checks | commit:pending
 - T4 | S1-S7 | in_progress | route:self-checks/docs complete; S7 independent read-only peer verification, then local work-unit commits | commit:pending
 

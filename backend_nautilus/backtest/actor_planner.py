@@ -87,20 +87,9 @@ IMPLICIT_CONTEXT_ACTORS: frozenset[str] = frozenset({
 DEPTH_MODULE = "depth"
 TECHNICAL_MODULE = "technical"
 
-# C2: keys that are ALWAYS None regardless of input data — structurally
-# inert, not merely feed-window-dependent. `refreshing_levels/active/side`
-# are unrecoverable-by-design from a $100-bucket source (ADR-0011,
-# stacking_actor.py `_UNRECOVERABLE_KEYS`); `dom_best_bid/dom_spread/
-# dom_spread_ticks` are unrecoverable-by-design from bucketed DOM (design D2,
-# depth_actor.py `_UNRECOVERABLE_KEYS`). These 6 keys route cleanly to a real
-# actor (never `unsupported`) yet carry ZERO signal in backtest — a strategy
-# whose ONLY depth references are inert keys reports mapped/VALIDATED
-# coverage while having no real depth signal at all. Kept as a distinct,
-# named set here (single source of truth for the planner-side honesty check)
-# rather than re-deriving it from each actor's private `_UNRECOVERABLE_KEYS`
-# tuple, since the planner must not import actor internals.
+# Structurally inert bucketed DOM keys. Refreshing has a raw-L2 owner;
+# mapping still does not imply validated fidelity or promotion.
 _INERT_KEYS: frozenset[str] = frozenset({
-    "refreshing_levels", "refreshing_active", "refreshing_side",
     "dom_best_bid", "dom_spread", "dom_spread_ticks",
 })
 
@@ -151,19 +140,13 @@ _WALL_ACTOR_KEYS: frozenset[str] = frozenset({
     "wall_total_bid_qty", "wall_total_ask_qty",
 })
 
-# All 14 stacking key names StackingActor publishes (slice 2 PR2, design
-# §4.3/§7): 11 recoverable + the 3 refreshing_* keys (published as None).
-# ALL 14 must route to StackingActor — including refreshing_* — so a
-# strategy referencing refreshing_active gets an honest None rather than
-# falling into "unsupported". Checked BEFORE the `_DEPTH_PREFIXES`
-# carve-out because `sat_` and `stacking_` prefixes would otherwise
-# wrongly intercept `sat_on_bid`/`sat_on_offer`/`stacking_*`.
+# Stacking/SAT retain their existing bucketed owner. The three refreshing
+# keys select the strict raw-L2 actor below, never a second canonical writer.
 _STACKING_ACTOR_KEYS: frozenset[str] = frozenset({
     "stacking_bid_volume_5m", "stacking_ask_volume_5m",
     "stacking_bid_count_5m", "stacking_ask_count_5m", "stacking_dominant",
     "stacking_significant_last", "stacking_near_price", "stacking_zones",
     "stacking_direction_signal", "sat_on_bid", "sat_on_offer",
-    "refreshing_levels", "refreshing_active", "refreshing_side",
 })
 
 # All 7 exhaustion key names ExhaustionActor publishes (slice 2 PR3). All 7
@@ -225,6 +208,9 @@ _RAW_DETECTOR_KEYS: dict[str, frozenset[str]] = {
         "pay_down_detected", "pay_down_last", "pay_down_count_5m",
         "pay_movement_direction",
     }),
+    "RefreshingActor": frozenset({
+        "refreshing_levels", "refreshing_active", "refreshing_side",
+    }),
 }
 
 # Single source of truth for "this actor requires a depth data feed"
@@ -248,7 +234,7 @@ DEPTH_ACTORS: frozenset[str] = frozenset({
 # The subset of `DEPTH_ACTORS` fed by the NEW per-price `RawL2Snapshot` feed
 # (Phase 3, design D1/D2) rather than the existing bucketed
 # `BucketedDepthSnapshot` ($100-bucket DOM) feed. Includes Layering and the
-# six exact-price detectors, shared rather than hardcoded at each call site,
+# seven exact-price detectors, shared rather than hardcoded at each call site,
 # so the routing predicate in `scripts/run_backtest_nautilus.py` and the
 # feed functions in `engine_runner.py` share one source of truth.
 RAW_L2_ACTORS: frozenset[str] = frozenset({"LayeringActor", *_RAW_DETECTOR_KEYS})

@@ -14,7 +14,8 @@ refilled after being taken). This actor has NO raw-trade subscription, so
 `refreshing_levels`/`refreshing_active`/`refreshing_side` are NOT
 recoverable — published as `None` via the `_UNRECOVERABLE_KEYS` idiom
 (docs/ADR/ADR-0011-refreshing-keys-none.md), same pattern as
-`depth_actor.py`'s 3 top-of-book keys.
+`depth_actor.py`'s 3 top-of-book keys. This remains the default standalone
+fallback; the shared builder suppresses it when RefreshingActor owns those keys.
 
 All timestamps are sim-time ns from `data.ts_event` — never wall-clock
 (fidelity CORE rule). The 5-minute stacking window is evicted purely by
@@ -86,9 +87,9 @@ SAT_ON_THRESHOLD_BTC: float = 2.0
 # The 3 refreshing_* keys need EXECUTION/REMOVED_LEVEL correlation against a
 # per-price trade stream — NOT recoverable from a $100 bucket, and a raw-trade
 # subscription would only manufacture a bucket-level heuristic. Adding it is
-# rejected; the legacy detector is itself non-reproducible (wall-clock + bid-
-# only). Full rationale + unblocking condition: docs/ADR/ADR-0011-refreshing-
-# keys-none.md. Published as None, never fabricated.
+# rejected. Legacy now uses event time but still hardcodes bid. The strict
+# raw actor is a separate owner; this actor's default fallback stays None.
+# See docs/ADR/ADR-0011-refreshing-keys-none.md and the integration guide.
 _UNRECOVERABLE_KEYS: tuple[str, ...] = (
     "refreshing_levels",
     "refreshing_active",
@@ -161,9 +162,11 @@ class StackingActor(Actor):
     sim-time (`data.ts_event`), nunca wall-clock.
     """
 
-    def __init__(self, registry: RegistryAdapter, instrument_id: InstrumentId | None = None) -> None:
+    def __init__(self, registry: RegistryAdapter, instrument_id: InstrumentId | None = None, *,
+                 publish_unavailable_refreshing: bool = True) -> None:
         super().__init__()
         self._registry = registry
+        self._publish_unavailable_refreshing = publish_unavailable_refreshing
         self._instrument_id = instrument_id
         self._last_publish_s: float = float("-inf")
         self._tracker = BucketDeltaTracker()
@@ -338,12 +341,14 @@ class StackingActor(Actor):
         for key, value in aggregate.items():
             self._registry.set(key, value)
 
-        for key in _UNRECOVERABLE_KEYS:
-            self._registry.set(key, None)
-
-        if not self._warned:
-            logger.warning(_COVERAGE_WARNING)
-            self._warned = True
+        # Default keeps the existing standalone contract. A coordinated
+        # builder transfers only these keys to RefreshingActor when selected.
+        if self._publish_unavailable_refreshing:
+            for key in _UNRECOVERABLE_KEYS:
+                self._registry.set(key, None)
+            if not self._warned:
+                logger.warning(_COVERAGE_WARNING)
+                self._warned = True
 
         if not has_mark_price and not self._warned_no_mark_price:
             logger.warning(_NO_MARK_PRICE_WARNING)

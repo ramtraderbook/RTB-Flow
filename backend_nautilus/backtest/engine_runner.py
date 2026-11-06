@@ -1532,6 +1532,9 @@ def build_raw_actors_and_strategy(
     artifact), same rationale as the existing comment at
     `scripts/build_cache_nautilus.py:214-215`.
     """
+    refreshing_wanted = actor_plan is not None and "RefreshingActor" in actor_plan.actors
+    if live_mode and refreshing_wanted:
+        raise ValueError("RefreshingActor is observation-only in live mode")
     if validated_l2 is not None:
         from backend_nautilus.backtest.l2_manifest import ValidatedL2Context
         if not isinstance(validated_l2, ValidatedL2Context):
@@ -1706,7 +1709,8 @@ def build_raw_actors_and_strategy(
     if actor_plan is not None and "StackingActor" in set(actor_plan.actors):
         from backend_nautilus.indicators.depth.stacking_actor import StackingActor
 
-        actors.append(StackingActor(registry=registry, instrument_id=instrument_id))
+        actors.append(StackingActor(registry=registry, instrument_id=instrument_id,
+                                    publish_unavailable_refreshing=not refreshing_wanted))
 
     # ExhaustionActor — additive/gated ONLY (design §7, slice 2 PR3), mirrors
     # the DepthSnapshotActor/WallActor/StackingActor appends above. Never
@@ -1764,6 +1768,11 @@ def build_raw_actors_and_strategy(
         from backend_nautilus.indicators.depth.pay_movement_actor import PayMovementActor
 
         actors.append(PayMovementActor(registry=registry, instrument_id=instrument_id))
+
+    if refreshing_wanted:
+        from backend_nautilus.indicators.depth.refreshing_actor import RefreshingActor
+
+        actors.append(RefreshingActor(registry=registry, instrument_id=instrument_id))
 
     # Resolve execution_mode: explicit param wins (live wrapper passes
     # live_config.execution_mode, e.g. from CLI --execution-mode override).

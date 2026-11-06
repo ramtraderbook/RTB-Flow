@@ -660,7 +660,7 @@ NOTE: Must be run with .venv-nautilus Python:
             "is loudly logged and does not certify fidelity or promotion. "
             "LayeringActor ONLY: Pulling, "
             "Spoofing, Flipping and LTHT remain replay-only and exit 2 on live startup. "
-            "PassiveAbsorption and PayMovement are also replay-only; no override applies."
+            "PassiveAbsorption, PayMovement and Refreshing are also replay-only; no override applies."
         ),
     )
     parser.add_argument(
@@ -945,13 +945,15 @@ def _reject_replay_only_depth_live(loaded_strategy: Any) -> None:
     plan = plan_for_strategies(list(loaded_strategy.strategies.values()), mode="precise")
     blocked = sorted(set(plan.actors) & {
         "PullingActor", "SpoofingActor", "FlippingActor", "LTHTActor",
-        "PassiveAbsorptionActor", "PayMovementActor",
+        "PassiveAbsorptionActor", "PayMovementActor", "RefreshingActor",
     })
     if blocked:
         # Preserve the existing four-detector error contract verbatim.
         family = ("PassiveAbsorption/PayMovement" if set(blocked) & {
             "PassiveAbsorptionActor", "PayMovementActor",
         } else "Pulling/Spoofing/Flipping/LTHT")
+        if "RefreshingActor" in blocked:
+            family = "Refreshing indicators"
         print(
             f"ERROR: replay-only depth actors cannot run live: {', '.join(blocked)}. "
             f"{family} remain SCREENING-only; "
