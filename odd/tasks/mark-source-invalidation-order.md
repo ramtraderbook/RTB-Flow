@@ -8,9 +8,9 @@ S2. Accepted scope: “¿Autorizás corregir únicamente JD-A-001 en el pipeline
 S3. Accepted outcome: “Fix mínimo que bloquee la republicación atrasada y permita recuperar con un evento válido posterior; conservar los demás comportamientos.”
 
 ## Tasks
-T1 [done] S1-S3 — Pin RED, implement invalidation fence and documentation; route inline; commit pending.
-T2 [done] S2-S3 — Focused regression, compatibility and independent scoped assessment; route parent plus read-only reviewers; commit pending.
-T3 [in_progress] S1-S3 — Consolidate the session judgment with explicit evidence limits; route parent; commit pending.
+T1 [done] S1-S3 — Pin RED, implement invalidation fence and documentation; route inline; commit bccdd5a960e3df68a80fc7ed57514da423bf4c04 (verified source unit; closure metadata follows).
+T2 [done] S2-S3 — Focused regression, compatibility and independent scoped assessment; route parent plus read-only reviewers; commit bccdd5a960e3df68a80fc7ed57514da423bf4c04 (verified source unit; closure metadata follows).
+T3 [done] S1-S3 — Consolidate the session judgment with explicit evidence limits; route parent; commit bccdd5a960e3df68a80fc7ed57514da423bf4c04 (verified source unit; closure metadata follows).
 
 ## Log
 L1. Original request: “vamos con lthttf_* y la validación empírica live del Módulo 3.2. (di no requiere mi atención o data testnet) y/o skill dia del juicio para todos los trabajos de la sesion”
@@ -22,3 +22,5 @@ L6. ASSESS: risk high/item4; nativeRisk unassessable because new documentation/t
 L7. Scoped correction inspection: A mw5lwzyx-1j-i9oz returned JD-A-001 verified. B mw5lx00c-1k-cowc failed with 'Subagent jd-judge-b failed: assistant reported an error'; not proven timeout, not a code finding. No retry/replacement. Final verification/compatibility remains unperformed after this unavailable proof. Owner decision needed: accept A alone for correction re-judgment, or authorize one bounded alternative. Both original whole-session discovery sweeps had completed. This log update is metadata after the frozen five-file manifest; product sources were not edited.
 L8. Owner selected “Aceptar A y ejecutar la comprobación final”: explicitly accept one independent re-judge for this correction, not two. B failure remains disclosed, no replacement/retry.
 L9. Final bounded verification: 132 passed in 4.70s; known pytest-asyncio configuration warning. One baseline/candidate differential: 9 cases / 18 HTTP observations, exact stdout/stderr/exit equality; four runtime/docs hashes unchanged. Evidence: tmp/session-judgment-xc7nr51u/final-result.json. No broad session suite rerun, live/testnet validation, build or cache operations. Scope includes S2-S3; A's independent static resolution is verified, not independent test execution.
+L10. Ordinary ODD work-unit commit bccdd5a960e3df68a80fc7ed57514da423bf4c04 contains this fix (145 insertions/2 deletions, five files). Review slice boundary is 7a3b81f..bccdd5a, NOT origin/master: the branch inherits earlier local work; the Git advisory's 2911 authored lines/15 commits includes prior features. No accumulated-branch delivery is authorized. Next commit is closure metadata only.
+L11. Consolidated standalone result: JUDGMENT: APPROVED, one owner-authorized correction round, initial two-judge discovery complete, single independent correction review accepted explicitly. Full frozen rows and proof limits: odd/tasks/session-wide-judgment-summary.json. This grants no native delivery authority. No merge/push; lthttf contract and empirical live/fill validation remain outside the completed alternative.

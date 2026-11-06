@@ -1,0 +1,130 @@
+{
+  "schema": "rtb-flow.session-judgment-summary/v1",
+  "initial_scope": {
+    "base": "719135600ef21fc752ced6ed831d7c19c8477426",
+    "target": "7a3b81f67cf882cf00b61ff3f3b4420b23cfc013",
+    "tree": "2a385bc22af219e4c0a57a8ce06c853dbb0290a7",
+    "commits": 86,
+    "paths": 122
+  },
+  "frozen_rows_sha256": "4124679253c16bb54c6bb0163fed55c62968b17a16f4db3b9acd16fc35950235",
+  "rows": [
+    {
+      "id": "JD-A-001",
+      "lens": "judgment-day",
+      "location": "backend/api/mark_source.py:208",
+      "severity": "MEDIUM",
+      "status_at_freeze": "open",
+      "evidence_class": "deterministic",
+      "evidence_claim": "A malformed mark event with missing/unparseable E can be followed by a stale HTTP 200 without any subsequent valid wire event. Valid marks are queued through backend/main.py:794-796, but parser failures invalidate synchronously through ws_manager.py:406-413. Here an invalid E leaves the highwater unchanged, so an earlier valid mark still pending in the critical FIFO can subsequently repopulate the cleared export. The existing malformed-event test bypasses that FIFO by calling the handler directly. Verify by pausing the critical consumer, queueing a valid mark, processing a later mark with E='bad', then draining the critical queue: the endpoint should remain unavailable until a genuinely subsequent valid event arrives."
+    },
+    {
+      "id": "JD-B-001",
+      "lens": "judgment-day",
+      "location": "scripts/supervisor.py:1692",
+      "severity": "WARNING",
+      "status_at_freeze": "open",
+      "evidence_class": "deterministic",
+      "evidence_claim": "The cooperative stop uses the single state-wide backend_coop_token for every candidate PID, including orphans found by _find_rtb_backend_pids (scripts/supervisor.py:1875-1905) and all candidates in _restart_backend (scripts/supervisor.py:1817-1838). A project backend not launched with that token (operator-run `uvicorn backend.main:app` per CLAUDE.md 'Backend manual', or a prior-session wrapper with a different token) can never match: the request is written, the wrapper ignores it, and the call returns 'timeout' after COOP_STOP_TIMEOUT_S (30s) per PID without any _beat. Consequences: every supervisor restart aborts fail-closed while such a process lives, and each health cycle with startup_orphan_sweep_pending stalls 30s per orphan; with a lost/absent state token the result is an immediate 'refused' on every path. No in-code operator escape exists (--force never applies to backends), so recovery requires manual taskkill outside the supervisor."
+    },
+    {
+      "id": "JD-B-002",
+      "lens": "judgment-day",
+      "location": "scripts/supervisor.py:5601",
+      "severity": "WARNING",
+      "status_at_freeze": "open",
+      "evidence_class": "deterministic",
+      "evidence_claim": "cmd_stop first stops the tracked backend cooperatively (scripts/supervisor.py:5506-5516) and only afterwards runs the final port probe / unconfirmed-orphan gates (5601-5616) that `return 1` without touching frontend, supervisor loop, or state. The supervisor loop is a separate process that is still running and still tracks backend_pid; on its next health cycle it sees the backend dead and relaunches it via _restart_backend (scripts/supervisor.py:4823/4974/5017). Net user-visible effect: an operator `stop` reports failure, yet the backend it already shut down comes back automatically within one HEALTH_INTERVAL_S, so the stop is silently undone rather than preserved as 'stack still up'."
+    },
+    {
+      "id": "JD-B-003",
+      "lens": "judgment-day",
+      "location": "backend_nautilus/live/raw_l2_dispatch.py:60",
+      "severity": "WARNING",
+      "status_at_freeze": "open",
+      "evidence_class": "inferential",
+      "evidence_claim": "OwnerLoopSnapshotDispatcher._run holds self._lock for the entire actor callback (raw_l2_dispatch.py:61-67) and submit() takes the same RLock (31-32) from the LiveL2FeedThread producer thread. This serialises the producer against actor compute: while LayeringActor.on_data runs on the owning loop, the WS-consuming feed thread blocks in submit(), delaying its own asyncio loop and the side-car LiveL2Recorder call that follows in _l2_on_snapshot (scripts/run_live_nautilus.py:5602-5610). The bounded queue therefore never provides decoupling; under slow actor processing the feed thread stalls and can trip the L2 liveness watchdog. Not covered by backend_nautilus/tests/test_raw_l2_owner_loop.py (no contention/latency test). Layering-only live override path; no promotion impact."
+    },
+    {
+      "id": "JD-B-004",
+      "lens": "judgment-day",
+      "location": "backend/main.py:627",
+      "severity": "WARNING",
+      "status_at_freeze": "open",
+      "evidence_class": "deterministic",
+      "evidence_claim": "AppState._mark_source_failed is set True on any exception in the mark-source observe path (backend/main.py:627 and 278) and is never cleared: not by begin_connection/new generation, not by reconnect, not by configure. backend/api/routes.py:421-422 checks this flag before the exporter snapshot, so one transient failure makes GET /internal/mark-source answer 503 'invalid_event' for the remaining process lifetime even after the transport reconnects with a fresh, valid generation. Fail-closed but non-recoverable without a backend restart; contrast BinanceWSManager._mint_generation which resets its own _mark_source_failed per connection (backend/binance/ws_manager.py:390-392)."
+    }
+  ],
+  "correction": {
+    "source_commit": "bccdd5a960e3df68a80fc7ed57514da423bf4c04",
+    "source_tree": "4f6376f6c9ffab7455d133d140fa1cf8fc2ca18d",
+    "rounds_used": 1,
+    "original_severity": "MEDIUM",
+    "authority": "Explicit owner authorization, not automatic severe-row dispatch",
+    "resolved_ids": [
+      "JD-A-001"
+    ],
+    "initial_judges_completed": 2,
+    "scoped_judge_a": {
+      "task": "mw5lwzyx-1j-i9oz",
+      "outcome": "verified",
+      "mode": "independent static inspection"
+    },
+    "scoped_judge_b": {
+      "task": "mw5lx00c-1k-cowc",
+      "outcome": "unavailable",
+      "error": "Subagent jd-judge-b failed: assistant reported an error"
+    },
+    "owner_acceptance": "Aceptar A y ejecutar la comprobación final"
+  },
+  "verification": {
+    "red": {
+      "failed": 2,
+      "passed": 1
+    },
+    "focused_green": {
+      "passed": 132,
+      "seconds": 5.51
+    },
+    "final": {
+      "passed": 132,
+      "seconds": 4.7,
+      "public_differential_cases": 9,
+      "http_observations": 18,
+      "stdout_stderr_exit_exact": true,
+      "runtime_doc_hashes_unchanged": 4,
+      "evidence": "tmp/session-judgment-xc7nr51u/final-result.json"
+    },
+    "warnings": [
+      "pytest-asyncio default fixture loop scope unset"
+    ],
+    "not_run": [
+      "Broad session backend/Nautilus/frontend suites were not rerun",
+      "Empirical live/testnet or fill-fidelity validation",
+      "Build (project forbids it)",
+      "Cache inspection or rebuild"
+    ],
+    "earlier_wrapper_failure": "Incomplete heredoc / SyntaxError before probe execution; not behavioral RED"
+  },
+  "native_review": {
+    "rdd": "off",
+    "assess": "unassessable due to untracked paths; no lifecycle continuation executed",
+    "risk": "item4 concurrency; item3 shared enqueue",
+    "generic_verifier": "copy-requiring configuration incompatible, not invoked",
+    "independent_verification": "scoped judge A; no independent test execution claimed"
+  },
+  "skill_resolution": "paths-injected",
+  "remaining_informational_ids": [
+    "JD-B-001",
+    "JD-B-002",
+    "JD-B-003",
+    "JD-B-004"
+  ],
+  "limits": [
+    "lthttf remains undefined, not ported",
+    "Synthetic checks do not establish empirical live/fill parity",
+    "No cache rebuild, live/testnet execution, merge or push"
+  ],
+  "terminal_judgment": "JUDGMENT: APPROVED",
+  "native_delivery_authority": false
+}
