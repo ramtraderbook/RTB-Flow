@@ -41,22 +41,24 @@ contra datos históricos.
 │   │  Guarda runs, estrategias generadas, métricas, YAMLs       │  │
 │   └────────────────────────────────────────────────────────────┘  │
 └─────────────────────────────────────────────────────────────────────┘
+```
 
 ---
 
 ## 2. Generator vs SignalEngine: ¿Cuál es la diferencia?
 
-> **⚠️ ESTADO ACTUAL (motor de backtest):** El backtester **in-process con SignalEngine** que
-> describe esta sección está **RETIRADO** para runs nuevos. Hoy los modos **AUTO** y **MANUAL**
-> despachan a un **subprocess worker de Nautilus** en modo **Cribado (SCREENING)** — el ruteo
-> vive en `backend/api/generator_routes.py` (capa de rutas), con `use_nautilus=True` por default.
-> El `SignalEngine` legacy solo corre como fallback explícito (`use_nautilus=False`). Además del
-> combinator, existe un **camino LLM Designer** completo con 4 arquetipos semánticos
-> (ver `docs/LLM_GENERATOR.md`). La descripción conceptual "Generator diseña, SignalEngine ejecuta"
-> sigue siendo válida como modelo mental, pero el evaluador interno concreto ya es Nautilus Cribado,
-> no el SignalEngine in-process.
+> **Ruta actual:** AUTO y MANUAL despachan desde `backend/api/generator_routes.py` a un
+> subprocess de **Nautilus Cribado**. El backtester Legacy está retirado: `use_nautilus=false`
+> recibe HTTP 400 y el worker también rechaza ese valor persistido; no hay fallback Legacy.
+> El LLM Designer es otro camino de generación: ver [`LLM Generator`](../docs/LLM_GENERATOR.md).
+>
+> Cribado sirve para filtrar por señales; su PnL, WR y fitness son aproximados y no prueban edge
+> ni deben usarse para rankear o promover finalistas. Confirmá el PnL con un **Replay Nautilus
+> fresco** antes de guardar; ver [uso de Nautilus](../docs/NAUTILUS_BACKTESTER_USAGE.md) y
+> [ladder de promoción](../docs/STRATEGY_PROMOTION_WORKFLOW.md).
 
-Es importante entender que existen **dos motores diferentes** con propósitos distintos:
+Generator y SignalEngine cumplen **roles distintos**; SignalEngine no es un motor de backtest
+separado que el Generator ejecute in-process:
 
 ### 2.1 SignalEngine — El ejecutor
 
@@ -94,43 +96,25 @@ StrategyGenerator
     │
     ├── Combinator genera combos de indicadores
     ├── Para cada combinación → crea un YAML temporal
-    ├── Backtestea con SignalEngine (como tester interno)
-    ├── Evalúa si es buena (Profit Factor, Drawdown, etc.)
+    ├── Despacha al subprocess de Nautilus Cribado
+    ├── Registra señales y métricas aproximadas de screening
     └── Si pasa filtros → guarda en base de datos
 ```
 
 ### 2.3 La relación entre ambos
 
-Durante la **fase de generación**, el Generator **usa** el SignalEngine como un "evaluador":
+Durante la **generación**, el Generator crea candidatas y Nautilus Cribado filtra por
+señales. El Motor de Señales evalúa las reglas YAML; no es un backtester Legacy alternativo.
 
 ```
-┌──────────────────────────────────────────────────────────────────┐
-│                    FASE DE DESARROLLO                            │
-│                                                                  │
-│   ┌─────────────────┐        ┌──────────────────┐              │
-│   │   Generator     │        │   SignalEngine   │              │
-│   │                 │        │                  │              │
-│   │ 1. Genera YAML  │───────→│ 2. Backtestea   │              │
-│   │    (candidata)  │        │    la estrategia │              │
-│   │                 │        │                  │              │
-│   │ 4. Si es buena  │←───────│ 3. Retorna      │              │
-│   │    → Guarda     │        │    métricas     │              │
-│   └─────────────────┘        └──────────────────┘              │
-└──────────────────────────────────────────────────────────────────┘
-                           │
-                           ▼
-┌──────────────────────────────────────────────────────────────────┐
-│                    FASE DE PRODUCCIÓN                            │
-│                                                                  │
-│   ┌──────────────────────────────────────────┐                  │
-│   │          SignalEngine (solo)             │                  │
-│   │                                          │                  │
-│   │   • Carga estrategias guardadas          │                  │
-│   │   • Evalúa en tiempo real cada 5s        │                  │
-│   │   • Genera señales de trading real       │                  │
-│   └──────────────────────────────────────────┘                  │
-└──────────────────────────────────────────────────────────────────┘
+Generator → YAML candidato → subprocess Nautilus Cribado → señales
+                                  ↓
+                     finalista → Replay Nautilus fresco → evaluar PnL
+                                  ↓
+                     guardar YAML → gates posteriores de promoción
 ```
+
+Guardar un YAML no arma mainnet ni reemplaza los gates de paper, testnet y real.
 
 ### 2.4 Analogía simple
 
@@ -148,9 +132,9 @@ Durante la **fase de generación**, el Generator **usa** el SignalEngine como un
 
 2. **El SignalEngine NO genera estrategias** — ejecuta/evalúa estrategias existentes
 
-3. **Durante la generación**, el Generator usa el SignalEngine internamente como un "backtester" para probar cada estrategia candidata
+3. **Durante la generación**, AUTO/MANUAL usan Nautilus Cribado en un subprocess; no existe fallback al backtester Legacy.
 
-4. **En producción**, solo existe el SignalEngine evaluando las estrategias que ya fueron aprobadas y guardadas en `backend/signals/strategies/`
+4. **Después**, los finalistas requieren Replay Nautilus fresco y los gates operativos correspondientes; guardar el YAML no habilita trading real.
 
 ---
 
@@ -189,7 +173,7 @@ Entrada: CombinatorConfig (módulos, timeframes, dirección, modo backtest)
 
 Catálogo filtrado = Catálogo completo
     ├─ Solo indicadores de los módulos solicitados
-    ├─ Solo indicadores disponibles en el modo backtest (fast/precise/full)
+    ├─ Solo indicadores que pasan el filtro de catálogo para backtest_mode
     ├─ Solo indicadores con timeframe compatible
     └─ Solo indicadores con dirección compatible (LONG/SHORT/BOTH)
 ```
@@ -251,9 +235,13 @@ El catálogo está definido en `backend/generator/combinator.py`. Cada indicador
 | `role` | Tipo de condición | `"required"` (core) o `"optional"` (supporting) |
 | `direction` | Dirección válida | `"LONG"`, `"SHORT"`, `"BOTH"` |
 | `timeframes` | Timeframes disponibles | `["5m", "15m"]`, `[None]` (sin timeframe) |
-| `available_in` | Modos de backtest donde existe | `["fast", "precise", "full"]` o `["full"]` |
+| `available_in` | Metadata histórica de modos Legacy, no disponibilidad ejecutable | `["fast", "precise", "full"]` o `["full"]` |
 | `family` | Grupo para evitar duplicación | `"delta"`, `"absorption"`, `"vwap"` |
 | `data_type` | Tipo de dato que retorna | `"bool"`, `"float"`, `"signal"` |
+
+Los valores `fast`/`precise`/`full` de `available_in` son metadata histórica del catálogo,
+no modos Legacy ejecutables. En AUTO/MANUAL el `backtest_mode` de runtime es `precise`;
+la disponibilidad efectiva y los límites de depth se describen en §9.4.
 
 ### 4.2 Ejemplos de indicadores por rol
 
@@ -298,9 +286,9 @@ Esto evita combinaciones redundantes como:
 required: delta_current_5m
 optional: delta_current_15m
 
-# ✅ Esto SÍ se generará (familias diferentes)
+# ✅ Familias diferentes (ejemplo de la regla, no de compatibilidad con Cribado)
 required: delta_current_5m
-optional: sat_on_bid  # familia "depth"
+optional: sat_on_bid  # familia "depth"; disponibilidad efectiva: ver §9.4
 ```
 
 ---
@@ -327,7 +315,7 @@ class CombinatorConfig:
     
     # ── Contexto ─────────────────────────────────────────────────────────────
     allowed_market_modes: list[str] = ["TRENDING_BULLISH", "RANGE"]
-    backtest_mode: str = "precise"  # fast | precise | full
+    backtest_mode: str = "precise"  # único modo de runtime Nautilus
     
     # ── Stop Loss ────────────────────────────────────────────────────────────
     sl_range: tuple[float, float] = (0.3, 0.8)
@@ -398,8 +386,9 @@ class GeneratorConfig:
 
 ## 6. Filtros de Fitness
 
-Después de generar una estrategia, el backtest produce métricas. El **FitnessEngine**
-aplica filtros para decidir si la estrategia "pasa" o "falla".
+Después de generar una estrategia, Cribado produce métricas aproximadas. El **FitnessEngine**
+aplica filtros para marcar si una estrategia "pasa" o "falla", pero ni esos filtros ni el
+fitness establecen edge: no se deben usar para rankear o promover finalistas sin Replay fresco.
 
 ### 6.1 Métricas evaluadas
 
@@ -416,7 +405,7 @@ aplica filtros para decidir si la estrategia "pasa" o "falla".
 ### 6.2 Cálculo de fitness score
 
 Aunque los filtros son binarios (pasa/no pasa), se calcula un **fitness score** numérico
-en `[0.0, 1.0]` para ordenar estrategias (`FitnessEvaluator._calc_fitness_score`,
+en `[0.0, 1.0]` (`FitnessEvaluator._calc_fitness_score`,
 `backend/generator/fitness.py`):
 
 ```python
@@ -440,10 +429,8 @@ No intervienen `win_rate` ni `log(total_trades)`. Los cuatro componentes se pond
 > fuerza a `0.0` directamente (sin calcular la fórmula). Sin volumen estadístico mínimo
 > no hay edge medible, aunque el único trade haya sido ganador.
 
-**Interpretación (práctica):**
-- Score > 0.8 → Excelente estrategia
-- Score > 0.6 → Buena estrategia
-- Score ≤ 0.6 → Aceptable/dudoso — verificar en otros períodos o probablemente overfit
+**Interpretación:** el score describe la fórmula sobre las métricas disponibles; en Cribado
+es aproximado y no califica estrategias ni justifica ordenar o promover finalistas.
 
 ### 6.3 Filtros eliminatorios
 
@@ -486,7 +473,7 @@ Filtros eliminatorios (cualquiera que falle → passes_filters=False)
 | GET | `/runs/{run_id}/strategies` | Estrategias de un run |
 | GET | `/strategies/{id}` | Detalle de una estrategia |
 | GET | `/strategies/{id}/yaml` | Descargar YAML de la estrategia |
-| POST | `/strategies/{id}/save` | Guardar a producción |
+| POST | `/strategies/{id}/save` | Guardar YAML sujeto a gates; no arma mainnet |
 | DELETE | `/runs/{run_id}` | Eliminar un run |
 | GET | `/catalog` | Catálogo de indicadores disponibles |
 
@@ -542,7 +529,7 @@ curl -X POST http://localhost:8000/api/generator/run-manual \
 # - elapsed_seconds: Tiempo transcurrido
 ```
 
-**Guardar estrategia a producción:**
+**Guardar estrategia después del Replay fresco y los gates aplicables:**
 
 ```bash
 curl -X POST http://localhost:8000/api/generator/strategies/42/save
@@ -585,7 +572,7 @@ El generador emite eventos en tiempo real:
 
 ```
 PASO 1: Configurar búsqueda amplia
-  └─ modules: [orderflow, depth, general]
+  └─ modules: [orderflow, general]  # compatibles con Cribado según catálogo
   └─ direction: LONG (o SHORT)
   └─ max_strategies: 100 (o más)
   └─ sl_range: [0.3, 0.8] con step 0.1
@@ -595,19 +582,17 @@ PASO 2: Ejecutar generación
   └─ POST /api/generator/run
   └─ Monitorear progreso vía WebSocket
 
-PASO 3: Analizar resultados
-  └─ GET /api/generator/runs/{run_id}/strategies?passed_only=true
-  └─ Ordenar por fitness_score descendente
+PASO 3: Filtrar candidatas por señales generadas
+  └─ GET /api/generator/runs/{run_id}/strategies
+  └─ No rankear por PnL, WR ni fitness aproximados de Cribado
 
-PASO 4: Validar las mejores
-  └─ Revisar equity curve de cada estrategia top
-  └─ Verificar consistencia entre períodos (walk-forward)
-  └─ Revisar distribución de trades (no todo en un día)
+PASO 4: Validar finalistas
+  └─ Ejecutar Replay Nautilus fresco (Validate fresh, cache_mode=none)
+  └─ Evaluar PnL y trades; verificar consistencia entre períodos (walk-forward)
 
-PASO 5: Promover a producción
-  └─ POST /api/generator/strategies/{id}/save
-  └─ Copia a backend/signals/strategies/
-  └─ Verificar que el strategy_loader la cargue sin warnings
+PASO 5: Guardar si corresponde
+  └─ POST /api/generator/strategies/{id}/save, sujeto a sus gates
+  └─ Guardar el YAML no arma mainnet; seguir el ladder de promoción
 ```
 
 ### 8.2 Validación de idea (Modo MANUAL)
@@ -619,12 +604,12 @@ PASO 2: Ejecutar backtest manual
   └─ POST /api/generator/run-manual
   └─ Filtros desactivados (pasan todos)
 
-PASO 3: Analizar métricas
+PASO 3: Comprobar señales
   └─ GET /api/generator/strategies/{id}
-  └─ Revisar Profit Factor, Drawdown, Win Rate
+  └─ No inferir edge del PnL, WR ni fitness aproximados de Cribado
 
-PASO 4: Si es buena → Guardar a producción
-  └─ Si no → Ajustar YAML y repetir
+PASO 4: Validar con Replay Nautilus fresco y evaluar PnL
+  └─ Si corresponde, guardar sujeto a gates; si no, ajustar YAML y repetir
 ```
 
 ---
@@ -679,18 +664,12 @@ en el período elegido es **overfitting**.
 
 ### 9.4 Disponibilidad de indicadores
 
-Algunos indicadores solo existen en ciertos modos:
-
-| Indicador | fast | precise | full |
-|-----------|------|---------|------|
-| delta_current | ✅ | ✅ | ✅ |
-| dom_imbalance_pct | ❌ | ❌ | ✅ |
-| sat_on_bid | ❌ | ❌ | ✅ |
-| absorption_* | ✅ | ✅ | ✅ |
-| oi_divergence | ✅ | ✅ | ✅ |
-
-Si configuras `modules: [depth]` pero `backtest_mode: precise`, no generará estrategias
-porque depth no está disponible en precise.
+`available_in` conserva etiquetas históricas Legacy, no una matriz de modos ejecutables.
+El runtime Nautilus usa `precise`. **Cribado no tiene feed depth** y rechaza fail-closed
+estrategias que lo requieren; no recurras a `full`, que está retirado. Las claves depth
+soportadas requieren **Replay Nautilus fresco** con los datos correspondientes; su trust tier
+SCREENING-only sigue siendo no promovible, incluso después de ese replay. Consultá claves,
+feeds y límites actuales en [Backtest Indicator Tiers](../docs/BACKTEST_INDICATOR_TIERS.md).
 
 ---
 
@@ -702,7 +681,8 @@ Endpoint para obtener el catálogo dinámico:
 curl http://localhost:8000/api/generator/catalog
 ```
 
-Respuesta:
+Respuesta ilustrativa: `available_in` contiene metadata histórica Legacy, no modos ejecutables
+ni garantía de disponibilidad en Nautilus (ver §9.4).
 
 ```json
 [
@@ -779,7 +759,8 @@ Respuesta:
 - Backtestea cada una en el período Enero-Marzo 2026
 - Aplica filtros: PF>1.2, DD<20%, WR>45%, Trades>25
 - Guarda las que pasan en SQLite con sus métricas
-- Permite revisar, ordenar por fitness, y promover las mejores a producción
+- Permite revisar señales; no rankear por fitness de Cribado ni promover por sus métricas
+- Exige Replay Nautilus fresco para evaluar PnL antes de guardar, sujeto a gates
 
 ---
 

@@ -1,19 +1,20 @@
 # Design: Multi-Bot Fleet Dashboard MVP (Paso 11)
 
-**Status**: DESIGN ONLY — no implementation. Branch `feat/multibot-fleet-dashboard`.
+**Status**: Phase 1 MVP implemented at `/fleet`. This document records the shipped architecture, not a pending implementation plan. Phase 2+ remains deferred.
 
-**Honest framing**: high effort, low value today. No validated strategy exists to orchestrate (blocked by Paso 7). This design therefore proposes the smallest genuinely useful MVP, maximizing reuse. The owner accepted building it anyway.
+**Operational limit**: a working fleet lane does not establish a validated strategy or authorize promotion. Strategy validation remains a separate Paso 7 milestone.
 
 ## What already exists (verified in code)
 
 | Piece | State |
 |---|---|
-| `scripts/trading_supervisor.py` | Full multi-node lane: `NodeSpec` (via `--node` flags or YAML/JSON `--config {nodes:[...]}`), `NodeSupervisor` state machine (STARTING/RUNNING/RESTARTING/STOPPING/STOPPED/HALTED), heartbeat-stale kill, backoff 5→300s, crash ceiling → `gaveup.json`, fidelity guard blocking `compat_fixed_slippage`. Foreground blocking CLI (`run()` exits when ALL nodes terminal). NOT a daemon; no API. |
+| `scripts/trading_supervisor.py` | Full multi-node lane: `NodeSpec` (via `--node` flags or YAML/JSON `--config {nodes:[...]}`), `NodeSupervisor` state machine (STARTING/RUNNING/RESTARTING/STOPPING/STOPPED/HALTED), heartbeat-stale kill, backoff 5→300s, crash ceiling → `gaveup.json`, fidelity guard blocking `compat_fixed_slippage`. Foreground CLI; `--hold` keeps it ticking when all nodes are terminal (default OFF). Publishes fleet state and consumes file requests; the API does not own its processes. NOT a daemon. |
 | File command bus | `logs/sessions/<id>/stop.request` (honored by supervisor: STOPPED, no restart) and `flatten.request` (honored by the runner). Both already written by the API. |
 | `backend_nautilus/api/live_routes.py` | `GET /sessions` (scans `logs/sessions/*/snapshot.json` + `gaveup.json` + legacy singleton), `GET /sessions/{id}/state`, `POST /stop?session_id=` and `POST /flatten?session_id=` **already work per-session for supervised nodes**. Auth: `require_live_api_token` (opt-in `RTB_LIVE_API_TOKEN`, loopback default) + `require_mainnet_token` (fail-closed for mainnet snapshots). HTTP can never arm real execution. |
-| Frontend | `NautilusLivePage.tsx` + `SessionSelector.tsx` (multi-session list with status badges, style-guide colors) + `useNautilusSessions.ts` (500ms poll, 4fps throttle). Read-only multi-session monitoring already ships. |
+| `backend_nautilus/api/fleet_routes.py` | Fleet state and declared-node Start/Stop/Restart endpoints over the file-command bus. |
+| Frontend | `FleetPage.tsx` + `useFleetState.ts` provide `/fleet`: declared nodes, supervisor/node status, heartbeat/backoff visibility and Start/Stop/Restart controls. `NautilusLivePage.tsx` + `SessionSelector.tsx` remain the per-session monitoring/detail lane. |
 
-**Conclusion**: ~70% of a fleet MVP already exists. The genuinely missing pieces: (1) fleet-level view of *declared* nodes + supervisor-internal state (RESTARTING backoff, restart counts — only HALT reaches disk today); (2) **start/restart of a stopped/halted node** — once a node is STOPPED there is no respawn path except restarting the whole supervisor, and when all nodes go terminal the supervisor process exits.
+**Implemented coverage**: fleet state publication, terminal-node start, restart control and opt-in `--hold` are shipped. Existing regression suites include `backend_nautilus/tests/test_trading_supervisor.py`, `backend_nautilus/tests/test_fleet_routes.py`, `frontend/src/pages/FleetPage.test.jsx` and `frontend/src/hooks/useFleetState.test.ts`. Their presence is not evidence of a current live operational session.
 
 ## Architecture Decisions
 
@@ -31,7 +32,7 @@ Consequence of (c): a `start.request` carries NO arguments — the supervisor re
 
 Supervisor writes `logs/fleet/supervisor_state.json` every tick via the existing `_atomic_write_json` helper: supervisor pid + heartbeat_ts + per-node `{name, strategy, session_id, state, restarts_in_window, backoff_index, restart_due_at, last_exit_code}`. API/frontend never talk to the supervisor process — they read this file (same pattern as session snapshots, same staleness rule via `HEARTBEAT_STALE_S`).
 
-### D3 — `start.request` semantics (the only new command)
+### D3 — Implemented `start.request` semantics
 
 - API writes `logs/sessions/<id>/start.request` (same validation/containment guards as `/stop`). **API-side gate (post-JD fix)**: the endpoint first reads the node's current published state; if it is NOT terminal (STOPPED/HALTED) it returns `409` and does NOT write `start.request` — a start is only meaningful against a stopped node.
 - Supervisor tick, for a node in STOPPED or HALTED with `start.request` present: delete `start.request`, clear `gaveup.json` + crash counters/backoff (explicit operator action = fresh ceiling), `start(now)`. `stop.request` is left as-is unless it coexists (stop-wins, below); the API is the one that opportunistically clears a confirmed-stale `stop.request` before writing a fresh `start.request`.
@@ -41,15 +42,15 @@ Supervisor writes `logs/fleet/supervisor_state.json` every tick via the existing
 
 ### D4 — Supervisor `--hold` flag
 
-Today `run()` exits when all nodes are terminal, which would kill fleet control the moment the operator stops the last node. Add opt-in `--hold`: keep ticking (idle) awaiting `start.request`. Default OFF — current behavior byte-identical without the flag.
+Without `--hold`, `run()` exits when all nodes are terminal. The implemented opt-in `--hold` keeps ticking (idle) awaiting `start.request`, so stopping the last node need not end fleet control. Default OFF preserves the non-hold lifecycle.
 
-### D5 — Even-more-minimal option (owner decision)
+### D5 — Historical frontend-only alternative (not the shipped scope)
 
 **Option 0 (frontend-only, ~1 session of work)**: a fleet table page over the *existing* endpoints — `GET /sessions` + per-session `POST /stop` / `POST /flatten`. No backend changes at all. You get: grid of all sessions, status, heartbeat age, PnL, Stop/Flatten buttons. You do NOT get: start/restart, declared-vs-running diff, backoff visibility. Given Paso 7 blocks real value anyway, Option 0 may be the rational MVP; the full MVP below adds the start lane.
 
-## MVP Scope (Phase 1 — full version)
+## Implemented MVP Scope (Phase 1 — full version)
 
-In: fleet state file (D2), `start.request` + `--hold` (D3/D4), `fleet_routes.py` (GET `/api/nautilus/fleet/state`, POST `/api/nautilus/fleet/nodes/{session_id}/start|stop` — stop delegates to the existing stop-file logic), `FleetPage` frontend (table grid reusing `SessionSelector` status badge/colors + `useNautilusSessions` polling pattern; row click links to `NautilusLivePage` detail).
+In: fleet state file (D2), `start.request` + `--hold` (D3/D4), `fleet_routes.py` (GET `/api/nautilus/fleet/state`, POST `/api/nautilus/fleet/nodes/{session_id}/start|stop|restart` — stop delegates to the existing stop-file logic), `FleetPage` frontend (table grid reusing `SessionSelector` status badge/colors + `useNautilusSessions` polling pattern; row click links to `NautilusLivePage` detail).
 
 Out (future phases, explicitly NOT in MVP): aggregate PnL/equity charts, live config editing, per-node capital rebalance, alerts/notifications, supervisor as Windows service/daemonization, auto-start of supervisor from API, multi-symbol, unifying the legacy `_legacy` singleton lane with supervised nodes.
 
@@ -73,7 +74,7 @@ requests, backend guards, or the meaning of the retained node states.
               logs/fleet/supervisor_state.json ◀──atomic write, every tick──┐
               logs/sessions/<id>/snapshot.json ◀── node runners             │
                                                                   TradingSupervisor
-    Frontend buttons ──▶ POST /fleet/nodes/{id}/start|stop                  ▲
+    Frontend buttons ──▶ POST /fleet/nodes/{id}/start|stop|restart                  ▲
                               │ writes                                      │
                               ▼                                             │
               logs/sessions/<id>/{start,stop}.request ──consumed, 1 tick───┘
@@ -86,9 +87,9 @@ requests, backend guards, or the meaning of the retained node states.
 - `session_id` validated with the same bare-name regex + containment check (`_STRATEGY_NAME_RE`, `is_relative_to`) — reuse, don't reimplement.
 - Mainnet gates untouched: `start.request` respawns the declared spec only; the supervisor's `_build_cmd` fidelity guard still strips compat mode; `--real`/`--mainnet-exec` remain CLI-only with the 5-gate chain. Fleet control adds zero new arming surface.
 
-## File Changes (full MVP)
+## Implemented File Surfaces (full MVP)
 
-| File | Action | Description |
+| File | Original action (completed) | Description |
 |---|---|---|
 | `scripts/trading_supervisor.py` | Modify | Fleet state publisher (D2), `start.request` handling (D3), `--hold` (D4) |
 | `backend_nautilus/tests/test_trading_supervisor.py` | Modify | Tests for D2/D3/D4 incl. stop-wins race, halted-clear, hold idle loop |
@@ -98,7 +99,7 @@ requests, backend guards, or the meaning of the retained node states.
 | `frontend/src/hooks/useFleetState.ts` + test | Create | Clone of `useNautilusSessions` pattern against `/fleet/state` |
 | Route/nav registration in frontend | Modify | Add `/fleet` page entry |
 
-## Testing Strategy
+## Test Coverage and Manual Checklist
 
 | Layer | What | Approach |
 |---|---|---|
@@ -118,7 +119,7 @@ requests, backend guards, or the meaning of the retained node states.
 | Dual process ownership | Applicable | API never spawns supervised nodes; legacy `/start` singleton lane documented as separate, untouched |
 | Shell interpretation | N/A | `Popen` list-argv, `shell=False` (existing) |
 
-## Effort (honest)
+## Historical Effort Estimates (not pending work)
 
 | Phase | Content | Estimate |
 |---|---|---|
@@ -129,11 +130,10 @@ requests, backend guards, or the meaning of the retained node states.
 | **Full MVP total** | | **~4-6 sessions, ~1.2-1.7k changed lines — exceeds the 400-line review budget ⇒ chained PRs mandatory** |
 | Phase 2+ (deferred) | PnL aggregation, alerts, config edit, daemonization | Not estimated; do not start before Paso 7 yields a validated strategy |
 
-## Risks / Open Questions (owner decisions)
+## Implemented Decisions and Remaining Limits
 
-- [ ] **Owner**: Option 0 (frontend-only) vs full MVP? Given Paso 7 blocks real value, Option 0 first is defensible.
-- [ ] **Owner**: default for `--hold` (design says OFF to preserve current semantics).
-- [ ] `start.request` on a HALTED node clears the crash ceiling — accepted as explicit operator override; confirm.
-- **Coordination**: another agent works on the LLM Generator (`backend/generator/`, `backend/llm/`, `generator_routes.py`). This design touches none of those; only shared touchpoint is the API router registration file — keep that diff to 1-2 lines.
+- **Shipped scope**: full Phase 1 MVP, not Option 0. Do not schedule the page, hook or fleet endpoints as missing work.
+- **Implemented default**: `--hold` is OFF; operators opt in when terminal nodes must remain restartable.
+- **Implemented override**: a consumed `start.request` on a HALTED node clears the crash ceiling under D3's state and stop-wins guards.
 - **Not solved here**: supervisor still must be launched manually from a terminal (CLI). Auto-starting it from the API is deferred (ownership rabbit hole).
-- **Legacy singleton lane** (`/start`, `_legacy`) remains a second, differently-owned lane. Unification deferred; the fleet page will show it read-only like `SessionSelector` does.
+- **Legacy singleton lane** (`/start`, `_legacy`) remains a second, differently-owned lane. Unification deferred; fleet controls target supervisor-declared nodes; use `SessionSelector` for the separate singleton lane.

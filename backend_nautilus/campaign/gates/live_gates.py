@@ -1,5 +1,5 @@
 """`APPROVED_FOR_PAPER` gate + `PAPER_PASSED` (`PaperParityGate`) +
-the `TESTNET_PASSED` fail-closed seam (design.md D-5; spec
+the `TESTNET_PASSED` candidate-evidence gate (design.md D-5; spec
 `campaign-gate-contract`).
 
 `APPROVED_FOR_PAPER` MUST be consistent with what
@@ -24,23 +24,14 @@ that documented contract; see its own docstring for the exact artifact
 shapes (verified against real code, not invented) and the honest content-
 bind gap on the live-captured side.
 
-`TESTNET_PASSED`: per the spec ("PAPER_PASSED And TESTNET_PASSED Artifact
-Contracts Are Declared Conservatively, Not Invented"), `TestnetEvidenceGate`
-still refuses UNCONDITIONALLY -- but Task 9.3 corrected WHY (see its
-docstring below): the stale justification was "the artifact contract was
-never audited"; the real, now-verified reason is that the automated
-promotion-blocking signal (`nautilus-testnet-smoke-gate`,
-`pytest -m nautilus_testnet_smoke`) is REPO-LEVEL (proves the dry-run
-`--testnet-exec` path is safely reachable, never a specific candidate's
-real order lifecycle), and the only artifact that records real testnet
-sessions (`logs/mainnet_evidence.json`, built by
-`scripts/derive_mainnet_evidence.py` from `logs/sessions/*/snapshot.json`)
-carries NO strategy/candidate identity at all (verified: its schema is
-`{"sessions": [{"net_pnl_usdt", "ended_at", "mode"}]}` -- no `strategy`
-field, confirmed against `derive_mainnet_evidence.py::_derive_entry` and
-`execution_gate.py::validate_mainnet_evidence`'s own docstring). This is
-deliberate, not a placeholder bug -- see `GateContractNotDefined`'s
-docstring in `errors.py` and design.md's Open Questions.
+`TESTNET_PASSED`: `TestnetEvidenceGate` requires explicit `min_sessions`
+and `max_age_days` policy. Without either it raises `GateContractNotDefined`;
+with policy it evaluates candidate-bound session references and returns
+`PASS` or `INCONCLUSIVE` (see its docstring). The repo-level dry-run smoke
+gate and the legacy `logs/mainnet_evidence.json` aggregate are NOT substitutes
+for candidate evidence: they do not bind a real order lifecycle to the minted
+YAML. Passing this evidence gate does not arm mainnet; execution retains its
+separate manual, fail-closed gate chain.
 
 REGLA DE IMPORTS: `contracts`, `errors`, `gates.base`, `gates.analysis_gates`,
 `gates.backtest_gates` (SOLO la constante `RESULT_CLASS_VALIDATED`,
@@ -865,65 +856,28 @@ class PaperParityGate:
 
 
 class TestnetEvidenceGate:
-    """`TESTNET_PASSED` (Task 9.3, `campaign-governance-layer` -- CORRECTED
-    justification, same conclusion as before: still fail-closed).
+    """Evaluate candidate-bound testnet sessions under explicit policy.
 
-    The spec describes a CANDIDATE semantics (mirroring
-    `validate_mainnet_evidence`'s recency/count filtering over
-    `logs/mainnet_evidence.json`) as something this gate COULD implement
-    once its contract is confirmed. Phase 3's original docstring justified
-    the refusal with "the artifact contract was never audited" -- that
-    justification is now STALE: the contract HAS been audited (this task),
-    and auditing it surfaced the REAL, structural reason this gate must
-    stay fail-closed, which is NOT "nobody looked yet":
+    Both `min_sessions` (>= 1) and `max_age_days` (>= 0) must be supplied.
+    Missing policy raises `GateContractNotDefined`; refusal is not unconditional.
+    `evidence_path` names a JSON object with a `sessions` list of references;
+    `sessions_root` bounds the referenced snapshot paths. Each reference must
+    match the campaign, candidate, strategy and minted YAML hash in `ctx`.
 
-    1. **The automated, promotion-blocking testnet signal is REPO-LEVEL,
-       not per-candidate.** Per `docs/STRATEGY_PROMOTION_WORKFLOW.md`
-       § "Step 4 -- Testnet" (~:611), the CI `nautilus-testnet-smoke-gate`
-       (`pytest -m nautilus_testnet_smoke`) runs the production
-       `--testnet-exec` path under FORCED `TESTNET_EXEC_DRY_RUN=true`. It
-       proves `assert_testnet_safe` passed, `ExecutionGate` was injected
-       with the env values, R02 safety, and R01 checklist emission -- the
-       doc states plainly: "It does NOT exercise real order submission,
-       Nautilus position lifecycle callbacks, or `realized_pnl` from a real
-       close." That evidence is about the REPO's testnet-exec wiring being
-       safely reachable, not about any specific candidate's real trading
-       track record. Deriving a per-candidate verdict from it would repeat
-       exactly the defect a prior Judgment Day round caught in
-       `SmokeGate`, where a repo-wide `gate_status` field (fidelity-gates
-       CI summary) was used to terminally reject individual candidates
-       (see `backtest_gates.py::SmokeGate`'s docstring, "Finding B").
+    Accepted snapshots must be contained under `sessions_root`, match their
+    declared SHA-256 and reference identity/session ID, be `offline` in
+    `testnet` mode with execution enabled and `dry_run=False`, contain a
+    CLOSED trade, and have a non-future `heartbeat_ts` within `max_age_days`.
+    Duplicate session IDs, snapshot paths or hashes cannot satisfy the minimum.
+    Enough distinct accepted sessions yield `PASS`; otherwise `INCONCLUSIVE`.
+    The result records policy and accepted snapshot references for revalidation.
 
-    2. **The only artifact recording REAL testnet sessions carries no
-       per-candidate identity at all.** `logs/mainnet_evidence.json`
-       (built by `scripts/derive_mainnet_evidence.py::_derive_entry` from
-       `logs/sessions/*/snapshot.json`) has the verified schema
-       `{"sessions": [{"session_id", "net_pnl_usdt", "ended_at",
-       "mode"}]}` -- confirmed by reading `_derive_entry`'s return dict AND
-       `backend_nautilus/live/execution_gate.py::validate_mainnet_evidence`'s
-       own docstring ("Expected shape: `{"sessions": [{"net_pnl_usdt":
-       float, "ended_at": str, "mode": "testnet"}, ...]}`"). Neither
-       carries a `strategy` field, let alone a `strategy_yaml_sha256` to
-       content-bind against a minted candidate. This artifact is, by
-       construction, a REPO-WIDE "has this repo had N net-positive testnet
-       sessions recently" aggregate for the SEPARATE mainnet-arming gate
-       (Paso 8) -- not a per-strategy testnet promotion record.
-
-    **What DOES exist and is verified, for a future slice**: the
-    per-session `logs/sessions/<session-id>/snapshot.json` artifact itself
-    DOES carry `strategy` (a `str`), `mode`, and `gate_status`
-    (`enabled`/`dry_run`) -- the same fields `derive_mainnet_evidence.py`
-    already reads before discarding strategy identity when it aggregates
-    into `mainnet_evidence.json`. A future `TESTNET_PASSED` gate COULD in
-    principle scan `logs/sessions/*/snapshot.json` directly, filtered by
-    `strategy == ctx.strategy_name`, instead of the aggregate file. This
-    slice does NOT implement that: no verdict/threshold logic (how many
-    sessions, what recency window, what PnL bar) exists anywhere in real
-    code for a PER-CANDIDATE testnet promotion decision -- inventing one
-    here would be exactly the "invent an artifact shape/threshold you
-    cannot verify against real code" the launch prompt forbids. Flagged
-    explicitly as a real, closeable gap (design.md Open Questions), not
-    silently deferred."""
+    Repo-level `nautilus-testnet-smoke-gate` dry-run evidence is not a real
+    per-candidate order lifecycle. The legacy `logs/mainnet_evidence.json`
+    aggregate also lacks candidate/YAML binding and cannot replace these
+    references. This gate checks evidence, not profitability, and never arms
+    mainnet or bypasses the separate execution gates.
+    """
 
     gate_id = "testnet"
 

@@ -1493,10 +1493,9 @@ class TestApprovedForPaperGate:
 
 
 class TestTestnetSeam:
-    """Task 9.3: `TESTNET_PASSED` stays fail-closed unconditionally (only the
-    JUSTIFICATION in the docstring changed -- behavior is unchanged)."""
+    """Testnet requires policy; valid candidate-bound sessions can pass."""
 
-    def test_testnet_passed_refuses_unconditionally(self):
+    def test_testnet_passed_refuses_without_policy(self):
         with pytest.raises(GateContractNotDefined):
             TestnetEvidenceGate().evaluate(_ctx())
 

@@ -31,16 +31,16 @@ ALCANCE EXPLICITO DE ESTE SLICE (documentado, no oculto):
   `APPROVED_FOR_PAPER`: `advance()`/`resume()` no orquestan `PAPER_PASSED`
   ni `TESTNET_PASSED`, un candidato que llega a `APPROVED_FOR_PAPER` queda
   ahi hasta que un caller de mas alto nivel invoque esos gates por su
-  cuenta. Correccion (judgment-day round 1, GRUPO H -- SUGGESTION,
-  docstring desactualizado): esta linea decia que AMBOS gates de
-  `campaign/gates/live_gates.py` se rehusan INCONDICIONALMENTE via
-  `GateContractNotDefined` -- eso ya solo es cierto para
-  `TestnetEvidenceGate`/`TESTNET_PASSED` (fail-closed permanente, ver su
-  propio docstring). `PaperParityGate`/`PAPER_PASSED` fue AUDITADO e
-  IMPLEMENTADO (Task 9.2) y ya no rehusa incondicionalmente -- tiene
-  logica de veredicto real (`PASS`/`FAIL`/`INCONCLUSIVE`) cuando se lo
-  invoca directamente; este driver simplemente no lo compone dentro de
-  `advance()`/`resume()` todavia.
+  cuenta. Ambos gates tienen evaluacion implementada:
+  `PaperParityGate` devuelve `PASS`/`FAIL`/`INCONCLUSIVE` segun paridad;
+  `TestnetEvidenceGate` devuelve `PASS`/`INCONCLUSIVE` con politica
+  explicita (`min_sessions`, `max_age_days`) y referencias de sesiones
+  ligadas al candidato/YAML. Solo la ausencia de politica dispara
+  `GateContractNotDefined`; no es un rechazo permanente. El despacho
+  del stage testnet pasa `StageInputs.candidate_evidence_path`,
+  `sessions_root`, `testnet_min_sessions` y `testnet_max_age_days` al gate;
+  eso no extiende la escalera automatica de `advance()`/`resume()` ni
+  habilita mainnet.
 - Spawning REAL de subprocess esta implementado para los CLIs VERIFICADOS
   linea-por-linea: `scripts/run_backtest_nautilus.py` (SMOKE queda fuera del
   alcance de `advance()`, pero CRIBADO/REPLAY/OOS comparten el mismo CLI),

@@ -979,13 +979,17 @@ python -m pytest backend/tests/test_depth_hf_recorder.py -v
   parece un error e infla el conteo de `grep Traceback`. **Solución:** capturar el cierre limpio
   del cliente y loguear una sola línea, no el stack.
 
-- **H9 — Puntos ciegos de instrumentación.** (a) **No existe contador de reconexiones/desconexiones
-  WS** en ningún endpoint; solo `reconnect_delay_s` y `connected` — hoy solo se puede derivar
-  contando líneas de log. (b) **No hay `last_success`/`last_error` por poller REST** (OI 60 s,
-  top-traders 5 min, OB depth 30 s); su salud solo se infiere de la edad de freshness. (c)
-  **`forceOrder` (liquidaciones) no tiene tracking de freshness** — es el único stream crítico sin
-  vigilancia de staleness. **Solución:** exponer contadores de reconexión y `last_success`/
-  `last_error` por poller en `/health/hot-path`, y sumar `forceOrder` al `FreshnessTracker`.
+- **H9 — Instrumentación: monitoreo de pollers implementado; otros hallazgos históricos.**
+  El punto (b) de la auditoría original ya está resuelto: `backend/utils/poller_health.py`
+  registra resultados por poller y `GET /api/health/pollers` (`backend/api/routes.py`)
+  expone `oi_tracker_general` (OI 60 s), `top_traders` (5 min) y `ob_depth` (30 s), con
+  contadores, último éxito/error, mensaje de error acotado y fallos consecutivos.
+  La cobertura está probada en `backend/tests/test_poller_health.py`; no incluye el poller
+  OI separado de `backend/engine/open_interest.py` ni reemplaza el tracking de freshness.
+  No hace falta volver a implementar este monitoreo ni buscarlo en `/api/health/hot-path`.
+  Los puntos originales (a), contadores de reconexión/desconexión WS, y (c), freshness de
+  `forceOrder`, son hallazgos históricos separados: este cierre de (b) no certifica su
+  resolución; verificar su estado actual antes de planificar cambios.
 
 > **Contexto de fondo (H1, no es follow-up de código):** la prioridad estructural #1 sigue siendo
 > mover la operativa 24/7 fuera de una laptop con sleep (un VPS/servidor sin suspensión, o prohibir
