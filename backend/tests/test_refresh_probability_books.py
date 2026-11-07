@@ -570,3 +570,133 @@ class TestMainEndToEnd:
         assert all(s["error"] is None for s in payload["studies"])
         assert payload["klines_refresh"]["attempted"] is False
         assert payload["cache_extend"]["attempted"] is False
+
+
+# ── Nightly-task hardening (odd/tasks/spe-daily-refresh-fix.md, S1-S5) ─────
+
+
+class TestRefreshStudyImportFailure:
+    def test_import_failure_is_reported_as_error_never_raised(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """S1: the engine import inside refresh_study must land in result.error
+        (so main logs 'Study X: FAILED'), never escape as an uncaught exception."""
+        import types
+
+        broken = types.ModuleType("backend.probability.runner")  # no build_book attribute
+        monkeypatch.setitem(__import__("sys").modules, "backend.probability.runner", broken)
+
+        result = refresh_mod.refresh_study(
+            "B",
+            date_from="2026-01-01",
+            date_to="2026-01-02",
+            seed=1,
+            symbol="btcusdt",
+            min_n=50,
+            cache_dir=None,
+            data_dir=str(tmp_path / "data"),
+            books_root=tmp_path / "books",
+        )
+        assert result.error is not None
+        assert result.error.startswith("ImportError:")
+        assert result.book_id is None
+
+
+class TestMainNeverDiesSilently:
+    def test_uncaught_exception_is_logged_and_returns_1(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """S2: anything escaping the per-study guard is logged with traceback
+        through the refresh logger and main returns 1 instead of propagating."""
+
+        def boom(*a, **k):
+            raise RuntimeError("synthetic uncaught failure")
+
+        monkeypatch.setattr(refresh_mod, "refresh_study", boom)
+        monkeypatch.setattr(refresh_mod, "_configure_logging", lambda verbose: None)
+        with caplog.at_level("ERROR", logger="refresh_probability_books"):
+            rc = refresh_mod.main(
+                ["--studies", "B", "--window-days", "2", "--no-klines-refresh",
+                 "--books-root", str(tmp_path / "books"), "--data-dir", str(tmp_path / "data")]
+            )
+        assert rc == 1
+        joined = "\n".join(r.getMessage() for r in caplog.records)
+        assert "synthetic uncaught failure" in joined
+        assert any(r.exc_info for r in caplog.records)
+
+    def test_main_runs_from_project_root_regardless_of_start_in(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture
+    ) -> None:
+        """S3: the scheduled task may start in C:\Windows\System32; main
+        must chdir to PROJECT_ROOT before touching the engine."""
+        import os
+
+        monkeypatch.setattr(refresh_mod, "_configure_logging", lambda verbose: None)
+        monkeypatch.chdir(tmp_path)
+        rc = refresh_mod.main(["--studies", "B", "--dry-run"])
+        assert rc == 0
+        assert Path(os.getcwd()).resolve() == Path(refresh_mod.PROJECT_ROOT).resolve()
+        payload = json.loads(capsys.readouterr().out)
+        assert payload["dry_run"] is True
+
+
+class TestKlinesTailWindow:
+    def _run(self, monkeypatch, tmp_path, capsys, extra):
+        from backend.probability import runner as runner_mod
+
+        monkeypatch.setattr(runner_mod, "_load_day_snapshots", lambda *a, **k: [])
+        monkeypatch.setattr(refresh_mod, "_configure_logging", lambda verbose: None)
+        seen: list[list[str]] = []
+
+        def fake_run(cmd, **kwargs):
+            seen.append(list(cmd))
+            return subprocess.CompletedProcess(cmd, returncode=0, stdout="", stderr="")
+
+        monkeypatch.setattr(refresh_mod.subprocess, "run", fake_run)
+        monkeypatch.setattr(
+            refresh_mod, "compute_window", lambda today, window_days, date_from=None: ("2020-01-01", "2026-11-05")
+        )
+        rc = refresh_mod.main(
+            ["--studies", "B", "--from", "2020-01-01",
+             "--books-root", str(tmp_path / "books"), "--data-dir", str(tmp_path / "data"), *extra]
+        )
+        assert rc == 0
+        return seen, json.loads(capsys.readouterr().out)
+
+    def test_default_tail_is_seven_days_while_mining_keeps_full_window(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture
+    ) -> None:
+        """S4: B0 downloads only the last 7 days ending at date_to; the book
+        window is still the full --from range."""
+        seen, payload = self._run(monkeypatch, tmp_path, capsys, [])
+        cmd = seen[0]
+        assert cmd[cmd.index("--from") + 1] == "2026-10-30"
+        assert cmd[cmd.index("--to") + 1] == "2026-11-05"
+        assert payload["date_from"] == "2020-01-01"
+        assert payload["klines_refresh"]["window"] == {"date_from": "2026-10-30", "date_to": "2026-11-05"}
+
+    def test_explicit_tail_days_and_clamp_to_window_start(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture
+    ) -> None:
+        seen, _ = self._run(monkeypatch, tmp_path, capsys, ["--klines-tail-days", "3"])
+        assert seen[0][seen[0].index("--from") + 1] == "2026-11-03"
+        seen, _ = self._run(monkeypatch, tmp_path, capsys, ["--klines-tail-days", "100000"])
+        assert seen[0][seen[0].index("--from") + 1] == "2020-01-01"  # never before the mining window
+
+    def test_rejects_non_positive_tail_days(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(refresh_mod, "_configure_logging", lambda verbose: None)
+        with pytest.raises(SystemExit) as exc:
+            refresh_mod.main(["--studies", "B", "--klines-tail-days", "0", "--dry-run"])
+        assert exc.value.code == 2
+
+
+class TestSettingsEnvFileIsAbsolute:
+    def test_env_file_resolves_to_project_root_independent_of_cwd(self) -> None:
+        """S5: the nightly task starts in an arbitrary directory; Settings
+        must still find <project root>/.env."""
+        from backend import config as config_mod
+
+        env_file = Path(str(config_mod.Settings.model_config["env_file"]))
+        assert env_file.is_absolute()
+        assert env_file.name == ".env"
+        assert env_file.parent.resolve() == Path(refresh_mod.PROJECT_ROOT).resolve()

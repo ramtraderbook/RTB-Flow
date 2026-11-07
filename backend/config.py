@@ -25,7 +25,12 @@ from backend.runtime_limits import (
 class Settings(BaseSettings):
     """Configuración cargada desde variables de entorno o archivo .env."""
 
-    model_config = SettingsConfigDict(env_file=".env")
+    # Absolute path: the SPE nightly task (and any other scheduled process)
+    # may start outside the project root; a relative ".env" was not found
+    # from C:\Windows\System32 and the import died with a ValidationError.
+    model_config = SettingsConfigDict(
+        env_file=os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), ".env")
+    )
 
     binance_api_key: str
     binance_api_secret: str

@@ -513,7 +513,7 @@ python scripts/refresh_probability_books.py --dry-run
 
 **Cadena diaria** (`date_to` siempre = ayer en UTC):
 
-1. **B0 (default, primario)** — refresca la cola de `klines_1m` invocando `scripts/download_history.py --mode fast` como subproceso. Si falla, se loguea como WARNING y **nunca aborta el refresh** — cada study sigue minando con lo que ya haya en disco.
+1. **B0 (default, primario)** — refresca la cola de `klines_1m` invocando `scripts/download_history.py --mode fast` como subproceso, solo sobre los últimos `--klines-tail-days` días (default 7, acotado al inicio de la ventana de minado). Binance solo sirve OI/posiciones netas para ~30 días: con `--from 2020-01-01` el subproceso recorría 2.400 días inútiles y agotaba el timeout cada noche. Si falla, se loguea como WARNING y **nunca aborta el refresh** — cada study sigue minando con lo que ya haya en disco.
 2. **B1 (opcional, solo con `--enrich-flow`)** — extiende el cache tick-exact invocando `scripts/build_cache_nautilus.py --allow-partial`. Si falla, degrada honestamente a la aproximación por klines.
 3. **B2 (fallback ya existente)** — el degrade honesto que cada study ya tiene: sin `klines_1m` para un día → ese día se saltea (`INSUFFICIENT_DATA`).
 4. Cada study se **reconstruye completo y determinista** en el rango, nunca un merge incremental.
@@ -523,6 +523,8 @@ python scripts/refresh_probability_books.py --dry-run
 ```
 schtasks /create /tn "SPE_Refresh_Daily" /tr "C:\Users\ramir\Desktop\RTB-Flow-v1.0\.venv-nautilus\Scripts\python.exe C:\Users\ramir\Desktop\RTB-Flow-v1.0\scripts\refresh_probability_books.py" /sc daily /st 00:15 /ru SYSTEM
 ```
+
+El script hace `os.chdir(PROJECT_ROOT)` al arrancar y `backend.config` resuelve `.env` por ruta absoluta, así que el "Iniciar en" de la tarea ya no importa; igual conviene fijarlo a la raíz del proyecto. Cualquier excepción no capturada (incluido un fallo de import del motor) queda registrada en `logs/spe_daily_refresh.log` y el proceso sale con código 1 — nunca muere en silencio. Verificación de la tarea: `LastTaskResult` = 0 y libros nuevos en `GET /api/research/books` con `data_range` terminando en ayer.
 
 El script **no está wireado al supervisor 24/7** (riesgo más bajo, decisión explícita) — se invoca desde el scheduler del sistema operativo. La build manual (CLI o botón "Books/Build" de la UI) sigue disponible en cualquier momento.
 
