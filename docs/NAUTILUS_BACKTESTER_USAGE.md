@@ -275,8 +275,9 @@ reliably catches the case where the worst price breaches the liquidation
 price and the position survives the bar via no exit path. Two residual
 intrabar-ordering cases it cannot fully resolve — a TP filling right after a
 liquidation-level breach ("TP-escape"), and a same-bar entry dipping through
-and recovering — are disclosed via the `breach_but_escaped` counter in the
-run report, not silently dropped.
+and recovering — can contribute to the `breach_but_escaped` counter when an
+eligible snapshot exists. That counter is best-effort disclosure, not complete
+intrabar coverage. See [when to improve the model](LIQUIDATION_MODEL_TRIAGE.md).
 
 Key report fields:
 
@@ -285,10 +286,14 @@ Key report fields:
   depletion `liquidated` flag (a cross liquidation leaves residual account
   equity above zero, so `liquidated` can stay `False` even with
   `liquidation_halts > 0`).
-- `breach_but_escaped` (metrics.json + printed report) — bars where the
-  worst price breached the liquidation price but the halt did not fire
-  (TP/SL/condition exit escaped it, an in-flight exit stood the check down,
-  or the entry-bar restriction declined). Metric-only, no ledger effect.
+- `breach_but_escaped` (metrics.json + printed report) — observed bars where an
+  available pre-exit `on_bar` liquidation snapshot was breached by the bar range,
+  but the halt did not fire. It is metric-only, with no ledger effect. **Zero is
+  not proof that no intrabar liquidation was missed**: a position already closed
+  before snapshot capture can leave no snapshot. A positive count is not proof of
+  a missed liquidation either (for example, a pre-entry extreme or an earlier
+  protective exit). Audit event order rather than using this count alone to
+  accept/reject strategies or adjust PnL.
 - `liquidation_modeled` — `True` when the halt path was actually enabled for
   a native run (was previously hardcoded `False`).
 
