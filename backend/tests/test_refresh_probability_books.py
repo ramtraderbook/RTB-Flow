@@ -11,7 +11,10 @@ real `.venv-nautilus` subprocess is ever spawned by this test file.
 """
 from __future__ import annotations
 
+import ast
 import json
+import logging
+import os
 import subprocess
 from datetime import date
 from pathlib import Path
@@ -21,8 +24,23 @@ import pytest
 import scripts.refresh_probability_books as refresh_mod
 from backend.probability import book_store
 from backend.probability.calendar import date_str_to_day_start_ms
-from backend.probability.studies import registry as studies_registry
 import backend.probability.studies  # noqa: F401 — registers all shipped studies
+
+
+@pytest.fixture(autouse=True)
+def isolated_refresh_root(tmp_path, monkeypatch):
+    """Keep refresh cwd and logging inside this test's private temporary root."""
+    root = tmp_path / "root"
+    root.mkdir()
+    monkeypatch.chdir(root)
+    monkeypatch.setattr(refresh_mod, "PROJECT_ROOT", str(root))
+    monkeypatch.setattr(refresh_mod, "_LOG_PATH", root / "logs" / "refresh.log")
+    original_handlers = list(logging.getLogger().handlers)
+    yield
+    for handler in list(logging.getLogger().handlers):
+        if handler not in original_handlers:
+            logging.getLogger().removeHandler(handler)
+            handler.close()
 
 
 # ── Window math (yesterday UTC boundary) ────────────────────────────────────
@@ -73,22 +91,18 @@ class TestComputeWindow:
 
 
 class TestParseStudiesArg:
-    def test_all_returns_every_registered_study_sorted(self) -> None:
+    def test_all_returns_legacy_studies_sorted(self) -> None:
         assert refresh_mod.parse_studies_arg("all") == ["A", "B", "C", "D", "E", "F"]
 
     def test_all_is_case_insensitive_and_default_on_blank(self) -> None:
-        assert refresh_mod.parse_studies_arg("ALL") == studies_registry_ids()
-        assert refresh_mod.parse_studies_arg("") == studies_registry_ids()
+        assert refresh_mod.parse_studies_arg("ALL") == ["A", "B", "C", "D", "E", "F"]
+        assert refresh_mod.parse_studies_arg("") == ["A", "B", "C", "D", "E", "F"]
 
     def test_single_study(self) -> None:
         assert refresh_mod.parse_studies_arg("B") == ["B"]
 
     def test_comma_list_stripped_and_uppercased(self) -> None:
         assert refresh_mod.parse_studies_arg("a, c,d") == ["A", "C", "D"]
-
-
-def studies_registry_ids() -> list[str]:
-    return [s.id for s in studies_registry.list_studies()]
 
 
 # ── B0 klines refresh (Batch 8 NEW DEFAULT primary): success / failure /
@@ -627,7 +641,7 @@ class TestMainNeverDiesSilently:
     def test_main_runs_from_project_root_regardless_of_start_in(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture
     ) -> None:
-        """S3: the scheduled task may start in C:\Windows\System32; main
+        r"""S3: the scheduled task may start in C:\Windows\System32; main
         must chdir to PROJECT_ROOT before touching the engine."""
         import os
 
@@ -691,12 +705,20 @@ class TestKlinesTailWindow:
 
 
 class TestSettingsEnvFileIsAbsolute:
-    def test_env_file_resolves_to_project_root_independent_of_cwd(self) -> None:
-        """S5: the nightly task starts in an arbitrary directory; Settings
-        must still find <project root>/.env."""
-        from backend import config as config_mod
-
-        env_file = Path(str(config_mod.Settings.model_config["env_file"]))
+    def test_env_file_resolves_to_project_root_independent_of_cwd(self, tmp_path, monkeypatch) -> None:
+        """Evaluate only the Settings path expression against a synthetic module path."""
+        source = Path(__file__).resolve().parents[1] / "config.py"
+        tree = ast.parse(source.read_text(encoding="utf-8"))
+        settings = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "Settings")
+        assignment = next(n for n in settings.body if isinstance(n, ast.Assign)
+                          and any(isinstance(t, ast.Name) and t.id == "model_config" for t in n.targets))
+        expression = next(k.value for k in assignment.value.keywords if k.arg == "env_file")
+        fake_module = tmp_path / "project" / "backend" / "config.py"
+        start = tmp_path / "start"
+        start.mkdir()
+        monkeypatch.chdir(start)
+        env_file = Path(eval(compile(ast.Expression(expression), str(source), "eval"),
+                             {"os": os, "__file__": str(fake_module)}))
         assert env_file.is_absolute()
         assert env_file.name == ".env"
-        assert env_file.parent.resolve() == Path(refresh_mod.PROJECT_ROOT).resolve()
+        assert env_file.parent == tmp_path / "project"

@@ -1,7 +1,8 @@
 # Session VA direction (opt-in)
 
-Study G is an opt-in research surface, not scheduled or connected to signals.
-Study B and its cohorts remain unchanged.
+Study G is an opt-in research surface, not connected to signals. Study B and
+its cohorts remain unchanged. Daily refresh defaults and `--studies all`
+exclude G; request `--studies G` or `--studies B,G` explicitly to include it.
 
 `daily_evidence(date=..., prior_snapshots=..., snapshots=...)` accepts UTC dates
 and existing snapshot pairs. It resolves the last prior-day profile with the
@@ -62,7 +63,7 @@ observations are counted but excluded from those respective denominators.
 
 Build explicitly with `scripts/build_probability_book.py --study G` and the
 usual required `--from` / `--to` dates and optional source, data and books
-paths. It is not part of the default daily refresh. The book adds `session_va`
+paths. The book adds `session_va`
 to the Probability Book envelope. Its `provenance` records source,
 `nearest_midpoints_v1`, profile input quality and close-stamped five-minute
 OHLC quality. The envelope carries study version, symbol, range, deterministic
@@ -72,7 +73,15 @@ fall back to klines, and klines+flow may mix sources. These labels do not
 certify individual days as tick-exact. A prior profile without a final UTC
 boundary is unavailable, except for the existing VP-only cache fallback.
 
-A first live sample collected midday is not the UTC open. This unit does not
-add live discovery or a bounded public projection. Research book routes and
-`book_store.load_book` can retrieve a built book; a future public adapter must
-explicitly handle the new field and snapshot-size limit.
+A first live sample collected midday is not the UTC open; the current zone
+must remain unknown without genuine opening evidence. The in-process research
+API accepts G: `GET /api/research/books/latest?study_id=G` returns the full
+book object, including `book_id`, `session_va` and `disclaimer`, not an index
+envelope. It selects the most recently built book without a freshness gate;
+consumers must inspect `data_range` and provenance. Missing books return 404.
+`GET /api/research/books/{book_id}` returns the same book plus `pagination`,
+with only `cells` paginated (default 50); `session_va` remains complete.
+Neither response needs a filesystem path. Unknown study IDs with no book return
+404; missing `study_id` returns 422. A future public adapter must explicitly
+bound the raw response separately from the 65,536-byte public snapshot limit:
+yearly detail can grow, and no maximum raw book size is guaranteed here.

@@ -125,9 +125,8 @@ def compute_window(
 
 
 def parse_studies_arg(value: str) -> list[str]:
-    """`"all"` (default, case-insensitive) -> every registered `study_id`,
-    stable-sorted. Otherwise a comma-separated list, whitespace-stripped and
-    upper-cased (`"a, c,d"` -> `["A", "C", "D"]`)."""
+    """`"all"` selects registered studies except opt-in G, stable-sorted.
+    Otherwise parse a comma-separated, upper-cased list (including G)."""
     value = (value or "").strip()
     if not value or value.lower() == "all":
         # Side-effect import registers every shipped study (mirrors
@@ -135,7 +134,7 @@ def parse_studies_arg(value: str) -> list[str]:
         import backend.probability.studies  # noqa: F401
         from backend.probability.studies import registry as studies_registry
 
-        return [s.id for s in studies_registry.list_studies()]
+        return [s.id for s in studies_registry.list_studies() if s.id != "G"]
     return [s.strip().upper() for s in value.split(",") if s.strip()]
 
 
@@ -378,7 +377,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument(
         "--studies",
         default="all",
-        help='"all" (default) or a comma-separated list of study_ids, e.g. "B" or "A,C,D".',
+        help='"all" (default, excludes opt-in G) or a comma-separated list, e.g. "B,G".',
     )
     p.add_argument(
         "--window-days",
