@@ -30,3 +30,31 @@ existing aggregation's `n`, `status`, and Wilson outcome schema; under `min_n`
 probability and confidence bounds are null. Yearly counts and cells are
 reported without an invented stability score. Provenance of supplied snapshots
 must be retained by the caller; this pure function does not infer their source.
+
+## Post-touch study
+
+`post_touch_evidence(day)` takes `DailyEvidence | None`, returning `None` for
+missing context or `PostTouchEvidence(date, zone, reach, follow_up, closes)`.
+All opening zones, including below/above, are retained. Reach is `reached`,
+`none`, or `missing`; follow-up is `vah`, `val`, `none`, `ambiguous`, `missing`,
+or `not_reached`. Five-minute OHLC must be finite, positive and internally
+consistent. Duplicate stamps invalidate the day. Continuity is necessary for
+ordering and a negative result; a valid positive reach remains observable after
+a gap, but its follow-up order is missing. Same-bar ordering is ambiguous except when the
+session opens exactly at VPOC and only one extreme is reached in that bar.
+
+`closes` maps each independently observed reached extreme to `beyond`, `inside`,
+`opposite`, or `missing`. The UTC closing bar must be present and valid; an
+inside close includes both VA boundaries. A gap does not invalidate a separately
+observed extreme or genuine UTC close, but it cannot establish ordering. An
+outside opening does not itself touch the nearer VA extreme unless a valid bar
+actually includes that level.
+
+`build_post_touch_study(evidence, min_n=50)` returns `min_n`, requested and
+missing-context `counts`, `denominators`, and `zones`. Every zone contains
+`reach`, `follow_up`, `close` (by extreme), and `years` with the same groups.
+Each group has `counts` and Wilson `cells`; absent cells mean no known sample.
+Reach cells use known reach/no-reach; follow-up cells use known outcomes after
+reach; close cells use known closes after that extreme. Missing and ambiguous
+observations are counted but excluded from those respective denominators. The
+caller must attach provenance; there is no stability score or book integration.

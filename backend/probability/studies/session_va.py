@@ -4,8 +4,49 @@ from __future__ import annotations
 from collections import Counter
 from typing import Any
 
-from backend.probability.events.session_va import DailyEvidence
+from backend.probability.events.session_va import DailyEvidence, PostTouchEvidence
 from backend.probability.stats.aggregation import aggregate_boolean_cells
+
+
+def _outcome_group(values: list[str], outcomes: tuple[str, ...], min_n: int,
+                   filters: dict[str, str]) -> dict[str, Any]:
+    counts = Counter(values)
+    known = [value for value in values if value in outcomes]
+    records = [(filters, {key: value == key for key in outcomes}, {}, {}) for value in known]
+    cells = aggregate_boolean_cells(records, outcome_keys=outcomes, min_n=min_n)
+    return {'counts': {'eligible': len(values), **{key: counts[key] for key in (*outcomes, 'missing', 'ambiguous')}},
+            'cells': {cell.filters['outcome_key']: cell.to_dict() for cell in cells}}
+
+
+def _post_group(days: list[PostTouchEvidence], min_n: int, zone: str) -> dict[str, Any]:
+    filters = {'zone': zone}
+    return {
+        'reach': _outcome_group([day.reach for day in days], ('reached', 'none'), min_n, filters),
+        'follow_up': _outcome_group([day.follow_up for day in days if day.reach == 'reached'],
+                                    ('vah', 'val', 'none'), min_n, filters),
+        'close': {side: _outcome_group([day.closes[side] for day in days if side in day.closes],
+                                       ('beyond', 'inside', 'opposite'), min_n,
+                                       {'zone': zone, 'extreme': side})
+                  for side in ('vah', 'val')},
+    }
+
+
+def build_post_touch_study(evidence: list[PostTouchEvidence | None], *, min_n: int = 50) -> dict[str, Any]:
+    """Aggregate separately conditioned reach, follow-up and close cells."""
+    if min_n < 1:
+        raise ValueError('min_n must be positive')
+    days = [day for day in evidence if day is not None]
+    zones = {}
+    for zone in ('below', 'val', 'vpoc', 'vah', 'above'):
+        selected = [day for day in days if day.zone == zone]
+        group = _post_group(selected, min_n, zone)
+        group['years'] = {year: _post_group([day for day in selected if day.date[:4] == year], min_n, zone)
+                          for year in sorted({day.date[:4] for day in selected})}
+        zones[zone] = group
+    return {'min_n': min_n, 'counts': {'requested': len(evidence),
+            'missing_context': len(evidence) - len(days)},
+            'denominators': {'reach': 'known_reach', 'follow_up': 'known_follow_up_after_reach',
+                             'close': 'known_close_after_reached_extreme'}, 'zones': zones}
 
 
 def _counts(days: list[DailyEvidence]) -> dict[str, int]:
