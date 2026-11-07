@@ -537,6 +537,14 @@ Rules:
 
 **Speedup vs fresh replay**: cache batch (1×1d) = 0.71s vs fresh Nautilus replay with `--max-ticks=10000` = 5.85s → **8.2× speedup** at limited tick count (includes ~3-4s subprocess startup).  Full-day fresh replay processes ~500K-2M ticks; the practical speedup for screening is substantially higher.
 
+#### Item 6 status: partially measured, still pending
+
+A separate serial preliminary run of 100 strategies × 2 days measured a **12,89 s
+median** with executable simulated orders. It does not replace the historical table
+above or establish a 100×30 result. The audited context lacks 28 compatible cache days;
+stable acceptance targets remain pending. The earlier 90 s estimate is not a measured
+monthly result or a validated SLA. See [measurement, profile and limits](PERFORMANCE_BENCHMARK_STATUS.md).
+
 #### Notes on amortization
 
 - The 1×1d cell is the worst case: single strategy, single day, cold cache.  Fixed costs (YAML load, context build, cache I/O) dominate.
