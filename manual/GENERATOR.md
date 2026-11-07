@@ -218,7 +218,9 @@ Cada estrategia generada se ejecuta en el backtester con los parámetros configu
 - Rango de fechas (date_from, date_to)
 - Capital inicial, apalancamiento, fees, slippage
 
-Luego se evalúa contra los filtros de fitness.
+Luego se calculan las métricas de fitness como diagnóstico. En la ruta SCREENING,
+la elegibilidad final la decide la evidencia de señales y calidad de evaluación,
+no esos filtros económicos (ver §6.0).
 
 ---
 
@@ -386,9 +388,28 @@ class GeneratorConfig:
 
 ## 6. Filtros de Fitness
 
-Después de generar una estrategia, Cribado produce métricas aproximadas. El **FitnessEngine**
-aplica filtros para marcar si una estrategia "pasa" o "falla", pero ni esos filtros ni el
-fitness establecen edge: no se deben usar para rankear o promover finalistas sin Replay fresco.
+Después de generar una estrategia, Cribado produce métricas aproximadas. El
+`FitnessEvaluator` calcula filtros y un score **económicos de diagnóstico**; ese resultado
+intermedio no es la decisión final de SCREENING ni demuestra edge.
+
+### 6.0 Decisión final de SCREENING
+
+El worker aplica `_apply_eval_integrity()` y después `_apply_screening_authority()`:
+esta última función sustituye `passes_filters` por la elegibilidad de la evidencia y
+pone `fitness_score=0.0`. Exige validez y soporte de indicadores, clase SCREENING,
+evaluación limpia, cobertura positiva y señales de entrada positivas; no exige PnL,
+PF, WR ni el mínimo económico de trades para ese pase.
+
+La shortlist dedicada usa `rank_screening_candidates()`: cobertura y señales, con
+identidad estable y manejo de diversidad, **no ganancias aproximadas**. El endpoint
+legado `/llm/runs/{run_id}/top` no es esa shortlist: ordena el campo fitness que el
+worker deja en cero para SCREENING.
+
+Por eso, **quitar filtros económicos de la selección actual no es un pendiente**:
+la recomendación inicial confundió el diagnóstico con la autoridad final. Esta
+separación ya existía en el código auditado; no fue un cambio de la auditoría.
+Ver [corrección y evidencia](../docs/SCREENING_SELECTION_AUDIT.md). Los finalistas
+siguen necesitando Replay Nautilus fresco y los gates de promoción correspondientes.
 
 ### 6.1 Métricas evaluadas
 
@@ -400,7 +421,7 @@ fitness establecen edge: no se deben usar para rankear o promover finalistas sin
 | **Total Trades** | Número de operaciones | ≥ 10 (default del filtro; 30+ es más robusto) |
 | **Consecutive Losses** | Máxima racha de pérdidas | < 15 |
 | **Avg Trade PnL** | PnL promedio por trade | > $0 (breakeven mínimo) |
-| **Stagnation** | % del período sin nuevo high | < 30% |
+| **Stagnation** | % de puntos de la curva de capital sin nuevo máximo | < 30% |
 
 ### 6.2 Cálculo de fitness score
 
@@ -434,11 +455,12 @@ es aproximado y no califica estrategias ni justifica ordenar o promover finalist
 
 ### 6.3 Filtros eliminatorios
 
-**Los 8 filtros son binarios (pass/fail).** No hay filtros "soft" que penalicen el score:
-cada filtro que no se cumple agrega una entrada a `filter_failures` y marca
-`passes_filters=False`. El `fitness_score` se calcula por separado (§6.2) y NO se ve
-afectado por los filtros — un score alto con `passes_filters=False` sigue siendo rechazado
-para promoción (`FitnessEvaluator._check_filters`, `backend/generator/fitness.py`):
+**Los 8 filtros del evaluador económico son binarios (pass/fail).** Cada fallo agrega
+una entrada a `filter_failures` y marca `passes_filters=False` en ese resultado
+intermedio. El score se calcula por separado (§6.2), con el piso por muestra insuficiente
+allí descrito. En SCREENING el worker sustituye después ese pase y score según §6.0;
+no interpretar estos filtros diagnósticos como rechazo final de Cribado ni como gates
+suficientes de promoción (`FitnessEvaluator._check_filters`, `backend/generator/fitness.py`):
 
 ```
 Filtros eliminatorios (cualquiera que falle → passes_filters=False)

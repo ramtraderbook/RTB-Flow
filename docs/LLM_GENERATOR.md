@@ -107,11 +107,22 @@ Por cada iteración:
     └── Si reintento exitoso: re-valida sintácticamente antes de aceptar
 7c. _detect_fire_rate_antipatterns(yaml_dict)   → rechaza setups de alta frecuencia/sin ancla causal
 8.  _apply_position_size_override(yaml_dict)    → inyecta sizing desde run_config
-9.  BacktestReplay.run(bt_config)               → metrics, equity_curve, trades
-10. FitnessEvaluator.evaluate(...)              → fitness_score, passed, failures
+9.  Nautilus batch worker (Cribado)              → métricas, cobertura, señales
+10. FitnessEvaluator.evaluate(...)              → diagnóstico económico
+    _apply_eval_integrity + _apply_screening_authority → pase SCREENING, score=0
 11. GeneratorStorage.save_llm_iteration(...)    → persiste en SQLite
 12. _emit_activity(step, ...)                   → eventos WS por paso
 ```
+
+> **Autoridad de selección en SCREENING:** el worker sustituye el pase/score
+> económico por elegibilidad de señales y calidad de evaluación. La shortlist
+> dedicada prioriza cobertura y señales, con identidad estable y diversidad;
+> no usa PnL/PF/WR aproximados. Los filtros financieros descritos más abajo son
+> cálculos diagnósticos, no la decisión final de este carril. El endpoint legado
+> `/llm/runs/{run_id}/top` no es esa shortlist y ordena los scores que el worker
+> deja en cero. La propuesta de quitar filtros económicos de la selección actual
+> quedó retirada por diagnóstico inicial incorrecto, no como tarea pendiente.
+> Ver [corrección del hallazgo y evidencia](SCREENING_SELECTION_AUDIT.md).
 
 ### Límite de confianza del strategy brief
 
