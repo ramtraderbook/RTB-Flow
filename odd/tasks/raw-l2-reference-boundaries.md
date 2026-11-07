@@ -9,10 +9,11 @@ Preserve recorded data, ordinary changes, and existing trust/arming restrictions
 
 ## Tasks
 - T1 [done] S1 — inline: explicit optional snapshot boundary and fail-closed raw actor resets, public regressions and docs; commit 0773f8b. Risk: item 3 (shared raw-data serialization/consumers).
-- T2 [done] S1-S3 — inline: infer checkpoint discontinuities without changing point/grid reconstruction, propagate boundaries across replay chunks, mark live REST replacements; commit pending. Risk: item 3 (shared loader and live feed).
+- T2 [done] S1-S3 — inline: infer checkpoint discontinuities without changing point/grid reconstruction, propagate boundaries across replay chunks, mark live REST replacements; commit bcbe5117a61f8675e60e0cf424548de4569e6984. Risk: item 3 (shared loader and live feed).
 - T3 [blocked] S1-S3 — inline checks and independent verification if compatible; differential ordinary behavior, determinism, docs and closure; commit pending.
 
 ## Log
+- Final ASSESS T2: native medium, escalated high/item3, reviewDue=false/reviewDueReason=under_budget, independentVerifier=true, RDD off. Commits 0773f8b + bcbe511 hold source work; final diff reported 397 authored lines. No independent review, full-suite run, push or merge claimed.
 - Final self-check job49: 276 PASS, 34 NumPy/pandas warnings plus existing pytest-asyncio configuration warning, 8.94s. Includes the required backend determinism tests, real native bus explicit-reseed/gap variants, raw actors, producer chunks/daily seam and ordinary point/grid reconstruction. T3 blocked on compatible independent verification and decision about unrun full-repository suite; no native RDD lifecycle started.
 - Evidence T1: 16 behavioral/interface RED cases, 1 ordinary-withdrawal PASS; GREEN 17/17. Actor suite job46: 196 PASS, 4 existing NumPy/pandas warnings plus pytest-asyncio configuration warning. ASSESS escalated item 3: native unassessable due untracked files; RDD off; independent verification required at feature closure, not supplied by self-tests.
 - L1 User: "si" (authorization to the correction proposal quoted in S1).
