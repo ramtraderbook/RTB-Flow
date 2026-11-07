@@ -20,10 +20,27 @@ are family labels, not permission to use arbitrary keys or timeframe suffixes.
 
 All seven remain **SCREENING-only and non-promotable**. They require fresh Replay
 Nautilus with raw L2 history; Cribado rejects them before reading cache. The
-canonical 27-actor fallback and existing bucketed/Layering behavior are unchanged.
+canonical 27-actor fallback and ordinary bucketed/Layering behavior are unchanged.
 No new CLI flag, cache schema or execution model is introduced. The existing
 Replay invocation in [the usage guide](NAUTILUS_BACKTESTER_USAGE.md) applies;
 never add `--use-nautilus-cache` for these indicators.
+
+## Reference replacements are not market withdrawals
+
+`RawL2Snapshot.reseed` is optional metadata (default `False`), separate from
+sequence `gap` and missing-seed `no_data`. A producer must mark a replacement
+before consumers compare it with the preceding book. The seven temporal raw
+actors clear history and publish unknown values on that sample; the next valid
+sample seeds, and the following valid sample can publish again. Malformed flags
+fail closed. Ordinary unmarked changes retain their existing classifications.
+Layering clears its temporal block history before its publish throttle; its
+existing neutral degradation values are preserved, rather than stale blocks.
+
+This does not rewrite recorder parquet, alter thresholds or authorize live
+trading. The consumer regression is `test_raw_l2_reference_boundaries.py`;
+producer wiring and verification are tracked in
+[`raw-l2-reference-boundaries.md`](../odd/tasks/raw-l2-reference-boundaries.md).
+Old serialized dictionaries without the field retain `reseed=False`.
 
 ## Verified boundary
 

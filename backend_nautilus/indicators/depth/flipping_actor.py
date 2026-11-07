@@ -48,9 +48,9 @@ class FlippingActor(Actor):
         if not isinstance(data, RawL2Snapshot) or data.instrument_id != self._instrument_id:
             return
         try:
-            if not isinstance(data.gap, bool) or not isinstance(data.no_data, bool):
+            if not all(isinstance(flag, bool) for flag in (data.gap, data.no_data, data.reseed)):
                 raise ValueError('invalid snapshot flags')
-            if data.gap or data.no_data:
+            if data.gap or data.no_data or data.reseed:
                 self._reset()
                 return
             bids = _book(data.bid_prices, data.bid_qtys)

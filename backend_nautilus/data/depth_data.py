@@ -117,6 +117,8 @@ class RawL2Snapshot(Data):
     ask_qtys: list[float]
     gap: bool
     no_data: bool
+    # Frontera de referencia, no una retirada de liquidez ni un gap de IDs.
+    reseed: bool = False
 
     _schema = pa.schema(
         {
@@ -127,6 +129,7 @@ class RawL2Snapshot(Data):
             "ask_qtys": pa.list_(pa.float64()),
             "gap": pa.bool_(),
             "no_data": pa.bool_(),
+            "reseed": pa.bool_(),
             "type": pa.string(),
             "ts_event": pa.int64(),
             "ts_init": pa.int64(),

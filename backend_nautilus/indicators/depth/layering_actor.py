@@ -229,8 +229,15 @@ class LayeringActor(Actor):
         if not isinstance(data, RawL2Snapshot):
             return
 
-        # Sim-time throttle — nunca wall-clock (fidelity CORE, CLAUDE.md).
+        # Una frontera nunca se oculta por el throttle ni conserva bloques viejos.
         now_s = data.ts_event / 1e9
+        if data.reseed is not False:
+            self._block_history.clear()
+            self._last_publish_s = float('-inf')
+            self._calculate_and_publish(now_s, {}, {})
+            return
+
+        # Sim-time throttle — nunca wall-clock (fidelity CORE, CLAUDE.md).
         if now_s - self._last_publish_s < DEPTH_INDICATOR_THROTTLE_S:
             return
         self._last_publish_s = now_s

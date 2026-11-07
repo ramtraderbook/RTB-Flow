@@ -43,15 +43,15 @@ class LTHTActor(Actor):
         if not isinstance(data, RawL2Snapshot) or data.instrument_id != self._instrument_id:
             return
         try:
-            if not isinstance(data.gap, bool) or not isinstance(data.no_data, bool):
+            if not all(isinstance(flag, bool) for flag in (data.gap, data.no_data, data.reseed)):
                 raise ValueError('invalid snapshot flags')
-            if data.gap or data.no_data:
+            if data.gap or data.no_data or data.reseed:
                 bids, asks = {}, {}
             else:
                 bids = _book(data.bid_prices, data.bid_qtys)
                 asks = _book(data.ask_prices, data.ask_qtys)
             result = self._tracker.update(data.ts_event / 1_000_000, bids, asks,
-                                          gap=data.gap, no_data=data.no_data)
+                                          gap=data.gap or data.reseed, no_data=data.no_data)
         except (TypeError, ValueError, OverflowError):
             self._tracker.reset()
             self._publish({})

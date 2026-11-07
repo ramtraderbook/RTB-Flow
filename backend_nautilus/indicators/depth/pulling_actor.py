@@ -74,16 +74,16 @@ class PullingActor(Actor):
             return
         with self._lock:
             try:
-                if not isinstance(data.gap, bool) or not isinstance(data.no_data, bool):
+                if not all(isinstance(flag, bool) for flag in (data.gap, data.no_data, data.reseed)):
                     raise ValueError('invalid snapshot flags')
-                if data.gap or data.no_data:
+                if data.gap or data.no_data or data.reseed:
                     bids, asks = {}, {}
                 else:
                     bids = _book(data.bid_prices, data.bid_qtys)
                     asks = _book(data.ask_prices, data.ask_qtys)
                 result = self._tracker.process_snapshot(
                     data.ts_event / 1_000_000, bids, asks,
-                    gap=data.gap, no_data=data.no_data,
+                    gap=data.gap or data.reseed, no_data=data.no_data,
                 )
                 price = (max(bids) + min(asks)) / 2 if result.status in ('seed', 'ready') else None
                 self._detector.update(result, price=price)
