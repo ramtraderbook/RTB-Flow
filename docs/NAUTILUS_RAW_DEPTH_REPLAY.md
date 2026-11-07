@@ -42,6 +42,24 @@ producer wiring and verification are tracked in
 [`raw-l2-reference-boundaries.md`](../odd/tasks/raw-l2-reference-boundaries.md).
 Old serialized dictionaries without the field retain `reseed=False`.
 
+Replay compares adjacent checkpoints through their recorded update IDs. A book
+that cannot be derived exactly, including incomplete/unknown continuity, marks
+the first delivered sample crossing that boundary. Same-millisecond diffs newer
+than the checkpoint are excluded from that comparison. The sample cursor spans
+loader chunks and days. A new daily iterator checks the preceding grid instant
+using checkpoint lookback, so a midnight replacement is not lost. With no prior
+reference, the initial sample simply seeds. This is an opt-in
+continuity check: ordinary point/grid reconstruction and its `gap` stay intact.
+The separate live state machine marks the first delivered diff after replacing
+an already-delivered book; reconnect does not erase that obligation, and stale
+diffs do not consume it. No network session is started by this change.
+
+An unmarked external producer still cannot communicate its resets automatically.
+Historical data without enough identity are handled conservatively; this does
+not establish the historical cause, exchange truth, fills or promotion readiness.
+The loader edit changes Cribado's code hash; existing cache files are not edited
+or rebuilt. Rebuild remains an explicit operator action after migrations.
+
 ## Verified boundary
 
 `test_raw_depth_native_delivery.py` drives the actual `BacktestEngine`, builder,
@@ -49,6 +67,8 @@ custom-data wrapper, subscriptions and callbacks. Acquisition alone is replaced
 with 17 synthetic snapshots and two trades. Whole-sequence and 1-/3-snapshot
 streaming chunks produce identical public registry observations, including
 execution attribution, positive detections, gap/no-data/reseed and stop reset.
+The boundary case now runs both sequence-gap and explicit-reference-replacement
+variants through the native bus, each at whole/1/3-snapshot chunk sizes.
 The `YAMLSignalStrategy` is constructed but not registered in that delivery test.
 This is **not** an archive-capture audit, strategy-PnL test, calibrated book/queue
 model, or proof of empirical live/replay parity.

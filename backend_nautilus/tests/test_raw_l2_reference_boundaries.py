@@ -80,5 +80,8 @@ def test_layering_boundary_is_not_hidden_by_publish_throttle():
     fresh_registry = RegistryAdapter()
     fresh = LayeringActor(fresh_registry, ID)
     fresh.on_data(snapshot(1100, gap=True))
-    for key in ('layering_signal', 'layering_dynamic_active', 'layering_bid_active'):
+    for key in ('layering_signal', 'layering_dynamic_active', 'layering_static_bid',
+                'layering_static_ask', 'layering_static_bid_levels', 'layering_static_ask_levels',
+                'layering_static_bid_qty', 'layering_static_ask_qty', 'layering_dynamic_side',
+                'layering_dynamic_direction', 'layering_dynamic_moves'):
         assert registry.get(key) == fresh_registry.get(key)

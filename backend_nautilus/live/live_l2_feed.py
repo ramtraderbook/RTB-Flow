@@ -127,6 +127,8 @@ class LiveL2BookReconstructor:
 
     def __init__(self, instrument_id: Any) -> None:
         self._instrument_id = instrument_id
+        self._has_emitted = False
+        self._pending_reseed = False
         self._bids: dict[float, float] = {}
         self._asks: dict[float, float] = {}
         self._synced = False
@@ -162,6 +164,7 @@ class LiveL2BookReconstructor:
         Clears the desync latch (fix #1) — a fresh snapshot is a genuine
         re-seed, exactly like crossing into the next checkpoint on the
         backtest rail."""
+        self._pending_reseed = self._has_emitted
         self._bids = {float(p): float(q) for p, q in bids.items() if float(q) > 0}
         self._asks = {float(p): float(q) for p, q in asks.items() if float(q) > 0}
         self._last_update_id = int(last_update_id)
@@ -235,6 +238,9 @@ class LiveL2BookReconstructor:
             # returned below with `gap=True` — never silently dropped.
             self._synced = False
 
+        reseed = self._pending_reseed
+        self._pending_reseed = False
+        self._has_emitted = True
         ts_ns = int(ts_ms) * 1_000_000
         bid_prices = sorted(self._bids.keys(), reverse=True)
         ask_prices = sorted(self._asks.keys())
@@ -246,6 +252,7 @@ class LiveL2BookReconstructor:
             ask_qtys=[self._asks[p] for p in ask_prices],
             gap=gap,
             no_data=False,
+            reseed=reseed,
             ts_event=ts_ns,
             ts_init=ts_ns,
         )

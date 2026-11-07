@@ -257,8 +257,9 @@ class DataLoader:
         Cross-importa `DepthL2Reconstructor`
         (`backend/recorder/depth_l2_reconstructor.py`) — ÚNICO punto de
         import cruzado hacia el motor Legacy en este pilot (design D3): el
-        reconstructor es puro/determinístico, sin wall-clock en su lógica,
-        y no se modifica ni un carácter acá.
+        reconstructor es puro/determinístico, sin wall-clock en su lógica.
+        Su chequeo opt-in de continuidad agrega metadata reseed sin cambiar
+        precios, cantidades ni los flags existentes de la reconstrucción.
 
         Por cada día del rango se recorre en sub-ventanas de
         `_RAW_L2_SUB_WINDOW_MS` (20 min). Cada sub-ventana llama
@@ -302,6 +303,7 @@ class DataLoader:
         instrument = make_instrument()
         dates = self._date_range(date_from, date_to)
         reconstructor = DepthL2Reconstructor(data_dir=self.data_dir, symbol=symbol)
+        previous_sample_ts = None
 
         for date_str in dates:
             day_start_ms = self._day_start_ms(date_str)
@@ -313,7 +315,11 @@ class DataLoader:
                 sample_ts = window_start
                 while sample_ts < window_end:
                     book = reconstructor.reconstruct_book_at(sample_ts)
-                    yield self._raw_l2_snapshot_from_book(book, instrument, RawL2Snapshot)
+                    sample = self._raw_l2_snapshot_from_book(book, instrument, RawL2Snapshot)
+                    previous = previous_sample_ts if previous_sample_ts is not None else sample_ts - interval
+                    sample.reseed = reconstructor.has_reference_boundary(previous, sample_ts)
+                    previous_sample_ts = sample_ts
+                    yield sample
                     sample_ts += interval
                 window_start = window_end
 

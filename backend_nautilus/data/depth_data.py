@@ -101,6 +101,9 @@ class RawL2Snapshot(Data):
             fabrica un book vacío silencioso como si fuera "book real
             vacío"). DISTINTO de `gap` — spec "no seed checkpoint is
             distinguishable from a mid-stream gap".
+        reseed: True si cambió la referencia del libro. Invalida comparaciones
+            temporales aunque los IDs del stream sigan continuos. Default False
+            para productores/diccionarios anteriores; no altera el parquet raw.
 
     `ts_event`/`ts_init` los provee el decorador `@customdataclass` — no se
     redeclaran acá (mismo patrón que `BucketedDepthSnapshot`).

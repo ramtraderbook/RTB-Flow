@@ -2,6 +2,8 @@
 from copy import deepcopy
 from decimal import Decimal
 
+import pytest
+
 from nautilus_trader.backtest.engine import BacktestEngine, BacktestEngineConfig
 from nautilus_trader.common.actor import Actor
 from nautilus_trader.common.config import LoggingConfig
@@ -49,7 +51,7 @@ class RegistryProbe(Actor):
         self.unsubscribe_data(DataType(RawL2Snapshot), instrument_id=self.instrument_id)
 
 
-def run_native(tmp_path, monkeypatch, chunk_size):
+def run_native(tmp_path, monkeypatch, chunk_size, boundary_flag='gap'):
     instrument = make_instrument()
     registry = RegistryAdapter()
     plan = plan_for_strategies([_strategy(
@@ -76,11 +78,14 @@ def run_native(tmp_path, monkeypatch, chunk_size):
         for actor in [*actors, probe]:
             engine.add_actor(actor)
         def book(ms, bid=100, ask=200, ask_qty=10, bid_qty=10, **flags):
-            return snapshot(BASE_MS + ms, bids=((bid, bid_qty),), asks=((ask, ask_qty),),
-                            instrument=instrument.id, **flags)
+            reseed = flags.pop('reseed', False)
+            result = snapshot(BASE_MS + ms, bids=((bid, bid_qty),), asks=((ask, ask_qty),),
+                              instrument=instrument.id, **flags)
+            result.reseed = reseed
+            return result
         samples = [
             book(1000), book(1100, ask_qty=7), book(1200, ask_qty=0.5),
-            book(1300, gap=True), book(1400), book(1500, ask_qty=1),
+            book(1300, **{boundary_flag: True}), book(1400), book(1500, ask_qty=1),
             book(1600, bid=200, ask=300), book(601600, bid=200, ask=300),
             book(602000, no_data=True), book(602100), book(602200),
             book(602300, bid_qty=10.1), book(602400, bid_qty=9.1),
@@ -124,10 +129,11 @@ def run_native(tmp_path, monkeypatch, chunk_size):
         engine.dispose()
 
 
-def test_native_delivery_execution_gap_reseed_and_chunk_determinism(tmp_path, monkeypatch):
-    baseline = run_native(tmp_path, monkeypatch, 100)
-    assert baseline == run_native(tmp_path, monkeypatch, 1)
-    assert baseline == run_native(tmp_path, monkeypatch, 3)
+@pytest.mark.parametrize('boundary_flag', ['gap', 'reseed'])
+def test_native_delivery_execution_gap_reseed_and_chunk_determinism(tmp_path, monkeypatch, boundary_flag):
+    baseline = run_native(tmp_path, monkeypatch, 100, boundary_flag)
+    assert baseline == run_native(tmp_path, monkeypatch, 1, boundary_flag)
+    assert baseline == run_native(tmp_path, monkeypatch, 3, boundary_flag)
     values = [row for _, row in baseline]
     for index in (0, 3, 4, 8, 9, 14, 15):
         assert {key: values[index][key] for key in KEYS} == dict.fromkeys(KEYS)

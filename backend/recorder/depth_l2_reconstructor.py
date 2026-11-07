@@ -147,6 +147,7 @@ class DepthL2Reconstructor:
         # timestamps de checkpoints (para bisect) y de diffs (para bisect).
         self._ckpt_ts: list[int] = []
         self._diff_ts: list[int] = []
+        self._reference_changes: dict[int, bool] = {}
 
     # ── Rutas ──────────────────────────────────────────────────────────────
 
@@ -245,6 +246,7 @@ class DepthL2Reconstructor:
         )
 
         self._diffs = diffs
+        self._reference_changes.clear()
         self._checkpoints = checkpoints
         self._ckpt_ts = [c["ts"] for c in checkpoints]
         self._diff_ts = [d["ts"] for d in diffs]
@@ -419,6 +421,45 @@ class DepthL2Reconstructor:
         # bisect_right sobre ts ordenados: primer índice con ts > target.
         idx = bisect.bisect_right(self._ckpt_ts, target_ts_ms) - 1
         return idx
+
+    def has_reference_boundary(self, start_ts_ms: int, end_ts_ms: int) -> bool:
+        """Detecta referencias discontinuas en (start, end], sin alterar el book.
+
+        Opt-in para consumidores temporales. Una foto que no puede derivarse
+        de la anterior mediante diffs completos corta la comparación, cualquiera
+        sea la causa. No atribuye REST ni inventa cancelaciones del mercado.
+        """
+        if end_ts_ms <= start_ts_ms:
+            return False
+        first = self._seed_checkpoint_index(start_ts_ms)
+        last = self._seed_checkpoint_index(end_ts_ms)
+        if first == last:
+            return False
+        if first < 0:
+            return False  # Primera referencia: no hay book previo para comparar.
+        for index in range(first + 1, last + 1):
+            if index not in self._reference_changes:
+                self._reference_changes[index] = self._checkpoint_reference_changed(index)
+            if self._reference_changes[index]:
+                return True
+        return False
+
+    def _checkpoint_reference_changed(self, index: int) -> bool:
+        previous, current = self._checkpoints[index - 1:index + 1]
+        last_u = previous["last_u"]
+        if last_u < 0 or current["last_u"] < last_u:
+            return True  # Sin identidad suficiente, no probar continuidad.
+        bids, asks = dict(previous["bids"]), dict(previous["asks"])
+        for diff in self._iter_applicable_diffs(previous, current["ts"]):
+            # Un diff posterior al checkpoint puede compartir su milisegundo.
+            if diff["u"] > current["last_u"]:
+                continue
+            if diff["pu"] != last_u:
+                return True
+            self._apply_diff(bids, asks, diff)
+            last_u = diff["u"]
+        return (last_u != current["last_u"]
+                or bids != current["bids"] or asks != current["asks"])
 
     def reconstruct_book_at(self, target_ts_ms: int) -> dict:
         """Reconstruye el book en `target_ts_ms`.
