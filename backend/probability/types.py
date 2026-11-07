@@ -14,7 +14,10 @@ types from a loaded JSON book — needed for round-trip fidelity in
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from backend.probability.session_va_book import SessionVAStats
 
 from backend.probability.stats.descriptives import Descriptives
 
@@ -197,9 +200,10 @@ class ProbabilityBook:
     cells: list[Cell]
     global_notes: list[str] = field(default_factory=list)
     live_prior_day_vp: PriorDayVP | None = None
+    session_va: SessionVAStats | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload = {
             "book_id": self.book_id,
             "study_id": self.study_id,
             "study_version": self.study_version,
@@ -216,10 +220,17 @@ class ProbabilityBook:
                 self.live_prior_day_vp.to_dict() if self.live_prior_day_vp is not None else None
             ),
         }
+        if self.session_va is not None:
+            payload["session_va"] = self.session_va.to_dict()
+        return payload
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "ProbabilityBook":
+        from backend.probability.session_va_book import SessionVAStats
+
         live_vp_data = data.get("live_prior_day_vp")
+        if ("session_va" in data) != (data.get("study_id") == "G"):
+            raise ValueError("session_va is required only for study G")
         return cls(
             book_id=data["book_id"],
             study_id=data["study_id"],
@@ -234,6 +245,7 @@ class ProbabilityBook:
             cells=[Cell.from_dict(c) for c in data["cells"]],
             global_notes=list(data.get("global_notes", [])),
             live_prior_day_vp=PriorDayVP.from_dict(live_vp_data) if live_vp_data else None,
+            session_va=SessionVAStats.from_dict(data["session_va"]) if "session_va" in data else None,
         )
 
 

@@ -200,6 +200,12 @@ _STUDY_HASHED_FILES: dict[str, tuple[Path, ...]] = {
     "F": (
         _RUNNER_FILE, _SPECS_FILE, _AGGREGATION_FILE, _PKG_DIR / "studies" / "seasonal.py",
     ),
+    "G": (
+        _RUNNER_FILE, _DETECTOR_FILE, _AGGREGATION_FILE, _KLINES_SPINE_FILE,
+        _VP_FEATURE_FILE, _PKG_DIR / "events" / "session_va.py",
+        _PKG_DIR / "studies" / "session_va.py", _PKG_DIR / "session_va_book.py",
+        _PKG_DIR / "stats" / "proportion.py", _PKG_DIR / "types.py",
+    ),
 }
 
 _FEATURE_KEYS_B = (
@@ -225,6 +231,7 @@ _STUDY_FEATURE_KEYS: dict[str, tuple[str, ...]] = {
     "D": _FEATURE_KEYS_OHLC_ONLY,
     "E": _FEATURE_KEYS_OHLC_ONLY,
     "F": _FEATURE_KEYS_KLINES,
+    "G": tuple(k for k in _FEATURE_KEYS_B if k not in ('volume_5m_zscore', 'delta_history_5m')),
 }
 
 
@@ -1221,6 +1228,59 @@ _SOURCE_HONESTY_NOTES: dict[str, str] = {
 }
 
 
+def _build_session_va_book(*, study: Any, date_from: str, date_to: str, symbol: str,
+                           cache_dir: Path | None, data_dir: str, min_n: int,
+                           config: CalendarConfig, source: str) -> ProbabilityBook:
+    from backend.probability.events.session_va import daily_evidence, post_touch_evidence
+    from backend.probability.session_va_book import SessionVAStats
+    from backend.probability.studies.session_va import build_direction_study, build_post_touch_study
+
+    evidence = []
+    for day in _date_range(date_from, date_to):
+        prior = _resolve_d_minus_1_snapshots(_prior_date(day), symbol=symbol, cache_dir=cache_dir,
+                                              data_dir=data_dir, source=source)
+        snapshots = _resolve_day_snapshots(day, symbol=symbol, cache_dir=cache_dir,
+                                           data_dir=data_dir, source=source)
+        # A partial prior day must never masquerade as its finalized profile.
+        # The existing cache fallback represents its resolved VP at end-1ms.
+        boundary = date_str_to_day_start_ms(day)
+        fallback = (source == SOURCE_CACHE and len(prior) == 1 and prior[0][0] == boundary - 1
+                    and set(prior[0][1]) == {'vah_1D', 'val_1D', 'vpoc_1D'})
+        if prior and max(ts for ts, _ in prior) != boundary and not fallback:
+            prior = []
+        evidence.append(daily_evidence(date=day, prior_snapshots=prior, snapshots=snapshots))
+    detail = SessionVAStats(
+        provenance={
+            'source': source, 'method': 'nearest_midpoints_v1',
+            'profile_inputs': {'klines': 'klines_typical_price_approximation',
+                               'cache': 'cache_or_klines_fallback',
+                               'klines+flow': 'klines_with_optional_cache'}[source],
+            'timeframe_quality': '5m_ohlc_close_stamped_intrabar_order_unknown',
+        },
+        direction=build_direction_study(evidence, min_n=min_n),
+        post_touch=build_post_touch_study([post_touch_evidence(day) for day in evidence], min_n=min_n),
+    )
+    live_vp = _resolve_live_prior_day_vp(date_to, symbol=symbol, cache_dir=cache_dir,
+                                         data_dir=data_dir, source=source)
+    code_hash = _compute_code_hash('G', config, source)
+    feature_hash = _compute_feature_hash('G', source)
+    data_range = f'{date_from}_{date_to}'
+    # The standard cell fingerprint cannot represent detailed yearly counts.
+    # Include the complete serialized detail and VP to protect immutability.
+    fingerprint = hashlib.sha256(json.dumps(
+        {'detail': detail.to_dict(), 'vp': live_vp.to_dict() if live_vp else None},
+        sort_keys=True, separators=(',', ':'), allow_nan=False,
+    ).encode()).hexdigest()[:8]
+    return ProbabilityBook(
+        book_id=f'G__{data_range}__{code_hash[:8]}__{fingerprint}', study_id='G',
+        study_version=study.version, symbol=symbol.upper(), built_at=f'{date_to}T23:59:59+00:00',
+        data_range=data_range, code_hash=code_hash, feature_hash=feature_hash,
+        calendar_config=config.to_dict(), min_n=min_n, cells=[],
+        global_notes=[_SOURCE_HONESTY_NOTES[source]], live_prior_day_vp=live_vp,
+        session_va=detail,
+    )
+
+
 def build_book(
     *,
     study_id: str,
@@ -1271,6 +1331,14 @@ def build_book(
             f"build_book: unknown study_id={study_id!r} — is it registered "
             "(backend.probability.studies.__init__ imports every shipped "
             "study module for its registration side effect)?"
+        )
+
+    if study_id == 'G':
+        klines_spine.clear_memo()
+        return _build_session_va_book(
+            study=study, date_from=date_from, date_to=date_to, symbol=symbol,
+            cache_dir=cache_dir, data_dir=data_dir, min_n=min_n,
+            config=calendar_config or CalendarConfig(), source=source,
         )
 
     miner = _STUDY_MINERS.get(study_id)

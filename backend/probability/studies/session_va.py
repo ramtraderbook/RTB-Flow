@@ -6,6 +6,16 @@ from typing import Any
 
 from backend.probability.events.session_va import DailyEvidence, PostTouchEvidence
 from backend.probability.stats.aggregation import aggregate_boolean_cells
+from backend.probability.studies.registry import register_study
+from backend.probability.types import StudyDefinition
+
+register_study(StudyDefinition(
+    id='G', family='G', version='1.0.0',
+    description='Prior VA nearest opening zone, first extreme and post-touch outcomes.',
+    required_features=('prior_day_vp', 'ohlcv_5m'),
+    strata=('zone', 'year'),
+    no_lookahead_rules=('finalized prior UTC day', 'same-bar order is unknown'),
+))
 
 
 def _outcome_group(values: list[str], outcomes: tuple[str, ...], min_n: int,

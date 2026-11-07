@@ -1,7 +1,7 @@
 # Session VA direction (opt-in)
 
-This standalone research surface is not registered, scheduled, or connected to
-existing books. Study B and its cohorts remain unchanged.
+Study G is an opt-in research surface, not scheduled or connected to signals.
+Study B and its cohorts remain unchanged.
 
 `daily_evidence(date=..., prior_snapshots=..., snapshots=...)` accepts UTC dates
 and existing snapshot pairs. It resolves the last prior-day profile with the
@@ -56,5 +56,23 @@ missing-context `counts`, `denominators`, and `zones`. Every zone contains
 Each group has `counts` and Wilson `cells`; absent cells mean no known sample.
 Reach cells use known reach/no-reach; follow-up cells use known outcomes after
 reach; close cells use known closes after that extreme. Missing and ambiguous
-observations are counted but excluded from those respective denominators. The
-caller must attach provenance; there is no stability score or book integration.
+observations are counted but excluded from those respective denominators.
+
+## Opt-in book
+
+Build explicitly with `scripts/build_probability_book.py --study G` and the
+usual required `--from` / `--to` dates and optional source, data and books
+paths. It is not part of the default daily refresh. The book adds `session_va`
+to the Probability Book envelope. Its `provenance` records source,
+`nearest_midpoints_v1`, profile input quality and close-stamped five-minute
+OHLC quality. The envelope carries study version, symbol, range, deterministic
+built-at, code and feature hashes. Its data fingerprint covers the full detail
+and prior VP. Klines VP uses a typical-price approximation; cache mode may
+fall back to klines, and klines+flow may mix sources. These labels do not
+certify individual days as tick-exact. A prior profile without a final UTC
+boundary is unavailable, except for the existing VP-only cache fallback.
+
+A first live sample collected midday is not the UTC open. This unit does not
+add live discovery or a bounded public projection. Research book routes and
+`book_store.load_book` can retrieve a built book; a future public adapter must
+explicitly handle the new field and snapshot-size limit.

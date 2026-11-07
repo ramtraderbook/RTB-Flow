@@ -18,3 +18,4 @@ from backend.probability.studies import initial_balance as _initial_balance  # n
 from backend.probability.studies import gap as _gap  # noqa: F401
 from backend.probability.studies import volatility_regime as _volatility_regime  # noqa: F401
 from backend.probability.studies import seasonal as _seasonal  # noqa: F401
+from backend.probability.studies import session_va as _session_va  # noqa: F401
