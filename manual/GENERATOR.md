@@ -453,6 +453,11 @@ No intervienen `win_rate` ni `log(total_trades)`. Los cuatro componentes se pond
 **Interpretación:** el score describe la fórmula sobre las métricas disponibles; en Cribado
 es aproximado y no califica estrategias ni justifica ordenar o promover finalistas.
 
+La mezcla de bases al proporcionar métricas nativas quedó [retirada como pendiente
+operativo del Replay actual](../docs/REPLAY_FITNESS_COST_BASIS.md), no corregida como
+fórmula. Su limitación matemática permanece documentada; reabrir antes de habilitar
+ese compuesto para comparar o aprobar finalistas.
+
 ### 6.3 Filtros eliminatorios
 
 **Los 8 filtros del evaluador económico son binarios (pass/fail).** Cada fallo agrega

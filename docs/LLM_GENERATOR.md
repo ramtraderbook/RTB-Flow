@@ -132,6 +132,13 @@ En runs request-aware, el `StrategyIntent` sellado conserva el brief completo pa
 
 El texto del brief nunca es una fuente de configuración. El system prompt, el catálogo filtrado, el validador sintáctico/semántico, los budgets y las reglas de promoción siguen siendo impuestos por el backend. Por lo tanto, una instrucción incluida en el brief no puede habilitar indicadores no soportados, ampliar el presupuesto ni promover una estrategia.
 
+> **Alcance del ítem 2:** retirado como pendiente operativo de clasificación o
+> promoción de Replay en el flujo actual verificado. El compuesto de
+> `FitnessEvaluator` no es un criterio de esos gates; la mezcla de bases descrita
+> abajo sigue siendo una limitación real de diagnóstico. No usarla como fitness
+> nativo plenamente ajustado. Reabrir si se introduce ese uso decisorio; ver
+> [comprobación y disposición](REPLAY_FITNESS_COST_BASIS.md).
+
 > **Haircut-aware ranking (fill-fidelity R4):** `FitnessEvaluator.evaluate()`
 > (`backend/generator/fitness.py`) and the iterator's persisted metrics
 > (`backend/generator/llm_designer/iterator.py`) now prefer the

@@ -380,22 +380,30 @@ in `metrics.json`:
 
 **Who consumes the haircut-adjusted keys today:**
 
-- The **LLM Generator**'s fitness scoring (`backend/generator/fitness.py`) and iterator
-  persistence (`backend/generator/llm_designer/iterator.py`) now prefer
+- The shared **Generator evaluator** (`backend/generator/fitness.py`) and iterator
+  persistence (`backend/generator/llm_designer/iterator.py`) prefer
   `profit_factor_haircut`/`sharpe_ratio_haircut`/`sortino_ratio_haircut`/`total_pnl_haircut`
-  over their raw counterparts, with automatic fallback to raw when the `_haircut` keys are
-  absent (Cribado/compat runs never emit them). This closes the previous "Generator ranking is
-  partly cost-blind" gap for the PF/net-profit/sharpe/sortino terms of the composite fitness
-  score.
+  when supplied, falling back to raw when absent. This is a metric-mapping capability,
+  not evidence that current Fresh Replay finalists are ranked by that composite.
+  The inspected production evaluator call is in Cribado (which emits no `_haircut`
+  keys); its worker replaces financial pass/score with SCREENING evidence and zero score.
 - **Familia A robustness** (bootstrap/Monte Carlo/DSR/PBO/what-if — see "Familia A" below)
   consumes every trade's PnL net of `haircut_cost_usdt` via a single accessor
   (`returns.adjusted_pnl_net`), so bootstrap CIs, Monte Carlo ruin probability, and DSR/PBO are
   now haircut-aware too.
 
+> **Operational disposition of item 2:** withdrawn as a current Replay-selection or
+> promotion blocker after tracing its actual callers. The mixed-basis diagnostic
+> limitation remains; do not present it as a fully haircut-adjusted finalist score.
+> Reopen before introducing that decisory use. This does not remove other economic
+> gates or the separate WFO ratio-metric caveat. See
+> [cost-basis verification and scope](REPLAY_FITNESS_COST_BASIS.md).
+
 **DECLARED RESIDUAL (both consumers, intentional, bounded but OPTIMISTIC — corrected fill-fidelity R4):**
-any term derived from the **equity curve** itself — drawdown, stagnation score, and the
-Calmar-ratio denominator in the Generator's composite fitness score (45%+ of that composite's
-weight) — stays computed on the RAW (non-haircut) equity curve. Synthesizing a haircut-adjusted
+the **equity-curve** inputs — drawdown, stagnation score, and the return/DD denominator
+in the Generator composite — stay RAW (non-haircut). The return/DD term has 30% weight;
+anti-stagnation and anti-drawdown have 25% and 20%, respectively. This does not make the
+whole score cost-consistent. Synthesizing a haircut-adjusted
 equity curve was re-evaluated in fill-fidelity R4 and not implemented (the per-trade haircut cost
 and the native ledger's equity snapshots don't align cleanly — a single trade with a TP1 partial
 can produce more than one equity snapshot — without risking a wrong drawdown figure), so it
