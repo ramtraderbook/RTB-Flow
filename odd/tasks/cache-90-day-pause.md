@@ -1,6 +1,6 @@
 # Cache batches with an explicit90-day pause
 Prepare operator-controlled batches; do not execute a market replay/cache build in this task.
-Branch: feat/cache-90-day-pause; base31fa6bd; delivery: local work unit, publication blocked on authenticated remote proof; Risk:item3(shared CLI/status orchestration).
+Branch: feat/cache-90-day-pause; base31fa6bd; delivery explicitly authorized without cache execution, pending fresh remote proof; Risk:item3(shared CLI/status orchestration).
 
 ## Specs
 - S1: User: "si y luego resuelve el problema de hacerlo cada 90 dias"
@@ -9,13 +9,14 @@ Branch: feat/cache-90-day-pause; base31fa6bd; delivery: local work unit, publica
 - S4: Previously accepted execution boundary: "Originales preservados. **Sin build.**"
 - S5: User continuation: "si veridicador. aun no cacheo"
 - S6: User continuation: "si autorizo"
+- S7: User delivery approval: "si"
 
 ## Tasks
-- T1 [blocked] S1-S2 — parent: confirm authenticated remote publication status, preserving both local preparation commits and newer master work; waits for human-provided authenticated refs/access without private-material inspection; commit: pending.
+- T1 [in_progress] S1-S2,S7 — parent: refresh authenticated remote refs, publish this branch, merge safely preserving current master, then delete only feat/cache-90-day-pause after remote ancestry proof. Preserve data/evidence/other worktrees; no cache, force push or credential inspection; commit: pending delivery.
 - T2 [done] S1-S4 — inline: main RED has five missing-flag assertion failures and one legacy PASS; negative-boundary attempt had a helper TypeError, not behavioral RED; commit: 166ac1d.
 - T3 [done] S1-S4 — inline: opt-in pause/first warmup, matching provenance, help and usage docs; parent GREEN-3: 58 PASS, no real build; commit: 166ac1d.
 - T4 [done] S1-S6 — independent verifier 58 PASS/0 FAIL/0 ERROR/0 SKIP plus public help; parent help spot-check matched exactly. Four-lens native review approved and exact acknowledgement burned authority; code commit: 166ac1d, reviewed committed slice: 31fa6bd..5d4808f.
-- T5 [done] S1-S6 — parent: preserve both zero-probe attempts and successful proof/receipt, record four non-blocking advisories and annual/publication limits. No real cache/replay/build/push/merge; code commit: 166ac1d, reviewed head: 5d4808f. Later tracking-only closure is passive documentation, not retroactively approved source.
+- T5 [pending] S1-S7 — parent: preserve all verification/preparation evidence and record actual delivery/branch-cleanup outcomes after T1. No cache/data cleanup or annual certification; code commit: 166ac1d, reviewed head: 5d4808f. Tracking-only updates remain passive documentation, not retroactively approved source.
 
 ## Log
 - L1 User request verbatim: "si y luego resuelve el problema de hacerlo cada 90 dias"
@@ -42,3 +43,4 @@ Branch: feat/cache-90-day-pause; base31fa6bd; delivery: local work unit, publica
 - L22 Fresh ASSESS required native review of the bounded 331-line/four-path committed slice. INSPECT's managed_assets_outdated continuation was executed exactly (sync --agent pi, 26 managed global files; no private contents inspected), then fresh INSPECT/host-resolved consent created review-3143d00f8518c84a. One rejected wrapper-array transport performed no mutation; fresh STATUS plus exact serialized slots produced the four-run forecast, relayed before acknowledgement. Four frozen-tree reviewers prepared/submitted once; last event approved, no blockers or correction transition. No product correction or additional tests applied.
 - L23 Fresh bound STATUS offered exact acknowledgement; acknowledge-approved returned native-approved-acknowledgement-completed, authority burned, consumed revision sha256:ead1daaa7af76d3db3e78eb1186dda287e25b329158c012453f2a3812fb33e65 for target sha256:33330b2fe40e3d8226731e8d6c2a50a42da8f80c9b47b8d484f7bfdb4344994d. No STATUS after burn. Exact envelope: results/cache_90_day_pause/native_approved_acknowledgement.json. Review remains informational; delivery follows ordinary repository policy, not this receipt.
 - L24 Four WARNING/informational advisories remain separate later work: R2-shadowed-warmup-before-from, R2-warmup-default-literal, R3-missing-boundary-coverage, R3-pending-count-ignores-later-valid-markers. See native_nonblocking_advisories.md under the same evidence root; none reopens this approved review. Full suite/typecheck/build, real builders/replay/parity/benchmark, annual feeds and authenticated publication were not executed by this bounded verification. S1-S6 are met for orchestration only; T1 and L8 source-readiness limits remain, and no actual cache build is authorized.
+- L25 User delivery approval verbatim: "si", answering "¿Querés que complete ahora push, merge y limpieza únicamente de nuestra rama, preservando datos y evidencias y sin iniciar cacheo?". This authorizes ordinary publication/merge and deletion only of our completed branch, not other worktrees/preparation branches/data/evidence, force operations, credential inspection, or cache execution. Initial Git clean at dcbd79f; master002751d and cachedorigin/master40f79f5 are not fresh remote proof. Refresh normal configured authentication without exposing secrets; stop if authentication/guards deny or merge ownership/hash surface is uncertain. No delivery mutation executed at this transition.
