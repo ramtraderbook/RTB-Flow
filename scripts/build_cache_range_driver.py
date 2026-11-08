@@ -98,6 +98,13 @@ class RangeUnalignedError(RuntimeError):
 # ── arg parsing ───────────────────────────────────────────────────────────────
 
 
+def _nonnegative_days(value: str) -> int:
+    days = int(value)
+    if days < 0:
+        raise argparse.ArgumentTypeError("must be >= 0")
+    return days
+
+
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(
         description="Range-by-range driver for build_cache_nautilus.py",
@@ -137,6 +144,14 @@ def parse_args() -> argparse.Namespace:
         type=int,
         default=60,  # ADR-0012 — matches build_cache_nautilus.py default
         help="Passed through to build_cache_nautilus.py --warmup-days.",
+    )
+    p.add_argument(
+        "--warmup-before-from", type=_nonnegative_days, default=0,
+        help="Warmup days before the first range (default: 0); continuations use --warmup-days.",
+    )
+    p.add_argument(
+        "--pause-after-range", action="store_true",
+        help="Stop after one uncached range attempt; rerun the same command to advance past valid completed ranges.",
     )
     p.add_argument(
         "--workers",
@@ -582,6 +597,12 @@ def _fold_chunk_report(
 # ── child build ───────────────────────────────────────────────────────────────
 
 
+def _warmup_before_range(args: argparse.Namespace, is_continuation: bool) -> int:
+    if is_continuation:
+        return max(0, getattr(args, "warmup_days", 60))
+    return getattr(args, "warmup_before_from", 0)
+
+
 def _run_child_build(
     range_from: str, range_to: str, args: argparse.Namespace, *, is_continuation: bool = False
 ) -> int:
@@ -593,8 +614,8 @@ def _run_child_build(
             INTERIOR boundary of the OVERALL requested span — a direct
             contiguous CLI build spanning the whole range would reach it
             WARM (with the configured warmup-days prefix), never cold. Only
-            the FIRST sub-range's chunk 0 is a true edge of the requested
-            span and must stay cold. When True (and warmup_days > 0), pass
+            the FIRST sub-range defaults to cold unless the operator supplies
+            --warmup-before-from explicitly. When True (and warmup_days > 0), pass
             ``--warmup-before-from <warmup_days>`` so the child's chunk 0
             seeds warm instead of cold. This matches a direct contiguous
             build byte-for-byte when ``range_days`` is a multiple of
@@ -621,8 +642,9 @@ def _run_child_build(
         "--warmup-days", str(warmup_days),
         "--workers", str(getattr(args, "workers", 4)),
     ]
-    if is_continuation and warmup_days > 0:
-        cmd.extend(["--warmup-before-from", str(warmup_days)])
+    prefix = _warmup_before_range(args, is_continuation)
+    if prefix > 0:
+        cmd.extend(["--warmup-before-from", str(prefix)])
     if getattr(args, "force", False):
         cmd.append("--force")
     if getattr(args, "verbose", False):
@@ -749,11 +771,16 @@ def run_driver(
     verify_parity: bool = False,
     verify_parity_strategies: list[str] | None = None,
     allow_vacuous: bool = False,
+    warmup_before_from: int = 0,
+    pause_after_range: bool = False,
 ) -> dict[str, Any]:
     """Programmatic entry point for the range driver (used by tests + main()).
 
     Returns a summary dict with keys:
-        ranges_total, ranges_skipped, ranges_built, ranges_failed
+        ranges_total, ranges_skipped, ranges_built, ranges_failed.
+        Pause mode additionally returns paused and ranges_pending (not yet
+        verified complete during this invocation). Valid skips do not consume
+        the one-new-attempt allowance; a failed attempt still exits as failure.
 
     Raises:
         RangeUnalignedError: WU4 (CR-6) — when range_days is not evenly
@@ -761,6 +788,8 @@ def run_driver(
             HERE (not only in main()) so any direct programmatic caller gets
             the same fail-loud guarantee before any chunk build starts.
     """
+    if warmup_before_from < 0:
+        raise ValueError("warmup_before_from must be >= 0")
     _validate_range_alignment(
         range_days=range_days, chunk_days=chunk_days, allow_unaligned=allow_unaligned
     )
@@ -786,6 +815,8 @@ def run_driver(
         verify_parity=verify_parity,
         verify_parity_strategies=verify_parity_strategies,
         allow_vacuous=allow_vacuous,
+        warmup_before_from=warmup_before_from,
+        pause_after_range=pause_after_range,
     )
 
     context = resolve_nautilus_cache_context(
@@ -818,11 +849,14 @@ def run_driver(
             "reports_missing": 0,
         },
     }
+    if pause_after_range:
+        status.update(paused=False, ranges_pending=len(ranges))
     _write_status(cache_dir, status)
 
     ranges_skipped = 0
     ranges_built = 0
     ranges_failed = 0
+    paused = False
 
     for i, (range_from, range_to) in enumerate(ranges):
         range_label = f"{range_from} -> {range_to}"
@@ -834,7 +868,7 @@ def run_driver(
         # by the skip-check AND the marker write below so they can never
         # disagree on what provenance this sub-range was (or will be) built
         # under.
-        warmup_before_from = args.warmup_days if (i > 0 and args.warmup_days > 0) else 0
+        warmup_before_from = _warmup_before_range(args, i > 0)
 
         # ── Skip check ────────────────────────────────────────────────────────
         mpath = _marker_path(cache_dir, range_from, range_to)
@@ -857,6 +891,8 @@ def run_driver(
                     print(f"\n[Range {i+1}/{len(ranges)}] {range_label} — SKIPPED (done-marker valid)")
                 ranges_skipped += 1
                 status["chunks_done"] = ranges_skipped + ranges_built
+                if pause_after_range:
+                    status["ranges_pending"] = len(ranges) - status["chunks_done"]
                 status["last_progress_utc"] = datetime.now(timezone.utc).isoformat()
                 _write_status(cache_dir, status)
                 continue
@@ -890,6 +926,8 @@ def run_driver(
             status["last_error"] = err
             status["last_progress_utc"] = datetime.now(timezone.utc).isoformat()
             _write_status(cache_dir, status)
+            if pause_after_range:
+                break
             continue
 
         # ── Verify gate ───────────────────────────────────────────────────────
@@ -906,6 +944,8 @@ def run_driver(
             status["last_error"] = gate_error
             status["last_progress_utc"] = datetime.now(timezone.utc).isoformat()
             _write_status(cache_dir, status)
+            if pause_after_range:
+                break
             continue
 
         # ── Write done-marker ─────────────────────────────────────────────────
@@ -935,25 +975,35 @@ def run_driver(
 
         ranges_built += 1
         status["chunks_done"] = ranges_skipped + ranges_built
+        if pause_after_range:
+            status["ranges_pending"] = len(ranges) - status["chunks_done"]
         status["days_cached"] = status["days_cached"] + marker_data["days_cached"]
         status["last_error"] = None
         status["last_progress_utc"] = datetime.now(timezone.utc).isoformat()
         _write_status(cache_dir, status)
+        if pause_after_range and i < len(ranges) - 1:
+            paused = True
+            break
 
     # ── Final status ──────────────────────────────────────────────────────────
     all_done = ranges_failed == 0
-    status["phase"] = "done" if all_done else "failed"
+    status["phase"] = "paused" if paused else "done" if all_done else "failed"
+    if pause_after_range:
+        status.update(paused=paused, ranges_pending=len(ranges) - ranges_skipped - ranges_built)
     status["chunks_done"] = ranges_skipped + ranges_built
     status["current_range"] = None
     status["last_progress_utc"] = datetime.now(timezone.utc).isoformat()
     _write_status(cache_dir, status)
 
-    return {
+    summary = {
         "ranges_total": len(ranges),
         "ranges_skipped": ranges_skipped,
         "ranges_built": ranges_built,
         "ranges_failed": ranges_failed,
     }
+    if pause_after_range:
+        summary.update(paused=paused, ranges_pending=len(ranges) - ranges_skipped - ranges_built)
+    return summary
 
 
 # ── CLI entry point ───────────────────────────────────────────────────────────
@@ -1032,16 +1082,25 @@ def main() -> None:
         verify_parity=args.verify_parity,
         verify_parity_strategies=args.verify_parity_strategies,
         allow_vacuous=args.allow_vacuous,
+        warmup_before_from=getattr(args, "warmup_before_from", 0),
+        pause_after_range=getattr(args, "pause_after_range", False),
     )
     elapsed = time.monotonic() - t0
 
     print(f"\n{'='*60}")
+    label = "Done"
+    if summary.get("paused"):
+        label = "Paused"
+    elif getattr(args, "pause_after_range", False) and summary["ranges_failed"]:
+        label = "Failed"
     print(
-        f"Done. {summary['ranges_built']} built, "
+        f"{label}. {summary['ranges_built']} built, "
         f"{summary['ranges_skipped']} skipped, "
         f"{summary['ranges_failed']} failed. "
         f"Elapsed: {elapsed:.1f}s"
     )
+    if summary.get("paused"):
+        print(f"Remaining ranges: {summary['ranges_pending']}. Run the same command to continue.")
     print(f"{'='*60}")
 
     if summary["ranges_failed"] > 0:

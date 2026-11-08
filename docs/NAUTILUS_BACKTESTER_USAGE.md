@@ -685,6 +685,41 @@ C:/Users/ramir/Desktop/RTB-Flow-v1.0/.venv-nautilus/Scripts/python.exe \
 - Canary strategy set defaults to a small built-in list (currently `05152026_diagnostic_vwap_tap_fidelity`); override with one or more `--verify-parity-strategy NAME` flags (repeatable).
 - On ANY canary mismatch, the build exits non-zero with a `SignalParityError` message naming the diverging strategy/ies and their `only_in_cache`/`only_in_fresh` entry timestamps — the cache artifacts already written are NOT deleted (only the exit code signals the failure; investigate before trusting the range).
 
+### 3.1 Operator-controlled 90-day batches
+
+`--range-days 90 --chunk-days 30` is aligned; a final shorter range is retained.
+Use `--pause-after-range` to attempt only one uncached range per invocation.
+Valid completed markers **and their day artifacts** are checked and skipped without
+consuming that allowance. Repeating the same command advances to the next pending range.
+A verified success with more ranges left reports `Paused`, exits 0 and writes
+`phase=paused`/`ranges_pending`; it does not claim the whole requested span is complete.
+Child/verification failure reports failure, exits nonzero and stops in pause mode.
+Without the flag, existing unbounded processing and failure handling are unchanged.
+
+The first range still defaults to cold (`--warmup-before-from 0`). Explicitly request
+`--warmup-before-from 60` when its preceding 60 days of inputs are available; later ranges
+retain `--warmup-days 60`. Child arguments and marker provenance use the same prefix.
+Changing warmup/chunk knobs invalidates incompatible markers; do not change them to
+force reuse. Pause control itself does not change the native indicator code hash.
+
+Planning example only — **not build authorization**; replace paths only after input/runtime
+preflight. Neither parity nor spot-check is enabled implicitly:
+
+```bash
+.venv-nautilus/Scripts/python.exe scripts/build_cache_range_driver.py \
+  --from 2026-01-01 --to 2026-10-31 --range-days 90 --chunk-days 30 \
+  --warmup-days 60 --warmup-before-from 60 --pause-after-range --workers 1 \
+  --data-dir "VALIDATED_DATA_ROOT" --cache-dir "NEW_CACHE_ROOT"
+```
+
+The 304 target days split into Jan 1–Mar 31 (90), Apr 1–Jun 29 (90),
+Jun 30–Sep 27 (90), and Sep 28–Oct 31 (34). No `--allow-unaligned` is needed
+for this 90/30 stride. The first 60-day prefix is Nov 2–Dec 31, 2025.
+This recipe does **not** establish annual source coverage: the separately recorded
+Oct 28 raw-data gap and OI/Net/feed limitations must
+be resolved or explicitly scoped before an actual build. One invocation never
+restores an arbitrary per-day actor checkpoint; incomplete chunks may replay warmup.
+
 ### 4. Native cache evaluation (`SCREENING`)
 
 ```bash
