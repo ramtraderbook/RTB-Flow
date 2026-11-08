@@ -54,3 +54,14 @@ def test_reject_inconsistent_close_partition(monkeypatch):
     cell.update(n_success=1, p_hat=w.p_hat, ci_low=w.ci_low, ci_high=w.ci_high)
     with pytest.raises(ValueError):
         ProbabilityBook.from_dict(copy.deepcopy(wire))
+
+
+def test_p_hat_requires_exact_division(monkeypatch):
+    # The Wilson tolerance applies to interval endpoints only; p_hat must be exactly n_success / n.
+    wire = build(monkeypatch, frame()).to_dict()
+    cells = [c for blocks in wire['session_states']['cells'].values() for row in blocks.values() for c in row['outcomes'].values()]
+    cell = next((c for c in cells if c['status'] == 'OK' and c['n_success'] == 0), None)
+    assert cell is not None, 'fixture needs an OK cell with zero successes'
+    cell['p_hat'] = 5e-13
+    with pytest.raises(ValueError):
+        ProbabilityBook.from_dict(wire)

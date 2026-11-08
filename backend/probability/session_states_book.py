@@ -51,6 +51,8 @@ class SessionStatesStats:
                     elif cell['status'] == 'OK':
                         if type(cell['n_success']) is not int or not 0 <= cell['n_success'] <= row['n'] or any(type(x) not in (int, float) or not isfinite(x) or not 0 <= x <= 1 for x in stats) or not stats[1] - 1e-15 <= stats[0] <= stats[2] + 1e-15:
                             raise ValueError('invalid probability')
+                        if cell['p_hat'] != cell['n_success'] / row['n']:
+                            raise ValueError('invalid probability statistics')
                         expected = wilson_interval(cell['n_success'], row['n'])
                         if any(abs(actual - target) > 1e-12 for actual, target in zip(stats, (expected.p_hat, expected.ci_low, expected.ci_high))):
                             raise ValueError('invalid probability statistics')
