@@ -1318,7 +1318,7 @@ def _build_session_states_book(*, study, date_from, date_to, symbol, cache_dir, 
     code_hash = _compute_code_hash('H', config, source)
     feature_hash = _compute_feature_hash('H', source)
     data_range = f'{date_from}_{date_to}'
-    fingerprint = hashlib.sha256(json.dumps({'detail': detail.to_dict(), 'vp': live_vp.to_dict() if live_vp else None},
+    fingerprint = hashlib.sha256(json.dumps({'detail': detail.to_dict(), 'vp': live_vp.to_dict() if live_vp else None, 'min_n': min_n},
         sort_keys=True, separators=(',', ':'), allow_nan=False).encode()).hexdigest()[:8]
     return ProbabilityBook(book_id=f'H__{data_range}__{code_hash[:8]}__{fingerprint}', study_id='H',
         study_version=study.version, symbol=symbol.upper(), built_at=f'{date_to}T23:59:59+00:00',

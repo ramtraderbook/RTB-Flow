@@ -1,6 +1,8 @@
 """Complete UTC-day evidence for session live states."""
 from math import isfinite
 
+import pandas as pd
+
 from backend.probability.calendar import date_str_to_day_start_ms
 from backend.probability.features.klines_spine import klines_to_5m_snapshots
 
@@ -18,7 +20,10 @@ def samples_for_day(day, frame, levels):
         return 'missing_context', []
     start = date_str_to_day_start_ms(day)
     try:
-        df = frame.sort_values('open_time')
+        df = frame.drop_duplicates('open_time', keep='first')
+        df = df[(df.open_time >= start) & (df.open_time < start + 86400000)].sort_values('open_time').copy()
+        for column in ('open', 'high', 'low', 'close'):
+            df[column] = pd.to_numeric(df[column], errors='raise')
         if len(df) != 1440 or list(df.open_time) != [start + i * 60000 for i in range(1440)]:
             return 'missing_data', []
         for column in ('open', 'high', 'low', 'close'):
