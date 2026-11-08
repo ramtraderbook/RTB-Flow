@@ -62,16 +62,43 @@ def test_mixed_builder_assigns_one_writer_and_keeps_stacking_sat(tmp_path, caplo
                    in row.message for row in caplog.records)
 
 
-def test_stacking_only_builder_preserves_unavailable_keys_and_warning(tmp_path, caplog):
-    registry = RegistryAdapter()
-    stacking, = build(tmp_path, registry, ['StackingActor'])
-    stacking.on_data(_snap_a(1000))
-    stacking.on_data(_snap_b(2000))
-    assert values(registry) == dict.fromkeys(KEYS)
-    assert registry.get('sat_on_bid') is True
-    assert registry.get('sat_on_offer') is True
-    assert sum('refreshing_levels/refreshing_active/refreshing_side unavailable'
-               in row.message for row in caplog.records) == 1
+def test_trade_parity_import_preserves_logging_configuration(caplog):
+    import logging
+    import runpy
+    import sys
+    from pathlib import Path
+
+    root = logging.getLogger()
+    root_state = root.level, tuple(root.handlers)
+    indicators = logging.getLogger('backend_nautilus.indicators')
+    signals = logging.getLogger('signals')
+    with caplog.at_level(logging.WARNING, logger=indicators.name), \
+            caplog.at_level(logging.INFO, logger=signals.name):
+        original_path = sys.path[:]
+        try:
+            runpy.run_path(str(Path(__file__).with_name('test_trade_parity.py')))
+        finally:
+            sys.path[:] = original_path
+        assert indicators.level == logging.WARNING
+        assert signals.level == logging.INFO
+        assert (root.level, tuple(root.handlers)) == root_state
+
+
+@pytest.mark.parametrize('parent_level', ['WARNING', 'CRITICAL'])
+def test_stacking_only_builder_preserves_unavailable_keys_and_warning(tmp_path, caplog, parent_level):
+    with (
+        caplog.at_level(parent_level, logger='backend_nautilus.indicators'),
+        caplog.at_level('WARNING', logger='backend_nautilus.indicators.depth.stacking_actor'),
+    ):
+        registry = RegistryAdapter()
+        stacking, = build(tmp_path, registry, ['StackingActor'])
+        stacking.on_data(_snap_a(1000))
+        stacking.on_data(_snap_b(2000))
+        assert values(registry) == dict.fromkeys(KEYS)
+        assert registry.get('sat_on_bid') is True
+        assert registry.get('sat_on_offer') is True
+        assert sum('refreshing_levels/refreshing_active/refreshing_side unavailable'
+                   in row.message for row in caplog.records) == 1
 
 
 def test_builder_refuses_refreshing_in_live_trading_even_with_layering_override(tmp_path):

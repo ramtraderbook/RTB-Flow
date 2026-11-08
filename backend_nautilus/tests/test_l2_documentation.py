@@ -122,7 +122,10 @@ def test_current_depth_and_claude_state_keep_fidelity_and_promotion_separate() -
     backtester_row = _status_row(claude, "| **Nautilus backtester**")
     limitations = claude.split("## Limitaciones Conocidas", 1)[1].split("\n- **Cribado", 1)[0]
 
-    assert "SCREENING/Cribado únicamente" in depth_row
+    assert "SCREENING-only" in depth_row
+    assert "fresh Replay Nautilus" in depth_row
+    assert "Cribado los rechaza sin feed depth" in depth_row
+    assert "SCREENING/Cribado" not in depth_row
     assert "nunca VALIDATED/paper/real" in depth_row
     assert "carril L2 existente tampoco concede promoción" in depth_row
 
@@ -144,13 +147,17 @@ def test_current_claude_and_usage_depth_sections_keep_layering_and_l2_distinct()
     usage = _read("docs/NAUTILUS_BACKTESTER_USAGE.md")
     module_depth = claude.split("MÓDULO 3.2 — Profundidad", 1)[1].split("INDICATOR REGISTRY", 1)[0]
     backtester_row = _status_row(claude, "| **Nautilus backtester**")
-    usage_depth = usage.split("Nautilus runs a **27-actor canonical plan**", 1)[1].split("\n\n---", 1)[0]
+    usage_depth = next(line for line in usage.splitlines() if "**27-actor canonical plan**" in line)
 
     for section in (module_depth, backtester_row, usage_depth):
         assert "Layering" in section or "LAYERING" in section
         assert "SCREENING-only" in section
-        assert "shipped EXPERIMENTAL sensitivity lane" in section
         assert "non-promotable" in section
+
+    for section in (module_depth, backtester_row):
+        assert "shipped EXPERIMENTAL sensitivity lane" in section
+    assert "fresh Replay Nautilus" in usage_depth
+    assert "Cribado rejects them before cache access" in usage_depth
 
     assert "hasta P1.3 fills book-aware" not in module_depth
     assert "a futuro" not in backtester_row
@@ -177,6 +184,10 @@ def test_current_recorder_and_indicator_index_sections_keep_follow_up_and_layeri
 
     assert "a futuro" not in recorder
     assert "future calibrated fidelity follow-up" in recorder
-    assert "LayeringActor" in tier_index and "SCREENING-only" in tier_index
-    assert "pulling/spoofing" in tier_index
+    assert "SCREENING-only" in tier_index
+    for family in ("Layering", "Pulling", "Spoofing", "Flipping", "LTHT",
+                   "PassiveAbsorption", "PayMovement", "Refreshing"):
+        assert family in tier_index
+    assert "sólo Replay" in tier_index
+    assert "bloqueados en live" in tier_index
     assert "layering) sigue como deuda" not in tier_index

@@ -96,17 +96,17 @@ def test_sat_on_bid_pulls_in_stacking_actor_not_unsupported():
     assert plan.unsupported == []
 
 
-def test_refreshing_active_pulls_in_stacking_actor_not_unsupported():
-    """Regression guard: all 14 stacking keys, including the 3 `refreshing_*`
-    keys, must route to StackingActor — so a strategy referencing
-    `refreshing_active` gets an honest `None` at runtime rather than falling
-    into "unsupported" (design §7)."""
+def test_refreshing_active_has_its_own_screening_actor():
+    """Refreshing has one raw-L2 owner, not the unavailable stacking fallback."""
     plan = plan_for_strategies([_strategy(_cond("depth", "refreshing_active"))], mode="precise")
-    assert "StackingActor" in plan.actors
+    assert "RefreshingActor" in plan.actors
+    assert "StackingActor" not in plan.actors
+    assert plan.depth_actor_trust_tiers == {"RefreshingActor": "SCREENING"}
+    assert not plan.is_promotable
     assert plan.unsupported == []
 
 
-def test_all_14_stacking_keys_pull_in_stacking_actor():
+def test_stacking_and_refreshing_keys_use_their_respective_actors():
     stacking_keys = (
         "stacking_bid_volume_5m", "stacking_ask_volume_5m",
         "stacking_bid_count_5m", "stacking_ask_count_5m", "stacking_dominant",
@@ -116,7 +116,11 @@ def test_all_14_stacking_keys_pull_in_stacking_actor():
     )
     for key in stacking_keys:
         plan = plan_for_strategies([_strategy(_cond("depth", key))], mode="precise")
-        assert "StackingActor" in plan.actors, f"{key} did not pull in StackingActor"
+        owner = "RefreshingActor" if key.startswith("refreshing_") else "StackingActor"
+        other = "StackingActor" if owner == "RefreshingActor" else "RefreshingActor"
+        assert owner in plan.actors, f"{key} did not pull in {owner}"
+        assert other not in plan.actors, f"{key} has an unexpected second owner"
+        assert plan.depth_actor_trust_tiers == {owner: "SCREENING"}
         assert plan.unsupported == [], f"{key} unexpectedly unsupported"
 
 

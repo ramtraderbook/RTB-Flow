@@ -1,33 +1,8 @@
-"""JD-B-001 regression test — cache<->replay parity for an UNPORTED-depth
-exit_condition strategy.
+"""Ported Spoofing exits fail closed in Cribado before cache access.
 
-This is the exact class of strategy the JD-B-001 finding identified as
-falling through the cracks of the earlier depth-skip fix:
-
-- ``_raise_if_depth_actors_required`` (nautilus_cache_evaluator.py, runs at
-  BOTH public entrypoints BEFORE any cache load) only blocks a strategy
-  whose actor plan needs a PORTED depth actor (DepthSnapshotActor/
-  WallActor/StackingActor/ExhaustionActor — the ``dom_*``/``walls_*``/
-  ``stacking_*``/``sat_*`` family). A strategy referencing an UNPORTED
-  depth indicator (``pulling_*``/``spoofing_*``/``layering_*``) maps to NO
-  actor at all, so ``depth_actor_trust_tiers`` is empty and this guard lets
-  it through — it is the ONLY class of strategy that can reach L2
-  (``_build_strategy_context``'s ``_validate_exit_condition_modules()``
-  call) with a ``module: "depth"`` exit_condition in production.
-- The fresh replay's ``on_start`` runs the SAME guard unscoped and flags
-  such a strategy ``BacktestInvalidStrategyError`` at t=0 (depth is
-  genuinely inactive — no depth data is ever fed in precise/compat mode
-  for an unported indicator).
-- Before this fix, the cache lane's L2 call passed
-  ``skip_modules={"depth"}``, so it silently let the strategy through
-  instead of matching the replay's terminal INVALID classification — a
-  cache<->replay divergence that only surfaces (mid-run, lazily, and only
-  if a position ever opens) via a different code path, or never surfaces
-  at all if no position opens during the requested window.
-
-This test proves the divergence is closed: the cache lane now classifies
-such a strategy ``invalid_strategy=True`` at context-build time, the SAME
-terminal classification the fresh replay assigns at t=0.
+The historical JD-B-001 fixture also retains defense-in-depth checks for an
+intentionally inactive depth bridge. Those unit probes do not execute a fresh
+Replay or establish cache/replay fill parity for an active raw-L2 strategy.
 """
 from __future__ import annotations
 
@@ -35,16 +10,11 @@ import pytest
 
 STRATEGY_NAME = "jdb001_unported_depth_exit_parity"
 
-# spoofing_detected is a real depth indicator (module: "depth") that maps to
-# NO Nautilus actor (unported — see backend_nautilus/backtest/actor_planner.py
-# DEPTH_ACTORS / _actors_for_ref; confirmed empty via plan_for_strategies in
-# this test). It therefore sails through `_raise_if_depth_actors_required`
-# (empty `depth_actor_trust_tiers`) and is the real production path that
-# reaches L2 with a depth exit_condition.
+# Preserve the historical fixture identity; Spoofing is now ported, SCREENING-only.
 _YAML = """
 name: "{name}"
 version: "1.0"
-description: "JD-B-001 fixture: UNPORTED depth indicator exit_condition (spoofing_detected)."
+description: "JD-B-001 fixture: ported SCREENING depth exit_condition (spoofing_detected)."
 direction: "LONG"
 enabled: true
 primary_timeframe: "5m"
@@ -73,7 +43,7 @@ exit_conditions:
     indicator: "spoofing_detected"
     operator: "=="
     value: true
-    description: "unported depth indicator — reaches L2 in production"
+    description: "ported depth exit requires fresh Replay, never Cribado"
 
 stop_loss:
   type: "fixed_pct"
@@ -108,41 +78,40 @@ def strategies_dir(tmp_path):
     return d
 
 
-def test_unported_depth_indicator_maps_to_no_actor(strategies_dir):
-    """Precondition: confirm spoofing_detected is genuinely unported (empty
-    depth_actor_trust_tiers), so _raise_if_depth_actors_required passes it
-    through — this is what makes it the real production path to L2."""
+def test_ported_spoofing_exit_maps_to_screening_actor(strategies_dir):
     from backend_nautilus.backtest.actor_planner import PlannerMode, plan_for_strategies
     from backend_nautilus.signals.strategy_loader import load_strategies
 
     strategies = list(load_strategies(str(strategies_dir), strategy_name=STRATEGY_NAME).values())
     assert strategies, "fixture strategy must load"
     plan = plan_for_strategies(strategies, mode="precise", planner_mode=PlannerMode.WARN)
-    assert plan.depth_actor_trust_tiers == {}, (
-        "spoofing_detected must map to NO depth actor for this test to exercise "
-        "the real production path to L2 (an unported depth indicator)"
-    )
+    assert plan.depth_actor_trust_tiers == {"SpoofingActor": "SCREENING"}
+    assert not plan.is_promotable
 
 
-def test_depth_guard_does_not_block_unported_depth_strategy(strategies_dir):
-    """_raise_if_depth_actors_required must NOT reject this strategy (unlike
-    a PORTED-depth strategy such as momentum_long/dom_imbalance_pct) — it
-    sails through to _build_strategy_context/L2, which is the point of this
-    fixture."""
+@pytest.mark.parametrize("batch", [False, True])
+def test_cache_public_entrypoints_reject_depth_exit_before_access(strategies_dir, tmp_path, batch):
     from backend_nautilus.backtest.nautilus_cache_evaluator import (
-        _raise_if_depth_actors_required,
+        NautilusCacheDepthUnsupportedError,
+        batch_evaluate_from_nautilus_cache,
+        evaluate_from_nautilus_cache,
     )
 
-    # Must not raise.
-    _raise_if_depth_actors_required([STRATEGY_NAME], str(strategies_dir))
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    (cache / "untouched.pkl.gz").write_bytes(b"must not be opened")
+    before = {p: p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()}
+    evaluate = batch_evaluate_from_nautilus_cache if batch else evaluate_from_nautilus_cache
+    with pytest.raises(NautilusCacheDepthUnsupportedError) as error:
+        evaluate([STRATEGY_NAME] if batch else STRATEGY_NAME, "2026-03-10", "2026-03-10",
+                 strategies_dir=str(strategies_dir), cache_dir=str(cache))
+    assert "SpoofingActor" in str(error.value)
+    assert "fresh Replay Nautilus" in str(error.value)
+    assert before == {p: p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()}
 
 
-def test_cache_lane_classifies_unported_depth_exit_as_invalid_like_replay(strategies_dir):
-    """The core JD-B-001 parity assertion: an unported-depth-exit strategy
-    is flagged invalid_strategy=True at cache-lane context-build time — the
-    SAME terminal classification a fresh replay assigns at t=0 via its
-    unscoped on_start `_validate_exit_condition_modules()` call (depth is
-    inactive in both lanes for this indicator)."""
+def test_cache_context_rejects_an_intentionally_inactive_depth_exit(strategies_dir):
+    """An inactive depth bridge must reject the exit even below the public guard."""
     from backend_nautilus.backtest.nautilus_cache_evaluator import _build_strategy_context
 
     ctx = _build_strategy_context(
@@ -164,11 +133,8 @@ def test_cache_lane_classifies_unported_depth_exit_as_invalid_like_replay(strate
     assert "exit_condition" in ctx.invalid_error
 
 
-def test_fresh_replay_on_start_raises_the_same_error(strategies_dir):
-    """Direct proof of parity: the fresh replay's on_start path
-    (`_validate_exit_condition_modules`, unscoped, called on a strategy
-    object with depth inactive) raises BacktestInvalidStrategyError for the
-    exact same reason the cache lane flags invalid_strategy=True above."""
+def test_replay_validator_rejects_an_intentionally_inactive_depth_bridge(strategies_dir):
+    """Unit validator contract, not an executed Replay with a raw-L2 feed."""
     from types import SimpleNamespace
 
     from backend_nautilus.signals.models import BacktestInvalidStrategyError
@@ -179,8 +145,8 @@ def test_fresh_replay_on_start_raises_the_same_error(strategies_dir):
 
     obj = YAMLSignalStrategy.__new__(YAMLSignalStrategy)
     obj._trigger_evaluator = SimpleNamespace(_backtest_mode=True, _backtest_mode_str="precise")
-    # Depth genuinely inactive — mirrors both the cache lane's bridge and a
-    # real replay run in precise mode with no depth actor built.
+    # Deliberately inactive unit bridge, not the production Replay setup
+    # for this ported raw-L2 indicator.
     obj._bridge = SimpleNamespace(get_module=lambda name: None if name == "depth" else object())
     obj._strategies = strategies
     obj._config = SimpleNamespace(backtest_mode="precise")

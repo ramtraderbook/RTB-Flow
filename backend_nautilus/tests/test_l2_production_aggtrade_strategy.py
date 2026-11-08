@@ -10,8 +10,6 @@ import pytest
 
 _ROOT = Path(__file__).parents[2]
 _PRODUCTION = _ROOT / "backend" / "signals" / "strategies" / "l2_aggtrade_rsi_sensitivity_long.yaml"
-_OPERATOR_ROOT = Path(os.environ["LOCALAPPDATA"]) / "RTB-Flow" / "l2-operator-inputs" / "wu4c-production-aggtrade-strategy-v3"
-_AUTHORITY = _OPERATOR_ROOT.parent / "wu4c-production-aggtrade-strategy-v3.input-authority.json"
 
 
 def test_production_strategy_is_admitted_by_bounded_aggtrade_bar_policy():
@@ -43,7 +41,13 @@ def test_production_source_policy_rejects_fixture_and_test_paths(path):
         validate_production_strategy_source(path)
 
 
+@pytest.mark.skipif(
+    os.environ.get("RTB_RUN_OPERATOR_INPUT_TESTS") != "1",
+    reason="operator-owned inputs not verified; opt in explicitly with RTB_RUN_OPERATOR_INPUT_TESTS=1",
+)
 def test_operator_authority_binds_complete_immutable_execution_identity():
+    _OPERATOR_ROOT = Path(os.environ["LOCALAPPDATA"]) / "RTB-Flow" / "l2-operator-inputs" / "wu4c-production-aggtrade-strategy-v3"
+    _AUTHORITY = _OPERATOR_ROOT.parent / "wu4c-production-aggtrade-strategy-v3.input-authority.json"
     from backend_nautilus.backtest.l2_manifest import validate_operator_input_authority
 
     assert _OPERATOR_ROOT.is_dir()

@@ -26,9 +26,18 @@ from typing import List
 
 import pytest
 
-logging.basicConfig(level=logging.WARNING)
-logging.getLogger("backend_nautilus.indicators").setLevel(logging.CRITICAL)
-logging.getLogger("signals").setLevel(logging.CRITICAL)
+@pytest.fixture(autouse=True)
+def quiet_harness_logging():
+    """Keep noisy harness logging local; collection must not mute other tests."""
+    loggers = [logging.getLogger(name) for name in ("backend_nautilus.indicators", "signals")]
+    previous = [logger.level for logger in loggers]
+    for logger in loggers:
+        logger.setLevel(logging.CRITICAL)
+    try:
+        yield
+    finally:
+        for logger, level in zip(loggers, previous):
+            logger.setLevel(level)
 
 NAUTILUS_ROOT = str(Path(__file__).resolve().parents[2])
 MASTER_ROOT   = str(Path(__file__).resolve().parents[2])

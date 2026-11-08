@@ -149,16 +149,23 @@ def test_staging_rejects_existing_junction_before_fetch(tmp_path, monkeypatch):
     assert calls == [] and target.exists()
 
 def test_stable_staging_root_ignores_temp_redirect(tmp_path, monkeypatch, isolated_staging_root):
-    canonical = (Path(os.environ["LOCALAPPDATA"]) / "Temp" / "rtb-flow-l2").resolve()
-    assert isolated_staging_root == canonical
+    expected_import_root = (Path(os.environ["LOCALAPPDATA"]) / "Temp" / "rtb-flow-l2").resolve()
+    assert isolated_staging_root == expected_import_root
+    canonical = (tmp_path / "canonical" / "Temp" / "rtb-flow-l2").resolve()
     monkeypatch.setattr(bundle, "STAGING_ROOT", canonical)
     monkeypatch.setenv("TEMP", str(tmp_path / "session")); monkeypatch.setenv("TMP", str(tmp_path / "session"))
     stage = canonical / "rtb-l2-acquire-20260822"
+    stage.mkdir(parents=True)
+    sentinel = stage / "other-owner.txt"
+    sentinel.write_bytes(b"preserve collision owner")
     assert bundle._safe_staging(str(stage)) == stage
     with pytest.raises(FileExistsError, match="collision"):
         bundle.acquire_plan("BTCUSDT", START, END, str(stage))
     with pytest.raises(ValueError, match="staging root"):
         bundle.acquire_plan("BTCUSDT", START, END, str(tmp_path / "outside"))
+    assert sentinel.read_bytes() == b"preserve collision owner"
+    assert list(stage.iterdir()) == [sentinel]
+    assert not (tmp_path / "outside").exists()
 
 def test_snapshot_consumes_fixed_authority_and_freezes_identical_copy(tmp_path, monkeypatch):
     raw, out = tmp_path / "raw", tmp_path / "snapshot"
