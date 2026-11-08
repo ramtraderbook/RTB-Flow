@@ -68,7 +68,7 @@ def parse_args() -> argparse.Namespace:
         "--study",
         dest="study_id",
         default="B",
-        help='Registered study_id to mine (default: "B"; "G" opts into session VA evidence).',
+        help='Registered study_id to mine (default: "B"; "G" and "H" opt into session VA and live states).',
     )
     p.add_argument("--from", dest="date_from", required=True, help="Start date YYYY-MM-DD")
     p.add_argument("--to", dest="date_to", required=True, help="End date YYYY-MM-DD")

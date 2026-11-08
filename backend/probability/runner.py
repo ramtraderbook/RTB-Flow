@@ -200,6 +200,9 @@ _STUDY_HASHED_FILES: dict[str, tuple[Path, ...]] = {
     "F": (
         _RUNNER_FILE, _SPECS_FILE, _AGGREGATION_FILE, _PKG_DIR / "studies" / "seasonal.py",
     ),
+    "H": (_RUNNER_FILE, _AGGREGATION_FILE, _KLINES_SPINE_FILE, _VP_FEATURE_FILE,
+          _PKG_DIR / "events" / "session_states.py", _PKG_DIR / "studies" / "session_states.py",
+          _PKG_DIR / "session_states_book.py", _PKG_DIR / "types.py", _PKG_DIR / "stats" / "proportion.py"),
     "G": (
         _RUNNER_FILE, _DETECTOR_FILE, _AGGREGATION_FILE, _KLINES_SPINE_FILE,
         _VP_FEATURE_FILE, _PKG_DIR / "events" / "session_va.py",
@@ -232,6 +235,7 @@ _STUDY_FEATURE_KEYS: dict[str, tuple[str, ...]] = {
     "E": _FEATURE_KEYS_OHLC_ONLY,
     "F": _FEATURE_KEYS_KLINES,
     "G": tuple(k for k in _FEATURE_KEYS_B if k not in ('volume_5m_zscore', 'delta_history_5m')),
+    "H": ('val_1D', 'vpoc_1D', 'vah_1D', 'open_time', 'open', 'high', 'low', 'close'),
 }
 
 
@@ -1281,6 +1285,48 @@ def _build_session_va_book(*, study: Any, date_from: str, date_to: str, symbol: 
     )
 
 
+def _build_session_states_book(*, study, date_from, date_to, symbol, cache_dir, data_dir, min_n, config, source):
+    from backend.probability.events.session_states import samples_for_day
+    from backend.probability.session_states_book import SessionStatesStats
+    from backend.probability.studies.session_states import aggregate_samples
+
+    dates = _date_range(date_from, date_to)
+    counts = {'requested': len(dates), 'complete': 0, 'missing_context': 0, 'missing_data': 0}
+    samples = []
+    for day in dates:
+        prior = _resolve_d_minus_1_snapshots(_prior_date(day), symbol=symbol, cache_dir=cache_dir,
+                                             data_dir=data_dir, source=source)
+        boundary = date_str_to_day_start_ms(day)
+        fallback = (source == SOURCE_CACHE and len(prior) == 1 and prior[0][0] == boundary - 1
+                    and set(prior[0][1]) == {'vah_1D', 'val_1D', 'vpoc_1D'})
+        if prior and max(ts for ts, _ in prior) != boundary and not fallback:
+            prior = []
+        levels = max(prior, key=lambda x: x[0])[1] if prior else {}
+        try:
+            frame = klines_spine.load_klines_1m_fn(day, day, symbol=symbol, data_dir=data_dir)
+        except Exception:
+            frame = None
+        classification, rows = samples_for_day(day, frame, levels)
+        counts[classification] += 1
+        samples.extend(rows)
+    detail = SessionStatesStats(
+        provenance={'source': source, 'method': 'close_5m_locations_v1',
+                    'profile_inputs': {'klines': 'klines_typical_price_approximation',
+                        'cache': 'cache_or_klines_fallback', 'klines+flow': 'klines_with_optional_cache'}[source],
+                    'block_hours': 6}, counts=counts, cells=aggregate_samples(samples, min_n))
+    live_vp = _resolve_live_prior_day_vp(date_to, symbol=symbol, cache_dir=cache_dir, data_dir=data_dir, source=source)
+    code_hash = _compute_code_hash('H', config, source)
+    feature_hash = _compute_feature_hash('H', source)
+    data_range = f'{date_from}_{date_to}'
+    fingerprint = hashlib.sha256(json.dumps({'detail': detail.to_dict(), 'vp': live_vp.to_dict() if live_vp else None},
+        sort_keys=True, separators=(',', ':'), allow_nan=False).encode()).hexdigest()[:8]
+    return ProbabilityBook(book_id=f'H__{data_range}__{code_hash[:8]}__{fingerprint}', study_id='H',
+        study_version=study.version, symbol=symbol.upper(), built_at=f'{date_to}T23:59:59+00:00',
+        data_range=data_range, code_hash=code_hash, feature_hash=feature_hash, calendar_config=config.to_dict(),
+        min_n=min_n, cells=[], global_notes=[_SOURCE_HONESTY_NOTES[source]], live_prior_day_vp=live_vp,
+        session_states=detail)
+
+
 def build_book(
     *,
     study_id: str,
@@ -1332,6 +1378,12 @@ def build_book(
             "(backend.probability.studies.__init__ imports every shipped "
             "study module for its registration side effect)?"
         )
+
+    if study_id == 'H':
+        klines_spine.clear_memo()
+        return _build_session_states_book(study=study, date_from=date_from, date_to=date_to,
+            symbol=symbol, cache_dir=cache_dir, data_dir=data_dir, min_n=min_n,
+            config=calendar_config or CalendarConfig(), source=source)
 
     if study_id == 'G':
         klines_spine.clear_memo()

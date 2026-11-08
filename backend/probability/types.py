@@ -18,6 +18,7 @@ from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from backend.probability.session_va_book import SessionVAStats
+    from backend.probability.session_states_book import SessionStatesStats
 
 from backend.probability.stats.descriptives import Descriptives
 
@@ -201,6 +202,7 @@ class ProbabilityBook:
     global_notes: list[str] = field(default_factory=list)
     live_prior_day_vp: PriorDayVP | None = None
     session_va: SessionVAStats | None = None
+    session_states: SessionStatesStats | None = None
 
     def to_dict(self) -> dict[str, Any]:
         payload = {
@@ -222,12 +224,20 @@ class ProbabilityBook:
         }
         if self.session_va is not None:
             payload["session_va"] = self.session_va.to_dict()
+        if self.session_states is not None:
+            payload["session_states"] = self.session_states.to_dict()
         return payload
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "ProbabilityBook":
         from backend.probability.session_va_book import SessionVAStats
+        from backend.probability.session_states_book import SessionStatesStats
 
+        if ("session_states" in data) != (data.get("study_id") == "H"):
+            raise ValueError("session_states is required only for study H")
+        states = SessionStatesStats.from_dict(data["session_states"]) if "session_states" in data else None
+        if states is not None:
+            states.validate_min_n(data["min_n"])
         live_vp_data = data.get("live_prior_day_vp")
         if ("session_va" in data) != (data.get("study_id") == "G"):
             raise ValueError("session_va is required only for study G")
@@ -246,6 +256,7 @@ class ProbabilityBook:
             global_notes=list(data.get("global_notes", [])),
             live_prior_day_vp=PriorDayVP.from_dict(live_vp_data) if live_vp_data else None,
             session_va=SessionVAStats.from_dict(data["session_va"]) if "session_va" in data else None,
+            session_states=states,
         )
 
 
