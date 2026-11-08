@@ -1,22 +1,22 @@
 # Annual cache input gaps
 
-Prepare validated public inputs for January–October 2026, with the required initial warmup, without constructing cache.
+Prepare validated public inputs for January 1–October 27, 2026, with the required initial warmup, without constructing cache.
 Keep original market files, the completed S6 dataset, operating caches, and failed evidence unchanged.
-Status: available inputs frozen; the full requested 304-day target remains blocked, not approved for execution.
+Status: accepted 300 continuous core days are prepared with declared partial optional feeds; original 304-day snapshot remains immutable and build execution is not authorized.
 
 ## Specs
 
 1. **S1** — Current request: "resuelve las brechas de daros para poder cachear".
-2. **S2** — Established target: "mmmm necesito tener todo listo y funcional parara toda.la data dem 2026. hasta finales octubre. hacemos en periodos de 3 meses y luego paramos?.... pero antew, todo lonque deba estar pusheado lo esta?"
+2. **S2** — Accepted preparation scope: "Hasta27/10:300d continuos, cobertura parcial declarada".
 3. **S3** — Existing execution boundary: "si veridicador. aun no cacheo".
 
 ## Tasks
 
 - **T1 [done]** — S1–S3 | Route: inline after configured exploration | Map actual coverage, authoritative recovery sources, temporal semantics, and capacity. Commit: `ee0cd5f9cfdc2dfdf59b0baa6cff899cc6a74c2e`.
 - **T2 [done]** — S1–S3 | Route: inline, bounded background I/O | Acquire and validate the missing 2025-11-02..2025-12-31 aggTrades warmup in a new inactive namespace; acquire small checksum-verified historical metrics samples for T4 without ingesting them; preserve publisher checksums and originals. Commit: `ee0cd5f9cfdc2dfdf59b0baa6cff899cc6a74c2e`.
-- **T3 [done]** — S1–S3 | Route: inline, bounded background I/O | Validate and stage recoverable core inputs for the 304-day target; retain the exact Oct-28 gap unless an authoritative exact feed becomes available. Commit: `e4cba053ae1652727a98e369851b3b32fd19299b`.
-- **T4 [blocked]** — S1–S3 | Route: inline | Evaluate historical OI/net/liquidation sources; populate only supported observations, not reconstructed values or silent temporal shifts; record unresolved evidence/owner decisions. Commit: `e4cba053ae1652727a98e369851b3b32fd19299b` (diagnostics only; recovery blocked).
-- **T5 [done]** — S1–S3 | Route: inline | Freeze source/content manifests, validate readiness per 90/90/90/34-day range, record blocked feeds and safe future command constraints; no cache/replay/parity/benchmark. Commit: `e4cba053ae1652727a98e369851b3b32fd19299b`.
+- **T3 [done]** — S1–S3 | Route: inline, bounded background I/O | Validate the accepted 300-day logical view against the immutable partial 304-day snapshot; preserve excluded dates and unresolved-source evidence. Commit: `e4cba053ae1652727a98e369851b3b32fd19299b`.
+- **T4 [dropped]** — S1–S3 | Route: inline | Evaluate historical OI/net/liquidation sources; populate only supported observations, not reconstructed values or silent temporal shifts; record unresolved evidence/owner decisions. Commit: `e4cba053ae1652727a98e369851b3b32fd19299b` (diagnostics only; unsupported recovery dropped by explicit scope decision).
+- **T5 [done]** — S1–S3 | Route: inline | Freeze source/content manifests, validate readiness per 90/90/90/30-day range, record accepted partial feed coverage and safe future command constraints; no cache/replay/parity/benchmark. Commit: `e4cba053ae1652727a98e369851b3b32fd19299b`.
 
 ## Log
 
@@ -57,3 +57,11 @@ Status: available inputs frozen; the full requested 304-day target remains block
 - **L28** — Required owner decision: explicitly reduce the PREPARATION scope to the supported continuous period/data-backed indicator families, or retain the full target and supply/wait for exact verified missing source data. This is not authorization to run cache. Build runtime/private-import/resource proof, signal parity, benchmark, economic/live fidelity and promotion remain separate and unrun. All safe authorized preparation completed; no repeated source/WAF/credential bypass. New work branch has not been pushed/merged; original master publication remains untouched.
 
 - **L29** — Partial-source closure work-unit `e4cba053ae1652727a98e369851b3b32fd19299b`: one document, 27 authored changed lines; diff-check passed. Native ASSESS committed range from `ee0cd5f9cfdc2dfdf59b0baa6cff899cc6a74c2e` reports passive/non-executable-only, reviewDue=false, structuralReadbackOnly=true. Parent readback verified current task/spec status against frozen receipts and explicit blockers. No separate verifier/native START was requested by this plan; this is not native approval of missing data or build authority.
+
+- **L30** — New human scope decision verbatim: "Hasta27/10:300d continuos, cobertura parcial declarada" (ask_user_choice value `prepare_through_2026_10_27`). This changes only the preparation target/coverage, NOT permission to cache. Rewrite only affected S2; preserve original 304-day request in L2 and original partial snapshot unchanged. Reopen only T3/T5 for the selected scope; T1/T2 warmup/evidence remain valid. T4 recovery beyond verified coverage is dropped from the accepted narrower scope, NOT falsely marked recovered; all unsupported source proof and diagnostics stay preserved.
+- **L31** — Select a logical view through Oct-27 from immutable fingerprint f3e4cd1b6b8d70f7ef3b02af7bba66a59b93188bc0e8aca1da8428e645e5bba2; do not edit/delete physical Oct-29..31 files or rewrite the old 304-day manifest. New scope descriptor and fresh proposed namespace must identify 90/90/90/30 ranges and retained partial optional-feed limitations. Runtime/private-import/resource safety and actual build authorization stay separate/unverified.
+
+- **L32** — Reopened T3 completed: `selected_scope_20260101_20261027.json` derives 3,028 logical files / 10,977,356,407 bytes from unchanged parent seal f3e4cd1b6b8d70f7ef3b02af7bba66a59b93188bc0e8aca1da8428e645e5bba2. New selection fingerprint `abd3f2bdab36c396acd4728772781b3238758409c06adc3b05460d276a403bf5`. All 360 required CORE dates (300 target + 60 prefix) present; 359 adjacent ID boundaries continuous. Selected aggregate rows 574,153,869; klines 2,492 files; OI 95, net 18, liquidation event files 63. Parent canonical seal rechecked and selected file sizes checked; full content SHA evidence comes from unchanged parent freeze, not a falsely claimed new full rehash. Parent manifest bytes verified unchanged; no market files modified/deleted. Source-core scope complete, all families/runtime/build authority still false.
+
+- **L33** — Reopened T5 completed: current entrypoint `CURRENT_PREPARATION.json` points to `selected_scope_20260101_20261027.json`, `preparation_plan_20260101_20261027.json`, and `SELECTED_PREPARATION_SUMMARY.md`. Parent recomputed selection seal abd3f2bdab36c396acd4728772781b3238758409c06adc3b05460d276a403bf5 and parent F3 seal; all four selected CORE target+warmup date sets complete. Plan is 90/90/90/30, chunk 30, warmup 60, first prefix 60, pause after each new range. Initial force=false, automatic parity/spot-check/benchmark=false, execution command=null. Proposed selected-scope cache namespace absent. Optional target OI/net/event-file counts are 0/0/0, 0/0/0, 65/0/33, 30/18/30. No market files rewritten/deleted; old Oct-31 partial descriptor is historical, not current preparation scope.
+- **L34** — Accepted DATA-preparation scope complete: T1/T2/T3/T5 done; T4 dropped, not falsely recovered. There is no outstanding owner decision for this narrowed scope and no further cache execution approval was inferred. A future actual build still needs separate authorization and fresh source/context/resource/private-import preflight; this is not a failed/unavailable data check, but an explicitly unexecuted later phase. Product producers/contracts remain unchanged; new documentation remains local pending separate publication authority.
