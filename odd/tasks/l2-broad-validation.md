@@ -13,12 +13,12 @@ Source: bcb2248343eed73d7c8a265e16cba59dd7fab39a. S5 covers test/runner maintena
 - S6: User: "ok da por cerrado el tema, commit, push, merge y no olvides de registrar el pendiente y luego limpieza (tu mira le orden de las actividades)"
 
 ## Tasks
-- T1 [done] S1-S3 — inline: positive public-payload manifest, dependencies/capacity, isolated checkout, test-only environment, build/suite guard; commit: pending S6 delivery.
-- T2 [done] S1-S4 — background: applicable Legacy L2 tests plus mandatory Legacy determinism; preserve exit, JUnit and log; commit: pending S6 delivery.
-- T6 [done] S2-S5 — inline: align stale tests, make public prerequisites deterministic, correct encoding and logging isolation, keep operator-input verification explicitly pending; commit: pending S6 delivery.
-- T3 [done] S1-S5 — background: broad Nautilus non-slow lane, explicitly identify slow/testnet/data exclusions and skips; preserve exit, JUnit and log; commit: pending S6 delivery.
-- T4 [done] S1-S5 — inline: assess failures and coverage omissions; do not claim full-repository, live or market fidelity; commit: pending S6 delivery.
-- T5 [done] S1-S5 — inline: evidence, scope-qualified disposition and user report; commit: pending S6 delivery.
+- T1 [done] S1-S3 — inline: positive public-payload manifest, dependencies/capacity, isolated checkout, test-only environment, build/suite guard; commit: 9aa2500afcf60a0c4c1dcbd4c77fc9af36642d90.
+- T2 [done] S1-S4 — background: applicable Legacy L2 tests plus mandatory Legacy determinism; preserve exit, JUnit and log; commit: 9aa2500afcf60a0c4c1dcbd4c77fc9af36642d90.
+- T6 [done] S2-S5 — inline: align stale tests, make public prerequisites deterministic, correct encoding and logging isolation, keep operator-input verification explicitly pending; commit: 9aa2500afcf60a0c4c1dcbd4c77fc9af36642d90.
+- T3 [done] S1-S5 — background: broad Nautilus non-slow lane, explicitly identify slow/testnet/data exclusions and skips; preserve exit, JUnit and log; commit: 9aa2500afcf60a0c4c1dcbd4c77fc9af36642d90.
+- T4 [done] S1-S5 — inline: assess failures and coverage omissions; do not claim full-repository, live or market fidelity; commit: 9aa2500afcf60a0c4c1dcbd4c77fc9af36642d90.
+- T5 [done] S1-S5 — inline: evidence, scope-qualified disposition and user report; commit: 9aa2500afcf60a0c4c1dcbd4c77fc9af36642d90.
 
 ## Log
 - L1 User request verbatim: "ya reinicié.  asi que acepto tu recomendaciones,  lanza laa pruebas suites necesarias para dar por cerrado el tema."
@@ -74,3 +74,5 @@ Source: bcb2248343eed73d7c8a265e16cba59dd7fab39a. S5 covers test/runner maintena
 - L39 User: "ok da por cerrado el tema, commit, push, merge y no olvides de registrar el pendiente y luego limpieza (tu mira le orden de las actividades)". Publication is now authorized, superseding the earlier no-publication scope. Register actual deferred validation before commit; publish the verified test/doc unit, fast-forward master if authority permits, verify remote SHA, and delete only the integrated local/remote task branch. Preserve evidence, test worktree, operating data and unrelated worktrees. Delivery operations and receipts are tracked in results/l2_broad_validation_bcb2248/delivery.json and its Engram mirror; functional tasks remain completed.
 
 - L40 Registered deferred real-input coverage as OPEN in docs/L2_TEST_VALIDATION.md before publication: operator1, historical/OI48, testnet6, local artifact1, slow39. Isolated software remains closed (Legacy113/Nautilus6322,zero failures). No new runtime or test-code changes; reuse the already verified exact test-source snapshot and perform documentation/integrity checks rather than another broad suite.
+
+- L41 Source work unit committed as 9aa2500afcf60a0c4c1dcbd4c77fc9af36642d90 (`test(l2): make isolated validation reproducible`),10ownedpaths/359authoredchangedlines. The exact successful test-source snapshot was retained; deferred real-input coverage was registered before commit. This subsequent documentation-only receipt records the source commit for T1-T6; publication and cleanup outcomes are recorded separately in the delivery receipt, not predicted here.

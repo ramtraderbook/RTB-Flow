@@ -34,6 +34,8 @@ An isolated negative probe with opt-in enabled and an empty synthetic home may v
 
 The isolated software-validation scope is **closed**: the applicable Legacy/L2 checks passed **113 unique cases**, and the final Nautilus non-slow run passed **6,322 cases, zero failures**, with **56 skips and 39 slow cases deselected**. The direct raw-L2 boundary/delivery checks account for 27 cases inside that result, not additional passes. Cache code hash remained `1f15e06d72896c4a`; this does not certify existing cache coverage.
 
+The implementation and software-validation record are held by commit `9aa2500afcf60a0c4c1dcbd4c77fc9af36642d90` (`test(l2): make isolated validation reproducible`).
+
 **Deferred real-input validation remains OPEN**, separate from this software closure:
 
 | Unverified coverage | Recorded result | Prerequisite to reopen |
