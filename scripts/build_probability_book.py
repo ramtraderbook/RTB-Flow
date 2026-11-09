@@ -68,7 +68,7 @@ def parse_args() -> argparse.Namespace:
         "--study",
         dest="study_id",
         default="B",
-        help='Registered study_id to mine (default: "B"; "G" and "H" opt into session VA and live states).',
+        help='Registered study_id to mine (default: "B"; "G", "H" and "I" opt into session VA, live states and their null baseline).',
     )
     p.add_argument("--from", dest="date_from", required=True, help="Start date YYYY-MM-DD")
     p.add_argument("--to", dest="date_to", required=True, help="End date YYYY-MM-DD")
@@ -104,6 +104,11 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="Shorthand for --source klines+flow (ignored if --source is explicit).",
     )
+    p.add_argument("--null-variant", choices=("M1", "M2"), default="M1",
+                   help="Study I only: M1 unscaled bootstrap, M2 scaled by recent volatility. Default: M1")
+    p.add_argument("--null-k", type=int, default=200, help="Study I only: simulated paths per sample. Default: 200")
+    p.add_argument("--null-placebo-seed", type=int, default=None,
+                   help="Study I only: shift the levels by a seeded placebo offset (calibration control).")
     p.add_argument("--verbose", "-v", action="store_true")
     return p.parse_args()
 
@@ -138,6 +143,9 @@ def main() -> int:
             cache_dir=cache_dir,
             data_dir=args.data_dir,
             source=source,
+            null_variant=args.null_variant,
+            null_k=args.null_k,
+            null_placebo_seed=args.null_placebo_seed,
         )
     except ValueError as exc:
         _log.error("Build failed: %s", exc)

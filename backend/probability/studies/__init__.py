@@ -20,3 +20,4 @@ from backend.probability.studies import volatility_regime as _volatility_regime 
 from backend.probability.studies import seasonal as _seasonal  # noqa: F401
 from backend.probability.studies import session_va as _session_va  # noqa: F401
 from backend.probability.studies import session_states as _session_states  # noqa: F401
+from backend.probability.studies import session_null as _session_null  # noqa: F401

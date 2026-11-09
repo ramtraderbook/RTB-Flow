@@ -203,6 +203,11 @@ _STUDY_HASHED_FILES: dict[str, tuple[Path, ...]] = {
     "H": (_RUNNER_FILE, _AGGREGATION_FILE, _KLINES_SPINE_FILE, _VP_FEATURE_FILE,
           _PKG_DIR / "events" / "session_states.py", _PKG_DIR / "studies" / "session_states.py",
           _PKG_DIR / "session_states_book.py", _PKG_DIR / "types.py", _PKG_DIR / "stats" / "proportion.py"),
+    "I": (_RUNNER_FILE, _AGGREGATION_FILE, _KLINES_SPINE_FILE, _VP_FEATURE_FILE,
+          _PKG_DIR / "events" / "session_states.py", _PKG_DIR / "studies" / "session_states.py",
+          _PKG_DIR / "session_states_book.py", _PKG_DIR / "events" / "session_null.py",
+          _PKG_DIR / "studies" / "session_null.py", _PKG_DIR / "session_null_book.py",
+          _PKG_DIR / "types.py", _PKG_DIR / "stats" / "proportion.py"),
     "G": (
         _RUNNER_FILE, _DETECTOR_FILE, _AGGREGATION_FILE, _KLINES_SPINE_FILE,
         _VP_FEATURE_FILE, _PKG_DIR / "events" / "session_va.py",
@@ -236,6 +241,7 @@ _STUDY_FEATURE_KEYS: dict[str, tuple[str, ...]] = {
     "F": _FEATURE_KEYS_KLINES,
     "G": tuple(k for k in _FEATURE_KEYS_B if k not in ('volume_5m_zscore', 'delta_history_5m')),
     "H": ('val_1D', 'vpoc_1D', 'vah_1D', 'open_time', 'open', 'high', 'low', 'close'),
+    "I": ('val_1D', 'vpoc_1D', 'vah_1D', 'open_time', 'open', 'high', 'low', 'close'),
 }
 
 
@@ -1285,30 +1291,47 @@ def _build_session_va_book(*, study: Any, date_from: str, date_to: str, symbol: 
     )
 
 
+def _session_levels(day, *, symbol, cache_dir, data_dir, source):
+    """Finalized prior-day VA levels for an H/I session day, or {}."""
+    prior = _resolve_d_minus_1_snapshots(_prior_date(day), symbol=symbol, cache_dir=cache_dir,
+                                         data_dir=data_dir, source=source)
+    boundary = date_str_to_day_start_ms(day)
+    fallback = (source == SOURCE_CACHE and len(prior) == 1 and prior[0][0] == boundary - 1
+                and set(prior[0][1]) == {'vah_1D', 'val_1D', 'vpoc_1D'})
+    if prior and max(ts for ts, _ in prior) != boundary and not fallback:
+        prior = []
+    return max(prior, key=lambda x: x[0])[1] if prior else {}
+
+
+def _load_session_frame(day, *, symbol, data_dir):
+    try:
+        return klines_spine.load_klines_1m_fn(day, day, symbol=symbol, data_dir=data_dir)
+    except Exception:
+        return None
+
+
 def _build_session_states_book(*, study, date_from, date_to, symbol, cache_dir, data_dir, min_n, config, source):
     from backend.probability.events.session_states import samples_for_day
-    from backend.probability.session_states_book import SessionStatesStats
-    from backend.probability.studies.session_states import aggregate_samples
 
     dates = _date_range(date_from, date_to)
     counts = {'requested': len(dates), 'complete': 0, 'missing_context': 0, 'missing_data': 0}
     samples = []
     for day in dates:
-        prior = _resolve_d_minus_1_snapshots(_prior_date(day), symbol=symbol, cache_dir=cache_dir,
-                                             data_dir=data_dir, source=source)
-        boundary = date_str_to_day_start_ms(day)
-        fallback = (source == SOURCE_CACHE and len(prior) == 1 and prior[0][0] == boundary - 1
-                    and set(prior[0][1]) == {'vah_1D', 'val_1D', 'vpoc_1D'})
-        if prior and max(ts for ts, _ in prior) != boundary and not fallback:
-            prior = []
-        levels = max(prior, key=lambda x: x[0])[1] if prior else {}
-        try:
-            frame = klines_spine.load_klines_1m_fn(day, day, symbol=symbol, data_dir=data_dir)
-        except Exception:
-            frame = None
+        levels = _session_levels(day, symbol=symbol, cache_dir=cache_dir, data_dir=data_dir, source=source)
+        frame = _load_session_frame(day, symbol=symbol, data_dir=data_dir)
         classification, rows = samples_for_day(day, frame, levels)
         counts[classification] += 1
         samples.extend(rows)
+    return _session_states_book_from(study=study, date_from=date_from, date_to=date_to, symbol=symbol,
+        cache_dir=cache_dir, data_dir=data_dir, min_n=min_n, config=config, source=source,
+        counts=counts, samples=samples)
+
+
+def _session_states_book_from(*, study, date_from, date_to, symbol, cache_dir, data_dir, min_n, config, source,
+                              counts, samples):
+    from backend.probability.session_states_book import SessionStatesStats
+    from backend.probability.studies.session_states import aggregate_samples
+
     detail = SessionStatesStats(
         provenance={'source': source, 'method': 'close_5m_locations_v1',
                     'profile_inputs': {'klines': 'klines_typical_price_approximation',
@@ -1327,6 +1350,96 @@ def _build_session_states_book(*, study, date_from, date_to, symbol, cache_dir, 
         session_states=detail)
 
 
+def _build_session_null_book(*, study, date_from, date_to, symbol, cache_dir, data_dir, min_n, config, source,
+                             seed, variant, k, placebo_seed):
+    """Study I: H samples beside a level-blind bootstrap of earlier real 5-minute bars."""
+    from backend.probability.events.session_null import (
+        MIN_POOL_DAYS, POOL_WINDOW_DAYS, VOL_BARS, log_bars, placebo_levels, simulate_null, slot_volatilities,
+    )
+    from backend.probability.events.session_states import complete_day_bars, day_samples, parse_levels
+    from backend.probability.session_null_book import SessionNullStats
+    from backend.probability.studies.session_null import SIGNIFICANCE_Q, aggregate_null
+
+    if variant not in ('M1', 'M2') or type(k) is not int or k < 1:
+        raise ValueError('build_book: study I needs null_variant M1|M2 and a positive null_k')
+    if placebo_seed is not None and type(placebo_seed) is not int:
+        raise ValueError('build_book: null_placebo_seed must be an integer or None')
+    dates = _date_range(date_from, date_to)
+    targets = set(dates)
+    first = date.fromisoformat(date_from) - timedelta(days=POOL_WINDOW_DAYS + 1)
+    history = {}  # day -> (log bars, closes) for complete earlier days only
+    counts = {'requested': len(dates), 'complete': 0, 'missing_context': 0, 'missing_data': 0}
+    h_samples, rows = [], []
+    samples = unavailable = 0
+    for current in _date_range(first.isoformat(), date_to):
+        frame = _load_session_frame(current, symbol=symbol, data_dir=data_dir)
+        if current in targets:
+            levels = _session_levels(current, symbol=symbol, cache_dir=cache_dir, data_dir=data_dir, source=source)
+            classification, bars, h_rows = day_samples(current, frame, levels)
+            counts[classification] += 1
+            h_samples.extend((key, block, year, observed) for _, key, block, year, observed in h_rows)
+            used = parse_levels(levels)
+            if classification == 'complete':
+                null_rows = h_rows
+                if placebo_seed is not None:
+                    used = placebo_levels(used, current, placebo_seed)
+                    shifted = {'val_1D': used[0], 'vpoc_1D': used[1], 'vah_1D': used[2]}
+                    _, bars, null_rows = day_samples(current, frame, shifted)
+                closes = np.array([v['ohlcv_5m_close'] for _, v in bars])
+                previous = history.get((date.fromisoformat(current) - timedelta(days=1)).isoformat())
+                vols = slot_volatilities(closes, previous[1] if previous else None)
+                window = [(date.fromisoformat(current) - timedelta(days=j)).isoformat()
+                          for j in range(1, POOL_WINDOW_DAYS + 1)]
+                pool_days = [d for d in window if d in history]
+                for slot, key, block, year, observed in null_rows:
+                    samples += 1
+                    chosen = pool_days
+                    pool_vols = recent = None
+                    if variant == 'M2':
+                        chosen = [d for d in pool_days if np.isfinite(history[d][2][slot])]
+                        pool_vols = [history[d][2][slot] for d in chosen]
+                        recent = float(vols[slot]) if np.isfinite(vols[slot]) else None
+                    shares = None
+                    if len(chosen) >= MIN_POOL_DAYS:
+                        shares = simulate_null(np.stack([history[d][0] for d in chosen]), pool_dates=chosen,
+                            day=current, block=block, state=key, slot=slot, start=float(closes[slot]), levels=used,
+                            variant=variant, k=k, seed=seed, recent_vol=recent, pool_vols=pool_vols)
+                    if shares is None:
+                        unavailable += 1
+                        continue
+                    rows.append((key, block, year, observed, shares))
+        loaded = complete_day_bars(current, frame)
+        if loaded is not None:
+            bars = loaded[1]
+            closes = np.array([v['ohlcv_5m_close'] for _, v in bars])
+            previous = history.get((date.fromisoformat(current) - timedelta(days=1)).isoformat())
+            history[current] = (log_bars(bars), closes, slot_volatilities(closes, previous[1] if previous else None))
+        stale = (date.fromisoformat(current) - timedelta(days=POOL_WINDOW_DAYS + 1)).isoformat()
+        history.pop(stale, None)
+    cells, tested, significant = aggregate_null(rows, min_n, k)
+    h_book = _session_states_book_from(study=studies_registry.get_study('H'), date_from=date_from, date_to=date_to,
+        symbol=symbol, cache_dir=cache_dir, data_dir=data_dir, min_n=min_n, config=config, source=source,
+        counts=dict(counts), samples=h_samples)
+    detail = SessionNullStats(
+        provenance={'source': source, 'method': 'bootstrap_5m_bars_v1', 'variant': variant, 'k': k, 'seed': seed,
+                    'pool_window_days': POOL_WINDOW_DAYS, 'min_pool_days': MIN_POOL_DAYS, 'vol_bars': VOL_BARS,
+                    'placebo_seed': placebo_seed, 'significance_q': SIGNIFICANCE_Q, 'block_hours': 6,
+                    'h_reference_book_id': h_book.book_id},
+        counts={**counts, 'samples': samples, 'null_unavailable': unavailable,
+                'tested_cells': tested, 'significant_cells': significant},
+        cells=cells)
+    code_hash = _compute_code_hash('I', config, source)
+    feature_hash = _compute_feature_hash('I', source)
+    data_range = f'{date_from}_{date_to}'
+    fingerprint = hashlib.sha256(json.dumps({'detail': detail.to_dict(), 'min_n': min_n},
+        sort_keys=True, separators=(',', ':'), allow_nan=False).encode()).hexdigest()[:8]
+    return ProbabilityBook(book_id=f'I__{data_range}__{code_hash[:8]}__{fingerprint}', study_id='I',
+        study_version=study.version, symbol=symbol.upper(), built_at=f'{date_to}T23:59:59+00:00',
+        data_range=data_range, code_hash=code_hash, feature_hash=feature_hash, calendar_config=config.to_dict(),
+        min_n=min_n, cells=[], global_notes=[_SOURCE_HONESTY_NOTES[source]], live_prior_day_vp=None,
+        session_null=detail)
+
+
 def build_book(
     *,
     study_id: str,
@@ -1339,6 +1452,9 @@ def build_book(
     data_dir: str = "data",
     calendar_config: CalendarConfig | None = None,
     source: str = SOURCE_KLINES,
+    null_variant: str = 'M1',
+    null_k: int = 200,
+    null_placebo_seed: int | None = None,
 ) -> ProbabilityBook:
     """Mine ``study_id`` over ``[date_from, date_to]`` into a
     ``ProbabilityBook`` (design.md §4 "Offline mine -> book").
@@ -1378,6 +1494,13 @@ def build_book(
             "(backend.probability.studies.__init__ imports every shipped "
             "study module for its registration side effect)?"
         )
+
+    if study_id == 'I':
+        klines_spine.clear_memo()
+        return _build_session_null_book(study=study, date_from=date_from, date_to=date_to,
+            symbol=symbol, cache_dir=cache_dir, data_dir=data_dir, min_n=min_n,
+            config=calendar_config or CalendarConfig(), source=source, seed=seed,
+            variant=null_variant, k=null_k, placebo_seed=null_placebo_seed)
 
     if study_id == 'H':
         klines_spine.clear_memo()

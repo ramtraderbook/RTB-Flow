@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING, Any
 if TYPE_CHECKING:
     from backend.probability.session_va_book import SessionVAStats
     from backend.probability.session_states_book import SessionStatesStats
+    from backend.probability.session_null_book import SessionNullStats
 
 from backend.probability.stats.descriptives import Descriptives
 
@@ -203,6 +204,7 @@ class ProbabilityBook:
     live_prior_day_vp: PriorDayVP | None = None
     session_va: SessionVAStats | None = None
     session_states: SessionStatesStats | None = None
+    session_null: SessionNullStats | None = None
 
     def to_dict(self) -> dict[str, Any]:
         payload = {
@@ -226,13 +228,21 @@ class ProbabilityBook:
             payload["session_va"] = self.session_va.to_dict()
         if self.session_states is not None:
             payload["session_states"] = self.session_states.to_dict()
+        if self.session_null is not None:
+            payload["session_null"] = self.session_null.to_dict()
         return payload
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "ProbabilityBook":
         from backend.probability.session_va_book import SessionVAStats
         from backend.probability.session_states_book import SessionStatesStats
+        from backend.probability.session_null_book import SessionNullStats
 
+        if ("session_null" in data) != (data.get("study_id") == "I"):
+            raise ValueError("session_null is required only for study I")
+        null = SessionNullStats.from_dict(data["session_null"]) if "session_null" in data else None
+        if null is not None:
+            null.validate_min_n(data["min_n"])
         if ("session_states" in data) != (data.get("study_id") == "H"):
             raise ValueError("session_states is required only for study H")
         states = SessionStatesStats.from_dict(data["session_states"]) if "session_states" in data else None
@@ -257,6 +267,7 @@ class ProbabilityBook:
             live_prior_day_vp=PriorDayVP.from_dict(live_vp_data) if live_vp_data else None,
             session_va=SessionVAStats.from_dict(data["session_va"]) if "session_va" in data else None,
             session_states=states,
+            session_null=null,
         )
 
 
