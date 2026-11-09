@@ -223,3 +223,14 @@ def test_book_i_records_the_placebo_calibration_of_its_variant(monkeypatch):
         'abs_z_gt_1_96_share': [0.1207, 0.1452], 'abs_z_p95': 2.682}
     m1 = build(monkeypatch, frames, closes).to_dict()['session_null']['provenance']
     assert m1['placebo_reference'] is None
+
+
+def test_placebo_reference_rejects_lookalike_seeds(monkeypatch):
+    from backend.probability.session_null_book import SessionNullStats
+    frames, closes = history()
+    detail = build(monkeypatch, frames, closes, null_variant='M4').to_dict()['session_null']
+    for seeds in ([True, 2], [1.0, 2.0]):
+        bad = copy.deepcopy(detail)
+        bad['provenance']['placebo_reference']['placebo_seeds'] = seeds
+        with pytest.raises(ValueError):
+            SessionNullStats.from_dict(bad)

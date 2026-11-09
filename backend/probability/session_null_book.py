@@ -1,4 +1,5 @@
 """Typed, strictly validated payload of the session null baseline book (study I)."""
+import json
 from dataclasses import dataclass
 from math import erfc, isfinite, sqrt
 from typing import Any
@@ -14,6 +15,11 @@ PROVENANCE_KEYS = {'source', 'method', 'variant', 'k', 'seed', 'pool_window_days
 COUNT_KEYS = {'requested', 'complete', 'missing_context', 'missing_data', 'samples', 'null_unavailable',
               'tested_cells', 'significant_cells'}
 OUTCOME_KEYS = {'status', 'n', *STAT_KEYS}
+
+
+def _canonical(x):
+    """Type-strict comparison: True, 1 and 1.0 serialize differently."""
+    return json.dumps(x, sort_keys=True)
 
 
 def _int(x):
@@ -49,7 +55,7 @@ class SessionNullStats:
                 or (p['placebo_seed'] is not None and type(p['placebo_seed']) is not int)
                 or not isinstance(p['h_reference_book_id'], str) or not p['h_reference_book_id'].startswith('H__')
                 or not isinstance(p['source'], str)
-                or p['placebo_reference'] != PLACEBO_REFERENCE.get(p['variant'])):
+                or _canonical(p['placebo_reference']) != _canonical(PLACEBO_REFERENCE.get(p['variant']))):
             raise ValueError('invalid session null provenance')
         c = self.counts
         if not isinstance(c, dict) or set(c) != COUNT_KEYS or not all(_int(c[x]) for x in COUNT_KEYS):
