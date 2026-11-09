@@ -47,3 +47,40 @@ def test_placebo_is_seeded_common_shift():
     shifts = [a[i] - levels[i] for i in range(3)]
     assert shifts[0] == pytest.approx(shifts[1]) == pytest.approx(shifts[2])
     assert 10 <= abs(shifts[0]) <= 40
+
+
+def test_day_remainder_variants_follow_one_real_day_or_its_mirror():
+    from backend.probability.events import session_null
+    bars = np.zeros((40, 288, 3))
+    for d in range(40):
+        bars[d, :, 0] = 0.001 * (d + 1)
+        bars[d, :, 1] = 0.0015 * (d + 1)
+        bars[d, :, 2] = -0.0005 * (d + 1)
+    seen = []
+    original = session_null.evaluate_paths
+    session_null.evaluate_paths = lambda closes, highs, lows, levels: seen.append((closes, highs, lows)) or {}
+    try:
+        simulate_null(bars, pool_dates=dates(40), day='2025-03-02', block='3', state='inside|inside|inside',
+                      slot=280, start=100., levels=(90., 100., 110.), variant='M3', k=50)
+    finally:
+        session_null.evaluate_paths = original
+    closes, highs, lows = seen[0]
+    steps = np.log(closes / 100.)
+    for path in range(50):
+        moves = np.diff(np.concatenate(([0.], steps[path])))
+        assert np.allclose(moves, moves[0])
+        rate = abs(moves[0]) / 0.001
+        assert np.isclose(rate, round(rate)) and 1 <= round(rate) <= 40
+        if moves[0] < 0:
+            opens = np.concatenate(([100.], closes[path, :-1]))
+            assert np.allclose(np.log(highs[path] / opens), 0.0005 * round(rate))
+    assert (steps[:, 0] < 0).any() and (steps[:, 0] > 0).any()
+
+
+def test_m4_scales_the_day_remainder_by_recent_volatility():
+    args = dict(day='2025-03-02', block='0', state='inside|inside|inside', slot=100, start=100.,
+                levels=(99.9, 100., 100.1), k=100)
+    vols = [0.01] * 40
+    calm = simulate_null(pool(40), pool_dates=dates(40), variant='M4', recent_vol=0.000001, pool_vols=vols, **args)
+    wild = simulate_null(pool(40), pool_dates=dates(40), variant='M4', recent_vol=0.01, pool_vols=vols, **args)
+    assert calm['reach_inside'] == 1.0 and wild['reach_above'] + wild['reach_below'] > calm['reach_above'] + calm['reach_below']

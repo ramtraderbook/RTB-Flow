@@ -42,7 +42,7 @@ class SessionNullStats:
         p = self.provenance
         if not isinstance(p, dict) or set(p) != PROVENANCE_KEYS:
             raise ValueError('invalid session null provenance')
-        if (p['method'] != 'bootstrap_5m_bars_v1' or p['variant'] not in ('M1', 'M2') or type(p['k']) is not int
+        if (p['method'] != 'bootstrap_5m_bars_v1' or p['variant'] not in ('M1', 'M2', 'M3', 'M4') or type(p['k']) is not int
                 or p['k'] < 1 or type(p['seed']) is not int or p['pool_window_days'] != 60 or p['min_pool_days'] != 40
                 or p['vol_bars'] != 144 or p['significance_q'] != SIGNIFICANCE_Q or p['block_hours'] != 6
                 or (p['placebo_seed'] is not None and type(p['placebo_seed']) is not int)

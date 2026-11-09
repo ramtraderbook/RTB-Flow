@@ -1360,8 +1360,8 @@ def _build_session_null_book(*, study, date_from, date_to, symbol, cache_dir, da
     from backend.probability.session_null_book import SessionNullStats
     from backend.probability.studies.session_null import SIGNIFICANCE_Q, aggregate_null
 
-    if variant not in ('M1', 'M2') or type(k) is not int or k < 1:
-        raise ValueError('build_book: study I needs null_variant M1|M2 and a positive null_k')
+    if variant not in ('M1', 'M2', 'M3', 'M4') or type(k) is not int or k < 1:
+        raise ValueError('build_book: study I needs null_variant M1|M2|M3|M4 and a positive null_k')
     if placebo_seed is not None and type(placebo_seed) is not int:
         raise ValueError('build_book: null_placebo_seed must be an integer or None')
     dates = _date_range(date_from, date_to)
@@ -1395,7 +1395,7 @@ def _build_session_null_book(*, study, date_from, date_to, symbol, cache_dir, da
                     samples += 1
                     chosen = pool_days
                     pool_vols = recent = None
-                    if variant == 'M2':
+                    if variant in ('M2', 'M4'):
                         chosen = [d for d in pool_days if np.isfinite(history[d][2][slot])]
                         pool_vols = [history[d][2][slot] for d in chosen]
                         recent = float(vols[slot]) if np.isfinite(vols[slot]) else None

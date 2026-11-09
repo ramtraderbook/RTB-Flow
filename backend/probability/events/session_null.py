@@ -17,6 +17,9 @@ from backend.probability.events.session_states import LOCATIONS, OUTCOMES
 POOL_WINDOW_DAYS = 60
 MIN_POOL_DAYS = 40
 VOL_BARS = 144
+VARIANTS = ('M1', 'M2', 'M3', 'M4')
+SCALED = ('M2', 'M4')
+DAY_REMAINDER = ('M3', 'M4')
 
 
 def _rng(*parts):
@@ -96,13 +99,13 @@ def simulate_null(pool, *, pool_dates, day, block, state, slot, start, levels,
     assert len(set(parsed_dates)) == len(parsed_dates)
     if len(pool) < MIN_POOL_DAYS:
         return None
-    if len(pool) > POOL_WINDOW_DAYS or not 0 <= slot < 287 or k < 1 or variant not in ('M1', 'M2'):
+    if len(pool) > POOL_WINDOW_DAYS or not 0 <= slot < 287 or k < 1 or variant not in VARIANTS:
         raise ValueError('invalid simulation parameters')
     pool = np.asarray(pool, dtype=float)
     if pool.shape != (len(pool_dates), 288, 3) or not np.isfinite(pool).all() or not np.isfinite(start) or start <= 0:
         raise ValueError('invalid bar pool')
     scale = 1.
-    if variant == 'M2':
+    if variant in SCALED:
         vols = np.asarray(pool_vols, dtype=float) if pool_vols is not None else np.array([])
         if len(vols) != len(pool) or not np.isfinite(vols).all() or recent_vol is None or not np.isfinite(recent_vol):
             return None
@@ -112,8 +115,15 @@ def simulate_null(pool, *, pool_dates, day, block, state, slot, start, levels,
         scale = float(recent_vol) / median
     steps = 287 - slot
     rng = _rng('session-null-v1', seed, day, block, state, variant)
-    indices = rng.integers(len(pool), size=(k, steps))
-    drawn = pool[indices, np.arange(slot + 1, 288)] * scale
+    if variant in DAY_REMAINDER:
+        # One real day's remainder per path, mirrored for half of the draws (up and down swapped).
+        drawn = pool[rng.integers(len(pool), size=k), slot + 1:288].copy()
+        mirror = rng.random(k) < .5
+        drawn[mirror] = -drawn[mirror][:, :, [0, 2, 1]]
+        drawn *= scale
+    else:
+        indices = rng.integers(len(pool), size=(k, steps))
+        drawn = pool[indices, np.arange(slot + 1, 288)] * scale
     close_logs = np.cumsum(drawn[:, :, 0], axis=1)
     open_logs = np.concatenate((np.zeros((k, 1)), close_logs[:, :-1]), axis=1)
     closes = start * np.exp(close_logs)
