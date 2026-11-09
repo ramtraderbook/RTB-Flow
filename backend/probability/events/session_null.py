@@ -36,7 +36,7 @@ def _rng(*parts):
 def placebo_levels(levels, day, seed):
     """Translate all three levels together, reproducibly for a UTC day."""
     val, vpoc, vah = levels
-    if not (0 < val < vah and val <= vpoc <= vah):
+    if not all(np.isfinite((val, vpoc, vah))) or not (0 < val < vah and val <= vpoc <= vah):
         raise ValueError('invalid levels')
     rng = _rng('placebo-v1', seed, day)
     offset = rng.uniform(.5, 2.) * (vah - val) * rng.choice((-1, 1))
