@@ -1452,7 +1452,7 @@ def build_book(
     data_dir: str = "data",
     calendar_config: CalendarConfig | None = None,
     source: str = SOURCE_KLINES,
-    null_variant: str = 'M1',
+    null_variant: str = 'M4',
     null_k: int = 200,
     null_placebo_seed: int | None = None,
 ) -> ProbabilityBook:

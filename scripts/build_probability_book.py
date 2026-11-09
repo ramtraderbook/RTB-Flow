@@ -104,8 +104,8 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="Shorthand for --source klines+flow (ignored if --source is explicit).",
     )
-    p.add_argument("--null-variant", choices=("M1", "M2", "M3", "M4"), default="M1",
-                   help="Study I only: M1/M2 draw each bar from a random earlier day, M3/M4 follow one earlier day's remainder or its mirror; M2/M4 scale by recent volatility. Default: M1")
+    p.add_argument("--null-variant", choices=("M1", "M2", "M3", "M4"), default="M4",
+                   help="Study I only: M1/M2 draw each bar from a random earlier day, M3/M4 follow one earlier day's remainder or its mirror; M2/M4 scale by recent volatility. Default: M4 (chosen by the placebo control)")
     p.add_argument("--null-k", type=int, default=200, help="Study I only: simulated paths per sample. Default: 200")
     p.add_argument("--null-placebo-seed", type=int, default=None,
                    help="Study I only: shift the levels by a seeded placebo offset (calibration control).")

@@ -2,7 +2,7 @@
 
 Study I asks whether the study H frequencies say more than chance. For every H sample it also computes what a "level-blind walker" would have done: a price path built from real BTC 5-minute bars that knows nothing about the prior-day Value Area. If the real share and the walker's share match, the levels add nothing beyond volatility; if they differ consistently, the levels carry information.
 
-Study I is opt-in and offline. Build it with `--study I` using `scripts/build_probability_book.py`; the daily refresh excludes it from its default and `all` selections (use `--studies I` explicitly). Frequencies are historical descriptions, not trading recommendations.
+Study I is opt-in and offline. Build it with `--study I` using `scripts/build_probability_book.py` (default variant `M4`, chosen by the placebo control; see the [report](SESSION_NULL_BASELINE_REPORT.md)); the daily refresh excludes it from its default and `all` selections (use `--studies I` explicitly). Frequencies are historical descriptions, not trading recommendations.
 
 ## Method
 

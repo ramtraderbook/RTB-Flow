@@ -204,3 +204,12 @@ def test_study_i_is_opt_in_for_refresh():
     assert 'I' not in parse_studies_arg('all')
     assert parse_studies_arg('') == ['A', 'B', 'C', 'D', 'E', 'F']
     assert parse_studies_arg('I') == ['I']
+
+
+def test_placebo_chosen_m4_is_the_default_variant(monkeypatch):
+    import inspect
+    import sys
+    from scripts import build_probability_book
+    assert inspect.signature(runner.build_book).parameters['null_variant'].default == 'M4'
+    monkeypatch.setattr(sys, 'argv', ['build_probability_book.py', '--study', 'I', '--from', day(62), '--to', day(62)])
+    assert build_probability_book.parse_args().null_variant == 'M4'
