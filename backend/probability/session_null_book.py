@@ -3,13 +3,14 @@ from dataclasses import dataclass
 from math import erfc, isfinite, sqrt
 from typing import Any
 
+from backend.probability.events.session_null import PLACEBO_REFERENCE
 from backend.probability.events.session_states import LOCATIONS, OUTCOMES
 from backend.probability.studies.session_null import (
     SIGNIFICANCE_Q, STAT_KEYS, benjamini_hochberg, verdict_of,
 )
 
 PROVENANCE_KEYS = {'source', 'method', 'variant', 'k', 'seed', 'pool_window_days', 'min_pool_days', 'vol_bars',
-                   'placebo_seed', 'significance_q', 'block_hours', 'h_reference_book_id'}
+                   'placebo_seed', 'placebo_reference', 'significance_q', 'block_hours', 'h_reference_book_id'}
 COUNT_KEYS = {'requested', 'complete', 'missing_context', 'missing_data', 'samples', 'null_unavailable',
               'tested_cells', 'significant_cells'}
 OUTCOME_KEYS = {'status', 'n', *STAT_KEYS}
@@ -47,7 +48,8 @@ class SessionNullStats:
                 or p['vol_bars'] != 144 or p['significance_q'] != SIGNIFICANCE_Q or p['block_hours'] != 6
                 or (p['placebo_seed'] is not None and type(p['placebo_seed']) is not int)
                 or not isinstance(p['h_reference_book_id'], str) or not p['h_reference_book_id'].startswith('H__')
-                or not isinstance(p['source'], str)):
+                or not isinstance(p['source'], str)
+                or p['placebo_reference'] != PLACEBO_REFERENCE.get(p['variant'])):
             raise ValueError('invalid session null provenance')
         c = self.counts
         if not isinstance(c, dict) or set(c) != COUNT_KEYS or not all(_int(c[x]) for x in COUNT_KEYS):

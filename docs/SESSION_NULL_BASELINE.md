@@ -28,7 +28,7 @@ For each state, block and outcome with at least `min_n` usable samples:
 | `verdict` | `above_chance` / `below_chance` when `q ≤ 0.05`, else `like_chance` |
 | `years_same_sign`, `years_opposite_sign` | Years whose own edge has the same / opposite sign as the overall edge |
 
-Cells below `min_n` are `INSUFFICIENT_DATA` with every statistic `null`. The `session_null` book field also records provenance (variant, K, seed, pool rules, placebo seed) and the `book_id` that study H produces for the same range and settings.
+Cells below `min_n` are `INSUFFICIENT_DATA` with every statistic `null`. The `session_null` book field also records provenance (variant, K, seed, pool rules, placebo seed), the placebo calibration of the variant (`placebo_reference`: report, placebo seeds, share of |z| > 1.96 and the 95th-percentile |z|; `null` for variants without one) and the `book_id` that study H produces for the same range and settings.
 
 ## Limits
 

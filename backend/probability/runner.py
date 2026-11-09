@@ -1354,7 +1354,8 @@ def _build_session_null_book(*, study, date_from, date_to, symbol, cache_dir, da
                              seed, variant, k, placebo_seed):
     """Study I: H samples beside a level-blind bootstrap of earlier real 5-minute bars."""
     from backend.probability.events.session_null import (
-        MIN_POOL_DAYS, POOL_WINDOW_DAYS, VOL_BARS, log_bars, placebo_levels, simulate_null, slot_volatilities,
+        MIN_POOL_DAYS, PLACEBO_REFERENCE, POOL_WINDOW_DAYS, VOL_BARS, log_bars, placebo_levels, simulate_null,
+        slot_volatilities,
     )
     from backend.probability.events.session_states import complete_day_bars, day_samples, parse_levels
     from backend.probability.session_null_book import SessionNullStats
@@ -1423,7 +1424,8 @@ def _build_session_null_book(*, study, date_from, date_to, symbol, cache_dir, da
     detail = SessionNullStats(
         provenance={'source': source, 'method': 'bootstrap_5m_bars_v1', 'variant': variant, 'k': k, 'seed': seed,
                     'pool_window_days': POOL_WINDOW_DAYS, 'min_pool_days': MIN_POOL_DAYS, 'vol_bars': VOL_BARS,
-                    'placebo_seed': placebo_seed, 'significance_q': SIGNIFICANCE_Q, 'block_hours': 6,
+                    'placebo_seed': placebo_seed, 'placebo_reference': PLACEBO_REFERENCE.get(variant),
+                    'significance_q': SIGNIFICANCE_Q, 'block_hours': 6,
                     'h_reference_book_id': h_book.book_id},
         counts={**counts, 'samples': samples, 'null_unavailable': unavailable,
                 'tested_cells': tested, 'significant_cells': significant},

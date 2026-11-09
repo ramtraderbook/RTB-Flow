@@ -20,6 +20,12 @@ VOL_BARS = 144
 VARIANTS = ('M1', 'M2', 'M3', 'M4')
 SCALED = ('M2', 'M4')
 DAY_REMAINDER = ('M3', 'M4')
+# Placebo calibration of the default walker (docs/SESSION_NULL_BASELINE_REPORT.md): shifted fake levels,
+# full 2020-01-01..2026-11-07 history; real-level results are read against these figures.
+PLACEBO_REFERENCE = {
+    'M4': {'report': 'docs/SESSION_NULL_BASELINE_REPORT.md', 'placebo_seeds': [1, 2],
+           'abs_z_gt_1_96_share': [0.1207, 0.1452], 'abs_z_p95': 2.682},
+}
 
 
 def _rng(*parts):

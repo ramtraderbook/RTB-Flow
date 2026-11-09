@@ -213,3 +213,13 @@ def test_placebo_chosen_m4_is_the_default_variant(monkeypatch):
     assert inspect.signature(runner.build_book).parameters['null_variant'].default == 'M4'
     monkeypatch.setattr(sys, 'argv', ['build_probability_book.py', '--study', 'I', '--from', day(62), '--to', day(62)])
     assert build_probability_book.parse_args().null_variant == 'M4'
+
+
+def test_book_i_records_the_placebo_calibration_of_its_variant(monkeypatch):
+    frames, closes = history()
+    m4 = build(monkeypatch, frames, closes, null_variant='M4').to_dict()['session_null']['provenance']
+    assert m4['placebo_reference'] == {
+        'report': 'docs/SESSION_NULL_BASELINE_REPORT.md', 'placebo_seeds': [1, 2],
+        'abs_z_gt_1_96_share': [0.1207, 0.1452], 'abs_z_p95': 2.682}
+    m1 = build(monkeypatch, frames, closes).to_dict()['session_null']['provenance']
+    assert m1['placebo_reference'] is None
