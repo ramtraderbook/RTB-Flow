@@ -78,7 +78,7 @@ def test_0550_closes_0555_block_zero_and_0555_closes_0600_block_one(monkeypatch)
 
 def test_missing_data_and_invalid_levels(monkeypatch):
     assert build(monkeypatch, frame().iloc[:-1]).to_dict()['session_states']['counts']['missing_data'] == 1
-    assert build(monkeypatch, frame(), {'val_1D': 100, 'vpoc_1D': 100, 'vah_1D': 110}).to_dict()['session_states']['counts']['missing_context'] == 1
+    assert build(monkeypatch, frame(), {'val_1D': 100, 'vpoc_1D': 100, 'vah_1D': 100}).to_dict()['session_states']['counts']['missing_context'] == 1
 
 
 def test_wilson_threshold_and_roundtrip(monkeypatch):

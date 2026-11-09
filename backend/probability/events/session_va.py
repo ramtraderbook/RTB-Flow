@@ -23,10 +23,13 @@ def _price(value: object) -> float | None:
 
 
 def classify_open_zone(open_price: float, *, val: float, vpoc: float, vah: float) -> str:
-    """Nearest prior-VA anchor; ties belong to VPOC, outside stays outside."""
+    """Nearest prior-VA anchor; ties belong to VPOC, outside stays outside.
+
+    VPOC may coincide with VAL or VAH; the shared anchor then counts as VPOC.
+    """
     opening, val, vpoc, vah = map(_price, (open_price, val, vpoc, vah))
-    if None in (opening, val, vpoc, vah) or not val < vpoc < vah:
-        raise ValueError('prices must be finite, positive and VAL < VPOC < VAH')
+    if None in (opening, val, vpoc, vah) or not (val < vah and val <= vpoc <= vah):
+        raise ValueError('prices must be finite, positive, VAL < VAH and VAL <= VPOC <= VAH')
     if opening < val:
         return 'below'
     if opening > vah:
@@ -73,7 +76,7 @@ def daily_evidence(*, date: str, prior_snapshots: list[Snapshot],
     prior = [(ts, values) for ts, values in prior_snapshots if start - DAY_MS < ts <= start]
     vp = resolve_prior_day_vp(event_ts_ms=start, d_minus_1_snapshots=prior, d_snapshots=[])
     val, vpoc, vah = (_price(vp.get(key)) for key in ('val_1D', 'vpoc_1D', 'vah_1D'))
-    if None in (opening, val, vpoc, vah) or not val < vpoc < vah:
+    if None in (opening, val, vpoc, vah) or not (val < vah and val <= vpoc <= vah):
         return None
     zone = classify_open_zone(opening, val=val, vpoc=vpoc, vah=vah)
     first = 'missing'

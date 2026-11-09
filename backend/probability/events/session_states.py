@@ -26,12 +26,15 @@ def evaluate_outcomes(later_bars, val, vpoc, vah):
 
 
 def parse_levels(levels):
-    """Return finite (VAL, VPOC, VAH) with VAL < VPOC < VAH, or None."""
+    """Return finite (VAL, VPOC, VAH) with VAL < VAH and VAL <= VPOC <= VAH, or None.
+
+    VPOC may sit on VAL or VAH when the value area expanded from the POC in one direction only.
+    """
     try:
         val, vpoc, vah = (float(levels[k]) for k in ('val_1D', 'vpoc_1D', 'vah_1D'))
     except (KeyError, TypeError, ValueError, OverflowError):
         return None
-    if not all(map(isfinite, (val, vpoc, vah))) or not val < vpoc < vah:
+    if not all(map(isfinite, (val, vpoc, vah))) or not (val < vah and val <= vpoc <= vah):
         return None
     return val, vpoc, vah
 

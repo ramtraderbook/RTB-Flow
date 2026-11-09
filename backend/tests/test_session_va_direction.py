@@ -28,7 +28,7 @@ def test_zones_and_midpoint_ties(price, zone):
     assert classify_open_zone(price, val=90, vpoc=100, vah=120) == zone
 
 
-@pytest.mark.parametrize('values', [(0, 100, 120), (90, 90, 120), (90, 121, 120),
+@pytest.mark.parametrize('values', [(0, 100, 120), (90, 90, 90), (90, 89, 120), (90, 121, 120),
                                     (float('nan'), 100, 120), (90, 100, float('inf'))])
 def test_invalid_prior_levels(values):
     assert evidence(bars(), [(START, dict(zip(('val_1D', 'vpoc_1D', 'vah_1D'), values)))]) is None
