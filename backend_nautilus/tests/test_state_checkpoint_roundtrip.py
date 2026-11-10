@@ -213,3 +213,94 @@ def test_interrupted_build_resumes_from_checkpoint_bit_identical(
             assert got[0] == exp[0], f"{d}: snapshot timestamp differs"
             assert got[1] == exp[1], f"{d}: registry values differ at {got[0]}"
             assert got[2] == exp[2], f"{d}: snapshot metadata differs at {got[0]}"
+
+
+def _interrupt_during_day4(cli, chunk, save_from, args, monkeypatch) -> None:
+    original_replay = cli.replay_one_day
+    calls = {"n": 0}
+
+    def killing_replay(*a, **kw):
+        calls["n"] += 1
+        if calls["n"] == 4:
+            raise _SimulatedKill("kill during day 4")
+        return original_replay(*a, **kw)
+
+    monkeypatch.setattr(cli, "replay_one_day", killing_replay)
+    with pytest.raises(_SimulatedKill):
+        cli._build_chunk(chunk, save_from, args)
+    monkeypatch.setattr(cli, "replay_one_day", original_replay)
+
+
+def test_resume_refuses_when_an_earlier_saved_artifact_is_missing(tmp_path: Path, synthetic_data, monkeypatch, capsys) -> None:
+    """JD-A-001: a checkpoint must not skip a day whose artifact no longer exists."""
+    import scripts.build_cache_nautilus as cli
+    from backend_nautilus.backtest.cache import CacheStorage
+
+    data_dir, chunk = synthetic_data
+    save_from = chunk[2][0]
+    saved_days = [chunk[2][0], chunk[3][0]]
+    ref_cache = tmp_path / "cache_ref"
+    cli._build_chunk(chunk, save_from, _make_args(data_dir, ref_cache, no_checkpoint=True))
+    reference = {d: _comparable(CacheStorage(ref_cache).load(_key_for(d))) for d in saved_days}
+
+    int_cache = tmp_path / "cache_int"
+    args = _make_args(data_dir, int_cache, checkpoint_dir=str(tmp_path / "ckpt"))
+    _interrupt_during_day4(cli, chunk, save_from, args, monkeypatch)
+    storage = CacheStorage(int_cache)
+    day3_path = storage._path_for(_key_for(saved_days[0]))
+    assert day3_path.exists()
+    day3_path.unlink()  # the artifact the checkpoint believes is saved disappears
+    capsys.readouterr()
+
+    resumed = cli._build_chunk(chunk, save_from, args)
+
+    out = capsys.readouterr().out
+    assert f"[checkpoint] REFUSED {chunk[0][0]}__{chunk[-1][0]}.ckpt: earlier saved day {saved_days[0]} has no valid cache artifact" in out
+    assert "chunk starts fresh" in out and "RESUME" not in out
+    assert resumed.errors == [] and resumed.days_cached == 2
+    for d in saved_days:
+        assert _comparable(storage.load(_key_for(d))) == reference[d], f"{d}: fresh rebuild differs from reference"
+
+
+def test_resume_refuses_when_replayed_inputs_changed(tmp_path: Path, synthetic_data, monkeypatch, capsys) -> None:
+    """JD-A-002: state accumulated from one dataset must not resume against another."""
+    import scripts.build_cache_nautilus as cli
+
+    data_dir, chunk = synthetic_data
+    save_from = chunk[2][0]
+    int_cache = tmp_path / "cache_int"
+    args = _make_args(data_dir, int_cache, checkpoint_dir=str(tmp_path / "ckpt"))
+    _interrupt_during_day4(cli, chunk, save_from, args, monkeypatch)
+    # Replace an already-replayed warmup day with different trades (a "corrected" dataset).
+    day2, ms2 = chunk[1]
+    _write_synthetic_day(data_dir / "btcusdt" / "aggTrades" / f"{day2}.parquet", ms2, seed=999)
+    capsys.readouterr()
+
+    resumed = cli._build_chunk(chunk, save_from, args)
+
+    out = capsys.readouterr().out
+    assert f"[checkpoint] REFUSED {chunk[0][0]}__{chunk[-1][0]}.ckpt: input fingerprint mismatch" in out
+    assert "chunk starts fresh" in out and "RESUME" not in out
+    assert resumed.errors == [] and resumed.days_cached == 2
+
+
+def test_different_data_dir_is_a_context_mismatch(tmp_path: Path, synthetic_data, monkeypatch, capsys) -> None:
+    """JD-A-002: the input root is part of the checkpoint identity."""
+    import shutil
+
+    import scripts.build_cache_nautilus as cli
+
+    data_dir, chunk = synthetic_data
+    save_from = chunk[2][0]
+    int_cache = tmp_path / "cache_int"
+    args = _make_args(data_dir, int_cache, checkpoint_dir=str(tmp_path / "ckpt"))
+    _interrupt_during_day4(cli, chunk, save_from, args, monkeypatch)
+    other_root = tmp_path / "data_b"
+    shutil.copytree(data_dir, other_root)
+    capsys.readouterr()
+
+    resumed = cli._build_chunk(chunk, save_from, _make_args(other_root, int_cache, checkpoint_dir=str(tmp_path / "ckpt")))
+
+    out = capsys.readouterr().out
+    assert "[checkpoint] REFUSED" in out and "context mismatch — " in out and "data_dir: checkpoint=" in out
+    assert resumed.errors == [] and resumed.days_cached == 2

@@ -96,6 +96,7 @@ class CheckpointContext:
     chunk_warmup_count: int
     save_from: str
     cache_dir: str
+    data_dir: str = ""  # JD-A-002: input root is part of the identity
 
     def to_dict(self) -> dict[str, Any]:
         d = asdict(self)
@@ -116,6 +117,7 @@ class CheckpointContext:
             chunk_warmup_count=int(d["chunk_warmup_count"]),
             save_from=str(d["save_from"]),
             cache_dir=str(d["cache_dir"]),
+            data_dir=str(d.get("data_dir", "")),
         )
 
 
@@ -129,6 +131,7 @@ class Checkpoint:
     state: bytes
     created_utc: str
     actor_names: tuple[str, ...]
+    input_fingerprint: str = ""
 
 
 # ──────────────────────────────────────────────────────────────────────────
@@ -280,6 +283,17 @@ def restore_state(state: bytes, actors: list[Any], registry: Any, snapper: Any, 
 # File format
 # ──────────────────────────────────────────────────────────────────────────
 
+def _canonical_header_bytes(header: dict[str, Any]) -> bytes:
+    """Deterministic header serialization used by the integrity digest."""
+    return json.dumps(header, sort_keys=True, separators=(",", ":")).encode("utf-8")
+
+
+def _integrity_digest(header_without_digest: dict[str, Any], state: bytes) -> str:
+    """JD-A-003: the digest binds the WHOLE header (progress, counters, context,
+    fingerprint) to the state bytes, so a flipped header byte is refused."""
+    return hashlib.sha256(_canonical_header_bytes(header_without_digest) + state).hexdigest()
+
+
 def write_checkpoint(
     path: Path,
     *,
@@ -288,21 +302,24 @@ def write_checkpoint(
     counters: dict[str, Any],
     state: bytes,
     actor_names_: tuple[str, ...],
+    input_fingerprint: str = "",
 ) -> None:
     """Atomic write: temp file in the same directory, fsync, ``os.replace``."""
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    header = {
+    header: dict[str, Any] = {
         "schema_version": CHECKPOINT_SCHEMA_VERSION,
         "created_utc": datetime.now(timezone.utc).isoformat(),
         "context": context.to_dict(),
-        "next_day_index": int(next_day_index),
+        "next_day_index": next_day_index,
         "counters": counters,
         "actor_names": list(actor_names_),
+        "input_fingerprint": str(input_fingerprint),
         "state_sha256": hashlib.sha256(state).hexdigest(),
         "state_len": len(state),
     }
-    header_bytes = json.dumps(header, sort_keys=True).encode("utf-8")
+    header["integrity_sha256"] = _integrity_digest(header, state)
+    header_bytes = _canonical_header_bytes(header)
     tmp = path.with_name(path.name + ".tmp")
     with open(tmp, "wb") as f:
         f.write(_MAGIC)
@@ -314,8 +331,48 @@ def write_checkpoint(
     os.replace(tmp, path)
 
 
+_COUNTER_LIST_FIELDS = frozenset({"errors", "warmup_days_missing_parquet"})
+
+
+def _is_int(value: Any) -> bool:
+    return type(value) is int  # bool is deliberately excluded
+
+
+def _validate_header_shape(header: Any) -> dict[str, Any]:
+    """Every malformed shape becomes CheckpointRefused (never AttributeError/KeyError/...)."""
+    if not isinstance(header, dict):
+        raise CheckpointRefused("corrupt checkpoint header: expected a JSON object")
+    required = {
+        "schema_version": _is_int,
+        "created_utc": lambda v: isinstance(v, str),
+        "context": lambda v: isinstance(v, dict),
+        "next_day_index": _is_int,
+        "counters": lambda v: isinstance(v, dict),
+        "actor_names": lambda v: isinstance(v, list) and all(isinstance(x, str) for x in v),
+        "input_fingerprint": lambda v: isinstance(v, str),
+        "state_sha256": lambda v: isinstance(v, str),
+        "state_len": lambda v: _is_int(v) and v >= 0,
+        "integrity_sha256": lambda v: isinstance(v, str),
+    }
+    for key, ok in required.items():
+        if key not in header:
+            raise CheckpointRefused(f"corrupt checkpoint header: missing field {key!r}")
+        if not ok(header[key]):
+            raise CheckpointRefused(f"corrupt checkpoint header: invalid field {key!r}")
+    for key, value in header["counters"].items():
+        if not isinstance(key, str):
+            raise CheckpointRefused("corrupt checkpoint header: invalid counters")
+        if key in _COUNTER_LIST_FIELDS:
+            if not isinstance(value, list) or not all(isinstance(x, str) for x in value):
+                raise CheckpointRefused(f"corrupt checkpoint header: invalid counter {key!r}")
+        elif not _is_int(value) or value < 0:
+            raise CheckpointRefused(f"corrupt checkpoint header: invalid counter {key!r}")
+    return header
+
+
 def read_checkpoint(path: Path, *, expected_context: CheckpointContext) -> Checkpoint:
-    """Verify magic, header, context and SHA-256; never unpickles here."""
+    """Verify magic, header shape, context, lengths, state SHA-256, the header+state
+    integrity digest and the progress range; never unpickles here."""
     path = Path(path)
     try:
         raw = path.read_bytes()
@@ -328,16 +385,17 @@ def read_checkpoint(path: Path, *, expected_context: CheckpointContext) -> Check
     if len(raw) < hstart + hlen:
         raise CheckpointRefused("truncated checkpoint (header incomplete)")
     try:
-        header = json.loads(raw[hstart: hstart + hlen].decode("utf-8"))
+        parsed = json.loads(raw[hstart: hstart + hlen].decode("utf-8"))
     except (ValueError, UnicodeDecodeError) as exc:
         raise CheckpointRefused(f"corrupt checkpoint header: {exc}") from exc
-    if header.get("schema_version") != CHECKPOINT_SCHEMA_VERSION:
+    if isinstance(parsed, dict) and parsed.get("schema_version") != CHECKPOINT_SCHEMA_VERSION:
         raise CheckpointRefused(
-            f"checkpoint schema_version {header.get('schema_version')!r} != {CHECKPOINT_SCHEMA_VERSION}"
+            f"checkpoint schema_version {parsed.get('schema_version')!r} != {CHECKPOINT_SCHEMA_VERSION}"
         )
+    header = _validate_header_shape(parsed)
     try:
         stored = CheckpointContext.from_dict(header["context"])
-    except (KeyError, TypeError, ValueError) as exc:
+    except (KeyError, TypeError, ValueError, AttributeError) as exc:
         raise CheckpointRefused(f"corrupt checkpoint context: {exc}") from exc
     if stored != expected_context:
         diffs = [
@@ -347,20 +405,28 @@ def read_checkpoint(path: Path, *, expected_context: CheckpointContext) -> Check
         ]
         raise CheckpointRefused("context mismatch — " + "; ".join(diffs))
     state = raw[hstart + hlen:]
-    if len(state) != int(header.get("state_len", -1)):
+    if len(state) != header["state_len"]:
         raise CheckpointRefused(
-            f"truncated checkpoint (state {len(state)} bytes, header says {header.get('state_len')})"
+            f"truncated checkpoint (state {len(state)} bytes, header says {header['state_len']})"
         )
-    digest = hashlib.sha256(state).hexdigest()
-    if digest != header.get("state_sha256"):
+    if hashlib.sha256(state).hexdigest() != header["state_sha256"]:
         raise CheckpointRefused("state SHA-256 mismatch (corrupt checkpoint)")
+    without_digest = {k: v for k, v in header.items() if k != "integrity_sha256"}
+    if _integrity_digest(without_digest, state) != header["integrity_sha256"]:
+        raise CheckpointRefused("checkpoint integrity SHA-256 mismatch (header or state tampered)")
+    index = header["next_day_index"]
+    if not 1 <= index <= len(expected_context.chunk_days):
+        raise CheckpointRefused(
+            f"invalid next_day_index {index!r} (chunk has {len(expected_context.chunk_days)} days)"
+        )
     return Checkpoint(
         context=stored,
-        next_day_index=int(header["next_day_index"]),
-        counters=dict(header.get("counters") or {}),
+        next_day_index=index,
+        counters=dict(header["counters"]),
         state=state,
-        created_utc=str(header.get("created_utc", "")),
-        actor_names=tuple(header.get("actor_names") or ()),
+        created_utc=header["created_utc"],
+        actor_names=tuple(header["actor_names"]),
+        input_fingerprint=header["input_fingerprint"],
     )
 
 

@@ -620,7 +620,27 @@ def _checkpoint_context(cache_context, args: argparse.Namespace, chunk_days, chu
         chunk_warmup_count=int(chunk_warmup_count),
         save_from=str(save_from_day or ""),
         cache_dir=str(Path(args.cache_dir).resolve()),
+        data_dir=str(Path(args.data_dir).resolve()),  # JD-A-002
     )
+
+
+def _input_fingerprint(args: argparse.Namespace, chunk_days, upto_index: int) -> str:
+    """JD-A-002: identity of the aggTrades parquets already replayed (indices < upto_index).
+
+    sha256 over one 'relative_path:size:mtime_ns' line per existing parquet; a
+    replaced/corrected input file changes it and the checkpoint is refused.
+    """
+    import hashlib
+
+    root = Path(args.data_dir)
+    digest = hashlib.sha256()
+    for day_str, _ in chunk_days[:max(0, int(upto_index))]:
+        rel = Path(args.symbol) / "aggTrades" / f"{day_str}.parquet"
+        p = root / rel
+        if p.exists():
+            st = p.stat()
+            digest.update(f"{rel.as_posix()}:{st.st_size}:{st.st_mtime_ns}\n".encode("utf-8"))
+    return digest.hexdigest()
 
 
 def _build_chunk(
@@ -856,6 +876,24 @@ def _build_chunk(
     elif ckpt_path is not None and ckpt_path.exists():
         try:
             ckpt = read_checkpoint(ckpt_path, expected_context=ckpt_context)
+            # JD-A-002: the inputs replayed so far must be the same files.
+            current_fp = _input_fingerprint(args, chunk_days, ckpt.next_day_index)
+            if current_fp != ckpt.input_fingerprint:
+                raise CheckpointRefused(
+                    "input fingerprint mismatch — the aggTrades parquets replayed before "
+                    f"day {ckpt.next_day_index} differ from the checkpointed inputs"
+                )
+            # JD-A-001: every already-saved day must still have a valid artifact;
+            # resume cannot rebuild one day (its actor state is gone), so refuse.
+            for day_str, _ in chunk_days[: ckpt.next_day_index]:
+                if day_str in save_dates and not _day_cached_with_matching_warmup(
+                    storage, CacheKey.from_context(cache_context, date=day_str),
+                    expected_warmup_days=chunk_warmup_count,
+                    expected_chunk_start_day=chunk_days[0][0],
+                ):
+                    raise CheckpointRefused(
+                        f"earlier saved day {day_str} has no valid cache artifact"
+                    )
         except CheckpointRefused as exc:
             stale = quarantine_checkpoint(ckpt_path)
             msg = (
@@ -910,6 +948,7 @@ def _build_chunk(
             },
             state=capture_state(actors, registry, snapper),
             actor_names_=actor_names(actors),
+            input_fingerprint=_input_fingerprint(args, chunk_days, next_index),
         )
 
     try:

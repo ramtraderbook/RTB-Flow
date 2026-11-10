@@ -38,9 +38,28 @@ def _ctx(**overrides) -> CheckpointContext:
         chunk_warmup_count=2,
         save_from="2026-03-12",
         cache_dir="C:/tmp/cache",
+        data_dir="C:/tmp/data",
     )
     base.update(overrides)
     return CheckpointContext(**base)
+
+
+def _write_raw(path: Path, header_obj, state: bytes = b"xyz") -> None:
+    """Write a checkpoint file with an arbitrary (possibly malformed) header."""
+    import json
+    import struct
+
+    hb = json.dumps(header_obj, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    path.write_bytes(b"RTBCKPT1" + struct.pack(">I", len(hb)) + hb + state)
+
+
+def _valid_header(path: Path):
+    import json
+    import struct
+
+    raw = path.read_bytes()
+    (hlen,) = struct.unpack(">I", raw[8:12])
+    return json.loads(raw[12:12 + hlen]), raw[12 + hlen:]
 
 
 def _write(path: Path, ctx: CheckpointContext, state: bytes = b"\x80\x05N.") -> None:
@@ -69,6 +88,7 @@ def test_roundtrip_header_is_verified_and_returned(tmp_path: Path) -> None:
         ("chunk_warmup_count", 60, "chunk_warmup_count: checkpoint=2 current=60"),
         ("save_from", "2026-03-13", "save_from: checkpoint='2026-03-12' current='2026-03-13'"),
         ("cache_dir", "D:/other", "cache_dir: checkpoint='C:/tmp/cache' current='D:/other'"),
+        ("data_dir", "D:/data", "data_dir: checkpoint='C:/tmp/data' current='D:/data'"),  # JD-A-002
     ],
 )
 def test_context_mismatch_is_refused_with_exact_field(tmp_path: Path, field, value, expected_fragment) -> None:
@@ -225,3 +245,81 @@ def test_force_never_resumes_from_checkpoint(tmp_path: Path, capsys) -> None:
     assert not ckpt_path.exists()
     assert result.errors == [] and result.days_cached == 1
     assert CacheStorage(cache_dir).load(_key_for(chunk[1][0])) is not None
+
+
+# ── JD-A-003: progress/counters are integrity-bound and range-validated ──────
+
+
+def test_header_tampering_within_range_is_refused(tmp_path: Path) -> None:
+    """Flipping next_day_index 3 → 2 keeps the state SHA valid; the digest must catch it."""
+    p = tmp_path / "c.ckpt"
+    _write(p, _ctx())
+    header, state = _valid_header(p)
+    header["next_day_index"] = 2
+    _write_raw(p, header, state)
+    with pytest.raises(CheckpointRefused) as info:
+        read_checkpoint(p, expected_context=_ctx())
+    assert info.value.reason == "checkpoint integrity SHA-256 mismatch (header or state tampered)"
+
+
+@pytest.mark.parametrize("index", [0, 5, -1])
+def test_out_of_range_index_is_refused(tmp_path: Path, index: int) -> None:
+    p = tmp_path / "c.ckpt"
+    write_checkpoint(p, context=_ctx(), next_day_index=index, counters={}, state=b"x", actor_names_=())
+    with pytest.raises(CheckpointRefused) as info:
+        read_checkpoint(p, expected_context=_ctx())
+    assert info.value.reason == f"invalid next_day_index {index!r} (chunk has 4 days)"
+
+
+@pytest.mark.parametrize("index", [True, "3", 3.0, None])
+def test_non_integer_index_is_refused(tmp_path: Path, index) -> None:
+    p = tmp_path / "c.ckpt"
+    write_checkpoint(p, context=_ctx(), next_day_index=index, counters={}, state=b"x", actor_names_=())  # type: ignore[arg-type]
+    with pytest.raises(CheckpointRefused) as info:
+        read_checkpoint(p, expected_context=_ctx())
+    assert info.value.reason == "corrupt checkpoint header: invalid field 'next_day_index'"
+
+
+@pytest.mark.parametrize("counters,field", [
+    ({"days_cached": -1}, "days_cached"),
+    ({"total_ticks": "12"}, "total_ticks"),
+    ({"errors": "not-a-list"}, "errors"),
+    ({"days_cached": True}, "days_cached"),
+])
+def test_malformed_counters_are_refused(tmp_path: Path, counters, field) -> None:
+    p = tmp_path / "c.ckpt"
+    write_checkpoint(p, context=_ctx(), next_day_index=1, counters=counters, state=b"x", actor_names_=())
+    with pytest.raises(CheckpointRefused) as info:
+        read_checkpoint(p, expected_context=_ctx())
+    assert info.value.reason == f"corrupt checkpoint header: invalid counter {field!r}"
+
+
+def test_malformed_header_shapes_raise_only_checkpoint_refused(tmp_path: Path) -> None:
+    """A list header, a non-numeric state_len and a missing next_day_index are all
+    refused (quarantined by the builder) instead of raising AttributeError/ValueError/KeyError."""
+    p = tmp_path / "c.ckpt"
+    _write(p, _ctx())
+    header, state = _valid_header(p)
+
+    _write_raw(p, [header], state)
+    with pytest.raises(CheckpointRefused) as info:
+        read_checkpoint(p, expected_context=_ctx())
+    assert info.value.reason == "corrupt checkpoint header: expected a JSON object"
+
+    bad = dict(header); bad["state_len"] = "three"
+    _write_raw(p, bad, state)
+    with pytest.raises(CheckpointRefused) as info:
+        read_checkpoint(p, expected_context=_ctx())
+    assert info.value.reason == "corrupt checkpoint header: invalid field 'state_len'"
+
+    bad = dict(header); del bad["next_day_index"]
+    _write_raw(p, bad, state)
+    with pytest.raises(CheckpointRefused) as info:
+        read_checkpoint(p, expected_context=_ctx())
+    assert info.value.reason == "corrupt checkpoint header: missing field 'next_day_index'"
+
+
+def test_input_fingerprint_roundtrips_in_header(tmp_path: Path) -> None:
+    p = tmp_path / "c.ckpt"
+    write_checkpoint(p, context=_ctx(), next_day_index=2, counters={}, state=b"x", actor_names_=(), input_fingerprint="ab" * 32)
+    assert read_checkpoint(p, expected_context=_ctx()).input_fingerprint == "ab" * 32
