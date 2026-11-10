@@ -11,10 +11,10 @@ Both engines publish `delta_history_{tf}` (and `cvd_history_{tf}`) with warm-up 
 
 ## Tasks
 
-- [ ] T1 (S1) Legacy seeds in ms + RED/GREEN test. Route: inline. Commit: pending
-- [ ] T2 (S2) Nautilus actors close with ms + RED/GREEN test. Route: inline. Commit: pending
-- [ ] T3 (S3) Update parity tests' master-calculator units; run delta/cvd parity + audit hardening + legacy orderflow tests. Route: inline. Commit: pending
-- [ ] T4 (S4) Record new producer hash; note in issue thread (comment) after owner review. Route: inline. Commit: n/a
+- [x] T1 (S1) Legacy seeds in ms + RED/GREEN test. Route: inline. Commit: 9af9dd9 — RED 4 FAIL (seed seconds + live ms, delta & cvd, 1h/4h) → GREEN 22 PASS incl. determinism/cvd tests.
+- [x] T2 (S2) Nautilus actors close with ms + RED/GREEN test. Route: inline. Commit: 9af9dd9 — RED 4 FAIL (live in seconds) → GREEN.
+- [x] T3 (S3) Update parity tests' master-calculator units; run delta/cvd parity + audit hardening + legacy orderflow tests. Route: inline. Commit: 9af9dd9 — 9 files: 91 PASS / 3 skip (Nautilus), 22 PASS (Legacy).
+- [x] T4 (S4) Record new producer hash: 1178ae1b1dc2cdf6 (was 1f15e06d72896c4a). Issue comment deferred to owner (publishing). Commit: n/a
 
 ## Log
 
