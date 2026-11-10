@@ -842,7 +842,18 @@ def _build_chunk(
     )
     start_index = 0
     restore_fn = None
-    if ckpt_path is not None and ckpt_path.exists():
+    if ckpt_path is not None and ckpt_path.exists() and args.force:
+        # --force means "re-convert already cached days": resuming from a
+        # checkpoint would skip exactly those days and keep their old artifacts
+        # while reporting cumulative success. Never resume under --force.
+        stale = quarantine_checkpoint(ckpt_path)
+        msg = (
+            f"[checkpoint] IGNORED {ckpt_path.name}: --force requested, resume disabled — "
+            f"renamed to {stale.name}; chunk starts fresh and re-converts every day."
+        )
+        _log.warning(msg)
+        print(f"  {msg}")
+    elif ckpt_path is not None and ckpt_path.exists():
         try:
             ckpt = read_checkpoint(ckpt_path, expected_context=ckpt_context)
         except CheckpointRefused as exc:

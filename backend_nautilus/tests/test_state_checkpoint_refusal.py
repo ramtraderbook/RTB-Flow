@@ -187,3 +187,41 @@ def test_builder_quarantines_refused_checkpoint_and_builds_fresh(tmp_path: Path,
     assert result.errors == []
     assert result.days_cached == 1
     assert CacheStorage(cache_dir).load(_key_for(chunk[1][0])) is not None
+
+
+def test_force_never_resumes_from_checkpoint(tmp_path: Path, capsys) -> None:
+    """R4-force-resume: --force re-converts every day; a checkpoint must not skip any."""
+    for _mod_name in list(sys.modules):
+        if _mod_name == "scripts" or _mod_name.startswith("scripts."):
+            del sys.modules[_mod_name]
+    import scripts.build_cache_nautilus as cli
+    from backend_nautilus.backtest.cache import CacheStorage
+    from backend_nautilus.tests.test_state_checkpoint_roundtrip import (
+        _days, _key_for, _write_synthetic_day,
+    )
+
+    data_dir = tmp_path / "data"
+    chunk = _days("2026-03-10", 2)
+    for i, (day, ms) in enumerate(chunk):
+        _write_synthetic_day(data_dir / "btcusdt" / "aggTrades" / f"{day}.parquet", ms, seed=11 + i, ticks=200)
+    cache_dir = tmp_path / "cache"
+    args = argparse.Namespace(
+        date_from=chunk[0][0], date_to=chunk[-1][0], strategy=None, symbol="btcusdt",
+        data_dir=str(data_dir),
+        strategies_dir=str(Path(_PROJECT_ROOT) / "backend" / "signals" / "strategies"),
+        cache_dir=str(cache_dir), chunk_days=2, warmup_days=1, workers=1, verbose=False,
+        dry_run=False, force=True, imbalance_warmup_days=0,
+    )
+    ckpt_path = cli._checkpoint_path(args, chunk)
+    _write(ckpt_path, _ctx(), state=b"would-skip-days")  # any checkpoint: force must not even read it
+
+    result = cli._build_chunk(chunk, chunk[1][0], args)
+
+    out = capsys.readouterr().out
+    assert ("[checkpoint] IGNORED 2026-03-10__2026-03-11.ckpt: --force requested, resume disabled — "
+            "renamed to 2026-03-10__2026-03-11.ckpt.stale; chunk starts fresh and re-converts every day.") in out
+    assert "RESUME" not in out and "REFUSED" not in out
+    assert (cache_dir / "_checkpoints" / "2026-03-10__2026-03-11.ckpt.stale").read_bytes().endswith(b"would-skip-days")
+    assert not ckpt_path.exists()
+    assert result.errors == [] and result.days_cached == 1
+    assert CacheStorage(cache_dir).load(_key_for(chunk[1][0])) is not None
