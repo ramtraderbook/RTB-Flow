@@ -468,6 +468,40 @@ def _chunk_fully_cached_with_matching_warmup(
     return True
 
 
+def _checkpoint_path(args: argparse.Namespace, chunk_days: list[tuple[str, int]]) -> Path | None:
+    """Where this chunk's state checkpoint lives, or None when disabled.
+
+    Default: ``<cache_dir>/_checkpoints/<chunk_start>__<chunk_end>.ckpt``.
+    ``--checkpoint-dir`` overrides the directory; ``--no-checkpoint`` disables.
+    Both are read with ``getattr`` so older callers (tests building a bare
+    ``argparse.Namespace``) keep their previous behaviour.
+    """
+    if getattr(args, "no_checkpoint", False) or not chunk_days:
+        return None
+    base = getattr(args, "checkpoint_dir", None)
+    directory = Path(base) if base else Path(args.cache_dir) / "_checkpoints"
+    return directory / f"{chunk_days[0][0]}__{chunk_days[-1][0]}.ckpt"
+
+
+def _checkpoint_context(cache_context, args: argparse.Namespace, chunk_days, chunk_warmup_count: int, save_from_day: str):
+    """Exact identity a checkpoint must match to be resumed (S3)."""
+    from backend_nautilus.backtest.state_checkpoint import CheckpointContext
+
+    return CheckpointContext(
+        code_hash=cache_context.code_hash,
+        actor_plan_hash=cache_context.actor_plan_hash,
+        execution_mode=cache_context.execution_mode,
+        engine_order_hash=cache_context.engine_order_hash,
+        symbol=str(args.symbol),
+        chunk_start_day=chunk_days[0][0],
+        chunk_end_day=chunk_days[-1][0],
+        chunk_days=tuple(d for d, _ in chunk_days),
+        chunk_warmup_count=int(chunk_warmup_count),
+        save_from=str(save_from_day or ""),
+        cache_dir=str(Path(args.cache_dir).resolve()),
+    )
+
+
 def _build_chunk(
     chunk_days: list[tuple[str, int]],
     save_from_day: str,
@@ -650,7 +684,6 @@ def _build_chunk(
     for actor in actors:
         engine.add_actor(actor)
     engine.add_actor(snapper)
-    engine.add_strategy(strat)
 
     result = BuildChunkResult()
 
@@ -662,8 +695,99 @@ def _build_chunk(
     # AFTER a warmup day's replay_one_day() succeeds (below).
     warmup_days_achieved = 0
 
+    # ── Durable state checkpoint (odd/tasks/cache-state-checkpoint.md S1-S3) ──
+    # After every replayed day (warmup included) the Python state of actors +
+    # snapper + registry is written atomically next to the cache. On a later
+    # run of the SAME chunk/context the build resumes from the next day instead
+    # of replaying the whole chunk and its warmup. Restore happens inside
+    # RestoreActor.on_start — registered LAST so every canonical actor has
+    # already run its own on_start (bar types, subscriptions, seeding) before
+    # its state is overwritten. RestoreActor is additive (like the snapper):
+    # NOT part of FULL_ACTOR_ORDER, so the cache key is unchanged.
+    from backend_nautilus.backtest.state_checkpoint import (
+        CheckpointRefused,
+        RestoreActor,
+        actor_names,
+        capture_state,
+        quarantine_checkpoint,
+        read_checkpoint,
+        restore_state,
+        write_checkpoint,
+    )
+
+    ckpt_path = _checkpoint_path(args, chunk_days)
+    ckpt_context = _checkpoint_context(
+        cache_context, args, chunk_days, chunk_warmup_count, save_from_day,
+    )
+    start_index = 0
+    restore_fn = None
+    if ckpt_path is not None and ckpt_path.exists():
+        try:
+            ckpt = read_checkpoint(ckpt_path, expected_context=ckpt_context)
+        except CheckpointRefused as exc:
+            stale = quarantine_checkpoint(ckpt_path)
+            msg = (
+                f"[checkpoint] REFUSED {ckpt_path.name}: {exc.reason} — "
+                f"renamed to {stale.name}; chunk starts fresh."
+            )
+            _log.warning(msg)
+            print(f"  {msg}")
+        else:
+            start_index = ckpt.next_day_index
+            warmup_days_achieved = int(ckpt.counters.get("warmup_days_achieved", 0))
+            result.days_cached = int(ckpt.counters.get("days_cached", 0))
+            result.total_ticks = int(ckpt.counters.get("total_ticks", 0))
+            result.days_skipped_missing_parquet = int(ckpt.counters.get("days_skipped_missing_parquet", 0))
+            result.days_failed = int(ckpt.counters.get("days_failed", 0))
+            result.errors = list(ckpt.counters.get("errors", []))
+            result.warmup_days_missing_parquet = list(ckpt.counters.get("warmup_days_missing_parquet", []))
+            _state = ckpt.state
+            _names = ckpt.actor_names
+
+            def restore_fn(_state=_state, _names=_names) -> None:
+                restore_state(_state, actors, registry, snapper, expected_actor_names=_names)
+
+            msg = (
+                f"[checkpoint] RESUME {ckpt_path.name} (written {ckpt.created_utc}): "
+                f"{start_index}/{len(chunk_days)} day(s) already replayed, "
+                f"next day {chunk_days[start_index][0] if start_index < len(chunk_days) else 'none'}"
+            )
+            _log.info(msg)
+            print(f"  {msg}")
+
+    restore_actor = RestoreActor(restore_fn)
+    engine.add_actor(restore_actor)
+    engine.add_strategy(strat)
+
+    days_replayed_this_process = 0
+    chunk_aborted = False
+
+    def _write_chunk_checkpoint(next_index: int) -> None:
+        write_checkpoint(
+            ckpt_path,
+            context=ckpt_context,
+            next_day_index=next_index,
+            counters={
+                "warmup_days_achieved": warmup_days_achieved,
+                "days_cached": result.days_cached,
+                "total_ticks": result.total_ticks,
+                "days_skipped_missing_parquet": result.days_skipped_missing_parquet,
+                "days_failed": result.days_failed,
+                "errors": list(result.errors),
+                "warmup_days_missing_parquet": list(result.warmup_days_missing_parquet),
+            },
+            state=capture_state(actors, registry, snapper),
+            actor_names_=actor_names(actors),
+        )
+
     try:
-        for day_str, _ in chunk_days:
+        for day_index, (day_str, _) in enumerate(chunk_days):
+            if day_index < start_index:
+                continue  # already replayed before the interruption (checkpoint resume)
+            # State after the previous day is only capturable once the engine has
+            # run in THIS process (RestoreActor/seeding happen inside the first run).
+            if ckpt_path is not None and days_replayed_this_process > 0:
+                _write_chunk_checkpoint(day_index)
             is_warmup_day = day_str not in save_dates
             agg_path = DATA_DIR / args.symbol / "aggTrades" / f"{day_str}.parquet"
             if not agg_path.exists():
@@ -742,6 +866,7 @@ def _build_chunk(
                     f"[{day_str}] chunk aborted after {_day_kind}-day replay failure — "
                     "remaining days left uncached to avoid contaminated actor state."
                 )
+                chunk_aborted = True
                 break
 
             if is_warmup_day:
@@ -753,6 +878,7 @@ def _build_chunk(
             # WU4 (F4): count ticks only AFTER the replay succeeded — a failed day
             # must not inflate total_ticks (reporting honesty; mirrors the facade).
             result.total_ticks += len(df)
+            days_replayed_this_process += 1
 
             if day_str in save_dates:
                 snapshots_list = [
@@ -853,6 +979,11 @@ def _build_chunk(
                         )
                     storage.save(day_cache)
                     result.days_cached += 1
+
+        # Chunk complete: the checkpoint has served its purpose. An aborted
+        # chunk KEEPS it (state after the last good day) for the next run.
+        if ckpt_path is not None and not chunk_aborted and ckpt_path.exists():
+            ckpt_path.unlink()
 
     finally:
         # WU2 (F2): the CLI never called engine.end() before — now the
