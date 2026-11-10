@@ -13,10 +13,10 @@ Durable per-day state checkpoints for the Nautilus cache builder, so an interrup
 
 ## Tasks
 
-- [ ] T1 (S1, S2, S6) Spike + checkpoint module + RestoreActor + round-trip test (interrupt after day N, resume, bit-identical artifacts). Route: inline, test-first. Commit: pending
-- [ ] T2 (S3) Refusal paths: context mismatch, SHA mismatch, truncated file; .stale rename; exact messages. Route: inline, test-first. Commit: pending
-- [ ] T3 (S4) Memory backpressure before parquet load with injected memory probe and patched sleep; abort message. Route: inline, test-first. Commit: pending
-- [ ] T4 (S5) CLI flags, default checkpoint path, cleanup on chunk success, help text, docs. Route: inline. Commit: pending
+- [x] T1 (S1, S2, S6) Spike + checkpoint module + RestoreActor + round-trip test (interrupt after day N, resume, bit-identical artifacts). Route: inline, test-first. Commit: a480f36 — RED (no checkpoint written) → GREEN 1 PASS; day 3 + day 4 artifacts identical to uninterrupted build; only day 4 replayed on resume.
+- [x] T2 (S3) Refusal paths: context mismatch, SHA mismatch, truncated file; .stale rename; exact messages. Route: inline, test-first. Commit: 6dcab93 — 11 PASS (incl. builder integration: refused → *.stale → fresh build).
+- [x] T3 (S4) Memory backpressure before parquet load with injected memory probe and patched sleep; abort message. Route: inline, test-first. Commit: 6dcab93 — 6 PASS (disabled by default, hysteresis, exact pause/resume lines, abort message, probe-before-read order).
+- [x] T4 (S5) CLI flags, default checkpoint path, cleanup on chunk success, help text, docs. Route: inline. Commit: 6dcab93 — --help lists the six flags; docs §3.2.
 - [ ] T5 Focused regression: existing determinism/cache tests + full build_cache test files. Route: inline. Commit: n/a
 
 ## Log
@@ -24,4 +24,6 @@ Durable per-day state checkpoints for the Nautilus cache builder, so an interrup
 - L1 (user, verbatim): "vamos soluciona aplia"
 - L2 (user, verbatim, prior message): "Problema, la causa raíz del problema y cómo solucionar. ... No corrompas el programa, no dañes. No hagas que el proceso sea más lento. No quiero entorpecer todo. ... para evitar que el programa se corrompa, para evitar perder datos, para evitar perder tiempo y energías, para ver cómo podemos mejorar el tiempo. Y para que esto no vuelva a suceder."
 - L3 (evidence): job87 lost 24h21 with 0/90 days; cause: own RAM guard abort (<8GiB) with RAM-only warmup state. Cache artifacts with current hash 1f15e06d72896c4a outside pytest tmp: 2 audit days in results/selection_audit_20260831_20260901_90b0801/cache. No operating cache is invalidated by this feature (no hashed file edited).
+- L6 (user decision): "2×150: los 300 días completos (recomendado)" chosen via ask_user_choice (value geometry_2x150_all300). Operation results/cache300_ckpt_2x150_20260101_20261027, job-93 launched 2026-11-10T19:33Z from source head 6dcab93; regression job-91 150 PASS/4 skip/1 FAIL pre-existing on master (test_negative_first_warmup_rejected_before_writes depends on argparse prog under -m pytest).
+- L5 (evidence): pickling found defaultdict(lambda: {literal}) factories in VolumeProfile/Imbalance/Footprint/AggTradeExtras; serialized as a picklable constant factory (deep copy of one sample) and refused for any lambda that captures state. The snapper's `snapshots` list is excluded (replay_one_day clears it before each run).
 - L4 (design): actor state is plain Python (__dict__ of Python Actor subclasses); bars come from parquet per day; engine reused with run(streaming=True)+clear_data; seeding happens in on_start, so restore must run after on_start → RestoreActor registered last. Shared registry handled via pickle persistent_id. Nautilus identifiers (InstrumentId, BarType) serialized by string and rebuilt.
