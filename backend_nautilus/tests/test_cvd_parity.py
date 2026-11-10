@@ -247,8 +247,8 @@ class TestSyntheticParity:
                 while ts_ns >= next_bar_close[tf]:
                     bar_close_ns = next_bar_close[tf]
                     # Master close_period
-                    period_start_s = (bar_close_ns // 1_000_000 - TIMEFRAMES[tf] * 1000) / 1000.0
-                    master_calc.close_period(tf, period_start_s)
+                    period_start_ms = float(bar_close_ns // 1_000_000 - TIMEFRAMES[tf] * 1000)  # issue #268: ms
+                    master_calc.close_period(tf, period_start_ms)
                     master_snap = master_calc.get_all_indicators(tf)
 
                     # Actor bar close
@@ -453,8 +453,8 @@ class TestRealDayParity:
                 while ts_ns >= next_bar_close[tf_k]:
                     bar_close_ns = next_bar_close[tf_k]
                     bar_close_ms_k = bar_close_ns // 1_000_000
-                    period_start_s = (bar_close_ms_k - TIMEFRAMES[tf_k] * 1000) / 1000.0
-                    master_calc.close_period(tf_k, period_start_s)
+                    period_start_ms = float(bar_close_ms_k - TIMEFRAMES[tf_k] * 1000)  # issue #268: ms
+                    master_calc.close_period(tf_k, period_start_ms)
                     master_snap = master_calc.get_all_indicators(tf_k)
 
                     bar = _make_bar(bar_close_ns, tf_k, price=price)
@@ -597,8 +597,8 @@ class TestPerfOneDay:
             for tf_k in TIMEFRAMES:
                 while ts_ns >= next_bar_close[tf_k]:
                     bar_close_ns = next_bar_close[tf_k]
-                    period_start_s = (bar_close_ns // 1_000_000 - TIMEFRAMES[tf_k] * 1000) / 1000.0
-                    calc.close_period(tf_k, period_start_s)
+                    period_start_ms = float(bar_close_ns // 1_000_000 - TIMEFRAMES[tf_k] * 1000)  # issue #268: ms
+                    calc.close_period(tf_k, period_start_ms)
                     calc.get_all_indicators(tf_k)
                     next_bar_close[tf_k] += TIMEFRAMES[tf_k] * 1_000_000_000
 
@@ -1278,7 +1278,7 @@ class TestCvdSeedNoDoubleCount:
 
         # Now replay one trade in the 11th bar and close it — no double count expected
         master_calc.add_trade({"price": 84011.0, "quantity": 0.1, "is_buyer_maker": False})
-        master_calc.close_period(tf, replay_start_ms / 1000.0)
+        master_calc.close_period(tf, float(replay_start_ms))  # issue #268: ms
 
         assert len(master_calc._history[tf]) == 11, (
             f"Expected 11 bars after replay bar close, got {len(master_calc._history[tf])}"

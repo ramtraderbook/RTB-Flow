@@ -163,9 +163,12 @@ class DeltaActor(BaseAccumulatorActor):
 
         bar_close_ms = bar.ts_event // 1_000_000
         period_start_ms = bar_close_ms - TIMEFRAMES[tf] * 1000
-        period_start_s = period_start_ms / 1000.0
 
-        closed_bar = self._delta_calc.close_period(tf, period_start_s)
+        # Issue #268: history timestamps are MILLISECONDS end to end. The warm-up
+        # seed (_seed_all) stores the klines `open_time` in ms; closing with
+        # `period_start_ms / 1000.0` used to append SECONDS, so delta_history_{tf}
+        # mixed units until the seeded bars rolled out of the deque.
+        closed_bar = self._delta_calc.close_period(tf, float(period_start_ms))
         all_ind = self._delta_calc.get_all_indicators(tf)
 
         # OF1-A-001: close_period() resets the running buffer to zero, so
