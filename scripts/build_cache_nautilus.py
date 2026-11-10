@@ -117,6 +117,34 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--dry-run", action="store_true", help="Show plan without executing")
     p.add_argument("--force", action="store_true", help="Re-convert already cached days")
     p.add_argument(
+        "--no-checkpoint", action="store_true",
+        help=(
+            "Disable per-day state checkpoints. By default, after every replayed day "
+            "(warmup included) the actors' state is written atomically to "
+            "<cache-dir>/_checkpoints/<chunk_start>__<chunk_end>.ckpt and a later run of "
+            "the same chunk resumes from the next day instead of replaying the whole "
+            "chunk + warmup. A checkpoint from a different code/plan/chunk/cache-dir is "
+            "refused, renamed *.stale and the chunk starts fresh. Deleted when the chunk completes."
+        ),
+    )
+    p.add_argument("--checkpoint-dir", default=None, help="Directory for state checkpoints (default: <cache-dir>/_checkpoints)")
+    p.add_argument(
+        "--memory-pause-gib", type=float, default=0.0,
+        help=(
+            "Memory backpressure: before loading each day, if available RAM is below this many "
+            "GiB, PAUSE (do not allocate) instead of aborting. 0 = disabled (default)."
+        ),
+    )
+    p.add_argument(
+        "--memory-resume-gib", type=float, default=0.0,
+        help="Resume only once available RAM is >= this many GiB (must be >= --memory-pause-gib; hysteresis).",
+    )
+    p.add_argument("--memory-poll-s", type=float, default=15.0, help="Seconds between memory checks while paused. Default: 15")
+    p.add_argument(
+        "--memory-pause-max-s", type=float, default=3600.0,
+        help="Abort the chunk if paused longer than this (the checkpoint already on disk is complete). Default: 3600",
+    )
+    p.add_argument(
         "--allow-partial",
         action="store_true",
         help=(
@@ -466,6 +494,99 @@ def _chunk_fully_cached_with_matching_warmup(
         ):
             return False
     return True
+
+
+_GIB = 1024 ** 3
+
+
+class MemoryPauseExceeded(RuntimeError):
+    """Raised when the memory backpressure wait exceeds --memory-pause-max-s."""
+
+
+def _available_ram_bytes() -> int:
+    """Available physical memory (OS view). Windows: GlobalMemoryStatusEx."""
+    if sys.platform == "win32":
+        import ctypes
+
+        class _MemoryStatus(ctypes.Structure):
+            _fields_ = [("length", ctypes.c_ulong), ("load", ctypes.c_ulong)] + [
+                (n, ctypes.c_ulonglong)
+                for n in ("total", "available", "page_total", "page_available",
+                          "virtual_total", "virtual_available", "extended")
+            ]
+
+        status = _MemoryStatus()
+        status.length = ctypes.sizeof(status)
+        if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
+            raise RuntimeError("GlobalMemoryStatusEx failed; cannot measure available RAM")
+        return int(status.available)
+    import psutil  # non-Windows fallback (installed in .venv-nautilus)
+
+    return int(psutil.virtual_memory().available)
+
+
+def _validate_memory_args(args: argparse.Namespace) -> None:
+    pause = float(getattr(args, "memory_pause_gib", 0.0) or 0.0)
+    resume = float(getattr(args, "memory_resume_gib", 0.0) or 0.0)
+    if pause > 0 and resume < pause:
+        sys.exit("error: --memory-resume-gib must be >= --memory-pause-gib (hysteresis)")
+
+
+def _wait_for_memory(
+    args: argparse.Namespace,
+    day_str: str,
+    *,
+    probe=None,
+    sleep=None,
+    monotonic=None,
+) -> None:
+    """S4 memory backpressure, called BEFORE the day's parquet is read.
+
+    Pause (do not allocate the next day) while available RAM < pause threshold;
+    resume only once it is >= the resume threshold (hysteresis, so a value
+    hovering around one number does not flap). Exceeding the maximum wait
+    aborts the chunk with MemoryPauseExceeded — at that point the checkpoint
+    written at the start of this iteration is already complete on disk, so the
+    loss is bounded by one day, not the whole chunk. Disabled when
+    --memory-pause-gib is 0 (default): the probe is never even called.
+    """
+    pause_gib = float(getattr(args, "memory_pause_gib", 0.0) or 0.0)
+    if pause_gib <= 0:
+        return
+    resume_gib = max(float(getattr(args, "memory_resume_gib", 0.0) or 0.0), pause_gib)
+    poll_s = float(getattr(args, "memory_poll_s", 15.0) or 15.0)
+    max_s = float(getattr(args, "memory_pause_max_s", 3600.0) or 3600.0)
+    probe = probe or _available_ram_bytes
+    sleep = sleep or time.sleep
+    monotonic = monotonic or time.monotonic
+
+    available = probe()
+    if available >= pause_gib * _GIB:
+        return
+    print(
+        f"  [memory] PAUSED before {day_str}: available {available / _GIB:.2f} GiB "
+        f"< pause {pause_gib:.2f} GiB (resume at >= {resume_gib:.2f} GiB, "
+        f"poll {poll_s:g}s, max {max_s:g}s)",
+        flush=True,
+    )
+    started = monotonic()
+    while True:
+        waited = monotonic() - started
+        if waited > max_s:
+            raise MemoryPauseExceeded(
+                f"[{day_str}] memory pause exceeded {max_s:g}s: available "
+                f"{available / _GIB:.2f} GiB still < resume {resume_gib:.2f} GiB "
+                "— chunk aborted BEFORE loading the day; the last checkpoint on disk is complete."
+            )
+        sleep(poll_s)
+        available = probe()
+        if available >= resume_gib * _GIB:
+            print(
+                f"  [memory] RESUMED before {day_str}: available {available / _GIB:.2f} GiB "
+                f"after {monotonic() - started:g}s",
+                flush=True,
+            )
+            return
 
 
 def _checkpoint_path(args: argparse.Namespace, chunk_days: list[tuple[str, int]]) -> Path | None:
@@ -818,6 +939,8 @@ def _build_chunk(
                     print(f"  [skip-missing] {msg}")
                 continue
 
+            # S4: backpressure BEFORE allocating the day (DataFrame + sort + ticks).
+            _wait_for_memory(args, day_str)
             df = pd.read_parquet(str(agg_path))
             # kind="mergesort" (stable) — uniform sort stability across the
             # tick data path (see backend_nautilus/backtest/data_loader.py).
@@ -1155,6 +1278,7 @@ def main() -> None:
     )
 
     args = parse_args()
+    _validate_memory_args(args)
     log_level = logging.DEBUG if args.verbose else logging.INFO
     logging.basicConfig(level=log_level, format="%(asctime)s [%(levelname)s] %(message)s", datefmt="%H:%M:%S")
 
