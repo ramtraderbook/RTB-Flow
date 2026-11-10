@@ -117,6 +117,34 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--dry-run", action="store_true", help="Show plan without executing")
     p.add_argument("--force", action="store_true", help="Re-convert already cached days")
     p.add_argument(
+        "--no-checkpoint", action="store_true",
+        help=(
+            "Disable per-day state checkpoints. By default, after every replayed day "
+            "(warmup included) the actors' state is written atomically to "
+            "<cache-dir>/_checkpoints/<chunk_start>__<chunk_end>.ckpt and a later run of "
+            "the same chunk resumes from the next day instead of replaying the whole "
+            "chunk + warmup. A checkpoint from a different code/plan/chunk/cache-dir is "
+            "refused, renamed *.stale and the chunk starts fresh. Deleted when the chunk completes."
+        ),
+    )
+    p.add_argument("--checkpoint-dir", default=None, help="Directory for state checkpoints (default: <cache-dir>/_checkpoints)")
+    p.add_argument(
+        "--memory-pause-gib", type=float, default=0.0,
+        help=(
+            "Memory backpressure: before loading each day, if available RAM is below this many "
+            "GiB, PAUSE (do not allocate) instead of aborting. 0 = disabled (default)."
+        ),
+    )
+    p.add_argument(
+        "--memory-resume-gib", type=float, default=0.0,
+        help="Resume only once available RAM is >= this many GiB (must be >= --memory-pause-gib; hysteresis).",
+    )
+    p.add_argument("--memory-poll-s", type=float, default=15.0, help="Seconds between memory checks while paused. Default: 15")
+    p.add_argument(
+        "--memory-pause-max-s", type=float, default=3600.0,
+        help="Abort the chunk if paused longer than this (the checkpoint already on disk is complete). Default: 3600",
+    )
+    p.add_argument(
         "--allow-partial",
         action="store_true",
         help=(
@@ -468,6 +496,153 @@ def _chunk_fully_cached_with_matching_warmup(
     return True
 
 
+_GIB = 1024 ** 3
+
+
+class MemoryPauseExceeded(RuntimeError):
+    """Raised when the memory backpressure wait exceeds --memory-pause-max-s."""
+
+
+def _available_ram_bytes() -> int:
+    """Available physical memory (OS view). Windows: GlobalMemoryStatusEx."""
+    if sys.platform == "win32":
+        import ctypes
+
+        class _MemoryStatus(ctypes.Structure):
+            _fields_ = [("length", ctypes.c_ulong), ("load", ctypes.c_ulong)] + [
+                (n, ctypes.c_ulonglong)
+                for n in ("total", "available", "page_total", "page_available",
+                          "virtual_total", "virtual_available", "extended")
+            ]
+
+        status = _MemoryStatus()
+        status.length = ctypes.sizeof(status)
+        if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
+            raise RuntimeError("GlobalMemoryStatusEx failed; cannot measure available RAM")
+        return int(status.available)
+    import psutil  # non-Windows fallback (installed in .venv-nautilus)
+
+    return int(psutil.virtual_memory().available)
+
+
+def _validate_memory_args(args: argparse.Namespace) -> None:
+    pause = float(getattr(args, "memory_pause_gib", 0.0) or 0.0)
+    resume = float(getattr(args, "memory_resume_gib", 0.0) or 0.0)
+    if pause > 0 and resume < pause:
+        sys.exit("error: --memory-resume-gib must be >= --memory-pause-gib (hysteresis)")
+
+
+def _wait_for_memory(
+    args: argparse.Namespace,
+    day_str: str,
+    *,
+    probe=None,
+    sleep=None,
+    monotonic=None,
+) -> None:
+    """S4 memory backpressure, called BEFORE the day's parquet is read.
+
+    Pause (do not allocate the next day) while available RAM < pause threshold;
+    resume only once it is >= the resume threshold (hysteresis, so a value
+    hovering around one number does not flap). Exceeding the maximum wait
+    aborts the chunk with MemoryPauseExceeded — at that point the checkpoint
+    written at the start of this iteration is already complete on disk, so the
+    loss is bounded by one day, not the whole chunk. Disabled when
+    --memory-pause-gib is 0 (default): the probe is never even called.
+    """
+    pause_gib = float(getattr(args, "memory_pause_gib", 0.0) or 0.0)
+    if pause_gib <= 0:
+        return
+    resume_gib = max(float(getattr(args, "memory_resume_gib", 0.0) or 0.0), pause_gib)
+    poll_s = float(getattr(args, "memory_poll_s", 15.0) or 15.0)
+    max_s = float(getattr(args, "memory_pause_max_s", 3600.0) or 3600.0)
+    probe = probe or _available_ram_bytes
+    sleep = sleep or time.sleep
+    monotonic = monotonic or time.monotonic
+
+    available = probe()
+    if available >= pause_gib * _GIB:
+        return
+    print(
+        f"  [memory] PAUSED before {day_str}: available {available / _GIB:.2f} GiB "
+        f"< pause {pause_gib:.2f} GiB (resume at >= {resume_gib:.2f} GiB, "
+        f"poll {poll_s:g}s, max {max_s:g}s)",
+        flush=True,
+    )
+    started = monotonic()
+    while True:
+        waited = monotonic() - started
+        if waited > max_s:
+            raise MemoryPauseExceeded(
+                f"[{day_str}] memory pause exceeded {max_s:g}s: available "
+                f"{available / _GIB:.2f} GiB still < resume {resume_gib:.2f} GiB "
+                "— chunk aborted BEFORE loading the day; the last checkpoint on disk is complete."
+            )
+        sleep(poll_s)
+        available = probe()
+        if available >= resume_gib * _GIB:
+            print(
+                f"  [memory] RESUMED before {day_str}: available {available / _GIB:.2f} GiB "
+                f"after {monotonic() - started:g}s",
+                flush=True,
+            )
+            return
+
+
+def _checkpoint_path(args: argparse.Namespace, chunk_days: list[tuple[str, int]]) -> Path | None:
+    """Where this chunk's state checkpoint lives, or None when disabled.
+
+    Default: ``<cache_dir>/_checkpoints/<chunk_start>__<chunk_end>.ckpt``.
+    ``--checkpoint-dir`` overrides the directory; ``--no-checkpoint`` disables.
+    Both are read with ``getattr`` so older callers (tests building a bare
+    ``argparse.Namespace``) keep their previous behaviour.
+    """
+    if getattr(args, "no_checkpoint", False) or not chunk_days:
+        return None
+    base = getattr(args, "checkpoint_dir", None)
+    directory = Path(base) if base else Path(args.cache_dir) / "_checkpoints"
+    return directory / f"{chunk_days[0][0]}__{chunk_days[-1][0]}.ckpt"
+
+
+def _checkpoint_context(cache_context, args: argparse.Namespace, chunk_days, chunk_warmup_count: int, save_from_day: str):
+    """Exact identity a checkpoint must match to be resumed (S3)."""
+    from backend_nautilus.backtest.state_checkpoint import CheckpointContext
+
+    return CheckpointContext(
+        code_hash=cache_context.code_hash,
+        actor_plan_hash=cache_context.actor_plan_hash,
+        execution_mode=cache_context.execution_mode,
+        engine_order_hash=cache_context.engine_order_hash,
+        symbol=str(args.symbol),
+        chunk_start_day=chunk_days[0][0],
+        chunk_end_day=chunk_days[-1][0],
+        chunk_days=tuple(d for d, _ in chunk_days),
+        chunk_warmup_count=int(chunk_warmup_count),
+        save_from=str(save_from_day or ""),
+        cache_dir=str(Path(args.cache_dir).resolve()),
+        data_dir=str(Path(args.data_dir).resolve()),  # JD-A-002
+    )
+
+
+def _input_fingerprint(args: argparse.Namespace, chunk_days, upto_index: int) -> str:
+    """JD-A-002: identity of the aggTrades parquets already replayed (indices < upto_index).
+
+    sha256 over one 'relative_path:size:mtime_ns' line per existing parquet; a
+    replaced/corrected input file changes it and the checkpoint is refused.
+    """
+    import hashlib
+
+    root = Path(args.data_dir)
+    digest = hashlib.sha256()
+    for day_str, _ in chunk_days[:max(0, int(upto_index))]:
+        rel = Path(args.symbol) / "aggTrades" / f"{day_str}.parquet"
+        p = root / rel
+        if p.exists():
+            st = p.stat()
+            digest.update(f"{rel.as_posix()}:{st.st_size}:{st.st_mtime_ns}\n".encode("utf-8"))
+    return digest.hexdigest()
+
+
 def _build_chunk(
     chunk_days: list[tuple[str, int]],
     save_from_day: str,
@@ -650,7 +825,6 @@ def _build_chunk(
     for actor in actors:
         engine.add_actor(actor)
     engine.add_actor(snapper)
-    engine.add_strategy(strat)
 
     result = BuildChunkResult()
 
@@ -662,8 +836,129 @@ def _build_chunk(
     # AFTER a warmup day's replay_one_day() succeeds (below).
     warmup_days_achieved = 0
 
+    # ── Durable state checkpoint (odd/tasks/cache-state-checkpoint.md S1-S3) ──
+    # After every replayed day (warmup included) the Python state of actors +
+    # snapper + registry is written atomically next to the cache. On a later
+    # run of the SAME chunk/context the build resumes from the next day instead
+    # of replaying the whole chunk and its warmup. Restore happens inside
+    # RestoreActor.on_start — registered LAST so every canonical actor has
+    # already run its own on_start (bar types, subscriptions, seeding) before
+    # its state is overwritten. RestoreActor is additive (like the snapper):
+    # NOT part of FULL_ACTOR_ORDER, so the cache key is unchanged.
+    from backend_nautilus.backtest.state_checkpoint import (
+        CheckpointRefused,
+        RestoreActor,
+        actor_names,
+        capture_state,
+        quarantine_checkpoint,
+        read_checkpoint,
+        restore_state,
+        write_checkpoint,
+    )
+
+    ckpt_path = _checkpoint_path(args, chunk_days)
+    ckpt_context = _checkpoint_context(
+        cache_context, args, chunk_days, chunk_warmup_count, save_from_day,
+    )
+    start_index = 0
+    restore_fn = None
+    if ckpt_path is not None and ckpt_path.exists() and args.force:
+        # --force means "re-convert already cached days": resuming from a
+        # checkpoint would skip exactly those days and keep their old artifacts
+        # while reporting cumulative success. Never resume under --force.
+        stale = quarantine_checkpoint(ckpt_path)
+        msg = (
+            f"[checkpoint] IGNORED {ckpt_path.name}: --force requested, resume disabled — "
+            f"renamed to {stale.name}; chunk starts fresh and re-converts every day."
+        )
+        _log.warning(msg)
+        print(f"  {msg}")
+    elif ckpt_path is not None and ckpt_path.exists():
+        try:
+            ckpt = read_checkpoint(ckpt_path, expected_context=ckpt_context)
+            # JD-A-002: the inputs replayed so far must be the same files.
+            current_fp = _input_fingerprint(args, chunk_days, ckpt.next_day_index)
+            if current_fp != ckpt.input_fingerprint:
+                raise CheckpointRefused(
+                    "input fingerprint mismatch — the aggTrades parquets replayed before "
+                    f"day {ckpt.next_day_index} differ from the checkpointed inputs"
+                )
+            # JD-A-001: every already-saved day must still have a valid artifact;
+            # resume cannot rebuild one day (its actor state is gone), so refuse.
+            for day_str, _ in chunk_days[: ckpt.next_day_index]:
+                if day_str in save_dates and not _day_cached_with_matching_warmup(
+                    storage, CacheKey.from_context(cache_context, date=day_str),
+                    expected_warmup_days=chunk_warmup_count,
+                    expected_chunk_start_day=chunk_days[0][0],
+                ):
+                    raise CheckpointRefused(
+                        f"earlier saved day {day_str} has no valid cache artifact"
+                    )
+        except CheckpointRefused as exc:
+            stale = quarantine_checkpoint(ckpt_path)
+            msg = (
+                f"[checkpoint] REFUSED {ckpt_path.name}: {exc.reason} — "
+                f"renamed to {stale.name}; chunk starts fresh."
+            )
+            _log.warning(msg)
+            print(f"  {msg}")
+        else:
+            start_index = ckpt.next_day_index
+            warmup_days_achieved = int(ckpt.counters.get("warmup_days_achieved", 0))
+            result.days_cached = int(ckpt.counters.get("days_cached", 0))
+            result.total_ticks = int(ckpt.counters.get("total_ticks", 0))
+            result.days_skipped_missing_parquet = int(ckpt.counters.get("days_skipped_missing_parquet", 0))
+            result.days_failed = int(ckpt.counters.get("days_failed", 0))
+            result.errors = list(ckpt.counters.get("errors", []))
+            result.warmup_days_missing_parquet = list(ckpt.counters.get("warmup_days_missing_parquet", []))
+            _state = ckpt.state
+            _names = ckpt.actor_names
+
+            def restore_fn(_state=_state, _names=_names) -> None:
+                restore_state(_state, actors, registry, snapper, expected_actor_names=_names)
+
+            msg = (
+                f"[checkpoint] RESUME {ckpt_path.name} (written {ckpt.created_utc}): "
+                f"{start_index}/{len(chunk_days)} day(s) already replayed, "
+                f"next day {chunk_days[start_index][0] if start_index < len(chunk_days) else 'none'}"
+            )
+            _log.info(msg)
+            print(f"  {msg}")
+
+    restore_actor = RestoreActor(restore_fn)
+    engine.add_actor(restore_actor)
+    engine.add_strategy(strat)
+
+    days_replayed_this_process = 0
+    chunk_aborted = False
+
+    def _write_chunk_checkpoint(next_index: int) -> None:
+        write_checkpoint(
+            ckpt_path,
+            context=ckpt_context,
+            next_day_index=next_index,
+            counters={
+                "warmup_days_achieved": warmup_days_achieved,
+                "days_cached": result.days_cached,
+                "total_ticks": result.total_ticks,
+                "days_skipped_missing_parquet": result.days_skipped_missing_parquet,
+                "days_failed": result.days_failed,
+                "errors": list(result.errors),
+                "warmup_days_missing_parquet": list(result.warmup_days_missing_parquet),
+            },
+            state=capture_state(actors, registry, snapper),
+            actor_names_=actor_names(actors),
+            input_fingerprint=_input_fingerprint(args, chunk_days, next_index),
+        )
+
     try:
-        for day_str, _ in chunk_days:
+        for day_index, (day_str, _) in enumerate(chunk_days):
+            if day_index < start_index:
+                continue  # already replayed before the interruption (checkpoint resume)
+            # State after the previous day is only capturable once the engine has
+            # run in THIS process (RestoreActor/seeding happen inside the first run).
+            if ckpt_path is not None and days_replayed_this_process > 0:
+                _write_chunk_checkpoint(day_index)
             is_warmup_day = day_str not in save_dates
             agg_path = DATA_DIR / args.symbol / "aggTrades" / f"{day_str}.parquet"
             if not agg_path.exists():
@@ -694,6 +989,8 @@ def _build_chunk(
                     print(f"  [skip-missing] {msg}")
                 continue
 
+            # S4: backpressure BEFORE allocating the day (DataFrame + sort + ticks).
+            _wait_for_memory(args, day_str)
             df = pd.read_parquet(str(agg_path))
             # kind="mergesort" (stable) — uniform sort stability across the
             # tick data path (see backend_nautilus/backtest/data_loader.py).
@@ -742,6 +1039,7 @@ def _build_chunk(
                     f"[{day_str}] chunk aborted after {_day_kind}-day replay failure — "
                     "remaining days left uncached to avoid contaminated actor state."
                 )
+                chunk_aborted = True
                 break
 
             if is_warmup_day:
@@ -753,6 +1051,7 @@ def _build_chunk(
             # WU4 (F4): count ticks only AFTER the replay succeeded — a failed day
             # must not inflate total_ticks (reporting honesty; mirrors the facade).
             result.total_ticks += len(df)
+            days_replayed_this_process += 1
 
             if day_str in save_dates:
                 snapshots_list = [
@@ -853,6 +1152,11 @@ def _build_chunk(
                         )
                     storage.save(day_cache)
                     result.days_cached += 1
+
+        # Chunk complete: the checkpoint has served its purpose. An aborted
+        # chunk KEEPS it (state after the last good day) for the next run.
+        if ckpt_path is not None and not chunk_aborted and ckpt_path.exists():
+            ckpt_path.unlink()
 
     finally:
         # WU2 (F2): the CLI never called engine.end() before — now the
@@ -1024,6 +1328,7 @@ def main() -> None:
     )
 
     args = parse_args()
+    _validate_memory_args(args)
     log_level = logging.DEBUG if args.verbose else logging.INFO
     logging.basicConfig(level=log_level, format="%(asctime)s [%(levelname)s] %(message)s", datefmt="%H:%M:%S")
 

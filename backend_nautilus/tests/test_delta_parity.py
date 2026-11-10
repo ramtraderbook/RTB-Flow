@@ -203,9 +203,9 @@ class TestDeltaSyntheticParity:
             for tf in TIMEFRAMES:
                 while ts_ns >= next_bar_close[tf]:
                     bar_close_ns = next_bar_close[tf]
-                    period_start_s = (bar_close_ns // 1_000_000 - TIMEFRAMES[tf] * 1000) / 1000.0
+                    period_start_ms = float(bar_close_ns // 1_000_000 - TIMEFRAMES[tf] * 1000)  # issue #268: ms
 
-                    master_calc.close_period(tf, period_start_s)
+                    master_calc.close_period(tf, period_start_ms)
                     master_snap = master_calc.get_all_indicators(tf)
 
                     bar = _make_bar(bar_close_ns, tf, price=trade["price"])
@@ -328,9 +328,9 @@ class TestDeltaRealDayParity:
                 while ts_ns >= next_bar_close[tf]:
                     bar_close_ns = next_bar_close[tf]
                     bar_close_ms_k = bar_close_ns // 1_000_000
-                    period_start_s = (bar_close_ms_k - TIMEFRAMES[tf] * 1000) / 1000.0
+                    period_start_ms = float(bar_close_ms_k - TIMEFRAMES[tf] * 1000)  # issue #268: ms
 
-                    master_calc.close_period(tf, period_start_s)
+                    master_calc.close_period(tf, period_start_ms)
                     master_snap = master_calc.get_all_indicators(tf)
 
                     bar = _make_bar(bar_close_ns, tf, price=price)
@@ -414,8 +414,8 @@ class TestDeltaHistoryField:
             for tf in TIMEFRAMES:
                 while ts_ns >= next_bar_close[tf]:
                     bar_close_ns = next_bar_close[tf]
-                    period_start_s = (bar_close_ns // 1_000_000 - TIMEFRAMES[tf] * 1000) / 1000.0
-                    master_calc.close_period(tf, period_start_s)
+                    period_start_ms = float(bar_close_ns // 1_000_000 - TIMEFRAMES[tf] * 1000)  # issue #268: ms
+                    master_calc.close_period(tf, period_start_ms)
                     master_snap = master_calc.get_all_indicators(tf)
 
                     bar = _make_bar(bar_close_ns, tf, price=trade["price"])

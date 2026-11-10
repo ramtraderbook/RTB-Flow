@@ -419,10 +419,11 @@ class CVDActor(BaseAccumulatorActor):
         # Derive period_start_ms: bar.ts_event is bar close (ns), offset by TF duration
         bar_close_ms = bar.ts_event // 1_000_000
         period_start_ms = bar_close_ms - TIMEFRAMES[tf] * 1000
-        period_start_s = period_start_ms / 1000.0
 
-        # Close the period in the calculator
-        self._cvd_calc.close_period(tf, period_start_s)
+        # Close the period in the calculator. Issue #268: MILLISECONDS end to
+        # end — the warm-up seed stores klines `open_time` in ms, so the live
+        # close must not append seconds (`period_start_ms / 1000.0`).
+        self._cvd_calc.close_period(tf, float(period_start_ms))
 
         # Build snapshot from calculator state
         # get_all_indicators returns cvd_history_{tf} as hist[-50:] (matching master)

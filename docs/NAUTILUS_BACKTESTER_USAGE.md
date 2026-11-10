@@ -717,8 +717,75 @@ Jun 30–Sep 27 (90), and Sep 28–Oct 31 (34). No `--allow-unaligned` is needed
 for this 90/30 stride. The first 60-day prefix is Nov 2–Dec 31, 2025.
 This recipe does **not** establish annual source coverage: the separately recorded
 Oct 28 raw-data gap and OI/Net/feed limitations must
-be resolved or explicitly scoped before an actual build. One invocation never
-restores an arbitrary per-day actor checkpoint; incomplete chunks may replay warmup.
+be resolved or explicitly scoped before an actual build. Incomplete chunks resume
+from their per-day state checkpoint (§3.2); without a usable checkpoint they replay
+warmup.
+
+### 3.2 Per-day state checkpoints and memory backpressure (`build_cache_nautilus.py`)
+
+**Why.** A chunk is replayed continuously (60 warmup days + N saved days) by one
+engine. Before this feature every bit of accumulated indicator state lived only in
+RAM, so any interruption (RAM guard, power loss, crash) threw the whole chunk away,
+warmup included — a 24-hour build was lost that way on 2026-11-10 with zero days
+saved. Checkpoints bound that loss to **one simulated day**.
+
+**What is written.** After every successfully replayed day (warmup included) the
+builder writes `<cache-dir>/_checkpoints/<chunk_start>__<chunk_end>.ckpt`
+atomically (temp + fsync + `os.replace`). It contains the Python state of every
+canonical actor (`actor.__dict__`: calculators, histories, throttles), the snapshot
+actor, the registry store, the next day index, the chunk counters and the exact
+build context (`code_hash`, `actor_plan_hash`, `execution_mode`,
+`engine_order_hash`, symbol, chunk day list, warmup count, `save_from`,
+`cache_dir`), plus a SHA-256 of the state bytes. No hashed producer file is
+touched: restore is injected by an additive `RestoreActor` registered last (so it
+runs after every actor's own `on_start` seeding), exactly like `BarSnapshotActor`
+is additive. The cache key and `engine_order_hash` are unchanged.
+
+**Resume.** Re-running the *same* chunk command finds the checkpoint, prints
+`[checkpoint] RESUME ...`, builds a fresh engine and fresh actors, restores the
+state and continues from the next day. Days saved before the interruption are kept
+and not rewritten. Proof: `backend_nautilus/tests/test_state_checkpoint_roundtrip.py`
+kills a build inside day 4 of a 4-day chunk, resumes, and asserts the artifacts are
+identical (every snapshot timestamp, every registry value, metadata) to an
+uninterrupted build on the real engine with all 27 actors. That is the guarantee:
+same data + same code ⇒ same artifacts; it is not a claim about Nautilus internals
+beyond what the round-trip exercises.
+
+**Refusal (fail-closed).** A checkpoint whose context differs in any field, whose
+SHA-256 does not match, or whose file is truncated/corrupt is **refused**: the
+builder prints `[checkpoint] REFUSED <file>: <exact reason>`, renames it to
+`*.stale` (never deletes it) and starts the chunk fresh. A completed chunk deletes
+its own checkpoint. `--no-checkpoint` disables the feature; `--checkpoint-dir`
+relocates it.
+
+**Cost.** One checkpoint per simulated day: seconds of pickling versus roughly an
+hour of replay per day of real data. It does not change tick processing.
+
+**Memory backpressure (opt-in).** `--memory-pause-gib P --memory-resume-gib R`
+(`R >= P`) checks available RAM **before** reading the next day's parquet — i.e.
+before the DataFrame, the stable sort and the tick conversion allocate anything. If
+available RAM is below `P`, the builder prints `[memory] PAUSED ...` and polls
+every `--memory-poll-s` (15 s) until it is at or above `R` (hysteresis), then prints
+`[memory] RESUMED ...`. If the pause exceeds `--memory-pause-max-s` (3600 s) the
+chunk aborts with a clear error; the checkpoint written at the start of that
+iteration is already complete, so the loss is bounded by one day. Defaults are `0`
+(disabled): behaviour is unchanged unless the flags are passed. A pause holds the
+engine's memory — it protects against *transient* pressure; it is not a reserved
+quota and does not survive a power cut (the checkpoint does).
+
+```bash
+.venv-nautilus/Scripts/python.exe scripts/build_cache_nautilus.py \
+  --from 2026-01-01 --to 2026-05-30 --chunk-days 150 --warmup-days 60 \
+  --warmup-before-from 60 --workers 1 \
+  --memory-pause-gib 6 --memory-resume-gib 10 --memory-pause-max-s 7200 \
+  --data-dir "VALIDATED_DATA_ROOT" --cache-dir "NEW_CACHE_ROOT"
+# interrupted? run the SAME command again → resumes from the last completed day
+```
+
+With resume in place, large chunks stop being risky, and they are much cheaper:
+for the 300-day 2026 window, seven 45-day chunks replay 1.16 B ticks (60 % of it
+repeated warmup) while two 150-day chunks replay 0.65 B. Those are sealed-input
+tick counts, not measured wall time.
 
 ### 4. Native cache evaluation (`SCREENING`)
 

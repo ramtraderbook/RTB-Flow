@@ -880,7 +880,9 @@ class OrderFlowModule(BaseIndicatorModule):
                         vol_total = float(k[5])
                         buy_vol   = float(k[9])   # taker_buy_base_asset_volume
                         klines.append({
-                            "timestamp": float(k[0]) / 1000.0,
+                            # Issue #268: MILLISECONDS, same unit as the live
+                            # close (scheduler passes period_start in ms).
+                            "timestamp": float(k[0]),
                             "volume": vol_total,
                             "taker_buy_base_vol": buy_vol,
                         })
@@ -925,7 +927,8 @@ class OrderFlowModule(BaseIndicatorModule):
                 for k in raw[:-1]:  # Excluir última (barra en formación)
                     try:
                         klines.append({
-                            "timestamp": float(k[0]) / 1000.0,
+                            # Issue #268: MILLISECONDS, same unit as the live close.
+                            "timestamp": float(k[0]),
                             "volume": float(k[5]),
                             "taker_buy_base_vol": float(k[9]),
                             "close": float(k[4]),
