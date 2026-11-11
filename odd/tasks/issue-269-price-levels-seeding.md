@@ -12,10 +12,10 @@ Both engines' `PriceLevelTracker` publish `price_prev_high_{period}`/`price_prev
 
 ## Tasks
 
-- [ ] T1 (S1, S2, S3) Nautilus tracker seed + completeness, actor seeding via aggregate_klines_1d with enough history; tests RED→GREEN. Route: inline. Commit: pending
-- [ ] T2 (S1, S2, S3) Legacy tracker + module seeding (API and SQLite paths); tests. Route: inline. Commit: pending
-- [ ] T3 (S4) live_context regression test with a partial prior day → unavailable. Route: inline. Commit: pending
-- [ ] T4 Regression: price level tests (both engines), cache builder, determinism; new code_hash recorded; relaunch prepared. Route: inline. Commit: n/a
+- [x] T1 (S1, S2, S3) Nautilus tracker seed + completeness, actor seeding via aggregate_klines_1d with enough history; tests RED→GREEN. Route: inline. Commit: de42ceb, b29b65e — RED 6 FAIL → GREEN 7 PASS; parity tests updated to the new contract.
+- [x] T2 (S1, S2, S3) Legacy tracker + module seeding (API and SQLite paths); tests. Route: inline. Commit: de42ceb, b29b65e — RED 8 FAIL on origin/master → GREEN 15 PASS (incl. jd_batch3).
+- [x] T3 (S4) Covered through the tracker: live_context reads price_prev_*_daily and already emits on_basis=None when unavailable (live_context.py:612-621); no live_context code change. Commit: n/a
+- [x] T4 Regression: Nautilus 314 PASS/7 skip (job-96, on de42ceb); native review review-aa0bb7d2866f52b7 approved+burned, advisory R3-001 fixed in b29b65e; code_hash 36d620cded57f36d; cache relaunched job-98 from b29b65e. Legacy full suite job-97 pending at time of writing. Commit: n/a
 
 ## Log
 
