@@ -289,15 +289,9 @@ class GeneralModule(BaseIndicatorModule):
             self.logger.warning("Error al pre-cargar VP trade-based: %s", exc)
 
     async def _seed_volume_trade_analyzers(self) -> None:
-        """Pre-carga VolumeAnalyzer y TradeActivityAnalyzer desde klines históricas.
+        """Pre-carga volumen desde klines cerradas; trades se acumulan del stream.
 
-        Descarga klines de cada intervalo desde la REST API de Binance y alimenta
-        los analyzers para que al arrancar ya tengan datos estadísticos disponibles.
-
-        Klines Binance format: [ts, open, high, low, close, volume, close_time,
-                                quote_vol, num_trades, taker_buy_base_vol, ...]
-        - Índice 5 = volume (base asset)
-        - Índice 8 = number of trades
+        El conteo de ejecuciones de la kline no cuenta eventos aggTrade.
         """
         # Mapeo: TF → (intervalo Binance, cantidad de klines a pedir)
         # Binance limit max = 1500. Pedimos suficiente para cubrir LOOKBACK.
@@ -315,15 +309,12 @@ class GeneralModule(BaseIndicatorModule):
                 if not raw:
                     continue
 
-                # Parsear klines para ambos analyzers
                 vol_klines = []
-                trade_klines = []
                 for k in raw[:-1]:  # Excluir última kline (barra en formación)
                     try:
-                        vol = float(k[5])    # volume (base asset, BTC)
-                        num = int(k[8])      # number of trades
+                        vol = float(k[5])
+                        int(k[8])  # Mantener la validación previa de la kline.
                         vol_klines.append({"volume": vol})
-                        trade_klines.append({"num_trades": num})
                     except (IndexError, ValueError, TypeError):
                         continue
 
@@ -331,15 +322,6 @@ class GeneralModule(BaseIndicatorModule):
                 if vol_klines:
                     vol_result = self.volume_analyzer.seed_from_klines(tf, vol_klines)
                     for name, value in vol_result.items():
-                        self._set(name, value)
-
-                # Seed TradeActivityAnalyzer (necesita volume_percentile)
-                if trade_klines:
-                    vol_pct = vol_result.get(f"volume_{tf}_percentile") if vol_klines else None
-                    trade_result = self.trade_activity.seed_from_klines(
-                        tf, trade_klines, volume_percentile=vol_pct
-                    )
-                    for name, value in trade_result.items():
                         self._set(name, value)
 
                 self.logger.info(

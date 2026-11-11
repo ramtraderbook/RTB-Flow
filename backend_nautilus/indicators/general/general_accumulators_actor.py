@@ -10,14 +10,17 @@ Published keys (55 + 45 = 100 flat keys):
 - VolumeAnalyzer: 11 keys × 5 TFs = 55
 - TradeActivityAnalyzer: 9 keys × 5 TFs = 45
 
-Warmup from klines parquet (volume + num_trades columns resampled to each TF).
+Warmup volume from klines and trade counts from aggTrade parquet.
 No daily reset (these are rolling-window accumulators with their own lookback).
 """
 from __future__ import annotations
 
 import logging
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+
+import pyarrow.parquet as pq
 
 from nautilus_trader.core.data import Data as NautilusData
 from nautilus_trader.model.data import Bar, TradeTick, DataType
@@ -199,7 +202,7 @@ class GeneralAccumulatorsActor(BaseAccumulatorActor):
     # ------------------------------------------------------------------
 
     def _seed_all(self, replay_start_ms: int | None = None) -> None:
-        """Seed VolumeAnalyzer + TradeActivityAnalyzer from klines parquet.
+        """Seed volume from klines and trade counts independently from aggTrades.
 
         Idempotent (G-A-001): if both the constructor caller and on_start
         invoke this, only the first call actually seeds — prevents double
@@ -208,46 +211,67 @@ class GeneralAccumulatorsActor(BaseAccumulatorActor):
         if self._seeded:
             return
         df = self._load_klines_df(replay_start_ms)
-        if df is None:
-            for tf in self._tfs:
-                self._is_warmed_up[tf] = True
-            self._seeded = True
-            return
-
+        if df is not None and replay_start_ms is not None:
+            df = df[df["open_time"] + 60_000 <= replay_start_ms]
+        counts = self._load_aggtrade_counts(replay_start_ms)
         for tf in self._tfs:
-            rows = self._resample_klines(
-                df, tf,
-                sum_cols=["volume", "trades"],  # 'trades' = num_trades per 1m bar, sum to TF
+            volume_seed_percentile = None
+            if df is not None:
+                rows = self._resample_klines(df, tf, sum_cols=["volume"], end_ms=replay_start_ms)
+                klines = [{"volume": r.get("volume", 0.0)} for r in rows]
+                if klines:
+                    vol_indicators = self._volume.seed_from_klines(tf, klines)
+                    for key, val in vol_indicators.items():
+                        self._registry.set(key, val)
+                    volume_seed_percentile = vol_indicators.get(f"volume_{tf}_percentile")
+            trade_indicators = self._trades.seed_from_klines(
+                tf, counts.get(tf, []), volume_percentile=volume_seed_percentile
             )
-            klines = [
-                {
-                    "volume": r.get("volume", 0.0),
-                    "num_trades": int(r.get("trades", 0)),
-                }
-                for r in rows
-            ]
-            if klines:
-                # B3 fix: the seed indicator dicts used to be DISCARDED —
-                # volume_{tf}_*/trades_{tf}_* published None for up to one
-                # full TF period after seeding despite seed history already
-                # existing (VolumeAnalyzer/TradeActivityAnalyzer both
-                # compute+return indicators from the LAST seeded bar). Mirror
-                # how on_bar() publishes: capture the returned dicts and set
-                # them into the registry immediately.
-                vol_seed_indicators = self._volume.seed_from_klines(tf, klines)
-                for key, val in vol_seed_indicators.items():
-                    self._registry.set(key, val)
-
-                volume_seed_percentile = vol_seed_indicators.get(f"volume_{tf}_percentile")
-                trades_seed_indicators = self._trades.seed_from_klines(
-                    tf, klines, volume_percentile=volume_seed_percentile
-                )
-                for key, val in trades_seed_indicators.items():
-                    self._registry.set(key, val)
-
-                logger.info(
-                    "GeneralAccumulators warmup TF=%s: seeded %d bars (vol + trades)",
-                    tf, len(klines),
-                )
+            for key, val in trade_indicators.items():
+                self._registry.set(key, val)
             self._is_warmed_up[tf] = True
         self._seeded = True
+
+    def _load_aggtrade_counts(self, replay_start_ms: int | None) -> dict[str, list[dict]]:
+        """Count closed bars, using row metadata for validated complete days."""
+        result = {tf: [] for tf in self._tfs}
+        if replay_start_ms is None:
+            return result
+        day_ms = 86_400_000
+        start_day = replay_start_ms // day_ms * day_ms
+        folder = self._data_dir / "btcusdt" / "aggTrades"
+        for day in range(start_day - 138 * day_ms, start_day + 1, day_ms):
+            path = folder / (datetime.fromtimestamp(day / 1000, timezone.utc).strftime("%Y-%m-%d") + ".parquet")
+            if not path.is_file() or day >= replay_start_ms:
+                continue
+            parquet = pq.ParquetFile(path)
+            full_day = day + day_ms <= replay_start_ms
+            # The replay filters timestamps, so metadata is valid only when
+            # row-group statistics prove every row belongs to this UTC day.
+            col = parquet.schema_arrow.get_field_index("timestamp")
+            valid = col >= 0 and all(
+                (s := parquet.metadata.row_group(i).column(col).statistics) is not None
+                and s.has_min_max and s.null_count == 0
+                and day <= s.min <= s.max < day + day_ms
+                for i in range(parquet.metadata.num_row_groups)
+            )
+            intraday = [tf for tf in self._tfs if tf != "1D" and
+                        day + day_ms > replay_start_ms - self.WARMUP_MAX_BARS_BY_TF[tf] * TIMEFRAMES[tf] * 1000]
+            need_rows = bool(intraday) or (full_day and not valid)
+            timestamps = None
+            if need_rows:
+                timestamps = pq.read_table(path, columns=["timestamp"], filters=[
+                    ("timestamp", ">=", day), ("timestamp", "<", min(day + day_ms, replay_start_ms))
+                ]).column("timestamp").to_pandas()
+            if full_day and "1D" in result:
+                count = parquet.metadata.num_rows if valid else len(timestamps)
+                if count:
+                    result["1D"].append({"num_trades": count})
+            if timestamps is not None:
+                for tf in intraday:
+                    period = TIMEFRAMES[tf] * 1000
+                    earliest = (replay_start_ms // period - self.WARMUP_MAX_BARS_BY_TF[tf]) * period
+                    grouped = (timestamps // period * period).value_counts().sort_index()
+                    result[tf].extend({"num_trades": int(count)} for opened, count in grouped.items()
+                                      if earliest <= opened and opened + period <= replay_start_ms)
+        return result
