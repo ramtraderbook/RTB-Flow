@@ -803,6 +803,20 @@ from closed klines strictly before the chunk start (issues #269/#270):
   reconstructed from closed 1m klines with each tracker's own order of
   operations (touches, then add with caps). **Approximation** at 1-minute
   resolution versus the live trade-by-trade tracker.
+- **CVD / Delta / active Footprint bar**: only 1m rows and timeframe bars that
+  closed before the replay start (`open_time + period <= start`); the forming
+  4h/1D candle is never seeded, even when the first tick comes after midnight.
+- **Trade counts** (trade activity 5m..1D): from pre-start **aggTrade** files
+  (row counts per closed day, timestamps for bounded intraday history) — never
+  from kline `trades`, which count individual executions (~2.3-2.4x aggTrades).
+  Missing days leave a shorter history. The legacy engine no longer seeds
+  counts: after a backend restart the averages/percentiles/regime stay `None`
+  until enough stream bars accumulate (e.g. 31 daily bars for 1D).
+
+**VPIN** is not seeded: its 50-BTC volume buckets restart at each UTC day
+(sim-time), keeping closed-bucket history, so a chunk started on another day
+publishes identical VPIN after the shared day boundary once 550 buckets
+(~27,500 BTC, typically a few hours) closed. Legacy has no VPIN.
 
 Known honest limitations (published as `None` until converged, never biased):
 EMA200/EMA50 1D, MACD/ADX 1D, EMA200 4h and changepoint 1D need more than the
