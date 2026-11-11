@@ -46,9 +46,23 @@ from nautilus_trader.model.data import TradeTick
 from nautilus_trader.model.enums import AggressorSide
 from nautilus_trader.model.identifiers import InstrumentId
 
-from backend_nautilus.data.klines import aggregate_klines_1h, aggregate_klines_5m
+from backend_nautilus.data.klines import aggregate_klines_1h, load_klines_1m_df
 from backend_nautilus.data.klines_1d import aggregate_klines_1d
-from backend_nautilus.indicators.general.volume_profile import VolumeProfileCalculator
+from backend_nautilus.indicators.general.volume_profile import (
+    MAX_NAKED_VPOCS,
+    TICK_SIZE,
+    VolumeProfileCalculator,
+)
+from backend_nautilus.indicators.general.volume_profile_history import (
+    bar_start_ms,
+    current_bar_klines,
+    daily_refresh_windows,
+    naked_vpoc_history,
+)
+
+_DAY_MS = 86_400_000
+# Cache key for "all available 1m klines" (same sentinel as BaseAccumulatorActor).
+_ALL_HISTORY_MS = 9_999_999_999_999
 from backend_nautilus.registry.adapter import RegistryAdapter
 
 logger = logging.getLogger(__name__)
@@ -100,6 +114,10 @@ class VolumeProfileActor(Actor):
 
         # Throttle: last sim-time ms when we published to registry
         self._last_publish_ts_ms: int = -VP_PUBLISH_THROTTLE_MS
+        # Closed bars for the daily kline-profile refresh (None = not seeded).
+        self._bars_1h: list[dict] | None = None
+        self._bars_1d: list[dict] | None = None
+        self._refreshed_day_ms: int = 0
         self._publish_interval_ms = publish_interval_ms
 
     # ------------------------------------------------------------------
@@ -118,41 +136,45 @@ class VolumeProfileActor(Actor):
         """
         if self._replay_start_ms <= 0:
             return
+        ref = int(self._replay_start_ms)
 
-        k1d = aggregate_klines_1d(self._data_dir, self._replay_start_ms)
-        k1h = aggregate_klines_1h(self._data_dir, self._replay_start_ms)
-        k5m = aggregate_klines_5m(self._data_dir, self._replay_start_ms)
+        # 1h / 1d bars over the WHOLE available history (incl. days after the
+        # replay start), computed once. Every use slices them strictly to bars
+        # closed before the relevant UTC day (daily_refresh_windows) and every 1m
+        # use filters open_time < ref — no lookahead (pinned by tests).
+        self._bars_1h = aggregate_klines_1h(self._data_dir, _ALL_HISTORY_MS, max_bars=None)
+        self._bars_1d = aggregate_klines_1d(self._data_dir, _ALL_HISTORY_MS, max_days=None)
+        self._refresh_kline_profiles(ref - ref % _DAY_MS)
 
-        # Source 1: 1D klines → 6M and 1Y kline profiles
+        # Issue #270: trade-based 4h/1D/1W seeded with the CURRENT calendar bar
+        # from closed 1m klines (was: rolling 48x5m / 24x1h / 168x1h tails).
+        df_1m = load_klines_1m_df(self._data_dir, _ALL_HISTORY_MS, force_full=True)
+        for tf, klines in current_bar_klines(df_1m, ref).items():
+            self._calc.seed_current_bar(tf, bar_start_ms(tf, ref), klines)
+            logger.info("VolumeProfileActor: seeded %s current bar from %d closed 1m klines", tf, len(klines))
+
+        # Naked VPOC history reconstructed from closed 1m klines (was: empty at
+        # every chunk start; weekly cap 12 exceeds the 60-day warmup).
+        history = naked_vpoc_history(
+            df_1m, ref, tick=TICK_SIZE, caps=MAX_NAKED_VPOCS,
+            tolerance=self._calc._naked._get_tolerance,
+        )
+        self._calc.seed_naked_history(history)
+        logger.info(
+            "VolumeProfileActor: seeded naked VPOCs %s",
+            {k: len(v) for k, v in history.items()},
+        )
+
+    def _refresh_kline_profiles(self, day_start_ms: int) -> None:
+        """1M (720x1h) / 6M (180x1d) / 1Y (365x1d) from bars closed before the UTC
+        day ``day_start_ms`` — called at seed and at every daily close (S2; legacy
+        refreshes at the daily close too)."""
+        k1h, k1d = daily_refresh_windows(self._bars_1h, self._bars_1d, day_start_ms)
         if k1d:
             self._calc.update_from_klines_1d(k1d)
-            logger.info("VolumeProfileActor: seeded 6M/1Y from %d 1d klines", len(k1d))
-
-        # Source 2: 1h klines (last 720) → 1M kline profile
         if k1h:
-            self._calc.update_from_klines_1h(k1h[-720:])
-            logger.info("VolumeProfileActor: seeded 1M from %d 1h klines", min(len(k1h), 720))
-
-        # Source 3: 5m klines (last 48) → 4h current bar seed
-        if k5m:
-            seed_4h = k5m[-48:]
-            self._calc.seed_trade_based("4h", seed_4h)
-            logger.info("VolumeProfileActor: seeded 4h bar from %d 5m klines", len(seed_4h))
-
-        # Source 4: 1h klines (last 24) → 1D current bar seed
-        if k1h:
-            seed_1d = k1h[-24:]
-            self._calc.seed_trade_based("1D", seed_1d)
-            logger.info("VolumeProfileActor: seeded 1D bar from %d 1h klines", len(seed_1d))
-
-        # Source 5: 1h klines (last 168) → 1W current bar seed
-        if k1h:
-            seed_1w = k1h[-168:]
-            self._calc.seed_trade_based("1W", seed_1w)
-            logger.info("VolumeProfileActor: seeded 1W bar from %d 1h klines", len(seed_1w))
-
-        # NakedVPOCTracker: starts empty (no SQLite in backtest)
-        # This mirrors live boot without DB — expected and documented (SCEN-VP-5)
+            self._calc.update_from_klines_1h(k1h)
+        self._refreshed_day_ms = day_start_ms
 
     # ------------------------------------------------------------------
     # Lifecycle
@@ -176,6 +198,11 @@ class VolumeProfileActor(Actor):
             "quantity": float(tick.size),
             "is_buyer_maker": is_buyer_maker,
         }
+
+        # S2: refresh 1M/6M/1Y kline profiles at the first trade of each new UTC day.
+        day_ms = sim_ts_ms - sim_ts_ms % _DAY_MS
+        if self._bars_1d is not None and day_ms > self._refreshed_day_ms:
+            self._refresh_kline_profiles(day_ms)
 
         # update_trade handles 4h/1D/1W boundary detection and naked VPOC tracking
         self._calc.update_trade(trade)

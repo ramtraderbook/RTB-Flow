@@ -1014,6 +1014,24 @@ class VolumeProfileCalculator:
         self._kline_1d_loaded = True
         logger.debug("VP 6M/1Y actualizado con %d klines 1D", len(klines))
 
+    def seed_current_bar(self, tf: str, bar_start_ms: int, klines: list[dict]) -> None:
+        """Issue #270: seed a trade-based TF with closed klines of its CURRENT
+        calendar bar and pin the bar start, so the first replayed/live trade
+        continues that bar instead of mixing a rolling window into it."""
+        if tf not in self._trade_calcs:
+            return
+        calc = self._trade_calcs[tf]
+        calc.seed_from_klines(klines)
+        self._bar_starts[tf] = int(bar_start_ms)
+        calc._bar_start_ms = int(bar_start_ms)
+
+    def seed_naked_history(self, by_category: dict[str, list[dict]]) -> None:
+        """Seed naked VPOC lists (oldest first) reconstructed before the replay
+        start; the tracker then continues live (caps re-applied)."""
+        for category, vpocs in by_category.items():
+            for v in vpocs:
+                self._naked.add(v["price"], v["timeframe"], v["date_formed"], v.get("volume", 0.0))
+
     def seed_trade_based(self, tf: str, klines: list[dict]) -> None:
         """Pre-carga un perfil trade-based desde klines históricos.
 

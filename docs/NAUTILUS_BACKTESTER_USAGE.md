@@ -787,6 +787,30 @@ for the 300-day 2026 window, seven 45-day chunks replay 1.16 B ticks (60 % of it
 repeated warmup) while two 150-day chunks replay 0.65 B. Those are sealed-input
 tick counts, not measured wall time.
 
+### 3.3 What each chunk seeds before replay (and what stays honest-None)
+
+Every chunk starts a fresh engine, so any state that depends on history before
+the chunk start must be seeded from closed data or it differs from live. Seeded
+from closed klines strictly before the chunk start (issues #269/#270):
+
+- **Price levels**: current and previous calendar day/week/month/quarter/
+  half/year (previous only when every day is present).
+- **Volume profile 4h/1D/1W**: the current calendar bar from closed 1m klines
+  (never a rolling tail or the forming bar).
+- **Volume profile 1M/6M/1Y**: 720×1h / 180×1d / 365×1d closed bars, refreshed
+  at every UTC daily close during replay (same cadence as the legacy engine).
+- **Naked VPOCs** (VolumeProfile 4h/daily/weekly; Footprint 5m..1D):
+  reconstructed from closed 1m klines with each tracker's own order of
+  operations (touches, then add with caps). **Approximation** at 1-minute
+  resolution versus the live trade-by-trade tracker.
+
+Known honest limitations (published as `None` until converged, never biased):
+EMA200/EMA50 1D, MACD/ADX 1D, EMA200 4h and changepoint 1D need more than the
+60-day warmup (ADR-0012); OI history is unavailable before 2026-02-13;
+`trade_velocity_bucket_count` is a since-start counter. The 6M/1Y kline profiles
+bin daily typical prices into $10 buckets, so their VPOC is effectively the
+highest-volume day (same in live and backtest).
+
 ### 4. Native cache evaluation (`SCREENING`)
 
 ```bash

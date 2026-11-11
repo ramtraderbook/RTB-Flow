@@ -47,7 +47,9 @@ from nautilus_trader.model.data import Bar, BarType, BarSpecification, TradeTick
 from nautilus_trader.model.enums import AggressorSide, BarAggregation, PriceType
 from nautilus_trader.model.identifiers import InstrumentId
 
-from backend_nautilus.indicators.orderflow.footprint import FootprintCalculator, TIMEFRAMES
+from backend_nautilus.data.klines import load_klines_1m_df
+from backend_nautilus.indicators.orderflow.footprint import TICK_SIZE, FootprintCalculator, TIMEFRAMES
+from backend_nautilus.indicators.orderflow.footprint_history import seed_footprint_naked
 from backend_nautilus.registry.adapter import RegistryAdapter
 
 logger = logging.getLogger(__name__)
@@ -205,6 +207,15 @@ class FootprintActor(Actor):
         if self._replay_start_ms <= 0:
             return
         ts_ms = self._replay_start_ms
+        # Naked VPOC history from closed 1m klines (was empty at every chunk
+        # start). Same all-history cache key as VolumeProfileActor; the helper
+        # filters open_time < replay start.
+        df_1m = load_klines_1m_df(self._data_dir, 9_999_999_999_999, symbol=self._symbol, force_full=True)
+        counts = seed_footprint_naked(
+            self._calc.naked_vpoc_tracker, df_1m, ts_ms,
+            timeframes={tf: TIMEFRAMES[tf] for tf in _ALL_TFS}, tick=TICK_SIZE,
+        )
+        logger.info("FootprintActor: seeded naked VPOCs %s", counts)
         for tf in _ALL_TFS:
             period_start = _period_start_ms(ts_ms, tf)
             if period_start >= ts_ms:
