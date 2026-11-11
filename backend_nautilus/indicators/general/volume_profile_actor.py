@@ -55,14 +55,15 @@ from backend_nautilus.indicators.general.volume_profile import (
 )
 from backend_nautilus.indicators.general.volume_profile_history import (
     bar_start_ms,
+    closed_minutes,
     current_bar_klines,
     daily_refresh_windows,
     naked_vpoc_history,
+    ohlcv_from_minutes,
 )
 
 _DAY_MS = 86_400_000
-# Cache key for "all available 1m klines" (same sentinel as BaseAccumulatorActor).
-_ALL_HISTORY_MS = 9_999_999_999_999
+_HOUR_MS = 3_600_000
 from backend_nautilus.registry.adapter import RegistryAdapter
 
 logger = logging.getLogger(__name__)
@@ -117,6 +118,8 @@ class VolumeProfileActor(Actor):
         # Closed bars for the daily kline-profile refresh (None = not seeded).
         self._bars_1h: list[dict] | None = None
         self._bars_1d: list[dict] | None = None
+        self._hour_bar: dict | None = None
+        self._day_bar: dict | None = None
         self._refreshed_day_ms: int = 0
         self._publish_interval_ms = publish_interval_ms
 
@@ -138,17 +141,20 @@ class VolumeProfileActor(Actor):
             return
         ref = int(self._replay_start_ms)
 
-        # 1h / 1d bars over the WHOLE available history (incl. days after the
-        # replay start), computed once. Every use slices them strictly to bars
-        # closed before the relevant UTC day (daily_refresh_windows) and every 1m
-        # use filters open_time < ref — no lookahead (pinned by tests).
-        self._bars_1h = aggregate_klines_1h(self._data_dir, _ALL_HISTORY_MS, max_bars=None)
-        self._bars_1d = aggregate_klines_1d(self._data_dir, _ALL_HISTORY_MS, max_days=None)
+        # History strictly BEFORE the start only (no data at/after ref is loaded).
+        # Closed 1h / 1d bars seed the kline profiles; after the start they are
+        # extended by bars built from the actor's own trade stream, so replay
+        # and live share one code path (no preloaded future klines).
+        self._bars_1h = aggregate_klines_1h(self._data_dir, ref, max_bars=None)
+        self._bars_1d = aggregate_klines_1d(self._data_dir, ref, max_days=None)
+        df_1m = load_klines_1m_df(self._data_dir, ref, force_full=True)
+        closed = closed_minutes(df_1m, ref)
+        self._hour_bar = ohlcv_from_minutes(closed, ref - ref % _HOUR_MS) if ref % _HOUR_MS else None
+        self._day_bar = ohlcv_from_minutes(closed, ref - ref % _DAY_MS) if ref % _DAY_MS else None
         self._refresh_kline_profiles(ref - ref % _DAY_MS)
 
         # Issue #270: trade-based 4h/1D/1W seeded with the CURRENT calendar bar
         # from closed 1m klines (was: rolling 48x5m / 24x1h / 168x1h tails).
-        df_1m = load_klines_1m_df(self._data_dir, _ALL_HISTORY_MS, force_full=True)
         for tf, klines in current_bar_klines(df_1m, ref).items():
             self._calc.seed_current_bar(tf, bar_start_ms(tf, ref), klines)
             logger.info("VolumeProfileActor: seeded %s current bar from %d closed 1m klines", tf, len(klines))
@@ -169,12 +175,26 @@ class VolumeProfileActor(Actor):
         """1M (720x1h) / 6M (180x1d) / 1Y (365x1d) from bars closed before the UTC
         day ``day_start_ms`` — called at seed and at every daily close (S2; legacy
         refreshes at the daily close too)."""
-        k1h, k1d = daily_refresh_windows(self._bars_1h, self._bars_1d, day_start_ms)
+        k1h, k1d = daily_refresh_windows(self._bars_1h or [], self._bars_1d or [], day_start_ms)
         if k1d:
             self._calc.update_from_klines_1d(k1d)
         if k1h:
             self._calc.update_from_klines_1h(k1h)
         self._refreshed_day_ms = day_start_ms
+
+    @staticmethod
+    def _roll_bar(bar: dict | None, start_ms: int, price: float, qty: float, closed: list[dict]) -> dict:
+        """Running OHLCV bar of [start_ms, next); a new start closes the previous bar into `closed`."""
+        if bar is not None and bar["timestamp"] != start_ms:
+            closed.append(bar)
+            bar = None
+        if bar is None:
+            return {"open": price, "high": price, "low": price, "close": price, "volume": qty, "timestamp": start_ms}
+        bar["high"] = max(bar["high"], price)
+        bar["low"] = min(bar["low"], price)
+        bar["close"] = price
+        bar["volume"] += qty
+        return bar
 
     # ------------------------------------------------------------------
     # Lifecycle
@@ -199,10 +219,15 @@ class VolumeProfileActor(Actor):
             "is_buyer_maker": is_buyer_maker,
         }
 
-        # S2: refresh 1M/6M/1Y kline profiles at the first trade of each new UTC day.
-        day_ms = sim_ts_ms - sim_ts_ms % _DAY_MS
-        if self._bars_1d is not None and day_ms > self._refreshed_day_ms:
-            self._refresh_kline_profiles(day_ms)
+        # S2: extend 1h/1d bars from the trade stream; refresh 1M/6M/1Y kline
+        # profiles at the first trade of each new UTC day (bars closed before it).
+        if self._bars_1d is not None:
+            price, qty = trade["price"], trade["quantity"]
+            self._hour_bar = self._roll_bar(self._hour_bar, sim_ts_ms - sim_ts_ms % _HOUR_MS, price, qty, self._bars_1h)
+            day_ms = sim_ts_ms - sim_ts_ms % _DAY_MS
+            self._day_bar = self._roll_bar(self._day_bar, day_ms, price, qty, self._bars_1d)
+            if day_ms > self._refreshed_day_ms:
+                self._refresh_kline_profiles(day_ms)
 
         # update_trade handles 4h/1D/1W boundary detection and naked VPOC tracking
         self._calc.update_trade(trade)

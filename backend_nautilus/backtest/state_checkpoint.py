@@ -309,7 +309,7 @@ def write_checkpoint(
     path.parent.mkdir(parents=True, exist_ok=True)
     header: dict[str, Any] = {
         "schema_version": CHECKPOINT_SCHEMA_VERSION,
-        "created_utc": datetime.now(timezone.utc).isoformat(),
+        "created_utc": datetime.now(timezone.utc).isoformat(),  # wall-clock-ok: operator metadata in the checkpoint header, never read by indicators or the replay
         "context": context.to_dict(),
         "next_day_index": next_day_index,
         "counters": counters,
@@ -435,7 +435,7 @@ def quarantine_checkpoint(path: Path) -> Path:
     path = Path(path)
     target = path.with_name(path.name + ".stale")
     if target.exists():
-        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S")
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S")  # wall-clock-ok: unique .stale filename for a refused checkpoint, never read by the replay
         target = path.with_name(f"{path.name}.{stamp}.stale")
     os.replace(path, target)
     return target

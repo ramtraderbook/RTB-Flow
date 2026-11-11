@@ -207,10 +207,9 @@ class FootprintActor(Actor):
         if self._replay_start_ms <= 0:
             return
         ts_ms = self._replay_start_ms
-        # Naked VPOC history from closed 1m klines (was empty at every chunk
-        # start). Same all-history cache key as VolumeProfileActor; the helper
-        # filters open_time < replay start.
-        df_1m = load_klines_1m_df(self._data_dir, 9_999_999_999_999, symbol=self._symbol, force_full=True)
+        # Naked VPOC history from closed 1m klines strictly before the start
+        # (was empty at every chunk start). Same cache key as VolumeProfileActor.
+        df_1m = load_klines_1m_df(self._data_dir, ts_ms, symbol=self._symbol, force_full=True)
         counts = seed_footprint_naked(
             self._calc.naked_vpoc_tracker, df_1m, ts_ms,
             timeframes={tf: TIMEFRAMES[tf] for tf in _ALL_TFS}, tick=TICK_SIZE,
