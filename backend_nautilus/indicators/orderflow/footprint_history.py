@@ -87,11 +87,14 @@ def seed_footprint_naked(tracker, df: pd.DataFrame | None, ref_ms: int, *, timef
                             v["visited_at"] = close_dt
             if start >= current_start:
                 continue  # current bar: touches only
-            if minutes[k] < _MIN_COMPLETENESS * expected or not np.isfinite(vpocs[k]) or vpocs[k] <= 0:
-                continue
-            close_dt = close_dt or datetime.fromtimestamp((start + period_ms) / 1000.0, tz=timezone.utc)
-            tracker.add_vpoc(timeframe=tf, vpoc_price=float(vpocs[k]), vpoc_volume=float(vvols[k]),
-                             bar_close_time=close_dt)
+            if not np.isfinite(vpocs[k]) or vpocs[k] <= 0:
+                continue  # live close_period neither adds nor increments without a VPOC
+            if minutes[k] >= _MIN_COMPLETENESS * expected:
+                close_dt = close_dt or datetime.fromtimestamp((start + period_ms) / 1000.0, tz=timezone.utc)
+                tracker.add_vpoc(timeframe=tf, vpoc_price=float(vpocs[k]), vpoc_volume=float(vvols[k]),
+                                 bar_close_time=close_dt)
+            # A traded bar always advances bars_ago (as in live), even when its
+            # 1m data is too incomplete to trust its VPOC.
             tracker.increment_bars(tf)
         counts[tf] = sum(1 for v in tracker._vpocs.get(tf, []) if not v["visited"])
     return counts

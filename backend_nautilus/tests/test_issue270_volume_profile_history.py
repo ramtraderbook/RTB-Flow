@@ -292,3 +292,20 @@ def test_footprint_naked_history_uses_tracker_order_and_ignores_future():
     assert counts["1D"] == 2
     assert [v["bars_ago"] for v in naked] == [3, 1]  # increment after each close, like close_period
     assert all(v["bar_close_time"] <= datetime.fromtimestamp(ref / 1000, tz=timezone.utc) for v in naked)
+
+
+def test_footprint_incomplete_traded_bar_still_advances_bars_ago():
+    """Review advisory R3-fp-bars-ago-skips: like live close_period, a traded bar
+    increments bars_ago even when its 1m data is too sparse to add its VPOC."""
+    from backend_nautilus.indicators.orderflow.footprint import TICK_SIZE as FP_TICK
+    from backend_nautilus.indicators.orderflow.footprint import NakedVPOCTracker as FPTracker
+    from backend_nautilus.indicators.orderflow.footprint_history import seed_footprint_naked
+
+    d0 = _ms(2026, 3, 1)
+    rows = _daily_rows(d0, 70_000.0, 69_990.0, 70_010.0)
+    rows += _flat(d0 + DAY, 600, 75_000.0)  # incomplete day: no VPOC added, bar still counted
+    ref = d0 + 2 * DAY
+    tr = FPTracker(max_history=50, touch_tolerance_pct=0.05)
+    seed_footprint_naked(tr, _df(rows), ref, timeframes={"1D": 86_400}, tick=FP_TICK)
+    naked = tr.get_naked_vpocs("1D", max_distance_pct=0)
+    assert [(v["price"], v["bars_ago"]) for v in naked] == [(70_000.0, 2)]
