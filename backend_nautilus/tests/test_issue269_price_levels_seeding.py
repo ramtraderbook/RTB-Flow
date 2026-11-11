@@ -125,3 +125,12 @@ def test_seed_requires_positive_timestamps() -> None:
 
     with pytest.raises(MissingSimTimeError):
         PriceLevelTracker().seed_from_daily_klines([{"high": 1.0, "low": 0.5, "timestamp": 0}])
+
+
+def test_complete_but_unobserved_period_rolls_to_unavailable() -> None:
+    """Seed whose last closed day is yesterday-1 (cache one day stale): the empty
+    'current' day rolls over without trades — previous must be unavailable, not 0/inf."""
+    t = PriceLevelTracker()
+    t.seed_from_daily_klines(_klines(_ms(2024, 10, 1), R - 2 * DAY_MS))  # reference day = R-1
+    ind = t.update(55_000.0, R + 60_000)
+    assert _prev(ind, "daily") == (UNAVAILABLE, UNAVAILABLE)

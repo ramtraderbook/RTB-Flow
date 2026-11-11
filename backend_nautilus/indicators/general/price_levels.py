@@ -261,7 +261,8 @@ class PriceLevelTracker:
         """
         stored = self._period_start.get(period)
         immediate_prev = _current_period_start(period, expected_start - timedelta(milliseconds=1))
-        if stored is not None and stored == immediate_prev and self._current_complete[period]:
+        observed = self._high[period] > 0 and self._low[period] != math.inf
+        if stored is not None and stored == immediate_prev and self._current_complete[period] and observed:
             self._prev_high[period] = self._high[period]
             self._prev_low[period] = self._low[period]
         else:
