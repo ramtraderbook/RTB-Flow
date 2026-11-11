@@ -100,6 +100,7 @@ class AggTradeOrderFlowExtrasActor(Actor):
             "price": float(tick.price),
             "quantity": float(tick.size),
             "is_buyer_maker": tick.aggressor_side == AggressorSide.SELLER,
+            "timestamp": tick.ts_event // 1_000_000,
         }
         self._calc.add_trade(trade_dict)
         after_snapshot = self._calc.get_vpin_snapshot()

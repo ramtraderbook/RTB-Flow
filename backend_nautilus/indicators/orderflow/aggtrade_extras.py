@@ -2,8 +2,8 @@
 
 This module starts with VPIN (Volume-synchronized Probability of Informed
 Trading). It is intentionally source-agnostic and deterministic: callers pass
-already-normalized aggTrade dictionaries and all state evolves from trade order
-and quantities only.
+already-normalized aggTrade dictionaries and state evolves from trade order,
+quantities and exchange timestamps only. Legacy does not implement VPIN.
 """
 from __future__ import annotations
 
@@ -97,6 +97,7 @@ class AggTradeOrderFlowExtrasCalculator:
 
     def __init__(self) -> None:
         self._current_bucket = _VpinBucket()
+        self._vpin_day: int | None = None
         self._completed_bucket_imbalances: deque[float] = deque(maxlen=VPIN_ROLLING_WINDOW)
         self._vpin_history: deque[float] = deque(maxlen=VPIN_PERCENTILE_WINDOW)
         self._bucket_count = 0
@@ -134,6 +135,16 @@ class AggTradeOrderFlowExtrasCalculator:
         remaining = float(trade["quantity"])
         if remaining <= 0.0:
             return
+
+        # Discard the incomplete bucket at the first trade of a new UTC day:
+        # closing it would inject a variable-volume imbalance into the history.
+        # Closed bucket history remains continuous and converges after refill.
+        # Missing timestamps retain the historical epoch-day behavior for callers
+        # that supply no time; the actor always supplies exchange event time.
+        day = int(trade.get("timestamp", 0)) // 86_400_000
+        if self._vpin_day is not None and day != self._vpin_day:
+            self._current_bucket.reset()
+        self._vpin_day = day
 
         buyer_aggressive = not bool(trade["is_buyer_maker"])
         price = float(trade.get("price", 0.0))
